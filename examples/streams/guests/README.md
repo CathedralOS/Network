@@ -1,5 +1,8 @@
 # Chat between two Cathedral guests
 
+For TCP, try the [paired HTTP server and slow reader](http.md) on the
+same private link.
+
 Use this example to see the entire path from a draft in one VM to
 history in another. Each VM runs the same program bundle and has its
 own kernel, VirtIO-net driver, network provider and [Chat
@@ -18,7 +21,7 @@ build/inspect/inspect examples/streams/guests/allowed-6-alice.pcap \
   --tsv eth.src,eth.dst,icmp.type,udp.src_port,udp.dst_port,udp.payload
 ```
 
-The [replay checks](peer.mk) use offsets from the inspector to compare
+The [replay checks](capture.mk) use offsets from the inspector to compare
 all Ethernet bytes seen at both ends. Independent capture clocks can
 differ, so replay compares the collection of frames and checks the
 order of the two application messages separately on each side. Look

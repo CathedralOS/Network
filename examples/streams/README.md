@@ -19,8 +19,9 @@ edits a refused draft and rejects malformed datagrams on two private
 channels. Run [Chat alongside an HTTP reader](workers/) to cancel a
 waiting UDP task partway through a download and verify both grants close.
 
-For an isolated Ethernet link between two VMs, see the [paired
-guests](guests/). Each has its own device owner and one Chat worker.
+For an isolated Ethernet link between two VMs, try [paired Chat](guests/)
+or [HTTP with a slow reader](guests/http.md). Each guest runs its own
+device owner and one independent application.
 
 For a real application protocol, the [MQTT 5 guest](mqtt/) completes
 crossed QoS 2 exchanges while another subscription fills a receive
