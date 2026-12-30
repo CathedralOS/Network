@@ -1,0 +1,200 @@
+// A DNS control channel belongs to the supervisor. The provider receives
+// four other endpoints, one request and one reply direction per worker.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_fetch}/interface.omg as nic;
+use {cathedral_fetch}/broker.omg;
+use {cathedral_fetch}/pump.omg;
+use {cathedral_streams}/provider.omg as streams;
+use {network_transport}/frame.omg;
+use {network_transport}/routed.omg;
+use {network_sockets}/model.omg;
+use {network_sockets}/service.omg as sockets;
+use workers/control.omg;
+
+public machine run(
+    gate: @|kernel|::Gate,
+    device: u64,
+    messages: |ipc|::Channel,
+    resources: |ipc|::Channel,
+    ipv6: bool8,
+    end: u64
+) -> bool8
+    blocks?
+{
+    mutable session: |broker|::Session;
+    session.link.ipv6 = ipv6;
+    let online: bool8 = blocks? |broker|::start(gate, device, end, @mutable session);
+    mutable chat: |streams|::Endpoint;
+    mutable http: |streams|::Endpoint;
+    let now: u64 = |clock|::ms(|clock|::ticks(gate));
+    let prior: u64 = session.link.service.closed;
+    let granted: bool8 = online && attach(@mutable session, @mutable chat, messages, true, now) && attach(
+        @mutable session,
+        @mutable http,
+        resources,
+        false,
+        now
+    );
+    let done: bool8 = granted && (blocks? drive(gate, device, @mutable session, @mutable chat, @mutable http, 500000));
+    |streams|::revoke(@mutable chat, @mutable session.broker, @mutable session.link.service);
+    |streams|::revoke(@mutable http, @mutable session.broker, @mutable session.link.service);
+    let messages_ok: bool8 = match |control|::cancel_chat() {
+        true -> chat.closes == 0 && chat.last.written == 2 && chat.last.read == 0 && chat.abandoned == 1,
+        false -> chat.closes == 1 && chat.last.written == 6 && chat.last.read == 42 && chat.last.cancelled == 1
+    };
+    let resource_ok: bool8 = http.closes == 1 && http.last.written == 96 && http.last.read > 8192 && http.last.read <= 16384 && http.last.cancelled == 0
+        && session.link.service.closed -| prior == 1;
+    let clean: bool8 = done && messages_ok && resource_ok && released(@session, @chat) && released(@session, @http) && session.link.service.active == 0;
+    |nic|::release(@mutable session.link);
+    match {
+        clean -> |clock|::report(gate, "Network UDP and HTTP grants released after one orderly TCP close\n"),
+        !done -> |clock|::report(gate, "Network mixed service stopped early\n"),
+        !messages_ok -> |clock|::report(gate, "Network Chat accounting failed\n"),
+        !resource_ok -> |clock|::report(gate, "Network HTTP accounting failed\n"),
+        _ -> |clock|::report(gate, "Network residual grant\n")
+    };
+    clean
+}
+
+machine attach(
+    session: @mutable |broker|::Session,
+    endpoint: @mutable |streams|::Endpoint,
+    channel: |ipc|::Channel,
+    chat: bool8,
+    now: u64
+) -> bool8 {
+    let expiry: u64 = match now +| 24000 < session.link.expires {
+        true -> now +| 24000,
+        false -> session.link.expires
+    };
+    let route: |routed|::Binding = |routed|::Binding {
+        link: |nic|::local(@session.link),
+        peer: |nic|::peer(@session.link),
+        local_port: match chat {
+            true -> 41931,
+            false -> 41910
+        },
+        remote_port: match chat {
+            true -> 18191,
+            false -> 18184
+        },
+        expires: expiry
+    };
+    let permit: |streams|::Permit = |streams|::Permit {
+        owner: match chat {
+            true -> 4,
+            false -> 5
+        },
+        listener: 3,
+        service: match chat {
+            true -> 2,
+            false -> 4
+        },
+        route: route,
+        connections: 1,
+        send_bytes: 64,
+        bytes_per_second: 65536
+    };
+    let attached: bool8 = match chat {
+        true -> |streams|::attach_datagram(endpoint, @mutable session.broker, @mutable session.link.service, channel, permit, now),
+        false -> |streams|::attach(endpoint, @mutable session.broker, @mutable session.link.service, channel, permit, now)
+    };
+    let limits: |model|::ByteLimits = match chat {
+        true -> |model|::ByteLimits { read: 42, write: 6 },
+        false -> |model|::ByteLimits { read: 16384, write: 96 }
+    };
+    attached && |streams|::set_byte_limits(endpoint, @session.broker, @mutable session.link.service, limits, now)
+}
+
+machine released(
+    session: @|broker|::Session,
+    endpoint: @|streams|::Endpoint
+) -> bool8 {
+    endpoint.attempts == 1 && endpoint.bound.flow == 0 && endpoint.pending.flow == 0 && session.broker.grants.slots[endpoint.bound.reach % 16].handle == 0
+        && session.broker.grants.slots[endpoint.bound.serve % 16].handle == 0
+}
+
+// Stop reading the worker channel before asking the supervisor to reclaim
+// the task. Retire the exact pending handle before accepting the next turn.
+machine cancel(
+    gate: @|kernel|::Gate,
+    session: @mutable |broker|::Session,
+    chat: @mutable |streams|::Endpoint,
+    delivered: u64,
+    tick: u64,
+    now: u64
+) -> bool8
+    blocks?
+{
+    let owner: u64 = chat.permit.owner;
+    let handle: |model|::Handle = chat.opened.handle;
+    chat.last = |sockets|::account(@mutable session.link.service, owner, now);
+    let pending: bool8 = chat.pending.flow != 0 && chat.pending.flow == chat.flow && chat.last.active == 1 && chat.last.limited && chat.last.written == 2
+        && chat.last.limits.write == 6 && session.link.service.active == 2;
+    let counters: [u64; 2] = [delivered, chat.timed_out];
+    |clock|::log(gate, "Network HTTP bytes and Chat timeouts before cancellation", @counters[..]);
+    let confirmed: bool8 = pending && |control|::signal(gate, session.tx, |control|::PENDING) && (blocks? |control|::expect(
+        gate,
+        session.rx,
+        |control|::CANCELLED,
+        tick +| 100
+    ));
+    |streams|::revoke(chat, @mutable session.broker, @mutable session.link.service);
+    // "ok" fits the worker's four unused bytes. This probe tests
+    // retirement with credit still available.
+    let stale: |model|::Result = |sockets|::write(@mutable session.link.service, owner, handle, "ok", now);
+    let clean: bool8 = confirmed && (stale.status in |model|::Status::Denied) && stale.count == 0 && session.link.service.active == 1 && chat.pending.flow == 0;
+    match clean {
+        true -> |clock|::report(gate, "Network cancelled pending Chat read and denied retired handle while TCP active\n"),
+        false -> |clock|::report(gate, "Network Chat cancellation failed\n")
+    };
+    clean
+}
+
+machine drive(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable |broker|::Session,
+    chat: @mutable |streams|::Endpoint,
+    http: @mutable |streams|::Endpoint,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let tick: u64 = |clock|::ticks(gate);
+    let now: u64 = |clock|::ms(tick);
+    let live: bool8 = fuel > 0 && |nic|::valid(@mutable session.link, now) && (blocks? |pump|::input(gate, device, @mutable session.link, now));
+    let messages: bool8 = live && (!chat.active || (blocks? |streams|::step(gate, chat, @mutable session.broker, @mutable session.link.service, 0, tick, now)));
+    let service: bool8 = messages && (!http.active || (blocks? |streams|::step(
+        gate,
+        http,
+        @mutable session.broker,
+        @mutable session.link.service,
+        3811100,
+        tick,
+        now
+    )));
+    // Wait for at least one UDP timeout, a new pending read and a
+    // partially delivered HTTP response. Neither worker waits on the other.
+    let delivered: u64 = match service && |control|::cancel_chat() && chat.active && chat.timed_out != 0 && chat.pending.flow != 0 && http.active
+            && http.flow != 0 {
+        true -> |sockets|::account(@mutable session.link.service, http.permit.owner, now).read,
+        false -> 0
+    };
+    let stop: bool8 = delivered >= 3072 && delivered < 8192;
+    mutable packet: |frame|::Frame;
+    let done: bool8 = !chat.active && !http.active;
+    let progress: bool8 = service && match {
+        stop -> blocks? cancel(gate, session, chat, delivered, tick, now),
+        done -> true,
+        _ -> blocks? |pump|::output(gate, device, @mutable session.link, @mutable packet, now)
+    };
+    transition {
+        !progress || fuel == 0 -> false,
+        done -> true,
+        _ -> blocks? drive(gate, device, session, chat, http, fuel - 1)
+    }
+}

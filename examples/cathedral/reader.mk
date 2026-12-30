@@ -7,15 +7,18 @@ $(error Use SEPARATE_READER=1 with GUEST=resources and no other resource profile
 endif
 endif
 
+# The caller supplies 1 for Chat and 0 for the HTTP reader. The two
+# closures are built in different stock trees even in the same boot.
 define prepare_reader
+	reader_chat=$(1)
 	[[ "$$LAB" = /* ]]
 	reader_work=$$(mktemp -d "$$LAB/reader.XXXXXXXX")
 	reader_root="$$reader_work/stock"
 	application=network-reader
-	if test "$(CHAT)" = 1; then application=network-chat; fi
+	if test "$$reader_chat" = 1; then application=network-chat; fi
 	reader="distribution/applications/$$application/process"
 	echo "Reader work directory: $$reader_work"
-	$(MAKE) -C "$$NETWORK" --no-print-directory -f integrations/cathedral/distribution.mk export OUTPUT="$$reader_work/export" NETWORK_REV=HEAD
+	$(MAKE) -C "$$NETWORK" --no-print-directory -f integrations/cathedral/distribution.mk export CHAT="$$reader_chat" OUTPUT="$$reader_work/export" NETWORK_REV=HEAD
 	mkdir "$$reader_root"
 	git -C "$$LAB/Cathedral" archive HEAD | tar -xC "$$reader_root"
 	for package in libraries/network "applications/$$application"; do
@@ -37,7 +40,7 @@ define build_reader
 	    done
 	    checks="source/$$reader/asset"
 	    cp "$$reader_work/export/network.sha256" "$$reader_work/distribution.sha256"
-	    if test "$(CHAT)" = 1; then
+	    if test "$$reader_chat" = 1; then
 	        checks=source/distribution/libraries/network/integrations/cathedral/chat
 	        sha256sum source/distribution/applications/chat/app/*.omg >>"$$reader_work/distribution.sha256"
 	        LC_ALL=C sort -o "$$reader_work/distribution.sha256" -k2 "$$reader_work/distribution.sha256"
@@ -74,7 +77,7 @@ endef
 .PHONY: package-reader
 package-reader:
 	@export NETWORK="$(CURDIR)"
-	$(prepare_reader)
+	$(call prepare_reader,$(CHAT))
 	cd "$$reader_root"
 	$(build_harness)
 	$(build_host_tools)
@@ -84,12 +87,19 @@ package-reader:
 # from the compiler and library used for ordinary Network builds.
 export GUEST_OMEGA
 export CATHEDRAL
-.PHONY: verify-reader verify-chat
-verify-reader verify-chat:
+.PHONY: verify-reader verify-chat verify-workers
+verify-reader verify-chat verify-workers:
 	@export LC_ALL=C
 	test "$$(id -u)" != 0
 	test -c /dev/net/tun
+	workers=(none)
 	case "$@" in
+	    verify-workers)
+	        profile=(GUEST=streams DATAGRAM=1)
+	        cathedral_rev=6fc011b44ab36de69e11712d486684b43dc1a948
+	        workers=(both cancel)
+	        peers=("$${NGINX_BIN:-nginx}")
+	        ;;
 	    verify-chat)
 	        profile=(GUEST=streams DATAGRAM=1 CHAT=1)
 	        cathedral_rev=6fc011b44ab36de69e11712d486684b43dc1a948
@@ -131,5 +141,9 @@ verify-reader verify-chat:
 	cd "$$NETWORK"
 	timeout 360 "$$OMEGA_BIN" build --build-dir build/inspect tools/inspect/build.omg </dev/null
 	for family in 4 6; do
-	    timeout 2400 $(MAKE) --no-print-directory -f examples/cathedral/Makefile tap "$${profile[@]}" IP_VERSION="$$family" 2>&1 | tee "$$LAB/reader-$$family.log"
+	    for scenario in "$${workers[@]}"; do
+	        log="$$LAB/reader-$$family.log"
+	        if test "$$scenario" != none; then log="$$LAB/workers-$$scenario-$$family.log"; fi
+	        timeout 2400 $(MAKE) --no-print-directory -f examples/cathedral/Makefile tap "$${profile[@]}" WORKERS="$$scenario" IP_VERSION="$$family" 2>&1 | tee "$$log"
+	    done
 	done

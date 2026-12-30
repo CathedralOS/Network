@@ -74,6 +74,10 @@ define check_peers
 	    export MOSQUITTO="$${MOSQUITTO:-mosquitto}" MQTT_PUB="$${MQTT_PUB:-mosquitto_pub}" MQTT_SUB="$${MQTT_SUB:-mosquitto_sub}"
 	    for peer in "$$MOSQUITTO" "$$MQTT_PUB" "$$MQTT_SUB" ss tshark; do command -v "$$peer" >/dev/null; done
 	elif test "$(DATAGRAM)" = 1; then
+	    if test "$(WORKERS)" != none; then
+	        export NGINX_BIN="$${NGINX_BIN:-nginx}"
+	        command -v "$$NGINX_BIN" >/dev/null
+	    fi
 	    command -v tshark >/dev/null
 	    timeout 180 "$$OMEGA_BIN" build --build-dir build/datagram-peer examples/streams/datagrams/peer/build.omg </dev/null
 	elif test "$(GUEST)" = listening || test "$(GUEST)" = streams; then
@@ -123,7 +127,7 @@ package smoke tap:
 	        export SOCAT="$${SOCAT:-socat}"
 	        command -v "$$SOCAT" >/dev/null
 	    fi
-	    export CHAT="$(CHAT)" TAIL="$(TAIL)" IDLE="$(IDLE)" CLOCK_TOKEN="$(CLOCK_TOKEN)" SNTP="$(SNTP)" MDNS="$(MDNS)" MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
+	    export WORKERS="$(WORKERS)" CHAT="$(CHAT)" TAIL="$(TAIL)" IDLE="$(IDLE)" CLOCK_TOKEN="$(CLOCK_TOKEN)" SNTP="$(SNTP)" MDNS="$(MDNS)" MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
 	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)" UPLOAD="$(UPLOAD)" DOWNLOAD="$(DOWNLOAD)" PATH_MSS="$(PATH_MSS)" RESUME="$(RESUME)"
 	fi
 	if test "$@" != package; then
@@ -204,8 +208,17 @@ package smoke tap:
 	} >"$$dir/build.txt"
 	export SEPARATE_READER="$(SEPARATE_READER)"
 	reader_image="$$image_file"
-	if test "$$SEPARATE_READER" = 1 || test "$(CHAT)" = 1; then
-	    $(prepare_reader)
+	if test "$(WORKERS)" != none; then
+	    $(call prepare_reader,0)
+	    $(build_reader)
+	    asset_image="$$reader_image"
+	    cat "$$reader_work/build.txt" >>"$$dir/build.txt"
+	    $(call prepare_reader,1)
+	    $(build_reader)
+	    if cmp -s "$$reader_image" "$$asset_image"; then exit 1; fi
+	    cat "$$reader_work/build.txt" >>"$$dir/build.txt"
+	elif test "$$SEPARATE_READER" = 1 || test "$(CHAT)" = 1; then
+	    $(call prepare_reader,$(CHAT))
 	    $(build_reader)
 	    if cmp -s "$$reader_image" "$$image_file"; then exit 1; fi
 	    cat "$$reader_work/build.txt" >>"$$dir/build.txt"
@@ -213,10 +226,15 @@ package smoke tap:
 	find source/distribution/lab/network/Network -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >"$$dir/staged.sha256"
 	{
 	    if test "$(SERVICE)" = 0 && { test "$(GUEST)" = sharing || test -n "$(filter streams resources gallery,$(GUEST))"; }; then
-	        if test "$(CLOCK_TOKEN)" = 1; then
+	        if test "$(CLOCK_TOKEN)" = 1 || test "$(WORKERS)" != none; then
 	            sed 's/^CATHEDRAL_LAUNCH_COUNT=2$$/CATHEDRAL_LAUNCH_COUNT=3/;s/^CATHEDRAL_CHANNEL_LIMITS=4,0,0$$/CATHEDRAL_CHANNEL_LIMITS=4,0,0,0/;s/^CATHEDRAL_CPU_LIMITS=0,0,0$$/CATHEDRAL_CPU_LIMITS=0,0,0,0/' "$$NETWORK/examples/sharing/bundle.env"
-	            cat "$$NETWORK/examples/streams/sntp/token/bundle.env"
-	            printf 'CATHEDRAL_LAUNCH_2_ELF=%s\n' "$$image_file"
+	            if test "$(WORKERS)" != none; then
+	                sed -n 's/^CATHEDRAL_LAUNCH_1_/CATHEDRAL_LAUNCH_2_/p' "$$NETWORK/examples/sharing/bundle.env"
+	                printf 'CATHEDRAL_LAUNCH_2_ELF=%s\n' "$$asset_image"
+	            else
+	                cat "$$NETWORK/examples/streams/sntp/token/bundle.env"
+	                printf 'CATHEDRAL_LAUNCH_2_ELF=%s\n' "$$image_file"
+	            fi
 	        else cat "$$NETWORK/examples/sharing/bundle.env"
 	        fi
 	        printf 'CATHEDRAL_LAUNCH_1_ELF=%s\n' "$$reader_image"
