@@ -342,6 +342,13 @@ Other HTTP entry points remain direct.
 
 ### Local verification
 
+[dependent.tunneled](dependent.omg) keeps that guard active across
+document discovery and one preflighted group of up to eight children.
+It drains each child before starting the next. On libsoup 3.6.5 the
+fixture negotiated HTTP/1.1 inside CONNECT even with HTTP/2 enabled
+at the origin. Direct document loads still submit children concurrently.
+See [proxy.document](../navigation/proxy.omg) for the browser profile.
+
 Run `make -f tests/proxy/Makefile` with nginx, tinyproxy, OpenSSL 3,
 libsoup 3 and GIO. The optional `trace` target also requires strace.
 Use absolute `NGINX_BIN` and `TINYPROXY` overrides for other binary
