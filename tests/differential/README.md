@@ -175,3 +175,17 @@ The [interval check](interval.jq) compares the same TCP DNS capture
 against TShark's `-z io,stat,3` for all frames and for TCP data frames.
 It checks original byte totals, packet counts and boundaries aligned
 to the first observed packet even when the filter excludes that packet.
+
+## Visible TLS hellos
+
+The synthetic hello.pcap contains two private loopback exchanges from
+OpenSSL 3.5.7 in a disposable network namespace. An s_server bound to
+127.0.0.1:38443 used a temporary EC P-256 certificate for fixture.test,
+no tickets, ALPN h2,http/1.1 and the built-in www handler. Each s_client
+verified the certificate and name, offered the same ALPN list and P-256
+and exited on stdin EOF. The first required TLS 1.3 and the second TLS 1.2.
+tcpdump recorded port 38443 only. No private keys or key logs are needed.
+
+Compare each hello's final packet, role, length, legacy version, cipher
+count, visible ALPN, visible supported versions, server cipher and client
+host name length with TShark. Check the JSON output omits the hostname.
