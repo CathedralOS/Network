@@ -442,6 +442,7 @@ independent of field ID or catalog position.
 `WEBSOCKET2`, which also admits `WEBSOCKET` and `HTTP2` fields. Event
 IDs 1856–1858 identify tunnel kind, enabling packet and reset code.
 
+[Git v2](../../tools/inspect/guides/git.md) uses `GIT` for IDs 2112–2125.
 [RESP2](../../tools/inspect/guides/resp.md) uses `RESP` for event IDs
 2048–2064. Application field codes are local to the decoder. The
 [adapter](../../tools/inspect/views/events/resp.omg) maps those codes

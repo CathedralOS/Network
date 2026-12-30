@@ -51,7 +51,7 @@ its bytes can reach the writer. [Differential checks](../../../../tests/differen
 exercise tuple reuse and repeated interfaces.
 
 For another independent protocol over ordered TCP, follow the
-[RESP2 adapter](resp.omg) and [its split command example](../../guides/resp.md#find-the-message-boundaries).
+[Git adapter](git.omg) or [RESP2 adapter](resp.omg) and [its split command example](../../guides/resp.md#find-the-message-boundaries).
 
 1. Implement the [pure TCP decoder](../../../../analysis/dissector/tcp.md)
    outside the tool. Its state tracks partial messages for one sender.

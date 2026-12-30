@@ -712,6 +712,12 @@ Replace one ALPN byte in the service-binding fixture and verify TShark's
 updated protocol list. The inspector detects a byte difference with no
 numeric field or layer change.
 
+## Git packet lines over TCP
+
+Run `make -f tests/differential/Makefile git-lines` to check
+[a ref listing and clone](git/) against TShark. The live fixture uses
+only a synthetic repository in an isolated loopback namespace.
+
 ## RESP2 over TCP
 
 [The Redis comparison](resp/) checks a split command, pipelined replies,

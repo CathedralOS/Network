@@ -21,6 +21,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Query server-sent events](#query-server-sent-events)
 - [Query cleartext HTTP/2 across conversations](#query-cleartext-http2-across-conversations)
 - [Follow concurrent HTTP/2 responses](#follow-concurrent-http2-responses)
+- [Follow native Git v2 packet lines](git.md)
 - [Inspect RESP2 commands and nested replies](resp.md)
 - [Query TLS across conversations](#query-tls-across-conversations)
 - [Time the first TLS response](#time-the-first-tls-response)
