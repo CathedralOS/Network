@@ -14,6 +14,38 @@ Call `|http|::feed(@mutable stream, bytes, eof)` with the entire current prefix.
 
 `message.fields[0..count]` gives name/value spans, preserving order, duplicates and trailer provenance. Values exclude surrounding optional whitespace. `message.body[0..parts]` gives payload spans in order, with chunk framing excluded. Each span is a byte offset and length relative to the retained input. Use the first `body_length` bytes across these spans. Header metadata can become available before completion. Only OK authorizes treating the message as complete.
 
+## Streaming an entity as it arrives
+
+For a long-lived body, keep only the opening header and the current
+input slice. [The entity decoder](entity.omg) separates transfer framing
+from content coding and application records.
+
+1. Call `wire.read_headers` on a fresh Stream with a contiguous prefix.
+   Supply HEAD or CONNECT response context as usual. On SHORT, retain
+   the prefix and try again with a **fresh** Stream. On OK, check the
+   header fields and begin at `message.header_length`. OK here describes
+   the opening only. The retained and window readers refuse this Stream.
+2. Start a decoder with `entity.begin(@stream)`. Call `entity.next`
+   with the decoder, unconsumed suffix and a flag for confirmed EOF.
+   Advance by `consumed` after each call. DATA returns contiguous
+   entity bytes at `[start..consumed]`. Consume those bytes and call
+   again, even when only an empty suffix remains.
+3. SHORT needs fresh input. OK marks the precise message boundary.
+   For close-delimited bodies only transport EOF completes framing.
+   Other outcomes are terminal. Bytes delivered earlier remain
+   provisional until the final OK. A truncated or malformed suffix
+   can follow an otherwise well-formed data chunk.
+
+The stream reader uses the same header grammar, permits fixed lengths
+and individual chunks up to 2,147,483,647 bytes and retains no list of
+earlier chunks. A size line accepts up to 16 hexadecimal digits.
+Extensions and nonempty trailers are unsupported. Bound total bytes,
+elapsed time and event counts at the caller.
+
+[Media checks](media.omg) expose the narrow `text/event-stream`
+Content-Type profile shared by the [EventSource client](../../clients/eventsource/)
+and passive observation. The caller checks field count and response status.
+
 ## Reading verified windows
 
 Use [window.omg](window.omg) when an external store can supply complete,
