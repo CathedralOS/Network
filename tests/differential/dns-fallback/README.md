@@ -26,6 +26,13 @@ transaction IDs without updating checksums, separate the transports
 across sections, hide a competing response with a filter and exhaust
 the 256-reply budget. They remain offline.
 
+The [exchange export](../../../tools/inspect/guides/dns.md#save-the-udp-and-tcp-exchange-together)
+comparison uses editcap for exact packet bytes and TShark for both TC
+bits. A second PCAPNG section repeats the same traffic. Its interface
+identity and timestamps survive selection. Additional refusal cases
+include a truncated original question with enough bytes to correlate,
+competing truncations, an unresolved second exchange and a pipe.
+
 For the separate IPv4 and IPv6 guest recordings, run
 `make -f tests/differential/dns-fallback/Makefile guests` with
 `GUESTS` pointing at the guest DNS sample directory. This also checks

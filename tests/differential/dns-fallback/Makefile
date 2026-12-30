@@ -73,6 +73,61 @@ check:
 	timeout 10 $(INSPECT) "$$src" --dns --fallback --where 'dns.tcp.number=1' >"$$dir/rejected" 2>/dev/null || status=$$?
 	test "$$status" = 2
 	test ! -s "$$dir/rejected"
+	export_chain() {
+	    timeout 10 $(INSPECT) "$$1" --dns --fallback --capture-exchanges --where "$$2" >"$$dir/export"
+	}
+	reject_chain() {
+	    status=0
+	    timeout 10 $(INSPECT) "$$2" --dns --fallback --capture-exchanges --where "$$3" >"$$dir/rejected" 2>/dev/null || status=$$?
+	    test "$$status" = "$$1"
+	    test ! -s "$$dir/rejected"
+	}
+	for input in resources alternate changed-id truncated; do
+	    export_chain "$$dir/$$input" 'dns.qname=omega.invalid && frame.number=2'
+	    frames=8
+	    if test "$$input" = truncated; then frames=8-9; fi
+	    timeout 10 $(EDITCAP) -F pcap -r "$$dir/$$input" "$$dir/expected" 1-2 6 "$$frames"
+	    cmp "$$dir/expected" "$$dir/export"
+	    timeout 10 $(TSHARK) -n -2 -r "$$dir/export" -Y 'dns' -T fields -e dns.flags.truncated >"$$dir/flags"
+	    final=False
+	    if test "$$input" = truncated; then final=True; fi
+	    printf 'False\nTrue\nFalse\n%s\n' "$$final" | cmp - "$$dir/flags"
+	done
+	# A predicate on the TCP response cannot select a chain.
+	export_chain "$$src" 'frame.number=8'
+	head -c24 "$$src" | cmp - "$$dir/export"
+	for input in silence oversize retry separate two; do reject_chain 19 "$$dir/$$input" 'dns.flags.truncated'; done
+	reject_chain 19 "$$dir/two" 'frame.number=4'
+	reject_chain 4 "$$dir/full" 'frame.number=2'
+	reject_chain 2 "$$src" 'dns.tcp.number=1'
+	# A readable question can still be a truncated UDP datagram. Add one
+	# declared byte to the first record, IPv4 packet and UDP datagram,
+	# without changing the available bytes or repairing checksums.
+	cp "$$src" "$$dir/missing"
+	printf '\112' | dd of="$$dir/missing" bs=1 seek=36 conv=notrunc status=none
+	printf '\074' | dd of="$$dir/missing" bs=1 seek=57 conv=notrunc status=none
+	printf '\050' | dd of="$$dir/missing" bs=1 seek=79 conv=notrunc status=none
+	timeout 10 $(INSPECT) "$$dir/missing" --dns --fallback | jq -es '.[0].status=="answered"'
+	reject_chain 19 "$$dir/missing" 'frame.number=2'
+	# A pipe cannot be verified for replay.
+	status=0
+	cat "$$src" | timeout 10 $(INSPECT) /dev/stdin --dns --fallback --capture-exchanges >"$$dir/rejected" 2>/dev/null || status=$$?
+	test "$$status" = 3
+	test ! -s "$$dir/rejected"
+	# Two identical sections remain independently addressable. The first
+	# has no selected packets but retains its section and interface.
+	timeout 10 $(EDITCAP) -F pcapng "$$src" "$$dir/source.ng"
+	cat "$$dir/source.ng" "$$dir/source.ng" >"$$dir/repeated.ng"
+	export_chain "$$dir/repeated.ng" 'frame.number=14'
+	timeout 10 $(TSHARK) -n -r "$$dir/export" -T fields -e frame.section_number -e frame.interface_id -e frame.len |
+	  cmp - <(printf '2\t0\t73\n2\t0\t73\n2\t0\t87\n2\t0\t103\n')
+	timeout 10 $(INSPECT) "$$dir/export" --metadata | jq -es '[.[] | select(.kind=="interface") | [.section,.interface]]==[[0,0],[1,0]]'
+	# An unresolved selected TC in another section refuses the entire set.
+	timeout 10 $(EDITCAP) -F pcapng "$$dir/silence" "$$dir/silence.ng"
+	cat "$$dir/source.ng" "$$dir/silence.ng" >"$$dir/unresolved.ng"
+	reject_chain 19 "$$dir/unresolved.ng" 'dns.flags.truncated'
+	export_chain "$$dir/unresolved.ng" 'frame.number=2'
+	timeout 10 $(TSHARK) -n -r "$$dir/export" -T fields -e frame.number | cmp - <(seq 4)
 
 # Recordings built in the isolated dual-stack guest DNS lab.
 GUESTS ?= examples/resources/dns
