@@ -73,6 +73,10 @@ stage:
 	done
 	sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{examples/cathedral,examples/cathedral/service,integrations/cathedral}/build.omg
 	if test "$(GUEST)" = chromatic; then
+	    for d in clients/cookies protocols/url; do
+	        mkdir -p "$$stage/$$d"
+	        cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
+	    done
 	    mkdir -p "$$stage/Chromatic" "$$stage/examples/chromatic/navigation"
 	    git -C "$$NETWORK/../Chromatic" archive "$(CHROMATIC_REV)" -- source | tar -xC "$$stage/Chromatic"
 	    cp "$$NETWORK/examples/chromatic/"*.omg "$$stage/examples/chromatic/"

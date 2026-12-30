@@ -9,6 +9,8 @@ prepare:
 	@mkdir -p site/guide site/assets
 	mark='../assets/./mark.svg#badge'
 	color=green
+	printf '<p>Continue</p>\n' >site/redirect.html
+	if [[ $$MODE = foreign || $$MODE = broad ]]; then : >"site/$$MODE"; fi
 	if [[ $$MODE = duplicate ]]; then : >site/extra-header; fi
 	if [[ $$MODE = offorigin ]]; then mark='http://other.invalid:18181/assets/mark.svg'; fi
 	if [[ $$MODE = altered ]]; then color=black; fi
@@ -19,14 +21,20 @@ prepare:
 verify:
 	@files=()
 	case "$$MODE" in
-	    allowed|altered) files=(guide/start.html assets/theme.css assets/mark.svg);;
-	    duplicate) files=(guide/start.html assets/theme.css);;
-	    offorigin) files=(guide/start.html);;
+	    allowed|altered) files=(redirect.html guide/start.html assets/theme.css assets/mark.svg);;
+	    duplicate) files=(redirect.html guide/start.html assets/theme.css);;
+	    offorigin) files=(redirect.html guide/start.html);;
+	    foreign|broad) files=(redirect.html);;
 	    refused) ;;
 	    *) exit 1;;
 	esac
 	for file in "$${files[@]}"; do
-	    printf 'GET /%s HTTP/1.1|omega.invalid:18181|200|%s\n' "$$file" "$$(wc -c <"site/$$file")"
+	    path="/$$file"
+	    status=200
+	    cookie=-
+	    if [[ $$file = redirect.html ]]; then path=/entry; status=302; fi
+	    if [[ $$file = assets/theme.css ]]; then cookie=theme=ink; fi
+	    printf 'GET %s HTTP/1.1|omega.invalid:18181|%s|%s|%s\n' "$$path" "$$status" "$$(wc -c <"site/$$file")" "$$cookie"
 	done >expected.log
 	cmp expected.log access.log
 	timeout 12 tshark -r "../$$MODE.pcap" -d tcp.port==18181,http -Y 'http.response.code == 200' \
@@ -35,8 +43,19 @@ verify:
 	    allowed|altered) printf 'text/html\ntext/css\nimage/svg+xml\n';;
 	    duplicate) printf 'text/html\ntext/css,text/plain\n';;
 	    offorigin) printf 'text/html\n';;
-	    refused) ;;
+	    refused|foreign|broad) ;;
 	esac | cmp - types.tsv
+	timeout 12 tshark -r "../$$MODE.pcap" -d tcp.port==18181,http -Y 'http.response.code == 302' \
+	    -T fields -e http.location -e http.set_cookie </dev/null >redirect.tsv
+	{
+	    if [[ $$MODE != refused ]]; then
+	        location='/guide/start.html#document'
+	        scope='/assets/theme.css'
+	        if [[ $$MODE = foreign ]]; then location='http://other.invalid:18181/guide/start.html'; fi
+	        if [[ $$MODE = broad ]]; then scope='/'; fi
+	        printf '%s\ttheme=ink; Path=%s; SameSite=Strict; HttpOnly\n' "$$location" "$$scope"
+	    fi
+	} | cmp - redirect.tsv
 	# Only the initial name should reach the resolver.
 	test "$$(grep -c 'query\[' "../$$MODE-dns.log")" = 1
 	timeout 12 tshark -r "../$$MODE.pcap" -o ip.check_checksum:TRUE -o udp.check_checksum:TRUE -o tcp.check_checksum:TRUE \
