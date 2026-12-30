@@ -22,6 +22,7 @@ check: resolver
 	$(MAKE) -f tests/stun_auth/Makefile
 	$(MAKE) -f tests/ice/Makefile
 	$(MAKE) -f tools/capture/Makefile check
+	$(MAKE) -f tools/segments/Makefile compare
 	$(MAKE) inspect
 	$(MAKE) -f tests/differential/Makefile
 

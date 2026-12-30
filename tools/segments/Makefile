@@ -7,8 +7,8 @@ S := timeout 10 $(D)/segments
 F := tools/capture/selected.pcap
 .PHONY: check build
 
-check: build
-	$(MAKE) check-capture/pcap
+check: build merge-check
+	$(MAKE) check-capture/pcap check-capture/pcapng
 	# Publish complete packets while the producer remains connected.
 	dir=$$(mktemp -d $(D)/live.XXXXXX); mkfifo "$$dir/source"; \
 	  $(S) split "$$dir" 1 256 3 <"$$dir/source" >"$$dir/out" 2>"$$dir/stats" & reader=$$!; \
@@ -67,3 +67,45 @@ build:
 	mkdir -p $(D)
 	timeout 120 $(OMEGA) --check --verify tools/segments/build.omg </dev/null
 	timeout 120 $(OMEGA) build --build-dir $(D) tools/segments/build.omg </dev/null
+
+FIX := tools/segments/fixtures
+MIXED := $(F) $(FIX)/nano.pcap $(FIX)/clocks.pcapng tests/differential/links.pcapng
+MERGECAP ?= mergecap
+TSHARK ?= tshark
+.PHONY: merge-check compare
+merge-check: build
+	(ulimit -s 6144; $(S) merge $(MIXED)) >$(D)/mixed.pcapng 2>$(D)/mixed.log
+	jq -es 'length==10 and .[8]=={"kind":"interface","output":8,"input":3,"section":1,"interface":0} and .[9].inputs==4 and .[9].packets==17' $(D)/mixed.log
+	# Normalized recording is stable when read again, including late IDBs.
+	$(S) merge $(D)/mixed.pcapng >$(D)/again.pcapng 2>$(D)/again.log
+	cmp $(D)/mixed.pcapng $(D)/again.pcapng
+	jq -es 'length==10 and all(.[:9][]; .input==1 and .section==0 and .output==.interface) and .[9].inputs==1 and .[9].packets==17' $(D)/again.log
+	rc=0; $(S) merge tools/inspect/fixtures/section-selection.pcapng >$(D)/untimed 2>/dev/null || rc=$$?; test $$rc = 8; test ! -s $(D)/untimed
+	rc=0; $(S) merge tools/inspect/fixtures/fragments.pcapng >$(D)/unsorted.pcapng 2>$(D)/unsorted.log || rc=$$?; test $$rc = 9
+	tail -1 $(D)/unsorted.log | jq -e '.packets==7'
+	head -c -1 $(FIX)/clocks.pcapng >$(D)/incomplete
+	rc=0; $(S) merge $(D)/incomplete >/dev/null 2>/dev/null || rc=$$?; test $$rc = 5
+	rc=0; $(S) merge $(F) >/dev/full 2>/dev/null || rc=$$?; test $$rc = 7
+	rc=0; $(S) merge $(F) $(D)/absent >$(D)/missing 2>/dev/null || rc=$$?; test $$rc = 3; test ! -s $(D)/missing
+	rc=0; $(S) merge >$(D)/bad 2>/dev/null || rc=$$?; test $$rc = 2
+	# Keep same-format interfaces distinct. Both file and IDB budgets are 32.
+	args=(); for i in {1..32}; do args+=($(F)); done; \
+	  (ulimit -s 6144; $(S) merge "$${args[@]}") >/dev/null 2>$(D)/full.log; \
+	  tail -1 $(D)/full.log | jq -e '.inputs==32 and .packets==96'; \
+	  rc=0; $(S) merge "$${args[@]}" $(F) >$(D)/too-many 2>/dev/null || rc=$$?; test $$rc = 4; test ! -s $(D)/too-many; \
+	  rc=0; $(S) merge "$${args[@]:0:31}" $(FIX)/clocks.pcapng >$(D)/too-many 2>/dev/null || rc=$$?; test $$rc = 4; test ! -s $(D)/too-many
+	# Refuse PCAP flags with no lossless representation in this IDB profile.
+	{ head -c 23 $(F); printf '\x24'; tail -c +25 $(F); } >$(D)/fcs
+	rc=0; $(S) merge $(D)/fcs >$(D)/bad 2>/dev/null || rc=$$?; test $$rc = 6; test ! -s $(D)/bad
+
+compare: merge-check
+	timeout 10 $(MERGECAP) -I none -F pcapng -w $(D)/reference.pcapng $(MIXED)
+	for name in mixed reference; do \
+	  timeout 10 $(TSHARK) -n -r $(D)/$$name.pcapng -T fields -e frame.interface_id -e frame.time_epoch -e frame.len -e frame.cap_len -e frame.encap_type >$(D)/$$name.tsv; \
+	  timeout 10 $(TSHARK) -n -r $(D)/$$name.pcapng -x >$(D)/$$name.raw; \
+	done
+	test "$$(wc -l <$(D)/mixed.tsv)" = 17
+	diff -u $(D)/reference.tsv $(D)/mixed.tsv
+	cmp $(D)/reference.raw $(D)/mixed.raw
+	# A three-way tie is preceded and followed by a one-nanosecond neighbor.
+	sed -n '8,12p' $(D)/mixed.tsv | cut -f1,2 | cmp - <(printf '1\t1.000122999\n2\t1.000123000\n1\t1.000123000\n0\t1.000123000\n1\t1.000123001\n')

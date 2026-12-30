@@ -10,6 +10,7 @@ SRC := tools/capture
 check: build
 	$(MAKE) -f tools/segments/Makefile check
 	timeout 120 $(OMEGA) build --build-dir $(D)/inspect tools/inspect/build.omg </dev/null
+	timeout 10 $(D)/inspect/inspect build/segments/mixed.pcapng | jq -es 'length==17 and .[0].time=={"ticks":"1024","resolution":138,"offset_seconds":"-1"} and .[8].time=={"ticks":"123","resolution":6,"offset_seconds":"1"} and .[15].interface==8 and .[15].time=={"ticks":"3072","resolution":138,"offset_seconds":"1"}'
 	$(C) --offline $(SRC)/loopback.pcap 58322 10 2 </dev/null >$(D)/selected.pcap 2>$(D)/stats
 	cmp $(SRC)/selected.pcap $(D)/selected.pcap
 	grep -Fq '"examined":7,"written":3,"timed_out":false,"received":null,"dropped":null,"interface_dropped":null' $(D)/stats

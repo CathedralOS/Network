@@ -50,3 +50,20 @@ and unknown blocks are omitted.
 This helper rechecks framing and option bounds. The caller's original
 reader must validate the section, interface IDs and packet extents before
 selection. Filtering does not sanitize packet contents, options or padding.
+
+## Comparing capture clocks
+
+[order.omg](order.omg) computes an `Instant` from a classic or PCAPNG
+record via `instant(packet)`. Check `valid` before
+`earlier(@left, @right)`. An untimed record or resolution above 255 gives
+an invalid instant. Comparisons involving either invalid operand return
+false. The caller decides whether clocks can be compared and how to handle
+exact ties. [segments merge](../../tools/segments/) provides one such policy.
+
+The key adds the signed interface offset after dividing ticks into whole
+seconds and a fractional part. A fixed positive bias and a 128-bit sum
+preserve negative results and sums larger than 64 bits. Every valid
+denominator divides 10^127. Eight base-10^16 chunks represent up to 128
+decimal places exactly. Long division uses steps of at most 16 decimal
+or binary places. Each divisor divides the radix, so the remainder can be
+scaled and added to the next quotient chunk without a wide product.

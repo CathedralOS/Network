@@ -1,0 +1,199 @@
+// One record of lookahead per input. Keep its original bytes until emitted.
+use linux.omg;
+use stream.omg;
+use {network_pcap}/pcap.omg;
+use {network_pcap}/fields.omg;
+use {network_pcap}/record.omg as rec;
+use {network_pcapng}/pcapng.omg as ng;
+use {network_pcapng}/order.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+data Source {
+    fd: i32;
+    number: u64;
+    bytes: [u8; 98304];
+    used: u64;
+    base: u64;
+    eof: bool8;
+    classic: bool8;
+    reader: |ng|::Reader;
+    pcap: |pcap|::Reader;
+    ids: [u64; 32];
+    ready: bool8;
+    packet: |rec|::Record;
+    clock: |order|::Instant;
+}
+
+data Origin [copy] {
+    file: u64;
+    section: u64;
+    id: u64;
+    info: |ng|::Interface;
+}
+
+data Catalog {
+    entries: [Origin; 32];
+    count: u64;
+}
+
+machine register_interface(
+    s: @mutable Source,
+    catalog: @mutable Catalog,
+    id: u64,
+    info: |ng|::Interface
+) -> i32 {
+    let index: u64 = catalog.count;
+    let status: i32 = match {
+        index >= 32 || id >= 32 -> 4,
+        _ -> {
+            catalog.entries[index] = Origin {
+                file: s.number,
+                section: s.reader.section,
+                id: id,
+                info: info
+            };
+            catalog.count = index + 1;
+            s.ids[id] = index;
+            1
+        }
+    };
+    status
+}
+
+machine metadata(
+    s: @mutable Source,
+    catalog: @mutable Catalog,
+    before: u64
+) -> i32 {
+    let id: u64 = s.reader.count -| 1;
+    let format: |pcap|::Format = s.pcap.format;
+    let code: i32 = match {
+        s.classic && format.link_flags != 0 -> 6,
+        s.classic -> {
+            let scale: u64 = match format.nanos {
+                true -> 9,
+                false -> 6
+            };
+            let iface: |ng|::Interface = |ng|::Interface {
+                link_type: format.link_type,
+                snaplen: format.snaplen,
+                resolution: scale,
+                offset_seconds: 0
+            };
+            register_interface(s, catalog, 0, iface)
+        },
+        s.reader.count > before && id < 32 -> {
+            let iface: |ng|::Interface = s.reader.interfaces[id];
+            register_interface(s, catalog, id, iface)
+        },
+        _ -> 1
+    };
+    code
+}
+
+machine current(
+    s: @mutable Source,
+    packet: |rec|::Record
+) -> i32 {
+    let stamp: |order|::Instant = |order|::instant(packet);
+    let code: i32 = match {
+        !stamp.valid -> 8,
+        s.ready && |order|::earlier(@stamp, @s.clock) -> 9,
+        _ -> {
+            s.clock = stamp;
+            s.packet = packet;
+            s.ready = true;
+            0
+        }
+    };
+    code
+}
+
+machine position(
+    s: @Source
+) -> u64 {
+    transition s.classic {
+        true -> s.pcap.position,
+        false -> s.reader.position
+    }
+}
+
+machine fill(
+    s: @mutable Source
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead + |io|::StandardInput
+{
+    let next: u64 = position(s);
+    let used: u64 = s.used;
+    let drop: u64 = next -| s.base;
+    let left: u64 = used -| drop;
+    let code: i32 = match {
+        next < s.base || drop > used || used > 98304 || left >= 98304 -> 4,
+        _ -> {
+            match drop != 0 && left != 0 {
+                true -> |stream|::shift(@mutable s.bytes[..used], drop, 0),
+                false -> {}
+            };
+            let n: i64 = |linux|::Bytes::read(s.fd, @mutable s.bytes[left..]);
+            match {
+                n < 0 || n as u64 > 98304 - left -> 3,
+                _ -> {
+                    s.base = next;
+                    s.used = left + (n as u64);
+                    s.eof = n == 0;
+                    1
+                }
+            }
+        }
+    };
+    code
+}
+
+machine advance(
+    s: @mutable Source,
+    catalog: @mutable Catalog
+) -> i32
+    reaches |files|::FilesystemContentRead + |io|::StandardInput
+    blocks?
+    terminates?
+{
+    let used: u64 = s.used;
+    let before: u64 = s.reader.count;
+    let step: i32 = match {
+        used > 98304 -> 4,
+        _ -> {
+            match position(s) == 0 && used >= 4 {
+                true -> {
+                    s.classic = |fields|::word(@s.bytes[..used], 0, false) != 0x0a0d0d0a;
+                },
+                false -> {}
+            };
+            let packet: |rec|::Record = match s.classic {
+                true -> |pcap|::read_window(@mutable s.pcap, @s.bytes[..used], s.base),
+                false -> |ng|::read_window(@mutable s.reader, @s.bytes[..used], s.base)
+            };
+            match packet.status {
+                |rec|::Status::Metadata -> metadata(s, catalog, before),
+                |rec|::Status::Packet -> current(s, packet),
+                |rec|::Status::Invalid -> 5,
+                |rec|::Status::Unsupported -> 6,
+                |rec|::Status::Limit -> 4,
+                _ ->
+                    match {
+                        !s.eof -> blocks? fill(s),
+                        packet.status == |rec|::Status::End -> {
+                            s.ready = false;
+                            0
+                        },
+                        _ -> 5
+                    }
+            }
+        }
+    };
+    transition {
+        step == 1 -> blocks? advance(s, catalog),
+        _ -> step
+    }
+}

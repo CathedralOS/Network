@@ -126,3 +126,33 @@ inspection are outside the timed commands.
 These timings vary widely. [segments join](../../tools/segments/) handles
 only classic PCAP inputs with identical global headers and reads one file
 at a time. Mergecap supports additional formats and merge policies.
+
+## Timestamp-ordered mixed merge
+
+Run `make -f benchmarks/capture/Makefile ordered` with GNU time, mergecap,
+TShark and jq. Allow about 100 MiB free. The four inputs include classic
+PCAP in both byte orders, opposite-endian PCAPNG sections and nine output
+interfaces. The target repeats one packet 32,768 times in each of the
+three [clock recordings](../../tools/segments/fixtures/). These packets
+all represent 1.000123 seconds. The remaining 14 packets include times
+one nanosecond before and after that instant. Every source is sorted.
+
+One run on the shared Linux x86-64 worker with Wireshark 4.4.19 produced
+the following times. The processes read the same inputs and write separate
+PCAPNG outputs. Timings include startup and exclude input construction
+and output checks. The final output pair was compared for all 98,318
+timestamps, interface IDs, captured and original lengths, encapsulations,
+TShark packet hex dumps and inspect UDP port projections.
+
+| Run | Tool | Wall s | User s | System s | Peak KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | segments merge | 0.07 | 0.03 | 0.02 | 3200 |
+| 1 | mergecap -I none | 0.02 | 0.02 | 0.00 | 15228 |
+| 2 | segments merge | 0.08 | 0.03 | 0.03 | 3200 |
+| 2 | mergecap -I none | 0.05 | 0.02 | 0.01 | 15252 |
+| 3 | segments merge | 0.11 | 0.05 | 0.02 | 3200 |
+| 3 | mergecap -I none | 0.04 | 0.02 | 0.01 | 15156 |
+
+These short, tie-heavy runs show the cost of this workload only. The
+[normalized merge](../../tools/segments/) accepts at most 32 interfaces
+and omits optional annotations.
