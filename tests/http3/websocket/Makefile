@@ -6,9 +6,12 @@ OMEGA ?= omega
 PYTHON ?= python3
 OUT := build/ws3
 SRC := tests/http3/websocket
+PROGRAM ?= websocket
+EXPECTED_BINDS ?= 1
 SCENARIOS ?= ok credit omit zero untrusted redirect declared extension accept silent cancel oversize masked partial utf8 badtext big remote
 .PHONY: check compile peers trace
 check: compile
+	$(MAKE) -f $(SRC)/Makefile browser
 	$(MAKE) -f $(SRC)/Makefile peers
 
 compile:
@@ -47,7 +50,7 @@ peers:
 	            sleep .02
 	        done
 	        grep -qx ready peer.log || { cat peer.log; exit 1; }
-	        timeout 10 $(TRACE) ../websocket "$$PWD/$$trust" "$$family$$mode" </dev/null || { code=$$?; cat peer.log; exit "$$code"; }
+	        timeout 10 $(TRACE) ../$(PROGRAM) "$$PWD/$$trust" "$$family$$mode" </dev/null || { code=$$?; cat peer.log; exit "$$code"; }
 	        sleep .03
 	        kill "$$server"; wait "$$server" || :
 	        server=
@@ -57,10 +60,11 @@ peers:
 	              /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ }
 	              /connect\(.*sa_family=AF_INET/ { bad=1 }
 	              /sendto\(.*sa_family=AF_INET/ && !/htons\(35461\)/ { bad=1 }
-	              END { exit (bad || bound!=1 || closed!=1) }
+	              END { exit (bad || bound!=$(EXPECTED_BINDS) || closed!=$(EXPECTED_BINDS)) }
 	            ' trace.log
 	        fi
 	        case "$$mode" in
+	            browser) printf "ready\nh3\npage\nh3\nconnect\ntext\nclose\nfin\nh3\npage\nh3\npage\n" | diff -u - peer.log ;;
 	            untrusted) if grep -qx connect peer.log; then exit 1; fi ;;
 	            remote) printf "ready\nh3\nconnect\ntext\nclose\nfin\n" | diff -u - peer.log ;;
 	            omit|zero) printf "ready\nh3\n" | diff -u - peer.log ;;
@@ -70,3 +74,9 @@ peers:
 	        esac
 	    done
 	done
+
+.PHONY: browser
+browser:
+	timeout 180 $(OMEGA) --check --verify $(SRC)/browser/build.omg </dev/null
+	timeout 180 $(OMEGA) build --build-dir build/browse $(SRC)/browser/build.omg </dev/null
+	$(MAKE) -f $(SRC)/Makefile peers SCENARIOS=browser OUT=build/browse PROGRAM=socket_browser EXPECTED_BINDS=4

@@ -30,3 +30,12 @@ UDP destination port even after three invalid grants.
 
 The make target compares the independent event transcript with the
 expected ordering. A successful client exit alone is insufficient.
+
+## Browser session
+
+Run `make -f tests/http3/websocket/Makefile browser` to verify both
+families in the same isolated namespace. For bind and close evidence
+pass `TRACE='strace -qq -e bind,close,connect,sendto -o trace.log'`.
+The [client](browser/main.omg) opens three page connections and one
+CONNECT socket per family. The peer sees a page, the accepted tunnel
+and two more pages. All refusal cases must leave that transcript intact.
