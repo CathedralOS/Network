@@ -1,0 +1,129 @@
+use views/large/bytes.omg as content;
+use views/large/http.omg;
+use views/objects.omg as output;
+use output.omg as lines;
+use {network_streams}/h2_windows.omg as windows;
+use {network_streams}/h2_objects.omg as decoder;
+use {network_streams}/objects.omg;
+use {network_tcp_observe}/ranges.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+data Selection {
+    number: u64;
+    count: u64;
+    bytes: u64;
+    parts: [|objects|::Part; 65536];
+}
+
+// Only the large HTTP/2 mode reserves a frame buffer. Its size covers
+// one 24-bit HTTP/2 payload and the 9-byte header, independent of TCP size.
+public machine emit(
+    file: |fs|::File,
+    spans: @[|ranges|::Range],
+    index: @|ranges|::Index,
+    first: u64,
+    selection: u64
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |io|::StandardOutput
+{
+    mutable reader: |windows|::Reader = |windows|::start(index.forward.extent, index.reverse.extent);
+    mutable catalog: |objects|::Catalog;
+    mutable selected: Selection;
+    selected.number = selection;
+    let result: i32 = match |pages|::allocate_zeroed::<u8>(|windows|::FRAME_CAPACITY) {
+        |pages|::ZeroedAllocation::Failed -> 4,
+        |pages|::ZeroedAllocation::Ready { storage } -> {
+            mutable pages: |pages|::PageBuffer<u8> = move storage;
+            let buffer: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable pages);
+            let status: i32 = blocks? collect(file, spans, @mutable reader, @mutable catalog, @mutable selected, buffer, 131073);
+            |pages|::release_plain::<u8>(move pages);
+            status
+        }
+    };
+    mutable line: |lines|::Line;
+    let count: u64 = selected.count;
+    transition {
+        result != 0 -> result,
+        selection == 0 -> |output|::rows(@catalog, first, @mutable line, 0),
+        selection > catalog.count || selection > 64 -> 11,
+        count > 65536 || count != catalog.rows[selection - 1].external_parts || selected.bytes != catalog.rows[selection - 1].length -> 10,
+        _ -> blocks? |http|::parts(file, spans, @selected.parts[..count], 0)
+    }
+}
+
+machine collect(
+    file: |fs|::File,
+    spans: @[|ranges|::Range],
+    reader: @mutable |windows|::Reader,
+    catalog: @mutable |objects|::Catalog,
+    selected: @mutable Selection,
+    buffer: @mutable [u8],
+    budget: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by budget
+{
+    let extent: u64 = match reader.reverse {
+        true -> reader.responses,
+        false -> reader.requests
+    };
+    let offset: u64 = reader.offset;
+    let status: i32 = match {
+        reader.status == |objects|::OK -> 0,
+        reader.status == |objects|::LIMIT || budget == 0 || buffer.length < 9 -> 4,
+        reader.status != |objects|::MORE || extent -| offset < 9 -> 10,
+        _ -> {
+            let head: bool8 = blocks? |content|::read(file, spans, reader.reverse, offset, @mutable buffer[..9]);
+            let size: u64 = |windows|::required(reader, @buffer[..9]);
+            match {
+                !head -> 3,
+                size < 9 || size > buffer.length -> 10,
+                _ -> {
+                    let filled: bool8 = blocks? |content|::read(file, spans, reader.reverse, offset +| 9, @mutable buffer[9..size]);
+                    match filled {
+                        false -> 3,
+                        true -> {
+                            let event: |decoder|::Event = |windows|::feed(reader, catalog, @buffer[..size]);
+                            retain(selected, catalog, event)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    transition {
+        status != 0 || reader.status == |objects|::OK || budget == 0 -> status,
+        _ -> blocks? collect(file, spans, reader, catalog, selected, buffer, budget - 1)
+    }
+}
+
+// Keep unpadded response ranges only for the requested object. A later
+// failure in any stream still prevents all output.
+machine retain(
+    selected: @mutable Selection,
+    catalog: @|objects|::Catalog,
+    event: |decoder|::Event
+) -> i32 {
+    let ordinal: u64 = selected.number;
+    let slot: u64 = selected.count;
+    let status: i32 = match {
+        event.status == |objects|::LIMIT -> 4,
+        event.status != |objects|::OK && event.status != |objects|::MORE -> 10,
+        ordinal == 0 || ordinal > 64 || ordinal > catalog.count || event.stream == 0 -> 0,
+        catalog.rows[ordinal - 1].stream != event.stream -> 0,
+        slot >= 65536 -> 4,
+        _ -> {
+            selected.parts[slot] = event.part;
+            selected.count = slot + 1;
+            selected.bytes = selected.bytes +| (event.part.end -| event.part.start);
+            0
+        }
+    };
+    status
+}

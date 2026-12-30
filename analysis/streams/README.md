@@ -336,6 +336,25 @@ This is a conservative export profile. It does not check flow control,
 apply SETTINGS limits across directions, validate full URI grammar or
 decode content encodings.
 
+### HTTP/2 in external storage
+
+Use [h2_windows.omg](h2_windows.omg) after verifying complete TCP coverage
+in both directions. The [host adapter](../../tools/inspect/views/large/http2.omg)
+shows the full loop. Initialize `start(requests, responses)` with lengths.
+While the reader reports `objects.MORE`, use `reverse` and `offset` to
+choose the next position. Call `required` with the next nine bytes.
+A zero size means the input cannot supply a complete frame. Feed exactly
+the requested bytes, including the 24-byte preface on the first call.
+
+Each nonempty server DATA event supplies a stream ID and an unpadded
+range in the server direction. Keep the ranges of interest in order.
+Only final `objects.OK` permits use of the catalog and these ranges.
+`external_parts` holds the count for each object. The inline `count`
+and `parts` belong to the retained profile. A single direction permits
+65,536 frames and 2,147,483,647 TCP bytes. The same header, HPACK and
+declared length checks apply as in the retained profile. In particular,
+an explicit Content-Length must fit the 16 MiB field profile.
+
 ## Streaming HTTP/2 frame events
 
 `h2_timeline.omg` accepts SYN-anchored ordered segments on a chosen port.
