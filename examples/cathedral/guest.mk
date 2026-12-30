@@ -14,7 +14,7 @@ endif
 # staged application. Each utility exercises its own acceptance boundary.
 define build_harness
 	timeout 300 "$$OMEGA_BIN" build --target linux_x86_64 --build-dir build/host/harness tools/boot/harness/build.omg </dev/null
-	harness=build/host/harness/cathedral_harness
+	harness="$$PWD/build/host/harness/cathedral_harness"
 	timeout 60 "$$harness" --self-test </dev/null
 endef
 
