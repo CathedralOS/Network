@@ -1,5 +1,7 @@
 # MQTT 3.1.1
 
+For level 5, use the [MQTT 5 reader and client writers](v5/).
+
 Import `{network_mqtt}/wire.omg` and call `read` on a contiguous prefix of
 one direction of a stream. Check `status` before using fields. On `Complete`
 advance by exactly `extent`. On `Short` keep the prefix, append bytes and
