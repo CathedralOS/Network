@@ -49,6 +49,31 @@ affect elapsed time. TShark also checks both checksums and exposes
 two extra columns. TCP desegmentation is disabled for this comparison.
 These results cover one long connection with a short ACK history.
 
+## Follow an acknowledged transfer
+
+```sh
+make -f tests/benchmarks/capture/Makefile acked
+make -f tests/benchmarks/capture/Makefile acked-peer
+```
+
+The first command needs about 4.1 GiB free under `TMPDIR`. It compares
+both exported directions with expected bytes for PCAP and PCAPNG,
+one capture at a time. A marker at offset 4,295,000,064 distinguishes
+the last block from the first cycle. The second command pipes the same
+PCAP to TShark, then validates each block of the hex dump. It needs
+several GiB of RAM and sets a 7.5 GiB virtual address limit. CI uses
+short transfers plus [refusal cases](acked.mk) and the existing
+[Linux stalled receiver](../../differential/tcp-coverage.mk).
+
+On a shared Linux x86-64 worker, both exports of 4,295,032,832 bytes
+passed with 6,020 KiB peak reader RSS. PCAP used 3.22 s user and 1.93 s
+system CPU. PCAPNG used 3.34 s and 2.59 s. TShark 4.4.19 followed
+131,074 blocks and the one-byte reply at 4,493,352 KiB peak RSS, 13.86 s
+user and 13.68 s system CPU. The inspector revisits a seekable file
+and writes binary output for one direction per pass. TShark reads a
+pipe once and renders both directions as text. The reader metrics
+exclude the generator, temporary file storage and output comparison.
+
 ## Stream field cost
 
 Use GNU time and jq. A prior inspector with the byte-sized event
