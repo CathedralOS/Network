@@ -84,12 +84,24 @@ package-reader:
 # from the compiler and library used for ordinary Network builds.
 export GUEST_OMEGA
 export CATHEDRAL
-.PHONY: verify-reader
-verify-reader:
+.PHONY: verify-reader verify-chat
+verify-reader verify-chat:
 	@export LC_ALL=C
 	test "$$(id -u)" != 0
 	test -c /dev/net/tun
-	for tool in git ip unshare timeout objdump tshark "$${DNSMASQ:-dnsmasq}" "$${NGINX_BIN:-nginx}"; do
+	case "$@" in
+	    verify-chat)
+	        profile=(GUEST=streams DATAGRAM=1 CHAT=1)
+	        cathedral_rev=6fc011b44ab36de69e11712d486684b43dc1a948
+	        peers=()
+	        ;;
+	    verify-reader)
+	        profile=(GUEST=resources SEPARATE_READER=1)
+	        cathedral_rev=7298e36820cf19183926083de30a79b0edeaab95
+	        peers=("$${NGINX_BIN:-nginx}")
+	        ;;
+	esac
+	for tool in git ip unshare timeout objdump tshark "$${DNSMASQ:-dnsmasq}" "$${peers[@]}"; do
 	    command -v "$$tool" >/dev/null
 	done
 	for path in "$$QEMU" "$$OVMF" "$$LLVM_BIN" "$$GUEST_OMEGA"; do
@@ -102,7 +114,6 @@ verify-reader:
 	export OMEGA_BIN="$$GUEST_OMEGA/target/release/omega" OMEGA_LIBRARY_ROOT="$$GUEST_OMEGA/source/library"
 	test -x "$$OMEGA_BIN" && test -d "$$OMEGA_LIBRARY_ROOT"
 	export PATH="$$(dirname "$$OMEGA_BIN"):$$PATH"
-	cathedral_rev=7298e36820cf19183926083de30a79b0edeaab95
 	git -C "$$CATHEDRAL" cat-file -e "$$cathedral_rev^{commit}"
 	network_changes=$$(git status --porcelain --untracked-files=normal)
 	test -z "$$network_changes"
@@ -120,5 +131,5 @@ verify-reader:
 	cd "$$NETWORK"
 	timeout 360 "$$OMEGA_BIN" build --build-dir build/inspect tools/inspect/build.omg </dev/null
 	for family in 4 6; do
-	    timeout 2400 $(MAKE) --no-print-directory -f examples/cathedral/Makefile tap GUEST=resources SEPARATE_READER=1 IP_VERSION="$$family" 2>&1 | tee "$$LAB/reader-$$family.log"
+	    timeout 2400 $(MAKE) --no-print-directory -f examples/cathedral/Makefile tap "$${profile[@]}" IP_VERSION="$$family" 2>&1 | tee "$$LAB/reader-$$family.log"
 	done

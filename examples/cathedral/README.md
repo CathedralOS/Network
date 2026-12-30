@@ -89,7 +89,7 @@ the guest captures. The [sample check](Makefile) exports just the
 required Cathedral packages at the sibling's HEAD to a temporary directory,
 creates a detached snapshot there and runs `--check --verify` on the staged
 app. It does not change the source checkout. CI checks Cathedral revision
-`cca8bf49a568db15db102940f8e359f5017e2a3a` this way. CI also checks
+`6fc011b44ab36de69e11712d486684b43dc1a948` this way. CI also checks
 the direct sibling build, runs Cathedral's broker tests and builds all
 six host utilities and their native self-tests in a fresh archive. Use the
 same sibling names and revision for the commands below.
@@ -106,6 +106,7 @@ make -f examples/cathedral/Makefile check GUEST=streams IDLE=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams TAIL=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams ACCEPT=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams DATAGRAM=1 IP_VERSION=6
+make -f examples/cathedral/Makefile check GUEST=streams DATAGRAM=1 CHAT=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams SNTP=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams SNTP=1 CLOCK_TOKEN=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams MQTT=1 IP_VERSION=6
@@ -205,7 +206,7 @@ export NETWORK="$PWD"
 export LAB="$(mktemp -d)"
 export QEMU OVMF LLVM_BIN
 git clone https://github.com/CathedralOS/Cathedral.git "$LAB/Cathedral"
-git -C "$LAB/Cathedral" switch --detach cca8bf49a568db15db102940f8e359f5017e2a3a
+git -C "$LAB/Cathedral" switch --detach 6fc011b44ab36de69e11712d486684b43dc1a948
 git clone https://github.com/CathedralOS/Omega.git "$LAB/Omega"
 cd "$LAB/Omega"
 git fetch origin e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2
