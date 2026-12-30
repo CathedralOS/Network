@@ -1,0 +1,311 @@
+// Passive links in capture order. Correlate full 96-bit transaction IDs
+// inside one oriented UDP flow. No packet here grants a relay permission.
+use events.omg;
+use {network_turn}/wire.omg;
+
+public data Context [copy] {
+    # 1 packet: u64;
+    # 2 flow: u64;
+    # 3 from_server: bool8;
+    # 4 timed: bool8;
+    # 5 ticks: u64;
+    # 6 channel_ticks: u64;
+}
+
+public data Status [copy] {
+    # 1 case Observation;
+    # 2 case Pending;
+    # 3 case Matched;
+    # 4 case Unmatched;
+    # 5 case Ambiguous;
+    # 6 case RepeatedResponse;
+    # 7 case WrongDirection;
+    # 8 case LinkedChannel;
+    # 9 case UnknownChannel;
+    # 10 case Limit;
+}
+
+public data Evidence [copy] {
+    # 1 status: Status;
+    # 2 request: u64;
+    # 3 response: u64;
+    # 4 has_delay: bool8;
+    # 5 delay_ticks: u64;
+    # 6 channel_number: u16;
+    # 7 peer_port: u16;
+}
+
+data Transaction [copy] {
+    context: Context;
+    id_high: u32;
+    id_low: u64;
+    method: u16;
+    response: u64;
+    ambiguous: bool8;
+    channel_number: u16;
+    peer_port: u16;
+}
+
+data Binding [copy] {
+    flow: u64;
+    channel_number: u16;
+    peer_port: u16;
+    request: u64;
+    response: u64;
+    start: u64;
+    latest: u64;
+}
+
+public data Timeline {
+    transactions: [Transaction; 8192];
+    bindings: [Binding; 1024];
+    count: u64;
+    limited: bool8;
+}
+
+public machine observe(
+    history: @mutable Timeline,
+    context: Context,
+    message: |events|::Message
+) -> Evidence {
+    let request: bool8 = message.kind == |events|::Kind::Request;
+    let response: bool8 = message.kind == |events|::Kind::Success || message.kind == |events|::Kind::Error;
+    let result: Evidence = match {
+        context.packet == 0 || context.flow == 0 || history.limited -> Evidence { status: Status::Limit, .. },
+        message.kind == |events|::Kind::ChannelData -> channel(history, context, message.channel_number),
+        !request && !response -> Evidence { .. },
+        request == context.from_server -> Evidence { status: Status::WrongDirection, .. },
+        _ -> {
+            let method: u16 = message.message_type & 0xfeef;
+            let key: u64 = (context.flow *% 0x9e3779b97f4a7c15) ^ ((message.id_high as u64) *% 0xbf58476d1ce4e5b9) ^ message.id_low ^ (method as u64);
+            let mixed: u64 = (key ^ (key >> 32)) *% 0x94d049bb133111eb;
+            let start: u64 = (mixed ^ (mixed >> 29)) % 8192;
+            let slot: u64 = locate(history, context.flow, message, method, start, 64);
+            match {
+                slot >= 8192 -> Evidence { status: Status::Limit, .. },
+                history.transactions[slot].context.packet == 0 && !request -> Evidence { status: Status::Unmatched, .. },
+                history.transactions[slot].context.packet == 0 -> {
+                    let peer: u16 = match message.peer_count == 1 {
+                        true -> message.peer_port,
+                        false -> 0
+                    };
+                    history.transactions[slot] = Transaction {
+                        context: context,
+                        id_high: message.id_high,
+                        id_low: message.id_low,
+                        method: method,
+                        channel_number: message.channel_number,
+                        peer_port: peer,
+                        ..
+                    };
+                    match method == |wire|::CHANNEL_BIND && message.channel_number != 0 {
+                        true -> reserve(history, context, message.channel_number),
+                        false -> {}
+                    };
+                    match history.limited {
+                        true -> Evidence { status: Status::Limit, .. },
+                        false -> Evidence { status: Status::Pending, request: context.packet, .. }
+                    }
+                },
+                request -> {
+                    history.transactions[slot].ambiguous = true;
+                    match method == |wire|::CHANNEL_BIND || method == |wire|::ALLOCATE || method == |wire|::REFRESH {
+                        true -> clear(history, context.flow, 0),
+                        false -> {}
+                    };
+                    Evidence { status: Status::Ambiguous, .. }
+                },
+                _ -> complete(history, context, message, slot)
+            }
+        }
+    };
+    match result.status == Status::Limit {
+        true -> {
+            history.limited = true;
+        },
+        false -> {}
+    };
+    result
+}
+
+machine locate(
+    history: @Timeline,
+    flow: u64,
+    message: |events|::Message,
+    method: u16,
+    slot: u64,
+    remaining: u64
+) -> u64
+    requires slot < 8192
+    terminates by remaining
+{
+    let entry: Transaction = history.transactions[slot];
+    transition {
+        entry.context.packet == 0 -> slot,
+        entry.context.flow == flow && entry.method == method && entry.id_high == message.id_high && entry.id_low == message.id_low -> slot,
+        remaining <= 1 -> 8192,
+        _ -> locate(history, flow, message, method, (slot + 1) % 8192, remaining - 1)
+    }
+}
+
+machine complete(
+    history: @mutable Timeline,
+    context: Context,
+    message: |events|::Message,
+    slot: u64
+) -> Evidence
+    requires slot < 8192
+{
+    let entry: Transaction = history.transactions[slot];
+    let ordered: bool8 = entry.context.timed && context.timed && entry.context.ticks <= context.ticks;
+    let delay: u64 = match ordered {
+        true -> context.ticks -| entry.context.ticks,
+        false -> 0
+    };
+    let success: bool8 = message.kind == |events|::Kind::Success;
+    let result: Evidence = match {
+        entry.ambiguous -> Evidence { status: Status::Ambiguous, .. },
+        entry.response > 0 -> Evidence {
+                status: Status::RepeatedResponse,
+                request: entry.context.packet,
+                response: entry.response,
+                ..
+            },
+        _ -> {
+            history.transactions[slot].response = context.packet;
+            match {
+                success && entry.method == |wire|::ALLOCATE -> clear(history, context.flow, 0),
+                success && entry.method == |wire|::REFRESH && message.lifetime_present && message.lifetime == 0 -> clear(history, context.flow, 0),
+                success && entry.method == |wire|::CHANNEL_BIND && entry.channel_number != 0 -> {
+                    let active: bool8 = ordered && entry.peer_port != 0 && (context.channel_ticks == 0 || delay < context.channel_ticks);
+                    let binding_slot: u64 = find(history, context.flow, entry.channel_number, 0);
+                    match active && binding_slot < 1024 && history.bindings[binding_slot].request == entry.context.packet {
+                        true -> {
+                            history.bindings[binding_slot].response = context.packet;
+                            history.bindings[binding_slot].latest = context.ticks;
+                            history.bindings[binding_slot].peer_port = entry.peer_port;
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            };
+            match history.limited {
+                true -> Evidence { status: Status::Limit, .. },
+                false ->
+                    Evidence {
+                        status: Status::Matched,
+                        request: entry.context.packet,
+                        response: context.packet,
+                        has_delay: ordered,
+                        delay_ticks: delay,
+                        channel_number: entry.channel_number,
+                        peer_port: entry.peer_port
+                    }
+            }
+        }
+    };
+    result
+}
+
+machine find(
+    history: @Timeline,
+    flow: u64,
+    number: u16,
+    binding_index: u64
+) -> u64
+    terminates by 1024u64 -| binding_index
+{
+    transition {
+        binding_index >= 1024 || binding_index >= history.count -> 1024,
+        history.bindings[binding_index].flow == flow && history.bindings[binding_index].channel_number == number -> binding_index,
+        _ -> find(history, flow, number, binding_index + 1)
+    }
+}
+
+// Reserve on the request. A newer bind or deletion cancels this
+// reservation, even if an older success arrives afterwards.
+machine reserve(
+    history: @mutable Timeline,
+    context: Context,
+    number: u16
+) {
+    let previous: u64 = find(history, context.flow, number, 0);
+    let slot: u64 = match previous < 1024 {
+        true -> previous,
+        false -> history.count
+    };
+    match {
+        slot >= 1024 -> {
+            history.limited = true;
+        },
+        _ -> {
+            history.bindings[slot] = Binding {
+                flow: context.flow,
+                channel_number: number,
+                request: context.packet,
+                start: context.ticks,
+                ..
+            };
+            match previous == 1024 {
+                true -> {
+                    history.count = history.count +| 1;
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine clear(
+    history: @mutable Timeline,
+    flow: u64,
+    binding_index: u64
+)
+    terminates by 1024u64 -| binding_index
+{
+    match binding_index < 1024 && binding_index < history.count && history.bindings[binding_index].flow == flow {
+        true -> {
+            history.bindings[binding_index].request = 0;
+            history.bindings[binding_index].response = 0;
+        },
+        false -> {}
+    };
+    transition {
+        binding_index >= 1024 || binding_index >= history.count -> {},
+        _ -> clear(history, flow, binding_index + 1)
+    }
+}
+
+machine channel(
+    history: @mutable Timeline,
+    context: Context,
+    number: u16
+) -> Evidence {
+    let slot: u64 = find(history, context.flow, number, 0);
+    let linked: Evidence = match slot < 1024 {
+        false -> Evidence { status: Status::UnknownChannel, .. },
+        true -> {
+            let binding: Binding = history.bindings[slot];
+            let expired: bool8 = context.channel_ticks > 0 && context.ticks -| binding.start >= context.channel_ticks;
+            match {
+                binding.response == 0 || !context.timed || context.ticks < binding.latest || expired -> {
+                    history.bindings[slot].response = 0;
+                    Evidence { status: Status::UnknownChannel, .. }
+                },
+                _ -> {
+                    history.bindings[slot].latest = context.ticks;
+                    Evidence {
+                        status: Status::LinkedChannel,
+                        request: binding.request,
+                        response: binding.response,
+                        channel_number: number,
+                        peer_port: binding.peer_port,
+                        ..
+                    }
+                }
+            }
+        }
+    };
+    linked
+}

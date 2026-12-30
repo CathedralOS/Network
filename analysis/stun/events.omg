@@ -1,0 +1,142 @@
+// Classify one UDP payload selected by the caller. The packet host can
+// keep strict default-port detection. This reader also accepts an explicit
+// service port from a consumer. No keys or credential fields are retained.
+use {network_dissector}/udp.omg as ext;
+use {network_internet}/bytes.omg as be;
+use {network_turn}/channel.omg;
+use {network_turn}/wire.omg;
+use observe.omg;
+use relay.omg;
+
+public data Kind [copy] {
+    # 1 case Other;
+    # 2 case Request;
+    # 3 case Success;
+    # 4 case Error;
+    # 5 case Indication;
+    # 6 case ChannelData;
+    # 7 case Short;
+    # 8 case Invalid;
+    # 9 case Unsupported;
+    # 10 case Limit;
+}
+
+public data Message [copy] {
+    # 1 kind: Kind;
+    # 2 message_type: u16;
+    # 3 id_high: u32;
+    # 4 id_low: u64;
+    # 5 channel_number: u16;
+    # 6 data_bytes: u64;
+    # 7 lifetime_present: bool8;
+    # 8 lifetime: u64;
+    # 9 peer_count: u64;
+    # 10 peer_port: u16;
+    # 11 error: u16;
+}
+
+public machine read(
+    declared: u64,
+    bytes: @[u8]
+) -> Message {
+    let first: u16 = match bytes.length >= 2 {
+        true -> |be|::word(bytes, 0),
+        false -> 0
+    };
+    let channel_data: bool8 = |channel|::valid(first);
+    let stun: bool8 = |observe|::recognizes(bytes);
+    let typed: Message = match {
+        bytes.length > declared -> Message { kind: Kind::Invalid, .. },
+        bytes.length < declared -> Message { kind: Kind::Short, .. },
+        channel_data -> {
+            let body: |wire|::Span = |channel|::read(bytes, first);
+            match {
+                bytes.length > 4096 -> Message { kind: Kind::Limit, .. },
+                body.start != 0 -> Message {
+                        kind: Kind::ChannelData,
+                        channel_number: first,
+                        data_bytes: body.length,
+                        ..
+                    },
+                _ -> Message { kind: Kind::Invalid, .. }
+            }
+        },
+        stun && bytes.length >= 8 -> control(first, bytes),
+        _ -> Message { .. }
+    };
+    typed
+}
+
+machine control(
+    first: u16,
+    bytes: @[u8]
+) -> Message
+    requires bytes.length >= 8
+{
+    mutable common: |ext|::Evidence = |observe|::decode(bytes.length, bytes);
+    let extra: |ext|::Evidence = |relay|::extend(@mutable common, bytes);
+    let kind: Kind = match {
+        common.status == |ext|::Status::Limit -> Kind::Limit,
+        common.status == |ext|::Status::Short -> Kind::Short,
+        common.status == |ext|::Status::Unsupported -> Kind::Unsupported,
+        common.status != |ext|::Status::Complete -> Kind::Invalid,
+        (first & 0x110) == 0 -> Kind::Request,
+        (first & 0x110) == 0x10 -> Kind::Indication,
+        (first & 0x110) == 0x100 -> Kind::Success,
+        _ -> Kind::Error
+    };
+    mutable result: Message = Message { kind: kind, message_type: first, .. };
+    match common.status == |ext|::Status::Complete && bytes.length >= 20 {
+        true -> {
+            result.id_high = |be|::dword(bytes, 8);
+            result.id_low = ((|be|::dword(bytes, 12) as u64) << 32) | (|be|::dword(bytes, 16) as u64);
+            collect(@mutable result, @common, false, 0);
+            collect(@mutable result, @extra, true, 0);
+        },
+        false -> {}
+    };
+    result
+}
+
+machine collect(
+    result: @mutable Message,
+    fields: @|ext|::Evidence,
+    extended: bool8,
+    field_index: u64
+)
+    terminates by |ext|::CAPACITY -| field_index
+{
+    match field_index < |ext|::CAPACITY && field_index < fields.count {
+        true -> {
+            let field: |ext|::Field = fields.fields[field_index];
+            match {
+                !extended && field.code == 11 && field.value <= 6 -> {
+                    result.error = (field.value as u16) * 100;
+                },
+                !extended && field.code == 12 && field.value <= 99 -> {
+                    result.error = result.error +| (field.value as u16);
+                },
+                extended && field.code == 7 && field.value <= 65535 -> {
+                    result.peer_count = result.peer_count +| 1;
+                    result.peer_port = field.value as u16;
+                },
+                extended && field.code == 11 -> {
+                    result.lifetime_present = true;
+                    result.lifetime = field.value;
+                },
+                extended && field.code == 14 -> {
+                    result.data_bytes = field.value;
+                },
+                extended && field.code == 15 && field.value <= 65535 -> {
+                    result.channel_number = field.value as u16;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        field_index >= |ext|::CAPACITY || field_index >= fields.count -> {},
+        _ -> collect(result, fields, extended, field_index + 1)
+    }
+}

@@ -2,9 +2,14 @@
 
 The [client](../../clients/turn/) uses this narrow RFC 8656 wire profile.
 Encode Allocate, Refresh, CreatePermission, ChannelBind and Send indications. Decode
-401 challenges, authenticated-response layouts and Data indications. Read
+401 challenges, 438 responses to those four control methods,
+authenticated-response layouts and Data indications. Read
 only `valid` messages. Validate integrity with the expected key and ID in
 the client before using control data. A fingerprint detects corruption.
+Allocate errors share a message type. Check `error` for 401 or 438 before
+interpreting the challenge. A syntactically valid 438 may lack integrity.
+Only [the client](../../clients/turn/#handle-an-expired-nonce) decides
+whether a retry is permitted.
 
 At most 4096 bytes, 32 attributes and 127 bytes per credential field.
 Use `challenge_for` with the approved peer family. IPv6 requests include
