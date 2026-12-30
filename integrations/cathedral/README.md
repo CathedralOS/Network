@@ -20,3 +20,49 @@ from Network. Tests use the actual Cathedral Frame and an independent packet
 fixture. The original Cathedral UDP modules still use retired Omega syntax,
 so the adapter has not replaced them in the OS. The OS boot and guest
 network lab remain separate acceptance checks.
+
+## Routed UDP channels
+
+[`routed.omg`](routed.omg) composes the frame codecs with scoped routing,
+ARP, IPv6 neighbor discovery and correlated ICMP path MTU feedback.
+It exchanges real Cathedral `Frame` values in memory. It adds no device
+or host networking authority.
+
+- Create a provider-owned `Context` per policy domain. Install approved
+  routes in `ctx.routes`. Share `ctx.neighbors` only where the same local
+  link credentials and next-hop mapping are authorized. Routes may be
+  on-link or via a directly reachable gateway. Every send and receive
+  performs a fresh lookup in the binding's scope.
+- Create a `Channel` per authorized UDP tuple. `bind` takes a trusted
+  local link, remote IP, ports and optional absolute expiry in monotonic
+  milliseconds. Zero expiry means no timer. The host must authenticate
+  callers, check grants on every operation, enforce quotas and reject
+  directed broadcasts. Call `unbind` on revocation or before reusing a
+  binding or route ID. If the link itself is revoked, remove its entries
+  from the shared neighbor cache too.
+- Call `send` with application bytes and a mutable frame. Only `Sent`
+  consumes the payload. Enqueue exactly `frame.size` bytes once and
+  account for an unsent output as loss. `Resolve` or `Probe` emits a
+  control frame. Keep the pending payload with the caller. After a
+  multicast or broadcast request, retry at confirmation or the returned
+  deadline. A unicast probe allows an immediate retry at the same
+  timestamp using the stale mapping. `Waiting` emits nothing. The provider
+  owns queue limits and cancellation.
+- `TooLarge` reports the current maximum UDP payload before triggering
+  discovery. This takes the smaller of the route MTU, the 1500-byte
+  Ethernet ceiling and any learned path ceiling, then subtracts IP and
+  UDP headers. Successful sends arm ICMP correlation for this channel.
+- Call `input` with the channel, an incoming frame, current time and the
+  configured reachability interval. `Confirmed` accepts a pending neighbor
+  reply. `Reduced` reports a lower payload limit after validating a
+  correlated ICMP error. Only `Delivered` identifies an application range
+  at `offset` with `size` bytes. Data and errors require the cached MAC of
+  the current next hop. Expired entries cannot be refreshed by inbound
+  UDP traffic. The profile assumes symmetric link-layer next hops and an
+  existing mapping before inbound delivery.
+
+Run `make check-integrations/cathedral check-stack/neighbor` with a
+sibling Cathedral checkout. Tests exercise ARP and IPv6 solicitation
+through a gateway, delayed probes, route removal during resolution,
+expiry, unbinding, payload extraction from padded frames and reductions
+from independent Scapy 2.6.1 packet-too-big fixtures for both families.
