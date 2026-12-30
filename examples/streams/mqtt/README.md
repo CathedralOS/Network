@@ -16,6 +16,10 @@ socket access. It does not parse MQTT or prevent a different application
 with a raw stream grant from sending other bytes. The anonymous Linux
 broker grants all its clients the same three synthetic topics.
 
+Use [MDNS=1](discovery.md) to require a single link-local lookup before
+either stream opens. Linux Avahi answers with the approved broker address
+on the first boot and an unauthorized alternative on a second boot.
+
 ## Follow one exchange
 
 Start at the [application](client.omg) and the [stream adapter](transfer.omg).

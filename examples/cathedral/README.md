@@ -99,6 +99,7 @@ make -f examples/cathedral/Makefile check GUEST=streams IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams ACCEPT=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams DATAGRAM=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams MQTT=1 IP_VERSION=6
+make -f examples/cathedral/Makefile check GUEST=streams MQTT=1 MDNS=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources DOWNLOAD=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources SERVICE=1 IP_VERSION=6

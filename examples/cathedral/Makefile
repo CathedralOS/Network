@@ -15,6 +15,12 @@ REDIRECTS ?= 0
 ACCEPT ?= 0
 DATAGRAM ?= 0
 MQTT ?= 0
+MDNS ?= 0
+ifneq ($(MDNS),0)
+ifneq ($(MQTT):$(MDNS),1:1)
+$(error Select MDNS=1 only with GUEST=streams and MQTT=1)
+endif
+endif
 ifneq ($(MQTT),0)
 ifneq ($(GUEST):$(MQTT):$(ACCEPT):$(DATAGRAM),streams:1:0:0)
 $(error Select MQTT=1 only with GUEST=streams and no other stream profile)
@@ -295,6 +301,11 @@ stage:
 	        mkdir -p "$$stage/$$dependency"
 	        cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
 	    done
+	    if test "$(MDNS)" = 1; then
+	        provider="$$stage/examples/streams/mqtt/provider.omg"
+	        sed -i 's/^const MDNS: bool8 = false;$$/const MDNS: bool8 = true;/' "$$provider"
+	        grep -Fxq 'const MDNS: bool8 = true;' "$$provider"
+	    fi
 	    entry="$$stage/examples/streams/main.omg"
 	    sed -i 's|^use provider.omg;$$|use mqtt/provider.omg as provider;|;s|^use consumer.omg;$$|use mqtt/client.omg as consumer;|' "$$entry"
 	    grep -Fxq 'use mqtt/provider.omg as provider;' "$$entry"
@@ -380,7 +391,7 @@ replay:
 	$(MAKE) --no-print-directory -f examples/streams/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/incoming/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/datagrams/peer.mk replay
-	$(MAKE) --no-print-directory -f examples/streams/mqtt/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/streams/mqtt/peer.mk replay replay-mdns
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-dns
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-renewal

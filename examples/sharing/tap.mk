@@ -8,6 +8,7 @@ SHELL := /bin/bash
 include $(NETWORK)/examples/listening/peer.mk
 include $(NETWORK)/examples/streams/incoming/connect.mk
 include $(NETWORK)/examples/streams/mqtt/broker.mk
+include $(NETWORK)/examples/streams/mqtt/avahi.mk
 include $(NETWORK)/examples/resources/dns/peers.mk
 include $(NETWORK)/examples/resources/gateway/origin.mk
 
@@ -19,6 +20,10 @@ run:
 	esac
 	if test "$${ORIGIN_TLS:-0}" != 0; then
 	    test "$${TAP_GUEST:-sharing}:$${SERVICE:-0}:$$ORIGIN_TLS" = resources:1:1
+	fi
+	if test "$${MDNS:-0}" != 0; then
+	    test "$${TAP_GUEST:-sharing}:$${MQTT:-0}:$$MDNS" = streams:1:1
+	    case "$${MDNS_CASE:-approved}" in approved|alternate) ;; *) exit 1;; esac
 	fi
 	test -s esp/EFI/BOOT/BOOTX64.EFI
 	test -s esp/EFI/CATHEDRAL/BUNDLE.BIN
@@ -210,6 +215,9 @@ run:
 	fi
 	if test "$$MODE" = streams && test "$${MQTT:-0}" = 1; then
 	    isolated
+	    if test "$${MDNS:-0}" = 1; then
+	        $(start_mdns)
+	    fi
 	    $(start_mqtt)
 	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
 	    isolated
@@ -317,8 +325,13 @@ run:
 	    wait "$$responder"
 	fi
 	if test "$$MODE" = streams && test "$${MQTT:-0}" = 1; then
-	    grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' streams.log
-	    wait "$$subscriber"
+	    if test "$${MDNS:-0}:$${MDNS_CASE:-approved}" = 1:alternate; then
+	        grep -aq 'Cathedral kernel: initial program stopped: Returned(37)' streams.log
+	        kill -0 "$$subscriber"
+	    else
+	        grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' streams.log
+	        wait "$$subscriber"
+	    fi
 	    ss -Htan state established 'sport = :1883' >streams/live
 	fi
 	if test "$${ORIGIN_TLS:-0}" = 1; then wait "$$gateway"; fi
