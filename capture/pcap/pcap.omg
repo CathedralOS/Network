@@ -1,0 +1,165 @@
+use {omega}/language/core/collections/slice.omg;
+use fields.omg as f;
+use record.omg as rec;
+
+public data Format [copy] {
+    little: bool8;
+    nanos: bool8;
+    snaplen: u64;
+    link_type: u64;
+    link_flags: u64;
+}
+
+public data Reader {
+    position: u64;
+    format: Format;
+}
+
+machine header(
+    reader: @mutable Reader,
+    bytes: @[u8]
+) -> |rec|::Record {
+    let magic: u64 = |f|::word(bytes, 0, false);
+    let little: bool8 = magic == 0xd4c3b2a1 || magic == 0x4d3cb2a1;
+    let nanos: bool8 = magic == 0xa1b23c4d || magic == 0x4d3cb2a1;
+    let major: u64 = |f|::half(bytes, 4, little);
+    let minor: u64 = |f|::half(bytes, 6, little);
+    let snaplen: u64 = |f|::word(bytes, 16, little);
+    let link: u64 = |f|::word(bytes, 20, little);
+    let outcome: |rec|::Record = match {
+        bytes.length < 24 -> |rec|::result_for(|rec|::Status::Truncated),
+        !little && !nanos && magic != 0xa1b2c3d4 -> |rec|::result_for(|rec|::Status::Invalid),
+        major != 2 || minor != 4 -> |rec|::result_for(|rec|::Status::Unsupported),
+        snaplen == 0 -> |rec|::result_for(|rec|::Status::Invalid),
+        _ -> {
+            reader.format = Format {
+                little: little,
+                nanos: nanos,
+                snaplen: snaplen,
+                link_type: link & 65535,
+                link_flags: link >> 16
+            };
+            reader.position = 24;
+            |rec|::result_for(|rec|::Status::Metadata)
+        }
+    };
+    outcome
+}
+
+public machine read(
+    reader: @mutable Reader,
+    bytes: @[u8]
+) -> |rec|::Record {
+    let pos: u64 = reader.position;
+    let outcome: |rec|::Record = match {
+        pos == 0 -> header(reader, bytes),
+        pos == bytes.length -> |rec|::result_for(|rec|::Status::End),
+        pos > bytes.length || bytes.length - pos < 16 -> |rec|::result_for(|rec|::Status::Truncated),
+        _ -> packet(reader, bytes, pos)
+    };
+    outcome
+}
+
+machine packet(
+    reader: @mutable Reader,
+    bytes: @[u8],
+    pos: u64
+) -> |rec|::Record
+    requires pos <= bytes.length && bytes.length - pos >= 16
+{
+    let fmt: Format = reader.format;
+    let secs: u64 = |f|::word(bytes, pos, fmt.little);
+    let fraction: u64 = |f|::word(bytes, pos + 4, fmt.little);
+    let count: u64 = |f|::word(bytes, pos + 8, fmt.little);
+    let original: u64 = |f|::word(bytes, pos + 12, fmt.little);
+    let scale: u64 = match fmt.nanos {
+        true -> 1000000000,
+        false -> 1000000
+    };
+    let resolution: u64 = match fmt.nanos {
+        true -> 9,
+        false -> 6
+    };
+    let start: u64 = pos + 16;
+    let outcome: |rec|::Record = match {
+        count > original || count > fmt.snaplen || fraction >= scale -> |rec|::result_for(|rec|::Status::Invalid),
+        count > bytes.length - start -> |rec|::result_for(|rec|::Status::Truncated),
+        _ -> {
+            reader.position = start + count;
+            |rec|::Record {
+                status: |rec|::Status::Packet,
+                offset: start,
+                captured: count,
+                original: original,
+                link_type: fmt.link_type,
+                section: 0,
+                interface_id: 0,
+                timestamp: secs * scale + fraction,
+                resolution: resolution,
+                offset_seconds: 0,
+                has_time: true
+            }
+        }
+    };
+    outcome
+}
+
+machine valid(
+    fmt: Format
+) -> bool8 {
+    fmt.snaplen > 0 && fmt.snaplen <= 0xffffffff && fmt.link_type <= 65535 && fmt.link_flags <= 65535 && (fmt.link_flags == 0 || (fmt.link_flags & 4095) == 1024)
+}
+
+public machine write_header(
+    output: @mutable [u8],
+    fmt: Format
+) -> u64 {
+    let magic: u64 = match fmt.nanos {
+        true -> 0xa1b23c4d,
+        false -> 0xa1b2c3d4
+    };
+    let ok: bool8 = valid(fmt);
+    let count: u64 = match {
+        !ok || output.length < 24 -> 0,
+        _ -> {
+            |f|::put_word(output, 0, magic, fmt.little);
+            |f|::put_half(output, 4, 2, fmt.little);
+            |f|::put_half(output, 6, 4, fmt.little);
+            |f|::put_word(output, 8, 0, fmt.little);
+            |f|::put_word(output, 12, 0, fmt.little);
+            |f|::put_word(output, 16, fmt.snaplen, fmt.little);
+            let link: u64 = fmt.link_flags *% 65536 +% fmt.link_type;
+            |f|::put_word(output, 20, link, fmt.little);
+            24
+        }
+    };
+    count
+}
+
+public machine write_packet(
+    output: @mutable [u8],
+    fmt: Format,
+    timestamp: u64,
+    original: u64,
+    payload: @[u8]
+) -> u64 {
+    let scale: u64 = match fmt.nanos {
+        true -> 1000000000,
+        false -> 1000000
+    };
+    let ok: bool8 = valid(fmt);
+    let count: u64 = match {
+        !ok || timestamp / scale > 0xffffffff || original > 0xffffffff -> 0,
+        original < payload.length || payload.length > fmt.snaplen -> 0,
+        output.length < 16 || payload.length > output.length - 16 -> 0,
+        _ -> {
+            |f|::put_word(output, 0, timestamp / scale, fmt.little);
+            |f|::put_word(output, 4, timestamp % scale, fmt.little);
+            |f|::put_word(output, 8, payload.length, fmt.little);
+            |f|::put_word(output, 12, original, fmt.little);
+            _ = |slice|::copy_range::<u8>(payload, output, 0, 16, payload.length);
+            16 + payload.length
+        }
+    };
+    count
+}

@@ -1,0 +1,28 @@
+# Classic PCAP
+
+The `network_pcap` package reads and writes version 2.4 captures, in either byte order, with microsecond or nanosecond timestamps. It accepts every 16-bit LINKTYPE, including types with no dissector. No file handles or allocation are required.
+
+## Iterating
+
+Import `pcap.omg` and `record.omg`. Zero-initialize a `Reader` and call `read(@mutable reader, bytes)` with the whole capture each time. Follow the returned `Record.status`.
+
+| Status | Meaning |
+| --- | --- |
+| Metadata | A file header was consumed. Inspect `reader.format`. |
+| Packet | Read `captured` bytes beginning at `offset`. The frame was shortened by the recorder if `captured < original`. |
+| End | Exactly between records at the end of the supplied data. |
+| Truncated | The header or stored record is incomplete. Retry with a longer view of the same prefix. |
+| Invalid | Bad magic, zero snapshot length, invalid timestamp fraction or contradictory lengths. |
+| Unsupported | Unknown version. |
+
+Only Metadata and Packet advance `reader.position`. The record holds coordinates, so callers retain the backing bytes. Validate ranges when using these coordinates to index a separate slice. A short stored frame can be a complete capture record. Never index by original length.
+
+The common `Record` represents time as `offset_seconds + timestamp / units_per_second`. For resolution below 128, units per second is 10 raised to resolution. Otherwise it is 2 raised to (resolution − 128). Classic PCAP always sets resolution to 6 or 9, has_time to true, and section, interface_id and offset_seconds to zero. Files can be out of timestamp order.
+
+## Writing
+
+Set `Format` with byte order, nanos, positive 32-bit snaplen, 16-bit link_type and link_flags. Use zero link_flags unless specifying FCS metadata. Readers preserve the high 16 bits of the link descriptor. Writers only accept zeros in reserved flag bits. Reserved file header words are ignored on read and zeroed on output.
+
+Call `write_header(output, fmt)` once and then `write_packet(remaining, fmt, timestamp, original, payload)` for each record with the same format. Timestamp is the total number of ticks since the Unix epoch. Both return the number of bytes written or zero without modifying output. Payloads are copied exactly, with no record padding.
+
+From the repository root run `omega build --compare-tests --build-dir build/pcap capture/pcap/build.omg`. The suite includes hand-authored opposite-endian fixtures, a maximum timestamp, a snapshot-truncated frame, malformed lengths and fractions, retry after a short input and refused writes.
