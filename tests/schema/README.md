@@ -1,6 +1,6 @@
 # Export a public result
 
-[tests.omg](tests.omg) is a consumer of two Network packages. It knows
+[tests.omg](tests.omg) shows how to consume public results. It knows
 the application schema in [report.proto](report.proto) and imports no
 private layout details. The same Omega metadata can drive a different
 encoding. The library has no protobuf dependency.
@@ -34,6 +34,23 @@ The encoder accepts only these shapes. It tests short output, ten-byte
 integers and the most negative clock offset. Discard the entire buffer
 on error. Treat decoded offsets as untrusted. Verify the capture identity,
 section and byte range before opening the referenced bytes.
+
+## Protocol evidence
+
+[records.omg](records.omg) gives the external name map for 145 fields
+on 23 DNS, QUIC, TLS and HTTP/2 records. Within each quoted list, the
+first name has ID 1. [fields.omg](fields.omg) collects each reflected
+name at its declared ID and compares the complete sequence. This test
+covers contiguous positive IDs only. A future schema with retired
+numbers needs explicit gaps. [flows.omg](flows.omg) uses the same
+check for packet, conversation and timing records.
+
+For example, DNS Record field 6 is the data offset and field 7 is the
+length. Preserve the input message identity for both. Export only the
+initialized portions of a buffer or list. Never dump backing storage.
+A decoded HPACK block may contain credentials. Treat it as sensitive
+even if names and values use separate ranges. Protocol RFCs still
+determine wire bytes. The IDs describe the consumer's record fields.
 
 ## Packet reports
 

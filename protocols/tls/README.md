@@ -57,3 +57,11 @@ version tag and a positive integer serial number. `version` is the encoded
 zero-based value. `serial_length` includes an initial sign octet when present.
 Inner names, algorithms, validity times, extensions, keys and signatures
 remain opaque. A successful read establishes no trust or peer identity.
+
+For one-pass reporting, feed consecutive plaintext handshake fragments
+to [certificate_list.feed](certificate_list.omg) with a zeroed Reader.
+Use the same negotiated profile as above. This cursor checks only the
+TLS framing of opaque entries using fixed counters. SHORT requires
+more bytes. All other statuses are terminal. On OK, `length` is the
+certificate_list vector size, including the three-byte length of each
+entry. `leaf_length` excludes its prefix. No certificate data is retained.
