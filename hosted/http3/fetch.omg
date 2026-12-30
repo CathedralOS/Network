@@ -33,6 +33,11 @@ public data Block = |metadata|::Block;
 public data Response = |model|::Response;
 public data Request = |model|::Request;
 public data Batch = |model|::Batch;
+public data Cookie = |model|::Cookie;
+public data Route [copy] {
+    case Direct;
+    case Alternative(entry: |alternate|::Entry, partition: u64, now: u64, granted_port: u16);
+}
 
 // The caller supplies the authorized origin, the selected IPv4 route and
 // a local unicast interface address. No hostname resolution or fallback.
@@ -200,10 +205,11 @@ public machine upload<Input, State, const Reader: |delivery|::Producer<Input>, c
     reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |time_host|::TimeHost + |random|::Random + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
 {
     mutable empty: [u8; 1];
+    mutable omitted: [Cookie; 1];
     mutable none: [Block; 1];
     transition grants.length == jobs.length && uploads.length == jobs.length {
         true -> blocks? dispatch::<Input,
-        State, Reader, Sink>(grant, jobs, source, peer_bytes, ca, timeout_ms, @mutable empty[..0], @mutable none[..0], 0, true, state, grants, uploads, input), false ->
+        State, Reader, Sink>(grant, jobs, source, peer_bytes, ca, timeout_ms, @mutable empty[..0], @mutable none[..0], 0, true, state, grants, uploads, @omitted[..0], input), false ->
             Batch { outcome: REFUSED, .. }
     }
 }
@@ -221,6 +227,7 @@ public machine stream<State, const Sink: |delivery|::Consumer<State>>(
     reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |time_host|::TimeHost + |random|::Random + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
 {
     mutable empty: [u8; 1];
+    mutable omitted: [Cookie; 1];
     mutable none: [Block; 1];
     mutable input: u8;
     mutable idle: [Upload; 1];
@@ -238,8 +245,79 @@ public machine stream<State, const Sink: |delivery|::Consumer<State>>(
         state,
         "",
         @idle[..0],
+        @omitted[..0],
         @mutable input
     )
+}
+
+public machine exchange(
+    route: Route,
+    cookies: @[Cookie],
+    grant: @[u8],
+    jobs: @[Request],
+    source: @[u8],
+    peer_bytes: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    body: @mutable [u8],
+    headers: @mutable [Block]
+) -> Batch
+    blocks?
+    reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |time_host|::TimeHost + |random|::Random + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let port: u16 = match route {
+        Route::Direct -> 0,
+        Route::Alternative { granted_port,.. } -> granted_port
+    };
+    let valid: bool8 = match route {
+        Route::Direct -> true,
+        Route::Alternative { entry, partition, now, granted_port } -> |alternate|::permits(@entry, grant, partition, now, granted_port)
+    };
+    mutable unused: u8;
+    mutable input: u8;
+    mutable idle: [Upload; 1];
+    transition valid && cookies.length == jobs.length && headers.length == jobs.length {
+        true -> blocks? dispatch::<u8,
+        u8, |delivery|::Empty, |delivery|::Buffered>(grant, jobs, source, peer_bytes, ca, timeout_ms, body, headers, port, false, @mutable unused, "", @idle[..0], cookies, @mutable input), false ->
+            Batch { outcome: REFUSED, .. }
+    }
+}
+
+machine select_cookies(
+    connection: @mutable |model|::Connection,
+    cookies: @[Cookie],
+    index: u64
+) -> bool8
+    requires index <= 8
+    terminates by 8u64 - index
+{
+    let ok: bool8 = match index < cookies.length && index < 8 {
+        false -> false,
+        true -> {
+            let size: u64 = cookies[index].length;
+            connection.streams[index].cookie = cookies[index];
+            size <= 4096 && clean(@cookies[index].bytes[..size], 0)
+        }
+    };
+    transition {
+        index == cookies.length -> true,
+        index >= 8 || !ok -> false,
+        _ -> select_cookies(connection, cookies, index + 1)
+    }
+}
+
+machine clean(
+    value: @[u8],
+    offset: u64
+) -> bool8
+    requires offset <= value.length
+    terminates by value.length - offset
+{
+    transition {
+        offset == value.length -> true,
+        value[offset] < 32 || value[offset] > 126 -> false,
+        _ -> clean(value, offset + 1)
+    }
 }
 
 machine execute(
@@ -256,6 +334,7 @@ machine execute(
     blocks?
     reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |time_host|::TimeHost + |random|::Random + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
 {
+    mutable omitted: [Cookie; 1];
     mutable unused: u8;
     mutable input: u8;
     mutable idle: [Upload; 1];
@@ -273,6 +352,7 @@ machine execute(
         @mutable unused,
         "",
         @idle[..0],
+        @omitted[..0],
         @mutable input
     )
 }
@@ -291,6 +371,7 @@ machine dispatch<Input, State, const Reader: |delivery|::Producer<Input>, const 
     state: @mutable State,
     grants: @[u8],
     uploads: @[Upload],
+    cookies: @[Cookie],
     input: @mutable Input
 ) -> Batch
     blocks?
@@ -319,9 +400,13 @@ machine dispatch<Input, State, const Reader: |delivery|::Producer<Input>, const 
     mutable hostname: [u8; 254];
     mutable anchors: [u8; 4096];
     mutable connection_id: [u8; 16];
-    let valid: bool8 = authorized && (grants.length == 0 || |outgoing|::authorize(@mutable connection, grants, uploads, 0, 268435456)) && |addresses|::admitted(local)
-        && |addresses|::admitted(peer) && ca.length > 0 && ca.length < 4096 && ca[0] == 47 && |obs|::no_nul(ca) && timeout_ms > 0 && timeout_ms <= 300000
-        && body.length <= 16777216 && |slice|::copy_bytes_range(ca, @mutable anchors[..], 0, 0, ca.length) && |slice|::copy_bytes_range(
+    let valid: bool8 = authorized && (cookies.length == 0 || (cookies.length == jobs.length && grants.length == 0 && select_cookies(
+        @mutable connection,
+        cookies,
+        0
+    ))) && (grants.length == 0 || |outgoing|::authorize(@mutable connection, grants, uploads, 0, 268435456)) && |addresses|::admitted(local) && |addresses|::admitted(peer)
+        && ca.length > 0 && ca.length < 4096 && ca[0] == 47 && |obs|::no_nul(ca) && timeout_ms > 0 && timeout_ms <= 300000 && body.length <= 16777216
+        && |slice|::copy_bytes_range(ca, @mutable anchors[..], 0, 0, ca.length) && |slice|::copy_bytes_range(
         @target_url.host [..],
         @mutable hostname[..],
         0,

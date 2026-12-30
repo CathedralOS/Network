@@ -36,3 +36,4 @@ check:
 	  grep -E 'frm rx .*STOP_SENDING.*id=0x0 .*0x10c' peer.log >/dev/null; \
 	  grep -E 'frm rx .*STOP_SENDING.*id=0x8 .*0x10c' peer.log >/dev/null
 	$(MAKE) -f tests/alt_svc/Makefile
+	$(MAKE) -f tests/http3_browser/Makefile

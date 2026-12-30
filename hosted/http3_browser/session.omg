@@ -1,0 +1,143 @@
+// HTTP/3 adds a PEM file to the provider roots. Keep browser and service
+// state isolated from transports that replace their default trust store.
+use {network_navigation}/browser.omg;
+use {network_navigation}/provider.omg;
+use {network_navigation}/session.omg as nav;
+use {network_hosted_http}/fetch.omg as http;
+use {network_http3}/fetch.omg as h3;
+use {network_alt_svc}/policy.omg as alt;
+use {omega}/language/core/collections/slice.omg;
+use advertisement.omg as ads;
+
+public data Session {
+    app: |browser|::Browser;
+    service: |alt|::Entry;
+}
+
+public data Destination [copy] {
+    case Origin;
+    case Alternative(port: u16);
+}
+
+public data Result [copy] {
+    outcome: u8;
+    transport: u8;
+    advertisement: u8;
+}
+
+public machine revoke(
+    session: @mutable Session
+) {
+    |browser|::revoke(@mutable session.app);
+    session.service = |alt|::Entry { .. };
+}
+
+public machine leave_origin(
+    session: @mutable Session
+) {
+    |browser|::leave_origin(@mutable session.app);
+    session.service = |alt|::Entry { .. };
+}
+
+public machine visit(
+    session: @mutable Session,
+    credentials: u8,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    destination: Destination,
+    source: @[u8],
+    peer: @[u8],
+    timeout_ms: u32,
+    slot: @mutable |nav|::Resource
+) -> Result
+    blocks?
+{
+    mutable result: Result;
+    mutable exchange: |provider|::Exchange;
+    mutable jobs: [|h3|::Request; 1];
+    mutable cookies: [|h3|::Cookie; 1];
+    mutable headers: [|h3|::Block; 1];
+    let started: u8 = |provider|::begin_extended(@mutable session.app, credentials, partition, grant, ca, timeout_ms, slot, @mutable exchange);
+    let path: u64 = exchange.job.size;
+    jobs[0].capacity = match slot.max_encoded < slot.max_decoded {
+        true -> slot.max_encoded,
+        false -> slot.max_decoded
+    };
+    jobs[0].length = grant.length +| path;
+    cookies[0].length = exchange.limits.cookie_length;
+    cookies[0].bytes = exchange.limits.cookie;
+    let now: u64 = |ads|::now();
+    let route: |h3|::Route = match destination {
+        Destination::Origin -> |h3|::Route::Direct {},
+        Destination::Alternative { port } -> |h3|::Route::Alternative {
+                entry: session.service,
+                partition: partition,
+                now: now,
+                granted_port: port
+            }
+    };
+    result.outcome = match {
+        started != |nav|::OK -> started,
+        path > 4096 || !|slice|::copy_bytes_range(grant, @mutable jobs[0].url[..], 0, 0, grant.length) || !|slice|::copy_bytes_range(@exchange.job.path[..path], @mutable jobs[0].url[..], 0, grant.length, path) ->
+            |nav|::LIMIT,
+        _ -> {
+            let batch: |h3|::Batch = blocks? |h3|::exchange(
+                route,
+                @cookies[..],
+                grant,
+                @jobs[..],
+                source,
+                peer,
+                ca,
+                timeout_ms,
+                @mutable exchange.job.bytes[..],
+                @mutable headers[..]
+            );
+            result.transport = batch.outcome;
+            match batch.outcome {
+                |h3|::REFUSED -> |nav|::REFUSED,
+                |h3|::TIMED_OUT -> |nav|::TIMEOUT,
+                |h3|::LIMIT -> |nav|::LIMIT,
+                |h3|::OK -> complete(session, grant, ca, partition, slot, @mutable exchange, @headers[0], batch.responses[0], @mutable result),
+                _ -> |nav|::FAILED
+            }
+        }
+    };
+    slot.page.outcome = result.outcome;
+    result
+}
+
+machine complete(
+    session: @mutable Session,
+    grant: @[u8],
+    ca: @[u8],
+    partition: u64,
+    slot: @mutable |nav|::Resource,
+    exchange: @mutable |provider|::Exchange,
+    headers: @|h3|::Block,
+    response: |h3|::Response,
+    result: @mutable Result
+) -> u8 {
+    mutable fields: |ads|::Fields;
+    |ads|::scan(@mutable fields, headers, 0);
+    let outcome: u8 = match {
+        response.outcome != |h3|::OK || fields.encoded -> |nav|::FAILED,
+        !|provider|::head(exchange, headers) -> |nav|::LIMIT,
+        _ -> {
+            exchange.job.response.status = response.status;
+            exchange.job.response.version = 3;
+            exchange.job.response.length = response.length;
+            exchange.job.response.outcome = |http|::OK;
+            let status: u8 = |provider|::complete(@mutable session.app, grant, ca, slot, exchange);
+            match status == |nav|::OK || status == |nav|::REDIRECT {
+                true -> {
+                    result.advertisement = |ads|::update(@mutable session.service, grant, partition, headers, @fields);
+                },
+                false -> {}
+            };
+            status
+        }
+    };
+    outcome
+}

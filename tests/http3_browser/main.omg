@@ -1,0 +1,241 @@
+use {network_http3_browser}/session.omg as quic;
+use {network_http3}/fetch.omg as h3;
+use {network_navigation}/session.omg as nav;
+use {network_navigation}/browser.omg;
+use {network_hosted_http}/pinning.omg;
+use {network_alt_svc}/policy.omg as alt;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+
+const SITE: [u8; 40] = "https://xn--bcher-kva.fixture.test:35448";
+const IP: [u8; 4] = [127, 0, 0, 1];
+const OTHER: [u8; 4] = [127, 0, 0, 2];
+const MODE: u8 = |browser|::SAME_ORIGIN;
+const ORIGIN: |quic|::Destination = |quic|::Destination::Origin {};
+const ALTERNATE: |quic|::Destination = |quic|::Destination::Alternative { port: 35449 };
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable file: [u8; 4096];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1, @mutable file[..]);
+    let code: i32 = match arg {
+        |args|::ArgumentRead::Ok { length } ->
+            match length > 0 && length < 4096 {
+                true -> blocks? test(@file[..length]),
+                false -> 2
+            },
+        _ -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+machine request(
+    slot: @mutable |nav|::Resource,
+    text: @[u8],
+    limit: u64
+) -> bool8 {
+    slot.max_encoded = 65536;
+    slot.max_decoded = limit;
+    slot.size = text.length;
+    |slice|::copy_bytes_range(text, @mutable slot.address[..], 0, 0, text.length)
+}
+
+machine matches(
+    slot: @|nav|::Resource,
+    body: @[u8]
+) -> bool8 {
+    let n: u64 = slot.page.length;
+    slot.version == 3 && slot.page.media.present && slot.page.outcome == |nav|::OK && slot.page.status == 200 && n <= 65536 && |slice|::bytes_equal(
+        @slot.bytes[..n],
+        body
+    )
+}
+
+machine get(
+    session: @mutable |quic|::Session,
+    slot: @mutable |nav|::Resource,
+    ca: @[u8],
+    mode: u8,
+    destination: |quic|::Destination,
+    text: @[u8],
+    limit: u64
+) -> |quic|::Result
+    blocks?
+{
+    let ready: bool8 = request(slot, text, limit);
+    transition ready {
+        true -> blocks? |quic|::visit(session, mode, 101, @SITE[..], ca, destination, @IP[..], @IP[..], 5000, slot),
+        false -> |quic|::Result { .. }
+    }
+}
+
+machine test(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable session: |quic|::Session;
+    mutable slots: [|nav|::Resource; 1];
+    let plain: |quic|::Result = blocks? get(@mutable session, @mutable slots[0], ca, MODE, ORIGIN, "http://Bücher.fixture.test:35448/never", 1024);
+    let grant: |quic|::Result = blocks? get(@mutable session, @mutable slots[0], ca, MODE, ORIGIN, "https://other.fixture.test:35448/never", 1024);
+    let early: |quic|::Result = blocks? get(@mutable session, @mutable slots[0], ca, MODE, ALTERNATE, "https://Bücher.fixture.test:35448/never", 1024);
+    let seed: |quic|::Result = blocks? get(
+        @mutable session,
+        @mutable slots[0],
+        ca,
+        MODE,
+        ORIGIN,
+        "https://Bücher.fixture.test:35448/seed?q=café noir#local",
+        1024
+    );
+    let stored: bool8 = matches(@slots[0], "seed") && slots[0].page.accepted == 2 && session.app.profile.stored == 1 && session.service.expires -| session.service.updated == 50;
+    let wrong: |quic|::Result = blocks? |quic|::visit(@mutable session, MODE, 101, @SITE[..], ca, ORIGIN, @IP[..], @OTHER[..], 5000, @mutable slots[0]);
+    let attempted: bool8 = |browser|::preflight(
+        @mutable session.app,
+        MODE,
+        |pinning|::Destination::System {},
+        101,
+        @SITE[..],
+        ca,
+        5000,
+        @mutable slots[..],
+        false
+    );
+    transition {
+        plain.outcome != |nav|::REFUSED || grant.outcome != |nav|::REFUSED || early.outcome != |nav|::REFUSED -> 10,
+        seed.transport != |h3|::OK -> 20 + (seed.transport as i32),
+        seed.outcome != |nav|::OK || seed.advertisement != |alt|::STORED || !stored -> 30 + (seed.outcome as i32),
+        wrong.transport != |h3|::HANDSHAKE || attempted -> 40 + (wrong.transport as i32),
+        _ -> blocks? credentials(@mutable session, @mutable slots[0], ca)
+    }
+}
+
+machine credentials(
+    session: @mutable |quic|::Session,
+    slot: @mutable |nav|::Resource,
+    ca: @[u8]
+) -> i32
+    blocks?
+{
+    let bad: |quic|::Destination = |quic|::Destination::Alternative { port: 35450 };
+    let denied: |quic|::Result = blocks? get(session, slot, ca, MODE, bad, "http://Bücher.fixture.test:35448/never", 1024);
+    let direct: |quic|::Result = blocks? get(session, slot, ca, MODE, ALTERNATE, "http://Bücher.fixture.test:35448/inspect", 1024);
+    let seen: bool8 = matches(slot, "alice.known") && slot.page.sent == 2 && session.app.profile.upgrades == 1;
+    let anon: |quic|::Result = blocks? get(session, slot, ca, |browser|::OMIT, ALTERNATE, "http://Bücher.fixture.test:35448/omit", 1024);
+    let ignored: bool8 = matches(slot, "anon") && slot.page.sent == 0 && slot.page.ignored == 1;
+    let same: |quic|::Result = blocks? get(session, slot, ca, MODE, ORIGIN, "http://Bücher.fixture.test:35448/same", 1024);
+    let upgraded: bool8 = session.app.profile.upgrades == 2 && slot.page.target.tls && slot.page.hops == 1;
+    let cross: |quic|::Result = blocks? get(session, slot, ca, MODE, ALTERNATE, "http://Bücher.fixture.test:35448/cross", 1024);
+    transition {
+        denied.outcome != |nav|::REFUSED || direct.outcome != |nav|::OK || !seen -> 50 + (direct.transport as i32),
+        anon.outcome != |nav|::OK || !ignored -> 60,
+        same.outcome != |nav|::REDIRECT || !upgraded || cross.outcome != |nav|::REFUSED || slot.page.status != 307 -> 61,
+        _ -> blocks? cleanup(session, slot, ca)
+    }
+}
+
+machine cleanup(
+    session: @mutable |quic|::Session,
+    slot: @mutable |nav|::Resource,
+    ca: @[u8]
+) -> i32
+    blocks?
+{
+    let encoded: |quic|::Result = blocks? get(session, slot, ca, MODE, ORIGIN, "http://Bücher.fixture.test:35448/encoded", 1024);
+    let large: |quic|::Result = blocks? get(session, slot, ca, MODE, ALTERNATE, "http://Bücher.fixture.test:35448/large", 1);
+    let clear: |quic|::Result = blocks? get(session, slot, ca, MODE, ALTERNATE, "http://Bücher.fixture.test:35448/clear", 1024);
+    let removed: bool8 = matches(slot, "alice.known") && clear.advertisement == |alt|::REMOVED && session.app.profile.removed == 1;
+    let hint: |quic|::Result = blocks? get(session, slot, ca, MODE, ALTERNATE, "https://Bücher.fixture.test:35448/never", 1024);
+    let plain: |quic|::Result = blocks? get(session, slot, ca, MODE, ORIGIN, "http://Bücher.fixture.test:35448/never", 1024);
+    |quic|::revoke(session);
+    |quic|::leave_origin(session);
+    let revoked: |quic|::Result = blocks? get(session, slot, ca, MODE, ORIGIN, "https://Bücher.fixture.test:35448/never", 1024);
+    transition {
+        encoded.outcome != |nav|::FAILED || large.outcome != |nav|::LIMIT -> 70,
+        clear.outcome != |nav|::OK || !removed -> 71,
+        hint.outcome != |nav|::REFUSED || plain.outcome != |nav|::REFUSED || revoked.outcome != |nav|::REFUSED -> 72,
+        _ -> blocks? grouped(ca)
+    }
+}
+
+// Raw GET exchange takes one independently selected field per stream.
+// A single invalid value rejects the entire list before UDP bind.
+machine grouped(
+    ca: @[u8]
+) -> i32
+    blocks?
+{
+    mutable jobs: [|h3|::Request; 2];
+    mutable selected: [|h3|::Cookie; 2];
+    mutable headers: [|h3|::Block; 2];
+    mutable bytes: [u8; 32];
+    let route: |h3|::Route = |h3|::Route::Direct {};
+    let path: @[u8] = "https://xn--bcher-kva.fixture.test:35448/batch";
+    let ready: bool8 = |slice|::copy_bytes_range(path, @mutable jobs[0].url[..], 0, 0, path.length) && |slice|::copy_bytes_range(
+        path,
+        @mutable jobs[1].url[..],
+        0,
+        0,
+        path.length
+    ) && |slice|::copy_bytes_range("user=first", @mutable selected[0].bytes[..], 0, 0, 10) && |slice|::copy_bytes_range(
+        "user=other",
+        @mutable selected[1].bytes[..],
+        0,
+        0,
+        10
+    );
+    jobs[0].length = path.length;
+    jobs[1].length = path.length;
+    jobs[0].capacity = 16;
+    jobs[1].capacity = 16;
+    selected[0].length = 10;
+    selected[1].length = 10;
+    selected[1].bytes[9] = 13;
+    let invalid: |h3|::Batch = blocks? |h3|::exchange(
+        route,
+        @selected[..],
+        @SITE[..],
+        @jobs[..],
+        @IP[..],
+        @IP[..],
+        ca,
+        5000,
+        @mutable bytes[..],
+        @mutable headers[..]
+    );
+    selected[1].bytes[9] = 114;
+    let short: |h3|::Batch = blocks? |h3|::exchange(
+        route,
+        @selected[..1],
+        @SITE[..],
+        @jobs[..],
+        @IP[..],
+        @IP[..],
+        ca,
+        5000,
+        @mutable bytes[..],
+        @mutable headers[..]
+    );
+    let served: |h3|::Batch = blocks? |h3|::exchange(
+        route,
+        @selected[..],
+        @SITE[..],
+        @jobs[..],
+        @IP[..],
+        @IP[..],
+        ca,
+        5000,
+        @mutable bytes[..],
+        @mutable headers[..]
+    );
+    let exact: bool8 = served.responses[0].length == 5 && served.responses[1].length == 5 && @bytes[..5] == "first" && @bytes[16..21] == "other";
+    transition {
+        !ready || invalid.outcome != |h3|::REFUSED || short.outcome != |h3|::REFUSED -> 80,
+        served.outcome != |h3|::OK || !exact -> 90 + (served.outcome as i32),
+        _ -> 0
+    }
+}
