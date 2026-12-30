@@ -39,6 +39,14 @@ retry scheduling see [hosted EventSource](../../hosted/eventsource/).
    using the bounded server retry delay. If the next attempt would miss
    the deadline or exceed the attempt budget, the controller fails.
 
+An adapter that independently authenticates and validates a redirect
+may call `offer` from CONNECTING before `headers`. This enters REDIRECT
+only when another attempt is available. No claims can proceed until
+the application approves the new URL and calls `redirect`. Approval
+discards the old parser state, ID and delay hint. It keeps the attempt
+count and deadline. Use `cancel` to decline. The controller validates
+neither the URL nor the grant.
+
 Use `fail` for trust, authorization and other terminal errors and
 `cancel` to stop future activity. Always cancel live host I/O separately.
 The controller cannot interrupt a blocking operation. Budget each

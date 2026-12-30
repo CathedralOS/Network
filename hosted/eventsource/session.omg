@@ -1,9 +1,10 @@
 // One connection attempt per call. Only the caller's scheduler advances
-// retries. A subscription never switches principal, trust, origin or path.
+// retries. Only explicit approval changes the path.
 use {network_eventsource}/schedule.omg as control;
 use {network_sse}/stream.omg;
 use {network_hosted_idna}/browser.omg as idna;
 use {network_hosted_http}/fetch.omg as http;
+use {network_hosted_http}/pinning.omg;
 use {network_http}/syntax.omg;
 use {network_url}/target.omg as url;
 use {system}/time/time_host.omg as timer;
@@ -22,6 +23,10 @@ public data Subscription {
     schedule: |control|::Session;
     partition: u64;
     target: |url|::Target;
+    route: |pinning|::Destination;
+    pending: |url|::Target;
+    remaining: u8;
+    offered: bool8;
     anchors: [u8; 4096];
     anchor_length: u64;
     delivered: u64;
@@ -64,21 +69,33 @@ public machine open(
     policy: |control|::Policy,
     deadline: u64
 ) -> bool8 {
+    open_to(|pinning|::Destination::System { }, 0, subscription, partition, grant, address, ca, policy, deadline)
+}
+
+public machine open_to(
+    route: |pinning|::Destination,
+    redirects: u8,
+    subscription: @mutable Subscription,
+    partition: u64,
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    policy: |control|::Policy,
+    deadline: u64
+) -> bool8 {
     let t: |url|::Target = |idna|::prepare(address);
     let n: u64 = t.origin_length;
-    let allowed: bool8 = subscription.partition == 0 && partition != 0 && t.status == |url|::OK && t.tls && n > 0 && n <= 267 && t.path_length > 0
-        && t.path_length <= 4096 && |slice|::bytes_equal(grant, @t.origin[..n]) && ca.length < 4096 && (ca.length == 0 || ca[0] == 47) && |obs|::no_nul(ca)
-        && |slice|::copy_bytes_range(ca, @mutable subscription.anchors[..], 0, 0, ca.length) && |control|::start(
-        @mutable subscription.schedule,
-        policy,
-        now(),
-        deadline
-    );
+    let allowed: bool8 = subscription.partition == 0 && redirects <= 5 && |pinning|::allowed(route, grant) && partition != 0 && t.status == |url|::OK
+        && t.tls && n > 0 && n <= 267 && t.path_length > 0 && t.path_length <= 4096 && |slice|::bytes_equal(grant, @t.origin[..n]) && ca.length < 4096
+        && (ca.length == 0 || ca[0] == 47) && |obs|::no_nul(ca) && |slice|::copy_bytes_range(ca, @mutable subscription.anchors[..], 0, 0, ca.length)
+        && |control|::start(@mutable subscription.schedule, policy, now(), deadline);
     match allowed {
         true -> {
             subscription.partition = partition;
             subscription.anchor_length = ca.length;
             subscription.target = t;
+            subscription.route = route;
+            subscription.remaining = redirects;
         },
         false -> {}
     };
@@ -104,20 +121,31 @@ public machine step<Application, const Sink: Listener<Application>>(
     blocks?
     terminates?
 {
+    blocks? step_to::<Application, Sink>(|pinning|::Destination::System { }, subscription, app, partition, grant, ca, limits)
+}
+
+public machine step_to<Application, const Sink: Listener<Application>>(
+    route: |pinning|::Destination,
+    subscription: @mutable Subscription,
+    app: @mutable Application,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    limits: Limits
+) -> Result
+    blocks?
+    terminates?
+{
     let start: u64 = now();
     let prior: u64 = subscription.delivered;
-    let site: u64 = subscription.target.origin_length;
-    let roots: u64 = subscription.anchor_length;
-    let valid: bool8 = partition > 0 && subscription.partition == partition && site <= 267 && roots < 4096 && |slice|::bytes_equal(
-        grant,
-        @subscription.target.origin[..site]
-    ) && |slice|::bytes_equal(ca, @subscription.anchors[..roots]) && limits.total_ms > 0 && limits.total_ms <= 300000;
+    let valid: bool8 = authorized(subscription, route, partition, grant, ca) && limits.total_ms > 0 && limits.total_ms <= 300000;
     mutable reply: |http|::Response;
     let attempt: bool8 = valid && |control|::claim(@mutable subscription.schedule, start);
     match {
         !valid -> |control|::fail(@mutable subscription.schedule, |control|::REFUSED),
         !attempt -> {},
         _ -> {
+            subscription.offered = false;
             let remaining: u64 = subscription.schedule.deadline -| start;
             let budget: u32 = match remaining < (limits.total_ms as u64) {
                 true -> remaining as u32,
@@ -136,11 +164,14 @@ public machine step<Application, const Sink: Listener<Application>>(
             let path: [u8; 4096] = subscription.target.path;
             let length: u64 = subscription.target.path_length;
             reply = match length <= 4096 && last.length <= 1024 {
-                true -> blocks? |http|::stream_with::<Subscription,
-                Application, receive::<Application, Sink>>(grant, |http|::GET, grant, @path[..length], ca, @options, @last.bytes[..last.length], subscription, app), false ->
+                true -> blocks? |http|::stream_with_route::<Subscription,
+                Application, receive::<Application, Sink>>(route, grant, |http|::GET, grant, @path[..length], ca, @options, @last.bytes[..last.length], subscription, app), false ->
                     |http|::Response { outcome: |http|::REFUSED, .. }
             };
-            finish(@mutable subscription.schedule, reply.outcome);
+            match subscription.offered && reply.outcome == |http|::CANCELLED {
+                true -> offer(subscription, grant, @reply.location),
+                false -> finish(@mutable subscription.schedule, reply.outcome)
+            };
         }
     };
     Result {
@@ -179,16 +210,29 @@ machine receive<Application, const Sink: Listener<Application>>(
     reaches none
 {
     let n: u64 = response.content_type.length;
-    let proceed: bool8 = match bytes.length == 0 {
-        true -> n <= 2048 && |control|::headers(@mutable subscription.schedule, response.status, types(headers, 0, 0), @response.content_type.bytes[..n]),
-        false -> consume::<Application,
+    let status: u32 = response.status;
+    let moved: bool8 = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+    let proceed: bool8 = match {
+        bytes.length == 0 && moved && subscription.remaining > 0 && response.location.length > 0 && fields(headers, "location", 0, 0) == 1 -> {
+            subscription.offered = true;
+            false
+        },
+        bytes.length == 0 ->
+            n <= 2048 && |control|::headers(
+                @mutable subscription.schedule,
+                response.status,
+                fields(headers, "content-type", 0, 0),
+                @response.content_type.bytes[..n]
+            ),
+        _ -> consume::<Application,
         Sink>(subscription, app, bytes, 0)
     };
     proceed
 }
 
-machine types(
+machine fields(
     headers: @|http|::Block,
+    name: @[u8],
     index: u64,
     count: u64
 ) -> u64
@@ -198,7 +242,7 @@ machine types(
     let hit: u64 = match index < 64 && index < headers.count {
         true -> {
             let f: |http|::Field = headers.fields[index];
-            match |syntax|::same(@headers.bytes[..], f.start, f.name_end, "content-type", true) {
+            match |syntax|::same(@headers.bytes[..], f.start, f.name_end, name, true) {
                 true -> 1,
                 false -> 0
             }
@@ -206,7 +250,7 @@ machine types(
         false -> 0
     };
     transition index < 64 && index < headers.count {
-        true -> types(headers, index + 1, count +| hit),
+        true -> fields(headers, name, index + 1, count +| hit),
         false -> count
     }
 }
@@ -240,4 +284,71 @@ machine consume<Application, const Sink: Listener<Application>>(
         _ -> consume::<Application,
         Sink>(subscription, app, bytes, offset + result.consumed)
     }
+}
+
+machine authorized(
+    subscription: @Subscription,
+    route: |pinning|::Destination,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8]
+) -> bool8 {
+    let site: u64 = subscription.target.origin_length;
+    let roots: u64 = subscription.anchor_length;
+    partition > 0 && subscription.partition == partition && site <= 267 && roots < 4096 && |slice|::bytes_equal(grant, @subscription.target.origin[..site])
+        && |slice|::bytes_equal(ca, @subscription.anchors[..roots]) && |pinning|::allowed(route, grant) && |pinning|::same(subscription.route, route)
+}
+
+machine offer(
+    subscription: @mutable Subscription,
+    grant: @[u8],
+    location: @|http|::Header
+) {
+    let n: u64 = location.length;
+    let valid: bool8 = match n > 0 && n <= 2048 {
+        true -> {
+            let next: |url|::Target = |idna|::redirect(@subscription.target, @location.bytes[..n]);
+            let origin: u64 = next.origin_length;
+            let m: u64 = next.path_length;
+            let old: u64 = subscription.target.path_length;
+            subscription.pending = next;
+            next.status == |url|::OK && next.tls && origin > 0 && origin <= 267 && |slice|::bytes_equal(grant, @next.origin[..origin]) && m > 0
+                && m <= 4096 && old <= 4096 && !|slice|::bytes_equal(@next.path[..m], @subscription.target.path[..old])
+        },
+        false -> false
+    };
+    match valid {
+        true -> {
+            _ = |control|::offer(@mutable subscription.schedule, now());
+        },
+        false -> |control|::fail(@mutable subscription.schedule, |control|::RESPONSE)
+    };
+}
+
+// No redirect triggers contact here. The next step still needs a fresh
+// grant. The application must approve the complete normalized path/query.
+public machine accept_redirect(
+    route: |pinning|::Destination,
+    subscription: @mutable Subscription,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    approved_path: @[u8]
+) -> bool8 {
+    let length: u64 = subscription.pending.path_length;
+    let eligible: bool8 = subscription.schedule.phase == |control|::REDIRECT && subscription.remaining > 0;
+    let allowed: bool8 = eligible && authorized(subscription, route, partition, grant, ca) && length > 0 && length <= 4096 && |slice|::bytes_equal(
+        approved_path,
+        @subscription.pending.path[..length]
+    ) && |control|::redirect(@mutable subscription.schedule, now());
+    match {
+        allowed && subscription.remaining > 0 -> {
+            subscription.target = subscription.pending;
+            subscription.remaining = subscription.remaining - 1;
+            subscription.offered = false;
+        },
+        eligible -> |control|::fail(@mutable subscription.schedule, |control|::REFUSED),
+        _ -> {}
+    };
+    allowed
 }
