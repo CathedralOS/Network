@@ -6,6 +6,8 @@ use views/events/profile.omg;
 use views/dns_fallback_report.omg as rows;
 use output.omg as out;
 use {network_joins}/fallback.omg;
+use {network_joins}/fallback_packets.omg as packets;
+use {network_dns_observe}/observe.omg as questions;
 use {network_packet}/inspect.omg as packet;
 use {network_statistics}/frequency_index.omg as expanded;
 use {network_query}/display.omg as query;
@@ -20,6 +22,11 @@ public data Storage {
     tcp: |framed|::Storage;
     table: |fallback|::Table;
     answer_senders: [u64; 4096];
+    equal_ports: [bool8; 4096];
+    // The query slot is reusable. Save the valid packet number and
+    // check it at TC arrival, before another request can reuse the slot.
+    valid_queries: [u64; 512];
+    valid_origins: [bool8; |fallback|::CAPACITY];
 }
 
 Retries satisfies |profile|::Profile<Storage> {
@@ -31,6 +38,10 @@ Retries satisfies |profile|::Profile<Storage> {
     {
         |framed|::count(@storage.tcp, @mutable state.tally.statuses, 0);
         state.tally.limits = state.tally.limits +| storage.tcp.tracker.losses +| storage.table.omitted;
+        match state.capture_exchanges {
+            true -> select_packets(@mutable state.retry_packets, storage, 0),
+            false -> {}
+        };
     }
 
     machine consume(
@@ -57,6 +68,7 @@ Retries satisfies |profile|::Profile<Storage> {
                 match direction.from_client {
                     true -> {
                         storage.answer_senders[context.stream] = direction.peer;
+                        storage.equal_ports[context.stream] = report.transport.source.port == 53;
                     },
                     false -> {}
                 };
@@ -96,9 +108,62 @@ machine datagram(
                 false -> {}
             };
             let selected: bool8 = |query|::matches_in(predicate, report, frame, context);
+            let row_index: u64 = storage.table.count;
             |fallback|::datagram(@mutable storage.table, context.record, report, timing, @frame[start..stop], selected);
+            match tally.capture {
+                true -> record_request(storage, report, timing.finding, interface_id, row_index),
+                false -> {}
+            };
         }
     };
+}
+
+machine record_request(
+    storage: @mutable Storage,
+    report: @|packet|::Report,
+    finding: |questions|::Finding,
+    interface_id: u64,
+    row_index: u64
+) {
+    let slot: u64 = finding.query_slot as u64;
+    let position: u64 = (interface_id *| 16) +| (slot -| 1);
+    match {
+        slot == 0 || slot > 16 || position >= 512 -> {},
+        finding.status == |questions|::QUERY -> {
+            let complete: bool8 = report.status == |packet|::OK && !report.fragmented && report.transport.captured == report.transport.declared;
+            storage.valid_queries[position] = match complete {
+                true -> finding.packet,
+                false -> 0
+            };
+        },
+        finding.status == |questions|::MATCHED && row_index < storage.table.count && row_index < |fallback|::CAPACITY -> {
+            storage.valid_origins[row_index] = finding.request != 0 && storage.valid_queries[position] == finding.request;
+        },
+        _ -> {}
+    };
+}
+
+machine select_packets(
+    selection: @mutable |packets|::Selection,
+    storage: @Storage,
+    row_index: u64
+)
+    terminates by |fallback|::CAPACITY -| row_index
+{
+    let end: bool8 = row_index >= storage.table.count || row_index >= |fallback|::CAPACITY;
+    match {
+        end || row_index >= |fallback|::CAPACITY -> {},
+        storage.table.rows[row_index].selected -> {
+            let evidence: |fallback|::Evidence = storage.table.rows[row_index].evidence;
+            let valid: bool8 = storage.valid_origins[row_index] && evidence.stream < 4096 && !storage.equal_ports[evidence.stream];
+            |packets|::include(selection, evidence, valid);
+        },
+        _ -> {}
+    };
+    transition {
+        end || selection.incomplete || row_index >= |fallback|::CAPACITY -> {},
+        _ -> select_packets(selection, storage, row_index + 1)
+    }
 }
 
 machine messages(
