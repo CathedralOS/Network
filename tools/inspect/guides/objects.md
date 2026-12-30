@@ -4,9 +4,65 @@
 
 Choose a [TCP conversation](tcp.md) with complete evidence in both directions. [Object indexing](../views/objects.omg) validates the whole exchange before selecting a response. Treat all exported bytes as untrusted data. Run commands from the Network root.
 
+- [Export by transfer filter](#export-by-transfer-filter)
 - [HTTP response objects](#http-response-objects)
 - [Large HTTP transfers](#large-http-transfers)
 - [HTTP/2 response objects](#http2-response-objects)
+
+## Export by transfer filter
+
+For a seekable file, use [mixed web transfers](web.md#compare-completed-transfers)
+to locate a completed response. The same predicate can select the body
+directly. The filter must match **exactly one** completed transfer.
+
+```sh
+file=tools/inspect/fixtures/http2.pcap
+build/inspect/inspect "$file" --decode web 38082 --transfers \
+    --tsv flow.first,web.version,web.exchange_id,web.response.status,web.response.body_length
+build/inspect/inspect "$file" --decode web 38082 --object \
+    --where 'flow.first=1 && web.exchange_id=15' >build/second.bin
+```
+
+Packet 10 completes two HTTP/2 responses. The selected stream is 15,
+the second object in request order. The command writes seven bytes,
+`second!`. The pair `flow.first` and `web.exchange_id` identifies the
+transfer in that unchanged input. The first field is the original
+conversation's opening packet number. The second is the one-based
+HTTP/1.1 request ordinal or the HTTP/2 stream ID. Packet numbers and
+flow IDs may change after editing or saving a capture subset.
+
+On the [two-section example](web.md#try-one-mixed-capture), choose the
+response by a path and minimum transfer time instead.
+
+```sh
+build/inspect/inspect build/mixed.pcapng --decode web 38080,38084 --object \
+    --where 'web.response.request_path=/replace && web.transfer_time>0.01' >build/echo.bin
+```
+
+Expect 49,301 bytes. The inspector preserves any Content-Encoding and
+omits HTTP framing and padding. A successful HEAD response yields zero
+bytes. Body export can disclose private content. Use it only on authorized
+captures, protect the output and avoid putting sensitive values in shell
+history. The inspector never chooses an output path from packet contents.
+
+`--object` implies `--transfers`. Only complete, observed responses are
+eligible. Preview the transfers and check the summary for gaps, resets or
+unfinished replies before drawing conclusions about missing matches.
+Exit 11 means no match and 23 means more than one. Resource exhaustion
+returns 4. These results withhold all bytes.
+
+The [second pass](../views/events/web_object.omg) verifies the same file
+through EOF using the [flow export checks](captures.md#save-whole-flows-matching-an-event).
+A detected change returns 18. The selected TCP connection must be complete
+in both directions with no byte conflicts. The inspector retains up to
+1 MiB per direction, including request and response headers, plus a
+coverage bitmap. Both HTTP readers validate the entire selected connection
+before writing, including subsequent responses. Incomplete TCP evidence
+returns 9 and invalid HTTP returns 10. The retained catalog permits up to
+64 objects and 64 payload spans per object. Larger responses can use the
+[file-backed HTTP/1.1](#large-http-transfers) and
+[HTTP/2](#large-http2-transfers) commands below. Always check the exit
+code. An output device failure can leave a partial file.
 
 ## HTTP response objects
 

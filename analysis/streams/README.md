@@ -50,6 +50,18 @@ Run `make check-analysis/streams` from the repository root for all
 [registered groups](build.omg). See the [test guide](tests/) for the
 shared fixtures and command-level comparisons.
 
+## Preserve HTTP header timing
+
+For the [ordered HTTP/1.1 reader](web.omg), give each batch a one-based
+packet number and a `Stamp` in the same capture clock as earlier batches.
+The completed event includes `headers` for the packet that ended its
+opening header. A linked response also carries `request_headers` from the
+oldest pending request. These packet numbers can differ from `linked` and
+the completion packet on a split upload or response. Missing clocks leave
+`timed` false. The existing `delay` still measures message completions.
+[Compare both HTTP versions](../../tools/inspect/guides/web.md#compare-completed-transfers)
+using this evidence alongside the HTTP/2 opening HEADERS clocks.
+
 ## Retained prefixes
 
 Import `{network_streams}/decode.omg` as `app`. Call
@@ -156,6 +168,15 @@ to eight informational responses before each final status. Apply the
 An upgrade, successful CONNECT, extra bytes, unsupported syntax, missing
 response or capacity failure rejects the catalog. The [CLI](../../tools/inspect/guides/objects.md#http-response-objects)
 lists lengths and byte ranges or exports one body by number.
+
+When the transfer came from a separate observation pass,
+[object_selection.number](object_selection.omg) maps a `Transfer` to
+a one-based object ordinal in the retained catalog. Supply a verified
+connection and the length of its response bytes. The selector compares
+method, status, body size and exchange identity, then checks every part
+range. A zero result rejects missing, duplicate or inconsistent evidence.
+For HTTP/2 the exchange identity is the stream ID. It can differ from
+the ordinal. See [direct export](../../tools/inspect/guides/objects.md#export-by-transfer-filter).
 
 For [larger HTTP/1.1 transfers](../../tools/inspect/guides/objects.md#large-http-transfers),
 use [object_windows.omg](object_windows.omg) after verifying both streams.

@@ -176,3 +176,11 @@ port matched TShark 4.4.19. Recheck on the intended system.
 The test compares every DNS reference in the two capture formats,
 round-trips the binary report through protoc, checks partial reports
 and repeats a section 32 times to exercise output buffering and isolation.
+
+## Aligned comparisons
+
+The `portable_alignment` case in [tests.omg](tests.omg) checks the
+field identifiers of the first packet match and the clock difference.
+It also visits every [time direction](../../analysis/capture/pcapng/epoch.omg)
+through the public reflection API. [Capture comparisons](../differential/clocks.mk)
+check the original packet and timestamp coordinates using TShark.

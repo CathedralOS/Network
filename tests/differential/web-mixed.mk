@@ -69,7 +69,8 @@ check:
 	timeout 10 $(INSPECT) "$$dir/same0" --decode web 38080 --interval 1 --where web.response |
 		jq -es '.[0].profile=="web" and .[0].events==2 and .[0].packets==2'
 	for arguments in '--decode http 38080,38084' '--decode web 38080,38080' '--decode web 80,0' '--decode web 80,' \
-			'--decode web 38080 --latency' '--follow 1 --large --decode web' \
+			'--decode http 38080 --transfers' '--decode web 38080 --transfers --transfers' \
+			'--decode web 38080 --where web.transfer_time' '--decode web 38080 --tsv web.response.body_length' '--follow 1 --large --decode web' \
 			'--decode web 38080 --tsv http.host' '--decode http 38080 --where web.response'; do
 		status=0
 		timeout 10 $(INSPECT) "$$dir/mixed" $$arguments >"$$dir/rejected" 2>/dev/null || status=$$?
@@ -77,3 +78,5 @@ check:
 		test ! -s "$$dir/rejected"
 	done
 	$(MAKE) -s -f tests/differential/web-capture.mk check DIR="$$dir"
+	$(MAKE) -s -f tests/differential/web-transfers.mk check DIR="$$dir"
+	$(MAKE) -s -f tests/differential/web-object.mk check DIR="$$dir"

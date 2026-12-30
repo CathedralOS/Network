@@ -145,6 +145,12 @@ visible ClientHello, including a HelloRetryRequest or immediate fatal
 alert. With a proxy, group by `proxy.target_port` to compare tunnels.
 The CONNECT response itself contributes no TLS sample.
 
+For [both HTTP versions](web.md#compare-completed-transfers), use
+`--decode web PORT[,PORT] --latency`. This measures request header to
+final response completion, including any request body after the opening
+header and the response body. Add `--by web.response.status` to group
+completed transfers by final status.
+
 For [cleartext HTTP/2](events.md#follow-concurrent-http2-responses),
 `http2.time` measures from the opening request HEADERS packet to the
 opening final response HEADERS packet. A split block contributes when
