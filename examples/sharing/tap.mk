@@ -148,7 +148,7 @@ run:
 	    # once after TAP capture, leaving the repair and other ports live.
 	    length=44
 	    if test "$$IP_VERSION" = 6; then length=64; fi
-	    rule=(-i guest-tap -s "$$guest_address" -d "$$peer" -p tcp --sport 41901 --dport 18183
+	    rule=(-i guest-tap -s "$$guest_address" -d "$$peer" -p tcp --sport 41901 --dport 18183 \
 	          --tcp-flags ALL PSH,ACK -m length --length "$$length" -m statistic --mode nth --every 1000 --packet 0)
 	    "$$firewall" -A INPUT "$${rule[@]}" -j ACCEPT
 	    "$$firewall" -A INPUT "$${rule[@]}" -j DROP
