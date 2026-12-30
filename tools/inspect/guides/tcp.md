@@ -205,11 +205,12 @@ exclusive. The corresponding payload occurs in both packets 68 and
 
 | Evidence | Interpretation |
 | --- | --- |
-| `tcp.time_relative`, `tcp.time_delta` | Exact seconds since the first packet and since the previous packet of this stream in either direction. Missing on absent, incompatible or backward clocks. |
+| `tcp.time_relative`, `tcp.time_delta` | Exact seconds since the first packet and since the previous packet of this stream in either direction. Missing on absent, incompatible or backward clocks. For counts at a single resolution, use `tcp.time_relative_ticks` or `tcp.time_delta_ticks`. |
 | `tcp.options.timestamp`, `tcp.options.timestamp_echo` | Sender TSval and echoed TSecr from the wire. |
 | `tcp.analysis.timestamp_delta` | Serial step from the previous timestamp by this sender, including wrap. A backward or half-space step sets `tcp.analysis.timestamp_reversed` or `tcp.analysis.timestamp_ambiguous` instead. |
 | `tcp.analysis.timestamp_echo_candidate` | The latest opposite-direction frame if its TSval matches TSecr. A repeated TSval sets `tcp.analysis.timestamp_echo_repeated` and suppresses the candidate. This test keeps only adjacent observations and cannot prove the origin of the echo. |
 | `tcp.options.sack.count`, `tcp.analysis.sack_gap` | Count of valid SACK blocks and distance from the cumulative ACK to the nearest block above it. Missing gap when no such block exists. |
+| `tcp.analysis.sack_bytes` | Distinct sequence positions reported above the cumulative ACK in this segment. A D-SACK below the ACK contributes zero. A block contained in another counts once. |
 | `tcp.options.sack.dsack` | The first block ends at or below the cumulative ACK, or lies within the second block above the ACK. `tcp.options.sack.dsack_le` and `tcp.options.sack.dsack_re` expose its raw edges. |
 | `tcp.analysis.duplicate_ack` | Repeated ACK on a segment without data, SYN, FIN or RST. Requires an unchanged sequence, unchanged nonzero window and observed peer data beyond the ACK. `tcp.analysis.duplicate_ack_frame` identifies the original ACK. `tcp.analysis.duplicate_ack_num` counts repeats from one. |
 | `tcp.analysis.options_invalid` | Malformed options or ambiguous timestamp or SACK evidence. Raw fields can still help investigate the segment. |

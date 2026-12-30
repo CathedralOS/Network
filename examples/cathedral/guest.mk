@@ -59,6 +59,8 @@ define check_peers
 	    command -v tshark >/dev/null
 	fi
 	if test "$(GUEST)" = listening; then
+	    export SOCAT="$${SOCAT:-socat}"
+	    command -v "$$SOCAT" >/dev/null
 	    command -v tshark >/dev/null
 	elif test "$(GUEST)" != cathedral; then
 	    if test "$(GUEST)" = events; then modes=(allowed refused media unsafe)

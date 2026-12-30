@@ -177,12 +177,22 @@ IP packet. Its link type is 101 (raw IP) and it has no single file offset.
 Compile a comma-separated field list with `projection.omg`'s `parse(bytes, tsv)`. A valid selection retains up to 16 columns in caller order. For JSON, an empty list selects all fields and an unknown single name selects none, preserving the original CLI behavior. Special display aliases do not introduce wire field IDs.
 
 Tabular output requires at least one known field or frame or flow metadata
-key. Wire columns use a packet ID. Integer metadata uses a nonempty `detail.key` with an
-associated display catalog position. Exact time uses `detail.position == catalog.EPOCH` and `display.time(context)`. `title` and `suffix` return canonical
-text. The optional `[N]` selects zero-based occurrence N, encoded internally
+key. Wire columns use a packet ID. Integer metadata uses a nonempty
+`detail.key` with an associated display catalog position. Exact epoch
+time uses `detail.position == catalog.EPOCH` and
+`display.time(context)`. `title` and `suffix` return canonical text. The optional `[N]` selects zero-based occurrence N, encoded internally
 as N+1 so zero can represent all occurrences. `@offset`, `@length` and
 `@count` select span or occurrence information. Counts apply to all
 occurrences. Metadata has no wire coordinates.
+
+Display positions are local to a build. `catalog.EXTRAS` and
+`Detail.position` retain the original byte-sized prefix. New event
+fields beyond that prefix use `Detail.observed` and leave the legacy
+position at zero. Use `projection.catalog_position(detail)` for the full
+`u16` position and `catalog.extra_name(position)` for its name.
+`catalog.EXTRA_COUNT` includes the extension. Enumerate the entire
+catalog with `catalog.name` through `catalog.LAST`. Packet field IDs
+and byte search scopes retain their own namespaces.
 
 Supply the same context to `display.metadata` and `display.matches_in`.
 If either `Columns.flows` or `Program.flows` is true, track flows before
@@ -379,7 +389,9 @@ uses the completion packet's resolution and excludes its UTC offset.
 Duration and epoch literals share the 16-entry time pool.
 
 Use `tcp.time_relative` and `tcp.time_delta` to compare seconds since
-the first and previous TCP segment in a conversation.
+the first and previous TCP segment in a conversation. The unsigned
+`tcp.time_relative_ticks` and `tcp.time_delta_ticks` retain the file's
+units and support value counts within one resolution.
 `tcp.analysis.timestamp_delta` is an unsigned sender-counter increment
 with no assumed tick rate.
 

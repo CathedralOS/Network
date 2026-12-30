@@ -1,6 +1,8 @@
 .PHONY: payloads
 compare: payloads
 payloads:
+	# Byte fields retain their positions when the display catalog grows.
+	timeout 10 $(INSPECT) tests/replay/dns.pcap --tsv frame.bytes,tcp.payload,udp.payload --where 'frame.number=0' | cmp - <(printf 'packet\tframe.bytes\ttcp.payload\tudp.payload\n')
 	mkdir -p $(D)
 	timeout 10 $(EDITCAP) -s 76 $(HTTP_INPUT) $(D)/payload-tcp.pcapng
 	timeout 10 $(EDITCAP) -s 76 tests/replay/dns.pcap $(D)/payload-udp.pcapng

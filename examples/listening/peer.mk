@@ -52,26 +52,39 @@ test "$$reply" = ONE
 exec 4>&-
 wait_for 'Network listener revoked and reopened'
 isolated
-exec 5<>"/dev/tcp/$$guest_address/18180"
+# A fixed Linux source port lets the next two attempts repeat the exact
+# four-tuple even though the first stream remains open.
+endpoint="TCP4:$$guest_address:18180,sourceport=28180"
+if test "$$IP_VERSION" = 6; then endpoint="TCP6:[$$guest_address]:18180,sourceport=28180"; fi
+coproc malformed { exec "$$SOCAT" -T5 - "$$endpoint" 2>listener/reset.log; }
+malformed_pid=$$malformed_PID
 wait_for 'Network listener reused slot and denied stale handle'
 # Linux still owns the original socket. Its next bytes must not
 # advance the replacement connection or trigger any response.
 printf 'LATE\n' >&3
 sleep .08
-printf 'BAD!' >&5
+printf 'BAD!' >&"$${malformed[1]}"
 wait_for 'Network listener reset malformed connection'
-read_status=0
-IFS= read -r -t 3 reply <&5 2>listener/reset.log || read_status=$$?
-test "$$read_status" = 1
+status=0
+wait "$$malformed_pid" || status=$$?
+test "$$status" = 1
 grep -Fq 'Connection reset by peer' listener/reset.log
-exec 5>&-
 exec 3>&-
 isolated
-exec 6<>"/dev/tcp/$$guest_address/18180"
-printf 'NEW\n' >&6
-IFS= read -r -t 5 reply <&6
+# Even with room in the backlog, the old tuple receives no reply.
+status=0
+timeout .7 "$$SOCAT" -u /dev/null "$$endpoint" 2>listener/held.log || status=$$?
+test "$$status" = 124
+wait_for 'Network listener tuple delay expired'
+isolated
+coproc fresh { exec "$$SOCAT" -T5 - "$$endpoint" 2>listener/fresh.log; }
+fresh_pid=$$fresh_PID
+sending=$${fresh[1]}
+printf 'NEW\n' >&"$$sending"
+IFS= read -r -t 5 reply <&"$${fresh[0]}"
 test "$$reply" = NEW
-exec 6>&-
+exec {sending}>&-
+wait "$$fresh_pid"
 wait_for 'Network listener verified both accounts and two closes'
 CONNECT
 endef
@@ -86,11 +99,15 @@ define check_connections
 	timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.checksum_status,tcp.payload --where tcp </dev/null >"$$summary"
 	timeout 10 "$$inspect" "$$capture" --tsv tcp.dst_port,tcp.flags --where \
 	    'tcp && (ipv4.src==10.0.2.9 || ipv6.src==2001:db8:1::9 || ipv4.dst==10.0.2.9 || ipv6.dst==2001:db8:1::9)' </dev/null >"$$summary.denied"
-	awk -F '\t' '
+	awk -v require_reuse="$$require_reuse" -F '\t' '
 	    FNR==1 {next}
 	    FNR==NR {if ($$2!=18180 || $$3!=2) bad=1; denied[$$1]=1; attempted++; refused=$$1; next}
 	    $$5!=2 {bad=1}
 	    denied[$$1] {next}
+	    $$3==18180 && $$4==2 && reset && $$2==28180 && ordinal[$$2]==3 {
+	        if (!refused_reuse) {refused_reuse=$$1; next}
+	        delete ordinal[$$2]
+	    }
 	    $$3==18180 && $$4==2 && !ordinal[$$2] {ordinal[$$2]=++connections; opened[connections]=$$1}
 	    $$3==18180 {
 	        client=ordinal[$$2]
@@ -107,7 +124,7 @@ define check_connections
 	    }
 	    $$2==18180 {
 	        client=ordinal[$$3]
-	        if (!client || (client==1 && late)) bad=1
+	        if (!client || (client==1 && late) || (client==3 && refused_reuse)) bad=1
 	        if ($$4==18 && !offered[client]) offered[client]=$$1
 	        if ($$4==17) ended[client]=$$1
 	        if (client==2 && $$6=="4f4e450a") echo_one=$$1
@@ -124,6 +141,8 @@ define check_connections
 	        before=refused<opened[1] && established[1]<paused && paused<opened[2] && established[2]<first && first<echo_one
 	        closed=echo_one<closing[2] && closing[2]<ended[2] && ended[2]<acknowledged[2]
 	        reuse=acknowledged[2]<opened[3] && established[3]<late && late<malformed && malformed<reset
+	        if (refused_reuse && !(reset<refused_reuse && refused_reuse<opened[4] && ordinal[28180]==4)) bad=1
+	        if (require_reuse && !refused_reuse) bad=1
 	        after=reset<opened[4] && established[4]<fresh && fresh<echo_new
 	        finished=echo_new<closing[4] && closing[4]<ended[4] && ended[4]<acknowledged[4]
 	        exit bad || !attempted || connections!=4 || !before || !closed || !reuse || !after || !finished
@@ -134,11 +153,13 @@ endef
 verify:
 	@grep -aFq 'Network listener supervisor has no device' listener.log
 	grep -aFq 'Network listener reused slot and denied stale handle' listener.log
+	grep -aFq 'Network listener tuple delay expired' listener.log
 	grep -aFq 'Network listener verified both accounts and two closes' listener.log
 	grep -aFq 'Network listener device released' listener.log
 	grep -aFq 'Cathedral kernel: initial program stopped: Returned(0)' listener.log
 	capture=listener.pcap
 	inspect="$$NETWORK/build/inspect/inspect"
+	require_reuse=1
 	summary=listener/segments.tsv
 	$(check_connections)
 	timeout 10 tshark -r "$$capture" -o tcp.check_checksum:TRUE -Y tcp -Tfields -e frame.number -e tcp.srcport -e tcp.dstport -e tcp.flags -e tcp.checksum.status -e tcp.payload </dev/null |
@@ -149,12 +170,17 @@ verify:
 	tail -n +2 "$$summary" | cmp - listener/tshark.tsv
 	timeout 10 tshark -r "$$capture" -Y 'tcp && (ip.addr == 10.0.2.9 || ipv6.addr == 2001:db8:1::9)' -Tfields -e frame.number </dev/null >listener/denied.tsv
 	tail -n +2 "$$summary.denied" | cut -f1 | cmp - listener/denied.tsv
-	echo 'PASS: four Linux clients, stale connection, reused slot, reset, two FIN exchanges'
+	echo 'PASS: four Linux connections, late data, reset, timed tuple reuse, two FIN exchanges'
 
 replay:
 	@inspect=build/inspect/inspect
 	for family in 4 6; do
+	    require_reuse=0
 	    capture="examples/listening/ipv$$family.pcap"
 	    summary="build/listener-$$family.tsv"
+	    $(check_connections)
+	    require_reuse=1
+	    capture="examples/listening/reuse$$family.pcap"
+	    summary="build/listener-reuse-$$family.tsv"
 	    $(check_connections)
 	done

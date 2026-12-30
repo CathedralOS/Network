@@ -11,6 +11,7 @@ use {network_sockets}/driver.omg;
 use {omega}/language/core/collections/slice.omg;
 
 public const OWNER: u64 = 2;
+public const REUSE_MS: u64 = 3000;
 
 public data Phase [copy] {
     # 1 case Resolving;
@@ -24,6 +25,7 @@ public data Phase [copy] {
     # 9 case Echoed;
     # 10 case Draining;
     # 11 case Finished;
+    # 12 case Released;
 }
 
 public data Trial {
@@ -31,6 +33,7 @@ public data Trial {
     listener: |model|::Handle;
     paused: |model|::Handle;
     paused_port: u16;
+    resume_ms: u64;
     client: |model|::Handle;
     port: u16;
     bytes: [u8; 4];
@@ -80,6 +83,15 @@ public machine step(
         },
         trial.phase in Phase::Closing -> link.service.closed == 0 || replace(link, trial, now),
         trial.phase in Phase::Draining -> link.service.closed == 1 || finish(@mutable link.service, trial, now),
+        trial.phase in Phase::Interrupted -> {
+            match link.service.reuse.count == 0 {
+                true -> {
+                    trial.phase = Phase::Released;
+                },
+                false -> {}
+            };
+            link.service.active == 1 && link.service.reuse.active == 0 && (link.service.reuse.count > 0 || now >= trial.resume_ms)
+        },
         trial.client.generation == 0 -> accept(@mutable link.service, trial, now),
         _ -> progress(@mutable link.service, trial, reset, now)
     };
@@ -96,6 +108,7 @@ machine accept(
     let ok: bool8 = match {
         accepted.status in |model|::Status::WouldBlock -> true,
         !(accepted.status in |model|::Status::OK) || port == 0 || port == trial.paused_port -> false,
+        (trial.phase in Phase::Released) && port != trial.port -> false,
         _ -> {
             trial.client = accepted.handle;
             trial.port = port;
@@ -179,9 +192,10 @@ machine complete(
             let aborted: bool8 = |slice|::bytes_equal(@trial.bytes[..], "BAD!") && |sockets|::abort(service, OWNER, trial.client, reset, now);
             trial.client = |model|::Handle { .. };
             trial.phase = Phase::Interrupted;
-            aborted && (reset.size == 54 || reset.size == 74)
+            trial.resume_ms = now +| REUSE_MS;
+            aborted && (reset.size == 54 || reset.size == 74) && service.reuse.next > now && service.reuse.count > 0
         },
-        Phase::Interrupted -> {
+        Phase::Released -> {
             trial.phase = Phase::Echoed;
             |slice|::bytes_equal(@trial.bytes[..], "NEW\n") && |sockets|::write(service, OWNER, trial.client, "NEW\n", now).count == 4
         },
@@ -203,12 +217,8 @@ machine replace(
     let reopened: bool8 = stopped && start(link, trial, now);
     trial.client = |model|::Handle { .. };
     trial.phase = Phase::Replaced;
-    reopened && retired.index == trial.listener.index && retired.generation != trial.listener.generation && (|sockets|::accept(
-        @mutable link.service,
-        OWNER,
-        retired,
-        now
-    ).status in |model|::Status::Denied)
+    reopened && link.service.reuse.count == 1 && link.service.reuse.next > now && retired.index == trial.listener.index && retired.generation != trial.listener.generation
+        && (|sockets|::accept(@mutable link.service, OWNER, retired, now).status in |model|::Status::Denied)
 }
 
 machine finish(
@@ -218,8 +228,9 @@ machine finish(
 ) -> bool8 {
     let after: |model|::Account = |sockets|::account(service, OWNER, now);
     trial.phase = Phase::Finished;
-    after.read == 8 && after.written == 4 && after.high_water == 2 && after.active == 1 && after.cancelled == 1 && service.high_water == 3 && service.closed == 2
-        && service.revoked == 2 && service.cancelled == 1 && service.failed == 0 && service.expired == 0
+    service.reuse.active == 0 && service.reuse.count == 0 && after.read == 8 && after.written == 4 && after.high_water == 2 && after.active == 1
+        && after.cancelled == 1 && service.high_water == 3 && service.closed == 2 && service.revoked == 2 && service.cancelled == 1 && service.failed == 0
+        && service.expired == 0
 }
 
 public machine report(
@@ -233,6 +244,7 @@ public machine report(
         (previous in Phase::Closing) && (current in Phase::Replaced) -> |clock|::report(gate, "Network listener revoked and reopened\n"),
         (previous in Phase::Replaced) && (current in Phase::Reused) -> |clock|::report(gate, "Network listener reused slot and denied stale handle\n"),
         (previous in Phase::Reused) && (current in Phase::Interrupted) -> |clock|::report(gate, "Network listener reset malformed connection\n"),
+        (previous in Phase::Interrupted) && (current in Phase::Released) -> |clock|::report(gate, "Network listener tuple delay expired\n"),
         (previous in Phase::Draining) && (current in Phase::Finished) -> |clock|::report(gate, "Network listener verified both accounts and two closes\n"),
         _ -> {}
     };

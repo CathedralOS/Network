@@ -21,6 +21,7 @@ use {network_tcp_window}/receive.omg as rx;
 use response.omg;
 use sockets.omg;
 use accepting.omg;
+use routers.omg;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/authority/process_authority.omg as io;
 use {omega}/language/core/process/process_exit.omg as proc;
@@ -62,6 +63,7 @@ public machine main()
                 length == 7 && |slice|::bytes_equal(@flag[..7], "--bulk6") -> 8,
                 length == 9 && |slice|::bytes_equal(@flag[..9], "--sockets") -> 9,
                 length == 8 && |slice|::bytes_equal(@flag[..8], "--accept") -> 10,
+                length == 9 && |slice|::bytes_equal(@flag[..9], "--routers") -> 11,
                 _ -> 0
             },
         _ -> 0
@@ -85,6 +87,7 @@ public machine main()
             let result: i32 = match |device|::Tap::ioctl(fd, 0x400454ca, @mutable ifr) == 0 {
                 true ->
                     match {
+                        mode == 11 -> blocks? failover(fd),
                         mode == 10 -> blocks? |accepting|::run(fd),
                         mode == 9 -> blocks? |sockets|::run(fd),
                         mode >= 7 -> blocks? |server|::run(fd, mode == 8, true),
@@ -352,19 +355,43 @@ data Setup {
     candidate: |neighbor|::Link;
     managed: |life|::Session;
     refreshed: bool8;
+    fallback: bool8;
 }
 
-machine configure(
-    fd: i32,
-    ctx: @mutable |routed|::Context,
-    expected: |neighbor|::Link,
-    start: u64
-) -> |neighbor|::Link
-    reaches |device|::TestInterface + |clock|::TimeHost
+machine failover(
+    fd: i32
+) -> i32
+    reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
     blocks?
     terminates?
 {
+    mutable context: |routed|::Context;
     mutable setup: Setup;
+    let expected: |neighbor|::Link = |routers|::local();
+    let start: u64 = |clock|::TimeHost::monotonic_ticks();
+    setup.fallback = true;
+    initialize(@mutable setup, expected);
+    blocks? |clock|::TimeHost::sleep(750);
+    let acquired: |neighbor|::Link = blocks? acquire(fd, @mutable context, @mutable setup, start, 12000);
+    let ready: bool8 = acquired.mac == expected.mac && |ip|::equal(acquired.local, expected.local) && setup.refreshed;
+    match !ready {
+        true -> {
+            |slaac|::withdraw(@mutable context, @mutable setup.managed);
+            |console|::Console::write_line("No approved router pair");
+            blocks? |clock|::TimeHost::sleep(1500);
+        },
+        false -> {}
+    };
+    transition ready {
+        true -> blocks? |routers|::exercise(fd, @mutable context, @mutable setup.managed, start),
+        false -> 40
+    }
+}
+
+machine initialize(
+    setup: @mutable Setup,
+    expected: |neighbor|::Link
+) {
     setup.candidate = expected;
     setup.server = |boot|::Server {
         scope: 11,
@@ -380,6 +407,20 @@ machine configure(
         prefix: |rt|::network(expected.local, 64),
         iid: 1
     };
+}
+
+machine configure(
+    fd: i32,
+    ctx: @mutable |routed|::Context,
+    expected: |neighbor|::Link,
+    start: u64
+) -> |neighbor|::Link
+    reaches |device|::TestInterface + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    mutable setup: Setup;
+    initialize(@mutable setup, expected);
     let ok: bool8 = expected.local.version == 6 || |dhcp|::begin(@mutable setup.client, expected.mac, 0x24816103, 0, 12);
     transition ok {
         true -> blocks? acquire(fd, ctx, @mutable setup, start, 12000),
@@ -405,6 +446,14 @@ machine acquire(
     let plan: |life|::Policy = |life|::Policy {
         host: setup.policy,
         primary_mac: setup.server.mac,
+        secondary: match setup.fallback {
+            true -> |routers|::secondary(),
+            false -> |ip|::IP { .. }
+        },
+        secondary_mac: match setup.fallback {
+            true -> 0x020000000003,
+            false -> 0
+        },
         id: 1,
         metric: 1,
         ..
@@ -452,8 +501,11 @@ machine tick(
             let old: |life|::Snapshot = setup.managed.current;
             let status: |life|::Status = |slaac|::receive(ctx, @mutable setup.managed, @frame, 11, now);
             let next: |life|::Snapshot = setup.managed.current;
-            setup.refreshed = (status in |life|::Status::Applied) && next.on_link && next.valid_until > old.valid_until && next.primary_until > old.primary_until
-                && (|life|::phase(@setup.managed, 24000) in |life|::Phase::Preferred);
+            let updated: bool8 = match setup.fallback {
+                true -> next.primary_until > now && next.secondary_until > now,
+                false -> next.valid_until > old.valid_until && next.primary_until > old.primary_until
+            };
+            setup.refreshed = (status in |life|::Status::Applied) && next.on_link && updated && (|life|::phase(@setup.managed, 24000) in |life|::Phase::Preferred);
             !(status in |life|::Status::TableConflict)
         },
         !(setup.task.phase in |admission|::Phase::Idle) -> !|boot|::conflict(@mutable setup.task, 11, @frame),
