@@ -286,6 +286,33 @@ Authorize the method separately even on the same origin. A redirect
 requires a new policy decision including whether the method and body
 may be sent again. Failure, cancellation or timeout cannot undo a write.
 
+### Observing a transfer
+
+`fetch.observe` accepts the same arguments and consumer as `stream`,
+followed by a mutable `fetch.Timing` output. It opts in to libsoup metrics
+for one request within the same private context, grants and deadlines.
+No header values, addresses, URLs, credentials or payloads enter the
+report. The caller owns the report and any authorization to share it.
+Timings and lengths can identify traffic even without payloads.
+
+- Each call replaces the prior report, including on refusal.
+  `available` means the provider supplied a metrics object. `complete`
+  means the caller received an OK transfer outcome. Other reports can
+  contain partial observations. Inspect HTTP status separately.
+- Timestamps are monotonic microseconds. Treat a zero endpoint or reversed
+  interval as unavailable. DNS may be absent for numeric addresses.
+  Connect includes TLS, and response start includes informational replies.
+  Response end can depend on input stream closure. Do not compare absolute
+  readings between hosts or assume each interval excludes application work.
+- Byte counts are libsoup's request and response header and body counters.
+  They can include HTTP framing and exclude TLS, socket retransmissions
+  and link overhead. Use `response.length` for decoded delivery. In
+  particular an HTTP/2 DATA frame costs more than its payload.
+- The [peer suite](../../tests/streaming/) verifies a compressed HTTP/1.1
+  response and an uncompressed HTTP/2 response with equal decoded sizes,
+  checks timing order on both and covers consumer cancellation followed
+  by grant refusal with the same output.
+
 ### Incremental upload
 
 Call `fetch.upload::<Input, State, Reader, Sink>` with the same grant,
