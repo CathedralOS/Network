@@ -1,0 +1,187 @@
+// Start with open. A subscription belongs to one active HTTPS origin.
+// Every scheduled step rechecks the profile, URL and numeric grant.
+// The ordinary scheduler owns deadlines, redirect budgets and ID reset.
+use {network_navigation}/browser.omg as nav;
+use {network_navigation}/model.omg;
+use {network_navigation}/upgrade.omg;
+use {network_hosted_http}/pinning.omg;
+use {network_hosted_http}/fetch.omg as http;
+use {network_url}/target.omg as url;
+use {network_eventsource}/schedule.omg as control;
+use {omega}/language/core/collections/slice.omg;
+use session.omg as events;
+
+public data Subscription {
+    channel: |events|::Subscription;
+    credentials: u8;
+    generation: u64;
+    address: [u8; 4363];
+    length: u64;
+}
+
+public machine open(
+    app: @mutable |nav|::Browser,
+    subscription: @mutable Subscription,
+    route: |pinning|::Destination,
+    redirects: u8,
+    credentials: u8,
+    partition: u64,
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    policy: |control|::Policy,
+    deadline: u64
+) -> bool8 {
+    mutable ticket: |upgrade|::Ticket;
+    mutable canonical: [u8; 4363];
+    let remaining: u64 = deadline -| |events|::now();
+    let budget: u32 = match remaining > 300000 {
+        true -> 300000,
+        false -> remaining as u32
+    };
+    ticket.resource.size = address.length;
+    let ready: bool8 = subscription.channel.partition == 0 && app.origin_generation != 0xffffffffffffffff && numeric(route, grant) && |slice|::copy_bytes_range(
+        address,
+        @mutable ticket.resource.address[..],
+        0,
+        0,
+        address.length
+    ) && |upgrade|::prepare(app, credentials, partition, ca, budget, @mutable ticket) == |model|::OK;
+    let size: u64 = serialize(@ticket.resource.page.target, @mutable canonical);
+    let allowed: bool8 = ready && size > 0 && size <= 4363 && |events|::open_to(
+        route,
+        redirects,
+        @mutable subscription.channel,
+        partition,
+        grant,
+        @canonical[..size],
+        ca,
+        policy,
+        deadline
+    );
+    match allowed {
+        true -> {
+            subscription.generation = app.origin_generation;
+            subscription.credentials = credentials;
+            subscription.address = ticket.resource.address;
+            subscription.length = address.length;
+        },
+        false -> {}
+    };
+    allowed
+}
+
+machine numeric(
+    route: |pinning|::Destination,
+    grant: @[u8]
+) -> bool8 {
+    let pinned: bool8 = match route {
+        |pinning|::Destination::System -> false,
+        |pinning|::Destination::Pinned { .. } -> |pinning|::allowed(route, grant)
+    };
+    pinned
+}
+
+machine serialize(
+    target: @|url|::Target,
+    out: @mutable [u8; 4363]
+) -> u64 {
+    let n: u64 = target.origin_length;
+    let p: u64 = target.path_length;
+    let ok: bool8 = n > 0 && n <= 267 && p > 0 && p <= 4096 && |slice|::copy_bytes_range(@target.origin[..], @mutable out[..], 0, 0, n) && |slice|::copy_bytes_range(
+        @target.path[..],
+        @mutable out[..],
+        0,
+        n,
+        p
+    );
+    transition ok {
+        true -> n +| p,
+        false -> 0
+    }
+}
+
+public machine step<Application, const Sink: |events|::Listener<Application>>(
+    app: @mutable |nav|::Browser,
+    subscription: @mutable Subscription,
+    route: |pinning|::Destination,
+    credentials: u8,
+    partition: u64,
+    grant: @[u8],
+    path: @[u8],
+    ca: @[u8],
+    limits: |events|::Limits,
+    state: @mutable Application
+) -> |events|::Result
+    blocks?
+    terminates?
+{
+    mutable ticket: |upgrade|::Ticket;
+    ticket.resource.address = subscription.address;
+    ticket.resource.size = subscription.length;
+    let permitted: bool8 = credentials == subscription.credentials && subscription.generation == app.origin_generation && |events|::authorized(
+        @subscription.channel,
+        route,
+        partition,
+        grant,
+        ca
+    ) && |upgrade|::prepare(app, credentials, partition, ca, limits.total_ms, @mutable ticket) == |model|::OK && exact(@subscription.channel.target, path)
+        && exact(@ticket.resource.page.target, path);
+    let length: u64 = ticket.length;
+    mutable fields: |http|::Block;
+    let result: |events|::Result = match permitted && length <= 4096 {
+        false -> {
+            |control|::fail(@mutable subscription.channel.schedule, |control|::REFUSED);
+            |events|::Result {
+                phase: subscription.channel.schedule.phase,
+                reason: subscription.channel.schedule.reason,
+                ..
+            }
+        },
+        true -> blocks? |events|::step_selected::<Application,
+        Sink>(route, @mutable subscription.channel, state, partition, grant, ca, limits, @ticket.cookie[..length], @mutable fields)
+    };
+    let stream: bool8 = result.status == 200 && result.phase == |control|::WAITING && result.transport == |http|::OK;
+    let stopped: bool8 = result.transport == |http|::CANCELLED && (result.phase == |control|::REDIRECT || (result.status == 204 && result.phase == |control|::CLOSED));
+    match result.attempted && (stream || stopped) && !|upgrade|::commit_events(app, @ticket, @fields) {
+        true -> |control|::fail(@mutable subscription.channel.schedule, |control|::CLOCK),
+        false -> {}
+    };
+    |events|::Result {
+        phase: subscription.channel.schedule.phase,
+        reason: subscription.channel.schedule.reason,
+        attempted: result.attempted,
+        status: result.status,
+        transport: result.transport,
+        due: subscription.channel.schedule.due,
+        delivered: result.delivered
+    }
+}
+
+machine exact(
+    target: @|url|::Target,
+    path: @[u8]
+) -> bool8 {
+    let size: u64 = target.path_length;
+    size > 0 && size <= 4096 && |slice|::bytes_equal(path, @target.path[..size])
+}
+
+// Approval changes the stored URL, never the credential or origin grant.
+// The next step still requires independent path and profile authorization.
+public machine accept_redirect(
+    subscription: @mutable Subscription,
+    route: |pinning|::Destination,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    approved_path: @[u8]
+) -> bool8 {
+    let allowed: bool8 = |events|::accept_redirect(route, @mutable subscription.channel, partition, grant, ca, approved_path);
+    match allowed {
+        true -> {
+            subscription.length = serialize(@subscription.channel.target, @mutable subscription.address);
+        },
+        false -> {}
+    };
+    allowed
+}
