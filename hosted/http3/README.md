@@ -145,6 +145,51 @@ in quiche.h, with 16-byte sockaddr_in, 28-byte sockaddr_in6, 32-byte receive inf
 send info and 32-byte header descriptors. Treat an ABI upgrade as a
 reviewed dependency change.
 
+## Separate connections on a shared UDP socket
+
+Use [shared.exchange](shared.omg) for one to four anonymous GETs which
+may share a local port but need **independent QUIC and HTTP/3 sessions**.
+For several requests in one authenticated connection use `fetch.batch`.
+Sharing a socket makes origins linkable and exposes the allocation order.
+Choose this profile only inside a single authorized privacy group.
+
+- Pair each `fetch.Request` with a `shared.grant` containing the trusted
+  canonical HTTPS origin and a deadline budget of 1–300000 ms. Supply
+  the numeric source and approved peer address (both IPv4 or both IPv6),
+  absolute trust file path, output buffer up to 16 MiB and a controller.
+  The peer port and TLS name come from each checked URL. A bad grant or
+  insufficient aggregate capacity refuses the group before binding.
+- Response buffers follow request order, at offsets given by the sum of
+  prior capacities. Check the outer `outcome` for socket errors and then
+  every `responses[job_index].outcome` for its own result. Read only the
+  successful length. A 404 can be a complete response. After a successful
+  bind the provider clears each failed job's output region. Preflight or
+  bind failure leaves the buffer unchanged.
+- The [event loop](multiplex.omg) advances all active jobs before the
+  next read, polling the controller before each step. Return false for
+  one job to stop it without flushing pending output. Socket waits are
+  capped at 25 ms and bounded by QUIC timers and request deadlines.
+  Timers start before preflight. One deadline or bad certificate does
+  not cancel the others. A socket failure or 524,288-step limit ends the
+  group. These are cooperative checks and cannot preempt a native call.
+- Each connection uses a [provider-issued prefix](../../stack/quic/)
+  and 12 bytes from the system random service. The provider checks
+  the whole destination ID and exact peer before passing a datagram to
+  quiche. `routed` counts submissions, including bytes the endpoint can
+  still reject. `ignored` counts unrouted or oversize packets. Only
+  quiche handles protected fields and certificate verification. This
+  profile has no migration, ID rotation, cookies or connection reuse
+  across calls. A stalled or flooded socket can still affect every job.
+
+The [isolated fixture](../../tests/http3/shared/main.omg) uses the
+normal HTTP/3 test command below. On each loopback family the
+[ngtcp2 log check](../../tests/http3/shared/peer.awk) verifies one
+client port, four independent connections and four different paths on
+stream zero. A separate run pairs a successful 32 KiB download with a
+silent peer, an interrupted handshake and a wrong certificate name.
+It also tests capacity failure after valid preflight and checks that
+a refused final job prevents the entire group from opening a socket.
+
 ## Ordered GETs
 
 [ordered.omg](ordered.omg) serves the [ordered browser API](../http3_browser/#ordered-pages).

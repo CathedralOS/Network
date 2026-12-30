@@ -1,0 +1,319 @@
+// Keep HPACK state per HTTP/2 sender. WebSocket cursors are keyed by
+// the pair of conversation and stream, independent of ordinary requests.
+use {network_streams}/websocket2.omg as tunnels;
+use {network_streams}/h2_timeline.omg as frames;
+use {network_streams}/ordered.omg as order;
+use {network_streams}/selected.omg;
+use {network_query}/stream_fields.omg as field;
+use {network_query}/event_schema.omg as schema;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {network_statistics}/frequency_index.omg as expanded;
+use {omega}/language/core/authority/process_authority.omg as io;
+use views/events/profile.omg;
+use views/events/report.omg as rendering;
+use views/events/websocket.omg;
+use views/events/socket_counts.omg as totals;
+
+public data Storage {
+    connections: [|tunnels|::Connection; 4096];
+    senders: [|frames|::Sender; 8192];
+    pool: [|frames|::Scratch; 32];
+    sessions: [|tunnels|::Tunnel; 128];
+}
+
+Frames satisfies |profile|::Profile<Storage> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Storage
+    )
+        reaches none
+    {
+        senders(storage, @mutable state.tally.statuses, 0);
+        state.tally.sockets.open = active(storage, 0, 0);
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Storage,
+        values_index: @mutable [|expanded|::Cell],
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let sender: u64 = direction.sender;
+        let peer: u64 = direction.peer;
+        let ok: bool8 = match {
+            sender >= 8192 || peer >= 8192 -> false,
+            _ -> {
+                let connection: u64 = sender / 2;
+                match (direction.segment.flags & 4) != 0 {
+                    true -> |frames|::reset(@mutable storage.senders[peer], @mutable storage.pool[..]),
+                    false -> {}
+                };
+                mutable batch: |frames|::Batch = |frames|::begin(
+                    @mutable storage.senders[sender],
+                    @mutable storage.pool[..],
+                    direction.segment,
+                    payload.length,
+                    direction.from_client
+                );
+                let written: bool8 = envelopes(
+                    state,
+                    storage,
+                    values_index,
+                    columns,
+                    predicate,
+                    context,
+                    report,
+                    frame,
+                    payload,
+                    sender,
+                    @mutable batch,
+                    payload.length +| 1
+                );
+                let current: @|order|::State = @storage.senders[sender].tcp;
+                let opposite: @|order|::State = @storage.senders[peer].tcp;
+                match connection < 4096 && (current.status > |order|::RUNNING || opposite.status > |order|::RUNNING || (current.fin && opposite.fin)) {
+                    true -> {
+                        let stop: |tunnels|::Event = |tunnels|::interrupt(
+                            @mutable storage.connections[connection],
+                            @mutable storage.sessions[..],
+                            connection + 1
+                        );
+                        state.tally.sockets.interrupted = state.tally.sockets.interrupted +| stop.interrupted;
+                    },
+                    false -> {}
+                };
+                written
+            }
+        };
+        ok
+    }
+}
+
+machine envelopes(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    sender: u64,
+    batch: @mutable |frames|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires sender < 8192
+    terminates by budget
+{
+    let slot: u64 = storage.senders[sender].slot;
+    let connection: u64 = sender / 2;
+    let client: bool8 = storage.senders[sender].client;
+    mutable opening: [|frames|::Opening; 1];
+    mutable skip: [|selected|::Sample; 0];
+    let item: |frames|::Event = |frames|::next_opening(
+        @mutable storage.senders[sender],
+        @mutable storage.pool[..],
+        @mutable skip[..],
+        batch,
+        payload,
+        @mutable opening[..]
+    );
+    let size: u64 = item.frame.length +| 9;
+    let ok: bool8 = match {
+        !item.ready -> true,
+        slot == 0 || slot > 32 || connection >= 4096 || size > 16393 -> false,
+        _ -> {
+            mutable cursor: |tunnels|::Cursor;
+            let bytes: @[u8] = envelope(@storage.pool[slot - 1], size);
+            let signal: |tunnels|::Event = |tunnels|::accept(
+                @mutable storage.connections[connection],
+                @mutable storage.sessions[..],
+                @mutable cursor,
+                connection + 1,
+                client,
+                batch.packet,
+                @item,
+                opening[0],
+                bytes
+            );
+            emit(state, values_index, columns, predicate, context, report, frame, client, @item, @signal) && drain(
+                state,
+                @mutable storage.sessions[..],
+                values_index,
+                columns,
+                predicate,
+                context,
+                report,
+                frame,
+                @item,
+                @mutable cursor,
+                bytes,
+                size +| 1
+            )
+        }
+    };
+    transition {
+        !ok || !item.ready || batch.at >= batch.length -> ok,
+        budget == 0 -> false,
+        _ -> envelopes(state, storage, values_index, columns, predicate, context, report, frame, payload, sender, batch, budget - 1)
+    }
+}
+
+machine envelope(
+    scratch: @|frames|::Scratch,
+    size: u64
+) -> @[u8]
+    requires size <= 16393
+{
+    @scratch.bytes[..size]
+}
+
+machine drain(
+    state: @mutable |profile|::State,
+    sessions: @mutable [|tunnels|::Tunnel],
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    item: @|frames|::Event,
+    cursor: @mutable |tunnels|::Cursor,
+    bytes: @[u8],
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    terminates by budget
+{
+    let signal: |tunnels|::Event = |tunnels|::read(sessions, cursor, bytes);
+    let ok: bool8 = emit(state, values_index, columns, predicate, context, report, frame, cursor.client, item, @signal);
+    transition {
+        !ok || cursor.slot == 0 -> ok,
+        budget == 0 -> false,
+        _ -> drain(state, sessions, values_index, columns, predicate, context, report, frame, item, cursor, bytes, budget - 1)
+    }
+}
+
+machine emit(
+    state: @mutable |profile|::State,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    client: bool8,
+    item: @|frames|::Event,
+    signal: @|tunnels|::Event
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let ok: bool8 = match signal.kind {
+        |tunnels|::Kind::Ignored -> true,
+        _ -> {
+            |totals|::count(@mutable state.tally.sockets, signal);
+            match signal.kind == |tunnels|::Kind::Limit {
+                true -> {
+                    state.tally.limits = state.tally.limits +| 1;
+                },
+                false -> {}
+            };
+            context.observed = fields(item, signal, client);
+            |rendering|::emit(state, values_index, columns, predicate, context, report, frame, |totals|::kind(signal.kind))
+        }
+    };
+    ok
+}
+
+machine fields(
+    item: @|frames|::Event,
+    signal: @|tunnels|::Event,
+    client: bool8
+) -> |event|::Fields {
+    mutable result: |event|::Fields;
+    match signal.kind == |tunnels|::Kind::Frame {
+        true -> {
+            result = |websocket|::fields(signal.frame);
+        },
+        false -> {
+            |event|::set(@mutable result, |field|::WEBSOCKET_CLIENT, |profile|::bit(client));
+            match signal.request != 0 {
+                true -> |event|::set(@mutable result, |field|::WEBSOCKET_REQUEST_IN, signal.request),
+                false -> {}
+            };
+            match signal.response != 0 {
+                true -> |event|::set(@mutable result, |field|::WEBSOCKET_RESPONSE_IN, signal.response),
+                false -> {}
+            };
+        }
+    };
+    |schema|::set(@mutable result, |field|::WEBSOCKET2_KIND, |totals|::number(signal.kind));
+    |event|::set(@mutable result, |field|::HTTP2_STREAM_ID, item.frame.stream);
+    |event|::set(@mutable result, |field|::HTTP2_TYPE, item.frame.kind as u64);
+    |event|::set(@mutable result, |field|::HTTP2_LENGTH, item.frame.length);
+    match item.status != 0 {
+        true -> |event|::set(@mutable result, |field|::HTTP2_STATUS, item.status),
+        false -> {}
+    };
+    match signal.enabled != 0 {
+        true -> |schema|::set(@mutable result, |field|::WEBSOCKET2_ENABLED_IN, signal.enabled),
+        false -> {}
+    };
+    match signal.kind == |tunnels|::Kind::Reset {
+        true -> |schema|::set(@mutable result, |field|::WEBSOCKET2_RESET_CODE, signal.reset_code),
+        false -> {}
+    };
+    result
+}
+
+machine senders(
+    storage: @Storage,
+    statuses: @mutable [u64; 14],
+    sender: u64
+)
+    terminates by 8192u64 -| sender
+{
+    match sender < 8192 {
+        true -> {
+            let status: u64 = |frames|::status(@storage.senders[sender], @storage.pool[..]) as u64;
+            match status < 14 {
+                true -> {
+                    statuses[status] = statuses[status] +| 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        sender >= 8192 -> {},
+        _ -> senders(storage, statuses, sender + 1)
+    }
+}
+
+machine active(
+    storage: @Storage,
+    slot: u64,
+    total: u64
+) -> u64
+    terminates by 128u64 -| slot
+{
+    transition {
+        slot >= 128 -> total,
+        storage.sessions[slot].owner == 0 -> active(storage, slot + 1, total),
+        _ -> active(storage, slot + 1, total +| 1)
+    }
+}

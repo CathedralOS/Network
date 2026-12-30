@@ -1,0 +1,214 @@
+// One local socket, independent authenticated connections. Only group
+// jobs that have explicit permission to share a network identity.
+use {network_quic_dispatch}/dispatch.omg;
+use {omega}/language/core/collections/slice.omg;
+use {system}/network/network.omg as net;
+use {system}/random/random.omg;
+use deadlines.omg;
+use fetch.omg;
+use model.omg;
+use transport.omg;
+use multiplex.omg;
+
+public data Grant [copy] {
+    # 1 origin: [u8; 267];
+    # 2 length: u64;
+    # 3 timeout_ms: u32;
+}
+
+public data Result [copy] {
+    # 1 outcome: u8;
+    # 2 port: u16;
+    # 3 responses: [|model|::Response; 4];
+    # 4 routed: [u64; 4];
+    # 5 ignored: u64;
+}
+
+public trait Controller<State> {
+    machine active(
+        state: @mutable State,
+        job_index: u64,
+        routed: u64
+    ) -> bool8
+        reaches none;
+}
+
+public machine grant(
+    origin: @[u8],
+    timeout_ms: u32
+) -> Grant {
+    mutable entry: Grant;
+    let copied: bool8 = |slice|::copy_bytes_range(origin, @mutable entry.origin[..], 0, 0, origin.length);
+    match copied {
+        true -> {
+            entry.length = origin.length;
+            entry.timeout_ms = timeout_ms;
+        },
+        false -> {}
+    };
+    entry
+}
+
+data Session {
+    count: u64;
+    table: |dispatch|::Table;
+    connections: [|model|::Connection; 4];
+    paths: [|model|::Handshake; 4];
+    reply: Result;
+}
+
+public machine exchange<State, const Control: Controller<State>::active>(
+    grants: @[Grant],
+    jobs: @[|model|::Request],
+    source: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    body: @mutable [u8],
+    state: @mutable State
+) -> Result
+    blocks?
+{
+    mutable session: Session;
+    session.count = jobs.length;
+    let start: u64 = |deadlines|::now();
+    let valid: bool8 = jobs.length > 0 && jobs.length <= 4 && jobs.length == grants.length && body.length <= 16777216 && authorize(
+        @mutable session,
+        grants,
+        jobs,
+        source,
+        peer,
+        ca,
+        body.length,
+        start,
+        0,
+        0
+    );
+    let outcome: u8 = match valid {
+        false -> |model|::REFUSED,
+        true ->
+            match blocks? |net|::NetworkService::bind_datagram(session.paths[0].local) {
+                |net|::DatagramSocketOutcome::Ok { socket } -> {
+                    mutable client: |net|::DatagramSocket = move socket;
+                    session.reply.port = client.local.port;
+                    blocks? connect(@mutable session, @client, 0);
+                    let result: u8 = blocks? |multiplex|::drive::<State, Control>(@mutable session, @mutable client, body, state, 524288);
+                    finish(@mutable session, body, result, 0);
+                    let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(client);
+                    match closed in |net|::NetworkUnitOutcome::Ok {
+                        true -> result,
+                        false -> |model|::FAILED
+                    }
+                },
+                _ -> |model|::FAILED
+            }
+    };
+    session.reply.outcome = outcome;
+    session.reply
+}
+
+machine authorize(
+    session: @mutable Session,
+    grants: @[Grant],
+    jobs: @[|model|::Request],
+    source: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    capacity: u64,
+    start: u64,
+    offset: u64,
+    job_index: u64
+) -> bool8
+    terminates by 4u64 -| job_index
+{
+    let accepted: bool8 = match job_index < jobs.length && job_index < grants.length && job_index < 4 {
+        false -> false,
+        true -> {
+            let scope: Grant = grants[job_index];
+            let length: u64 = scope.length;
+            session.connections[job_index].count = 1;
+            session.connections[job_index].deadline = start +| (scope.timeout_ms as u64);
+            length > 0 && length <= 267 && |fetch|::prepare(
+                @mutable session.connections[job_index],
+                @scope.origin[..length],
+                @jobs[job_index..job_index + 1],
+                offset,
+                capacity,
+                0,
+                false
+            ) && |fetch|::handshake(@session.connections[job_index], @mutable session.paths[job_index], source, peer, ca, scope.timeout_ms)
+        }
+    };
+    transition {
+        !accepted || job_index >= jobs.length -> false,
+        job_index +| 1 == jobs.length -> true,
+        job_index >= 3 -> false,
+        _ -> authorize(session, grants, jobs, source, peer, ca, capacity, start, offset +| jobs[job_index].capacity, job_index + 1)
+    }
+}
+
+machine connect(
+    session: @mutable Session,
+    client: @|net|::DatagramSocket,
+    job_index: u64
+)
+    blocks?
+    terminates by 4u64 -| job_index
+{
+    match job_index < session.count && job_index < 4 {
+        false -> {},
+        true -> {
+            mutable suffix: [u8; 12];
+            let random: bool8 = blocks? |random|::fill(@mutable suffix[..]);
+            let current: u64 = |deadlines|::now();
+            let deadline: u64 = session.connections[job_index].deadline;
+            let registration: |dispatch|::Registration = match random && current < deadline {
+                true -> |dispatch|::issue(@mutable session.table, job_index + 1, @suffix, deadline, current),
+                false -> |dispatch|::Registration { .. }
+            };
+            let outcome: u8 = match {
+                current >= deadline -> |model|::TIMED_OUT,
+                registration.status != |dispatch|::Status::Complete -> |model|::FAILED,
+                !|transport|::open(@mutable session.connections[job_index], client, @session.paths[job_index], @registration.id, deadline) -> |model|::FAILED,
+                _ -> 0
+            };
+            session.reply.responses[job_index].outcome = outcome;
+        }
+    };
+    transition {
+        job_index >= 3 || job_index +| 1 >= session.count -> {},
+        _ -> blocks? connect(session, client, job_index + 1)
+    }
+}
+
+machine finish(
+    session: @mutable Session,
+    body: @mutable [u8],
+    outcome: u8,
+    job_index: u64
+)
+    terminates by 4u64 -| job_index
+{
+    match job_index < session.count && job_index < 4 {
+        false -> {},
+        true -> {
+            |dispatch|::revoke(@mutable session.table, job_index + 1);
+            |transport|::discard(@mutable session.connections[job_index]);
+            let start: u64 = session.connections[job_index].streams[0].offset;
+            let end: u64 = session.connections[job_index].streams[0].end;
+            match session.reply.responses[job_index].outcome != |model|::OK && start <= end && end <= body.length {
+                true -> |slice|::fill_bytes(@mutable body[start..end], 0),
+                false -> {}
+            };
+            match session.reply.responses[job_index].outcome == 0 {
+                true -> {
+                    session.reply.responses[job_index].outcome = outcome;
+                },
+                false -> {}
+            };
+        }
+    };
+    transition {
+        job_index >= 3 || job_index +| 1 >= session.count -> {},
+        _ -> finish(session, body, outcome, job_index + 1)
+    }
+}
