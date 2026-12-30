@@ -29,6 +29,22 @@ handshake](../). No fallback occurs between these protocols.
    CONNECT and accommodate the requested stream count. Only then can
    [never-indexed CONNECT headers](request.omg) leave the client.
 
+## Attach one browser credential
+
+A trusted host can call `queue_profile` with the same arguments and
+a final slice of preselected cookie bytes, possibly empty. Supply at
+most 4,096 printable ASCII bytes. The whole encoded opening must fit
+5,120 bytes. The cookie uses the never-indexed representation. This
+mode requires a fresh session and excludes a second tunnel.
+
+Only consume `session.decoder.opening` on Opened. It contains the
+regular fields of the successful response, excluding the status and
+any interim sections. It preserves order and duplicates up to 64
+fields and 16 KiB including delimiters. An overflow stops the session.
+Keep requests, responses and HPACK storage private. The host owns
+cookie selection, response policy and authorization of each change.
+Rebuild consumers for the added Decoder fields.
+
 ## Drive the exchange
 
 - Use `next` with the unconsumed input suffix. Advance by
