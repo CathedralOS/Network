@@ -6,6 +6,10 @@ no file, update or network service. Keep the installed list current,
 including private suffixes, and invalidate stored domain cookies when
 a boundary changes.
 
+Begin at [site.omg](site.omg). `registrable` validates the host and
+tests each suffix from longest to shortest. [build.omg](build.omg)
+binds these checks to the local provider.
+
 Pass successful canonical ASCII [URL targets](../../protocols/url).
 `site.registrable` returns the length of the rightmost registrable domain
 in the host. For example, `shop.example.co.uk` returns 13 for

@@ -5,6 +5,14 @@ It is pure Omega with no network, storage or clock services. Decisions
 govern browser sharing. They never grant permission to reach a host,
 send credentials or bypass other browser security checks.
 
+Follow a request through [cors.omg](cors.omg). `plan` calls
+[author field validation](author.omg) to reject forbidden fields,
+classify safelisted values and sort the names to request. The
+[response parser](headers.omg) supplies the singleton and token-list
+checks for both `preflight` and `response`. Only `exposed` selects
+fields for script. See [the hosted caller](../../hosted/cors/) for the
+separate authority checks and the stop before a denied GET.
+
 ## Before sending
 
 Call `cors.plan(@source, @destination, @context, method, author_fields)`
@@ -18,7 +26,7 @@ type. Add browser-controlled fields separately. Replan on any change.
 | Context | Trusted input |
 | --- | --- |
 | `mode` | SAME_ORIGIN, CORS or NO_CORS |
-| `credentials` | 0 omit, 1 same-origin or 2 include |
+| `credentials` | `OMIT`, `SAME_ORIGIN_CREDENTIALS` or `INCLUDE` |
 | `partition` | Top-level site and profile isolation key. Zero disables preflight reuse |
 | `opaque_origin` | Serialize the initiating origin as null. Never reuse a permit for this identity |
 | `cors_tainted` | Preserve CORS response tainting across redirects even when returning to the initiating origin |
