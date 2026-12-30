@@ -13,5 +13,6 @@ The [TShark suite](../../../tests/differential/) adds independent comparisons.
 | [HTTP/1](objects.pcap) | `--follow 1 --objects` produces the [response catalog](objects.jsonl) |
 | [HTTP/2](http2.pcap) | [Frame, header and object checks](../../../tests/differential/http2-objects.mk) on port 38082 |
 | [Encoded HTTP/1](encoded-http.pcap) and [encoded HTTP/2](encoded-http2.pcap) | [Decoded representations](../../../tests/differential/encoded.md) and rejected compressed bodies |
+| [Two layers over HTTP/1](pairs-http.pcap) and [HTTP/2](pairs-http2.pcap) | [Ordered coding pairs](../../../tests/differential/encoded.md#two-layers) and rejected representations |
 | [Fragments](fragments.pcapng) | `--reassemble` produces [packet evidence](fragments.jsonl) |
 | [Multiple sections](section-selection.pcapng) | `--capture --where frame.contains=450000` writes this [packet subset](section-subset.pcapng) |
