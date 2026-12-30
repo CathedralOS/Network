@@ -1,0 +1,211 @@
+// Observe one HTTP/1.1 CONNECT exchange per ordered TCP connection.
+// Leave all tunnel bytes, including a suffix of the response packet,
+// to the caller. No authority, request path or header text is exported.
+use http_header.omg as head;
+use ordered.omg as order;
+use opening.omg;
+use {network_http}/wire.omg as http;
+use {network_url}/syntax.omg;
+use {network_url}/host.omg as hosts;
+
+public data Connection {
+    status: u8;
+    slot: u64;
+    request_in: u64;
+    response_in: u64;
+    target_port: u64;
+    code: u64;
+    provisional: u64;
+    tunnel: bool8;
+}
+
+public data Scratch {
+    claimed: bool8;
+    header: |head|::Buffer;
+}
+
+public data Step [copy] {
+    response: bool8;
+    offset: u64;
+}
+
+// Call after ordered.accept. Pass the state for this sender, including
+// FIN and errors. Once the tunnel opens, only its consumer advances.
+public machine advance(
+    connection: @mutable Connection,
+    pool: @mutable [Scratch],
+    sender: @|order|::State,
+    packet: u64,
+    payload: @[u8],
+    client: bool8
+) -> Step {
+    let finished: bool8 = sender.fin && (!client || connection.request_in == 0);
+    let step: Step = match {
+        connection.status > |order|::RUNNING || connection.response_in != 0 -> Step { .. },
+        sender.status > |order|::RUNNING -> fail(connection, sender.status),
+        payload.length == 0 && finished -> fail(connection, |order|::TRUNCATED),
+        payload.length == 0 -> Step { .. },
+        sender.status != |order|::RUNNING || packet == 0 -> fail(connection, |order|::INVALID),
+        !client && connection.request_in == 0 -> fail(connection, |order|::UNPAIRED),
+        client && connection.request_in != 0 -> fail(connection, |order|::UNSUPPORTED),
+        _ -> {
+            match connection.slot == 0 {
+                true -> {
+                    connection.slot = reserve(pool, 0);
+                },
+                false -> {}
+            };
+            let slot: u64 = connection.slot;
+            match {
+                slot == 0 || slot > pool.length -> fail(connection, |order|::LIMIT),
+                _ -> parse(connection, @mutable pool[slot - 1].header, packet, payload, client, sender.fin, 0, 9)
+            }
+        }
+    };
+    let slot: u64 = connection.slot;
+    match (connection.status > |order|::RUNNING || connection.response_in != 0) && slot > 0 && slot <= pool.length {
+        true -> {
+            pool[slot - 1].claimed = false;
+            connection.slot = 0;
+        },
+        false -> {}
+    };
+    step
+}
+
+machine reserve(
+    pool: @mutable [Scratch],
+    slot_index: u64
+) -> u64
+    terminates by pool.length -| slot_index
+{
+    let free: bool8 = slot_index < pool.length && !pool[slot_index].claimed;
+    match free && slot_index < pool.length {
+        true -> {
+            pool[slot_index].claimed = true;
+            pool[slot_index].header.complete = false;
+            pool[slot_index].header.used = 0;
+        },
+        false -> {}
+    };
+    transition {
+        slot_index >= pool.length -> 0,
+        free -> slot_index + 1,
+        _ -> reserve(pool, slot_index + 1)
+    }
+}
+
+machine fail(
+    connection: @mutable Connection,
+    status: u8
+) -> Step {
+    connection.status = status;
+    Step { .. }
+}
+
+machine parse(
+    connection: @mutable Connection,
+    header: @mutable |head|::Buffer,
+    packet: u64,
+    payload: @[u8],
+    client: bool8,
+    eof: bool8,
+    offset: u64,
+    remaining: u64
+) -> Step
+    terminates by remaining
+{
+    let stop: u64 = |head|::append(header, payload, offset);
+    let used: u64 = header.used;
+    let complete: bool8 = header.complete;
+    connection.status = |order|::RUNNING;
+    let step: Step = match {
+        used > 32768 || (!header.complete && used == 32768) -> fail(connection, |order|::LIMIT),
+        !header.complete && eof -> fail(connection, |order|::TRUNCATED),
+        !header.complete -> Step { .. },
+        client && stop != payload.length -> fail(connection, |order|::UNSUPPORTED),
+        _ -> {
+            let result: Step = interpret(connection, @header.bytes[..used], packet, stop, client);
+            header.complete = false;
+            header.used = 0;
+            result
+        }
+    };
+    transition {
+        client || step.response || connection.status != |order|::RUNNING || !complete -> step,
+        stop == payload.length && eof -> fail(connection, |order|::TRUNCATED),
+        stop == payload.length -> step,
+        remaining <= 1 -> fail(connection, |order|::LIMIT),
+        _ -> parse(connection, header, packet, payload, client, eof, stop, remaining - 1)
+    }
+}
+
+machine interpret(
+    connection: @mutable Connection,
+    bytes: @[u8],
+    packet: u64,
+    stop: u64,
+    client: bool8
+) -> Step {
+    mutable stream: |http|::Stream;
+    stream.response_to_connect = !client;
+    let parsed: u8 = |http|::read_headers(@mutable stream, bytes);
+    let code: u64 = stream.message.status_code;
+    let result: Step = match {
+        parsed != |http|::OK -> fail(connection, |head|::failure(parsed)),
+        stream.message.is_response == client -> fail(connection, |order|::INVALID),
+        client && (|opening|::method(bytes, @stream.message) != |opening|::CONNECT || stream.message.content_length != 0 || stream.message.chunked) ->
+            fail(connection, |order|::UNSUPPORTED),
+        client -> {
+            let start: u64 = stream.message.target.offset;
+            let end: u64 = start +| stream.message.target.length;
+            let port: u64 = match start < end && end <= bytes.length {
+                true -> target_port(@bytes[start..end]),
+                false -> 0
+            };
+            match port > 0 {
+                true -> {
+                    connection.request_in = packet;
+                    connection.target_port = port;
+                    Step { .. }
+                },
+                false -> fail(connection, |order|::INVALID)
+            }
+        },
+        code == 101 -> fail(connection, |order|::UNSUPPORTED),
+        code < 200 && connection.provisional >= 8 -> fail(connection, |order|::LIMIT),
+        code < 200 -> {
+            connection.provisional = connection.provisional +| 1;
+            Step { .. }
+        },
+        _ -> {
+            connection.response_in = packet;
+            connection.code = code;
+            connection.tunnel = stream.message.tunnel && code >= 200 && code < 300;
+            Step { response: true, offset: stop }
+        }
+    };
+    result
+}
+
+machine target_port(
+    bytes: @[u8]
+) -> u64 {
+    let bracket: bool8 = |syntax|::at(bytes, 0) == 91;
+    let start: u64 = match bracket {
+        true -> 1,
+        false -> 0
+    };
+    let end: u64 = match bracket {
+        true -> |syntax|::find(bytes, start, bytes.length, 93),
+        false -> |syntax|::find(bytes, start, bytes.length, 58)
+    };
+    let colon: u64 = end +| start;
+    let port: u64 = |syntax|::number(bytes, colon +| 1, bytes.length, 10);
+    let valid: bool8 = start < end && end <= bytes.length && |hosts|::parse(@bytes[start..end], bracket).kind != 0;
+    let delimiter: u8 = |syntax|::at(bytes, colon);
+    transition {
+        !valid || delimiter != 58 || port > 65535 -> 0,
+        _ -> port
+    }
+}

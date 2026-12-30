@@ -10,6 +10,7 @@ Use `--decode NAME PORT` to decode one protocol across matching conversations be
 - [Query server-sent events](#query-server-sent-events)
 - [Query cleartext HTTP/2 across conversations](#query-cleartext-http2-across-conversations)
 - [Query TLS across conversations](#query-tls-across-conversations)
+- [Query CONNECT and TLS](#query-connect-and-tls)
 - [Query DNS over TCP across conversations](#query-dns-over-tcp-across-conversations)
 - [Query MQTT 3.1.1 across conversations](#query-mqtt-311-across-conversations)
 - [Query WebSocket frames across conversations](#query-websocket-frames-across-conversations)
@@ -19,7 +20,7 @@ Use `--decode NAME PORT` to decode one protocol across matching conversations be
 Use `--follow FIRST --large --decode NAME` to query a single TCP flow in
 sequence order, including out-of-order segments and exact retransmissions.
 Choose the first packet number from `--conversations`. The first sender
-is the client. Supply `tls`, `http`, `http2`, `dns`, `mqtt`, `sse` or `websocket`
+is the client. Supply `tls`, `proxy`, `http`, `http2`, `dns`, `mqtt`, `sse` or `websocket`
 without a port. Each protocol uses the event fields below. HTTP/1.1
 has a separate limit on complete exchanges in this mode.
 
@@ -308,6 +309,50 @@ hello limits cause exit 4 after any available evidence. Outer records
 use the unknown TLS profile and stream past payloads without retaining
 them. The [capture benchmark](../../../tests/benchmarks/capture/) exercises one
 direction beyond 4 GiB.
+
+## Query CONNECT and TLS
+
+Use `--decode proxy PORT` on the **client to proxy** TCP connection.
+Supply the listening port of the cleartext HTTP/1.1 proxy. The
+[tinyproxy fixture](../../../tests/differential/proxy-peer.pcap.gz)
+contains a denied CONNECT followed by eight tunnels.
+
+```sh
+gzip -dc tests/differential/proxy-peer.pcap.gz > build/proxy-peer.pcap
+build/inspect/inspect build/proxy-peer.pcap --decode proxy 30660 --where 'proxy.response && proxy.tunnel=false'
+build/inspect/inspect build/proxy-peer.pcap --decode proxy 30660 --values proxy.target_port --where 'tls.handshake.type=1'
+build/inspect/inspect build/proxy-peer.pcap --follow 55 --large --decode proxy --tsv tcp.stream,proxy.request_in,proxy.response_in,proxy.response.code,tls.handshake.type --where tls.handshake.type
+```
+
+The refusal in packet 6 has status 403 and no TLS records. Seven
+ClientHellos target port 30661 and one targets 30662. In the selected
+flow, packets 64 and 65 carry visible hellos after the CONNECT in packet
+58 and the 200 reply in packet 62. A 2xx reply establishes the tunnel.
+It says nothing about certificate checks or the success of a request
+inside the tunnel.
+
+| Field | Meaning |
+| --- | --- |
+| `proxy.response` | Present only on the row completing the final proxy response headers |
+| `proxy.request_in`, `proxy.response_in` | Packets that completed the CONNECT and final response headers |
+| `proxy.response.code`, `proxy.target_port` | Final status code and port from the request target |
+| `proxy.tunnel` | True for a successful tunnel and its TLS records |
+
+Each `tls_record` in the tunnel repeats the references, status code and
+target port. TLS offsets start at the first byte inside the tunnel in
+each direction. The existing TLS predicates and opt-in SNI text column
+work here. The inspector omits CONNECT host and header text. Raw frame
+and TCP payload exports may include proxy credentials.
+
+The summary counts final headers even for denied requests. `records`
+counts TLS records alone. `selected` counts all matching rows.
+Connection outcomes such as `reset` are counted once per conversation.
+The profile accepts one bodyless CONNECT with an explicit port and up
+to eight interim responses. Sixteen 32 KiB slots hold ongoing headers.
+After a non-2xx final response the observer ignores the remaining
+payload. It does not retry a challenged request, decrypt TLS or
+interpret arbitrary tunneled protocols. Sequence replay requires
+a complete capture, so use a capture-wide query for reset flows.
 
 ## Query DNS over TCP across conversations
 

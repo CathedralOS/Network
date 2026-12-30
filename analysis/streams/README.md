@@ -21,6 +21,7 @@ decoder requires a client role, it assumes A.
 | Protocol | Ordered segment input | Examples and failure cases |
 | --- | --- | --- |
 | TLS | [Record boundaries and visible hello fields](timeline.omg) | [Split records and conflicts](tests/tls.omg) |
+| HTTP CONNECT | [Separate a proxy response from subsequent tunnel bytes](tunnel.omg) | [Split headers, denials and unpaired data](tests/tunnel.omg) |
 | HTTP/1.1 | [Request and response pairing](web.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
 | HTTP/2 | [Frame and header block assembly](h2_timeline.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
 | DNS | [Length-prefixed messages and reply tracking](dns_timeline.omg) | [Reordering and ambiguous replies](tests/dns.omg) |
@@ -296,6 +297,30 @@ truncated, invalid or unsupported CONNECT leaves broker data `unpaired`.
 The broker direction must begin with CONNACK. Use each cursor only for
 its original role, protocol and complete input slice.
 
+## CONNECT and tunnel bytes
+
+[tunnel.omg](tunnel.omg) observes a bodyless CONNECT and its final proxy
+response on one ordered HTTP/1.1 connection. A caller supplies one
+zeroed `Connection` per TCP flow and a shared slice of `Scratch` entries.
+Each slot holds a 32 KiB [HTTP header](http_header.omg) until completion
+or error. Treat its contents as sensitive, including released slots.
+
+Call `advance` with the sender state after [TCP acceptance](ordered.omg),
+including FIN and errors. The step with `response=true` identifies the
+packet completing the final header. `offset` points just past the header
+in that packet. The connection retains the target port, request and
+response packet numbers, and status code. Only `connection.tunnel`
+permits handoff. Forward the suffix at `offset` and all subsequent
+accepted data to the selected consumer without a second TCP acceptance
+step. The [inspector](../../tools/inspect/views/events/proxy.omg) uses
+the existing TLS record decoder.
+
+The target must include an explicit nonzero decimal port and a host
+accepted by [the URL host parser](../../protocols/url/host.omg).
+At most eight provisional responses can precede a final response.
+An upgrade, ambiguous framing, early tunnel data or connection reuse
+cannot start another tunnel. A denial stops at the response headers.
+
 ## Streaming TLS dissection across flows
 
 `ordered.omg` verifies TCP sequence continuity separately in each direction.
@@ -353,7 +378,7 @@ a contiguous FIN terminates a close-delimited body.
 Use [sse.omg](sse.omg) for one cleartext EventSource exchange per TCP
 connection. A caller owns a zeroed `Connection` per flow and a shared
 slice of `Scratch` entries. Each entry holds a 32 KiB [header
-buffer](sse/headers.omg), an HTTP transfer decoder and an [event
+buffer](http_header.omg), [media checks](sse/headers.omg), an HTTP transfer decoder and an [event
 parser](../../protocols/sse/README.md). The inspector provides 24 entries.
 
 1. Call `begin` for every ordered segment including a bare FIN. Pass the

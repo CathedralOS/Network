@@ -16,6 +16,7 @@ the adapter's field mapping also applies to multi-megabyte bodies.
 | When this arrives | Adapter and field mapping | Decoder and state transitions |
 | --- | --- | --- |
 | TLS record or hello | [tls.omg](tls.omg) | [timeline.omg](../../../../analysis/streams/timeline.omg) |
+| HTTP CONNECT response and subsequent TLS record | [proxy.omg](proxy.omg) | [tunnel.omg](../../../../analysis/streams/tunnel.omg) |
 | HTTP/1 request or response | [http.omg](http.omg) | [web.omg](../../../../analysis/streams/web.omg) |
 | HTTP/2 frame or completed header block | [http2.omg](http2.omg) | [h2_timeline.omg](../../../../analysis/streams/h2_timeline.omg) |
 | Length-prefixed DNS message | [dns.omg](dns.omg) | [dns_timeline.omg](../../../../analysis/streams/dns_timeline.omg) |

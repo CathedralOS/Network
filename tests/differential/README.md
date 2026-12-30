@@ -246,6 +246,37 @@ traffic by TCP port and IPv4 or IPv6 address. TShark confirms packet
 numbers, repeated IDs and priorities. A second selection covers IPv6
 Routing, Fragment and Authentication header presence.
 
+## Proxy tunnels
+
+[proxy-peer.mk](proxy-peer.mk) compares the [captured CONNECT exchanges](proxy-peer.pcap.gz)
+from the [proxy tests](../proxy/Makefile) with TShark. The capture covers
+only loopback port 30660. The host application talks to tinyproxy, which
+allows two local nginx ports and denies a third. TShark with
+`-d tcp.port==30660,http -o http.desegment_body:FALSE` identifies the
+header completion packet for every status, including the 403 body
+split over several packets. The test compares request and response
+references, port, 16 visible hellos and all 103 TLS record lengths.
+It also replays a complete flow and verifies rejection of incompatible
+fields. The test checks for cleartext authorization and cookie fields.
+
+```sh
+make inspect
+make -f tests/differential/proxy-peer.mk offline
+```
+
+For a fresh capture, install the proxy test dependencies plus libpcap
+and iproute2 on Linux with user and network namespaces enabled.
+The live target starts a private namespace with only loopback up.
+The [recorder](proxy-record.sh) wraps the host test inside that
+namespace, limiting capture to 1,024 packets or seven seconds.
+The existing tests create temporary certificates and check the proxy
+and origin logs. Packet numbers and TLS record counts can vary between
+runs, so comparisons use TShark on the new capture.
+
+```sh
+make -f tests/differential/proxy-peer.mk live
+```
+
 ## Visible TLS hellos
 
 The synthetic hello.pcap contains two private loopback exchanges from
