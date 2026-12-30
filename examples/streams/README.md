@@ -30,13 +30,15 @@ checks the broker address with Avahi before granting either stream.
    for `omega.invalid`. Only after checking that answer does the supervisor
    transfer the remaining channel rights to the other reader.
 2. The [provider](provider.omg) attaches a separate permit to each channel.
-   Each gets one socket, four queued send bytes, one broker flow, a
-   1200-byte page budget and 65536 bytes per second. Both expire within
+   Each gets one socket, one broker flow, a 1200-byte page budget and
+   65536 bytes per second. The supervisor can queue four send bytes.
+   The delayed reader can queue 16 in the default profile. Both expire within
    18 seconds or at the end of the address assignment. Each pass checks
    the clock and address, accepts one input frame, visits each channel
    once and polls for one output frame.
 3. The [delayed reader](consumer.omg) opens port 41900 to Linux port 18182,
-   sends `hold` and reads 224 zero bytes. Linux offers 8192 zero bytes.
+   offers `holdmore` in the default profile. Only `hold` is admitted.
+   It reads 224 zero bytes. Linux offers 8192 zero bytes.
    The reader sleeps five seconds. The remaining 4096 bytes of receive
    space fill and the socket advertises a zero window.
 4. The supervisor waits one second and opens port 41901 to Linux port
@@ -61,6 +63,27 @@ the host limits each QEMU run to 110 seconds. Scheduling can change
 packet numbers and repetitions. The test requires the two successful
 exchanges of the default profile to fit completely between zero-window
 reports.
+
+## Bound total application bytes
+
+The default provider sets [byte limits](../../integrations/cathedral/streams/#limit-application-bytes)
+on each authenticated channel before the first OPEN. The delayed reader
+can send four bytes and read 224. Its initial offer fits its queue. The
+short write comes from the lifetime limit. After 224 bytes it checks both
+denial flags and submits another write and a deferred read. Both must
+return `Denied` and the read must leave its destination untouched.
+TCP still receives bytes. The provider checks the full 4096-byte ring
+and confirms that zero more bytes are exposed to the reader.
+
+The supervisor has 16 bytes in each direction across both connections.
+It checks the write denial flag after the second echo, attempts to
+write `more` and requires a refusal before completing the FIN exchange.
+The provider checks the exact totals `4 224 16 16` in the serial log.
+Only the live run can verify the rejected operations. The TCP trace
+shows the accepted prefixes and the peer's repeated zero-window checks.
+
+The idle and tail profiles keep their earlier four-byte send queues
+and omit cumulative caps. Their delayed reader offers `hold` directly.
 
 ## Reconnect after a timeout
 
@@ -178,6 +201,25 @@ guest acknowledges packet 56. Both have sequence 2822896939 and ACK 1.
 Replay counts this separately and still requires exactly eight bytes
 per echo in each direction. These measurements are specific to the
 recorded boots.
+
+## Recorded byte limits
+
+The [IPv4](limited-4.pcap.gz) and [IPv6](limited-6.pcap.gz)
+captures used Cathedral `7298e36820cf19183926083de30a79b0edeaab95` and
+Omega `e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2`. The source references
+in the two build logs are Network `ec648b14` and `89468608` respectively.
+The Omega sources are identical across these revisions. Each guest ELF
+was 437,616 bytes. Both builds passed 114 native and Psi comparisons.
+
+| Family | Unique bytes to delayed socket | Verified repeat bytes | First and last zero-window packets | Delivered to reader |
+| --- | ---: | ---: | --- | ---: |
+| IPv4 | 4320 | 344 | 39 and 74 | 224 |
+| IPv6 | 4320 | 0 | 40 and 75 | 224 |
+
+Both serial logs confirmed the remaining 4096 bytes were buffered
+and denied, the two application totals, the stale page refusal and
+zero active sockets after cancellation. The earlier records above
+use the original send queues without these cumulative limits.
 
 ## Recorded idle boots
 

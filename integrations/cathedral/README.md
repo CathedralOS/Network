@@ -6,6 +6,12 @@ limit and omission of the FCS. Supply endpoints from the authorized provider
 route. The provider still owns grants, quotas, revocation and the physical NIC.
 Never take a grant, peer identity or deadline from packet bytes.
 
+To use the HTTP client from an independent user program, [export the
+library and reader](../../examples/resources/reader/) into a clean
+Cathedral distribution tree. The [export recipe](distribution.mk)
+uses a specific Network commit and checks the application without a NIC
+driver dependency.
+
 For applications with access to a provider channel, see the
 [stream client](streams/). The [two-application guest](../../examples/streams/)
 shows how the provider binds independent sockets to those channels.

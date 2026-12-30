@@ -152,6 +152,11 @@ verify:
 	    grep -aq 'Network stream grants released after two closes and one cancellation' streams.log
 	    grep -aq 'Network stream short writes and reads verified on two connections' streams.log
 	fi
+	if test "$$idle:$$tail" = 0:0; then
+	    grep -aq 'Network stream suffix and extra read denied' streams.log
+	    grep -aq 'Network stream allowance exhausted across two connections' streams.log
+	    grep -aq 'Network limited streams 4 224 16 16' streams.log
+	fi
 	grep -aq 'Network stream reader cancelled' streams.log
 	grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' streams.log
 	test "$$(cat streams/request)" = hold
@@ -166,7 +171,7 @@ verify:
 
 replay:
 	@inspect=build/inspect/inspect
-	for profile in normal idle tail; do
+	for profile in normal limited idle tail; do
 	    idle=0; tail=0
 	    case "$$profile" in
 	        idle) idle=1;;
@@ -178,6 +183,10 @@ replay:
 	        if test "$$profile" != normal; then
 	            capture="examples/streams/$$profile-$$family.pcap"
 	            summary="build/streams-$$profile-$$family.tsv"
+	        fi
+	        if test "$$profile" = limited; then
+	            gzip -dc "$$capture.gz" >"$$summary.pcap"
+	            capture="$$summary.pcap"
 	        fi
 	        $(inspect_streams)
 	    done

@@ -33,7 +33,8 @@ kernel binding.
    an absolute deadline in kernel ticks for the entire flow. A successful
    OPEN starts an asynchronous connection or reserves an incoming
    attempt. Check `client.ready` for
-   writability and the operation status.
+   writability and the operation status. Check the [denial flags](#limit-application-bytes)
+   before waiting for more credit.
 2. Call `client.write` or `client.read` with a nonempty slice. A call
    waits for one local conversation turn. Network I/O can still report
    `WouldBlock`. Yield and retry within an application budget. On `OK`
@@ -145,6 +146,51 @@ loop. Use one trusted `provider.Endpoint` per channel.
   Retire the endpoint, including its local port allocation, before
   replacing its policy. Follow the socket service's
   [tuple reuse guidance](../../../stack/sockets/#delay-tcp-reuse-after-forced-teardown).
+
+### Limit application bytes
+
+After attaching an endpoint, the trusted provider can set
+`provider.set_byte_limits(@endpoint, @table, @mutable service, limits, now)`.
+Use `model.ByteLimits { read: ..., write: ... }` from
+[the socket service](../../../stack/sockets/#total-payload-limits).
+The call checks the clock and both grant identities. It succeeds only
+once, before the first OPEN. If the required policy cannot be set,
+revoke the endpoint before serving requests. The client has no command
+for changing these limits.
+
+The totals span reconnects or accepted children on this grant. A TCP
+write or read may complete with just the remaining prefix. ACKs and
+cancellation do not restore spent credit. An exhausted direction
+returns `Denied`, including on a deferred read. That refusal does not
+revoke the other direction. EOF still returns `End` after the buffer
+is drained. Client readiness uses `read_denied` and `write_denied` to
+distinguish these conditions from temporary backpressure. A zero
+remaining allowance denies even an empty datagram.
+
+UDP remains atomic. When a queued datagram exceeds the remaining
+read allowance, `read_denied` is true for that message. A receive
+attempt returns `Denied`, discards that datagram, increments
+`endpoint.over_budget` and charges one drop without delivering any
+bytes. A smaller packet can then fit. A denied receive with no
+queued message records no drop. Recheck readiness after a refusal.
+An over-budget send also returns `Denied` even if a smaller message
+would still fit. The per-message size ceiling still applies.
+
+**Upgrade readers first.** The page header and original three readiness
+bits are unchanged. The two additional bits appear only on an explicitly
+limited grant. Rebuild readers for the new `client.State` before the
+provider enables this policy. An older reader rejects an unfamiliar
+mask as `Invalid`, marks the conversation failed and must not retry an
+ambiguous operation. Leaving the policy disabled preserves the previous
+encoding on that grant.
+
+The [mask test](tests.omg) exercises every combination through bit 4,
+plus an unknown bit. With the original decoder from Network
+`7ae8f406e30162da9e504a6731591e3956b43325`, native and Psi comparisons
+accepted all six original masks (0, 1, 2, 3, 5 and 7) and returned
+`Invalid` with zero count for each new mask (8, 10, 16, 17, 21 and 24).
+The [two-worker example](../../../examples/streams/#bound-total-application-bytes)
+uses independent caps over real guest channels.
 
 ### Size segments to the route
 
@@ -311,7 +357,7 @@ once per reply. Close before the 32-bit counter would wrap.
 | 0–3 | Version and direction | Request `4e535401`, reply `4e535481` |
 | 4 | Operation | 1 read, 2 write, 3 readiness, 4 shutdown, 5 read when ready, 6 send datagram, 7 receive datagram, 8 receive datagram when ready |
 | 5 | Status | Zero for a request. The [reply mapping](wire.omg) reserves 13 for TooSmall and 14 for TooLarge |
-| 6–7 | Count | Requested or transferred bytes. Required bytes for TooSmall. Zero on other failures and shutdown. A successful readiness reply uses bits 0–2 for readable, writable and EOF |
+| 6–7 | Count | Requested or transferred bytes. Required bytes for TooSmall. Zero on other failures and shutdown. Readiness values are 1 readable, 2 writable, 4 EOF, 8 read denied and 16 write denied. EOF requires readability. Denied directions cannot also be ready |
 | 8–11 | Command number | Nonzero, echoed by the matching reply |
 | 12 onward | Payload | Only write/send requests and successful read/receive replies have a body, exactly the indicated size |
 

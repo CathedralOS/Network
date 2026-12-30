@@ -65,6 +65,7 @@ public data Endpoint {
     listener: |model|::Handle;
     datagrams: bool8;
     oversized: u64;
+    over_budget: u64;
     accepted: u64;
     peer_port: u16;
     opened: |model|::Opened;
@@ -270,15 +271,39 @@ public machine set_keepalive(
     allowed
 }
 
+// TCP and UDP can both have cumulative application byte limits.
+// Only the provider sets them, once per grant before OPEN.
+public machine set_byte_limits(
+    endpoint: @Endpoint,
+    table: @|broker|::Broker,
+    service: @mutable |model|::Service,
+    limits: |model|::ByteLimits,
+    now: u64
+) -> bool8 {
+    before_open(endpoint, table, service, now) && |sockets|::set_byte_limits(service, endpoint.permit.owner, limits, now)
+}
+
 machine configurable(
     endpoint: @Endpoint,
     table: @|broker|::Broker,
     service: @mutable |model|::Service,
     now: u64
 ) -> bool8 {
+    !endpoint.datagrams && before_open(endpoint, table, service, now)
+}
+
+machine before_open(
+    endpoint: @Endpoint,
+    table: @|broker|::Broker,
+    service: @mutable |model|::Service,
+    now: u64
+) -> bool8 {
     let owner: u64 = endpoint.permit.owner;
-    now >= service.now && !endpoint.datagrams && endpoint.flow == 0 && endpoint.bound.flow == 0 && endpoint.attempts == 0 && authorized(endpoint, table, now)
-        && |sockets|::account(service, owner, now).owner == owner
+    now >= service.now && endpoint.flow == 0 && endpoint.bound.flow == 0 && endpoint.attempts == 0 && authorized(endpoint, table, now) && |sockets|::account(
+        service,
+        owner,
+        now
+    ).owner == owner
 }
 
 // Only a provider opening outgoing streams can select the route MSS.
@@ -453,8 +478,19 @@ machine perform(
         },
         |wire|::reading(command) -> {
             let result: |model|::Result = |sockets|::read(service, owner, handle, @mutable page.bytes[12..end], now);
-            match |wire|::receiving(command) && (result.status in |model|::Status::TooSmall) && result.count > |wire|::LIMIT {
-                true -> {
+            match {
+                |wire|::receiving(command) && (result.status in |model|::Status::Denied) -> {
+                    // An over-budget message cannot shrink. Release it to
+                    // allow a smaller datagram through the one-packet queue.
+                    match |sockets|::discard_datagram(service, owner, handle, now) {
+                        true -> {
+                            endpoint.over_budget = endpoint.over_budget +| 1;
+                        },
+                        false -> {}
+                    };
+                    result
+                },
+                |wire|::receiving(command) && (result.status in |model|::Status::TooSmall) && result.count > |wire|::LIMIT -> {
                     match |sockets|::discard_datagram(service, owner, handle, now) {
                         true -> {
                             endpoint.oversized = endpoint.oversized +| 1;
@@ -463,24 +499,14 @@ machine perform(
                         false -> |model|::Result { status: |model|::Status::Invalid, .. }
                     }
                 },
-                false -> result
+                _ -> result
             }
         },
         _ -> {
             let state: |model|::Ready = |sockets|::ready(service, owner, handle, now);
-            let flags: u64 = match state.readable {
-                true -> 1,
-                false -> 0
-            } +| match state.writable {
-                true -> 2,
-                false -> 0
-            } +| match state.eof {
-                true -> 4,
-                false -> 0
-            };
             match {
                 !(state.status in |model|::Status::OK) -> |model|::Result { status: state.status, .. },
-                command.action == |wire|::READY -> |model|::Result { status: state.status, count: flags },
+                command.action == |wire|::READY -> |model|::Result { status: state.status, count: |wire|::flags(state) },
                 |sockets|::shutdown(service, owner, handle, now) -> |model|::Result { status: |model|::Status::OK, .. },
                 _ -> |model|::Result { status: |model|::Status::WouldBlock, .. }
             }
