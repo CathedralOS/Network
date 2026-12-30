@@ -111,6 +111,27 @@ partial report and exit 4 at capacity one. The [scale test](conversations.mk)
 runs with `make -f tests/schema/conversations.mk scale` and compares
 every exported reply with TShark after independent protobuf decoding.
 
+## Describe a route
+
+[Route tests](routes.omg) visit each active case and compare payload
+names in stable-number order. Use those IDs in an external tagged
+union, with a separate message per case and zero reserved for unknown.
+The record tests also check the nested fields.
+
+| Type | Case IDs | Records |
+| --- | --- | --- |
+| [HTTP Destination](../../hosted/http/pinning.omg) | System 1, Pinned 2 | [Candidate](../../clients/racing/race.omg) |
+| [HTTP/3 Route](../../hosted/http3/fetch.omg) | Direct 1, Alternative 2 | [Entry](../../clients/alt_svc/policy.omg) |
+| [Resolver Plan](../../hosted/routed_https/resolution.omg) | ServiceDoH 1, ServiceDoT 2, DoH 3, DoT 4, ReuseDoH 5, ReuseDoT 6 | Service, Candidate, [Scope](../../clients/dns/session.omg) |
+
+The tests import types without granting network access. Export only
+the data the recipient needs. Hostnames and numeric addresses can
+identify a private destination. Copy only the logical prefix of a
+counted buffer. Grant and partition numbers are local references.
+On import, require fresh authorization, validate every endpoint and
+recheck deadlines against the current clock. A decoded route must
+never choose system resolution or open a socket on its own.
+
 ## Maintain a stable mapping
 
 Public outcomes in the wire, analysis, client and stack packages use
