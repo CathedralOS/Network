@@ -14,6 +14,10 @@ compare:
 	timeout 10 $(TSHARK) -n -r $(SRC)/mqtt.pcap -d tcp.port==19883,mqtt -Y mqtt -T json -e frame.number -e tcp.srcport -e tcp.len -e mqtt.msgtype -e mqtt.len -e mqtt.msgid -e mqtt.qos -e mqtt.msg -e mqtt.topic_len -e mqtt.clientid_len -e mqtt.sub.qos -e mqtt.suback.qos -e mqtt.conack.val >$(D)/mqtt-reference
 	timeout 10 $(INSPECT) $(SRC)/mqtt.pcap --follow 1 --mqtt >$(D)/mqtt-observed
 	jq -es --slurpfile packets $(D)/mqtt-reference -f $(SRC)/mqtt.jq $(D)/mqtt-observed
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(SRC)/mqtt.pcap --follow 1 --full --mqtt >$(D)/mqtt-full
+	jq -es --slurpfile packets $(D)/mqtt-reference -f $(SRC)/mqtt.jq $(D)/mqtt-full
+	jq -c 'select(.kind=="mqtt")' $(D)/mqtt-observed | cmp - <(jq -c 'select(.kind=="mqtt")' $(D)/mqtt-full)
+	timeout 10 $(INSPECT) $(SRC)/closed-ws.pcap --follow 1 --full --mqtt | jq -es 'length==2 and .[0].items==0 and .[1].items==0 and .[1].status=="unpaired"'
 	timeout 10 $(INSPECT) tests/cathedral_http/exchange.pcap --follow 13 --object 1 | cmp - <(printf NET-HTTP)
 	timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --objects | cmp - tools/inspect/fixtures/objects.jsonl
 	@dir=$$(mktemp -d "$(D)/objects.XXXXXXXX"); \
@@ -191,6 +195,16 @@ compare:
 	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --follow 1 --dns >$(D)/tcp-dns.jsonl
 	timeout 10 $(TSHARK) -n -2 -r $(SRC)/tcp-dns.pcap $(CHECKSUMS) -o tcp.desegment_tcp_streams:TRUE -o dns.desegment_dns_messages:TRUE -T json -e frame.number -e ip.checksum.status -e tcp.checksum.status -e dns.length -e dns.id -e dns.flags -e dns.qry.type -e dns.qry.class -e dns.response_to -e dns.count.answers -e dns.count.queries >$(D)/tcp-dns.tshark
 	jq -es --slurpfile tshark $(D)/tcp-dns.tshark -f $(SRC)/tcp-dns.jq $(D)/tcp-dns.jsonl
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --follow 1 --full --dns >$(D)/tcp-dns-full.jsonl
+	jq -es --slurpfile tshark $(D)/tcp-dns.tshark -f $(SRC)/tcp-dns.jq $(D)/tcp-dns-full.jsonl
+	ulimit -s 6144 && timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --full --http >$(D)/full-http.jsonl
+	jq -es '([.[]|select(.kind=="http")|[.request,.from,.start_packet,.end_packet,.payload,.chunked]]==[[1,"a",4,4,0,false],[1,"b",6,6,6,false],[2,"a",8,8,0,false],[2,"b",10,11,8198,true]]) and .[-1].status=="fin" and .[-1].consumed==8692' $(D)/full-http.jsonl
+	timeout 10 $(TSHARK) -n -r $(SRC)/closed-ws.pcap $(CHECKSUMS) -Y 'tcp.checksum.status==1 && ip.checksum.status==1' -T fields -e frame.number | cmp - <(seq 1 10)
+	timeout 10 $(TSHARK) -n -r $(SRC)/closed-ws.pcap -Y websocket -T fields -e frame.number -e websocket.opcode -e websocket.payload_length | awk -F '\t' '{n=split($$2,v,",");split($$3,l,",");for(i=1;i<=n;i++)print $$1 "\t" v[i] "\t" l[i]}' >$(D)/full-ws.reference
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(SRC)/closed-ws.pcap --follow 1 --full --http >$(D)/full-ws.jsonl
+	jq -r 'select(.kind=="websocket")|[.end_packet,.opcode,.payload]|@tsv' $(D)/full-ws.jsonl | diff -u $(D)/full-ws.reference -
+	jq -es 'length==7 and .[0].start_packet==4 and .[0].end_packet==5 and .[1].status_code==101 and .[2].masked and .[-1].status=="fin" and .[-2].status=="fin"' $(D)/full-ws.jsonl
+	timeout 10 $(INSPECT) $(SRC)/closed-ws.pcap --follow 1 --full --http2 | jq -es 'length==2 and all(.[]; .status=="invalid" and .items==0)'
 	timeout 10 $(TSHARK) -n -r $(SRC)/tcp-dns.pcap -q -z 'io,stat,3,,tcp.len > 0' >$(D)/interval.reference
 	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --interval 3 >$(D)/interval.jsonl
 	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --interval 3 --where 'tcp.payload_length>0' >$(D)/filtered-interval.jsonl

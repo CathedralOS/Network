@@ -359,6 +359,22 @@ and lengths of names and message data with TShark. Require both TCP
 directions to finish cleanly. Split and reordered CONNECT, an incomplete
 control packet at FIN and a rejected MQTT 5 conversation are separate
 pure stream tests.
+The complete-direction profile must also match the TShark reference and
+produce identical control rows. A WebSocket exchange presented as MQTT
+must emit no control records and leave broker data unpaired.
+
+## Complete exchanges
+
+Run the same TShark transaction comparison on both DNS follow modes.
+The complete profile orders records by the first packet covering all
+preceding bytes. Reuse the HTTP object exchange for paired HTTP framing
+and compare its split chunked body against the object sizes.
+
+[closed-ws.pcap](closed-ws.pcap) takes the first eight synthetic packets
+of [application.pcap](../../tools/inspect/fixtures/application.pcap)
+and adds two hand-encoded FIN/ACKs at sequences 177 and 156. Check every
+IP and TCP checksum with TShark, then compare WebSocket frame opcodes,
+payload lengths and packet origins after the upgrade.
 
 ## Complete record cursors
 

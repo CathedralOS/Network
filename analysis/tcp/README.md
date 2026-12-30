@@ -122,3 +122,11 @@ An ordered, nonoverlapping set uses binary search. Reordering or overlap
 switches to bounded capture-order lookup. Offsets refer to payload bytes
 after the SYN, including across sequence wrap. They describe observation
 order only and do not establish a delivery time.
+
+The same index also records when the contiguous prefix first reaches each
+exclusive end. Call `ready(@index, end)` only with a positive end and
+after successful reassembly. It returns zero outside that prefix. An
+out-of-order tail can have an earlier `source` than its `ready` packet.
+A segment repairing the first byte can release the entire suffix at
+once. The search uses the coverage bitmap already owned by the export
+observer and one 32-bit prefix length per contributing segment.

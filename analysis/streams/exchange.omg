@@ -1,0 +1,172 @@
+// Walk a complete pair by HTTP request order. Each response uses the
+// current request context until a final reply. A successful WebSocket
+// transition switches both sides and leaves independent frame cursors.
+use records.omg;
+use decode.omg as app;
+use {network_websocket}/messages.omg as ws;
+
+public data Cursor {
+    a: |records|::Progress;
+    b: |records|::Progress;
+    request: |app|::Item;
+    waiting: bool8;
+    upgraded: bool8;
+    done: bool8;
+    started: bool8;
+    requests: u64;
+    responses: u64;
+    client: |ws|::Stream;
+    server: |ws|::Stream;
+}
+
+public machine next(
+    c: @mutable Cursor,
+    a: @[u8],
+    b: @[u8]
+) -> |records|::Event {
+    let event: |records|::Event = match {
+        c.done -> |records|::Event { .. },
+        a.length >|records|::BYTES || b.length >|records|::BYTES -> stop(c, |app|::LIMIT, |app|::LIMIT),
+        c.started && (c.requests != a.length || c.responses != b.length) -> stop(c, |app|::INVALID, |app|::INVALID),
+        c.upgraded -> sockets(c, a, b),
+        _ -> {
+            c.started = true;
+            c.requests = a.length;
+            c.responses = b.length;
+            match c.waiting {
+                true -> reply(c, b),
+                false -> request(c, a)
+            }
+        }
+    };
+    event
+}
+
+machine stop(
+    c: @mutable Cursor,
+    x: u8,
+    y: u8
+) -> |records|::Event {
+    c.a.status = x;
+    c.b.status = y;
+    c.done = true;
+    |records|::Event { .. }
+}
+
+machine request(
+    c: @mutable Cursor,
+    bytes: @[u8]
+) -> |records|::Event {
+    let start: u64 = c.a.consumed;
+    let event: |records|::Event = match {
+        start >= bytes.length && c.b.consumed >= c.responses -> stop(c, |app|::FIN, |app|::FIN),
+        start >= bytes.length -> stop(c, |app|::FIN, |app|::UNPAIRED),
+        c.a.count >= |records|::ITEMS -> stop(c, |app|::LIMIT, |app|::UNPAIRED),
+        _ -> {
+            mutable item: |app|::Item = |app|::message(@bytes[start..], true, true, |app|::Item { .. });
+            match {
+                item.status != |app|::READY -> stop(c, item.status, |app|::UNPAIRED),
+                item.length == 0 || item.length > bytes.length - start -> stop(c, |app|::INVALID, |app|::UNPAIRED),
+                _ -> {
+                    item.offset = start;
+                    c.a.consumed = start + item.length;
+                    c.a.count = c.a.count +| 1;
+                    item.request = c.a.count;
+                    c.request = item;
+                    c.waiting = true;
+                    |records|::Event { ready: true, item: item, .. }
+                }
+            }
+        }
+    };
+    event
+}
+
+machine reply(
+    c: @mutable Cursor,
+    bytes: @[u8]
+) -> |records|::Event {
+    let start: u64 = c.b.consumed;
+    let client: u8 = match c.a.consumed == c.requests {
+        true -> |app|::FIN,
+        false -> |app|::UNPAIRED
+    };
+    let event: |records|::Event = match {
+        start >= bytes.length -> stop(c, client, |app|::UNPAIRED),
+        c.b.count >= |records|::ITEMS -> stop(c, client, |app|::LIMIT),
+        _ -> {
+            mutable item: |app|::Item = |app|::message(@bytes[start..], false, true, c.request);
+            match {
+                item.status != |app|::READY -> stop(c, client, item.status),
+                item.length == 0 || item.length > bytes.length - start -> stop(c, client, |app|::INVALID),
+                _ -> {
+                    item.offset = start;
+                    item.request = c.request.request;
+                    c.b.consumed = start + item.length;
+                    c.b.count = c.b.count +| 1;
+                    match {
+                        item.websocket -> {
+                            c.upgraded = true;
+                        },
+                        item.tunnel -> {
+                            _ = stop(c, |app|::HANDOFF, |app|::HANDOFF);
+                        },
+                        item.code >= 200 -> {
+                            c.waiting = false;
+                        },
+                        _ -> {}
+                    };
+                    |records|::Event { ready: true, reverse: true, item: item }
+                }
+            }
+        }
+    };
+    event
+}
+
+machine sockets(
+    c: @mutable Cursor,
+    a: @[u8],
+    b: @[u8]
+) -> |records|::Event {
+    let first: |records|::Event = socket(@mutable c.a, @mutable c.client, a, true);
+    let event: |records|::Event = match first.ready {
+        true -> first,
+        false -> socket(@mutable c.b, @mutable c.server, b, false)
+    };
+    c.done = !event.ready;
+    event
+}
+
+machine socket(
+    p: @mutable |records|::Progress,
+    stream: @mutable |ws|::Stream,
+    bytes: @[u8],
+    client: bool8
+) -> |records|::Event {
+    let start: u64 = p.consumed;
+    mutable item: |app|::Item = match {
+        p.status != 0 -> |app|::Item { status: p.status, .. },
+        start >= bytes.length && stream.opcode != 0 -> |app|::Item { status: |app|::TRUNCATED, .. },
+        start >= bytes.length -> |app|::Item { status: |app|::FIN, .. },
+        p.count >= |records|::ITEMS -> |app|::Item { status: |app|::LIMIT, .. },
+        _ -> |app|::frame(@bytes[start..], client, true, stream)
+    };
+    let event: |records|::Event = match {
+        item.status != |app|::READY -> {
+            p.status = item.status;
+            |records|::Event { .. }
+        },
+        item.length == 0 || item.length > bytes.length -| start -> {
+            p.status = |app|::INVALID;
+            |records|::Event { .. }
+        },
+        _ -> {
+            item.offset = start;
+            p.consumed = start +| item.length;
+            p.count = p.count +| 1;
+            |records|::Event { ready: true, reverse: !client, item: item }
+        }
+    };
+    event
+}

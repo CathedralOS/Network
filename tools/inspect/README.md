@@ -789,6 +789,45 @@ roles, without asserting session success or delivery guarantees.
 The usual 4096 bytes and 32 units per direction apply. Check each
 application_end for missing, invalid, disputed or unsupported data.
 
+For a closed connection with full transport coverage, use the
+[complete MQTT profile](../../analysis/streams/README.md#complete-mqtt-311-records).
+
+```sh
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --full --mqtt
+```
+
+The same numeric control fields and packet origins are available for
+up to 1 MiB per sender. Only a valid initial MQTT 3.1.1 CONNECT enables
+broker dissection. A 5.0 CONNECT leaves the server bytes unpaired.
+
+## Complete HTTP and WebSocket streams
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --follow 1 --full --http
+build/inspect/inspect tests/differential/closed-ws.pcap --follow 1 --full --http
+```
+
+The [HTTP cursor](../../analysis/streams/README.md#complete-http-and-websocket-exchanges)
+emits one request and its interim and final replies before the next
+request. The first example includes an 8198-byte chunked response
+starting in packet 10 and ending in packet 11. The second recognizes
+a WebSocket upgrade, then reports one masked frame from A and two
+frames from B. It checks framing without exposing the payloads. Use
+`--objects` for the separate HTTP response object catalog.
+
+## Complete DNS streams
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --follow 1 --full --dns
+```
+
+For the same strictly validated transport profile as the TLS and HTTP/2
+mode below, this emits one `tcp_dns` row per [framed DNS message](../../analysis/streams/README.md#long-dns-transactions)
+in prefix availability order. Each sender then gets an `application_end`
+summary. The example pairs responses with queries 2 and 1, in that order.
+Queries and replies can span packets or share one packet. The numeric
+question type and class are included without printing question names.
+
 ## Longer TLS and HTTP/2 streams
 
 ```sh

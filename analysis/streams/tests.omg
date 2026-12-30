@@ -1,3 +1,6 @@
+use exchange.omg as pair_http;
+use transactions.omg as tx;
+use {network_tcp_observe}/provenance.omg as trace;
 use records.omg;
 use objects.omg;
 use {network_dns_observe}/observe.omg as obs;
@@ -413,4 +416,167 @@ machine full_frames()
     mutable budget: |records|::Cursor;
     budget.count = |records|::ITEMS;
     check(|records|::next(@mutable budget, @bytes[..], false, |app|::HTTP2).status == |app|::LIMIT);
+}
+
+machine full_dns_pipeline()
+    satisfies StreamTests::run
+{
+    let queries: [u8; 38] = [
+        0, 17, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 17, 0, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 28, 0, 1
+    ];
+    let responses: [u8; 38] = [
+        0, 17, 0, 2, 129, 131, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 28, 0, 1, 0, 17, 0, 1, 129, 128, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1
+    ];
+    mutable a: |trace|::Index;
+    mutable b: |trace|::Index;
+    a.count = 2;
+    a.spans[0] = |trace|::Span { start: 1, end: 38, packet: 3 };
+    a.spans[1] = |trace|::Span { start: 0, end: 1, packet: 4 };
+    a.prefix[1] = 38;
+    a.reordered = true;
+    b.count = 2;
+    b.spans[0] = |trace|::Span { start: 0, end: 23, packet: 5 };
+    b.spans[1] = |trace|::Span { start: 23, end: 38, packet: 6 };
+    b.prefix[0] = 23;
+    b.prefix[1] = 38;
+    mutable cursor: |tx|::Cursor;
+    let q1: |tx|::Event = |tx|::next(@mutable cursor, @queries[..], @responses[..], @a, @b);
+    let q2: |tx|::Event = |tx|::next(@mutable cursor, @queries[..], @responses[..], @a, @b);
+    let r2: |tx|::Event = |tx|::next(@mutable cursor, @queries[..], @responses[..], @a, @b);
+    let r1: |tx|::Event = |tx|::next(@mutable cursor, @queries[..], @responses[..], @a, @b);
+    check(q1.ready && !q1.reverse && q1.item.dns.ready_packet == 4 && q2.item.dns.ready_packet == 4);
+    check(q2.item.dns.serial == 2 && r2.item.dns.serial == 3 && r2.item.dns.request == 2 && r2.item.dns.outcome == |obs|::MATCHED);
+    check(r1.reverse && r1.item.dns.request == 1 && r1.item.dns.ready_packet == 6 && cursor.count == 4);
+    check(!|tx|::next(@mutable cursor, @queries[..], @responses[..], @a, @b).ready && cursor.a.status == |app|::FIN && cursor.b.status == |app|::FIN);
+    // A response observed before either request cannot be retroactively paired.
+    a.spans[1].packet = 7;
+    mutable earlier: |tx|::Cursor;
+    let first: |tx|::Event = |tx|::next(@mutable earlier, @queries[..], @responses[..], @a, @b);
+    check(first.reverse && first.item.dns.request == 0 && first.item.dns.outcome == |obs|::UNMATCHED);
+}
+
+machine long_dns_questions()
+    satisfies StreamTests::run
+{
+    let query: [u8; 19] = [0, 17, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1];
+    mutable b: [u8; 4864];
+    check(repeat_query(@mutable b, @query, 0));
+    mutable a: |trace|::Index;
+    a.count = 1;
+    a.spans[0] = |trace|::Span { end: 4864, packet: 9, .. };
+    a.prefix[0] = 4864;
+    mutable empty: |trace|::Index;
+    mutable c: |tx|::Cursor;
+    check(deliver(@mutable c, @b[..], @a, @empty, 1));
+    check(c.a.count == 256 && c.a.consumed == 4864 && c.a.status == |app|::FIN && c.b.count == 0);
+    mutable missing: |tx|::Cursor;
+    let event: |tx|::Event = |tx|::next(@mutable missing, @b[..], "", @empty, @empty);
+    check(!event.ready && missing.a.status == |app|::INVALID && missing.a.count == 0 && missing.a.consumed == 0);
+}
+
+machine repeat_query(
+    b: @mutable [u8; 4864],
+    query: @[u8; 19],
+    n: u64
+) -> bool8
+    terminates by 256u64 -| n
+{
+    let ok: bool8 = n >= 256 || |slice|::copy_bytes_range(@query[..], @mutable b[..], 0, n *| 19, 19);
+    transition {
+        !ok -> false,
+        n >= 256 -> true,
+        _ -> repeat_query(b, query, n + 1)
+    }
+}
+
+machine deliver(
+    c: @mutable |tx|::Cursor,
+    b: @[u8],
+    a: @|trace|::Index,
+    empty: @|trace|::Index,
+    i: u64
+) -> bool8
+    terminates by 257u64 -| i
+{
+    let event: |tx|::Event = |tx|::next(c, b, "", a, empty);
+    transition {
+        i >= 257 -> !event.ready,
+        !event.ready || event.reverse || event.item.dns.serial != i || event.item.dns.ready_packet != 9 -> false,
+        i >= 18 && !event.item.dns.history_lost -> false,
+        _ -> deliver(c, b, a, empty, i + 1)
+    }
+}
+
+machine exchange_pairs()
+    satisfies StreamTests::run
+{
+    let a: @[u8] = "HEAD / HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+    let b: @[u8] = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 77\r\n\r\nHTTP/1.1 200 OK\r\n\r\ntext";
+    mutable c: |pair_http|::Cursor;
+    let head: |records|::Event = |pair_http|::next(@mutable c, a, b);
+    check(head.ready && !head.reverse && head.item.request == 1);
+    let provisional: |records|::Event = |pair_http|::next(@mutable c, a, b);
+    check(provisional.ready && provisional.reverse && provisional.item.code == 100 && provisional.item.request == 1);
+    let status: |records|::Event = |pair_http|::next(@mutable c, a, b);
+    check(status.item.code == 200 && status.item.request == 1 && status.item.payload == 0);
+    let get: |records|::Event = |pair_http|::next(@mutable c, a, b);
+    let body: |records|::Event = |pair_http|::next(@mutable c, a, b);
+    check(get.ready && get.item.request == 2 && get.item.offset == head.item.length);
+    check(body.ready && body.item.request == 2 && body.item.payload == 4);
+    check(!|pair_http|::next(@mutable c, a, b).ready && c.a.status == |app|::FIN && c.b.status == |app|::FIN && c.a.count == 2 && c.b.count == 3);
+}
+
+machine exchange_stops()
+    satisfies StreamTests::run
+{
+    mutable a: |pair_http|::Cursor;
+    let q: @[u8] = "CONNECT x:443 HTTP/1.1\r\nHost: x:443\r\n\r\nopaque";
+    let r: @[u8] = "HTTP/1.1 200 OK\r\n\r\nopaque";
+    check(|pair_http|::next(@mutable a, q, r).ready);
+    check(|pair_http|::next(@mutable a, q, r).item.tunnel);
+    check(!|pair_http|::next(@mutable a, q, r).ready && a.a.status == |app|::HANDOFF && a.b.status == |app|::HANDOFF);
+    mutable b: |pair_http|::Cursor;
+    check(!|pair_http|::next(@mutable b, "", r).ready && b.b.status == |app|::UNPAIRED);
+    mutable c: |pair_http|::Cursor;
+    check(!|pair_http|::next(@mutable c, "GET ", r).ready && c.a.status == |app|::TRUNCATED && c.b.status == |app|::UNPAIRED);
+    mutable d: |pair_http|::Cursor;
+    check(|pair_http|::next(@mutable d, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", "").ready);
+    check(!|pair_http|::next(@mutable d, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", "").ready && d.b.status == |app|::UNPAIRED);
+}
+
+machine full_mqtt_gate()
+    satisfies StreamTests::run
+{
+    let hello: [u8; 17] = [16, 13, 0, 4, 77, 81, 84, 84, 4, 2, 0, 10, 0, 1, 67, 192, 0];
+    let v5: [u8; 16] = [16, 14, 0, 4, 77, 81, 84, 84, 5, 2, 0, 10, 0, 0, 1, 67];
+    let ack: [u8; 4] = [32, 2, 0, 0];
+    mutable client: |records|::Cursor;
+    mutable broker: |records|::Cursor;
+    check(!|records|::bind_broker(@mutable broker, @client));
+    let connect: |app|::Item = |records|::next(@mutable client, @hello[..], true, |app|::MQTT);
+    check(connect.status == |app|::READY && connect.code == 1 && connect.mqtt.keep_alive == 10);
+    let ping: |app|::Item = |records|::next(@mutable client, @hello[..], true, |app|::MQTT);
+    check(ping.status == |app|::READY && ping.code == 12 && ping.offset == 15);
+    check(|records|::bind_broker(@mutable broker, @client));
+    check(|records|::next(@mutable broker, @ack[..], false, |app|::MQTT).code == 2);
+    check(!|records|::bind_broker(@mutable broker, @client));
+    check(|records|::next(@mutable client, @hello[..], true, |app|::TLS).status == |app|::INVALID);
+    mutable other: |records|::Cursor;
+    mutable blocked: |records|::Cursor;
+    check(|records|::next(@mutable other, @v5[..], true, |app|::MQTT).status == |app|::UNSUPPORTED);
+    check(!|records|::bind_broker(@mutable blocked, @other));
+    check(|records|::next(@mutable blocked, @ack[..], false, |app|::MQTT).status == |app|::UNPAIRED && blocked.count == 0);
+}
+
+machine full_mqtt_invalid()
+    satisfies StreamTests::run
+{
+    let hello: [u8; 15] = [16, 13, 0, 4, 77, 81, 84, 84, 4, 2, 0, 10, 0, 1, 67];
+    let ack: [u8; 4] = [32, 2, 0, 0];
+    mutable mismatch: |records|::Cursor;
+    mutable cut: |records|::Cursor;
+    mutable receiver: |records|::Cursor;
+    check(|records|::next(@mutable mismatch, @ack[..], true, |app|::MQTT).status == |app|::INVALID);
+    check(|records|::next(@mutable cut, @hello[..14], true, |app|::MQTT).status == |app|::TRUNCATED);
+    check(!|records|::bind_broker(@mutable receiver, @mismatch) && !|records|::bind_broker(@mutable receiver, @cut));
 }
