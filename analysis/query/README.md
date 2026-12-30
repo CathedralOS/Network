@@ -1,6 +1,34 @@
 # Selecting packets
 
-The pure `network_query` package evaluates a single existence or equality predicate over the fields already observed in a [packet report](../packet/inspect.omg). No packet bytes or host calls are involved.
+The pure `network_query` package evaluates expressions over a [packet report](../packet/inspect.omg) and optionally its captured frame. It does not resolve hostnames, read files or transmit packets.
+
+## Display expressions
+
+Import `{network_query}/display.omg` as `display`. Compile once with `|display|::parse(expression)`, check `program.valid` and evaluate with `|display|::matches(@program, @report, frame)`. Supply the same captured bytes used to construct the report. An invalid program matches nothing. `|display|::all()` explicitly selects all packets.
+
+| Expression | Selection |
+| --- | --- |
+| `dns.id && !dns.answer.ttl` | A DNS ID is present and no answer TTL was observed |
+| `(udp.src_port == 53 || udp.dst_port == 53) && dns.answers >= 1` | A UDP endpoint uses port 53 and the DNS header declares answers |
+| `ipv4.src = 192.0.2.0/24 && eth.dst = 02:00:00:00:00:02` | Source prefix and destination Ethernet address match |
+| `ipv6.src == 2001:db8::/32 && !ipv6.fragment_id` | IPv6 prefix with no observed fragment ID |
+| `frame.contains=6578616d706c65` | The captured frame contains the bytes of the ASCII label `example` |
+
+Bare fields test existence. Comparisons accept `=`, `==`, `!=`, `<`, `<=`, `>` and `>=`. Every comparison, including `!=`, requires at least one occurrence satisfying it. With VLAN values 8 and 9, both `vlan.tci=8` and `vlan.tci!=8` succeed. Use `!(vlan.tci=8)` to require no matching occurrence, including when the field is absent. A truncated packet can have partial evidence. Absence describes the report.
+
+Parentheses override the usual precedence of `!`, then `&&`, then `||`. Spaces and tabs around terms and operators are optional. Numeric fields use unsigned decimal values as below. Address fields additionally accept dotted IPv4 or colon-separated two-digit hexadecimal MAC octets as applicable. The filter aliases `ipv6.src` and `ipv6.dst` combine the reported high and low words and accept IPv6 literals. IP comparisons with a CIDR suffix compare the specified prefix and require equality or inequality. Host bits outside the prefix are ignored. Address parsing reuses the [URL package's literal parser](../../protocols/url/host.omg).
+
+`frame.contains` accepts `=` or `==` and 1–64 bytes as contiguous hex pairs. It examines a single captured frame including headers and padding. Searches never cross a packet boundary. The program precomputes Shift-And masks for up to two patterns. Each search takes at most one pass over the frame, even for overlapping matches. Boolean evaluation visits all terms.
+
+Programs accept up to 1024 input bytes, 32 instructions including logical operators, 32 nested parentheses and 128 parser steps. Compilation uses a bounded work stack. Evaluation uses a separate stack of 32 booleans.
+
+## Projection
+
+Compile a comma-separated field list with `projection.omg`'s `parse(bytes, tsv)`. A valid selection retains up to 16 registered IDs in caller order. Tabular output requires at least one known field. For JSON, an empty list selects all fields and an unknown single name selects none, preserving the original CLI behavior. Special display aliases do not introduce exported fields.
+
+## Single predicates
+
+The narrower `predicate.omg` API operates on just the report.
 
 Import `{network_query}/predicate.omg` as `query`. Parse the expression once with `|query|::parse(expression)`. A zero-initialized or rejected predicate has kind `Invalid` and matches nothing. Report this condition to the caller before examining packets. Use `|query|::all()` for an explicit unfiltered selection.
 

@@ -1,0 +1,253 @@
+// Compile bounded infix expressions to postfix instructions once. No
+// application of the filter reparses text or inspects uncaptured bytes.
+use term.omg as t;
+use {network_packet}/inspect.omg as packet;
+use {network_url}/syntax.omg as s;
+
+const NOT: u8 = 9;
+const AND: u8 = 10;
+const OR: u8 = 11;
+
+public data Program [copy] {
+    valid: bool8;
+    count: u64;
+    code: [|t|::Term; 32];
+    searches: [|t|::Search; 2];
+    patterns: u64;
+}
+
+public machine all(
+) -> Program {
+    Program { valid: true, .. }
+}
+
+public machine parse(
+    b: @[u8]
+) -> Program {
+    mutable p: Program;
+    let ok: bool8 = b.length <= 1024 && expression(@mutable p, b, 128);
+    p.valid = ok;
+    p
+}
+
+data Split [copy] {
+    bad: bool8;
+    op: u8;
+    at: u64;
+}
+
+machine split(
+    b: @[u8],
+    i: u64,
+    depth: u64,
+    best: Split
+) -> Split
+    terminates by b.length -| i
+{
+    let c: u8 = |s|::at(b, i);
+    let next: u8 = |s|::at(b, i +| 1);
+    let op: u8 = match {
+        c == 38 && next == 38 -> AND,
+        c == 124 && next == 124 -> OR,
+        _ -> 0
+    };
+    transition {
+        depth > 32 || i > 1024 -> Split { bad: true, .. },
+        i >= b.length && depth == 0 -> best,
+        i >= b.length || (c == 41 && depth == 0) -> Split { bad: true, .. },
+        c == 40 -> split(b, i + 1, depth + 1, best),
+        c == 41 -> split(b, i + 1, depth - 1, best),
+        depth == 0 && op != 0 && op >= best.op -> split(b, i + 2, depth, Split { op: op, at: i,.. }),
+        op != 0 -> split(b, i + 2, depth, best),
+        _ -> split(b, i + 1, depth, best)
+    }
+}
+
+data Pending [copy] {
+    start: u64;
+    finish: u64;
+    op: u8;
+}
+
+machine expression(
+    p: @mutable Program,
+    b: @[u8],
+    budget: u64
+) -> bool8 {
+    mutable work: [Pending; 64];
+    work[0].finish = b.length;
+    process(p, b, @mutable work, 1, budget)
+}
+
+// Explicit pending ranges keep nested expressions off the host call stack.
+// Push operator before its operands so emitted instructions are postfix.
+machine process(
+    p: @mutable Program,
+    b: @[u8],
+    work: @mutable [Pending; 64],
+    n: u64,
+    budget: u64
+) -> bool8
+    terminates by budget
+{
+    let next: u64 = match {
+        n == 0 || n > 64 || budget == 0 -> 65,
+        _ -> expand(p, b, work, n - 1, work[n - 1])
+    };
+    transition {
+        n == 0 -> true,
+        budget == 0 || next > 64 -> false,
+        _ -> process(p, b, work, next, budget - 1)
+    }
+}
+
+machine expand(
+    p: @mutable Program,
+    b: @[u8],
+    work: @mutable [Pending; 64],
+    n: u64,
+    item: Pending
+) -> u64
+    requires n < 64
+{
+    let a: u64 = |t|::left(b, item.start);
+    let z: u64 = |t|::right(b, item.finish);
+    let next: u64 = match {
+        item.op != 0 ->
+            match emit(p, |t|::Term { op: item.op,.. }) {
+                true -> n,
+                false -> 65
+            },
+        z > 1024 || a >= z || z > b.length -> 65,
+        _ -> {
+            let part: Split = split(@b[a..z], 0, 0, Split { .. });
+            let i: u64 = a +| part.at;
+            match {
+                part.bad || i < a || i >= z || i > 1024 -> 65,
+                part.op != 0 && z - i >= 2 && n < 62 -> {
+                    work[n] = Pending { op: part.op, .. };
+                    work[n + 1] = Pending { start: i + 2, finish: z, .. };
+                    work[n + 2] = Pending { start: a, finish: i, .. };
+                    n + 3
+                },
+                b[a] == 33 && n < 63 -> {
+                    work[n] = Pending { op: NOT, .. };
+                    work[n + 1] = Pending { start: a + 1, finish: z, .. };
+                    n + 2
+                },
+                z - a >= 2 && b[a] == 40 && b[z - 1] == 41 -> {
+                    work[n] = Pending { start: a + 1, finish: z - 1, .. };
+                    n + 1
+                },
+                _ ->
+                    match atom(p, @b[a..z]) {
+                        true -> n,
+                        false -> 65
+                    }
+            }
+        }
+    };
+    next
+}
+
+machine atom(
+    p: @mutable Program,
+    b: @[u8]
+) -> bool8 {
+    mutable term: |t|::Term;
+    let ready: bool8 = |t|::parse(@mutable term, b, @mutable p.searches, p.patterns);
+    match term.op == |t|::CONTAINS {
+        true -> {
+            p.patterns = p.patterns +| 1;
+        },
+        false -> {}
+    };
+    ready && emit(p, term)
+}
+
+machine emit(
+    p: @mutable Program,
+    term: |t|::Term
+) -> bool8 {
+    let i: u64 = p.count;
+    let ok: bool8 = match i < 32 {
+        true -> {
+            p.code[i] = term;
+            p.count = i + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine matches(
+    p: @Program,
+    r: @|packet|::Report,
+    frame: @[u8]
+) -> bool8 {
+    mutable stack: [bool8; 32];
+    transition {
+        !p.valid || p.count > 32 -> false,
+        p.count == 0 -> true,
+        _ -> eval(p, r, frame, @mutable stack, 0, 0)
+    }
+}
+
+machine eval(
+    p: @Program,
+    r: @|packet|::Report,
+    frame: @[u8],
+    stack: @mutable [bool8; 32],
+    i: u64,
+    n: u64
+) -> bool8
+    terminates by 32u64 -| i
+{
+    let next: u64 = match {
+        i >= 32 || i >= p.count -> n,
+        _ -> apply(p, r, frame, stack, p.code[i], n)
+    };
+    transition {
+        next > 32 -> false,
+        i >= 32 || i >= p.count -> n == 1 && stack[0],
+        _ -> eval(p, r, frame, stack, i + 1, next)
+    }
+}
+
+machine apply(
+    p: @Program,
+    r: @|packet|::Report,
+    frame: @[u8],
+    stack: @mutable [bool8; 32],
+    term: |t|::Term,
+    n: u64
+) -> u64 {
+    let op: u8 = term.op;
+    let index: u64 = term.id as u64;
+    let next: u64 = match {
+        n > 32 -> 33,
+        op == NOT && n > 0 -> {
+            stack[n - 1] = !stack[n - 1];
+            n
+        },
+        op == AND && n >= 2 -> {
+            stack[n - 2] = stack[n - 2] && stack[n - 1];
+            n - 1
+        },
+        op == OR && n >= 2 -> {
+            stack[n - 2] = stack[n - 2] || stack[n - 1];
+            n - 1
+        },
+        op >= NOT || n >= 32 -> 33,
+        op == |t|::CONTAINS && index < 2 -> {
+            stack[n] = |t|::search(@p.searches[index], frame, 0, 0);
+            n + 1
+        },
+        _ -> {
+            stack[n] = |t|::evaluate(term, r, 0);
+            n + 1
+        }
+    };
+    next
+}

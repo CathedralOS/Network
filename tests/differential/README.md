@@ -51,3 +51,8 @@ the reference need not choose which overlapping byte to deliver.
 
 These comparisons do not test general dissector coverage, field offsets,
 endpoint delivery, arbitrary reassembly or arbitrary timestamp precision.
+
+Two additional display-filter checks compare selected packet numbers and
+tab-separated numeric columns. One combines IPv6 prefix matching, VLAN or
+UDP observations and fragment exclusion. The other combines IPv4 prefix
+matching, a frame byte search for the ASCII label `example` and DNS TTL.

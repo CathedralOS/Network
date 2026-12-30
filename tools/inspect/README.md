@@ -11,9 +11,16 @@ build/inspect/inspect tests/replay/dns.pcap --where dns.answer.ttl
 build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl --where udp.src_port=53
 ```
 
-The syntax is `inspect FILE [FIELD] [--where NAME[=DECIMAL]]`. Run `inspect --fields` without a capture to list one JSON object per known field, for example `{"version":1,"id":20,"name":"udp.src_port"}`. Predicates use exact case-sensitive names. An unknown predicate name is an error. A bare name tests existence. Equality accepts 1–20 decimal digits in the unsigned 64-bit range. See [predicate semantics](../../analysis/query/README.md).
+The syntax is `inspect FILE [FIELD,... | --tsv FIELD,...] [--where EXPR]`. Run `inspect --fields` without a capture to list one JSON object per known field, for example `{"version":1,"id":20,"name":"udp.src_port"}`. Predicates use exact case-sensitive names. An unknown predicate name is an error. A bare name tests existence. See [expression semantics](../../analysis/query/README.md) for logical operators, numeric ranges, IP prefixes, MAC addresses, byte searches and bounded parser limits.
 
 Packet selection precedes field projection. The last command above selects only packet 2, whose UDP source port is 53, and exports its DNS answer TTL of 300. Original packet numbers and byte offsets are preserved. No match yields an empty output stream with exit code zero.
+
+Select up to 16 comma-separated names. JSON preserves every selected occurrence in wire order. `--tsv` writes a header even when nothing matches. Its first column is the packet number. Subsequent columns follow the requested order, with decimal values, empty cells for missing fields and comma-separated repeated values. The TSV projection omits status and provenance. Use JSON to verify them. Raw byte searches run on the captured frame and do not export matching bytes.
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap udp.src_port,dns.id --where 'ipv4.src=192.0.2.0/24 && frame.contains=6578616d706c65'
+build/inspect/inspect tests/differential/mixed.pcap --tsv vlan.tci,tcp.seq --where 'ipv6.src=2001:db8::/32 && (tcp.seq || udp.src_port > 1024)'
+```
 
 Example output for the filtered synthetic query in [tests.omg](tests.omg)
 
@@ -46,7 +53,7 @@ Each direction retains up to 4096 bytes of [TCP evidence](../../analysis/tcp/). 
 | Exit | Meaning |
 | --- | --- |
 | 0 | All capture records processed. Inspect individual packet statuses. |
-| 2 | Invalid arguments, path over 4096 bytes or field over 128 bytes |
+| 2 | Invalid arguments, path over 4096 bytes, field list over 512 bytes, name over 128 bytes or expression over 1024 bytes |
 | 3 | File open, read or close failed |
 | 4 | Record or block exceeds the 1 MiB window, offset overflow or another resource limit |
 | 5 | Malformed, incomplete or unsupported capture |
