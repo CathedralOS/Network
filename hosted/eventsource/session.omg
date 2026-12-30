@@ -1,0 +1,243 @@
+// One connection attempt per call. Only the caller's scheduler advances
+// retries. A subscription never switches principal, trust, origin or path.
+use {network_eventsource}/schedule.omg as control;
+use {network_sse}/stream.omg;
+use {network_hosted_idna}/browser.omg as idna;
+use {network_hosted_http}/fetch.omg as http;
+use {network_http}/syntax.omg;
+use {network_url}/target.omg as url;
+use {system}/time/time_host.omg as timer;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+
+public trait Listener<Application> {
+    machine event(
+        state: @mutable Application,
+        message: @|stream|::Event
+    ) -> bool8
+        reaches none;
+}
+
+public data Subscription {
+    schedule: |control|::Session;
+    partition: u64;
+    target: |url|::Target;
+    anchors: [u8; 4096];
+    anchor_length: u64;
+    delivered: u64;
+}
+
+public data Limits [copy] {
+    header_ms: u32;
+    idle_ms: u32;
+    total_ms: u32;
+    max_encoded: u64;
+    max_decoded: u64;
+}
+
+public data Result [copy] {
+    phase: u8;
+    reason: u8;
+    attempted: bool8;
+    transport: u8;
+    status: u32;
+    delivered: u64;
+    due: u64;
+}
+
+public machine now(
+) -> u64 {
+    let ticks: u64 = |timer|::TimeHost::monotonic_ticks();
+    let rate: u64 = |timer|::TimeHost::monotonic_ticks_per_second();
+    transition rate > 0 {
+        true -> (ticks / rate) *| 1000 +| (((ticks % rate) *| 1000) / rate),
+        false -> 0xffffffffffffffff
+    }
+}
+
+public machine open(
+    subscription: @mutable Subscription,
+    partition: u64,
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    policy: |control|::Policy,
+    deadline: u64
+) -> bool8 {
+    let t: |url|::Target = |idna|::prepare(address);
+    let n: u64 = t.origin_length;
+    let allowed: bool8 = subscription.partition == 0 && partition != 0 && t.status == |url|::OK && t.tls && n > 0 && n <= 267 && t.path_length > 0
+        && t.path_length <= 4096 && |slice|::bytes_equal(grant, @t.origin[..n]) && ca.length < 4096 && (ca.length == 0 || ca[0] == 47) && |obs|::no_nul(ca)
+        && |slice|::copy_bytes_range(ca, @mutable subscription.anchors[..], 0, 0, ca.length) && |control|::start(
+        @mutable subscription.schedule,
+        policy,
+        now(),
+        deadline
+    );
+    match allowed {
+        true -> {
+            subscription.partition = partition;
+            subscription.anchor_length = ca.length;
+            subscription.target = t;
+        },
+        false -> {}
+    };
+    allowed
+}
+
+public machine cancel(
+    subscription: @mutable Subscription
+) {
+    |control|::cancel(@mutable subscription.schedule)
+}
+
+// Supply the original grants on every call. Calling before due never
+// creates a transport or consumes an attempt.
+public machine step<Application, const Sink: Listener<Application>>(
+    subscription: @mutable Subscription,
+    app: @mutable Application,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    limits: Limits
+) -> Result
+    blocks?
+    terminates?
+{
+    let start: u64 = now();
+    let prior: u64 = subscription.delivered;
+    let site: u64 = subscription.target.origin_length;
+    let roots: u64 = subscription.anchor_length;
+    let valid: bool8 = partition > 0 && subscription.partition == partition && site <= 267 && roots < 4096 && |slice|::bytes_equal(
+        grant,
+        @subscription.target.origin[..site]
+    ) && |slice|::bytes_equal(ca, @subscription.anchors[..roots]) && limits.total_ms > 0 && limits.total_ms <= 300000;
+    mutable reply: |http|::Response;
+    let attempt: bool8 = valid && |control|::claim(@mutable subscription.schedule, start);
+    match {
+        !valid -> |control|::fail(@mutable subscription.schedule, |control|::REFUSED),
+        !attempt -> {},
+        _ -> {
+            let remaining: u64 = subscription.schedule.deadline -| start;
+            let budget: u32 = match remaining < (limits.total_ms as u64) {
+                true -> remaining as u32,
+                false -> limits.total_ms
+            };
+            let options: |http|::Transfer = |http|::Transfer {
+                method: |http|::GET,
+                media: |http|::EVENT_STREAM,
+                header_ms: limits.header_ms,
+                idle_ms: limits.idle_ms,
+                total_ms: budget,
+                max_encoded: limits.max_encoded,
+                max_decoded: limits.max_decoded
+            };
+            let last: |stream|::Identifier = subscription.schedule.stream.last;
+            let path: [u8; 4096] = subscription.target.path;
+            let length: u64 = subscription.target.path_length;
+            reply = match length <= 4096 && last.length <= 1024 {
+                true -> blocks? |http|::stream_with::<Subscription,
+                Application, receive::<Application, Sink>>(grant, |http|::GET, grant, @path[..length], ca, @options, @last.bytes[..last.length], subscription, app), false ->
+                    |http|::Response { outcome: |http|::REFUSED, .. }
+            };
+            finish(@mutable subscription.schedule, reply.outcome);
+        }
+    };
+    Result {
+        phase: subscription.schedule.phase,
+        reason: subscription.schedule.reason,
+        attempted: attempt,
+        transport: reply.outcome,
+        status: reply.status,
+        delivered: subscription.delivered -| prior,
+        due: subscription.schedule.due
+    }
+}
+
+machine finish(
+    session: @mutable |control|::Session,
+    transport: u8
+) {
+    let retry: bool8 = session.phase == |control|::OPEN && (transport == |http|::OK || transport == |http|::IDLE_TIMEOUT || transport == |http|::TOTAL_TIMEOUT);
+    match {
+        retry -> {
+            _ = |control|::retry(session, now());
+        },
+        transport == |http|::LIMIT -> |control|::fail(session, |control|::LIMIT),
+        transport == |http|::REFUSED -> |control|::fail(session, |control|::REFUSED),
+        _ -> |control|::fail(session, |control|::TRANSPORT)
+    };
+}
+
+machine receive<Application, const Sink: Listener<Application>>(
+    subscription: @mutable Subscription,
+    app: @mutable Application,
+    response: @|http|::Response,
+    headers: @|http|::Block,
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let n: u64 = response.content_type.length;
+    let proceed: bool8 = match bytes.length == 0 {
+        true -> n <= 2048 && |control|::headers(@mutable subscription.schedule, response.status, types(headers, 0, 0), @response.content_type.bytes[..n]),
+        false -> consume::<Application,
+        Sink>(subscription, app, bytes, 0)
+    };
+    proceed
+}
+
+machine types(
+    headers: @|http|::Block,
+    index: u64,
+    count: u64
+) -> u64
+    requires index <= 64
+    terminates by 64u64 - index
+{
+    let hit: u64 = match index < 64 && index < headers.count {
+        true -> {
+            let f: |http|::Field = headers.fields[index];
+            match |syntax|::same(@headers.bytes[..], f.start, f.name_end, "content-type", true) {
+                true -> 1,
+                false -> 0
+            }
+        },
+        false -> 0
+    };
+    transition index < 64 && index < headers.count {
+        true -> types(headers, index + 1, count +| hit),
+        false -> count
+    }
+}
+
+machine consume<Application, const Sink: Listener<Application>>(
+    subscription: @mutable Subscription,
+    app: @mutable Application,
+    bytes: @[u8],
+    offset: u64
+) -> bool8
+    requires offset <= bytes.length
+    terminates by bytes.length - offset
+{
+    let result: |stream|::Result = |control|::receive(@mutable subscription.schedule, @bytes[offset..]);
+    let more: bool8 = match result.status {
+        |stream|::MORE -> true,
+        |stream|::EVENT -> {
+            subscription.delivered = subscription.delivered +| 1;
+            let keep: bool8 = Sink::event(app, @subscription.schedule.stream.event);
+            match !keep {
+                true -> |control|::cancel(@mutable subscription.schedule),
+                false -> {}
+            };
+            keep
+        },
+        _ -> false
+    };
+    transition {
+        !more || result.consumed > bytes.length - offset || result.consumed == 0 -> false,
+        result.consumed == bytes.length - offset -> true,
+        _ -> consume::<Application,
+        Sink>(subscription, app, bytes, offset + result.consumed)
+    }
+}

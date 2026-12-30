@@ -1,0 +1,241 @@
+use {network_hosted_eventsource}/session.omg as events;
+use {network_eventsource}/schedule.omg as s;
+use {network_sse}/stream.omg;
+use {network_hosted_http}/fetch.omg as http;
+use {system}/time/time_host.omg as timer;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+
+const SITE: [u8; 23] = "https://127.0.0.1:30780";
+const POLICY: |s|::Policy = |s|::Policy {
+    initial_ms: 500,
+    minimum_ms: 100,
+    maximum_ms: 1000,
+    max_attempts: 3
+};
+const LIMITS: |events|::Limits = |events|::Limits {
+    header_ms: 3000,
+    idle_ms: 1000,
+    total_ms: 5000,
+    max_encoded: 65536,
+    max_decoded: 65536
+};
+
+data Recording {
+    count: u64;
+    cancel: bool8;
+    first: |stream|::Event;
+    second: |stream|::Event;
+}
+
+Probe satisfies |events|::Listener<Recording> {
+    machine event(
+        state: @mutable Recording,
+        message: @|stream|::Event
+    ) -> bool8
+        reaches none
+    {
+        match state.count == 0 {
+            true -> {
+                state.first = $message;
+            },
+            false -> {
+                state.second = $message;
+            }
+        };
+        state.count = state.count +| 1;
+        !state.cancel
+    }
+}
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable file: [u8; 4096];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1, @mutable file[..]);
+    let code: i32 = match arg {
+        |args|::ArgumentRead::Ok { length } ->
+            match length > 0 && length < 4096 {
+                true -> blocks? test(@file[..length]),
+                false -> 2
+            },
+        _ -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+machine bind(
+    session: @mutable |events|::Subscription,
+    ca: @[u8],
+    address: @[u8]
+) -> bool8 {
+    |events|::open(session, 7, @SITE[..], address, ca, POLICY, |events|::now() +| 30000)
+}
+
+machine advance(
+    session: @mutable |events|::Subscription,
+    app: @mutable Recording,
+    ca: @[u8]
+) -> |events|::Result
+    blocks?
+    terminates?
+{
+    blocks? |events|::step::<Recording, Probe>(session, app, 7, @SITE[..], ca, LIMITS)
+}
+
+machine test(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable session: |events|::Subscription;
+    mutable app: Recording;
+    let valid: bool8 = !bind(@mutable session, ca, "http://127.0.0.1:30780/never") && !bind(@mutable session, ca, "https://127.0.0.2:30780/never")
+        && bind(@mutable session, ca, "https://127.0.0.1:30780/events?q=café noir#local");
+    let first: |events|::Result = blocks? advance(@mutable session, @mutable app, ca);
+    let one: bool8 = app.first.length == 11 && @app.first.payload[..11] == "hello\nworld" && app.first.kind_length == 6 && @app.first.kind[..6] == "update"
+        && app.first.id.length == 5 && @app.first.id.bytes[..5] == "café";
+    let two: bool8 = app.second.length == 0 && app.second.kind_length == 7 && @app.second.kind[..7] == "message" && app.second.id.length == 5;
+    let delay: bool8 = first.due -| session.schedule.last == 500;
+    let early: |events|::Result = blocks? advance(@mutable session, @mutable app, ca);
+    blocks? |timer|::TimeHost::sleep(550);
+    let stop: |events|::Result = blocks? advance(@mutable session, @mutable app, ca);
+    let closed: |events|::Result = blocks? advance(@mutable session, @mutable app, ca);
+    transition {
+        !valid || first.transport != |http|::OK -> 10 + (first.transport as i32),
+        first.phase != |s|::WAITING || first.delivered != 2 || !one || !two || !delay || early.attempted -> 24,
+        stop.status != 204 || stop.phase != |s|::CLOSED || app.count != 2 || closed.attempted -> 25,
+        _ -> blocks? cancel(ca)
+    }
+}
+
+machine cancel(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable session: |events|::Subscription;
+    mutable app: Recording;
+    app.cancel = true;
+    let ready: bool8 = bind(@mutable session, ca, "https://127.0.0.1:30780/cancel");
+    let result: |events|::Result = blocks? advance(@mutable session, @mutable app, ca);
+    let again: |events|::Result = blocks? advance(@mutable session, @mutable app, ca);
+    mutable revoked: |events|::Subscription;
+    app.cancel = false;
+    let prepared: bool8 = bind(@mutable revoked, ca, "https://127.0.0.1:30780/revoke");
+    let first: |events|::Result = blocks? advance(@mutable revoked, @mutable app, ca);
+    let changed: |events|::Result = blocks? |events|::step::<Recording, Probe>(@mutable revoked, @mutable app, 8, @SITE[..], ca, LIMITS);
+    transition {
+        !ready || result.phase != |s|::CANCELLED || result.transport != |http|::CANCELLED || result.delivered != 1 || again.attempted -> 30,
+        !prepared || first.phase != |s|::WAITING || changed.phase != |s|::FAILED || changed.reason != |s|::REFUSED || changed.attempted -> 31,
+        _ -> blocks? split(ca)
+    }
+}
+
+machine one(
+    ca: @[u8],
+    address: @[u8],
+    limits: |events|::Limits
+) -> |events|::Result
+    blocks?
+    terminates?
+{
+    mutable session: |events|::Subscription;
+    mutable app: Recording;
+    let ready: bool8 = bind(@mutable session, ca, address);
+    transition ready {
+        true -> blocks? |events|::step::<Recording,
+        Probe>(@mutable session, @mutable app, 7, @SITE[..], ca, limits), false -> |events|::Result { .. }
+    }
+}
+
+machine negatives(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let plain: |events|::Result = blocks? one(ca, "https://127.0.0.1:30780/wrong", LIMITS);
+    let duplicate: |events|::Result = blocks? one(ca, "https://127.0.0.1:30780/duplicate", LIMITS);
+    let moved: |events|::Result = blocks? one(ca, "https://127.0.0.1:30780/moved", LIMITS);
+    let id: |events|::Result = blocks? one(ca, "https://127.0.0.1:30780/unsafe", LIMITS);
+    let too: |events|::Result = blocks? one(ca, "https://127.0.0.1:30780/too", LIMITS);
+    mutable restricted: |events|::Limits = LIMITS;
+    restricted.max_decoded = 8;
+    let small: |events|::Result = blocks? one(ca, "https://127.0.0.1:30780/small", restricted);
+    let untrusted: |events|::Result = blocks? one("", "https://127.0.0.1:30780/never", LIMITS);
+    mutable slow: |events|::Limits = LIMITS;
+    slow.idle_ms = 200;
+    let idle: |events|::Result = blocks? one(ca, "https://127.0.0.1:30780/idle", slow);
+    transition {
+        plain.reason != |s|::RESPONSE || plain.delivered != 0 -> 40,
+        duplicate.reason != |s|::RESPONSE || duplicate.delivered != 0 -> 41,
+        moved.reason != |s|::RESPONSE || moved.status != 307 || moved.delivered != 0 -> 42,
+        id.reason != |s|::IDENTIFIER || id.delivered != 1 -> 43,
+        too.reason != |s|::LIMIT || too.delivered != 0 || small.reason != |s|::LIMIT || small.delivered != 0 -> 44,
+        untrusted.phase != |s|::FAILED || untrusted.delivered != 0 || untrusted.status != 0 -> 45,
+        idle.transport != |http|::IDLE_TIMEOUT || idle.phase != |s|::WAITING || idle.delivered != 1 -> 50 + (idle.transport as i32),
+        _ -> 0
+    }
+}
+
+machine split(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable session: |events|::Subscription;
+    mutable app: Recording;
+    let ready: bool8 = bind(@mutable session, ca, "https://127.0.0.1:30780/split");
+    let first: |events|::Result = blocks? advance(@mutable session, @mutable app, ca);
+    let split: bool8 = app.first.length == 3500 && app.first.payload[0] == 48 && app.first.payload[3499] == 49 && app.first.id.length == 5;
+    let changed: |events|::Result = blocks? advance(@mutable session, @mutable app, "");
+    mutable waiting: |events|::Subscription;
+    let idle: bool8 = bind(@mutable waiting, ca, "https://127.0.0.1:30780/never");
+    |events|::cancel(@mutable waiting);
+    let cancelled: |events|::Result = blocks? advance(@mutable waiting, @mutable app, ca);
+    let options: |http|::Transfer = |http|::Transfer {
+        method: |http|::GET,
+        media: |http|::EVENT_STREAM,
+        header_ms: 1000,
+        idle_ms: 1000,
+        total_ms: 1000,
+        max_encoded: 4096,
+        max_decoded: 4096
+    };
+    mutable seen: u64;
+    let refused: |http|::Response = blocks? |http|::stream::<u64, Rejected>(
+        @SITE[..],
+        |http|::GET,
+        @SITE[..],
+        "/never",
+        ca,
+        @options,
+        "id\r\nOrigin: invalid",
+        @mutable seen
+    );
+    transition {
+        !ready || first.phase != |s|::WAITING || !split -> 32,
+        changed.attempted || changed.reason != |s|::REFUSED || !idle || cancelled.attempted || cancelled.phase != |s|::CANCELLED -> 33,
+        seen != 0 || refused.outcome != |http|::REFUSED -> 34,
+        _ -> blocks? negatives(ca)
+    }
+}
+
+Rejected satisfies |http|::Consumer<u64> {
+    machine receive(
+        state: @mutable u64,
+        response: @|http|::Response,
+        headers: @|http|::Block,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        $state = (response.status as u64) +| headers.count +| bytes.length;
+        false
+    }
+}
