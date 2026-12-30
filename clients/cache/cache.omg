@@ -1,0 +1,268 @@
+use {network_url}/target.omg as url;
+use {omega}/language/core/collections/slice.omg;
+use fields.omg as f;
+use vary.omg;
+use control.omg;
+
+public const MISS: u8 = 1;
+public const FRESH: u8 = 2;
+public const REVALIDATE: u8 = 3;
+public const BYPASS: u8 = 4;
+public const UNSATISFIED: u8 = 5;
+public const INVALID: u8 = 6;
+
+public data Request [copy] {
+    partition: u64;
+    credentials: u8;
+    scope: u64;
+    now: u64;
+    reload: bool8;
+    no_store: bool8;
+}
+
+public data Reply [copy] {
+    status: u16;
+    sent: u64;
+    received: u64;
+    body: u64;
+}
+
+public data Entry [copy] {
+    origin: [u8; 267];
+    origin_length: u64;
+    path: [u8; 4096];
+    path_length: u64;
+    partition: u64;
+    credentials: u8;
+    scope: u64;
+    body: u64;
+    received: u64;
+    initial_age: u64;
+    lifetime: u64;
+    policy: |f|::Policy;
+    key: |vary|::Key;
+}
+
+public data Decision [copy] {
+    status: u8;
+    body: u64;
+    received: u64;
+    age: u64;
+    lifetime: u64;
+    etag: bool8;
+    validator: |f|::Validator;
+}
+
+machine eligible(
+    t: @|url|::Target,
+    r: @Request,
+    h: @|f|::Fields
+) -> bool8 {
+    t.status == |url|::OK && t.origin_length > 0 && t.origin_length <= 267 && t.path_length > 0 && t.path_length <= 4096 && r.partition != 0 && r.credentials <= 2
+        && ((r.credentials == 0 && !h.sensitive) || (r.credentials != 0 && r.scope != 0)) && !r.no_store && !h.policy.directives.no_store
+}
+
+machine age(
+    entry: @mutable Entry,
+    reply: @Reply
+) {
+    let date: u64 = match entry.policy.has_date {
+        true -> entry.policy.date,
+        false -> reply.received
+    };
+    let apparent: u64 = reply.received -| date;
+    let corrected: u64 = entry.policy.age +| (reply.received -| reply.sent);
+    entry.initial_age = match apparent > corrected {
+        true -> apparent,
+        false -> corrected
+    };
+    entry.received = reply.received;
+    entry.lifetime = match {
+        entry.policy.directives.has_max -> entry.policy.directives.max_age,
+        entry.policy.has_expires -> entry.policy.expires -| date,
+        _ -> 0
+    };
+}
+
+// The caller nominates one slot for replacement. Invalidate it if the
+// replacement cannot be cached. No body storage is acquired or released.
+public machine store(
+    entry: @mutable Entry,
+    t: @|url|::Target,
+    r: @Request,
+    request: @[u8],
+    reply: @Reply,
+    response: @[u8]
+) -> bool8 {
+    mutable req: |f|::Fields;
+    mutable res: |f|::Fields;
+    mutable empty: Entry;
+    entry.body = 0;
+    entry.key = empty.key;
+    let ok: bool8 = reply.status == 200 && reply.body != 0 && r.now <= reply.sent && reply.sent <= reply.received && |f|::parse(@mutable req, request, true)
+        && eligible(t, r, @req) && !req.policy.directives.only_cached && |f|::parse(@mutable res, response, false) && !res.policy.directives.no_store
+        && |vary|::capture(@mutable entry.key, @req, request, @res, response);
+    match ok {
+        true -> {
+            entry.origin = t.origin;
+            entry.origin_length = t.origin_length;
+            entry.path = t.path;
+            entry.path_length = t.path_length;
+            entry.partition = r.partition;
+            entry.credentials = r.credentials;
+            entry.scope = r.scope;
+            entry.body = reply.body;
+            entry.policy = res.policy;
+            age(entry, reply);
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine applies(
+    e: @Entry,
+    t: @|url|::Target,
+    r: @Request,
+    h: @|f|::Fields,
+    request: @[u8]
+) -> bool8 {
+    let n: u64 = e.origin_length;
+    let m: u64 = e.path_length;
+    e.body != 0 && e.partition == r.partition && e.credentials == r.credentials && e.scope == r.scope && e.received <= r.now && n == t.origin_length
+        && m == t.path_length && n <= 267 && m <= 4096 && |slice|::bytes_equal(@e.origin[..n], @t.origin[..n]) && |slice|::bytes_equal(
+        @e.path[..m],
+        @t.path[..m]
+    ) && |vary|::matches(@e.key, h, request, 0)
+}
+
+machine decide(
+    out: @mutable Decision,
+    e: @Entry,
+    r: @Request,
+    c: @|control|::Control
+) -> u8 {
+    let current: u64 = e.initial_age +| (r.now -| e.received);
+    let fresh: bool8 = !r.reload && !c.no_cache && !e.policy.directives.no_cache && (!c.has_max || (c.max_age > 0 && current <= c.max_age)) && current +| c.min_fresh < e.lifetime;
+    out.age = current;
+    out.lifetime = e.lifetime;
+    let status: u8 = match {
+        fresh -> {
+            out.body = e.body;
+            FRESH
+        },
+        c.only_cached -> UNSATISFIED,
+        e.policy.tag.length == 0 && e.policy.modified.length == 0 -> MISS,
+        _ -> {
+            out.body = e.body;
+            out.received = e.received;
+            out.etag = e.policy.tag.length != 0;
+            out.validator = match out.etag {
+                true -> e.policy.tag,
+                false -> e.policy.modified
+            };
+            REVALIDATE
+        }
+    };
+    status
+}
+
+public machine lookup(
+    e: @Entry,
+    t: @|url|::Target,
+    r: @Request,
+    request: @[u8]
+) -> Decision {
+    mutable h: |f|::Fields;
+    mutable out: Decision;
+    out.status = match {
+        !|f|::parse(@mutable h, request, true) -> INVALID,
+        !eligible(t, r, @h) ->
+            match h.policy.directives.only_cached {
+                true -> UNSATISFIED,
+                false -> BYPASS
+            },
+        !applies(e, t, r, @h, request) ->
+            match h.policy.directives.only_cached {
+                true -> UNSATISFIED,
+                false -> MISS
+            },
+        _ -> decide(@mutable out, e, r, @h.policy.directives)
+    };
+    out
+}
+
+machine same(
+    a: @|f|::Validator,
+    b: @|f|::Validator
+) -> bool8 {
+    let n: u64 = a.length;
+    n > 0 && n <= 256 && n == b.length && |slice|::bytes_equal(@a.bytes[..n], @b.bytes[..n])
+}
+
+machine merge(
+    entry: @mutable Entry,
+    h: @|f|::Fields,
+    reply: @Reply
+) {
+    let p: @|f|::Policy = @h.policy;
+    match p.directives.present {
+        true -> {
+            entry.policy.directives = p.directives;
+        },
+        false -> {}
+    };
+    match p.has_expires {
+        true -> {
+            entry.policy.has_expires = true;
+            entry.policy.expires = p.expires;
+        },
+        false -> {}
+    };
+    match p.tag.length != 0 {
+        true -> {
+            entry.policy.tag = p.tag;
+        },
+        false -> {}
+    };
+    match p.modified.length != 0 {
+        true -> {
+            entry.policy.modified = p.modified;
+        },
+        false -> {}
+    };
+    entry.policy.date = p.date;
+    entry.policy.has_date = p.has_date;
+    entry.policy.age = p.age;
+    entry.policy.has_age = p.has_age;
+    age(entry, reply);
+}
+
+// Pass the exact original lookup inputs and its REVALIDATE decision after
+// sending the conditional GET. The caller authenticates this association.
+public machine revalidate(
+    entry: @mutable Entry,
+    t: @|url|::Target,
+    r: @Request,
+    request: @[u8],
+    proof: @Decision,
+    reply: @Reply,
+    response: @[u8]
+) -> bool8 {
+    let pending: Decision = lookup(entry, t, r, request);
+    let bound: bool8 = pending.status == REVALIDATE && proof.status == REVALIDATE && proof.body == pending.body && proof.received == pending.received
+        && proof.etag == pending.etag && same(@proof.validator, @pending.validator);
+    mutable h: |f|::Fields;
+    let ok: bool8 = match {
+        !bound || reply.status != 304 || reply.body != 0 || reply.sent < r.now || reply.received < reply.sent -> false,
+        !|f|::parse(@mutable h, response, false) || h.policy.directives.no_store || !|vary|::unchanged(@entry.key, request, @h, response) || (proof.etag && h.policy.tag.length != 0 && !same(@proof.validator, @h.policy.tag)) || (!proof.etag && h.policy.modified.length != 0 && !same(@proof.validator, @h.policy.modified)) -> {
+            entry.body = 0;
+            false
+        },
+        _ -> {
+            merge(entry, @h, reply);
+            true
+        }
+    };
+    ok
+}
