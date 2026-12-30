@@ -407,6 +407,20 @@ accumulates unpadded DATA.
   `http2.sequence_invalid`. Gaps and capacity omissions can instead
   yield `http2.history_lost`.
 
+To select responses by the method that started the transfer, use
+`http2.response.request_method`. Use `http2.response.status` for the
+final status across DATA, trailers and later resets. This field is
+absent on informational responses or a reset before final headers.
+`http2.headers.method` and `http2.headers.status` describe only the
+current decoded header block. Count complete frames to count transfers
+once, or include resets separately to count cancellations.
+
+```sh
+build/inspect/inspect build/timing.pcap --decode http2 38082 --tsv http2.streamid,http2.response.request_method,http2.response.status --where 'http2.complete=true && http2.response.status in {200..299}'
+build/inspect/inspect build/timing.pcap --decode http2 38082 --where 'http2.response.request_method=GET && http2.reset=true && !http2.response.status'
+build/inspect/inspect build/timing.pcap --decode http2 38082 --interval 1 --sum http2.data.length --where 'http2.response.request_method=GET && http2.response.status=200'
+```
+
 To filter linked responses by request authority or path, use the
 following fields. The first command selects DATA and the second reveals
 sensitive values for the final response frames.
