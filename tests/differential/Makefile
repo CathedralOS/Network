@@ -34,6 +34,7 @@ compare:
 	cp $(SRC)/dns-answers.pcap $(D)/dns-answers.pcap
 	cp $(SRC)/ntp.pcap $(D)/ntp.pcap
 	cp $(SRC)/stun.pcap $(D)/stun.pcap
+	cp tools/inspect/fixtures/export.pcap $(D)/export.pcap
 	cp $(SRC)/links.pcapng $(D)/links.pcapng
 	for name in dns mixed; do timeout 10 $(EDITCAP) -F pcapng $(D)/$$name.pcap $(D)/$$name.pcapng; done
 	timeout 10 $(EDITCAP) -F pcapng -s 42 $(D)/dns.pcap $(D)/short.pcapng
@@ -80,6 +81,14 @@ compare:
 	cut -f1 $(SRC)/fields.tsv | LC_ALL=C sort >$(D)/expected-names
 	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual $(D)/tcp-options.pcap.actual $(D)/ipv6-options.pcap.actual $(D)/dns-answers.pcap.actual $(D)/ntp.pcap.actual $(D)/stun.pcap.actual | LC_ALL=C sort -u >$(D)/observed-names
 	diff -u $(D)/expected-names $(D)/observed-names
+	for name in dns.pcap dns.pcapng stun.pcap tcp.pcap export.pcap; do \
+	  capture=$(D)/$$name; \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -T json -e frame.number -e frame.time_epoch -e frame.len -e frame.cap_len -e ip.src -e ip.dst -e tcp.srcport -e tcp.dstport -e udp.srcport -e udp.dstport -e tcp.stream -e udp.stream -e tcp.analysis.initial_rtt >"$$capture.streams"; \
+	  timeout 10 $(INSPECT) "$$capture" --conversations >"$$capture.flows"; \
+	  timeout 10 $(INSPECT) "$$capture" --conversations --where 'frame.number=2' >"$$capture.match"; \
+	  jq -es --slurpfile filtered "$$capture.match" --slurpfile reference "$$capture.streams" -f $(SRC)/conversations.jq "$$capture.flows"; \
+	done
+	timeout 10 $(INSPECT) $(D)/export.pcap --conversations --where 'udp' | jq -es 'length == 1 and .[0].conversations==0 and .[0].tracked_conversations==1'
 	timeout 10 $(INSPECT) $(D)/tcp.pcap --follow 1 --hex >$(D)/follow.jsonl
 	timeout 10 $(TSHARK) -n -r $(D)/tcp.pcap -T json -e frame.number -e tcp.stream -e frame.len -e frame.cap_len -e tcp.len -e tcp.seq_raw -e tcp.payload -e tcp.srcport >$(D)/follow.tshark
 	jq -ne --slurpfile observed $(D)/follow.jsonl --slurpfile reference $(D)/follow.tshark -f $(SRC)/follow.jq

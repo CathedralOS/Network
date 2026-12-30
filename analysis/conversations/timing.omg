@@ -1,0 +1,186 @@
+// Additional evidence for one conversation. The caller owns one Entry
+// per occupied table slot and supplies timestamps in observation order.
+use {network_packet}/inspect.omg as packet;
+use {network_tcp}/wire.omg as tcp;
+use observe.omg as c;
+
+public data Stamp [copy] {
+    timed: bool8;
+    ticks: u64;
+    resolution: u64;
+    offset_seconds: i64;
+}
+
+public data Clock [copy] {
+    timed: u64;
+    untimed: u64;
+    resolution: u64;
+    offset_seconds: i64;
+    earliest: u64;
+    latest: u64;
+    previous: u64;
+    regressions: u64;
+    mixed: bool8;
+}
+
+public data Stage [copy] {
+    case None;
+    case Midstream;
+    case Syn;
+    case SynAck;
+    case Complete;
+    case Ambiguous;
+}
+
+public data Opening [copy] {
+    stage: Stage;
+    syn: u64;
+    syn_ack: u64;
+    ack: u64;
+    a_next: u32;
+    b_next: u32;
+    first_tick: u64;
+    reply_tick: u64;
+    final_tick: u64;
+    timed: bool8;
+}
+
+public data Entry [copy] {
+    first_match: u64;
+    last_match: u64;
+    matched: u64;
+    clock: Clock;
+    opening: Opening;
+}
+
+public machine observe(
+    e: @mutable Entry,
+    item: |c|::Observation,
+    id: u64,
+    report: @|packet|::Report,
+    stamp: Stamp,
+    selected: bool8
+) {
+    match item.first != 0 && id >= item.first {
+        true -> {
+            match selected {
+                true -> {
+                    e.first_match = match e.matched == 0 {
+                        true -> id,
+                        false -> e.first_match
+                    };
+                    e.last_match = id;
+                    e.matched = e.matched +| 1;
+                },
+                false -> {}
+            };
+            time(@mutable e.clock, stamp);
+            match report.transport.protocol == 6 {
+                true -> opening(@mutable e.opening, item, id, report, stamp),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine time(
+    clock: @mutable Clock,
+    stamp: Stamp
+) {
+    match {
+        !stamp.timed -> {
+            clock.untimed = clock.untimed +| 1;
+        },
+        clock.timed == 0 -> {
+            clock.timed = 1;
+            clock.resolution = stamp.resolution;
+            clock.offset_seconds = stamp.offset_seconds;
+            clock.earliest = stamp.ticks;
+            clock.latest = stamp.ticks;
+            clock.previous = stamp.ticks;
+        },
+        _ -> {
+            clock.timed = clock.timed +| 1;
+            clock.mixed = clock.mixed || clock.resolution != stamp.resolution || clock.offset_seconds != stamp.offset_seconds;
+            match !clock.mixed {
+                true -> {
+                    clock.earliest = match stamp.ticks < clock.earliest {
+                        true -> stamp.ticks,
+                        false -> clock.earliest
+                    };
+                    clock.latest = match stamp.ticks > clock.latest {
+                        true -> stamp.ticks,
+                        false -> clock.latest
+                    };
+                    clock.regressions = match stamp.ticks < clock.previous {
+                        true -> clock.regressions +| 1,
+                        false -> clock.regressions
+                    };
+                    clock.previous = stamp.ticks;
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+// Require the first three segments of a conventional handshake. No
+// inference after missed segments, repeated SYNs or simultaneous open.
+machine opening(
+    o: @mutable Opening,
+    item: |c|::Observation,
+    id: u64,
+    report: @|packet|::Report,
+    stamp: Stamp
+) {
+    let t: |packet|::Transport = report.transport;
+    let controls: u16 = t.flags & (|tcp|::SYN | |tcp|::ACK | |tcp|::RST | |tcp|::FIN);
+    let simple: bool8 = t.declared == t.header;
+    match o.stage {
+        Stage::None -> {
+            o.stage = match id == item.first && !item.reverse && controls == |tcp|::SYN && simple {
+                true -> {
+                    o.syn = id;
+                    o.a_next = t.sequence +% 1;
+                    o.first_tick = stamp.ticks;
+                    o.timed = stamp.timed;
+                    Stage::Syn
+                },
+                false -> Stage::Midstream
+            };
+        },
+        Stage::Syn -> {
+            let ack: |packet|::Field = |packet|::field(report, 73, 0);
+            o.stage = match item.reverse && controls == (|tcp|::SYN | |tcp|::ACK) && simple && ack.id == 73 && ack.value == (o.a_next as u64) {
+                true -> {
+                    o.syn_ack = id;
+                    o.b_next = t.sequence +% 1;
+                    o.reply_tick = stamp.ticks;
+                    o.timed = o.timed && stamp.timed && stamp.ticks >= o.first_tick;
+                    Stage::SynAck
+                },
+                false -> Stage::Ambiguous
+            };
+        },
+        Stage::SynAck -> {
+            let ack: |packet|::Field = |packet|::field(report, 73, 0);
+            o.stage = match !item.reverse && controls == |tcp|::ACK && t.sequence == o.a_next && ack.id == 73 && ack.value == (o.b_next as u64) {
+                true -> {
+                    o.ack = id;
+                    o.final_tick = stamp.ticks;
+                    o.timed = o.timed && stamp.timed && stamp.ticks >= o.reply_tick;
+                    Stage::Complete
+                },
+                false -> Stage::Ambiguous
+            };
+        },
+        _ -> {}
+    };
+}
+
+public machine measured(
+    e: @Entry
+) -> bool8 {
+    !e.clock.mixed && e.opening.stage == Stage::Complete && e.opening.timed
+}
