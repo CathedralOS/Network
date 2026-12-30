@@ -242,6 +242,13 @@ ECN and flow label values, an experimental routing type with no segments
 left, an atomic fragment and an AH envelope with synthetic data. The check
 reads the header fields only.
 
+The [large datagram comparison](large-datagrams.mk) reconstructs an
+EDNS-padded DNS query in 64 fragments and a 6,144-byte HTTP upload in
+seven, both arriving in descending offset order. TShark independently
+checks transport checksums, lengths and source packet IDs for each
+address family. The inspector also refuses whole-flow export on a
+65th disjoint fragment. Run `make -f tests/differential/Makefile large-datagrams`.
+
 The [fragment comparison](fragments.jq) first disables reference
 reassembly to compare IDs, byte offsets, more-fragments bits and IPv6
 Destination Options lengths across all 13 original observations. It then

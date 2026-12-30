@@ -55,9 +55,43 @@ function part(protocol,reverse,identity,payload,offset,size,    more,bytes,heade
         for (copy_number = 0; copy_number < repeats; copy_number++) printf "%s", record
 }
 
+# Boundary workload, intentionally much larger than routine DNS traffic.
+# A valid EDNS Padding option extends the UDP segment to the largest
+# encodable IPv4/IPv6 datagram including the unfragmentable headers.
+function padded_query(    length_limit,question,padding,suffix) {
+    length_limit = family == 4 ? 65515 : 65527
+    question = be16(4660) be16(256) be16(1) be32(0) be16(1) octet(7) "example" octet(4) "test" octet(0) be16(1) be16(1)
+    padding = length_limit - 8 - length(question) - 15
+    suffix = octet(0) be16(41) be16(1232) be32(0) be16(padding+4) be16(12) be16(padding)
+    return checked(17,0,be16(52000) be16(53) be16(length_limit),question suffix zeroes(padding))
+}
+
+function zeroes(size,    result) {
+    result = octet(0)
+    while (length(result)<size) result = result result
+    return substr(result,1,size)
+}
+
+# Last fragment arrives first. Every non-final piece is an integral
+# multiple of eight bytes, including at the 64-fragment boundary.
+function reversed(protocol,identity,payload,size,    position) {
+    position = int((length(payload)-1) / size) * size
+    for (; position >= 0; position -= size)
+        part(protocol,0,identity,payload,position,size)
+}
+
 BEGIN {
     for (value = 0; value < 256; value++) values[octet(value)] = value
     dns = datagram()
+    if (scenario == "large" || scenario == "spans") {
+        reversed(17,14,padded_query(),scenario == "large" ? 1024 : 1016)
+        if (scenario == "spans") exit
+        part(6,0,15,tcp(0,1000,0,2,""),0,20)
+        part(6,1,16,tcp(1,2000,1001,18,""),0,20)
+        request = "POST /upload HTTP/1.1\r\nHost: example.test\r\nContent-Length: 6144\r\n\r\n" sprintf("%6144s","")
+        reversed(6,17,tcp(0,1001,2001,24,request),1024)
+        exit
+    }
     if (scenario == "repeat") {
         part(17,0,15,dns,0,16)
         part(17,0,15,dns,16,32)
