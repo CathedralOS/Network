@@ -1,4 +1,5 @@
 use {network_http2}/frame.omg;
+use {network_streams}/h2_exchanges.omg as exchanges;
 // HTTP/2 frames and HPACK results on the final header block fragment.
 use {network_statistics}/frequency_index.omg as expanded;
 use {network_http2}/hpack.omg;
@@ -16,6 +17,7 @@ use views/events/report.omg as rendering;
 public data Storage {
     senders: [|h2|::Sender; 8192];
     pool: [|h2|::Scratch; 48];
+    connections: [|exchanges|::Connection; 4096];
 }
 
 Frames satisfies |profile|::Profile<Storage> {
@@ -46,6 +48,11 @@ Frames satisfies |profile|::Profile<Storage> {
             direction.sender >= 8192 || direction.peer >= 8192 -> false,
             _ -> {
                 mutable batch: |h2|::Batch = begin(storage, direction.segment, payload.length, direction.sender, direction.peer, direction.from_client);
+                let flow_index: u64 = direction.sender / 2;
+                match flow_index < 4096 && (storage.senders[direction.sender].tcp.status > |order|::RUNNING || storage.senders[direction.peer].tcp.status > |order|::RUNNING) {
+                    true -> |exchanges|::interrupt(@mutable storage.connections[flow_index]),
+                    false -> {}
+                };
                 frames(state, storage, values_index, columns, predicate, context, report, frame, payload, direction.sender, @mutable batch, payload.length)
             }
         };
@@ -185,6 +192,7 @@ machine frames(
         false -> 0
     };
     let item: |h2|::Event = |h2|::next(@mutable framed.senders[sender], @mutable framed.pool[..], @mutable state.values[..value_capacity], batch, payload);
+    let flow_index: u64 = sender / 2;
     let ok: bool8 = match item.ready {
         false -> true,
         true -> {
@@ -208,6 +216,23 @@ machine frames(
                 false -> {}
             };
             context.observed = fields(item);
+            let prior: u64 = framed.connections[flow_index].pending;
+            let exchange: |exchanges|::Finding = |exchanges|::observe(
+                @mutable framed.connections[flow_index],
+                item,
+                framed.senders[sender].client,
+                context.number,
+                context.record.has_time,
+                context.record.timestamp
+            );
+            state.tally.pending = (state.tally.pending -| prior) +| framed.connections[flow_index].pending;
+            state.tally.requests = state.tally.requests +| |profile|::bit(exchange.opened);
+            state.tally.replies = state.tally.replies +| |profile|::bit(exchange.headers);
+            state.tally.complete = state.tally.complete +| |profile|::bit(exchange.complete);
+            state.tally.stream_resets = state.tally.stream_resets +| |profile|::bit(exchange.reset);
+            state.tally.stream_limits = state.tally.stream_limits +| |profile|::bit(exchange.limit);
+            state.tally.stream_errors = state.tally.stream_errors +| |profile|::bit(exchange.invalid);
+            link(context, exchange);
             |rendering|::emit(state, values_index, columns, predicate, context, report, frame, "http2_frame")
         }
     };
@@ -216,4 +241,53 @@ machine frames(
         budget == 0 -> false,
         _ -> frames(state, framed, values_index, columns, predicate, context, report, frame, payload, sender, batch, budget - 1)
     }
+}
+
+machine link(
+    context: @mutable |query|::Context,
+    finding: |exchanges|::Finding
+) {
+    match {
+        finding.lost -> |event|::set(@mutable context.observed, |field|::HTTP2_HISTORY_LOST, 1),
+        finding.unmatched -> |event|::set(@mutable context.observed, |field|::HTTP2_UNMATCHED, 1),
+        finding.invalid -> |event|::set(@mutable context.observed, |field|::HTTP2_SEQUENCE_INVALID, 1),
+        finding.matched -> {
+            |event|::set(@mutable context.observed, |field|::HTTP2_REQUEST_IN, finding.request.packet);
+            |event|::set(@mutable context.observed, |field|::HTTP2_REQUEST_NUMBER, finding.request.number);
+            |event|::set(@mutable context.observed, |field|::HTTP2_COMPLETE, |profile|::bit(finding.complete));
+            |event|::set(@mutable context.observed, |field|::HTTP2_RESET, |profile|::bit(finding.reset));
+            match finding.response.packet != 0 {
+                true -> {
+                    |event|::set(@mutable context.observed, |field|::HTTP2_RESPONSE_HEADERS_IN, finding.response.packet);
+                    |event|::set(@mutable context.observed, |field|::HTTP2_RESPONSE_NUMBER, finding.response.number);
+                    |event|::set(@mutable context.observed, |field|::HTTP2_RESPONSE_BYTES, finding.received);
+                },
+                false -> {}
+            };
+            match finding.headers {
+                true -> timing(context, finding.request, finding.response.timed, finding.response.ticks, |field|::HTTP2_TIME, |field|::HTTP2_TIME_TICKS),
+                false -> {}
+            };
+            timing(context, finding.request, context.record.has_time, context.record.timestamp, |field|::HTTP2_ELAPSED, |field|::HTTP2_ELAPSED_TICKS);
+        },
+        _ -> {}
+    };
+}
+
+machine timing(
+    context: @mutable |query|::Context,
+    request: |exchanges|::Origin,
+    timed: bool8,
+    now: u64,
+    duration: u8,
+    ticks: u8
+) {
+    match {
+        !request.timed || !timed -> {},
+        now < request.ticks -> |event|::set(@mutable context.observed, |field|::HTTP2_TIME_REVERSED, 1),
+        _ -> {
+            |event|::set(@mutable context.observed, duration, now - request.ticks);
+            |event|::set(@mutable context.observed, ticks, now - request.ticks);
+        }
+    };
 }

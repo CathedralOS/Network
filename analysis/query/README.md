@@ -390,6 +390,11 @@ Use `tls.handshake.certificate_count>1` to find framed multi-entry lists
 on either profile. The [TLS guide](../../tools/inspect/guides/events.md#query-tls-across-conversations)
 describes lengths, completion boundaries and limits.
 
+Use `http2.time>=0.005` for final response headers at least five
+milliseconds after their request, or `http2.complete=true` for the frame
+that ended a matched response. The [stream timing guide](../../tools/inspect/guides/events.md#follow-concurrent-http2-responses)
+explains split headers, trailers, resets and missing clocks.
+
 The `tcp` profile supplies one observation per segment, including
 ACK-only packets. `tcp.window` is a packet field. `tcp.window_size`
 requires TCP state. A positive flag such as `tcp.analysis.zero_window`
