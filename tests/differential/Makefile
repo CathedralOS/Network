@@ -26,6 +26,9 @@ compare:
 	  case $$name in mixed.*) n=15;; tcp-short.*) n=1;; tcp.pcap) n=5;; *) n=2;; esac; \
 	  test "$$(wc -l <"$$capture.actual")" = "$$n"; \
 	  diff -u "$$capture.reference" "$$capture.actual"; \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -T jsonraw --no-duplicate-keys >"$$capture.raw"; \
+	  timeout 10 $(INSPECT) "$$capture" --tree >"$$capture.tree"; \
+	  jq -es --slurpfile plain "$$capture.jsonl" --slurpfile raw "$$capture.raw" -f $(SRC)/tree.jq "$$capture.tree"; \
 	done
 	jq -es 'all(.[]; .status == "short" and all(.fields[]; .name | startswith("dns.") | not))' $(D)/short.pcapng.jsonl
 	jq -e '.status == "short"' $(D)/tcp-short.pcapng.jsonl

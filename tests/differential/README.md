@@ -49,10 +49,18 @@ payloads from TShark. Missing evidence stays a gap. The conflicting byte is
 checked against both contributing frames. This uses packet observations so
 the reference need not choose which overlapping byte to deliver.
 
-These comparisons do not test general dissector coverage, field offsets,
+These comparisons do not test general dissector coverage, individual field offsets,
 endpoint delivery, arbitrary reassembly or arbitrary timestamp precision.
 
 Two additional display-filter checks compare selected packet numbers and
 tab-separated numeric columns. One combines IPv6 prefix matching, VLAN or
 UDP observations and fragment exclusion. The other combines IPv4 prefix
 matching, a frame byte search for the ASCII label `example` and DNS TTL.
+
+The [tree check](tree.jq) compares offsets and lengths from TShark's
+`jsonraw` representation on the same 42 synthetic rows. For the comparison,
+IPv6 extension header lengths are added to the base header size. Ethernet,
+VLAN, IP, TCP and UDP use header spans. ARP, DHCP, DNS and ICMP use complete
+observed spans. The check also validates containment, parent links and exact
+field ownership and compares all original packet fields to the flat output.
+The generated `.raw` files include the synthetic frame bytes.

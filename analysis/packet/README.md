@@ -51,3 +51,28 @@ Conversation consumers can also read `report.transport`. A protocol of 6 or 17 i
 `report.ip_offset` locates the IP header in that frame, including after
 VLAN tags. The [offline inspector](../../tools/inspect/README.md) uses
 these values to drive optional reassembly outside the packet decoder.
+
+## Layer spans
+
+Call `inspect_tree(frame, link_type, original_length)` to collect the same
+fields and status with up to 20 [layer nodes](layers.omg). The ordinary
+`inspect` entry point leaves `tree.count` at zero. Layer names come from
+`layers.omg`'s `name(node)`.
+
+The root is node 1. A nonzero parent refers to an earlier node, using
+one-based numbering. Each node's `first_field` and `field_count` refer
+directly to the zero-based `fields` array, excluding child fields. A node
+covers the half-open frame range starting at `offset` and extending
+`captured` bytes. Its `header` counts captured bytes of that layer's
+header including any fields decoded in an invalid fixed prefix.
+`declared` is meaningful only when `known` is true. A mismatch can indicate
+truncation, invalid input or a header extending beyond the enclosing length.
+Trust the bounded captured range when accessing the frame.
+
+Ethernet and VLAN inherit the original frame size from their respective
+starting positions. IP and UDP lengths exclude link padding. IPv6 extensions
+nest in Next Header order, each enclosing the subsequent payload. TCP and
+ICMP inherit their IP payload length. DNS and DHCP inherit the UDP payload
+length. The first decoded DNS question and answer are sibling ranges under
+DNS. A DNS answer's header ends at the start of its RDATA. The tree covers
+the existing decoder profile and leaves opaque payloads uninterpreted.

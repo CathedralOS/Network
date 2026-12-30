@@ -57,7 +57,7 @@ Each direction retains up to 4096 bytes of [TCP evidence](../../analysis/tcp/). 
 | 3 | File open, read or close failed |
 | 4 | Record or block exceeds the 1 MiB window, offset overflow or another resource limit |
 | 5 | Malformed, incomplete or unsupported capture |
-| 6 | Export failed, including an output line over 8192 bytes |
+| 6 | Export failed, including an output line over 16384 bytes |
 | 8 | No observed TCP conversation starts at the given packet number |
 
 Diagnostics go to standard error. A late error can leave earlier complete lines on standard output. Check the process exit code before treating a result as complete.
@@ -116,3 +116,25 @@ queries at records 4, 6 and 8. A TShark 4.4.19 comparison also found valid
 UDP checksums and DNS ID 4660 there. It additionally combined records
 across interfaces at packet 2 and VLANs at packet 12. This inspector
 deliberately keeps those observation domains separate.
+
+## Protocol trees
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --tree --where 'dns.answer.ttl >= 300'
+```
+
+`--tree` retains the packet metadata and all original fields, adding
+`kind: "tree"` and a `layers` array. The optional display expression
+still selects whole packets. Projection is disabled so the field indices
+remain stable. Layer `id` and `parent` are one-based, with zero for the
+root's parent. Each layer covers `captured` bytes from its frame-relative
+`offset`. Its absolute `file_offset` is a decimal string for exact access
+even beyond 2⁵³. An unknown declared length is null. `first_field` and
+`field_count` select a zero-based range in the same row's fields array.
+See [layer spans](../../analysis/packet/README.md#layer-spans) for header
+and length semantics.
+
+The example's DNS answer node begins at frame byte 72, file byte 200.
+It spans 16 bytes including 12 bytes of header. Its three fields start at
+index 22. The TTL at index 23 occupies file bytes 206–209. No part of a
+packet is interpolated into an unquoted label or emitted as raw text.
