@@ -28,7 +28,7 @@ do not accept addresses, paths, owner IDs, device handles or additional
 requests. DNS still uses Cathedral's network broker. HTTP uses the
 [Cathedral shared-page helpers](https://github.com/CathedralOS/Cathedral/blob/65172782ec4fe021eda8d824b36bb743a72b5d00/source/platform/services/network/ipc/page.omg)
 directly and the [socket service](../../stack/sockets/) enforces owner
-quotas. A control record is eight 64-bit words comprising the request
+quotas. A [control record](control/) is eight 64-bit words comprising the request
 tag, explicit [action number](control/credit.omg), cumulative bytes and
 pages, then four zero words. The tag alone conveys no authority. Retire
 both endpoints after a single request.
@@ -113,3 +113,36 @@ Inspect the window changes or save the successful body.
 build/inspect/inspect examples/sharing/allowed.pcap --follow 15 --sequence
 build/inspect/inspect examples/sharing/allowed.pcap --follow 15 --object 1 >build/slow.body
 ```
+
+## Build and verification
+
+[Network 7847dd4](https://github.com/CathedralOS/Network/commit/7847dd49553f9213f039ff6db32c8e0987260415)
+used Cathedral `65172782ec4fe021eda8d824b36bb743a72b5d00`,
+the guest Omega compiler and library at
+`e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2`, and
+[the historical host utilities](../cathedral/README.md#build-the-kernel)
+from Cathedral `9594cd9f30395574b0c4a4ab8cbbe67e22373b6e`.
+The verification host ran nginx 1.26.3, dnsmasq 2.91, TShark 4.4.19
+and [the window-aware inspector](https://github.com/CathedralOS/Network/commit/b26864d91cb3ded89beca4f1aa8811b1319aaf74).
+QEMU 10.0.13 used the same unmodified x86-64 EFI kernel in each run.
+
+| Profile | ELF bytes | Layout edges | Boot returns in order |
+| --- | ---: | ---: | --- |
+| Shared provider | 302448 | 1050 | 0, 12, 18, 19, 20, 23 |
+| Direct with DNS loss | 290160 | 1039 | 0, 12, 14, 0, 12, 13 |
+| Concurrent | 290160 | 1041 | 0, 12, 14, 16, 0 |
+| EventSource | 302448 | 1046 | 0, 12, 15, 15 |
+| Chromatic | 429424 | 1049 | 0, 12, 14, 15, 13, 15, 15, 13 |
+
+All 29 boots produced the expected result. Each build passed the
+Cathedral layout and boundary checks, kept the platform source
+unchanged and passed 31 adapter, 15 socket and six service tests on
+native and Psi. The shared profile also passed four credit tests.
+The saved manifests and artifact digests were checked after each run.
+
+For the shared provider, the staged manifest had SHA-256
+`338770ae2473e576f9f7645db3436dbfc6a2d752261de4beab94ca8063f5a4e5`
+and the ELF had SHA-256
+`36e9a48b86f9dfe94832e679452740b2384c75df98f1c55ec5239d6e8fb98263`.
+These identify the recorded run. Build paths and artifact hashes may
+change on another machine.
