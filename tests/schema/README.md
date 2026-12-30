@@ -83,6 +83,10 @@ ACK, window and payload length on 169 segments. The fixture also tests
 a filtered recovery, an exhausted flow table and truncation across a
 batch boundary. See [reader requirements](../../tools/inspect/guides/protobuf.md#tcp-segments).
 
+The expert mode round trip includes all eight findings on seven packets
+and checks the exact code and severity for each. A second selection
+matches six segments with no findings. Both must retain a summary.
+
 For a larger check, build `programs` in
 [the benchmark Makefile](../benchmarks/capture/Makefile), then run
 `make -f tests/schema/tcp.mk scale`. A Linux x86-64 run with 131,072

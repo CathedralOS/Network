@@ -13,6 +13,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 
 - [Save the completing packets](captures.md#save-packets-that-complete-matching-events)
 - [Count selected events over time](intervals.md#event-intervals)
+- [Check recent retransmissions](#check-recent-retransmissions)
 - [Replay a complete flow](#replay-a-complete-flow)
 - [Filter or export Host, SNI and paths](#filter-or-export-host-sni-and-paths)
 - [Query HTTP/1.1 across conversations](#query-http11-across-conversations)
@@ -28,6 +29,47 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Query MQTT 5](#query-mqtt-5)
 - [Match MQTT replies](#match-mqtt-replies)
 - [Query WebSocket frames across conversations](#query-websocket-frames-across-conversations)
+
+## Check recent retransmissions
+
+```sh
+build/inspect/inspect tests/cathedral_http/exchange.pcap --decode http 18181
+```
+
+Packet 18 completes a response. Packet 20 repeats those 65 payload
+bytes and the FIN already seen on packet 19. The response appears once.
+The summary includes `duplicate_segments=1`, `verified_repeat_bytes=65`
+and `overlap=0`.
+
+Capture-order TCP application decoders remember the latest 4,096
+contiguous payload bytes per sender. When bytes match, a full repeat
+produces no extra event. A repeated prefix followed by new bytes
+contributes only the suffix. The final event still points to the
+original completion packet, and packet predicates see the entire frame.
+
+If the scan encountered an earlier payload sequence number, check the
+JSON summary before relying on projected results.
+
+| Counter | Observation |
+| --- | --- |
+| `duplicate_segments` | Fully repeated payload with no new data or FIN |
+| `overlapping_prefixes` | Repeated bytes followed by new data or a new FIN |
+| `verified_repeat_bytes` | Matching byte count across both cases |
+| `conflicting_repeats` | Bytes disagree, FIN precedes known data or data crosses a known FIN |
+| `unverified_repeats` | The segment starts outside the retained window |
+
+A conflict or unknown overlap stops that sender. Earlier observations
+remain visible. Gaps, resets and truncation retain the usual stop rules.
+These counts concern payload observed during the scan. They cannot
+determine why a peer sent the same bytes again. Use
+[full replay](#replay-a-complete-flow) to verify an entire conversation
+or recover out-of-order data. Use [TCP analysis](tcp.md) for individual
+segments and ACK evidence.
+
+The first pass reserves about 32 MiB of payload history plus bookkeeping
+for up to 8,192 senders. The allocation is released before any export
+replay. Binary exchange selection still copies original packets including
+repeated data inside a matched message's packet range.
 
 ## Replay a complete flow
 
@@ -179,6 +221,40 @@ Use `--values http.time_ticks` to count raw tick differences. Include
 Use [`--latency`](statistics.md#response-latency) to compare final
 response times across flows and clock resolutions.
 
+### Match responses by request Host and path
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --latency --where 'http.response.request_path=/part'
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --tsv http.request_in,http.response.code,http.response.request_host,http.response.request_path --where http.response
+```
+
+The first command measures the final response at packet 11 without
+printing the path. The second reveals Host and path in escaped TSV
+columns. The same predicates work with `--capture-exchanges` and
+`--follow 1 --large --decode http`. A capture export contains complete
+packets, including sensitive data omitted from text output.
+
+The [Host and path rules](#filter-or-export-host-sni-and-paths) apply.
+Request rows keep `http.host` and `http.request.uri.path`. A response
+can borrow these bytes only when `http.request_in` is known. If several
+requests finish in one packet, the connection and request number
+identify the right one. An early 100 Continue can lack this link until
+the request body completes. A linked 103 and the subsequent final
+response both carry the request fields. Status 101 ends HTTP pairing.
+
+Only predicates or TSV columns that mention these response fields
+reserve additional storage during capture-order scans. Up to 128
+outstanding requests across all conversations share about 2 MiB.
+Each slot retains only the requested values. A final response, server
+FIN or terminal response error releases it. File-backed `--large`
+replay reads the linked request from its verified spans instead.
+
+When the slots fill, existing entries stay in place. The scan exits 4.
+`http_summary.request_text_limits` counts requests that could not be
+saved. `omitted_responses` counts linked responses skipped because
+their request bytes were unavailable. Even a negated expression
+cannot select these responses. Check the exit code before using TSV.
+
 ### Message lengths and limits
 
 `http.length` includes all framing. `http.header_length` includes the
@@ -290,7 +366,7 @@ Only the requested TSV columns expose `http2.headers.authority` and
 `http2.headers.path`. Their [escaping and privacy rules](#filter-or-export-host-sni-and-paths)
 match Host and request paths. JSON output never includes these values.
 
-As with HTTP/1.1, gaps and retransmitted data stop that direction. Up
+As with HTTP/1.1, gaps and unverified or conflicting overlaps stop that direction. Up
 to 48 active senders share the dissection pool. Each frame payload and
 joined compressed header block must fit 16 KiB. An exhausted budget
 causes exit 4. The JSON summary counts all frames and header blocks
@@ -411,7 +487,7 @@ JSON Lines ends with an unfiltered `tls_summary` including the selected
 event count and per-direction outcomes. TSV emits selected rows only.
 Check the JSON summary for evidence gaps. The streaming decoder needs a
 SYN in each direction and contiguous payload sequence numbers. It stops
-that direction at gaps, retransmitted or overlapping data, short captures,
+that direction at gaps, conflicting or unverified overlaps, short captures,
 invalid or unsupported record headers. Reset ends both active directions.
 Open means no FIN at a record boundary. Partial means an unfinished
 record, hello or started certificate list. Earlier events remain visible. For reordering within

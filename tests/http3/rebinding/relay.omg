@@ -1,0 +1,195 @@
+// Isolated loopback fixture. Pin the client after its first datagram and
+// relay to a single fixture peer. Simulate a changed NAT mapping once.
+use {system}/network/network.omg as net;
+use {network_host}/datagram.omg as udp;
+
+data Mapping {
+    ipv6: bool8;
+    drop: bool8;
+    client: |net|::EndpointAddress;
+    before: u64;
+    after: u64;
+    changed: bool8;
+    idle: u64;
+    silent_polls: u64;
+}
+
+machine local(
+    ipv6: bool8,
+    port: u16
+) -> |net|::EndpointAddress {
+    transition ipv6 {
+        true -> |net|::ipv6_loopback(port),
+        false -> |net|::ipv4_endpoint(127, 0, 0, 1, port)
+    }
+}
+
+machine transmit(
+    socket: @|net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+{
+    let sent: bool8 = match blocks? |net|::NetworkService::send_datagram_to(socket, peer, bytes) {
+        |net|::TransferOutcome::Ok { count } -> count == bytes.length,
+        _ -> false
+    };
+    sent
+}
+
+machine outbound(
+    mapping: @mutable Mapping,
+    front: @mutable |net|::DatagramSocket,
+    upstream: @|net|::DatagramSocket
+) -> bool8
+    blocks?
+{
+    mutable bytes: [u8; 1501];
+    let wait: u32 = match mapping.idle == 0 {
+        true -> 0,
+        false -> 1
+    };
+    let ok: bool8 = match blocks? |udp|::receive(front, @mutable bytes[..], wait) {
+        |net|::DatagramReceiveOutcome::Error { kind } -> kind in |net|::NetworkErrorKind::TimedOut,
+        |net|::DatagramReceiveOutcome::Ok { count, peer } -> {
+            let accepted: bool8 = peer.port > 0 && |udp|::same_peer(peer, local(mapping.ipv6, peer.port)) && (mapping.client.port == 0 || mapping.client.port == peer.port);
+            match accepted && count > 0 && count <= 1500 {
+                true -> {
+                    mapping.client = peer;
+                    mapping.idle = 0;
+                    blocks? transmit(upstream, local(mapping.ipv6, 35442), @bytes[..count])
+                },
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+machine inbound(
+    mapping: @mutable Mapping,
+    front: @|net|::DatagramSocket,
+    upstream: @mutable |net|::DatagramSocket
+) -> bool8
+    blocks?
+{
+    mutable bytes: [u8; 1501];
+    let ok: bool8 = match blocks? |udp|::receive(upstream, @mutable bytes[..], 0) {
+        |net|::DatagramReceiveOutcome::Error { kind } -> kind in |net|::NetworkErrorKind::TimedOut,
+        |net|::DatagramReceiveOutcome::Ok { count, peer } ->
+            match count > 0 && count <= 1500 && mapping.client.port != 0 && |udp|::same_peer(peer, local(mapping.ipv6, 35442)) {
+                true -> {
+                    mapping.idle = 0;
+                    match mapping.changed {
+                        true -> {
+                            mapping.after = mapping.after +| count;
+                        },
+                        false -> {
+                            mapping.before = mapping.before +| count;
+                        }
+                    };
+                    (mapping.changed && mapping.drop) || blocks? transmit(front, mapping.client, @bytes[..count])
+                },
+                false -> false
+            }
+    };
+    ok
+}
+
+machine pump(
+    mapping: @mutable Mapping,
+    front: @mutable |net|::DatagramSocket,
+    original: @mutable |net|::DatagramSocket,
+    replacement: @mutable |net|::DatagramSocket,
+    remaining: u64
+) -> i32
+    blocks?
+    terminates by remaining
+{
+    mapping.idle = mapping.idle +| 1;
+    mapping.changed = mapping.before >= 65536;
+    let ok: bool8 = match mapping.changed {
+        true -> blocks? outbound(mapping, front, replacement) && blocks? inbound(mapping, front, replacement),
+        false -> blocks? outbound(mapping, front, original) && blocks? inbound(mapping, front, original)
+    };
+    // Keep all sockets open past the client deadline on the silent path.
+    match mapping.drop && mapping.changed && mapping.idle > 1 {
+        true -> {
+            mapping.silent_polls = mapping.silent_polls +| 1;
+        },
+        false -> {}
+    };
+    transition {
+        !ok || remaining == 0 -> 11,
+        mapping.silent_polls >= 5200 && mapping.after > 0 -> 0,
+        mapping.after >= 983048 && mapping.idle > 500 -> 0,
+        mapping.idle > 8000 -> 12,
+        _ -> blocks? pump(mapping, front, original, replacement, remaining - 1)
+    }
+}
+
+machine serve(
+    mapping: @mutable Mapping,
+    front: @mutable |net|::DatagramSocket,
+    original: @mutable |net|::DatagramSocket
+) -> i32
+    blocks?
+{
+    let result: i32 = match blocks? |net|::NetworkService::bind_datagram(local(mapping.ipv6, 35444)) {
+        |net|::DatagramSocketOutcome::Ok { socket } -> {
+            mutable replacement: |net|::DatagramSocket = move socket;
+            let status: i32 = blocks? pump(mapping, front, original, @mutable replacement, 60000);
+            let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(replacement);
+            match closed in |net|::NetworkUnitOutcome::Ok {
+                true -> status,
+                false -> 8
+            }
+        },
+        _ -> 7
+    };
+    result
+}
+
+machine listen(
+    mapping: @mutable Mapping,
+    front: @mutable |net|::DatagramSocket
+) -> i32
+    blocks?
+{
+    let result: i32 = match blocks? |net|::NetworkService::bind_datagram(local(mapping.ipv6, 35443)) {
+        |net|::DatagramSocketOutcome::Ok { socket } -> {
+            mutable original: |net|::DatagramSocket = move socket;
+            let status: i32 = blocks? serve(mapping, front, @mutable original);
+            let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(original);
+            match closed in |net|::NetworkUnitOutcome::Ok {
+                true -> status,
+                false -> 6
+            }
+        },
+        _ -> 5
+    };
+    result
+}
+
+machine start(
+    ipv6: bool8,
+    drop: bool8
+) -> i32
+    blocks?
+{
+    let result: i32 = match blocks? |net|::NetworkService::bind_datagram(local(ipv6, 35441)) {
+        |net|::DatagramSocketOutcome::Ok { socket } -> {
+            mutable front: |net|::DatagramSocket = move socket;
+            mutable mapping: Mapping = Mapping { ipv6: ipv6, drop: drop, .. };
+            let status: i32 = blocks? listen(@mutable mapping, @mutable front);
+            let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(front);
+            match closed in |net|::NetworkUnitOutcome::Ok {
+                true -> status,
+                false -> 4
+            }
+        },
+        _ -> 3
+    };
+    result
+}

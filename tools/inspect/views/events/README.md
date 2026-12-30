@@ -13,6 +13,13 @@ in groups of 64 flows. Its `--flows N` option sizes both tables. The
 reader releases all three allocations on success or error. Its
 `--tcp` shortcut selects all ports. Both paths keep ACK-only packets
 and repeated segments, so they require a capture-order scan.
+Before dispatching application payloads, [stream.omg](stream.omg)
+checks each direction's [recent byte history](../../../../analysis/streams/recent.omg).
+[retransmissions.omg](retransmissions.omg) counts exact repeats,
+verified prefixes and unresolved overlaps. The original packet report
+remains available to predicates. The adapter receives only new bytes.
+TCP analysis, UDP and ordered full replay skip this step.
+
 For `--latency`, [latency.omg](latency.omg) selects final responses
 or linked ACKs after filtering and renders the [distribution](../../../../analysis/statistics/latency.omg).
 
@@ -70,6 +77,12 @@ earlier stages. DNS and MQTT replay a separate list per sender in
 capture order, even when replies completed out of request order.
 [Peer comparisons](../../../../tests/differential/mqtt-exchanges.mk)
 select each stage of a split publication independently.
+
+For [linked HTTP text](../../guides/events.md#match-responses-by-request-host-and-path),
+[http.omg](http.omg) checks columns and predicates once to choose the
+ordinary scan or a scan with [request slots](../../../../analysis/streams/request_text.omg).
+A lookup uses the connection slot, request ordinal and completion packet.
+The large file view instead reopens the paired request header.
 
 For HTTP `--capture-exchanges`, [http.omg](http.omg) gives [exchanges.omg](exchanges.omg)
 each completed HTTP/1 message and its match result. A provisional reply

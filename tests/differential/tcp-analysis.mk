@@ -70,3 +70,16 @@ tcp-repeats: tcp-analysis
 	done
 	timeout 10 $(INSPECT) $(D)/repeats.pcapng --tcp --tsv tcp.analysis.repeat_ack_frame,tcp.analysis.repeat_dup_acks,tcp.analysis.repeat_ack_delay_ticks --where 'tcp.analysis.retransmission && tcp.analysis.repeat_ack_delay<0.020' | tail -n+2 | cmp - <(printf '9\t8\t2\t1000\n11\t10\t0\t1000\n13\t10\t0\t3000\n')
 	timeout 10 $(INSPECT) $(D)/repeats.pcapng --tcp --flows 1 --where 'tcp.analysis.fast_retransmission || tcp.analysis.spurious_retransmission' | jq -es 'map(.packet)==[9,11,null] and .[0]["tcp.analysis.repeat_ack_frame"]==8 and .[1]["tcp.analysis.repeat_dup_acks"]==0'
+
+# Normalize TShark's overlapping labels to the most specific repeat.
+# Only the stalled trace reopens a window in this set of fixtures.
+.PHONY: tcp-diagnosis
+compare: tcp-diagnosis
+tcp-diagnosis: tcp-repeats
+	ulimit -s 3072; for capture in $(D)/repeats.pcapng $(D)/stalled.pcap $(D)/window.pcap; do \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -Y tcp -T fields -E occurrence=f -e frame.number -e tcp.analysis.retransmission -e tcp.analysis.fast_retransmission -e tcp.analysis.spurious_retransmission -e tcp.analysis.duplicate_ack -e tcp.options.sack.dsack -e tcp.analysis.zero_window -e tcp.analysis.zero_window_probe -e tcp.analysis.window_update | \
+	    awk -F '\t' 'BEGIN{OFS=FS} $$2 {print $$1,($$3?"tcp.fast_retransmission":$$4?"tcp.spurious_retransmission":"tcp.retransmission")} $$5 {print $$1,"tcp.duplicate_ack"} $$6 {print $$1,"tcp.duplicate_sack"} $$7 {print $$1,"tcp.zero_window"} $$8 {print $$1,"tcp.zero_window_probe"} $$9 {print $$1,"tcp.zero_window_reopened"}' >"$$capture.diagnosis"; \
+	  timeout 10 $(INSPECT) /dev/stdin --tcp --expert <"$$capture" | jq -r 'select(.kind=="tcp_expert") | .packet as $$packet | .findings[] | [$$packet,.name] | @tsv' | diff -u "$$capture.diagnosis" -; \
+	done
+	timeout 10 $(INSPECT) $(D)/stalled.pcap --decode tcp 44058 --expert --flows 1 --where 'frame.number>=73' | jq -es 'length==2 and .[0].packet==74 and .[0]["tcp.analysis.zero_window_start"]==70 and .[0].findings==[{"name":"tcp.zero_window_reopened","severity":"note"}] and .[1].kind=="tcp_expert_summary" and .[1].matching==97 and .[1].selected==1 and .[1].notes==1 and .[1].warnings==0'
+	timeout 10 $(INSPECT) $(D)/repeats.pcapng --tcp --expert | jq -es '.[-1].matching==15 and .[-1].selected==7 and .[-1].warnings==3 and .[-1].notes==5 and .[-1].omitted_findings==0 and .[-2].packet==14 and (.[-2].findings|length)==2'

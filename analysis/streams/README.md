@@ -8,8 +8,18 @@ package has no file, socket or console authority.
 | --- | --- | --- |
 | Two retained TCP prefixes | [Check the SYN and stop at disputed bytes](decode.omg) | [Prefix analysis](#retained-prefixes) |
 | One contiguous TCP direction through FIN | [Advance a record cursor](records.omg) | [Paired HTTP or WebSocket exchanges](exchange.omg) or [DNS transaction order](transactions.omg) |
+| TCP payload with recent retransmissions | [Verify previously observed bytes](recent.omg) | [Handle repeats before parsing](#handle-repeats-before-parsing) |
 | Ordered TCP segments across many flows | [Check sequence continuity](ordered.omg) | [Protocol adapters](../../tools/inspect/views/events/README.md) drive the per-sender decoders below |
 | Verified byte ranges in a large file | [Check both directions](../../tools/inspect/views/large/sources.omg) | [HTTP/1.1 windows](object_windows.omg), [HTTP/2 windows](h2_windows.omg) or [event replay](../../tools/inspect/views/large/replay.omg) |
+
+[Request text](request_text.omg) lets an application retain just the
+Host or path until the final response. Call `remember` on a completed
+request and `recall` on each linked response. Use a nonzero connection
+key and the request's completion packet and ordinal from the HTTP
+observer. Reuse keys only after `discard`. Caller-provided slots stay
+claimed through provisional responses. A full slice refuses new entries
+without replacing a request. Releasing a slot resets lengths and identity
+but does not erase underlying bytes. Protect this memory as capture data.
 
 The public direction names `a` and `b` in retained results and paired
 cursors match the inspector's `--raw-a` and `--raw-b`. A sends the
@@ -22,7 +32,7 @@ decoder requires a client role, it assumes A.
 | --- | --- | --- |
 | TLS | [Records, hellos and control evidence](timeline.omg), [response time](hello_timing.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
 | HTTP CONNECT | [Separate a proxy response from subsequent tunnel bytes](tunnel.omg) | [Split headers, denials and unpaired data](tests/tunnel.omg) |
-| HTTP/1.1 | [Request and response pairing](web.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
+| HTTP/1.1 | [Request and response pairing](web.omg), [optional request text](request_text.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
 | HTTP/2 | [Frame and header assembly](h2_timeline.omg), [multiplexed replies](h2_exchanges.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
 | DNS | [Length-prefixed messages and reply tracking](dns_timeline.omg) | [Reordering and ambiguous replies](tests/dns.omg) |
 | MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg), [publication ranges](mqtt_messages.omg), [reply tracking](mqtt_exchanges.omg), [MQTT 5 properties](mqtt5.omg) and [topic aliases](mqtt_aliases.omg) | [Version refusal and partial packets](tests/mqtt.omg) |
@@ -455,6 +465,28 @@ offset to its byte in the server TCP direction and returns zero outside
 that handshake. This accounts for intervening TLS headers. A malformed
 later envelope or incomplete record suffix leaves the catalog empty.
 See [inspect examples](../../tools/inspect/guides/applications.md#export-visible-server-certificates).
+
+## Handle repeats before parsing
+
+Keep one zeroed [recent.Window](recent.omg) per TCP direction. Supply
+every segment, including SYN, control-only packets and truncated data, to
+`recent.observe` before the strict parser. Set the segment's declared
+length from the TCP payload extent and pass only captured payload bytes.
+
+| Decision | Action |
+| --- | --- |
+| `Original` | Pass the complete segment to the ordered parser |
+| `Duplicate` | Skip the identical repeated payload |
+| `Prefix` | Use `recent.suffix(segment, decision.repeated)` with `payload[decision.repeated..]`. A newly observed FIN can leave an empty suffix |
+| `Conflict`, `Unknown` | Record the observation and let the strict parser stop on the original overlap |
+
+The ring holds 4,096 bytes ending at the current expected sequence.
+Addressing by low sequence bits works across a 32-bit wrap. To accept
+an overlap the entire repeated prefix must fit and compare equal. A gap
+stays a gap. An older starting position gives `Unknown` even if a later
+part is still available. A changed byte, inconsistent FIN or extension
+past a known FIN gives `Conflict`. See [boundary tests](tests/recent.omg)
+and the [capture adapter](../../tools/inspect/views/events/retransmissions.omg).
 
 ## Streaming TLS dissection across flows
 

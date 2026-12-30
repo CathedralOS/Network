@@ -5,7 +5,8 @@ def supporting($operator):
 
 ([.[] | select(.sensitive and .tsv_encoding == "escaped_bytes") | .name] | sort) as $escaped |
 $escaped == [
-  "http.host", "http.request.uri.path", "http2.headers.authority",
+  "http.host", "http.request.uri.path", "http.response.request_host",
+  "http.response.request_path", "http2.headers.authority",
   "http2.headers.path", "mqtt.topic", "sse.data", "sse.event", "sse.id",
   "tls.handshake.extensions_server_name"
 ] and
