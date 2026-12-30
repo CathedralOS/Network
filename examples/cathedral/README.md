@@ -10,6 +10,7 @@ from **this checkout** without changing their implementations.
 | Event | First decision |
 | --- | --- |
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
+| Wait for two resources | [Concurrent guest](../concurrent/) verifies one reply while the other socket is pending |
 | Reproduce DNS loss | [The loss lab](#drop-dns-replies) counts namespace drops, retries and socket release |
 | Consume a live stream | [EventSource guest](../events/) dispatches an event before EOF and resumes with the committed ID |
 | Start with a URL | [Optional Chromatic entry](../chromatic/) follows a redirect and scopes a cookie to the stylesheet |
@@ -41,7 +42,7 @@ active handle and sends the same request on that handle. Only that
 second page can cause a TCP connection. Each HTTP boot checks both
 retired handles and the stale-page event in the serial log.
 
-Each exchange permits one socket for the authenticated owner, a
+Each exchange in the default profile permits one socket for the authenticated owner, a
 1200-byte socket send budget and one broker flow. The broker allows at
 most 1200 queued bytes and 2400 bytes per second for DNS or 9216 for
 HTTP. The 8252-byte HTTP response exceeds both a single broker page
@@ -148,7 +149,12 @@ namespaces, dnsmasq and QEMU with TCG, user networking and filter-dump.
 Use a combined x86-64 OVMF image. Set `QEMU`, `OVMF` and `LLVM_BIN` to
 absolute paths. The LLVM directory must contain clang and ld.lld.
 Start at Network's root with its regular compiler and library.
-Keep the same shell between the following blocks.
+Keep the same shell between the following blocks. Use a short path for
+`LAB`. The historical linker fits its receipt in 65536 bytes, including
+a component receipt that lists the absolute path of each staged input.
+A long scratch path can produce `failed to write receipt.json` after
+linking. Keep the output unpublished and start a fresh short lab under
+`/tmp` if that happens.
 
 ```bash
 set -eu
@@ -210,7 +216,7 @@ make -C "$NETWORK" -f examples/cathedral/Makefile smoke
 The target creates a unique directory under `$LAB` and prints its
 path before building. It exports the committed Cathedral tree and
 stages the local Network sources, including work in progress. It runs
-the format, source-layout and ABI checks, the adapter, socket and DNS relay
+the format, source-layout and ABI checks, the adapter, socket and service
 native/Psi tests and the user packaging tools. It checks the user
 ELF disassembly and creates a fresh bundle using the kernel from the
 earlier smoke test. Rebuild the kernel if you change Cathedral.
@@ -275,6 +281,10 @@ tracked and unmodified, an absent output directory and no symlinks in
 the input or output paths. This target writes to that worktree.
 
 ## Verification
+
+The measurements below cover [Network #205](https://github.com/CathedralOS/Network/pull/205).
+See [the four-profile run](../concurrent/README.md#build-and-verification)
+for the later service with concurrent sockets.
 
 The clean 65172782 kernel passed the smoke harness with Omega
 e1b53fc4de4. W^X, timer wakes, Ring 3 system call and fault containment

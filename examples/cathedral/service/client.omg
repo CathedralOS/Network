@@ -20,6 +20,7 @@ public data Result [copy] {
     case Failed;
     case Refused;
     case BadBody;
+    case TimedOut;
     case Verified;
     case Resolved;
     case Blocked;
@@ -47,7 +48,8 @@ machine close(
     rx: u64,
     tx: u64,
     flow: u64,
-    end: u64
+    end: u64,
+    delayed: bool8
 ) -> bool8
     blocks?
 {
@@ -58,12 +60,45 @@ machine close(
         |control|::CLOSE,
         flow,
         end
-    )) in |control|::Result::Ready && (blocks? |rpc|::call_until(g, rx, tx, |control|::CHECK, flow, end)) in |control|::Result::Denied;
+    )) in |control|::Result::Ready && match delayed {
+        true -> blocks? late_read(g, rx, tx, flow, end),
+        false -> (blocks? |rpc|::call_until(g, rx, tx, |control|::CHECK, flow, end)) in |control|::Result::Denied
+    };
     match ok {
         true -> |clock|::report(g, "Network closed flow denied\n"),
         false -> {}
     };
     ok
+}
+
+// The concurrent fixture waits for the denial without consuming it.
+// The provider must let this single-slot channel drain before publishing
+// its final accounting record. Keep one outstanding request throughout.
+machine late_read(
+    g: @|kernel|::Gate,
+    rx: u64,
+    tx: u64,
+    flow: u64,
+    end: u64
+) -> bool8
+    blocks?
+{
+    let request: [u64; 8] = |control|::request(|control|::CHECK, flow);
+    let interests: [u64; 8] = [0, rx, 0, 0, 0, 0, 0, 0];
+    mutable reply: [u64; 8];
+    let available: bool8 = |control|::valid(@request) && |kernel|::Kernel::send(g, tx, @request, 64) == 64 && (blocks? |kernel|::Kernel::wait(
+        g,
+        @interests,
+        1,
+        end
+    )) == 0;
+    match available {
+        true -> {
+            _ = blocks? |kernel|::Kernel::yield_now(g);
+        },
+        false -> {}
+    };
+    available && (blocks? |kernel|::Kernel::ipc_receive_until(g, rx, @mutable reply, end)) == 64 && (|control|::decode(@reply, |control|::CHECK, flow) in |control|::Result::Denied)
 }
 
 public data Connection {
@@ -101,7 +136,7 @@ public machine resolve(
         flow,
         end,
         @mutable message
-    )) && (blocks? close(g, rx, tx, flow, end));
+    )) && (blocks? close(g, rx, tx, flow, end, false));
     let length: u64 = message.size;
     let result: Result = match {
         !received || length > 1200 || !|resolver|::receive(@mutable transaction, RESOLVER, |clock|::ticks(g), @message.bytes[..length]) -> Result::Failed,
@@ -252,13 +287,42 @@ public machine next(
     let flow: u64 = link.active;
     mutable message: |channel|::Message;
     let got: bool8 = flow != 0 && flow == response.flow && response.pages < 64 && (blocks? |page|::take_until(g, rx, flow, end, @mutable message));
-    let size: u64 = response.size +| message.size;
-    let ok: bool8 = got && message.size > 0 && message.size <= 1200 && size <= 8448 && |slice|::copy_bytes_range(
-        @message.bytes[..],
+    let step: Step = match got && message.size <= 1200 {
+        true -> feed(response, @message.bytes[..message.size]),
+        false -> Step::Failed
+    };
+    let ok: bool8 = !(step in Step::Failed) && ack(g, tx, flow, response.size, response.pages) && (!(step in Step::Complete) || (blocks? finish(
+        g,
+        link,
+        response.size,
+        response.pages,
+        false
+    )));
+    let result: Step = match ok {
+        true -> step,
+        false -> {
+            link.active = 0;
+            link.previous = 0;
+            reset(response);
+            Step::Failed
+        }
+    };
+    result
+}
+
+// Append bytes from one authorized response. The caller checks the page
+// identity, counts, close and final acknowledgement separately.
+public machine feed(
+    response: @mutable Response,
+    bytes: @[u8]
+) -> Step {
+    let size: u64 = response.size +| bytes.length;
+    let ok: bool8 = bytes.length > 0 && bytes.length <= 1200 && size <= 8448 && |slice|::copy_bytes_range(
+        bytes,
         @mutable response.bytes[..],
         0,
         response.size,
-        message.size
+        bytes.length
     );
     let state: u8 = match ok && size <= 8448 {
         true -> |http|::feed(@mutable response.parser, @response.bytes[..size], false),
@@ -273,50 +337,56 @@ public machine next(
     let pending: bool8 = state == |http|::SHORT && response.pages < 64 && size < 8448;
     let complete: bool8 = state == |http|::OK && head > 0 && head <= size && response.parser.message.consumed == size && response.parser.message.body_length == size - head;
     let valid: bool8 = ok && (pending || complete) && (head == 0 || (head <= size && response.parser.message.is_response && (known || no_body)));
-    mutable ack: [u64; 8];
-    ack[0] = flow;
-    ack[1] = size;
-    ack[2] = response.pages;
-    let accepted: bool8 = valid && |kernel|::Kernel::send(g, tx, @ack, 64) == 64;
-    let result: Step = match {
-        !accepted -> Step::Failed,
-        pending -> Step::More,
-        blocks? finish(g, link, response) -> Step::Complete,
-        _ -> Step::Failed
-    };
-    match result {
-        Step::Failed -> {
-            link.active = 0;
-            link.previous = 0;
-            reset(response);
-        },
-        _ -> {
+
+    match valid {
+        true -> {
             response.body_start = head;
             response.status = match head > 0 {
                 true -> code,
                 false -> 0
             };
-        }
+        },
+        false -> reset(response)
     };
-    result
+    transition {
+        !valid -> Step::Failed,
+        pending -> Step::More,
+        _ -> Step::Complete
+    }
 }
 
-machine finish(
+public machine ack(
+    g: @|kernel|::Gate,
+    tx: u64,
+    flow: u64,
+    size: u64,
+    pages: u64
+) -> bool8 {
+    mutable words: [u64; 8];
+    words[0] = flow;
+    words[1] = size;
+    words[2] = pages;
+    |kernel|::Kernel::send(g, tx, @words, 64) == 64
+}
+
+public machine finish(
     g: @|kernel|::Gate,
     link: @mutable Connection,
-    response: @Response
+    size: u64,
+    pages: u64,
+    delayed: bool8
 ) -> bool8
     blocks?
 {
     let flow: u64 = link.active;
     mutable record: [u64; 8];
-    let done: bool8 = (blocks? close(g, link.receiver, link.sender, flow, link.end)) && (blocks? |kernel|::Kernel::ipc_receive_until(
+    let done: bool8 = (blocks? close(g, link.receiver, link.sender, flow, link.end, delayed)) && (blocks? |kernel|::Kernel::ipc_receive_until(
         g,
         link.receiver,
         @mutable record,
         link.end
-    )) == 64 && record[0] == flow && record[1] == response.size && record[2] == response.pages && record[3] == 0 && record[4] == 0 && record[5] == 0
-        && record[6] == 0 && record[7] == 0;
+    )) == 64 && record[0] == flow && record[1] == size && record[2] == pages && record[3] == 0 && record[4] == 0 && record[5] == 0 && record[6] == 0
+        && record[7] == 0;
     match done {
         true -> {
             link.active = 0;
@@ -372,7 +442,7 @@ public machine unique(
 }
 
 // This profile accepts a single matching type without parameters.
-machine content_type(
+public machine content_type(
     response: @Response,
     expected: @[u8]
 ) -> bool8 {

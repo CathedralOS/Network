@@ -64,6 +64,10 @@ printed work directory.
 
 ## Verification
 
+The measurements below cover [Network #200](https://github.com/CathedralOS/Network/pull/200).
+See [the four-profile run](../concurrent/README.md#build-and-verification)
+for the later service with concurrent sockets.
+
 The 290160-byte x86-64 guest passed all four cases under QEMU with
 Cathedral 65172782, dnsmasq 2.91 and nginx 1.26.3. The first response
 was 6127 bytes. The 41-byte second body arrived after the retry. The

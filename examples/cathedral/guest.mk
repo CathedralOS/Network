@@ -24,6 +24,9 @@ smoke:
 	fi
 	if test "$(GUEST)" != cathedral; then
 	    if test "$(GUEST)" = events; then modes=(allowed refused media unsafe)
+	    elif test "$(GUEST)" = concurrent; then
+	        modes+=(stalled dropped)
+	        command -v iptables >/dev/null
 	    else modes+=(offorigin duplicate foreign broad mismatch)
 	    fi
 	    export NGINX_BIN="$${NGINX_BIN:-nginx}"
@@ -110,6 +113,10 @@ smoke:
 	        rule=(-i lo -p udp -s 127.0.0.1 --sport 53 -d 127.0.0.1)
 	        if test "$$MODE" != silent; then rule+=(-m statistic --mode nth --every 3 --packet 0); fi
 	        iptables -A INPUT "$${rule[@]}" -j DROP;;
+	    dropped)
+	        export XTABLES_LOCKFILE="$$PWD/xtables.lock"
+	        iptables -A INPUT -i lo -p tcp -s 127.0.0.1 --sport 18181 -d 127.0.0.1 \
+	            --tcp-flags SYN,ACK SYN,ACK -m statistic --mode nth --every 16 --packet 0 -j DROP;;
 	esac
 	: >dns.log
 	: >http.log
@@ -175,7 +182,9 @@ smoke:
 	        test "$$(grep -ac 'Network DNS question retransmitted' serial.log)" = "$$((expected == 3 ? 2 : 1))";;
 	    *) if grep -aq 'Network DNS question retransmitted' serial.log; then exit 1; fi;;
 	esac
-	if test "$$MODE" = silent; then
+	if test "$(GUEST)" = concurrent; then
+	    if test "$$MODE" = dropped; then iptables -nvxL INPUT >dropped-drops.log; fi
+	elif test "$$MODE" = silent; then
 	    grep -aq 'Network DNS deadline reached and socket released' serial.log
 	    grep -aq 'Cathedral kernel: initial program stopped: Returned(13)' serial.log
 	    if grep -aq 'Network closed flow denied' serial.log; then exit 1; fi
@@ -249,7 +258,7 @@ smoke:
 	            grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' serial.log;;
 	    esac
 	fi
-	if test "$$MODE" != allowed && test "$$MODE" != recover && grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
+	if test "$$MODE" != allowed && test "$$MODE" != recover && test "$$MODE" != dropped && grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
 	mv guest.pcap "$$MODE.pcap"
 	cp serial.log "$$MODE.log"
 	for log in dns http qemu; do mv "$$log.log" "$$MODE-$$log.log"; done
@@ -264,6 +273,7 @@ smoke:
 	timeout 10 "$$NETWORK/build/inspect/inspect" refused.pcap --where tcp </dev/null >denied.jsonl
 	test ! -s denied.jsonl
 	if test "$(GUEST)" = events; then echo "PASS: incremental SSE, resumed twice and stopped on 204 (0), rejected DNS (12), duplicate type and unsafe ID (15)"
+	elif test "$(GUEST)" = concurrent; then echo "PASS: concurrent HTTP under loss (0), rejected DNS (12), bad body (14), cancelled slow transfer (16)"
 	else echo "PASS: verified HTTP (0), rejected DNS (12), rejected body (14)"
 	fi
 	if test "$(GUEST)" = chromatic; then echo "PASS: rejected duplicate media type or changed validator (13), foreign URLs and broad cookie scope (15), nginx and TShark verified"; fi

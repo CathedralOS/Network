@@ -10,6 +10,7 @@ driver, broker and shared-page contracts.
 | Build | Application | Provider schedule |
 | --- | --- | --- |
 | [Default](../build.omg) | [FixedRequest](../main.omg) | DNS, stream |
+| [Concurrent](../../concurrent/build.omg) | [Concurrent](../../concurrent/main.omg) | DNS, one pair of HTTP requests |
 | [Events](../../events/build.omg) | [LiveEvents](../../events/main.omg) | DNS, subscribe, resume, stop |
 | [Chromatic](../../chromatic/build.omg) | [LinkedPage](../../chromatic/main.omg) | DNS, redirect, HTML, stylesheet, validation, badge |
 
@@ -49,6 +50,28 @@ channel and let the supervisor cancel the provider.
 The [clock](runtime.omg) converts guest ticks. The deadline covers the
 whole sequence. The [guest recipe](../README.md) describes the grants
 and the deliberate stale page and lost GET before each request.
+
+A closed flow's final control reply can occupy the only receive slot.
+[The provider](broker.omg) waits for room before publishing the final
+accounting record. Only `WOULD_BLOCK` permits retry. It stops at the
+original deadline or after 64 attempts. The concurrent fixture
+[delays the read](client.omg) to exercise this case on each live pair.
+
+## Two resources on one flow
+
+[The pair provider](pair.omg) accepts one exact path list, supplies both
+HTTP requests and admits two outgoing sockets. [The socket dispatcher](../../../stack/sockets/driver.omg)
+rotates output. The provider alternates reads and checks the slot and
+generation before every submission. A local deadline can cancel the
+first socket separately. [Page tags](resource_page.omg) select a response
+and separate data from close and timeout notifications.
+
+Start [a batch](responses.omg) after resolving. Each call to `next`
+handles at most one page. `More` means a prefix arrived. `Fast` and `Slow`
+report complete HTTP responses after the corresponding socket closed.
+`TimedOut` discards the first response. The last terminal event checks
+aggregate counts and retires the flow. Stop on `Failed`. See [the guest](../../concurrent/)
+for the budgets, host-side loss checks and tested outcomes.
 
 ## One DNS exchange
 
