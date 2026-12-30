@@ -1,0 +1,249 @@
+--- a/source/distribution/lab/network/native/acquire.omg
++++ b/source/distribution/lab/network/native/acquire.omg
+@@ -6,4 +6,5 @@
+ use {wire}/icmp.omg;
+ use {wire}/udp.omg;
++use guest_http.omg;
+ use {nic}/driver.omg;
+ use {omega}/language/core/math/nat.omg;
+@@ -131,5 +132,5 @@
+                 _ -> {
+                     _ = |log|::write_line(g, "VirtIO-net UDP challenge answered\n");
+-                    0
++                    blocks? |guest_http|::exchange(g, h, e, f)
+                 }
+             }
+--- /dev/null
++++ b/source/distribution/lab/network/native/guest_http.omg
+@@ -0,0 +1,231 @@
++// One disposable connection to slirp's loopback alias. This fixture
++// permits only the fixed tuple, request and response below.
++use {runtime}/kernel.omg;
++use {ipc_lab}/common.omg as log;
++use {wire}/ethernet.omg as eth;
++use {wire}/icmp.omg;
++use {wire}/checksum.omg;
++use {nic}/driver.omg;
++use {omega}/language/core/math/nat.omg;
++
++// SYN and FIN consume one sequence number each. The fixture uses
++// one 69-byte request and a 57-byte response header plus 8 bytes.
++const INITIAL_SEQ: u32 = 1234;
++const REQUEST_SEQ: u32 = 1235;
++const FIN_SEQ: u32 = 1304;
++const AFTER_FIN: u32 = 1305;
++const REQUEST_BYTES: u16 = 69;
++const RESPONSE_BYTES: u64 = 65;
++
++machine tcp_sum(
++    f: @|eth|::Frame,
++    end: u64
++) -> u16
++    requires end >= 54 && end <= 1514
++{
++    let seed: u32 = (|checksum|::sum(f, 26, 34, 0) as u32) + 6 + ((end - 34) as u32);
++    |checksum|::sum(f, 34, end, seed)
++}
++
++machine copy(
++    f: @mutable |eth|::Frame,
++    payload: @[u8],
++    i: u64
++)
++    requires payload.length <= 128
++    terminates by (i, 128u64) -> |nat|::Nat::BoundedDistance
++{
++    transition {
++        i >= payload.length -> {},
++        _ -> {
++            f.bytes[54 + i] = payload[i];
++            copy(f, payload, i + 1)
++        }
++    }
++}
++
++machine send(
++    g: @|kernel|::Gate,
++    h: u64,
++    e: |icmp|::Echo,
++    f: @mutable |eth|::Frame,
++    seq: u32,
++    ack: u32,
++    flags: u16,
++    payload: @[u8]
++) -> bool
++    blocks?
++    requires payload.length <= 128
++{
++    |eth|::header(f, e.mac, e.gateway, 0x0800);
++    |eth|::put(f, 14, 0x4500);
++    |eth|::put(f, 16, (40 + payload.length) as u16);
++    |eth|::put(f, 18, 0);
++    |eth|::put(f, 20, 0x4000);
++    |eth|::put(f, 22, 0x4006);
++    |eth|::put(f, 24, 0);
++    |eth|::set_ipv4(f, 26, e.local);
++    |eth|::set_ipv4(f, 30, e.peer);
++    let ip_sum: u16 = |checksum|::sum(f, 14, 34, 0);
++    |eth|::put(f, 24, ip_sum ^ 65535);
++    |eth|::put(f, 34, 41673);
++    |eth|::put(f, 36, 18181);
++    |eth|::set_ipv4(f, 38, seq);
++    |eth|::set_ipv4(f, 42, ack);
++    |eth|::put(f, 46, 0x5000 | flags);
++    |eth|::put(f, 48, 1024);
++    |eth|::put(f, 50, 0);
++    |eth|::put(f, 52, 0);
++    copy(f, payload, 0);
++    let end: u64 = 54 + payload.length;
++    let check: u16 = tcp_sum(f, end);
++    |eth|::put(f, 50, check ^ 65535);
++    f.size = end;
++    (blocks? |driver|::send(g, h, f)) && (blocks? |driver|::drained(g, h, 20000))
++}
++
++machine valid(
++    f: @|eth|::Frame,
++    e: |icmp|::Echo,
++    start: u64,
++    end: u64
++) -> bool {
++    transition {
++        start < 54 || start > end || end > f.size || f.size > 1514 -> false,
++        |eth|::mac(f, 0) != e.mac || |eth|::mac(f, 6) != e.gateway || |eth|::word(f, 12) != 0x0800 -> false,
++        f.bytes[14] != 0x45 || (|eth|::word(f, 20) & 0xbfff) != 0 || f.bytes[22] == 0 || f.bytes[23] != 6 -> false,
++        |eth|::ipv4(f, 26) != e.peer || |eth|::ipv4(f, 30) != e.local || |checksum|::sum(f, 14, 34, 0) != 65535 -> false,
++        |eth|::word(f, 34) != 18181 || |eth|::word(f, 36) != 41673 -> false,
++        _ -> tcp_sum(f, end) == 65535
++    }
++}
++
++machine prefix(
++    f: @|eth|::Frame,
++    start: u64,
++    end: u64,
++    expected: @[u8],
++    used: u64
++) -> bool
++    terminates by (start, 1514u64) -> |nat|::Nat::BoundedDistance
++{
++    transition {
++        start == end -> true,
++        start >= 1514 || used >= expected.length || f.bytes[start] != expected[used] -> false,
++        _ -> prefix(f, start + 1, end, expected, used + 1)
++    }
++}
++
++machine advance(
++    seq: u32,
++    count: u64
++) -> u32
++    requires count <= 1515
++{
++    (((seq as u64) + count) & 0xffffffff) as u32
++}
++
++public machine exchange(
++    g: @|kernel|::Gate,
++    h: u64,
++    e: |icmp|::Echo,
++    f: @mutable |eth|::Frame
++) -> u64
++    blocks?
++{
++    transition {
++        !(blocks? send(g, h, e, f, INITIAL_SEQ, 0, 2, "")) -> 29,
++        _ -> blocks? handshake(g, h, e, f, 20000)
++    }
++}
++
++machine handshake(
++    g: @|kernel|::Gate,
++    h: u64,
++    e: |icmp|::Echo,
++    f: @mutable |eth|::Frame,
++    fuel: u64
++) -> u64
++    blocks?
++    terminates by fuel
++{
++    let received: bool = blocks? |driver|::poll(g, h, f);
++    let end: u64 = 14 + (|eth|::word(f, 16) as u64);
++    let start: u64 = 34 + 4 * ((f.bytes[46] >> 4) as u64);
++    transition {
++        fuel == 0 -> 30,
++        !received || !valid(f, e, start, end) -> blocks? handshake(g, h, e, f, fuel - 1),
++        start != end || f.bytes[47] != 18 || |eth|::ipv4(f, 42) != REQUEST_SEQ || |eth|::word(f, 48) < REQUEST_BYTES -> 31,
++        _ -> {
++            let ack: u32 = advance(|eth|::ipv4(f, 38), 1);
++            transition {
++                !(blocks? send(g, h, e, f, REQUEST_SEQ, ack, 16, "")) -> 32,
++                !(blocks? send(g, h, e, f, REQUEST_SEQ, ack, 24, "GET /guest HTTP/1.1\r\nHost: omega.invalid:18181\r\nConnection: close\r\n\r\n")) -> 33,
++                _ -> {
++                    _ = |log|::write_line(g, "VirtIO-net HTTP GET sent\n");
++                    blocks? response(g, h, e, f, ack, 0, false, false, 500000)
++                }
++            }
++        }
++    }
++}
++
++// Refuse out-of-order data. Omit the first in-order payload and its ACK
++// so that the test can finish only after peer retransmission.
++machine response(
++    g: @|kernel|::Gate,
++    h: u64,
++    e: |icmp|::Echo,
++    f: @mutable |eth|::Frame,
++    next: u32,
++    used: u64,
++    dropped: bool,
++    closing: bool,
++    fuel: u64
++) -> u64
++    blocks?
++    requires used <= RESPONSE_BYTES
++    terminates by fuel
++{
++    let received: bool = blocks? |driver|::poll(g, h, f);
++    let end: u64 = 14 + (|eth|::word(f, 16) as u64);
++    let start: u64 = 34 + 4 * ((f.bytes[46] >> 4) as u64);
++    let flags: u8 = f.bytes[47];
++    let fin: bool = (flags & 1) != 0;
++    transition {
++        fuel == 0 -> 34,
++        !received || !valid(f, e, start, end) || |eth|::ipv4(f, 38) != next -> blocks? response(g, h, e, f, next, used, dropped, closing, fuel - 1),
++        closing -> {
++            transition {
++                flags != 16 || |eth|::ipv4(f, 42) != AFTER_FIN || start != end -> 35,
++                _ -> {
++                    _ = |log|::write_line(g, "VirtIO-net HTTP response matched and TCP closed\n");
++                    0
++                }
++            }
++        },
++        (flags & 0xf6) != 16 || |eth|::ipv4(f, 42) != FIN_SEQ || start > end || end > 1514 -> 36,
++        start < end && !dropped -> {
++            _ = |log|::write_line(g, "VirtIO-net TCP dropped first response segment\n");
++            blocks? response(g, h, e, f, next, used, true, false, fuel - 1)
++        },
++        start == end && !fin -> blocks? response(g, h, e, f, next, used, dropped, false, fuel - 1),
++        end - start > RESPONSE_BYTES - used || !prefix(f, start, end, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nNET-HTTP", used) -> 37,
++        _ -> {
++            let total: u64 = used + (end - start);
++            let ack: u32 = advance(next, end - start);
++            transition {
++                total > RESPONSE_BYTES || (fin && total != RESPONSE_BYTES) -> 38,
++                fin -> {
++                    let final_ack: u32 = advance(ack, 1);
++                    transition {
++                        !(blocks? send(g, h, e, f, FIN_SEQ, final_ack, 17, "")) -> 39,
++                        _ -> blocks? response(g, h, e, f, final_ack, total, dropped, true, fuel - 1)
++                    }
++                },
++                !(blocks? send(g, h, e, f, FIN_SEQ, ack, 16, "")) -> 40,
++                _ -> blocks? response(g, h, e, f, ack, total, dropped, false, fuel - 1)
++            }
++        }
++    }
++}

@@ -29,3 +29,8 @@ excludes two bytes of Ethernet padding on the request. The provider
 decodes both captured directions, emits a byte-identical guest reply
 and refuses a damaged payload. The historical kernel is only needed to
 regenerate that capture.
+
+The [HTTP guest capture](../cathedral_http) extends that exchange with
+a deliberately dropped TCP response segment. `make integration` checks
+that the inspector reports the repeated bytes and emits only one HTTP
+response.
