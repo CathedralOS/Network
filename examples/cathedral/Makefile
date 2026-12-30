@@ -448,8 +448,8 @@ stage:
 	    mkdir "$$guests"
 	    cp "$$NETWORK/examples/streams/guests/"*.omg "$$guests/"
 	    if test "$(DIRECT_HTTP)" = 1; then
-	        sed -i 's/^const HTTP: bool8 = false;$$/const HTTP: bool8 = true;/' "$$guests/provider.omg"
-	        grep -Fxq 'const HTTP: bool8 = true;' "$$guests/provider.omg"
+	        sed -i 's|^use guests/chat.omg as service;$$|use guests/http.omg as service;|' "$$guests/provider.omg"
+	        grep -Fxq 'use guests/http.omg as service;' "$$guests/provider.omg"
 	    fi
 	    build="$$stage/examples/streams/build.omg"
 	    sed -i 's|^use main.omg;$$|use guests/main.omg as main;|; /use {cathedral_fetch}\/tasks.omg;/d; /Build::select_provider::<|tasks|::Applications/d' "$$build"

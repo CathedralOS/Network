@@ -15,9 +15,14 @@ run:
 	parent_namespace=$$(readlink /proc/self/ns/net)
 	test -n "$$parent_namespace"
 	export parent_namespace
-	for profile in allowed refused; do
+	case "$${DIRECT_HTTP:-0}" in
+	    0) application=Chat; profiles=(allowed refused); checks=peer.mk;;
+	    1) application=HTTP; profiles=(allowed); checks=http.mk;;
+	    *) exit 1;;
+	esac
+	for profile in "$${profiles[@]}"; do
 	    work=$$(mktemp -d "$$PWD/$$profile.XXXXXXXX")
-	    echo "Direct Chat $$profile: $$work"
+	    echo "Direct $$application $$profile: $$work"
 	    cp -R esp "$$work/left"
 	    cp -R esp "$$work/right"
 	    PROFILE="$$profile" WORK="$$work" unshare --user --map-root-user --net --pid --fork --kill-child bash <<'PRIVATE'
@@ -72,7 +77,7 @@ run:
 	trap - EXIT
 	isolated
 	PRIVATE
-	    (cd "$$work" && PROFILE="$$profile" $(MAKE) --no-print-directory -f "$$NETWORK/examples/streams/guests/peer.mk" verify)
+	    (cd "$$work" && PROFILE="$$profile" $(MAKE) --no-print-directory -f "$$NETWORK/examples/streams/guests/$$checks" verify)
 	done
 
 # Packet clocks can disagree. Compare the complete set of Ethernet frames
@@ -195,7 +200,7 @@ verify:
 	            grep -aFq 'Direct provider refused unlisted station before granting access' "$$log"
 	            grep -aFq 'Direct supervisor denied launch' "$$log"
 	            grep -aFq 'initial program stopped: Returned(37)' "$$log"
-	            if grep -aEq 'Chat direct worker|Chat opens' "$$log"; then exit 1; fi;;
+	            if grep -aEq 'Chat direct worker|Direct opens' "$$log"; then exit 1; fi;;
 	        *) exit 1;;
 	    esac
 	    timeout 15 tshark -r "$$station.pcap" -o udp.check_checksum:TRUE -Tfields \
@@ -206,6 +211,6 @@ verify:
 	if test "$$profile" = allowed; then
 	    grep -aFq 'Chat Alice sent hello and received ok' alice.log
 	    grep -aFq 'Chat Bob received hello and sent ok' bob.log
-	    grep -aFq 'Chat opens closes written read 1 1 5 2' alice.log
-	    grep -aFq 'Chat opens closes written read 1 1 2 5' bob.log
+	    grep -aFq 'Direct opens closes written read 1 1 5 2' alice.log
+	    grep -aFq 'Direct opens closes written read 1 1 2 5' bob.log
 	fi
