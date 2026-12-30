@@ -231,3 +231,33 @@ a slash. CONNECT and asterisk targets have no path. No query, fragment
 or authority bytes are copied into the path. This extraction does not
 validate or normalize URLs. Host is the trimmed request field, including
 any explicit port.
+
+## HTTP/2 object catalog
+
+Use `h2_objects.index` on two complete, undisputed, closed TCP directions,
+starting at the HTTP/2 client magic and the server SETTINGS frame.
+The result uses the [HTTP object catalog](objects.omg). An HTTP/2 row
+has a nonzero stream ID. Rows follow opening request order. Read results
+only after OK. The index resets its count on any framing failure.
+
+Each direction has its own frame and HPACK decoder. Header blocks are
+decoded in wire order across all streams. CONTINUATION frames must be
+contiguous. Opening client stream IDs must be odd and increasing.
+Requests require one method, scheme, authority and path pseudo-field
+before regular fields. The profile accepts HTTP and HTTPS schemes,
+origin paths and OPTIONS asterisk. Host alongside authority, CONNECT,
+push promises, resets and error GOAWAY are outside the export profile.
+
+The server must provide exactly one final status per request. Up to eight
+informational responses may precede it. Both stream directions require
+END_STREAM. Request and response trailers close their respective sides.
+Content lengths must match DATA totals with bodyless rules for HEAD and
+304. Each response Part points into the server byte stream and excludes
+frame headers and padding. Interleaved streams can occupy the same
+response header-to-end interval, so always use the individual parts.
+
+Limits are 1 MiB and 65536 frames per direction, 64 requests, 64
+nonempty response DATA spans per request and the [HPACK limits](../../protocols/http2/).
+This is a conservative export profile. It does not check flow control,
+apply SETTINGS limits across directions, validate full URI grammar or
+decode content encodings.
