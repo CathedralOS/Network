@@ -14,3 +14,24 @@ does not identify the protocol negotiated by peers.
 
 Complete describes framing only. This library neither authenticates records
 nor inspects encrypted payloads. See [provider decisions](../../docs/encrypted-transports.md).
+
+## Plaintext hello fields
+
+Pass the contiguous Handshake bytes (four-byte handshake header followed
+by the body) to [hello.read](hello.omg). Check status before inspecting
+the result. A complete first message can precede another message in the
+same input. All offsets are relative to the handshake header. For each
+extension the reader returns its type and data range, including unknown
+extensions. The cipher list starts at cipher_offset and contains ciphers
+big-endian 16-bit suite numbers.
+
+The decoder bounds session IDs to 32 bytes and accepts at most 64
+distinct extension types and 64 ALPN identifiers. It recognizes one
+host_name in the server_name list, counts opaque ALPN IDs, identifies
+h2 and http/1.1, reads supported_versions, and distinguishes the fixed
+HelloRetryRequest random. Structural checks do not establish peer
+authentication, enforce all version-specific rules, interpret Encrypted
+ClientHello, or infer selected protocols from legacy fields.
+
+Run `make check-protocols/tls check-analysis/streams` for independent
+length, duplicate extension and split-handshake examples.

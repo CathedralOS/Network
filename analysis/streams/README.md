@@ -28,8 +28,9 @@ need to retire processed bytes.
   at WebSocket frames, the library also accepts `WEBSOCKET` directly.
 - TLS uses the [outer record decoder](../../protocols/tls/) in Unknown
   mode. The legacy version and content type describe the record envelope.
-  No secrets, decryption, authentication or inference of negotiated version
-  are involved.
+  [First-hello evidence](handshake.omg) joins aligned handshake records
+  within the same usable prefix. Only a complete hello exposes its
+  visible fields. No secrets, decryption or authentication are involved.
 
 Each result direction contains up to 32 complete framing units from a
 4096-byte TCP window. Offsets are relative to that direction's sequence

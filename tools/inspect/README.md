@@ -185,7 +185,7 @@ URLs, TLS payloads or WebSocket payloads are exported.
 `--http` assumes A is the HTTP/1.1 client. It pairs complete requests and
 responses and reports recognized WebSocket frames after a candidate 101
 upgrade. This does not verify the handshake. `--tls` reports complete
-outer records only. Neither mode guesses protocol or stream alignment
+outer records and first-hello metadata. Neither mode guesses protocol or stream alignment
 based on a port or content search.
 
 The [synthetic capture](fixtures/application.pcap) has a split GET at packets 4
@@ -426,3 +426,18 @@ values are 2 and 1. Zero indicates no unique match. `ready_packet` can
 be later than `end_packet` when a missing segment arrives out of order.
 Check the separate `application_end` rows for gaps and parser stops.
 For UDP, use `--dns` without `--follow`.
+
+## Visible TLS handshake metadata
+
+Run `build/inspect/inspect tools/inspect/fixtures/hello.pcap --follow 1 --tls`
+for TLS 1.3 or change 1 to 14 for TLS 1.2. The first handshake record in
+each direction can include a hello summary. Check hello for complete,
+incomplete, invalid, limit or other before consuming fields. A hello can
+span several records. hello_end is the exclusive TCP offset and
+hello_end_packet is the final contributing packet.
+
+The TLS 1.3 example carries the legacy version 771 and the supported
+version 772. ALPN flags and offered versions report only the extensions
+visible in the hello. TLS 1.3 carries server ALPN in encrypted extensions,
+so its absence here says nothing about the selected protocol. The inspector
+reports SNI length without printing the host, session ID or random bytes.
