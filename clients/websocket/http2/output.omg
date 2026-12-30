@@ -73,10 +73,14 @@ public machine data_frame(
         false -> 0
     };
     let valid: bool8 = size != 0 && output.length >= 9 && size <= output.length - 9 && |messages|::receive(@mutable validator, @output[9..9 + size], true).status == |ws|::OK;
-    let allowed: bool8 = valid && |settings|::spend(limits, stream / 2, size) && header(output, |frame|::DATA, flags, stream, size);
+    let slot: u64 = stream / 2;
+    let busy: bool8 = (stream != 1 && stream != 3) || slot >= 2 || limits.pending[slot].length != 0 || !|settings|::fits_budget(limits, size);
+    let waiting: bool8 = valid && !busy && limits.renewable && |settings|::credit(limits, slot) < size;
+    let allowed: bool8 = valid && !busy && !waiting && |settings|::spend(limits, slot, size) && header(output, |frame|::DATA, flags, stream, size);
     transition {
         size == 0 -> |events|::Event { kind: |events|::Kind::Limit, .. },
         !valid -> |events|::Event { kind: |events|::Kind::Invalid, .. },
+        waiting -> defer_frame(limits, output, stream, size, finish),
         !allowed -> |events|::Event { kind: |events|::Kind::Limit, .. },
         _ -> |events|::Event {
                 kind: |events|::Kind::Progress,
@@ -84,5 +88,151 @@ public machine data_frame(
                 write: 9 +| size,
                 ..
             }
+    }
+}
+
+// Retain the encoded bytes once, including their original mask. A
+// peer window may split even the first octets of the WebSocket header.
+machine defer_frame(
+    limits: @mutable |settings|::Limits,
+    output: @mutable [u8],
+    stream: u64,
+    size: u64,
+    finish: bool8
+) -> |events|::Event {
+    let slot: u64 = stream / 2;
+    let queued: bool8 = slot < 2 && size <= 4104 && |slice|::copy_bytes_range(output, @mutable limits.pending[slot].bytes[..], 9, 0, size);
+    match queued && slot < 2 {
+        true -> {
+            limits.pending[slot].offset = 0;
+            limits.pending[slot].length = size;
+            limits.pending[slot].finish = finish;
+        },
+        false -> {}
+    };
+    mutable result: |events|::Event = match queued {
+        true -> resume(limits, output, slot),
+        false -> |events|::Event { kind: |events|::Kind::Limit, .. }
+    };
+    result.masked = result.kind == |events|::Kind::Progress;
+    result
+}
+
+public machine ready(
+    limits: @|settings|::Limits,
+    slot: u64
+) -> bool8 {
+    slot < 2 && limits.pending[slot].length > 0 && |settings|::credit(limits, slot) > 0
+}
+
+public machine resume(
+    limits: @mutable |settings|::Limits,
+    output: @mutable [u8],
+    slot: u64
+) -> |events|::Event {
+    let available: u64 = |settings|::credit(limits, slot);
+    let result: |events|::Event = match {
+        slot >= 2 || !limits.renewable -> |events|::Event { kind: |events|::Kind::Invalid, .. },
+        available == 0 -> |events|::Event { kind: |events|::Kind::Progress, .. },
+        _ -> {
+            let offset: u64 = limits.pending[slot].offset;
+            let length: u64 = limits.pending[slot].length;
+            let remaining: u64 = length -| offset;
+            let total: u64 = match available < remaining {
+                true -> available,
+                false -> remaining
+            };
+            let flags: u8 = match total == remaining && limits.pending[slot].finish {
+                true -> 1,
+                false -> 0
+            };
+            let stream: u64 = slot * 2 + 1;
+            let copied: bool8 = total > 0 && length <= 4104 && header(output, |frame|::DATA, flags, stream, total) && |slice|::copy_bytes_range(
+                @limits.pending[slot].bytes[..],
+                output,
+                offset,
+                9,
+                total
+            );
+            match copied && |settings|::spend(limits, slot, total) {
+                true -> {
+                    limits.pending[slot].offset = offset +| total;
+                    match total == remaining {
+                        true -> {
+                            limits.pending[slot].length = 0;
+                        },
+                        false -> {}
+                    };
+                    |events|::Event {
+                        kind: |events|::Kind::Progress,
+                        stream: stream,
+                        write: 9 +| total,
+                        ..
+                    }
+                },
+                false -> |events|::Event { kind: |events|::Kind::Limit, .. }
+            }
+        }
+    };
+    result
+}
+
+machine window(
+    output: @mutable [u8],
+    stream: u64,
+    amount: u64
+) -> bool8 {
+    let ok: bool8 = output.length >= 13 && amount > 0 && amount <= 65535 && header(output, |frame|::WINDOW_UPDATE, 0, stream, 4);
+    match ok && output.length >= 13 {
+        true -> {
+            output[9] = 0;
+            output[10] = 0;
+            output[11] = (amount >> 8) as u8;
+            output[12] = (amount & 255) as u8;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Advertise only bytes the application has finished consuming. Return
+// connection credit even for a stream which just closed.
+public machine replenish(
+    limits: @mutable |settings|::Limits,
+    output: @mutable [u8],
+    slot: u64,
+    ending: bool8
+) -> |events|::Event {
+    let stream: u64 = match slot < 2 && !ending && limits.renewable && limits.stream_debt[slot] >= 32768 {
+        true -> limits.stream_debt[slot],
+        false -> 0
+    };
+    let remaining: u64 = |settings|::DATA_LIMIT -| limits.received;
+    let allowance: u64 = remaining -| (|settings|::WINDOW -| limits.unreturned);
+    let shared: u64 = match {
+        !limits.renewable || limits.unreturned < 32768 -> 0,
+        allowance < limits.unreturned -> allowance,
+        _ -> limits.unreturned
+    };
+    let offset: u64 = match shared > 0 {
+        true -> 13,
+        false -> 0
+    };
+    let sent: bool8 = slot < 2 && (shared == 0 || window(output, 0, shared)) && (stream == 0 || (offset <= output.length && window(
+        @mutable output[offset..],
+        slot * 2 + 1,
+        stream
+    )));
+    match sent && slot < 2 {
+        true -> {
+            limits.unreturned = limits.unreturned -| shared;
+            limits.stream_debt[slot] = limits.stream_debt[slot] -| stream;
+        },
+        false -> {}
+    };
+    transition {
+        !sent -> |events|::Event { kind: |events|::Kind::Limit, .. },
+        stream > 0 -> |events|::Event { kind: |events|::Kind::Progress, write: offset +| 13, .. },
+        _ -> |events|::Event { kind: |events|::Kind::Progress, write: offset, .. }
     }
 }

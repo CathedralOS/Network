@@ -152,6 +152,48 @@ input and up to 32 distinct interfaces in total. It scans only the current
 heads. A late error can leave a valid prefix, including already emitted
 packets when a later timestamp decreases. Always check the exit code.
 
+## Merge recordings from different clocks
+
+When you have two independent synchronization events, use
+`segments merge --calibrate LEFT1 RIGHT1 LEFT2 RIGHT2 LEFT RIGHT`.
+The first file uses the reference clock. The second uses the measured
+clock. Each pair records one instant in signed Unix seconds on those
+clocks. All interfaces in the second file must share that time base
+after their individual signed offsets. This command takes exactly two
+files. For example, create a delayed copy to verify the procedure.
+
+```sh
+editcap -F nsecpcap -t 2.300001111 tests/differential/joins.pcap build/shifted.pcap
+build/segments/segments merge --calibrate 1 3.300001111 4 6.300001111 \
+  tests/differential/joins.pcap build/shifted.pcap \
+  >build/synchronized.pcapng 2>build/synchronized.jsonl
+```
+
+Check the exit status before opening the result. Both captures contain
+19 packets. The new capture contains all 38, including duplicate bytes.
+On equal output timestamps, the right input wins as in ordinary merge.
+The stderr calibration row records the anchors separately from the
+interface mappings. Retain the originals and that log together.
+
+The [clock comparison](../inspect/guides/captures.md#correct-the-second-clock)
+and merge share [linear interpolation](../../analysis/capture/pcapng/calibration.omg).
+It checks the original input order before rounding. The left timestamps
+stay unchanged. The right timestamps round once to the nearest nanosecond
+with exact halves going to the later tick. No packet is extrapolated.
+Use whole-nanosecond anchors with strictly increasing intervals. A
+decreasing input, even by less than one output tick, stops the merge.
+The entire reference interval must fit one unsigned 64-bit nanosecond
+clock with a signed whole-second interface offset. Invalid arguments
+fail before opening either file.
+
+The [independent checks](calibration.mk) compare the shifted example
+with mergecap, editcap and TShark. A second fixture applies a 100 ppm
+correction across mixed byte orders and binary and decimal interfaces.
+For negative instants inspect the actual ticks and signed offset. TShark
+4.4.19 printed `-3.000000001` as the epoch for one nanosecond after
+−3 seconds. Its UTC calendar view correctly gave 23:59:57.000000001 on
+31 December 1969. The corresponding decimal epoch is `-2.999999999`.
+
 ## Outcomes and checks
 
 Stderr ends with counts for completed inputs, published files, forwarded
@@ -170,6 +212,7 @@ terminate the process before reporting. Check all pipeline statuses.
 | 7 | Output creation, write, close or publication failed |
 | 8 | Untimed packet in timestamp merge |
 | 9 | Decreasing input times in timestamp merge |
+| 10 | Measured packet outside the calibration interval |
 
 [main.omg](main.omg) owns arguments and process status. [stream.omg](stream.omg)
 keeps the bounded read window, batches and segment lifecycle.

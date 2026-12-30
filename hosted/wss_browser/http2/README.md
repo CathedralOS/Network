@@ -52,8 +52,9 @@ StandardInput, StandardOutput and ForeignCodeExecution only for this
 trusted code. Ordinary handlers have no service authority. Both modes
 use OS random for masking, exact ALPN `h2` and TLS 1.3 on a fresh
 connection. [Host limits](../../wss2/) include 4096-byte messages and
-65,535 DATA bytes per direction. Reject oversized local requests before
-forwarding their bytes.
+65,535 DATA bytes per direction for `run_to`. Both interactive entries
+allow 16 MiB of DATA per direction and 32 MiB of TLS traffic per
+direction. Reject oversized local requests before forwarding their bytes.
 
 The first callback is `Opened`. An interactive handler can return
 `Wait`, then supply commands on `Poll` while the tunnel is open.
@@ -61,7 +62,9 @@ Poll occurs when the decoder needs network input, including after a
 flush and at roughly 20 ms intervals during idle reads. There is no
 fixed cadence under load. After returning Text or Binary, the next
 callback confirms local TLS write completion. It does not confirm
-delivery to the peer. A short local write or broken channel should
+delivery to the peer. While waiting for HTTP/2 credit the host defers
+Poll and one crossed message. An additional message or required
+control reply exceeds the queue and ends the exchange. A short local write or broken channel should
 return `Cancel`.
 
 On `Closed` inspect the code and return `Wait` for the closing reply.

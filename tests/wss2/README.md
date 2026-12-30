@@ -18,6 +18,13 @@ a disposable CA and server certificate, then removes keys and trust
 material. Logs under `build/wss2/isolated.*` contain fixture events
 and client socket operations.
 
+In a container already isolated with `--network none`, run
+`make -f tests/wss2/Makefile check browser ISOLATED=1`. This mode
+refuses any interface list except the single loopback interface.
+It keeps the same socket trace and close accounting. CI uses Node
+24 with Debian 13's `node-ws` and strace as an unprivileged user.
+The local isolated replay also passed with Node 24.22.3 and ws 8.18.1.
+
 [Node and nghttp2](peer.cjs) validate the CONNECT fields, SNI, ALPN
 and TLS 1.3. A `ws` receiver enforces client masking. The peer waits
 for text and binary messages on streams 1 and 3 on **the same session**,

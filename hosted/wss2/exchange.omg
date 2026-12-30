@@ -9,7 +9,9 @@ public data Connection {
     session: |session|::Session;
     interactive: bool8;
     result: |app|::Result;
-    random: [u8; 1024];
+    random: [u8; 16384];
+    deferred: |events|::Event;
+    inbox: [u8; 4096];
     used: u64;
     input: [u8; 16384];
     start: u64;
@@ -70,7 +72,7 @@ machine act(
                 true -> |session|::send(@mutable connection.session, event.stream, opcode, @closing[..], key, output),
                 false -> |session|::send(@mutable connection.session, event.stream, opcode, @connection.payload[..size], key, output)
             };
-            match sent.write != 0 && opcode != |ws|::CLOSE {
+            match sent.masked && opcode != |ws|::CLOSE {
                 true -> {
                     connection.result.sent = connection.result.sent +| 1;
                 },
@@ -82,10 +84,38 @@ machine act(
     result
 }
 
+// The next application callback acknowledges the previous local send.
+// Hold one crossed message until the entire masked suffix has flushed.
+machine defer_message(
+    connection: @mutable Connection,
+    event: |events|::Event,
+    occupied: bool8
+) -> |channel|::Step {
+    let stored: bool8 = !occupied && event.stream == 1 && |slice|::copy_bytes_range(
+        @connection.session.tunnels[0].message[..],
+        @mutable connection.inbox[..],
+        0,
+        0,
+        event.length
+    );
+    match stored {
+        true -> {
+            connection.deferred = event;
+            connection.deferred.consumed = 0;
+        },
+        false -> {}
+    };
+    transition stored {
+        true -> stop(|channel|::MORE),
+        false -> stop(|channel|::LIMIT)
+    }
+}
+
 machine notify<State, const React: |app|::Delivery<State>>(
     connection: @mutable Connection,
     state: @mutable State,
     event: |events|::Event,
+    from_inbox: bool8,
     key: u32,
     output: @mutable [u8]
 ) -> |channel|::Step {
@@ -110,7 +140,10 @@ machine notify<State, const React: |app|::Delivery<State>>(
     let size: u64 = event.length;
     let result: |channel|::Step = match slot < 2 && size <= 4096 {
         true -> {
-            let command: |app|::Command = React(state, event.stream, notice, @connection.session.tunnels[slot].message[..size], @mutable connection.payload[..]);
+            let command: |app|::Command = match from_inbox {
+                true -> React(state, event.stream, notice, @connection.inbox[..size], @mutable connection.payload[..]),
+                false -> React(state, event.stream, notice, @connection.session.tunnels[slot].message[..size], @mutable connection.payload[..])
+            };
             act(connection, command, event, key, output)
         },
         false -> stop(|channel|::INVALID)
@@ -124,7 +157,7 @@ machine poll<State, const React: |app|::Delivery<State>>(
     key: u32,
     output: @mutable [u8]
 ) -> |channel|::Step {
-    let ready: bool8 = connection.interactive && connection.session.tunnels[0].opened && !connection.session.tunnels[0].closing;
+    let ready: bool8 = connection.interactive && connection.session.limits.pending[0].length == 0 && connection.session.tunnels[0].opened && !connection.session.tunnels[0].closing;
     let result: |channel|::Step = match ready {
         false -> stop(|channel|::MORE),
         true -> {
@@ -157,17 +190,27 @@ machine drain<State, Profile, Ticket, const React: |app|::Delivery<State>, const
     mutable again: bool8;
     let result: |channel|::Step = match {
         |channel|::now() >= deadline -> stop(|channel|::TIMEOUT),
-        start > end || end > 16384 || used > 1020 -> stop(|channel|::LIMIT),
+        start > end || end > 16384 || used > 16380 || (!connection.interactive && used > 1020) -> stop(|channel|::LIMIT),
         _ -> {
             let key: u32 = ((connection.random[used] as u32) << 24) | ((connection.random[used + 1] as u32) << 16) | ((connection.random[used + 2] as u32) << 8) | (connection.random[used + 3] as u32);
-            let event: |events|::Event = |session|::next(@mutable connection.session, @connection.input[start..end], key, output);
+            let deferred: bool8 = connection.deferred.kind == |events|::Kind::Text || connection.deferred.kind == |events|::Kind::Binary;
+            let blocked: bool8 = connection.session.limits.pending[0].length > 0;
+            let event: |events|::Event = match deferred && !blocked {
+                true -> {
+                    let ready: |events|::Event = connection.deferred;
+                    connection.deferred.kind = |events|::Kind::Read;
+                    ready
+                },
+                false -> |session|::next(@mutable connection.session, @connection.input[start..end], key, output)
+            };
             connection.start = start +| event.consumed;
             again = event.kind != |events|::Kind::Read;
             match {
+                blocked && (event.kind == |events|::Kind::Text || event.kind == |events|::Kind::Binary) -> defer_message(connection, event, deferred),
                 event.kind == |events|::Kind::Opened && !Accept(profile, ticket, @connection.session.decoder.opening) -> stop(|channel|::REFUSED),
                 event.kind == |events|::Kind::Opened || event.kind == |events|::Kind::Text || event.kind == |events|::Kind::Binary || event.kind == |events|::Kind::Closed ->
                     notify::<State,
-                React>(connection, state, event, key, output), event.kind == |events|::Kind::Read -> poll::<State,
+                React>(connection, state, event, deferred && !blocked, key, output), event.kind == |events|::Kind::Read -> poll::<State,
                 React>(connection, state, key, output), _ -> write(connection, event)
             }
         }

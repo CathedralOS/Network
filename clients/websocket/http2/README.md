@@ -67,17 +67,45 @@ Rebuild consumers for the added Decoder fields.
   `Refused`, `Invalid` and `Limit` stop the entire connection. Discard
   state and any unsent output on error. Do not retry automatically.
 
+## Renew flow control
+
+Call `renewable` once before `begin` for extended exchanges. Keep the
+same 5129-byte output buffer available on every turn. HTTP/2 starts
+with 65,535 bytes of connection credit. A peer can grant less on a
+stream, even reducing its remaining credit below zero. In this mode
+the client keeps one encoded frame per stream until enough credit
+arrives. An accepted send consumes its mask even when `write` is zero.
+Do not resubmit the payload. Drive `next` to send any remaining bytes
+under their original mask and flush each output before continuing.
+A sibling stream with credit can proceed independently.
+
+Check `session.limits.pending[stream / 2].length` for a nonzero pending
+write before submitting another on that stream. A concurrent second
+send or a required Pong or Close while that slot is occupied ends the
+connection with Limit. A pending Close reply can finish after remote
+END_STREAM. Complete requires both directions to finish.
+
+The client returns consumed credit at 32,768 bytes per connection
+and per active stream. It counts padding and waits until the caller
+drains the entire DATA frame. Connection grants stop at 16 MiB total.
+Enforce your own transport deadline even at zero credit. Rebuild
+consumers for the new `Limits` fields and two 4104-byte buffers.
+
 ## Bounds
 
 - A shared HPACK decoder handles interim responses, CONTINUATION and
   dynamic references. Compressed and decoded sections each fit in
   16 KiB and the decoder accepts up to 128 fields. No extensions,
-  selected subprotocols, redirects, credentials, cookies or trailers.
-- At most 1024 peer HTTP/2 frames of at most 16 KiB each. The connection
+  selected subprotocols, redirects or trailers. Cookies are restricted
+  to the explicitly credentialed entry.
+- By default, at most 1024 peer HTTP/2 frames of at most 16 KiB each. The connection
   allows 65,535 DATA bytes in each direction across the two streams,
   including WebSocket framing and padding. No receive credit is
   replenished. An attempted write beyond the available flow-control
   window stops with `Limit`, even if an update might arrive later.
+- Extended sessions accept at most 65,536 peer HTTP/2 frames and
+  16 MiB of DATA in each direction across both streams. Frame and
+  message size bounds stay the same.
 - Each stream has a 4096-byte message limit and independent continuation,
   UTF-8 and Close validation. Incoming Ping and Pong can interleave with
   fragments. Outbound messages use one masked frame. Use a fresh session

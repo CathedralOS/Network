@@ -3,6 +3,14 @@ SHELL := /bin/bash
 .ONESHELL:
 OMEGA ?= omega
 NODE ?= node
+ISOLATED ?= 0
+ifeq ($(ISOLATED),1)
+ENTER :=
+LOOPBACK := test "$$(awk -F: 'NR>2{gsub(/ /,"",$$1); print $$1}' /proc/net/dev)" = lo
+else
+ENTER := unshare --user --map-root-user --net
+LOOPBACK := ip link set lo up
+endif
 .DEFAULT_GOAL := check
 CASE ?= wss2
 .PHONY: check run browser
@@ -15,8 +23,8 @@ check:
 
 run:
 	@export NODE="$(NODE)"
-	timeout 20 unshare --user --map-root-user --net bash -eu -o pipefail <<'LAB'
-	ip link set lo up
+	timeout 35 $(ENTER) bash -eu -o pipefail <<'LAB'
+	$(LOOPBACK)
 	umask 077
 	directory=$$(mktemp -d "$$PWD/build/$(CASE)/isolated.XXXXXXXX")
 	root=$$PWD
@@ -38,7 +46,7 @@ run:
 	grep -qx ready observed
 	if test '$(CASE)' = wss2; then ulimit -s 4096; else ulimit -s 8192; fi
 	status=0
-	timeout 10 strace -f -qq -e trace=socket,connect,close -o sockets ../$(CASE) "$$PWD/ca.pem" >client.out </dev/null || status=$$?
+	timeout 25 strace -f -qq -e trace=socket,connect,close -o sockets ../$(CASE) "$$PWD/ca.pem" >client.out </dev/null || status=$$?
 	sleep .2
 	cat observed
 	echo "client status $$status, evidence $$directory"
@@ -46,10 +54,10 @@ run:
 	kill -0 "$$peer"
 	if test '$(CASE)' = wss2_browser; then
 		printf echoecho | cmp - client.out
-		printf 'ready\npage /visit\nanonymous\necho\nclosed\nanonymous\necho\nclosed\npage /check\nredirect\noversized\nprivate\necho\nclosed\npage /final\n' | diff -u - observed
-		test "$$(grep -c 'connect(' sockets)" = 8
-		test "$$(grep -c 'sin_port=htons(38091).*inet_addr("127.0.0.1")' sockets)" = 8
-		awk -F '[(),]' '/connect\(.*AF_INET/ { live[$$2]=1 } /close\(.*= 0$$/ && live[$$2] { delete live[$$2]; closed++ } END { exit (closed != 8) }' sockets
+		printf 'ready\npage /visit\nanonymous\necho\nclosed\nanonymous\necho\nclosed\npage /check\nredirect\noversized\nprivate\necho\nverified 2097152\nclosed\npage /final\nstalled /blocked\nstalled /flood\n' | diff -u - observed
+		test "$$(grep -c 'connect(' sockets)" = 10
+		test "$$(grep -c 'sin_port=htons(38091).*inet_addr("127.0.0.1")' sockets)" = 10
+		awk -F '[(),]' '/connect\(.*AF_INET/ { live[$$2]=1 } /close\(.*= 0$$/ && live[$$2] { delete live[$$2]; closed++ } END { exit (closed != 10) }' sockets
 		exit 0
 	fi
 	grep -qx multiplexed observed

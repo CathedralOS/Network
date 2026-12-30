@@ -12,7 +12,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--compare OTHER --align --clocks` | Preserve both original clock records | [Emit exact-pair time differences](comparison/clocks.omg) using [signed epoch arithmetic](../../../analysis/capture/pcapng/epoch.omg) |
 | `--compare OTHER --align` | [Retain lookahead through refills](comparison/window.omg) | [Find exact matches](../../../analysis/packet/alignment.omg) and [emit differences](comparison.omg) |
 | `--compare` | `compare` checks the second path | [Paired reads and differences](comparison.omg) |
-| `--timeline` | [Bind services to ports](../command/services.omg) | [Event dispatch](timeline/dispatch.omg), [controls and datagrams](timeline/transport.omg), [capture clocks](timeline/clock.omg) and [service totals](timeline/statistics.omg) |
+| `--timeline` | [Bind services to ports](../command/services.omg) | [Event dispatch](timeline/dispatch.omg), [controls and datagrams](timeline/transport.omg), [capture clocks](timeline/clock.omg), [service totals](timeline/statistics.omg) and [shared intervals](timeline/intervals.omg) |
 | `--decode` | `decode` checks the protocol and port | [Stream dispatch](events.omg) and [event adapters](events/README.md) |
 | `--tcp` or `--decode tcp PORT` | [Allocate per-conversation histories](events.omg) | [Segment fields](events/tcp.omg) from [sequence and window evidence](../../../analysis/tcp/sequence.omg) |
 | `--interval SECONDS --sum FIELD,...` | [Read numeric occurrences](../../../analysis/query/numbers.omg) | [Render shared measures](measures.omg) on [each clock](../../../analysis/statistics/measures.omg) |

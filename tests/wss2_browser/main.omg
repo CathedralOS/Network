@@ -16,6 +16,10 @@ data Journal {
     opened: bool8;
     polls: u64;
     echoed: bool8;
+    sustained: bool8;
+    crossed: bool8;
+    rounds: u64;
+    expected: [u8; 4096];
     closed: bool8;
 }
 
@@ -39,6 +43,20 @@ Echo satisfies |app|::Application<Journal> {
             _ -> |app|::Command::Cancel
         };
         answer
+    }
+}
+
+machine binary(
+    state: @mutable Journal,
+    reply: @mutable [u8]
+) -> |app|::Command {
+    state.expected[0] = ((state.rounds >> 8) & 255) as u8;
+    state.expected[1] = (state.rounds & 255) as u8;
+    state.expected[4095] = 173;
+    let copied: bool8 = |slice|::copy_bytes_range(@state.expected[..], reply, 0, 0, 4096);
+    transition copied {
+        true -> |app|::Command::Binary { length: 4096 },
+        false -> |app|::Command::Cancel
     }
 }
 
@@ -71,9 +89,21 @@ Bridge satisfies |app|::Interactive<Journal> {
                     _ -> false
                 };
                 state.echoed = written;
-                match written {
+                match {
+                    !written -> |app|::Command::Cancel,
+                    state.sustained -> binary(state, reply),
+                    _ -> |app|::Command::Close
+                }
+            },
+            notice in |app|::Notice::Text && state.sustained && !state.crossed && state.rounds == 0 && |slice|::bytes_equal(message, "early") -> {
+                state.crossed = true;
+                |app|::Command::Wait
+            },
+            notice in |app|::Notice::Binary && state.sustained && state.crossed && |slice|::bytes_equal(message, @state.expected[..]) -> {
+                state.rounds = state.rounds +| 1;
+                match state.rounds == 512 {
                     true -> |app|::Command::Close,
-                    false -> |app|::Command::Cancel
+                    false -> binary(state, reply)
                 }
             },
             _ ->
@@ -140,16 +170,62 @@ machine socket(
     terminates?
 {
     mutable journal: Journal;
+    journal.sustained = credentials == |browser|::SAME_ORIGIN;
+    let expected: u64 = match journal.sustained {
+        true -> 514,
+        false -> 1
+    };
     let grant: @[u8] = "wss://echo.fixture.test:38091/socket?data=a";
     let result: |app|::Result = match credentials == |browser|::SAME_ORIGIN {
         true -> blocks? |secure|::credentialed_to::<Journal,
-        Bridge::react>(browser, partition, endpoint, grant, address, ca, 3000, @mutable journal), false -> blocks? |secure|::interactive_to::<Journal,
+        Bridge::react>(browser, partition, endpoint, grant, address, ca, 15000, @mutable journal), false -> blocks? |secure|::interactive_to::<Journal,
         Bridge::react>(browser, partition, endpoint, grant, address, ca, 3000, @mutable journal)
     };
     transition permitted {
-        true -> result.outcome == |app|::Outcome::Completed && journal.closed && result.sent == 1 && result.received == 1,
+        true ->
+            result.outcome == |app|::Outcome::Completed && journal.closed && result.sent == 1 +| journal.rounds && result.received == expected
+                && (!journal.sustained || (journal.crossed && journal.rounds == 512)),
         false -> result.outcome == |app|::Outcome::Refused && result.opened == 0 && !journal.opened
     }
+}
+
+Stalled satisfies |app|::Interactive<Journal> {
+    machine react(
+        state: @mutable Journal,
+        stream: u64,
+        notice: |app|::Notice,
+        _message: @[u8],
+        reply: @mutable [u8]
+    ) -> |app|::Command
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput + |io|::StandardOutput
+    {
+        let command: |app|::Command = match stream == 1 && (notice in |app|::Notice::Opened) && !state.opened {
+            true -> {
+                state.opened = true;
+                binary(state, reply)
+            },
+            false -> {
+                state.polls = state.polls +| 1;
+                |app|::Command::Cancel
+            }
+        };
+        command
+    }
+}
+
+machine stalled(
+    browser: @mutable |browser|::Browser,
+    peer: |race|::Candidate,
+    ca: @[u8],
+    grant: @[u8],
+    expected: |app|::Outcome
+) -> bool8
+    blocks?
+    terminates?
+{
+    mutable journal: Journal;
+    let result: |app|::Result = blocks? |secure|::interactive_to::<Journal, Stalled::react>(browser, 17, peer, grant, grant, ca, 1000, @mutable journal);
+    result.outcome == expected && journal.opened && journal.polls == 0 && result.received == 0
 }
 
 machine test(
@@ -190,6 +266,8 @@ machine test(
     let invalid: bool8 = blocks? socket(|browser|::SAME_ORIGIN, @mutable browser, 17, peer, ca, exact, false);
     let accepted: bool8 = blocks? socket(|browser|::SAME_ORIGIN, @mutable browser, 17, peer, ca, "ws://ECHO.fixture.test:38091/socket?data=a", true);
     let final: bool8 = blocks? page(@mutable browser, peer, "http://echo.fixture.test:38091/final", ca, 0, 1);
+    let blocked: bool8 = blocks? stalled(@mutable browser, peer, ca, "wss://echo.fixture.test:38091/blocked", |app|::Outcome::TimedOut);
+    let excess: bool8 = blocks? stalled(@mutable browser, peer, ca, "wss://echo.fixture.test:38091/flood", |app|::Outcome::Limit);
     |browser|::revoke(@mutable browser);
     let revoked: bool8 = blocks? socket(|browser|::SAME_ORIGIN, @mutable browser, 17, peer, ca, exact, false) && blocks? socket(
         |browser|::OMIT,
@@ -211,6 +289,8 @@ machine test(
         !invalid -> 18,
         !accepted -> 19,
         !final -> 20,
+        !blocked -> 21,
+        !excess -> 22,
         _ -> 0
     }
 }

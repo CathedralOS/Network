@@ -24,6 +24,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | I want to… | Start with | Guide |
 | --- | --- | --- |
 | Follow an IP datagram across a router | `--compare OTHER --routed [--clocks]` | [Routed links](guides/captures.md#compare-across-a-router) |
+| Merge recordings using two clock readings | `segments merge --calibrate` | [Clock correction](../segments/#merge-recordings-from-different-clocks) |
 | Compare captures after insertions or packet loss | `--compare OTHER --align` | [Alignment](guides/captures.md#compare-across-missing-packets) |
 | Read annotations or drop counts, compare files, or write a subset | `--metadata`, `--names`, `--compare`, `--capture`, `--capture-names` | [Capture files](guides/captures.md) |
 | Remove application data and annotations while retaining identifying headers | `--capture-headers` | [Keep fixed headers](guides/captures.md#keep-fixed-headers) |
@@ -36,6 +37,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Save DNS questions and replies across split TCP segments | `--decode dns PORT --capture-exchanges` | [Matched DNS messages](guides/dns.md) |
 | Save MQTT request and reply packets including QoS 2 stages | `--decode mqtt PORT --capture-exchanges` or `--decode mqtt5 PORT --capture-exchanges` | [MQTT exchanges](guides/captures.md#save-an-mqtt-exchange) |
 | Query or save HTTP/1.1 and HTTP/2 messages together | `--decode web PORT[,PORT] [--capture-exchanges]` | [Mixed HTTP](guides/web.md) |
+| Wait for missing TCP bytes in an application scan | `--decode http PORT --reorder` | [Out-of-order TCP delivery](guides/reordering.md) |
 | Trace several services in capture order | `--timeline dns:53,web:80,tls:443,quic:443` | [Service timeline](guides/timeline.md) |
 | Find TLS alerts and ambiguous DNS replies | `--decode NAME PORT --expert` | [Application diagnostics](guides/diagnostics.md) |
 | Locate failed HTTP decoding or a cancelled exchange | `--decode web PORT[,PORT] --expert` | [Stream diagnostics](guides/web.md#locate-failed-messages) |

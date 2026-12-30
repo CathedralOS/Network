@@ -48,6 +48,9 @@ clock or address alone cannot link independent connections. Use the
 | `quic` | UDP | [Long headers](quic.md), including coalesced headers |
 | `mqtt` | TCP | [MQTT 3.1.1](events.md#query-mqtt-311-across-conversations) controls and reply links |
 | `mqtt5` | TCP | [MQTT 5](events.md#query-mqtt-5) controls, property metadata and reply links |
+| `proxy` | TCP | [CONNECT responses and cleartext TLS metadata](events.md#query-connect-and-tls) |
+| `websocket` | TCP | [Frames after a successful HTTP/1.1 Upgrade](events.md#query-websocket-frames-across-conversations) |
+| `websocket2` | TCP | [Extended CONNECT lifecycle and frames by HTTP/2 stream](websocket2.md) |
 | `resp` | TCP | [RESP2](resp.md) command and reply structure |
 | `git` | TCP | [Git v2](git.md) packet lines |
 
@@ -80,6 +83,37 @@ text predicates, projections and protocol diagnostics. The timeline
 does not export payloads or application strings. Timing and message
 sizes can still reveal activity.
 
+## Distinguish tunnels and messages
+
+Use `proxy` on a plaintext proxy connection. Each `proxy_response`
+carries the request packet, reply packet, destination port and status
+code. TLS records inside accepted tunnels carry the same references.
+The profile does not decrypt the tunnel.
+
+For WebSockets choose the HTTP version on that port. In HTTP/1.1,
+`websocket_frame` rows point to the paired Upgrade packets. In HTTP/2,
+the pair of `tcp.stream` and `http2.streamid` identifies a tunnel.
+A single connection can carry several overlapping tunnels and refusals.
+
+```sh
+gzip -dc tests/differential/websocket2/peer.pcap.gz |
+  build/inspect/inspect /dev/stdin --timeline websocket2:38086
+```
+
+The [Node peer](../../../tests/differential/websocket2/) opens streams 1
+and 3 and refuses stream 7. Its 11 WebSocket frames include six controls
+and four complete messages. The summary distinguishes TCP `controls`
+from `websocket_controls` and `websocket2_controls`. The application
+totals count events before filtering. A WebSocket message spanning
+frames contributes one completed message. Tunnel offers, outcomes and
+frame rows each count as one event.
+
+`websocket2_resets`, `websocket2_invalid` and `websocket2_limits` track
+HTTP/2 tunnel outcomes separately from TCP sender outcomes. The shared
+pool holds 128 active HTTP/2 tunnels. Exhaustion sets `exhausted=1`
+and returns exit 4. For a single service use `--decode websocket2 PORT`
+to see the full breakdown by outcome.
+
 ## Count packets and events by service
 
 Add `--stats` after the bindings. The result has one `service_statistics`
@@ -110,6 +144,52 @@ a reply and FIN can yield two events. The sum of the service event
 counts matches `selected` in the final summary. Port ambiguity and
 untracked packets appear in that summary only.
 
+## Count services on a shared clock
+
+Use `--interval SECONDS` after the bindings to emit one
+`service_interval` row per nonempty service and interval. A frame
+can contribute bytes without completing an event.
+
+```sh
+gzip -dc examples/resources/dns/resources-4.pcap.gz |
+  build/inspect/inspect /dev/stdin --timeline dns:53,web:18184 --interval 0.125
+```
+
+All bindings share the clock anchored at the first timed capture packet
+on each interface and device, even before a service appears. The first
+DNS frame in this example falls in interval 43.
+
+| Index | Service | Frames | Frames with events | TCP controls | Application events |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 43 | DNS | 2 | 2 | 0 | 2 |
+| 44 | DNS | 6 | 4 | 2 | 2 |
+| 45 | DNS | 4 | 2 | 2 | 0 |
+| 46 | Web | 4 | 2 | 2 | 0 |
+| 47 | Web | 6 | 1 | 0 | 1 |
+
+`packets` counts matching frames, including ACKs. `event_packets` counts
+those with at least one event. `events` equals `tcp_controls` plus
+`application_events`, including DNS datagrams and individual QUIC long
+headers. A message followed by a FIN in the same frame contributes one
+packet and two events. `captured` and `original` are decimal strings in
+bytes. `first_packet` and `last_packet` retain the capture-order endpoints.
+
+Choose `--stats` for one total per service or `--interval` for buckets.
+Both accept `--flows` and `--where`. See [clock boundaries](intervals.md#read-an-interval-start)
+for exact starts, long gaps and the signed `index`. Add late rows to
+the corresponding service, port, section, interface, device and index.
+Untimed rows have null indices and starts.
+
+The reader keeps one open interval and one untimed group per binding
+on up to 64 clocks. The terminal summary shows `scanned`, selected
+`interval_packets`, `interval_late`, `interval_untimed` and counts of
+omitted packets and events. A missing clock or counter overflow makes
+`exhausted` nonzero and returns exit 4. The
+[streaming comparison](../../../tests/differential/service-intervals.mk)
+requires output before EOF and checks 14 fields per interval against
+TShark. A Linux x86-64 run with a 3 MiB stack used 2,964 KiB peak RSS
+for 32,768 PING commands spanning 257 intervals.
+
 ## Interpret ordering and limits
 
 `section`, `interface` and `packet` identify the original input.
@@ -124,7 +204,13 @@ chosen binding. TCP SYN and SYN-ACK appear before messages, FIN and RST
 after them. They use `kind=tcp_control` and numeric `tcp.flags`. Ordinary
 ACKs produce no row. A packet can complete several messages. The
 [recent-repeat checks](events.md#check-recent-retransmissions) suppress
-verified duplicates. A sequence gap or conflict can stop one sender.
+verified payload duplicates. A sequence gap or conflict can stop one
+sender. Add [`--reorder`](reordering.md#mix-services-in-capture-order)
+before `--flows` or `--where` to hold future TCP segments. UDP and TCP
+control rows retain their capture positions. A message emitted while
+releasing queued bytes can name an earlier `reorder_source`, even
+when that packet is outside the filter. Unresolved or disputed TCP
+data returns exit 9.
 
 The final row counts events before filtering and rows selected. It
 also reports ambiguous ports, missing or reversed times, untracked
@@ -137,10 +223,12 @@ Pressure returns exit 4 with `exhausted=1` in the summary when available.
 Earlier rows can already have reached stdout. Check the exit code
 and the terminal counts before relying on completeness.
 
-A Linux x86-64 build reserved about 88 MiB of address space while
-waiting for a pipe. GNU time measured 3,380 KiB peak resident memory
-on the six-service capture and 21,172 KiB on the 4,097-flow test.
+A Linux x86-64 build reserved about 96 MiB of address space while
+waiting for a pipe. GNU time measured 3,352 KiB peak resident memory
+on the six-service capture, 3,224 KiB on the
+[combined tunnel captures](../../../tests/differential/timeline-tunnels.mk)
+and 21,144 KiB on the 4,097-flow test.
 These are single runs. More active decoders can touch more pages.
 
-Run `make -f tests/differential/Makefile service-statistics` for the
+Run `make -f tests/differential/Makefile service-statistics service-intervals timeline-tunnels` for the
 [guest and peer comparisons](../../../tests/differential/timeline.mk).

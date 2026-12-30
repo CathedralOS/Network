@@ -21,8 +21,10 @@ in groups of 64 flows. Its `--flows N` option sizes both tables. The
 reader releases all three allocations on success or error. Its
 `--tcp` shortcut selects all ports. Both paths keep ACK-only packets
 and repeated segments, so they require a capture-order scan.
-Before dispatching application payloads, [stream.omg](stream.omg)
-checks each direction's [recent byte history](../../../../analysis/streams/recent.omg).
+[delivery.omg](delivery.omg) handles the optional
+[`--reorder` queue](../../../../analysis/streams/reorder/queue.omg) and
+labels the packet that releases a queued suffix. Before dispatching
+application payloads it checks each direction's [recent byte history](../../../../analysis/streams/recent.omg).
 [retransmissions.omg](retransmissions.omg) counts exact repeats,
 verified prefixes and unresolved overlaps. The original packet report
 remains available to predicates. The adapter receives only new bytes.

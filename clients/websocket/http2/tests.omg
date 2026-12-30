@@ -7,6 +7,7 @@ use request.omg;
 use events.omg;
 use tunnel.omg;
 use settings.omg;
+use output.omg as wire_output;
 
 public trait ClientTests {
     machine run()
@@ -394,4 +395,123 @@ machine isolated()
     check(!|session|::queue(@mutable session, address, origin, endpoint(), address) && session.stopped);
     check(|session|::queue(@mutable shared, address, origin, endpoint(), address));
     check(!|session|::queue_profile(@mutable shared, address, origin, endpoint(), address, "id=1") && shared.stopped);
+}
+
+machine resume_masked_header()
+    satisfies ClientTests::run
+{
+    mutable session: |session|::Session;
+    mutable output: [u8; 64];
+    check(|session|::renewable(@mutable session));
+    single(@mutable session);
+    check(!|session|::renewable(@mutable session));
+    let one: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1];
+    check(feed(@mutable session, @one[..]).write == 9);
+    let prefix: |events|::Event = |session|::send(@mutable session, 1, 1, "ab", 0x01020304, @mutable output[..]);
+    check(prefix.masked && prefix.write == 10 && output[9] == 129 && output[4] == 0);
+    check(session.limits.pending[0].offset == 1 && session.limits.pending[0].length == 8);
+    let zero: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+    let grant: [u8; 13] = [0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 1];
+    let rest: [u8; 13] = [0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 7];
+    check(feed(@mutable session, @zero[..]).write == 9);
+    check(feed(@mutable session, @grant[..]).consumed == 13);
+    check(feed(@mutable session, "").kind == |events|::Kind::Read);
+    check(feed(@mutable session, @rest[..]).consumed == 13);
+    let suffix: |events|::Event = |session|::next(@mutable session, @rest[..], 0xabcdef12, @mutable output[..]);
+    let expected: [u8; 7] = [130, 1, 2, 3, 4, 96, 96];
+    check(!suffix.masked && suffix.write == 16 && suffix.consumed == 0 && suffix.stream == 1 && output[8] == 1);
+    check(|slice|::bytes_equal(@output[9..16], @expected[..]));
+    check(session.limits.sent == 8 && session.limits.pending[0].length == 0);
+}
+
+machine stalled_sibling()
+    satisfies ClientTests::run
+{
+    mutable session: |session|::Session;
+    mutable output: [u8; 64];
+    check(|session|::renewable(@mutable session));
+    connect(@mutable session, true);
+    let first: [u8; 10] = [0, 0, 1, 1, 4, 0, 0, 0, 1, 136];
+    let second: [u8; 10] = [0, 0, 1, 1, 4, 0, 0, 0, 3, 136];
+    check(feed(@mutable session, @first[..]).kind == |events|::Kind::Opened);
+    check(feed(@mutable session, @second[..]).kind == |events|::Kind::Opened);
+    session.limits.initial = 0;
+    let stalled: |events|::Event = |session|::send(@mutable session, 1, 1, "a", 0x01020304, @mutable output[..]);
+    check(stalled.masked && stalled.write == 0 && session.limits.sent == 0);
+    let grant: [u8; 13] = [0, 0, 4, 8, 0, 0, 0, 0, 3, 0, 0, 0, 7];
+    check(feed(@mutable session, @grant[..]).consumed == 13);
+    check(|session|::send(@mutable session, 3, 1, "b", 0x11223344, @mutable output[..]).write == 16 && output[8] == 3);
+    check(|session|::send(@mutable session, 1, 1, "c", 0x55667788, @mutable output[..]).kind == |events|::Kind::Limit);
+    check(session.limits.sent == 7 && session.stopped);
+}
+
+machine consumed_padding()
+    satisfies ClientTests::run
+{
+    mutable session: |session|::Session;
+    mutable output: [u8; 26];
+    check(|session|::renewable(@mutable session));
+    single(@mutable session);
+    check(|settings|::receive(@mutable session.limits, 0, 32763));
+    let padded: [u8; 14] = [0, 0, 5, 0, 8, 0, 0, 0, 1, 1, 129, 1, 97, 0];
+    check(feed(@mutable session, @padded[..]).consumed == 14 && session.limits.unreturned == 32768);
+    check(feed(@mutable session, "").kind == |events|::Kind::Text && session.limits.unreturned == 32768);
+    let returned: |events|::Event = |session|::next(@mutable session, "", 0, @mutable output[..]);
+    let expected: [u8; 26] = [
+        0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 128, 0
+    ];
+    check(returned.write == 26 && |slice|::bytes_equal(@output[..], @expected[..]));
+    check(session.limits.unreturned == 0 && session.limits.stream_debt[0] == 0);
+    check(|settings|::receive(@mutable session.limits, 1, 32767));
+    check(|settings|::receive(@mutable session.limits, 0, 1));
+    check(|wire_output|::replenish(@mutable session.limits, @mutable output[..], 0, false).write == 13 && output[8] == 0);
+    check(|settings|::receive(@mutable session.limits, 1, 1));
+    check(|wire_output|::replenish(@mutable session.limits, @mutable output[..], 1, false).write == 13 && output[8] == 3);
+    check(session.limits.received == 65537);
+}
+
+machine renewable_budget()
+    satisfies ClientTests::run
+{
+    mutable limits: |settings|::Limits;
+    mutable output: [u8; 26];
+    |settings|::defaults(@mutable limits);
+    limits.renewable = true;
+    check(!|settings|::increase(@mutable limits, 1, 0) && !|settings|::increase(@mutable limits, 2, 1));
+    check(|settings|::receive(@mutable limits, 0, 65535));
+    check(!|settings|::receive(@mutable limits, 1, 1));
+    check(|wire_output|::replenish(@mutable limits, @mutable output[..13], 0, false).kind == |events|::Kind::Limit);
+    check(limits.unreturned == 65535 && limits.stream_debt[0] == 65535);
+    limits.received = |settings|::DATA_LIMIT - 2;
+    check(|wire_output|::replenish(@mutable limits, @mutable output[..], 0, true).write == 13 && output[12] == 2);
+    check(|settings|::receive(@mutable limits, 1, 2) && !|settings|::receive(@mutable limits, 1, 1));
+    limits.sent = |settings|::DATA_LIMIT - 13;
+    limits.connection = limits.sent;
+    check(|wire_output|::data_frame(@mutable limits, @mutable output[..], 1, 1, "a", 1, false).masked);
+    check(|wire_output|::data_frame(@mutable limits, @mutable output[..], 3, 1, "b", 2, false).kind == |events|::Kind::Limit);
+    check(|settings|::increase(@mutable limits, 0, 14));
+    check(|wire_output|::resume(@mutable limits, @mutable output[..], 0).write == 16);
+    check(|wire_output|::data_frame(@mutable limits, @mutable output[..], 3, 1, "", 3, false).write == 15);
+    check(!|settings|::spend(@mutable limits, 1, 1));
+}
+
+machine close_waits_for_credit()
+    satisfies ClientTests::run
+{
+    mutable session: |session|::Session;
+    mutable output: [u8; 32];
+    check(|session|::renewable(@mutable session));
+    single(@mutable session);
+    session.limits.initial = 1;
+    let close: [u8; 13] = [0, 0, 4, 0, 1, 0, 0, 0, 1, 136, 2, 3, 232];
+    check(feed(@mutable session, @close[..]).consumed == 13);
+    let answer: |events|::Event = |session|::next(@mutable session, "", 0x01020304, @mutable output[..]);
+    check(answer.kind == |events|::Kind::Closed && answer.masked && answer.write == 10 && output[4] == 0 && output[9] == 136);
+    check(feed(@mutable session, "").kind == |events|::Kind::Progress);
+    check(feed(@mutable session, "").kind == |events|::Kind::Read);
+    let grant: [u8; 13] = [0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 7];
+    check(feed(@mutable session, @grant[..]).consumed == 13);
+    let suffix: |events|::Event = |session|::next(@mutable session, "", 0xaabbccdd, @mutable output[..]);
+    check(!suffix.masked && suffix.write == 16 && output[4] == 1 && output[8] == 1 && output[14] == 2 && output[15] == 234);
+    check(feed(@mutable session, "").kind == |events|::Kind::Complete);
 }

@@ -21,6 +21,16 @@ tls-events:
 	  rc=0; timeout 10 $(INSPECT) $(TLS_INPUT) $$args >$(D)/event-bad 2>/dev/null || rc=$$?; test "$$rc" = 2 && test ! -s $(D)/event-bad || exit 1; \
 	done
 
+.PHONY: reordered-payload
+compare: reordered-payload
+reordered-payload:
+	$(MAKE) -s -f tests/differential/reorder.mk check
+
+.PHONY: reordered-timeline
+compare: reordered-timeline
+reordered-timeline: reordered-payload
+	$(MAKE) -s -f tests/differential/reorder-timeline.mk check
+
 .PHONY: repeated-payload
 compare: repeated-payload
 repeated-payload:

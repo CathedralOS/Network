@@ -223,6 +223,12 @@ that already include propagation delay absorbs that delay into the model.
 A residual is evidence relative to the chosen readings and can include
 timing error, queueing or a clock discontinuity. Neither input file changes.
 
+To write the corrected timestamps into one PCAPNG recording, pass the
+same four anchors to [segments merge](../../segments/#merge-recordings-from-different-clocks).
+It retains packets from both sides and requires every measured timestamp
+to fall inside the calibration interval. The comparison above estimates
+residuals without changing either input.
+
 ### Compare across a router
 
 Use `--routed` when the observation points have different link headers,
