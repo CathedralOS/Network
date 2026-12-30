@@ -56,7 +56,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Read TCP segment evidence in another program | `--tcp --protobuf` | [TCP report](guides/protobuf.md#tcp-segments) |
 | Export selected TCP and UDP conversations to another program | `--conversations --protobuf` | [Binary schema and reader contract](guides/protobuf.md) |
 | Measure TCP opening times across connections | `--conversations --latency` | [Initial RTT](guides/tcp.md#initial-round-trip-time) |
-| Link a TURN channel to its peer and bind exchange | `--turn PORT` | [TURN history](guides/turn.md) |
+| Link a TURN channel to its peer and bind exchange | `--turn PORT [--capture-exchanges]` | [TURN history](guides/turn.md) |
 | Follow a truncated UDP reply into a TCP DNS transaction | `--dns --fallback` | [DNS retries](guides/dns.md#follow-a-truncated-udp-answer) |
 | Trace a DNS reply to a possible TCP connection | `--joins` | [DNS and handshake timing](guides/joins.md) |
 | Identify a conversation or examine loss and retransmission | `--conversations [--capacity N]`, `--follow FIRST` | [TCP and UDP conversations](guides/tcp.md) |
@@ -132,7 +132,7 @@ predicate, use [`--decode web PORT[,PORT] --decoded --max-bytes B --where EXPR`]
 | 16 | Unsupported or conflicting content coding |
 | 17 | Invalid or incomplete compressed representation |
 | 18 | Capture changed between reads during flow, exchange or object export |
-| 19 | Selected DNS exchange is incomplete, invalid or ambiguous |
+| 19 | Selected DNS or TURN exchange is incomplete, invalid or ambiguous |
 | 20 | Incomplete, invalid or unsupported application message stream |
 | 21 | Message number outside the application catalog |
 | 22 | Selected MQTT control has no trusted complete exchange |
