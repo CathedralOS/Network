@@ -27,7 +27,7 @@ without rebuilding, append `peers`.
 | Action | Test in Chromatic | Evidence |
 | --- | --- | --- |
 | Authorize a page | `tests/origin_grant.mjs` | Startup words, framed permission and excluded combinations before contact |
-| Exchange WebSocket messages | `tests/socket_http3.py` | CONNECT settings, flow control, messages, cancellation, close and later navigation |
+| Exchange WebSocket messages | `tests/socket_http3.py` | CONNECT settings, cookie omission and rotation, flow control, messages, cancellation, close and later navigation |
 | Resume server-sent events | `tests/events_http3.py` | Credential rotation, omitted credentials, compressed data, incomplete ID, 204, refused redirect and cancellation during a live read |
 | Choose the first transport | `tests/quic_selection.py` | UDP silence before submission, refusal after any datagram, same-peer TCP requests, redirects and abort |
 

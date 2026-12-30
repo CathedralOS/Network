@@ -5,7 +5,7 @@ SHELL := /bin/bash
 .ONESHELL:
 OMEGA ?= omega
 PYTHON ?= python3
-BROWSER_REV := 6fd6cc37402c86e1a8985b41cdb10b72b19d201af28ac2795f427190b6024079
+BROWSER_REV := 3217eb5aef8f05948b00b34439f08ef4d3a725e2ec088c5eeabe5af602826443
 
 .PHONY: check build peers
 check: build
