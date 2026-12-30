@@ -46,19 +46,19 @@ check:
 	# tables. The final split request follows a full pending table.
 	LC_ALL=C awk -f tests/differential/stream-records.awk -f tests/differential/http2-requests.awk >"$$dir/overflow"
 	timeout 10 $(INSPECT) "$$dir/overflow" --decode http2 38080 --where http2.request_in |
-		jq -es '.[-1].selected==130 and .[-1].requests==130 and .[-1].pending==0 and .[-1].header_errors==0 and (.[-1]|has("request_text_limits")|not)'
+		jq -es '.[-1].selected==133 and .[-1].requests==133 and .[-1].pending==0 and .[-1].header_errors==0 and (.[-1]|has("request_text_limits")|not)'
 	status=0
 	timeout 10 $(INSPECT) "$$dir/overflow" --decode http2 38080 --tsv "$$columns" --where http2.request_in >"$$dir/selected" || status=$$?
 	test "$$status" = 4
-	# 128 retained links, then one more with HEADERS completed by
+	# Three short links and 128 shared links, then HEADERS completed by
 	# packet 14, CONTINUATION by 15, and a matching response at 16.
 	awk -F '\t' 'NR>1{
 		flow=($$1==16 ? 1 : 13-$$1)
 		if ($$5!="peer" flow ".test" || $$6!="/flow/" flow) exit 1
-		if ($$1==16 && ($$4!=14 || $$2!=87)) exit 1
+		if ($$1==16 && ($$4!=14 || $$2!=89)) exit 1
 		if ($$1!=16 && $$4!=3*flow) exit 1
-		if ($$1==10 && $$2==85) exit 1
-	} END{if(NR!=130 || $$1!=16) exit 1}' "$$dir/selected"
+		if ($$1==10 && $$2==87) exit 1
+	} END{if(NR!=133 || $$1!=16) exit 1}' "$$dir/selected"
 	status=0
 	timeout 10 $(INSPECT) "$$dir/overflow" --decode http2 38080 --where 'http2.request_in && !http2.response.request_path' >"$$dir/uncertain" || status=$$?
 	test "$$status" = 4

@@ -37,6 +37,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Save DNS questions and replies across split TCP segments | `--decode dns PORT --capture-exchanges` | [Matched DNS messages](guides/dns.md) |
 | Save MQTT request and reply packets including QoS 2 stages | `--decode mqtt PORT --capture-exchanges` or `--decode mqtt5 PORT --capture-exchanges` | [MQTT exchanges](guides/captures.md#save-an-mqtt-exchange) |
 | Query or save HTTP/1.1 and HTTP/2 messages together | `--decode web PORT[,PORT] [--capture-exchanges]` | [Mixed HTTP](guides/web.md) |
+| Track more than 4,096 active service conversations | `--decode http PORT --decoders 8192` | [Busy services](guides/busy.md) |
 | Wait for missing TCP bytes in an application scan | `--decode http PORT --reorder` | [Out-of-order TCP delivery](guides/reordering.md) |
 | Filter and export replies from several services | `--timeline dns:53,web:80 --tsv dns.id,web.response.status --where 'dns.response_to or web.response'` | [Mixed events](guides/timeline.md#export-a-table-of-matching-events) |
 | Trace several services in capture order | `--timeline dns:53,web:80,tls:443,quic:443` | [Service timeline](guides/timeline.md) |

@@ -33,3 +33,7 @@ and 32 properties per list. Capacity exhaustion reports Limit.
 Run `make check-protocols/mqtt` for [both engines](tests.omg), including
 72 independent packet examples, prefix splits, concatenation and writer
 checks.
+
+Use `write.opening` for an explicit Clean Start flag and Session Expiry
+Interval in seconds. Zero omits the property. The original `connect`
+entry keeps its clean start and zero lifetime.

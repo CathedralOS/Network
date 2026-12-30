@@ -138,7 +138,12 @@ machine prepare(
 ) -> bool8 {
     mutable fresh: |model|::Stream;
     connection.streams[0] = move fresh;
-    connection.first_id = stream_index *| 4;
+    match stream_index > 0 {
+        true -> {
+            connection.first_id = connection.first_id +| 4;
+        },
+        false -> {}
+    };
     connection.count = 1;
     connection.finished = 0;
     connection.issued = 0;
@@ -198,5 +203,181 @@ machine visit<App, Context, Resource, const Driver: Policy<App, Context, Resourc
         stream_index >= 7 || selected >= slots.length -> |model|::REFUSED,
         _ -> blocks? visit::<App,
         Context, Resource, Driver>(connection, client, app, context, grant, ca, slots, selected, stream_index + 1)
+    }
+}
+
+// Select a sequence of groups under a single absolute deadline. A stage
+// may be fully local, including every stage before opening the socket.
+public data Refill<State, Resource, Decision> = machine(state: @mutable State, slots: @mutable [Resource], completed: u64, remaining_pages: u64) -> Decision blocks? terminates?;
+
+public data Remaining<Context> = machine(context: @Context) -> u64;
+
+public data Admission<App, Context, Resource, Decision> = machine(
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    decision: Decision,
+    slots: @mutable [Resource]
+) -> u64;
+
+data Groups {
+    deadline: u64;
+    expires: u64;
+    count: u64;
+    remaining: u64;
+}
+
+public machine serve<App, Context, Resource, State, Decision, const Driver: Policy<App, Context, Resource>, const Budget: Remaining<Context>, const Admit: Admission<App, Context, Resource, Decision>, const Submit: Refill<State, Resource, Decision>>(
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    deadline: u64,
+    state: @mutable State,
+    slots: @mutable [Resource]
+) -> u8
+    blocks?
+    terminates?
+{
+    mutable connection: |model|::Connection;
+    mutable groups: Groups;
+    groups.deadline = deadline;
+    groups.remaining = 2048;
+    groups.count = 1;
+    connection.negotiate = true;
+    let ready: bool8 = slots.length > 0 && slots.length <= 8 && deadline -| |deadlines|::now() <= 30000;
+    let next: Next = match ready {
+        false -> Next::Stop { status: |model|::REFUSED },
+        true -> blocks? choose::<App,
+        Context, Resource, State, Decision, Driver, Budget, Admit, Submit>(@mutable connection, app, context, grant, ca, state, slots, @mutable groups)
+    };
+    let available: u64 = groups.expires -| |deadlines|::now();
+    let timeout_ms: u32 = match available <= 5000 {
+        true -> available as u32,
+        false -> 0
+    };
+    let status: u8 = match next {
+        Next::Stop { status } -> status,
+        Next::Read { resource_index } ->
+            match blocks? |ordered|::open(@mutable connection, timeout_ms > 0, ca, source, peer, timeout_ms, groups.expires) {
+                |ordered|::Opening::Failed { status } -> status,
+                |ordered|::Opening::Open { socket } -> {
+                    mutable client: |net|::DatagramSocket = move socket;
+                    let outcome: u8 = blocks? sequence::<App, Context, Resource, State, Decision, Driver, Budget, Admit, Submit>(
+                        @mutable connection,
+                        @mutable client,
+                        app,
+                        context,
+                        grant,
+                        ca,
+                        state,
+                        slots,
+                        @mutable groups,
+                        resource_index
+                    );
+                    blocks? |transport|::shutdown(@mutable connection, move client, outcome)
+                }
+            }
+    };
+    status
+}
+
+machine choose<App, Context, Resource, State, Decision, const Driver: Policy<App, Context, Resource>, const Budget: Remaining<Context>, const Admit: Admission<App, Context, Resource, Decision>, const Submit: Refill<State, Resource, Decision>>(
+    connection: @mutable |model|::Connection,
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    state: @mutable State,
+    slots: @mutable [Resource],
+    groups: @mutable Groups
+) -> Next
+    blocks?
+    terminates?
+{
+    let count: u64 = groups.count;
+    let start: u64 = |deadlines|::now();
+    groups.expires = match groups.deadline -| start < 5000 {
+        true -> groups.deadline,
+        false -> start +| 5000
+    };
+    let next: Next = match {
+        start >= groups.deadline -> Next::Stop { status: |model|::TIMED_OUT },
+        count == 0 -> Next::Stop { status: |model|::OK },
+        count > slots.length -> Next::Stop { status: |model|::CANCELLED },
+        groups.remaining == 0 -> Next::Stop { status: |model|::LIMIT },
+        _ -> select::<App,
+        Context, Resource, Driver>(connection, app, context, grant, ca, @mutable slots[..count], groups.expires, 0, 0)
+    };
+    let local: bool8 = count > 0 && match next {
+        Next::Stop { status } -> status == |model|::OK,
+        _ -> false
+    };
+    groups.remaining = groups.remaining -| 1;
+    match local {
+        true -> {
+            let decision: Decision = blocks? Submit(state, slots, count, Budget(context));
+            groups.count = Admit(app, context, grant, ca, move decision, slots);
+        },
+        false -> {}
+    };
+    transition local {
+        false -> next,
+        true -> blocks? choose::<App,
+        Context, Resource, State, Decision, Driver, Budget, Admit, Submit>(connection, app, context, grant, ca, state, slots, groups)
+    }
+}
+
+machine sequence<App, Context, Resource, State, Decision, const Driver: Policy<App, Context, Resource>, const Budget: Remaining<Context>, const Admit: Admission<App, Context, Resource, Decision>, const Submit: Refill<State, Resource, Decision>>(
+    connection: @mutable |model|::Connection,
+    client: @mutable |net|::DatagramSocket,
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    state: @mutable State,
+    slots: @mutable [Resource],
+    groups: @mutable Groups,
+    resource_index: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let count: u64 = groups.count;
+    connection.deadline = groups.expires;
+    let ready: u8 = match connection.first_id > 0 {
+        true -> blocks? |transport|::resume(connection, client),
+        false -> 0
+    };
+    let status: u8 = match {
+        ready != 0 -> ready,
+        count > slots.length || resource_index >= count -> |model|::REFUSED,
+        _ -> blocks? visit::<App,
+        Context, Resource, Driver>(connection, client, app, context, grant, ca, @mutable slots[..count], resource_index, 0)
+    };
+    let next: Next = match status == |model|::OK {
+        false -> Next::Stop { status: status },
+        true -> {
+            connection.first_id = connection.first_id +| 4;
+            let decision: Decision = blocks? Submit(state, slots, count, Budget(context));
+            groups.count = Admit(app, context, grant, ca, move decision, slots);
+            blocks? choose::<App, Context, Resource, State, Decision, Driver, Budget, Admit, Submit>(connection, app, context, grant, ca, state, slots, groups)
+        }
+    };
+    let stopped: u8 = match next {
+        Next::Stop { status as end } -> end,
+        _ -> 0
+    };
+    let selected: u64 = match next {
+        Next::Read { resource_index as next_index } -> next_index,
+        _ -> slots.length
+    };
+    transition {
+        stopped != 0 -> stopped,
+        _ -> blocks? sequence::<App,
+        Context, Resource, State, Decision, Driver, Budget, Admit, Submit>(connection, client, app, context, grant, ca, state, slots, groups, selected)
     }
 }

@@ -1,0 +1,152 @@
+// Bind a single pure GET to the authenticated race winner. Preserve the
+// remaining TLS plaintext until the current control write is acknowledged.
+use {network_http2_client}/session.omg;
+use {network_tls_flow}/channel.omg;
+use {network_url}/target.omg as url;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as clock;
+use {omega}/language/core/collections/slice.omg;
+use model.omg;
+use delivery.omg;
+
+data Context {
+    client: |session|::Session;
+    response: |model|::Response;
+    bytes: [u8; 16384];
+    offset: u64;
+    size: u64;
+}
+data Kind = |session|::Kind;
+
+machine publish<State, const Sink: |delivery|::Consumer<State>>(
+    state: @mutable State,
+    context: @mutable Context,
+    event: |session|::Event
+) -> u8 {
+    let start: u64 = context.client.input.position;
+    let stop: u64 = context.client.input.stop;
+    let result: u8 = match {
+        event.kind == Kind::Limit -> |model|::LIMIT,
+        event.kind == Kind::Invalid || event.kind == Kind::Reset || event.kind == Kind::Refused -> |model|::HTTP_FAILED,
+        event.kind == Kind::Head -> {
+            context.response.status = context.client.response.fields.status as u64;
+            match Sink::receive(state, @context.response, @context.client.response.headers, "") {
+                true -> |model|::AGAIN,
+                false -> |model|::CANCELLED
+            }
+        },
+        event.kind == Kind::Body -> {
+            match {
+                start >= stop || stop > 16393 -> |model|::HTTP_FAILED,
+                _ -> {
+                    let accepted: bool8 = Sink::receive(state, @context.response, @context.client.response.headers, @context.client.input.bytes[start..stop]);
+                    context.response.length = context.client.response.length;
+                    match accepted {
+                        true -> |model|::AGAIN,
+                        false -> |model|::CANCELLED
+                    }
+                }
+            }
+        },
+        _ -> |model|::AGAIN
+    };
+    transition result == |model|::AGAIN && event.complete {
+        true -> |model|::OK,
+        false -> result
+    }
+}
+
+machine drain<State, const Sink: |delivery|::Consumer<State>>(
+    state: @mutable State,
+    context: @mutable Context,
+    deadline: u64,
+    output: @mutable [u8]
+) -> |channel|::Step
+    terminates?
+{
+    let start: u64 = context.offset;
+    let end: u64 = context.size;
+    let step: |channel|::Step = match {
+        |model|::now() >= deadline -> |channel|::Step { status: |model|::TIMEOUT, .. },
+        start == end -> |channel|::Step { status: |model|::AGAIN, .. },
+        start > end || end > 16384 -> |channel|::Step { status: |model|::HTTP_FAILED, .. },
+        _ -> {
+            let event: |session|::Event = |session|::receive(@mutable context.client, @context.bytes[start..end], output);
+            context.offset = start +| event.consumed;
+            let result: u8 = match {
+                event.consumed == 0 || event.consumed > end - start -> |model|::HTTP_FAILED,
+                _ -> publish::<State,
+                Sink>(state, context, event)
+            };
+            let status: u8 = match |model|::now() >= deadline {
+                true -> |model|::TIMEOUT,
+                false -> result
+            };
+            let write: u64 = match status == |model|::AGAIN {
+                true -> event.write,
+                false -> 0
+            };
+            |channel|::Step { status: status, write: write }
+        }
+    };
+    transition {
+        step.status != |model|::AGAIN || step.write > 0 || context.offset >= end -> step,
+        _ -> drain::<State,
+        Sink>(state, context, deadline, output)
+    }
+}
+
+machine receive<State, const Sink: |delivery|::Consumer<State>>(
+    state: @mutable State,
+    context: @mutable Context,
+    version: i32,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> |channel|::Step
+    reaches |clock|::TimeHost
+    terminates?
+{
+    context.response.tls_version = version;
+    let valid: bool8 = match {
+        eof -> false,
+        bytes.length == 0 -> true,
+        context.offset != context.size -> false,
+        _ -> {
+            context.offset = 0;
+            context.size = bytes.length;
+            |slice|::copy_bytes_range(bytes, @mutable context.bytes[..], 0, 0, bytes.length)
+        }
+    };
+    transition valid {
+        true -> drain::<State,
+        Sink>(state, context, deadline, output), false -> |channel|::Step { status: |model|::HTTP_FAILED, .. }
+    }
+}
+
+machine request<State, const Sink: |delivery|::Consumer<State>>(
+    flow: @|net|::ConnectedFlow,
+    target: @|url|::Target,
+    ca: @[u8],
+    cookie: @[u8],
+    deadline: u64,
+    response: @mutable |model|::Response,
+    max_body: u64,
+    state: @mutable State
+) -> u8
+    blocks?
+    terminates?
+{
+    mutable context: Context;
+    context.response = $response;
+    mutable opening: [u8; 39];
+    let size: u64 = |session|::begin(@mutable context.client, target, cookie, max_body, @mutable opening[..]);
+    let host: u64 = target.host_length;
+    let result: u8 = match size == 39 && host <= 253 {
+        true -> blocks? |channel|::http2_download::<State,
+        Context, receive::<State, Sink>>(flow, @target.host [..host], ca, @opening[..], deadline, state, @mutable context), false -> |model|::REFUSED
+    };
+    $response = context.response;
+    result
+}

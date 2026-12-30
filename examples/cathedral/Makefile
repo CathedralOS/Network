@@ -535,6 +535,7 @@ replay:
 	$(MAKE) --no-print-directory -f examples/streams/incoming/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/datagrams/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/chat/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/streams/workers/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/sntp/peer.mk replay replay-token
 	$(MAKE) --no-print-directory -f examples/streams/mqtt/peer.mk replay replay-mdns
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay

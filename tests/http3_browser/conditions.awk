@@ -3,6 +3,7 @@
 BEGIN {
     lengths[54] = lengths[56] = lengths[66] = lengths[68] = lengths[71] = 2
     lengths[60] = 4
+    lengths[84] = 6
     lengths[74] = lengths[77] = 3
 }
 {
@@ -23,11 +24,11 @@ BEGIN {
             check(++opened[session] == 1, "fresh cache group connection")
         }
         check(session && session == stream_parent, "cache connection")
-        if (request >= 82) check(goaway["*" $2], "cache GOAWAY")
+        if (request == 82 || request == 83 || request == 90) check(goaway["*" $2], "cache GOAWAY")
         print stream_parent, expected, $4
     }
 }
 END {
-    check(request == 83, "cache request count")
+    check(request == 90, "cache request count")
     exit failed
 }

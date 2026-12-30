@@ -61,8 +61,8 @@ trace: check
 	for log in build/http3_browser/network-{1,128}.log; do \
 	  if grep -E 'connect\(.*sa_family=AF_INET' "$$log"; then exit 1; fi; \
 	  if grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' "$$log" | grep -Ev 'sin_port=htons\(3544[89]\).*inet_addr\("127.0.0.[12]"\)'; then exit 1; fi; \
-	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 176; \
-	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 176) }' "$$log"; \
+	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 178; \
+	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 178) }' "$$log"; \
 	done
 
 .PHONY: streams

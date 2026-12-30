@@ -1,0 +1,160 @@
+use {network_routed_https}/fetch.omg;
+use {network_routed_https}/selection.omg;
+use {network_routed_https}/direct.omg;
+use {network_routed_https}/delivery.omg;
+use {network_racing}/race.omg;
+use {network_routed_https}/resolution.omg;
+use {network_dns_client}/session.omg as dns;
+
+const SITE: [u8; 30] = "https://app.fixture.test:30710";
+const RESOLVER: [u8; 23] = "https://127.0.0.1:30700";
+const OPTIONS: |fetch|::Options = |fetch|::Options { preferred: 6, delay_ms: 50, total_ms: 5000 };
+data State {
+    head: bool8;
+    count: u64;
+    cancel: bool8;
+    stop: u64;
+    last: u8;
+}
+Reader satisfies |delivery|::Consumer<State> {
+    machine receive(
+        state: @mutable State,
+        response: @|fetch|::Response,
+        headers: @|delivery|::Block,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        let accepted: bool8 = match {
+            response.status != 200 || response.length != state.count || headers.count == 0 -> false,
+            bytes.length == 0 && !state.head -> {
+                state.head = true;
+                true
+            },
+            bytes.length == 0 || !state.head || (state.cancel && state.count >= state.stop) -> false,
+            _ -> {
+                state.last = bytes[bytes.length - 1];
+                state.count = state.count +| bytes.length;
+                true
+            }
+        };
+        accepted
+    }
+}
+
+machine download(
+    ca: @[u8],
+    origin: @[u8],
+    address: @[u8],
+    peer: |race|::Candidate,
+    limit: u64,
+    state: @mutable State
+) -> |fetch|::Response
+    blocks?
+    terminates?
+{
+    let allowed: [|race|::Candidate; 1] = [peer];
+    blocks? |direct|::stream_for::<State, Reader>(|fetch|::Protocol::Http2, origin, address, ca, @allowed[..], |selection|::window(OPTIONS), limit, state)
+}
+
+machine test(
+    ca: @[u8],
+    ipv4: |race|::Candidate,
+    ipv6: |race|::Candidate
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable large: State;
+    let full: |fetch|::Response = blocks? download(ca, @SITE[..], "https://app.fixture.test:30710/large", ipv4, 1048577, @mutable large);
+    mutable small: State;
+    let limited: |fetch|::Response = blocks? download(ca, @SITE[..], "https://app.fixture.test:30710/large", ipv6, 1048576, @mutable small);
+    mutable stop: State;
+    stop.cancel = true;
+    stop.stop = 65536;
+    let cancelled: |fetch|::Response = blocks? download(ca, @SITE[..], "https://app.fixture.test:30710/large", ipv4, 1048577, @mutable stop);
+    mutable denied: State;
+    mutable other: |race|::Candidate = ipv4;
+    other.port = 30701;
+    let legacy: |fetch|::Response = blocks? download(ca, "https://app.fixture.test:30701", "https://app.fixture.test:30701/never", other, 1, @mutable denied);
+    let identity: |fetch|::Response = blocks? download(
+        ca,
+        "https://other.fixture.test:30710",
+        "https://other.fixture.test:30710/never",
+        ipv4,
+        1,
+        @mutable denied
+    );
+    let invalid: |fetch|::Response = blocks? download(ca, @SITE[..], "https://app.fixture.test:30710/never", ipv4, 16777217, @mutable denied);
+    transition {
+        full.outcome != |fetch|::OK -> 100 + (full.outcome as i32),
+        full.selected.grant != 4 || full.attempts != 1 || full.length != 1048577 || large.last != 42 || large.count != 1048577 -> 113,
+        limited.outcome != |fetch|::LIMIT || small.head || limited.selected.grant != 6 -> 114,
+        cancelled.outcome != |fetch|::CANCELLED || cancelled.length <= stop.count || cancelled.length -| stop.count > 16384 || stop.count < 65536 || stop.count >= 81920 ->
+            115,
+        legacy.outcome != |fetch|::TLS_FAILED || identity.outcome != |fetch|::TLS_FAILED || denied.head -> 116,
+        invalid.outcome != |fetch|::REFUSED || invalid.attempts != 0 -> 117,
+        _ -> blocks? service(ca, ipv4, ipv6)
+    }
+}
+
+machine service(
+    ca: @[u8],
+    ipv4: |race|::Candidate,
+    ipv6: |race|::Candidate
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable store: |dns|::Session;
+    mutable sink: State;
+    let options: |resolution|::Service = |resolution|::authorize("edge.fixture.test", 30710, false);
+    let plan: |resolution|::Plan = |resolution|::Plan::ServiceDoH { service: options };
+    let peers: [|race|::Candidate; 2] = [ipv4, ipv6];
+    let response: |fetch|::Response = blocks? |fetch|::exchange::<State, Reader>(
+        |fetch|::Protocol::Http2,
+        @mutable store,
+        plan,
+        "https://app.fixture.test:30711",
+        "https://app.fixture.test:30711/service",
+        ca,
+        @RESOLVER[..],
+        @RESOLVER[..],
+        ca,
+        @peers[..],
+        OPTIONS,
+        "id=one",
+        16,
+        @mutable sink
+    );
+    mutable rejected: State;
+    mutable other: |race|::Candidate = ipv4;
+    other.port = 30708;
+    let mismatch: [|race|::Candidate; 1] = [other];
+    let h1: |resolution|::Plan = |resolution|::Plan::ServiceDoH {
+        service: |resolution|::authorize("edge.fixture.test", 30708, false)
+    };
+    let refused: |fetch|::Response = blocks? |fetch|::exchange::<State, Reader>(
+        |fetch|::Protocol::Http2,
+        @mutable store,
+        h1,
+        "https://app.fixture.test:30701",
+        "https://app.fixture.test:30701/never",
+        ca,
+        @RESOLVER[..],
+        @RESOLVER[..],
+        ca,
+        @mismatch[..],
+        OPTIONS,
+        "",
+        16,
+        @mutable rejected
+    );
+    transition {
+        response.outcome != |fetch|::OK -> 120 + (response.outcome as i32),
+        response.service_priority != 1 || response.selected.port != 30710 || response.selected.grant != 6 || response.candidates != 2 || response.attempts != 1 || sink.count != 5 || sink.last != 48 ->
+            133,
+        refused.outcome != |fetch|::NO_SERVICE || refused.attempts != 0 || rejected.head -> 134,
+        _ -> 0
+    }
+}

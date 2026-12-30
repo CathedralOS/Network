@@ -464,7 +464,8 @@ index for application decoders, `--tcp` and
 [mixed service timelines](timeline.md#save-flows-behind-matching-events).
 
 For out-of-order TCP payloads, put [`--reorder`](reordering.md)
-after `--capture-flows` and before `--flows` or `--where`. A missing
+after `--capture-flows` and before [`--decoders`](busy.md), `--flows`
+or `--where`. A missing
 segment can arrive later and complete a message. The filter sees
 the packet where the decoder delivers that message. Export keeps
 the entire conversation in the original order.

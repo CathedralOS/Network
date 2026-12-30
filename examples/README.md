@@ -20,6 +20,8 @@ To preserve UDP message boundaries while resolving two DNS records,
 run [the datagram clients](streams/datagrams/).
 To send real Cathedral Chat drafts, inspect refusals and compare both
 histories, use [Chat and the local relay](streams/chat/).
+To stop a waiting Chat task during an HTTP download, run
+[the two application workers](streams/workers/).
 To compare an unauthenticated peer clock with a leap alarm, run
 [the SNTP guest](streams/sntp/).
 To exchange two QoS 2 messages while a different reader has no

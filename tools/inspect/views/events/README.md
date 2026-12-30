@@ -19,11 +19,15 @@ formats. See [mixed queries](../../guides/timeline.md#filter-application-events)
 exchange plan before entering [stream.omg](stream.omg).
 The reader allocates separate pages for reporting state and the
 [conversation index](../../../../analysis/conversations/listing.omg).
-When `--flows` increases the global index beyond 4,096 slots,
+When `--flows` increases the global index beyond 4,096 slots or the
+caller requests [`--decoders`](../../guides/busy.md),
 [decoder_slots.omg](decoder_slots.omg) maps only port-matched application
 flows to their fixed storage. The compact table keeps global slots in
 insertion order for binary lookup. A skipped conversation cannot acquire
-another decoder's history on a later packet.
+another decoder's history on a later packet. `locate` maps each
+decoder slot to a group of 4,096 conversations and a local sender
+pair. The decoder, overlap history and queue all use the same group.
+A profile's `total` adds to shared counts once per visited group.
 
 The `tcp` profile also maps [sequence histories](../../../../analysis/tcp/sequence.omg)
 and [payload coverage](../../../../analysis/tcp/coverage.omg)
@@ -148,7 +152,7 @@ before writing the first byte.
 
 For [linked HTTP text](../../guides/events.md#match-responses-by-request-host-and-path),
 [requests.omg](requests.omg) checks columns and predicates once to choose
-the ordinary scan or a scan with [request slots](../../../../analysis/streams/request_text.omg).
+the ordinary scan or a scan with [request slots](../../../../analysis/streams/request_links.omg).
 [HTTP/1.1](http.omg) keys a lookup by connection, request ordinal and
 completion packet. The large file view reopens the paired request header.
 [HTTP/2](http2.omg) uses connection, stream ID and the opening HEADERS

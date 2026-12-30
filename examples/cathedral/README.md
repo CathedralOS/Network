@@ -11,6 +11,7 @@ from **this checkout** without changing their implementations.
 | --- | --- |
 | Build a separate application ELF | [Standalone HTTP reader](../resources/reader/) uses Cathedral's distribution directories and one authenticated provider channel |
 | Send a Chat draft | [Two conversations](../streams/chat/) use the existing Chat model, reject malformed datagrams and retain refused edits |
+| Launch two separate workers | [Chat and HTTP](../streams/workers/) run in distinct programs. Cancelling a waiting Chat task leaves a download active |
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
 | Share a device across two applications | [Independent readers](../sharing/) check per-socket credit, cancellation and cleanup |
 | Reconnect after unanswered TCP probes | [Idle streams](../streams/#reconnect-after-a-timeout) verify typed timeout, replay rejection and a separate blocked reader |
@@ -108,6 +109,7 @@ make -f examples/cathedral/Makefile check GUEST=streams TAIL=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams ACCEPT=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams DATAGRAM=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams DATAGRAM=1 CHAT=1 IP_VERSION=6
+make -f examples/cathedral/Makefile check GUEST=streams DATAGRAM=1 WORKERS=cancel IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams SNTP=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams SNTP=1 CLOCK_TOKEN=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams MQTT=1 IP_VERSION=6
