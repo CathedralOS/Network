@@ -1,0 +1,245 @@
+// Direct same-origin EventSource. Hold the active browser exclusively
+// for one attempt. Revalidate both network endpoints on every retry.
+use browser.omg as profile;
+use session.omg as events;
+use {network_navigation}/browser.omg;
+use {network_eventsource}/schedule.omg;
+use {network_hosted_http}/pinning.omg;
+use {network_hosted_http}/fetch.omg as http;
+use {network_hosted_http}/streaming/reader.omg;
+use {network_hosted_http}/representation.omg;
+use {network_http3}/fetch.omg as quic;
+use {network_http3}/addresses.omg;
+use {network_racing}/race.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Subscription {
+    profile: |profile|::Subscription;
+    source: [u8; 16];
+    width: u64;
+}
+
+public machine open(
+    app: @mutable |browser|::Browser,
+    subscription: @mutable Subscription,
+    peer: |race|::Candidate,
+    local: @[u8],
+    credentials: u8,
+    partition: u64,
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    policy: |schedule|::Policy,
+    deadline: u64
+) -> bool8 {
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: peer };
+    let width: u64 = match peer.family == 4 {
+        true -> 4,
+        false -> 16
+    };
+    let allowed: bool8 = width <= 16 && |addresses|::permitted(local, @peer.octets[..width]) && |profile|::open_transport(
+        app,
+        @mutable subscription.profile,
+        route,
+        0,
+        credentials,
+        partition,
+        grant,
+        address,
+        ca,
+        policy,
+        deadline,
+        true
+    );
+    match allowed {
+        true -> {
+            subscription.width = width;
+            _ = |slice|::copy_bytes_range(local, @mutable subscription.source[..], 0, 0, width);
+        },
+        false -> {}
+    };
+    allowed
+}
+
+public machine publish<Application, const OnEvent: |events|::Publisher<Application>>(
+    app: @mutable |browser|::Browser,
+    subscription: @mutable Subscription,
+    peer: |race|::Candidate,
+    local: @[u8],
+    credentials: u8,
+    partition: u64,
+    grant: @[u8],
+    path: @[u8],
+    ca: @[u8],
+    limits: |events|::Limits,
+    state: @mutable Application
+) -> |events|::Result
+    blocks?
+    terminates?
+{
+    let width: u64 = subscription.width;
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: peer };
+    let result: |events|::Result = match (width == 4 || width == 16) && width <= 16 && |slice|::bytes_equal(local, @subscription.source[..width]) {
+        false -> {
+            |schedule|::fail(@mutable subscription.profile.channel.schedule, |schedule|::REFUSED);
+            |events|::Result {
+                phase: subscription.profile.channel.schedule.phase,
+                reason: subscription.profile.channel.schedule.reason,
+                ..
+            }
+        },
+        true -> blocks? |profile|::dispatch::<Application,
+        send::<Application, OnEvent>>(app, @mutable subscription.profile, route, credentials, partition, grant, path, ca, limits, state, local, true)
+    };
+    result
+}
+
+data Operation<'request> {
+    task: |quic|::Download<'request>;
+    last_id: @'request [u8];
+    idle_ms: u32;
+}
+
+machine send<Application, const OnEvent: |events|::Publisher<Application>>(
+    local: @[u8],
+    route: |pinning|::Destination,
+    grant: @[u8],
+    path: @[u8],
+    ca: @[u8],
+    options: @|http|::Transfer,
+    last_id: @[u8],
+    cookie: @[u8],
+    subscription: @mutable |events|::Subscription,
+    state: @mutable Application,
+    head: @mutable |http|::Block
+) -> |http|::Response
+    blocks?
+    terminates?
+{
+    mutable job: |quic|::Request;
+    job.length = grant.length +| path.length;
+    job.capacity = options.max_encoded;
+    mutable selected: |quic|::Cookie;
+    selected.length = cookie.length;
+    let copied: bool8 = |slice|::copy_bytes_range(grant, @mutable job.url[..], 0, 0, grant.length) && |slice|::copy_bytes_range(
+        path,
+        @mutable job.url[..],
+        0,
+        grant.length,
+        path.length
+    ) && |slice|::copy_bytes_range(cookie, @mutable selected.bytes[..], 0, 0, cookie.length);
+    let response: |http|::Response = match route {
+        |pinning|::Destination::Pinned { endpoint } ->
+            match copied && options.header_ms <= 300000 && local.length <= 16 {
+                true -> blocks? download::<Application,
+                OnEvent>(job, selected, grant, local, @endpoint.octets[..local.length], ca, options, last_id, subscription, state, head), false ->
+                    |http|::Response { outcome: |http|::REFUSED, .. }
+            },
+        _ -> |http|::Response { outcome: |http|::REFUSED, .. }
+    };
+    response
+}
+
+machine download<'request, Application, const OnEvent: |events|::Publisher<Application>>(
+    job: |quic|::Request,
+    cookie: |quic|::Cookie,
+    grant: @'request [u8],
+    local: @'request [u8],
+    peer: @'request [u8],
+    ca: @'request [u8],
+    options: @|http|::Transfer,
+    last_id: @'request [u8],
+    subscription: @mutable |events|::Subscription,
+    state: @mutable Application,
+    head: @mutable |http|::Block
+) -> |http|::Response
+    blocks?
+{
+    let header_ms: u32 = match options.header_ms < options.total_ms {
+        true -> options.header_ms,
+        false -> options.total_ms
+    };
+    mutable request: Operation = Operation {
+        task: |quic|::Download {
+            grant: grant,
+            source: local,
+            peer: peer,
+            ca: ca,
+            request: job,
+            cookie: cookie,
+            total_ms: options.total_ms,
+            response_ms: header_ms,
+            ..
+        },
+        last_id: last_id,
+        idle_ms: options.idle_ms
+    };
+    let deadline: u64 = |events|::now() +| (options.total_ms as u64);
+    let decoded: |representation|::Result = blocks? |reader|::read_with::<Operation<'request>, Application, |events|::Subscription, drive, |events|::inspect, receive::<Application, OnEvent>>(
+        @mutable request,
+        state,
+        subscription,
+        options.max_encoded,
+        options.max_decoded
+    );
+    let transport: |quic|::Response = request.task.response;
+    mutable response: |http|::Response;
+    response.status = transport.status;
+    response.length = decoded.length;
+    let stopped: bool8 = transport.status == 204 && subscription.schedule.phase == |schedule|::CLOSED && decoded.outcome == |http|::REFUSED;
+    response.outcome = match {
+        transport.outcome == |quic|::REFUSED -> |http|::REFUSED,
+        transport.outcome == |quic|::LIMIT -> |http|::LIMIT,
+        transport.outcome == |quic|::TIMED_OUT && |events|::now() >= deadline -> |http|::TOTAL_TIMEOUT,
+        transport.outcome == |quic|::TIMED_OUT && transport.status < 200 -> |http|::HEADER_TIMEOUT,
+        transport.outcome == |quic|::TIMED_OUT -> |http|::IDLE_TIMEOUT,
+        stopped && transport.outcome == |quic|::CANCELLED && |representation|::read_fields(@mutable response, head, @request.task.headers[0]) ->
+            |http|::CANCELLED,
+        decoded.outcome != |http|::OK -> decoded.outcome,
+        transport.outcome != |quic|::OK || !|representation|::read_fields(@mutable response, head, @request.task.headers[0]) -> |http|::FAILED,
+        _ -> |http|::OK
+    };
+    response
+}
+
+machine drive<State, Cursor, Policy, const Feed: |reader|::PushWith<State, Cursor, Policy>>(
+    request: @mutable Operation,
+    state: @mutable State,
+    policy: @mutable Policy,
+    cursor: @mutable Cursor
+) -> bool8
+    blocks?
+{
+    blocks? |quic|::events::<State, Cursor, Policy, feed::<State, Cursor, Policy, Feed>>(
+        @mutable request.task,
+        request.last_id,
+        request.idle_ms,
+        state,
+        policy,
+        cursor
+    )
+}
+
+// Re-enter the HTTP decoder through this adapter so the transport
+// never has direct access to the provider's decoding services.
+machine feed<State, Cursor, Policy, const Feed: |reader|::PushWith<State, Cursor, Policy>>(
+    cursor: @mutable Cursor,
+    state: @mutable State,
+    policy: @mutable Policy,
+    status: u32,
+    headers: @|quic|::Block,
+    bytes: @[u8],
+    deadline_ms: u64
+) -> bool8 {
+    Feed(cursor, state, policy, status, headers, bytes, deadline_ms)
+}
+
+machine receive<Application, const OnEvent: |events|::Publisher<Application>>(
+    state: @mutable Application,
+    subscription: @mutable |events|::Subscription,
+    _status: u32,
+    _media: @|http|::Header,
+    bytes: @[u8]
+) -> bool8 {
+    bytes.length == 0 || |events|::consume::<Application, OnEvent>(subscription, state, bytes, 0)
+}

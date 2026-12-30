@@ -15,6 +15,7 @@ check:
 	$(MAKE) -f tests/http3/selection/Makefile
 	$(MAKE) -f tests/cors/Makefile quic
 	$(MAKE) -f tests/http3/websocket/Makefile
+	$(MAKE) -f tests/http3/events/Makefile
 
 peers:
 	@umask 077; d=$$(mktemp -d "$$PWD/build/http3/peer.XXXXXXXX"); peers=(); \
