@@ -14,25 +14,54 @@ machine id(
     [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, seed]
 }
 
+data Route [copy] {
+    control_family: u8;
+    relay_family: u8;
+    port: u16;
+}
+
 machine local(
+    family: u8,
     port: u16
 ) -> |net|::EndpointAddress {
-    |net|::ipv4_endpoint(127, 0, 0, 1, port)
+    transition family == 2 {
+        true -> |net|::ipv6_loopback(port),
+        false -> |net|::ipv4_endpoint(127, 0, 0, 1, port)
+    }
 }
 
 machine main()
     blocks?
 {
-    let code: i32 = match blocks? |net|::NetworkService::bind_datagram(local(30636)) {
+    let direct4: i32 = blocks? run(Route { control_family: 1, relay_family: 1, port: 30636 });
+    let direct6: i32 = blocks? run(Route { control_family: 2, relay_family: 2, port: 30638 });
+    let mixed6: i32 = blocks? run(Route { control_family: 1, relay_family: 2, port: 30640 });
+    let mixed4: i32 = blocks? run(Route { control_family: 2, relay_family: 1, port: 30642 });
+    let result: i32 = match {
+        direct4 != 0 -> direct4,
+        direct6 != 0 -> 30 +| direct6,
+        mixed6 != 0 -> 60 +| mixed6,
+        mixed4 != 0 -> 90 +| mixed4,
+        _ -> 0
+    };
+    |proc|::ProcessExit::exit_process(result)
+}
+
+machine run(
+    route: Route
+) -> i32
+    blocks?
+{
+    let code: i32 = match blocks? |net|::NetworkService::bind_datagram(local(route.control_family, route.port)) {
         |net|::DatagramSocketOutcome::Ok { socket } -> {
             mutable client: |net|::DatagramSocket = move socket;
-            let status: i32 = match blocks? |net|::NetworkService::bind_datagram(local(30637)) {
+            let status: i32 = match blocks? |net|::NetworkService::bind_datagram(local(route.relay_family, 30637)) {
                 |net|::DatagramSocketOutcome::Ok { socket as other } -> {
                     mutable peer: |net|::DatagramSocket = move other;
                     mutable key: [u8; 512];
                     let key_length: u64 = |credentials|::derive_legacy("fixture", "relay.test", "loopback-test-credential", @mutable key);
                     let answer: i32 = match key_length == 16 {
-                        true -> blocks? exchange(@mutable client, @mutable peer, @key[..16]),
+                        true -> blocks? exchange(route, @mutable client, @mutable peer, @key[..16]),
                         false -> 4
                     };
                     |credentials|::clear(@mutable key);
@@ -52,17 +81,18 @@ machine main()
         },
         _ -> 2
     };
-    |proc|::ProcessExit::exit_process(code)
+    code
 }
 
 machine send(
+    family: u8,
     socket: @mutable |net|::DatagramSocket,
     target: u16,
     bytes: @[u8]
 ) -> bool8
     blocks?
 {
-    let ok: bool8 = match blocks? |net|::NetworkService::send_datagram_to(socket, local(target), bytes) {
+    let ok: bool8 = match blocks? |net|::NetworkService::send_datagram_to(socket, local(family, target), bytes) {
         |net|::TransferOutcome::Ok { count } -> count == bytes.length,
         _ -> false
     };
@@ -70,6 +100,7 @@ machine send(
 }
 
 machine receive(
+    family: u8,
     socket: @mutable |net|::DatagramSocket,
     port: u16,
     bytes: @mutable [u8; 4097]
@@ -78,7 +109,7 @@ machine receive(
 {
     let received: u64 = match blocks? |udp|::receive(socket, @mutable bytes[..], 1500) {
         |net|::DatagramReceiveOutcome::Ok { count, peer } ->
-            match count <= 4096 && |udp|::same_peer(peer, local(port)) {
+            match count <= 4096 && |udp|::same_peer(peer, local(family, port)) {
                 true -> count,
                 false -> 0
             },
@@ -88,6 +119,7 @@ machine receive(
 }
 
 machine control(
+    route: Route,
     socket: @mutable |net|::DatagramSocket,
     session: @mutable |allocation|::Session,
     key: @[u8],
@@ -97,66 +129,104 @@ machine control(
 ) -> bool8
     blocks?
 {
-    mutable tx: [u8; 4096];
-    mutable rx: [u8; 4097];
+    mutable outgoing: [u8; 4096];
+    mutable incoming: [u8; 4097];
     let stamp: u64 = number as u64;
-    let seq: [u8; 12] = id(number);
-    let request_length: u64 = |allocation|::request(session, 71, stamp, kind, lifetime, @seq, key, @mutable tx[..]);
-    let count: u64 = match request_length > 0 && request_length <= 4096 && blocks? send(socket, 30635, @tx[..request_length]) {
-        true -> blocks? receive(socket, 30635, @mutable rx),
+    let transaction: [u8; 12] = id(number);
+    let request_length: u64 = |allocation|::request(session, 71, stamp, kind, lifetime, @transaction, key, @mutable outgoing[..]);
+    let count: u64 = match request_length > 0 && request_length <= 4096 && blocks? send(route.control_family, socket, 30635, @outgoing[..request_length]) {
+        true -> blocks? receive(route.control_family, socket, 30635, @mutable incoming),
         false -> 0
     };
     mutable wrong: [u8; 16];
-    count > 0 && count <= 4096 && !|allocation|::confirm(session, 72, stamp, @rx[..count], key) && !|allocation|::confirm(
+    let family: u8 = route.control_family;
+    let other_family: u8 = match family == 2 {
+        true -> 1,
+        false -> 2
+    };
+    let rejected: bool8 = match kind == |wire|::ALLOCATE && count > 0 && count <= 4096 {
+        true -> {
+            session.peer.family = match route.relay_family == 1 {
+                true -> 2,
+                false -> 1
+            };
+            let accepted: bool8 = |allocation|::confirm_from(session, 71, stamp, @incoming[..count], key, family);
+            session.peer.family = route.relay_family;
+            !accepted
+        },
+        false -> true
+    };
+    rejected && count > 0 && count <= 4096 && !|allocation|::confirm_from(session, 72, stamp, @incoming[..count], key, family) && !|allocation|::confirm_from(
         session,
         71,
         stamp,
-        @rx[..count],
-        @wrong[..]
-    ) && |allocation|::confirm(session, 71, stamp, @rx[..count], key) && !|allocation|::confirm(session, 71, stamp, @rx[..count], key)
+        @incoming[..count],
+        @wrong[..],
+        family
+    ) && !|allocation|::confirm_from(session, 71, stamp, @incoming[..count], key, other_family) && match family == route.relay_family {
+        true -> |allocation|::confirm(session, 71, stamp, @incoming[..count], key),
+        false ->
+            !|allocation|::confirm(session, 71, stamp, @incoming[..count], key) && |allocation|::confirm_from(
+                session,
+                71,
+                stamp,
+                @incoming[..count],
+                key,
+                family
+            )
+    } && !|allocation|::confirm_from(session, 71, stamp, @incoming[..count], key, family)
 }
 
 machine exchange(
+    route: Route,
     socket: @mutable |net|::DatagramSocket,
     peer: @mutable |net|::DatagramSocket,
     key: @[u8]
 ) -> i32
     blocks?
 {
-    mutable tx: [u8; 4096];
-    mutable rx: [u8; 4097];
+    mutable outgoing: [u8; 4096];
+    mutable incoming: [u8; 4097];
     mutable session: |allocation|::Session;
     mutable address: |stun|::Address;
-    address.family = 1;
+    address.family = route.relay_family;
     address.port = 30637;
-    address.bytes[0] = 127;
-    address.bytes[3] = 1;
+    match route.relay_family == 2 {
+        true -> {
+            address.bytes[15] = 1;
+        },
+        false -> {
+            address.bytes[0] = 127;
+            address.bytes[3] = 1;
+        }
+    };
     let request: [u8; 12] = id(1);
     let data_id: [u8; 12] = id(5);
-    let message_length: u64 = |allocation|::begin(@mutable session, 71, 1, @address, "fixture", "relay.test", @request, @mutable tx[..]);
-    let count: u64 = match message_length > 0 && message_length <= 4096 && blocks? send(socket, 30635, @tx[..message_length]) {
-        true -> blocks? receive(socket, 30635, @mutable rx),
+    let message_length: u64 = |allocation|::begin(@mutable session, 71, 1, @address, "fixture", "relay.test", @request, @mutable outgoing[..]);
+    let count: u64 = match message_length > 0 && message_length <= 4096 && blocks? send(route.control_family, socket, 30635, @outgoing[..message_length]) {
+        true -> blocks? receive(route.control_family, socket, 30635, @mutable incoming),
         false -> 0
     };
     let result: i32 = match {
         count == 0 || count > 4096 -> 10,
-        !|allocation|::challenge(@mutable session, 71, 1, @rx[..count]) -> 11,
-        !blocks? control(socket, @mutable session, key, |wire|::ALLOCATE, 0, 2) -> 12,
-        session.mapped.port != 30636 || session.relayed.port < 40630 || session.relayed.port > 40649 || !|slice|::bytes_equal(@session.relayed.bytes[..], @address.bytes[..]) ->
+        !|allocation|::challenge(@mutable session, 71, 1, @incoming[..count]) -> 11,
+        !blocks? control(route, socket, @mutable session, key, |wire|::ALLOCATE, 0, 2) -> 12,
+        session.mapped.port != route.port || session.mapped.family != route.control_family || session.relayed.family != route.relay_family || session.relayed.port < 40630 || session.relayed.port > 40649 || !|slice|::bytes_equal(@session.relayed.bytes[..], @address.bytes[..]) ->
             13,
-        |allocation|::send(@mutable session, 71, 2, @data_id, "before", @mutable tx[..]) != 0 -> 14,
-        !blocks? control(socket, @mutable session, key, |wire|::REFRESH, 600, 3) -> 15,
-        !blocks? control(socket, @mutable session, key, |wire|::PERMISSION, 0, 4) -> 16,
-        |allocation|::send(@mutable session, 72, 5, @data_id, "denied", @mutable tx[..]) != 0 -> 17,
-        !blocks? relay(socket, peer, @mutable session, @data_id) -> 18,
-        !blocks? control(socket, @mutable session, key, |wire|::REFRESH, 0, 6) -> 19,
-        !session.closed || |allocation|::send(@mutable session, 71, 7, @data_id, "after", @mutable tx[..]) != 0 -> 20,
+        |allocation|::send(@mutable session, 71, 2, @data_id, "before", @mutable outgoing[..]) != 0 -> 14,
+        !blocks? control(route, socket, @mutable session, key, |wire|::REFRESH, 600, 3) -> 15,
+        !blocks? control(route, socket, @mutable session, key, |wire|::PERMISSION, 0, 4) -> 16,
+        |allocation|::send(@mutable session, 72, 5, @data_id, "denied", @mutable outgoing[..]) != 0 -> 17,
+        !blocks? relay(route, socket, peer, @mutable session, @data_id) -> 18,
+        !blocks? control(route, socket, @mutable session, key, |wire|::REFRESH, 0, 6) -> 19,
+        !session.closed || |allocation|::send(@mutable session, 71, 7, @data_id, "after", @mutable outgoing[..]) != 0 -> 20,
         _ -> 0
     };
     result
 }
 
 machine relay(
+    route: Route,
     socket: @mutable |net|::DatagramSocket,
     peer: @mutable |net|::DatagramSocket,
     session: @mutable |allocation|::Session,
@@ -164,31 +234,37 @@ machine relay(
 ) -> bool8
     blocks?
 {
-    mutable tx: [u8; 4096];
-    mutable rx: [u8; 4097];
-    let message_length: u64 = |allocation|::send(session, 71, 5, data_id, "cathedral", @mutable tx[..]);
-    let sent: bool8 = message_length > 0 && message_length <= 4096 && blocks? send(socket, 30635, @tx[..message_length]);
-    let delivered: bool8 = sent && blocks? receive(peer, session.relayed.port, @mutable rx) == 9 && @rx[..9] == "cathedral";
-    let count: u64 = match delivered && blocks? send(peer, session.relayed.port, "reply") {
-        true -> blocks? receive(socket, 30635, @mutable rx),
+    mutable outgoing: [u8; 4096];
+    mutable incoming: [u8; 4097];
+    let message_length: u64 = |allocation|::send(session, 71, 5, data_id, "cathedral", @mutable outgoing[..]);
+    let sent: bool8 = message_length > 0 && message_length <= 4096 && blocks? send(route.control_family, socket, 30635, @outgoing[..message_length]);
+    let delivered: bool8 = sent && blocks? receive(route.relay_family, peer, session.relayed.port, @mutable incoming) == 9 && @incoming[..9] == "cathedral";
+    let count: u64 = match delivered && blocks? send(route.relay_family, peer, session.relayed.port, "reply") {
+        true -> blocks? receive(route.control_family, socket, 30635, @mutable incoming),
         false -> 0
     };
     let denied: bool8 = match count > 0 && count <= 4096 {
         true -> {
-            let rollback: |wire|::Span = |allocation|::receive(session, 71, 4, @rx[..count]);
-            let expired: |wire|::Span = |allocation|::receive(session, 71, 304, @rx[..count]);
-            let revoked: |wire|::Span = |allocation|::receive(session, 70, 5, @rx[..count]);
+            let rollback: |wire|::Span = |allocation|::receive(session, 71, 4, @incoming[..count]);
+            let expired: |wire|::Span = |allocation|::receive(session, 71, 304, @incoming[..count]);
+            let revoked: |wire|::Span = |allocation|::receive(session, 70, 5, @incoming[..count]);
             session.peer.port = 30638;
-            let unrelated: |wire|::Span = |allocation|::receive(session, 71, 5, @rx[..count]);
+            let unrelated: |wire|::Span = |allocation|::receive(session, 71, 5, @incoming[..count]);
             session.peer.port = 30637;
-            rollback.start == 0 && expired.start == 0 && revoked.start == 0 && unrelated.start == 0
+            session.peer.family = match route.relay_family == 1 {
+                true -> 2,
+                false -> 1
+            };
+            let other_family: |wire|::Span = |allocation|::receive(session, 71, 5, @incoming[..count]);
+            session.peer.family = route.relay_family;
+            other_family.start == 0 && rollback.start == 0 && expired.start == 0 && revoked.start == 0 && unrelated.start == 0
         },
         false -> false
     };
     let payload: |wire|::Span = match denied && count > 0 && count <= 4096 {
-        true -> |allocation|::receive(session, 71, 5, @rx[..count]),
+        true -> |allocation|::receive(session, 71, 5, @incoming[..count]),
         false -> |wire|::Span { .. }
     };
     let offset: u64 = payload.start;
-    offset > 0 && offset <= 4091 && payload.length == 5 && @rx[offset..offset + 5] == "reply"
+    offset > 0 && offset <= 4091 && payload.length == 5 && @incoming[offset..offset + 5] == "reply"
 }

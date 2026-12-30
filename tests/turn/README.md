@@ -1,0 +1,27 @@
+# TURN peer and replay
+
+Run `make -f tests/turn/Makefile check` with the [client prerequisites](../../clients/turn/).
+Each loopback route exercises a separate authenticated allocation, lifetime
+refresh, single peer permission, request and reply, and explicit deletion.
+A valid response with a mismatched control or relay family must leave the
+transaction pending. The fixture uses public, disposable test credentials.
+
+| Client port | Control address | Relay and independent peer address |
+| --- | --- | --- |
+| 30636 | 127.0.0.1 | 127.0.0.1 |
+| 30638 | ::1 | ::1 |
+| 30640 | 127.0.0.1 | ::1 |
+| 30642 | ::1 | 127.0.0.1 |
+
+`dual.pcap.gz` contains only the synthetic client and coturn 4.6.1 server
+datagrams on UDP 30635. In a private network namespace with only loopback
+enabled, run the Network capture tool with `--loopback 30635 64 4` before
+`make -f tests/turn/Makefile exercise` after building `program`. The timer
+ends capture after the four exchanges. Compress standard output with
+`gzip -n`. Relay ports, timestamps and server challenges vary by run.
+Never enable loopback relay in an exposed server.
+
+Run `make -f tests/turn/Makefile replay` offline with gzip, awk and TShark
+to check the 48 frame sequence, XOR addresses, requested families, ports
+and lifetimes. Frames 13, 21 and 22 also supply byte vectors for the
+[wire tests](../../protocols/turn/tests.omg).
