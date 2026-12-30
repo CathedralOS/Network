@@ -12,12 +12,20 @@ make -j2 verify
 make source-check
 ```
 
-The [e149d9d](https://github.com/CathedralOS/Network/commit/e149d9d0e4d253fa9c3ede4704d66c3c4fafae68)
-source tree passed 448 native/Psi comparisons from 52 test roots and
-55 source checks with Omega b74e4359 and Cathedral a7e77ec6. The Cathedral adapter and replay require
+The [dd5dc52](https://github.com/CathedralOS/Network/commit/dd5dc52e72aea638b4b2d915c3fa0973ecd321dc)
+source tree passed 502 native/Psi comparisons from 56 test roots and
+60 source checks with Omega b74e4359 and Cathedral a7e77ec6. The Cathedral adapter and replay require
 the sibling Cathedral checkout. Use `make test` for the standalone roots.
 The compiler verifies the source graphs separately. Per-root logs are in
 `build/check/<path>/results.log`. A root with no comparisons fails.
+
+The same checkout passed `make -f tests/differential/Makefile` with
+TShark 4.4.19. The CLI listed 232 field definitions and 325 filter
+entries. Of those fields the [numeric map](../tests/differential/fields.tsv)
+explicitly compares 197 names in 65 packet rows. Separate checks cover
+streams, including TLS records across conversations, and do not contribute
+to that packet coverage count. The list lengths are discoverability
+metrics. They do not measure protocol correctness or filter compatibility.
 
 The verification target also checks formatting, local UDP and TCP examples,
 expected CLI output, [deterministic replay](../tests/replay/) and the
@@ -92,6 +100,12 @@ Use trusted dependencies. Do not substitute a live public peer.
   exact 11 connections and matching closes, including TLS failures.
 - [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run
   `make -f tests/racing/Makefile trace` with strace to count connects and closes.
+- [WebSocket origin identity](../hosted/wss/) uses five websocketd
+  servers. `make -f tests/wss/Makefile trace` checks numeric peers,
+  connection counts, certificate failures and close accounting.
+- [MQTT](../clients/mqtt/) uses a local Mosquitto broker and an
+  independent subscriber. The [inspector](../tools/inspect/) compares
+  all 14 control packet types in a separate loopback capture.
 - [TURN](../clients/turn/) uses the classic authenticated IPv4 UDP
   profile with coturn. Run `make -f tests/turn/Makefile` on Linux with
   unshare and iproute2. Its isolated namespace has only loopback.
@@ -104,6 +118,9 @@ Use trusted dependencies. Do not substitute a live public peer.
 - [Large-stream comparison](../benchmarks/capture/) checks offsets above
   4 GiB, timestamps and reader peak memory. Run
   `make -f benchmarks/capture/Makefile compare` with GNU time.
+- [Streaming TLS](../benchmarks/capture/) uses
+  `make -f benchmarks/capture/Makefile records` to compare 1,024 records
+  with TShark and `large-records` to check the final event beyond 4 GiB.
 - [Small packets](../benchmarks/capture/) use `make -f benchmarks/capture/Makefile mixed`
   with mergecap, TShark and GNU time. See the benchmark for session resets
   and the default-settings timeout on artificial repetition.
@@ -122,6 +139,10 @@ Use trusted dependencies. Do not substitute a live public peer.
   checks retransmission, payload and FIN exchange on the same historical pair.
   [Mixed-revision guest](../tests/cathedral_guest/userspace.md) exercises
   the newer application with compatibility edits on the older kernel.
+- [Current-kernel Cathedral](../examples/cathedral/) builds a staged
+  guest with the documented compatibility patch. The successful and
+  refused DNS answers have separate capture fixtures. Replaying these
+  inputs in CI does not boot the guest.
 - [Windowed TCP](../endpoints/tcp_window/interop.md) describes the
   independent smoltcp exchange. The committed tests replay its segments.
 - [Chromatic](https://github.com/CathedralOS/Chromatic/pull/116) pins the
