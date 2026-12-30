@@ -5,6 +5,7 @@ use {omega}/language/core/collections/slice.omg;
 use decoding.omg;
 use headers.omg;
 use model.omg;
+use streaming/source.omg;
 use streaming/operation.omg;
 use provider.omg;
 use request.omg;
@@ -24,7 +25,9 @@ machine valid_transfer(
         && options.total_ms > 0 && options.total_ms <= 300000 && options.max_encoded <= 67108864 && options.max_decoded <= 268435456
 }
 
-machine start_transfer(
+machine start_transfer<Input, const Reader: |source|::Producer<Input>>(
+    input: @mutable Input,
+    length: u64,
     transfer: @mutable |stream_state|::TransferState,
     grant: @[u8],
     method: u8,
@@ -42,10 +45,9 @@ machine start_transfer(
     mutable anchors: [u8; 4096];
     let target_url: |url|::Target = |url|::prepare(origin);
 
-    let valid: bool8 = valid_transfer(options, method, payload) && |request|::canonical(@target_url, origin) && target_url.tls && |slice|::bytes_equal(
-        grant,
-        origin
-    ) && |request|::prepare_uri(origin, path, @mutable uri) && |request|::prepare_trust(trust_file, @mutable anchors);
+    let uploading: bool8 = length <= 268435456 && payload.length == 0 && (method == |model|::POST || method == |model|::PUT);
+    let valid: bool8 = (length == 0 || uploading) && valid_transfer(options, method, payload) && |request|::canonical(@target_url, origin) && target_url.tls
+        && |slice|::bytes_equal(grant, origin) && |request|::prepare_uri(origin, path, @mutable uri) && |request|::prepare_trust(trust_file, @mutable anchors);
 
     let status: u8 = match valid {
         false -> |model|::REFUSED,
@@ -55,7 +57,7 @@ machine start_transfer(
                 true -> |model|::UNAVAILABLE,
                 false -> {
                     |provider|::Async::push(transfer.context);
-                    begin_transfer(transfer, @uri, @anchors, options, payload, response, headers)
+                    begin_transfer::<Input, Reader>(input, length, transfer, @uri, @anchors, options, payload, response, headers)
                 }
             }
         }
@@ -63,7 +65,9 @@ machine start_transfer(
     status
 }
 
-machine begin_transfer(
+machine begin_transfer<Input, const Reader: |source|::Producer<Input>>(
+    input: @mutable Input,
+    length: u64,
     transfer: @mutable |stream_state|::TransferState,
     uri: @[u8; 8192],
     anchors: @[u8; 4096],
@@ -90,7 +94,8 @@ machine begin_transfer(
     let status: u8 = match {
         transfer.session == 0 || transfer.token == 0 || transfer.queue == 0 || transfer.message == 0 -> |model|::UNAVAILABLE,
         anchors[0] != 0 && db == 0 -> |model|::TRUST_FAILED,
-        !prepare_upload(transfer.message, options, payload) -> |model|::UNAVAILABLE,
+        (length == 0 && !prepare_upload(transfer.message, options, payload)) || (length != 0 && !|decoding|::negotiate(transfer.message)) ->
+            |model|::UNAVAILABLE,
         _ -> {
             |provider|::Provider::proxy(transfer.session, 0);
             |provider|::Provider::timeout(transfer.session, 1 + (options.total_ms / 1000));
@@ -102,8 +107,8 @@ machine begin_transfer(
             let start: u64 = |provider|::Streaming::monotonic();
             transfer.deadline = start +| ((options.total_ms as u64) * 1000);
             let sent: u8 = match |provider|::Provider::session_proxy(transfer.session) == 0 {
-                true -> |operation|::run_with_deadline(transfer, options.header_ms, |model|::HEADER_TIMEOUT),
-                false -> |model|::UNAVAILABLE
+                true -> |operation|::run_with_deadline::<Input,
+                Reader>(input, length, options.media, transfer, options.header_ms, |model|::HEADER_TIMEOUT), false -> |model|::UNAVAILABLE
             };
             match {
                 sent != |model|::OK -> sent,
@@ -200,11 +205,12 @@ machine next_part(
 ) -> u8
     terminates?
 {
+    mutable empty: u64;
     transfer.decoder.produced = 0;
     let read: u8 = match {
         |provider|::Streaming::monotonic() >= transfer.deadline -> |model|::TOTAL_TIMEOUT,
-        |decoding|::needs_input(@transfer.decoder) -> |operation|::run_with_deadline(transfer, options.idle_ms, |model|::IDLE_TIMEOUT),
-        _ -> |model|::OK
+        |decoding|::needs_input(@transfer.decoder) -> |operation|::run_with_deadline::<u64,
+        |source|::Buffered>(@mutable empty, 0, 0, transfer, options.idle_ms, |model|::IDLE_TIMEOUT), _ -> |model|::OK
     };
     transition read == |model|::OK {
         true -> |decoding|::decode(@mutable transfer.decoder, options.max_encoded),

@@ -9,7 +9,7 @@ from the caller to its cleanup.
   [buffered.omg](buffered.omg) owns the send, bounded read and release.
 - `batch` enters [batch.omg](batch.omg). A shared deadline cancels jobs.
   Each pending completion must be finished before its queue is freed.
-- `stream` brackets consumer calls with start and end in
+- `stream` and `upload` bracket consumer calls with start and end in
   [transfer.omg](streaming/transfer.omg). Follow
   [operation.omg](streaming/operation.omg) for deadlines and completion.
 
@@ -285,6 +285,41 @@ uses direct HTTPS, no shared credentials and no automatic redirects.
 Authorize the method separately even on the same origin. A redirect
 requires a new policy decision including whether the method and body
 may be sent again. Failure, cancellation or timeout cannot undo a write.
+
+### Incremental upload
+
+Call `fetch.upload::<Input, State, Reader, Sink>` with the same grant,
+request, trust and Transfer parameters as `stream`. Replace the payload
+with a byte count from 1 to 268,435,456 and a mutable Input. Pass the
+mutable response State last. Use POST or PUT with BINARY, TEXT or JSON.
+Use the slice API for empty bodies and DNS.
+
+Implement [Producer](streaming/source.omg) on the request side. The
+synchronous `produce` call receives the next offset and a mutable window
+of up to 8192 bytes. Write the next prefix and return its length. A short
+prefix advances the offset. Zero cancels the upload. An oversized count
+returns LIMIT. The producer runs only after grant and bounds checks.
+It may prepare bytes locally before the handshake completes. A call
+does not indicate delivery. Keep producer work bounded, since the
+deadline cannot preempt application code. The header deadline includes
+the upload. A cancellation or error may leave a partial write on the
+server. Never replay a write automatically.
+
+The private GLib context watches a local socket pair for writable space
+and feeds a buffered GIO input stream. The application retains ownership
+of both states. No native callback retains their addresses. This costs a
+kernel socket buffer, GIO worker resources and a fixed Omega window.
+A short local send fails the operation. A response before local input
+is complete also fails. Both cancellation and timeout drain the pending
+send before freeing its queue.
+
+The streaming suite checks a 1,048,583-byte nginx WebDAV PUT by SHA-256
+and a byte-for-byte nghttpd HTTP/2 POST echo. Both bodies repeat octets
+0 through 250, ending with a seven-byte producer window. A stopped
+loopback peer must trigger HEADER_TIMEOUT while the producer has supplied
+at most 1 MiB of a declared 256 MiB. The fixture covers grant and size
+refusal before the producer runs, cancellation on call four, and a
+producer returning more than its window.
 
 ### Delivery contract
 

@@ -1,0 +1,211 @@
+// The producer runs synchronously on the caller's stack. Only GLib objects
+// cross the callback boundary. A consumer can share no pointers with GIO.
+use provider.omg;
+use model.omg;
+use streaming/state.omg as stream_state;
+use {omega}/language/core/collections/slice.omg;
+
+public trait Producer<Input> {
+    machine produce(
+        input: @mutable Input,
+        offset: u64,
+        window: @mutable [u8]
+    ) -> u64
+        reaches none;
+}
+
+// The normal byte-slice API never reads from an incremental source.
+Buffered satisfies Producer<u64> {
+    machine produce(
+        input: @mutable u64,
+        offset: u64,
+        window: @mutable [u8]
+    ) -> u64
+        reaches none
+    {
+        0
+    }
+}
+
+data Channel {
+    active: bool8;
+    writer: i32;
+    watch: u64;
+    signals: u64;
+    length: u64;
+    sent: u64;
+}
+
+machine open(
+    c: @mutable Channel,
+    message: u64,
+    length: u64,
+    media: u8
+) -> bool8 {
+    mutable fds: [i32; 2];
+    // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC.
+    let created: bool8 = |provider|::Pipe::pair(1, 0x80001, 0, @mutable fds) == 0;
+    let reader: u64 = match created {
+        true -> |provider|::Pipe::input(fds[0], 1),
+        false -> 0
+    };
+    // Keep the blocking reader behind GIO's buffered async interface.
+    // A raw pollable GUnixInputStream can trip libsoup 3.6.5's
+    // data_source_poll assertion during a flow-controlled HTTP/2 POST.
+    let wrapped: u64 = match reader != 0 {
+        true -> |provider|::Pipe::buffer(reader),
+        false -> 0
+    };
+    let ok: bool8 = match {
+        !created -> false,
+        reader == 0 -> {
+            _ = |provider|::Pipe::close(fds[0]);
+            _ = |provider|::Pipe::close(fds[1]);
+            false
+        },
+        _ -> {
+            c.writer = fds[1];
+            c.active = true;
+            c.length = length;
+            c.watch = |provider|::Pipe::watch(c.writer, 4);
+            c.signals = |provider|::Async::queue();
+            mutable kind: [u8; 32];
+            let valid: bool8 = match media {
+                |model|::TEXT -> |slice|::copy_bytes_range("text/plain", @mutable kind[..], 0, 0, 10),
+                |model|::JSON -> |slice|::copy_bytes_range("application/json", @mutable kind[..], 0, 0, 16),
+                _ -> |slice|::copy_bytes_range("application/octet-stream", @mutable kind[..], 0, 0, 24)
+            };
+            match wrapped != 0 && valid && length <= 268435456 && c.watch != 0 && c.signals != 0 {
+                true -> {
+                    |provider|::Pipe::body(message, @kind, wrapped, length as i64);
+                    |provider|::Pipe::observe::<|provider|::Notify::writable>(c.watch, c.signals, 0);
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    |provider|::unref(wrapped);
+    |provider|::unref(reader);
+    ok
+}
+
+machine close(
+    c: @mutable Channel
+) {
+    match c.watch != 0 {
+        true -> {
+            |provider|::Async::destroy(c.watch);
+            |provider|::Async::free_timer(c.watch);
+            c.watch = 0;
+        },
+        false -> {}
+    };
+    match c.signals != 0 {
+        true -> {
+            |provider|::Async::free_queue(c.signals);
+            c.signals = 0;
+        },
+        false -> {}
+    };
+    match c.active {
+        true -> {
+            _ = |provider|::Pipe::close(c.writer);
+            c.active = false;
+        },
+        false -> {}
+    };
+}
+
+machine feed<Input, const Reader: Producer<Input>>(
+    input: @mutable Input,
+    c: @mutable Channel
+) -> u8 {
+    let remaining: u64 = c.length -| c.sent;
+    let window: u64 = match remaining < 8192 {
+        true -> remaining,
+        false -> 8192
+    };
+    mutable bytes: [u8; 8192];
+    let n: u64 = Reader::produce(input, c.sent, @mutable bytes[..window]);
+    // One writer, one bounded nonblocking send per POLLOUT wakeup. Never
+    // replay an application chunk after a short write or a provider error.
+    let result: u8 = match {
+        n == 0 -> |model|::CANCELLED,
+        n > window || n > 8192 -> |model|::LIMIT,
+        |provider|::Pipe::write(c.writer, @bytes, n, 0x4040) != (n as i64) -> |model|::FAILED,
+        _ -> {
+            c.sent = c.sent +| n;
+            |model|::OK
+        }
+    };
+    result
+}
+
+machine drive<Input, const Reader: Producer<Input>>(
+    input: @mutable Input,
+    c: @mutable Channel,
+    t: @mutable |stream_state|::TransferState,
+    refusal: u8
+) -> u8
+    terminates?
+{
+    _ = |provider|::Async::step(t.context, 1);
+    let result: u64 = |provider|::Async::take(t.queue);
+    let status: u8 = match {
+        result != 0 -> {
+            t.stream = |provider|::Async::finish_send(t.session, result, 0);
+            |provider|::unref(result);
+            match t.stream != 0 && c.sent == c.length {
+                true -> |model|::OK,
+                false -> |model|::FAILED
+            }
+        },
+        !c.active -> 0,
+        |provider|::Async::cancelled(t.token) != 0 -> |model|::CANCELLED,
+        |provider|::Async::take(c.signals) == 0 -> 0,
+        _ -> {
+            let written: u8 = feed::<Input, Reader>(input, c);
+            match written == |model|::OK {
+                true -> 0,
+                false -> written
+            }
+        }
+    };
+    match status != 0 || c.sent == c.length {
+        true -> close(c),
+        false -> {}
+    };
+    match status != 0 && result == 0 {
+        true -> |provider|::Async::cancel(t.token),
+        false -> {}
+    };
+    transition {
+        result != 0 && refusal != 0 -> refusal,
+        result != 0 -> status,
+        status != 0 -> drive::<Input,
+        Reader>(input, c, t, status), _ -> drive::<Input,
+        Reader>(input, c, t, refusal)
+    }
+}
+
+machine send<Input, const Reader: Producer<Input>>(
+    input: @mutable Input,
+    t: @mutable |stream_state|::TransferState,
+    length: u64,
+    media: u8
+) -> u8
+    terminates?
+{
+    mutable c: Channel;
+    let ok: bool8 = open(@mutable c, t.message, length, media) && |provider|::Async::attach(c.watch, t.context) != 0;
+    let status: u8 = match ok {
+        false -> |model|::UNAVAILABLE,
+        true -> {
+            |provider|::Async::start_send::<|provider|::Dispatch::ready>(t.session, t.message, 0, t.token, t.queue);
+            drive::<Input, Reader>(input, @mutable c, t, 0)
+        }
+    };
+    close(@mutable c);
+    status
+}
