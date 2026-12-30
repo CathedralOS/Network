@@ -15,6 +15,9 @@ the service queue. One retry adds four bytes to each outgoing capture.
 In `lost`, four admitted bytes never reach TAP. Linux echoes each
 delivered byte exactly once.
 
+For loss without Router Advertisements withdrawing a route, see
+[the silent router test](silent.md).
+
 ## Replay without a device
 
 From the Network root, run

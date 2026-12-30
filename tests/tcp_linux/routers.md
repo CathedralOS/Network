@@ -6,8 +6,9 @@ through the selected interface. The same experiment with an incorrect
 Ethernet source for the second router must stop before sending UDP.
 
 The [TCP handover](handover.md) uses the same two routers and one socket
-through loss and sequence wrap. The replay target below covers its two
-traces as well as the UDP pair.
+through loss and sequence wrap. A [separate case](silent.md) blocks
+neighbor probes without withdrawing routes. The replay target below
+covers all six traces.
 
 ## Follow the decisions
 

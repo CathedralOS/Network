@@ -71,7 +71,9 @@ tests through the adapter.
 
 ## Two IPv6 default routers
 
-For a trusted provider with two approved IPv6 default routes, call
+The [Linux test](../../tests/tcp_linux/silent.md) keeps one stream
+through missed neighbor probes or terminates it when neither router
+answers. To use the same policy, call
 `routed.enable_failover` once on the fresh context before opening channels.
 Supply a [Pair](gateways.omg) with the full local link, two distinct
 default route IDs, their respective link-local IPv6 and unicast MAC
