@@ -442,11 +442,20 @@ independent of field ID or catalog position.
 `WEBSOCKET2`, which also admits `WEBSOCKET` and `HTTP2` fields. Event
 IDs 1856–1858 identify tunnel kind, enabling packet and reset code.
 
+[RESP2](../../tools/inspect/guides/resp.md) uses `RESP` for event IDs
+2048–2064. Application field codes are local to the decoder. The
+[adapter](../../tools/inspect/views/events/resp.omg) maps those codes
+to the display catalog only after a complete validated message.
+
 `observed.omg` defines optional values from a single completed stream
 event. Supply them in `display.Context.observed` with the packet and
 capture metadata for the event's final byte. Check `Program.scope` and
-`Columns.scope` before execution. Both use a `u16` mask. Zero works everywhere. A nonzero bit
-requires the associated dissector. Event names have no packet field ID,
+`Columns.scope` before execution. Both are `u16` values. Zero works
+everywhere. The original fifteen low mask bits and their supported
+combinations are unchanged. Values from 0x8000 through 0xfffe identify
+independent application profiles, starting with RESP2. They require an
+exact profile match. The value 0xffff records incompatible requirements.
+It cannot be selected. Event names have no packet field ID,
 occurrence index or frame-relative offset. A present false flag equals
 zero. Absent values fail comparisons, including inequality.
 
@@ -457,8 +466,14 @@ around a token are optional. Only the names in the catalog are valid.
 dissectors. A combined expression retains both scope bits so a single
 profile can reject the mismatch before reading input.
 
-Check `observed.supports(profile, columns.scope | program.scope)` before
-execution. The `proxy` profile accepts both `proxy.*` and `tls.*` fields
+Check `observed.supports(profile, observed.combine(columns.scope, program.scope))`
+before execution. Callers that combine arbitrary scopes with bitwise OR
+should switch to `observed.combine`. OR can turn two unrelated requirements
+into the ID of a third decoder. Checking each scope independently with
+`supports` is also valid. Existing callers that only use the original
+low masks can continue to combine those masks with OR.
+
+The `proxy` profile accepts both `proxy.*` and `tls.*` fields
 on one row. For example, `proxy.target_port=443 && tls.handshake.type=1`
 matches a visible ClientHello after a successful CONNECT to port 443.
 Direct TLS has no proxy metadata, so its profile rejects that query.

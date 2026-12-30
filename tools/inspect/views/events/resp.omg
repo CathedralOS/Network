@@ -1,0 +1,192 @@
+// Keep transport and presentation out of the pure RESP2 decoder.
+use {network_dissector}/tcp.omg;
+use {network_resp_observe}/observe.omg as resp;
+use {network_streams}/extension.omg as stream;
+use {network_streams}/ordered.omg as order;
+use {network_query}/event_schema.omg as schema;
+use {network_query}/stream_fields.omg as field;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {network_statistics}/frequency_index.omg as expanded;
+use {omega}/language/core/authority/process_authority.omg as io;
+use views/events/profile.omg;
+use views/events/report.omg as rendering;
+
+public data Storage {
+    senders: [|stream|::Sender; 8192];
+    readers: [|resp|::State; 8192];
+}
+
+Messages satisfies |profile|::Profile<Storage> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Storage
+    )
+        reaches none
+    {
+        count(storage, @mutable state.tally.statuses, 0)
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Storage,
+        values_index: @mutable [|expanded|::Cell],
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let sender_index: u64 = direction.sender;
+        let peer_index: u64 = direction.peer;
+        let ok: bool8 = match {
+            sender_index >= 8192 || peer_index >= 8192 -> false,
+            report.transport.source.port == report.transport.destination.port -> {
+                storage.senders[sender_index].tcp.status = |order|::UNSUPPORTED;
+                true
+            },
+            _ -> {
+                match (direction.segment.flags & 4) != 0 && storage.senders[peer_index].tcp.status <= |order|::RUNNING {
+                    true -> {
+                        storage.senders[peer_index].tcp.status = |order|::RESET;
+                    },
+                    false -> {}
+                };
+                mutable batch: |stream|::Batch = |stream|::begin(
+                    @mutable storage.senders[sender_index],
+                    direction.segment,
+                    payload.length,
+                    state.port,
+                    direction.from_client
+                );
+                decode(state, storage, values_index, columns, predicate, context, report, frame, payload, sender_index, @mutable batch, payload.length)
+            }
+        };
+        ok
+    }
+}
+
+machine count(
+    storage: @Storage,
+    statuses: @mutable [u64; 14],
+    sender_index: u64
+)
+    terminates by 8192u64 -| sender_index
+{
+    match sender_index < 8192 {
+        true -> {
+            let status_index: u64 = |stream|::status(@storage.senders[sender_index]) as u64;
+            match status_index < 14 {
+                true -> {
+                    statuses[status_index] = statuses[status_index] +| 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        sender_index >= 8192 -> {},
+        _ -> count(storage, statuses, sender_index + 1)
+    }
+}
+
+machine decode(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    sender_index: u64,
+    batch: @mutable |stream|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires sender_index < 8192
+    terminates by budget
+{
+    let message: |stream|::Message = |stream|::next::<|resp|::State, |resp|::Messages>(
+        @mutable storage.senders[sender_index],
+        @mutable storage.readers[sender_index],
+        batch,
+        payload
+    );
+    let ok: bool8 = match message.number != 0 {
+        true -> {
+            state.tally.events = state.tally.events +| 1;
+            state.tally.requests = state.tally.requests +| |profile|::bit(message.client);
+            state.tally.replies = state.tally.replies +| |profile|::bit(!message.client);
+            context.observed = fields(@message);
+            |rendering|::emit_fields(@mutable state.line, @mutable state.tally, values_index, columns, predicate, context, report, frame, "resp", "", "", "")
+        },
+        false -> true
+    };
+    transition {
+        !ok || batch.position >= batch.length -> ok,
+        budget == 0 || message.number == 0 -> false,
+        _ -> decode(state, storage, values_index, columns, predicate, context, report, frame, payload, sender_index, batch, budget - 1)
+    }
+}
+
+machine fields(
+    message: @|stream|::Message
+) -> |event|::Fields {
+    mutable observations: |event|::Fields;
+    |schema|::set(@mutable observations, |field|::RESP_START_PACKET, message.start);
+    |schema|::set(@mutable observations, |field|::RESP_OFFSET, message.offset);
+    |schema|::set(@mutable observations, |field|::RESP_NUMBER, message.number);
+    |schema|::set(@mutable observations, |field|::RESP_LENGTH, message.length);
+    |schema|::set(@mutable observations, |field|::RESP_CLIENT, |profile|::bit(message.client));
+    attach(@mutable observations, @message.evidence, 0);
+    observations
+}
+
+machine attach(
+    observations: @mutable |event|::Fields,
+    evidence: @|tcp|::Step,
+    field_index: u64
+)
+    terminates by |tcp|::CAPACITY -| field_index
+{
+    match field_index < |tcp|::CAPACITY && field_index < evidence.count {
+        true -> {
+            let field: |tcp|::Field = evidence.fields[field_index];
+            |schema|::set(observations, id(field.code), field.value);
+        },
+        false -> {}
+    };
+    transition {
+        field_index >= |tcp|::CAPACITY || field_index >= evidence.count -> {},
+        _ -> attach(observations, evidence, field_index + 1)
+    }
+}
+
+machine id(
+    code: u16
+) -> u16 {
+    transition code {
+        |resp|::TYPE -> |field|::RESP_TYPE,
+        |resp|::ARRAY_LENGTH -> |field|::RESP_ARRAY_LENGTH,
+        |resp|::BULK_LENGTH -> |field|::RESP_BULK_LENGTH,
+        |resp|::SIMPLE_LENGTH -> |field|::RESP_SIMPLE_LENGTH,
+        |resp|::ERROR_LENGTH -> |field|::RESP_ERROR_LENGTH,
+        |resp|::NULL -> |field|::RESP_NULL,
+        |resp|::ITEMS -> |field|::RESP_ITEMS,
+        |resp|::DEPTH -> |field|::RESP_DEPTH,
+        |resp|::BULKS -> |field|::RESP_BULKS,
+        |resp|::BULK_BYTES -> |field|::RESP_BULK_BYTES,
+        |resp|::ERRORS -> |field|::RESP_ERRORS,
+        |resp|::NULLS -> |field|::RESP_NULLS,
+        _ -> 0
+    }
+}

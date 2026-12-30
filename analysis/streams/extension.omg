@@ -1,0 +1,137 @@
+// Bridge ordered TCP segments to pure application decoders. The sender
+// keeps only transport state and message coordinates. Decoder-specific
+// state is supplied separately and belongs to the same direction.
+use ordered.omg as order;
+use {network_dissector}/tcp.omg;
+
+public data Sender {
+    tcp: |order|::State;
+    start: u64;
+    offset: u64;
+    prefix: u64;
+    completed: u64;
+    port: u16;
+    client: bool8;
+}
+
+public data Batch {
+    packet: u64;
+    position: u64;
+    length: u64;
+}
+
+public data Message [copy] {
+    # 1 number: u64;
+    # 2 start: u64;
+    # 3 packet: u64;
+    # 4 offset: u64;
+    # 5 length: u64;
+    # 6 client: bool8;
+    # 7 evidence: |tcp|::Step;
+}
+
+public machine status(
+    sender: @Sender
+) -> u8 {
+    |order|::final_status(@sender.tcp, sender.prefix != 0)
+}
+
+// Supply every segment, including SYN and FIN. Call next repeatedly on
+// exactly the same payload while batch.position < batch.length.
+public machine begin(
+    sender: @mutable Sender,
+    segment: |order|::Segment,
+    length: u64,
+    port: u16,
+    client: bool8
+) -> Batch {
+    let allowed: bool8 = |order|::accept(@mutable sender.tcp, segment, length);
+    let batch: Batch = match {
+        !allowed -> Batch { .. },
+        port == 0 || (sender.port != 0 && (port != sender.port || client != sender.client)) -> {
+            sender.tcp.status = |order|::INVALID;
+            Batch { .. }
+        },
+        _ -> {
+            sender.port = port;
+            sender.client = client;
+            Batch { packet: segment.packet, position: 0, length: length }
+        }
+    };
+    batch
+}
+
+public machine next<State, const Handler: |tcp|::Decoder<State>>(
+    sender: @mutable Sender,
+    state: @mutable State,
+    batch: @mutable Batch,
+    payload: @[u8]
+) -> Message {
+    let position: u64 = batch.position;
+    let result: Message = match {
+        position >= batch.length -> Message { .. },
+        batch.length != payload.length || position >= payload.length || batch.packet == 0 || sender.tcp.status != |order|::RUNNING -> {
+            batch.position = batch.length;
+            sender.tcp.status = |order|::INVALID;
+            Message { .. }
+        },
+        _ -> {
+            let context: |tcp|::Context = |tcp|::Context {
+                port: sender.port,
+                client: sender.client,
+                prefix: sender.prefix
+            };
+            let step: |tcp|::Step = |tcp|::advance::<State, Handler>(state, context, @payload[position..]);
+            apply(sender, batch, step)
+        }
+    };
+    result
+}
+
+machine apply(
+    sender: @mutable Sender,
+    batch: @mutable Batch,
+    step: |tcp|::Step
+) -> Message {
+    let length: u64 = sender.prefix +| step.consumed;
+    let start: u64 = match sender.prefix == 0 {
+        true -> batch.packet,
+        false -> sender.start
+    };
+    let result: Message = match {
+        step.status == |tcp|::Status::Message && length <= 0xffffffffffffffff - sender.offset && sender.completed != 0xffffffffffffffff -> {
+            let completed: u64 = sender.completed + 1;
+            let offset: u64 = sender.offset;
+            sender.completed = completed;
+            sender.offset = offset +| length;
+            sender.prefix = 0;
+            batch.position = batch.position +| step.consumed;
+            Message {
+                number: completed,
+                start: start,
+                packet: batch.packet,
+                offset: offset,
+                length: length,
+                client: sender.client,
+                evidence: step
+            }
+        },
+        step.status == |tcp|::Status::More -> {
+            sender.start = start;
+            sender.prefix = length;
+            batch.position = batch.length;
+            Message { .. }
+        },
+        _ -> {
+            batch.position = batch.length;
+            sender.tcp.status = match step.status {
+                |tcp|::Status::Unsupported -> |order|::UNSUPPORTED,
+                |tcp|::Status::Invalid -> |order|::INVALID,
+                |tcp|::Status::Rejected -> |order|::INVALID,
+                _ -> |order|::LIMIT
+            };
+            Message { .. }
+        }
+    };
+    result
+}

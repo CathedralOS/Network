@@ -1,4 +1,9 @@
-# UDP observations, version 1
+# Extend dissection
+
+Choose [TCP messages](tcp.md) for ordered byte streams or the UDP
+contract below for a single datagram.
+
+## UDP observations, version 1
 
 Import `{network_dissector}/udp.omg`. This pure Omega source contract
 lets a packet consumer add an application decoder without giving it a frame,
