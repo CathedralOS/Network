@@ -258,6 +258,17 @@ machine receive(
     response: @mutable Response,
     body: @mutable [u8]
 ) -> u8 {
+    let outcome: u8 = match metadata(message, response) {
+        true -> read(stream, response, body, 0),
+        false -> LIMIT
+    };
+    outcome
+}
+
+machine metadata(
+    message: u64,
+    response: @mutable Response
+) -> bool8 {
     response.status = Provider::status(message);
     response.version = Provider::version(message);
     response.tls = Provider::protocol(message);
@@ -267,11 +278,7 @@ machine receive(
         "Content-Type",
         @mutable response.content_type
     );
-    let outcome: u8 = match fields {
-        true -> read(stream, response, body, 0),
-        false -> LIMIT
-    };
-    outcome
+    fields
 }
 
 machine header(
@@ -331,4 +338,478 @@ machine read(
         !copied || n > body.length - at || n == 0 -> LIMIT,
         _ -> read(stream, response, body, at + n)
     }
+}
+
+// Native callbacks only receive GObject or GLib-owned pointers. In particular,
+// no pointer into the Omega stack survives an asynchronous registration.
+boundary trait Completion {
+    machine ready(
+        source: u64,
+        result: u64,
+        queue: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+}
+boundary trait Timer {
+    machine fire(
+        token: u64
+    ) -> i32
+        reaches |trust|::ForeignCodeExecution;
+}
+boundary trait Async {
+    machine context(
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine push(
+        context: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine pop(
+        context: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine free_context(
+        context: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine step(
+        context: u64,
+        wait: i32
+    ) -> i32
+        reaches |trust|::ForeignCodeExecution;
+
+    machine timer(
+        ms: u32
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine on_timeout<const Entry: Timer::fire>(
+        timer: u64,
+        native callback action from Entry,
+        data: u64,
+        destroy: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine attach(
+        timer: u64,
+        context: u64
+    ) -> u32
+        reaches |trust|::ForeignCodeExecution;
+
+    machine destroy(
+        timer: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine free_timer(
+        timer: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine queue(
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine free_queue(
+        queue: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine put(
+        queue: u64,
+        value: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine take(
+        queue: u64
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine data_pointer(
+        bytes: u64,
+        size: @mutable u64
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine free_bytes(
+        bytes: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine token(
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine cancel(
+        token: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine cancelled(
+        token: u64
+    ) -> i32
+        reaches |trust|::ForeignCodeExecution;
+
+    machine start_read<const Entry: Completion::ready>(
+        stream: u64,
+        size: u64,
+        priority: i32,
+        token: u64,
+        native callback action from Entry,
+        queue: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine finish_read(
+        stream: u64,
+        result: u64,
+        error: u64
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine retain(
+        object: u64
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine start_send<const Entry: Completion::ready>(
+        session: u64,
+        message: u64,
+        priority: i32,
+        token: u64,
+        native callback action from Entry,
+        queue: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine finish_send(
+        session: u64,
+        result: u64,
+        error: u64
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine connection(
+        message: u64
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+}
+Dispatch satisfies Completion {
+    machine ready(
+        source: u64,
+        result: u64,
+        queue: u64
+    )
+        reaches |trust|::ForeignCodeExecution
+    {
+        Async::put(queue, Async::retain(result));
+    }
+}
+Deadline satisfies Timer {
+    machine fire(
+        token: u64
+    ) -> i32
+        reaches |trust|::ForeignCodeExecution
+    {
+        Async::cancel(token);
+        0
+    }
+}
+
+public const CANCELLED: u8 = 7;
+
+public data Job {
+    path: [u8; 4096];
+    size: u64;
+    response: Response;
+    connection: u64;
+    bytes: [u8; 65536];
+}
+
+data Pending {
+    message: u64;
+    stream: u64;
+    queue: u64;
+    used: u64;
+}
+
+data Group {
+    session: u64;
+    token: u64;
+    context: u64;
+    pending: [Pending; 8];
+}
+
+// All accepted jobs share one explicitly authorized HTTPS origin and a
+// total transfer deadline. A fresh private context excludes other users'
+// application callbacks. Completion is drained even on cancellation.
+public machine batch(
+    grant: @[u8],
+    origin: @[u8],
+    trust_file: @[u8],
+    timeout_ms: u32,
+    jobs: @mutable [Job]
+) -> u8
+    blocks?
+    terminates?
+    reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable anchors: [u8; 4096];
+    let valid: bool8 = jobs.length > 0 && jobs.length <= 8 && timeout_ms > 0 && timeout_ms <= 300000 && origin.length > 8 && origin.length <= 512
+        && |slice|::bytes_equal(grant, origin) && |slice|::bytes_equal(@origin[..8], "https://") && authority(origin, 8) && trust_file.length < 4096
+        && |obs|::no_nul(trust_file) && (trust_file.length == 0 || trust_file[0] == 47) && |slice|::copy_bytes_range(
+        trust_file,
+        @mutable anchors[..],
+        0,
+        0,
+        trust_file.length
+    );
+    let result: u8 = match valid {
+        true -> run(origin, @anchors, timeout_ms, jobs),
+        false -> REFUSED
+    };
+    result
+}
+
+machine run(
+    origin: @[u8],
+    anchors: @[u8; 4096],
+    timeout_ms: u32,
+    jobs: @mutable [Job]
+) -> u8
+    terminates?
+{
+    mutable group: Group;
+    let ctx: u64 = Async::context();
+    group.context = ctx;
+    let ok: u8 = match ctx == 0 {
+        true -> UNAVAILABLE,
+        false -> {
+            Async::push(ctx);
+            group.session = Provider::session();
+            group.token = Async::token();
+            let timer: u64 = Async::timer(timeout_ms);
+            let db: u64 = match anchors[0] == 0 {
+                true -> 0,
+                false -> Provider::database(anchors, 0)
+            };
+            let outcome: u8 = match {
+                group.session == 0 || group.token == 0 || timer == 0 -> UNAVAILABLE,
+                anchors[0] != 0 && db == 0 -> TRUST_FAILED,
+                _ -> {
+                    Provider::proxy(group.session, 0);
+                    Provider::timeout(group.session, 1 + (timeout_ms / 1000));
+                    match db != 0 {
+                        true -> Provider::trust_store(group.session, db),
+                        false -> {}
+                    };
+                    Async::on_timeout::<Deadline::fire>(timer, group.token, 0);
+                    match Async::attach(timer, ctx) != 0 {
+                        false -> UNAVAILABLE,
+                        true -> {
+                            submit(@mutable group, origin, jobs, 0);
+                            drive(@mutable group, jobs);
+                            OK
+                        }
+                    }
+                }
+            };
+            match timer != 0 {
+                true -> {
+                    Async::destroy(timer);
+                    Async::free_timer(timer);
+                },
+                false -> {}
+            };
+            unref(group.session);
+            unref(group.token);
+            unref(db);
+            Async::pop(ctx);
+            Async::free_context(ctx);
+            outcome
+        }
+    };
+    ok
+}
+
+machine submit(
+    group: @mutable Group,
+    origin: @[u8],
+    jobs: @mutable [Job],
+    i: u64
+)
+    requires i <= 8
+    terminates by 8u64 - i
+{
+    match i < 8 && i < jobs.length {
+        true -> begin(group.session, group.token, @mutable group.pending[i], origin, @mutable jobs[i]),
+        false -> {}
+    };
+    transition {
+        i >= 8 || i >= jobs.length -> {},
+        _ -> submit(group, origin, jobs, i + 1)
+    }
+}
+
+machine begin(
+    session: u64,
+    token: u64,
+    pending: @mutable Pending,
+    origin: @[u8],
+    job: @mutable Job
+) {
+    mutable fresh: Response;
+    job.response = fresh;
+    job.connection = 0;
+    mutable uri: [u8; 8192];
+    let n: u64 = job.size;
+    let valid: bool8 = n > 0 && n <= 4096 && job.path[0] == 47 && target (@job.path[..n], 0) && |slice|::copy_bytes_range(
+        origin,
+        @mutable uri[..],
+        0,
+        0,
+        origin.length
+    ) && |slice|::copy_bytes_range(@job.path[..], @mutable uri[..], 0, origin.length, n);
+    let method: [u8; 4] = [71, 69, 84, 0];
+    let message: u64 = match valid {
+        true -> Provider::message(@method, @uri),
+        false -> 0
+    };
+    job.response.outcome = match message == 0 {
+        true -> REFUSED,
+        false -> {
+            pending.message = message;
+            pending.queue = Async::queue();
+            Provider::flags(message, 2);
+            Async::start_send::<Dispatch::ready>(session, message, 0, token, pending.queue);
+            0
+        }
+    };
+}
+
+machine drive(
+    group: @mutable Group,
+    jobs: @mutable [Job]
+)
+    terminates?
+{
+    let waiting: bool8 = sweep(group, jobs, 0, false);
+    match waiting {
+        true -> {
+            _ = Async::step(group.context, 1);
+        },
+        false -> {}
+    };
+    transition waiting {
+        true -> drive(group, jobs),
+        false -> {}
+    }
+}
+
+machine sweep(
+    group: @mutable Group,
+    jobs: @mutable [Job],
+    i: u64,
+    waiting: bool8
+) -> bool8
+    requires i <= 8
+    terminates by 8u64 - i
+{
+    let active: bool8 = i < 8 && i < jobs.length && group.pending[i].queue != 0 && advance(
+        group.session,
+        group.token,
+        @mutable group.pending[i],
+        @mutable jobs[i]
+    );
+    transition {
+        i >= 8 || i >= jobs.length -> waiting,
+        _ -> sweep(group, jobs, i + 1, waiting || active)
+    }
+}
+
+machine advance(
+    session: u64,
+    token: u64,
+    p: @mutable Pending,
+    job: @mutable Job
+) -> bool8 {
+    let result: u64 = Async::take(p.queue);
+    let more: bool8 = match result == 0 {
+        true -> true,
+        false -> {
+            let canceled: bool8 = Async::cancelled(token) != 0;
+            let outcome: u8 = match p.stream == 0 {
+                true -> {
+                    p.stream = Async::finish_send(session, result, 0);
+                    match {
+                        p.stream == 0 -> FAILED,
+                        Provider::certificate(p.message) == 0 || Provider::errors(p.message) != 0 -> TRUST_FAILED,
+                        !metadata(p.message, @mutable job.response) -> LIMIT,
+                        _ -> {
+                            job.connection = Async::connection(p.message);
+                            0
+                        }
+                    }
+                },
+                false -> chunk(p, job, result)
+            };
+            unref(result);
+            match !canceled && outcome == 0 {
+                true -> {
+                    Async::start_read::<Dispatch::ready>(p.stream, 2048, 0, token, p.queue);
+                    true
+                },
+                false -> {
+                    job.response.outcome = match canceled {
+                        true -> CANCELLED,
+                        false -> outcome
+                    };
+                    job.response.length = match job.response.outcome == OK {
+                        true -> p.used,
+                        false -> 0
+                    };
+                    unref(p.stream);
+                    unref(p.message);
+                    Async::free_queue(p.queue);
+                    p.queue = 0;
+                    false
+                }
+            }
+        }
+    };
+    more
+}
+
+machine chunk(
+    p: @mutable Pending,
+    job: @mutable Job,
+    result: u64
+) -> u8 {
+    let bytes: u64 = Async::finish_read(p.stream, result, 0);
+    let status: u8 = match bytes == 0 {
+        true -> FAILED,
+        false -> {
+            mutable n: u64;
+            let data: u64 = Async::data_pointer(bytes, @mutable n);
+            mutable scratch: [u8; 2048];
+            let ok: u8 = match {
+                n == 0 -> OK,
+                data == 0 || n > 2048 || Provider::copy(@mutable scratch, data, n) == 0 -> FAILED,
+                !|slice|::copy_bytes_range(@scratch[..], @mutable job.bytes[..], 0, p.used, n) -> LIMIT,
+                _ -> {
+                    p.used = p.used +| n;
+                    0
+                }
+            };
+            Async::free_bytes(bytes);
+            ok
+        }
+    };
+    status
 }

@@ -35,3 +35,9 @@ compare:
 	timeout 10 $(INSPECT) $(D)/tcp.pcap --follow 1 --hex >$(D)/follow.jsonl
 	timeout 10 $(TSHARK) -n -r $(D)/tcp.pcap -T json -e frame.number -e tcp.stream -e frame.len -e frame.cap_len -e tcp.len -e tcp.seq_raw -e tcp.payload -e tcp.srcport >$(D)/follow.tshark
 	jq -ne --slurpfile observed $(D)/follow.jsonl --slurpfile reference $(D)/follow.tshark -f $(SRC)/follow.jq
+	timeout 10 $(TSHARK) -n -r $(D)/mixed.pcap -Y 'ipv6.src == 2001:db8::/32 && (vlan.id || udp.srcport > 1024) && !ipv6.fraghdr.ident' -T fields -e frame.number -e tcp.seq_raw -e udp.srcport >$(D)/mixed.reference.tsv
+	timeout 10 $(INSPECT) $(D)/mixed.pcap --tsv tcp.seq,udp.src_port --where 'ipv6.src == 2001:db8::/32 && (vlan.tci || udp.src_port > 1024) && !ipv6.fragment_id' >$(D)/mixed.actual.tsv
+	tail -n +2 $(D)/mixed.actual.tsv | diff -u $(D)/mixed.reference.tsv -
+	timeout 10 $(TSHARK) -n -r $(D)/dns.pcap -Y 'ip.src == 192.0.2.0/24 && frame contains 65:78:61:6d:70:6c:65 && dns.resp.ttl >= 300' -T fields -e frame.number -e udp.srcport -e dns.resp.ttl >$(D)/dns.reference.tsv
+	timeout 10 $(INSPECT) $(D)/dns.pcap --tsv udp.src_port,dns.answer.ttl --where 'ipv4.src == 192.0.2.0/24 && frame.contains=6578616d706c65 && dns.answer.ttl >= 300' >$(D)/dns.actual.tsv
+	tail -n +2 $(D)/dns.actual.tsv | diff -u $(D)/dns.reference.tsv -

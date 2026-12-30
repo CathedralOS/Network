@@ -1,0 +1,352 @@
+// The ring maps modular sequence numbers directly to cells. Bytes stay
+// live until a cumulative ACK passes them, including partial ACKs.
+use {network_tcp}/serial.omg as seq;
+
+public data Window {
+    first: u32;
+    next: u32;
+    end: u32;
+    bytes: [u8; 4096];
+    peer_window: u16;
+    window_sequence: u32;
+    window_ack: u32;
+    mss: u32;
+    congestion: u32;
+    threshold: u32;
+    credit: u32;
+    duplicates: u8;
+    retry_now: bool8;
+    recovered: bool8;
+    retries: u8;
+    deadline: u64;
+    rto: u64;
+    sampled: bool8;
+    sample_start: u64;
+    sample_end: u32;
+    smoothed: u64;
+    variation: u64;
+}
+
+public machine initialize(
+    w: @mutable Window,
+    first: u32,
+    mss: u32,
+    peer_sequence: u32,
+    peer_window: u16
+)
+    requires mss > 0 && mss <= 536
+{
+    w.first = first;
+    w.next = first;
+    w.end = first;
+    w.peer_window = peer_window;
+    w.window_sequence = peer_sequence;
+    w.window_ack = first;
+    w.mss = mss;
+    w.congestion = mss * 4;
+    w.threshold = 4096;
+    w.rto = 1000;
+}
+
+public machine enqueue(
+    w: @mutable Window,
+    bytes: @[u8]
+) -> u64 {
+    let used: u64 = |seq|::distance(w.first, w.end) as u64;
+    let count: u64 = match bytes.length > 4096 -| used {
+        true -> 4096 -| used,
+        false -> bytes.length
+    };
+    copy(w, bytes, count);
+    w.end = w.end +% ((count & 8191) as u32);
+    count
+
+    machine copy(
+        w: @mutable Window,
+        bytes: @[u8],
+        left: u64
+    )
+        requires left <= bytes.length && left <= 4096
+        terminates by left
+    {
+        transition left == 0 {
+            true -> {},
+            false -> next_byte(w, bytes, left)
+        }
+    }
+
+    machine next_byte(
+        w: @mutable Window,
+        bytes: @[u8],
+        left: u64
+    )
+        requires left <= bytes.length && left <= 4096 && left > 0
+        terminates by left
+    {
+        // Enqueue in reverse order, then advance the frontier exactly once.
+        let i: u64 = left - 1;
+        let index: u64 = ((w.end +% (i as u32)) & 4095) as u64;
+        w.bytes[index] = bytes[i];
+        copy(w, bytes, i)
+    }
+}
+
+public data Piece [copy] {
+    start: u32;
+    count: u32;
+    retransmit: bool8;
+    probe: bool8;
+    expired: bool8;
+}
+
+machine smaller(
+    a: u32,
+    b: u32
+) -> u32 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+public machine poll(
+    w: @mutable Window,
+    now: u64
+) -> Piece {
+    let flight: u32 = |seq|::distance(w.first, w.next);
+    let queued: u32 = |seq|::distance(w.next, w.end);
+    let allowance: u32 = smaller(w.peer_window as u32, w.congestion) -| flight;
+    let fresh: u32 = smaller(smaller(allowance, queued), w.mss);
+    let due: bool8 = w.deadline != 0 && now >= w.deadline;
+    transition {
+        flight == 0 && queued == 0 -> Piece { .. },
+        w.peer_window == 0 -> persist(w, now),
+        flight != 0 && due && w.retries >= 6 -> Piece { expired: true, .. },
+        flight != 0 && (w.retry_now || due) -> retry(w, now, flight, due),
+        fresh > 0 -> send(w, now, fresh, flight),
+        _ -> Piece { .. }
+    }
+
+    machine send(
+        w: @mutable Window,
+        now: u64,
+        n: u32,
+        flight: u32
+    ) -> Piece {
+        let start: u32 = w.next;
+        w.next = w.next +% n;
+        match flight == 0 {
+            true -> {
+                w.deadline = now +| w.rto;
+                w.sampled = true;
+                w.sample_start = now;
+                w.sample_end = w.next;
+            },
+            false -> {}
+        };
+        Piece { start: start, count: n, .. }
+    }
+
+    machine persist(
+        w: @mutable Window,
+        now: u64
+    ) -> Piece {
+        let ready: bool8 = probe_due(w, now);
+        let result: Piece = match ready {
+            false -> Piece { .. },
+            true -> {
+                let repeated: bool8 = w.first != w.next;
+                w.next = match repeated {
+                    true -> w.next,
+                    false -> w.next +% 1
+                };
+                w.sampled = false;
+                Piece {
+                    start: w.first,
+                    count: 1,
+                    retransmit: repeated,
+                    probe: true,
+                    ..
+                }
+            }
+        };
+        result
+    }
+
+    machine retry(
+        w: @mutable Window,
+        now: u64,
+        flight: u32,
+        timeout: bool8
+    ) -> Piece {
+        let size: u32 = smaller(w.mss, w.peer_window as u32);
+        let count: u32 = smaller(flight, size);
+        let floor: u32 = w.mss +| w.mss;
+        w.threshold = match flight / 2 > floor {
+            true -> flight / 2,
+            false -> floor
+        };
+        w.congestion = match timeout {
+            true -> w.mss,
+            false -> w.threshold
+        };
+        w.credit = 0;
+        w.retry_now = false;
+        w.recovered = true;
+        w.sampled = false;
+        w.duplicates = 0;
+        match timeout {
+            true -> {
+                w.retries = w.retries +| 1;
+                w.rto = bounded(w.rto +| w.rto);
+            },
+            false -> {}
+        };
+        w.deadline = now +| w.rto;
+        Piece { start: w.first, count: count, retransmit: true, .. }
+    }
+}
+
+public machine probe_due(
+    w: @mutable Window,
+    now: u64
+) -> bool8 {
+    let ready: bool8 = w.deadline != 0 && now >= w.deadline;
+    match {
+        w.deadline == 0 -> {
+            w.deadline = now +| w.rto;
+        },
+        ready -> {
+            w.rto = bounded(w.rto +| w.rto);
+            w.deadline = now +| w.rto;
+        },
+        _ -> {}
+    };
+    ready
+}
+
+machine bounded(
+    n: u64
+) -> u64 {
+    transition {
+        n < 1000 -> 1000,
+        n > 60000 -> 60000,
+        _ -> n
+    }
+}
+
+machine sample(
+    w: @mutable Window,
+    now: u64
+) {
+    let duration: u64 = now -| w.sample_start;
+    let r: u64 = match duration == 0 {
+        true -> 1,
+        false -> duration
+    };
+    match w.smoothed == 0 {
+        true -> {
+            w.smoothed = r;
+            w.variation = r / 2;
+        },
+        false -> {
+            let difference: u64 = (r -| w.smoothed) | (w.smoothed -| r);
+            w.variation = (w.variation *| 3 +| difference) / 4;
+            w.smoothed = (w.smoothed *| 7 +| r) / 8;
+        }
+    };
+    w.rto = bounded(w.smoothed +| (w.variation *| 4));
+    w.sampled = false;
+}
+
+// Caller has validated the segment against the receive window. Never
+// accept a future ACK. A stale ACK can accompany fresh in-order data.
+public machine acknowledge(
+    w: @mutable Window,
+    sequence: u32,
+    ack: u32,
+    advertised: u16,
+    pure: bool8,
+    now: u64
+) -> bool8 {
+    let flight: u32 = |seq|::distance(w.first, w.next);
+    let advance: u32 = |seq|::distance(w.first, ack);
+    let stale: bool8 = |seq|::before(ack, w.first);
+    let age: u32 = |seq|::distance(ack, w.first);
+    transition {
+        stale -> age <= 65535,
+        advance > flight -> false,
+        _ -> valid(w, sequence, ack, advertised, pure, now, advance)
+    }
+
+    machine valid(
+        w: @mutable Window,
+        sequence: u32,
+        ack: u32,
+        advertised: u16,
+        pure: bool8,
+        now: u64,
+        advance: u32
+    ) -> bool8 {
+        let newer: bool8 = |seq|::before(w.window_sequence, sequence) || (sequence == w.window_sequence && !|seq|::before(ack, w.window_ack));
+        let prior: u16 = w.peer_window;
+        match newer {
+            true -> {
+                w.peer_window = advertised;
+                w.window_sequence = sequence;
+                w.window_ack = ack;
+            },
+            false -> {}
+        };
+        match {
+            advance > 0 -> progress(w, ack, advance, now),
+            prior == 0 && w.peer_window > 0 -> {
+                w.retry_now = w.next != w.first;
+                w.deadline = match w.retry_now {
+                    true -> now +| w.rto,
+                    false -> 0
+                };
+            },
+            w.first != w.next && pure && advertised == prior && prior != 0 && !w.recovered -> {
+                w.duplicates = w.duplicates +| 1;
+                w.retry_now = w.duplicates == 3 || w.retry_now;
+            },
+            _ -> {}
+        };
+        true
+    }
+
+    machine progress(
+        w: @mutable Window,
+        ack: u32,
+        advance: u32,
+        now: u64
+    ) {
+        match w.sampled && !|seq|::before(ack, w.sample_end) {
+            true -> sample(w, now),
+            false -> {}
+        };
+        w.first = ack;
+        w.duplicates = 0;
+        w.retry_now = false;
+        w.retries = 0;
+        w.recovered = false;
+        w.deadline = match ack == w.next {
+            true -> 0,
+            false -> now +| w.rto
+        };
+        let credit: u32 = w.credit +| advance;
+        match {
+            w.congestion < w.threshold -> {
+                w.congestion = smaller(4096, w.congestion +| smaller(advance, w.mss));
+            },
+            credit >= w.congestion -> {
+                w.credit = 0;
+                w.congestion = smaller(4096, w.congestion +| w.mss);
+            },
+            _ -> {
+                w.credit = credit;
+            }
+        };
+    }
+}
