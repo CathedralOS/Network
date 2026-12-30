@@ -90,7 +90,8 @@ Use trusted dependencies. Do not substitute a live public peer.
 - [HTTP/3](../hosted/http3/) uses a pinned quiche build and independent
   ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path,
   expired certificates, concurrent streams on IPv4 and IPv6, independent
-  stream cancellation and explicit same-host Alt-Svc grants.
+  stream cancellation, deferred uploads, zero stream or insufficient
+  header credit, and explicit same-host Alt-Svc grants.
 - [STUN](../clients/stun/) uses coturn with authenticated services disabled,
   bound only to the two loopback addresses. Run `make -f tests/stun/Makefile`.
 - [DNS over TLS](../hosted/dot/) exercises IPv4 and IPv6 with Unbound

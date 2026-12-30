@@ -20,8 +20,10 @@ check:
 	  $(GTLSSERVER) --mime-types-file=mime.types -d public 127.0.0.1 35443 leaf.key leaf.pem >peer.log 2>&1 & peers+=($$!); \
 	  $(GTLSSERVER) --mime-types-file=mime.types -r 1 -d public 127.0.0.1 35444 leaf.key leaf.pem >silent.log 2>&1 & peers+=($$!); \
 	  $(GTLSSERVER) --mime-types-file=mime.types -d public ::1 35443 leaf.key leaf.pem >v6.log 2>&1 & peers+=($$!); \
-	  $(GTLSSERVER) --no-quic-dump --max-data=16384 --max-stream-data-bidi-remote=8192 --mime-types-file=mime.types -d public 127.0.0.1 35446 leaf.key leaf.pem >upload.log 2>&1 & peers+=($$!); \
+	  $(GTLSSERVER) --no-quic-dump --max-streams-bidi=2 --max-data=16384 --max-stream-data-bidi-remote=8192 --mime-types-file=mime.types -d public 127.0.0.1 35446 leaf.key leaf.pem >upload.log 2>&1 & peers+=($$!); \
 	  $(GTLSSERVER) --no-quic-dump --early-response --mime-types-file=mime.types -d public 127.0.0.1 35447 leaf.key leaf.pem >early.log 2>&1 & peers+=($$!); \
+	  $(GTLSSERVER) --no-quic-dump --max-streams-bidi=0 --mime-types-file=mime.types -d public 127.0.0.2 35446 leaf.key leaf.pem >zero.log 2>&1 & peers+=($$!); \
+	  $(GTLSSERVER) --no-quic-dump --max-stream-data-bidi-remote=1 --mime-types-file=mime.types -d public 127.0.0.2 35447 leaf.key leaf.pem >blocked.log 2>&1 & peers+=($$!); \
 	  sleep .3; for pid in "$${peers[@]}"; do kill -0 "$$pid" || { tail -n 10 *.log; exit 1; }; done; \
 	  timeout 30 $(TRACE) ../http3 "$$PWD/ca.pem" </dev/null || { code=$$?; tail -n 12 *.log; exit "$$code"; }; \
 	  grep -F 'stream 0x0 [:method: POST]' upload.log >/dev/null; \
@@ -32,6 +34,10 @@ check:
 	  grep -F 'stream 0xc [content-length: 0]' upload.log >/dev/null; \
 	  grep -E 'frm tx .*MAX_STREAM_DATA.*id=0x0 ' upload.log >/dev/null; \
 	  grep -E 'frm tx .*MAX_DATA\(' upload.log >/dev/null; \
+	  grep -F 'MAX_STREAMS(0x12)' upload.log >/dev/null; \
+	  for peer in zero.log blocked.log; do grep -F 'HANDSHAKE_DONE(' "$$peer" >/dev/null; done; \
+	  test "$$(grep -cF '[:method:' upload.log)" = 4; \
+	  if grep -F '[:method:' zero.log blocked.log; then exit 1; fi; \
 	  awk -f ../../../tests/http3/upload.awk upload.log; \
 	  grep -E 'frm rx .*STOP_SENDING.*id=0x0 .*0x10c' peer.log >/dev/null; \
 	  grep -E 'frm rx .*STOP_SENDING.*id=0x8 .*0x10c' peer.log >/dev/null

@@ -43,15 +43,21 @@ length and response capacity for each entry. Source and peer must both
 be IPv4 or both IPv6. IPv6 permits ::1, 2000::/3 and fc00::/7. There is
 no scope ID for link-local addresses. All URLs must match the same grant.
 Preflight validates the entire batch and the sum of the capacities
-before creating a socket. On establishment the client submits every GET
-before processing response events. The response at index i belongs to
-stream 4*i. Its body starts after the sum of prior **capacities**, even
-when a prior response used fewer bytes.
+before creating a socket. The response at index i belongs to stream
+4*i. Its body starts after the sum of prior **capacities**, even when
+a prior response used fewer bytes.
 
-The deadline and 16 MiB output limit apply to the entire batch. Peer
-stream limits below the request count, blocked submission or any stream
-error fail the batch. Some requests may already have reached the peer.
-The caller must discard the whole output on failure.
+The client submits requests in order as the peer grants stream and
+header credit. A peer that allows one active request at a time can
+serve the full batch on one connection. When quiche cannot queue a
+header block, the client processes the other streams and waits for
+credit under the original deadline. A submitted request is never
+replayed. An upload producer runs only after its headers are queued.
+
+The deadline and 16 MiB output limit apply to the entire batch.
+A stream error or a deadline while waiting for credit fails the batch.
+Some requests may already have reached the peer. The caller must
+discard the whole output on failure.
 
 Use `batch_with_headers` with an additional mutable slice of exactly
 one Block per request to retain final response fields. Give the
@@ -216,7 +222,14 @@ per-stream overflow. The peer must record STOP_SENDING on stream 0
 after a data slice and stream 8 after a response head, both with error
 0x10c. The other two responses finish, including a transfer over 1 MiB. Check the IPv6 response metadata against the
 server's explicit MIME map and file sizes. A short Block slice is refused
-before contact. A late body overflow leaves both Blocks untouched. The whole test has an external timeout.
+before contact. A late body overflow leaves both Blocks untouched.
+
+The upload peer at 127.0.0.1:35446 admits two concurrent streams for four
+requests. The test verifies new MAX_STREAMS credit, the four methods and
+the exact decoded upload bytes. Two peers on 127.0.0.2 complete the
+handshake but permit zero streams (35446) or only one byte of initial
+request stream data (35447). Both must reach the deadline without an
+HTTP request or producer call. The whole test has an external timeout.
 
 ## Same-host Alt-Svc
 
