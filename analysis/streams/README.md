@@ -415,12 +415,22 @@ of Scratch slots throughout a capture. Call `begin` once for each segment
 and `next` with the same entire payload slice until `ready` is false.
 Reset the opposite sender on RST. Check `status` after EOF. Open means the
 last observed record ended at a boundary with no FIN. Partial identifies
-an unfinished record or first hello at EOF or FIN.
+an unfinished record, first hello or started server Certificate at EOF or FIN.
 
 Each sender holds a five-byte record header and counters. A pending first
 handshake can reserve one slot for up to 4096 plaintext bytes across
 32 consecutive records. A completed, failed or abandoned hello releases
 its slot. Exhaustion yields hello status 4 while outer framing continues.
+
+A visible TLS 1.2 ServerHello with X.509 and no compression arms a
+[certificate list cursor](certificate_timeline.omg) for the immediately
+following handshake. Its fixed per-sender counters retain no certificate
+bytes. A list can start in the same record as the hello, span 64 records
+and cross packet boundaries. The completing event carries counts and
+lengths for a framed list. A malformed or oversized list reports only
+status and provenance. This passive observation requires no client-side
+handshake evidence. [Full follow](#follow-a-tls-12-server-certificate-chain)
+checks both hellos, the DER envelopes and complete record streams.
 No other bodies are retained. A later gap cannot retract earlier events.
 
 ## Streaming HTTP/1.1 dissection

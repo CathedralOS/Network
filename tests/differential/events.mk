@@ -16,7 +16,7 @@ tls-events:
 	timeout 10 $(INSPECT) $(D)/event-mid.pcapng --decode tls 38443 | jq -es '.[-1].midstream==1 and .[-1].fin==3'
 	timeout 10 $(EDITCAP) -s 110 $(TLS_INPUT) $(D)/event-cut.pcapng
 	timeout 10 $(INSPECT) $(D)/event-cut.pcapng --decode tls 38443 | jq -es 'length==1 and .[0].truncated==4 and .[0].records==0'
-	timeout 10 $(INSPECT) --filters | jq -es '[.[]|select(.scope=="tls" and .tsv==true)]|length==25'
+	timeout 10 $(INSPECT) --filters | jq -es -f tests/differential/tls-fields.jq
 	for args in '--where tls.record.length' '--tsv tls.handshake.type' '--decode tls 0' '--decode tls 65536' '--decode tls 443 --tsv' '--decode unknown 443' '--decode tls 443 --tsv tls.record.length@offset' '--decode tls 443 --where tls.unknown'; do \
 	  rc=0; timeout 10 $(INSPECT) $(TLS_INPUT) $$args >$(D)/event-bad 2>/dev/null || rc=$$?; test "$$rc" = 2 && test ! -s $(D)/event-bad || exit 1; \
 	done

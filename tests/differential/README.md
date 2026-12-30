@@ -383,6 +383,10 @@ across four records using OpenSSL 3.5.7 and a 512-byte fragment size.
 The test checks the encoded versions, lengths, serial widths, exact DER
 bytes and TCP provenance under a 6 MiB stack. It rejects a TCP gap, invalid
 selections and a malformed second envelope even when selecting the first.
+The separate one-pass cursor compares list sizes, counts and leaf lengths
+with TShark, including replay through `--large`. A damaged DER tag leaves
+opaque framing intact. Inconsistent and oversized length prefixes must
+produce separate summary counters and no completed list fields.
 
 Run `make -f tests/differential/certificate-peer.mk offline` after building
 the inspector. The `live` target recreates the test with temporary keys,

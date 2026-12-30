@@ -93,3 +93,31 @@ verify:
 	cp "$$dir/peer.pcap" "$$dir/broken.pcap"
 	printf '\x31' | dd of="$$dir/broken.pcap" bs=1 seek="$$offset" conv=notrunc status=none
 	refuse 20 "$$dir/broken.pcap" --follow 1 --tls --certificate 1
+
+	# Streaming counts are evidence of opaque wire lengths. They remain
+	# available even when the selected DER envelope would fail inspection.
+	columns='tcp.stream,tls.handshake.certificates_length,tls.handshake.certificate_count,tls.handshake.certificate_leaf_length'
+	for trace in "$$hello" "$$dir/peer.pcap"; do
+	    if test "$$trace" = "$$hello"; then port=38443; else port=18443; fi
+	    timeout 10 $(TSHARK) -n -r "$$trace" -d tcp.port==$$port,tls -Y tls.handshake.certificates_length -T fields -e frame.number -e tcp.stream -e tls.handshake.certificates_length -e tls.handshake.certificate_length |
+	    awk -F'\t' 'BEGIN{OFS="\t"} {count=split($$4,lengths,","); print $$1,$$2,$$3,count,lengths[1]}' >"$$dir/lengths"
+	    test "$$(wc -l <"$$dir/lengths")" = 1
+	    "$${inspect[@]}" "$$trace" --decode tls "$$port" --tsv "$$columns" --where 'tls.handshake.certificate_status=1 && tls.handshake.certificate_count>=1' | tail -n+2 | diff -u "$$dir/lengths" -
+	done
+	"$${inspect[@]}" "$$dir/peer.pcap" --follow 1 --large --decode tls --tsv "$$columns" --where 'tls.handshake.certificate_count=2' | tail -n+2 | diff -u "$$dir/lengths" -
+	"$${inspect[@]}" "$$dir/broken.pcap" --decode tls 18443 --where tls.handshake.certificate_status |
+	jq -es 'length==2 and .[1].certificate_lists==1 and .[0]["tls.handshake.certificate_records"]==4 and .[0]["tls.handshake.certificate_count"]==2 and .[0]["tls.handshake.certificate_start_packet"]<=.[0].packet'
+	# In the synthetic peer the leaf follows the 10-byte list prefix.
+	prefix=$$(od -An -tx1 -N16 -v "$$dir/leaf.der" | tr -d ' \n')
+	offset=$$(od -An -tx1 -v "$$dir/peer.pcap" | tr -d ' \n' | awk -v prefix="$$prefix" '{print (index($$0,prefix)-1)/2}')
+	test "$$offset" -gt 10
+	cp "$$dir/peer.pcap" "$$dir/bad-list.pcap"
+	printf '\x7f' | dd of="$$dir/bad-list.pcap" bs=1 seek="$$((offset-6))" conv=notrunc status=none
+	"$${inspect[@]}" "$$dir/bad-list.pcap" --decode tls 18443 --where tls.handshake.certificate_status |
+	jq -es 'length==2 and .[1].certificate_errors==1 and .[0]["tls.handshake.certificate_status"]==3 and (.[0]|has("tls.handshake.certificate_count")|not)'
+	cp "$$dir/peer.pcap" "$$dir/limit.pcap"
+	printf '\x02' | dd of="$$dir/limit.pcap" bs=1 seek="$$((offset-9))" conv=notrunc status=none
+	result=0
+	"$${inspect[@]}" "$$dir/limit.pcap" --decode tls 18443 --where tls.handshake.certificate_status >"$$dir/limit" 2>"$$dir/limit.err" || result=$$?
+	test "$$result" = 4
+	jq -es 'length==2 and .[1].certificate_limits==1 and .[1].hello_limits==0 and .[0]["tls.handshake.certificate_status"]==4 and (.[0]|has("tls.handshake.certificate_count")|not)' "$$dir/limit"
