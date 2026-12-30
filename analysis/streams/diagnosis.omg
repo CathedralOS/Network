@@ -1,0 +1,178 @@
+// A transport or framing failure stops one sender. HTTP/2 can also
+// produce a finding for one frame without stopping its siblings.
+use ordered.omg as order;
+use recent.omg;
+use h2_exchanges.omg as exchanges;
+use h2_timeline.omg as h2;
+use {network_http2}/hpack.omg;
+use {omega}/language/core/types/reflect.omg;
+
+public data Code [copy] {
+    # 1 case Clear;
+    # 2 case Gap;
+    # 3 case Overlap;
+    # 4 case Midstream;
+    # 5 case Reset;
+    # 6 case Truncated;
+    # 7 case Invalid;
+    # 8 case Unsupported;
+    # 9 case Limit;
+    # 10 case Partial;
+    # 11 case Unpaired;
+    # 12 case Conflict;
+    # 13 case MissingHistory;
+    # 14 case HeaderError;
+    # 15 case HeaderLimit;
+    # 16 case StreamError;
+    # 17 case StreamLimit;
+    # 18 case StreamReset;
+}
+
+public data Finding [copy] {
+    # 1 code: Code;
+    # 2 terminal: bool8;
+    # 3 start_packet: u64;
+    # 4 expected_sequence: u32;
+    # 5 gap_bytes: u64;
+    # 6 stream: u64;
+    # 7 request_packet: u64;
+    # 8 detail: u64;
+}
+
+public machine name(
+    code: Code
+) -> @[u8] {
+    transition code {
+        Code::Clear -> "",
+        Code::Gap -> "sequence_gap",
+        Code::Overlap -> "overlap",
+        Code::Midstream -> "missing_handshake",
+        Code::Reset -> "connection_reset",
+        Code::Truncated -> "truncated_segment",
+        Code::Invalid -> "invalid_framing",
+        Code::Unsupported -> "unsupported_framing",
+        Code::Limit -> "decoder_limit",
+        Code::Partial -> "incomplete_at_fin",
+        Code::Unpaired -> "unpaired_response",
+        Code::Conflict -> "conflicting_overlap",
+        Code::MissingHistory -> "unverified_overlap",
+        Code::HeaderError -> "header_error",
+        Code::HeaderLimit -> "header_limit",
+        Code::StreamError -> "stream_error",
+        Code::StreamLimit -> "stream_limit",
+        Code::StreamReset -> "stream_reset"
+    }
+}
+
+// Query values use the same stable number as serialized evidence.
+public machine number(
+    code: Code
+) -> u64 {
+    mutable result: u64;
+    |reflect|::visit_active_fields::<Code, capture, unexpected>(@code, @mutable result);
+    result
+}
+
+machine capture(
+    result: @mutable u64,
+    info: @|reflect|::CaseInfo
+) {
+    $result = info.stable_number;
+}
+
+machine unexpected<Kind>(
+    result: @mutable u64,
+    info: @|reflect|::FieldInfo,
+    value: @Kind
+) {
+    $result = 0;
+}
+
+machine reason(
+    status: u8,
+    overlap: |recent|::Status
+) -> Code {
+    transition {
+        status == |order|::GAP -> Code::Gap,
+        status == |order|::OVERLAP && overlap == |recent|::Status::Conflict -> Code::Conflict,
+        status == |order|::OVERLAP && overlap == |recent|::Status::Unknown -> Code::MissingHistory,
+        status == |order|::OVERLAP -> Code::Overlap,
+        status == |order|::MIDSTREAM -> Code::Midstream,
+        status == |order|::RESET -> Code::Reset,
+        status == |order|::TRUNCATED -> Code::Truncated,
+        status == |order|::INVALID -> Code::Invalid,
+        status == |order|::UNSUPPORTED -> Code::Unsupported,
+        status == |order|::LIMIT -> Code::Limit,
+        status == |order|::PARTIAL -> Code::Partial,
+        status == |order|::UNPAIRED -> Code::Unpaired,
+        _ -> Code::Clear
+    }
+}
+
+// Pass the actual sender state immediately before and after a packet.
+// A provisional end-of-input status cannot prove which packet failed.
+public machine stopped(
+    before: u8,
+    after: @|order|::State,
+    segment: |order|::Segment,
+    overlap: |recent|::Status,
+    opening: u64
+) -> Finding {
+    let code: Code = reason(after.status, overlap);
+    let sequence: u32 = segment.sequence +% (((segment.flags & 2) >> 1) as u32);
+    let distance: u32 = sequence -% after.expected;
+    let gap: u64 = match code == Code::Gap && distance < 0x80000000 {
+        true -> distance as u64,
+        false -> 0
+    };
+    let start: u64 = match (code == Code::Invalid || code == Code::Unsupported || code == Code::Partial) && opening <= segment.packet {
+        true -> opening,
+        false -> 0
+    };
+    transition {
+        before > |order|::RUNNING || code == Code::Clear -> Finding { code: Code::Clear, .. },
+        _ -> Finding {
+                code: code,
+                terminal: true,
+                start_packet: start,
+                expected_sequence: after.expected,
+                gap_bytes: gap,
+                ..
+            }
+    }
+}
+
+// One finding per frame. A bad header takes precedence over its
+// downstream stream failure. A reset retains its wire error value.
+public machine frame(
+    item: |h2|::Event,
+    exchange: |exchanges|::Finding
+) -> Finding {
+    let code: Code = match {
+        !item.ready -> Code::Clear,
+        item.outcome == |hpack|::LIMIT -> Code::HeaderLimit,
+        item.outcome > |hpack|::OK -> Code::HeaderError,
+        exchange.limit -> Code::StreamLimit,
+        exchange.reset -> Code::StreamReset,
+        exchange.invalid -> Code::StreamError,
+        _ -> Code::Clear
+    };
+    let header: bool8 = code == Code::HeaderError || code == Code::HeaderLimit;
+    let detail: u64 = match {
+        header -> item.outcome as u64,
+        code == Code::StreamReset -> item.frame.value,
+        _ -> 0
+    };
+    let start: u64 = match header && item.first != 0 {
+        true -> item.first,
+        false -> item.start
+    };
+    Finding {
+        code: code,
+        start_packet: start,
+        stream: item.frame.stream,
+        request_packet: exchange.request.packet,
+        detail: detail,
+        ..
+    }
+}

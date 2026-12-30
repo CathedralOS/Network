@@ -186,6 +186,43 @@ path the observed difference can include transit delay, buffering and
 differences between clocks. Check for duplicate frames before drawing
 conclusions about clock drift.
 
+### Compare across a router
+
+Use `--routed` when the observation points have different link headers,
+IPv4 TTLs or IPv6 hop limits. It uses the [same ordered alignment](#compare-across-missing-packets)
+as `--align`. Exact pairs still count as `same`. Every additional
+`routed_pair` counts once in `changed` and in its `routed` subtotal.
+The compact row replaces a field diff for that pair. Read `before_packet`
+and `after_packet` to inspect the originals. The two header lengths locate
+the first IP byte within each frame. The two hop values are the TTL or
+hop limit at each observation point.
+
+```sh
+directory=tests/differential/routed
+build/inspect/inspect "$directory/left.pcap" --compare "$directory/right.pcap" --routed --clocks
+```
+
+In this [private Linux router test](../../../tests/differential/routed/),
+the first packet goes from 64 to 63. Its reply goes from 63 to 64 in file
+order because it crossed the router in the opposite direction. With
+`--clocks`, use `packet` to join each pair to its timing row. A negative
+time difference can reflect traffic direction. Neither time ordering nor
+the hop count identifies the path by itself.
+
+The [matcher](../../../analysis/packet/routed.omg) requires complete,
+unfragmented, equal-length IP datagrams. It compares every IP byte except
+the TTL and validated IPv4 header checksum, or the IPv6 hop limit. It
+accepts changes to the link envelope, including VLAN tags and padding to
+the Ethernet minimum. IPv4 header checksums must verify on both sides.
+Zero hop counts, IPv6 fragment headers and pending routing headers do
+not qualify. Truncation, NAT, payload changes, transport checksum offload
+and packet coalescing can prevent matches. Exact byte matches keep the
+ordinary rules, including for truncated records.
+
+Use scoped inputs. This mode ignores interface and VLAN isolation when
+linking candidates. Repeated datagrams can be indistinguishable. It does
+not establish a unique forwarding event or a measured one-way delay.
+
 ## Keep fixed headers
 
 Use `--capture-headers` to inspect traffic patterns without retaining

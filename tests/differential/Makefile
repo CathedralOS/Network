@@ -407,3 +407,4 @@ include tests/differential/edns.mk
 include tests/differential/turn.mk
 compare: mdns
 include tests/differential/expert.mk
+include tests/differential/routed/compare.mk
