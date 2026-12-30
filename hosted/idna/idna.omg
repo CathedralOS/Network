@@ -1,0 +1,194 @@
+// Hosted IDNA lookup only. The provider never receives a URL or a port.
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {network_url}/syntax.omg as s;
+use {network_url}/target.omg as url;
+use {network_url}/host.omg as hosts;
+
+boundary trait Provider {
+    machine lookup(
+        src: @[u8; 1025],
+        result: @mutable [u64; 1],
+        flags: i32
+    ) -> i32
+        reaches |trust|::ForeignCodeExecution;
+
+    machine release(
+        address: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine length(
+        ptr: u64,
+        max: u64
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine copy(
+        out: @mutable [u8; 253],
+        ptr: u64,
+        n: u64
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+}
+
+// ASCII controls, NUL, escapes and punctuation other than dots and
+// hyphens cannot be silently erased by mapping.
+machine characters(
+    input: @[u8],
+    i: u64
+) -> bool8
+    terminates by input.length -| i
+{
+    let c: u8 = |s|::lower(|s|::at(input, i));
+    transition {
+        i >= input.length -> true,
+        c >= 128 || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 45 -> characters(input, i + 1),
+        _ -> false
+    }
+}
+
+// Only DOMAIN is a successful result. A Unicode spelling must never
+// change a domain into a numeric address.
+public machine domain(
+    input: @[u8]
+) -> |hosts|::Host {
+    mutable none: |hosts|::Host;
+    mutable src: [u8; 1025];
+    mutable result: [u64; 1];
+    let h: |hosts|::Host = match {
+        input.length == 0 || input.length > 1024 || !characters(input, 0) || !|obs|::valid_utf8(input) -> none,
+        !|slice|::copy_bytes_range(input, @mutable src[..], 0, 0, input.length) -> none,
+        _ -> {
+            // NFC_INPUT | ALABEL_ROUNDTRIP | NONTRANSITIONAL
+            let rc: i32 = Provider::lookup(@src, @mutable result, 11);
+            match rc == 0 && result[0] != 0 {
+                true -> read(result[0]),
+                false -> none
+            }
+        }
+    };
+    h
+}
+
+machine read(
+    ptr: u64
+) -> |hosts|::Host {
+    mutable data_bytes: [u8; 253];
+    mutable none: |hosts|::Host;
+    let n: u64 = Provider::length(ptr, 254);
+    let h: |hosts|::Host = match {
+        n == 0 || n > 253 -> none,
+        _ -> {
+            _ = Provider::copy(@mutable data_bytes, ptr, n);
+            |hosts|::parse(@data_bytes[..n], false)
+        }
+    };
+    Provider::release(ptr);
+    transition h.kind == |hosts|::DOMAIN {
+        true -> h,
+        false -> none
+    }
+}
+
+public machine prepare(
+    input: @[u8]
+) -> |url|::Target {
+    mutable empty: |url|::Target;
+    convert(@empty, input, false)
+}
+
+public machine redirect(
+    base: @|url|::Target,
+    location: @[u8]
+) -> |url|::Target {
+    convert(base, location, true)
+}
+
+machine failed(
+    status: u8
+) -> |url|::Target {
+    mutable t: |url|::Target;
+    t.status = status;
+    t
+}
+
+machine finish(
+    base: @|url|::Target,
+    input: @[u8],
+    relative: bool8
+) -> |url|::Target {
+    transition relative {
+        true -> |url|::redirect(base, input),
+        false -> |url|::prepare(input)
+    }
+}
+
+machine convert(
+    base: @|url|::Target,
+    input: @[u8],
+    relative: bool8
+) -> |url|::Target {
+    let start: u64 = match {
+        |s|::prefix(input, "https://", 0) -> 8,
+        |s|::prefix(input, "http://", 0) -> 7,
+        relative && |s|::prefix(input, "//", 0) -> 2,
+        _ -> 0
+    };
+    let bracket: bool8 = |s|::at(input, start) == 91;
+    transition {
+        input.length > 8192 -> failed(|url|::LIMIT),
+        start == 0 || bracket -> finish(base, input, relative),
+        _ -> authority(base, input, relative, start)
+    }
+}
+
+machine authority(
+    base: @|url|::Target,
+    input: @[u8],
+    relative: bool8,
+    start: u64
+) -> |url|::Target {
+    let fragment: u64 = |s|::find(input, start, input.length, 35);
+    let query: u64 = |s|::find(input, start, fragment, 63);
+    let path: u64 = |s|::find(input, start, query, 47);
+    let stop: u64 = |s|::find(input, start, path, 58);
+    transition {
+        start >= stop || stop > input.length -> failed(|url|::INVALID),
+        stop - start > 1024 -> failed(|url|::LIMIT),
+        _ -> replace(base, input, relative, start, stop)
+    }
+}
+
+machine replace(
+    base: @|url|::Target,
+    input: @[u8],
+    relative: bool8,
+    start: u64,
+    stop: u64
+) -> |url|::Target
+    requires start <= stop && stop <= input.length
+{
+    let raw: @[u8] = @input[start..stop];
+    let parsed: |hosts|::Host = |hosts|::parse(raw, false);
+    let h: |hosts|::Host = match parsed.kind == |hosts|::IPV4 {
+        true -> parsed,
+        false -> domain(raw)
+    };
+    mutable out: [u8; 8192];
+    let after: u64 = start +| h.length;
+    let end: u64 = after +| (input.length - stop);
+    let ok: bool8 = |slice|::copy_bytes_range(input, @mutable out[..], 0, 0, start) && |slice|::copy_bytes_range(
+        @h.bytes[..],
+        @mutable out[..],
+        0,
+        start,
+        h.length
+    ) && |slice|::copy_bytes_range(input, @mutable out[..], stop, after, input.length - stop);
+    transition {
+        h.kind == 0 -> failed(|url|::INVALID),
+        !ok || end > 8192 -> failed(|url|::LIMIT),
+        _ -> finish(base, @out[..end], relative)
+    }
+}
