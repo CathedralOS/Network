@@ -1,0 +1,225 @@
+// Reuse the ordered event decoders after verifying a complete TCP flow.
+// The auxiliary frame index is needed only for packet-aware reporting.
+use views/large/sources.omg;
+use views/large/directions.omg;
+use views/large/bytes.omg as content;
+use {network_tcp_observe}/ranges.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {network_statistics}/frequency_index.omg as expanded;
+use output.omg as out;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/filesystem/filesystem.omg as fs;
+use views/events/profile.omg;
+use views/events/report.omg as rendering;
+use views/events/dns.omg;
+use views/events/tls.omg;
+use views/events/http2.omg;
+use views/events/websocket.omg;
+use views/events/mqtt.omg;
+
+public machine events(
+    file: |fs|::File,
+    request: |sources|::Request,
+    spans: @mutable [|ranges|::Range],
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    let code: i32 = match |pages|::allocate_zeroed::<|sources|::Origin>(|ranges|::MAX_RANGES) {
+        |pages|::ZeroedAllocation::Failed -> 4,
+        |pages|::ZeroedAllocation::Ready { storage } -> {
+            mutable pages: |pages|::PageBuffer<|sources|::Origin> = move storage;
+            let origins: @mutable [|sources|::Origin] = |pages|::as_mut_slice::<|sources|::Origin>(@mutable pages);
+            mutable scan: |sources|::Scan;
+            scan.request = request;
+            let checked: i32 = blocks? |sources|::prepare(file, @mutable scan, spans, origins);
+            let retained: u64 = scan.payload_index.retained;
+            let count: u64 = scan.payload_index.count;
+            let result: i32 = match {
+                checked != 0 -> checked,
+                retained > spans.length || count > origins.length -> 4,
+                _ -> blocks? report(file, @scan, @spans[..retained], @origins[..count], values_index, columns, predicate)
+            };
+            |pages|::release_plain::<|sources|::Origin>(move pages);
+            result
+        }
+    };
+    code
+}
+
+machine report(
+    file: |fs|::File,
+    scan: @|sources|::Scan,
+    spans: @[|ranges|::Range],
+    origins: @[|sources|::Origin],
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    mutable state: |profile|::State;
+    state.family = scan.request.family;
+    state.port = scan.tuple.current.b.port;
+    state.tally.conversations = 1;
+    // Range compaction retains at most one suffix per source packet.
+    // All events ending in that suffix are emitted together.
+    state.tally.values.grouped_replay = true;
+    let code: i32 = match |out|::heading(@mutable state.line, columns) {
+        true -> blocks? dispatch(@mutable state, scan, spans, origins, file, values_index, columns, predicate),
+        false -> 6
+    };
+    transition {
+        code != 0 -> code,
+        _ -> |rendering|::finish(@mutable state, values_index, columns)
+    }
+}
+
+machine dispatch(
+    state: @mutable |profile|::State,
+    scan: @|sources|::Scan,
+    spans: @[|ranges|::Range],
+    origins: @[|sources|::Origin],
+    file: |fs|::File,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    let result: i32 = match state.family {
+        |event|::TLS -> {
+            blocks? inspect_stream::<|tls|::Storage, |tls|::Records>(state, scan, spans, origins, file, values_index, columns, predicate)
+        },
+        |event|::HTTP2 -> {
+            blocks? inspect_stream::<|http2|::Storage, |http2|::Frames>(state, scan, spans, origins, file, values_index, columns, predicate)
+        },
+        |event|::DNS -> {
+            blocks? inspect_stream::<|dns|::Storage, |dns|::Messages>(state, scan, spans, origins, file, values_index, columns, predicate)
+        },
+        |event|::MQTT -> {
+            blocks? inspect_stream::<|mqtt|::Storage, |mqtt|::ControlPackets>(state, scan, spans, origins, file, values_index, columns, predicate)
+        },
+        |event|::WEBSOCKET -> {
+            blocks? inspect_stream::<|websocket|::Storage, |websocket|::Frames>(state, scan, spans, origins, file, values_index, columns, predicate)
+        },
+        _ -> 2
+    };
+    result
+}
+
+machine inspect_stream<Storage, const Handler: |profile|::Profile<Storage>>(
+    state: @mutable |profile|::State,
+    scan: @|sources|::Scan,
+    spans: @[|ranges|::Range],
+    origins: @[|sources|::Origin],
+    file: |fs|::File,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    mutable storage: Storage;
+    mutable walk: |directions|::Walk;
+    |directions|::begin(@mutable walk, spans);
+    mutable frame: [u8; 1048576];
+    let code: i32 = blocks? stream::<Storage, Handler>(
+        state,
+        @mutable storage,
+        @mutable walk,
+        scan,
+        spans,
+        origins,
+        file,
+        @mutable frame[..],
+        values_index,
+        columns,
+        predicate,
+        spans.length +| 4
+    );
+    Handler::total(state, @storage);
+    code
+}
+
+machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    walk: @mutable |directions|::Walk,
+    scan: @|sources|::Scan,
+    spans: @[|ranges|::Range],
+    origins: @[|sources|::Origin],
+    file: |fs|::File,
+    frame: @mutable [u8],
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    remaining: u64
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by remaining
+{
+    let code: i32 = match remaining == 0 {
+        true -> 0,
+        false -> {
+            let piece: |directions|::Piece = |directions|::next(walk, scan, spans, origins);
+            let length: u64 = piece.origin.record.captured;
+            let start: u64 = piece.start;
+            let stop: u64 = start +| piece.direction.segment.declared;
+            match {
+                piece.origin.number == 0 || length > frame.length || start > stop || stop > length -> 5,
+                _ -> {
+                    let ok: bool8 = blocks? |content|::fetch(file, piece.origin.record.offset, @mutable frame[..length], 0);
+                    match ok {
+                        false -> 3,
+                        true -> {
+                            let report: |packet|::Report = |packet|::inspect(@frame[..length], piece.origin.record.link_type, piece.origin.record.original);
+                            mutable context: |query|::Context = |query|::Context {
+                                number: piece.origin.number,
+                                record: piece.origin.record,
+                                first: scan.request.first,
+                                reverse: !piece.direction.from_client,
+                                stream: scan.stream,
+                                unranked: !scan.ranked,
+                                ..
+                            };
+                            match Handler::consume(
+                                    state,
+                                    storage,
+                                    values_index,
+                                    columns,
+                                    predicate,
+                                    @mutable context,
+                                    @report,
+                                    @frame[..length],
+                                    @frame[start..stop],
+                                    piece.direction
+                                ) {
+                                true -> 0,
+                                false -> 6
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    transition {
+        remaining == 0 || code != 0 -> code,
+        _ -> blocks? stream::<Storage,
+        Handler>(state, storage, walk, scan, spans, origins, file, frame, values_index, columns, predicate, remaining - 1)
+    }
+}

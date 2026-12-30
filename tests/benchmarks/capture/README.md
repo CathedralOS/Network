@@ -47,6 +47,33 @@ and PCAPNG inputs with a 3,072 KiB inspector stack. Removing a packet
 from the second body or corrupting its last CRLF must prevent even the
 first object from being emitted.
 
+## Large event queries
+
+Run `make -f tests/benchmarks/capture/Makefile replay` with GNU time,
+TShark and awk. The 128 MiB capture contains 130,816 TLS records on
+one TCP conversation. Both readers filter for stream 0 and return
+packet number, stream rank and record length. The comparison expands
+TShark's comma-separated lengths and removes the inspector's heading.
+All 130,816 rows matched across three local Linux x86-64 runs.
+
+| Reader | Wall seconds, median (range) | Peak resident KiB, median |
+| --- | --- | --- |
+| Inspect large replay | 1.06 (0.57–1.24) | 4,396 |
+| TShark 4.4.19 | 0.73 (0.51–1.09) | 166,032 |
+
+The shared host ran other builds concurrently. Times include file reads
+and output, excluding fixture generation and normalization. Inspect
+validates both TCP directions before decoding, writes a row per record
+and reserves 128 MiB of virtual address space for its two indexes.
+TShark uses its normal dissectors and writes a row per matching packet.
+These figures describe one workload with large TCP segments. More
+segments at the same file size will touch more index pages.
+
+The `records` target also moves a copy of a data segment ahead of a
+preceding one, checks the original packet IDs after reconstruction, and
+then corrupts the copy. The conflict must block even the TSV header.
+It exercises `flow.first` after unrelated flows fill the ranking table.
+
 ## Field value capacity
 
 Run `make -f tests/benchmarks/capture/Makefile capacity` with jq and awk.

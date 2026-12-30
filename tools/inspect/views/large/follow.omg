@@ -1,13 +1,12 @@
+use views/large/sources.omg;
+use views/large/replay.omg;
+use {network_statistics}/frequency_index.omg as expanded;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
 use views/large/http2.omg;
-use input.omg;
 use views/large/http.omg;
-use views/target.omg as replay;
 use views/large/bytes.omg as content;
 use {network_tcp_observe}/ranges.omg;
-use {network_tcp_observe}/export.omg as raw;
-use {network_conversations}/observe.omg as conversation;
-use {network_packet}/inspect.omg as packet;
-use {network_pcap}/record.omg as rec;
 use {omega}/language/core/collections/byte_observation.omg as obs;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/authority/process_authority.omg as io;
@@ -16,38 +15,37 @@ use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 
-public data Format [copy] {
-    case Raw;
-    case Http;
-    case Http2;
-}
-
-public data Request [copy] {
-    first: u64;
-    reverse: bool8;
-    format: Format;
-    selection: u64;
-}
-
-data Scan {
-    request: Request;
-    tuple: |conversation|::Target;
-    index: |ranges|::Index;
-}
-
 public machine run(
     path: @[u8],
-    request: Request
+    request: |sources|::Request
 ) -> i32
     blocks?
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
+    mutable unused: [|expanded|::Cell; 0];
+    mutable columns: |proj|::Columns;
+    mutable predicate: |query|::Program;
+    blocks? report(path, request, @mutable unused[..], @columns, @predicate)
+}
+
+public machine report(
+    path: @[u8],
+    request: |sources|::Request,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let scope: u8 = columns.scope | predicate.scope;
     let code: i32 = match {
+        request.format == |sources|::Format::Events && (!columns.valid || (scope != 0 && scope != request.family)) -> 2,
         !|obs|::no_nul(path) -> 3,
         _ ->
             match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
                 |fs|::OpenResult::Ok { file } -> {
-                    let result: i32 = blocks? allocate(file, request);
+                    let result: i32 = blocks? allocate(file, request, values_index, columns, predicate);
                     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
                     match closed in |fs|::UnitResult::Ok {
                         true -> result,
@@ -62,7 +60,10 @@ public machine run(
 
 machine allocate(
     file: |fs|::File,
-    request: Request
+    request: |sources|::Request,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
 ) -> i32
     blocks?
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
@@ -72,7 +73,10 @@ machine allocate(
         |pages|::ZeroedAllocation::Ready { storage } -> {
             mutable pages: |pages|::PageBuffer<|ranges|::Range> = move storage;
             let spans: @mutable [|ranges|::Range] = |pages|::as_mut_slice::<|ranges|::Range>(@mutable pages);
-            let result: i32 = blocks? process(file, request, spans);
+            let result: i32 = match request.format {
+                |sources|::Format::Events -> blocks? |replay|::events(file, request, spans, values_index, columns, predicate),
+                _ -> blocks? process(file, request, spans)
+            };
             |pages|::release_plain::<|ranges|::Range>(move pages);
             result
         }
@@ -82,107 +86,26 @@ machine allocate(
 
 machine process(
     file: |fs|::File,
-    request: Request,
+    request: |sources|::Request,
     spans: @mutable [|ranges|::Range]
 ) -> i32
     blocks?
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
 {
-    mutable state: Scan;
+    mutable state: |sources|::Scan;
     state.request = request;
-    let scanned: i32 = blocks? index(file, @mutable state, spans);
-    let checked: i32 = match {
-        scanned != 0 -> scanned,
-        state.tuple.current.first != request.first -> 8,
-        _ -> blocks? |content|::verify(file, @mutable state.index, spans)
-    };
-    let retained: u64 = state.index.retained;
-    let status: u8 = |ranges|::status(@state.index, request.reverse);
-    let response: u8 = |ranges|::status(@state.index, true);
+    mutable unused: [|sources|::Origin; 0];
+    let checked: i32 = blocks? |sources|::prepare(file, @mutable state, spans, @mutable unused[..]);
+    let retained: u64 = state.payload_index.retained;
     let length: u64 = match request.reverse {
-        true -> state.index.reverse.extent,
-        false -> state.index.forward.extent
+        true -> state.payload_index.reverse.extent,
+        false -> state.payload_index.forward.extent
     };
     transition {
         checked != 0 -> checked,
-        status == |raw|::LIMIT || retained > spans.length -> 4,
-        status != |raw|::COMPLETE || (request.format != Format::Raw && response != |raw|::COMPLETE) -> 9,
-        request.format == Format::Http2 -> blocks? |http2|::emit(file, @spans[..retained], @state.index, request.first, request.selection),
-        request.format == Format::Http -> blocks? |http|::emit(file, @spans[..retained], @state.index, request.first, request.selection),
+        retained > spans.length -> 4,
+        request.format == |sources|::Format::Http2 -> blocks? |http2|::emit(file, @spans[..retained], @state.payload_index, request.first, request.selection),
+        request.format == |sources|::Format::Http -> blocks? |http|::emit(file, @spans[..retained], @state.payload_index, request.first, request.selection),
         _ -> blocks? |content|::emit(file, @spans[..retained], request.reverse, 0, length)
     }
-}
-
-// Drop the packet window before overlap comparisons and object extraction.
-machine index(
-    file: |fs|::File,
-    state: @mutable Scan,
-    spans: @mutable [|ranges|::Range]
-) -> i32
-    blocks?
-    reaches |files|::FilesystemContentRead
-{
-    mutable source: |input|::Source;
-    let found: |replay|::Result = blocks? |replay|::lookup(@mutable source.window, file, state.request.first);
-    state.tuple = found.selection;
-    transition {
-        found.status != 0 -> found.status,
-        _ -> blocks? scan(file, state, spans, @mutable source, 1)
-    }
-}
-
-machine scan(
-    file: |fs|::File,
-    state: @mutable Scan,
-    spans: @mutable [|ranges|::Range],
-    source: @mutable |input|::Source,
-    number: u64
-) -> i32
-    blocks?
-    reaches |files|::FilesystemContentRead
-    terminates by 0xffffffffffffffff - number
-{
-    let step: i32 = blocks? |input|::advance(source, file, 0xffffffffffffffff);
-    let start: u64 = source.start;
-    let stop: u64 = source.stop;
-    let status: i32 = match {
-        step != |input|::PACKET -> step,
-        start > stop || stop >|input|::CAPACITY -> |input|::INVALID,
-        _ -> {
-            observe(state, spans, number, source.packet, @source.window.bytes[start..stop]);
-            0
-        }
-    };
-    transition {
-        status == |input|::END_OF_INPUT -> 0,
-        status != 0 -> status,
-        number == 0xffffffffffffffff -> |input|::LIMIT,
-        _ -> blocks? scan(file, state, spans, source, number + 1)
-    }
-}
-
-machine observe(
-    state: @mutable Scan,
-    spans: @mutable [|ranges|::Range],
-    number: u64,
-    record: |rec|::Record,
-    bytes: @[u8]
-) {
-    let report: |packet|::Report = |packet|::inspect(bytes, record.link_type, record.original);
-    let scope: |conversation|::Scope = |conversation|::Scope { section: record.section, interface_id: record.interface_id };
-    let item: |conversation|::Observation = |conversation|::track(@mutable state.tuple, scope, number, @report);
-    let transport: |packet|::Transport = report.transport;
-    let start: u64 = transport.offset;
-    let stop: u64 = start +| transport.captured;
-    match {
-        item.first != state.request.first || state.index.failure != 0 -> {},
-        (transport.flags & 4) != 0 -> {
-            state.index.failure = |raw|::RESET;
-        },
-        state.request.format == Format::Raw && item.reverse != state.request.reverse -> {},
-        start > stop || stop > bytes.length || stop - start != transport.captured -> {
-            state.index.failure = |raw|::INVALID;
-        },
-        _ -> |ranges|::record(@mutable state.index, spans, item.reverse, record.offset +| start, @bytes[start..stop], transport.declared)
-    };
 }
