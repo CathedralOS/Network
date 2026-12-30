@@ -23,6 +23,9 @@ identity coding and fixed [request fields](../../protocols/http/request_fields.o
 `fetch.anonymous_coded_get` accepts only GET, negotiates gzip, deflate
 and Brotli, and returns encoded bytes. Keep raw transport responses
 private until sharing is authorized and decoding has succeeded.
+The [streaming CORS entry](../cors/#streaming-anonymous-responses)
+uses `fetch.anonymous_download` for independent header, idle and total
+deadlines. It checks the raw head and filters fields before delivery.
 
 For HSTS, cookies, IDNA and Alt-Svc across navigations, start with
 [HTTP/3 browser navigation](../http3_browser/). It keeps browser state

@@ -1,0 +1,180 @@
+// Select HTTP/3 statically so the TCP profile does not require a random
+// source. The same Gate handles both OPTIONS and decoded GET responses.
+use stream.omg;
+use browser.omg;
+use {network_hosted_http}/streaming/reader.omg;
+use {network_hosted_http}/representation.omg;
+use {network_hosted_http}/fetch.omg as http;
+use {network_http3}/fetch.omg as quic;
+use {network_http3}/addresses.omg;
+use {network_navigation}/browser.omg as navigation;
+use {omega}/language/core/collections/slice.omg;
+
+public machine get_from<State, const Sink: |stream|::Publish<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @|stream|::Grant,
+    local: @[u8],
+    request: @|stream|::Request,
+    limits: |stream|::Limits,
+    state: @mutable State
+) -> |browser|::Result
+    blocks?
+    terminates?
+{
+    let width: u64 = match grant.peer.family == 4 {
+        true -> 4,
+        false -> 16
+    };
+    let permitted: bool8 = width <= 16 && |addresses|::permitted(local, @grant.peer.octets[..width]);
+    transition permitted {
+        true -> blocks? |stream|::execute::<State,
+        transfer::<State, Sink>>(app, grant, request, limits, local, true, state), false -> |browser|::Result { outcome: |browser|::REFUSED, .. }
+    }
+}
+
+data Operation<'request> {
+    task: |quic|::Download<'request>;
+    cross: |http|::Cross;
+    allow_options: bool8;
+    idle_ms: u32;
+}
+
+machine transfer<State, const Sink: |stream|::Publish<State>>(
+    grant: @|stream|::Grant,
+    local: @[u8],
+    cross: @|http|::Cross,
+    options: @|http|::Transfer,
+    gate: @mutable |stream|::Gate,
+    state: @mutable State
+) -> u8
+    blocks?
+{
+    let width: u64 = match grant.peer.family == 4 {
+        true -> 4,
+        false -> 16
+    };
+    mutable job: |quic|::Request;
+    job.capacity = options.max_encoded;
+    job.length = grant.destination.length +| grant.path.length;
+    let copied: bool8 = |slice|::copy_bytes_range(grant.destination, @mutable job.url[..], 0, 0, grant.destination.length) && |slice|::copy_bytes_range(
+        grant.path,
+        @mutable job.url[..],
+        0,
+        grant.destination.length,
+        grant.path.length
+    );
+    let result: u8 = match width <= 16 && copied {
+        false -> |browser|::REFUSED,
+        true -> {
+            blocks? download::<State, Sink>(
+                job,
+                grant.destination,
+                grant.trust_file,
+                local,
+                @grant.peer.octets[..width],
+                grant.allow_options,
+                cross,
+                options,
+                gate,
+                state
+            )
+        }
+    };
+    result
+}
+
+machine download<'request, State, const Sink: |stream|::Publish<State>>(
+    job: |quic|::Request,
+    grant: @'request [u8],
+    ca: @'request [u8],
+    local: @'request [u8],
+    peer: @'request [u8],
+    allow_options: bool8,
+    cross: @|http|::Cross,
+    options: @|http|::Transfer,
+    gate: @mutable |stream|::Gate,
+    state: @mutable State
+) -> u8
+    blocks?
+{
+    mutable request: Operation = Operation {
+        task: |quic|::Download {
+            grant: grant,
+            source: local,
+            peer: peer,
+            ca: ca,
+            request: job,
+            total_ms: options.total_ms,
+            response_ms: options.header_ms,
+            ..
+        },
+        cross: $cross,
+        allow_options: allow_options,
+        idle_ms: options.idle_ms
+    };
+    let decoded: |representation|::Result = blocks? |reader|::read_with::<Operation<'request>, State, |stream|::Gate, drive, inspect, publish::<State, Sink>>(
+        @mutable request,
+        state,
+        gate,
+        options.max_encoded,
+        options.max_decoded
+    );
+    let outcome: u8 = request.task.response.outcome;
+    let code: u8 = match {
+        outcome == |quic|::LIMIT -> |browser|::LIMIT,
+        outcome == |quic|::TIMED_OUT && !gate.checked -> |stream|::HEADER_TIMEOUT,
+        outcome == |quic|::TIMED_OUT -> |stream|::IDLE_TIMEOUT,
+        outcome != |quic|::OK && decoded.outcome == |http|::OK -> |browser|::TRANSPORT_FAILED,
+        _ -> |stream|::outcome(decoded.outcome)
+    };
+    code
+}
+
+machine drive<State, Cursor, Policy, const Feed: |reader|::PushWith<State, Cursor, Policy>>(
+    request: @mutable Operation,
+    state: @mutable State,
+    gate: @mutable Policy,
+    cursor: @mutable Cursor
+) -> bool8
+    blocks?
+{
+    blocks? |quic|::anonymous_download::<State, Cursor, Policy, receive::<State, Cursor, Policy, Feed>>(
+        @mutable request.task,
+        request.cross,
+        request.allow_options,
+        request.idle_ms,
+        state,
+        gate,
+        cursor
+    )
+}
+
+machine receive<State, Cursor, Policy, const Feed: |reader|::PushWith<State, Cursor, Policy>>(
+    cursor: @mutable Cursor,
+    state: @mutable State,
+    gate: @mutable Policy,
+    status: u32,
+    headers: @|quic|::Block,
+    bytes: @[u8],
+    deadline_ms: u64
+) -> bool8 {
+    Feed(cursor, state, gate, status, headers, bytes, deadline_ms)
+}
+
+machine inspect(
+    gate: @mutable |stream|::Gate,
+    response: @|http|::Response,
+    fields: @|http|::Block
+) -> bool8 {
+    |stream|::inspect(gate, response.status, fields)
+}
+
+machine publish<State, const Sink: |stream|::Publish<State>>(
+    state: @mutable State,
+    gate: @mutable |stream|::Gate,
+    status: u32,
+    _media: @|http|::Header,
+    bytes: @[u8]
+) -> bool8 {
+    |stream|::publish::<State, Sink>(gate, state, status, bytes)
+}
