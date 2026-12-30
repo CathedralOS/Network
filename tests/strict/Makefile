@@ -23,5 +23,5 @@ check:
 .PHONY: trace
 trace: TRACE = strace -f -qq -e trace=connect -o ../connect.log
 trace: check
-	test "$$(grep -c 'sa_family=AF_INET' build/strict/connect.log)" = 9
-	test "$$(grep -c 'sin_port=htons(30720).*inet_addr("127.0.0.1")' build/strict/connect.log)" = 9
+	test "$$(grep -c 'sa_family=AF_INET' build/strict/connect.log)" = 14
+	test "$$(grep -c 'sin_port=htons(30720).*inet_addr("127.0.0.1")' build/strict/connect.log)" = 14
