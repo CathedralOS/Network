@@ -9,6 +9,7 @@ include $(NETWORK)/examples/listening/peer.mk
 include $(NETWORK)/examples/streams/incoming/connect.mk
 include $(NETWORK)/examples/streams/mqtt/broker.mk
 include $(NETWORK)/examples/streams/sntp/chrony.mk
+include $(NETWORK)/examples/streams/sntp/token/serial.mk
 include $(NETWORK)/examples/streams/mqtt/avahi.mk
 include $(NETWORK)/examples/resources/dns/peers.mk
 include $(NETWORK)/examples/resources/gateway/origin.mk
@@ -32,6 +33,9 @@ run:
 	parent_namespace=$$(readlink /proc/self/ns/net)
 	export parent_namespace
 	test -n "$$parent_namespace"
+	if test "$${CLOCK_TOKEN:-0}" != 0; then
+	    test "$${TAP_GUEST:-sharing}:$${SNTP:-0}:$$CLOCK_TOKEN" = streams:1:1
+	fi
 	modes=(stream pressure)
 	export http_profile="$${TAP_GUEST:-sharing}"
 	if test "$${TAP_GUEST:-sharing}" = listening; then modes=(listener)
@@ -212,6 +216,8 @@ run:
 	    "$${answers[@]}" --log-facility=- --pid-file= >"$$MODE-dns.log" 2>&1 &
 	peers=($$!)
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
+	serial=()
+	token_peer=
 	if test "$$relay" = 1; then
 	    $(start_dns_tcp)
 	fi
@@ -224,6 +230,9 @@ run:
 	elif test "$$MODE" = streams && test "$${SNTP:-0}" = 1; then
 	    isolated
 	    $(start_sntp)
+	    if test "$${CLOCK_TOKEN:-0}" = 1; then
+	        $(start_token)
+	    fi
 	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
 	    isolated
 	    timeout 100 "$$NETWORK/build/datagram-peer/datagram_peer" </dev/null >streams/peer.log 2>&1 &
@@ -265,7 +274,7 @@ run:
 	    -netdev tap,id=lab,ifname=guest-tap,script=no,downscript=no,vhost=off,vnet_hdr=off \
 	    -device virtio-net-pci,netdev=lab,addr=19.0,disable-modern=on,disable-legacy=off,romfile=,mac=52:54:00:12:34:56 \
 	    -object filter-dump,id=capture,netdev=lab,file="$$MODE.pcap" \
-	    -monitor none -display none -serial file:"$$MODE.log" -no-reboot </dev/null >"$$MODE-qemu.log" 2>&1 &
+	    -monitor none -display none -serial file:"$$MODE.log" "$${serial[@]}" -no-reboot </dev/null >"$$MODE-qemu.log" 2>&1 &
 	guest=$$!
 	trap 'kill "$${peers[@]}" "$$guest" 2>/dev/null || true' EXIT
 	if test "$$MODE" = replace; then
@@ -339,6 +348,7 @@ run:
 	    fi
 	    ss -Htan state established 'sport = :1883' >streams/live
 	fi
+	if test -n "$${token_peer:-}"; then wait "$$token_peer"; fi
 	if test "$${ORIGIN_TLS:-0}" = 1; then wait "$$gateway"; fi
 	NET
 	    if test "$$mode" = streams; then

@@ -59,6 +59,11 @@ define check_peers
 	    command -v tshark >/dev/null
 	fi
 	if test "$(SNTP)" = 1; then
+	    if test "$(CLOCK_TOKEN)" = 1; then
+	        command -v mkfifo >/dev/null
+	        timeout 180 "$$OMEGA_BIN" build --build-dir build/public-token examples/streams/sntp/token/build.omg </dev/null
+	        $(MAKE) --no-print-directory -f examples/streams/sntp/token/peer.mk check DIR=build/public-token
+	    fi
 	    export CHRONYD="$${CHRONYD:-chronyd}"
 	    for peer in "$$CHRONYD" ss tshark; do command -v "$$peer" >/dev/null; done
 	elif test "$(MQTT)" = 1; then
@@ -118,7 +123,7 @@ package smoke tap:
 	        export SOCAT="$${SOCAT:-socat}"
 	        command -v "$$SOCAT" >/dev/null
 	    fi
-	    export SNTP="$(SNTP)" MDNS="$(MDNS)" MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
+	    export CLOCK_TOKEN="$(CLOCK_TOKEN)" SNTP="$(SNTP)" MDNS="$(MDNS)" MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
 	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)" UPLOAD="$(UPLOAD)"
 	fi
 	if test "$@" != package; then
@@ -200,7 +205,12 @@ package smoke tap:
 	find source/distribution/lab/network/Network -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >"$$dir/staged.sha256"
 	{
 	    if test "$(SERVICE)" = 0 && { test "$(GUEST)" = sharing || test -n "$(filter streams resources gallery,$(GUEST))"; }; then
-	        cat "$$NETWORK/examples/sharing/bundle.env"
+	        if test "$(CLOCK_TOKEN)" = 1; then
+	            sed 's/^CATHEDRAL_LAUNCH_COUNT=2$$/CATHEDRAL_LAUNCH_COUNT=3/;s/^CATHEDRAL_CHANNEL_LIMITS=4,0,0$$/CATHEDRAL_CHANNEL_LIMITS=4,0,0,0/;s/^CATHEDRAL_CPU_LIMITS=0,0,0$$/CATHEDRAL_CPU_LIMITS=0,0,0,0/' "$$NETWORK/examples/sharing/bundle.env"
+	            cat "$$NETWORK/examples/streams/sntp/token/bundle.env"
+	            printf 'CATHEDRAL_LAUNCH_2_ELF=%s\n' "$$image_file"
+	        else cat "$$NETWORK/examples/sharing/bundle.env"
+	        fi
 	        printf 'CATHEDRAL_LAUNCH_1_ELF=%s\n' "$$image_file"
 	    else cat "$$NETWORK/examples/cathedral/bundle.env"
 	    fi
@@ -214,6 +224,9 @@ package smoke tap:
 	fi
 	cp "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe" "$$dir/esp/EFI/BOOT/BOOTX64.EFI"
 	sha256sum "$$dir/esp/EFI/BOOT/BOOTX64.EFI" "$$NETWORK/build/inspect/inspect" >>"$$dir/build.txt"
+	if test "$(CLOCK_TOKEN)" = 1; then
+	    sha256sum "$$NETWORK/build/public-token/public_token" >>"$$dir/build.txt"
+	fi
 	if test "$(ORIGIN_TLS)" = 1; then
 	    sha256sum "$$NETWORK/build/gateway/guest_gateway" >>"$$dir/build.txt"
 	fi
@@ -221,11 +234,19 @@ package smoke tap:
 	export DNSMASQ="$${DNSMASQ:-dnsmasq}" QEMU OVMF
 	cd "$$dir"
 	if test "$@" = tap; then
-	    SNTP_CASE=observed MDNS_CASE=approved make --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
+	    TOKEN_CASE=supplied SNTP_CASE=observed MDNS_CASE=approved make --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
 	    if test "$(SNTP)" = 1; then
 	        mkdir alarm
 	        cp -a esp alarm/
-	        SNTP_CASE=alarm make -C alarm --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
+	        TOKEN_CASE=supplied SNTP_CASE=alarm make -C alarm --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
+	        if test "$(CLOCK_TOKEN)" = 1; then
+	            if cmp -s streams/reply alarm/streams/reply; then echo 'Token unexpectedly repeated' >&2; exit 1; fi
+	            for refusal in malformed zero partial absent; do
+	                mkdir "$$refusal"
+	                cp -a esp "$$refusal/"
+	                TOKEN_CASE="$$refusal" SNTP_CASE=observed make -C "$$refusal" --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
+	            done
+	        fi
 	    elif test "$(MDNS)" = 1; then
 	        mkdir alternate
 	        cp -a esp alternate/

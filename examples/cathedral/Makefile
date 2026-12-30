@@ -16,6 +16,12 @@ ACCEPT ?= 0
 DATAGRAM ?= 0
 MQTT ?= 0
 SNTP ?= 0
+CLOCK_TOKEN ?= 0
+ifneq ($(CLOCK_TOKEN),0)
+ifneq ($(SNTP):$(CLOCK_TOKEN),1:1)
+$(error Select CLOCK_TOKEN=1 only with GUEST=streams SNTP=1)
+endif
+endif
 ifneq ($(SNTP),0)
 ifneq ($(GUEST):$(SNTP):$(ACCEPT):$(DATAGRAM):$(MQTT),streams:1:0:0:0)
 $(error Select SNTP=1 only with GUEST=streams and no other stream profile)
@@ -165,7 +171,10 @@ browser-entry:
 .PHONY: check stage replay smoke
 check:
 	@$(prepare_source)
-	if test "$(DATAGRAM)" = 1; then
+	if test "$(CLOCK_TOKEN)" = 1; then
+	    timeout 180 "$(OMEGA)" build --target linux_x86_64 --build-dir "$$tmp/build/public-token" examples/streams/sntp/token/build.omg </dev/null
+	    $(MAKE) --no-print-directory -f examples/streams/sntp/token/peer.mk check DIR="$$tmp/build/public-token"
+	elif test "$(DATAGRAM)" = 1; then
 	    timeout 180 "$(OMEGA)" build --target linux_x86_64 --build-dir "$$tmp/build/datagram-peer" examples/streams/datagrams/peer/build.omg </dev/null
 	fi
 	timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/questions" "$$tmp/source/distribution/lab/network/Network/examples/cathedral/service/build.omg" </dev/null
@@ -306,6 +315,14 @@ stage:
 	    grep -Fxq 'use sntp.omg as consumer;' "$$entry"
 	    sed -i 's/|provider|::run(/|provider|::run_with_clock(/' "$$entry"
 	    grep -Fq '|provider|::run_with_clock(' "$$entry"
+	    if test "$(CLOCK_TOKEN)" = 1; then
+	        mkdir -p "$$stage/examples/streams/sntp"
+	        cp "$$NETWORK/examples/streams/sntp/"*.omg "$$stage/examples/streams/sntp/"
+	        sed -i 's|use sntp.omg as consumer;|use sntp/handoff.omg as consumer;|;s/|tasks|::dispatch(/|consumer|::dispatch(/;s/|provider|::run_with_clock(/|provider|::run_with_token(/' "$$entry"
+	        grep -Fxq 'use sntp/handoff.omg as consumer;' "$$entry"
+	        test "$$(grep -Fc '|consumer|::dispatch(' "$$entry")" = 2
+	        grep -Fq '|provider|::run_with_token(' "$$entry"
+	    fi
 	    build="$$stage/examples/streams/build.omg"
 	    sed -i "/location: \"..\\/..\\/protocols\\/dns\"/a\\    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"../../clients/ntp\" }));" "$$build"
 	    grep -Fq "location: \"../../clients/ntp\"" "$$build"
