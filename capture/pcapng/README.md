@@ -20,6 +20,21 @@ Use a zero-initialized `writer.omg` Writer. Supply a fresh remaining slice to ea
 2. `describe(@mutable w, output, iface)` writes a 44-byte interface including both time options. Its ID is the previous value of `w.count`.
 3. `packet(@w, output, id, timestamp, original, payload)` writes an Enhanced Packet Block using that interface’s raw timestamp units and zero padding. Its size is 32 bytes plus the captured length rounded up to a multiple of four.
 
+For annotated captures, use `named(@mutable w, output, iface, name)`
+in place of `describe` and `annotated(@w, output, id, timestamp, original,
+payload, comment)` in place of `packet`. Both take one nonempty UTF-8 value
+through 65,535 bytes without NUL. Reserve 48 bytes plus the padded name
+for an interface and 40 bytes plus the padded payload and padded comment
+for a packet. The option, its zero padding and the output lengths are
+committed together.
+
+`statistics(@w, output, id, sample)` writes an interface observation.
+Provide the sample time in interface ticks. Supply at least one of
+the seven optional readings. Use `Reading::Absent` for an unknown
+counter and `Reading::Value { n: 0 }` for a measured zero. Reserve
+28 bytes plus 12 per present reading. This operation records the values
+the provider supplies and does not infer loss from packet numbers.
+
 All writers return bytes committed, or zero on refusal without changing the output or writer.
 
 Validate with `omega build --compare-tests --build-dir build/pcapng capture/pcapng/build.omg`. Tests cover independent hand-authored captures, both section byte orders in one file, binary timestamps, signed offsets, invalid framing and options, unknown blocks and bounded resources.
