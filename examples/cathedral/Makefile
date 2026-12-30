@@ -14,6 +14,12 @@ RELOAD ?= 0
 REDIRECTS ?= 0
 ACCEPT ?= 0
 DATAGRAM ?= 0
+MQTT ?= 0
+ifneq ($(MQTT),0)
+ifneq ($(GUEST):$(MQTT):$(ACCEPT):$(DATAGRAM),streams:1:0:0)
+$(error Select MQTT=1 only with GUEST=streams and no other stream profile)
+endif
+endif
 ifneq ($(DATAGRAM),0)
 ifneq ($(GUEST):$(DATAGRAM):$(ACCEPT),streams:1:0)
 $(error Select DATAGRAM=1 only with GUEST=streams and ACCEPT=0)
@@ -153,7 +159,11 @@ check:
 	timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/questions" "$$tmp/source/distribution/lab/network/Network/examples/cathedral/service/build.omg" </dev/null
 	if test -n "$(filter streams resources gallery,$(GUEST))"; then
 	    timeout 180 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/streams" "$$tmp/source/distribution/lab/network/Network/integrations/cathedral/streams/build.omg" </dev/null
-	    if test -n "$(filter resources gallery,$(GUEST))"; then
+	    if test "$(MQTT)" = 1; then
+	        for package in protocols clients; do
+	            timeout 180 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/$$package-mqtt" "$$tmp/source/distribution/lab/network/Network/$$package/mqtt/build.omg" </dev/null
+	        done
+	    elif test -n "$(filter resources gallery,$(GUEST))"; then
 	        timeout 150 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/http" "$$tmp/source/distribution/lab/network/Network/clients/http/build.omg" </dev/null
 	    fi
 	elif test "$(GUEST)" = sharing; then
@@ -269,7 +279,21 @@ stage:
 	    sed -i 's/|provider|::run(/|provider|::run_with_dns_tcp(/' "$$entry"
 	    grep -Fq '|provider|::run_with_dns_tcp(' "$$entry"
 	fi
-	if test "$(DATAGRAM)" = 1; then
+	if test "$(MQTT)" = 1; then
+	    for dependency in clients/mqtt protocols/mqtt protocols/mqtt/v5 examples/streams/mqtt; do
+	        mkdir -p "$$stage/$$dependency"
+	        cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
+	    done
+	    entry="$$stage/examples/streams/main.omg"
+	    sed -i 's|^use provider.omg;$$|use mqtt/provider.omg as provider;|;s|^use consumer.omg;$$|use mqtt/client.omg as consumer;|' "$$entry"
+	    grep -Fxq 'use mqtt/provider.omg as provider;' "$$entry"
+	    grep -Fxq 'use mqtt/client.omg as consumer;' "$$entry"
+	    build="$$stage/examples/streams/build.omg"
+	    for dependency in clients/mqtt protocols/mqtt; do
+	        sed -i "/location: \"..\\/..\\/protocols\\/dns\"/a\\    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"../../$$dependency\" }));" "$$build"
+	        grep -Fq "location: \"../../$$dependency\"" "$$build"
+	    done
+	elif test "$(DATAGRAM)" = 1; then
 	    entry="$$stage/examples/streams/main.omg"
 	    sed -i 's/^use provider.omg;$$/use datagram_provider.omg as provider;/;s/^use consumer.omg;$$/use datagram_client.omg as consumer;/' "$$entry"
 	    grep -Fxq 'use datagram_provider.omg as provider;' "$$entry"
