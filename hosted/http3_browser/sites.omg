@@ -68,16 +68,30 @@ public machine load<State, const Links: |dependent|::Discover<State, |nav|::Reso
     blocks?
     terminates?
 {
+    let site_index: u64 = initial(profile, job);
+    let outcome: u8 = match slots.length <= 8 {
+        true -> blocks? follow::<State,
+        Links>(profile, partition, ca, job, state, slots, site_index, 5), false -> |nav|::REFUSED
+    };
+    finish(job, outcome)
+}
+
+machine initial(
+    profile: @mutable Profile,
+    job: @mutable |nav|::Resource
+) -> u64 {
     profile.sealed = true;
     mutable empty: |nav|::Page;
     job.page = empty;
     job.connection = 0;
     job.version = 0;
-    let site_index: u64 = |origins|::initial(@profile.grants.sites, profile.grants.count, job);
-    let outcome: u8 = match slots.length <= 8 {
-        true -> blocks? follow::<State,
-        Links>(profile, partition, ca, job, state, slots, site_index, 5), false -> |nav|::REFUSED
-    };
+    |origins|::initial(@profile.grants.sites, profile.grants.count, job)
+}
+
+machine finish(
+    job: @mutable |nav|::Resource,
+    outcome: u8
+) -> u8 {
     job.page.outcome = outcome;
     match outcome != |nav|::OK {
         true -> {
@@ -87,6 +101,50 @@ public machine load<State, const Links: |dependent|::Discover<State, |nav|::Reso
         false -> {}
     };
     outcome
+}
+
+machine peer_of(
+    site: @|origins|::Pair
+) -> |race|::Candidate {
+    transition site.route {
+        |pinning|::Destination::Pinned { endpoint } -> endpoint,
+        |pinning|::Destination::System -> |race|::Candidate { .. }
+    }
+}
+
+// Check trust and route before leaving the active origin. Once the
+// switch is authorized, its old cache is gone even if contact fails.
+machine activate(
+    profile: @mutable Profile,
+    partition: u64,
+    ca: @[u8],
+    site_index: u64
+) -> |origins|::Pair {
+    let site: |origins|::Pair = match site_index < 8 && site_index < profile.grants.count {
+        true -> profile.grants.sites[site_index],
+        false -> |origins|::Pair { .. }
+    };
+    let peer: |race|::Candidate = peer_of(@site);
+    let length: u64 = site.length;
+    let width: u64 = profile.width;
+    let allowed: bool8 = length > 8 && length <= 267 && width <= 16 && |session|::permitted(@profile.local[..width], @peer) && |pinning|::allowed(
+        site.route,
+        @site.origin[..length]
+    ) && |provider|::allow_document(@mutable profile.session.app, partition, ca, 5000);
+    match allowed {
+        true -> {
+            match profile.active != 0 && profile.active != site_index +| 1 {
+                true -> |session|::leave_origin(@mutable profile.session),
+                false -> {}
+            };
+            profile.active = site_index +| 1;
+        },
+        false -> {}
+    };
+    transition allowed {
+        true -> site,
+        false -> |origins|::Pair { .. }
+    }
 }
 
 machine follow<State, const Links: |dependent|::Discover<State, |nav|::Resource>>(
@@ -103,45 +161,28 @@ machine follow<State, const Links: |dependent|::Discover<State, |nav|::Resource>
     blocks?
     terminates?
 {
-    let status: u8 = match {
-        site_index >= 8 || site_index >= profile.grants.count -> |nav|::REFUSED,
-        !|provider|::allow_document(@mutable profile.session.app, partition, ca, 5000) -> |nav|::REFUSED,
-        _ -> {
-            let site: |origins|::Pair = profile.grants.sites[site_index];
-            let length: u64 = site.length;
-            let width: u64 = profile.width;
-            let peer: |race|::Candidate = match site.route {
-                |pinning|::Destination::Pinned { endpoint } -> endpoint,
-                |pinning|::Destination::System -> |race|::Candidate { .. }
-            };
-            match {
-                length > 267 || width > 16 || !|session|::permitted(@profile.local[..width], @peer) || !|pinning|::allowed(site.route, @site.origin[..length]) ->
-                    |nav|::REFUSED,
-                _ -> {
-                    match profile.active != 0 && profile.active != site_index + 1 {
-                        true -> {
-                            |session|::leave_origin(@mutable profile.session);
-                        },
-                        false -> {}
-                    };
-                    profile.active = site_index + 1;
-                    let result: |session|::Result = blocks? |document|::load_from::<State, Links>(
-                        @mutable profile.session,
-                        |browser|::OMIT,
-                        partition,
-                        @site.origin[..length],
-                        ca,
-                        @profile.local[..width],
-                        @peer.octets[..width],
-                        5000,
-                        job,
-                        state,
-                        slots,
-                        @profile.grants
-                    );
-                    result.outcome
-                }
-            }
+    let site: |origins|::Pair = activate(profile, partition, ca, site_index);
+    let peer: |race|::Candidate = peer_of(@site);
+    let length: u64 = site.length;
+    let width: u64 = profile.width;
+    let status: u8 = match length > 0 && length <= 267 && width <= 16 {
+        false -> |nav|::REFUSED,
+        true -> {
+            let result: |session|::Result = blocks? |document|::load_from::<State, Links>(
+                @mutable profile.session,
+                |browser|::OMIT,
+                partition,
+                @site.origin[..length],
+                ca,
+                @profile.local[..width],
+                @peer.octets[..width],
+                5000,
+                job,
+                state,
+                slots,
+                @profile.grants
+            );
+            result.outcome
         }
     };
     let step: |origins|::Step = |origins|::advance(@profile.grants.sites, profile.grants.count, job, status, remaining);
@@ -149,5 +190,63 @@ machine follow<State, const Links: |dependent|::Discover<State, |nav|::Resource>
         step.status != |nav|::REDIRECT || remaining == 0 -> step.status,
         _ -> blocks? follow::<State,
         Links>(profile, partition, ca, job, state, slots, step.site_index, remaining - 1)
+    }
+}
+
+// Reuse at most one origin's private page cache. This mode never
+// discovers children or forwards a validator through a redirect.
+public machine get(
+    profile: @mutable Profile,
+    partition: u64,
+    ca: @[u8],
+    reload: bool8,
+    job: @mutable |nav|::Resource
+) -> u8
+    blocks?
+{
+    let site_index: u64 = initial(profile, job);
+    let outcome: u8 = blocks? follow_cached(profile, partition, ca, reload, job, site_index, 5);
+    finish(job, outcome)
+}
+
+machine follow_cached(
+    profile: @mutable Profile,
+    partition: u64,
+    ca: @[u8],
+    reload: bool8,
+    job: @mutable |nav|::Resource,
+    site_index: u64,
+    remaining: u64
+) -> u8
+    requires remaining <= 5
+    blocks?
+    terminates by remaining
+{
+    let site: |origins|::Pair = activate(profile, partition, ca, site_index);
+    let length: u64 = site.length;
+    let width: u64 = profile.width;
+    let status: u8 = match length > 0 && length <= 267 && width <= 16 {
+        false -> |nav|::REFUSED,
+        true -> {
+            let result: |session|::Result = blocks? |session|::cached_from(
+                @mutable profile.session,
+                |browser|::OMIT,
+                partition,
+                @site.origin[..length],
+                ca,
+                @profile.local[..width],
+                peer_of(@site),
+                5000,
+                reload,
+                job,
+                @profile.grants
+            );
+            result.outcome
+        }
+    };
+    let step: |origins|::Step = |origins|::advance(@profile.grants.sites, profile.grants.count, job, status, remaining);
+    transition {
+        step.status != |nav|::REDIRECT || remaining == 0 -> step.status,
+        _ -> blocks? follow_cached(profile, partition, ca, reload, job, step.site_index, remaining - 1)
     }
 }
