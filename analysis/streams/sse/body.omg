@@ -1,0 +1,103 @@
+// HTTP transfer boundaries and SSE record boundaries are independent.
+// The cursor retains an unfinished entity slice after each event.
+use {network_http}/wire.omg as http;
+use {network_http}/entity.omg;
+use {network_sse}/stream.omg as sse;
+use sse/headers.omg;
+use ordered.omg as order;
+
+public data State {
+    decoder: |entity|::Decoder;
+    parser: |sse|::Stream;
+    consumed: u64;
+    done: bool8;
+    discarded: bool8;
+}
+
+public data Cursor [copy] {
+    offset: u64;
+    stop: u64;
+}
+
+public data Event [copy] {
+    ready: bool8;
+    status: u8;
+    end_offset: u64;
+    data_length: u64;
+    type_length: u64;
+    id_length: u64;
+    has_retry: bool8;
+    retry_ms: u64;
+}
+
+public machine next(
+    state: @mutable State,
+    cursor: @mutable Cursor,
+    payload: @[u8],
+    eof: bool8
+) -> Event {
+    advance(state, cursor, payload, eof, (payload.length *| 2) +| 1)
+}
+
+machine advance(
+    state: @mutable State,
+    cursor: @mutable Cursor,
+    payload: @[u8],
+    eof: bool8,
+    budget: u64
+) -> Event
+    terminates by budget
+{
+    let start: u64 = cursor.offset;
+    let stop: u64 = cursor.stop;
+    let result: Event = match {
+        budget == 0 || start > payload.length || stop > payload.length -> Event { status: |order|::INVALID, .. },
+        start < stop -> {
+            let progress: |sse|::Result = |sse|::feed(@mutable state.parser, @payload[start..stop], false);
+            cursor.offset = start +| progress.consumed;
+            state.consumed = state.consumed +| progress.consumed;
+            match {
+                progress.status == |sse|::LIMIT -> Event { status: |order|::LIMIT, .. },
+                progress.status == |sse|::EVENT ->
+                    Event {
+                        ready: true,
+                        status: |order|::RUNNING,
+                        end_offset: state.consumed,
+                        data_length: state.parser.event.length,
+                        type_length: state.parser.event.kind_length,
+                        id_length: state.parser.event.id.length,
+                        has_retry: state.parser.has_retry,
+                        retry_ms: state.parser.retry_ms
+                    },
+                cursor.offset != stop -> Event { status: |order|::INVALID, .. },
+                _ -> Event { .. }
+            }
+        },
+        _ -> {
+            let part: |entity|::Result = |entity|::next(@mutable state.decoder, @payload[start..], eof);
+            cursor.offset = start +| part.consumed;
+            match {
+                part.status == |entity|::DATA -> {
+                    cursor.stop = cursor.offset;
+                    cursor.offset = start +| part.start;
+                    Event { .. }
+                },
+                part.status == |http|::SHORT -> Event { status: |order|::RUNNING, .. },
+                part.status == |http|::OK -> {
+                    state.discarded = state.parser.status != |sse|::EVENT && (state.parser.used != 0 || state.parser.data_seen);
+                    _ = |sse|::feed(@mutable state.parser, "", true);
+                    state.done = true;
+                    match cursor.offset == payload.length {
+                        true -> Event { status: |order|::RUNNING, .. },
+                        false -> Event { status: |order|::UNSUPPORTED, .. }
+                    }
+                },
+                _ -> Event { status: |headers|::failure(part.status), .. }
+            }
+        }
+    };
+    transition {
+        result.status != 0 || budget == 0 -> result,
+        _ -> advance(state, cursor, payload, eof, budget - 1)
+    }
+}

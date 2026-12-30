@@ -295,6 +295,10 @@ include tests/differential/clock.mk
 compare: clocks
 
 include tests/differential/events.mk
+.PHONY: sse-events
+compare: sse-events
+sse-events:
+	$(MAKE) -s -f tests/differential/sse-peer.mk offline
 include tests/differential/joins.mk
 compare: tls-events
 

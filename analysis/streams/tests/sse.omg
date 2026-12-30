@@ -1,0 +1,130 @@
+use tests/support.omg;
+use sse.omg;
+use sse/body.omg;
+use ordered.omg as order;
+use {omega}/language/core/collections/slice.omg;
+
+public trait StreamTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine packet(
+    connection: @mutable |sse|::Connection,
+    pool: @mutable [|sse|::Scratch],
+    number: u64,
+    flags: u16,
+    client: bool8,
+    payload: @[u8]
+) -> |sse|::Batch {
+    let sequence: u32 = match client {
+        true -> connection.client.expected,
+        false -> connection.server.expected
+    };
+    let segment: |order|::Segment = |order|::Segment {
+        packet: number,
+        sequence: sequence,
+        declared: payload.length,
+        flags: flags
+    };
+    |sse|::begin(connection, pool, segment, payload.length, client)
+}
+
+machine request(
+    connection: @mutable |sse|::Connection,
+    pool: @mutable [|sse|::Scratch]
+) {
+    let get: @[u8] = "GET /events HTTP/1.1\r\nHost: x\r\n\r\n";
+    mutable batch: |sse|::Batch = packet(connection, pool, 1, 2, true, get);
+    _ = |sse|::next(connection, pool, @mutable batch, get);
+}
+
+machine identity_and_eof()
+    satisfies StreamTests::run
+{
+    mutable connection: |sse|::Connection;
+    mutable pool: [|sse|::Scratch; 1];
+    request(@mutable connection, @mutable pool[..]);
+    let start: @[u8] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nretry: 150\nid: one\nevent: begin\ndata: ready\n\n";
+    mutable opening: |sse|::Batch = packet(@mutable connection, @mutable pool[..], 2, 18, false, start);
+    let first: |body|::Event = |sse|::next(@mutable connection, @mutable pool[..], @mutable opening, start);
+    |support|::check(first.ready && first.id_length == 3 && first.type_length == 5 && first.data_length == 5 && first.has_retry && first.retry_ms == 150);
+    |support|::check(!|sse|::next(@mutable connection, @mutable pool[..], @mutable opening, start).ready && !connection.complete);
+    let finish: @[u8] = "data: second\n\nid:\ndata:\n\nid: lost\ndata: incomplete\n";
+    mutable last: |sse|::Batch = packet(@mutable connection, @mutable pool[..], 3, 17, false, finish);
+    let second: |body|::Event = |sse|::next(@mutable connection, @mutable pool[..], @mutable last, finish);
+    |support|::check(second.ready && second.id_length == 3 && second.data_length == 6 && second.type_length == 7 && second.retry_ms == 150);
+    |support|::check(|slice|::bytes_equal(@pool[0].entity.parser.event.id.bytes[..3], "one"));
+    let reset: |body|::Event = |sse|::next(@mutable connection, @mutable pool[..], @mutable last, finish);
+    |support|::check(reset.ready && reset.id_length == 0 && reset.data_length == 0);
+    |support|::check(!|sse|::next(@mutable connection, @mutable pool[..], @mutable last, finish).ready);
+    |support|::check(connection.complete && connection.discarded && connection.events == 3 && !pool[0].claimed && pool[0].entity.parser.last.length == 0);
+}
+
+machine split_chunked()
+    satisfies StreamTests::run
+{
+    mutable connection: |sse|::Connection;
+    mutable pool: [|sse|::Scratch; 1];
+    request(@mutable connection, @mutable pool[..]);
+    let start: @[u8] = "HTTP/1.1 200 OK\r\nContent-Type: text/event";
+    mutable opening: |sse|::Batch = packet(@mutable connection, @mutable pool[..], 2, 18, false, start);
+    |support|::check(!|sse|::next(@mutable connection, @mutable pool[..], @mutable opening, start).ready);
+    let next: @[u8] = "-stream\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ndat\r\n5\r\na:x\n\n\r\n";
+    mutable record: |sse|::Batch = packet(@mutable connection, @mutable pool[..], 3, 16, false, next);
+    let event: |body|::Event = |sse|::next(@mutable connection, @mutable pool[..], @mutable record, next);
+    |support|::check(event.ready && event.data_length == 1 && event.end_offset == 8 && connection.chunked && connection.response == 3);
+    |support|::check(!|sse|::next(@mutable connection, @mutable pool[..], @mutable record, next).ready && !connection.complete);
+    let end: @[u8] = "0\r\n\r\n";
+    mutable last: |sse|::Batch = packet(@mutable connection, @mutable pool[..], 4, 16, false, end);
+    |support|::check(!|sse|::next(@mutable connection, @mutable pool[..], @mutable last, end).ready);
+    |support|::check(connection.complete && !connection.discarded && !pool[0].claimed && connection.events == 1);
+}
+
+machine outcome(
+    response: @[u8]
+) -> u8 {
+    mutable connection: |sse|::Connection;
+    mutable pool: [|sse|::Scratch; 1];
+    request(@mutable connection, @mutable pool[..]);
+    _ = packet(@mutable connection, @mutable pool[..], 2, 18, false, "");
+    mutable batch: |sse|::Batch = packet(@mutable connection, @mutable pool[..], 3, 17, false, response);
+    let item: |body|::Event = |sse|::next(@mutable connection, @mutable pool[..], @mutable batch, response);
+    transition {
+        item.ready || pool[0].claimed -> 0,
+        _ -> |sse|::status(@connection)
+    }
+}
+
+machine refuse_incomplete_and_unsupported()
+    satisfies StreamTests::run
+{
+    |support|::check(outcome("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 8\r\n\r\ndata:") == |order|::TRUNCATED);
+    |support|::check(outcome("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata:") == |order|::TRUNCATED);
+    |support|::check(outcome("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\ndata:secret\n\n") == |order|::UNSUPPORTED);
+    |support|::check(outcome("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\n\r\n") == |order|::UNSUPPORTED);
+    |support|::check(outcome("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Type: text/event-stream\r\n\r\n") == |order|::UNSUPPORTED);
+    |support|::check(outcome("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n") == |order|::INVALID);
+    |support|::check(outcome("HTTP/1.1 204 No Content\r\n\r\n") == |order|::FIN);
+    |support|::check(outcome("HTTP/1.1 204 No Content\r\n\r\nextra") == |order|::INVALID);
+}
+
+machine truncated_capture_and_fin()
+    satisfies StreamTests::run
+{
+    mutable connection: |sse|::Connection;
+    mutable pool: [|sse|::Scratch; 1];
+    request(@mutable connection, @mutable pool[..]);
+    let start: @[u8] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: open\n\n";
+    mutable opening: |sse|::Batch = packet(@mutable connection, @mutable pool[..], 2, 18, false, start);
+    |support|::check(|sse|::next(@mutable connection, @mutable pool[..], @mutable opening, start).ready);
+    |support|::check(!|sse|::next(@mutable connection, @mutable pool[..], @mutable opening, start).ready && !connection.complete && pool[0].claimed);
+    mutable close: |sse|::Batch = packet(@mutable connection, @mutable pool[..], 3, 17, false, "");
+    |support|::check(!|sse|::next(@mutable connection, @mutable pool[..], @mutable close, "").ready);
+    |support|::check(connection.complete && !connection.discarded && !pool[0].claimed && connection.events == 1);
+
+    mutable omitted: |sse|::Connection;
+    mutable none: [|sse|::Scratch; 0];
+    request(@mutable omitted, @mutable none[..]);
+    |support|::check(omitted.status == |order|::LIMIT);
+}

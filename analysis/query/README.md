@@ -405,6 +405,12 @@ columns require explicit TSV selection.
 MQTT uses the exact-byte argument of `matches_strings` for the topic or
 first filter. For example, `mqtt.topic="local/+"` matches those seven
 bytes literally. This comparison performs no MQTT wildcard expansion.
+
+Server-sent events bind the type (`sse.event`) and current ID (`sse.id`)
+as the first and second string arguments respectively. Both compare
+case-sensitive bytes. An empty ID fails presence and both comparisons.
+Use `sse.id_length=0` to include events without a current ID.
+
 Use `observed.resolve` and `observed.profile` to translate between
 profile names and their individual scope bits.
 

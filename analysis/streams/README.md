@@ -26,6 +26,7 @@ decoder requires a client role, it assumes A.
 | DNS | [Length-prefixed messages and reply tracking](dns_timeline.omg) | [Reordering and ambiguous replies](tests/dns.omg) |
 | MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg) | [Version refusal and partial packets](tests/mqtt.omg) |
 | WebSocket | [HTTP upgrade and frame state](ws_timeline.omg) | [Early data and fragmented messages](tests/websocket.omg) |
+| Server-sent events | [GET, response headers and incremental dispatch](sse.omg) | [ID persistence, split chunks and EOF](tests/sse.omg) |
 
 Run `make check-analysis/streams` from the repository root for all
 [registered groups](build.omg). See the [test guide](tests/) for the
@@ -346,6 +347,32 @@ error or reset. Initial headers and complete chunked messages have a
 32768-byte budget. Fixed-length and close-delimited bodies use byte
 counters after framing and follow the 1 MiB HTTP codec limit. Only
 a contiguous FIN terminates a close-delimited body.
+
+## Server-sent events
+
+Use [sse.omg](sse.omg) for one cleartext EventSource exchange per TCP
+connection. A caller owns a zeroed `Connection` per flow and a shared
+slice of `Scratch` entries. Each entry holds a 32 KiB [header
+buffer](sse/headers.omg), an HTTP transfer decoder and an [event
+parser](../../protocols/sse/README.md). The inspector provides 24 entries.
+
+1. Call `begin` for every ordered segment including a bare FIN. Pass the
+   TCP payload length and whether the sender is the client.
+2. Pass the resulting batch and the same payload to `next`. While
+   `ready` is true, read the lengths and consumed entity offset. The type,
+   ID and data in `pool[connection.scratch_id - 1].entity.parser.event`
+   remain valid until the next call. Treat all three as sensitive.
+3. Drain the batch until `ready` is false. Use `status` to distinguish
+   incomplete headers, refusal, limits, sequence errors and FIN. A
+   completed entity or terminal error releases its slot. Keep the pool
+   alive for all connections in a capture.
+
+The [body cursor](sse/body.omg) feeds each fixed-length, chunked or
+close-delimited entity fragment independently. It emits at the blank
+line even if more HTTP data is pending. EOF discards any unterminated
+record. Only an observed FIN ends a close-delimited response. Follow
+the [inspector example](../../tools/inspect/guides/events.md#query-server-sent-events)
+for the supported headers and event fields.
 
 ## Explicit string sampling
 

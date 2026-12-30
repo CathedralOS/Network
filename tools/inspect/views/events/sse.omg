@@ -1,0 +1,178 @@
+// Pull completed server-sent events while an HTTP body is still open.
+use {network_statistics}/frequency_index.omg as expanded;
+use {network_query}/stream_fields.omg as field;
+use {network_streams}/sse.omg;
+use {network_streams}/sse/body.omg;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/process_authority.omg as io;
+use output.omg;
+use views/events/profile.omg;
+use views/events/report.omg as rendering;
+
+public data Storage {
+    flows: [|sse|::Connection; 4096];
+    pool: [|sse|::Scratch; 24];
+}
+
+Events satisfies |profile|::Profile<Storage> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Storage
+    )
+        reaches none
+    {
+        count(@mutable state.tally, @storage.flows[..], 0);
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Storage,
+        values_index: @mutable [|expanded|::Cell],
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let flow_index: u64 = direction.sender / 2;
+        let ok: bool8 = match flow_index < 4096 {
+            true -> {
+                mutable batch: |sse|::Batch = |sse|::begin(
+                    @mutable storage.flows[flow_index],
+                    @mutable storage.pool[..],
+                    direction.segment,
+                    payload.length,
+                    direction.from_client
+                );
+                events(
+                    @mutable state.line,
+                    @mutable state.tally,
+                    storage,
+                    values_index,
+                    columns,
+                    predicate,
+                    context,
+                    report,
+                    frame,
+                    payload,
+                    flow_index,
+                    @mutable batch,
+                    payload.length +| 1
+                )
+            },
+            false -> false
+        };
+        ok
+    }
+}
+
+machine events(
+    line: @mutable |output|::Line,
+    tally: @mutable |profile|::Tally,
+    storage: @mutable Storage,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    flow_index: u64,
+    batch: @mutable |sse|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires flow_index < 4096
+    terminates by budget
+{
+    let item: |body|::Event = |sse|::next(@mutable storage.flows[flow_index], @mutable storage.pool[..], batch, payload);
+    let connection: @|sse|::Connection = @storage.flows[flow_index];
+    let scratch_id: u64 = connection.scratch_id;
+    let type_length: u64 = item.type_length;
+    let id_length: u64 = item.id_length;
+    let ok: bool8 = match {
+        !item.ready -> true,
+        scratch_id == 0 || scratch_id > 24 || type_length > 256 || id_length > 1024 -> false,
+        _ -> {
+            tally.events = tally.events +| 1;
+            tally.payload_bytes = tally.payload_bytes +| item.data_length;
+            context.observed = fields(connection, item);
+            |rendering|::emit_fields(
+                line,
+                tally,
+                values_index,
+                columns,
+                predicate,
+                context,
+                report,
+                frame,
+                "sse_event",
+                @storage.pool[scratch_id - 1].entity.parser.event.kind[..type_length],
+                @storage.pool[scratch_id - 1].entity.parser.event.id.bytes[..id_length]
+            )
+        }
+    };
+    transition {
+        !ok || !item.ready -> ok,
+        budget == 0 -> false,
+        _ -> events(line, tally, storage, values_index, columns, predicate, context, report, frame, payload, flow_index, batch, budget - 1)
+    }
+}
+
+machine fields(
+    connection: @|sse|::Connection,
+    item: |body|::Event
+) -> |event|::Fields {
+    mutable fields: |event|::Fields;
+    |event|::set(@mutable fields, |field|::SSE_NUMBER, connection.events);
+    |event|::set(@mutable fields, |field|::SSE_REQUEST_IN, connection.request);
+    |event|::set(@mutable fields, |field|::SSE_RESPONSE_IN, connection.response);
+    |event|::set(@mutable fields, |field|::SSE_END_OFFSET, item.end_offset);
+    |event|::set(@mutable fields, |field|::SSE_DATA_LENGTH, item.data_length);
+    |event|::set(@mutable fields, |field|::SSE_TYPE_LENGTH, item.type_length);
+    |event|::set(@mutable fields, |field|::SSE_ID_LENGTH, item.id_length);
+    |event|::set(@mutable fields, |field|::SSE_CHUNKED, |profile|::bit(connection.chunked));
+    match item.has_retry {
+        true -> |event|::set(@mutable fields, |field|::SSE_RETRY_MS, item.retry_ms),
+        false -> {}
+    };
+    fields
+}
+
+machine count(
+    tally: @mutable |profile|::Tally,
+    flows: @[|sse|::Connection],
+    flow_index: u64
+)
+    terminates by flows.length -| flow_index
+{
+    match flow_index < flows.length && flows[flow_index].status != 0 {
+        true -> {
+            let flow: @|sse|::Connection = @flows[flow_index];
+            let outcome: u64 = |sse|::status(flow) as u64;
+            match outcome < 14 {
+                true -> {
+                    tally.statuses[outcome] = tally.statuses[outcome] +| 1;
+                },
+                false -> {}
+            };
+            tally.requests = tally.requests +| |profile|::bit(flow.request != 0);
+            tally.replies = tally.replies +| |profile|::bit(flow.response != 0 && !flow.stopped);
+            tally.complete = tally.complete +| |profile|::bit(flow.complete && !flow.stopped);
+            tally.stopped = tally.stopped +| |profile|::bit(flow.stopped);
+            tally.discarded = tally.discarded +| |profile|::bit(flow.discarded);
+        },
+        false -> {}
+    };
+    transition {
+        flow_index >= flows.length -> {},
+        _ -> count(tally, flows, flow_index + 1)
+    }
+}

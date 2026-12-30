@@ -21,6 +21,7 @@ the adapter's field mapping also applies to multi-megabyte bodies.
 | Length-prefixed DNS message | [dns.omg](dns.omg) | [dns_timeline.omg](../../../../analysis/streams/dns_timeline.omg) |
 | MQTT control packet | [mqtt.omg](mqtt.omg) | [mqtt_timeline.omg](../../../../analysis/streams/mqtt_timeline.omg) |
 | HTTP Upgrade followed by WebSocket frames | [websocket.omg](websocket.omg) | [ws_timeline.omg](../../../../analysis/streams/ws_timeline.omg) |
+| Server-sent events before HTTP completion | [sse.omg](sse.omg) | [sse.omg](../../../../analysis/streams/sse.omg) |
 
 ## Trace a result
 
