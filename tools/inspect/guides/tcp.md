@@ -8,6 +8,7 @@ Start with the first observed packet number of a [conversation](../../../analysi
 - [Export a conversation report as protobuf](protobuf.md)
 - [Initial round-trip time](#initial-round-trip-time)
 - [TCP segments across conversations](#tcp-segments-across-conversations)
+- [Time a zero receive window](#time-a-zero-receive-window)
 - [Payload coverage](#payload-coverage)
 - [Timestamps and selective ACKs](#timestamps-and-selective-acks)
 - [TCP sequence and ACK analysis](#tcp-sequence-and-ack-analysis)
@@ -184,14 +185,38 @@ distinct selected values. A budget of seven flows would omit the
 requested port. `--capacity` sizes the value table independently.
 
 On Linux x86-64 TCP analysis reserves about 29 MiB by default and
-7.1 GiB at the maximum. This includes 352 bytes per flow for both
-coverage trackers. Packet inspection without TCP analysis avoids these
+7.2 GiB at the maximum. This includes 352 bytes per flow for both
+coverage trackers and 128 bytes for two zero-window intervals. Packet inspection without TCP analysis avoids these
 tables. The [sequence observer](../../../analysis/tcp/#sequence-and-cumulative-ack-evidence)
 groups histories by depth so connections with a few unacknowledged
 segments touch fewer pages. Busy flows can use the entire reservation.
 Allocation refusal returns exit 4 before the TSV heading or input scan.
 See the [million-flow check](../../../tests/benchmarks/capture/#tcp-ack-evidence-at-scale)
 for memory and timing results.
+
+## Time a zero receive window
+
+Which receiver advertised a closed window for at least one second?
+
+```sh
+gzip -dc tests/differential/stalled.pcap.gz | build/inspect/inspect /dev/stdin --tcp --tsv tcp.src_port,tcp.analysis.zero_window_start,tcp.analysis.zero_window_reports,tcp.analysis.zero_window_probes,tcp.analysis.zero_window_time --where 'tcp.analysis.zero_window_time>=1'
+```
+
+Packet 74 reopens the window advertised by port 44058. The first zero
+appears on packet 70. The repeat at 72 leaves the starting time intact.
+The elapsed time is **1.312004 seconds**. Neither intervening pure ACK
+qualifies as a one-byte probe. Use `tcp.analysis.zero_window_time_ticks`
+for raw capture ticks. To include recoveries without comparable clocks,
+filter on `tcp.analysis.zero_window_reopened` alone.
+
+The [tracker](../../../analysis/tcp/#time-a-zero-receive-window) measures
+the gap between observations. Packets missed at the capture point can
+hide earlier changes. A long interval alone cannot establish that a
+sender had data queued. In the summary, `stalls` counts all intervals,
+`reopened` includes `timed_stalls`, `abandoned_stalls` counts intervals
+lost to closure or uncertain evidence, and `open_stalls` counts those
+still open at EOF. These totals cover all analyzed segments before
+filtering.
 
 ## Payload coverage
 

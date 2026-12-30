@@ -408,6 +408,9 @@ execution. The `proxy` profile accepts both `proxy.*` and `tls.*` fields
 on one row. For example, `proxy.target_port=443 && tls.handshake.type=1`
 matches a visible ClientHello after a successful CONNECT to port 443.
 Direct TLS has no proxy metadata, so its profile rejects that query.
+Use `tls.time>=0.005` to select a [first server reaction](../../tools/inspect/guides/events.md#time-the-first-tls-response)
+at least five milliseconds after the completed ClientHello. Both
+direct TLS and CONNECT support this query.
 Use `tls.alert_message.fatal=true` for visible fatal alerts. A zero
 description means close_notify. An absent description can indicate
 a protected control record. Check `tls.control.status` for details.
@@ -505,6 +508,11 @@ columns require explicit TSV selection.
 MQTT uses the exact-byte argument of `matches_strings` for the topic or
 first filter. For example, `mqtt.topic="local/+"` matches those seven
 bytes literally. This comparison performs no MQTT wildcard expansion.
+Use `supports` with profile `MQTT5` to allow both the shared MQTT fields
+and [level 5 properties](../../tools/inspect/guides/events.md#query-mqtt-5).
+The producer must supply the resolved topic for an alias-only PUBLISH.
+If unavailable, pass an empty slice. The numeric `mqtt.topic_len` always
+reports the length on the wire.
 
 For server-sent events use [display.matches_event](display.omg) to
 supply three borrowed strings in order. They are the event type

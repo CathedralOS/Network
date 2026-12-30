@@ -38,7 +38,12 @@ When a parser rejects a message, identify the layer that stopped.
   tests reuse an ID across simultaneous publishers, complete QoS 2 in
   stages and exercise repeated or disputed IDs and the queue bound.
   [Mosquitto replay](../../../tests/differential/mqtt-peer.mk) covers
-  multi-segment publications and explicit topic output.
+  multi-segment publications and explicit topic output. MQTT 5 tests
+  exercise a split CONNECT, AUTH before CONNACK, a failed QoS 2
+  exchange, alias replacement and capacity. Publication tests reuse the
+  same alias in opposite directions and refuse an unresolved alias in
+  the second stream. [Compare with TShark](../../../tests/differential/mqtt5-peer.mk)
+  using `make -f tests/differential/Makefile mqtt5-events`.
 - [DNS tracking](../dns_timeline.omg) can lose reply history after a
   bounded queue fills. [DNS tests](dns.omg) distinguish a missing
   request from ambiguous candidates.

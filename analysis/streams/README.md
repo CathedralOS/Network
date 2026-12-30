@@ -20,12 +20,12 @@ decoder requires a client role, it assumes A.
 
 | Protocol | Ordered segment input | Examples and failure cases |
 | --- | --- | --- |
-| TLS | [Records, hellos and control evidence](timeline.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
+| TLS | [Records, hellos and control evidence](timeline.omg), [response time](hello_timing.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
 | HTTP CONNECT | [Separate a proxy response from subsequent tunnel bytes](tunnel.omg) | [Split headers, denials and unpaired data](tests/tunnel.omg) |
 | HTTP/1.1 | [Request and response pairing](web.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
 | HTTP/2 | [Frame and header assembly](h2_timeline.omg), [multiplexed replies](h2_exchanges.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
 | DNS | [Length-prefixed messages and reply tracking](dns_timeline.omg) | [Reordering and ambiguous replies](tests/dns.omg) |
-| MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg), [publication ranges](mqtt_messages.omg), [reply tracking](mqtt_exchanges.omg) | [Version refusal and partial packets](tests/mqtt.omg) |
+| MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg), [publication ranges](mqtt_messages.omg), [reply tracking](mqtt_exchanges.omg), [MQTT 5 properties](mqtt5.omg) and [topic aliases](mqtt_aliases.omg) | [Version refusal and partial packets](tests/mqtt.omg) |
 | WebSocket | [HTTP upgrade and frame state](ws_timeline.omg), [message catalog](ws_messages.omg) | [Early data and fragmented messages](tests/websocket.omg) |
 | Server-sent events | [GET, response headers and incremental dispatch](sse.omg) | [ID persistence, split chunks and EOF](tests/sse.omg) |
 
@@ -174,12 +174,13 @@ and the server at CONNACK. Each Item carries numeric MQTT metadata and
 ranges relative to the start of that control packet. Only the outer
 offset is relative to the stream. A missing or unsupported CONNECT
 leaves broker data unpaired. The [wire parser](../../protocols/mqtt/)
-also serves endpoint applications. This observer handles 3.1.1 only.
+also serves endpoint applications. This selector accepts 3.1.1 only.
+Use [MQTT5](#mqtt-5-controls) for protocol level 5.
 
 ## Complete-direction record cursor
 
 [records.omg](records.omg) provides a second entry point for complete,
-aligned TLS, DNS or prior-knowledge HTTP/2 streams up to 1 MiB per direction.
+aligned TLS, DNS, MQTT or prior-knowledge HTTP/2 streams up to 1 MiB per direction.
 For capture data, validate the [strict TCP reconstruction](../tcp/README.md#complete-directional-export)
 first. The cursor does no transport validation.
 
@@ -308,6 +309,37 @@ on exhaustion. An empty sample slice suppresses topic copying. To request
 the full first topic or filter use a 65535-byte buffer and read exactly
 the event's `topic` bytes. Treat scratch and sample storage as sensitive.
 
+## MQTT 5 controls
+
+Choose `decode::MQTT5` in bounded analysis or `records.next`. Use
+`records.bind_broker` to attach the broker cursor to a client with a
+verified level 5 CONNECT. For live segments choose `begin_profile`
+with `level5=true` on both senders throughout the conversation. For
+broker segments set `connected` from the client sender's `acknowledged`
+flag. The broker can send AUTH challenges before CONNACK. AUTH alone
+does not establish a grant. Unknown versions leave broker data unpaired.
+
+The [level 5 reader](../../protocols/mqtt/v5/) validates the control
+syntax, including property lists. Inspect `item.mqtt.v5` or
+`event.info.v5` for [numeric evidence](mqtt5.omg). Test `encoded` and
+`will_encoded` for the presence of each property length prefix. Use
+`has` with the property identifier to distinguish a zero from an absent
+numeric value. An implicit success code is zero. SUBACK, UNSUBACK and
+a repeated Subscription Identifier expose the first value.
+
+To link aliases, provide one [table](mqtt_aliases.omg) for the scan.
+Call `observe` on every valid PUBLISH, including those that a later
+filter will exclude. Use a unique stable sender ID for each direction
+of each connection, the opposite sender's `alias_maximum` and the
+topic length on the wire. Pass the same sample slice as `next`.
+An alias-only reference returns the original completing packet in
+`source`. Read only the returned `length` bytes. Never reuse a sample
+after an unknown reference. Without a sample, the table still tracks
+source packets. It holds 256 mappings and stores up to 512 bytes per
+name. A remap clears the previous name even if the new value is too
+large to save. See the [query examples](../../tools/inspect/guides/events.md#query-mqtt-5)
+for how missing and limited mappings appear to consumers.
+
 ### MQTT replies and clocks
 
 Create one [exchange queue](mqtt_exchanges.omg) per TCP conversation.
@@ -319,7 +351,8 @@ associate unrelated packet IDs.
 
 A matched finding retains both the initial request and previous control.
 Each origin includes its packet and sender-local control number. A QoS 2
-PUBCOMP links back to PUBREL and the opening PUBLISH. Match numbered
+PUBCOMP links back to PUBREL and the opening PUBLISH. In MQTT 5 a
+negative PUBREC ends the exchange immediately. Match numbered
 packets by the initiating direction and packet ID. Independent
 publishers can both use the same number. An unnumbered CONNECT or
 PINGREQ uses the expected response type. QoS 0 has no reply.
@@ -358,6 +391,17 @@ The data occupies `payload..stop`. Either sender can publish. The
 [CLI](../../tools/inspect/guides/applications.md#export-mqtt-publications)
 numbers client rows before broker rows. This catalog does not track
 QoS acknowledgment state, subscription matching or application delivery.
+
+Use `index_profile(rows, client, broker, decode::MQTT5)` for version 5.
+AUTH challenges may precede CONNACK but cannot substitute for it.
+The [alias table](mqtt_aliases.omg) maps at most 256 distinct
+sender and alias pairs to row numbers across the two directions.
+Literal names remain in the original byte slices. For an alias-only
+reference, `assignment` is the one-based index of the publication that
+supplies its topic. The new row's `topic` and `topic_length` identify
+those earlier bytes. No topic is copied or truncated. An unknown or
+out-of-range alias, a subscription identifier on a client publication
+or an invalid suffix rejects the entire catalog.
 
 ## CONNECT and tunnel bytes
 
@@ -439,6 +483,22 @@ status and provenance. This passive observation requires no client-side
 handshake evidence. [Full follow](#follow-a-tls-12-server-certificate-chain)
 checks both hellos, the DER envelopes and complete record streams.
 No other bodies are retained. A later gap cannot retract earlier events.
+
+### Time the first TLS response
+
+Keep one [clock](hello_timing.omg) per TCP conversation. Pass every
+ready timeline event to `observe` before filtering. Supply the sender
+role, completing packet number, clock availability and original ticks.
+The first visible ServerHello or an initial fatal server alert is
+a response. A HelloRetryRequest occupies the ServerHello slot. The
+clock cannot report further handshake rounds or completion of TLS.
+
+`request` refers to the packet that completed the ClientHello.
+`measured` distinguishes a zero duration from unavailable timing.
+`reversed` retains the link but omits the duration. Missing or repeated
+requests and a response that began before the request completed give
+`unmatched`. Reuse neither the clock nor packet IDs across connections.
+See the [TLS timing examples](../../tools/inspect/guides/events.md#time-the-first-tls-response).
 
 ## Streaming HTTP/1.1 dissection
 

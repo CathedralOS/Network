@@ -373,6 +373,22 @@ Compare each hello's final packet, role, length, legacy version, cipher
 count, visible ALPN, visible supported versions, server cipher and client
 host name length with TShark. Check the JSON output omits the hostname.
 
+## TLS response time
+
+Run `make -f tests/differential/Makefile tls-time`. The [comparison](tls-time.mk)
+uses TShark message types, ports and packet times to derive first-response
+links and durations for two direct handshakes, eight CONNECT tunnels,
+three failed connections and one [retry](tls-retry.pcap.gz). It checks
+grouping by cipher, target port and alert code, as well as a lost
+ClientHello and a timestamp reversal.
+
+Run `make -f tests/differential/tls-time.mk live` on Linux with OpenSSL,
+libpcap, iproute2 and user and network namespaces available. An isolated
+client offers a key share for its first group. The local server selects
+the next mutually supported group and requests another ClientHello.
+A successful HTTP exchange confirms that both peers completed the
+handshake. The capture contains no session keys.
+
 ## TLS controls
 
 [tls-controls.mk](tls-controls.mk) compares frame numbers, streams,
@@ -600,6 +616,26 @@ also check a backwards timestamp, packet loss and a client DUP flag
 while the broker uses the same ID. A length-preserving edit introduces
 17 unacknowledged requests. These negative cases intentionally leave
 packet checksums unchanged. The inspector runs with a 4 MiB stack.
+
+### MQTT 5 control packets
+
+Run `make -f tests/differential/Makefile mqtt5-events`. The
+[synthetic trace](mqtt5-peer.pcap.gz) includes a Mosquitto subscriber,
+a publisher using QoS 2 and a small client that uses a topic alias twice.
+A final MQTT 3.1.1 connection tests protocol isolation. The
+[comparison](mqtt5-peer.mk) checks TShark control types, lengths,
+properties, aliases, topic lengths and resolved names for 21 controls.
+It checks bounded and complete follow results, grouped response
+samples and version refusal. It compares all four exported messages and
+their topic bytes against the independent trace. A modified final
+publication with an unknown alias must block even an earlier export.
+
+To capture a fresh trace on Linux, run
+`make -f tests/differential/mqtt5-peer.mk live`. This requires
+Mosquitto and its command clients, libpcap, iproute2 and permission
+to create an isolated user and network namespace. The peers run
+on private loopback only. The script checks delivery, packet counts
+and drops before comparing results.
 
 ### MQTT publication export
 

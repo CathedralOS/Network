@@ -23,20 +23,21 @@ run:
 	  for pair in ok:15000 large:18000 deny:64; do \
 	    head -c "$${pair#*:}" /dev/zero | timeout 5 mosquitto_pub -V mqttv311 -h 127.0.0.1 -p 28883 --cafile ca.pem -t "stored/$${pair%:*}" -q 1 -r -s; \
 	  done; \
-	  timeout 20 mosquitto_sub -V mqttv311 -h 127.0.0.1 -p 28883 --cafile ca.pem -i Witness -q 2 -t local/data -C 6 -F '%q %p' >../observed & observer=$$!; peers+=($$observer); \
+	  timeout 20 mosquitto_sub -V mqttv311 -h 127.0.0.1 -p 28883 --cafile ca.pem -i Witness -q 2 -t local/data -C 12 -F '%q %p' >../observed & observer=$$!; peers+=($$observer); \
 	  for attempt in {1..100}; do grep -q 'Sending SUBACK to Witness' ../broker.log && break; sleep .02; done; \
 	  grep -q 'Sending SUBACK to Witness' ../broker.log; \
 	  timeout 15 $(TRACE) ../mqtt_tls "$$PWD/ca.pem" </dev/null; wait "$$observer"; \
-	  printf '0 zero\n1 one\n2 two\n0 zero\n1 one\n2 two\n' | cmp - ../observed; \
-	  for attempt in {1..100}; do [[ $$(grep -c 'Received DISCONNECT from Omega' ../broker.log) == 3 ]] && break; sleep .02; done; \
-	  test "$$(grep -c 'Received DISCONNECT from Omega' ../broker.log)" = 3; \
-	  test "$$(grep -c 'Received PINGREQ from Omega' ../broker.log)" = 2; \
-	  test "$$(grep -c 'Received PUBLISH from Omega' ../broker.log)" = 6; \
+	  printf '0 zero\n1 one\n2 two\n0 zero\n1 one\n2 two\n0 zero\n1 one\n2 two\n0 zero\n1 one\n2 two\n' | cmp - ../observed; \
+	  for attempt in {1..100}; do [[ $$(grep -c 'Received DISCONNECT from Omega' ../broker.log) == 5 ]] && break; sleep .02; done; \
+	  test "$$(grep -c 'Received DISCONNECT from Omega' ../broker.log)" = 5; \
+	  test "$$(grep -c 'Received PINGREQ from Omega' ../broker.log)" = 4; \
+	  test "$$(grep -c 'Received PUBLISH from Omega' ../broker.log)" = 12; \
+	  test "$$(grep -Fc 'as OmegaFive (p5,' ../broker.log)" = 3; \
 	  ! grep -q 'denied/data' ../broker.log
 
 trace: export TRACE = strace -f -qq -e trace=socket,connect,close -o ../connect.log
 trace: check
-	test "$$(grep -c 'sa_family=AF_INET' build/mqtt_tls/connect.log)" = 11
-	test "$$(grep -c 'sin_port=htons(28883).*inet_addr("127.0.0.1")' build/mqtt_tls/connect.log)" = 7
-	test "$$(grep -c 'sin6_port=htons(28883).*inet_pton(AF_INET6, "::1"' build/mqtt_tls/connect.log)" = 4
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 11) }' build/mqtt_tls/connect.log
+	test "$$(grep -c 'sa_family=AF_INET' build/mqtt_tls/connect.log)" = 15
+	test "$$(grep -c 'sin_port=htons(28883).*inet_addr("127.0.0.1")' build/mqtt_tls/connect.log)" = 9
+	test "$$(grep -c 'sin6_port=htons(28883).*inet_pton(AF_INET6, "::1"' build/mqtt_tls/connect.log)" = 6
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 15) }' build/mqtt_tls/connect.log

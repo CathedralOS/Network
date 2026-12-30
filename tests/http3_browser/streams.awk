@@ -3,7 +3,6 @@
 FILENAME == "quic-debug.log" {
     if ($6 == "quic" && $7 == "stream") {
         if ($9 == "create") {
-            if ($8 == "id:0x0" && !connection) connection = $5
             owner[$8] = $5
         }
         if ($9 == "recv" && $10 ~ /^len:/) {

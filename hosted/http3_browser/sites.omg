@@ -1,0 +1,170 @@
+// Anonymous top-level navigation among a sealed set of direct HTTPS
+// routes. The origin passed to discovery is always the final document's.
+// Every redirect ends the current QUIC connection before another opens.
+use {network_hosted_http}/pinning.omg;
+use {network_http3}/addresses.omg;
+use {network_http3}/dependent.omg;
+use {network_navigation}/session.omg as nav;
+use {network_navigation}/provider.omg;
+use {network_navigation}/browser.omg;
+use {network_navigation}/origins.omg;
+use {network_racing}/race.omg;
+use {omega}/language/core/collections/slice.omg;
+use document.omg;
+use session.omg;
+
+public data Profile {
+    session: |session|::Session;
+    grants: |origins|::Table;
+    active: u64;
+    local: [u8; 16];
+    width: u64;
+    sealed: bool8;
+}
+
+machine permitted(
+    local: @[u8],
+    peer: @|race|::Candidate
+) -> bool8 {
+    let width: u64 = local.length;
+    ((peer.family == 4 && width == 4) || (peer.family == 6 && width == 16)) && width <= 16 && |addresses|::permitted(local, @peer.octets[..width])
+}
+
+// The first entry also fixes the local interface. Never derive an
+// origin, endpoint or local address from a response or page.
+public machine add(
+    profile: @mutable Profile,
+    origin: @[u8],
+    local: @[u8],
+    peer: |race|::Candidate
+) -> bool8 {
+    let count: u64 = profile.grants.count;
+    let width: u64 = profile.width;
+    let same: bool8 = count == 0 || (width <= 16 && |slice|::bytes_equal(local, @profile.local[..width]));
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: peer };
+    let valid: bool8 = !profile.sealed && same && permitted(local, @peer) && |origins|::add(@mutable profile.grants.sites, count, origin, route)
+        && |slice|::copy_bytes_range(local, @mutable profile.local[..], 0, 0, local.length);
+    match valid {
+        true -> {
+            profile.grants.count = count +| 1;
+            profile.width = local.length;
+        },
+        false -> {}
+    };
+    valid
+}
+
+public machine revoke(
+    profile: @mutable Profile
+) {
+    |session|::revoke(@mutable profile.session);
+    profile.grants = |origins|::Table { .. };
+    profile.active = 0;
+    profile.width = 0;
+    profile.sealed = true;
+}
+
+// An empty discovery result is a normal top-level GET. Other consumers
+// may attach up to eight same-origin requests on the final connection.
+public machine load<State, const Links: |dependent|::Discover<State, |nav|::Resource>>(
+    profile: @mutable Profile,
+    partition: u64,
+    ca: @[u8],
+    job: @mutable |nav|::Resource,
+    state: @mutable State,
+    slots: @mutable [|nav|::Resource]
+) -> u8
+    blocks?
+    terminates?
+{
+    profile.sealed = true;
+    mutable empty: |nav|::Page;
+    job.page = empty;
+    job.connection = 0;
+    job.version = 0;
+    let site_index: u64 = |origins|::initial(@profile.grants.sites, profile.grants.count, job);
+    let outcome: u8 = match slots.length <= 8 {
+        true -> blocks? follow::<State,
+        Links>(profile, partition, ca, job, state, slots, site_index, 5), false -> |nav|::REFUSED
+    };
+    job.page.outcome = outcome;
+    match outcome != |nav|::OK {
+        true -> {
+            job.page.length = 0;
+            job.version = 0;
+        },
+        false -> {}
+    };
+    outcome
+}
+
+machine follow<State, const Links: |dependent|::Discover<State, |nav|::Resource>>(
+    profile: @mutable Profile,
+    partition: u64,
+    ca: @[u8],
+    job: @mutable |nav|::Resource,
+    state: @mutable State,
+    slots: @mutable [|nav|::Resource],
+    site_index: u64,
+    remaining: u64
+) -> u8
+    requires remaining <= 5
+    blocks?
+    terminates?
+{
+    let status: u8 = match {
+        site_index >= 8 || site_index >= profile.grants.count -> |nav|::REFUSED,
+        !|provider|::allow_document(@mutable profile.session.app, partition, ca, 5000) -> |nav|::REFUSED,
+        _ -> {
+            let site: |origins|::Pair = profile.grants.sites[site_index];
+            let length: u64 = site.length;
+            let width: u64 = profile.width;
+            let peer: |race|::Candidate = match site.route {
+                |pinning|::Destination::Pinned { endpoint } -> endpoint,
+                |pinning|::Destination::System -> |race|::Candidate { .. }
+            };
+            match {
+                length > 267 || width > 16 || !permitted(@profile.local[..width], @peer) || !|pinning|::allowed(site.route, @site.origin[..length]) ->
+                    |nav|::REFUSED,
+                _ -> {
+                    match profile.active != 0 && profile.active != site_index + 1 {
+                        true -> {
+                            |session|::leave_origin(@mutable profile.session);
+                        },
+                        false -> {}
+                    };
+                    profile.active = site_index + 1;
+                    let result: |session|::Result = blocks? |document|::load_from::<State, Links>(
+                        @mutable profile.session,
+                        |browser|::OMIT,
+                        partition,
+                        @site.origin[..length],
+                        ca,
+                        @profile.local[..width],
+                        @peer.octets[..width],
+                        5000,
+                        job,
+                        state,
+                        slots,
+                        @profile.grants
+                    );
+                    result.outcome
+                }
+            }
+        }
+    };
+    job.page.hops = 5 - remaining;
+    let next_site: u64 = match status == |nav|::REDIRECT && remaining > 0 {
+        true -> |origins|::redirect(@profile.grants.sites, profile.grants.count, job),
+        false -> 8
+    };
+    let ready: bool8 = (status == |nav|::OK || next_site < 8) && |origins|::destination(job);
+    transition {
+        status == |nav|::OK && !ready -> |nav|::REFUSED,
+        status != |nav|::REDIRECT -> status,
+        remaining == 0 -> |nav|::LIMIT,
+        !ready -> |nav|::REFUSED,
+        _ -> blocks? follow::<State,
+        Links>(profile, partition, ca, job, state, slots, next_site, remaining - 1)
+    }
+}

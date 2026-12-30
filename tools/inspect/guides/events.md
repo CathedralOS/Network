@@ -17,10 +17,12 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Query cleartext HTTP/2 across conversations](#query-cleartext-http2-across-conversations)
 - [Follow concurrent HTTP/2 responses](#follow-concurrent-http2-responses)
 - [Query TLS across conversations](#query-tls-across-conversations)
+- [Time the first TLS response](#time-the-first-tls-response)
 - [Diagnose visible TLS alerts](#diagnose-visible-tls-alerts)
 - [Query CONNECT and TLS](#query-connect-and-tls)
 - [Query DNS over TCP across conversations](#query-dns-over-tcp-across-conversations)
 - [Query MQTT 3.1.1 across conversations](#query-mqtt-311-across-conversations)
+- [Query MQTT 5](#query-mqtt-5)
 - [Match MQTT replies](#match-mqtt-replies)
 - [Query WebSocket frames across conversations](#query-websocket-frames-across-conversations)
 
@@ -29,7 +31,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 Use `--follow FIRST --large --decode NAME` to query a single TCP flow in
 sequence order, including out-of-order segments and exact retransmissions.
 Choose the first packet number from `--conversations`. The first sender
-is the client. Supply `tls`, `proxy`, `http`, `http2`, `dns`, `mqtt`, `sse` or `websocket`
+is the client. Supply `tls`, `proxy`, `http`, `http2`, `dns`, `mqtt`, `mqtt5`, `sse` or `websocket`
 without a port. Each protocol uses the event fields below. HTTP/1.1
 has a separate limit on complete exchanges in this mode.
 
@@ -404,6 +406,41 @@ use the unknown TLS profile and stream past payloads without retaining
 them. The [capture benchmark](../../../tests/benchmarks/capture/) exercises one
 direction beyond 4 GiB.
 
+### Time the first TLS response
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --tsv tcp.stream,tls.response_to,tls.time,tls.time_ticks --where tls.response_to
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --latency --by tls.handshake.ciphersuite
+gzip -dc tests/differential/tls-retry.pcap.gz >build/retry.pcap
+build/inspect/inspect build/retry.pcap --decode tls 18445 --where 'tls.handshake.retry=true && tls.response_to'
+```
+
+The first capture has two replies. Packet 6 follows the ClientHello in
+packet 4 by 5.419 ms. Packet 19 follows packet 17 by 2.337 ms. The
+second capture includes a HelloRetryRequest and a later ServerHello.
+Only the retry counts as the first response.
+
+Use `--decode tls PORT` for direct TLS or `--decode proxy PORT` within
+a CONNECT tunnel. Each [clock](../../../analysis/streams/hello_timing.omg)
+runs from the packet completing the first ClientHello to the packet
+completing the first ServerHello, HelloRetryRequest or immediate fatal
+server alert. The alert must be the first server record. Client alerts
+and later alerts do not affect the measurement. These times include
+network transit and capture effects. They cannot measure authentication,
+the end of the handshake or the latency of encrypted requests.
+
+| Field | Meaning on the server response |
+| --- | --- |
+| `tls.response_to` | Packet that completed the matched ClientHello |
+| `tls.time`, `tls.time_ticks` | Elapsed seconds and original interface ticks, when available |
+| `tls.time_reversed` | The linked response has an earlier timestamp. Duration fields are absent |
+| `tls.unmatched` | No unique earlier ClientHello, including a response starting before request completion |
+
+[Latency summaries](statistics.md#response-latency) count unmatched and
+untimed responses as missing. For replies that begin with an ordinary
+ServerHello, add `--where 'tls.handshake.retry=false'` to exclude retries
+and refusals. To study immediate refusals group by `tls.alert_message.desc`.
+
 ### Diagnose visible TLS alerts
 
 ```sh
@@ -554,6 +591,52 @@ broker data. Inspect the JSON summary for `unsupported`, `unpaired`,
 `gap`, `partial` and `limit`. Resource limits return exit 4. For a single
 conversation with out-of-order segments, [replay a complete flow](#replay-a-complete-flow).
 
+## Query MQTT 5
+
+Select `mqtt5` for a plaintext MQTT 5 broker. A level 5 CONNECT enables
+the broker direction. Use `mqtt` separately for 3.1.1 conversations on
+the same port. Both profiles share the [control fields](#query-mqtt-311-across-conversations)
+and [reply measurements](#match-mqtt-replies). Level 5 adds AUTH
+(type 15), broker DISCONNECT and numeric properties. Processing stops
+on a malformed control. The inspector cannot verify authentication or
+guarantee compliance with every negotiated setting.
+
+```sh
+gzip -dc tests/differential/mqtt5-peer.pcap.gz >build/mqtt5.pcap
+build/inspect/inspect build/mqtt5.pcap --decode mqtt5 19883 --where 'mqtt.property.message_expiry_interval=120'
+build/inspect/inspect build/mqtt5.pcap --decode mqtt5 19883 --tsv tcp.stream,mqtt.topic_len,mqtt.topic_alias_in,mqtt.topic --where 'mqtt.property.topic_alias=1'
+build/inspect/inspect build/mqtt5.pcap --follow 1 --large --decode mqtt5 --where 'mqtt.property.subscription_identifier=7'
+```
+
+The second query reveals topic names. Packet 44 contains two PUBLISH
+controls. The first binds alias 1 to `local/five`. The second has zero
+topic bytes and uses that mapping. An explicit `mqtt.topic` filter or
+TSV column sees the resolved name. The JSON `mqtt5_control` rows omit
+topic text, identifiers such as the client name, property strings,
+authentication data and message contents.
+
+| Evidence | Meaning |
+| --- | --- |
+| `mqtt.property_len`, `mqtt.property_count` | Byte length excluding the length prefix and number of properties. Present for an explicitly empty list, absent when the control omits it |
+| `mqtt.will_property_count` | Count from the separate Will property list |
+| `mqtt.reason_code` | Reason including implicit success, or the first SUBACK or UNSUBACK code |
+| `mqtt.property.topic_alias`, `mqtt.property.topic_alias_maximum` | Sender's alias and receiver's advertised maximum respectively, each on its own control |
+| `mqtt.property.receive_maximum`, `mqtt.property.maximum_packet_size` | Explicit advertised limits |
+| `mqtt.property.session_expiry_interval`, `mqtt.property.message_expiry_interval` | Seconds, when supplied |
+| `mqtt.property.subscription_identifier`, `mqtt.property.payload_format_indicator` | First subscription identifier and explicit payload format |
+| `mqtt.topic_alias_in` | Packet completing the latest assignment for this alias on this TCP sender |
+| `mqtt.unknown_topic_alias` | Missing assignment or alias above the peer's advertised maximum |
+| `mqtt.topic_alias_limited` | Mapping storage exhausted or the requested name was too long to retain |
+
+The inspector keeps 256 mappings per scan, keyed by connection,
+direction and alias. It retains up to 512 bytes per name only for
+explicit text selection. A literal topic remains available directly
+on its PUBLISH even when too long to retain. Unknown alias-only names
+fail text matching. A storage limit increments `topic_alias_limits` in
+the `mqtt5_summary` and returns exit 4. [Reader limits](../../../protocols/mqtt/v5/)
+include 32 properties per list. All alias assignments and exchanges
+are processed before filtering.
+
 ## Match MQTT replies
 
 ```sh
@@ -570,7 +653,7 @@ The second selects that final reply, 42.241 ms after packet 19.
 | --- | --- |
 | `mqtt.request_in`, `mqtt.request_number` | Completing packet and sender-local control number of the original request |
 | `mqtt.response_to`, `mqtt.response_to_number` | Same coordinates for the immediately preceding control on the opposite side |
-| `mqtt.complete` | True on a matching terminal reply. False on PUBREC and PUBREL |
+| `mqtt.complete` | True on a matching terminal reply. False on successful PUBREC and on PUBREL. A negative MQTT 5 PUBREC completes the exchange |
 | `mqtt.time`, `mqtt.time_ticks` | Elapsed seconds and original ticks since the initial request |
 | `mqtt.step_time`, `mqtt.step_time_ticks` | Elapsed seconds and ticks since the preceding control |
 | `mqtt.time_reversed` | A timestamp goes backward. The affected duration is omitted |

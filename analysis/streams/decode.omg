@@ -1,3 +1,6 @@
+use mqtt5.omg;
+use {network_mqtt}/v5/packet.omg as v5;
+use {network_mqtt}/v5/properties.omg;
 use {network_tls_records}/control.omg;
 use {network_mqtt}/wire.omg as mq;
 use handshake.omg;
@@ -22,6 +25,7 @@ public const WEBSOCKET: u8 = 3;
 public const HTTP2: u8 = 4;
 public const DNS: u8 = 5;
 public const MQTT: u8 = 6;
+public const MQTT5: u8 = 7;
 
 public const READY: u8 = 1;
 public const SHORT: u8 = 2;
@@ -78,6 +82,8 @@ public data Direction {
     consumed: u64;
     count: u64;
     items: [Item; 32];
+    mqtt_ready: bool8;
+    mqtt_closed: bool8;
 }
 
 public data Analysis {
@@ -271,7 +277,10 @@ machine advance(
             mutable item: Item = match {
                 protocol == HTTP -> message(@bytes[offset..], client, eof, context),
                 protocol == TLS -> record(@bytes[offset..], eof),
-                protocol == MQTT && !client && (requests.count == 0 || requests.items[0].code != (|mq|::CONNECT as u64)) -> Item { status: UNPAIRED, .. },
+                (protocol == MQTT || protocol == MQTT5) && !client && (requests.count == 0 || requests.items[0].code != (|mq|::CONNECT as u64)) ->
+                    Item { status: UNPAIRED, .. },
+                protocol == MQTT5 && direction.mqtt_closed -> Item { status: INVALID, .. },
+                protocol == MQTT5 -> mqtt_packet(@bytes[offset..], client, !direction.mqtt_ready, eof, true),
                 protocol == MQTT -> mqtt(@bytes[offset..], client, item_index == 0, eof),
                 protocol == DNS -> domain(@bytes[offset..], eof),
                 protocol == WEBSOCKET -> frame(@bytes[offset..], client, eof, stream),
@@ -279,7 +288,7 @@ machine advance(
             };
             item.offset = offset;
             item.request = match {
-                protocol == DNS || protocol == MQTT -> 0,
+                protocol == DNS || protocol == MQTT || protocol == MQTT5 -> 0,
                 client -> item_index + 1,
                 _ -> request_index +| 1
             };
@@ -296,6 +305,13 @@ machine advance(
                     0
                 },
                 _ -> {
+                    match protocol == MQTT5 {
+                        true -> {
+                            direction.mqtt_ready = direction.mqtt_ready || item.code == (|mq|::CONNECT as u64) || item.code == (|mq|::CONNACK as u64);
+                            direction.mqtt_closed = item.code == (|mq|::DISCONNECT as u64) || (item.code == (|mq|::CONNACK as u64) && item.mqtt.reply != 0);
+                        },
+                        false -> {}
+                    };
                     direction.items[item_index] = item;
                     direction.count = item_index + 1;
                     direction.consumed = offset + item.length;
@@ -555,17 +571,18 @@ machine correlate(
 
 // Numeric metadata only. The original direction owns all strings and bytes.
 public data Mqtt [copy] {
-    id: u16;
-    qos: u8;
-    reply: u8;
-    session: bool8;
-    clean: bool8;
-    keep_alive: u16;
-    count: u64;
-    name_start: u64;
-    name_length: u64;
-    application: u64;
-    size: u64;
+    # 1 id: u16;
+    # 2 qos: u8;
+    # 3 reply: u8;
+    # 4 session: bool8;
+    # 5 clean: bool8;
+    # 6 keep_alive: u16;
+    # 7 count: u64;
+    # 8 name_start: u64;
+    # 9 name_length: u64;
+    # 10 application: u64;
+    # 11 size: u64;
+    # 12 v5: |mqtt5|::Summary;
 }
 
 public machine mqtt(
@@ -574,11 +591,38 @@ public machine mqtt(
     first: bool8,
     eof: bool8
 ) -> Item {
-    let packet: |mq|::View = |mq|::read(bytes);
+    mqtt_packet(bytes, client, first, eof, false)
+}
+
+// On a v5 broker direction, first stays true through any AUTH
+// challenges until the initial CONNACK has completed.
+public machine mqtt_packet(
+    bytes: @[u8],
+    client: bool8,
+    first: bool8,
+    eof: bool8,
+    level5: bool8
+) -> Item {
+    mutable details: |mqtt5|::Summary;
+    let packet: |mq|::View = match level5 {
+        false -> |mq|::read(bytes),
+        true -> {
+            let parsed: |v5|::Packet = |v5|::read(bytes);
+            match parsed.view.status == |mq|::Status::Complete {
+                true -> {
+                    details = |mqtt5|::summarize(@parsed);
+                },
+                false -> {}
+            };
+            parsed.view
+        }
+    };
     let kind: u8 = packet.kind;
     let wrong: bool8 = match {
         first && client -> kind != |mq|::CONNECT,
+        level5 && kind == |properties|::AUTH -> false,
         first -> kind != |mq|::CONNACK,
+        level5 && kind == |mq|::DISCONNECT -> false,
         kind <= |mq|::CONNACK -> true,
         kind <= |mq|::PUBCOMP -> false,
         client -> kind == |mq|::SUBACK || kind == |mq|::UNSUBACK || kind == |mq|::PINGRESP,
@@ -614,10 +658,14 @@ public machine mqtt(
         name_start: packet.name_start,
         name_length: packet.name_end -| packet.name_start,
         application: packet.payload,
-        size: payload_length
+        size: payload_length,
+        v5: details
     };
     Item {
-        protocol: MQTT,
+        protocol: match level5 {
+            true -> MQTT5,
+            false -> MQTT
+        },
         status: status,
         code: kind as u64,
         flags: packet.flags,

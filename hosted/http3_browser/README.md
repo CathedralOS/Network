@@ -272,6 +272,35 @@ eight streams sharing a single UDP source port, cookie replacement order,
 omitted credentials and rollback when a sibling returns invalid
 Brotli data.
 
+## Navigate between approved origins
+
+Use a fresh [sites.Profile](sites.omg) for anonymous page navigation.
+Call `sites.add(@mutable profile, origin, local, peer)` once per canonical
+HTTPS origin and check every return value. Supply one fixed local address
+and one direct numeric peer per origin. The peer must have the same
+address family as the local address and the exact HTTPS port. Duplicate
+origins and a ninth entry fail. Only the trusted caller can set these
+grants. Keep the profile private. The first load seals the table.
+
+```omega
+let outcome: u8 = blocks? |sites|::load::<Discovery, Links>(
+    @mutable profile, partition, ca, @mutable job, @mutable plan, @mutable sheets[..]
+);
+```
+
+Set the URL and limits as for a document below. Start with HTTPS.
+The shared [origin checks](../navigation/origins.omg) require a grant
+on the first URL and each of up to five redirects after HSTS processing.
+Every hop uses a fresh QUIC connection and a five-second budget. The
+trust path, partition and HSTS rules survive origin changes. No cookies,
+caller headers, alternative services, DNS lookup or TCP fallback apply.
+
+Discovery can return zero through eight requests for the final document's
+own origin. Even another listed origin is out of bounds for a child.
+Only consume results on `OK` after checking each page. The job then holds
+the final URL and redirect count. Failure clears its document length.
+Use `sites.revoke` to close the profile to further requests.
+
 ## Document and linked resources
 
 [document.load](document.omg) keeps the page connection open for one
@@ -307,10 +336,17 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 71 socket bindings with
+host, Alt-Used, cookies and paths. It checks 85 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
+
+The [navigation cases](../../tests/http3_browser/sites.omg) and
+[peer log check](../../tests/http3_browser/sites.awk) exercise two names
+on separate loopback addresses. They check HSTS, origin and port changes,
+redirect exhaustion, and the absence of credentials. A linked stylesheet
+shares the final connection on stream 4. Other hops use stream 0 on
+distinct connections.
 
 The [refill log check](../../tests/http3_browser/pool.awk) follows eleven
 GETs across six submissions from stream 0 through stream 40 on one
@@ -332,7 +368,7 @@ The [response timer cases](../../tests/http3_browser/deadlines.omg) use
 a rate-limited response and a short sibling. With one stream permitted
 the peer receives the sibling only after cancellation releases credit.
 The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
-zero. Both stream limits require all 71 sockets to close.
+zero. Both stream limits require all 85 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)

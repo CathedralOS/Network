@@ -1,4 +1,4 @@
-# MQTT 3.1.1 over TLS
+# MQTT 3.1.1 and MQTT 5 over TLS
 
 Start at [run](client.omg) and the [loopback application](../../tests/mqtt_tls/main.omg).
 The application supplies a numeric broker address, its exact authorized
@@ -22,6 +22,15 @@ count records accepted deliveries. The TLS version is available after
 the initial authenticated write. A refused outbound topic can follow a
 successful connection and subscription.
 
+## MQTT 5 over TLS
+
+Call `run5` with the same arguments to select [MQTT 5](../../clients/mqtt/#mqtt-5).
+The driver advertises a 16 KiB packet maximum and no aliases. It refuses a
+nonzero server keepalive at or below the operation budget because a blocking
+Wait cannot guarantee a timely ping. All topic and name checks still apply.
+A broker rejection ends the operation. The driver never changes versions
+or dials another address after failure.
+
 ## Limits and checks
 
 The deadline covers dialing, authentication and all messaging. Use
@@ -32,7 +41,7 @@ The driver accepts 1024 command decisions, 1024-byte topic names,
 packet must fit in 512 bytes. The TLS layer bounds wire traffic at
 512 KiB per direction. The client supports one pending outbound
 operation and one inbound QoS 2 exchange. Authentication fields, durable
-sessions, automatic reconnect and MQTT 5 are outside this profile.
+sessions and automatic reconnect are outside this profile.
 
 Run as an ordinary user with Mosquitto 2, its clients, OpenSSL 3 and a
 private IPv4 and IPv6 loopback network.
@@ -44,8 +53,8 @@ make -f tests/mqtt_tls/Makefile trace
 
 The [test](../../tests/mqtt_tls/Makefile) creates fresh keys and a
 temporary CA. A second subscriber verifies the QoS and payload for
-six deliveries. Retained messages exercise cancellation, a 15,000-byte
+twelve deliveries across both versions and IP families. Retained messages exercise cancellation, a 15,000-byte
 payload and refusal of an 18,000-byte payload. The peer log checks
 PUBLISH, PINGREQ and DISCONNECT. The optional strace check verifies
-the eleven expected socket lifetimes, including wrong SAN, wrong trust,
+the fifteen expected socket lifetimes, including wrong SAN, wrong trust,
 timeout and cancellation. The mismatched startup grant opens no socket.

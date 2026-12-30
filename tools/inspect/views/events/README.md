@@ -57,12 +57,12 @@ the adapter's field mapping also applies to multi-megabyte bodies.
 | When this arrives | Adapter and field mapping | Decoder and state transitions |
 | --- | --- | --- |
 | TCP segment including pure ACK | [tcp.omg](tcp.omg) | [Sequence and windows](../../../../analysis/tcp/sequence.omg) plus [clocks and selective ACKs](../../../../analysis/tcp/feedback.omg) |
-| TLS record or hello | [tls.omg](tls.omg) | [timeline.omg](../../../../analysis/streams/timeline.omg) |
+| TLS record or hello | [tls.omg](tls.omg) | [Timeline](../../../../analysis/streams/timeline.omg) and [first response clock](../../../../analysis/streams/hello_timing.omg) |
 | HTTP CONNECT response and subsequent TLS record | [proxy.omg](proxy.omg) | [tunnel.omg](../../../../analysis/streams/tunnel.omg) |
 | HTTP/1 request or response | [http.omg](http.omg) | [web.omg](../../../../analysis/streams/web.omg) |
 | HTTP/2 frame or completed header block | [http2.omg](http2.omg) | [h2_timeline.omg](../../../../analysis/streams/h2_timeline.omg), [multiplexed responses](../../../../analysis/streams/h2_exchanges.omg) |
 | Length-prefixed DNS message | [dns.omg](dns.omg) | [dns_timeline.omg](../../../../analysis/streams/dns_timeline.omg) |
-| MQTT control packet | [mqtt.omg](mqtt.omg) | [Framing](../../../../analysis/streams/mqtt_timeline.omg) and [reply queue](../../../../analysis/streams/mqtt_exchanges.omg) |
+| MQTT 3.1.1 and 5 | [mqtt.omg](mqtt.omg) | [Framing](../../../../analysis/streams/mqtt_timeline.omg), [reply queue](../../../../analysis/streams/mqtt_exchanges.omg), [properties](../mqtt_properties.omg) and [aliases](../../../../analysis/streams/mqtt_aliases.omg) |
 | HTTP Upgrade followed by WebSocket frames | [websocket.omg](websocket.omg) | [ws_timeline.omg](../../../../analysis/streams/ws_timeline.omg) |
 | Server-sent events before HTTP completion | [sse.omg](sse.omg) | [sse.omg](../../../../analysis/streams/sse.omg) |
 
@@ -71,8 +71,8 @@ Each generic event adapter receives plain zero-initialized storage.
 allocate the selected storage in one page buffer and release it after
 the scan, including on errors. Keep this storage free of owned resources
 that would need separate cleanup. On Linux x86-64, MQTT reserves
-7,376,896 bytes for decoder state, including two 1 MiB framing buffers,
-a topic sample and the per-flow exchange queues.
+7,581,696 bytes for decoder state, including two 1 MiB framing buffers,
+a topic sample, the level 5 alias table and the per-flow exchange queues.
 
 ## Trace a result
 
