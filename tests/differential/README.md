@@ -781,6 +781,13 @@ Additional checks exercise latency groups, interval totals, filtered
 capture output, malformed observations and exhausted history under a
 4 MiB stack. No keys or decryption are required.
 
+A [second comparison](quic-attempt.awk) checks all twelve attempt
+summaries against these clear headers and TShark frame clocks. Check
+the last selected attempt after filling all 32,768 entries from offline
+copies of the first Initial with varied UDP source ports and client
+IDs. These synthetic copies omit checksum repair and never leave the
+test pipe.
+
 ## Latency distributions
 
 [latency.mk](latency.mk) checks the HTTP and DNS over TCP distributions
