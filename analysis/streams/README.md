@@ -54,3 +54,27 @@ bytes. Each Item reports type in code, exact stream ID, raw flags, content
 range, padding, END_STREAM in final and END_HEADERS in complete. A missing
 continuation at FIN is truncated. This profile does not follow h2c Upgrade
 or interpret HTTP/2 inside TLS.
+
+## DNS over TCP
+
+Use profile `DNS` for a selected plaintext TCP conversation. The
+[two-byte length decoder](../../protocols/dns/stream.omg) accepts complete
+messages in sequence order. A length below 12 halts that direction.
+An incomplete prefix or body reports `SHORT` until an observed FIN makes
+it `TRUNCATED`. A malformed question inside an otherwise complete frame
+has its own outcome. The next frame still begins at the advertised end.
+
+The [DNS observation](dns.omg) retains the header and first question
+metadata. `ready_packet` is the largest first-contributor ID across the SYN
+and the prefix through the message's last byte. This includes a late
+packet filling an earlier gap. Correlation merges both directions by
+that number, assigning one-based serials in delivery order. Requests and
+responses can share a completion packet with other messages. A unique
+match names the request serial in `item.dns.request`. `item.request`
+is reserved for other profiles.
+
+The [question correlator](../dns/) retains 16 outstanding requests and
+does not expire them by time in this profile. The capture supplies order
+without timestamps. Ambiguity, history loss, unsupported and incomplete
+questions are explicit. A match covers the echoed question only. It does
+not validate answer records or authenticate a sender.

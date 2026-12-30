@@ -401,3 +401,24 @@ response. [DNS name predicates](../../analysis/query/README.md#dns-selection)
 work on labels without printing names. The separate `--dns` view includes
 names. Use `--tree` to associate each answer's fields or inspect partial
 evidence and limits.
+
+## DNS over TCP
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --follow 1 --dns
+```
+
+Use this option for a known plaintext DNS conversation. It applies the
+[bounded TCP stream profile](../../analysis/streams/README.md#dns-over-tcp)
+to both directions. Each `tcp_dns` row describes one length-prefixed
+message. The offset and length include the two prefix bytes. Payload
+length excludes them. The row includes numeric header and first question
+metadata. No name or RDATA is exported.
+
+Rows are grouped by direction. Sort by `serial` to follow message delivery
+order across directions. The example's two queries finish in packet 4
+with serials 1 and 2. Responses arrive in reverse order. Their `request`
+values are 2 and 1. Zero indicates no unique match. `ready_packet` can
+be later than `end_packet` when a missing segment arrives out of order.
+Check the separate `application_end` rows for gaps and parser stops.
+For UDP, use `--dns` without `--follow`.

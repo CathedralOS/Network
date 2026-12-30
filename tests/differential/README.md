@@ -158,3 +158,11 @@ point to the compressed CNAME target in the first record. The checks
 compare repeated type, TTL and RDATA length columns after filtering by
 name and AAAA prefix. A separate NXDOMAIN reply tests suffix selection
 and the four-bit reply code.
+
+The [TCP DNS fixture](tcp-dns.pcap) splits a length prefix between
+segments, then finishes two questions in the same packet. Replies arrive
+in reverse order, with the second crossing a segment boundary. The
+[comparison](tcp-dns.jq) checks all nine IPv4 and TCP checksums, message
+lengths and completion packets, header values, question types and classes,
+and request associations against two-pass TShark. Logical message serials
+also distinguish requests that share a packet number.
