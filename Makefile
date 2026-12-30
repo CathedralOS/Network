@@ -36,6 +36,8 @@ inspect:
 	! grep -Fq '"hex"' build/provenance.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl
 	cmp tools/inspect/follow.jsonl build/follow.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fragments.pcapng --reassemble </dev/null >build/fragments.jsonl
+	cmp tools/inspect/fragments.jsonl build/fragments.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 2 </dev/null 2>/dev/null ; test $$? = 8
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 18446744073709551616 </dev/null 2>/dev/null ; test $$? = 2
 
