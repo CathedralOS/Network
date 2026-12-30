@@ -90,6 +90,37 @@ corrupted AAAA beside a valid A, revocation and cancellation before
 submission, while an authenticated peer is silent and before HTTPS.
 
 
+## Check a second peer for a signed page
+
+For example, a dashboard can fetch a live graph from a separately
+granted API. Keep the successful `Visit` in that page’s
+private state. Its `signed_until_ms` is a monotonic deadline in this process,
+measured from before the signed lookup. Zero permits no further work.
+Clear it on navigation, refusal and revocation.
+
+Use [session.check_peer](session.omg) before the API request. Supply
+the page visit, canonical API origin, independently approved numeric
+endpoint, resolver settings and identity, total budget in milliseconds
+and [cancellation controller](../../tests/validated_https/watch.omg).
+The operation checks the endpoint and port before DNS, asks only for
+the granted address family and requires the exact peer in a fresh
+signed answer. It sends no HTTP request. The resolver can neither
+introduce a new peer nor extend the page deadline.
+
+Check `decision.visit.outcome` for success. Immediately before a pinned
+transfer, call `session.remaining_ms(@decision)`. Refuse a zero result.
+Use the remaining budget for the entire request including any OPTIONS.
+It ends at the earliest of the page expiry, the new DNS expiry and the
+caller’s own deadline. The application still owns the URL, partition,
+credential and sharing checks. Perform them for each operation and keep
+the peer selection and trust settings fixed throughout.
+
+The [peer test](../../tests/validated_https/watch.omg) covers an expired
+page, a wrong port, cancellation, an address outside the signed set,
+zero TTL and expiry during validation. The checked resolver question
+counts distinguish pre-DNS refusals from signed mismatches. The HTTPS
+peer sees no request for this check.
+
 ## HTTP/3
 
 Use [quic.watch](quic.omg) with a dedicated
