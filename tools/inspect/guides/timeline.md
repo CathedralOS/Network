@@ -11,7 +11,7 @@ It never contacts a service or opens a network interface.
 - [Trace a guest](#follow-one-guest-workload) and [choose bindings](#choose-bindings)
 - [Filter applications](#filter-application-events) and [export TSV](#export-a-table-of-matching-events)
 - [Include nearby events](#include-nearby-events)
-- [Save selected flows](#save-flows-behind-matching-events)
+- [Save selected flows](#save-flows-behind-matching-events) or [include nearby flows](#save-the-flows-behind-a-time-window)
 - [Trace EventSource](#trace-server-sent-events) or [follow tunnels](#distinguish-tunnels-and-messages)
 - [Count each service](#count-packets-and-events-by-service) or [compare intervals](#count-services-on-a-shared-clock)
 - [Check completeness](#interpret-ordering-and-limits)
@@ -191,7 +191,8 @@ Unresolved fragments under `--reassemble` and incomplete queues under
 heading and all rows. A changed input during replay gives exit 18 and
 may leave a verified prefix. Always check the status. Use
 `--reassemble`, `--reorder`, `--decoders` and `--flows` after the
-radius. Aggregation and capture export are separate commands.
+radius. Aggregate in a separate command. To save these conversations,
+see [context export](#save-the-flows-behind-a-time-window).
 
 [Reproduce the comparison](../../../tests/differential/timeline-window.mk)
 with `make -f tests/differential/Makefile timeline-window`. It checks
@@ -258,6 +259,44 @@ several QUIC attempts. Review the timeline summary for gaps before
 export. With `--reorder`, unresolved gaps or contradictory retransmissions
 fail before any output. Check the exit code before using the file.
 If the input changes during replay, a verified prefix can remain.
+
+## Save the flows behind a time window
+
+Use `--capture-flows --around SECONDS` to keep the conversations that
+produced the anchor and context rows. This includes **both directions
+outside the time window**, including payloads and unrelated requests.
+Treat the resulting capture as sensitive. Preview the same command
+without `--capture-flows` to see what selected those conversations.
+
+```sh
+gzip -dc examples/resources/dns/resources-4.pcap.gz >build/guest-4.pcap
+build/inspect/inspect build/guest-4.pcap --timeline dns:53,web:18184 \
+  --capture-flows --around 0.1 --where dns.tcp.length >build/fallback.pcap
+```
+
+The guest recording illustrates how the radius affects selection.
+
+| Radius | Entire conversations saved |
+| --- | --- |
+| `0.001` | TCP DNS |
+| `0.1` | TCP DNS and the earlier UDP exchange, including packet 10 outside the radius |
+| `0.25` | Both DNS flows and the first HTTP connection, whose SYN falls within the window |
+
+Only an event can bring a conversation into the selection. An ACK alone
+inside the window cannot. An untimed match still selects its own flow.
+The [whole-flow metadata rules](captures.md#save-whole-flows-matching-an-event)
+apply. For fragmented traffic add `--reassemble` after the radius to
+retain all contributing original records. Add `--reorder` after that
+for queued TCP segments.
+
+One pass indexes matching times. The second checks the input and marks
+conversations. A third verifies the same chunks again while copying.
+This reuses the [time window](#include-nearby-events) and flow tables.
+If the second pass detects a change it writes nothing. A change during
+the third can leave a verified prefix. Check the exit status before
+using the result. The [comparison](../../../tests/differential/timeline-window-flows.mk)
+uses TShark and editcap for both address families and checks the exact
+prefix on a file changed during output.
 
 ## Trace server-sent events
 
