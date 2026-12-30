@@ -18,11 +18,11 @@ verify:
 	    check 'Network DNS destination refused'
 	    check 'Cathedral kernel: initial program stopped: Returned(12)'
 	    test ! -s access.log
-	    test "$(grep -ac 'Network closed flow denied' "$log")" = 1
+	    test "$$(grep -ac 'Network closed flow denied' "$$log")" = 1
 	    exit 0
 	fi
 	check 'Network DNS A answer matched'
-	test "$(grep -ac 'Network TCP recovered omitted GET' "$$log")" = 2
+	test "$$(grep -ac 'Network TCP recovered omitted GET' "$$log")" = 2
 	test "$$(grep -ac 'Network closed flow denied' "$$log")" = 2
 	check 'Network stale page dropped'
 	check 'Network socket accounts and broker grants released'
