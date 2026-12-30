@@ -1,0 +1,191 @@
+use {network_query}/stream_fields.omg as field;
+// MQTT 3.1.1 control packets after a supported CONNECT.
+use {network_streams}/mqtt_timeline.omg as mqtt;
+use {network_streams}/ordered.omg as order;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/process_authority.omg as io;
+use views/events/profile.omg;
+use views/events/report.omg as rendering;
+
+public data Storage {
+    senders: [|mqtt|::Sender; 8192];
+    pool: [|mqtt|::Scratch; 2];
+    sample: [u8; 65535];
+}
+
+machine begin(
+    s: @mutable Storage,
+    seg: |order|::Segment,
+    length: u64,
+    id: u64,
+    other: u64,
+    client: bool8
+) -> |mqtt|::Batch
+    requires id < 8192 && other < 8192
+{
+    match (seg.flags & 4) != 0 {
+        true -> |mqtt|::reset(@mutable s.senders[other], @mutable s.pool[..]),
+        false -> {}
+    };
+    let connected: bool8 = s.senders[other].number != 0;
+    let refused: bool8 = client && s.senders[other].refused;
+    |mqtt|::begin(@mutable s.senders[id], @mutable s.pool[..], seg, length, client, connected, refused)
+}
+
+public machine fields(
+    e: |mqtt|::Event
+) -> |event|::Fields {
+    mutable f: |event|::Fields;
+    |event|::set(@mutable f, |field|::MQTT_MESSAGE_TYPE, e.kind);
+    |event|::set(@mutable f, |field|::MQTT_REMAINING_LENGTH, e.remaining);
+    match e.info.id != 0 {
+        true -> |event|::set(@mutable f, |field|::MQTT_MESSAGE_ID, e.info.id as u64),
+        false -> {}
+    };
+    match e.kind {
+        1 -> {
+            |event|::set(@mutable f, |field|::MQTT_CLIENT_ID_LENGTH, e.info.name_length);
+            |event|::set(@mutable f, |field|::MQTT_VERSION, 4);
+            |event|::set(@mutable f, |field|::MQTT_KEEP_ALIVE, e.info.keep_alive as u64);
+            |event|::set(@mutable f, |field|::MQTT_CLEAN_SESSION, |profile|::bit(e.info.clean));
+        },
+        2 -> {
+            |event|::set(@mutable f, |field|::MQTT_RETURN_CODE, e.info.reply as u64);
+            |event|::set(@mutable f, |field|::MQTT_SESSION_PRESENT, |profile|::bit(e.info.session));
+        },
+        3 -> {
+            |event|::set(@mutable f, |field|::MQTT_QOS, e.info.qos as u64);
+            |event|::set(@mutable f, |field|::MQTT_DUPLICATE, |profile|::bit((e.flags & 8) != 0));
+            |event|::set(@mutable f, |field|::MQTT_RETAIN, |profile|::bit((e.flags & 1) != 0));
+            |event|::set(@mutable f, |field|::MQTT_MESSAGE_LENGTH, e.info.size);
+        },
+        8 -> |event|::set(@mutable f, |field|::MQTT_SUB_QOS, e.info.qos as u64),
+        9 -> |event|::set(@mutable f, |field|::MQTT_SUBACK_QOS, e.info.reply as u64),
+        _ -> {}
+    };
+    match e.kind == 3 || e.kind == 8 || e.kind == 10 {
+        true -> |event|::set(@mutable f, |field|::MQTT_TOPIC_LENGTH, e.info.name_length),
+        false -> {}
+    };
+    match e.info.count != 0 {
+        true -> |event|::set(@mutable f, |field|::MQTT_ITEM_COUNT, e.info.count),
+        false -> {}
+    };
+    |event|::set(@mutable f, |field|::MQTT_START_PACKET, e.start);
+    |event|::set(@mutable f, |field|::MQTT_OFFSET, e.offset);
+    |event|::set(@mutable f, |field|::MQTT_NUMBER, e.number);
+    |event|::set(@mutable f, |field|::MQTT_LENGTH, e.length);
+    |event|::set(@mutable f, |field|::MQTT_CLIENT, |profile|::bit(e.client));
+    f
+}
+
+machine count(
+    s: @Storage,
+    statuses: @mutable [u64; 14],
+    i: u64
+)
+    terminates by 8192u64 -| i
+{
+    match i < 8192 {
+        true -> {
+            let n: u64 = |mqtt|::status(@s.senders[i]) as u64;
+            match n < 14 {
+                true -> {
+                    statuses[n] = statuses[n] +| 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        i >= 8192 -> {},
+        _ -> count(s, statuses, i + 1)
+    }
+}
+
+ControlPackets satisfies |profile|::Profile<Storage> {
+    machine total(
+        s: @mutable |profile|::State,
+        data: @Storage
+    )
+        reaches none
+    {
+        count(data, @mutable s.tally.statuses, 0);
+    }
+
+    machine consume(
+        s: @mutable |profile|::State,
+        data: @mutable Storage,
+        cols: @|proj|::Columns,
+        predicate: @|query|::Program,
+        ctx: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        d: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let ok: bool8 = match {
+            d.id >= 8192 || d.other >= 8192 -> false,
+            _ -> {
+                mutable b: |mqtt|::Batch = begin(data, d.seg, payload.length, d.id, d.other, d.client);
+                controls(s, data, cols, predicate, ctx, report, frame, payload, d.id, @mutable b, payload.length)
+            }
+        };
+        ok
+    }
+}
+
+machine controls(
+    s: @mutable |profile|::State,
+    broker: @mutable Storage,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program,
+    ctx: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    id: u64,
+    b: @mutable |mqtt|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires id < 8192
+    terminates by budget
+{
+    let n: u64 = match cols.strings || predicate.strings {
+        true -> 65535,
+        false -> 0
+    };
+    let e: |mqtt|::Event = |mqtt|::next(@mutable broker.senders[id], @mutable broker.pool[..], b, payload, @mutable broker.sample[..n]);
+    let v: u64 = e.topic;
+    let ok: bool8 = match {
+        !e.ready -> true,
+        v > 65535 -> false,
+        _ -> {
+            s.tally.events = s.tally.events +| 1;
+            match e.kind {
+                1 -> {
+                    s.tally.connects = s.tally.connects +| 1;
+                },
+                3 -> {
+                    s.tally.publishes = s.tally.publishes +| 1;
+                    s.tally.payload_bytes = s.tally.payload_bytes +| e.info.size;
+                },
+                _ -> {}
+            };
+            ctx.observed = fields(e);
+            |rendering|::emit_fields(@mutable s.line, @mutable s.tally, cols, predicate, ctx, report, frame, "mqtt_control", "", @broker.sample[..v])
+        }
+    };
+    transition {
+        !ok || !e.ready -> ok,
+        budget == 0 -> false,
+        _ -> controls(s, broker, cols, predicate, ctx, report, frame, payload, id, b, budget - 1)
+    }
+}

@@ -1,0 +1,196 @@
+use {network_query}/stream_fields.omg as field;
+// TLS record boundaries and the first supported plaintext hello.
+use {network_streams}/handshake.omg as hs;
+use {network_streams}/timeline.omg as time;
+use {network_streams}/ordered.omg as order;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/process_authority.omg as io;
+use views/events/profile.omg;
+use views/events/report.omg as rendering;
+
+public data Storage {
+    senders: [|time|::Sender; 8192];
+    pool: [|time|::Scratch; 64];
+}
+
+Records satisfies |profile|::Profile<Storage> {
+    machine total(
+        s: @mutable |profile|::State,
+        data: @Storage
+    )
+        reaches none
+    {
+        count(@mutable s.tally, @data.senders[..], 0);
+    }
+
+    machine consume(
+        s: @mutable |profile|::State,
+        data: @mutable Storage,
+        cols: @|proj|::Columns,
+        predicate: @|query|::Program,
+        ctx: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        d: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let ok: bool8 = match {
+            d.id >= 8192 || d.other >= 8192 -> false,
+            _ -> {
+                mutable b: |time|::Batch = begin_tls(data, d.seg, payload.length, d.id, d.other);
+                records(s, data, cols, predicate, ctx, report, frame, payload, d.id, @mutable b, payload.length)
+            }
+        };
+        ok
+    }
+}
+
+machine records(
+    s: @mutable |profile|::State,
+    tls: @mutable Storage,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program,
+    ctx: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    id: u64,
+    b: @mutable |time|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires id < 8192
+    terminates by budget
+{
+    let e: |time|::Event = match cols.strings || predicate.strings {
+        true -> |time|::next_selected(@mutable tls.senders[id], @mutable tls.pool[..], @mutable s.values[..], b, payload),
+        false -> |time|::next(@mutable tls.senders[id], @mutable tls.pool[..], b, payload)
+    };
+    let ok: bool8 = match e.ready {
+        false -> true,
+        true -> {
+            s.tally.events = s.tally.events +| 1;
+            match e.hello.status {
+                1 -> {
+                    s.tally.hellos = s.tally.hellos +| 1;
+                },
+                4 -> {
+                    s.tally.limits = s.tally.limits +| 1;
+                },
+                _ -> {}
+            };
+            ctx.observed = fields(e);
+            |rendering|::emit(s, cols, predicate, ctx, report, frame, "tls_record")
+        }
+    };
+    transition {
+        !ok || !e.ready -> ok,
+        budget == 0 -> false,
+        _ -> records(s, tls, cols, predicate, ctx, report, frame, payload, id, b, budget - 1)
+    }
+}
+
+public machine fields(
+    e: |time|::Event
+) -> |event|::Fields {
+    mutable f: |event|::Fields;
+    |event|::set(@mutable f, |field|::TLS_RECORD_CONTENT_TYPE, e.content_type as u64);
+    |event|::set(@mutable f, |field|::TLS_RECORD_VERSION, e.legacy as u64);
+    |event|::set(@mutable f, |field|::TLS_RECORD_LENGTH, e.length);
+    |event|::set(@mutable f, |field|::TLS_RECORD_OFFSET, e.offset);
+    |event|::set(@mutable f, |field|::TLS_RECORD_START_PACKET, e.start);
+    |event|::set(@mutable f, |field|::TLS_RECORD_NUMBER, e.number);
+    let h: |hs|::Summary = e.hello;
+    match h.status != 0 {
+        true -> {
+            |event|::set(@mutable f, |field|::TLS_HELLO_START_PACKET, e.first);
+            |event|::set(@mutable f, |field|::TLS_HELLO_RECORD_COUNT, e.number);
+            |event|::set(@mutable f, |field|::TLS_HELLO_STATUS, h.status as u64);
+        },
+        false -> {}
+    };
+    match h.status == 1 {
+        true -> {
+            |event|::set(@mutable f, |field|::TLS_HELLO_TYPE, 1 +| |profile|::bit(!h.client));
+            |event|::set(@mutable f, |field|::TLS_HELLO_LENGTH, h.length -| 4);
+            |event|::set(@mutable f, |field|::TLS_HELLO_VERSION, h.legacy as u64);
+            |event|::set(@mutable f, |field|::TLS_EXTENSION_COUNT, h.extensions);
+            |event|::set(@mutable f, |field|::TLS_SESSION_ID_LENGTH, h.session_length);
+            match h.client {
+                true -> {
+                    |event|::set(@mutable f, |field|::TLS_CIPHER_COUNT, h.ciphers);
+                    |event|::set(@mutable f, |field|::TLS_OFFERED_TLS13, |profile|::bit(h.offered13));
+                    |event|::set(@mutable f, |field|::TLS_OFFERED_TLS12, |profile|::bit(h.offered12));
+                },
+                false -> {
+                    |event|::set(@mutable f, |field|::TLS_CIPHERSUITE, h.selected_cipher as u64);
+                    |event|::set(@mutable f, |field|::TLS_RETRY, |profile|::bit(h.retry));
+                }
+            };
+            match h.selected_version != 0 {
+                true -> |event|::set(@mutable f, |field|::TLS_SELECTED_VERSION, h.selected_version as u64),
+                false -> {}
+            };
+            match h.server_name_length != 0 {
+                true -> |event|::set(@mutable f, |field|::TLS_SERVER_NAME_LENGTH, h.server_name_length),
+                false -> {}
+            };
+            match h.alpn != 0 {
+                true -> {
+                    |event|::set(@mutable f, |field|::TLS_ALPN_COUNT, h.alpn);
+                    |event|::set(@mutable f, |field|::TLS_ALPN_H2, |profile|::bit(h.h2));
+                    |event|::set(@mutable f, |field|::TLS_ALPN_HTTP11, |profile|::bit(h.http11));
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    f
+}
+
+machine count(
+    tally: @mutable |profile|::Tally,
+    senders: @[|time|::Sender],
+    i: u64
+)
+    terminates by senders.length -| i
+{
+    match i < senders.length {
+        true -> {
+            let n: u64 = |time|::status(@senders[i]) as u64;
+            match n < 12 {
+                true -> {
+                    tally.statuses[n] = tally.statuses[n] +| 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        i >= senders.length -> {},
+        _ -> count(tally, senders, i + 1)
+    }
+}
+
+machine begin_tls(
+    tls: @mutable Storage,
+    seg: |order|::Segment,
+    n: u64,
+    id: u64,
+    other: u64
+) -> |time|::Batch
+    requires id < 8192 && other < 8192
+{
+    match (seg.flags & 4) != 0 {
+        true -> |time|::reset(@mutable tls.senders[other], @mutable tls.pool[..]),
+        false -> {}
+    };
+    |time|::begin(@mutable tls.senders[id], @mutable tls.pool[..], seg, n)
+}
