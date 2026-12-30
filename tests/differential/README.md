@@ -402,6 +402,15 @@ must emit no control records and leave broker data unpaired.
 
 ## Complete exchanges
 
+[Event checks](events.mk) compare TShark's `http.time` with completion
+delays from two HTTP/1.1 connections sharing the same ports. A 46 ms
+threshold and stream number select one response. Replay also checks
+the first copy of a retransmitted Cathedral response. Changing a packet
+clock tests the difference between zero and unavailable elapsed time.
+The DNS profile compares `dns.time` for two queries completed in the
+same segment with answers returned in reverse order. A missing segment
+and ambiguous duplicate queries must leave the duration absent.
+
 Run the same TShark transaction comparison on both DNS follow modes.
 The complete profile orders records by the first packet covering all
 preceding bytes. Reuse the HTTP object exchange for paired HTTP framing

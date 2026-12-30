@@ -213,6 +213,12 @@ can be reused. Retire a closed conversation once both directions finish.
 The tracker records evictions and pool exhaustion. Missing history
 prevents unique attribution for that conversation.
 
+Use `observe_stamped` with a [completion stamp](../dns/timeline.omg)
+to recover elapsed ticks from a uniquely paired query. Pass the same
+packet ID and timestamp to each message completed in that packet.
+The tracker retains each pending question's time through partial queue
+reuse. A backward or missing timestamp leaves `has_delta` false.
+
 ## Long DNS transactions
 
 [transactions.omg](transactions.omg) merges two complete DNS-over-TCP
@@ -319,6 +325,13 @@ Pass the direction relative to the selected server port to `begin`.
 Call `next` until ready is false, including on an empty FIN. The client
 side is index zero. Check `status` for each side and compare request
 and final response counts at capture EOF.
+
+For timing, set `batch.stamp` after `begin` and before calling `next`.
+Use one interface clock throughout a connection. `event.delay.valid`
+distinguishes a measured zero from an absent or backward timestamp.
+Paired responses measure from the end of the request to the end of
+the response. [Large-file replay](../../tools/inspect/views/large/http_events.omg)
+uses the same `elapsed` rule on the original completion packets.
 
 Requests queue by completion order with at most eight outstanding.
 Informational replies leave the oldest request pending. A validated

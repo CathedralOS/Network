@@ -133,6 +133,27 @@ response can match the paired `http.response.request_method` and the
 connection. An interim response preserves the request number. For an
 early 100 Continue, `http.request_in` is absent until the request completes.
 
+### Find slow responses
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --tsv tcp.stream,http.request_in,http.time --where 'http.time >= 0.046'
+build/inspect/inspect tests/cathedral_http/exchange.pcap --follow 13 --large --decode http --tsv http.request_in,http.time
+```
+
+The first command selects packet 11, whose response completed 46.356 ms
+after request 8. The second reports 3.973 ms from request 16 to response
+18 despite a later retransmission. `http.time` is elapsed seconds between
+the two completion packets, so a slow body transfer counts toward the
+delay. An interim response can have its own measurement after a completed
+request. A response seen before request completion, an untimed packet
+or a backward clock leaves the duration absent. Zero is a valid delay.
+
+TSV and JSON preserve decimal precision, with JSON quoting the seconds.
+Use `--values http.time_ticks` to count raw tick differences. Include
+`frame.resolution` when exporting ticks from captures with several clocks.
+
+### Message lengths and limits
+
 `http.length` includes all framing. `http.header_length` includes the
 terminating blank line. `http.content_length` is the declared field
 when present. `http.body_length` counts payload bytes without chunk
@@ -261,6 +282,16 @@ two-byte prefix. For the stream position add `dns.tcp.offset` and 2.
 `dns.tcp.length` excludes the prefix. The start packet and zero-based
 stream offset identify its first byte. The message number starts at
 one independently per direction.
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --tsv dns.response_to,dns.time --where 'dns.time > 1'
+```
+
+This selects packet 6. Its message completed two seconds after query
+packet 4. Both queries ended in that packet and their responses arrived
+in reverse order. `dns.time` uses the same exact seconds and
+`dns.time_ticks` the same tick units as [HTTP timing](#find-slow-responses).
+Only a uniquely matched response with usable timestamps has a duration.
 
 `dns.response_to` identifies a unique matching query's completion
 packet. `dns.tcp.correlation` codes are 1 query, 2 matched, 3 ambiguous,

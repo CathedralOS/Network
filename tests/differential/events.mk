@@ -27,15 +27,28 @@ HTTP_INPUT = tools/inspect/fixtures/objects.pcap
 http-events:
 	mkdir -p $(D)
 	{ cat $(HTTP_INPUT); tail -c+25 $(HTTP_INPUT); } >$(D)/http-reuse.pcap
-	timeout 10 $(TSHARK) -n -r $(D)/http-reuse.pcap -d tcp.port==38080,http -Y 'http.request.method=="GET" || http.response.code==200' -T fields -e frame.number -e tcp.stream -e http.request.method -e http.response.code -e http.request_in -e http.content_length >$(D)/http-events.reference
-	ulimit -s 6144 && timeout 10 $(INSPECT) $(D)/http-reuse.pcap --decode http 38080 --tsv tcp.stream,http.request.method,http.response.code,http.request_in,http.content_length --where 'http.request.method=="GET" || http.response.code==200' >$(D)/http-events.tsv
+	timeout 10 $(TSHARK) -n -r $(D)/http-reuse.pcap -d tcp.port==38080,http -Y 'http.request.method=="GET" || http.response.code==200' -T fields -e frame.number -e tcp.stream -e http.request.method -e http.response.code -e http.request_in -e http.content_length -e http.time >$(D)/http-events.reference
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(D)/http-reuse.pcap --decode http 38080 --tsv tcp.stream,http.request.method,http.response.code,http.request_in,http.content_length,http.time --where 'http.request.method=="GET" || http.response.code==200' >$(D)/http-events.tsv
 	test "$$(wc -l <$(D)/http-events.reference)" = 8
 	tail -n+2 $(D)/http-events.tsv | diff -u $(D)/http-events.reference -
 	timeout 10 $(INSPECT) $(D)/http-reuse.pcap --decode http 38080 --where 'tcp.stream=1 && http.response.request_method in {GET,POST} && http.chunked=true' | jq -es 'length==2 and .[0].packet==27 and .[0]["http.request_in"]==24 and .[0]["http.body_length"]==8198 and .[0]["http.request_number"]==2 and .[0]["http.start_packet"]==26 and .[1].kind=="http_summary" and .[1].conversations==2 and .[1].selected==1 and .[1].pending==0 and .[1].fin==4'
 	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --decode http 80 | jq -es 'length==3 and .[0]["http.start_packet"]==4 and .[0]["http.request.method"]=="GET" and .[1]["http.response.code"]==101 and .[1]["http.tunnel"]==1 and .[1]["http.request_in"]==5 and .[2].handoff==2'
 	timeout 10 $(INSPECT) tests/cathedral_http/exchange.pcap --decode http 18181 --where 'http.response.code in {200..299}' | jq -es 'length==2 and .[0]["http.request_in"]==16 and .[0]["http.body_length"]==8 and .[1].overlap==1'
-	timeout 10 $(INSPECT) --filters | jq -es '[.[]|select(.scope=="http" and .tsv==true)]|length==20'
-	for args in '--where http.request.method=GET' '--decode tls 443 --tsv http.response.code' '--decode http 80 --where tls.record.length' '--decode http 80 --where http.request.method=get'; do \
+	timeout 10 $(INSPECT) --filters | jq -es '[.[]|select(.scope=="http" and .tsv==true)]|length==22'
+	timeout 10 $(INSPECT) --filters | jq -es 'any(.name=="http.time" and .type=="duration_seconds" and .values==false) and any(.name=="http.time_ticks" and .values==true)'
+	timeout 10 $(TSHARK) -n -r $(D)/http-reuse.pcap -d tcp.port==38080,http -Y 'tcp.stream==1 && http.time>=0.046' -T fields -e frame.number -e http.request_in -e http.time >$(D)/http-time.reference
+	test "$$(wc -l <$(D)/http-time.reference)" = 1
+	timeout 10 $(INSPECT) $(D)/http-reuse.pcap --decode http 38080 --tsv http.request_in,http.time --where 'tcp.stream=1 && http.time>=0.046' | tail -n+2 | diff -u $(D)/http-time.reference -
+	timeout 10 $(INSPECT) $(D)/http-reuse.pcap --follow 17 --large --decode http --tsv http.request_in,http.time --where 'tcp.stream=1 && http.time in {0.046..0.046356}' | tail -n+2 | diff -u $(D)/http-time.reference -
+	timeout 10 $(INSPECT) $(D)/http-reuse.pcap --decode http 38080 --values http.time_ticks | jq -es '.[0].value=="45339" and .[1].value=="46356" and .[0].occurrences==2 and .[1].occurrences==2 and .[2].missing==4'
+	# Copy the capture time of packet 4 to packet 6. A true zero delay is present.
+	cp $(HTTP_INPUT) $(D)/http-clock.pcap
+	dd if=$(HTTP_INPUT) bs=1 skip=286 count=8 status=none | dd of=$(D)/http-clock.pcap bs=1 seek=534 conv=notrunc status=none
+	timeout 10 $(INSPECT) $(D)/http-clock.pcap --decode http 38080 --where 'http.time=0' | jq -es 'length==2 and .[0].packet==6 and .[0]["http.time"]=="0.000000000" and .[0]["http.time_ticks"]==0'
+	# A reply timestamp earlier than the request keeps the packet link only.
+	dd if=$(HTTP_INPUT) bs=1 skip=24 count=8 status=none | dd of=$(D)/http-clock.pcap bs=1 seek=534 conv=notrunc status=none
+	timeout 10 $(INSPECT) $(D)/http-clock.pcap --follow 1 --large --decode http --where 'http.response && !http.time' | jq -es 'length==2 and .[0].packet==6 and .[0]["http.request_in"]==4 and (.[0]|has("http.time_ticks")|not)'
+	for args in '--decode http 38080 --values http.time' '--decode tls 38080 --where http.time' '--where http.request.method=GET' '--decode tls 443 --tsv http.response.code' '--decode http 80 --where tls.record.length' '--decode http 80 --where http.request.method=get'; do \
 	  rc=0; timeout 10 $(INSPECT) $(HTTP_INPUT) $$args >$(D)/http-bad 2>/dev/null || rc=$$?; test "$$rc" = 2 && test ! -s $(D)/http-bad || exit 1; \
 	done
 
@@ -76,20 +89,22 @@ compare: tcp-dns-events
 TCP_DNS_INPUT = tests/differential/tcp-dns.pcap
 tcp-dns-events:
 	mkdir -p $(D)
-	timeout 10 $(TSHARK) -n -r $(TCP_DNS_INPUT) -Y dns -T fields -e frame.number -e tcp.stream -e dns.length -e dns.qry.type -e dns.response_to | awk -F '\t' 'BEGIN{OFS="\t"} {n=split($$3,v,",");split($$4,q,",");for(i=1;i<=n;i++) print $$1,$$2,v[i],q[i],$$5}' >$(D)/tcp-dns-events.reference
-	ulimit -s 6144 && timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --decode dns 53 --tsv tcp.stream,dns.tcp.length,dns.qtype,dns.response_to --where 'tcp.port=53 && dns && dns.tcp.status=ok' | tail -n+2 | diff -u $(D)/tcp-dns-events.reference -
+	timeout 10 $(TSHARK) -n -r $(TCP_DNS_INPUT) -Y dns -T fields -e frame.number -e tcp.stream -e dns.length -e dns.qry.type -e dns.response_to -e dns.time | awk -F '\t' 'BEGIN{OFS="\t"} {count=split($$3,lengths,",");split($$4,types,",");for(message=1;message<=count;message++) print $$1,$$2,lengths[message],types[message],$$5,$$6}' >$(D)/tcp-dns-events.reference
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --decode dns 53 --tsv tcp.stream,dns.tcp.length,dns.qtype,dns.response_to,dns.time --where 'tcp.port=53 && dns && dns.tcp.status=ok' | tail -n+2 | diff -u $(D)/tcp-dns-events.reference -
+	ulimit -s 4096 && timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --follow 1 --large --decode dns --tsv tcp.stream,dns.tcp.length,dns.qtype,dns.response_to,dns.time | tail -n+2 | diff -u $(D)/tcp-dns-events.reference -
+	timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --decode dns 53 --where 'dns.time in {1.5..2}' | jq -es 'length==2 and .[0].packet==6 and .[0]["dns.time"]=="2.000000000" and .[0]["dns.time_ticks"]==2000000'
 	test "$$(wc -l <$(D)/tcp-dns-events.reference)" = 4
 	timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --decode dns 53 --where 'dns.qname=EXAMPLE.test && flow.reverse=true && dns.response_to=4' | jq -es 'length==2 and .[0].packet==6 and .[0]["dns.id"]==45057 and .[0]["dns.tcp.start_packet"]==5 and .[0]["dns.tcp.offset"]==32 and .[0]["dns.tcp.correlation"]==2 and .[1].kind=="dns_tcp_summary" and .[1].messages==4 and .[1].queries==2 and .[1].matched==2 and .[1].selected==1 and .[1].fin==2 and (tostring|contains("example.test")|not)'
 	timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --decode dns 53 --tsv dns.id,dns.id@offset,dns.qtype@offset,dns.tcp.start_packet,dns.tcp.number,dns.tcp.offset --where 'dns.qname_suffix=test && tcp.dst_port=53' | tail -n+2 | cmp - <(printf '4\t45057\t0\t26\t3\t1\t0\n4\t45058\t0\t26\t4\t2\t32\n')
 	timeout 10 $(EDITCAP) $(TCP_DNS_INPUT) $(D)/tcp-dns-gap.pcapng 3
-	timeout 10 $(INSPECT) $(D)/tcp-dns-gap.pcapng --decode dns 53 | jq -es 'length==3 and .[2].gap==1 and .[2].unmatched==2 and all(.[];has("dns.response_to")|not)'
+	timeout 10 $(INSPECT) $(D)/tcp-dns-gap.pcapng --decode dns 53 | jq -es 'length==3 and .[2].gap==1 and .[2].unmatched==2 and all(.[];has("dns.response_to") or has("dns.time") or has("dns.time_ticks")|not)'
 	cp $(TCP_DNS_INPUT) $(D)/tcp-dns-bad.pcap
 	printf '\013' | dd of=$(D)/tcp-dns-bad.pcap bs=1 seek=249 conv=notrunc status=none
 	timeout 10 $(INSPECT) $(D)/tcp-dns-bad.pcap --decode dns 53 | jq -es 'length==3 and .[2].invalid==1 and .[2].unmatched==2'
 	# Duplicate both name and transaction. The two candidates complete in packet 4.
 	dd if=$(TCP_DNS_INPUT) of=$(D)/tcp-dns-bad.pcap bs=1 skip=249 seek=249 count=31 conv=notrunc status=none
 	dd if=$(TCP_DNS_INPUT) of=$(D)/tcp-dns-bad.pcap bs=1 skip=249 seek=281 count=31 conv=notrunc status=none
-	timeout 10 $(INSPECT) $(D)/tcp-dns-bad.pcap --decode dns 53 --where 'dns.tcp.matches>1' | jq -es 'length==2 and .[0]["dns.tcp.correlation"]==3 and (.[0]|has("dns.response_to")|not) and .[1].ambiguous==1 and .[1].matched==0'
+	timeout 10 $(INSPECT) $(D)/tcp-dns-bad.pcap --decode dns 53 --where 'dns.tcp.matches>1' | jq -es 'length==2 and .[0]["dns.tcp.correlation"]==3 and (.[0]|has("dns.response_to") or has("dns.time") or has("dns.time_ticks")|not) and .[1].ambiguous==1 and .[1].matched==0'
 
 .PHONY: mqtt-events
 compare: mqtt-events
@@ -138,9 +153,9 @@ replay-events:
 	mkdir -p $(D)
 	# Cathedral's response is retransmitted. Emit exactly one response
 	# using the first original packet that supplied these bytes.
-	timeout 10 $(TSHARK) -n -r tests/cathedral_http/exchange.pcap -d tcp.port==18181,http -Y http -T fields -e frame.number -e http.request.method -e http.response.code -e http.request_in -e http.content_length >$(D)/cathedral-events.reference
+	timeout 10 $(TSHARK) -n -r tests/cathedral_http/exchange.pcap -d tcp.port==18181,http -Y http -T fields -e frame.number -e http.request.method -e http.response.code -e http.request_in -e http.content_length -e http.time >$(D)/cathedral-events.reference
 	test "$$(wc -l <$(D)/cathedral-events.reference)" = 2
-	ulimit -s 4096; timeout 10 $(INSPECT) tests/cathedral_http/exchange.pcap --follow 13 --large --decode http --tsv http.request.method,http.response.code,http.request_in,http.content_length | tail -n+2 | diff -u $(D)/cathedral-events.reference -
+	ulimit -s 4096; timeout 10 $(INSPECT) tests/cathedral_http/exchange.pcap --follow 13 --large --decode http --tsv http.request.method,http.response.code,http.request_in,http.content_length,http.time | tail -n+2 | diff -u $(D)/cathedral-events.reference -
 	timeout 10 $(INSPECT) $(HTTP_INPUT) --follow 1 --large --decode http --tsv http.host,http.request.uri.path --where 'http.request.uri.path=/part' | tail -n+2 | cmp - <(printf '8\t127.0.0.1:38080\t/part\n')
 	rc=0; timeout 10 $(INSPECT) $(H2_INPUT) --follow 1 --large --decode http --tsv http.request.method >$(D)/refused 2>/dev/null || rc=$$?; test "$$rc" = 10 && test ! -s $(D)/refused
 	# Compare complete ordered captures byte-for-byte with live-order dispatch.
