@@ -59,6 +59,13 @@ offline:
 	  tail -n+2 | diff -u "$$dir/timing.reference" -
 	timeout 10 $(INSPECT) "$$dir/peer.pcap" --decode http2 38082 --values http2.response_bytes --where 'http2.complete=true' |
 	  jq -es '.[-2].kind=="field_summary" and .[-2].rows==2 and .[-2].packets==1 and ([.[0].value,.[1].value]|sort)==["4","5"]'
+
+	timeout 10 $(INSPECT) "$$dir/peer.pcap" --decode http2 38082 --latency --by http2.headers.status |
+	  jq -es '.[0].value=="200" and .[0].samples==2 and .[0].mean=="0.000246000" and .[-2].field=="http2.time" and .[-2].samples==2 and .[-2].missing==0 and .[-2].excluded==13'
+	timeout 10 $(INSPECT) "$$dir/peer.pcap" --follow 1 --large --decode http2 --latency --by http2.streamid --where 'http2.streamid==5' |
+	  jq -es '.[0].value=="5" and .[0].samples==1 and .[0].mean=="0.000241000" and .[-2].samples==1 and .[-2].missing==0'
+	timeout 10 $(INSPECT) "$$dir/peer.pcap" --decode http2 38082 --latency --where 'http2.complete=true || http2.reset=true' |
+	  jq -es '.[-2].samples==0 and .[-2].excluded==3 and .[-2].missing==0'
 	# Remove the second request before later streams start.
 	$(EDITCAP) "$$dir/peer.pcap" "$$dir/gap" 16
 	timeout 10 $(INSPECT) "$$dir/gap" --decode http2 38082 --where 'http2.history_lost && !http2.request_in' |
@@ -68,11 +75,20 @@ offline:
 	printf '\0\0\0\0' | dd of="$$dir/backward" bs=1 seek=2053 conv=notrunc status=none
 	timeout 10 $(INSPECT) "$$dir/backward" --decode http2 38082 --where 'http2.time_reversed && !http2.time && !http2.elapsed && http2.request_in' |
 	  jq -es '.[-1].selected==6 and .[-1].complete==2'
+	timeout 10 $(INSPECT) "$$dir/backward" --decode http2 38082 --latency |
+	  jq -es '.[-2].samples==0 and .[-2].missing==2 and .[-2].excluded==13'
 	# Reuse stream 1 instead of opening stream 3. Only stream 5 can finish.
 	cp "$$dir/peer.pcap" "$$dir/repeated"
 	printf '\1' | dd of="$$dir/repeated" bs=1 seek=1415 conv=notrunc status=none
 	timeout 10 $(INSPECT) "$$dir/repeated" --decode http2 38082 --where 'http2.sequence_invalid || http2.unmatched' |
 	  jq -es '.[0].packet==16 and .[-1].stream_errors==1 and .[-1].complete==1 and .[-1].selected==5'
+	timeout 10 $(INSPECT) "$$dir/repeated" --decode http2 38082 --latency --by http2.headers.status |
+	  jq -es '.[0].value=="200" and .[0].samples==1 and .[0].missing==1 and .[-2].missing==1 and .[-2].samples==1'
+	for key in http2.headers.path http2.time tls.record.length; do
+	    result=0
+	    timeout 10 $(INSPECT) "$$dir/peer.pcap" --decode http2 38082 --latency --by "$$key" >"$$dir/bad" 2>/dev/null || result=$$?
+	    test $$result = 2 && test ! -s "$$dir/bad"
+	done
 
 verify:
 	test -s "$(DIR)/peer.pcap"
@@ -96,3 +112,7 @@ compare:
 	test "$$(wc -l <"$$dir/timing.reference")" = 2
 	timeout 10 $(INSPECT) "$$dir/peer.pcap" --decode http2 38082 --tsv http2.streamid,http2.request_in,http2.time --where http2.time |
 	  tail -n+2 | diff -u "$$dir/timing.reference" -
+	# Each of the two HTTP/2 streams has a single final status.
+	cut -f2,4 "$$dir/timing.reference" | sort -n >"$$dir/means.reference"
+	timeout 10 $(INSPECT) "$$dir/peer.pcap" --decode http2 38082 --latency --by http2.streamid |
+	  jq -r 'select(.kind=="latency_group") | [.value,.mean] | @tsv' | sort -n | diff -u "$$dir/means.reference" -

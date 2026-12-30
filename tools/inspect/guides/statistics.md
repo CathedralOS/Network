@@ -129,10 +129,20 @@ reassembly, TCP DNS or encrypted DNS transports.
 ## Response latency
 
 Use `--latency` to measure the elapsed time between request and final
-response completion. HTTP measures the entire transfer, including any
+response. HTTP/1.1 measures the entire transfer, including any
 response body. Use `--decode dns PORT` for length-prefixed messages over
 TCP and `--dns` for UDP port 53. Filter before aggregation to isolate
 a service, flow or response class.
+
+For [cleartext HTTP/2](events.md#follow-concurrent-http2-responses),
+`http2.time` measures from the opening request HEADERS packet to the
+opening final response HEADERS packet. A split block contributes when
+END_HEADERS completes it. Select a stream or group by status to compare
+concurrent responses, including several in a single capture packet.
+Unmatched and untimed final statuses add to `missing`. Informational
+statuses, DATA, trailers and resets make no latency sample. To examine
+body completion times, filter on `http2.complete=true` and export
+`http2.elapsed` with `--tsv`.
 
 For [MQTT 3.1.1](events.md#match-mqtt-replies), each selected CONNACK,
 PUBACK, PUBCOMP, SUBACK, UNSUBACK or PINGRESP contributes once. The
@@ -151,7 +161,7 @@ build/inspect/inspect tests/replay/dns.pcap --dns --latency --flows 512 --where 
 
 ### Group responses by a numeric field
 
-Add `--by FIELD` after `--latency` for HTTP responses, DNS replies over
+Add `--by FIELD` after `--latency` for HTTP/1.1 or HTTP/2 responses, DNS replies over
 UDP or TCP, MQTT terminal controls or TCP ACK round trips. Select a single numeric field as
 for `--values`. Use an indexed field to disambiguate repeated values.
 The selection runs after pairing. Unselected requests can still supply
@@ -160,6 +170,7 @@ a duration. The ordinary histogram and protocol totals follow the groups.
 ```sh
 build/inspect/inspect tests/differential/joins.pcap --dns --latency --by dns.qtype
 build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --latency --by http.response.code
+build/inspect/inspect tools/inspect/fixtures/http2.pcap --decode http2 38082 --latency --by http2.streamid --where 'http2.headers.status=200'
 build/inspect/inspect tests/differential/tcp-dns.pcap --tcp --latency --by tcp.src_port
 build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --latency --by mqtt.msgtype
 ```
