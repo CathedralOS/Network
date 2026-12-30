@@ -300,7 +300,19 @@ ClockObservation. Supply arguments in this order.
 2. A Transfer with the requested method, media, timeouts and budgets.
 3. The request payload and a mutable reference to the consumer's own State.
 
-GET requires media zero and no payload. POST and PUT accept up to 65,536
+Ordinary GET uses media zero and an empty payload. EVENT_STREAM GET
+uses the payload as an optional UTF-8 Last-Event-ID of at most 1024
+bytes. It sends no request body and fixes Accept to text/event-stream
+and Cache-Control to no-cache. The caller must authorize the ID for this
+exact URL. Prefer [the EventSource adapter](../eventsource/) for resume
+IDs, event delivery and retry policy.
+
+`stream_with` takes separate mutable application and adapter state and a
+static Handler with the same delivery rules as Consumer. This lets the
+adapter parse input and forward typed callbacks without giving the
+application access to transport state.
+
+POST and PUT accept up to 65,536
 bytes, including an empty body, with BINARY (`application/octet-stream`),
 TEXT (`text/plain`) or JSON (`application/json`). The caller is responsible
 for encoding and validating the payload. POST also supports DNS_MESSAGE

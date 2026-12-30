@@ -6,6 +6,9 @@ allocation, waiting or clock reads. An application owns a private
 Session for one authorized URL and one trust configuration. Never share
 its resume ID or event history across principals or origins.
 
+For an authenticated GET with typed application callbacks and explicit
+retry scheduling see [hosted EventSource](../../hosted/eventsource/).
+
 ## Drive one connection
 
 1. Call `start` on a zeroed Session with a Policy, current monotonic

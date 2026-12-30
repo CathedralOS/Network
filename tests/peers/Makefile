@@ -9,6 +9,7 @@ check: resolver
 	$(MAKE) -f tests/url_interop/Makefile
 	$(MAKE) -f tests/https/Makefile
 	$(MAKE) -f tests/streaming/Makefile
+	$(MAKE) -f tests/eventsource/Makefile
 	$(MAKE) -f tests/doh/Makefile
 	$(MAKE) -f tests/svcb/Makefile
 	$(MAKE) -f tests/navigation/Makefile
