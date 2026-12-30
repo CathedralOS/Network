@@ -84,6 +84,20 @@ $6 == 53 || $7 == 53 {
         if (outgoing) retry_syn = $1
         next
     }
+    # A server can repeat its final segment before the guest's ACK.
+    # Keep the first completion packet and charge the FIN only once.
+    if (!outgoing && server_done) {
+        if (flags != server_flags || $11 != server_sequence || $12 != server_ack ||
+            "x" payload != "x" server_payload) bad = 1
+        next
+    }
+    if (!outgoing && flags%2) {
+        server_done = 1
+        server_flags = flags
+        server_sequence = $11
+        server_ack = $12
+        server_payload = payload
+    }
     if (!retry_syn || next_byte[outgoing] != $11 || int(flags/16)%2 != 1) bad = 1
     next_byte[outgoing] = ($11 + length(payload)/2 + flags%2) % 4294967296
     if (flags == 20) {
