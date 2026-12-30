@@ -171,7 +171,7 @@ verify:
 
 replay:
 	@inspect=build/inspect/inspect
-	for profile in normal idle tail; do
+	for profile in normal limited idle tail; do
 	    idle=0; tail=0
 	    case "$$profile" in
 	        idle) idle=1;;
@@ -183,6 +183,10 @@ replay:
 	        if test "$$profile" != normal; then
 	            capture="examples/streams/$$profile-$$family.pcap"
 	            summary="build/streams-$$profile-$$family.tsv"
+	        fi
+	        if test "$$profile" = limited; then
+	            gzip -dc "$$capture.gz" >"$$summary.pcap"
+	            capture="$$summary.pcap"
 	        fi
 	        $(inspect_streams)
 	    done

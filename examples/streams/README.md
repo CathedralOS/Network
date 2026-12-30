@@ -202,6 +202,25 @@ Replay counts this separately and still requires exactly eight bytes
 per echo in each direction. These measurements are specific to the
 recorded boots.
 
+## Recorded byte limits
+
+The [IPv4](limited-4.pcap.gz) and [IPv6](limited-6.pcap.gz)
+captures used Cathedral `7298e36820cf19183926083de30a79b0edeaab95` and
+Omega `e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2`. The source references
+in the two build logs are Network `ec648b14` and `89468608` respectively.
+The Omega sources are identical across these revisions. Each guest ELF
+was 437,616 bytes. Both builds passed 114 native and Psi comparisons.
+
+| Family | Unique bytes to delayed socket | Verified repeat bytes | First and last zero-window packets | Delivered to reader |
+| --- | ---: | ---: | --- | ---: |
+| IPv4 | 4320 | 344 | 39 and 74 | 224 |
+| IPv6 | 4320 | 0 | 40 and 75 | 224 |
+
+Both serial logs confirmed the remaining 4096 bytes were buffered
+and denied, the two application totals, the stale page refusal and
+zero active sockets after cancellation. The earlier records above
+use the original send queues without these cumulative limits.
+
 ## Recorded idle boots
 
 [Network f745d74](https://github.com/CathedralOS/Network/commit/f745d74305aad72a4468f07ef266968c989d0e51)
