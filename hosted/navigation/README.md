@@ -619,7 +619,7 @@ ambient proxy exclusion, a certificate for the address alone, an
 untrusted CA and rejection of a cross-origin redirect. The paired-origin
 cases also check delivery on the final connection, child refusal, trust
 and partition changes, cancellation and redirect exhaustion. The trace
-requires 97 TCP contacts and matching closes.
+requires 98 TCP contacts and matching closes.
 
 ## Independent same-origin resources
 
@@ -732,3 +732,29 @@ accept one from a peer or return it to page code.
   state. Completion checks singleton fields and redirect metadata
   before updating HSTS and cookies. These jobs never request revalidation
   and reject unsolicited 304 responses.
+
+### Keep a document and its children on one pinned connection
+
+Use [cache_pool.serve](cache_pool.omg) for an ordered, same-origin visit
+with an active browser profile. Provide the first document in slot zero,
+one to eight writable slots, a page budget of 1–1024 and a 1–30000 ms
+wall-time budget measured with the monotonic clock. The
+[callback](cache_scope.omg) receives the completed count and remaining
+document budget. Inspect or consume the completed slots before replacing
+them. Return one of the following decisions.
+
+- `Children { count }` supplies one group of 1–8 resources after a document.
+  The group inherits its document's reload policy.
+- `Document { reload }` starts the next page in slot zero.
+- `Finish` releases the connection. `Cancel` stops with STOPPED.
+
+The same callback works with [HTTP/3](../http3_browser/cache_pool.omg).
+All decisions retain the original numeric route, trust, profile and
+credentials mode. Every stage has at most five seconds, including
+all network reads in a child group. Callback waits consume the overall
+budget. A blocking callback must provide its own interruption mechanism.
+An expired decision cannot initiate more work. Any denial or transport
+failure ends the scope. Previously completed responses and cookie
+updates remain in the browser profile. See the
+[nginx trace test](../../tests/pinned_pool/journey.omg) for conditional
+requests interleaved with fresh hits and an expired callback.

@@ -160,3 +160,151 @@ machine exchange(
     };
     result
 }
+
+// The trusted adapter admits each refill into the same, immutable grant.
+// The callback never receives a native handle. A count exceeding the slot
+// array stops the scope. Zero releases it.
+public data Refill<State, Resource, Decision> = machine(state: @mutable State, slots: @mutable [Resource], completed: u64, remaining_pages: u64) -> Decision blocks? terminates?;
+
+public data Remaining<Context> = machine(context: @Context) -> u64;
+
+public data Admission<App, Context, Resource, Decision> = machine(
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    decision: Decision,
+    slots: @mutable [Resource],
+    remaining_ms: u32,
+    now: u64
+) -> u64;
+
+public machine serve<App, Context, Slot, State, Decision, const Driver: Policy<App, Context, Slot>, const Budget: Remaining<Context>, const Admit: Admission<App, Context, Slot, Decision>, const Submit: Refill<State, Slot, Decision>>(
+    route: |pinning|::Destination,
+    grant: @[u8],
+    ca: @[u8],
+    deadline_ms: u64,
+    app: @mutable App,
+    context: @mutable Context,
+    state: @mutable State,
+    slots: @mutable [Slot]
+) -> u8
+    blocks?
+    terminates?
+{
+    mutable group: |batch|::Group;
+    mutable anchors: [u8; 4096];
+    let deadline: u64 = deadline_ms *| 1000;
+    let allowed: bool8 = route in |pinning|::Destination::Pinned && |pinning|::allowed(route, grant) && |request|::granted(grant, grant) && deadline -| |provider|::Streaming::monotonic() <= 30000000
+        && slots.length > 0 && slots.length <= 8 && |request|::prepare_trust(ca, @mutable anchors);
+    let outcome: u8 = match allowed {
+        false -> |model|::REFUSED,
+        true -> blocks? groups::<App,
+        Context, Slot, State, Decision, Driver, Budget, Admit, Submit>(
+            @mutable group,
+            route,
+            grant,
+            ca,
+            @anchors,
+            deadline,
+            app,
+            context,
+            state,
+            slots,
+            1,
+            2048
+        )
+    };
+    |batch|::close(@group);
+    outcome
+}
+
+// Re-arm the idle pool's cancellation source for at most five seconds.
+// A group can only use the time left on the original monotonic deadline.
+machine arm(
+    group: @mutable |batch|::Group,
+    remaining: u64
+) -> bool8 {
+    let ready: bool8 = match {
+        remaining == 0 || remaining > 5000000 -> false,
+        group.context == 0 -> true,
+        |provider|::Async::cancelled(group.token) != 0 || group.timer == 0 -> false,
+        _ -> {
+            |provider|::Async::destroy(group.timer);
+            |provider|::Async::free_timer(group.timer);
+            group.timer = |provider|::Async::timer(((remaining +| 999) / 1000) as u32);
+            match group.timer == 0 {
+                true -> false,
+                false -> {
+                    |provider|::Async::on_timeout::<|provider|::Deadline::fire>(group.timer, group.token, 0);
+                    |provider|::Async::attach(group.timer, group.context) != 0
+                }
+            }
+        }
+    };
+    ready
+}
+
+machine groups<App, Context, Slot, State, Decision, const Driver: Policy<App, Context, Slot>, const Budget: Remaining<Context>, const Admit: Admission<App, Context, Slot, Decision>, const Submit: Refill<State, Slot, Decision>>(
+    group: @mutable |batch|::Group,
+    route: |pinning|::Destination,
+    grant: @[u8],
+    ca: @[u8],
+    anchors: @[u8; 4096],
+    deadline: u64,
+    app: @mutable App,
+    context: @mutable Context,
+    state: @mutable State,
+    slots: @mutable [Slot],
+    count: u64,
+    groups_left: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let start: u64 = |provider|::Streaming::monotonic();
+    let end: u64 = match deadline -| start < 5000000 {
+        true -> deadline,
+        false -> start +| 5000000
+    };
+    let status: u8 = match {
+        count == 0 || count > slots.length || groups_left == 0 -> |model|::LIMIT,
+        !arm(group, end -| start) -> |model|::TOTAL_TIMEOUT,
+        _ -> visit::<App,
+        Context, Slot, Driver>(group, route, grant, ca, anchors, end, app, context, @mutable slots[..count], 0)
+    };
+    let next: u64 = match status == |model|::OK {
+        true -> {
+            let decision: Decision = blocks? Submit(state, slots, count, Budget(context));
+            let left: u64 = (deadline -| |provider|::Streaming::monotonic()) / 1000;
+            let remaining_ms: u32 = match left <= 5000 {
+                true -> left as u32,
+                false -> 5000
+            };
+            Admit(app, context, grant, ca, move decision, slots, remaining_ms, |pool|::now())
+        },
+        false -> 0
+    };
+    let expired: bool8 = |provider|::Streaming::monotonic() >= deadline;
+    transition {
+        status != |model|::OK -> status,
+        expired -> |model|::TOTAL_TIMEOUT,
+        next == 0 -> |model|::OK,
+        next > slots.length -> |model|::CANCELLED,
+        _ -> blocks? groups::<App,
+        Context, Slot, State, Decision, Driver, Budget, Admit, Submit>(
+            group,
+            route,
+            grant,
+            ca,
+            anchors,
+            deadline,
+            app,
+            context,
+            state,
+            slots,
+            next,
+            groups_left -| 1
+        )
+    }
+}

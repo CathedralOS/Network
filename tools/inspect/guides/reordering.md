@@ -42,7 +42,7 @@ covering the whole queued segment has no such link.
 ## Combine options
 
 Add `--reorder` after any event projection or aggregation and before
-`--flows` or `--where`. It applies to single-profile TCP applications
+`--decoders`, `--flows` or `--where`. It applies to single-profile TCP applications
 including `web` with its two HTTP versions. Decoder, value, grouping and
 [flow limits](events.md#inspect-services-in-busy-captures) remain separate.
 
@@ -60,8 +60,8 @@ file and keeps the original packet supplying each final byte.
 ## Mix services in capture order
 
 A [timeline](timeline.md) with a TCP binding also accepts `--reorder`.
-Use it after `--stats` or `--interval SECONDS` and before `--flows` or
-`--where`. TCP senders share the same 128 queue slots. UDP traffic
+Use it after `--stats` or `--interval SECONDS` and before `--decoders`,
+`--flows` or `--where`. Each [decoder group](busy.md) has 128 queue slots. UDP traffic
 such as DNS datagrams or QUIC headers bypasses the queue.
 
 ```sh
@@ -99,9 +99,9 @@ invalid or unsupported application message.
 ## Check the result
 
 A [shared queue](../../../analysis/streams/README.md#hold-out-of-order-segments)
-holds 128 complete future segments across all senders, up to 65,535
+holds 128 complete future segments per decoder group, up to 65,535
 payload bytes each. Missing tails of truncated packets cannot enter
-the queue. The scan reserves about 8 MiB beyond the
+the queue. The scan reserves about 8 MiB per group beyond the
 [recent-byte history](events.md#check-recent-retransmissions).
 No packet can evict another connection's queued bytes. The
 [streaming test](../../../tests/differential/reorder.awk) measured 3,072

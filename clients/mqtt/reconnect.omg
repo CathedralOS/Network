@@ -1,0 +1,395 @@
+// Application-owned continuity across transports. The generation binds
+// one authorized broker, client ID and topic policy. Never dial or replay
+// on the application's behalf without a new, matching CONNACK.
+use session.omg;
+use {network_mqtt}/wire.omg;
+use {network_mqtt}/encode.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Stage [copy] {
+    # 1 case Fresh;
+    # 2 case Opening;
+    # 3 case Online;
+    # 4 case Offline;
+    # 5 case Restoring;
+    # 6 case Closed;
+}
+public data Event = |session|::Event;
+public data Status = |session|::Status;
+public data Link {
+    stage: Stage;
+    state: |session|::Session;
+    handshake: |session|::Session;
+    client: [u8; 256];
+    size: u64;
+    keep: u16;
+    expiry: u32;
+    deadline: u64;
+    clock: u64;
+    retries: u64;
+    publication: [u8; 16384];
+    length: u64;
+}
+
+public machine start(
+    link: @mutable Link,
+    epoch: u64,
+    now: u64,
+    keep: u16,
+    timeout_ms: u64,
+    client: @[u8],
+    input: @[u8],
+    output: @[u8],
+    inbound: u32,
+    expiry: u32,
+    buffer: @mutable [u8]
+) -> Event {
+    let valid: bool8 = link.stage == Stage::Fresh && client.length <= 256 && expiry > 0 && expiry <= 86400 && (inbound == 0 || (inbound >= 5 && (inbound as u64) <= |wire|::MAXIMUM));
+    let event: Event = match valid {
+        true -> |session|::begin(@mutable link.state, epoch, now, keep, timeout_ms, client, input, output, buffer, inbound, inbound != 0, expiry),
+        false -> Event { status: Status::Denied, .. }
+    };
+    match event.status == Status::Write {
+        true -> {
+            link.stage = Stage::Opening;
+            link.clock = now;
+            link.size = client.length;
+            _ = |slice|::copy_bytes_range(client, @mutable link.client[..], 0, 0, client.length);
+            link.keep = keep;
+            link.expiry = expiry;
+        },
+        false -> {}
+    };
+    event
+}
+
+public machine cancel(
+    link: @mutable Link
+) {
+    |session|::cancel(@mutable link.state);
+    |session|::cancel(@mutable link.handshake);
+    link.stage = Stage::Closed;
+    link.length = 0;
+}
+
+machine permission(
+    link: @mutable Link,
+    epoch: u64,
+    now: u64
+) -> Status {
+    let waiting: bool8 = link.stage == Stage::Offline || link.stage == Stage::Restoring;
+    let result: Status = match {
+        link.stage == Stage::Fresh || link.stage == Stage::Closed -> Status::Denied,
+        epoch == 0 || epoch != link.state.epoch || now < link.clock -> {
+            cancel(link);
+            Status::Cancelled
+        },
+        (waiting && now >= link.deadline) || (link.stage == Stage::Restoring && now >= link.handshake.deadline) -> {
+            cancel(link);
+            Status::TimedOut
+        },
+        _ -> {
+            link.clock = now;
+            Status::Ready
+        }
+    };
+    result
+}
+
+machine online(
+    link: @mutable Link,
+    epoch: u64,
+    now: u64
+) -> Status {
+    let status: Status = permission(link, epoch, now);
+    transition {
+        status != Status::Ready -> status,
+        link.stage != Stage::Online -> Status::Denied,
+        _ -> Status::Ready
+    }
+}
+
+// Call immediately after closing the failed flow. Subscription changes
+// cannot be inferred from Session Present. Refuse ambiguous handoffs.
+public machine lost(
+    link: @mutable Link,
+    epoch: u64,
+    now: u64
+) -> Status {
+    let check: Status = permission(link, epoch, now);
+    let pending: u8 = link.state.pending;
+    let status: Status = match {
+        check != Status::Ready -> check,
+        link.stage == Stage::Opening || pending == |wire|::SUBACK || pending == |wire|::UNSUBACK -> {
+            cancel(link);
+            Status::Failed
+        },
+        link.stage == Stage::Restoring -> {
+            |session|::cancel(@mutable link.handshake);
+            link.stage = Stage::Offline;
+            Status::Ready
+        },
+        link.stage != Stage::Online -> Status::Denied,
+        |session|::guard(@mutable link.state, epoch, now) != Status::Ready -> {
+            cancel(link);
+            Status::TimedOut
+        },
+        _ -> {
+            link.deadline = now +| ((link.expiry as u64) *| 1000);
+            link.stage = Stage::Offline;
+            link.retries = 0;
+            Status::Ready
+        }
+    };
+    status
+}
+
+public machine reconnect(
+    link: @mutable Link,
+    epoch: u64,
+    now: u64,
+    buffer: @mutable [u8]
+) -> Event {
+    let check: Status = permission(link, epoch, now);
+    let size: u64 = link.size;
+    let input_length: u64 = link.state.input_length;
+    let output_length: u64 = link.state.output_length;
+    let event: Event = match {
+        check != Status::Ready -> Event { status: check, .. },
+        link.stage != Stage::Offline -> Event { status: Status::Denied, .. },
+        link.retries >= 8 || size > 256 || input_length > 1024 || output_length > 1024 -> {
+            cancel(link);
+            Event { status: Status::Capacity, .. }
+        },
+        _ -> {
+            link.handshake = |session|::Session { .. };
+            |session|::begin(
+                @mutable link.handshake,
+                epoch,
+                now,
+                link.keep,
+                link.state.timeout_ms,
+                @link.client[..size],
+                @link.state.input[..input_length],
+                @link.state.output[..output_length],
+                buffer,
+                link.state.limits.inbound,
+                false,
+                link.expiry
+            )
+        }
+    };
+    match event.status == Status::Write {
+        true -> {
+            link.stage = Stage::Restoring;
+            link.retries = link.retries +| 1;
+        },
+        false -> {}
+    };
+    event
+}
+
+machine finish(
+    link: @mutable Link,
+    event: Event
+) -> Event {
+    match link.state.phase == |session|::Phase::Closed {
+        true -> cancel(link),
+        false -> {}
+    };
+    event
+}
+
+public machine subscribe(
+    link: @mutable Link,
+    epoch: u64,
+    now: u64,
+    id: u16,
+    qos: u8,
+    remove: bool8,
+    buffer: @mutable [u8]
+) -> Event {
+    let check: Status = online(link, epoch, now);
+    let event: Event = match check == Status::Ready {
+        true -> |session|::subscribe(@mutable link.state, epoch, now, id, qos, remove, buffer),
+        false -> Event { status: check, .. }
+    };
+    finish(link, event)
+}
+
+public machine publish(
+    link: @mutable Link,
+    epoch: u64,
+    now: u64,
+    name: @[u8],
+    payload: @[u8],
+    id: u16,
+    qos: u8,
+    buffer: @mutable [u8]
+) -> Event {
+    let check: Status = online(link, epoch, now);
+    let candidate: Event = match {
+        check != Status::Ready -> Event { status: check, .. },
+        buffer.length > 16384 -> |session|::publish(@mutable link.state, epoch, now, name, payload, id, qos, @mutable buffer[..16384]),
+        _ -> |session|::publish(@mutable link.state, epoch, now, name, payload, id, qos, buffer)
+    };
+    let event: Event = match candidate.status == Status::Write && qos > 0 {
+        false -> candidate,
+        true -> {
+            link.length = candidate.write;
+            match |slice|::copy_bytes_range(@buffer[..], @mutable link.publication[..], 0, 0, candidate.write) {
+                true -> candidate,
+                false -> {
+                    cancel(link);
+                    Event { status: Status::Capacity, .. }
+                }
+            }
+        }
+    };
+    finish(link, event)
+}
+
+public machine poll(
+    link: @mutable Link,
+    epoch: u64,
+    now: u64,
+    probe: bool8,
+    buffer: @mutable [u8]
+) -> Event {
+    let check: Status = permission(link, epoch, now);
+    let event: Event = match {
+        check != Status::Ready -> Event { status: check, .. },
+        link.stage == Stage::Offline -> Event { status: Status::Ready, .. },
+        link.stage == Stage::Restoring -> |session|::poll(@mutable link.handshake, epoch, now, probe, buffer),
+        _ -> |session|::poll(@mutable link.state, epoch, now, probe, buffer)
+    };
+    match link.stage == Stage::Restoring && link.handshake.phase == |session|::Phase::Closed {
+        true -> cancel(link),
+        false -> {}
+    };
+    finish(link, event)
+}
+
+public machine disconnect(
+    link: @mutable Link,
+    epoch: u64,
+    now: u64,
+    buffer: @mutable [u8]
+) -> Event {
+    let check: Status = online(link, epoch, now);
+    let event: Event = match check == Status::Ready {
+        true -> |session|::disconnect(@mutable link.state, epoch, now, buffer),
+        false -> Event { status: check, .. }
+    };
+    finish(link, event)
+}
+
+// Only the packet waiting on PUBACK or PUBREC is replayable. After
+// receiving PUBREC, resume with PUBREL and keep its fixed flags intact.
+machine replay(
+    link: @mutable Link,
+    now: u64,
+    buffer: @mutable [u8],
+    event: @mutable Event
+) {
+    let pending: u8 = link.state.pending;
+    let size: u64 = link.length;
+    let limits: bool8 = link.handshake.limits.inbound > 0;
+    let qos: u8 = match pending == |wire|::PUBACK {
+        true -> 1,
+        false -> 2
+    };
+    let status: Status = match {
+        pending == 0 -> Status::Ready,
+        pending == |wire|::PUBCOMP -> {
+            event.write = |encode|::control(buffer, |wire|::PUBREL, link.state.id);
+            match event.write == 4 {
+                true -> Status::Write,
+                false -> Status::Failed
+            }
+        },
+        pending != |wire|::PUBACK && pending != |wire|::PUBREC -> Status::Failed,
+        limits && (size > link.handshake.limits.outbound || qos > link.handshake.limits.qos) -> Status::Capacity,
+        size == 0 || buffer.length < size || !|slice|::copy_bytes_range(@link.publication[..], buffer, 0, 0, size) -> Status::Failed,
+        _ -> {
+            buffer[0] = buffer[0] | 8;
+            event.write = size;
+            Status::Write
+        }
+    };
+    event.status = status;
+    match status == Status::Ready || status == Status::Write {
+        true -> {
+            link.state.limits = link.handshake.limits;
+            link.state.keep_ms = link.handshake.keep_ms;
+            link.state.ping_at = link.handshake.ping_at;
+            link.state.ping_deadline = 0;
+            link.state.now = now;
+            link.state.deadline = now +| link.state.timeout_ms;
+            link.state.release_deadline = link.state.deadline;
+            match status == Status::Write {
+                true -> |session|::sent(@mutable link.state),
+                false -> {}
+            };
+            link.stage = Stage::Online;
+            |session|::cancel(@mutable link.handshake);
+        },
+        false -> cancel(link)
+    };
+}
+
+machine restore(
+    link: @mutable Link,
+    epoch: u64,
+    now: u64,
+    data: @[u8],
+    buffer: @mutable [u8]
+) -> Event {
+    let needed: u64 = match link.state.pending == |wire|::PUBCOMP {
+        true -> 4,
+        false -> link.length
+    };
+    mutable event: Event = match buffer.length < needed {
+        true -> Event { status: Status::Space, .. },
+        false -> |session|::accept(@mutable link.handshake, epoch, now, data, buffer, true, true)
+    };
+    match {
+        event.status == Status::Ready -> replay(link, now, buffer, @mutable event),
+        event.status == Status::Short || event.status == Status::Space -> {},
+        _ -> cancel(link)
+    };
+    event
+}
+
+public machine receive(
+    link: @mutable Link,
+    epoch: u64,
+    now: u64,
+    data: @[u8],
+    buffer: @mutable [u8]
+) -> Event {
+    let check: Status = permission(link, epoch, now);
+    let event: Event = match {
+        check != Status::Ready -> Event { status: check, .. },
+        link.stage == Stage::Offline -> Event { status: Status::Denied, .. },
+        link.stage == Stage::Restoring -> restore(link, epoch, now, data, buffer),
+        _ -> {
+            let result: Event = |session|::accept(@mutable link.state, epoch, now, data, buffer, false, true);
+            match {
+                link.state.phase == |session|::Phase::Closed -> cancel(link),
+                link.state.phase == |session|::Phase::Active -> {
+                    link.stage = Stage::Online;
+                    match link.state.pending != |wire|::PUBACK && link.state.pending != |wire|::PUBREC {
+                        true -> {
+                            link.length = 0;
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            };
+            result
+        }
+    };
+    event
+}

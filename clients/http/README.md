@@ -7,6 +7,7 @@ Use [GET](#run-a-request) to retrieve a resource and [PUT](#upload-a-binary-body
 to send a fixed-length representation.
 The [Cathedral adapter](../../integrations/cathedral/http/) supplies
 these turns for two [guest applications](../../examples/resources/).
+For a streaming GET over an authenticated connection see [HTTP/2](http2/).
 For authenticated HTTPS with system libraries see [hosted HTTP](../../hosted/http/).
 
 ## Run a request

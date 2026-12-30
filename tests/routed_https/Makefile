@@ -10,7 +10,7 @@ check:
 	@umask 077; d=$$(mktemp -d "$$PWD/build/routed_https/peer.XXXXXXXX"); peers=(); \
 	  cleanup() { for pid in "$${peers[@]}"; do kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; done; rm -rf "$$d"; }; \
 	  trap cleanup EXIT; cp tests/routed_https/{unbound.conf,peer.conf,expected.txt} "$$d"; cd "$$d"; mkdir files; \
-	  head -c 65536 /dev/zero > files/full; cp files/full files/slow; \
+	  head -c 65536 /dev/zero > files/full; cp files/full files/slow; head -c 1048576 /dev/zero > files/large; printf "*" >> files/large; \
 	  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=TestRoot -addext basicConstraints=critical,CA:true -keyout ca.key -out ca.pem; \
 	  for name in peer app edge; do \
 	    identity="DNS:$$name.fixture.test"; if [[ $$name == peer ]]; then identity=IP:127.0.0.1,DNS:resolver.fixture.test; fi; \
@@ -43,13 +43,15 @@ check:
 .PHONY: trace
 trace: TRACE = strace -f -qq -e trace=connect,close -o ../connect.log
 trace: check
-	test "$$(grep -c 'sa_family=AF_INET' build/routed_https/connect.log)" = 141
-	test "$$(grep -c 'sin_port=htons(30700).*inet_addr("127.0.0.1")' build/routed_https/connect.log)" = 78
-	test "$$(grep -c 'sin_port=htons(30707).*inet_addr("127.0.0.1")' build/routed_https/connect.log)" = 12
-	test "$$(grep -c 'sin_port=htons(30701).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 30
+	test "$$(grep -c 'sa_family=AF_INET' build/routed_https/connect.log)" = 155
+	test "$$(grep -c 'sin_port=htons(30700).*inet_addr("127.0.0.1")' build/routed_https/connect.log)" = 82
+	test "$$(grep -c 'sin_port=htons(30707).*inet_addr("127.0.0.1")' build/routed_https/connect.log)" = 14
+	test "$$(grep -c 'sin_port=htons(30701).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 31
 	test "$$(grep -c 'sin_port=htons(3070[235]).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 4
 	test "$$(grep -c 'sin_port=htons(30706).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 11
 	test "$$(grep -c 'sin_port=htons(30708).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 2
 	test "$$(grep -c 'sin_port=htons(30709).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 1
+	test "$$(grep -c 'sin_port=htons(30710).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 5
 	test "$$(grep -c 'sin6_port=htons(3070[14]).*inet_pton(AF_INET6, "::1"' build/routed_https/connect.log)" = 3
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 141) }' build/routed_https/connect.log
+	test "$$(grep -c 'sin6_port=htons(30710).*inet_pton(AF_INET6, "::1"' build/routed_https/connect.log)" = 2
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 155) }' build/routed_https/connect.log

@@ -25,7 +25,7 @@ adapter has no name resolution or contact authority. It never redials.
   bytes are sent before verification and protocol agreement.
 - Supply 1–4608 DNS or 1–8704 HTTP request bytes and a future deadline in
   milliseconds on the `channel.now()` clock. TLS wire traffic is limited
-  to 512 KiB per direction except for the interactive HTTP/2 entry
+  to 512 KiB per direction except for the extended HTTP/2 entries
   below. The caller bounds framing and response data.
   The deadline cannot interrupt an in-progress native call or decoder.
 
@@ -57,6 +57,11 @@ same driver. Only the selected protocol receiver gets these arguments.
 This entry allows 32 MiB of encrypted traffic per direction for
 renewable streams. The `http2` and `http2_profile` entries retain
 the original 512 KiB ceiling.
+
+The [routed GET adapter](../routed_https/http2.omg) selects
+`http2_download` for a single response up to 16 MiB. It has the same
+32 MiB wire limit, exact `h2` and TLS 1.3 requirements. Its callback
+can observe the clock and has no local input or output grants.
 
 [Broker sessions](../mqtt/) use the same handshake, memory BIOs, trust
 policy, direction budgets and closure path. Only the `mqtt` entry point

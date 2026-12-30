@@ -1,3 +1,4 @@
+use views/events/decoder_slots.omg;
 use views/timeline/summary.omg as timeline_summary;
 use command/services.omg;
 use views/timeline/dispatch.omg as timeline;
@@ -48,6 +49,7 @@ public machine run(
     transfers: bool8,
     family: u16,
     flow_limit: u64,
+    decoder_limit: u64,
     reorder: bool8,
     output: |view|::EventOutput,
     values_index: @mutable [|expanded|::Cell],
@@ -78,7 +80,9 @@ public machine run(
         output in |view|::EventOutput::ApplicationExpert && (columns.strings || predicate.strings) -> 2,
         object && (!completed || predicate.count == 0) -> 2,
         reorder && !|view|::reordering(family, output) -> 2,
-        flow_limit > |listing|::MAX_CAPACITY || (flow_limit > 0 && !|view|::flow_capacity(family, output)) -> 2,
+        decoder_limit > |decoder_slots|::MAX_DECODERS || (decoder_limit > 0 && !|view|::decoder_capacity(family, output)) -> 2,
+        (flow_limit > 0 && flow_limit < decoder_limit) || flow_limit > |listing|::MAX_CAPACITY || (flow_limit > 0 && !|view|::flow_capacity(family, output)) ->
+            2,
         _ ->
             match |pages|::allocate_zeroed::<|profile|::State>(1) {
                 |pages|::ZeroedAllocation::Failed -> 4,
@@ -87,6 +91,7 @@ public machine run(
                     let states: @mutable [|profile|::State] = |pages|::as_mut_slice::<|profile|::State>(@mutable pages);
                     let result: i32 = match states.length == 1 {
                         true -> {
+                            states[0].decoder_slots.requested = decoder_limit;
                             states[0].tally.transfers = completed;
                             states[0].tally.reorder.enabled = reorder;
                             blocks? read(@mutable states[0], path, port, alternate, family, flow_limit, output, values_index, columns, predicate)
@@ -178,9 +183,10 @@ machine read(
         _ -> {}
     };
     state.family = family;
-    state.flow_limit = match flow_limit > 0 {
-        true -> flow_limit,
-        false -> 4096
+    state.flow_limit = match {
+        flow_limit > 0 -> flow_limit,
+        state.decoder_slots.requested > |decoder_slots|::CAPACITY -> state.decoder_slots.requested,
+        _ -> |decoder_slots|::CAPACITY
     };
     let code: i32 = match {
         !|obs|::no_nul(path) -> |input|::READ_ERROR,
@@ -226,7 +232,7 @@ machine dispatch(
                 |quic|::LongHeaders>(state, source, file, values_index, columns, predicate)
             },
         |event|::TCP -> {
-            blocks? tcp_segments(state, source, file, values_index, columns, predicate)
+            blocks? inspect_stream::<|tcp|::Batch, |tcp|::Segments>(state, source, file, values_index, columns, predicate)
         },
         |event|::TLS -> {
             blocks? inspect_stream::<|tls|::Storage, |tls|::Records>(state, source, file, values_index, columns, predicate)
@@ -346,7 +352,7 @@ machine retained_scan<Storage, const Handler: |profile|::Profile<Storage>, const
 {
     let status: i32 = match instances.length == 1 {
         true -> blocks? |plans|::scan_table::<Storage,
-        Handler>(state, @mutable instances[0], source, file, values_index, columns, predicate), false -> 4
+        Handler>(state, instances, source, file, values_index, columns, predicate), false -> 4
     };
     let code: i32 = match {
         status != 0 || instances.length != 1 -> status,
@@ -359,38 +365,6 @@ machine retained_scan<Storage, const Handler: |profile|::Profile<Storage>, const
 
 // Each TCP direction can retain 64 pending ACK boundaries. Keep that
 // storage off the stack and allocate it only for this transport view.
-machine tcp_segments(
-    state: @mutable |profile|::State,
-    source: @mutable |input|::Source,
-    file: |fs|::File,
-    values_index: @mutable [|expanded|::Cell],
-    columns: @|proj|::Columns,
-    predicate: @|query|::Program
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
-{
-    let batches: u64 = (state.flow_limit +| (|sequence|::WIDTH - 1)) / |sequence|::WIDTH;
-    let result: i32 = match |pages|::allocate_zeroed::<|tcp|::Batch>(batches) {
-        |pages|::ZeroedAllocation::Failed -> 4,
-        |pages|::ZeroedAllocation::Ready { storage } -> {
-            mutable histories: |pages|::PageBuffer<|tcp|::Batch> = move storage;
-            let code: i32 = blocks? |plans|::scan_table::<|pages|::PageBuffer<|tcp|::Batch>, |tcp|::Segments>(
-                state,
-                @mutable histories,
-                source,
-                file,
-                values_index,
-                columns,
-                predicate
-            );
-            |pages|::release_plain::<|tcp|::Batch>(move histories);
-            code
-        }
-    };
-    result
-}
-
 machine inspect_stream<Storage, const Handler: |profile|::Profile<Storage>>(
     state: @mutable |profile|::State,
     source: @mutable |input|::Source,
@@ -404,14 +378,18 @@ machine inspect_stream<Storage, const Handler: |profile|::Profile<Storage>>(
 {
     // Sender histories and framing buffers scale with the selected
     // protocol. All storage types here are plain, zero-initialized data.
-    let result: i32 = match |pages|::allocate_zeroed::<Storage>(1) {
+    let groups: u64 = match state.family == |event|::TCP {
+        true -> (state.flow_limit +| (|sequence|::WIDTH - 1)) / |sequence|::WIDTH,
+        false -> |decoder_slots|::groups(@state.decoder_slots)
+    };
+    let result: i32 = match |pages|::allocate_zeroed::<Storage>(groups) {
         |pages|::ZeroedAllocation::Failed -> 4,
         |pages|::ZeroedAllocation::Ready { storage } -> {
             mutable decoder: |pages|::PageBuffer<Storage> = move storage;
             let instances: @mutable [Storage] = |pages|::as_mut_slice::<Storage>(@mutable decoder);
-            let status: i32 = match instances.length == 1 {
+            let status: i32 = match instances.length == groups {
                 true -> blocks? |plans|::scan_table::<Storage,
-                Handler>(state, @mutable instances[0], source, file, values_index, columns, predicate), false -> 4
+                Handler>(state, instances, source, file, values_index, columns, predicate), false -> 4
             };
             |pages|::release_plain::<Storage>(move decoder);
             status

@@ -1,0 +1,146 @@
+// One response, with up to eight informational sections. Preserve the
+// compression context across sections but only expose the final fields.
+use {network_http}/response_fields.omg;
+use {network_http}/metadata.omg;
+use {network_http2}/hpack.omg;
+use {omega}/language/core/collections/slice.omg;
+use events.omg;
+data Kind = |events|::Kind;
+data Event = |events|::Event;
+public data Response {
+    fields: |response_fields|::Section;
+    headers: |metadata|::Block;
+    length: u64;
+    limit: u64;
+    bodyless: bool8;
+}
+public data Decoder {
+    context: |hpack|::Context;
+    bytes: [u8; 16384];
+    used: u64;
+    ending: bool8;
+    information: u64;
+}
+
+machine fields(
+    response: @mutable Response,
+    block: @|hpack|::Block,
+    field_index: u64
+) -> Kind
+    requires field_index <= 128
+    terminates by 128u64 - field_index
+{
+    let result: Kind = match field_index < block.count && field_index < 128 {
+        false -> Kind::Head,
+        true -> {
+            let field: |hpack|::Field = block.fields[field_index];
+            let start: u64 = field.start;
+            let middle: u64 = field.middle;
+            let end: u64 = field.end;
+            match {
+                start >= middle || middle > end || end > 16384 || end > block.size -> Kind::Invalid,
+                _ -> {
+                    let key: @[u8] = @block.bytes[start..middle];
+                    let value: @[u8] = @block.bytes[middle..end];
+                    match {
+                        !|response_fields|::add(@mutable response.fields, key, value) -> Kind::Invalid,
+                        field_index == 0 || response.fields.status < 200 -> Kind::Progress,
+                        |slice|::bytes_equal(key, "content-encoding") -> Kind::Refused,
+                        !|metadata|::append(@mutable response.headers, key, value) -> Kind::Limit,
+                        _ -> Kind::Progress
+                    }
+                }
+            }
+        }
+    };
+    transition {
+        result != Kind::Progress || field_index == 128 -> result,
+        _ -> fields(response, block, field_index + 1)
+    }
+}
+
+machine decode(
+    decoder: @mutable Decoder,
+    response: @mutable Response
+) -> Event {
+    mutable block: |hpack|::Block;
+    let size: u64 = decoder.used;
+    decoder.used = 0;
+    let status: u8 = match size <= 16384 {
+        true -> |hpack|::decode(@mutable decoder.context, @decoder.bytes[..size], @mutable block),
+        false -> |hpack|::LIMIT
+    };
+    let result: Kind = match {
+        status == |hpack|::LIMIT -> Kind::Limit,
+        status != |hpack|::OK || block.count == 0 -> Kind::Invalid,
+        _ -> fields(response, @block, 0)
+    };
+    let code: u32 = response.fields.status;
+    response.bodyless = code == 204 || code == 304 || code == 205;
+    let length: u64 = response.fields.length;
+    let kind: Kind = match {
+        result != Kind::Head -> result,
+        code < 200 && decoder.ending -> Kind::Invalid,
+        code < 200 && decoder.information >= 8 -> Kind::Limit,
+        code < 200 -> {
+            decoder.information = decoder.information + 1;
+            response.fields.status = 0;
+            Kind::Progress
+        },
+        code == 205 && length != 0 -> Kind::Invalid,
+        code != 304 && length > response.limit -> Kind::Limit,
+        code != 304 && decoder.ending && length != 0 -> Kind::Invalid,
+        _ -> Kind::Head
+    };
+    Event {
+        kind: kind,
+        complete: kind == Kind::Head && decoder.ending,
+        ..
+    }
+}
+
+machine fragment(
+    decoder: @mutable Decoder,
+    response: @mutable Response,
+    bytes: @[u8],
+    ending: bool8,
+    finished: bool8
+) -> Event {
+    let result: Event = match {
+        response.fields.status != 0 -> Event { kind: Kind::Refused, .. },
+        !|slice|::copy_bytes_range(bytes, @mutable decoder.bytes[..], 0, decoder.used, bytes.length) -> Event { kind: Kind::Limit, .. },
+        _ -> {
+            decoder.used = decoder.used +| bytes.length;
+            decoder.ending = decoder.ending || ending;
+            match finished {
+                true -> decode(decoder, response),
+                false -> Event { kind: Kind::Progress, .. }
+            }
+        }
+    };
+    result
+}
+
+machine body(
+    response: @mutable Response,
+    amount: u64,
+    ending: bool8
+) -> Event {
+    let total: u64 = response.length +| amount;
+    let expected: u64 = response.fields.length;
+    let kind: Kind = match {
+        response.fields.status < 200 || (response.bodyless && amount > 0) -> Kind::Invalid,
+        !response.bodyless && response.fields.declared && (total > expected || (ending && total != expected)) -> Kind::Invalid,
+        total > response.limit -> Kind::Limit,
+        amount == 0 -> Kind::Progress,
+        _ -> {
+            response.length = total;
+            Kind::Body
+        }
+    };
+    Event {
+        kind: kind,
+        complete: ending && (kind == Kind::Progress || kind == Kind::Body),
+        ..
+    }
+}

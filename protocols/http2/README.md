@@ -28,6 +28,14 @@ unknown frame types. It does not decompress HPACK, track full per-stream
 state, infer peer settings across directions, validate flow-control
 accounting or process encrypted bytes.
 
+For live clients, [envelope.fill](envelope.omg) retains one server frame
+across partial reads at the default 16384-byte payload limit. The
+[small frame writer](write.omg) emits a client preface with push disabled,
+frame headers and window updates for streams 0–3. [literal.field](literal.omg)
+writes a never-indexed, uncompressed HPACK name and value, each up to 4096
+bytes. The [GET](../../clients/http/http2/) and
+[WebSocket](../../clients/websocket/http2/) clients own stream policy.
+
 Run `make check-protocols/http2 check-analysis/streams` and see
 [the inspector](../../tools/inspect/) for packet attribution.
 
