@@ -149,8 +149,8 @@ Run `make -f tests/validated_https/Makefile quic-trace` with the
 OpenSSL and strace. Reserve the same loopback ports as the TCP lab,
 including UDP 30767. The [application](../../tests/validated_https/quic.omg)
 checks an IPv4 document and an IPv6 group sharing private cookies and
-HSTS. The resolver and origin logs and socket trace verify 31 DoT
-connections, 21 UDP bindings and all 52 closes. Cases include a
+HSTS. The resolver and origin logs and socket trace verify 32 DoT
+connections, 20 UDP bindings and all 52 closes. Cases include a
 family mismatch, a changed signed record, an ungranted answer, a mixed-origin
 batch, a trust-model switch, cancellation and revocation.
 
@@ -272,6 +272,14 @@ let group: |secure|::Visit = blocks? |cached|::read::<State, Monitor::active>(
   DNS. An eligible group requires one fresh secure match, even with a
   warm cache. The earlier signed expiry and the caller budget apply to
   the entire group. Each ordered slot checks the absolute deadline.
+* One [TCP](../navigation/cache_pool.omg) or
+  [QUIC](../http3_browser/cache_pool.omg) pool serves just this group.
+  A cold GET and the next conditional GET can share a connection. A
+  fresh slot consumes no stream, and an entirely fresh group opens no
+  origin socket. The transport releases the pool before returning, even
+  when more groups will use the same DNSSEC scope. The page, the next
+  group and each resolver lookup remain independent. A TCP peer can
+  close a connection between requests.
 * Only an all-200 group succeeds. On cancellation, an error, a redirect
   or expiry during retrieval, no further request starts. The worker
   erases all group slots, including an earlier hit, and drops the whole
@@ -285,5 +293,10 @@ let group: |secure|::Visit = blocks? |cached|::read::<State, Monitor::active>(
 
 The [shared signed cases](../../tests/validated_https/cache.omg) check
 a changed origin, two warm slots, a 503 after a hit and expiry while a
-second body arrives. The peers log an unconditional document refill and
-no request for the third slot after either failure.
+second body arrives. The [nginx log checks](../../tests/validated_https/groups.awk)
+compare HTTP/2 connection IDs or HTTP/3 client ports for two misses with
+a hit in between, separate ETag revalidations and the throttled group.
+A conditional 304 must resolve to the right stored 200 and body. The
+peers log an unconditional document refill and no request for the third
+slot after either failure. The syscall trace also checks that each pool
+closes before the next DNS lookup.
