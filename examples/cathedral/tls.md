@@ -183,6 +183,11 @@ authenticated multi-source observations and a bound on holdover.
 The [boot design](https://github.com/CathedralOS/Cathedral/blob/7298e36820cf19183926083de30a79b0edeaab95/wiki/design/part_5_lifecycle/03_boot_and_trust_chain.md)
 specifically treats missing hardware trust as degraded operation.
 
+The [serial token handoff](../streams/sntp/token/) gives a separate
+task the existing COM2 lease to receive one public SNTP token from a
+Linux helper. Its value appears in the packet capture. The guest
+still has no secret random byte service.
+
 For a separate randomness service, the current [device admissions](https://github.com/CathedralOS/Cathedral/blob/7298e36820cf19183926083de30a79b0edeaab95/source/kernel/boot/uefi/runtime/execution/session_spawn.omg#L363)
 cover the network aperture, COM2, AC97 and EDU. The [network aperture](https://github.com/CathedralOS/Cathedral/blob/7298e36820cf19183926083de30a79b0edeaab95/source/kernel/boot/uefi/runtime/devices/queue_pair.omg#L13)
 requires one exact PCI slot and VirtIO-net identity. Attaching

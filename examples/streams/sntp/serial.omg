@@ -1,0 +1,122 @@
+// The existing COM2 lease exposes only eight byte registers. Configure
+// 115200 baud 8N1, no interrupts, then poll within the launch deadline.
+// The response contains only a public NTP correlation token.
+use {runtime}/kernel.omg;
+use {runtime}/time.omg;
+use {cathedral_fetch}/runtime.omg as clock;
+use {network_internet}/bytes.omg as be;
+use {omega}/language/core/collections/slice.omg;
+
+const DATA: u64 = 0;
+const INTERRUPTS: u64 = 1;
+const FIFO: u64 = 2;
+const LINE: u64 = 3;
+const STATUS: u64 = 5;
+const READY: u64 = 1;
+const ERRORS: u64 = 0x9e;
+const EMPTY: u64 = 0x20;
+const FINISHED: u64 = 17;
+const FAILED: u64 = 18;
+
+machine write(
+    gate: @|kernel|::Gate,
+    device: u64,
+    offset: u64,
+    value: u64
+) -> bool8
+    blocks?
+{
+    (blocks? |kernel|::Kernel::device_op(gate, 2, device, offset, value)) == 0
+}
+
+machine read(
+    gate: @|kernel|::Gate,
+    device: u64,
+    offset: u64
+) -> u64
+    blocks?
+{
+    blocks? |kernel|::Kernel::device_op(gate, 1, device, offset, 0)
+}
+
+public machine request(
+    gate: @|kernel|::Gate,
+    device: u64,
+    end: u64
+) -> u64
+    blocks?
+{
+    // DLAB selects the divisor registers. Return to the data bank
+    // before issuing any request. Reset both FIFOs at this boundary.
+    let configured: bool8 = (blocks? write(gate, device, LINE, 3)) && (blocks? write(gate, device, INTERRUPTS, 0)) && (blocks? write(gate, device, LINE, 0x80))
+        && (blocks? write(gate, device, DATA, 1)) && (blocks? write(gate, device, INTERRUPTS, 0)) && (blocks? write(gate, device, LINE, 3));
+    let ready: bool8 = configured && (blocks? write(gate, device, FIFO, 7));
+    mutable reply: [u8; 12];
+    let complete: bool8 = ready && (blocks? transfer(gate, device, end, "\0CT1?", @mutable reply, 0, 256));
+    let framed: bool8 = complete && |slice|::bytes_equal(@reply[..4], "CT1!");
+    let token: u64 = match framed {
+        true -> ((|be|::dword(@reply[..], 4) as u64) << 32) | (|be|::dword(@reply[..], 8) as u64),
+        false -> 0
+    };
+    match {
+        !complete && |clock|::ticks(gate) >= end -> |clock|::report(gate, "Network serial reply timed out\n"),
+        !complete -> |clock|::report(gate, "Network serial transport failed\n"),
+        !framed -> |clock|::report(gate, "Network serial reply header refused\n"),
+        token == 0 -> |clock|::report(gate, "Network serial zero token refused\n"),
+        _ -> |clock|::report(gate, "Network serial public token received\n")
+    };
+    token
+}
+
+machine transfer(
+    gate: @|kernel|::Gate,
+    device: u64,
+    end: u64,
+    command: @[u8],
+    reply: @mutable [u8; 12],
+    offset: u64,
+    fuel: u64
+) -> bool8
+    requires command.length == 5 && offset <= FINISHED
+    blocks?
+    terminates by fuel
+{
+    let status: u64 = blocks? read(gate, device, STATUS);
+    let now: u64 = |clock|::ticks(gate);
+    let valid: bool8 = now < end && status <= 255 && (status & ERRORS) == 0;
+    let sending: bool8 = offset < 5;
+    let pending: bool8 = match sending {
+        true -> (status & EMPTY) == 0,
+        false -> (status & READY) == 0
+    };
+    let next: u64 = match {
+        !valid || fuel == 0 || offset == FINISHED -> FAILED,
+        sending && (status & READY) != 0 -> FAILED,
+        pending -> {
+            _ = blocks? |time|::park_until(gate, now +| 1);
+            offset
+        },
+        offset < 5 -> {
+            match blocks? write(gate, device, DATA, command[offset] as u64) {
+                true -> offset + 1,
+                false -> FAILED
+            }
+        },
+        offset < FINISHED -> {
+            let byte: u64 = blocks? read(gate, device, DATA);
+            match byte <= 255 {
+                true -> {
+                    reply[offset - 5] = byte as u8;
+                    offset + 1
+                },
+                false -> FAILED
+            }
+        },
+        _ -> FAILED
+    };
+    transition {
+        valid && offset == FINISHED -> (status & READY) == 0,
+        next > FINISHED || fuel == 0 -> false,
+        _ -> blocks? transfer(gate, device, end, command, reply, next, fuel - 1)
+    }
+}

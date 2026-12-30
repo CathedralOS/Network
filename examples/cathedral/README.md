@@ -19,6 +19,7 @@ from **this checkout** without changing their implementations.
 | Follow a redirect or inspect a refused hop | [Guest redirect chains](../gallery/redirects/) include the exact request paths and independent guide progress |
 | Use a connected UDP socket from a guest task | [Datagram clients](../streams/datagrams/) check DNS answers, empty messages, source restrictions and queue limits |
 | Observe an unauthenticated server clock | [SNTP worker](../streams/sntp/) compares a stratum-8 response and an alarm while a second task resolves DNS |
+| Supply a public request token through another task | [Optional serial handoff](../streams/sntp/token/) uses one separate lease and refuses malformed, zero or absent replies |
 | Accept Linux clients on a private TAP | [Listening guest](../listening/) verifies concurrent streams, revocation, slot reuse and reset |
 | Wait for two resources | [Concurrent guest](../concurrent/) verifies one reply while the other socket is pending |
 | Recover from a truncated DNS answer | [One TCP retry](../resources/dns/) reuses the permitted peer and verifies the entire record before HTTP |
@@ -100,6 +101,7 @@ make -f examples/cathedral/Makefile check GUEST=streams IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams ACCEPT=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams DATAGRAM=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams SNTP=1 IP_VERSION=6
+make -f examples/cathedral/Makefile check GUEST=streams SNTP=1 CLOCK_TOKEN=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams MQTT=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams MQTT=1 MDNS=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources IP_VERSION=6
