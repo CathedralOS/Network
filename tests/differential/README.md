@@ -782,6 +782,23 @@ window, stalled-window and proxy recordings must agree. Extra assertions
 cover the backward capture clock, sender counter wrap, ambiguous echo
 and withheld ACK RTT after overlap.
 
+## EDNS options
+
+Run `make -f tests/differential/Makefile edns` after `make inspect`.
+[The UDP cases](edns.hex) use text2pcap with IPv4 and IPv6. Compare
+the three valid records with TShark after normalizing the extended
+return code from hex and DO from boolean text. The other six records
+cover an option crossing its record boundary, a duplicate OPT, a future
+version, an answer-section OPT, a non-root owner and option exhaustion.
+
+The [peer recording](edns-peer.pcap.gz) was made with the live recipe,
+Unbound 1.26.2 and a local-only zone. A split TCP length prefix precedes
+one EDNS query with the DO bit and three padding bytes. Compare both
+messages with TShark and require the exported exchange to include both
+query segments. Run `make -f tests/differential/edns-peer.mk live` to
+repeat inside a private Linux network namespace with socat and Unbound.
+The recorded run needs neither privileges nor a resolver.
+
 ## Multicast DNS and service records
 
 After `make inspect`, run `make -f tests/differential/Makefile mdns`.

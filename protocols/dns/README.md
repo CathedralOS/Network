@@ -30,6 +30,23 @@ a suffix, without assuming a known earlier record layout. The address
 client additionally checks that the owner pointer references the correct
 suffix of the echoed question.
 
+## EDNS options
+
+Walk [records](records.omg) with the provided cursor. For OPT (type 41)
+check that it occurs once in the additional section, with a single
+zero owner octet. Read [edns.header](edns.omg) from that complete record.
+For version zero, call `option(bytes, @item, offset)` starting at
+`item.data_offset`. Each Item gives a code and value range. Advance to
+its end even for an empty value. End and Invalid are distinct results.
+Always bound the number of options processed.
+
+`valid(code, value)` checks wire lengths for cookies, TCP keepalive and
+extended errors, plus prefix bounds and unused bits for IPv4 and IPv6
+client subnets. Unknown codes and address families remain opaque.
+It makes no decision about server support, context, identity or text
+encoding. See [packet observation](../../analysis/packet/decode/edns.omg)
+for one complete caller. The address client profile below stays strict.
+
 ## Address client profile
 
 `query(output, name, id, kind)` writes a recursion-desired IN query for

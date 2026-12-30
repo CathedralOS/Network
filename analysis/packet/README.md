@@ -51,7 +51,24 @@ selections carry no authority or guarantee of intent.
 | 240–262 | ICMPv6 neighbor targets and flags, router advertisements, repeated ND options, MAC addresses, MTU and announced prefixes |
 | 270–292 | ICMP error quote status, inner IP fields, initial transport bytes and RFC 4884 original length |
 | 300–310 | IN HTTPS/SVCB priority, target span, keys, no-default-ALPN, port, address hints and ALPN/ECH lengths |
+| 311–318 | Multicast flags and SRV, PTR and TXT metadata |
+| 320–326, 330–336 | Authority and additional records including glue addresses |
 | 340–350 | [QUIC](../quic/) long headers, version-dependent packet types, lengths and negotiation offers |
+| 360–373 | [EDNS](decode/edns.omg) header, option ranges and selected metadata |
+
+For type 41 the legacy additional class and TTL fields show the raw wire
+words. Use `dns.opt.udp_size`, `dns.opt.ext_rcode` (upper eight bits),
+`dns.opt.version`, `dns.opt.do` and `dns.opt.reserved` to interpret them.
+A size below 512 is shown as advertised. No cache lifetime applies.
+Duplicate or misplaced OPT records and non-root owners are invalid.
+Other versions expose only the header and return UNSUPPORTED.
+
+For version zero, index `dns.opt.code` and `dns.opt.length` together in
+wire order. The loop admits 16 options subject to the report field limit.
+A malformed known option retains its code and length if framing succeeded.
+`dns.opt.keepalive` is in 100 ms units. `dns.opt.error` is the extended
+DNS error information code. For client subnets, only family and prefix
+lengths are exposed. See [the comparisons](../../tests/differential/#edns-options).
 
 Use `field(@report, id, occurrence)` for a stable ID and zero-based occurrence.
 An absent field returns ID zero. Positions in the field array can change
