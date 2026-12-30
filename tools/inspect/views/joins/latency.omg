@@ -1,5 +1,7 @@
+use {network_statistics}/response.omg;
 // One sample or one explicit missing value per selected connection and
 // phase. The six passes revisit only retained metadata, never the file.
+use {network_query}/grouping.omg;
 use views/joins/trace.omg as observation;
 use views/joins/report.omg as rows;
 use views/latency.omg;
@@ -12,6 +14,10 @@ use {network_joins}/connect.omg;
 use {network_joins}/age.omg;
 use {omega}/language/core/authority/process_authority.omg as io;
 
+data Limits {
+    hit: bool8;
+}
+
 public machine finish(
     history: @|rows|::History,
     services: @[|observation|::Workspace]
@@ -23,22 +29,26 @@ public machine finish(
         true -> |latency|::Metric::HttpResponse,
         false -> |latency|::Metric::TlsResponse
     };
-    let written: bool8 = services.length == 1 && phase(history, @services[0], @mutable line, |latency|::Metric::DnsResponse) && phase(
+    mutable limits: Limits;
+    let written: bool8 = services.length == 1 && phase(history, @services[0], @mutable line, @mutable limits, |latency|::Metric::DnsResponse)
+        && phase(history, @services[0], @mutable line, @mutable limits, |latency|::Metric::ReplyToSyn) && phase(
         history,
         @services[0],
         @mutable line,
-        |latency|::Metric::ReplyToSyn
-    ) && phase(history, @services[0], @mutable line, |latency|::Metric::InitialRtt) && phase(
+        @mutable limits,
+        |latency|::Metric::InitialRtt
+    ) && phase(history, @services[0], @mutable line, @mutable limits, |latency|::Metric::AckToClientHello) && phase(
         history,
         @services[0],
         @mutable line,
-        |latency|::Metric::AckToClientHello
-    ) && phase(history, @services[0], @mutable line, reaction) && phase(history, @services[0], @mutable line, |latency|::Metric::QueryToTls) && |rows|::summary(
-        history,
-        @mutable line,
-        services
-    );
-    |rows|::outcome(history, services, written)
+        @mutable limits,
+        reaction
+    ) && phase(history, @services[0], @mutable line, @mutable limits, |latency|::Metric::QueryToTls) && |rows|::summary(history, @mutable line, services);
+    let status: i32 = |rows|::outcome(history, services, written);
+    transition {
+        status == 0 && limits.hit -> 4,
+        _ -> status
+    }
 }
 
 // Reuse the stack budget for one histogram. A maximum of 4096 samples
@@ -47,19 +57,27 @@ machine phase(
     history: @|rows|::History,
     services: @|observation|::Workspace,
     line: @mutable |out|::Line,
+    limits: @mutable Limits,
     metric: |latency|::Metric
 ) -> bool8
     reaches |io|::StandardOutput
 {
-    mutable distribution: |histogram|::Distribution;
-    collect(history, services, @mutable distribution, metric, 0);
-    |latency|::summary(line, @distribution, history.selected, metric)
+    mutable series: |latency|::Series;
+    collect(history, services, @mutable series, metric, 0);
+    match series.groups.saturated || series.groups.omitted != 0 {
+        true -> {
+            limits.hit = true;
+        },
+        false -> {}
+    };
+    let sent: bool8 = services.columns.count == 0 || |latency|::phase_groups(line, @series.groups, @services.columns, metric);
+    sent && |latency|::summary(line, @series.durations, history.selected, metric)
 }
 
 machine collect(
     history: @|rows|::History,
     services: @|observation|::Workspace,
-    distribution: @mutable |histogram|::Distribution,
+    series: @mutable |latency|::Series,
     metric: |latency|::Metric,
     flow_index: u64
 )
@@ -69,13 +87,20 @@ machine collect(
         true -> {
             let row: @|rows|::Row = @history.tcp[flow_index];
             let sample: |histogram|::Sample = measure(metric, row, @history.answers, @services.rows[flow_index]);
-            |histogram|::add(distribution, sample);
+            |histogram|::add(@mutable series.durations, sample);
+            match services.columns.count == 1 {
+                true -> {
+                    let key: |grouping|::Key = services.rows[flow_index].group;
+                    |response|::add_wide(@mutable series.groups, key.count, key.upper, key.value, sample);
+                },
+                false -> {}
+            };
         },
         false -> {}
     };
     transition {
         flow_index >= history.flows.count || flow_index >= 4096 -> {},
-        _ -> collect(history, services, distribution, metric, flow_index + 1)
+        _ -> collect(history, services, series, metric, flow_index + 1)
     }
 }
 

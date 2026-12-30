@@ -1,7 +1,7 @@
 # Shared raw-IP packet assembly for controlled HTTP and TLS joins.
 function packet(time, source, destination, protocol, content,    ip, offset, part) {
     ip = sprintf("4500%04x0000400040%02x0000%s%s", 20 + length(content)/2, protocol, source, destination) content
-    printf "00:00:%02d.%06d ", int(time/1000000), time % 1000000
+    printf "00:%02d:%02d.%06d ", int(time/60000000), int(time/1000000) % 60, time % 1000000
     for (offset=0; offset < length(ip); offset+=32) {
         printf "%04x", offset/2
         for (part=0; part<32 && offset+part<length(ip); part+=2) printf " %s", substr(ip,offset+part+1,2)

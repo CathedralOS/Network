@@ -60,7 +60,9 @@ response header in place of the TLS reaction. `http.time` measures
 header completion to header completion, including interim responses
 and any intervening upload. The end-to-end interval requires one
 unambiguous live answer agreeing with Host. Missing DNS still permits
-independent TCP and HTTP measurements.
+independent TCP and HTTP measurements. Use
+[`--by FIELD`](joins.md#group-phases-by-an-opening-packet-field)
+to break down those six phases by the opening TCP packet.
 
 ## Export a sensitive trace
 
