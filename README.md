@@ -8,6 +8,7 @@ decoder. Neither depends on the other.
 
 | Start here | Working example |
 | --- | --- |
+| Pool ordered same-origin navigations | [Ordered pages](hosted/navigation/#ordered-pages) and [reuse example](tests/pool/main.omg) |
 | Fetch same-origin stylesheets with independent limits | [Resource groups](hosted/navigation/#independent-same-origin-resources) and [HTTP/2 example](tests/resources/main.omg) |
 | Fetch a URL with cookies, redirects and conditional requests | [Private HTTPS session](hosted/navigation/) and [test application](tests/navigation/main.omg) |
 | Share a session across concurrent GETs | [HTTP/1.1 and HTTP/2](hosted/http/) with deadlines and cancellation |

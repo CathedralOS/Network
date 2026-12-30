@@ -1,0 +1,123 @@
+// A transport pool never outlives the call, crosses an origin or changes
+// trust. The driver sees ordinary jobs only, never the private transport.
+use {omega}/language/core/memory/unsafe.omg as trust;
+use batch.omg;
+use model.omg;
+use provider.omg;
+
+public trait Driver<State, Slot> {
+    machine prepare(
+        state: @mutable State,
+        slot: @mutable Slot,
+        job: @mutable |model|::Job,
+        policy: @mutable |model|::JobPolicy,
+        now: u64
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution;
+
+    machine complete(
+        state: @mutable State,
+        slot: @mutable Slot,
+        job: @|model|::Job,
+        policy: @|model|::JobPolicy,
+        now: u64
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution;
+}
+
+machine run<State, Slot, const Controller: Driver<State, Slot>>(
+    origin: @[u8],
+    anchors: @[u8; 4096],
+    timeout_ms: u32,
+    state: @mutable State,
+    slots: @mutable [Slot]
+) -> u8
+    terminates?
+{
+    mutable group: |batch|::Group;
+    let deadline: u64 = |provider|::Streaming::monotonic() +| ((timeout_ms as u64) * 1000);
+    let opened: u8 = |batch|::open(@mutable group, anchors, timeout_ms);
+    let result: u8 = match opened == |model|::OK {
+        true -> visit::<State,
+        Slot, Controller>(@mutable group, origin, deadline, state, slots, 0), false -> opened
+    };
+    |batch|::close(@group);
+    result
+}
+
+machine visit<State, Slot, const Controller: Driver<State, Slot>>(
+    group: @mutable |batch|::Group,
+    origin: @[u8],
+    deadline: u64,
+    state: @mutable State,
+    slots: @mutable [Slot],
+    index: u64
+) -> u8
+    terminates?
+{
+    let status: u8 = match {
+        index >= slots.length || index >= 8 -> |model|::REFUSED,
+        expired(group, deadline) -> |model|::TOTAL_TIMEOUT,
+        _ -> exchange::<State,
+        Slot, Controller>(group, origin, deadline, state, @mutable slots[index])
+    };
+    transition {
+        status != |model|::OK || index >= 8 || index +| 1 >= slots.length -> status,
+        _ -> visit::<State,
+        Slot, Controller>(group, origin, deadline, state, slots, index + 1)
+    }
+}
+
+machine expired(
+    group: @|batch|::Group,
+    deadline: u64
+) -> bool8 {
+    |provider|::Async::cancelled(group.token) != 0 || |provider|::Streaming::monotonic() >= deadline
+}
+
+machine now(
+) -> u64 {
+    let micros: i64 = |provider|::Streaming::wall();
+    transition micros > 0 {
+        true -> (micros as u64) / 1000000,
+        false -> 0
+    }
+}
+
+machine exchange<State, Slot, const Controller: Driver<State, Slot>>(
+    group: @mutable |batch|::Group,
+    origin: @[u8],
+    deadline: u64,
+    state: @mutable State,
+    slot: @mutable Slot
+) -> u8
+    terminates?
+{
+    mutable jobs: [|model|::Job; 1];
+    mutable policies: [|model|::JobPolicy; 1];
+    let start: u64 = now();
+    let result: u8 = match {
+        start == 0 -> |model|::FAILED,
+        !Controller::prepare(state, slot, @mutable jobs[0], @mutable policies[0], start) -> |model|::CANCELLED,
+        !|batch|::valid(@policies[..], 0) -> |model|::REFUSED,
+        expired(group, deadline) -> |model|::TOTAL_TIMEOUT,
+        _ -> {
+            // The preceding drive returned only after destroying its queue
+            // and releasing the message, stream and decoder.
+            mutable fresh: |batch|::Pending;
+            group.pending[0] = move fresh;
+            |batch|::submit(group, origin, @mutable jobs[..], @mutable policies[..], 0);
+            |batch|::drive(group, @mutable jobs[..], @mutable policies[..]);
+            let end: u64 = now();
+            match {
+                expired(group, deadline) -> |model|::TOTAL_TIMEOUT,
+                end < start -> |model|::FAILED,
+                jobs[0].response.outcome != |model|::OK -> jobs[0].response.outcome,
+                !Controller::complete(state, slot, @jobs[0], @policies[0], end) -> |model|::CANCELLED,
+                expired(group, deadline) -> |model|::TOTAL_TIMEOUT,
+                _ -> |model|::OK
+            }
+        }
+    };
+    result
+}
