@@ -23,7 +23,7 @@ decoder requires a client role, it assumes A.
 | TLS | [Record boundaries and visible hello fields](timeline.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
 | HTTP CONNECT | [Separate a proxy response from subsequent tunnel bytes](tunnel.omg) | [Split headers, denials and unpaired data](tests/tunnel.omg) |
 | HTTP/1.1 | [Request and response pairing](web.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
-| HTTP/2 | [Frame and header block assembly](h2_timeline.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
+| HTTP/2 | [Frame and header assembly](h2_timeline.omg), [multiplexed replies](h2_exchanges.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
 | DNS | [Length-prefixed messages and reply tracking](dns_timeline.omg) | [Reordering and ambiguous replies](tests/dns.omg) |
 | MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg), [publication ranges](mqtt_messages.omg), [reply tracking](mqtt_exchanges.omg) | [Version refusal and partial packets](tests/mqtt.omg) |
 | WebSocket | [HTTP upgrade and frame state](ws_timeline.omg), [message catalog](ws_messages.omg) | [Early data and fragmented messages](tests/websocket.omg) |
@@ -572,4 +572,30 @@ header decoding while the outer frame walk continues.
 A decoded request section can supply a method, authority and path.
 A response section can supply status. An isolated regular field block
 is reported as a trailer candidate. Use the object catalog for checks
-that require a paired client and server or an entire stream lifetime.
+that require validation across an entire stream lifetime.
+
+### Correlate concurrent HTTP/2 streams
+
+Give [h2_exchanges.observe](h2_exchanges.omg) one Connection per flow and
+one ready frame at a time in capture order. Pass its direction, packet
+number and optional timestamp on the connection clock. A completed header
+block uses the packet and number of its opening HEADERS frame. The
+END_STREAM flag also comes from that frame. The block only becomes
+observable after END_HEADERS. Data received on other streams can still
+advance independently.
+
+A connection tracks up to 64 pending requests on odd stream IDs.
+Informational responses keep a slot open. Final response headers retain
+their origin for DATA and trailers. A response END_STREAM releases its
+slot. A reset from either sender releases just that stream. A reused ID,
+second final status or inconsistent trailer cannot establish a new link.
+Pushed streams and connection control frames do not enter the table.
+The byte total counts unpadded response DATA. It does not establish
+content-length agreement or validate the body.
+
+On exhaustion the table keeps existing slots and marks the omitted
+request. Later missing origins can be ambiguous, so the observer flags
+lost history. A fresh larger stream ID can use a released slot. Call
+`interrupt` after a directional TCP failure. Subsequent replies on this
+connection lose their links, while outstanding requests remain pending.
+For field semantics see [HTTP/2 timing](../../tools/inspect/guides/events.md#follow-concurrent-http2-responses).

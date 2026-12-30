@@ -1,0 +1,314 @@
+// RFC 9113 sections 5 and 8. A stream ID belongs to one connection.
+// Keep independent requests rather than a FIFO across multiplexed replies.
+use h2_timeline.omg as h2;
+use {network_http2}/frame.omg;
+use {network_http2}/hpack.omg;
+
+public data Origin [copy] {
+    # 1 packet: u64;
+    # 2 number: u64;
+    # 3 timed: bool8;
+    # 4 ticks: u64;
+}
+
+data Stream [copy] {
+    id: u64;
+    request: Origin;
+    response: Origin;
+    received: u64;
+}
+
+data Block [copy] {
+    stream: u64;
+    origin: Origin;
+    end_stream: bool8;
+    ignored: bool8;
+}
+
+public data Connection {
+    streams: [Stream; 64];
+    highest: u64;
+    pending: u64;
+    client_headers: Block;
+    server_headers: Block;
+    exhausted: bool8;
+    interrupted: bool8;
+}
+
+public data Finding [copy] {
+    # 1 opened: bool8;
+    # 2 matched: bool8;
+    # 3 headers: bool8;
+    # 4 complete: bool8;
+    # 5 reset: bool8;
+    # 6 unmatched: bool8;
+    # 7 invalid: bool8;
+    # 8 lost: bool8;
+    # 9 limit: bool8;
+    # 10 request: Origin;
+    # 11 response: Origin;
+    # 12 received: u64;
+}
+
+// A TCP gap or discontinuity can hide a reset or the final response.
+// Preserve the pending count, but never issue another link on this flow.
+public machine interrupt(
+    connection: @mutable Connection
+) {
+    connection.interrupted = true;
+}
+
+public machine observe(
+    connection: @mutable Connection,
+    item: |h2|::Event,
+    client: bool8,
+    packet: u64,
+    timed: bool8,
+    ticks: u64
+) -> Finding {
+    let kind: u8 = item.frame.kind;
+    let stream: u64 = item.frame.stream;
+    let origin: Origin = Origin {
+        packet: packet,
+        number: item.number,
+        timed: timed,
+        ticks: ticks
+    };
+    let finding: Finding = match {
+        !item.ready || stream == 0 || stream % 2 == 0 -> Finding { .. },
+        kind == |frame|::HEADERS || kind == |frame|::PUSH_PROMISE || kind == |frame|::CONTINUATION -> {
+            let block: Block = match client {
+                true -> header(@mutable connection.client_headers, item, origin),
+                false -> header(@mutable connection.server_headers, item, origin)
+            };
+            match {
+                block.ignored || !item.frame.end_headers -> Finding { .. },
+                block.stream != stream || block.origin.packet == 0 -> Finding { invalid: true, .. },
+                connection.interrupted -> Finding { lost: true, .. },
+                _ -> headers(connection, item, client, block)
+            }
+        },
+        kind == |frame|::RST_STREAM || (!client && kind == |frame|::DATA) -> {
+            let reset: bool8 = kind == |frame|::RST_STREAM;
+            match reset {
+                true -> {
+                    cancel(@mutable connection.client_headers, stream);
+                    cancel(@mutable connection.server_headers, stream);
+                },
+                false -> {}
+            };
+            match connection.interrupted {
+                true -> Finding { lost: true, .. },
+                false -> payload(connection, item, reset)
+            }
+        },
+        _ -> Finding { .. }
+    };
+    finding
+}
+
+// END_STREAM is on HEADERS even when CONTINUATION completes the block.
+// Use the opening HEADERS frame's completion packet and clock for timing.
+machine header(
+    pending: @mutable Block,
+    item: |h2|::Event,
+    origin: Origin
+) -> Block {
+    match item.frame.kind != |frame|::CONTINUATION {
+        true -> {
+            pending.stream = item.frame.stream;
+            pending.origin = origin;
+            pending.end_stream = item.frame.end_stream;
+            pending.ignored = item.frame.kind == |frame|::PUSH_PROMISE;
+        },
+        false -> {}
+    };
+    let block: Block = $pending;
+    match item.frame.end_headers {
+        true -> {
+            pending.stream = 0;
+        },
+        false -> {}
+    };
+    block
+}
+
+machine cancel(
+    pending: @mutable Block,
+    stream: u64
+) {
+    match pending.stream == stream {
+        true -> {
+            pending.ignored = true;
+        },
+        false -> {}
+    };
+}
+
+// Stream zero is reserved by HTTP/2 and marks a free slot.
+machine find(
+    connection: @Connection,
+    stream: u64,
+    slot: u64
+) -> u64
+    terminates by 64u64 -| slot
+{
+    transition {
+        slot >= 64 -> 64,
+        connection.streams[slot].id == stream -> slot,
+        _ -> find(connection, stream, slot + 1)
+    }
+}
+
+machine retire(
+    connection: @mutable Connection,
+    slot: u64
+) {
+    match slot < 64 && connection.streams[slot].id != 0 {
+        true -> {
+            connection.streams[slot].id = 0;
+            connection.pending = connection.pending -| 1;
+        },
+        false -> {}
+    };
+}
+
+machine headers(
+    connection: @mutable Connection,
+    item: |h2|::Event,
+    client: bool8,
+    block: Block
+) -> Finding {
+    let slot: u64 = find(connection, block.stream, 0);
+    let result: Finding = match {
+        item.outcome != |hpack|::OK -> {
+            retire(connection, slot);
+            Finding { invalid: true, .. }
+        },
+        client && item.method != 0 -> {
+            match block.stream <= connection.highest || slot < 64 {
+                true -> {
+                    retire(connection, slot);
+                    Finding { invalid: true, .. }
+                },
+                false -> open(connection, block)
+            }
+        },
+        client -> Finding { .. },
+        slot >= 64 -> missing(connection),
+        _ -> response(connection, slot, item, block)
+    };
+    result
+}
+
+machine open(
+    connection: @mutable Connection,
+    block: Block
+) -> Finding {
+    connection.highest = block.stream;
+    let slot: u64 = find(connection, 0, 0);
+    let result: Finding = match slot < 64 {
+        true -> {
+            connection.streams[slot] = Stream { id: block.stream, request: block.origin, .. };
+            connection.pending = connection.pending +| 1;
+            Finding { opened: true, .. }
+        },
+        false -> {
+            connection.exhausted = true;
+            Finding { lost: true, limit: true, .. }
+        }
+    };
+    result
+}
+
+machine missing(
+    connection: @Connection
+) -> Finding {
+    Finding {
+        lost: connection.exhausted,
+        unmatched: !connection.exhausted,
+        ..
+    }
+}
+
+machine response(
+    connection: @mutable Connection,
+    slot: u64,
+    item: |h2|::Event,
+    block: Block
+) -> Finding
+    requires slot < 64
+{
+    let stream: Stream = connection.streams[slot];
+    let final_headers: bool8 = item.status >= 200;
+    let invalid: bool8 = match {
+        item.trailers -> stream.response.packet == 0 || !block.end_stream,
+        stream.response.packet != 0 || item.status < 100 || item.status == 101 -> true,
+        _ -> !final_headers && block.end_stream
+    };
+    let result: Finding = match invalid {
+        true -> Finding { invalid: true, .. },
+        false -> {
+            match final_headers {
+                true -> {
+                    connection.streams[slot].response = block.origin;
+                },
+                false -> {}
+            };
+            linked(connection.streams[slot], final_headers, block.end_stream, false)
+        }
+    };
+    match invalid || block.end_stream {
+        true -> retire(connection, slot),
+        false -> {}
+    };
+    result
+}
+
+machine payload(
+    connection: @mutable Connection,
+    item: |h2|::Event,
+    reset: bool8
+) -> Finding {
+    let slot: u64 = find(connection, item.frame.stream, 0);
+    let result: Finding = match {
+        slot >= 64 -> missing(connection),
+        !reset && connection.streams[slot].response.packet == 0 -> {
+            retire(connection, slot);
+            Finding { invalid: true, .. }
+        },
+        _ -> {
+            match !reset {
+                true -> {
+                    connection.streams[slot].received = connection.streams[slot].received +| item.frame.size;
+                },
+                false -> {}
+            };
+            let link: Finding = linked(connection.streams[slot], false, !reset && item.frame.end_stream, reset);
+            match reset || item.frame.end_stream {
+                true -> retire(connection, slot),
+                false -> {}
+            };
+            link
+        }
+    };
+    result
+}
+
+machine linked(
+    stream: Stream,
+    headers: bool8,
+    complete: bool8,
+    reset: bool8
+) -> Finding {
+    Finding {
+        matched: true,
+        headers: headers,
+        complete: complete,
+        reset: reset,
+        request: stream.request,
+        response: stream.response,
+        received: stream.received,
+        ..
+    }
+}
