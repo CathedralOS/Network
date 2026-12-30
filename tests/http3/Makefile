@@ -1,0 +1,21 @@
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+OMEGA ?= omega
+GTLSSERVER ?= gtlsserver
+.PHONY: check
+check:
+	timeout 120 $(OMEGA) --check --verify tests/http3/build.omg </dev/null
+	timeout 120 $(OMEGA) build --build-dir build/http3 tests/http3/build.omg </dev/null
+	@umask 077; d=$$(mktemp -d "$$PWD/build/http3/peer.XXXXXXXX"); peers=(); \
+	  cleanup() { for pid in "$${peers[@]}"; do kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; done; rm -rf "$$d"; }; \
+	  trap cleanup EXIT; cd "$$d"; mkdir public; \
+	  printf '<h1>Cathedral</h1>' >public/index.html; head -c 32768 /dev/zero >public/full; \
+	  head -c 1048576 /dev/zero >public/large; printf "finished" >>public/large; \
+	  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=FixtureRoot -addext basicConstraints=critical,CA:true -keyout ca.key -out ca.pem; \
+	  printf 'subjectAltName=DNS:fixture.test\nextendedKeyUsage=serverAuth\n' >san; \
+	  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=fixture.test -keyout leaf.key -out leaf.csr; \
+	  openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -days 1 -extfile san -out leaf.pem; \
+	  $(GTLSSERVER) -d public 127.0.0.1 35443 leaf.key leaf.pem >peer.log 2>&1 & peers+=($$!); \
+	  $(GTLSSERVER) -r 1 -d public 127.0.0.1 35444 leaf.key leaf.pem >silent.log 2>&1 & peers+=($$!); \
+	  sleep .3; for pid in "$${peers[@]}"; do kill -0 "$$pid"; done; \
+	  timeout 30 ../http3 "$$PWD/ca.pem" </dev/null || { code=$$?; tail -25 peer.log; exit "$$code"; }
