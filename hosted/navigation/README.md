@@ -231,6 +231,39 @@ let status: u8 = blocks? |browser|::cached_page(@mutable app, mode, route, parti
   its own matching condition before storing the request metadata.
   See [the nginx checks](../../tests/pinned_pool/cache.omg).
 
+## Cache anonymous subresources
+
+After loading a pinned page with omitted credentials, pass one to
+eight same-origin jobs to [cached.resources](cached.omg). Each job
+specifies a URL and separate encoded and decoded limits, as for
+`cached_page`. Keep the profile, partition, grant, numeric destination
+and trust file stable.
+
+```omega
+let status: u8 = blocks? |cached|::resources(
+    @mutable app, route, partition, grant, ca, 5000, reload, @mutable sheets[..count]
+);
+```
+
+- Validate the entire list before cache access or contact. Each read
+  checks its target and route again. Reload applies to every child.
+  The four private slots include the document. A larger working set
+  may evict earlier entries.
+- Reads run in order. A fresh hit makes no contact. A miss or conditional
+  GET uses a separate connection. Prefer [concurrent discovery](#discover-resources-while-the-page-connection-is-open)
+  for one visit or many cold requests. The [HTTP/3 API](../http3_browser/#cache-anonymous-subresources)
+  shares this policy with a separate trust context.
+- Only use the group on OK. The first redirect, non-200 effective
+  status or failure stops the group. Earlier entries may already have
+  updated the cache and HSTS policy. Check media type and content
+  integrity on every use, including fresh hits.
+- The 1 to 300,000 ms budget starts before preflight. Each request
+  gets up to five seconds or the remaining time. Check expiry before
+  and after each read. GIO uses a socket inactivity timeout rounded up
+  to whole seconds. A running call can outlast its budget, so bound
+  the entire worker separately. Expiry discards the group result and
+  prevents the next request.
+
 ## Navigate between approved origins
 
 This TCP profile and the [HTTP/3 profile](../http3_browser/README.md#navigate-between-approved-origins)
@@ -483,7 +516,7 @@ ambient proxy exclusion, a certificate for the address alone, an
 untrusted CA and rejection of a cross-origin redirect. The paired-origin
 cases also check delivery on the final connection, child refusal, trust
 and partition changes, cancellation and redirect exhaustion. The trace
-requires 52 TCP contacts and matching closes.
+requires 57 TCP contacts and matching closes.
 
 ## Independent same-origin resources
 

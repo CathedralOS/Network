@@ -90,6 +90,76 @@ and `stream_resets` for missing or cancelled responses. The [same
 ordered TCP rules](events.md#check-recent-retransmissions) apply.
 Encrypted traffic, h2c upgrades and HTTP/3 are outside this profile.
 
+## Locate failed messages
+
+Use `--expert` to find the capture packet where the ordered decoder
+first lost a sender or found a problem in an HTTP/2 frame. Run the
+following on a recorded nghttpd conversation.
+
+```sh
+gzip -dc tests/differential/http2-timing.pcap.gz >build/cancel.pcap
+build/inspect/inspect build/cancel.pcap --decode web 38082 --expert
+build/inspect/inspect build/cancel.pcap --decode web 38082 --expert \
+    --tsv tcp.stream,web.exchange_id,web.request_in,stream.detail \
+    --where 'stream.reset && stream.terminal=false'
+build/inspect/inspect build/cancel.pcap --decode web 38082 --expert \
+    --values stream.issue
+```
+
+Frame 26 cancels HTTP/2 stream 1, whose request was in frame 14.
+The reset code is 8 (CANCEL). Other streams complete independently.
+A single packet can yield several `web_expert` rows. The JSON summary
+counts all `findings` and the rows `selected` by your predicate.
+`--tsv` omits the summary. `--values` groups the selected findings.
+
+Each finding has an original packet number, flow, sender role
+(`stream.from_client`), numeric `stream.issue` and `stream.terminal`.
+Compare role and terminal flags with `=true` or `=false`. A bare
+field tests presence. The category flags below occur only on matching
+findings. `web.version` requires a confirmed protocol choice. The
+mixed decoder suppresses speculative framing findings while it waits
+for the client preface. No message text is attached to findings.
+String filters and projections are rejected in this mode.
+
+| Code | JSON issue | Category or evidence |
+| --- | --- | --- |
+| 2 | `sequence_gap` | `stream.expected_seq` and forward `stream.gap_bytes` |
+| 3 | `overlap` | `stream.expected_seq` without a byte comparison |
+| 4 | `missing_handshake` | `stream.midstream` |
+| 5 | `connection_reset` | `stream.reset` |
+| 6 | `truncated_segment` | `stream.truncated` |
+| 7 | `invalid_framing` | `stream.invalid` |
+| 8 | `unsupported_framing` | `stream.unsupported` |
+| 9 | `decoder_limit` | `stream.limit` |
+| 10 | `incomplete_at_fin` | `stream.partial` |
+| 11 | `unpaired_response` | `stream.unpaired` |
+| 12 | `conflicting_overlap` | `stream.conflict` and raw `stream.expected_seq` |
+| 13 | `unverified_overlap` | `stream.unverified` and raw `stream.expected_seq` |
+| 14 | `header_error` | `stream.invalid`, HPACK outcome in `stream.detail` |
+| 15 | `header_limit` | `stream.limit`, HPACK outcome in `stream.detail` |
+| 16 | `stream_error` | `stream.invalid` |
+| 17 | `stream_limit` | `stream.limit` |
+| 18 | `stream_reset` | `stream.reset`, wire error in `stream.detail` |
+
+Codes 2–13 stop the current sender. A gap describes the ordered input
+and may reflect reordering or capture loss. Verified repeats are silent.
+[Retained bytes](../../../analysis/streams/README.md#retained-prefixes)
+distinguish disagreement from insufficient history. A trace ending
+without a FIN can leave a partial message in the summary without
+proving a failure at any particular packet.
+
+Codes 14–18 concern an individual HTTP/2 frame. A header error can
+also invalidate later header decoding. Only the primary finding is
+emitted for that frame. `web.exchange_id` identifies the HTTP/2 stream
+and `web.request_in` points to the request when known. Framing and
+header failures can include `stream.start_in`, the packet where the
+message, frame or header block began. The reported packet is where
+the failure became visible. These references do not identify an
+offending byte or assign blame to a peer.
+
+See [the stable diagnostic codes](../../../analysis/streams/diagnosis.omg)
+and the [TShark checks](../../../tests/differential/web-expert.mk).
+
 ## Compare completed transfers
 
 `--transfers` emits one response row when the final reply completes.

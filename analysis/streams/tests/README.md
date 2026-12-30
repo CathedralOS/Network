@@ -5,6 +5,11 @@ Each file owns a test group in the [package build](../build.omg).
 [Support](support.omg) constructs small TCP segments and HTTP batches
 for the HTTP and WebSocket tests. It carries no live socket authority.
 
+[Diagnosis tests](diagnosis.omg) exercise sequence wrap, first failure,
+overlap certainty and HTTP/2 frame evidence. The
+[offline comparison](../../../tests/differential/web-expert.mk) checks
+the corresponding packet references and wire reset code.
+
 Run these commands from the repository root.
 
 ```sh

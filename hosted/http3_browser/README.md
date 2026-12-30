@@ -111,7 +111,28 @@ let result: |quic|::Result = blocks? |quic|::cached_page(
 - Keep the profile, trust file contents, local interface and login stable
   until revocation. Do not call this API to bypass a resolver lease.
   There is no cache option on alternative ports, signed or confirmed
-  address profiles, pooled pages or linked resource groups.
+  address profiles or pooled pages.
+
+## Cache anonymous subresources
+
+Use [cached.resources](cached.omg) after `cached_page` on a direct
+anonymous profile. The destination must be a numeric candidate on
+the origin port. The worker validates the source family and [the
+whole group](../navigation/#cache-anonymous-subresources) before
+the first read.
+
+```omega
+let status: u8 = blocks? |cached|::resources(
+    @mutable session, partition, grant, ca, source, peer, 5000, reload, @mutable sheets[..count]
+);
+```
+
+The document and its children share four slots. Misses run serially
+with a new QUIC connection for each of them. Each transfer gets at
+most five seconds under the remaining group budget. The existing
+concurrent API continues to multiplex independent requests on one
+connection. Only an OK group makes the bodies usable. Always check
+their media types and integrity metadata.
 
 ## Binary transfers
 
@@ -389,13 +410,13 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 131 socket bindings with
+host, Alt-Used, cookies and paths. It checks 137 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
 
 The [page cache cases](../../tests/http3_browser/cache.omg) compare
-[28 expected GETs](../../tests/http3_browser/cache.txt) against nginx.
+[34 expected GETs](../../tests/http3_browser/cache.txt) against nginx.
 They check an IDNA alias, gzip, query separation, fresh hits, reload,
 Age, date and tag validators, changed representations, duplicate Vary
 lines, wildcard refusal and cookie invalidation. A changed tag on 304 discards the old body. An
@@ -433,7 +454,7 @@ The [response timer cases](../../tests/http3_browser/deadlines.omg) use
 a rate-limited response and a short sibling. With one stream permitted
 the peer receives the sibling only after cancellation releases credit.
 The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
-zero. Both stream limits require all 131 sockets to close.
+zero. Both stream limits require all 137 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)
