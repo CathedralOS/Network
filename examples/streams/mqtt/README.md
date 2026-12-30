@@ -123,3 +123,17 @@ checks that changed window, reset, prefix, ID, release and QoS
 evidence each fail. The held publication intentionally lacks its
 tail. A capture cannot prove that the guest accepted, cancelled
 or released anything. The live markers supply that evidence.
+
+## Recorded run
+
+The two fixtures were captured from fresh builds of Network
+`ac3604223cd91e892d86e1d189f9ddec420fa2a2`, Cathedral `cca8bf49` and
+Omega `e1b53fc` using Mosquitto 2.0.21. Each build passed 122 native
+and Psi comparisons before boot. These are packet numbers in each
+capture. The FIN columns show each side's FIN, before the reset on
+the separate held connection.
+
+| Family | Held SYN | First zero window | Active SYN | Broker FIN | Active FIN | Held reset |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| IPv4 | 15 | 41 | 45 | 100 | 101 | 104 |
+| IPv6 | 19 | 45 | 48 | 99 | 100 | 104 |
