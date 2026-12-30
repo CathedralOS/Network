@@ -1,5 +1,24 @@
 # Streaming capture statistics
 
+## Value distributions
+
+Use `frequency.omg` to count unsigned scalar values without keeping
+the input. Call `begin(@mutable table, packet)` for each selected row,
+including rows with no values. Packet numbers are positive and may
+repeat but cannot decrease. Check its boolean result. Call `add` once
+per occurrence. A repeated value can have several occurrences in one
+row and several rows in one packet. Each bucket tracks these counts
+separately and records first and last packet numbers.
+
+The first 256 distinct values retain exact buckets. New values above
+the limit increment `omitted` per occurrence. Later appearances of a
+retained value still count. Call `rank` to obtain zero-based bucket
+indices in descending frequency with ties in encounter order. Read
+only the first `table.count` indices. Check `saturated` before treating
+the totals as exact.
+
+## Packet statistics
+
 Use the pure `network_statistics` package with one zeroed `Statistics`
 per capture. Call `observe(@mutable totals, record, @report, selected)`
 once in file order with the result of `network_packet`'s `inspect_tree`

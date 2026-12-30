@@ -14,3 +14,23 @@ occurrences:
 	for expr in 'count(unknown)=0' 'all dns.id in {1,2}' 'dns.id[0]@count=0' 'dns.id[-1]' 'min(dns.qname)=1'; do \
 	  rc=0;timeout 10 $(INSPECT) $(OCCURRENCES) --where "$$expr" >$(D)/occurrence-bad 2>/dev/null || rc=$$?;test $$rc = 2 && test ! -s $(D)/occurrence-bad || exit 1; \
 	done
+
+.PHONY: values
+compare: values
+values:
+	mkdir -p $(D)
+	timeout 10 $(TSHARK) -n -r $(OCCURRENCES) -Y dns.resp.ttl -T fields -e dns.resp.ttl | tr ',' '\n' | sort | uniq -c | awk '{print $$2 "\t" $$1}' >$(D)/field-values.reference
+	timeout 10 $(INSPECT) $(OCCURRENCES) --values dns.answer.ttl >$(D)/field-values.jsonl
+	jq -r 'select(.kind=="field_value")|[.value,.occurrences]|@tsv' $(D)/field-values.jsonl | sort | diff -u $(D)/field-values.reference -
+	jq -es 'length==4 and .[0].value=="120" and .[1].value=="300" and .[2].value=="600" and .[-1].kind=="field_summary" and .[-1].rows==2 and .[-1].missing==1 and .[-1].occurrences==3' $(D)/field-values.jsonl
+	timeout 10 $(INSPECT) $(OCCURRENCES) --values 'dns.answer.ttl[1]@offset' --where 'min(dns.answer.ttl)<200' | jq -es 'length==2 and .[0].value=="96" and .[0].field=="dns.answer.ttl[1]@offset" and .[1].rows==1'
+	ulimit -s 6144 && timeout 10 $(INSPECT) tests/differential/tcp-dns.pcap --decode dns 53 --values dns.qclass | jq -es 'length==3 and .[0].value=="1" and .[0].rows==4 and .[0].packets==3 and .[0].first_packet==4 and .[0].last_packet==6 and .[2].kind=="dns_tcp_summary" and .[2].messages==4'
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(MQTT_INPUT) --decode mqtt 19883 --values mqtt.qos --where 'mqtt.topic="local/data"' | jq -es 'length==5 and [.[0:3][].value]==["0","1","2"] and all(.[0:3][]; .occurrences==2) and .[3].rows==6 and .[4].controls==23'
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(HTTP_INPUT) --decode http 38080 --values http.request.method | jq -es 'length==3 and .[0].symbol=="GET" and .[0].occurrences==2 and .[1].missing==2'
+	timeout 10 $(INSPECT) $(OCCURRENCES) --values frame.status --where 'frame.number>9' | jq -es 'length==1 and .[0].rows==0 and .[0].retained==0'
+	{ head -c24 $(WS_INPUT); for i in {1..26};do tail -c+25 $(WS_INPUT);done; } >$(D)/many-values.pcap
+	rc=0; timeout 10 $(INSPECT) $(D)/many-values.pcap --values frame.number >$(D)/many-values.jsonl 2>/dev/null || rc=$$?; test $$rc = 4
+	jq -es 'length==257 and .[0].value=="1" and .[255].value=="256" and .[-1].rows==260 and .[-1].omitted_occurrences==4' $(D)/many-values.jsonl
+	for args in '--values' '--values dns.id,dns.qtype' '--values frame.time_epoch' '--values tls.record.length' '--decode mqtt 19883 --values mqtt.topic' '--decode http 80 --values mqtt.qos';do \
+	  rc=0; timeout 10 $(INSPECT) $(MQTT_INPUT) $$args >$(D)/values-bad 2>/dev/null || rc=$$?;test $$rc = 2 && test ! -s $(D)/values-bad || exit 1; \
+	done

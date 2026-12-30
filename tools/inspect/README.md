@@ -677,6 +677,36 @@ be later than `end_packet` when a missing segment arrives out of order.
 Check the separate `application_end` rows for gaps and parser stops.
 For UDP, use `--dns` without `--follow`.
 
+## Field value counts
+
+```sh
+build/inspect/inspect tests/differential/dns-answers.pcap --values dns.answer.ttl
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --values dns.qclass
+build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --values mqtt.qos --where 'mqtt.topic="local/data"'
+```
+
+Use `--values FIELD` to count one scalar column after selection. Inspect
+`--filters` for `values:true`. Indices and span attributes work as in
+TSV. Sensitive strings and exact epoch seconds are excluded. You can
+still filter on them. Address fields can disclose sensitive metadata.
+
+Each `field_value` has a decimal string value, occurrence count, row
+count, distinct packet count and first and last packet numbers. Status
+and HTTP method columns also include their symbolic value. Rows count
+selected packets, or selected completed events under `--decode`. In the
+second example four questions occur across three completion packets.
+An event projection of a frame field counts that frame again for each
+selected event. A repeated wire value counts once per occurrence.
+
+Output is sorted by descending occurrences with ties in encounter order.
+`field_summary` reports selected rows, distinct packets, rows with and
+without evidence, total occurrences, retained value count and omitted
+occurrences. A stream's normal protocol summary follows. Empty selections
+still produce summaries. The first 256 distinct values keep their counts.
+New values above capacity increment `omitted_occurrences` and lead to exit
+4. A saturated occurrence counter also returns 4. See the
+[statistics package](../../analysis/statistics/README.md#value-distributions).
+
 ## Traffic intervals
 
 ```sh
