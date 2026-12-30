@@ -70,6 +70,12 @@ entire group before binding a socket. Existing GET, POST and PUT entry
 points send no cookies. Never trust a page or an arbitrary header list
 to select these credentials.
 
+`exchange_coded` adds a fixed Accept-Encoding request for gzip, deflate
+and Brotli. It follows the same route, cookie and grant contract as
+`exchange`. Each capacity and resulting length still counts encoded
+bytes. Use the [browser adapter](../http3_browser/#content-decoding)
+for checked decoded content. Other entry points leave negotiation alone.
+
 The opt-in header buffer holds 64 ordinary fields and 16384 bytes per
 response, including the four formatting bytes per field. Exceeding either
 bound fails the batch with LIMIT. On failure all output Blocks retain
