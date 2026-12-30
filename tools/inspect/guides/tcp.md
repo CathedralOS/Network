@@ -447,6 +447,36 @@ The range array reserves 32 MiB on the Linux x86-64 build. Changes to
 the file during these reads can invalidate the result. A late read or
 write error can leave partial output.
 
+### Export beyond one TCP sequence cycle
+
+Use `--acked-a` or `--acked-b` for an unchanged, seekable capture with
+**both directions**. These modes write the selected sender's payload
+bytes, including across multiple wraps of the TCP sequence number.
+
+```sh
+gzip -dc tests/differential/stalled.pcap.gz >build/stalled.pcap
+build/inspect/inspect build/stalled.pcap --follow 1 --large --acked-a >build/request.bin
+```
+
+This Linux trace yields 160,000 bytes. A duplicate 1,024-byte block
+is checked against the earlier bytes and emitted once. A and B follow
+capture order. Dropping the first SYN can change which peer is A.
+
+The observer uses the latest advancing peer ACK to locate each segment
+within one maximum scaled receive window (1,073,725,440 bytes) either
+side of that boundary. It needs the selected SYN, FIN, all payload bytes
+and the ACK of the FIN. It rejects ACKs past observed data, ranges
+outside the window, late conflicting bytes and resets with status 9.
+The 1,048,576 range limit still applies. Use `--raw-a` or `--raw-b`
+for a shorter transfer without peer evidence.
+
+[The comparison](../../../tests/benchmarks/capture/#follow-an-acknowledged-transfer)
+crosses 4 GiB. This assumes one connection whose observations remain
+within the stated window. A capture missing an entire cycle or containing
+stale packets from another cycle at identical raw positions can be
+indistinguishable. An observed ACK cannot authenticate data or prove
+application delivery.
+
 ## Application framing while following TCP
 
 ```sh

@@ -694,10 +694,21 @@ END_STREAM flag also comes from that frame. The block only becomes
 observable after END_HEADERS. Data received on other streams can still
 advance independently.
 
+An `opened` finding includes `request` with that opening frame origin.
+Call [remember](request_text.omg) with a nonzero connection key, the
+origin packet and stream ID. Only save bytes after HPACK decoding
+completes. On `matched`, recall with the same key and retain while
+neither `complete` nor `reset` is set. On `invalid`, forget just that
+stream. Discard all keys for the connection on interruption or closure.
+
 A connection tracks up to 64 pending requests on odd stream IDs.
 Informational responses keep a slot open. Final response headers retain
-their origin for DATA and trailers. A response END_STREAM releases its
-slot. A reset from either sender releases just that stream. A reused ID,
+their origin for DATA and trailers. `Finding.request_method` holds the
+[method code](../../protocols/http/method.omg) on opening and on each
+match. `Finding.response_status` is zero until a final status and then
+stays with the stream through DATA, trailers or reset. These two fields
+add eight bytes per retained stream on x86-64. A response END_STREAM
+releases its slot. A reset from either sender releases just that stream. A reused ID,
 second final status or inconsistent trailer cannot establish a new link.
 Pushed streams and connection control frames do not enter the table.
 The byte total counts unpadded response DATA. It does not establish

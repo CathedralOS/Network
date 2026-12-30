@@ -79,10 +79,13 @@ capture order, even when replies completed out of request order.
 select each stage of a split publication independently.
 
 For [linked HTTP text](../../guides/events.md#match-responses-by-request-host-and-path),
-[http.omg](http.omg) checks columns and predicates once to choose the
-ordinary scan or a scan with [request slots](../../../../analysis/streams/request_text.omg).
-A lookup uses the connection slot, request ordinal and completion packet.
-The large file view instead reopens the paired request header.
+[requests.omg](requests.omg) checks columns and predicates once to choose
+the ordinary scan or a scan with [request slots](../../../../analysis/streams/request_text.omg).
+[HTTP/1.1](http.omg) keys a lookup by connection, request ordinal and
+completion packet. The large file view reopens the paired request header.
+[HTTP/2](http2.omg) uses connection, stream ID and the opening HEADERS
+completion packet. Both HTTP/2 views retain the decoded pseudo-headers
+so later changes to a dynamic HPACK table cannot alter a past request.
 
 For HTTP `--capture-exchanges`, [http.omg](http.omg) gives [exchanges.omg](exchanges.omg)
 each completed HTTP/1 message and its match result. A provisional reply

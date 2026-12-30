@@ -198,6 +198,31 @@ no-store, Set-Cookie or invalid cache metadata prevent retention. The
 API stores no bytes and follows no redirects. Other stream grants have
 no access to its validator.
 
+### Revalidate after approved redirects
+
+When the public URL redirects to a versioned resource, use
+[refresh_redirects](refresh_redirects.omg) with a separate zeroed
+`Entry` and the same ordered `follow.Routes` used for an ordinary GET.
+Both `get_from` and `get_from_quic` take the routes after the initial
+grant. All one to five granted destinations must share the initial API
+origin. Grant OPTIONS on the **last** URL. The earlier URLs need only
+an anonymous GET. Use `retained` and `revoke` as for a direct read.
+
+```omega
+let response: |browser|::Result = blocks? |refresh_redirects|::get_from::<Observer, accept>(
+    app, grant, routes, address, limits, @mutable entry, @mutable observer
+);
+```
+
+Every refresh repeats the complete chain under one total deadline.
+Each intermediate response must pass sharing and point at the next
+approved URL. An early 200, a skipped URL or any change of API origin
+fails without publishing. Only the final resource may receive a fresh
+OPTIONS and If-None-Match. A redirect from that resource fails too.
+Intermediate tags are ignored. Changing a stored URL, peer grant or
+OPTIONS permission refuses the operation before the first GET and
+clears the entry. Revoke explicitly before changing routes.
+
 ## Read one interval
 
 [range.omg](range.omg) requests a single closed byte range from one
@@ -328,7 +353,7 @@ denied preflights, including a malformed allow-methods list on a GET. Exact-size
 body, and truncated, trailing and stacked encodings exercise the
 [shared decoder](../http/representation.omg). Direct typed requests
 also check method grants, family mismatch and invalid field lengths
-before contact. Socket traces check all 198 bindings and closes.
+before contact. Socket traces check all 218 bindings and closes.
 
 ## Privileged caller
 
@@ -423,8 +448,11 @@ changed representation size, 416, hidden fields and synthetic invalid
 responses. [Expected requests](../../tests/cors/ranges.txt) include
 the exact intervals, validators and credential omissions.
 The [refresh sequence](../../tests/cors/refresh.omg) checks real nginx
-conditional file reads and [49 requests](../../tests/cors/refresh.txt)
+conditional file reads and [69 requests](../../tests/cors/refresh.txt)
 per protocol including replacement, stale grants, withheld sharing,
 unsupported variants, cancelled reads and invalid 304 responses.
-The TCP trace checks 375 connections and closes, including a
+The [redirect cases](../../tests/cors/refresh_redirects.omg) include
+two intermediate ETags, a suppressed early response, a skipped URL,
+a changed grant, a cancelled validation and a forbidden origin change.
+The TCP trace checks 415 connections and closes, including a
 certificate-name failure before OPTIONS. The second target exercises HTTP/1.1, HTTP/2 and concurrent provider behavior.

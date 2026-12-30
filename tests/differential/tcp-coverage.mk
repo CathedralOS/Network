@@ -20,3 +20,8 @@ tcp-coverage: tcp-windows handshake-latency
 	timeout 10 $(INSPECT) $(D)/tcp-coverage.pcapng --tcp --values tcp.analysis.repeated_bytes --where 'tcp.analysis.repeated_bytes>tcp.analysis.new_bytes' | jq -es '.[-1].selected==2 and .[-1].repeated_bytes=="14"'
 	timeout 10 $(INSPECT) $(D)/stalled.pcap --tcp --interval 1 --where 'tcp.analysis.repeated_bytes>0' | jq -es 'length==3 and .[0].packets==1 and .[-1].new_bytes=="160000" and .[-1].repeated_bytes=="1024" and .[-1].coverage_unknown==0'
 	timeout 10 $(INSPECT) $(D)/stalled.pcap --tcp --tsv tcp.analysis.repeated_bytes --where 'tcp.analysis.repeated_bytes>0' | cmp - <(printf 'packet\ttcp.analysis.repeated_bytes\n69\t1024\n')
+	# The Linux receiver stalled before acknowledging all 160000 bytes.
+	timeout 10 $(INSPECT) $(D)/stalled.pcap --follow 1 --large --acked-a >$(D)/acked-sent
+	timeout 10 $(INSPECT) $(D)/stalled.pcap --follow 1 --large --acked-b >$(D)/acked-received
+	test "$$(wc -c <$(D)/acked-sent)" = 160000 && test ! -s $(D)/acked-received
+	timeout 10 $(TSHARK) -n -r $(D)/stalled.pcap -q -z follow,tcp,raw,0 | awk 'NR>6 && !/^===/' | tr -d '\n' | cmp - <(od -An -v -tx1 $(D)/acked-sent | tr -d ' \n')
