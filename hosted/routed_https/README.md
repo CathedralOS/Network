@@ -40,6 +40,22 @@ The budget includes resolution, racing, handshake and response. It cannot
 preempt native setup or blocked provider code. There is no asynchronous
 revocation callback. An external supervisor is needed for a hard deadline.
 
+## Use authorized endpoints directly
+
+For an independently supplied address list use [direct.get](direct.omg)
+or `direct.stream::<State, Sink>`. Supply the origin grant, original
+HTTPS URL, origin CA, endpoint grants and a [selection.window](selection.omg)
+created from the usual Options. For GET finish with a mutable output
+buffer. For streaming finish with a body limit and mutable state.
+
+A window holds a monotonic absolute deadline. Create one before beginning
+the operation, including any external resolution. The direct entry
+rechecks every granted endpoint and requires the original URL port.
+It contacts only those endpoints without making any DNS queries. Host,
+SNI and certificate verification still use the URL domain. The [example](../../tests/routed_https/direct.omg)
+covers a matching origin, port mismatch, wrong certificate and invalid grant.
+Redirections and new requests require fresh authorization.
+
 ## Select an encrypted resolver
 
 The original `get` and `stream` entries continue to use DoH without

@@ -65,6 +65,9 @@ Use trusted dependencies. Do not substitute a live public peer.
 - [DNSSEC](../hosted/dnssec/) uses libunbound8, ldnsutils, Unbound,
   GLib and OpenSSL 3. Run `make -f tests/dnssec/Makefile trace` with
   strace to check 29 socket lifetimes including validation failures.
+- [Validated HTTPS](../hosted/validated_https/) also needs nginx. Run
+  `make -f tests/validated_https/Makefile trace` to check all sixteen
+  connections and refusal of a mixed valid and bogus address set.
 - [HTTP/3](../hosted/http3/) uses a pinned quiche build and independent
   ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path,
   expired certificates, concurrent streams on IPv4 and IPv6, independent
@@ -78,7 +81,7 @@ Use trusted dependencies. Do not substitute a live public peer.
   clock compiler fixes. Stock Omega b74e4359 passed with Unbound, nginx,
   OpenSSL and IPv6 loopback.
   Run `make -f tests/routed_https/Makefile trace` with strace to check
-  128 socket lifetimes, 85 DNS questions, [service grants](../tests/routed_https/discovery.omg),
+  130 socket lifetimes including direct contacts, 85 DNS questions, [service grants](../tests/routed_https/discovery.omg),
   TLS identities, HTTP framing and
   incremental [record delivery](../tests/routed_https/streaming.omg).
 - [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run

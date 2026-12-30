@@ -7,6 +7,9 @@ context and one explicitly granted numeric DoT forwarder. The result
 requires local validation against a caller-provided DNS trust anchor.
 An upstream AD flag alone cannot authorize data.
 
+For an end-to-end HTTPS request over a validated address, see
+[the optional HTTPS adapter](../validated_https/).
+
 ## Application contract
 
 See the [example](../../tests/dnssec/main.omg) and its [build grants](../../tests/dnssec/build.omg).

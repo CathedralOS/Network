@@ -43,13 +43,13 @@ check:
 .PHONY: trace
 trace: TRACE = strace -f -qq -e trace=connect,close -o ../connect.log
 trace: check
-	test "$$(grep -c 'sa_family=AF_INET' build/routed_https/connect.log)" = 128
+	test "$$(grep -c 'sa_family=AF_INET' build/routed_https/connect.log)" = 130
 	test "$$(grep -c 'sin_port=htons(30700).*inet_addr("127.0.0.1")' build/routed_https/connect.log)" = 78
 	test "$$(grep -c 'sin_port=htons(30707).*inet_addr("127.0.0.1")' build/routed_https/connect.log)" = 10
-	test "$$(grep -c 'sin_port=htons(30701).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 20
-	test "$$(grep -c 'sin_port=htons(3070[235]).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 3
+	test "$$(grep -c 'sin_port=htons(30701).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 21
+	test "$$(grep -c 'sin_port=htons(3070[235]).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 4
 	test "$$(grep -c 'sin_port=htons(30706).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 11
 	test "$$(grep -c 'sin_port=htons(30708).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 2
 	test "$$(grep -c 'sin_port=htons(30709).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 1
 	test "$$(grep -c 'sin6_port=htons(3070[14]).*inet_pton(AF_INET6, "::1"' build/routed_https/connect.log)" = 3
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 128) }' build/routed_https/connect.log
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 130) }' build/routed_https/connect.log
