@@ -101,7 +101,8 @@ for the budgets, host-side loss checks and tested outcomes.
 The client publishes one question on one authenticated flow. The provider
 checks the exact bytes for an A question for `omega.invalid` on IPv4 or
 an AAAA question on the [IPv6 TAP](../../sharing/tap.md#ipv6-with-a-linux-router).
-Only the dedicated sharing launch supports IPv6. Its supervisor
+The sharing launch uses IPv6 DNS. The listening launch admits an IPv6
+prefix without performing a DNS exchange. The sharing supervisor
 checks each address byte separately from provider authorization.
 An AAAA reply never issues a four-byte address for the IPv4 request
 API. The provider binds
