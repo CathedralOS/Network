@@ -35,6 +35,14 @@ rebuilds the same slots without running event adapters a second time.
 its bytes can reach the writer. [Differential checks](../../../../tests/differential/flow-capture.mk)
 exercise tuple reuse and repeated interfaces.
 
+The [DNS fallback adapter](dns_fallback.omg) alone also receives UDP
+packets. It reuses [UDP question tracking](../dns.omg) and the TCP
+framing helpers in [dns.omg](dns.omg). After both transports reach EOF,
+the [report](../dns_fallback_report.omg) renders completed and unresolved
+links from the [candidate table](../../../../analysis/joins/fallback.omg).
+[These tests](../../../../tests/differential/dns-fallback/README.md)
+trace the corresponding guest packets.
+
 For DNS `--capture-exchanges`, [dns.omg](dns.omg) gives [dns_exchanges.omg](../dns_exchanges.omg)
 each question and reply. The DNS correlator returns the transient slot
 of a unique question.

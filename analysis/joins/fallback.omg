@@ -1,0 +1,334 @@
+// A UDP TC reply and a subsequent TCP transaction can be evidence of a
+// retry. The IDs, client ports and DNS response bodies may all differ.
+use answers.omg;
+use {network_dns}/wire.omg;
+use {network_dns_observe}/observe.omg as dns;
+use {network_dns_observe}/timeline.omg;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg;
+
+public const CAPACITY: u64 = 256;
+public const WINDOW_SECONDS: u64 = 30;
+
+public data Status [copy] {
+    # 1 case NoRetry;
+    # 2 case NoReply;
+    # 3 case Answered;
+    # 4 case Truncated;
+    # 5 case InvalidUdp;
+    # 6 case UnpairedUdp;
+    # 7 case AmbiguousUdp;
+    # 8 case AmbiguousRetry;
+    # 9 case AmbiguousTcp;
+    # 10 case InvalidTcp;
+    # 11 case Untimed;
+    # 12 case Backward;
+    # 13 case Late;
+}
+
+public data Control [copy] {
+    # 1 start: u64;
+    # 2 packet: u64;
+    # 3 number: u64;
+}
+
+public data Evidence [copy] {
+    # 1 status: Status;
+    # 2 udp_request: u64;
+    # 3 truncated: u64;
+    # 4 udp_id: u16;
+    # 5 kind: u16;
+    # 6 class_code: u16;
+    # 7 stream: u64;
+    # 8 tcp_id: u16;
+    # 9 query: Control;
+    # 10 reply: Control;
+    # 11 rcode: u16;
+    # 12 answers: u16;
+    # 13 udp_timed: bool8;
+    # 14 udp_ticks: u64;
+    # 15 retry_ticks: u64;
+    # 16 tcp_timed: bool8;
+    # 17 tcp_ticks: u64;
+    # 18 elapsed_ticks: u64;
+    # 19 question: bool8;
+}
+
+public data Candidate {
+    capture: |record|::Record;
+    vlan_stack: u64;
+    device_index: u32;
+    version: u8;
+    client: |packet|::Endpoint;
+    server: |packet|::Endpoint;
+    name: |wire|::Name;
+    query_slot: u8;
+    selected: bool8;
+    evidence: Evidence;
+}
+
+public data Table {
+    rows: [Candidate; CAPACITY];
+    count: u64;
+    omitted: u64;
+}
+
+// Call after correlating the original UDP transaction, before selection.
+// An incomplete question or an ambiguous ID remains visible without
+// inventing the missing request packet.
+public machine datagram(
+    table: @mutable Table,
+    capture: |record|::Record,
+    report: @|packet|::Report,
+    timing: |timeline|::Result,
+    bytes: @[u8],
+    selected: bool8
+) {
+    let transport: |packet|::Transport = report.transport;
+    let finding: |dns|::Finding = timing.finding;
+    let header: |wire|::Message = |wire|::inspect(bytes);
+    // Four bytes suffice to observe an ID and the TC and response flags.
+    // Preserve these even when the rest of the DNS header is absent.
+    let truncated: bool8 = bytes.length >= 4 && (bytes[2] & 0x82) == 0x82;
+    let row_index: u64 = table.count;
+    match {
+        transport.protocol != 17 || transport.source.port != 53 || finding.packet == 0 || !truncated || bytes.length < 4 -> {},
+        !|answers|::unicast(transport.source, transport.version) || !|answers|::unicast(transport.destination, transport.version) -> {},
+        row_index >= CAPACITY -> {
+            table.omitted = table.omitted +| 1;
+        },
+        _ -> {
+            let status: Status = match {
+                report.status != |packet|::OK || report.fragmented || transport.captured != transport.declared || bytes.length +| 8 != transport.declared ->
+                    Status::InvalidUdp,
+                header.status != |wire|::OK || header.questions != 1 || (header.flags & 0x7800) != 0 -> Status::InvalidUdp,
+                finding.status == |dns|::AMBIGUOUS || finding.history_lost -> Status::AmbiguousUdp,
+                finding.status != |dns|::MATCHED || finding.request == 0 || finding.request >= finding.packet -> Status::UnpairedUdp,
+                timing.backward -> Status::Backward,
+                !timing.has_delta || !capture.has_time || capture.resolution > 255 || timing.delta > capture.timestamp -> Status::Untimed,
+                _ -> Status::NoRetry
+            };
+            let row: @mutable Candidate = @mutable table.rows[row_index];
+            row.capture = capture;
+            row.vlan_stack = report.vlan_stack;
+            row.device_index = report.device_index;
+            row.version = transport.version;
+            row.client = transport.destination;
+            row.server = transport.source;
+            row.name = |wire|::read_name(bytes, 12);
+            row.selected = selected;
+            row.evidence = Evidence {
+                status: status,
+                udp_request: finding.request,
+                truncated: finding.packet,
+                udp_id: ((bytes[0] as u16) << 8) | (bytes[1] as u16),
+                question: header.status == |wire|::OK && header.questions == 1,
+                kind: header.kind,
+                class_code: header.class_code,
+                udp_timed: timing.has_delta,
+                udp_ticks: timing.delta,
+                ..
+            };
+            table.count = row_index + 1;
+        }
+    };
+}
+
+// The caller provides the original TCP stream number and the result of
+// correlating the length-prefixed message on this connection alone.
+public machine message(
+    table: @mutable Table,
+    capture: |record|::Record,
+    report: @|packet|::Report,
+    stream: u64,
+    control: Control,
+    timing: |timeline|::Result,
+    bytes: @[u8],
+    valid: bool8
+) {
+    let header: |wire|::Message = |wire|::inspect(bytes);
+    let reply: bool8 = (header.flags & 0x8000) != 0;
+    let finding: |dns|::Finding = timing.finding;
+    match {
+        table.count == 0 || table.omitted != 0 || report.transport.protocol != 6 || control.number == 0 -> {},
+        control.start == 0 || control.packet < control.start || finding.packet != control.packet -> {},
+        header.status != |wire|::OK || header.questions != 1 || (header.flags & 0x7800) != 0 -> {},
+        reply && report.transport.source.port != 53 -> {},
+        !reply && (report.transport.destination.port != 53 || !valid || finding.status != |dns|::QUERY || finding.query_slot == 0 || finding.history_lost) -> {},
+        _ -> {
+            let name: |wire|::Name = |wire|::read_name(bytes, 12);
+            let transaction: Transaction = Transaction {
+                capture: capture,
+                stream: stream,
+                control: control,
+                message: header,
+                reply: reply,
+                valid: valid,
+                name: name
+            };
+            scan(table, @transaction, report, @timing, 0, 0);
+        }
+    };
+}
+
+data Transaction {
+    capture: |record|::Record;
+    stream: u64;
+    control: Control;
+    message: |wire|::Message;
+    reply: bool8;
+    valid: bool8;
+    name: |wire|::Name;
+}
+
+machine same(
+    row: @Candidate,
+    transaction: @Transaction,
+    report: @|packet|::Report
+) -> bool8 {
+    let capture: |record|::Record = transaction.capture;
+    let transport: |packet|::Transport = report.transport;
+    let server: |packet|::Endpoint = match transaction.reply {
+        true -> transport.source,
+        false -> transport.destination
+    };
+    let client: |packet|::Endpoint = match transaction.reply {
+        true -> transport.destination,
+        false -> transport.source
+    };
+    capture.section == row.capture.section && capture.interface_id == row.capture.interface_id && capture.resolution == row.capture.resolution
+        && capture.offset_seconds == row.capture.offset_seconds && report.device_index == row.device_index && report.vlan_stack == row.vlan_stack
+        && row.version == transport.version && row.server.high == server.high && row.server.low == server.low && row.client.high == client.high
+        && row.client.low == client.low && row.evidence.kind == transaction.message.kind && row.evidence.class_code == transaction.message.class_code
+        && |wire|::equal(@row.name, @transaction.name)
+}
+
+machine eligible(
+    row: @mutable Candidate,
+    retry: @Transaction
+) -> bool8 {
+    let status: Status = row.evidence.status;
+    let waiting: bool8 = status == Status::NoRetry || status == Status::AmbiguousRetry;
+    let disputed: bool8 = status == Status::AmbiguousUdp || status == Status::UnpairedUdp;
+    let window: u64 = |timeline|::duration(WINDOW_SECONDS, row.capture.resolution);
+    let delay: u64 = retry.capture.timestamp -| row.capture.timestamp;
+    let accepted: bool8 = match {
+        retry.control.start <= row.evidence.truncated -> false,
+        disputed -> !row.capture.has_time || !retry.capture.has_time || window == 0 || delay < window,
+        !waiting -> false,
+        !retry.capture.has_time -> {
+            row.evidence.status = Status::Untimed;
+            false
+        },
+        retry.capture.timestamp < row.capture.timestamp -> {
+            row.evidence.status = Status::Backward;
+            false
+        },
+        window != 0 && delay >= window -> {
+            match status == Status::NoRetry {
+                true -> {
+                    row.evidence.status = Status::Late;
+                },
+                false -> {}
+            };
+            false
+        },
+        _ -> true
+    };
+    accepted
+}
+
+// A known question with a disputed UDP origin can compete with a
+// trusted one. Keep the original reason on the disputed observation.
+machine dispute(
+    evidence: @mutable Evidence
+) {
+    match evidence.status == Status::NoRetry {
+        true -> {
+            evidence.status = Status::AmbiguousRetry;
+        },
+        false -> {}
+    };
+}
+
+// Keep filtered-out candidates in the decision. The one-based link is
+// valid only for this scan. Competing replies remain disputed until expiry.
+machine scan(
+    table: @mutable Table,
+    transaction: @Transaction,
+    report: @|packet|::Report,
+    timing: @|timeline|::Result,
+    row_index: u64,
+    prior: u64
+)
+    terminates by CAPACITY -| row_index
+{
+    let more: bool8 = row_index < table.count && row_index < CAPACITY;
+    let next: u64 = match {
+        !more || row_index >= CAPACITY -> prior,
+        table.rows[row_index].evidence.truncated >= transaction.control.start || !same(@table.rows[row_index], transaction, report) -> prior,
+        transaction.reply -> {
+            response(@mutable table.rows[row_index], transaction, timing);
+            prior
+        },
+        !eligible(@mutable table.rows[row_index], transaction) -> prior,
+        prior > 0 && prior <= CAPACITY -> {
+            dispute(@mutable table.rows[prior - 1].evidence);
+            dispute(@mutable table.rows[row_index].evidence);
+            prior
+        },
+        _ -> row_index + 1
+    };
+    match !more && prior > 0 && prior <= CAPACITY && table.rows[prior - 1].evidence.status == Status::NoRetry {
+        true -> {
+            let row: @mutable Candidate = @mutable table.rows[prior - 1];
+            row.evidence.status = Status::NoReply;
+            row.evidence.query = transaction.control;
+            row.evidence.tcp_id = transaction.message.id;
+            row.evidence.stream = transaction.stream;
+            row.evidence.retry_ticks = transaction.capture.timestamp -| row.capture.timestamp;
+            row.query_slot = timing.finding.query_slot;
+        },
+        false -> {}
+    };
+    transition {
+        !more || row_index >= CAPACITY -> {},
+        _ -> scan(table, transaction, report, timing, row_index + 1, next)
+    }
+}
+
+machine response(
+    row: @mutable Candidate,
+    transaction: @Transaction,
+    timing: @|timeline|::Result
+) {
+    let evidence: @mutable Evidence = @mutable row.evidence;
+    let finding: |dns|::Finding = timing.finding;
+    match {
+        evidence.status != Status::NoReply || evidence.stream != transaction.stream || evidence.tcp_id != transaction.message.id -> {},
+        transaction.control.start <= evidence.query.packet -> {},
+        finding.status == |dns|::AMBIGUOUS || finding.history_lost -> {
+            evidence.status = Status::AmbiguousTcp;
+        },
+        finding.status != |dns|::MATCHED || finding.request != evidence.query.packet || finding.query_slot != row.query_slot -> {},
+        _ -> {
+            evidence.reply = transaction.control;
+            evidence.status = match {
+                !transaction.valid -> Status::InvalidTcp,
+                (transaction.message.flags & 0x0200) != 0 -> Status::Truncated,
+                _ -> Status::Answered
+            };
+            evidence.rcode = transaction.message.flags & 15;
+            evidence.answers = transaction.message.answers;
+            let query_time: u64 = row.capture.timestamp +| evidence.retry_ticks;
+            match timing.has_delta && transaction.capture.has_time && query_time <= transaction.capture.timestamp && transaction.capture.timestamp -| query_time == timing.delta {
+                true -> {
+                    evidence.tcp_timed = true;
+                    evidence.tcp_ticks = timing.delta;
+                    evidence.elapsed_ticks = evidence.udp_ticks +| evidence.retry_ticks +| timing.delta;
+                },
+                false -> {}
+            };
+        }
+    };
+}

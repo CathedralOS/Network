@@ -22,6 +22,7 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 use views/events/profile.omg;
 use views/events/report.omg as rendering;
 use views/events/dns.omg;
+use views/events/dns_fallback.omg as fallback;
 use views/events/tls.omg;
 use views/events/tcp.omg;
 use views/events/proxy.omg;
@@ -86,6 +87,7 @@ machine read(
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     state.port = port;
+    state.dns_fallback = output == |view|::EventOutput::DnsFallback;
     state.tally.protobuf = output == |view|::EventOutput::Protobuf;
     match output {
         |view|::EventOutput::Interval { seconds, nanoseconds } -> {
@@ -121,7 +123,7 @@ machine read(
                     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
                     match {
                         !(closed in |fs|::UnitResult::Ok) -> |input|::READ_ERROR,
-                        status != 0 -> status,
+                        status != 0 || state.dns_fallback -> status,
                         _ -> |rendering|::finish(state, values_index, columns)
                     }
                 },
@@ -158,9 +160,12 @@ machine dispatch(
         |event|::HTTP2 -> {
             blocks? inspect_stream::<|http2|::Storage, |http2|::Frames>(state, source, file, values_index, columns, predicate)
         },
-        |event|::DNS -> {
-            blocks? inspect_stream::<|dns|::Storage, |dns|::Messages>(state, source, file, values_index, columns, predicate)
-        },
+        |event|::DNS ->
+            match state.dns_fallback {
+                true -> blocks? dns_fallback(state, source, file, values_index, columns, predicate),
+                false -> blocks? inspect_stream::<|dns|::Storage,
+                |dns|::Messages>(state, source, file, values_index, columns, predicate)
+            },
         |event|::SSE -> {
             blocks? inspect_stream::<|sse|::Storage, |sse|::Events>(state, source, file, values_index, columns, predicate)
         },
@@ -176,6 +181,62 @@ machine dispatch(
         _ -> 2
     };
     result
+}
+
+// Cross-transport correlation needs the retained rows after the scan.
+machine dns_fallback(
+    state: @mutable |profile|::State,
+    source: @mutable |input|::Source,
+    file: |fs|::File,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    let result: i32 = match |pages|::allocate_zeroed::<|fallback|::Storage>(1) {
+        |pages|::ZeroedAllocation::Failed -> 4,
+        |pages|::ZeroedAllocation::Ready { storage } -> {
+            mutable history: |pages|::PageBuffer<|fallback|::Storage> = move storage;
+            let code: i32 = blocks? fallback_scan(
+                state,
+                |pages|::as_mut_slice::<|fallback|::Storage>(@mutable history),
+                source,
+                file,
+                values_index,
+                columns,
+                predicate
+            );
+            |pages|::release_plain::<|fallback|::Storage>(move history);
+            code
+        }
+    };
+    result
+}
+
+machine fallback_scan(
+    state: @mutable |profile|::State,
+    instances: @mutable [|fallback|::Storage],
+    source: @mutable |input|::Source,
+    file: |fs|::File,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    let status: i32 = match instances.length == 1 {
+        true -> blocks? scan_table::<|fallback|::Storage,
+        |fallback|::Retries>(state, @mutable instances[0], source, file, values_index, columns, predicate), false -> 4
+    };
+    let code: i32 = match {
+        status != 0 || instances.length != 1 -> status,
+        |rendering|::limited(state) -> 4,
+        _ -> |fallback|::finish(@instances[0], @mutable state.line, @state.tally)
+    };
+    code
 }
 
 // Each TCP direction can retain 64 pending ACK boundaries. Keep that

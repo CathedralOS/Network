@@ -459,6 +459,13 @@ payload, including when more than one segment supplied the message.
 [Capture checks](../benchmarks/capture/Makefile) exercise fields larger
 than the line buffer on a 4 MiB stack.
 
+## DNS fallback after truncation
+
+Run `make -f tests/differential/Makefile dns-fallback`. The
+[guest samples and comparison](dns-fallback/README.md) cover a split
+TCP answer with TC still set, no response, partial framing, incomplete
+and competing UDP observations, ID changes and exact delays.
+
 ## From a DNS answer to a connection
 
 Run `make -f tests/differential/Makefile joins` after `make inspect`.

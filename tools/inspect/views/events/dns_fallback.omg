@@ -1,0 +1,166 @@
+// Only UDP TC replies are display candidates. Every supported query
+// and answer still reaches its own transport correlator first.
+use views/dns.omg as udp;
+use views/events/dns.omg as framed;
+use views/events/profile.omg;
+use views/dns_fallback_report.omg as rows;
+use output.omg as out;
+use {network_joins}/fallback.omg;
+use {network_packet}/inspect.omg as packet;
+use {network_statistics}/frequency_index.omg as expanded;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_streams}/dns_timeline.omg as dns;
+use {network_dns_observe}/timeline.omg;
+use {network_conversations}/observe.omg as conversations;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+public data Storage {
+    domains: [|udp|::Domain; 32];
+    tcp: |framed|::Storage;
+    table: |fallback|::Table;
+    answer_senders: [u64; 4096];
+}
+
+Retries satisfies |profile|::Profile<Storage> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Storage
+    )
+        reaches none
+    {
+        |framed|::count(@storage.tcp, @mutable state.tally.statuses, 0);
+        state.tally.limits = state.tally.limits +| storage.tcp.tracker.losses +| storage.table.omitted;
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Storage,
+        values_index: @mutable [|expanded|::Cell],
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let ok: bool8 = match {
+            report.transport.protocol == 17 -> {
+                datagram(storage, @mutable state.tally, context, report, frame, predicate);
+                true
+            },
+            direction.sender >= 8192 || direction.peer >= 8192 || context.stream >= 4096 -> false,
+            _ -> {
+                match direction.from_client {
+                    true -> {
+                        storage.answer_senders[context.stream] = direction.peer;
+                    },
+                    false -> {}
+                };
+                mutable batch: |dns|::Batch = |framed|::begin(@mutable storage.tcp, direction, payload.length);
+                let accepted: bool8 = messages(storage, @mutable state.tally, context, report, payload, direction.sender, @mutable batch, payload.length);
+                |framed|::retire(@mutable storage.tcp, direction.sender, direction.peer);
+                accepted
+            }
+        };
+        ok
+    }
+}
+
+machine datagram(
+    storage: @mutable Storage,
+    tally: @mutable |profile|::Tally,
+    context: @|query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    predicate: @|query|::Program
+) {
+    let start: u64 = report.dns_offset;
+    let stop: u64 = start +| report.dns_length;
+    let interface_id: u64 = context.record.interface_id;
+    match {
+        interface_id >= 32 || report.status == |packet|::LIMIT -> {
+            tally.limits = tally.limits +| 1;
+        },
+        !|udp|::unicast(report) || stop > frame.length || start > stop -> {},
+        _ -> {
+            let flow: |conversations|::Observation = |conversations|::Observation { first: context.first, reverse: context.reverse, .. };
+            let timing: |timeline|::Result = |udp|::correlate(@mutable storage.domains[interface_id], context.record, context.number, flow, @frame[start..stop]);
+            match timing.finding.evicted != 0 {
+                true -> {
+                    tally.limits = tally.limits +| 1;
+                },
+                false -> {}
+            };
+            let selected: bool8 = |query|::matches_in(predicate, report, frame, context);
+            |fallback|::datagram(@mutable storage.table, context.record, report, timing, @frame[start..stop], selected);
+        }
+    };
+}
+
+machine messages(
+    storage: @mutable Storage,
+    tally: @mutable |profile|::Tally,
+    context: @|query|::Context,
+    report: @|packet|::Report,
+    payload: @[u8],
+    sender: u64,
+    batch: @mutable |dns|::Batch,
+    budget: u64
+) -> bool8
+    requires sender < 8192
+    terminates by budget
+{
+    let item: |dns|::Event = |dns|::next(@mutable storage.tcp.senders[sender], @mutable storage.tcp.pool[..], batch, payload, @mutable storage.tcp.bytes);
+    let length: u64 = item.length;
+    match item.ready && length <= 65535 {
+        true -> {
+            let timing: |timeline|::Result = |framed|::measure(@mutable storage.tcp, sender, context, length);
+            let message: |packet|::Report = |packet|::inspect_dns(@storage.tcp.bytes[..length]);
+            match message.status == |packet|::LIMIT {
+                true -> {
+                    tally.limits = tally.limits +| 1;
+                },
+                false -> {}
+            };
+            let control: |fallback|::Control = |fallback|::Control {
+                start: item.start,
+                packet: context.number,
+                number: item.number
+            };
+            |fallback|::message(
+                @mutable storage.table,
+                context.record,
+                report,
+                context.stream,
+                control,
+                timing,
+                @storage.tcp.bytes[..length],
+                message.status == |packet|::OK
+            );
+        },
+        false -> {}
+    };
+    transition {
+        !item.ready -> true,
+        length > 65535 || budget == 0 -> false,
+        _ -> messages(storage, tally, context, report, payload, sender, batch, budget - 1)
+    }
+}
+
+public machine finish(
+    storage: @Storage,
+    line: @mutable |out|::Line,
+    tally: @|profile|::Tally
+) -> i32
+    reaches |io|::StandardOutput
+{
+    let ok: bool8 = |rows|::write(@storage.table, @storage.answer_senders, @storage.tcp.senders, line, @tally.statuses, 0, 0);
+    transition {
+        ok -> 0,
+        _ -> 6
+    }
+}

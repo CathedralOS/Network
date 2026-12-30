@@ -366,6 +366,12 @@ include tests/differential/event-capture.mk
 include tests/differential/flow-capture.mk
 include tests/differential/exchange-capture.mk
 include tests/differential/dns-exchanges.mk
+
+.PHONY: dns-fallback
+compare: dns-fallback
+dns-fallback:
+	$(MAKE) -s -f tests/differential/dns-fallback/Makefile check
+
 include tests/differential/udp-exchanges.mk
 compare: names
 compare: metadata
