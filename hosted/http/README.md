@@ -304,7 +304,10 @@ Access-Control-Request-Method GET and optional preflight names, and
 refuses cookies, validators and author fields. It cannot select any other
 method. This is a trusted transport primitive. The CORS client enforces
 the browser policy, origin derivation and independent OPTIONS permission.
-Never expose dispatch directly to web content.
+The raw `stream_anonymous` operation binds these request fields to a
+pinned peer and omits credentials. Its consumer sees unfiltered metadata.
+Use the [streaming CORS entry](../cors/#streaming-anonymous-responses)
+for browser delivery. Keep both transport operations private.
 
 ## Explicit HTTP CONNECT proxy
 

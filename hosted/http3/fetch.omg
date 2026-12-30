@@ -543,7 +543,7 @@ machine handshake(
     ) && |slice|::copy_bytes_range(@target.host [..], @mutable route.hostname[..], 0, 0, target.host_length)
 }
 
-machine dispatch<Input, State, const Reader: |delivery|::Generate<Input>, const Sink: |delivery|::Receive<Input, State>>(
+machine dispatch<Input, State, const Reader: |delivery|::Generate<Input>, const Sink: |delivery|::Receive<Input, State, u8>>(
     negotiate: bool8,
     grant: @[u8],
     jobs: @[Request],
@@ -605,7 +605,8 @@ machine dispatch<Input, State, const Reader: |delivery|::Generate<Input>, const 
         ca,
         timeout_ms
     );
-    blocks? send::<Input, State, Reader, Sink>(@mutable connection, @route, valid, timeout_ms, body, headers, state, input)
+    mutable policy: u8;
+    blocks? send::<Input, State, u8, Reader, Sink>(@mutable connection, @route, valid, timeout_ms, body, headers, state, input, @mutable policy)
 }
 
 // One anonymous GET or explicitly authorized OPTIONS to the direct
@@ -645,6 +646,71 @@ public machine anonymous_coded_get(
     blocks? request_anonymous(grant, address, source, peer, ca, timeout_ms, false, true, cross, body, fields)
 }
 
+machine anonymous_origin(
+    cross: |request_fields|::Cross,
+    allow_options: bool8
+) -> bool8 {
+    let origin_length: u64 = cross.origin_length;
+    let origin: |url|::Target = match origin_length > 0 && origin_length <= 267 {
+        true -> |url|::prepare(@cross.origin[..origin_length]),
+        false -> |url|::Target { status: |url|::INVALID, .. }
+    };
+    (!cross.preflight || allow_options) && |request_fields|::valid_cross(@cross, "", "") && origin.status == |url|::OK && origin.tls && origin.origin_length == origin_length
+        && origin_length <= 267 && |slice|::bytes_equal(@origin.origin[..origin_length], @cross.origin[..origin_length])
+}
+
+// A single explicitly authorized preflight or cookie-free GET. The
+// initial response budget includes the handshake and stream credit.
+// An accepted head starts idle waits inside the original total deadline.
+public machine anonymous_download<State, Cursor, Policy, const Feed: |delivery|::Check<State, Cursor, Policy>>(
+    task: @mutable Download,
+    cross: |request_fields|::Cross,
+    allow_options: bool8,
+    idle_ms: u32,
+    state: @mutable State,
+    policy: @mutable Policy,
+    cursor: @mutable Cursor
+) -> bool8
+    blocks?
+{
+    mutable connection: |model|::Connection;
+    mutable route: |model|::Handshake;
+    mutable unused: [u8; 1];
+    let jobs: [Request; 1] = [Request { length: task.request.length, url: task.request.url, capacity: task.request.capacity }];
+    connection.count = 1;
+    connection.binary = true;
+    connection.incremental = true;
+    connection.negotiate = !cross.preflight;
+    connection.cross = cross;
+    connection.streams[0].idle_ms = idle_ms;
+    connection.streams[0].total_deadline = |deadlines|::now() +| (task.total_ms as u64);
+    let valid: bool8 = idle_ms > 0 && idle_ms <= 300000 && task.response_ms > 0 && task.response_ms <= task.total_ms && task.cookie.length == 0
+        && anonymous_origin(cross, allow_options) && prepare(@mutable connection, task.grant, @jobs[..], 0, 16777216, 0, true) && handshake(
+        @connection,
+        @mutable route,
+        task.source,
+        task.peer,
+        task.ca,
+        task.total_ms
+    );
+    let result: Batch = blocks? send::<Cursor, State, Policy, |delivery|::idle::<Cursor>, |delivery|::checked::<State, Cursor, Policy, Feed>>(
+        @mutable connection,
+        @route,
+        valid,
+        task.response_ms,
+        @mutable unused[..0],
+        @mutable task.headers[..],
+        state,
+        cursor,
+        policy
+    );
+    task.response = match result.outcome == OK || result.responses[0].outcome != 0 {
+        true -> result.responses[0],
+        false -> failure(result.outcome)
+    };
+    task.response.outcome == OK
+}
+
 machine request_anonymous(
     grant: @[u8],
     address: @[u8],
@@ -668,27 +734,17 @@ machine request_anonymous(
     connection.count = 1;
     jobs[0].length = address.length;
     jobs[0].capacity = body.length;
-    let origin_length: u64 = cross.origin_length;
-    let origin: |url|::Target = match origin_length > 0 && origin_length <= 267 {
-        true -> |url|::prepare(@cross.origin[..origin_length]),
-        false -> |url|::Target { status: |url|::INVALID, .. }
-    };
-    let valid: bool8 = (!cross.preflight || allow_options) && |request_fields|::valid_cross(@cross, "", "") && origin.status == |url|::OK && origin.tls
-        && origin.origin_length == origin_length && origin_length <= 267 && |slice|::bytes_equal(
-        @origin.origin[..origin_length],
-        @cross.origin[..origin_length]
-    ) && body.length <= 65536 && |slice|::copy_bytes_range(address, @mutable jobs[0].url[..], 0, 0, address.length) && prepare(
-        @mutable connection,
-        grant,
-        @jobs[..],
+    let valid: bool8 = anonymous_origin(cross, allow_options) && body.length <= 65536 && |slice|::copy_bytes_range(
+        address,
+        @mutable jobs[0].url[..],
         0,
-        body.length,
         0,
-        true
-    ) && handshake(@connection, @mutable route, source, peer, ca, timeout_ms);
+        address.length
+    ) && prepare(@mutable connection, grant, @jobs[..], 0, body.length, 0, true) && handshake(@connection, @mutable route, source, peer, ca, timeout_ms);
     connection.negotiate = negotiate;
     connection.cross = cross;
-    let result: Batch = blocks? send::<u8, u8, |delivery|::empty, |delivery|::buffered>(
+    mutable policy: u8;
+    let result: Batch = blocks? send::<u8, u8, u8, |delivery|::empty, |delivery|::buffered>(
         @mutable connection,
         @route,
         valid,
@@ -696,7 +752,8 @@ machine request_anonymous(
         body,
         @mutable fields[..],
         @mutable unused,
-        @mutable input
+        @mutable input,
+        @mutable policy
     );
     transition result.outcome == OK {
         true -> result.responses[0],
@@ -704,7 +761,7 @@ machine request_anonymous(
     }
 }
 
-machine send<Input, State, const Reader: |delivery|::Generate<Input>, const Sink: |delivery|::Receive<Input, State>>(
+machine send<Input, State, Policy, const Reader: |delivery|::Generate<Input>, const Sink: |delivery|::Receive<Input, State, Policy>>(
     connection: @mutable |model|::Connection,
     route: @|model|::Handshake,
     valid: bool8,
@@ -712,7 +769,8 @@ machine send<Input, State, const Reader: |delivery|::Generate<Input>, const Sink
     body: @mutable [u8],
     headers: @mutable [Block],
     state: @mutable State,
-    input: @mutable Input
+    input: @mutable Input,
+    policy: @mutable Policy
 ) -> Batch
     blocks?
 {
@@ -725,7 +783,7 @@ machine send<Input, State, const Reader: |delivery|::Generate<Input>, const Sink
                 |net|::DatagramSocketOutcome::Ok { socket } -> {
                     mutable client: |net|::DatagramSocket = move socket;
 
-                    let outcome: u8 = blocks? |transport|::exchange::<Input, State, Reader, Sink>(
+                    let outcome: u8 = blocks? |transport|::exchange::<Input, State, Policy, Reader, Sink>(
                         connection,
                         @mutable client,
                         route,
@@ -733,7 +791,8 @@ machine send<Input, State, const Reader: |delivery|::Generate<Input>, const Sink
                         timeout_ms,
                         body,
                         input,
-                        state
+                        state,
+                        policy
                     );
 
                     let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(client);
