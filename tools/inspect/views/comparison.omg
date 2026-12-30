@@ -1,0 +1,341 @@
+// Offline positional comparison. Two independent windows, no retained
+// packet bytes or untrusted strings in the output.
+use input.omg;
+use output.omg as out;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {omega}/language/core/collections/slice.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {network_pcap}/record.omg as rec;
+use {network_packet}/inspect.omg as packet;
+use {network_packet}/difference.omg as delta;
+
+public data Counts {
+    same: u64;
+    changed: u64;
+    removed: u64;
+    added: u64;
+}
+
+public machine compare(
+    path: @[u8],
+    other: @[u8]
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable totals: Counts;
+    mutable line: |out|::Line;
+    let code: i32 = match {
+        !|obs|::no_nul(path) || !|obs|::no_nul(other) -> 3,
+        _ ->
+            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    let left: |fs|::File = file;
+                    let status: i32 = blocks? against(@mutable totals, @mutable line, left, other as + |paths|::Path);
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(left);
+                    match closed in |fs|::UnitResult::Ok {
+                        true -> status,
+                        false -> 3
+                    }
+                },
+                _ -> 3
+            }
+    };
+    let result: i32 = match code == 0 {
+        true -> {
+            finish(@mutable line, @totals);
+            match |out|::write_line(@line) {
+                true -> 0,
+                false -> 6
+            }
+        },
+        false -> code
+    };
+    result
+}
+
+public machine finish(
+    line: @mutable |out|::Line,
+    totals: @Counts
+) {
+    |out|::begin(line, "comparison");
+    |out|::attribute(line, "same", totals.same);
+    |out|::attribute(line, "changed", totals.changed);
+    |out|::attribute(line, "removed", totals.removed);
+    |out|::attribute(line, "added", totals.added);
+    |out|::text(line, "}\n");
+}
+
+machine pairs(
+    totals: @mutable Counts,
+    line: @mutable |out|::Line,
+    a: @mutable |input|::Source,
+    b: @mutable |input|::Source,
+    file: |fs|::File,
+    other: |fs|::File,
+    index: u64
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by 0xffffffffffffffffu64 - index
+{
+    let left: i32 = blocks? |input|::advance(a, file, 0xffffffffffffffff);
+    let right: i32 = match left < 3 {
+        true -> blocks? |input|::advance(b, other, 0xffffffffffffffff),
+        false -> left
+    };
+    let a0: u64 = a.start;
+    let a1: u64 = a.stop;
+    let b0: u64 = b.start;
+    let b1: u64 = b.stop;
+    let step: i32 = match {
+        left >= 3 -> left,
+        right >= 3 -> right,
+        left == 2 && right == 2 -> 0,
+        left == 2 || right == 2 -> {
+            match left == 2 {
+                true -> {
+                    totals.added = totals.added +| 1;
+                },
+                false -> {
+                    totals.removed = totals.removed +| 1;
+                }
+            };
+            header(line, index, a.packet, 0, b.packet, 0);
+            |out|::text(line, "}\n");
+            match |out|::write_line(line) {
+                true -> 1,
+                false -> 6
+            }
+        },
+        a0 > a1 || a1 >|input|::CAPACITY || b0 > b1 || b1 >|input|::CAPACITY -> 5,
+        _ -> pair(totals, line, index, a.packet, @a.window.bytes[a0..a1], b.packet, @b.window.bytes[b0..b1])
+    };
+    transition {
+        step != 1 -> step,
+        index == 0xffffffffffffffff -> 4,
+        _ -> blocks? pairs(totals, line, a, b, file, other, index + 1)
+    }
+}
+
+machine pair(
+    totals: @mutable Counts,
+    line: @mutable |out|::Line,
+    index: u64,
+    left: |rec|::Record,
+    a: @[u8],
+    right: |rec|::Record,
+    b: @[u8]
+) -> i32
+    reaches |io|::StandardOutput
+{
+    let equal: bool8 = |slice|::bytes_equal(a, b);
+    let code: i32 = match {
+        equal && left.link_type == right.link_type && left.original == right.original -> {
+            totals.same = totals.same +| 1;
+            1
+        },
+        _ -> {
+            totals.changed = totals.changed +| 1;
+            let x: |packet|::Report = |packet|::inspect_tree(a, left.link_type, left.original);
+            let y: |packet|::Report = |packet|::inspect_tree(b, right.link_type, right.original);
+            let d: |delta|::Delta = |delta|::compare(@x, @y);
+            header(line, index, left, x.status, right, y.status);
+            match equal {
+                true -> |out|::text(line, ",\"first_byte\":null"),
+                false -> |out|::attribute(line, "first_byte", first(a, b, 0))
+            };
+            |out|::attribute(line, "layers", d.nodes);
+            |out|::attribute(line, "fields", d.count);
+            |out|::text(line, "}\n");
+            match {
+                !d.valid -> 4,
+                !|out|::write_line(line) -> 6,
+                !changes(line, index, left.offset, right.offset, @x, @y, @d, 0) -> 6,
+                _ -> 1
+            }
+        }
+    };
+    code
+}
+
+public machine first(
+    a: @[u8],
+    b: @[u8],
+    i: u64
+) -> u64
+    terminates by a.length -| i
+{
+    transition {
+        i >= a.length || i >= b.length || a[i] != b[i] -> i,
+        _ -> first(a, b, i + 1)
+    }
+}
+
+public machine header(
+    line: @mutable |out|::Line,
+    index: u64,
+    left: |rec|::Record,
+    old: u8,
+    right: |rec|::Record,
+    current: u8
+) {
+    |out|::begin(line, "packet_difference");
+    |out|::attribute(line, "packet", index);
+    |out|::text(line, ",\"before\":");
+    side(line, left, old);
+    |out|::text(line, ",\"after\":");
+    side(line, right, current);
+}
+
+machine side(
+    line: @mutable |out|::Line,
+    r: |rec|::Record,
+    status: u8
+) {
+    match r.status == |rec|::Status::Packet {
+        true -> {
+            |out|::text(line, "{\"offset\":\"");
+            |out|::number(line, r.offset);
+            |out|::text(line, "\"");
+            |out|::attribute(line, "link_type", r.link_type);
+            |out|::attribute(line, "captured", r.captured);
+            |out|::attribute(line, "original", r.original);
+            match status != 0 {
+                true -> {
+                    |out|::text(line, ",\"status\":\"");
+                    |out|::text(line, |out|::status(status));
+                    |out|::text(line, "\"");
+                },
+                false -> {}
+            };
+            |out|::text(line, "}");
+        },
+        false -> |out|::text(line, "null")
+    };
+}
+
+machine changes(
+    line: @mutable |out|::Line,
+    index: u64,
+    left: u64,
+    right: u64,
+    x: @|packet|::Report,
+    y: @|packet|::Report,
+    d: @|delta|::Delta,
+    i: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    terminates by 168u64 -| i
+{
+    let k: u64 = i -| d.nodes;
+    let ok: bool8 = match {
+        i < d.nodes && i < 40 -> {
+            let pair: |delta|::Change = d.layers[i];
+            |out|::begin(line, "layer_difference");
+            |out|::attribute(line, "packet", index);
+            |out|::text(line, ",\"before\":");
+            node(line, x, left, pair.before);
+            |out|::text(line, ",\"after\":");
+            node(line, y, right, pair.after);
+            |out|::text(line, "}\n");
+            |out|::write_line(line)
+        },
+        k < d.count && k < 128 -> {
+            detail(line, index, x, y, d.fields[k]);
+            |out|::write_line(line)
+        },
+        _ -> true
+    };
+    transition {
+        !ok -> false,
+        i >= 168 || (i >= d.nodes && k >= d.count) -> true,
+        _ -> changes(line, index, left, right, x, y, d, i + 1)
+    }
+}
+
+machine node(
+    line: @mutable |out|::Line,
+    r: @|packet|::Report,
+    offset: u64,
+    n: u64
+) {
+    match n > 0 && n <= 20 && n <= r.tree.count {
+        true -> |out|::node_json(line, r.tree.nodes[n - 1], offset, n - 1),
+        false -> |out|::text(line, "null")
+    };
+}
+
+public machine detail(
+    line: @mutable |out|::Line,
+    index: u64,
+    x: @|packet|::Report,
+    y: @|packet|::Report,
+    pair: |delta|::Change
+) {
+    let a: u64 = pair.before;
+    let b: u64 = pair.after;
+    let id: u16 = match {
+        a > 0 && a <= 64 -> x.fields[a - 1].id,
+        b > 0 && b <= 64 -> y.fields[b - 1].id,
+        _ -> 0
+    };
+    |out|::begin(line, "field_difference");
+    |out|::attribute(line, "packet", index);
+    |out|::attribute(line, "id", id as u64);
+    |out|::text(line, ",\"name\":\"");
+    |out|::text(line, |packet|::name(id));
+    |out|::text(line, "\",\"before\":");
+    value(line, x, a);
+    |out|::text(line, ",\"after\":");
+    value(line, y, b);
+    |out|::text(line, "}\n");
+}
+
+machine value(
+    line: @mutable |out|::Line,
+    r: @|packet|::Report,
+    n: u64
+) {
+    match n > 0 && n <= 64 && n <= r.count {
+        true -> {
+            let f: |packet|::Field = r.fields[n - 1];
+            |out|::text(line, "{\"index\":");
+            |out|::number(line, n - 1);
+            |out|::attribute(line, "layer", |delta|::owner(@r.tree, n - 1, 0));
+            |out|::attribute(line, "offset", f.offset);
+            |out|::attribute(line, "length", f.length);
+            |out|::quoted(line, "value", f.value);
+            |out|::text(line, "}");
+        },
+        false -> |out|::text(line, "null")
+    };
+}
+
+machine against(
+    totals: @mutable Counts,
+    line: @mutable |out|::Line,
+    left: |fs|::File,
+    other: @[u8] in |paths|::Path
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let status: i32 = match blocks? |fs|::Filesystem::open(other) {
+        |fs|::OpenResult::Ok { file } -> {
+            mutable a: |input|::Source;
+            mutable b: |input|::Source;
+            let result: i32 = blocks? pairs(totals, line, @mutable a, @mutable b, left, file, 1);
+            let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+            match closed in |fs|::UnitResult::Ok {
+                true -> result,
+                false -> 3
+            }
+        },
+        _ -> 3
+    };
+    status
+}

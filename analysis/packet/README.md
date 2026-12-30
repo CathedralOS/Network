@@ -241,3 +241,23 @@ binding can exhaust the 64-field budget, yielding a bounded prefix and
 `limit`. Treat an omitted field as unavailable in either case. The
 [display predicates](../query/README.md#dns-selection) compare target
 and ALPN bytes in place.
+
+## Comparing trees
+
+[Difference](difference.omg) accepts two `inspect_tree` reports. Check
+`Delta.valid` before reading `layers[..nodes]` or `fields[..count]`.
+Each `Change` uses one-based slots into the source arrays, with zero for
+a missing side. A full replacement fits in 40 layer and 128 field pairs.
+The result owns slots only. Retain the reports for values and offsets.
+
+Pair the nth occurrence of a protocol kind and extension across trees.
+Within each paired layer, pair the nth occurrence of a field ID. This
+keeps a TTL in one answer from matching the same value under another
+answer. Changes include positions, owning layers, value or span changes,
+and added or removed entries. A change in the number of repeated records
+can shift later pairs. Matching is positional within each kind, with no
+claim of DNS owner identity or transport causality.
+
+The pure comparison covers observed layers and fields. The [command](../../tools/inspect/README.md#comparing-two-captures)
+also checks link types, original lengths and every captured byte. Thus a
+packet can differ while the tree evidence is unchanged.

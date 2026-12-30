@@ -1,6 +1,43 @@
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/collections/byte_observation.omg as obs;
 use {system}/filesystem/filesystem.omg as fs;
+use {network_pcap}/pcap.omg as pc;
+use {network_pcap}/record.omg as rec;
+use {network_pcap}/fields.omg;
+use {network_pcapng}/pcapng.omg as ng;
+
+public data Cursor {
+    pcap: |pc|::Reader;
+    pcapng: |ng|::Reader;
+    next_generation: bool8;
+}
+
+public machine position(
+    c: @Cursor
+) -> u64 {
+    transition c.next_generation {
+        true -> c.pcapng.position,
+        false -> c.pcap.position
+    }
+}
+
+// Short reads can split the magic, so repeat detection until the header commits.
+public machine read(
+    c: @mutable Cursor,
+    bytes: @[u8],
+    base: u64
+) -> |rec|::Record {
+    match position(c) == 0 {
+        true -> {
+            c.next_generation = |fields|::word(bytes, 0, false) == 0x0a0d0d0a;
+        },
+        false -> {}
+    };
+    transition c.next_generation {
+        true -> |ng|::read_window(@mutable c.pcapng, bytes, base),
+        false -> |pc|::read_window(@mutable c.pcap, bytes, base)
+    }
+}
 
 // A record may cross any number of short reads. A complete record or block
 // must fit in the window. base is the absolute offset of bytes[0].
@@ -89,5 +126,56 @@ machine shift(
     {
         bytes[dest] = bytes[source];
         shift(bytes, source + 1, dest + 1);
+    }
+}
+
+// Paired comparisons need one independently advancing lookahead per side.
+public data Source {
+    cursor: Cursor;
+    window: Window;
+    packet: |rec|::Record;
+    start: u64;
+    stop: u64;
+}
+
+public machine advance(
+    s: @mutable Source,
+    file: |fs|::File,
+    budget: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by budget
+{
+    let n: u64 = s.window.used;
+    let r: |rec|::Record = match n <= CAPACITY {
+        true -> read(@mutable s.cursor, @s.window.bytes[..n], s.window.base),
+        false -> |rec|::result_for(|rec|::Status::Limit)
+    };
+    s.packet = r;
+    let step: i32 = match {
+        r.status == |rec|::Status::Metadata -> 0,
+        r.status == |rec|::Status::Packet -> {
+            let at: u64 = r.offset -| s.window.base;
+            let end: u64 = at +| r.captured;
+            s.start = at;
+            s.stop = end;
+            match r.offset >= s.window.base && at <= end && end <= n && end - at == r.captured {
+                true -> 1,
+                false -> 5
+            }
+        },
+        !s.window.eof && (r.status == |rec|::Status::End || r.status == |rec|::Status::Truncated) -> {
+            let cursor: u64 = position(@s.cursor);
+            blocks? refill(@mutable s.window, file, cursor)
+        },
+        r.status == |rec|::Status::End -> 2,
+        r.status == |rec|::Status::Limit -> 4,
+        _ -> 5
+    };
+    transition {
+        step != 0 -> step,
+        budget == 0 -> 4,
+        _ -> blocks? advance(s, file, budget - 1)
     }
 }

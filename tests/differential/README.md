@@ -332,6 +332,17 @@ order, mandatory keys, ALPN lengths and ports with TShark, then compare
 target, ALPN and address selection on the first response. The inspector
 keeps names and ALPN bytes out of its ordinary JSON tree.
 
+## Comparing aligned captures
+
+The two-input inspector checks reuse `dns-answers.pcap`. Advance the
+second answer TTL from 300 to 301, verify TShark's 120,301,600 sequence,
+and require exactly one field change attached to that answer. Compare a
+valid editcap snaplen cut with a torn container, a timestamp-shifted
+PCAPNG rewrap of the mixed fixture, and missing or extra DNS packets.
+Replace one ALPN byte in the service-binding fixture and verify TShark's
+updated protocol list. The inspector detects a byte difference with no
+numeric field or layer change.
+
 ## QUIC long headers
 
 Run `make inspect && make -f tests/differential/Makefile quic`.
