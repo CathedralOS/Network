@@ -8,12 +8,12 @@ CATHEDRAL ?= ../Cathedral
 NETWORK := $(CURDIR)
 SAMPLE := examples/cathedral
 GUEST ?= cathedral
-ifeq ($(GUEST),chromatic)
 CHROMATIC_REV := 7ac471bea50a08e12631ebc7dc66afb68a756626250dd72df65a624a455e0213
-else ifneq ($(GUEST),cathedral)
-ifneq ($(GUEST),events)
-$(error Expected GUEST=cathedral, GUEST=chromatic or GUEST=events)
+ifeq ($(filter cathedral concurrent chromatic events,$(GUEST)),)
+$(error Expected GUEST=cathedral, GUEST=chromatic, GUEST=concurrent or GUEST=events)
 endif
+ifneq ($(words $(GUEST)),1)
+$(error Select exactly one guest)
 endif
 PACKAGE := source/distribution/lab/network/Network/examples/$(GUEST)
 
@@ -75,6 +75,11 @@ stage:
 	    cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
 	done
 	sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{examples/cathedral,examples/cathedral/service,integrations/cathedral}/build.omg
+	if test "$(GUEST)" = concurrent; then
+	    mkdir -p "$$stage/examples/concurrent"
+	    cp "$$NETWORK/examples/concurrent/"*.omg "$$stage/examples/concurrent/"
+	    sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage/examples/concurrent/build.omg"
+	fi
 	if test "$(GUEST)" = events; then
 	    for d in clients/eventsource protocols/sse examples/events examples/events/subscription; do
 	        mkdir -p "$$stage/$$d"

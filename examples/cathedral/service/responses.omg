@@ -1,0 +1,141 @@
+// Application-side dispatch. One IPC flow carries two HTTP streams.
+// Each page identifies a stream by ordinal and an event by kind.
+use {runtime}/kernel.omg;
+use {net}/channel.omg;
+use {packets}/page.omg;
+use client.omg;
+use resource_page.omg as resource;
+
+public data Resource {
+    response: |client|::Response;
+    framed: bool8;
+    closed: bool8;
+    timed_out: bool8;
+}
+
+public data Batch {
+    slow: Resource;
+    fast: Resource;
+    pages: u64;
+    bytes: u64;
+    flow: u64;
+}
+
+public data Event [copy] {
+    case More;
+    case Fast;
+    case Slow;
+    case TimedOut;
+    case Failed;
+}
+
+public machine begin(
+    g: @|kernel|::Gate,
+    link: @mutable |client|::Connection,
+    batch: @mutable Batch
+) -> bool8
+    blocks?
+{
+    let opened: bool8 = batch.flow == 0 && batch.bytes == 0 && batch.pages == 0 && (blocks? |client|::begin(
+        g,
+        link,
+        "/slow\n/fast",
+        @mutable batch.slow.response
+    ));
+    match opened {
+        true -> {
+            batch.flow = link.active;
+        },
+        false -> {}
+    };
+    opened
+}
+
+// A terminal event describes one resource. Only the second terminal
+// event confirms the final accounting and retires the shared flow.
+public machine next(
+    g: @|kernel|::Gate,
+    link: @mutable |client|::Connection,
+    batch: @mutable Batch
+) -> Event
+    blocks?
+{
+    let h: u64 = batch.flow;
+    let slow: bool8 = batch.slow.closed;
+    let fast: bool8 = batch.fast.closed;
+    mutable message: |channel|::Message;
+    let accepted: bool8 = h != 0 && h == link.active && !(fast && slow) && batch.pages < 64 && (blocks? |page|::take_until(
+        g,
+        link.receiver,
+        h,
+        link.end,
+        @mutable message
+    )) && message.size <= 1200 && receive(batch, @message.bytes[..message.size]) && |client|::ack(g, link.sender, h, batch.bytes, batch.pages);
+    let done: bool8 = batch.fast.closed && batch.slow.closed;
+    let valid: bool8 = accepted && (!done || (blocks? |client|::finish(g, link, batch.bytes, batch.pages)));
+    match !valid || done {
+        true -> {
+            batch.flow = 0;
+        },
+        false -> {}
+    };
+    transition {
+        !valid -> Event::Failed,
+        !fast && batch.fast.closed -> Event::Fast,
+        slow || !batch.slow.closed -> Event::More,
+        batch.slow.timed_out -> Event::TimedOut,
+        _ -> Event::Slow
+    }
+}
+
+public machine receive(
+    batch: @mutable Batch,
+    bytes: @[u8]
+) -> bool8 {
+    let n: u64 = bytes.length;
+    let size: u64 = batch.bytes +| n;
+    let ok: bool8 = match {
+        batch.pages >= 64 || size > 8448 || n < 2 || n > 1200 -> false,
+        !|resource|::valid(bytes[0], bytes[1], n - 2) -> false,
+        bytes[0] == |resource|::SLOW -> append(@mutable batch.slow, bytes[1], @bytes[2..]),
+        bytes[0] == |resource|::FAST -> append(@mutable batch.fast, bytes[1], @bytes[2..]),
+        _ -> false
+    };
+    match ok {
+        true -> {
+            batch.bytes = size;
+            batch.pages = batch.pages +| 1;
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine append(
+    resource: @mutable Resource,
+    kind: u8,
+    bytes: @[u8]
+) -> bool8 {
+    let ok: bool8 = match {
+        resource.closed -> false,
+        kind == |resource|::DATA && !resource.framed -> {
+            let step: |client|::Step = |client|::feed(@mutable resource.response, bytes);
+            resource.framed = step in |client|::Step::Complete;
+            !(step in |client|::Step::Failed)
+        },
+        kind == |resource|::CLOSED && resource.framed -> {
+            resource.closed = true;
+            true
+        },
+        kind == |resource|::TIMED_OUT -> {
+            let blank: |client|::Response;
+            resource.response = blank;
+            resource.framed = false;
+            resource.closed = true;
+            resource.timed_out = true;
+            true
+        },
+        _ -> false
+    };
+    ok
+}

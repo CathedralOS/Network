@@ -1,0 +1,131 @@
+// Two owner-approved requests share one reply channel. Each socket
+// keeps its own timing, terminal marker and read/write history.
+use {runtime}/kernel.omg;
+use {net}/channel.omg;
+use {network_transport}/frame.omg;
+use {network_transport}/routed.omg as route;
+use {network_sockets}/model.omg as m;
+use {network_sockets}/service.omg as api;
+use {network_sockets}/driver.omg as sockets;
+use {omega}/language/core/collections/slice.omg;
+use pump.omg;
+use resource_page.omg as resource;
+use runtime.omg as clock;
+use interface.omg as nic;
+
+public data Job {
+    first: |pump|::Operation;
+    second: |pump|::Operation;
+    paired: bool8;
+    turn: bool8;
+    end: u64;
+    cancelled: bool8;
+}
+
+public machine begin(
+    link: @mutable |nic|::Interface,
+    job: @mutable Job,
+    binding: |route|::Binding,
+    command: @[u8],
+    now: u64
+) -> bool8 {
+    job.paired = true;
+    job.end = now +| 8000;
+    mutable other: |route|::Binding = binding;
+    other.local_port = 41712;
+    |slice|::bytes_equal(command, "/slow\n/fast") && |pump|::grant(link, 2, now) && |pump|::open(
+        link,
+        @mutable job.first,
+        binding,
+        true,
+        "GET /slow HTTP/1.1\r\nHost: omega.invalid:18181\r\nConnection: close\r\n\r\n",
+        now
+    ) && |pump|::open(link, @mutable job.second, other, true, "GET /fast HTTP/1.1\r\nHost: omega.invalid:18181\r\nConnection: close\r\n\r\n", now)
+}
+
+public machine finish(
+    link: @mutable |nic|::Interface,
+    job: @Job,
+    bytes: u64,
+    pages: u64,
+    now: u64
+) -> bool8 {
+    let account: |m|::Account = |api|::account(@mutable link.service, 2, now);
+    let revoked: bool8 = |api|::revoke(@mutable link.service, 2);
+    let cancelled: u64 = match job.cancelled {
+        true -> 1,
+        false -> 0
+    };
+    verified(@job.first) && verified(@job.second) && account.high_water == 2 && account.active == 0 && account.cancelled == cancelled && account.written == job.first.request.size +| job.second.request.size
+        && pages >= 2 && account.read +| 2 *| pages == bytes && revoked && link.service.active == 0 && (|api|::ready(
+        @mutable link.service,
+        2,
+        job.first.handle,
+        now
+    ).status in |m|::Status::Denied) && (|api|::ready(@mutable link.service, 2, job.second.handle, now).status in |m|::Status::Denied)
+
+    machine verified(
+        op: @|pump|::Operation
+    ) -> bool8 {
+        op.complete && op.sent && op.omitted && op.recovered
+    }
+}
+
+public machine step(
+    g: @|kernel|::Gate,
+    device: u64,
+    link: @mutable |nic|::Interface,
+    job: @mutable Job,
+    reply: @mutable |channel|::Message,
+    now: u64
+) -> bool8
+    blocks?
+{
+    let timeout: bool8 = !job.first.complete && now >= job.end;
+    let cancelled: bool8 = timeout && |api|::cancel(@mutable link.service, 2, job.first.handle);
+    let ok: bool8 = match {
+        timeout && !cancelled -> false,
+        cancelled -> {
+            job.cancelled = true;
+            job.first.complete = true;
+            |clock|::report(g, "Network slow socket cancelled at deadline\n");
+            |resource|::encode(reply, |resource|::SLOW, |resource|::TIMED_OUT, "")
+        },
+        _ -> {
+            blocks? |pump|::input(g, device, link, now);
+            mutable out: |frame|::Frame;
+            let event: |sockets|::Event = |sockets|::poll(@mutable link.service, @mutable out, now);
+            let sent: bool8 = match event.handle.index == job.second.handle.index && out.size != 0 {
+                true -> blocks? |pump|::send(g, device, link, @mutable job.second, @out, event, now),
+                false -> blocks? |pump|::send(g, device, link, @mutable job.first, @out, event, now)
+            };
+            job.turn = !job.turn;
+            let first: bool8 = !job.first.complete && (job.turn || job.second.complete);
+            sent && match first {
+                true -> progress(@mutable link.service, @mutable job.first, reply, |resource|::SLOW, now),
+                false -> progress(@mutable link.service, @mutable job.second, reply, |resource|::FAST, now)
+            }
+        }
+    };
+    ok
+}
+
+machine progress(
+    service: @mutable |m|::Service,
+    op: @mutable |pump|::Operation,
+    reply: @mutable |channel|::Message,
+    ordinal: u8,
+    now: u64
+) -> bool8 {
+    mutable data: |channel|::Message;
+    let ok: bool8 = |pump|::progress(service, op, @mutable data, now, 1198);
+    let n: u64 = data.size;
+    let result: bool8 = match {
+        !ok -> false,
+        op.complete -> n == 0 && |resource|::encode(reply, ordinal, |resource|::CLOSED, ""),
+        n == 0 -> true,
+        n > 1198 -> false,
+        _ -> |resource|::encode(reply, ordinal, |resource|::DATA, @data.bytes[..n])
+    };
+    result
+}

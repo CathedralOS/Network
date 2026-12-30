@@ -35,18 +35,37 @@ public machine begin(
     request: @[u8],
     now: u64
 ) -> bool8 {
+    grant(link, 1, now) && open(link, op, binding, web, request, now)
+}
+
+public machine grant(
+    link: @mutable |nic|::Interface,
+    count: u64,
+    now: u64
+) -> bool8 {
     let p: |m|::Policy = |m|::Policy {
         scope: 1,
-        sockets: 1,
+        sockets: count,
         send_bytes: 1200,
         expires: link.expires
     };
+    (count == 1 || count == 2) && (|api|::grant(@mutable link.service, 2, p, now) in |m|::Status::OK)
+}
+
+public machine open(
+    link: @mutable |nic|::Interface,
+    op: @mutable Operation,
+    binding: |route|::Binding,
+    web: bool8,
+    request: @[u8],
+    now: u64
+) -> bool8 {
     let mode: |m|::Mode = match web {
         true -> |m|::Mode::Connect,
         false -> |m|::Mode::Datagram
     };
     let granted: bool8 = request.length > 0 && request.length <= 1200 && |slice|::copy_bytes_range(request, @mutable op.request.bytes[..], 0, 0, request.length)
-        && (web || |dns|::begin(@mutable op.question, request, now, link.expires)) && (|api|::grant(@mutable link.service, 2, p, now) in |m|::Status::OK);
+        && (web || |dns|::begin(@mutable op.question, request, now, link.expires));
     let opened: |m|::Opened = match granted {
         true -> |api|::open(@mutable link.service, 2, mode, binding, (now & 0xffffffff) as u32, now),
         false -> |m|::Opened { .. }
@@ -87,6 +106,27 @@ public machine step(
 ) -> bool8
     blocks?
 {
+    blocks? input(g, device, link, now);
+    // Check UDP input before another submission. A stale reply queued
+    // before the first wire send cannot satisfy this question.
+    let ready: bool8 = op.web || progress(@mutable link.service, op, reply, now, 1200);
+    mutable out: |frame|::Frame;
+    let event: |sockets|::Event = match ready && !op.complete {
+        true -> |sockets|::poll(@mutable link.service, @mutable out, now),
+        false -> |sockets|::Event { status: |route|::Status::Idle, .. }
+    };
+    let ok: bool8 = blocks? send(g, device, link, op, @out, event, now);
+    ready && ok && (!op.web || progress(@mutable link.service, op, reply, now, 1200))
+}
+
+public machine input(
+    g: @|kernel|::Gate,
+    device: u64,
+    link: @mutable |nic|::Interface,
+    now: u64
+)
+    blocks?
+{
     match blocks? |driver|::poll(g, device, @mutable link.frame) {
         true -> {
             let f: |frame|::Frame = |adapter|::capture(@link.frame);
@@ -94,14 +134,19 @@ public machine step(
         },
         false -> {}
     };
-    // Check UDP input before another submission. A stale reply queued
-    // before the first wire send cannot satisfy this question.
-    let ready: bool8 = op.web || progress(@mutable link.service, op, reply, now);
-    mutable out: |frame|::Frame;
-    let event: |sockets|::Event = match ready && !op.complete {
-        true -> |sockets|::poll(@mutable link.service, @mutable out, now),
-        false -> |sockets|::Event { status: |route|::Status::Idle, .. }
-    };
+}
+
+public machine send(
+    g: @|kernel|::Gate,
+    device: u64,
+    link: @mutable |nic|::Interface,
+    op: @mutable Operation,
+    out: @|frame|::Frame,
+    event: |sockets|::Event,
+    now: u64
+) -> bool8
+    blocks?
+{
     let data_frame: bool8 = op.web && op.sent && out.size >= 54 +| op.request.size && (event.status in |route|::Status::Sent);
     let ok: bool8 = match {
         out.size == 0 -> event.status in |route|::Status::Idle,
@@ -111,7 +156,7 @@ public machine step(
             true
         },
         _ -> {
-            |adapter|::publish(@mutable link.frame, @out);
+            |adapter|::publish(@mutable link.frame, out);
             let submitted: bool8 = blocks? |driver|::transmit(g, device, @link.frame, 20000);
             match {
                 !submitted -> false,
@@ -132,15 +177,18 @@ public machine step(
             }
         }
     };
-    ready && ok && (!op.web || progress(@mutable link.service, op, reply, now))
+    ok
 }
 
-machine progress(
+public machine progress(
     s: @mutable |m|::Service,
     op: @mutable Operation,
     reply: @mutable |channel|::Message,
-    now: u64
-) -> bool8 {
+    now: u64,
+    limit: u64
+) -> bool8
+    requires limit <= 1200
+{
     let state: |m|::Ready = |api|::ready(s, 2, op.handle, now);
     let n: u64 = op.request.size;
     let ok: bool8 = match {
@@ -161,7 +209,7 @@ machine progress(
             op.closing
         },
         state.readable -> {
-            let result: |m|::Result = |api|::read(s, 2, op.handle, @mutable reply.bytes[..], now);
+            let result: |m|::Result = |api|::read(s, 2, op.handle, @mutable reply.bytes[..limit], now);
             reply.size = result.count;
             (result.status in |m|::Status::OK) && result.count > 0 && result.count <= 1200
         },

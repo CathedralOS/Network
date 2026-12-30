@@ -8,6 +8,7 @@ use {broker}/binding.omg;
 use {broker}/service.omg;
 use {broker}/grants.omg;
 use pump.omg;
+use pair.omg;
 use {network_transport}/routed.omg as route;
 use question.omg as dns;
 use {network_internet}/bytes.omg as be;
@@ -26,6 +27,7 @@ const ALLOWED_ADDRESS: u32 = 0x0a000202;
 
 public data Profile [copy] {
     case Single;
+    case Pair;
     case Linked;
     case Events;
 }
@@ -33,6 +35,7 @@ public data Profile [copy] {
 data Exchange [copy] {
     case Dns;
     case Stream;
+    case Pair;
     case Landing;
     case Page;
     case Theme;
@@ -71,6 +74,7 @@ public machine run(
     let online: bool8 = blocks? |nic|::acquire(g, device, @mutable session.link, end);
     let resolved: bool8 = online && (blocks? exchange(g, device, @mutable session, Exchange::Dns));
     let ok: bool8 = resolved && match profile {
+        Profile::Pair -> blocks? exchange(g, device, @mutable session, Exchange::Pair),
         Profile::Single -> blocks? exchange(g, device, @mutable session, Exchange::Stream),
         Profile::Events -> {
             let started: bool8 = blocks? exchange(g, device, @mutable session, Exchange::Subscribe);
@@ -178,7 +182,7 @@ machine exchange(
     session.bound.listener = PROVIDER;
     session.bound.flow = 0;
     mutable message: |channel|::Message;
-    mutable socket: |pump|::Operation;
+    mutable job: |pair|::Job;
     let connected: bool8 = blocks? command(g, session, |control|::OPEN, true);
     session.flow = session.bound.flow;
     session.pages = 0;
@@ -188,10 +192,13 @@ machine exchange(
         |rpc|::Event::Message { flow } -> flow == session.flow,
         _ -> false
     };
-    let opened: bool8 = accepted && allowed(session) && begin(session, @mutable socket, operation, @message, |clock|::ms(|clock|::ticks(g)));
-    let done: bool8 = opened && (blocks? drive(g, device, session, @mutable socket, 500000));
+    let opened: bool8 = accepted && allowed(session) && begin(session, @mutable job, operation, @message, |clock|::ms(|clock|::ticks(g)));
+    let done: bool8 = opened && (blocks? drive(g, device, session, @mutable job, 500000));
     let now: u64 = |clock|::ms(|clock|::ticks(g));
-    let released: bool8 = |pump|::finish(@mutable session.link, @socket, session.bytes, now);
+    let released: bool8 = match job.paired {
+        true -> |pair|::finish(@mutable session.link, @job, session.bytes, session.pages, now),
+        false -> |pump|::finish(@mutable session.link, @job.first, session.bytes, now)
+    };
     let closed: bool8 = done && released && (blocks? command(g, session, |control|::CHECK, true)) && (blocks? command(g, session, |control|::CLOSE, true))
         && session.bound.flow == 0 && (blocks? command(g, session, |control|::CHECK, false));
     let retired: bool8 = |service|::revoke(@mutable session.broker, POLICY_OWNER, root, session.bound.reach) && |service|::send(
@@ -206,7 +213,7 @@ machine exchange(
     |service|::disconnect(@mutable session.broker, POLICY_OWNER);
     match released && retired && !done && (operation in Exchange::Dns) {
         true ->
-            match |dns|::action(@socket.question, now) {
+            match |dns|::action(@job.first.question, now) {
                 |dns|::Action::Expired -> |clock|::report(g, "Network DNS deadline reached and socket released\n"),
                 |dns|::Action::Limited -> |clock|::report(g, "Network DNS input limit reached and socket released\n"),
                 _ -> {}
@@ -222,7 +229,7 @@ machine exchange(
 
 machine begin(
     session: @mutable Session,
-    socket: @mutable |pump|::Operation,
+    job: @mutable |pair|::Job,
     operation: Exchange,
     message: @|channel|::Message,
     now: u64
@@ -241,6 +248,7 @@ machine begin(
             Exchange::Landing -> 41675,
             Exchange::Page -> 41673,
             Exchange::Stream -> 41673,
+            Exchange::Pair -> 41711,
             Exchange::Theme -> 41672,
             Exchange::Validate -> 41670,
             Exchange::Mark -> 41671,
@@ -256,9 +264,10 @@ machine begin(
     };
     let ok: bool8 = match {
         address != ALLOWED_ADDRESS || length == 0 || length > 1200 || !|nic|::valid(@mutable session.link, now) -> false,
-        operation in Exchange::Dns -> |pump|::begin(@mutable session.link, socket, route_binding, false, @message.bytes[..length], now),
+        (operation in Exchange::Pair) && length > 4 -> |pair|::begin(@mutable session.link, job, route_binding, @message.bytes[4..length], now),
+        operation in Exchange::Dns -> |pump|::begin(@mutable session.link, @mutable job.first, route_binding, false, @message.bytes[..length], now),
         web && length > 4 && authorized(operation, @message.bytes[4..length]) ->
-            |pump|::begin(@mutable session.link, socket, route_binding, true, @message.bytes[4..length], now),
+            |pump|::begin(@mutable session.link, @mutable job.first, route_binding, true, @message.bytes[4..length], now),
         _ -> false
     };
     ok
@@ -272,6 +281,7 @@ machine authorized(
 ) -> bool8 {
     transition operation {
         Exchange::Dns -> false,
+        Exchange::Pair -> false,
         Exchange::Subscribe ->
             |slice|::bytes_equal(
                 request,
@@ -305,7 +315,7 @@ machine drive(
     g: @|kernel|::Gate,
     device: u64,
     session: @mutable Session,
-    socket: @mutable |pump|::Operation,
+    job: @mutable |pair|::Job,
     fuel: u64
 ) -> bool8
     blocks?
@@ -314,16 +324,15 @@ machine drive(
     let now: u64 = |clock|::ms(|clock|::ticks(g));
     mutable message: |channel|::Message;
     let active: bool8 = fuel > 0 && allowed(session) && |nic|::valid(@mutable session.link, now);
-    let ok: bool8 = active && (blocks? |pump|::step(g, device, @mutable session.link, socket, @mutable message, now)) && (message.size == 0 || (blocks? deliver(
-        g,
-        session,
-        socket.web,
-        @mutable message
-    )));
+    let progressed: bool8 = active && match job.paired {
+        true -> blocks? |pair|::step(g, device, @mutable session.link, job, @mutable message, now),
+        false -> blocks? |pump|::step(g, device, @mutable session.link, @mutable job.first, @mutable message, now)
+    };
+    let ok: bool8 = progressed && (message.size == 0 || (blocks? deliver(g, session, job.first.web, @mutable message)));
     transition {
         !ok || fuel == 0 -> false,
-        socket.complete -> true,
-        _ -> blocks? drive(g, device, session, socket, fuel - 1)
+        job.first.complete && (!job.paired || job.second.complete) -> true,
+        _ -> blocks? drive(g, device, session, job, fuel - 1)
     }
 }
 
