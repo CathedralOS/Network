@@ -26,7 +26,7 @@ decoder requires a client role, it assumes A.
 | HTTP/2 | [Frame and header block assembly](h2_timeline.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
 | DNS | [Length-prefixed messages and reply tracking](dns_timeline.omg) | [Reordering and ambiguous replies](tests/dns.omg) |
 | MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg) | [Version refusal and partial packets](tests/mqtt.omg) |
-| WebSocket | [HTTP upgrade and frame state](ws_timeline.omg) | [Early data and fragmented messages](tests/websocket.omg) |
+| WebSocket | [HTTP upgrade and frame state](ws_timeline.omg), [message catalog](ws_messages.omg) | [Early data and fragmented messages](tests/websocket.omg) |
 | Server-sent events | [GET, response headers and incremental dispatch](sse.omg) | [ID persistence, split chunks and EOF](tests/sse.omg) |
 
 Run `make check-analysis/streams` from the repository root for all
@@ -255,6 +255,23 @@ heuristic as the ordinary observer. Neither channel authenticates the
 peer. Check both per-direction statuses on exhaustion. An invalid frame
 in one WebSocket direction does not authorize skipping ahead in that
 direction or suppress valid evidence in the other.
+
+## Complete WebSocket messages
+
+Use [ws_messages.index](ws_messages.omg) to validate both closed
+directions through the same HTTP upgrade and frame cursors. Only
+`OK` authorizes reading the first `count` rows. A bad suffix or an
+unfinished message in either direction clears the count. The caller supplies
+a slice of message rows. A full slice returns `LIMIT` on the next data
+message. The CLI budgets 4096 rows. The catalog records A before B.
+
+A row's half-open `start..stop` range includes the headers and masks of
+its data frames and any intervening control frames. `length` counts
+data bytes only. Pass that sender's unchanged TCP bytes and a scratch
+slice of at least `length` bytes to `copy`. It rechecks fragmentation,
+frame roles and lengths while applying each mask separately. A false
+result invalidates the scratch bytes. The [command guide](../../tools/inspect/guides/applications.md#export-websocket-messages)
+explains packet attribution and output privacy.
 
 ## Streaming WebSocket frames
 

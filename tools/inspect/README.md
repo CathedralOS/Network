@@ -48,6 +48,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Query HTTP, TLS, DNS, MQTT or WebSocket across conversations | `--decode NAME PORT` | [Stream events](guides/events.md) |
 | Inspect server-sent events in an open HTTP response | `--decode sse PORT` | [EventSource records](guides/events.md#query-server-sent-events) |
 | Match a proxy reply to the TLS records in its tunnel | `--decode proxy PORT` | [CONNECT and TLS](guides/events.md#query-connect-and-tls) |
+| Extract a complete WebSocket message | `--follow FIRST --websocket --messages` | [WebSocket messages](guides/applications.md#export-websocket-messages) |
 | List or export HTTP/1 and HTTP/2 responses | `--follow FIRST --objects` | [HTTP objects](guides/objects.md) |
 
 Check the [exit code](#exit-codes) and any summary before relying on a
@@ -108,6 +109,8 @@ the stored representation.
 | 17 | Invalid or incomplete compressed representation |
 | 18 | Capture changed between reads during flow or exchange export |
 | 19 | Selected DNS exchange is incomplete, invalid or ambiguous |
+| 20 | Incomplete, invalid or unsupported application message stream |
+| 21 | Message number outside the application catalog |
 
 Diagnostics go to standard error. A late error can leave earlier complete lines on standard output. Check the process exit code before treating a result as complete.
 
