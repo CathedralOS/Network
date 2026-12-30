@@ -1,0 +1,359 @@
+// Passive cleartext HTTP/2 frame timeline. Keep one directional compression
+// context until FIN. A lost HPACK context never disables outer framing.
+use ordered.omg as order;
+use selected.omg;
+use h2_sections.omg as section;
+use {network_http2}/frame.omg;
+use {network_http2}/hpack.omg as hp;
+use {omega}/language/core/collections/slice.omg;
+
+public data Sender {
+    tcp: |order|::State;
+    client: bool8;
+    start: u64;
+    number: u64;
+    offset: u64;
+    slot: u64;
+}
+
+public data Scratch {
+    claimed: bool8;
+    bytes: [u8; 16393];
+    used: u64;
+    state: |frame|::State;
+    coder: |hp|::Context;
+    block: [u8; 16384];
+    size: u64;
+    first: u64;
+    pushed: bool8;
+}
+
+public data Batch {
+    packet: u64;
+    length: u64;
+    at: u64;
+}
+
+public data Event [copy] {
+    ready: bool8;
+    number: u64;
+    start: u64;
+    offset: u64;
+    frame: |frame|::Frame;
+    outcome: u8;
+    first: u64;
+    count: u64;
+    method: u8;
+    status: u64;
+    declared: bool8;
+    length: u64;
+    table_size: u64;
+    trailers: bool8;
+}
+
+public machine status(
+    s: @Sender,
+    pool: @[Scratch]
+) -> u8 {
+    let key: u64 = s.slot;
+    let partial: bool8 = key > 0 && key <= pool.length && (!pool[key - 1].state.settings || pool[key - 1].used != 0 || pool[key - 1].state.continuation != 0);
+    |order|::final_status(@s.tcp, partial)
+}
+
+machine acquire(
+    pool: @mutable [Scratch],
+    i: u64
+) -> u64
+    terminates by pool.length -| i
+{
+    let free: bool8 = i < pool.length && !pool[i].claimed;
+    match free && i < pool.length {
+        true -> {
+            mutable state: |frame|::State;
+            mutable coder: |hp|::Context;
+            pool[i].claimed = true;
+            pool[i].state = move state;
+            pool[i].coder = move coder;
+            pool[i].used = 0;
+            pool[i].size = 0;
+            pool[i].pushed = false;
+        },
+        false -> {}
+    };
+    transition {
+        i >= pool.length -> 0,
+        free -> i + 1,
+        _ -> acquire(pool, i + 1)
+    }
+}
+
+machine close(
+    s: @mutable Sender,
+    pool: @mutable [Scratch]
+) {
+    let key: u64 = s.slot;
+    match key > 0 && key <= pool.length {
+        true -> {
+            match status(s, pool) == |order|::PARTIAL {
+                true -> {
+                    s.tcp.status = |order|::PARTIAL;
+                },
+                false -> {}
+            };
+            pool[key - 1].claimed = false;
+        },
+        false -> {}
+    };
+    s.slot = 0;
+}
+
+public machine reset(
+    s: @mutable Sender,
+    pool: @mutable [Scratch]
+) {
+    match s.tcp.status <= |order|::RUNNING && !s.tcp.fin {
+        true -> {
+            s.tcp.status = |order|::RESET;
+            close(s, pool);
+        },
+        false -> {}
+    };
+}
+
+public machine begin(
+    s: @mutable Sender,
+    pool: @mutable [Scratch],
+    seg: |order|::Segment,
+    length: u64,
+    client: bool8
+) -> Batch {
+    let fresh: bool8 = s.tcp.status == 0;
+    let data: bool8 = |order|::accept(@mutable s.tcp, seg, length);
+    match {
+        fresh -> {
+            s.client = client;
+        },
+        s.client != client -> {
+            s.tcp.status = |order|::INVALID;
+        },
+        _ -> {}
+    };
+    match data && s.slot == 0 && s.tcp.status == |order|::RUNNING {
+        true -> {
+            s.slot = acquire(pool, 0);
+            match s.slot == 0 {
+                true -> {
+                    s.tcp.status = |order|::LIMIT;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match s.tcp.status >|order|::RUNNING || (s.tcp.fin && !data) {
+        true -> close(s, pool),
+        false -> {}
+    };
+    mutable batch: Batch;
+    batch.packet = seg.packet;
+    batch.length = match data {
+        true -> length,
+        false -> 0
+    };
+    move batch
+}
+
+public machine next(
+    s: @mutable Sender,
+    pool: @mutable [Scratch],
+    samples: @mutable [|selected|::Sample],
+    b: @mutable Batch,
+    payload: @[u8]
+) -> Event {
+    |selected|::clear(samples);
+    let key: u64 = s.slot;
+    let e: Event = match {
+        s.tcp.status != |order|::RUNNING || b.at >= b.length -> Event { .. },
+        payload.length != b.length || key == 0 || key > pool.length -> {
+            s.tcp.status = |order|::INVALID;
+            Event { .. }
+        },
+        _ -> read(s, @mutable pool[key - 1], samples, b, payload)
+    };
+    match s.tcp.status >|order|::RUNNING || (s.tcp.fin && b.at == b.length) {
+        true -> close(s, pool),
+        false -> {}
+    };
+    e
+}
+
+machine fill(
+    slot: @mutable Scratch,
+    b: @mutable Batch,
+    payload: @[u8],
+    need: u64
+) -> bool8 {
+    let count: u64 = need -| slot.used;
+    let left: u64 = payload.length -| b.at;
+    let n: u64 = match count <= left {
+        true -> count,
+        false -> left
+    };
+    let ok: bool8 = need <= 16393 && |slice|::copy_bytes_range(payload, @mutable slot.bytes[..], b.at, slot.used, n);
+    match ok {
+        true -> {
+            slot.used = slot.used +| n;
+            b.at = b.at +| n;
+        },
+        false -> {}
+    };
+    ok && slot.used == need
+}
+
+machine read(
+    s: @mutable Sender,
+    slot: @mutable Scratch,
+    samples: @mutable [|selected|::Sample],
+    b: @mutable Batch,
+    payload: @[u8]
+) -> Event {
+    match s.client && s.offset == 0 && fill(slot, b, payload, 24) {
+        true -> {
+            match |slice|::bytes_equal(@slot.bytes[..24], "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") {
+                true -> {
+                    s.offset = 24;
+                    slot.used = 0;
+                },
+                false -> {
+                    s.tcp.status = |order|::INVALID;
+                }
+            };
+        },
+        false -> {}
+    };
+    match slot.used == 0 && b.at < b.length {
+        true -> {
+            s.start = b.packet;
+        },
+        false -> {}
+    };
+    let e: Event = match {
+        s.tcp.status != |order|::RUNNING || b.at >= b.length -> Event { .. },
+        slot.used < 9 && !fill(slot, b, payload, 9) -> Event { .. },
+        _ -> {
+            let n: u64 = 9 + (slot.bytes[0] as u64) * 65536 + (slot.bytes[1] as u64) * 256 + (slot.bytes[2] as u64);
+            match {
+                n > 16393 -> {
+                    s.tcp.status = |order|::LIMIT;
+                    Event { .. }
+                },
+                !fill(slot, b, payload, n) -> Event { .. },
+                _ -> {
+                    let f: |frame|::Frame = |frame|::next(@mutable slot.state, @slot.bytes[..n], s.client, 16384);
+                    match f.status == |frame|::OK {
+                        false -> {
+                            s.tcp.status = |order|::INVALID;
+                            Event { .. }
+                        },
+                        true -> {
+                            s.number = s.number +| 1;
+                            mutable event: Event = Event {
+                                ready: true,
+                                number: s.number,
+                                start: s.start,
+                                offset: s.offset,
+                                frame: f,
+                                ..
+                            };
+                            s.offset = s.offset +| n;
+                            slot.used = 0;
+                            match f.kind == 1 || f.kind == 5 || f.kind == 9 {
+                                true -> header(slot, samples, @mutable event, s.client),
+                                false -> {}
+                            };
+                            event
+                        }
+                    }
+                }
+            }
+        }
+    };
+    e
+}
+
+machine header(
+    slot: @mutable Scratch,
+    samples: @mutable [|selected|::Sample],
+    e: @mutable Event,
+    client: bool8
+) {
+    let f: |frame|::Frame = e.frame;
+    match f.kind != 9 {
+        true -> {
+            slot.first = e.start;
+            slot.pushed = f.kind == 5;
+        },
+        false -> {}
+    };
+    e.first = slot.first;
+    let n: u64 = slot.size +| f.size;
+    match {
+        slot.coder.failed -> {
+            e.outcome = 4;
+        },
+        n > 16384 || !|slice|::copy_bytes_range(@slot.bytes[..], @mutable slot.block[..], f.start, slot.size, f.size) -> {
+            slot.coder.failed = true;
+            e.outcome = |hp|::LIMIT;
+        },
+        !f.end_headers -> {
+            slot.size = n;
+        },
+        _ -> {
+            slot.size = 0;
+            mutable block: |hp|::Block;
+            e.outcome = |hp|::decode(@mutable slot.coder, @slot.block[..n], @mutable block);
+            match e.outcome == |hp|::OK {
+                true -> {
+                    e.count = block.count;
+                    e.table_size = slot.coder.used;
+                    inspect(e, @block, samples, client || slot.pushed);
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine inspect(
+    e: @mutable Event,
+    b: @|hp|::Block,
+    samples: @mutable [|selected|::Sample],
+    client: bool8
+) {
+    let h: |section|::Section = |section|::read(b, client, false);
+    match h.valid {
+        false -> {
+            let trailer: |section|::Section = |section|::read(b, client, true);
+            e.trailers = trailer.valid;
+            match !trailer.valid {
+                true -> {
+                    e.outcome = 5;
+                },
+                false -> {}
+            };
+        },
+        true -> {
+            e.status = match client {
+                true -> 0,
+                false -> h.metadata.status as u64
+            };
+            e.method = h.method;
+            e.declared = h.metadata.declared;
+            e.length = h.metadata.length;
+            match client && samples.length == 1 {
+                true -> |selected|::pseudo(@mutable samples[0], @b.bytes[..], h.host_span, h.path_span),
+                false -> {}
+            };
+        }
+    };
+}
