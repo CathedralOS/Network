@@ -76,6 +76,11 @@ inspect:
 	grep -Fq '"start_packet":12,"end_packet":13,"header":5,"payload":3,"content_type":23' build/tls-stream.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/fragments.pcapng --reassemble </dev/null >build/fragments.jsonl
 	cmp tools/inspect/fragments.jsonl build/fragments.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fragments.pcapng --reassemble --where 'dns.id=0x1234 && ipv6.destination.length=8' </dev/null >build/selected-fragments.jsonl
+	test "$$(wc -l <build/selected-fragments.jsonl)" = 3
+	grep -Fq '"kind":"fragment_source","packet":6,"source":5' build/selected-fragments.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fragments.pcapng --reassemble --where 'ipv6.fragment_more=true' </dev/null >build/stripped-fragment-header.jsonl
+	test ! -s build/stripped-fragment-header.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --tree --where "dns.answer.ttl >= 300" </dev/null >build/tree.jsonl
 	grep -Fq '"name":"dns.answer","parent":5,"offset":72,"file_offset":"200"' build/tree.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --stats --where dns.answer.ttl </dev/null >build/stats.jsonl
