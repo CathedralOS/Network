@@ -377,6 +377,12 @@ requires TCP state. A positive flag such as `tcp.analysis.zero_window`
 is absent unless observed. The [TCP guide](../../tools/inspect/guides/tcp.md#tcp-segments-across-conversations)
 shows how packet and segment fields compose.
 
+Use `tcp.analysis.repeated_bytes>0` to find payload positions captured
+again, or `tcp.analysis.filled_bytes>0` for positions filling earlier
+holes. A single packet can match both. Include
+`|| tcp.analysis.coverage_unknown` to retain observations missing
+[coverage counts](../../tools/inspect/guides/tcp.md#payload-coverage).
+
 ### Response durations
 
 `http.time` and `dns.time` compare the elapsed seconds between paired

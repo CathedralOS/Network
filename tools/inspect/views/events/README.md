@@ -8,6 +8,7 @@ columns apply to this protocol. Its `dispatch` binds one
 The reader allocates separate pages for reporting state and the
 [conversation index](../../../../analysis/conversations/listing.omg).
 The `tcp` profile also maps [sequence histories](../../../../analysis/tcp/sequence.omg)
+and [payload coverage](../../../../analysis/tcp/coverage.omg)
 in groups of 64 flows. Its `--flows N` option sizes both tables. The
 reader releases all three allocations on success or error. Its
 `--tcp` shortcut selects all ports. Both paths keep ACK-only packets

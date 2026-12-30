@@ -126,6 +126,36 @@ queues can leave most pages of a zeroed allocation untouched. Each
 sender still gets the full 64-entry capacity. To follow the hosted
 path, start with [the TCP adapter](../../tools/inspect/views/events/tcp.omg).
 
+## Payload sequence coverage
+
+Use [coverage.omg](coverage.omg) to distinguish earlier data filling a
+hole from positions already captured. Maintain a fresh `Tracker` per
+sender and call `observe(@mutable sender, @segment)` on each
+[sequence event](sequence.omg) in capture order, before filtering.
+
+| Result | Meaning |
+| --- | --- |
+| `Measured` | `fresh + repeated` equals captured payload length. `filled` is the part of `fresh` inside earlier holes. `missing` gives the new hole total. |
+| `Control` | No payload positions to measure on a pure ACK or empty reset. |
+| `Unknown` | Ambiguous serial order, invalid data, inconsistent opening or closing boundary, or unavailable history after reset. |
+| `Limit` | The union would need more than eight disjoint spans. |
+
+A SYN establishes the first data position. A FIN marks the end. Neither
+contributes payload bytes. With a midstream start the known extent begins
+at the earliest observed position, which may move left on a late segment.
+Declared data advances the upper bound, even if capture ended inside the
+segment. Only captured positions enter the union. Thus later data may
+fill a hole caused by snap length, reordering or a missed packet.
+
+The tracker unwraps each sequence around the highest declared payload
+edge, assuming successive displacements inside a TCP half-space. Ordinary
+sequence wrap is supported. An exact half-space displacement cannot be
+ordered. A capture missing a complete sequence cycle can conceal wrap,
+and tuple reuse requires a new tracker. `Unknown` and `Limit` withhold
+further measurements for that sender. No payload is retained or compared.
+For conflicting contents use [byte reassembly](reassemble.omg).
+See [tests](coverage_tests.omg) and [CLI examples](../../tools/inspect/guides/tcp.md#payload-coverage).
+
 ## TCP clocks and selective acknowledgments
 
 [feedback.omg](feedback.omg) adds optional evidence to a sequence

@@ -7,6 +7,7 @@ Start with the first observed packet number of a [conversation](../../../analysi
 - [Conversations and TCP evidence](#conversations-and-tcp-evidence)
 - [Initial round-trip time](#initial-round-trip-time)
 - [TCP segments across conversations](#tcp-segments-across-conversations)
+- [Payload coverage](#payload-coverage)
 - [Timestamps and selective ACKs](#timestamps-and-selective-acks)
 - [TCP sequence and ACK analysis](#tcp-sequence-and-ack-analysis)
 - [Binary TCP export](#binary-tcp-export)
@@ -180,13 +181,49 @@ The second command keeps eight identities and space for sixteen
 distinct selected values. A budget of seven flows would omit the
 requested port. `--capacity` sizes the value table independently.
 
-On Linux x86-64 the default reserves about 27 MiB. The maximum reserves
-about 6.8 GiB of address space. The [sequence observer](../../../analysis/tcp/#sequence-and-cumulative-ack-evidence)
+On Linux x86-64 TCP analysis reserves about 29 MiB by default and
+7.1 GiB at the maximum. This includes 352 bytes per flow for both
+coverage trackers. Packet inspection without TCP analysis avoids these
+tables. The [sequence observer](../../../analysis/tcp/#sequence-and-cumulative-ack-evidence)
 groups histories by depth so connections with a few unacknowledged
 segments touch fewer pages. Busy flows can use the entire reservation.
 Allocation refusal returns exit 4 before the TSV heading or input scan.
 See the [million-flow check](../../../tests/benchmarks/capture/#tcp-ack-evidence-at-scale)
 for memory and timing results.
+
+## Payload coverage
+
+A segment behind the previous edge can supply missing data, repeat
+earlier positions, or do both. Use `--tcp` to measure captured positions
+before deciding which stream to inspect in detail.
+
+```sh
+gzip -dc tests/differential/stalled.pcap.gz > build/stalled.pcap
+build/inspect/inspect build/stalled.pcap --tcp --tsv tcp.analysis.new_bytes,tcp.analysis.repeated_bytes,tcp.analysis.filled_bytes --where 'tcp.analysis.repeated_bytes>0'
+build/inspect/inspect build/stalled.pcap --tcp --interval 1 --where 'tcp.analysis.repeated_bytes>0 || tcp.analysis.coverage_unknown'
+```
+
+Packet 69 repeats 1,024 positions. The summary counts 160,000 new
+positions across the trace. Inspect `coverage_unknown` and `coverage_limit`
+before using totals. The second command counts the completing packets in
+each selected [interval](statistics.md#event-intervals).
+
+| Field | Per-sender meaning |
+| --- | --- |
+| `tcp.analysis.new_bytes` | Captured payload positions observed for the first time |
+| `tcp.analysis.repeated_bytes` | Positions already captured, even if their bytes differ |
+| `tcp.analysis.filled_bytes` | New positions inside earlier holes |
+| `tcp.analysis.missing_bytes` | Unobserved positions in the declared extent after this segment |
+| `tcp.analysis.coverage_unknown` | Counts unavailable because the sender history is uncertain or full |
+| `tcp.analysis.coverage_limit` | More than eight disjoint spans needed |
+
+SYN and FIN can establish boundaries. A pure ACK has no coverage counts.
+An ambiguous sequence, invalid boundary or exhausted span budget withholds
+all later measurements for that sender. The summary counts affected
+observations, including those hidden by the filter. Other evidence
+remains available. Holes can arise from a short capture or reordering.
+Coverage cannot identify the cause or compare payload contents. See
+[tracking assumptions](../../../analysis/tcp/#payload-sequence-coverage).
 
 ## Timestamps and selective ACKs
 
