@@ -19,3 +19,11 @@ other unsupported types preserve the common fields.
 Run `omega build --compare-tests --build-dir build/icmp protocols/icmp/build.omg`
 for both echo checksums, address mismatch, error envelopes and short
 or unsupported input.
+
+For the RFC 4884 error types, `original_length` converts the Original
+Datagram Field length from 32-bit words (IPv4 destination unreachable,
+time exceeded and parameter problem) or 64-bit words (IPv6 destination
+unreachable and time exceeded) to bytes. Zero means no explicit length.
+The value includes padding and is untrusted. Validate it against available
+bytes before slicing. The [offline inspector](../../analysis/packet/decode/quotes.omg)
+uses this boundary and the quoted IP length without interpreting extensions.

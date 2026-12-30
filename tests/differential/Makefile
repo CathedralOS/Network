@@ -192,3 +192,11 @@ compare:
 	timeout 10 $(INSPECT) $(D)/ndp.pcap --tsv icmp.type,ndp.option.type --where 'ndp && ((ndp.prefix=2001:db8::/32 && ndp.prefix.autonomous=true) || (ndp.target=fe80::2 && ndp.target_mac=02:00:00:00:00:02))' >$(D)/ndp.actual.tsv
 	tail -n +2 $(D)/ndp.actual.tsv | diff -u $(D)/ndp.reference.tsv -
 	test "$$(wc -l <$(D)/ndp.reference.tsv)" = 2
+	timeout 10 $(TSHARK) -n -r $(SRC)/icmp-quotes.pcap -o tcp.relative_sequence_numbers:FALSE -T fields -e frame.number -e udp.srcport -e udp.dstport -e udp.length -e tcp.srcport -e tcp.dstport -e tcp.seq -e icmpv6.echo.sequence_number >$(D)/quotes.reference
+	timeout 10 $(INSPECT) $(SRC)/icmp-quotes.pcap --tsv icmp.quote.udp.src_port,icmp.quote.udp.dst_port,icmp.quote.udp.length,icmp.quote.tcp.src_port,icmp.quote.tcp.dst_port,icmp.quote.tcp.seq,icmp.quote.echo.sequence --where 'icmp.quote && !tcp && !udp && icmp.checksum_status=2 && frame.status=ok' >$(D)/quotes.actual
+	tail -n +2 $(D)/quotes.actual | diff -u $(D)/quotes.reference -
+	test "$$(wc -l <$(D)/quotes.reference)" = 4
+	timeout 10 $(TSHARK) -n -r $(SRC)/icmp-quotes.pcap -Y '(ip.dst==198.51.100.0/24 && tcp.dstport==443) || (ipv6.dst==2001:db8::53 && udp.dstport==443) || icmpv6.echo.identifier==0x1234' -T fields -e frame.number >$(D)/quoted-addresses.reference
+	timeout 10 $(INSPECT) $(SRC)/icmp-quotes.pcap --where '(icmp.quote.ipv4.dst=198.51.100.0/24 && icmp.quote.tcp.dst_port=443) || (icmp.quote.ipv6.dst=2001:db8::53 && icmp.quote.udp.dst_port=443) || icmp.quote.echo.identifier=0x1234' | jq -r .packet | diff -u $(D)/quoted-addresses.reference -
+	test "$$(wc -l <$(D)/quoted-addresses.reference)" = 3
+	timeout 10 $(INSPECT) $(SRC)/icmp-quotes.pcap --conversations | jq -es 'length==1 and .[0].conversations==0 and .[0].skipped_packets==4'

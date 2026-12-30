@@ -49,6 +49,12 @@ def normalize($name):
     if ($values | length) == 0 then .
     elif $name == "eth.type" then .[$name] = [$values[-1]]
     # The Packet Too Big fixture quotes a second IPv6 base header.
+    elif $name | startswith("icmp.quote.") then
+      if ($f["icmpv6.mtu"] | not) then .
+      elif ($values|length)!=2 then error("missing quoted IPv6 header")
+      elif $name=="icmp.quote.length" then .[$name]=[($values[1]|tonumber|.+40|tostring)]
+      elif $name=="icmp.quote.status" then .[$name]=[if ($values[0]|tonumber)>=48+($values[1]|tonumber) then "1" else "2" end]
+      else .[$name]=[$values[1]] end
     elif $f["icmpv6.mtu"] and ($name | startswith("ipv6.")) then .[$name] = [$values[0]]
     else .[$name] = $values end))
 }

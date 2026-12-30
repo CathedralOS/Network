@@ -629,3 +629,23 @@ build/inspect/inspect tests/differential/ndp.pcap --tsv ndp.mtu,ndp.prefix.valid
 [Neighbor and router discovery](../../analysis/packet/) retain ICMPv6
 checksum status and include repeated options in wire order. Presence
 alone confers no trust in an advertisement.
+
+## ICMP errors and quoted flows
+
+Select a reported PMTU problem and examine the original flow's ports
+without treating the error as a TCP or UDP packet.
+
+```sh
+build/inspect/inspect tests/differential/icmp-quotes.pcap --tsv icmp.mtu,icmp.quote.length,icmp.quote.udp.dst_port --where 'icmp.mtu && icmp.quote.status=short'
+build/inspect/inspect tests/differential/icmp-quotes.pcap --tree --where 'icmp.quote.ipv4.dst=198.51.100.0/24 && icmp.quote.tcp.dst_port=443'
+build/inspect/inspect tests/differential/icmp-quotes.pcap --where 'icmp.quote.ipv6.dst=2001:db8::53 && icmp.quote.echo.identifier=0x1234'
+```
+
+The [quote reader](../../analysis/packet/README.md#quoted-datagrams-in-icmp-errors)
+records one child with its own status. The shortened original datagram
+inside a complete error can expose ports or an initial TCP sequence even
+when `frame.status=ok` and `icmp.quote.status=short`. A bare
+`icmp.quote` tests quote presence. Status accepts the same names as
+`frame.status`. Address literals and prefixes are available on
+`icmp.quote.ipv4.src`, `icmp.quote.ipv4.dst`, `icmp.quote.ipv6.src`
+and `icmp.quote.ipv6.dst`.

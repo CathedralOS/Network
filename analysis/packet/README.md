@@ -49,6 +49,7 @@ selections carry no authority or guarantee of intent.
 | 200–212 | [NTPv4](../ntp/) first-byte flags, stratum, exponents, delay, dispersion, reference ID and four timestamps |
 | 220–233 | [STUN](../stun/) message header, transaction ID, decoded IPv4 or IPv6 mapping, error and fingerprint status |
 | 240–262 | ICMPv6 neighbor targets and flags, router advertisements, repeated ND options, MAC addresses, MTU and announced prefixes |
+| 270–292 | ICMP error quote status, inner IP fields, initial transport bytes and RFC 4884 original length |
 
 Use `field(@report, id, occurrence)` for a stable ID and zero-based occurrence.
 An absent field returns ID zero. Positions in the field array can change
@@ -196,3 +197,27 @@ profile decodes Ethernet-sized link-layer options. Addresses are pairs of
 network-order high and low words. The `ndp.target` and `ndp.prefix`
 predicates accept IPv6 literals and CIDR prefixes. Router and prefix
 lifetimes are seconds. Reachable and retransmission timers are milliseconds.
+
+## Quoted datagrams in ICMP errors
+
+[quotes.omg](decode/quotes.omg) emits a single `icmp.quote` child for the
+quoted IP prefix following a recognized error envelope. The child owns
+fields 270–291. Field 292, `icmp.original_length`, belongs to the outer
+ICMP header and reports a nonzero RFC 4884 length in bytes. Bounds use
+that length when present, the available ICMP payload, and the quoted IP
+length. A contradictory or too-small nonzero length marks the quote
+invalid. This reader does not interpret the extension objects.
+
+`icmp.quote.status` uses the same codes as the frame and describes the
+inner IP structure. A complete ICMP error commonly contains just a prefix,
+so an outer OK with a SHORT quote is expected. It can still expose complete
+fields from the first eight upper-layer bytes. `icmp.quote.hops` is TTL
+or Hop Limit. `icmp.quote.length` includes the IP header. The protocol
+number comes from the IPv4 Protocol octet or the last readable IPv6 Next
+Header. An incomplete extension never supplies transport fields.
+
+Inner transport values use distinct names and cannot set the frame's
+transport, fragment, application or flow state. Non-atomic fragments stop
+at IP. Nested error messages do not recurse. Observing addresses, sequence
+numbers, echo IDs and MTUs provides no authentication or correlation to
+local traffic. For validated feedback, see [path MTU](../../stack/pmtu/).
