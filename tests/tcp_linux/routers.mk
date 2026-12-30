@@ -4,7 +4,9 @@ SHELL := /bin/bash
 .ONESHELL:
 .DEFAULT_GOAL := replay
 OMEGA ?= omega
-.PHONY: run replay
+.PHONY: run replay handover
+
+include tests/tcp_linux/handover.mk
 
 define verify
 	set -euo pipefail
@@ -42,6 +44,8 @@ define verify
 	        }
 	    }
 	    END {
+	        if (profile=="lost") exit bad || datagrams || !primary || !backup || !probe || !withdraw || !unavailable || restore
+	        if (profile=="tcp") exit bad || datagrams || !primary || !backup || !probe || !withdraw || !restore || unavailable
 	        if (profile=="refused") exit bad || datagrams || !primary || !unknown || backup || !probe
 	        chosen=primary>0 && primary<probe && probe<confirmed[1] && backup>0 && backup<confirmed[1]
 	        switched=received[1]<withdraw && withdraw<confirmed[2]
@@ -54,14 +58,21 @@ define verify
 	' "$$summary"
 endef
 
-run:
+run handover:
 	@export DNSMASQ="$${DNSMASQ:-dnsmasq}" SOCAT="$${SOCAT:-socat}" DUMPCAP="$${DUMPCAP:-dumpcap}"
 	for tool in "$$DNSMASQ" "$$SOCAT" "$$DUMPCAP" tshark ip unshare; do command -v "$$tool" >/dev/null; done
 	test -x build/inspect/inspect
 	timeout 240 "$(OMEGA)" build --build-dir build/routers tests/tcp_linux/build.omg </dev/null
 	set -euo pipefail
 	export LC_ALL=C
-	for profile in live refused; do
+	profiles=(live refused)
+	if test "$@" = handover; then
+	    profiles=(tcp lost)
+	    export IP6TABLES="$${IP6TABLES:-ip6tables}"
+	    command -v "$$IP6TABLES" >/dev/null
+	    test -x /bin/dd
+	fi
+	for profile in "$${profiles[@]}"; do
 	export profile
 	PARENT=$$(readlink /proc/self/ns/net)
 	export PARENT
@@ -81,7 +92,9 @@ run:
 	test -z "$$routes" && test -z "$$routes6" || exit 1
 	ip link set lo up
 	ip -6 addr add 2001:db8:2::2/128 dev lo nodad
-	"$$STATION" --routers </dev/null >station.log 2>&1 &
+	entry=--routers
+	if test "$$profile" = tcp || test "$$profile" = lost; then entry=--handover; fi
+	"$$STATION" "$$entry" </dev/null >station.log 2>&1 &
 	station=$$!
 	cleanup() {
 	    jobs -pr >tasks.log
@@ -131,6 +144,13 @@ run:
 	    echo_pid=$$!
 	}
 	if test "$$profile" = live; then echo_once; fi
+	if test "$$entry" = --handover; then
+	    export XTABLES_LOCKFILE="$$PWD/xtables.lock"
+	    "$$IP6TABLES" -A INPUT -i router3 -s 2001:db8:1::1 -d 2001:db8:2::2 -p tcp --sport 48181 --dport 18181 \
+	        -m length --length 64 -m statistic --mode nth --every 100 --packet 0 -j DROP
+	    "$$SOCAT" -T40 'TCP6-LISTEN:18181,bind=[2001:db8:2::2],reuseaddr' 'EXEC:/bin/dd bs=1 count=12 status=none' </dev/null >echo.log 2>&1 &
+	    echo_pid=$$!
+	fi
 	advertise() {
 	    local nic="router$$1"
 	    LD_LIBRARY_PATH="$${DNS_LIB:-$${LD_LIBRARY_PATH:-}}" "$$DNSMASQ" --conf-file=/dev/null --no-daemon --log-dhcp --no-hosts --no-resolv --port=0 \
@@ -153,33 +173,45 @@ run:
 	    expected=40
 	else
 	    await_event 'Primary echoed one'
-	    wait "$$echo_pid"
+	    if test "$$profile" = live; then wait "$$echo_pid"; fi
 	    kill "$$primary"
 	    wait "$$primary"
 	    peer 3
 	    isolated 3
-	    echo_once
+	    if test "$$profile" = live; then echo_once; fi
 	    advertise 2 0
 	    primary=$$server_pid
 	    await_event 'Secondary echoed two'
-	    wait "$$echo_pid"
-	    kill "$$secondary"
-	    wait "$$secondary"
-	    isolated 3
-	    advertise 3 0
-	    secondary=$$server_pid
-	    await_event 'No route, no datagram'
-	    kill "$$primary"
-	    wait "$$primary"
-	    peer 2
-	    isolated 2
-	    echo_once
-	    advertise 2 2000
-	    primary=$$server_pid
-	    await_event 'Restored primary echoed end'
-	    wait "$$echo_pid"
-	    expected=0
+	    if test "$$profile" = live; then wait "$$echo_pid"; fi
+	    if test "$$profile" != tcp; then
+	        kill "$$secondary"
+	        wait "$$secondary"
+	        isolated 3
+	        advertise 3 0
+	        secondary=$$server_pid
+	    fi
+	    if test "$$profile" = lost; then
+	        await_event 'Unreachable after eight bytes each way, four queued bytes released'
+	        expected=60
+	    else
+	        if test "$$profile" = live; then await_event 'No route, no datagram'; fi
+	        kill "$$primary"
+	        wait "$$primary"
+	        peer 2
+	        isolated 2
+	        if test "$$profile" = live; then echo_once; fi
+	        advertise 2 2000
+	        primary=$$server_pid
+	        if test "$$profile" = live; then
+	            await_event 'Restored primary echoed end'
+	        else
+	            await_event 'One socket closed with 12 bytes each way and one four-byte retry'
+	        fi
+	        wait "$$echo_pid"
+	        expected=0
+	    fi
 	fi
+	if test "$$entry" = --handover; then "$$IP6TABLES" -nvxL INPUT >drops.log; fi
 	sleep .3
 	kill -INT "$$capture"
 	wait "$$capture"
@@ -192,6 +224,10 @@ run:
 	file="$$LABDIR/routers.pcap"
 	summary="$$LABDIR/inspect.tsv"
 	$(verify)
+	if test "$$profile" = tcp || test "$$profile" = lost; then
+	    $(verify_tcp)
+	    $(compare_tcp)
+	fi
 	timeout 10 tshark -r "$$file" -o udp.check_checksum:TRUE -Y 'udp || icmpv6.type in {134,135,136}' -Tfields \
 	    -e frame.number -e eth.src -e eth.dst -e icmpv6.type -e icmpv6.nd.ra.router_lifetime -e icmpv6.checksum.status \
 	    -e udp.srcport -e udp.dstport -e udp.checksum.status -e udp.payload </dev/null |
@@ -209,7 +245,7 @@ run:
 	        }
 	    ' >"$$LABDIR/tshark.tsv"
 	tail -n +2 "$$summary" | cmp - "$$LABDIR/tshark.tsv"
-	timeout 10 tshark -r "$$file" -Y 'udp && !((ipv6.src == 2001:db8:1::1 && ipv6.dst == 2001:db8:2::2) || (ipv6.src == 2001:db8:2::2 && ipv6.dst == 2001:db8:1::1))' \
+	timeout 10 tshark -r "$$file" -Y '(tcp || udp) && !((ipv6.src == 2001:db8:1::1 && ipv6.dst == 2001:db8:2::2) || (ipv6.src == 2001:db8:2::2 && ipv6.dst == 2001:db8:1::1))' \
 	    -Tfields -e frame.number </dev/null >"$$LABDIR/unexpected.tsv"
 	test ! -s "$$LABDIR/unexpected.tsv"
 	echo "PASS: router profile $$profile"
@@ -217,8 +253,11 @@ run:
 
 replay:
 	@inspect=build/inspect/inspect
-	for profile in live refused; do
+	for profile in live refused tcp lost; do
 	    file="tests/tcp_linux/routers-$$profile.pcap"
 	    summary="build/routers-$$profile.tsv"
 	    $(verify)
+	    if test "$$profile" = tcp || test "$$profile" = lost; then
+	        $(verify_tcp)
+	    fi
 	done

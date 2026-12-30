@@ -13,6 +13,9 @@ See [the IPv6 router lab](routers.md) to keep one UDP channel across
 two default route withdrawals and a restoration. A second run requires
 rejection of an unexpected router MAC before the first send.
 
+See [TCP over two routers](handover.md) for one connection across IPv6
+route changes, a dropped data segment and a wrap in sequence numbers.
+
 See [the lease lab](leases.md) for DHCP renewal, gateway failover and expiry.
 
 See [the listener lab](listener.md) to run several Linux clients against

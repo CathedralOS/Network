@@ -5,6 +5,10 @@ withdraws and restores two IPv6 default routes. The Linux kernel replies
 through the selected interface. The same experiment with an incorrect
 Ethernet source for the second router must stop before sending UDP.
 
+The [TCP handover](handover.md) uses the same two routers and one socket
+through loss and sequence wrap. The replay target below covers its two
+traces as well as the UDP pair.
+
 ## Follow the decisions
 
 | Event | Decision | Evidence |
