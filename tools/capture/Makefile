@@ -8,6 +8,10 @@ SRC := tools/capture
 .PHONY: check build denial
 
 check: build
+	@for args in "sender sender 192.0.2.1 443 2 1 --pcapng" "sender tap1 192.0.2.1 443 2 1" "sender any 192.0.2.1 443 2 1 --pcapng"; do \
+	  status=0; $(C) --pair $$args </dev/null >$(D)/invalid-device 2>$(D)/invalid-error || status=$$?; \
+	  test $$status = 2; test ! -s $(D)/invalid-device; \
+	done
 	@for args in "any 192.0.2.1" "lo 192.0.2.1" "recorder bad.test" "recorder 2001:db8::1/64"; do \
 	  status=0; $(C) --interface $$args 443 2 1 </dev/null >$(D)/invalid-device 2>$(D)/invalid-error || status=$$?; \
 	  test $$status = 2; test ! -s $(D)/invalid-device; \
@@ -62,7 +66,7 @@ build:
 	mkdir -p $(D)
 	timeout 120 $(OMEGA) --check --verify $(SRC)/build.omg </dev/null
 	timeout 120 $(OMEGA) build --compare-tests --build-dir $(D) $(SRC)/build.omg </dev/null >$(D)/checks.log 2>&1 || { cat $(D)/checks.log; exit 1; }
-	test "$$(grep -c 'passed on Psi interpreter, native; native/Psi comparison agrees' $(D)/checks.log)" = 6
+	test "$$(grep -c 'passed on Psi interpreter, native; native/Psi comparison agrees' $(D)/checks.log)" = 7
 
 # Only on an authorized isolated machine expected to deny capture.
 denial: build
@@ -107,4 +111,5 @@ isolated-ng: build
 
 .PHONY: isolated-device
 isolated-device: build
+	timeout 120 $(OMEGA) build --build-dir $(D)/inspect tools/inspect/build.omg </dev/null
 	$(MAKE) -f tools/capture/isolated.mk

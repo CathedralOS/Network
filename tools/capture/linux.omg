@@ -2,11 +2,9 @@
 // occupies two aligned machine words and pcap_stat contains three u32 counts.
 // All libpcap objects are released before this session returns.
 use policy.omg;
-use output.omg;
+use counters.omg;
 use {omega}/language/core/authority/process_authority.omg as io;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
-use {system}/time/time_host.omg as clock;
-use {system}/console/stderr.omg;
 
 public boundary trait InterfaceCapture {}
 public boundary trait PcapSession {}
@@ -165,17 +163,17 @@ boundary trait Pcap {
 }
 
 machine activate(
-    h: u64,
+    handle: u64,
     err: @mutable [u8; 256]
 ) -> i32
     reaches InterfaceCapture
 {
-    let settings: bool8 = Pcap::set_snaplen(h, 65535) == 0 && Pcap::set_timeout(h, 10) == 0 && Pcap::set_promisc(h, 0) == 0;
+    let settings: bool8 = Pcap::set_snaplen(handle, 65535) == 0 && Pcap::set_timeout(handle, 10) == 0 && Pcap::set_promisc(handle, 0) == 0;
     let active: i32 = match settings {
-        true -> Pcap::activate(h),
+        true -> Pcap::activate(handle),
         false -> -1
     };
-    let ready: bool8 = active == 0 && Pcap::setnonblock(h, 1, err) == 0;
+    let ready: bool8 = active == 0 && Pcap::setnonblock(handle, 1, err) == 0;
     transition {
         active == -8 -> 4,
         !ready -> 5,
@@ -183,358 +181,75 @@ machine activate(
     }
 }
 
-machine run(
+data Source {
+    handle: u64;
+    index: u32;
+    snap: i32;
+    program: [u64; 2];
+    compiled: bool8;
+    totals: |counters|::Counters;
+    known: bool8;
+    counts: [u32; 3];
+}
+
+// The caller always calls release, even after partial setup.
+machine prepare(
+    source: @mutable Source,
+    options: @|policy|::Options,
+    name: @[u8; 16]
+) -> i32
+    reaches PcapSession + InterfaceCapture + |files|::FilesystemContentRead
+{
+    mutable error: [u8; 256];
+    source.index = match options.live {
+        true -> Pcap::interface_index(name),
+        false -> 0
+    };
+    source.handle = match {
+        !options.live -> Pcap::open_offline(@options.path, @mutable error),
+        source.index == 0 -> 0,
+        _ -> Pcap::create(name, @mutable error)
+    };
+    let opened: i32 = match {
+        source.handle == 0 -> 3,
+        options.live -> activate(source.handle, @mutable error),
+        _ -> 0
+    };
+    transition {
+        opened != 0 -> opened,
+        _ -> install(source, options)
+    }
+}
+
+machine install(
+    source: @mutable Source,
     options: @|policy|::Options
 ) -> i32
-    reaches |io|::StandardError + |io|::StandardOutput + |clock|::TimeHost + PcapSession + InterfaceCapture + |files|::FilesystemContentRead
-    blocks?
-    terminates?
+    reaches PcapSession + InterfaceCapture
 {
-    mutable err: [u8; 256];
-    let h: u64 = match {
-        !options.live -> Pcap::open_offline(@options.path, @mutable err),
-        options.device_length == 0 || options.device_length >= 16 || Pcap::interface_index(@options.device) == 0 -> 0,
-        _ -> Pcap::create(@options.device, @mutable err)
-    };
-    let status: i32 = match h == 0 {
-        true -> 3,
-        false -> {
-            let opened: i32 = match options.live {
-                true -> activate(h, @mutable err),
-                false -> 0
-            };
-            let result: i32 = match opened == 0 {
-                true -> blocks? filtered(options, h),
-                false -> opened
-            };
-            Pcap::close(h);
-            result
-        }
-    };
-    status
-}
-
-machine filtered(
-    options: @|policy|::Options,
-    h: u64
-) -> i32
-    reaches |io|::StandardError + |io|::StandardOutput + |clock|::TimeHost + PcapSession + InterfaceCapture
-    blocks?
-    terminates?
-{
-    mutable program: [u64; 2];
-    let snap: i32 = Pcap::snapshot(h);
-    let ethernet: bool8 = Pcap::datalink(h) == 1 && snap > 0 && snap <= 262144;
-    let compiled: bool8 = ethernet && Pcap::compile(h, @mutable program, @options.expression, 1, 0xffffffff) == 0;
-    let status: i32 = match {
+    let handle: u64 = source.handle;
+    source.snap = Pcap::snapshot(handle);
+    let ethernet: bool8 = Pcap::datalink(handle) == 1 && source.snap > 0 && source.snap <= 262144;
+    source.compiled = ethernet && Pcap::compile(handle, @mutable source.program, @options.expression, 1, 0xffffffff) == 0;
+    let accepted: bool8 = source.compiled && (!options.live || Pcap::setfilter(handle, @source.program) == 0);
+    transition {
         !ethernet -> 5,
-        !compiled -> 6,
-        _ -> {
-            let accepted: bool8 = !options.live || Pcap::setfilter(h, @program) == 0;
-            let result: i32 = match accepted {
-                true -> blocks? export_packets(options, h, @program),
-                false -> 6
-            };
-            Pcap::freecode(@mutable program);
-            result
-        }
-    };
-    status
-}
-
-data Session {
-    ng: |output|::Stream;
-    input: u64;
-    output: u64;
-    deadline: u64;
-    limit: u64;
-    examined: u64;
-    written: u64;
-    live: bool8;
-    timed_out: bool8;
-    idle: u64;
-    rejected: u64;
-    late: u64;
-    failed: u64;
-    rate: u64;
-    dump_ticks: u64;
-    longest_dump: u64;
-    slow_dumps: u64;
-}
-
-// pcap_dump has no return value. A direct fwrite can fail before fflush
-// sees an empty buffer. Check the FILE's sticky error indicator as well.
-machine flushed(
-    d: u64
-) -> bool8
-    reaches |io|::StandardOutput
-{
-    let done: bool8 = Pcap::dump_flush(d) == 0;
-    let stream: u64 = Pcap::dump_file(d);
-    done && stream != 0 && Pcap::stream_error(stream) == 0
-}
-
-machine export_packets(
-    options: @|policy|::Options,
-    h: u64,
-    program: @[u64; 2]
-) -> i32
-    reaches |io|::StandardError + |io|::StandardOutput + |clock|::TimeHost + PcapSession + InterfaceCapture
-    blocks?
-    terminates?
-{
-    let stdout_name: [u8; 2] = [45, 0];
-    let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
-    let start: u64 = |clock|::TimeHost::monotonic_ticks();
-    let d: u64 = match options.ng {
-        true -> 0,
-        false -> Pcap::dump_open(h, @stdout_name)
-    };
-    let status: i32 = match {
-        !options.ng && d == 0 -> 7,
-        _ -> {
-            mutable s: Session;
-            s.live = options.live;
-            s.input = h;
-            s.output = d;
-            s.deadline = start +| (options.seconds *| rate);
-            s.rate = rate;
-            s.limit = options.limit;
-            let result: i32 = match {
-                rate == 0 || start == 0 -> 9,
-                options.ng && !|output|::start(@mutable s.ng, options, Pcap::snapshot(h)) -> 7,
-                _ -> blocks? capture(@mutable s, program, 1100000)
-            };
-            mutable counts: [u32; 3];
-            let known: bool8 = s.live && Pcap::stats(s.input, @mutable counts) == 0;
-            let done: bool8 = match options.ng {
-                true -> result != 0 || !s.live || |output|::finish(@mutable s.ng, s.written, known, @counts),
-                false -> {
-                    let ok: bool8 = flushed(d);
-                    Pcap::dump_close(d);
-                    ok
-                }
-            };
-            let code: i32 = match done {
-                true -> result,
-                false -> 7
-            };
-            statistics(@s, code, known, @counts);
-            code
-        }
-    };
-    status
-}
-
-machine capture(
-    s: @mutable Session,
-    program: @[u64; 2],
-    budget: u64
-) -> i32
-    reaches |io|::StandardOutput + |clock|::TimeHost + PcapSession
-    blocks?
-    terminates?
-{
-    let now: u64 = |clock|::TimeHost::monotonic_ticks();
-    let status: i32 = match {
-        s.written >= s.limit -> 0,
-        now == 0 || budget == 0 || s.examined >= 1000000 -> 9,
-        now >= s.deadline -> {
-            s.timed_out = true;
-            0
-        },
-        _ -> blocks? receive(s, program)
-    };
-    transition {
-        status != 1 || budget == 0 -> status,
-        _ -> blocks? capture(s, program, budget - 1)
+        !accepted -> 6,
+        _ -> 0
     }
 }
 
-machine receive(
-    s: @mutable Session,
-    program: @[u64; 2]
-) -> i32
-    reaches |io|::StandardOutput + |clock|::TimeHost + PcapSession
-    blocks?
-    terminates?
-{
-    // Both pointers belong to libpcap until the next read. Pass them
-    // back for filtering before an optional bounded copy for PCAPNG.
-    mutable header: u64;
-    mutable packet: u64;
-    let n: i32 = Pcap::next_ex(s.input, @mutable header, @mutable packet);
-    let now: u64 = |clock|::TimeHost::monotonic_ticks();
-    let status: i32 = match {
-        n == -2 && !s.live -> 0,
-        n == 0 && s.live -> {
-            s.idle = s.idle +| 1;
-            blocks? |clock|::TimeHost::sleep(1);
-            1
-        },
-        n != 1 || header == 0 || packet == 0 -> 8,
-        now == 0 -> 9,
-        now >= s.deadline -> {
-            s.timed_out = true;
-            s.late = 1;
-            0
-        },
-        _ -> {
-            s.examined = s.examined +| 1;
-            match Pcap::offline_filter(program, header, packet) != 0 {
-                false -> {
-                    s.rejected = s.rejected +| 1;
-                    1
-                },
-                true -> {
-                    let start: u64 = |clock|::TimeHost::monotonic_ticks();
-                    let code: i32 = match s.output == 0 {
-                        false -> {
-                            Pcap::dump(s.output, header, packet);
-                            match flushed(s.output) {
-                                true -> 1,
-                                false -> 7
-                            }
-                        },
-                        true -> record(@mutable s.ng, header, packet)
-                    };
-                    let elapsed: u64 = |clock|::TimeHost::monotonic_ticks() -| start;
-                    s.dump_ticks = s.dump_ticks +| elapsed;
-                    match elapsed > s.longest_dump {
-                        true -> {
-                            s.longest_dump = elapsed;
-                        },
-                        false -> {}
-                    };
-                    match elapsed *| 100 >= s.rate {
-                        true -> {
-                            s.slow_dumps = s.slow_dumps +| 1;
-                        },
-                        false -> {}
-                    };
-                    match code == 1 {
-                        true -> {
-                            s.written = s.written +| 1;
-                            1
-                        },
-                        false -> {
-                            s.failed = 1;
-                            code
-                        }
-                    }
-                }
-            }
-        }
-    };
-    status
-}
-
-machine record(
-    ng: @mutable |output|::Stream,
-    header: u64,
-    packet: u64
-) -> i32
-    reaches PcapSession + |io|::StandardOutput
-{
-    mutable words: [u64; 3];
-    let ready: bool8 = header != 0 && packet != 0 && Pcap::header(@mutable words, header, 24) != 0;
-    let n: u64 = words[2] & 0xffffffff;
-    let original: u64 = words[2] >> 32u64;
-    let result: i32 = match {
-        !ready || n > 262144 || n > ng.snap || n > original || !|output|::valid(words[0], words[1]) -> 8,
-        Pcap::data_bytes(@mutable ng.payload, packet, n) == 0 -> 8,
-        !|output|::packet(ng, words[0], words[1], n, original) -> 7,
-        _ -> 1
-    };
-    result
-}
-
-machine statistics(
-    s: @Session,
-    status: i32,
-    known: bool8,
-    counts: @[u32; 3]
+machine release(
+    source: @mutable Source
 )
-    reaches |io|::StandardError
+    reaches PcapSession
 {
-    |stderr|::ErrorConsole::write("{\"examined\":");
-    number(s.examined);
-    |stderr|::ErrorConsole::write(",\"written\":");
-    number(s.written);
-    match s.timed_out {
-        true -> |stderr|::ErrorConsole::write(",\"timed_out\":true"),
-        false -> |stderr|::ErrorConsole::write(",\"timed_out\":false")
-    };
-    match known {
-        true -> {
-            |stderr|::ErrorConsole::write(",\"received\":");
-            number(counts[0] as u64);
-            |stderr|::ErrorConsole::write(",\"dropped\":");
-            number(counts[1] as u64);
-            |stderr|::ErrorConsole::write(",\"interface_dropped\":");
-            number(counts[2] as u64);
-        },
-        false -> |stderr|::ErrorConsole::write(",\"received\":null,\"dropped\":null,\"interface_dropped\":null")
-    };
-    |stderr|::ErrorConsole::write(",\"stop\":\"");
-    let reason: @[u8] = match {
-        status == 7 -> "output_error",
-        status == 8 -> "input_error",
-        status != 0 -> "clock_or_work_limit",
-        s.timed_out -> "deadline",
-        s.written >= s.limit -> "packet_limit",
-        _ -> "eof"
-    };
-    |stderr|::ErrorConsole::write(reason);
-    |stderr|::ErrorConsole::write("\",\"idle_polls\":");
-    number(s.idle);
-    |stderr|::ErrorConsole::write(",\"rejected\":");
-    number(s.rejected);
-    |stderr|::ErrorConsole::write(",\"late_reads\":");
-    number(s.late);
-    |stderr|::ErrorConsole::write(",\"failed_packets\":");
-    number(s.failed);
-    |stderr|::ErrorConsole::write(",\"ticks_per_second\":");
-    number(s.rate);
-    |stderr|::ErrorConsole::write(",\"dump_ticks\":");
-    number(s.dump_ticks);
-    |stderr|::ErrorConsole::write(",\"longest_dump_ticks\":");
-    number(s.longest_dump);
-    |stderr|::ErrorConsole::write(",\"dumps_ge_10ms\":");
-    number(s.slow_dumps);
-    |stderr|::ErrorConsole::write_line("}");
-}
-
-machine number(
-    n: u64
-)
-    reaches |io|::StandardError
-{
-    mutable digits: [u8; 20];
-    let i: u64 = decimal(@mutable digits, n, 20);
-    match i <= 20 {
-        true -> |stderr|::ErrorConsole::write(@digits[i..]),
+    match source.compiled {
+        true -> Pcap::freecode(@mutable source.program),
         false -> {}
     };
-}
-
-machine decimal(
-    digits: @mutable [u8; 20],
-    n: u64,
-    i: u64
-) -> u64
-    requires i <= 20
-    terminates by i
-{
-    match i > 0 {
-        true -> {
-            digits[i - 1] = (48 + n % 10) as u8;
-        },
+    match source.handle != 0 {
+        true -> Pcap::close(source.handle),
         false -> {}
     };
-    transition {
-        i == 0 -> 0,
-        n < 10 -> i - 1,
-        _ -> decimal(digits, n / 10, i - 1)
-    }
 }
