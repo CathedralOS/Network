@@ -516,6 +516,30 @@ blocks on the ACK. Sequence coordinates and timestamps are raw wire
 values. A bare named flag tests field presence. Compare it to `true` or
 `false` to test its value.
 
+## HTTP/2 response objects
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/http2.pcap --follow 1 --http2 --objects
+build/inspect/inspect tools/inspect/fixtures/http2.pcap --follow 1 --http2 --object 2 >build/second.bin
+```
+
+Use a cleartext, prior-knowledge HTTP/2 connection with complete TCP
+evidence including both FINs. The catalog lists objects in request order.
+Select by the one-based `number`. The `stream` field is the HTTP/2 stream
+ID. In the example, object 2 belongs to stream 15. Catalog offsets are
+direction-relative, and the response interval may overlap other streams.
+
+Binary export concatenates the selected response's unpadded DATA payloads
+in wire order. It writes no headers, trailers or filenames. Content coding
+is preserved. Only extract authorized evidence and treat the output as
+untrusted binary data.
+
+The inspector checks the whole exchange before emitting the first row or
+byte. Missing peers, invalid frames or HPACK, inconsistent declared
+lengths, resets and unsupported HTTP semantics reject the whole catalog.
+See the [HTTP/2 object profile](../../analysis/streams/README.md#http2-object-catalog)
+for limits and `--follow FIRST --full --http2` for frame diagnostics.
+
 ## HTTP/2 with prior knowledge
 
 ```sh

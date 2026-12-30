@@ -428,3 +428,18 @@ big-endian nanosecond PCAP, two PCAPNG sections, signed offsets and
 binary resolution. A separate fixture has an untimed packet and a
 timestamp at 56.5029296875 seconds. Check its exact value independently
 because TShark's `frame.time_epoch` exports nine fractional digits.
+
+## HTTP/2 object integrity
+
+[http2-objects.mk](http2-objects.mk) checks both multiplexed responses
+against TShark's HTTP object exporter. The input is the local nghttp2
+fixture in the inspector tests. The harness edits copies in the build
+directory. It leaves transport checksums untouched. These comparisons
+exercise application evidence, independent of checksum validation.
+
+Each mutation affects only stream 15 in packet 10. Setting an indexed
+HPACK reference to zero leaves TShark with one decoded status. Raising
+the declared length to eight leaves seven observed DATA bytes. Clearing
+END_STREAM removes the last completion signal. The inspector refuses
+the entire catalog and both individual exports in all three cases.
+Removing a TCP FIN separately tests incomplete transport evidence.
