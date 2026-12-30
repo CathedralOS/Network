@@ -1,0 +1,128 @@
+# Run with the two pinned toolchains and kernel prepared in README.md.
+# Only the child namespace may start QEMU and the synthetic peers.
+smoke:
+	@for path in "$$LAB" "$$QEMU" "$$OVMF" "$$LLVM_BIN" "$$OMEGA_BIN" "$$OMEGA_LIBRARY_ROOT"; do
+	    [[ "$$path" = /* ]] || { echo 'Set absolute paths as shown in examples/cathedral/README.md' >&2; exit 1; }
+	done
+	NETWORK="$$PWD"
+	test -x "$$QEMU" && test -s "$$OVMF" || { echo "Check QEMU and OVMF" >&2; exit 1; }
+	test -x "$$NETWORK/build/guest-web/cathedral_http"
+	test -x "$$NETWORK/build/inspect/inspect"
+	test -s "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe"
+	test -x "$$LAB/Cathedral-tools/build/prior/bundle/omega-program"
+	tmp=$$(mktemp -d "$$LAB/guest.XXXXXXXX")
+	echo "Guest work directory: $$tmp"
+	git -C "$$LAB/Cathedral" archive HEAD | tar -xC "$$tmp"
+	$(stage_archive)
+	cd "$$tmp"
+	timeout 300 "$$OMEGA_BIN" build --target linux_x86_64 --build-dir build/host/harness tools/boot/harness/build.omg </dev/null
+	h=build/host/harness/cathedral_harness
+	timeout 180 "$$h" --format "$$PWD" "$$OMEGA_BIN" HEAD
+	timeout 180 "$$h" --format-check "$$PWD" "$$OMEGA_BIN" HEAD
+	if test "$(MIGRATE)" = 0; then git diff --quiet HEAD -- source/platform; fi
+	for cmd in source-layout check-boundary; do
+	    timeout 300 "$$h" "--$$cmd" "$$PWD" "$$OMEGA_BIN" linux_x86_64 "$$OMEGA_LIBRARY_ROOT" </dev/null
+	done
+	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/adapter-test source/distribution/lab/network/Network/integrations/cathedral/build.omg </dev/null
+	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/sockets-test source/distribution/lab/network/Network/stack/sockets/build.omg </dev/null
+	timeout 180 "$$h" --build-tool "$$PWD" "$$OMEGA_BIN" linux_x86_64 omega-component-packager "$$OMEGA_LIBRARY_ROOT" </dev/null
+	tools="$$LAB/Cathedral-tools/build/prior"
+	timeout 300 "$$tools/user/builder/omega-program" build-user "$$PWD" "$$OMEGA_BIN" linux_x86_64 \
+	    "$$PWD/source/distribution/lab/network/Network/examples/cathedral" "$$LLVM_BIN/clang" "$$LLVM_BIN/ld.lld" \
+	    "$$PWD/build/host/omega-component-packager/cathedral_omega_component_packager" "$$tools/component/elf/omega-program" \
+	    "$$tools/user/manifest/omega-program" "$$tools/user/linker/omega-program" "$$OMEGA_LIBRARY_ROOT" </dev/null
+	f=build/omega-user/distribution/lab/network/Network/examples/cathedral/program.elf
+	test -s "$$f"
+	objdump -d "$$f" >build/network-guest.asm
+	if grep -E '[[:space:]]v[a-z0-9]+[[:space:]]' build/network-guest.asm; then exit 1; fi
+	dir="$$PWD/build/network-guest"
+	img="$$PWD/$$f"
+	mkdir -p "$$dir/esp/EFI/BOOT" "$$dir/esp/EFI/CATHEDRAL"
+	cp "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe" "$$dir/esp/EFI/BOOT/BOOTX64.EFI"
+	{
+	    cat "$$NETWORK/examples/cathedral/bundle.env"
+	    printf 'CATHEDRAL_INIT_ELF=%s\nCATHEDRAL_LAUNCH_0_ELF=%s\n' "$$img" "$$img"
+	} >"$$dir/bundle.env"
+	bundle="$$LAB/Cathedral-tools/build/prior/bundle/omega-program"
+	timeout 10 "$$bundle" --self-test
+	timeout 30 "$$bundle" "$$dir/bundle.env" "$$dir/esp/EFI/CATHEDRAL/BUNDLE.BIN"
+	export PEER="$$NETWORK/build/guest-web/cathedral_http"
+	export DNSMASQ="$${DNSMASQ:-dnsmasq}" QEMU OVMF
+	cd "$$dir"
+	for mode in allowed refused altered; do
+	    answer=10.0.2.2
+	    if test "$$mode" = refused; then answer=10.0.2.9; fi
+	    ANSWER="$$answer" MODE="$$mode" unshare --user --map-root-user --net bash <<'NETNS'
+	set -eu
+	export LC_ALL=C
+	ip link set lo up
+	: >dns.log
+	: >http.log
+	LD_LIBRARY_PATH="$${DNS_LIB:-$${LD_LIBRARY_PATH:-}}" "$$DNSMASQ" \
+	    --no-daemon --conf-file=/dev/null --no-resolv --no-hosts --log-queries \
+	    --log-facility=- --pid-file= --bind-interfaces --listen-address=127.0.0.1 \
+	    --port=53 --address=/omega.invalid/"$$ANSWER" --local-ttl=60 >dns.log 2>&1 &
+	dns=$$!
+	peer=("$$PEER")
+	if test "$$MODE" = altered; then peer+=(--alter); fi
+	timeout 130 "$${peer[@]}" >http.log 2>&1 &
+	web=$$!
+	trap 'kill "$$dns" "$$web" 2>/dev/null || true' EXIT
+	for _ in {1..50}; do
+	    if grep -q 'HTTP peer ready' http.log && grep -q 'started' dns.log; then break; fi
+	    sleep .1
+	done
+	kill -0 "$$dns" "$$web" || { cat dns.log http.log; exit 1; }
+	grep -q 'HTTP peer ready' http.log
+	grep -q 'started' dns.log
+	: >serial.log
+	timeout 110 "$$QEMU" \
+	    -machine q35 -cpu Haswell -accel tcg -smp 1 -m 256 -bios "$$OVMF" \
+	    -drive format=raw,snapshot=on,file=fat:esp \
+	    -netdev user,id=lab,restrict=off,ipv6=off \
+	    -device virtio-net-pci,netdev=lab,addr=19.0,disable-modern=on,disable-legacy=off,romfile=,mac=52:54:00:12:34:56 \
+	    -object filter-dump,id=capture,netdev=lab,file=guest.pcap \
+	    -monitor none -display none -serial file:serial.log -no-reboot </dev/null >qemu.log 2>&1 &
+	job=$$!
+	while kill -0 "$$job" 2>/dev/null && ! grep -aq 'Cathedral kernel: user bundle exited' serial.log; do sleep .25; done
+	kill "$$job" 2>/dev/null || true
+	wait "$$job" || true
+	tail -17 serial.log
+	test -s guest.pcap
+	grep -Fq 'query[A] omega.invalid' dns.log
+	grep -Fq "omega.invalid is $$ANSWER" dns.log
+	grep -aq 'Cathedral kernel: user bundle exited ok' serial.log
+	grep -aq 'Network supervisor has no device' serial.log
+	grep -aq 'Network DHCP lease and ARP probes verified' serial.log
+	if test "$$ANSWER" = 10.0.2.2; then
+	    grep -aq 'Network DNS A answer matched' serial.log
+	    grep -aq 'Network TCP recovered omitted GET' serial.log
+	    grep -aq 'Network socket accounts and broker grants released' serial.log
+	    if test "$$MODE" = altered; then
+	        grep -q 'Sent 8192 bytes with changed last byte' http.log
+	        grep -aq 'Network HTTP content refused' serial.log
+	        grep -aq 'Cathedral kernel: initial program stopped: Returned(14)' serial.log
+	        if grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
+	    else
+	        grep -q 'Received GET /stream and sent 8192 bytes' http.log
+	        grep -aq 'Network HTTP 8192-byte response verified' serial.log
+	        grep -aq 'Cathedral network: verified' serial.log
+	        grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' serial.log
+	    fi
+	    wait "$$web"
+	    trap 'kill "$$dns" 2>/dev/null || true' EXIT
+	else
+	    grep -aq 'Network DNS destination refused' serial.log
+	    grep -aq 'Cathedral kernel: initial program stopped: Returned(12)' serial.log
+	    if grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
+	    kill -0 "$$web"
+	fi
+	mv guest.pcap "$$MODE.pcap"
+	cp serial.log "$$MODE.log"
+	for log in dns http qemu; do mv "$$log.log" "$$MODE-$$log.log"; done
+	NETNS
+	done
+	timeout 10 "$$NETWORK/build/inspect/inspect" refused.pcap --where tcp </dev/null >denied.jsonl
+	test ! -s denied.jsonl
+	echo "PASS: verified HTTP (0), rejected DNS (12), rejected body (14)"
+	echo "Captures and logs: $$dir"

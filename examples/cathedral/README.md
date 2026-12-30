@@ -88,9 +88,9 @@ successful transfer. Treat all exported objects as untrusted input.
 ## Deployment scope
 
 Keep this opt-in lab separate from your main Cathedral checkout. The
-kernel is built in one detached worktree, the guest in a second and
-host-only packaging utilities in a third. The following prerequisites
-remain specific to the pinned upstream versions.
+kernel and the host packaging utilities use separate detached
+worktrees. Each guest run starts from a fresh Git archive of the
+kernel checkout. The following prerequisites apply to the pins below.
 
 - Cathedral's user runtime still has the older boolean, calling-module,
   layout and Gate carrier spellings. The [staging target](Makefile) only
@@ -141,7 +141,6 @@ git clone https://github.com/CathedralOS/Cathedral.git "$LAB/Cathedral"
 git clone https://github.com/CathedralOS/Omega.git "$LAB/Omega"
 cd "$LAB/Cathedral"
 git switch --detach 1cee10a8ebebb45d0611f5df6f71f821fe1924bf
-git worktree add --detach "$LAB/Cathedral-app" HEAD
 git worktree add --detach "$LAB/Cathedral-tools" 9594cd9f30395574b0c4a4ab8cbbe67e22373b6e
 cd "$LAB/Omega"
 git fetch origin e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2
@@ -179,148 +178,63 @@ timeout 180 "$OMEGA_BIN" build --target linux_x86_64 --build-dir build/prior/bun
 )
 ```
 
-## Build the guest
+## Build and boot with isolated peers
 
-Apply the compatibility changes once to the fresh app worktree. Check
-source layout, gate tables and the entire resulting ELF. To test another
-revision, stage it in a fresh detached worktree. Keep the source under
-`$LAB` disposable. Staging requires the root of a detached worktree, a
-tracked and unmodified copy of every patched file, and an absent output
-directory. Symlinks in the input and output paths are refused.
+After the two builds above, keep the current compiler and library
+exported. Run the [guest smoke target](guest.mk) from any directory.
 
 ```bash
-set -eu
-make -C "$NETWORK" -f examples/cathedral/Makefile stage APP="$LAB/Cathedral-app"
-cd "$LAB/Cathedral-app"
-timeout 300 "$OMEGA_BIN" build --target linux_x86_64 --build-dir build/host/harness tools/boot/harness/build.omg </dev/null
-h=build/host/harness/cathedral_harness
-timeout 180 "$h" --format "$PWD" "$OMEGA_BIN" HEAD
-timeout 180 "$h" --format-check "$PWD" "$OMEGA_BIN" HEAD
-for cmd in source-layout check-boundary; do
-    timeout 300 "$h" "--$cmd" "$PWD" "$OMEGA_BIN" linux_x86_64 "$OMEGA_LIBRARY_ROOT" </dev/null
-done
-timeout 240 "$OMEGA_BIN" build --compare-tests --build-dir build/adapter-test source/distribution/lab/network/Network/integrations/cathedral/build.omg </dev/null
-timeout 240 "$OMEGA_BIN" build --compare-tests --build-dir build/sockets-test source/distribution/lab/network/Network/stack/sockets/build.omg </dev/null
-timeout 180 "$h" --build-tool "$PWD" "$OMEGA_BIN" linux_x86_64 omega-component-packager "$OMEGA_LIBRARY_ROOT" </dev/null
-tools="$LAB/Cathedral-tools/build/prior"
-timeout 300 "$tools/user/builder/omega-program" build-user "$PWD" "$OMEGA_BIN" linux_x86_64 \
-    "$PWD/source/distribution/lab/network/Network/examples/cathedral" "$LLVM_BIN/clang" "$LLVM_BIN/ld.lld" \
-    "$PWD/build/host/omega-component-packager/cathedral_omega_component_packager" "$tools/component/elf/omega-program" \
-    "$tools/user/manifest/omega-program" "$tools/user/linker/omega-program" "$OMEGA_LIBRARY_ROOT" </dev/null
-f=build/omega-user/distribution/lab/network/Network/examples/cathedral/program.elf
-test -s "$f"
-objdump -d "$f" >build/network-guest.asm
-if grep -E '[[:space:]]v[a-z]+[[:space:]]' build/network-guest.asm; then exit 1; fi
+make -C "$NETWORK" -f examples/cathedral/Makefile smoke
 ```
 
-## Boot with isolated peers
+The target creates a unique directory under `$LAB` and prints its
+path before building. It exports the committed Cathedral tree and
+stages the local Network sources, including work in progress. It runs
+the format, source-layout and ABI checks, the adapter and socket
+native/Psi tests and the user packaging tools. It checks the user
+ELF disassembly and creates a fresh bundle using the kernel from the
+earlier smoke test. Rebuild the kernel if you change Cathedral.
 
 Each guest and its two host peers share a fresh private network namespace.
-It has only loopback and no external route. Keep unrestricted QEMU user
-networking inside that namespace. dnsmasq has no upstream or hosts file.
-To use a locally extracted binary, export `DNSMASQ` and `DNS_LIB` with
-its path and dependency directory. QEMU proxies one TCP connection
-through the gateway to [the loopback peer](../../tests/cathedral_http).
+It has only loopback and no external route. QEMU user networking is
+unrestricted **inside** that namespace. The test requires `unshare`
+to succeed. Keep the namespace in place. dnsmasq has no upstream or
+hosts file. To use a locally extracted binary, export `DNSMASQ` and
+`DNS_LIB` with its absolute path and dependency directory. QEMU proxies
+one TCP connection through the gateway to [the loopback peer](../../tests/cathedral_http).
 
-Three independent boots exercise success, a different DNS address and
-a changed final body byte. Each boot uses fresh peers. The positive
-and changed-body cases require the TCP retry and successful release
-of the socket account and broker grants.
+Three independent boots require the same results as the captures above.
+The target checks the DNS peer's answer, the client and provider reports,
+the exact program return and clean bundle exit. The expected and altered
+body cases both require the TCP retry and grant release. The inspector
+also checks that refused DNS produced no TCP traffic. Find captures,
+serial logs and per-peer logs in the printed directory under
+`build/network-guest/`. Each run keeps its own archive and build outputs.
+They can be discarded after review.
 
-```bash
-set -eu
-cd "$LAB/Cathedral-app"
-dir="$PWD/build/network-guest"
-img="$PWD/build/omega-user/distribution/lab/network/Network/examples/cathedral/program.elf"
-mkdir -p "$dir/esp/EFI/BOOT" "$dir/esp/EFI/CATHEDRAL"
-cp "$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe" "$dir/esp/EFI/BOOT/BOOTX64.EFI"
-{
-    cat "$NETWORK/examples/cathedral/bundle.env"
-    printf 'CATHEDRAL_INIT_ELF=%s\nCATHEDRAL_LAUNCH_0_ELF=%s\n' "$img" "$img"
-} >"$dir/bundle.env"
-bundle="$LAB/Cathedral-tools/build/prior/bundle/omega-program"
-timeout 10 "$bundle" --self-test
-timeout 30 "$bundle" "$dir/bundle.env" "$dir/esp/EFI/CATHEDRAL/BUNDLE.BIN"
-export PEER="$NETWORK/build/guest-web/cathedral_http"
-export DNSMASQ="${DNSMASQ:-dnsmasq}" QEMU OVMF
-cd "$dir"
-for mode in allowed refused altered; do
-answer=10.0.2.2
-if test "$mode" = refused; then answer=10.0.2.9; fi
-ANSWER="$answer" MODE="$mode" unshare --user --map-root-user --net bash <<'NETNS'
-set -eu
-export LC_ALL=C
-ip link set lo up
-LD_LIBRARY_PATH="${DNS_LIB:-${LD_LIBRARY_PATH:-}}" "$DNSMASQ" \
-    --no-daemon --conf-file=/dev/null --no-resolv --no-hosts --log-queries \
-    --log-facility=- --pid-file= --bind-interfaces --listen-address=127.0.0.1 \
-    --port=53 --address=/omega.invalid/"$ANSWER" --local-ttl=60 >dns.log 2>&1 &
-dns=$!
-peer=("$PEER")
-if test "$MODE" = altered; then peer+=(--alter); fi
-"${peer[@]}" >http.log 2>&1 &
-web=$!
-trap 'kill "$dns" "$web" 2>/dev/null || true' EXIT
-for _ in {1..50}; do
-    if grep -q 'HTTP peer ready' http.log && grep -q 'started' dns.log; then break; fi
-    sleep .1
-done
-kill -0 "$dns" "$web" || { cat dns.log http.log; exit 1; }
-grep -q 'HTTP peer ready' http.log
-grep -q 'started' dns.log
-: >serial.log
-timeout 110 "$QEMU" \
-    -machine q35 -cpu Haswell -accel tcg -smp 1 -m 256 -bios "$OVMF" \
-    -drive format=raw,snapshot=on,file=fat:esp \
-    -netdev user,id=lab,restrict=off,ipv6=off \
-    -device virtio-net-pci,netdev=lab,addr=19.0,disable-modern=on,disable-legacy=off,romfile=,mac=52:54:00:12:34:56 \
-    -object filter-dump,id=capture,netdev=lab,file=guest.pcap \
-    -monitor none -display none -serial file:serial.log -no-reboot </dev/null >qemu.log 2>&1 &
-job=$!
-while kill -0 "$job" 2>/dev/null && ! grep -aq 'Cathedral kernel: user bundle exited' serial.log; do sleep .25; done
-kill "$job" 2>/dev/null || true
-wait "$job" || true
-tail -17 serial.log
-grep -Fq 'query[A] omega.invalid' dns.log
-grep -Fq "omega.invalid is $ANSWER" dns.log
-grep -aq 'Cathedral kernel: user bundle exited ok' serial.log
-if test "$ANSWER" = 10.0.2.2; then
-    grep -aq 'Network DHCP lease and ARP probes verified' serial.log
-    grep -aq 'Network DNS A answer matched' serial.log
-    grep -aq 'Network TCP recovered omitted GET' serial.log
-    grep -aq 'Network socket accounts and broker grants released' serial.log
-    if test "$MODE" = altered; then
-        grep -q 'Sent 8192 bytes with changed last byte' http.log
-        grep -aq 'Network HTTP content refused' serial.log
-        grep -aq 'Cathedral kernel: initial program stopped: Returned(14)' serial.log
-        if grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
-    else
-        grep -q 'Received GET /stream and sent 8192 bytes' http.log
-        grep -aq 'Network HTTP 8192-byte response verified' serial.log
-        grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' serial.log
-    fi
-    wait "$web"
-    trap 'kill "$dns" 2>/dev/null || true' EXIT
-else
-    grep -aq 'Network DNS destination refused' serial.log
-    grep -aq 'Cathedral kernel: initial program stopped: Returned(12)' serial.log
-    if grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
-    kill -0 "$web"
-fi
-mv guest.pcap "$MODE.pcap"
-cp serial.log "$MODE.log"
-NETNS
-done
-timeout 10 "$NETWORK/build/inspect/inspect" refused.pcap --where tcp </dev/null >denied.jsonl
-test ! -s denied.jsonl
-```
+### Staging a compatible platform
+
+The default `MIGRATE=1` is required for the two Cathedral pins used above
+and in CI. When testing a Cathedral revision that already has the runtime,
+broker and driver changes described under [Deployment scope](#deployment-scope),
+pass `MIGRATE=0` to `check` or `smoke`. This skips all platform rewrites
+and patching. The smoke target also checks that the platform tree still
+matches the snapshot after formatting. The five older host utilities
+are still required.
+
+For separate packaging work, the lower-level target
+`make -f examples/cathedral/Makefile stage APP=/absolute/path` requires
+the root of a detached disposable Cathedral worktree with each input
+tracked and unmodified, an absent output directory and no symlinks in
+the input or output paths. It has the same `MIGRATE` switch. Unlike
+`check` and `smoke`, this target writes to that worktree.
 
 ## Verification
 
 The clean 1cee10a8 kernel passed the smoke harness with Omega
 e1b53fc4de4. W^X, timer wakes, Ring 3 system call and fault containment
 were reported. Its EFI image was copied unchanged. The isolated app
-worktree passed the source-layout check with 1037 Omega package edges,
+build passed the source-layout check with 1037 Omega package edges,
 the 120-entry ABI check for x86-64 and AArch64, and all 31 adapter and
 11 socket tests on native and Psi. The harness and boundary checker
 reported unreachable branches. The app build reported the two deliberate
@@ -334,3 +248,9 @@ every IPv4, UDP and TCP checksum in the saved captures. The DNS refusal
 released the channel without sending TCP. QEMU used software emulation
 and a single vCPU. This is a lab application with an explicit compatible
 build path. The stock desktop and other profiles were outside this test.
+
+The automated smoke target also passed all three boots from a fresh
+1cee10a8 archive with the default migration. A second run used a local
+Cathedral branch with the ten platform files already migrated and
+`MIGRATE=0`. The platform diff stayed empty and the same three program
+results were observed.
