@@ -1,10 +1,19 @@
 # Network
 
-Network is a set of **pure Omega packages** for building network applications,
-modeling protocol endpoints and inspecting captured traffic. A DNS client and
-an offline packet inspector use the same DNS decoder. Each can run without
-the other. A simulated link can reproduce a lost response without opening
-a socket.
+Use Network to fetch a resource, drive a protocol over a link or
+investigate a recording. The wire and analysis packages are pure Omega.
+Hosted adapters make access to sockets, clocks, trust stores and native
+libraries explicit. A DNS client and an offline packet inspector share a
+decoder. Neither depends on the other.
+
+| Start here | Working example |
+| --- | --- |
+| Fetch a URL with cookies, redirects and conditional requests | [Private HTTPS session](hosted/navigation/) and [test application](tests/navigation/main.omg) |
+| Share a session across concurrent GETs | [HTTP/1.1 and HTTP/2](hosted/http/) with deadlines and cancellation |
+| Fetch over QUIC with a chosen IPv4 peer | [HTTP/3](hosted/http3/) using quiche and TLS 1.3 |
+| Analyze a capture from a terminal or agent | [inspect](tools/inspect/) for filtering, projection, trees and streams |
+| Collect traffic from an authorized local peer | [capture](tools/capture/) and [disconnected guest](tests/guest/) |
+| Implement a packet provider | [Cathedral Frames](integrations/cathedral/) and [windowed TCP](endpoints/tcp_window/) |
 
 ## Try it
 
@@ -20,7 +29,11 @@ make inspect
 build/inspect/inspect --fields
 build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl --where udp.src_port=53
 build/inspect/inspect tests/replay/dns.pcap --conversations
+build/inspect/inspect tests/differential/mixed.pcap --stats
+build/inspect/inspect tools/inspect/application.pcap --follow 1 --http
 build/inspect/inspect tools/inspect/tcp.pcap --follow 1
+build/inspect/inspect tests/replay/dns.pcap --tree --where 'dns.answer.ttl >= 300'
+build/inspect/inspect tests/differential/mixed.pcap --tsv vlan.tci,tcp.seq --where 'ipv6.src=2001:db8::/32 && (tcp.seq || udp.src_port > 1024)'
 ```
 
 The loopback examples exchange DNS over UDP and HTTP/1.1 over TCP using
@@ -63,10 +76,13 @@ independent [TCP endpoint](endpoints/tcp/) targets controlled simulations.
 | Read and write frames | [Ethernet and VLAN](protocols/ethernet/), [ARP](protocols/arp/), [IPv4](protocols/ipv4/), [IPv6](protocols/ipv6/), [ICMP](protocols/icmp/) |
 | Check transport bytes | [Internet helpers](core/internet/), [UDP](protocols/udp/), [TCP, options and sequence arithmetic](protocols/tcp/) |
 | Exchange messages | [DNS](protocols/dns/), [DHCPv4](protocols/dhcp/), [HTTP/1.1](protocols/http/), [WebSocket](protocols/websocket/), [TLS record framing](protocols/tls/) |
-| Drive clients | [DNS transactions](clients/dns/), [DHCP leases](clients/dhcp/), [host datagrams](adapters/omega/) |
+| Drive clients | [DNS transactions](clients/dns/), [DHCP leases](clients/dhcp/), [host datagrams](adapters/omega/), [staggered dual-stack dial](hosted/racing/) |
+| Prepare a browser request | [URL](protocols/url/), [IDNA](hosted/idna/), [PSL](hosted/psl/), [HSTS](hosted/hsts/), [cookies](clients/cookies/), [private cache](clients/cache/), [CORS](hosted/cors/) |
+| Establish a session | [WebSocket opening](clients/websocket/), [STUN Binding](clients/stun/), [authoritative DNS exercise](examples/resolver/) |
+| Manage an IP path | [Address admission](stack/configuration/), [Reassembly](stack/reassembly/), [neighbors](stack/neighbor/), [routes](stack/routing/), [path MTU](stack/pmtu/) |
 | Read and write captures | [PCAP](capture/pcap/), [PCAPNG](capture/pcapng/) |
-| Find evidence | [Packet fields](analysis/packet/), [predicates](analysis/query/), [JSON Lines CLI](tools/inspect/) |
-| Reconstruct conversations | [Bidirectional accounting and TCP follow](analysis/conversations/), [TCP byte provenance](analysis/tcp/), [DNS correlation](analysis/dns/), [HTTP stream evidence](analysis/http/) |
+| Find evidence | [Statistics](analysis/statistics/), [Packet fields](analysis/packet/), [predicates](analysis/query/), [JSON Lines CLI](tools/inspect/) |
+| Reconstruct conversations | [Bidirectional accounting and TCP follow](analysis/conversations/), [TCP byte provenance](analysis/tcp/), [DNS correlation](analysis/dns/), [HTTP stream evidence](analysis/http/), [HTTP, WebSocket and TLS over TCP](analysis/streams/) |
 | Simulate or integrate | [Link scheduling](simulation/link/), [TCP endpoint](endpoints/tcp/), [Cathedral provider](integrations/cathedral/), [end-to-end replay](tests/replay/) |
 
 ## Verification
@@ -79,19 +95,16 @@ independent [TCP endpoint](endpoints/tcp/) targets controlled simulations.
 | `make integration` | Cathedral Frame compatibility and deterministic replay including a dropped response. Requires a sibling [Cathedral](https://github.com/CathedralOS/Cathedral/tree/a7e77ec6d5c292aa235f546633242f8a88cc4f41) checkout. |
 | `make bench` | [Native microbenchmark](benchmarks/packet/) with validated results. |
 | `make -j2 verify` | Formatting, test, loopback, integration and benchmark targets. |
-| `make source-check` | Additional Omega source verification of all test and application roots including integration. |
+| `make source-check` | Omega source verification of package, integration, loopback and benchmark roots. |
+| `make -f tests/peers/Makefile` | Hosted local peers, offline libpcap and TShark comparisons. See [requirements](docs/verification.md). |
 
 ## Scope
 
-Each package documents its supported profile. The published standards remain
-authoritative. A passing comparison checks behavior on the stated fixtures.
-It does not establish full RFC conformance. The inspector streams files
-using a 1 MiB record window and exposes selected numeric fields. It can also
-group TCP and UDP conversations and follow up to 4096 TCP payload bytes in
-each direction. The TCP endpoint uses one outstanding segment, and the
-Cathedral adapter uses the OS frame type without changing OS deployment.
-Live capture, general IP reassembly, production TCP, certificate handling,
-QUIC and HTTP/3 are outside this release.
+Each package documents the profiles and limits a caller needs to handle.
+The [evidence matrix](docs/frontier.md) distinguishes the tested workflows
+from open release work. The [comparison guide](tests/differential/) maps
+the inspector to TShark on specific fixtures. Neither a matching field nor
+a passing fixture establishes complete protocol support.
 
-See [the original design and delivery plan](docs/architecture.md) and
-[encrypted transport decisions](docs/encrypted-transports.md).
+See [architecture](docs/architecture.md), [encrypted transport
+boundaries](docs/encrypted-transports.md) and [verification](docs/verification.md).

@@ -4,7 +4,7 @@
 
 Network was empty at review time. This is a proposal for its first packages. Aether is a proposed consumer. The evidence below comes from the existing projects.
 
-This document records the original plan. See the [package map](../README.md#package-map) for current coverage.
+This document records the original plan. See the [package map](../README.md#package-map) for current coverage, the [evidence matrix](frontier.md) for remaining work and the [provider contract](encrypted-transports.md) for protected transports.
 
 ## 1. Start with three different jobs
 
