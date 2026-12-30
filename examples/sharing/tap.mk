@@ -118,6 +118,16 @@ run:
 	elif test "$${TAP_GUEST:-sharing}" = gallery || test "$${TAP_GUEST:-sharing}" = resources; then
 	    make -C "$$MODE" --no-print-directory -f "$$NETWORK/examples/$$http_profile/peer.mk" prepare
 	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/$$http_profile/nginx.conf" >"$$MODE/nginx.conf"
+	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
+	    test "$${ACCEPT:-0}" = 0
+	    if test "$$IP_VERSION" = 6; then
+	        ip -6 addr add 2001:db8:1::9/128 nodad noprefixroute dev guest-tap
+	        ip -6 route replace 2001:db8:1::/64 dev guest-tap src "$$peer" metric 256
+	    else
+	        ip -4 addr add 10.0.2.9/32 noprefixroute dev guest-tap
+	    fi
+	    isolated
+	    service+=(--host-record=catalog.invalid,192.0.2.93,2001:db8::93,60)
 	elif test "$$MODE" = streams && test "$${ACCEPT:-0}" = 1; then
 	    command -v ss >/dev/null
 	elif test "$$MODE" = streams; then
@@ -158,7 +168,12 @@ run:
 	if test "$${DNS_TCP:-0}" = 1 && test "$$MODE" != encoded; then
 	    $(start_dns_tcp)
 	fi
-	if test "$$MODE" = streams && test "$${ACCEPT:-0}" = 1; then
+	if test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
+	    isolated
+	    timeout 100 "$$NETWORK/build/datagram-peer/datagram_peer" </dev/null >streams/peer.log 2>&1 &
+	    responder=$$!
+	    peers+=($$responder)
+	elif test "$$MODE" = streams && test "$${ACCEPT:-0}" = 1; then
 	    : # This guest listens. Wait for its startup signal below.
 	elif test "$$MODE" = streams; then
 	    "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18182,bind=$$endpoint,reuseaddr" 'EXEC:/bin/sh streams/hold' </dev/null >streams/hold.log 2>&1 &
@@ -236,9 +251,15 @@ run:
 	if test "$$MODE" = pressure; then "$$firewall" -nvxL OUTPUT >"$$MODE/drops.log"; fi
 	tail -18 "$$MODE.log"
 	grep -aq 'Cathedral kernel: user bundle exited ok' "$$MODE.log"
+	if test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
+	    grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' streams.log
+	    wait "$$responder"
+	fi
 	NET
 	    if test "$$mode" = streams; then
-	        if test "$${ACCEPT:-0}" = 1; then
+	        if test "$${DATAGRAM:-0}" = 1; then
+	            make --no-print-directory -f "$$NETWORK/examples/streams/datagrams/peer.mk" verify
+	        elif test "$${ACCEPT:-0}" = 1; then
 	            make --no-print-directory -f "$$NETWORK/examples/streams/incoming/peer.mk" verify
 	        else
 	            make --no-print-directory -f "$$NETWORK/examples/streams/peer.mk" verify

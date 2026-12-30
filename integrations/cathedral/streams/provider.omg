@@ -53,6 +53,8 @@ public data Endpoint {
     permit: Permit;
     active: bool8;
     listener: |model|::Handle;
+    datagrams: bool8;
+    oversized: u64;
     accepted: u64;
     peer_port: u16;
     opened: |model|::Opened;
@@ -88,6 +90,26 @@ public machine attach(
         now
     );
     valid && reserve(endpoint, table, service, channel, permit, |model|::Handle { .. }, now)
+}
+
+// A connected UDP socket retains the entire permit tuple and one
+// datagram per direction. A fresh OPEN selects the next local port.
+public machine attach_datagram(
+    endpoint: @mutable Endpoint,
+    table: @mutable |broker|::Broker,
+    service: @mutable |model|::Service,
+    channel: |ipc|::Channel,
+    permit: Permit,
+    now: u64
+) -> bool8 {
+    let ok: bool8 = attach(endpoint, table, service, channel, permit, now);
+    match ok {
+        true -> {
+            endpoint.datagrams = true;
+        },
+        false -> {}
+    };
+    ok
 }
 
 // Authority comes from an existing listening socket. No application
@@ -257,7 +279,11 @@ public machine control_with_reset(
                 false -> {
                     mutable route: |routed|::Binding = endpoint.permit.route;
                     route.local_port = port as u16;
-                    |sockets|::open(service, endpoint.permit.owner, |model|::Mode::Connect, route, sequence, now)
+                    let mode: |model|::Mode = match endpoint.datagrams {
+                        true -> |model|::Mode::Datagram,
+                        false -> |model|::Mode::Connect
+                    };
+                    |sockets|::open(service, endpoint.permit.owner, mode, route, sequence, now)
                 }
             };
             true
@@ -265,7 +291,7 @@ public machine control_with_reset(
         op == |control|::CHECK -> endpoint.flow != 0 && endpoint.flow == endpoint.bound.flow && |binding|::active(table, @endpoint.bound),
         op == |control|::CLOSE && endpoint.flow != 0 && endpoint.bound.flow == 0 -> {
             abandon(endpoint);
-            match reset_on_close {
+            match reset_on_close && !endpoint.datagrams {
                 true -> {
                     _ = |sockets|::abort(service, endpoint.permit.owner, endpoint.opened.handle, out, now);
                 },
@@ -285,17 +311,32 @@ public machine control_with_reset(
 
 machine perform(
     service: @mutable |model|::Service,
-    owner: u64,
+    endpoint: @mutable Endpoint,
     handle: |model|::Handle,
     command: |wire|::Command,
     page: @mutable |channel|::Message,
     now: u64
 ) -> |model|::Result {
+    let owner: u64 = endpoint.permit.owner;
     let end: u64 = |wire|::HEADER +| command.count;
     let result: |model|::Result = match {
         end < 12 || end > 1200 -> |model|::Result { status: |model|::Status::Invalid, .. },
-        command.action == |wire|::WRITE -> |sockets|::write(service, owner, handle, @page.bytes[12..end], now),
-        |wire|::reading(command) -> |sockets|::read(service, owner, handle, @mutable page.bytes[12..end], now),
+        |wire|::writing(command) -> |sockets|::write(service, owner, handle, @page.bytes[12..end], now),
+        |wire|::reading(command) -> {
+            let result: |model|::Result = |sockets|::read(service, owner, handle, @mutable page.bytes[12..end], now);
+            match |wire|::receiving(command) && (result.status in |model|::Status::TooSmall) && result.count > |wire|::LIMIT {
+                true -> {
+                    match |sockets|::discard_datagram(service, owner, handle, now) {
+                        true -> {
+                            endpoint.oversized = endpoint.oversized +| 1;
+                            |model|::Result { status: |model|::Status::TooLarge, .. }
+                        },
+                        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+                    }
+                },
+                false -> result
+            }
+        },
         _ -> {
             let state: |model|::Ready = |sockets|::ready(service, owner, handle, now);
             let flags: u64 = match state.readable {
@@ -353,7 +394,8 @@ public machine execute(
         table,
         @endpoint.bound
     );
-    let accepted: bool8 = match permitted && endpoint.pending.flow == 0 && command.action != 0 && endpoint.number < 0xffffffff {
+    let compatible: bool8 = command.action == |wire|::READY || endpoint.datagrams == |wire|::datagram(command);
+    let accepted: bool8 = match permitted && compatible && endpoint.pending.flow == 0 && command.action != 0 && endpoint.number < 0xffffffff {
         true -> {
             endpoint.number = command.number;
             endpoint.requests = endpoint.requests +| 1;
@@ -362,10 +404,10 @@ public machine execute(
                 false -> {}
             };
             let result: |model|::Result = match endpoint.opened.status in |model|::Status::OK {
-                true -> perform(service, endpoint.permit.owner, endpoint.opened.handle, command, page, now),
+                true -> perform(service, endpoint, endpoint.opened.handle, command, page, now),
                 false -> |model|::Result { status: endpoint.opened.status, .. }
             };
-            match (endpoint.opened.status in |model|::Status::OK) && command.action == |wire|::READ_WHEN_READY && (result.status in |model|::Status::WouldBlock) {
+            match (endpoint.opened.status in |model|::Status::OK) && |wire|::waiting(command) && (result.status in |model|::Status::WouldBlock) {
                 true -> {
                     endpoint.pending = Pending {
                         flow: flow,
@@ -404,11 +446,11 @@ public machine resume(
     let pending: Pending = endpoint.pending;
     let current: |model|::Handle = endpoint.opened.handle;
     let valid: bool8 = authorized(endpoint, table, now) && pending.flow != 0 && pending.flow == endpoint.flow && pending.flow == endpoint.bound.flow
-        && |binding|::active(table, @endpoint.bound) && pending.command.number == endpoint.number && pending.command.action == |wire|::READ_WHEN_READY
+        && |binding|::active(table, @endpoint.bound) && pending.command.number == endpoint.number && |wire|::waiting(pending.command) && endpoint.datagrams == |wire|::datagram(pending.command)
         && current.index == pending.socket.index && current.generation == pending.socket.generation;
     let expired: bool8 = now >= pending.deadline;
     let result: |model|::Result = match valid && !expired {
-        true -> perform(service, endpoint.permit.owner, current, pending.command, page, now),
+        true -> perform(service, endpoint, current, pending.command, page, now),
         false -> |model|::Result { status: |model|::Status::WouldBlock, .. }
     };
     let ok: bool8 = match {
