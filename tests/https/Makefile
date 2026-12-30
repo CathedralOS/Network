@@ -18,6 +18,7 @@ check:
 	    openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -days 1 -extfile san -out "$$port.pem"; \
 	    $(NGHTTPD) -a 127.0.0.1 -d public "$$port" "$$port.key" "$$port.pem" >"$$port.log" 2>&1 & peers+=($$!); \
 	  done; \
+	  printf 'HTTP/1.1 304 Not Modified\r\nETag: "v1"\r\nSet-Cookie: first=1; Secure\r\nSet-Cookie: second=2; Secure\r\nConnection: close\r\n\r\n' >public/state; \
 	  printf "HTTP/1.1 302 Found\r\nLocation: /index.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" > public/redirect; \
 	  printf "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n" > public/encoded; gzip -nc public/index.html >> public/encoded; \
 	  (cd public; exec openssl s_server -quiet -HTTP -accept 127.0.0.1:30445 -key ../30443.key -cert ../30443.pem) >legacy.log 2>&1 & peers+=($$!); \
