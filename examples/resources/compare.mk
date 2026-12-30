@@ -76,6 +76,7 @@ sample:
 # Both inputs must come from trusted guest builds for the selected family.
 compare:
 	@export LC_ALL=C
+	test "$${DELAY_MANIFEST:-0}" = 0
 	case "$(ROUNDS)" in 3|4|5|6|7) ;; *) exit 1;; esac
 	case "$$IP_VERSION" in 4|6) ;; *) exit 1;; esac
 	case "$$LAB" in /*) ;; *) exit 1;; esac
@@ -111,7 +112,7 @@ compare:
 	    tshark --version
 	    sha256sum "$$NETWORK/build/inspect/inspect" "$$NETWORK/examples/sharing/tap.mk" "$$NETWORK/examples/resources/"{peer,compare}.mk
 	} >"$$out/tools.txt"
-	printf 'round\tbuild\tmode\tcpu_us\telapsed_us\tmanifest_ack_us\tidle_samples\tmax_idle_ack_us\tmanifest_total_us\tasset_total_us\tpage_close_us\tquiet_samples\tmax_quiet_ack_us\tnetwork_total_us\tpage_syn_ack_us\ttimers\tipc\tmax_ticks\tturns\toverlap\tasset_calls\tpage_calls\n' >"$$out/times.tsv"
+	printf 'round\tbuild\tmode\tcpu_us\telapsed_us\tmanifest_ack_us\tidle_samples\tmax_idle_ack_us\tmanifest_total_us\tasset_total_us\tpage_close_us\tquiet_samples\tmax_quiet_ack_us\tnetwork_total_us\tpage_syn_ack_us\ttimers\tipc\tmax_ticks\tturns\toverlap\tasset_calls\tpage_calls\tasset_deferred\tasset_resumed\tasset_timeout\tpage_deferred\tpage_resumed\tpage_timeout\tread_overlap\n' >"$$out/times.tsv"
 	for ((round=1;round<=$(ROUNDS);round++)); do
 	    order='baseline candidate'
 	    if ((round%2==0)); then order='candidate baseline'; fi
@@ -131,14 +132,22 @@ compare:
 	            $(measure) >"$$run/$$mode/latency.tsv"
 	            times=$$(cat "$$run/$$mode/latency.tsv")
 	            waits=$$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' - - - - - - -)
-	            if test "$$build" = candidate; then
+	            reads="$$waits"
+	            if test "$$build" = candidate || grep -aq '^Network resource waits ' "$$run/$$mode.log"; then
 	                waits=$$(awk '/^Network resource waits / {
 	                    if (NF!=10 || $$4<=0 || $$5<=0 || $$6<=0 || $$7<$$8 || $$8<=0 || $$9<=0 || $$10<=0) exit 1
 	                    print $$4 "\t" $$5 "\t" $$6 "\t" $$7 "\t" $$8 "\t" $$9 "\t" $$10
 	                    found++
 	                } END {if (found!=1) exit 1}' "$$run/$$mode.log")
 	            fi
-	            printf '%d\t%s\t%s\t%s\t%s\t%s\n' "$$round" "$$build" "$$mode" "$$costs" "$$times" "$$waits" | tee -a "$$out/times.tsv"
+	            if grep -aq '^Network resource reads ' "$$run/$$mode.log"; then
+	                reads=$$(awk '/^Network resource reads / {
+	                    if (NF!=10 || $$4!=$$5+$$6 || $$7!=$$8+$$9 || $$4<1) exit 1
+	                    print $$4 "\t" $$5 "\t" $$6 "\t" $$7 "\t" $$8 "\t" $$9 "\t" $$10
+	                    found++
+	                } END {if (found!=1) exit 1}' "$$run/$$mode.log")
+	            fi
+	            printf '%d\t%s\t%s\t%s\t%s\t%s\t%s\n' "$$round" "$$build" "$$mode" "$$costs" "$$times" "$$waits" "$$reads" | tee -a "$$out/times.tsv"
 	        done
 	    done
 	done
