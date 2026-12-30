@@ -116,8 +116,13 @@ Run `make check-analysis/statistics` for native and Psi comparisons.
 
 ## Streaming intervals
 
-Import [interval.omg](interval.omg) and set a fresh `Series.seconds` to
-a positive whole-second width. Supply every packet in capture order with
+Import [interval.omg](interval.omg) and initialize a fresh `Series` with
+a positive duration. For one second set `seconds = 1`. For 100 ms set
+`nanoseconds = 100000000` and leave `seconds` zero. Keep the width fixed
+through the scan. [width.omg](width.omg) parses positive decimal seconds
+with up to nine fractional digits.
+
+Supply every packet in capture order with
 `observe(@mutable series, record, device_index, selected)`. Use the packet
 report's device index, or zero if unavailable. Emit the returned row
 whenever `row.counts.packets` is nonzero. At EOF, also emit the nonempty
@@ -127,10 +132,18 @@ rows from `remaining(@series, row_index)` for
 The first timed packet on each section, interface and device defines
 that clock's origin even when excluded by the filter. An interval of
 index *k* starts at origin plus *k* times the width and excludes the next
-boundary. Computation uses integer ticks and the interface's decimal or
-binary resolution. An interval too wide for the timestamp domain still
-covers all observations at or after the origin. Empty intervals are
-omitted even across long gaps.
+boundary. Compute its exact first instant with `start(row, width(@series))`.
+The calculation preserves the origin's decimal or binary capture
+resolution, including fractions below one nanosecond. A width longer
+than the entire timestamp domain still covers every observation at or
+after the origin. Empty intervals consume no rows or iterations.
+
+For a width spanning a whole number of capture ticks the clock caches
+an integer tick divisor. Otherwise multiply the unsigned timestamp
+difference by one billion and divide by the scaled width in 128-bit
+arithmetic. This avoids moving the boundary on a 1,024 Hz clock when
+100 ms corresponds to 102.4 ticks. The [width tests](width_tests.omg)
+check both sides of the boundary, including earlier packets.
 
 Only the largest selected time bucket remains open per key. Older selected
 observations produce additive rows with `late` set. An observation before
@@ -140,15 +153,16 @@ and taking the minimum and maximum of the length extrema. Untimed packets
 form a separate row per key with `timed=false`.
 
 Storage is bounded to 64 keys across the capture. Each timed record can
-reserve a key. Selected untimed records can also reserve a key. An
-unrepresentable resolution code, a clock profile change, a zero width
-or an untracked key increments `omitted` for selected packets. The totals
+reserve a key. Selected untimed records can also reserve a key. A
+resolution code above 255, a clock profile change, an invalid width,
+an index magnitude exceeding 64 bits or an untracked key increments
+`omitted` for selected packets. The totals
 in `selected` include those packets. Counts saturate at the unsigned
 64-bit maximum and `saturated` indicates overflow.
 
 ## Event intervals
 
-Set `EventSeries.packets.seconds` to a positive whole-second width.
+Set the width in `EventSeries.packets` as for a packet series.
 Call `observe_events(@mutable series, record, device_index, events)`
 once per packet in capture order. Supply the number of selected events
 completed by the packet, including zero for an unrelated packet. Emit

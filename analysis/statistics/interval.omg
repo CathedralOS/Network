@@ -2,6 +2,8 @@
 // Late packets are additive rows, never silently moved to a newer interval.
 use {network_pcap}/record.omg as rec;
 use statistics.omg as stats;
+use width.omg as duration;
+use {network_pcapng}/order.omg;
 
 public data Scope [copy] {
     section: u64;
@@ -16,6 +18,7 @@ public data Clock [copy] {
     resolution: u64;
     offset_seconds: i64;
     width_ticks: u64;
+    scaled_ticks: u128;
     index: u64;
     active: |stats|::Counts;
     untimed: |stats|::Counts;
@@ -23,6 +26,7 @@ public data Clock [copy] {
 
 public data Series {
     seconds: u64;
+    nanoseconds: u32;
     clocks: [Clock; 64];
     count: u64;
     scanned: u64;
@@ -80,21 +84,30 @@ machine slot(
     }
 }
 
-// A zero width in ticks denotes an interval wider than the entire range
-// of raw timestamps. Every nonnegative difference then belongs to bin 0.
-machine scale(
-    ticks: u64,
-    base: u64,
-    exponent: u64
-) -> u64
-    requires base > 0
-    terminates by exponent
-{
-    transition {
-        exponent == 0 -> ticks,
-        ticks > 0xffffffffffffffff / base -> 0,
-        _ -> scale(ticks *| base, base, exponent - 1)
-    }
+public machine width(
+    series: @Series
+) -> |duration|::Width {
+    |duration|::Width { seconds: series.seconds, nanoseconds: series.nanoseconds }
+}
+
+public machine active(
+    series: @Series
+) -> bool8 {
+    |duration|::valid(width(series))
+}
+
+public machine start(
+    row: Row,
+    period: |duration|::Width
+) -> |order|::Instant {
+    let origin: |order|::Instant = |order|::instant(|rec|::Record {
+        has_time: row.timed,
+        timestamp: row.origin,
+        offset_seconds: row.offset_seconds,
+        resolution: row.resolution,
+        ..
+    });
+    |duration|::start(origin, period, row.index, row.negative)
 }
 
 machine row(
@@ -112,23 +125,28 @@ machine row(
     }
 }
 
-machine include(
-    clock: @mutable Clock,
+machine bucket(
+    clock: @Clock,
     record: |rec|::Record
-) -> Row {
+) -> |duration|::Bin {
     let before: bool8 = record.timestamp < clock.origin;
     let distance: u64 = match before {
         true -> clock.origin -| record.timestamp,
         false -> record.timestamp -| clock.origin
     };
-    let width: u64 = clock.width_ticks;
-    // For negative differences, floor division rounds away from zero.
-    let interval_index: u64 = match {
-        width == 0 && before -> 1,
-        width == 0 -> 0,
-        before -> ((distance -| 1) / width) +| 1,
-        _ -> distance / width
+    let step: |duration|::Step = |duration|::Step {
+        whole_ticks: clock.width_ticks,
+        scaled_ticks: clock.scaled_ticks
     };
+    |duration|::locate(step, distance, before)
+}
+
+machine include(
+    clock: @mutable Clock,
+    record: |rec|::Record,
+    interval_index: u64
+) -> Row {
+    let before: bool8 = record.timestamp < clock.origin;
     mutable previous: Row;
     match before || interval_index < clock.index {
         true -> {
@@ -182,7 +200,7 @@ public machine observe(
         false -> {}
     };
     let valid: bool8 = match {
-        !packet || series.seconds == 0 || clock_index >= 64 || (record.has_time && record.resolution > 255) -> false,
+        !packet || !active(series) || clock_index >= 64 || (record.has_time && record.resolution > 255) -> false,
         !record.has_time && !selected -> false,
         _ -> {
             match clock_index == series.count {
@@ -198,10 +216,9 @@ public machine observe(
                     series.clocks[clock_index].origin = record.timestamp;
                     series.clocks[clock_index].resolution = record.resolution;
                     series.clocks[clock_index].offset_seconds = record.offset_seconds;
-                    series.clocks[clock_index].width_ticks = match record.resolution < 128 {
-                        true -> scale(series.seconds, 10, record.resolution),
-                        false -> scale(series.seconds, 2, record.resolution -| 128)
-                    };
+                    let step: |duration|::Step = |duration|::step(width(series), record.resolution);
+                    series.clocks[clock_index].width_ticks = step.whole_ticks;
+                    series.clocks[clock_index].scaled_ticks = step.scaled_ticks;
                 },
                 false -> {}
             };
@@ -219,7 +236,15 @@ public machine observe(
             |stats|::count(@mutable series.clocks[clock_index].untimed, record);
         },
         _ -> {
-            event = include(@mutable series.clocks[clock_index], record);
+            let bin: |duration|::Bin = bucket(@series.clocks[clock_index], record);
+            match bin.valid {
+                true -> {
+                    event = include(@mutable series.clocks[clock_index], record, bin.index);
+                },
+                false -> {
+                    series.omitted = series.omitted +| 1;
+                }
+            };
             match event.late {
                 true -> {
                     series.late = series.late +| 1;
