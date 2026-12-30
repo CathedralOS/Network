@@ -62,9 +62,10 @@ machine ndp_frame(
         ether_type: 0x86dd,
         ..
     };
-    let ok: bool8 = |eth|::encode_header(@mutable frame.bytes[..], header) == 14 && |ndp|::encode(@mutable frame.bytes[14..], message) == 72;
+    let length: u64 = |ndp|::encode(@mutable frame.bytes[14..], message);
+    let ok: bool8 = |eth|::encode_header(@mutable frame.bytes[..], header) == 14 && length != 0;
     frame.size = match ok {
-        true -> 86,
+        true -> 14 +| length,
         false -> 0
     };
     frame
@@ -156,7 +157,7 @@ public machine match_reply(
 }
 
 // Optional responder for a configured local address. This produces data
-// only and does not learn mappings. DAD defense belongs to the host.
+// only and does not learn mappings. Never use with a tentative address.
 public machine answer(
     link: Link,
     bytes: @[u8]
@@ -177,7 +178,8 @@ public machine answer(
     ) -> Frame {
         let q: |arp|::View = |arp|::decode(bytes);
         let eligible: bool8 = (h.destination == 0xffffffffffff || h.destination == link.mac) && q.status == |arp|::OK && q.operation == |arp|::REQUEST
-            && q.sender_mac == h.source && q.target_ip == |be|::dword(@link.local.octets[..], 0) && q.sender_ip != q.target_ip && |ip|::unicast(|ip|::ipv4(q.sender_ip));
+            && q.sender_mac == h.source && q.target_ip == |be|::dword(@link.local.octets[..], 0) && q.sender_ip != q.target_ip && (|ip|::unicast(|ip|::ipv4(q.sender_ip))
+            || (h.destination == 0xffffffffffff && q.sender_ip == 0));
         let a: |arp|::View = |arp|::View {
             operation: |arp|::REPLY,
             sender_ip: q.target_ip,
@@ -201,25 +203,86 @@ public machine answer(
         let group: [u8; 16] = |ndp|::solicited_group(@link.local.octets);
         let direct: bool8 = h.destination == link.mac && |slice|::bytes_equal(@q.destination[..], @link.local.octets[..]);
         let multicast: bool8 = h.destination == |ndp|::multicast_mac(@group) && |slice|::bytes_equal(@q.destination[..], @group[..]);
-        let eligible: bool8 = (direct || multicast) && q.status == |ndp|::OK && q.kind == |ndp|::SOLICIT && !q.duplicate_probe && (!q.has_mac
-            || q.mac == h.source) && |slice|::bytes_equal(@q.target [..], @link.local.octets[..]) && !|slice|::bytes_equal(
-            @q.source[..],
-            @link.local.octets[..]
-        );
+        let eligible: bool8 = (direct || multicast) && q.status == |ndp|::OK && q.kind == |ndp|::SOLICIT && (!q.has_mac || q.mac == h.source)
+            && |slice|::bytes_equal(@q.target [..], @link.local.octets[..]) && !|slice|::bytes_equal(@q.source[..], @link.local.octets[..]);
+        let destination: [u8; 16] = match q.duplicate_probe {
+            true -> [255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            false -> q.source
+        };
+        let mac: u64 = match q.duplicate_probe {
+            true -> |ndp|::multicast_mac(@destination),
+            false -> h.source
+        };
         let a: |ndp|::View = |ndp|::View {
             kind: |ndp|::ADVERTISE,
             source: link.local.octets,
-            destination: q.source,
+            destination: destination,
             target: link.local.octets,
             has_mac: true,
             mac: link.mac,
-            solicited: true,
+            solicited: !q.duplicate_probe,
             override: true,
             ..
         };
         transition eligible {
-            true -> ndp_frame(link.mac, h.source, a),
+            true -> ndp_frame(link.mac, mac, a),
             false -> Frame { .. }
         }
     }
+}
+
+// RFC 5227 ARP Probe or RFC 4862 DAD solicitation. Neither advertises
+// the proposed address as a configured source.
+public machine probe(
+    link: Link
+) -> Frame {
+    let ok: bool8 = valid(link);
+    let frame: Frame = match {
+        !ok -> Frame { .. },
+        link.local.version == 4 -> {
+            let v: |arp|::View = |arp|::View {
+                operation: |arp|::REQUEST,
+                sender_mac: link.mac,
+                target_ip: |be|::dword(@link.local.octets[..], 0),
+                ..
+            };
+            arp_frame(link.mac, 0xffffffffffff, v)
+        },
+        _ -> {
+            let group: [u8; 16] = |ndp|::solicited_group(@link.local.octets);
+            let v: |ndp|::View = |ndp|::View {
+                kind: |ndp|::SOLICIT,
+                destination: group,
+                target: link.local.octets,
+                ..
+            };
+            ndp_frame(link.mac, |ndp|::multicast_mac(@group), v)
+        }
+    };
+    frame
+}
+
+// For a tentative address only. Caller supplies incoming frames from
+// this interface, including the all-nodes and solicited-node groups.
+public machine conflicts(
+    link: Link,
+    bytes: @[u8]
+) -> bool8 {
+    let h: |eth|::View = |eth|::decode(bytes);
+    let ok: bool8 = valid(link) && h.status == |eth|::OK && h.tag_count == 0 && h.source != link.mac && mac_ok(h.source);
+    let result: bool8 = match {
+        !ok || bytes.length < 14 -> false,
+        h.ether_type == 0x0806 && link.local.version == 4 -> {
+            let p: |arp|::View = |arp|::decode(@bytes[14..]);
+            let local: u32 = |be|::dword(@link.local.octets[..], 0);
+            let competing: bool8 = p.operation == |arp|::REQUEST && p.sender_ip == 0 && p.target_ip == local;
+            p.status == |arp|::OK && p.sender_mac == h.source && (p.sender_ip == local || competing)
+        },
+        h.ether_type == 0x86dd && link.local.version == 6 -> {
+            let p: |ndp|::View = |ndp|::decode(@bytes[14..]);
+            p.status == |ndp|::OK && (p.kind == |ndp|::ADVERTISE || p.duplicate_probe) && |slice|::bytes_equal(@p.target [..], @link.local.octets[..])
+        },
+        _ -> false
+    };
+    result
 }

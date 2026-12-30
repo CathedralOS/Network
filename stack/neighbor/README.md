@@ -28,7 +28,7 @@ memory. It opens no socket, starts no timer and changes no routes.
 
 This is a direct Ethernet subset of RFC 826 and RFC 4861 sections 7.2–7.3.
 ARP and IPv6 share the same bounded retry policy. No proxy replies,
-unsolicited updates, router advertisements, duplicate address defense,
+unsolicited updates, router advertisements, ongoing address defense,
 queued application traffic or link-layer authentication. A changed MAC
 during probing requires re-resolution. Interface admission, rate limiting,
 randomized reachability intervals and address ownership remain host policy.
@@ -40,3 +40,12 @@ For inbound traffic, `usable(@table, link, peer, now_ms)` returns a
 confirmed or currently usable stale MAC before the current deadline.
 It returns zero on a miss, an incomplete mapping or an expired deadline.
 It never starts a probe, refreshes the entry or advances its phase.
+
+`probe` emits an ARP Probe or IPv6 DAD Neighbor Solicitation for a
+tentative address. Use `conflicts` on inbound frames during admission.
+It ignores reflected traffic from our MAC and flags competing probes,
+IPv4 claims and matching Neighbor Advertisements. Callers must supply
+only frames accepted by their link and scope. Unique MACs are required.
+For configured addresses only, `answer` also replies to such probes.
+The IPv6 advertisement goes to all nodes with the solicited bit clear.
+Neither probing nor answering installs a cache entry.
