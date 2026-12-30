@@ -11,6 +11,10 @@ stream grant covers the endpoint. The [HTTP client](../../../clients/http/)
 enforces the origin and representation checks. The static ETag does
 not authenticate the content or provide integrity on an untrusted link.
 
+To continue the same transfer after losing the first socket, see
+[resume after grant expiry](resume.md). It exercises two grants on
+one application channel and refuses a mismatched ETag on a 206.
+
 ## Follow a read
 
 1. Use a fresh [Download](../../../integrations/cathedral/http/#resume-a-download)
