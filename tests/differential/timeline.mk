@@ -80,3 +80,4 @@ timeline-mqtt:
 
 include tests/differential/service-statistics.mk
 include tests/differential/service-intervals.mk
+include tests/differential/timeline-tunnels.mk
