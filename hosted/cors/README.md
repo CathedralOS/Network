@@ -65,7 +65,8 @@ against a temporary TLS nginx listener on 127.0.0.1 port 30570. Use
 `NGINX_BIN=/absolute/path/to/nginx` to select a specific binary.
 The [expected log](../../tests/cors/expected.txt) checks the complete
 ordered request sequence, including no contact on five local refusals,
-no GET after rejected or redirected OPTIONS, and a cookie only on the
-authorized credentialed GET. The client checks duplicate origin headers,
+no GET after rejected or redirected OPTIONS, and cookies only on
+authorized credentialed GETs. A successful credentialed preflight still
+requires Allow-Credentials on the actual response. The client also checks duplicate origin headers,
 exposure, redirects, body limits and opaque responses. The second target
 exercises existing HTTP/1.1, HTTP/2 and concurrent provider behavior.
