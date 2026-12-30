@@ -1,0 +1,250 @@
+use {network_streams}/mqtt_messages.omg as mqtt;
+// Publishing topic names and message bytes requires an explicit selection.
+use {network_streams}/ws_messages.omg as websocket;
+use {network_streams}/decode.omg as app;
+use {network_tcp_observe}/provenance.omg as trace;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use output.omg as out;
+use views/application.omg as view;
+
+public data Selection [copy] {
+    # 1 case Records;
+    # 2 case Catalog;
+    # 3 case Payload(# 1 number: u64);
+    # 4 case Topic(# 1 number: u64);
+}
+
+public machine project(
+    protocol: u8,
+    client: @[u8],
+    server: @[u8],
+    client_index: @|trace|::Index,
+    server_index: @|trace|::Index,
+    first: u64,
+    selection: Selection,
+    line: @mutable |out|::Line
+) -> i32
+    reaches |io|::StandardOutput
+{
+    let ordinal: u64 = match selection {
+        Selection::Catalog -> 0,
+        Selection::Payload { number } -> number,
+        Selection::Topic { number } -> number,
+        Selection::Records -> 0
+    };
+    let topic: bool8 = match selection {
+        Selection::Topic { number } -> true,
+        _ -> false
+    };
+    transition {
+        protocol == |app|::MQTT -> publications(client, server, client_index, server_index, first, ordinal, topic, line),
+        protocol == |app|::WEBSOCKET && !topic -> socket_messages(client, server, client_index, server_index, first, ordinal, line),
+        _ -> 20
+    }
+}
+
+machine socket_messages(
+    client: @[u8],
+    server: @[u8],
+    client_index: @|trace|::Index,
+    server_index: @|trace|::Index,
+    first: u64,
+    selection: u64,
+    line: @mutable |out|::Line
+) -> i32
+    reaches |io|::StandardOutput
+{
+    mutable rows: [|websocket|::Message; 4096];
+    let catalog: |websocket|::Catalog = |websocket|::index(@mutable rows[..], client, server);
+    let code: i32 = match {
+        catalog.status == |websocket|::LIMIT || catalog.count > 4096 -> 4,
+        catalog.status != |websocket|::OK -> 20,
+        selection == 0 -> socket_rows(@rows[..catalog.count], client_index, server_index, first, line, 0),
+        selection > 4096 || selection > catalog.count -> 21,
+        _ -> {
+            let message: |websocket|::Message = rows[selection - 1];
+            match message.reverse {
+                true -> payload(server, message),
+                false -> payload(client, message)
+            }
+        }
+    };
+    code
+}
+
+machine socket_rows(
+    rows: @[|websocket|::Message],
+    client_index: @|trace|::Index,
+    server_index: @|trace|::Index,
+    first: u64,
+    line: @mutable |out|::Line,
+    message_index: u64
+) -> i32
+    reaches |io|::StandardOutput
+    terminates by rows.length -| message_index
+{
+    let ok: bool8 = match message_index < rows.length {
+        true -> {
+            let message: |websocket|::Message = rows[message_index];
+            |view|::begin(line, first, message.reverse, "websocket_message");
+            |out|::attribute(line, "number", message_index + 1);
+            |out|::attribute(line, "opcode", message.opcode as u64);
+            |out|::attribute(line, "length", message.length);
+            |out|::attribute(line, "frames", message.frames);
+            |out|::attribute(line, "controls", message.controls);
+            match message.reverse {
+                true -> span(line, server_index, message.start, message.stop),
+                false -> span(line, client_index, message.start, message.stop)
+            };
+            |out|::write_line(line)
+        },
+        false -> true
+    };
+    transition {
+        !ok -> 6,
+        message_index >= rows.length -> 0,
+        _ -> socket_rows(rows, client_index, server_index, first, line, message_index + 1)
+    }
+}
+
+machine span(
+    line: @mutable |out|::Line,
+    source_index: @|trace|::Index,
+    start: u64,
+    stop: u64
+) {
+    |out|::attribute(line, "offset", start);
+    |out|::attribute(line, "wire_length", stop -| start);
+    |out|::attribute(line, "start_packet", |trace|::source(source_index, start));
+    |out|::attribute(line, "end_packet", |trace|::source(source_index, stop -| 1));
+    |out|::text(line, "}\n");
+}
+
+machine payload(
+    bytes: @[u8],
+    message: |websocket|::Message
+) -> i32
+    reaches |io|::StandardOutput
+{
+    mutable scratch: [u8; 1048576];
+    let length: u64 = message.length;
+    let code: i32 = match {
+        length > 1048576 || !|websocket|::copy(@mutable scratch[..], bytes, message) -> 20,
+        _ -> write(@scratch[..length])
+    };
+    code
+}
+
+machine write(
+    bytes: @[u8]
+) -> i32
+    reaches |io|::StandardOutput
+{
+    let code: i32 = match bytes.length == 0 {
+        true -> 0,
+        false ->
+            match |console|::Console::write_stdout_bytes(bytes) {
+                |fs|::IoResult::Ok { count } ->
+                    match count == bytes.length {
+                        true -> 0,
+                        false -> 6
+                    },
+                _ -> 6
+            }
+    };
+    code
+}
+
+machine publications(
+    client: @[u8],
+    server: @[u8],
+    client_index: @|trace|::Index,
+    server_index: @|trace|::Index,
+    first: u64,
+    selection: u64,
+    topic: bool8,
+    line: @mutable |out|::Line
+) -> i32
+    reaches |io|::StandardOutput
+{
+    mutable rows: [|mqtt|::Publication; 4096];
+    let catalog: |mqtt|::Catalog = |mqtt|::index(@mutable rows[..], client, server);
+    let result: i32 = match {
+        catalog.status == |mqtt|::LIMIT || catalog.count > 4096 -> 4,
+        catalog.status != |mqtt|::OK -> 20,
+        selection == 0 -> publish_rows(@rows[..catalog.count], client_index, server_index, first, line, 0),
+        selection > 4096 || selection > catalog.count -> 21,
+        _ -> {
+            let publication: |mqtt|::Publication = rows[selection - 1];
+            match publication.reverse {
+                true -> extract(server, publication, topic),
+                false -> extract(client, publication, topic)
+            }
+        }
+    };
+    result
+}
+
+machine extract(
+    bytes: @[u8],
+    publication: |mqtt|::Publication,
+    topic: bool8
+) -> i32
+    reaches |io|::StandardOutput
+{
+    let start: u64 = match topic {
+        true -> publication.topic,
+        false -> publication.payload
+    };
+    let stop: u64 = match topic {
+        true -> publication.topic +| publication.topic_length,
+        false -> publication.stop
+    };
+    transition {
+        start > stop || stop > bytes.length -> 20,
+        _ -> write(@bytes[start..stop])
+    }
+}
+
+machine publish_rows(
+    rows: @[|mqtt|::Publication],
+    client_index: @|trace|::Index,
+    server_index: @|trace|::Index,
+    first: u64,
+    line: @mutable |out|::Line,
+    message_index: u64
+) -> i32
+    reaches |io|::StandardOutput
+    terminates by rows.length -| message_index
+{
+    let ok: bool8 = match message_index < rows.length {
+        true -> {
+            let publication: |mqtt|::Publication = rows[message_index];
+            |view|::begin(line, first, publication.reverse, "mqtt_message");
+            |out|::attribute(line, "number", message_index + 1);
+            |out|::attribute(line, "qos", publication.qos as u64);
+            |out|::attribute(line, "flags", publication.flags as u64);
+            match publication.id != 0 {
+                true -> |out|::attribute(line, "id", publication.id as u64),
+                false -> {}
+            };
+            |out|::attribute(line, "topic_offset", publication.topic);
+            |out|::attribute(line, "topic_length", publication.topic_length);
+            |out|::attribute(line, "message_offset", publication.payload);
+            |out|::attribute(line, "length", publication.stop -| publication.payload);
+            match publication.reverse {
+                true -> span(line, server_index, publication.start, publication.stop),
+                false -> span(line, client_index, publication.start, publication.stop)
+            };
+            |out|::write_line(line)
+        },
+        false -> true
+    };
+    transition {
+        !ok -> 6,
+        message_index >= rows.length -> 0,
+        _ -> publish_rows(rows, client_index, server_index, first, line, message_index + 1)
+    }
+}

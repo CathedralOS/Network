@@ -315,11 +315,23 @@ compare: tls-events
 include tests/differential/http2-objects.mk
 compare: http2-objects
 
+.PHONY: mqtt-messages
+compare: mqtt-messages
+mqtt-messages:
+	$(MAKE) -s -f tests/differential/mqtt-peer.mk offline
+
+.PHONY: websocket-messages
+compare: websocket-messages
+websocket-messages:
+	$(MAKE) -s -f tests/differential/ws-peer.mk offline
+
 include tests/differential/metadata.mk
 include tests/differential/names.mk
 include tests/differential/event-capture.mk
 include tests/differential/flow-capture.mk
 include tests/differential/exchange-capture.mk
+include tests/differential/dns-exchanges.mk
+include tests/differential/udp-exchanges.mk
 compare: names
 compare: metadata
 
@@ -340,4 +352,5 @@ tcp-windows:
 	jq -es 'length==170 and .[68].bytes_in_flight==2048 and .[69].zero_window and .[71].zero_window and .[73].window_update' $(D)/stalled.jsonl
 
 include tests/differential/mdns.mk
+include tests/differential/edns.mk
 compare: mdns

@@ -8,7 +8,9 @@ Choose a [TCP conversation](tcp.md) before using these modes. The [bounded reade
 - [Visible TLS handshake metadata](#visible-tls-handshake-metadata)
 - [DNS over TCP](#dns-over-tcp)
 - [MQTT 3.1.1](#mqtt-311)
+- [Export MQTT publications](#export-mqtt-publications)
 - [Complete HTTP and WebSocket streams](#complete-http-and-websocket-streams)
+- [Export WebSocket messages](#export-websocket-messages)
 - [Complete DNS streams](#complete-dns-streams)
 - [Longer TLS and HTTP/2 streams](#longer-tls-and-http2-streams)
 
@@ -102,6 +104,37 @@ The same numeric control fields and packet origins are available for
 up to 1 MiB per sender. Only a valid initial MQTT 3.1.1 CONNECT enables
 broker dissection. A 5.0 CONNECT leaves the server bytes unpaired.
 
+## Export MQTT publications
+
+```sh
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --mqtt --messages
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --mqtt --topic 3 >topic.txt
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --mqtt --message 3 >payload.bin
+```
+
+This [catalog](../../../analysis/streams/mqtt_messages.omg) lists each
+PUBLISH once in sender order, A before B. Use the one-based `number` to
+extract a specific occurrence. Number 3 in the example has topic
+`local/data` and payload `two`. Number 6 carries the broker's copy.
+Topics and bodies are untrusted and potentially sensitive. Both commands
+write the selected bytes without a newline. A successful zero-byte result
+is a valid empty payload. Check the exit code.
+
+Each `mqtt_message` row reports QoS, fixed-header flags and the packet ID
+when present. The full wire span begins at `offset` and covers
+`wire_length` bytes. The topic span uses `topic_offset` and
+`topic_length`. The application data begins at `message_offset` and
+covers `length` bytes. All offsets are relative to the sender's TCP data.
+`start_packet` and `end_packet` locate the first and last bytes of the
+whole PUBLISH. The listing omits topic names and message contents.
+
+Use a closed, undisputed TCP connection up to 1 MiB per sender, with A
+as the MQTT 3.1.1 client and a successful CONNACK. The inspector verifies
+both streams before writing any selection. A gap, malformed trailing
+control packet, rejected session or more than 4096 publications blocks
+export. Retransmitted MQTT publications remain separate rows. The
+inspector does not verify delivery or correlate broker forwarding.
+
 ## Complete HTTP and WebSocket streams
 
 ```sh
@@ -116,6 +149,39 @@ starting in packet 10 and ending in packet 11. The second recognizes
 a WebSocket upgrade, then reports one masked frame from A and two
 frames from B. It checks framing without exposing the payloads. Use
 `--objects` for the separate HTTP response object catalog.
+
+## Export WebSocket messages
+
+```sh
+build/inspect/inspect tests/differential/closed-ws.pcap --follow 1 --websocket --messages
+build/inspect/inspect tests/differential/closed-ws.pcap --follow 1 --websocket --message 1 >hello.bin
+```
+
+The first command lists the client text message in packet 7 and server
+text message in packet 8. The second writes the five bytes of `Hello`,
+without a newline. Treat the file as sensitive and untrusted. Binary
+messages and empty messages are valid. Check the exit code before using
+the result.
+
+Each `websocket_message` row has a one-based `number`. The
+[catalog](../../../analysis/streams/ws_messages.omg) lists A's messages
+first, then B's, preserving TCP order within each sender. `opcode` is
+1 for text or 2 for binary. `frames` counts data fragments and `length`
+counts their unmasked payload bytes. Pings, pongs and closes have no
+message numbers. `controls` counts control frames within the message's
+wire span. That span includes headers and masks. It begins at the
+sender-relative TCP byte `offset` and covers `wire_length` bytes.
+`start_packet` and `end_packet` identify the first observed sources of
+the span's first and last byte.
+
+Both commands require a complete TCP pair through FIN, up to 1 MiB per
+sender, with A as HTTP client. They rely on a visible HTTP/1.1 upgrade.
+They do not authenticate peers, verify the WebSocket challenge, decode
+encrypted traffic or apply extensions such as permessage-deflate.
+The catalog allows 4096 messages and up to 256 fragments each.
+A malformed or unfinished message, even after the selection, blocks
+all output. Use [frame inspection](#complete-http-and-websocket-streams)
+to investigate earlier evidence.
 
 ## Complete DNS streams
 

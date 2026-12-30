@@ -136,3 +136,8 @@ by TCP and QUIC providers, checks printable ASCII and rejects mixed
 preflight and GET fields. There is no method or credential selection at
 this layer. The [CORS client](../../clients/cors/) decides when a
 preflight is required and when to expose a response.
+
+The separate Resume record carries a browser-owned Last-Event-ID for
+[EventSource](../../hosted/eventsource/). TCP and QUIC share the same
+UTF-8, control character, length and edge-space checks. A preflight or
+ordinary GET cannot carry this identifier.

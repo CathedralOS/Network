@@ -24,9 +24,12 @@ The second inspection selects packet 2 and reports an answer TTL of
 | I want to… | Start with | Guide |
 | --- | --- | --- |
 | Read annotations or drop counts, compare files, or write a subset | `--metadata`, `--names`, `--compare`, `--capture`, `--capture-names` | [Capture files](guides/captures.md) |
+| Save paired unicast UDP questions and replies | `--dns --capture-exchanges` | [DNS datagrams](guides/dns.md#dns-over-udp) |
+| Save DNS questions and replies across split TCP segments | `--decode dns PORT --capture-exchanges` | [Matched DNS messages](guides/dns.md) |
 | Save an HTTP/1 request and its complete response | `--decode http PORT --capture-exchanges` | [HTTP exchange packets](guides/captures.md#save-an-http-exchange) |
 | Save entire TCP flows matching a packet or application event | `--tcp --capture-flows` or `--decode NAME PORT --capture-flows` | [Whole flows](guides/captures.md#save-whole-flows-matching-an-event) |
 | Save packets matching a TCP or application filter | `--tcp --capture` or `--decode NAME PORT --capture` | [Event subsets](guides/captures.md#save-packets-that-complete-matching-events) |
+| Read packet trees in another program | `--tree --protobuf` | [Packet schema and checks](guides/protobuf.md#packet-trees) |
 | Trace protocol spans or reconstruct fragments | `--tree`, `--reassemble` | [Packets](guides/packets.md) |
 | Match addresses, bytes and field comparisons, or export columns | `--where`, `--tsv` | [Filters and fields](guides/filters.md) |
 | Export captured bytes for a frame or transport payload | `--tsv frame.bytes`, `--tsv tcp.payload`, `--tsv udp.payload` | [Hexadecimal bytes](guides/filters.md#export-captured-bytes) |
@@ -45,6 +48,8 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Query HTTP, TLS, DNS, MQTT or WebSocket across conversations | `--decode NAME PORT` | [Stream events](guides/events.md) |
 | Inspect server-sent events in an open HTTP response | `--decode sse PORT` | [EventSource records](guides/events.md#query-server-sent-events) |
 | Match a proxy reply to the TLS records in its tunnel | `--decode proxy PORT` | [CONNECT and TLS](guides/events.md#query-connect-and-tls) |
+| Save an MQTT payload or its topic | `--follow FIRST --mqtt --messages` | [MQTT publications](guides/applications.md#export-mqtt-publications) |
+| Extract a complete WebSocket message | `--follow FIRST --websocket --messages` | [WebSocket messages](guides/applications.md#export-websocket-messages) |
 | List or export HTTP/1 and HTTP/2 responses | `--follow FIRST --objects` | [HTTP objects](guides/objects.md) |
 
 Check the [exit code](#exit-codes) and any summary before relying on a
@@ -104,6 +109,9 @@ the stored representation.
 | 16 | Unsupported or conflicting content coding |
 | 17 | Invalid or incomplete compressed representation |
 | 18 | Capture changed between reads during flow or exchange export |
+| 19 | Selected DNS exchange is incomplete, invalid or ambiguous |
+| 20 | Incomplete, invalid or unsupported application message stream |
+| 21 | Message number outside the application catalog |
 
 Diagnostics go to standard error. A late error can leave earlier complete lines on standard output. Check the process exit code before treating a result as complete.
 

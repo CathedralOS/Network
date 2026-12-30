@@ -152,6 +152,31 @@ duplicate a PCAPNG interface to check that matching by tuple alone would
 fail. Select three connections across 130 sections. A full table and a
 pipe input must both fail before a header is emitted.
 
+The [DNS exchange tests](dns-exchanges.mk) compare split, coalesced
+questions and reverse-order replies against editcap subsets. An
+[Unbound recording](dns-peer.pcap.gz) uses ID 0xb101 for every query.
+The first connection splits a prefix and then completes two differently
+named questions together. The second duplicates one question. TShark
+checks the names, split and answer bytes. The inspector must preserve
+the unique pairs and refuse duplicate candidates. TShark's
+`dns.response_to` can be ambiguous for reused IDs, so compare the actual
+payload packets using their direction, names and addresses.
+
+To regenerate in an isolated Linux namespace with Unbound, socat, ip,
+libpcap and the usual inspector test tools, run
+`make -f tests/differential/dns-peer.mk live` after `make inspect`.
+[Peer settings](dns-peer.conf) bind only to the namespace loopback.
+The checked-in capture was collected with Unbound 1.26.2 and no host
+interfaces. The default suite runs [offline](dns-peer.mk).
+
+The [UDP exchange test](udp-exchanges.mk) uses TShark to locate a
+response and its original query, then checks the editcap subset.
+Select a late reply among 8,193 pairs across a window boundary.
+Check the exact expiry deadline, a section reset, history overflow,
+a limited flow table and multicast exclusion. The optional live DNS
+lab also reuses one UDP tuple and ID after the first reply, and checks
+each peer address and response link before selecting the second pair.
+
 The [HTTP/1 exchange test](exchange-capture.mk) asks TShark for the
 request packet and reassembled response segments of `/part`. The same
 three packets must be selected by path, chunked framing, request
@@ -516,6 +541,23 @@ The complete-direction profile must also match the TShark reference and
 produce identical control rows. A WebSocket exchange presented as MQTT
 must emit no control records and leave broker data unpaired.
 
+### MQTT publication export
+
+Run `make -f tests/differential/Makefile mqtt-messages` to compare
+sender, QoS, packet ID, topic and payload bytes in the six PUBLISH
+records above. The additional [Mosquitto sample](mqtt-peer.pcap.gz)
+uses separate subscriber and publisher connections. Compare a
+131081-byte binary payload and a UTF-8 topic with TShark reassembly in
+both directions. Check the first and last TCP source packets, a retained
+empty publication and refusal of MQTT 5 bytes.
+
+The [peer test](mqtt-peer.mk) recreates this trace with
+`make -f tests/differential/mqtt-peer.mk live` on Linux. It requires
+Mosquitto, mosquitto_pub, mosquitto_sub, iproute2, libpcap and unprivileged
+user and network namespaces. The broker and capture run exclusively
+on the new namespace's loopback port 19883. The subscriber independently
+checks the received body against the file supplied to the publisher.
+
 ## Complete exchanges
 
 [Event checks](events.mk) compare TShark's `http.time` with completion
@@ -537,6 +579,23 @@ of [application.pcap](../../tools/inspect/fixtures/application.pcap)
 and adds two hand-encoded FIN/ACKs at sequences 177 and 156. Check every
 IP and TCP checksum with TShark, then compare WebSocket frame opcodes,
 payload lengths and packet origins after the upgrade.
+
+### WebSocket message export
+
+[Replay the websocketd recording](ws-peer.mk) with
+`make -f tests/differential/Makefile websocket-messages`. The
+[private loopback sample](ws-peer.pcap.gz) contains static test masks
+and synthetic text. A ping interrupts a fragmented text message.
+The ping mask itself crosses TCP segments. Compare frame counts,
+reassembled lengths, source packets and exported bytes in both directions
+against TShark. A second fixture checks that a gap or invalid trailing
+UTF-8 blocks export even for an earlier complete message.
+
+To recreate the exchange on Linux, install websocketd, socat, iproute2,
+libpcap and the ordinary capture tools. Run
+`make -f tests/differential/ws-peer.mk live` where unprivileged user and
+network namespaces are available. Only the new namespace's loopback
+interface is active. The local server runs `/bin/cat` on port 30954.
 
 ## Complete record cursors
 
@@ -764,6 +823,23 @@ occurrence of scalar fields. All 372 rows on the synthetic, Linux
 window, stalled-window and proxy recordings must agree. Extra assertions
 cover the backward capture clock, sender counter wrap, ambiguous echo
 and withheld ACK RTT after overlap.
+
+## EDNS options
+
+Run `make -f tests/differential/Makefile edns` after `make inspect`.
+[The UDP cases](edns.hex) use text2pcap with IPv4 and IPv6. Compare
+the three valid records with TShark after normalizing the extended
+return code from hex and DO from boolean text. The other six records
+cover an option crossing its record boundary, a duplicate OPT, a future
+version, an answer-section OPT, a non-root owner and option exhaustion.
+
+The [peer recording](edns-peer.pcap.gz) was made with the live recipe,
+Unbound 1.26.2 and a local-only zone. A split TCP length prefix precedes
+one EDNS query with the DO bit and three padding bytes. Compare both
+messages with TShark and require the exported exchange to include both
+query segments. Run `make -f tests/differential/edns-peer.mk live` to
+repeat inside a private Linux network namespace with socat and Unbound.
+The recorded run needs neither privileges nor a resolver.
 
 ## Multicast DNS and service records
 

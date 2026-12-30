@@ -221,6 +221,29 @@ let status: u8 = blocks? |browser|::cached_page(@mutable app, mode, route, parti
   the next visit. No cookie or HSTS changes from that response apply.
   See [the nginx checks](../../tests/pinned_pool/cache.omg).
 
+## Navigate between approved origins
+
+Start with an empty [sites.Profile](sites.omg) owned by one trusted
+caller. Call `sites.add` once per canonical HTTPS origin with its pinned
+numeric route. Check every return value before use. Duplicate origins,
+system resolution and a ninth entry fail. The first GET seals the list.
+
+```omega
+let status: u8 = blocks? |sites|::get(@mutable profile, partition, ca, reload, @mutable job);
+```
+
+Use the page limits and cache flags above. The original URL must be HTTPS.
+Up to five redirects can follow. After HSTS processing, each destination
+must match a granted HTTPS origin including port. Switching origins drops
+the previous page cache. The trust path, partition and HSTS rules stay
+bound. Requests omit credentials, ignore Set-Cookie and accept no caller
+headers. No grant extends to unlisted subdomains or embedded resources.
+
+On OK, read `job.address[..job.size]` for the canonical final URL and
+`job.page.hops` for the redirect count. Check HTTP status separately.
+On failure ignore job contents and supply a fresh URL on retry. Call
+`sites.revoke` to retire the profile. See the [dual-stack example](../../tests/pinned_pool/changes.omg).
+
 ## Authenticated streaming requests
 
 For [QUIC transfers](../http3_browser/#binary-transfers), use the HTTP/3

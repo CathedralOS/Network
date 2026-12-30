@@ -1,0 +1,193 @@
+// The same pinned browser checks every retry, including one denied
+// after a permitted first response. The peer records Last-Event-ID.
+use {network_hosted_eventsource}/cross_origin.omg as events;
+use {network_hosted_eventsource}/session.omg;
+use {network_eventsource}/schedule.omg;
+use {network_sse}/stream.omg;
+use {network_hosted_cors}/stream.omg as cors;
+use {network_navigation}/browser.omg;
+use {network_racing}/race.omg;
+use {omega}/language/core/collections/slice.omg;
+use {system}/time/time_host.omg as timer;
+
+data Observer {
+    source: |events|::Subscription;
+    events: u64;
+    first: |stream|::Event;
+    stop: bool8;
+}
+
+machine select(
+    state: @mutable Observer
+) -> @mutable |events|::Subscription {
+    @mutable state.source
+}
+
+data Attempt = machine(app: @mutable |browser|::Browser, subscription: @mutable Observer, grant: @|cors|::Grant, local: @[u8], limits: |cors|::Limits) -> |session|::Result blocks? terminates?;
+
+machine accept(
+    observer: @mutable Observer,
+    message: @|stream|::Event
+) -> bool8 {
+    match observer.events == 0 {
+        true -> {
+            observer.first = $message;
+        },
+        false -> {}
+    };
+    observer.events = observer.events +| 1;
+    !observer.stop
+}
+
+machine tcp(
+    app: @mutable |browser|::Browser,
+    subscription: @mutable Observer,
+    grant: @|cors|::Grant,
+    _local: @[u8],
+    limits: |cors|::Limits
+) -> |session|::Result
+    blocks?
+    terminates?
+{
+    blocks? |events|::publish::<Observer, select, accept>(app, subscription, grant, limits)
+}
+
+machine quic(
+    app: @mutable |browser|::Browser,
+    subscription: @mutable Observer,
+    grant: @|cors|::Grant,
+    local: @[u8],
+    limits: |cors|::Limits
+) -> |session|::Result
+    blocks?
+    terminates?
+{
+    blocks? |events|::publish_quic::<Observer, select, accept>(app, subscription, grant, local, limits)
+}
+
+data Site<'site> {
+    source: @'site [u8];
+    destination: @'site [u8];
+    local: @'site [u8];
+    ca: @'site [u8];
+    peer: |race|::Candidate;
+    partition: u64;
+}
+
+machine test<'site, const Send: Attempt>(
+    app: @mutable |browser|::Browser,
+    source: @'site [u8],
+    destination: @'site [u8],
+    local: @'site [u8],
+    ca: @'site [u8],
+    port: u16,
+    partition: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable peer: |race|::Candidate;
+    peer.family = 4;
+    peer.octets[0] = 127;
+    peer.octets[3] = 2;
+    peer.port = port;
+    peer.grant = 19;
+    let site: Site = Site {
+        source: source,
+        destination: destination,
+        local: local,
+        ca: ca,
+        peer: peer,
+        partition: partition
+    };
+    let resumed: bool8 = blocks? expect::<Send>(app, @site, "/events/resume", |schedule|::CLOSED, 0, 1, false);
+    let lost: bool8 = blocks? expect::<Send>(app, @site, "/events/lost", |schedule|::FAILED, |schedule|::REFUSED, 1, false);
+    let changed: bool8 = blocks? expect::<Send>(app, @site, "/events/changed", |schedule|::FAILED, |schedule|::REFUSED, 1, true);
+    let denied: bool8 = blocks? expect::<Send>(app, @site, "/events/private", |schedule|::FAILED, |schedule|::REFUSED, 0, false);
+    let moved: bool8 = blocks? expect::<Send>(app, @site, "/events/redirect", |schedule|::FAILED, |schedule|::REFUSED, 0, false);
+    let mime: bool8 = blocks? expect::<Send>(app, @site, "/events/mime", |schedule|::FAILED, |schedule|::RESPONSE, 0, false);
+    let stopped: bool8 = blocks? expect::<Send>(app, @site, "/events/stop", |schedule|::CANCELLED, 0, 1, false);
+    let unsafe_id: bool8 = blocks? expect::<Send>(app, @site, "/events/identifier", |schedule|::FAILED, |schedule|::IDENTIFIER, 1, false);
+    let too_large: bool8 = blocks? expect::<Send>(app, @site, "/events/oversized", |schedule|::FAILED, |schedule|::LIMIT, 0, false);
+    transition {
+        !resumed -> 160,
+        !lost -> 161,
+        !changed -> 162,
+        !denied -> 163,
+        !moved -> 164,
+        !mime -> 165,
+        !stopped -> 166,
+        !unsafe_id -> 167,
+        !too_large -> 168,
+        _ -> 0
+    }
+}
+
+machine expect<'site, const Send: Attempt>(
+    app: @mutable |browser|::Browser,
+    site: @'site Site,
+    path: @'site [u8],
+    phase: u8,
+    reason: u8,
+    count: u64,
+    replace_peer: bool8
+) -> bool8
+    blocks?
+    terminates?
+{
+    mutable grant: |cors|::Grant = |cors|::Grant {
+        source: site.source,
+        destination: site.destination,
+        path: path,
+        trust_file: site.ca,
+        peer: site.peer,
+        partition: site.partition,
+        allow_options: false
+    };
+    let policy: |schedule|::Policy = |schedule|::Policy {
+        initial_ms: 500,
+        minimum_ms: 5,
+        maximum_ms: 1000,
+        max_attempts: 2
+    };
+    let limits: |cors|::Limits = |cors|::Limits {
+        max_encoded: 8192,
+        max_decoded: 8192,
+        header_ms: 3000,
+        idle_ms: 3000,
+        total_ms: 5000
+    };
+    mutable address: [u8; 512];
+    let size: u64 = site.destination.length +| path.length;
+    mutable subscription: Observer;
+    subscription.stop = phase == |schedule|::CANCELLED;
+    let opened: bool8 = size <= 512 && |slice|::copy_bytes_range(site.destination, @mutable address[..], 0, 0, site.destination.length) && |slice|::copy_bytes_range(
+        path,
+        @mutable address[..],
+        0,
+        site.destination.length,
+        path.length
+    ) && |events|::open(app, @mutable subscription.source, @grant, site.local, @address[..size], policy, |session|::now() +| 15000);
+    let first: |session|::Result = blocks? Send(app, @mutable subscription, @grant, site.local, limits);
+    let resuming: bool8 = first.phase == |schedule|::WAITING;
+    let verified: bool8 = !resuming || (first.due -| subscription.source.channel.schedule.last == 10 && first.delivered == 1 && first.status == 200
+        && subscription.first.id.length == 3 && |slice|::bytes_equal(@subscription.first.id.bytes[..3], "海"));
+    let final: |session|::Result = match resuming {
+        false -> first,
+        true -> {
+            blocks? |timer|::TimeHost::sleep(15);
+            match replace_peer {
+                true -> {
+                    grant.peer.grant = 20;
+                },
+                false -> {}
+            };
+            blocks? Send(app, @mutable subscription, @grant, site.local, limits)
+        }
+    };
+    let closed: bool8 = phase != |schedule|::CLOSED || (resuming && final.status == 204);
+    let hidden: bool8 = reason != |schedule|::REFUSED || final.status == 0;
+    let payload: bool8 = count == 0 || (subscription.first.length == 3 && |slice|::bytes_equal(@subscription.first.payload[..3], "one"));
+    opened && verified && closed && hidden && payload && first.attempted && final.attempted != replace_peer && final.phase == phase && final.reason == reason
+        && subscription.events == count
+}

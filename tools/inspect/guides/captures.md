@@ -10,6 +10,7 @@ Use [input.omg](../input.omg) to trace file offsets and read decisions. Check ca
 - [Filtered capture output](#filtered-capture-output)
 - [Save packets that complete matching events](#save-packets-that-complete-matching-events)
 - [Save whole flows matching an event](#save-whole-flows-matching-an-event)
+- [Save a DNS exchange](dns.md)
 - [Save an HTTP exchange](#save-an-http-exchange)
 - [Inspector stack checks](#inspector-stack-checks)
 
@@ -17,7 +18,7 @@ Use [input.omg](../input.omg) to trace file offsets and read decisions. Check ca
 
 The inspector reads sequentially and retains a 1 MiB window. Each classic packet including its 16-byte header or each complete PCAPNG block must fit. Header, payload and block trailer splits across reads are handled by retaining an incomplete suffix. Previously emitted records are discarded. Positions, packet numbering, predicates, section boundaries and interface clocks survive refills. The packet dissector has a separate 262,144-byte frame budget and can report `limit`.
 
-On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe for single-pass commands. [Whole flows](#save-whole-flows-matching-an-event) and [HTTP exchanges](#save-an-http-exchange) require a seekable file. The input must reach EOF for successful completion. The [streaming benchmark](../../../tests/benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
+On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe for single-pass commands. [Whole flows](#save-whole-flows-matching-an-event), [DNS exchanges](dns.md) and [HTTP exchanges](#save-an-http-exchange) require a seekable file. The input must reach EOF for successful completion. The [streaming benchmark](../../../tests/benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
 
 ## Capture metadata
 
@@ -267,7 +268,7 @@ Missing intervening traffic can prevent standalone decoding. Use
 handshake or want to run the strict capture-order decoder again.
 
 The [same two scans and metadata rules](#save-whole-flows-matching-an-event)
-apply. Only the in-order HTTP/1 profile accepts this option. Unrecognized,
+apply. HTTP exchange capture uses the in-order HTTP/1 profile. Unrecognized,
 incomplete or out-of-order data can prevent a message from being emitted
 and matched. Check the ordinary decoder summary for gaps or truncation.
 A selected request or interim response without a complete paired final

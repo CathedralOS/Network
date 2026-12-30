@@ -100,7 +100,15 @@ build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --whe
 build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --tsv http.host,http.request.uri.path --where 'http.request.uri.path!=/part'
 ```
 
-These three fields have `sensitive:true` in `--filters`. A predicate
+Use `contains`, `startswith` and `endswith` with a quoted literal to
+select decoded strings, including those split across packets.
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --where 'http.host startswith "127." and http.request.uri.path endswith "art"'
+build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --where 'mqtt.topic contains "/data"'
+```
+
+These three HTTP and TLS fields have `sensitive:true` in `--filters`. A predicate
 can use them without exporting their contents. JSON Lines never emits
 them. Explicit TSV columns reveal the observed strings. Use this on
 authorized captures and protect the output and command history. Host
@@ -111,7 +119,7 @@ port. Both compare with ASCII case folding. Path comparison is exact,
 with percent escapes preserved. Paths include the leading slash and
 exclude query strings and fragments. An absent field produces an empty
 cell. See [string predicates](../../../analysis/query/README.md#sensitive-string-predicates)
-for quoting and equality rules.
+for quoting, operator rules and search limits.
 
 The TSV encoding uses `\xHH` byte escapes for whitespace, control and
 non-ASCII bytes, quotes, backslashes and a leading `=`, `+`, `-` or
@@ -363,6 +371,9 @@ interpret arbitrary tunneled protocols. Sequence replay requires
 a complete capture, so use a capture-wide query for reset flows.
 
 ## Query DNS over TCP across conversations
+
+To retain the matching questions, replies and contributing TCP segments,
+see [Save matched DNS messages](dns.md).
 
 ```sh
 build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --where 'dns.qname=example.test && dns.response_to=4'

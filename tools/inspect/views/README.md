@@ -14,9 +14,12 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--interval SECONDS --sum FIELD,...` | [Read numeric occurrences](../../../analysis/query/numbers.omg) | [Render shared measures](measures.omg) on [each clock](../../../analysis/statistics/measures.omg) |
 | Event `--capture` or `--capture-names` | [The event reader](events/stream.omg) asks for metadata as well as packets | [Forward selected records](events/capture.omg) with the ordinary [subset policy](capture.omg) |
 | Event `--capture-flows` | [Mark matching conversation slots](events/flows.omg) | [Verify reads](../file_checks.omg) before replay through the same [capture writer](events/capture.omg) |
+| `--dns --capture-exchanges` | [Identify packets and their DNS clock](udp_capture.omg) | [Correlate unicast DNS](dns.omg) and [retain the unique pair](dns_exchanges.omg) |
+| `--decode dns PORT --capture-exchanges` | [Read framed DNS messages](events/dns.omg) | [Select both sides of each unique match](dns_exchanges.omg) |
 | `--decode http PORT --capture-exchanges` | [Collect all messages in each packet](events/http.omg) | [Mark paired request and reply ranges](events/exchanges.omg) for [checked replay](events/stream.omg) |
 | Event `--interval` | Count [matching events on each packet](events/stream.omg) | [Completed event and packet bins](events/interval.omg) |
-| `--conversations --protobuf` | [Select complete conversations](conversations.omg) | [Bounded encoder](protobuf.omg) and [external schema](../conversations.proto) |
+| `--tree --protobuf` | [Select original frames](../packets.omg) | [Packet encoder](protobuf/trees.omg) and [wire primitives](protobuf/wire.omg) |
+| `--conversations --protobuf` | [Select complete conversations](conversations.omg) | [Flow encoder](protobuf/flows.omg) and [external schema](../conversations.proto) |
 | `--latency` | Select [stream responses and ACKs](events/latency.omg) or [UDP replies](dns_latency.omg) | [Histogram output](latency.omg) and [observed percentile bounds](../../../analysis/statistics/latency.omg) |
 | `--names` or `--capture-names` | `scan` selects a Name Resolution Block | [Address annotations](resolution.omg) and [reader](../../../analysis/capture/pcapng/names.omg) |
 | `--metadata` or `--capture` | `scan` keeps the original record | [Annotations](annotations.omg) or [capture output](capture.omg) |
@@ -32,6 +35,8 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--conversations --latency` | [Validate the opening](../../../analysis/conversations/timing.omg) while observing every segment | [Count each selected TCP conversation once](handshake_latency.omg) |
 | `--endpoints` | [Conversations](conversations.omg) assign packets to scoped tuples | [Endpoint counts](endpoints.omg) |
 | `--follow FIRST` | `follow` validates the mode. [Late packet lookup](target.omg) can select a single tuple for replay. | [TCP evidence](conversations.omg), [sequence analysis](sequence.omg) or [application framing](application.omg) |
+| `--follow FIRST --mqtt --messages` | [Check the CONNECT and CONNACK](../../../analysis/streams/mqtt_messages.omg) | [Publication rows, topic and payload bytes](messages.omg) |
+| `--follow FIRST --websocket --messages` | [Verify both directions](full.omg) | [List messages and export a selection](messages.omg) using the [WebSocket catalog](../../../analysis/streams/ws_messages.omg) |
 | `--follow FIRST --full` | [Both TCP directions](conversations.omg) must be complete | [Application records](full.omg) |
 | `--follow FIRST --large` | [Open one file](large/follow.omg) and [index TCP payload locations](large/sources.omg) | [Range ordering](../../../analysis/tcp/ranges.omg) and [byte comparisons and output](large/bytes.omg) |
 | `--large --decode NAME` | [Restore sender order and source packets](large/directions.omg) | [Replay verified ranges](large/replay.omg) into the [event adapters](events/README.md) |
