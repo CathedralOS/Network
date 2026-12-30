@@ -1,0 +1,149 @@
+use input.omg;
+use output.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {network_pcap}/pcap.omg as pc;
+use {network_pcap}/record.omg as rec;
+use {network_pcap}/fields.omg;
+use {network_pcapng}/pcapng.omg as ng;
+use {network_packet}/inspect.omg as packet;
+
+machine fail(
+    message: @[u8],
+    code: i32
+) -> i32
+    reaches |io|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(message);
+    code
+}
+
+machine argument(
+    index: u64,
+    buffer: @mutable [u8]
+) -> u64
+    reaches |io|::ProcessArguments
+{
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, buffer);
+    transition arg {
+        |args|::ArgumentRead::Ok { length } -> length,
+        |args|::ArgumentRead::End -> 0,
+        _ -> 0xffffffffffffffff
+    }
+}
+
+public machine main()
+    blocks?
+    reaches |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |proc|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable path: [u8; 4096];
+    mutable field: [u8; 128];
+    mutable extra: [u8; 1];
+    let path_len: u64 = argument(1, @mutable path[..]);
+    let name_len: u64 = argument(2, @mutable field[..]);
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3, @mutable extra[..]);
+    let code: i32 = match {
+        path_len == 0 || path_len > 4096 || name_len > 128 || !(end in |args|::ArgumentRead::End) -> fail("usage: inspect FILE [FIELD]", 2),
+        _ -> blocks? run(@path[..path_len], @field[..name_len])
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+machine run(
+    path: @[u8],
+    field: @[u8]
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable bytes: [u8; 1048577];
+    let input_file: |input|::Loaded = blocks? |input|::load(path, @mutable bytes[..]);
+    transition {
+        !input_file.ok -> fail("inspect: cannot read capture", 3),
+        input_file.size > 1048576 -> fail("inspect: input exceeds 1 MiB", 4),
+        _ -> start(@bytes[..input_file.size], field)
+    }
+}
+
+data State {
+    pcap: |pc|::Reader;
+    pcapng: |ng|::Reader;
+    next_generation: bool8;
+    line: |output|::Line;
+}
+
+machine start(
+    bytes: @[u8],
+    filter: @[u8]
+) -> i32
+    reaches |io|::StandardOutput + |io|::StandardError
+{
+    mutable state: State;
+    state.next_generation = |fields|::word(bytes, 0, false) == 0x0a0d0d0a;
+    scan(@mutable state, bytes, filter, 1, bytes.length)
+}
+
+machine scan(
+    state: @mutable State,
+    bytes: @[u8],
+    filter: @[u8],
+    index: u64,
+    budget: u64
+) -> i32
+    reaches |io|::StandardOutput + |io|::StandardError
+    terminates by budget
+{
+    let record: |rec|::Record = match state.next_generation {
+        true -> |ng|::read(@mutable state.pcapng, bytes),
+        false -> |pc|::read(@mutable state.pcap, bytes)
+    };
+    let ok: bool8 = match record.status == |rec|::Status::Packet {
+        true -> emit(@mutable state.line, bytes, filter, index, record),
+        false -> true
+    };
+    transition {
+        record.status == |rec|::Status::End -> 0,
+        record.status == |rec|::Status::Invalid -> fail("inspect: malformed capture", 5),
+        record.status == |rec|::Status::Truncated -> fail("inspect: incomplete capture", 5),
+        record.status == |rec|::Status::Unsupported -> fail("inspect: unsupported capture format", 5),
+        record.status == |rec|::Status::Limit || budget == 0 -> fail("inspect: capture resource limit reached", 4),
+        !ok -> fail("inspect: cannot export packet", 6),
+        record.status == |rec|::Status::Packet -> scan(state, bytes, filter, index +| 1, budget - 1),
+        _ -> scan(state, bytes, filter, index, budget - 1)
+    }
+}
+
+machine emit(
+    line: @mutable |output|::Line,
+    bytes: @[u8],
+    filter: @[u8],
+    index: u64,
+    r: |rec|::Record
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let ok: bool8 = match {
+        r.offset > bytes.length || r.captured > bytes.length - r.offset -> false,
+        _ -> {
+            let report: |packet|::Report = |packet|::inspect(@bytes[r.offset..r.offset + r.captured], r.link_type, r.original);
+            |output|::render(line, index, r, @report, filter);
+            let n: u64 = line.size;
+            match {
+                line.overflow || n > 8192 -> false,
+                _ -> {
+                    let written: |fs|::IoResult = |console|::Console::write_stdout_bytes(@line.bytes[..n]);
+                    match written {
+                        |fs|::IoResult::Ok { count } -> count == n,
+                        _ -> false
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
