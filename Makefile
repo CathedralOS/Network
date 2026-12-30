@@ -18,7 +18,7 @@ PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations 
            stack/pmtu stack/reassembly stack/routing stack/simulation/link \
            stack/simulation/topology stack/sockets stack/transport \
            tools/inspect
-INTEGRATION = integrations/cathedral tests/replay
+INTEGRATION = integrations/cathedral tests/replay tests/schema
 CHECKS = $(addprefix check-,$(PACKAGES) $(INTEGRATION))
 .PHONY: test integration verify inspect loopback bench format-check $(CHECKS)
 test: $(addprefix check-,$(PACKAGES))

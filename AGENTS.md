@@ -23,7 +23,12 @@ Run hosted examples with a timeout. Record what was actually tested.
 - Give a package a clear entry file and a short route from caller to helpers
   in its README. Keep public import paths stable. Group mixed responsibilities
   behind a few meaningful choices. A protocol or test catalog can stay flat.
-- Name values by role, including offsets, lengths, views and cursors. Use an
+- Use role names such as `packet_index`, `header_length` and `source_offset`
+  instead of anonymous counters, single letters and a generic `index`.
+  Preserve public spelling when changing it would break named payloads.
+  Number new portable result cases and payload fields using the
+  [schema guide](tests/schema/README.md#maintain-a-stable-mapping).
+  Never infer a protocol code from a case position. Use an
   Omega domain for a recurring invariant. Keep slice bounds tied to the actual
   bytes and preserve field IDs, ordering, partial results and limits.
 - Update imports, links, build recipes and fixture paths together. Keep CLI

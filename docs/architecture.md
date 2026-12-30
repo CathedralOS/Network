@@ -14,6 +14,7 @@ records the design discussion before implementation.
 | A Cathedral app sends a request | [Guest program](../examples/cathedral/) | [Broker](../examples/cathedral/service/broker.omg), [frame adapter](../integrations/cathedral/adapter.omg), [recorded exchange](../tests/cathedral_http/) |
 | A guest receives two responses | [Wait for the next page](../examples/cathedral/service/responses.omg) | [Schedule both sockets](../examples/cathedral/service/pair.omg), [check completion under loss](../examples/concurrent/peer.mk) |
 | A Cathedral guest follows a redirect | [Check the URL and cookie scope](../examples/chromatic/navigation/session.omg) | [Resolve both links](../examples/chromatic/navigation/document.omg), [validate the stylesheet](../examples/chromatic/navigation/reload.omg), [compare nginx and TShark evidence](../examples/chromatic/peer.mk) |
+| A consumer persists a result | [Select the stable case number](../tests/schema/) | [Encode the declared shape](../tests/schema/tests.omg), [compare with protoc](../tests/schema/Makefile) |
 | A recording arrives in pieces | [Refill a bounded window](../tools/inspect/input.omg) | [Read a record](../analysis/capture/), [interpret its frame](../analysis/packet/inspect.omg), [compare with TShark](../tests/differential/) |
 | A user requests live capture | [Check arguments](../tools/capture/policy.omg) | [Open libpcap](../tools/capture/linux.omg), [test inside a disconnected guest](../tests/guest/) |
 
