@@ -14,6 +14,7 @@ check: resolver
 	$(MAKE) -f tests/pool/Makefile
 	$(MAKE) -f tests/cors/Makefile
 	$(MAKE) -f tests/hsts/Makefile
+	$(MAKE) -f tests/strict/Makefile
 	$(MAKE) -f tests/websocket/Makefile
 	$(MAKE) -f tests/wss/Makefile
 	$(MAKE) -f tools/capture/Makefile check

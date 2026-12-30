@@ -1,0 +1,128 @@
+// Opt-in HSTS state. Share only within one trust and profile partition.
+// A zero partition disables these hooks for ordinary navigation.
+use {network_hsts}/policy.omg as hsts;
+use {network_hosted_http}/fetch.omg;
+use {network_url}/target.omg as url;
+use {network_http}/syntax.omg;
+use {omega}/language/core/collections/slice.omg;
+use model.omg;
+use policy.omg;
+
+public data Profile {
+    entries: [|hsts|::Entry; 64];
+    partition: u64;
+    trust_path: [u8; 4096];
+    trust_length: u64;
+    last: u64;
+    revoked: bool8;
+    upgrades: u64;
+    stored: u64;
+    removed: u64;
+    ignored: u64;
+    full: u64;
+}
+
+machine pin(
+    profile: @mutable Profile,
+    session: @|model|::Session,
+    partition: u64,
+    trust: @[u8]
+) -> bool8 {
+    profile.upgrades = 0;
+    profile.stored = 0;
+    profile.removed = 0;
+    profile.ignored = 0;
+    profile.full = 0;
+    let n: u64 = profile.trust_length;
+    let ok: bool8 = match {
+        profile.revoked || !|policy|::allowed(session, partition, trust) -> false,
+        profile.partition != 0 -> profile.partition == partition && n <= 4096 && |slice|::bytes_equal(trust, @profile.trust_path[..n]),
+        !|slice|::copy_bytes_range(trust, @mutable profile.trust_path[..], 0, 0, trust.length) -> false,
+        _ -> {
+            profile.trust_length = trust.length;
+            profile.partition = partition;
+            true
+        }
+    };
+    ok
+}
+
+// Normalize first. Apply policy before origin authorization, cookies,
+// cache lookup, name resolution or transport. Never send plaintext.
+machine prepare(
+    profile: @mutable Profile,
+    page: @mutable |model|::Page
+) -> u8 {
+    let result: u8 = match profile.partition == 0 {
+        true -> |model|::OK,
+        false -> {
+            let now: u64 = |policy|::now();
+            let decision: |hsts|::Decision = |hsts|::prepare(@profile.entries[..], page.target, now, |hsts|::NORMAL);
+            match {
+                now == 0 || now < profile.last -> |model|::FAILED,
+                _ -> {
+                    profile.last = now;
+                    match {
+                        decision.status == |hsts|::BLOCKED || !decision.destination.tls -> |model|::REFUSED,
+                        decision.status == |hsts|::UPGRADED -> {
+                            profile.upgrades = profile.upgrades +| 1;
+                            page.target = decision.destination;
+                            |model|::OK
+                        },
+                        _ -> |model|::OK
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Only reached for completed HTTPS network exchanges. The first field
+// wins, including if it is malformed. A cache hit never renews a rule.
+machine learn(
+    profile: @mutable Profile,
+    target_url: @|url|::Target,
+    fields: @|fetch|::Block,
+    registrable: u64,
+    now: u64,
+    index: u64
+)
+    requires index <= 64
+    terminates by 64u64 - index
+{
+    let done: bool8 = match {
+        profile.partition == 0 || index >= fields.count || index >= 64 -> true,
+        _ -> {
+            let f: |fetch|::Field = fields.fields[index];
+            match |syntax|::same(@fields.bytes[..], f.start, f.name_end, "strict-transport-security", true) {
+                false -> false,
+                true -> {
+                    let status: u8 = match f.value_start <= f.end && f.end <= 16384 {
+                        true -> |hsts|::learn(@mutable profile.entries[..], target_url, true, registrable, now, @fields.bytes[f.value_start..f.end]),
+                        false -> |hsts|::REFUSED
+                    };
+                    match status {
+                        |hsts|::STORED -> {
+                            profile.stored = profile.stored +| 1;
+                        },
+                        |hsts|::REMOVED -> {
+                            profile.removed = profile.removed +| 1;
+                        },
+                        |hsts|::LIMIT -> {
+                            profile.full = profile.full +| 1;
+                        },
+                        _ -> {
+                            profile.ignored = profile.ignored +| 1;
+                        }
+                    };
+                    true
+                }
+            }
+        }
+    };
+    transition {
+        done || index >= 64 -> {},
+        _ -> learn(profile, target_url, fields, registrable, now, index + 1)
+    }
+}

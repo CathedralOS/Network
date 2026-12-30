@@ -67,6 +67,45 @@ cookie invalidation and revocation. Each session owns its fixed storage, so
 reserve sufficient stack space when nesting calls or use caller-owned storage.
 
 
+## Opt-in strict transport
+
+Call `strict_get` with a mutable StrictProfile followed by the same
+arguments as `get`. See the [loopback application](../../tests/strict/).
+Use this entry point consistently when a profile requires policy tracking.
+The existing `get`, `resources` and `pages` modes still require HTTPS
+inputs and do not consult or update a StrictProfile.
+
+- Start with a zeroed profile. Bind it to a private partition and trusted
+  CA configuration. The first call passing the local profile checks pins
+  both values even if its URL is refused. Serialize access. Never accept
+  state, a grant or a CA selection from page content.
+- Reuse the same profile across participating origins in the partition.
+  Supply a separate Session and an independent canonical HTTPS grant per
+  origin. The profile carries only transport rules and their metadata.
+  The per-origin sessions own the cookies and cached bodies.
+- [Transport checks](transport.omg) apply the [HSTS policy](../../clients/hsts/)
+  to every normalized destination before origin authorization, cookie
+  selection, cache lookup or contact. A matching active entry upgrades
+  HTTP to HTTPS. Explicit nondefault ports are retained. Unknown HTTP
+  destinations and restricted ports are refused. Redirects stay inside
+  the original authorized origin after any upgrade. No plaintext fallback.
+- The first Strict-Transport-Security field on a completed authenticated
+  exchange can change policy, including on a redirect or 304. A cache
+  hit cannot refresh policy. Public suffixes and literal hosts cannot
+  install entries. Expiry uses UTC seconds and a clock rollback fails
+  closed. A full table of 64 active entries keeps existing rules.
+- The profile reports per-call counts in `upgrades`, `stored`, `removed`,
+  `ignored` and `full`. An upgrade can still fail authorization. A later
+  navigation failure does not undo a verified earlier update. Revoke
+  the profile with `revoke_profile` and separately revoke each Session
+  at a partition or trust change. No disk persistence or preload list.
+
+Run `make -f tests/strict/Makefile` with nginx, OpenSSL and Debian's
+libnss-wrapper. The fixture supplies DNS names through a process-local
+hosts file on loopback port 30720. It never changes the system hosts
+file. Use an absolute NSS_WRAPPER path if needed. The optional `trace`
+target requires strace.
+
 ## Ordered pages
 
 Use `pages` for a known sequence of top-level GETs on one canonical
