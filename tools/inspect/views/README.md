@@ -21,6 +21,7 @@ It recognizes the mode, validates its arguments and chooses a scan.
 | `--follow FIRST --full` | [Both TCP directions](conversations.omg) must be complete | [Application records](full.omg) |
 | `--follow FIRST --large` | [Open one file](large/follow.omg) and [index TCP payload locations](large/sources.omg) | [Range ordering](../../../analysis/tcp/ranges.omg) and [byte comparisons and output](large/bytes.omg) |
 | `--large --decode NAME` | [Restore sender order and source packets](large/directions.omg) | [Replay verified ranges](large/replay.omg) into the [event adapters](events/README.md) |
+| `--large --decode http` | [Frame all complete pairs](large/http.omg) and retain [message locations](../../../analysis/streams/http_history.omg) | [Merge HTTP/1.1 events by original completion packet](large/http_events.omg) |
 | `--large --objects` or `--large --object N` | [HTTP object export](large/http.omg) requires complete ranges in both directions | [Window requests and pairing](../../../analysis/streams/object_windows.omg) |
 | `--large --http2 --objects` or `--large --http2 --object N` | [Read one frame and retain selected DATA ranges](large/http2.omg) | [Frame windows](../../../analysis/streams/h2_windows.omg) and [stream pairing](../../../analysis/streams/h2_objects.omg) |
 | `--objects`, `--object` or `--decoded` | [Object export](objects.omg) validates the exchange | [Optional content decoding](../expansion.omg) |

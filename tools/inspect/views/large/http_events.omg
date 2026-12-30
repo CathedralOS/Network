@@ -1,0 +1,199 @@
+// Apply stream filters to the same validated HTTP exchange used to
+// export response objects. Body bytes stay in the verified capture.
+use views/large/sources.omg;
+use views/large/bytes.omg as content;
+use views/large/http.omg;
+use views/events/profile.omg;
+use views/events/http.omg as fields;
+use views/events/report.omg as rendering;
+use output.omg;
+use {network_streams}/objects.omg;
+use {network_streams}/http_history.omg as history;
+use {network_streams}/selected.omg;
+use {network_streams}/ordered.omg as order;
+use {network_tcp_observe}/ranges.omg;
+use {network_statistics}/frequency_index.omg as expanded;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/filesystem/filesystem.omg as fs;
+
+public machine report(
+    state: @mutable |profile|::State,
+    scan: @|sources|::Scan,
+    spans: @[|ranges|::Range],
+    origins: @[|sources|::Origin],
+    file: |fs|::File,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    mutable events: [|history|::History; 1];
+    mutable catalog: |objects|::Catalog;
+    mutable frame: [u8; 1048576];
+    let status: i32 = blocks? |http|::collect(file, spans, @scan.payload_index, @mutable catalog, @mutable events[..]);
+    let requests: u64 = events[0].request_count;
+    let responses: u64 = events[0].response_count;
+    state.tally.requests = requests;
+    state.tally.replies = responses;
+    state.tally.events = requests +| responses;
+    state.tally.statuses[|order|::FIN as u64] = 2;
+    let result: i32 = match {
+        status != 0 -> status,
+        requests > 64 || responses > 576 -> 4,
+        !|output|::heading(@mutable state.line, columns) -> 6,
+        _ -> blocks? rows(state, scan, spans, origins, file, values_index, columns, predicate, @mutable frame[..], @events[0], 0, 0, requests +| responses)
+    };
+    result
+}
+
+machine source(
+    spans: @[|ranges|::Range],
+    origins: @[|sources|::Origin],
+    reverse: bool8,
+    offset: u64
+) -> |sources|::Origin {
+    let span_index: u64 = |ranges|::locate(spans, reverse, offset);
+    transition {
+        span_index >= spans.length -> |sources|::Origin { .. },
+        _ -> |sources|::source(origins, spans[span_index].source +| (offset -| spans[span_index].offset))
+    }
+}
+
+data Pending [copy] {
+    origin: |sources|::Origin;
+    location: |history|::Location;
+}
+
+machine pending(
+    scan: @|sources|::Scan,
+    spans: @[|ranges|::Range],
+    origins: @[|sources|::Origin],
+    location: |history|::Location
+) -> Pending {
+    let reverse: bool8 = !location.event.request;
+    let last: u64 = location.event.offset +| (location.event.length -| 1);
+    let origin: |sources|::Origin = match {
+        !location.event.ready -> |sources|::Origin { .. },
+        location.close_delimited -> scan.closing[1],
+        _ -> source(spans, origins, reverse, last)
+    };
+    Pending { origin: origin, location: location }
+}
+
+// Preserve each sender's stream order and merge by the original packet
+// completing a message. Coalesced requests stay together across pipelining.
+machine rows(
+    state: @mutable |profile|::State,
+    scan: @|sources|::Scan,
+    spans: @[|ranges|::Range],
+    origins: @[|sources|::Origin],
+    file: |fs|::File,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    frame: @mutable [u8],
+    events: @|history|::History,
+    request_index: u64,
+    response_index: u64,
+    remaining: u64
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by remaining
+{
+    let request: Pending = match request_index < events.request_count && request_index < 64 {
+        true -> pending(scan, spans, origins, events.requests[request_index]),
+        false -> Pending { .. }
+    };
+    let response: Pending = match response_index < events.response_count && response_index < 576 {
+        true -> pending(scan, spans, origins, events.responses[response_index]),
+        false -> Pending { .. }
+    };
+    let client: bool8 = request.location.event.ready && (!response.location.event.ready || request.origin.number < response.origin.number);
+    mutable chosen: Pending = match client {
+        true -> request,
+        false -> response
+    };
+    let reverse: bool8 = !client;
+    let ordinal: u64 = chosen.location.event.number;
+    let size: u64 = chosen.origin.record.captured;
+    let status: i32 = match {
+        remaining == 0 -> 0,
+        chosen.origin.number == 0 || size > frame.length || ordinal == 0 || ordinal > events.request_count || ordinal > 64 -> 5,
+        _ -> {
+            chosen.location.event.start = source(spans, origins, reverse, chosen.location.event.offset).number;
+            let paired: Pending = pending(scan, spans, origins, events.requests[ordinal - 1]);
+            match reverse && (!chosen.location.event.interim || paired.origin.number < chosen.origin.number) {
+                true -> {
+                    chosen.location.event.linked = paired.origin.number;
+                },
+                false -> {}
+            };
+            let strings: bool8 = blocks? extract(file, spans, @mutable state.values[0], chosen.location, columns.strings || predicate.strings);
+            let loaded: bool8 = blocks? |content|::fetch(file, chosen.origin.record.offset, @mutable frame[..size], 0);
+            match {
+                !strings || !loaded -> 3,
+                chosen.location.event.start == 0 || paired.origin.number == 0 -> 5,
+                _ -> {
+                    let report: |packet|::Report = |packet|::inspect(@frame[..size], chosen.origin.record.link_type, chosen.origin.record.original);
+                    let context: |query|::Context = |query|::Context {
+                        observed: |fields|::fields(chosen.location.event),
+                        number: chosen.origin.number,
+                        record: chosen.origin.record,
+                        first: scan.request.first,
+                        reverse: reverse,
+                        stream: scan.stream,
+                        unranked: !scan.ranked,
+                        ..
+                    };
+                    match |rendering|::emit(state, values_index, columns, predicate, @context, @report, @frame[..size], "http_message") {
+                        true -> 0,
+                        false -> 6
+                    }
+                }
+            }
+        }
+    };
+    transition {
+        status != 0 || remaining == 0 -> status,
+        client ->
+            blocks? rows(state, scan, spans, origins, file, values_index, columns, predicate, frame, events, request_index +| 1, response_index, remaining - 1),
+        _ -> blocks? rows(state, scan, spans, origins, file, values_index, columns, predicate, frame, events, request_index, response_index +| 1, remaining - 1)
+    }
+}
+
+machine extract(
+    file: |fs|::File,
+    spans: @[|ranges|::Range],
+    sample: @mutable |selected|::Sample,
+    location: |history|::Location,
+    requested: bool8
+) -> bool8
+    blocks?
+    reaches |files|::FilesystemContentRead
+{
+    sample.host_length = 0;
+    sample.path_length = 0;
+    let host_length: u64 = location.host_length;
+    let target_length: u64 = location.target_length;
+    let base: u64 = location.event.offset;
+    let ok: bool8 = match {
+        !requested || !location.event.request -> true,
+        host_length > 8192 || target_length > 8192 -> false,
+        _ -> {
+            mutable target: [u8; 8192];
+            let found: bool8 = blocks? |content|::read(file, spans, false, base +| location.host_offset, @mutable sample.host [..host_length]);
+            let loaded: bool8 = blocks? |content|::read(file, spans, false, base +| location.target_offset, @mutable target [..target_length]);
+            sample.host_length = host_length;
+            sample.path_length = |selected|::path(@mutable sample.path[..], @target [..target_length]);
+            found && loaded
+        }
+    };
+    ok
+}

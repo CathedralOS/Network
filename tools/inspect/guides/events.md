@@ -18,8 +18,9 @@ Use `--decode NAME PORT` to decode one protocol across matching conversations be
 Use `--follow FIRST --large --decode NAME` to query a single TCP flow in
 sequence order, including out-of-order segments and exact retransmissions.
 Choose the first packet number from `--conversations`. The first sender
-is the client. Supply `tls`, `http2`, `dns`, `mqtt` or `websocket` without
-a port. Each protocol retains the event fields and limits below.
+is the client. Supply `tls`, `http`, `http2`, `dns`, `mqtt` or `websocket`
+without a port. Each protocol uses the event fields below. HTTP/1.1
+has a separate limit on complete exchanges in this mode.
 
 ```sh
 build/inspect/inspect tools/inspect/fixtures/hello.pcap --conversations
@@ -56,6 +57,33 @@ After the 4,096-entry conversation table fills, a selected flow can
 still be decoded by its first packet. When its global rank is unknown,
 `tcp.stream` is absent from JSON, blank in TSV and missing in filters.
 Use `flow.first` and `flow.reverse` for selection in this case.
+
+### HTTP/1.1 replay
+
+The [HTTP object reader](objects.md#large-http-transfers) can skip verified
+body ranges while preserving lengths, chunk framing, interim statuses,
+and the request paired with each reply. It validates the entire exchange
+before printing a row or TSV heading. This mode accepts 64 pairs with up
+to eight interim responses per pair. An upgrade, successful CONNECT,
+malformed framing or unmatched message returns exit 10. The server FIN
+supplies packet fields for a close-delimited reply.
+
+```sh
+build/inspect/inspect tests/cathedral_http/exchange.pcap --follow 13 --large --decode http --tsv http.request.method,http.response.code,http.request_in,http.content_length
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --follow 1 --large --decode http --tsv http.host,http.request.uri.path --where 'http.request.uri.path=/part'
+```
+
+The first capture includes a retransmitted reply. Expect one GET in packet
+16 and one response in packet 18. For an example with two responses of at least
+2 MiB, build the [large HTTP fixture](../../../tests/benchmarks/capture/README.md#large-http-export).
+
+```sh
+make -f tests/benchmarks/capture/Makefile long-http
+build/inspect/inspect build/bulk-http.pcap --follow 1 --large --decode http --where 'flow.first=1 && flow.reverse=true && http.body_length>2097152 && http.chunked=true'
+```
+
+Only the second reply matches. Packet 263 completes the 2,097,157-byte
+body requested in packet 133. The first reply is exactly 2 MiB.
 
 ## Filter or export Host, SNI and paths
 

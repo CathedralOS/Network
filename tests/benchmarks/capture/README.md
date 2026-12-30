@@ -47,6 +47,13 @@ and PCAPNG inputs with a 3,072 KiB inspector stack. Removing a packet
 from the second body or corrupting its last CRLF must prevent even the
 first object from being emitted.
 
+The same target compares request methods, completion packets, stream
+rank, status codes, paired request packets and Content-Length against
+TShark for [large HTTP event replay](../../../tools/inspect/guides/events.md#http11-replay).
+The `H` fixture puts a HEAD and a PUT request in one packet. Its 103
+and 200 replies refer to HEAD. The 201 for PUT ends at the server FIN.
+Five message rows should count as three distinct completion packets.
+
 ## Large event queries
 
 Run `make -f tests/benchmarks/capture/Makefile replay` with GNU time,

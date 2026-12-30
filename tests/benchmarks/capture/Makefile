@@ -247,6 +247,14 @@ EDITCAP ?= editcap
 .PHONY: long-http
 long-http: programs
 	$(GENERATE) h </dev/null >build/bulk-http.pcap
+	timeout 30 $(TSHARK) -n -r build/bulk-http.pcap -d tcp.port==80,http -Y http -T fields -e frame.number -e tcp.stream -e http.request.method -e http.response.code -e http.request_in -e http.content_length >build/bulk-http.reference
+	test "$$(wc -l <build/bulk-http.reference)" = 4
+	ulimit -s 4096; $(INSPECT) build/bulk-http.pcap --follow 1 --large --decode http --tsv tcp.stream,http.request.method,http.response.code,http.request_in,http.content_length | tail -n+2 | diff -u build/bulk-http.reference -
+	$(INSPECT) build/bulk-http.pcap --follow 1 --large --decode http --where 'flow.first=1 && flow.reverse=true && http.body_length>2097152 && http.chunked=true' | jq -es 'length==2 and .[0].packet==263 and .[0]["http.request_in"]==133 and .[0]["http.body_length"]==2097157 and .[1].requests==2 and .[1].responses==2 and .[1].fin==2'
+	$(GENERATE) H </dev/null >build/pipeline.pcap
+	$(INSPECT) build/pipeline.pcap --follow 1 --large --decode http --tsv http.host,http.request.uri.path,http.request.method,http.body_length,http.response.code,http.response.request_method,http.request_in,http.request_number | tail -n+2 | cmp - <(printf '3\ta.test\t/length\tHEAD\t0\t\t\t\t1\n3\tb.test\t/store\tPUT\t2\t\t\t\t2\n4\t\t\t\t0\t103\tHEAD\t3\t1\n4\t\t\t\t0\t200\tHEAD\t3\t1\n6\t\t\t\t5\t201\tPUT\t3\t2\n')
+	$(INSPECT) build/pipeline.pcap --follow 1 --large --decode http --values tcp.stream | jq -es '.[0].rows==5 and .[0].packets==3 and .[0].last_packet==6 and .[2].requests==2 and .[2].responses==3'
+	$(INSPECT) build/pipeline.pcap --follow 1 --large --decode http --where 'http.host=b.test && http.request.uri.path=/store' | jq -es 'length==2 and .[0]["http.request.method"]=="PUT" and (tostring|contains("secret")|not) and (.[0]|has("http.host")|not)'
 	ulimit -s 3072; $(INSPECT) build/bulk-http.pcap --follow 1 --large --objects | jq -es \
 	  'map([.number,.status,.length,.parts,.chunked])==[[1,200,2097152,1,false],[2,200,2097157,2,true]]'
 	@dir=$$(mktemp -d build/bulk-http.XXXXXXXX); \
@@ -262,6 +270,7 @@ long-http: programs
 	cp build/bulk-http.pcap build/late-framing.pcap
 	printf X | dd of=build/late-framing.pcap bs=1 seek=$$(($$(wc -c <build/late-framing.pcap)-169)) conv=notrunc status=none
 	status=0; $(INSPECT) build/late-framing.pcap --follow 1 --large --object 1 >build/refused-http || status=$$?; test $$status = 10; test ! -s build/refused-http
+	status=0; $(INSPECT) build/late-framing.pcap --follow 1 --large --decode http --tsv http.host >build/refused-http || status=$$?; test $$status = 10; test ! -s build/refused-http
 	timeout 30 $(EDITCAP) -F pcapng build/bulk-http.pcap build/late-gap.pcapng 245
 	status=0; $(INSPECT) build/late-gap.pcapng --follow 1 --large --object 1 >build/refused-http || status=$$?; test $$status = 9; test ! -s build/refused-http
 
