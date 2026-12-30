@@ -8,6 +8,7 @@ Use [`--tcp` or `--decode tcp PORT`](tcp.md#tcp-segments-across-conversations)
 for ACKs and receive windows in capture order. Payload replay cannot
 recover original segment order, repeated bytes or ACK-only packets.
 
+- [Count selected events over time](statistics.md#event-intervals)
 - [Replay a complete flow](#replay-a-complete-flow)
 - [Filter or export Host, SNI and paths](#filter-or-export-host-sni-and-paths)
 - [Query HTTP/1.1 across conversations](#query-http11-across-conversations)

@@ -6,6 +6,7 @@ Choose the unit you want to count before applying a filter. Check each final sum
 
 - [Capture statistics](#capture-statistics)
 - [Traffic intervals](#traffic-intervals)
+- [Event intervals](#event-intervals)
 - [TCP and UDP endpoints](#tcp-and-udp-endpoints)
 - [DNS questions and response times](#dns-questions-and-response-times)
 - [Response latency](#response-latency)
@@ -66,6 +67,34 @@ The final `interval_summary` covers all selected packets. Check `omitted`
 and `saturated` before reporting totals. See the
 [streaming model](../../../analysis/statistics/README.md#streaming-intervals)
 for the 64-clock bound and exact grouping rules.
+
+## Event intervals
+
+Use `--interval SECONDS` after `--decode NAME PORT` or `--tcp` to count
+events in capture order. The [traffic clock rules](#traffic-intervals)
+apply to the whole input, including packets on other ports.
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --interval 1
+build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --interval 1 --where 'mqtt.msgtype=3'
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --interval 5 --where 'http.response'
+build/inspect/inspect tests/differential/joins.pcap --tcp --interval 1 --flows 8 --where 'tcp.analysis.acks_frame'
+```
+
+An `event_interval` row counts each selected event on the packet that
+completed it. `packets`, `captured` and `original` count that packet once,
+even if several messages match. For example, the first command finds
+two DNS messages in one 103-byte packet in bin 3. Bins 4 and 5 each
+hold one 80-byte packet. The four messages total three completing
+packets and 263 captured bytes. Earlier segments of a split message
+only count if they also complete a matching event.
+
+Read `event_interval_summary` for totals, including `late_events`,
+`untimed_events`, `omitted_events` and `saturated`. The final profile
+summary still reports decoder limits and untracked conversations.
+Only nonempty bins appear. Add any late rows to their signed bins.
+Interval output requires a capture-order scan. Choose one of interval,
+value, latency or TSV output per invocation.
 
 ## TCP and UDP endpoints
 
