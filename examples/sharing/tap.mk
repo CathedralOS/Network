@@ -39,6 +39,9 @@ run:
 	# The timed-out Linux peer can outlive its parent listener. Reap its
 	# blocked descendants with a private PID namespace at the end of the run.
 	processes=()
+	if test "$${PATH_MSS:-0}" != 0; then
+	    test "$${TAP_GUEST:-sharing}:$${DOWNLOAD:-0}:$$PATH_MSS" = resources:1:1
+	fi
 	if test "$${TAIL:-0}" != 0; then
 	    test "$${TAP_GUEST:-sharing}:$$TAIL:$${IDLE:-0}:$${ACCEPT:-0}:$${DATAGRAM:-0}:$${MQTT:-0}:$${SNTP:-0}" = streams:1:0:0:0:0:0
 	fi

@@ -43,7 +43,15 @@ define evidence
 	    *) exit 1;;
 	esac
 	$(inspect_segments)
-	awk -v family="$$family" -v mode="$$mode" -v prefix="$$summary" -f "$(APP)/sequence.awk" "$$summary.dns" "$$summary" >"$$summary.flows"
+	timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port,tcp.options.mss --where 'tcp.flags==2' </dev/null >"$$summary.syn"
+	awk -v family="$$family" -v sized="$$sized" -F '\t' '
+	    NR==1 {next}
+	    $$2==41910 && $$3==536 {asset++;next}
+	    $$2==41911 && $$3==(sized ? (family==4 ? 1460 : 1440) : 536) {page++;next}
+	    {bad=1}
+	    END {exit bad || asset!=1 || page!=1}' "$$summary.syn"
+	awk -v sized="$$sized" -v family="$$family" -v mode="$$mode" -v prefix="$$summary" -f "$(APP)/sequence.awk" "$$summary.dns" "$$summary" >"$$summary.flows"
+	read -r offered largest segments sent received asset_bytes <"$$summary.sizes"
 	read -r asset page reset repeats repeated <"$$summary.flows"
 	awk -v mode="$$mode" -f "$(APP)/replies.awk" "$$summary.replies.hex"
 	for ((part=1;part<=count;part++)); do
@@ -78,17 +86,30 @@ define evidence
 	        --where 'tcp.port=41911' </dev/null >"$$summary.http"
 	fi
 	test "$$(wc -l <"$$summary.http")" = $$((1+2*count))
+	echo "IPv$$family $$mode download MSS $$offered largest $$largest segments $$segments HTTP bytes $$sent $$received asset $$asset_bytes"
 	echo "PASS: IPv$$family $$mode SYNs $$asset $$page reset $$reset verified repeats $$repeats bytes $$repeated"
 endef
 
 verify:
 	@mode="$$MODE"
+	sized=$${PATH_MSS:-0}
 	family="$$IP_VERSION"
 	summary="$$mode/trace"
 	capture="$$mode.pcap"
 	inspect="$(NETWORK)/build/inspect/inspect"
 	$(fixture)
 	$(evidence)
+	timeout 12 tshark -nr "$$capture" -Y 'tcp.flags==2' -Tfields -e frame.number -e tcp.srcport -e tcp.options.mss_val </dev/null >"$$summary.mss"
+	tail -n+2 "$$summary.syn" | cmp - "$$summary.mss"
+	if test "$$sized" = 1; then
+	    awk -v mode="$$mode" -v sent="$$sent" -v received="$$received" -v asset_bytes="$$asset_bytes" '
+	        /^Network download account / {
+	            if ($$4!=1 || $$5!=0 || $$6!=sent || $$7<=0 || $$7>received || (mode=="ranges" && $$7!=received) ||
+	                $$8!=asset_bytes || $$9!=(mode=="ranges" ? 0 : 1) || $$10!=0) bad=1
+	            count++
+	        }
+	        END {exit bad || count!=1}' "$$mode.log"
+	fi
 	# TShark operates on the complete pcap independently of inspector.
 	timeout 12 tshark -nr "$$capture" -d tcp.port==18184,http -Y 'http && tcp.port==41911' \
 	    -Tfields -e frame.number -e http.request.method -e http.response.code -e http.content_length </dev/null >"$$summary.tshark"
@@ -144,11 +165,15 @@ verify:
 replay:
 	@inspect="$(NETWORK)/build/inspect/inspect"
 	$(fixture)
-	for family in 4 6; do
-	    for mode in ranges replacement missing; do
-	        summary="build/guest-download-$$mode-$$family"
-	        capture="$$summary.pcap"
-	        gzip -dc "$(APP)/$$mode-$$family.pcap.gz" >"$$capture"
-	        $(evidence)
+	for sized in 0 1; do
+	    prefix=""
+	    if test "$$sized" = 1; then prefix=path-; fi
+	    for family in 4 6; do
+	        for mode in ranges replacement missing; do
+	            summary="build/guest-download-$$prefix$$mode-$$family"
+	            capture="$$summary.pcap"
+	            gzip -dc "$(APP)/$$prefix$$mode-$$family.pcap.gz" >"$$capture"
+	            $(evidence)
+	        done
 	    done
 	done

@@ -1,7 +1,7 @@
 # Check one approved download connection and one concurrent asset. A
 # repeated TCP segment contributes only its verified new suffix. A gap
 # or conflicting byte invalidates the trace, including reset sessions.
-BEGIN { FS="\t"; modulo=4294967296 }
+BEGIN { FS="\t"; modulo=4294967296; maximum=sized ? (family==4 ? 1460 : 1440) : 536 }
 FNR==1 {next}
 FNR==NR {
     if ($6!=2) bad=1
@@ -21,7 +21,11 @@ FNR==NR {
     flow=port ":" client
     other=port ":" !client
     count=length($9)/2
-    if (count>536 || (client && count>32)) bad=1
+    if (count>(port==41911 ? maximum : 536) || (client && count>32)) bad=1
+    if (!client && count && port==41911) {
+        segments++
+        if (count>largest) largest=count
+    }
     if ($4==2 || $4==18) {
         if (count || initial[flow]!="" || (client ? $4!=2 || $6!=0 : $4!=18 || $6!=initial[other])) bad=1
         initial[flow]=($5+1)%modulo
@@ -61,7 +65,9 @@ END {
     if (mode=="ranges") {
         if (!closed["41911:0"] || !closed["41911:1"] || started[41910]>=closed["41911:1"]) bad=1
     } else if (!stopped[41911] || started[41910]>=stopped[41911]) bad=1
+    if (sized && largest!=maximum) bad=1
     if (bad) exit 1
+    print maximum, largest, segments, length(data["41911:1"])/2, length(data["41911:0"])/2, length(data["41910:0"])/2 >prefix ".sizes"
     print data["41911:1"] >prefix ".requests.hex"
     print data["41911:0"] >prefix ".replies.hex"
     print started[41910], started[41911], stopped[41911]+0, repeats+0, repeated+0
