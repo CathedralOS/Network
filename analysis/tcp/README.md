@@ -252,6 +252,25 @@ A nested repeat can therefore be checked against bytes already
 trimmed from an earlier range. See `nested_retransmissions` in
 [tests.omg](tests.omg) for a conflicting suffix.
 
+### Follow ACKs across cycles
+
+For a long transfer with a visible return path, create one
+[Cursor](coordinates.omg) alongside the range index. Use
+`record_acknowledged` for **both** directions in step 1 and
+`acknowledged_status` in step 4. Keep the same selected sender for
+the entire index. Never mix the two recording policies. Retain the
+same segment count, ordering, overlap and gap checks.
+
+The cursor stores cumulative progress in 64-bit payload coordinates.
+Its origin is the selected SYN plus one. Subsequent ACKs can advance
+the origin through declared payload. Older ACKs never rewind it. An
+ACK of the selected FIN closes the direction without adding a payload
+byte. Both endpoints of each payload must fit within one maximum
+scaled window on either side of the origin. The observer rejects an
+ACK beyond the declared extent plus an observed FIN, even if later
+packets could fill the gap. This model assumes no packet is delayed
+by a whole sequence cycle. See [export assumptions](../../tools/inspect/guides/tcp.md#export-beyond-one-tcp-sequence-cycle).
+
 ## Receive windows
 
 [windows.omg](windows.omg) receives the decoded TCP header, option bytes

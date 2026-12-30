@@ -7,9 +7,20 @@ use {cathedral_streams}/client.omg as streams;
 use {network_http_client}/client.omg as http;
 use {network_sockets}/model.omg;
 
+// Last admitted PUT body only. Queued bytes are broker acknowledgements.
+// A failed command can leave additional bytes in flight.
+public data Upload {
+    probes: u64;
+    writes: u64;
+    offered: u64;
+    queued: u64;
+    partial: u64;
+}
+
 public data Session {
     stream: |streams|::Stream;
     requests: |http|::Session;
+    upload: Upload;
 }
 
 // The retained bytes permit cache and redirect decisions after framing.
@@ -127,6 +138,26 @@ public machine get_recorded(
     result
 }
 
+// One caller-owned binary payload. Do not follow a redirect or replay
+// a partial transmission. Received includes non-success response codes.
+public machine put_when_ready(
+    gate: @|kernel|::Gate,
+    session: @mutable Session,
+    address: @[u8],
+    payload: @[u8],
+    body: @mutable [u8]
+) -> |http|::Outcome
+    blocks?
+{
+    mutable header: [u8; 4608];
+    let prepared: |http|::Outcome = |http|::put_head(@mutable session.requests, address, payload.length, @mutable header[..]);
+    let result: |http|::Outcome = match blocks? publish(gate, session, prepared, @header[..], payload) {
+        |http|::Outcome::Send { .. } -> blocks? finish(gate, session, "", body, true),
+        other -> other
+    };
+    result
+}
+
 machine submit(
     gate: @|kernel|::Gate,
     session: @mutable Session,
@@ -136,10 +167,30 @@ machine submit(
 ) -> |http|::Outcome
     blocks?
 {
-    let result: |http|::Outcome = match |http|::get_with_validator(@mutable session.requests, address, tag, bytes) {
+    let prepared: |http|::Outcome = |http|::get_with_validator(@mutable session.requests, address, tag, bytes);
+    blocks? publish(gate, session, prepared, bytes, "")
+}
+
+machine publish(
+    gate: @|kernel|::Gate,
+    session: @mutable Session,
+    prepared: |http|::Outcome,
+    bytes: @[u8],
+    payload: @[u8]
+) -> |http|::Outcome
+    blocks?
+{
+    let result: |http|::Outcome = match prepared {
         |http|::Outcome::Send { length } -> {
+            match payload.length > 0 {
+                true -> {
+                    session.upload = Upload { .. };
+                },
+                false -> {}
+            };
             let ready: bool8 = session.stream.number == 0 || (blocks? quiet(gate, @mutable session.stream));
-            let written: bool8 = ready && length <= bytes.length && (blocks? send(gate, @mutable session.stream, @bytes[..length], 4096));
+            let written: bool8 = ready && length <= bytes.length && (blocks? send(gate, session, @bytes[..length], false, 4096)) && (payload.length == 0
+                || (blocks? send(gate, session, payload, true, 4096)));
             match written {
                 true -> |http|::Outcome::Send { length: length },
                 false -> {
@@ -258,23 +309,68 @@ machine wait(
     resume < until
 }
 
+// Each WRITE spends the full offered page against the IPC rate, even
+// when TCP only accepts a prefix. Probe credit before offering another
+// body chunk. An early response ends the upload without more bytes.
+machine offer(
+    gate: @|kernel|::Gate,
+    session: @mutable Session,
+    bytes: @[u8]
+) -> |model|::Result
+    blocks?
+{
+    session.upload.probes = session.upload.probes +| 1;
+    let state: |streams|::State = blocks? |streams|::ready(gate, @mutable session.stream);
+    let count: u64 = match bytes.length > 512 {
+        true -> 512,
+        false -> bytes.length
+    };
+    let result: |model|::Result = match {
+        !(state.status in |model|::Status::OK) || state.readable || state.eof || count > bytes.length -> |model|::Result { status: |model|::Status::Closed, .. },
+        !state.writable -> |model|::Result { status: |model|::Status::WouldBlock, .. },
+        _ -> {
+            session.upload.writes = session.upload.writes +| 1;
+            session.upload.offered = session.upload.offered +| count;
+            let written: |model|::Result = blocks? |streams|::write(gate, @mutable session.stream, @bytes[..count]);
+            match (written.status in |model|::Status::OK) && written.count > 0 && written.count <= count {
+                true -> {
+                    session.upload.queued = session.upload.queued +| written.count;
+                    match written.count < count {
+                        true -> {
+                            session.upload.partial = session.upload.partial +| 1;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            written
+        }
+    };
+    result
+}
+
 machine send(
     gate: @|kernel|::Gate,
-    stream: @mutable |streams|::Stream,
+    session: @mutable Session,
     bytes: @[u8],
+    upload: bool8,
     fuel: u64
 ) -> bool8
     blocks?
     terminates by fuel
 {
-    let result: |model|::Result = blocks? |streams|::write(gate, stream, bytes);
+    let result: |model|::Result = match upload {
+        true -> blocks? offer(gate, session, bytes),
+        false -> blocks? |streams|::write(gate, @mutable session.stream, bytes)
+    };
     let progress: bool8 = (result.status in |model|::Status::OK) && result.count > 0 && result.count <= bytes.length;
-    let again: bool8 = (result.status in |model|::Status::WouldBlock) && (blocks? wait(gate, stream.until));
+    let again: bool8 = (result.status in |model|::Status::WouldBlock) && (blocks? wait(gate, session.stream.until));
     transition {
         progress && result.count == bytes.length -> true,
         fuel == 0 -> false,
-        again -> blocks? send(gate, stream, bytes, fuel - 1),
-        progress -> blocks? send(gate, stream, @bytes[result.count..], fuel - 1),
+        again -> blocks? send(gate, session, bytes, upload, fuel - 1),
+        progress -> blocks? send(gate, session, @bytes[result.count..], upload, fuel - 1),
         _ -> false
     }
 }

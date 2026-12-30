@@ -12,8 +12,26 @@ GUEST ?= cathedral
 IP_VERSION ?= 4
 RELOAD ?= 0
 REDIRECTS ?= 0
+ACCEPT ?= 0
+DATAGRAM ?= 0
+ifneq ($(DATAGRAM),0)
+ifneq ($(GUEST):$(DATAGRAM):$(ACCEPT),streams:1:0)
+$(error Select DATAGRAM=1 only with GUEST=streams and ACCEPT=0)
+endif
+endif
+ifneq ($(ACCEPT),0)
+ifneq ($(GUEST):$(ACCEPT),streams:1)
+$(error Select ACCEPT=1 only with GUEST=streams)
+endif
+endif
 DNS_TCP ?= 0
 DNS_TTL ?= 0
+UPLOAD ?= 0
+ifneq ($(UPLOAD),0)
+ifneq ($(GUEST):$(UPLOAD):$(DNS_TCP):$(DNS_TTL),resources:1:0:0)
+$(error Select UPLOAD=1 only with GUEST=resources and the default DNS policy)
+endif
+endif
 ifneq ($(DNS_TTL),0)
 ifneq ($(GUEST):$(DNS_TTL):$(DNS_TCP),resources:1:0)
 $(error Select DNS_TTL=1 only with GUEST=resources and DNS_TCP=0)
@@ -111,6 +129,9 @@ browser-entry:
 .PHONY: check stage replay smoke
 check:
 	@$(prepare_source)
+	if test "$(DATAGRAM)" = 1; then
+	    timeout 180 "$(OMEGA)" build --target linux_x86_64 --build-dir "$$tmp/build/datagram-peer" examples/streams/datagrams/peer/build.omg </dev/null
+	fi
 	timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/questions" "$$tmp/source/distribution/lab/network/Network/examples/cathedral/service/build.omg" </dev/null
 	if test -n "$(filter streams resources gallery,$(GUEST))"; then
 	    timeout 180 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/streams" "$$tmp/source/distribution/lab/network/Network/integrations/cathedral/streams/build.omg" </dev/null
@@ -198,7 +219,12 @@ stage:
 	        grep -Fq '<|main|::omega_app_step6>' "$$build"
 	    fi
 	fi
-	if test "$(DNS_TTL)" = 1; then
+	if test "$(UPLOAD)" = 1; then
+	    entry="$$stage/examples/resources/main.omg"
+	    sed -i 's/^use consumer.omg;$$/use upload.omg as consumer;/;s/|provider|::run(/|provider|::run_with_upload(/' "$$entry"
+	    grep -Fxq 'use upload.omg as consumer;' "$$entry"
+	    grep -Fq '|provider|::run_with_upload(' "$$entry"
+	elif test "$(DNS_TTL)" = 1; then
 	    entry="$$stage/examples/resources/main.omg"
 	    sed -i 's/^use consumer.omg;$$/use renewal.omg as consumer;/;s/|provider|::run(/|provider|::run_with_renewals(/' "$$entry"
 	    grep -Fxq 'use renewal.omg as consumer;' "$$entry"
@@ -213,6 +239,17 @@ stage:
 	    grep -Fq '|provider|::run(' "$$entry"
 	    sed -i 's/|provider|::run(/|provider|::run_with_dns_tcp(/' "$$entry"
 	    grep -Fq '|provider|::run_with_dns_tcp(' "$$entry"
+	fi
+	if test "$(DATAGRAM)" = 1; then
+	    entry="$$stage/examples/streams/main.omg"
+	    sed -i 's/^use provider.omg;$$/use datagram_provider.omg as provider;/;s/^use consumer.omg;$$/use datagram_client.omg as consumer;/' "$$entry"
+	    grep -Fxq 'use datagram_provider.omg as provider;' "$$entry"
+	    grep -Fxq 'use datagram_client.omg as consumer;' "$$entry"
+	elif test "$(ACCEPT)" = 1; then
+	    entry="$$stage/examples/streams/main.omg"
+	    sed -i 's/^use provider.omg;$$/use server.omg as provider;/;s/^use consumer.omg;$$/use worker.omg as consumer;/' "$$entry"
+	    grep -Fxq 'use server.omg as provider;' "$$entry"
+	    grep -Fxq 'use worker.omg as consumer;' "$$entry"
 	fi
 	if test "$(GUEST)" = events; then
 	    for dependency in clients/eventsource protocols/sse examples/events examples/events/subscription; do
@@ -277,9 +314,12 @@ replay:
 	$(MAKE) --no-print-directory -f examples/sharing/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/listening/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/streams/incoming/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/streams/datagrams/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-dns
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-renewal
+	$(MAKE) --no-print-directory -f examples/resources/upload/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/reload/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/redirects/peer.mk replay

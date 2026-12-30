@@ -343,3 +343,15 @@ driver. The two adapters share [quic.omg](quic.omg) and the private
 quiche ABI so no native connection handle crosses a package boundary.
 Each connection offers only its selected ALPN. DNS opens no HTTP control
 streams and accepts no server-initiated streams.
+
+## Recover from a changed NAT mapping
+
+The client keeps its granted peer, source address and socket. A NAT can
+still change the source port seen by a server. The [loopback test](../../tests/http3/rebinding/)
+forwards the connection from a new port after 65,536 bytes of server
+datagrams. ngtcp2 sees one GET, validates the new path and completes
+the same stream. Both IP families delivered all 1,048,584 expected bytes.
+Dropping replies on the replacement path instead produced TIMED_OUT
+with zero response length and status. Discard any bytes already in
+the caller's buffer after failure. This test covers passive rebinding.
+The client cannot initiate migration to a new local interface.
