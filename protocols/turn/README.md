@@ -1,7 +1,7 @@
 # TURN messages
 
 The [client](../../clients/turn/) uses this narrow RFC 8656 wire profile.
-Encode Allocate, Refresh, CreatePermission and Send indications. Decode
+Encode Allocate, Refresh, CreatePermission, ChannelBind and Send indications. Decode
 401 challenges, authenticated-response layouts and Data indications. Read
 only `valid` messages. Validate integrity with the expected key and ID in
 the client before using control data. A fingerprint detects corruption.
@@ -19,6 +19,12 @@ fields, negotiation cookies and any trailer after MESSAGE-INTEGRITY except
 a final valid FINGERPRINT are rejected. Control prefixes require an
 authentication tag before transmission. An encoder returning zero may
 have overwritten bytes in its output buffer.
+
+Use [channel.omg](channel.omg) for one UDP ChannelData message. The
+encoder omits padding. The reader accepts the exact size or padding to the
+next four-byte boundary and returns only the payload. A zero start means
+failure. Neither a channel number nor a decoded message proves that a
+binding exists. The [client](../../clients/turn/) owns that decision.
 
 Run `make check-protocols/turn` for native and Psi tests. The response
 vectors came from the local synthetic coturn 4.6.1 fixture.
