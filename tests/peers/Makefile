@@ -1,0 +1,22 @@
+# Run at the repository root. All peers bind only loopback.
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+OMEGA ?= omega
+DNSMASQ ?= /usr/sbin/dnsmasq
+.PHONY: check resolver
+check: resolver
+	$(MAKE) idna psl
+	$(MAKE) -f tests/https/Makefile
+	$(MAKE) -f tests/navigation/Makefile
+	$(MAKE) -f tests/cors/Makefile
+	$(MAKE) -f tests/hsts/Makefile
+	$(MAKE) -f tests/websocket/Makefile
+	$(MAKE) -f tools/capture/Makefile check
+	$(MAKE) inspect
+	$(MAKE) -f tests/differential/Makefile
+
+resolver:
+	timeout 120 $(OMEGA) build --build-dir build/resolver-example examples/resolver/build.omg </dev/null
+	@$(DNSMASQ) --no-daemon --conf-file=examples/resolver/dnsmasq.conf >build/resolver-example/dnsmasq.log 2>&1 & peer=$$!; \
+	  trap 'kill "$$peer" 2>/dev/null || :; wait "$$peer" || :' EXIT; \
+	  sleep .3; kill -0 "$$peer"; timeout 15 build/resolver-example/resolver </dev/null
