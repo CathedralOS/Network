@@ -1,0 +1,387 @@
+// A bounded observation window for ONE direction of ONE connection.
+// The low twelve sequence bits address the ring even across wraparound.
+use {network_tcp}/wire.omg as tcp;
+use {network_tcp}/serial.omg;
+
+public const CAPACITY: u64 = 4096;
+
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+public const LIMIT: u8 = 4;
+public const OUTSIDE: u8 = 5;
+public const AMBIGUOUS: u8 = 6;
+public const CONFLICT: u8 = 7;
+public const CONTROL: u8 = 8;
+
+public const ABSENT: u8 = 0;
+public const DATA: u8 = 1;
+public const GAP: u8 = 2;
+public const DISPUTED: u8 = 3;
+
+public data Stream {
+    anchored: bool8;
+    base: u32;
+    extent: u64;
+    retired: bool8;
+    syn_packet: u64;
+    fin_packet: u64;
+    boundary_conflict: u64;
+    bytes: [u8; 4096];
+    origin: [u64; 4096];
+    alternative: [u8; 4096];
+    conflict: [u64; 4096];
+}
+
+public data Finding [copy] {
+    status: u8;
+    packet: u64;
+    sequence: u32;
+    flags: u16;
+    start: u32;
+    expected: u64;
+    captured: u64;
+    inserted: u64;
+    repeated: u64;
+    disputed: u64;
+}
+
+// Declared is the TCP segment size from IP, excluding extension headers.
+// A shorter capture still contributes every observed payload byte after
+// a complete TCP header and identifies the extent of the missing suffix.
+public machine observe(
+    t: @mutable Stream,
+    record_id: u64,
+    bytes: @[u8],
+    declared: u64
+) -> Finding {
+    let h: |tcp|::View = |tcp|::decode(bytes);
+    mutable f: Finding;
+    f.packet = record_id;
+    f.sequence = h.sequence;
+    f.flags = h.flags;
+    let n: u64 = h.header_length;
+    let syn: bool8 = (h.flags & |tcp|::SYN) != 0;
+    let fin: bool8 = (h.flags & |tcp|::FIN) != 0;
+    f.start = match syn {
+        true -> h.sequence +% 1,
+        false -> h.sequence
+    };
+    f.status = match {
+        record_id == 0 || declared < bytes.length || declared < 20 || n > declared || h.status == |tcp|::INVALID -> INVALID,
+        h.status == |tcp|::SHORT || n > bytes.length -> SHORT,
+        declared == n && !syn && !fin -> CONTROL,
+        declared - n > CAPACITY || t.extent > CAPACITY -> LIMIT,
+        _ -> {
+            f.expected = declared - n;
+            f.captured = bytes.length - n;
+            place(t, @mutable f, @bytes[n..], syn, fin)
+        }
+    };
+    f
+}
+
+machine place(
+    t: @mutable Stream,
+    f: @mutable Finding,
+    payload: @[u8],
+    syn: bool8,
+    fin: bool8
+) -> u8 {
+    let back: u64 = |serial|::distance(f.start, t.base) as u64;
+    let forward: u64 = |serial|::distance(t.base, f.start) as u64;
+    let prepend: bool8 = t.anchored && back > 0 && back < 0x80000000;
+    let offset: u64 = match !t.anchored || prepend {
+        true -> 0,
+        false -> forward
+    };
+    let extent: u64 = match prepend {
+        true -> t.extent +| back,
+        false -> t.extent
+    };
+    let end: u64 = offset +| f.expected;
+    transition {
+        t.anchored && back == 0x80000000 -> AMBIGUOUS,
+        prepend && (t.retired || t.syn_packet != 0) -> OUTSIDE,
+        extent > CAPACITY || end > CAPACITY -> LIMIT,
+        syn && (offset != 0 || t.retired) -> contradiction(t, f.packet),
+        t.fin_packet != 0 && (end > extent || (fin && end != extent)) -> contradiction(t, f.packet),
+        fin && end < extent -> contradiction(t, f.packet),
+        _ -> store(t, f, payload, syn, fin, prepend, extent, end)
+    }
+
+    machine contradiction(
+        t: @mutable Stream,
+        packet: u64
+    ) -> u8 {
+        match t.boundary_conflict == 0 {
+            true -> {
+                t.boundary_conflict = packet;
+            },
+            false -> {}
+        };
+        CONFLICT
+    }
+
+    machine store(
+        t: @mutable Stream,
+        f: @mutable Finding,
+        payload: @[u8],
+        syn: bool8,
+        fin: bool8,
+        prepend: bool8,
+        extent: u64,
+        end: u64
+    ) -> u8 {
+        t.base = match !t.anchored || prepend {
+            true -> f.start,
+            false -> t.base
+        };
+        t.anchored = true;
+        t.extent = match end > extent {
+            true -> end,
+            false -> extent
+        };
+        t.syn_packet = match syn && t.syn_packet == 0 {
+            true -> f.packet,
+            false -> t.syn_packet
+        };
+        t.fin_packet = match fin && t.fin_packet == 0 {
+            true -> f.packet,
+            false -> t.fin_packet
+        };
+        insert(t, f, payload, 0, f.start);
+        transition {
+            f.disputed != 0 -> CONFLICT,
+            f.captured < f.expected -> SHORT,
+            _ -> OK
+        }
+    }
+}
+
+machine insert(
+    t: @mutable Stream,
+    f: @mutable Finding,
+    bytes: @[u8],
+    i: u64,
+    seq: u32
+)
+    requires i <= bytes.length
+    terminates by bytes.length - i
+{
+    transition i < bytes.length {
+        true -> next(t, f, bytes, i, seq),
+        false -> {}
+    }
+
+    machine next(
+        t: @mutable Stream,
+        f: @mutable Finding,
+        bytes: @[u8],
+        i: u64,
+        seq: u32
+    )
+        requires i < bytes.length
+        terminates by bytes.length - i
+    {
+        let slot: u64 = (seq & 4095) as u64;
+        let value: u8 = bytes[i];
+        match {
+            t.origin[slot] == 0 -> {
+                t.origin[slot] = f.packet;
+                t.bytes[slot] = value;
+                f.inserted = f.inserted +| 1;
+            },
+            t.bytes[slot] == value -> {
+                f.repeated = f.repeated +| 1;
+            },
+            _ -> {
+                match t.conflict[slot] == 0 {
+                    true -> {
+                        t.conflict[slot] = f.packet;
+                        t.alternative[slot] = value;
+                    },
+                    false -> {}
+                };
+                f.disputed = f.disputed +| 1;
+            }
+        };
+        insert(t, f, bytes, i + 1, seq +% 1)
+    }
+}
+
+public data Evidence [copy] {
+    status: u8;
+    sequence: u32;
+    value: u8;
+    packet: u64;
+    alternative: u8;
+    conflict: u64;
+}
+
+public machine inspect(
+    t: @Stream,
+    offset: u64
+) -> Evidence {
+    mutable e: Evidence;
+    match offset < CAPACITY && offset < t.extent {
+        true -> {
+            let seq: u32 = t.base +% (offset as u32);
+            let slot: u64 = (seq & 4095) as u64;
+            e.sequence = seq;
+            e.packet = t.origin[slot];
+            e.conflict = t.conflict[slot];
+            e.value = t.bytes[slot];
+            e.alternative = t.alternative[slot];
+            e.status = match {
+                e.packet == 0 -> GAP,
+                e.conflict != 0 -> DISPUTED,
+                _ -> DATA
+            };
+        },
+        false -> {}
+    };
+    e
+}
+
+// Export only the contiguous, undisputed prefix. Leave the remainder of
+// the destination unchanged. The caller explicitly retires delivered bytes.
+public machine read(
+    t: @Stream,
+    output: @mutable [u8]
+) -> u64 {
+    transition t.boundary_conflict != 0 {
+        true -> 0,
+        false -> walk(t, output, 0)
+    }
+
+    machine walk(
+        t: @Stream,
+        output: @mutable [u8],
+        i: u64
+    ) -> u64
+        requires i <= output.length
+        terminates by output.length - i
+    {
+        let e: Evidence = inspect(t, i);
+        transition {
+            i == output.length || e.status != DATA -> i,
+            _ -> emit(t, output, i, e.value)
+        }
+    }
+
+    machine emit(
+        t: @Stream,
+        output: @mutable [u8],
+        i: u64,
+        value: u8
+    ) -> u64
+        requires i < output.length
+        terminates by output.length - i
+    {
+        output[i] = value;
+        walk(t, output, i + 1)
+    }
+}
+
+// The caller may deliberately skip holes after reporting them. An accepted
+// discard fixes the left boundary even for a midstream capture.
+public machine discard(
+    t: @mutable Stream,
+    count: u64
+) -> bool8 {
+    let fits: bool8 = count <= CAPACITY && count <= t.extent;
+    match fits && count > 0 {
+        true -> {
+            clear(t, count);
+            t.retired = true;
+        },
+        false -> {}
+    };
+    fits
+
+    machine clear(
+        t: @mutable Stream,
+        left: u64
+    )
+        terminates by left
+    {
+        transition left == 0 {
+            true -> {},
+            false -> next(t, left)
+        }
+    }
+
+    machine next(
+        t: @mutable Stream,
+        left: u64
+    )
+        requires left > 0
+        terminates by left
+    {
+        let slot: u64 = (t.base & 4095) as u64;
+        t.origin[slot] = 0;
+        t.bytes[slot] = 0;
+        t.conflict[slot] = 0;
+        t.alternative[slot] = 0;
+        t.base = t.base +% 1;
+        t.extent = t.extent -| 1;
+        clear(t, left - 1)
+    }
+}
+
+// Right edge in sequence space, including a FIN marker after all payload.
+// It may be beyond gaps. It is never an inferred acknowledgment.
+public machine right_edge(
+    t: @Stream
+) -> u32 {
+    let fin: u32 = match t.fin_packet != 0 {
+        true -> 1,
+        false -> 0
+    };
+    t.base +% ((t.extent & 0xffffffff) as u32) +% fin
+}
+
+public data Span [copy] {
+    status: u8;
+    offset: u64;
+    length: u64;
+    packet: u64;
+    conflict: u64;
+}
+
+// Group adjacent bytes with the same status and provenance. Callers may
+// enumerate the window without inventing data to represent a hole.
+public machine span(
+    t: @Stream,
+    offset: u64
+) -> Span {
+    let e: Evidence = inspect(t, offset);
+    mutable result: Span;
+    result.offset = offset;
+    result.status = e.status;
+    result.packet = e.packet;
+    result.conflict = e.conflict;
+    match e.status != ABSENT && offset < CAPACITY {
+        true -> {
+            result.length = stop(t, e, offset + 1) -| offset;
+        },
+        false -> {}
+    };
+    result
+
+    machine stop(
+        t: @Stream,
+        first: Evidence,
+        index: u64
+    ) -> u64
+        requires index <= CAPACITY
+        terminates by CAPACITY - index
+    {
+        let e: Evidence = inspect(t, index);
+        transition {
+            index == CAPACITY || e.status != first.status || e.packet != first.packet || e.conflict != first.conflict -> index,
+            _ -> stop(t, first, index + 1)
+        }
+    }
+}
