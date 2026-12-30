@@ -776,6 +776,17 @@ binary resolution. A separate fixture has an untimed packet and a
 timestamp at 56.5029296875 seconds. Check its exact value independently
 because TShark's `frame.time_epoch` exports nine fractional digits.
 
+## Stream field IDs above 255
+
+Run `make -f tests/differential/Makefile event-fields`. The
+[comparison](event-fields.mk) takes TLS lengths and HTTP/2 DATA
+lengths from TShark, adds the respective header widths and independently
+subtracts the final status time from each completed transfer. It compares
+two concurrent nghttpd responses, zero-duration trailers, projections,
+field comparisons, frequency counts and interval sums under a 4 MiB stack
+limit. See [capture benchmarks](../benchmarks/capture/README.md#stream-field-cost)
+for split records and a larger workload.
+
 ## HTTP/2 response timing
 
 [http2-timing.mk](http2-timing.mk) replays a [private loopback

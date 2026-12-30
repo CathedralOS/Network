@@ -268,7 +268,8 @@ build/inspect/inspect tools/inspect/fixtures/http2.pcap --decode http2 38082 --w
 Use the prior-knowledge server port. Each complete frame produces one
 event on its completion packet. `http2.streamid` identifies the HTTP/2
 stream within `tcp.stream`. `http2.length` includes the frame payload
-and its padding. `http2.data.length` excludes padding and the pad length
+and its padding. `http2.wire_length` also includes the nine-byte header.
+`http2.data.length` excludes padding and the pad length
 octet. Offsets start at the TCP byte stream origin, including the
 24-byte client magic. Frame numbers start at one per direction.
 
@@ -316,12 +317,27 @@ accumulates unpadded DATA.
 * `http2.elapsed` measures from that request to each linked event's
   completion packet. Filter on `http2.complete=true` to time END_STREAM,
   or `http2.reset=true` to time cancellation.
-* Both durations use seconds. The corresponding `_ticks` columns preserve
+* `http2.transfer_time` measures from the opening HEADERS packet of the
+  final response to the packet completing END_STREAM. It includes trailer
+  time. A response completed in its opening packet takes zero. Resets
+  have no transfer time.
+* All three durations use seconds. The corresponding `_ticks` columns preserve
   the original capture units. Missing clocks omit the affected duration.
   A reversed clock sets `http2.time_reversed`.
 * `http2.unmatched` indicates a missing request. Invalid sequences set
   `http2.sequence_invalid`. Gaps and capacity omissions can instead
   yield `http2.history_lost`.
+
+To compare concurrent transfers, select final frames and inspect the
+origin of each response. The sample yields 15.566 ms on stream 3 and
+63.478 ms on stream 1.
+
+```sh
+gzip -dc tests/differential/http2-peer.pcap.gz >build/http2.pcap
+build/inspect/inspect build/http2.pcap --decode http2 38082 \
+    --tsv http2.streamid,http2.response_headers_in,http2.wire_length,http2.transfer_time_ticks,http2.transfer_time \
+    --where 'http2.transfer_time in {0.001..0.5} && http2.wire_length>http2.length'
+```
 
 The [observer](../../../analysis/streams/h2_exchanges.omg) tracks up to
 64 pending client streams per connection. Extra requests cause exit 4
@@ -348,8 +364,10 @@ Each complete outer record supplies one event. A packet can complete many
 records. The packet number, timestamp, TCP fields and byte searches refer
 to the completing packet. `tls.record.start_packet` identifies the first
 header byte. Record numbers start at one per direction, offsets start at
-zero, lengths omit the five-byte header and versions are the legacy
-header values. Filters run after dissection and preserve the original
+zero and versions are the legacy header values. `tls.record.length` counts
+payload bytes. `tls.record.wire_length` includes the five-byte header.
+`tls.record.split=true` means the first header byte and the end of the
+record were observed in different packets. Filters run after dissection and preserve the original
 `tcp.stream`, `flow.first` and `flow.reverse` assignments.
 
 When the first records carry an observable ClientHello or ServerHello,
