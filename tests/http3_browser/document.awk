@@ -1,27 +1,3 @@
-# nginx's access-log $connection is per HTTP/3 request. In debug mode
-# correlate those request numbers with the receive stream IDs. Check the
-# same IDs were all created on the first QUIC connection.
-FILENAME == "quic-debug.log" {
-    if ($6 == "quic" && $7 == "stream") {
-        if ($9 == "create") {
-            if ($8 == "id:0x0" && !connection) connection = $5
-            owner[$8] = $5
-        }
-        if ($9 == "recv" && $10 ~ /^len:/) {
-            received[$5] = $8
-            parent[$5] = owner[$8]
-        }
-    }
-    next
-}
-
-function check(condition, message) {
-    if (!condition) {
-        print "unexpected document evidence", message, $0 > "/dev/stderr"
-        failed = 1
-    }
-}
-
 FNR == 1 { port = $1 }
 {
     check(NF == 5, "field count")

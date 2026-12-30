@@ -82,11 +82,12 @@ Use trusted dependencies. Do not substitute a live public peer.
   `make -f tests/validated_https/Makefile trace` to check all 34
   connections including [browser pools](../hosted/validated_navigation/) and refusal of a mixed valid and bogus address set.
 - [HTTP/3 browser navigation](../tests/http3_browser/) uses nginx QUIC.
-  Run `make -f tests/http3_browser/Makefile trace` to check 31 UDP
+  Run `make -f tests/http3_browser/Makefile trace` to check 36 UDP
   bindings and matching closes with each stream limit. A [slow response](../tests/http3_browser/deadlines.omg)
   expires independently while the next stream completes.
   Use `streams` with a debug build of nginx for independent connection
-  and stream IDs on the page and its eight discovered resources.
+  and stream IDs on the page and its eight discovered resources, and
+  on [ordered navigations](../tests/http3_browser/ordered.omg) including GOAWAY.
   gzip, brotli and pigz supply compressed and malformed representations.
 - [HTTP/3](../hosted/http3/) uses a pinned quiche build and independent
   ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path,

@@ -1,0 +1,130 @@
+// Submit each navigation only after its predecessor has been accepted.
+// The policy owns the slots. Keep the connection private to this scope.
+use {system}/network/network.omg as net;
+use {system}/random/random.omg;
+use deadlines.omg;
+use dependent.omg;
+use fetch.omg;
+use model.omg;
+use transport.omg;
+
+public machine pages<App, Context, Resource, const Browser: |dependent|::Policy<App, Context, Resource>>(
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    timeout_ms: u32,
+    slots: @mutable [Resource]
+) -> u8
+    blocks?
+{
+    let deadline: u64 = |deadlines|::now() +| (timeout_ms as u64);
+    mutable connection: |model|::Connection;
+    mutable route: |model|::Handshake;
+    mutable buffer: |dependent|::Buffer;
+    mutable connection_id: [u8; 16];
+    connection.negotiate = true;
+    let ready: bool8 = slots.length > 0 && slots.length <= 8 && prepare::<App, Context, Resource, Browser>(
+        @mutable connection,
+        app,
+        context,
+        grant,
+        ca,
+        timeout_ms,
+        @mutable slots[..1],
+        @mutable buffer,
+        0
+    ) && |fetch|::handshake(@connection, @mutable route, source, peer, ca, timeout_ms);
+    let outcome: u8 = match {
+        !ready -> |model|::REFUSED,
+        !blocks? |random|::fill(@mutable connection_id[..]) -> |model|::FAILED,
+        |deadlines|::now() >= deadline -> |model|::TIMED_OUT,
+        _ ->
+            match blocks? |net|::NetworkService::bind_datagram(route.local) {
+                |net|::DatagramSocketOutcome::Ok { socket } -> {
+                    mutable client: |net|::DatagramSocket = move socket;
+                    let status: u8 = match |transport|::open(@mutable connection, @client, @route, @connection_id, deadline) {
+                        false -> |model|::FAILED,
+                        true -> blocks? visit::<App,
+                        Context, Resource, Browser>(@mutable connection, @mutable client, app, context, grant, ca, slots, @mutable buffer, 0)
+                    };
+                    blocks? |transport|::shutdown(@mutable connection, move client, status)
+                },
+                _ -> |model|::FAILED
+            }
+    };
+    outcome
+}
+
+machine prepare<App, Context, Resource, const Browser: |dependent|::Policy<App, Context, Resource>>(
+    connection: @mutable |model|::Connection,
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    slot: @mutable [Resource],
+    buffer: @mutable |dependent|::Buffer,
+    index: u64
+) -> bool8 {
+    mutable clean: |model|::Stream;
+    connection.streams[0] = move clean;
+    connection.first_id = index *| 4;
+    connection.count = 1;
+    connection.finished = 0;
+    connection.issued = 0;
+    index < 8 && slot.length == 1 && Browser::prepare(app, context, grant, ca, timeout_ms, slot, buffer) && |fetch|::prepare(
+        connection,
+        grant,
+        @buffer.jobs[..1],
+        0,
+        65536,
+        0,
+        true
+    ) && |fetch|::select_cookies(connection, @buffer.cookies[..1], 0)
+}
+
+machine visit<App, Context, Resource, const Browser: |dependent|::Policy<App, Context, Resource>>(
+    connection: @mutable |model|::Connection,
+    client: @mutable |net|::DatagramSocket,
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    slots: @mutable [Resource],
+    buffer: @mutable |dependent|::Buffer,
+    index: u64
+) -> u8
+    blocks?
+    terminates by 8u64 -| index
+{
+    mutable body: [u8; 65536];
+    let status: u8 = blocks? |transport|::buffered(connection, client, @mutable body[..]);
+    let accepted: bool8 = status == |model|::OK && index < slots.length && Browser::accept(
+        app,
+        context,
+        grant,
+        ca,
+        @mutable slots[index],
+        @connection.streams[0].headers,
+        connection.streams[0].response,
+        @body
+    );
+    let remaining: u64 = connection.deadline -| |deadlines|::now();
+    let next: u8 = match {
+        status != |model|::OK -> status,
+        remaining == 0 || remaining > 300000 -> |model|::TIMED_OUT,
+        !accepted || index >= 7 || index + 2 > slots.length -> |model|::OK,
+        connection.draining -> |model|::GOAWAY,
+        !prepare::<App, Context, Resource, Browser>(connection, app, context, grant, ca, remaining as u32, @mutable slots[index + 1..index + 2], buffer, index + 1) ->
+            |model|::REFUSED,
+        _ -> 0
+    };
+    transition {
+        next != 0 || index >= 7 -> next,
+        _ -> blocks? visit::<App,
+        Context, Resource, Browser>(connection, client, app, context, grant, ca, slots, buffer, index + 1)
+    }
+}

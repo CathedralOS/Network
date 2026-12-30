@@ -111,6 +111,20 @@ in quiche.h, with 16-byte sockaddr_in, 28-byte sockaddr_in6, 32-byte receive inf
 send info and 32-byte header descriptors. Treat an ABI upgrade as a
 reviewed dependency change.
 
+## Ordered GETs
+
+[ordered.omg](ordered.omg) serves the [ordered browser API](../http3_browser/#ordered-pages).
+The same private socket and HTTP/3 connection carry up to eight successive
+requests. The browser preflights the list, then the transport rechecks
+each URL and outgoing Cookie against the grant. One deadline covers
+the whole sequence after preflight. No connection handle is exported.
+
+On a valid server GOAWAY, quiche checks that the first rejected request
+ID is valid and nonincreasing. The client may finish earlier accepted
+requests, then reports GOAWAY if further requests remain. A GOAWAY
+that excludes an already issued request also terminates the batch.
+There is no automatic fallback.
+
 ## Dependent GETs
 
 [dependent.omg](dependent.omg) is the trusted adapter for a page followed
