@@ -101,3 +101,11 @@ questions, mixed-case lookup, type isolation, alias and negative TTLs,
 expiry, grant and trust mismatches, revocation and an authorized epoch
 change. nginx on ports 30750–30752 controls Age, max-age and no-store
 while checking the explicit POST request policy.
+
+## HTTPS service lookup
+
+Call [discover.lookup](discover.omg) with the resolver grant, numeric
+origin, CA file, a [service.Request](../../clients/dns/#one-https-service-offer)
+and timeout in milliseconds. This uses one fresh no-store POST. Check
+the transport outcome first, then inspect the selection. It neither
+follows targets nor opens a connection to the advertised service.
