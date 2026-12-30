@@ -29,3 +29,24 @@ Validate with `omega build --compare-tests --build-dir build/pcapng capture/pcap
 Call `read_window(@mutable reader, bytes, base)` to use a bounded window. The first byte of the supplied slice corresponds to file offset `base`. The initial base is zero. Keep the current record or block including its header until the reader advances. Only bytes before `reader.position` can be discarded. Offsets in the returned record and the reader remain absolute. Subtract the base before indexing into a retained window.
 
 At the end of an intermediate window, End and Truncated both request more bytes. At true EOF, End means successful completion and Truncated means a partial capture. An invalid base or a window extending beyond the 64-bit coordinate range is refused without advancing. The original `read` entry point uses base zero.
+
+## Packet subsets
+
+After `read_window` accepts a complete block, pass that block alone to
+`selection.prepare(@mutable block[..], reader.little)`. Call this after
+packet filtering, while the input is still retained. Use a writable copy if
+the original block is still needed. The operation mutates only the consumed
+block. Keep advancing the input by its original length. Write only the
+returned prefix when `valid` is true. Zero length omits an auxiliary block.
+
+Keep **every** section and interface block, including empty sections and
+interfaces without matching packets. The helper preserves their order and
+byte order. Section lengths become unspecified. No-copy custom options
+19372 and 19373 are removed from retained blocks and both block lengths
+are updated. Simple and Enhanced packet data and copyable options stay
+intact. Standalone name resolution, interface statistics, secrets, custom
+and unknown blocks are omitted.
+
+This helper rechecks framing and option bounds. The caller's original
+reader must validate the section, interface IDs and packet extents before
+selection. Filtering does not sanitize packet contents, options or padding.

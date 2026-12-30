@@ -39,7 +39,15 @@ compare:
 	  timeout 10 $(TSHARK) -n -r "$$capture" -T json -e dns.qry.name -e dns.qry.type -e dns.response_to -e dns.time >"$$capture.dns-ref"; \
 	  timeout 10 $(INSPECT) "$$capture" --dns >"$$capture.dns"; \
 	  jq -es --slurpfile reference "$$capture.dns-ref" -f $(SRC)/dns.jq "$$capture.dns"; \
+	  timeout 10 $(INSPECT) "$$capture" --capture --where dns.answer.ttl >"$$capture.selected"; \
+	  timeout 10 $(TSHARK) -n -r "$$capture.selected" -T fields -e frame.time_epoch -e frame.len -e frame.cap_len -e dns.id -e dns.qry.name -e dns.resp.ttl >"$$capture.subset"; \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -Y dns.resp.ttl -T fields -e frame.time_epoch -e frame.len -e frame.cap_len -e dns.id -e dns.qry.name -e dns.resp.ttl | cmp - "$$capture.subset"; \
+	  test "$$(wc -l <"$$capture.subset")" = 1; \
 	done
+	timeout 10 $(INSPECT) $(D)/links.pcapng --capture --where 'sll.interface_index=7' >$(D)/selected-links.pcapng
+	timeout 10 $(TSHARK) -n -r $(D)/selected-links.pcapng -T fields -e frame.interface_id -e sll.ifindex -e frame.time_epoch -e frame.len >$(D)/selected-links.tsv
+	timeout 10 $(TSHARK) -n -r $(D)/links.pcapng -Y 'sll.ifindex==7' -T fields -e frame.interface_id -e sll.ifindex -e frame.time_epoch -e frame.len | cmp - $(D)/selected-links.tsv
+	test -s $(D)/selected-links.tsv
 	jq -e '.status == "short"' $(D)/tcp-short.pcapng.jsonl
 	cut -f1 $(SRC)/fields.tsv | LC_ALL=C sort >$(D)/expected-names
 	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual | LC_ALL=C sort -u >$(D)/observed-names

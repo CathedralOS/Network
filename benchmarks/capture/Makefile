@@ -13,6 +13,12 @@ check: programs
 	$(INSPECT) build/test.pcap $(SELECT) </dev/null >build/stream.jsonl
 	$(INSPECT) build/test.pcapng $(SELECT) </dev/null >>build/stream.jsonl
 	cmp benchmarks/capture/small.jsonl build/stream.jsonl
+	for file in build/test.pcap build/test.pcapng; do \
+	  $(INSPECT) "$$file" --capture </dev/null | cmp - "$$file"; \
+	  $(INSPECT) "$$file" --capture --where eth.type=34997 </dev/null | $(INSPECT) /dev/stdin eth.type >build/selected.jsonl; \
+	  test "$$(wc -l <build/selected.jsonl)" = 1; \
+	  grep -Fq '"value":"34997"' build/selected.jsonl; \
+	done
 	head -c -1 build/test.pcapng >build/short.pcapng
 	status=0; $(INSPECT) build/short.pcapng $(SELECT) </dev/null >build/short.jsonl || status=$$?; test $$status = 5
 	test ! -s build/short.jsonl
