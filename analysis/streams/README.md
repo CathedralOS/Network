@@ -50,6 +50,14 @@ Run `make check-analysis/streams` from the repository root for all
 [registered groups](build.omg). See the [test guide](tests/) for the
 shared fixtures and command-level comparisons.
 
+[Stream diagnoses](diagnosis.omg) compare sender state immediately before
+and after a segment. Supply the [overlap result](recent.omg) so a known
+disagreement remains distinguishable from missing history. Use
+`frame` for HTTP/2 header, reset and exchange findings that do not stop
+the TCP sender. The [inspector](../../tools/inspect/guides/web.md#locate-failed-messages)
+emits the stable number from the active `Code` case. `Clear` is silent.
+See [diagnosis tests](tests/diagnosis.omg).
+
 ## Preserve HTTP header timing
 
 For the [ordered HTTP/1.1 reader](web.omg), give each batch a one-based

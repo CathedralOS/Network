@@ -904,6 +904,12 @@ checks both bodies and all contributing TCP segments against TShark,
 including 11 original packets in two capture sections. It also verifies
 that incomplete exchanges and exhausted frame history withhold output.
 
+[Stream diagnostics](web-expert.mk) compare a lost segment, retransmission
+and nghttpd cancellation to TShark. They also distinguish evicted history
+from a retained disagreement and check the first failing record after
+a large body or a [split invalid HPACK block](web-expert.awk).
+Run them with `make -f tests/differential/web-mixed.mk`.
+
 [Transfer timing](web-transfers.mk) uses TShark twice, with and without
 HTTP/1 body desegmentation. [The comparison](web-transfers.awk) identifies
 request headers, response headers and final body packets independently.

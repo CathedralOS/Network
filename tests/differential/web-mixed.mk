@@ -81,3 +81,4 @@ check:
 	$(MAKE) -s -f tests/differential/web-transfers.mk check DIR="$$dir"
 	$(MAKE) -s -f tests/differential/web-object.mk check DIR="$$dir"
 	$(MAKE) -s -f tests/differential/web-long.mk check DIR="$$dir"
+	$(MAKE) -s -f tests/differential/web-expert.mk check DIR="$$dir"
