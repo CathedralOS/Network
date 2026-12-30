@@ -1,0 +1,133 @@
+// Compare an observed server name with the DNS questions behind the
+// live address candidates. Never collapse ambiguity or publish the names.
+use {network_pcap}/record.omg;
+use {network_dns}/wire.omg;
+use answers.omg;
+use connect.omg;
+use age.omg;
+
+// Keep this separate from ordinary DNS-to-TCP joins. Only a caller
+// requesting a name comparison needs to retain these transient labels.
+public data Questions {
+    names: [|wire|::Name; 256];
+}
+
+public data Status [copy] {
+    # 1 case Unobserved;
+    # 2 case Absent;
+    # 3 case Unsupported;
+    # 4 case NoCandidate;
+    # 5 case Different;
+    # 6 case Agrees;
+    # 7 case Multiple;
+    # 8 case Incomplete;
+}
+
+public data Comparison [copy] {
+    # 1 status: Status;
+    # 2 count: u64;
+    # 3 replies: [u64; 8];
+}
+
+public data Duration [copy] {
+    # 1 measured: bool8;
+    # 2 ticks: u64;
+}
+
+public machine remember(
+    questions: @mutable Questions,
+    reply_index: u64,
+    message: @[u8]
+) {
+    match reply_index < |answers|::CAPACITY {
+        true -> {
+            questions.names[reply_index] = |wire|::read_name(message, 12);
+        },
+        false -> {}
+    };
+}
+
+public machine compare(
+    questions: @Questions,
+    table: @|answers|::Table,
+    finding: @|connect|::Finding,
+    server_name: @[u8]
+) -> Comparison {
+    mutable result: Comparison;
+    let name: |wire|::Name = |wire|::hostname(server_name);
+    let valid: bool8 = name.status == |wire|::OK && collect(@mutable result, @name, questions, table, finding, 0);
+    result.status = match {
+        server_name.length == 0 -> Status::Absent,
+        name.status != |wire|::OK -> Status::Unsupported,
+        !valid || finding.limited || finding.incomplete != 0 || finding.candidates > 8 -> Status::Incomplete,
+        finding.candidates == 0 -> Status::NoCandidate,
+        result.count == 0 -> Status::Different,
+        result.count == 1 -> Status::Agrees,
+        _ -> Status::Multiple
+    };
+    result
+}
+
+machine collect(
+    result: @mutable Comparison,
+    name: @|wire|::Name,
+    questions: @Questions,
+    table: @|answers|::Table,
+    finding: @|connect|::Finding,
+    candidate: u64
+) -> bool8
+    terminates by 8u64 -| candidate
+{
+    let ok: bool8 = match candidate < finding.candidates && candidate < 8 {
+        false -> true,
+        true -> {
+            let reply_index: u64 = finding.live[candidate].reply_index;
+            let position: u64 = result.count;
+            match {
+                reply_index >= table.count || reply_index >= |answers|::CAPACITY || position >= 8 -> false,
+                questions.names[reply_index].status != |wire|::OK -> false,
+                !|wire|::equal(@questions.names[reply_index], name) -> true,
+                _ -> {
+                    result.replies[position] = table.replies[reply_index].packet_number;
+                    result.count = position + 1;
+                    true
+                }
+            }
+        }
+    };
+    transition {
+        !ok || candidate >= finding.candidates || candidate >= 8 -> ok,
+        _ -> collect(result, name, questions, table, finding, candidate + 1)
+    }
+}
+
+// Never join dissimilar time bases or select a reply because it was
+// the closest one. The caller separately checks TCP and hello ordering.
+public machine elapsed(
+    table: @|answers|::Table,
+    finding: @|connect|::Finding,
+    names: Comparison,
+    opening: |record|::Record,
+    reaction: |record|::Record
+) -> Duration {
+    let reply_index: u64 = finding.live[0].reply_index;
+    let result: Duration = match {
+        finding.status != |connect|::Status::Candidate || finding.candidates != 1 || names.status != Status::Agrees || names.count != 1 || reply_index >= |answers|::CAPACITY || reply_index >= table.count ->
+            Duration { .. },
+        _ -> {
+            let reply: @|answers|::Reply = @table.replies[reply_index];
+            let valid: bool8 = reply.has_delay && reply.packet_number == names.replies[0] && reply.delay_ticks <= reply.capture.timestamp && |age|::comparable_ticks(
+                reply.capture,
+                opening
+            ) && |age|::comparable_ticks(opening, reaction);
+            match valid {
+                true -> Duration {
+                        measured: true,
+                        ticks: reaction.timestamp -| (reply.capture.timestamp -| reply.delay_ticks)
+                    },
+                false -> Duration { .. }
+            }
+        }
+    };
+    result
+}
