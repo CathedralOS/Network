@@ -14,6 +14,10 @@ transmit timestamp and never adjusts a clock or accepts it as a
 certificate time. The constant request token only correlates this
 isolated fixture. Both its source port and bytes are public.
 
+For a separate task supplying a fresh public correlation token over
+a leased serial port, see the [optional token handoff](token/). The
+ordinary guest below does not require COM2.
+
 ## Run the guest
 
 Use the [Cathedral lab](../../cathedral/) and [isolated TAP](../../sharing/tap.md)
