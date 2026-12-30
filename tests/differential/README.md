@@ -552,6 +552,16 @@ through 19 form a complete IPv6 exchange. A PCAPNG conversion checks
 stream selection on standard input, and repeated records fill the
 answer table while preserving the first connection.
 
+Run `make -f tests/differential/Makefile http-joins` for [first HTTP
+response headers](../../tools/inspect/guides/http-joins.md).
+[The recipe](joins-http.mk) disables TShark body reassembly to compare
+request and response completion packets, methods, codes and delays for
+both guest address families and nine proxy connections. A [synthetic
+trace](joins-http.awk) adds interim responses, DNS media and input
+that must remain private. editcap checks exact export membership.
+Negative cases cover duplicate Host fields, conflict, resource pressure
+and incomplete selections.
+
 Run `make -f tests/differential/Makefile tls-joins` for a [TLS service trace](../../tools/inspect/guides/joins.md#follow-the-first-tls-response).
 The [generator](joins-tls.awk) places visible TLS records from the
 isolated [control fixture](tls-controls.pcap.gz) behind synthetic DNS and
@@ -562,6 +572,27 @@ and measured times. [Additional checks](joins-tls.jq) cover conflicting
 and repeated names, expiration, loss, partial messages, fatal alerts and
 backward timestamps. A 65-way partial-hello workload tests exhaustion.
 The original OpenSSL control and retry captures are checked separately.
+
+Run `make -f tests/differential/Makefile tls-evidence` to compare
+[packet identities](tls-evidence.jq) to an editcap selection. A
+ClientHello spans two TLS records and three TCP segments. TShark
+recovers both completions and two duplicate segments on a control
+connection. For a repeated prefix carrying fresh bytes, the test uses
+the exact packet set and reopens the export. The same recipe checks
+ambiguous and missing DNS, rejected overlaps, reordered packets, an
+ACK-only stream, truncation of history and both TLS resource limits.
+
+Run `make -f tests/differential/Makefile service-times` to compare
+[service phase counts and percentile bounds](service-times.jq).
+The first connection's six durations come from TShark timestamps.
+Ambiguous names must leave only the independent TCP and TLS samples.
+The same recipe checks a missing port and a constrained TLS workspace.
+
+`make -f tests/differential/Makefile service-groups` checks all six
+[phase groupings](../../tools/inspect/guides/joins.md#group-phases-by-an-opening-packet-field).
+Compare the first final HTTP response per connection with TShark on
+the IPv6 guest capture. A 257-section capture checks that omitted
+group keys still contribute to global counts and produce exit 4.
 
 ## Conversation selection and opening timing
 
@@ -599,6 +630,17 @@ exchange yields six timing samples. In
 The sequence observer reports one gap, two starts below its prior edge
 and no RTT. The test does not equate the latter starts with TShark's
 heuristic retransmission classifications.
+
+### TCP keepalive probes
+
+After `make inspect`, run `make -f tests/differential/Makefile tcp-idle`.
+The [comparison](tcp-idle.mk) covers two isolated Linux traces with
+eight probes and eight replies each. It calculates the next sequence
+and nanosecond clock difference from [raw fields](tcp-idle.awk).
+It also checks the [wrapped sequence and ambiguous reply](tcp-idle.jq)
+after removing one ACK. Direct export includes a single known probe
+and skips a disputed reference. In both [guest traces](../../examples/streams/#reconnect-after-a-timeout)
+the three unanswered probes remain separate from Linux persist traffic.
 
 ## IPv6 discovery
 
@@ -846,6 +888,58 @@ only this exchange on loopback. Run `gtlsclient --exit-on-all-streams-close
 -v v1 127.0.0.1 443 https://127.0.0.1/index.html` and repeat with v2.
 IDs, sizes and packet grouping can change. Regenerate the independent
 observations and verify offsets before updating the fixture.
+
+### Shared QUIC ports and path changes
+
+Run `make -f tests/differential/Makefile quic-joins`. [The check](joins-quic.mk)
+compares 14 attempts in [the loopback recording](quic-paths.pcap.gz)
+with the independent [header](quic-flight.awk) and [attempt](quic-attempt.awk)
+readers. TShark supplies timestamps and UDP bytes with its QUIC dissector
+disabled. Observations use the visible version, long-header type,
+connection ID bytes and lengths, Initial token length and encoded packet
+lengths. Reports omit ID and token values. No key log or decryption is
+used. Nothing in a short header establishes connection continuity here.
+
+Run `make -f tests/differential/Makefile quic-evidence` to compare
+complete first-flight datagrams against `editcap`. The header reader
+selects each attempt through its first server Handshake. Separate
+short-only handoff paths stay out of the export. The
+[synthetic cases](joins-quic.awk) also check a coalesced short suffix,
+clipped datagrams, ID conflicts on one of two interleaved attempts,
+multiple DNS answers, version ambiguity and exhaustion of the packet list.
+
+The recording contains 357 packets, with zero drops reported by tcpdump.
+It used a fresh Linux network namespace with only loopback, disposable
+certificates and synthetic requests for `fixture.test`. To reproduce
+the workload, compile the HTTP/3 [shared UDP fixture](https://github.com/CathedralOS/Network/tree/61179cdac35ae13ee46ea512d47d7585d9d98731/tests/http3/shared)
+and [handoff and rebinding fixtures](https://github.com/CathedralOS/Network/tree/18c5163a3fd13e4e9531f8fb36b918df0cf02c87/tests/http3/handoff)
+with their quiche provider. Run the following steps entirely inside a
+new `unshare --user --map-root-user --net` shell.
+
+1. Bring up only `lo` with `ip link set lo up`. Start
+   `tcpdump -p -n -i lo -B 4096 -s 0 -U -w paths.pcap 'udp and (port 35441 or port 35448)'`.
+2. Run the shared client portion of `tests/http3/Makefile` with its
+   ephemeral CA, ngtcp2 servers and `shared/peer.awk`. The proxy-free
+   lab observed four distinct client IDs on each of two UDP endpoints.
+   Run `make -f tests/http3/handoff/Makefile peers` with no denial
+   server. It checks IPv4 and IPv6 success, loss and limit cases.
+3. Stop tcpdump with SIGINT. Check its drop count and use
+   `gzip -nc9 paths.pcap >quic-paths.pcap.gz`. Only the compressed
+   capture is retained. Port assignments, counts and timestamps may
+   vary with scheduling. The comparison checks the loopback addresses,
+   service ports and observable outcomes.
+
+A separate [synthetic trace](joins-quic.awk) uses placeholder packet
+bodies and a dummy Retry suffix. It exercises TTL boundaries, competing
+Retry IDs, version ambiguity, source changes and history pressure.
+[Expected results](joins-quic.jq) preserve original packet identities.
+These examples use [DNS joins](../../tools/inspect/guides/quic.md#compare-previous-dns-answers).
+
+Run `make -f tests/differential/Makefile quic-phases` to compare
+[first response and Handshake groups](../../tools/inspect/guides/quic.md#compare-quic-service-phases)
+to the independent attempt timings. The recipe also distinguishes
+Retry from a later server Initial, checks missing DNS, short-only
+flows and over-limit history and verifies grouped IPv6 addresses.
 
 ### QUIC connection attempts
 

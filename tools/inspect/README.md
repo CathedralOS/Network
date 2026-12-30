@@ -29,6 +29,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Remove application data and annotations while retaining identifying headers | `--capture-headers` | [Keep fixed headers](guides/captures.md#keep-fixed-headers) |
 | Replace IP addresses and remove link identifiers on selected packets | `--capture-masked` | [Mask addresses](guides/captures.md#mask-addresses) |
 | Save a TCP segment and the frames it references | `--tcp --capture-exchanges` | [TCP links](guides/captures.md#save-direct-tcp-references) |
+| Save a connection through the first TLS reply | `--joins --tls PORT --capture` | [TLS evidence](guides/joins.md#retain-the-first-tls-reply) |
 | Save the DNS and handshake evidence for a TCP opening | `--joins --capture` | [Referenced packets](guides/joins.md#save-the-referenced-packets) |
 | Save a UDP question, truncated reply and paired TCP retry | `--dns --fallback --capture-exchanges` | [DNS fallback packets](guides/dns.md#save-the-udp-and-tcp-exchange-together) |
 | Save paired unicast UDP questions and replies | `--dns --capture-exchanges` | [DNS datagrams](guides/dns.md#dns-over-udp) |
@@ -59,12 +60,15 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Link a TURN channel to its peer and bind exchange | `--turn PORT [--capture-exchanges]` | [TURN history](guides/turn.md) |
 | Match NTP requests with replies and save a pair | `--ntp [--capture-exchanges]` | [Clock evidence](guides/ntp.md) |
 | Follow a truncated UDP reply into a TCP DNS transaction | `--dns --fallback` | [DNS retries](guides/dns.md#follow-a-truncated-udp-answer) |
+| Time the first HTTP/1.1 request and final response headers | `--joins --http PORT` | [HTTP, CONNECT and DNS media](guides/http-joins.md) |
 | Time a DNS lookup, TCP opening and first TLS reply | `--joins --tls PORT` | [TLS service timing](guides/joins.md#follow-the-first-tls-response) |
 | Trace a DNS reply to a possible TCP connection | `--joins` | [DNS and handshake timing](guides/joins.md) |
 | Identify a conversation or examine loss and retransmission | `--conversations [--capacity N]`, `--follow FIRST` | [TCP and UDP conversations](guides/tcp.md) |
 | Export a complete TCP direction from a file | `--follow FIRST --large --raw-a` or `--raw-b` | [Large transfers](guides/tcp.md#large-transfers) |
 | Query events in a large or reordered TCP conversation | `--follow FIRST --large --decode NAME` | [Replay a complete flow](guides/events.md#replay-a-complete-flow) |
 | Read messages in one TCP conversation | `--follow FIRST --full` with a protocol | [Application records](guides/applications.md) |
+| Save DNS and the opening QUIC datagrams | `--joins --quic PORT --capture` | [First flight](guides/quic.md#save-the-first-flight) |
+| Compare QUIC attempts with preceding DNS answers | `--joins --quic PORT` | [DNS and QUIC](guides/quic.md#compare-previous-dns-answers) |
 | Match QUIC Initials, responses and Handshakes on a UDP service | `--decode quic PORT [--attempts]` | [QUIC attempts](guides/quic.md) |
 | Query HTTP, TLS, DNS, MQTT or WebSocket across conversations | `--decode NAME PORT` | [Stream events](guides/events.md) |
 | Read server-sent data in an open HTTP response | `--decode sse PORT --tsv sse.data` | [EventSource records](guides/events.md#query-server-sent-events) |
@@ -128,7 +132,7 @@ predicate, use [`--decode web PORT[,PORT] --decoded --max-bytes B --where EXPR`]
 | 5 | Malformed, incomplete or unsupported capture |
 | 6 | Export failed, including an output line over 16384 bytes |
 | 8 | No observed TCP conversation starts at the given packet number |
-| 9 | Requested binary TCP direction lacks complete, consistent sequence evidence |
+| 9 | Requested TCP data, application evidence or QUIC first flight is incomplete or disputed |
 | 10 | Unsupported, malformed or incomplete HTTP exchange or object stream |
 | 11 | Requested object absent or no complete response matched the filter |
 | 15 | Compressed output requested from the build without a decoder |

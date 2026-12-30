@@ -66,3 +66,12 @@ Run from the root.
 ```sh
 omega build --compare-tests --build-dir build/url protocols/url/build.omg
 ```
+
+## Secure WebSocket targets
+
+Use [secure_websocket](target.omg) for extended CONNECT over HTTP.
+Pass a canonical `wss://` DNS URL including the path. The result
+contains the HTTPS scheme, origin, authority and request path used
+in the HTTP fields. A spelling that would be changed by normalization
+fails. Callers must independently authorize both the exact WSS URL and
+its initiating HTTPS origin before using any endpoint.

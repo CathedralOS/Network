@@ -36,6 +36,13 @@ run:
 	if test "$${CLOCK_TOKEN:-0}" != 0; then
 	    test "$${TAP_GUEST:-sharing}:$${SNTP:-0}:$$CLOCK_TOKEN" = streams:1:1
 	fi
+	# The timed-out Linux peer can outlive its parent listener. Reap its
+	# blocked descendants with a private PID namespace at the end of the run.
+	processes=()
+	if test "$${IDLE:-0}" != 0; then
+	    test "$${TAP_GUEST:-sharing}:$$IDLE:$${ACCEPT:-0}:$${DATAGRAM:-0}:$${MQTT:-0}:$${SNTP:-0}" = streams:1:0:0:0:0
+	    processes=(--pid --fork --kill-child)
+	fi
 	modes=(stream pressure)
 	export http_profile="$${TAP_GUEST:-sharing}"
 	if test "$${TAP_GUEST:-sharing}" = listening; then modes=(listener)
@@ -84,7 +91,7 @@ run:
 	fi
 	for mode in "$${modes[@]}"; do
 	    mkdir "$$mode"
-	    MODE="$$mode" unshare --user --map-root-user --net bash <<'NET'
+	    MODE="$$mode" unshare --user --map-root-user --net "$${processes[@]}" bash <<'NET'
 	set -euo pipefail
 	export LC_ALL=C XTABLES_LOCKFILE="$$PWD/xtables.lock"
 	# Fail before configuring any interface, firewall rule or service.
@@ -133,6 +140,14 @@ run:
 	isolated
 	ip -o link show >"$$MODE/links.log"
 	ip -"$$IP_VERSION" route show >"$$MODE/routes.log"
+	if test "$$MODE" = streams && test "$${IDLE:-0}" = 1; then
+	    # Only bare Linux ACKs to the first echo socket. The SYN ACK,
+	    # the next source port and the independent reader remain live.
+	    length=40
+	    if test "$$IP_VERSION" = 6; then length=60; fi
+	    "$$firewall" -A OUTPUT -o guest-tap -s "$$peer" -d "$$guest_address" -p tcp --sport 18183 --dport 41901 \
+	        --tcp-flags ALL ACK -m length --length "$$length" -j DROP
+	fi
 	if test "$$MODE" = retry; then
 	    # Drop the first full upload segment at Linux input. The TAP
 	    # records both attempts. All other socket traffic is unaffected.
@@ -335,7 +350,7 @@ run:
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
 	isolated
 	if test "$$MODE" = retry; then "$$firewall" -nvxL INPUT >"$$MODE/drops.log"; fi
-	if test "$$MODE" = pressure; then "$$firewall" -nvxL OUTPUT >"$$MODE/drops.log"; fi
+	if test "$$MODE" = pressure || test "$${IDLE:-0}" = 1; then "$$firewall" -nvxL OUTPUT >"$$MODE/drops.log"; fi
 	tail -18 "$$MODE.log"
 	grep -aq 'Cathedral kernel: user bundle exited ok' "$$MODE.log"
 	if test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then

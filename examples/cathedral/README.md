@@ -11,6 +11,7 @@ from **this checkout** without changing their implementations.
 | --- | --- |
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
 | Share a device across two applications | [Independent readers](../sharing/) check per-socket credit, cancellation and cleanup |
+| Reconnect after unanswered TCP probes | [Idle streams](../streams/#reconnect-after-a-timeout) verify typed timeout, replay rejection and a separate blocked reader |
 | Read and write bytes through a broker | [Stream clients](../streams/) reconnect, shut down and cancel from two device-free tasks |
 | Resolve a name in the app and authorize one GET | [Scoped service](../resources/dns/dispatch/) checks the exact request and refuses stale, aliased and unapproved answers |
 | Upload and read back binary data | [Guest PUT](../resources/upload/) checks short writes, one lost segment and two refusals against nginx |
@@ -98,6 +99,7 @@ make -f examples/cathedral/Makefile check-tools
 make -f examples/cathedral/Makefile check GUEST=sharing IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=listening IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams IP_VERSION=6
+make -f examples/cathedral/Makefile check GUEST=streams IDLE=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams ACCEPT=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams DATAGRAM=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams SNTP=1 IP_VERSION=6

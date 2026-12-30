@@ -67,6 +67,7 @@ bench:
 	timeout 30 build/benchmarks/packet/packet_bench </dev/null
 
 verify: format-check test loopback integration bench
+	@$(MAKE) --no-print-directory -f tests/packages/Makefile catalog
 
 .PHONY: psl
 psl:

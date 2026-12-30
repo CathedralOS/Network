@@ -128,10 +128,10 @@ Only OK makes the HTTP status and first `length` bytes available. Check
 the status, including redirects or errors. Discard any partial writes on
 failure. HANDSHAKE reports a transport rejection before establishment and
 does not distinguish a certificate error from other QUIC failures.
-REFUSED precedes socket creation. TIMED_OUT covers the datagram exchange.
+For the basic fetch calls REFUSED precedes socket creation. TIMED_OUT covers the datagram exchange.
 The deadline cannot interrupt synchronous native calls or file access.
 
-Each call creates a new socket and connection. A pinned peer and disabled
+Each basic fetch call creates a new socket and connection. A pinned peer and disabled
 migration allow a single send destination. Readiness waits are bounded by
 the smaller of the QUIC timer and remaining budget. Connection and stream
 windows are capped at 1 MiB and 512 KiB. The profile accepts up to 32 KiB
@@ -144,6 +144,40 @@ Opaque handles are private. Native structures use the Linux x86-64 layout
 in quiche.h, with 16-byte sockaddr_in, 28-byte sockaddr_in6, 32-byte receive info, 288-byte
 send info and 32-byte header descriptors. Treat an ABI upgrade as a
 reviewed dependency change.
+
+## Observe a direct GET batch
+
+Call `fetch.observe` with the arguments for `batch_with_headers` and
+a mutable [timing.Report](timing.omg). To skip field retention pass
+a zero-length header slice. The big output buffers and per-request
+capacity rules are identical. No clock samples are collected for the
+ordinary batch APIs beyond those already needed for deadlines.
+
+All times are elapsed microseconds on the same local monotonic clock.
+Measurement starts after admission, before generating the connection ID
+and binding UDP. It ends after teardown and result collection. A refused
+grant clears a previous report and has count zero. After admission the
+count is the number of requested streams. `established` means the HTTP/3
+session was created on the authenticated connection. Only then use
+`ready_us`. This includes local setup. It is not a network RTT.
+
+Read only the first `count` streams in request order. Each phase adds
+valid fields to the preceding phase. A valid timestamp may be zero.
+
+| Phase | New evidence |
+| --- | --- |
+| Waiting | Request admitted, no stream ID assigned |
+| Submitted | quiche accepted the request at `submitted_us` on `stream_id` |
+| Headers | Final response headers accepted at `headers_us` |
+| Complete | Stream ended and length checked at `complete_us` |
+
+The timestamps describe provider observations. They include time spent
+servicing other streams. Never add their durations to compute elapsed
+time. A LIMIT, timeout or connection failure can leave partial phases.
+Check the **batch** outcome before consuming any response bytes or fields,
+even for streams marked Complete. Timings and stream IDs can identify
+traffic. [Schema checks](../../tests/schema/transfers.omg) exercise the
+numbered fields and phases without networking privileges.
 
 ## Separate connections on a shared UDP socket
 
@@ -408,4 +442,50 @@ the same stream. Both IP families delivered all 1,048,584 expected bytes.
 Dropping replies on the replacement path instead produced TIMED_OUT
 with zero response length and status. Discard any bytes already in
 the caller's buffer after failure. This test covers passive rebinding.
-The client cannot initiate migration to a new local interface.
+The basic fetch calls keep their original local socket.
+
+## Change the source of a second request
+
+Use [handoff.exchange](handoff.omg) when the caller explicitly authorizes
+two anonymous GETs on one connection and a change of local endpoint.
+Give the canonical HTTPS origin, two Requests, both local addresses,
+one fixed peer, trust file, timeout in milliseconds and a body buffer.
+Choose numeric addresses in one family. Passing the same source twice
+requests a new port. Changing address links both local identities to
+the peer. Grant this only within one privacy partition.
+
+Both URLs, addresses and body ranges must pass before the first bind.
+Stream 0 and stream 4 write at offsets zero and the first request's
+**capacity**, respectively. The sum of capacities must fit the supplied
+buffer of at most 16 MiB. First and second are distinct grants. A valid
+HTTP error or redirect on stream 0 still allows the second GET. Neither
+request is replayed. There is no credential handling or automatic retry.
+
+Check the returned Phase and outcome. A failure at Admission means
+neither request was made. Permission, Confirmation and Validation happen
+after a successful first exchange. At Resumed, the second request may
+have reached the server. Keep a successful first response on a later
+failure and discard any unsuccessful body. A zero response outcome
+means no completed result. Ports report binds, including on failure.
+The numbered fields and cases in Result support external serialization.
+
+[Validation](validation.omg) checks peer permission and waits within
+the original deadline for confirmation and a spare connection ID. A
+completed, collected stream 0 gives evidence of a 1-RTT acknowledgement
+in this provider version. There is no early data. The client supplies
+a fresh source ID, probes the exact pair and activates only the
+validated path using the same destination ID sequence as the probe.
+All sends after probing use the path-specific provider API. Both sockets
+close even if the path fails. The confirmation and probe waits also have
+finite iteration limits. The [independent fixture](../../tests/http3/handoff/)
+covers loss and refusal. This does not migrate a running upload or
+permit a change of server address.
+
+The [provider declarations](paths.omg) target Linux x86-64 quiche
+0.30.2. Its Rust transport parameter record lacks `repr(C)`. The
+migration flag can follow the last two counters in the compiled library
+despite appearing before them in the C header. The check requires a
+one-byte write clearing a prefilled true flag, verified twice with
+different adjacent bytes. An unrecognized layout or a wider write
+refuses the change. Revalidate the ABI, stream collection and both
+permission outcomes before changing the provider.

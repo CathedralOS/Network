@@ -11,6 +11,7 @@ The pure `network_query` package evaluates expressions over a [packet report](..
 | Find bytes inside a packet | [contains.omg](contains.omg) bounds the span and compiles the literal | [display.omg](display.omg) chooses the frame or reconstructed DNS message |
 | Match a time or flow | [metadata.omg](metadata.omg) reads packet context | [display.omg](display.omg) supplies context to the term |
 | Query a completed stream event | [event_schema.omg](event_schema.omg) resolves field IDs, profiles and types | [stream_fields.omg](stream_fields.omg) names each slot populated by [the adapters](../../tools/inspect/views/events/README.md) |
+| Group latency samples | [grouping.omg](grouping.omg) resolves one key, including full IPv6 addresses | [Response statistics](../statistics/#response-groups) keep exact groups |
 | Select `--tsv` or `--values` columns | [projection.omg](projection.omg) checks field and scope | [catalog.omg](catalog.omg) provides display names |
 
 ## Stream field IDs and migration
@@ -481,6 +482,11 @@ ACK-only packets. `tcp.window` is a packet field. `tcp.window_size`
 requires TCP state. A positive flag such as `tcp.analysis.zero_window`
 is absent unless observed. The [TCP guide](../../tools/inspect/guides/tcp.md#tcp-segments-across-conversations)
 shows how packet and segment fields compose.
+
+Use `tcp.analysis.keep_alive_ack && tcp.analysis.keep_alive_candidates>1`
+to find replies that could match several [idle probes](../../tools/inspect/guides/tcp.md#inspect-keepalives).
+A unique link with comparable clocks also supports a duration query such
+as `tcp.analysis.keep_alive_delay<0.001`.
 
 Use `tcp.analysis.repeated_bytes>0` to find payload positions captured
 again, or `tcp.analysis.filled_bytes>0` for positions filling earlier

@@ -38,6 +38,7 @@ decoder requires a client role, it assumes A.
 | Protocol | Ordered segment input | Examples and failure cases |
 | --- | --- | --- |
 | TLS | [Records, hellos and control evidence](timeline.omg), [response time](hello_timing.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
+| HTTP/1.1 service | [Host span, CONNECT, interim and DNS media evidence](http_service.omg) | [Header boundaries and media checks](tests/http_service.omg) |
 | HTTP CONNECT | [Separate a proxy response from subsequent tunnel bytes](tunnel.omg) | [Split headers, denials and unpaired data](tests/tunnel.omg) |
 | HTTP/1.1 | [Request and response pairing](web.omg), [optional request text](request_text.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
 | HTTP/2 | [Frame and header assembly](h2_timeline.omg), [multiplexed replies](h2_exchanges.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
@@ -61,6 +62,20 @@ emits the stable number from the active `Code` case. `Clear` is silent.
 while retaining the outer stream framing. See
 [diagnosis tests](tests/diagnosis.omg) and the
 [application guide](../../tools/inspect/guides/diagnostics.md).
+
+## Classify a first HTTP exchange
+
+Pass exactly one complete header, including its final CRLF pair, to
+[http_service.read](http_service.omg). Pass zero for a request and its
+recognized method number for each response. A nonzero `failure` uses
+the [ordered stream status](ordered.omg). Ignore an interim outcome
+when pairing the request. A 101 is final. For an origin-form request
+the returned host span refers to the input buffer. Consume it before
+reuse. The result never owns header text, a URL or body bytes.
+
+[Service joins](../../tools/inspect/guides/http-joins.md) compare that
+span with earlier questions and consume the other metadata. A positive
+DNS media indication is header evidence only.
 
 ## Preserve HTTP header timing
 

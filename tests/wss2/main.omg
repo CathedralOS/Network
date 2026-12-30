@@ -1,0 +1,174 @@
+use {omega}/language/core/collections/slice.omg;
+use {network_hosted_wss2}/client.omg;
+use {network_hosted_wss2}/application.omg as app;
+use {network_racing}/race.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable file: [u8; 4096];
+    let argument: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1, @mutable file[..]);
+    let code: i32 = match argument {
+        |args|::ArgumentRead::Ok { length } ->
+            match length > 0 && length < 4096 {
+                true -> blocks? test(@file[..length]),
+                false -> 2
+            },
+        _ -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+machine peer(
+    port: u16
+) -> |race|::Candidate {
+    mutable endpoint: |race|::Candidate;
+    endpoint.grant = 1;
+    endpoint.port = port;
+    endpoint.family = 4;
+    endpoint.octets[0] = 127;
+    endpoint.octets[3] = 1;
+    endpoint
+}
+
+data Journal {
+    text: bool8;
+    binary: bool8;
+    closes: u64;
+    cancel: bool8;
+}
+
+Observer satisfies |app|::Application<Journal> {
+    machine react(
+        state: @mutable Journal,
+        stream: u64,
+        notice: |app|::Notice,
+        message: @[u8],
+        reply: @mutable [u8]
+    ) -> |app|::Command
+        reaches none
+    {
+        let text: [u8; 7] = [104, 105, 32, 240, 159, 140, 144];
+        let binary: [u8; 4] = [0, 1, 128, 255];
+        let command: |app|::Command = match {
+            state.cancel -> |app|::Command::Cancel,
+            notice in |app|::Notice::Opened && stream == 1 && |slice|::copy_bytes_range(@text[..], reply, 0, 0, 7) -> |app|::Command::Text { length: 7 },
+            notice in |app|::Notice::Opened && stream == 3 && |slice|::copy_bytes_range(@binary[..], reply, 0, 0, 4) -> |app|::Command::Binary { length: 4 },
+            notice in |app|::Notice::Text && !state.text && stream == 1 && |slice|::bytes_equal(message, @text[..]) -> {
+                state.text = true;
+                |app|::Command::Close
+            },
+            notice in |app|::Notice::Binary && !state.binary && stream == 3 && |slice|::bytes_equal(message, @binary[..]) -> {
+                state.binary = true;
+                |app|::Command::Wait
+            },
+            _ ->
+                match notice {
+                    |app|::Notice::Closed { code } -> {
+                        state.closes = state.closes +| 1;
+                        match code == 1000 {
+                            true -> |app|::Command::Wait,
+                            false -> |app|::Command::Cancel
+                        }
+                    },
+                    _ -> |app|::Command::Cancel
+                }
+        };
+        command
+    }
+}
+
+machine policy(
+    ca: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+{
+    mutable state: Journal;
+    let origin: @[u8] = "https://echo.fixture.test:38087";
+    let address: @[u8] = "wss://echo.fixture.test:38087/a";
+    let changed: @[u8] = "wss://echo.fixture.test:38087/a?extra";
+    let target: |app|::Result = blocks? |client|::run::<Journal, Observer>(@mutable state, peer(38087), ca, origin, address, changed, "", "", 3000);
+    let site: |app|::Result = blocks? |client|::run::<Journal, Observer>(
+        @mutable state,
+        peer(38087),
+        ca,
+        "https://unrelated.test",
+        address,
+        address,
+        "",
+        "",
+        3000
+    );
+    let route: |app|::Result = blocks? |client|::run::<Journal, Observer>(@mutable state, peer(38088), ca, origin, address, address, "", "", 3000);
+    let pair: |app|::Result = blocks? |client|::run::<Journal, Observer>(@mutable state, peer(38087), ca, origin, address, address, address, changed, 3000);
+    target.outcome == |app|::Outcome::Refused && site.outcome == |app|::Outcome::Refused && route.outcome == |app|::Outcome::Refused && pair.outcome == |app|::Outcome::Refused
+}
+
+machine expect(
+    ca: @[u8],
+    origin: @[u8],
+    address: @[u8],
+    port: u16,
+    expected: |app|::Outcome
+) -> bool8
+    blocks?
+    terminates?
+{
+    mutable state: Journal;
+    state.cancel = expected == |app|::Outcome::Cancelled;
+    let result: |app|::Result = blocks? |client|::run::<Journal, Observer>(@mutable state, peer(port), ca, origin, address, address, "", "", 1500);
+    let details: bool8 = match expected {
+        |app|::Outcome::Completed ->
+            result.tls_version >= 0x0304 && state.text && !state.binary && state.closes == 1 && result.closed == 1 && result.opened == 1 && result.sent == 1
+                && result.received == 1,
+        |app|::Outcome::Cancelled -> result.opened == 1 && result.sent == 0,
+        |app|::Outcome::TlsFailed -> result.tls_version == 0 && result.opened == 0,
+        _ -> result.opened == 0 && result.tls_version >= 0x0304 && result.sent == 0
+    };
+    details && result.outcome == expected
+}
+
+machine test(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable state: Journal;
+    let origin: @[u8] = "https://echo.fixture.test:38087";
+    let first: @[u8] = "wss://echo.fixture.test:38087/a";
+    let second: @[u8] = "wss://echo.fixture.test:38087/b";
+    let pair: |app|::Result = blocks? |client|::run::<Journal, Observer>(@mutable state, peer(38087), ca, origin, first, first, second, second, 3000);
+    let authorized: bool8 = blocks? policy(ca);
+    let single: bool8 = blocks? expect(ca, origin, "wss://echo.fixture.test:38087/single", 38087, |app|::Outcome::Completed);
+    let declined: bool8 = blocks? expect(ca, origin, "wss://echo.fixture.test:38087/refuse", 38087, |app|::Outcome::Refused);
+    let reset: bool8 = blocks? expect(ca, origin, "wss://echo.fixture.test:38087/reset", 38087, |app|::Outcome::Refused);
+    let cancelled: bool8 = blocks? expect(ca, origin, "wss://echo.fixture.test:38087/cancel", 38087, |app|::Outcome::Cancelled);
+    let silent: bool8 = blocks? expect(ca, origin, "wss://echo.fixture.test:38087/silent", 38087, |app|::Outcome::TimedOut);
+    let disabled: bool8 = blocks? expect(ca, "https://echo.fixture.test:38088", "wss://echo.fixture.test:38088/a", 38088, |app|::Outcome::Refused);
+    let missing: bool8 = blocks? expect(ca, "https://echo.fixture.test:38089", "wss://echo.fixture.test:38089/a", 38089, |app|::Outcome::TlsFailed);
+    let name: bool8 = blocks? expect(ca, "https://wrong.fixture.test:38087", "wss://wrong.fixture.test:38087/a", 38087, |app|::Outcome::TlsFailed);
+    let legacy: bool8 = blocks? expect(ca, "https://echo.fixture.test:38090", "wss://echo.fixture.test:38090/a", 38090, |app|::Outcome::TlsFailed);
+    let trust: bool8 = blocks? expect("", origin, first, 38087, |app|::Outcome::TlsFailed);
+    transition {
+        pair.outcome != |app|::Outcome::Completed -> 10,
+        !state.text || !state.binary || state.closes != 2 -> 11,
+        pair.tls_version < 0x0304 || pair.sent != 2 || pair.received != 2 || pair.opened != 2 || pair.closed != 2 -> 12,
+        !authorized -> 13,
+        !single -> 14,
+        !declined -> 15,
+        !reset -> 16,
+        !cancelled -> 17,
+        !silent -> 18,
+        !disabled -> 19,
+        !missing -> 20,
+        !name -> 21,
+        !trust -> 22,
+        !legacy -> 23,
+        _ -> 0
+    }
+}

@@ -1,0 +1,180 @@
+use {network_statistics}/response.omg;
+use {network_pcap}/record.omg;
+use {network_query}/projection.omg;
+// One sample or one explicit missing value per selected connection and
+// phase. The six passes revisit only retained metadata, never the file.
+use {network_query}/grouping.omg;
+use views/joins/trace.omg as observation;
+use views/joins/report.omg as rows;
+use views/latency.omg;
+use output.omg as out;
+use {network_conversations}/timing.omg;
+use {network_statistics}/latency.omg as histogram;
+use {network_joins}/answers.omg;
+use {network_joins}/service.omg;
+use {network_joins}/connect.omg;
+use {network_joins}/age.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+public data Limits {
+    hit: bool8;
+}
+
+public machine finish(
+    history: @|rows|::History,
+    services: @[|observation|::Workspace]
+) -> i32
+    reaches |io|::StandardOutput
+{
+    mutable line: |out|::Line;
+    let reaction: |latency|::Metric = match services.length == 1 && services[0].http {
+        true -> |latency|::Metric::HttpResponse,
+        false -> |latency|::Metric::TlsResponse
+    };
+    mutable limits: Limits;
+    let written: bool8 = services.length == 1 && phase(history, @services[0], @mutable line, @mutable limits, |latency|::Metric::DnsResponse)
+        && phase(history, @services[0], @mutable line, @mutable limits, |latency|::Metric::ReplyToSyn) && phase(
+        history,
+        @services[0],
+        @mutable line,
+        @mutable limits,
+        |latency|::Metric::InitialRtt
+    ) && phase(history, @services[0], @mutable line, @mutable limits, |latency|::Metric::AckToClientHello) && phase(
+        history,
+        @services[0],
+        @mutable line,
+        @mutable limits,
+        reaction
+    ) && phase(history, @services[0], @mutable line, @mutable limits, |latency|::Metric::QueryToTls) && |rows|::summary(history, @mutable line, services);
+    let status: i32 = |rows|::outcome(history, services, written);
+    transition {
+        status == 0 && limits.hit -> 4,
+        _ -> status
+    }
+}
+
+// Reuse the stack budget for one histogram. A maximum of 4096 samples
+// cannot saturate its 64-bit counters.
+machine phase(
+    history: @|rows|::History,
+    services: @|observation|::Workspace,
+    line: @mutable |out|::Line,
+    limits: @mutable Limits,
+    metric: |latency|::Metric
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable series: |latency|::Series;
+    collect(history, services, @mutable series, metric, 0);
+    emit(line, @series, @services.columns, history.selected, metric, limits)
+}
+
+public machine emit(
+    line: @mutable |out|::Line,
+    series: @|latency|::Series,
+    columns: @|projection|::Columns,
+    selected: u64,
+    metric: |latency|::Metric,
+    limits: @mutable Limits
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    match series.groups.saturated || series.groups.omitted != 0 {
+        true -> {
+            limits.hit = true;
+        },
+        false -> {}
+    };
+    let sent: bool8 = columns.count == 0 || |latency|::phase_groups(line, @series.groups, columns, metric);
+    sent && |latency|::summary(line, @series.durations, selected, metric)
+}
+
+machine collect(
+    history: @|rows|::History,
+    services: @|observation|::Workspace,
+    series: @mutable |latency|::Series,
+    metric: |latency|::Metric,
+    flow_index: u64
+)
+    terminates by 4096u64 -| flow_index
+{
+    match flow_index < history.flows.count && flow_index < 4096 && history.tcp[flow_index].selected {
+        true -> {
+            let row: @|rows|::Row = @history.tcp[flow_index];
+            let sample: |histogram|::Sample = measure(metric, row, @history.answers, @services.rows[flow_index]);
+            add(series, sample, services.rows[flow_index].group, services.columns.count == 1);
+        },
+        false -> {}
+    };
+    transition {
+        flow_index >= history.flows.count || flow_index >= 4096 -> {},
+        _ -> collect(history, services, series, metric, flow_index + 1)
+    }
+}
+
+public machine add(
+    series: @mutable |latency|::Series,
+    sample: |histogram|::Sample,
+    key: |grouping|::Key,
+    grouped: bool8
+) {
+    |histogram|::add(@mutable series.durations, sample);
+    match grouped {
+        true -> |response|::add_wide(@mutable series.groups, key.count, key.upper, key.value, sample),
+        false -> {}
+    };
+}
+
+public machine sample(
+    measured: bool8,
+    packet: u64,
+    ticks: u64,
+    resolution: u64
+) -> |histogram|::Sample {
+    transition measured {
+        true -> |histogram|::Sample { packet: packet, ticks: ticks, resolution: resolution },
+        false -> |histogram|::Sample { .. }
+    }
+}
+
+machine measure(
+    metric: |latency|::Metric,
+    row: @|rows|::Row,
+    answers: @|answers|::Table,
+    trace: @|observation|::Trace
+) -> |histogram|::Sample {
+    let resolution: u64 = row.opening.resolution;
+    let tcp: |timing|::Opening = row.timing.opening;
+    let reply_index: u64 = row.finding.live[0].reply_index;
+    let unique: bool8 = row.finding.status == |connect|::Status::Candidate && trace.names.status == |service|::Status::Agrees;
+    let result: |histogram|::Sample = match {
+        metric == |latency|::Metric::InitialRtt -> sample(|timing|::measured(@row.timing), tcp.ack, tcp.final_tick -| tcp.first_tick, resolution),
+        metric == |latency|::Metric::AckToClientHello -> sample(trace.after_ack.measured, trace.clock.packet, trace.after_ack.ticks, resolution),
+        metric == |latency|::Metric::TlsResponse || metric == |latency|::Metric::HttpResponse ->
+            sample(trace.pairing.measured, trace.server_packet, trace.pairing.ticks, resolution),
+        metric == |latency|::Metric::QueryToTls -> sample(trace.elapsed.measured, trace.server_packet, trace.elapsed.ticks, resolution),
+        _ -> dns(metric, answers, reply_index, row.opening, tcp.syn, unique)
+    };
+    result
+}
+
+public machine dns(
+    metric: |latency|::Metric,
+    answers: @|answers|::Table,
+    reply_index: u64,
+    opening: |record|::Record,
+    packet: u64,
+    unique: bool8
+) -> |histogram|::Sample {
+    let result: |histogram|::Sample = match {
+        !unique || reply_index >= answers.count || reply_index >= |answers|::CAPACITY -> |histogram|::Sample { .. },
+        _ -> {
+            let reply: @|answers|::Reply = @answers.replies[reply_index];
+            match metric == |latency|::Metric::DnsResponse {
+                true -> sample(reply.has_delay, reply.packet_number, reply.delay_ticks, reply.capture.resolution),
+                false -> sample(|age|::comparable_ticks(reply.capture, opening), packet, opening.timestamp -| reply.capture.timestamp, opening.resolution)
+            }
+        }
+    };
+    result
+}

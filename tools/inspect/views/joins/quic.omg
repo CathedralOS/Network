@@ -1,0 +1,234 @@
+// Resolve DNS independently for each new client Initial. Connection IDs
+// stay inside the ordinary per-tuple QUIC correlator. Never infer a
+// migration from short headers or a change of source address.
+use views/events/quic.omg as headers;
+use views/events/quic_attempts.omg as attempts;
+use views/events/profile.omg;
+use {network_query}/projection.omg;
+use {network_query}/grouping.omg;
+use views/joins/report.omg as rows;
+use {network_joins}/connect.omg;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg;
+use {network_query}/display.omg as query;
+use {network_quic_observe}/connection.omg;
+use {network_quic_observe}/flight.omg;
+use {network_quic}/wire.omg;
+
+public data Snapshot {
+    opening: |record|::Record;
+    flight: |flight|::Flight;
+    group: |grouping|::Key;
+    finding: |connect|::Finding;
+}
+
+public data Flow {
+    history: |connection|::History;
+    first_short: u64;
+    long_header: bool8;
+}
+
+public data Workspace {
+    port: u16;
+    latency: bool8;
+    columns: |projection|::Columns;
+    tally: |profile|::Tally;
+    flows: [Flow; 4096];
+    rows: [|attempts|::Row; 32768];
+    dns: [Snapshot; 32768];
+    first_conflict: u64;
+    first_ambiguous: u64;
+    first_unmatched: u64;
+}
+
+public machine observe(
+    work: @mutable Workspace,
+    history: @mutable |rows|::History,
+    flow_index: u64,
+    reverse: bool8,
+    number: u64,
+    capture: |record|::Record,
+    report: @|packet|::Report,
+    frame: @[u8],
+    predicate: @|query|::Program
+) {
+    let transport: |packet|::Transport = report.transport;
+    let start: u64 = transport.offset +| transport.header;
+    let stop: u64 = transport.offset +| transport.captured;
+    let client: bool8 = transport.destination.port == work.port;
+    match {
+        flow_index >= 4096 || (!client && transport.source.port != work.port) -> {},
+        report.fragmented || start > stop || stop > frame.length || transport.declared < transport.header -> {
+            work.tally.quic.truncated = work.tally.quic.truncated +| 1;
+        },
+        _ -> {
+            let context: |query|::Context = |query|::Context {
+                record: capture,
+                number: number,
+                first: history.flows.entries[flow_index].first,
+                reverse: reverse,
+                stream: history.flows.entries[flow_index].stream,
+                ..
+            };
+            walk(work, history, flow_index, @context, report, frame, @frame[start..stop], predicate, client, transport.declared - transport.header, 0, 0);
+        }
+    };
+}
+
+machine walk(
+    work: @mutable Workspace,
+    history: @mutable |rows|::History,
+    flow_index: u64,
+    context: @|query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    predicate: @|query|::Program,
+    client: bool8,
+    declared: u64,
+    offset: u64,
+    count: u64
+)
+    requires flow_index < 4096
+    terminates by |headers|::MAX_HEADERS -| count
+{
+    let directed: bool8 = report.transport.source.port != report.transport.destination.port;
+    let before: u64 = work.tally.quic.short_headers;
+    let parsed: |headers|::Parsed = |headers|::next(
+        @mutable work.tally,
+        @mutable work.flows[flow_index].history,
+        context.number,
+        context.record,
+        payload,
+        declared,
+        directed,
+        client,
+        offset,
+        count
+    );
+    match {
+        work.tally.quic.short_headers > before && work.flows[flow_index].first_short == 0 -> {
+            work.flows[flow_index].first_short = context.number;
+        },
+        parsed.present -> {
+            work.flows[flow_index].long_header = true;
+            retain(work, history, context, report, frame, predicate, client, parsed);
+            match !work.latency && offset <= payload.length {
+                true -> record_flight(work, flow_index, client, parsed, @payload[offset..], declared > payload.length),
+                false -> {}
+            };
+        },
+        _ -> {}
+    };
+    transition {
+        !parsed.present || parsed.header.status != |wire|::Status::Complete || parsed.header.extent == 0 || count >= |headers|::MAX_HEADERS -> {},
+        _ -> walk(work, history, flow_index, context, report, frame, payload, predicate, client, declared, offset +| parsed.header.extent, count + 1)
+    }
+}
+
+machine retain(
+    work: @mutable Workspace,
+    history: @mutable |rows|::History,
+    context: @|query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    predicate: @|query|::Program,
+    client: bool8,
+    parsed: |headers|::Parsed
+) {
+    let finding: |connection|::Finding = parsed.finding;
+    let origin: |connection|::Origin = parsed.origin;
+    let opening: bool8 = finding.status == |connection|::Status::Linked && finding.initial.packet == origin.packet && finding.initial.ordinal == origin.ordinal;
+    let selected: bool8 = opening && |query|::matches_in(predicate, report, frame, context);
+    |attempts|::retain(@mutable work.rows[..], @mutable work.tally, context, origin, client, parsed.header, finding, selected);
+    let number: u64 = finding.connection;
+    match {
+        selected && number < 32768 -> {
+            let snapshot: @mutable Snapshot = @mutable work.dns[number];
+            snapshot.opening = context.record;
+            match work.columns.count == 1 {
+                true -> {
+                    snapshot.group = |grouping|::read(@work.columns, context, report, report, false);
+                },
+                false -> {}
+            };
+            snapshot.finding = |connect|::initial(@history.answers, origin.packet, context.record, report);
+            let rejected: u64 = snapshot.finding.expired +| snapshot.finding.incomplete;
+            history.selected = history.selected +| 1;
+            history.omitted_references = history.omitted_references +| (snapshot.finding.candidates -| 8) +| (rejected -| 8);
+        },
+        finding.status == |connection|::Status::Conflict && work.first_conflict == 0 -> {
+            work.first_conflict = origin.packet;
+        },
+        finding.status == |connection|::Status::Ambiguous && work.first_ambiguous == 0 -> {
+            work.first_ambiguous = origin.packet;
+        },
+        finding.status == |connection|::Status::Unmatched && work.first_unmatched == 0 -> {
+            work.first_unmatched = origin.packet;
+        },
+        _ -> {}
+    };
+}
+
+// Only the attempts sharing the observed identifiers can be disputed.
+// Independent connections often share a UDP tuple.
+machine record_flight(
+    work: @mutable Workspace,
+    flow_index: u64,
+    client: bool8,
+    parsed: |headers|::Parsed,
+    bytes: @[u8],
+    truncated: bool8
+)
+    requires flow_index < 4096
+{
+    let status: |connection|::Status = parsed.finding.status;
+    let number: u64 = parsed.finding.connection;
+    let packet: u64 = parsed.origin.packet;
+    match {
+        status == |connection|::Status::Linked && number < 32768 && work.rows[number].matches != 0 -> {
+            let retained: @mutable |flight|::Flight = @mutable work.dns[number].flight;
+            let limited: bool8 = retained.limited;
+            match truncated {
+                true -> |flight|::dispute(retained, packet),
+                false -> {}
+            };
+            |flight|::retain(retained, packet, client, parsed.header.kind);
+            match retained.limited && !limited {
+                true -> {
+                    work.tally.limits = work.tally.limits +| 1;
+                },
+                false -> {}
+            };
+        },
+        status == |connection|::Status::Conflict || status == |connection|::Status::Ambiguous -> {
+            let choices: |connection|::Candidates = |connection|::candidates(@work.flows[flow_index].history, client, parsed.header, bytes);
+            dispute(work, @choices, packet, 0);
+        },
+        _ -> {}
+    };
+}
+
+machine dispute(
+    work: @mutable Workspace,
+    choices: @|connection|::Candidates,
+    packet: u64,
+    candidate_index: u64
+)
+    terminates by |connection|::CAPACITY -| candidate_index
+{
+    match candidate_index < |connection|::CAPACITY && candidate_index < choices.count {
+        true -> {
+            let number: u64 = choices.numbers[candidate_index];
+            match number < 32768 && work.rows[number].matches != 0 {
+                true -> |flight|::dispute(@mutable work.dns[number].flight, packet),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        candidate_index >= |connection|::CAPACITY || candidate_index >= choices.count -> {},
+        _ -> dispute(work, choices, packet, candidate_index + 1)
+    }
+}
