@@ -80,3 +80,10 @@ verify:
 	  tail -n+2 "$$dir/mixed" | cut -f3 | tr -d '\n' | cmp - "$$dir/large"
 	  tail -n+2 "$$dir/mixed" | cut -f4 | cmp - <(echo across)
 	done
+
+	# The largest escaped field crosses two full output buffers and
+	# retains its event ID. A zero-byte event still contributes a row.
+	"$${inspect[@]}" --timeline sse:18181,mqtt:19883 --tsv sse.event,sse.id,sse.data,sse.data_length --where sse.number | \
+	  tail -n+2 | cut -f7- | cmp - "$$dir/expected"
+	"$${inspect[@]}" --timeline sse:18181,mqtt:19883 --stats --where 'sse.data_length=0 || sse.data_length=8192' | \
+	  jq -es '.[0].events==2 and .[0].tcp_controls==0 and .[-1].sse_data_bytes==8202 and .[-1].sse_discarded_tails==1'

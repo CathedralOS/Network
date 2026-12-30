@@ -39,6 +39,10 @@ check:
 	      jq -es --argjson middle "$$middle" 'length==3 and .[0].packet==($$middle+1) and .[0].reorder_source==$$middle and .[1]."http.request_in"==.[0].packet and .[1].reorder_source==null and .[-1].reorder_released==1 and .[-1].gap==0 and .[-1].duplicate_segments>0'
 	    timeout 10 $(INSPECT) "$$input" --decode http 18184 --reorder --where "frame.number=$$middle" | jq -es 'length==1 and .[0].selected==0'
 	    timeout 10 $(INSPECT) "$$input" --decode http 18184 --reorder --where "frame.number=$$((middle+1))" | jq -es 'length==2 and .[0]."http.request.method"=="GET"'
+	    timeout 10 $(TSHARK) -n -r "$$input" -Y 'tcp.stream==1' -T fields -e frame.number >"$$dir/stream"
+	    timeout 10 $(EDITCAP) -r -F pcap "$$input" "$$dir/expected" $$(cat "$$dir/stream")
+	    timeout 10 $(INSPECT) "$$input" --decode http 18184 --capture-flows --reorder --flows 4097 \
+	      --where "tcp.stream=1 && frame.number=$$((middle+1)) && http.request.method=GET" | cmp - "$$dir/expected"
 	    timeout 10 $(INSPECT) "$$input" --decode http 18184 | jq -es '.[-1].gap>0 and .[-1].reorder_held==null'
 	done
 	# One missing length byte blocks two questions in the same segment.
@@ -51,6 +55,8 @@ check:
 	jq -es 'length==5 and map(.reorder_source)==[3,3,null,null,null] and .[-1].fin==2' "$$dir/messages"
 
 	timeout 10 $(INSPECT) "$$dir/dns" --decode dns 53 --interval 1 --reorder | jq -es '.[0].events==2 and .[0].packets==1 and .[0].captured=="41" and .[-1].selected==4'
+	timeout 10 $(INSPECT) "$$dir/dns" --decode dns 53 --capture-flows --reorder --flows 1 \
+	  --where 'dns.id=45057 && frame.number=4' | cmp - "$$dir/dns"
 	for mode in full pressure pending reset held disputed fin duplicate covered late resident reuse; do
 	    profile=http
 	    expected=9
@@ -64,6 +70,14 @@ check:
 	    LC_ALL=C awk -v mode="$$mode" -f tests/differential/stream-records.awk -f tests/differential/reorder.awk |
 	      timeout 10 $(INSPECT) /dev/stdin --decode "$$profile" 38080 --reorder >"$$dir/$$mode.rows" 2>"$$dir/$$mode.err" || status=$$?
 	    test "$$status" = "$$expected"
+	    if ((expected)) && [[ $$profile == http ]]; then
+	        status=0
+	        LC_ALL=C awk -v mode="$$mode" -f tests/differential/stream-records.awk -f tests/differential/reorder.awk >"$$dir/input"
+	        timeout 10 $(INSPECT) "$$dir/input" --decode http 38080 --capture-flows --reorder \
+	          --where http.request >"$$dir/selected" 2>/dev/null || status=$$?
+	        test "$$status" = "$$expected"
+	        test ! -s "$$dir/selected"
+	    fi
 	done
 	jq -es 'length==3 and .[0].packet==131 and .[0].reorder_source==3 and .[1]."http.request_in"==131 and .[-1].reorder_peak==128 and .[-1].reorder_released==128' "$$dir/full.rows"
 	jq -es 'length==1 and .[0].reorder_peak==128 and .[0].reorder_first_limit==131 and .[0].reorder_discarded==128' "$$dir/pressure.rows"

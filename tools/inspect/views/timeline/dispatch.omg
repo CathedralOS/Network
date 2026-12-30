@@ -1,12 +1,7 @@
-use views/events/reorder_report.omg;
-use views/timeline/intervals.omg;
-use {network_statistics}/interval.omg as bins;
-use views/timeline/statistics.omg;
-// A single captured flow always resolves to the same binding. The
-// shared transport scanner owns ranks, segment order and repeat checks.
+// One captured flow resolves to one binding. The shared transport
+// scanner owns ranks, segment order and repeat checks.
+use {network_streams}/selected.omg;
 use views/events/profile.omg;
-use views/events/report.omg as rendering;
-use views/events/retransmissions.omg as repeats;
 use views/events/dns.omg;
 use views/events/web.omg;
 use views/events/tls.omg;
@@ -14,10 +9,10 @@ use views/events/quic.omg;
 use views/events/resp.omg;
 use views/events/git.omg;
 use views/events/mqtt.omg;
+use views/events/sse.omg;
 use views/events/proxy.omg;
 use views/events/websocket.omg;
 use views/events/websocket2.omg;
-use views/timeline/clock.omg;
 use views/timeline/transport.omg;
 use {network_query}/observed.omg as event;
 use {network_query}/display.omg as query;
@@ -25,7 +20,6 @@ use {network_query}/projection.omg as proj;
 use {network_packet}/inspect.omg as packet;
 use {network_statistics}/frequency_index.omg as expanded;
 use {omega}/language/core/authority/process_authority.omg as io;
-use output.omg as out;
 
 // Reserve zeroed pages for all tables at once. Only visited
 // slots and the active protocols' totals need resident pages.
@@ -33,7 +27,7 @@ public data Storage {
     used_dns: bool8;
     dns: |dns|::Storage;
     used_web: bool8;
-    web: |web|::Storage;
+    web: |web|::Paired;
     used_tls: bool8;
     tls: |tls|::Storage;
     used_quic: bool8;
@@ -44,6 +38,8 @@ public data Storage {
     git: |git|::Storage;
     used_mqtt: bool8;
     mqtt: |mqtt|::Storage;
+    used_sse: bool8;
+    sse: |sse|::Storage;
     used_proxy: bool8;
     proxy: |proxy|::Storage;
     used_websocket: bool8;
@@ -64,8 +60,8 @@ Events satisfies |profile|::Profile<Storage> {
             |dns|::Messages>(state, @storage.dns), false -> {}
         };
         match storage.used_web {
-            true -> finish_profile::<|web|::Storage,
-            |web|::Messages>(state, @storage.web), false -> {}
+            true -> finish_profile::<|web|::Paired,
+            |web|::Linked>(state, @storage.web), false -> {}
         };
         match storage.used_tls {
             true -> finish_profile::<|tls|::Storage,
@@ -82,6 +78,10 @@ Events satisfies |profile|::Profile<Storage> {
         match storage.used_mqtt {
             true -> finish_profile::<|mqtt|::Storage,
             |mqtt|::ControlPackets>(state, @storage.mqtt), false -> {}
+        };
+        match storage.used_sse {
+            true -> finish_profile::<|sse|::Storage,
+            |sse|::Events>(state, @storage.sse), false -> {}
         };
         match storage.used_proxy {
             true -> finish_profile::<|proxy|::Storage,
@@ -117,10 +117,13 @@ Events satisfies |profile|::Profile<Storage> {
     {
         let tcp: bool8 = report.transport.protocol == 6;
         let service: u16 = state.tally.timeline.choice.service.family;
+        // The next event owns these borrowed text slots. Never use a
+        // prior service's authority or path to satisfy a projection.
+        |selected|::clear(@mutable state.values[..]);
         state.family = service;
         state.port = state.tally.timeline.choice.service.port;
         let sent: bool8 = match {
-            service == |event|::DNS && !tcp -> |transport|::datagram(state, context, report, frame, payload, predicate, direction.segment.declared),
+            service == |event|::DNS && !tcp -> |transport|::datagram(state, context, report, frame, payload, predicate, columns, direction.segment.declared),
             service == |event|::DNS -> {
                 storage.used_dns = true;
                 deliver::<|dns|::Storage, |dns|::Messages>(
@@ -138,7 +141,7 @@ Events satisfies |profile|::Profile<Storage> {
             },
             service == |event|::WEB -> {
                 storage.used_web = true;
-                deliver::<|web|::Storage, |web|::Messages>(
+                deliver::<|web|::Paired, |web|::Linked>(
                     state,
                     @mutable storage.web,
                     values_index,
@@ -201,6 +204,21 @@ Events satisfies |profile|::Profile<Storage> {
                 deliver::<|mqtt|::Storage, |mqtt|::ControlPackets>(
                     state,
                     @mutable storage.mqtt,
+                    values_index,
+                    columns,
+                    predicate,
+                    context,
+                    report,
+                    frame,
+                    payload,
+                    direction
+                )
+            },
+            service == |event|::SSE -> {
+                storage.used_sse = true;
+                deliver::<|sse|::Storage, |sse|::Events>(
+                    state,
+                    @mutable storage.sse,
                     values_index,
                     columns,
                     predicate,
@@ -301,108 +319,4 @@ machine finish_profile<Storage, const Handler: |profile|::Profile<Storage>>(
     storage: @Storage
 ) {
     Handler::total(state, storage)
-}
-
-public machine finish(
-    state: @mutable |profile|::State
-) -> i32
-    reaches |io|::StandardOutput
-{
-    let counts: @|clock|::State = @state.tally.timeline;
-    let selected: u64 = state.tally.selected;
-    // TCP DNS uses a separate renderer. UDP DNS and transport controls
-    // bypass the stream field renderer as well.
-    let events: u64 = counts.application_rows +| state.tally.dns.messages +| counts.controls +| counts.datagrams;
-    let clocks: @|bins|::Series = @state.tally.intervals.packets;
-    let timed: bool8 = |bins|::active(clocks);
-    let exhausted: bool8 = |rendering|::limited(state) || state.tally.dns.limits != 0 || clocks.omitted > 0 || clocks.saturated;
-    let rows: bool8 = match {
-        timed -> |intervals|::finish(@mutable state.service_intervals, clocks, @state.services, @mutable state.line, 0),
-        counts.statistics -> |statistics|::write(@mutable state.line, @state.services, @state.service_statistics, 0),
-        _ -> true
-    };
-    |out|::begin(@mutable state.line, "timeline_summary");
-    match timed {
-        true -> {
-            |out|::attribute(@mutable state.line, "scanned", clocks.scanned);
-            |out|::attribute(@mutable state.line, "interval_packets", clocks.selected.packets);
-            |out|::attribute(@mutable state.line, "interval_late", clocks.late);
-            |out|::attribute(@mutable state.line, "interval_untimed", clocks.untimed);
-            |out|::attribute(@mutable state.line, "interval_omitted_packets", clocks.omitted);
-            |out|::attribute(@mutable state.line, "interval_omitted_events", state.service_intervals.omitted_events);
-            |out|::attribute(@mutable state.line, "interval_saturated", |profile|::bit(clocks.saturated));
-        },
-        false -> {}
-    };
-    |out|::attribute(@mutable state.line, "conversations", state.tally.conversations);
-    |out|::attribute(@mutable state.line, "events", events);
-    |out|::attribute(@mutable state.line, "selected", selected);
-    |out|::attribute(@mutable state.line, "controls", counts.controls);
-    |out|::attribute(@mutable state.line, "dns_datagrams", counts.datagrams);
-    |out|::attribute(@mutable state.line, "dns_datagram_errors", counts.dns_errors);
-    |out|::attribute(@mutable state.line, "dns_messages", state.tally.dns.messages);
-    |out|::attribute(@mutable state.line, "quic_short_headers", state.tally.quic.short_headers);
-    match counts.active && (state.tally.connects != 0 || state.tally.alias_limits != 0) {
-        true -> {
-            |out|::attribute(@mutable state.line, "mqtt_connects", state.tally.connects);
-            |out|::attribute(@mutable state.line, "mqtt_publishes", state.tally.publishes);
-            |out|::attribute(@mutable state.line, "mqtt_topic_alias_limits", state.tally.alias_limits);
-        },
-        false -> {}
-    };
-    tunnel_counts(@mutable state.line, @state.tally);
-    |out|::attribute(@mutable state.line, "ambiguous_ports", counts.ambiguous);
-    |out|::attribute(@mutable state.line, "time_reversals", counts.backwards);
-    |out|::attribute(@mutable state.line, "untimed_packets", counts.untimed);
-    |rendering|::tracking(state);
-    |out|::attribute(@mutable state.line, "exhausted", |profile|::bit(exhausted));
-    |repeats|::report(@mutable state.line, @state.tally.repeats);
-    |reorder_report|::write(@mutable state.line, @state.tally.reorder);
-    |rendering|::statuses(@mutable state.line, @state.tally, 1, true);
-    |out|::text(@mutable state.line, "}\n");
-    let incomplete: bool8 = |reorder_report|::incomplete(@state.tally.reorder);
-    let printed: bool8 = rows && |out|::write_line(@state.line);
-    transition {
-        !printed -> 6,
-        exhausted -> 4,
-        incomplete -> 9,
-        _ -> 0
-    }
-}
-
-machine tunnel_counts(
-    line: @mutable |out|::Line,
-    tally: @|profile|::Tally
-) {
-    match tally.proxy.requests != 0 {
-        true -> {
-            |out|::attribute(line, "proxy_requests", tally.proxy.requests);
-            |out|::attribute(line, "proxy_responses", tally.proxy.responses);
-            |out|::attribute(line, "proxy_tunnels", tally.proxy.tunnels);
-        },
-        false -> {}
-    };
-    match tally.websocket.upgrades != 0 {
-        true -> {
-            |out|::attribute(line, "websocket_upgrades", tally.websocket.upgrades);
-            |out|::attribute(line, "websocket_frames", tally.websocket.frames);
-            |out|::attribute(line, "websocket_messages", tally.websocket.messages);
-            |out|::attribute(line, "websocket_controls", tally.websocket.controls);
-        },
-        false -> {}
-    };
-    match tally.sockets.offers != 0 || tally.sockets.frames != 0 || tally.sockets.invalid != 0 || tally.sockets.limits != 0 {
-        true -> {
-            |out|::attribute(line, "websocket2_offers", tally.sockets.offers);
-            |out|::attribute(line, "websocket2_established", tally.sockets.established);
-            |out|::attribute(line, "websocket2_rejected", tally.sockets.rejected);
-            |out|::attribute(line, "websocket2_frames", tally.sockets.frames);
-            |out|::attribute(line, "websocket2_messages", tally.sockets.messages);
-            |out|::attribute(line, "websocket2_controls", tally.sockets.controls);
-            |out|::attribute(line, "websocket2_resets", tally.sockets.resets);
-            |out|::attribute(line, "websocket2_invalid", tally.sockets.invalid);
-            |out|::attribute(line, "websocket2_limits", tally.sockets.limits);
-        },
-        false -> {}
-    };
 }

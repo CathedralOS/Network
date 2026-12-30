@@ -30,6 +30,10 @@ flow-capture: event-capture
 	timeout 10 $(INSPECT) $(FLOW_PICK)/reuse --decode http 38080 --capture-flows --where 'tcp.stream=1 && flow.first=17 && frame.number=27 && http.chunked=true' | cmp - $(FLOW_PICK)/later
 	timeout 10 $(INSPECT) $(FLOW_PICK)/reuse --decode http 38080 --capture-flows --where http.response | cmp - $(FLOW_PICK)/reuse
 	timeout 10 $(INSPECT) $(FLOW_PICK)/reuse --decode http 38080 --capture-flows --where 'tcp.stream=0 && frame.number=27' | cmp - <(head -c24 $(FLOW_PICK)/reuse)
+	timeout 10 $(INSPECT) $(FLOW_PICK)/reuse --decode http 38080 --capture-flows --reorder --flows 8192 \
+	  --where 'tcp.stream=1 && flow.first=17 && frame.number=27 && http.chunked=true' | cmp - $(FLOW_PICK)/later
+	timeout 10 $(EDITCAP) -r -F pcap $(SRC)/quic.pcap $(FLOW_PICK)/quic 8-14
+	timeout 10 $(INSPECT) $(SRC)/quic.pcap --decode quic 443 --capture-flows --flows 8192 --where quic.connection.number=1 | cmp - $(FLOW_PICK)/quic
 	# Preserve all sections, interfaces, comments and the selected raw records.
 	timeout 10 $(INSPECT) $(EVENT_PICK)/mixed --decode dns 53 --capture-flows --where 'dns.id=45057 && frame.number=8' >$(FLOW_PICK)/mixed
 	timeout 10 $(INSPECT) $(EVENT_PICK)/mixed --capture --where 'frame.number in {5..13}' | cmp - $(FLOW_PICK)/mixed
@@ -58,7 +62,7 @@ flow-capture: event-capture
 	if cat $(TCP_DNS_INPUT) | timeout 10 $(INSPECT) /dev/stdin --tcp --capture-flows >$(FLOW_PICK)/pipe 2>/dev/null; then exit 1; else test $$? = 3; fi
 	test ! -s $(FLOW_PICK)/pipe
 	if timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --tcp --capture-flows >/dev/full 2>/dev/null; then exit 1; else test $$? = 6; fi
-	for arguments in '--follow 1 --large --decode dns --capture-flows' '--tcp --capture-flows --capture-names' '--tcp --capture-flows --tsv frame.number' '--decode dns 53 --capture-flows --flows 1'; do \
+	for arguments in '--follow 1 --large --decode dns --capture-flows' '--tcp --capture-flows --capture-names' '--tcp --capture-flows --tsv frame.number' '--decode dns 53 --capture-flows --flows 0' '--decode quic 443 --capture-flows --reorder' '--tcp --capture-flows --reorder'; do \
 	  if timeout 10 $(INSPECT) $(TCP_DNS_INPUT) $$arguments >$(FLOW_PICK)/bad.out 2>/dev/null; then exit 1; else test $$? = 2; fi; \
 	  test ! -s $(FLOW_PICK)/bad.out; \
 	done

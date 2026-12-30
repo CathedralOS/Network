@@ -157,6 +157,13 @@ duplicate a PCAPNG interface to check that matching by tuple alone would
 fail. Select three connections across 130 sections. A full table and a
 pipe input must both fail before a header is emitted.
 
+The [service timeline tests](timeline-flows.mk) select UDP and TCP
+conversations together, including guest traffic with out-of-order
+payloads. Compare both address families byte for byte against editcap.
+Conflicts and queue pressure must fail before any output. Mutate the
+last byte of a private capture during replay and verify the emitted
+prefix against the unchanged original.
+
 The [DNS exchange tests](dns-exchanges.mk) compare split, coalesced
 questions and reverse-order replies against editcap subsets. An
 [Unbound recording](dns-peer.pcap.gz) uses ID 0xb101 for every query.
@@ -293,6 +300,12 @@ The first event in packet 6 precedes HTTP completion in packet 12.
 An editcap prefix ending at that first event exercises an open stream.
 Check data predicates and explicit text columns against the known
 multiline event and ensure no unterminated value escapes.
+
+[Mixed service replay](timeline-sse.mk) checks those events alongside
+MQTT topics and HTTP request paths. Both `live` targets also check
+timeline selection and escaped output against their freshly recorded
+NGINX traffic. Run `make -f tests/differential/Makefile timeline-sse`
+for the offline comparisons.
 
 The [second recording](sse-data.pcap.gz) carries a malformed UTF-8 byte,
 an inherited ID, a multiline 8192-byte event and an empty event. Compare

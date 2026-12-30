@@ -5,6 +5,16 @@ For `inspect FILE --decode NAME PORT`, start at `decode` in
 resolves `NAME`. [events.omg](../events.omg) checks that filters and selected
 columns apply to this protocol. Its `dispatch` binds one
 [Profile](profile.omg) and its storage for the duration of the scan.
+
+For `--timeline`, [service bindings](../../command/services.omg) check each
+filter term and projection against the available profiles. The shared
+[timeline dispatcher](../timeline/dispatch.omg) chooses one application
+per flow. [Transport events](../timeline/transport.omg) retain their
+capture positions when queued TCP payloads arrive out of order.
+[Table output](../timeline/table.omg) identifies and scopes each TSV row.
+[Summary output](../timeline/summary.omg) checks completeness for both
+formats. See [mixed queries](../../guides/timeline.md#filter-application-events).
+
 [plans.omg](plans.omg) sizes the scan table and allocates only the selected
 exchange plan before entering [stream.omg](stream.omg).
 The reader allocates separate pages for reporting state and the

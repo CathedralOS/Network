@@ -86,9 +86,12 @@ Releasing the buffered payload never repeats that control. Packet and
 byte statistics count each selected capture frame once. Message totals
 and intervals count completions on their delivery frames.
 
+[Saving whole flows](captures.md#save-whole-flows-matching-an-event)
+from a TCP application or a [timeline](timeline.md#save-flows-behind-matching-events)
+accepts `--reorder` and checks all queues before writing a header.
 The flag is unavailable on `--tcp`, UDP-only service lists, standalone
-QUIC reports, DNS fallback, `--follow`, binary capture exports and
-direct object exports.
+QUIC reports, DNS fallback, `--follow`, other binary capture exports
+and direct object exports.
 Reordering acts within a sender. Replies received before evidence of
 their request may still lack a match. A parser can still reject an
 invalid or unsupported application message.

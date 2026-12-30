@@ -11,8 +11,35 @@ The pure `network_query` package evaluates expressions over a [packet report](..
 | Find bytes inside a packet | [contains.omg](contains.omg) bounds the span and compiles the literal | [display.omg](display.omg) chooses the frame or reconstructed DNS message |
 | Match a time or flow | [metadata.omg](metadata.omg) reads packet context | [display.omg](display.omg) supplies context to the term |
 | Query a completed stream event | [event_schema.omg](event_schema.omg) resolves field IDs, profiles and types | [stream_fields.omg](stream_fields.omg) names each slot populated by [the adapters](../../tools/inspect/views/events/README.md) |
+| Filter rows from multiple applications | [profiles.omg](profiles.omg) checks the comparisons against available decoders | [display.omg](display.omg) evaluates a row for its active profile |
 | Group latency samples | [grouping.omg](grouping.omg) resolves one key, including full IPv6 addresses | [Response statistics](../statistics/#response-groups) keep exact groups |
 | Select `--tsv` or `--values` columns | [projection.omg](projection.omg) checks field and scope | [catalog.omg](catalog.omg) provides display names |
+
+## Filter rows from several decoders
+
+Parse once, then validate a list of available profiles with
+`profiles.accepts` and any requested columns with `profiles.projects`.
+Evaluate each row with `display.matches_profile`
+using that row's profile, packet, event fields and borrowed text.
+For example, both RESP2 and Git can contribute rows to one report.
+
+```omega
+use {network_query}/display.omg;
+use {network_query}/observed.omg as event;
+use {network_query}/profiles.omg;
+
+let available: [u16; 2] = [|event|::RESP, |event|::GIT];
+let predicate: |display|::Program = |display|::parse("git.command || resp.type");
+let valid: bool8 = |profiles|::accepts(@available[..], @predicate);
+```
+
+Each comparison must have a supporting profile, including both field
+operands. An absent field fails its comparison on the current row.
+Boolean negation still applies. Borrowed text has an owner, so a topic
+predicate cannot read an HTTP path supplied through the same argument.
+The ordinary `Program.scope` check remains appropriate for single-decoder
+reports. [Inspector examples](../../tools/inspect/guides/timeline.md#filter-application-events)
+cover service bindings and packet evidence.
 
 ## Stream field IDs and migration
 
