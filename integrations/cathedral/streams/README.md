@@ -261,3 +261,24 @@ Run `make check-integrations/cathedral/streams` from Network with the
 [pinned sibling checkout](../../../examples/cathedral/README.md#which-compiler-to-use).
 The [guest procedure](../../../examples/streams/) tests real IPC,
 shared pages, network frames and independent Linux peers.
+
+## Check a request before granting another service
+
+Use [provider.step_checked](provider.omg) with a one-connection permit
+and a nonempty, fixed request. Keep [Progress](exchange.omg) and the
+same response buffer for the entire flow. A write must match the
+remaining request prefix before any byte enters the socket. Datagrams
+must match the entire request. Reads may start only after the last
+request byte was accepted. Allow one received datagram or successive
+stream reads up to the supplied capacity. Short writes advance by the
+accepted count. A deferred timeout consumes no data. Check every return
+value, including CLOSE. Submit any final TCP reset at most once as
+for `step_with_reset`. Discard the transcript and revoke on failure.
+
+The provider sees only the delivered prefix through `received` and the
+`answered` flag distinguishes an empty datagram. Only trust a response
+after a successful close, a complete request and an independent check
+of the response framing, contents and lifetime. This mechanism has no
+power to issue a permit. Do not mix stepping modes on one endpoint.
+The [service example](../../../examples/resources/dns/dispatch/)
+checks each DNS query and permits one exact GET over a fresh flow.

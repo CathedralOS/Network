@@ -1,0 +1,239 @@
+// One authenticated bootstrap channel. An application can never name
+// the transport, address, service, port or request used for a grant.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {runtime}/time.omg;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_fetch}/interface.omg as nic;
+use {cathedral_fetch}/broker.omg;
+use {cathedral_fetch}/pump.omg;
+use {cathedral_fetch}/idle.omg;
+use {cathedral_fetch}/destination.omg as policy;
+use {cathedral_streams}/provider.omg as streams;
+use {cathedral_streams}/exchange.omg;
+use {network_transport}/frame.omg;
+use {network_transport}/routed.omg;
+use {network_internet}/address.omg as ip;
+
+public machine run(
+    gate: @|kernel|::Gate,
+    device: u64,
+    ipv6: bool8,
+    end: u64
+) -> bool8
+    blocks?
+{
+    mutable session: |broker|::Session;
+    session.rx = |kernel|::Kernel::bootstrap(gate, 0);
+    session.tx = |kernel|::Kernel::bootstrap(gate, 1);
+    session.end = end;
+    session.link.ipv6 = ipv6;
+    let online: bool8 = (blocks? |nic|::acquire(gate, device, @mutable session.link, end)) && |ip|::equal(|nic|::peer(@session.link), |policy|::address(ipv6));
+    let ok: bool8 = online && (blocks? authorize(gate, device, @mutable session));
+    let clean: bool8 = ok && session.link.service.active == 0 && session.link.service.dropped == 0;
+    |nic|::release(@mutable session.link);
+    match clean {
+        true -> |clock|::report(gate, "Network service channel retired\n"),
+        false -> |clock|::report(gate, "Network service channel failed\n")
+    };
+    clean
+}
+
+// Exercise stale results using the real monotonic clock. Never let
+// this fixture's short (two-second) answer open a service in time.
+public machine resume(
+    gate: @|kernel|::Gate,
+    decision: |policy|::Decision,
+    end: u64
+) -> u64
+    blocks?
+{
+    let wake: u64 = |clock|::ticks(gate) +| 220;
+    match decision.expires > decision.started && decision.expires -| decision.started == 2000 && wake < end {
+        true -> {
+            _ = blocks? |time|::park_until(gate, wake);
+        },
+        false -> {}
+    };
+    |clock|::ms(|clock|::ticks(gate))
+}
+
+machine authorize(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable |broker|::Session
+) -> bool8
+    blocks?
+{
+    let first: |policy|::Decision = blocks? lookup(gate, device, session, false);
+    let decision: |policy|::Decision = match first.fallback {
+        true -> {
+            |clock|::report(gate, "Network provider admitted DNS TCP after matched TC\n");
+            blocks? lookup(gate, device, session, true)
+        },
+        false -> first
+    };
+    let now: u64 = blocks? resume(gate, decision, session.end);
+    let ok: bool8 = match {
+        decision.status == 0 || now >= session.link.expires || now < decision.started -> false,
+        !|policy|::authorized(decision, now) -> {
+            match decision.expires > 0 {
+                true -> |clock|::report(gate, "Network provider refused expired address before grant\n"),
+                false -> |clock|::report(gate, "Network provider refused DNS before grant\n")
+            };
+            true
+        },
+        _ -> {
+            mutable response: [u8; 10240];
+            let request: @[u8] = "GET /asset HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
+            let size: u64 = blocks? serve(gate, device, session, true, true, request, @mutable response[..], decision.expires);
+            size > 8192
+        }
+    };
+    ok
+}
+
+machine lookup(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable |broker|::Session,
+    tcp: bool8
+) -> |policy|::Decision
+    blocks?
+{
+    mutable request: [u8; 33];
+    mutable answer: [u8; 1188];
+    let start: u64 = |clock|::ms(|clock|::ticks(gate));
+    let ipv6: bool8 = session.link.ipv6;
+    let length: u64 = |policy|::request(@mutable request[..], ipv6, tcp);
+    let expiry: u64 = session.link.expires;
+    let count: u64 = match length > 0 && length <= 33 {
+        true -> blocks? serve(gate, device, session, tcp, false, @request[..length], @mutable answer[..], expiry),
+        false -> 0
+    };
+    transition {
+        count == 0 || count > 1188 -> |policy|::Decision { .. },
+        _ -> |policy|::decide(@answer[..count], ipv6, tcp, start, expiry)
+    }
+}
+
+machine serve(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable |broker|::Session,
+    tcp: bool8,
+    resource: bool8,
+    request: @[u8],
+    response: @mutable [u8],
+    expires: u64
+) -> u64
+    blocks?
+{
+    let channel: |ipc|::Channel = |ipc|::Channel { receiver: session.rx, sender: session.tx };
+    let route: |routed|::Binding = |routed|::Binding {
+        link: |nic|::local(@session.link),
+        peer: |nic|::peer(@session.link),
+        local_port: match {
+            resource -> 41932,
+            tcp -> 41931,
+            _ -> 41930
+        },
+        remote_port: match resource {
+            true -> 18184,
+            false -> 53
+        },
+        expires: expires
+    };
+    let permit: |streams|::Permit = |streams|::Permit {
+        owner: 2,
+        listener: 3,
+        service: match {
+            resource -> 3,
+            tcp -> 2,
+            _ -> 1
+        },
+        route: route,
+        connections: 1,
+        send_bytes: request.length,
+        bytes_per_second: 65536
+    };
+    mutable endpoint: |streams|::Endpoint;
+    let now: u64 = |clock|::ms(|clock|::ticks(gate));
+    let attached: bool8 = match {
+        expires > session.link.expires || now >= expires || session.link.service.active != 0 -> false,
+        tcp -> |streams|::attach(@mutable endpoint, @mutable session.broker, @mutable session.link.service, channel, permit, now),
+        _ -> |streams|::attach_datagram(@mutable endpoint, @mutable session.broker, @mutable session.link.service, channel, permit, now)
+    };
+    mutable progress: |exchange|::Progress;
+    let done: bool8 = attached && (blocks? drive(gate, device, session, @mutable endpoint, @mutable progress, request, response, 40000));
+    |streams|::revoke(@mutable endpoint, @mutable session.broker, @mutable session.link.service);
+    let clean: bool8 = done && endpoint.attempts == 1 && endpoint.closes == 1 && endpoint.rejected == 0 && endpoint.dropped == 0 && endpoint.last.active == 0
+        && session.link.service.active == 0 && session.broker.grants.slots[endpoint.bound.reach % 16].handle == 0 && session.broker.grants.slots[endpoint.bound.serve % 16].handle == 0
+        && progress.sent == request.length && progress.answered && progress.received == endpoint.last.read && endpoint.last.written == progress.sent
+        && (!resource || endpoint.last.cancelled == 0);
+    match {
+        !clean -> |clock|::report(gate, "Network incomplete service exchange\n"),
+        resource -> |clock|::report(gate, "Network provider released one HTTP grant\n"),
+        tcp -> |clock|::report(gate, "Network provider released one DNS TCP grant\n"),
+        _ -> |clock|::report(gate, "Network provider released one DNS UDP grant\n")
+    };
+    transition clean {
+        true -> progress.received,
+        false -> 0
+    }
+}
+
+machine drive(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable |broker|::Session,
+    endpoint: @mutable |streams|::Endpoint,
+    progress: @mutable |exchange|::Progress,
+    request: @[u8],
+    response: @mutable [u8],
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let tick: u64 = |clock|::ticks(gate);
+    let now: u64 = |clock|::ms(tick);
+    let commands: u64 = endpoint.requests;
+    let resumed: u64 = endpoint.resumed;
+    mutable output: |frame|::Frame;
+    let live: bool8 = fuel > 0 && now < endpoint.permit.route.expires && |nic|::valid(@mutable session.link, now) && (blocks? |pump|::input(
+        gate,
+        device,
+        @mutable session.link,
+        now
+    ));
+    let ok: bool8 = live && (blocks? |streams|::step_checked(
+        gate,
+        endpoint,
+        @mutable session.broker,
+        @mutable session.link.service,
+        0x34000000,
+        tick,
+        now,
+        progress,
+        request,
+        response,
+        @mutable output
+    ));
+    let current: u64 = |clock|::ms(|clock|::ticks(gate));
+    let done: bool8 = !endpoint.active;
+    let sent: bool8 = ok && current >= now && current < endpoint.permit.route.expires && (done || (blocks? |pump|::output(
+        gate,
+        device,
+        @mutable session.link,
+        @mutable output,
+        current
+    )));
+    let work: bool8 = output.size > 0 || commands != endpoint.requests || resumed != endpoint.resumed;
+    let next: bool8 = sent && (done || work || (blocks? |idle|::pause(gate, @mutable session.link.idle, tick, endpoint.channel.receiver, 0)));
+    transition {
+        !next || fuel == 0 -> false,
+        done -> true,
+        _ -> blocks? drive(gate, device, session, endpoint, progress, request, response, fuel - 1)
+    }
+}
