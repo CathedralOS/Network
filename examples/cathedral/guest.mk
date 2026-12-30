@@ -112,7 +112,7 @@ package smoke tap:
 	        command -v "$$SOCAT" >/dev/null
 	    fi
 	    export MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
-	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)" UPLOAD="$(UPLOAD)"
+	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)" UPLOAD="$(UPLOAD)" DOWNLOAD="$(DOWNLOAD)"
 	fi
 	if test "$@" != package; then
 	    $(check_peers)

@@ -1,0 +1,158 @@
+// A 16,421-byte representation exceeds the single-response budget.
+// Keep one 4096-byte part and its validator across a deliberate pause.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {runtime}/time.omg;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_http_client}/client.omg as session;
+use {network_http_client}/client.omg as http;
+use {resource_service}/provider.omg;
+use {resource_service}/costs.omg;
+use consumer.omg;
+
+public machine verified(
+    result: @|provider|::Result
+) -> bool8 {
+    let complete: bool8 = result.page.written == 664 && result.page.read > 16421 && result.page.cancelled == 0 && result.closed == 2;
+    let refused: bool8 = (result.page.written == 104 || result.page.written == 238) && result.page.read > 4096 && result.page.cancelled == 1 && result.closed == 1;
+    !result.uploading && (complete || refused)
+}
+
+public machine asset(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    end: u64
+) -> u64
+    blocks?
+{
+    blocks? |consumer|::asset(gate, channel, end)
+}
+
+public machine page(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    end: u64
+) -> u64
+    blocks?
+{
+    mutable connection: |session|::Session;
+    mutable transfer: |session|::Download;
+    mutable other: |session|::Download;
+    mutable block: [u8; 4096];
+    let opened: bool8 = blocks? |session|::open(gate, @mutable connection, @channel, "http://omega.invalid:18184", 5, end);
+    let denied: bool8 = opened && |session|::start_download(@mutable other, "http://other.invalid:18184/records.bin", 16421) && ((blocks? |session|::download_when_ready(
+        gate,
+        @mutable connection,
+        @mutable other,
+        @mutable block[..]
+    )) in |http|::Outcome::Denied);
+    let ready: bool8 = denied && connection.requests.remaining == 5 && other.completed == 0 && |session|::start_download(
+        @mutable transfer,
+        "http://omega.invalid:18184/records.bin",
+        16421
+    );
+    let status: u64 = match ready {
+        true -> {
+            |clock|::report(gate, "Network cross-origin range denied before write\n");
+            blocks? fetch(gate, @mutable connection, @mutable transfer, @mutable block, end, 5)
+        },
+        false -> 68
+    };
+    match opened && status != 0 && !connection.requests.closed {
+        true -> {
+            _ = blocks? |session|::cancel(gate, @mutable connection);
+        },
+        false -> {}
+    };
+    status
+}
+
+machine fetch(
+    gate: @|kernel|::Gate,
+    connection: @mutable |session|::Session,
+    transfer: @mutable |session|::Download,
+    block: @mutable [u8; 4096],
+    end: u64,
+    fuel: u64
+) -> u64
+    blocks?
+    terminates by fuel
+{
+    let checkpoint: u64 = transfer.completed;
+    let wanted: u64 = match checkpoint == 16384 {
+        true -> 37,
+        false -> 4096
+    };
+    let outcome: |http|::Outcome = match fuel > 0 {
+        true -> blocks? |session|::download_when_ready(gate, connection, transfer, @mutable block[..]),
+        false -> |http|::Outcome::Invalid
+    };
+    let result: u64 = match outcome {
+        |http|::Outcome::Received { status, length, reusable } -> {
+            let checked: bool8 = status == 206 && length == wanted && transfer.completed == checkpoint +| length && transfer.tag_length == 15
+                && @transfer.tag[..15] == "\"6553f100-4025\"" && pattern(@block[..], checkpoint, length, 0);
+            let counts: [u64; 3] = [checkpoint, length, transfer.completed];
+            match checked {
+                true -> |costs|::log(gate, "Network verified interval", @counts[..]),
+                false -> {}
+            };
+            match {
+                !checked -> 62,
+                fuel == 1 && !reusable && transfer.completed == transfer.total -> 0,
+                !reusable || fuel <= 1 -> 63,
+                checkpoint == 0 -> {
+                    let resume: u64 = |clock|::ticks(gate) +| 120;
+                    let parked: bool8 = resume < end && (blocks? |time|::park_until(gate, resume)) == |kernel|::TIMED_OUT && |clock|::ticks(gate) >= resume;
+                    match parked {
+                        true -> {
+                            |clock|::report(gate, "Network resuming download after first interval\n");
+                            1
+                        },
+                        false -> 64
+                    }
+                },
+                _ -> 1
+            }
+        },
+        |http|::Outcome::Invalid -> {
+            let preserved: bool8 = transfer.completed == checkpoint && connection.requests.closed;
+            match {
+                preserved && checkpoint == 0 && block[0] == 0 && transfer.tag_length == 0 -> {
+                    |clock|::report(gate, "Network refused interval without strong validator\n");
+                    65
+                },
+                preserved && checkpoint == 4096 && pattern(@block[..], 0, 4096, 0) -> {
+                    |clock|::report(gate, "Network refused replacement and kept 4096 bytes\n");
+                    66
+                },
+                _ -> 67
+            }
+        },
+        _ -> 69
+    };
+    transition {
+        result != 1 || fuel == 0 -> result,
+        _ -> blocks? fetch(gate, connection, transfer, block, end, fuel - 1)
+    }
+}
+
+machine pattern(
+    block: @[u8],
+    checkpoint: u64,
+    length: u64,
+    offset: u64
+) -> bool8
+    terminates by length -| offset
+{
+    let expected: u8 = match offset % 4 {
+        0 -> (49 + (checkpoint / 4096) % 5) as u8,
+        1 -> 0,
+        2 -> 255,
+        _ -> 126
+    };
+    transition {
+        offset >= length -> true,
+        offset >= block.length || block[offset] != expected -> false,
+        _ -> pattern(block, checkpoint, length, offset + 1)
+    }
+}
