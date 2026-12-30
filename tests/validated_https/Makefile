@@ -3,13 +3,19 @@ SHELL := /bin/bash
 OMEGA ?= omega
 NGINX_BIN ?= nginx
 UNBOUND ?= /usr/sbin/unbound
-.PHONY: check trace
-check:
-	timeout 180 $(OMEGA) --check --verify tests/validated_https/build.omg </dev/null
-	timeout 180 $(OMEGA) build --build-dir build/validated_https tests/validated_https/build.omg </dev/null
-	@umask 077; d=$$(mktemp -d "$$PWD/build/validated_https/peer.XXXXXXXX"); peers=(); \
+BINARY := validated_https
+BUILD_PROFILE :=
+PEER_PREFIX :=
+.PHONY: check trace quic quic-trace
+check: verify
+quic: BUILD_PROFILE := --profile quic
+quic: PEER_PREFIX := quic-
+quic: BINARY := validated_quic
+check quic:
+	timeout 180 $(OMEGA) build $(BUILD_PROFILE) --build-dir build/$(BINARY) tests/validated_https/build.omg </dev/null
+	@umask 077; d=$$(mktemp -d "$$PWD/build/$(BINARY)/peer.XXXXXXXX"); peers=(); \
 	  cleanup() { for pid in "$${peers[@]}"; do kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; done; rm -rf "$$d"; }; \
-	  trap cleanup EXIT; cp tests/dnssec/unbound.conf tests/validated_https/{peer.conf,expected.txt,questions.txt} "$$d"; \
+	  trap cleanup EXIT; cp tests/dnssec/unbound.conf tests/validated_https/$(PEER_PREFIX){peer.conf,expected.txt,questions.txt} "$$d"; \
 	  cat tests/dnssec/zone tests/validated_https/records >"$$d/zone"; cd "$$d"; \
 	  key=$$(ldns-keygen -a ECDSAP256SHA256 -k signed.example.net.); \
 	  ldns-signzone zone "$$key"; ldns-verify-zone zone.signed; \
@@ -24,15 +30,20 @@ check:
 	    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=fixture.test -keyout "$$name.key" -out leaf.csr; \
 	    openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -days 1 -extfile san -out "$$name.pem"; \
 	  done; \
-	  $(NGINX_BIN) -p "$$PWD/" -c peer.conf -e stderr & peers+=($$!); \
+	  $(NGINX_BIN) -p "$$PWD/" -c $(PEER_PREFIX)peer.conf -e stderr & peers+=($$!); \
 	  $(UNBOUND) -d -c "$$PWD/unbound.conf" >unbound.log 2>&1 & peers+=($$!); \
 	  mkfifo silent; exec 9<>silent; openssl s_server -quiet -ign_eof -accept 127.0.0.1:30766 -cert peer.pem -key peer.key <silent >silent.log 2>&1 & peers+=($$!); \
 	  sleep .4; for pid in "$${peers[@]}"; do kill -0 "$$pid" || { cat unbound.log; exit 1; }; done; \
-	  code=0; G_DEBUG=fatal-warnings timeout 35 $(TRACE) ../validated_https "$$PWD/ca.pem" "$$PWD/$$key.key" "$$PWD/other.pem" </dev/null || code=$$?; \
+	  code=0; G_DEBUG=fatal-warnings timeout 35 $(TRACE) ../$(BINARY) "$$PWD/ca.pem" "$$PWD/$$key.key" "$$PWD/other.pem" </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then cat observed.log unbound.log; exit "$$code"; fi; \
 	  kill "$${peers[0]}"; wait "$${peers[0]}"; unset 'peers[0]'; \
-	  diff -u expected.txt observed.log; \
-	  sed -n 's/^.* info: \(.* IN\)$$/\1/p' unbound.log | LC_ALL=C sort | uniq -c | awk '{print $$1,$$2,$$3,$$4,$$5}' | diff -u questions.txt -
+	  if [[ -n "$(PEER_PREFIX)" ]]; then LC_ALL=C sort -o observed.log observed.log; fi; \
+	  diff -u $(PEER_PREFIX)expected.txt observed.log; \
+	  sed -n 's/^.* info: \(.* IN\)$$/\1/p' unbound.log | LC_ALL=C sort | uniq -c | awk '{print $$1,$$2,$$3,$$4,$$5}' | diff -u $(PEER_PREFIX)questions.txt -
+
+.PHONY: verify
+verify:
+	timeout 180 $(OMEGA) --check --verify tests/validated_https/build.omg </dev/null
 
 trace: TRACE = strace -f -qq -e trace=connect,close,sendto,sendmsg,sendmmsg -o ../connect.log
 trace: check
@@ -44,3 +55,11 @@ trace: check
 	test "$$(grep -c 'sin_port=htons(30768).*inet_addr("127.0.0.2")' build/validated_https/connect.log)" = 1
 	test "$$(grep -c 'sin6_port=htons(30767).*inet_pton(AF_INET6, "::1"' build/validated_https/connect.log)" = 4
 	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 34) }' build/validated_https/connect.log
+
+quic-trace: TRACE = strace -f -qq -e trace=connect,bind,close,sendto,sendmsg,sendmmsg -o ../connect.log
+quic-trace: quic
+	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/validated_quic/connect.log)" = 5
+	test "$$(grep -c 'sin_port=htons(30765).*inet_addr("127.0.0.1")' build/validated_quic/connect.log)" = 5
+	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/validated_quic/connect.log)" = 2
+	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/validated_quic/connect.log | grep -Ev 'sin_port=htons\(30767\).*inet_addr\("127.0.0.2"\)|sin6_port=htons\(30767\).*inet_pton\(AF_INET6, "::1"'
+	awk -F '[(),]' '/(connect|bind)\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 7) }' build/validated_quic/connect.log

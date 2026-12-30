@@ -5,6 +5,9 @@ Use [session.visit](session.omg) for one GET. The service combines
 and a [same-host Alt-Svc hint](../../clients/alt_svc/). It retains
 policy state across calls. Each call owns and closes its own UDP socket.
 
+To require a secure DNS answer for the granted peer before any UDP
+contact, use [validated navigation](../validated_navigation/#http3).
+
 ## Trust
 
 A quiche PEM bundle **extends the provider's roots**. Give this service
