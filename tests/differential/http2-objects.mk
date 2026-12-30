@@ -8,6 +8,7 @@ http2-objects:
 	ulimit -s 3072 && timeout 10 $(INSPECT) $(H2_INPUT) --follow 1 --large --http2 --objects | cmp - $(D)/http2-catalog
 	$(MAKE) -f tests/differential/http2-peer.mk INSPECT="$(INSPECT)" TSHARK="$(TSHARK)" EDITCAP="$(EDITCAP)" offline
 	$(MAKE) -s -f tests/differential/http2-timing.mk offline
+	$(MAKE) -s -f tests/differential/http2-upload.mk offline
 	jq -es 'map([.kind,.number,.stream,.status,.length,.method,.parts])==[["http2_object",1,13,200,5,"GET",1],["http2_object",2,15,200,7,"GET",1]]' $(D)/http2-catalog
 	@dir=$$(mktemp -d "$(D)/h2.XXXXXXXX"); \
 	  timeout 10 $(TSHARK) -n -r $(H2_INPUT) -d tcp.port==38082,http2 -q --export-objects http,"$$dir"; \
