@@ -588,6 +588,12 @@ The first connection's six durations come from TShark timestamps.
 Ambiguous names must leave only the independent TCP and TLS samples.
 The same recipe checks a missing port and a constrained TLS workspace.
 
+`make -f tests/differential/Makefile service-groups` checks all six
+[phase groupings](../../tools/inspect/guides/joins.md#group-phases-by-an-opening-packet-field).
+Compare the first final HTTP response per connection with TShark on
+the IPv6 guest capture. A 257-section capture checks that omitted
+group keys still contribute to global counts and produce exit 4.
+
 ## Conversation selection and opening timing
 
 [conversations.jq](conversations.jq) reconstructs five inputs from
@@ -900,6 +906,14 @@ connection ID bytes and lengths, Initial token length and encoded packet
 lengths. Reports omit ID and token values. No key log or decryption is
 used. Nothing in a short header establishes connection continuity here.
 
+Run `make -f tests/differential/Makefile quic-evidence` to compare
+complete first-flight datagrams against `editcap`. The header reader
+selects each attempt through its first server Handshake. Separate
+short-only handoff paths stay out of the export. The
+[synthetic cases](joins-quic.awk) also check a coalesced short suffix,
+clipped datagrams, ID conflicts on one of two interleaved attempts,
+multiple DNS answers, version ambiguity and exhaustion of the packet list.
+
 The recording contains 357 packets, with zero drops reported by tcpdump.
 It used a fresh Linux network namespace with only loopback, disposable
 certificates and synthetic requests for `fixture.test`. To reproduce
@@ -926,6 +940,12 @@ bodies and a dummy Retry suffix. It exercises TTL boundaries, competing
 Retry IDs, version ambiguity, source changes and history pressure.
 [Expected results](joins-quic.jq) preserve original packet identities.
 These examples use [DNS joins](../../tools/inspect/guides/quic.md#compare-previous-dns-answers).
+
+Run `make -f tests/differential/Makefile quic-phases` to compare
+[first response and Handshake groups](../../tools/inspect/guides/quic.md#compare-quic-service-phases)
+to the independent attempt timings. The recipe also distinguishes
+Retry from a later server Initial, checks missing DNS, short-only
+flows and over-limit history and verifies grouped IPv6 addresses.
 
 ### QUIC connection attempts
 

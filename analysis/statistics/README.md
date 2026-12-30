@@ -43,6 +43,13 @@ occurrence supplies a key. A retained key still updates after the table
 fills. Count missing timings within each group separately from absent
 or repeated keys and omitted responses.
 
+Use `add_wide` for a 128-bit group key, passing its upper and lower
+halves. A folded hash chooses the initial probe. Equality checks both
+halves even for colliding hashes. Read the upper half from
+`table.upper[group_index]` and the lower from
+`table.groups[group_index].value`. The ordinary `add` API uses a zero
+upper half. The extra key storage costs 2 KiB per table.
+
 `mean` divides the sum of measured durations by the sample count,
 preserving eight decimal chunks of 16 digits each. All supported input
 clocks are exact at that precision. Division truncates after the 127 fractional

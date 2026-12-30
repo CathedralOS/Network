@@ -181,6 +181,30 @@ The example selects 11 connections. All 11 have a measured TCP opening,
 seven have a measured TLS reaction and only two have a timed chain from
 DNS through a reaction. No hostname is printed.
 
+### Group phases by an opening packet field
+
+Add `--by FIELD` after `--latency` for TLS and HTTP/1.1. The grouping
+key comes from the opening TCP packet, just like `--where`. Every phase
+uses the same key even when it measures a different packet. For example,
+group by the server's full IPv6 address.
+
+```sh
+build/inspect/inspect examples/resources/resources-6.pcap --joins --http 18184 --latency --by ipv6.dst
+```
+
+The capture contains two first responses from `2001:db8:1::2`. The
+`http.time` group gives packet 29 as the fastest response and 69 as
+the slowest. Use `tcp.src_port` to separate the two openings.
+Choosing a field can disclose addresses and other identifying metadata.
+
+For each metric the output contains up to 256 [group rows](statistics.md#group-responses-by-a-numeric-field),
+a group summary and a global distribution summary. Group rows and
+their summaries identify the phase in `metric` and the key in `field`.
+Absent and repeated keys remain outside the groups. If keys overflow,
+global phase counts remain complete and exit 4 warns of omitted keys.
+Packet metadata and scalar wire fields are available. Application
+fields and sensitive strings are rejected as grouping keys.
+
 ## Export metadata to another tool
 
 Use [`--joins --protobuf`](protobuf.md#dns-and-tcp-openings) to separate the
