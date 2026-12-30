@@ -3,7 +3,8 @@
 This optional guest uses Chromatic's absolute URL parser, relative URL
 resolver, origin serializer and CSS engine. It follows one nginx redirect,
 checks two document links and uses a private cookie jar to send a
-credential to the stylesheet alone. Each GET uses a fresh connection.
+credential only to the stylesheet. It revalidates the stylesheet before
+applying its color. Each GET uses a fresh connection.
 The [default guest](../cathedral/) has no Chromatic dependency.
 
 | Event | First decision | Next owner |
@@ -12,6 +13,7 @@ The [default guest](../cathedral/) has no Chromatic dependency.
 | Prepare the first GET | [target.omg](navigation/target.omg) canonicalizes the URL and checks origin and path | [client](../cathedral/service/client.omg) resolves the name and checks the address |
 | Follow HTTP 302 | [session.omg](navigation/session.omg) checks the redirect before storing a session cookie | [cookie jar](../../clients/cookies/) selects the applicable credentials for each request |
 | Receive HTML | [document.omg](navigation/document.omg) reads the actual href and src values | [resolve](navigation/target.omg) joins both against the canonical document URL before any child GET |
+| Reload CSS | [reload.omg](navigation/reload.omg) asks the [private cache](../../clients/cache/) for the validator | [validate](main.omg) checks the 304 and associates it with the pending request |
 | Fetch a resource | [broker](../cathedral/service/broker.omg) admits the exact next request | [application](main.omg) checks the response bytes before continuing |
 
 The initial URL is `HTTP://OMEGA.INVALID:018181/base/../entry#fragment`.
@@ -27,6 +29,7 @@ network device.
 | Initial URL | `/entry` | HTTP 302 with one Location and one Set-Cookie |
 | `/guide/start.html#document` | `/guide/start.html` | Up to 1024 bytes of the fixed markup shape |
 | `../assets/theme.css#style` | `/assets/theme.css` | 8021 bytes, including a long CSS comment |
+| Conditional GET | `/assets/theme.css` | HTTP 304 with the same ETag and no body |
 | `../assets/./mark.svg#badge` | `/assets/mark.svg` | 67 bytes, including the expected title |
 
 The [session](navigation/session.omg) accepts a single host-only,
@@ -35,9 +38,18 @@ It resolves the Location through Chromatic, checks the allowed origin
 and exact document path, then uses Network's strict transport URL and
 cookie packages. The jar must select no cookie on the page or badge and
 exactly `theme=ink` for the stylesheet. The provider independently checks
-all four request byte strings. A synthetic epoch plus guest ticks supplies
+all five request byte strings. A synthetic epoch plus guest ticks supplies
 the clock for this fixture. Persistent cookies are refused. The session
 closes on every path.
+
+The [reload](navigation/reload.omg) uses one private cache slot for a
+single stylesheet and credential state. The initial HTTP 200 stays in
+caller-owned storage. The cache sees the complete request and response
+fields and selects the ETag to send in If-None-Match on a fresh connection.
+nginx handles the conditional request. The client accepts one associated
+304 with a matching ETag. Reusing a consumed decision, receiving a changed
+validator or failing validation stops the load before the badge. This
+fixture always revalidates and discards the entry after one use.
 
 The [stylesheet check](navigation/document.omg) verifies the entire
 comment, then passes the returned selector and declarations to Chromatic.
@@ -83,7 +95,7 @@ revision and archives its committed sources.
 ## Boot with isolated peers
 
 Follow [the guest procedure](../cathedral/README.md#build-the-kernel)
-through the kernel and host utility builds. Add nginx and TShark to
+through the kernel and host utility builds. Add nginx, GNU touch and TShark to
 `PATH`. For an extracted nginx, export `NGINX_BIN` with its absolute path.
 The Chromatic checkout stays beside Network.
 
@@ -98,37 +110,40 @@ uses that namespace's loopback. Its per-boot directory holds the fixture
 files, temporary storage and access log. The [peer recipe](peer.mk)
 compares each request line, Host, status, byte count and synthetic Cookie.
 The access logs and captures include this fixture value. Use only the
-provided synthetic data. TShark checks Location, Set-Cookie, media types,
-checksums and connection counts. The inspector
-follows each SYN and compares the exported response with the served file.
+provided synthetic data. The recipe fixes the CSS file's modification time
+so nginx generates a repeatable ETag. TShark checks Location, Set-Cookie,
+media types, 304 validators, checksums and connection counts. The inspector
+follows each SYN and compares the exported response with the served file
+or confirms the empty 304.
 Look under the printed guest directory in `build/network-guest/`.
 
 | Boot | Evidence | TCP connections | Return |
 | --- | --- | ---: | ---: |
-| `allowed` | Document, stylesheet and badge verified | 4 | 0 |
+| `allowed` | Document, stylesheet and badge verified | 5 | 0 |
 | `refused` | DNS answered 10.0.2.9 | 0 | 12 |
 | `duplicate` | Conflicting stylesheet Content-Type headers | 3 | 13 |
-| `altered` | Final title changed without changing body length | 4 | 14 |
+| `altered` | Final title changed without changing body length | 5 | 14 |
 | `offorigin` | Second link points to another origin | 2 | 15 |
 | `foreign` | Redirect points to another origin | 1 | 15 |
+| `mismatch` | HTTP 304 changes the stylesheet ETag | 4 | 13 |
 | `broad` | Redirect sets an overbroad cookie path | 1 | 15 |
 
 Every connection requires a rejected late page on a retired handle,
 one deliberately dropped GET and a successful TCP retry. The stylesheet
 must cross at least seven broker pages. The successful and altered runs
-both require five closed handles and a provider release report.
+both require six closed handles and a provider release report.
 
 ## Verification
 
-All eight navigation tests passed on native and Psi with both the Network
+All nine navigation tests passed on native and Psi with both the Network
 compiler and the guest compiler. The staged guest passed the source
-layout check with 1046 package edges, both 120-entry gate checks, 31
+layout check with 1049 package edges, both 120-entry gate checks, 31
 adapter tests and 12 socket tests. The isolated peers used nginx 1.26.3,
 dnsmasq 2.91 and TShark 4.4.19 with the [same kernel and grants](../cathedral/)
 as the default entry.
 
-The 388464-byte x86-64 guest ELF ran in all seven modes with the
+The 413040-byte x86-64 guest ELF ran in all eight modes with the
 returns and connection counts above. nginx observed exactly the expected
 requests. TShark validated all IPv4, UDP and TCP checksums and identified
 both Content-Type fields on the duplicate response. The inspector
-extracted all fifteen served bodies byte-for-byte, including refused input.
+extracted all eighteen served bodies byte-for-byte and identified three empty 304s.

@@ -73,7 +73,7 @@ stage:
 	done
 	sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{examples/cathedral,examples/cathedral/service,integrations/cathedral}/build.omg
 	if test "$(GUEST)" = chromatic; then
-	    for d in clients/cookies protocols/url; do
+	    for d in clients/cache clients/cookies protocols/url; do
 	        mkdir -p "$$stage/$$d"
 	        cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
 	    done

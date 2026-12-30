@@ -8,7 +8,7 @@ smoke:
 	test -x "$$QEMU" && test -s "$$OVMF" || { echo "Check QEMU and OVMF" >&2; exit 1; }
 	modes=(allowed refused altered)
 	if test "$(GUEST)" = chromatic; then
-	    modes+=(offorigin duplicate foreign broad)
+	    modes+=(offorigin duplicate foreign broad mismatch)
 	    export NGINX_BIN="$${NGINX_BIN:-nginx}"
 	    command -v "$$NGINX_BIN" >/dev/null
 	    command -v tshark >/dev/null
@@ -132,7 +132,8 @@ smoke:
 	        cathedral,*|chromatic,foreign|chromatic,broad) count=1;;
 	        chromatic,offorigin) count=2;;
 	        chromatic,duplicate) count=3;;
-	        chromatic,allowed|chromatic,altered) count=4;;
+	        chromatic,mismatch) count=4;;
+	        chromatic,allowed|chromatic,altered) count=5;;
 	        *) exit 1;;
 	    esac
 	    if test "$(GUEST)" = chromatic && test "$$count" -gt 1; then
@@ -150,7 +151,12 @@ smoke:
 	        else grep -q 'Received GET /stream and sent 8192 bytes' http.log
 	        fi
 	    fi
+	    if test "$$count" = 5; then grep -aq 'Chromatic stylesheet revalidated' serial.log; fi
 	    case "$$MODE" in
+	        mismatch)
+	            grep -aq 'Chromatic stylesheet validation refused' serial.log
+	            grep -aq 'Cathedral kernel: initial program stopped: Returned(13)' serial.log
+	            if grep -aq 'Chromatic stylesheet revalidated' serial.log; then exit 1; fi;;
 	        foreign|broad)
 	            grep -aq 'Chromatic redirect or cookie refused' serial.log
 	            grep -aq 'Cathedral kernel: initial program stopped: Returned(15)' serial.log;;
@@ -183,5 +189,5 @@ smoke:
 	timeout 10 "$$NETWORK/build/inspect/inspect" refused.pcap --where tcp </dev/null >denied.jsonl
 	test ! -s denied.jsonl
 	echo "PASS: verified HTTP (0), rejected DNS (12), rejected body (14)"
-	if test "$(GUEST)" = chromatic; then echo "PASS: rejected duplicate media type (13), foreign URLs and broad cookie scope (15), nginx and TShark verified"; fi
+	if test "$(GUEST)" = chromatic; then echo "PASS: rejected duplicate media type or changed validator (13), foreign URLs and broad cookie scope (15), nginx and TShark verified"; fi
 	echo "Captures and logs: $$dir"
