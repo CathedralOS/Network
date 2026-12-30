@@ -193,3 +193,26 @@ handshake can reserve one slot for up to 4096 plaintext bytes across
 32 consecutive records. A completed, failed or abandoned hello releases
 its slot. Exhaustion yields hello status 4 while outer framing continues.
 No other bodies are retained. A later gap cannot retract earlier events.
+
+## Streaming HTTP/1.1 dissection
+
+`web.omg` uses the same ordered segment input as `timeline.omg`. Keep a
+Connection per TCP conversation and a shared pool of Scratch slots.
+Pass the direction relative to the selected server port to `begin`.
+Call `next` until ready is false, including on an empty FIN. The client
+side is index zero. Check `status` for each side and compare request
+and final response counts at capture EOF.
+
+Requests queue by completion order with at most eight outstanding.
+Informational replies leave the oldest request pending. A validated
+request header can supply context for an early 100 Continue. The
+completion packet then remains absent. HEAD responses are bodyless and
+101 or successful CONNECT causes terminal handoff. An unpaired response
+halts that side. A completed request remains observable if a later
+response fails.
+
+Each active message uses one Scratch slot, released at completion,
+error or reset. Initial headers and complete chunked messages have a
+32768-byte budget. Fixed-length and close-delimited bodies use byte
+counters after framing and follow the 1 MiB HTTP codec limit. Only
+a contiguous FIN terminates a close-delimited body.

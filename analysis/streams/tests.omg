@@ -1,3 +1,4 @@
+use web.omg;
 use timeline.omg as time;
 use ordered.omg as order;
 use exchange.omg as pair_http;
@@ -657,4 +658,160 @@ machine timeline_failures()
     mutable pool: [|time|::Scratch; 0];
     mutable b: |time|::Batch = |time|::begin(@mutable t, @mutable pool[..], |order|::Segment { packet: 3, flags: 18, sequence: 0, declared: 5 }, 5);
     check(!|time|::next(@mutable t, @mutable pool[..], @mutable b, "hello").ready && |time|::status(@t) == |order|::UNSUPPORTED);
+}
+
+machine web_batch(
+    c: @mutable |web|::Connection,
+    pool: @mutable [|web|::Scratch],
+    packet: u64,
+    flags: u16,
+    b: @[u8],
+    client: bool8
+) -> |web|::Batch {
+    let seq: u32 = match client {
+        true -> c.sides[0].tcp.expected,
+        false -> c.sides[1].tcp.expected
+    };
+    |web|::begin(c, pool, |order|::Segment { packet: packet, flags: flags, sequence: seq, declared: b.length }, b.length, client)
+}
+
+machine one_web(
+    c: @mutable |web|::Connection,
+    pool: @mutable [|web|::Scratch],
+    packet: u64,
+    flags: u16,
+    b: @[u8],
+    client: bool8
+) -> |web|::Event {
+    mutable batch: |web|::Batch = web_batch(c, pool, packet, flags, b, client);
+    |web|::next(c, pool, @mutable batch, b)
+}
+
+machine web_pipeline()
+    satisfies StreamTests::run
+{
+    mutable c: |web|::Connection;
+    mutable pool: [|web|::Scratch; 1];
+    let req: @[u8] = "HEAD / HTTP/1.1\r\nHost: h\r\n\r\nGET /api HTTP/1.1\r\nHost: h\r\n\r\n";
+    mutable a: |web|::Batch = web_batch(@mutable c, @mutable pool[..], 1, 2, req, true);
+    let e: |web|::Event = |web|::next(@mutable c, @mutable pool[..], @mutable a, req);
+    check(e.ready && e.method == 2 && e.number == 1 && e.offset == 0);
+    let r: |web|::Event = |web|::next(@mutable c, @mutable pool[..], @mutable a, req);
+    check(r.ready && r.method == 1 && r.number == 2 && r.offset == e.length && r.uri_length == 4 && !a.active);
+    let p: @[u8] = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 7000\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab";
+    mutable b: |web|::Batch = web_batch(@mutable c, @mutable pool[..], 2, 18, p, false);
+    let h: |web|::Event = |web|::next(@mutable c, @mutable pool[..], @mutable b, p);
+    check(h.ready && h.interim && h.code == 103 && h.linked == 1 && h.number == 1);
+    let head: |web|::Event = |web|::next(@mutable c, @mutable pool[..], @mutable b, p);
+    check(head.ready && !head.interim && head.method == 2 && head.body == 0 && head.content_length == 7000);
+    check(!|web|::next(@mutable c, @mutable pool[..], @mutable b, p).ready && pool[0].claimed);
+    check(!one_web(@mutable c, @mutable pool[..], 3, 16, "c", false).ready);
+    let done: |web|::Event = one_web(@mutable c, @mutable pool[..], 4, 17, "de", false);
+    check(done.ready && done.number == 2 && done.start == 2 && done.linked == 1 && done.body == 5 && !pool[0].claimed);
+    check(|web|::status(@c.sides[1]) == |order|::FIN && c.requests == 2 && c.finals == 2);
+}
+
+machine web_boundaries()
+    satisfies StreamTests::run
+{
+    mutable c: |web|::Connection;
+    mutable pool: [|web|::Scratch; 1];
+    check(!one_web(@mutable c, @mutable pool[..], 1, 2, "PO", true).ready);
+    check(!one_web(@mutable c, @mutable pool[..], 2, 16, "ST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab", true).ready);
+    let req: |web|::Event = one_web(@mutable c, @mutable pool[..], 3, 16, "c\r\n0\r\n\r\n", true);
+    check(req.ready && req.start == 1 && req.chunked && req.body == 3 && req.method == 4);
+    check(!one_web(@mutable c, @mutable pool[..], 4, 18, "HTTP/1.1 404 Missing\r\n\r\ntext", false).ready);
+    check(!one_web(@mutable c, @mutable pool[..], 5, 16, "data", false).ready);
+    let reply: |web|::Event = one_web(@mutable c, @mutable pool[..], 6, 17, "", false);
+    check(reply.ready && reply.start == 4 && reply.linked == 3 && reply.body == 8 && reply.code == 404 && !reply.has_length);
+}
+
+machine web_failures()
+    satisfies StreamTests::run
+{
+    mutable c: |web|::Connection;
+    mutable pool: [|web|::Scratch; 1];
+    check(!one_web(@mutable c, @mutable pool[..], 1, 18, "HTTP/1.1 200 OK\r\n\r\n", false).ready);
+    check(|web|::status(@c.sides[1]) == |order|::UNPAIRED);
+    check(!one_web(@mutable c, @mutable pool[..], 2, 2, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 42\r\nTransfer-Encoding: chunked\r\n\r\n", true).ready);
+    check(|web|::status(@c.sides[0]) == |order|::INVALID && !pool[0].claimed);
+}
+
+machine web_continue()
+    satisfies StreamTests::run
+{
+    mutable c: |web|::Connection;
+    mutable pool: [|web|::Scratch; 2];
+    let header: @[u8] = "PUT /data HTTP/1.1\r\nHost: x\r\nContent-Length: 1048576\r\nExpect: 100-continue\r\n\r\n";
+    check(!one_web(@mutable c, @mutable pool[..], 1, 2, header, true).ready);
+    let hint: |web|::Event = one_web(@mutable c, @mutable pool[..], 2, 18, "HTTP/1.1 100 Continue\r\n\r\n", false);
+    check(hint.ready && hint.interim && hint.method == 6 && hint.number == 1 && hint.linked == 0 && c.finals == 0);
+    mutable bytes: [u8; 32768];
+    let req: |web|::Event = large_request(@mutable c, @mutable pool[..], @bytes[..], 3);
+    check(req.ready && req.start == 1 && req.body == 1048576 && req.length == header.length +| 1048576 && req.number == 1);
+    let reply: |web|::Event = one_web(@mutable c, @mutable pool[..], 35, 17, "HTTP/1.1 204 No Content\r\n\r\n", false);
+    check(reply.ready && reply.code == 204 && reply.linked == 34 && reply.number == 1 && c.finals == 1);
+}
+
+machine large_request(
+    c: @mutable |web|::Connection,
+    pool: @mutable [|web|::Scratch],
+    b: @[u8],
+    number: u64
+) -> |web|::Event
+    terminates by 34u64 -| number
+{
+    let r: |web|::Event = one_web(c, pool, number, 16, b, true);
+    transition {
+        r.ready || number >= 34 -> r,
+        _ -> large_request(c, pool, b, number + 1)
+    }
+}
+
+machine web_handoff()
+    satisfies StreamTests::run
+{
+    mutable c: |web|::Connection;
+    mutable pool: [|web|::Scratch; 1];
+    let req: |web|::Event = one_web(@mutable c, @mutable pool[..], 1, 2, "CONNECT host:80 HTTP/1.1\r\nHost: host:80\r\n\r\n", true);
+    check(req.ready && req.method == 3);
+    let reply: |web|::Event = one_web(@mutable c, @mutable pool[..], 2, 18, "HTTP/1.1 200 OK\r\n\r\nopaque", false);
+    check(reply.ready && reply.tunnel && reply.body == 0 && reply.code == 200 && c.finals == 1);
+    check(!one_web(@mutable c, @mutable pool[..], 3, 16, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", true).ready);
+    check(|web|::status(@c.sides[0]) == |order|::HANDOFF && |web|::status(@c.sides[1]) == |order|::HANDOFF);
+}
+
+machine web_limits()
+    satisfies StreamTests::run
+{
+    mutable c: |web|::Connection;
+    mutable pool: [|web|::Scratch; 1];
+    let r: @[u8] = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    check(full_queue(@mutable c, @mutable pool[..], r, 1));
+    check(c.requests == 8 && c.finals == 0 && |web|::status(@c.sides[0]) == |order|::LIMIT);
+    mutable other: |web|::Connection;
+    check(!one_web(@mutable other, @mutable pool[..], 10, 2, "GET", true).ready);
+    mutable more: |web|::Connection;
+    check(!one_web(@mutable more, @mutable pool[..], 11, 2, r, true).ready && |web|::status(@more.sides[0]) == |order|::LIMIT);
+    check(!one_web(@mutable other, @mutable pool[..], 12, 17, "", true).ready && !pool[0].claimed && |web|::status(@other.sides[0]) == |order|::PARTIAL);
+}
+
+machine full_queue(
+    c: @mutable |web|::Connection,
+    pool: @mutable [|web|::Scratch],
+    r: @[u8],
+    n: u64
+) -> bool8
+    terminates by 9u64 -| n
+{
+    let flags: u16 = match n == 1 {
+        true -> 2,
+        false -> 16
+    };
+    let e: |web|::Event = one_web(c, pool, n, flags, r, true);
+    transition {
+        n >= 9 -> !e.ready,
+        !e.ready -> false,
+        _ -> full_queue(c, pool, r, n + 1)
+    }
 }

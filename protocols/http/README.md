@@ -34,3 +34,10 @@ Set-Cookie fields. The bytes use a normalized name, colon, space, value
 and CRLF layout. They do not reproduce compressed wire bytes.
 The hosted HTTP adapter retains its own public types and uses the same
 writer as [HTTP/3](../../hosted/http3/).
+
+## Method classification
+
+[method.omg](method.omg) maps a parsed, case-sensitive method token to
+GET, HEAD, CONNECT, POST, PUT, DELETE, PATCH, OPTIONS, TRACE or an opaque
+`other` category for analysis. It performs no token validation. The
+framer accepts extension methods according to the usual token grammar.

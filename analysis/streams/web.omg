@@ -1,0 +1,400 @@
+// HTTP/1.1 over ordered segments. Pair final responses with the oldest
+// complete request. Only partial headers and chunked messages need bytes.
+use ordered.omg as order;
+use {network_http}/wire.omg as http;
+use {network_http}/method.omg as verb;
+use {omega}/language/core/collections/slice.omg;
+
+public data Event [copy] {
+    ready: bool8;
+    request: bool8;
+    start: u64;
+    offset: u64;
+    number: u64;
+    linked: u64;
+    length: u64;
+    header: u64;
+    body: u64;
+    count: u64;
+    chunked: bool8;
+    has_length: bool8;
+    content_length: u64;
+    method: u8;
+    uri_length: u64;
+    code: u64;
+    tunnel: bool8;
+    interim: bool8;
+}
+
+public data Scratch {
+    claimed: bool8;
+    parser: |http|::Stream;
+    bytes: [u8; 32768];
+    buffered: u64;
+    pending: Event;
+}
+
+public data Sender {
+    tcp: |order|::State;
+    slot: u64;
+    start: u64;
+    offset: u64;
+}
+
+public data Connection {
+    sides: [Sender; 2];
+    requests: u64;
+    finals: u64;
+    packets: [u64; 8];
+    methods: [u8; 8];
+}
+
+public data Batch {
+    packet: u64;
+    length: u64;
+    side: u64;
+    at: u64;
+    active: bool8;
+}
+
+public machine status(
+    s: @Sender
+) -> u8 {
+    |order|::final_status(@s.tcp, s.slot != 0)
+}
+
+machine release(
+    s: @mutable Sender,
+    pool: @mutable [Scratch]
+) {
+    let key: u64 = s.slot;
+    match key > 0 && key <= pool.length {
+        true -> {
+            pool[key - 1].claimed = false;
+        },
+        false -> {}
+    };
+    s.slot = 0;
+}
+
+machine acquire(
+    pool: @mutable [Scratch],
+    i: u64,
+    method: u8
+) -> u64
+    terminates by pool.length -| i
+{
+    let free: bool8 = i < pool.length && !pool[i].claimed;
+    match free && i < pool.length {
+        true -> {
+            pool[i].claimed = true;
+            pool[i].buffered = 0;
+            pool[i].pending = Event { .. };
+            mutable parser: |http|::Stream;
+            parser.response_to_head = method == |verb|::HEAD;
+            parser.response_to_connect = method == |verb|::CONNECT;
+            pool[i].parser = move parser;
+        },
+        false -> {}
+    };
+    transition {
+        i >= pool.length -> 0,
+        free -> i + 1,
+        _ -> acquire(pool, i + 1, method)
+    }
+}
+
+public machine begin(
+    c: @mutable Connection,
+    pool: @mutable [Scratch],
+    seg: |order|::Segment,
+    length: u64,
+    client: bool8
+) -> Batch {
+    let i: u64 = match client {
+        true -> 0,
+        false -> 1
+    };
+    mutable b: Batch;
+    b.packet = seg.packet;
+    b.length = length;
+    b.side = i;
+    let data: bool8 = |order|::accept(@mutable c.sides[i].tcp, seg, length);
+    let code: u8 = c.sides[i].tcp.status;
+    match code >|order|::RUNNING {
+        true -> {
+            release(@mutable c.sides[i], pool);
+            let j: u64 = 1 - i;
+            match code == |order|::RESET && c.sides[j].tcp.status <= |order|::RUNNING && !c.sides[j].tcp.fin {
+                true -> {
+                    c.sides[j].tcp.status = |order|::RESET;
+                    release(@mutable c.sides[j], pool);
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            // A FIN without payload may delimit a close-framed response.
+            b.active = data || (c.sides[i].slot != 0 && c.sides[i].tcp.fin);
+        }
+    };
+    move b
+}
+
+// A 100 Continue can precede completion of a request body. Use only
+// a validated request header and leave the completion packet absent.
+machine in_progress(
+    c: @Connection,
+    pool: @[Scratch]
+) -> u8 {
+    let slot: u64 = c.sides[0].slot;
+    let method: u8 = match {
+        slot == 0 || slot > pool.length -> 0,
+        pool[slot - 1].pending.method != 0 -> pool[slot - 1].pending.method,
+        pool[slot - 1].parser.message.header_length == 0 -> 0,
+        _ -> {
+            let n: u64 = pool[slot - 1].parser.message.method.length;
+            match n > 0 && n <= 32768 && n <= pool[slot - 1].buffered {
+                true -> |verb|::classify(@pool[slot - 1].bytes[..n]),
+                false -> 0
+            }
+        }
+    };
+    method
+}
+
+public machine next(
+    c: @mutable Connection,
+    pool: @mutable [Scratch],
+    b: @mutable Batch,
+    payload: @[u8]
+) -> Event {
+    let i: u64 = b.side;
+    let client: bool8 = i == 0;
+    let first: u64 = c.finals % 8;
+    let early: bool8 = !client && c.finals >= c.requests;
+    let method: u8 = match {
+        client -> 0,
+        early -> in_progress(c, pool),
+        _ -> c.methods[first]
+    };
+    let answer: Event = match {
+        !b.active || i >= 2 -> Event { .. },
+        _ -> {
+            let pos: u64 = b.at;
+            let requires_pair: bool8 = !client && method == 0;
+            let full: bool8 = client && c.requests -| c.finals >= 8;
+            let s: u64 = c.sides[i].slot;
+            match s == 0 && !requires_pair && !full {
+                true -> {
+                    c.sides[i].slot = acquire(pool, 0, method);
+                    c.sides[i].start = b.packet;
+                },
+                false -> {}
+            };
+            let key: u64 = c.sides[i].slot;
+            let fin: bool8 = c.sides[i].tcp.fin;
+            mutable e: Event;
+            let parsed: u8 = match {
+                pos > payload.length || b.length != payload.length -> |order|::INVALID,
+                requires_pair -> |order|::UNPAIRED,
+                key == 0 || key > pool.length -> |order|::LIMIT,
+                _ -> parse(@mutable pool[key - 1], @mutable e, @payload[pos..], client, fin)
+            };
+            let result: u8 = match early && e.ready && !e.interim {
+                true -> {
+                    e.ready = false;
+                    |order|::UNPAIRED
+                },
+                false -> parsed
+            };
+            match result != 0 || e.ready {
+                true -> release(@mutable c.sides[i], pool),
+                false -> {}
+            };
+            b.active = false;
+            match {
+                result != 0 -> {
+                    c.sides[i].tcp.status = result;
+                },
+                e.ready -> {
+                    e.offset = c.sides[i].offset;
+                    e.start = c.sides[i].start;
+                    c.sides[i].offset = e.offset +| e.length;
+                    // A completed message may start in an earlier segment.
+                    let before: u64 = match s > 0 && s <= pool.length {
+                        true -> pool[s - 1].buffered,
+                        false -> 0
+                    };
+                    b.at = pos +| (e.length -| before);
+                    b.active = b.at < b.length;
+                    match client {
+                        true -> {
+                            let at: u64 = c.requests % 8;
+                            c.methods[at] = e.method;
+                            c.packets[at] = b.packet;
+                            c.requests = c.requests +| 1;
+                            e.number = c.requests;
+                        },
+                        false -> {
+                            e.method = method;
+                            e.number = c.finals +| 1;
+                            e.linked = match early {
+                                true -> 0,
+                                false -> c.packets[first]
+                            };
+                            match !e.interim {
+                                true -> {
+                                    c.finals = e.number;
+                                },
+                                false -> {}
+                            };
+                            match e.tunnel {
+                                true -> {
+                                    b.active = false;
+                                    release(@mutable c.sides[0], pool);
+                                    c.sides[0].tcp.status = |order|::HANDOFF;
+                                    c.sides[1].tcp.status = |order|::HANDOFF;
+                                },
+                                false -> {}
+                            };
+                        }
+                    };
+                },
+                _ -> {}
+            };
+            e
+        }
+    };
+    answer
+}
+
+machine parse(
+    slot: @mutable Scratch,
+    e: @mutable Event,
+    bytes: @[u8],
+    client: bool8,
+    fin: bool8
+) -> u8 {
+    let used: u64 = slot.buffered;
+    let room: u64 = 32768 -| used;
+    let take: u64 = match bytes.length > room {
+        true -> room,
+        false -> bytes.length
+    };
+    let n: u64 = used +| take;
+    let result: u8 = match {
+        slot.pending.header != 0 -> 0,
+        n > 32768 || take > bytes.length -> |order|::LIMIT,
+        used == 0 -> {
+            let code: u8 = |http|::feed(@mutable slot.parser, @bytes[..take], fin && take == bytes.length);
+            let outcome: u8 = interpret(@slot.parser, @mutable slot.pending, e, @bytes[..take], code, client);
+            match outcome == 0 && !e.ready && slot.pending.header == 0 && !|slice|::copy_bytes_range(bytes, @mutable slot.bytes[..], 0, 0, take) {
+                true -> |order|::INVALID,
+                false -> outcome
+            }
+        },
+        !|slice|::copy_bytes_range(bytes, @mutable slot.bytes[..], 0, used, take) -> |order|::INVALID,
+        _ -> {
+            let code: u8 = |http|::feed(@mutable slot.parser, @slot.bytes[..n], fin && take == bytes.length);
+            interpret(@slot.parser, @mutable slot.pending, e, @slot.bytes[..n], code, client)
+        }
+    };
+    let status: u8 = match {
+        result != 0 || e.ready -> result,
+        slot.pending.header != 0 -> drain(slot, e, bytes.length, fin),
+        n >= 32768 -> |order|::LIMIT,
+        fin -> |order|::PARTIAL,
+        _ -> {
+            slot.buffered = n;
+            0
+        }
+    };
+    status
+}
+
+machine interpret(
+    parser: @|http|::Stream,
+    pending: @mutable Event,
+    e: @mutable Event,
+    bytes: @[u8],
+    code: u8,
+    client: bool8
+) -> u8 {
+    let m: @|http|::Message = @parser.message;
+    let method: u64 = m.method.length;
+    let result: u8 = match {
+        code == |http|::INVALID -> |order|::INVALID,
+        code == |http|::LIMIT -> |order|::LIMIT,
+        code == |http|::UNSUPPORTED -> |order|::UNSUPPORTED,
+        code == |http|::TRUNCATED -> |order|::PARTIAL,
+        m.header_length == 0 -> 0,
+        m.is_response == client || method > bytes.length -> |order|::INVALID,
+        code == |http|::SHORT && m.chunked -> 0,
+        _ -> {
+            let verb: u8 = match client {
+                true -> |verb|::classify(@bytes[..method]),
+                false -> 0
+            };
+            let message: Event = Event {
+                request: client,
+                method: verb,
+                uri_length: m.target.length,
+                code: m.status_code,
+                interim: !client && m.status_code < 200 && m.status_code != 101,
+                tunnel: m.tunnel,
+                length: m.consumed,
+                header: m.header_length,
+                body: m.body_length,
+                count: m.count,
+                chunked: m.chunked,
+                has_length: m.has_length,
+                content_length: m.content_length,
+                ready: code == |http|::OK,
+                ..
+            };
+            match message.ready {
+                true -> {
+                    $e = message;
+                },
+                false -> {
+                    $pending = message;
+                }
+            };
+            0
+        }
+    };
+    result
+}
+
+// Fixed and close-delimited bodies are opaque. Preserve their lengths and
+// boundaries without accumulating the body or re-reading previous bytes.
+machine drain(
+    slot: @mutable Scratch,
+    e: @mutable Event,
+    n: u64,
+    fin: bool8
+) -> u8 {
+    let p: Event = slot.pending;
+    let available: u64 = slot.buffered +| n;
+    let body: u64 = available -| p.header;
+    let result: u8 = match {
+        p.has_length && body < p.content_length && fin -> |order|::PARTIAL,
+        !p.has_length && body > 1048576 -> |order|::LIMIT,
+        (p.has_length && body >= p.content_length) || (!p.has_length && fin) -> {
+            $e = p;
+            e.ready = true;
+            e.body = match p.has_length {
+                true -> p.content_length,
+                false -> body
+            };
+            e.length = p.header +| e.body;
+            0
+        },
+        _ -> {
+            slot.buffered = available;
+            0
+        }
+    };
+    result
+}

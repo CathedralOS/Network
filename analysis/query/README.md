@@ -228,3 +228,10 @@ capture metadata for the event's final byte. Check `Program.scope` and
 requires the associated dissector. Event names have no packet field ID,
 occurrence index or frame-relative offset. A present false flag equals
 zero. Absent values fail comparisons, including inequality.
+
+HTTP method fields accept presence, equality, inequality and membership.
+`http.request.method in {GET,HEAD}` selects two methods. Double quotes
+around a token are optional. Only the names in the catalog are valid.
+`other` groups unrecognized tokens. HTTP and TLS fields require different
+dissectors. A combined expression retains both scope bits so a single
+profile can reject the mismatch before reading input.

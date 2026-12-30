@@ -1,3 +1,4 @@
+use {network_streams}/web.omg;
 use {network_streams}/handshake.omg as hs;
 // Application fields are evaluated together with the packet completing this
 // event. All segments pass through the TCP state machine before filtering.
@@ -23,13 +24,15 @@ data Tally {
     selected: u64;
     hellos: u64;
     limits: u64;
-    statuses: [u64; 12];
+    statuses: [u64; 14];
+    requests: u64;
+    replies: u64;
+    pending: u64;
 }
 
 data State {
     table: |c|::Table;
-    senders: [|time|::Sender; 8192];
-    pool: [|time|::Scratch; 64];
+    family: u8;
     tally: Tally;
     port: u16;
     line: |out|::Line;
@@ -38,6 +41,7 @@ data State {
 public machine run(
     path: @[u8],
     port: u16,
+    family: u8,
     cols: @|proj|::Columns,
     predicate: @|query|::Program
 ) -> i32
@@ -46,16 +50,21 @@ public machine run(
 {
     let scope: u8 = cols.scope | predicate.scope;
     let code: i32 = match {
-        !cols.valid || (scope != 0 && scope != |event|::TLS) -> 2,
+        !cols.valid || (scope != 0 && scope != family) -> 2,
         !|obs|::no_nul(path) -> 3,
         _ ->
             match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
                 |fs|::OpenResult::Ok { file } -> {
                     mutable s: State;
                     s.port = port;
+                    s.family = family;
                     mutable source: |input|::Source;
                     let status: i32 = match |out|::heading(@mutable s.line, cols) {
-                        true -> blocks? stream(@mutable s, @mutable source, file, cols, predicate, 1),
+                        true ->
+                            match family == |event|::HTTP {
+                                true -> blocks? over_http(@mutable s, @mutable source, file, cols, predicate),
+                                false -> blocks? over_tls(@mutable s, @mutable source, file, cols, predicate)
+                            },
                         false -> 6
                     };
                     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
@@ -71,8 +80,53 @@ public machine run(
     code
 }
 
+data Tls {
+    senders: [|time|::Sender; 8192];
+    pool: [|time|::Scratch; 64];
+}
+data Http {
+    pairs: [|web|::Connection; 4096];
+    pool: [|web|::Scratch; 24];
+}
+
+machine over_tls(
+    s: @mutable State,
+    source: @mutable |input|::Source,
+    file: |fs|::File,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    mutable tls: [Tls; 1];
+    mutable http: [Http; 0];
+    let code: i32 = blocks? stream(s, @mutable tls[..], @mutable http[..], source, file, cols, predicate, 1);
+    count(@mutable s.tally, @tls[0].senders[..], 0);
+    code
+}
+
+machine over_http(
+    s: @mutable State,
+    source: @mutable |input|::Source,
+    file: |fs|::File,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    mutable tls: [Tls; 0];
+    mutable http: [Http; 1];
+    let code: i32 = blocks? stream(s, @mutable tls[..], @mutable http[..], source, file, cols, predicate, 1);
+    web_count(@mutable s.tally, @http[0].pairs[..], 0);
+    code
+}
+
 machine stream(
     s: @mutable State,
+    tls: @mutable [Tls],
+    http: @mutable [Http],
     source: @mutable |input|::Source,
     file: |fs|::File,
     cols: @|proj|::Columns,
@@ -90,18 +144,20 @@ machine stream(
         result == 2 -> 0,
         result != 1 -> result,
         i > j || j >|input|::CAPACITY -> 5,
-        !observe(s, cols, predicate, number, source.packet, @source.window.bytes[i..j]) -> 6,
+        !observe(s, tls, http, cols, predicate, number, source.packet, @source.window.bytes[i..j]) -> 6,
         _ -> 1
     };
     transition {
         step != 1 -> step,
         number == 0xffffffffffffffff -> 4,
-        _ -> blocks? stream(s, source, file, cols, predicate, number + 1)
+        _ -> blocks? stream(s, tls, http, source, file, cols, predicate, number + 1)
     }
 }
 
 machine observe(
     s: @mutable State,
+    tls: @mutable [Tls],
+    http: @mutable [Http],
     cols: @|proj|::Columns,
     predicate: @|query|::Program,
     number: u64,
@@ -151,12 +207,17 @@ machine observe(
                 flags: t.flags,
                 declared: t.declared - t.header
             };
-            match (t.flags & 4) != 0 {
-                true -> |time|::reset(@mutable s.senders[other], @mutable s.pool[..]),
-                false -> {}
-            };
-            mutable b: |time|::Batch = |time|::begin(@mutable s.senders[id], @mutable s.pool[..], seg, stop - start);
-            events(s, cols, predicate, @mutable ctx, @report, frame, @frame[start..stop], id, @mutable b, stop - start)
+            match {
+                tls.length == 1 -> {
+                    mutable b: |time|::Batch = begin_tls(@mutable tls[0], seg, stop - start, id, other);
+                    events(s, @mutable tls[0], cols, predicate, @mutable ctx, @report, frame, @frame[start..stop], id, @mutable b, stop - start)
+                },
+                http.length == 1 -> {
+                    mutable b: |web|::Batch = begin_web(@mutable http[0], seg, stop - start, slot - 1, t.destination.port == s.port);
+                    messages(s, @mutable http[0], cols, predicate, @mutable ctx, @report, frame, @frame[start..stop], slot - 1, @mutable b, stop - start +| 1)
+                },
+                _ -> false
+            }
         }
     };
     ok
@@ -164,6 +225,7 @@ machine observe(
 
 machine events(
     s: @mutable State,
+    tls: @mutable Tls,
     cols: @|proj|::Columns,
     predicate: @|query|::Program,
     ctx: @mutable |query|::Context,
@@ -178,7 +240,7 @@ machine events(
     requires id < 8192
     terminates by budget
 {
-    let e: |time|::Event = |time|::next(@mutable s.senders[id], @mutable s.pool[..], b, payload);
+    let e: |time|::Event = |time|::next(@mutable tls.senders[id], @mutable tls.pool[..], b, payload);
     let ok: bool8 = match e.ready {
         false -> true,
         true -> {
@@ -193,24 +255,80 @@ machine events(
                 _ -> {}
             };
             ctx.observed = fields(e);
-            match |query|::matches_in(predicate, report, frame, ctx) {
-                false -> true,
-                true -> {
-                    s.tally.selected = s.tally.selected +| 1;
-                    match cols.tsv {
-                        true -> |out|::row(@mutable s.line, ctx, report, cols),
-                        false -> json(@mutable s.line, ctx)
-                    };
-                    |out|::write_line(@s.line)
-                }
-            }
+            emit(s, cols, predicate, ctx, report, frame, "tls_record")
         }
     };
     transition {
         !ok || !e.ready -> ok,
         budget == 0 -> false,
-        _ -> events(s, cols, predicate, ctx, report, frame, payload, id, b, budget - 1)
+        _ -> events(s, tls, cols, predicate, ctx, report, frame, payload, id, b, budget - 1)
     }
+}
+
+machine messages(
+    s: @mutable State,
+    http: @mutable Http,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program,
+    ctx: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    id: u64,
+    b: @mutable |web|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires id < 4096
+    terminates by budget
+{
+    let e: |web|::Event = |web|::next(@mutable http.pairs[id], @mutable http.pool[..], b, payload);
+    let ok: bool8 = match e.ready {
+        false -> true,
+        true -> {
+            s.tally.events = s.tally.events +| 1;
+            match e.request {
+                true -> {
+                    s.tally.requests = s.tally.requests +| 1;
+                },
+                false -> {
+                    s.tally.replies = s.tally.replies +| 1;
+                }
+            };
+            ctx.observed = web_fields(e);
+            emit(s, cols, predicate, ctx, report, frame, "http_message")
+        }
+    };
+    transition {
+        !ok || !e.ready -> ok,
+        budget == 0 -> false,
+        _ -> messages(s, http, cols, predicate, ctx, report, frame, payload, id, b, budget - 1)
+    }
+}
+
+machine emit(
+    s: @mutable State,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program,
+    ctx: @|query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    kind: @[u8]
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let ok: bool8 = match |query|::matches_in(predicate, report, frame, ctx) {
+        false -> true,
+        true -> {
+            s.tally.selected = s.tally.selected +| 1;
+            match cols.tsv {
+                true -> |out|::row(@mutable s.line, ctx, report, cols),
+                false -> json(@mutable s.line, ctx, kind)
+            };
+            |out|::write_line(@s.line)
+        }
+    };
+    ok
 }
 
 machine bit(
@@ -283,9 +401,10 @@ public machine fields(
 
 machine json(
     line: @mutable |out|::Line,
-    ctx: @|query|::Context
+    ctx: @|query|::Context,
+    kind: @[u8]
 ) {
-    |out|::begin(line, "tls_record");
+    |out|::begin(line, kind);
     |out|::attribute(line, "packet", ctx.number);
     |out|::attribute(line, "tcp.stream", ctx.stream);
     |out|::attribute(line, "flow.first", ctx.first);
@@ -303,7 +422,11 @@ machine attributes(
 {
     let v: |event|::Value = |event|::get(f, id);
     match v.present {
-        true -> |out|::attribute(line, |event|::name(id), v.number),
+        true ->
+            match |event|::method(id) {
+                true -> method_attribute(line, id, v.number),
+                false -> |out|::attribute(line, |event|::name(id), v.number)
+            },
         false -> {}
     };
     transition {
@@ -318,19 +441,33 @@ machine finish(
 ) -> i32
     reaches |io|::StandardOutput
 {
-    count(@mutable s.tally, @s.senders[..], 0);
     let ok: bool8 = match tsv {
         true -> true,
         false -> {
-            |out|::begin(@mutable s.line, "tls_summary");
+            let web: bool8 = s.family == |event|::HTTP;
+            let kind: @[u8] = match web {
+                true -> "http_summary",
+                false -> "tls_summary"
+            };
+            |out|::begin(@mutable s.line, kind);
             |out|::attribute(@mutable s.line, "port", s.port as u64);
             |out|::attribute(@mutable s.line, "conversations", s.tally.conversations);
-            |out|::attribute(@mutable s.line, "records", s.tally.events);
+            match web {
+                true -> {
+                    |out|::attribute(@mutable s.line, "messages", s.tally.events);
+                    |out|::attribute(@mutable s.line, "requests", s.tally.requests);
+                    |out|::attribute(@mutable s.line, "responses", s.tally.replies);
+                    |out|::attribute(@mutable s.line, "pending", s.tally.pending);
+                },
+                false -> {
+                    |out|::attribute(@mutable s.line, "records", s.tally.events);
+                    |out|::attribute(@mutable s.line, "hellos", s.tally.hellos);
+                    |out|::attribute(@mutable s.line, "hello_limits", s.tally.limits);
+                }
+            };
             |out|::attribute(@mutable s.line, "selected", s.tally.selected);
-            |out|::attribute(@mutable s.line, "hellos", s.tally.hellos);
-            |out|::attribute(@mutable s.line, "hello_limits", s.tally.limits);
             |out|::attribute(@mutable s.line, "untracked", s.table.limited);
-            statuses(@mutable s.line, @s.tally, 1);
+            statuses(@mutable s.line, @s.tally, 1, web);
             |out|::text(@mutable s.line, "}\n");
             |out|::write_line(@s.line)
         }
@@ -345,18 +482,19 @@ machine finish(
 machine statuses(
     line: @mutable |out|::Line,
     tally: @Tally,
-    id: u8
+    id: u8,
+    web: bool8
 )
-    terminates by 12u8 -| id
+    terminates by 14u8 -| id
 {
     let i: u64 = id as u64;
-    match i < 12 {
+    match i < 14 {
         true -> |out|::attribute(line, |order|::name(id), tally.statuses[i]),
         false -> {}
     };
     transition {
-        id >= 11 -> {},
-        _ -> statuses(line, tally, id + 1)
+        id >= 13 || (!web && id >= 11) -> {},
+        _ -> statuses(line, tally, id + 1, web)
     }
 }
 
@@ -383,4 +521,114 @@ machine count(
         i >= senders.length -> {},
         _ -> count(tally, senders, i + 1)
     }
+}
+
+public machine web_fields(
+    e: |web|::Event
+) -> |event|::Fields {
+    mutable f: |event|::Fields;
+    match e.request {
+        true -> {
+            |event|::set(@mutable f, 25, 1);
+            |event|::set(@mutable f, 27, e.method as u64);
+            |event|::set(@mutable f, 28, e.uri_length);
+        },
+        false -> {
+            |event|::set(@mutable f, 26, 1);
+            |event|::set(@mutable f, 29, e.code);
+            match e.linked != 0 {
+                true -> |event|::set(@mutable f, 30, e.linked),
+                false -> {}
+            };
+            |event|::set(@mutable f, 32, e.method as u64);
+            |event|::set(@mutable f, 41, bit(e.tunnel));
+            |event|::set(@mutable f, 42, bit(e.interim));
+        }
+    };
+    |event|::set(@mutable f, 31, e.number);
+    |event|::set(@mutable f, 33, e.header);
+    |event|::set(@mutable f, 34, e.body);
+    match e.has_length {
+        true -> |event|::set(@mutable f, 35, e.content_length),
+        false -> {}
+    };
+    |event|::set(@mutable f, 36, bit(e.chunked));
+    |event|::set(@mutable f, 37, e.count);
+    |event|::set(@mutable f, 38, e.start);
+    |event|::set(@mutable f, 39, e.offset);
+    |event|::set(@mutable f, 40, e.length);
+    f
+}
+
+machine method_attribute(
+    line: @mutable |out|::Line,
+    id: u8,
+    value: u64
+) {
+    |out|::text(line, ",\"");
+    |out|::text(line, |event|::name(id));
+    |out|::text(line, "\":\"");
+    |out|::text(line, |event|::method_name(value));
+    |out|::text(line, "\"");
+}
+
+machine web_count(
+    tally: @mutable Tally,
+    pairs: @[|web|::Connection],
+    i: u64
+)
+    terminates by pairs.length -| i
+{
+    match i < pairs.length {
+        true -> {
+            let a: u64 = |web|::status(@pairs[i].sides[0]) as u64;
+            let b: u64 = |web|::status(@pairs[i].sides[1]) as u64;
+            match a < 14 {
+                true -> {
+                    tally.statuses[a] = tally.statuses[a] +| 1;
+                },
+                false -> {}
+            };
+            match b < 14 {
+                true -> {
+                    tally.statuses[b] = tally.statuses[b] +| 1;
+                },
+                false -> {}
+            };
+            tally.pending = tally.pending +| (pairs[i].requests -| pairs[i].finals);
+        },
+        false -> {}
+    };
+    transition {
+        i >= pairs.length -> {},
+        _ -> web_count(tally, pairs, i + 1)
+    }
+}
+
+machine begin_tls(
+    tls: @mutable Tls,
+    seg: |order|::Segment,
+    n: u64,
+    id: u64,
+    other: u64
+) -> |time|::Batch
+    requires id < 8192 && other < 8192
+{
+    match (seg.flags & 4) != 0 {
+        true -> |time|::reset(@mutable tls.senders[other], @mutable tls.pool[..]),
+        false -> {}
+    };
+    |time|::begin(@mutable tls.senders[id], @mutable tls.pool[..], seg, n)
+}
+
+machine begin_web(
+    http: @mutable Http,
+    seg: |order|::Segment,
+    n: u64,
+    id: u64,
+    client: bool8
+) -> |web|::Batch
+    requires id < 4096
+{
+    |web|::begin(@mutable http.pairs[id], @mutable http.pool[..], seg, n, client)
 }
