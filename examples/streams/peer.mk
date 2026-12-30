@@ -50,6 +50,7 @@ define inspect_streams
 	            sent[client]=sent[client] $$9
 	            if (client && length(sent[client])==16 && length(echoed[client])!=8) bad=1
 	        }
+	        if (idle && !client && blocked && $$7!=0) bad=1
 	        if (!client && $$7==0) {
 	            if ($$6!=(base[0]+4320)%modulo) bad=1
 	            if (!blocked) blocked=$$1
@@ -99,7 +100,11 @@ define inspect_streams
 	        if (dns!=2 || !answer || answer>=syn[0] || sent[0]!="686f6c64" || unique!=4320) bad=1
 	        if (idle && (!(accepted[1]<opened && opened<last_probe) || probes!=3)) bad=1
 	        first_end=(idle ? last_probe : closed[1])
-	        if (!(accepted[0]<blocked && blocked<syn[1] && first_end<syn[2] && closed[2]<last)) bad=1
+	        # Linux backs off its persist timer. The final zero-window
+	        # report can precede the idle timeout. The provider confirms
+	        # all 4096 bytes are still queued after reconnect and FIN.
+	        overlap=(idle ? syn[1]<last : closed[2]<last)
+	        if (!(accepted[0]<blocked && blocked<syn[1] && first_end<syn[2] && overlap)) bad=1
 	        for (client=(idle ? 2 : 1);client<=2;client++) {
 	            if (sent[client]!=body[client] || echoed[client]!=body[client]) bad=1
 	            if (!(accepted[client]<eof[client] && eof[client]<fin[client] && fin[client]<closed[client])) bad=1
