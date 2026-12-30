@@ -12,6 +12,7 @@ Use [input.omg](../input.omg) to trace file offsets and read decisions. Check ca
 - [Save whole flows matching an event](#save-whole-flows-matching-an-event)
 - [Save a DNS exchange](dns.md)
 - [Save an HTTP exchange](#save-an-http-exchange)
+- [Save an HTTP/2 exchange](#save-an-http2-exchange)
 - [Save an MQTT exchange](#save-an-mqtt-exchange)
 - [Inspector stack checks](#inspector-stack-checks)
 
@@ -283,6 +284,44 @@ do not invalidate other completed exchanges. The pair index stores up to
 pending requests per connection. It uses another 4,034,560 mapped bytes
 on Linux x86-64. Exceeding the index or decoder limits returns code 4.
 For larger bodies use [single-flow object export](objects.md).
+
+## Save an HTTP/2 exchange
+
+Use `--decode http2 PORT --capture-exchanges` on a seekable capture
+of cleartext, prior-knowledge HTTP/2. Filter on a request, DATA frame,
+CONTINUATION, trailer, response or RST_STREAM. This example selects the
+exchange of stream 5 when its response completes. The output contains
+the request HEADERS in packet 18, CONTINUATION in 20 and response in 24.
+
+```sh
+gzip -dc tests/differential/http2-timing.pcap.gz >build/timing.pcap
+build/inspect/inspect build/timing.pcap --decode http2 38082 --capture-exchanges \
+    --where 'http2.streamid=5 && http2.complete=true' >build/stream5.pcap
+```
+
+**Packet 24 also contains frames from stream 3.** Complete packets
+can disclose unselected streams, full queries, credentials and bodies.
+Only use this export on authorized data. Packet numbers change in the
+subset. TCP sequence numbers, timestamps and captured bytes stay intact.
+
+The reader records each frame's contributing packets in its TCP
+direction, including split DATA and header blocks on both sides. A
+reset ends the exchange. Otherwise both halves must reach END_STREAM.
+Selecting a control frame such as SETTINGS or WINDOW_UPDATE alone
+selects no exchange. The output may lack the preface, TCP handshake or
+earlier HPACK updates, preventing standalone application decoding. Use
+[whole flows](#save-whole-flows-matching-an-event) for that purpose.
+
+The [HTTP/2 observer](events.md#follow-concurrent-http2-responses) and
+[two-pass checks](#save-whole-flows-matching-an-event) apply. This view
+requires complete frame history across **all** observed connections on
+the service port, including unselected exchanges. A gap, invalid header
+block, unsupported push, TCP reset, unfinished exchange or incomplete
+frame fails with code 10 before any output. History limits return code 4.
+The [packet index](../views/events/http2_capture.omg) reserves about
+2.9 MiB for 4,096 connections, 16,384 exchanges and 65,536 contributing
+frames. It accepts up to 64 concurrent exchanges per connection and 64
+application frames completing in a single packet.
 
 ## Save an MQTT exchange
 

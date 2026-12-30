@@ -201,6 +201,13 @@ to check method and final status for interleaved GET, POST and PUT
 requests with 103, 404, DATA and resets before and after final headers.
 The checks also verify that predicates cannot expose query strings.
 
+The [HTTP/2 exchange comparison](http2-capture.mk) reconstructs the
+packet list for the second interleaved transfer from TShark frame
+and reassembly observations. It compares all 83 records byte for byte
+with editcap. Separate fixtures cover split request and reply blocks,
+bidirectional DATA, resets, shared packets, PCAPNG comments, missing
+payload and bounded history.
+
 The two-record TCP options fixture uses IPv4, negotiated-option examples
 and raw SACK sequence coordinates. It is independently byte-authored
 with checksums checked against TShark. The reference disables relative
