@@ -55,9 +55,10 @@ build/inspect/inspect "$capture" --timeline mqtt:19883 --stats --flows 4098
 
 After 4,097 unrelated connections the MQTT session retains TCP rank
 4,097. It contributes 23 MQTT events from 35 packets. `--flows` applies
-to application rows, TSV, values, intervals, latency, diagnostic reports
-and service timelines. Capture export, direct web object export, DNS
-fallback, QUIC attempt lists and single-flow replay keep separate limits.
+to application rows, TSV, values, intervals, latency, diagnostic reports,
+service timelines and [whole-flow export](captures.md#save-whole-flows-matching-an-event).
+Other application capture exports, direct web objects, DNS fallback,
+QUIC attempt lists and single-flow replay keep separate limits.
 
 When you enlarge the index, up to 4,096 matching conversations receive
 decoder storage, in first-seen order **before** filtering. The timeline
@@ -348,7 +349,8 @@ and an informational status. Traffic is never decrypted.
 
 ## Query server-sent events
 
-Use `--decode sse PORT` on a cleartext EventSource capture. It reports
+Use `--decode sse PORT` on a cleartext EventSource capture or include
+`sse:PORT` in a [service timeline](timeline.md#trace-server-sent-events). It reports
 each event at the packet containing its blank line. This works while the
 HTTP response is still open. Try the [nginx fixture](../../../tests/differential/sse-peer.pcap.gz)
 to see which events share a retry hint, then explicitly export their

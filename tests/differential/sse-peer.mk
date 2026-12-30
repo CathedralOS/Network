@@ -82,3 +82,11 @@ verify:
 	    timeout 10 $(INSPECT) "$(DIR)/peer.pcap" $$args >"$(DIR)/refused" 2>/dev/null || status=$$?
 	    test "$$status" = 2 && test ! -s "$(DIR)/refused"
 	done
+
+	# The same checks run against a fresh nginx peer in the isolated lab.
+	timeout 10 $(INSPECT) "$(DIR)/prefix.pcapng" --timeline sse:18181,mqtt:19883 --where 'sse.event=progress' | \
+	  jq -es 'length==2 and .[0].service=="sse" and .[0]."sse.number"==1 and .[-1].sse_streams==1 and .[-1].sse_ended==0'
+	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --timeline sse:18181,mqtt:19883 --reorder --where 'sse.id || mqtt.topic' | \
+	  jq -es 'length==4 and .[-1].sse_events==3 and .[-1].sse_data_bytes==24 and .[-1].sse_ended==2 and .[-1].sse_stop_204==1 and .[-1].sse_discarded_tails==1 and (tostring|test("started|resumed|progress|second|forgotten")|not)'
+	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --timeline sse:18181,mqtt:19883 --tsv sse.data,sse.id,mqtt.topic --where sse.number | \
+	  tail -n+2 | cut -f7- | cmp - <(printf 'started\tfirst\t\nleft\\x0aright\tsecond\t\nresumed\tfinal\t\n')

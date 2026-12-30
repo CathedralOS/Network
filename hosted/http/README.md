@@ -245,6 +245,19 @@ code for the document and child admission. It checks the grant and
 origin, passes only data to discovery and releases the pool on every exit.
 An OK batch can contain failed requests. Check individual job results.
 
+### Ordered conditional reads
+
+Use [cache_pool.resources](../navigation/#share-a-connection-between-cache-misses)
+for browser policy. Its lower-level [conditional.run](conditional.omg)
+accepts a pinned destination and a single authorized canonical origin.
+The trusted driver checks one slot at a time. It can supply a local
+answer or select a GET with a cookie header or one typed validator.
+Only a completed transfer calls `complete`. The callback receives the
+actual request headers in `sent_fields`, with response fields in
+`policies[0].response_fields`. Return false from either callback to
+stop the group. The total timeout covers up to eight slots and cannot
+exceed five seconds. Every session is released before return.
+
 ## Pin a pool to one numeric peer
 
 Use `fetch.batch_to` or `fetch.sequence_to` with an additional first

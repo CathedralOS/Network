@@ -282,6 +282,41 @@ to require a fresh match and clear partial results on failure.
   the entire worker separately. Expiry discards the group result and
   prevents the next request.
 
+### Share a connection between cache misses
+
+For one to eight same-origin resources inside a direct pinned page,
+use [cache_pool.resources](cache_pool.omg). The selected credential
+mode must match the active page. An all-fresh list opens no socket.
+
+```omega
+let outcome: u8 = blocks? |cache_pool|::resources(
+    @mutable app, |browser|::OMIT, route, partition, grant, ca,
+    5000, reload, @mutable sheets[..count]
+);
+```
+
+A single 1–5000 ms budget covers preflight, cache lookups and exchanges.
+The first miss opens a private HTTP/1.1 or HTTP/2 session. Each later
+miss can reuse its connection, even with intervening local hits. A
+server close can require another connection to the same peer. Requests
+stay in document order, so cookie changes take effect before the next
+lookup. A fresh local body has connection ID zero. Compare IDs only
+within one group.
+
+The pool closes before return, including after a timeout. The provider
+can cancel a stalled response. Native setup and synchronous policy code
+can outlast the budget. A failed group is unusable, though completed
+reads can update cache and profile state. Use the existing
+`resources_until` adapter for a separate absolute authorization deadline.
+
+[The HTTP/2 comparison](../../tests/pinned_pool/cache.omg) repeats the
+same 23 requests covering cold loads, revalidation, eviction and sign-in
+changes. They used 23 separate connections with `cached` and 13 with
+`cache_pool`, including non-pooled sign-in calls. The
+[IPv6 HTTP/1.1 test](../../tests/pinned_pool/conditions.omg) also checks
+a local hit between an ETag validation and a Last-Modified replacement,
+plus a stalled response and an unsent sibling.
+
 ## Private same-origin subresources
 
 After a direct pinned page with `SAME_ORIGIN`, supply its credential mode
@@ -584,7 +619,7 @@ ambient proxy exclusion, a certificate for the address alone, an
 untrusted CA and rejection of a cross-origin redirect. The paired-origin
 cases also check delivery on the final connection, child refusal, trust
 and partition changes, cancellation and redirect exhaustion. The trace
-requires 75 TCP contacts and matching closes.
+requires 97 TCP contacts and matching closes.
 
 ## Independent same-origin resources
 

@@ -246,6 +246,14 @@ requests, then reports GOAWAY if further requests remain. A GOAWAY
 that excludes an already issued request also terminates the batch.
 There is no automatic fallback.
 
+[conditional.run](conditional.omg) supports the
+[ordered browser cache](../http3_browser/#share-a-connection-between-cache-misses).
+The trusted policy can satisfy a slot without a request, or select one
+coded GET with a cookie or a typed condition. The provider advances
+stream IDs only on wire reads. It checks the next URL, polls for
+control traffic and enforces a single deadline across the group.
+All-fresh groups finish without fetching randomness or opening a socket.
+
 For [response-driven groups](../http3_browser/#choose-another-group-while-the-connection-stays-open)
 the same driver reuses its socket for up to 1024 direct GETs, submitted
 in groups of at most eight. Each group gets full admission before its

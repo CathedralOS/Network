@@ -207,6 +207,32 @@ concurrent API continues to multiplex independent requests on one
 connection. Only an OK group makes the bodies usable. Always check
 their media types and integrity metadata.
 
+### Share a connection between cache misses
+
+Use [cache_pool.resources](cache_pool.omg) for one to eight same-origin
+sheets on the direct peer. Pass the active page credential mode,
+either `OMIT` or `SAME_ORIGIN`. Supply a total budget from 1 to 5000 ms.
+This budget includes the full grant check before the first lookup.
+
+```omega
+let status: u8 = blocks? |cache_pool|::resources(
+    @mutable session, |browser|::OMIT, partition, grant, ca,
+    source, peer, 5000, reload, @mutable sheets[..count]
+);
+```
+
+An all-fresh group binds no socket. The first miss opens the connection.
+Each later miss receives the next HTTP/3 request stream ID, including
+when local hits intervene. The browser processes representations and
+cookie changes in document order. A conditional replacement can update
+one entry without affecting the next request’s validator. The existing
+parallel discovery API remains available for independent cold requests.
+
+Use the bodies only on OK. A redirect, a missed deadline or a server
+GOAWAY preventing another GET stops delivery. Prior responses can still
+update the profile. The connection closes before return. There is no
+implicit TCP retry, automatic alternative or new address selection.
+
 ## Private same-origin subresources
 
 Use the active direct page grant and pass its credential mode before
@@ -498,17 +524,24 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli, zstd and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 157 socket bindings with
+host, Alt-Used, cookies and paths. It checks 176 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
 
 The [page cache cases](../../tests/http3_browser/cache.omg) compare
-[52 expected GETs](../../tests/http3_browser/cache.txt) against nginx.
+[83 expected GETs](../../tests/http3_browser/cache.txt) against nginx.
 They check an IDNA alias, gzip, query separation, fresh hits, reload,
 Age, date and tag validators, changed representations, duplicate Vary
 lines, wildcard refusal and cookie invalidation. A changed tag on 304 discards the old body. An
 unauthorized route and invalid request fields cannot bind a socket.
+
+The [cache stream check](../../tests/http3_browser/conditions.awk)
+compares both modes for the same 24 requests. The separate mode used
+24 connections. The pooled mode used 14, including the unpooled sign-in
+and mode changes. An additional pair of visits interleaves local reads
+with date and ETag checks on streams 0 and 4. A retiring server sends
+GOAWAY with the first reply. Its second URL must remain unsent.
 
 The [two-origin transcript](../../tests/http3_browser/paired.txt) uses
 the same path and query on two servers with distinct ETags. Only local
@@ -542,7 +575,7 @@ The [response timer cases](../../tests/http3_browser/deadlines.omg) use
 a rate-limited response and a short sibling. With one stream permitted
 the peer receives the sibling only after cancellation releases credit.
 The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
-zero. Both stream limits require all 157 sockets to close.
+zero. Both stream limits require all 176 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)

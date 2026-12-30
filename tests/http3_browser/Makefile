@@ -14,7 +14,7 @@ check:
 peers:
 	@umask 077; d=$$(mktemp -d "$$PWD/build/http3_browser/peer.XXXXXXXX"); pid=""; \
 	  cleanup() { if [[ -n $$pid ]]; then kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; fi; rm -rf "$$d"; }; \
-	  trap cleanup EXIT; cp tests/http3_browser/{peer.conf,cache.txt,paired.txt,transfer.txt,expected.txt,resources.txt,content.txt,streams.awk,sites.awk,document.awk,ordered.awk,pool.awk} "$$d"; cd "$$d"; \
+	  trap cleanup EXIT; cp tests/http3_browser/{peer.conf,cache.txt,paired.txt,transfer.txt,expected.txt,resources.txt,content.txt,streams.awk,conditions.awk,sites.awk,document.awk,ordered.awk,pool.awk} "$$d"; cd "$$d"; \
 	  sed -i '/^http {/a\    http3_max_concurrent_streams $(CREDIT);' peer.conf; \
 	  if [[ -n "$(STREAM_IDS)" ]]; then sed -i 's/^error_log stderr;/error_log quic-debug.log debug;/' peer.conf; fi; \
 	  printf '0123456789ABCDEF%.0s' {1..8193} >upload; printf 012 >>upload; mkdir -p public/transfer; head -c 131091 /dev/zero >public/transfer/download; \
@@ -47,6 +47,7 @@ peers:
 	  awk '$$4 ~ /^\/asset\/[a-h]$$/ { if (seen && seen!=$$1) exit 1; seen=$$1 }' resources.log; \
 	  awk 'NR==1 { port=$$1 } NR<=2 { if ($$1!=port) exit 1; paths[$$4]++ } NR==3 && $$4!="/time/slow" {exit 1} END { if (NR!=3 || paths["/time/ready"]!=1 || paths["/time/slow"]!=1) exit 1 }' time.log; \
 	  if [[ -n "$(STREAM_IDS)" && "$(CREDIT)" = 1 ]]; then grep -F 'STOP_SENDING id:0x0 err:0x10c' quic-debug.log; fi; \
+	  awk -v debug="$(STREAM_IDS)" -f streams.awk -f conditions.awk "$${debug_log[@]}" cache-streams.log; \
 	  awk -v debug="$(STREAM_IDS)" -f streams.awk -f document.awk "$${debug_log[@]}" bundle.log; \
 	  awk -v debug="$(STREAM_IDS)" -f streams.awk -f sites.awk "$${debug_log[@]}" sites.log; \
 	  awk -v debug="$(STREAM_IDS)" -f streams.awk -f ordered.awk "$${debug_log[@]}" pages.log retire.log; \
@@ -60,8 +61,8 @@ trace: check
 	for log in build/http3_browser/network-{1,128}.log; do \
 	  if grep -E 'connect\(.*sa_family=AF_INET' "$$log"; then exit 1; fi; \
 	  if grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' "$$log" | grep -Ev 'sin_port=htons\(3544[89]\).*inet_addr\("127.0.0.[12]"\)'; then exit 1; fi; \
-	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 157; \
-	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 157) }' "$$log"; \
+	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 176; \
+	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 176) }' "$$log"; \
 	done
 
 .PHONY: streams
