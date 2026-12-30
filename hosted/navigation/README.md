@@ -175,6 +175,12 @@ request URI, cookie omission and deletion of a rule mid-sequence.
 
 ## Authenticated streaming requests
 
+For [QUIC transfers](../http3_browser/#binary-transfers), use the HTTP/3
+adapter with its own extended-root profile. Both adapters share the
+authorization and response commit logic here. The low-level extended-root
+entry points require exclusive access from a trusted transport and an
+authenticated, complete response before committing state.
+
 Use [stream.omg](stream.omg) with the same private Browser for same-site,
 same-origin GET, POST and PUT. Each call has one fresh HTTPS connection,
 with optional numeric pinning. Supply the granted method and the exact

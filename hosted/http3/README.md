@@ -141,6 +141,15 @@ and a partial send never triggers a retry. Check the aggregate outcome
 before inspecting child slots. See [the browser caller](../http3_browser/document.omg)
 for the policy, parser and result contract.
 
+## Authenticated binary requests
+
+Use the [browser adapter](../http3_browser/#binary-transfers) to send
+or receive a binary stream under an origin and method grant. The adapter
+owns credential policy and filters response metadata. Its lower-level
+`fetch.transfer` boundary accepts preselected cookies and raw authenticated
+fields. Keep that boundary private to trusted code. The existing batch
+`upload` and `stream` APIs keep their pure producer and consumer contracts.
+
 ## Incremental delivery and cancellation
 
 Use `stream::<State, Sink>` with the same arguments as batch, replacing

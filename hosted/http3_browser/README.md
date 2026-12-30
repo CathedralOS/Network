@@ -61,6 +61,51 @@ the partition's HSTS rules. `revoke` permanently disables the session.
 Rotate the whole Session on login, network, trust or partition changes,
 even if the CA path stays the same.
 
+## Binary transfers
+
+Use [transfer.transfer](transfer.omg) for a same-origin GET, POST or PUT
+with filtered response metadata and bounded callbacks. Each call owns
+one new connection to the exact origin port. Supply a separate grant
+for the source interface, numeric peer, origin, method, normalized path
+with query and any upload content. Verify the path against the effective
+URL after IDNA and HSTS. Never derive permission from untrusted input.
+
+```omega
+let limits: |binary|::Options = |binary|::Options {
+    method: |h3|::PUT, upload_length: 131091, max_response: 65536,
+    total_ms: 5000, response_ms: 4000
+};
+let result: |stream|::Result = blocks? |binary|::transfer::<Input, State, provide, publish>(
+    @mutable session, |browser|::SAME_ORIGIN, partition,
+    origin, granted_method, "/upload", address, ca, local, peer,
+    limits, @mutable input, @mutable state
+);
+```
+
+- `total_ms` bounds the connection including the handshake (1–300000).
+  `response_ms` starts at request submission and includes upload time.
+  It must be positive and at most the total budget. Synchronous callbacks
+  must enforce their own time bounds. Give them only the services needed
+  by the trusted application.
+- GET requires a zero length. POST and PUT require 1 byte through
+  256 MiB. Writes send the authorized Origin, a fixed Content-Length and
+  application/octet-stream. The [producer](../http/streaming/source.omg)
+  receives the exact offset and a borrowed window of at most 4096 bytes.
+  Return the initialized length or zero to cancel.
+- All requests specify identity coding. The [sink](../navigation/stream.omg)
+  receives a 2xx status and optional Content-Type with empty bytes, then
+  borrowed spans of up to 2048 bytes. Return false to cancel. Redirects,
+  non-2xx statuses, any Content-Encoding and ambiguous singleton headers
+  stop delivery before the first callback. Set `max_response` to a positive
+  byte count up to 16 MiB.
+- Check navigation `outcome` and HTTP/3 `transport` before trusting the
+  result. Earlier spans may have reached the sink even after cancellation,
+  timeout or another failure. A write can have taken effect. There is no
+  retry, replay, alternate service or redirect handling on this path.
+  The [shared browser policy](../navigation/#authenticated-streaming-requests)
+  commits cookies and HSTS only on success. OMIT suppresses cookie selection
+  and storage. Use SAME_ORIGIN only with a same-site caller.
+
 ## Content decoding
 
 The browser asks for `gzip, deflate, br` and accepts an unencoded body
@@ -172,16 +217,24 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 36 socket bindings with
+host, Alt-Used, cookies and paths. It checks 48 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
+
+The [transfer cases](../../tests/http3_browser/transfer.omg) compare
+131091-byte uploads byte for byte with nginx request files. A loopback
+TCP upstream inside the nginx fixture waits for the full body. The client
+uses only UDP. The [request transcript](../../tests/http3_browser/transfer.txt)
+checks cookie scope, coding, method and exact write counts for 307 and 421.
+A cancelled producer, cancelled reader, timeout, invalid response fields
+and over-budget reply all leave the prior cookie intact.
 
 The [response timer cases](../../tests/http3_browser/deadlines.omg) use
 a rate-limited response and a short sibling. With one stream permitted
 the peer receives the sibling only after cancellation releases credit.
 The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
-zero. Both stream limits require all 36 sockets to close.
+zero. Both stream limits require all 48 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)
