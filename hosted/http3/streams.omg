@@ -1,0 +1,179 @@
+// Submit one request per client stream. Check every event against its assigned body range.
+use {omega}/language/core/collections/slice.omg;
+use {network_http}/response_fields.omg as fields;
+use {network_url}/target.omg as url;
+use model.omg;
+use provider.omg;
+
+const EVENT_HEADERS: u32 = 0;
+const EVENT_DATA: u32 = 1;
+const EVENT_FINISHED: u32 = 2;
+
+domain u64::StreamIndex requires self < 8u64;
+
+machine start(
+    connection: @mutable |model|::Connection
+) -> bool8 {
+    let settings: u64 = |provider|::Provider::settings();
+    match settings != 0 {
+        true -> {
+            |provider|::Provider::max_fields(settings, 32768);
+            connection.http = |provider|::Provider::session(connection.quic, settings);
+            |provider|::Provider::free_settings(settings);
+        },
+        false -> {}
+    };
+    connection.http != 0 && issue(connection, 0)
+}
+
+machine issue(
+    connection: @|model|::Connection,
+    stream_index: u64
+) -> bool8
+    terminates by 8u64 -| stream_index
+{
+    let sent: bool8 = stream_index < connection.count && stream_index < 8 && submit(connection, @connection.streams[stream_index].target, stream_index);
+    transition {
+        stream_index >= 8 || !sent -> false,
+        stream_index +| 1 == connection.count -> true,
+        _ -> issue(connection, stream_index + 1)
+    }
+}
+
+machine submit(
+    connection: @|model|::Connection,
+    target_url: @|url|::Target,
+    stream_index: u64
+) -> bool8
+    requires stream_index in StreamIndex
+{
+    let method: [u8; 7] = ":method";
+    let get_value: [u8; 3] = "GET";
+    let scheme: [u8; 7] = ":scheme";
+    let tls: [u8; 5] = "https";
+    let authority: [u8; 10] = ":authority";
+    let path: [u8; 5] = ":path";
+    let headers: [u64; 16] = [
+        address_of(@method) as u64,
+        7,
+        address_of(@get_value) as u64,
+        3,
+        address_of(@scheme) as u64,
+        7,
+        address_of(@tls) as u64,
+        5,
+        address_of(@authority) as u64,
+        10,
+        address_of(@target_url.authority) as u64,
+        target_url.authority_length,
+        address_of(@path) as u64,
+        5,
+        address_of(@target_url.path) as u64,
+        target_url.path_length
+    ];
+    |provider|::Provider::request(connection.http, connection.quic, @headers, 4, 1) == ((stream_index *| 4) as i64)
+}
+
+machine events(
+    connection: @mutable |model|::Connection,
+    body: @mutable [u8],
+    fuel: u64
+) -> u8
+    terminates by fuel
+{
+    mutable event: u64;
+    let stream: i64 = |provider|::Provider::next_event(connection.http, connection.quic, @mutable event);
+    let status: u8 = match stream >= 0 && event != 0 {
+        true -> {
+            let kind: u32 = |provider|::Provider::event_type(event);
+            let stream_id: u64 = stream as u64;
+            // Client bidirectional stream IDs are 0, 4, 8, ...
+            let stream_index: u64 = stream_id / 4;
+            let result: u8 = match {
+                stream_id % 4 != 0 || stream_index >= connection.count || stream_index >= 8 -> |model|::PROTOCOL,
+                connection.streams[stream_index].response.outcome != 0 -> |model|::PROTOCOL,
+                kind == EVENT_HEADERS -> headers(@mutable connection.streams[stream_index], event),
+                kind == EVENT_DATA && connection.streams[stream_index].response.status >= 200 -> payload(connection, body, stream_index),
+                kind == EVENT_FINISHED && |fields|::complete(@connection.streams[stream_index].section, connection.streams[stream_index].response.length) -> {
+                    connection.streams[stream_index].response.outcome = |model|::OK;
+                    connection.finished = connection.finished +| 1;
+                    match connection.finished == connection.count {
+                        true -> |model|::OK,
+                        false -> 0
+                    }
+                },
+                _ -> |model|::PROTOCOL
+            };
+            |provider|::Provider::free_event(event);
+            result
+        },
+        false -> |model|::PROTOCOL
+    };
+    transition {
+        stream == -1 -> 0,
+        status != 0 -> status,
+        fuel == 0 -> |model|::LIMIT,
+        _ -> events(connection, body, fuel - 1)
+    }
+}
+
+machine payload(
+    connection: @mutable |model|::Connection,
+    body: @mutable [u8],
+    stream_index: u64
+) -> u8
+    requires stream_index in StreamIndex
+{
+    let start: u64 = connection.streams[stream_index].offset;
+    let end: u64 = connection.streams[stream_index].end;
+    let status: u8 = match start <= end && end <= body.length {
+        true -> drain(connection.http, connection.quic, stream_index *| 4, @mutable connection.streams[stream_index], @mutable body[start..end], 1024),
+        false -> |model|::LIMIT
+    };
+    status
+}
+
+machine headers(
+    stream: @mutable |model|::Stream,
+    event: u64
+) -> u8 {
+    mutable state: |fields|::Section;
+    let code: i32 = |provider|::Provider::headers::<|provider|::Reader::observe>(event, @mutable state);
+    let status: u8 = match {
+        code != 0 || state.status < 100 || state.status == 101 || stream.response.status != 0 -> |model|::PROTOCOL,
+        state.status < 200 -> 0,
+        _ -> {
+            stream.section = state;
+            stream.response.status = state.status;
+            0
+        }
+    };
+    status
+}
+
+machine drain(
+    http: u64,
+    quic: u64,
+    stream_id: u64,
+    stream: @mutable |model|::Stream,
+    body: @mutable [u8],
+    fuel: u64
+) -> u8
+    terminates by fuel
+{
+    mutable chunk: [u8; 16384];
+    let size: i64 = |provider|::Provider::body(http, quic, stream_id, @mutable chunk, 16384);
+    let chunk_length: u64 = match size > 0 {
+        true -> size as u64,
+        false -> 0
+    };
+    let offset: u64 = stream.response.length;
+    let copied: bool8 = chunk_length > 0 && chunk_length <= 16384 && |slice|::copy_bytes_range(@chunk[..], body, 0, offset, chunk_length);
+    stream.response.length = offset +| chunk_length;
+    transition {
+        size == -1 -> 0,
+        size <= 0 -> |model|::PROTOCOL,
+        !copied || fuel == 0 -> |model|::LIMIT,
+        _ -> drain(http, quic, stream_id, stream, body, fuel - 1)
+    }
+}

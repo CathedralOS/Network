@@ -1,0 +1,225 @@
+// One set of handles per run. Release handles even if setup stops before connect.
+use {network_tls_guard}/guard.omg;
+use model.omg;
+use provider.omg;
+
+data Channel {
+    context: u64;
+    session: u64;
+    socket: u64;
+    token: u64;
+    queue: u64;
+    closing: bool8;
+    result: |model|::Result;
+    request: u64;
+    database: u64;
+    timer: u64;
+    pulse: u64;
+}
+
+machine open_channel(
+    channel: @mutable Channel,
+    uri: @[u8; 8192],
+    origin: @[u8; 268],
+    anchors: @[u8; 4096],
+    timeout_ms: u32
+) -> u8
+    terminates?
+{
+    |provider|::Native::push(channel.context);
+    let method: [u8; 8] = [71, 69, 84, 0, 0, 0, 0, 0];
+    channel.request = |guard|::message(@method, uri);
+    channel.session = |provider|::Native::session();
+    channel.token = |provider|::Native::token();
+    channel.queue = |provider|::Native::queue();
+    channel.timer = |provider|::Native::timer(timeout_ms);
+    channel.pulse = |provider|::Native::timer(50);
+    channel.database = match anchors[0] == 0 {
+        true -> 0,
+        false -> |provider|::Native::database(anchors, 0)
+    };
+    let ready: bool8 = channel.request != 0 && channel.session != 0 && channel.token != 0 && channel.queue != 0 && channel.timer != 0 && channel.pulse != 0
+        && (anchors[0] == 0 || channel.database != 0);
+    let status: u8 = match ready {
+        false -> |model|::FAILED,
+        true -> {
+            |provider|::Native::proxy(channel.session, 0);
+            |provider|::Native::flags(channel.request, 18);
+            match channel.database != 0 {
+                true -> |provider|::Native::trust_store(channel.session, channel.database),
+                false -> {}
+            };
+            |provider|::Native::callback::<|provider|::Deadline::fire>(channel.timer, channel.token, 0);
+            |provider|::Native::callback::<|provider|::Ticker::fire>(channel.pulse, channel.queue, 0);
+            match |provider|::Native::attach(channel.timer, channel.context) == 0 {
+                true -> |model|::FAILED,
+                false -> {
+                    let opened: u8 = connect(channel, origin);
+                    // Keep ticks out of the queue until connect has consumed its completion.
+                    match {
+                        opened != |model|::OK -> opened,
+                        |provider|::Native::attach(channel.pulse, channel.context) == 0 -> |model|::FAILED,
+                        _ -> |model|::OK
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+machine connect(
+    channel: @mutable Channel,
+    origin: @[u8; 268]
+) -> u8
+    terminates?
+{
+    |provider|::Native::start::<|provider|::CompletionHandler::ready>(channel.session, channel.request, origin, 0, 0, channel.token, channel.queue);
+    // Always finish the async operation, including cancellation.
+    let result: u64 = completion(channel);
+    channel.socket = |provider|::Native::finish(channel.session, result, 0);
+    drop(result);
+    let status: u8 = match {
+        |provider|::Native::cancelled(channel.token) != 0 -> |model|::DEADLINE,
+        channel.socket == 0 || |provider|::Native::errors(channel.request) != 0 || |provider|::Native::certificate(channel.request) == 0 || |provider|::Native::status(channel.request) != 101 ->
+            |model|::FAILED,
+        _ -> |model|::OK
+    };
+    status
+}
+
+machine completion(
+    channel: @Channel
+) -> u64
+    terminates?
+{
+    let result: u64 = |provider|::Native::take(channel.queue);
+    match result == 0 {
+        true -> {
+            _ = |provider|::Native::step(channel.context, 1);
+        },
+        false -> {}
+    };
+    transition result == 0 {
+        true -> completion(channel),
+        false -> result
+    }
+}
+
+machine release(
+    channel: @Channel
+)
+    terminates?
+{
+    stop(channel.timer);
+    stop(channel.pulse);
+    match channel.socket != 0 && |provider|::Native::state (channel.socket) != |provider|::SOCKET_CLOSED {
+        true -> shutdown(channel),
+        false -> {}
+    };
+    drop(channel.socket);
+    drop(channel.request);
+    drop(channel.session);
+    drop(channel.database);
+    drop(channel.token);
+    match channel.queue != 0 {
+        true -> {
+            drain(channel.queue);
+            |provider|::Native::free_queue(channel.queue);
+        },
+        false -> {}
+    };
+    |provider|::Native::pop(channel.context);
+    |provider|::Native::free_context(channel.context);
+}
+
+// Give async TLS shutdown a bounded chance to complete, even when the
+// application cancelled or the original timer already fired.
+machine shutdown(
+    channel: @Channel
+)
+    terminates?
+{
+    match |provider|::Native::state (channel.socket) == |provider|::SOCKET_OPEN {
+        true -> {
+            |provider|::Native::close(channel.socket, 1001, 0);
+        },
+        false -> {}
+    };
+    let timer: u64 = |provider|::Native::timer(150);
+    let token: u64 = |provider|::Native::token();
+    match timer != 0 && token != 0 {
+        true -> {
+            |provider|::Native::callback::<|provider|::Deadline::fire>(timer, token, 0);
+            match |provider|::Native::attach(timer, channel.context) != 0 {
+                true -> {
+                    finish_close(channel, token);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    stop(timer);
+    drop(token);
+}
+
+machine finish_close(
+    channel: @Channel,
+    token: u64
+)
+    terminates?
+{
+    let more: bool8 = |provider|::Native::state (channel.socket) != |provider|::SOCKET_CLOSED && |provider|::Native::cancelled(token) == 0;
+    match more {
+        true -> {
+            _ = |provider|::Native::step(channel.context, 1);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> finish_close(channel, token),
+        false -> {}
+    }
+}
+
+machine stop(
+    timer: u64
+) {
+    match timer != 0 {
+        true -> {
+            |provider|::Native::destroy(timer);
+            |provider|::Native::free_timer(timer);
+        },
+        false -> {}
+    };
+}
+
+machine drop(
+    object: u64
+) {
+    match object != 0 {
+        true -> {
+            |provider|::Native::drop(object);
+        },
+        false -> {}
+    };
+}
+
+machine drain(
+    queue: u64
+)
+    terminates?
+{
+    let tag: u64 = |provider|::Native::take(queue);
+    match |provider|::has_payload(tag) {
+        true -> {
+            |provider|::Native::free_bytes(|provider|::Native::take(queue));
+        },
+        false -> {}
+    };
+    transition tag != 0 {
+        true -> drain(queue),
+        false -> {}
+    }
+}

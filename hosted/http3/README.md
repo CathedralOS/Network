@@ -1,5 +1,13 @@
 # HTTP/3 over QUIC v1
 
+Start at [fetch.omg](fetch.omg). Both single-request calls enter `batch`,
+which checks the grant and assigns non-overlapping body ranges before
+opening the UDP socket. [addresses.omg](addresses.omg) handles route
+admission and native address layout. [transport.omg](transport.omg)
+owns QUIC setup, datagram exchange, timeouts and teardown. Follow
+[streams.omg](streams.omg) for request submission, response fields and
+body reads, or [provider.omg](provider.omg) for the native ABI.
+
 This optional Linux x86-64 package serves one to eight concurrent authenticated GETs. Omega
 chooses the authority, runs the datagram loop, drives timeouts and validates
 the decoded response. Cloudflare quiche 0.30.2 supplies QUIC, HTTP/3, QPACK
