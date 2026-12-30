@@ -96,7 +96,7 @@ build/inspect/inspect tests/replay/dns.pcap --dns
 build/inspect/inspect tests/replay/dns.pcap --dns --where dns.answer.ttl
 ```
 
-**This mode exports DNS question names.** Use it on captures authorized
+**Plain `--dns` exports DNS question names.** Use it on captures authorized
 for inspecting DNS metadata. It emits a JSON row for each packet selected
 by the UDP port 53 heuristic. Case and label boundaries survive export.
 Within a label only ASCII letters, digits, hyphen and underscore appear
@@ -123,22 +123,33 @@ reassembly, TCP DNS or encrypted DNS transports.
 
 ## Response latency
 
-Use `--latency` with `--decode http` or `--decode dns` to measure
-the elapsed time between request and final response completion.
-HTTP measures the entire transfer, including any response body.
-DNS here means length-prefixed messages over TCP. Filter before
-aggregation to isolate a service, flow or response class.
+Use `--latency` to measure the elapsed time between request and final
+response completion. HTTP measures the entire transfer, including any
+response body. Use `--decode dns PORT` for length-prefixed messages over
+TCP and `--dns` for UDP port 53. Filter before aggregation to isolate
+a service, flow or response class.
 
 ```sh
 build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --latency --where 'http.response.code=200'
 build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --latency
 build/inspect/inspect tests/differential/tcp-dns.pcap --follow 1 --large --decode dns --latency --where 'dns.time>=1.5'
+build/inspect/inspect tests/differential/joins.pcap --dns --latency
+build/inspect/inspect tests/replay/dns.pcap --dns --latency --flows 512 --where 'dns.flags.response=true && flow.reverse=true'
 ```
 
 The first capture has two successful responses. Its p50 is 45.339 ms
-at packet 6. Its p95 and p99 are 46.356 ms at packet 11. The DNS
-example has replies after one and two seconds. The last command
+at packet 6. Its p95 and p99 are 46.356 ms at packet 11. The TCP DNS
+example has replies after one and two seconds. The replay command
 keeps only packet 6, the slower reply.
+
+The UDP example in `joins.pcap` has three timed replies and one unmatched
+answer. The p50 is 5 ms in packet 7. UDP latency output omits question
+names. Its final `dns_udp_summary` counts all observed messages by
+outcome and the number selected. An untracked tuple produces a resource
+limit exit. The last command selects one response while the hidden
+question still supplies its request time. `--flows` sizes the original
+packet index. The [DNS correlation limits](#dns-questions-and-response-times)
+apply independently.
 
 - A `latency_bucket` row reports the observed `low` and `high` durations
   as decimal seconds, their packet numbers, the count in that bucket
@@ -156,8 +167,9 @@ keeps only packet 6, the slower reply.
 The [histogram](../../../analysis/statistics/README.md#response-latency)
 uses fixed memory. It groups two significant digits per bucket,
 retains exact clock precision at both ends and separates zero from
-positive sub-femtosecond delays. Use `--tsv http.time` or
-`--tsv dns.time` to export individual samples.
+positive sub-femtosecond delays. For individual samples, use
+`--tsv http.time` or `--tsv dns.time` with TCP stream decoding.
+For UDP use the `delta_ticks` and `resolution` fields from `--dns`.
 
 ## Field value counts
 
