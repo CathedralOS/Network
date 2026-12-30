@@ -247,3 +247,6 @@ build/inspect/inspect tests/differential/quic.pcap --tsv 'quic.version[1]@offset
 
 The output retains the long-header evidence when a trailing short header
 prevents further decoding. This mode has no connection keys or plaintext.
+
+For individual headers, custom UDP ports and time to first server reply,
+see [matching QUIC attempts](quic.md).

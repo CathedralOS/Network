@@ -291,6 +291,11 @@ compare:
 include tests/differential/quic.mk
 compare: quic
 
+.PHONY: quic-flight
+compare: quic-flight
+quic-flight:
+	$(MAKE) -s -f tests/differential/quic-flight.mk check
+
 include tests/differential/clock.mk
 compare: clocks
 

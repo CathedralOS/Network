@@ -21,6 +21,7 @@ schema have different meanings. For example, event ID 512 identifies
 `http2.wire_length` at ordinal 254. Only registered IDs have storage.
 Enumerate `1..COUNT` inclusive in [event_schema.omg](event_schema.omg)
 with `at(ordinal)`. The inverse `ordinal(id)` returns zero for missing IDs.
+Read a numeric value during enumeration with `value_at(@fields, ordinal)`.
 The public spelling and profile come from `name(id)` and `family(id)`.
 
 ```omega
@@ -53,8 +54,8 @@ let stored: |event|::Value = |schema|::get(@fields, id);
   ID to get a byte value.
 * Existing zero-initialized locals and literals with a `..` tail work
   unchanged. Exhaustive literals need `Detail.extended` (zero for byte IDs)
-  and `Fields.additional` (zero-initialized). The latter adds 48 bytes per
-  event on x86-64 for the five additional fields. Code reading compiled
+  and `Fields.additional` (zero-initialized). The latter adds 320 bytes per
+  event on x86-64 for the 35 additional fields. Code reading compiled
   `Term.observed` or `reference.Operand.observed` directly should use
   `u16` locals.
 
