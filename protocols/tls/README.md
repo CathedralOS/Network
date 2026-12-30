@@ -15,6 +15,29 @@ does not identify the protocol negotiated by peers.
 Complete describes framing only. This library neither authenticates records
 nor inspects encrypted payloads. See [provider decisions](../../docs/encrypted-transports.md).
 
+## Visible alerts and ChangeCipherSpec
+
+[control.omg](control.omg) requires aligned records from the beginning
+of a sender. Keep a Tracker per direction. Feed each payload chunk in
+order and call `finish` once per complete record, including application
+data. Report a visible TLS 1.3 ServerHello through the final argument.
+A HelloRetryRequest does not set this flag. Do not start a tracker in
+the middle of an existing session.
+
+| Evidence status | Meaning |
+| --- | --- |
+| 0 | Another type of record |
+| VISIBLE (1) | One two-byte alert with level 1 or 2, or the single-byte CCS marker 1 |
+| OPAQUE (2) | A transition makes cleartext interpretation unsafe |
+| OTHER_LAYOUT (3) | Noncanonical payload size, including multiple or fragmented alerts |
+| INVALID (4) | Bad alert level, CCS value or incomplete payload |
+
+A CCS record closes the visible window for that direction even if its
+marker was malformed. Application data does the same. A TLS 1.3 server
+can send its compatibility CCS after ServerHello. Alerts after that
+hello stay opaque. Unknown alert descriptions retain their wire values
+on a visible alert. These observations cannot authenticate a peer.
+
 ## Plaintext hello fields
 
 Pass the contiguous Handshake bytes (four-byte handshake header followed

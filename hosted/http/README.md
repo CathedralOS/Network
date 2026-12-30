@@ -309,6 +309,11 @@ pinned peer and omits credentials. Its consumer sees unfiltered metadata.
 Use the [streaming CORS entry](../cors/#streaming-anonymous-responses)
 for browser delivery. Keep both transport operations private.
 
+Only the anonymous streaming GET accepts the fixed Range and optional
+If-Range fields. It requests identity coding. Use the
+[interval adapter](../cors/#read-one-interval) to authorize each range,
+check preflight, validate the returned interval and enforce the byte count.
+
 The separate `stream_anonymous_put` primitive takes independent PUT
 and OPTIONS permissions. It sends either OPTIONS with the PUT request
 method and `content-type` field name, or a bounded binary PUT.

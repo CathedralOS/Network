@@ -310,3 +310,8 @@ The [inspector guide](../../tools/inspect/guides/packets.md#packet-diagnostics)
 covers codes, byte offsets and the limits of checksum inference. The
 [external schema tests](../../tests/schema/tests.omg) read the severity
 numbers through reflection. No packet slice or host service is needed.
+
+Call `tally` once per selected packet, including packets with no findings.
+Start with zeroed Totals. The 16 counters are indexed by diagnostic code.
+Slot zero is reserved. The [protobuf summary](../../tools/inspect/expert.proto)
+emits the nonzero counters in code order.
