@@ -151,8 +151,9 @@ The [filter index](../views/selection.omg) numbers TCP and UDP independently
 from zero in file order before packet selection. It uses the same
 [identity rules](../../../analysis/conversations/) as unfiltered listing.
 Changing the capture, for example by exporting a subset, can renumber
-streams. A filter using these keys allocates an additional 4096-entry
-index only during the input scan. Untracked frames lack all four keys.
+streams. A packet query using these keys allocates an index with space
+for 4096 conversations by default. Frames outside the transport profile
+lack all four keys.
 The CLI rejects these keys for `--reassemble`, which emits reconstructed
 datagrams without a corresponding original transport observation.
 
@@ -160,6 +161,25 @@ If that index fills, the inspector continues matching retained flows.
 It excludes every packet of an omitted flow even for negated expressions,
 reports the omission on standard error and exits 4 after writing retained
 results. Treat such output, including `--capture`, as incomplete.
+
+### Size the flow index
+
+Use `--flows N` before `--where` when a packet filter or column needs
+between 1 and 1048576 original conversations. For example, keep the
+original stream numbers when exporting only reverse traffic.
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/application.pcap --tsv tcp.stream,flow.first --flows 8192 --where 'flow.reverse=true'
+build/inspect/inspect tools/inspect/fixtures/application.pcap --values tcp.stream --capacity 256 --flows 8192 --where 'flow.reverse=true'
+```
+
+The second command reserves space for 256 distinct selected values and
+8192 original conversations. The two limits are independent. A failed
+allocation returns 4 before any heading or record is written. For
+`--capture` this budget applies before writing the subset. DNS transaction
+and selected endpoint tables retain their own bounds. For the conversation
+listing use [`--conversations --capacity N`](tcp.md). Event decoders and
+single-stream replay manage their own state.
 
 ## DNS question and answer filters
 
@@ -220,7 +240,7 @@ Use `!frame.time_epoch` to select untimed packets.
 
 Flow columns alone enable the unfiltered conversation index. A combined
 flow filter and projection share a single observation per packet. The
-4096-conversation limit and exit 4 apply to both. An untracked over-limit
+chosen conversation limit and exit 4 apply to both. An untracked over-limit
 flow contributes no output row.
 
 | Wire-column form | Result |
