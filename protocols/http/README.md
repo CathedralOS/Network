@@ -160,6 +160,12 @@ preflight and GET fields. There is no method or credential selection at
 this layer. The [CORS client](../../clients/cors/) decides when a
 preflight is required and when to expose a response.
 
+For an anonymous streamed GET, `valid_stream` permits one strong
+printable ASCII If-None-Match value with OPTIONS authorization. A
+conditional GET cannot also set a range, extra author fields or an
+opaque origin. The [refresh path](../../hosted/cors/#revalidate-an-anonymous-get)
+holds the exposed ETag and verifies the fresh preflight.
+
 The `binary_put` check accepts only the `content-type` preflight name
 with an empty body or an actual binary upload of 1 to 65,536 bytes.
 [The browser adapter](../../hosted/cors/#send-one-binary-put) owns
