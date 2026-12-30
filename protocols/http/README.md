@@ -20,6 +20,14 @@ validator is ineligible. The checks reject lists and `*`. They leave
 field cardinality, size limits and association with a particular
 representation to the caller.
 
+Use [date.timestamp](date.omg) for IMF-fixdate validators from 1970
+through 9999. It returns UTC seconds since the Unix epoch. Invalid
+calendar days, inconsistent weekdays, leap seconds and obsolete
+formats return `date.INVALID`. Cache age is a separate policy decision.
+[request_fields.valid_condition](request_fields.omg) checks a single
+printable date or entity tag for a private conditional GET. An empty
+value requests an unconditional GET.
+
 ## Streaming an entity as it arrives
 
 For a long-lived body, keep only the opening header and the current

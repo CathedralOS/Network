@@ -38,13 +38,15 @@ The browser prepares text URLs with IDNA, applies HSTS, checks the exact
 origin and selects outgoing cookies before contact. An approved
 alternative changes the UDP port and adds Alt-Used. SNI, certificate
 verification and :authority retain the original DNS identity. There is
-no system DNS, automatic fallback, redirect following or response cache.
+no system DNS, automatic fallback or redirect following. Ordinary
+`visit` bypasses the [private page cache](#cache-one-pinned-page).
 
 Check `outcome` first. Only navigation OK exposes `bytes[..page.length]`.
 Check the HTTP status separately. REDIRECT returns a newly authorized
 target and requires a fresh grant and hop budget to continue. The
 `transport` code reports the underlying HTTP/3 result, or zero when
-preparation failed locally. A completed redirect response can change
+preparation failed locally or a fresh cache hit avoided transport.
+A completed redirect response can change
 cookies and HSTS even when its destination is refused. A failed TLS
 handshake, incomplete body, unsupported coding or limit cannot commit
 those updates.
@@ -75,6 +77,39 @@ The live session and its grants stay private.
 the partition's HSTS rules. `revoke` permanently disables the session.
 Rotate the whole Session on login, network, trust or partition changes,
 even if the CA path stays the same.
+
+## Cache one pinned page
+
+Use [cached_page](session.omg) to revisit a single document on the
+original UDP port. Supply the canonical origin, absolute CA path, source
+address and a [numeric peer](../../clients/racing/race.omg) with a
+nonzero grant identifier and the origin port. Each network hop opens
+its own connection. The caller approves each redirect separately.
+
+```omega
+let result: |quic|::Result = blocks? |quic|::cached_page(
+    @mutable app, mode, partition, origin, ca, source, peer,
+    5000, reload, @mutable job
+);
+```
+
+- The [shared navigation cache](../navigation/#cache-one-pinned-page)
+  holds four decoded bodies in the caller's session. Browser URL parsing,
+  IDNA, HSTS and grant checks run before every lookup. A fragment is
+  excluded from the key. The path and query must match exactly.
+- Only OK publishes bytes. Check `job.page.status` separately.
+  `job.page.hit` identifies a reused representation. A fresh hit
+  still checks the decoded byte limit. A hit with `validated` set
+  means a successful conditional GET confirmed that representation.
+  Reload forces contact. Expired entries never serve as a fallback.
+- A change of numeric grant or credentials mode requires another
+  unconditional GET. Selected cookies bypass the cache and accepted
+  cookie mutations clear it. The adapter accepts no Authorization input
+  and stores neither Vary-selected nor no-store responses.
+- Keep the profile, trust file contents, local interface and login stable
+  until revocation. Do not call this API to bypass a resolver lease.
+  There is no cache option on alternative ports, signed or confirmed
+  address profiles, pooled pages or linked resource groups.
 
 ## Binary transfers
 
@@ -336,10 +371,17 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 85 socket bindings with
+host, Alt-Used, cookies and paths. It checks 109 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
+
+The [page cache cases](../../tests/http3_browser/cache.omg) compare
+[23 expected GETs](../../tests/http3_browser/cache.txt) against nginx.
+They check an IDNA alias, gzip, query separation, fresh hits, reload,
+Age, date and tag validators, changed representations and cookie
+invalidation. A changed tag on 304 discards the old body. An
+unauthorized route and invalid request fields cannot bind a socket.
 
 The [navigation cases](../../tests/http3_browser/sites.omg) and
 [peer log check](../../tests/http3_browser/sites.awk) exercise two names
@@ -368,7 +410,7 @@ The [response timer cases](../../tests/http3_browser/deadlines.omg) use
 a rate-limited response and a short sibling. With one stream permitted
 the peer receives the sibling only after cancellation releases credit.
 The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
-zero. Both stream limits require all 85 sockets to close.
+zero. Both stream limits require all 109 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)
