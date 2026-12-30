@@ -19,7 +19,7 @@ run: build-station
 	$(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk live
 
 compare: build-station
-	@for profile in timestamps repair reorder tail wide probe fallback duplicate; do
+	@for profile in timestamps repair reorder tail wide probe fallback duplicate dsack; do
 	    for family in 4 6; do
 	        $(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk live PROFILE="$$profile" IP_VERSION="$$family"
 	    done
@@ -37,7 +37,7 @@ live:
 	esac
 	test -x "$(STATION)"
 	export profile="$(PROFILE)"
-	case "$$profile" in timestamps|repair|reorder|tail|wide|probe|fallback|duplicate) ;; *) exit 2;; esac
+	case "$$profile" in timestamps|repair|reorder|tail|wide|probe|fallback|duplicate|dsack) ;; *) exit 2;; esac
 	export binary="$$(realpath "$(STATION)")" family="$(IP_VERSION)"
 	export parent="$$(readlink /proc/self/ns/net)"
 	export evidence="$$(mktemp -d "$$PWD/build/tcp-time/peer-$$family.XXXXXXXX")"
@@ -58,7 +58,7 @@ live:
 	    tail|probe|fallback|duplicate) length=$$((length - 524 + 265));;
 	esac
 	case "$$profile" in
-	    reorder|duplicate) drops=0;;
+	    reorder|duplicate|dsack) drops=0;;
 	    fallback) drops=2;;
 	    *) drops=1;;
 	esac
@@ -69,7 +69,25 @@ live:
 	        -m length --length "$$length" -m statistic --mode nth --every 1000 --packet 0 -j DROP
 	done
 	reply="EXEC:/bin/dd bs=$$request_size count=1 iflag=fullblock status=none"
-	if test "$$profile" = duplicate; then
+	dsack_received() {
+	    awk '$$1=="TcpExt:" && !field { for (column=2;column<=NF;column++) if ($$column=="TCPDSACKRecv") field=column; next }
+	         $$1=="TcpExt:" && field { print $$field; found=1; exit }
+	         END { exit !found }' /proc/net/netstat
+	}
+	if test "$$profile" = dsack; then
+	    # The SYN ACK is acknowledged with data. Pass two pure ACKs
+	    # of the Linux echo and drop the third once, after TAP capture.
+	    # Do not drop the longer ACK containing the duplicate SACK.
+	    before=$$(dsack_received)
+	    length=$$((length - 524))
+	    drops=1
+	    ack=(-i omega-lab -s "$$source" -d "$$peer" -p tcp --sport 49161 --dport 18181 --tcp-flags ALL ACK \
+	         -m length --length "$$length" -m statistic --mode nth --every 1000 --packet 0)
+	    "$$firewall" -A INPUT "$${ack[@]}" -j ACCEPT
+	    "$$firewall" -A INPUT "$${ack[@]}" -j ACCEPT
+	    "$$firewall" -A INPUT "$${ack[@]}" -j DROP
+	    reply="SYSTEM:/bin/dd bs=1313 count=1 iflag=fullblock status=none && sleep .8"
+	elif test "$$profile" = duplicate; then
 	    test "$$(cat /proc/sys/net/ipv4/tcp_dsack)" != 0
 	    # Leave room for a duplicate ACK before sending the echo.
 	    reply="SYSTEM:sleep .7; exec /bin/dd bs=1313 count=1 iflag=fullblock status=none"
@@ -100,6 +118,11 @@ live:
 	wait "$$server"
 	wait "$$station"
 	cat station.time
+	if test "$$profile" = dsack; then
+	    after=$$(dsack_received)
+	    printf 'Linux TCPDSACKRecv %s -> %s\n' "$$before" "$$after" | tee linux.log
+	    test "$$after" -eq "$$((before+1))"
+	fi
 	grep -Eq '[0-9]+/0 \(pcap:0/dumpcap:0' dump.log
 	"$$firewall" -nvxL INPUT >drops.log
 	awk -v size="$$length" -v drops="$$drops" '$$3=="DROP" {count++;if($$1!=1 || $$2!=size) bad=1} END {exit bad || count!=drops}' drops.log
@@ -107,7 +130,7 @@ live:
 	$(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk verify CAPTURE="$$evidence/$$profile.pcap" PROFILE="$$profile" IP_VERSION="$$family"
 
 replay:
-	@for profile in timestamps repair reorder tail wide probe fallback duplicate; do
+	@for profile in timestamps repair reorder tail wide probe fallback duplicate dsack; do
 	    for family in 4 6; do
 	        $(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk verify PROFILE="$$profile" \
 	            IP_VERSION="$$family" CAPTURE="tests/tcp_linux/$$profile-$$family.pcap" REPLAY=1
@@ -131,10 +154,12 @@ verify:
 	inspect --tsv tcp.src_port,tcp.dst_port,tcp.seq,tcp.ack,tcp.flags,tcp.checksum_status,tcp.header_length,tcp.options.timestamp,tcp.options.timestamp_echo,tcp.options.sack_left,tcp.payload,tcp.options.sack_right,frame.time_epoch --where tcp >"$$rows"
 	awk -v profile="$(PROFILE)" -f tests/tcp_linux/timestamps.awk "$$rows"
 	case "$(PROFILE)" in
-	    probe|fallback|duplicate)
+	    probe|fallback|duplicate|dsack)
 	        inspect --tcp --tsv tcp.options.sack.dsack_le,tcp.options.sack.dsack_re \
 	            --where tcp.options.sack.dsack >"$$rows.dsack"
-	        awk -F '\t' '$$2==18181 && $$11==1033 && $$13==1298 {print $$1 "\t" $$11 "\t" $$13}' "$$rows" >"$$rows.edges"
+	        awk -F '\t' '($$2==18181 && $$11==1033 && $$13==1298) || ($$2==49161 && $$11!="" && $$13==$$5) {
+	            print $$1 "\t" $$11 "\t" $$13
+	        }' "$$rows" >"$$rows.edges"
 	        tail -n+2 "$$rows.dsack" | cmp - "$$rows.edges";;
 	esac
 	if test "$(REPLAY)" != 1; then

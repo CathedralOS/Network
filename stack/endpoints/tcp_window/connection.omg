@@ -373,7 +373,7 @@ public machine poll(
         idle_due && connection.keepalive.sent >= connection.keepalive.policy.probes -> terminate(connection, Phase::TimedOut),
         idle_due && !connection.ack_due -> probe_idle(connection, now),
         control && (connection.control_ready || due) -> send_control(connection, now),
-        data && connection.ack_due && connection.incoming.report.count > 0 -> ack_if_needed(connection),
+        data && connection.ack_due && (connection.incoming.report.count > 0 || connection.incoming.dsack.pending) -> ack_if_needed(connection),
         close_now -> begin_close(connection, now),
         data && connection.close_requested && connection.outgoing.first == connection.outgoing.end -> probe_close(connection, now),
         data -> payload(connection, now),
@@ -519,12 +519,18 @@ machine build_segment(
         false -> connection.payload_cap as u64
     };
     let slots: u64 = (available -| extra -| 4) / 8;
-    let count: u64 = match connection.incoming.report.count > slots {
-        true -> slots,
-        false -> connection.incoming.report.count
-    };
     let selective: bool8 = connection.incoming.selective;
-    let report: bool8 = selective && flags == |tcp|::ACK && payload_size == 0 && count > 0 && count <= 4;
+    let eligible: bool8 = selective && flags == |tcp|::ACK && payload_size == 0;
+    let duplicate: bool8 = eligible && |sack|::include_duplicate(@connection.incoming.dsack, connection.incoming.report, connection.incoming.next, slots);
+    let feedback: |sack|::Report = match duplicate {
+        true -> |sack|::prepend(@connection.incoming.dsack, connection.incoming.report),
+        false -> connection.incoming.report
+    };
+    let count: u64 = match feedback.count > slots {
+        true -> slots,
+        false -> feedback.count
+    };
+    let report: bool8 = eligible && count > 0 && count <= 4;
     let base: u64 = match {
         syn && selective -> 28,
         syn -> 24,
@@ -558,7 +564,7 @@ machine build_segment(
         report && count <= 4 && base >= 32 && base <= 56 -> {
             result.bytes[20] = |options|::NOP;
             result.bytes[21] = |options|::NOP;
-            _ = |options|::sack(@mutable result.bytes[22..base], @connection.incoming.report.blocks[..count]);
+            _ = |options|::sack(@mutable result.bytes[22..base], @feedback.blocks[..count]);
         },
         header_size <= length && length <= 556 -> copy(@connection.outgoing, @mutable result.bytes[header_size..length], part.start, 0),
         _ -> {}
@@ -578,6 +584,13 @@ machine build_segment(
     result.size = match written {
         true -> length,
         false -> 0
+    };
+    match duplicate && written {
+        true -> {
+            connection.incoming.dsack.sent = connection.incoming.dsack.sent +| 1;
+            connection.incoming.dsack.pending = false;
+        },
+        false -> |sack|::discard(@mutable connection.incoming.dsack)
     };
     result.retry = part.retransmit;
     result.probe = part.probe;
@@ -797,10 +810,19 @@ machine established(
         syn_pending && repeated_syn && header.flags == |tcp|::SYN -> retry_syn(connection),
         repeated_syn && header.flags == (|tcp|::SYN | |tcp|::ACK) -> acknowledge(connection),
         (header.flags & |tcp|::ACK) == 0 || (header.flags & supported) != header.flags -> Status::Ignored,
-        !fits -> acknowledge(connection),
+        !fits -> outside(connection, header.sequence, payload.length as u32),
         syn_pending && (header.acknowledgment != connection.initial +% 1 || connection.deadline == 0 || header.sequence != connection.incoming.next) ->
             Status::Ignored,
         _ -> transfer(connection, header, extensions, payload, fin, now)
+    }
+
+    machine outside(
+        connection: @mutable Connection,
+        sequence: u32,
+        length: u32
+    ) -> Status {
+        |rx|::replay(@mutable connection.incoming, sequence, length);
+        acknowledge(connection)
     }
 
     machine retry_syn(
