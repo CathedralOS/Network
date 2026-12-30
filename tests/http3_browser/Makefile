@@ -8,7 +8,7 @@ check:
 	timeout 180 $(OMEGA) build --build-dir build/http3_browser tests/http3_browser/build.omg </dev/null
 	@umask 077; d=$$(mktemp -d "$$PWD/build/http3_browser/peer.XXXXXXXX"); pid=""; \
 	  cleanup() { if [[ -n $$pid ]]; then kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; fi; rm -rf "$$d"; }; \
-	  trap cleanup EXIT; cp tests/http3_browser/{peer.conf,expected.txt} "$$d"; cd "$$d"; \
+	  trap cleanup EXIT; cp tests/http3_browser/{peer.conf,expected.txt,resources.txt} "$$d"; cd "$$d"; \
 	  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=TestRoot -addext basicConstraints=critical,CA:true -keyout ca.key -out ca.pem; \
 	  for name in leaf other; do \
 	    identity="DNS:xn--bcher-kva.fixture.test"; if [[ $$name == other ]]; then identity=DNS:other.fixture.test; fi; \
@@ -20,11 +20,13 @@ check:
 	  code=0; G_DEBUG=fatal-warnings timeout 30 $(TRACE) ../http3_browser "$$PWD/ca.pem" </dev/null || code=$$?; \
 	  kill "$$pid"; wait "$$pid"; pid=""; \
 	  if [[ $$code != 0 ]]; then cat observed.log; exit "$$code"; fi; diff -u expected.txt observed.log; \
+	  awk '$$4 ~ /^\/asset\/[a-h]$$/ { if (seen && seen!=$$1) exit 1; seen=$$1 }' resources.log; \
+	  cut -d' ' -f2- resources.log | LC_ALL=C sort | diff -u resources.txt -; \
 	  awk '{print $$5,$$6,$$8}' group.log | LC_ALL=C sort | diff -u <(printf '/batch 200 user=first\n/batch 200 user=other\n') -
 
 trace: TRACE = strace -f -qq -e trace=bind,close,connect,sendto,sendmsg,sendmmsg -o ../network.log
 trace: check
 	! grep -E 'connect\(.*sa_family=AF_INET' build/http3_browser/network.log
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/http3_browser/network.log | grep -Ev 'sin_port=htons\(3544[89]\).*inet_addr\("127.0.0.[12]"\)'
-	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/http3_browser/network.log)" = 10
-	awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 10) }' build/http3_browser/network.log
+	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/http3_browser/network.log)" = 14
+	awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 14) }' build/http3_browser/network.log

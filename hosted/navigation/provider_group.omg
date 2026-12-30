@@ -1,0 +1,143 @@
+// Trusted resources provider. Snapshot the entire group before dispatch,
+// privately stage complete responses and only then commit in input order.
+use {network_hosted_http}/fetch.omg;
+use {network_http}/metadata.omg;
+use {omega}/language/core/collections/slice.omg;
+use browser.omg;
+use group.omg;
+use model.omg;
+use policy.omg;
+use provider.omg;
+
+public data Group {
+    batch: |group|::Batch;
+    partition: u64;
+    credentials: u8;
+    count: u64;
+    staged: u64;
+    pending: bool8;
+}
+
+public machine begin_extended(
+    app: @mutable |browser|::Browser,
+    credentials: u8,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    slots: @mutable [|model|::Resource],
+    state: @mutable Group
+) -> u8 {
+    let now: u64 = |policy|::now();
+    let allowed: bool8 = !state.pending && state.count == 0 && slots.length > 0 && slots.length <= 8 && app.session.partition != 0 && |browser|::bind(
+        app,
+        credentials,
+        true,
+        partition,
+        ca,
+        timeout_ms,
+        now
+    ) && |group|::inspect(@mutable app.profile, @app.session, grant, slots, 0, now, true);
+    let status: u8 = match {
+        !allowed -> |model|::REFUSED,
+        !|group|::select(credentials, @mutable app.session, @mutable state.batch, slots, now, 0) -> |model|::LIMIT,
+        _ -> {
+            app.credentials = credentials;
+            app.session.last = now;
+            state.partition = partition;
+            state.credentials = credentials;
+            state.count = slots.length;
+            state.pending = true;
+            |model|::OK
+        }
+    };
+    status
+}
+
+// Only call after transport success. Omit response trailers and pseudo-
+// fields. This provider accepts identity-coded HTTP/3 resources.
+public machine stage(
+    state: @mutable Group,
+    index: u64,
+    status: u32,
+    headers: @|metadata|::Block,
+    body: @[u8]
+) -> bool8 {
+    let accepted: bool8 = match state.pending && state.staged == index && index < state.count && index < 8 && status >= 200 && status <= 999 {
+        false -> false,
+        true -> receive(@mutable state.batch.requests[index], @mutable state.batch.policies[index], status, headers, body)
+    };
+    match accepted {
+        true -> {
+            state.staged = state.staged +| 1;
+        },
+        false -> {
+            state.pending = false;
+        }
+    };
+    accepted
+}
+
+public machine complete(
+    app: @mutable |browser|::Browser,
+    grant: @[u8],
+    ca: @[u8],
+    slots: @mutable [|model|::Resource],
+    state: @mutable Group
+) -> u8 {
+    let now: u64 = |policy|::now();
+    let allowed: bool8 = state.pending && state.count > 0 && state.count <= 8 && state.count == slots.length && state.count == state.staged && app.extended_roots
+        && app.credentials == state.credentials && state.partition == app.session.partition && state.partition == app.profile.partition && !app.profile.revoked
+        && |policy|::allowed(@app.session, state.partition, ca) && matches(@app.session, grant, slots, state, 0);
+    state.pending = false;
+    let status: u8 = match {
+        !allowed -> |model|::REFUSED,
+        now == 0 || now < app.session.last || now < app.profile.last -> |model|::FAILED,
+        _ -> {
+            app.session.last = now;
+            |group|::commit(@mutable app.profile, state.credentials, @mutable app.session, grant, @state.batch, slots, 0);
+            |model|::OK
+        }
+    };
+    status
+}
+
+machine receive(
+    job: @mutable |fetch|::Job,
+    limits: @mutable |fetch|::JobPolicy,
+    status: u32,
+    headers: @|metadata|::Block,
+    body: @[u8]
+) -> bool8 {
+    job.response.status = status;
+    job.response.version = 3;
+    job.response.outcome = |fetch|::OK;
+    job.response.length = body.length;
+    body.length <= limits.max_decoded && body.length <= limits.max_encoded && |slice|::copy_bytes_range(body, @mutable job.bytes[..], 0, 0, body.length)
+        && |provider|::transfer(@mutable job.response, @mutable limits.response_fields, headers)
+}
+
+machine matches(
+    session: @|model|::Session,
+    grant: @[u8],
+    slots: @[|model|::Resource],
+    state: @Group,
+    index: u64
+) -> bool8
+    requires index <= 8
+    terminates by 8u64 - index
+{
+    let ok: bool8 = match index < slots.length && index < 8 {
+        false -> false,
+        true -> {
+            let n: u64 = state.batch.requests[index].size;
+            n > 0 && n <= 4096 && slots[index].page.target.path_length == n && |policy|::authorized(session, @slots[index].page.target, grant)
+                && |slice|::bytes_equal(@slots[index].page.target.path[..n], @state.batch.requests[index].path[..n])
+        }
+    };
+    transition {
+        index == slots.length -> true,
+        !ok || index >= 8 -> false,
+        _ -> matches(session, grant, slots, state, index + 1)
+    }
+}

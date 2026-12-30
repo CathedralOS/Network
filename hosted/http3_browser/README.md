@@ -58,13 +58,39 @@ the partition's HSTS rules. `revoke` permanently disables the session.
 Rotate the whole Session on login, network, trust or partition changes,
 even if the CA path stays the same.
 
+## Concurrent resources
+
+Use [group.resources](group.omg) after binding a page to this origin.
+Supply the same arguments as `visit`, replacing the final Resource with
+a mutable slice of one to eight slots. All addresses are checked before
+binding UDP. One private QUIC connection carries the entire group.
+Every stream sees the same pre-dispatch cookie and HSTS state.
+
+The provider stages at most eight 64 KiB bodies in order of input slots,
+each bounded by both byte limits. It validates all responses before
+committing any header updates. A failed transfer, unsupported coding or
+staging failure discards the entire group. Reserve several MiB of stack
+for the caller's slots, staging, header buffers and transport.
+
+On aggregate OK check each slot separately. A valid same-origin redirect
+can coexist with successful bodies and a refused redirect. Handle them
+as in `visit`. Header updates take effect in input order, independent
+of network completion order. The result's advertisement field describes
+the last processed offer. A group never retains a live connection or
+starts another request by itself.
+
+The [resource example](../../tests/http3_browser/resources.omg) verifies
+eight streams sharing a single UDP source port, cookie replacement order,
+omitted credentials and rollback when a sibling returns unsupported
+content coding.
+
 ## Verification
 
 Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks ten socket bindings with
+host, Alt-Used, cookies and paths. It checks fourteen socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
