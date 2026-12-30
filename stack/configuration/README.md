@@ -1,10 +1,10 @@
 # Tentative address admission and routes
 
 `network_configuration` turns a bounded DHCPv4 lease or a decoded IPv6
-Router Advertisement into an initial address proposal. It models the
-steps up to installation in a caller's routing table. It never configures
-an interface, transmits traffic, chooses a trusted network or grants
-access to another host.
+Router Advertisement into an initial address proposal. It covers the
+initial installation and continuous IPv4 refresh in the caller's routing
+table. It never configures an interface, transmits traffic, chooses a
+trusted network or grants access to another host.
 
 ## Driver sequence
 
@@ -65,3 +65,20 @@ Run `make check-stack/configuration check-stack/neighbor check-protocols/ndp`.
 With Cathedral checked out, `make check-integrations/cathedral` also
 checks DHCP acquisition, probe timing, route installation, gateway ARP,
 UDP transmission and lease expiration in one deterministic test.
+
+## Continuous IPv4 leases
+
+After conflict checks and installation, `probe.refresh_ipv4` accepts
+a newly Bound DHCP client and the approved server. It derives a new
+proposal under the original scope and MTU, requires the same MAC and
+IPv4 address and checks that both lease intervals cover the current
+time. Only an uninterrupted assignment avoids new address probes.
+The provider must approve any mask or gateway change. A renewal can
+shorten as well as extend the lease.
+
+The replacement stages removal and installation under the original
+reserved IDs. A failed update leaves the task and table unchanged.
+Call `withdraw` immediately if the old configuration has lost its
+authority. A separate [Cathedral lease supervisor](../../integrations/cathedral/lease.omg)
+automates this policy for one reservation and two pinned server
+identities. It also invalidates old binding generations.

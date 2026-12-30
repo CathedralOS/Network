@@ -1,0 +1,248 @@
+// Provider-managed, reserved IPv4 address. A second pinned DHCP server
+// may assume the lease only during broadcast rebinding. All times here
+// are monotonic milliseconds. The embedded client uses whole seconds.
+use bootstrap.omg as boot;
+use routed.omg as link;
+use {cathedral_network_wire}/ethernet.omg as driver;
+use {network_configuration}/proposals.omg as config;
+use {network_configuration}/probe.omg;
+use {network_dhcp_client}/client.omg as dhcp;
+use {network_neighbor}/cache.omg;
+use {network_neighbor}/frames.omg;
+use {network_internet}/address.omg as ip;
+
+public data Authority [copy] {
+    server: |boot|::Server;
+    router: u32;
+}
+
+public data Policy [copy] {
+    primary: Authority;
+    alternate: Authority;
+    address: u32;
+    mask: u32;
+    mtu: u16;
+    route_id: u64;
+    metric: u32;
+}
+
+public data Lease {
+    running: bool8;
+    policy: Policy;
+    owner: Authority;
+    client: |dhcp|::Client;
+    task: |probe|::Task;
+    generation: u64;
+}
+
+public data Change [copy] {
+    case None;
+    case Offered;
+    case Probing;
+    case Installed;
+    case Renewed;
+    case Rebound;
+    case Rejected;
+    case Expired;
+    case TimedOut;
+    case Conflict;
+    case Denied;
+    case Failed;
+}
+
+machine server_ok(
+    s: |boot|::Server
+) -> bool8 {
+    s.scope != 0 && |frames|::mac_ok(s.local_mac) && |frames|::mac_ok(s.mac) && s.local_mac != s.mac && |ip|::unicast(|ip|::ipv4(s.address))
+}
+
+public machine begin(
+    x: @mutable Lease,
+    p: Policy,
+    xid: u32,
+    now: u64,
+    deadline: u64
+) -> bool8 {
+    let a: |boot|::Server = p.primary.server;
+    let b: |boot|::Server = p.alternate.server;
+    let alternate: bool8 = b.address == 0 || (server_ok(b) && b.scope == a.scope && b.local_mac == a.local_mac && a.address != b.address);
+    let ok: bool8 = !x.running && x.generation < 0xffffffffffffffff && p.route_id != 0 && p.route_id <= 0xfffffffffffffffd && p.mtu >= 576 && p.mtu <= 1500
+        && p.mask != 0 && |ip|::unicast(|ip|::ipv4(p.address)) && server_ok(a) && alternate && |dhcp|::begin(
+        @mutable x.client,
+        a.local_mac,
+        xid,
+        now / 1000,
+        deadline / 1000
+    );
+    match ok {
+        true -> {
+            x.policy = p;
+            x.owner = p.primary;
+            x.running = true;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Use before every operation on a dependent binding. Authorization
+// must be checked again after the server or lease generation changes.
+public machine current(
+    x: @Lease,
+    generation: u64,
+    now: u64
+) -> bool8 {
+    x.running && generation != 0 && generation == x.generation && (x.task.phase in |probe|::Phase::Installed) && |probe|::preferred(x.task.proposal, now)
+        && |dhcp|::usable(@x.client, now / 1000)
+}
+
+machine forget(
+    ctx: @mutable |link|::Context,
+    previous: |config|::Proposal
+) -> bool8 {
+    previous.gateway.version == 4 && |cache|::remove(@mutable ctx.neighbors, previous.link, previous.gateway)
+}
+
+machine release(
+    ctx: @mutable |link|::Context,
+    x: @mutable Lease,
+    cause: Change
+) -> Change {
+    match x.task.phase in |probe|::Phase::Installed {
+        true -> {
+            _ = forget(ctx, x.task.proposal);
+        },
+        false -> {}
+    };
+    |probe|::withdraw(@mutable x.task, @mutable ctx.routes);
+    match (x.client.phase in |dhcp|::Phase::Rejected) || (x.client.phase in |dhcp|::Phase::TimedOut) || (x.client.phase in |dhcp|::Phase::Expired) {
+        true -> {},
+        false -> |dhcp|::cancel(@mutable x.client)
+    };
+    x.running = false;
+    cause
+}
+
+public machine cancel(
+    ctx: @mutable |link|::Context,
+    x: @mutable Lease
+) {
+    _ = release(ctx, x, Change::None);
+}
+
+// Advance before frames or application work, including on deadline ties.
+public machine advance(
+    ctx: @mutable |link|::Context,
+    x: @mutable Lease,
+    now: u64,
+    fresh_xid: u32
+) -> Change {
+    |dhcp|::advance(@mutable x.client, now / 1000, fresh_xid);
+    let ready: bool8 = |probe|::ready(@x.task, now);
+    let installed: bool8 = x.task.phase in |probe|::Phase::Installed;
+    let renewing: bool8 = (x.client.phase in |dhcp|::Phase::Renewing) || (x.client.phase in |dhcp|::Phase::Rebinding);
+    transition {
+        !x.running -> Change::None,
+        x.client.phase in |dhcp|::Phase::TimedOut -> release(ctx, x, Change::TimedOut),
+        x.client.phase in |dhcp|::Phase::Expired -> release(ctx, x, Change::Expired),
+        x.task.phase in |probe|::Phase::Conflict -> release(ctx, x, Change::Conflict),
+        renewing && !installed -> release(ctx, x, Change::Failed),
+        !ready -> Change::None,
+        _ -> install(ctx, x, now)
+    }
+
+    machine install(
+        ctx: @mutable |link|::Context,
+        x: @mutable Lease,
+        now: u64
+    ) -> Change {
+        let ok: bool8 = |probe|::install(@mutable x.task, @mutable ctx.routes, x.policy.route_id, x.policy.metric, now) in |probe|::Status::Installed;
+        let status: Change = match ok {
+            true -> {
+                x.generation = x.generation +| 1;
+                Change::Installed
+            },
+            false -> release(ctx, x, Change::Failed)
+        };
+        status
+    }
+}
+
+public machine receive(
+    ctx: @mutable |link|::Context,
+    x: @mutable Lease,
+    scope: u64,
+    frame: @|driver|::Frame,
+    now: u64,
+    delay_ms: u64
+) -> Change {
+    let current: Authority = x.owner;
+    let alternate: Authority = match current.server.address == x.policy.primary.server.address {
+        true -> x.policy.alternate,
+        false -> x.policy.primary
+    };
+    let next: Change = match {
+        !x.running || scope != current.server.scope -> Change::None,
+        |boot|::conflict(@mutable x.task, scope, frame) -> release(ctx, x, Change::Conflict),
+        |boot|::receive(@mutable x.client, current.server, scope, frame, now) -> process(ctx, x, current, now, delay_ms),
+        (x.client.phase in |dhcp|::Phase::Rebinding) && alternate.server.address != 0 && |boot|::receive(@mutable x.client, alternate.server, scope, frame, now) ->
+            process(ctx, x, alternate, now, delay_ms),
+        _ -> Change::None
+    };
+    next
+}
+
+machine process(
+    ctx: @mutable |link|::Context,
+    x: @mutable Lease,
+    owner: Authority,
+    now: u64,
+    delay_ms: u64
+) -> Change {
+    let candidate: |config|::Proposal = |config|::ipv4(@x.client, owner.server.address, owner.server.scope, x.policy.mtu, now);
+    let agreed: bool8 = x.client.lease.address == x.policy.address && x.client.lease.router == owner.router && x.client.lease.subnet_mask == x.policy.mask
+        && (candidate.status in |config|::Status::Proposed);
+    let result: Change = match {
+        x.client.phase in |dhcp|::Phase::Rejected -> release(ctx, x, Change::Rejected),
+        x.client.address != x.policy.address -> release(ctx, x, Change::Denied),
+        x.client.phase in |dhcp|::Phase::Requesting -> Change::Offered,
+        !agreed -> release(ctx, x, Change::Denied),
+        x.task.phase in |probe|::Phase::Installed -> replace(ctx, x, owner, now),
+        |probe|::begin(@mutable x.task, candidate, now, delay_ms) -> Change::Probing,
+        _ -> release(ctx, x, Change::Failed)
+    };
+    result
+}
+
+machine replace(
+    ctx: @mutable |link|::Context,
+    x: @mutable Lease,
+    owner: Authority,
+    now: u64
+) -> Change {
+    let previous: |config|::Proposal = x.task.proposal;
+    let changed: bool8 = x.owner.server.address != owner.server.address;
+    let updated: bool8 = x.generation < 0xffffffffffffffff && (|probe|::refresh_ipv4(
+        @mutable x.task,
+        @mutable ctx.routes,
+        @x.client,
+        owner.server.address,
+        x.policy.metric,
+        now
+    ) in |probe|::Status::Installed);
+    let result: Change = match updated {
+        true -> {
+            x.generation = x.generation +| 1;
+            x.owner = owner;
+            match changed {
+                true -> {
+                    _ = forget(ctx, previous);
+                    Change::Rebound
+                },
+                false -> Change::Renewed
+            }
+        },
+        false -> release(ctx, x, Change::Failed)
+    };
+    result
+}

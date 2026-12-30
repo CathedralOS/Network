@@ -213,3 +213,55 @@ quota and table exhaustion, round-robin scheduling, independent buffers,
 expiry, stale handles, tuple reuse and TIME-WAIT. The
 [Linux listener lab](../../tests/tcp_linux/listener.md) tests real TCP
 clients and the HTTP parser on an isolated TAP.
+
+## Maintaining a DHCPv4 reservation
+
+[lease.omg](lease.omg) combines the direct DHCP client, conflict probes
+and transactional route changes. It handles one reserved IPv4 address
+on a single authorized scope. The primary and optional alternate each
+have a pinned server MAC and IP and a permitted router address. Use a
+zero router to omit the default route. Leave the alternate address zero
+to disable failover. The provider must reserve the three consecutive
+route IDs, own the associated gateway mapping and validate the policy.
+Server identity matching provides no cryptographic authentication.
+
+1. Give `lease.begin` the policy, a fresh transaction ID, current time
+   and acquisition deadline. All times at this API are milliseconds.
+   The embedded DHCP client uses whole seconds. Its absolute acquisition
+   deadline rounds down.
+2. Call `lease.advance` before input and application work, especially
+   at deadline ties, with fresh entropy for the next transaction.
+   Deliver incoming frames to `lease.receive` with the observed scope
+   and a randomized 0–1000 ms initial probe delay. Keep answering ARP
+   for an installed address. Do not answer during probes. An assignment
+   that reaches renewal before admission is abandoned.
+3. Call `bootstrap.prepare` with the embedded client and
+   `owner.server` and report successful or failed sends to
+   `client.sent` as for initial acquisition. Also call `bootstrap.probe`
+   with the embedded task and report completed probes to `probe.sent`.
+   The caller owns retry, jitter and timer scheduling. Wake for the
+   earliest acquisition, probe, retry, T1, T2 or expiry deadline.
+4. On Installed, Renewed or Rebound, recheck authorization and bind
+   using `task.proposal.link` and the new expiry. Save `generation`.
+   Require `lease.current` with that generation before every dependent
+   operation. A successful refresh preserves the address while retiring
+   the previous generation. The host must retire or reauthorize its
+   own channels and invalidate dependent DNS state. DNS addresses from
+   the lease confer no permission.
+5. T1 renews only with the current owner. T2 broadcasts with the same
+   transaction ID. Only during rebinding may the alternate take over.
+   A valid ownership change atomically installs the new routes and
+   removes the prior gateway's neighbor entry. Rebound indicates that
+   change. Renewed keeps the same owner. The old lease stays usable
+   during retry up to its expiration.
+6. A NAK, conflict, expiry, disallowed assignment or failed installation
+   stops the supervisor and withdraws installed routes. Use `cancel`
+   on revocation. Check `running` before preparing another frame. The
+   host must stop all dependent operations and invalidate any remaining
+   link-scoped resources. A new acquisition starts with fresh probes.
+
+`make check-integrations/cathedral check-stack/configuration` covers
+unknown and premature alternate replies, stale generations, gateway
+cache removal, route rollback and revocation. See the
+[Linux failover lab](../../tests/tcp_linux/leases.md) for a live
+renewal, server replacement, off-link DNS and expiration.
