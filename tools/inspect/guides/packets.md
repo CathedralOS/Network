@@ -4,6 +4,7 @@
 
 Start at [packet inspection](../../../analysis/packet/inspect.omg) for wire fields. [Fragment handling](../views/fragments.omg) associates evidence with the original records. Run commands from the Network root.
 
+- [Packet diagnostics](#packet-diagnostics)
 - [Protocol trees](#protocol-trees)
 - [Cooked and loopback captures](#cooked-and-loopback-captures)
 - [Fragment reassembly](#fragment-reassembly)
@@ -12,6 +13,47 @@ Start at [packet inspection](../../../analysis/packet/inspect.omg) for wire fiel
 - [ICMP errors and quoted flows](#icmp-errors-and-quoted-flows)
 - [UDP extensions and NTP](#udp-extensions-and-ntp)
 - [QUIC long headers](#quic-long-headers)
+
+## Packet diagnostics
+
+```sh
+build/inspect/inspect tests/differential/mixed.pcap --expert
+build/inspect/inspect tests/differential/dns-answers.pcap --expert --where 'dns.flags.response=true'
+gzip -dc tests/differential/stalled.pcap.gz | build/inspect/inspect /dev/stdin --expert | jq 'select(.severity=="warning")'
+```
+
+Each `expert` row names a packet, section, interface, code and severity.
+The optional field ID, name and value identify the evidence. For example,
+packet 13 in the mixed trace has **two** checksum findings. The IPv4
+validity field covers its 20-byte header starting at frame offset 14.
+The UDP status field covers the two checksum bytes at offset 40.
+Use `file_offset` (a decimal string) and `length` to locate either range
+in the uncompressed input. Whole-frame problems use the available frame.
+A short capture points just past the last available byte with length zero.
+
+| Codes | Interpretation |
+| --- | --- |
+| 1–5 | Capture truncated, malformed frame, unsupported decode, IP fragment or decoder limit |
+| 6, 15 | Checksum mismatch or exact match to a TCP or UDP pseudo-header sum |
+| 7–8 | TCP reset or zero receive window outside SYN, FIN and RST |
+| 9–12 | ICMP unreachable, time exceeded, packet too big or parameter problem. IPv4 fragmentation needed maps to packet too big. |
+| 13–14 | DNS TC bit or nonzero four-bit response code. Check EDNS separately. |
+
+**Error** means malformed input under the selected decoder. **Warning**
+flags a condition worth investigating. **Note** includes expected events
+such as name errors, fragments and likely checksum offload. Matching the
+pseudo-header seed can be coincidental. Both checksum findings retain the
+original mismatch status. Compare a receiver capture before attributing
+damage to a network path. Use [stateful TCP analysis](tcp.md) for loss,
+window changes and retransmissions.
+
+`--where` selects packets before diagnosis. Use `frame.truncated=true`
+to select short captures. A bare field checks its presence. On success,
+`expert_count` groups emitted findings by code and `expert_summary` counts
+selected packets, affected packets, emitted notes, warnings, errors and
+omitted findings. The last two kinds appear only at EOF. Check the exit
+status when reading a pipe. A damaged capture container can stop the scan
+even when earlier records were valid.
 
 ## Protocol trees
 

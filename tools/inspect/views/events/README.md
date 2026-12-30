@@ -60,7 +60,7 @@ the adapter's field mapping also applies to multi-megabyte bodies.
 | TLS record or hello | [tls.omg](tls.omg) | [timeline.omg](../../../../analysis/streams/timeline.omg) |
 | HTTP CONNECT response and subsequent TLS record | [proxy.omg](proxy.omg) | [tunnel.omg](../../../../analysis/streams/tunnel.omg) |
 | HTTP/1 request or response | [http.omg](http.omg) | [web.omg](../../../../analysis/streams/web.omg) |
-| HTTP/2 frame or completed header block | [http2.omg](http2.omg) | [h2_timeline.omg](../../../../analysis/streams/h2_timeline.omg) |
+| HTTP/2 frame or completed header block | [http2.omg](http2.omg) | [h2_timeline.omg](../../../../analysis/streams/h2_timeline.omg), [multiplexed responses](../../../../analysis/streams/h2_exchanges.omg) |
 | Length-prefixed DNS message | [dns.omg](dns.omg) | [dns_timeline.omg](../../../../analysis/streams/dns_timeline.omg) |
 | MQTT control packet | [mqtt.omg](mqtt.omg) | [Framing](../../../../analysis/streams/mqtt_timeline.omg) and [reply queue](../../../../analysis/streams/mqtt_exchanges.omg) |
 | HTTP Upgrade followed by WebSocket frames | [websocket.omg](websocket.omg) | [ws_timeline.omg](../../../../analysis/streams/ws_timeline.omg) |

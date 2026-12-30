@@ -67,3 +67,7 @@ verify:
 	cmp "$(DIR)/second" "$(DIR)/tshark/beta"
 	head -c 1310720 /dev/zero | tr '\000' A | cmp - "$(DIR)/first"
 	head -c 327719 /dev/zero | tr '\000' B | cmp - "$(DIR)/second"
+
+	$(MAKE) -s -f tests/differential/http2-timing.mk compare DIR="$(DIR)"
+	timeout 15 $(INSPECT) "$$peer" --decode http2 38082 --where 'http2.complete=true && http2.elapsed && http2.type==0' |
+	  jq -es '(map(select(.kind=="http2_frame") | [.["http2.streamid"],.["http2.response_bytes"]]) | sort)==[[1,1310720],[3,327719]] and .[-1].requests==2 and .[-1].complete==2 and .[-1].pending==0'

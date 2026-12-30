@@ -299,3 +299,14 @@ claim of DNS owner identity or transport causality.
 The pure comparison covers observed layers and fields. The [command](../../tools/inspect/README.md#comparing-two-captures)
 also checks link types, original lengths and every captured byte. Thus a
 packet can differ while the tree evidence is unchanged.
+
+## Explain a packet
+
+Pass an ordinary or tree report to [diagnose](expert.omg). It returns
+up to 12 findings in status and field order and counts any further
+observations in `omitted`. Each finding carries a stable code, a numbered
+severity and a copy of the evidence field. ID zero marks frame evidence.
+The [inspector guide](../../tools/inspect/guides/packets.md#packet-diagnostics)
+covers codes, byte offsets and the limits of checksum inference. The
+[external schema tests](../../tests/schema/tests.omg) read the severity
+numbers through reflection. No packet slice or host service is needed.
