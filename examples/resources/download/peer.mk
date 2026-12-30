@@ -44,13 +44,14 @@ define evidence
 	esac
 	$(inspect_segments)
 	timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port,tcp.options.mss --where 'tcp.flags==2' </dev/null >"$$summary.syn"
-	awk -v family="$$family" -v sized="$$sized" -F '\t' '
+	awk -v resume="$$resume" -v family="$$family" -v sized="$$sized" -F '\t' '
 	    NR==1 {next}
 	    $$2==41910 && $$3==536 {asset++;next}
 	    $$2==41911 && $$3==(sized ? (family==4 ? 1460 : 1440) : 536) {page++;next}
+	    resume && $$2==41912 && $$3==(family==4 ? 1460 : 1440) {fresh++;next}
 	    {bad=1}
-	    END {exit bad || asset!=1 || page!=1}' "$$summary.syn"
-	awk -v sized="$$sized" -v family="$$family" -v mode="$$mode" -v prefix="$$summary" -f "$(APP)/sequence.awk" "$$summary.dns" "$$summary" >"$$summary.flows"
+	    END {exit bad || asset!=1 || page!=1 || fresh+0!=resume}' "$$summary.syn"
+	awk -v resume="$$resume" -v sized="$$sized" -v family="$$family" -v mode="$$mode" -v prefix="$$summary" -f "$(APP)/sequence.awk" "$$summary.dns" "$$summary" >"$$summary.flows"
 	read -r late late_bytes <"$$summary.late"
 	read -r offered largest segments sent received asset_bytes <"$$summary.sizes"
 	read -r asset page reset repeats repeated <"$$summary.flows"
@@ -71,7 +72,16 @@ define evidence
 	printf 'GET /asset HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n' | cmp - "$$summary.asset"
 	follow "$$asset" --object 1 >"$$summary.concurrent"
 	printf 'resource%.0s' {1..1024} | cmp - "$$summary.concurrent"
-	if test "$$mode" = ranges; then
+	if test "$$resume" = 1; then
+	    read -r original resumed first_write first_read <"$$summary.prefix"
+	    test "$$resumed" = "$$page"
+	    timeout 10 "$$inspect" "$$capture" --decode http 18184 --tsv http.request.method,http.response.code,http.content_length \
+	        --where 'tcp.port=41911 || tcp.port=41912' </dev/null >"$$summary.http"
+	    if test "$$mode" = ranges; then
+	        for part in {1..4}; do follow "$$page" --large --object "$$part"; done >"$$summary.suffix"
+	        representation | tail -c +4097 | cmp - "$$summary.suffix"
+	    fi
+	elif test "$$mode" = ranges; then
 	    follow "$$page" --large --raw-a | cmp - "$$summary.expected"
 	    follow "$$page" --large --decode http --tsv http.request.method,http.response.code,http.content_length >"$$summary.http"
 	    for part in {1..5}; do follow "$$page" --large --object "$$part"; done >"$$summary.download"
@@ -94,6 +104,7 @@ endef
 verify:
 	@mode="$$MODE"
 	sized=$${PATH_MSS:-0}
+	resume=$${RESUME:-0}
 	family="$$IP_VERSION"
 	summary="$$mode/trace"
 	capture="$$mode.pcap"
@@ -102,7 +113,10 @@ verify:
 	$(evidence)
 	timeout 12 tshark -nr "$$capture" -Y 'tcp.flags==2' -Tfields -e frame.number -e tcp.srcport -e tcp.options.mss_val </dev/null >"$$summary.mss"
 	tail -n+2 "$$summary.syn" | cmp - "$$summary.mss"
-	if test "$$sized" = 1; then
+	if test "$$resume" = 1; then
+	    awk -v mode="$$mode" -v first_write="$$first_write" -v first_read="$$first_read" -v sent="$$sent" \
+	        -v received="$$received" -v asset="$$asset_bytes" -f "$(APP)/resume.awk" "$$mode.log"
+	elif test "$$sized" = 1; then
 	    awk -v mode="$$mode" -v sent="$$sent" -v received="$$received" -v asset_bytes="$$asset_bytes" '
 	        /^Network download account / {
 	            if ($$4!=1 || $$5!=0 || $$6!=sent || $$7<=0 || $$7>received || (mode=="ranges" && $$7!=received) ||
@@ -112,17 +126,18 @@ verify:
 	        END {exit bad || count!=1}' "$$mode.log"
 	fi
 	# TShark operates on the complete pcap independently of inspector.
-	timeout 12 tshark -nr "$$capture" -d tcp.port==18184,http -Y 'http && tcp.port==41911' \
+	timeout 12 tshark -nr "$$capture" -d tcp.port==18184,http -Y 'http && (tcp.port==41911 || tcp.port==41912)' \
 	    -Tfields -e frame.number -e http.request.method -e http.response.code -e http.content_length </dev/null >"$$summary.tshark"
 	tail -n+2 "$$summary.http" | cmp - "$$summary.tshark"
 	timeout 12 tshark -nr "$$capture" -o tcp.check_checksum:TRUE -Y 'tcp && tcp.checksum.status!=1' \
 	    -Tfields -e frame.number </dev/null >"$$summary.invalid"
 	test ! -s "$$summary.invalid"
 	for marker in 'Network reader has no device' 'Network supervisor has no device' 'Network concurrent HTTP asset verified' \
-	    'Network cross-origin range denied before write' "Cathedral kernel: initial program stopped: Returned($$status)"; do
+	    "Cathedral kernel: initial program stopped: Returned($$status)"; do
 	    test "$$(grep -acF "$$marker" "$$mode.log")" = 1
 	done
-	awk -v mode="$$mode" '
+	if test "$$resume" = 0; then grep -aFq 'Network cross-origin range denied before write' "$$mode.log"; fi
+	awk -v mode="$$mode" -v resume="$$resume" '
 	    /^Network verified interval / {
 	        if ($$4!=4096*parts || $$5!=(parts==4 ? 37 : 4096) || $$6!=$$4+$$5) bad=1
 	        parts++
@@ -131,7 +146,7 @@ verify:
 	    /^Network HTTP resets / {if ($$4!=(mode=="ranges" ? 0 : 1)) bad=1; resets++}
 	    /^Network resource waits / {if ($$8>0 && $$10>0) overlap++}
 	    END {exit bad || parts!=(mode=="ranges" ? 5 : mode=="replacement" ? 1 : 0) ||
-	        resumes!=(mode=="missing" ? 0 : 1) || resets!=1 || overlap!=1}
+	        resumes!=((resume || mode=="missing") ? 0 : 1) || resets!=1 || overlap!=1}
 	' "$$mode.log"
 	case "$$mode" in
 	    ranges) grep -aFq 'Network HTTP service released two orderly connections' "$$mode.log";;
@@ -158,7 +173,10 @@ verify:
 	        if test "$$mode:$$part" = replacement:2; then
 	            code=200; size=8; interval=-; tag='\x226553f10a-8\x22'
 	        fi
-	        echo "41911|$$part|GET /records.bin HTTP/1.1|omega.invalid:18184|$$code|$$size|identity|$$close|bytes=$$bounds|$$validator|$$interval|$$tag"
+	        port=41911
+	        request=$$part
+	        if test "$$resume" = 1 && test "$$part" -gt 1; then port=41912; request=$$((part-1)); fi
+	        echo "$$port|$$request|GET /records.bin HTTP/1.1|omega.invalid:18184|$$code|$$size|identity|$$close|bytes=$$bounds|$$validator|$$interval|$$tag"
 	    done
 	} | cmp - <(LC_ALL=C sort "$$mode/access.log")
 	echo 'PASS: byte intervals, broker, nginx and TShark agree'
@@ -166,6 +184,7 @@ verify:
 replay:
 	@inspect="$(NETWORK)/build/inspect/inspect"
 	$(fixture)
+	resume=0
 	for sized in 0 1; do
 	    prefix=""
 	    if test "$$sized" = 1; then prefix=path-; fi

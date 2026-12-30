@@ -1,0 +1,117 @@
+// Carry only the application checkpoint across a grant boundary.
+// The old flow receives no writes once the first response has arrived.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {runtime}/time.omg;
+use {net}/control.omg;
+use {packets}/conversation.omg;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_http_client}/client.omg as session;
+use {network_http_client}/client.omg as http;
+use {resource_service}/provider.omg;
+use {resource_service}/costs.omg;
+use download.omg;
+
+public machine verified(
+    result: @|provider|::Result
+) -> bool8 {
+    let complete: bool8 = result.page.written == 560 && result.page.read > 12325 && result.page.cancelled == 0 && result.closed == 2;
+    let refused: bool8 = result.page.written == 134 && result.page.read > 8 && result.page.cancelled == 1 && result.closed == 1;
+    !result.uploading && (complete || refused)
+}
+
+public machine asset(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    end: u64
+) -> u64
+    blocks?
+{
+    blocks? |download|::asset(gate, channel, end)
+}
+
+public machine page(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    end: u64
+) -> u64
+    blocks?
+{
+    mutable transfer: |session|::Download;
+    mutable block: [u8; 4096];
+    let prior: u64 = blocks? first(gate, @channel, @mutable transfer, @mutable block, end);
+    // The first permit lasts at most eight seconds from before OPEN.
+    // Wait longer from the completed read. Do not infer reauthorization
+    // from the clock. A new OPEN and a new flow are both required.
+    let later: u64 = |clock|::ticks(gate) +| 820;
+    let parked: bool8 = prior != 0 && later < end && (blocks? |time|::park_until(gate, later)) == |kernel|::TIMED_OUT && |clock|::ticks(gate) >= later;
+    mutable fresh: |session|::Session;
+    let opened: bool8 = parked && (blocks? |session|::open(gate, @mutable fresh, @channel, "http://omega.invalid:18184", 4, end));
+    let ready: bool8 = opened && fresh.stream.flow != prior && (blocks? denied(gate, @channel, |control|::CHECK, prior, end)) && (blocks? denied(
+        gate,
+        @channel,
+        |control|::CLOSE,
+        prior,
+        end
+    ));
+    let status: u64 = match ready {
+        true -> {
+            let flows: [u64; 2] = [prior, fresh.stream.flow];
+            |costs|::log(gate, "Network refused stale CHECK and CLOSE", @flows[..]);
+            blocks? |download|::fetch(gate, @mutable fresh, @mutable transfer, @mutable block, end, 4)
+        },
+        false -> 71
+    };
+    status
+}
+
+machine first(
+    gate: @|kernel|::Gate,
+    channel: @|ipc|::Channel,
+    transfer: @mutable |session|::Download,
+    block: @mutable [u8; 4096],
+    end: u64
+) -> u64
+    blocks?
+{
+    mutable initial: |session|::Session;
+    let started: bool8 = |session|::start_download(transfer, "http://omega.invalid:18184/records.bin", 16421) && (blocks? |session|::open(
+        gate,
+        @mutable initial,
+        channel,
+        "http://omega.invalid:18184",
+        5,
+        end
+    ));
+    let saved: bool8 = match started {
+        true ->
+            match blocks? |session|::download_when_ready(gate, @mutable initial, transfer, @mutable block[..]) {
+                |http|::Outcome::Received { status, length, reusable } ->
+                    status == 206 && length == 4096 && reusable && transfer.completed == length && transfer.tag_length == 15 && @transfer.tag[..15] == "\"6553f100-4025\""
+                        && |download|::pattern(@block[..], 0, length, 0),
+                _ -> false
+            },
+        false -> false
+    };
+    let flow: u64 = match saved {
+        true -> {
+            let counts: [u64; 3] = [0, transfer.completed, transfer.completed];
+            |costs|::log(gate, "Network verified interval", @counts[..]);
+            initial.stream.flow
+        },
+        false -> 0
+    };
+    flow
+}
+
+machine denied(
+    gate: @|kernel|::Gate,
+    channel: @|ipc|::Channel,
+    operation: u64,
+    prior: u64,
+    end: u64
+) -> bool8
+    blocks?
+{
+    (blocks? |conversation|::call_until(gate, channel.receiver, channel.sender, operation, prior, end)) in |control|::Result::Denied
+}

@@ -78,6 +78,12 @@ DNS_TTL ?= 0
 UPLOAD ?= 0
 DOWNLOAD ?= 0
 PATH_MSS ?= 0
+RESUME ?= 0
+ifneq ($(RESUME),0)
+ifneq ($(GUEST):$(DOWNLOAD):$(PATH_MSS):$(RESUME),resources:1:1:1)
+$(error Select RESUME=1 only with GUEST=resources DOWNLOAD=1 PATH_MSS=1)
+endif
+endif
 ifneq ($(PATH_MSS),0)
 ifneq ($(GUEST):$(DOWNLOAD):$(PATH_MSS),resources:1:1)
 $(error Select PATH_MSS=1 only with GUEST=resources DOWNLOAD=1)
@@ -315,6 +321,11 @@ stage:
 	    if test "$(PATH_MSS)" = 1; then
 	        sed -i 's/|provider|::run_with_reset(/|provider|::run_with_path_mss(/' "$$entry"
 	        grep -Fq '|provider|::run_with_path_mss(' "$$entry"
+	        if test "$(RESUME)" = 1; then
+	            sed -i 's/^use download.omg as consumer;$$/use resume.omg as consumer;/;s/|provider|::run_with_path_mss(/|provider|::run_with_resume(/' "$$entry"
+	            grep -Fxq 'use resume.omg as consumer;' "$$entry"
+	            grep -Fq '|provider|::run_with_resume(' "$$entry"
+	        fi
 	    fi
 	elif test "$(UPLOAD)" = 1; then
 	    entry="$$stage/examples/resources/main.omg"

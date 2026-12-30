@@ -1,6 +1,7 @@
 // The grant covers the whole local HTTP service. The path and
 // representation rules belong to the application on the other end.
 use costs.omg;
+use checkpoint.omg;
 use {cathedral_fetch}/idle.omg;
 use {runtime}/kernel.omg;
 use {runtime}/ipc/main.omg as ipc;
@@ -29,9 +30,10 @@ machine attach(
     owner: u64,
     port: u16,
     send_bytes: u64,
+    lifetime: u64,
     now: u64
 ) -> bool8 {
-    let limit: u64 = now +| 18000;
+    let limit: u64 = now +| lifetime;
     let route: |routed|::Binding = |routed|::Binding {
         link: |nic|::local(@session.link),
         peer: |nic|::peer(@session.link),
@@ -93,6 +95,18 @@ public machine run_with_path_mss(
     blocks? serve(gate, device, channel, ipv6, end, Profile::RouteDownload)
 }
 
+public machine run_with_resume(
+    gate: @|kernel|::Gate,
+    device: u64,
+    channel: |ipc|::Channel,
+    ipv6: bool8,
+    end: u64
+) -> Result
+    blocks?
+{
+    blocks? serve(gate, device, channel, ipv6, end, Profile::Resume)
+}
+
 public machine run_with_dns_tcp(
     gate: @|kernel|::Gate,
     device: u64,
@@ -136,6 +150,7 @@ data Profile [copy] {
     # 4 case Renew;
     # 5 case Upload;
     # 6 case RouteDownload;
+    # 7 case Resume;
 }
 
 machine serve(
@@ -150,7 +165,8 @@ machine serve(
 {
     mutable session: |broker|::Session;
     session.link.ipv6 = ipv6;
-    let route_download: bool8 = profile in Profile::RouteDownload;
+    let resuming: bool8 = profile in Profile::Resume;
+    let route_download: bool8 = resuming || (profile in Profile::RouteDownload);
     let reset_on_close: bool8 = route_download || (profile in Profile::Signal);
     let renewals: bool8 = profile in Profile::Renew;
     session.dns_tcp = profile in Profile::Fallback;
@@ -166,18 +182,20 @@ machine serve(
         Profile::Upload -> 256,
         _ -> 32
     };
-    let attached: bool8 = online && !refused && attach(@mutable asset, @mutable session, channel, 4, 41910, 32, now) && attach(
-        @mutable page,
-        @mutable session,
-        control,
-        2,
-        41911,
-        send_limit,
-        now
-    );
-    let granted: bool8 = attached && (!route_download || |streams|::enable_path_mss(@mutable page, @session.broker, @mutable session.link.service, now));
     mutable visits: Visits;
     visits.reset_on_close = reset_on_close;
+    let started: bool8 = online && !refused && attach(@mutable asset, @mutable session, channel, 4, 41910, 32, 18000, now);
+    let next: bool8 = started && (!resuming || (blocks? prefix(gate, device, @mutable session, @mutable asset, @mutable visits, now)));
+    let port: u16 = match resuming {
+        true -> 41912,
+        false -> 41911
+    };
+    let current: u64 = match resuming {
+        true -> |clock|::ms(|clock|::ticks(gate)),
+        false -> now
+    };
+    let attached: bool8 = next && attach(@mutable page, @mutable session, control, 2, port, send_limit, 18000, current);
+    let granted: bool8 = attached && (!route_download || |streams|::enable_path_mss(@mutable page, @session.broker, @mutable session.link.service, current));
     let done: bool8 = granted && (blocks? drive(gate, device, @mutable session, @mutable asset, @mutable page, @mutable visits, 500000));
     match reset_on_close {
         true -> {
@@ -213,8 +231,20 @@ machine serve(
     let closed: u64 = session.link.service.closed -| previous_closed;
     let cancelled: u64 = page.last.cancelled +| asset.last.cancelled;
     let configured: bool8 = !route_download || (page.path_enabled == 1 && page.path_refused == 0 && asset.path_enabled == 0 && asset.path_refused == 0);
-    let complete: bool8 = done && configured && retired(@asset) && retired(@page) && session.link.service.active == 0 && closed > 0 && closed +| cancelled == 2;
+    let complete: bool8 = done && (!resuming || visits.checkpoint.checked) && configured && retired(@asset) && retired(@page) && session.link.service.active == 0
+        && closed > 0 && closed +| cancelled == 2;
     match profile {
+        Profile::Resume -> {
+            let counts: [u64; 6] = [
+                page.last.written,
+                page.last.read,
+                asset.last.read,
+                page.last.cancelled,
+                asset.last.cancelled,
+                closed
+            ];
+            |costs|::log(gate, "Network resumed account", @counts[..]);
+        },
         Profile::RouteDownload -> {
             let account: [u64; 7] = [
                 page.path_enabled,
@@ -304,7 +334,7 @@ machine renew(
             mutable visits: Visits;
             let previous: u64 = session.link.service.closed;
             let channel: |ipc|::Channel = |ipc|::Channel { receiver: session.rx, sender: session.tx };
-            let admitted: bool8 = attach(@mutable page, session, channel, 2, port, 32, now);
+            let admitted: bool8 = attach(@mutable page, session, channel, 2, port, 32, 18000, now);
             let served: bool8 = admitted && (blocks? drive(gate, device, session, @mutable idle, @mutable page, @mutable visits, 500000));
             |streams|::revoke(@mutable page, @mutable session.broker, @mutable session.link.service);
             match served && retired(@page) && session.link.service.active == 0 && session.link.service.closed == previous +| 1 {
@@ -342,6 +372,7 @@ machine retired(
 }
 
 data Visits {
+    checkpoint: |checkpoint|::State;
     reset_on_close: bool8;
     resets: u64;
     turns: u64;
@@ -351,6 +382,34 @@ data Visits {
     page_waiting: u64;
     asset: u64;
     page: u64;
+}
+
+// Let the first page socket expire while the other worker still owns
+// its original channel. A second independent grant has its own tuple.
+machine prefix(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable |broker|::Session,
+    asset: @mutable |streams|::Endpoint,
+    visits: @mutable Visits,
+    now: u64
+) -> bool8
+    blocks?
+{
+    mutable initial: |streams|::Endpoint;
+    visits.checkpoint.collecting = true;
+    visits.checkpoint.expired = session.link.service.expired;
+    let control: |ipc|::Channel = |ipc|::Channel { receiver: session.rx, sender: session.tx };
+    let staged: bool8 = attach(@mutable initial, session, control, 2, 41911, 32, 8000, now) && |streams|::enable_path_mss(
+        @mutable initial,
+        @session.broker,
+        @mutable session.link.service,
+        now
+    );
+    let elapsed: bool8 = staged && (blocks? drive(gate, device, session, asset, @mutable initial, visits, 500000));
+    let current: u64 = |clock|::ms(|clock|::ticks(gate));
+    let retired: bool8 = |checkpoint|::retire(gate, @mutable visits.checkpoint, session, @mutable initial, current);
+    elapsed && retired
 }
 
 machine replies(
@@ -432,10 +491,22 @@ machine drive(
     let prior: u64 = replies(asset) +| replies(page);
     let submitted: u64 = visits.resets;
     let first: bool8 = live && (blocks? visit(gate, device, visits, session, asset, 0x33000000, tick, now));
-    let second: bool8 = first && (blocks? visit(gate, device, visits, session, page, 0x44000000, tick, now));
+    let boundary: bool8 = visits.checkpoint.collecting && now >= page.permit.route.expires;
+    let sequence: u32 = match visits.checkpoint.replaced {
+        true -> 0x55000000,
+        false -> 0x44000000
+    };
+    let second: bool8 = first && (boundary || ((blocks? visit(gate, device, visits, session, page, sequence, tick, now)) && |checkpoint|::current(
+        gate,
+        @mutable visits.checkpoint,
+        session,
+        page,
+        now
+    )));
+    |checkpoint|::observe(@mutable visits.checkpoint, session, page, now);
     let answered: bool8 = prior != replies(asset) +| replies(page);
     mutable frame: |frame|::Frame;
-    let done: bool8 = !asset.active && !page.active;
+    let done: bool8 = boundary || (!asset.active && !page.active);
     let healthy: bool8 = second && (done || (blocks? |pump|::output(gate, device, @mutable session.link, @mutable frame, now)));
     visits.turns = visits.turns +| 1;
     match together {
