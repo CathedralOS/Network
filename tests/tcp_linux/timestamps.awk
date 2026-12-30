@@ -9,8 +9,9 @@ BEGIN {
     peer[passive]=client; peer[client]=passive
     expected[active]=expected[listener]=(profile=="wide" ? 4096 : 1313)
     expected[client]=expected[passive]=1313
-    lost=profile=="tail" ? 1048 : 0
-    size=profile=="tail" ? 265 : 524
+    probe=profile=="probe" || profile=="fallback" || profile=="duplicate"
+    lost=profile=="tail" || probe ? 1048 : 0
+    size=lost ? 265 : 524
     for (offset=0;offset<expected[active];offset++) {
         outgoing=offset==0 ? 1 : offset==524 ? 2 : offset==1048 ? 3 : offset==expected[active]-1 ? 4 : 0
         body[active]=body[active] sprintf("%02x",outgoing)
@@ -45,7 +46,14 @@ NR==1 {next}
         next
     }
     if (!syn[source] || !syn[destination] || (flags!=16 && flags!=17 && flags!=24 && flags!=25)) bad=1
-    if (source==listener && $11!="") {
+    frontier=(ack+modulo-base[destination])%modulo
+    if (frontier>expected[destination]+1) bad=1
+    if (frontier>acked[destination]) acked[destination]=frontier
+    if (source==listener && ack==1298 && !bytes && attempts==1) original_ack=$1
+    if (source==listener && profile=="duplicate" && $11!="") {
+        if (attempts!=2 || $11!=1033 || $13!=1298 || ack!=1298) bad=1
+        duplicate_ack=$1
+    } else if (source==listener && $11!="") {
         if ($11!=509 || ack!=base[active]) bad=1
         sacks++
         if ($13==1298 && !complete) {complete=$1; proof_time=$14}
@@ -63,12 +71,22 @@ NR==1 {next}
                 evidence=sacks
                 elapsed=1000*($14-started)
                 after_sack=1000*($14-proof_time)
+                if (probe && attempts==2) {probe_time=elapsed; probe_packet=$1}
             }
         }
+        # Linux can also repeat a segment before its ACK. Count those
+        # bytes separately and require a byte-exact original with the
+        # same boundaries, flags and still-unacknowledged sequence.
+        linux_peer=source==listener || source==client
+        copy=sent[source,offset,bytes,flags]++
+        if (linux_peer && copy && offset<acked[source]) bad=1
         for (position=offset;position<offset+bytes;position++) {
             if (seen[source,position]++) {
-                if (source!=active || position<lost || position>=lost+size) bad=1
-                repeated++
+                if (linux_peer && copy) peer_repeated++
+                else {
+                    if (source!=active || position<lost || position>=lost+size) bad=1
+                    repeated++
+                }
             } else unique[source]++
         }
     }
@@ -90,8 +108,14 @@ END {
         first=complete
         action=release
     } else {
-        if (attempts!=2 || repeated!=size || !(first<retry && retry<fin[active])) bad=1
-        if (profile=="tail") {if (sacks || elapsed<950) bad=1}
+        expected_copies=profile=="fallback" ? 3 : 2
+        if (attempts!=expected_copies || repeated!=size*(expected_copies-1) || !(first<retry && retry<fin[active])) bad=1
+        if (probe) {
+            if (sacks || probe_time<190 || probe_time>=750) bad=1
+            if (profile=="fallback" && (retry<=probe_packet || elapsed<950)) bad=1
+            if (profile=="duplicate" && !(first<original_ack && original_ack<probe_packet && probe_packet<duplicate_ack)) bad=1
+            if (profile!="duplicate" && original_ack) bad=1
+        } else if (profile=="tail") {if (sacks || elapsed<950) bad=1}
         else if (profile=="wide") {if (evidence<3 || elapsed>=750) bad=1}
         else {
             if (!complete || complete>=retry) bad=1
@@ -100,6 +124,8 @@ END {
         }
         action=retry
     }
+    if (!bad && peer_repeated) print "Linux unacknowledged payload repeats in bytes",peer_repeated
+    if (!bad && probe) printf "Tail probe packet %d after %.3f ms, DSACK packet %d\n", probe_packet,probe_time,duplicate_ack
     if (!bad) printf "TCP %s first %d action %d SACK reports %d unique %d repeated %d Linux FIN repeats %d delay_ms %.3f\n", \
         profile,first,action,sacks,2*(expected[active]+expected[passive]),repeated,repeated_fin,elapsed
     exit bad

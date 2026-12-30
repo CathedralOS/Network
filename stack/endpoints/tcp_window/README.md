@@ -114,11 +114,48 @@ ordinary retry. The counters `outgoing.early.armed`, `canceled` and
 tracking for the current flight. A later empty send queue permits
 tracking again. A fourth segment, a missing tail or no useful SACK
 leaves normal recovery in control. Severe reordering can still cause a
-spurious retransmission. This limited timer does not implement the
-per-packet loss detection, adaptive reordering or tail loss probes
-of [RFC 8985](https://www.rfc-editor.org/rfc/rfc8985).
+spurious retransmission. A missing final segment requires the
+separate [tail probe](#probe-the-last-data-segment) or normal timeout.
 
 See [the timer tests](early_tests.omg) and [the Linux comparison](../../../tests/tcp_linux/recovery.md).
+
+## Probe the last data segment
+
+A lost final segment cannot produce SACK evidence from later data.
+After SACK negotiation, call `connection.enable_tail_probe(connection)`
+once on an open stream with no queued bytes. The option starts off.
+It can coexist with short-flight recovery. The [probe](tail.omg)
+uses the one-segment case of the tail loss probe design in
+[RFC 8985, section 7](https://www.rfc-editor.org/rfc/rfc8985#section-7).
+
+- Wait for a new unambiguous local data RTT sample. A connection with
+  just one write and no such measurement uses normal timeout.
+- Track only the last original transmission. Arm once its entire
+  sequence range is the only outstanding data, no new data is queued,
+  the receiver has enough credit and no recovery is in progress.
+  Wait twice the smoothed RTT plus 200 ms for a delayed ACK. Only
+  schedule a probe strictly before the retransmission timeout.
+- A cumulative ACK, partial progress through that segment, a
+  non-advancing ACK, new queued data, smaller sender MSS, reset
+  or ordinary retransmission disarms the timer. Normal timeout takes
+  priority when polling late. The probe never moves that deadline.
+- Repeat exactly the retained bytes once. `Segment.tail_probe` is
+  true and `retry`, `probe` (persist) and `keepalive` are false. This
+  consumes no new sequence numbers, byte credit or retry attempts.
+  Ignore the ambiguous RTT. A later ordinary repair is still a retry.
+- An ACK exactly at the probe edge cannot distinguish the two copies.
+  The sender withholds congestion growth while the outcome is pending.
+  An exact duplicate SACK (DSACK) records duplicate delivery. Cumulative
+  progress beyond the probe without that evidence reduces congestion
+  once. A flow that ends at that edge can finish without attribution.
+
+Read `outgoing.tail.armed`, `canceled`, `sent`, `duplicates`,
+`reductions` and `fallbacks` on the live connection. Each count is
+per connection. This bounded policy omits new-data probes,
+multi-segment probes, full RACK loss detection and adaptive
+reordering. Use [the tests](tail_tests.omg) for exact deadlines and
+[the Linux traces](../../../tests/tcp_linux/tail.md) for observed
+probe, fallback and DSACK cases.
 
 ## Negotiate TCP timestamps
 

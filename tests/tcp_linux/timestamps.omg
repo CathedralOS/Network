@@ -6,6 +6,7 @@ use {network_sockets}/service.omg as api;
 use {network_sockets}/model.omg;
 use {network_sockets}/driver.omg;
 use {network_transport}/frame.omg;
+use {network_internet}/bytes.omg as be;
 use {network_transport}/routed.omg as route;
 use {omega}/language/core/authority/process_authority.omg as io;
 use {system}/time/time_host.omg as clock;
@@ -17,12 +18,18 @@ public data Scenario [copy] {
     # 3 case Reorder;
     # 4 case Tail;
     # 5 case Wide;
+    # 6 case Probe;
+    # 7 case Fallback;
+    # 8 case Duplicate;
 }
 
 public machine scenario(
     mode: u8
 ) -> Scenario {
     transition {
+        mode >= 30 -> Scenario::Duplicate,
+        mode >= 28 -> Scenario::Fallback,
+        mode >= 26 -> Scenario::Probe,
         mode >= 24 -> Scenario::Wide,
         mode >= 22 -> Scenario::Tail,
         mode >= 20 -> Scenario::Reorder,
@@ -34,6 +41,7 @@ public machine scenario(
 data Exchange {
     length: u64;
     early: bool8;
+    tail: bool8;
     handle: |model|::Handle;
     owner: u64;
     expected: [u8; 4096];
@@ -50,6 +58,10 @@ data Lab {
     release_at: u64;
     released: bool8;
     armed: u64;
+    probes: u64;
+    erased: u64;
+    duplicates: u64;
+    fallbacks: u64;
     early: u64;
     canceled: u64;
     service: |model|::Service;
@@ -81,6 +93,9 @@ public machine run(
         true -> {
             |console|::Console::write_line("Two timestamp echoes, two closes, zero active sockets");
             match scenario {
+                Scenario::Probe -> |console|::Console::write_line("One tail probe, zero ordinary retries"),
+                Scenario::Fallback -> |console|::Console::write_line("One tail probe, one ordinary retry"),
+                Scenario::Duplicate -> |console|::Console::write_line("Linux confirmed duplicate probe delivery"),
                 Scenario::Repair -> |console|::Console::write_line("One early repair"),
                 Scenario::Reorder -> |console|::Console::write_line("Reordered original arrived before repair"),
                 Scenario::Tail -> |console|::Console::write_line("Tail loss used normal timeout"),
@@ -103,6 +118,7 @@ machine setup(
         false -> 1313
     };
     lab.active.early = !(lab.scenario in Scenario::Baseline);
+    lab.active.tail = (lab.scenario in Scenario::Probe) || (lab.scenario in Scenario::Fallback) || (lab.scenario in Scenario::Duplicate);
     lab.passive.length = 1313;
     let policy: |model|::Policy = |model|::Policy {
         scope: 11,
@@ -181,7 +197,25 @@ machine input(
     mutable frame: |frame|::Frame;
     let good: bool8 = |tap|::read(fd, @mutable frame);
     let opening: |model|::Opening = |model|::Opening { sequence: 700, timestamps: true, first_timestamp: 0 };
-    let ok: bool8 = match frame.size > 0 {
+    // The duplicate-delivery profile ignores only complete, empty
+    // cumulative ACKs for the fixed request before the probe. The TAP
+    // observes every original ACK so the harness can verify the loss.
+    let offset: u64 = match |be|::word(@frame.bytes[..], 12) == 0x86dd {
+        true -> 54,
+        false -> 34
+    };
+    let drop: bool8 = (lab.scenario in Scenario::Duplicate) && lab.probes == 0 && lab.erased < 4 && offset <= 54 && frame.size == offset + 32
+        && frame.bytes[offset + 12] == 128 && frame.bytes[offset + 13] == 16 && |be|::word(@frame.bytes[..], offset) == 18181 && |be|::word(
+        @frame.bytes[..],
+        offset + 2
+    ) == 49161 && |be|::dword(@frame.bytes[..], offset + 8) == 1298;
+    match drop {
+        true -> {
+            lab.erased = lab.erased + 1;
+        },
+        false -> {}
+    };
+    let ok: bool8 = match frame.size > 0 && !drop {
         false -> true,
         true -> {
             let event: |driver|::Event = |driver|::input_with_opening(@mutable lab.service, 11, @frame, opening, now, 30000);
@@ -228,7 +262,15 @@ machine output(
 {
     mutable frame: |frame|::Frame;
     let event: |driver|::Event = |driver|::poll(@mutable lab.service, @mutable frame, now);
-    match event.retry && event.handle.generation == lab.active.handle.generation {
+    let active: bool8 = event.handle.generation == lab.active.handle.generation;
+    let tagged: bool8 = !event.tail_probe || (active && !event.retry && !event.probe && !event.keepalive);
+    match event.tail_probe && tagged {
+        true -> {
+            lab.probes = lab.probes +| 1;
+        },
+        false -> {}
+    };
+    match event.retry && active {
         true -> {
             lab.retries = lab.retries +| 1;
         },
@@ -237,6 +279,8 @@ machine output(
     let slot_index: u64 = lab.active.handle.index;
     match slot_index < 8 && lab.service.slots[slot_index].generation == lab.active.handle.generation && (lab.service.slots[slot_index].status in |model|::Status::OK) {
         true -> {
+            lab.duplicates = lab.service.slots[slot_index].flow.connection.outgoing.tail.duplicates;
+            lab.fallbacks = lab.service.slots[slot_index].flow.connection.outgoing.tail.fallbacks;
             lab.armed = lab.service.slots[slot_index].flow.connection.outgoing.early.armed;
             lab.early = lab.service.slots[slot_index].flow.connection.outgoing.early.repairs;
             lab.canceled = lab.service.slots[slot_index].flow.connection.outgoing.early.canceled;
@@ -269,7 +313,7 @@ machine output(
         },
         _ -> submit(fd, @frame)
     };
-    released && ok
+    released && ok && tagged
 }
 
 machine submit(
@@ -303,6 +347,7 @@ machine exchange(
             let negotiated: bool8 = service.slots[slot_index].flow.connection.timestamps.negotiated;
             flow.sent = match {
                 !negotiated || (flow.early && !|api|::enable_early_retransmit(service, flow.owner, flow.handle, now)) -> false,
+                flow.tail && !|api|::enable_tail_probe(service, flow.owner, flow.handle, now) -> false,
                 flow.owner == 1 -> |api|::write(service, flow.owner, flow.handle, @flow.expected[..size], now).count == size,
                 @flow.expected[..size] == @flow.body[..size] -> |api|::write(service, flow.owner, flow.handle, @flow.body[..size], now).count == size,
                 _ -> false
@@ -337,12 +382,16 @@ machine finish(
     let passive: |model|::Account = |api|::account(@mutable lab.service, 2, now);
     let exact: bool8 = active.read == lab.active.length && active.written == lab.active.length && passive.read == 1313 && passive.written == 1313;
     let done: bool8 = lab.service.failed == 0 && lab.service.active == 0 && lab.active.shutdown && lab.passive.shutdown;
+    let probe: bool8 = lab.armed == 0 && lab.early == 0 && lab.probes == 1;
     let recovery: bool8 = match lab.scenario {
+        Scenario::Probe -> probe && lab.retries == 0 && lab.duplicates == 0 && lab.fallbacks == 0,
+        Scenario::Fallback -> probe && lab.retries == 1 && lab.duplicates == 0 && lab.fallbacks == 1,
+        Scenario::Duplicate -> probe && lab.retries == 0 && lab.erased > 0 && lab.duplicates == 1 && lab.fallbacks == 0,
         Scenario::Repair -> lab.armed == 1 && lab.early == 1 && lab.retries == 1 && lab.canceled == 0,
         Scenario::Reorder -> lab.armed == 1 && lab.early == 0 && lab.released && lab.canceled == 1 && lab.retries == 0,
         _ -> lab.armed == 0 && lab.early == 0 && lab.retries == 1
     };
-    transition exact && done && recovery {
+    transition exact && done && recovery && lab.active.tail == (lab.probes == 1) {
         true -> 0,
         false -> 17
     }
