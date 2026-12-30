@@ -317,3 +317,6 @@ tcp-windows:
 	done
 	jq -es 'length==23 and .[2].window_factor==1024 and .[14].bytes_in_flight==2048 and .[14].window_full' $(D)/window.jsonl
 	jq -es 'length==170 and .[68].bytes_in_flight==2048 and .[69].zero_window and .[71].zero_window and .[73].window_update' $(D)/stalled.jsonl
+
+include tests/differential/mdns.mk
+compare: mdns

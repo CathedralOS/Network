@@ -1,0 +1,311 @@
+// Keep answers, authority and additional records distinct. In particular,
+// glue and announced addresses must never satisfy dns.answer.a.
+use {network_dns}/records.omg as rows;
+use {network_dns}/wire.omg as dns;
+use {network_dns}/service.omg;
+use {network_dns}/svcb.omg as binding;
+use {network_internet}/bytes.omg as be;
+use decode/services.omg as bindings;
+use evidence.omg;
+use layers.omg as layer;
+
+public const LAST: u16 = 336;
+
+public machine name(
+    id: u16
+) -> @[u8] {
+    transition id {
+        311 -> "mdns.qu",
+        312 -> "mdns.cache_flush",
+        313 -> "dns.srv.priority",
+        314 -> "dns.srv.weight",
+        315 -> "dns.srv.port",
+        316 -> "dns.srv.target.length",
+        317 -> "dns.ptr.target.length",
+        318 -> "dns.txt.length",
+        320 -> "dns.authority.type",
+        321 -> "dns.authority.class",
+        322 -> "dns.authority.ttl",
+        323 -> "dns.authority.length",
+        324 -> "dns.authority.a",
+        325 -> "dns.authority.aaaa.high",
+        326 -> "dns.authority.aaaa.low",
+        330 -> "dns.additional.type",
+        331 -> "dns.additional.class",
+        332 -> "dns.additional.ttl",
+        333 -> "dns.additional.length",
+        334 -> "dns.additional.a",
+        335 -> "dns.additional.aaaa.high",
+        336 -> "dns.additional.aaaa.low",
+        _ -> "unknown"
+    }
+}
+
+data Fields [copy] {
+    node: u8;
+    kind: u16;
+    class_code: u16;
+    ttl: u16;
+    length: u16;
+    address: u16;
+    high: u16;
+    low: u16;
+}
+
+machine fields(
+    section: |rows|::Section
+) -> Fields {
+    transition section {
+        |rows|::Section::Authority -> Fields {
+                node: |layer|::AUTHORITY,
+                kind: 320,
+                class_code: 321,
+                ttl: 322,
+                length: 323,
+                address: 324,
+                high: 325,
+                low: 326
+            },
+        |rows|::Section::Additional ->
+            Fields {
+                node: |layer|::ADDITIONAL,
+                kind: 330,
+                class_code: 331,
+                ttl: 332,
+                length: 333,
+                address: 334,
+                high: 335,
+                low: 336
+            },
+        _ -> Fields {
+                node: |layer|::ANSWER,
+                kind: 36,
+                class_code: 171,
+                ttl: 37,
+                length: 172,
+                address: 38,
+                high: 173,
+                low: 174
+            }
+    }
+}
+
+data Context [copy] {
+    base: u64;
+    parent: u64;
+    profile: |service|::Profile;
+}
+
+public machine decode(
+    report: @mutable |evidence|::Report,
+    bytes: @[u8],
+    base: u64,
+    parent: u64,
+    message: @|dns|::Message
+) -> u8 {
+    let source: u16 = report.transport.source.port;
+    let destination: u16 = report.transport.destination.port;
+    let profile: |service|::Profile = match source != 53 && destination != 53 && (source == |service|::MDNS_PORT || destination == |service|::MDNS_PORT) {
+        true -> |service|::Profile::Multicast,
+        false -> |service|::Profile::Unicast
+    };
+    let context: Context = Context { base: base, parent: parent, profile: profile };
+    mutable cursor: |rows|::Cursor = |rows|::start(message);
+    walk(report, bytes, context, @mutable cursor, 8, 8)
+}
+
+machine walk(
+    report: @mutable |evidence|::Report,
+    bytes: @[u8],
+    context: Context,
+    cursor: @mutable |rows|::Cursor,
+    questions: u64,
+    records: u64
+) -> u8
+    requires questions <= 8 && records <= 8
+    terminates by questions + records
+{
+    let section: |rows|::Section = |rows|::section(cursor);
+    let question: bool8 = section == |rows|::Section::Question;
+    let start: u64 = cursor.offset;
+    let status: u8 = match {
+        section == |rows|::Section::End -> |evidence|::OK,
+        (question && questions == 0) || (!question && records == 0) -> |evidence|::LIMIT,
+        _ -> {
+            let item: |dns|::Record = |rows|::next(bytes, cursor);
+            match {
+                item.status == |dns|::LIMIT -> |evidence|::LIMIT,
+                item.status != |dns|::OK -> item.status,
+                item.end <= start || item.end > bytes.length -> |evidence|::INVALID,
+                question -> query(report, context, start, @item),
+                _ -> resource(report, bytes, context, start, fields(section), @item)
+            }
+        }
+    };
+    transition {
+        report.overflow -> |evidence|::LIMIT,
+        section == |rows|::Section::End || status != |evidence|::OK -> status,
+        question && questions > 0 -> walk(report, bytes, context, cursor, questions - 1, records),
+        !question && records > 0 -> walk(report, bytes, context, cursor, questions, records - 1),
+        _ -> |evidence|::LIMIT
+    }
+}
+
+machine query(
+    report: @mutable |evidence|::Report,
+    context: Context,
+    start: u64,
+    item: @|dns|::Record
+) -> u8 {
+    let length: u64 = item.end -| start;
+    let offset: u64 = context.base +| item.owner_end;
+    let code: u16 = |service|::class_code(context.profile, item.class_code);
+    |evidence|::child(report, context.parent, |layer|::QUESTION, 0, context.base +| start, length, length, true);
+    |evidence|::add(report, 34, offset, 2, item.kind as u64);
+    |evidence|::add(report, 35, offset +| 2, 2, code as u64);
+    match context.profile == |service|::Profile::Multicast {
+        true -> {
+            |evidence|::add(report, 311, offset +| 2, 1, (item.class_code >> 15) as u64);
+        },
+        false -> {}
+    };
+    |evidence|::OK
+}
+
+machine resource(
+    report: @mutable |evidence|::Report,
+    bytes: @[u8],
+    context: Context,
+    start: u64,
+    ids: Fields,
+    item: @|dns|::Record
+) -> u8 {
+    let offset: u64 = context.base +| item.owner_end;
+    let data_offset: u64 = item.data_offset;
+    let base: u64 = context.base;
+    let multicast: bool8 = context.profile == |service|::Profile::Multicast && item.kind != 41;
+    let code: u16 = match multicast {
+        true -> |service|::class_code(context.profile, item.class_code),
+        false -> item.class_code
+    };
+    let ipv4: bool8 = item.kind == |dns|::A && code == 1 && item.data_length == 4;
+    let ipv6: bool8 = item.kind == |dns|::AAAA && code == 1 && item.data_length == 16;
+    let extra: u64 = match {
+        ipv4 -> 1,
+        ipv6 -> 2,
+        _ -> 0
+    };
+    let required: u64 = match multicast {
+        true -> 5 +| extra,
+        false -> 4 +| extra
+    };
+    let status: u8 = match {
+        data_offset > bytes.length -> |evidence|::INVALID,
+        report.count > |evidence|::MAX_FIELDS -| required || (report.include_layers && report.tree.count >= 20) -> {
+            report.overflow = true;
+            |evidence|::LIMIT
+        },
+        _ -> {
+            |evidence|::child(report, context.parent, ids.node, 0, base +| start, data_offset -| start, item.end -| start, true);
+            |evidence|::add(report, ids.kind, offset, 2, item.kind as u64);
+            |evidence|::add(report, ids.class_code, offset +| 2, 2, code as u64);
+            match multicast {
+                true -> {
+                    |evidence|::add(report, 312, offset +| 2, 1, (item.class_code >> 15) as u64);
+                },
+                false -> {}
+            };
+            |evidence|::add(report, ids.ttl, offset +| 4, 4, item.ttl as u64);
+            |evidence|::add(report, ids.length, offset +| 8, 2, item.data_length);
+            match {
+                ipv4 && 4 <= bytes.length - data_offset -> {
+                    |evidence|::add(report, ids.address, base +| data_offset, 4, |be|::dword(bytes, data_offset) as u64);
+                    |evidence|::OK
+                },
+                ipv6 && 16 <= bytes.length - data_offset -> {
+                    |evidence|::add(report, ids.high, base +| data_offset, 8, |evidence|::half(bytes, data_offset));
+                    |evidence|::add(report, ids.low, base +| data_offset +| 8, 8, |evidence|::half(bytes, data_offset + 8));
+                    |evidence|::OK
+                },
+                code != 1 -> |evidence|::OK,
+                item.kind == |dns|::A || item.kind == |dns|::AAAA -> |evidence|::INVALID,
+                item.kind == |binding|::SVCB || item.kind == |binding|::HTTPS -> |bindings|::service(report, bytes, base, item),
+                item.kind == |service|::PTR || item.kind == |service|::SRV -> target (report, bytes, context, item),
+                item.kind == |service|::TXT -> strings(report, bytes, base, item, data_offset, 16),
+                _ -> |evidence|::OK
+            }
+        }
+    };
+    status
+}
+
+machine target(
+    report: @mutable |evidence|::Report,
+    bytes: @[u8],
+    context: Context,
+    item: @|dns|::Record
+) -> u8 {
+    let result: |service|::Target = |service|::target (bytes, item, context.profile);
+    let start: u64 = context.base +| item.data_offset;
+    let status: u8 = match {
+        result.status == |dns|::LIMIT -> |evidence|::LIMIT,
+        result.status != |dns|::OK -> |evidence|::INVALID,
+        item.kind == |service|::PTR -> {
+            |evidence|::add(report, 317, start, item.data_length, item.data_length);
+            |evidence|::OK
+        },
+        _ -> {
+            |evidence|::add(report, 313, start, 2, result.priority as u64);
+            |evidence|::add(report, 314, start +| 2, 2, result.weight as u64);
+            |evidence|::add(report, 315, start +| 4, 2, result.port as u64);
+            |evidence|::add(report, 316, start +| 6, item.data_length -| 6, item.data_length -| 6);
+            |evidence|::OK
+        }
+    };
+    status
+}
+
+machine strings(
+    report: @mutable |evidence|::Report,
+    bytes: @[u8],
+    base: u64,
+    item: @|dns|::Record,
+    offset: u64,
+    remaining: u64
+) -> u8
+    terminates by remaining
+{
+    let text: |service|::Text = |service|::text(bytes, item, offset);
+    match text {
+        |service|::Text::String { start, end } -> {
+            match remaining > 0 {
+                true -> {
+                    |evidence|::add(report, 318, base +| offset, 1, end -| start);
+                },
+                false -> {}
+            };
+        },
+        _ -> {}
+    };
+    transition text {
+        |service|::Text::Invalid -> |evidence|::INVALID,
+        |service|::Text::End -> |evidence|::OK,
+        |service|::Text::String { start, end } -> advance(report, bytes, base, item, end, remaining)
+    }
+
+    machine advance(
+        report: @mutable |evidence|::Report,
+        bytes: @[u8],
+        base: u64,
+        item: @|dns|::Record,
+        end: u64,
+        remaining: u64
+    ) -> u8
+        terminates by remaining
+    {
+        transition {
+            remaining == 0 || report.overflow -> |evidence|::LIMIT,
+            _ -> strings(report, bytes, base, item, end, remaining - 1)
+        }
+    }
+}
