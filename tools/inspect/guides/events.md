@@ -17,6 +17,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Save the completing packets](captures.md#save-packets-that-complete-matching-events)
 - [Count selected events over time](intervals.md#event-intervals)
 - [Inspect services in busy captures](#inspect-services-in-busy-captures)
+- [Decode out-of-order TCP traffic](reordering.md)
 - [Check recent retransmissions](#check-recent-retransmissions)
 - [Replay a complete flow](#replay-a-complete-flow)
 - [Filter or export Host, SNI and paths](#filter-or-export-host-sni-and-paths)
@@ -102,8 +103,9 @@ JSON summary before relying on projected results.
 | `conflicting_repeats` | Bytes disagree, FIN precedes known data or data crosses a known FIN |
 | `unverified_repeats` | Some of the repeated bytes are no longer retained |
 
-A conflict or unknown overlap stops that sender. Earlier observations
-remain visible. Gaps, resets and truncation retain the usual stop rules.
+By default a conflict or unknown overlap stops that sender. Earlier
+observations remain visible. To wait for missing TCP bytes in application
+reports, add [`--reorder`](reordering.md) before `--flows` or `--where`.
 These counts concern payload observed during the scan. They cannot
 determine why a peer sent the same bytes again. Use
 [full replay](#replay-a-complete-flow) to verify an entire conversation
