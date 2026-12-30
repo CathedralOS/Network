@@ -1,0 +1,207 @@
+# Streaming inspection benchmark
+
+Run from the Network root on Linux x86-64 with Omega, GNU Make, Bash and GNU coreutils.
+
+```sh
+make -f tests/benchmarks/capture/Makefile check large
+```
+
+The **check** target generates two local files over 2 MiB, verifies a final matching frame in each format and confirms that a truncated last block returns status 5. The **large** target pipes over 4 GiB per format directly from the synthetic generator to the inspector. No multi-gigabyte file is created. Both producer and consumer exit codes are checked.
+
+The time printed by Bash measures each complete pipeline including generation, pipe I/O, filtering, dissection and JSON export. This is a throughput test of scanning over large records with one matching field. It does not estimate the cost of full protocol decoding or printing every packet. For a rough GiB/s measurement divide four by elapsed seconds for each pipeline.
+
+Each input contains 32 or 65,536 records of 65,536 bytes followed by an Ethernet frame with experimental EtherType 0x88b5. The generator intentionally chooses large records with unsupported payloads. The inspector should export exactly the last packet for each input, which tests the absolute packet number and offset independently of the rolling window. In PCAP the final frame begins after the 24-byte header, prior records and a 16-byte record header. In PCAPNG the file prefix is 72 bytes and the Enhanced Packet Block header is 28 bytes. Both timings and the second format's signed offset survive the scan.
+
+See [small.jsonl](small.jsonl) and [large.jsonl](large.jsonl) for the expected output.
+
+## Independent reader comparison
+
+With GNU time and Wireshark 4.4.19 on Linux, run
+`make -f tests/benchmarks/capture/Makefile compare`. Each reader consumes a
+separate pipe with the same generated records. TShark runs with name
+resolution off, displays only the selected EtherType and projects
+frame number, timestamp and EtherType. The check fails if either reader
+loses the final record or reports an unexpected timestamp. Inspect also
+checks absolute offset and capture metadata against the JSON fixture.
+
+GNU time reports elapsed, user and system seconds and maximum resident
+set size in KiB for each reader, including startup and pipe stalls.
+Producer memory and CPU are excluded. The raw results are in
+`build/{inspect,tshark}-{P,N}.time`. The first comparison ran on a
+shared Linux x86-64 worker with other builds in progress.
+
+| Container | Reader | Wall s | User s | System s | Peak KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| PCAP | inspect | 4.64 | 0.04 | 0.67 | 2440 |
+| PCAP | tshark | 3.06 | 0.50 | 0.35 | 152284 |
+| PCAPNG | inspect | 2.78 | 0.03 | 0.57 | 2440 |
+| PCAPNG | tshark | 7.34 | 0.62 | 1.19 | 152148 |
+
+These single runs check bounded ingestion with one matched frame.
+The output formats, built-in dissectors and startup costs differ.
+Wall times on shared infrastructure varied even between the two formats.
+Use repeated runs on an idle machine for performance comparisons.
+
+The **check** target also streams a SYN followed by 32 synthetic TCP
+segments in decreasing sequence order through `--follow 1 --raw-a`.
+Each segment contains 32 KiB of one repeated byte. The sequence wraps
+through zero and FIN arrives before the gaps close. An independent
+comparison checks every byte of the resulting 1 MiB export. A second
+case exceeds the limit by one segment and requires status 4 with empty
+standard output.
+
+The `f` generator covers the conversation limit with 4097 distinct
+synthetic TCP opening tuples and 4096 reverse-order closures on the same
+sender. The check expects one excluded tuple, complete directional
+accounting for the shared service endpoint and successful follow of
+conversation 4096. Selecting the excluded conversation must return
+exit 4 and no data.
+
+The same test projects flow and stream numbers without a flow filter.
+The late packet of a tracked conversation retains its original identity.
+Packet 4097 has no available slot. The TSV output omits it and the
+process returns 4, with packets 4096 and 4098 still assigned stream 4095.
+
+The same multi-window fixtures pass through `--capture` unchanged, then
+through a filtered binary pipe to a second inspector. The filtered pipe
+must contain exactly the final sentinel in each format.
+
+## Filtering a million small packets
+
+Run `make -f tests/benchmarks/capture/Makefile mixed` with GNU time, awk,
+mergecap and TShark. The target needs about 250 MiB free. It appends
+the [nghttp2 exchange](../../../tools/inspect/fixtures/http2.pcap) and
+[synthetic Ethernet cases](../../../tests/differential/) in file order.
+Repeating those 31 frames 32,768 times produces 1,015,808 records
+in a 112,689,176-byte file. Each reader selects TCP destination 38082
+or a DNS ID and writes packet number, TCP source port and UDP destination
+port as TSV. Compare all 327,680 rows including empty cells on each run.
+Input generation and output comparison are outside the timed commands.
+
+The same TCP sequence numbers, addresses and clocks recur thousands
+of times. This exercises field projection and output, not independent
+conversations. Default TShark exceeded the 240-second timeout on this
+artificial replay in a shared build environment. Use `-M 31744` to reset
+TShark session state every 1024 complete repetitions. That resets packet
+numbers as well. Every first packet is selected, so restore the absolute
+number at each restart before comparing. Inspect runs a single pass with
+no resets. Output normalization removes its header.
+
+Linux x86-64, Omega f0013bcf, Wireshark 4.4.19 and Network 5decc26 with
+this target, repeated on the same shared worker. The commands alternate
+inspect then TShark. Times include startup, file I/O and TSV output.
+No warmup or cache eviction. RSS is GNU time's peak in KiB.
+
+| Run | Reader | Wall s | User s | System s | Peak KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | inspect | 2.62 | 1.56 | 0.12 | 3764 |
+| 1 | tshark | 28.74 | 15.75 | 0.39 | 235448 |
+| 2 | inspect | 2.97 | 1.82 | 0.20 | 3764 |
+| 2 | tshark | 25.79 | 14.41 | 0.26 | 236264 |
+| 3 | inspect | 3.17 | 1.58 | 0.15 | 3764 |
+| 3 | tshark | 40.11 | 14.72 | 0.47 | 236376 |
+
+TShark runs a much larger dissector set and tracks connection state.
+These results apply to this specific stateless query and synthetic load.
+
+## Rotating and joining 128 files
+
+Run `make -f tests/benchmarks/capture/Makefile series` on Linux x86-64 with GNU
+time, jq and mergecap. Allow about 400 MiB free. This uses the mixed PCAP
+above, rotates every 7936 packets and checks the simultaneous stream against
+the original. It replays all 128 files three times using each tool. Every
+output must be byte-identical to the original. A final replay through inspect
+must produce exactly the same 327,680 selected rows as single-file input.
+
+One shared-worker run with Wireshark 4.4.19, unsorted file order and no
+cache control yielded these values. The split step took 1.55 seconds and
+1024 KiB peak RSS, including concurrent delivery to a byte comparison. The
+table times file reconstruction alone. Input creation, comparison and final
+inspection are outside the timed commands.
+
+| Run | Tool | Wall s | User s | System s | Peak KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | segments join | 1.64 | 0.03 | 0.54 | 1024 |
+| 1 | mergecap -a | 0.75 | 0.16 | 0.15 | 226368 |
+| 2 | segments join | 0.10 | 0.01 | 0.06 | 1024 |
+| 2 | mergecap -a | 0.56 | 0.20 | 0.19 | 226352 |
+| 3 | segments join | 0.61 | 0.02 | 0.24 | 1024 |
+| 3 | mergecap -a | 0.77 | 0.16 | 0.18 | 226204 |
+
+These timings vary widely. [segments join](../../../tools/segments/) handles
+only classic PCAP inputs with identical global headers and reads one file
+at a time. Mergecap supports additional formats and merge policies.
+
+## Timestamp-ordered mixed merge
+
+Run `make -f tests/benchmarks/capture/Makefile ordered` with GNU time, mergecap,
+TShark and jq. Allow about 100 MiB free. The four inputs include classic
+PCAP in both byte orders, opposite-endian PCAPNG sections and nine output
+interfaces. The target repeats one packet 32,768 times in each of the
+three [clock recordings](../../../tools/segments/fixtures/). These packets
+all represent 1.000123 seconds. The remaining 14 packets include times
+one nanosecond before and after that instant. Every source is sorted.
+
+One run on the shared Linux x86-64 worker with Wireshark 4.4.19 produced
+the following times. The processes read the same inputs and write separate
+PCAPNG outputs. Timings include startup and exclude input construction
+and output checks. The final output pair was compared for all 98,318
+timestamps, interface IDs, captured and original lengths, encapsulations,
+TShark packet hex dumps and inspect UDP port projections.
+
+| Run | Tool | Wall s | User s | System s | Peak KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | segments merge | 0.07 | 0.03 | 0.02 | 3200 |
+| 1 | mergecap -I none | 0.02 | 0.02 | 0.00 | 15228 |
+| 2 | segments merge | 0.08 | 0.03 | 0.03 | 3200 |
+| 2 | mergecap -I none | 0.05 | 0.02 | 0.01 | 15252 |
+| 3 | segments merge | 0.11 | 0.05 | 0.02 | 3200 |
+| 3 | mergecap -I none | 0.04 | 0.02 | 0.01 | 15156 |
+
+These short, tie-heavy runs show the cost of this workload only. The
+[normalized merge](../../../tools/segments/) accepts at most 32 interfaces
+and omits optional annotations.
+
+## Two-input comparison
+
+The `check` target compares the two generated files under a 4096 KiB
+stack limit. The 32 differently sized frames produce changes, and the
+final frame matches across formats. The `large` target uses two concurrent
+classic PCAP producers with 65,537 records and over 4 GiB each, checking
+that every frame matches. Both comparisons use bounded streaming windows.
+
+A local Linux x86-64 run using two pipes, with the second exposed as a
+named FIFO, took 3.66 s for the matching pair. GNU time measured 2356 KiB
+peak resident memory for the inspector under timeout. This exercises the
+byte equality path. A capture with many changes also pays for both packet
+trees and the difference rows.
+
+## Complete TLS record stream
+
+```sh
+make -f tests/benchmarks/capture/Makefile records
+```
+
+The `t` generator writes a synthetic, closed TCP exchange with exactly
+1 MiB in one direction. Its 1024 TLS application-data envelopes each
+carry 1019 opaque bytes. No handshake, keys or actual encrypted data
+are involved. The 33 TCP payload segments have different alignment from
+the records and the sequence wraps. A 6144 KiB stack test requires
+the inspector to recover all 1024 records and attribute one split
+record to packets 3 and 5. The `records` target compares every payload
+length and ending packet with TShark.
+
+## Capture-wide TLS queries
+
+```sh
+make -f tests/benchmarks/capture/Makefile records
+make -f tests/benchmarks/capture/Makefile large-records
+```
+
+`records` compares 1024 record lengths and completion packets against
+TShark for both full follow and streaming decode. It then pipes 130816
+records through the streaming view. `large-records` generates 4303323136
+TCP data bytes on one stream, checks the final event's packet, offset and
+ordinal, and requires both FINs. The inspector runs with a 6144 KiB stack.
+Inputs are generated offline with opaque synthetic TLS application data.
+No large capture file is written.

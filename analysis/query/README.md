@@ -29,13 +29,40 @@ Parentheses override the usual precedence of `!`, then `&&`, then `||`. Spaces a
 
 Programs accept up to 1024 input bytes, 32 instructions including logical operators, 32 nested parentheses and 128 parser steps. Compilation uses a bounded work stack. Evaluation uses a separate stack of 32 booleans.
 
+## Repeated wire fields
+
+Use an indexed field or aggregate on the left side of a comparison.
+A wire field is a name with a packet ID in the catalog. The operators
+below apply to that one ID in a report. They cannot combine IDs or
+operate on metadata, event fields or synthetic address aliases.
+
+| Expression | Selection |
+| --- | --- |
+| `count(dns.answer.ttl)=0` | No observed TTL, including a packet without DNS |
+| `min(dns.answer.ttl)>=60` | At least one TTL, all 60 or greater |
+| `max(dns.answer.ttl) in {300..600}` | The largest TTL falls in this range |
+| `all vlan.tci!=8` | At least one tag value and none equal to 8 |
+| `any vlan.tci=8` | An explicit existential test, equivalent to `vlan.tci=8` |
+| `dns.answer.ttl[1]@offset=96` | The second TTL starts at byte 96 |
+
+Indices and `@offset`, `@length`, `@count` use the [projection](#projection)
+syntax. An indexed field can stand alone to test presence. The count
+forms require a comparison and include zero. Min and max require a
+comparison and apply only to unsigned numeric fields. On an absent
+field, min, max, any and all fail even for inequality. Quantifiers
+require a comparison against the plain field. Use `all` with a single
+comparison, as set membership expands to independent comparisons.
+Nesting functions and selecting a coordinate inside a function are
+unsupported. A count covers only retained evidence, which can be
+incomplete on a truncated packet or a dissector limit.
+
 ## Frame metadata
 
 `frame.*` values are display predicates. They have no packet byte spans or
 projection IDs. The ordinary `matches` function supplies report metadata only.
 Pass `|display|::matches_in(@program, @report, frame, @context)` for capture
 metadata. Set `context.number` to the original one-based packet number and
-`context.record` to the [record](../../capture/pcap/record.omg) produced by
+`context.record` to the [record](../capture/pcap/record.omg) produced by
 either capture reader. A zero number or non-packet record makes capture
 metadata absent. Comparisons on absent values fail, including `!=`.
 
@@ -58,7 +85,7 @@ cases use `frame.status=short && frame.truncated=false`.
 Compare raw timestamp ticks only within a common interface clock.
 
 Use `frame.time_epoch>=1.000123 && frame.time_epoch<2` for a half-open
-window. This compares [signed decimal seconds](../../capture/pcapng/README.md#decimal-epoch-seconds)
+window. This compares [signed decimal seconds](../capture/pcapng/README.md#decimal-epoch-seconds)
 without rounding on either side. Use `in` for closed intervals and
 individual times. A query can contain 16 timestamp literals, counting
 each range as two. Bare presence requires a timed capture record.

@@ -297,3 +297,5 @@ compare: http2-objects
 
 include tests/differential/metadata.mk
 compare: metadata
+
+include tests/differential/query.mk

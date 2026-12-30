@@ -73,7 +73,7 @@ apply to the network lab under `source/distribution/lab/network/native`.
   Ethernet pair, IPv4 addresses, header, length, fragment flags,
   UDP ports and checksums before forwarding one response.
 - `guest_tcp.omg` accepts only the exact GET and gateway. Network's
-  [windowed endpoint](../../endpoints/tcp_window) provides the active
+  [windowed endpoint](../../stack/endpoints/tcp_window) provides the active
   connection, timers, retransmission and orderly close. The adapter
   converts this kernel's 100 Hz ticks to milliseconds. Its response
   buffer rejects 1200 bytes or more. It returns data after both FINs.
@@ -118,7 +118,7 @@ git -C "$LAB/Network-user" apply "$patches/network.patch"
 cd "$LAB/Cathedral-user"
 git diff --name-only | cmp - "$NETWORK/tests/cathedral_guest/userspace.list"
 git apply "$patches/guest.patch"
-for dir in core/internet protocols/{ipv4,udp,dns,http,tcp} clients/dns endpoints/tcp_window; do
+for dir in core/internet protocols/{ipv4,udp,dns,http,tcp} clients/dns stack/endpoints/tcp_window; do
     (cd "$LAB/Network-user" && timeout 180 "$OMEGA_BIN" build --compare-tests \
         --build-dir "build/$dir" "$dir/build.omg" </dev/null)
     mkdir -p "source/stack/$dir"

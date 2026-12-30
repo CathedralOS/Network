@@ -124,6 +124,6 @@ There is no resolution of `omega.invalid`. It appears only in the Host
 header. The peer listens on 127.0.0.1:18181, bounds input to 128 bytes and
 uses an external process deadline. QEMU proxies TCP, so the observed
 retransmission is slirp's. This exercise does not run the current
-[windowed TCP endpoint](../../endpoints/tcp_window) in the guest or
+[windowed TCP endpoint](../../stack/endpoints/tcp_window) in the guest or
 establish that current Cathedral boots. See the
 [Linux peer tests](../tcp_linux) for the current endpoint on a real TAP.

@@ -29,7 +29,7 @@ metrics. They do not measure protocol correctness or filter compatibility.
 
 The verification target also checks formatting, local UDP and TCP examples,
 expected CLI output, [deterministic replay](../tests/replay/) and the
-[packet benchmark](../benchmarks/packet/). These exercises use loopback
+[packet benchmark](../tests/benchmarks/packet/). These exercises use loopback
 or offline fixtures. The Frame adapter checks OS types and protocol behavior.
 An actual Cathedral boot and service cutover require separate tests.
 
@@ -53,7 +53,7 @@ make -f tests/peers/Makefile
 | `make -f tests/https/Makefile` | nghttpd and OpenSSL check ALPN, HTTP versions, wrong trust or name, gzip, cancellation and concurrent transfers. |
 | `make -f tests/streaming/Makefile` | nginx, OpenSSL and nghttpd check 1,048,583-byte incremental POST and PUT, stalled upload backpressure, gzip, Brotli, deflate, read deadlines and consumer cancellation. Uses brotli and pigz. |
 | `make -f tests/http_retry/Makefile trace` | nginx checks single-attempt requests on 421 across buffered, batched, POST and WSS paths and enforces read limits for slow 401 and 407 bodies. socat verifies no duplicate CONNECT on a persistent proxy connection. |
-| `make -f tests/eventsource/Makefile trace` | nginx checks HTTP/2 event delivery, gzip, UTF-8 resume IDs, cancellation, changed grants, explicit redirect approval, resume ID isolation, pinned GET and PUT and no DNS fallback. |
+| `make -f tests/eventsource/Makefile trace` | nginx checks HTTP/2 event delivery, gzip, UTF-8 resume IDs, cancellation, changed grants, explicit redirect approval, resume ID isolation, pinned GET and PUT, browser cookie rotation, invalidation after leaving the origin and 35 closed connections without DNS fallback. |
 | `make -f tests/doh/Makefile` | Unbound answers A, AAAA, aliases and negatives over HTTPS. nginx and fixture logs check wrong trust, media, redirects and invalid DNS payloads. |
 | `make -f tests/pool/Makefile` | nginx checks session-scoped HTTP/1.1 and HTTP/2 transport reuse, ordered cookies, timeouts and isolation. |
 | `make -f tests/scheduled/Makefile trace` | Five GETs share one pinned HTTP/2 connection. Verify per-slot cancellation, deadlines, 421 isolation, cookie and HSTS commit and a declined sixth job. |
@@ -121,16 +121,16 @@ Use trusted dependencies. Do not substitute a live public peer.
   The recorded run rotated ten TCP packets across five files with zero reported drops.
   The inspector and TShark recovered the same eleven bytes each way.
   This exercise does not require host packet-capture privileges.
-- [Large-stream comparison](../benchmarks/capture/) checks offsets above
+- [Large-stream comparison](../tests/benchmarks/capture/) checks offsets above
   4 GiB, timestamps and reader peak memory. Run
-  `make -f benchmarks/capture/Makefile compare` with GNU time.
-- [Streaming TLS](../benchmarks/capture/) uses
-  `make -f benchmarks/capture/Makefile records` to compare 1,024 records
+  `make -f tests/benchmarks/capture/Makefile compare` with GNU time.
+- [Streaming TLS](../tests/benchmarks/capture/) uses
+  `make -f tests/benchmarks/capture/Makefile records` to compare 1,024 records
   with TShark and `large-records` to check the final event beyond 4 GiB.
-- [Small packets](../benchmarks/capture/) use `make -f benchmarks/capture/Makefile mixed`
+- [Small packets](../tests/benchmarks/capture/) use `make -f tests/benchmarks/capture/Makefile mixed`
   with mergecap, TShark and GNU time. See the benchmark for session resets
   and the default-settings timeout on artificial repetition.
-- [Multi-file replay](../tools/segments/) uses `make -f benchmarks/capture/Makefile series`
+- [Multi-file replay](../tools/segments/) uses `make -f tests/benchmarks/capture/Makefile series`
   with mergecap and GNU time. The `ordered` target adds TShark and checks a
   three-way tie across 98,304 packets. The delayed pipe experiment uses
   `make -f tools/capture/Makefile pressure` on Linux.
@@ -151,7 +151,7 @@ Use trusted dependencies. Do not substitute a live public peer.
   three captures. Run the opt-in smoke target for live isolated boots.
   The [optional Chromatic guest](../examples/chromatic/) uses the
   URL and origin code inside that guest with the same broker checks.
-- [Windowed TCP](../endpoints/tcp_window/interop.md) describes the
+- [Windowed TCP](../stack/endpoints/tcp_window/interop.md) describes the
   independent smoltcp exchange. The committed tests replay its segments.
 - [Chromatic](https://github.com/CathedralOS/Chromatic/pull/116) pins the
   compiler, Network and Cryptography separately. Its `python3 tools/verify.py hosted`

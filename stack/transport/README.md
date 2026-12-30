@@ -54,7 +54,7 @@ For concurrent users with separate budgets, see [the socket service](../sockets/
 The untagged Ethernet profile admits fixed-header IPv4 and IPv6 packets,
 no fragments or extension headers, positive hop counts and valid transport
 checksums. Each channel has its own [path MTU](../pmtu/) history. The
-[windowed TCP endpoint](../../endpoints/tcp_window/) owns its send and
+[windowed TCP endpoint](../endpoints/tcp_window/) owns its send and
 receive rings, congestion and retransmission behavior. The
 [Cathedral adapter](../../integrations/cathedral/) uses these same
 operations with the OS frame type.

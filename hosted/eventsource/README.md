@@ -6,7 +6,16 @@ and [event stream decoder](../../protocols/sse/) through the hosted
 libraries as that client plus libidn2. See the [application](../../tests/eventsource/main.omg)
 and [build grants](../../tests/eventsource/build.omg).
 
-## Subscribe
+Choose the entry point by who owns credentials.
+
+| Event | First decision | Follow through |
+| --- | --- | --- |
+| Subscribe without cookies | [session.open or open_to](session.omg) validates the independent origin and destination | [Scheduler](../../clients/eventsource/schedule.omg) and [event decoder](../../protocols/sse/stream.omg) |
+| Subscribe from an active HTTPS page | [browser.open](browser.omg) checks the active profile and numeric route | [Shared cookie and HSTS policy](../navigation/upgrade.omg) |
+| A retry is due | [browser.step](browser.omg) or [session.step_to](session.omg) checks the grants before claiming a connection | [HTTP dispatch](../http/fetch.omg) and [stream lifetime](../http/streaming/exchange.omg) |
+| The listener declines an event | [session.consume](session.omg) cancels the scheduler | [HTTP cleanup](../http/streaming/transfer.omg) runs before the step returns |
+
+## Subscribe without cookies
 
 1. Start with a private zeroed Subscription and a nonzero partition.
    Supply an independently granted canonical HTTPS origin, full URL,
@@ -96,6 +105,44 @@ retaining the absolute deadline and spent attempts. The accepted path
 becomes the URL for later retries. Only a fresh `step_to` can contact
 it. The offer and approval never open connections or deliver events.
 
+## Subscribe from an active browser
+
+See [the application](../../tests/eventsource/browser.omg) for one
+complete subscription. Keep the browser and subscription private to
+the same caller. Supply a fresh partition for a new profile and avoid
+copying or resetting profile state. The listener receives only an event.
+Keep long connections on a worker because each step holds exclusive
+profile access until it returns.
+
+1. Start with an active [HTTPS origin](../navigation/browser.omg) and a
+   zeroed `browser.Subscription`. Call `browser.open` with the profile,
+   subscription, numeric Pinned destination, redirect budget, credential
+   mode, partition, canonical HTTPS origin grant, requested URL, matching
+   trust path, retry policy and exclusive deadline. This schedules a
+   subscription without contact. HTTP input needs a live HSTS upgrade.
+   The profile must use system or replacement roots.
+2. Call `browser.step` with the profile, subscription, destination, same
+   credential mode, partition, origin grant, independently authorized
+   normalized path and query, CA path, per-attempt limits and listener
+   state. Repeat this before every retry, including after a redirect.
+   A fresh check of the original URL applies HSTS again. Leaving and
+   returning to the origin invalidates an older subscription, even at the
+   same URL. Changing credentials, trust, route or partition also prevents
+   another connection.
+3. A REDIRECT requires explicit `browser.accept_redirect` and a new path
+   grant. Only same-origin HTTPS redirects qualify. Approval clears the
+   resume ID. Cancel between attempts using `session.cancel` on the
+   subscription's channel.
+
+`SAME_ORIGIN` selects same-site subresource cookies on each attempt.
+`OMIT` sends and stores none. Both modes honor HSTS. Commit policy on
+clean 200 EOF that schedules a retry, a verified 204 or a valid redirect
+offer. Cancellation, timeouts, malformed fields, cross-origin redirects
+and rejected responses discard staged policy. Previously delivered
+events remain observed. Relative lifetimes start conservatively at request
+preparation so a long stream cannot extend a cookie or HSTS lifetime.
+The profile represents a first-party context only.
+
 ## Loopback verification
 
 Run `make -f tests/eventsource/Makefile trace` with nginx, OpenSSL
@@ -107,5 +154,8 @@ idle timeout, duplicate MIME fields, declined redirects and limits.
 The second peer on 127.0.0.2 port 30781 records the original SNI and
 authority for a synthetic pinned domain. It checks ID removal, explicit
 path approval, refusal of ambiguous or cross-origin redirects and
-pinned PUT and GET. Across both addresses the trace requires 24 sockets
+pinned PUT and GET. The [browser trace](../../tests/eventsource/routed.txt)
+checks cookie rotation across retry, redirect and 204, omission, cancellation,
+malformed metadata, sibling refusal and origin invalidation. The browser
+test also uses libpsl. Across both addresses the trace requires 35 sockets
 and matching closes, including both rejected TLS handshakes.
