@@ -57,3 +57,4 @@ check:
 	done
 	@status=0; (ulimit -v 65536 && $(DECODED) $(FIXTURES)/encoded-http.pcap --follow 1 --large --decoded 1) >$(D)/rejected 2>/dev/null || status=$$?; \
 	test $$status = 4; test ! -s $(D)/rejected
+	$(MAKE) -f tests/differential/coding-pairs.mk check

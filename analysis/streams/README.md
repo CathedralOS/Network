@@ -160,6 +160,10 @@ maps those coordinates back to the verified capture for field selection.
 
 [Content coding](coding.omg) classifies the final response headers.
 HTTP/1.1 uses wire spans and HTTP/2 uses the decoded HPACK fields.
+Use `name` for the normalized label, including ordered pairs such as
+`gzip, br`. For a compressed body, `outer` returns the transform to
+remove first (or `ABSENT` for a single coding), then `inner` describes
+the remaining transform. Unknown codings and longer lists stay unsupported.
 Informational responses do not set the coding. A duplicate header or
 a declaration in trailers marks the coding as conflicting. The catalog
 still retains the original parts. The [optional CLI provider](../../tools/inspect/#decode-a-stored-representation)

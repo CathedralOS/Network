@@ -23,8 +23,8 @@ bodies and error statuses. Numbers start at one. Request offsets refer to
 direction A and response offsets to B. The exclusive end includes wire
 framing. Length and part count describe payload bytes only. The catalog
 omits names and raw header values. When Content-Encoding is present,
-`content_encoding` reports gzip, deflate, br, identity, unsupported or
-conflict. Use only authorized inputs.
+`content_encoding` reports gzip, deflate, br, a pair in application order
+(such as `gzip, br`), identity, unsupported or conflict. Use only authorized inputs.
 
 **`--object N` exports unredacted, untrusted bytes to standard output.**
 Choose the output path yourself. Never run an exported object. This removes
@@ -73,8 +73,10 @@ build/decoded/inspect_decoded "$file" --follow 1 --http2 --decoded 3 >build/body
 
 For HTTP/1.1 omit `--http2`. The selected output is still untrusted.
 `--decoded N` returns the original payload for identity or absent coding.
-The default mode accepts one complete compressed stream up to 256 KiB
-and up to 256 KiB of output. It rejects concatenation, trailing junk, truncated streams,
+A single field can declare one or two transforms. For `gzip, br`, the
+inspector removes Brotli first and then gzip. Each layer must contain a
+single complete stream. The default mode allows up to 256 KiB each for
+the input, intermediate and output. It rejects concatenation, trailing junk, truncated streams,
 unsupported lists, duplicate declarations and coding in trailers. No
 decoded bytes are written until validation succeeds. A write failure
 can still leave a partial file. Use `--object N` to recover stored bytes
@@ -92,7 +94,9 @@ through 512 MiB. It applies to the selected identity body too. Use
 `--object` to stream a larger stored representation. For compression,
 the decoder accepts up to 128 MiB of coded data. It reserves the coded
 length and the full output limit in addition to the TCP index and
-decoder state. Set a smaller maximum when processing several files.
+decoder state. A pair also reserves space for the intermediate, limited
+to the smaller of the output budget and 128 MiB. Even when the final body
+fits, a larger intermediate will fail. Set a smaller maximum when processing several files.
 A limit or allocation failure returns 4. Invalid or incomplete coded
 bytes return 17. Neither failure publishes a prefix. The capture must
 stay unchanged throughout both the validation and export passes.

@@ -64,3 +64,27 @@ matched the 2688895-byte source. Coded sizes were 853659 bytes for
 gzip, 841953 for deflate and 489798 for Brotli. The HTTP/2 responses
 spanned 118, 118 and 65 nonempty DATA parts respectively. Packet and
 part counts depend on scheduling.
+
+## Two layers
+
+The [pair checks](coding-pairs.mk) run offline as part of `encoded.mk`.
+Use `make -f tests/differential/coding-pairs.mk live` to repeat the
+experiment in a fresh loopback namespace. Use the same prerequisites as
+the large-object test plus curl with HTTP/2, zlib and Brotli. No stored
+fixture gets replaced.
+
+Each connection carries twelve responses. The first nine apply each
+ordered pair of gzip, zlib-wrapped deflate and Brotli to the original
+37-byte line. The remaining three have a truncated inner gzip stream,
+a reversed label and a three-element list. Test both export modes,
+empty stdout on refusal and continued access to the stored bytes.
+Response three has a 56-byte gzip intermediate. The larger mode must
+refuse a 55-byte limit even though the final representation would fit.
+
+nginx 1.26.3 and curl 8.14.1 produced 32 and 61 packets in the stored
+HTTP/1.1 and HTTP/2 traces with no reported drops. After capture, curl
+with `--compressed` independently recovered all nine pairs on both
+protocols. Both inspector modes matched the source in all 36 checks.
+With these inputs TShark 4.4.19 `--export-objects http` produced no
+HTTP/1.1 files and twelve HTTP/2 files, none of them 37 bytes. Use
+the source and curl as the references for this test.
