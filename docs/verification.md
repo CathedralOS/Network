@@ -12,8 +12,8 @@ make -j2 verify
 make source-check
 ```
 
-The [7115fc4](https://github.com/CathedralOS/Network/commit/7115fc48f7680cfcace776400236490035949db3)
-source tree passed 316 native/Psi comparisons from 44 roots with Omega
+The [72ebdbc](https://github.com/CathedralOS/Network/commit/72ebdbc6be501d0a11496737e38b550ce6930f4b)
+source tree passed 369 native/Psi comparisons from 46 test roots and 49 source checks with Omega
 f0013bcf and Cathedral a7e77ec6. The Cathedral adapter and replay require
 the sibling Cathedral checkout. Use `make test` for the standalone roots.
 The compiler verifies the source graphs separately. Per-root logs are in
@@ -47,6 +47,7 @@ make -f tests/peers/Makefile
 | `make -f tests/pool/Makefile` | nginx checks session-scoped HTTP/1.1 and HTTP/2 transport reuse, ordered cookies, timeouts and isolation. |
 | `make -f tests/resources/Makefile` | nginx verifies six CSS requests on one HTTP/2 connection, independent byte limits and cookie state across pages. |
 | `make -f tests/navigation/Makefile` | Verify private session reuse, cookie selection, status 304 and redirect authorization. |
+| `make -f tests/wss/Makefile` | websocketd over TLS checks echo, cancellation, trust isolation and close. |
 | `make -f tests/cors/Makefile` | nginx logs preflights, permitted requests and withheld credentials. Compare line by line. |
 | `make -f tests/hsts/Makefile` | curl and Omega learn from the same TLS response and upgrade a child domain. |
 | `make -f tests/websocket/Makefile` | websocketd independently checks the upgrade, fragmented echo, ping and shutdown. |
@@ -59,7 +60,8 @@ These targets require extra native packages, disk or guest assets.
 Use trusted dependencies. Do not substitute a live public peer.
 
 - [HTTP/3](../hosted/http3/) uses a pinned quiche build and independent
-  ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path.
+  ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path,
+  expired certificates and concurrent streams on IPv4 and IPv6.
 - [STUN](../clients/stun/) uses coturn with authenticated services disabled,
   bound only to the two loopback addresses. Run `make -f tests/stun/Makefile`.
 - [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run
@@ -71,12 +73,23 @@ Use trusted dependencies. Do not substitute a live public peer.
 - [Large-stream comparison](../benchmarks/capture/) checks offsets above
   4 GiB, timestamps and reader peak memory. Run
   `make -f benchmarks/capture/Makefile compare` with GNU time.
+- [Small packets](../benchmarks/capture/) use `make -f benchmarks/capture/Makefile mixed`
+  with mergecap, TShark and GNU time. See the benchmark for session resets
+  and the default-settings timeout on artificial repetition.
+- [Linux routed HTTP](../tests/tcp_linux/) requires a disposable network
+  namespace with TAP. Run the static example, then use `ASSIGN=1` with
+  dnsmasq for live DHCP and IPv6 autoconfiguration.
+- [Historical Cathedral](../tests/cathedral_guest/) records exact checkouts,
+  an isolated lab patch, the QEMU exchange and a 12-frame replay. No
+  current Cathedral image is implied by a passing replay. The [HTTP lab](../tests/cathedral_http/)
+  checks retransmission, payload and FIN exchange on the same historical pair.
 - [Windowed TCP](../endpoints/tcp_window/interop.md) describes the
   independent smoltcp exchange. The committed tests replay its segments.
-- [Chromatic](https://github.com/CathedralOS/Chromatic/pull/99) pins the
+- [Chromatic](https://github.com/CathedralOS/Chromatic/pull/116) pins the
   compiler, Network and Cryptography separately. Its `python3 tools/verify.py hosted`
   builds both modes and checks actual PNG equality, named fixtures,
-  same-origin redirects, stylesheet cascade order and refused inputs.
+  same-origin redirects, integrity metadata and stylesheet cascade order
+  under reverse response delivery from a Python h2 peer.
 
 Record test versions and raw results before updating a comparison. Keep
 captures and decoded fields private unless their contents are explicitly
