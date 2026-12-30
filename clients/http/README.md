@@ -34,6 +34,11 @@ For authenticated HTTPS with system libraries see [hosted HTTP](../../hosted/htt
    server announcing close or a final GET requires EOF before body
    delivery. Release the transport after any terminal response or error.
 
+When a response determines how many resources remain, call
+`close_after_next` between exchanges to reduce the remaining budget
+to one. This marks the next accepted GET as final and preserves the
+restriction across local denials. It cannot reopen a retired session.
+
 ## Bounds
 
 The [framer](../../protocols/http/) handles split headers, fixed lengths,

@@ -48,8 +48,19 @@ kernel binding and imports shown in the [guest Build](../../../examples/resource
    use of one client structure. Cancellation discards local work
    without sending a reset.
 
-Each GET uses a 16384-byte scratch area for the serialized request
-then the response including headers and framing. The caller supplies
+## Application backpressure
+
+Use `begin(gate, session, address)` to send a GET while postponing
+delivery. `Send` confirms that the entire request has been passed to
+the broker. Do not write it again. When ready, call
+`finish_when_ready(gate, session, body)` for the sole pending response.
+Until then TCP's receive window bounds incoming data and the original
+deadline keeps running. Call `cancel` to abandon the pending response.
+A second GET cannot replace the first. Finishing without a pending
+exchange returns `Invalid` or `Closed` without reading from the channel.
+
+Each GET uses a 4608-byte request scratch area and a separate
+16384-byte response area including headers and framing. The caller supplies
 additional body storage. Each send, receive or shutdown loop has at
 most 4096 retries after the first attempt. The deadline applies to
 local IPC as well as retries. Only a complete, accepted response
