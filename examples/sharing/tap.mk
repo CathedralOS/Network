@@ -133,6 +133,14 @@ run:
 	isolated
 	ip -o link show >"$$MODE/links.log"
 	ip -"$$IP_VERSION" route show >"$$MODE/routes.log"
+	if test "$$MODE" = streams && test "$${IDLE:-0}" = 1; then
+	    # Only bare Linux ACKs to the first echo socket. The SYN ACK,
+	    # the next source port and the independent reader remain live.
+	    length=40
+	    if test "$$IP_VERSION" = 6; then length=60; fi
+	    "$$firewall" -A OUTPUT -o guest-tap -s "$$peer" -d "$$guest_address" -p tcp --sport 18183 --dport 41901 \
+	        --tcp-flags ALL ACK -m length --length "$$length" -j DROP
+	fi
 	if test "$$MODE" = retry; then
 	    # Drop the first full upload segment at Linux input. The TAP
 	    # records both attempts. All other socket traffic is unaffected.
@@ -219,7 +227,7 @@ run:
 	    "$${service[@]}" \
 	    "$${answers[@]}" --log-facility=- --pid-file= >"$$MODE-dns.log" 2>&1 &
 	peers=($$!)
-	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
+	trap 'kill -- "$${peers[@]}" 2>/dev/null || true' EXIT
 	serial=()
 	token_peer=
 	if test "$$relay" = 1; then
@@ -247,8 +255,11 @@ run:
 	elif test "$$MODE" = streams; then
 	    "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18182,bind=$$endpoint,reuseaddr" 'EXEC:/bin/sh streams/hold' </dev/null >streams/hold.log 2>&1 &
 	    peers+=($$!)
-	    "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18183,bind=$$endpoint,reuseaddr,fork" 'EXEC:/bin/dd bs=1 count=8 status=none' </dev/null >streams/echo.log 2>&1 &
-	    peers+=($$!)
+	    launch=()
+	    if test "$${IDLE:-0}" = 1; then launch=(setsid); fi
+	    "$${launch[@]}" "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18183,bind=$$endpoint,reuseaddr,fork" 'EXEC:/bin/dd bs=1 count=8 status=none' </dev/null >streams/echo.log 2>&1 &
+	    # The retired peer can still have a blocked child. Own its process group.
+	    if test "$${IDLE:-0}" = 1; then peers+=("-$$!"); else peers+=($$!); fi
 	elif test "$$MODE" = probes; then
 	    isolated
 	    timeout 100 "$$SOCAT" -u -T45 "TCP$$IP_VERSION-LISTEN:18184,bind=$$endpoint,reuseaddr,fork,max-children=2" \
@@ -263,7 +274,7 @@ run:
 	    if { test "$$MODE" = listener || test "$$MODE" = streams || test -f probes/listening || test -s "$$MODE/nginx.pid"; } && test -s "$$MODE-dns.log" && grep -q started "$$MODE-dns.log"; then break; fi
 	    sleep .1
 	done
-	for peer_pid in "$${peers[@]}"; do kill -0 "$$peer_pid" || { cat "$$MODE-dns.log"; exit 1; }; done
+	for peer_pid in "$${peers[@]}"; do kill -0 -- "$$peer_pid" || { cat "$$MODE-dns.log"; exit 1; }; done
 	if test "$$MODE" = probes; then test -f probes/listening
 	elif test "$$MODE" != listener && test "$$MODE" != streams; then test -s "$$MODE/nginx.pid"; fi
 	grep -q started "$$MODE-dns.log"
@@ -280,7 +291,7 @@ run:
 	    -object filter-dump,id=capture,netdev=lab,file="$$MODE.pcap" \
 	    -monitor none -display none -serial file:"$$MODE.log" "$${serial[@]}" -no-reboot </dev/null >"$$MODE-qemu.log" 2>&1 &
 	guest=$$!
-	trap 'kill "$${peers[@]}" "$$guest" 2>/dev/null || true' EXIT
+	trap 'kill -- "$${peers[@]}" "$$guest" 2>/dev/null || true' EXIT
 	if test "$$MODE" = replace; then
 	    # Change the DNS answer after HTTP is underway. The existing
 	    # permit is still live. Only a new lookup sees the new address.
@@ -332,10 +343,10 @@ run:
 	fi
 	kill "$$guest" 2>/dev/null || true
 	wait "$$guest" || true
-	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
+	trap 'kill -- "$${peers[@]}" 2>/dev/null || true' EXIT
 	isolated
 	if test "$$MODE" = retry; then "$$firewall" -nvxL INPUT >"$$MODE/drops.log"; fi
-	if test "$$MODE" = pressure; then "$$firewall" -nvxL OUTPUT >"$$MODE/drops.log"; fi
+	if test "$$MODE" = pressure || test "$${IDLE:-0}" = 1; then "$$firewall" -nvxL OUTPUT >"$$MODE/drops.log"; fi
 	tail -18 "$$MODE.log"
 	grep -aq 'Cathedral kernel: user bundle exited ok' "$$MODE.log"
 	if test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
