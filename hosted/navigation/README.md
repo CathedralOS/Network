@@ -152,6 +152,52 @@ The [pinned loopback example](../../tests/pinned_pool/strict.omg)
 checks a Unicode subdomain against a parent rule, the canonical SNI,
 request URI, cookie omission and deletion of a rule mid-sequence.
 
+## Authenticated streaming requests
+
+Use [stream.omg](stream.omg) with the same private Browser for same-site,
+same-origin GET, POST and PUT. Each call has one fresh HTTPS connection,
+with optional numeric pinning. Supply the granted method and the exact
+normalized path and query independently of the URL. The profile applies
+IDNA, percent encoding, HSTS, trust and partition checks before selecting
+cookies. Keep endpoint grants and body approval private to the application.
+In particular a write needs approval of its contents as well as its URL.
+
+```omega
+let result: |stream|::Result = blocks? |stream|::send::<State, Sink>(
+    @mutable app, |browser|::SAME_ORIGIN, route, partition, grant,
+    |http|::POST, "/send", address, ca, @options, "{}", @mutable state
+);
+```
+
+- `send` uses the [HTTP Transfer](../http/#streaming-a-response)
+  deadlines and byte budgets. GET takes media zero and no body. POST
+  and PUT accept BINARY, TEXT or JSON up to 65536 bytes. For larger
+  writes use `upload` with a [producer](../http/streaming/source.omg),
+  a mutable input state and a positive length up to 256 MiB.
+- The HTTP Origin on writes comes from the authorized HTTPS origin.
+  SAME_ORIGIN selects cookies using the normalized URL. OMIT suppresses
+  both outgoing cookies and storage. No credential fields, Location or
+  raw response headers reach the consumer.
+- The first consumer call has empty bytes, a 2xx status and Content-Type
+  when present. Check that metadata before accepting content. Further
+  calls supply borrowed decoded spans. Returning false cancels delivery.
+  Duplicate Content-Type or Location, redirects and non-2xx responses
+  stop the operation before any consumer callback. No automatic follow,
+  retry or replay is permitted.
+- Check both `result.outcome` (navigation) and `result.transport` (HTTP).
+  INVALID with a 3xx status can prompt a new policy decision. Delivery is
+  incremental. A later failure can leave the application with partial
+  bytes, and a write may have reached the peer. Only a completed 2xx
+  response commits Set-Cookie and HSTS changes. Writes invalidate cached
+  representations before submission. Streams never populate the cache.
+
+See the [nginx application](../../tests/browser_stream/main.omg) for
+a complete consumer, 128 KiB gzip response, IDNA and HSTS upgrade, JSON
+POST and WebDAV PUT. `make -f tests/browser_stream/Makefile trace`
+checks ten expected requests including a single cookie-bearing POST on
+421 and refusal of a 307 replay. It also verifies that cancellation and
+invalid metadata cannot replace a cookie or remove HSTS.
+
 ## Ordered pages
 
 Use `pages` for a known sequence of top-level GETs on one canonical
