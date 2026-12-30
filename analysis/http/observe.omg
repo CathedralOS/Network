@@ -1,0 +1,185 @@
+// One HTTP/1.1 direction per connection. All bytes and packet identities
+// remain available until explicit consumption. A failed parse never scans
+// ahead to guess the start of another message.
+use {network_tcp_observe}/reassemble.omg as tcp;
+use {network_http}/wire.omg as http;
+
+public const READY: u8 = 1;
+public const WAIT: u8 = 2;
+public const GAP: u8 = 3;
+public const UNALIGNED: u8 = 4;
+public const END: u8 = 5;
+public const CONFLICT: u8 = 6;
+public const LIMIT: u8 = 7;
+public const INVALID: u8 = 8;
+public const UNSUPPORTED: u8 = 9;
+public const TRUNCATED: u8 = 10;
+public const RESET: u8 = 11;
+public const HANDOFF: u8 = 12;
+public const OUTSIDE: u8 = 13;
+
+public data Direction {
+    transport: |tcp|::Stream;
+    segment: |tcp|::Finding;
+    parser: |http|::Stream;
+    prefix: [u8; 4096];
+    available: u64;
+    status: u8;
+    aligned: bool8;
+    stopped: bool8;
+}
+
+// For a midstream recording the caller may supply a known HTTP boundary
+// before any segment. Without this evidence, wait for a SYN.
+public machine align(
+    d: @mutable Direction,
+    sequence: u32
+) -> bool8 {
+    let fresh: bool8 = !d.stopped && !d.transport.anchored;
+    match fresh {
+        true -> {
+            d.transport.base = sequence;
+            d.transport.anchored = true;
+            d.transport.retired = true;
+            d.aligned = true;
+        },
+        false -> {}
+    };
+    fresh
+}
+
+public machine push(
+    d: @mutable Direction,
+    record_id: u64,
+    bytes: @[u8],
+    declared: u64
+) -> u8 {
+    transition d.stopped {
+        true -> d.status,
+        false -> accept(d, record_id, bytes, declared)
+    }
+
+    machine accept(
+        d: @mutable Direction,
+        record_id: u64,
+        bytes: @[u8],
+        declared: u64
+    ) -> u8 {
+        let f: |tcp|::Finding = |tcp|::observe(@mutable d.transport, record_id, bytes, declared);
+        d.segment = f;
+        d.aligned = d.aligned || d.transport.syn_packet != 0;
+        transition {
+            f.status == |tcp|::CONFLICT || f.status == |tcp|::AMBIGUOUS -> stop(d, CONFLICT),
+            f.status == |tcp|::LIMIT -> stop(d, LIMIT),
+            f.status == |tcp|::INVALID -> stop(d, INVALID),
+            f.status == |tcp|::OUTSIDE -> stop(d, OUTSIDE),
+            f.status == |tcp|::SHORT && f.expected == 0 -> stop(d, TRUNCATED),
+            (f.flags & 4) != 0 -> stop(d, RESET),
+            _ -> poll(d)
+        }
+    }
+}
+
+machine stop(
+    d: @mutable Direction,
+    status: u8
+) -> u8 {
+    d.status = status;
+    d.stopped = true;
+    status
+}
+
+// Poll after consuming a message to inspect any pipelined suffix. EOF is
+// established by a FIN only after all earlier payload positions are known.
+public machine poll(
+    d: @mutable Direction
+) -> u8 {
+    let n: u64 = match d.stopped {
+        true -> d.available,
+        false -> |tcp|::read(@d.transport, @mutable d.prefix[..])
+    };
+    d.available = n;
+    let eof: bool8 = d.transport.fin_packet != 0 && n == d.transport.extent;
+    let status: u8 = match {
+        d.stopped -> d.status,
+        !d.aligned -> UNALIGNED,
+        n > 4096 -> LIMIT,
+        n == 0 && eof -> END,
+        _ -> frame(d, n, eof)
+    };
+    d.status = status;
+    d.stopped = d.stopped || status >= CONFLICT;
+    status
+
+    machine frame(
+        d: @mutable Direction,
+        n: u64,
+        eof: bool8
+    ) -> u8
+        requires n <= 4096
+    {
+        let status: u8 = |http|::feed(@mutable d.parser, @d.prefix[..n], eof);
+        transition {
+            status == |http|::OK -> READY,
+            status == |http|::LIMIT -> LIMIT,
+            status == |http|::INVALID -> INVALID,
+            status == |http|::TRUNCATED -> TRUNCATED,
+            status == |http|::UNSUPPORTED -> UNSUPPORTED,
+            n < d.transport.extent -> GAP,
+            n == 4096 -> LIMIT,
+            _ -> WAIT
+        }
+    }
+}
+
+public machine consume(
+    d: @mutable Direction
+) -> bool8 {
+    let n: u64 = d.parser.message.consumed;
+    let ok: bool8 = !d.stopped && d.status == READY && n > 0 && n <= d.available && |tcp|::discard(@mutable d.transport, n);
+    match ok {
+        true -> {
+            let handoff: bool8 = d.parser.message.tunnel;
+            mutable fresh: |http|::Stream;
+            d.parser = move fresh;
+            d.available = 0;
+            d.stopped = handoff;
+            d.status = match handoff {
+                true -> HANDOFF,
+                false -> WAIT
+            };
+        },
+        false -> {}
+    };
+    ok
+}
+
+public data Source [copy] {
+    packet: u64;
+    sequence: u32;
+    length: u64;
+}
+
+// Get the first contiguous run from this packet within the complete
+// message, clipped to exclude subsequent pipelined bytes.
+public machine source(
+    d: @Direction,
+    offset: u64
+) -> Source {
+    mutable s: Source;
+    let end: u64 = d.parser.message.consumed;
+    match d.status == READY && offset < end {
+        true -> {
+            let run: |tcp|::Span = |tcp|::span(@d.transport, offset);
+            let first: |tcp|::Evidence = |tcp|::inspect(@d.transport, offset);
+            s.packet = run.packet;
+            s.sequence = first.sequence;
+            s.length = match run.length > end - offset {
+                true -> end - offset,
+                false -> run.length
+            };
+        },
+        false -> {}
+    };
+    s
+}

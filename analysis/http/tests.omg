@@ -1,0 +1,188 @@
+use observe.omg as obs;
+use {omega}/language/core/collections/slice.omg;
+public trait HttpEvidenceTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+// Synthetic IPv4 payload already stripped to its TCP segment. The fixture
+// omits checksum validation, as in a local capture before NIC offload.
+machine send(
+    d: @mutable |obs|::Direction,
+    id: u64,
+    seq: u8,
+    flags: u8,
+    body: @[u8],
+    missing: u64
+) -> u8 {
+    mutable b: [u8; 276];
+    b[0] = 192;
+    b[3] = 80;
+    b[7] = seq;
+    b[12] = 80;
+    b[13] = flags;
+    let copied: bool8 = |slice|::copy_bytes_range(body, @mutable b[..], 0, 20, body.length);
+    transition {
+        !copied || body.length > 256 -> 0,
+        _ -> |obs|::push(d, id, @b[..20 + body.length], 20 + body.length +| missing)
+    }
+}
+
+machine test_request()
+    satisfies HttpEvidenceTests::run
+{
+    mutable d: |obs|::Direction;
+    check(send(@mutable d, 10, 0, 2, "", 0) == |obs|::WAIT);
+    check(send(@mutable d, 11, 1, 16, "GET / HTTP/1.1\r", 0) == |obs|::WAIT);
+    check(send(@mutable d, 12, 16, 16, "\nHost: x\r\n\r\n", 0) == |obs|::READY);
+    let first: |obs|::Source = |obs|::source(@d, 0);
+    let field: |obs|::Source = |obs|::source(@d, d.parser.message.fields[0].value.offset);
+    check(first.packet == 11 && first.sequence == 1 && first.length == 15);
+    check(field.packet == 12 && field.sequence == 23 && field.length == 5);
+    check(|obs|::consume(@mutable d));
+    check(|obs|::poll(@mutable d) == |obs|::WAIT);
+}
+
+machine test_missing_response_tail()
+    satisfies HttpEvidenceTests::run
+{
+    mutable d: |obs|::Direction;
+    check(|obs|::align(@mutable d, 100));
+    check(send(@mutable d, 21, 100, 17, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Type: text/plain\r\n\r\nHello ", 5) == |obs|::GAP);
+    check(d.available == 71 && d.transport.extent == 76 && d.transport.fin_packet == 21);
+    check(!|obs|::consume(@mutable d));
+    check(send(@mutable d, 22, 171, 16, "world", 0) == |obs|::READY);
+    check(d.parser.message.is_response && d.parser.message.status_code == 200 && d.parser.message.body_length == 11);
+    let part: |obs|::Source = |obs|::source(@d, d.parser.message.body[0].offset);
+    let tail: |obs|::Source = |obs|::source(@d, 71);
+    check(part.packet == 21 && part.length == 6 && part.sequence == 165);
+    check(tail.packet == 22 && tail.length == 5 && tail.sequence == 171);
+    check(|obs|::consume(@mutable d) && |obs|::poll(@mutable d) == |obs|::END);
+}
+
+machine test_chunked_out_of_order()
+    satisfies HttpEvidenceTests::run
+{
+    mutable d: |obs|::Direction;
+    check(send(@mutable d, 30, 40, 18, "", 0) == |obs|::WAIT);
+    check(send(@mutable d, 31, 97, 16, "5\r\npedia\r\n0\r\n\r\n", 0) == |obs|::GAP);
+    check(d.available == 0 && d.parser.message.count == 0);
+    check(send(@mutable d, 32, 41, 16, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n", 0) == |obs|::READY);
+    check(d.parser.message.chunked && d.parser.message.parts == 2 && d.parser.message.body_length == 9);
+    let first: |obs|::Source = |obs|::source(@d, d.parser.message.body[0].offset);
+    let next: |obs|::Source = |obs|::source(@d, d.parser.message.body[1].offset);
+    check(first.packet == 32 && next.packet == 31 && next.sequence == 100);
+}
+
+machine test_conflict_stops()
+    satisfies HttpEvidenceTests::run
+{
+    mutable d: |obs|::Direction;
+    check(|obs|::align(@mutable d, 1));
+    check(send(@mutable d, 41, 1, 16, "GET /a HTTP/1.1\r\nHost: example.org\r\n\r\nGET /b HTTP/1.1\r\nHost: example.org\r\n\r\n", 0) == |obs|::READY);
+    check(send(@mutable d, 42, 6, 16, "b", 0) == |obs|::CONFLICT);
+    check(d.segment.disputed == 1 && d.stopped && !|obs|::consume(@mutable d));
+    let denied: |obs|::Source = |obs|::source(@d, 0);
+    check(denied.packet == 0 && denied.length == 0);
+    check(|obs|::poll(@mutable d) == |obs|::CONFLICT);
+    check(send(@mutable d, 43, 77, 16, "GET /c HTTP/1.1\r\nHost: example.org\r\n\r\n", 0) == |obs|::CONFLICT);
+    check(d.segment.packet == 42);
+}
+
+machine test_pipeline()
+    satisfies HttpEvidenceTests::run
+{
+    mutable d: |obs|::Direction;
+    check(|obs|::align(@mutable d, 1));
+    check(send(@mutable d, 51, 1, 16, "GET /a HTTP/1.1\r\nHost: example.org\r\n\r\nGET /b HTTP/1.1\r\nHost: example.org\r\n\r\n", 0) == |obs|::READY);
+    let a: |obs|::Source = |obs|::source(@d, 0);
+    check(a.packet == 51 && a.length == 38 && d.prefix[5] == 97);
+    check(|obs|::consume(@mutable d) && |obs|::poll(@mutable d) == |obs|::READY);
+    let b: |obs|::Source = |obs|::source(@d, 0);
+    check(b.packet == 51 && b.length == 38 && b.sequence == 39 && d.prefix[5] == 98);
+}
+
+machine test_eof()
+    satisfies HttpEvidenceTests::run
+{
+    mutable d: |obs|::Direction;
+    check(|obs|::align(@mutable d, 1));
+    check(send(@mutable d, 61, 1, 16, "HTTP/1.1 200 OK\r\n\r\nHello ", 0) == |obs|::WAIT);
+    check(send(@mutable d, 62, 26, 17, "world", 0) == |obs|::READY);
+    check(d.parser.message.body_length == 11);
+    mutable short: |obs|::Direction;
+    check(|obs|::align(@mutable short, 1));
+    check(send(@mutable short, 63, 1, 17, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nHello", 0) == |obs|::TRUNCATED);
+    check(short.stopped && !|obs|::consume(@mutable short));
+}
+
+machine test_unaligned_and_untrusted()
+    satisfies HttpEvidenceTests::run
+{
+    mutable d: |obs|::Direction;
+    check(send(@mutable d, 71, 1, 16, "GET /a HTTP/1.1\r\nHost: example.org\r\n\r\n", 0) == |obs|::UNALIGNED);
+    check(!|obs|::align(@mutable d, 1) && d.parser.previous == 0);
+    check(send(@mutable d, 72, 0, 2, "", 0) == |obs|::READY);
+    mutable bad: |obs|::Direction;
+    check(|obs|::align(@mutable bad, 1));
+    check(send(
+        @mutable bad,
+        73,
+        1,
+        16,
+        "POST /a HTTP/1.1\r\nHost: example.org\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /b HTTP/1.1\r\nHost: example.org\r\n\r\n",
+        0
+    ) == |obs|::INVALID);
+    check(bad.stopped && !|obs|::consume(@mutable bad) && |obs|::poll(@mutable bad) == |obs|::INVALID);
+}
+
+machine test_handoff_and_head()
+    satisfies HttpEvidenceTests::run
+{
+    mutable d: |obs|::Direction;
+    check(|obs|::align(@mutable d, 1));
+    d.parser.response_to_head = true;
+    check(send(@mutable d, 81, 1, 16, "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n", 0) == |obs|::READY);
+    check(d.parser.message.body_length == 0 && |obs|::consume(@mutable d));
+    check(!d.parser.response_to_head);
+    mutable upgrade: |obs|::Direction;
+    check(|obs|::align(@mutable upgrade, 1));
+    check(send(@mutable upgrade, 82, 1, 16, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nopaque", 0) == |obs|::READY);
+    check(upgrade.parser.message.tunnel && |obs|::consume(@mutable upgrade));
+    check(|obs|::poll(@mutable upgrade) == |obs|::HANDOFF && upgrade.transport.extent == 6);
+}
+
+machine test_segment_limits()
+    satisfies HttpEvidenceTests::run
+{
+    mutable d: |obs|::Direction;
+    check(|obs|::align(@mutable d, 1));
+    check(send(@mutable d, 91, 1, 16, "GET ", 4093) == |obs|::LIMIT);
+    mutable reset: |obs|::Direction;
+    check(|obs|::align(@mutable reset, 1));
+    check(send(@mutable reset, 92, 1, 16, "HTTP/1.1 200 OK\r\n\r\nHello ", 0) == |obs|::WAIT);
+    check(send(@mutable reset, 93, 26, 4, "", 0) == |obs|::RESET);
+    mutable early: |obs|::Direction;
+    check(|obs|::align(@mutable early, 10));
+    check(send(@mutable early, 94, 9, 16, "GET ", 0) == |obs|::OUTSIDE);
+    mutable cut: |obs|::Direction;
+    let partial: [u8; 10] = [192, 0, 0, 80, 0, 0, 0, 1, 0, 0];
+    check(|obs|::push(@mutable cut, 95, @partial[..], 20) == |obs|::TRUNCATED);
+}
