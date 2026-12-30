@@ -131,6 +131,27 @@ subdecoder limits remain in force. The cursor holds one sender's protocol
 state and no item list or borrowed slices. Use the [source index](../tcp/README.md#packet-origins-for-a-complete-stream)
 to map offsets to packets.
 
+## Streaming DNS over TCP
+
+`dns_timeline.omg` uses `ordered.omg` per sender. Call `begin` once
+per segment and `next` until no event is ready. The output is a single
+DNS message of up to 65535 bytes, without the stream length prefix.
+Even the two bytes of that prefix may arrive separately. Each incomplete
+message needs one shared scratch slot until completion or termination.
+A complete message within one segment bypasses the pool. Inspect supplies
+24 slots. A length below 12 stops that sender. A malformed DNS body
+retains a known boundary, allowing subsequent messages to be inspected.
+
+Call `observe` in completion order with a unique zero-based conversation
+index below 4096 and a one-based completion packet number. The tracker
+matches ID, question, class and type in the opposite direction using the
+[DNS observer](../dns/README.md). A match makes no claim about the answer.
+Up to 64 conversations may simultaneously retain pending history, with
+16 outstanding questions each. No time expiry applies. An empty queue
+can be reused. Retire a closed conversation once both directions finish.
+The tracker records evictions and pool exhaustion. Missing history
+prevents unique attribution for that conversation.
+
 ## Long DNS transactions
 
 [transactions.omg](transactions.omg) merges two complete DNS-over-TCP

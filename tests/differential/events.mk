@@ -70,3 +70,23 @@ http2-events:
 	cp $(H2_INPUT) $(D)/bad-index.pcap
 	printf '\200' | dd of=$(D)/bad-index.pcap bs=1 seek=1183 conv=notrunc status=none
 	timeout 10 $(INSPECT) $(D)/bad-index.pcap --decode http2 38082 --where 'http2.hpack.status==2 || http2.data.length' | jq -es 'length==4 and .[0]["http2.streamid"]==15 and .[0]["http2.hpack.status"]==2 and .[1]["http2.data.length"]==5 and .[2]["http2.data.length"]==7 and .[3].header_errors==1 and .[3].frames==16'
+
+.PHONY: tcp-dns-events
+compare: tcp-dns-events
+TCP_DNS_INPUT = tests/differential/tcp-dns.pcap
+tcp-dns-events:
+	mkdir -p $(D)
+	timeout 10 $(TSHARK) -n -r $(TCP_DNS_INPUT) -Y dns -T fields -e frame.number -e tcp.stream -e dns.length -e dns.qry.type -e dns.response_to | awk -F '\t' 'BEGIN{OFS="\t"} {n=split($$3,v,",");split($$4,q,",");for(i=1;i<=n;i++) print $$1,$$2,v[i],q[i],$$5}' >$(D)/tcp-dns-events.reference
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --decode dns 53 --tsv tcp.stream,dns.tcp.length,dns.qtype,dns.response_to --where 'tcp.port=53 && dns && dns.tcp.status=ok' | tail -n+2 | diff -u $(D)/tcp-dns-events.reference -
+	test "$$(wc -l <$(D)/tcp-dns-events.reference)" = 4
+	timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --decode dns 53 --where 'dns.qname=EXAMPLE.test && flow.reverse=true && dns.response_to=4' | jq -es 'length==2 and .[0].packet==6 and .[0]["dns.id"]==45057 and .[0]["dns.tcp.start_packet"]==5 and .[0]["dns.tcp.offset"]==32 and .[0]["dns.tcp.correlation"]==2 and .[1].kind=="dns_tcp_summary" and .[1].messages==4 and .[1].queries==2 and .[1].matched==2 and .[1].selected==1 and .[1].fin==2 and (tostring|contains("example.test")|not)'
+	timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --decode dns 53 --tsv dns.id,dns.id@offset,dns.qtype@offset,dns.tcp.start_packet,dns.tcp.number,dns.tcp.offset --where 'dns.qname_suffix=test && tcp.dst_port=53' | tail -n+2 | cmp - <(printf '4\t45057\t0\t26\t3\t1\t0\n4\t45058\t0\t26\t4\t2\t32\n')
+	timeout 10 $(EDITCAP) $(TCP_DNS_INPUT) $(D)/tcp-dns-gap.pcapng 3
+	timeout 10 $(INSPECT) $(D)/tcp-dns-gap.pcapng --decode dns 53 | jq -es 'length==3 and .[2].gap==1 and .[2].unmatched==2 and all(.[];has("dns.response_to")|not)'
+	cp $(TCP_DNS_INPUT) $(D)/tcp-dns-bad.pcap
+	printf '\013' | dd of=$(D)/tcp-dns-bad.pcap bs=1 seek=249 conv=notrunc status=none
+	timeout 10 $(INSPECT) $(D)/tcp-dns-bad.pcap --decode dns 53 | jq -es 'length==3 and .[2].invalid==1 and .[2].unmatched==2'
+	# Duplicate both name and transaction. The two candidates complete in packet 4.
+	dd if=$(TCP_DNS_INPUT) of=$(D)/tcp-dns-bad.pcap bs=1 skip=249 seek=249 count=31 conv=notrunc status=none
+	dd if=$(TCP_DNS_INPUT) of=$(D)/tcp-dns-bad.pcap bs=1 skip=249 seek=281 count=31 conv=notrunc status=none
+	timeout 10 $(INSPECT) $(D)/tcp-dns-bad.pcap --decode dns 53 --where 'dns.tcp.matches>1' | jq -es 'length==2 and .[0]["dns.tcp.correlation"]==3 and (.[0]|has("dns.response_to")|not) and .[1].ambiguous==1 and .[1].matched==0'
