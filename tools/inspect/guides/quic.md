@@ -18,6 +18,44 @@ Handshake is the second long header and starts at UDP payload offset
 176. Packet 9 does the same for v2. First responses took 2.051 ms and
 1.137 ms respectively.
 
+## Summarize each attempt
+
+```sh
+build/inspect/inspect tests/differential/quic.pcap --decode quic 443 --attempts
+build/inspect/inspect tests/differential/quic.pcap --decode quic 443 --attempts --where 'udp.stream=1 && quic.first_handshake'
+```
+
+At EOF, `--attempts` writes one `quic_attempt` row per selected opening,
+in opening order. The second command selects one header at packet 9.
+Its row includes all five linked long headers on frames 8–10, 1,399
+client bytes and 912 server bytes. The predicate runs on each header.
+A match anywhere includes the whole attempt. `matching_headers` counts
+the matches. The final `quic_summary` also counts `selected_attempts` and
+`selected_unlinked`. Conflicts and ambiguous events cannot select a row.
+
+- `status` is the furthest observed server step. Values are `unanswered`,
+  `version_list`, `retry`, `server_initial` or `server_handshake`.
+  `response_kind` always identifies the first response when one was
+  observed. A Retry and a later server Initial have distinct packet
+  references and durations. `quic.long.version` comes from the opening.
+- `long_headers`, `packets`, `client_bytes` and `server_bytes` count
+  linked headers, distinct capture frames and full long-header packet
+  extents in each direction. UDP headers and short tails are excluded.
+  `last` and `last_index` mark the final linked header. Check `saturated`
+  for counter overflow.
+- `client_initials` and `last_client_initial` identify repeated attempts
+  within the same observed connection number. `min_gap` and `max_gap`
+  give elapsed seconds between adjacent client Initials. `timed_gaps`
+  excludes pairs with missing or reversed clocks. `untimed` counts linked
+  packets without timestamps. `reversed` counts backward steps between
+  adjacent timed packets. Tick strings preserve exact clock values.
+
+Only this option retains a summary for each of up to 32,768 attempts.
+It supports pipes and emits no rows when the scan exhausts its history.
+The [capacity test](../../../tests/differential/quic-flight.mk) fills
+every slot under a 4 MiB stack. A local x86-64 run used about 22 MiB
+peak resident memory.
+
 ## Find incomplete or conflicting attempts
 
 ```sh

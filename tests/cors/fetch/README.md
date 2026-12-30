@@ -31,15 +31,25 @@ rejects the operation if a field cannot be sent as given.
 | cors-filtering, each field exposure check | 19 | 0 |
 | cors-expose-star, seven field checks and the repeated expose list | 7 | 1 |
 | headers-forbidden-override, TRACE and GET for three lowercase names | 3 | 3 |
-| **Total** | **69** | **6** |
+| cors-origin, subdomain, scheme, port and method checks | 17 | 0 |
+| cors-multiple-origins, all six lists | 6 | 0 |
+| cors-cookies, six host and credential combinations | 6 | 0 |
+| cors-preflight-cache-tainted, both directions | 2 | 0 |
+| **Total** | **100** | **6** |
 
 The stricter refusals are deliberate. Two field values contain byte
 0x01. The HTTP parser refuses them before they can trigger OPTIONS.
 Repeated Access-Control-Expose-Headers fields fail the sharing check.
 Three override names are forbidden even with the value GET. The
 [caller limits](../../../clients/cors/#supported-profile) still apply.
-This projection does not simulate header mutation, URL loading or the
-browser's cookie store.
+The [origin and cookie cases](origins.omg) use three synthetic HTTPS
+hosts under one site and a fresh [cookie jar](../../../clients/cookies/)
+for each credential choice. The test keeps the WPT host relationships
+and checks both storage and emission of a host-only cookie. The
+origin table preserves the WPT helper's substitution of the target
+origin when the origin argument is empty. The two cache probes compare
+permit keys for an opaque origin and the page origin. No test in this
+table dispatches a request.
 
 The malformed method list is a regression case. GET with a custom
 request field requires preflight. A syntactically invalid
@@ -127,3 +137,52 @@ The pure CORS context covers the return to the page. The hosted
 requires HTTPS and reserves the initiating origin for the active page,
 so it refuses that return. Its peer tests also check exact paths,
 explicit numeric routes, cancellation, coding and body visibility.
+
+## Credentials and revocation
+
+[credentials.omg](credentials.omg) compares the pure policy against
+Chromium 156.0.8078.79. Two independent runs used fresh temporary
+profiles inside a Linux network namespace with only loopback enabled.
+Each run made 81 fetches and produced the same recorded list of 142
+peer requests and 81 application results. The page saw 57 responses
+and 24 TypeErrors. The peer saw 69 OPTIONS requests without cookies
+and 73 PUT requests, 20 with cookies. These observations concern
+Fetch policy. The [live CORS service](../../../hosted/cors/) still
+requires credential omission.
+
+To repeat the comparison, use HTTP listeners on 127.0.0.1 with ports
+30790 and 30791. Set a host-only HttpOnly cookie on the first page.
+Both origins share its site. From that page issue a CORS PUT to the
+other port with X-Chart set to `selected`. Use a fresh URL for each
+scenario and credential mode omit, same-origin or include. Return 204
+for OPTIONS and 200 for PUT. Echo the exact page origin, name PUT and
+x-chart in the method and header lists and allow credentials with the
+case-sensitive value `true`. Expose X-Chart and Set-Cookie, send both,
+and set preflight max age to zero.
+
+| Change from baseline | Scenarios per mode | Browser observation |
+| --- | ---: | --- |
+| No change | 1 | Shared |
+| On either response use wildcard origin, omit Allow-Credentials, send false, True, two true fields or one comma-separated pair | 12 | Rejected with include |
+| On either response surround true with whitespace | 2 | Shared |
+| Wildcard Allow-Methods or Allow-Headers on OPTIONS | 2 | Rejected with include |
+| Empty Allow-Credentials on PUT | 1 | Rejected with include |
+| Duplicate the origin in one list or omit Allow-Origin on PUT | 2 | Rejected |
+| Wildcard Expose-Headers on PUT | 1 | Shared, X-Chart hidden with include |
+
+Set-Cookie was never exposed. Of these 63 decisions Network agrees
+on 59. For omit and same-origin, Chromium ignored two distinct
+Allow-Credentials fields on either response. Network rejects duplicate
+policy fields on both. A single comma-separated value still fails to
+authorize include.
+
+For the other 18 fetches, set max age to 600. For each mode repeat
+one URL four times and omit Allow-Origin on just the third actual
+response. The browser rejected that response and shared the fourth
+without another OPTIONS. The [hosted Network profile](../permits.omg)
+drops the permit on a failed sharing check and asks again. In two
+more groups use fresh URLs and change mode from omit to include or
+the reverse, then repeat the new mode. Chromium required a new
+preflight only when adding credentials. Network's pure permit key
+includes credential eligibility and refuses reuse in both directions.
+The application must revoke a stored permit after a failed operation.

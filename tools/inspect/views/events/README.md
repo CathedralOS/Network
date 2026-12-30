@@ -40,6 +40,13 @@ It passes each long header to the flow's [attempt history](../../../../analysis/
 and emits the observations in wire order. Use the [clear-header comparison](../../../../tests/differential/quic-flight.mk)
 to trace coalesced headers, timing, conflicting IDs and truncated inputs.
 
+With `--attempts`, [quic_attempts.omg](quic_attempts.omg) retains
+a [summary](../../../../analysis/quic/attempt.omg) for each linked
+opening. It shares the [deferred report contract](profile.omg) with
+DNS fallback. In [events.omg](../events.omg), `retained_scan` checks
+the capture result and all history budgets before calling `finish`.
+Only these profiles need to retain evidence for an EOF report.
+
 The [DNS fallback adapter](dns_fallback.omg) receives both TCP and UDP
 packets. It reuses [UDP question tracking](../dns.omg) and the TCP
 framing helpers in [dns.omg](dns.omg). After both transports reach EOF,

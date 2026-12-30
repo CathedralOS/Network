@@ -4,7 +4,9 @@ The [resource guest](../) can use one TCP connection to recover from a
 matching UDP reply with the DNS TC bit. The client sends a single ordinary
 DNS question on its existing Cathedral channel. Only the trusted
 [provider](../service/provider.omg) may select `run_with_dns_tcp`.
-The default `run` leaves TCP fallback disabled.
+The default `run` leaves TCP fallback disabled. For fresh sessions
+under the same DNS permission, see the separate [answer lifetime
+profile](renewal.md). Select only one of `DNS_TCP=1` and `DNS_TTL=1`.
 
 ## Follow a request
 
@@ -35,7 +37,7 @@ The default `run` leaves TCP fallback disabled.
 This fixture preserves the ID because its single-flight client verifies
 the returned page against the original request. It uses predictable
 test IDs and ports. The [separate RRset resolver](../../../clients/dns/)
-requires fresh IDs and supports aliases and caching. The guest has no
+requires fresh IDs and supports aliases and caching. The TCP profile has no
 recursive resolution, cache, alias traversal or cryptographic DNS
 authentication.
 

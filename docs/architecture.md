@@ -62,6 +62,9 @@ When a matched UDP answer has TC set, the [resource provider](../examples/resour
 can allow [one TCP retry](../examples/cathedral/service/dns_stream.omg)
 at the same DNS peer. Follow the [paired captures](../examples/resources/dns/)
 to distinguish a complete TCP answer from permission to use its address.
+For later HTTP sessions the [answer lifetime profile](../examples/resources/dns/renewal.md)
+shows when a new question can use a [retained address](../examples/cathedral/service/resolution.omg)
+and when a changed grant requires a new lookup.
 
 The [optional browser entry](../examples/chromatic/build.omg) selects
 [LinkedPage](../examples/chromatic/main.omg) for the device-free supervisor.

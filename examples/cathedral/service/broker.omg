@@ -9,6 +9,7 @@ use {broker}/service.omg;
 use {broker}/grants.omg;
 use pump.omg;
 use dns_stream.omg;
+use resolution.omg;
 use idle.omg;
 use {network_transport}/frame.omg;
 use pair.omg;
@@ -56,9 +57,102 @@ public data Session {
     tx: u64;
     end: u64;
     dns_tcp: bool8;
+    authority: u64;
+    direct_answer: |resolution|::Entry;
     flow: u64;
     pages: u64;
     bytes: u64;
+}
+
+// A retained authority belongs to one provider session. Child DNS
+// grants still end with each lookup. Only the trusted provider can
+// issue or replace the parent, between HTTP service rounds.
+public machine enable_reuse(
+    session: @mutable Session
+) -> bool8 {
+    let limit: |channel|::Budget = |channel|::Budget { flows: 1, queued_bytes: 1200, bytes_per_second: 2400 };
+    let issued: bool8 = match session.authority == 0 && !session.dns_tcp && session.bound.flow == 0 && session.link.service.active == 0 {
+        true -> {
+            session.authority = |grants|::issue(
+                @mutable session.broker.grants,
+                POLICY_OWNER,
+                INTERFACE,
+                FETCH_SERVICE,
+                |channel|::REACH | |channel|::DELEGATE,
+                limit
+            );
+            session.authority != 0
+        },
+        false -> false
+    };
+    issued
+}
+
+public machine retire_authority(
+    session: @mutable Session
+) -> bool8 {
+    let previous: u64 = session.authority;
+    let revoked: bool8 = previous != 0 && |service|::revoke(@mutable session.broker, POLICY_OWNER, previous, previous);
+    session.direct_answer = |resolution|::Entry { .. };
+    session.authority = 0;
+    revoked && !|resolution|::live(@session.broker.grants, previous)
+}
+
+public machine approved(
+    session: @mutable Session,
+    now: u64
+) -> bool8 {
+    |resolution|::fresh(
+        @mutable session.direct_answer,
+        @session.broker.grants,
+        session.authority,
+        |nic|::local(@session.link).local,
+        |nic|::peer(@session.link),
+        now
+    )
+}
+
+public machine lookup_again(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable Session,
+    replace: bool8
+) -> bool8
+    blocks?
+{
+    let previous: u64 = session.authority;
+    let ready: bool8 = session.bound.flow == 0 && session.link.service.active == 0 && |resolution|::live(@session.broker.grants, previous);
+    let permitted: bool8 = ready && (!replace || (retire_authority(session) && enable_reuse(session) && session.authority != previous));
+    match permitted && replace {
+        true -> |clock|::report(gate, "Network DNS parent grant replaced\n"),
+        false -> {}
+    };
+    permitted && (blocks? exchange(gate, device, session, Exchange::Dns))
+}
+
+machine retained(
+    gate: @|kernel|::Gate,
+    session: @mutable Session,
+    request: @|channel|::Message,
+    response: @mutable |channel|::Message,
+    now: u64
+) -> bool8 {
+    let found: bool8 = |nic|::valid(@mutable session.link, now) && |resolution|::lookup(
+        @mutable session.direct_answer,
+        @session.broker.grants,
+        session.authority,
+        |nic|::local(@session.link).local,
+        |nic|::peer(@session.link),
+        request,
+        response,
+        now
+    );
+    match {
+        found -> |clock|::report(gate, "Network DNS direct answer reused\n"),
+        session.direct_answer.authority != 0 && now >= session.direct_answer.expires -> |clock|::report(gate, "Network DNS direct answer expired\n"),
+        _ -> {}
+    };
+    found
 }
 
 // Prepare a fresh trusted provider session through the DNS exchange.
@@ -191,7 +285,11 @@ machine exchange(
         false -> 2400
     };
     let cap: |channel|::Budget = |channel|::Budget { flows: 1, queued_bytes: 1200, bytes_per_second: rate };
-    let root: u64 = |grants|::issue(@mutable session.broker.grants, POLICY_OWNER, INTERFACE, FETCH_SERVICE, |channel|::REACH | |channel|::DELEGATE, cap);
+    let reuse: bool8 = (operation in Exchange::Dns) && session.authority != 0;
+    let root: u64 = match reuse {
+        true -> session.authority,
+        false -> |grants|::issue(@mutable session.broker.grants, POLICY_OWNER, INTERFACE, FETCH_SERVICE, |channel|::REACH | |channel|::DELEGATE, cap)
+    };
     session.bound.reach = |grants|::delegate(@mutable session.broker.grants, POLICY_OWNER, root, CLIENT, |channel|::REACH, cap);
     session.bound.serve = |grants|::issue(@mutable session.broker.grants, PROVIDER, INTERFACE, FETCH_SERVICE, |channel|::SERVE, cap);
     session.bound.caller = CLIENT;
@@ -208,19 +306,26 @@ machine exchange(
         |rpc|::Event::Message { flow } -> flow == session.flow,
         _ -> false
     };
-    let opened: bool8 = accepted && allowed(session) && begin(session, @mutable job, operation, @message, |clock|::ms(|clock|::ticks(gate)));
     mutable response: |channel|::Message;
-    let received: bool8 = opened && (blocks? drive(gate, device, session, @mutable job, @mutable response, 500000));
+    let started: u64 = |clock|::ms(|clock|::ticks(gate));
+    let permitted: bool8 = accepted && allowed(session);
+    let hit: bool8 = permitted && reuse && retained(gate, session, @message, @mutable response, started);
+    let opened: bool8 = !hit && permitted && begin(session, @mutable job, operation, @message, started);
+    let received: bool8 = hit || (opened && (blocks? drive(gate, device, session, @mutable job, @mutable response, 500000)));
     let received_bytes: u64 = match operation in Exchange::Dns {
         true -> response.size,
         false -> session.bytes
     };
     let released_at: u64 = |clock|::ms(|clock|::ticks(gate));
-    let released: bool8 = match job.paired {
+    let released: bool8 = hit || match job.paired {
         true -> |pair|::finish(@mutable session.link, @job, session.bytes, session.pages, released_at),
         false -> |pump|::finish(@mutable session.link, @job.first, received_bytes, released_at)
     };
-    let done: bool8 = received && released && (!(operation in Exchange::Dns) || (blocks? resolve(gate, device, session, @job.first, @mutable response)));
+    let done: bool8 = received && released && match {
+        hit -> blocks? deliver(gate, session, false, @mutable response),
+        operation in Exchange::Dns -> blocks? resolve(gate, device, session, @job.first, @mutable response),
+        _ -> true
+    };
     let now: u64 = |clock|::ms(|clock|::ticks(gate));
     let closed: bool8 = done && (blocks? command(gate, session, |control|::CHECK, true)) && (blocks? command(gate, session, |control|::CLOSE, true))
         && session.bound.flow == 0 && (blocks? command(gate, session, |control|::CHECK, false));
@@ -233,7 +338,10 @@ machine exchange(
     ) == |channel|::DENIED;
     |service|::disconnect(@mutable session.broker, CLIENT);
     |service|::disconnect(@mutable session.broker, PROVIDER);
-    |service|::disconnect(@mutable session.broker, POLICY_OWNER);
+    match reuse {
+        true -> {},
+        false -> |service|::disconnect(@mutable session.broker, POLICY_OWNER)
+    };
     match released && retired && !done && (operation in Exchange::Dns) {
         true ->
             match |dns|::action(@job.first.question, now) {
@@ -425,6 +533,25 @@ machine resolve(
             released
         },
         false -> true
+    };
+    match ready && session.authority != 0 {
+        true -> {
+            let kept: bool8 = |resolution|::remember(
+                @mutable session.direct_answer,
+                @session.broker.grants,
+                session.authority,
+                |nic|::local(@session.link).local,
+                |nic|::peer(@session.link),
+                @operation.question,
+                reply,
+                now
+            );
+            match kept {
+                true -> |clock|::report(gate, "Network DNS direct answer retained\n"),
+                false -> |clock|::report(gate, "Network DNS direct answer refused\n")
+            };
+        },
+        false -> {}
     };
     ready && reply.size > 0 && (blocks? deliver(gate, session, false, reply))
 }

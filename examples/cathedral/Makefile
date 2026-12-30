@@ -19,6 +19,12 @@ $(error Select ACCEPT=1 only with GUEST=streams)
 endif
 endif
 DNS_TCP ?= 0
+DNS_TTL ?= 0
+ifneq ($(DNS_TTL),0)
+ifneq ($(GUEST):$(DNS_TTL):$(DNS_TCP),resources:1:0)
+$(error Select DNS_TTL=1 only with GUEST=resources and DNS_TCP=0)
+endif
+endif
 ifneq ($(DNS_TCP),0)
 ifneq ($(GUEST):$(DNS_TCP),resources:1)
 $(error Select DNS_TCP=1 only with GUEST=resources)
@@ -198,17 +204,27 @@ stage:
 	        grep -Fq '<|main|::omega_app_step6>' "$$build"
 	    fi
 	fi
+	if test "$(DNS_TTL)" = 1; then
+	    entry="$$stage/examples/resources/main.omg"
+	    sed -i 's/^use consumer.omg;$$/use renewal.omg as consumer;/;s/|provider|::run(/|provider|::run_with_renewals(/' "$$entry"
+	    grep -Fxq 'use renewal.omg as consumer;' "$$entry"
+	    grep -Fq '|provider|::run_with_renewals(' "$$entry"
+	    if test "$(IP_VERSION)" = 6; then
+	        source="$$stage/examples/resources/renewal.omg"
+	        sed -i 's/^const IPV6: bool8 = false;$$/const IPV6: bool8 = true;/' "$$source"
+	        grep -Fxq 'const IPV6: bool8 = true;' "$$source"
+	    fi
+	elif test "$(DNS_TCP)" = 1; then
+	    entry="$$stage/examples/resources/main.omg"
+	    grep -Fq '|provider|::run(' "$$entry"
+	    sed -i 's/|provider|::run(/|provider|::run_with_dns_tcp(/' "$$entry"
+	    grep -Fq '|provider|::run_with_dns_tcp(' "$$entry"
+	fi
 	if test "$(ACCEPT)" = 1; then
 	    entry="$$stage/examples/streams/main.omg"
 	    sed -i 's/^use provider.omg;$$/use server.omg as provider;/;s/^use consumer.omg;$$/use worker.omg as consumer;/' "$$entry"
 	    grep -Fxq 'use server.omg as provider;' "$$entry"
 	    grep -Fxq 'use worker.omg as consumer;' "$$entry"
-	fi
-	if test "$(DNS_TCP)" = 1; then
-	    entry="$$stage/examples/resources/main.omg"
-	    grep -Fq '|provider|::run(' "$$entry"
-	    sed -i 's/|provider|::run(/|provider|::run_with_dns_tcp(/' "$$entry"
-	    grep -Fq '|provider|::run_with_dns_tcp(' "$$entry"
 	fi
 	if test "$(GUEST)" = events; then
 	    for dependency in clients/eventsource protocols/sse examples/events examples/events/subscription; do
@@ -276,6 +292,7 @@ replay:
 	$(MAKE) --no-print-directory -f examples/streams/incoming/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-dns
+	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-renewal
 	$(MAKE) --no-print-directory -f examples/gallery/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/reload/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/redirects/peer.mk replay

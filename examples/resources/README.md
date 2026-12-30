@@ -9,6 +9,9 @@ task independently loads an 8192-byte asset. Only the
 For one authorized retry when a UDP answer is truncated, see
 [DNS over TCP](dns/). The client keeps the same channel and checks
 the destination independently before either HTTP connection opens.
+For later HTTP sessions under the same DNS authority, follow the
+[answer lifetime experiment](dns/renewal.md) through expiry, a new
+parent grant and an unauthorized destination.
 
 The [Chromatic gallery](../gallery/) uses the same service with two
 independent document readers, up to 32 GETs and an unread image.
