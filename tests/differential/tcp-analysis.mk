@@ -28,7 +28,23 @@ tcp-analysis: tcp-windows handshake-latency
 	timeout 10 $(INSPECT) $(SRC)/joins.pcap --decode tcp 51008 --tsv tcp.stream,tcp.analysis.acks_frame,tcp.analysis.ack_rtt --flows 8 --where 'tcp.src_port=443 && tcp.analysis.ack_rtt>=0.003' | tail -n+2 | cmp - <(printf '18\t7\t17\t0.003000000\n')
 	timeout 10 $(INSPECT) $(SRC)/joins.pcap --tcp --latency --where 'tcp.analysis.acks_frame && flow.reverse=true' | jq -es 'length==4 and .[2].field=="tcp.analysis.ack_rtt" and .[2].samples==2 and .[2].p50.low_packet==18 and .[2].p95.high_packet==4 and .[3].pending==5 and .[3].acknowledged==4'
 	timeout 10 $(INSPECT) $(D)/opening-backward.pcap --tcp --latency | jq -es 'length==3 and .[1].samples==1 and .[1].missing==1 and .[1].excluded==1 and .[2].acknowledged==2'
-	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.scope=="tcp")] | length==19 and all(.[];.tsv==true) and any(.[];.name=="tcp.analysis.ack_rtt" and .type=="duration_seconds" and .values==false)'
+	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.scope=="tcp")] | length==35 and all(.[];.tsv==true) and any(.[];.name=="tcp.analysis.ack_rtt" and .type=="duration_seconds" and .values==false)'
 	for arguments in '--tcp --latency --capacity 99' '--decode tls 443 --tsv tcp.window_size' '--decode tcp 0' '--follow 1 --large --decode tcp' '--tcp --values tcp.analysis.ack_rtt' '--where tcp.analysis.ack_rtt' '--tcp --where http.time' '--tcp --tsv tcp.analysis.ack_rtt --flows 0'; do \
 	  status=0; timeout 10 $(INSPECT) $(HTTP_INPUT) $$arguments >$(D)/tcp-analysis-errors 2>/dev/null || status=$$?; test $$status = 2 && test ! -s $(D)/tcp-analysis-errors; \
 	done
+
+# The duplicate-ACK flag can occur twice in TShark's tree on a single frame.
+# Compare the first occurrence. Every reference column is scalar.
+.PHONY: tcp-feedback
+compare: tcp-feedback
+tcp-feedback: tcp-analysis
+	timeout 10 $(TEXT2PCAP) -q -l 101 $(SRC)/tcp-feedback.hex $(D)/tcp-feedback.pcapng
+	timeout 10 $(TSHARK) -n -r $(D)/tcp-feedback.pcapng -o tcp.check_checksum:TRUE -o ip.check_checksum:TRUE -Y 'tcp.checksum.status==1 && ip.checksum.status==1' -T fields -e frame.number | cmp - <(seq 16)
+	ulimit -s 3072; for capture in $(D)/{window,stalled,opening-proxy}.pcap $(D)/tcp-feedback.pcapng; do \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -o tcp.relative_sequence_numbers:FALSE -Y tcp -T fields -E occurrence=f -e frame.number -e tcp.stream -e tcp.time_relative -e tcp.time_delta -e tcp.options.timestamp.tsval -e tcp.options.timestamp.tsecr -e tcp.options.sack.count -e tcp.options.sack.dsack -e tcp.options.sack.dsack_le -e tcp.options.sack.dsack_re -e tcp.analysis.duplicate_ack -e tcp.analysis.duplicate_ack_frame -e tcp.analysis.duplicate_ack_num >"$$capture.feedback"; \
+	  timeout 10 $(INSPECT) "$$capture" --tcp --tsv tcp.stream,tcp.time_relative,tcp.time_delta,tcp.options.timestamp,tcp.options.timestamp_echo,tcp.options.sack.count,tcp.options.sack.dsack,tcp.options.sack.dsack_le,tcp.options.sack.dsack_re,tcp.analysis.duplicate_ack,tcp.analysis.duplicate_ack_frame,tcp.analysis.duplicate_ack_num | tail -n+2 | diff -u "$$capture.feedback" -; \
+	done
+	timeout 10 $(INSPECT) $(D)/tcp-feedback.pcapng --tcp --where 'tcp.options.sack.count>0 && tcp.time_relative>=0.000006' | jq -es 'map(.packet)==[7,8,9,11,null] and .[1]["tcp.analysis.duplicate_ack_frame"]==5 and .[1]["tcp.analysis.duplicate_ack_num"]==2 and .[2]["tcp.options.sack.dsack_le"]==1003 and .[2]["tcp.analysis.sack_gap"]==null and .[3]["tcp.analysis.sack_gap"]==2 and .[4].duplicate_acks==3 and .[4].selective_acks==4 and .[4].duplicate_sacks==2'
+	timeout 10 $(INSPECT) $(D)/tcp-feedback.pcapng --tcp --where 'frame.number in {4..6}' | jq -es 'length==4 and .[0]["tcp.analysis.timestamp_delta"]==0 and .[1]["tcp.analysis.timestamp_echo_repeated"]==1 and .[1]["tcp.analysis.timestamp_echo_candidate"]==null and .[2]["tcp.analysis.timestamp_delta"]==4 and .[2]["tcp.analysis.timestamp_echo_candidate"]==5'
+	timeout 10 $(INSPECT) $(D)/stalled.pcap --tcp --where 'tcp.options.sack.dsack' | jq -es 'length==2 and .[0].packet==70 and .[0]["tcp.options.sack.dsack_le"]==1327185752 and .[0]["tcp.options.sack.dsack_re"]==1327186776 and .[0]["tcp.analysis.ack_rtt"]==null'
+	timeout 10 $(INSPECT) $(D)/opening-backward.pcap --tcp --where 'frame.number=3' | jq -es 'length==2 and .[0]["tcp.time_delta"]==null and .[0]["tcp.time_relative"]==null'

@@ -7,6 +7,7 @@ Start with the first observed packet number of a [conversation](../../../analysi
 - [Conversations and TCP evidence](#conversations-and-tcp-evidence)
 - [Initial round-trip time](#initial-round-trip-time)
 - [TCP segments across conversations](#tcp-segments-across-conversations)
+- [Timestamps and selective ACKs](#timestamps-and-selective-acks)
 - [TCP sequence and ACK analysis](#tcp-sequence-and-ack-analysis)
 - [Binary TCP export](#binary-tcp-export)
 - [Large transfers](#large-transfers)
@@ -178,13 +179,46 @@ The second command keeps eight identities and space for sixteen
 distinct selected values. A budget of seven flows would omit the
 requested port. `--capacity` sizes the value table independently.
 
-On Linux x86-64 the default reserves about 26 MiB. The maximum reserves
-about 6.6 GiB of address space. The [sequence observer](../../../analysis/tcp/#sequence-and-cumulative-ack-evidence)
+On Linux x86-64 the default reserves about 27 MiB. The maximum reserves
+about 6.8 GiB of address space. The [sequence observer](../../../analysis/tcp/#sequence-and-cumulative-ack-evidence)
 groups histories by depth so connections with a few unacknowledged
 segments touch fewer pages. Busy flows can use the entire reservation.
 Allocation refusal returns exit 4 before the TSV heading or input scan.
 See the [million-flow check](../../../tests/benchmarks/capture/#tcp-ack-evidence-at-scale)
 for memory and timing results.
+
+## Timestamps and selective ACKs
+
+Use capture time to measure intervals between frames, and sender
+timestamps to inspect what an ACK echoes. Each counter belongs to one
+sender. A single counter tick has no assumed duration.
+
+```sh
+gzip -dc tests/differential/stalled.pcap.gz | build/inspect/inspect /dev/stdin --tcp --tsv tcp.stream,tcp.time_relative,tcp.time_delta,tcp.options.sack.dsack_le,tcp.options.sack.dsack_re --where tcp.options.sack.dsack
+build/inspect/inspect tests/differential/joins.pcap --tcp --tsv tcp.time_relative,tcp.time_delta --where 'tcp.time_delta>=0.003'
+```
+
+The first command selects packet 70. Its first SACK block repeats
+sequence positions 1327185752 through 1327186775. The right edge is
+exclusive. The corresponding payload occurs in both packets 68 and
+69. The packet does not receive an ACK RTT because of that overlap.
+
+| Evidence | Interpretation |
+| --- | --- |
+| `tcp.time_relative`, `tcp.time_delta` | Exact seconds since the first packet and since the previous packet of this stream in either direction. Missing on absent, incompatible or backward clocks. |
+| `tcp.options.timestamp`, `tcp.options.timestamp_echo` | Sender TSval and echoed TSecr from the wire. |
+| `tcp.analysis.timestamp_delta` | Serial step from the previous timestamp by this sender, including wrap. A backward or half-space step sets `tcp.analysis.timestamp_reversed` or `tcp.analysis.timestamp_ambiguous` instead. |
+| `tcp.analysis.timestamp_echo_candidate` | The latest opposite-direction frame if its TSval matches TSecr. A repeated TSval sets `tcp.analysis.timestamp_echo_repeated` and suppresses the candidate. This test keeps only adjacent observations and cannot prove the origin of the echo. |
+| `tcp.options.sack.count`, `tcp.analysis.sack_gap` | Count of valid SACK blocks and distance from the cumulative ACK to the nearest block above it. Missing gap when no such block exists. |
+| `tcp.options.sack.dsack` | The first block ends at or below the cumulative ACK, or lies within the second block above the ACK. `tcp.options.sack.dsack_le` and `tcp.options.sack.dsack_re` expose its raw edges. |
+| `tcp.analysis.duplicate_ack` | Repeated ACK on a segment without data, SYN, FIN or RST. Requires an unchanged sequence, unchanged nonzero window and observed peer data beyond the ACK. `tcp.analysis.duplicate_ack_frame` identifies the original ACK. `tcp.analysis.duplicate_ack_num` counts repeats from one. |
+| `tcp.analysis.options_invalid` | Malformed options or ambiguous timestamp or SACK evidence. Raw fields can still help investigate the segment. |
+
+These are passive observations. D-SACK can reflect reordering,
+duplication on the path or a retransmission. Duplicate ACKs alone
+cannot establish loss or the sender's congestion state. The
+[fixture comparison](../../../tests/differential/#tcp-clocks-and-selective-acks)
+covers both forms of D-SACK and timestamp counter wrap.
 
 ## TCP sequence and ACK analysis
 

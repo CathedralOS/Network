@@ -7,6 +7,8 @@ use {network_query}/display.omg as query;
 use {network_query}/projection.omg as proj;
 use {network_packet}/inspect.omg as packet;
 use {network_tcp_observe}/sequence.omg;
+use {network_tcp_observe}/feedback.omg;
+use {network_tcp_observe}/selective.omg;
 use {system}/virtual_memory/pages.omg;
 use {omega}/language/core/authority/process_authority.omg as io;
 use views/events/profile.omg;
@@ -14,10 +16,15 @@ use views/events/report.omg as rendering;
 use views/sequence.omg as transport;
 use output.omg;
 
-Segments satisfies |profile|::Profile<|pages|::PageBuffer<|sequence|::Batch>> {
+public data Batch {
+    sequences: |sequence|::Batch;
+    histories: [|feedback|::History; 64];
+}
+
+Segments satisfies |profile|::Profile<|pages|::PageBuffer<Batch>> {
     machine total(
         state: @mutable |profile|::State,
-        storage: @|pages|::PageBuffer<|sequence|::Batch>
+        storage: @|pages|::PageBuffer<Batch>
     )
         reaches none
     {
@@ -26,7 +33,7 @@ Segments satisfies |profile|::Profile<|pages|::PageBuffer<|sequence|::Batch>> {
 
     machine consume(
         state: @mutable |profile|::State,
-        storage: @mutable |pages|::PageBuffer<|sequence|::Batch>,
+        storage: @mutable |pages|::PageBuffer<Batch>,
         values_index: @mutable [|expanded|::Cell],
         columns: @|proj|::Columns,
         predicate: @|query|::Program,
@@ -39,28 +46,36 @@ Segments satisfies |profile|::Profile<|pages|::PageBuffer<|sequence|::Batch>> {
         reaches |io|::StandardOutput
     {
         let flow_index: u64 = direction.sender / 2;
-        let batches: @mutable [|sequence|::Batch] = |pages|::as_mut_slice::<|sequence|::Batch>(storage);
+        let batches: @mutable [Batch] = |pages|::as_mut_slice::<Batch>(storage);
         let batch_index: u64 = flow_index / |sequence|::WIDTH;
         let column: u64 = flow_index % |sequence|::WIDTH;
         let start: u64 = report.transport.offset;
         let stop: u64 = start +| report.transport.captured;
-        let sent: bool8 = match batch_index < batches.length && start <= stop && stop <= frame.length {
+        let sent: bool8 = match batch_index < batches.length && column < 64 && start <= stop && stop <= frame.length {
             true -> {
                 let stamp: |sequence|::Stamp = |transport|::stamp(context.number, context.record);
                 // Adjust the aggregate for just this connection. A port filter
                 // may leave most histories untouched, including at EOF.
-                let previous: u64 = |sequence|::pending(@batches[batch_index], column);
+                let previous: u64 = |sequence|::pending(@batches[batch_index].sequences, column);
                 let item: |sequence|::Event = |sequence|::observe_batch(
-                    @mutable batches[batch_index],
+                    @mutable batches[batch_index].sequences,
                     column,
                     context.reverse,
                     stamp,
                     @frame[start..stop],
                     report.transport.declared
                 );
-                state.tally.tcp.pending = (state.tally.tcp.pending -| previous) +| |sequence|::pending(@batches[batch_index], column);
+                state.tally.tcp.pending = (state.tally.tcp.pending -| previous) +| |sequence|::pending(@batches[batch_index].sequences, column);
                 count(@mutable state.tally.tcp, item);
                 context.observed = fields(item);
+                let response: |feedback|::Observation = |feedback|::observe(
+                    @mutable batches[batch_index].histories[column],
+                    context.reverse,
+                    stamp,
+                    @item,
+                    @frame[start..stop]
+                );
+                responses(@mutable state.tally.tcp, @mutable context.observed, response);
                 |rendering|::emit(state, values_index, columns, predicate, context, report, frame, "tcp_analysis")
             },
             false -> false
@@ -133,6 +148,36 @@ public machine fields(
     fields
 }
 
+machine responses(
+    totals: @mutable |profile|::TcpCounts,
+    values: @mutable |event|::Fields,
+    response: |feedback|::Observation
+) {
+    let sack: |selective|::Selective = response.sack;
+    let selective: bool8 = sack.status == |selective|::Status::Valid;
+    let duplicate: bool8 = response.duplicate_frame != 0;
+    totals.duplicate_acks = totals.duplicate_acks +| |profile|::bit(duplicate);
+    totals.selective_acks = totals.selective_acks +| |profile|::bit(selective);
+    totals.duplicate_sacks = totals.duplicate_sacks +| |profile|::bit(sack.duplicate);
+    totals.invalid_options = totals.invalid_options +| |profile|::bit(response.options_invalid);
+    optional(values, |field|::TCP_TIME_RELATIVE, response.relative.known, response.relative.ticks);
+    optional(values, |field|::TCP_TIME_DELTA, response.delta.known, response.delta.ticks);
+    optional(values, |field|::TCP_SACK_COUNT, selective, sack.count);
+    optional(values, |field|::TCP_SACK_DSACK_LE, sack.duplicate, sack.duplicate_left as u64);
+    optional(values, |field|::TCP_SACK_DSACK_RE, sack.duplicate, sack.duplicate_right as u64);
+    optional(values, |field|::TCP_SACK_GAP, sack.gap > 0, sack.gap as u64);
+    optional(values, |field|::TCP_SACK_DSACK, sack.duplicate, 1);
+    optional(values, |field|::TCP_DUPLICATE_ACK, duplicate, 1);
+    optional(values, |field|::TCP_DUPLICATE_ACK_FRAME, duplicate, response.duplicate_frame);
+    optional(values, |field|::TCP_DUPLICATE_ACK_NUM, duplicate, response.duplicate_number);
+    optional(values, |field|::TCP_TIMESTAMP_DELTA, response.timestamp_delta.known, response.timestamp_delta.ticks);
+    optional(values, |field|::TCP_TIMESTAMP_ECHO_CANDIDATE, response.echo_frame != 0, response.echo_frame);
+    optional(values, |field|::TCP_TIMESTAMP_ECHO_REPEATED, response.echo_repeated, 1);
+    optional(values, |field|::TCP_TIMESTAMP_REVERSED, response.timestamp_reversed, 1);
+    optional(values, |field|::TCP_TIMESTAMP_AMBIGUOUS, response.timestamp_ambiguous, 1);
+    optional(values, |field|::TCP_OPTIONS_INVALID, response.options_invalid, 1);
+}
+
 public machine summary(
     line: @mutable |output|::Line,
     totals: @|profile|::TcpCounts
@@ -153,4 +198,8 @@ public machine summary(
     |output|::attribute(line, "zero_window", totals.zero);
     |output|::attribute(line, "zero_window_probe", totals.probe);
     |output|::attribute(line, "window_update", totals.update);
+    |output|::attribute(line, "duplicate_acks", totals.duplicate_acks);
+    |output|::attribute(line, "selective_acks", totals.selective_acks);
+    |output|::attribute(line, "duplicate_sacks", totals.duplicate_sacks);
+    |output|::attribute(line, "invalid_options", totals.invalid_options);
 }

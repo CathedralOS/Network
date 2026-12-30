@@ -126,6 +126,42 @@ queues can leave most pages of a zeroed allocation untouched. Each
 sender still gets the full 64-entry capacity. To follow the hosted
 path, start with [the TCP adapter](../../tools/inspect/views/events/tcp.omg).
 
+## TCP clocks and selective acknowledgments
+
+[feedback.omg](feedback.omg) adds optional evidence to a sequence
+observation. Keep a zeroed `History` per connection. Pass the same
+direction, stamp, event and segment bytes to `observe` immediately
+after each sequence update. A new incarnation needs fresh state.
+
+* Capture intervals compare the first and previous observed packet
+  times with the current time. Missing, mixed and backward clocks give
+  an unknown interval. The first timed packet at the start of a flow
+  has zero relative time and zero delta.
+* TCP timestamps use each sender's serial counter. A forward step can
+  wrap. Equal timestamps give zero and make the echo reference ambiguous.
+  A half-space jump or backward step has no unsigned delta. An echo
+  candidate identifies only the immediately preceding opposite-direction
+  sample with equal value, provided that value was not repeated in its
+  own preceding sample. No clock rate or packet delivery is inferred.
+* A duplicate ACK candidate requires a repeated cumulative ACK with no
+  data, no SYN, FIN or RST, unchanged sender sequence, an unchanged
+  nonzero window, and observed peer data past the ACK. A sequence of
+  such candidates names its initial ACK and counts from one. A repeated
+  ACK on a data segment does not satisfy this rule.
+
+For individual TCP option slices use
+[selective.inspect](selective.omg). Check `malformed` before inspecting
+the timestamp and SACK status. Selective blocks use raw half-open
+sequence ranges. A D-SACK is a first range ending at or below the ACK
+or a first above-ACK range contained by the second. The parser rejects
+ambiguous, crossed, empty and otherwise overlapping blocks. It does
+not verify negotiation. A reported gap counts positions between the
+cumulative ACK and the closest above-ACK block. This alone cannot
+identify missing or retransmitted packets.
+
+See the [capture-wide examples](../../tools/inspect/guides/tcp.md#timestamps-and-selective-acks)
+for reporting and [independent comparisons](../../tests/differential/#tcp-clocks-and-selective-acks).
+
 ## Packet origins for a complete stream
 
 Use [provenance.omg](provenance.omg) alongside the strict export observer.

@@ -675,6 +675,32 @@ Every transition on the window and proxy traces must agree for
 `--flows 9` and the default capacity. See the [larger workload](../benchmarks/capture/#tcp-ack-evidence-at-scale)
 for a comparison of over a million ACK links.
 
+## TCP clocks and selective ACKs
+
+After building the inspector, run the [comparison](tcp-analysis.mk)
+with TShark and text2pcap available.
+
+```sh
+make -f tests/differential/Makefile tcp-feedback
+build/inspect/inspect build/differential/tcp-feedback.pcapng --tcp --where 'tcp.analysis.duplicate_ack || tcp.options.sack.dsack'
+```
+
+The [synthetic raw IPv4 trace](tcp-feedback.hex) contains 16 packets
+with fixed addresses, sequence numbers, timestamps and option bytes.
+Both IP and TCP checksums must verify in TShark. The client timer
+wraps from 4294967293 to 1. Frames 7 and 8 duplicate frame 5's ACK.
+Frame 9 reports a block below the cumulative ACK. Frame 11 reports a
+first block inside the second. Frame 13 changes only the window.
+
+Compare frame and stream numbers, two capture-clock intervals, both
+TCP timestamp values, block counts, D-SACK and its two raw edges,
+duplicate ACK presence, frame and repeat number. TShark emits a repeated
+duplicate-ACK flag on some segments, so the check selects the first
+occurrence of scalar fields. All 372 rows on the synthetic, Linux
+window, stalled-window and proxy recordings must agree. Extra assertions
+cover the backward capture clock, sender counter wrap, ambiguous echo
+and withheld ACK RTT after overlap.
+
 ## Multicast DNS and service records
 
 After `make inspect`, run `make -f tests/differential/Makefile mdns`.

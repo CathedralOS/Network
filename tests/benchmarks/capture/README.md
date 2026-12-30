@@ -104,8 +104,9 @@ The 3072 KiB inspector stack limit applies only to the inspector.
 This workload keeps one ACK boundary per sender. At 131072 flows
 grouping boundaries [by queue depth](../../../analysis/tcp/#many-independent-connections)
 reduced measured peak RSS from 859028 KiB to 100116 KiB. Reserving
-the maximum history and flow table still uses about 6.6 GiB of address
-space. Deep queues can touch all of it.
+the maximum history and flow table took about 6.6 GiB of address
+space in that run. The additional timestamp and SACK history now bring
+that reservation to about 6.8 GiB. Deep queues can touch all of it.
 
 The ordinary `check` includes `tcp-flow-options`. It exercises 8192 flows,
 an empty file with a PCAP header, an unmatched port, counts around the

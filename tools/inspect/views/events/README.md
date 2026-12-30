@@ -24,7 +24,7 @@ the adapter's field mapping also applies to multi-megabyte bodies.
 
 | When this arrives | Adapter and field mapping | Decoder and state transitions |
 | --- | --- | --- |
-| TCP segment including pure ACK | [tcp.omg](tcp.omg) | [sequence.omg](../../../../analysis/tcp/sequence.omg) |
+| TCP segment including pure ACK | [tcp.omg](tcp.omg) | [Sequence and windows](../../../../analysis/tcp/sequence.omg) plus [clocks and selective ACKs](../../../../analysis/tcp/feedback.omg) |
 | TLS record or hello | [tls.omg](tls.omg) | [timeline.omg](../../../../analysis/streams/timeline.omg) |
 | HTTP CONNECT response and subsequent TLS record | [proxy.omg](proxy.omg) | [tunnel.omg](../../../../analysis/streams/tunnel.omg) |
 | HTTP/1 request or response | [http.omg](http.omg) | [web.omg](../../../../analysis/streams/web.omg) |

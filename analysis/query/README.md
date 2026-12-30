@@ -378,6 +378,11 @@ Absent times fail all comparisons. The [duration reader](display.omg)
 uses the completion packet's resolution and excludes its UTC offset.
 Duration and epoch literals share the 16-entry time pool.
 
+Use `tcp.time_relative` and `tcp.time_delta` to compare seconds since
+the first and previous TCP segment in a conversation.
+`tcp.analysis.timestamp_delta` is an unsigned sender-counter increment
+with no assumed tick rate.
+
 The same comparison rules apply to `tcp.analysis.ack_rtt`, the interval
 from a retained TCP boundary to its cumulative ACK. Use
 `tcp.analysis.ack_rtt_ticks` for the raw tick count.

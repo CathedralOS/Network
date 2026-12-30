@@ -1,0 +1,183 @@
+// Additional evidence for a TCP observation in capture order. Timestamp
+// counters have sender-defined units. Capture times use the file clock.
+use sequence.omg;
+use selective.omg;
+use {network_tcp}/wire.omg as tcp;
+use {network_tcp}/serial.omg;
+
+data Sender {
+    last_ack: u64;
+    acknowledgment: u32;
+    sequence: u32;
+    window: u16;
+    duplicates: u64;
+    carries_data: bool8;
+    edge: u32;
+    timestamp_frame: u64;
+    timestamp: u32;
+    repeated: bool8;
+}
+
+public data History {
+    first: |sequence|::Stamp;
+    previous: |sequence|::Stamp;
+    forward: Sender;
+    reverse: Sender;
+}
+
+public data Duration [copy] {
+    known: bool8;
+    ticks: u64;
+}
+
+public data Observation [copy] {
+    relative: Duration;
+    delta: Duration;
+    timestamp_delta: Duration;
+    timestamp_reversed: bool8;
+    timestamp_ambiguous: bool8;
+    echo_frame: u64;
+    echo_repeated: bool8;
+    options_invalid: bool8;
+    duplicate_frame: u64;
+    duplicate_number: u64;
+    sack: |selective|::Selective;
+}
+
+machine elapsed(
+    previous: |sequence|::Stamp,
+    current: |sequence|::Stamp
+) -> Duration {
+    transition {
+        !previous.timed || !current.timed || previous.resolution != current.resolution || previous.offset_seconds != current.offset_seconds || current.ticks < previous.ticks ->
+            Duration { .. },
+        _ -> Duration { known: true, ticks: current.ticks -| previous.ticks }
+    }
+}
+
+// Supply the segment and event from the same sequence observation.
+public machine observe(
+    history: @mutable History,
+    reverse: bool8,
+    stamp: |sequence|::Stamp,
+    event: @|sequence|::Event,
+    bytes: @[u8]
+) -> Observation {
+    match history.first.packet == 0 {
+        true -> {
+            history.first = stamp;
+            history.previous = stamp;
+        },
+        false -> {}
+    };
+    mutable current: Observation = Observation {
+        relative: elapsed(history.first, stamp),
+        delta: elapsed(history.previous, stamp),
+        ..
+    };
+    history.previous = stamp;
+    let header: u64 = bytes.length -| event.captured_payload;
+    match {
+        event.position == |sequence|::Position::Invalid || event.position == |sequence|::Position::AfterReset -> {},
+        header < 20 || header > 60 || header > bytes.length -> {
+            current.options_invalid = true;
+        },
+        reverse -> update(@mutable current, @mutable history.reverse, @history.forward, stamp.packet, event, @bytes[20..header]),
+        _ -> update(@mutable current, @mutable history.forward, @history.reverse, stamp.packet, event, @bytes[20..header])
+    };
+    current
+}
+
+machine update(
+    current: @mutable Observation,
+    sender: @mutable Sender,
+    peer: @Sender,
+    packet: u64,
+    event: @|sequence|::Event,
+    options: @[u8]
+) {
+    let ack: bool8 = (event.flags & |tcp|::ACK) != 0;
+    let syn: bool8 = (event.flags & |tcp|::SYN) != 0;
+    let control: bool8 = (event.flags & (|tcp|::SYN | |tcp|::FIN | |tcp|::RST)) != 0;
+    let sample: |selective|::Observation = |selective|::inspect(options, event.acknowledgment, ack, syn);
+    current.options_invalid = sample.malformed || sample.timestamp == |selective|::Status::Invalid || sample.sack.status == |selective|::Status::Invalid;
+    match !sample.malformed {
+        true -> {
+            current.sack = sample.sack;
+        },
+        false -> {}
+    };
+    timestamps(current, sender, peer, packet, sample, ack);
+    // A constant ACK number appears on ordinary payload too. Require
+    // unchanged sequence and nonzero window, no data or opening/closing
+    // flags, and data observed beyond the acknowledged point.
+    let repeat: bool8 = ack && !control && event.declared_payload == 0 && event.progress == |sequence|::Progress::Repeated && !current.options_invalid
+        && sender.last_ack != 0 && event.acknowledgment == sender.acknowledgment && event.sequence == sender.sequence && event.window != 0 && event.window == sender.window
+        && peer.carries_data && |serial|::before(event.acknowledgment, peer.edge);
+    match repeat {
+        true -> {
+            sender.duplicates = sender.duplicates +| 1;
+            current.duplicate_frame = sender.last_ack;
+            current.duplicate_number = sender.duplicates;
+        },
+        false -> {
+            sender.last_ack = match ack && !control && !current.options_invalid {
+                true -> packet,
+                false -> 0
+            };
+            sender.duplicates = 0;
+        }
+    };
+    sender.acknowledgment = event.acknowledgment;
+    sender.sequence = event.next;
+    sender.window = event.window;
+    match {
+        event.position == |sequence|::Position::Ambiguous || control -> {
+            sender.carries_data = false;
+        },
+        event.declared_payload > 0 && (event.position != |sequence|::Position::Behind || event.distance < event.declared_payload) -> {
+            sender.edge = event.next;
+            sender.carries_data = true;
+        },
+        _ -> {}
+    };
+}
+
+machine timestamps(
+    current: @mutable Observation,
+    sender: @mutable Sender,
+    peer: @Sender,
+    packet: u64,
+    sample: |selective|::Observation,
+    ack: bool8
+) {
+    match sample.malformed || sample.timestamp != |selective|::Status::Valid {
+        true -> {
+            sender.timestamp_frame = 0;
+            sender.repeated = false;
+        },
+        false -> {
+            let distance: u32 = |serial|::distance(sender.timestamp, sample.value);
+            let previous: bool8 = sender.timestamp_frame != 0;
+            current.timestamp_reversed = previous && distance > 0x80000000;
+            current.timestamp_ambiguous = previous && distance == 0x80000000;
+            current.timestamp_delta = Duration {
+                known: previous && distance < 0x80000000,
+                ticks: distance as u64
+            };
+            match ack && peer.timestamp_frame != 0 && sample.echo == peer.timestamp {
+                true -> {
+                    current.echo_repeated = peer.repeated;
+                    current.echo_frame = match peer.repeated {
+                        true -> 0,
+                        false -> peer.timestamp_frame
+                    };
+                },
+                false -> {}
+            };
+            sender.timestamp_frame = packet;
+            sender.timestamp = sample.value;
+            sender.repeated = previous && distance == 0;
+        }
+    };
+}
