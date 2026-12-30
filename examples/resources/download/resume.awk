@@ -6,7 +6,7 @@
     retired++
 }
 /^Network rejected stale socket / {
-    if (!retired || $5==0 || $7<=$5) bad=1
+    if (!retired || $6==0 || $8<=$6) bad=1
     stale++
 }
 /^Network refused stale CHECK and CLOSE / {

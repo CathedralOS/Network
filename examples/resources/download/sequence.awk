@@ -46,6 +46,7 @@ FNR==NR {
         next
     }
     if (initial[flow]=="" || initial[other]=="") bad=1
+    if (resume && port==41911 && client) prefix_ack=($6+modulo-initial[other])%modulo
     offset=($5+modulo-initial[flow])%modulo
     if ($4==20) {
         if (!client || port!=final_port || mode=="ranges" || count || fin[flow] || fin[other] ||
@@ -77,6 +78,8 @@ END {
     if (dns!=2 || !answer || !started[41910] || !started[41911] || !first_reply[41910] || !first_reply[41911]) bad=1
     if (!closed["41910:0"] || !closed["41910:1"] || started[41911]>=closed["41910:1"]) bad=1
     if (resume) {
+        boundary=index(data["41911:0"],"0d0a0d0a")
+        if (boundary<1 || length(data["41911:0"])!=boundary+7+8192 || prefix_ack!=length(data["41911:0"])/2) bad=1
         if (!started[41912] || !first_reply[41912] || !last_prefix || last_prefix>=started[41912] ||
             fin["41911:1"] || stopped[41911] || length(data["41911:1"])!=208 ||
             length(data["41911:0"])<=8192 || started[41912]<=first_reply[41911]) bad=1
