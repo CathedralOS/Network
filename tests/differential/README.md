@@ -249,6 +249,13 @@ The DNS trace includes two queries completing in one packet. A generated
 [long SSE stream](../benchmarks/capture/Makefile) packs 32,768 events
 into 256 completing packets and checks their byte totals.
 
+[Numeric interval measures](measures.mk) compare sums, counts and
+extrema with TShark's `io,stat` for repeated DNS TTLs and Linux TCP data.
+They also check three payload measures on one clock, coalesced messages,
+negative and untimed bins, flow selection, per-clock independence and
+unsigned overflow across PCAPNG sections. The [long SSE test](../benchmarks/capture/Makefile)
+sums 7,733,248 data bytes across 32,768 events.
+
 Protocol and either-endpoint predicates select single and stacked VLAN
 traffic by TCP port and IPv4 or IPv6 address. TShark confirms packet
 numbers, repeated IDs and priorities. A second selection covers IPv6

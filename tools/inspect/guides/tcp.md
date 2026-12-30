@@ -121,7 +121,7 @@ returns exit 4. Check `limited_packets` before using the distribution.
 Use `--tcp` to inspect ACK timing, sequence gaps and receive windows in
 capture order. Use `--decode tcp PORT` to restrict analysis to either
 endpoint of one port. Both accept `--tsv FIELD,...`, `--values FIELD`,
-`--latency` or [`--interval SECONDS`](statistics.md#event-intervals),
+`--latency` or [`--interval SECONDS`](intervals.md#event-intervals),
 followed by optional `--flows N` and `--where EXPR`. You can pipe a
 capture through `/dev/stdin`. Run `--filters` to discover fields with
 `"scope":"tcp"`.
@@ -206,7 +206,7 @@ build/inspect/inspect build/stalled.pcap --tcp --interval 1 --where 'tcp.analysi
 Packet 69 repeats 1,024 positions. The summary counts 160,000 new
 positions across the trace. Inspect `coverage_unknown` and `coverage_limit`
 before using totals. The second command counts the completing packets in
-each selected [interval](statistics.md#event-intervals).
+each selected [interval](intervals.md#event-intervals).
 
 | Field | Per-sender meaning |
 | --- | --- |
