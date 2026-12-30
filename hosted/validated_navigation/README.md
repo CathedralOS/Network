@@ -149,8 +149,8 @@ Run `make -f tests/validated_https/Makefile quic-trace` with the
 OpenSSL and strace. Reserve the same loopback ports as the TCP lab,
 including UDP 30767. The [application](../../tests/validated_https/quic.omg)
 checks an IPv4 document and an IPv6 group sharing private cookies and
-HSTS. The resolver and origin logs and socket trace verify 22 DoT
-connections, eleven UDP bindings and all 33 closes. Cases include a
+HSTS. The resolver and origin logs and socket trace verify 31 DoT
+connections, 21 UDP bindings and all 52 closes. Cases include a
 family mismatch, a changed signed record, an ungranted answer, a mixed-origin
 batch, a trust-model switch, cancellation and revocation.
 
@@ -250,3 +250,40 @@ transport releases its bytes to the consumer.
   return late because their socket timeout measures inactivity in whole
   seconds. The worker checks elapsed time again before releasing bytes.
   Stop the worker for immediate cancellation during a blocked read.
+
+### Load cached resources for that page
+
+After accepting a 200 page, submit one to eight anonymous subresources
+chosen by the consumer. Use the same private scope, browser, destination,
+partition, origin, resolver and QUIC source. The entry points
+`cached.read` and `quic.cached_visit` accept `Mode::Pages` for the page
+and `Mode::Resources` for the group. The single-page calls above are
+equivalent to selecting `Mode::Pages`.
+
+```omega
+let group: |secure|::Visit = blocks? |cached|::read::<State, Monitor::active>(
+    |secure|::Mode::Resources {}, @mutable scope, @mutable app,
+    partition, origin, @settings, resolver_grant, peer, timeout_ms,
+    reload, jobs, @mutable state
+);
+```
+
+* An expired page, changed endpoint or mixed-origin group fails before
+  DNS. An eligible group requires one fresh secure match, even with a
+  warm cache. The earlier signed expiry and the caller budget apply to
+  the entire group. Each ordered slot checks the absolute deadline.
+* Only an all-200 group succeeds. On cancellation, an error, a redirect
+  or expiry during retrieval, no further request starts. The worker
+  erases all group slots, including an earlier hit, and drops the whole
+  origin cache, including the document and validators. A caller must
+  start over with a new page. No grant can be renewed through a child.
+* If a grant expires between calls, storage is cleared on the next
+  attempt. A fresh page lookup can authorize a new unconditional load.
+  Previously delivered snapshots are owned by the caller. A consumer
+  must still check MIME types and integrity on every successful read
+  before applying any bytes. These checks are outside the HTTP cache.
+
+The [shared signed cases](../../tests/validated_https/cache.omg) check
+a changed origin, two warm slots, a 503 after a hit and expiry while a
+second body arrives. The peers log an unconditional document refill and
+no request for the third slot after either failure.

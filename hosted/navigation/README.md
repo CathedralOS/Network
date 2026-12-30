@@ -245,6 +245,12 @@ let status: u8 = blocks? |cached|::resources(
 );
 ```
 
+An enclosing authorization can use `resources_until` with an absolute
+deadline in Linux monotonic milliseconds after the timeout argument.
+Each slot uses the earlier deadline. For signed addresses, use the
+[validated group](../validated_navigation/README.md#load-cached-resources-for-that-page)
+to require a fresh match and clear partial results on failure.
+
 - Validate the entire list before cache access or contact. Each read
   checks its target and route again. Reload applies to every child.
   The four private slots include the document. A larger working set
