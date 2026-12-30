@@ -1,0 +1,132 @@
+// The caller has a legitimate channel and supplies a different request.
+// After Denied even a byte-perfect retry on that flow must fail.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {runtime}/time.omg;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_fetch}/destination.omg as policy;
+use {cathedral_streams}/datagram.omg as udp;
+use {cathedral_streams}/client.omg as stream;
+use {network_sockets}/model.omg;
+use lookup.omg;
+
+public machine check(
+    gate: @|kernel|::Gate,
+    channel: @|ipc|::Channel,
+    ipv6: bool8,
+    end: u64
+) -> bool8
+    blocks?
+{
+    let refused: bool8 = blocks? question(gate, channel, ipv6, end);
+    let answer: |policy|::Decision = match refused {
+        true -> blocks? |lookup|::resolve(gate, channel, ipv6, false, end),
+        false -> |policy|::Decision { .. }
+    };
+    let checked: bool8 = |policy|::authorized(answer, |clock|::ms(|clock|::ticks(gate))) && (blocks? resource(gate, channel, answer.expires / 10, false))
+        && |policy|::authorized(answer, |clock|::ms(|clock|::ticks(gate))) && (blocks? resource(gate, channel, answer.expires / 10, true));
+    match checked {
+        true -> |clock|::report(gate, "Network application observed six denied writes\n"),
+        false -> |clock|::report(gate, "Network application refusal check failed\n")
+    };
+    checked
+}
+
+machine denied(
+    result: |model|::Result
+) -> bool8 {
+    (result.status in |model|::Status::Denied) && result.count == 0
+}
+
+machine question(
+    gate: @|kernel|::Gate,
+    channel: @|ipc|::Channel,
+    ipv6: bool8,
+    end: u64
+) -> bool8
+    blocks?
+{
+    mutable socket: |udp|::Socket;
+    mutable query: [u8; 31];
+    let opened: bool8 = |policy|::request(@mutable query[..], ipv6, false) == 31 && (blocks? |udp|::open(gate, @mutable socket, channel, end));
+    let first: u8 = query[13];
+    query[13] = 120;
+    let wrong: bool8 = opened && denied(blocks? |udp|::send(gate, @mutable socket, @query[..]));
+    query[13] = first;
+    let latched: bool8 = wrong && denied(blocks? |udp|::send(gate, @mutable socket, @query[..]));
+    let closed: bool8 = opened && (blocks? |udp|::close(gate, @mutable socket));
+    latched && closed
+}
+
+machine resource(
+    gate: @|kernel|::Gate,
+    channel: @|ipc|::Channel,
+    end: u64,
+    partial: bool8
+) -> bool8
+    blocks?
+{
+    mutable socket: |stream|::Stream;
+    let opened: bool8 = blocks? |stream|::open(gate, @mutable socket, channel, end);
+    let ready: bool8 = opened && (blocks? writable(gate, @mutable socket, 200));
+    let checked: bool8 = match {
+        !ready -> false,
+        partial -> blocks? suffix(gate, @mutable socket, end),
+        _ -> {
+            let other: @[u8] = "GET /other HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
+            let allowed: @[u8] = "GET /asset HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
+            denied(blocks? |stream|::write(gate, @mutable socket, other)) && denied(blocks? |stream|::write(gate, @mutable socket, allowed))
+        }
+    };
+    let closed: bool8 = opened && (blocks? |stream|::close(gate, @mutable socket));
+    checked && closed
+}
+
+machine writable(
+    gate: @|kernel|::Gate,
+    socket: @mutable |stream|::Stream,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let state: |stream|::State = blocks? |stream|::ready(gate, socket);
+    let wake: u64 = |clock|::ticks(gate) +| 1;
+    let ok: bool8 = (state.status in |model|::Status::OK) && !state.eof && !state.readable;
+    match ok && !state.writable && wake < socket.until {
+        true -> {
+            _ = blocks? |time|::park_until(gate, wake);
+        },
+        false -> {}
+    };
+    transition {
+        !ok -> false,
+        state.writable -> true,
+        wake >= socket.until || fuel == 0 -> false,
+        _ -> blocks? writable(gate, socket, fuel - 1)
+    }
+}
+
+machine suffix(
+    gate: @|kernel|::Gate,
+    socket: @mutable |stream|::Stream,
+    end: u64
+) -> bool8
+    blocks?
+{
+    // The entire offered request is approved. Only five bytes fit
+    // this grant's send window. Let Linux acknowledge them first.
+    let request: @[u8] = "GET /asset HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
+    let first: |model|::Result = blocks? |stream|::write(gate, socket, request);
+    let wake: u64 = |clock|::ticks(gate) +| 50;
+    let ready: bool8 = match (first.status in |model|::Status::OK) && first.count == 5 && wake < end {
+        true -> {
+            _ = blocks? |time|::park_until(gate, wake);
+            blocks? writable(gate, socket, 200)
+        },
+        false -> false
+    };
+    let wrong: @[u8] = "assXt HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
+    let blocked: bool8 = ready && denied(blocks? |stream|::write(gate, socket, wrong));
+    blocked && request.length == 96 && denied(blocks? |stream|::write(gate, socket, @request[5..]))
+}

@@ -25,6 +25,12 @@ $(error Select ACCEPT=1 only with GUEST=streams)
 endif
 endif
 SERVICE ?= 0
+REFUSALS ?= 0
+ifneq ($(REFUSALS),0)
+ifneq ($(SERVICE):$(REFUSALS),1:1)
+$(error Select REFUSALS=1 only with SERVICE=1)
+endif
+endif
 DNS_TCP ?= 0
 DNS_TTL ?= 0
 UPLOAD ?= 0
@@ -230,6 +236,11 @@ stage:
 	    sed -i 's/^use {resource_service}\/costs.omg;$$/use launch.omg;/;s/|costs|::run(/|launch|::run(/' "$$entry"
 	    grep -Fxq 'use launch.omg;' "$$entry"
 	    test "$$(grep -Fc '|launch|::run(' "$$entry")" = 2
+	    if test "$(REFUSALS)" = 1; then
+	        source="$$stage/examples/resources/launch.omg"
+	        sed -i 's/^const REFUSALS: bool8 = false;$$/const REFUSALS: bool8 = true;/' "$$source"
+	        grep -Fxq 'const REFUSALS: bool8 = true;' "$$source"
+	    fi
 	elif test "$(UPLOAD)" = 1; then
 	    entry="$$stage/examples/resources/main.omg"
 	    sed -i 's/^use consumer.omg;$$/use upload.omg as consumer;/;s/|provider|::run(/|provider|::run_with_upload(/' "$$entry"
