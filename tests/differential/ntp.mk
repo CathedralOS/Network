@@ -58,6 +58,11 @@ compare:
 	    jq -r 'select(.mode==4) | [.request,.packet,.mode,.leap,.stratum,.udp_checksum_status,.peer,
 	        .origin,.receive,.transmit,.delta_ticks,(.processing_raw // "null")] | @tsv' "$$prefix.jsonl" >"$$prefix.actual"
 	    cmp "$$prefix.expected" "$$prefix.actual"
+	    inspect "$$capture" --capture-exchanges --where 'ntp.mode=4' >"$$prefix.selected"
+	    inspect "$$capture" --capture-exchanges --where 'ntp.mode=3' | cmp - "$$prefix.selected"
+	    timeout 10 "$(INSPECT)" "$$capture" --capture --where 'ntp' </dev/null | cmp - "$$prefix.selected"
+	    timeout 10 "$(TSHARK)" -nr "$$prefix.selected" -T fields -e udp.payload >"$$prefix.payloads"
+	    printf '%s\n%s\n' "$$query" "$$response" | cmp - "$$prefix.payloads"
 	done
 
 	# The reference PCAP contains two 90-byte Ethernet frames, with
@@ -92,4 +97,34 @@ compare:
 	for part in question answer; do timeout 10 "$(EDITCAP)" -F pcapng "$$dir/$$part" "$$dir/$$part.pcapng"; done
 	cat "$$dir/question.pcapng" "$$dir/answer.pcapng" >"$$dir/sections"
 	inspect "$$dir/sections" | jq -es 'length==2 and .[0].section!=.[1].section and .[1].outcome=="unmatched" and .[1].pending==0' >/dev/null
+	# Selection may pick the earliest request, or only the first
+	# response, before evidence against a unique pair arrives.
+	refuse() {
+	    local expected="$$1" capture="$$2" status=0
+	    shift 2
+	    inspect "$$capture" --capture-exchanges "$$@" >"$$dir/refused" 2>"$$dir/diagnostic" || status=$$?
+	    test "$$status" = "$$expected"
+	    test ! -s "$$dir/refused"
+	    grep -Fq NTP "$$dir/diagnostic"
+	}
+	for sample in ambiguous duplicates question answer short sections wrong-origin late; do
+	    refuse 19 "$$dir/$$sample"
+	done
+	refuse 19 "$$dir/duplicates" --where 'frame.number=1'
+	refuse 19 "$$dir/duplicates" --where 'frame.number=2'
+	refuse 19 "$$dir/ambiguous" --where 'frame.number=1'
+	inspect "$$dir/rate" --capture-exchanges | cmp - "$$dir/rate"
+	inspect "$$dir/backward" --capture-exchanges | cmp - "$$dir/backward"
+	# Explicitly preserve an observed checksum mismatch in passive output.
+	cp $(SOURCE) "$$dir/checksum"
+	printf '\001' | dd of="$$dir/checksum" bs=1 seek=187 conv=notrunc status=none
+	inspect "$$dir/checksum" | jq -es 'length==2 and .[1].udp_checksum_status==3' >/dev/null
+	inspect "$$dir/checksum" --capture-exchanges | cmp - "$$dir/checksum"
+	# An earlier unrelated unmatched reply can remain outside the selection.
+	{ cat "$$dir/answer"; tail -c212 $(SOURCE); } >"$$dir/unrelated"
+	inspect "$$dir/unrelated" --capture-exchanges --where 'ntp.mode=3' | cmp - $(SOURCE)
+	refuse 19 "$$dir/unrelated"
+	# Fill a clock with 16 outstanding requests then force eviction.
+	{ head -c24 $(SOURCE); for packet in {1..17}; do tail -c106 "$$dir/question"; done; } >"$$dir/full"
+	refuse 4 "$$dir/full"
 	printf 'NTP captures and derived rows in %s\n' "$$dir"

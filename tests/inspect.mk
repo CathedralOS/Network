@@ -27,6 +27,13 @@ inspect:
 	cmp tools/inspect/fixtures/ntp.jsonl build/ntp.jsonl
 	timeout 10 build/inspect/inspect tests/differential/ntp.pcap --ntp --where 'ntp.mode=4 && flow.reverse=true' </dev/null >build/ntp-reply.jsonl
 	tail -n1 build/ntp.jsonl | cmp - build/ntp-reply.jsonl
+	timeout 10 build/inspect/inspect tests/differential/ntp.pcap --ntp --capture-exchanges --where 'ntp.mode=4' </dev/null >build/ntp-pair.pcap
+	cmp tests/differential/ntp.pcap build/ntp-pair.pcap
+	# A second response contradicts a unique pair even when hidden by the filter.
+	tail -c106 tests/differential/ntp.pcap >>build/ntp-pair.pcap
+	timeout 10 build/inspect/inspect build/ntp-pair.pcap --ntp --capture-exchanges --where 'frame.number=1' </dev/null >build/ntp-refused 2>build/ntp-diagnostic ; test $$? = 19
+	test ! -s build/ntp-refused
+	grep -Fq 'incomplete or ambiguous NTP exchange' build/ntp-diagnostic
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --ntp </dev/null >build/ntp-empty.jsonl
 	test ! -s build/ntp-empty.jsonl
 	timeout 10 build/inspect/inspect tests/differential/ntp.pcap --ntp --latency </dev/null 2>/dev/null ; test $$? = 2
