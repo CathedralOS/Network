@@ -48,6 +48,9 @@ clock or address alone cannot link independent connections. Use the
 | `quic` | UDP | [Long headers](quic.md), including coalesced headers |
 | `mqtt` | TCP | [MQTT 3.1.1](events.md#query-mqtt-311-across-conversations) controls and reply links |
 | `mqtt5` | TCP | [MQTT 5](events.md#query-mqtt-5) controls, property metadata and reply links |
+| `proxy` | TCP | [CONNECT responses and cleartext TLS metadata](events.md#query-connect-and-tls) |
+| `websocket` | TCP | [Frames after a successful HTTP/1.1 Upgrade](events.md#query-websocket-frames-across-conversations) |
+| `websocket2` | TCP | [Extended CONNECT lifecycle and frames by HTTP/2 stream](websocket2.md) |
 | `resp` | TCP | [RESP2](resp.md) command and reply structure |
 | `git` | TCP | [Git v2](git.md) packet lines |
 
@@ -79,6 +82,37 @@ packet, including for DNS. Use `--decode NAME PORT` for event fields,
 text predicates, projections and protocol diagnostics. The timeline
 does not export payloads or application strings. Timing and message
 sizes can still reveal activity.
+
+## Distinguish tunnels and messages
+
+Use `proxy` on a plaintext proxy connection. Each `proxy_response`
+carries the request packet, reply packet, destination port and status
+code. TLS records inside accepted tunnels carry the same references.
+The profile does not decrypt the tunnel.
+
+For WebSockets choose the HTTP version on that port. In HTTP/1.1,
+`websocket_frame` rows point to the paired Upgrade packets. In HTTP/2,
+the pair of `tcp.stream` and `http2.streamid` identifies a tunnel.
+A single connection can carry several overlapping tunnels and refusals.
+
+```sh
+gzip -dc tests/differential/websocket2/peer.pcap.gz |
+  build/inspect/inspect /dev/stdin --timeline websocket2:38086
+```
+
+The [Node peer](../../../tests/differential/websocket2/) opens streams 1
+and 3 and refuses stream 7. Its 11 WebSocket frames include six controls
+and four complete messages. The summary distinguishes TCP `controls`
+from `websocket_controls` and `websocket2_controls`. The application
+totals count events before filtering. A WebSocket message spanning
+frames contributes one completed message. Tunnel offers, outcomes and
+frame rows each count as one event.
+
+`websocket2_resets`, `websocket2_invalid` and `websocket2_limits` track
+HTTP/2 tunnel outcomes separately from TCP sender outcomes. The shared
+pool holds 128 active HTTP/2 tunnels. Exhaustion sets `exhausted=1`
+and returns exit 4. For a single service use `--decode websocket2 PORT`
+to see the full breakdown by outcome.
 
 ## Count packets and events by service
 
@@ -183,10 +217,12 @@ Pressure returns exit 4 with `exhausted=1` in the summary when available.
 Earlier rows can already have reached stdout. Check the exit code
 and the terminal counts before relying on completeness.
 
-A Linux x86-64 build reserved about 88 MiB of address space while
-waiting for a pipe. GNU time measured 3,380 KiB peak resident memory
-on the six-service capture and 21,172 KiB on the 4,097-flow test.
+A Linux x86-64 build reserved about 96 MiB of address space while
+waiting for a pipe. GNU time measured 3,352 KiB peak resident memory
+on the six-service capture, 3,224 KiB on the
+[combined tunnel captures](../../../tests/differential/timeline-tunnels.mk)
+and 21,144 KiB on the 4,097-flow test.
 These are single runs. More active decoders can touch more pages.
 
-Run `make -f tests/differential/Makefile service-statistics service-intervals` for the
+Run `make -f tests/differential/Makefile service-statistics service-intervals timeline-tunnels` for the
 [guest and peer comparisons](../../../tests/differential/timeline.mk).
