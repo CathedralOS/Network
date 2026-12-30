@@ -1,0 +1,25 @@
+# HTTP/1.1 message framing
+
+The pure `network_http` package frames one RFC 9112 request or response from a retained byte stream. It performs no I/O, allocates no heap storage and keeps offsets into the caller's bytes. It never treats one socket read as one message.
+
+## Feeding input
+
+Import `{network_http}/wire.omg` as `http`. Start with `mutable stream: |http|::Stream;`. Before a response to HEAD or CONNECT set the corresponding `response_to_head` or `response_to_connect` flag. The caller owns request/response association.
+
+Call `|http|::feed(@mutable stream, bytes, eof)` with the entire current prefix. Keep that prefix unchanged and append newly received bytes. Parsing resumes at the saved position, including when a read splits a CRLF. Pass true for EOF only when the transport has definitively ended. A short packet capture alone does not establish EOF.
+
+- `SHORT` requests a longer prefix or an EOF notification.
+- `OK` completes one message. Advance by `stream.message.consumed` and start a fresh Stream on any unconsumed suffix. A 1xx response can precede a final response. On a successful CONNECT or 101 switch, `tunnel` signals a handoff to the caller.
+- `INVALID`, `TRUNCATED`, `UNSUPPORTED` and `LIMIT` are terminal. Discard the parser. No automatic resynchronization is attempted.
+
+`message.fields[0..count]` gives name/value spans, preserving order, duplicates and trailer provenance. Values exclude surrounding optional whitespace. `message.body[0..parts]` gives payload spans in order, with chunk framing excluded. Each span is a byte offset and length relative to the retained input. Use the first `body_length` bytes across these spans. Header metadata can become available before completion. Only OK authorizes treating the message as complete.
+
+## Coverage
+
+- RFC 9112 §§2–6. Strict CRLF, one space between start-line components, token method, visible request target, exactly one nonempty Host on requests, field-name syntax and trimmed optional whitespace. Status codes 100–599. Responses without other framing finish at EOF when a body is permitted.
+- RFC 9112 §7.1. Single chunked transfer coding with hexadecimal sizes, per-chunk CRLF, terminal zero chunk and optional syntactically checked trailers. Host and framing fields cannot be trailers.
+- Reject duplicate Content-Length, comma-separated lengths, repeated Transfer-Encoding, simultaneous length and transfer coding, forbidden framing on informational, 204 and successful CONNECT responses, line folding and whitespace before a colon. This profile deliberately refuses some inputs that a more permissive recipient might normalize.
+- Limit each line to 8192 bytes excluding CRLF, the combined field count including trailers to 64, the data chunk count to 64 and the declared or captured body to 1 MiB.
+- Unsupported profiles include additional transfer codings and chunk extensions. This package does not validate full URI or authority grammar, route requests, interpret general field semantics, validate upgrade handshakes, decompress content or implement HTTP/2 and HTTP/3. The application must apply its own host and trailer policies.
+
+Run `omega build --compare-tests --build-dir build/http protocols/http/build.omg` at the repository root. Fixtures cover byte-at-a-time delivery, split CRLF, pipelines, ambiguous lengths, malformed fields, trailers, EOF and bodyless response contexts.
