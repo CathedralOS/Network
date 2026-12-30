@@ -47,6 +47,9 @@ inspect:
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --endpoints --where dns.answer.ttl </dev/null >build/endpoints.jsonl
 	grep -Fq '"port":53,"first":2,"last":2,"conversations":1,"sent":{"packets":1,"captured":"88"' build/endpoints.jsonl
 	grep -Fq '"endpoints":2,"conversations":1,"skipped_packets":0,"limited_packets":0' build/endpoints.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --dns --where dns.answer.ttl </dev/null >build/dns-question.jsonl
+	test "$$(wc -l <build/dns-question.jsonl)" = 1
+	grep -Fq '"name":"example.test","request":1,"resolution":6,"delta_ticks":"6"' build/dns-question.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 </dev/null >build/provenance.jsonl
 	! grep -Fq '"hex"' build/provenance.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl

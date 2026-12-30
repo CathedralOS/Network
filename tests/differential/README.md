@@ -94,3 +94,8 @@ The first includes a NUL, a non-UTF-8 byte and a newline.
 The [endpoint check](endpoints.jq) compares sender and receiver frame
 counts and original byte totals by IP and port with TShark's
 `-z endpoints,tcp` and `-z endpoints,udp` on the export and DNS fixtures.
+
+The [DNS timeline check](dns.jq) compares the original question name and
+type, unique request ID and exact six-microsecond delay against TShark's
+`dns.qry.name`, `dns.qry.type`, `dns.response_to` and `dns.time` in classic
+PCAP and converted PCAPNG.

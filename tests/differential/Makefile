@@ -35,6 +35,11 @@ compare:
 	  jq -es --slurpfile frames "$$capture.reference" --rawfile phs "$$capture.phs" -f $(SRC)/statistics.jq "$$capture.stats"; \
 	done
 	jq -es 'all(.[]; .status == "short" and all(.fields[]; .name | startswith("dns.") | not))' $(D)/short.pcapng.jsonl
+	for capture in $(D)/dns.pcap $(D)/dns.pcapng; do \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -T json -e dns.qry.name -e dns.qry.type -e dns.response_to -e dns.time >"$$capture.dns-ref"; \
+	  timeout 10 $(INSPECT) "$$capture" --dns >"$$capture.dns"; \
+	  jq -es --slurpfile reference "$$capture.dns-ref" -f $(SRC)/dns.jq "$$capture.dns"; \
+	done
 	jq -e '.status == "short"' $(D)/tcp-short.pcapng.jsonl
 	cut -f1 $(SRC)/fields.tsv | LC_ALL=C sort >$(D)/expected-names
 	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual | LC_ALL=C sort -u >$(D)/observed-names

@@ -261,3 +261,35 @@ among selected records. Up to 8192 endpoints can participate in the
 4096 retained [conversations](../../analysis/conversations/). A nonzero
 limited count means new conversations were omitted, which can also
 reduce the reported traffic of already known endpoints.
+
+## DNS questions and response times
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --dns
+build/inspect/inspect tests/replay/dns.pcap --dns --where dns.answer.ttl
+```
+
+**This mode exports DNS question names.** Use it on captures authorized
+for inspecting DNS metadata. It emits a JSON row for each packet selected
+by the UDP port 53 heuristic. Case and label boundaries survive export.
+Within a label only ASCII letters, digits, hyphen and underscore appear
+literally. Other octets use a DNS backslash and three decimal digits after
+JSON decoding. A dot inside a label becomes `\046`. Root is `.`.
+
+A display filter selects rows after correlation. The second example
+emits only response packet 2, paired with query 1, with a delay of six
+ticks at decimal resolution 6, or six microseconds. `delta_ticks` is a
+decimal string and is null without a timed, ordered, unique pair.
+`backward` reports a timestamp below the highest prior DNS timestamp of
+that interface. The capture timestamp offset cancels out.
+
+`first` is the first DNS packet of the scoped UDP tuple. `status` describes
+packet dissection. `outcome` describes question matching, including
+ambiguity, incomplete evidence and unsupported cases. `request` is zero
+without a unique match. Candidate, expiry and eviction IDs are original
+packet numbers. `rcode` is the four-bit DNS header code. See the
+[question correlator](../../analysis/dns/) for matching and history loss.
+Each interface retains up to 16 outstanding questions for 30 seconds.
+The capture retains up to 4096 observed DNS tuples. Further tuples emit
+`limit` with a zero first packet. This mode does not include IP fragment
+reassembly, TCP DNS or encrypted DNS transports.
