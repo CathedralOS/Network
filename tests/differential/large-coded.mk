@@ -79,6 +79,8 @@ verify:
 	    reference=$$(mktemp -d "$$dir/reference.XXXXXXXX")
 	    timeout 30 $(TSHARK) -n -r "$$dir/$$port.pcap" -d tcp.port==$$port,$$protocol -q --export-objects http,"$$reference"
 	    follow=("$$dir/$$port.pcap" --follow 1 --large $$option)
+	    web=(timeout 10 $(DECODED) "$$dir/$$port.pcap" --decode web "$$port")
+	    "$${web[@]}" --transfers | jq -se 'length==4 and .[-1].transfers==3 and .[-1].pending==0 and .[-1].overlap==0'
 	    timeout 10 $(DECODED) "$${follow[@]}" --objects >"$$dir/$$port.jsonl"
 	    jq -se 'length==3 and all(.[]; .length>262144)' "$$dir/$$port.jsonl"
 	    for name in gzip deflate brotli; do
@@ -86,6 +88,13 @@ verify:
 	        if test "$$name" = brotli; then coding=br; fi
 	        number=$$(jq -r --arg coding "$$coding" 'select(.content_encoding==$$coding)|.number' "$$dir/$$port.jsonl")
 	        cmp "$$dir/plain" "$$reference/$$name"
+	        filter="web.response.request_path=/$$name"
+	        "$${web[@]}" --object --where "$$filter" | cmp - "$$dir/public/$$name"
+	        "$${web[@]}" --decoded --max-bytes "$$size" --where "$$filter" | cmp - "$$reference/$$name"
+	        status=0
+	        "$${web[@]}" --decoded --max-bytes "$$((size - 1))" --where "$$filter" >"$$dir/refused" 2>/dev/null || status=$$?
+	        test $$status = 4
+	        test ! -s "$$dir/refused"
 	        timeout 10 $(DECODED) "$${follow[@]}" --object "$$number" | cmp - "$$dir/public/$$name"
 	        timeout 10 $(DECODED) "$${follow[@]}" --decoded "$$number" --max-bytes "$$size" | cmp - "$$reference/$$name"
 	        status=0
