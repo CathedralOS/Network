@@ -16,7 +16,7 @@ same inclusive lower bounds as TShark's default packet length statistics.
 Each interface key is the section number, capture interface ID and SLL2
 device index (zero if unavailable). The first 64 keys retain separate
 clocks. Earliest and latest are raw ticks. Resolution and whole-second
-offset follow the [record model](../../capture/pcap/). A backward step
+offset follow the [record model](../capture/pcap/). A backward step
 compares consecutive timed selected records of the same key. Untimed
 records count toward frame totals. Keep section numbers unique when
 combining sources and avoid comparing ticks across independent clocks.

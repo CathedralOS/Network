@@ -62,7 +62,7 @@ incomplete on a truncated packet or a dissector limit.
 projection IDs. The ordinary `matches` function supplies report metadata only.
 Pass `|display|::matches_in(@program, @report, frame, @context)` for capture
 metadata. Set `context.number` to the original one-based packet number and
-`context.record` to the [record](../../capture/pcap/record.omg) produced by
+`context.record` to the [record](../capture/pcap/record.omg) produced by
 either capture reader. A zero number or non-packet record makes capture
 metadata absent. Comparisons on absent values fail, including `!=`.
 
@@ -85,7 +85,7 @@ cases use `frame.status=short && frame.truncated=false`.
 Compare raw timestamp ticks only within a common interface clock.
 
 Use `frame.time_epoch>=1.000123 && frame.time_epoch<2` for a half-open
-window. This compares [signed decimal seconds](../../capture/pcapng/README.md#decimal-epoch-seconds)
+window. This compares [signed decimal seconds](../capture/pcapng/README.md#decimal-epoch-seconds)
 without rounding on either side. Use `in` for closed intervals and
 individual times. A query can contain 16 timestamp literals, counting
 each range as two. Bare presence requires a timed capture record.

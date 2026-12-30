@@ -22,7 +22,7 @@ exported HTTP response against TShark.
 ## Read the trace
 
 Four independent [socket services](../../stack/sockets/) run over two
-[simulated cables](../../simulation/topology/). The monitor on each cable
+[simulated cables](../../stack/simulation/topology/). The monitor on each cable
 sees both directions at the sender before any wire loss. Interface
 statistics describe the monitor. A dropped frame appears in the capture
 with a comment. It does not increment the monitor's drop count.

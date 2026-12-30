@@ -8,7 +8,7 @@ F := tools/capture/selected.pcap
 .PHONY: check build
 
 check: build merge-check
-	$(MAKE) check-capture/pcap check-capture/pcapng
+	$(MAKE) check-analysis/capture/pcap check-analysis/capture/pcapng
 	# Publish complete packets while the producer remains connected.
 	dir=$$(mktemp -d $(D)/live.XXXXXX); mkfifo "$$dir/source"; \
 	  $(S) split "$$dir" 1 256 3 <"$$dir/source" >"$$dir/out" 2>"$$dir/stats" & reader=$$!; \

@@ -16,7 +16,10 @@ Run hosted examples with a timeout. Record what was actually tested.
 
 - Start with the [package map](README.md#package-map) and extend the existing
   owner. Keep shared wire decoding in protocols, observation in analysis,
-  endpoint decisions in endpoints or clients and host services at the edge.
+  endpoint decisions in stack or clients and host services at the edge.
+- Follow the [architecture guide](docs/architecture.md) from an incoming event
+  through its first decision, one refusal and the test that observes it.
+  Prefer an existing owner over a new top-level directory.
 - Give a package a clear entry file and a short route from caller to helpers
   in its README. Keep public import paths stable. Group mixed responsibilities
   behind a few meaningful choices. A protocol or test catalog can stay flat.

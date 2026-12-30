@@ -3,7 +3,7 @@
 Run from the Network root on Linux x86-64 with Omega, GNU Make, Bash and GNU coreutils.
 
 ```sh
-make -f benchmarks/capture/Makefile check large
+make -f tests/benchmarks/capture/Makefile check large
 ```
 
 The **check** target generates two local files over 2 MiB, verifies a final matching frame in each format and confirms that a truncated last block returns status 5. The **large** target pipes over 4 GiB per format directly from the synthetic generator to the inspector. No multi-gigabyte file is created. Both producer and consumer exit codes are checked.
@@ -17,7 +17,7 @@ See [small.jsonl](small.jsonl) and [large.jsonl](large.jsonl) for the expected o
 ## Independent reader comparison
 
 With GNU time and Wireshark 4.4.19 on Linux, run
-`make -f benchmarks/capture/Makefile compare`. Each reader consumes a
+`make -f tests/benchmarks/capture/Makefile compare`. Each reader consumes a
 separate pipe with the same generated records. TShark runs with name
 resolution off, displays only the selected EtherType and projects
 frame number, timestamp and EtherType. The check fails if either reader
@@ -68,10 +68,10 @@ must contain exactly the final sentinel in each format.
 
 ## Filtering a million small packets
 
-Run `make -f benchmarks/capture/Makefile mixed` with GNU time, awk,
+Run `make -f tests/benchmarks/capture/Makefile mixed` with GNU time, awk,
 mergecap and TShark. The target needs about 250 MiB free. It appends
-the [nghttp2 exchange](../../tools/inspect/fixtures/http2.pcap) and
-[synthetic Ethernet cases](../../tests/differential/) in file order.
+the [nghttp2 exchange](../../../tools/inspect/fixtures/http2.pcap) and
+[synthetic Ethernet cases](../../../tests/differential/) in file order.
 Repeating those 31 frames 32,768 times produces 1,015,808 records
 in a 112,689,176-byte file. Each reader selects TCP destination 38082
 or a DNS ID and writes packet number, TCP source port and UDP destination
@@ -106,7 +106,7 @@ These results apply to this specific stateless query and synthetic load.
 
 ## Rotating and joining 128 files
 
-Run `make -f benchmarks/capture/Makefile series` on Linux x86-64 with GNU
+Run `make -f tests/benchmarks/capture/Makefile series` on Linux x86-64 with GNU
 time, jq and mergecap. Allow about 400 MiB free. This uses the mixed PCAP
 above, rotates every 7936 packets and checks the simultaneous stream against
 the original. It replays all 128 files three times using each tool. Every
@@ -128,17 +128,17 @@ inspection are outside the timed commands.
 | 3 | segments join | 0.61 | 0.02 | 0.24 | 1024 |
 | 3 | mergecap -a | 0.77 | 0.16 | 0.18 | 226204 |
 
-These timings vary widely. [segments join](../../tools/segments/) handles
+These timings vary widely. [segments join](../../../tools/segments/) handles
 only classic PCAP inputs with identical global headers and reads one file
 at a time. Mergecap supports additional formats and merge policies.
 
 ## Timestamp-ordered mixed merge
 
-Run `make -f benchmarks/capture/Makefile ordered` with GNU time, mergecap,
+Run `make -f tests/benchmarks/capture/Makefile ordered` with GNU time, mergecap,
 TShark and jq. Allow about 100 MiB free. The four inputs include classic
 PCAP in both byte orders, opposite-endian PCAPNG sections and nine output
 interfaces. The target repeats one packet 32,768 times in each of the
-three [clock recordings](../../tools/segments/fixtures/). These packets
+three [clock recordings](../../../tools/segments/fixtures/). These packets
 all represent 1.000123 seconds. The remaining 14 packets include times
 one nanosecond before and after that instant. Every source is sorted.
 
@@ -159,7 +159,7 @@ TShark packet hex dumps and inspect UDP port projections.
 | 3 | mergecap -I none | 0.04 | 0.02 | 0.01 | 15156 |
 
 These short, tie-heavy runs show the cost of this workload only. The
-[normalized merge](../../tools/segments/) accepts at most 32 interfaces
+[normalized merge](../../../tools/segments/) accepts at most 32 interfaces
 and omits optional annotations.
 
 ## Two-input comparison
@@ -179,7 +179,7 @@ trees and the difference rows.
 ## Complete TLS record stream
 
 ```sh
-make -f benchmarks/capture/Makefile records
+make -f tests/benchmarks/capture/Makefile records
 ```
 
 The `t` generator writes a synthetic, closed TCP exchange with exactly
@@ -194,8 +194,8 @@ length and ending packet with TShark.
 ## Capture-wide TLS queries
 
 ```sh
-make -f benchmarks/capture/Makefile records
-make -f benchmarks/capture/Makefile large-records
+make -f tests/benchmarks/capture/Makefile records
+make -f tests/benchmarks/capture/Makefile large-records
 ```
 
 `records` compares 1024 record lengths and completion packets against

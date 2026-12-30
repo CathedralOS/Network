@@ -55,7 +55,7 @@ stage:
 	    test "$$(realpath -- "$$path")" = "$$root/$$path"
 	    git show "HEAD:$$path" | cmp - "$$path"
 	done
-	for d in core/internet protocols/{ethernet,arp,ipv4,ipv6,icmp,udp,tcp,dhcp,ndp,dns,http} clients/{dhcp,dns} endpoints/tcp_window stack/{configuration,neighbor,pmtu,routing,transport,sockets} integrations/cathedral examples/cathedral; do
+	for d in core/internet protocols/{ethernet,arp,ipv4,ipv6,icmp,udp,tcp,dhcp,ndp,dns,http} clients/{dhcp,dns} stack/endpoints/tcp_window stack/{configuration,neighbor,pmtu,routing,transport,sockets} integrations/cathedral examples/cathedral; do
 	    mkdir -p "$$stage/$$d"
 	    cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
 	done

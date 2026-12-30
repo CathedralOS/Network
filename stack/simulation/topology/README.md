@@ -22,4 +22,4 @@ signals refusal. Eight cables can operate at once.
 The caller owns endpoint state, packet forwarding, timers, observation,
 and the choice of tick unit. Replay the same sequence of inputs to reproduce
 the same ordering. See [tests.omg](tests.omg) for simultaneous arrivals,
-rewiring and backpressure. Run `make check-simulation/topology` at the root.
+rewiring and backpressure. Run `make check-stack/simulation/topology` at the root.
