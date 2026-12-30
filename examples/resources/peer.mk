@@ -1,0 +1,149 @@
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+.ONESHELL:
+.DEFAULT_GOAL := replay
+.PHONY: prepare verify replay
+
+prepare:
+	@mkdir site
+	printf 'resource%.0s' {1..1024} >site/asset
+	printf 'http://omega.invalid:18184/theme.css' >site/manifest
+	printf 'body { color: blue }' >site/theme.css
+	printf '<svg><title>blue</title></svg>' >site/badge.svg
+	if test "$$MODE" = encoded; then : >site/encoded; fi
+
+# The two modes differ after the first manifest. A cancelled broker
+# flow has no FIN, so only its observed prefix is available to inspect.
+define check_capture
+	case "$$family" in
+	    4) guest=10.0.2.15; peer=10.0.2.2;;
+	    6) guest=2001:db8:1::15; peer=2001:db8:1::2;;
+	    *) exit 1;;
+	esac
+	inspect() {
+	    timeout 10 "$$tool" "$$capture" "$$@" </dev/null
+	}
+	request() {
+	    printf 'GET %s HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\n' "$$1"
+	    if test "$$2" = close; then printf 'Connection: close\r\n'; fi
+	    printf '\r\n'
+	}
+	hex() { od -An -tx1 -v | tr -d ' \n'; }
+	inspect --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.seq,tcp.ack,tcp.checksum_status,tcp.payload --where tcp >"$$out.tcp"
+	inspect --tsv tcp.src_port --where \
+	    "tcp && !((ipv$$family.src==$$guest && ipv$$family.dst==$$peer) || (ipv$$family.src==$$peer && ipv$$family.dst==$$guest))" >"$$out.other"
+	test "$$(wc -l <"$$out.other")" = 1
+	awk -F '\t' -v mode="$$mode" -v manifest="$$(request /manifest keep | hex)" \
+	    -v body="$$(printf 'http://omega.invalid:18184/theme.css' | hex)" \
+	    -v encoding="$$(printf '\r\nContent-Encoding: gzip\r\n' | hex)" '
+	    NR==1 {next}
+	    {
+	        client=$$2==18184 ? $$3 : $$2
+	        outgoing=$$2==client
+	        if ($$7!=2 || int($$4/4)%2 || (client!=41910 && client!=41911) || (outgoing ? $$3 : $$2)!=18184) bad=1
+	        bytes=length($$8)/2
+	        if ($$4==2) {
+	            if (!outgoing || syn[client]) bad=1
+	            syn[client]=$$1
+	            next
+	        }
+	        if ($$4==18) {
+	            if (outgoing || !syn[client] || accepted[client]) bad=1
+	            accepted[client]=$$1
+	            start[client]=($$5+1)%4294967296
+	            next
+	        }
+	        if (!accepted[client] || (outgoing && bytes>32)) bad=1
+	        if (bytes && !outgoing && !response[client]) response[client]=$$1
+	        if ($$4%2) {
+	            if (outgoing) {
+	                if (!ended[client]) bad=1
+	                fin[client]=$$1
+	                ack[client]=($$5+bytes+1)%4294967296
+	            } else ended[client]=$$1
+	        }
+	        if (!outgoing && $$4==16 && fin[client] && $$6==ack[client]) closed[client]=$$1
+	        if (client==41911 && mode=="encoded") {
+	            if (outgoing && bytes) {
+	                if ($$5!=1140850689+length(sent)/2) bad=1
+	                sent=sent $$8
+	            } else if (bytes) {
+	                if ($$5!=(start[client]+length(reply)/2)%4294967296 || $$6!=1140850769) bad=1
+	                reply=reply $$8
+	            }
+	        }
+	    }
+	    END {
+	        if (!closed[41910] || !response[41910] || !response[41911] || !(syn[41911]<closed[41910] && syn[41910]<response[41911])) bad=1
+	        if (mode=="encoded") {
+	            if (fin[41911] || ended[41911] || sent!=manifest || !index(reply,encoding) || substr(reply,length(reply)-length(body)+1)!=body) bad=1
+	        } else if (!closed[41911]) bad=1
+	        if (!bad) print syn[41910],syn[41911]
+	        exit bad
+	    }' "$$out.tcp" >"$$out.syn"
+	read -r asset page <"$$out.syn"
+	inspect --follow "$$asset" --raw-a >"$$out.asset"
+	request /asset close | cmp - "$$out.asset"
+	inspect --follow "$$asset" --object 1 >"$$out.body"
+	printf 'resource%.0s' {1..1024} | cmp - "$$out.body"
+	if test "$$mode" = resources; then
+	    inspect --follow "$$page" --raw-a >"$$out.gets"
+	    { request /manifest keep; request /theme.css keep; request '/badge.svg?theme=blue' close; } | cmp - "$$out.gets"
+	    inspect --follow "$$page" --full --http >"$$out.http"
+	    test "$$(grep -c '"status_code":200,' "$$out.http")" = 3
+	    test "$$(grep -c '"items":3,"boundary":"fin","status":"fin"' "$$out.http")" = 2
+	    inspect --follow "$$page" --object 1 >"$$out.manifest"
+	    printf 'http://omega.invalid:18184/theme.css' | cmp - "$$out.manifest"
+	    inspect --follow "$$page" --object 2 >"$$out.theme"
+	    printf 'body { color: blue }' | cmp - "$$out.theme"
+	    inspect --follow "$$page" --object 3 >"$$out.badge"
+	    printf '<svg><title>blue</title></svg>' | cmp - "$$out.badge"
+	else
+	    status=0
+	    inspect --follow "$$page" --object 1 >"$$out.manifest" 2>"$$out.error" || status=$$?
+	    test "$$status" = 9 && test ! -s "$$out.manifest" || exit 1
+	fi
+endef
+
+verify:
+	@mode="$$MODE"
+	family="$$IP_VERSION"
+	tool="$$NETWORK/build/inspect/inspect"
+	capture="$$mode.pcap"
+	out="$$mode/observed"
+	$(check_capture)
+	grep -aq 'Network reader has no device' "$$mode.log"
+	grep -aq 'Network supervisor has no device' "$$mode.log"
+	grep -aq 'Network concurrent HTTP asset verified' "$$mode.log"
+	if test "$$mode" = resources; then
+	    grep -aq 'Network manifest, stylesheet and badge verified on one HTTP connection' "$$mode.log"
+	    grep -aq 'Network HTTP service released two orderly connections' "$$mode.log"
+	    grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' "$$mode.log"
+	else
+	    grep -aq 'Network unsupported content coding refused and session retired' "$$mode.log"
+	    grep -aq 'Network HTTP service released one orderly connection and one cancelled session' "$$mode.log"
+	    grep -aq 'Cathedral kernel: initial program stopped: Returned(26)' "$$mode.log"
+	fi
+	{
+	    echo '41910|1|GET /asset HTTP/1.1|omega.invalid:18184|200|8192|identity|close'
+	    echo '41911|1|GET /manifest HTTP/1.1|omega.invalid:18184|200|36|identity|-'
+	    if test "$$mode" = resources; then
+	        echo '41911|2|GET /theme.css HTTP/1.1|omega.invalid:18184|200|20|identity|-'
+	        echo '41911|3|GET /badge.svg?theme=blue HTTP/1.1|omega.invalid:18184|200|30|identity|close'
+	    fi
+	} >"$$out.expected"
+	LC_ALL=C sort "$$mode/access.log" | cmp - "$$out.expected"
+	timeout 15 tshark -r "$$capture" -d tcp.port==18184,http -o tcp.check_checksum:TRUE -Y http.request -Tfields \
+	    -e tcp.srcport -e http.request.uri -e http.host </dev/null | LC_ALL=C sort >"$$out.tshark"
+	awk -F'|' '{split($$3,request," ");print $$1 "\t" request[2] "\t" $$4}' "$$out.expected" | LC_ALL=C sort | cmp - "$$out.tshark"
+	echo "PASS: $$mode IPv$$family HTTP requests and independent transfer"
+
+replay:
+	@tool=build/inspect/inspect
+	for family in 4 6; do
+	    for mode in resources encoded; do
+	        capture="examples/resources/$$mode-$$family.pcap"
+	        out="build/$$mode-$$family"
+	        $(check_capture)
+	    done
+	done
