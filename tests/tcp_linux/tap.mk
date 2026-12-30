@@ -60,7 +60,7 @@ define isolated_tap
 	    fi
 	}
 	isolated
-	LD_LIBRARY_PATH="$${DUMP_LIB:-}" "$$DUMPCAP" -q -c 256 -i omega-lab -s 1514 -F pcap -w $(1).pcap </dev/null >dump.log 2>&1 &
+	LD_LIBRARY_PATH="$${DUMP_LIB:-}" "$$DUMPCAP" -q -c $(if $(3),$(3),256) -i omega-lab -s 1514 -F pcap -w $(1).pcap </dev/null >dump.log 2>&1 &
 	capture=$$!
 	until test -s dump.log && grep -q '^File:' dump.log; do kill -0 "$$capture"; sleep .02; done
 endef

@@ -12,7 +12,8 @@ Choose the entry point by who owns credentials.
 | --- | --- | --- |
 | Subscribe without cookies | [session.open or open_to](session.omg) validates the independent origin and destination | [Scheduler](../../clients/eventsource/schedule.omg) and [event decoder](../../protocols/sse/stream.omg) |
 | Read another origin from a page | [cross_origin.open](cross_origin.omg) binds a direct TCP or QUIC grant with credentials omitted | [Streaming CORS checks](../cors/#streaming-anonymous-responses) on every connection |
-| Subscribe from an active HTTPS page | [browser.open](browser.omg) checks the active profile and numeric route | [Shared cookie and HSTS policy](../navigation/upgrade.omg) |
+| Subscribe over HTTP/3 | [quic.open](quic.omg) binds a page, local address and peer | [quic.publish](quic.omg) rechecks each attempt and drives the [streaming decoder](../http/streaming/reader.omg) |
+| Subscribe from an active HTTPS page over TCP | [browser.open](browser.omg) checks the active profile and numeric route | [Shared cookie and HSTS policy](../navigation/upgrade.omg) |
 | A retry is due | [browser.step](browser.omg) or [session.step_to](session.omg) checks the grants before claiming a connection | [HTTP dispatch](../http/fetch.omg) and [stream lifetime](../http/streaming/exchange.omg) |
 | The listener declines an event | [session.consume](session.omg) cancels the scheduler | [HTTP cleanup](../http/streaming/transfer.omg) runs before the step returns |
 
@@ -160,6 +161,36 @@ and rejected responses discard staged policy. Previously delivered
 events remain observed. Relative lifetimes start conservatively at request
 preparation so a long stream cannot extend a cookie or HSTS lifetime.
 The profile represents a first-party context only.
+
+## Subscribe from an HTTP/3 page
+
+Call [quic.open](quic.omg) with the active HTTP/3 browser, the original
+numeric peer grant and local IP, a canonical origin, the event URL, trust
+file and retry limits. Keep the subscription private. Pass the same
+authority and exact canonical path to `quic.publish` on each scheduler
+wake. Exclusive browser access lasts through the final callback and
+provider cleanup. A page change, revocation, different TLS trust model
+or change of route invalidates the grant. Each attempt uses one direct
+HTTP/3 GET. Redirects fail. There is no DNS lookup, Alt-Svc, implicit
+TCP fallback, shared connection or replay to a new origin.
+
+The [HTTP/3 client](../http3/fetch.omg) constructs the event request with
+`Accept: text/event-stream`, `Cache-Control: no-cache` and a validated
+nonempty `Last-Event-ID` on resume. Encoded and decoded limits are independently bounded
+at 16 MiB each. The initial header budget includes the handshake. The browser selects a new cookie
+header before each credentialed request. The shared response validator
+runs before the listener sees decoded bytes. A complete 200 and the
+authenticated 204 stop can update the profile. A listener refusal, idle
+timeout or invalid response cannot commit its cookies. An idle interruption
+after an accepted head can schedule another attempt with the latest
+committed ID. A header timeout ends this subscription.
+
+See the [consumer](../../tests/http3/events/main.omg) and its
+[independent HTTP/3 peer](../../tests/http3/events/peer.py). On isolated
+loopbacks with the [HTTP/3 dependencies](../http3/) and aioquic, run
+`make -f tests/http3/events/Makefile`. The optional `trace` target checks
+20 UDP binds and closes across both families, the destination port
+and the absence of TCP connects.
 
 ## Read another origin from an active page
 

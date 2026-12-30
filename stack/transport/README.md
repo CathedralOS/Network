@@ -34,6 +34,11 @@ must approve both endpoints and any link group before transmitting.
 2. For UDP, `bind` a new `Channel`, then `send` with the payload.
    Only `Sent` consumes it. For TCP, `open` a new `Stream` and provide
    a fresh initial sequence, active or passive mode and SACK preference.
+   To select the [route MSS](../endpoints/tcp_window/#size-segments-to-a-verified-path)
+   call `stream.enable_path_mss(context, stream, now)` once before
+   the first SYN. Check for a false result on an inactive binding,
+   missing route or late call. Polling rechecks the path and can lower
+   the sender's limit, including after a route replacement.
    To negotiate [timestamps](../endpoints/tcp_window/#negotiate-tcp-timestamps),
    call `stream.enable_timestamps(stream, first, now)` before the first
    SYN in either direction. Choose a fresh origin per stream.

@@ -8,6 +8,7 @@ package has no file, socket or console authority.
 | --- | --- | --- |
 | Two retained TCP prefixes | [Check the SYN and stop at disputed bytes](decode.omg) | [Prefix analysis](#retained-prefixes) |
 | One contiguous TCP direction through FIN | [Advance a record cursor](records.omg) | [Paired HTTP or WebSocket exchanges](exchange.omg) or [DNS transaction order](transactions.omg) |
+| TCP sequence gaps after a known SYN | [Compare pending bytes](reorder/ranges.omg) | [Hold segments until the gap closes](#hold-out-of-order-segments) |
 | TCP payload with recent retransmissions | [Verify previously observed bytes](recent.omg) | [Handle repeats before parsing](#handle-repeats-before-parsing) |
 | A new TCP application | [Define a decoder](../dissector/tcp.md) | [Track message offsets and original packet numbers](extension.omg) |
 | Ordered TCP segments across many flows | [Check sequence continuity](ordered.omg) | [Protocol adapters](../../tools/inspect/views/events/README.md) drive the per-sender decoders below |
@@ -524,6 +525,42 @@ offset to its byte in the server TCP direction and returns zero outside
 that handshake. This accounts for intervening TLS headers. A malformed
 later envelope or incomplete record suffix leaves the catalog empty.
 See [inspect examples](../../tools/inspect/guides/applications.md#export-visible-server-certificates).
+
+## Hold out-of-order segments
+
+Use [reorder/queue.omg](reorder/queue.omg) when a reader has one pass
+through a trace. A zero-initialized `Queue`, `Counts`, and a fixed slice
+of up to 128 caller-owned `Payload` slots serve up to 8,192 senders.
+Use distinct sender numbers for every direction and connection. Slots
+retain sensitive bytes even after release. The caller must keep the
+same storage alive and unchanged through the scan.
+
+1. Call `inspect` before [checking recent retransmissions](#handle-repeats-before-parsing).
+   Pass the sender's current `Window.order`. Only `Deliver` should reach
+   the ordinary repeated-byte checker and decoder. `Held` retains a
+   complete future segment. `Duplicate` needs no output. `Conflict`
+   and `Limit` retire the sender. Use `stop` to retire its peer too if
+   later replies would depend on missing evidence.
+2. After each delivery call `take` with the updated frontier until
+   `source` is zero. Each nonzero result identifies an original packet.
+   Feed `storage[slot].bytes[skip..length]` at `sequence` with the returned
+   flags through the same recent-byte checker and decoder. Use these
+   bytes before the next call to `inspect`. A zero-length result with
+   a nonzero source can supply a FIN.
+3. At EOF, call `finish`. Check `pending`, `first_pending`, `discarded`,
+   `limits` and `conflicts` before declaring a complete history.
+   `first_conflict` and `disputed_source` identify the first mismatched
+   pair. An exact retransmission can account for covered queue entries
+   without an additional delivery.
+
+Segments up to 65,535 payload bytes can wait beyond a gap. The queue
+requires a known in-order frontier and rejects the ambiguous half of
+the sequence space at exactly 2³¹ bytes. Future overlaps are checked
+before any disputed bytes are released, including disagreement about
+the end of a FIN. The queue cannot retract bytes already handed to a
+decoder. Continue checking delivered prefixes in `recent.omg`.
+See the [native and Psi examples](tests/reorder.omg) for wraparound,
+overlap, truncation and exhaustion.
 
 ## Handle repeats before parsing
 
