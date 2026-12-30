@@ -68,6 +68,13 @@ after a sequence error. Connection pairing, retransmission validation,
 out-of-order assembly and cross-direction cancellation belong to the
 caller.
 
+For diagnostics, save `sender.tcp.status` immediately before `begin`.
+After draining the batch, call `extension.stopped` with that previous
+status, the segment and the repeat check's outcome. `Code::Clear`
+means no new failure. A terminal [finding](../streams/diagnosis.omg)
+can identify the interrupted message's start packet and byte offset
+in `detail`. A partial message without a FIN remains provisional.
+
 ## Reuse the decoder in inspect
 
 The [shared profile](../../tools/inspect/views/events/extension.omg) maps

@@ -67,6 +67,10 @@ For another independent protocol over ordered TCP, follow the
    handles multiple messages per packet and passes completed fields to
    [the shared renderer](report.omg). Verify both accepted and refused
    inputs against an independent peer.
+5. For [diagnostics](../../guides/diagnostics.md), add the profile to
+   `EXPERT_PROFILES` in [view.omg](../../command/view.omg) and assign names
+   in [findings.omg](findings.omg) and [report.omg](report.omg).
+   The extension emits at most one terminal issue per sender.
 
 The [QUIC adapter](quic.omg) selects UDP on one service port.
 It passes each long header to the flow's [attempt history](../../../../analysis/quic/connection.omg)

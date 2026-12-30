@@ -59,3 +59,15 @@ dissectors placed SET's final byte in packet 1,152. GNU time measured
 1.35 seconds and 180,880 KiB for the TShark fields command. These are
 single-run measurements with different report formats. Packetization
 and resource use vary by host.
+
+## Compare a rejected command with Redis
+
+Run `make -f tests/differential/resp/Makefile invalid` after building the
+capture and inspection tools as above. The [14-packet recording](invalid.pcap.gz)
+uses the same private server and port with zero reported drops on
+Redis 8.0.2. The script checks a successful PING and the server's exact
+error reply for a GET with an invalid bulk length. The offline test
+compares TCP payload boundaries and Redis's error with TShark. The
+[inspector finding](../../../tools/inspect/guides/diagnostics.md#locate-a-failed-resp2-command-or-git-packet-line)
+locates the rejected command from its first byte to the packet where
+the invalid length becomes visible.

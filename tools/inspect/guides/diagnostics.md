@@ -5,7 +5,7 @@
 Choose the protocol you would normally decode. Add `--expert` to
 locate failures with original packet and stream numbers. This view
 reads TCP data in capture order. It works with `http`, `http2`, `tls`,
-`dns` and [mixed HTTP](web.md#locate-failed-messages). Use
+`dns`, [RESP2](resp.md), [Git v2](git.md) and [mixed HTTP](web.md#locate-failed-messages). Use
 `inspect --filters` to discover the `profiles` associated with each
 `stream.*` field.
 
@@ -51,6 +51,35 @@ instances of code 27. Ambiguity can also follow incomplete query
 history. Check `dns.tcp.history_lost` before assuming duplicate traffic.
 For UDP and retries across transports, see
 [DNS timing](statistics.md#dns-questions-and-response-times).
+
+## Locate a failed RESP2 command or Git packet line
+
+The Redis recording contains a valid PING followed by a GET with an
+invalid bulk length. The server sends a well-framed RESP2 error in
+packet 9. The framing failure is on the client side, in packet 8.
+
+```sh
+gzip -dc tests/differential/resp/invalid.pcap.gz >build/invalid.pcap
+build/inspect/inspect build/invalid.pcap --decode resp 16379 --expert \
+    --tsv stream.issue,stream.start_in,stream.detail \
+    --where 'stream.from_client && stream.invalid'
+```
+
+The row is `8 7 4 14`. Issue 7 means invalid framing. The failed command
+starts in packet 4 at byte 14 of the client stream, just after PING.
+For both `resp` and `git`, `stream.detail` is the **zero-based starting
+offset** of the interrupted message in that direction. The decoder
+does not locate the precise offending byte. A transport failure between
+messages has neither `stream.start_in` nor `stream.detail`.
+
+Each finding stops one sender. Counts in the summary still include
+completed messages from both directions. Both profiles allow packet,
+flow and `stream.*` fields for findings. A rejected message has no
+completed `resp.*` or `git.*` fields, so these predicates and columns
+are unavailable in expert mode. Equal service and client ports prevent
+direction assignment and count as unsupported in the summary only.
+For [ordered replay](events.md#replay-complete-resp2-messages-and-git-packet-lines)
+use a complete, unchanged file without `--expert`.
 
 ## Interpret the evidence
 

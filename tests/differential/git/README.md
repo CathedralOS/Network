@@ -11,6 +11,11 @@ The ordered replay check selects connections 1 and 41 by their first
 packet numbers and compares each event to the capture-wide report,
 including the two sideband lines ending in packet 80.
 
+[Malformed packet lines](issues.awk) test the expert report. Their
+length prefixes can cross packets and follow complete lines in the
+same packet. A partial message stops at FIN, while end of capture
+alone produces no packet-level finding.
+
 ## Generate another recording
 
 Run `make -f tests/differential/git/Makefile live` with Git, Bash, Omega,

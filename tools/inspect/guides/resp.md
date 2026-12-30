@@ -49,6 +49,9 @@ The capture scanner admits 4,096 conversations. The profile excludes
 RESP3, inline commands and encrypted traffic.
 `--interval` counts complete events and distinct completion packets separately.
 
+Use [`--expert`](diagnostics.md#locate-a-failed-resp2-command-or-git-packet-line)
+to distinguish a malformed command from a correctly framed server error.
+
 ## Replay reordered segments
 
 Choose the first packet of a closed connection for [sequence-ordered
