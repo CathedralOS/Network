@@ -132,7 +132,7 @@ Use trusted dependencies. Do not substitute a live public peer.
   connection counts, certificate failures and close accounting.
 - [MQTT](../clients/mqtt/) uses a local Mosquitto broker and an
   independent subscriber. Run `make -f tests/mqtt_tls/Makefile trace` for
-  [TLS](../hosted/mqtt/) on IPv4 and IPv6 and 11 socket lifetimes. The [inspector](../tools/inspect/) compares
+  [TLS](../hosted/mqtt/) on IPv4 and IPv6 and 15 socket lifetimes. The [inspector](../tools/inspect/) compares
   all 14 control packet types in a separate loopback capture.
 - [TURN](../clients/turn/) uses the classic authenticated IPv4 UDP
   profile with coturn. Run `make -f tests/turn/Makefile` on Linux with
