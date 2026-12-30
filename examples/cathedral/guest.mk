@@ -202,6 +202,14 @@ package smoke tap:
 	    echo "ELF bytes $$(stat -c %s "$$image_file")"
 	    sha256sum "$$image_file" "$$OMEGA_BIN" "$$out/receipt.json" "$${tools[@]}"
 	} >"$$dir/build.txt"
+	export SEPARATE_READER="$(SEPARATE_READER)"
+	reader_image="$$image_file"
+	if test "$$SEPARATE_READER" = 1; then
+	    $(prepare_reader)
+	    $(build_reader)
+	    if cmp -s "$$reader_image" "$$image_file"; then exit 1; fi
+	    cat "$$reader_work/build.txt" >>"$$dir/build.txt"
+	fi
 	find source/distribution/lab/network/Network -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >"$$dir/staged.sha256"
 	{
 	    if test "$(SERVICE)" = 0 && { test "$(GUEST)" = sharing || test -n "$(filter streams resources gallery,$(GUEST))"; }; then
@@ -211,7 +219,7 @@ package smoke tap:
 	            printf 'CATHEDRAL_LAUNCH_2_ELF=%s\n' "$$image_file"
 	        else cat "$$NETWORK/examples/sharing/bundle.env"
 	        fi
-	        printf 'CATHEDRAL_LAUNCH_1_ELF=%s\n' "$$image_file"
+	        printf 'CATHEDRAL_LAUNCH_1_ELF=%s\n' "$$reader_image"
 	    else cat "$$NETWORK/examples/cathedral/bundle.env"
 	    fi
 	    printf 'CATHEDRAL_INIT_ELF=%s\nCATHEDRAL_LAUNCH_0_ELF=%s\n' "$$image_file" "$$image_file"

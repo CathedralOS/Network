@@ -9,7 +9,10 @@ include $(NETWORK)/examples/resources/dns/renewal.mk
 
 prepare:
 	@mkdir site
-	printf 'resource%.0s' {1..1024} >site/asset
+	if test "$$MODE" = reader-altered; then
+	    { printf 'resource%.0s' {1..1023}; printf 'resourcX'; } >site/asset
+	else printf 'resource%.0s' {1..1024} >site/asset
+	fi
 	printf 'http://omega.invalid:18184/theme.css' >site/manifest
 	printf 'body { color: blue }' >site/theme.css
 	printf '<svg><title>blue</title></svg>' >site/badge.svg
@@ -131,7 +134,10 @@ define check_http
 	inspect --follow "$$asset" --raw-a >"$$out.asset"
 	request /asset close | cmp - "$$out.asset"
 	inspect --follow "$$asset" --object 1 >"$$out.body"
-	printf 'resource%.0s' {1..1024} | cmp - "$$out.body"
+	if test "$$mode" = reader-altered; then
+	    { printf 'resource%.0s' {1..1023}; printf 'resourcX'; } | cmp - "$$out.body"
+	else printf 'resource%.0s' {1..1024} | cmp - "$$out.body"
+	fi
 	if test "$$mode" != encoded; then
 	    inspect --follow "$$page" --raw-a >"$$out.gets"
 	    { request /manifest keep; request /theme.css keep; request '/badge.svg?theme=blue' close; } | cmp - "$$out.gets"
@@ -168,10 +174,10 @@ verify inspect-capture:
 	        $(verify_dns_tcp)
 	    fi
 	fi
-	awk -v mode="$$mode" '/^Network resource cost / {
+	awk -v mode="$$mode" -v reader="$${SEPARATE_READER:-0}" '/^Network resource cost / {
 	    if (NF!=10 || $$4>2 || seen[$$4]++ || $$5<=0 || $$6<=0 || $$7<=0) bad=1
 	    print $$4,$$5,$$6,$$7,$$8,$$9,$$10
-	} END {exit bad || !seen[0] || (!seen[1] && mode!="replace") || !seen[2]}' "$$mode.log" | sort >"$$out.costs"
+	} END {exit bad || !seen[0] || (!seen[1] && mode!="replace") || (reader ? seen[2] : !seen[2])}' "$$mode.log" | sort >"$$out.costs"
 	cat "$$out.costs"
 	# The delayed manifest leaves both workers waiting for body bytes.
 	# Require each wait to terminate and each response to make progress.
@@ -185,14 +191,27 @@ verify inspect-capture:
 	fi
 	grep -aq 'Network reader has no device' "$$mode.log"
 	grep -aq 'Network supervisor has no device' "$$mode.log"
-	grep -aq 'Network concurrent HTTP asset verified' "$$mode.log"
+	if test "$${SEPARATE_READER:-0}" = 1; then
+	    if grep -aq 'Network concurrent HTTP asset verified' "$$mode.log"; then exit 1; fi
+	    if test "$$mode" = reader-altered; then
+	        grep -aq 'Network separate reader refused asset' "$$mode.log"
+	        if grep -aq 'Network separate reader verified' "$$mode.log"; then exit 1; fi
+	    else
+	        grep -aq 'Network separate reader verified 8192 bytes' "$$mode.log"
+	        if grep -aq 'Network separate reader refused' "$$mode.log"; then exit 1; fi
+	    fi
+	else grep -aq 'Network concurrent HTTP asset verified' "$$mode.log"
+	fi
 	if test "$$mode" != encoded; then
 	    grep -aq 'Network manifest, stylesheet and badge verified on one HTTP connection' "$$mode.log"
 	    if test "$$mode" = replace; then
 	        grep -aq 'Cathedral kernel: initial program stopped: Returned(12)' "$$mode.log"
 	    else
 	        grep -aq 'Network HTTP service released two orderly connections' "$$mode.log"
-	        grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' "$$mode.log"
+	        if test "$$mode" = reader-altered; then
+	            grep -aq 'Cathedral kernel: initial program stopped: Returned(4)' "$$mode.log"
+	        else grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' "$$mode.log"
+	        fi
 	    fi
 	else
 	    grep -aq 'Network unsupported content coding refused and session retired' "$$mode.log"

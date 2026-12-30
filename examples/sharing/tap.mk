@@ -92,6 +92,7 @@ run:
 	        modes=(upload retry conflict-put early)
 	    elif test "$${DNS_TTL:-0}" = 1; then modes=(retain expire replace alias)
 	    elif test "$${DNS_TCP:-0}" = 1; then modes=(resources alternate truncated oversize silence encoded)
+	    elif test "$${SEPARATE_READER:-0}" = 1; then modes=(resources reader-altered encoded)
 	    else modes=(resources encoded); fi
 	elif test "$$IP_VERSION" = 6; then modes+=(refused conflict)
 	fi
