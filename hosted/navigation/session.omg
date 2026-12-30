@@ -24,14 +24,20 @@ public data Session {
     origin: [u8; 267];
     origin_length: u64;
     cookies: [|cookie|::Cookie; 16];
+    slots: [Slot; 4];
+    revoked: bool8;
+    serial: u64;
+    last: u64;
+}
+
+public data Slot {
     entry: |cache|::Entry;
-    generation: u64;
+    recent: u64;
     bytes: [u8; 65536];
     length: u64;
     media: |fetch|::Header;
     prior: [u8; 8192];
     prior_length: u64;
-    last: u64;
 }
 
 public data Page {
@@ -64,8 +70,8 @@ public machine get(
     mutable page: Page;
     page.target = |idna|::prepare(address);
     let trust: u64 = s.trust_length;
-    let allowed: bool8 = partition != 0 && ca.length < 4096 && (ca.length == 0 || ca[0] == 47) && |obs|::no_nul(ca) && (s.partition == 0 || (s.partition == partition
-        && trust <= 4096 && |slice|::bytes_equal(ca, @s.trust_path[..trust])));
+    let allowed: bool8 = !s.revoked && partition != 0 && ca.length < 4096 && (ca.length == 0 || ca[0] == 47) && |obs|::no_nul(ca) && (s.partition == 0
+        || (s.partition == partition && trust <= 4096 && |slice|::bytes_equal(ca, @s.trust_path[..trust])));
     page.outcome = match allowed {
         false -> REFUSED,
         true -> blocks? follow(s, partition, grant, ca, reload, out, @mutable page, 5)
@@ -159,8 +165,80 @@ machine visit(
     result
 }
 
-// One representation slot. Credential-bearing requests and responses
-// selecting on Vary bypass this profile. No stale-on-error fallback.
+// Dispose of cached responses, cookies and session grants between operations.
+// This does not erase earlier copies made by the caller.
+public machine revoke(
+    s: @mutable Session
+) {
+    mutable empty: Session;
+    s.revoked = true;
+    s.partition = 0;
+    s.trust_length = 0;
+    s.origin_length = 0;
+    s.trust_path = empty.trust_path;
+    s.origin = empty.origin;
+    s.cookies = move empty.cookies;
+    s.slots = move empty.slots;
+}
+
+machine invalidate(
+    s: @mutable Session,
+    i: u64
+)
+    requires i <= 4
+    terminates by 4u64 - i
+{
+    match i < 4 {
+        true -> {
+            s.slots[i].entry.body = 0;
+        },
+        false -> {}
+    };
+    transition {
+        i == 4 -> {},
+        _ -> invalidate(s, i + 1)
+    }
+}
+
+// The session already pins the origin. Cache policy checks partition,
+// request eligibility and exact origin again before returning a body.
+machine find(
+    s: @Session,
+    t: @|url|::Target,
+    i: u64
+) -> u64
+    requires i <= 4
+    terminates by 4u64 - i
+{
+    let n: u64 = t.path_length;
+    let found: bool8 = i < 4 && s.slots[i].entry.body != 0 && s.slots[i].entry.path_length == n && n <= 4096 && |slice|::bytes_equal(
+        @s.slots[i].entry.path[..n],
+        @t.path[..n]
+    );
+    transition {
+        i == 4 || found -> i,
+        _ -> find(s, t, i + 1)
+    }
+}
+
+machine replace(
+    s: @Session,
+    i: u64,
+    best: u64
+) -> u64
+    requires i <= 4, best < 4
+    terminates by 4u64 - i
+{
+    transition {
+        i == 4 -> best,
+        s.slots[i].entry.body == 0 -> i,
+        s.slots[i].recent < s.slots[best].recent -> replace(s, i + 1, i),
+        _ -> replace(s, i + 1, best)
+    }
+}
+
+// Credential-bearing requests and responses selecting on Vary bypass
+// this profile. No stale-on-error fallback.
 machine load(
     s: @mutable Session,
     t: @|url|::Target,
@@ -181,15 +259,16 @@ machine load(
         no_store: selected.length != 0,
         ..
     };
-    let n: u64 = s.prior_length;
-    let decision: |cache|::Decision = match n <= 8192 {
-        true -> |cache|::lookup(@s.entry, t, @request, @s.prior[..n]),
-        false -> |cache|::Decision { status: |cache|::INVALID, .. }
+    s.serial = s.serial +| 1;
+    let index: u64 = find(s, t, 0);
+    let decision: |cache|::Decision = match {
+        index >= 4 -> |cache|::Decision { status: |cache|::MISS, .. },
+        _ -> lookup(@s.slots[index], t, @request)
     };
     let size: u64 = decision.validator.length;
     let p: u64 = t.path_length;
     let code: u8 = match {
-        decision.status == |cache|::FRESH -> cached(s, out, page, false),
+        decision.status == |cache|::FRESH -> cached(s, index, out, page, false),
         decision.status == |cache|::UNSATISFIED || decision.status == |cache|::INVALID -> INVALID,
         p > 4096 || size > 256 -> INVALID,
         _ -> {
@@ -213,7 +292,7 @@ machine load(
                 response.outcome != |fetch|::OK -> FAILED,
                 _ -> {
                     s.last = context.now;
-                    received(s, t, @request, @decision, context, @response, @fields, out, page)
+                    received(s, index, t, @request, @decision, context, @response, @fields, out, page)
                 }
             }
         }
@@ -221,8 +300,37 @@ machine load(
     code
 }
 
+machine lookup(
+    slot: @Slot,
+    t: @|url|::Target,
+    r: @|cache|::Request
+) -> |cache|::Decision {
+    let n: u64 = slot.prior_length;
+    transition {
+        n > 8192 -> |cache|::Decision { status: |cache|::INVALID, .. },
+        _ -> |cache|::lookup(@slot.entry, t, r, @slot.prior[..n])
+    }
+}
+
 machine cached(
-    s: @Session,
+    s: @mutable Session,
+    index: u64,
+    out: @mutable [u8],
+    page: @mutable Page,
+    validated: bool8
+) -> u8 {
+    let code: u8 = match index < 4 {
+        true -> {
+            s.slots[index].recent = s.serial;
+            read(@s.slots[index], out, page, validated)
+        },
+        false -> INVALID
+    };
+    code
+}
+
+machine read(
+    s: @Slot,
     out: @mutable [u8],
     page: @mutable Page,
     validated: bool8
@@ -241,6 +349,7 @@ machine cached(
 
 machine received(
     s: @mutable Session,
+    index: u64,
     t: @|url|::Target,
     request: @|cache|::Request,
     decision: @|cache|::Decision,
@@ -257,7 +366,12 @@ machine received(
     mutable counts: Seen;
     accept(s, t, context, @fields.response, page, @mutable counts, 0);
     let n: u64 = fields.response.length;
-    let prior: u64 = s.prior_length;
+    match index < 4 && status != 304 {
+        true -> {
+            s.slots[index].entry.body = 0;
+        },
+        false -> {}
+    };
     let result: u8 = match {
         counts.types > 1 || counts.locations > 1 -> INVALID,
         redirected && loc > 0 && loc <= 2048 -> {
@@ -266,11 +380,11 @@ machine received(
             REDIRECT
         },
         redirected -> INVALID,
-        status == 304 && prior <= 8192 && n <= 16384 && counts.types == 0 -> {
+        status == 304 && index < 4 && n <= 16384 && counts.types == 0 -> {
             let reply: |cache|::Reply = |cache|::Reply { status: 304, sent: request.now, received: context.now, .. };
-            let accepted: bool8 = |cache|::revalidate(@mutable s.entry, t, request, @s.prior[..prior], decision, @reply, @fields.response.bytes[..n]);
+            let accepted: bool8 = refresh(@mutable s.slots[index], t, request, decision, @reply, @fields.response.bytes[..n]);
             match accepted {
-                true -> cached(s, out, page, true),
+                true -> cached(s, index, out, page, true),
                 false -> INVALID
             }
         },
@@ -278,7 +392,7 @@ machine received(
         _ -> {
             page.media = response.content_type;
             page.length = response.length;
-            match status == 200 {
+            match status == 200 && page.accepted == 0 {
                 true -> save(s, t, request, context.now, fields, page, out),
                 false -> {}
             };
@@ -323,7 +437,7 @@ machine accept(
                         },
                         false -> {
                             page.accepted = page.accepted +| 1;
-                            s.entry.body = 0;
+                            invalidate(s, 0);
                         }
                     };
                 },
@@ -338,6 +452,21 @@ machine accept(
     }
 }
 
+machine refresh(
+    slot: @mutable Slot,
+    t: @|url|::Target,
+    request: @|cache|::Request,
+    decision: @|cache|::Decision,
+    reply: @|cache|::Reply,
+    headers: @[u8]
+) -> bool8 {
+    let prior: u64 = slot.prior_length;
+    transition {
+        prior > 8192 -> false,
+        _ -> |cache|::revalidate(@mutable slot.entry, t, request, @slot.prior[..prior], decision, reply, headers)
+    }
+}
+
 machine save(
     s: @mutable Session,
     t: @|url|::Target,
@@ -347,36 +476,52 @@ machine save(
     page: @Page,
     out: @[u8]
 ) {
-    s.entry.body = 0;
     let nr: u64 = fields.request.length;
     let ns: u64 = fields.response.length;
-    match !request.no_store && nr <= 8192 && ns <= 8192 && page.length <= 65536 && s.generation < 0xffffffffffffffff {
+    match !request.no_store && nr <= 8192 && ns <= 8192 && page.length <= 65536 && s.serial < 0xffffffffffffffff {
         true -> {
-            s.generation = s.generation + 1;
             let reply: |cache|::Reply = |cache|::Reply {
                 status: 200,
                 sent: request.now,
                 received: received_at,
-                body: s.generation
+                body: s.serial
             };
-            let saved: bool8 = |cache|::store(@mutable s.entry, t, request, @fields.request.bytes[..nr], @reply, @fields.response.bytes[..ns]);
-            let copied: bool8 = saved && s.entry.key.count == 0 && |slice|::copy_bytes_range(out, @mutable s.bytes[..], 0, 0, page.length) && |slice|::copy_bytes_range(
-                @fields.request.bytes[..],
-                @mutable s.prior[..],
-                0,
-                0,
-                nr
-            );
-            match copied {
+            mutable candidate: |cache|::Entry;
+            let saved: bool8 = |cache|::store(@mutable candidate, t, request, @fields.request.bytes[..nr], @reply, @fields.response.bytes[..ns]);
+            let index: u64 = replace(s, 0, 0);
+            match saved && candidate.key.count == 0 && index < 4 {
                 true -> {
-                    s.length = page.length;
-                    s.prior_length = nr;
-                    s.media = page.media;
+                    install(@mutable s.slots[index], candidate, @fields.request.bytes[..nr], page, out);
                 },
-                false -> {
-                    s.entry.body = 0;
-                }
+                false -> {}
             };
+        },
+        false -> {}
+    };
+}
+
+machine install(
+    slot: @mutable Slot,
+    candidate: |cache|::Entry,
+    fields: @[u8],
+    page: @Page,
+    out: @[u8]
+) {
+    slot.entry.body = 0;
+    let copied: bool8 = |slice|::copy_bytes_range(out, @mutable slot.bytes[..], 0, 0, page.length) && |slice|::copy_bytes_range(
+        fields,
+        @mutable slot.prior[..],
+        0,
+        0,
+        fields.length
+    );
+    match copied {
+        true -> {
+            slot.length = page.length;
+            slot.prior_length = fields.length;
+            slot.media = page.media;
+            slot.recent = candidate.body;
+            slot.entry = candidate;
         },
         false -> {}
     };

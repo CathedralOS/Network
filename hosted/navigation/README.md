@@ -7,9 +7,11 @@ Install libidn2, libpsl, libsoup 3.6, glib-networking and system CA data.
 
 Start with a zeroed Session. Keep it private to the calling principal,
 top-level site, user profile, credentials and trust configuration. Serialize
-access. Never import a session from a network source. Discard it after
-revocation, a change in login or a change to the trust store, even if the
-path did not change. The state contains cookies, response bytes and request
+access. Never import a session from a network source. Call `revoke(@mutable session)` between operations to
+clear grants, cookies and cached representations and refuse further calls.
+Use a new session after a login or trust change, even if the path did not
+change. Revocation does not interrupt an active call or securely erase
+old copies, caller buffers or provider memory. The state contains cookies, response bytes and request
 fields. Do not log or share it.
 
 Call `get` with the session, nonzero partition key, independently granted
@@ -30,10 +32,15 @@ libraries are trusted. The grant does not constrain the resolved IP range.
   successful conditional 304 and reports effective status 200. Sent counts
   cookies selected for outgoing requests. Accepted and ignored count
   individual cookie updates. A failed call may already have updated cookies.
-- Cache one complete response of up to 64 KiB. Skip reuse when credentials
+- Cache up to four complete responses of up to 64 KiB each. Skip reuse when credentials
   are sent, bypass Vary-selected responses and invalidate on a cookie
-  mutation. Cache policy handles lifetime, validators and refreshed
-  metadata. Reject unrelated 304 responses and changed content types.
+  mutation. Never save the response that changed a cookie. Cache policy handles lifetime, validators and refreshed
+  metadata. Look up the exact path and query within the pinned origin,
+  including for conditional requests. Use free slots first and then evict
+  the least recently used representation. An uncacheable response does
+  not evict unrelated pages. A non-304 replacement invalidates the old
+  representation even if the replacement cannot be stored.
+  Reject unrelated 304 responses and changed content types.
   Reload requests validation. There is no stale fallback or disk cache.
 - Each hop uses a five-second provider I/O timeout. Supply an external
   operation deadline. This API fetches buffered HTML or resource bytes.
@@ -45,4 +52,7 @@ Run `make -f tests/navigation/Makefile` with OpenSSL 3 and nghttpd on PATH.
 The test creates disposable loopback TLS fixtures on 30545 and 30546.
 It covers relative redirects, cross-origin refusal, loops, cookie path and
 domain checks, a fresh cache hit, credential changes, trust and partition
-mismatches and actual If-Modified-Since revalidation against HTTP/2.
+mismatches and actual If-Modified-Since revalidation against HTTP/2 after
+another fetch. It also checks LRU ordering, no-store bypass, output exhaustion,
+cookie invalidation and revocation. Each session owns its fixed storage, so
+reserve sufficient stack space when nesting calls or use caller-owned storage.
