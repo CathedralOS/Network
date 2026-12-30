@@ -552,6 +552,16 @@ through 19 form a complete IPv6 exchange. A PCAPNG conversion checks
 stream selection on standard input, and repeated records fill the
 answer table while preserving the first connection.
 
+Run `make -f tests/differential/Makefile http-joins` for [first HTTP
+response headers](../../tools/inspect/guides/http-joins.md).
+[The recipe](joins-http.mk) disables TShark body reassembly to compare
+request and response completion packets, methods, codes and delays for
+both guest address families and nine proxy connections. A [synthetic
+trace](joins-http.awk) adds interim responses, DNS media and input
+that must remain private. editcap checks exact export membership.
+Negative cases cover duplicate Host fields, conflict, resource pressure
+and incomplete selections.
+
 Run `make -f tests/differential/Makefile tls-joins` for a [TLS service trace](../../tools/inspect/guides/joins.md#follow-the-first-tls-response).
 The [generator](joins-tls.awk) places visible TLS records from the
 isolated [control fixture](tls-controls.pcap.gz) behind synthetic DNS and

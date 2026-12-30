@@ -1,0 +1,184 @@
+// Classify one complete HTTP/1.1 head without touching the body.
+// Offsets refer to the input only. No target or credential bytes survive.
+use {network_http}/syntax.omg;
+use {network_http}/wire.omg as http;
+use {network_http}/method.omg as verb;
+use {network_url}/host.omg as address;
+use opening.omg;
+use tunnel.omg as connect;
+use http_header.omg;
+use ordered.omg as order;
+
+public data Head [copy] {
+    # 1 failure: u8;
+    # 2 method: u8;
+    # 3 response: u64;
+    # 4 interim: bool8;
+    # 5 tunnel: bool8;
+    # 6 dns_message: bool8;
+    # 7 host_offset: u64;
+    # 8 host_length: u64;
+    # 9 connect_port: u64;
+}
+
+data Fields {
+    authority: |syntax|::Span;
+    accepted: u64;
+    media: u64;
+    accepts_dns: bool8;
+    carries_dns: bool8;
+}
+
+machine scan(
+    fields: @mutable Fields,
+    bytes: @[u8],
+    message: @|http|::Message,
+    field_index: u64
+)
+    terminates by 64u64 -| field_index
+{
+    match field_index < 64 && field_index < message.count {
+        true -> {
+            let field: |syntax|::Field = message.fields[field_index];
+            let start: u64 = field.name.offset;
+            let end: u64 = start +| field.name.length;
+            match {
+                |syntax|::same(bytes, start, end, "host", true) -> {
+                    fields.authority = field.value;
+                },
+                |syntax|::same(bytes, start, end, "content-type", true) -> {
+                    fields.media = fields.media +| 1;
+                    fields.carries_dns = dns_type(bytes, field.value);
+                },
+                |syntax|::same(bytes, start, end, "accept", true) -> {
+                    fields.accepted = fields.accepted +| 1;
+                    fields.accepts_dns = dns_type(bytes, field.value);
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        field_index >= 64 || field_index >= message.count -> {},
+        _ -> scan(fields, bytes, message, field_index + 1)
+    }
+}
+
+machine dns_type(
+    bytes: @[u8],
+    value: |syntax|::Span
+) -> bool8 {
+    |syntax|::same(bytes, value.offset, value.offset +| value.length, "application/dns-message", true)
+}
+
+// Recognize only an unpadded base64url-shaped single GET parameter.
+// Do not decode it, inspect DNS contents or return any part of its value.
+machine query(
+    bytes: @[u8],
+    target: |syntax|::Span
+) -> bool8 {
+    let end: u64 = target.offset +| target.length;
+    let question: u64 = |syntax|::find(bytes, target.offset, end, 63);
+    let start: u64 = question +| 5;
+    let length: u64 = end -| start;
+    end <= bytes.length && length >= 16 && length % 4 != 1 && |syntax|::same(bytes, question, start, "?dns=", false) && alphabet(bytes, start, end)
+}
+
+machine alphabet(
+    bytes: @[u8],
+    position: u64,
+    end: u64
+) -> bool8
+    terminates by end -| position
+{
+    let octet: u8 = |syntax|::at(bytes, position);
+    let valid: bool8 = (octet >= 48 && octet <= 57) || (octet >= 65 && octet <= 90) || (octet >= 97 && octet <= 122) || octet == 45 || octet == 95;
+    transition {
+        position >= end -> true,
+        !valid -> false,
+        _ -> alphabet(bytes, position + 1, end)
+    }
+}
+
+// A proxy's TCP destination need not correspond to Host. Compare only
+// an origin-form request's DNS hostname, excluding an optional port.
+machine origin(
+    bytes: @[u8],
+    authority: |syntax|::Span
+) -> u64 {
+    let start: u64 = authority.offset;
+    let end: u64 = start +| authority.length;
+    let colon: u64 = |syntax|::find(bytes, start, end, 58);
+    let port: u64 = |syntax|::number(bytes, colon +| 1, end, 10);
+    let valid: bool8 = colon == end || (port > 0 && port <= 65535);
+    let domain: bool8 = match valid && start < colon && colon <= bytes.length {
+        true -> {
+            let parsed: |address|::Host = |address|::parse(@bytes[start..colon], false);
+            parsed.kind == |address|::DOMAIN
+        },
+        false -> false
+    };
+    transition domain {
+        true -> colon -| start,
+        false -> 0
+    }
+}
+
+public machine read(
+    bytes: @[u8],
+    requested: u8
+) -> Head {
+    mutable stream: |http|::Stream;
+    stream.response_to_head = requested == |verb|::HEAD;
+    stream.response_to_connect = requested == |verb|::CONNECT;
+    let status: u8 = |http|::read_headers(@mutable stream, bytes);
+    let message: @|http|::Message = @stream.message;
+    let result: Head = match {
+        status != |http|::OK -> Head { failure: |http_header|::failure(status), .. },
+        message.is_response != (requested != 0) || message.header_length != bytes.length -> Head { failure: |order|::INVALID, .. },
+        _ -> {
+            mutable fields: Fields;
+            scan(@mutable fields, bytes, message, 0);
+            let method: u8 = |opening|::method(bytes, message);
+            let origin_form: bool8 = !message.is_response && method != |verb|::CONNECT && |syntax|::at(bytes, message.target.offset) == 47;
+            let length: u64 = match origin_form {
+                true -> origin(bytes, fields.authority),
+                false -> 0
+            };
+            let media: bool8 = fields.media == 1 && fields.carries_dns;
+            let code: u64 = message.status_code;
+            let dns: bool8 = match {
+                message.is_response -> media && code == 200 && (requested == |verb|::GET || requested == |verb|::POST),
+                !origin_form -> false,
+                method == |verb|::POST -> media && (message.chunked || message.content_length >= 12),
+                method == |verb|::GET ->
+                    fields.accepted == 1 && fields.accepts_dns && !message.chunked && message.content_length == 0 && query(bytes, message.target),
+                _ -> false
+            };
+            let target_start: u64 = message.target.offset;
+            let target_end: u64 = target_start +| message.target.length;
+            let port: u64 = match method == |verb|::CONNECT && target_start < target_end && target_end <= bytes.length {
+                true -> |connect|::target_port(@bytes[target_start..target_end]),
+                false -> 0
+            };
+            let failure: u8 = match {
+                method == |verb|::CONNECT && (port == 0 || message.content_length != 0 || message.chunked) -> |order|::INVALID,
+                requested == |verb|::CONNECT && code == 101 -> |order|::UNSUPPORTED,
+                _ -> 0
+            };
+            Head {
+                failure: failure,
+                connect_port: port,
+                method: method,
+                response: code,
+                interim: message.is_response && code < 200 && code != 101,
+                tunnel: message.tunnel,
+                dns_message: dns,
+                host_offset: fields.authority.offset,
+                host_length: length
+            }
+        }
+    };
+    result
+}

@@ -60,6 +60,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Link a TURN channel to its peer and bind exchange | `--turn PORT [--capture-exchanges]` | [TURN history](guides/turn.md) |
 | Match NTP requests with replies and save a pair | `--ntp [--capture-exchanges]` | [Clock evidence](guides/ntp.md) |
 | Follow a truncated UDP reply into a TCP DNS transaction | `--dns --fallback` | [DNS retries](guides/dns.md#follow-a-truncated-udp-answer) |
+| Time the first HTTP/1.1 request and final response headers | `--joins --http PORT` | [HTTP, CONNECT and DNS media](guides/http-joins.md) |
 | Time a DNS lookup, TCP opening and first TLS reply | `--joins --tls PORT` | [TLS service timing](guides/joins.md#follow-the-first-tls-response) |
 | Trace a DNS reply to a possible TCP connection | `--joins` | [DNS and handshake timing](guides/joins.md) |
 | Identify a conversation or examine loss and retransmission | `--conversations [--capacity N]`, `--follow FIRST` | [TCP and UDP conversations](guides/tcp.md) |
@@ -128,7 +129,7 @@ predicate, use [`--decode web PORT[,PORT] --decoded --max-bytes B --where EXPR`]
 | 5 | Malformed, incomplete or unsupported capture |
 | 6 | Export failed, including an output line over 16384 bytes |
 | 8 | No observed TCP conversation starts at the given packet number |
-| 9 | Requested TCP data or TLS evidence lacks a complete, consistent stream |
+| 9 | Requested TCP data or application evidence lacks a complete, consistent stream |
 | 10 | Unsupported, malformed or incomplete HTTP exchange or object stream |
 | 11 | Requested object absent or no complete response matched the filter |
 | 15 | Compressed output requested from the build without a decoder |
