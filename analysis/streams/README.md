@@ -20,7 +20,7 @@ decoder requires a client role, it assumes A.
 
 | Protocol | Ordered segment input | Examples and failure cases |
 | --- | --- | --- |
-| TLS | [Record boundaries and visible hello fields](timeline.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
+| TLS | [Records, hellos and control evidence](timeline.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
 | HTTP CONNECT | [Separate a proxy response from subsequent tunnel bytes](tunnel.omg) | [Split headers, denials and unpaired data](tests/tunnel.omg) |
 | HTTP/1.1 | [Request and response pairing](web.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
 | HTTP/2 | [Frame and header assembly](h2_timeline.omg), [multiplexed replies](h2_exchanges.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
@@ -421,6 +421,13 @@ Each sender holds a five-byte record header and counters. A pending first
 handshake can reserve one slot for up to 4096 plaintext bytes across
 32 consecutive records. A completed, failed or abandoned hello releases
 its slot. Exhaustion yields hello status 4 while outer framing continues.
+
+The [control tracker](../../protocols/tls/control.omg) sees each completed
+record. It can recognize visible two-byte alerts and one-byte cipher
+changes across split TCP segments. Check `event.control.status` before
+using numeric fields. The bounded decoder and complete record cursor
+use the same tracker. An isolated `decode.record` result has only outer
+framing because earlier cipher changes are unknown.
 
 A visible TLS 1.2 ServerHello with X.509 and no compression arms a
 [certificate list cursor](certificate_timeline.omg) for the immediately

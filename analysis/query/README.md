@@ -172,6 +172,28 @@ completion record. Number, section, interface and timestamp come from that
 record. The bytes, lengths, status and DNS dispatch describe the completed
 IP packet. Its link type is 101 (raw IP) and it has no single file offset.
 
+## Count packet findings
+
+[Diagnostic measures](diagnostics.omg) derive twenty unsigned counts from
+the current frame's [evidence](../packet/expert.omg). They have no packet
+byte spans. The metadata key carries a stable measure number. A catalog
+position is local to the build and can change as new stream fields appear.
+
+| Measure | Counts |
+| --- | --- |
+| `expert.count`, `expert.omitted` | Published findings and omitted findings |
+| `expert.notes`, `expert.warnings`, `expert.errors` | Findings of each severity |
+| `expert.truncated`, `expert.malformed`, `expert.unsupported`, `expert.fragment`, `expert.limit` | Capture and decode outcomes |
+| `expert.checksum`, `expert.partial` | Mismatches and likely offload, counted separately |
+| `expert.reset`, `expert.zero_window` | TCP reset and zero receive window |
+| `expert.unreachable`, `expert.time_exceeded`, `expert.too_big`, `expert.parameter_problem` | ICMP reports across both IP families |
+| `expert.dns_truncated`, `expert.dns_rcode_nonzero` | DNS truncation bit and nonzero low response code |
+
+A clean frame has **zero** counts. Use `expert.errors>0` to test for an
+error. Bare presence also matches zero. The counts describe the packet
+that supplied the event in a stream query. They do not aggregate earlier
+packets. A derived measure is evaluated only when requested.
+
 ## Projection
 
 Compile a comma-separated field list with `projection.omg`'s `parse(bytes, tsv)`. A valid selection retains up to 16 columns in caller order. For JSON, an empty list selects all fields and an unknown single name selects none, preserving the original CLI behavior. Special display aliases do not introduce wire field IDs.
@@ -386,6 +408,9 @@ execution. The `proxy` profile accepts both `proxy.*` and `tls.*` fields
 on one row. For example, `proxy.target_port=443 && tls.handshake.type=1`
 matches a visible ClientHello after a successful CONNECT to port 443.
 Direct TLS has no proxy metadata, so its profile rejects that query.
+Use `tls.alert_message.fatal=true` for visible fatal alerts. A zero
+description means close_notify. An absent description can indicate
+a protected control record. Check `tls.control.status` for details.
 Use `tls.handshake.certificate_count>1` to find framed multi-entry lists
 on either profile. The [TLS guide](../../tools/inspect/guides/events.md#query-tls-across-conversations)
 describes lengths, completion boundaries and limits.

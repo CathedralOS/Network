@@ -135,6 +135,23 @@ GET, HEAD, CONNECT, POST, PUT, DELETE, PATCH, OPTIONS, TRACE or an opaque
 `other` category for analysis. It performs no token validation. The
 framer accepts extension methods according to the usual token grammar.
 
+## Verify a single byte range
+
+[range.omg](range.omg) reads and writes one closed inclusive
+`bytes=first-last` interval. `length` returns zero for invalid bounds.
+The decimal profile supports representation sizes up to 18 digits.
+`strong` accepts one ASCII strong ETag up to 256 bytes, including quotes.
+
+Pass the request interval, optional exact validator, status and
+provider-validated [metadata](metadata.omg) to `verify`. A successful
+`Part` contains a positive expected body length, the complete size and
+any strong tag. A zero length rejects the response. The verifier
+requires a single identity-coded 206 and a known size. It rejects
+duplicates, multipart data, wrong offsets, coding changes, a changed
+validator and a mismatched declared length. Check the delivered byte
+count and completion separately. The [browser adapter](../../hosted/cors/#read-one-interval)
+enforces those checks, CORS exposure and prior representation size.
+
 ## Cross-origin request fields
 
 [request_fields.omg](request_fields.omg) bounds the author fields shared

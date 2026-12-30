@@ -1,0 +1,285 @@
+// Explicit MQTT 5 framing. Select by negotiated protocol level, never by
+// whether a payload happens to resemble properties.
+use {network_internet}/bytes.omg as be;
+use {omega}/language/core/collections/slice.omg;
+use wire.omg;
+use topic.omg;
+use v5/properties.omg;
+use v5/reason.omg;
+
+public data Packet {
+    view: |wire|::View;
+    properties: |properties|::List;
+    will: |properties|::List;
+}
+
+public machine read(
+    bytes: @[u8]
+) -> Packet {
+    mutable packet: Packet;
+    packet.view = |wire|::frame(bytes, true);
+    let end: u64 = packet.view.extent;
+    let start: u64 = packet.view.header;
+    match packet.view.status == |wire|::Status::Complete && start <= end && end <= bytes.length {
+        true -> {
+            let status: |wire|::Status = decode(@mutable packet, @bytes[..end], start);
+            packet.view.status = status;
+        },
+        false -> {}
+    };
+    move packet
+}
+
+machine decode(
+    packet: @mutable Packet,
+    bytes: @[u8],
+    start: u64
+) -> |wire|::Status
+    requires start <= bytes.length
+{
+    let kind: u8 = packet.view.kind;
+    let remaining: u64 = bytes.length - start;
+    let status: |wire|::Status = match {
+        kind == |wire|::CONNECT -> connect(packet, bytes, start),
+        kind == |wire|::CONNACK -> connack(packet, bytes, start),
+        kind == |wire|::PUBLISH -> publish(packet, bytes, start),
+        kind == |wire|::DISCONNECT || kind == |properties|::AUTH -> reply(packet, bytes, start),
+        kind == |wire|::PINGREQ || kind == |wire|::PINGRESP -> exact(start, bytes.length),
+        remaining < 2 || |be|::word(bytes, start) == 0 -> |wire|::Status::Invalid,
+        _ -> {
+            packet.view.id_at = start;
+            packet.view.id = |be|::word(bytes, start);
+            match kind <= |wire|::PUBCOMP {
+                true -> reply(packet, bytes, start +| 2),
+                false -> {
+                    let parsed: |wire|::Status = |properties|::parse(@mutable packet.properties, bytes, start +| 2, kind);
+                    packet.view.payload = packet.properties.end;
+                    match parsed == |wire|::Status::Complete {
+                        true -> items(@mutable packet.view, bytes, packet.properties.end, 0),
+                        false -> parsed
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+machine exact(
+    end: u64,
+    length: u64
+) -> |wire|::Status {
+    transition {
+        end == length -> |wire|::Status::Complete,
+        _ -> |wire|::Status::Invalid
+    }
+}
+
+machine tail(
+    packet: @mutable Packet,
+    bytes: @[u8],
+    offset: u64
+) -> |wire|::Status {
+    let parsed: |wire|::Status = |properties|::parse(@mutable packet.properties, bytes, offset, packet.view.kind);
+    transition {
+        parsed != |wire|::Status::Complete -> parsed,
+        _ -> exact(packet.properties.end, bytes.length)
+    }
+}
+
+// A missing reason means success. A present reason with no subsequent
+// bytes implies an empty list for PUBACK through PUBCOMP, DISCONNECT and AUTH.
+machine reply(
+    packet: @mutable Packet,
+    bytes: @[u8],
+    offset: u64
+) -> |wire|::Status {
+    packet.view.code = match offset < bytes.length {
+        true -> bytes[offset],
+        false -> 0
+    };
+    let valid: bool8 = |reason|::valid(packet.view.kind, packet.view.code);
+    transition {
+        offset > bytes.length || !valid -> |wire|::Status::Invalid,
+        bytes.length - offset <= 1 -> |wire|::Status::Complete,
+        _ -> tail(packet, bytes, offset + 1)
+    }
+}
+
+machine connack(
+    packet: @mutable Packet,
+    bytes: @[u8],
+    offset: u64
+) -> |wire|::Status {
+    let status: |wire|::Status = match {
+        offset >= bytes.length || bytes.length - offset < 3 || bytes[offset] > 1 -> |wire|::Status::Invalid,
+        _ -> {
+            packet.view.session = bytes[offset] == 1;
+            packet.view.code = bytes[offset + 1];
+            match (!packet.view.session || packet.view.code == 0) && |reason|::valid(packet.view.kind, packet.view.code) {
+                true -> tail(packet, bytes, offset + 2),
+                false -> |wire|::Status::Invalid
+            }
+        }
+    };
+    status
+}
+
+machine publish(
+    packet: @mutable Packet,
+    bytes: @[u8],
+    offset: u64
+) -> |wire|::Status {
+    let start: u64 = offset +| 2;
+    let end: u64 = |wire|::end_of(bytes, offset);
+    let identified: bool8 = packet.view.qos != 0;
+    let status: |wire|::Status = match {
+        start > end || end > bytes.length || (start < end && !|topic|::valid(@bytes[start..end], false)) -> |wire|::Status::Invalid,
+        identified && (bytes.length - end < 2 || |be|::word(bytes, end) == 0) -> |wire|::Status::Invalid,
+        _ -> {
+            packet.view.name_start = start;
+            packet.view.name_end = end;
+            let after: u64 = match identified && end <= bytes.length && bytes.length - end >= 2 {
+                true -> {
+                    packet.view.id_at = end;
+                    packet.view.id = |be|::word(bytes, end);
+                    end +| 2
+                },
+                false -> end
+            };
+            let parsed: |wire|::Status = |properties|::parse(@mutable packet.properties, bytes, after, packet.view.kind);
+            packet.view.payload = packet.properties.end;
+            match {
+                parsed != |wire|::Status::Complete -> parsed,
+                start == end && !|properties|::has(@packet.properties, 35) -> |wire|::Status::Invalid,
+                _ -> |wire|::Status::Complete
+            }
+        }
+    };
+    status
+}
+
+machine filter(
+    bytes: @[u8],
+    options: u8
+) -> bool8 {
+    let shared: bool8 = bytes.length >= 7 && |slice|::bytes_equal(@bytes[..7], "$share/");
+    let slash: u64 = match bytes.length >= 7 {
+        true -> |slice|::find_byte(bytes, 47, 7),
+        false -> 0
+    };
+    let valid: bool8 = |topic|::valid(bytes, true);
+    let group: bool8 = slash > 7 && slash < bytes.length && slash + 1 < bytes.length && |topic|::valid(@bytes[7..slash], false);
+    valid && (options & 0xc0) == 0 && (options & 3) != 3 && (options & 48) != 48 && (!shared || (group && (options & 4) == 0))
+}
+
+machine items(
+    view: @mutable |wire|::View,
+    bytes: @[u8],
+    offset: u64,
+    count: u64
+) -> |wire|::Status
+    terminates by 16u64 -| count
+{
+    let end: u64 = |wire|::end_of(bytes, offset);
+    let start: u64 = offset +| 2;
+    let sub: bool8 = view.kind == |wire|::SUBSCRIBE;
+    let options: u8 = match sub && end < bytes.length {
+        true -> bytes[end],
+        false -> 0
+    };
+    let next: u64 = match {
+        offset >= bytes.length || count >= 16 -> 0,
+        view.kind == |wire|::SUBACK || view.kind == |wire|::UNSUBACK -> {
+            match count == 0 {
+                true -> {
+                    view.code = bytes[offset];
+                },
+                false -> {}
+            };
+            match |reason|::valid(view.kind, bytes[offset]) {
+                true -> offset + 1,
+                false -> 0
+            }
+        },
+        start >= end || end > bytes.length || (sub && end == bytes.length) || !filter(@bytes[start..end], options) -> 0,
+        _ -> {
+            match count == 0 {
+                true -> {
+                    view.name_start = start;
+                    view.name_end = end;
+                    view.qos = options & 3;
+                },
+                false -> {}
+            };
+            match sub {
+                true -> end +| 1,
+                false -> end
+            }
+        }
+    };
+    view.count = count;
+    transition {
+        offset == bytes.length && count > 0 -> |wire|::Status::Complete,
+        count >= 16 -> |wire|::Status::Limit,
+        next == 0 -> |wire|::Status::Invalid,
+        _ -> items(view, bytes, next, count + 1)
+    }
+}
+
+machine connect(
+    packet: @mutable Packet,
+    bytes: @[u8],
+    offset: u64
+) -> |wire|::Status
+    requires offset <= bytes.length
+{
+    let status: |wire|::Status = match {
+        bytes.length - offset < 10 || |be|::word(bytes, offset) != 4 || |be|::dword(bytes, offset + 2) != 0x4d515454 -> |wire|::Status::Invalid,
+        bytes[offset + 6] != 5 -> |wire|::Status::Unsupported,
+        _ -> {
+            let flags: u8 = bytes[offset + 7];
+            packet.view.clean = (flags & 2) != 0;
+            packet.view.keep_alive = |be|::word(bytes, offset + 8);
+            let parsed: |wire|::Status = |properties|::parse(@mutable packet.properties, bytes, offset + 10, packet.view.kind);
+            match {
+                (flags & 1) != 0 || (flags & 24) == 24 || ((flags & 4) == 0 && (flags & 56) != 0) -> |wire|::Status::Invalid,
+                parsed != |wire|::Status::Complete -> parsed,
+                _ -> identity(packet, bytes, flags)
+            }
+        }
+    };
+    status
+}
+
+machine identity(
+    packet: @mutable Packet,
+    bytes: @[u8],
+    flags: u8
+) -> |wire|::Status {
+    let start: u64 = packet.properties.end +| 2;
+    let end: u64 = |wire|::end_of(bytes, packet.properties.end);
+    let status: |wire|::Status = match {
+        start > end || end > bytes.length || (start == end && !packet.view.clean) || !|topic|::text(@bytes[start..end]) -> |wire|::Status::Invalid,
+        _ -> {
+            packet.view.name_start = start;
+            packet.view.name_end = end;
+            let parsed: |wire|::Status = match (flags & 4) != 0 {
+                true -> |properties|::parse(@mutable packet.will, bytes, end, |properties|::WILL),
+                false -> |wire|::Status::Complete
+            };
+            let after: u64 = match (flags & 4) != 0 && parsed == |wire|::Status::Complete {
+                true -> |wire|::will_end(bytes, packet.will.end),
+                false -> end
+            };
+            match {
+                parsed != |wire|::Status::Complete -> parsed,
+                after == 0 -> |wire|::Status::Invalid,
+                (flags & 192) == 64 -> exact(|wire|::end_of(bytes, after), bytes.length),
+                |wire|::credentials(bytes, after, flags) -> |wire|::Status::Complete,
+                _ -> |wire|::Status::Invalid
+            }
+        }
+    };
+    status
+}

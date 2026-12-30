@@ -4,6 +4,8 @@
 use browser.omg;
 use permit.omg;
 use {network_http}/request_fields.omg;
+use {network_http}/range.omg as ranges;
+use {network_http}/metadata.omg;
 use {omega}/language/core/collections/slice.omg;
 use {network_hosted_http}/fetch.omg as http;
 use {network_hosted_http}/pinning.omg;
@@ -19,6 +21,9 @@ public const HEADER_TIMEOUT: u8 = 10;
 public const IDLE_TIMEOUT: u8 = 11;
 public const TOTAL_TIMEOUT: u8 = 12;
 public const BAD_ENCODING: u8 = 13;
+public const RANGE_IGNORED: u8 = 14;
+public const UNSATISFIED: u8 = 15;
+public const BAD_RANGE: u8 = 16;
 
 public data Grant<'request> {
     partition: u64;
@@ -56,6 +61,12 @@ data Gate {
     permission: |cors|::Permit;
     deadline: u64;
     allow_put: bool8;
+    partial: bool8;
+    interval: |ranges|::Interval;
+    validator: |http|::Value;
+    part: |ranges|::Part;
+    previous_size: u64;
+    require_tag: bool8;
     preflight: bool8;
     checked: bool8;
     published: bool8;
@@ -331,6 +342,7 @@ machine exchange<State, const Send: Driver<State>>(
         outcome == TOTAL_TIMEOUT || expired -> TOTAL_TIMEOUT,
         outcome != |browser|::OK -> outcome,
         !gate.checked || (!gate.preflight && !gate.published) -> |browser|::TRANSPORT_FAILED,
+        gate.partial && !gate.preflight && gate.result.length != gate.part.length -> BAD_RANGE,
         _ -> |browser|::OK
     }
 }
@@ -361,6 +373,53 @@ machine identity(
     }
 }
 
+machine field_at(
+    fields: @|http|::Block,
+    field_index: u64
+) -> |metadata|::Field {
+    let result: |metadata|::Field = match field_index < 64 {
+        false -> |metadata|::Field { .. },
+        true -> {
+            let field: |http|::Field = fields.fields[field_index];
+            |metadata|::Field {
+                start: field.start,
+                name_end: field.name_end,
+                value_start: field.value_start,
+                end: field.end
+            }
+        }
+    };
+    result
+}
+
+// Require exposed range metadata before a successful partial result
+// can reach content. A hidden validator cannot authorize a resume.
+machine selection(
+    gate: @mutable Gate,
+    status: u32,
+    fields: @|http|::Block
+) -> u8 {
+    let length: u64 = fields.length;
+    let tag_length: u64 = gate.validator.length;
+    let exposed: bool8 = length <= 8192 && |cors|::exposed(@gate.plan, @fields.bytes[..length], "ETag");
+    let allowed: bool8 = length <= 8192 && |cors|::exposed(@gate.plan, @fields.bytes[..length], "Content-Range") && (!gate.require_tag || exposed);
+    let part: |ranges|::Part = match allowed && tag_length <= 256 && length <= 8192 {
+        true -> |ranges|::verify_fields::<|http|::Block,
+        field_at>(gate.interval, @gate.validator.bytes[..tag_length], status, fields, @fields.bytes[..length], fields.count), false -> |ranges|::Part { .. }
+    };
+    gate.part = match exposed {
+        true -> part,
+        false -> |ranges|::Part { length: part.length, total: part.total, .. }
+    };
+    transition {
+        status == 200 -> RANGE_IGNORED,
+        status == 416 -> UNSATISFIED,
+        !allowed -> |browser|::SHARING_FAILED,
+        part.length == 0 || (gate.require_tag && part.tag_length == 0) || (gate.previous_size > 0 && gate.previous_size != part.total) -> BAD_RANGE,
+        _ -> 0
+    }
+}
+
 machine inspect(
     gate: @mutable Gate,
     status: u32,
@@ -384,7 +443,10 @@ machine inspect(
         !|browser|::filter(@gate.plan, @fields.bytes[..length], @mutable gate.result, 0, 64) -> |browser|::LIMIT,
         _ -> {
             gate.result.status = status;
-            0
+            match gate.partial {
+                true -> selection(gate, status, fields),
+                false -> 0
+            }
         }
     };
     gate.checked = gate.failure == 0;
@@ -403,6 +465,7 @@ machine publish<State, const Sink: Publish<State>>(
         now() >= gate.deadline -> TOTAL_TIMEOUT,
         !gate.checked -> |browser|::TRANSPORT_FAILED,
         gate.preflight -> 0,
+        gate.partial && gate.result.length +| bytes.length > gate.part.length -> BAD_RANGE,
         status != gate.result.status || length > 8192 || bytes.length > 2048 || gate.published == (bytes.length == 0) -> |browser|::TRANSPORT_FAILED,
         _ -> {
             let accepted: bool8 = match gate.published {
