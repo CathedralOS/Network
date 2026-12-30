@@ -1,5 +1,8 @@
 # HTTP/3 over QUIC v1
 
+For ordered stream bytes and static QPACK offline, see the
+[HTTP/3 wire reader](../../protocols/http3/).
+
 For RFC 9220 extended CONNECT see [WebSockets over HTTP/3](websocket/).
 For an anonymous coded GET with a first-datagram deadline, use
 `fetch.first_get`. The returned Trial reports initial UDP silence.

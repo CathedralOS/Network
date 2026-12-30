@@ -1,0 +1,162 @@
+// Decode a complete RFC 9204 field section with no dynamic references.
+// Never guess table contents when the peer declares a required insert count.
+use {network_http}/field_coding.omg as coding;
+use {omega}/language/core/collections/slice.omg;
+use static_fields.omg;
+
+public data Status [copy] {
+    # 1 case Invalid;
+    # 2 case Limit;
+    # 3 case Dynamic;
+    # 4 case Complete;
+}
+
+public data Form [copy] {
+    # 1 case Indexed;
+    # 2 case Named;
+    # 3 case Literal;
+}
+
+public data Field [copy] {
+    # 1 form: Form;
+    # 2 never_index: bool8;
+    # 3 table_index: u64;
+    # 4 offset: u64;
+    # 5 length: u64;
+    # 6 start: u64;
+    # 7 middle: u64;
+    # 8 end: u64;
+}
+
+public data Block {
+    # 1 bytes: [u8; 16384];
+    # 2 fields: [Field; 128];
+    # 3 count: u64;
+    # 4 size: u64;
+    # 5 consumed: u64;
+    # 6 status: Status;
+}
+
+machine append(
+    block: @mutable Block,
+    value: @[u8]
+) -> Status {
+    let ok: bool8 = |slice|::copy_bytes_range(value, @mutable block.bytes[..], 0, block.size, value.length);
+    block.size = block.size +| value.length;
+    transition ok {
+        true -> Status::Complete,
+        false -> Status::Limit
+    }
+}
+
+machine string(
+    block: @mutable Block,
+    input: @[u8],
+    mask: u8,
+    flag: u8
+) -> Status {
+    let status: u8 = |coding|::literal(input, @mutable block.consumed, mask, flag, @mutable block.bytes[..], @mutable block.size);
+    transition {
+        status == |coding|::OK -> Status::Complete,
+        status == |coding|::LIMIT -> Status::Limit,
+        _ -> Status::Invalid
+    }
+}
+
+machine field(
+    block: @mutable Block,
+    input: @[u8],
+    first: u8
+) -> Status {
+    mutable field: Field;
+    field.start = block.size;
+    field.offset = block.consumed;
+    field.form = match {
+        first >= 128 -> Form::Indexed,
+        first >= 64 -> Form::Named,
+        _ -> Form::Literal
+    };
+    field.never_index = (field.form == Form::Named && (first & 32) != 0) || (field.form == Form::Literal && (first & 16) != 0);
+    let mask: u8 = match field.form == Form::Indexed {
+        true -> 63,
+        false -> 15
+    };
+    let name: Status = match {
+        // With Required Insert Count zero no relative or post-base
+        // reference can be valid, even if the base itself is nonzero.
+        first < 32 || (first >= 128 && (first & 64) == 0) || (field.form == Form::Named && (first & 16) == 0) -> Status::Invalid,
+        field.form == Form::Literal -> string(block, input, 7, 8),
+        _ -> {
+            field.table_index = |coding|::integer(input, @mutable block.consumed, mask);
+            match field.table_index < 99 {
+                true -> append(block, |static_fields|::name(field.table_index)),
+                false -> Status::Invalid
+            }
+        }
+    };
+    field.middle = block.size;
+    let result: Status = match {
+        name != Status::Complete -> name,
+        field.form == Form::Indexed -> append(block, |static_fields|::value(field.table_index)),
+        _ -> string(block, input, 127, 128)
+    };
+    field.end = block.size;
+    field.length = block.consumed -| field.offset;
+    let row: u64 = block.count;
+    match result == Status::Complete && row < 128 {
+        true -> {
+            block.fields[row] = field;
+            block.count = row + 1;
+        },
+        false -> {}
+    };
+    result
+}
+
+machine fields(
+    block: @mutable Block,
+    input: @[u8],
+    remaining: u64
+) -> Status
+    terminates by remaining
+{
+    let offset: u64 = block.consumed;
+    let status: Status = match {
+        offset > input.length -> Status::Invalid,
+        offset == input.length -> Status::Complete,
+        remaining == 0 -> Status::Limit,
+        _ -> field(block, input, input[offset])
+    };
+    transition {
+        offset >= input.length || status != Status::Complete || remaining == 0 -> status,
+        _ -> fields(block, input, remaining - 1)
+    }
+}
+
+public machine decode(
+    block: @mutable Block,
+    input: @[u8]
+) -> Status {
+    block.count = 0;
+    block.size = 0;
+    block.consumed = 0;
+    let required: u64 = |coding|::integer(input, @mutable block.consumed, 255);
+    let offset: u64 = block.consumed;
+    let negative: bool8 = offset < input.length && input[offset] >= 128;
+    let delta: u64 = |coding|::integer(input, @mutable block.consumed, 127);
+    block.status = match {
+        input.length > 16384 -> Status::Limit,
+        required == |coding|::BAD || delta == |coding|::BAD -> Status::Invalid,
+        required != 0 -> Status::Dynamic,
+        negative -> Status::Invalid,
+        _ -> fields(block, input, 128)
+    };
+    match block.status != Status::Complete {
+        true -> {
+            block.count = 0;
+            block.size = 0;
+        },
+        false -> {}
+    };
+    block.status
+}
