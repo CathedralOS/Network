@@ -8,6 +8,12 @@ cached bodies when credentials change. [slots.omg](slots.omg) handles
 lookup, revalidation and replacement. [model.omg](model.omg) describes
 the state cleared by `revoke` and the page returned to the caller.
 
+Use [a pinned page](#cache-one-pinned-page) for a private cache,
+[a page pool](#browser-profile-for-pools) for connection reuse, or
+[streaming requests](#authenticated-streaming-requests) for larger bodies.
+
+## CONNECT proxy
+
 For an approved CONNECT proxy, start at [proxy.pages](proxy.omg).
 It takes a separate private Profile, credential mode, proxy grant,
 requested proxy origin, partition, HTTPS origin grant, trust file,
@@ -170,8 +176,7 @@ let status: u8 = blocks? |browser|::pages(@mutable app, mode, route, partition, 
   Redirects still require an explicit follow-up request and hop budget.
 - `SAME_ORIGIN` permits selecting and storing cookies. `OMIT` sends
   none and ignores Set-Cookie without clearing stored cookies. Both modes
-  update HSTS. Neither mode reuses cached bodies. No other credentials
-  mode is accepted.
+  update HSTS. Pooled pages and resources bypass cached bodies.
 - Page lists preflight together. Each ordered request rechecks its
   original spelling before selecting cookies. For example a prior
   response can remove an HSTS rule and stop a later request in that pool.
@@ -185,6 +190,36 @@ let status: u8 = blocks? |browser|::pages(@mutable app, mode, route, partition, 
 The [pinned loopback example](../../tests/pinned_pool/strict.omg)
 checks a Unicode subdomain against a parent rule, the canonical SNI,
 request URI, cookie omission and deletion of a rule mid-sequence.
+
+## Cache one pinned page
+
+Use [browser.cached_page](browser.omg) for one buffered GET. Supply the
+same profile and URL inputs as a pool, one numeric route and a Resource.
+Use this mode when repeated visits can avoid a connection. Each miss
+uses its own connection with a five-second provider I/O timeout. Bound
+the whole operation separately.
+
+```omega
+let status: u8 = blocks? |browser|::cached_page(@mutable app, mode, route, partition, grant, ca, reload, @mutable job);
+```
+
+- Check both the return value and HTTP status before using the body.
+  Only OK publishes bytes. A REDIRECT result gives the next authorized
+  target. The caller grants each hop and limits the chain.
+- The [cache](slots.omg) checks the credential mode and numeric route,
+  including its grant identifier, before using a body or sending a
+  validator. The original URL, HSTS, exact authority, partition and
+  trust checks run first. A selected cookie bypasses reuse. Keep the
+  same login and trust context for the lifetime of the browser.
+- `job.max_encoded` bounds incoming representation bytes. A fresh hit
+  reads no network bytes. `job.max_decoded` also bounds local copies.
+  `job.version` identifies the version from the stored response on a
+  fresh hit, or from the exchange otherwise. Connection ID stays zero.
+- `job.page.hit` marks reuse. `job.page.validated` identifies a 304.
+  A repeated Content-Type must match the stored value byte for byte.
+  An inconsistent conditional response discards the candidate before
+  the next visit. No cookie or HSTS changes from that response apply.
+  See [the nginx checks](../../tests/pinned_pool/cache.omg).
 
 ## Authenticated streaming requests
 
