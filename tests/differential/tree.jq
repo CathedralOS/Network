@@ -21,7 +21,7 @@ def check($row):
 # for the other protocols, and a separate layer for uninterpreted data.
 def reference:
   [._source.layers | to_entries[] |
-   select(.key|test("^(frame|null|sll|eth|vlan|arp|ip|ipv6|tcp|udp|icmp|icmpv6|dns|dhcp)_raw$")) |
+   select(.key|test("^(frame|null|sll|eth|vlan|arp|ip|ipv6|tcp|udp|icmp|icmpv6|dns|dhcp|ntp)_raw$")) |
    (.key | sub("_raw$";"")) as $name |
    (.value | if (.[0]|type) == "array" then .[] else . end) |
    [$name,.[1],.[2]]];
