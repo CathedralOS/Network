@@ -3,6 +3,7 @@
 - [Response latency](#response-latency)
 - [Value distributions](#value-distributions)
 - [Packet statistics](#packet-statistics)
+- [Time windows](#time-windows)
 - [Streaming intervals](#streaming-intervals)
 - [Event intervals](#event-intervals)
 - [Numeric measures](#numeric-measures)
@@ -137,6 +138,26 @@ are omitted. Existing entries and frame totals keep accumulating. A nonzero
 once each. Checksum offload may affect local observations.
 
 Run `make check-analysis/statistics` for native and Psi comparisons.
+
+## Time windows
+
+Use [windows.omg](windows.omg) to find events near independently
+selected anchors. A `Point` contains a nonzero packet number, raw
+timestamp ticks, resolution code and clock identity. Keep untimed
+events out of the index. Call `sort` on the populated portion of caller
+storage, then `nearest` with that sorted slice, an event and a positive
+[width](width.omg). The result identifies the nearest matching packet,
+the absolute distance in ticks and whether the event came before it.
+Packet zero means no eligible neighbor.
+
+The in-place heap sort takes O(n log n) comparisons. Each query takes
+O(log n) comparisons and accepts both endpoints. Neighbors must share
+the section, interface, cooked device and resolution. Equal distances
+prefer earlier timestamps and then smaller packet numbers. The
+[clock tests](window_tests.omg) include binary ticks at 2⁻³² seconds,
+decimal picoseconds and the largest unsigned tick difference. See
+[the timeline adapter](../../tools/inspect/views/timeline/window.omg)
+for preserving input order and marking exact matches.
 
 ## Streaming intervals
 

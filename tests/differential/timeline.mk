@@ -88,3 +88,4 @@ include tests/differential/timeline-flows.mk
 include tests/differential/active-decoders.mk
 include tests/differential/application-fragments.mk
 include tests/differential/fragment-flows.mk
+include tests/differential/timeline-window.mk
