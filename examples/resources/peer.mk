@@ -252,6 +252,11 @@ replay:
 	    for mode in resources encoded; do
 	        replay "$$family" "$$mode" "$$mode-$$family"
 	    done
+	    mode=reader-altered
+	    out="build/reader-altered-$$family"
+	    capture="$$out.pcap"
+	    gzip -dc "examples/resources/reader/altered-$$family.pcap.gz" >"$$capture"
+	    $(check_capture)
 	done
 	replay 4 resources delayed-4
 	replay 6 resources pending-6

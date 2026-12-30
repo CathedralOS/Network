@@ -9,6 +9,7 @@ from **this checkout** without changing their implementations.
 
 | Event | First decision |
 | --- | --- |
+| Build a separate application ELF | [Standalone HTTP reader](../resources/reader/) uses Cathedral's distribution directories and one authenticated provider channel |
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
 | Share a device across two applications | [Independent readers](../sharing/) check per-socket credit, cancellation and cleanup |
 | Reconnect after unanswered TCP probes | [Idle streams](../streams/#reconnect-after-a-timeout) verify typed timeout, replay rejection and a separate blocked reader |
