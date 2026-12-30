@@ -1,0 +1,233 @@
+// Single-use handoff on the same monotonic clock. The caller supplies
+// trusted storage, exclusive ownership, the current serial and the grant
+// binding. No saved bytes authorize a transport or a new topic.
+use reconnect.omg;
+use session.omg;
+use {network_mqtt}/wire.omg;
+use {network_mqtt}/v5/packet.omg as v5;
+use {network_mqtt}/topic.omg;
+use {network_internet}/bytes.omg as be;
+use {omega}/language/core/collections/slice.omg;
+
+const MAGIC: u32 = 0x4d514331;
+const HEADER: u64 = 66;
+public const MAXIMUM: u64 = 18754;
+
+public data Policy [copy] {
+    # 1 epoch: u64;
+    # 2 serial: u64;
+    # 3 keep: u16;
+    # 4 expiry: u32;
+    # 5 timeout_ms: u64;
+    # 6 inbound: u32;
+}
+
+machine put64(
+    bytes: @mutable [u8],
+    offset: u64,
+    value: u64
+)
+    requires offset <= bytes.length && bytes.length - offset >= 8
+{
+    |be|::put32(bytes, offset, (value >> 32) as u32);
+    |be|::put32(bytes, offset + 4, (value & 0xffffffff) as u32);
+}
+
+machine get64(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= bytes.length && bytes.length - offset >= 8
+{
+    ((|be|::dword(bytes, offset) as u64) << 32) | (|be|::dword(bytes, offset + 4) as u64)
+}
+
+// Sample only an offline checkpoint. Keep the original deadline even
+// if a worker handoff interrupts a sequence of unsuccessful reconnects.
+public machine save(
+    link: @|reconnect|::Link,
+    epoch: u64,
+    serial: u64,
+    now: u64,
+    bytes: @mutable [u8]
+) -> u64 {
+    let input_start: u64 = HEADER +| link.size;
+    let output_start: u64 = input_start +| link.state.input_length;
+    let publication_start: u64 = output_start +| link.state.output_length;
+    let end: u64 = publication_start +| link.length;
+    let valid: bool8 = epoch != 0 && epoch == link.state.epoch && serial != 0 && now >= link.clock && now < link.deadline && link.stage == |reconnect|::Stage::Offline
+        && link.size > 0 && link.size <= 256 && link.state.input_length <= 1024 && link.state.output_length <= 1024 && link.length <= 16384 && link.retries < 8
+        && (link.state.incoming == 0 || (link.state.subscribed && link.state.maximum == 2)) && link.state.timeout_ms <= 3600000;
+    let ok: bool8 = match valid && bytes.length >= 66 && end <= bytes.length {
+        false -> false,
+        true -> {
+            |be|::put32(bytes, 0, MAGIC);
+            put64(bytes, 4, epoch);
+            put64(bytes, 12, serial);
+            put64(bytes, 20, now);
+            put64(bytes, 28, link.deadline);
+            |be|::put(bytes, 36, link.keep);
+            |be|::put32(bytes, 38, link.expiry);
+            |be|::put32(bytes, 42, link.state.timeout_ms as u32);
+            |be|::put32(bytes, 46, link.state.limits.inbound);
+            bytes[50] = link.retries as u8;
+            bytes[51] = link.state.pending;
+            let id: u16 = match link.state.pending == 0 {
+                true -> 0,
+                false -> link.state.id
+            };
+            |be|::put(bytes, 52, id);
+            |be|::put(bytes, 54, link.state.incoming);
+            bytes[56] = match link.state.subscribed {
+                true -> 1,
+                false -> 0
+            };
+            bytes[57] = match link.state.subscribed {
+                true -> link.state.maximum,
+                false -> 0
+            };
+            |be|::put(bytes, 58, link.size as u16);
+            |be|::put(bytes, 60, link.state.input_length as u16);
+            |be|::put(bytes, 62, link.state.output_length as u16);
+            |be|::put(bytes, 64, link.length as u16);
+            |slice|::copy_bytes_range(@link.client[..], bytes, 0, HEADER, link.size) && |slice|::copy_bytes_range(
+                @link.state.input[..],
+                bytes,
+                0,
+                input_start,
+                link.state.input_length
+            ) && |slice|::copy_bytes_range(@link.state.output[..], bytes, 0, output_start, link.state.output_length) && |slice|::copy_bytes_range(
+                @link.publication[..],
+                bytes,
+                0,
+                publication_start,
+                link.length
+            )
+        }
+    };
+    transition ok {
+        true -> end,
+        false -> 0
+    }
+}
+
+machine matches(
+    bytes: @[u8],
+    policy: Policy,
+    now: u64
+) -> bool8
+    requires bytes.length >= 66
+{
+    let deadline: u64 = get64(bytes, 28);
+    let saved: u64 = get64(bytes, 20);
+    |be|::dword(bytes, 0) == MAGIC && policy.epoch != 0 && policy.serial != 0 && get64(bytes, 4) == policy.epoch && get64(bytes, 12) == policy.serial
+        && saved <= now && now < deadline && deadline -| saved <= ((policy.expiry as u64) *| 1000) && policy.keep == |be|::word(bytes, 36) && policy.expiry == |be|::dword(
+        bytes,
+        38
+    ) && policy.timeout_ms == (|be|::dword(bytes, 42) as u64) && policy.inbound == |be|::dword(bytes, 46) && bytes[50] < 8 && bytes[56] <= 1 && bytes[57] <= 2
+        && (bytes[56] != 0 || bytes[57] == 0) && (|be|::word(bytes, 54) == 0 || (bytes[56] == 1 && bytes[57] == 2))
+}
+
+// Revalidate a whole unmarked PUBLISH. Only the ordinary client writer
+// may have produced this packet. No retain, alias, expiry or extension.
+machine publication(
+    bytes: @[u8],
+    pending: u8,
+    id: u16,
+    filter: @[u8],
+    five: bool8
+) -> bool8 {
+    let packet: |wire|::View = match five {
+        true -> |v5|::read(bytes).view,
+        false -> |wire|::read(bytes)
+    };
+    let start: u64 = packet.name_start;
+    let end: u64 = packet.name_end;
+    let expected: u64 = match five {
+        true -> end +| 3,
+        false -> end +| 2
+    };
+    let qos: u8 = match pending == |wire|::PUBACK {
+        true -> 1,
+        false -> 2
+    };
+    let valid: bool8 = packet.status == |wire|::Status::Complete && packet.kind == |wire|::PUBLISH && packet.id == id && packet.qos == qos && (packet.flags & 9) == 0
+        && packet.extent == bytes.length && packet.payload == expected && start < end && end <= bytes.length && |topic|::matches(filter, @bytes[start..end]);
+    valid
+}
+
+machine consistent(
+    bytes: @[u8],
+    filter: @[u8],
+    five: bool8,
+    pending: u8,
+    id: u16
+) -> bool8 {
+    let valid: bool8 = match {
+        pending == 0 -> id == 0 && bytes.length == 0,
+        id == 0 || filter.length == 0 -> false,
+        pending == |wire|::PUBCOMP -> bytes.length == 0,
+        pending == |wire|::PUBREC || pending == |wire|::PUBACK -> publication(bytes, pending, id, filter, five),
+        _ -> false
+    };
+    valid
+}
+
+// Stage in a fresh candidate. Caller-supplied configuration goes through
+// the same checks as an initial start. Never emit that initial CONNECT.
+public machine restore(
+    link: @mutable |reconnect|::Link,
+    policy: Policy,
+    now: u64,
+    client: @[u8],
+    input: @[u8],
+    output: @[u8],
+    bytes: @[u8]
+) -> bool8 {
+    mutable candidate: |reconnect|::Link;
+    mutable scratch: [u8; 288];
+    let result: bool8 = match {
+        link.stage != |reconnect|::Stage::Fresh || bytes.length < 66 || bytes.length > MAXIMUM || !matches(bytes, policy, now) -> false,
+        client.length != (|be|::word(bytes, 58) as u64) || input.length != (|be|::word(bytes, 60) as u64) || output.length != (|be|::word(bytes, 62) as u64) ->
+            false,
+        bytes[56] != 0 && input.length == 0 -> false,
+        |reconnect|::start(@mutable candidate, policy.epoch, now, policy.keep, policy.timeout_ms, client, input, output, policy.inbound, policy.expiry, @mutable scratch[..]).status != |reconnect|::Status::Write ->
+            false,
+        _ -> {
+            let input_start: u64 = HEADER +| client.length;
+            let output_start: u64 = input_start +| input.length;
+            let publication_start: u64 = output_start +| output.length;
+            let length: u64 = |be|::word(bytes, 64) as u64;
+            let id: u16 = |be|::word(bytes, 52);
+            let pending: u8 = bytes[51];
+            let valid: bool8 = HEADER <= input_start && input_start <= output_start && output_start <= publication_start && publication_start <= bytes.length
+                && length == bytes.length - publication_start && length <= 16384 && |slice|::bytes_equal(@bytes[HEADER..input_start], client)
+                && |slice|::bytes_equal(@bytes[input_start..output_start], input) && |slice|::bytes_equal(@bytes[output_start..publication_start], output)
+                && consistent(@bytes[publication_start..], output, policy.inbound != 0, pending, id) && |slice|::copy_bytes_range(
+                bytes,
+                @mutable candidate.publication[..],
+                publication_start,
+                0,
+                length
+            );
+            match valid {
+                true -> {
+                    candidate.stage = |reconnect|::Stage::Offline;
+                    candidate.state.phase = |session|::Phase::Active;
+                    candidate.state.pending = pending;
+                    candidate.state.id = id;
+                    candidate.state.incoming = |be|::word(bytes, 54);
+                    candidate.state.subscribed = bytes[56] == 1;
+                    candidate.state.maximum = bytes[57];
+                    candidate.deadline = get64(bytes, 28);
+                    candidate.retries = bytes[50] as u64;
+                    candidate.length = length;
+                    $link = move candidate;
+                },
+                false -> {}
+            };
+            valid
+        }
+    };
+    result
+}

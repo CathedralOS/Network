@@ -122,10 +122,56 @@ packet and QoS limits before replay.
 
 `cancel` and a successful `disconnect` end local use of the Link.
 The broker may retain a session. Use the broker's administrative
-retirement policy before reusing an ID. No restart recovery, credential
-negotiation or automatic dialing is provided. A crash, a failed write,
+retirement policy before reusing an ID. Credential negotiation and automatic dialing are outside this client. A crash, a failed write,
 or accepting application data without committing it can leave the
 outcome unknown. QoS 1 can deliver duplicates.
+
+## Replace an offline worker
+
+Use [checkpoint.omg](checkpoint.omg) when an application intentionally
+hands an offline Link to another process on the same monotonic clock.
+The operation covers a stopped worker with a known protocol state.
+An unexpected crash during a write can still leave the outcome unknown.
+
+- On `Offline`, call `save` with the current generation, a new nonzero
+  checkpoint serial, monotonic milliseconds and up to 18754 bytes of
+  private storage. Zero rejects the handoff. Write only the returned
+  prefix. The snapshot contains the client ID, both filters and possibly
+  a plaintext message. Protect it as strictly as the live connection.
+- The application owns atomic storage, authentication, confidentiality
+  and exclusive use. Retire the previous owner before starting a new
+  worker. Obtain the current serial from an independent, rollback-safe
+  authority. Claim it exactly once. Discard the record on revocation or
+  a clock reset. Do not accept a policy or serial from the record itself.
+- Call `restore` on a fresh Link with the trusted Policy, current
+  monotonic time and the approved client ID and filters. Failures leave
+  the destination untouched. Success restores **Offline**. Independently
+  authorize the next connection and use `reconnect` as above. There is
+  no replay before a confirming CONNACK.
+- All grant values, filters and version limits must still match. A
+  pending publication must parse as a single non-retained packet on
+  the approved topic, with the right ID and QoS and no properties.
+  A pending inbound exchange requires a current QoS 2 subscription.
+  Neither the recovery deadline nor the retry count resets.
+
+The versioned MQC1 format uses network byte order. The Policy field
+numbers describe the consumer schema independently of this byte layout.
+
+| Byte offsets | Contents |
+| --- | --- |
+| 0–3 | ASCII MQC1 |
+| 4–35 | Four u64 values for epoch, serial, saved time and absolute deadline |
+| 36–49 | Keepalive seconds (u16), expiry seconds, timeout milliseconds and inbound packet limit (three u32 values) |
+| 50–57 | Retry count and awaited MQTT reply type (u8), outgoing and incoming IDs (u16), subscription flag and granted QoS (u8) |
+| 58–65 | Four u16 lengths for client ID, input filter, output filter and original publication |
+| 66 onward | Exactly those four byte ranges in order, with no trailing bytes |
+
+See the [worker](../../tests/mqtt/worker.omg) and
+[process test](../../tests/mqtt/handoff.mk). For each MQTT version,
+three processes hand off the two interrupted exchanges through private
+files. A separate negative run supplies the first record where the
+second serial is required. This is a local fixture with fixed serials.
+Production storage and ownership transfer belong to the host.
 
 ## Verification
 
@@ -138,7 +184,7 @@ reads and bounded partial writes. Mosquitto on 127.0.0.1 port 19883
 echoes each message to the subscribing publisher. An independent subscriber
 also checks all six ordinary payloads and their QoS levels. Then the caller checks a
 ping, an unsubscribe and a clean disconnect. The broker is anonymous,
-temporary and loopback-only. Two further transfers interrupt each
+temporary and loopback-only. In-process and cross-process tests interrupt each
 protocol before the first PUBLISH write and after PUBREC. Broker logs
 verify two confirmed resumptions per client, one duplicate-marked
 PUBLISH and one PUBREL. The witness receives each recovered payload
