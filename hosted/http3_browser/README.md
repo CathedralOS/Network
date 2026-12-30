@@ -8,7 +8,7 @@ policy state across calls. Each call owns and closes its own UDP socket.
 To require a secure DNS answer for the granted peer before any UDP
 contact, use [validated navigation](../validated_navigation/#http3).
 
-## Open an anonymous WebSocket
+## Open a WebSocket
 
 After a successful anonymous origin visit use [websocket.run](websocket.omg)
 for a fresh extended CONNECT. Pass the active Session, partition, exact
@@ -20,12 +20,21 @@ target and enforce same origin and HSTS. Recheck the grant on each call.
 A TCP profile with the same trust path cannot substitute for QUIC.
 
 Use the [HTTP/3 callback contract](../http3/websocket/) and inspect both
-the returned outcome and Close code. The service neither reads cookies
+the returned outcome and Close code. The anonymous entry neither reads cookies
 nor imports response headers into the browser. It never follows Alt-Svc
 or redirects. A later navigation can use the same browser profile. The
 [peer test](../../tests/http3/websocket/browser/main.omg) checks empty,
 wrong-path, wrong-partition, changed trust, credentialed and revoked
 sessions alongside navigation before and after a socket.
+
+For an active SAME_ORIGIN page call `websocket.credentialed` with the
+same arguments and a delivery function such as `Handler::react`.
+This entry refuses an anonymous profile. It uses the HTTPS equivalent
+of the WSS target to select up to 4 KiB of same-origin cookies, including
+HttpOnly cookies. The browser checks and applies the opening response
+before delivering Opened. A failed handshake or rejected response cannot
+change cookies or HSTS. A later message failure does not roll back an
+accepted response. Keep the profile exclusive for the whole exchange.
 
 ## Trust
 
