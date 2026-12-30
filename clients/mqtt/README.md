@@ -71,6 +71,62 @@ A packet over the receive limit closes it as soon as the length is known.
 Check `event.write` before sending. The application remains responsible
 for transport completion and revocation.
 
+## Resume an interrupted connection
+
+[reconnect.omg](reconnect.omg) is a separate, opt-in client. It holds a
+session across multiple ordered connections in the same process. Use
+the [loopback example](../../tests/mqtt/recovery.omg) to trace two
+interruptions of one QoS 2 transfer.
+
+1. Give a fresh Link to `reconnect.start` with the same arguments as
+   `session.start5`, adding an expiry in seconds before the output
+   buffer. Use zero inbound bytes to select MQTT 3.1.1, or 5–1048576 for
+   MQTT 5. The client ID must be nonempty and at most 256 bytes. Keep
+   the Link private. Only use reconnect operations on it.
+2. Authorize and authenticate the broker on **each** connection. The
+   generation must uniquely bind that broker, identity, permissions
+   and topic filters. A different broker always needs a new grant and
+   link. Use an exclusive client ID. A competing client using the same
+   ID can cause disconnection or replace broker state.
+3. During `Online` use `subscribe`, `publish`, `poll` and `receive`
+   with the same application obligations as above. The publication
+   packet limit is 16384 bytes including framing. Supply that much
+   scratch space for retransmission. A smaller output buffer can
+   produce Space. Retry with the same input.
+4. After a transport failure immediately close the flow, discard its
+   input and call `lost`. On Ready the link is Offline. The caller owns
+   backoff, time and every new transport. On a replacement connection
+   call `reconnect`, transmit CONNECT, then feed the reply to `receive`.
+   The old transport's pending ACK, ping and release timers are replaced
+   on successful restoration. Check `poll` during establishment and
+   while offline. An expired handshake is terminal.
+5. Check `event.write` **on the CONNACK turn**. Session Present must
+   confirm restoration. A missing session, changed grant, expired
+   deadline or uncertain subscription change terminates recovery.
+   Check the event status and Link stage. Close the flow on failure.
+
+| Last known state | Action after broker confirmation |
+| --- | --- |
+| QoS 0 or already completed | Send nothing |
+| Waiting for PUBACK or PUBREC | Retransmit the saved PUBLISH with DUP and the same identifier |
+| Waiting for PUBCOMP | Send PUBREL with its original fixed flags |
+| Incoming QoS 2 awaiting PUBREL | Preserve the accepted identifier and suppress duplicate delivery |
+
+The local recovery budget is 1–86400 seconds per interruption, with up
+to eight replacement CONNECTs. Losing a replacement connection during
+the handshake never extends the budget. MQTT 3.1.1 starts with Clean
+Session clear and requires the first CONNACK to have no prior state.
+Its expiry is local only. MQTT 5 starts clean and advertises the expiry
+on each CONNECT. It rejects broker expiry overrides and checks new
+packet and QoS limits before replay.
+
+`cancel` and a successful `disconnect` end local use of the Link.
+The broker may retain a session. Use the broker's administrative
+retirement policy before reusing an ID. No restart recovery, credential
+negotiation or automatic dialing is provided. A crash, a failed write,
+or accepting application data without committing it can leave the
+outcome unknown. QoS 1 can deliver duplicates.
+
 ## Verification
 
 Run `make check-clients/mqtt` for deterministic duplicate delivery, timeout,
@@ -80,7 +136,11 @@ Mosquitto 2 and mosquitto-clients installed, run
 [caller](../../tests/mqtt/main.omg) uses one loopback TCP flow per version, three-byte
 reads and bounded partial writes. Mosquitto on 127.0.0.1 port 19883
 echoes each message to the subscribing publisher. An independent subscriber
-also checks all six payloads and their QoS levels. Then the caller checks a
+also checks all six ordinary payloads and their QoS levels. Then the caller checks a
 ping, an unsubscribe and a clean disconnect. The broker is anonymous,
-temporary and loopback-only. Use an isolated network namespace on shared
+temporary and loopback-only. Two further transfers interrupt each
+protocol before the first PUBLISH write and after PUBREC. Broker logs
+verify two confirmed resumptions per client, one duplicate-marked
+PUBLISH and one PUBREL. The witness receives each recovered payload
+once. Use an isolated network namespace on shared
 hosts.

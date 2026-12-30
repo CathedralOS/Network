@@ -31,3 +31,7 @@ Run `make check-protocols/mqtt check-protocols/websocket`. Both packages
 share the incremental RFC 3629 validator in core/internet. See
 [MQTT 3.1.1](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)
 sections 1.5, 2, 3 and 4.7.
+
+Use `encode.opening` to explicitly choose the Clean Session flag.
+The [reconnecting client](../../clients/mqtt/#resume-an-interrupted-connection)
+checks Session Present against the expected state.
