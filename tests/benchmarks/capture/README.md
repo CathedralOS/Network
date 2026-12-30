@@ -10,6 +10,38 @@ The **check** target generates two local files over 2 MiB, verifies a final matc
 
 The time printed by Bash measures each complete pipeline including generation, pipe I/O, filtering, dissection and JSON export. This is a throughput test of scanning over large records with one matching field. It does not estimate the cost of full protocol decoding or printing every packet. For a rough GiB/s measurement divide four by elapsed seconds for each pipeline.
 
+## Stream field cost
+
+Use GNU time and jq. A prior inspector with the byte-sized event
+registry is optional. Set `BASELINE=path/to/inspect` to interleave its
+runs and verify that every original `--filters` row still appears in
+the same order.
+
+```sh
+make -f tests/benchmarks/capture/Makefile programs
+make -f tests/benchmarks/capture/event-fields.mk
+```
+
+[The workload](event-fields.mk) checks 30 split records among 1,024
+records and verifies one against its exact start and completion packets.
+It then scans 130,816 records from a temporary capture of about 128 MiB
+under a 4 MiB stack limit. The mixed scan compares the extended wire
+length with the original payload length for each record. Each timed
+scan writes to `/dev/null`. Generation and correctness checks run
+outside the measurements.
+
+These are medians of three runs on one shared Linux x86-64 worker.
+The two builds differ by the event registry change and its five new
+fields. JSON includes the two new TLS fields in the current build.
+Scheduling varied widely, so use the reported user CPU and peak resident
+memory for local comparisons. Override `TIME` or `RUNS` as needed.
+
+| Scan | Byte registry CPU | Current CPU | Byte registry peak | Current peak |
+| --- | ---: | ---: | ---: | ---: |
+| Original TSV projection | 0.15 s | 0.15 s | 2,228 KiB | 2,308 KiB |
+| JSON Lines | 0.41 s | 0.42 s | 2,228 KiB | 2,308 KiB |
+| Mixed TSV projection | — | 0.16 s | — | 2,308 KiB |
+
 ## High cardinality conversations
 
 ```sh

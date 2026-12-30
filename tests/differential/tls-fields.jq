@@ -5,7 +5,7 @@ all($tls[]; .tsv == true) and
     "tls.response_to", "tls.time", "tls.time_ticks", "tls.time_reversed", "tls.unmatched",
     "tls.control.status", "tls.change_cipher_spec", "tls.alert_message",
     ("tls.alert_message." + ("level", "desc", "fatal", "close_notify")),
-    ("tls.record." + ("content_type", "version", "length", "offset", "start_packet", "number")),
+    ("tls.record." + ("content_type", "version", "length", "offset", "start_packet", "number", "wire_length", "split")),
     ("tls.handshake." + (
       "type", "length", "version", "cipher_count", "ciphersuite",
       "selected_version", "server_name_length", "alpn_count", "extension_count",
