@@ -14,6 +14,12 @@ check: programs
 	$(INSPECT) build/test.pcapng $(SELECT) </dev/null >>build/stream.jsonl
 	cmp tests/benchmarks/capture/small.jsonl build/stream.jsonl
 	$(GENERATE) t </dev/null >build/bulk-tls.pcap
+	# A projected frame or payload may exceed the 16 KiB output buffer.
+	dd if=build/test.pcap bs=1 skip=40 count=65520 status=none | od -An -v -tx1 | tr -d '\n ' >build/first-frame.hex
+	ulimit -s 4096 && $(INSPECT) build/test.pcap --tsv frame.bytes,frame.captured --where frame.number=1 >build/full-frame.tsv
+	tail -n+2 build/full-frame.tsv | cmp - <(printf '1\t%s\t65520\n' "$$(cat build/first-frame.hex)")
+	ulimit -s 4096 && $(INSPECT) build/bulk-tls.pcap --tsv tcp.payload --where tcp.payload | tail -n+2 | cut -f2 | tr -d '\n' >build/tls-payload.hex
+	$(INSPECT) build/bulk-tls.pcap --follow 1 --large --raw-a | od -An -v -tx1 | tr -d '\n ' | cmp - build/tls-payload.hex
 	ulimit -s 6144 && $(INSPECT) build/bulk-tls.pcap --follow 1 --full --tls >build/bulk-tls.jsonl
 	test "$$(wc -l <build/bulk-tls.jsonl)" = 1026
 	grep -Fq '"offset":31744,"length":1024,"start_packet":3,"end_packet":5' build/bulk-tls.jsonl

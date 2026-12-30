@@ -255,6 +255,17 @@ both address families by value and by CIDR filters. The mapped IPv6
 fixture has eight nonzero groups and the reference check requires that
 shape. These four packets test individual observations, not pairing.
 
+## Exporting captured bytes
+
+[Payload checks](payloads.mk) compare exact TCP and UDP cells with
+TShark on DNS, QUIC, MQTT, HTTP and Cathedral traffic. Truncated PCAPNG
+records cover captured prefixes and missing transport data. A shortened
+UDP length leaves the remaining frame visible only in `frame.bytes`.
+The DNS and HTTP stream tests compare the original completion packet's
+payload, including when more than one segment supplied the message.
+[Capture checks](../benchmarks/capture/Makefile) exercise fields larger
+than the line buffer on a 4 MiB stack.
+
 ## From a DNS answer to a connection
 
 Run `make -f tests/differential/Makefile joins` after `make inspect`.
