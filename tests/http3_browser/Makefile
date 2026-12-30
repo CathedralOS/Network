@@ -8,8 +8,8 @@ PIGZ ?= pigz
 check:
 	timeout 180 $(OMEGA) --check --verify tests/http3_browser/build.omg </dev/null
 	timeout 180 $(OMEGA) build --build-dir build/http3_browser tests/http3_browser/build.omg </dev/null
-	$(MAKE) -f tests/http3_browser/Makefile peers CREDIT=128 STREAM_IDS="$(STREAM_IDS)" TRACE="$(TRACE)"
-	$(MAKE) -f tests/http3_browser/Makefile peers CREDIT=1 STREAM_IDS="$(STREAM_IDS)" TRACE="$(TRACE)"
+	$(MAKE) -f tests/http3_browser/Makefile peers CREDIT=128 STREAM_IDS="$(STREAM_IDS)" TRACE="$(TRACE)" LOG="../network-128.log"
+	$(MAKE) -f tests/http3_browser/Makefile peers CREDIT=1 STREAM_IDS="$(STREAM_IDS)" TRACE="$(TRACE)" LOG="../network-1.log"
 
 peers:
 	@umask 077; d=$$(mktemp -d "$$PWD/build/http3_browser/peer.XXXXXXXX"); pid=""; \
@@ -17,7 +17,7 @@ peers:
 	  trap cleanup EXIT; cp tests/http3_browser/{peer.conf,expected.txt,resources.txt,content.txt,document.awk} "$$d"; cd "$$d"; \
 	  sed -i '/^http {/a\    http3_max_concurrent_streams $(CREDIT);' peer.conf; \
 	  if [[ -n "$(STREAM_IDS)" ]]; then sed -i 's/^error_log stderr;/error_log quic-debug.log debug;/' peer.conf; fi; \
-	  mkdir -p public/data; printf '%065536d' 1 | gzip -nc >public/data/gzip; \
+	  mkdir -p public/data public/time; head -c 16384 /dev/zero >public/time/slow; printf '%065536d' 1 | gzip -nc >public/data/gzip; \
 	  for name in over wire double; do cp public/data/gzip "public/data/$$name"; done; \
 	  seq 1 10000 | $(BROTLI) -q 5 -c >public/data/br; seq 1 10000 | $(PIGZ) -p 1 -nzc >public/data/zlib; \
 	  (cat public/data/br; printf 'x') >public/data/tail; head -c -1 public/data/zlib >public/data/short; \
@@ -29,21 +29,25 @@ peers:
 	    openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -days 1 -extfile san -out "$$name.pem"; \
 	  done; \
 	  $(NGINX_BIN) -p "$$PWD/" -c peer.conf -e stderr & pid=$$!; sleep .3; kill -0 "$$pid"; \
-	  code=0; G_DEBUG=fatal-warnings timeout 30 $(TRACE) ../http3_browser "$$PWD/ca.pem" </dev/null || code=$$?; \
+	  code=0; G_DEBUG=fatal-warnings timeout 30 $(TRACE) $(if $(TRACE),-o $(LOG)) ../http3_browser "$$PWD/ca.pem" </dev/null || code=$$?; \
 	  kill "$$pid"; wait "$$pid"; pid=""; \
-	  if [[ $$code != 0 ]]; then cat observed.log; cat content.log 2>/dev/null || :; exit "$$code"; fi; diff -u expected.txt observed.log; \
+	  if [[ $$code != 0 ]]; then cat observed.log; cat time.log 2>/dev/null || :; cat content.log 2>/dev/null || :; exit "$$code"; fi; diff -u expected.txt observed.log; \
 	  awk '$$4 ~ /^\/asset\/[a-h]$$/ { if (seen && seen!=$$1) exit 1; seen=$$1 }' resources.log; \
+	  awk 'NR==1 { port=$$1 } NR<=2 { if ($$1!=port) exit 1; paths[$$4]++ } NR==3 && $$4!="/time/slow" {exit 1} END { if (NR!=3 || paths["/time/ready"]!=1 || paths["/time/slow"]!=1) exit 1 }' time.log; \
+	  if [[ -n "$(STREAM_IDS)" && "$(CREDIT)" = 1 ]]; then grep -F 'STOP_SENDING id:0x0 err:0x10c' quic-debug.log; fi; \
 	  awk -v debug="$(STREAM_IDS)" -f document.awk $$(if [[ -n "$(STREAM_IDS)" ]]; then echo quic-debug.log; fi) bundle.log; \
 	  LC_ALL=C sort content.log | diff -u content.txt -; \
 	  cut -d' ' -f2- resources.log | LC_ALL=C sort | diff -u resources.txt -; \
 	  awk '{print $$5,$$6,$$8}' group.log | LC_ALL=C sort | diff -u <(printf '/batch 200 user=first\n/batch 200 user=other\n') -
 
-trace: TRACE = strace -f -qq -e trace=bind,close,connect,sendto,sendmsg,sendmmsg -o ../network.log
+trace: TRACE = strace -f -qq -e trace=bind,close,connect,sendto,sendmsg,sendmmsg
 trace: check
-	! grep -E 'connect\(.*sa_family=AF_INET' build/http3_browser/network.log
-	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/http3_browser/network.log | grep -Ev 'sin_port=htons\(3544[89]\).*inet_addr\("127.0.0.[12]"\)'
-	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/http3_browser/network.log)" = 29
-	awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 29) }' build/http3_browser/network.log
+	for log in build/http3_browser/network-{1,128}.log; do \
+	  if grep -E 'connect\(.*sa_family=AF_INET' "$$log"; then exit 1; fi; \
+	  if grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' "$$log" | grep -Ev 'sin_port=htons\(3544[89]\).*inet_addr\("127.0.0.[12]"\)'; then exit 1; fi; \
+	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 31; \
+	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 31) }' "$$log"; \
+	done
 
 .PHONY: streams
 streams: STREAM_IDS := 1
