@@ -106,6 +106,48 @@ hosts file on loopback port 30720. It never changes the system hosts
 file. Use an absolute NSS_WRAPPER path if needed. The optional `trace`
 target requires strace.
 
+## Browser profile for pools
+
+Use [browser.omg](browser.omg) to keep one active origin session and
+the partition's HSTS profile together. Use this interface consistently
+for both pages and resources. The application owns a zeroed Browser,
+serializes calls and supplies the same trust bundle and nonzero
+partition on every call. Treat the fields as private. In particular
+do not reuse the embedded session through a less restrictive entry point.
+
+```omega
+mutable app: |browser|::Browser;
+let mode: u8 = |browser|::SAME_ORIGIN;
+let status: u8 = blocks? |browser|::pages(@mutable app, mode, route, partition, grant, ca, 5000, @mutable jobs[..]);
+```
+
+- Pass an explicit [destination](#choose-a-pool-endpoint), canonical
+  HTTPS origin grant, timeout and slot budgets each time. Use
+  `browser.resources` for subresources after binding an origin.
+  The [DNSSEC adapter](../validated_navigation/) also offers `strict_visit`.
+- [Text URL processing](../idna/browser.omg) applies IDNA and encodes
+  UTF-8 path and query text. Then [HSTS](#opt-in-strict-transport)
+  runs before the HTTPS grant check, including on Location. An HTTP
+  spelling only works with an applicable unexpired upgrade rule.
+  Redirects still require an explicit follow-up request and hop budget.
+- `SAME_ORIGIN` permits selecting and storing cookies. `OMIT` sends
+  none and ignores Set-Cookie without clearing stored cookies. Both modes
+  update HSTS. Neither mode reuses cached bodies. No other credentials
+  mode is accepted.
+- Page lists preflight together. Each ordered request rechecks its
+  original spelling before selecting cookies. For example a prior
+  response can remove an HSTS rule and stop a later request in that pool.
+  Resource groups use one pre-dispatch snapshot and apply updates in
+  input order. Check the group and slot outcomes as described below.
+- `leave_origin` clears the current session and retains the profile for
+  separately authorized origins in that partition. `revoke` permanently
+  disables both. Rotate the whole Browser on login, trust or partition
+  changes. Neither operation interrupts an in-flight request.
+
+The [pinned loopback example](../../tests/pinned_pool/strict.omg)
+checks a Unicode subdomain against a parent rule, the canonical SNI,
+request URI, cookie omission and deletion of a rule mid-sequence.
+
 ## Ordered pages
 
 Use `pages` for a known sequence of top-level GETs on one canonical

@@ -66,7 +66,7 @@ Use trusted dependencies. Do not substitute a live public peer.
   GLib and OpenSSL 3. Run `make -f tests/dnssec/Makefile trace` with
   strace to check 29 socket lifetimes including validation failures.
 - [Validated HTTPS](../hosted/validated_https/) also needs nginx. Run
-  `make -f tests/validated_https/Makefile trace` to check all 22
+  `make -f tests/validated_https/Makefile trace` to check all 26
   connections including [browser pools](../hosted/validated_navigation/) and refusal of a mixed valid and bogus address set.
 - [HTTP/3](../hosted/http3/) uses a pinned quiche build and independent
   ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path,
@@ -86,7 +86,7 @@ Use trusted dependencies. Do not substitute a live public peer.
   incremental [record delivery](../tests/routed_https/streaming.omg).
 - [Pinned browser pools](../tests/pinned_pool/) use nginx on IPv4 and
   IPv6. Run `make -f tests/pinned_pool/Makefile trace` to check the
-  exact six destinations and matching closes, including TLS failures.
+  exact 11 connections and matching closes, including TLS failures.
 - [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run
   `make -f tests/racing/Makefile trace` with strace to count connects and closes.
 - [TURN](../clients/turn/) uses the classic authenticated IPv4 UDP
