@@ -1,0 +1,210 @@
+use {system}/time/time_host.omg as time;
+use {network_mqtt_client}/session.omg as c;
+use {system}/network/network.omg as net;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {omega}/language/core/collections/slice.omg;
+
+machine main()
+    blocks?
+{
+    let status: i32 = match blocks? connect() {
+        true -> 0,
+        false -> 1
+    };
+    |proc|::ProcessExit::exit_process(status)
+}
+
+data Client {
+    state: |c|::Session;
+    output: [u8; 512];
+    input: [u8; 4096];
+    used: u64;
+    at: u64;
+    messages: u8;
+}
+
+machine connect(
+) -> bool8
+    blocks?
+{
+    let address: |net|::EndpointAddress = |net|::ipv4_endpoint(127, 0, 0, 1, 19883);
+    let ok: bool8 = match blocks? |net|::NetworkService::connect_flow(address) {
+        |net|::FlowOutcome::Ok { flow } -> {
+            mutable client: |net|::ConnectedFlow = move flow;
+            let exchanged: bool8 = blocks? session(@client);
+            let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_flow(client);
+            exchanged && (closed in |net|::NetworkUnitOutcome::Ok)
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine session(
+    flow: @|net|::ConnectedFlow
+) -> bool8
+    blocks?
+{
+    mutable a: Client;
+    let opened: |c|::Event = |c|::start(@mutable a.state, 7, now(), 30, 2000, "Omega", "local/+", "local/#", @mutable a.output[..]);
+    let ready: bool8 = blocks? exchange(flow, @mutable a, opened, 0);
+    let sub: |c|::Event = |c|::subscribe(@mutable a.state, 7, now(), 10, 2, false, @mutable a.output[..]);
+    let listening: bool8 = ready && blocks? exchange(flow, @mutable a, sub, 0) && a.state.subscribed && a.state.maximum == 2;
+    let accepted: bool8 = listening && blocks? deliver(flow, @mutable a, 0, 0, "zero") && blocks? deliver(flow, @mutable a, 1, 1, "one") && blocks? deliver(
+        flow,
+        @mutable a,
+        2,
+        2,
+        "two"
+    );
+    let ping: |c|::Event = |c|::poll(@mutable a.state, 7, now(), true, @mutable a.output[..]);
+    let alive: bool8 = accepted && blocks? exchange(flow, @mutable a, ping, 3);
+    let unsub: |c|::Event = |c|::subscribe(@mutable a.state, 7, now(), 11, 0, true, @mutable a.output[..]);
+    let removed: bool8 = alive && blocks? exchange(flow, @mutable a, unsub, 3) && !a.state.subscribed;
+    let close: |c|::Event = |c|::disconnect(@mutable a.state, 7, now(), @mutable a.output[..]);
+    removed && close.write == 2 && a.at == a.used && blocks? send(flow, @a.output[..2], 0, 4)
+}
+
+machine deliver(
+    flow: @|net|::ConnectedFlow,
+    a: @mutable Client,
+    qos: u8,
+    id: u16,
+    payload: @[u8]
+) -> bool8
+    blocks?
+{
+    let e: |c|::Event = |c|::publish(@mutable a.state, 7, now(), "local/data", payload, id, qos, @mutable a.output[..]);
+    blocks? exchange(flow, a, e, qos +| 1)
+}
+
+machine exchange(
+    flow: @|net|::ConnectedFlow,
+    a: @mutable Client,
+    e: |c|::Event,
+    wanted: u8
+) -> bool8
+    blocks?
+{
+    let n: u64 = e.write;
+    e.status == |c|::Status::Write && n > 0 && n <= 512 && blocks? send(flow, @a.output[..n], 0, 64) && blocks? drain(flow, a, wanted, 256)
+}
+
+machine drain(
+    flow: @|net|::ConnectedFlow,
+    a: @mutable Client,
+    wanted: u8,
+    budget: u64
+) -> bool8
+    blocks?
+    terminates by budget
+{
+    let at: u64 = a.at;
+    let end: u64 = a.used;
+    let done: bool8 = a.state.pending == 0 && a.state.ping_deadline == 0 && a.state.incoming == 0 && a.messages == wanted;
+    let next: bool8 = match {
+        done || budget == 0 || at > end || end > 4096 -> false,
+        _ -> {
+            let e: |c|::Event = |c|::receive(@mutable a.state, 7, now(), @a.input[at..end], @mutable a.output[..]);
+            let n: u64 = e.write;
+            let sent: bool8 = match {
+                e.status == |c|::Status::Ready -> true,
+                e.status == |c|::Status::Write && n > 0 && n <= 512 -> blocks? send(flow, @a.output[..n], 0, 64),
+                _ -> false
+            };
+            match {
+                e.status == |c|::Status::Short -> blocks? read(flow, a),
+                !sent || e.consumed == 0 || e.consumed > end - at -> false,
+                _ -> {
+                    a.at = at + e.consumed;
+                    let valid: bool8 = !e.deliver || expected(@a.input[at..end], e, a.messages);
+                    match e.deliver {
+                        true -> {
+                            a.messages = a.messages +| 1;
+                        },
+                        false -> {}
+                    };
+                    valid
+                }
+            }
+        }
+    };
+    transition {
+        next && budget > 0 -> blocks? drain(flow, a, wanted, budget - 1),
+        _ -> done
+    }
+}
+
+machine expected(
+    data: @[u8],
+    e: |c|::Event,
+    qos: u8
+) -> bool8 {
+    let payload: @[u8] = match qos {
+        0 -> "zero",
+        1 -> "one",
+        _ -> "two"
+    };
+    let i: u64 = e.packet.name_start;
+    let j: u64 = e.packet.name_end;
+    let from: u64 = e.packet.payload;
+    let end: u64 = e.consumed;
+    qos == e.packet.qos && i < j && j <= data.length && from <= end && end <= data.length && |slice|::bytes_equal(@data[i..j], "local/data") && |slice|::bytes_equal(
+        @data[from..end],
+        payload
+    )
+}
+
+machine read(
+    flow: @|net|::ConnectedFlow,
+    input: @mutable Client
+) -> bool8
+    blocks?
+{
+    let at: u64 = input.used;
+    let end: u64 = match at < 4093 {
+        true -> at + 3,
+        false -> 4096
+    };
+    let ok: bool8 = match at < end && end <= 4096 {
+        false -> false,
+        true ->
+            match blocks? |net|::NetworkService::receive_flow(flow, @mutable input.input[at..end], end - at) {
+                |net|::TransferOutcome::Ok { count } -> {
+                    input.used = at +| count;
+                    count > 0 && count <= end - at
+                },
+                _ -> false
+            }
+    };
+    ok
+}
+
+machine send(
+    flow: @|net|::ConnectedFlow,
+    bytes: @[u8],
+    at: u64,
+    budget: u64
+) -> bool8
+    blocks?
+    terminates by budget
+{
+    let n: u64 = match at < bytes.length && budget > 0 {
+        true ->
+            match blocks? |net|::NetworkService::send_flow(flow, @bytes[at..]) {
+                |net|::TransferOutcome::Ok { count } -> count,
+                _ -> 0
+            },
+        false -> 0
+    };
+    transition {
+        at == bytes.length -> true,
+        n == 0 || at > bytes.length || n > bytes.length - at || budget == 0 -> false,
+        _ -> blocks? send(flow, bytes, at + n, budget - 1)
+    }
+}
+
+machine now(
+) -> u64 {
+    |time|::TimeHost::monotonic_ticks() / 1000000
+}
