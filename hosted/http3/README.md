@@ -111,3 +111,22 @@ a mixed-origin batch, output space, a ninth request and a one-byte
 per-stream overflow. Check the IPv6 response metadata against the
 server's explicit MIME map and file sizes. A short Block slice is refused
 before contact. A late body overflow leaves both Blocks untouched. The whole test has an external timeout.
+
+## Same-host Alt-Svc
+
+[The live example](../../tests/alt_svc/main.omg) learns a same-host
+HTTP/3 advertisement from a completed TLS exchange with nginx.
+Pass the [policy entry](../../clients/alt_svc/), partition ID, current
+monotonic second and separately granted UDP port after the origin in
+`batch_via`. The remaining arguments match `batch_with_headers`.
+Only the UDP port changes. The server name and certificate checks still
+use the original DNS name. Each request keeps the original authority
+and adds Alt-Used with the selected host and port. The advertisement
+must be fresh at dispatch. There is no mid-call revocation or automatic
+retry. Reauthorize each new batch.
+
+The HTTP/3 lab also runs `make -f tests/alt_svc/Makefile` with
+nginx, libsoup 3.6 and glib-networking installed. HTTPS on localhost
+port 35446 advertises port 35447. The ngtcp2 peer verifies one GET,
+the original authority, path and Alt-Used after a port mismatch,
+expired hint and wrong trust store all fail.

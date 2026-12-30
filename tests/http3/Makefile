@@ -22,3 +22,4 @@ check:
 	  $(GTLSSERVER) --mime-types-file=mime.types -d public ::1 35443 leaf.key leaf.pem >v6.log 2>&1 & peers+=($$!); \
 	  sleep .3; for pid in "$${peers[@]}"; do kill -0 "$$pid" || { tail -n 10 *.log; exit 1; }; done; \
 	  timeout 30 $(TRACE) ../http3 "$$PWD/ca.pem" </dev/null || { code=$$?; tail -n 12 *.log; exit "$$code"; }
+	$(MAKE) -f tests/alt_svc/Makefile

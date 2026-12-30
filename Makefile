@@ -20,6 +20,7 @@ PACKAGES += endpoints/tcp_window
 PACKAGES += protocols/url
 PACKAGES += clients/cors
 PACKAGES += clients/hsts
+PACKAGES += clients/alt_svc
 PACKAGES += clients/racing
 INTEGRATION = integrations/cathedral tests/replay
 CHECKS = $(addprefix check-,$(PACKAGES) $(INTEGRATION))
