@@ -1,8 +1,10 @@
 # HTTP/3 over QUIC v1
 
 Start at [fetch.omg](fetch.omg). Both single-request calls enter `batch`,
-which checks the grant and assigns non-overlapping body ranges before
-opening the UDP socket. [addresses.omg](addresses.omg) handles route
+which dispatches through [requests.omg](requests.omg). Follow
+[admission.omg](admission.omg) for origin grants, body ranges and cookies.
+[exchange.omg](exchange.omg) owns the UDP socket through teardown and
+publishes the batch after a successful close. [addresses.omg](addresses.omg) handles route
 admission and native address layout. [transport.omg](transport.omg)
 drives the HTTP/3 lifecycle. [quic.omg](quic.omg) owns QUIC setup, datagram
 exchange, provider timers and teardown. The private [path](model.omg)
