@@ -1,3 +1,4 @@
+use views/events/delivery.omg;
 use views/events/decoder_slots.omg;
 use views/timeline/statistics.omg;
 use command/services.omg;
@@ -75,6 +76,7 @@ public machine passes<Storage, const Handler: |profile|::Profile<Storage>>(
     // Keep one byte window per sender and a shared segment history.
     // The second pass uses original packet ranges, never decoded bytes.
     mutable empty: [|repeats|::History; 0];
+    mutable no_buffer: [|delivery|::Buffer; 0];
     let first: i32 = match {
         state.family == |event|::TCP || state.family == |event|::QUIC -> {
             blocks? stream::<Storage, Handler>(
@@ -82,6 +84,7 @@ public machine passes<Storage, const Handler: |profile|::Profile<Storage>>(
                 storage,
                 entries,
                 @mutable empty[..],
+                @mutable no_buffer[..],
                 selections,
                 http_plans,
                 range_plans,
@@ -102,13 +105,15 @@ public machine passes<Storage, const Handler: |profile|::Profile<Storage>>(
                 |pages|::ZeroedAllocation::Ready { storage as allocation } -> {
                     mutable history: |pages|::PageBuffer<|repeats|::History> = move allocation;
                     let histories: @mutable [|repeats|::History] = |pages|::as_mut_slice::<|repeats|::History>(@mutable history);
-                    let result: i32 = match histories.length == 1 {
-                        true -> {
+                    let result: i32 = match {
+                        histories.length != 1 -> 4,
+                        !state.tally.reorder.enabled -> {
                             blocks? stream::<Storage, Handler>(
                                 state,
                                 storage,
                                 entries,
                                 histories,
+                                @mutable no_buffer[..],
                                 selections,
                                 http_plans,
                                 range_plans,
@@ -123,7 +128,42 @@ public machine passes<Storage, const Handler: |profile|::Profile<Storage>>(
                                 0xffffffffffffffff
                             )
                         },
-                        false -> 4
+                        _ ->
+                            match |pages|::allocate_zeroed::<|delivery|::Buffer>(1) {
+                                |pages|::ZeroedAllocation::Failed -> 4,
+                                |pages|::ZeroedAllocation::Ready { storage as reserved } -> {
+                                    mutable memory: |pages|::PageBuffer<|delivery|::Buffer> = move reserved;
+                                    let buffers: @mutable [|delivery|::Buffer] = |pages|::as_mut_slice::<|delivery|::Buffer>(@mutable memory);
+                                    let code: i32 = match buffers.length == 1 {
+                                        true -> {
+                                            let status: i32 = blocks? stream::<Storage, Handler>(
+                                                state,
+                                                storage,
+                                                entries,
+                                                histories,
+                                                buffers,
+                                                selections,
+                                                http_plans,
+                                                range_plans,
+                                                http2_plans,
+                                                tcp_plans,
+                                                source,
+                                                file,
+                                                values_index,
+                                                columns,
+                                                predicate,
+                                                1,
+                                                0xffffffffffffffff
+                                            );
+                                            |delivery|::finish(state, buffers);
+                                            status
+                                        },
+                                        false -> 4
+                                    };
+                                    |pages|::release_plain::<|delivery|::Buffer>(move memory);
+                                    code
+                                }
+                            }
                     };
                     |pages|::release_plain::<|repeats|::History>(move history);
                     result
@@ -161,6 +201,7 @@ public machine passes<Storage, const Handler: |profile|::Profile<Storage>>(
                 storage,
                 entries,
                 @mutable empty[..],
+                @mutable no_buffer[..],
                 selections,
                 http_plans,
                 range_plans,
@@ -189,6 +230,7 @@ machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
     storage: @mutable Storage,
     entries: @mutable [|listing|::Cell],
     histories: @mutable [|repeats|::History],
+    buffers: @mutable [|delivery|::Buffer],
     selections: @mutable [|flows|::Selection],
     http_plans: @mutable [|exchanges|::Plan],
     range_plans: @mutable [|exchange_ranges|::Plan],
@@ -217,7 +259,7 @@ machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
         result == |input|::END_OF_INPUT -> 0,
         result != |input|::PACKET -> result,
         start > stop || stop >|input|::CAPACITY -> |input|::INVALID,
-        !observe::<Storage, Handler>(state, storage, entries, histories, selections, http_plans, range_plans, http2_plans, tcp_plans, source.checks.checking, values_index, columns, predicate, number, source.packet, @source.window.bytes[start..stop]) ->
+        !observe::<Storage, Handler>(state, storage, entries, histories, buffers, selections, http_plans, range_plans, http2_plans, tcp_plans, source.checks.checking, values_index, columns, predicate, number, source.packet, @source.window.bytes[start..stop]) ->
             6,
         _ -> |input|::PACKET
     };
@@ -238,6 +280,7 @@ machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
             storage,
             entries,
             histories,
+            buffers,
             selections,
             http_plans,
             range_plans,
@@ -259,6 +302,7 @@ machine observe<Storage, const Handler: |profile|::Profile<Storage>>(
     storage: @mutable Storage,
     entries: @mutable [|listing|::Cell],
     histories: @mutable [|repeats|::History],
+    buffers: @mutable [|delivery|::Buffer],
     selections: @mutable [|flows|::Selection],
     http_plans: @mutable [|exchanges|::Plan],
     range_plans: @mutable [|exchange_ranges|::Plan],
@@ -346,28 +390,28 @@ machine observe<Storage, const Handler: |profile|::Profile<Storage>>(
                 flags: transport.flags,
                 declared: transport.declared - transport.header
             };
-            let decision: |recent|::Decision = match transport.protocol == 6 && histories.length > 0 {
-                true -> |repeats|::inspect(histories, @mutable state.tally.repeats, sender, segment, @frame[start..stop]),
-                false -> |recent|::Decision { status: |recent|::Status::Original, .. }
-            };
-            let next: |order|::Segment = match decision.status {
-                |recent|::Status::Prefix -> |recent|::suffix(segment, decision.repeated),
-                _ -> segment
-            };
-            let offset: u64 = start +| decision.repeated;
             let direction: |profile|::Direction = |profile|::Direction {
                 sender: sender,
                 peer: peer,
                 from_client: client,
-                segment: next,
-                overlap: decision.status
+                segment: segment,
+                overlap: |recent|::Status::Original
             };
             let controls_before: u64 = state.tally.timeline.controls;
-            let delivered: bool8 = match {
-                offset > stop || stop > frame.length -> false,
-                decision.status == |recent|::Status::Duplicate -> true,
-                _ -> Handler::consume(state, storage, values_index, columns, predicate, @mutable context, @report, frame, @frame[offset..stop], direction)
-            };
+            let delivered: bool8 = |delivery|::consume::<Storage, Handler>(
+                state,
+                storage,
+                histories,
+                buffers,
+                values_index,
+                columns,
+                predicate,
+                @mutable context,
+                @report,
+                frame,
+                @frame[start..stop],
+                direction
+            );
             match delivered && state.tally.timeline.statistics {
                 true ->
                     |statistics|::observe(
