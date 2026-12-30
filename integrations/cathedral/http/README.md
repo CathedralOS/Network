@@ -9,6 +9,9 @@ loads a stylesheet and badge while a second task fetches an asset. The
 [gallery](../../../examples/gallery/) splits send and receive when its
 application cannot accept the next image.
 
+To answer a GET on the other end of a broker channel, see
+[Serve one fixed resource](#serve-one-fixed-resource).
+
 ## Ownership
 
 The provider controls the connection address, source and destination
@@ -155,3 +158,43 @@ binds a cache decision to the exact serialized request and response,
 including the validator and selected variant fields.
 The [redirect exercise](../../../examples/gallery/redirects/) uses the
 same buffers to authorize each new GET and withhold intermediate bodies.
+
+## Serve one fixed resource
+
+Use [server.omg](server.omg) when the caller already has a
+[listener channel](../streams/#serve-incoming-connections). The
+[paired guest example](../../../examples/streams/guests/http.md) shows
+both sides of the exchange. Give the worker a socket deadline and call
+`serve(gate, channel, deadline, origin, address, body, progress)`.
+The deadline is an absolute kernel tick. The two URL slices contain
+the authorized cleartext origin and one absolute same-origin resource.
+Supply at most 16,384 bytes and a mutable `Progress` record.
+
+The worker generates the permitted HTTP/1.1 request with the same
+one-request [client](../../../clients/http/) as its peer. It collects
+at most 1188 bytes of headers. Only a byte-for-byte match gets the
+fixed body, including matching Host, target and connection policy.
+Changing a header spelling can change the decision. This interface
+serves one request per connection. It never interprets a path as a
+file name, follows redirects or echoes input.
+
+| Outcome | Effect |
+| --- | --- |
+| `Served` | Sent 200, the exact body as `application/octet-stream` and closed. |
+| `Refused` | A different parseable bodyless GET got an empty 403 and closed. |
+| `Invalid` | Configuration or size check failed before OPEN. |
+| `Malformed` | Request outside the accepted framing or method. No response sent. |
+| `Failed` | Transport, IPC, deadline or shutdown failure. Part of the response may already have been sent. |
+
+A declared length, chunked framing or trailing bytes already in the
+header read fail the framing check. Later bytes cannot select another
+response. Unread bytes can prevent a clean shutdown. On failure the
+worker attempts cleanup. The provider remains responsible for
+revocation. Configure [listener retention](../streams/#let-a-listener-service-the-last-ack)
+for a server closing first if the deadline cannot cover TIME_WAIT.
+
+Each call clears `Progress`. The record counts bytes read and accepted
+for writing, write calls accepting less than one offered page, blocked
+turns and resumptions after a block. A readiness check precedes each
+write so a closed peer window need not spend the IPC budget repeatedly
+on payload. Only a reader can confirm delivery to its application.

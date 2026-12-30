@@ -941,6 +941,114 @@ machine time_wait(
     };
 }
 
+// A listener remains charged while the final ACK might need repeating.
+// The worker can no longer reach this socket after the transfer.
+machine listener_wait(
+    ipv6: bool8,
+    expires: u64,
+    revoke: bool8
+)
+    crashes? Trap
+{
+    mutable service: |model|::Service;
+    setup_reuse(@mutable service, ipv6);
+    check(|api|::revoke(@mutable service, 2));
+    let provider: |model|::Policy = |model|::Policy { scope: 7, sockets: 2, send_bytes: 128, expires: 600000 };
+    let worker: |model|::Policy = |model|::Policy { scope: 7, sockets: 1, send_bytes: 128, expires: expires };
+    check(|api|::grant(@mutable service, 2, provider, 0) in |model|::Status::OK);
+    check(|api|::grant(@mutable service, 3, worker, 0) in |model|::Status::OK);
+    let pair: AcceptedPair = await_accept(@mutable service, ipv6, 100, 1000);
+    let listener: |model|::Handle = pair.listener;
+    let child: |model|::Handle = |api|::accept_for(@mutable service, 2, listener, 3, 1001).handle;
+    check(child.generation > 0);
+    check(|api|::return_time_wait(@mutable service, 2, listener, 3, child, 1001) in |model|::Status::WouldBlock);
+    match ipv6 {
+        true -> {
+            check(|api|::write(@mutable service, 1, pair.client, "last", 1001).count == 4);
+            forward(@mutable service, 1001, false);
+            forward(@mutable service, 1001, false);
+        },
+        false -> {}
+    };
+    check(|api|::shutdown(@mutable service, 3, child, 1002));
+    forward(@mutable service, 1003, false);
+    check(|api|::shutdown(@mutable service, 1, pair.client, 1004));
+    mutable fin: |frame|::Frame;
+    check(|driver|::poll(@mutable service, @mutable fin, 1005).status in |route|::Status::Sent);
+    check(|driver|::input(@mutable service, 7, @fin, 1005, 30000).status in |route|::Status::Accepted);
+    check(|api|::return_time_wait(@mutable service, 2, listener, 3, child, 1005) in |model|::Status::WouldBlock);
+    forward(@mutable service, 1006, false);
+    // No unread payload can transfer to the listener owner.
+    match ipv6 {
+        true -> {
+            check(|api|::return_time_wait(@mutable service, 2, listener, 3, child, 1006) in |model|::Status::WouldBlock);
+            mutable bytes: [u8; 4];
+            check(|api|::read(@mutable service, 3, child, @mutable bytes[..], 1006).count == 4 && |slice|::bytes_equal(@bytes[..], "last"));
+        },
+        false -> {}
+    };
+    // Another listener of the same owner cannot collect this child.
+    mutable other: |route|::Binding = binding(ipv6, true, 0, 0);
+    other.local_port = 8193;
+    let extra: |model|::Handle = |api|::listen(@mutable service, 2, other, 1, 200, 1007).handle;
+    check(extra.generation > 0);
+    check(|api|::return_time_wait(@mutable service, 2, extra, 3, child, 1007) in |model|::Status::Denied);
+    check(|api|::return_time_wait(@mutable service, 2, listener, 3, child, 1007) in |model|::Status::Full);
+    check(|api|::cancel(@mutable service, 2, extra));
+    check(|api|::return_time_wait(@mutable service, 2, listener, 3, child, 1006) in |model|::Status::Clock);
+    check(|api|::return_time_wait(@mutable service, 1, listener, 3, child, 1007) in |model|::Status::Denied);
+    check(|api|::return_time_wait(@mutable service, 2, listener, 1, child, 1007) in |model|::Status::Denied);
+    check(|api|::account(@mutable service, 3, 1007).active == 1 && |api|::account(@mutable service, 2, 1007).active == 1);
+    check(|api|::return_time_wait(@mutable service, 2, listener, 3, child, 1007) in |model|::Status::OK);
+    check(|api|::account(@mutable service, 3, 1007).active == 0 && |api|::account(@mutable service, 2, 1007).active == 2);
+    check(|api|::ready(@mutable service, 3, child, 1007).status in |model|::Status::Denied);
+    check(!|api|::cancel(@mutable service, 2, child) && !|api|::cancel(@mutable service, 3, child));
+    check(|api|::return_time_wait(@mutable service, 2, listener, 3, child, 1007) in |model|::Status::Denied);
+    check(|api|::revoke(@mutable service, 3));
+    mutable ack: |frame|::Frame;
+    check(|driver|::poll(@mutable service, @mutable ack, 1008).status in |route|::Status::Idle);
+    check(service.active == 2 && service.closed == 1 && service.reuse.active == 1 && service.reuse.count == 0);
+    _ = |driver|::input(@mutable service, 7, @fin, 2000, 30000);
+    let repeated: |driver|::Event = |driver|::poll(@mutable service, @mutable ack, 2000);
+    check((repeated.status in |route|::Status::Sent) && repeated.handle.index == child.index && repeated.handle.generation != child.generation);
+    match {
+        revoke -> {
+            check(|api|::revoke(@mutable service, 2));
+            _ = |driver|::input(@mutable service, 7, @fin, 2001, 30000);
+            check(|driver|::poll(@mutable service, @mutable ack, 2001).deadline == 122001 && ack.size == 0);
+            check(service.active == 0 && service.reuse.count == 1 && service.reuse.active == 0);
+        },
+        expires < 122000 -> {
+            _ = |driver|::input(@mutable service, 7, @fin, expires, 30000);
+            check(|driver|::poll(@mutable service, @mutable ack, expires).status in |route|::Status::Idle);
+            check(ack.size == 0 && service.active == 1 && service.reuse.count == 1 && service.reuse.active == 0);
+        },
+        _ -> {
+            check(|driver|::poll(@mutable service, @mutable ack, 121999).deadline == 122000 && ack.size == 0);
+            check(|driver|::poll(@mutable service, @mutable ack, 122000).status in |route|::Status::Idle);
+            check(service.closed == 2 && service.active == 1 && service.reuse.count == 0 && service.reuse.active == 0);
+        }
+    };
+}
+
+machine listener_linger()
+    satisfies SocketTests::run
+{
+    listener_wait(false, 600000, false);
+}
+
+machine listener_expiry()
+    satisfies SocketTests::run
+{
+    listener_wait(true, 3000, false);
+}
+
+machine listener_revocation()
+    satisfies SocketTests::run
+{
+    listener_wait(true, 600000, true);
+}
+
 machine completed_time_wait()
     satisfies SocketTests::run
 {

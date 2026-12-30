@@ -107,5 +107,8 @@ check:
 	(cd "$$tmp/guest" && sha256sum --quiet -c network.sha256)
 	reader="$$tmp/guest/source/distribution/applications/$(APPLICATION)/process"
 	timeout 180 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/tests" "$$tmp/guest/source/distribution/$(CHECK)/build.omg" </dev/null
+	if test "$(CHAT)" = 0; then
+	    timeout 180 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/http-tests" "$$tmp/guest/source/distribution/libraries/network/integrations/cathedral/http/build.omg" </dev/null
+	fi
 	timeout 240 "$(OMEGA)" build --target linux_x86_64 --build-dir "$$tmp/entry" "$$reader/build.omg" </dev/null
 	readelf --wide --dyn-syms "$$tmp/entry/$(LIBRARY)" | awk '$$4=="FUNC" && $$5=="GLOBAL" && $$7!="UND" && $$8=="omega_app_step" {entries++} END {exit entries!=1}'

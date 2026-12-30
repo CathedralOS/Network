@@ -14,12 +14,24 @@ RELOAD ?= 0
 REDIRECTS ?= 0
 ACCEPT ?= 0
 DATAGRAM ?= 0
+MQTT ?= 0
+SNTP ?= 0
+IDLE ?= 0
+TAIL ?= 0
 CHAT ?= 0
 DIRECT_CHAT ?= 0
+DIRECT_HTTP ?= 0
 ifneq ($(DIRECT_CHAT),0)
 ifneq ($(CHAT):$(DIRECT_CHAT),1:1)
 $(error Use DIRECT_CHAT=1 only with GUEST=streams DATAGRAM=1 CHAT=1)
 endif
+endif
+ifneq ($(DIRECT_HTTP),0)
+ifneq ($(GUEST):$(DIRECT_HTTP):$(CHAT):$(DATAGRAM):$(TAIL):$(IDLE):$(ACCEPT):$(SNTP):$(MQTT),streams:1:0:0:0:0:0:0:0)
+$(error Use DIRECT_HTTP=1 only with GUEST=streams and no other stream profile)
+endif
+endif
+ifneq ($(DIRECT_HTTP):$(DIRECT_CHAT),0:0)
 ifneq ($(filter tap smoke,$(MAKECMDGOALS)),)
 $(error Direct guests use the isolated pair runner, not TAP or user-mode networking)
 endif
@@ -41,10 +53,6 @@ $(error Select CHAT=1 with GUEST=streams DATAGRAM=1)
 endif
 CHAT_MODEL := source/distribution/applications/chat/app
 endif
-MQTT ?= 0
-SNTP ?= 0
-IDLE ?= 0
-TAIL ?= 0
 ifneq ($(TAIL),0)
 ifneq ($(GUEST):$(TAIL):$(IDLE):$(ACCEPT):$(DATAGRAM):$(MQTT):$(SNTP),streams:1:0:0:0:0:0)
 $(error Select TAIL=1 only with GUEST=streams and no other stream profile)
@@ -435,10 +443,14 @@ stage:
 	        sed -i 's/^const CANCEL_CHAT: bool8 = false;$$/const CANCEL_CHAT: bool8 = true;/' "$$workers/control.omg"
 	        grep -Fxq 'const CANCEL_CHAT: bool8 = true;' "$$workers/control.omg"
 	    fi
-	elif test "$(DIRECT_CHAT)" = 1; then
+	elif test "$(DIRECT_CHAT)" = 1 || test "$(DIRECT_HTTP)" = 1; then
 	    guests="$$stage/examples/streams/guests"
 	    mkdir "$$guests"
 	    cp "$$NETWORK/examples/streams/guests/"*.omg "$$guests/"
+	    if test "$(DIRECT_HTTP)" = 1; then
+	        sed -i 's|^use guests/chat.omg as service;$$|use guests/http.omg as service;|' "$$guests/provider.omg"
+	        grep -Fxq 'use guests/http.omg as service;' "$$guests/provider.omg"
+	    fi
 	    build="$$stage/examples/streams/build.omg"
 	    sed -i 's|^use main.omg;$$|use guests/main.omg as main;|; /use {cathedral_fetch}\/tasks.omg;/d; /Build::select_provider::<|tasks|::Applications/d' "$$build"
 	    grep -Fxq 'use guests/main.omg as main;' "$$build"
@@ -537,6 +549,7 @@ replay:
 	$(MAKE) --no-print-directory -f examples/streams/chat/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/workers/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/guests/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/streams/guests/http.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/sntp/peer.mk replay replay-token
 	$(MAKE) --no-print-directory -f examples/streams/mqtt/peer.mk replay replay-mdns
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay

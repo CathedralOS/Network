@@ -283,6 +283,36 @@ Socket count, route references and tuple reservations stay unchanged.
 Revoking the listener owner does not recall a transferred connection.
 To revoke the entire service, include all its workers.
 
+### Give a worker its socket credit back after FIN
+
+A server sending FIN first can finish a response in milliseconds and
+still spend 120 seconds in TIME_WAIT. With one socket per worker, the
+next request would have to wait for that timer. The provider can call
+`service.return_time_wait(service, owner, listener, worker, handle, now)`
+to move this transport state back to the exact listener owner. Only
+children transferred by `accept_for` qualify.
+
+| Result | Meaning |
+| --- | --- |
+| `OK` | One live reservation moved to the listener account. The worker handle is stale. |
+| `WouldBlock` | The connection still has data, a pending ACK, or no live TIME_WAIT interval. |
+| `Full` | The listener account lacks socket credit or a new generation cannot be issued. |
+| `Denied` | The listener, worker or child no longer matches the original assignment. |
+| `Clock` | Time went backwards. |
+
+The transfer keeps the original socket deadline, possibly shorter than
+the TCP timer. It neither drains bytes nor emits an ACK. Continue
+driving `input` and `poll` on the service. A duplicate FIN can restart
+TIME_WAIT and elicit a new ACK under the listener account. This socket
+uses no backlog position and never appears in `accept`. It still
+occupies a service slot. Count it separately when sizing the listener
+and leave capacity for new handshakes.
+
+A worker revocation after transfer leaves the listener's socket alive.
+Revoking the provider retires the remaining transport state immediately.
+Use [tuple retirement](#delay-tcp-reuse-after-forced-teardown) when forced teardown must also
+delay reuse. Only an actual transport closure increments `service.closed`.
+
 ## Event loop and readiness
 
 - Call `driver.input` on a frame with the observed scope and a reachable

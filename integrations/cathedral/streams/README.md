@@ -299,6 +299,25 @@ connection from the IP and local port the provider already authorized.
    service. Replacing the listener invalidates its old handle and
    cannot authorize another claim through it.
 
+### Let a listener service the last ACK
+
+The [paired HTTP server](../../../examples/streams/guests/http.md)
+sends FIN first. Its worker has one socket and two requests to serve.
+Call `provider.retain_time_wait(endpoint, table, service, now)` once
+after `attach_listener` and before OPEN to let READY return `Closed`
+after both FINs, the last outgoing ACK and a fully drained read queue.
+The worker still sends CLOSE to finish its broker flow. There is no
+new command on the channel.
+
+On successful [transfer](../../../stack/sockets/#give-a-worker-its-socket-credit-back-after-fin)
+the worker can open another flow, and `endpoint.retained` increases
+once. This cumulative count does not decrease on expiry. The original
+listener owner pays for the remaining TIME_WAIT interval. Budget one
+slot for each simultaneous retention as well as the listener and
+backlog. Keep polling the service. If the transfer cannot proceed,
+READY keeps reporting the normal socket state and the worker keeps
+paying for the slot. Ordinary EOF alone never transfers a socket.
+
 ### Pending reads
 
 `provider.step` accepts one event, then checks any earlier waiting

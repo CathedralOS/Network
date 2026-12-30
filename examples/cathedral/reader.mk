@@ -45,6 +45,8 @@ define build_reader
 	        sha256sum source/distribution/applications/chat/app/*.omg >>"$$reader_work/distribution.sha256"
 	        LC_ALL=C sort -o "$$reader_work/distribution.sha256" -k2 "$$reader_work/distribution.sha256"
 	        timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/model-tests source/distribution/applications/chat/app/build.omg </dev/null
+	    else
+	        timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/http-tests source/distribution/libraries/network/integrations/cathedral/http/build.omg </dev/null
 	    fi
 	    timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/reader-tests "$$checks/build.omg" </dev/null
 	    timeout 30 "$$packager" deps "$$PWD/source" "$$PWD/source/$$reader" </dev/null >"$$reader_work/inputs.tsv"
@@ -87,19 +89,25 @@ package-reader:
 # from the compiler and library used for ordinary Network builds.
 export GUEST_OMEGA
 export CATHEDRAL
-.PHONY: verify-reader verify-chat verify-workers verify-pair
-verify-reader verify-chat verify-workers verify-pair:
+.PHONY: verify-reader verify-chat verify-workers verify-pair verify-http-pair
+verify-reader verify-chat verify-workers verify-pair verify-http-pair:
 	@export LC_ALL=C
 	test "$$(id -u)" != 0
 	workers=(none)
 	network_tools=()
-	if test "$@" != verify-pair; then
+	direct_http=0
+	if test "$@" != verify-pair && test "$@" != verify-http-pair; then
 	    test -c /dev/net/tun
 	    network_tools=("$${DNSMASQ:-dnsmasq}")
 	fi
 	case "$@" in
-	    verify-pair)
-	        profile=(GUEST=streams DATAGRAM=1 CHAT=1 DIRECT_CHAT=1)
+	    verify-pair|verify-http-pair)
+	        if test "$@" = verify-http-pair; then
+	            profile=(GUEST=streams DIRECT_HTTP=1)
+	            direct_http=1
+	        else
+	            profile=(GUEST=streams DATAGRAM=1 CHAT=1 DIRECT_CHAT=1)
+	        fi
 	        cathedral_rev=6fc011b44ab36de69e11712d486684b43dc1a948
 	        peers=(od)
 	        ;;
@@ -150,7 +158,7 @@ verify-reader verify-chat verify-workers verify-pair:
 	cd "$$NETWORK"
 	timeout 360 "$$OMEGA_BIN" build --build-dir build/inspect tools/inspect/build.omg </dev/null
 	for family in 4 6; do
-	    if test "$@" = verify-pair; then
+	    if test "$@" = verify-pair || test "$@" = verify-http-pair; then
 	        log="$$LAB/pair-$$family.log"
 	        timeout 1800 $(MAKE) --no-print-directory -f examples/cathedral/Makefile package "$${profile[@]}" IP_VERSION="$$family" 2>&1 | tee "$$log"
 	        guest=$$(sed -n 's/^Guest work directory: //p' "$$log")
@@ -159,7 +167,7 @@ verify-reader verify-chat verify-workers verify-pair:
 	        kernel="$$dir/esp/EFI/BOOT/BOOTX64.EFI"
 	        cp "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe" "$$kernel"
 	        sha256sum "$$kernel" "$$NETWORK/build/inspect/inspect" >>"$$dir/build.txt"
-	        IP_VERSION="$$family" timeout 300 $(MAKE) -C "$$dir" --no-print-directory -f "$$NETWORK/examples/streams/guests/peer.mk" run 2>&1 | tee -a "$$log"
+	        DIRECT_HTTP="$$direct_http" IP_VERSION="$$family" timeout 300 $(MAKE) -C "$$dir" --no-print-directory -f "$$NETWORK/examples/streams/guests/peer.mk" run 2>&1 | tee -a "$$log"
 	        continue
 	    fi
 	    for scenario in "$${workers[@]}"; do

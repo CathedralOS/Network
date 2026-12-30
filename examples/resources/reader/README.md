@@ -3,7 +3,7 @@
 The [entry point](main.omg) takes a launch role, two channel handles
 and a clock. The supervisor gives this worker one authenticated
 conversation with the provider. Only the provider has VirtIO-net.
-The worker checks that it has no device, opens a one-request session,
+With launch argument zero the worker checks that it has no device, opens a one-request session,
 fetches `http://omega.invalid:18184/asset` and accepts the response
 after checking its status, closure and [all 8192 bytes](asset/response.omg).
 The deadline is 4000 ticks on the PC kernel's 100 Hz clock.
@@ -14,6 +14,13 @@ its own body policy. The provider must authorize the route independently.
 This example has no filesystem, DNS, listener or device grant. The
 channel gives it a TCP service to a fixed peer. The URL and asset pattern
 are synthetic. The check cannot authenticate a public origin.
+
+The [two-guest HTTP example](../../streams/guests/http.md) uses the
+same program with two other launch arguments. Argument 1 asks for a
+refused path before reading the asset on a second connection. Argument
+2 answers the two requests through a provider-owned listener. A worker
+receives only its existing IPC channel in all three roles. It cannot
+choose its peer or bind a socket.
 
 ## Export the library
 
@@ -31,7 +38,7 @@ make -f integrations/cathedral/distribution.mk export OUTPUT="$work/export" NETW
 ```
 
 The check compiles the exported entry, verifies its exported symbol,
-tests the response policy in native code and Psi, and exercises the
+tests the response and server policies in native code and Psi, and exercises the
 output guards. The export contains two source directories.
 
 | Directory under `source/distribution` | Use |

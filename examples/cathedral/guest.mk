@@ -203,6 +203,8 @@ package smoke tap:
 	    echo "Cathedral $$(revision "$$LAB/Cathedral")"
 	    echo "Omega-library $$(revision "$$OMEGA_LIBRARY_ROOT")"
 	    if test -n "$(filter chromatic gallery,$(GUEST))"; then echo "Chromatic $(CHROMATIC_REV)"; fi
+	    if test "$(DIRECT_HTTP)" = 1; then echo "Paired HTTP IPv$(IP_VERSION)"; fi
+	    if test "$(DIRECT_CHAT)" = 1; then echo "Paired Chat IPv$(IP_VERSION)"; fi
 	    echo "ELF bytes $$(stat -c %s "$$image_file")"
 	    sha256sum "$$image_file" "$$OMEGA_BIN" "$$out/receipt.json" "$${tools[@]}"
 	} >"$$dir/build.txt"
@@ -217,7 +219,7 @@ package smoke tap:
 	    $(build_reader)
 	    if cmp -s "$$reader_image" "$$asset_image"; then exit 1; fi
 	    cat "$$reader_work/build.txt" >>"$$dir/build.txt"
-	elif test "$$SEPARATE_READER" = 1 || test "$(CHAT)" = 1; then
+	elif test "$$SEPARATE_READER" = 1 || test "$(CHAT)" = 1 || test "$(DIRECT_HTTP)" = 1; then
 	    $(call prepare_reader,$(CHAT))
 	    $(build_reader)
 	    if cmp -s "$$reader_image" "$$image_file"; then exit 1; fi
