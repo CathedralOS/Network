@@ -161,3 +161,17 @@ TShark packet hex dumps and inspect UDP port projections.
 These short, tie-heavy runs show the cost of this workload only. The
 [normalized merge](../../tools/segments/) accepts at most 32 interfaces
 and omits optional annotations.
+
+## Two-input comparison
+
+The `check` target compares the two generated files under a 4096 KiB
+stack limit. The 32 differently sized frames produce changes, and the
+final frame matches across formats. The `large` target uses two concurrent
+classic PCAP producers with 65,537 records and over 4 GiB each, checking
+that every frame matches. Both comparisons use bounded streaming windows.
+
+A local Linux x86-64 run using two pipes, with the second exposed as a
+named FIFO, took 3.66 s for the matching pair. GNU time measured 2356 KiB
+peak resident memory for the inspector under timeout. This exercises the
+byte equality path. A capture with many changes also pays for both packet
+trees and the difference rows.

@@ -38,6 +38,30 @@ compare:
 	cp tools/inspect/fixtures/export.pcap $(D)/export.pcap
 	cp $(SRC)/links.pcapng $(D)/links.pcapng
 	for name in dns mixed; do timeout 10 $(EDITCAP) -F pcapng $(D)/$$name.pcap $(D)/$$name.pcapng; done
+	# Compare identical packets across a rewrap and a clock change.
+	timeout 10 $(EDITCAP) -F pcapng -t 15 $(D)/mixed.pcap $(D)/shifted.pcapng
+	timeout 10 $(INSPECT) $(D)/mixed.pcap --compare $(D)/shifted.pcapng | jq -es 'length==1 and .[0].kind=="comparison" and .[0].same==15 and .[0].changed==0'
+	# Raise the second DNS answer TTL by one. Check occurrence, owner and span.
+	cp $(D)/dns-answers.pcap $(D)/ttl.pcap
+	printf '\055' | dd of=$(D)/ttl.pcap bs=1 seek=139 count=1 conv=notrunc status=none
+	timeout 10 $(TSHARK) -n -r $(D)/ttl.pcap -Y 'frame.number==1' -T fields -e dns.resp.ttl | grep -Fxq '120,301,600'
+	timeout 10 $(INSPECT) $(D)/dns-answers.pcap --compare $(D)/ttl.pcap | jq -es 'length==3 and .[0].first_byte==99 and .[0].layers==0 and .[0].fields==1 and .[1].kind=="field_difference" and .[1].name=="dns.answer.ttl" and .[1].before.value=="300" and .[1].after.value=="301" and .[1].after.offset==96 and .[1].after.layer==8 and .[2].same==1 and .[2].changed==1'
+	# Equal-length ALPN bytes can change while all numeric fields match.
+	cp $(SRC)/svcb.pcap $(D)/opaque.pcap
+	printf '4' | dd of=$(D)/opaque.pcap bs=1 seek=152 count=1 conv=notrunc status=none
+	timeout 10 $(TSHARK) -n -r $(D)/opaque.pcap -Y 'frame.number==1' -T fields -e dns.svcb.svcparam.alpn | grep -Fxq 'h2,h4'
+	timeout 10 $(INSPECT) $(SRC)/svcb.pcap --compare $(D)/opaque.pcap | jq -es 'length==2 and .[0].first_byte==112 and .[0].layers==0 and .[0].fields==0 and .[1].same==2 and .[1].changed==1'
+	# A valid snaplen cut differs from an incomplete container.
+	timeout 10 $(EDITCAP) -s 80 $(D)/dns-answers.pcap $(D)/cut.pcapng
+	timeout 10 $(INSPECT) $(D)/dns-answers.pcap --compare $(D)/cut.pcapng | jq -es '.[0].after.status=="short" and .[0].first_byte==80 and .[0].layers>0 and ([.[]|select(.kind=="field_difference" and .name=="dns.answer.ttl" and .after==null)]|length)==3 and .[-1].changed==1'
+	head -c -1 $(D)/cut.pcapng >$(D)/torn.pcapng
+	status=0; timeout 10 $(INSPECT) $(D)/dns-answers.pcap --compare $(D)/torn.pcapng >$(D)/partial || status=$$?; test $$status = 5
+	jq -es 'length>0 and all(.[]; .kind!="comparison")' $(D)/partial
+	timeout 10 $(INSPECT) $(D)/dns.pcap --capture --where frame.number=1 >$(D)/one.pcap
+	timeout 10 $(INSPECT) $(D)/one.pcap --compare $(D)/dns.pcap | jq -es 'length==2 and .[0].packet==2 and .[0].before==null and .[1].added==1'
+	timeout 10 $(INSPECT) $(D)/dns.pcap --compare $(D)/one.pcap | jq -es 'length==2 and .[0].packet==2 and .[0].after==null and .[1].removed==1'
+	status=0; timeout 10 $(INSPECT) $(D)/dns.pcap --compare $(D)/one.pcap --tree || status=$$?; test $$status = 2
+	status=0; timeout 10 $(INSPECT) $(D)/dns.pcap --compare || status=$$?; test $$status = 2
 	timeout 10 $(EDITCAP) -F pcapng -s 42 $(D)/dns.pcap $(D)/short.pcapng
 	timeout 10 $(EDITCAP) -F pcapng -r -s 62 $(D)/mixed.pcap $(D)/tcp-short.pcapng 2
 	for name in dns.pcap dns.pcapng short.pcapng mixed.pcap mixed.pcapng tcp-short.pcapng tcp.pcap links.pcapng tcp-options.pcap ipv6-options.pcap dns-answers.pcap ntp.pcap stun.pcap ndp.pcap; do \

@@ -270,9 +270,47 @@ See [layer spans](../../analysis/packet/README.md#layer-spans) for header
 and length semantics.
 
 The example's DNS answer node begins at frame byte 72, file byte 200.
-It spans 16 bytes including 12 bytes of header. Its three fields start at
-index 28. The TTL at index 29 occupies file bytes 206–209. No part of a
+It spans 16 bytes including 12 bytes of header. Its five fields start at
+index 39. The TTL at index 41 occupies file bytes 206–209. No part of a
 packet is interpolated into an unquoted label or emitted as raw text.
+
+## Comparing two captures
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --capture --where frame.number=1 >build/first.pcap
+build/inspect/inspect tests/replay/dns.pcap --compare build/first.pcap
+```
+
+The example reports packet 2 as removed. The last row has `same: 1`,
+`changed: 0`, `removed: 1` and `added: 0`. In a script, require both
+exit status zero and the final `kind: "comparison"` row. A difference
+is a successful result. A malformed file can leave earlier rows on
+standard output without a final summary.
+
+This mode compares the nth packet in each input. It skips container
+metadata, timestamps and interface IDs. Identical link type, original
+length and captured bytes count as the same, including after a PCAPNG
+rewrap. Compare aligned captures. An insertion can shift all subsequent
+packet pairs. Only an unmatched tail counts as added or removed.
+
+- A `packet_difference` row gives the packet number and each side's
+  absolute file offset, link type and lengths. An unmatched tail has a
+  null side and no detailed rows.
+- Changed pairs also include both inspection statuses, the first differing
+  frame-relative byte offset (`first_byte`) and the counts of following
+  `layer_difference` and `field_difference` rows. For a prefix, the first
+  byte is the shorter length. It is null for identical byte sequences.
+- The [tree comparison](../../analysis/packet/README.md#comparing-trees)
+  matches repeated fields within the same protocol occurrence. Each detail
+  includes `before` and `after`, with null for missing evidence. Layer IDs
+  are one-based and field indices are zero-based as in `--tree`. Field
+  values are decimal strings. Unparsed bytes can change without producing
+  a field row. No raw bytes are exported.
+
+Both paths use independent 1 MiB read windows, with one packet available
+from each at a time. No seek or full-file buffer is needed. Supply only
+the second path after `--compare`. To compare selected traffic, prepare
+aligned inputs with `--capture` first.
 
 ## Application framing while following TCP
 

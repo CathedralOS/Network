@@ -13,6 +13,8 @@ check: programs
 	$(INSPECT) build/test.pcap $(SELECT) </dev/null >build/stream.jsonl
 	$(INSPECT) build/test.pcapng $(SELECT) </dev/null >>build/stream.jsonl
 	cmp benchmarks/capture/small.jsonl build/stream.jsonl
+	ulimit -s 4096 && $(INSPECT) build/test.pcap --compare build/test.pcapng >build/compare.jsonl
+	tail -1 build/compare.jsonl | grep -Fq '"same":1,"changed":32,"removed":0,"added":0'
 	for file in build/test.pcap build/test.pcapng; do \
 	  $(INSPECT) "$$file" --capture </dev/null | cmp - "$$file"; \
 	  $(INSPECT) "$$file" --capture --where 'frame.number=33 && frame.offset>2097152 && frame.time_ticks=4294967297' </dev/null >build/selected-frame.pcap; \
@@ -63,6 +65,8 @@ large: programs
 	time $(GENERATE) P </dev/null | $(INSPECT) /dev/stdin $(SELECT) >build/large.jsonl
 	time $(GENERATE) N </dev/null | $(INSPECT) /dev/stdin $(SELECT) >>build/large.jsonl
 	cmp benchmarks/capture/large.jsonl build/large.jsonl
+	ulimit -s 4096 && $(GENERATE) P </dev/null | $(INSPECT) /dev/stdin --compare <($(GENERATE) P </dev/null) >build/compare-large.jsonl
+	grep -Fq '"same":65537,"changed":0,"removed":0,"added":0' build/compare-large.jsonl
 
 programs:
 	timeout 120 $(OMEGA) build --build-dir build/generator benchmarks/capture/build.omg </dev/null
