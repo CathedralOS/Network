@@ -4,6 +4,7 @@
 
 Use `--decode NAME PORT` to decode one protocol across matching conversations before filtering. The [event adapters](../views/events/README.md) track each sender and emit a row for each completed event. Run commands from the Network root.
 
+- [Replay a complete flow](#replay-a-complete-flow)
 - [Filter or export Host, SNI and paths](#filter-or-export-host-sni-and-paths)
 - [Query HTTP/1.1 across conversations](#query-http11-across-conversations)
 - [Query cleartext HTTP/2 across conversations](#query-cleartext-http2-across-conversations)
@@ -11,6 +12,50 @@ Use `--decode NAME PORT` to decode one protocol across matching conversations be
 - [Query DNS over TCP across conversations](#query-dns-over-tcp-across-conversations)
 - [Query MQTT 3.1.1 across conversations](#query-mqtt-311-across-conversations)
 - [Query WebSocket frames across conversations](#query-websocket-frames-across-conversations)
+
+## Replay a complete flow
+
+Use `--follow FIRST --large --decode NAME` to query a single TCP flow in
+sequence order, including out-of-order segments and exact retransmissions.
+Choose the first packet number from `--conversations`. The first sender
+is the client. Supply `tls`, `http2`, `dns`, `mqtt` or `websocket` without
+a port. Each protocol retains the event fields and limits below.
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --conversations
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --follow 14 --large --decode tls --tsv tcp.stream,tls.handshake.type --where 'flow.first=14 && tcp.stream=1 && tls.handshake.type in {1,2}'
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --large --decode mqtt --values mqtt.qos --where 'mqtt.topic="local/data"'
+```
+
+The TLS query reports a ClientHello in packet 17 and a ServerHello in
+packet 19. To isolate a single HTTP/2 response within a TCP flow, unpack
+the [peer capture](../../../tests/differential/http2-peer.pcap.gz) and
+select the 321 DATA frames belonging to HTTP/2 stream 1.
+
+```sh
+gzip -dc tests/differential/http2-peer.pcap.gz >build/peer.pcap
+build/inspect/inspect build/peer.pcap --follow 1 --large --decode http2 --tsv tcp.stream,http2.streamid,http2.data.length --where 'flow.first=1 && flow.reverse=true && http2.streamid=1 && http2.type=0'
+```
+
+Both directions must pass the [large transfer checks](tcp.md#large-transfers)
+from SYN through FIN before output starts. The input must stay unchanged
+and seekable. The 1,048,576 payload segment limit includes both directions
+and retransmissions. On Linux x86-64 the frame metadata reserves 96 MiB
+of virtual memory in addition to 32 MiB for TCP ranges. Only populated
+pages need resident memory. See the [measured workload](../../../tests/benchmarks/capture/README.md#large-event-queries).
+
+Packet fields, timestamps and `frame.contains` refer to the original
+packet supplying the final byte of the event. The decoder sees each
+payload byte once. Earlier sequence offsets take precedence in matching
+overlaps, with capture order breaking ties. Between directions the
+earlier ready packet advances first. A start packet may therefore have
+a **higher** number than its end packet. Counts use event order for
+`first_packet` and `last_packet`.
+
+After the 4,096-entry conversation table fills, a selected flow can
+still be decoded by its first packet. When its global rank is unknown,
+`tcp.stream` is absent from JSON, blank in TSV and missing in filters.
+Use `flow.first` and `flow.reverse` for selection in this case.
 
 ## Filter or export Host, SNI and paths
 

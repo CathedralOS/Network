@@ -118,7 +118,9 @@ build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --large --ra
 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --large --raw-b >build/large-received.bin
 ```
 
-The [index](../views/large/follow.omg) stores file locations for up to
+For filters and event columns on one large flow, see [replay a complete flow](events.md#replay-a-complete-flow).
+
+The [index](../views/large/sources.omg) stores file locations for up to
 1,048,576 segments with captured payload in the requested direction.
 Every repeat uses a slot. The sequence span must fit within 2,147,483,647
 payload bytes from the SYN, including across sequence wrap. Exceeding

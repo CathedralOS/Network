@@ -19,7 +19,8 @@ It recognizes the mode, validates its arguments and chooses a scan.
 | `--conversations` or `--endpoints` | [Conversations](conversations.omg) assign packets to scoped tuples | [Timing](timing.omg) or [endpoint counts](endpoints.omg) |
 | `--follow FIRST` | `follow` validates the mode. [Late packet lookup](target.omg) can select a single tuple for replay. | [TCP evidence](conversations.omg), [sequence analysis](sequence.omg) or [application framing](application.omg) |
 | `--follow FIRST --full` | [Both TCP directions](conversations.omg) must be complete | [Application records](full.omg) |
-| `--follow FIRST --large` | [Index TCP payload locations](large/follow.omg) on a seekable input | [Range ordering](../../../analysis/tcp/ranges.omg) and [byte comparisons and output](large/bytes.omg) |
+| `--follow FIRST --large` | [Open one file](large/follow.omg) and [index TCP payload locations](large/sources.omg) | [Range ordering](../../../analysis/tcp/ranges.omg) and [byte comparisons and output](large/bytes.omg) |
+| `--large --decode NAME` | [Restore sender order and source packets](large/directions.omg) | [Replay verified ranges](large/replay.omg) into the [event adapters](events/README.md) |
 | `--large --objects` or `--large --object N` | [HTTP object export](large/http.omg) requires complete ranges in both directions | [Window requests and pairing](../../../analysis/streams/object_windows.omg) |
 | `--large --http2 --objects` or `--large --http2 --object N` | [Read one frame and retain selected DATA ranges](large/http2.omg) | [Frame windows](../../../analysis/streams/h2_windows.omg) and [stream pairing](../../../analysis/streams/h2_objects.omg) |
 | `--objects`, `--object` or `--decoded` | [Object export](objects.omg) validates the exchange | [Optional content decoding](../expansion.omg) |
