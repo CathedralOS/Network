@@ -50,7 +50,9 @@ Both support independent peers and socket lifetime checks.
 requires TLS 1.3 and exactly `h2` via ALPN. The initial write is a
 connection preface and SETTINGS. The [isolated lab](../../tests/wss2/)
 checks single and concurrent tunnels and rejects legacy negotiation.
-
+The [browser adapter](../wss_browser/http2/) uses `http2_profile` to
+borrow the active profile and its immutable request ticket across the
+same driver. Only the selected protocol receiver gets these arguments.
 
 [Broker sessions](../mqtt/) use the same handshake, memory BIOs, trust
 policy, direction budgets and closure path. Only the `mqtt` entry point
