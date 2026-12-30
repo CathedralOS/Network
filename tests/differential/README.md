@@ -658,6 +658,20 @@ child process as socat's destination. The resulting packet boundaries
 and the number of zero advertisements depend on kernel buffers, timer
 granularity and scheduling. The checked-in inputs fix those details.
 
+## TCP analysis across conversations
+
+Run `make -f tests/differential/Makefile tcp-analysis` to repeat the
+window checks through `--tcp --tsv`. [tcp-analysis.mk](tcp-analysis.mk)
+compares packet number, stream, acknowledged frame and RTT on all 368
+TCP segments in both window traces, the [proxy recording](proxy-peer.pcap.gz)
+and [DNS joins](joins.pcap). Two timing differences are explicit. TShark
+links packet 70 in the stalled trace to packet 68 after a retransmission,
+and packet 11 in the proxy recording to packet 10 on reset. The
+[sequence observer](../../analysis/tcp/sequence.omg) clears those
+boundaries. The test verifies both reference values and the absent
+inspector fields. It also checks a backward clock, sparse flags, a
+port selection retaining stream 7, filter ordering and scope errors.
+
 ## Multicast DNS and service records
 
 After `make inspect`, run `make -f tests/differential/Makefile mdns`.

@@ -4,6 +4,10 @@
 
 Use `--decode NAME PORT` to decode one protocol across matching conversations before filtering. The [event adapters](../views/events/README.md) track each sender and emit a row for each completed event. Run commands from the Network root.
 
+Use [`--tcp` or `--decode tcp PORT`](tcp.md#tcp-segments-across-conversations)
+for ACKs and receive windows in capture order. Payload replay cannot
+recover original segment order, repeated bytes or ACK-only packets.
+
 - [Replay a complete flow](#replay-a-complete-flow)
 - [Filter or export Host, SNI and paths](#filter-or-export-host-sni-and-paths)
 - [Query HTTP/1.1 across conversations](#query-http11-across-conversations)

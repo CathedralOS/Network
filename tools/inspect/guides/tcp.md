@@ -6,6 +6,7 @@ Start with the first observed packet number of a [conversation](../../../analysi
 
 - [Conversations and TCP evidence](#conversations-and-tcp-evidence)
 - [Initial round-trip time](#initial-round-trip-time)
+- [TCP segments across conversations](#tcp-segments-across-conversations)
 - [TCP sequence and ACK analysis](#tcp-sequence-and-ack-analysis)
 - [Binary TCP export](#binary-tcp-export)
 - [Large transfers](#large-transfers)
@@ -112,6 +113,57 @@ The final `tcp_handshake_summary` distinguishes the following outcomes.
 
 A capacity shortfall leaves the available observations visible and
 returns exit 4. Check `limited_packets` before using the distribution.
+
+## TCP segments across conversations
+
+Use `--tcp` to inspect ACK timing, sequence gaps and receive windows in
+capture order. Use `--decode tcp PORT` to restrict analysis to either
+endpoint of one port. Both accept `--tsv FIELD,...`, `--values FIELD`
+or `--latency`, followed by an optional `--where EXPR`. You can pipe a
+capture through `/dev/stdin`. Run `--filters` to discover fields with
+`"scope":"tcp"`.
+
+```sh
+build/inspect/inspect tests/differential/joins.pcap --decode tcp 51008 --tsv tcp.stream,tcp.analysis.acks_frame,tcp.analysis.ack_rtt --where 'tcp.src_port=443 && tcp.analysis.ack_rtt>=0.003'
+build/inspect/inspect tests/differential/joins.pcap --tcp --latency --where 'flow.reverse=true'
+gzip -dc tests/differential/stalled.pcap.gz | build/inspect/inspect /dev/stdin --tcp --where 'tcp.analysis.behind || tcp.analysis.zero_window || tcp.analysis.window_update'
+```
+
+The first command selects packet 18 on stream 7. It acknowledges packet
+17 after 3 ms. Filtering runs **after** the TCP state update, preserving
+references to packets hidden by the filter. The second command measures
+two ACKs from reverse senders. The last command shows an overlap at 69,
+zero windows at 70 and 72, then an update at 74. The overlap makes
+the RTT ambiguous, so packet 70 has no `tcp.analysis.acks_frame`.
+
+Each `tcp_analysis` row describes the current segment. Flags such as
+`tcp.analysis.window_full` appear only when observed. Test a flag by
+name or use `!tcp.analysis.window_full` to select rows lacking it.
+A missing flag may reflect incomplete evidence. For a trace of all
+changes in one connection, use [sequence analysis](#tcp-sequence-and-ack-analysis).
+
+| Question | Fields |
+| --- | --- |
+| What did this ACK cover? | `tcp.analysis.acks_frame` identifies an exact retained segment boundary. `tcp.analysis.ack_rtt` gives seconds and `tcp.analysis.ack_rtt_ticks` gives the original ticks when timing is valid. |
+| Is the sender constrained? | Compare raw `tcp.window` with `tcp.window_size` and its known `tcp.window_size_scalefactor`. Look for `tcp.analysis.bytes_in_flight`, `tcp.analysis.window_full`, `tcp.analysis.zero_window`, `tcp.analysis.zero_window_probe` and `tcp.analysis.window_update`. |
+| Where did ordering change? | `tcp.analysis.ahead` and `tcp.analysis.behind` give the distance in sequence positions. A segment behind the previous edge might fill a gap or repeat data. `tcp.analysis.repeated_ack` means the ACK number repeated, including on data segments. `tcp.analysis.ack_beyond` indicates an ACK past the observed edge. |
+| Where did evidence run out? | `tcp.analysis.ambiguous` marks a half-space comparison. `tcp.analysis.evicted_frame` identifies a boundary lost to capacity. `tcp.analysis.discarded` counts boundaries dropped after uncertain evidence or reset. `tcp.analysis.invalid` and `tcp.analysis.after_reset` mark unusable observations. |
+
+`--tcp --latency` measures individual segment-to-ACK times. The
+[distribution](statistics.md#response-latency) counts linked ACKs with
+missing or incompatible clocks as `missing`. Other segments without a
+link count as `excluded`. See [initial RTT](#initial-round-trip-time)
+for one sample per opening instead.
+
+The final `tcp_analysis_summary` counts every analyzed segment before
+filtering and reports `selected` separately. `pending` counts boundaries
+still awaiting an ACK. TSV omits the summary. The observer retains up
+to 64 boundaries per sender for the first 4096 TCP conversations across
+**all** ports. This reserves about 26 MiB on Linux x86-64 including the
+shared state and keeps no payload history. A full conversation table
+increments `untracked` per omitted packet and returns exit 4. Preserve
+the exit code when consuming a pipe. `--capacity` with `--values`
+changes only the distinct value count.
 
 ## TCP sequence and ACK analysis
 

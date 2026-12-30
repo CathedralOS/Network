@@ -343,7 +343,7 @@ still apply, so a standalone numeric set can contain up to 16 items.
 `observed.omg` defines optional values from a single completed stream
 event. Supply them in `display.Context.observed` with the packet and
 capture metadata for the event's final byte. Check `Program.scope` and
-`Columns.scope` before execution. Zero works everywhere. A nonzero bit
+`Columns.scope` before execution. Both use a `u16` mask. Zero works everywhere. A nonzero bit
 requires the associated dissector. Event names have no packet field ID,
 occurrence index or frame-relative offset. A present false flag equals
 zero. Absent values fail comparisons, including inequality.
@@ -361,6 +361,12 @@ on one row. For example, `proxy.target_port=443 && tls.handshake.type=1`
 matches a visible ClientHello after a successful CONNECT to port 443.
 Direct TLS has no proxy metadata, so its profile rejects that query.
 
+The `tcp` profile supplies one observation per segment, including
+ACK-only packets. `tcp.window` is a packet field. `tcp.window_size`
+requires TCP state. A positive flag such as `tcp.analysis.zero_window`
+is absent unless observed. The [TCP guide](../../tools/inspect/guides/tcp.md#tcp-segments-across-conversations)
+shows how packet and segment fields compose.
+
 ### Response durations
 
 `http.time` and `dns.time` compare the elapsed seconds between paired
@@ -371,6 +377,10 @@ binary capture fractions smaller than a nanosecond. For example,
 Absent times fail all comparisons. The [duration reader](display.omg)
 uses the completion packet's resolution and excludes its UTC offset.
 Duration and epoch literals share the 16-entry time pool.
+
+The same comparison rules apply to `tcp.analysis.ack_rtt`, the interval
+from a retained TCP boundary to its cumulative ACK. Use
+`tcp.analysis.ack_rtt_ticks` for the raw tick count.
 
 Use TSV to preserve the decimal representation. Use `http.time_ticks`
 or `dns.time_ticks` for unsigned frequency counts within a single
