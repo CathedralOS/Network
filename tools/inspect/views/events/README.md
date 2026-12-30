@@ -5,6 +5,8 @@ For `inspect FILE --decode NAME PORT`, start at `decode` in
 resolves `NAME`. [events.omg](../events.omg) checks that filters and selected
 columns apply to this protocol. Its `dispatch` binds one
 [Profile](profile.omg) and its storage for the duration of the scan.
+[plans.omg](plans.omg) sizes the scan table and allocates only the selected
+exchange plan before entering [stream.omg](stream.omg).
 The reader allocates separate pages for reporting state and the
 [conversation index](../../../../analysis/conversations/listing.omg).
 The `tcp` profile also maps [sequence histories](../../../../analysis/tcp/sequence.omg)
@@ -33,6 +35,12 @@ each packet. A positive difference triggers [one binary copy](capture.omg)
 through the shared [packet writer](../capture.omg). Only the explicit
 name mode calls [resolution.omg](../resolution.omg) to retain address
 annotations. See the [subset comparison](../../../../tests/differential/event-capture.mk).
+
+For [direct TCP links](../../guides/captures.md#save-direct-tcp-references),
+[tcp.omg](tcp.omg) collects references after the display predicate
+matches. The [packet set](../../../../analysis/tcp/links.omg) marks
+each referenced packet even when the earlier row was hidden.
+[TCP replay](stream.omg) consults the set without repeating analysis.
 
 For `--capture-flows`, [flows.omg](flows.omg) records one bit per matched
 conversation. `passes` in [stream.omg](stream.omg) checks limits

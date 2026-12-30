@@ -306,6 +306,7 @@ compare: event-fields
 event-fields:
 	$(MAKE) -s -f tests/differential/event-fields.mk check
 include tests/differential/tcp-analysis.mk
+include tests/differential/tcp-links.mk
 include tests/differential/tcp-coverage.mk
 include tests/differential/event-intervals.mk
 include tests/differential/measures.mk
