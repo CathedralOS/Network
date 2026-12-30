@@ -12,6 +12,11 @@ data Sender {
     sequence: u32;
     window: u16;
     duplicates: u64;
+    saw_syn: bool8;
+    saw_ack: bool8;
+    idle_disabled: bool8;
+    expected_sequence: u32;
+    pending_probes: u64;
     carries_data: bool8;
     edge: u32;
     timestamp_frame: u64;
@@ -43,6 +48,11 @@ public data Observation [copy] {
     # 9 duplicate_frame: u64;
     # 10 duplicate_number: u64;
     # 11 sack: |selective|::Selective;
+    # 12 keep_alive: bool8;
+    # 13 keep_alive_ack: bool8;
+    # 14 keep_alive_candidates: u64;
+    # 15 keep_alive_frame: u64;
+    # 16 keep_alive_delay: Duration;
 }
 
 public machine elapsed(
@@ -79,12 +89,17 @@ public machine observe(
     history.previous = stamp;
     let header: u64 = bytes.length -| event.captured_payload;
     match {
-        event.position == |sequence|::Position::Invalid || event.position == |sequence|::Position::AfterReset -> {},
+        event.position == |sequence|::Position::Invalid || event.position == |sequence|::Position::AfterReset || stamp.packet == 0 -> {
+            history.forward.idle_disabled = true;
+            history.reverse.idle_disabled = true;
+        },
         header < 20 || header > 60 || header > bytes.length -> {
             current.options_invalid = true;
+            history.forward.idle_disabled = true;
+            history.reverse.idle_disabled = true;
         },
-        reverse -> update(@mutable current, @mutable history.reverse, @history.forward, stamp, event, @bytes[20..header]),
-        _ -> update(@mutable current, @mutable history.forward, @history.reverse, stamp, event, @bytes[20..header])
+        reverse -> update(@mutable current, @mutable history.reverse, @mutable history.forward, stamp, event, @bytes[20..header]),
+        _ -> update(@mutable current, @mutable history.forward, @mutable history.reverse, stamp, event, @bytes[20..header])
     };
     current
 }
@@ -92,7 +107,7 @@ public machine observe(
 machine update(
     current: @mutable Observation,
     sender: @mutable Sender,
-    peer: @Sender,
+    peer: @mutable Sender,
     stamp: |sequence|::Stamp,
     event: @|sequence|::Event,
     options: @[u8]
@@ -110,6 +125,8 @@ machine update(
         false -> {}
     };
     timestamps(current, sender, peer, packet, sample, ack);
+    let credible: bool8 = event.progress == |sequence|::Progress::Initial || event.progress == |sequence|::Progress::Advanced || event.progress == |sequence|::Progress::Repeated;
+    idle(current, sender, peer, stamp, event, ack, syn, credible);
     // A constant ACK number appears on ordinary payload too. Require
     // unchanged sequence and nonzero window, no data or opening/closing
     // flags, and data observed beyond the acknowledged point.
@@ -130,7 +147,6 @@ machine update(
             sender.duplicates = 0;
         }
     };
-    let credible: bool8 = event.progress == |sequence|::Progress::Initial || event.progress == |sequence|::Progress::Advanced || event.progress == |sequence|::Progress::Repeated;
     sender.latest = match sender.last_ack != 0 && credible {
         true -> stamp,
         false -> |sequence|::Stamp { .. }
@@ -147,6 +163,75 @@ machine update(
             sender.carries_data = true;
         },
         _ -> {}
+    };
+}
+
+// Classify only empty, unchanged-window ACKs after a full handshake.
+// Pure ACKs occupy no sequence space. Keep the confirmed right edge
+// separately so that a probe cannot move the next expected byte back.
+machine idle(
+    current: @mutable Observation,
+    sender: @mutable Sender,
+    peer: @mutable Sender,
+    stamp: |sequence|::Stamp,
+    event: @|sequence|::Event,
+    ack: bool8,
+    syn: bool8,
+    credible: bool8
+) {
+    let closed: bool8 = (event.flags & (|tcp|::RST | |tcp|::FIN)) != 0;
+    let opening: bool8 = syn && !sender.saw_syn && event.declared_payload == 0 && (ack == peer.saw_syn) && (!ack || event.acknowledgment == peer.expected_sequence);
+    let established: bool8 = !syn && ack && credible && sender.saw_syn && peer.saw_syn && event.analysis.factor != 0;
+    let caught_up: bool8 = sender.saw_ack && peer.saw_ack && sender.acknowledgment == peer.expected_sequence && peer.acknowledgment == sender.expected_sequence;
+    let empty: bool8 = event.flags == |tcp|::ACK && event.declared_payload == 0 && event.acknowledgment == peer.expected_sequence;
+    let previous: bool8 = event.sequence +% 1 == sender.expected_sequence;
+    let eligible: bool8 = empty && caught_up && current.sack.count == 0 && event.window == sender.window && sender.window != 0 && peer.window != 0;
+    match {
+        sender.idle_disabled || peer.idle_disabled -> {},
+        current.options_invalid || closed || (!opening && !established) -> {
+            sender.idle_disabled = true;
+        },
+        opening -> {
+            sender.saw_syn = true;
+            sender.saw_ack = ack;
+            sender.expected_sequence = event.next;
+        },
+        eligible && previous -> {
+            sender.pending_probes = sender.pending_probes +| 1;
+            current.keep_alive = true;
+            current.keep_alive_candidates = sender.pending_probes;
+        },
+        event.sequence == sender.expected_sequence -> {
+            match eligible && peer.pending_probes != 0 {
+                true -> {
+                    current.keep_alive_ack = true;
+                    current.keep_alive_candidates = peer.pending_probes;
+                    // Repeated probes have identical sequence numbers.
+                    // An ACK cannot identify which instance it answers.
+                    match peer.pending_probes == 1 && peer.latest.packet != 0 {
+                        true -> {
+                            current.keep_alive_frame = peer.latest.packet;
+                            current.keep_alive_delay = elapsed(peer.latest, stamp);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            peer.pending_probes = 0;
+            sender.pending_probes = 0;
+            sender.saw_ack = true;
+            sender.expected_sequence = event.next;
+        },
+        empty && previous && peer.window == 0 -> {
+            // Linux can send this shape as a zero-window check.
+            sender.pending_probes = 0;
+            peer.pending_probes = 0;
+        },
+        _ -> {
+            // Do not bridge gaps, overlapping payloads or stray ACKs.
+            sender.idle_disabled = true;
+        }
     };
 }
 
