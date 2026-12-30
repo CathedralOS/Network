@@ -1,0 +1,245 @@
+// Observe a clear Git v2 upload-pack exchange, one packet line at a
+// time. Match only fixed markers. Paths, agent strings, refs, object
+// IDs and pack contents never enter decoder state or evidence.
+use {network_git}/packet_line.omg as line;
+use {network_dissector}/tcp.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const LENGTH: u16 = 1;
+public const PACKET_TYPE: u16 = 2;
+public const PAYLOAD_LENGTH: u16 = 3;
+public const VERSION: u16 = 4;
+public const SERVICE: u16 = 5;
+public const COMMAND: u16 = 6;
+public const PACKFILE: u16 = 7;
+public const SIDEBAND: u16 = 8;
+public const SIDEBAND_LENGTH: u16 = 9;
+
+data Phase [copy] {
+    case Greeting;
+    case Start;
+    case Lines;
+    case Pack;
+}
+
+data Markers {
+    service: bool8;
+    version: bool8;
+    command: bool8;
+    refs: bool8;
+    fetch: bool8;
+    packfile: bool8;
+    channel: u8;
+}
+
+public data State {
+    reader: |line|::Reader;
+    phase: Phase;
+    markers: Markers;
+}
+
+public Lines satisfies |tcp|::Decoder<State> {
+    machine schema(
+    ) -> |tcp|::Schema
+        reaches none
+    {
+        |tcp|::Schema {
+            version: |tcp|::VERSION,
+            fields: SIDEBAND_LENGTH,
+            maximum: |line|::MAX_LINE
+        }
+    }
+
+    machine read(
+        state: @mutable State,
+        context: |tcp|::Context,
+        bytes: @[u8]
+    ) -> |tcp|::Step
+        reaches none
+    {
+        transition {
+            context.prefix != state.reader.length -> |tcp|::Step { status: |tcp|::Status::Invalid, .. },
+            _ -> decode(state, context, bytes)
+        }
+    }
+}
+
+machine decode(
+    state: @mutable State,
+    context: |tcp|::Context,
+    bytes: @[u8]
+) -> |tcp|::Step {
+    let item: |line|::Line = |line|::next(@mutable state.reader, bytes);
+    let encoded: u64 = match item.status == |line|::Status::Complete {
+        true -> item.encoded,
+        false -> state.reader.encoded
+    };
+    let end: u64 = context.prefix +| item.consumed;
+    match context.prefix == 0 {
+        true -> {
+            state.markers = Markers {
+                service: true,
+                version: true,
+                command: true,
+                refs: true,
+                fetch: true,
+                packfile: true,
+                ..
+            };
+        },
+        false -> {}
+    };
+    match item.consumed <= bytes.length && end > 4 {
+        true -> inspect(@mutable state.markers, state.phase, context, encoded, @bytes[..item.consumed]),
+        false -> {}
+    };
+    transition item.status {
+        |line|::Status::Limit -> |tcp|::Step { status: |tcp|::Status::Limit, .. },
+        |line|::Status::Invalid -> |tcp|::Step { status: |tcp|::Status::Invalid, .. },
+        |line|::Status::More -> |tcp|::Step { status: |tcp|::Status::More, consumed: item.consumed, .. },
+        |line|::Status::Complete -> publish(state, context.client, item)
+    }
+}
+
+// Compare only the intersection between a literal's message-relative
+// span and the bytes supplied on this call. Remember just the result.
+machine agrees(
+    prefix: u64,
+    bytes: @[u8],
+    offset: u64,
+    literal: @[u8]
+) -> bool8 {
+    let start: u64 = offset -| prefix;
+    let skip: u64 = prefix -| offset;
+    let amount: u64 = match bytes.length -| start <= literal.length -| skip {
+        true -> bytes.length -| start,
+        false -> literal.length -| skip
+    };
+    let stop: u64 = start +| amount;
+    let last: u64 = skip +| amount;
+    transition {
+        amount == 0 -> true,
+        start > stop || stop > bytes.length || skip > last || last > literal.length -> false,
+        _ -> |slice|::bytes_equal(@bytes[start..stop], @literal[skip..last])
+    }
+}
+
+machine text(
+    prefix: u64,
+    bytes: @[u8],
+    encoded: u64,
+    literal: @[u8]
+) -> bool8 {
+    let end: u64 = 4 +| literal.length;
+    agrees(prefix, bytes, 4, literal) && (encoded == end || (encoded == end +| 1 && agrees(prefix, bytes, end, "\n")))
+}
+
+machine inspect(
+    markers: @mutable Markers,
+    phase: Phase,
+    context: |tcp|::Context,
+    encoded: u64,
+    bytes: @[u8]
+) {
+    let prefix: u64 = context.prefix;
+    let channel: u64 = 4 -| prefix;
+    match {
+        phase == Phase::Greeting && context.client -> {
+            markers.service = markers.service && encoded >= 33 && agrees(prefix, bytes, 4, "git-upload-pack ") && agrees(
+                prefix,
+                bytes,
+                encoded -| 12,
+                "\x00\x00version=2\x00"
+            );
+        },
+        phase == Phase::Greeting -> {
+            markers.version = markers.version && text(prefix, bytes, encoded, "version 2");
+        },
+        phase == Phase::Start && context.client -> {
+            markers.command = markers.command && encoded > 12 && agrees(prefix, bytes, 4, "command=");
+            markers.refs = markers.refs && text(prefix, bytes, encoded, "command=ls-refs");
+            markers.fetch = markers.fetch && text(prefix, bytes, encoded, "command=fetch");
+        },
+        phase == Phase::Start -> {
+            markers.packfile = markers.packfile && text(prefix, bytes, encoded, "packfile");
+        },
+        phase == Phase::Pack && prefix <= 4 && channel < bytes.length && bytes[channel] >= 1 && bytes[channel] <= 3 -> {
+            markers.channel = bytes[channel];
+        },
+        _ -> {}
+    };
+}
+
+machine publish(
+    state: @mutable State,
+    client: bool8,
+    item: |line|::Line
+) -> |tcp|::Step {
+    let data: bool8 = item.kind == |line|::Kind::Data;
+    let greeting: bool8 = state.phase == Phase::Greeting;
+    let accepted: bool8 = match client {
+        true -> state.markers.service,
+        false -> state.markers.version
+    };
+    let invalid: bool8 = greeting && (!data || item.payload == 0 || !accepted);
+    transition {
+        invalid -> |tcp|::Step { status: |tcp|::Status::Unsupported, .. },
+        !data -> control(state, client, item),
+        state.phase == Phase::Pack && state.markers.channel == 0 -> |tcp|::Step { status: |tcp|::Status::Invalid, .. },
+        _ -> describe(state, client, item)
+    }
+}
+
+machine control(
+    state: @mutable State,
+    client: bool8,
+    item: |line|::Line
+) -> |tcp|::Step {
+    // Delimiters separate client arguments from capabilities, and server
+    // response sections from one another.
+    state.phase = match client && item.kind == |line|::Kind::Delimiter {
+        true -> Phase::Lines,
+        false -> Phase::Start
+    };
+    mutable step: |tcp|::Step = |tcp|::Step { status: |tcp|::Status::Message, consumed: item.consumed, .. };
+    |tcp|::add(@mutable step, PACKET_TYPE, 0, 4, item.encoded);
+    step
+}
+
+machine describe(
+    state: @mutable State,
+    client: bool8,
+    item: |line|::Line
+) -> |tcp|::Step {
+    mutable step: |tcp|::Step = |tcp|::Step { status: |tcp|::Status::Message, consumed: item.consumed, .. };
+    |tcp|::add(@mutable step, LENGTH, 0, 4, item.encoded);
+    |tcp|::add(@mutable step, PAYLOAD_LENGTH, 0, 4, item.payload);
+    let phase: Phase = state.phase;
+    state.phase = Phase::Lines;
+    match {
+        phase == Phase::Greeting && client -> {
+            |tcp|::add(@mutable step, SERVICE, 4, 15, 1);
+            state.phase = Phase::Start;
+        },
+        phase == Phase::Greeting -> |tcp|::add(@mutable step, VERSION, 12, 1, 2),
+        phase == Phase::Start && client && item.payload > 8 && state.markers.command -> {
+            let command: u64 = match {
+                state.markers.refs -> 1,
+                state.markers.fetch -> 2,
+                _ -> 0
+            };
+            |tcp|::add(@mutable step, COMMAND, 12, item.payload -| 8, command);
+        },
+        phase == Phase::Start && !client && item.payload != 0 && state.markers.packfile -> {
+            |tcp|::add(@mutable step, PACKFILE, 4, 8, 1);
+            state.phase = Phase::Pack;
+        },
+        phase == Phase::Pack -> {
+            |tcp|::add(@mutable step, SIDEBAND, 4, 1, state.markers.channel as u64);
+            |tcp|::add(@mutable step, SIDEBAND_LENGTH, 0, 4, item.payload -| 1);
+            state.phase = Phase::Pack;
+        },
+        _ -> {}
+    };
+    step
+}
