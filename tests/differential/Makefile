@@ -305,6 +305,7 @@ include tests/differential/metadata.mk
 compare: metadata
 
 include tests/differential/query.mk
+include tests/differential/payloads.mk
 
 .PHONY: tcp-windows
 compare: tcp-windows

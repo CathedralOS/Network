@@ -26,6 +26,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Read annotations or drop counts, compare files, or write a subset | `--metadata`, `--compare`, `--capture` | [Capture files](guides/captures.md) |
 | Trace protocol spans or reconstruct fragments | `--tree`, `--reassemble` | [Packets](guides/packets.md) |
 | Match addresses, bytes and field comparisons, or export columns | `--where`, `--tsv` | [Filters and fields](guides/filters.md) |
+| Export captured bytes for a frame or transport payload | `--tsv frame.bytes`, `--tsv tcp.payload`, `--tsv udp.payload` | [Hexadecimal bytes](guides/filters.md#export-captured-bytes) |
 | Count packets, endpoints or values | `--stats`, `--interval`, `--endpoints`, `--dns`, `--values` | [Statistics](guides/statistics.md) |
 | Trace a DNS reply to a possible TCP connection | `--joins` | [DNS and handshake timing](guides/joins.md) |
 | Identify a conversation or examine loss and retransmission | `--conversations`, `--follow FIRST` | [TCP and UDP conversations](guides/tcp.md) |

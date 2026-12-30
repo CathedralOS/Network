@@ -11,6 +11,7 @@ It recognizes the mode, validates its arguments and chooses a scan.
 | `--decode` | `decode` checks the protocol and port | [Stream dispatch](events.omg) and [event adapters](events/README.md) |
 | `--metadata` or `--capture` | `scan` keeps the original record | [Annotations](annotations.omg) or [capture output](capture.omg) |
 | `--where` | `filtered` compiles the [expression](../../../analysis/query/display.omg) | [Flow context](selection.omg) and the [selected columns](../../../analysis/query/projection.omg) |
+| `--tsv tcp.payload` or another byte column | [Projection](../../../analysis/query/projection.omg) marks explicit byte export | [Captured ranges](../../../analysis/query/contains.omg) and [streamed hex cells](payloads.omg) |
 | A packet completes | `emit` requests a packet report or protocol tree | [Field interpretation](../../../analysis/packet/) and [row output](../output.omg) |
 | `--reassemble` | `emit` hands off fragments before display selection | [Fragment domains and expiry](fragments.omg) |
 | `--stats` or `--interval` | `emit` updates [statistics](../../../analysis/statistics/) | [Protocol counts](statistics.omg) or [time intervals](interval.omg) |

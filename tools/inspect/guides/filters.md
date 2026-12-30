@@ -5,6 +5,7 @@
 [Query compilation](../../../analysis/query/) decides which rows match. [Projection](../../../analysis/query/projection.omg) decides which fields each row contains. Run commands from the Network root.
 
 - [Packet fields and output](#packet-fields-and-output)
+- [Export captured bytes](#export-captured-bytes)
 - [Protocol and endpoint filters](#protocol-and-endpoint-filters)
 - [Combining typed filters](#combining-typed-filters)
 - [Select packets by conversation](#select-packets-by-conversation)
@@ -59,6 +60,43 @@ Example output for the filtered synthetic query in [tests.omg](../tests.omg)
 Packet numbers begin at one in file order. Section and interface IDs begin at zero. The packet starts at the top-level file offset. Each field gives its frame-relative offset and number of bytes. For the example, the DNS transaction ID occupies file bytes 82 and 83. A derived field can point to its contributing bytes. Numeric field values and 64-bit timestamps are decimal strings to preserve precision across JSON runtimes. Time is null for untimed packets. Units and offsets follow the [record model](../../../analysis/capture/pcap/README.md).
 
 Packet status describes the [dissector](../../../analysis/packet/inspect.omg) result. For example, `ok` permits a reported bad IPv4 checksum. `dns_by_port` records whether port-based dispatch selected DNS. Ordinary output contains no raw payload bytes or strings from the capture. Addresses and other decoded metadata can still be sensitive.
+
+## Export captured bytes
+
+**Use only on authorized captures.** A raw column can disclose credentials,
+addresses or application content. A byte search or presence test alone
+keeps the bytes out of output. To export them, name the column explicitly
+in `--tsv`. Neither JSON field selection nor `--values` accepts these
+columns.
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --tsv udp.dst_port,udp.payload --where 'udp.payload && udp.dst_port=53'
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --tsv frame.captured,tcp.payload --where 'tcp.payload contains "GET "'
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --tsv dns.response_to,tcp.payload --where dns.response_to
+```
+
+The first command selects packet 1. Its payload starts with DNS ID
+`1234`. The second selects packets 4 and 8, whose payloads start with
+`47455420`. The last command exports the original TCP payload for each
+packet that completed a matching DNS response.
+
+| Column | Bytes available |
+| --- | --- |
+| `frame.bytes` | All captured frame bytes, including link headers and padding |
+| `tcp.payload` | Captured TCP data after a complete header and options |
+| `udp.payload` | Captured UDP data after the eight-byte header, within the UDP length |
+
+Cells use lowercase hexadecimal with two digits per byte. An empty cell
+means there are no captured bytes in that range. A bare field in
+`--where` selects a nonempty range. Use `frame.truncated` to distinguish
+a shortened capture. Include `frame.length` and `frame.captured` for
+original and recorded sizes.
+
+On [stream events](events.md) the bytes come from the original completion
+frame. Multiple events can share that frame. Use [TCP follow](tcp.md)
+for reconstructed streams. Large cells are streamed through a bounded
+buffer. Check the exit status before using output, since a failed write
+can leave an incomplete row.
 
 ## Protocol and endpoint filters
 

@@ -186,7 +186,14 @@ occurrences. Metadata has no wire coordinates.
 
 Supply the same context to `display.metadata` and `display.matches_in`.
 If either `Columns.flows` or `Program.flows` is true, track flows before
-filtering and share the resulting observation. See [the inspector](../../tools/inspect/README.md#metadata-and-span-columns).
+filtering and share the resulting observation. See [the inspector](../../tools/inspect/guides/filters.md#metadata-and-span-columns).
+
+Explicit TSV columns `frame.bytes`, `tcp.payload` and `udp.payload` set
+`Columns.bytes`. Use [contains.span](contains.omg) with the selected
+`detail.byte_scope`, packet report and frame length to recover a checked
+frame-relative range. A bare name in a predicate tests for nonempty
+bytes. Only the [byte export view](../../tools/inspect/views/payloads.omg)
+renders their contents. The catalog marks all three as sensitive.
 
 `projection.frequency(name)` selects one integer column for a value
 distribution. Wire occurrences, attributes, frame metadata, flows and
