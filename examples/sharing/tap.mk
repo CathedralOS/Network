@@ -88,7 +88,7 @@ run:
 	    elif test "$${DOWNLOAD:-0}" = 1; then
 	        test "$${DNS_TTL:-0}:$${DNS_TCP:-0}:$${UPLOAD:-0}" = 0:0:0
 	        export http_profile=resources/download
-	        if test "$${RESUME:-0}" = 1; then modes=(ranges replacement)
+	        if test "$${RESUME:-0}" = 1; then modes=(ranges replacement changed)
 	        else modes=(ranges replacement missing); fi
 	    elif test "$${UPLOAD:-0}" = 1; then
 	        test "$${DNS_TTL:-0}" = 0 && test "$${DNS_TCP:-0}" = 0 || exit 1

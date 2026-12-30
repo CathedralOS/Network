@@ -26,19 +26,36 @@ prepare:
 	printf 'changed!' >site/changed.bin
 	touch -d @1700000010 site/changed.bin
 	case "$$MODE" in
-	    ranges|missing) echo 'default /original.bin;' >choice.conf;;
+	    ranges|missing|changed) echo 'default /original.bin;' >choice.conf;;
 	    replacement) echo 'default /changed.bin;' >choice.conf;;
 	    *) exit 1;;
 	esac
 	if test "$$MODE" = missing; then echo 'etag off;' >validator.conf
 	else echo 'etag on;' >validator.conf; fi
+	: >invalid.conf
+	if test "$$MODE" = changed; then
+	    # A deliberately inconsistent peer. Keep the 206 and exact
+	    # range but return a different strong tag on the resumed GET.
+	    echo 'if ($$http_if_range != "") { return 418; }' >>validator.conf
+	    {
+	        echo 'error_page 418 = @changed;'
+	        echo 'location @changed {'
+	        printf '    set $$part "'
+	        printf 'Q%.0s' {1..512}
+	        echo '";'
+	        echo '    add_header Content-Range "bytes 4096-8191/16421";'
+	        echo '    add_header ETag "\"6553f100-4026\"";'
+	        echo '    return 206 "$$part$$part$$part$$part$$part$$part$$part$$part";'
+	        echo '}'
+	    } >invalid.conf
+	fi
 
 include $(NETWORK)/examples/streams/capture.mk
 
 define evidence
 	case "$$mode" in
 	    ranges) count=5; status=0;;
-	    replacement) count=2; status=66;;
+	    replacement|changed) count=2; status=66;;
 	    missing) count=1; status=65;;
 	    *) exit 1;;
 	esac
@@ -68,6 +85,13 @@ define evidence
 	done >"$$summary.expected"
 	{ od -An -tx1 -v "$$summary.expected"|tr -d ' \n'; echo; } | cmp - "$$summary.requests.hex"
 	follow() { timeout 15 "$$inspect" "$$capture" --follow "$$@" </dev/null; }
+	incomplete() {
+	    local result=0
+	    follow "$$1" --large --object 1 >"$$summary.refusal" 2>"$$summary.error" || result=$$?
+	    test "$$result" = 9
+	    test ! -s "$$summary.refusal"
+	    grep -q 'incomplete or conflicting' "$$summary.error"
+	}
 	follow "$$asset" --raw-a >"$$summary.asset"
 	printf 'GET /asset HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n' | cmp - "$$summary.asset"
 	follow "$$asset" --object 1 >"$$summary.concurrent"
@@ -75,11 +99,14 @@ define evidence
 	if test "$$resume" = 1; then
 	    read -r original resumed first_write first_read <"$$summary.prefix"
 	    test "$$resumed" = "$$page"
+	    incomplete "$$original"
 	    timeout 10 "$$inspect" "$$capture" --decode http 18184 --tsv http.request.method,http.response.code,http.content_length \
 	        --where 'tcp.port=41911 || tcp.port=41912' </dev/null >"$$summary.http"
 	    if test "$$mode" = ranges; then
 	        for part in {1..4}; do follow "$$page" --large --object "$$part"; done >"$$summary.suffix"
 	        representation | tail -c +4097 | cmp - "$$summary.suffix"
+	    else
+	        incomplete "$$resumed"
 	    fi
 	elif test "$$mode" = ranges; then
 	    follow "$$page" --large --raw-a | cmp - "$$summary.expected"
@@ -88,11 +115,7 @@ define evidence
 	    representation | cmp - "$$summary.download"
 	else
 	    # Reset streams are ineligible for complete object export.
-	    result=0
-	    follow "$$page" --large --object 1 >"$$summary.refusal" 2>"$$summary.error" || result=$$?
-	    test "$$result" = 9
-	    test ! -s "$$summary.refusal"
-	    grep -q 'incomplete or conflicting' "$$summary.error"
+	    incomplete "$$page"
 	    timeout 10 "$$inspect" "$$capture" --decode http 18184 --tsv http.request.method,http.response.code,http.content_length \
 	        --where 'tcp.port=41911' </dev/null >"$$summary.http"
 	fi
@@ -145,12 +168,12 @@ verify:
 	    /^Network resuming download/ {if (parts!=1) bad=1; resumes++}
 	    /^Network HTTP resets / {if ($$4!=(mode=="ranges" ? 0 : 1)) bad=1; resets++}
 	    /^Network resource waits / {if ($$8>0 && $$10>0) overlap++}
-	    END {exit bad || parts!=(mode=="ranges" ? 5 : mode=="replacement" ? 1 : 0) ||
+	    END {exit bad || parts!=(mode=="ranges" ? 5 : mode=="missing" ? 0 : 1) ||
 	        resumes!=((resume || mode=="missing") ? 0 : 1) || resets!=1 || overlap!=1}
 	' "$$mode.log"
 	case "$$mode" in
 	    ranges) grep -aFq 'Network HTTP service released two orderly connections' "$$mode.log";;
-	    replacement) grep -aFq 'Network refused replacement and kept 4096 bytes' "$$mode.log";;
+	    replacement|changed) grep -aFq 'Network refused replacement and kept 4096 bytes' "$$mode.log";;
 	    missing) grep -aFq 'Network refused interval without strong validator' "$$mode.log";;
 	esac
 	if test "$$mode" != ranges; then
@@ -173,6 +196,7 @@ verify:
 	        if test "$$mode:$$part" = replacement:2; then
 	            code=200; size=8; interval=-; tag='\x226553f10a-8\x22'
 	        fi
+	        if test "$$mode:$$part" = changed:2; then tag='\x226553f100-4026\x22'; fi
 	        port=41911
 	        request=$$part
 	        if test "$$resume" = 1 && test "$$part" -gt 1; then port=41912; request=$$((part-1)); fi
@@ -195,6 +219,16 @@ replay:
 	            gzip -dc "$(APP)/$$prefix$$mode-$$family.pcap.gz" >"$$capture"
 	            $(evidence)
 	        done
+	    done
+	done
+	resume=1
+	sized=1
+	for family in 4 6; do
+	    for mode in ranges replacement changed; do
+	        summary="build/guest-download-resume-$$mode-$$family"
+	        capture="$$summary.pcap"
+	        gzip -dc "$(APP)/resume-$$mode-$$family.pcap.gz" >"$$capture"
+	        $(evidence)
 	    done
 	done
 	# One repeated server segment crossed the client reset. The late
