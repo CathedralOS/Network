@@ -218,3 +218,13 @@ can match the two different tags. Missing fields never match a set.
 Membership compiles to one comparison per item plus one OR for each
 additional item. The existing 32-instruction and four-hostname limits
 still apply, so a standalone numeric set can contain up to 16 items.
+
+## Stream fields
+
+`observed.omg` defines optional values from a single completed stream
+event. Supply them in `display.Context.observed` with the packet and
+capture metadata for the event's final byte. Check `Program.scope` and
+`Columns.scope` before execution. Zero works everywhere. A nonzero bit
+requires the associated dissector. Event names have no packet field ID,
+occurrence index or frame-relative offset. A present false flag equals
+zero. Absent values fail comparisons, including inequality.

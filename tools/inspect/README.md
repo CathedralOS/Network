@@ -620,6 +620,55 @@ three distinct extension headers. Layer names and either-endpoint aliases
 are [display predicates](../../analysis/query/README.md#protocol-presence-and-either-endpoint).
 Use `--fields` for numeric projection names.
 
+## Query TLS across conversations
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --where 'tls.handshake.type=1 && tls.handshake.alpn_h2=true'
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --tsv tcp.stream,tls.handshake.type,tls.handshake.length,tls.handshake.ciphersuite --where 'tls.handshake.type in {1,2}'
+```
+
+`--decode tls PORT` examines TCP conversations with either endpoint on
+the specified port, in one pass. Select a port from 1 to 65535. Profiles
+are explicit. The normal packet reports and `--fields` stay independent.
+Discover derived columns in `--filters` under `"scope":"tls"`.
+
+Each complete outer record supplies one event. A packet can complete many
+records. The packet number, timestamp, TCP fields and byte searches refer
+to the completing packet. `tls.record.start_packet` identifies the first
+header byte. Record numbers start at one per direction, offsets start at
+zero, lengths omit the five-byte header and versions are the legacy
+header values. Filters run after dissection and preserve the original
+`tcp.stream`, `flow.first` and `flow.reverse` assignments.
+
+When the first records carry an observable ClientHello or ServerHello,
+the completing event exposes the first hello's type, length excluding
+its four-byte header, legacy version, counts and flags. Only ServerHello
+reports a selected ciphersuite. The offered version flags reflect explicit
+supported_versions entries. Use `tls.handshake.start_packet` and
+`tls.handshake.records` for a hello spanning multiple records. Status 1
+means parsed, 2 needs another record, 3 invalid, 4 limited, 5 another
+message. Later handshakes and encrypted contents are outside this view.
+No names, certificates, keys or raw payloads are exported.
+
+JSON Lines ends with an unfiltered `tls_summary` including the selected
+event count and per-direction outcomes. TSV emits selected rows only.
+Check the JSON summary for evidence gaps. The streaming decoder needs a
+SYN in each direction and contiguous payload sequence numbers. It stops
+that direction at gaps, retransmitted or overlapping data, short captures,
+invalid or unsupported record headers. Reset ends both active directions.
+Open means no FIN at a record boundary. Partial means an unfinished
+record or hello. Earlier events remain visible. For reordering within
+the [bounded follow limits](#longer-tls-and-http2-streams), try
+`--follow FIRST --full --tls`.
+
+Storage covers 4096 TCP/UDP conversations across all ports with the same
+interface and VLAN scoping as flow filters. Up to 64 first hellos may be
+pending at once, each bounded by 4096 bytes and 32 records. Table or
+hello limits cause exit 4 after any available evidence. Outer records
+use the unknown TLS profile and stream past payloads without retaining
+them. The [capture benchmark](../../benchmarks/capture/) exercises one
+direction beyond 4 GiB.
+
 ## Visible TLS handshake metadata
 
 Run `build/inspect/inspect tools/inspect/fixtures/hello.pcap --follow 1 --tls`

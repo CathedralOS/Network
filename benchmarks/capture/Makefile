@@ -185,3 +185,9 @@ records: programs
 	jq -r 'select(.kind=="tls") | [.end_packet,.payload] | @tsv' build/bulk-tls.jsonl >build/bulk-tls.actual
 	test "$$(wc -l <build/bulk-tls.reference)" = 1024
 	diff -u build/bulk-tls.reference build/bulk-tls.actual
+	ulimit -s 6144 && $(INSPECT) build/bulk-tls.pcap --decode tls 443 --tsv tls.record.length | tail -n+2 | diff -u build/bulk-tls.reference -
+	ulimit -s 6144 && $(GENERATE) T </dev/null | $(INSPECT) /dev/stdin --decode tls 443 --where 'tls.record.number>=130816' | jq -es 'length==2 and .[0].packet==8193 and .[0]["tls.record.offset"]==133954560 and .[1].records==130816 and .[1].fin==2'
+
+.PHONY: large-records
+large-records: programs
+	ulimit -s 6144 && $(GENERATE) g </dev/null | $(INSPECT) /dev/stdin --decode tls 443 --where 'tls.record.offset>=4303322112' | jq -es 'length==2 and .[0].packet==263169 and .[0]["tls.record.number"]==4202464 and .[1].records==4202464 and .[1].fin==2'
