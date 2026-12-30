@@ -66,30 +66,40 @@ check:
 	"$${object[@]}" 'web.response.request_path=/replace' >/dev/full 2>/dev/null || status=$$?
 	test "$$status" = 6
 
-# Optional Linux test. Delay the last nonempty positioned read of a
-# disposable input after the selected connection has already been
-# verified. Replace one unrelated byte in the final section.
+# Optional Linux test. Delay a positioned read of a disposable file.
+# Change a byte in the final unrelated section during preflight,
+# then separately force a mismatch on the first body cache refill.
 .PHONY: change
 change:
 	ulimit -s 4096
 	dir=$$(mktemp -d "$(DIR)/change.XXXXXXXX")
 	trap 'rm -rf "$$dir"' EXIT
-	for section in {1..8}; do cat "$(DIR)/mixed"; done >"$$dir/input"
+	for section in {1..8}; do cat "$(DIR)/mixed"; done >"$$dir/original"
+	cp "$$dir/original" "$$dir/input"
 	export_body=($(INSPECT) "$$dir/input" --decode web 38080,38084 --object --where 'flow.first=1 && web.exchange_id=1')
 	timeout 15 strace -e trace=pread64 -o "$$dir/first.trace" "$${export_body[@]}" >"$$dir/control"
 	printf 'first\n' | cmp - "$$dir/control"
-	last=$$(awk '/^pread64/ { ++calls; if ($$NF+0>0) last=calls } END { print last }' "$$dir/first.trace")
-	test "$$last" -ge 6
-	timeout 15 strace -e trace=pread64 -e inject=pread64:delay_enter=2s:when=$$last \
-		-o "$$dir/second.trace" "$${export_body[@]}" >"$$dir/output" 2>"$$dir/diagnostic" &
-	process=$$!
-	for attempt in {1..300}; do
-		if test -f "$$dir/second.trace" && test "$$(grep -c '^pread64.* = ' "$$dir/second.trace" || true)" -ge $$((last-1)); then break; fi
-		sleep 0.01
+	length=$$(stat -c%s "$$dir/input")
+	preflight=$$(awk -v extent="$$length" '/^pread64/ { ++calls; if ($$NF+0>0 && $$(NF-2)+$$NF==extent) last=calls } END { print last }' "$$dir/first.trace")
+	refill=$$(awk '/^pread64/ { ++calls; if ($$NF+0>0) last=calls } END { print last }' "$$dir/first.trace")
+	test "$$preflight" -ge 6
+	test "$$refill" -gt "$$preflight"
+	for call in "$$preflight" "$$refill"; do
+		seek=$$((length-1))
+		if test "$$call" = "$$refill"; then seek=0; fi
+		cp "$$dir/original" "$$dir/input"
+		trace="$$dir/$$call.trace"
+		timeout 15 strace -e trace=pread64 -e inject=pread64:delay_enter=2s:when=$$call \
+			-o "$$trace" "$${export_body[@]}" >"$$dir/output" 2>"$$dir/diagnostic" &
+		process=$$!
+		for attempt in {1..300}; do
+			if test -f "$$trace" && test "$$(grep -c '^pread64.* = ' "$$trace" || true)" -ge $$((call-1)); then break; fi
+			sleep 0.01
+		done
+		printf '\376' | dd of="$$dir/input" bs=1 seek="$$seek" conv=notrunc status=none
+		status=0
+		wait "$$process" || status=$$?
+		test "$$status" = 18
+		grep -q 'capture changed' "$$dir/diagnostic"
+		test ! -s "$$dir/output"
 	done
-	printf '\376' | dd of="$$dir/input" bs=1 seek=$$(($$(stat -c%s "$$dir/input")-1)) conv=notrunc status=none
-	status=0
-	wait "$$process" || status=$$?
-	test "$$status" = 18
-	grep -q 'capture changed' "$$dir/diagnostic"
-	test ! -s "$$dir/output"

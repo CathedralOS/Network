@@ -335,8 +335,9 @@ gaps or decoding failures.
 Use a stable seekable file and a separate output path. Two scans use
 the same open descriptor. The first records matching slots plus a
 SHA-256 digest for each read. The second checks each read before parsing
-and writing. This mode reserves another 3,276,800 bytes for a bit per
-possible flow and 65,536 read checks. Each read fills the remaining
+and writing. The selection reserves about 4.13 MiB of virtual
+memory for a bit per possible flow, 65,536 read checks and a 1 MiB
+cache touched only for [filtered object export](objects.md#export-by-transfer-filter). Each read fills the remaining
 space in a 1 MiB window, so the exact file limit depends on record
 boundaries. The normal flow and decoder limits apply. Only the TCP
 profile accepts [`--flows`](filters.md#size-the-flow-index).
