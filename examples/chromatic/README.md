@@ -65,7 +65,7 @@ fixtures, see its [hosted target](https://github.com/CathedralOS/Chromatic/blob/
 ## Check without a guest
 
 Use Network's pinned Omega, a sibling Cathedral checkout at
-`65172782ec4fe021eda8d824b36bb743a72b5d00` and Git with SHA-256
+`cca8bf49a568db15db102940f8e359f5017e2a3a` and Git with SHA-256
 repository support. From the Network root, create a separate sibling
 Chromatic checkout once.
 
@@ -95,7 +95,7 @@ revision and archives its committed sources.
 ## Boot with isolated peers
 
 Follow [the guest procedure](../cathedral/README.md#build-the-kernel)
-through the kernel and host utility builds. Add nginx, GNU touch and TShark to
+through the kernel smoke test. Add nginx, GNU touch and TShark to
 `PATH`. For an extracted nginx, export `NGINX_BIN` with its absolute path.
 The Chromatic checkout stays beside Network.
 

@@ -76,7 +76,7 @@ check the staged entry and native/Psi tests.
 make -f examples/cathedral/Makefile check GUEST=sharing
 ```
 
-Prepare the separate [guest toolchain and kernel](../cathedral/README.md#build-the-kernel).
+Prepare the [guest toolchain and kernel](../cathedral/README.md#build-the-kernel).
 Install nginx and TShark. Set `NGINX_BIN` if necessary. From the same
 shell run the private QEMU boots.
 
@@ -170,7 +170,7 @@ The build and manifest digests were rechecked after all nine boots.
 used Cathedral `65172782ec4fe021eda8d824b36bb743a72b5d00`,
 the guest Omega compiler and library at
 `e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2`, and
-[the historical host utilities](../cathedral/README.md#build-the-kernel)
+[the historical host utilities](https://github.com/CathedralOS/Network/blob/9267b6dd1bc05144897f80a12477699d733965a1/examples/cathedral/README.md#build-the-kernel)
 from Cathedral `9594cd9f30395574b0c4a4ab8cbbe67e22373b6e`.
 The verification host ran nginx 1.26.3, dnsmasq 2.91, TShark 4.4.19
 and [the window-aware inspector](https://github.com/CathedralOS/Network/commit/b26864d91cb3ded89beca4f1aa8811b1319aaf74).

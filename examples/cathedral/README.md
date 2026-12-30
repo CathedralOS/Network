@@ -70,14 +70,16 @@ the guest captures. The [sample check](Makefile) exports just the
 required Cathedral packages at the sibling's HEAD to a temporary directory,
 creates a detached snapshot there and runs `--check --verify` on the staged
 app. It does not change the source checkout. CI checks Cathedral revision
-`65172782ec4fe021eda8d824b36bb743a72b5d00` this way. CI also checks
-the direct sibling build and runs Cathedral's broker tests. Use the
+`cca8bf49a568db15db102940f8e359f5017e2a3a` this way. CI also checks
+the direct sibling build, runs Cathedral's broker tests and builds all
+six host utilities and their native self-tests in a fresh archive. Use the
 same sibling names and revision for the commands below.
 
 ```bash
 timeout 180 omega --check --verify --target linux_x86_64 examples/cathedral/build.omg </dev/null
 timeout 240 omega build --compare-tests --build-dir build/cathedral-broker ../Cathedral/source/platform/services/network/build.omg </dev/null
 make -f examples/cathedral/Makefile check
+make -f examples/cathedral/Makefile check-tools
 make inspect
 make -f examples/cathedral/Makefile replay
 build/inspect/inspect examples/cathedral/allowed.pcap --follow 14 --full --http
@@ -110,105 +112,108 @@ successful transfer. Treat all exported objects as untrusted input.
 
 ## Deployment scope
 
-Keep this opt-in lab separate from your main Cathedral checkout. The
-kernel and the host packaging utilities use separate detached
-worktrees. Each guest run starts from a fresh Git archive of the
-kernel checkout. The following prerequisites apply to the pins below.
+The [staged guest](Makefile) uses a fresh export of one Cathedral
+checkout. The kernel, platform and host utilities come from that same
+commit. Network goes under `source/distribution/lab/network/Network`.
+The stage rebases only the consumer manifests to Cathedral's existing
+runtime, frame, broker, shared-page and driver types.
 
-- The [platform migration](https://github.com/CathedralOS/Cathedral/pull/1142)
-  and [control migration](https://github.com/CathedralOS/Cathedral/pull/1143)
-  supply current gate bindings, flow-tagged pages and bounded VirtIO
-  transmit on the pinned release. The driver waits for its single descriptor to
-  return and never repeats a submission with uncertain completion.
-  The staging target writes only beneath `distribution/lab/network/Network`.
-  The kernel, runtime and other platform sources stay unchanged.
-- Current kernel and component-packager tools use the newer compiler.
-  The ELF extractor, user builder, manifest, linker and bundle tool
-  still require older source syntax. Build those host utilities from
-  Cathedral 9594cd9f with their matching compiler. The new compiler
-  dropped the command-line optimization switch. [builder.patch](builder.patch)
-  removes that switch from the disposable user builder. The new app's
-  [root Build](build.omg) disables packed vector promotion and automatic
-  vectorization directly. The kernel saves legacy FXSAVE state. Check
-  the resulting user ELF for vector instructions needing extended state.
-- The component packager inventories paths beneath Cathedral's source
-  root. Stage the Network modules under `distribution/lab/network` and
-  rebase the consumer and service manifests' paths to Cathedral's existing libraries.
-  Do not mix different Frame declarations. The app depends on the
-  platform's real frame, broker, shared-page and driver types.
-- [bundle.env](bundle.env) gives each task 128 private pages, four shared
-  pages and a clock. Only the provider has device 3. The procedure
-  replaces no system launch profile and changes no kernel source.
-  [link.json](link.json) requests 96 stack pages to hold the bounded
-  socket table and the broker's own storage.
+The [platform](https://github.com/CathedralOS/Cathedral/pull/1142)
+and [control](https://github.com/CathedralOS/Cathedral/pull/1143)
+bindings support tagged pages and bounded VirtIO transmit. The driver
+waits for its descriptor to return and never repeats a submission with
+uncertain completion. [bundle.env](bundle.env) assigns each task 128
+private pages, four shared pages and a clock. Only the provider has
+device 3. [link.json](link.json) requests 96 stack pages to hold the
+socket table and the broker's storage. The sharing profile has its own
+[launch grants](../sharing/bundle.env).
+
+### Which compiler to use
+
+| Workflow | Compiler and library | Reason |
+| --- | --- | --- |
+| Build and boot the complete guest | Omega `e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2` | This revision understands the kernel's UEFI interrupt bindings. Use it for the kernel, packaging tools, guest, host HTTP peer and inspector. |
+| Check the application or package it without booting | Network's CI pin `b74e4359739bf9552b03f121240c735c51a1c224` also works | The newer compiler verifies the user entry and builds the host utilities. Its bundled interrupt module no longer exports `NoDeviceAction`, so this kernel stops in Psi generation at `TrapVector00`. |
+
+Both paths use the same [ELF, manifest and bundle utilities](https://github.com/CathedralOS/Cathedral/pull/1144),
+[linker](https://github.com/CathedralOS/Cathedral/pull/1145) and
+[user builder](https://github.com/CathedralOS/Cathedral/pull/1146).
+The explicit `build-user-root-options` command keeps its component and
+link caches separate. The [root Build](build.omg) disables selected
+packed vector promotion and automatic vectorization because the kernel
+saves FXSAVE state. The build compares the linked ELF's SHA-256 with
+its receipt and rejects vector instructions needing extended state.
+
+For earlier captures use the [historical procedure](https://github.com/CathedralOS/Network/blob/9267b6dd1bc05144897f80a12477699d733965a1/examples/cathedral/README.md#build-the-kernel)
+at Network `9267b6d`. That checkout includes the old builder patch
+and both historical toolchain pins.
 
 ## Build the kernel
 
-Use Linux x86-64, Bash, Git, Rustup and Cargo, GNU Make, tar, timeout, sed,
-objdump, iproute2, util-linux with unprivileged user and network
-namespaces, dnsmasq and QEMU with TCG, user networking and filter-dump.
-Use a combined x86-64 OVMF image. Set `QEMU`, `OVMF` and `LLVM_BIN` to
-absolute paths. The LLVM directory must contain clang and ld.lld.
-Start at Network's root with its regular compiler and library.
-Keep the same shell between the following blocks. Use a short path for
-`LAB`. The historical linker fits its receipt in 65536 bytes, including
-a component receipt that lists the absolute path of each staged input.
-A long scratch path can produce `failed to write receipt.json` after
-linking. Keep the output unpublished and start a fresh short lab under
-`/tmp` if that happens.
+Use Linux x86-64, Bash, Git, Rustup, Cargo, GNU Make, tar, timeout, sed
+and objdump. Set `LLVM_BIN` to an absolute directory containing clang
+and ld.lld. Booting also needs iproute2, util-linux with unprivileged
+user and network namespaces, dnsmasq, QEMU with TCG, user networking
+and filter-dump, and a combined x86-64 OVMF image. Set `QEMU` and
+`OVMF` to absolute paths. Keep the same shell between blocks and
+start at Network's root.
+
+The linker bounds each receipt to 65536 bytes. Component receipts
+list absolute input paths. Use a short path for `LAB`. If the linker
+reports `failed to write receipt.json`, keep that output unpublished
+and use a fresh short lab under `/tmp`.
 
 ```bash
 set -eu
 export NETWORK="$PWD"
 export LAB="$(mktemp -d)"
 export QEMU OVMF LLVM_BIN
-timeout 180 omega build --build-dir build/guest-web tests/cathedral_http/build.omg </dev/null
-timeout 180 omega build --build-dir build/inspect tools/inspect/build.omg </dev/null
 git clone https://github.com/CathedralOS/Cathedral.git "$LAB/Cathedral"
+git -C "$LAB/Cathedral" switch --detach cca8bf49a568db15db102940f8e359f5017e2a3a
 git clone https://github.com/CathedralOS/Omega.git "$LAB/Omega"
-cd "$LAB/Cathedral"
-git switch --detach 65172782ec4fe021eda8d824b36bb743a72b5d00
-git worktree add --detach "$LAB/Cathedral-tools" 9594cd9f30395574b0c4a4ab8cbbe67e22373b6e
 cd "$LAB/Omega"
 git fetch origin e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2
 git switch --detach FETCH_HEAD
-git worktree add --detach "$LAB/Omega-tools" f4935e5f8379a25ac85a0ce4865bb6d97e7358b9
 cargo build --release --locked -j2 -p omega
 export OMEGA_BIN="$LAB/Omega/target/release/omega"
 export OMEGA_LIBRARY_ROOT="$LAB/Omega/source/library"
 export PATH="$(dirname "$OMEGA_BIN"):$PATH"
-cd "$LAB/Cathedral"
-timeout 300 "$OMEGA_BIN" build --target linux_x86_64 --build-dir build/host/harness tools/boot/harness/build.omg </dev/null
-h=build/host/harness/cathedral_harness
-timeout 60 "$h" --self-test </dev/null
-timeout 1800 "$h" --boot "$PWD" "$OMEGA_BIN" linux_x86_64 smoke 120000 256 "$QEMU" "$OVMF" "$OMEGA_LIBRARY_ROOT" "$LLVM_BIN" </dev/null
 ```
 
-## Build the five host utilities
+### Package an application without booting
 
-This subshell keeps the older compiler and library together.
+With the shell above, the following command builds and tests the host
+utilities, stages the sharing application and writes its ELF, receipt
+and `esp/EFI/CATHEDRAL/BUNDLE.BIN` in a new guest work directory. It
+requires neither a kernel image nor QEMU. Replace `sharing` with
+`cathedral` for the default profile. This step is optional. The live
+test builds its own fresh bundle.
 
 ```bash
-(
-set -eu
-cd "$LAB/Omega-tools"
-cargo build --release --locked -j2 -p omega
-export OMEGA_BIN="$LAB/Omega-tools/target/release/omega"
-export OMEGA_LIBRARY_ROOT="$LAB/Omega-tools/source/library"
-export PATH="$(dirname "$OMEGA_BIN"):$PATH"
-cd "$LAB/Cathedral-tools"
-git apply "$NETWORK/examples/cathedral/builder.patch"
-for name in component/elf user/builder user/manifest user/linker; do
-    timeout 180 "$OMEGA_BIN" build --target linux_x86_64 --build-dir "build/prior/$name" "tools/packaging/$name/build.omg" </dev/null
-done
-timeout 180 "$OMEGA_BIN" build --target linux_x86_64 --build-dir build/prior/bundle tools/boot/image/bundle/build.omg </dev/null
-)
+make -C "$NETWORK" -f examples/cathedral/Makefile package GUEST=sharing
+```
+
+### Boot a kernel smoke test
+
+Build the peer and inspector with the guest compiler before booting.
+The smoke profile checks W^X, timer delivery, system calls and fault
+containment in a private network namespace.
+
+```bash
+cd "$NETWORK"
+timeout 180 omega build --build-dir build/guest-web tests/cathedral_http/build.omg </dev/null
+timeout 180 omega build --build-dir build/inspect tools/inspect/build.omg </dev/null
+cd "$LAB/Cathedral"
+timeout 300 "$OMEGA_BIN" build --target linux_x86_64 --build-dir build/host/harness tools/boot/harness/build.omg </dev/null
+harness=build/host/harness/cathedral_harness
+timeout 60 "$harness" --self-test </dev/null
+timeout 1800 unshare --user --map-root-user --net "$harness" --boot "$PWD" "$OMEGA_BIN" linux_x86_64 smoke 120000 256 "$QEMU" "$OVMF" "$OMEGA_LIBRARY_ROOT" "$LLVM_BIN" </dev/null
 ```
 
 ## Build and boot with isolated peers
 
-After the two builds above, keep the current compiler and library
-exported. Run the [guest smoke target](guest.mk) from any directory.
+Keep the same compiler and library exported. Run the
+[guest smoke target](guest.mk) from any directory.
 
 ```bash
 make -C "$NETWORK" -f examples/cathedral/Makefile smoke
@@ -283,6 +288,42 @@ the input or output paths. This target writes to that worktree.
 
 ## Verification
 
+### One compiler across five profiles
+
+[Network 6d31062](https://github.com/CathedralOS/Network/commit/6d31062e3c55bb859558fcb423fbd935116e3adc)
+used Cathedral `cca8bf49a568db15db102940f8e359f5017e2a3a` and the
+matching compiler and library at Omega
+`e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2`. The linked profile used
+[the pinned Chromatic source](../chromatic/). The same kernel passed
+UEFI smoke and booted all five profiles. The six host tools ran their
+self-tests for each package. Each build passed both gate tables,
+source layout and the indicated native/Psi comparisons. Each return
+code below was an expected fixture result, including the refusals.
+
+| Profile | ELF bytes | Edges | Comparisons | Boot returns |
+| --- | ---: | ---: | ---: | --- |
+| Default with DNS loss | 290160 | 1039 | 52 | 0, 12, 14, 0, 12, 13 |
+| [Sharing](../sharing/) | 314736 | 1056 | 59 | 0, 24, 24, 0, 12, 18, 19, 20, 23 |
+| [Concurrent](../concurrent/) | 290160 | 1041 | 52 | 0, 12, 14, 16, 0 |
+| [Events](../events/) | 302448 | 1046 | 55 | 0, 12, 15, 15 |
+| [Chromatic](../chromatic/) | 429424 | 1049 | 61 | 0, 12, 14, 15, 13, 15, 15, 13 |
+
+The host used QEMU 10.0.13, LLVM 19, dnsmasq 2.91, nginx 1.26.3 and
+TShark 4.4.19 on Linux x86-64. The EFI image SHA-256 was
+`19ffe4553c519b48fd018a4a689d5c902486d817aaf7e8d8716a1acaab6e3629`.
+For sharing, the linked ELF SHA-256 was
+`fa56890e950a96e73ba7605a3716c5f4ed84196305f6a77c201fbe7c329fb8d9`.
+The staged manifests, platform trees and artifact hashes were checked
+after the runs. These digests identify those runs. Paths can change
+artifact bytes. Harness and boundary checks reported unreachable
+branches, and the kernel build reported an unused constant.
+
+A second build with Omega `b74e4359739` packaged the sharing profile
+with QEMU and OVMF unset. Its 314736-byte ELF matched its receipt.
+The newer compiler's bundle was not booted.
+
+### Earlier guest runs
+
 The measurements below cover [Network #205](https://github.com/CathedralOS/Network/pull/205).
 See [the four-profile run](../concurrent/README.md#build-and-verification)
 for the service with concurrent sockets and the
@@ -310,7 +351,7 @@ The checked-in captures are the original 1cee10a8 fixtures.
 [Network b8f735da](https://github.com/CathedralOS/Network/commit/b8f735da5b4e035977f681c5b6c007e3ca25ae38)
 ran with Cathedral `65172782ec4fe021eda8d824b36bb743a72b5d00`,
 Omega `e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2` and the host
-utilities from the [build procedure](#build-the-kernel). TShark 4.4.19
+utilities from the [earlier build procedure](https://github.com/CathedralOS/Network/blob/9267b6dd1bc05144897f80a12477699d733965a1/examples/cathedral/README.md#build-the-kernel). TShark 4.4.19
 recorded the following. Capture timestamps include emulator scheduling.
 The retry policy uses the guest clock.
 

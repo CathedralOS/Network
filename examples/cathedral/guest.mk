@@ -1,4 +1,4 @@
-# Run with the two pinned toolchains and kernel prepared in README.md.
+# Run with the pinned compiler and kernel prepared in README.md.
 # Only the child namespace may start QEMU and the synthetic peers.
 DNS_LOSS ?= 0
 ifneq ($(DNS_LOSS),0)
@@ -10,11 +10,47 @@ $(error Expected DNS_LOSS=0 or DNS_LOSS=1)
 endif
 endif
 
-smoke:
-	@for path in "$$LAB" "$$QEMU" "$$OVMF" "$$LLVM_BIN" "$$OMEGA_BIN" "$$OMEGA_LIBRARY_ROOT"; do
-	    [[ "$$path" = /* ]] || { echo 'Set absolute paths as shown in examples/cathedral/README.md' >&2; exit 1; }
+# Build all host tools in a fresh export with the same compiler as the
+# staged application. Each utility exercises its own acceptance boundary.
+define build_harness
+	timeout 300 "$$OMEGA_BIN" build --target linux_x86_64 --build-dir build/host/harness tools/boot/harness/build.omg </dev/null
+	harness=build/host/harness/cathedral_harness
+	timeout 60 "$$harness" --self-test </dev/null
+endef
+
+define build_host_tools
+	for tool in omega-component-packager omega-component-elf omega-user-builder omega-user-manifest omega-user-linker bundle-v2; do
+	    timeout 180 "$$harness" --build-tool "$$PWD" "$$OMEGA_BIN" linux_x86_64 "$$tool" "$$OMEGA_LIBRARY_ROOT" </dev/null
 	done
-	NETWORK="$$PWD"
+	host="$$PWD/build/host"
+	packager="$$host/omega-component-packager/cathedral_omega_component_packager"
+	extractor="$$host/omega-component-elf/cathedral_omega_component_elf"
+	builder="$$host/omega-user-builder/cathedral_omega_user_builder"
+	manifest="$$host/omega-user-manifest/cathedral_process_manifest"
+	linker="$$host/omega-user-linker/cathedral_omega_user_linker"
+	bundle="$$host/bundle-v2/cathedral_bundle_v2"
+	tools=("$$packager" "$$extractor" "$$builder" "$$manifest" "$$linker" "$$bundle")
+	for tool in "$${tools[@]}"; do timeout 10 "$$tool" --self-test </dev/null; done
+endef
+
+.PHONY: check-tools
+check-tools:
+	@tmp=$$(mktemp -d)
+	trap 'rm -rf -- "$$tmp"' EXIT
+	git -C "$(CATHEDRAL)" archive HEAD | tar -xC "$$tmp"
+	OMEGA_BIN=$$(realpath -- "$$(command -v "$(OMEGA)")")
+	OMEGA_LIBRARY_ROOT=$$(realpath -- "$$OMEGA_LIBRARY_ROOT")
+	export OMEGA_LIBRARY_ROOT
+	cd "$$tmp"
+	$(build_harness)
+	$(build_host_tools)
+	status=0
+	timeout 10 "$$builder" build-user-root-options </dev/null 2>usage.log || status=$$?
+	test "$$status" = 2
+	grep -Fq build-user-root-options usage.log
+
+define check_peers
+	[[ "$$QEMU" = /* && "$$OVMF" = /* ]] || { echo 'Use absolute paths for QEMU and OVMF' >&2; exit 1; }
 	test -x "$$QEMU" && test -s "$$OVMF" || { echo "Check QEMU and OVMF" >&2; exit 1; }
 	modes=(allowed refused altered)
 	if test "$(DNS_LOSS)" = 1; then
@@ -38,19 +74,31 @@ smoke:
 	fi
 	test -x "$$NETWORK/build/inspect/inspect"
 	test -s "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe"
-	test -x "$$LAB/Cathedral-tools/build/prior/bundle/omega-program"
+endef
+
+.PHONY: package
+package smoke:
+	@for path in "$$LAB" "$$LLVM_BIN" "$$OMEGA_BIN" "$$OMEGA_LIBRARY_ROOT"; do
+	    [[ "$$path" = /* ]] || { echo 'Set absolute paths as shown in examples/cathedral/README.md' >&2; exit 1; }
+	done
+	NETWORK="$$PWD"
+	if test "$@" = smoke; then
+	    $(check_peers)
+	elif test "$(DNS_LOSS)" = 1; then
+	    echo 'DNS_LOSS requires smoke' >&2
+	    exit 1
+	fi
 	tmp=$$(mktemp -d "$$LAB/guest.XXXXXXXX")
 	echo "Guest work directory: $$tmp"
 	git -C "$$LAB/Cathedral" archive HEAD | tar -xC "$$tmp"
 	$(stage_archive)
 	cd "$$tmp"
-	timeout 300 "$$OMEGA_BIN" build --target linux_x86_64 --build-dir build/host/harness tools/boot/harness/build.omg </dev/null
-	h=build/host/harness/cathedral_harness
-	timeout 180 "$$h" --format "$$PWD" "$$OMEGA_BIN" HEAD
-	timeout 180 "$$h" --format-check "$$PWD" "$$OMEGA_BIN" HEAD
+	$(build_harness)
+	timeout 180 "$$harness" --format "$$PWD" "$$OMEGA_BIN" HEAD
+	timeout 180 "$$harness" --format-check "$$PWD" "$$OMEGA_BIN" HEAD
 	git diff --quiet HEAD -- source/platform
 	for cmd in source-layout check-boundary; do
-	    timeout 300 "$$h" "--$$cmd" "$$PWD" "$$OMEGA_BIN" linux_x86_64 "$$OMEGA_LIBRARY_ROOT" </dev/null
+	    timeout 300 "$$harness" "--$$cmd" "$$PWD" "$$OMEGA_BIN" linux_x86_64 "$$OMEGA_LIBRARY_ROOT" </dev/null
 	done
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/adapter-test source/distribution/lab/network/Network/integrations/cathedral/build.omg </dev/null
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/sockets-test source/distribution/lab/network/Network/stack/sockets/build.omg </dev/null
@@ -62,18 +110,18 @@ smoke:
 	elif test "$(GUEST)" = chromatic; then
 	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/url-tests "$(PACKAGE)/navigation/build.omg" </dev/null
 	fi
-	timeout 180 "$$h" --build-tool "$$PWD" "$$OMEGA_BIN" linux_x86_64 omega-component-packager "$$OMEGA_LIBRARY_ROOT" </dev/null
-	tools="$$LAB/Cathedral-tools/build/prior"
-	timeout 300 "$$tools/user/builder/omega-program" build-user "$$PWD" "$$OMEGA_BIN" linux_x86_64 \
+	$(build_host_tools)
+	timeout 300 "$$builder" build-user-root-options "$$PWD" "$$OMEGA_BIN" linux_x86_64 \
 	    "$$PWD/$(PACKAGE)" "$$LLVM_BIN/clang" "$$LLVM_BIN/ld.lld" \
-	    "$$PWD/build/host/omega-component-packager/cathedral_omega_component_packager" "$$tools/component/elf/omega-program" \
-	    "$$tools/user/manifest/omega-program" "$$tools/user/linker/omega-program" "$$OMEGA_LIBRARY_ROOT" </dev/null
-	f=build/omega-user/$(patsubst source/%,%,$(PACKAGE))/program.elf
-	test -s "$$f"
-	objdump -d "$$f" >build/network-guest.asm
+	    "$$packager" "$$extractor" "$$manifest" "$$linker" "$$OMEGA_LIBRARY_ROOT" </dev/null
+	out="$$PWD/build/omega-root-user/$(patsubst source/%,%,$(PACKAGE))"
+	image_file="$$out/program.elf"
+	test -s "$$image_file"
+	digest=$$(sha256sum "$$image_file" | cut -d' ' -f1)
+	grep -Fq "\"elf_sha256\": \"$$digest\"" "$$out/receipt.json"
+	objdump -d "$$image_file" >build/network-guest.asm
 	if grep -E '[[:space:]]v[a-z0-9]+[[:space:]]' build/network-guest.asm; then exit 1; fi
 	dir="$$PWD/build/network-guest"
-	img="$$PWD/$$f"
 	mkdir -p "$$dir/esp/EFI/BOOT" "$$dir/esp/EFI/CATHEDRAL"
 	# Source references aid comparison. Staging includes local work and
 	# separately built artifacts, so preserve their actual digests too.
@@ -83,26 +131,28 @@ smoke:
 	{
 	    echo "Network $$(revision "$$NETWORK")"
 	    echo "Cathedral $$(revision "$$LAB/Cathedral")"
-	    echo "Cathedral-tools $$(revision "$$LAB/Cathedral-tools")"
 	    echo "Omega-library $$(revision "$$OMEGA_LIBRARY_ROOT")"
 	    if test "$(GUEST)" = chromatic; then echo "Chromatic $(CHROMATIC_REV)"; fi
-	    echo "ELF bytes $$(stat -c %s "$$img")"
-	    sha256sum "$$img" "$$OMEGA_BIN" "$$NETWORK/build/inspect/inspect" "$$tools"/{bundle,user/builder,user/manifest,user/linker,component/elf}/omega-program
+	    echo "ELF bytes $$(stat -c %s "$$image_file")"
+	    sha256sum "$$image_file" "$$OMEGA_BIN" "$$out/receipt.json" "$${tools[@]}"
 	} >"$$dir/build.txt"
 	find source/distribution/lab/network/Network -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >"$$dir/staged.sha256"
-	cp "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe" "$$dir/esp/EFI/BOOT/BOOTX64.EFI"
 	{
 	    if test "$(GUEST)" = sharing; then
 	        cat "$$NETWORK/examples/sharing/bundle.env"
-	        printf 'CATHEDRAL_LAUNCH_1_ELF=%s\n' "$$img"
+	        printf 'CATHEDRAL_LAUNCH_1_ELF=%s\n' "$$image_file"
 	    else cat "$$NETWORK/examples/cathedral/bundle.env"
 	    fi
-	    printf 'CATHEDRAL_INIT_ELF=%s\nCATHEDRAL_LAUNCH_0_ELF=%s\n' "$$img" "$$img"
+	    printf 'CATHEDRAL_INIT_ELF=%s\nCATHEDRAL_LAUNCH_0_ELF=%s\n' "$$image_file" "$$image_file"
 	} >"$$dir/bundle.env"
-	bundle="$$LAB/Cathedral-tools/build/prior/bundle/omega-program"
-	timeout 10 "$$bundle" --self-test
 	timeout 30 "$$bundle" "$$dir/bundle.env" "$$dir/esp/EFI/CATHEDRAL/BUNDLE.BIN"
-	sha256sum "$$dir"/esp/EFI/{BOOT/BOOTX64.EFI,CATHEDRAL/BUNDLE.BIN} "$$dir/staged.sha256" >>"$$dir/build.txt"
+	sha256sum "$$dir/esp/EFI/CATHEDRAL/BUNDLE.BIN" "$$dir/staged.sha256" >>"$$dir/build.txt"
+	if test "$@" = package; then
+	    echo "Cathedral bundle: $$dir/esp/EFI/CATHEDRAL/BUNDLE.BIN"
+	    exit 0
+	fi
+	cp "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe" "$$dir/esp/EFI/BOOT/BOOTX64.EFI"
+	sha256sum "$$dir/esp/EFI/BOOT/BOOTX64.EFI" "$$NETWORK/build/inspect/inspect" >>"$$dir/build.txt"
 	export NETWORK PEER="$$NETWORK/build/guest-web/cathedral_http"
 	export DNSMASQ="$${DNSMASQ:-dnsmasq}" QEMU OVMF
 	cd "$$dir"

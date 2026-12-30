@@ -73,9 +73,9 @@ stage:
 	        exit 1
 	    }
 	fi
-	for d in core/internet protocols/{ethernet,arp,ipv4,ipv6,icmp,udp,tcp,dhcp,ndp,dns,http} clients/{dhcp,dns} stack/endpoints/tcp_window stack/{configuration,neighbor,pmtu,routing,transport,sockets} integrations/cathedral examples/cathedral examples/cathedral/service; do
-	    mkdir -p "$$stage/$$d"
-	    cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
+	for dependency in core/internet protocols/{ethernet,arp,ipv4,ipv6,icmp,udp,tcp,dhcp,ndp,dns,http} clients/{dhcp,dns} stack/endpoints/tcp_window stack/{configuration,neighbor,pmtu,routing,transport,sockets} integrations/cathedral examples/cathedral examples/cathedral/service; do
+	    mkdir -p "$$stage/$$dependency"
+	    cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
 	done
 	sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{examples/cathedral,examples/cathedral/service,integrations/cathedral}/build.omg
 	if test "$(GUEST)" = concurrent || test "$(GUEST)" = sharing; then
@@ -90,16 +90,16 @@ stage:
 	    sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage/examples/$(GUEST)/build.omg"
 	fi
 	if test "$(GUEST)" = events; then
-	    for d in clients/eventsource protocols/sse examples/events examples/events/subscription; do
-	        mkdir -p "$$stage/$$d"
-	        cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
+	    for dependency in clients/eventsource protocols/sse examples/events examples/events/subscription; do
+	        mkdir -p "$$stage/$$dependency"
+	        cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
 	    done
 	    sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage/examples/events/build.omg"
 	fi
 	if test "$(GUEST)" = chromatic; then
-	    for d in clients/cache clients/cookies protocols/url; do
-	        mkdir -p "$$stage/$$d"
-	        cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
+	    for dependency in clients/cache clients/cookies protocols/url; do
+	        mkdir -p "$$stage/$$dependency"
+	        cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
 	    done
 	    mkdir -p "$$stage/Chromatic" "$$stage/examples/chromatic/navigation"
 	    git -C "$$NETWORK/../Chromatic" archive "$(CHROMATIC_REV)" -- source | tar -xC "$$stage/Chromatic"
