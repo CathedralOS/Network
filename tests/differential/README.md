@@ -457,3 +457,6 @@ fixture covers quotes, tabs, newlines, UTF-8 and a 5,001-byte comment.
 Altered copies check invalid text and an unknown interface. The separate
 section selection fixture contains a mock secrets block that must stay
 out of the metadata stream.
+
+For complete representations see the [optional compressed object check](encoded.md)
+with three codings on both HTTP versions and six strict refusals.

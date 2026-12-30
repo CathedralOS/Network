@@ -1,0 +1,42 @@
+# Run from the root after make inspect. The optional provider is Linux x86-64.
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+OMEGA ?= omega
+TSHARK ?= tshark
+FIXTURES := tools/inspect/fixtures
+DECODED := timeout 10 build/decoded/inspect_decoded
+D := build/differential/encoded
+.PHONY: check
+check:
+	mkdir -p $(D)
+	timeout 180 $(OMEGA) build --build-dir build/decoded tools/inspect/decoded.omg </dev/null
+	printf 'One response, two protocol versions.\n' >$(D)/plain
+	ulimit -s 5632; \
+	for version in http http2; do \
+	  capture=$(FIXTURES)/encoded-$$version.pcap; \
+	  port=18288; option=; if test $$version = http2; then port=18289; option=--http2; fi; \
+	  dir=$$(mktemp -d $(D)/$$version.XXXXXXXX); \
+	  timeout 15 $(TSHARK) -n -r "$$capture" -d tcp.port==$$port,$$version -q --export-objects http,"$$dir"; \
+	  $(DECODED) "$$capture" --follow 1 $$option --objects >"$$dir/catalog"; \
+	  jq -es '.[0:3]|map(.content_encoding)==["gzip","deflate","br"] and map(.length)==[56,44,35]' "$$dir/catalog"; \
+	  number=0; \
+	  for name in gzip deflate brotli; do \
+	    number=$$((number+1)); \
+	    cmp $(D)/plain "$$dir/$$name"; \
+	    $(DECODED) "$$capture" --follow 1 $$option --decoded $$number | cmp - "$$dir/$$name"; \
+	    $(DECODED) "$$capture" --follow 1 $$option --object $$number >"$$dir/body"; \
+	    timeout 10 build/inspect/inspect "$$capture" --follow 1 $$option --object $$number | cmp - "$$dir/body"; \
+	    test "$$(wc -c <"$$dir/body")" = "$$(jq -s ".[$$((number-1))].length" "$$dir/catalog")"; \
+	  done; \
+	done
+	@ulimit -s 5632; capture=$(FIXTURES)/encoded-http.pcap; \
+	for pair in 4:17 5:17 6:17 7:4 8:16 9:17; do \
+	  number=$${pair%:*}; status=0; \
+	  $(DECODED) "$$capture" --follow 1 --decoded $$number >$(D)/rejected 2>$(D)/diagnostic || status=$$?; \
+	  test "$$status" = "$${pair#*:}"; test ! -s $(D)/rejected; \
+	  $(DECODED) "$$capture" --follow 1 --object $$number >$(D)/stored; test -s $(D)/stored; \
+	done
+	@status=0; timeout 10 build/inspect/inspect $(FIXTURES)/encoded-http.pcap --follow 1 --decoded 1 >$(D)/rejected 2>$(D)/diagnostic || status=$$?; \
+	test $$status = 15; test ! -s $(D)/rejected
+	$(DECODED) $(FIXTURES)/objects.pcap --follow 1 --decoded 2 >$(D)/plain-body
+	timeout 10 build/inspect/inspect $(FIXTURES)/objects.pcap --follow 1 --object 2 | cmp - $(D)/plain-body
