@@ -15,6 +15,8 @@ The time printed by Bash measures each complete pipeline including generation, p
 ```sh
 make -f tests/benchmarks/capture/Makefile conversations
 make -f tests/benchmarks/capture/Makefile million-flows
+make -f tests/benchmarks/capture/Makefile endpoints
+make -f tests/benchmarks/capture/Makefile million-endpoints
 ```
 
 The [generator](cardinality.omg) sends nothing on the network. It writes
@@ -49,6 +51,26 @@ projection took 6.57 s and peaked at 412840 KiB, including reading
 the PCAP on standard input and writing TSV. TShark read the file by
 path in 18.43 s at 2260876 KiB. The listing took 9.82 s at 412968 KiB
 in this run. The data and the 4 MiB inspector stack limit were unchanged.
+
+The endpoint targets aggregate 8192 or 1048576 conversations across
+one server and many client addresses and ports. Compare each address,
+port and both sent and received packet and wire byte totals with TShark
+`-q -z endpoints,tcp`. The larger fixture has 1048577 rows. Normalization
+sorts the tables to remove output order differences. TShark reads a
+file and the inspector reads the same bytes on standard input.
+
+On the large fixture all 1048577 rows matched with TShark 4.4.19.
+The inspector wrote JSON Lines in 11.12 s at 755504 KiB peak RSS.
+TShark wrote the endpoint table in 19.32 s at 2485624 KiB. These
+are individual Linux x86-64 runs with Omega b74e4359 and a 4 MiB
+inspector stack. Neither time includes fixture generation, sorting
+or comparison. The packet decoding and output formats differ.
+
+The small pressure checks cap virtual memory at 6200 and 8100 KiB.
+The first limit previously allowed the conversation index to fit but
+prevented the stack from growing for the input window. Both runs now
+return 4 before any row. A separate successful 8192-conversation run
+under strace paired each of the three mappings with a release.
 
 The ordinary `check` target exercises an 8192-conversation input, a
 one-row shortfall, invalid capacity and denied allocation. The

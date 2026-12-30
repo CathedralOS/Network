@@ -176,8 +176,9 @@ build/inspect/inspect tools/inspect/fixtures/application.pcap --values tcp.strea
 The second command reserves space for 256 distinct selected values and
 8192 original conversations. The two limits are independent. A failed
 allocation returns 4 before any heading or record is written. For
-`--capture` this budget applies before writing the subset. DNS transaction
-and selected endpoint tables retain their own bounds. For the conversation
+`--capture` this budget applies before writing the subset. DNS transactions
+and [selected endpoint counts](statistics.md#tcp-and-udp-endpoints) retain
+their own budgets. For the conversation
 listing use [`--conversations --capacity N`](tcp.md). Event decoders and
 single-stream replay manage their own state.
 

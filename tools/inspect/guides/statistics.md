@@ -84,10 +84,27 @@ Filtering occurs before grouping. Filtering out a connection's opening
 or closing packets may affect inferred TCP tuple reuse.
 
 The final `endpoint_summary` reports skipped and over-budget packets
-among selected records. Up to 8192 endpoints can participate in the
-4096 retained [conversations](../../../analysis/conversations/). A nonzero
-limited count means new conversations were omitted, which can also
-reduce the reported traffic of already known endpoints.
+among selected records. By default up to 8192 endpoints can participate
+in 4096 retained [conversations](../../../analysis/conversations/).
+A nonzero `limited_packets` count means the report is partial, including
+traffic from known endpoints to omitted peers. Check the summary even
+on a successful exit.
+
+Use `--capacity N` to retain between 1 and 1048576 **selected**
+conversations. Space for endpoints is allocated after the scan based
+on the actual retained count. When the filter also uses original
+flow fields, size that [separate index](filters.md#size-the-flow-index)
+with `--flows N`. For example, select one original stream and count only
+its participating endpoints.
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/application.pcap --endpoints --capacity 1 --flows 8192 --where 'tcp.stream=1'
+```
+
+A full original flow index returns status 4 after output. An allocation
+failure returns 4 before writing any endpoint rows. The
+[endpoint comparison](../../../tests/benchmarks/capture/conversations.mk)
+checks address, port and both directions against TShark.
 
 ## DNS questions and response times
 
