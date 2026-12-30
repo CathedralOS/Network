@@ -250,3 +250,9 @@ hexadecimal digits. Use this form for quotes and backslashes. Empty
 literals, unmatched quotes, invalid escapes, ranges and membership sets
 are rejected. Multiple comparisons can be joined with `or`. String
 literals share a 1024-byte pool within the expression budget.
+
+HTTP/2 has its own scope. `http2.headers.method` accepts the same
+case-sensitive symbols as HTTP/1.1. For explicit headers,
+`http2.headers.authority` uses ASCII folding and `http2.headers.path`
+uses byte equality with queries and fragments excluded. The two string
+columns require explicit TSV selection.

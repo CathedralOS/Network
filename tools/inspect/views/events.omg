@@ -1,3 +1,5 @@
+use views/event_h2.omg as frames;
+use {network_streams}/h2_timeline.omg as h2;
 use {network_streams}/selected.omg;
 use {network_streams}/web.omg;
 use {network_streams}/handshake.omg as hs;
@@ -29,6 +31,8 @@ data Tally {
     requests: u64;
     replies: u64;
     pending: u64;
+    headers: u64;
+    failures: u64;
 }
 
 data State {
@@ -63,9 +67,10 @@ public machine run(
                     mutable source: |input|::Source;
                     let status: i32 = match |out|::heading(@mutable s.line, cols) {
                         true ->
-                            match family == |event|::HTTP {
-                                true -> blocks? over_http(@mutable s, @mutable source, file, cols, predicate),
-                                false -> blocks? over_tls(@mutable s, @mutable source, file, cols, predicate)
+                            match family {
+                                |event|::HTTP2 -> blocks? over_h2(@mutable s, @mutable source, file, cols, predicate),
+                                |event|::HTTP -> blocks? over_http(@mutable s, @mutable source, file, cols, predicate),
+                                _ -> blocks? over_tls(@mutable s, @mutable source, file, cols, predicate)
                             },
                         false -> 6
                     };
@@ -103,7 +108,8 @@ machine over_tls(
 {
     mutable tls: [Tls; 1];
     mutable http: [Http; 0];
-    let code: i32 = blocks? stream(s, @mutable tls[..], @mutable http[..], source, file, cols, predicate, 1);
+    mutable framed: [|frames|::Storage; 0];
+    let code: i32 = blocks? stream(s, @mutable tls[..], @mutable http[..], @mutable framed[..], source, file, cols, predicate, 1);
     count(@mutable s.tally, @tls[0].senders[..], 0);
     code
 }
@@ -120,8 +126,27 @@ machine over_http(
 {
     mutable tls: [Tls; 0];
     mutable http: [Http; 1];
-    let code: i32 = blocks? stream(s, @mutable tls[..], @mutable http[..], source, file, cols, predicate, 1);
+    mutable framed: [|frames|::Storage; 0];
+    let code: i32 = blocks? stream(s, @mutable tls[..], @mutable http[..], @mutable framed[..], source, file, cols, predicate, 1);
     web_count(@mutable s.tally, @http[0].pairs[..], 0);
+    code
+}
+
+machine over_h2(
+    s: @mutable State,
+    source: @mutable |input|::Source,
+    file: |fs|::File,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    mutable tls: [Tls; 0];
+    mutable http: [Http; 0];
+    mutable framed: [|frames|::Storage; 1];
+    let code: i32 = blocks? stream(s, @mutable tls[..], @mutable http[..], @mutable framed[..], source, file, cols, predicate, 1);
+    |frames|::count(@framed[0], @mutable s.tally.statuses, 0);
     code
 }
 
@@ -129,6 +154,7 @@ machine stream(
     s: @mutable State,
     tls: @mutable [Tls],
     http: @mutable [Http],
+    framed: @mutable [|frames|::Storage],
     source: @mutable |input|::Source,
     file: |fs|::File,
     cols: @|proj|::Columns,
@@ -146,13 +172,13 @@ machine stream(
         result == 2 -> 0,
         result != 1 -> result,
         i > j || j >|input|::CAPACITY -> 5,
-        !observe(s, tls, http, cols, predicate, number, source.packet, @source.window.bytes[i..j]) -> 6,
+        !observe(s, tls, http, framed, cols, predicate, number, source.packet, @source.window.bytes[i..j]) -> 6,
         _ -> 1
     };
     transition {
         step != 1 -> step,
         number == 0xffffffffffffffff -> 4,
-        _ -> blocks? stream(s, tls, http, source, file, cols, predicate, number + 1)
+        _ -> blocks? stream(s, tls, http, framed, source, file, cols, predicate, number + 1)
     }
 }
 
@@ -160,6 +186,7 @@ machine observe(
     s: @mutable State,
     tls: @mutable [Tls],
     http: @mutable [Http],
+    framed: @mutable [|frames|::Storage],
     cols: @|proj|::Columns,
     predicate: @|query|::Program,
     number: u64,
@@ -213,6 +240,10 @@ machine observe(
                 tls.length == 1 -> {
                     mutable b: |time|::Batch = begin_tls(@mutable tls[0], seg, stop - start, id, other);
                     events(s, @mutable tls[0], cols, predicate, @mutable ctx, @report, frame, @frame[start..stop], id, @mutable b, stop - start)
+                },
+                framed.length == 1 -> {
+                    mutable b: |h2|::Batch = |frames|::begin(@mutable framed[0], seg, stop - start, id, other, t.destination.port == s.port);
+                    frames(s, @mutable framed[0], cols, predicate, @mutable ctx, @report, frame, @frame[start..stop], id, @mutable b, stop - start)
                 },
                 http.length == 1 -> {
                     mutable b: |web|::Batch = begin_web(@mutable http[0], seg, stop - start, slot - 1, t.destination.port == s.port);
@@ -311,6 +342,61 @@ machine messages(
         !ok || !e.ready -> ok,
         budget == 0 -> false,
         _ -> messages(s, http, cols, predicate, ctx, report, frame, payload, id, b, budget - 1)
+    }
+}
+
+machine frames(
+    s: @mutable State,
+    framed: @mutable |frames|::Storage,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program,
+    ctx: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    id: u64,
+    b: @mutable |h2|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires id < 8192
+    terminates by budget
+{
+    let n: u64 = match cols.strings || predicate.strings {
+        true -> 1,
+        false -> 0
+    };
+    let e: |h2|::Event = |h2|::next(@mutable framed.senders[id], @mutable framed.pool[..], @mutable s.values[..n], b, payload);
+    let ok: bool8 = match e.ready {
+        false -> true,
+        true -> {
+            s.tally.events = s.tally.events +| 1;
+            match e.frame.end_headers {
+                true -> {
+                    s.tally.headers = s.tally.headers +| 1;
+                },
+                false -> {}
+            };
+            match e.outcome > 1 {
+                true -> {
+                    s.tally.failures = s.tally.failures +| 1;
+                },
+                false -> {}
+            };
+            match e.outcome == 3 {
+                true -> {
+                    s.tally.limits = s.tally.limits +| 1;
+                },
+                false -> {}
+            };
+            ctx.observed = |frames|::fields(e);
+            emit(s, cols, predicate, ctx, report, frame, "http2_frame")
+        }
+    };
+    transition {
+        !ok || !e.ready -> ok,
+        budget == 0 -> false,
+        _ -> frames(s, framed, cols, predicate, ctx, report, frame, payload, id, b, budget - 1)
     }
 }
 
@@ -456,21 +542,28 @@ machine finish(
         true -> true,
         false -> {
             let web: bool8 = s.family == |event|::HTTP;
-            let kind: @[u8] = match web {
-                true -> "http_summary",
-                false -> "tls_summary"
+            let kind: @[u8] = match {
+                s.family == |event|::HTTP2 -> "http2_summary",
+                web -> "http_summary",
+                _ -> "tls_summary"
             };
             |out|::begin(@mutable s.line, kind);
             |out|::attribute(@mutable s.line, "port", s.port as u64);
             |out|::attribute(@mutable s.line, "conversations", s.tally.conversations);
-            match web {
-                true -> {
+            match {
+                s.family == |event|::HTTP2 -> {
+                    |out|::attribute(@mutable s.line, "frames", s.tally.events);
+                    |out|::attribute(@mutable s.line, "header_blocks", s.tally.headers);
+                    |out|::attribute(@mutable s.line, "header_errors", s.tally.failures);
+                    |out|::attribute(@mutable s.line, "header_limits", s.tally.limits);
+                },
+                web -> {
                     |out|::attribute(@mutable s.line, "messages", s.tally.events);
                     |out|::attribute(@mutable s.line, "requests", s.tally.requests);
                     |out|::attribute(@mutable s.line, "responses", s.tally.replies);
                     |out|::attribute(@mutable s.line, "pending", s.tally.pending);
                 },
-                false -> {
+                _ -> {
                     |out|::attribute(@mutable s.line, "records", s.tally.events);
                     |out|::attribute(@mutable s.line, "hellos", s.tally.hellos);
                     |out|::attribute(@mutable s.line, "hello_limits", s.tally.limits);

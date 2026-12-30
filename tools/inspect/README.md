@@ -519,6 +519,41 @@ blocks on the ACK. Sequence coordinates and timestamps are raw wire
 values. A bare named flag tests field presence. Compare it to `true` or
 `false` to test its value.
 
+## Query cleartext HTTP/2 across conversations
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/http2.pcap --decode http2 38082 --tsv tcp.stream,http2.streamid,http2.headers.method,http2.headers.path --where 'http2.headers.method=="GET"'
+build/inspect/inspect tools/inspect/fixtures/http2.pcap --decode http2 38082 --where 'http2.headers.status in {200..299} && flow.reverse=true'
+```
+
+Use the prior-knowledge server port. Each complete frame produces one
+event on its completion packet. `http2.streamid` identifies the HTTP/2
+stream within `tcp.stream`. `http2.length` includes the frame payload
+and its padding. `http2.data.length` excludes padding and the pad length
+octet. Offsets start at the TCP byte stream origin, including the
+24-byte client magic. Frame numbers start at one per direction.
+
+A HEADERS or PUSH_PROMISE block can span CONTINUATION frames. The last
+fragment carries the decoded fields. `http2.headers.start_packet`
+preserves the opening frame's first packet. `http2.hpack.status` is
+0 for pending, 1 for decoded, 2 for invalid compression, 3 for a limit,
+4 for unavailable compression history and 5 for a decoded but unsupported
+or invalid HTTP section. Invalid compression disables subsequent header
+decoding on that side. Later complete frames remain observable.
+`http2.headers.trailer` marks a regular-only section. The streaming view
+does not validate complete request and response lifetimes.
+
+Only the requested TSV columns expose `http2.headers.authority` and
+`http2.headers.path`. Their [escaping and privacy rules](#filter-or-export-host-sni-and-paths)
+match Host and request paths. JSON output never includes these values.
+
+As with HTTP/1.1, gaps and retransmitted data stop that direction. Up
+to 48 active senders share the dissection pool. Each frame payload and
+joined compressed header block must fit 16 KiB. An exhausted budget
+causes exit 4. The JSON summary counts all frames and header blocks
+before filtering. For complete TCP reassembly and validated response
+bodies use [HTTP/2 object export](#http2-response-objects).
+
 ## HTTP/2 response objects
 
 ```sh
