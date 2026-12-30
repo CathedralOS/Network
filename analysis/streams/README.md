@@ -112,7 +112,7 @@ also serves endpoint applications. This observer handles 3.1.1 only.
 ## Complete-direction record cursor
 
 [records.omg](records.omg) provides a second entry point for complete,
-aligned TLS or prior-knowledge HTTP/2 streams up to 1 MiB per direction.
+aligned TLS, DNS or prior-knowledge HTTP/2 streams up to 1 MiB per direction.
 For capture data, validate the [strict TCP reconstruction](../tcp/README.md#complete-directional-export)
 first. The cursor does no transport validation.
 
@@ -130,3 +130,16 @@ The limit is 65,536 records per direction. Existing TLS hello and HPACK
 subdecoder limits remain in force. The cursor holds one sender's protocol
 state and no item list or borrowed slices. Use the [source index](../tcp/README.md#packet-origins-for-a-complete-stream)
 to map offsets to packets.
+
+## Long DNS transactions
+
+[transactions.omg](transactions.omg) merges two complete DNS-over-TCP
+streams by the packet that first covered each ordered prefix. Call
+`next` with a fresh cursor, then repeat on that cursor with the same
+two byte slices and their complete [source indexes](../tcp/README.md#packet-origins-for-a-complete-stream).
+A ready event gives the sender and one correlated `Item`. On exhaustion
+check both `cursor.a.status` and `cursor.b.status`. The cursor keeps one
+lookahead per direction and the same 16 pending questions used by the
+ordinary DNS analysis. Eviction sets `history_lost`. Serial numbers
+follow availability order, including multiple messages released by a
+single gap repair. A response before its question remains unmatched.

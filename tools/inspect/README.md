@@ -789,6 +789,19 @@ roles, without asserting session success or delivery guarantees.
 The usual 4096 bytes and 32 units per direction apply. Check each
 application_end for missing, invalid, disputed or unsupported data.
 
+## Complete DNS streams
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --follow 1 --full --dns
+```
+
+For the same strictly validated transport profile as the TLS and HTTP/2
+mode below, this emits one `tcp_dns` row per [framed DNS message](../../analysis/streams/README.md#long-dns-transactions)
+in prefix availability order. Each sender then gets an `application_end`
+summary. The example pairs responses with queries 2 and 1, in that order.
+Queries and replies can span packets or share one packet. The numeric
+question type and class are included without printing question names.
+
 ## Longer TLS and HTTP/2 streams
 
 ```sh

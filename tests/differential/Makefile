@@ -191,6 +191,8 @@ compare:
 	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --follow 1 --dns >$(D)/tcp-dns.jsonl
 	timeout 10 $(TSHARK) -n -2 -r $(SRC)/tcp-dns.pcap $(CHECKSUMS) -o tcp.desegment_tcp_streams:TRUE -o dns.desegment_dns_messages:TRUE -T json -e frame.number -e ip.checksum.status -e tcp.checksum.status -e dns.length -e dns.id -e dns.flags -e dns.qry.type -e dns.qry.class -e dns.response_to -e dns.count.answers -e dns.count.queries >$(D)/tcp-dns.tshark
 	jq -es --slurpfile tshark $(D)/tcp-dns.tshark -f $(SRC)/tcp-dns.jq $(D)/tcp-dns.jsonl
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --follow 1 --full --dns >$(D)/tcp-dns-full.jsonl
+	jq -es --slurpfile tshark $(D)/tcp-dns.tshark -f $(SRC)/tcp-dns.jq $(D)/tcp-dns-full.jsonl
 	timeout 10 $(TSHARK) -n -r $(SRC)/tcp-dns.pcap -q -z 'io,stat,3,,tcp.len > 0' >$(D)/interval.reference
 	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --interval 3 >$(D)/interval.jsonl
 	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --interval 3 --where 'tcp.payload_length>0' >$(D)/filtered-interval.jsonl
