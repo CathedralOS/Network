@@ -107,3 +107,26 @@ mqtt-events:
 	timeout 10 $(INSPECT) $(D)/mqtt-level5.pcap --decode mqtt 19883 | jq -es 'length==1 and .[0].unsupported==1 and .[0].unpaired==1 and .[0].controls==0'
 	timeout 10 $(EDITCAP) $(MQTT_INPUT) $(D)/mqtt-lost.pcapng 12
 	timeout 10 $(INSPECT) $(D)/mqtt-lost.pcapng --decode mqtt 19883 --where 'mqtt.msgtype=3 && mqtt.client=true' | jq -es 'length==2 and .[0].packet==10 and .[1].gap==1 and .[1].fin==1'
+
+.PHONY: websocket-events
+compare: websocket-events
+WS_INPUT = tests/differential/closed-ws.pcap
+websocket-events:
+	mkdir -p $(D)
+	timeout 10 $(TSHARK) -n -r $(WS_INPUT) -Y websocket -T fields -e frame.number -e tcp.stream -e websocket.opcode -e websocket.payload_length -e websocket.fin -e websocket.mask | awk -F '\t' 'BEGIN{OFS="\t"} {n=split($$3,v,",");split($$4,p,",");split($$5,f,",");split($$6,m,",");for(i=1;i<=n;i++) print $$1,$$2,v[i],p[i],(f[i]=="True"),(m[i]=="True")}' >$(D)/ws-events.reference
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(WS_INPUT) --decode websocket 80 --tsv tcp.stream,websocket.opcode,websocket.payload_length,websocket.fin,websocket.mask | tail -n+2 | diff -u $(D)/ws-events.reference -
+	test "$$(wc -l <$(D)/ws-events.reference)" = 3
+	timeout 10 $(INSPECT) $(WS_INPUT) --decode websocket 80 --where 'websocket.message.opcode=1 && websocket.mask=true && tcp.dst_port=80' | jq -es 'length==2 and .[0].packet==7 and .[0]["websocket.request_in"]==5 and .[0]["websocket.response_in"]==6 and .[0]["websocket.offset"]==155 and .[0]["websocket.message.length"]==5 and .[1].upgrades==1 and .[1].frames==3 and .[1].messages==2 and .[1].controls==1 and .[1].selected==1 and .[1].fin==2 and (tostring|contains("Hello")|not)'
+	cp $(WS_INPUT) $(D)/ws-mask.pcap
+	printf '\005' | dd of=$(D)/ws-mask.pcap bs=1 seek=701 conv=notrunc status=none
+	timeout 10 $(INSPECT) $(D)/ws-mask.pcap --decode websocket 80 | jq -es 'length==3 and .[2].invalid==1 and .[2].fin==1 and all(.[];.packet!=7)'
+	cp $(WS_INPUT) $(D)/ws-split.pcap
+	printf '\001\001A\200\001B' | dd of=$(D)/ws-split.pcap bs=1 seek=767 conv=notrunc status=none
+	timeout 10 $(INSPECT) $(D)/ws-split.pcap --decode websocket 80 --tsv websocket.opcode,websocket.message.opcode,websocket.message.offset,websocket.message.complete,websocket.message.length --where 'flow.reverse=true' | tail -n+2 | cmp - <(printf '8\t1\t1\t0\t0\t\n8\t0\t1\t1\t1\t2\n')
+	cp $(WS_INPUT) $(D)/ws-close.pcap
+	printf '\210\002\003\350' | dd of=$(D)/ws-close.pcap bs=1 seek=769 conv=notrunc status=none
+	timeout 10 $(TSHARK) -n -r $(D)/ws-close.pcap -Y websocket.payload.close.status_code -T fields -e frame.number -e websocket.payload.close.status_code >$(D)/ws-close.reference
+	timeout 10 $(INSPECT) $(D)/ws-close.pcap --decode websocket 80 --tsv websocket.payload.close.status_code --where 'websocket.opcode=8' | tail -n+2 | diff -u $(D)/ws-close.reference -
+	test "$$(wc -l <$(D)/ws-close.reference)" = 1
+	timeout 10 $(EDITCAP) $(WS_INPUT) $(D)/ws-gap.pcapng 4
+	timeout 10 $(INSPECT) $(D)/ws-gap.pcapng --decode websocket 80 | jq -es 'length==1 and .[0].gap==1 and .[0].unpaired==1 and .[0].upgrades==0'

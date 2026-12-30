@@ -1044,6 +1044,36 @@ The same numeric control fields and packet origins are available for
 up to 1 MiB per sender. Only a valid initial MQTT 3.1.1 CONNECT enables
 broker dissection. A 5.0 CONNECT leaves the server bytes unpaired.
 
+## Query WebSocket frames across conversations
+
+```sh
+build/inspect/inspect tests/differential/closed-ws.pcap --decode websocket 80 --where 'websocket.message.opcode=1 && websocket.mask=true'
+build/inspect/inspect tests/differential/closed-ws.pcap --decode websocket 80 --tsv tcp.stream,websocket.opcode,websocket.payload_length,websocket.request_in,websocket.response_in
+```
+
+Choose a plaintext HTTP/1.1 server port. This mode requires ordered TCP
+from a SYN, an observed WebSocket Upgrade request and its matching 101
+response. It recognizes opening headers without verifying the accept
+digest. Selected extensions, including compression, prevent handoff to
+the frame parser. No decryption or standalone frame guessing is attempted.
+The example's opening messages complete in packets 5 and 6. A masked
+text frame finishes in packet 7. Packet 8 contains a pong and another text
+frame. Each frame gets its own row.
+
+The raw opcode is zero for continuation frames. For data frames,
+`websocket.message.opcode` gives the initial text or binary opcode.
+`websocket.message.offset` counts preceding data bytes in this message.
+`websocket.message.length` is present on the final data frame. Controls
+have no message fields. Header and payload together comprise
+`websocket.length`. The sender-relative `websocket.offset` includes
+preceding HTTP bytes. Frame numbers start at one per sender.
+
+The summary counts recognized upgrades, frames, completed data messages,
+control frames and data payload bytes before filtering. Check for partial
+frames and fragments, malformed data, gaps, handoffs to unsupported
+protocols and resource limits. Output excludes payloads and mask keys.
+See the [streaming profile](../../analysis/streams/README.md#streaming-websocket-frames).
+
 ## Complete HTTP and WebSocket streams
 
 ```sh

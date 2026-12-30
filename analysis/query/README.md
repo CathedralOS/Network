@@ -272,3 +272,9 @@ first filter. For example, `mqtt.topic="local/+"` matches those seven
 bytes literally. This comparison performs no MQTT wildcard expansion.
 Use `observed.resolve` and `observed.profile` to translate between
 profile names and their individual scope bits.
+
+The `websocket` profile exposes only numeric fields and flags. Use
+`websocket.opcode` for wire opcodes, including continuation zero, and
+`websocket.message.opcode` for the initial data opcode. For example,
+`websocket.message.complete=true && websocket.message.length>=1024`
+selects final frames of messages containing at least 1024 payload bytes.
