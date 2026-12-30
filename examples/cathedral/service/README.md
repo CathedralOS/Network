@@ -15,7 +15,13 @@ driver, broker and shared-page contracts.
 | [Events](../../events/build.omg) | [LiveEvents](../../events/main.omg) | DNS, subscribe, resume, stop |
 | [Chromatic](../../chromatic/build.omg) | [LinkedPage](../../chromatic/main.omg) | DNS, redirect, HTML, stylesheet, validation, badge |
 
-The separate [sharing profile](../../sharing/) starts a third task.
+[tasks.omg](tasks.omg) transfers the channel rights and checks DNS
+for two application tasks plus one provider. It calls the selected
+`Applications` implementation. The [stream profile](../../streams/main.omg)
+uses that launch to connect two [stream clients](../../../integrations/cathedral/streams/)
+to separate Linux peers through the same device owner.
+
+The [sharing profile](../../sharing/) starts a third task.
 It can cancel a bounded [EventSource subscription](../../sharing/control/subscription.omg)
 while a file transfer has no credit. It reuses `broker.start` through DNS and selects a socket owner per
 channel via `pump.grant_owner` and `pump.open_for`. Only the trusted

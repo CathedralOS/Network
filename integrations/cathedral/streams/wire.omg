@@ -1,0 +1,182 @@
+// One request and one reply per tagged Cathedral page. Protocol fields
+// have explicit values. Socket enum representation never crosses IPC.
+use {net}/channel.omg;
+use {network_sockets}/model.omg;
+use {network_internet}/bytes.omg as be;
+
+public const READ: u8 = 1;
+public const WRITE: u8 = 2;
+public const READY: u8 = 3;
+public const SHUTDOWN: u8 = 4;
+public const HEADER: u64 = 12;
+public const LIMIT: u64 = 1188;
+const REQUEST: u32 = 0x4e535401;
+const RESPONSE: u32 = 0x4e535481;
+
+public data Command [copy] {
+    action: u8;
+    number: u32;
+    count: u64;
+}
+
+machine valid(
+    command: Command
+) -> bool8 {
+    transition {
+        command.number == 0 -> false,
+        command.action == READ || command.action == WRITE -> command.count > 0 && command.count <= LIMIT,
+        command.action == READY || command.action == SHUTDOWN -> command.count == 0,
+        _ -> false
+    }
+}
+
+machine code(
+    status: |model|::Status
+) -> u8 {
+    transition status {
+        |model|::Status::OK -> 1,
+        |model|::Status::WouldBlock -> 2,
+        |model|::Status::End -> 3,
+        |model|::Status::Closed -> 4,
+        |model|::Status::Expired -> 5,
+        |model|::Status::TimedOut -> 6,
+        |model|::Status::Reset -> 7,
+        |model|::Status::Unreachable -> 8,
+        |model|::Status::Denied -> 9,
+        |model|::Status::Full -> 10,
+        |model|::Status::Conflict -> 11,
+        |model|::Status::Cancelled -> 12,
+        _ -> 0
+    }
+}
+
+machine decode(
+    tag: u8
+) -> |model|::Status {
+    transition tag {
+        1 -> |model|::Status::OK,
+        2 -> |model|::Status::WouldBlock,
+        3 -> |model|::Status::End,
+        4 -> |model|::Status::Closed,
+        5 -> |model|::Status::Expired,
+        6 -> |model|::Status::TimedOut,
+        7 -> |model|::Status::Reset,
+        8 -> |model|::Status::Unreachable,
+        9 -> |model|::Status::Denied,
+        10 -> |model|::Status::Full,
+        11 -> |model|::Status::Conflict,
+        12 -> |model|::Status::Cancelled,
+        _ -> |model|::Status::Invalid
+    }
+}
+
+machine allowed(
+    command: Command,
+    result: |model|::Result
+) -> bool8 {
+    let known: bool8 = valid(command) && code(result.status) != 0;
+    transition {
+        !known -> false,
+        result.status in |model|::Status::End -> command.action == READ && result.count == 0,
+        !(result.status in |model|::Status::OK) -> result.count == 0,
+        command.action == READY -> result.count <= 7 && ((result.count & 4) == 0 || (result.count & 1) != 0),
+        command.action == SHUTDOWN -> result.count == 0,
+        _ -> result.count > 0 && result.count <= command.count
+    }
+}
+
+// The caller fills the body first for WRITE requests and READ replies.
+machine header(
+    page: @mutable |channel|::Message,
+    marker: u32,
+    command: Command,
+    tag: u8,
+    count: u64,
+    payload: bool8
+)
+    requires count <= 1188
+{
+    |be|::put32(@mutable page.bytes[..], 0, marker);
+    page.bytes[4] = command.action;
+    page.bytes[5] = tag;
+    |be|::put(@mutable page.bytes[..], 6, count as u16);
+    |be|::put32(@mutable page.bytes[..], 8, command.number);
+    page.size = match payload {
+        true -> HEADER +| count,
+        false -> HEADER
+    };
+}
+
+public machine request(
+    page: @mutable |channel|::Message,
+    command: Command
+) -> bool8 {
+    let ok: bool8 = command.count <= 1188 && valid(command);
+    match ok && command.count <= 1188 {
+        true -> {
+            header(page, REQUEST, command, 0, command.count, command.action == WRITE);
+        },
+        false -> {
+            page.size = 0;
+        }
+    };
+    ok
+}
+
+public machine parse(
+    page: @|channel|::Message,
+    expected: u32
+) -> Command {
+    let action: u8 = page.bytes[4];
+    let command: Command = Command {
+        action: action,
+        number: |be|::dword(@page.bytes[..], 8),
+        count: |be|::word(@page.bytes[..], 6) as u64
+    };
+    let length: u64 = match action == WRITE {
+        true -> HEADER +| command.count,
+        false -> HEADER
+    };
+    let ok: bool8 = valid(command) && page.size == length && |be|::dword(@page.bytes[..], 0) == REQUEST && page.bytes[5] == 0 && command.number == expected;
+    transition ok {
+        true -> command,
+        false -> Command { .. }
+    }
+}
+
+public machine reply(
+    page: @mutable |channel|::Message,
+    command: Command,
+    result: |model|::Result
+) -> bool8 {
+    let ok: bool8 = result.count <= 1188 && allowed(command, result);
+    match ok && result.count <= 1188 {
+        true -> {
+            header(page, RESPONSE, command, code(result.status), result.count, command.action == READ);
+        },
+        false -> {
+            page.size = 0;
+        }
+    };
+    ok
+}
+
+public machine result(
+    page: @|channel|::Message,
+    command: Command
+) -> |model|::Result {
+    let answer: |model|::Result = |model|::Result {
+        status: decode(page.bytes[5]),
+        count: |be|::word(@page.bytes[..], 6) as u64
+    };
+    let length: u64 = match command.action == READ {
+        true -> HEADER +| answer.count,
+        false -> HEADER
+    };
+    let ok: bool8 = allowed(command, answer) && page.size == length && page.bytes[4] == command.action && |be|::dword(@page.bytes[..], 0) == RESPONSE
+        && |be|::dword(@page.bytes[..], 8) == command.number;
+    transition ok {
+        true -> answer,
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    }
+}

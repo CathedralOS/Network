@@ -1,0 +1,283 @@
+// One endpoint belongs to one authenticated channel and one socket owner.
+// Its policy and the next TCP initial sequence come from the provider.
+use wire.omg;
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {broker}/binding.omg;
+use {broker}/service.omg as broker;
+use {broker}/grants.omg;
+use {packets}/conversation.omg;
+use {net}/channel.omg;
+use {net}/control.omg;
+use {network_sockets}/model.omg;
+use {network_sockets}/service.omg as sockets;
+use {network_transport}/routed.omg;
+
+public data Permit [copy] {
+    owner: u64;
+    listener: u64;
+    service: u64;
+    route: |routed|::Binding;
+    connections: u64;
+    send_bytes: u64;
+    bytes_per_second: u64;
+}
+
+public data Endpoint {
+    channel: |ipc|::Channel;
+    bound: |binding|::Binding;
+    permit: Permit;
+    active: bool8;
+    opened: |model|::Opened;
+    flow: u64;
+    number: u32;
+    attempts: u64;
+    closes: u64;
+    requests: u64;
+    dropped: u64;
+    rejected: u64;
+    last: |model|::Account;
+}
+
+// Reserve one socket account and exactly two broker grants. Roll back
+// partial admission without disconnecting any other service.
+public machine attach(
+    endpoint: @mutable Endpoint,
+    table: @mutable |broker|::Broker,
+    service: @mutable |model|::Service,
+    channel: |ipc|::Channel,
+    permit: Permit,
+    now: u64
+) -> bool8 {
+    let policy: |model|::Policy = |model|::Policy {
+        scope: permit.route.link.scope,
+        sockets: 1,
+        send_bytes: permit.send_bytes,
+        expires: permit.route.expires
+    };
+    let allowed: bool8 = endpoint.permit.owner == 0 && channel.receiver != channel.sender && channel.receiver != 0 && channel.sender != 0 && permit.owner != 0
+        && permit.listener != 0 && permit.owner != permit.listener && permit.service != 0 && permit.connections > 0 && permit.connections <= 16
+        && permit.route.local_port != 0 && permit.route.remote_port != 0 && (permit.route.local_port as u64) +| permit.connections <= 65536 && permit.bytes_per_second >= 2400;
+    mutable candidate: |routed|::Channel;
+    let granted: bool8 = allowed && |routed|::bind(@mutable candidate, permit.route, now) && (|sockets|::grant(service, permit.owner, policy, now) in |model|::Status::OK);
+    let valid: bool8 = match granted {
+        false -> false,
+        true -> {
+            let budget: |channel|::Budget = |channel|::Budget {
+                flows: 1,
+                queued_bytes: 1200,
+                bytes_per_second: permit.bytes_per_second
+            };
+            let reach: u64 = |grants|::issue(@mutable table.grants, permit.owner, policy.scope, permit.service, |channel|::REACH, budget);
+            let serve: u64 = |grants|::issue(@mutable table.grants, permit.listener, policy.scope, permit.service, |channel|::SERVE, budget);
+            match reach != 0 && serve != 0 {
+                true -> {
+                    endpoint.channel = channel;
+                    endpoint.permit = permit;
+                    endpoint.bound.caller = permit.owner;
+                    endpoint.bound.listener = permit.listener;
+                    endpoint.bound.reach = reach;
+                    endpoint.bound.serve = serve;
+                    endpoint.active = true;
+                    true
+                },
+                false -> {
+                    _ = |broker|::revoke(table, permit.owner, reach, reach);
+                    _ = |broker|::revoke(table, permit.listener, serve, serve);
+                    _ = |sockets|::revoke(service, permit.owner);
+                    false
+                }
+            }
+        }
+    };
+    valid
+}
+
+public machine revoke(
+    endpoint: @mutable Endpoint,
+    table: @mutable |broker|::Broker,
+    service: @mutable |model|::Service
+) {
+    match endpoint.active {
+        true -> {
+            endpoint.active = false;
+            _ = |sockets|::revoke(service, endpoint.permit.owner);
+            let reach: u64 = endpoint.bound.reach;
+            let serve: u64 = endpoint.bound.serve;
+            _ = |broker|::revoke(table, endpoint.bound.caller, reach, reach);
+            _ = |broker|::revoke(table, endpoint.bound.listener, serve, serve);
+            endpoint.bound.flow = 0;
+            endpoint.flow = 0;
+            endpoint.opened = |model|::Opened { .. };
+        },
+        false -> {}
+    };
+}
+
+machine authorized(
+    endpoint: @Endpoint,
+    table: @|broker|::Broker,
+    now: u64
+) -> bool8 {
+    let reach: u64 = endpoint.bound.reach;
+    let serve: u64 = endpoint.bound.serve;
+    endpoint.active && now < endpoint.permit.route.expires && |grants|::allows(table.grants.slots[reach % 16], endpoint.permit.owner, reach, |channel|::REACH)
+        && |grants|::allows(table.grants.slots[serve % 16], endpoint.permit.listener, serve, |channel|::SERVE)
+}
+
+// A control event follows Cathedral's binding dispatch. OPEN authorizes
+// one connection attempt. The first readiness query reports its outcome.
+public machine control_event(
+    endpoint: @mutable Endpoint,
+    table: @|broker|::Broker,
+    service: @mutable |model|::Service,
+    op: u64,
+    sequence: u32,
+    now: u64
+) -> bool8 {
+    let live: bool8 = authorized(endpoint, table, now);
+    let port: u64 = (endpoint.permit.route.local_port as u64) +| endpoint.attempts;
+    let ok: bool8 = match {
+        !live -> false,
+        op == |control|::OPEN && endpoint.flow == 0 && |binding|::active(table, @endpoint.bound) && port <= 65535 && endpoint.attempts < endpoint.permit.connections -> {
+            mutable route: |routed|::Binding = endpoint.permit.route;
+            route.local_port = port as u16;
+            endpoint.flow = endpoint.bound.flow;
+            endpoint.number = 0;
+            endpoint.attempts = endpoint.attempts +| 1;
+            endpoint.opened = |sockets|::open(service, endpoint.permit.owner, |model|::Mode::Connect, route, sequence, now);
+            true
+        },
+        op == |control|::CHECK -> endpoint.flow != 0 && endpoint.flow == endpoint.bound.flow && |binding|::active(table, @endpoint.bound),
+        op == |control|::CLOSE && endpoint.flow != 0 && endpoint.bound.flow == 0 -> {
+            _ = |sockets|::cancel(service, endpoint.permit.owner, endpoint.opened.handle);
+            endpoint.closes = endpoint.closes +| 1;
+            endpoint.flow = 0;
+            endpoint.opened = |model|::Opened { .. };
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine perform(
+    service: @mutable |model|::Service,
+    owner: u64,
+    handle: |model|::Handle,
+    command: |wire|::Command,
+    page: @mutable |channel|::Message,
+    now: u64
+) -> |model|::Result {
+    let end: u64 = |wire|::HEADER +| command.count;
+    let result: |model|::Result = match {
+        end < 12 || end > 1200 -> |model|::Result { status: |model|::Status::Invalid, .. },
+        command.action == |wire|::WRITE -> |sockets|::write(service, owner, handle, @page.bytes[12..end], now),
+        command.action == |wire|::READ -> |sockets|::read(service, owner, handle, @mutable page.bytes[12..end], now),
+        _ -> {
+            let state: |model|::Ready = |sockets|::ready(service, owner, handle, now);
+            let flags: u64 = match state.readable {
+                true -> 1,
+                false -> 0
+            } +| match state.writable {
+                true -> 2,
+                false -> 0
+            } +| match state.eof {
+                true -> 4,
+                false -> 0
+            };
+            match {
+                !(state.status in |model|::Status::OK) -> |model|::Result { status: state.status, .. },
+                command.action == |wire|::READY -> |model|::Result { status: state.status, count: flags },
+                |sockets|::shutdown(service, owner, handle, now) -> |model|::Result { status: |model|::Status::OK, .. },
+                _ -> |model|::Result { status: |model|::Status::WouldBlock, .. }
+            }
+        }
+    };
+    result
+}
+
+// Execute only a charged Message event. A malformed request or an
+// out-of-order number is terminal. Never retry an ambiguous operation.
+public machine execute(
+    endpoint: @mutable Endpoint,
+    table: @|broker|::Broker,
+    service: @mutable |model|::Service,
+    flow: u64,
+    page: @mutable |channel|::Message,
+    now: u64
+) -> bool8 {
+    let command: |wire|::Command = |wire|::parse(page, endpoint.number +| 1);
+    let permitted: bool8 = authorized(endpoint, table, now) && flow != 0 && flow == endpoint.flow && flow == endpoint.bound.flow && |binding|::active(
+        table,
+        @endpoint.bound
+    );
+    let accepted: bool8 = match permitted && command.action != 0 && endpoint.number < 0xffffffff {
+        true -> {
+            endpoint.number = command.number;
+            endpoint.requests = endpoint.requests +| 1;
+            let result: |model|::Result = match endpoint.opened.status in |model|::Status::OK {
+                true -> perform(service, endpoint.permit.owner, endpoint.opened.handle, command, page, now),
+                false -> |model|::Result { status: endpoint.opened.status, .. }
+            };
+            |wire|::reply(page, command, result)
+        },
+        false -> {
+            endpoint.rejected = endpoint.rejected +| 1;
+            page.size = 0;
+            false
+        }
+    };
+    accepted
+}
+
+// Poll at the current kernel tick, never at a caller-provided deadline.
+// An idle reader receives no unsolicited data. Close only this endpoint
+// on a malformed message, lost reply, expired permission or disconnect.
+public machine step(
+    gate: @|kernel|::Gate,
+    endpoint: @mutable Endpoint,
+    table: @mutable |broker|::Broker,
+    service: @mutable |model|::Service,
+    sequence: u32,
+    tick: u64,
+    now: u64
+) -> bool8
+    blocks?
+{
+    mutable page: |channel|::Message;
+    let clock: u64 = |kernel|::Kernel::clock(gate);
+    let event: |conversation|::Event = match authorized(endpoint, table, now) {
+        true ->
+            blocks? |conversation|::step(gate, endpoint.channel.receiver, endpoint.channel.sender, table, @mutable endpoint.bound, clock, tick, @mutable page),
+        false -> |conversation|::Event::Failed
+    };
+    let live: bool8 = match event {
+        |conversation|::Event::Idle -> true,
+        |conversation|::Event::Dropped -> {
+            endpoint.dropped = endpoint.dropped +| 1;
+            true
+        },
+        |conversation|::Event::Control { op, accepted } -> !accepted || control_event(endpoint, table, service, op, sequence, now),
+        |conversation|::Event::Message { flow } ->
+            execute(endpoint, table, service, flow, @mutable page, now) && (blocks? |conversation|::respond(
+                gate,
+                endpoint.channel.sender,
+                table,
+                @endpoint.bound,
+                flow,
+                clock,
+                @mutable page
+            )),
+        _ -> false
+    };
+    let done: bool8 = endpoint.flow == 0 && endpoint.attempts >= endpoint.permit.connections;
+    match endpoint.active && (!live || done) {
+        true -> {
+            endpoint.last = |sockets|::account(service, endpoint.permit.owner, now);
+            revoke(endpoint, table, service);
+        },
+        false -> {}
+    };
+    live
+}

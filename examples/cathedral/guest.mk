@@ -58,7 +58,7 @@ define check_peers
 	    command -v iptables >/dev/null
 	    command -v tshark >/dev/null
 	fi
-	if test "$(GUEST)" = listening; then
+	if test "$(GUEST)" = listening || test "$(GUEST)" = streams; then
 	    export SOCAT="$${SOCAT:-socat}"
 	    command -v "$$SOCAT" >/dev/null
 	    command -v tshark >/dev/null
@@ -88,11 +88,10 @@ package smoke tap:
 	NETWORK="$$PWD"
 	if test "$@" = tap; then
 	    case "$(GUEST)" in
-	        sharing) export LISTENING=0;;
-	        listening) export LISTENING=1;;
-	        *) echo 'Use GUEST=sharing or GUEST=listening for tap' >&2; exit 1;;
+	        sharing|listening|streams) export TAP_GUEST="$(GUEST)";;
+	        *) echo 'Use GUEST=sharing, GUEST=streams or GUEST=listening for tap' >&2; exit 1;;
 	    esac
-	    if test "$$LISTENING" = 0; then
+	    if test "$(GUEST)" = sharing; then
 	        if test "$(IP_VERSION)" = 6; then
 	            export IP6TABLES="$${IP6TABLES:-ip6tables}"
 	            command -v "$$IP6TABLES" >/dev/null
@@ -122,7 +121,9 @@ package smoke tap:
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/adapter-test source/distribution/lab/network/Network/integrations/cathedral/build.omg </dev/null
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/sockets-test source/distribution/lab/network/Network/stack/sockets/build.omg </dev/null
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/question-tests source/distribution/lab/network/Network/examples/cathedral/service/build.omg </dev/null
-	if test "$(GUEST)" = sharing; then
+	if test "$(GUEST)" = streams; then
+	    timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/stream-tests source/distribution/lab/network/Network/integrations/cathedral/streams/build.omg </dev/null
+	elif test "$(GUEST)" = sharing; then
 	    timeout 120 "$$OMEGA_BIN" build --compare-tests --build-dir build/credit-tests "$(PACKAGE)/control/build.omg" </dev/null
 	elif test "$(GUEST)" = events; then
 	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/event-tests "$(PACKAGE)/subscription/build.omg" </dev/null
@@ -157,7 +158,7 @@ package smoke tap:
 	} >"$$dir/build.txt"
 	find source/distribution/lab/network/Network -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >"$$dir/staged.sha256"
 	{
-	    if test "$(GUEST)" = sharing; then
+	    if test "$(GUEST)" = sharing || test "$(GUEST)" = streams; then
 	        cat "$$NETWORK/examples/sharing/bundle.env"
 	        printf 'CATHEDRAL_LAUNCH_1_ELF=%s\n' "$$image_file"
 	    else cat "$$NETWORK/examples/cathedral/bundle.env"

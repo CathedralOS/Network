@@ -1,0 +1,214 @@
+use {runtime}/kernel.omg;
+use {runtime}/time.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {net}/channel.omg;
+use {net}/control.omg;
+use {packets}/page.omg as pages;
+use {packets}/conversation.omg;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_streams}/client.omg as streams;
+use {cathedral_streams}/wire.omg;
+use {network_sockets}/model.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public machine read(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    fast: bool8,
+    end: u64
+) -> u64
+    blocks?
+{
+    mutable stream: |streams|::Stream;
+    // Let the other application fill a receive window first.
+    let started: bool8 = (!fast || (blocks? pause(gate, end, 100))) && (blocks? |streams|::open(gate, @mutable stream, @channel, end));
+    let result: u64 = match {
+        !started -> 30,
+        !fast -> blocks? stalled(gate, @mutable stream),
+        _ -> blocks? echo(gate, @mutable stream, channel, end)
+    };
+    match result != 0 {
+        true -> {
+            |clock|::report(gate, "Network stream consumer failed\n");
+        },
+        false -> {}
+    };
+    result
+}
+
+machine pause(
+    gate: @|kernel|::Gate,
+    end: u64,
+    ticks: u64
+) -> bool8
+    blocks?
+{
+    let resume: u64 = |clock|::ticks(gate) +| ticks;
+    match resume < end {
+        true -> {
+            _ = blocks? |time|::park_until(gate, resume);
+        },
+        false -> {}
+    };
+    let current: u64 = |clock|::ticks(gate);
+    current >= resume && current < end
+}
+
+machine stalled(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream
+) -> u64
+    blocks?
+{
+    mutable data: [u8; 224];
+    let zeros: [u8; 224];
+    let request: bool8 = blocks? send(gate, stream, "hold", 400);
+    let delivered: bool8 = request && (blocks? exact(gate, stream, @mutable data[..], 400)) && |slice|::bytes_equal(@data[..], @zeros[..]);
+    match delivered {
+        true -> {
+            |clock|::report(gate, "Network stream reader withholding credit after 224 bytes\n");
+        },
+        false -> {}
+    };
+    let cancelled: bool8 = delivered && (blocks? pause(gate, stream.until, 500)) && (blocks? |streams|::close(gate, stream));
+    match cancelled {
+        true -> {
+            |clock|::report(gate, "Network stream reader cancelled\n");
+        },
+        false -> {}
+    };
+    transition {
+        !request -> 31,
+        !delivered -> 32,
+        !cancelled -> 33,
+        _ -> 0
+    }
+}
+
+// The second connection sends a valid page with the retired tag first.
+// After both byte exchanges finish, repeat a command number deliberately.
+// The provider must reject that page and revoke only this client.
+machine echo(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    channel: |ipc|::Channel,
+    end: u64
+) -> u64
+    blocks?
+{
+    let previous: u64 = stream.flow;
+    let delivered: bool8 = blocks? round_trip(gate, stream, "one\ntwo\n");
+    let closed: bool8 = delivered && (blocks? |streams|::close(gate, stream));
+    let denied: bool8 = closed && ((blocks? |conversation|::call_until(gate, channel.receiver, channel.sender, |control|::CHECK, previous, end)) in |control|::Result::Denied);
+    let opened: bool8 = denied && (blocks? |streams|::open(gate, stream, @channel, end)) && stream.flow != previous;
+    mutable page: |channel|::Message;
+    let stale: |wire|::Command = |wire|::Command { number: 1, action: |wire|::WRITE, count: 4 };
+    let offered: bool8 = opened && |wire|::request(@mutable page, stale) && |slice|::copy_bytes_range("late", @mutable page.bytes[..], 0, 12, 4)
+        && (blocks? |pages|::publish(gate, channel.sender, previous, @page));
+    let echoed: bool8 = offered && (blocks? round_trip(gate, stream, "sky\nsea\n"));
+    let repeated: |wire|::Command = |wire|::Command { number: stream.number, action: |wire|::READY, count: 0 };
+    let stopped: bool8 = echoed && |wire|::request(@mutable page, repeated) && (blocks? |pages|::publish(gate, channel.sender, stream.flow, @page));
+    match stopped {
+        true -> {
+            |clock|::report(gate, "Network stream short writes and reads verified on two connections\n");
+        },
+        false -> {}
+    };
+    transition {
+        !delivered -> 34,
+        !closed -> 35,
+        !denied -> 36,
+        !opened -> 37,
+        !offered -> 38,
+        !echoed -> 39,
+        !stopped -> 40,
+        _ -> 0
+    }
+}
+
+machine round_trip(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    expected: @[u8]
+) -> bool8
+    blocks?
+{
+    mutable bytes: [u8; 8];
+    let first: bool8 = expected.length == 8 && (blocks? send(gate, stream, expected, 400)) && (blocks? exact(gate, stream, @mutable bytes[..4], 400));
+    let second: bool8 = first && expected.length == 8 && (blocks? send(gate, stream, @expected[4..], 400)) && (blocks? exact(
+        gate,
+        stream,
+        @mutable bytes[4..],
+        400
+    ));
+    second && |slice|::bytes_equal(@bytes[..], expected) && (blocks? finish(gate, stream, false, 400))
+}
+
+machine send(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    bytes: @[u8],
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let result: |model|::Result = blocks? |streams|::write(gate, stream, bytes);
+    let again: bool8 = fuel > 0 && (result.status in |model|::Status::WouldBlock) && (blocks? pause(gate, stream.until, 1));
+    transition again && fuel > 0 {
+        true -> blocks? send(gate, stream, bytes, fuel - 1),
+        false -> (result.status in |model|::Status::OK) && result.count == 4
+    }
+}
+
+machine exact(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    bytes: @mutable [u8],
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let size: u64 = match bytes.length == 224 {
+        true -> 224,
+        false ->
+            match bytes.length >= 2 {
+                true -> 2,
+                false -> bytes.length
+            }
+    };
+    let result: |model|::Result = blocks? |streams|::read(gate, stream, @mutable bytes[..size]);
+    let count: u64 = result.count;
+    let again: bool8 = fuel > 0 && (result.status in |model|::Status::WouldBlock) && (blocks? pause(gate, stream.until, 1));
+    transition {
+        fuel == 0 -> false,
+        again -> blocks? exact(gate, stream, bytes, fuel - 1),
+        !(result.status in |model|::Status::OK) || count == 0 || count > bytes.length -> false,
+        count == bytes.length -> true,
+        _ -> blocks? exact(gate, stream, @mutable bytes[count..], fuel - 1)
+    }
+}
+
+machine finish(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    sent: bool8,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let state: |streams|::State = blocks? |streams|::ready(gate, stream);
+    mutable last: [u8; 1];
+    let shutdown: bool8 = !sent && state.eof && ((blocks? |streams|::read(gate, stream, @mutable last[..])).status in |model|::Status::End) && ((blocks? |streams|::shutdown(
+        gate,
+        stream
+    )) in |model|::Status::OK);
+    let again: bool8 = fuel > 0 && (state.status in |model|::Status::OK) && (sent || shutdown || !state.eof) && (blocks? pause(gate, stream.until, 1));
+    transition {
+        sent && (state.status in |model|::Status::Closed) -> true,
+        again && fuel > 0 -> blocks? finish(gate, stream, sent || shutdown, fuel - 1),
+        _ -> false
+    }
+}
