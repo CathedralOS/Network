@@ -12,19 +12,21 @@ make -j2 verify
 make source-check
 ```
 
-The [ae1103c](https://github.com/CathedralOS/Network/commit/ae1103c7fc39c1b2878a408f8a382efdf4fcb98f)
-source tree passed 586 native/Psi comparisons from 61 test roots and
-68 source checks with Omega b74e4359 and Cathedral 65172782. The Cathedral adapter and replay require
+The [0c186df](https://github.com/CathedralOS/Network/commit/0c186df13f8280393cd68defc3b484b67a614866)
+source tree passed 622 native/Psi comparisons from 62 test roots and
+70 source checks with Omega b74e4359 and Cathedral 65172782. The Cathedral adapter and replay require
 the sibling Cathedral checkout. Use `make test` for the standalone roots.
 The compiler verifies the source graphs separately. Per-root logs are in
 `build/check/<path>/results.log`. A root with no comparisons fails.
 
 The same checkout passed `make -f tests/differential/Makefile` with
-TShark 4.4.19. The CLI listed 232 field definitions and 419 filter
+TShark 4.4.19. The CLI listed 254 field definitions and 448 filter
 entries. Of those fields the [numeric map](../tests/differential/fields.tsv)
 explicitly compares 197 names in 65 packet rows. Separate checks cover
-streams, including TLS records across conversations, and do not contribute
-to that packet coverage count. The list lengths are discoverability
+[DNS service records](../tests/differential/README.md#multicast-dns-and-service-records)
+on eight IPv4 and IPv6 frames, [receive windows](../tools/inspect/guides/tcp.md#receive-windows-and-bytes-in-flight)
+on 191 TCP frames, and TLS records across conversations. These do not
+contribute to the numeric map count. The list lengths are discoverability
 metrics. They do not measure protocol correctness or filter compatibility.
 
 The verification target also checks formatting, local UDP and TCP examples,
@@ -47,6 +49,7 @@ make -f tests/peers/Makefile
 
 | Reproduce separately | What to inspect |
 | --- | --- |
+| `make -f tests/schema/Makefile` | [Omega case and field numbers](../tests/schema/) map to an external enum and a oneof. Compare bytes and decoded output with protoc. |
 | `make -f tests/peers/Makefile resolver` | [dnsmasq](../examples/resolver/) serves aliases, negative responses and a truncated datagram retried over TCP. |
 | `make -f tests/url_interop/Makefile` | [Offline WPT fixtures](../tests/url_interop/) compare browser URLs, redirects and IDNA, including explicit stricter refusals. |
 | `make idna psl` | IDNA normalization and public suffix policy use native providers. |
@@ -69,7 +72,7 @@ make -f tests/peers/Makefile
 | `make -f tests/websocket/Makefile` | websocketd independently checks the upgrade, fragmented echo, ping and shutdown. |
 | `make -f tools/capture/Makefile check` | libpcap selects synthetic packets. Includes live-pipe rotation, replay, short input, output failure and invalid arguments. |
 | `make -f tools/segments/Makefile compare` | TShark and mergecap check timestamp order, per-interface metadata and payload bytes across PCAP and PCAPNG. |
-| `make inspect && make -f tests/differential/Makefile` | [TShark, editcap and jq](../tests/differential/) compare fields, trees, timestamps, filters, stream bytes, application units and protocol hierarchies. |
+| `make inspect && make -f tests/differential/Makefile` | [TShark, editcap, text2pcap and jq](../tests/differential/) compare fields, trees, timestamps, filters, stream bytes, application units and protocol hierarchies. |
 
 ## Additional fixtures
 
@@ -130,6 +133,10 @@ Use trusted dependencies. Do not substitute a live public peer.
 - [Large-stream comparison](../tests/benchmarks/capture/) checks offsets above
   4 GiB, timestamps and reader peak memory. Run
   `make -f tests/benchmarks/capture/Makefile compare` with GNU time.
+- [Large TCP and application replay](../tests/benchmarks/capture/) uses
+  `make -f tests/benchmarks/capture/Makefile long-stream long-http replay`.
+  Compare raw bytes, HTTP messages and TLS records. For interleaved
+  HTTP/2 streams use `make -f tests/differential/Makefile http2-objects`.
 - [Streaming TLS](../tests/benchmarks/capture/) uses
   `make -f tests/benchmarks/capture/Makefile records` to compare 1,024 records
   with TShark and `large-records` to check the final event beyond 4 GiB.
@@ -158,6 +165,9 @@ Use trusted dependencies. Do not substitute a live public peer.
   The [optional Chromatic guest](../examples/chromatic/) resolves links
   from a document served by nginx and computes a CSS color. TShark and
   the inspector check every resulting connection and response.
+  The [shared provider](../examples/sharing/) checks backpressure,
+  cancellation and reader disconnects across two independently authorized
+  applications.
 - [Windowed TCP](../stack/endpoints/tcp_window/interop.md) describes the
   independent smoltcp exchange. The committed tests replay its segments.
 - [Chromatic](https://github.com/CathedralOS/Chromatic/pull/116) pins the
@@ -166,6 +176,13 @@ Use trusted dependencies. Do not substitute a live public peer.
   same-origin redirects, integrity metadata and stylesheet cascade order
   under reverse response delivery from a Python h2 peer. [The HTTP/3 profile](https://github.com/CathedralOS/Chromatic/pull/123)
   adds `python3 tools/verify.py quic` and checks IPv4 and IPv6 with ngtcp2.
+  Later checks exercise [DNSSEC](https://github.com/CathedralOS/Chromatic/pull/160),
+  [streamed events](https://github.com/CathedralOS/Chromatic/pull/170),
+  [profile sockets](https://github.com/CathedralOS/Chromatic/pull/176),
+  [ordered HTTPS and CONNECT](https://github.com/CathedralOS/Chromatic/pull/188)
+  and [CORS](https://github.com/CathedralOS/Chromatic/pull/190). Use the pins
+  and verification commands in the relevant consumer revision. Its
+  optional profiles also include `dnssec` and `quic-dnssec`.
 
 Record test versions and raw results before updating a comparison. Keep
 captures and decoded fields private unless their contents are explicitly
