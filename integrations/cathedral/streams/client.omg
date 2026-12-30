@@ -1,0 +1,194 @@
+// Serial byte-stream operations on a dedicated Cathedral conversation.
+// The provider chooses the peer. A short write means only that the
+// acknowledged prefix was queued. Never retry on an ambiguous reply.
+use wire.omg;
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {net}/control.omg;
+use {net}/channel.omg;
+use {packets}/conversation.omg;
+use {packets}/page.omg as pages;
+use {network_sockets}/model.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Stream {
+    channel: |ipc|::Channel;
+    flow: u64;
+    number: u32;
+    until: u64;
+    failed: bool8;
+}
+
+public data State [copy] {
+    status: |model|::Status;
+    readable: bool8;
+    writable: bool8;
+    eof: bool8;
+}
+
+machine live(
+    gate: @|kernel|::Gate,
+    deadline: u64
+) -> bool8 {
+    mutable registers: [u64; 8];
+    deadline != 0 && deadline != 0xffffffffffffffff && |kernel|::Kernel::clock_read(gate, |kernel|::Kernel::clock(gate), @mutable registers) == 0
+        && registers[0] < deadline
+}
+
+// Open starts an asynchronous connect. Check ready for writability or
+// handle WouldBlock from read and write. Use absolute kernel ticks.
+public machine open(
+    gate: @|kernel|::Gate,
+    stream: @mutable Stream,
+    channel: @|ipc|::Channel,
+    deadline: u64
+) -> bool8
+    blocks?
+{
+    let available: bool8 = !stream.failed && stream.flow == 0 && live(gate, deadline);
+    let opened: bool8 = match available {
+        true -> {
+            let result: |control|::Result = blocks? |conversation|::call_until(gate, channel.receiver, channel.sender, |control|::OPEN, 0, deadline);
+            match result {
+                |control|::Result::Ready { flow } -> {
+                    stream.channel.receiver = channel.receiver;
+                    stream.channel.sender = channel.sender;
+                    stream.flow = flow;
+                    stream.until = deadline;
+                    stream.number = 0;
+                    stream.failed = !live(gate, deadline);
+                    !stream.failed
+                },
+                |control|::Result::Denied -> false,
+                _ -> {
+                    stream.failed = true;
+                    false
+                }
+            }
+        },
+        false -> false
+    };
+    opened
+}
+
+// Closing a live stream cancels pending work. For orderly shutdown,
+// wait for EOF and terminal Closed after requesting the local FIN.
+public machine close(
+    gate: @|kernel|::Gate,
+    stream: @mutable Stream
+) -> bool8
+    blocks?
+{
+    let result: |control|::Result = match !stream.failed && stream.flow != 0 && live(gate, stream.until) {
+        true -> blocks? |conversation|::call_until(gate, stream.channel.receiver, stream.channel.sender, |control|::CLOSE, stream.flow, stream.until),
+        false -> |control|::Result::Invalid
+    };
+    let closed: bool8 = match result {
+        |control|::Result::Ready { flow } -> flow == stream.flow && live(gate, stream.until),
+        _ -> false
+    };
+    stream.flow = 0;
+    stream.failed = !closed;
+    closed
+}
+
+machine call(
+    gate: @|kernel|::Gate,
+    stream: @mutable Stream,
+    page: @mutable |channel|::Message,
+    action: u8,
+    count: u64
+) -> |model|::Result
+    blocks?
+{
+    let command: |wire|::Command = |wire|::Command { action: action, count: count, number: stream.number +| 1 };
+    let valid: bool8 = !stream.failed && stream.flow != 0 && stream.number < 0xffffffff && live(gate, stream.until) && |wire|::request(page, command);
+    let result: |model|::Result = match valid && (blocks? |pages|::publish(gate, stream.channel.sender, stream.flow, page)) && (blocks? |pages|::take_until(
+            gate,
+            stream.channel.receiver,
+            stream.flow,
+            stream.until,
+            page
+        )) && live(gate, stream.until) {
+        true -> |wire|::result(page, command),
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    };
+    match result.status in |model|::Status::Invalid {
+        true -> {
+            stream.failed = true;
+        },
+        false -> {
+            stream.number = command.number;
+        }
+    };
+    result
+}
+
+public machine ready(
+    gate: @|kernel|::Gate,
+    stream: @mutable Stream
+) -> State
+    blocks?
+{
+    mutable page: |channel|::Message;
+    let result: |model|::Result = blocks? call(gate, stream, @mutable page, |wire|::READY, 0);
+    State {
+        status: result.status,
+        readable: (result.count & 1) != 0,
+        writable: (result.count & 2) != 0,
+        eof: (result.count & 4) != 0 || (result.status in |model|::Status::Closed)
+    }
+}
+
+public machine write(
+    gate: @|kernel|::Gate,
+    stream: @mutable Stream,
+    bytes: @[u8]
+) -> |model|::Result
+    blocks?
+{
+    mutable page: |channel|::Message;
+    let count: u64 = match bytes.length < |wire|::LIMIT {
+        true -> bytes.length,
+        false -> |wire|::LIMIT
+    };
+    let copied: bool8 = count > 0 && |slice|::copy_bytes_range(bytes, @mutable page.bytes[..], 0, |wire|::HEADER, count);
+    transition copied {
+        true -> blocks? call(gate, stream, @mutable page, |wire|::WRITE, count),
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    }
+}
+
+public machine read(
+    gate: @|kernel|::Gate,
+    stream: @mutable Stream,
+    out: @mutable [u8]
+) -> |model|::Result
+    blocks?
+{
+    mutable page: |channel|::Message;
+    let count: u64 = match out.length < |wire|::LIMIT {
+        true -> out.length,
+        false -> |wire|::LIMIT
+    };
+    let result: |model|::Result = match count > 0 {
+        true -> blocks? call(gate, stream, @mutable page, |wire|::READ, count),
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    };
+    let complete: bool8 = !(result.status in |model|::Status::OK) || |slice|::copy_bytes_range(@page.bytes[..], out, |wire|::HEADER, 0, result.count);
+    transition complete {
+        true -> result,
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    }
+}
+
+public machine shutdown(
+    gate: @|kernel|::Gate,
+    stream: @mutable Stream
+) -> |model|::Status
+    blocks?
+{
+    mutable page: |channel|::Message;
+    let result: |model|::Result = blocks? call(gate, stream, @mutable page, |wire|::SHUTDOWN, 0);
+    result.status
+}

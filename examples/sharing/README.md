@@ -14,13 +14,15 @@ application channel. Use this example to test independent readers.
 For Linux TCP directly on Ethernet, including live neighbor eviction
 and packet loss, see [the isolated TAP trial](tap.md) for IPv4 or
 [the IPv6 run](tap.md#ipv6-with-a-linux-router).
+For applications that write their own requests and can reconnect, see
+[the stream guest](../streams/).
 
 ## Follow one request
 
 | Event | Decision | Evidence |
 | --- | --- | --- |
-| The supervisor launches the provider | [start](main.omg) transfers the provider's half of two one-way channels. The supervisor keeps its own launch control channel | Both applications check that the kernel denies device access |
-| The address becomes usable | [broker.start](../cathedral/service/broker.omg) receives a lease or router advertisement, probes the address and completes one brokered DNS exchange | [resolve](main.omg) requires the expected address before it transfers the other endpoints to the slow child or sends a START |
+| The supervisor launches the provider | [start](../cathedral/service/tasks.omg) transfers the provider's half of two one-way channels. The supervisor keeps its own launch control channel | Both applications check that the kernel denies device access |
+| The address becomes usable | [broker.start](../cathedral/service/broker.omg) receives a lease or router advertisement, probes the address and completes one brokered DNS exchange | [resolve](../cathedral/service/tasks.omg) requires the expected address before it transfers the other endpoints to the slow child or sends a START |
 | A reader asks to start | [begin](provider.omg) chooses the fixed GET and tuple from the channel role | One socket and 1200 queued send bytes per owner. Only the lab peer for the selected family, `10.0.2.2` or `2001:db8:1::2`, is admitted on port 18181 |
 | The device delivers a frame | [drive](provider.omg) admits one frame, checks each reader once and polls one round-robin output | [pump](../cathedral/service/pump.omg) checks scope, slot and generation. Each first GET is omitted to require independent retransmission |
 | A response page is available | [issue](control/credit.omg) spends the sole outstanding credit for that reader | A withheld ACK stops its socket reads. Other reads and both TCP timers can advance |

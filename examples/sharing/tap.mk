@@ -20,7 +20,8 @@ run:
 	export parent_namespace
 	test -n "$$parent_namespace"
 	modes=(stream pressure)
-	if test "$${LISTENING:-0}" = 1; then modes=(listener)
+	if test "$${TAP_GUEST:-sharing}" = listening; then modes=(listener)
+	elif test "$${TAP_GUEST:-sharing}" = streams; then modes=(streams)
 	elif test "$$IP_VERSION" = 6; then modes+=(refused conflict)
 	fi
 	for mode in "$${modes[@]}"; do
@@ -83,6 +84,8 @@ run:
 	fi
 	if test "$$MODE" = listener; then
 	    service+=(--port=0)
+	elif test "$$MODE" = streams; then
+	    printf '%s\n' 'set -eu' 'dd bs=1 count=4 status=none >streams/request' 'test "$$(cat streams/request)" = hold' 'head -c 8192 /dev/zero' >streams/hold
 	else
 	    make -C "$$MODE" --no-print-directory -f "$$NETWORK/examples/sharing/peer.mk" prepare
 	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/sharing/nginx.conf" >"$$MODE/nginx.conf"
@@ -96,16 +99,21 @@ run:
 	    "--address=/omega.invalid/$$answer" --local-ttl=60 --log-facility=- --pid-file= >"$$MODE-dns.log" 2>&1 &
 	peers=($$!)
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
-	if test "$$MODE" != listener; then
+	if test "$$MODE" = streams; then
+	    "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18182,bind=$$endpoint,reuseaddr" 'EXEC:/bin/sh streams/hold' </dev/null >streams/hold.log 2>&1 &
+	    peers+=($$!)
+	    "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18183,bind=$$endpoint,reuseaddr,fork" 'EXEC:/bin/dd bs=1 count=8 status=none' </dev/null >streams/echo.log 2>&1 &
+	    peers+=($$!)
+	elif test "$$MODE" != listener; then
 	    timeout 125 "$$NGINX_BIN" -g 'user root;' -p "$$PWD/$$MODE/" -e stderr -c "$$PWD/$$MODE/nginx.conf" >"$$MODE-http.log" 2>&1 &
 	    peers+=($$!)
 	fi
 	for attempt in {1..50}; do
-	    if { test "$$MODE" = listener || test -s "$$MODE/nginx.pid"; } && test -s "$$MODE-dns.log" && grep -q started "$$MODE-dns.log"; then break; fi
+	    if { test "$$MODE" = listener || test "$$MODE" = streams || test -s "$$MODE/nginx.pid"; } && test -s "$$MODE-dns.log" && grep -q started "$$MODE-dns.log"; then break; fi
 	    sleep .1
 	done
 	for peer_pid in "$${peers[@]}"; do kill -0 "$$peer_pid" || { cat "$$MODE-dns.log"; exit 1; }; done
-	if test "$$MODE" != listener; then test -s "$$MODE/nginx.pid"; fi
+	if test "$$MODE" != listener && test "$$MODE" != streams; then test -s "$$MODE/nginx.pid"; fi
 	grep -q started "$$MODE-dns.log"
 	isolated
 	: >"$$MODE.log"
@@ -140,6 +148,10 @@ run:
 	tail -18 "$$MODE.log"
 	grep -aq 'Cathedral kernel: user bundle exited ok' "$$MODE.log"
 	NET
+	    if test "$$mode" = streams; then
+	        make --no-print-directory -f "$$NETWORK/examples/streams/peer.mk" verify
+	        exit 0
+	    fi
 	    if test "$$mode" = listener; then
 	        make --no-print-directory -f "$$NETWORK/examples/listening/peer.mk" verify
 	        exit 0

@@ -11,6 +11,7 @@ from **this checkout** without changing their implementations.
 | --- | --- |
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
 | Share a device across two applications | [Independent readers](../sharing/) check per-socket credit, cancellation and cleanup |
+| Read and write bytes through a broker | [Stream clients](../streams/) reconnect, shut down and cancel from two device-free tasks |
 | Accept Linux clients on a private TAP | [Listening guest](../listening/) verifies concurrent streams, revocation, slot reuse and reset |
 | Wait for two resources | [Concurrent guest](../concurrent/) verifies one reply while the other socket is pending |
 | Reproduce DNS loss | [The loss lab](#drop-dns-replies) counts namespace drops, retries and socket release |
@@ -83,6 +84,7 @@ make -f examples/cathedral/Makefile check
 make -f examples/cathedral/Makefile check-tools
 make -f examples/cathedral/Makefile check GUEST=sharing IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=listening IP_VERSION=6
+make -f examples/cathedral/Makefile check GUEST=streams IP_VERSION=6
 make inspect
 make -f examples/cathedral/Makefile replay
 build/inspect/inspect examples/cathedral/allowed.pcap --follow 14 --full --http
@@ -189,7 +191,7 @@ With the shell above, the following command builds and tests the host
 utilities, stages the sharing application and writes its ELF, receipt
 and `esp/EFI/CATHEDRAL/BUNDLE.BIN` in a new guest work directory. It
 requires neither a kernel image nor QEMU. Replace `sharing` with
-`cathedral` for the default profile. This step is optional. The live
+`cathedral` for the default profile or `streams` for the byte stream API. This step is optional. The live
 test builds its own fresh bundle.
 
 ```bash
