@@ -1,0 +1,97 @@
+# Read a service timeline
+
+[Inspector](../README.md) · [Stream events](events.md) · [TCP diagnostics](tcp.md#diagnose-tcp-conversations) · [DNS fallback](statistics.md#dns-questions-and-response-times)
+
+Trace several services in a single pass. List up to eight explicit
+`NAME:PORT` bindings, separated by commas. The inspector writes JSON
+Lines in capture order and a final `timeline_summary` row. It can read
+a pipe. It never contacts a service or opens a network interface.
+
+## Follow one guest workload
+
+The [IPv4 guest](../../../examples/resources/dns/) receives a truncated
+DNS response, retries over TCP and uses two concurrent HTTP connections.
+Run from the repository root after `make inspect`.
+
+```sh
+gzip -dc examples/resources/dns/resources-4.pcap.gz |
+  build/inspect/inspect /dev/stdin --timeline dns:53,web:18184
+```
+
+Expect 24 events. UDP packets 10 and 11 share DNS ID 469. The TCP
+retry starts at 14. Its answer at 19 refers to the question at 17.
+The first GET completes in packet 32. Its response completes in
+packet 101 after another connection handles three exchanges.
+
+To inspect only events on the first web connection after packet 90,
+keep the same bindings and add a packet predicate.
+
+```sh
+gzip -dc examples/resources/dns/resources-4.pcap.gz |
+  build/inspect/inspect /dev/stdin --timeline dns:53,web:18184 \
+    --where 'tcp.stream=1 && frame.number>90'
+```
+
+The reply still carries `web.request_in=32`. All selected services
+update their state before filtering. Stream numbers count other observed
+traffic too. Use `flow.first` for the first capture packet. A shared
+clock or address alone cannot link independent connections. Use the
+[service joins](joins.md) for DNS candidate evidence and timing.
+
+## Choose bindings
+
+| Name | Transport | Report |
+| --- | --- | --- |
+| `dns` | UDP and TCP | Datagram status and DNS fields, TCP messages and reply links |
+| `web` | TCP | [HTTP/1.1 and HTTP/2](web.md) requests and response headers |
+| `tls` | TCP | [TLS records and cleartext handshake evidence](events.md) |
+| `quic` | UDP | [Long headers](quic.md), including coalesced headers |
+| `resp` | TCP | [RESP2](resp.md) command and reply structure |
+| `git` | TCP | [Git v2](git.md) packet lines |
+
+Use one profile per transport and port. For example,
+`tls:443,quic:443` is valid. `dns:53,quic:53` requests two decoders for
+the same datagrams and returns exit 2. Use decimal ports 1 to 65535
+without leading zeros. The same profile can have several ports. If
+both endpoint ports match a binding, the packet increments
+`ambiguous_ports` and produces no event.
+
+`--where` accepts packet and flow fields. For TCP it evaluates the
+frame completing each message. The predicate always sees the original
+packet, including for DNS. Use `--decode NAME PORT` for event fields,
+text predicates, projections and protocol diagnostics. The timeline
+does not export payloads or application strings. Timing and message
+sizes can still reveal activity.
+
+## Interpret ordering and limits
+
+`section`, `interface` and `packet` identify the original input.
+`frame.time_epoch` is an exact decimal string or null. Time ties and
+backwards steps preserve capture order. `time_reversed` marks a clock
+step behind the previous service packet on the same interface when
+the two are adjacent among matched packets. Clock comparisons happen
+before filtering, including ACK-only packets.
+
+Each event reports `service`, `port` and `from_client` based on the
+chosen binding. TCP SYN and SYN-ACK appear before messages, FIN and RST
+after them. They use `kind=tcp_control` and numeric `tcp.flags`. Ordinary
+ACKs produce no row. A packet can complete several messages. The
+[recent-repeat checks](events.md#check-recent-retransmissions) suppress
+verified duplicates. A sequence gap or conflict can stop one sender.
+
+The final row counts events before filtering and rows selected. It
+also reports ambiguous ports, missing or reversed times, untracked
+traffic, short QUIC headers and TCP sender outcomes. The 4,096-flow
+table includes unrelated traffic to preserve numbering. Decoder
+tables use zeroed virtual memory and belong only to this invocation.
+Pressure returns exit 4 with `exhausted=1` in the summary when available.
+Earlier rows can already have reached stdout. Check the exit code
+and the terminal counts before relying on completeness.
+
+A Linux x86-64 build reserved about 81 MiB of address space while
+waiting for a pipe. GNU time measured 3,252 KiB peak resident memory
+on the six-service capture and 21,172 KiB on the 4,097-flow test.
+These are single runs. More active decoders can touch more pages.
+
+Run `make -f tests/differential/Makefile timeline` for the
+[guest and peer comparisons](../../../tests/differential/timeline.mk).

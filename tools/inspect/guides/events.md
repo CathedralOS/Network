@@ -4,6 +4,8 @@
 
 Use `--decode NAME PORT` to decode one protocol across matching conversations before filtering. Use [the web profile](web.md) to query HTTP/1.1 and HTTP/2 in the same scan. The [event adapters](../views/events/README.md) track each sender and emit a row for each completed event. Run commands from the Network root.
 
+Use [a service timeline](timeline.md) for several applications and TCP control packets in one pass.
+
 For UDP, see [QUIC connection attempts](quic.md) and
 [DNS questions and response times](statistics.md#dns-questions-and-response-times).
 
