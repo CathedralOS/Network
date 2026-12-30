@@ -2,8 +2,8 @@
 
 This standalone Linux x86-64 tool links `libpcap.so.0.8`. The
 [inspector](../inspect/) has no dependency on libpcap and never opens a
-network interface. The capture program writes **raw, unredacted classic
-PCAP** to standard output, including application payloads. Use it only for
+network interface. The capture program writes **raw, unredacted
+PCAP or PCAPNG** to standard output, including application payloads. Use it only for
 authorized local traffic and protect any recordings. Standard error carries
 diagnostics and counters.
 
@@ -26,6 +26,45 @@ The input filename cannot be `-`. Avoid blocking devices and pipes as
 offline input. Use shell pipeline error checking when both exit codes
 matter.
 
+## PCAPNG and loss observations
+
+Append `--pcapng` to either invocation for a single little-endian
+section with one named Ethernet interface. Classic PCAP remains the
+default. The same fixed filter, port, deadline and packet limits apply.
+
+```sh
+build/capture/capture --offline tools/capture/loopback.pcap 58322 10 2 --pcapng >build/filtered.pcapng
+build/capture/inspect/inspect build/filtered.pcapng --metadata
+```
+
+The live interface is named `lo`. Offline output uses `offline` and never
+records the source path. Only selected packet bytes, original lengths,
+snapshot size and libpcap microsecond timestamps carry over. This is a
+fresh recording. Use the inspector's capture subset mode for preserving
+the original PCAPNG interfaces and copyable options.
+
+Successful live recordings end with an Interface Statistics Block
+timestamped at the observation, including idle captures. Compare
+`delivered` to `written` on standard error. When available, `received`
+and `os_dropped` record libpcap's receive and kernel drop counts.
+These counters are platform-specific and can include both loopback
+directions. Interface drops are included only for a nonzero reading
+because zero can mean unsupported. There are no synthetic counters
+on offline input. A failure may leave a partial stream without final
+statistics. Check the exit status.
+
+The [Linux adapter](linux.omg) copies the current 24-byte libpcap
+header, checks lengths and time, then copies at most 256 KiB into a
+private fixed buffer before advancing libpcap. The [writer](output.omg)
+uses a second buffer for one complete block. Negative times, fractions
+of at least a second and microsecond timestamp overflow are refused.
+
+Run `make -f tools/capture/Makefile isolated-ng` only where creation
+of a private user and network namespace is available and authorized.
+The test enables just that namespace's loopback, emits synthetic UDP
+and checks both busy and idle captures against TShark and the inspector.
+It exits on namespace failure without opening a host capture device.
+
 ## Selection and bounds
 
 - Require a decimal port from 1 to 65535, a matching-packet cap from 1 to
@@ -43,7 +82,7 @@ matter.
   outer timeout to bound a stalled pipeline. The offline snapshot may not
   exceed 262144 bytes. Stop at one million examined packets or 1.1 million
   iterations even if the clock stalls.
-- The provider passes each libpcap-owned header/data pair back to
+- Classic output passes each libpcap-owned header/data pair back to
   `pcap_dump` before the next read. Packet pointers never escape into the
   pure library. Output is flushed after each matching packet.
 

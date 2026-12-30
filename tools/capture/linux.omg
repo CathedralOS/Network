@@ -2,6 +2,7 @@
 // occupies two aligned machine words and pcap_stat contains three u32 counts.
 // All libpcap objects are released before this session returns.
 use policy.omg;
+use output.omg;
 use {omega}/language/core/authority/process_authority.omg as io;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {system}/time/time_host.omg as clock;
@@ -100,6 +101,22 @@ boundary trait Pcap {
         header: u64,
         packet: u64
     ) -> u32
+        reaches PcapSession;
+
+    // Linux x86-64 pcap_pkthdr is a timeval followed by two u32s.
+    // Copy only the current event and never retain a libpcap pointer.
+    machine header(
+        out: @mutable [u64; 3],
+        source: u64,
+        n: u64
+    ) -> u64
+        reaches PcapSession;
+
+    machine data_bytes(
+        out: @mutable [u8; 262144],
+        source: u64,
+        n: u64
+    ) -> u64
         reaches PcapSession;
 
     machine dump_open(
@@ -221,6 +238,7 @@ machine filtered(
 }
 
 data Session {
+    ng: |output|::Stream;
     input: u64;
     output: u64;
     deadline: u64;
@@ -263,9 +281,12 @@ machine export_packets(
     let stdout_name: [u8; 2] = [45, 0];
     let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
     let start: u64 = |clock|::TimeHost::monotonic_ticks();
-    let d: u64 = Pcap::dump_open(h, @stdout_name);
+    let d: u64 = match o.ng {
+        true -> 0,
+        false -> Pcap::dump_open(h, @stdout_name)
+    };
     let status: i32 = match {
-        d == 0 -> 7,
+        !o.ng && d == 0 -> 7,
         _ -> {
             mutable s: Session;
             s.live = o.live;
@@ -276,15 +297,24 @@ machine export_packets(
             s.limit = o.limit;
             let result: i32 = match {
                 rate == 0 || start == 0 -> 9,
+                o.ng && !|output|::start(@mutable s.ng, o.live, Pcap::snapshot(h)) -> 7,
                 _ -> blocks? capture(@mutable s, program, 1100000)
             };
-            let done: bool8 = flushed(d);
-            Pcap::dump_close(d);
+            mutable counts: [u32; 3];
+            let known: bool8 = s.live && Pcap::stats(s.input, @mutable counts) == 0;
+            let done: bool8 = match o.ng {
+                true -> result != 0 || !s.live || |output|::finish(@mutable s.ng, s.written, known, @counts),
+                false -> {
+                    let ok: bool8 = flushed(d);
+                    Pcap::dump_close(d);
+                    ok
+                }
+            };
             let code: i32 = match done {
                 true -> result,
                 false -> 7
             };
-            statistics(@s, code);
+            statistics(@s, code, known, @counts);
             code
         }
     };
@@ -325,7 +355,7 @@ machine receive(
     terminates?
 {
     // Both pointers belong to libpcap until the next read. Pass them
-    // straight back for filtering and serialization, never dereference.
+    // back for filtering before an optional bounded copy for PCAPNG.
     mutable header: u64;
     mutable packet: u64;
     let n: i32 = Pcap::next_ex(s.input, @mutable header, @mutable packet);
@@ -353,8 +383,16 @@ machine receive(
                 },
                 true -> {
                     let start: u64 = |clock|::TimeHost::monotonic_ticks();
-                    Pcap::dump(s.output, header, packet);
-                    let done: bool8 = flushed(s.output);
+                    let code: i32 = match s.output == 0 {
+                        false -> {
+                            Pcap::dump(s.output, header, packet);
+                            match flushed(s.output) {
+                                true -> 1,
+                                false -> 7
+                            }
+                        },
+                        true -> record(@mutable s.ng, header, packet)
+                    };
                     let elapsed: u64 = |clock|::TimeHost::monotonic_ticks() -| start;
                     s.dump_ticks = s.dump_ticks +| elapsed;
                     match elapsed > s.longest_dump {
@@ -369,14 +407,14 @@ machine receive(
                         },
                         false -> {}
                     };
-                    match done {
+                    match code == 1 {
                         true -> {
                             s.written = s.written +| 1;
                             1
                         },
                         false -> {
                             s.failed = 1;
-                            7
+                            code
                         }
                     }
                 }
@@ -386,14 +424,34 @@ machine receive(
     status
 }
 
+machine record(
+    ng: @mutable |output|::Stream,
+    header: u64,
+    packet: u64
+) -> i32
+    reaches PcapSession + |io|::StandardOutput
+{
+    mutable words: [u64; 3];
+    let ready: bool8 = header != 0 && packet != 0 && Pcap::header(@mutable words, header, 24) != 0;
+    let n: u64 = words[2] & 0xffffffff;
+    let original: u64 = words[2] >> 32u64;
+    let result: i32 = match {
+        !ready || n > 262144 || n > ng.snap || n > original || !|output|::valid(words[0], words[1]) -> 8,
+        Pcap::data_bytes(@mutable ng.payload, packet, n) == 0 -> 8,
+        !|output|::packet(ng, words[0], words[1], n, original) -> 7,
+        _ -> 1
+    };
+    result
+}
+
 machine statistics(
     s: @Session,
-    status: i32
+    status: i32,
+    known: bool8,
+    counts: @[u32; 3]
 )
-    reaches |io|::StandardError + LoopbackCapture
+    reaches |io|::StandardError
 {
-    mutable counts: [u32; 3];
-    let known: bool8 = s.live && Pcap::stats(s.input, @mutable counts) == 0;
     |stderr|::ErrorConsole::write("{\"examined\":");
     number(s.examined);
     |stderr|::ErrorConsole::write(",\"written\":");
