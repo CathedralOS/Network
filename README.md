@@ -19,6 +19,8 @@ make loopback
 make inspect
 build/inspect/inspect --fields
 build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl --where udp.src_port=53
+build/inspect/inspect tests/replay/dns.pcap --conversations
+build/inspect/inspect tools/inspect/tcp.pcap --follow 1
 ```
 
 The loopback examples exchange DNS over UDP and HTTP/1.1 over TCP using
@@ -64,7 +66,7 @@ independent [TCP endpoint](endpoints/tcp/) targets controlled simulations.
 | Drive clients | [DNS transactions](clients/dns/), [DHCP leases](clients/dhcp/), [host datagrams](adapters/omega/) |
 | Read and write captures | [PCAP](capture/pcap/), [PCAPNG](capture/pcapng/) |
 | Find evidence | [Packet fields](analysis/packet/), [predicates](analysis/query/), [JSON Lines CLI](tools/inspect/) |
-| Reconstruct conversations | [TCP byte provenance](analysis/tcp/), [DNS correlation](analysis/dns/), [HTTP stream evidence](analysis/http/) |
+| Reconstruct conversations | [Bidirectional accounting and TCP follow](analysis/conversations/), [TCP byte provenance](analysis/tcp/), [DNS correlation](analysis/dns/), [HTTP stream evidence](analysis/http/) |
 | Simulate or integrate | [Link scheduling](simulation/link/), [TCP endpoint](endpoints/tcp/), [Cathedral provider](integrations/cathedral/), [end-to-end replay](tests/replay/) |
 
 ## Verification
@@ -84,8 +86,9 @@ independent [TCP endpoint](endpoints/tcp/) targets controlled simulations.
 Each package documents its supported profile. The published standards remain
 authoritative. A passing comparison checks behavior on the stated fixtures.
 It does not establish full RFC conformance. The inspector streams files
-using a 1 MiB record window and exposes selected numeric fields. Conversation observers are
-independent APIs. The TCP endpoint uses one outstanding segment, and the
+using a 1 MiB record window and exposes selected numeric fields. It can also
+group TCP and UDP conversations and follow up to 4096 TCP payload bytes in
+each direction. The TCP endpoint uses one outstanding segment, and the
 Cathedral adapter uses the OS frame type without changing OS deployment.
 Live capture, general IP reassembly, production TCP, certificate handling,
 QUIC and HTTP/3 are outside this release.

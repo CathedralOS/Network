@@ -4,11 +4,11 @@ use {network_query}/predicate.omg as query;
 use {omega}/language/core/collections/slice.omg;
 use input.omg;
 use output.omg;
+use conversations.omg as conv;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/authority/process_authority.omg as io;
 use {omega}/language/core/process/process_exit.omg as proc;
 use {system}/arguments/arguments.omg as args;
-use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {network_pcap}/pcap.omg as pc;
@@ -62,19 +62,37 @@ machine run(
     blocks?
     reaches |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
+    mutable mode: |conv|::Mode;
+    blocks? run_mode(path, field, predicate, mode)
+}
+
+machine run_mode(
+    path: @[u8],
+    field: @[u8],
+    predicate: |query|::Predicate,
+    mode: |conv|::Mode
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
     let status: i32 = match |obs|::no_nul(path) {
         false -> 3,
         true ->
             match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
                 |fs|::OpenResult::Ok { file } -> {
                     mutable state: State;
+                    state.sessions.mode = mode;
                     state.predicate = predicate;
                     state.index = 1;
                     mutable window: |input|::Window;
                     let code: i32 = blocks? stream(@mutable state, @mutable window, file, field, 0xffffffffffffffff);
                     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
                     match closed in |fs|::UnitResult::Ok {
-                        true -> code,
+                        true ->
+                            match code == 0 {
+                                true -> |conv|::finish(@state.sessions, @mutable state.line),
+                                false -> code
+                            },
                         false -> 3
                     }
                 },
@@ -84,11 +102,14 @@ machine run(
     transition status {
         3 -> fail("inspect: cannot read capture", 3),
         4 -> fail("inspect: capture resource limit reached", 4),
+        6 -> fail("inspect: cannot export result", 6),
+        8 -> fail("inspect: no TCP conversation with that first packet", 8),
         _ -> status
     }
 }
 
 data State {
+    sessions: |conv|::Sessions;
     pcap: |pc|::Reader;
     pcapng: |ng|::Reader;
     next_generation: bool8;
@@ -153,7 +174,7 @@ machine scan(
     };
     let ok: bool8 = match record.status == |rec|::Status::Packet {
         true -> {
-            let exported: bool8 = emit(@mutable state.line, bytes, filter, state.index, record, state.predicate, base);
+            let exported: bool8 = emit(@mutable state.line, bytes, filter, state.index, record, state.predicate, base, @mutable state.sessions);
             state.index = state.index +| 1;
             exported
         },
@@ -166,7 +187,7 @@ machine scan(
         record.status == |rec|::Status::Truncated -> fail("inspect: incomplete capture", 5),
         record.status == |rec|::Status::Unsupported -> fail("inspect: unsupported capture format", 5),
         record.status == |rec|::Status::Limit || budget == 0 -> 4,
-        !ok -> fail("inspect: cannot export packet", 6),
+        !ok -> 6,
         _ -> scan(state, bytes, filter, base, eof, budget - 1)
     }
 }
@@ -178,7 +199,8 @@ machine emit(
     index: u64,
     r: |rec|::Record,
     predicate: |query|::Predicate,
-    base: u64
+    base: u64,
+    sessions: @mutable |conv|::Sessions
 ) -> bool8
     reaches |io|::StandardOutput
 {
@@ -188,31 +210,13 @@ machine emit(
         r.offset < base || local > stop || stop > bytes.length || stop - local != r.captured -> false,
         _ -> {
             let report: |packet|::Report = |packet|::inspect(@bytes[local..stop], r.link_type, r.original);
-            match |query|::matches(predicate, @report) {
-                false -> true,
-                true -> {
+            match {
+                sessions.mode.summary -> |conv|::add(sessions, index, r, @bytes[local..stop], @report),
+                !|query|::matches(predicate, @report) -> true,
+                _ -> {
                     |output|::render(line, index, r, @report, filter);
-                    write_line(line)
+                    |output|::write_line(line)
                 }
-            }
-        }
-    };
-    ok
-}
-
-machine write_line(
-    line: @|output|::Line
-) -> bool8
-    reaches |io|::StandardOutput
-{
-    let n: u64 = line.size;
-    let ok: bool8 = match {
-        line.overflow || n > 8192 -> false,
-        _ -> {
-            let written: |fs|::IoResult = |console|::Console::write_stdout_bytes(@line.bytes[..n]);
-            match written {
-                |fs|::IoResult::Ok { count } -> count == n,
-                _ -> false
             }
         }
     };
@@ -225,7 +229,7 @@ machine usage(
 ) -> i32
     reaches |io|::StandardError
 {
-    fail("usage: inspect --fields | FILE [FIELD] [--where NAME[=DECIMAL]]", 2)
+    fail("usage: inspect --fields | FILE [FIELD] [--where NAME[=DECIMAL]] | FILE --conversations | FILE --follow FIRST [--hex]", 2)
 }
 
 machine dispatch(
@@ -246,6 +250,9 @@ machine dispatch(
         },
         n == MISSING -> blocks? run(path, "", |query|::all()),
         n > 128 -> usage(),
+        |slice|::bytes_equal(@field[..n], "--hex") -> usage(),
+        |slice|::bytes_equal(@field[..n], "--conversations") -> blocks? sessions(path, false),
+        |slice|::bytes_equal(@field[..n], "--follow") -> blocks? sessions(path, true),
         where -> blocks? filtered(path, "", 3),
         _ -> {
             mutable flag: [u8; 7];
@@ -258,6 +265,49 @@ machine dispatch(
         }
     };
     code
+}
+
+machine sessions(
+    path: @[u8],
+    following: bool8
+) -> i32
+    blocks?
+    reaches |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable id: [u8; 20];
+    mutable flag: [u8; 5];
+    mutable extra: [u8; 1];
+    let n: u64 = argument(3, @mutable id[..]);
+    let m: u64 = argument(4, @mutable flag[..]);
+    let rest: u64 = argument(5, @mutable extra[..]);
+    let first: u64 = match n <= 20 {
+        true -> decimal(@id[..n], 0, 0),
+        false -> 0
+    };
+    let hex: bool8 = m == 5 && |slice|::bytes_equal(@flag[..], "--hex");
+    let code: i32 = match {
+        !following && n != MISSING -> usage(),
+        following && first == 0 -> usage(),
+        (m != MISSING && !hex) || rest != MISSING -> usage(),
+        _ -> blocks? run_mode(path, "", |query|::all(), |conv|::Mode { summary: true, first: first, hex: hex })
+    };
+    code
+}
+
+machine decimal(
+    text: @[u8],
+    pos: u64,
+    n: u64
+) -> u64
+    requires pos <= text.length
+    terminates by text.length - pos
+{
+    transition {
+        pos == text.length -> n,
+        text[pos] < 48 || text[pos] > 57 -> 0,
+        n > 1844674407370955161 || (n == 1844674407370955161 && text[pos] > 53) -> 0,
+        _ -> decimal(text, pos + 1, n * 10 + ((text[pos] - 48) as u64))
+    }
 }
 
 machine filtered(
@@ -293,7 +343,7 @@ machine list(
     terminates by |packet|::MAX_FIELD_ID -| id
 {
     let include: bool8 = |output|::describe(line, id);
-    let ok: bool8 = !include || write_line(line);
+    let ok: bool8 = !include || |output|::write_line(line);
     transition {
         !ok -> fail("inspect: cannot export field catalog", 6),
         id >= |packet|::MAX_FIELD_ID -> 0,

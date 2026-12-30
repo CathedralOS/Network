@@ -23,7 +23,25 @@ Example output for the filtered synthetic query in [tests.omg](tests.omg)
 
 Packet numbers begin at one in file order. Section and interface IDs begin at zero. The packet starts at the top-level file offset. Each field gives its frame-relative offset and number of bytes. For the example, the DNS transaction ID occupies file bytes 82 and 83. A derived field can point to its contributing bytes. Numeric field values and 64-bit timestamps are decimal strings to preserve precision across JSON runtimes. Time is null for untimed packets. Units and offsets follow the [record model](../../capture/pcap/README.md).
 
-Packet status describes the [dissector](../../analysis/packet/inspect.omg) result. For example, `ok` permits a reported bad IPv4 checksum. `dns_by_port` records whether port-based dispatch selected DNS. The inspector exports no raw payload bytes or strings from the capture. Addresses and other decoded metadata can still be sensitive.
+Packet status describes the [dissector](../../analysis/packet/inspect.omg) result. For example, `ok` permits a reported bad IPv4 checksum. `dns_by_port` records whether port-based dispatch selected DNS. Ordinary output contains no raw payload bytes or strings from the capture. Addresses and other decoded metadata can still be sensitive.
+
+## Conversations and TCP evidence
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --conversations
+build/inspect/inspect tools/inspect/tcp.pcap --follow 1
+build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --hex
+```
+
+`--conversations` groups observed TCP and UDP traffic across the entire capture. Each JSON row identifies one [conversation](../../analysis/conversations/) by its first packet number. Endpoints A and B are the first sender and recipient. IP addresses use two unsigned decimal strings in network order, with IPv4 in the low word. The VLAN stack encodes tag count, outer VLAN ID and inner VLAN ID at bit offsets 24, 12 and 0. Counts per sender include retransmissions. Captured and original sizes refer to frames, payload to captured transport data. The final summary reports skipped packets and packets excluded by the 128-conversation bound. Check these counts for incomplete coverage.
+
+`--follow FIRST` selects a TCP conversation by that first packet number, emits its conversation row and then two directional stream reports. Both modes read through EOF before emitting results. Neither accepts field projection or a predicate. Use the same capture for both commands.
+
+Each direction retains up to 4096 bytes of [TCP evidence](../../analysis/tcp/). Check the direction’s rejection counts and boundary conflicts before interpreting its spans. Span offsets start at the direction’s sequence base. Each span names the first contributing packet, with zero for a gap, and the first conflicting packet, with zero for none. Spans split at 512 bytes or a change in provenance. Disputed and missing ranges remain explicit. The synthetic [TCP capture](tcp.pcap) has one missing byte, one disputed byte, a retransmission and one byte in the reverse direction.
+
+**`--hex` exposes payload data.** Only use it on captures authorized for payload inspection. It adds lower-case hexadecimal data to observed spans and a second `alternative` string to disputed spans. Neither is present on a gap. See [expected output](follow.jsonl) for the synthetic example.
+
+## Exit codes
 
 | Exit | Meaning |
 | --- | --- |
@@ -32,7 +50,8 @@ Packet status describes the [dissector](../../analysis/packet/inspect.omg) resul
 | 3 | File open, read or close failed |
 | 4 | Record or block exceeds the 1 MiB window, offset overflow or another resource limit |
 | 5 | Malformed, incomplete or unsupported capture |
-| 6 | Packet export failed, including an output line over 8192 bytes |
+| 6 | Export failed, including an output line over 8192 bytes |
+| 8 | No observed TCP conversation starts at the given packet number |
 
 Diagnostics go to standard error. A late error can leave earlier complete lines on standard output. Check the process exit code before treating a result as complete.
 
