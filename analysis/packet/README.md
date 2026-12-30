@@ -6,22 +6,41 @@ Offsets start at the first byte of the frame. Add the capture record's offset
 to locate a field in the file. Field IDs are stable, and `name(id)` provides
 the query spelling. A repeated ID represents another occurrence in wire order.
 
-Supports Ethernet II (1) with up to two VLAN tags and raw IPv4 (228).
-The UDP decoder sees only bytes inside the IP length. Port 53 selects the DNS
-decoder heuristically. The report includes the DNS header, first question
-and first answer header, with an address value for an IN A answer. OK means
-these supported fields decoded. It says nothing about omitted sections, the
-trustworthiness of a sender or whether delivery should be permitted.
+The entry point accepts Ethernet II (1) including up to two VLAN tags, raw
+IP (101), IPv4 (228) and IPv6 (229). The IP lengths bound each transport.
+The inspector does not reassemble traffic. UDP port 53 selects DNS by
+heuristic and sets dns_by_port. IPv4 UDP ports 67 and 68 together select
+DHCPv4. These selections carry no authority or guarantee of intent.
 
-- SHORT marks a capture shorter than the original. INVALID includes lengths
-  that cannot fit a complete supplied frame. Fields already available survive.
-- FRAGMENT stops before transport decoding. UNSUPPORTED stops at an unknown
-  layer or profile. LIMIT includes frames larger than 256 KiB.
-- UDP checksum status values 1–4 mean absent, valid, mismatch and unverified.
-  The derived status points at the checksum field, and IPv4 checksum validity
-  spans its header. A mismatch alone cannot distinguish damaged traffic from
-  a host capture taken before checksum offload.
+| Field IDs | Evidence |
+| --- | --- |
+| 1–4 | MAC addresses, EtherType and VLAN TCI occurrences |
+| 10–17 | IPv4 addresses, length, TTL, protocol, checksum and byte fragment offset |
+| 20–24 | UDP ports, length and checksum |
+| 30–38 | DNS header, first question, first answer header and IN A value |
+| 40–49 | IPv6 address halves in network order, payload length, hop limit, flow label, each Next Header byte and fragment metadata |
+| 50–56 | ARP hardware and protocol types, operation and both address pairs |
+| 60–67 | ICMPv4 or ICMPv6 type, code, checksum, echo fields, error detail and MTU |
+| 70–79 | TCP ports, sequence and acknowledgment numbers, header length in bytes, flags, window, checksum and urgent pointer |
+| 80–95 | DHCPv4 BOOTP addresses and transaction ID, message type, server identifier, requested IP, lease timers and first router, DNS server and subnet mask |
 
-The independently authored fixture matches the loopback example's DNS facts.
-Tests check all 88 shortened prefixes, derived evidence, checksum disagreement,
-fragment gating and link type refusal on both execution engines.
+OK describes these supported fields. It says nothing about omitted sections,
+the trustworthiness of a sender or whether delivery should be permitted.
+SHORT marks capture truncation. INVALID includes lengths that cannot fit a
+complete supplied frame. FRAGMENT stops before transport decoding.
+UNSUPPORTED stops at an unknown layer or profile. LIMIT includes frames
+larger than 256 KiB and extension or option budget exhaustion.
+
+UDP, TCP and ICMP checksum status values 1–4 mean absent (IPv4 UDP only),
+valid, mismatch and unverified. The derived status points at the checksum
+field. IPv4 checksum validity spans its header. If IPv6 routing is pending,
+the inspector cannot know the final destination and returns unverified for
+upper-layer checksums. IPv4 options are opaque, so the same precaution
+applies to TCP and UDP there. A mismatch alone cannot distinguish damaged
+traffic from a host capture taken before checksum offload.
+
+Run `omega build --compare-tests --build-dir build/packet analysis/packet/build.omg`.
+Fixtures exercise every shortened prefix of an 88-byte DNS frame, extension
+and fragment gating, routed checksum uncertainty, dual-stack TCP and ICMP,
+ARP and DHCP option offsets. The [CLI](../../tools/inspect/README.md)
+projects these fields from local PCAP and PCAPNG files.
