@@ -89,3 +89,11 @@ also reduces polling. Wall time includes a two-second setup pause and
 1.2 seconds for capture drain. Scheduling varied on this shared host.
 These values characterize a local fixture. They do not predict CPU
 usage for a parked application or delays on another network.
+
+In an extra comparison after these measurements, one IPv6 full-ring
+station exited after the fifth original segment and the shell timed
+out waiting for the Linux client. The capture ended before its second
+connection started. The cause was not established. The launcher now
+monitors the station while the client runs and saves its exit status
+in `station.log`. Ten more full-ring attempts and a complete ten-case
+comparison passed with the same station binary.

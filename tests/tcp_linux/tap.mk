@@ -20,7 +20,12 @@ define isolated_tap
 	esac
 	if test "$(2)" = timed; then
 	    TIMEFORMAT='station wall_s %R user_s %U system_s %S'
-	    { time "$$binary" "$$mode" </dev/null >station.log 2>&1; } 2>station.time &
+	    {
+	        status=0
+	        time "$$binary" "$$mode" </dev/null >station.log 2>&1 || status=$$?
+	        printf 'Station exit %s\n' "$$status" >>station.log
+	        exit "$$status"
+	    } 2>station.time &
 	else
 	    "$$binary" "$$mode" </dev/null >station.log 2>&1 &
 	fi

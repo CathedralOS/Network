@@ -65,7 +65,14 @@ live:
 	until grep -q '^Linux may connect' station.log; do kill -0 "$$station"; sleep .02; done
 	isolated
 	{ printf '\005'; head -c1311 /dev/zero; printf '\006'; } >request
-	"$$SOCAT" -T14 -t5 - "TCP$$family:$$destination:49162,bind=$$bind,sourceport=18182" <request >reply 2>client.log
+	"$$SOCAT" -T14 -t5 - "TCP$$family:$$destination:49162,bind=$$bind,sourceport=18182" <request >reply 2>client.log &
+	client=$$!
+	while kill -0 "$$client" 2>/dev/null; do
+	    kill -0 "$$station"
+	    kill -0 "$$capture"
+	    sleep .02
+	done
+	wait "$$client"
 	cmp request reply
 	until grep -q '^Two timestamp echoes' station.log; do
 	    kill -0 "$$station"
