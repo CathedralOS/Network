@@ -1,0 +1,144 @@
+use {cathedral_network_wire}/ethernet.omg as driver;
+use {network_cathedral}/provider.omg;
+use {network_link}/link.omg;
+use {network_dns}/wire.omg as dns;
+use {network_dns_client}/client.omg;
+use {network_dns_observe}/observe.omg;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/pcap.omg;
+use {network_pcap}/record.omg;
+use {omega}/language/core/collections/slice.omg;
+public trait ReplayTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+// A trace includes only captured frames. Loss and scheduling are supplied
+// separately. One tick is a microsecond and the link serializes 64 B/tick.
+machine scenario(
+    trace: @mutable [u8; 216],
+    lost: bool8
+)
+    crashes? Trap
+{
+    let config: |link|::Config = |link|::Config { mtu: 1514, bytes_per_tick: 64 };
+    let fmt: |pcap|::Format = |pcap|::Format { little: true, snaplen: 1514, link_type: 1, .. };
+    let peer: |provider|::Endpoint = |provider|::Endpoint { mac: 0x020000000002, ip: 0xc0000235, port: 53 };
+    let local: |provider|::Endpoint = |provider|::Endpoint { mac: 0x020000000001, ip: 0xc0000201, port: 49152 };
+    mutable line: |link|::Link;
+    mutable t: |client|::Transaction;
+    mutable data: [u8; 512];
+    mutable tx: |driver|::Frame;
+    mutable rx: |driver|::Frame;
+    check(|pcap|::write_header(@mutable trace[..], fmt) == 24);
+    check(|client|::begin(@mutable t, @mutable data[..], "example.test", 4660, 1, 7, 0, 20) == 30);
+    check(|provider|::encode(@mutable tx, local, peer, @data[0..30]) && tx.size == 72);
+    let scheduled: |link|::Result = |link|::send(@mutable line, config, @tx.bytes[0..72], 3, false);
+    check(|client|::sent(@mutable t, 1, 0, scheduled.status in |link|::Status::Queued));
+    let arrived: |link|::Result = |link|::advance(@mutable line, 20, @mutable rx.bytes[..]);
+    check((arrived.status in |link|::Status::Delivered) && line.now == 5);
+    rx.size = arrived.transit.size;
+    check(|provider|::decode(@rx, local, peer) && rx.size == 72);
+    check(|pcap|::write_packet(@mutable trace[24..112], fmt, line.now, 72, @rx.bytes[0..72]) == 88);
+    let m: |dns|::Message = |dns|::inspect(@rx.bytes[42..72]);
+    check(m.status == |dns|::OK && m.id == 4660 && m.kind == 1);
+    let address: [u8; 4] = [192, 0, 2, 7];
+    check(|dns|::response(@mutable data[..], "example.test", m.id, @address[..], 300) == 46);
+    check(|provider|::encode(@mutable tx, peer, local, @data[0..46]) && tx.size == 88);
+    let reply: |link|::Result = |link|::send(@mutable line, config, @tx.bytes[0..88], 4, lost);
+    let received: |link|::Result = |link|::advance(@mutable line, 20, @mutable rx.bytes[..]);
+    match lost {
+        true -> {
+            check((reply.status in |link|::Status::Lost) && (received.status in |link|::Status::Idle));
+            check(|client|::expire(@mutable t, 1, line.now) && (t.phase in |client|::Phase::TimedOut));
+        },
+        false -> {
+            check((reply.status in |link|::Status::Queued) && (received.status in |link|::Status::Delivered));
+            rx.size = received.transit.size;
+            check(line.now == 11 && rx.size == 88 && |provider|::decode(@rx, peer, local));
+            check(|pcap|::write_packet(@mutable trace[112..216], fmt, line.now, 88, @rx.bytes[0..88]) == 104);
+            check(|client|::receive(@mutable t, 7, line.now, @rx.bytes[42..88]));
+            check(t.result.ttl == 300 && |slice|::bytes_equal(@t.result.address[0..4], @address[..]));
+        }
+    };
+}
+
+machine analyze(
+    table: @mutable |observe|::Table,
+    bytes: @[u8],
+    record_id: u64,
+    direction: u8,
+    tick: u64
+) -> |observe|::Finding
+    crashes? Trap
+{
+    let r: |packet|::Report = |packet|::inspect(bytes, 1, bytes.length);
+    check(r.status == |packet|::OK && r.dns_by_port && r.dns_offset == 42);
+    check(r.fields[15].value == 2 && r.fields[16].value == 4660);
+    match direction == 1 {
+        true -> check(r.fields[23].value == 300 && r.fields[24].value == 0xc0000207),
+        false -> {}
+    };
+    let event: |observe|::Event = |observe|::Event {
+        record_id: record_id,
+        flow: 1,
+        direction: direction,
+        tick: tick
+    };
+    transition bytes.length >= 42 {
+        true -> |observe|::observe(table, event, @bytes[42..bytes.length], 20),
+        false -> |observe|::Finding { status: 0, .. }
+    }
+}
+
+machine test_replay_and_observe()
+    satisfies ReplayTests::run
+{
+    mutable trace: [u8; 216];
+    mutable again: [u8; 216];
+    scenario(@mutable trace, false);
+    scenario(@mutable again, false);
+    check(|slice|::bytes_equal(@trace[..], @again[..]));
+    mutable reader: |pcap|::Reader;
+    let header: |record|::Record = |pcap|::read(@mutable reader, @trace[..]);
+    check(header.status in |record|::Status::Metadata);
+    let a: |record|::Record = |pcap|::read(@mutable reader, @trace[..]);
+    let b: |record|::Record = |pcap|::read(@mutable reader, @trace[..]);
+    let end: |record|::Record = |pcap|::read(@mutable reader, @trace[..]);
+    check((a.status in |record|::Status::Packet) && a.timestamp == 5 && a.offset == 40 && a.captured == 72);
+    check((b.status in |record|::Status::Packet) && b.timestamp == 11 && b.offset == 128 && b.captured == 88);
+    check(end.status in |record|::Status::End);
+    mutable table: |observe|::Table;
+    let q: |observe|::Finding = analyze(@mutable table, @trace[40..112], 1, 0, a.timestamp);
+    let r: |observe|::Finding = analyze(@mutable table, @trace[128..216], 2, 1, b.timestamp);
+    check(q.status == |observe|::QUERY && r.status == |observe|::MATCHED && r.request == 1 && r.packet == 2);
+}
+
+machine test_loss_has_no_invented_reply()
+    satisfies ReplayTests::run
+{
+    mutable trace: [u8; 216];
+    scenario(@mutable trace, true);
+    mutable reader: |pcap|::Reader;
+    _ = |pcap|::read(@mutable reader, @trace[0..112]);
+    let only: |record|::Record = |pcap|::read(@mutable reader, @trace[0..112]);
+    let end: |record|::Record = |pcap|::read(@mutable reader, @trace[0..112]);
+    check((only.status in |record|::Status::Packet) && (end.status in |record|::Status::End));
+}
