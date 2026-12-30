@@ -1,0 +1,242 @@
+use request.omg;
+use wire.omg;
+
+public trait ProtocolTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine single(
+    bytes: @[u8]
+) -> |wire|::Item {
+    mutable reader: |wire|::Reader;
+    |wire|::next(@mutable reader, bytes)
+}
+
+machine singles()
+    satisfies ProtocolTests::run
+{
+    let simple: |wire|::Item = single("+OK\r\n+NEXT\r\n");
+    check(simple.status == |wire|::Status::Token && simple.kind == |wire|::SIMPLE && simple.consumed == 5 && simple.complete);
+    check(simple.offset == 0 && simple.length == 5 && simple.body == 1 && simple.size == 2);
+    let error: |wire|::Item = single("-ERR unknown\r\n");
+    check(error.kind == |wire|::ERROR && error.complete && error.size == 11);
+    let empty: |wire|::Item = single("$0\r\n\r\n");
+    check(empty.complete && !empty.absent && empty.size == 0 && empty.body == 4 && empty.length == 6);
+    check(single("$-1\r\n").absent && single("*-1\r\n").absent && single("*0\r\n").complete);
+}
+
+machine signed_limits()
+    satisfies ProtocolTests::run
+{
+    let minimum: |wire|::Item = single(":-9223372036854775808\r\n");
+    check(minimum.complete && minimum.negative && minimum.magnitude == 9223372036854775808);
+    check(single(":+9223372036854775807\r\n").magnitude == 9223372036854775807);
+    check(single(":9223372036854775808\r\n").status == |wire|::Status::Invalid);
+    check(single(":-9223372036854775809\r\n").status == |wire|::Status::Invalid);
+    check(single(":+\r\n").status == |wire|::Status::Invalid);
+    check(single(":\r\n").status == |wire|::Status::Invalid);
+    check(single(":0\r\n").complete);
+}
+
+machine nested_and_following()
+    satisfies ProtocolTests::run
+{
+    mutable reader: |wire|::Reader;
+    let outer: |wire|::Item = |wire|::next(@mutable reader, "*2\r\n*1\r\n");
+    check(!outer.complete && outer.magnitude == 2 && outer.depth == 0 && outer.consumed == 4);
+    let inner: |wire|::Item = |wire|::next(@mutable reader, "*1\r\n");
+    check(!inner.complete && inner.depth == 1 && inner.offset == 4);
+    let null_item: |wire|::Item = |wire|::next(@mutable reader, "$-1\r\n");
+    check(null_item.depth == 2 && null_item.absent && !null_item.complete);
+    let last: |wire|::Item = |wire|::next(@mutable reader, "*0\r\n");
+    check(last.complete && last.depth == 1 && last.offset == 13 && reader.length == 0);
+    let following: |wire|::Item = |wire|::next(@mutable reader, "+DONE\r\n");
+    check(following.complete && following.offset == 0 && following.depth == 0);
+}
+
+machine split_at(
+    bytes: @[u8],
+    position: u64
+)
+    crashes? Trap
+    terminates by bytes.length -| position
+{
+    match position < bytes.length {
+        true -> {
+            mutable reader: |wire|::Reader;
+            let head: |wire|::Item = |wire|::next(@mutable reader, @bytes[..position]);
+            check(head.status == |wire|::Status::More && head.consumed == position);
+            let tail: |wire|::Item = |wire|::next(@mutable reader, @bytes[position..]);
+            check(tail.complete && tail.kind == |wire|::BULK && tail.length == bytes.length && tail.consumed == bytes.length - position);
+            check(tail.body == 4 && tail.size == 5);
+        },
+        false -> {}
+    };
+    transition {
+        position >= bytes.length -> {},
+        _ -> split_at(bytes, position + 1)
+    }
+}
+
+machine every_split()
+    satisfies ProtocolTests::run
+{
+    let bulk: [u8; 11] = [36, 53, 13, 10, 0, 13, 10, 255, 1, 13, 10];
+    split_at(@bulk[..], 0);
+}
+
+machine rejections()
+    satisfies ProtocolTests::run
+{
+    check(single("+a\n").status == |wire|::Status::Invalid);
+    check(single("-bad\rX").status == |wire|::Status::Invalid);
+    check(single("*-2\r\n").status == |wire|::Status::Invalid);
+    check(single("$-0\r\n").status == |wire|::Status::Invalid);
+    check(single("$+1\r\nz\r\n").status == |wire|::Status::Invalid);
+    check(single("$01\r\nz\r\n").status == |wire|::Status::Invalid);
+    check(single("$1\r\nabc").status == |wire|::Status::Invalid);
+    check(single("$1\r\na\rX").status == |wire|::Status::Invalid);
+    check(single("$2\r\nz\r\n").status == |wire|::Status::Invalid);
+    check(single("$2\r\nz").status == |wire|::Status::More);
+    check(single("*65536\r\n").status == |wire|::Status::Limit);
+    check(single("$8388609\r\n").status == |wire|::Status::Limit);
+    mutable reader: |wire|::Reader;
+    check(|wire|::next(@mutable reader, "%1\r\n").status == |wire|::Status::Unsupported);
+    let stopped: |wire|::Item = |wire|::next(@mutable reader, "+OK\r\n");
+    check(stopped.status == |wire|::Status::Unsupported && stopped.consumed == 0);
+}
+
+machine descend(
+    reader: @mutable |wire|::Reader,
+    depth: u64
+)
+    crashes? Trap
+    terminates by |wire|::MAX_DEPTH -| depth
+{
+    match depth < |wire|::MAX_DEPTH {
+        true -> {
+            let item: |wire|::Item = |wire|::next(reader, "*1\r\n");
+            check(item.status == |wire|::Status::Token && item.depth == depth && !item.complete);
+        },
+        false -> {}
+    };
+    transition {
+        depth >= |wire|::MAX_DEPTH -> {},
+        _ -> descend(reader, depth + 1)
+    }
+}
+
+machine maximum_nesting()
+    satisfies ProtocolTests::run
+{
+    mutable reader: |wire|::Reader;
+    descend(@mutable reader, 0);
+    let value: |wire|::Item = |wire|::next(@mutable reader, ":0\r\n");
+    check(value.depth == |wire|::MAX_DEPTH && value.complete);
+    descend(@mutable reader, 0);
+    check(|wire|::next(@mutable reader, "*1\r\n").status == |wire|::Status::Limit);
+}
+
+machine command()
+    satisfies ProtocolTests::run
+{
+    mutable output: [u8; 24];
+    mutable writer: |request|::Writer = |request|::begin(@mutable output[..], 2);
+    check(|request|::append(@mutable writer, @mutable output[..], "ECHO"));
+    check(|request|::length(@writer) == 0);
+    output[14] = 99;
+    check(!|request|::append(@mutable writer, @mutable output[..23], "a\r\nb"));
+    check(output[14] == 99 && writer.position == 14 && writer.remaining == 1);
+    check(|request|::append(@mutable writer, @mutable output[..], "a\r\nb"));
+    check(|request|::length(@writer) == 24 && @output[..] == "*2\r\n$4\r\nECHO\r\n$4\r\na\r\nb\r\n");
+    check(!|request|::append(@mutable writer, @mutable output[..], ""));
+    check(!|request|::begin(@mutable output[..3], 1).active);
+    check(!|request|::begin(@mutable output[..], 0).active);
+    check(!|request|::begin(@mutable output[..], 65536).active);
+}
+
+// Redis 8.0.2 in tests/differential/resp/Makefile. The second MGET
+// occurs inside EXEC, so its two elements have depth 2.
+machine pipeline()
+    satisfies ProtocolTests::run
+{
+    let bytes: @[u8] = "+PONG\r\n+OK\r\n$4\r\n\x00\r\n!\r\n:1\r\n*2\r\n$4\r\n\x00\r\n!\r\n$-1\r\n+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n*2\r\n$4\r\n\x00\r\n!\r\n$-1\r\n+PONG\r\n-ERR value is not an integer or out of range\r\n";
+    mutable reader: |wire|::Reader;
+    check(bytes.length == 144);
+    replies(@mutable reader, bytes, 0, 0, 0, 0);
+}
+
+machine replies(
+    reader: @mutable |wire|::Reader,
+    bytes: @[u8],
+    offset: u64,
+    message: u64,
+    tokens: u64,
+    start: u64
+)
+    crashes? Trap
+    terminates by bytes.length -| offset
+{
+    let item: |wire|::Item = match offset < bytes.length {
+        true -> |wire|::next(reader, @bytes[offset..]),
+        false -> |wire|::Item { .. }
+    };
+    let end: u64 = offset +| item.consumed;
+    let next_start: u64 = match item.complete {
+        true -> end,
+        false -> start
+    };
+    let next_message: u64 = match item.complete {
+        true -> message +| 1,
+        false -> message
+    };
+    match offset < bytes.length {
+        true -> {
+            check(item.status == |wire|::Status::Token && item.consumed != 0 && item.offset == offset -| start);
+            check(end <= bytes.length && item.length == item.consumed);
+            match {
+                item.kind == |wire|::BULK && !item.absent -> {
+                    let payload: u64 = start +| item.body;
+                    let stop: u64 = payload +| item.size;
+                    check(payload <= stop && stop <= bytes.length && @bytes[payload..stop] == "\x00\r\n!");
+                    check(message == 2 || message == 4 || (message == 8 && item.depth == 2));
+                },
+                message == 9 -> check(item.kind == |wire|::ERROR && item.complete),
+                _ -> {}
+            };
+        },
+        false -> check(offset == bytes.length && message == 10 && tokens == 16 && reader.length == 0)
+    };
+    transition {
+        offset >= bytes.length || end <= offset -> {},
+        _ -> replies(reader, bytes, end, next_message, tokens +| 1, next_start)
+    }
+}
+
+machine empty_argument()
+    satisfies ProtocolTests::run
+{
+    mutable output: [u8; 20];
+    mutable writer: |request|::Writer = |request|::begin(@mutable output[..], 2);
+    check(|request|::append(@mutable writer, @mutable output[..], "ECHO"));
+    check(|request|::append(@mutable writer, @mutable output[..], ""));
+    check(|request|::length(@writer) == 20 && @output[..] == "*2\r\n$4\r\nECHO\r\n$0\r\n\r\n");
+}
