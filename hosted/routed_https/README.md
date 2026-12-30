@@ -1,0 +1,91 @@
+# HTTPS GET on a selected socket
+
+This Linux x86-64 adapter connects the [encrypted DNS resolver](../doh/),
+[dual-stack TCP dialer](../racing/), OpenSSL 3 and the [HTTP/1.1
+parser](../../protocols/http/). Use it for a single request when policy
+also restricts the actual addresses the service may contact.
+
+## Authorization
+
+See [the application](../../tests/routed_https/main.omg) and
+[its build grants](../../tests/routed_https/build.omg). Supply the following
+arguments to `fetch.get` in order.
+
+1. An independently granted canonical HTTPS origin, an ASCII HTTPS URL
+   with a DNS host, and the origin CA file.
+2. The independent resolver origin grant, the configured numeric HTTPS
+   resolver origin, and its CA file. This grants disclosure of the named
+   host and its aliases to the resolver at `/dns-query`.
+3. One to sixteen [permitted socket endpoints](../../clients/racing/),
+   Options and a mutable body buffer.
+
+Each endpoint must carry a nonzero caller-issued grant and match the
+target port. Never derive this list from a DNS answer alone. The trusted
+caller authorizes the exact addresses, scopes, port and lifetime before
+the call. Keep grants valid through the blocking operation. The two CA
+arguments are independent. Empty selects the provider's system roots.
+An absolute path selects the caller's replacement PEM trust bundle.
+Protect host trust files, environment and provider configuration.
+
+Options choose a preferred family (4 or 6), a 10–2000 ms delay between
+connection attempts and a shared monotonic deadline of 1–300000 ms.
+The budget includes resolution, racing, handshake and response. It cannot
+preempt native setup or blocked provider code. There is no asynchronous
+revocation callback. An external supervisor is needed for a hard deadline.
+
+## Connection lifecycle
+
+The service queries the permitted families sequentially with the preferred
+family first. It intersects returned addresses with the exact grants,
+preserving caller order within a family. A DNS failure aborts the lookup.
+NO_DATA permits the other family. NXDOMAIN stops the request. Neither
+aliases nor returned addresses can authorize another peer.
+
+The dialer starts at most two attempts concurrently. It closes losing
+sockets before returning the winning nonblocking ConnectedFlow. The
+adapter alone owns the winner and closes it on every terminal path.
+Omega passes ciphertext to and from this flow using two private OpenSSL
+memory BIOs. No descriptor escapes to a foreign provider. There is no
+second connection, host name lookup of the target, automatic redirect,
+proxy, TLS retry on another address or plaintext fallback.
+
+The origin uses a fresh TLS context, a minimum of TLS 1.2, certificate
+chain verification and DNS subject alternative name verification with
+partial-label wildcards disabled. SNI, certificate identity and Host
+come from the original URL, including when DNS returns a CNAME. Only
+negotiated `http/1.1` authorizes the GET. No early application data is
+sent. Revocation, CT and browser origin policy remain outside this adapter.
+
+## Results and limits
+
+Only OK publishes `length` bytes in the caller's buffer. Check HTTP
+`status` separately, including for redirects. The result also reports
+DNS exchanges, permitted candidates, launched TCP attempts, the selected
+grant and TLS version. An endpoint selected at TCP time remains diagnostic
+if TLS or HTTP subsequently fails.
+
+The single-response profile requests identity coding, accepts fixed-length
+and chunked bodies and requires authenticated TLS shutdown for an
+EOF-delimited response. It rejects informational responses, protocol
+upgrades and Content-Encoding. A complete framed response triggers local
+TLS shutdown without waiting for the peer's reciprocal close. The service
+retains at most 80 KiB of HTTP input, returns up to 64 KiB of body and
+limits TLS wire traffic to 512 KiB per direction. Host libraries have
+their own internal allocation limits. Partial writes preserve their
+remaining ciphertext. WouldBlock uses Omega readiness polling.
+
+## Independent test
+
+Use `make -f tests/routed_https/Makefile` with IPv6 loopback, Unbound,
+nginx, OpenSSL 3 and the [DoH prerequisites](../doh/). The optional
+`trace` target requires strace. Use absolute UNBOUND and NGINX_BIN
+overrides as needed.
+
+The fixture publishes a test alias with two IPv4 addresses and one
+IPv6 address. A live excluded IPv4 peer shares the correct certificate.
+A different peer has a trusted certificate valid only for the CNAME
+target. Neither is permitted to receive an HTTP request. Exact logs
+check the connected peer, SNI, ALPN, Host and request target. The trace
+checks all resolver and target connections and their descriptor closure,
+including an IPv6 refusal followed by a winning IPv4 connection.
+Reserve loopback ports 30700–30705 for this test.
