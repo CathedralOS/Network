@@ -92,6 +92,15 @@ a destination or selects a protocol. Both endpoints must support the
 datagram operations. Using a TCP-only operation on this channel or a
 datagram operation on a TCP channel is a terminal protocol error.
 
+If the application must receive before it sends, call
+`enable_receive_first` once after `attach_datagram` and before OPEN.
+The provider will resolve the fixed neighbor on OPEN, without sending
+a UDP payload or spending write credit. A datagram still needs the
+right scope, source, destination and neighbor mapping. This option
+cannot be applied to TCP, changed after the first OPEN, or selected by
+an application page. [Two Chat guests](../../../examples/streams/guests/)
+use it so the receiver can validate the sender's first greeting.
+
 1. Give [datagram.omg](datagram.omg) one zeroed `Socket`. Use `open`
    and `ready` with the usual absolute kernel tick deadline.
 2. `send` queues one whole datagram of 0–1188 bytes. A larger page

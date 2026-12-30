@@ -5,6 +5,8 @@ to a [connected UDP socket](../streams/datagram.omg). Import this package
 as `network_chat`, Chat's model as `cathedral_chat` and the socket client
 as `cathedral_streams`. See the [application Build](../../../examples/streams/chat/process/build.omg)
 and the [two-task conversation](../../../examples/streams/chat/).
+For independent providers and no Linux relay, see the [paired
+guests](../../../examples/streams/guests/).
 
 1. Get a private channel at launch. Keep its two handles exclusive.
    Open one `datagram.Socket` with the kernel gate, channel and a finite
