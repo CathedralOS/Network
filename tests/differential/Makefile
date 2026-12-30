@@ -100,3 +100,6 @@ compare:
 	  timeout 10 $(TSHARK) -n -2 -r $(D)/pair-$$last.pcapng -o ip.defragment:TRUE -o ipv6.defragment:TRUE -o udp.check_checksum:TRUE -T json -e ip.fragment -e ipv6.fragment -e ip.reassembled.length -e ipv6.reassembled.length -e udp.srcport -e udp.dstport -e udp.checksum.status -e dns.id -e dns.qry.type >$(D)/pair-$$last.json; \
 	  jq -es --argjson first "$$first" --argjson last "$$last" --slurpfile pair $(D)/pair-$$last.json --slurpfile records $(D)/fragment-records.jsonl --slurpfile wire $(D)/fragment-wire.json -f $(SRC)/fragments.jq $(D)/datagrams.jsonl; \
 	done
+	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/http2.pcap -d tcp.port==38082,http2 -Y http2.type -T json -e frame.number -e tcp.srcport -e http2.type -e http2.flags -e http2.streamid -e http2.length >$(D)/http2-reference
+	timeout 10 $(INSPECT) tools/inspect/fixtures/http2.pcap --follow 1 --http2 >$(D)/http2-observed
+	jq -es --slurpfile reference $(D)/http2-reference -f $(SRC)/http2.jq $(D)/http2-observed

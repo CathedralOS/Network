@@ -367,3 +367,17 @@ shift 7 and timestamp 74565. The second command preserves both SACK
 blocks on the ACK. Sequence coordinates and timestamps are raw wire
 values. A bare named flag tests field presence. Compare it to `true` or
 `false` to test its value.
+
+## HTTP/2 with prior knowledge
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/http2.pcap --follow 1 --http2
+```
+
+Select a cleartext connection with client A and observed SYNs. Inspect the
+frame type, stream ID, flags, unpadded content range, packet attribution
+and per-direction stop reason. To isolate one request and its response,
+pipe the output to `jq 'select(.kind=="http2" and .stream_id==13)'`.
+Offsets are relative to the beginning of the corresponding TCP direction.
+The application window is 4096 bytes and 32 frames per direction. The
+[frame reader](../../protocols/http2/) reports wire structure only.

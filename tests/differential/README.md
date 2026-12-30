@@ -135,3 +135,18 @@ Two-pass TShark reassembly checks source order, length, UDP ports and
 checksum validity, DNS ID and question type against the inspector's
 filtered reconstructed rows. The [full unfiltered output](../../tools/inspect/fragments.jsonl)
 checks the other fragment events separately.
+
+## HTTP/2
+
+The 14-packet http2.pcap is a synthetic loopback transaction from nghttp
+and nghttpd 1.64.0. In a disposable network namespace with only lo up,
+serve two files named a and b containing `first` and `second!` (no line
+endings) via `nghttpd --no-tls -a 127.0.0.1 -d public 38082`. Capture
+only that namespace's test port with tcpdump 4.99.5 and request both URLs
+in one call to `nghttp -nv http://127.0.0.1:38082/a http://127.0.0.1:38082/b`.
+Packet grouping, timestamps and ephemeral ports may differ on another run.
+
+TShark decodes TCP port 38082 as HTTP/2. Compare all 16 frames in order
+per direction, including lengths, flags, stream IDs and packet numbers.
+The capture groups several frames into single packets. Separate native
+and Psi tests cover out-of-order fragments of one frame.
