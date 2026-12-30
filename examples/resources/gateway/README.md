@@ -40,7 +40,9 @@ Cathedral. Use only synthetic data and isolated local peers.
    checks the complete repeated `resource` pattern independently.
 5. A rejected grant or failed TLS handshake yields a fixed 502 with
    no body. The guest reports that exact failure and exits with status
-   10. Other unexpected transport, status or size failures fail the
+   10 after waiting for the provider to release its grant and device.
+   Only an incomplete exchange triggers task cancellation. Other
+   unexpected transport, status or size failures fail the
    run. There is no redirect, retry, proxy or plaintext fallback to
    the origin. The provider verifies the channel, byte accounting and
    release independently of the application's HTTP decision.
@@ -119,6 +121,19 @@ independent certificate check distinguishes the causes. The live
 [checks](check.mk) require the expected Linux evidence, guest exit
 and channel retirement. [TShark and inspect](../dns/service.mk)
 compare packet fields, checksums and payloads on the TAP.
+
+## Recorded runs
+
+The ten captures come from Network
+[`4a5ca17`](https://github.com/CathedralOS/Network/commit/4a5ca17e9352f5378f601b44c061123efc187311),
+Cathedral `cca8bf49` and Omega `e1b53fc4`. The Linux host used nginx
+1.26.3 and OpenSSL 3.5.7. Both 404848-byte guest builds passed 106
+native and Psi comparisons each. The two trusted boots each made one
+GET. The six certificate failures reached TLS with zero HTTP requests.
+The two refused grants made no connect calls. All eight negative
+boots reported an empty 502, confirmed a normal provider exit and
+returned 10 from the application. The live runner records digests for
+the inspector, gateway, guest ELF, bundle and kernel in `build.txt`.
 
 ## Replay offline
 
