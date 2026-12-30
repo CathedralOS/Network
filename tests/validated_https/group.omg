@@ -1,0 +1,140 @@
+use {network_validated_https}/group.omg as signed;
+use {network_routed_https}/group.omg;
+use {network_routed_https}/delivery.omg;
+use {network_routed_https}/fetch.omg;
+use {network_hosted_dnssec}/resolve.omg as dnssec;
+use {network_racing}/race.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/memory/unsafe.omg as trust;
+
+const ORIGIN: [u8; 36] = "https://app.signed.example.net:30767";
+
+data Mode [copy] {
+    case Complete;
+    case Stop;
+    case Foreign;
+    case Bogus;
+    case Zero;
+    case Short;
+}
+
+data Progress {
+    mode: Mode;
+    started: bool8;
+    finished: bool8;
+    first: u64;
+    second: u64;
+}
+
+Observer satisfies |dnssec|::Controller<Progress> {
+    machine active(
+        state: @mutable Progress,
+        phase: |dnssec|::Phase,
+        _elapsed_ms: u64
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput
+    {
+        state.started = state.started || phase == |dnssec|::Phase::Start;
+        state.finished = state.finished || phase == |dnssec|::Phase::Complete;
+        !state.finished || state.mode != Mode::Stop
+    }
+}
+
+Reader satisfies |group|::Consumer<Progress> {
+    machine receive(
+        state: @mutable Progress,
+        request_index: u64,
+        transfer: |group|::Transfer,
+        headers: @|delivery|::Block,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        let valid: bool8 = match {
+            !state.finished || transfer.status != 200 || headers.count == 0 -> false,
+            request_index == 0 && transfer.length == state.first -> {
+                state.first = state.first +| bytes.length;
+                true
+            },
+            request_index == 1 && transfer.length == state.second -> {
+                state.second = state.second +| bytes.length;
+                true
+            },
+            _ -> false
+        };
+        valid
+    }
+}
+
+machine probe(
+    settings: @|dnssec|::Settings,
+    ca: @[u8],
+    endpoints: @[|race|::Candidate],
+    family: u8,
+    grant: @[u8],
+    url: @[u8],
+    mode: Mode
+) -> bool8
+    blocks?
+    terminates?
+{
+    mutable state: Progress;
+    state.mode = mode;
+    let options: |fetch|::Options = |fetch|::Options { preferred: family, delay_ms: 50, total_ms: 5000 };
+    let first: |group|::Resource = |group|::resource(url, 131073);
+    let second: |group|::Resource = match mode {
+        Mode::Foreign -> |group|::resource("https://elsewhere.test/green", 8),
+        Mode::Short -> |group|::resource("https://short.signed.example.net:30767/expiry", 4096),
+        Mode::Complete -> |group|::resource("https://app.signed.example.net:30767/green", 8),
+        _ -> first
+    };
+    let requests: [|group|::Resource; 2] = [first, second];
+    let result: |signed|::Result = blocks? |signed|::stream::<Progress, Observer::active, Reader>(
+        grant,
+        ca,
+        "resolver.fixture.test",
+        settings,
+        endpoints,
+        options,
+        @requests[..],
+        @mutable state
+    );
+    let selected: bool8 = result.https.attempts == 1 && result.https.selected.family == family && result.https.tls_version == 772;
+    transition mode {
+        Mode::Foreign -> !state.started && result.validation == 0 && result.https.outcome == |fetch|::REFUSED && result.https.attempts == 0,
+        Mode::Stop -> state.finished && result.validation == |dnssec|::CANCELLED && result.https.outcome == |fetch|::CANCELLED && result.https.attempts == 0,
+        Mode::Bogus -> result.validation == |dnssec|::BOGUS && result.https.outcome == |fetch|::DNS_FAILED && result.https.attempts == 0,
+        Mode::Zero -> result.validation == |dnssec|::SECURE && result.https.outcome == |fetch|::TIMEOUT && result.https.attempts == 0,
+        Mode::Short ->
+            selected && result.validation == |dnssec|::SECURE && result.https.outcome == |fetch|::TIMEOUT && result.https.completed == 1 && state.first == 5
+                && state.second > 0 && state.second < 4096,
+        Mode::Complete ->
+            selected && result.validation == |dnssec|::SECURE && result.https.outcome == |fetch|::OK && result.https.completed == 2 && result.candidates == endpoints.length
+                && state.first == 131073 && state.second == 5
+    }
+}
+
+machine test(
+    resolver: @|dnssec|::Settings,
+    ca: @[u8],
+    peers: @[|race|::Candidate]
+) -> i32
+    blocks?
+    terminates?
+{
+    let url: @[u8] = "https://app.signed.example.net:30767/blue";
+    let status: i32 = match {
+        peers.length != 2 -> 199,
+        !(blocks? probe(resolver, ca, peers, 4, @ORIGIN[..], url, Mode::Foreign)) -> 200,
+        !(blocks? probe(resolver, ca, @peers[..1], 4, @ORIGIN[..], url, Mode::Stop)) -> 201,
+        !(blocks? probe(resolver, ca, peers, 4, "https://partial.signed.example.net:30767", "https://partial.signed.example.net:30767/blue", Mode::Bogus)) ->
+            202,
+        !(blocks? probe(resolver, ca, @peers[..1], 4, "https://zero.signed.example.net:30767", "https://zero.signed.example.net:30767/blue", Mode::Zero)) -> 203,
+        !(blocks? probe(resolver, ca, peers, 4, @ORIGIN[..], url, Mode::Complete)) -> 204,
+        !(blocks? probe(resolver, ca, @peers[1..], 6, @ORIGIN[..], url, Mode::Complete)) -> 205,
+        !(blocks? probe(resolver, ca, @peers[..1], 4, "https://short.signed.example.net:30767", "https://short.signed.example.net:30767/green", Mode::Short)) ->
+            206,
+        _ -> 0
+    };
+    status
+}

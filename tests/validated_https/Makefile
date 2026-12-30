@@ -31,7 +31,7 @@ check quic:
 	    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=fixture.test -keyout "$$name.key" -out leaf.csr; \
 	    openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -days 1 -extfile san -out "$$name.pem"; \
 	  done; \
-	  mkdir public; printf '%04096d' 1 >public/late; \
+	  mkdir public; printf '%04096d' 1 >public/late; ln public/late public/expiry; head -c 131073 /dev/zero >public/blue; \
 	  $(NGINX_BIN) -p "$$PWD/" -c $(PEER_PREFIX)peer.conf -e stderr & peers+=($$!); \
 	  $(UNBOUND) -d -c "$$PWD/unbound.conf" >unbound.log 2>&1 & peers+=($$!); \
 	  mkfifo silent; exec 9<>silent; openssl s_server -quiet -ign_eof -accept 127.0.0.1:30766 -cert peer.pem -key peer.key <silent >silent.log 2>&1 & peers+=($$!); \
@@ -39,6 +39,7 @@ check quic:
 	  code=0; G_DEBUG=fatal-warnings timeout 35 $(TRACE) ../$(BINARY) "$$PWD/ca.pem" "$$PWD/$$key.key" "$$PWD/other.pem" </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then cat observed.log unbound.log; exit "$$code"; fi; \
 	  kill "$${peers[0]}"; wait "$${peers[0]}"; unset 'peers[0]'; \
+	  if [[ -z "$(PEER_PREFIX)" ]]; then awk -f ../../../tests/validated_https/multiplex.awk multiplex.log || { cat multiplex.log; exit 1; }; fi; \
 	  awk -f groups.awk groups.log || { cat groups.log; exit 1; }; \
 	  if [[ -n "$(PEER_PREFIX)" ]]; then LC_ALL=C sort -o observed.log observed.log; fi; \
 	  diff -u $(PEER_PREFIX)expected.txt observed.log; \
@@ -58,13 +59,13 @@ trace: TRACE = strace -f -qq -e trace=connect,close,sendto,sendmsg,sendmmsg -o .
 trace: check
 	$(call check_release,build/validated_https/connect.log)
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/validated_https/connect.log
-	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/validated_https/connect.log)" = 83
-	test "$$(grep -c 'sin_port=htons(30765).*inet_addr("127.0.0.1")' build/validated_https/connect.log)" = 52
+	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/validated_https/connect.log)" = 92
+	test "$$(grep -c 'sin_port=htons(30765).*inet_addr("127.0.0.1")' build/validated_https/connect.log)" = 58
 	test "$$(grep -c 'sin_port=htons(30766).*inet_addr("127.0.0.1")' build/validated_https/connect.log)" = 2
-	test "$$(grep -c 'sin_port=htons(30767).*inet_addr("127.0.0.2")' build/validated_https/connect.log)" = 24
+	test "$$(grep -c 'sin_port=htons(30767).*inet_addr("127.0.0.2")' build/validated_https/connect.log)" = 26
 	test "$$(grep -c 'sin_port=htons(30768).*inet_addr("127.0.0.2")' build/validated_https/connect.log)" = 1
-	test "$$(grep -c 'sin6_port=htons(30767).*inet_pton(AF_INET6, "::1"' build/validated_https/connect.log)" = 4
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 83) }' build/validated_https/connect.log
+	test "$$(grep -c 'sin6_port=htons(30767).*inet_pton(AF_INET6, "::1"' build/validated_https/connect.log)" = 5
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 92) }' build/validated_https/connect.log
 
 quic-trace: TRACE = strace -f -qq -e trace=connect,bind,close,sendto,sendmsg,sendmmsg -o ../connect.log
 quic-trace: quic
