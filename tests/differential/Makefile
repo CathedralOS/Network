@@ -119,3 +119,11 @@ compare:
 	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --interval 3 >$(D)/interval.jsonl
 	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --interval 3 --where 'tcp.payload_length>0' >$(D)/filtered-interval.jsonl
 	jq -es --rawfile reference $(D)/interval.reference --slurpfile filtered $(D)/filtered-interval.jsonl -f $(SRC)/interval.jq $(D)/interval.jsonl
+	timeout 10 $(TSHARK) -n -r $(D)/mixed.pcap -Y 'eth && vlan && tcp && tcp.port==51201 && (ip.addr==198.51.100.55 || ipv6.addr==2001:db8:0:2::/64)' -T fields -e frame.number -e vlan.id -e vlan.priority >$(D)/vlan.reference.tsv
+	timeout 10 $(INSPECT) $(D)/mixed.pcap --tsv vlan.id,vlan.priority --where 'eth && vlan && tcp && tcp.port=51201 && (ipv4.addr=198.51.100.55 || ipv6.addr=2001:db8:0:2::/64)' >$(D)/vlan.actual.tsv
+	tail -n +2 $(D)/vlan.actual.tsv | diff -u $(D)/vlan.reference.tsv -
+	test "$$(wc -l <$(D)/vlan.reference.tsv)" = 2
+	timeout 10 $(TSHARK) -n -r $(D)/ipv6-options.pcap -Y 'ipv6 && (ipv6.fraghdr || ipv6.routing || ah)' -T fields -e frame.number -e ipv6.hlim >$(D)/extensions.reference.tsv
+	timeout 10 $(INSPECT) $(D)/ipv6-options.pcap --tsv ipv6.hop_limit --where 'ipv6 && (ipv6.fragment || ipv6.routing || ipv6.authentication)' >$(D)/extensions.actual.tsv
+	tail -n +2 $(D)/extensions.actual.tsv | diff -u $(D)/extensions.reference.tsv -
+	test "$$(wc -l <$(D)/extensions.reference.tsv)" = 3

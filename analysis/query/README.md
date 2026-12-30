@@ -104,3 +104,26 @@ predicate.
 from the same answer. DNS flags accept `true` and `false`. A conjunction
 such as `dns.answer.type=28 && dns.answer.ttl<60` can match different
 records in one packet. Inspect the tree to associate values by answer.
+
+## Protocol presence and either endpoint
+
+Bare layer names test whether the dissector entered that protocol.
+They work on both flat and tree reports and accept no comparison.
+Use `tcp && !vlan` for untagged TCP, or `dns && !dns.question` for
+DNS candidates with no complete question. A dissector can enter a layer
+on a partial header or by port heuristic. Layer presence makes no claim
+about validity. Use `frame.status` and field predicates as needed.
+
+Names follow the [layer catalog](../packet/layers.omg). They include
+`frame`, `ethernet` (also `eth`), `vlan`, `arp`, `ipv4`, `ipv6`, `tcp`,
+`udp`, `icmp`, `icmpv6`, `dhcp`, `dns`, `dns.question`, `dns.answer`,
+`null`, `loop`, `sll`, `sll2`, `custom` and the supported IPv6 extension
+names. For example, `ipv6.fragment` also selects atomic Fragment headers.
+
+The display aliases `eth.addr`, `ipv4.addr`, `ipv6.addr`, `tcp.port`,
+`udp.port`, `arp.mac` and `arp.ip` match either endpoint. They accept
+the same literal forms as their constituent fields, including IP prefixes.
+Every comparison requires at least one satisfying endpoint. To exclude
+a port from both sides use `tcp && !(tcp.port=443)`. The expression
+`tcp.port!=443` also matches a connection between port 443 and a
+different port. Use the actual directional field names for projection.

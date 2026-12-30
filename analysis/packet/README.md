@@ -43,6 +43,7 @@ DHCPv4. These selections carry no authority or guarantee of intent.
 | 160–166 | DNS response, authoritative, truncated, recursion desired and available, authenticated and checking disabled flag bits |
 | 167–170 | DNS opcode, base reply code, authority and additional section counts |
 | 171–174 | DNS answer classes, data lengths and IN AAAA network-order high and low halves |
+| 180–183 | Repeated VLAN ID, priority, drop eligible indicator and encapsulated EtherType |
 
 Use `field(@report, id, occurrence)` for a stable ID and zero-based occurrence.
 An absent field returns ID zero. Positions in the field array can change
@@ -156,3 +157,17 @@ fields are specific to responses. The raw flags word is always available
 on a complete header. The AD flag is a wire observation and carries no
 validation. Only the four-bit base reply code is decoded. Authority and
 additional sections contribute header counts only.
+
+## Protocol presence and tags
+
+`report.protocols` retains the set of layers visited even when tree
+collection is disabled. Test a bit with `layers.omg`'s `mask(kind, extension)`.
+For example, extension 43 with kind `EXTENSION` identifies an IPv6 Routing
+header. This records a decoder visit. A short header can select a
+protocol before any field is complete. Inspect status and fields for
+stronger evidence.
+
+VLAN fields follow the outer-to-inner order of tags over Ethernet or
+Linux cooked headers. Each occurrence retains the raw TCI, the 12-bit
+VLAN ID, three-bit priority, drop eligibility and next EtherType.
+The innermost EtherType remains available in `eth.type` on Ethernet.

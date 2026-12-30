@@ -453,3 +453,16 @@ The final `interval_summary` covers all selected packets. Check `omitted`
 and `saturated` before reporting totals. See the
 [streaming model](../../analysis/statistics/README.md#streaming-intervals)
 for the 64-clock bound and exact grouping rules.
+
+## Protocol and endpoint filters
+
+```sh
+build/inspect/inspect tests/differential/mixed.pcap --tsv vlan.id,vlan.priority --where 'eth && vlan && tcp.port=51201 && ipv6.addr=2001:db8::/32'
+build/inspect/inspect tests/differential/ipv6-options.pcap --tree --where 'ipv6.fragment || ipv6.routing || ipv6.authentication'
+```
+
+The first command selects packet 3 with VLAN IDs 813 and 288 and
+priorities 3 and 5. Tags appear outermost first. The second selects
+three distinct extension headers. Layer names and either-endpoint aliases
+are [display predicates](../../analysis/query/README.md#protocol-presence-and-either-endpoint).
+Use `--fields` for numeric projection names.

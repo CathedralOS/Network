@@ -10,7 +10,7 @@ For each row, compare packet number, timestamp, captured and original lengths
 and the complete set of [mapped numeric fields](fields.tsv). Preserve wire
 order for repeated fields. Missing and unexpected fields fail the comparison.
 The fixture coverage check requires every mapped name to occur. These 55
-rows exercised 133 names locally.
+rows exercised 137 names locally.
 
 | Source | Transformations | Rows |
 | --- | --- | ---: |
@@ -175,3 +175,8 @@ The [interval check](interval.jq) compares the same TCP DNS capture
 against TShark's `-z io,stat,3` for all frames and for TCP data frames.
 It checks original byte totals, packet counts and boundaries aligned
 to the first observed packet even when the filter excludes that packet.
+
+Protocol and either-endpoint predicates select single and stacked VLAN
+traffic by TCP port and IPv4 or IPv6 address. TShark confirms packet
+numbers, repeated IDs and priorities. A second selection covers IPv6
+Routing, Fragment and Authentication header presence.
