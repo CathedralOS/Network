@@ -130,5 +130,6 @@ replay:
 	timeout 10 "$$inspect" $(SAMPLE)/refused.pcap --where tcp </dev/null >build/guest-denied.jsonl
 	test ! -s build/guest-denied.jsonl
 	$(MAKE) --no-print-directory -f examples/concurrent/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/sharing/peer.mk replay
 
 include examples/cathedral/guest.mk

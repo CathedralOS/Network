@@ -95,3 +95,42 @@ verify:
 	    printf '69\n' | cmp - reset-sequence.tsv
 	    printf '4321\n' | cmp - reset-ack.tsv
 	fi
+
+# Offline evidence only. Run at the Network root after make inspect.
+.PHONY: replay
+replay:
+	@inspect=build/inspect/inspect
+	for mode in allowed cancelled disconnected; do
+	    capture="examples/sharing/$$mode.pcap"
+	    prefix="build/sharing-$$mode"
+	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.flags.syn == 1 && tcp.dst_port == 18181' </dev/null >"$$prefix.syn"
+	    test "$$(wc -l <"$$prefix.syn")" = 3
+	    slow=$$(awk '$$2 == 41811 {print $$1}' "$$prefix.syn")
+	    fast=$$(awk '$$2 == 41812 {print $$1}' "$$prefix.syn")
+	    timeout 10 "$$inspect" "$$capture" --follow "$$fast" --object 1 </dev/null >"$$prefix-fast.body"
+	    printf pong | cmp - "$$prefix-fast.body"
+	    timeout 10 "$$inspect" "$$capture" --follow "$$slow" --sequence </dev/null >"$$prefix.jsonl"
+	    zero=$$(sed -nE 's/.*"packet":([0-9]+),"from":"a".*"effective_window":0,.*"zero_window":true,.*/\1/p' "$$prefix.jsonl" | head -1)
+	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.src_port == 41812 && tcp.flags.fin == 1' </dev/null >"$$prefix.fin"
+	    fin=$$(awk 'NR == 2 {print $$1}' "$$prefix.fin")
+	    test "$$zero" -lt "$$fin"
+	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.flags.reset == 1' </dev/null >"$$prefix.rst"
+	    if test "$$mode" = allowed; then
+	        timeout 10 "$$inspect" "$$capture" --follow "$$slow" --object 1 </dev/null >"$$prefix-slow.body"
+	        printf 's%.0s' {1..8192} | cmp - "$$prefix-slow.body"
+	        opened=$$(sed -nE 's/.*"packet":([0-9]+),"from":"a".*"effective_window":[1-9][0-9]*,.*"window_update":true,.*/\1/p' "$$prefix.jsonl" | head -1)
+	        test "$$fin" -lt "$$opened"
+	    else
+	        status=0
+	        timeout 10 "$$inspect" "$$capture" --follow "$$slow" --object 1 </dev/null >"$$prefix-slow.body" 2>"$$prefix.log" || status=$$?
+	        test "$$status" = 9
+	        test ! -s "$$prefix-slow.body"
+	        if grep -Fq '"window_update":true' "$$prefix.jsonl"; then exit 1; fi
+	    fi
+	    if test "$$mode" = cancelled; then
+	        test "$$(wc -l <"$$prefix.rst")" = 2
+	        test "$$fin" -lt "$$(awk '$$2 == 41811 {print $$1}' "$$prefix.rst")"
+	    else
+	        test "$$(wc -l <"$$prefix.rst")" = 1
+	    fi
+	done

@@ -1,6 +1,7 @@
 # Guest fetch service
 
-The kernel starts the same ELF twice with different grants. Start at
+For the four profiles below the kernel starts the same ELF twice with
+different grants. Start at
 [entry.omg](entry.omg). A task with the device runs the provider. The
 device-free supervisor obtains a channel to that task and runs
 `Application::run`. Each [native Build](../build.omg) selects a kernel
@@ -13,6 +14,13 @@ driver, broker and shared-page contracts.
 | [Concurrent](../../concurrent/build.omg) | [Concurrent](../../concurrent/main.omg) | DNS, one pair of HTTP requests |
 | [Events](../../events/build.omg) | [LiveEvents](../../events/main.omg) | DNS, subscribe, resume, stop |
 | [Chromatic](../../chromatic/build.omg) | [LinkedPage](../../chromatic/main.omg) | DNS, redirect, HTML, stylesheet, validation, badge |
+
+The separate [sharing profile](../../sharing/) starts a third task.
+It reuses `broker.start` through DNS and selects a socket owner per
+channel via `pump.grant_owner` and `pump.open_for`. Only the trusted
+provider decides which channel gets which owner. Read its
+[control contract](../../sharing/control/credit.omg) before sending
+any HTTP work.
 
 The profile comes from the launch artifact. Neither an IPC message nor a
 DNS response can extend it. To trace a request, follow both ends of the
