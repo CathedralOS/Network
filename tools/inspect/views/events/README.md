@@ -24,7 +24,9 @@ formats. For [time windows](../../guides/timeline.md#include-nearby-events),
 [around.omg](../timeline/around.omg) runs two checks on the same file
 descriptor. Each pass uses independent parser and transport histories.
 The shared [selection plan](flows.omg) retains a bounded sorted index
-of matching packet times and checked input chunks.
+of matching packet times and checked input chunks. For [context export](../../guides/timeline.md#save-the-flows-behind-a-time-window),
+[stream.omg](stream.omg) marks conversations on the second scan, then
+verifies the same chunks again to export their original records.
 See [mixed queries](../../guides/timeline.md#filter-application-events).
 
 [plans.omg](plans.omg) sizes the scan table and allocates only the selected

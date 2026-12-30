@@ -44,7 +44,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Filter and export replies from several services | `--timeline dns:53,web:80 --tsv dns.id,web.response.status --where 'dns.response_to or web.response'` | [Mixed events](guides/timeline.md#export-a-table-of-matching-events) |
 | Include nearby events on the same clock | `--timeline dns:53,web:80 --around 0.100 --where web.request` | [Time windows](guides/timeline.md#include-nearby-events) |
 | Trace several services in capture order | `--timeline dns:53,web:80,tls:443,quic:443` | [Service timeline](guides/timeline.md) |
-| Save conversations with matching events | `--timeline dns:53,web:80 --capture-flows` | [Whole service flows](guides/timeline.md#save-flows-behind-matching-events) |
+| Save conversations with matching events | `--timeline dns:53,web:80 --capture-flows` | [Whole service flows](guides/timeline.md#save-flows-behind-matching-events) or [include nearby flows](guides/timeline.md#save-the-flows-behind-a-time-window) |
 | Find TLS alerts and ambiguous DNS replies | `--decode NAME PORT --expert` | [Application diagnostics](guides/diagnostics.md) |
 | Locate failed HTTP decoding or a cancelled exchange | `--decode web PORT[,PORT] --expert` | [Stream diagnostics](guides/web.md#locate-failed-messages) |
 | Compare transfer times and sizes across both versions | `--decode web PORT[,PORT] --transfers` or `--latency` | [Completed transfers](guides/web.md#compare-completed-transfers) |
