@@ -1,0 +1,250 @@
+// One pre-authorized HTTP/1.1 GET on an incoming broker channel.
+// The configured URL and asset belong to the caller. No path lookup,
+// request reflection, redirect, retry, body upload or persistence.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {network_sockets}/model.omg;
+use {cathedral_streams}/client.omg as streams;
+use {network_http}/wire.omg as http;
+use {network_http}/response_head.omg as response;
+use {network_http_client}/client.omg as requests;
+use {omega}/language/core/collections/slice.omg;
+use client.omg;
+
+public data Outcome [copy] {
+    # 1 case Served;
+    # 2 case Refused;
+    # 3 case Malformed;
+    # 4 case Invalid;
+    # 5 case Failed;
+}
+
+public data Progress [copy] {
+    # 1 received: u64;
+    # 2 written: u64;
+    # 3 partial: u64;
+    # 4 blocked: u64;
+    # 5 resumed: u64;
+}
+
+data Decision [copy] {
+    case Wait;
+    case Reject;
+    case Allow;
+    case Forbid;
+}
+
+machine prepare(
+    origin: @[u8],
+    address: @[u8],
+    target: @mutable [u8]
+) -> u64 {
+    mutable request: |requests|::Session;
+    let ready: bool8 = |requests|::bind(@mutable request, origin, 1);
+    let generated: |requests|::Outcome = match ready {
+        true -> |requests|::get(@mutable request, address, target),
+        false -> |requests|::Outcome::Invalid
+    };
+    transition generated {
+        |requests|::Outcome::Send { length } -> length,
+        _ -> 0
+    }
+}
+
+machine decide(
+    bytes: @[u8],
+    target: @[u8]
+) -> Decision {
+    mutable reader: |http|::Stream;
+    let status: u8 = |http|::read_headers(@mutable reader, bytes);
+    let exact: bool8 = |slice|::bytes_equal(bytes, target);
+    transition {
+        bytes.length > 1188 -> Decision::Reject,
+        status == |http|::SHORT && bytes.length < 1188 -> Decision::Wait,
+        status != |http|::OK || reader.message.is_response || reader.message.header_length != bytes.length || reader.message.has_length || reader.message.chunked ->
+            Decision::Reject,
+        bytes.length < 4 || reader.message.method.length != 3 || @bytes[..4] != "GET " -> Decision::Reject,
+        exact -> Decision::Allow,
+        _ -> Decision::Forbid
+    }
+}
+
+// Served and Refused include orderly shutdown and release of the broker
+// flow. Counts are socket acknowledgements, not remote application reads.
+public machine serve(
+    gate: @|kernel|::Gate,
+    channel: @|ipc|::Channel,
+    deadline: u64,
+    origin: @[u8],
+    address: @[u8],
+    body: @[u8],
+    progress: @mutable Progress
+) -> Outcome
+    blocks?
+{
+    progress.received = 0;
+    progress.written = 0;
+    progress.partial = 0;
+    progress.blocked = 0;
+    progress.resumed = 0;
+    mutable target: [u8; 1188];
+    let length: u64 = prepare(origin, address, @mutable target [..]);
+    mutable stream: |streams|::Stream;
+    let result: Outcome = match {
+        length == 0 || length > 1188 || body.length > 16384 -> Outcome::Invalid,
+        !(blocks? |streams|::open(gate, @mutable stream, channel, deadline)) -> Outcome::Failed,
+        _ -> {
+            mutable incoming: [u8; 1188];
+            let outcome: Outcome = match blocks? accept(gate, @mutable stream, 4096) {
+                true -> blocks? receive(gate, @mutable stream, @target [..length], body, @mutable incoming, progress, 4096),
+                false -> Outcome::Failed
+            };
+            match (outcome in Outcome::Malformed) || (outcome in Outcome::Failed) {
+                true -> {
+                    _ = blocks? |streams|::close(gate, @mutable stream);
+                },
+                false -> {}
+            };
+            outcome
+        }
+    };
+    result
+}
+
+machine accept(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let state: |streams|::State = blocks? |streams|::ready(gate, stream);
+    let again: bool8 = (state.status in |model|::Status::WouldBlock) && fuel > 0 && (blocks? |client|::wait(gate, stream.until));
+    transition {
+        state.status in |model|::Status::OK -> true,
+        again && fuel > 0 -> blocks? accept(gate, stream, fuel - 1),
+        _ -> false
+    }
+}
+
+machine receive(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    target: @[u8],
+    body: @[u8],
+    incoming: @mutable [u8; 1188],
+    progress: @mutable Progress,
+    fuel: u64
+) -> Outcome
+    blocks?
+    terminates by fuel
+{
+    let start: u64 = progress.received;
+    let read: |model|::Result = match start < 1188 {
+        true -> blocks? |streams|::read_when_ready(gate, stream, @mutable incoming[start..]),
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    };
+    let end: u64 = start +| read.count;
+    let decision: Decision = match {
+        read.status in |model|::Status::WouldBlock -> Decision::Wait,
+        (read.status in |model|::Status::OK) && end > start && end <= 1188 -> {
+            progress.received = end;
+            decide(@incoming[..end], target)
+        },
+        _ -> Decision::Reject
+    };
+    let invalid: Outcome = match read.status {
+        |model|::Status::OK -> Outcome::Malformed,
+        |model|::Status::End -> Outcome::Malformed,
+        _ -> Outcome::Failed
+    };
+    let allow: bool8 = decision in Decision::Allow;
+    transition {
+        decision in Decision::Reject -> invalid,
+        !(decision in Decision::Wait) -> blocks? respond(gate, stream, body, allow, progress),
+        fuel == 0 -> Outcome::Failed,
+        _ -> blocks? receive(gate, stream, target, body, incoming, progress, fuel - 1)
+    }
+}
+
+machine render(
+    out: @mutable [u8],
+    allow: bool8,
+    body_length: u64
+) -> u64 {
+    let result: |response|::Outcome = match allow {
+        true -> |response|::fixed(out, 200, "OK", "application/octet-stream", body_length, |response|::Connection::Close),
+        false -> |response|::fixed(out, 403, "Forbidden", "", 0, |response|::Connection::Close)
+    };
+    transition result {
+        |response|::Outcome::Written { length } -> length,
+        _ -> 0
+    }
+}
+
+machine respond(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    body: @[u8],
+    allow: bool8,
+    progress: @mutable Progress
+) -> Outcome
+    blocks?
+{
+    mutable head: [u8; 128];
+    let length: u64 = render(@mutable head[..], allow, body.length);
+    let header: bool8 = length > 0 && length <= 128 && (blocks? send(gate, stream, @head[..length], progress, false, 4096));
+    let sent: bool8 = header && (!allow || body.length == 0 || (blocks? send(gate, stream, body, progress, false, 20480)));
+    let closed: bool8 = sent && (blocks? |client|::shutdown(gate, stream, false, 4096));
+    transition {
+        !closed -> Outcome::Failed,
+        allow -> Outcome::Served,
+        _ -> Outcome::Refused
+    }
+}
+
+machine send(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    bytes: @[u8],
+    progress: @mutable Progress,
+    waiting: bool8,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let result: |model|::Result = blocks? |streams|::write(gate, stream, bytes);
+    let accepted: bool8 = (result.status in |model|::Status::OK) && result.count > 0 && result.count <= bytes.length;
+    let blocked: bool8 = result.status in |model|::Status::WouldBlock;
+    match {
+        accepted -> {
+            progress.written = progress.written +| result.count;
+            match waiting {
+                true -> {
+                    progress.resumed = progress.resumed +| 1;
+                },
+                false -> {}
+            };
+            match result.count < bytes.length && result.count < 1188 {
+                true -> {
+                    progress.partial = progress.partial +| 1;
+                },
+                false -> {}
+            };
+        },
+        blocked -> {
+            progress.blocked = progress.blocked +| 1;
+        },
+        _ -> {}
+    };
+    let again: bool8 = blocked && fuel > 0 && (blocks? |client|::wait(gate, stream.until));
+    transition {
+        accepted && result.count == bytes.length -> true,
+        fuel == 0 -> false,
+        again -> blocks? send(gate, stream, bytes, progress, true, fuel - 1),
+        accepted && result.count < bytes.length -> blocks? send(gate, stream, @bytes[result.count..], progress, false, fuel - 1),
+        _ -> false
+    }
+}
