@@ -1,0 +1,173 @@
+// Structural observations only. Never store keys, arguments, integer
+// values, response strings or bulk data in the exported evidence.
+use {network_resp}/wire.omg;
+use {network_dissector}/tcp.omg;
+
+public const TYPE: u16 = 1;
+public const ARRAY_LENGTH: u16 = 2;
+public const BULK_LENGTH: u16 = 3;
+public const SIMPLE_LENGTH: u16 = 4;
+public const ERROR_LENGTH: u16 = 5;
+public const NULL: u16 = 6;
+public const ITEMS: u16 = 7;
+public const DEPTH: u16 = 8;
+public const BULKS: u16 = 9;
+public const BULK_BYTES: u16 = 10;
+public const ERRORS: u16 = 11;
+public const NULLS: u16 = 12;
+
+data Summary {
+    kind: u8;
+    width: u64;
+    size: u64;
+    array_length: u64;
+    absent: bool8;
+    items: u64;
+    depth: u64;
+    bulks: u64;
+    bulk_bytes: u64;
+    errors: u64;
+    nulls: u64;
+}
+
+public data State {
+    reader: |wire|::Reader;
+    message: Summary;
+}
+
+public Messages satisfies |tcp|::Decoder<State> {
+    machine schema(
+    ) -> |tcp|::Schema
+        reaches none
+    {
+        |tcp|::Schema {
+            version: |tcp|::VERSION,
+            fields: NULLS,
+            maximum: |wire|::MAX_MESSAGE
+        }
+    }
+
+    machine read(
+        state: @mutable State,
+        context: |tcp|::Context,
+        bytes: @[u8]
+    ) -> |tcp|::Step
+        reaches none
+    {
+        transition {
+            context.prefix != state.reader.length -> |tcp|::Step { status: |tcp|::Status::Invalid, .. },
+            _ -> tokens(state, context.client, bytes, 0)
+        }
+    }
+}
+
+machine tokens(
+    state: @mutable State,
+    client: bool8,
+    bytes: @[u8],
+    position: u64
+) -> |tcp|::Step
+    terminates by bytes.length -| position
+{
+    let item: |wire|::Item = match position < bytes.length {
+        true -> |wire|::next(@mutable state.reader, @bytes[position..]),
+        false -> |wire|::Item { .. }
+    };
+    let end: u64 = position +| item.consumed;
+    let accepted: bool8 = item.status == |wire|::Status::Token && (!client || command(item, state.message.items));
+    match accepted {
+        true -> observe(@mutable state.message, item),
+        false -> {}
+    };
+    transition {
+        position >= bytes.length || item.status == |wire|::Status::More -> |tcp|::Step { status: |tcp|::Status::More, consumed: bytes.length, .. },
+        item.status == |wire|::Status::Unsupported -> |tcp|::Step { status: |tcp|::Status::Unsupported, .. },
+        item.status == |wire|::Status::Limit -> |tcp|::Step { status: |tcp|::Status::Limit, .. },
+        !accepted || end <= position || end > bytes.length -> |tcp|::Step { status: |tcp|::Status::Invalid, .. },
+        item.complete -> publish(@state.message, item.offset +| item.length, end),
+        _ -> tokens(state, client, bytes, end)
+    }
+}
+
+// Only the binary-safe command form can be recognized here. The name
+// is a nonempty bulk string. Subsequent arguments may be empty.
+machine command(
+    item: |wire|::Item,
+    prior: u64
+) -> bool8 {
+    transition {
+        item.absent -> false,
+        item.depth == 0 -> item.kind == |wire|::ARRAY && item.magnitude != 0,
+        prior == 1 && item.size == 0 -> false,
+        _ -> item.depth == 1 && item.kind == |wire|::BULK
+    }
+}
+
+machine observe(
+    summary: @mutable Summary,
+    item: |wire|::Item
+) {
+    match item.depth == 0 {
+        true -> {
+            summary.kind = item.kind;
+            summary.width = item.body -| item.offset;
+            summary.size = item.size;
+            summary.absent = item.absent;
+            summary.array_length = match item.kind == |wire|::ARRAY {
+                true -> item.magnitude,
+                false -> 0
+            };
+            summary.items = 0;
+            summary.depth = 0;
+            summary.bulks = 0;
+            summary.bulk_bytes = 0;
+            summary.errors = 0;
+            summary.nulls = 0;
+        },
+        false -> {}
+    };
+    summary.items = summary.items +| 1;
+    match item.depth > summary.depth {
+        true -> {
+            summary.depth = item.depth;
+        },
+        false -> {}
+    };
+    match {
+        item.absent -> {
+            summary.nulls = summary.nulls +| 1;
+        },
+        item.kind == |wire|::BULK -> {
+            summary.bulks = summary.bulks +| 1;
+            summary.bulk_bytes = summary.bulk_bytes +| item.size;
+        },
+        item.kind == |wire|::ERROR -> {
+            summary.errors = summary.errors +| 1;
+        },
+        _ -> {}
+    };
+}
+
+machine publish(
+    summary: @Summary,
+    length: u64,
+    consumed: u64
+) -> |tcp|::Step {
+    mutable step: |tcp|::Step = |tcp|::Step { status: |tcp|::Status::Message, consumed: consumed, .. };
+    |tcp|::add(@mutable step, TYPE, 0, 1, summary.kind as u64);
+    match {
+        summary.absent -> |tcp|::add(@mutable step, NULL, 1, 2, 1),
+        summary.kind == |wire|::ARRAY -> |tcp|::add(@mutable step, ARRAY_LENGTH, 1, summary.size, summary.array_length),
+        summary.kind == |wire|::BULK -> |tcp|::add(@mutable step, BULK_LENGTH, 1, summary.width -| 3, summary.size),
+        summary.kind == |wire|::SIMPLE -> |tcp|::add(@mutable step, SIMPLE_LENGTH, 0, length, summary.size),
+        summary.kind == |wire|::ERROR -> |tcp|::add(@mutable step, ERROR_LENGTH, 0, length, summary.size),
+        _ -> {}
+    };
+    |tcp|::add(@mutable step, ITEMS, 0, length, summary.items);
+    |tcp|::add(@mutable step, DEPTH, 0, length, summary.depth);
+    |tcp|::add(@mutable step, BULKS, 0, length, summary.bulks);
+    |tcp|::add(@mutable step, BULK_BYTES, 0, length, summary.bulk_bytes);
+    |tcp|::add(@mutable step, ERRORS, 0, length, summary.errors);
+    |tcp|::add(@mutable step, NULLS, 0, length, summary.nulls);
+    step
+}

@@ -6,6 +6,9 @@ bytes. A decoder is trusted Omega source linked at build time. The
 progress, bounds and field spans before exposing a message. The decoder
 owns protocol semantics.
 
+- For a protocol implementation, follow [RESP2](../resp/). Its pure
+  adapter accepts nested replies incrementally and exposes lengths
+  and counts without message content.
 - For ordered byte slices from a user-space stream, call
   `tcp.advance::<State, Handler>` directly. The [counted message example](tcp_tests.omg)
   reads a split length-prefixed value followed by another message.
