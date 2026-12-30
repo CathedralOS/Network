@@ -95,13 +95,51 @@ reports `multiple`. Other results include `different`, `no_candidate`,
 `incomplete`. SNI can refer to an outer name or a different intended
 service. Agreement alone cannot prove which lookup an application used.
 
-Only the selected streams occupy TLS storage. They require in-order
-bytes until the first reaction. A gap, overlap, reset, truncated payload,
-partial hello or unanswered request remains explicit. For reordered
-input use [single-stream replay](applications.md). At most 64 partial
-hellos can retain 4096 bytes each. A TLS resource limit increments
-`tls_limited` and sets exit 4. This view produces JSON rows only.
-Use plain `--joins` for opening-only capture and Protobuf output.
+The `payload_packets` list gives original one-based packet numbers.
+It includes byte-verified repeated segments (`duplicate_segments`) and
+segments that repeat a verified prefix before adding new bytes
+(`overlapping_prefixes`). A repeated ClientHello before the response
+can contribute evidence even if the original was already complete.
+A gap, reset, truncation, conflict or unverified overlap stops that
+connection. `failed_packet` identifies the stop. An unanswered request
+or partial record at end of input has no failing packet. For reordered
+input use [single-stream replay](applications.md).
+
+The TLS views reserve an additional 4 KiB per sender for comparing
+repeated bytes, plus 128 packet numbers per flow. This adds about 37 MiB
+of virtual memory across all 4,096 flow slots. Only selected streams
+use these pages. Repeated bytes outside the window are `unverified`.
+Up to 64 partial hellos can retain 4,096 bytes each. A TLS resource
+limit, including a 129th supporting payload packet, increments
+`tls_limited` and sets exit 4. Use plain `--joins` for opening-only
+capture and Protobuf output.
+
+### Retain the first TLS reply
+
+Use `--joins --tls PORT --capture` to include the packets listed in
+`payload_packets` alongside [DNS and TCP evidence](#save-the-referenced-packets).
+Run the JSON command first to identify packet numbers in the original.
+
+```sh
+make -f tests/differential/Makefile tls-evidence
+build/inspect/inspect build/differential/tls-evidence.pcap --joins --tls 443 --where 'tcp.stream=0'
+build/inspect/inspect build/differential/tls-evidence.pcap --joins --tls 443 --capture --where 'tcp.stream=0' >build/hello.pcap
+```
+
+The example retains DNS packets 1–2, opening 3–5 and TLS packets 6,
+8–11, 13 and 15. Packets 7 and 14 only acknowledge data. Packets 12
+and 16 carry other data. The export excludes all four. **Whole
+packets are copied**, so names, unrelated coalesced payload and
+private data can still be present.
+
+Missing DNS is allowed. Ambiguous answers and rejected candidates are
+retained together. Every selected flow must have a complete conventional
+TCP opening, a ClientHello and its observed reaction. A visible fatal
+alert or retry qualifies. A missing reply, disputed order, unverified
+bytes or conflicting data before the reaction refuses the entire
+selection with exit 9 before output. Resource exhaustion refuses it
+with exit 4. A connection freezes at its first reaction. Later
+retransmissions or disagreements do not revise that evidence.
 
 ### Compare service phases
 

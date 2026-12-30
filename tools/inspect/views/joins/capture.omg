@@ -1,6 +1,8 @@
 // Select exactly the DNS and handshake evidence in each reported row.
 // The table is immutable at this point. Packets can belong to many rows.
 use views/joins/report.omg as rows;
+use views/joins/tls.omg;
+use views/joins/evidence.omg;
 use views/events/capture.omg as recording;
 use {network_tcp_observe}/links.omg;
 use {network_joins}/answers.omg;
@@ -91,19 +93,74 @@ machine collect(
     }
 }
 
+machine payloads(
+    workspace: @mutable Workspace,
+    manifest: @|evidence|::Manifest,
+    packet_index: u64
+) -> bool8
+    terminates by 128u64 -| packet_index
+{
+    match packet_index < manifest.count && packet_index < 128 {
+        true -> mark(workspace, manifest.packets[packet_index]),
+        false -> {}
+    };
+    transition {
+        manifest.count > 128 || workspace.directory.failed -> false,
+        packet_index >= manifest.count || packet_index >= 128 -> true,
+        _ -> payloads(workspace, manifest, packet_index + 1)
+    }
+}
+
+// A missing or ambiguous DNS answer does not invalidate a measured TLS
+// reaction. Retain every DNS reference collected above in either case.
+machine secure(
+    workspace: @mutable Workspace,
+    history: @|rows|::History,
+    service: @|tls|::Workspace,
+    flow_index: u64
+) -> i32
+    terminates by 4096u64 -| flow_index
+{
+    let result: i32 = match {
+        service.limited != 0 -> 4,
+        flow_index >= 4096 || flow_index >= history.flows.count || !history.tcp[flow_index].selected -> 0,
+        history.tcp[flow_index].timing.opening.stage != |timing|::Stage::Complete -> 9,
+        _ -> {
+            let trace: @|tls|::Trace = @service.rows[flow_index];
+            let complete: bool8 = trace.failed == 0 && trace.pairing.response && !trace.pairing.unmatched && trace.clock.packet != 0 && trace.server_packet != 0;
+            let retained: bool8 = complete && payloads(workspace, @trace.manifest, 0);
+            match {
+                !complete -> 9,
+                !retained -> 4,
+                _ -> 0
+            }
+        }
+    };
+    transition {
+        result != 0 || flow_index >= history.flows.count || flow_index >= 4096 -> result,
+        _ -> secure(workspace, history, service, flow_index + 1)
+    }
+}
+
 public machine write(
     workspace: @mutable Workspace,
     history: @|rows|::History,
     source: @mutable |input|::Source,
-    file: |fs|::File
+    file: |fs|::File,
+    services: @[|tls|::Workspace]
 ) -> i32
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
     let ready: bool8 = history.answers.omitted == 0 && history.answers.evicted == 0 && history.flows.limited == 0 && collect(workspace, history, 0);
-    let rewound: bool8 = ready && |input|::rewind(source);
+    let additional: i32 = match ready && services.length == 1 {
+        true -> secure(workspace, history, @services[0], 0),
+        false -> 0
+    };
+    let rewound: bool8 = ready && additional == 0 && |input|::rewind(source);
     transition {
         !ready -> 4,
+        additional != 0 -> additional,
         !rewound -> |file_checks|::CHANGED,
         _ -> blocks? replay(workspace, source, file, 1, 0xffffffffffffffff)
     }
