@@ -3,6 +3,7 @@ use {network_statistics}/frequency_index.omg as expanded;
 use {network_mqtt}/wire.omg;
 use {network_query}/stream_fields.omg as field;
 use {network_streams}/mqtt_timeline.omg as mqtt;
+use {network_streams}/mqtt_exchanges.omg as exchanges;
 use {network_streams}/ordered.omg as order;
 use {network_query}/observed.omg as event;
 use {network_query}/display.omg as query;
@@ -14,6 +15,7 @@ use views/events/report.omg as rendering;
 
 public data Storage {
     senders: [|mqtt|::Sender; 8192];
+    queues: [|exchanges|::Queue; 4096];
     pool: [|mqtt|::Scratch; 2];
     sample: [u8; 65535];
 }
@@ -46,6 +48,13 @@ ControlPackets satisfies |profile|::Profile<Storage> {
             direction.sender >= 8192 || direction.peer >= 8192 -> false,
             _ -> {
                 mutable batch: |mqtt|::Batch = begin(storage, direction.segment, payload.length, direction.sender, direction.peer, direction.from_client);
+                let flow_index: u64 = direction.sender / 2;
+                match flow_index < 4096 && (storage.senders[direction.sender].tcp.status >|order|::RUNNING || storage.senders[direction.peer].tcp.status >|order|::RUNNING) {
+                    true -> {
+                        storage.queues[flow_index].lost = true;
+                    },
+                    false -> {}
+                };
                 controls(state, storage, values_index, columns, predicate, context, report, frame, payload, direction.sender, @mutable batch, payload.length)
             }
         };
@@ -168,9 +177,10 @@ machine controls(
     };
     let item: |mqtt|::Event = |mqtt|::next(@mutable broker.senders[sender], @mutable broker.pool[..], batch, payload, @mutable broker.sample[..sample_capacity]);
     let topic_length: u64 = item.topic;
+    let flow_index: u64 = sender / 2;
     let ok: bool8 = match {
         !item.ready -> true,
-        topic_length > 65535 -> false,
+        topic_length > 65535 || flow_index >= 4096 -> false,
         _ -> {
             state.tally.events = state.tally.events +| 1;
             match {
@@ -184,6 +194,17 @@ machine controls(
                 _ -> {}
             };
             context.observed = fields(item);
+            let finding: |exchanges|::Finding = |exchanges|::observe(
+                @mutable broker.queues[flow_index],
+                item,
+                context.number,
+                context.record.has_time,
+                context.record.timestamp
+            );
+            state.tally.replies = state.tally.replies +| |profile|::bit(finding.matched);
+            state.tally.complete = state.tally.complete +| |profile|::bit(finding.complete);
+            state.tally.limits = state.tally.limits +| |profile|::bit(finding.exhausted);
+            link(context, finding);
             |rendering|::emit_fields(
                 @mutable state.line,
                 @mutable state.tally,
@@ -205,4 +226,44 @@ machine controls(
         budget == 0 -> false,
         _ -> controls(state, broker, values_index, columns, predicate, context, report, frame, payload, sender, batch, budget - 1)
     }
+}
+
+machine link(
+    context: @mutable |query|::Context,
+    finding: |exchanges|::Finding
+) {
+    match {
+        finding.lost -> |event|::set(@mutable context.observed, |field|::MQTT_HISTORY_LOST, 1),
+        finding.unmatched -> |event|::set(@mutable context.observed, |field|::MQTT_UNMATCHED, 1),
+        finding.ambiguous -> |event|::set(@mutable context.observed, |field|::MQTT_AMBIGUOUS, 1),
+        finding.matched -> {
+            |event|::set(@mutable context.observed, |field|::MQTT_REQUEST_IN, finding.request.packet);
+            |event|::set(@mutable context.observed, |field|::MQTT_REQUEST_NUMBER, finding.request.number);
+            |event|::set(@mutable context.observed, |field|::MQTT_RESPONSE_TO, finding.previous.packet);
+            |event|::set(@mutable context.observed, |field|::MQTT_RESPONSE_TO_NUMBER, finding.previous.number);
+            |event|::set(@mutable context.observed, |field|::MQTT_COMPLETE, |profile|::bit(finding.complete));
+            timing(context, finding.request, |field|::MQTT_TIME, |field|::MQTT_TIME_TICKS);
+            timing(context, finding.previous, |field|::MQTT_STEP_TIME, |field|::MQTT_STEP_TIME_TICKS);
+        },
+        _ -> {}
+    };
+}
+
+// A conversation never crosses an interface. Report exact tick durations
+// on its original clock and suppress a backwards interval.
+machine timing(
+    context: @mutable |query|::Context,
+    origin: |exchanges|::Origin,
+    duration: u8,
+    ticks: u8
+) {
+    let now: u64 = context.record.timestamp;
+    match {
+        !origin.timed || !context.record.has_time -> {},
+        now < origin.ticks -> |event|::set(@mutable context.observed, |field|::MQTT_TIME_REVERSED, 1),
+        _ -> {
+            |event|::set(@mutable context.observed, duration, now - origin.ticks);
+            |event|::set(@mutable context.observed, ticks, now - origin.ticks);
+        }
+    };
 }

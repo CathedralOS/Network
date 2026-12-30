@@ -192,7 +192,10 @@ position at zero. Use `projection.catalog_position(detail)` for the full
 `u16` position and `catalog.extra_name(position)` for its name.
 `catalog.EXTRA_COUNT` includes the extension. Enumerate the entire
 catalog with `catalog.name` through `catalog.LAST`. Packet field IDs
-and byte search scopes retain their own namespaces.
+and byte search scopes retain their own namespaces. Read numeric event
+values through [observed.get](observed.omg) and write them through
+`observed.set`. The original public arrays still cover positions 1–183.
+Later numeric positions have separate storage.
 
 Supply the same context to `display.metadata` and `display.matches_in`.
 If either `Columns.flows` or `Program.flows` is true, track flows before
@@ -477,8 +480,7 @@ Call it before advancing the parser. All three compare case-sensitive
 bytes. Join data lines with one LF. For example, `sse.data=left\x0aright`
 selects the corresponding two-line event. Empty values fail presence and
 both comparisons. Use `sse.id_length=0` or `sse.data_length=0` to select
-them. The [numeric observation array](observed.omg) retains its existing
-layout. It never stores the data string.
+them. The [numeric observation arrays](observed.omg) never store the data string.
 
 Use `observed.resolve` and `observed.profile` to translate between
 profile names and their individual scope bits.
