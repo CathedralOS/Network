@@ -190,6 +190,7 @@ replay:
 	    done
 	done
 	replay 4 resources delayed-4
+	replay 6 resources pending-6
 	# In this refusal the Linux peer repeated SYN+ACK before data.
 	replay 6 encoded retry-6
 	test "$$(cat build/retry-6.retries)" = '0 1'

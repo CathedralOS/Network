@@ -165,7 +165,15 @@ compare: check
 	    tshark --version
 	    sha256sum "$$NETWORK/build/inspect/inspect" "$$NETWORK/examples/sharing/tap.mk" "$$NETWORK/examples/resources/"{peer,compare}.mk
 	} >"$$out/tools.txt"
-	printf 'round\tbuild\tmode\tcpu_us\telapsed_us\tmanifest_ack_us\tidle_samples\tmax_idle_ack_us\tmanifest_total_us\tasset_total_us\tpage_close_us\tquiet_samples\tmax_quiet_ack_us\tnetwork_total_us\tpage_syn_ack_us\ttimers\tipc\tmax_ticks\tturns\toverlap\tasset_calls\tpage_calls\tasset_deferred\tasset_resumed\tasset_timeout\tpage_deferred\tpage_resumed\tpage_timeout\tread_overlap\tasset_waiting\tpage_waiting\n' >"$$out/times.tsv"
+	{
+	    printf 'round\tbuild\tmode\tcpu_us\telapsed_us\t'
+	    printf 'manifest_ack_us\tidle_samples\tmax_idle_ack_us\tmanifest_total_us\tasset_total_us\tpage_close_us\t'
+	    printf 'quiet_samples\tmax_quiet_ack_us\tnetwork_total_us\tpage_syn_ack_us\t'
+	    printf 'timers\tipc\tmax_ticks\tturns\toverlap\tasset_calls\tpage_calls\t'
+	    printf 'asset_deferred\tasset_resumed\tasset_timeout\tpage_deferred\tpage_resumed\tpage_timeout\t'
+	    printf 'read_overlap\tasset_waiting\tpage_waiting\t'
+	    printf 'supervisor_cpu_us\tsupervisor_elapsed_us\tasset_cpu_us\tasset_elapsed_us\n'
+	} >"$$out/times.tsv"
 	for ((round=1;round<=$(ROUNDS);round++)); do
 	    order='baseline candidate'
 	    if ((round%2==0)); then order='candidate baseline'; fi
@@ -182,10 +190,15 @@ compare: check
 	            packets="$$run/$$mode/times.tsv"
 	            costs=$$(awk '$$1==1 {print $$2 "\t" $$3}' "$$run/$$mode/observed.costs")
 	            test -n "$$costs"
+	            clients=$$(awk '
+	                $$1==0 {supervisor=$$2 "\t" $$3}
+	                $$1==2 {asset=$$2 "\t" $$3}
+	                END {if (!supervisor || !asset) exit 1; print supervisor "\t" asset}
+	            ' "$$run/$$mode/observed.costs")
 	            $(measure) >"$$run/$$mode/latency.tsv"
 	            times=$$(cat "$$run/$$mode/latency.tsv")
 	            counters=$$($(count_turns) "$$run/$$mode.log")
-	            printf '%d\t%s\t%s\t%s\t%s\t%s\n' "$$round" "$$build" "$$mode" "$$costs" "$$times" "$$counters" | tee -a "$$out/times.tsv"
+	            printf '%d\t%s\t%s\t%s\t%s\t%s\t%s\n' "$$round" "$$build" "$$mode" "$$costs" "$$times" "$$counters" "$$clients" | tee -a "$$out/times.tsv"
 	        done
 	    done
 	done

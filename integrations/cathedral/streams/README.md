@@ -55,6 +55,24 @@ without application knowledge of whether it took effect. A caller's
 deadline alone cannot revoke the provider's authority. The provider
 separately enforces its own deadline.
 
+### Wait for readable data
+
+`client.read_when_ready` takes the same arguments as `client.read`.
+Use it with a provider supporting operation 5. Older providers reject
+unknown operations and there is no negotiation on this channel.
+`client.read` keeps its immediate socket check.
+
+When no data is ready, the provider can keep one request pending per
+channel. It checks the socket once per turn for up to 100 ms of provider
+time. A new check at or after that limit returns `WouldBlock` and leaves
+any data for the next call. Scheduling, device work and IPC may delay
+the reply. The client's own absolute deadline still applies. Never send
+a concurrent command to the same stream, including a second read or
+a CLOSE. A provider can revoke a waiting stream independently.
+
+See the [two HTTP readers](../../../examples/resources/reading.md) for
+a live example with both applications waiting simultaneously.
+
 ## Provider
 
 [This guest](../../../examples/streams/provider.omg) integrates two
@@ -89,6 +107,30 @@ loop. Use one trusted `provider.Endpoint` per channel.
   replacing its policy. Follow the socket service's
   [tuple reuse guidance](../../../stack/sockets/#delay-tcp-reuse-after-forced-teardown).
 
+### Pending reads
+
+`provider.step` accepts one event, then checks any earlier waiting
+read. An accepted CLOSE removes the wait before another flow can open.
+A malformed second request is terminal for that endpoint. Other owners
+keep their slots and deadlines. After a deferred reply, give the device
+and both applications a turn before going idle. A client may issue its
+next command immediately.
+
+The provider retains only metadata. It verifies the grant, broker flow,
+command number and socket generation before reading again. The normal
+reply path publishes a fresh page with the original flow tag. A timeout
+or failed reply at the IPC layer still requires retiring that channel.
+`deferred` counts held reads. `resumed` counts those producing a result
+before timeout, including socket errors and EOF. `timed_out` counts
+`WouldBlock` replies and `abandoned` counts waits removed during
+teardown. These counters describe provider decisions. They cannot
+prove the client received a reply.
+
+For callers driving the state machine directly, a true result from
+`execute` with `page.size == 0` indicates a pending operation. Call
+`resume` on later turns while the flow remains active. Publish only a
+nonempty successful reply and use the original flow identity.
+
 ## Page format
 
 Use Cathedral OPEN, CHECK and CLOSE unchanged. The kernel provides the
@@ -100,7 +142,7 @@ once per reply. Close before the 32-bit counter would wrap.
 | Byte offset | Field | Values |
 | --- | --- | --- |
 | 0–3 | Version and direction | Request `4e535401`, reply `4e535481` |
-| 4 | Operation | 1 read, 2 write, 3 readiness, 4 shutdown |
+| 4 | Operation | 1 read, 2 write, 3 readiness, 4 shutdown, 5 read when ready |
 | 5 | Status | Zero for a request. Use the explicit [reply mapping](wire.omg) |
 | 6–7 | Count | Requested or transferred bytes. Zero on failures and shutdown. A successful readiness reply uses bits 0–2 for readable, writable and EOF |
 | 8–11 | Command number | Nonzero, echoed by the matching reply |
