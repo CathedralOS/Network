@@ -1,0 +1,151 @@
+// A complete pair starts with HTTP requests and responses. Number data messages
+// in sender order (client, then server) after an observed WebSocket upgrade.
+use exchange.omg;
+use records.omg;
+use decode.omg as app;
+use {network_websocket}/messages.omg as frames;
+use {network_websocket}/wire.omg as ws;
+
+public const OK: u8 = 1;
+public const INVALID: u8 = 2;
+public const LIMIT: u8 = 3;
+
+public data Message [copy] {
+    reverse: bool8;
+    opcode: u8;
+    start: u64;
+    stop: u64;
+    length: u64;
+    frames: u64;
+    controls: u64;
+}
+
+public data Catalog [copy] {
+    status: u8;
+    count: u64;
+}
+
+public machine index(
+    rows: @mutable [Message],
+    client: @[u8],
+    server: @[u8]
+) -> Catalog {
+    mutable catalog: Catalog;
+    mutable cursor: |exchange|::Cursor;
+    mutable pending: Message;
+    // One step per directional record and one final exhaustion check.
+    let steps: u64 = |records|::ITEMS *| 2 +| 1;
+    let status: u8 = walk(@mutable catalog, rows, client, server, @mutable cursor, @mutable pending, steps);
+    match status != OK {
+        true -> {
+            catalog.count = 0;
+        },
+        false -> {}
+    };
+    catalog.status = status;
+    catalog
+}
+
+machine walk(
+    catalog: @mutable Catalog,
+    rows: @mutable [Message],
+    client: @[u8],
+    server: @[u8],
+    cursor: @mutable |exchange|::Cursor,
+    pending: @mutable Message,
+    remaining: u64
+) -> u8
+    terminates by remaining
+{
+    let event: |records|::Event = |exchange|::next(cursor, client, server);
+    let status: u8 = match {
+        !event.ready && (cursor.a.status == |app|::LIMIT || cursor.b.status == |app|::LIMIT) -> LIMIT,
+        !event.ready && (!cursor.upgraded || cursor.a.status != |app|::FIN || cursor.b.status != |app|::FIN || pending.frames != 0) -> INVALID,
+        !event.ready || event.item.protocol != |app|::WEBSOCKET -> OK,
+        pending.frames != 0 && pending.reverse != event.reverse -> INVALID,
+        event.item.code >= (|ws|::CLOSE as u64) -> {
+            match pending.frames != 0 {
+                true -> {
+                    pending.controls = pending.controls +| 1;
+                },
+                false -> {}
+            };
+            OK
+        },
+        catalog.count >= rows.length -> LIMIT,
+        _ -> {
+            match pending.frames == 0 {
+                true -> {
+                    pending.reverse = event.reverse;
+                    pending.opcode = event.item.code as u8;
+                    pending.start = event.item.offset;
+                },
+                false -> {}
+            };
+            pending.frames = pending.frames +| 1;
+            pending.stop = event.item.offset +| event.item.length;
+            pending.length = pending.length +| event.item.payload;
+            match event.item.final {
+                true -> {
+                    rows[catalog.count] = $pending;
+                    catalog.count = catalog.count + 1;
+                    $pending = Message { .. };
+                },
+                false -> {}
+            };
+            OK
+        }
+    };
+    transition {
+        !event.ready || status != OK -> status,
+        remaining <= 1 -> LIMIT,
+        _ -> walk(catalog, rows, client, server, cursor, pending, remaining - 1)
+    }
+}
+
+// Supply the indexed sender's original bytes. Scratch may be partial on failure.
+// Recheck the entire wire span and remove masking separately on each fragment.
+public machine copy(
+    output: @mutable [u8],
+    bytes: @[u8],
+    message: Message
+) -> bool8 {
+    mutable stream: |frames|::Stream;
+    transition {
+        message.start >= message.stop || message.stop > bytes.length || bytes.length > |records|::BYTES -> false,
+        message.length > output.length || message.frames == 0 -> false,
+        _ -> collect(@mutable stream, output, @bytes[message.start..message.stop], message, 0, 0, 0)
+    }
+}
+
+machine collect(
+    stream: @mutable |frames|::Stream,
+    output: @mutable [u8],
+    bytes: @[u8],
+    message: Message,
+    position: u64,
+    fragments: u64,
+    controls: u64
+) -> bool8
+    requires position <= bytes.length
+    terminates by bytes.length - position
+{
+    let event: |frames|::Event = |frames|::receive(stream, @bytes[position..], !message.reverse);
+    let end: u64 = position +| event.frame.consumed;
+    let control: bool8 = event.frame.opcode >= |ws|::CLOSE;
+    let written: u64 = event.message_offset;
+    let valid: bool8 = match {
+        event.status != |ws|::OK || end <= position || end > bytes.length -> false,
+        control -> fragments != 0,
+        event.opcode != message.opcode || written > output.length -> false,
+        written +| event.frame.length > message.length -> false,
+        _ -> |ws|::copy_payload(@bytes[position..end], event.frame, @mutable output[written..])
+    };
+    transition {
+        !valid || end <= position || end > bytes.length -> false,
+        control -> collect(stream, output, bytes, message, end, fragments, controls +| 1),
+        event.complete ->
+            end == bytes.length && fragments +| 1 == message.frames && controls == message.controls && written +| event.frame.length == message.length,
+        _ -> collect(stream, output, bytes, message, end, fragments +| 1, controls)
+    }
+}

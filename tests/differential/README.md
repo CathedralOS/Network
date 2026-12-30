@@ -563,6 +563,23 @@ and adds two hand-encoded FIN/ACKs at sequences 177 and 156. Check every
 IP and TCP checksum with TShark, then compare WebSocket frame opcodes,
 payload lengths and packet origins after the upgrade.
 
+### WebSocket message export
+
+[Replay the websocketd recording](ws-peer.mk) with
+`make -f tests/differential/Makefile websocket-messages`. The
+[private loopback sample](ws-peer.pcap.gz) contains static test masks
+and synthetic text. A ping interrupts a fragmented text message.
+The ping mask itself crosses TCP segments. Compare frame counts,
+reassembled lengths, source packets and exported bytes in both directions
+against TShark. A second fixture checks that a gap or invalid trailing
+UTF-8 blocks export even for an earlier complete message.
+
+To recreate the exchange on Linux, install websocketd, socat, iproute2,
+libpcap and the ordinary capture tools. Run
+`make -f tests/differential/ws-peer.mk live` where unprivileged user and
+network namespaces are available. Only the new namespace's loopback
+interface is active. The local server runs `/bin/cat` on port 30954.
+
 ## Complete record cursors
 
 For the TLS hello exchanges and cleartext HTTP/2 conversation, compare
