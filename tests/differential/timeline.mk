@@ -77,3 +77,5 @@ timeline-mqtt:
 	  rc=0; timeout 10 $(INSPECT) $(TIMELINE)/mqtt-pair --timeline $$options >$(TIMELINE)/mqtt-refused 2>/dev/null || rc=$$?; \
 	  test "$$rc" = 2 && test ! -s $(TIMELINE)/mqtt-refused; \
 	done
+
+include tests/differential/service-statistics.mk
