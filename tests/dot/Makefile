@@ -33,12 +33,12 @@ check: build-dot
 .PHONY: trace
 trace: TRACE = strace -f -qq -e trace=socket,connect,close -o ../connect.log
 trace: check
-	test "$$(grep -c "socket(AF_INET" build/dot/connect.log)" = 16
+	test "$$(grep -c "socket(AF_INET" build/dot/connect.log)" = 24
 	test "$$(grep -c "SOCK_DGRAM" build/dot/connect.log)" = 0
-	test "$$(grep -c 'sa_family=AF_INET' build/dot/connect.log)" = 16
-	test "$$(grep -c 'sin_port=htons(30740).*inet_addr("127.0.0.1")' build/dot/connect.log)" = 7
+	test "$$(grep -c 'sa_family=AF_INET' build/dot/connect.log)" = 24
+	test "$$(grep -c 'sin_port=htons(30740).*inet_addr("127.0.0.1")' build/dot/connect.log)" = 15
 	test "$$(grep -c 'sin6_port=htons(30740).*inet_pton(AF_INET6, "::1"' build/dot/connect.log)" = 2
 	for port in 30741 30742 30743 30744 30745 30746 30747; do \
 	  test "$$(grep -c "sin_port=htons($$port).*inet_addr(\"127.0.0.1\")" build/dot/connect.log)" = 1; \
 	done
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 16) }' build/dot/connect.log
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 24) }' build/dot/connect.log
