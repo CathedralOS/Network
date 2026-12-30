@@ -1,5 +1,15 @@
 # Run with the two pinned toolchains and kernel prepared in README.md.
 # Only the child namespace may start QEMU and the synthetic peers.
+DNS_LOSS ?= 0
+ifneq ($(DNS_LOSS),0)
+ifneq ($(GUEST),cathedral)
+$(error DNS_LOSS=1 requires GUEST=cathedral)
+endif
+ifneq ($(DNS_LOSS),1)
+$(error Expected DNS_LOSS=0 or DNS_LOSS=1)
+endif
+endif
+
 smoke:
 	@for path in "$$LAB" "$$QEMU" "$$OVMF" "$$LLVM_BIN" "$$OMEGA_BIN" "$$OMEGA_LIBRARY_ROOT"; do
 	    [[ "$$path" = /* ]] || { echo 'Set absolute paths as shown in examples/cathedral/README.md' >&2; exit 1; }
@@ -7,6 +17,11 @@ smoke:
 	NETWORK="$$PWD"
 	test -x "$$QEMU" && test -s "$$OVMF" || { echo "Check QEMU and OVMF" >&2; exit 1; }
 	modes=(allowed refused altered)
+	if test "$(DNS_LOSS)" = 1; then
+	    modes+=(recover denied silent)
+	    command -v iptables >/dev/null
+	    command -v tshark >/dev/null
+	fi
 	if test "$(GUEST)" != cathedral; then
 	    if test "$(GUEST)" = events; then modes=(allowed refused media unsafe)
 	    else modes+=(offorigin duplicate foreign broad mismatch)
@@ -35,6 +50,7 @@ smoke:
 	done
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/adapter-test source/distribution/lab/network/Network/integrations/cathedral/build.omg </dev/null
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/sockets-test source/distribution/lab/network/Network/stack/sockets/build.omg </dev/null
+	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/question-tests source/distribution/lab/network/Network/examples/cathedral/service/build.omg </dev/null
 	if test "$(GUEST)" = events; then
 	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/event-tests "$(PACKAGE)/subscription/build.omg" </dev/null
 	elif test "$(GUEST)" = chromatic; then
@@ -66,11 +82,19 @@ smoke:
 	cd "$$dir"
 	for mode in "$${modes[@]}"; do
 	    answer=10.0.2.2
-	    if test "$$mode" = refused; then answer=10.0.2.9; fi
+	    if test "$$mode" = refused || test "$$mode" = denied; then answer=10.0.2.9; fi
 	    ANSWER="$$answer" MODE="$$mode" unshare --user --map-root-user --net bash <<'NETNS'
 	set -eu
 	export LC_ALL=C
 	ip link set lo up
+	# This network namespace contains only the synthetic peers and QEMU.
+	case "$$MODE" in
+	    recover|denied|silent)
+	        export XTABLES_LOCKFILE="$$PWD/xtables.lock"
+	        rule=(-i lo -p udp -s 127.0.0.1 --sport 53 -d 127.0.0.1)
+	        if test "$$MODE" != silent; then rule+=(-m statistic --mode nth --every 3 --packet 0); fi
+	        iptables -A INPUT "$${rule[@]}" -j DROP;;
+	esac
 	: >dns.log
 	: >http.log
 	LD_LIBRARY_PATH="$${DNS_LIB:-$${LD_LIBRARY_PATH:-}}" "$$DNSMASQ" \
@@ -126,7 +150,21 @@ smoke:
 	if test "$(GUEST)" != cathedral; then
 	    kill -0 "$$web"
 	fi
-	if test "$$MODE" = refused; then
+	case "$$MODE" in
+	    recover|denied|silent)
+	        iptables -nvxL INPUT >"$$MODE-drops.log"
+	        expected=1
+	        if test "$$MODE" = silent; then expected=3; fi
+	        test "$$(awk '$$3 == "DROP" {print $$1}' "$$MODE-drops.log")" = "$$expected"
+	        test "$$(grep -ac 'Network DNS question retransmitted' serial.log)" = "$$((expected == 3 ? 2 : 1))";;
+	    *) if grep -aq 'Network DNS question retransmitted' serial.log; then exit 1; fi;;
+	esac
+	if test "$$MODE" = silent; then
+	    grep -aq 'Network DNS deadline reached and socket released' serial.log
+	    grep -aq 'Cathedral kernel: initial program stopped: Returned(13)' serial.log
+	    if grep -aq 'Network closed flow denied' serial.log; then exit 1; fi
+	    kill -0 "$$web"
+	elif test "$$MODE" = refused || test "$$MODE" = denied; then
 	    test "$$(grep -ac 'Network closed flow denied' serial.log)" = 1
 	    grep -aq 'Network DNS destination refused' serial.log
 	    grep -aq 'Cathedral kernel: initial program stopped: Returned(12)' serial.log
@@ -147,7 +185,7 @@ smoke:
 	    test "$$(grep -ac 'Network stale page dropped' serial.log)" = "$$count"
 	    test "$$(grep -ac 'Network TCP recovered omitted GET' serial.log)" = "$$count"
 	    grep -aq 'Network DNS A answer matched' serial.log
-	    if test "$$MODE" = allowed || test "$$MODE" = altered; then grep -aq 'Network socket accounts and broker grants released' serial.log; fi
+	    if test "$$MODE" = allowed || test "$$MODE" = recover || test "$$MODE" = altered; then grep -aq 'Network socket accounts and broker grants released' serial.log; fi
 	    if test "$(GUEST)" = cathedral; then
 	        wait "$$web"
 	        trap 'kill "$$dns" 2>/dev/null || true' EXIT
@@ -183,7 +221,7 @@ smoke:
 	        altered)
 	            grep -aq 'Network HTTP content refused' serial.log
 	            grep -aq 'Cathedral kernel: initial program stopped: Returned(14)' serial.log;;
-	        allowed)
+	        allowed|recover)
 	            if test "$(GUEST)" = events; then
 	                grep -aq 'EventSource first event before response completion' serial.log
 	                test "$$(grep -ac 'EventSource retry scheduled' serial.log)" = 2
@@ -195,11 +233,14 @@ smoke:
 	            grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' serial.log;;
 	    esac
 	fi
-	if test "$$MODE" != allowed && grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
+	if test "$$MODE" != allowed && test "$$MODE" != recover && grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
 	mv guest.pcap "$$MODE.pcap"
 	cp serial.log "$$MODE.log"
 	for log in dns http qemu; do mv "$$log.log" "$$MODE-$$log.log"; done
 	NETNS
+	    case "$$mode" in
+	        recover|denied|silent) MODE="$$mode" make --no-print-directory -f "$$NETWORK/examples/cathedral/loss.mk" verify;;
+	    esac
 	    if test "$(GUEST)" != cathedral; then
 	        MODE="$$mode" make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/$(GUEST)/peer.mk" verify
 	    fi
@@ -210,4 +251,5 @@ smoke:
 	else echo "PASS: verified HTTP (0), rejected DNS (12), rejected body (14)"
 	fi
 	if test "$(GUEST)" = chromatic; then echo "PASS: rejected duplicate media type or changed validator (13), foreign URLs and broad cookie scope (15), nginx and TShark verified"; fi
+	if test "$(DNS_LOSS)" = 1; then echo "PASS: one DNS reply lost before allowed (0) and refused (12), all three replies lost (13)"; fi
 	echo "Captures and logs: $$dir"

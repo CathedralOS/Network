@@ -10,6 +10,7 @@ from **this checkout** without changing their implementations.
 | Event | First decision |
 | --- | --- |
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
+| Reproduce DNS loss | [The loss lab](#drop-dns-replies) counts namespace drops, retries and socket release |
 | Consume a live stream | [EventSource guest](../events/) dispatches an event before EOF and resumes with the committed ID |
 | Start with a URL | [Optional Chromatic entry](../chromatic/) follows a redirect and scopes a cookie to the stylesheet |
 | Enter a guest task | [Shared service](service/entry.omg) checks the device grant and dispatches the role |
@@ -209,7 +210,7 @@ make -C "$NETWORK" -f examples/cathedral/Makefile smoke
 The target creates a unique directory under `$LAB` and prints its
 path before building. It exports the committed Cathedral tree and
 stages the local Network sources, including work in progress. It runs
-the format, source-layout and ABI checks, the adapter and socket
+the format, source-layout and ABI checks, the adapter, socket and DNS relay
 native/Psi tests and the user packaging tools. It checks the user
 ELF disassembly and creates a fresh bundle using the kernel from the
 earlier smoke test. Rebuild the kernel if you change Cathedral.
@@ -232,6 +233,33 @@ also checks that refused DNS produced no TCP traffic. Find captures,
 serial logs and per-peer logs in the printed directory under
 `build/network-guest/`. Each run keeps its own archive and build outputs.
 They can be discarded after review.
+
+### Drop DNS replies
+
+Run the same default guest with three extra boots. This needs Linux
+`iptables` with the statistic match and TShark. The recipe creates a
+fresh user and network namespace for each boot. Only there, it installs
+an input rule for UDP from 127.0.0.1 port 53 to loopback. The host
+namespace and system firewall remain unchanged. The rule disappears
+when the last process in the private namespace exits.
+
+```bash
+make -C "$NETWORK" -f examples/cathedral/Makefile smoke DNS_LOSS=1
+```
+
+| Boot | Dropped DNS replies | Queries | Answer seen by guest | HTTP | Return |
+| --- | ---: | ---: | --- | --- | ---: |
+| `recover` | 1 | 2 | 10.0.2.2 | All 8192 bytes verified | 0 |
+| `denied` | 1 | 2 | 10.0.2.9 | No TCP | 12 |
+| `silent` | 3 | 3 | None | No TCP | 13 |
+
+Compare `*-drops.log` from the private firewall with dnsmasq's request
+log and the [wire checks](loss.mk). Each dropped reply was sent by the
+peer but absent at the guest. The inspector exports the allowed body
+and checks the other captures for unexpected TCP. The serial log
+records each confirmed retry. Exhaustion requires a report after
+checking socket accounting, revocation and retired-handle denial.
+See [the provider policy](service/#one-dns-exchange) for timing.
 
 ### Staging a guest separately
 
