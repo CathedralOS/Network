@@ -60,3 +60,41 @@ exit 4 and no data.
 The same multi-window fixtures pass through `--capture` unchanged, then
 through a filtered binary pipe to a second inspector. The filtered pipe
 must contain exactly the final sentinel in each format.
+
+## Filtering a million small packets
+
+Run `make -f benchmarks/capture/Makefile mixed` with GNU time, awk,
+mergecap and TShark. The target needs about 250 MiB free. It appends
+the [nghttp2 exchange](../../tools/inspect/fixtures/http2.pcap) and
+[synthetic Ethernet cases](../../tests/differential/) in file order.
+Repeating those 31 frames 32,768 times produces 1,015,808 records
+in a 112,689,176-byte file. Each reader selects TCP destination 38082
+or a DNS ID and writes packet number, TCP source port and UDP destination
+port as TSV. Compare all 327,680 rows including empty cells on each run.
+Input generation and output comparison are outside the timed commands.
+
+The same TCP sequence numbers, addresses and clocks recur thousands
+of times. This exercises field projection and output, not independent
+conversations. Default TShark exceeded the 240-second timeout on this
+artificial replay in a shared build environment. Use `-M 31744` to reset
+TShark session state every 1024 complete repetitions. That resets packet
+numbers as well. Every first packet is selected, so restore the absolute
+number at each restart before comparing. Inspect runs a single pass with
+no resets. Output normalization removes its header.
+
+Linux x86-64, Omega f0013bcf, Wireshark 4.4.19 and Network 5decc26 with
+this target, repeated on the same shared worker. The commands alternate
+inspect then TShark. Times include startup, file I/O and TSV output.
+No warmup or cache eviction. RSS is GNU time's peak in KiB.
+
+| Run | Reader | Wall s | User s | System s | Peak KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | inspect | 2.62 | 1.56 | 0.12 | 3764 |
+| 1 | tshark | 28.74 | 15.75 | 0.39 | 235448 |
+| 2 | inspect | 2.97 | 1.82 | 0.20 | 3764 |
+| 2 | tshark | 25.79 | 14.41 | 0.26 | 236264 |
+| 3 | inspect | 3.17 | 1.58 | 0.15 | 3764 |
+| 3 | tshark | 40.11 | 14.72 | 0.47 | 236376 |
+
+TShark runs a much larger dissector set and tracks connection state.
+These results apply to this specific stateless query and synthetic load.

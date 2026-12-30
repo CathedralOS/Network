@@ -60,3 +60,25 @@ compare: programs
 	done
 	cat build/inspect-{P,N}.jsonl | cmp - benchmarks/capture/large.jsonl
 	printf '65537\t4294.967297000\t0x88b5\n65537\t1.294967297\t0x88b5\n' | diff -u - <(cat build/tshark-{P,N}.tsv)
+
+# Repeat a real HTTP/2 exchange plus synthetic Ethernet cases. Keep the
+# original 24-byte PCAP header once and double only the complete records.
+MERGECAP ?= mergecap
+.PHONY: mixed
+mixed: programs
+	$(MERGECAP) -a -F pcap -w build/seed.pcap tools/inspect/fixtures/http2.pcap tests/differential/{mixed,dns-answers}.pcap
+	head -c 24 build/seed.pcap >build/mixed.pcap
+	tail -c +25 build/seed.pcap >build/records
+	@for round in {1..15}; do \
+	  cat build/records build/records >build/doubled; mv build/doubled build/records; \
+	done
+	cat build/records >>build/mixed.pcap
+	unlink build/records
+	@for run in {1..3}; do \
+	  timeout 240 $(TIME) -f '%e %U %S %M' -o build/inspect-$$run.time build/inspect/inspect build/mixed.pcap --tsv tcp.src_port,udp.dst_port --where 'tcp.dst_port=38082 || dns.id' </dev/null >build/inspect.tsv; \
+	  printf 'inspect '; cat build/inspect-$$run.time; \
+	  timeout 240 $(TIME) -f '%e %U %S %M' -o build/tshark-$$run.time $(TSHARK) -n -M 31744 -r build/mixed.pcap -Y 'tcp.dstport==38082 || dns.id' -T fields -e frame.number -e tcp.srcport -e udp.dstport >build/tshark.tsv 2>build/resets.log; \
+	  printf 'tshark  '; cat build/tshark-$$run.time; \
+	  test "$$(wc -l <build/tshark.tsv)" = 327680; \
+	  awk -F'\t' 'BEGIN {OFS="\t"} {if ($$1 == 1 && NR > 1) offset += 31744; $$1 += offset; print}' build/tshark.tsv | cmp - <(tail -n +2 build/inspect.tsv); \
+	done
