@@ -1,8 +1,39 @@
 # Read inspector reports in another program
 
 Choose [packets](#packet-trees) to retain every field occurrence and
-[conversations](#conversations) for bidirectional totals. The two reports
-use different schemas. Record the command with each file.
+[conversations](#conversations) for bidirectional totals. Use
+[diagnostics](#packet-diagnostics) for just the findings. Record the
+command with each file so a reader can choose the corresponding schema.
+
+## Packet diagnostics
+
+```sh
+build/inspect/inspect tests/differential/mixed.pcap --expert --protobuf \
+  --where 'frame.number=13' >build/problems.pb &&
+protoc -Itools/inspect --decode=cathedral.network.expert.v1.Report \
+  expert.proto <build/problems.pb
+```
+
+The [diagnostic schema](../expert.proto) reuses packet record coordinates
+and field evidence. Packet 13 contributes two observations. For each,
+check the [code](packets.md#packet-diagnostics), severity and evidence.
+If the field ID is absent, the span identifies the frame or its cut point.
+Add the frame-relative offset to `record.offset` with checked arithmetic.
+
+Read each length-delimited field 1 as one Observation. Field 2 ends the
+stream with a Summary including selected and scanned packets, severity
+totals and counts per code. Check the process exit, summary version 1,
+`omitted` and `flow_limit`. A short capture container can leave a syntactically
+valid prefix without a summary. A clean selection still receives one
+summary. Writes can batch several observations or split across pipe reads.
+
+Run `make -f tests/schema/expert.mk check` after `make inspect`. It decodes
+seven inputs with protoc, checks every emitted JSON finding and count and
+re-encodes byte-for-byte. For a larger test run the mixed capture benchmark
+and then `make -f tests/schema/expert.mk scale`. On one Linux x86-64 run
+with Omega b74e4359 the reader scanned 1,015,808 packets, selected the first
+31,744 and emitted 22,528 findings in 2,006,536 bytes with 2,200 KiB peak
+RSS. The measurement excludes the separate protoc decode.
 
 ## Packet trees
 
