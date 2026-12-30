@@ -1,0 +1,262 @@
+# Query events across TCP conversations
+
+[Inspector guide](../README.md) · [Exit codes](../README.md#exit-codes) · [Code paths](../views/README.md)
+
+Use `--decode NAME PORT` to decode one protocol across matching conversations before filtering. The [event adapters](../views/events/README.md) track each sender and emit a row for each completed event. Run commands from the Network root.
+
+- [Filter or export Host, SNI and paths](#filter-or-export-host-sni-and-paths)
+- [Query HTTP/1.1 across conversations](#query-http11-across-conversations)
+- [Query cleartext HTTP/2 across conversations](#query-cleartext-http2-across-conversations)
+- [Query TLS across conversations](#query-tls-across-conversations)
+- [Query DNS over TCP across conversations](#query-dns-over-tcp-across-conversations)
+- [Query MQTT 3.1.1 across conversations](#query-mqtt-311-across-conversations)
+- [Query WebSocket frames across conversations](#query-websocket-frames-across-conversations)
+
+## Filter or export Host, SNI and paths
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --where 'tls.handshake.extensions_server_name=="fixture.test"'
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --tsv http.host,http.request.uri.path --where 'http.request.uri.path!=/part'
+```
+
+These three fields have `sensitive:true` in `--filters`. A predicate
+can use them without exporting their contents. JSON Lines never emits
+them. Explicit TSV columns reveal the observed strings. Use this on
+authorized captures and protect the output and command history. Host
+names and paths may identify people or contain secrets.
+
+SNI is the visible ClientHello name. HTTP Host preserves an explicit
+port. Both compare with ASCII case folding. Path comparison is exact,
+with percent escapes preserved. Paths include the leading slash and
+exclude query strings and fragments. An absent field produces an empty
+cell. See [string predicates](../../../analysis/query/README.md#sensitive-string-predicates)
+for quoting and equality rules.
+
+The TSV encoding uses `\xHH` byte escapes for whitespace, control and
+non-ASCII bytes, quotes, backslashes and a leading `=`, `+`, `-` or
+`@`. This keeps each value in a single cell. Oversize rows fail with
+exit 6. Treat decoded bytes as untrusted data.
+
+## Query HTTP/1.1 across conversations
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --tsv tcp.stream,http.request.method,http.response.code,http.request_in,http.body_length
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --where 'http.response.request_method=="GET" && http.chunked=true'
+```
+
+`--decode http PORT` treats the chosen port as the server endpoint.
+Use distinct client and server ports. HTTP uses the same TCP continuity
+and packet numbering rules as [TLS](#query-tls-across-conversations).
+Each complete request or response produces one event. A close-delimited
+body completes on the server FIN. TCP data following a successful CONNECT
+or 101 response belongs to the next protocol and ends HTTP inspection.
+
+Discover columns with `--filters` under `"scope":"http"`. Use
+`http.request` and `http.response` to select either side. Method comparisons
+are case-sensitive. Known methods use constant names such as `GET`,
+`HEAD` and `POST`. The `other` symbol covers unrecognized tokens. A
+response can match the paired `http.response.request_method` and the
+`http.request_in` completion packet. Request numbers start at one per
+connection. An interim response preserves the request number. For an
+early 100 Continue, `http.request_in` is absent until the request completes.
+
+`http.length` includes all framing. `http.header_length` includes the
+terminating blank line. `http.content_length` is the declared field
+when present. `http.body_length` counts payload bytes without chunk
+boundaries or trailers. `http.field_count` includes trailers. A HEAD
+response can declare a nonzero length while carrying no body. No raw
+URLs, unknown method tokens or message bodies are exported. Host and path require the explicit TSV columns above.
+
+JSON Lines ends with `http_summary`. Check `pending` for requests
+without final responses, `unpaired` for responses lacking request
+context, and `handoff` for directions that switched protocols. Counts
+include all observed messages before filtering. TSV contains only
+the selected message rows.
+
+This profile uses the [strict HTTP/1.1 parser](../../../protocols/http/).
+It supports eight outstanding completed requests per connection, 24
+active message slots across all flows, and 32 KiB per header section or
+complete chunked message. Fixed and close-delimited bodies can reach
+1 MiB. A resource limit ends that direction and causes exit 4. A
+response before a completed request requires validated request headers
+and an informational status. Traffic is never decrypted.
+
+## Query cleartext HTTP/2 across conversations
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/http2.pcap --decode http2 38082 --tsv tcp.stream,http2.streamid,http2.headers.method,http2.headers.path --where 'http2.headers.method=="GET"'
+build/inspect/inspect tools/inspect/fixtures/http2.pcap --decode http2 38082 --where 'http2.headers.status in {200..299} && flow.reverse=true'
+```
+
+Use the prior-knowledge server port. Each complete frame produces one
+event on its completion packet. `http2.streamid` identifies the HTTP/2
+stream within `tcp.stream`. `http2.length` includes the frame payload
+and its padding. `http2.data.length` excludes padding and the pad length
+octet. Offsets start at the TCP byte stream origin, including the
+24-byte client magic. Frame numbers start at one per direction.
+
+A HEADERS or PUSH_PROMISE block can span CONTINUATION frames. The last
+fragment carries the decoded fields. `http2.headers.start_packet`
+preserves the opening frame's first packet. `http2.hpack.status` is
+0 for pending, 1 for decoded, 2 for invalid compression, 3 for a limit,
+4 for unavailable compression history and 5 for a decoded but unsupported
+or invalid HTTP section. Invalid compression disables subsequent header
+decoding on that side. Later complete frames remain observable.
+`http2.headers.trailer` marks a regular-only section. The streaming view
+does not validate complete request and response lifetimes.
+
+Only the requested TSV columns expose `http2.headers.authority` and
+`http2.headers.path`. Their [escaping and privacy rules](#filter-or-export-host-sni-and-paths)
+match Host and request paths. JSON output never includes these values.
+
+As with HTTP/1.1, gaps and retransmitted data stop that direction. Up
+to 48 active senders share the dissection pool. Each frame payload and
+joined compressed header block must fit 16 KiB. An exhausted budget
+causes exit 4. The JSON summary counts all frames and header blocks
+before filtering. For complete TCP reassembly and validated response
+bodies use [HTTP/2 object export](objects.md#http2-response-objects).
+
+## Query TLS across conversations
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --where 'tls.handshake.type=1 && tls.handshake.alpn_h2=true'
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --tsv tcp.stream,tls.handshake.type,tls.handshake.length,tls.handshake.ciphersuite --where 'tls.handshake.type in {1,2}'
+```
+
+`--decode tls PORT` examines TCP conversations with either endpoint on
+the specified port, in one pass. Select a port from 1 to 65535. Profiles
+are explicit. The normal packet reports and `--fields` stay independent.
+Discover derived columns in `--filters` under `"scope":"tls"`.
+
+Each complete outer record supplies one event. A packet can complete many
+records. The packet number, timestamp, TCP fields and byte searches refer
+to the completing packet. `tls.record.start_packet` identifies the first
+header byte. Record numbers start at one per direction, offsets start at
+zero, lengths omit the five-byte header and versions are the legacy
+header values. Filters run after dissection and preserve the original
+`tcp.stream`, `flow.first` and `flow.reverse` assignments.
+
+When the first records carry an observable ClientHello or ServerHello,
+the completing event exposes the first hello's type, length excluding
+its four-byte header, legacy version, counts and flags. Only ServerHello
+reports a selected ciphersuite. The offered version flags reflect explicit
+supported_versions entries. Use `tls.handshake.start_packet` and
+`tls.handshake.records` for a hello spanning multiple records. Status 1
+means parsed, 2 needs another record, 3 invalid, 4 limited, 5 another
+message. Later handshakes and encrypted contents are outside this view.
+SNI requires an explicit TSV column. Certificates, keys and raw payloads are omitted.
+
+JSON Lines ends with an unfiltered `tls_summary` including the selected
+event count and per-direction outcomes. TSV emits selected rows only.
+Check the JSON summary for evidence gaps. The streaming decoder needs a
+SYN in each direction and contiguous payload sequence numbers. It stops
+that direction at gaps, retransmitted or overlapping data, short captures,
+invalid or unsupported record headers. Reset ends both active directions.
+Open means no FIN at a record boundary. Partial means an unfinished
+record or hello. Earlier events remain visible. For reordering within
+the [bounded follow limits](applications.md#longer-tls-and-http2-streams), try
+`--follow FIRST --full --tls`.
+
+Storage covers 4096 TCP/UDP conversations across all ports with the same
+interface and VLAN scoping as flow filters. Up to 64 first hellos may be
+pending at once, each bounded by 4096 bytes and 32 records. Table or
+hello limits cause exit 4 after any available evidence. Outer records
+use the unknown TLS profile and stream past payloads without retaining
+them. The [capture benchmark](../../../tests/benchmarks/capture/) exercises one
+direction beyond 4 GiB.
+
+## Query DNS over TCP across conversations
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --where 'dns.qname=example.test && dns.response_to=4'
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --tsv tcp.stream,dns.id,dns.qtype,dns.tcp.offset,dns.tcp.start_packet,dns.response_to
+```
+
+Select a known plaintext DNS port. Each complete length-prefixed message
+produces a separate event, even when several finish in the same packet.
+The example's queries both finish in packet 4. Their replies finish in
+packets 5 and 6 in reverse order. The first command selects only packet 6.
+Correlation runs before filtering. JSON includes numeric metadata and a
+`dns_tcp_summary`. It omits names and answer contents. Select answer
+fields explicitly in TSV.
+
+TCP and frame fields, including `frame.contains`, use the completion
+packet. `dns contains` searches the whole reconstructed message, so it
+can find bytes split between segments. DNS field offsets in TSV start
+at the DNS ID, excluding the
+two-byte prefix. For the stream position add `dns.tcp.offset` and 2.
+`dns.tcp.length` excludes the prefix. The start packet and zero-based
+stream offset identify its first byte. The message number starts at
+one independently per direction.
+
+`dns.response_to` identifies a unique matching query's completion
+packet. `dns.tcp.correlation` codes are 1 query, 2 matched, 3 ambiguous,
+4 unmatched, 5 incomplete, 6 unsupported, 7 invalid and 8 unavailable
+history. `dns.tcp.matches` counts retained candidates. Use
+`dns.tcp.status=ok` separately to test DNS dissection. This field uses
+the same codes as packet status, numeric in JSON and symbolic in TSV.
+
+The [streaming DNS profile](../../../analysis/streams/README.md#streaming-dns-over-tcp)
+requires an observed SYN and ordered TCP data per sender. Check the
+summary for gaps, invalid lengths and capture cuts. Resource limits,
+including lost history, return exit 4. For reordered segments in a
+single conversation use the following mode.
+
+## Query MQTT 3.1.1 across conversations
+
+```sh
+build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --where 'mqtt.topic="local/data" && mqtt.qos=2 && mqtt.client=true'
+build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --tsv tcp.stream,mqtt.msgtype,mqtt.msgid,mqtt.qos,mqtt.topic_len,mqtt.msg_length
+```
+
+Choose a known plaintext broker port. Observe one event per MQTT control
+packet, independently of TCP segment boundaries. The first example
+selects one client publication in packet 16. The second lists 23 control
+packets covering all 14 types. `mqtt.len` is Remaining Length, while
+`mqtt.length` includes the fixed header. `mqtt.msg_length` counts only
+application bytes in a PUBLISH. `mqtt.number` starts at one and
+`mqtt.offset` at zero per direction. Frame fields refer to the completion
+packet. The JSON summary includes unfiltered publication and payload counts.
+
+Topic names may disclose private information. `mqtt.topic` matches exact,
+case-sensitive bytes and is exported only when explicitly selected for
+escaped TSV. For SUBSCRIBE and UNSUBSCRIBE it refers to the first filter
+literally. Use `mqtt.item_count` to detect longer lists. QoS and return
+code fields likewise describe the first list entry. Credentials, client
+IDs and application bytes are excluded. Client ID lengths are available.
+
+The [streaming profile](../../../analysis/streams/README.md#streaming-mqtt-311)
+requires ordered data after a SYN and a supported client CONNECT before
+broker data. Inspect the JSON summary for `unsupported`, `unpaired`,
+`gap`, `partial` and `limit`. Resource limits return exit 4. For a single
+conversation with out-of-order segments, see the following mode.
+
+## Query WebSocket frames across conversations
+
+```sh
+build/inspect/inspect tests/differential/closed-ws.pcap --decode websocket 80 --where 'websocket.message.opcode=1 && websocket.mask=true'
+build/inspect/inspect tests/differential/closed-ws.pcap --decode websocket 80 --tsv tcp.stream,websocket.opcode,websocket.payload_length,websocket.request_in,websocket.response_in
+```
+
+Choose a plaintext HTTP/1.1 server port. This mode requires ordered TCP
+from a SYN, an observed WebSocket Upgrade request and its matching 101
+response. It recognizes opening headers without verifying the accept
+digest. Selected extensions, including compression, prevent handoff to
+the frame parser. No decryption or standalone frame guessing is attempted.
+The example's opening messages complete in packets 5 and 6. A masked
+text frame finishes in packet 7. Packet 8 contains a pong and another text
+frame. Each frame gets its own row.
+
+The raw opcode is zero for continuation frames. For data frames,
+`websocket.message.opcode` gives the initial text or binary opcode.
+`websocket.message.offset` counts preceding data bytes in this message.
+`websocket.message.length` is present on the final data frame. Controls
+have no message fields. Header and payload together comprise
+`websocket.length`. The sender-relative `websocket.offset` includes
+preceding HTTP bytes. Frame numbers start at one per sender.
+
+The summary counts recognized upgrades, frames, completed data messages,
+control frames and data payload bytes before filtering. Check for partial
+frames and fragments, malformed data, gaps, handoffs to unsupported
+protocols and resource limits. Output excludes payloads and mask keys.
+See the [streaming profile](../../../analysis/streams/README.md#streaming-websocket-frames).

@@ -1,0 +1,157 @@
+# Read application records from a TCP stream
+
+[Inspector guide](../README.md) · [Exit codes](../README.md#exit-codes) · [Code paths](../views/README.md)
+
+Choose a [TCP conversation](tcp.md) before using these modes. The [bounded reader](../views/application.omg) and [complete stream reader](../views/full.omg) report different levels of evidence. For HTTP response bytes, use [object export](objects.md). Run commands from the Network root.
+
+- [HTTP/2 with prior knowledge](#http2-with-prior-knowledge)
+- [Visible TLS handshake metadata](#visible-tls-handshake-metadata)
+- [DNS over TCP](#dns-over-tcp)
+- [MQTT 3.1.1](#mqtt-311)
+- [Complete HTTP and WebSocket streams](#complete-http-and-websocket-streams)
+- [Complete DNS streams](#complete-dns-streams)
+- [Longer TLS and HTTP/2 streams](#longer-tls-and-http2-streams)
+
+## HTTP/2 with prior knowledge
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/http2.pcap --follow 1 --http2
+```
+
+Select a cleartext connection with client A and observed SYNs. Inspect the
+frame type, stream ID, flags, unpadded content range, packet attribution
+and per-direction stop reason. To isolate one request and its response,
+pipe the output to `jq 'select(.kind=="http2" and .stream_id==13)'`.
+Offsets are relative to the beginning of the corresponding TCP direction.
+The application window is 4096 bytes and 32 frames per direction. The
+[frame reader](../../../protocols/http2/) preserves frame boundaries even
+after an HPACK failure. At END_HEADERS check hpack for decoded, invalid,
+limit or unavailable. Decoded summaries include field, indexed and
+never-indexed counts, dynamic table occupancy and recognized methods or
+status codes. Header names, paths and arbitrary values are omitted.
+
+## Visible TLS handshake metadata
+
+Run `build/inspect/inspect tools/inspect/fixtures/hello.pcap --follow 1 --tls`
+for TLS 1.3 or change 1 to 14 for TLS 1.2. The first handshake record in
+each direction can include a hello summary. Check hello for complete,
+incomplete, invalid, limit or other before consuming fields. A hello can
+span several records. hello_end is the exclusive TCP offset and
+hello_end_packet is the final contributing packet.
+
+The TLS 1.3 example carries the legacy version 771 and the supported
+version 772. ALPN flags and offered versions report only the extensions
+visible in the hello. TLS 1.3 carries server ALPN in encrypted extensions,
+so its absence here says nothing about the selected protocol. The inspector
+reports SNI length without printing the host, session ID or random bytes.
+
+## DNS over TCP
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --follow 1 --dns
+```
+
+Use this option for a known plaintext DNS conversation. It applies the
+[bounded TCP stream profile](../../../analysis/streams/README.md#dns-over-tcp)
+to both directions. Each `tcp_dns` row describes one length-prefixed
+message. The offset and length include the two prefix bytes. Payload
+length excludes them. The row includes numeric header and first question
+metadata. No name or RDATA is exported.
+
+Rows are grouped by direction. Sort by `serial` to follow message delivery
+order across directions. The example's two queries finish in packet 4
+with serials 1 and 2. Responses arrive in reverse order. Their `request`
+values are 2 and 1. Zero indicates no unique match. `ready_packet` can
+be later than `end_packet` when a missing segment arrives out of order.
+Check the separate `application_end` rows for gaps and parser stops.
+For UDP, use `--dns` without `--follow`.
+
+## MQTT 3.1.1
+
+```sh
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --mqtt
+```
+
+The sample contains a subscriber publishing to its own filter through
+Mosquitto. Select `jq 'select(.kind=="mqtt" and .type==3)'` for the
+six copies of three publications. Use the direction, message ID and
+control type together. IDs can overlap across directions.
+
+Each MQTT row gives numeric metadata, TCP stream offsets and the packet
+holding the first and last byte. The header counts the fixed byte and
+Remaining Length encoding. Payload counts all remaining bytes. PUBLISH
+has a separate message range. Name ranges describe client IDs, topics
+or the first filter. List summaries show the first code or requested
+QoS and entry count. No names, credentials or message contents are
+printed. Raw stream export exposes sensitive bytes.
+
+Use the client SYN as FIRST. A supported CONNECT is required before
+observing the broker direction. This mode checks framing and sender
+roles, without asserting session success or delivery guarantees.
+The usual 4096 bytes and 32 units per direction apply. Check each
+application_end for missing, invalid, disputed or unsupported data.
+
+For a closed connection with full transport coverage, use the
+[complete MQTT profile](../../../analysis/streams/README.md#complete-mqtt-311-records).
+
+```sh
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --full --mqtt
+```
+
+The same numeric control fields and packet origins are available for
+up to 1 MiB per sender. Only a valid initial MQTT 3.1.1 CONNECT enables
+broker dissection. A 5.0 CONNECT leaves the server bytes unpaired.
+
+## Complete HTTP and WebSocket streams
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --follow 1 --full --http
+build/inspect/inspect tests/differential/closed-ws.pcap --follow 1 --full --http
+```
+
+The [HTTP cursor](../../../analysis/streams/README.md#complete-http-and-websocket-exchanges)
+emits one request and its interim and final replies before the next
+request. The first example includes an 8198-byte chunked response
+starting in packet 10 and ending in packet 11. The second recognizes
+a WebSocket upgrade, then reports one masked frame from A and two
+frames from B. It checks framing without exposing the payloads. Use
+`--objects` for the separate HTTP response object catalog.
+
+## Complete DNS streams
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --follow 1 --full --dns
+```
+
+For the same strictly validated transport profile as the TLS and HTTP/2
+mode below, this emits one `tcp_dns` row per [framed DNS message](../../../analysis/streams/README.md#long-dns-transactions)
+in prefix availability order. Each sender then gets an `application_end`
+summary. The example pairs responses with queries 2 and 1, in that order.
+Queries and replies can span packets or share one packet. The numeric
+question type and class are included without printing question names.
+
+## Longer TLS and HTTP/2 streams
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --follow 1 --full --tls
+build/inspect/inspect tools/inspect/fixtures/http2.pcap --follow 1 --full --http2
+```
+
+Use `--full` for a capture with both SYNs, both FINs and complete
+undisputed coverage after any repairs. The inspector validates both
+directions before printing application rows. A reset, missing boundary,
+gap or conflict returns 9 with no application rows. Resource refusal
+returns 4. Each direction retains up to 1 MiB of TCP payload and up to
+4096 segments that added bytes. Identical retransmissions need no
+additional source slots. For partial or conflicting traffic, omit
+`--full` to see the ordinary bounded follow evidence.
+
+The [record cursor](../../../analysis/streams/README.md#complete-direction-record-cursor)
+emits application rows and an `application_end` summary for A, then B.
+These rows omit conversation and TCP span lists. `start_packet` and
+`end_packet` identify the first observed sources of the first and last
+byte. Reordering can reverse these packet numbers. The boundary is
+`fin`. Check each summary's `status` and consumed length independently.
+Transport completeness does not imply application validity. A parser
+stop leaves earlier complete rows visible. The limit is 65,536 units
+per direction. The inspector emits no raw payload or header strings.

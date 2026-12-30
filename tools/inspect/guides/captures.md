@@ -1,0 +1,139 @@
+# Read and compare capture files
+
+[Inspector guide](../README.md) · [Exit codes](../README.md#exit-codes) · [Code paths](../views/README.md)
+
+Use [input.omg](../input.omg) to trace file offsets and read decisions. Check capture annotations separately from packet evidence. A failed binary export can leave partial output. Run commands from the Network root.
+
+- [Streaming larger captures](#streaming-larger-captures)
+- [Capture metadata](#capture-metadata)
+- [Comparing two captures](#comparing-two-captures)
+- [Filtered capture output](#filtered-capture-output)
+- [Inspector stack checks](#inspector-stack-checks)
+
+## Streaming larger captures
+
+The inspector reads sequentially and retains a 1 MiB window. Each classic packet including its 16-byte header or each complete PCAPNG block must fit. Header, payload and block trailer splits across reads are handled by retaining an incomplete suffix. Previously emitted records are discarded. Positions, packet numbering, predicates, section boundaries and interface clocks survive refills. The packet dissector has a separate 262,144-byte frame budget and can report `limit`.
+
+On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe. The input must reach EOF for successful completion. The [streaming benchmark](../../../tests/benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
+
+## Capture metadata
+
+```sh
+build/inspect/inspect tests/differential/metadata.pcapng --metadata
+build/inspect/inspect tests/differential/metadata.pcapng --metadata |
+  jq 'select(.kind=="interface_statistics") | [.section,.interface,.received,.interface_dropped,.os_dropped]'
+```
+
+This independent JSON Lines view accepts no packet filter. Classic captures
+yield one `pcap` row. PCAPNG emits section and interface rows even without
+packets. Join on **section and interface**. Use `resolution` and signed
+`offset_seconds` from that interface for all timestamp ticks. Values that
+can span 64 bits in the option payload are decimal strings. A missing key
+means the writer supplied no value.
+
+- `interface_statistics` gives sample ticks, optional interval bounds,
+  received, accepted, delivered and dropped packet counts. Preserve each
+  observation separately.
+- `packet_metadata` contains optional flags, packet ID, queue and packet
+  drop count. The one-based packet number follows the normal inspector.
+- `annotation` records a comment, interface name or description, hardware,
+  OS or writer application with block and value offsets. Multiple comments
+  stay separate. UTF-8 values through 2,048 bytes appear as JSON text with
+  control bytes escaped. Longer values or invalid UTF-8 use lowercase hex
+  in chunks of at most 2,048 original bytes. Join by `value_offset` and
+  order by byte `chunk_offset`. The total `length` counts bytes.
+
+Comments, host metadata and packet annotations may contain sensitive or
+misleading data. Treat them as untrusted. Only this opt-in view prints
+annotation text. It omits name and address records, decryption secrets,
+private options and unknown blocks. A malformed block stops the stream
+with status 5. Prior output remains valid.
+
+## Comparing two captures
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --capture --where frame.number=1 >build/first.pcap
+build/inspect/inspect tests/replay/dns.pcap --compare build/first.pcap
+```
+
+The example reports packet 2 as removed. The last row has `same: 1`,
+`changed: 0`, `removed: 1` and `added: 0`. In a script, require both
+exit status zero and the final `kind: "comparison"` row. A difference
+is a successful result. A malformed file can leave earlier rows on
+standard output without a final summary.
+
+This mode compares the nth packet in each input. It skips container
+metadata, timestamps and interface IDs. Identical link type, original
+length and captured bytes count as the same, including after a PCAPNG
+rewrap. Compare aligned captures. An insertion can shift all subsequent
+packet pairs. Only an unmatched tail counts as added or removed.
+
+- A `packet_difference` row gives the packet number and each side's
+  absolute file offset, link type and lengths. An unmatched tail has a
+  null side and no detailed rows.
+- Changed pairs also include both inspection statuses, the first differing
+  frame-relative byte offset (`first_byte`) and the counts of following
+  `layer_difference` and `field_difference` rows. For a prefix, the first
+  byte is the shorter length. It is null for identical byte sequences.
+- The [tree comparison](../../../analysis/packet/README.md#comparing-trees)
+  matches repeated fields within the same protocol occurrence. Each detail
+  includes `before` and `after`, with null for missing evidence. Layer IDs
+  are one-based and field indices are zero-based as in `--tree`. Field
+  values are decimal strings. Unparsed bytes can change without producing
+  a field row. No raw bytes are exported.
+
+Both paths use independent 1 MiB read windows, with one packet available
+from each at a time. No seek or full-file buffer is needed. Supply only
+the second path after `--compare`. To compare selected traffic, prepare
+aligned inputs with `--capture` first.
+
+## Filtered capture output
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --capture --where dns.answer.ttl >build/answers.pcap
+tcpdump -nn -tt -r build/answers.pcap
+build/inspect/inspect tests/differential/links.pcapng --capture --where 'sll.interface_index=7' >build/device.pcapng
+tshark -n -r build/device.pcapng
+```
+
+**This mode writes binary capture data, including complete selected
+payloads and capture metadata.** Use a new output file or a pipe. Shell
+redirection to the input path would truncate it before inspection begins.
+Check exit status before using the result. A late malformed record, short
+input or write failure can leave an incomplete stream.
+
+`--capture` preserves the input format. Classic PCAP copies the global
+header and complete selected records byte for byte. PCAPNG retains all
+sections and interfaces, preserving IDs, timestamps, signed offsets,
+packet lengths, link types and copyable options. It sets section lengths
+to unknown and drops standalone auxiliary blocks, including secrets and
+stale interface statistics. See [packet subsets](../../../analysis/capture/pcapng/#packet-subsets)
+for option handling. Retained comments, interface details, unknown
+options, padding and packet data can still contain sensitive information.
+
+The predicate is optional. Without a predicate all packets are kept.
+A zero-match result still contains the capture header and interface
+descriptions. Packet numbers and byte offsets change with the output
+layout. Readers using libpcap may require a single link type and snapshot
+length across PCAPNG interfaces. Use TShark or inspect for mixed-link
+captures.
+
+The independent [section selection fixture](../fixtures/section-selection.pcapng)
+combines a big-endian Simple Packet and a little-endian Enhanced Packet,
+declared section lengths, binary resolution, a negative seconds offset,
+a packet comment, no-copy options and a synthetic secrets block. Filtering
+for `frame.contains=450000` produces this [expected subset](../fixtures/section-subset.pcapng).
+
+## Inspector stack checks
+
+The CLI allocates its 4096 timing entries only for `--conversations`
+and its 32 fragment domains only for `--reassemble`. The 1 MiB input
+window expires before aggregate output and HTTP object indexing.
+Raw TCP extraction and HTTP objects keep separate directional scratch
+buffers. On Linux, `make inspect` checks conversation listing, endpoint
+summaries, raw extraction and HTTP objects with a 6144 KiB stack. Run
+`make -f tests/benchmarks/capture/Makefile check` for the full-table case on
+the same stack budget. The [HTTP/2 comparison](../../../tests/differential/http2-objects.mk)
+checks both object listing and extraction at 5632 KiB for additional
+headroom. This checks those fixtures and the tested native
+build. Other targets, compiler versions or deeper callers may need more.
