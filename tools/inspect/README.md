@@ -4,6 +4,8 @@ Start in [main.omg](main.omg) for mode selection and the scan loop. Follow
 [input.omg](input.omg) for record reads, [views](views/) for mode-specific
 work and [output.omg](output.omg) for shared output. The
 [packet inspector](../../analysis/packet/) owns field interpretation.
+[Stream events](views/events/README.md) traces each `--decode` choice from
+a TCP segment through the protocol decoder to filtering and output.
 [Fixtures](fixtures/) pair synthetic inputs with expected exports.
 
 Build the Linux x86-64 command from the Network root. Supply a local classic PCAP or PCAPNG file of any size representable by a 64-bit byte offset. Each line of standard output is one packet. An optional exact field name projects the fields on every packet. Repeated names preserve every occurrence in order. An absent field yields an empty array. Omitting the field or passing an empty string includes all available fields.

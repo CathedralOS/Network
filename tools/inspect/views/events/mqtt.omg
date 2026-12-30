@@ -1,0 +1,203 @@
+// MQTT 3.1.1 control packets after a supported CONNECT.
+use {network_mqtt}/wire.omg;
+use {network_query}/stream_fields.omg as field;
+use {network_streams}/mqtt_timeline.omg as mqtt;
+use {network_streams}/ordered.omg as order;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/process_authority.omg as io;
+use views/events/profile.omg;
+use views/events/report.omg as rendering;
+
+public data Storage {
+    senders: [|mqtt|::Sender; 8192];
+    pool: [|mqtt|::Scratch; 2];
+    sample: [u8; 65535];
+}
+
+ControlPackets satisfies |profile|::Profile<Storage> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Storage
+    )
+        reaches none
+    {
+        count(storage, @mutable state.tally.statuses, 0);
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Storage,
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let ok: bool8 = match {
+            direction.sender >= 8192 || direction.peer >= 8192 -> false,
+            _ -> {
+                mutable batch: |mqtt|::Batch = begin(storage, direction.segment, payload.length, direction.sender, direction.peer, direction.from_client);
+                controls(state, storage, columns, predicate, context, report, frame, payload, direction.sender, @mutable batch, payload.length)
+            }
+        };
+        ok
+    }
+}
+
+machine begin(
+    storage: @mutable Storage,
+    segment: |order|::Segment,
+    length: u64,
+    sender: u64,
+    peer: u64,
+    from_client: bool8
+) -> |mqtt|::Batch
+    requires sender < 8192 && peer < 8192
+{
+    match (segment.flags & 4) != 0 {
+        true -> |mqtt|::reset(@mutable storage.senders[peer], @mutable storage.pool[..]),
+        false -> {}
+    };
+    let connected: bool8 = storage.senders[peer].number != 0;
+    let refused: bool8 = from_client && storage.senders[peer].refused;
+    |mqtt|::begin(@mutable storage.senders[sender], @mutable storage.pool[..], segment, length, from_client, connected, refused)
+}
+
+public machine fields(
+    item: |mqtt|::Event
+) -> |event|::Fields {
+    mutable fields: |event|::Fields;
+    |event|::set(@mutable fields, |field|::MQTT_MESSAGE_TYPE, item.kind);
+    |event|::set(@mutable fields, |field|::MQTT_REMAINING_LENGTH, item.remaining);
+    match item.info.id != 0 {
+        true -> |event|::set(@mutable fields, |field|::MQTT_MESSAGE_ID, item.info.id as u64),
+        false -> {}
+    };
+    match {
+        item.kind == (|wire|::CONNECT as u64) -> {
+            |event|::set(@mutable fields, |field|::MQTT_CLIENT_ID_LENGTH, item.info.name_length);
+            |event|::set(@mutable fields, |field|::MQTT_VERSION, 4);
+            |event|::set(@mutable fields, |field|::MQTT_KEEP_ALIVE, item.info.keep_alive as u64);
+            |event|::set(@mutable fields, |field|::MQTT_CLEAN_SESSION, |profile|::bit(item.info.clean));
+        },
+        item.kind == (|wire|::CONNACK as u64) -> {
+            |event|::set(@mutable fields, |field|::MQTT_RETURN_CODE, item.info.reply as u64);
+            |event|::set(@mutable fields, |field|::MQTT_SESSION_PRESENT, |profile|::bit(item.info.session));
+        },
+        item.kind == (|wire|::PUBLISH as u64) -> {
+            |event|::set(@mutable fields, |field|::MQTT_QOS, item.info.qos as u64);
+            |event|::set(@mutable fields, |field|::MQTT_DUPLICATE, |profile|::bit((item.flags & 8) != 0));
+            |event|::set(@mutable fields, |field|::MQTT_RETAIN, |profile|::bit((item.flags & 1) != 0));
+            |event|::set(@mutable fields, |field|::MQTT_MESSAGE_LENGTH, item.info.size);
+        },
+        item.kind == (|wire|::SUBSCRIBE as u64) -> |event|::set(@mutable fields, |field|::MQTT_SUB_QOS, item.info.qos as u64),
+        item.kind == (|wire|::SUBACK as u64) -> |event|::set(@mutable fields, |field|::MQTT_SUBACK_QOS, item.info.reply as u64),
+        _ -> {}
+    };
+    match item.kind == (|wire|::PUBLISH as u64) || item.kind == (|wire|::SUBSCRIBE as u64) || item.kind == (|wire|::UNSUBSCRIBE as u64) {
+        true -> |event|::set(@mutable fields, |field|::MQTT_TOPIC_LENGTH, item.info.name_length),
+        false -> {}
+    };
+    match item.info.count != 0 {
+        true -> |event|::set(@mutable fields, |field|::MQTT_ITEM_COUNT, item.info.count),
+        false -> {}
+    };
+    |event|::set(@mutable fields, |field|::MQTT_START_PACKET, item.start);
+    |event|::set(@mutable fields, |field|::MQTT_OFFSET, item.offset);
+    |event|::set(@mutable fields, |field|::MQTT_NUMBER, item.number);
+    |event|::set(@mutable fields, |field|::MQTT_LENGTH, item.length);
+    |event|::set(@mutable fields, |field|::MQTT_CLIENT, |profile|::bit(item.client));
+    fields
+}
+
+machine count(
+    storage: @Storage,
+    statuses: @mutable [u64; 14],
+    i: u64
+)
+    terminates by 8192u64 -| i
+{
+    match i < 8192 {
+        true -> {
+            let n: u64 = |mqtt|::status(@storage.senders[i]) as u64;
+            match n < 14 {
+                true -> {
+                    statuses[n] = statuses[n] +| 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        i >= 8192 -> {},
+        _ -> count(storage, statuses, i + 1)
+    }
+}
+
+machine controls(
+    state: @mutable |profile|::State,
+    broker: @mutable Storage,
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    sender: u64,
+    batch: @mutable |mqtt|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires sender < 8192
+    terminates by budget
+{
+    let n: u64 = match columns.strings || predicate.strings {
+        true -> 65535,
+        false -> 0
+    };
+    let item: |mqtt|::Event = |mqtt|::next(@mutable broker.senders[sender], @mutable broker.pool[..], batch, payload, @mutable broker.sample[..n]);
+    let topic_length: u64 = item.topic;
+    let ok: bool8 = match {
+        !item.ready -> true,
+        topic_length > 65535 -> false,
+        _ -> {
+            state.tally.events = state.tally.events +| 1;
+            match {
+                item.kind == (|wire|::CONNECT as u64) -> {
+                    state.tally.connects = state.tally.connects +| 1;
+                },
+                item.kind == (|wire|::PUBLISH as u64) -> {
+                    state.tally.publishes = state.tally.publishes +| 1;
+                    state.tally.payload_bytes = state.tally.payload_bytes +| item.info.size;
+                },
+                _ -> {}
+            };
+            context.observed = fields(item);
+            |rendering|::emit_fields(
+                @mutable state.line,
+                @mutable state.tally,
+                columns,
+                predicate,
+                context,
+                report,
+                frame,
+                "mqtt_control",
+                "",
+                @broker.sample[..topic_length]
+            )
+        }
+    };
+    transition {
+        !ok || !item.ready -> ok,
+        budget == 0 -> false,
+        _ -> controls(state, broker, columns, predicate, context, report, frame, payload, sender, batch, budget - 1)
+    }
+}

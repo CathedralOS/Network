@@ -1,0 +1,277 @@
+// Length-prefixed DNS over TCP with an independent message report.
+use {network_query}/stream_fields.omg as field;
+use views/values.omg;
+use output.omg as out;
+use {network_streams}/ordered.omg as order;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/process_authority.omg as io;
+use views/events/profile.omg;
+use {network_streams}/dns_timeline.omg as dns;
+use {network_dns_observe}/observe.omg as evidence;
+
+// DNS fields use their own message-relative spans. TCP and frame fields
+// refer to the packet that completed this message.
+
+public data Storage {
+    senders: [|dns|::Sender; 8192];
+    pool: [|dns|::Scratch; 24];
+    tracker: |dns|::Tracker;
+    bytes: [u8; 65535];
+}
+
+Messages satisfies |profile|::Profile<Storage> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Storage
+    )
+        reaches none
+    {
+        count(storage, @mutable state.tally.statuses, 0);
+        state.tally.selected = state.tally.dns.selected;
+        state.tally.limits = state.tally.dns.limits +| state.tally.dns.losses;
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Storage,
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let ok: bool8 = match {
+            direction.sender >= 8192 || direction.peer >= 8192 -> false,
+            _ -> {
+                let sender: u64 = direction.sender;
+                let peer: u64 = direction.peer;
+                let segment: |order|::Segment = direction.segment;
+                match (segment.flags & 4) != 0 {
+                    true -> |dns|::reset(@mutable storage.senders[peer], @mutable storage.pool[..]),
+                    false -> {}
+                };
+                mutable batch: |dns|::Batch = |dns|::begin(@mutable storage.senders[sender], @mutable storage.pool[..], segment, payload.length);
+                let written: bool8 = messages(storage, state, columns, predicate, context, report, frame, payload, sender, @mutable batch, payload.length);
+                let closed: bool8 = storage.senders[sender].tcp.status >|order|::RUNNING || storage.senders[sender].tcp.fin;
+                let peer_closed: bool8 = storage.senders[peer].tcp.status >|order|::RUNNING || storage.senders[peer].tcp.fin;
+                match closed && peer_closed {
+                    true -> |dns|::retire(@mutable storage.tracker, sender / 2),
+                    false -> {}
+                };
+                written
+            }
+        };
+        ok
+    }
+}
+
+machine messages(
+    storage: @mutable Storage,
+    state: @mutable |profile|::State,
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    sender: u64,
+    batch: @mutable |dns|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires sender < 8192
+    terminates by budget
+{
+    let item: |dns|::Event = |dns|::next(@mutable storage.senders[sender], @mutable storage.pool[..], batch, payload, @mutable storage.bytes);
+    let n: u64 = item.length;
+    let ok: bool8 = match {
+        !item.ready -> true,
+        n > 65535 -> false,
+        _ -> {
+            let finding: |evidence|::Finding = |dns|::observe(@mutable storage.tracker, sender / 2, context.reverse, context.number, @storage.bytes[..n]);
+            let message: |packet|::Report = |packet|::inspect_dns(@storage.bytes[..n]);
+            state.tally.dns.losses = storage.tracker.losses;
+            count_message(@mutable state.tally.dns, finding.status, message.status);
+            context.observed = fields(item, finding, message.status);
+            match |query|::matches_dns(predicate, report, frame, context, @message, @storage.bytes[..n]) {
+                false -> true,
+                true -> {
+                    state.tally.dns.selected = state.tally.dns.selected +| 1;
+                    match columns.frequency {
+                        true -> |values|::observe(@mutable state.tally.values, columns, context, report, @message, true),
+                        false -> {
+                            match columns.tsv {
+                                true -> |out|::row_dns(@mutable state.line, context, report, columns, @message),
+                                false -> json(@mutable state.line, context, @message)
+                            };
+                            |out|::write_line(@state.line)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    transition {
+        !ok || !item.ready -> ok,
+        budget == 0 -> false,
+        _ -> messages(storage, state, columns, predicate, context, report, frame, payload, sender, batch, budget - 1)
+    }
+}
+
+machine count_message(
+    counts: @mutable |profile|::DnsCounts,
+    outcome: u8,
+    status: u8
+) {
+    counts.messages = counts.messages +| 1;
+    match status == |packet|::LIMIT {
+        true -> {
+            counts.limits = counts.limits +| 1;
+        },
+        false -> {}
+    };
+    match outcome {
+        |evidence|::QUERY -> {
+            counts.queries = counts.queries +| 1;
+        },
+        |evidence|::MATCHED -> {
+            counts.matched = counts.matched +| 1;
+        },
+        |evidence|::AMBIGUOUS -> {
+            counts.ambiguous = counts.ambiguous +| 1;
+        },
+        |evidence|::UNMATCHED -> {
+            counts.unmatched = counts.unmatched +| 1;
+        },
+        _ -> {
+            counts.other = counts.other +| 1;
+        }
+    };
+}
+
+public machine fields(
+    item: |dns|::Event,
+    finding: |evidence|::Finding,
+    status: u8
+) -> |event|::Fields {
+    mutable out: |event|::Fields;
+    |event|::set(@mutable out, |field|::DNS_LENGTH, item.length);
+    |event|::set(@mutable out, |field|::DNS_OFFSET, item.offset);
+    |event|::set(@mutable out, |field|::DNS_START_PACKET, item.start);
+    |event|::set(@mutable out, |field|::DNS_NUMBER, item.number);
+    match finding.status == |evidence|::MATCHED {
+        true -> |event|::set(@mutable out, |field|::DNS_RESPONSE_TO, finding.request),
+        false -> {}
+    };
+    |event|::set(@mutable out, |field|::DNS_CORRELATION, finding.status as u64);
+    |event|::set(@mutable out, |field|::DNS_MATCHES, finding.matches);
+    |event|::set(@mutable out, |field|::DNS_HISTORY_LOST, |profile|::bit(finding.history_lost));
+    |event|::set(@mutable out, |field|::DNS_STATUS, status as u64);
+    match finding.evicted != 0 {
+        true -> |event|::set(@mutable out, |field|::DNS_EVICTED, finding.evicted),
+        false -> {}
+    };
+    out
+}
+
+machine json(
+    line: @mutable |out|::Line,
+    context: @|query|::Context,
+    message: @|packet|::Report
+) {
+    |out|::begin(line, "dns_message");
+    |out|::attribute(line, "packet", context.number);
+    |out|::attribute(line, "tcp.stream", context.stream);
+    |out|::attribute(line, "flow.first", context.first);
+    |out|::attribute(line, "flow.reverse", |profile|::bit(context.reverse));
+    wire(line, message, 0);
+    derived(line, @context.observed, |field|::DNS_LENGTH);
+    |out|::text(line, "}\n");
+}
+
+machine wire(
+    line: @mutable |out|::Line,
+    message: @|packet|::Report,
+    i: u64
+)
+    terminates by |packet|::MAX_FIELDS -| i
+{
+    match i < message.count && i < |packet|::MAX_FIELDS {
+        true -> {
+            let decoded: |packet|::Field = message.fields[i];
+            match (decoded.id >= 30 && decoded.id <= 35) || decoded.id == 168 {
+                true -> |out|::attribute(line, |packet|::name(decoded.id), decoded.value),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        i >= message.count || i >= |packet|::MAX_FIELDS -> {},
+        _ -> wire(line, message, i + 1)
+    }
+}
+
+machine derived(
+    line: @mutable |out|::Line,
+    values: @|event|::Fields,
+    i: u8
+)
+    terminates by |field|::DNS_EVICTED -| i
+{
+    let value: |event|::Value = |event|::get(values, i);
+    match value.present {
+        true -> |out|::attribute(line, |event|::name(i), value.number),
+        false -> {}
+    };
+    transition {
+        i >= |field|::DNS_EVICTED -> {},
+        _ -> derived(line, values, i + 1)
+    }
+}
+
+public machine summary(
+    line: @mutable |out|::Line,
+    counts: @|profile|::DnsCounts
+) {
+    |out|::attribute(line, "messages", counts.messages);
+    |out|::attribute(line, "queries", counts.queries);
+    |out|::attribute(line, "matched", counts.matched);
+    |out|::attribute(line, "ambiguous", counts.ambiguous);
+    |out|::attribute(line, "unmatched", counts.unmatched);
+    |out|::attribute(line, "other", counts.other);
+    |out|::attribute(line, "history_losses", counts.losses);
+    |out|::attribute(line, "field_limits", counts.limits);
+}
+
+machine count(
+    storage: @Storage,
+    statuses: @mutable [u64; 14],
+    i: u64
+)
+    terminates by 8192u64 -| i
+{
+    match i < 8192 {
+        true -> {
+            let n: u64 = |dns|::status(@storage.senders[i]) as u64;
+            match n < 14 {
+                true -> {
+                    statuses[n] = statuses[n] +| 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        i >= 8192 -> {},
+        _ -> count(storage, statuses, i + 1)
+    }
+}

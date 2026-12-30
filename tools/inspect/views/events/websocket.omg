@@ -1,0 +1,163 @@
+// WebSocket frames after a paired HTTP/1.1 Upgrade.
+use {network_websocket}/wire.omg;
+use {network_query}/stream_fields.omg as field;
+use {network_streams}/ws_timeline.omg as ws;
+use {network_streams}/web.omg;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/process_authority.omg as io;
+use views/events/profile.omg;
+use views/events/report.omg as rendering;
+
+public data Storage {
+    pairs: [|ws|::Connection; 4096];
+    pool: [|web|::Scratch; 8];
+}
+
+Frames satisfies |profile|::Profile<Storage> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Storage
+    )
+        reaches none
+    {
+        state.tally.upgrades = count(storage, @mutable state.tally.statuses, 0, 0);
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Storage,
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let ok: bool8 = match {
+            direction.sender >= 8192 || direction.peer >= 8192 -> false,
+            _ -> {
+                let i: u64 = direction.sender / 2;
+                mutable batch: |web|::Batch = |web|::begin(
+                    @mutable storage.pairs[i].http,
+                    @mutable storage.pool[..],
+                    direction.segment,
+                    payload.length,
+                    direction.from_client
+                );
+                frames(state, storage, columns, predicate, context, report, frame, payload, i, @mutable batch, payload.length)
+            }
+        };
+        ok
+    }
+}
+
+public machine fields(
+    item: |ws|::Event
+) -> |event|::Fields {
+    mutable fields: |event|::Fields;
+    |event|::set(@mutable fields, |field|::WEBSOCKET_OPCODE, item.opcode as u64);
+    |event|::set(@mutable fields, |field|::WEBSOCKET_PAYLOAD_LENGTH, item.payload);
+    |event|::set(@mutable fields, |field|::WEBSOCKET_FIN, |profile|::bit(item.final));
+    |event|::set(@mutable fields, |field|::WEBSOCKET_MASK, |profile|::bit(item.masked));
+    match item.close_code != 0 {
+        true -> |event|::set(@mutable fields, |field|::WEBSOCKET_CLOSE_CODE, item.close_code as u64),
+        false -> {}
+    };
+    match item.opcode <= |wire|::BINARY {
+        true -> {
+            |event|::set(@mutable fields, |field|::WEBSOCKET_MESSAGE_OPCODE, item.message_opcode as u64);
+            |event|::set(@mutable fields, |field|::WEBSOCKET_MESSAGE_OFFSET, item.message_offset);
+            |event|::set(@mutable fields, |field|::WEBSOCKET_MESSAGE_COMPLETE, |profile|::bit(item.complete));
+            match item.complete {
+                true -> |event|::set(@mutable fields, |field|::WEBSOCKET_MESSAGE_LENGTH, item.message_offset +| item.payload),
+                false -> {}
+            };
+            |event|::set(@mutable fields, |field|::WEBSOCKET_MESSAGE_START_PACKET, item.message_start);
+        },
+        false -> {}
+    };
+    |event|::set(@mutable fields, |field|::WEBSOCKET_START_PACKET, item.start);
+    |event|::set(@mutable fields, |field|::WEBSOCKET_OFFSET, item.offset);
+    |event|::set(@mutable fields, |field|::WEBSOCKET_LENGTH, item.length);
+    |event|::set(@mutable fields, |field|::WEBSOCKET_NUMBER, item.number);
+    |event|::set(@mutable fields, |field|::WEBSOCKET_CLIENT, |profile|::bit(item.client));
+    |event|::set(@mutable fields, |field|::WEBSOCKET_REQUEST_IN, item.request);
+    |event|::set(@mutable fields, |field|::WEBSOCKET_RESPONSE_IN, item.response);
+    fields
+}
+
+machine count(
+    storage: @Storage,
+    statuses: @mutable [u64; 14],
+    i: u64,
+    total: u64
+) -> u64
+    terminates by 8192u64 -| i
+{
+    let index: u64 = i / 2;
+    let n: u64 = match index < 4096 {
+        true -> {
+            let key: u64 = |ws|::status(@storage.pairs[index], i % 2) as u64;
+            match key < 14 {
+                true -> {
+                    statuses[key] = statuses[key] +| 1;
+                },
+                false -> {}
+            };
+            total +| |profile|::bit(i % 2 == 0 && storage.pairs[index].response != 0)
+        },
+        false -> total
+    };
+    transition {
+        i >= 8192 -> n,
+        _ -> count(storage, statuses, i + 1, n)
+    }
+}
+
+machine frames(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    i: u64,
+    batch: @mutable |web|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires i < 4096
+    terminates by budget
+{
+    let item: |ws|::Event = |ws|::next(@mutable storage.pairs[i], @mutable storage.pool[..], batch, payload);
+    let ok: bool8 = match item.ready {
+        false -> true,
+        true -> {
+            state.tally.events = state.tally.events +| 1;
+            match {
+                item.opcode > |wire|::BINARY -> {
+                    state.tally.controls = state.tally.controls +| 1;
+                },
+                _ -> {
+                    state.tally.complete = state.tally.complete +| |profile|::bit(item.complete);
+                    state.tally.payload_bytes = state.tally.payload_bytes +| item.payload;
+                }
+            };
+            context.observed = fields(item);
+            |rendering|::emit(state, columns, predicate, context, report, frame, "websocket_frame")
+        }
+    };
+    transition {
+        !ok || !item.ready -> ok,
+        budget == 0 -> false,
+        _ -> frames(state, storage, columns, predicate, context, report, frame, payload, i, batch, budget - 1)
+    }
+}

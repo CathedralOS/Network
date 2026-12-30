@@ -1,0 +1,170 @@
+// HTTP/1.1 request and response pairing, including provisional responses.
+use {network_query}/stream_fields.omg as field;
+use {network_streams}/web.omg;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/process_authority.omg as io;
+use views/events/profile.omg;
+use views/events/report.omg as rendering;
+
+public data Storage {
+    pairs: [|web|::Connection; 4096];
+    pool: [|web|::Scratch; 24];
+}
+
+Messages satisfies |profile|::Profile<Storage> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Storage
+    )
+        reaches none
+    {
+        web_count(@mutable state.tally, @storage.pairs[..], 0);
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Storage,
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let ok: bool8 = match {
+            direction.sender >= 8192 || direction.peer >= 8192 -> false,
+            _ -> {
+                let i: u64 = direction.sender / 2;
+                mutable batch: |web|::Batch = |web|::begin(
+                    @mutable storage.pairs[i],
+                    @mutable storage.pool[..],
+                    direction.segment,
+                    payload.length,
+                    direction.from_client
+                );
+                messages(state, storage, columns, predicate, context, report, frame, payload, i, @mutable batch, payload.length +| 1)
+            }
+        };
+        ok
+    }
+}
+
+machine messages(
+    state: @mutable |profile|::State,
+    http: @mutable Storage,
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    sender: u64,
+    batch: @mutable |web|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires sender < 4096
+    terminates by budget
+{
+    let item: |web|::Event = match columns.strings || predicate.strings {
+        true -> |web|::next_selected(@mutable http.pairs[sender], @mutable http.pool[..], @mutable state.values[..], batch, payload),
+        false -> |web|::next(@mutable http.pairs[sender], @mutable http.pool[..], batch, payload)
+    };
+    let ok: bool8 = match item.ready {
+        false -> true,
+        true -> {
+            state.tally.events = state.tally.events +| 1;
+            match item.request {
+                true -> {
+                    state.tally.requests = state.tally.requests +| 1;
+                },
+                false -> {
+                    state.tally.replies = state.tally.replies +| 1;
+                }
+            };
+            context.observed = fields(item);
+            |rendering|::emit(state, columns, predicate, context, report, frame, "http_message")
+        }
+    };
+    transition {
+        !ok || !item.ready -> ok,
+        budget == 0 -> false,
+        _ -> messages(state, http, columns, predicate, context, report, frame, payload, sender, batch, budget - 1)
+    }
+}
+
+public machine fields(
+    item: |web|::Event
+) -> |event|::Fields {
+    mutable fields: |event|::Fields;
+    match item.request {
+        true -> {
+            |event|::set(@mutable fields, |field|::HTTP_REQUEST, 1);
+            |event|::set(@mutable fields, |field|::HTTP_REQUEST_METHOD, item.method as u64);
+            |event|::set(@mutable fields, |field|::HTTP_REQUEST_URI_LENGTH, item.uri_length);
+        },
+        false -> {
+            |event|::set(@mutable fields, |field|::HTTP_RESPONSE, 1);
+            |event|::set(@mutable fields, |field|::HTTP_RESPONSE_CODE, item.code);
+            match item.linked != 0 {
+                true -> |event|::set(@mutable fields, |field|::HTTP_REQUEST_IN, item.linked),
+                false -> {}
+            };
+            |event|::set(@mutable fields, |field|::HTTP_RESPONSE_REQUEST_METHOD, item.method as u64);
+            |event|::set(@mutable fields, |field|::HTTP_TUNNEL, |profile|::bit(item.tunnel));
+            |event|::set(@mutable fields, |field|::HTTP_RESPONSE_INTERIM, |profile|::bit(item.interim));
+        }
+    };
+    |event|::set(@mutable fields, |field|::HTTP_REQUEST_NUMBER, item.number);
+    |event|::set(@mutable fields, |field|::HTTP_HEADER_LENGTH, item.header);
+    |event|::set(@mutable fields, |field|::HTTP_BODY_LENGTH, item.body);
+    match item.has_length {
+        true -> |event|::set(@mutable fields, |field|::HTTP_CONTENT_LENGTH, item.content_length),
+        false -> {}
+    };
+    |event|::set(@mutable fields, |field|::HTTP_CHUNKED, |profile|::bit(item.chunked));
+    |event|::set(@mutable fields, |field|::HTTP_FIELD_COUNT, item.count);
+    |event|::set(@mutable fields, |field|::HTTP_START_PACKET, item.start);
+    |event|::set(@mutable fields, |field|::HTTP_OFFSET, item.offset);
+    |event|::set(@mutable fields, |field|::HTTP_LENGTH, item.length);
+    fields
+}
+
+machine web_count(
+    tally: @mutable |profile|::Tally,
+    pairs: @[|web|::Connection],
+    i: u64
+)
+    terminates by pairs.length -| i
+{
+    match i < pairs.length {
+        true -> {
+            let request_status: u64 = |web|::status(@pairs[i].sides[0]) as u64;
+            let reply_status: u64 = |web|::status(@pairs[i].sides[1]) as u64;
+            match request_status < 14 {
+                true -> {
+                    tally.statuses[request_status] = tally.statuses[request_status] +| 1;
+                },
+                false -> {}
+            };
+            match reply_status < 14 {
+                true -> {
+                    tally.statuses[reply_status] = tally.statuses[reply_status] +| 1;
+                },
+                false -> {}
+            };
+            tally.pending = tally.pending +| (pairs[i].requests -| pairs[i].finals);
+        },
+        false -> {}
+    };
+    transition {
+        i >= pairs.length -> {},
+        _ -> web_count(tally, pairs, i + 1)
+    }
+}
