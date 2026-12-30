@@ -1,0 +1,50 @@
+OMEGA ?= omega
+RUN = timeout 120 $(OMEGA) build
+PACKAGES = core/internet protocols/ethernet protocols/arp protocols/ipv4 protocols/ipv6 \
+           protocols/icmp protocols/udp protocols/dhcp protocols/dns protocols/tcp \
+           endpoints/tcp protocols/http protocols/tls protocols/websocket clients/dhcp clients/dns \
+           capture/pcap capture/pcapng analysis/packet analysis/query analysis/dns analysis/tcp analysis/http \
+           simulation/link tools/inspect
+INTEGRATION = integrations/cathedral tests/replay
+CHECKS = $(addprefix check-,$(PACKAGES) $(INTEGRATION))
+.PHONY: test integration verify inspect loopback bench format-check $(CHECKS)
+test: $(addprefix check-,$(PACKAGES))
+
+$(CHECKS): check-%:
+	@mkdir -p build/check/$*
+	@$(RUN) --compare-tests --build-dir build/check/$* $*/build.omg </dev/null >build/check/$*/results.log 2>&1 || { cat build/check/$*/results.log; exit 1; }
+	@count=$$(grep -c "passed on Psi interpreter, native; native/Psi comparison agrees" build/check/$*/results.log) && printf "%s %s\n" "$*" "$$count"
+
+format-check:
+	$(OMEGA) source format --check $$(git ls-files '*.omg')
+
+inspect:
+	$(RUN) --build-dir build/inspect tools/inspect/build.omg </dev/null
+	timeout 10 build/inspect/inspect --fields </dev/null >build/fields.jsonl
+	grep -Fq '"name":"dns.answer.ttl"' build/fields.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl </dev/null >build/ttl.jsonl
+	cmp tests/replay/ttl.jsonl build/ttl.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl --where udp.src_port=53 </dev/null >build/answer.jsonl
+	tail -n 1 tests/replay/ttl.jsonl | cmp - build/answer.jsonl
+
+loopback:
+	$(RUN) --build-dir build/loopback examples/loopback/build.omg </dev/null
+	timeout 10 build/loopback/loopback </dev/null
+	$(RUN) --build-dir build/http-loopback examples/http/build.omg </dev/null
+	timeout 10 build/http-loopback/http_loopback </dev/null
+
+integration: $(addprefix check-,$(INTEGRATION)) inspect
+	timeout 10 build/check/tests/replay/replay </dev/null >build/dns.pcap
+	cmp tests/replay/dns.pcap build/dns.pcap
+
+bench:
+	$(RUN) --build-dir build/bench benchmarks/packet/build.omg </dev/null
+	timeout 30 build/bench/packet_bench </dev/null
+
+verify: format-check test loopback integration bench
+
+.PHONY: source-check
+source-check:
+	@set -e; for package in $(PACKAGES) $(INTEGRATION) examples/loopback examples/http benchmarks/packet; do \
+		timeout 120 $(OMEGA) --check --verify $$package/build.omg </dev/null; \
+	done
