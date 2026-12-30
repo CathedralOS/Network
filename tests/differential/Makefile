@@ -232,3 +232,6 @@ compare:
 	jq -es 'all(.[]; (.tsv|type)=="boolean") and all(.[]|select(.id or .name=="flow.first" or .name=="frame.time_ticks"); .tsv)' $(D)/filter-catalog
 	timeout 10 $(INSPECT) tools/inspect/fixtures/section-selection.pcapng --tsv frame.section,frame.interface,frame.offset,frame.time_ticks,frame.resolution,frame.status >$(D)/section-columns
 	printf 'packet\tframe.section\tframe.interface\tframe.offset\tframe.time_ticks\tframe.resolution\tframe.status\n1\t0\t0\t60\t\t\tshort\n2\t1\t0\t200\t66051\t138\tshort\n' | cmp - $(D)/section-columns
+
+include tests/differential/quic.mk
+compare: quic

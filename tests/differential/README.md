@@ -331,3 +331,37 @@ is an SVCB with root target, dot and port 853. Compare priorities, key
 order, mandatory keys, ALPN lengths and ports with TShark, then compare
 target, ALPN and address selection on the first response. The inspector
 keeps names and ALPN bytes out of its ordinary JSON tree.
+
+## QUIC long headers
+
+Run `make inspect && make -f tests/differential/Makefile quic`.
+[The capture](quic.pcap) contains only traffic generated between Debian
+ngtcp2 GnuTLS client and server processes on 127.0.0.1 port 443 in a
+disconnected network namespace. Each client requested a synthetic page
+and received HTTP status 200. tcpdump reported 14 captured packets and
+zero drops. No TLS keys or session logs accompany the capture.
+
+The [comparison](quic.mk) checks the first long header in all six
+matching datagrams against TShark 4.4.19 with name resolution disabled.
+Translate version hex to decimal and true/false to 1/0. Compare the two
+version-specific type fields separately. This is a dedicated comparison
+outside the shared numeric-field count.
+
+A second check compares **all ten** long headers, preserving multiplicity,
+to [receive-side ngtcp2 observations](quic.received). Extract the final
+three fields of each peer log line matching `pkt rx .*version=.*type=`
+and sort in the C locale. These rows contain only version, type and
+Length. Both peers reported a v2 Initial and Handshake in the exchange
+at frame 10. In this capture TShark 4.4.19 emitted only the first long
+header there. The 79-byte Initial starts at frame byte 42. The second
+header starts at 121, its version at 122. The server recorded Length
+values 32 and 74. The inspector reports packet sizes 79 and 120 and stops
+at the following short header.
+
+To repeat with fresh traffic, use a private network namespace containing
+only loopback, a fresh test certificate and a synthetic public directory.
+Start `gtlsserver -d public 127.0.0.1 443 leaf.key leaf.pem` and capture
+only this exchange on loopback. Run `gtlsclient --exit-on-all-streams-close
+-v v1 127.0.0.1 443 https://127.0.0.1/index.html` and repeat with v2.
+IDs, sizes and packet grouping can change. Regenerate the independent
+observations and verify offsets before updating the fixture.
