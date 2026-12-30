@@ -1,0 +1,112 @@
+// CONNECT with a single pre-authorized proxy credential. The caller
+// must authenticate the proxy over TLS before sending any request bytes.
+use {omega}/language/core/encoding/base64.omg;
+use {omega}/language/core/collections/slice.omg;
+use {network_url}/target.omg as url;
+use {network_http}/wire.omg as http;
+use {network_http}/syntax.omg;
+use {network_http}/request_fields.omg;
+
+public data Opening {
+    bytes: [u8; 2048];
+    size: u64;
+}
+
+machine append(
+    opening: @mutable Opening,
+    bytes: @[u8]
+) -> bool8 {
+    let copied: bool8 = |slice|::copy_bytes_range(bytes, @mutable opening.bytes[..], 0, opening.size, bytes.length);
+    opening.size = opening.size +| bytes.length;
+    copied
+}
+
+public machine prepare(
+    opening: @mutable Opening,
+    origin: @|url|::Target,
+    user: @[u8],
+    password: @[u8]
+) -> bool8 {
+    mutable authority: [u8; 259];
+    mutable joined: [u8; 513];
+    mutable token: [u8; 2048];
+    let length: u64 = |url|::service_authority(origin, origin.port, @mutable authority);
+    let end: u64 = user.length +| 1 +| password.length;
+    let valid: bool8 = origin.tls && length > 0 && length <= 259 && user.length > 0 && user.length <= 256 && password.length > 0 && password.length <= 256
+        && |slice|::find_byte(user, 58, 0) == user.length && |request_fields|::clean(user, 0) && |request_fields|::clean(password, 0);
+    let size: u64 = match valid && user.length < 513 && end <= 513 {
+        true -> {
+            _ = |slice|::copy_bytes_range(user, @mutable joined[..], 0, 0, user.length);
+            joined[user.length] = 58;
+            _ = |slice|::copy_bytes_range(password, @mutable joined[..], 0, user.length + 1, password.length);
+            |base64|::encode(@joined[..end], @mutable token, false, true)
+        },
+        false -> 0
+    };
+    opening.size = 0;
+    size > 0 && size <= 2048 && length <= 259 && append(opening, "CONNECT ") && append(opening, @authority[..length]) && append(opening, " HTTP/1.1\r\nHost: ")
+        && append(opening, @authority[..length]) && append(opening, "\r\nProxy-Authorization: Basic ") && append(opening, @token[..size]) && append(
+        opening,
+        "\r\n\r\n"
+    )
+}
+
+public data Reply {
+    parser: |http|::Stream;
+    bytes: [u8; 16384];
+    size: u64;
+    status: u64;
+    stopped: bool8;
+}
+public data Decision [copy] {
+    # 1 case More;
+    # 2 case Open;
+    # 3 case Refused;
+    # 4 case Limit;
+}
+
+// No bytes from the inner peer can be expected before ClientHello.
+public machine receive(
+    reply: @mutable Reply,
+    bytes: @[u8],
+    eof: bool8
+) -> Decision {
+    let size: u64 = reply.size +| bytes.length;
+    reply.parser.response_to_connect = true;
+    let result: Decision = match {
+        reply.stopped || eof -> Decision::Refused,
+        size > 16384 || !|slice|::copy_bytes_range(bytes, @mutable reply.bytes[..], 0, reply.size, bytes.length) -> Decision::Limit,
+        _ -> {
+            reply.size = size;
+            let status: u8 = |http|::feed(@mutable reply.parser, @reply.bytes[..size], false);
+            let code: u64 = reply.parser.message.status_code;
+            let head: u64 = reply.parser.message.header_length;
+            // A legacy rejection is still useful to the caller. Never
+            // promote a legacy success to an authenticated tunnel.
+            let legacy: u64 = match status == |http|::INVALID && size >= 15 && |slice|::bytes_equal(@reply.bytes[..9], "HTTP/1.0 ") && reply.bytes[12] == 32 {
+                true -> |syntax|::number(@reply.bytes[..size], 9, 12, 10),
+                false -> 0
+            };
+            match {
+                legacy >= 400 && legacy <= 599 -> {
+                    reply.status = legacy;
+                },
+                head > 0 -> {
+                    reply.status = code;
+                },
+                _ -> {}
+            };
+            match {
+                reply.status >= 400 -> Decision::Refused,
+                status == |http|::LIMIT -> Decision::Limit,
+                head > 0 && (code < 200 || code > 299) -> Decision::Refused,
+                status == |http|::SHORT && size < 16384 -> Decision::More,
+                status == |http|::SHORT -> Decision::Limit,
+                status != |http|::OK || !reply.parser.message.tunnel || head != size -> Decision::Refused,
+                _ -> Decision::Open
+            }
+        }
+    };
+    reply.stopped = result != Decision::More;
+    result
+}
