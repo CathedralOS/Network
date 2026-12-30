@@ -4,7 +4,7 @@ SHELL := /bin/bash
 .ONESHELL:
 .DEFAULT_GOAL := sample
 .PHONY: sample compare
-ROUNDS ?= 3
+ROUNDS ?= 4
 IP_VERSION ?= 4
 NGINX_BIN ?= nginx
 DNSMASQ ?= dnsmasq
@@ -66,7 +66,9 @@ compare:
 	case "$(ROUNDS)" in 3|4|5|6|7) ;; *) exit 1;; esac
 	case "$$IP_VERSION" in 4|6) ;; *) exit 1;; esac
 	case "$$LAB" in /*) ;; *) exit 1;; esac
-	test -x "$$QEMU" && test -s "$$OVMF" && test -x "$$NETWORK/build/inspect/inspect"
+	test -x "$$QEMU"
+	test -s "$$OVMF"
+	test -x "$$NETWORK/build/inspect/inspect"
 	for tool in "$$DNSMASQ" "$$NGINX_BIN" tshark ip unshare; do command -v "$$tool" >/dev/null; done
 	before=$$(realpath -e -- "$(BASELINE)")
 	after=$$(realpath -e -- "$(CANDIDATE)")
@@ -81,11 +83,21 @@ compare:
 	    test "$$(grep -c '^Network ' "$$image/build.txt")" = 1
 	done
 	cmp "$$before/$$kernel" "$$after/$$kernel"
+	if cmp -s "$$before/$$bundle" "$$after/$$bundle"; then echo 'Choose two different builds' >&2; exit 1; fi
 	cmp <(sed -n '2,3p' "$$before/build.txt") <(sed -n '2,3p' "$$after/build.txt")
 	out=$$(mktemp -d "$$LAB/comparison.XXXXXXXX")
 	echo "Comparison directory: $$out"
 	cp "$$before/build.txt" "$$out/baseline.txt"
 	cp "$$after/build.txt" "$$out/candidate.txt"
+	{
+	    uname -sr
+	    id -u
+	    "$$QEMU" --version
+	    "$$NGINX_BIN" -v 2>&1
+	    LD_LIBRARY_PATH="$${DNS_LIB:-$${LD_LIBRARY_PATH:-}}" "$$DNSMASQ" --version
+	    tshark --version
+	    sha256sum "$$NETWORK/build/inspect/inspect" "$$NETWORK/examples/sharing/tap.mk" "$$NETWORK/examples/resources/"{peer,compare}.mk
+	} >"$$out/tools.txt"
 	printf 'round\tbuild\tmode\tcpu_us\telapsed_us\tmanifest_ack_us\tidle_samples\tmax_idle_ack_us\ttimers\tipc\tmax_ticks\tturns\toverlap\tasset_calls\tpage_calls\n' >"$$out/times.tsv"
 	for ((round=1;round<=$(ROUNDS);round++)); do
 	    order='baseline candidate'
