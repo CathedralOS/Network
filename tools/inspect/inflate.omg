@@ -1,3 +1,6 @@
+use {network_tcp_observe}/ranges.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use views/large/bytes.omg as content;
 // Optional Linux x86-64 provider. A successful decode requires exactly one
 // complete representation. Do not write even a prefix before validating it.
 use expansion.omg;
@@ -19,31 +22,122 @@ public Native satisfies |expansion|::Output {
     ) -> i32
         reaches |io|::StandardOutput + |expansion|::Decompression
     {
-        mutable encoded: [u8; 262144];
-        mutable decoded: [u8; 262144];
-        mutable length: u64;
+        mutable window: [u8; 262144];
+        let status: i32 = admission(entry.encoding, entry.length, CAPACITY);
         let result: i32 = match {
-            entry.encoding != |coding|::GZIP && entry.encoding != |coding|::DEFLATE && entry.encoding != |coding|::BROTLI -> 16,
+            status != 0 -> status,
             entry.length > CAPACITY || entry.count > 64 -> LIMIT,
-            entry.length == 0 || !collect(entry, bytes, @mutable encoded, 0, 0) -> INVALID,
-            entry.encoding == |coding|::BROTLI -> brotli(@encoded, entry.length, @mutable decoded, @mutable length),
-            _ -> deflate(entry.encoding, @encoded, entry.length, @mutable decoded, @mutable length)
+            !collect(entry, bytes, @mutable window, 0, 0) -> INVALID,
+            _ -> {
+                let input: u64 = Compression::allocate(entry.length);
+                let code: i32 = match usable(input, entry.length) && Compression::copy_input(input, @window, entry.length) == input {
+                    true -> decode(entry.encoding, input, entry.length, CAPACITY, @mutable window),
+                    false -> LIMIT
+                };
+                Compression::free(input);
+                code
+            }
         };
-        let written: i32 = match {
-            result != 0 -> result,
-            length > CAPACITY -> LIMIT,
-            length == 0 -> 0,
-            _ ->
-                match |console|::Console::write_stdout_bytes(@decoded[..length]) {
-                    |fs|::IoResult::Ok { count } ->
-                        match count == length {
-                            true -> 0,
-                            false -> 6
-                        },
-                    _ -> 6
-                }
+        result
+    }
+
+    machine expand_capture(
+        file: |fs|::File,
+        spans: @[|ranges|::Range],
+        entry: @|objects|::Object,
+        pieces: @[|objects|::Part],
+        maximum: u64
+    ) -> i32
+        blocks?
+        reaches |files|::FilesystemContentRead + |io|::StandardOutput + |expansion|::Decompression
+    {
+        let status: i32 = admission(entry.encoding, entry.length, maximum);
+        let result: i32 = match {
+            status != 0 -> status,
+            pieces.length > 65536 -> LIMIT,
+            _ -> {
+                let input: u64 = Compression::allocate(entry.length);
+                mutable window: [u8; 262144];
+                let filled: i32 = match usable(input, entry.length) {
+                    true -> blocks? gather(file, spans, pieces, input, entry.length, @mutable window, 0, 0, 0),
+                    false -> LIMIT
+                };
+                let code: i32 = match filled == 0 {
+                    true -> decode(entry.encoding, input, entry.length, maximum, @mutable window),
+                    false -> filled
+                };
+                Compression::free(input);
+                code
+            }
         };
-        written
+        result
+    }
+}
+
+// The two paths differ only in how the verified representation is read.
+// A successful allocation must cover its entire address range.
+machine usable(
+    address: u64,
+    size: u64
+) -> bool8 {
+    address != 0 && size <= 0xffffffffffffffff - address
+}
+
+machine admission(
+    encoding: u8,
+    size: u64,
+    maximum: u64
+) -> i32 {
+    transition {
+        encoding != |coding|::GZIP && encoding != |coding|::DEFLATE && encoding != |coding|::BROTLI -> 16,
+        size == 0 -> INVALID,
+        size > |expansion|::DEFAULT_LIMIT || maximum == 0 || maximum > |expansion|::MAX_LIMIT -> LIMIT,
+        _ -> 0
+    }
+}
+
+// Read verified ranges in logical response order. HTTP chunk boundaries
+// and interleaved HTTP/2 streams never become part of the coded bytes.
+machine gather(
+    file: |fs|::File,
+    spans: @[|ranges|::Range],
+    pieces: @[|objects|::Part],
+    input: u64,
+    size: u64,
+    window: @mutable [u8; 262144],
+    part_index: u64,
+    consumed: u64,
+    written: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead + |expansion|::Decompression
+    terminates by size -| written
+{
+    let part: |objects|::Part = match part_index < pieces.length {
+        true -> pieces[part_index],
+        false -> |objects|::Part { .. }
+    };
+    let start: u64 = part.start +| consumed;
+    let available: u64 = part.end -| start;
+    let length: u64 = match available < CAPACITY {
+        true -> available,
+        false -> CAPACITY
+    };
+    let next: bool8 = available == length;
+    let status: i32 = match {
+        length == 0 || length > CAPACITY || written > size || length > size -| written || !usable(input, size) || written > 0xffffffffffffffff - input ->
+            INVALID,
+        !(blocks? |content|::read(file, spans, true, start, @mutable window[..length])) -> 3,
+        Compression::copy_input(input + written, window, length) != input + written -> INVALID,
+        _ -> 0
+    };
+    transition {
+        status != 0 -> status,
+        written >= size || length == 0 || length > size - written -> INVALID,
+        written + length == size && next && part_index +| 1 == pieces.length -> 0,
+        written + length == size -> INVALID,
+        next -> blocks? gather(file, spans, pieces, input, size, window, part_index +| 1, 0, written + length),
+        _ -> blocks? gather(file, spans, pieces, input, size, window, part_index, consumed +| length, written + length)
     }
 }
 
@@ -74,11 +168,67 @@ machine collect(
     }
 }
 
+machine decode(
+    encoding: u8,
+    input: u64,
+    size: u64,
+    maximum: u64,
+    window: @mutable [u8; 262144]
+) -> i32
+    reaches |io|::StandardOutput + |expansion|::Decompression
+{
+    let output: u64 = Compression::allocate(maximum);
+    mutable produced: [u64; 1];
+    let status: i32 = match {
+        !usable(output, maximum) -> LIMIT,
+        encoding == |coding|::BROTLI -> brotli(input, size, output, maximum, @mutable produced),
+        _ -> deflate(encoding, input, size, output, maximum, @mutable produced[0])
+    };
+    let result: i32 = match {
+        status != 0 -> status,
+        produced[0] > maximum -> LIMIT,
+        _ -> emit(output, produced[0], window, 0)
+    };
+    Compression::free(output);
+    result
+}
+
+machine emit(
+    output: u64,
+    produced: u64,
+    window: @mutable [u8; 262144],
+    offset: u64
+) -> i32
+    reaches |io|::StandardOutput + |expansion|::Decompression
+    terminates by produced -| offset
+{
+    let available: u64 = produced -| offset;
+    let length: u64 = match available < CAPACITY {
+        true -> available,
+        false -> CAPACITY
+    };
+    let written: u64 = match {
+        length == 0 || length > CAPACITY || !usable(output, produced) || offset >= produced || offset > 0xffffffffffffffff - output -> 0,
+        Compression::copy_output(window, output + offset, length) == 0 -> 0,
+        _ ->
+            match |console|::Console::write_stdout_bytes(@window[..length]) {
+                |fs|::IoResult::Ok { count } -> count,
+                _ -> 0
+            }
+    };
+    transition {
+        offset == produced -> 0,
+        written == 0 || written > length || offset > produced || written > produced - offset -> 6,
+        _ -> emit(output, produced, window, offset + written)
+    }
+}
+
 machine deflate(
     encoding: u8,
-    encoded: @[u8; 262144],
+    input: u64,
     size: u64,
-    decoded: @mutable [u8; 262144],
+    output: u64,
+    maximum: u64,
     length: @mutable u64
 ) -> i32
     reaches |expansion|::Decompression
@@ -86,9 +236,9 @@ machine deflate(
     let handle: u64 = Compression::create();
     mutable consumed: u64;
     let status: i32 = match {
-        handle == 0 || size > CAPACITY -> 3,
-        encoding == |coding|::GZIP -> Compression::gzip(handle, encoded, size, decoded, CAPACITY, @mutable consumed, length),
-        _ -> Compression::zlib(handle, encoded, size, decoded, CAPACITY, @mutable consumed, length)
+        handle == 0 -> 3,
+        encoding == |coding|::GZIP -> Compression::gzip(handle, input, size, output, maximum, @mutable consumed, length),
+        _ -> Compression::zlib(handle, input, size, output, maximum, @mutable consumed, length)
     };
     match handle != 0 {
         true -> Compression::release(handle),
@@ -102,39 +252,35 @@ machine deflate(
 }
 
 machine brotli(
-    encoded: @[u8; 262144],
+    input: u64,
     size: u64,
-    decoded: @mutable [u8; 262144],
-    length: @mutable u64
+    output: u64,
+    maximum: u64,
+    length: @mutable [u64; 1]
 ) -> i32
     reaches |expansion|::Decompression
 {
     let handle: u64 = Compression::decoder(0, 0, 0);
-    let input: u64 = Compression::allocate(size);
-    let output: u64 = Compression::allocate(CAPACITY);
     mutable next_input: u64 = input;
     mutable next_output: u64 = output;
     mutable remaining: u64 = size;
-    mutable space: u64 = CAPACITY;
-    let status: u32 = match handle != 0 && input != 0 && output != 0 && size <= CAPACITY && Compression::copy_input(input, encoded, size) == input {
-        true -> Compression::decode(handle, @mutable remaining, @mutable next_input, @mutable space, @mutable next_output, length),
+    mutable space: u64 = maximum;
+    mutable produced: u64;
+    let status: u32 = match handle != 0 {
+        true -> Compression::decode(handle, @mutable remaining, @mutable next_input, @mutable space, @mutable next_output, @mutable produced),
         false -> 3
-    };
-    let result: i32 = match {
-        status == 3 -> LIMIT,
-        status != 1 || remaining != 0 || space > CAPACITY -> INVALID,
-        Compression::copy_output(decoded, output, CAPACITY -| space) == 0 -> INVALID,
-        _ -> {
-            0
-        }
     };
     match handle != 0 {
         true -> Compression::destroy(handle),
         false -> {}
     };
-    Compression::free(input);
-    Compression::free(output);
-    result
+    let valid: bool8 = space <= maximum && produced == maximum -| space;
+    length[0] = produced;
+    transition {
+        status == 3 -> LIMIT,
+        status != 1 || remaining != 0 || !valid -> INVALID,
+        _ -> 0
+    }
 }
 
 boundary trait Compression {
@@ -149,9 +295,9 @@ boundary trait Compression {
 
     machine gzip(
         handle: u64,
-        encoded: @[u8; 262144],
+        encoded: u64,
         size: u64,
-        decoded: @mutable [u8; 262144],
+        decoded: u64,
         capacity: u64,
         consumed: @mutable u64,
         produced: @mutable u64
@@ -160,9 +306,9 @@ boundary trait Compression {
 
     machine zlib(
         handle: u64,
-        encoded: @[u8; 262144],
+        encoded: u64,
         size: u64,
-        decoded: @mutable [u8; 262144],
+        decoded: u64,
         capacity: u64,
         consumed: @mutable u64,
         produced: @mutable u64

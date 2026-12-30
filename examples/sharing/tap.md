@@ -3,10 +3,11 @@
 Use [the sharing guest](README.md) with a Linux TAP when you need
 Linux to see the guest's actual IP addresses, transport segments,
 acknowledgements and resets. QEMU emulates the VirtIO NIC. Linux
-terminates both TCP connections, dnsmasq supplies DHCP and DNS, and
+terminates both TCP connections, dnsmasq supplies DHCP or IPv6 router
+advertisements and DNS, and
 nginx serves the synthetic HTTP resources.
 
-## Run both boots
+## Run the IPv4 boots
 
 Prepare the [guest compiler, inspector and kernel](../cathedral/README.md#build-the-kernel).
 Use Linux with `/dev/net/tun`, unprivileged user and network namespaces,
@@ -21,7 +22,8 @@ make -C "$NETWORK" -f examples/cathedral/Makefile tap GUEST=sharing
 The [recipe](tap.mk) enters a fresh namespace per boot. Before
 configuration it requires a different namespace identity, only loopback
 and empty IPv4 and IPv6 route tables. The only new link is `guest-tap`.
-It must have exactly the connected IPv4 subnet route and no IPv6 route.
+In IPv4 mode it must have exactly the connected IPv4 subnet route
+and no IPv6 route.
 The recipe repeats those checks before QEMU starts and after it exits.
 There is no bridge, network helper script, default route or upstream DNS.
 If isolation fails, stop. Keep these cleartext fixtures inside the lab.
@@ -65,11 +67,68 @@ window while credit is withheld, and a reopening after both. Their
 relative order can vary. The two applications must acknowledge
 termination and release their independent accounts.
 
+## IPv6 with a Linux router
+
+Prepare the same private lab as the IPv4 run. Enable IPv6 in the child
+namespace and use a dnsmasq build with router advertisement support.
+Use an ip6tables frontend with the length and statistic matches. The
+reference host provided these through `ip6tables-nft`. Its legacy
+ip6tables frontend lacked the IPv6 filter table.
+
+```bash
+make -f examples/cathedral/Makefile check GUEST=sharing IP_VERSION=6
+IP6TABLES=ip6tables-nft make -C "$NETWORK" -f examples/cathedral/Makefile tap GUEST=sharing IP_VERSION=6
+```
+
+The [stage recipe](../cathedral/Makefile) selects the reviewed
+[`omega_app_step6` entry](main.omg) for this build while preserving the ELF
+symbol, process roles, launch grants and resource limits. All three roles
+use one fixed family. Applications cannot switch the family by changing
+a DNS request. The default entry continues to use IPv4.
+
+The Linux peer uses the same MAC as above, with link-local address
+`fe80::2` and service address `2001:db8:1::2`. The namespace must have
+only the `fe80::/64` and `2001:db8:1::/64` connected IPv6 routes on
+`guest-tap` and no IPv4 routes. The isolated dnsmasq instance advertises
+that single service prefix and answers AAAA questions.
+
+1. [The provider](../cathedral/service/ipv6.omg) sends one Router
+   Solicitation. It checks the router address, MAC, link scope and prefix
+   before admitting an advertisement. A fixed lab interface identifier
+   selects `2001:db8:1::15`. The guest sends a duplicate address detection
+   probe and waits one second before installing the address.
+2. [The service](../cathedral/service/question.omg) allows the exact
+   `omega.invalid` AAAA question on this link. The supervisor checks the
+   full 16-byte answer and a positive TTL before launching the reader.
+   The two TCP destinations come from the provider's fixed profile.
+3. During both transfers, [the pump](../cathedral/service/pump.omg)
+   advances SLAAC lifetimes and accepts updates from the pinned router.
+   When Linux forgets the guest it sends a Neighbor Solicitation. The
+   [adapter](../../integrations/cathedral/slaac.omg) answers only on
+   the expected scope, from a preferred address on the current on-link
+   prefix and to a peer selected by the provider. The same 500 ms limit
+   applies. An address or prefix loss stops work.
+4. The two successful transfer scenarios use the same pressure, recovery
+   and cleanup checks as IPv4. Two additional boots test refusal.
+
+| Capture | Required outcome |
+| --- | --- |
+| [Stream](tap6-stream.pcap) | Both events and the entire delayed file, return 0 |
+| [Pressure](tap6-pressure.pcap) | Lost DNS response and slow data packet, subscriber cancellation and full file, return 24 |
+| [Refused](tap6-refused.pcap) | The answer points to `2001:db8:1::9`. No reader launch or TCP traffic, return 12 |
+| [Conflict](tap6-conflict.pcap) | Linux already holds `2001:db8:1::15` and answers the DAD probe. The provider reports the duplicate and stops before DNS. Its status 2 reaches the supervisor as 102 |
+
+Look for the guest MAC and the specific target when identifying the
+probe. Linux and firmware may also emit their own control traffic on
+the private link. This exercises a short-lived, directly attached peer
+with a static interface identifier and a single approved prefix. It
+does not test a routed uplink, privacy addresses, DHCPv6, fallback
+between families or recovery after the only Router Solicitation is lost.
 
 ## Replay without a guest
 
 From the Network root, use the [inspector](../../tools/inspect/).
-The offline check verifies the DHCP and DNS sequences, ARP recovery,
+The offline check verifies DHCP, DAD, DNS, ARP and NDP evidence,
 slow-window closure and reopening, and exact complete entities.
 It expects the interrupted subscription to produce exit 9 and no body.
 
@@ -79,9 +138,12 @@ make -f examples/sharing/peer.mk replay
 capture=examples/sharing/tap-pressure.pcap
 build/inspect/inspect "$capture" --tsv arp.operation,arp.sender_ip,arp.target_ip --where arp
 build/inspect/inspect "$capture" --follow 15 --sequence
+capture=examples/sharing/tap6-pressure.pcap
+build/inspect/inspect "$capture" --tsv icmp.type,eth.src,ndp.target.high,ndp.target.low --where ndp
+build/inspect/inspect "$capture" --tsv dns.id,dns.answer.aaaa.high,dns.answer.aaaa.low --where dns
 ```
 
-## Reference run
+## IPv4 reference run
 
 These [stream](tap-stream.pcap) and [pressure](tap-pressure.pcap)
 captures came from this build. Packet numbers and firewall byte totals
@@ -111,3 +173,27 @@ The pressure rules counted one UDP drop (75 bytes) and one TCP drop
 (920 bytes). This covers only a directly attached, pinned IPv4 peer on
 an isolated TAP. Hardware, bridges, relays, IPv6, external networks and
 unsolicited neighbors are outside this run.
+
+## IPv6 reference run
+
+The four IPv6 captures use the same Cathedral, kernel, compiler and
+peer tools as the IPv4 reference, with the following application build.
+The platform stayed unchanged. All 1056 package edges, the platform
+boundary, 32 adapter, 15 socket, seven service and seven credit comparisons
+passed. All staged and artifact hashes were rechecked after the boots.
+
+| Component | Revision or SHA-256 |
+| --- | --- |
+| Network | `22976058de5bc6fbb82ef6ab1bb60db530f272f7` |
+| Guest ELF (355696 bytes) | `12a87d63b8610754d3c7c774af87fb502b38b8e9a6f660755fd1dd17e238706e` |
+| Staged manifest | `884bbc7c92dc7626820e663f49b0bc20502208d2e120b220ef920e3509db7274` |
+
+| Boot | DAD probe | DNS queries → answer | Slow / fast SYN | NS → NA after eviction | Slow zero | Fast FIN or reset | Reopen → slow FIN |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| stream | 9 | 12 → 13 | 16 / 18 | 44 → 45 | 55 | FIN 52 | 56 → 73 |
+| pressure | 11 | 14, 15 → 16 | 19 / 21 | 50 → 51 | 53 | Reset 62 | 65 → 82 |
+
+Pressure counted one UDP drop (107 bytes) and one TCP drop
+(940 bytes) before the TAP. The refusal trace carries the
+unexpected AAAA answer in packet 14. The conflict trace shows the
+Linux advertisement for the tentative address in packet 11.

@@ -1,7 +1,7 @@
 # HTTPS GET with browser sharing checks
 
 `network_hosted_cors` connects the [pure CORS policy](../../clients/cors)
-to the Linux [HTTPS provider](../http). A call performs at most one
+to the Linux [HTTPS provider](../http) and [HTTP/3](../http3/). A call performs at most one
 credential-free OPTIONS exchange and one GET. Both use the same authorized
 HTTPS URL, verified TLS and no automatic redirects.
 
@@ -10,13 +10,14 @@ owns the initiating origin and destination credentials.
 
 | Caller | Entry | First decision |
 | --- | --- | --- |
+| Active HTTP/3 page | [quic.get_from](quic.omg) | Check the local address, pinned UDP destination and extended trust profile |
 | Active HTTPS page | `get_from` | Check a pinned peer and [the browser profile](../navigation/browser.omg) before any contact |
 | Trusted policy with a numeric peer | `get_to` | Validate the [destination](../http/pinning.omg) and an independent origin grant |
 | Trusted policy using system resolution | `get` | Use the system destination with an independent origin grant |
 
 All requests pass through the same [CORS plan](../../clients/cors/cors.omg).
 If required, `options` verifies a credential-free preflight before
-`exchange` sends a GET. Both requests use [dispatch_to](../http/fetch.omg)
+`exchange` sends a GET. The TCP provider uses [dispatch_to](../http/fetch.omg)
 and the [buffered TLS session](../http/buffered.omg). The session releases
 its handles on every outcome. `publish` and `filter` apply response rules
 before copying any body bytes to application storage.
@@ -41,6 +42,43 @@ HTTPS Origin and never selects source cookies, including eligible Domain
 cookies for siblings on the same site. Neither response can update the
 source jar, HSTS rules or cached bodies. Use the active browser's
 [same-origin APIs](../navigation/) for same-origin requests.
+
+## Anonymous reads on HTTP/3
+
+Call [quic.get_from](quic.omg) with the active HTTP/3 session’s `app`,
+an authorized local address, a granted destination candidate including
+port, partition, source and destination origins, exact path with query,
+OPTIONS permission, requested address, Accept, Accept-Language,
+X-Requested-With, origin CA, timeout in **milliseconds** and output
+slice. The trust file must match the active profile and extends the
+provider roots. Enable only the services in the [QUIC profile](../../tests/cors/build.omg).
+It needs no resolver.
+
+The same [CORS rules](browser.omg) and [request field limits](../../protocols/http/request_fields.omg)
+apply. The request uses a fresh direct connection for each method.
+There are no credentials, Alt-Svc routing, redirects or retries. The
+preflight and GET share the caller's time budget. OPTIONS requests
+identity coding. A coded preflight cannot authorize a GET. The GET
+accepts identity, gzip, zlib-wrapped deflate or Brotli. Sharing is
+checked before decoding. Both the wire representation and decoded
+body stay private until the response is accepted. Each is limited to
+65,536 bytes. The caller can lower the decoded limit with a smaller
+output slice. Fields such as Content-Length retain the authenticated
+wire value. Use the result length for decoded bytes. The destination
+cannot set cookies or HSTS in the initiating profile.
+
+Run `make -f tests/cors/Makefile quic` with quiche, gzip, pigz,
+brotli and a QUIC-enabled nginx. The [client](../../tests/cors/quic.omg) visits a source that sets
+a Domain cookie and subdomain HSTS. A second numeric UDP destination
+uses IDNA, a non-default port and an escaped query. The [peer log](../../tests/cors/quic.txt)
+checks both authorities, method, Origin, author fields and cookie
+isolation. Refusals include a certificate-name mismatch, a changed
+trust file, revocation, duplicate response fields, redirects and
+denied preflights. Exact-size decoded output, a compressed 65,537-byte
+body, and truncated, trailing and stacked encodings exercise the
+[shared decoder](../http/representation.omg). Direct typed requests
+also check method grants, family mismatch and invalid field lengths
+before contact. Socket traces check all 23 bindings and closes.
 
 ## Privileged caller
 

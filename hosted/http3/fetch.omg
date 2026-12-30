@@ -1,3 +1,4 @@
+use {network_http}/request_fields.omg;
 use deadlines.omg;
 use upload.omg as outgoing;
 use delivery.omg;
@@ -411,27 +412,13 @@ machine select_cookies(
         true -> {
             let size: u64 = cookies[stream_index].length;
             connection.streams[stream_index].cookie = cookies[stream_index];
-            size <= 4096 && clean(@cookies[stream_index].bytes[..size], 0)
+            size <= 4096 && |request_fields|::clean(@cookies[stream_index].bytes[..size], 0)
         }
     };
     transition {
         stream_index == cookies.length -> true,
         stream_index >= 8 || !ok -> false,
         _ -> select_cookies(connection, cookies, stream_index + 1)
-    }
-}
-
-machine clean(
-    value: @[u8],
-    offset: u64
-) -> bool8
-    requires offset <= value.length
-    terminates by value.length - offset
-{
-    transition {
-        offset == value.length -> true,
-        value[offset] < 32 || value[offset] > 126 -> false,
-        _ -> clean(value, offset + 1)
     }
 }
 
@@ -544,7 +531,6 @@ machine dispatch<Input, State, const Reader: |delivery|::Generate<Input>, const 
         0,
         incremental || headers.length > 0
     );
-    mutable connection_id: [u8; 16];
     let scheduled: bool8 = response_ms.length == 0 || (response_ms.length == jobs.length && |deadlines|::configure(
         @mutable connection,
         response_ms,
@@ -559,6 +545,118 @@ machine dispatch<Input, State, const Reader: |delivery|::Generate<Input>, const 
         0,
         268435456
     )) && body.length <= 16777216 && handshake(@connection, @mutable route, source, peer_bytes, ca, timeout_ms);
+    blocks? send::<Input, State, Reader, Sink>(@mutable connection, @route, valid, timeout_ms, body, headers, state, input)
+}
+
+// One anonymous GET or explicitly authorized OPTIONS to the direct
+// numeric destination. This path has no cookie, upload or Alt-Svc input.
+public machine anonymous(
+    grant: @[u8],
+    address: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    allow_options: bool8,
+    cross: |request_fields|::Cross,
+    body: @mutable [u8],
+    fields: @mutable [Block; 1]
+) -> Response
+    blocks?
+{
+    blocks? request_anonymous(grant, address, source, peer, ca, timeout_ms, allow_options, false, cross, body, fields)
+}
+
+// The adapter must decode a complete authenticated response before
+// publishing any bytes. An OPTIONS grant is deliberately absent.
+public machine anonymous_coded_get(
+    grant: @[u8],
+    address: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    cross: |request_fields|::Cross,
+    body: @mutable [u8],
+    fields: @mutable [Block; 1]
+) -> Response
+    blocks?
+{
+    blocks? request_anonymous(grant, address, source, peer, ca, timeout_ms, false, true, cross, body, fields)
+}
+
+machine request_anonymous(
+    grant: @[u8],
+    address: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    allow_options: bool8,
+    negotiate: bool8,
+    cross: |request_fields|::Cross,
+    body: @mutable [u8],
+    fields: @mutable [Block; 1]
+) -> Response
+    blocks?
+{
+    mutable connection: |model|::Connection;
+    mutable route: |model|::Handshake;
+    mutable jobs: [Request; 1];
+    mutable unused: u8;
+    mutable input: u8;
+    connection.count = 1;
+    jobs[0].length = address.length;
+    jobs[0].capacity = body.length;
+    let origin_length: u64 = cross.origin_length;
+    let origin: |url|::Target = match origin_length > 0 && origin_length <= 267 {
+        true -> |url|::prepare(@cross.origin[..origin_length]),
+        false -> |url|::Target { status: |url|::INVALID, .. }
+    };
+    let valid: bool8 = (!cross.preflight || allow_options) && |request_fields|::valid_cross(@cross, "", "") && origin.status == |url|::OK && origin.tls
+        && origin.origin_length == origin_length && origin_length <= 267 && |slice|::bytes_equal(
+        @origin.origin[..origin_length],
+        @cross.origin[..origin_length]
+    ) && body.length <= 65536 && |slice|::copy_bytes_range(address, @mutable jobs[0].url[..], 0, 0, address.length) && prepare(
+        @mutable connection,
+        grant,
+        @jobs[..],
+        0,
+        body.length,
+        0,
+        true
+    ) && handshake(@connection, @mutable route, source, peer, ca, timeout_ms);
+    connection.negotiate = negotiate;
+    connection.cross = cross;
+    let result: Batch = blocks? send::<u8, u8, |delivery|::empty, |delivery|::buffered>(
+        @mutable connection,
+        @route,
+        valid,
+        timeout_ms,
+        body,
+        @mutable fields[..],
+        @mutable unused,
+        @mutable input
+    );
+    transition result.outcome == OK {
+        true -> result.responses[0],
+        false -> failure(result.outcome)
+    }
+}
+
+machine send<Input, State, const Reader: |delivery|::Generate<Input>, const Sink: |delivery|::Receive<State>>(
+    connection: @mutable |model|::Connection,
+    route: @|model|::Handshake,
+    valid: bool8,
+    timeout_ms: u32,
+    body: @mutable [u8],
+    headers: @mutable [Block],
+    state: @mutable State,
+    input: @mutable Input
+) -> Batch
+    blocks?
+{
+    mutable connection_id: [u8; 16];
     let reply: u8 = match {
         !valid -> REFUSED,
         !blocks? |random|::fill(@mutable connection_id[..]) -> FAILED,
@@ -568,9 +666,9 @@ machine dispatch<Input, State, const Reader: |delivery|::Generate<Input>, const 
                     mutable client: |net|::DatagramSocket = move socket;
 
                     let outcome: u8 = blocks? |transport|::exchange::<Input, State, Reader, Sink>(
-                        @mutable connection,
+                        connection,
                         @mutable client,
-                        @route,
+                        route,
                         @connection_id,
                         timeout_ms,
                         body,
@@ -593,7 +691,7 @@ machine dispatch<Input, State, const Reader: |delivery|::Generate<Input>, const 
     result.outcome = reply;
     match reply == OK {
         true -> {
-            collect(@mutable result, @connection, headers, 0);
+            collect(@mutable result, connection, headers, 0);
             match connection.cancelled {
                 true -> {
                     result.outcome = CANCELLED;

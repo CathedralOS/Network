@@ -118,8 +118,8 @@ Run `make -f tests/validated_https/Makefile quic-trace` with the
 OpenSSL and strace. Reserve the same loopback ports as the TCP lab,
 including UDP 30767. The [application](../../tests/validated_https/quic.omg)
 checks an IPv4 document and an IPv6 group sharing private cookies and
-HSTS. The resolver and origin logs and socket trace verify ten DoT
-connections, five UDP bindings and all fifteen closes. Cases include a
+HSTS. The resolver and origin logs and socket trace verify twelve DoT
+connections, five UDP bindings and all seventeen closes. Cases include a
 family mismatch, a changed signed record, an ungranted answer, a mixed-origin
 batch, a trust-model switch, cancellation and revocation.
 
@@ -158,14 +158,21 @@ retirement can leave slots unprocessed.
 `lease.ttl_seconds` is libunbound's TTL for the selected family, including
 alias limits. `lease.deadline_ms` is the earlier of the caller's deadline
 and the TTL measured from just before lookup, in Linux monotonic
-milliseconds. No callback renews that time. A blocking callback can
-delay cleanup. On return, an expired lease stops the transport before
-another request. Each call releases its connection and resolver. To
+milliseconds. No callback renews that time. Expiry during the final
+DNS controller turn prevents the first origin connection.
+
+A blocked refill can keep its connection open beyond expiry. On return
+the worker checks the deadline and closes an expired connection before
+another request. The library cannot interrupt the callback itself.
+Use a bounded wait in that callback or abort its worker for immediate
+release on revocation. Each call releases its connection and resolver. To
 continue, make a fresh call with new grants and a fresh DNSSEC check.
 The API never retries or falls back to another resolver or transport.
 
 The loopback labs on both transports sign a zero-TTL address and a
-two-second alias of a longer-lived address. They delay a refill beyond
-that TTL and try a different origin and a changed address grant. Peer
+two-second alias of a longer-lived address. They delay validation and
+refill separately past that TTL, then check a changed origin and address
+grant. A silent replacement resolver must time out even when an earlier
+pool had a positive signed answer for the same browser and origin. Peer
 logs check every question and request. Socket traces check that the
 previous origin closed before another resolver connection opened.
