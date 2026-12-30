@@ -48,6 +48,12 @@ compare:
 	test -s $(D)/raw-a && test -s $(D)/raw-b
 	grep -E '^[0-9a-f]+$$' $(D)/raw.tshark | tr -d '\n' | cmp - $(D)/raw-a
 	grep -E '^[[:blank:]]+[0-9a-f]+$$' $(D)/raw.tshark | tr -d '\t \n' | cmp - $(D)/raw-b
+	for kind in udp tcp; do \
+	  case $$kind in udp) capture=$(D)/dns.pcap;; tcp) capture=tools/inspect/export.pcap;; esac; \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -q -z "endpoints,$$kind" >$(D)/$$kind.endpoints; \
+	  timeout 10 $(INSPECT) "$$capture" --endpoints >$(D)/$$kind.endpoint-rows; \
+	  jq -es --rawfile endpoints $(D)/$$kind.endpoints -f $(SRC)/endpoints.jq $(D)/$$kind.endpoint-rows; \
+	done
 	timeout 10 $(TSHARK) -n -r $(D)/mixed.pcap -Y 'ipv6.src == 2001:db8::/32 && (vlan.id || udp.srcport > 1024) && !ipv6.fraghdr.ident' -T fields -e frame.number -e tcp.seq_raw -e udp.srcport >$(D)/mixed.reference.tsv
 	timeout 10 $(INSPECT) $(D)/mixed.pcap --tsv tcp.seq,udp.src_port --where 'ipv6.src == 2001:db8::/32 && (vlan.tci || udp.src_port > 1024) && !ipv6.fragment_id' >$(D)/mixed.actual.tsv
 	tail -n +2 $(D)/mixed.actual.tsv | diff -u $(D)/mixed.reference.tsv -
