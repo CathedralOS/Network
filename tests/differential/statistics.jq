@@ -13,7 +13,7 @@ def observed:
     reduce (.[] | select(.kind=="protocol_stats")) as $p
       ({stack:[[]], rows:[]};
         .stack[$p.id] = (.stack[$p.parent] +
-            (if $p.name == "frame" or ($p.name|startswith("ipv6.") or startswith("dns.")) then []
+            (if $p.name == "frame" or $p.name == "ndp" or ($p.name|startswith("ipv6.") or startswith("dns.")) then []
              else [({"ethernet":"eth","ipv4":"ip","loop":"null","sll2":"sll"}[$p.name] // $p.name)] end)) |
         if .stack[$p.id] == .stack[$p.parent] or $p.span_bytes == "0" then .
         else .rows += [{path:.stack[$p.id], packets:$p.packets, original:($p.original|tonumber)}] end)

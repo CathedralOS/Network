@@ -9,8 +9,8 @@ and the normalized rows are saved in `build/differential`.
 For each row, compare packet number, timestamp, captured and original lengths
 and the complete set of [mapped numeric fields](fields.tsv). Preserve wire
 order for repeated fields. Missing and unexpected fields fail the comparison.
-The fixture coverage check requires every mapped name to occur. These 61
-rows exercised 164 names locally.
+The fixture coverage check requires every mapped name to occur. These 65
+rows exercised 187 names locally.
 
 | Source | Transformations | Rows |
 | --- | --- | ---: |
@@ -23,6 +23,7 @@ rows exercised 164 names locally.
 | [DNS responses](dns-answers.pcap) | CNAME, A and AAAA answers plus a name error | 2 |
 | [NTPv4](ntp.pcap) | Client request and server response with matching origin timestamp | 2 |
 | [STUN Binding](stun.pcap) | Request with fingerprint, IPv4 and IPv6 mappings, error | 4 |
+| [IPv6 discovery](ndp.pcap) | Router and neighbor solicitations and advertisements | 4 |
 
 The mixed Ethernet PCAP uses independently constructed synthetic frames.
 No Omega writer or dissector produced its bytes. Checksums were calculated
@@ -66,7 +67,7 @@ Frame metadata checks compare selections by interface, number, original
 and captured length over mixed links and truncation on shortened DNS frames.
 
 The [tree check](tree.jq) compares offsets and lengths from TShark's
-`jsonraw` representation on the same 61 synthetic rows. For the comparison,
+`jsonraw` representation on the same 65 synthetic rows. For the comparison,
 IPv6 extension header lengths are added to the base header size. Ethernet,
 VLAN, IP, TCP and UDP use header spans. ARP, DHCP, DNS and ICMP use complete
 observed spans. The check also validates containment, parent links and exact
@@ -87,7 +88,7 @@ TShark's SLL layer, and both BSD versions to its NULL layer.
 The [statistics check](statistics.jq) compares frame and byte totals,
 length extrema, truncation, size bins and checksum mismatches against the
 independent TShark field observations. It checks protocol paths and frame
-counts and bytes against `-z io,phs` on the same thirteen inputs. The common
+counts and bytes against `-z io,phs` on the same fourteen inputs. The common
 hierarchy omits IPv6 extensions, DNS subfields, zero-byte speculative
 layers and TShark's data and diagnostic leaves. It combines the two SLL
 versions and the two BSD loopback link types.
@@ -271,3 +272,16 @@ exchange yields six timing samples. In
 The sequence observer reports one gap, two starts below its prior edge
 and no RTT. The test does not equate the latter starts with TShark's
 heuristic retransmission classifications.
+
+## IPv6 discovery
+
+The NDP fixture contains four IPv6 packets in classic PCAP. The router
+messages use the independent Scapy vectors in
+[the NDP wire tests](../../protocols/ndp/tests.omg). The neighbor request
+and reply use fe80::1 and fe80::2 with MAC addresses 02:00:00:00:00:01
+and 02:00:00:00:00:02. TShark reports all four ICMPv6 checksums valid.
+The 23 NDP fields include repeated option type and length occurrences,
+link-layer addresses, advertised MTU and prefix lifetimes. A compound
+predicate selects rows 2 and 4. The hierarchy comparison folds the
+inspector's NDP child into ICMPv6, as TShark groups those fields there.
+The inspector still checks every child span and parent relationship.

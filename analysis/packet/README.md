@@ -48,6 +48,7 @@ selections carry no authority or guarantee of intent.
 | 180–183 | Repeated VLAN ID, priority, drop eligible indicator and encapsulated EtherType |
 | 200–212 | [NTPv4](../ntp/) first-byte flags, stratum, exponents, delay, dispersion, reference ID and four timestamps |
 | 220–233 | [STUN](../stun/) message header, transaction ID, decoded IPv4 or IPv6 mapping, error and fingerprint status |
+| 240–262 | ICMPv6 neighbor targets and flags, router advertisements, repeated ND options, MAC addresses, MTU and announced prefixes |
 
 Use `field(@report, id, occurrence)` for a stable ID and zero-based occurrence.
 An absent field returns ID zero. Positions in the field array can change
@@ -175,3 +176,23 @@ VLAN fields follow the outer-to-inner order of tags over Ethernet or
 Linux cooked headers. Each occurrence retains the raw TCI, the 12-bit
 VLAN ID, three-bit priority, drop eligibility and next EtherType.
 The innermost EtherType remains available in `eth.type` on Ethernet.
+
+## IPv6 neighbor discovery
+
+[The ICMPv6 handoff](decode/transport.omg) records type, code, checksum
+and checksum status. [Neighbor discovery](decode/neighbors.omg) adds
+the remaining bytes as an `ndp` child for types 133–136. It uses the
+[same structural reader](../../protocols/ndp/fields.omg) as the strict
+endpoint codecs. Invalid hop limit, nonzero code, an atomic fragment
+header, impossible option extents and invalid prefix widths are reported
+even when some fields remain readable. Non-atomic fragments stop before
+transport decoding. Checksum status remains separate, including for
+offloaded traffic. An observation never admits a neighbor or a route.
+
+`ndp.option.length` counts eight-byte units. At most 32 options and 64
+total packet fields can be retained. Type and length survive an incomplete
+option body. Unknown options are skipped by their declared size. This
+profile decodes Ethernet-sized link-layer options. Addresses are pairs of
+network-order high and low words. The `ndp.target` and `ndp.prefix`
+predicates accept IPv6 literals and CIDR prefixes. Router and prefix
+lifetimes are seconds. Reachable and retransmission timers are milliseconds.
