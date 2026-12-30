@@ -185,7 +185,7 @@ URLs, TLS payloads or WebSocket payloads are exported.
 `--http` assumes A is the HTTP/1.1 client. It pairs complete requests and
 responses and reports recognized WebSocket frames after a candidate 101
 upgrade. This does not verify the handshake. `--tls` reports complete
-outer records only. Neither mode guesses protocol or stream alignment
+outer records and first-hello metadata. Neither mode guesses protocol or stream alignment
 based on a port or content search.
 
 The [synthetic capture](fixtures/application.pcap) has a split GET at packets 4
