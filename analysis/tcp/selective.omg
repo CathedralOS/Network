@@ -1,0 +1,177 @@
+// Check the options of one observed segment. Retain no payload or
+// option bytes. All block coordinates remain in TCP sequence space.
+use {network_tcp}/options.omg;
+use {network_tcp}/serial.omg;
+
+public data Status [copy] {
+    # 1 case Absent;
+    # 2 case Valid;
+    # 3 case Invalid;
+}
+
+public data Selective [copy] {
+    status: Status;
+    count: u64;
+    duplicate: bool8;
+    duplicate_left: u32;
+    duplicate_right: u32;
+    gap: u32;
+}
+
+public data Observation [copy] {
+    malformed: bool8;
+    timestamp: Status;
+    value: u32;
+    echo: u32;
+    sack: Selective;
+}
+
+public machine inspect(
+    bytes: @[u8],
+    acknowledgment: u32,
+    ack: bool8,
+    syn: bool8
+) -> Observation {
+    mutable result: Observation;
+    match bytes.length <= 40 {
+        true -> read(@mutable result, bytes, 0, acknowledgment, ack, syn),
+        false -> {
+            result.malformed = true;
+        }
+    };
+    result
+}
+
+machine read(
+    result: @mutable Observation,
+    bytes: @[u8],
+    offset: u64,
+    acknowledgment: u32,
+    ack: bool8,
+    syn: bool8
+)
+    terminates by bytes.length -| offset
+{
+    let option: |options|::Option = |options|::read(bytes, offset);
+    let valid: bool8 = option.status == |options|::OK && option.next > offset && option.next <= bytes.length;
+    match {
+        !valid -> {
+            result.malformed = option.status != |options|::DONE;
+        },
+        option.kind == |options|::TIMESTAMP -> {
+            result.timestamp = match {
+                result.timestamp != Status::Absent || (!ack && option.echo != 0) -> Status::Invalid,
+                _ -> Status::Valid
+            };
+            result.value = option.value;
+            result.echo = option.echo;
+        },
+        option.kind == |options|::SACK -> {
+            result.sack = match {
+                result.sack.status != Status::Absent || !ack || syn -> Selective { status: Status::Invalid, .. },
+                _ -> sack_blocks(bytes, offset, option.value as u64, acknowledgment)
+            };
+        },
+        _ -> {}
+    };
+    transition {
+        !valid || option.next <= offset || option.next >= bytes.length -> {},
+        _ -> read(result, bytes, option.next, acknowledgment, ack, syn)
+    }
+}
+
+// RFC 2883 describes two forms. The first block ends at or below the
+// cumulative ACK, or the second above-ACK block contains the first.
+// Compare distances within the same half-space, including across wrap.
+machine sack_blocks(
+    bytes: @[u8],
+    offset: u64,
+    count: u64,
+    acknowledgment: u32
+) -> Selective {
+    let first: |options|::Block = |options|::block(bytes, offset, 0);
+    let left: u32 = |serial|::distance(first.left, acknowledgment);
+    let right: u32 = |serial|::distance(first.right, acknowledgment);
+    let below: bool8 = left < 0x80000000 && right < left;
+    mutable result: Selective = Selective { status: Status::Valid, count: count, duplicate: below, .. };
+    let start: u64 = match below {
+        true -> 1,
+        false -> 0
+    };
+    let valid: bool8 = count > 0 && count <= 4 && first.status == |options|::OK && above(@mutable result, bytes, offset, acknowledgment, first, start);
+    match {
+        !valid -> {
+            result = Selective { status: Status::Invalid, .. };
+        },
+        result.duplicate -> {
+            result.duplicate_left = first.left;
+            result.duplicate_right = first.right;
+        },
+        _ -> {}
+    };
+    result
+}
+
+machine above(
+    result: @mutable Selective,
+    bytes: @[u8],
+    offset: u64,
+    acknowledgment: u32,
+    first: |options|::Block,
+    block_index: u64
+) -> bool8
+    terminates by 4u64 -| block_index
+{
+    let block: |options|::Block = |options|::block(bytes, offset, block_index);
+    let left: u32 = |serial|::distance(acknowledgment, block.left);
+    let right: u32 = |serial|::distance(acknowledgment, block.right);
+    let contains_first: bool8 = block_index == 1 && left <= |serial|::distance(acknowledgment, first.left) && right >= |serial|::distance(
+        acknowledgment,
+        first.right
+    );
+    let valid: bool8 = block.status == |options|::OK && left > 0 && left < right && right < 0x80000000 && (contains_first || disjoint(
+        bytes,
+        offset,
+        acknowledgment,
+        left,
+        right,
+        block_index
+    ));
+    match valid && block_index < result.count {
+        true -> {
+            result.duplicate = result.duplicate || contains_first;
+            result.gap = match {
+                result.gap == 0 || left < result.gap -> left,
+                _ -> result.gap
+            };
+        },
+        false -> {}
+    };
+    transition {
+        block_index >= result.count -> true,
+        block_index >= 4 || !valid -> false,
+        _ -> above(result, bytes, offset, acknowledgment, first, block_index + 1)
+    }
+}
+
+// Apart from the contained D-SACK, overlapping blocks do not establish
+// an unambiguous report. Earlier blocks have already passed range checks.
+machine disjoint(
+    bytes: @[u8],
+    offset: u64,
+    acknowledgment: u32,
+    left: u32,
+    right: u32,
+    preceding: u64
+) -> bool8
+    terminates by preceding
+{
+    let prior: |options|::Block = |options|::block(bytes, offset, preceding -| 1);
+    let earlier_left: u32 = |serial|::distance(acknowledgment, prior.left);
+    let earlier_right: u32 = |serial|::distance(acknowledgment, prior.right);
+    transition {
+        preceding == 0 -> true,
+        earlier_left < right && earlier_right > left -> false,
+        _ -> disjoint(bytes, offset, acknowledgment, left, right, preceding - 1)
+    }
+}

@@ -30,6 +30,6 @@ tcp-flow-options: flow-options
 	  status=0; $(INSPECT) build/missing.pcap $$options >build/tcp-refused.tsv 2>/dev/null || status=$$?; test $$status = 2; test ! -s build/tcp-refused.tsv; \
 	done
 	# The first limit denies sequence history. The second denies the index.
-	for memory in 10000 54000; do \
+	for memory in 10000 56000; do \
 	  status=0; (ulimit -v $$memory && $(INSPECT) build/original.pcap --tcp --tsv tcp.stream --flows 8192) >build/tcp-memory.tsv 2>/dev/null || status=$$?; test $$status = 4; test ! -s build/tcp-memory.tsv; \
 	done
