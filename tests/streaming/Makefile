@@ -11,7 +11,7 @@ check:
 	timeout 120 $(OMEGA) build --build-dir build/streaming tests/streaming/build.omg </dev/null
 	@umask 077; d=$$(mktemp -d "$$PWD/build/streaming/peer.XXXXXXXX"); peers=(); \
 	  cleanup() { for pid in "$${peers[@]}"; do kill -CONT "$$pid" 2>/dev/null || :; kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; done; rm -rf "$$d"; }; \
-	  trap cleanup EXIT; cp tests/streaming/{peer.conf,expected.txt} "$$d"; cd "$$d"; mkdir public; mkfifo public/stall; \
+	  trap cleanup EXIT; cp tests/streaming/{peer.conf,expected.txt} "$$d"; cd "$$d"; mkdir public; mkfifo public/stall; printf ready >public/delayed; \
 	  head -c 131072 /dev/zero >public/compressed; cp public/compressed public/slow; cp public/compressed public/cancel; \
 	  printf 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n' >public/chunked; \
 	  printf 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n999\r\nbad\r\n' >public/broken; \
@@ -48,4 +48,5 @@ check:
 	  code=0; G_DEBUG=fatal-warnings timeout 30 ../streaming "$$PWD/peer.pem" </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then cat observed.log legacy.log; exit "$$code"; fi; \
 	  kill "$${peers[0]}"; wait "$${peers[0]}"; unset 'peers[0]'; \
+	  printf 'HTTP/2.0 GET /delayed\nHTTP/2.0 GET /delayed\n' | cmp - delayed.log; \
 	  diff -u expected.txt observed.log; printf '\000\377\001\000' | cmp - public/save; echo '9e037498ddbb955fba0752812031c14ba299a4875cb400e8b8c1d77b3962c90e  public/large' | sha256sum -c -
