@@ -116,9 +116,9 @@ boundary trait Provider {
         name: @[u8; 254],
         scid: @[u8; 16],
         length: u64,
-        local: @[u8; 16],
+        local: @[u32; 7],
         local_len: u32,
-        remote: @[u8; 16],
+        remote: @[u32; 7],
         remote_len: u32,
         config: u64
     ) -> u64
@@ -295,14 +295,16 @@ Reader satisfies Header {
 }
 
 data Connection {
-    section: |fields|::Section;
+    streams: [Stream; 8];
+    count: u64;
+    finished: u64;
     quic: u64;
     http: u64;
     peer: |net|::EndpointAddress;
-    local: [u8; 16];
-    remote: [u8; 16];
+    local: [u32; 7];
+    remote: [u32; 7];
+    addrlen: u32;
     deadline: u64;
-    response: Response;
 }
 
 machine now(
@@ -324,33 +326,165 @@ public machine get(
     blocks?
     reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |time_host|::TimeHost + |random|::Random + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
 {
-    let t: |url|::Target = |url|::prepare(request);
+    blocks? one(grant, request, @source[..], @peer[..], ca, timeout_ms, body)
+}
+
+public machine get6(
+    grant: @[u8],
+    request: @[u8],
+    source: @[u8; 16],
+    peer: @[u8; 16],
+    ca: @[u8],
+    timeout_ms: u32,
+    body: @mutable [u8]
+) -> Response
+    blocks?
+    reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |time_host|::TimeHost + |random|::Random + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    blocks? one(grant, request, @source[..], @peer[..], ca, timeout_ms, body)
+}
+
+public data Request {
+    length: u64;
+    url: [u8; 4608];
+    capacity: u64;
+}
+public data Batch [copy] {
+    outcome: u8;
+    responses: [Response; 8];
+}
+data Stream {
+    target: |url|::Target;
+    section: |fields|::Section;
+    offset: u64;
+    end: u64;
+    response: Response;
+}
+
+machine one(
+    grant: @[u8],
+    request: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    body: @mutable [u8]
+) -> Response
+    blocks?
+    reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |time_host|::TimeHost + |random|::Random + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable job: [Request; 1];
+    job[0].length = request.length;
+    job[0].capacity = body.length;
+    let r: Batch = match |slice|::copy_bytes_range(request, @mutable job[0].url[..], 0, 0, request.length) {
+        true -> blocks? batch(grant, @job[..], source, peer, ca, timeout_ms, body),
+        false -> Batch { outcome: REFUSED, .. }
+    };
+    transition r.outcome == OK {
+        true -> r.responses[0],
+        false -> failure(r.outcome)
+    }
+}
+
+machine route(
+    octets: @[u8]
+) -> |net|::EndpointAddress {
+    mutable e: |net|::EndpointAddress;
+    match octets.length {
+        4 -> {
+            e = |net|::ipv4_endpoint(octets[0], octets[1], octets[2], octets[3], 0);
+        },
+        16 -> {
+            e.family = |net|::AddressFamily::Ipv6;
+            _ = |slice|::copy_bytes_range(octets, @mutable e.octets[..], 0, 0, 16);
+        },
+        _ -> {}
+    };
+    e
+}
+
+machine admitted(
+    e: |net|::EndpointAddress
+) -> bool8 {
+    let first: u8 = e.octets[0];
+    let loopback: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let ok: bool8 = match e.family {
+        |net|::AddressFamily::Unspecified -> false,
+        |net|::AddressFamily::Ipv4 -> first > 0 && first < 224,
+        |net|::AddressFamily::Ipv6 -> (first >= 32 && first < 64) || first == 252 || first == 253 || |slice|::bytes_equal(@loopback[..], @e.octets[..])
+    };
+    ok
+}
+
+machine prepare(
+    c: @mutable Connection,
+    grant: @[u8],
+    jobs: @[Request],
+    at: u64,
+    capacity: u64,
+    i: u64
+) -> bool8
+    terminates by 8u64 -| i
+{
+    let ok: bool8 = match {
+        i >= jobs.length || i >= 8 || jobs[i].length > 4608 || at > capacity || jobs[i].capacity > capacity -| at -> false,
+        _ -> {
+            let t: |url|::Target = |url|::prepare(@jobs[i].url[..jobs[i].length]);
+            c.streams[i].target = t;
+            c.streams[i].offset = at;
+            c.streams[i].end = at +| jobs[i].capacity;
+            t.status == |url|::OK && t.tls && t.host_kind == |url|::DOMAIN && t.origin_length <= 267 && |slice|::bytes_equal(
+                @t.origin[..t.origin_length],
+                grant
+            ) && t.host_length > 0 && t.host_length <= 253 && t.authority_length <= 259 && t.path_length <= 4096
+        }
+    };
+    transition {
+        i >= 8 || !ok -> false,
+        i +| 1 == jobs.length -> true,
+        _ -> prepare(c, grant, jobs, c.streams[i].end, capacity, i + 1)
+    }
+}
+
+public machine batch(
+    grant: @[u8],
+    jobs: @[Request],
+    source: @[u8],
+    peer_bytes: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    body: @mutable [u8]
+) -> Batch
+    blocks?
+    reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |time_host|::TimeHost + |random|::Random + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable c: Connection;
+    c.count = jobs.length;
+    let local: |net|::EndpointAddress = route(source);
+    let peer: |net|::EndpointAddress = route(peer_bytes);
+    let authorized: bool8 = jobs.length > 0 && jobs.length <= 8 && source.length == peer_bytes.length && prepare(@mutable c, grant, jobs, 0, body.length, 0);
+    let t: |url|::Target = c.streams[0].target;
     mutable hostname: [u8; 254];
     mutable anchors: [u8; 4096];
     mutable cid: [u8; 16];
-    let valid: bool8 = t.status == |url|::OK && t.tls && t.host_kind == |url|::DOMAIN && t.origin_length <= 267 && |slice|::bytes_equal(
-        @t.origin[..t.origin_length],
-        grant
-    ) && t.host_length > 0 && t.host_length <= 253 && t.authority_length <= 259 && t.path_length <= 4096 && source[0] > 0 && source[0] < 224 && peer[0] > 0
-        && peer[0] < 224 && ca.length > 0 && ca.length < 4096 && ca[0] == 47 && |obs|::no_nul(ca) && timeout_ms > 0 && timeout_ms <= 300000 && body.length <= 16777216
-        && |slice|::copy_bytes_range(ca, @mutable anchors[..], 0, 0, ca.length) && |slice|::copy_bytes_range(
-        @t.host [..],
-        @mutable hostname[..],
-        0,
-        0,
-        t.host_length
-    );
-    let reply: Response = match {
-        !valid -> failure(REFUSED),
-        !blocks? |random|::fill(@mutable cid[..]) -> failure(FAILED),
+    let valid: bool8 = authorized && admitted(local) && admitted(peer) && ca.length > 0 && ca.length < 4096 && ca[0] == 47 && |obs|::no_nul(ca)
+        && timeout_ms > 0 && timeout_ms <= 300000 && body.length <= 16777216 && |slice|::copy_bytes_range(ca, @mutable anchors[..], 0, 0, ca.length)
+        && |slice|::copy_bytes_range(@t.host [..], @mutable hostname[..], 0, 0, t.host_length);
+    let reply: u8 = match {
+        !valid -> REFUSED,
+        !blocks? |random|::fill(@mutable cid[..]) -> FAILED,
         _ -> {
-            let local: |net|::EndpointAddress = |net|::ipv4_endpoint(source[0], source[1], source[2], source[3], 0);
-            let remote: |net|::EndpointAddress = |net|::ipv4_endpoint(peer[0], peer[1], peer[2], peer[3], t.port);
+            mutable remote: |net|::EndpointAddress = peer;
+            remote.port = t.port;
             match blocks? |net|::NetworkService::bind_datagram(local) {
                 |net|::DatagramSocketOutcome::Ok { socket } -> {
                     mutable client: |net|::DatagramSocket = move socket;
-                    mutable c: Connection;
+
                     c.peer = remote;
+                    c.addrlen = match remote.family in |net|::AddressFamily::Ipv6 {
+                        true -> 28,
+                        false -> 16
+                    };
                     c.local = address_bytes(client.local);
                     c.remote = address_bytes(remote);
                     c.deadline = now() +| (timeout_ms as u64);
@@ -359,7 +493,7 @@ public machine get(
                         true -> {
                             match configure(config, @anchors) {
                                 true -> {
-                                    c.quic = Provider::connect(@hostname, @cid, 16, @c.local, 16, @c.remote, 16, config);
+                                    c.quic = Provider::connect(@hostname, @cid, 16, @c.local, c.addrlen, @c.remote, c.addrlen, config);
                                 },
                                 false -> {}
                             };
@@ -369,7 +503,7 @@ public machine get(
                     };
                     let outcome: u8 = match c.quic == 0 {
                         true -> FAILED,
-                        false -> blocks? drive(@mutable c, @mutable client, @t, body, 65536)
+                        false -> blocks? drive(@mutable c, @mutable client, body, 65536)
                     };
                     match c.http != 0 {
                         true -> {
@@ -388,20 +522,43 @@ public machine get(
                     };
                     let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(client);
                     match {
-                        outcome != OK -> failure(outcome),
-                        !(closed in |net|::NetworkUnitOutcome::Ok) -> failure(FAILED),
-                        _ -> Response {
-                                outcome: OK,
-                                status: c.response.status,
-                                length: c.response.length
-                            }
+                        outcome != OK -> outcome,
+                        !(closed in |net|::NetworkUnitOutcome::Ok) -> FAILED,
+                        _ -> OK
                     }
                 },
-                _ -> failure(FAILED)
+                _ -> FAILED
             }
         }
     };
-    reply
+    mutable result: Batch;
+    result.outcome = reply;
+    match reply == OK {
+        true -> {
+            collect(@mutable result, @c, 0);
+        },
+        false -> {}
+    };
+    result
+}
+
+machine collect(
+    result: @mutable Batch,
+    c: @Connection,
+    i: u64
+)
+    terminates by 8u64 -| i
+{
+    match i < c.count && i < 8 {
+        true -> {
+            result.responses[i] = c.streams[i].response;
+        },
+        false -> {}
+    };
+    transition {
+        i >= c.count || i >= 8 -> {},
+        _ -> collect(result, c, i + 1)
+    }
 }
 
 machine failure(
@@ -412,25 +569,35 @@ machine failure(
 
 machine address_bytes(
     endpoint: |net|::EndpointAddress
-) -> [u8; 16] {
-    [
-        2,
-        0,
-        (endpoint.port / 256) as u8,
-        (endpoint.port % 256) as u8,
-        endpoint.octets[0],
-        endpoint.octets[1],
-        endpoint.octets[2],
-        endpoint.octets[3],
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0
-    ]
+) -> [u32; 7] {
+    mutable words: [u32; 7];
+    let six: bool8 = endpoint.family in |net|::AddressFamily::Ipv6;
+    let family: u32 = match six {
+        true -> 10,
+        false -> 2
+    };
+    words[0] = family +| ((endpoint.port / 256) as u32) *| 65536 +| ((endpoint.port % 256) as u32) *| 16777216;
+    match six {
+        true -> {
+            words[2] = word(@endpoint.octets, 0);
+            words[3] = word(@endpoint.octets, 4);
+            words[4] = word(@endpoint.octets, 8);
+            words[5] = word(@endpoint.octets, 12);
+        },
+        false -> {
+            words[1] = word(@endpoint.octets, 0);
+        }
+    };
+    words
+}
+
+machine word(
+    o: @[u8; 16],
+    i: u64
+) -> u32
+    requires i <= 12
+{
+    (o[i] as u32) +| (o[i + 1] as u32) *| 256 +| (o[i + 2] as u32) *| 65536 +| (o[i + 3] as u32) *| 16777216
 }
 
 machine configure(
@@ -453,8 +620,7 @@ machine configure(
 }
 
 machine start(
-    c: @mutable Connection,
-    t: @|url|::Target
+    c: @mutable Connection
 ) -> bool8 {
     let settings: u64 = Provider::settings();
     match settings != 0 {
@@ -465,6 +631,30 @@ machine start(
         },
         false -> {}
     };
+    c.http != 0 && issue(c, 0)
+}
+
+machine issue(
+    c: @Connection,
+    i: u64
+) -> bool8
+    terminates by 8u64 -| i
+{
+    let sent: bool8 = i < c.count && i < 8 && submit(c, @c.streams[i].target, i);
+    transition {
+        i >= 8 || !sent -> false,
+        i +| 1 == c.count -> true,
+        _ -> issue(c, i + 1)
+    }
+}
+
+machine submit(
+    c: @Connection,
+    t: @|url|::Target,
+    i: u64
+) -> bool8
+    requires i < 8
+{
     let method: [u8; 7] = ":method";
     let get_value: [u8; 3] = "GET";
     let scheme: [u8; 7] = ":scheme";
@@ -489,20 +679,19 @@ machine start(
         address_of(@t.path) as u64,
         t.path_length
     ];
-    c.http != 0 && Provider::request(c.http, c.quic, @headers, 4, 1) == 0
+    Provider::request(c.http, c.quic, @headers, 4, 1) == ((i *| 4) as i64)
 }
 
 machine drive(
     c: @mutable Connection,
     socket: @mutable |net|::DatagramSocket,
-    t: @|url|::Target,
     body: @mutable [u8],
     fuel: u64
 ) -> u8
     blocks?
     terminates by fuel
 {
-    let ready: bool8 = c.http != 0 || Provider::established(c.quic) == 0 || start(c, t);
+    let ready: bool8 = c.http != 0 || Provider::established(c.quic) == 0 || start(c);
     let result: u8 = match {
         !ready -> PROTOCOL,
         c.http == 0 -> 0,
@@ -517,7 +706,7 @@ machine drive(
     transition {
         step != 0 -> step,
         fuel == 0 -> LIMIT,
-        _ -> blocks? drive(c, socket, t, body, fuel - 1)
+        _ -> blocks? drive(c, socket, body, fuel - 1)
     }
 }
 
@@ -567,9 +756,9 @@ machine receive(
     mutable bytes: [u8; 1501];
     let info: [u64; 4] = [
         address_of(@c.remote) as u64,
-        16,
+        c.addrlen as u64,
         address_of(@c.local) as u64,
-        16
+        c.addrlen as u64
     ];
     let status: u8 = match {
         time >= c.deadline || wait > 300000 -> TIMED_OUT,
@@ -614,11 +803,21 @@ machine events(
     let status: u8 = match stream >= 0 && event != 0 {
         true -> {
             let kind: u32 = Provider::event_type(event);
+            let id: u64 = stream as u64;
+            let i: u64 = id / 4;
             let result: u8 = match {
-                stream != 0 -> PROTOCOL,
-                kind == 0 -> headers(c, event),
-                kind == 1 && c.response.status >= 200 -> drain(c, body, 1024),
-                kind == 2 && |fields|::complete(@c.section, c.response.length) -> OK,
+                id % 4 != 0 || i >= c.count || i >= 8 -> PROTOCOL,
+                c.streams[i].response.outcome != 0 -> PROTOCOL,
+                kind == 0 -> headers(@mutable c.streams[i], event),
+                kind == 1 && c.streams[i].response.status >= 200 -> payload(c, body, i),
+                kind == 2 && |fields|::complete(@c.streams[i].section, c.streams[i].response.length) -> {
+                    c.streams[i].response.outcome = OK;
+                    c.finished = c.finished +| 1;
+                    match c.finished == c.count {
+                        true -> OK,
+                        false -> 0
+                    }
+                },
                 _ -> PROTOCOL
             };
             Provider::free_event(event);
@@ -634,8 +833,24 @@ machine events(
     }
 }
 
-machine headers(
+machine payload(
     c: @mutable Connection,
+    body: @mutable [u8],
+    i: u64
+) -> u8
+    requires i < 8
+{
+    let start: u64 = c.streams[i].offset;
+    let end: u64 = c.streams[i].end;
+    let status: u8 = match start <= end && end <= body.length {
+        true -> drain(c.http, c.quic, i *| 4, @mutable c.streams[i], @mutable body[start..end], 1024),
+        false -> LIMIT
+    };
+    status
+}
+
+machine headers(
+    c: @mutable Stream,
     event: u64
 ) -> u8 {
     mutable state: |fields|::Section;
@@ -653,14 +868,17 @@ machine headers(
 }
 
 machine drain(
-    c: @mutable Connection,
+    http: u64,
+    quic: u64,
+    id: u64,
+    c: @mutable Stream,
     body: @mutable [u8],
     fuel: u64
 ) -> u8
     terminates by fuel
 {
     mutable chunk: [u8; 16384];
-    let size: i64 = Provider::body(c.http, c.quic, 0, @mutable chunk, 16384);
+    let size: i64 = Provider::body(http, quic, id, @mutable chunk, 16384);
     let n: u64 = match size > 0 {
         true -> size as u64,
         false -> 0
@@ -672,6 +890,6 @@ machine drain(
         size == -1 -> 0,
         size <= 0 -> PROTOCOL,
         !copied || fuel == 0 -> LIMIT,
-        _ -> drain(c, body, fuel - 1)
+        _ -> drain(http, quic, id, c, body, fuel - 1)
     }
 }
