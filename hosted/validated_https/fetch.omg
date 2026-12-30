@@ -1,0 +1,218 @@
+// No DNSSEC validation mode is available implicitly. This adapter always
+// requires local validation for every address family with endpoint grants.
+use {network_hosted_dnssec}/resolve.omg as dnssec;
+use {network_dns}/wire.omg as dns;
+use {network_routed_https}/selection.omg;
+use {network_routed_https}/fetch.omg as https;
+use {network_routed_https}/delivery.omg;
+use {network_routed_https}/direct.omg;
+use {network_racing}/race.omg;
+
+public data Response [copy] {
+    ipv4: u8;
+    ipv4_status: u8;
+    ipv6: u8;
+    ipv6_status: u8;
+    https: |https|::Response;
+}
+
+public machine get(
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    resolver_grant: @[u8],
+    endpoint: |race|::Candidate,
+    identity: @[u8],
+    resolver_ca: @[u8],
+    anchor: @[u8],
+    endpoints: @[|race|::Candidate],
+    options: |https|::Options,
+    body: @mutable [u8]
+) -> Response
+    blocks?
+    terminates?
+{
+    mutable result: Response;
+    mutable routes: |selection|::Routes;
+    let budget: |selection|::Window = |selection|::window(options);
+    let status: u8 = blocks? prepare(
+        grant,
+        address,
+        ca,
+        resolver_grant,
+        endpoint,
+        identity,
+        resolver_ca,
+        anchor,
+        endpoints,
+        budget,
+        65536,
+        @mutable routes,
+        @mutable result
+    );
+    let n: u64 = routes.count;
+    result.https = match {
+        status != |https|::OK -> |https|::Response { outcome: status, .. },
+        n == 0 || n > 16 -> |https|::Response { outcome: |https|::NO_ROUTE, .. },
+        _ -> blocks? |direct|::get(grant, address, ca, @routes.entries[..n], budget, body)
+    };
+    result
+}
+
+public machine stream<State, const Sink: |delivery|::Consumer<State>>(
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    resolver_grant: @[u8],
+    endpoint: |race|::Candidate,
+    identity: @[u8],
+    resolver_ca: @[u8],
+    anchor: @[u8],
+    endpoints: @[|race|::Candidate],
+    options: |https|::Options,
+    max_body: u64,
+    state: @mutable State
+) -> Response
+    blocks?
+    terminates?
+{
+    mutable result: Response;
+    mutable routes: |selection|::Routes;
+    let budget: |selection|::Window = |selection|::window(options);
+    let status: u8 = blocks? prepare(
+        grant,
+        address,
+        ca,
+        resolver_grant,
+        endpoint,
+        identity,
+        resolver_ca,
+        anchor,
+        endpoints,
+        budget,
+        max_body,
+        @mutable routes,
+        @mutable result
+    );
+    let n: u64 = routes.count;
+    result.https = match {
+        status != |https|::OK -> |https|::Response { outcome: status, .. },
+        n == 0 || n > 16 -> |https|::Response { outcome: |https|::NO_ROUTE, .. },
+        _ -> blocks? |direct|::stream::<State,
+        Sink>(grant, address, ca, @routes.entries[..n], budget, max_body, state)
+    };
+    result
+}
+
+machine prepare(
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    resolver_grant: @[u8],
+    endpoint: |race|::Candidate,
+    identity: @[u8],
+    resolver_ca: @[u8],
+    anchor: @[u8],
+    endpoints: @[|race|::Candidate],
+    budget: |selection|::Window,
+    max_body: u64,
+    routes: @mutable |selection|::Routes,
+    result: @mutable Response
+) -> u8
+    blocks?
+    terminates?
+{
+    let request: |selection|::Request = |selection|::prepare(grant, address, ca, endpoints, budget, max_body);
+    let n: u64 = request.target.host_length;
+    let first: u8 = request.grants.entries[0].family;
+    let other: u8 = request.grants.entries[1].family;
+    let status: u8 = match {
+        request.status != |https|::OK -> request.status,
+        n == 0 || n > 253 || request.grants.entries[0].port != request.target.port -> |https|::REFUSED,
+        _ -> {
+            let a: u8 = blocks? lookup(
+                resolver_grant,
+                endpoint,
+                identity,
+                resolver_ca,
+                anchor,
+                @request.target.host [..n],
+                first,
+                budget,
+                @request.grants,
+                routes,
+                result
+            );
+            match a == |https|::OK && request.grants.count >= 2 && first != other {
+                false -> a,
+                true ->
+                    blocks? lookup(
+                        resolver_grant,
+                        endpoint,
+                        identity,
+                        resolver_ca,
+                        anchor,
+                        @request.target.host [..n],
+                        other,
+                        budget,
+                        @request.grants,
+                        routes,
+                        result
+                    )
+            }
+        }
+    };
+    status
+}
+
+machine lookup(
+    resolver_grant: @[u8],
+    endpoint: |race|::Candidate,
+    identity: @[u8],
+    resolver_ca: @[u8],
+    anchor: @[u8],
+    name: @[u8],
+    family: u8,
+    budget: |selection|::Window,
+    grants: @|race|::Race,
+    routes: @mutable |selection|::Routes,
+    result: @mutable Response
+) -> u8
+    blocks?
+    terminates?
+{
+    let remaining: u32 = |selection|::remaining(budget);
+    let kind: u16 = match family == 4 {
+        true -> |dns|::A,
+        false -> |dns|::AAAA
+    };
+    let status: u8 = match remaining == 0 {
+        true -> |https|::TIMEOUT,
+        false -> {
+            let r: |dnssec|::Result = blocks? |dnssec|::resolve(resolver_grant, endpoint, identity, resolver_ca, anchor, name, kind, remaining);
+            match family == 4 {
+                true -> {
+                    result.ipv4 = r.outcome;
+                    result.ipv4_status = r.status;
+                },
+                false -> {
+                    result.ipv6 = r.outcome;
+                    result.ipv6_status = r.status;
+                }
+            };
+            match {
+                r.outcome == |dnssec|::REFUSED -> |https|::REFUSED,
+                r.outcome == |dnssec|::TIMEOUT -> |https|::TIMEOUT,
+                r.outcome != |dnssec|::SECURE -> |https|::DNS_FAILED,
+                r.status == |dns|::NXDOMAIN -> |https|::NO_ROUTE,
+                r.status == |dns|::NO_DATA -> |https|::OK,
+                r.status != |dns|::OK -> |https|::DNS_FAILED,
+                _ -> {
+                    |selection|::narrow(routes, grants, @r.addresses, r.count, family);
+                    |https|::OK
+                }
+            }
+        }
+    };
+    status
+}
