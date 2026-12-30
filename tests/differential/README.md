@@ -169,6 +169,14 @@ libpcap and the usual inspector test tools, run
 The checked-in capture was collected with Unbound 1.26.2 and no host
 interfaces. The default suite runs [offline](dns-peer.mk).
 
+The [UDP exchange test](udp-exchanges.mk) uses TShark to locate a
+response and its original query, then checks the editcap subset.
+Select a late reply among 8,193 pairs across a window boundary.
+Check the exact expiry deadline, a section reset, history overflow,
+a limited flow table and multicast exclusion. The optional live DNS
+lab also reuses one UDP tuple and ID after the first reply, and checks
+each peer address and response link before selecting the second pair.
+
 The [HTTP/1 exchange test](exchange-capture.mk) asks TShark for the
 request packet and reassembled response segments of `/part`. The same
 three packets must be selected by path, chunked framing, request
