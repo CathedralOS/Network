@@ -14,29 +14,40 @@ from **this checkout** without changing their implementations.
 | [broker.omg](broker.omg) | Issue scoped Reach and Serve grants, enforce the operation, forward both messages, revoke and test the old handle |
 | [interface.omg](interface.omg) | Pin a DHCP authority and reservation, drive the lease through three ARP probes, gate operations by lease generation |
 | [runtime.omg](runtime.omg) | Read the 100 Hz guest clock and emit serial messages |
-| [exchange.omg](../../integrations/cathedral/exchange.omg) | Reusable request/reply operation over routed datagrams and streams. All time, authorization and frame I/O come from the host |
+| [pump.omg](pump.omg) | Open and drive one authorized UDP or TCP socket over the driver, then reconcile byte counters and revoke the owner |
+| [Socket service](../../stack/sockets/) | Reusable queue limits, timers, readiness and teardown shared with Linux peer tests |
 
-Only the exact A query for `omega.invalid` and the exact GET are
+Only the exact A query for `omega.invalid` and `GET /stream` are
 admitted. The returned address must be the allowed gateway, 10.0.2.2.
 The provider checks this independently before opening TCP. The endpoint
 writes the request once. The provider deliberately omits the first
 resulting data frame before VirtIO submission and requires a TCP retry.
 Only the retransmission is visible in the capture.
 
-Each exchange is limited to one 1200-byte broker message per direction,
-one flow and a 2400-byte per-second budget. The guest uses a finite
-30-second deadline and fixed loop budgets. The sample is for a single
-reserved QEMU network. It uses fixed ports, a pinned on-link gateway,
-clock-derived identifiers, unauthenticated DNS and cleartext HTTP.
-The TCP peer must finish with FIN. A new session requires new grants.
-A long-running provider would also need ongoing lease supervision,
-neighbor replies, cancellation and scheduling across clients.
+Each exchange permits one socket for the authenticated owner, a
+1200-byte socket send budget and one broker flow. The broker allows at
+most 1200 queued bytes and 2400 bytes per second for DNS or 9216 for
+HTTP. The 8252-byte HTTP response exceeds both a single broker page
+payload and the TCP endpoint's 4096-byte receive window. The provider
+reads up to 1200 bytes per page and waits for the client to acknowledge
+the cumulative byte and page counts before delegating the next page.
+The client feeds each prefix to the HTTP parser. It checks all 8192
+body bytes after receiving the final counts from the provider. The
+provider also checks its socket accounting and verifies that old handles
+cannot send after revocation.
+
+The guest has a 30-second deadline, a limit of 64 response pages and an
+8448-byte total response cap. The QEMU network uses a reserved address,
+fixed ports, a pinned gateway, clock-derived identifiers, unauthenticated
+DNS and cleartext HTTP. The TCP peer must finish with FIN. A long-running
+provider would need ongoing lease supervision, neighbor replies and
+scheduling across clients.
 
 ## Check and replay without QEMU
 
 With Network's regular Omega compiler and a sibling Cathedral checkout,
 run `make source-check` for compilation and `make integration` for
-the two guest captures. The [sample check](Makefile) exports just the
+the guest captures. The [sample check](Makefile) exports just the
 required Cathedral packages at the sibling's HEAD to a temporary directory,
 creates a detached snapshot there and runs `--check --verify` on the staged
 app. It does not change the source checkout. CI checks Cathedral revision
@@ -46,21 +57,33 @@ app. It does not change the source checkout. CI checks Cathedral revision
 make -f examples/cathedral/Makefile check
 make inspect
 make -f examples/cathedral/Makefile replay
-build/inspect/inspect examples/cathedral/allowed.pcap --follow 12 --http
+build/inspect/inspect examples/cathedral/allowed.pcap --follow 14 --full --http
+build/inspect/inspect examples/cathedral/altered.pcap --follow 14 --objects
 build/inspect/inspect examples/cathedral/refused.pcap --tsv dns.id,dns.answer.a,dns.answer.ttl \
     --where 'dns.qname=omega.invalid'
 ```
 
-The [allowed capture](allowed.pcap) and [refusal capture](refused.pcap)
-came from the current-kernel recipe below. Both contain four DHCP frames,
-three conflict probes for 10.0.2.15 with a zero sender address, gateway
-ARP and a query for `omega.invalid`. Record 11 answers 10.0.2.2 or
-10.0.2.9 with TTL 60. The refused case stops there. The allowed case
-contains the handshake at 12–14, one GET at 15, the 200 response at 17
-and FIN closure through 21. The [transcript](follow.jsonl) attributes
-69 request bytes and 65 response bytes, including the eight-byte body.
-The capture shows about one second between ACK and GET. The guest log
-confirms the omission and retry. Timing and record numbers can vary.
+| Capture | DNS answer in record 11 | TCP and HTTP | Guest result |
+| --- | --- | --- | --- |
+| [Allowed](allowed.pcap) | 10.0.2.2 | HTTP 200 with 8192 expected bytes | 0 |
+| [Refused address](refused.pcap) | 10.0.2.9 | No TCP connection | 12 |
+| [Altered body](altered.pcap) | 10.0.2.2 | HTTP 200 with the final byte changed | 14 |
+
+The three QEMU filter dumps begin with four DHCP frames, three
+address conflict probes for 10.0.2.15 with a zero sender address,
+gateway ARP and the DNS exchange. The DNS owner is then retired.
+TCP resolves its gateway afresh at records 12–13 and connects at
+14–16. Record 17 carries the 70-byte GET after the provider omitted
+its first transmission. The guest log confirms the retry. The 8252
+response bytes span records 19–29. Both peers close through record 32.
+Record numbers can vary in a live run, including an initial unsolicited
+QEMU router advertisement.
+
+The allowed and altered flows have the same [HTTP transcript](follow.jsonl)
+and valid checksums. The `replay` target also extracts each object
+and compares every byte to the expected fixture. Only byte 8192
+differs, changing from `P` to `X`. The client rejects it despite a
+successful transfer. Treat all exported objects as untrusted input.
 
 ## Deployment scope
 
@@ -94,6 +117,8 @@ remain specific to the pinned upstream versions.
 - [bundle.env](bundle.env) gives each task 128 private pages, four shared
   pages and a clock. Only the provider has device 3. The procedure
   replaces no system launch profile and changes no kernel source.
+  [link.json](link.json) requests 96 stack pages to hold the bounded
+  socket table and the broker's own storage.
 
 ## Build the kernel
 
@@ -175,6 +200,7 @@ for cmd in source-layout check-boundary; do
     timeout 300 "$h" "--$cmd" "$PWD" "$OMEGA_BIN" linux_x86_64 "$OMEGA_LIBRARY_ROOT" </dev/null
 done
 timeout 240 "$OMEGA_BIN" build --compare-tests --build-dir build/adapter-test source/distribution/lab/network/Network/integrations/cathedral/build.omg </dev/null
+timeout 240 "$OMEGA_BIN" build --compare-tests --build-dir build/sockets-test source/distribution/lab/network/Network/stack/sockets/build.omg </dev/null
 timeout 180 "$h" --build-tool "$PWD" "$OMEGA_BIN" linux_x86_64 omega-component-packager "$OMEGA_LIBRARY_ROOT" </dev/null
 tools="$LAB/Cathedral-tools/build/prior"
 timeout 300 "$tools/user/builder/omega-program" build-user "$PWD" "$OMEGA_BIN" linux_x86_64 \
@@ -196,6 +222,11 @@ To use a locally extracted binary, export `DNSMASQ` and `DNS_LIB` with
 its path and dependency directory. QEMU proxies one TCP connection
 through the gateway to [the loopback peer](../../tests/cathedral_http).
 
+Three independent boots exercise success, a different DNS address and
+a changed final body byte. Each boot uses fresh peers. The positive
+and changed-body cases require the TCP retry and successful release
+of the socket account and broker grants.
+
 ```bash
 set -eu
 cd "$LAB/Cathedral-app"
@@ -213,8 +244,10 @@ timeout 30 "$bundle" "$dir/bundle.env" "$dir/esp/EFI/CATHEDRAL/BUNDLE.BIN"
 export PEER="$NETWORK/build/guest-web/cathedral_http"
 export DNSMASQ="${DNSMASQ:-dnsmasq}" QEMU OVMF
 cd "$dir"
-for answer in 10.0.2.2 10.0.2.9; do
-ANSWER="$answer" unshare --user --map-root-user --net bash <<'NETNS'
+for mode in allowed refused altered; do
+answer=10.0.2.2
+if test "$mode" = refused; then answer=10.0.2.9; fi
+ANSWER="$answer" MODE="$mode" unshare --user --map-root-user --net bash <<'NETNS'
 set -eu
 export LC_ALL=C
 ip link set lo up
@@ -223,7 +256,9 @@ LD_LIBRARY_PATH="${DNS_LIB:-${LD_LIBRARY_PATH:-}}" "$DNSMASQ" \
     --log-facility=- --pid-file= --bind-interfaces --listen-address=127.0.0.1 \
     --port=53 --address=/omega.invalid/"$ANSWER" --local-ttl=60 >dns.log 2>&1 &
 dns=$!
-"$PEER" >http.log 2>&1 &
+peer=("$PEER")
+if test "$MODE" = altered; then peer+=(--alter); fi
+"${peer[@]}" >http.log 2>&1 &
 web=$!
 trap 'kill "$dns" "$web" 2>/dev/null || true' EXIT
 for _ in {1..50}; do
@@ -253,20 +288,27 @@ if test "$ANSWER" = 10.0.2.2; then
     grep -aq 'Network DHCP lease and ARP probes verified' serial.log
     grep -aq 'Network DNS A answer matched' serial.log
     grep -aq 'Network TCP recovered omitted GET' serial.log
-    grep -aq 'Network HTTP response verified' serial.log
-    grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' serial.log
-    grep -q 'Received GET /guest and sent NET-HTTP' http.log
+    grep -aq 'Network socket accounts and broker grants released' serial.log
+    if test "$MODE" = altered; then
+        grep -q 'Sent 8192 bytes with changed last byte' http.log
+        grep -aq 'Network HTTP content refused' serial.log
+        grep -aq 'Cathedral kernel: initial program stopped: Returned(14)' serial.log
+        if grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
+    else
+        grep -q 'Received GET /stream and sent 8192 bytes' http.log
+        grep -aq 'Network HTTP 8192-byte response verified' serial.log
+        grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' serial.log
+    fi
     wait "$web"
     trap 'kill "$dns" 2>/dev/null || true' EXIT
-    mv guest.pcap allowed.pcap
 else
     grep -aq 'Network DNS destination refused' serial.log
     grep -aq 'Cathedral kernel: initial program stopped: Returned(12)' serial.log
     if grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
     kill -0 "$web"
-    mv guest.pcap refused.pcap
 fi
-cp serial.log "$ANSWER.log"
+mv guest.pcap "$MODE.pcap"
+cp serial.log "$MODE.log"
 NETNS
 done
 timeout 10 "$NETWORK/build/inspect/inspect" refused.pcap --where tcp </dev/null >denied.jsonl
@@ -278,17 +320,17 @@ test ! -s denied.jsonl
 The clean 1cee10a8 kernel passed the smoke harness with Omega
 e1b53fc4de4. W^X, timer wakes, Ring 3 system call and fault containment
 were reported. Its EFI image was copied unchanged. The isolated app
-worktree passed the source-layout check with 1030 Omega package edges,
-the 120-entry ABI check for x86-64 and AArch64, and all 31 adapter tests
-on native and Psi. The harness and boundary checker reported unreachable
-branches. The app build reported the two deliberate optimizer selections.
+worktree passed the source-layout check with 1037 Omega package edges,
+the 120-entry ABI check for x86-64 and AArch64, and all 31 adapter and
+11 socket tests on native and Psi. The harness and boundary checker
+reported unreachable branches. The app build reported the two deliberate
+optimizer selections.
 
-With QEMU 10.0.13, LLVM 19, dnsmasq 2.91 and a 236912-byte x86-64 app
-ELF, four original boot pairs and a fresh pair after extracting the
-standalone transport returned 0 for the allowed peer and 12 for the refused
-address. TShark verified all IPv4, UDP and TCP checksums on the
-saved frames. The application checks the full HTTP bytes before its
-acknowledgment to the broker. The refusal releases the channel and waits
-for the child, with no TCP records. QEMU used software emulation and a
-single vCPU. This is a lab application with an explicit compatible build
-path. The stock desktop and other profiles were outside this test.
+With QEMU 10.0.13, LLVM 19, dnsmasq 2.91 and a 261488-byte x86-64
+ELF, two complete sets of boots returned 0, 12 and 14 as expected.
+Each TCP run completed the retry, acknowledged the transferred pages, released
+the socket and broker grants and waited for the provider. TShark verified
+every IPv4, UDP and TCP checksum in the saved captures. The DNS refusal
+released the channel without sending TCP. QEMU used software emulation
+and a single vCPU. This is a lab application with an explicit compatible
+build path. The stock desktop and other profiles were outside this test.

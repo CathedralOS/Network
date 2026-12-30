@@ -1,0 +1,145 @@
+// Socket ownership is fixed by the authenticated client channel. The
+// caller checks the route lease and broker grants before every step.
+use {runtime}/kernel.omg;
+use {net}/channel.omg;
+use {nic}/driver.omg;
+use {network_cathedral}/adapter.omg;
+use {network_transport}/frame.omg;
+use {network_transport}/routed.omg as route;
+use {network_sockets}/model.omg as m;
+use {network_sockets}/service.omg as api;
+use {network_sockets}/driver.omg as sockets;
+use {omega}/language/core/collections/slice.omg;
+use interface.omg as nic;
+use runtime.omg as clock;
+
+public data Operation {
+    handle: |m|::Handle;
+    web: bool8;
+    request: |channel|::Message;
+    sent: bool8;
+    closing: bool8;
+    complete: bool8;
+    omitted: bool8;
+    recovered: bool8;
+}
+
+public machine begin(
+    link: @mutable |nic|::Interface,
+    op: @mutable Operation,
+    binding: |route|::Binding,
+    web: bool8,
+    request: @[u8],
+    now: u64
+) -> bool8 {
+    let p: |m|::Policy = |m|::Policy {
+        scope: 1,
+        sockets: 1,
+        send_bytes: 1200,
+        expires: link.expires
+    };
+    let mode: |m|::Mode = match web {
+        true -> |m|::Mode::Connect,
+        false -> |m|::Mode::Datagram
+    };
+    let granted: bool8 = request.length > 0 && request.length <= 1200 && |slice|::copy_bytes_range(request, @mutable op.request.bytes[..], 0, 0, request.length)
+        && (|api|::grant(@mutable link.service, 2, p, now) in |m|::Status::OK);
+    let opened: |m|::Opened = match granted {
+        true -> |api|::open(@mutable link.service, 2, mode, binding, (now & 0xffffffff) as u32, now),
+        false -> |m|::Opened { .. }
+    };
+    op.web = web;
+    op.request.size = request.length;
+    op.handle = opened.handle;
+    opened.status in |m|::Status::OK
+}
+
+public machine finish(
+    link: @mutable |nic|::Interface,
+    op: @Operation,
+    received: u64,
+    now: u64
+) -> bool8 {
+    let account: |m|::Account = |api|::account(@mutable link.service, 2, now);
+    let revoked: bool8 = |api|::revoke(@mutable link.service, 2);
+    op.complete && op.sent && (!op.web || (op.omitted && op.recovered)) && account.high_water == 1 && account.written == op.request.size && account.read == received
+        && revoked && link.service.active == 0 && (|api|::ready(@mutable link.service, 2, op.handle, now).status in |m|::Status::Denied)
+}
+
+public machine step(
+    g: @|kernel|::Gate,
+    device: u64,
+    link: @mutable |nic|::Interface,
+    op: @mutable Operation,
+    reply: @mutable |channel|::Message,
+    now: u64
+) -> bool8
+    blocks?
+{
+    match blocks? |driver|::poll(g, device, @mutable link.frame) {
+        true -> {
+            let f: |frame|::Frame = |adapter|::capture(@link.frame);
+            _ = |sockets|::input(@mutable link.service, 1, @f, now, 30000);
+        },
+        false -> {}
+    };
+    mutable out: |frame|::Frame;
+    let event: |sockets|::Event = |sockets|::poll(@mutable link.service, @mutable out, now);
+    let data_frame: bool8 = op.web && op.sent && out.size >= 54 +| op.request.size && (event.status in |route|::Status::Sent);
+    let ok: bool8 = match {
+        out.size == 0 -> event.status in |route|::Status::Idle,
+        event.scope != 1 || event.handle.generation != op.handle.generation -> false,
+        data_frame && !op.omitted -> {
+            op.omitted = true;
+            true
+        },
+        _ -> {
+            |adapter|::publish(@mutable link.frame, @out);
+            let submitted: bool8 = blocks? |driver|::transmit(g, device, @link.frame, 20000);
+            match submitted && data_frame && op.omitted && !op.recovered && event.retry {
+                true -> {
+                    op.recovered = true;
+                    |clock|::report(g, "Network TCP recovered omitted GET\n");
+                },
+                false -> {}
+            };
+            submitted
+        }
+    };
+    ok && progress(@mutable link.service, op, reply, now)
+}
+
+machine progress(
+    s: @mutable |m|::Service,
+    op: @mutable Operation,
+    reply: @mutable |channel|::Message,
+    now: u64
+) -> bool8 {
+    let state: |m|::Ready = |api|::ready(s, 2, op.handle, now);
+    let n: u64 = op.request.size;
+    let ok: bool8 = match {
+        op.closing && (state.status in |m|::Status::Closed) -> {
+            op.complete = true;
+            true
+        },
+        !(state.status in |m|::Status::OK) -> false,
+        !op.sent && state.writable && n <= 1200 -> {
+            op.sent = |api|::write(s, 2, op.handle, @op.request.bytes[..n], now).count == n;
+            op.sent
+        },
+        !op.sent -> !state.readable,
+        op.closing -> true,
+        state.eof -> {
+            op.closing = |api|::shutdown(s, 2, op.handle, now);
+            op.closing
+        },
+        state.readable -> {
+            let result: |m|::Result = |api|::read(s, 2, op.handle, @mutable reply.bytes[..], now);
+            reply.size = result.count;
+            op.complete = !op.web;
+            (result.status in |m|::Status::OK) && result.count > 0 && result.count <= 1200
+        },
+        _ -> true
+    };
+    ok
+}

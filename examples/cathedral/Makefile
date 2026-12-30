@@ -57,7 +57,7 @@ stage:
 	sed -i -E 's/Gate(Low|High|Extra)Fields::KernelIssued/Gate\1::KernelIssued/g' \
 	    "$$runtime"/{kernel,arch/aarch64/kernel}.omg
 	git apply "$$NETWORK/examples/cathedral/runtime.patch"
-	for d in core/internet protocols/{ethernet,arp,ipv4,ipv6,icmp,udp,tcp,dhcp,ndp,dns,http} clients/{dhcp,dns} endpoints/tcp_window stack/{configuration,neighbor,pmtu,routing,transport} integrations/cathedral examples/cathedral; do
+	for d in core/internet protocols/{ethernet,arp,ipv4,ipv6,icmp,udp,tcp,dhcp,ndp,dns,http} clients/{dhcp,dns} endpoints/tcp_window stack/{configuration,neighbor,pmtu,routing,transport,sockets} integrations/cathedral examples/cathedral; do
 	    mkdir -p "$$stage/$$d"
 	    cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
 	done
@@ -66,15 +66,22 @@ stage:
 
 replay:
 	@inspect=build/inspect/inspect
-	for capture in allowed refused; do
+	for capture in allowed altered refused; do
 	    file="$(SAMPLE)/$$capture.pcap"
 	    timeout 10 "$$inspect" "$$file" --tsv arp.target_ip --where 'arp.operation=1 && arp.sender_ip=0.0.0.0' </dev/null >build/guest-probe.tsv
 	    printf 'packet\tarp.target_ip\n5\t167772687\n6\t167772687\n7\t167772687\n' | cmp - build/guest-probe.tsv
 	    timeout 10 "$$inspect" "$$file" --tsv dns.answer.a --where 'udp.checksum_status=2 && dns.qname=omega.invalid && dns.answer.a' </dev/null >build/guest-"$$capture".tsv
 	done
 	printf 'packet\tdns.answer.a\n11\t167772674\n' | cmp - build/guest-allowed.tsv
+	cmp build/guest-allowed.tsv build/guest-altered.tsv
 	printf 'packet\tdns.answer.a\n11\t167772681\n' | cmp - build/guest-refused.tsv
-	timeout 10 "$$inspect" $(SAMPLE)/allowed.pcap --follow 12 --http </dev/null >build/guest-http.jsonl
-	cmp $(SAMPLE)/follow.jsonl build/guest-http.jsonl
+	for capture in allowed altered; do
+	    file="$(SAMPLE)/$$capture.pcap"
+	    timeout 10 "$$inspect" "$$file" --follow 14 --full --http </dev/null >build/guest-"$$capture".jsonl
+	    cmp $(SAMPLE)/follow.jsonl build/guest-"$$capture".jsonl
+	    timeout 10 "$$inspect" "$$file" --follow 14 --object 1 </dev/null >build/guest-"$$capture".body
+	done
+	printf 'NET-HTTP%.0s' {1..1024} | cmp - build/guest-allowed.body
+	{ printf 'NET-HTTP%.0s' {1..1023}; printf 'NET-HTTX'; } | cmp - build/guest-altered.body
 	timeout 10 "$$inspect" $(SAMPLE)/refused.pcap --where tcp </dev/null >build/guest-denied.jsonl
 	test ! -s build/guest-denied.jsonl

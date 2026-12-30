@@ -16,6 +16,7 @@ public const PEER: u32 = 0x0a000202;
 public data Result [copy] {
     case Failed;
     case Refused;
+    case BadBody;
     case Verified;
 }
 
@@ -48,7 +49,7 @@ public machine run(
                 },
                 true -> {
                     |clock|::report(g, "Network DNS A answer matched\n");
-                    blocks? request(g, rx, tx, end, address, "GET /guest HTTP/1.1\r\nHost: omega.invalid:18181\r\nConnection: close\r\n\r\n")
+                    blocks? request(g, rx, tx, end, address, "GET /stream HTTP/1.1\r\nHost: omega.invalid:18181\r\nConnection: close\r\n\r\n")
                 }
             }
         }
@@ -69,21 +70,95 @@ machine request(
     mutable m: |channel|::Message;
     |be|::put32(@mutable m.bytes[..], 0, address);
     m.size = 4 +| bytes.length;
-    let received: bool8 = |slice|::copy_bytes_range(bytes, @mutable m.bytes[..], 0, 4, bytes.length) && (blocks? |page|::publish(g, tx, WEB, @m))
-        && (blocks? |page|::take_until(g, rx, WEB, end, @mutable m));
-    let n: u64 = m.size;
-    mutable parser: |http|::Stream;
-    mutable ack: [u64; 8];
-    ack[0] = WEB;
+    let sent: bool8 = |slice|::copy_bytes_range(bytes, @mutable m.bytes[..], 0, 4, bytes.length) && (blocks? |page|::publish(g, tx, WEB, @m));
+    mutable response: Response;
+    let complete: bool8 = sent && (blocks? receive(g, rx, tx, end, @mutable response, 64));
+    mutable record: [u64; 8];
     let result: Result = match {
-        !received || n == 0 || n > 1200 -> Result::Failed,
-        |http|::feed(@mutable parser, @m.bytes[..n], true) != |http|::OK || parser.message.consumed != n -> Result::Failed,
-        !|slice|::bytes_equal(@m.bytes[..n], "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nNET-HTTP") -> Result::Failed,
-        |kernel|::Kernel::send(g, tx, @ack, 64) != 64 -> Result::Failed,
+        !complete || response.pages < 7 -> Result::Failed,
+        (blocks? |kernel|::Kernel::ipc_receive_until(g, rx, @mutable record, end)) != 64 -> Result::Failed,
+        record[0] != WEB || record[1] != response.size || record[2] != response.pages -> Result::Failed,
+        !valid(@response) -> {
+            |clock|::report(g, "Network HTTP content refused\n");
+            Result::BadBody
+        },
         _ -> {
-            |clock|::report(g, "Network HTTP response verified\n");
+            |clock|::report(g, "Network HTTP 8192-byte response verified\n");
             Result::Verified
         }
     };
     result
+}
+
+data Response {
+    parser: |http|::Stream;
+    bytes: [u8; 8448];
+    size: u64;
+    pages: u64;
+}
+
+machine receive(
+    g: @|kernel|::Gate,
+    rx: u64,
+    tx: u64,
+    end: u64,
+    response: @mutable Response,
+    left: u64
+) -> bool8
+    blocks?
+    terminates by left
+{
+    mutable m: |channel|::Message;
+    let got: bool8 = left > 0 && (blocks? |page|::take_until(g, rx, WEB, end, @mutable m));
+    let size: u64 = response.size +| m.size;
+    let ok: bool8 = got && m.size > 0 && m.size <= 1200 && size <= 8448 && |slice|::copy_bytes_range(
+        @m.bytes[..],
+        @mutable response.bytes[..],
+        0,
+        response.size,
+        m.size
+    );
+    let state: u8 = match ok && size <= 8448 {
+        true -> |http|::feed(@mutable response.parser, @response.bytes[..size], false),
+        false -> 0
+    };
+    response.size = size;
+    response.pages = response.pages +| 1;
+    mutable ack: [u64; 8];
+    ack[0] = WEB;
+    ack[1] = size;
+    ack[2] = response.pages;
+    let consumed: bool8 = ok && (state == |http|::SHORT || state == |http|::OK) && |kernel|::Kernel::send(g, tx, @ack, 64) == 64;
+    transition {
+        !consumed || left == 0 -> false,
+        state == |http|::OK -> true,
+        _ -> blocks? receive(g, rx, tx, end, response, left - 1)
+    }
+}
+
+machine valid(
+    r: @Response
+) -> bool8 {
+    let n: u64 = r.size;
+    let head: u64 = r.parser.message.header_length;
+    n <= 8448 && head <= n && n - head == 8192 && r.parser.message.consumed == n && r.parser.message.is_response && r.parser.message.status_code == 200
+        && r.parser.message.has_length && r.parser.message.body_length == 8192 && |slice|::bytes_equal(
+        @r.bytes[..head],
+        "HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n"
+    ) && body(@r.bytes[head..n], 0)
+
+    machine body(
+        bytes: @[u8],
+        i: u64
+    ) -> bool8
+        requires i <= bytes.length
+        terminates by bytes.length - i
+    {
+        let pattern: [u8; 8] = [78, 69, 84, 45, 72, 84, 84, 80];
+        transition {
+            i == bytes.length -> true,
+            bytes[i] != pattern[i & 7] -> false,
+            _ -> body(bytes, i + 1)
+        }
+    }
 }

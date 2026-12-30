@@ -7,6 +7,12 @@ the first segment carrying the reply. A current Omega server accepts one
 loopback connection and uses [Network's HTTP parser](../../protocols/http)
 to recognize the request. Both endpoints must complete their checks.
 
+For [the current-kernel guest](../../examples/cathedral/), this peer also
+accepts the exact `GET /stream` fixture and sends a fixed 8192-byte body
+consisting of 1024 copies of `NET-HTTP`. The optional `--alter` mode only
+accepts this second request and changes the last byte to `X` without
+changing the HTTP status, length or FIN. The guest must reject it.
+
 ## Replay without booting
 
 [exchange.pcap](exchange.pcap) is an Ethernet filter dump from QEMU
