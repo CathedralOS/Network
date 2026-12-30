@@ -2,7 +2,8 @@
 
 Use [client.omg](client.omg) on a worker with an authenticated channel
 to a provider that grants access to an entire TCP service. A single
-session can issue several GETs without re-opening the socket. The
+session can issue several GETs and [binary PUTs](#send-a-binary-put) on
+one socket. The
 [guest example](../../../examples/resources/) follows a manifest and
 loads a stylesheet and badge while a second task fetches an asset. The
 [gallery](../../../examples/gallery/) splits send and receive when its
@@ -13,7 +14,7 @@ application cannot accept the next image.
 The provider controls the connection address, source and destination
 ports, send limit and expiration with a [stream permit](../streams/).
 The application supplies the separate canonical origin it trusts for
-the authorized service. Its [GET policy](../../../clients/http/) checks
+the authorized service. Its [request policy](../../../clients/http/) checks
 every target against that origin. Neither party infers authority from a
 URL or an HTTP response. A raw stream grant lets its holder send other
 bytes to that service. For a grant restricted to a particular path or
@@ -49,6 +50,37 @@ kernel binding and imports shown in the [guest Build](../../../examples/resource
    provider can revoke its permit at any time. There is no concurrent
    use of one client structure. Cancellation discards local work
    without sending a reset.
+
+## Send a binary PUT
+
+Open the session exactly as above. Pass the gate, session, absolute URL,
+immutable payload and a separate mutable response body to
+`put_when_ready`. An admitted request has a fixed 1–16,384-byte body.
+The [header](../../../clients/http/#upload-a-binary-body) uses a 4608-byte
+scratch buffer. The caller keeps the payload stable through return.
+
+A broker WRITE charges its entire offered page even when TCP accepts
+only a prefix. For each body chunk the client first sends a 12-byte
+readiness request. With write credit it offers at most 512 bytes. It
+advances over the confirmed prefix only. A stalled writer waits one tick
+before probing again. The deadline covers both header and body. Each
+phase has its own maximum of 4,097 attempts. A readable or closed stream
+during a body probe aborts the upload, cancels the session and reports
+`Disconnected` or `Expired`. An early HTTP status is unavailable to this
+caller. Check the [413 capture](../../../examples/resources/upload/) to
+see what a peer can report independently.
+
+Inspect `session.upload` for the last admitted PUT, including after
+transport failure. `probes` counts readiness calls. `writes` and
+`offered` count calls and bytes submitted to the stream client.
+`queued` and `partial` count acknowledged bytes and short writes.
+These counters exclude headers. They cannot establish remote delivery
+or rule out an unconfirmed write. A local denial leaves the prior
+counters unchanged.
+
+Only `Received` makes the response status and body prefix usable. Decide
+whether that status permits further requests. The [example](../../../examples/resources/upload.omg)
+uses a GET after 201 and cancels after 409.
 
 ## Application backpressure
 
