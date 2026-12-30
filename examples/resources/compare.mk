@@ -3,7 +3,7 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
 .DEFAULT_GOAL := sample
-.PHONY: sample compare
+.PHONY: sample compare check
 ROUNDS ?= 4
 IP_VERSION ?= 4
 NGINX_BIN ?= nginx
@@ -73,9 +73,63 @@ sample:
 	    $(measure)
 	done
 
+define count_turns
+awk -v build="$$build" '
+    BEGIN {
+        waits="-\t-\t-\t-\t-\t-\t-"
+        reads=waits "\t-\t-"
+    }
+    /^Network resource waits / {
+        for (field=4;field<=NF;field++) if ($$field !~ /^[0-9]+$$/) exit 1
+        if (++seen_waits!=1 || NF!=10 || $$4<=0 || $$5<=0 || $$6<=0 || $$7<$$8 || $$8<=0) exit 1
+        overlap=$$8
+        asset_calls=$$9
+        page_calls=$$10
+        waits=$$4 "\t" $$5 "\t" $$6 "\t" $$7 "\t" $$8 "\t" $$9 "\t" $$10
+    }
+    /^Network resource reads / {
+        for (field=4;field<=NF;field++) if ($$field !~ /^[0-9]+$$/) exit 1
+        if (++seen_reads!=1 || NF!=12 || $$4!=$$5+$$6 || $$7!=$$8+$$9 || $$4<1) exit 1
+        if ($$10>$$11 || $$10>$$12 || ($$12>0 && !$$7)) exit 1
+        asset_waiting=$$11
+        page_waiting=$$12
+        reads=$$4 "\t" $$5 "\t" $$6 "\t" $$7 "\t" $$8 "\t" $$9 "\t" $$10 "\t" $$11 "\t" $$12
+    }
+    END {
+        if (!seen_waits && (seen_reads || build=="candidate")) exit 1
+        # A held request can cover the whole overlap.
+        if (seen_waits && (asset_calls+asset_waiting<1 || page_calls+page_waiting<1)) exit 1
+        if (asset_calls+asset_waiting>overlap || page_calls+page_waiting>overlap) exit 1
+        print waits "\t" reads
+    }'
+endef
+
+# Synthetic turns. The asset worker can wait on one read during the
+# entire overlap. Both workers must receive service in at least one turn.
+check:
+	@build=candidate
+	waits='Network resource waits 739 41 2 465 16 0 4'
+	reads='Network resource reads 30 1 29 0 0 0 0'
+	printf '%s\n%s\n' "$$waits" "$$reads 16 0" | $(count_turns) >/dev/null
+	reject() {
+	    if printf '%s\n' "$$@" | $(count_turns) >/dev/null; then
+	        echo "Accepted invalid service counters" >&2
+	        exit 1
+	    fi
+	}
+	reject "$$waits"
+	reject "$$waits" "$$reads 0 0"
+	reject "$$waits" "$$reads 17 0"
+	reject "$$waits" "$$reads 1 0" "$$reads 1 0"
+	reject "$$waits" 'Network resource reads 30 1 28 0 0 0 0 16 0'
+	reject "$$waits" 'Network resource reads 30 1 29 0 0 0 1 16 0'
+	reject 'Network resource waits 739 41 2 465 16 1 0'
+	reject 'Network resource waits 739 41 2 465 16 bad 1'
+
 # Both inputs must come from trusted guest builds for the selected family.
-compare:
+compare: check
 	@export LC_ALL=C
+	test "$${DELAY_MANIFEST:-0}" = 0
 	case "$(ROUNDS)" in 3|4|5|6|7) ;; *) exit 1;; esac
 	case "$$IP_VERSION" in 4|6) ;; *) exit 1;; esac
 	case "$$LAB" in /*) ;; *) exit 1;; esac
@@ -111,7 +165,15 @@ compare:
 	    tshark --version
 	    sha256sum "$$NETWORK/build/inspect/inspect" "$$NETWORK/examples/sharing/tap.mk" "$$NETWORK/examples/resources/"{peer,compare}.mk
 	} >"$$out/tools.txt"
-	printf 'round\tbuild\tmode\tcpu_us\telapsed_us\tmanifest_ack_us\tidle_samples\tmax_idle_ack_us\tmanifest_total_us\tasset_total_us\tpage_close_us\tquiet_samples\tmax_quiet_ack_us\tnetwork_total_us\tpage_syn_ack_us\ttimers\tipc\tmax_ticks\tturns\toverlap\tasset_calls\tpage_calls\n' >"$$out/times.tsv"
+	{
+	    printf 'round\tbuild\tmode\tcpu_us\telapsed_us\t'
+	    printf 'manifest_ack_us\tidle_samples\tmax_idle_ack_us\tmanifest_total_us\tasset_total_us\tpage_close_us\t'
+	    printf 'quiet_samples\tmax_quiet_ack_us\tnetwork_total_us\tpage_syn_ack_us\t'
+	    printf 'timers\tipc\tmax_ticks\tturns\toverlap\tasset_calls\tpage_calls\t'
+	    printf 'asset_deferred\tasset_resumed\tasset_timeout\tpage_deferred\tpage_resumed\tpage_timeout\t'
+	    printf 'read_overlap\tasset_waiting\tpage_waiting\t'
+	    printf 'supervisor_cpu_us\tsupervisor_elapsed_us\tasset_cpu_us\tasset_elapsed_us\n'
+	} >"$$out/times.tsv"
 	for ((round=1;round<=$(ROUNDS);round++)); do
 	    order='baseline candidate'
 	    if ((round%2==0)); then order='candidate baseline'; fi
@@ -128,17 +190,15 @@ compare:
 	            packets="$$run/$$mode/times.tsv"
 	            costs=$$(awk '$$1==1 {print $$2 "\t" $$3}' "$$run/$$mode/observed.costs")
 	            test -n "$$costs"
+	            clients=$$(awk '
+	                $$1==0 {supervisor=$$2 "\t" $$3}
+	                $$1==2 {asset=$$2 "\t" $$3}
+	                END {if (!supervisor || !asset) exit 1; print supervisor "\t" asset}
+	            ' "$$run/$$mode/observed.costs")
 	            $(measure) >"$$run/$$mode/latency.tsv"
 	            times=$$(cat "$$run/$$mode/latency.tsv")
-	            waits=$$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' - - - - - - -)
-	            if test "$$build" = candidate; then
-	                waits=$$(awk '/^Network resource waits / {
-	                    if (NF!=10 || $$4<=0 || $$5<=0 || $$6<=0 || $$7<$$8 || $$8<=0 || $$9<=0 || $$10<=0) exit 1
-	                    print $$4 "\t" $$5 "\t" $$6 "\t" $$7 "\t" $$8 "\t" $$9 "\t" $$10
-	                    found++
-	                } END {if (found!=1) exit 1}' "$$run/$$mode.log")
-	            fi
-	            printf '%d\t%s\t%s\t%s\t%s\t%s\n' "$$round" "$$build" "$$mode" "$$costs" "$$times" "$$waits" | tee -a "$$out/times.tsv"
+	            counters=$$($(count_turns) "$$run/$$mode.log")
+	            printf '%d\t%s\t%s\t%s\t%s\t%s\t%s\n' "$$round" "$$build" "$$mode" "$$costs" "$$times" "$$counters" "$$clients" | tee -a "$$out/times.tsv"
 	        done
 	    done
 	done

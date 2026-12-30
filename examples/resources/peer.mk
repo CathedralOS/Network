@@ -11,6 +11,7 @@ prepare:
 	printf 'body { color: blue }' >site/theme.css
 	printf '<svg><title>blue</title></svg>' >site/badge.svg
 	if test "$$MODE" = encoded; then : >site/encoded; fi
+	if test "$$MODE" = resources && test "$${DELAY_MANIFEST:-0}" = 1; then : >site/delayed; fi
 
 # The two modes differ after the first manifest. A cancelled broker
 # flow has no FIN, so only its observed prefix is available to inspect.
@@ -138,6 +139,16 @@ verify:
 	    print $$4,$$5,$$6,$$7,$$8,$$9,$$10
 	} END {exit bad || !seen[0] || !seen[1] || !seen[2]}' "$$mode.log" | sort >"$$out.costs"
 	cat "$$out.costs"
+	# The delayed manifest leaves both workers waiting for body bytes.
+	# Require each wait to terminate and each response to make progress.
+	if test "$$mode" = resources && test "$${DELAY_MANIFEST:-0}" = 1; then
+	    test -f "$$mode/site/delayed"
+	    awk '/^Network resource reads / {
+	        if (NF!=12 || $$10>$$11 || $$10>$$12 || $$4!=$$5+$$6 || $$7!=$$8+$$9 || $$5<1 || $$6<1 || $$8<1 || $$9<1 || $$10<1) exit 1
+	        found++
+	    } END {if (found!=1) exit 1}' "$$mode.log"
+	    echo 'PASS: overlapping reads, separate timeouts and delivery to both owners'
+	fi
 	grep -aq 'Network reader has no device' "$$mode.log"
 	grep -aq 'Network supervisor has no device' "$$mode.log"
 	grep -aq 'Network concurrent HTTP asset verified' "$$mode.log"
@@ -179,6 +190,7 @@ replay:
 	    done
 	done
 	replay 4 resources delayed-4
+	replay 6 resources pending-6
 	# In this refusal the Linux peer repeated SYN+ACK before data.
 	replay 6 encoded retry-6
 	test "$$(cat build/retry-6.retries)" = '0 1'
