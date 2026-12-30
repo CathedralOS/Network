@@ -166,3 +166,115 @@ machine binary_budget()
     stream.fragments = 255;
     check(|msg|::receive(@mutable stream, @last[..], false).status == |ws|::OK);
 }
+
+machine split_everywhere()
+    satisfies WebSocketTests::run
+{
+    // RFC 6455 section 5.7, every boundary in the masked Hello frame.
+    let sample: [u8; 11] = [
+        0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58
+    ];
+    let h: |ws|::Frame = |ws|::read_header(@sample[..6], true);
+    check(h.status == |ws|::OK && h.consumed == 0 && h.mask == 0x37fa213d && h.length == 5);
+    check(split(@sample[..], 0));
+    mutable c: |msg|::Cursor;
+    check(|msg|::read(@mutable c, @sample[..3], true).event.status == |ws|::SHORT);
+    check(|msg|::read(@mutable c, @sample[3..], false).event.status == |ws|::INVALID);
+    check(|msg|::read(@mutable c, @sample[3..], true).event.status == |ws|::INVALID);
+}
+
+machine split(
+    sample: @[u8],
+    i: u64
+) -> bool8
+    terminates by sample.length -| i
+{
+    let ok: bool8 = match i < sample.length {
+        false -> true,
+        true -> {
+            mutable c: |msg|::Cursor;
+            let a: |msg|::Step = |msg|::read(@mutable c, @sample[..i], true);
+            let b: |msg|::Step = |msg|::read(@mutable c, @sample[i..], true);
+            a.consumed == i && a.event.status == |ws|::SHORT && b.consumed == sample.length - i && b.event.status == |ws|::OK && b.event.frame.consumed == sample.length
+                && b.event.frame.mask == 0x37fa213d && b.event.complete && c.size == 0
+        }
+    };
+    transition {
+        !ok || i >= sample.length -> ok,
+        _ -> split(sample, i + 1)
+    }
+}
+
+machine split_text_and_close()
+    satisfies WebSocketTests::run
+{
+    // A UTF-8 scalar crosses a frame boundary and a ping. The transport
+    // additionally splits the last continuation and close code.
+    let data: [u8; 15] = [1, 1, 0xe2, 137, 0, 128, 2, 0x82, 0xac, 136, 4, 3, 232, 79, 75];
+    mutable c: |msg|::Cursor;
+    let first: |msg|::Step = |msg|::read(@mutable c, @data[..], false);
+    check(first.consumed == 3 && first.event.status == |ws|::OK && !first.event.complete && c.stream.pending == 2);
+    check(|msg|::read(@mutable c, @data[3..], false).event.opcode == 9 && c.stream.pending == 2);
+    check(|msg|::read(@mutable c, @data[5..8], false).event.status == |ws|::SHORT && c.stream.pending == 2);
+    let last: |msg|::Step = |msg|::read(@mutable c, @data[8..], false);
+    check(last.consumed == 1 && last.event.complete && last.event.message_offset == 1 && last.event.opcode == 1 && last.event.frame.opcode == 0);
+    check(|msg|::read(@mutable c, @data[9..12], false).event.status == |ws|::SHORT && !c.stream.closed);
+    let close: |msg|::Step = |msg|::read(@mutable c, @data[12..], false);
+    check(close.consumed == 3 && close.event.close_code == 1000 && c.stream.closed);
+    check(|msg|::read(@mutable c, @data[..3], false).event.status == |ws|::INVALID);
+}
+
+machine split_masked_utf8()
+    satisfies WebSocketTests::run
+{
+    // EUR sign and exclamation point masked with aa 55 11 22.
+    let data: [u8; 10] = [129, 132, 170, 85, 17, 34, 72, 215, 189, 3];
+    mutable c: |msg|::Cursor;
+    check(|msg|::read(@mutable c, @data[..7], true).event.status == |ws|::SHORT);
+    check(|msg|::read(@mutable c, @data[7..8], true).event.status == |ws|::SHORT);
+    let last: |msg|::Step = |msg|::read(@mutable c, @data[8..], true);
+    check(last.event.status == |ws|::OK && last.event.complete && last.consumed == 2);
+}
+
+machine split_invalid()
+    satisfies WebSocketTests::run
+{
+    mutable c: |msg|::Cursor;
+    let bad: [u8; 5] = [129, 3, 0xed, 0xa0, 0x80];
+    check(|msg|::read(@mutable c, @bad[..3], false).event.status == |ws|::SHORT);
+    check(|msg|::read(@mutable c, @bad[3..4], false).event.status == |ws|::INVALID);
+    check(c.stream.pending == 0 && c.stream.length == 0);
+    mutable d: |msg|::Cursor;
+    let bad_close: [u8; 4] = [136, 2, 3, 237];
+    check(|msg|::read(@mutable d, @bad_close[..3], false).event.status == |ws|::SHORT);
+    check(|msg|::read(@mutable d, @bad_close[3..], false).event.status == |ws|::INVALID && !d.stream.closed);
+}
+
+machine maximum_frame()
+    satisfies WebSocketTests::run
+{
+    // Stream exactly 1 MiB in sixteen chunks with one reusable buffer.
+    let h: [u8; 10] = [130, 127, 0, 0, 0, 0, 0, 16, 0, 0];
+    mutable c: |msg|::Cursor;
+    mutable piece: [u8; 65536];
+    check(|msg|::read(@mutable c, @h[..8], false).event.status == |ws|::SHORT);
+    check(|msg|::read(@mutable c, @h[8..], false).event.status == |ws|::SHORT);
+    check(chunks(@mutable c, @piece[..], 16));
+}
+
+machine chunks(
+    c: @mutable |msg|::Cursor,
+    bytes: @[u8],
+    count: u8
+) -> bool8
+    terminates by count
+{
+    let step: |msg|::Step = |msg|::read(c, bytes, false);
+    let event: |msg|::Event = step.event;
+    transition {
+        count == 0 || step.consumed != 65536 -> false,
+        count == 1 -> event.status == |ws|::OK && event.frame.consumed == 1048586 && event.complete,
+        event.status != |ws|::SHORT -> false,
+        _ -> chunks(c, bytes, count - 1)
+    }
+}

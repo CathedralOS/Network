@@ -14,6 +14,29 @@ Use a zero-initialized `messages.omg` Stream per direction and call `receive(@mu
 
 Ping and pong yield separate complete control events while preserving partial data. The caller sends any required replies. A close event reports a status code or zero for no code, checks the reason text and ends that receive stream. The peer direction has independent state.
 
+## Incremental input
+
+Use a zero-initialized `messages.Cursor` per sender when keeping an entire
+frame would be costly. Call `read(@mutable cursor, fresh, from_client)`
+and advance by `step.consumed` in this slice. Keep the direction constant.
+
+- On `SHORT`, supply only new bytes. The cursor keeps a header of at
+  most 14 bytes, mask position, partial close code, UTF-8 validation
+  and message state. It retains no application payload.
+- On `OK`, process `step.event`. Its `frame.consumed` counts **all**
+  bytes of this frame across calls. Feed any remaining suffix separately.
+  Frame offsets start at the original header. They cannot index the
+  current slice alone when a frame spans inputs.
+- Any other status stops this cursor. A failed or incomplete frame
+  leaves the committed `cursor.stream` unchanged. At end of input,
+  `cursor.size != 0` indicates an unfinished frame and
+  `cursor.stream.opcode != 0` indicates a fragmented message in progress.
+
+For a header alone use `wire.read_header`. On `OK`, `offset` is the full
+header size, including the mask key if present. Payload availability
+is unknown and `consumed` remains zero. Use `wire.decode` or
+`messages.receive` for contiguous payload access.
+
 ## Profile and tests
 
 - RFC 6455 §§5–8. Check masking direction, canonical lengths, high length bit, opcode, final control frames, the 125-byte control limit, continuation ordering and UTF-8 across fragments. Reserved extension bits return UNSUPPORTED. Reserved opcodes and malformed frames return INVALID.

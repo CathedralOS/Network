@@ -22,112 +22,232 @@ public data Event [copy] {
     close_code: u16;
 }
 
+// At most one frame header and incremental UTF-8 state. The committed
+// message state advances only on a complete, valid frame.
+public data Cursor {
+    stream: Stream;
+    header: [u8; 14];
+    size: u64;
+    seen: u64;
+    text: |utf8|::Cursor;
+    code: u16;
+    stopped: u8;
+    client: bool8;
+    bound: bool8;
+}
+
+public data Step [copy] {
+    consumed: u64;
+    event: Event;
+}
+
 public machine receive(
     stream: @mutable Stream,
     bytes: @[u8],
     from_client: bool8
 ) -> Event {
-    let frame: |ws|::Frame = |ws|::decode(bytes, from_client);
-    mutable event: Event;
-    event.frame = frame;
-    event.opcode = frame.opcode;
-    event.status = match {
-        stream.closed -> |ws|::INVALID,
-        frame.status != |ws|::OK -> frame.status,
-        frame.opcode >= |ws|::CLOSE -> control(stream, bytes, frame, @mutable event),
-        _ -> part(stream, bytes, frame, @mutable event)
+    let f: |ws|::Frame = |ws|::decode(bytes, from_client);
+    let start: u64 = f.offset;
+    let end: u64 = f.consumed;
+    let event: Event = match {
+        stream.closed -> Event { frame: f, opcode: f.opcode, status: |ws|::INVALID, .. },
+        f.status != |ws|::OK -> Event { frame: f, opcode: f.opcode, status: f.status, .. },
+        start > end || end > bytes.length -> Event { status: |ws|::INVALID, .. },
+        _ -> {
+            mutable c: Cursor;
+            c.stream = $stream;
+            let e: Event = payload(@mutable c, f, @bytes[start..end]);
+            match e.status == |ws|::OK {
+                true -> {
+                    $stream = c.stream;
+                },
+                false -> {}
+            };
+            e
+        }
     };
     event
 }
 
-machine control(
-    stream: @mutable Stream,
+// Supply fresh bytes only. Step.consumed is relative to this input.
+// Event.frame.consumed covers the whole frame across all prior calls.
+public machine read(
+    c: @mutable Cursor,
     bytes: @[u8],
-    frame: |ws|::Frame,
-    event: @mutable Event
-) -> u8 {
-    let code: u16 = ((|ws|::octet(bytes, frame, 0) as u16) << 8) | (|ws|::octet(bytes, frame, 1) as u16);
-    let allowed: bool8 = (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) || (code >= 3000 && code <= 4999);
-    mutable reason: Stream;
-    let outcome: u8 = match {
-        frame.opcode != |ws|::CLOSE -> |ws|::OK,
-        frame.length == 0 -> |ws|::OK,
-        !allowed -> |ws|::INVALID,
-        !text(@mutable reason, bytes, frame, 2) || reason.pending != 0 -> |ws|::INVALID,
+    from_client: bool8
+) -> Step {
+    let step: Step = match {
+        c.stopped != 0 -> Step { event: Event { status: c.stopped,.. }, .. },
+        c.stream.closed || (c.bound && c.client != from_client) -> Step { event: Event { status: |ws|::INVALID,.. }, .. },
         _ -> {
-            event.close_code = code;
-            |ws|::OK
+            c.bound = true;
+            c.client = from_client;
+            let before: u64 = c.size;
+            let f: |ws|::Frame = prefix(c, bytes, 0);
+            let pos: u64 = c.size -| before;
+            let available: u64 = bytes.length -| pos;
+            let need: u64 = f.length -| c.seen;
+            let n: u64 = match available < need {
+                true -> available,
+                false -> need
+            };
+            let stop: u64 = pos +| n;
+            match {
+                f.status != |ws|::OK -> Step { consumed: pos, event: Event { status: f.status,.. } },
+                pos > stop || stop > bytes.length || c.seen > f.length -> Step { event: Event { status: |ws|::INVALID,.. }, .. },
+                _ -> {
+                    let e: Event = payload(c, f, @bytes[pos..stop]);
+                    Step { consumed: stop, event: e }
+                }
+            }
         }
     };
-    event.complete = outcome == |ws|::OK;
-    stream.closed = event.complete && frame.opcode == |ws|::CLOSE;
-    outcome
-}
-
-machine part(
-    stream: @mutable Stream,
-    bytes: @[u8],
-    frame: |ws|::Frame,
-    event: @mutable Event
-) -> u8 {
-    let continuing: bool8 = frame.opcode == |ws|::CONTINUATION;
-    let started: bool8 = stream.opcode != 0;
-    mutable next: Stream = $stream;
-    next.opcode = match continuing {
-        true -> stream.opcode,
-        false -> frame.opcode
-    };
-    let outcome: u8 = match {
-        continuing != started -> |ws|::INVALID,
-        stream.fragments >= 256 || frame.length > |ws|::MAX_PAYLOAD -| stream.length -> |ws|::LIMIT,
-        next.opcode == |ws|::TEXT && !text(@mutable next, bytes, frame, 0) -> |ws|::INVALID,
-        frame.final && next.pending != 0 -> |ws|::INVALID,
+    match step.event.status {
+        |ws|::OK -> {
+            c.size = 0;
+            c.seen = 0;
+            c.code = 0;
+        },
+        |ws|::SHORT -> {},
         _ -> {
-            event.message_offset = stream.length;
-            event.opcode = next.opcode;
-            event.complete = frame.final;
-            next.opcode = match frame.final {
-                true -> 0,
-                false -> next.opcode
-            };
-            next.fragments = match frame.final {
-                true -> 0,
-                false -> stream.fragments +| 1
-            };
-            next.length = match frame.final {
-                true -> 0,
-                false -> stream.length +| frame.length
-            };
-            $stream = next;
-            |ws|::OK
+            c.stopped = step.event.status;
         }
     };
-    outcome
+    step
 }
 
-// RFC 3629. The next continuation interval excludes overlong encodings,
-// surrogate code points and values beyond U+10FFFF. Keep it across frames.
-machine text(
-    stream: @mutable Stream,
+machine prefix(
+    c: @mutable Cursor,
     bytes: @[u8],
-    frame: |ws|::Frame,
+    i: u64
+) -> |ws|::Frame
+    terminates by 14u64 -| i
+{
+    let n: u64 = c.size;
+    let f: |ws|::Frame = match n <= 14 {
+        true -> |ws|::read_header(@c.header[..n], c.client),
+        false -> |ws|::Frame { status: |ws|::INVALID, .. }
+    };
+    let copy: bool8 = f.status == |ws|::SHORT && i < bytes.length && i < 14 && n < 14;
+    match copy && i < bytes.length && n < 14 {
+        true -> {
+            c.header[n] = bytes[i];
+            c.size = n + 1;
+        },
+        false -> {}
+    };
+    transition {
+        !copy || i >= 14 -> f,
+        _ -> prefix(c, bytes, i + 1)
+    }
+}
+
+machine payload(
+    c: @mutable Cursor,
+    f: |ws|::Frame,
+    bytes: @[u8]
+) -> Event {
+    let continuation: bool8 = f.opcode == |ws|::CONTINUATION;
+    let data: bool8 = f.opcode < |ws|::CLOSE;
+    let opcode: u8 = match continuation {
+        true -> c.stream.opcode,
+        false -> f.opcode
+    };
+    let close: bool8 = opcode == |ws|::CLOSE;
+    let end: u64 = c.seen +| bytes.length;
+    match c.seen == 0 {
+        true -> {
+            c.text = match continuation {
+                true -> |utf8|::Cursor {
+                        pending: c.stream.pending,
+                        lower: c.stream.lower,
+                        upper: c.stream.upper
+                    },
+                false -> |utf8|::Cursor { .. }
+            };
+        },
+        false -> {}
+    };
+    let status: u8 = match {
+        data && continuation != (c.stream.opcode != 0) -> |ws|::INVALID,
+        data && (c.stream.fragments >= 256 || f.length >|ws|::MAX_PAYLOAD -| c.stream.length) -> |ws|::LIMIT,
+        (opcode == |ws|::TEXT || close) && !validate(c, bytes, f.mask, close, 0) -> |ws|::INVALID,
+        end < f.length -> |ws|::SHORT,
+        end != f.length || (f.final && c.text.pending != 0) -> |ws|::INVALID,
+        close && f.length != 0 && !allowed(c.code) -> |ws|::INVALID,
+        _ -> |ws|::OK
+    };
+    c.seen = end;
+    mutable event: Event;
+    event.frame = f;
+    event.status = status;
+    event.opcode = opcode;
+    match status == |ws|::OK {
+        true -> {
+            event.frame.consumed = f.offset +| f.length;
+            event.complete = f.final;
+            match {
+                data -> {
+                    event.message_offset = c.stream.length;
+                    c.stream.opcode = match f.final {
+                        true -> 0,
+                        false -> opcode
+                    };
+                    c.stream.fragments = match f.final {
+                        true -> 0,
+                        false -> c.stream.fragments +| 1
+                    };
+                    c.stream.length = match f.final {
+                        true -> 0,
+                        false -> c.stream.length +| f.length
+                    };
+                    c.stream.pending = c.text.pending;
+                    c.stream.lower = c.text.lower;
+                    c.stream.upper = c.text.upper;
+                },
+                close -> {
+                    event.close_code = c.code;
+                    c.stream.closed = true;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    event
+}
+
+machine allowed(
+    code: u16
+) -> bool8 {
+    (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) || (code >= 3000 && code <= 4999)
+}
+
+machine validate(
+    c: @mutable Cursor,
+    bytes: @[u8],
+    mask: u32,
+    close: bool8,
     i: u64
 ) -> bool8
-    terminates by frame.length -| i
+    terminates by bytes.length -| i
 {
-    let c: u8 = |ws|::octet(bytes, frame, i);
-    mutable cursor: |utf8|::Cursor = |utf8|::Cursor {
-        pending: stream.pending,
-        lower: stream.lower,
-        upper: stream.upper
+    let pos: u64 = c.seen +| i;
+    let ok: bool8 = match i < bytes.length {
+        true -> {
+            let b: u8 = bytes[i] ^ |ws|::key(mask, pos);
+            match {
+                close && pos < 2 -> {
+                    c.code = ((c.code & 255) << 8) | (b as u16);
+                    true
+                },
+                _ -> |utf8|::accept(@mutable c.text, b)
+            }
+        },
+        false -> true
     };
-    let accepted: bool8 = i >= frame.length || |utf8|::accept(@mutable cursor, c);
-    stream.pending = cursor.pending;
-    stream.lower = cursor.lower;
-    stream.upper = cursor.upper;
     transition {
-        i >= frame.length -> true,
-        !accepted -> false,
-        _ -> text(stream, bytes, frame, i + 1)
+        !ok || i >= bytes.length -> ok,
+        _ -> validate(c, bytes, mask, close, i + 1)
     }
 }
