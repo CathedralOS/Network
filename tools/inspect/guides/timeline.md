@@ -46,6 +46,8 @@ clock or address alone cannot link independent connections. Use the
 | `web` | TCP | [HTTP/1.1 and HTTP/2](web.md) requests and response headers |
 | `tls` | TCP | [TLS records and cleartext handshake evidence](events.md) |
 | `quic` | UDP | [Long headers](quic.md), including coalesced headers |
+| `mqtt` | TCP | [MQTT 3.1.1](events.md#query-mqtt-311-across-conversations) controls and reply links |
+| `mqtt5` | TCP | [MQTT 5](events.md#query-mqtt-5) controls, property metadata and reply links |
 | `resp` | TCP | [RESP2](resp.md) command and reply structure |
 | `git` | TCP | [Git v2](git.md) packet lines |
 
@@ -55,6 +57,21 @@ the same datagrams and returns exit 2. Use decimal ports 1 to 65535
 without leading zeros. The same profile can have several ports. If
 both endpoint ports match a binding, the packet increments
 `ambiguous_ports` and produces no event.
+
+Choose the MQTT level sent in CONNECT. A mismatch counts as unsupported
+and prevents decoding broker replies on that connection. To see guest
+name resolution, both broker connections and the QoS 2 exchange together,
+use the [MQTT guest trace](../../../examples/streams/mqtt/).
+
+```sh
+gzip -dc examples/streams/mqtt/exchange-6.pcap.gz |
+  build/inspect/inspect /dev/stdin --timeline dns:53,mqtt5:1883
+```
+
+The 22 MQTT controls retain request and response packet references.
+Topic names, client identifiers and message bodies stay out of the report.
+The summary counts CONNECT and PUBLISH packets across both MQTT profiles,
+including any topic alias limits.
 
 `--where` accepts packet and flow fields. For TCP it evaluates the
 frame completing each message. The predicate always sees the original
@@ -88,10 +105,10 @@ Pressure returns exit 4 with `exhausted=1` in the summary when available.
 Earlier rows can already have reached stdout. Check the exit code
 and the terminal counts before relying on completeness.
 
-A Linux x86-64 build reserved about 81 MiB of address space while
-waiting for a pipe. GNU time measured 3,252 KiB peak resident memory
+A Linux x86-64 build reserved about 88 MiB of address space while
+waiting for a pipe. GNU time measured 3,380 KiB peak resident memory
 on the six-service capture and 21,172 KiB on the 4,097-flow test.
 These are single runs. More active decoders can touch more pages.
 
-Run `make -f tests/differential/Makefile timeline` for the
+Run `make -f tests/differential/Makefile timeline timeline-mqtt` for the
 [guest and peer comparisons](../../../tests/differential/timeline.mk).

@@ -49,3 +49,31 @@ timeline:
 	  rc=0; timeout 10 $(INSPECT) $(TIMELINE)/controls --timeline $$options >$(TIMELINE)/refused 2>/dev/null || rc=$$?; \
 	  test "$$rc" = 2 && test ! -s $(TIMELINE)/refused; \
 	done
+
+# Join a guest MQTT 5 session and an MQTT 3.1.1 session on separate
+# ports. Both levels use the same decoder and independent connection state.
+.PHONY: timeline-mqtt
+compare: timeline-mqtt
+timeline-mqtt:
+	mkdir -p $(TIMELINE)
+	ulimit -s 4096; for family in 4 6; do \
+	  gzip -dc examples/streams/mqtt/exchange-$$family.pcap.gz >$(TIMELINE)/mqtt-guest; \
+	  for input in $(SRC)/mqtt.pcap $(TIMELINE)/mqtt-guest; do \
+	    timeout 10 $(EDITCAP) -F pcapng "$$input" $(TIMELINE)/mqtt-section; cat $(TIMELINE)/mqtt-section; \
+	  done >$(TIMELINE)/mqtt-pair; \
+	  timeout 10 $(TSHARK) -n -r $(TIMELINE)/mqtt-pair -d tcp.port==1883,mqtt -d tcp.port==19883,mqtt -Y mqtt.msgtype \
+	    -T fields -e frame.number -e tcp.stream -e mqtt.msgtype -e mqtt.len >$(TIMELINE)/mqtt-reference; \
+	  timeout 10 $(INSPECT) $(TIMELINE)/mqtt-pair --timeline dns:53,mqtt5:1883,mqtt:19883 >$(TIMELINE)/mqtt-events; \
+	  jq -r 'select(."mqtt.msgtype")|[.packet,."tcp.stream",."mqtt.msgtype",."mqtt.len"]|@tsv' $(TIMELINE)/mqtt-events | diff -u $(TIMELINE)/mqtt-reference -; \
+	  jq -es '([.[]|select(.kind=="mqtt_control")]|length)==23 and ([.[]|select(.kind=="mqtt5_control")]|length)==22 and all(.[]|select(."mqtt.msgtype"); .from_client==."mqtt.client") and any(.[]; ."mqtt.complete"==1 and ."mqtt.request_in") and .[-1].mqtt_connects==3 and .[-1].mqtt_publishes==8 and .[-1].reset==2 and .[-1].dns_datagrams==2 and .[-1].unsupported==0 and (tostring|test("fixture|Omega|local/|sample")|not)' $(TIMELINE)/mqtt-events; \
+	done
+	timeout 10 $(INSPECT) $(TIMELINE)/mqtt-pair --timeline mqtt:1883,mqtt5:19883 | jq -es 'all(.[:-1][]; .kind=="tcp_control") and .[-1].unsupported==3 and .[-1].unpaired==3'
+	# Preserve alias resolution, property metadata and reply links.
+	gzip -dc $(SRC)/mqtt5-peer.pcap.gz >$(TIMELINE)/mqtt5-peer
+	timeout 10 $(INSPECT) $(TIMELINE)/mqtt5-peer --decode mqtt5 19883 | jq -Sc 'select(.kind=="mqtt5_control")' >$(TIMELINE)/mqtt5-reference
+	test "$$(wc -l <$(TIMELINE)/mqtt5-reference)" = 21
+	timeout 10 $(INSPECT) $(TIMELINE)/mqtt5-peer --timeline mqtt5:19883 | jq -Sc 'select(.kind=="mqtt5_control")|del(.section,.interface,."frame.time_epoch",.service,.port,.from_client,.time_reversed)' | diff -u $(TIMELINE)/mqtt5-reference -
+	@for options in 'mqtt:1883,mqtt5:1883' 'mqtt5:1883 --where mqtt.topic'; do \
+	  rc=0; timeout 10 $(INSPECT) $(TIMELINE)/mqtt-pair --timeline $$options >$(TIMELINE)/mqtt-refused 2>/dev/null || rc=$$?; \
+	  test "$$rc" = 2 && test ! -s $(TIMELINE)/mqtt-refused; \
+	done
