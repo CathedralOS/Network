@@ -11,6 +11,12 @@ from a pinned peer, then reuses its credentials and HSTS rule over
 authenticated DoT and routed HTTPS. A later pooled subresource observes
 both cookies set by the routed response.
 
+For HTTP/2 use `session.visit_over` with `fetch.Protocol::Http2` before
+the same arguments. This requires TLS 1.3 with ALPN `h2` and returns
+version 2 on success. The [browser test](../../tests/routed_https/browser.omg)
+sets two cookies, returns both after a DoT answer cache hit and confirms
+that revoking the browser prevents further resolution and contact.
+
 ## Inputs
 
 1. Pass a private mutable Browser, explicit OMIT or SAME_ORIGIN mode,
@@ -45,7 +51,7 @@ budget and supply fresh grants to continue. The `route` diagnostics
 include the selected endpoint, cache hits and TLS version. A zero
 transport outcome means the browser refused the request locally.
 
-The transport accepts a single HTTP/1.1 final response up to 64 KiB
+The transport accepts a single HTTP/1.1 or HTTP/2 final response up to 64 KiB
 of body. It stages headers and bytes privately. A limit, timeout, TLS
 failure or incomplete response cannot install HSTS or cookie state.
 A completed authenticated redirect can change state even when its next

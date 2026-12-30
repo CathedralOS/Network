@@ -2,7 +2,7 @@
 
 This Linux x86-64 adapter connects the [DoH](../doh/) or [DoT](../dot/) resolver,
 [dual-stack TCP dialer](../racing/), OpenSSL 3 and the [HTTP/1.1
-parser](../../protocols/http/). Use it for a single request when policy
+parser](../../protocols/http/) or [HTTP/2 client](../../clients/http/http2/). Use it for a single request when policy
 also restricts the actual addresses the service may contact.
 
 Start at [fetch.omg](fetch.omg) for the public grant checks and dialer.
@@ -110,7 +110,8 @@ DoT resolver endpoint inside the plan and use the DoT identity arguments.
 The [working example](../../tests/routed_https/discovery.omg) checks both.
 
 The service queries `_30701._https.app.fixture.test` and requires a
-compatible binding for exactly the granted name, port and `http/1.1`.
+compatible binding for exactly the granted name, port and selected ALPN
+(`http/1.1` here).
 It resolves the chosen target through the same resolver and intersects
 the result with the caller's numeric endpoint grants. Address hints have
 no effect. SNI, the certificate check, Host and request target continue
@@ -152,8 +153,8 @@ proxy, TLS retry on another address or plaintext fallback.
 The origin uses a fresh TLS context, a minimum of TLS 1.2, certificate
 chain verification and DNS subject alternative name verification with
 partial-label wildcards disabled. SNI, certificate identity and Host
-come from the original URL, including when DNS returns a CNAME. Only
-negotiated `http/1.1` authorizes the GET. No early application data is
+come from the original URL, including when DNS returns a CNAME. The default
+requires negotiated `http/1.1`. No early application data is
 sent. Revocation, CT and browser origin policy remain outside this adapter.
 
 ## Results and limits
@@ -164,7 +165,7 @@ DNS exchanges, permitted candidates, launched TCP attempts, the selected
 grant and TLS version. An endpoint selected at TCP time remains diagnostic
 if TLS or HTTP subsequently fails.
 
-The single-response profile requests identity coding, accepts fixed-length
+The HTTP/1.1 profile requests identity coding, accepts fixed-length
 and chunked bodies and requires authenticated TLS shutdown for an
 EOF-delimited response. It rejects informational responses, protocol
 upgrades and Content-Encoding. A complete framed response triggers local
@@ -173,6 +174,23 @@ retains at most 80 KiB of HTTP input, returns up to 64 KiB of body and
 limits TLS wire traffic to 512 KiB per direction. Host libraries have
 their own internal allocation limits. Partial writes preserve their
 remaining ciphertext. WouldBlock uses Omega readiness polling.
+
+## Require HTTP/2
+
+Use `fetch.exchange::<State, Sink>` with `fetch.Protocol::Http2` before
+the usual `stream_exchange` arguments. For numeric grants use
+`direct.stream_for::<State, Sink>` with the same protocol before the
+`direct.stream` arguments. The existing entries use `Http11`.
+[The HTTP/2 adapter](http2.omg) requires TLS 1.3 and exact ALPN `h2`.
+Service binding plans require the same ALPN. There is no downgrade.
+The URL supplies :authority and :path even on an alternative port.
+
+The [pure GET client](../../clients/http/http2/) handles framing, HPACK,
+window updates and informational responses. Use the same delivery contract
+below with a 0–16 MiB body limit. A body callback receives 1–16384 bytes.
+The TLS channel allows up to 32 MiB of ciphertext per direction. The
+request ends on the first stream. No connection pooling, server push,
+response coding or trailers. Cookie values must also avoid outer spaces.
 
 ## Browser requests
 
@@ -185,8 +203,7 @@ arguments as `stream_with_dns` with a selected Cookie field value before
 sending credentials to the canonical origin. The transport rejects more
 than 4096 bytes, controls and non-ASCII before resolving, and never
 forwards this value to a resolver or redirect. Do not pass a header
-line or a value selected by page content. All other entry points send
-no cookie.
+line or a value selected by page content. Only `stream_exchange` and `exchange` take this argument.
 
 ## Incremental delivery
 
@@ -203,7 +220,7 @@ trailers. A 16 KiB bound applies to the serialized fields. A declared body
 over budget fails before the first callback. A 304 response can advertise
 a longer representation without sending it.
 
-Later callbacks carry 1–2048 body bytes each. Fixed and EOF-delimited
+For HTTP/1.1 later callbacks carry 1–2048 body bytes each. Fixed and EOF-delimited
 bodies can arrive before completion. Chunked data is delivered after
 the complete chunk and its terminating CRLF have been checked. Callbacks
 run synchronously on the request thread and count against the deadline.
@@ -254,4 +271,8 @@ address grants and origin TLS verification on cached answers.
 Two independent alternative-port fetches and a direct fallback echo the
 actual listener port. The fixture verifies all DNS questions and checks
 that refused alternatives cause no contact.
-Reserve loopback ports 30700–30709 for this test.
+The [HTTP/2 cases](../../tests/routed_https/http2.omg) cover a 1048577-byte
+transfer, a one-byte shortfall in the budget, cancellation, wrong
+certificate, missing ALPN, and selection of a distinct service port over
+IPv6. The complete trace checks 155 socket contacts and closes.
+Reserve loopback ports 30700–30710 for this test.

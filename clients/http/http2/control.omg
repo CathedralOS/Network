@@ -1,0 +1,159 @@
+use {network_http2}/frame.omg;
+use {network_http2}/write.omg;
+use {omega}/language/core/collections/slice.omg;
+use request.omg;
+use events.omg;
+data Event = |events|::Event;
+data Kind = |events|::Kind;
+
+// The GET has no outgoing DATA but invalid window increments are still
+// connection errors. The receive windows track the same stream together.
+public data Peer {
+    acknowledged: bool8;
+    submitted: bool8;
+    concurrent: u64;
+    headers: u64;
+    connection: u64;
+    initial: u64;
+    extra: u64;
+    debt: u64;
+    draining: bool8;
+    last: u64;
+}
+
+machine integer(
+    payload: @[u8],
+    offset: u64
+) -> u64 {
+    transition {
+        offset >= payload.length || payload.length - offset < 4 -> 0,
+        _ -> ((payload[offset] as u64) << 24) | ((payload[offset + 1] as u64) << 16) | ((payload[offset + 2] as u64) << 8) | (payload[offset + 3] as u64)
+    }
+}
+
+machine settings(
+    peer: @mutable Peer,
+    payload: @[u8],
+    offset: u64
+) -> bool8
+    requires offset <= payload.length
+    terminates by payload.length - offset
+{
+    match payload.length - offset >= 6 {
+        true -> {
+            let id: u64 = ((payload[offset] as u64) << 8) | (payload[offset + 1] as u64);
+            let value: u64 = integer(payload, offset + 2);
+            match id {
+                3 -> {
+                    peer.concurrent = value;
+                },
+                4 -> {
+                    peer.initial = value;
+                },
+                6 -> {
+                    peer.headers = value;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        peer.initial +| peer.extra > 2147483647 -> false,
+        offset == payload.length -> true,
+        payload.length - offset < 6 -> false,
+        _ -> settings(peer, payload, offset + 6)
+    }
+}
+
+machine apply(
+    peer: @mutable Peer,
+    request: @|request|::Request,
+    frame: @|frame|::Frame,
+    payload: @[u8],
+    output: @mutable [u8]
+) -> Event {
+    let ack: bool8 = (frame.flags & 1) != 0;
+    let kind: u8 = frame.kind;
+    let progress: Event = Event { kind: Kind::Progress, .. };
+    let invalid: Event = Event { kind: Kind::Invalid, .. };
+    let limit: Event = Event { kind: Kind::Limit, .. };
+    let result: Event = match {
+        kind == |frame|::SETTINGS && ack && peer.acknowledged -> invalid,
+        kind == |frame|::SETTINGS && ack -> {
+            peer.acknowledged = true;
+            progress
+        },
+        kind == |frame|::SETTINGS -> {
+            match {
+                !settings(peer, payload, 0) -> invalid,
+                !|write|::header(output, kind, 1, 0, 0) -> limit,
+                peer.submitted || peer.concurrent == 0 -> Event { kind: Kind::Progress, write: 9, .. },
+                request.charge > peer.headers -> Event { kind: Kind::Refused, .. },
+                !|slice|::copy_bytes_range(@request.bytes[..], output, 0, 9, request.size) -> limit,
+                _ -> {
+                    peer.submitted = true;
+                    Event { kind: Kind::Progress, write: 9 +| request.size, .. }
+                }
+            }
+        },
+        kind == |frame|::PING && ack -> progress,
+        kind == |frame|::PING ->
+            match |write|::header(output, kind, 1, 0, 8) && |slice|::copy_bytes_range(payload, output, 0, 9, 8) {
+                true -> Event { kind: Kind::Progress, write: 17, .. },
+                false -> limit
+            },
+        kind == |frame|::WINDOW_UPDATE && frame.stream == 0 -> {
+            peer.connection = peer.connection +| frame.value;
+            match peer.connection <= 2147483647 {
+                true -> progress,
+                false -> invalid
+            }
+        },
+        kind == |frame|::WINDOW_UPDATE && frame.stream == 1 && peer.submitted -> {
+            peer.extra = peer.extra +| frame.value;
+            match peer.initial +| peer.extra <= 2147483647 {
+                true -> progress,
+                false -> invalid
+            }
+        },
+        kind == |frame|::GOAWAY -> {
+            let last: u64 = integer(payload, 0) & 0x7fffffff;
+            let increased: bool8 = peer.draining && last > peer.last;
+            peer.last = last;
+            peer.draining = true;
+            match {
+                increased -> invalid,
+                frame.value != 0 || last == 0 || !peer.submitted -> Event { kind: Kind::Reset, .. },
+                _ -> progress
+            }
+        },
+        kind == |frame|::RST_STREAM && frame.stream == 1 && peer.submitted -> Event { kind: Kind::Reset, .. },
+        kind == |frame|::PRIORITY || kind > 9 -> progress,
+        _ -> invalid
+    };
+    result
+}
+
+machine charge(
+    peer: @mutable Peer,
+    length: u64,
+    output: @mutable [u8],
+    event: @mutable Event
+) {
+    peer.debt = peer.debt +| length;
+    match {
+        peer.debt > 65535 -> {
+            event.kind = Kind::Invalid;
+            event.complete = false;
+        },
+        peer.debt < 32768 || event.complete -> {},
+        output.length >= 26 && |write|::window(output, 0, peer.debt) && |write|::window(@mutable output[13..], 1, peer.debt) -> {
+            peer.debt = 0;
+            event.write = 26;
+        },
+        _ -> {
+            event.kind = Kind::Limit;
+        }
+    };
+}
