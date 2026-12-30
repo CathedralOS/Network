@@ -1,5 +1,8 @@
 // Single same-origin operation. Never expose cookies, Location or the
 // mutable browser session to the application callback.
+use provider.omg;
+use {network_http}/metadata.omg;
+use {network_http}/syntax.omg;
 use {network_url}/target.omg as url;
 use {network_hosted_http}/fetch.omg as http;
 use {network_hosted_http}/streaming/source.omg;
@@ -180,57 +183,106 @@ machine perform<Input, State, const Reader: |source|::Generate<Input>, const Sin
     blocks?
     terminates?
 {
-    mutable page: |model|::Page;
-    let now: u64 = |policy|::now();
-    let authorized: bool8 = options.method == method && |pinning|::allowed(route, grant) && |browser|::bind(
-        app,
-        credentials,
-        false,
-        partition,
-        ca,
-        options.total_ms,
-        now
-    ) && prepare(app, @mutable page, grant, path, address, ca, partition, now);
-    let result: Result = match authorized {
-        false -> refused(),
+    mutable exchange: Exchange;
+    let started: u8 = match options.method == method && |pinning|::allowed(route, grant) {
+        false -> |model|::REFUSED,
+        true -> begin(app, credentials, false, partition, grant, method, path, address, ca, options.total_ms, @mutable exchange)
+    };
+    let cookie_length: u64 = exchange.cookie_length;
+    let result: Result = match started == |model|::OK && cookie_length <= 4096 {
+        false -> Result { outcome: started, transport: |http|::REFUSED, .. },
         true -> {
-            app.credentials = credentials;
-            app.session.last = now;
-            mutable field: [u8; 4096];
-            mutable ctx: |cookie|::Context = |group|::context(credentials, @app.session, @page.target, now, false);
-            ctx.safe_method = method == |http|::GET;
-            let selected: |jar|::Result = |group|::select_header(@mutable app.session, @page.target, @ctx, @mutable field[..]);
-            let cookie_length: u64 = selected.length;
-            match selected.status == |jar|::OK && cookie_length <= 4096 {
-                false -> Result { outcome: |model|::LIMIT, transport: |http|::REFUSED, .. },
-                true -> {
-                    // A write can reach the server even when reading fails.
-                    match method == |http|::POST || method == |http|::PUT {
-                        true -> |slots|::invalidate(@mutable app.session, 0),
-                        false -> {}
-                    };
-                    mutable head: Head;
-                    let reply: |http|::Response = blocks? |http|::stream_channels::<Input, Head, State, Reader, inspect::<State>, Sink>(
-                        @field[..cookie_length],
-                        route,
-                        grant,
-                        method,
-                        grant,
-                        path,
-                        ca,
-                        options,
-                        payload,
-                        length,
-                        input,
-                        @mutable head,
-                        state
-                    );
-                    finish(app, @mutable page, ctx, @head, @reply)
-                }
-            }
+            mutable head: Head;
+            let reply: |http|::Response = blocks? |http|::stream_channels::<Input, Head, State, Reader, inspect::<State>, Sink>(
+                @exchange.cookie[..cookie_length],
+                route,
+                grant,
+                method,
+                grant,
+                path,
+                ca,
+                options,
+                payload,
+                length,
+                input,
+                @mutable head,
+                state
+            );
+            finish(app, @mutable exchange.page, exchange.prior, @head, @reply)
         }
     };
     result
+}
+
+// Trusted transport boundary. Keep exclusive access to the browser and
+// this exchange until completion. Discard the exchange on every failure.
+public data Exchange {
+    page: |model|::Page;
+    prior: |cookie|::Context;
+    cookie: [u8; 4096];
+    cookie_length: u64;
+    partition: u64;
+    credentials: u8;
+    pending: bool8;
+}
+
+public machine begin_extended(
+    app: @mutable |browser|::Browser,
+    credentials: u8,
+    partition: u64,
+    grant: @[u8],
+    method: u8,
+    path: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    total_ms: u32,
+    exchange: @mutable Exchange
+) -> u8 {
+    begin(app, credentials, true, partition, grant, method, path, address, ca, total_ms, exchange)
+}
+
+machine begin(
+    app: @mutable |browser|::Browser,
+    credentials: u8,
+    extended: bool8,
+    partition: u64,
+    grant: @[u8],
+    method: u8,
+    path: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    total_ms: u32,
+    exchange: @mutable Exchange
+) -> u8 {
+    let now: u64 = |policy|::now();
+    let read: bool8 = method == |http|::GET;
+    let write: bool8 = method == |http|::POST || method == |http|::PUT;
+    let authorized: bool8 = (read || write) && exchange.partition == 0 && |browser|::bind(app, credentials, extended, partition, ca, total_ms, now)
+        && prepare(app, @mutable exchange.page, grant, path, address, ca, partition, now);
+    let outcome: u8 = match authorized {
+        false -> |model|::REFUSED,
+        true -> {
+            app.credentials = credentials;
+            app.session.last = now;
+            exchange.credentials = credentials;
+            exchange.partition = partition;
+            exchange.prior = |group|::context(credentials, @app.session, @exchange.page.target, now, false);
+            exchange.prior.safe_method = read;
+            let selected: |jar|::Result = |group|::select_header(@mutable app.session, @exchange.page.target, @exchange.prior, @mutable exchange.cookie[..]);
+            exchange.cookie_length = selected.length;
+            exchange.pending = selected.status == |jar|::OK && selected.length <= 4096;
+            // A write can reach the server even when reading fails.
+            match exchange.pending && write {
+                true -> |slots|::invalidate(@mutable app.session, 0),
+                false -> {}
+            };
+            match exchange.pending {
+                true -> |model|::OK,
+                false -> |model|::LIMIT
+            }
+        }
+    };
+    outcome
 }
 
 machine prepare(
@@ -317,4 +369,86 @@ machine finish(
         accepted: page.accepted,
         ignored: page.ignored
     }
+}
+
+// A QUIC stream accepts identity bytes only. Filter the response before
+// exposing its head, and check again before applying any session state.
+
+public machine inspect_extended(
+    status: u32,
+    fields: @|metadata|::Block,
+    media: @mutable |http|::Header
+) -> bool8 {
+    mutable response: |http|::Response;
+    mutable block: |http|::Block;
+    response.status = status;
+    let valid: bool8 = valid_extended(@mutable response, @mutable block, fields);
+    match valid {
+        true -> {
+            media.bytes = response.content_type.bytes;
+            media.length = response.content_type.length;
+            media.present = response.content_type.present;
+        },
+        false -> {}
+    };
+    valid
+}
+
+machine valid_extended(
+    response: @mutable |http|::Response,
+    block: @mutable |http|::Block,
+    fields: @|metadata|::Block
+) -> bool8 {
+    response.status >= 200 && response.status < 300 && |provider|::transfer(response, block, fields) && |validation|::valid(response, block, false)
+        && identity(block, 0)
+}
+
+machine identity(
+    fields: @|http|::Block,
+    field_index: u64
+) -> bool8
+    requires field_index <= 64
+    terminates by 64u64 - field_index
+{
+    let coded: bool8 = match field_index < 64 && field_index < fields.count {
+        false -> false,
+        true -> {
+            let field: |http|::Field = fields.fields[field_index];
+            |syntax|::same(@fields.bytes[..], field.start, field.name_end, "content-encoding", true)
+        }
+    };
+    transition {
+        field_index == fields.count -> true,
+        field_index >= 64 || coded -> false,
+        _ -> identity(fields, field_index + 1)
+    }
+}
+
+public machine complete_extended(
+    app: @mutable |browser|::Browser,
+    grant: @[u8],
+    ca: @[u8],
+    exchange: @mutable Exchange,
+    fields: @|metadata|::Block,
+    status: u32,
+    delivered: u64
+) -> u8 {
+    mutable head: Head;
+    head.delivered = delivered;
+    mutable reply: |http|::Response = |http|::Response { outcome: |http|::OK, status: status, .. };
+    let valid: bool8 = exchange.pending && app.extended_roots && exchange.credentials == app.credentials && exchange.partition == app.session.partition
+        && exchange.partition == app.profile.partition && !app.profile.revoked && |policy|::allowed(@app.session, exchange.partition, ca) && |policy|::authorized(
+        @app.session,
+        @exchange.page.target,
+        grant
+    ) && delivered <= 16777216 && valid_extended(@mutable reply, @mutable head.fields, fields);
+    exchange.pending = false;
+    let outcome: u8 = match valid {
+        false -> |model|::REFUSED,
+        true -> {
+            let finished: Result = finish(app, @mutable exchange.page, exchange.prior, @head, @reply);
+            finished.outcome
+        }
+    };
+    outcome
 }

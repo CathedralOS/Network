@@ -1,0 +1,121 @@
+// One authorized binary operation on the origin port. Never follow
+// redirects, retry a write, or use an advertised alternative endpoint.
+use {network_navigation}/stream.omg;
+use {network_navigation}/session.omg as nav;
+use {network_hosted_http}/fetch.omg as http;
+use {network_hosted_http}/streaming/source.omg;
+use {network_http3}/fetch.omg as h3;
+use {omega}/language/core/collections/slice.omg;
+use session.omg;
+
+public data Options [copy] {
+    method: u8;
+    upload_length: u64;
+    max_response: u64;
+    total_ms: u32;
+    response_ms: u32;
+}
+
+machine provide<Input, const Reader: |source|::Generate<Input>>(
+    input: @mutable Input,
+    stream_index: u64,
+    offset: u64,
+    window: @mutable [u8]
+) -> u64 {
+    transition stream_index == 0 {
+        true -> Reader(input, offset, window),
+        false -> 0
+    }
+}
+
+machine publish<State, const Sink: |stream|::Publish<State>>(
+    state: @mutable State,
+    stream_index: u64,
+    response: @|h3|::Response,
+    fields: @|h3|::Block,
+    bytes: @[u8]
+) -> bool8 {
+    mutable media: |http|::Header;
+    stream_index == 0 && (bytes.length > 0 || |stream|::inspect_extended(response.status, fields, @mutable media)) && Sink(
+        state,
+        response.status,
+        @media,
+        bytes
+    )
+}
+
+public machine transfer<Input, State, const Reader: |source|::Generate<Input>, const Sink: |stream|::Publish<State>>(
+    session: @mutable |session|::Session,
+    credentials: u8,
+    partition: u64,
+    grant: @[u8],
+    method: u8,
+    path: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    local: @[u8],
+    peer: @[u8],
+    options: Options,
+    input: @mutable Input,
+    state: @mutable State
+) -> |stream|::Result
+    blocks?
+{
+    mutable exchange: |stream|::Exchange;
+    mutable request: |h3|::Request;
+    mutable headers: [|h3|::Block; 1];
+    let read: bool8 = method == |h3|::GET && options.upload_length == 0;
+    let write: bool8 = (method == |h3|::POST || method == |h3|::PUT) && options.upload_length > 0 && options.upload_length <= 268435456;
+    let valid: bool8 = method == options.method && (read || write) && options.max_response > 0 && options.max_response <= 16777216 && options.response_ms > 0
+        && options.response_ms <= options.total_ms && grant.length <= 267 && path.length <= 4096 && |slice|::copy_bytes_range(
+        grant,
+        @mutable request.url[..],
+        0,
+        0,
+        grant.length
+    ) && |slice|::copy_bytes_range(path, @mutable request.url[..], 0, grant.length, path.length);
+    let started: u8 = match valid {
+        false -> |nav|::REFUSED,
+        true -> |stream|::begin_extended(@mutable session.app, credentials, partition, grant, method, path, address, ca, options.total_ms, @mutable exchange)
+    };
+    let result: |stream|::Result = match started == |nav|::OK {
+        false -> |stream|::Result { outcome: started, transport: |h3|::REFUSED, .. },
+        true -> {
+            request.capacity = options.max_response;
+            request.length = grant.length +| path.length;
+            let upload: |h3|::Upload = |h3|::Upload { method: options.method, length: options.upload_length };
+            let cookie: |h3|::Cookie = |h3|::Cookie { bytes: exchange.cookie, length: exchange.cookie_length };
+            let reply: |h3|::Response = blocks? |h3|::transfer::<Input, State, provide::<Input, Reader>, publish::<State, Sink>>(
+                grant,
+                method,
+                @request,
+                upload,
+                cookie,
+                local,
+                peer,
+                ca,
+                options.total_ms,
+                options.response_ms,
+                input,
+                state,
+                @mutable headers
+            );
+            mutable media: |http|::Header;
+            let outcome: u8 = match {
+                reply.outcome == |h3|::OK ->
+                    |stream|::complete_extended(@mutable session.app, grant, ca, @mutable exchange, @headers[0], reply.status, reply.length),
+                reply.outcome == |h3|::CANCELLED && reply.status > 0 && !|stream|::inspect_extended(reply.status, @headers[0], @mutable media) -> |nav|::INVALID,
+                _ -> |session|::failure(reply.outcome)
+            };
+            |stream|::Result {
+                outcome: outcome,
+                transport: reply.outcome,
+                status: reply.status,
+                delivered: reply.length,
+                accepted: exchange.page.accepted,
+                ignored: exchange.page.ignored
+            }
+        }
+    };
+    result
+}

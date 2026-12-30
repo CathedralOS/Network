@@ -125,7 +125,11 @@ machine submit(
     };
     let coding: [u8; 15] = "accept-encoding";
     let algorithms: [u8; 17] = "gzip, deflate, br";
-    mutable headers: [u64; 28] = [
+    let origin: [u8; 6] = "origin";
+    let media: [u8; 12] = "content-type";
+    let binary: [u8; 24] = "application/octet-stream";
+    let identity: [u8; 8] = "identity";
+    mutable headers: [u64; 36] = [
         address_of(@method) as u64,
         7,
         value,
@@ -153,6 +157,14 @@ machine submit(
         0,
         0,
         0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         0
     ];
     match !has_extra && cookie.length > 0 {
@@ -165,15 +177,37 @@ machine submit(
         false -> {}
     };
     let base: u64 = count *| 4;
-    let size_fields: u64 = match connection.negotiate && base <= 24 {
-        true -> {
+    let field_count: u64 = match {
+        connection.binary && (post || put) && base <= 24 -> {
+            headers[base] = address_of(@origin) as u64;
+            headers[base + 1] = 6;
+            headers[base + 2] = address_of(@target_url.origin) as u64;
+            headers[base + 3] = target_url.origin_length;
+            headers[base + 4] = address_of(@media) as u64;
+            headers[base + 5] = 12;
+            headers[base + 6] = address_of(@binary) as u64;
+            headers[base + 7] = 24;
+            count +| 2
+        },
+        connection.negotiate && base <= 24 -> {
             headers[base] = address_of(@coding) as u64;
             headers[base + 1] = 15;
             headers[base + 2] = address_of(@algorithms) as u64;
             headers[base + 3] = 17;
             count +| 1
         },
-        false -> count
+        _ -> count
+    };
+    let next: u64 = field_count *| 4;
+    let size_fields: u64 = match connection.binary && next <= 32 {
+        true -> {
+            headers[next] = address_of(@coding) as u64;
+            headers[next + 1] = 15;
+            headers[next + 2] = address_of(@identity) as u64;
+            headers[next + 3] = 8;
+            field_count +| 1
+        },
+        false -> field_count
     };
     let expected: u64 = connection.streams[stream_index].id;
     transition expected <= 32 && cookie.length <= 4096 && (!has_extra || (extra_length > 0 && extra_length <= 259)) {
@@ -199,7 +233,7 @@ machine expire(
     }
 }
 
-machine events<State, const Sink: |delivery|::Consumer<State>>(
+machine events<State, const Sink: |delivery|::Receive<State>>(
     connection: @mutable |model|::Connection,
     body: @mutable [u8],
     state: @mutable State,
@@ -236,13 +270,7 @@ machine events<State, const Sink: |delivery|::Consumer<State>>(
                     let final: bool8 = code == 0 && connection.streams[stream_index].response.status >= 200;
                     let premature: bool8 = final && connection.streams[stream_index].pending.sent != connection.streams[stream_index].pending.upload.length;
                     let deliver: bool8 = final && !premature && connection.incremental;
-                    match deliver && !Sink::receive(
-                            state,
-                            stream_index,
-                            @connection.streams[stream_index].response,
-                            @connection.streams[stream_index].headers,
-                            ""
-                        ) {
+                    match deliver && !Sink(state, stream_index, @connection.streams[stream_index].response, @connection.streams[stream_index].headers, "") {
                         true -> |model|::CANCELLED,
                         false ->
                             match premature {
@@ -300,7 +328,7 @@ machine cancel(
     }
 }
 
-machine payload<State, const Sink: |delivery|::Consumer<State>>(
+machine payload<State, const Sink: |delivery|::Receive<State>>(
     connection: @mutable |model|::Connection,
     body: @mutable [u8],
     state: @mutable State,
@@ -313,9 +341,9 @@ machine payload<State, const Sink: |delivery|::Consumer<State>>(
     let end: u64 = connection.streams[stream_index].end;
     let status: u8 = match {
         connection.incremental -> drain::<State,
-        Sink>(connection.http, connection.quic, id, @mutable connection.streams[stream_index], body, state, true, 1024), start <= end && end <= body.length ->
+        Sink>(connection.http, connection.quic, id, @mutable connection.streams[stream_index], body, state, true, connection.binary, 1024), start <= end && end <= body.length ->
             drain::<State,
-        Sink>(connection.http, connection.quic, id, @mutable connection.streams[stream_index], @mutable body[start..end], state, false, 1024), _ ->
+        Sink>(connection.http, connection.quic, id, @mutable connection.streams[stream_index], @mutable body[start..end], state, false, false, 1024), _ ->
             |model|::LIMIT
     };
     status
@@ -342,7 +370,7 @@ machine headers(
     status
 }
 
-machine drain<State, const Sink: |delivery|::Consumer<State>>(
+machine drain<State, const Sink: |delivery|::Receive<State>>(
     http: u64,
     quic: u64,
     stream_id: u64,
@@ -350,15 +378,20 @@ machine drain<State, const Sink: |delivery|::Consumer<State>>(
     body: @mutable [u8],
     state: @mutable State,
     incremental: bool8,
+    binary: bool8,
     fuel: u64
 ) -> u8
     terminates by fuel
 {
     mutable chunk: [u8; 16384];
     let expired: bool8 = |deadlines|::elapsed(stream);
+    let capacity: u64 = match binary {
+        true -> 2048,
+        false -> 16384
+    };
     let size: i64 = match expired {
         true -> 0,
-        false -> |provider|::Provider::body(http, quic, stream_id, @mutable chunk, 16384)
+        false -> |provider|::Provider::body(http, quic, stream_id, @mutable chunk, capacity)
     };
     let chunk_length: u64 = match size > 0 {
         true -> size as u64,
@@ -372,7 +405,7 @@ machine drain<State, const Sink: |delivery|::Consumer<State>>(
         size <= 0 -> |model|::PROTOCOL,
         chunk_length > 16384 || fuel == 0 || count > stream.end -| stream.offset -> |model|::LIMIT,
         incremental -> {
-            let accepted: bool8 = Sink::receive(state, stream_id / 4, @stream.response, @stream.headers, @chunk[..chunk_length]);
+            let accepted: bool8 = Sink(state, stream_id / 4, @stream.response, @stream.headers, @chunk[..chunk_length]);
             match accepted {
                 true -> 0,
                 false -> |model|::CANCELLED
@@ -381,12 +414,18 @@ machine drain<State, const Sink: |delivery|::Consumer<State>>(
         |slice|::copy_bytes_range(@chunk[..], body, 0, offset, chunk_length) -> 0,
         _ -> |model|::LIMIT
     };
-    stream.response.length = count;
+    // A span rejected by the capacity guard never reached the caller.
+    match result == 0 || result == |model|::CANCELLED {
+        true -> {
+            stream.response.length = count;
+        },
+        false -> {}
+    };
     transition {
         size == -1 -> 0,
         result != 0 || fuel == 0 -> result,
         _ -> drain::<State,
-        Sink>(http, quic, stream_id, stream, body, state, incremental, fuel - 1)
+        Sink>(http, quic, stream_id, stream, body, state, incremental, binary, fuel - 1)
     }
 }
 

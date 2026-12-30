@@ -1,0 +1,288 @@
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {network_http3_browser}/transfer.omg as binary;
+use {network_http3_browser}/session.omg as quic;
+use {network_http3}/fetch.omg as h3;
+use {network_navigation}/browser.omg;
+use {network_navigation}/session.omg as nav;
+use {network_navigation}/stream.omg;
+use {network_hosted_http}/fetch.omg as http;
+use {omega}/language/core/collections/slice.omg;
+
+const SITE: [u8; 40] = "https://xn--bcher-kva.fixture.test:35448";
+const IP: [u8; 4] = [127, 0, 0, 1];
+const SIZE: u64 = 131091;
+const MODE: u8 = |browser|::SAME_ORIGIN;
+
+data Input {
+    sent: u64;
+    stop: bool8;
+}
+
+data Output {
+    write: bool8;
+    heads: u64;
+    delivered: u64;
+    stop: bool8;
+    invalid: bool8;
+}
+
+machine emit(
+    bytes: @[u8]
+) -> bool8 {
+    let written: bool8 = match |console|::Console::write_stdout_bytes(bytes) {
+        |fs|::IoResult::Ok { count } -> count == bytes.length,
+        _ -> false
+    };
+    written
+}
+
+machine pattern(
+    window: @mutable [u8],
+    offset: u64,
+    byte_index: u64
+)
+    requires byte_index <= window.length
+    terminates by window.length - byte_index
+{
+    let digits: [u8; 16] = "0123456789ABCDEF";
+    let digit_index: u64 = (offset +| byte_index) % 16;
+    match byte_index < window.length && digit_index < 16 {
+        true -> {
+            window[byte_index] = digits[digit_index];
+        },
+        false -> {}
+    };
+    transition byte_index == window.length {
+        true -> {},
+        false -> pattern(window, offset, byte_index + 1)
+    }
+}
+
+machine provide(
+    input: @mutable Input,
+    offset: u64,
+    window: @mutable [u8]
+) -> u64 {
+    let width: u64 = match window.length > 2047 {
+        true -> 2047,
+        false -> window.length
+    };
+    let produced: u64 = match !input.stop && offset == input.sent && width <= window.length {
+        true -> {
+            pattern(@mutable window[..width], offset, 0);
+            width
+        },
+        false -> 0
+    };
+    input.sent = input.sent +| produced;
+    produced
+}
+
+machine publish(
+    output: @mutable Output,
+    status: u32,
+    media: @|http|::Header,
+    bytes: @[u8]
+) -> bool8 {
+    let length: u64 = media.length;
+    let valid: bool8 = match bytes.length == 0 {
+        true -> {
+            output.heads = output.heads +| 1;
+            media.present && length <= 2048 && |slice|::bytes_equal(@media.bytes[..length], "application/octet-stream")
+        },
+        false -> {
+            output.delivered = output.delivered +| bytes.length;
+            bytes.length <= 2048 && output.heads == 1 && (!output.write || emit(bytes))
+        }
+    };
+    output.invalid = output.invalid || !valid || status != 200;
+    !output.invalid && (!output.stop || bytes.length == 0)
+}
+
+machine options(
+    method: u8
+) -> |binary|::Options {
+    |binary|::Options {
+        method: method,
+        upload_length: match method == |h3|::GET {
+            true -> 0,
+            false -> SIZE
+        },
+        total_ms: 5000,
+        response_ms: 4000,
+        max_response: SIZE
+    }
+}
+
+machine send(
+    app: @mutable |quic|::Session,
+    ca: @[u8],
+    credentials: u8,
+    method: u8,
+    path: @[u8],
+    address: @[u8],
+    limits: |binary|::Options,
+    input: @mutable Input,
+    output: @mutable Output
+) -> |stream|::Result
+    blocks?
+{
+    blocks? |binary|::transfer::<Input, Output, provide, publish>(
+        app,
+        credentials,
+        101,
+        @SITE[..],
+        method,
+        path,
+        address,
+        ca,
+        @IP[..],
+        @IP[..],
+        limits,
+        input,
+        output
+    )
+}
+
+machine forbidden(
+    app: @mutable |quic|::Session,
+    ca: @[u8]
+) -> bool8
+    blocks?
+{
+    mutable input: Input;
+    mutable output: Output;
+    mutable limits: |binary|::Options = options(|h3|::PUT);
+    let target: [u8; 48] = "https://xn--bcher-kva.fixture.test:35448/blocked";
+    let method: |stream|::Result = blocks? send(app, ca, MODE, |h3|::POST, "/blocked", @target [..], limits, @mutable input, @mutable output);
+    let path: |stream|::Result = blocks? send(app, ca, MODE, |h3|::PUT, "/wrong", @target [..], limits, @mutable input, @mutable output);
+    let origin: |stream|::Result = blocks? send(
+        app,
+        ca,
+        MODE,
+        |h3|::PUT,
+        "/blocked",
+        "https://other.fixture.test:35448/blocked",
+        limits,
+        @mutable input,
+        @mutable output
+    );
+    limits.response_ms = 5001;
+    let deadline: |stream|::Result = blocks? send(app, ca, MODE, |h3|::PUT, "/blocked", @target [..], limits, @mutable input, @mutable output);
+    let trust: |stream|::Result = blocks? send(app, "/other", MODE, |h3|::PUT, "/blocked", @target [..], options(|h3|::PUT), @mutable input, @mutable output);
+    method.outcome == |nav|::REFUSED && path.outcome == |nav|::REFUSED && origin.outcome == |nav|::REFUSED && deadline.outcome == |nav|::REFUSED
+        && trust.outcome == |nav|::REFUSED && input.sent == 0 && output.heads == 0
+}
+
+machine attempt(
+    app: @mutable |quic|::Session,
+    ca: @[u8],
+    credentials: u8,
+    method: u8,
+    path: @[u8],
+    status: u32,
+    expected: u8
+) -> bool8
+    blocks?
+{
+    mutable address: [u8; 256];
+    let length: u64 = 40 +| path.length;
+    let ready: bool8 = |slice|::copy_bytes_range(@SITE[..], @mutable address[..], 0, 0, 40) && |slice|::copy_bytes_range(
+        path,
+        @mutable address[..],
+        0,
+        40,
+        path.length
+    );
+    mutable input: Input;
+    mutable output: Output;
+    mutable limits: |binary|::Options = options(method);
+    output.write = method != |h3|::GET;
+    output.stop = expected == |nav|::STOPPED;
+    match expected {
+        |nav|::TIMEOUT -> {
+            limits.response_ms = 300;
+        },
+        |nav|::LIMIT -> {
+            limits.max_response = 3;
+        },
+        _ -> {}
+    };
+    let result: |stream|::Result = match ready && length <= 256 {
+        true -> blocks? send(app, ca, credentials, method, path, @address[..length], limits, @mutable input, @mutable output),
+        false -> |stream|::Result { .. }
+    };
+    let visible: bool8 = match expected {
+        |nav|::INVALID -> output.heads == 0 && output.delivered == 0,
+        |nav|::OK ->
+            output.heads == 1 && output.delivered == result.delivered && output.delivered == match method == |h3|::GET {
+                true -> SIZE,
+                false -> 7
+            },
+        |nav|::LIMIT -> output.heads == 1 && output.delivered <= 3,
+        _ -> output.heads == 1 && output.delivered > 0 && output.delivered < SIZE
+    };
+    !output.invalid && visible && result.delivered == output.delivered && input.sent == limits.upload_length && result.outcome == expected && (status == 0
+        || result.status == status)
+}
+
+machine cancel_upload(
+    app: @mutable |quic|::Session,
+    ca: @[u8]
+) -> bool8
+    blocks?
+{
+    mutable input: Input;
+    mutable output: Output;
+    input.stop = true;
+    let result: |stream|::Result = blocks? send(
+        app,
+        ca,
+        MODE,
+        |h3|::POST,
+        "/transfer/abort",
+        "https://xn--bcher-kva.fixture.test:35448/transfer/abort",
+        options(|h3|::POST),
+        @mutable input,
+        @mutable output
+    );
+    input.sent == 0 && output.heads == 0 && result.transport == |h3|::CANCELLED && result.outcome == |nav|::STOPPED
+}
+
+machine test(
+    ca: @[u8]
+) -> i32
+    blocks?
+{
+    mutable app: |quic|::Session;
+    let seed: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::GET, "/transfer/download", 200, |nav|::OK);
+    let denied: bool8 = blocks? forbidden(@mutable app, ca);
+    let post: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::POST, "/transfer/create", 200, |nav|::OK);
+    let put: bool8 = blocks? attempt(@mutable app, ca, |browser|::OMIT, |h3|::PUT, "/transfer/update", 200, |nav|::OK);
+    let replay: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::POST, "/transfer/retry", 421, |nav|::INVALID);
+    let moved: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::PUT, "/transfer/redirect", 307, |nav|::INVALID);
+    let coded: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::GET, "/transfer/encoded", 200, |nav|::INVALID);
+    let duplicate: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::GET, "/transfer/duplicate", 200, |nav|::INVALID);
+    let stopped: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::GET, "/transfer/stop", 200, |nav|::STOPPED);
+    let limited: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::GET, "/transfer/limit", 200, |nav|::LIMIT);
+    let slow: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::GET, "/transfer/slow", 200, |nav|::TIMEOUT);
+    let cancelled: bool8 = blocks? cancel_upload(@mutable app, ca);
+    let final: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::GET, "/transfer/download", 200, |nav|::OK);
+    transition {
+        !seed -> 101,
+        !denied -> 102,
+        !post -> 103,
+        !put -> 104,
+        !replay -> 105,
+        !moved -> 106,
+        !coded -> 107,
+        !duplicate -> 108,
+        !stopped -> 109,
+        !limited -> 110,
+        !slow -> 111,
+        !final -> 112,
+        !cancelled -> 113,
+        _ -> 0
+    }
+}
