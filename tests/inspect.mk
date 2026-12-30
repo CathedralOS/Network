@@ -23,6 +23,13 @@ inspect:
 	$(SMALL_STACK) tests/replay/dns.pcap --endpoints --where dns.answer.ttl </dev/null >build/endpoints.jsonl
 	grep -Fq '"port":53,"first":2,"last":2,"conversations":1,"sent":{"packets":1,"captured":"88"' build/endpoints.jsonl
 	grep -Fq '"endpoints":2,"conversations":1,"skipped_packets":0,"limited_packets":0' build/endpoints.jsonl
+	timeout 10 build/inspect/inspect tests/differential/ntp.pcap --ntp </dev/null >build/ntp.jsonl
+	cmp tools/inspect/fixtures/ntp.jsonl build/ntp.jsonl
+	timeout 10 build/inspect/inspect tests/differential/ntp.pcap --ntp --where 'ntp.mode=4 && flow.reverse=true' </dev/null >build/ntp-reply.jsonl
+	tail -n1 build/ntp.jsonl | cmp - build/ntp-reply.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --ntp </dev/null >build/ntp-empty.jsonl
+	test ! -s build/ntp-empty.jsonl
+	timeout 10 build/inspect/inspect tests/differential/ntp.pcap --ntp --latency </dev/null 2>/dev/null ; test $$? = 2
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --dns --where dns.answer.ttl </dev/null >build/dns-question.jsonl
 	test "$$(wc -l <build/dns-question.jsonl)" = 1
 	grep -Fq '"name":"example.test","request":1,"resolution":6,"delta_ticks":"6"' build/dns-question.jsonl
