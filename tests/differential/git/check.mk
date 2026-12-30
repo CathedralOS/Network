@@ -9,6 +9,13 @@ git-lines:
 	test ! -s $(GIT_LINES)/unexpected
 	ulimit -s 3072; timeout 10 $(INSPECT) $(GIT_LINES)/v2.pcap --decode git 19418 >$(GIT_LINES)/events
 	jq -es 'length==61 and .[-1].kind=="git_summary" and .[-1].client_lines==34 and .[-1].server_lines==26 and .[-1].fin==4 and .[0]."git.start_packet"==4 and .[0].packet==6 and .[0]."git.service"==1 and .[0]."git.wire_length"==65 and .[1]."git.version"==2 and (tostring | test("fixture|2[.]56|refs/|f96818a|127[.]0") | not)' $(GIT_LINES)/events
+	# Compare each complete replay to the original capture-wide rows.
+	ulimit -s 4096; for first in 1 41; do \
+	  timeout 10 $(INSPECT) $(GIT_LINES)/v2.pcap --follow $$first --large --decode git >$(GIT_LINES)/flow-$$first; \
+	  jq -es '.[-1].fin==2 and .[-1].lines==(length-1)' $(GIT_LINES)/flow-$$first; \
+	  jq -c --argjson first "$$first" 'select(."flow.first"==$$first)' $(GIT_LINES)/events | diff -u <(head -n-1 $(GIT_LINES)/flow-$$first) -; \
+	done
+	timeout 10 $(INSPECT) $(GIT_LINES)/v2.pcap --follow 41 --large --decode git --tsv git.sideband_length --where 'git.sideband_control_code=1 && tcp.stream=1' | tail -n+2 | cmp - <(printf '80\t165\n80\t1\n')
 	# Compare all 60 data and control lines. Group by the TCP frame
 	# carrying the final byte to account for split and coalesced lines.
 	timeout 10 $(TSHARK) -n -r $(GIT_LINES)/v2.pcap -d tcp.port==19418,git -Y 'git.length || git.packet_type' -T fields -e frame.number -e tcp.stream -e git.length -e git.packet_type -e git.sideband_control_code | \
@@ -25,3 +32,8 @@ git-lines:
 	  rc=0; timeout 10 $(INSPECT) $(GIT_LINES)/v2.pcap --decode git 19418 $$options >$(GIT_LINES)/refused 2>/dev/null || rc=$$?; \
 	  test "$$rc" = 2; test ! -s $(GIT_LINES)/refused; \
 	done
+	@for arguments in 'git --tsv git.offset,resp.type' 'git --tsv git.offset --where tls.record.length' 'git --capture --where git.version'; do \
+	  rc=0; timeout 10 $(INSPECT) $(GIT_LINES)/v2.pcap --follow 41 --large --decode $$arguments >$(GIT_LINES)/refused 2>/dev/null || rc=$$?; \
+	  test "$$rc" = 2; test ! -s $(GIT_LINES)/refused; \
+	done
+	rc=0; timeout 10 $(INSPECT) $(GIT_LINES)/v2.pcap --follow 1 --large --decode resp --tsv resp.length >$(GIT_LINES)/refused 2>/dev/null || rc=$$?; test "$$rc" = 20 && test ! -s $(GIT_LINES)/refused

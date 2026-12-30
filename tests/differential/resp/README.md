@@ -14,7 +14,11 @@ complete bulk argument in this example.
 
 [Additional generated segments](negative.awk) check a verified repeat,
 a conflicting repeat, missing bytes, partial input, malformed arrays,
-RESP3, reset and a size beyond the decoder budget. See the
+RESP3, reset and a size beyond the decoder budget. The
+[replay cases](reordered.awk) include out-of-order delivery, a second
+copy of the final segment and a malformed suffix after the last matching
+message. Compare both complete recorded streams against the one-pass
+rows, including the first and final packet numbers. See the
 [inspector guide](../../../tools/inspect/guides/resp.md) for examples.
 
 ## Record a fresh session
@@ -38,3 +42,20 @@ The final INCR on a nonnumeric value returns an error. All 144 reply
 bytes must match the [parser test](../../../protocols/resp/tests.omg).
 A separate redis-cli connection verifies PING again. The exercise was
 checked against Redis 8.0.2. Other versions may use different error text.
+
+## Exercise the bulk string limit
+
+After `make inspect` and `make -f tools/capture/Makefile build`, run
+`make -f tests/differential/resp/Makefile large` with the same private
+namespace prerequisites and TShark. The lab paces a binary SET carrying
+8 MiB of zero bytes, then checks Redis's STRLEN reply. Capture is capped
+at 4,096 packets and eight seconds. The lab checks both reports in a
+4 MiB stack, comparing the completion packet for SET with TShark.
+No large capture is checked in.
+
+A local Redis 8.0.2 run yielded 1,161 packets and no drops. Both
+dissectors placed SET's final byte in packet 1,152. GNU time measured
+0.15 seconds and 3,852 KiB peak RSS for the inspector's replay, and
+1.35 seconds and 180,880 KiB for the TShark fields command. These are
+single-run measurements with different report formats. Packetization
+and resource use vary by host.

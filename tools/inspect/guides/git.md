@@ -37,9 +37,21 @@ conversations and supports [recent repeats](events.md#check-recent-retransmissio
 These observations cannot prove that a transfer succeeded or that the
 repository contents are valid.
 
-This profile excludes Git over SSH and HTTP, other protocol versions,
-sideband-all interpretation and `--follow` replay. Default reports omit
-paths, refs, object IDs, pack data and free text. Explicit byte columns
+For [ordered replay](events.md#replay-complete-resp2-messages-and-git-packet-lines),
+select a complete connection by its first packet. The following query
+finds both pack data lines in packet 80, preserving the original TCP
+stream number.
+
+```sh
+build/inspect/inspect build/git.pcap --follow 41 --large --decode git --tsv tcp.stream,git.sideband_length --where 'git.sideband_control_code=1'
+```
+
+A pack can span many lines. Each individual line, including its header,
+must fit the same 65,520-byte limit. This profile excludes Git over
+SSH and HTTP, other protocol versions and sideband-all interpretation.
+
+Default reports omit paths, refs, object IDs, pack data and free text.
+Explicit byte columns
 and capture export may expose the complete repository. With
 `--capture` only the completion frames of selected messages are
 saved. Use [whole-flow export](captures.md#save-whole-flows-matching-an-event)
