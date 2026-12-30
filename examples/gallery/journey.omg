@@ -1,0 +1,203 @@
+// Every hop is a fresh GET on the existing authorized connection.
+// Keep the exchange scratch private until a terminal 200 passes checks.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {resource_service}/costs.omg;
+use {cathedral_http_client}/client.omg as session;
+use {guest_navigation}/gallery.omg;
+use {guest_navigation}/redirect.omg;
+use {network_http_client}/client.omg as http;
+use {network_http_client}/response.omg;
+use {network_http}/syntax.omg;
+
+data Reader {
+    connection: |session|::Session;
+    exchange: |session|::Exchange;
+    body: [u8; 9216];
+    chain: |redirect|::Chain;
+    hops: u64;
+    delivered: u64;
+}
+
+public machine browse(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    end: u64,
+    media: bool8
+) -> u64
+    blocks?
+{
+    mutable reader: Reader;
+    let address: @[u8] = match media {
+        true -> "http://omega.invalid:18184/cards/start",
+        false -> "http://omega.invalid:18184/guide/start"
+    };
+    let started: bool8 = blocks? |session|::open(gate, @mutable reader.connection, @channel, "http://omega.invalid:18184", 16, end);
+    let result: u64 = match started && |redirect|::begin(@mutable reader.chain, address, true, media, false) {
+        true -> blocks? visit(gate, @mutable reader),
+        false -> 50
+    };
+    let clean: bool8 = !started || reader.connection.requests.closed || (blocks? |session|::cancel(gate, @mutable reader.connection));
+    let counts: [u64; 5] = [
+        match media {
+            true -> 2,
+            false -> 1
+        },
+        reader.hops,
+        reader.delivered,
+        result,
+        size_of::<Reader>()
+    ];
+    |costs|::log(gate, "Gallery redirects", @counts[..]);
+    transition clean {
+        true -> result,
+        false -> 51
+    }
+}
+
+machine visit(
+    gate: @|kernel|::Gate,
+    reader: @mutable Reader
+) -> u64
+    blocks?
+{
+    mutable page: |gallery|::Page;
+    let result: u64 = blocks? fetch(gate, reader, false, 0);
+    let length: u64 = reader.connection.requests.reader.message.body_length;
+    let slot: u64 = reader.chain.count -| 1;
+    let ready: bool8 = result == 0 && slot < 4 && reader.chain.targets[slot].length <= 256 && length <= 4096 && |gallery|::discover(
+        @mutable page,
+        @reader.chain.targets[slot].href[..reader.chain.targets[slot].length],
+        @reader.body[..length]
+    ) && page.count == 3 && page.resources[0].style && page.resources[2].poster;
+    match ready {
+        true -> {
+            reader.delivered = 1;
+        },
+        false -> {}
+    };
+    transition {
+        result != 0 -> result,
+        !ready -> 56,
+        _ -> blocks? children(gate, reader, @page, 0)
+    }
+}
+
+machine children(
+    gate: @|kernel|::Gate,
+    reader: @mutable Reader,
+    page: @|gallery|::Page,
+    resource_index: u64
+) -> u64
+    blocks?
+    requires resource_index < 3
+    terminates by 3 - resource_index
+{
+    let media: bool8 = reader.chain.media;
+    let last: bool8 = resource_index == 2;
+    let ready: bool8 = begin_child(@mutable reader.chain, @page.resources[resource_index], media) && (!last || |http|::close_after_next(@mutable reader.connection.requests));
+    let result: u64 = match ready {
+        true -> blocks? fetch(gate, reader, last, 0),
+        false -> 57
+    };
+    let length: u64 = reader.connection.requests.reader.message.body_length;
+    let slot: u64 = reader.chain.count -| 1;
+    let accepted: bool8 = result == 0 && slot < 4 && length <= 9216 && |gallery|::accepts(@reader.chain.targets[slot], @reader.body[..length]);
+    match accepted {
+        true -> {
+            reader.delivered = reader.delivered +| 1;
+        },
+        false -> {}
+    };
+    transition {
+        result != 0 -> result,
+        !accepted -> 58,
+        last -> 0,
+        _ -> blocks? children(gate, reader, page, resource_index + 1)
+    }
+}
+
+machine begin_child(
+    chain: @mutable |redirect|::Chain,
+    item: @|gallery|::Resource,
+    media: bool8
+) -> bool8 {
+    item.length > 0 && item.length <= 256 && |redirect|::begin(chain, @item.href[..item.length], false, media, item.style)
+}
+
+machine fetch(
+    gate: @|kernel|::Gate,
+    reader: @mutable Reader,
+    last: bool8,
+    slot: u64
+) -> u64
+    blocks?
+    requires slot < 4
+    terminates by 4 - slot
+{
+    let address_length: u64 = reader.chain.targets[slot].length;
+    let reply: |http|::Outcome = match reader.chain.count == slot + 1 && address_length > 0 && address_length <= 256 {
+        true ->
+            blocks? |session|::get_recorded(
+                gate,
+                @mutable reader.connection,
+                @reader.chain.targets[slot].href[..address_length],
+                "",
+                @mutable reader.exchange,
+                @mutable reader.body[..]
+            ),
+        false -> |http|::Outcome::Denied
+    };
+    let result: u64 = match reply {
+        |http|::Outcome::Received { status, length, reusable } -> {
+            let size: u64 = reader.exchange.received;
+            let expected: @[u8] = match {
+                reader.chain.document -> "text/html",
+                reader.chain.style -> "text/css",
+                _ -> "image/svg+xml"
+            };
+            match {
+                size > 16384 || reusable == last -> 59,
+                status == 200 -> {
+                    match |response|::content_type(@reader.connection.requests.reader.message, @reader.exchange.response[..size], expected) {
+                        true -> 0,
+                        false -> 60
+                    }
+                },
+                last || length > 512 -> 52,
+                _ -> follow(reader, size)
+            }
+        },
+        _ -> 61
+    };
+    transition {
+        result != 1 -> result,
+        slot == 3 -> 55,
+        _ -> blocks? fetch(gate, reader, last, slot + 1)
+    }
+}
+
+machine follow(
+    reader: @mutable Reader,
+    size: u64
+) -> u64
+    requires size <= 16384
+{
+    let location: |syntax|::Span = |response|::redirect(@reader.connection.requests.reader.message, @reader.exchange.response[..size]);
+    let end: u64 = location.offset +| location.length;
+    let result: u64 = match location.offset < end && end <= size {
+        true -> {
+            match |redirect|::advance(@mutable reader.chain, @reader.exchange.response[location.offset..end]) {
+                |redirect|::Step::Advanced -> {
+                    reader.hops = reader.hops +| 1;
+                    1
+                },
+                |redirect|::Step::Refused -> 53,
+                |redirect|::Step::Repeated -> 54,
+                |redirect|::Step::Limit -> 55
+            }
+        },
+        false -> 52
+    };
+    result
+}

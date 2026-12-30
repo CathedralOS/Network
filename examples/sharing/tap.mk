@@ -24,7 +24,11 @@ run:
 	if test "$${TAP_GUEST:-sharing}" = listening; then modes=(listener)
 	elif test "$${TAP_GUEST:-sharing}" = streams; then modes=(streams)
 	elif test "$${TAP_GUEST:-sharing}" = gallery; then
-	    if test "$${RELOAD:-0}" = 1; then
+	    if test "$${REDIRECTS:-0}" = 1; then
+	        test "$${RELOAD:-0}" = 0
+	        export http_profile=gallery/redirects
+	        modes=(follow foreign credentials ambiguous loop limit class)
+	    elif test "$${RELOAD:-0}" = 1; then
 	        export http_profile=gallery/reload
 	        modes=(cold revalidate fresh changed mismatch)
 	    else modes=(gallery reordered preview blocked duplicate)
@@ -173,6 +177,7 @@ run:
 	    fi
 	    MODE="$$mode" TRANSPORT=tap make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/sharing/peer.mk" verify
 	done
+	if test "$$http_profile" = gallery/redirects; then echo 'PASS: bounded redirects and scoped refusals'; exit 0; fi
 	if test "$$http_profile" = gallery/reload; then
 	    make --no-print-directory -f "$$NETWORK/examples/gallery/reload/peer.mk" compare
 	    exit 0

@@ -10,6 +10,12 @@ SAMPLE := examples/cathedral
 GUEST ?= cathedral
 IP_VERSION ?= 4
 RELOAD ?= 0
+REDIRECTS ?= 0
+ifneq ($(REDIRECTS),0)
+ifneq ($(GUEST):$(REDIRECTS):$(RELOAD),gallery:1:0)
+$(error Select REDIRECTS=1 only with GUEST=gallery and RELOAD=0)
+endif
+endif
 ifneq ($(RELOAD),0)
 ifneq ($(GUEST),gallery)
 $(error RELOAD=1 requires GUEST=gallery)
@@ -166,11 +172,13 @@ stage:
 	if test "$(GUEST)" = gallery; then
 	    mkdir -p "$$stage/examples/gallery/reload"
 	    cp "$$NETWORK/examples/gallery/reload/"*.omg "$$stage/examples/gallery/reload/"
-	    if test "$(RELOAD)" = 1; then
+	    if test "$(RELOAD)" = 1 || test "$(REDIRECTS)" = 1; then
+	        worker=refresh
+	        if test "$(REDIRECTS)" = 1; then worker=journey; fi
 	        entry="$$stage/examples/gallery/main.omg"
 	        grep -Fxq 'use consumer.omg;' "$$entry"
-	        sed -i 's/^use consumer.omg;$$/use refresh.omg as consumer;/' "$$entry"
-	        grep -Fxq 'use refresh.omg as consumer;' "$$entry"
+	        sed -i "s/^use consumer.omg;$$/use $$worker.omg as consumer;/" "$$entry"
+	        grep -Fxq "use $$worker.omg as consumer;" "$$entry"
 	    fi
 	fi
 	cp "$$NETWORK/examples/cathedral/link.json" "$$stage/examples/$(GUEST)/"
