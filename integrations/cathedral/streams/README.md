@@ -1,0 +1,118 @@
+# Byte streams on Cathedral channels
+
+An application can write and read bytes on a provider-approved TCP
+connection without a device handle. The provider decides the peer,
+local link, source ports and deadline. The [two-application guest](../../../examples/streams/)
+uses the same API over IPv4 and IPv6.
+
+| Entry | Responsibility |
+| --- | --- |
+| [client.omg](client.omg) | Open, check readiness, send and receive short prefixes, request FIN and close |
+| [provider.omg](provider.omg) | Attach a permit to one authenticated channel, dispatch one request, revoke one owner |
+| [wire.omg](wire.omg) | Validate the page version, operation, sequence number, counts and status |
+| [tests.omg](tests.omg) | Exercise malformed records, broker capacity and rollback, independent grants and stale flows |
+
+The package imports Cathedral's existing [network contracts](https://github.com/CathedralOS/Cathedral/tree/cca8bf49a568db15db102940f8e359f5017e2a3a/source/platform/contracts/network),
+[broker and IPC implementation](https://github.com/CathedralOS/Cathedral/tree/cca8bf49a568db15db102940f8e359f5017e2a3a/source/platform/services/network)
+and user runtime. Network supplies [socket state](../../../stack/sockets/).
+The endpoint does not need a device of its own. The trusted owner still
+has to poll its NIC and validate the lease or prefix.
+
+## Application
+
+Use one zeroed `client.Stream` and the authenticated IPC channel supplied
+at launch. One task must exclusively own the request and reply directions.
+See the [consumer](../../../examples/streams/consumer.omg) and its
+[Build](../../../examples/streams/build.omg) for the imports and native
+kernel binding.
+
+1. Call `client.open(gate, @mutable stream, @channel, deadline)`. Use
+   an absolute deadline in kernel ticks for the entire flow. A successful
+   OPEN starts an asynchronous connection. Check `client.ready` for
+   writability and the operation status.
+2. Call `client.write` or `client.read` with a nonempty slice. A call
+   waits for one local conversation turn. Network I/O can still report
+   `WouldBlock`. Yield and retry within an application budget. On `OK`
+   advance by exactly `count` bytes. One call transfers at most 1188
+   bytes. A write confirms queue admission. A read exposes only the
+   returned prefix. TCP preserves byte order and has no message boundary.
+3. There is no unsolicited page delivery. An application grants more
+   receive credit by reading. If it pauses, its socket's receive ring
+   can fill and advertise a zero window. Other owners can keep running.
+4. To shut down the write side, call `client.shutdown`. Continue reading
+   until `End` and observing readiness through `Closed` for orderly
+   completion. An active TCP closer can be in TIME_WAIT for 120 seconds.
+   Choose an adequate deadline or provide an explicit cancellation policy.
+5. `client.close` sends Cathedral CLOSE. On an active connection this
+   cancels pending work silently. It sends no TCP reset. After a confirmed
+   close the same channel can open a new flow if its permit allows one.
+   Previously sent bytes cannot be recalled.
+
+A malformed or ambiguous reply sets `stream.failed`. Retire the channel
+and close its rights. Never retry the same operation on another flow
+without application knowledge of whether it took effect. A caller's
+deadline alone cannot revoke the provider's authority. The provider
+separately enforces its own deadline.
+
+## Provider
+
+[This guest](../../../examples/streams/provider.omg) integrates two
+endpoints with one broker, one socket service and a round-robin device
+loop. Use one trusted `provider.Endpoint` per channel.
+
+- Authenticate channel roles from the launch or delegation. Supply a
+  `Permit` with a distinct nonzero socket owner, a different listener
+  identity, a broker service ID, one authorized route binding, a limit
+  of 1–16 attempts and positive byte budgets. Reserve consecutive source
+  ports starting at `route.local_port`. Supply a future absolute
+  `route.expires` in monotonic milliseconds. The socket send limit is
+  1–32768 bytes. The broker rate must be at least 2400 bytes per second.
+  Give a fresh endpoint to `provider.attach`. A failed reservation releases
+  its partial grants. Never share an owner with a different endpoint.
+- Call `provider.step` once per active channel per turn. Supply a fresh
+  initial TCP sequence from the trusted provider for a possible OPEN,
+  the current kernel tick for a nonwaiting receive and the corresponding
+  monotonic millisecond sample for Network. The demonstration uses fixed
+  test sequences. A deployment needs its own sequence policy.
+- Continue driving [socket input and output](../../../stack/sockets/)
+  between turns. Check address validity, permissions and clocks before
+  every operation. An expired permit, lost channel or malformed command
+  stops only that endpoint. `step` returns false on failure. It also
+  marks the endpoint inactive after its last permitted close. Its
+  `last` account snapshot precedes automatic revocation. Inspect
+  `attempts`, `closes`, `requests`, `dropped` and `rejected` separately.
+- Call `provider.revoke` to stop work immediately, including on device
+  or address loss. This retires that owner's socket and both broker
+  grants. The caller remains responsible for releasing the IPC rights.
+  Retire the endpoint, including its local port allocation, before
+  replacing its policy. Follow the socket service's
+  [tuple reuse guidance](../../../stack/sockets/#delay-tcp-reuse-after-forced-teardown).
+
+## Page format
+
+Use Cathedral OPEN, CHECK and CLOSE unchanged. The kernel provides the
+channel identity. A shared page carries the broker-issued flow tag
+outside its message. Requests contain no owner, service, peer, route or
+deadline. Each flow starts its command number at 1 and increments it
+once per reply. Close before the 32-bit counter would wrap.
+
+| Byte offset | Field | Values |
+| --- | --- | --- |
+| 0–3 | Version and direction | Request `4e535401`, reply `4e535481` |
+| 4 | Operation | 1 read, 2 write, 3 readiness, 4 shutdown |
+| 5 | Status | Zero for a request. Use the explicit [reply mapping](wire.omg) |
+| 6–7 | Count | Requested or transferred bytes. Zero on failures and shutdown. A successful readiness reply uses bits 0–2 for readable, writable and EOF |
+| 8–11 | Command number | Nonzero, echoed by the matching reply |
+| 12 onward | Payload | Only write requests and successful read replies have a body, exactly the indicated size |
+
+All multibyte values use network byte order. Operation and status bytes
+are independent of Omega enum positions. The broker charges both the
+header and body against each grant on request and response. A stale tag
+or refused page delivery can be dropped without a reply. An out-of-order
+command in an authenticated page revokes that endpoint. If a reply fails
+after an operation, the operation may already have taken effect.
+
+Run `make check-integrations/cathedral/streams` from Network with the
+[pinned sibling checkout](../../../examples/cathedral/README.md#which-compiler-to-use).
+The [guest procedure](../../../examples/streams/) tests real IPC,
+shared pages, network frames and independent Linux peers.

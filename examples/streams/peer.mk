@@ -86,8 +86,12 @@ define inspect_streams
 	            echoed[client]=echoed[client] $$9
 	        }
 	        if ($$4%2) {
-	            if (eof[client] || $$6!=(initial[client]+9)%modulo || ($$5+bytes)%modulo!=(base[client]+8)%modulo) bad=1
-	            eof[client]=$$1
+	            if (($$4!=17 && !($$4==25 && bytes)) || $$6!=(initial[client]+9)%modulo || ($$5+bytes)%modulo!=(base[client]+8)%modulo) bad=1
+	            if (eof[client]) {
+	                # Linux may repeat a standalone FIN before its ACK arrives.
+	                if (bytes || fin[client]) bad=1
+	                repeated_fin++
+	            } else eof[client]=$$1
 	        }
 	        if ($$4==16 && fin[client] && $$6==(initial[client]+10)%modulo) closed[client]=$$1
 	    }
@@ -98,7 +102,7 @@ define inspect_streams
 	            if (sent[client]!=body[client] || echoed[client]!=body[client]) bad=1
 	            if (!(accepted[client]<eof[client] && eof[client]<fin[client] && fin[client]<closed[client])) bad=1
 	        }
-	        if (!bad) print "slow unique",unique,"repeated",repeated+0,"zero window",blocked,last
+	        if (!bad) print "slow unique",unique,"repeated",repeated+0,"zero window",blocked,last,"repeated FIN",repeated_fin+0
 	        exit bad
 	    }' "$$summary.dns" "$$summary" >"$$summary.account"
 endef

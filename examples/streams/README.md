@@ -1,0 +1,103 @@
+# TCP from two Cathedral applications
+
+The [stream client](../../integrations/cathedral/streams/) reads and
+writes bytes through an authenticated channel. The provider owns the
+device and decides which Linux peer each application can reach. Neither
+application has a device handle. This is an isolated cleartext test with
+synthetic addresses, fixed TCP initial sequences and no upstream link.
+
+## Follow a connection
+
+1. The [launcher](../cathedral/service/tasks.omg) runs one ELF as three
+   separate tasks. The supervisor gives the provider one end of a pair
+   of IPC channels. It keeps its own launch channel. The provider
+   obtains an address and answers the supervisor's brokered DNS request
+   for `omega.invalid`. Only after checking that answer does the supervisor
+   transfer the remaining channel rights to the other reader.
+2. The [provider](provider.omg) attaches a separate permit to each channel.
+   Each gets one socket, four queued send bytes, one broker flow, a
+   1200-byte page budget and 65536 bytes per second. Both expire within
+   18 seconds or at the end of the address assignment. Each pass checks
+   the clock and address, accepts one input frame, visits each channel
+   once and polls for one output frame.
+3. The [delayed reader](consumer.omg) opens port 41900 to Linux port 18182,
+   sends `hold` and reads 224 zero bytes. Linux offers 8192 zero bytes.
+   The reader sleeps five seconds. The remaining 4096 bytes of receive
+   space fill and the socket advertises a zero window.
+4. The supervisor waits one second and opens port 41901 to Linux port
+   18183. It writes `one\ntwo\n` in two four-byte prefixes, reading
+   each echo in two-byte chunks before proceeding. The first sequence
+   starts at `0xfffffff8` and wraps. Linux closes after eight bytes.
+   The client checks EOF, requests its own FIN, waits for `Closed`,
+   closes the flow and verifies that CHECK on its old tag is denied.
+5. On port 41902 the supervisor sends a stale write of `late` on the old
+   tag. It must be dropped. The new connection echoes `sky\nsea\n`.
+   After TCP closes, the supervisor deliberately repeats a command
+   number. The provider revokes that channel while the other reader
+   still has 4096 unread bytes. That reader wakes and cancels its own
+   flow. Cancellation discards local state without sending a TCP reset.
+
+The [entry point](main.omg) checks the task exits. The provider checks
+two TCP closes, one cancellation, a high water mark of one socket per
+owner, exact bytes read and written, one dropped page, one rejected
+command, no active sockets and release of broker grants. The clock
+runs at 100 Hz in this guest. The tasks have a 4000-tick budget and
+the host limits each QEMU run to 110 seconds. Scheduling can change
+packet numbers and repetitions. The test requires the two successful
+exchanges to fit completely between zero-window reports.
+
+## Replay without a device
+
+```bash
+make inspect
+make -f examples/streams/peer.mk replay
+cat build/streams-{4,6}.tsv.account
+```
+
+The [checks](peer.mk) use the inspector to verify DNS, TCP addresses,
+ports, checksums, payloads, sequence numbers, both FIN exchanges and
+the delayed reader's window. The TSV counts overlapping Linux payload
+by byte position, including repeats. Packet evidence cannot establish
+which pages the applications accepted. The live check also requires
+guest account and termination markers and compares every TCP row with
+TShark using raw sequence, acknowledgement and window values.
+
+## Run on an isolated TAP
+
+Use the [guest toolchain, inspector and kernel](../cathedral/README.md#build-the-kernel)
+and the [private Linux namespace setup](../sharing/tap.md).
+Use dnsmasq with DHCP and router advertisement support, TShark, socat
+and GNU `dd` and `head`. Set `SOCAT` for a nonstandard path.
+This profile starts the two socat services without nginx or loss rules.
+The [runner](../sharing/tap.mk) requires an empty child network
+namespace and checks the TAP routes.
+
+```bash
+make -C "$NETWORK" -f examples/cathedral/Makefile tap GUEST=streams IP_VERSION=4
+make -C "$NETWORK" -f examples/cathedral/Makefile tap GUEST=streams IP_VERSION=6
+```
+
+Look in `build/network-guest/` under each printed work directory for
+`build.txt`, `streams.log`, `streams.pcap`, `streams/segments.tsv`
+and `streams/tshark.tsv`. IPv4 uses guest `10.0.2.15` and peer
+`10.0.2.2`. IPv6 uses guest `2001:db8:1::15` and peer `2001:db8:1::2`.
+
+## Recorded boots
+
+[Network b475329](https://github.com/CathedralOS/Network/commit/b475329e417f1ea445edd62893fbbc354f6008c2)
+used Cathedral `cca8bf49a568db15db102940f8e359f5017e2a3a` and Omega
+`e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2` for the kernel, tools,
+guest and inspector. Each boot passed 70 native and Psi comparisons
+before packaging. Linux 6.18.64 ran QEMU 10.0.13 with TCG, dnsmasq
+2.91, socat 1.8.0.3, coreutils 9.7 and TShark 4.4.19.
+
+| Capture | ELF bytes | Delayed bytes unique / repeated | First and last zero window | First echo SYN to final ACK | Second echo SYN to final ACK |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [IPv4](ipv4.pcap) | 372080 | 4320 / 344 | 39–79 | 42–57 | 60–75 |
+| [IPv6](ipv6.pcap) | 372080 | 4320 / 536 | 42–79 | 43–62 | 63–77 |
+
+In the IPv6 capture, Linux repeats its first FIN at packet 57 before the
+guest acknowledges packet 56. Both have sequence 2822896939 and ACK 1.
+Replay counts this separately and still requires exactly eight bytes
+per echo in each direction. These measurements are specific to the
+recorded boots.

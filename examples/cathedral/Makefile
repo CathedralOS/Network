@@ -164,5 +164,6 @@ replay:
 	$(MAKE) --no-print-directory -f examples/concurrent/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/sharing/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/listening/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/streams/peer.mk replay
 
 include examples/cathedral/guest.mk
