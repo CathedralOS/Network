@@ -31,6 +31,8 @@ Run `inspect --filters` without a capture to discover the full display
 vocabulary in JSON Lines. Each row has a name, literal type, accepted
 comparison operators, a `bare` flag indicating presence tests and
 `tsv` indicating whether the name is usable as a column.
+For [comparisons between fields](../../analysis/query/README.md#comparing-fields),
+`field_operators` lists the operators that accept another field of the same type.
 An `id` appears only on projectable numeric fields. Flag and status rows
 also list named symbols. For example, `tcp` has an empty operator list
 and supports bare use. `tcp.port` accepts unsigned comparisons while
@@ -988,6 +990,15 @@ when `frame.status=ok` and `icmp.quote.status=short`. A bare
 and `icmp.quote.ipv6.dst`.
 
 ## Combining typed filters
+
+Use a field, index or aggregate on both sides of a comparison. The
+first example finds the first observed packet of each conversation.
+The second finds DNS responses whose answer TTLs differ.
+
+```sh
+build/inspect/inspect tests/differential/mixed.pcap --tsv flow.first --where 'frame.number == flow.first'
+build/inspect/inspect tests/differential/dns-answers.pcap --tsv dns.answer.ttl --where 'max(dns.answer.ttl) > min(dns.answer.ttl)'
+```
 
 `--filters` lists `in` for fields that accept sets. Use lowercase
 `not`, `and`, `or` or their symbolic equivalents. Group terms with

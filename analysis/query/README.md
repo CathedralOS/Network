@@ -7,6 +7,7 @@ The pure `network_query` package evaluates expressions over a [packet report](..
 | Parse a `--where` expression | [display.omg](display.omg) groups terms | [term.omg](term.omg) checks operators and literal types |
 | Resolve a field or protocol | [catalog.omg](catalog.omg) lists names and types | [selectors.omg](selectors.omg) selects wire fields and aliases |
 | Test a repeated field | [occurrence.omg](occurrence.omg) selects occurrences | [term.omg](term.omg) compares values |
+| Compare fields | [reference.omg](reference.omg) checks types and resolves the right operand | [display.omg](display.omg) tests the selected pairs |
 | Find bytes inside a packet | [contains.omg](contains.omg) bounds the span and compiles the literal | [display.omg](display.omg) chooses the frame or reconstructed DNS message |
 | Match a time or flow | [metadata.omg](metadata.omg) reads packet context | [display.omg](display.omg) supplies context to the term |
 | Query a completed stream event | [observed.omg](observed.omg) defines profiles and types | [stream_fields.omg](stream_fields.omg) names each slot populated by [the adapters](../../tools/inspect/views/events/README.md) |
@@ -71,9 +72,41 @@ In `matches_dns`, only `dns contains` can span TCP segments. It uses the same
 reconstructed message as DNS fields, including when several messages
 complete in one packet. A search predicate emits no matching bytes.
 
+## Comparing fields
+
+Use a second field as the right operand. Both fields must have the same
+type. Unsigned fields support `=`, `==`, `!=`, `<`, `<=`, `>` and `>=`.
+Status, flag, IPv4, IPv6 and MAC fields support `=`, `==` and `!=`.
+The [type checker](reference.omg) also supplies the `field_operators`
+array in `inspect --filters`.
+
+| Expression | Selection |
+| --- | --- |
+| `frame.captured < frame.length` | The capture contains fewer bytes than the original frame |
+| `frame.number == flow.first` | First packet of a tracked conversation |
+| `ipv6.src == ipv6.dst` | The complete 128-bit source and destination match |
+| `count(dns.answer.ttl) > count(dns.qtype)` | More answer TTLs than observed question types |
+| `max(dns.answer.ttl) > min(dns.answer.ttl)` | Answer TTLs differ |
+| `frame.length >= tls.record.length` | A TLS event's completion frame is at least as long as the record payload |
+
+Plain comparisons and `any` succeed on any matching pair. `all` requires
+every pair to match. Write quantifiers on the left. Both operands must
+produce a value even for `!=` and `all`. A missing field produces no
+values, while counting it produces zero. For example, on a row with
+TTLs 120 and 300, `dns.answer.ttl != dns.answer.ttl` succeeds because
+120 differs from 300. Use `all dns.answer.ttl != dns.answer.ttl` to
+require every pair to differ.
+
+Use indexed fields, span coordinates and aggregates on either side.
+Each operand reads from the same completion frame, flow or event that
+would supply its value in a literal comparison. The expression inherits
+flow tracking and protocol requirements from both operands. Distinct
+event profiles cannot be compared. String, method and decimal epoch
+comparisons, bit masks and set members retain their literal syntax.
+
 ## Repeated wire fields
 
-Use an indexed field or aggregate on the left side of a comparison.
+Use an indexed field or aggregate to select an occurrence or summary.
 A wire field is a name with a packet ID in the catalog. The operators
 below apply to that one ID in a report. They cannot combine IDs or
 operate on metadata, event fields or synthetic address aliases.
