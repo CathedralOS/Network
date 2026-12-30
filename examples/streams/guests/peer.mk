@@ -107,10 +107,12 @@ define compare
 	            remote_mac=first+remote_id-1
 	            if (local_id!=1 && local_id!=2) bad=1
 	        }
-	        # Firmware can emit one MLDv1 report per station even when the
-	        # application refuses the MAC. No other refused frame is legal.
-	        $$8==131 {
-	            if ($$7!=34525 || $$3!=86 || $$9!=2 || $$6!=firmware_mac+($$5-base_mac) || ++reports[local_id]>1) bad=1
+	        # OVMF sometimes checks its link-local address before starting
+	        # the kernel. Verify the packet bytes below on both profiles.
+	        $$8==131 || ($$8==135 && $$3==78) {
+	            if ($$7!=34525 || $$9!=2 || $$6!=firmware_mac+($$5-base_mac)) bad=1
+	            if ($$8==131 && ($$3!=86 || ++reports[local_id]>2)) bad=1
+	            if ($$8==135 && ++probes[local_id]>1) bad=1
 	            next
 	        }
 	        profile!="allowed" {bad=1; next}
@@ -140,9 +142,23 @@ define compare
 	            if (messages!=2 || !requests[1] || !requests[2] || !replies[1] || !replies[2]) exit 1
 	        }
 	    ' "$$out.tsv"
-	    tail -n +2 "$$out.tsv" | cut -f2,3 | while read -r offset length; do
-	        od -An -v -tx1 -j "$$offset" -N "$$length" "$$capture" | tr -d ' \n'
-	        echo
+	    tail -n +2 "$$out.tsv" | cut -f2,3,8 | while read -r offset length kind; do
+	        frame=$$(od -An -v -tx1 -j "$$offset" -N "$$length" "$$capture" | tr -d ' \n')
+	        # Require an unspecified source, the station's solicited-node
+	        # group and the exact MLDv1 or duplicate-address payload. The
+	        # inspector verified the two checksum bytes represented by ????.
+	        if test "$$kind" = 131 || test "$$length" = 78; then
+	            suffix="$${frame:22:2}"
+	            ethernet="3333ff1234$${suffix}5254001234$${suffix}86dd"
+	            group="ff0200000000000000000001ff1234$$suffix"
+	            addresses="00000000000000000000000000000000$$group"
+	            if test "$$kind" = 131; then
+	                [[ "$$frame" = "$${ethernet}6000000000200001$${addresses}3a000502000001008300"????"00000000$$group" ]]
+	            else
+	                [[ "$$frame" = "$${ethernet}6000000000183aff$${addresses}8700"????"00000000fe80000000000000505400fffe1234$$suffix" ]]
+	            fi
+	        fi
+	        echo "$$frame"
 	    done | LC_ALL=C sort >"$$out.frames"
 	done
 	cmp "$${result}alice.frames" "$${result}bob.frames"
