@@ -113,3 +113,9 @@ Both families passed 103 native and Psi comparisons before packaging.
 Each ELF occupied 527728 bytes. The per-reader structure measured
 61368 bytes including three private slots, one session and counters.
 It excludes message scratch buffers and the document and link list.
+
+[Network 4ec0348](https://github.com/CathedralOS/Network/commit/4ec0348c6301bfe286b0ebdc971ee459f821d749)
+repeated all ten live cases after adding the 304 Content-Length check.
+The request counts and all byte totals above matched the recorded runs.
+A separate evidence check rejected altered validator, hit count, response
+length and cancellation records.
