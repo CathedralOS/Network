@@ -26,7 +26,10 @@
   offset and length. MSS and window shift are in `value`, timestamps in
   `value` and `echo`. For SACK, `value` is the block count and `block`
   returns the raw edges (RFC 2018). Zero padding is required after EOL.
-  The MSS, window scale and timestamp writers take exact output ranges.
+  The MSS, window scale, timestamp, SACK-permitted and SACK writers take
+  exact output ranges. `sack` accepts one to four blocks with forward
+  modular intervals shorter than half of sequence space. The writer uses
+  the left and right edges, ignoring the decoder's status field.
   Option negotiation and endpoint semantics remain with the caller.
 * [serial.omg](serial.omg) computes unsigned distances and advances modulo
   2³². Compare ordering only within a half-space. Exactly opposite values
