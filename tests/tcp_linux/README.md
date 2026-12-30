@@ -13,7 +13,10 @@ Use a disposable user and network namespace with `/dev/net/tun`, IPv6,
 namespace. The program itself does not unshare. Do not run it directly on
 a shared network. This test is separate from the portable package suite.
 With the sibling Cathedral checkout and Omega environment described in
-the repository README, run from the Network root in Bash.
+the repository README, run from the Network root in Bash. To require
+live DHCPv4 acquisition and IPv6 SLAAC as well, install a DHCP and RA
+capable dnsmasq binary and set `export ASSIGN=1` first. The default
+uses static addresses. Both modes send HTTP only to the Linux peer.
 
 ```bash
 timeout 120 omega build --build-dir build/tap tests/tcp_linux/build.omg </dev/null
@@ -23,23 +26,57 @@ printf '0123456789abcdef%.0s' {1..512} >build/tap/www/body
 unshare --user --map-root-user --net bash <<'LAB'
 set -eu
 ip link set lo up
-timeout 30 build/tap/tcp_linux </dev/null &
+mode=()
+if [ "${ASSIGN:-0}" = 1 ]; then mode=(--assigned); fi
+timeout 55 build/tap/tcp_linux "${mode[@]}" </dev/null &
 client=$!
 until ip link show omega-lab >/dev/null 2>&1; do
     kill -0 "$client" 2>/dev/null || exit 1
     sleep .02
 done
+ip link set dev omega-lab addrgenmode none
 ip link set omega-lab address 02:00:00:00:00:02 up
 ip addr add 192.0.2.2/24 dev omega-lab
 ip -6 addr add 2001:db8:1::2/64 dev omega-lab nodad
+peers=()
+trap 'kill "${peers[@]}" 2>/dev/null || true' EXIT
+if [ "${ASSIGN:-0}" = 1 ]; then
+    ip -6 addr add fe80::2/64 dev omega-lab nodad
+    dnsmasq --no-daemon --conf-file=/dev/null --port=0 --no-hosts --no-resolv \
+        --no-ping --log-facility=- --log-dhcp --pid-file= --leasefile-ro \
+        --dhcp-leasefile=/dev/null --bind-interfaces --interface=omega-lab \
+        --dhcp-range=192.0.2.1,192.0.2.1,255.255.255.0,1h \
+        --dhcp-range=2001:db8:1::,ra-only,64,1h --enable-ra &
+    peers+=("$!")
+fi
 python3 -m http.server 18180 --protocol HTTP/1.1 --bind 192.0.2.2 --directory build/tap/www &
-v4=$!
+peers+=("$!")
 python3 -m http.server 18180 --protocol HTTP/1.1 --bind 2001:db8:1::2 --directory build/tap/www &
-v6=$!
-trap 'kill "$v4" "$v6" 2>/dev/null || true' EXIT
+peers+=("$!")
 wait "$client"
 LAB
 ```
+
+## Assignment before connection
+
+In assigned mode each family has a separate 12-second setup deadline.
+The adapter uses the same route table for address installation and TCP.
+It rejects unexpected addresses and requires at least the full test's
+remaining preferred lifetime. The synthetic MACs, DHCP transaction ID,
+router address, IPv6 prefix, interface identifier, initial delay and
+probe intervals are fixed for this test. There is no static fallback.
+
+A dnsmasq 2.91 run showed DHCP Discover, Offer, Request, ACK, three ARP
+Probes and gateway resolution. IPv6 showed Router Solicitation and
+Advertisement, a DAD solicitation from :: and neighbor resolution. Both
+families completed HTTP with loss and backpressure. The advertisement
+and matching DAD bytes are also replayed by `test_router_bootstrap`.
+dnsmasq may log a device error during cleanup when the TAP disappears.
+
+For a negative check, add
+`ip -6 addr add 2001:db8:1::1/64 dev omega-lab nodad` immediately after
+assigning fe80::2. With the same dnsmasq peer the IPv4 request succeeded
+and the IPv6 conflict stopped the test with status 4 before IPv6 HTTP.
 
 ## Evidence and limits
 
@@ -65,7 +102,7 @@ IPv4 HTTP validated, retransmission and zero window observed
 IPv6 HTTP validated, retransmission and zero window observed
 ```
 
-Exit 2 or 3 indicates TAP setup failure. Exit 4 is route or open failure,
+Exit 2 or 3 indicates TAP setup failure. Exit 4 is assignment, route or open failure,
 5 is deadline exhaustion, 6 is receive or control reply failure, 7 is
 application validation failure, 8 indicates missing loss or window
 evidence, and 9 or 10 indicates output failure. The private lab uses

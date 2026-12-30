@@ -1,0 +1,35 @@
+# Secure WebSocket client on Linux x86-64
+
+Use [the caller](../../tests/wss/main.omg) and its [build graph](../../tests/wss/build.omg)
+to connect a typed state machine. Call `run::<YourState, YourHandler::step>` with an
+explicit canonical `wss://host[:port]` grant, absolute WSS URL, CA path (empty
+for the system roots), deadline in milliseconds and mutable state. The caller
+must be authorized to contact that origin, including addresses returned by the
+system resolver. There is no IP filtering or browser sandbox here.
+
+The direct libsoup 3 session sends the corresponding HTTPS Origin. No proxy,
+redirect following, ambient cookie jar, subprotocol selection or cleartext
+fallback. GIO and the installed TLS provider authenticate the peer. The
+provider handles the handshake, frame processing and control frames. The
+private GLib context runs synchronously on the caller's thread.
+
+The handler sees OPEN, TEXT, BINARY and idle TICK events (about every 50 ms).
+Return WAIT, TEXT or BINARY with length and data, CLOSE for a clean exchange,
+or CANCEL to stop early. Incoming bytes are borrowed for one step only.
+Keep the handler short. Application callbacks and local trust store loading
+cannot be interrupted. The deadline (1 to 300000 ms) drives cancellation
+through the event loop. Completion of a cancelled handshake and up to 150 ms
+of best-effort shutdown can add latency. The result records the outcome,
+peer close code when available, messages submitted and messages delivered.
+Submission says nothing about peer receipt.
+
+Each direction allows 1024 messages of at most 16384 bytes per session.
+The application queue retains at most 16 received messages. Overflow ends
+the session. The provider may close on a payload violation before delivery.
+There is no API for provider send queue occupancy or incremental frame reads.
+
+Run `make -f tests/wss/Makefile` with OpenSSL, websocketd, libsoup 3 and
+glib-networking installed. Local peers require the same Origin. Checks cover
+two text exchanges, binary data with zero and 0xff, normal close, deadline,
+cancellation, malformed outgoing text, length limits, URL and permission
+refusals, wrong certificate identity and unknown root.

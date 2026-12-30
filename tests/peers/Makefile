@@ -12,6 +12,7 @@ check: resolver
 	$(MAKE) -f tests/cors/Makefile
 	$(MAKE) -f tests/hsts/Makefile
 	$(MAKE) -f tests/websocket/Makefile
+	$(MAKE) -f tests/wss/Makefile
 	$(MAKE) -f tools/capture/Makefile check
 	$(MAKE) inspect
 	$(MAKE) -f tests/differential/Makefile
