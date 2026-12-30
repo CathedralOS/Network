@@ -33,8 +33,10 @@ libraries are trusted. The grant does not constrain the resolved IP range.
 
 - Follow at most five 301, 302, 303, 307 or 308 redirects. Reparse each
   Location, remove fragments and check origin again before contact. Reject
-  multiple Location or Content-Type values. Process individual Set-Cookie
-  lines on redirects as well as final responses. The jar holds 16 cookies.
+  multiple Location or Content-Type values and redirects without Location
+  before applying cookies or HSTS. A 304 must also pass cache revalidation
+  before policy updates. Process individual Set-Cookie lines on valid
+  redirects even when the target origin is forbidden. The jar holds 16 cookies.
 - Only an OK outcome makes the first page.length output bytes available.
   Check HTTP status separately. The final target and media type are in the
   Page. The hit flag marks cache reuse. Validated marks reuse after a
@@ -381,5 +383,6 @@ accept one from a peer or return it to page code.
   result can set the job response status, version, length and OK outcome
   and call `complete` once. The original grant, trust file and slot must
   remain unchanged. Never synthesize an OK result or import untrusted
-  state. Completion updates HSTS and cookies and validates Location under
-  the same rules as ordered pages.
+  state. Completion checks singleton fields and redirect metadata
+  before updating HSTS and cookies. These jobs never request revalidation
+  and reject unsolicited 304 responses.

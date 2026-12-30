@@ -62,7 +62,7 @@ make -f tests/peers/Makefile
 | `make -f tests/browser_stream/Makefile trace` | nginx HTTP/2 checks IDNA, HSTS, credentials, POST Origin, WebDAV PUT, a gzip stream, cancellation and no replay on 307 or 421. |
 | `make -f tests/wss/Makefile` | websocketd over TLS checks echo, cancellation, trust isolation and close. |
 | `make -f tests/cors/Makefile` | nginx logs preflights, permitted requests and withheld credentials. Compare line by line. |
-| `make -f tests/strict/Makefile` | nginx and process-local libnss-wrapper check HSTS upgrades on redirects and subdomains, TLS trust isolation, expiry and cache behavior. |
+| `make -f tests/strict/Makefile` | nginx and process-local libnss-wrapper check HSTS upgrades on redirects and subdomains, TLS trust isolation, expiry, cache behavior and rejected redirect and 304 metadata. |
 | `make -f tests/hsts/Makefile` | curl and Omega learn from the same TLS response and upgrade a child domain. |
 | `make -f tests/websocket/Makefile` | websocketd independently checks the upgrade, fragmented echo, ping and shutdown. |
 | `make -f tools/capture/Makefile check` | libpcap selects synthetic packets. Includes live-pipe rotation, replay, short input, output failure and invalid arguments. |
@@ -102,7 +102,7 @@ Use trusted dependencies. Do not substitute a live public peer.
   incremental [record delivery](../tests/routed_https/streaming.omg).
 - [Pinned browser pools](../tests/pinned_pool/) use nginx on IPv4 and
   IPv6. Run `make -f tests/pinned_pool/Makefile trace` to check the
-  exact 11 connections and matching closes, including TLS failures.
+  exact 12 connections and matching closes, including TLS failures.
 - [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run
   `make -f tests/racing/Makefile trace` with strace to count connects and closes.
 - [WebSocket origin identity](../hosted/wss/) uses five websocketd
