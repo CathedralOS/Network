@@ -683,6 +683,23 @@ Every transition on the window and proxy traces must agree for
 `--flows 9` and the default capacity. See the [larger workload](../benchmarks/capture/#tcp-ack-evidence-at-scale)
 for a comparison of over a million ACK links.
 
+## TCP payload coverage
+
+Run `make -f tests/differential/Makefile tcp-coverage` with TShark,
+editcap and text2pcap available. The [comparison](tcp-coverage.mk)
+checks IP and TCP checksums in the [synthetic trace](tcp-coverage.hex).
+A [byte-by-byte reference](tcp-coverage.awk) uses TShark's raw sequence,
+payload and flags for the wrapped connection, a second copy with a
+42-byte snap length, both Linux window peers and the CONNECT recording.
+
+Frame 7 bridges three ranges with eight repeated and three new positions.
+Frame 9 repeats all four positions despite changed bytes. The sparse
+second sender exhausts its eight ranges in frame 20. The third sender
+jumps half a sequence space in frame 23. Their later coverage fields
+must stay absent. In the Linux stalled recording packet 69 repeats
+1,024 positions. The comparison uses observed sequence positions
+independently of TShark's retransmission heuristics.
+
 ## TCP clocks and selective ACKs
 
 After building the inspector, run the [comparison](tcp-analysis.mk)

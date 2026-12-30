@@ -1,0 +1,250 @@
+// Payload sequence coverage for one sender. Retain only the union of
+// observed positions. Repeated positions say nothing about byte equality.
+use {network_tcp}/serial.omg;
+use {network_tcp}/wire.omg as tcp;
+use sequence.omg;
+
+public data Status [copy] {
+    # 1 case Control;
+    # 2 case Measured;
+    # 3 case Unknown;
+    # 4 case Limit;
+}
+
+public data Observation [copy] {
+    status: Status;
+    fresh: u64;
+    repeated: u64;
+    filled: u64;
+    missing: u64;
+}
+
+data Span [copy] {
+    start: u64;
+    stop: u64;
+}
+
+data Union [copy] {
+    spans: [Span; 8];
+    count: u64;
+}
+
+public data Tracker {
+    started: bool8;
+    opening: bool8;
+    closed: bool8;
+    unknown: bool8;
+    limited: bool8;
+    edge: u32;
+    extent: Span;
+    seen: u64;
+    covered: Union;
+}
+
+// A missing history cannot be rebuilt by counting from the next byte.
+// Leave this sender unknown until the caller starts a new conversation.
+public machine observe(
+    sender: @mutable Tracker,
+    segment: @|sequence|::Event
+) -> Observation {
+    let position: |sequence|::Position = segment.position;
+    let syn: bool8 = (segment.flags & |tcp|::SYN) != 0;
+    let fin: bool8 = (segment.flags & |tcp|::FIN) != 0;
+    let valid: bool8 = segment.declared_payload <= 65535 && segment.captured_payload <= segment.declared_payload;
+    let result: Observation = match {
+        position == |sequence|::Position::Control -> Observation { status: Status::Control, .. },
+        position == |sequence|::Position::Reset && segment.declared_payload == 0 -> Observation { status: Status::Control, .. },
+        sender.limited -> Observation { status: Status::Limit, .. },
+        sender.unknown || !valid || (syn && fin) -> Observation { status: Status::Unknown, .. },
+        position == |sequence|::Position::Ambiguous || position == |sequence|::Position::Invalid || position == |sequence|::Position::Reset || position == |sequence|::Position::AfterReset ->
+            Observation { status: Status::Unknown, .. },
+        _ -> locate(sender, segment, syn, fin)
+    };
+    sender.unknown = sender.unknown || result.status == Status::Unknown;
+    sender.limited = sender.limited || result.status == Status::Limit;
+    result
+}
+
+// Put the first observation half a sequence space above zero so that
+// earlier midstream arrivals can extend the left edge. Unwrap subsequent
+// positions relative to the highest declared payload edge, excluding FIN.
+machine locate(
+    sender: @mutable Tracker,
+    segment: @|sequence|::Event,
+    syn: bool8,
+    fin: bool8
+) -> Observation {
+    let payload: u32 = match syn {
+        true -> segment.sequence +% 1,
+        false -> segment.sequence
+    };
+    match !sender.started {
+        true -> {
+            sender.started = true;
+            sender.edge = payload;
+            sender.extent = Span { start: 0x80000000, stop: 0x80000000 };
+        },
+        false -> {}
+    };
+    let ahead: u64 = |serial|::distance(sender.edge, payload) as u64;
+    let behind: u64 = |serial|::distance(payload, sender.edge) as u64;
+    let start: u64 = match ahead < 0x80000000 {
+        true -> sender.extent.stop +| ahead,
+        false -> sender.extent.stop -| behind
+    };
+    let stop: u64 = start +| segment.declared_payload;
+    let ambiguous: bool8 = ahead <= 0x80000000 && ahead +| segment.declared_payload >= 0x80000000;
+    let overflow: bool8 = ahead < 0x80000000 && ahead +| segment.declared_payload > 0xffffffffffffffff - sender.extent.stop;
+    let inconsistent: bool8 = (sender.opening && start < sender.extent.start) || (syn && start > sender.extent.start) || (sender.closed && stop > sender.extent.stop)
+        || (fin && stop < sender.extent.stop);
+    transition {
+        ambiguous || overflow || inconsistent -> Observation { status: Status::Unknown, .. },
+        _ -> include(sender, Span { start: start, stop: stop }, segment.captured_payload, payload, syn, fin)
+    }
+}
+
+machine include(
+    sender: @mutable Tracker,
+    declared: Span,
+    length: u64,
+    payload: u32,
+    syn: bool8,
+    fin: bool8
+) -> Observation {
+    let captured: Span = Span { start: declared.start, stop: declared.start +| length };
+    let inside: u64 = overlap(sender.extent, captured);
+    let repeated: u64 = add(@mutable sender.covered, captured);
+    let fresh: u64 = length -| repeated;
+    sender.seen = sender.seen +| fresh;
+    sender.opening = sender.opening || syn;
+    sender.closed = sender.closed || fin;
+    match declared.start < sender.extent.start {
+        true -> {
+            sender.extent.start = declared.start;
+        },
+        false -> {}
+    };
+    let size: u64 = declared.stop -| declared.start;
+    match declared.stop > sender.extent.stop && size <= 65535 {
+        true -> {
+            sender.edge = payload +% (size as u32);
+            sender.extent.stop = declared.stop;
+        },
+        false -> {}
+    };
+    transition {
+        sender.covered.count > 8 -> Observation { status: Status::Limit, .. },
+        _ ->
+            Observation {
+                status: Status::Measured,
+                fresh: fresh,
+                repeated: repeated,
+                filled: inside -| repeated,
+                missing: sender.extent.stop -| sender.extent.start -| sender.seen
+            }
+    }
+}
+
+machine overlap(
+    left: Span,
+    right: Span
+) -> u64 {
+    let start: u64 = match left.start > right.start {
+        true -> left.start,
+        false -> right.start
+    };
+    let stop: u64 = match left.stop < right.stop {
+        true -> left.stop,
+        false -> right.stop
+    };
+    stop -| start
+}
+
+machine append(
+    ranges: @mutable Union,
+    span: Span
+) {
+    match ranges.count < 8 {
+        true -> {
+            ranges.spans[ranges.count] = span;
+        },
+        false -> {}
+    };
+    ranges.count = ranges.count +| 1;
+}
+
+// Contiguous traffic extends the last span in place.
+machine add(
+    ranges: @mutable Union,
+    captured: Span
+) -> u64 {
+    let last: u64 = ranges.count -| 1;
+    let repeated: u64 = match {
+        captured.start == captured.stop || last >= 8 -> 0,
+        ranges.count == 0 || captured.start > ranges.spans[last].stop -> {
+            append(ranges, captured);
+            0
+        },
+        captured.start == ranges.spans[last].stop -> {
+            ranges.spans[last].stop = captured.stop;
+            0
+        },
+        _ -> {
+            mutable merged: Union;
+            let covered: u64 = collect(ranges, @mutable merged, 0, captured, 0);
+            ranges.spans = merged.spans;
+            ranges.count = merged.count;
+            covered
+        }
+    };
+    repeated
+}
+
+// Keep one pending span while walking the sorted, disjoint union.
+// A bridge may collapse several ranges into a single occupied span.
+machine collect(
+    ranges: @Union,
+    merged: @mutable Union,
+    span_index: u64,
+    pending: Span,
+    repeated: u64
+) -> u64
+    terminates by 8u64 -| span_index
+{
+    mutable next: Span = pending;
+    let shared: u64 = match {
+        span_index >= ranges.count || span_index >= 8 -> {
+            append(merged, pending);
+            0
+        },
+        _ -> {
+            let prior: Span = ranges.spans[span_index];
+            match {
+                prior.stop < pending.start -> append(merged, prior),
+                prior.start > pending.stop -> {
+                    append(merged, pending);
+                    next = prior;
+                },
+                _ -> {
+                    match prior.start < pending.start {
+                        true -> {
+                            next.start = prior.start;
+                        },
+                        false -> {}
+                    };
+                    match prior.stop > pending.stop {
+                        true -> {
+                            next.stop = prior.stop;
+                        },
+                        false -> {}
+                    };
+                }
+            };
+            overlap(prior, pending)
+        }
+    };
+    transition {
+        span_index >= ranges.count || span_index >= 8 -> repeated,
+        _ -> collect(ranges, merged, span_index + 1, next, repeated +| shared)
+    }
+}
