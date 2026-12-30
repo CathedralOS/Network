@@ -75,6 +75,12 @@ Cathedral checkout, `make check-integrations/cathedral` adds bidirectional
 streams, loss, expiry, PMTU, multiple listeners and grant-scoped exchange
 tests through the adapter.
 
+For TCP streams, `stream.set_keepalive(stream, policy, now)` can
+enable [idle probes](../endpoints/tcp_window/#probe-an-idle-connection)
+after the provider admits a stream. The normal `poll` result includes
+the next effective deadline and marks a sent idle probe with
+`keepalive`. Route and binding expiry still apply.
+
 ## Two IPv6 default routers
 
 The [Linux test](../../tests/tcp_linux/silent.md) keeps one stream

@@ -1,3 +1,4 @@
+use keepalive.omg;
 use {network_internet}/address.omg as addr;
 use sack.omg;
 use {network_tcp}/options.omg as opt;
@@ -76,10 +77,33 @@ machine pair(
 )
     crashes? Trap
 {
+    establish(client, server, false);
+}
+
+machine short_idle(
+) -> |keepalive|::Policy {
+    |keepalive|::Policy { idle: 2000, interval: 1000, probes: 3 }
+}
+
+machine establish(
+    client: @mutable |connection|::Connection,
+    server: @mutable |connection|::Connection,
+    enabled: bool8
+)
+    crashes? Trap
+{
     let route: |connection|::Route = |connection|::Route { local_ip: 1, remote_ip: 2, local_port: 1000, remote_port: 80 };
     let reverse: |connection|::Route = |connection|::Route { local_ip: 2, remote_ip: 1, local_port: 80, remote_port: 1000 };
     check(|connection|::open(client, route, 0xfffffffe, false));
     check(|connection|::open(server, reverse, 42, true));
+    match enabled {
+        true -> {
+            check(|connection|::set_keepalive(client, short_idle(), 0));
+            check(|connection|::set_keepalive(server, short_idle(), 0));
+            check(|connection|::deadline(client) == 0 && |connection|::deadline(server) == 0);
+        },
+        false -> {}
+    };
     let syn: |connection|::Segment = |connection|::poll(client, 0);
     let listening: |connection|::Status = |connection|::input(server, @syn.bytes[0..24], 1);
     check(listening in |connection|::Status::Accepted);
@@ -789,4 +813,127 @@ machine test_resegment()
     let all: |connection|::Segment = |connection|::poll(@mutable server, 12);
     check(|connection|::input(@mutable client, @all.bytes[..20], 13) in |connection|::Status::Accepted);
     check(!client.outgoing.resegment && client.outgoing.next == client.outgoing.first);
+}
+
+machine test_idle_policy()
+    satisfies WindowTests::run
+{
+    mutable client: |connection|::Connection;
+    mutable server: |connection|::Connection;
+    let standard: |keepalive|::Policy = |keepalive|::defaults();
+    check(standard.idle == 7200000 && standard.interval == 75000 && standard.probes == 9);
+    check(!|connection|::set_keepalive(@mutable client, standard, 0));
+    pair(@mutable client, @mutable server);
+    check(|connection|::deadline(@client) == 0 && |connection|::poll(@mutable client, 9000000).size == 0);
+    check(|connection|::set_keepalive(@mutable client, standard, 9000001));
+    check(|connection|::deadline(@client) == 16200001);
+    mutable invalid: |keepalive|::Policy = short_idle();
+    invalid.probes = 1;
+    check(!|connection|::set_keepalive(@mutable client, invalid, 9000002));
+    invalid.probes = 17;
+    check(!|keepalive|::valid(invalid));
+    invalid.probes = 2;
+    invalid.interval = 999;
+    check(!|keepalive|::valid(invalid));
+    invalid.interval = 1000;
+    invalid.idle = 0;
+    check(!|keepalive|::valid(invalid));
+    check(|connection|::deadline(@client) == 16200001);
+    check(|connection|::set_keepalive(@mutable client, |keepalive|::Policy { .. }, 9000003));
+    check(|connection|::deadline(@client) == 0 && |connection|::poll(@mutable client, 16200001).size == 0);
+    check(|connection|::set_keepalive(@mutable client, short_idle(), 0xffffffffffffff00));
+    check(|connection|::deadline(@client) == 0xffffffffffffffff);
+    check(|connection|::poll(@mutable client, 0xffffffffffffffff).size == 0 && client.phase in |connection|::Phase::TimedOut);
+}
+
+machine test_idle_deadline()
+    satisfies WindowTests::run
+{
+    mutable client: |connection|::Connection;
+    mutable server: |connection|::Connection;
+    establish(@mutable client, @mutable server, true);
+    check(|connection|::deadline(@client) == 2002 && |connection|::deadline(@server) == 2003);
+    check(|connection|::poll(@mutable client, 2001).size == 0);
+    let first: |connection|::Segment = |connection|::poll(@mutable client, 2002);
+    check(first.size == 20 && first.keepalive && !first.probe && !first.retry);
+    let header: |tcp|::View = |tcp|::decode(@first.bytes[..20]);
+    check(header.sequence == 0xfffffffe && header.acknowledgment == 43 && header.flags == |tcp|::ACK);
+    check(client.outgoing.first == 0xffffffff && client.outgoing.next == client.outgoing.first && client.outgoing.retries == 0);
+    check(|connection|::poll(@mutable client, 2002).size == 0 && |connection|::deadline(@client) == 3002);
+    check(|connection|::poll(@mutable client, 3001).size == 0);
+    check(|connection|::poll(@mutable client, 3002).keepalive);
+    // Poll late. One send, one full final response interval.
+    check(|connection|::poll(@mutable client, 12000).keepalive && client.keepalive.sent == 3);
+    check(|connection|::poll(@mutable client, 12000).size == 0 && |connection|::deadline(@client) == 13000);
+    check(|connection|::poll(@mutable client, 12999).size == 0 && client.phase in |connection|::Phase::Open);
+    check(|connection|::poll(@mutable client, 13000).size == 0 && client.phase in |connection|::Phase::TimedOut);
+    check(client.keepalive.total == 3 && |connection|::deadline(@client) == 0 && !|connection|::set_keepalive(@mutable client, short_idle(), 13000));
+}
+
+machine test_idle_answer()
+    satisfies WindowTests::run
+{
+    mutable client: |connection|::Connection;
+    mutable server: |connection|::Connection;
+    pair(@mutable client, @mutable server);
+    check(|connection|::set_keepalive(@mutable client, short_idle(), 4));
+    check(|connection|::write(@mutable client, "x") == 1 && |connection|::deadline(@client) == 0);
+    pump(@mutable client, @mutable server, 1);
+    check(client.outgoing.next == 0 && |connection|::deadline(@client) == 2004);
+    let probe: |connection|::Segment = |connection|::poll(@mutable client, 2004);
+    check(probe.keepalive && |tcp|::decode(@probe.bytes[..20]).sequence == 0xffffffff);
+    check(|connection|::input(@mutable server, @probe.bytes[..20], 2005) in |connection|::Status::Ignored);
+    mutable ack: |connection|::Segment = |connection|::poll(@mutable server, 2005);
+    check(ack.size == 20 && !ack.keepalive);
+    mutable header: |tcp|::View = |tcp|::decode(@ack.bytes[..20]);
+    check(header.acknowledgment == 0);
+    ack.bytes[16] = ack.bytes[16] ^ 1;
+    check(|connection|::input(@mutable client, @ack.bytes[..20], 2006) in |connection|::Status::Invalid);
+    header.acknowledgment = 0xffffffff;
+    check(|tcp|::encode_ipv4(@mutable ack.bytes[..20], header, 2, 1));
+    receive(@mutable client, 2007, @ack.bytes[..20]);
+    check(client.keepalive.sent == 1 && |connection|::deadline(@client) == 3004);
+    header.acknowledgment = 0;
+    check(|tcp|::encode_ipv4(@mutable ack.bytes[..20], header, 2, 1));
+    receive(@mutable client, 2011, @ack.bytes[..20]);
+    check(client.keepalive.sent == 0 && |connection|::deadline(@client) == 4011);
+    check(|connection|::write(@mutable server, "z") == 1);
+    // Fresh data can carry an older acknowledgment.
+    mutable data: |connection|::Segment = |connection|::poll(@mutable server, 3999);
+    mutable carried: |tcp|::View = |tcp|::decode(@data.bytes[..21]);
+    carried.acknowledgment = 0xffffffff;
+    check(|tcp|::encode_ipv4(@mutable data.bytes[..21], carried, 2, 1));
+    deliver(@mutable client, @data, 3999);
+    check(|rx|::available(@client.incoming) == 1 && |connection|::deadline(@client) == 5999);
+    let answer: |connection|::Segment = |connection|::poll(@mutable client, 3999);
+    check(answer.size == 20 && !answer.keepalive && client.keepalive.total == 1);
+    check(|connection|::close(@mutable client) && |connection|::deadline(@client) == 0);
+    check(!|connection|::set_keepalive(@mutable client, short_idle(), 4000));
+    let fin: |connection|::Segment = |connection|::poll(@mutable client, 5999);
+    check(!fin.keepalive && fin.size == 20 && (fin.bytes[13] & 1) == 1);
+}
+
+machine test_idle_windows()
+    satisfies WindowTests::run
+{
+    mutable client: |connection|::Connection;
+    mutable server: |connection|::Connection;
+    establish(@mutable client, @mutable server, true);
+    mutable data: [u8; 4096];
+    check(|connection|::write(@mutable client, @data[..]) == 4096);
+    pump(@mutable client, @mutable server, 8);
+    check(client.outgoing.peer_window == 0 && |rx|::space(@server.incoming) == 0);
+    check(|connection|::deadline(@client) == 0 && |connection|::deadline(@server) == 0);
+    check(|connection|::poll(@mutable client, 7000).size == 0 && |connection|::poll(@mutable server, 7000).size == 0);
+    check(|connection|::write(@mutable client, "a") == 1);
+    check(|connection|::poll(@mutable client, 7001).size == 0 && |connection|::deadline(@client) == 8001);
+    let persist: |connection|::Segment = |connection|::poll(@mutable client, 8001);
+    check(persist.probe && !persist.keepalive && persist.size == 21);
+    check(|connection|::read(@mutable server, @mutable data[..]) == 4096);
+    move_one(@mutable server, @mutable client, 8100);
+    check(|connection|::deadline(@server) == 10100);
+    move_one(@mutable client, @mutable server, 8101);
+    move_one(@mutable server, @mutable client, 8102);
+    check(|connection|::deadline(@client) == 10102 && |connection|::deadline(@server) == 10101);
+    check(client.keepalive.total == 0 && server.keepalive.total == 0);
 }
