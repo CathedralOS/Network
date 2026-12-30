@@ -1,0 +1,191 @@
+// Controlled side of a pre-authorized UDP candidate pair. A successful
+// response handoff commits nomination. The owner retains all send authority.
+use {network_stun_auth}/binding.omg as auth;
+use {network_stun}/wire.omg;
+use {network_stun}/envelope.omg as env;
+use {omega}/language/core/collections/slice.omg;
+
+public const WAITING: u8 = 1;
+public const CHECKED: u8 = 2;
+public const SELECTED: u8 = 3;
+public const CLOSED: u8 = 4;
+
+public data Pair {
+    phase: u8;
+    peer: u64;
+    address: |wire|::Address;
+    expires: u64;
+    clock: u64;
+    serial: u64;
+    reserved: bool8;
+    nomination: bool8;
+    remote_tie: u64;
+    pending_tie: u64;
+    username: [u8; 257];
+    size: u64;
+    password: [u8; 256];
+    length: u64;
+}
+
+machine chars(
+    value: @[u8],
+    i: u64
+) -> bool8
+    requires i <= value.length
+    terminates by value.length - i
+{
+    let c: u8 = match i < value.length {
+        true -> value[i],
+        false -> 0
+    };
+    let valid: bool8 = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 47;
+    transition {
+        i == value.length -> true,
+        !valid -> false,
+        _ -> chars(value, i + 1)
+    }
+}
+
+public machine start(
+    pair: @mutable Pair,
+    peer: u64,
+    address: |wire|::Address,
+    local: @[u8],
+    remote: @[u8],
+    password: @[u8],
+    now: u64,
+    expires: u64
+) -> bool8 {
+    let a: u64 = local.length;
+    let b: u64 = remote.length;
+    let n: u64 = password.length;
+    let permitted: bool8 = pair.phase == 0 && now < expires && peer != 0 && (address.family == 1 || address.family == 2) && address.port != 0
+        && a >= 4 && a <= 128 && b >= 4 && b <= 128 && n >= 22 && n <= 256 && chars(local, 0) && chars(remote, 0) && chars(password, 0);
+    let valid: bool8 = permitted && a <= 128 && |slice|::copy_bytes_range(local, @mutable pair.username[..], 0, 0, a) && |slice|::copy_bytes_range(
+        remote,
+        @mutable pair.username[..],
+        0,
+        a + 1,
+        b
+    ) && |slice|::copy_bytes_range(password, @mutable pair.password[..], 0, 0, n);
+    match valid && a <= 128 && b <= 128 {
+        true -> {
+            pair.username[a] = 58;
+            pair.size = a + 1 + b;
+            pair.length = n;
+            pair.address = address;
+            pair.peer = peer;
+            pair.clock = now;
+            pair.expires = expires;
+            pair.phase = WAITING;
+        },
+        false -> {}
+    };
+    valid
+}
+
+public machine close(
+    pair: @mutable Pair
+) {
+    mutable empty: [u8; 256];
+    pair.password = empty;
+    pair.length = 0;
+    pair.reserved = false;
+    pair.phase = CLOSED;
+}
+
+machine current(
+    pair: @mutable Pair,
+    peer: u64,
+    now: u64
+) -> bool8 {
+    let valid: bool8 = match {
+        pair.phase == 0 || pair.phase >= CLOSED -> false,
+        now < pair.clock || now >= pair.expires -> {
+            close(pair);
+            false
+        },
+        _ -> {
+            pair.clock = now;
+            peer != 0 && peer == pair.peer
+        }
+    };
+    valid
+}
+
+public machine selected(
+    pair: @mutable Pair,
+    peer: u64,
+    now: u64
+) -> bool8 {
+    current(pair, peer, now) && pair.phase == SELECTED
+}
+
+// Check the actual sender before supplying its peer key. Zero means
+// no reply. Send only to the approved endpoint associated with the key.
+public machine prepare(
+    pair: @mutable Pair,
+    peer: u64,
+    now: u64,
+    packet: @[u8],
+    out: @mutable [u8]
+) -> u64 {
+    let active: bool8 = current(pair, peer, now);
+    let size: u64 = pair.size;
+    let n: u64 = pair.length;
+    let check: |auth|::Request = match active && !pair.reserved && pair.serial < 0xffffffffffffffff && size <= 257 && n <= 256 {
+        true -> |auth|::accept(packet, @pair.username[..size], @pair.password[..n], |env|::LEGACY),
+        false -> |auth|::Request { .. }
+    };
+    let valid: bool8 = check.verified && check.role == 0x802a && check.priority > 0 && (pair.phase == WAITING || pair.remote_tie == check.tie);
+    let bytes: u64 = match valid && n <= 256 {
+        true -> |auth|::success(out, @check.id, @pair.address, @pair.password[..n], |env|::LEGACY),
+        false -> 0
+    };
+    match bytes != 0 {
+        true -> {
+            pair.serial = pair.serial +| 1;
+            pair.reserved = true;
+            pair.pending_tie = check.tie;
+            pair.nomination = check.nominated;
+        },
+        false -> {}
+    };
+    bytes
+}
+
+public machine may_reply(
+    pair: @mutable Pair,
+    peer: u64,
+    now: u64,
+    serial: u64
+) -> bool8 {
+    current(pair, peer, now) && serial == pair.serial && pair.reserved
+}
+
+public machine confirm(
+    pair: @mutable Pair,
+    peer: u64,
+    now: u64,
+    serial: u64,
+    sent: bool8
+) -> bool8 {
+    let live: bool8 = may_reply(pair, peer, now, serial);
+    match live {
+        true -> {
+            pair.reserved = false;
+            match sent {
+                true -> {
+                    pair.remote_tie = pair.pending_tie;
+                    pair.phase = match pair.nomination || pair.phase == SELECTED {
+                        true -> SELECTED,
+                        false -> CHECKED
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    live && sent
+}
