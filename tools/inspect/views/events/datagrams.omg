@@ -1,0 +1,317 @@
+// Run IP reassembly before stream ranking. A completion occupies exactly
+// one input position. Other fragments still advance interval clocks.
+use views/fragments.omg;
+use {network_reassembly}/reassembly.omg as ip;
+use {network_pcap}/record.omg as rec;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/collections/slice.omg;
+use output.omg as out;
+
+public data Sources {
+    packet: u64;
+    count: u64;
+    packets: [u64; 64];
+}
+
+public data Counts {
+    enabled: bool8;
+    delivery: Sources;
+    released: Sources;
+    fragments: u64;
+    completed: u64;
+    duplicates: u64;
+    overlaps: u64;
+    rejected: u64;
+    expired: u64;
+    pending: u64;
+    limits: u64;
+    first_limit: u64;
+    first_gap: u64;
+    first_rejected: u64;
+}
+
+public machine incomplete(
+    counts: @Counts
+) -> bool8 {
+    counts.pending != 0 || counts.expired != 0 || counts.rejected != 0
+}
+
+machine losses(
+    counts: @mutable Counts,
+    expired: @|ip|::Expired,
+    pending: bool8,
+    loss_index: u64
+)
+    terminates by 4u64 -| loss_index
+{
+    match loss_index < expired.count && loss_index < 4 && expired.losses[loss_index].status == |ip|::WAITING {
+        true -> {
+            let earliest: u64 = expired.losses[loss_index].record_id;
+            match counts.first_gap == 0 || earliest < counts.first_gap {
+                true -> {
+                    counts.first_gap = earliest;
+                },
+                false -> {}
+            };
+            match pending {
+                true -> {
+                    counts.pending = counts.pending +| 1;
+                },
+                false -> {
+                    counts.expired = counts.expired +| 1;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition {
+        loss_index >= expired.count || loss_index >= 4 -> {},
+        _ -> losses(counts, expired, pending, loss_index + 1)
+    }
+}
+
+// A section boundary closes all prior interface domains. Quarantined
+// entries were already counted as rejected when the conflict arrived.
+public machine finish(
+    assembly: @mutable |fragments|::State,
+    counts: @mutable Counts,
+    interface_id: u64
+)
+    terminates by 32u64 -| interface_id
+{
+    match counts.enabled && interface_id < 32 {
+        true -> {
+            let expired: |ip|::Expired = |ip|::advance(@mutable assembly.domains[interface_id].table, 0xffffffffffffffff);
+            assembly.domains[interface_id].table.now = 0;
+            assembly.domains[interface_id].started = false;
+            losses(counts, @expired, true, 0);
+        },
+        false -> {}
+    };
+    transition {
+        !counts.enabled || interface_id >= 32 -> {},
+        _ -> finish(assembly, counts, interface_id + 1)
+    }
+}
+
+public machine observe(
+    assembly: @mutable |fragments|::State,
+    counts: @mutable Counts,
+    number: u64,
+    record: |rec|::Record,
+    frame: @[u8],
+    report: @|packet|::Report,
+    raw_ip: @mutable [u8]
+) -> u64 {
+    counts.delivery.count = 0;
+    counts.released.count = 0;
+    match assembly.section != record.section {
+        true -> {
+            finish(assembly, counts, 0);
+            assembly.section = record.section;
+        },
+        false -> {}
+    };
+    let interface_id: u64 = record.interface_id;
+    let length: u64 = match {
+        interface_id >= 32 && !report.fragmented -> 0,
+        interface_id >= 32 -> {
+            counts.fragments = counts.fragments +| 1;
+            limit(counts, number);
+            0
+        },
+        _ -> {
+            let domain: @mutable |fragments|::Domain = @mutable assembly.domains[interface_id];
+            let expired: |ip|::Expired = |fragments|::advance(domain, record);
+            losses(counts, @expired, false, 0);
+            let start: u64 = report.ip_offset;
+            match report.fragmented && start <= frame.length {
+                true -> {
+                    let finding: |ip|::Finding = |fragments|::insert(domain, report, number, @frame[start..]);
+                    counts.fragments = counts.fragments +| 1;
+                    outcome(counts, @domain.table, finding, raw_ip)
+                },
+                false -> 0
+            }
+        }
+    };
+    length
+}
+
+machine limit(
+    counts: @mutable Counts,
+    number: u64
+) {
+    counts.limits = counts.limits +| 1;
+    match counts.first_limit == 0 {
+        true -> {
+            counts.first_limit = number;
+        },
+        false -> {}
+    };
+}
+
+machine outcome(
+    counts: @mutable Counts,
+    table: @|ip|::Table,
+    finding: |ip|::Finding,
+    raw_ip: @mutable [u8]
+) -> u64 {
+    let length: u64 = match {
+        finding.status == |ip|::COMPLETE && finding.count <= 64 && |slice|::copy_bytes_range(@table.output[..], raw_ip, 0, 0, finding.length) -> {
+            counts.completed = counts.completed +| 1;
+            counts.delivery.packet = finding.record_id;
+            counts.delivery.count = finding.count;
+            identify(@mutable counts.delivery, table, 0);
+            finding.length
+        },
+        finding.status == |ip|::WAITING -> 0,
+        finding.status == |ip|::DUPLICATE -> {
+            counts.duplicates = counts.duplicates +| 1;
+            0
+        },
+        finding.status == |ip|::LIMIT -> {
+            limit(counts, finding.record_id);
+            0
+        },
+        _ -> {
+            counts.rejected = counts.rejected +| 1;
+            match finding.status == |ip|::OVERLAP {
+                true -> {
+                    counts.overlaps = counts.overlaps +| 1;
+                },
+                false -> {}
+            };
+            match counts.first_rejected == 0 {
+                true -> {
+                    counts.first_rejected = finding.record_id;
+                },
+                false -> {}
+            };
+            0
+        }
+    };
+    length
+}
+
+machine identify(
+    sources: @mutable Sources,
+    table: @|ip|::Table,
+    span_index: u64
+)
+    terminates by 64u64 -| span_index
+{
+    match span_index < sources.count && span_index < 64 {
+        true -> {
+            sources.packets[span_index] = table.sources[span_index].record_id;
+        },
+        false -> {}
+    };
+    transition {
+        span_index >= sources.count || span_index >= 64 -> {},
+        _ -> identify(sources, table, span_index + 1)
+    }
+}
+
+// Queue slots are recycled. The packet number is the identity check
+// when draining a suffix after an unrelated packet closed a TCP gap.
+public machine remember(
+    destination: @mutable Sources,
+    source: @Sources,
+    span_index: u64
+)
+    terminates by 64u64 -| span_index
+{
+    match span_index == 0 {
+        true -> {
+            destination.packet = source.packet;
+            destination.count = source.count;
+        },
+        false -> {}
+    };
+    match span_index < source.count && span_index < 64 {
+        true -> {
+            destination.packets[span_index] = source.packets[span_index];
+        },
+        false -> {}
+    };
+    transition {
+        span_index >= source.count || span_index >= 64 -> {},
+        _ -> remember(destination, source, span_index + 1)
+    }
+}
+
+public machine link(
+    line: @mutable |out|::Line,
+    counts: @Counts,
+    released: u64
+) {
+    match counts.delivery.count > 0 {
+        true -> {
+            |out|::text(line, ",\"ip_sources\":[");
+            list(line, @counts.delivery, 0);
+        },
+        false -> {}
+    };
+    match released > 0 && counts.released.packet == released && counts.released.count > 0 {
+        true -> {
+            |out|::text(line, ",\"reorder_ip_sources\":[");
+            list(line, @counts.released, 0);
+        },
+        false -> {}
+    };
+}
+
+machine list(
+    line: @mutable |out|::Line,
+    sources: @Sources,
+    span_index: u64
+)
+    terminates by 64u64 -| span_index
+{
+    match span_index < sources.count && span_index < 64 {
+        true -> {
+            match span_index > 0 {
+                true -> |out|::text(line, ","),
+                false -> {}
+            };
+            |out|::number(line, sources.packets[span_index]);
+        },
+        false -> |out|::text(line, "]")
+    };
+    transition {
+        span_index >= sources.count || span_index >= 64 -> {},
+        _ -> list(line, sources, span_index + 1)
+    }
+}
+
+public machine write(
+    line: @mutable |out|::Line,
+    counts: @Counts
+) {
+    match counts.enabled {
+        true -> {
+            |out|::attribute(line, "ip_fragments", counts.fragments);
+            |out|::attribute(line, "ip_reassembled", counts.completed);
+            |out|::attribute(line, "ip_duplicates", counts.duplicates);
+            |out|::attribute(line, "ip_overlaps", counts.overlaps);
+            |out|::attribute(line, "ip_rejected", counts.rejected);
+            |out|::attribute(line, "ip_expired", counts.expired);
+            |out|::attribute(line, "ip_pending", counts.pending);
+            |out|::attribute(line, "ip_limits", counts.limits);
+            match counts.first_gap != 0 {
+                true -> |out|::attribute(line, "ip_first_gap", counts.first_gap),
+                false -> {}
+            };
+            match counts.first_rejected != 0 {
+                true -> |out|::attribute(line, "ip_first_rejected", counts.first_rejected),
+                false -> {}
+            };
+            match counts.first_limit != 0 {
+                true -> |out|::attribute(line, "ip_first_limit", counts.first_limit),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}

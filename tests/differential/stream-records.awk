@@ -31,5 +31,5 @@ function connect(flow) {
 }
 
 BEGIN {
-    printf "%s", le32(2712847316) le16(2) le16(4) le32(0) le32(0) le32(65535) le32(101)
+    printf "%s", le32(2712847316) le16(2) le16(4) le32(0) le32(0) le32(65535) le32(link_type ? link_type : 101)
 }

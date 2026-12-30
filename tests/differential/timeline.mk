@@ -86,3 +86,4 @@ include tests/differential/timeline-table.mk
 include tests/differential/timeline-sse.mk
 include tests/differential/timeline-flows.mk
 include tests/differential/active-decoders.mk
+include tests/differential/application-fragments.mk

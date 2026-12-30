@@ -35,6 +35,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--tsv sse.data` | [Borrow the dispatched event](events/sse.omg) | [Compare three text fields](../../../analysis/query/display.omg) and [stream escaped cells](payloads.omg) |
 | `--tsv tcp.payload` or another byte column | [Projection](../../../analysis/query/projection.omg) marks explicit byte export | [Captured ranges](../../../analysis/query/contains.omg) and [streamed hex cells](payloads.omg) |
 | A packet completes | `emit` requests a packet report or protocol tree | [Field interpretation](../../../analysis/packet/) and [row output](../output.omg) |
+| Application `--reassemble` | [Stream scan](events/stream.omg) admits a datagram on its completing record | [Counters and source packets](events/datagrams.omg) travel with [queued TCP segments](events/delivery.omg) |
 | `--reassemble` | `emit` hands off fragments before display selection | [Fragment domains and expiry](fragments.omg) |
 | `--stats` or `--interval` | `emit` updates [statistics](../../../analysis/statistics/) | [Protocol counts](statistics.omg) or [time intervals](interval.omg) |
 | `--values` | `run` chooses compact storage or an explicit capacity | [Field counts](values.omg) for packet or event rows |
