@@ -7,3 +7,5 @@ or the [Cathedral guest](cathedral/).
 
 To load a document, stylesheet and SVG through a guest broker, see
 [the Chromatic example](chromatic/).
+For incremental dispatch, retry timing and Last-Event-ID, see
+the [EventSource guest](events/).

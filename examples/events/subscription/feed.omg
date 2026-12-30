@@ -1,0 +1,198 @@
+// A single isolated HTTP origin. The retry controller owns the committed
+// event ID. Neither a record nor an ID can grant a new destination.
+use {network_eventsource}/schedule.omg;
+use {network_sse}/stream.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Feed {
+    source: |schedule|::Session;
+    due: u64;
+    request: [u8; 256];
+    size: u64;
+    seen: u64;
+}
+
+public data Finish [copy] {
+    case Retry;
+    case Closed;
+    case BadID;
+    case Media;
+    case Failed;
+}
+
+public machine start(
+    feed: @mutable Feed,
+    now: u64,
+    deadline: u64
+) -> bool8 {
+    let policy: |schedule|::Policy = |schedule|::Policy {
+        initial_ms: 300,
+        minimum_ms: 100,
+        maximum_ms: 500,
+        max_attempts: 3
+    };
+    feed.due = now;
+    |schedule|::start(@mutable feed.source, policy, now, deadline)
+}
+
+public machine claim(
+    feed: @mutable Feed,
+    now: u64
+) -> bool8 {
+    feed.size = 0;
+    let ok: bool8 = |schedule|::claim(@mutable feed.source, now);
+    let n: u64 = feed.source.stream.last.length;
+    let length: u64 = match ok && n <= 1024 {
+        true ->
+            encode(
+                @mutable feed.request[..],
+                "GET /events HTTP/1.1\r\nHost: omega.invalid:18181\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+                @feed.source.stream.last.bytes[..n]
+            ),
+        false -> 0
+    };
+    feed.size = length;
+    length > 0
+}
+
+machine encode(
+    output: @mutable [u8],
+    prefix: @[u8],
+    id: @[u8]
+) -> u64 {
+    let start: u64 = prefix.length;
+    let copied: bool8 = |slice|::copy_bytes_range(prefix, output, 0, 0, start);
+    let end: u64 = start +| 15 +| id.length;
+    transition {
+        !copied -> 0,
+        id.length == 0 -> finish(output, start, "\r\n"),
+        _ -> resume(output, id, start, end)
+    }
+
+    machine finish(
+        bytes: @mutable [u8],
+        offset: u64,
+        suffix: @[u8]
+    ) -> u64 {
+        let ok: bool8 = |slice|::copy_bytes_range(suffix, bytes, 0, offset, suffix.length);
+        transition ok {
+            true -> offset +| suffix.length,
+            false -> 0
+        }
+    }
+
+    machine resume(
+        bytes: @mutable [u8],
+        id: @[u8],
+        start: u64,
+        end: u64
+    ) -> u64 {
+        let ok: bool8 = |slice|::copy_bytes_range("Last-Event-ID: ", bytes, 0, start, 15) && |slice|::copy_bytes_range(id, bytes, 0, start +| 15, id.length);
+        transition ok {
+            true -> finish(bytes, end, "\r\n\r\n"),
+            false -> 0
+        }
+    }
+}
+
+// The caller has already required exactly one Content-Type for HTTP 200.
+// An empty value denotes a missing or ambiguous field.
+public machine headers(
+    feed: @mutable Feed,
+    status: u64,
+    mime: @[u8]
+) -> bool8 {
+    let count: u64 = match mime.length == 0 {
+        true -> 0,
+        false -> 1
+    };
+    let ok: bool8 = status <= 999 && |schedule|::headers(@mutable feed.source, status as u32, count, mime);
+    ok || (status == 204 && feed.source.phase == |schedule|::CLOSED)
+}
+
+// Accept fresh decoded body bytes only. One delivery can contain several
+// complete events, a partial UTF-8 sequence or no event at all.
+public machine consume(
+    feed: @mutable Feed,
+    bytes: @[u8]
+) -> bool8 {
+    feed.source.phase == |schedule|::OPEN && read(feed, bytes, 0)
+
+    machine read(
+        feed: @mutable Feed,
+        bytes: @[u8],
+        offset: u64
+    ) -> bool8
+        requires offset <= bytes.length
+        terminates by bytes.length - offset
+    {
+        let next: |stream|::Result = |schedule|::receive(@mutable feed.source, @bytes[offset..]);
+        let end: u64 = offset +| next.consumed;
+        let ok: bool8 = match {
+            next.status == |stream|::MORE -> end == bytes.length,
+            next.status != |stream|::EVENT || end <= offset || end > bytes.length -> false,
+            !matches(@feed.source.stream.event, feed.seen) -> false,
+            _ -> {
+                feed.seen = feed.seen +| 1;
+                read(feed, bytes, end)
+            }
+        };
+        ok
+    }
+}
+
+machine matches(
+    event: @|stream|::Event,
+    index: u64
+) -> bool8 {
+    let id: u64 = event.id.length;
+    let kind: u64 = event.kind_length;
+    let n: u64 = event.length;
+    let ok: bool8 = match {
+        id > 1024 || kind > 256 || n > 8192 -> false,
+        index == 0 ->
+            |slice|::bytes_equal(@event.id.bytes[..id], "first") && |slice|::bytes_equal(@event.kind[..kind], "progress") && |slice|::bytes_equal(
+                @event.payload[..n],
+                "started"
+            ),
+        index == 1 ->
+            |slice|::bytes_equal(@event.id.bytes[..id], "second") && |slice|::bytes_equal(@event.kind[..kind], "message") && |slice|::bytes_equal(
+                @event.payload[..n],
+                "left\nright"
+            ),
+        index == 2 ->
+            |slice|::bytes_equal(@event.id.bytes[..id], "final") && |slice|::bytes_equal(@event.kind[..kind], "complete") && |slice|::bytes_equal(
+                @event.payload[..n],
+                "resumed"
+            ),
+        _ -> false
+    };
+    ok
+}
+
+// A record lacking its final blank line cannot replace the resume ID.
+// Do not schedule any new attempt after HTTP 204.
+public machine finish(
+    feed: @mutable Feed,
+    now: u64
+) -> Finish {
+    let attempt: u32 = feed.source.attempts;
+    let result: Finish = match {
+        feed.source.phase == |schedule|::CLOSED && attempt == 3 && feed.seen == 3 -> Finish::Closed,
+        feed.source.phase != |schedule|::OPEN || (attempt == 1 && feed.seen != 2) || (attempt == 2 && feed.seen != 3) -> Finish::Failed,
+        !|schedule|::retry(@mutable feed.source, now) -> {
+            match feed.source.reason == |schedule|::IDENTIFIER {
+                true -> Finish::BadID,
+                false -> Finish::Failed
+            }
+        },
+        _ -> {
+            feed.due = feed.source.due;
+            match feed.due == now +| 150 {
+                true -> Finish::Retry,
+                false -> Finish::Failed
+            }
+        }
+    };
+    result
+}

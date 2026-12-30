@@ -11,7 +11,9 @@ GUEST ?= cathedral
 ifeq ($(GUEST),chromatic)
 CHROMATIC_REV := 7ac471bea50a08e12631ebc7dc66afb68a756626250dd72df65a624a455e0213
 else ifneq ($(GUEST),cathedral)
-$(error Expected GUEST=cathedral or GUEST=chromatic)
+ifneq ($(GUEST),events)
+$(error Expected GUEST=cathedral, GUEST=chromatic or GUEST=events)
+endif
 endif
 PACKAGE := source/distribution/lab/network/Network/examples/$(GUEST)
 
@@ -72,6 +74,13 @@ stage:
 	    cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
 	done
 	sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{examples/cathedral,examples/cathedral/service,integrations/cathedral}/build.omg
+	if test "$(GUEST)" = events; then
+	    for d in clients/eventsource protocols/sse examples/events examples/events/subscription; do
+	        mkdir -p "$$stage/$$d"
+	        cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
+	    done
+	    sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage/examples/events/build.omg"
+	fi
 	if test "$(GUEST)" = chromatic; then
 	    for d in clients/cache clients/cookies protocols/url; do
 	        mkdir -p "$$stage/$$d"

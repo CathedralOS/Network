@@ -10,6 +10,7 @@ from **this checkout** without changing their implementations.
 | Event | First decision |
 | --- | --- |
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
+| Consume a live stream | [EventSource guest](../events/) dispatches an event before EOF and resumes with the committed ID |
 | Start with a URL | [Optional Chromatic entry](../chromatic/) follows a redirect and scopes a cookie to the stylesheet |
 | Enter a guest task | [Shared service](service/entry.omg) checks the device grant and dispatches the role |
 | Follow the IPC exchange | [Service map](service/) links the client, platform control protocol, provider and socket pump |
@@ -220,7 +221,8 @@ to succeed. Keep the namespace in place. dnsmasq has no upstream or
 hosts file. To use a locally extracted binary, export `DNSMASQ` and
 `DNS_LIB` with its absolute path and dependency directory. QEMU proxies
 one TCP connection through the gateway to [the loopback peer](../../tests/cathedral_http).
-The [linked profile](../chromatic/) selects nginx and its own checks.
+The [linked profile](../chromatic/) and [event stream](../events/) select
+nginx and their own checks.
 
 Three independent boots require the same results as the captures above.
 The target checks the DNS peer's answer, the client and provider reports,

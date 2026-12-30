@@ -7,8 +7,10 @@ smoke:
 	NETWORK="$$PWD"
 	test -x "$$QEMU" && test -s "$$OVMF" || { echo "Check QEMU and OVMF" >&2; exit 1; }
 	modes=(allowed refused altered)
-	if test "$(GUEST)" = chromatic; then
-	    modes+=(offorigin duplicate foreign broad mismatch)
+	if test "$(GUEST)" != cathedral; then
+	    if test "$(GUEST)" = events; then modes=(allowed refused media unsafe)
+	    else modes+=(offorigin duplicate foreign broad mismatch)
+	    fi
 	    export NGINX_BIN="$${NGINX_BIN:-nginx}"
 	    command -v "$$NGINX_BIN" >/dev/null
 	    command -v tshark >/dev/null
@@ -33,7 +35,9 @@ smoke:
 	done
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/adapter-test source/distribution/lab/network/Network/integrations/cathedral/build.omg </dev/null
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/sockets-test source/distribution/lab/network/Network/stack/sockets/build.omg </dev/null
-	if test "$(GUEST)" = chromatic; then
+	if test "$(GUEST)" = events; then
+	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/event-tests "$(PACKAGE)/subscription/build.omg" </dev/null
+	elif test "$(GUEST)" = chromatic; then
 	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/url-tests "$(PACKAGE)/navigation/build.omg" </dev/null
 	fi
 	timeout 180 "$$h" --build-tool "$$PWD" "$$OMEGA_BIN" linux_x86_64 omega-component-packager "$$OMEGA_LIBRARY_ROOT" </dev/null
@@ -75,11 +79,11 @@ smoke:
 	    --port=53 --address=/omega.invalid/"$$ANSWER" --local-ttl=60 >dns.log 2>&1 &
 	dns=$$!
 	trap 'kill "$$dns" 2>/dev/null || true' EXIT
-	if test "$(GUEST)" = chromatic; then
+	if test "$(GUEST)" != cathedral; then
 	    mkdir "$$MODE"
-	    make -C "$$MODE" --no-print-directory -f "$$NETWORK/examples/chromatic/peer.mk" prepare
+	    make -C "$$MODE" --no-print-directory -f "$$NETWORK/examples/$(GUEST)/peer.mk" prepare
 	    # The user namespace maps only the invoking uid, as root.
-	    timeout 130 "$$NGINX_BIN" -g 'user root;' -p "$$PWD/$$MODE/" -e stderr -c "$$NETWORK/examples/chromatic/nginx.conf" >http.log 2>&1 &
+	    timeout 130 "$$NGINX_BIN" -g 'user root;' -p "$$PWD/$$MODE/" -e stderr -c "$$NETWORK/examples/$(GUEST)/nginx.conf" >http.log 2>&1 &
 	else
 	    peer=("$$PEER")
 	    if test "$$MODE" = altered; then peer+=(--alter); fi
@@ -88,7 +92,7 @@ smoke:
 	web=$$!
 	trap 'kill "$$dns" "$$web" 2>/dev/null || true' EXIT
 	web_ready() {
-	    if test "$(GUEST)" = chromatic; then test -s "$$MODE/nginx.pid"
+	    if test "$(GUEST)" != cathedral; then test -s "$$MODE/nginx.pid"
 	    else grep -q 'HTTP peer ready' http.log
 	    fi
 	}
@@ -119,7 +123,7 @@ smoke:
 	grep -aq 'Network supervisor has no device' serial.log
 	if test "$(GUEST)" = chromatic; then test "$$(grep -ac 'Chromatic origin and URL verified' serial.log)" = 1; fi
 	grep -aq 'Network DHCP lease and ARP probes verified' serial.log
-	if test "$(GUEST)" = chromatic; then
+	if test "$(GUEST)" != cathedral; then
 	    kill -0 "$$web"
 	fi
 	if test "$$MODE" = refused; then
@@ -129,9 +133,9 @@ smoke:
 	    kill -0 "$$web"
 	else
 	    case "$(GUEST),$$MODE" in
-	        cathedral,*|chromatic,foreign|chromatic,broad) count=1;;
+	        cathedral,*|chromatic,foreign|chromatic,broad|events,media|events,unsafe) count=1;;
 	        chromatic,offorigin) count=2;;
-	        chromatic,duplicate) count=3;;
+	        chromatic,duplicate|events,allowed) count=3;;
 	        chromatic,mismatch) count=4;;
 	        chromatic,allowed|chromatic,altered) count=5;;
 	        *) exit 1;;
@@ -153,6 +157,16 @@ smoke:
 	    fi
 	    if test "$$count" = 5; then grep -aq 'Chromatic stylesheet revalidated' serial.log; fi
 	    case "$$MODE" in
+	        media|unsafe)
+	            grep -aq 'Cathedral kernel: initial program stopped: Returned(15)' serial.log
+	            if grep -aq 'EventSource retry scheduled' serial.log; then exit 1; fi
+	            if test "$$MODE" = media; then
+	                grep -aq 'EventSource media type refused' serial.log
+	                if grep -aq 'EventSource first event' serial.log; then exit 1; fi
+	            else
+	                grep -aq 'EventSource first event before response completion' serial.log
+	                grep -aq 'EventSource resume ID refused' serial.log
+	            fi;;
 	        mismatch)
 	            grep -aq 'Chromatic stylesheet validation refused' serial.log
 	            grep -aq 'Cathedral kernel: initial program stopped: Returned(13)' serial.log
@@ -170,7 +184,11 @@ smoke:
 	            grep -aq 'Network HTTP content refused' serial.log
 	            grep -aq 'Cathedral kernel: initial program stopped: Returned(14)' serial.log;;
 	        allowed)
-	            if test "$(GUEST)" = chromatic; then grep -aq 'Chromatic document, stylesheet and badge verified' serial.log
+	            if test "$(GUEST)" = events; then
+	                grep -aq 'EventSource first event before response completion' serial.log
+	                test "$$(grep -ac 'EventSource retry scheduled' serial.log)" = 2
+	                grep -aq 'EventSource stopped on 204' serial.log
+	            elif test "$(GUEST)" = chromatic; then grep -aq 'Chromatic document, stylesheet and badge verified' serial.log
 	            else grep -aq 'Network HTTP 8192-byte response verified' serial.log
 	            fi
 	            grep -aq 'Cathedral network: verified' serial.log
@@ -182,12 +200,14 @@ smoke:
 	cp serial.log "$$MODE.log"
 	for log in dns http qemu; do mv "$$log.log" "$$MODE-$$log.log"; done
 	NETNS
-	    if test "$(GUEST)" = chromatic; then
-	        MODE="$$mode" make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/chromatic/peer.mk" verify
+	    if test "$(GUEST)" != cathedral; then
+	        MODE="$$mode" make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/$(GUEST)/peer.mk" verify
 	    fi
 	done
 	timeout 10 "$$NETWORK/build/inspect/inspect" refused.pcap --where tcp </dev/null >denied.jsonl
 	test ! -s denied.jsonl
-	echo "PASS: verified HTTP (0), rejected DNS (12), rejected body (14)"
+	if test "$(GUEST)" = events; then echo "PASS: incremental SSE, resumed twice and stopped on 204 (0), rejected DNS (12), duplicate type and unsafe ID (15)"
+	else echo "PASS: verified HTTP (0), rejected DNS (12), rejected body (14)"
+	fi
 	if test "$(GUEST)" = chromatic; then echo "PASS: rejected duplicate media type or changed validator (13), foreign URLs and broad cookie scope (15), nginx and TShark verified"; fi
 	echo "Captures and logs: $$dir"

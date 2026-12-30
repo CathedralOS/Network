@@ -1,0 +1,134 @@
+use {cathedral_fetch}/entry.omg;
+use {cathedral_fetch}/broker.omg;
+use {cathedral_fetch}/client.omg;
+use {cathedral_fetch}/runtime.omg as clock;
+use {runtime}/kernel.omg;
+use {runtime}/time.omg;
+use {guest_events}/feed.omg;
+
+public machine omega_app_step(
+    first: u64,
+    second: u64,
+    g: @|kernel|::Gate
+) -> u64
+    blocks?
+    terminates?
+{
+    blocks? |entry|::fetch(g, first, |broker|::Profile::Events)
+}
+
+public LiveEvents satisfies |entry|::Application {
+    machine run(
+        g: @|kernel|::Gate,
+        link: @mutable |client|::Connection
+    ) -> |client|::Result
+        reaches none
+        blocks?
+    {
+        let resolved: |client|::Result = blocks? |client|::resolve(g, link, "omega.invalid");
+        mutable feed: |feed|::Feed;
+        let result: |client|::Result = match {
+            !(resolved in |client|::Result::Resolved) -> resolved,
+            !|feed|::start(@mutable feed, now(g), |clock|::ms(link.end)) -> |client|::Result::Failed,
+            _ -> blocks? subscribe(g, link, @mutable feed, 3)
+        };
+        result
+    }
+}
+
+machine now(
+    g: @|kernel|::Gate
+) -> u64 {
+    |clock|::ms(|clock|::ticks(g))
+}
+
+// Park against the existing clock grant, then recheck time at claim.
+machine subscribe(
+    g: @|kernel|::Gate,
+    link: @mutable |client|::Connection,
+    feed: @mutable |feed|::Feed,
+    left: u64
+) -> |client|::Result
+    blocks?
+    terminates by left
+{
+    let due: u64 = feed.due;
+    let ready: bool8 = now(g) >= due || (blocks? |time|::park_until(g, (due +| 9) / 10)) == |kernel|::TIMED_OUT;
+    let claimed: bool8 = ready && left > 0 && |feed|::claim(feed, now(g));
+    mutable response: |client|::Response;
+    let size: u64 = feed.size;
+    let started: bool8 = claimed && size > 0 && size <= 256 && (blocks? |client|::begin(g, link, @feed.request[..size], @mutable response));
+    let outcome: |feed|::Finish = match started {
+        true -> blocks? stream(g, link, feed, @mutable response, 0, 64),
+        false -> |feed|::Finish::Failed
+    };
+    let result: |client|::Result = match {
+        outcome in |feed|::Finish::Media -> {
+            |clock|::report(g, "EventSource media type refused\n");
+            |client|::Result::Blocked
+        },
+        outcome in |feed|::Finish::BadID -> {
+            |clock|::report(g, "EventSource resume ID refused\n");
+            |client|::Result::Blocked
+        },
+        outcome in |feed|::Finish::Closed -> {
+            |clock|::report(g, "EventSource stopped on 204\n");
+            |client|::Result::Verified
+        },
+        (outcome in |feed|::Finish::Retry) && left > 1 -> {
+            |clock|::report(g, "EventSource retry scheduled\n");
+            blocks? subscribe(g, link, feed, left - 1)
+        },
+        _ -> |client|::Result::Failed
+    };
+    result
+}
+
+// A zero cursor means the full HTTP header has not been accepted yet.
+// Consume each subsequent slice once, including any suffix on the last page.
+machine stream(
+    g: @|kernel|::Gate,
+    link: @mutable |client|::Connection,
+    feed: @mutable |feed|::Feed,
+    response: @mutable |client|::Response,
+    cursor: u64,
+    left: u64
+) -> |feed|::Finish
+    blocks?
+    terminates by left
+{
+    let step: |client|::Step = blocks? |client|::next(g, link, response);
+    let head: u64 = response.body_start;
+    let size: u64 = response.size;
+    let begin: u64 = match cursor == 0 {
+        true -> head,
+        false -> cursor
+    };
+    let before: u64 = feed.seen;
+    let result: |feed|::Finish = match {
+        step in |client|::Step::Failed || begin > size || size > 8448 -> |feed|::Finish::Failed,
+        head == 0 && left > 1 -> blocks? stream(g, link, feed, response, 0, left - 1),
+        head == 0 -> |feed|::Finish::Failed,
+        cursor == 0 && !headers(feed, response) -> |feed|::Finish::Media,
+        begin < size && !|feed|::consume(feed, @response.bytes[begin..size]) -> |feed|::Finish::Failed,
+        before == 0 && feed.seen > 0 && !(step in |client|::Step::More) -> |feed|::Finish::Failed,
+        step in |client|::Step::Complete -> |feed|::finish(feed, now(g)),
+        left <= 1 -> |feed|::Finish::Failed,
+        _ -> {
+            match before == 0 && feed.seen > 0 {
+                true -> |clock|::report(g, "EventSource first event before response completion\n"),
+                false -> {}
+            };
+            blocks? stream(g, link, feed, response, size, left - 1)
+        }
+    };
+    result
+}
+
+machine headers(
+    feed: @mutable |feed|::Feed,
+    response: @|client|::Response
+) -> bool8 {
+    let mime: |client|::Span = |client|::unique(response, "content-type");
+    mime.start <= mime.end && mime.end <= 8448 && |feed|::headers(feed, response.status, @response.bytes[mime.start..mime.end])
+}

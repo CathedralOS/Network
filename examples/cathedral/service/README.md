@@ -10,6 +10,7 @@ driver, broker and shared-page contracts.
 | Build | Application | Provider schedule |
 | --- | --- | --- |
 | [Default](../build.omg) | [FixedRequest](../main.omg) | DNS, stream |
+| [Events](../../events/build.omg) | [LiveEvents](../../events/main.omg) | DNS, subscribe, resume, stop |
 | [Chromatic](../../chromatic/build.omg) | [LinkedPage](../../chromatic/main.omg) | DNS, redirect, HTML, stylesheet, validation, badge |
 
 The profile comes from the launch artifact. Neither an IPC message nor a
@@ -34,8 +35,16 @@ GET. Body-bearing responses require one matching Content-Type without
 parameters. Use `unique` with a lowercase name
 for a field that must occur once. Missing, empty or duplicate fields
 yield an empty span. A redirect grants no authority to follow its Location.
-Responses must be fixed length or a bodyless 304. Each is limited to
+Responses must be fixed length or a bodyless 204 or 304. Each is limited to
 8448 bytes including headers and at most 64 pages. On failure discard the connection.
+
+For [incremental consumption](../../events/main.omg), call `begin` and
+keep the same response and connection through successive `next` calls.
+Check `body_start > 0` before reading headers. A `More` result exposes
+a prefix. Keep the offset already consumed so a page cannot dispatch an
+event twice. Only `Complete` confirms the final page totals, closes the
+flow and enables another request. On failure or early stop, retire the
+channel and let the supervisor cancel the provider.
 
 The [clock](runtime.omg) converts guest ticks. The deadline covers the
 whole sequence. The [guest recipe](../README.md) describes the grants
