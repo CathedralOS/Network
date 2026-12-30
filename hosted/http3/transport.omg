@@ -1,0 +1,206 @@
+// Own QUIC inside the caller's socket lifetime. Drive HTTP streams between datagram exchanges.
+use {system}/time/time_host.omg;
+use {network_host}/datagram.omg as udp;
+use {system}/network/network.omg as net;
+use addresses.omg;
+use model.omg;
+use provider.omg;
+use streams.omg;
+
+machine exchange(
+    connection: @mutable |model|::Connection,
+    client: @mutable |net|::DatagramSocket,
+    remote: |net|::EndpointAddress,
+    hostname: @[u8; 254],
+    connection_id: @[u8; 16],
+    anchors: @[u8; 4096],
+    timeout_ms: u32,
+    body: @mutable [u8]
+) -> u8
+    blocks?
+{
+    connection.peer = remote;
+    connection.addrlen = match remote.family in |net|::AddressFamily::Ipv6 {
+        true -> 28,
+        false -> 16
+    };
+    connection.local = |addresses|::address_bytes(client.local);
+    connection.remote = |addresses|::address_bytes(remote);
+    connection.deadline = now() +| (timeout_ms as u64);
+    let config: u64 = |provider|::Provider::config(1);
+    match config != 0 {
+        true -> {
+            match configure(config, anchors) {
+                true -> {
+                    connection.quic = |provider|::Provider::connect(
+                        hostname,
+                        connection_id,
+                        16,
+                        @connection.local,
+                        connection.addrlen,
+                        @connection.remote,
+                        connection.addrlen,
+                        config
+                    );
+                },
+                false -> {}
+            };
+            |provider|::Provider::config_free(config);
+        },
+        false -> {}
+    };
+    let outcome: u8 = match connection.quic == 0 {
+        true -> |model|::FAILED,
+        false -> blocks? drive(connection, client, body, 65536)
+    };
+    match connection.http != 0 {
+        true -> {
+            |provider|::Provider::free_session(connection.http);
+        },
+        false -> {}
+    };
+    match connection.quic != 0 {
+        true -> {
+            mutable reason: [u8; 1];
+            _ = |provider|::Provider::close(connection.quic, 1, 0, @reason, 0);
+            _ = blocks? flush(connection, client, 2);
+            |provider|::Provider::destroy(connection.quic);
+        },
+        false -> {}
+    };
+
+    outcome
+}
+
+machine configure(
+    config: u64,
+    ca: @[u8; 4096]
+) -> bool8 {
+    let alpn: [u8; 3] = [2, 104, 51];
+    |provider|::Provider::verify(config, 1);
+    |provider|::Provider::no_migration(config, 1);
+    |provider|::Provider::max_idle_timeout(config, 30000);
+    |provider|::Provider::max_send_udp_payload_size(config, 1350);
+    |provider|::Provider::max_recv_udp_payload_size(config, 1500);
+    |provider|::Provider::initial_max_data(config, 1048576);
+    |provider|::Provider::initial_max_stream_data_bidi_local(config, 524288);
+    |provider|::Provider::initial_max_stream_data_uni(config, 65536);
+    |provider|::Provider::initial_max_streams_uni(config, 3);
+    |provider|::Provider::max_connection_window(config, 1048576);
+    |provider|::Provider::max_stream_window(config, 524288);
+    |provider|::Provider::trust_file(config, ca) == 0 && |provider|::Provider::alpn(config, @alpn, 3) == 0
+}
+
+machine drive(
+    connection: @mutable |model|::Connection,
+    socket: @mutable |net|::DatagramSocket,
+    body: @mutable [u8],
+    fuel: u64
+) -> u8
+    blocks?
+    terminates by fuel
+{
+    let ready: bool8 = connection.http != 0 || |provider|::Provider::established(connection.quic) == 0 || |streams|::start(connection);
+    let result: u8 = match {
+        !ready -> |model|::PROTOCOL,
+        connection.http == 0 -> 0,
+        _ -> |streams|::events(connection, body, 64)
+    };
+    let step: u8 = match {
+        result != 0 -> result,
+        |provider|::Provider::closed(connection.quic) != 0 -> |model|::FAILED,
+        !blocks? flush(connection, socket, 64) -> |model|::FAILED,
+        _ -> blocks? receive(connection, socket)
+    };
+    transition {
+        step != 0 -> step,
+        fuel == 0 -> |model|::LIMIT,
+        _ -> blocks? drive(connection, socket, body, fuel - 1)
+    }
+}
+
+machine flush(
+    connection: @|model|::Connection,
+    socket: @|net|::DatagramSocket,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    mutable bytes: [u8; 1350];
+    mutable info: [u64; 36];
+    let send_result: i64 = |provider|::Provider::send(connection.quic, @mutable bytes, 1350, @mutable info);
+    let count: u64 = match send_result > 0 {
+        true -> send_result as u64,
+        false -> 0
+    };
+    let sent: bool8 = match count > 0 && count <= 1350 {
+        true ->
+            match blocks? |net|::NetworkService::send_datagram_to(socket, connection.peer, @bytes[..count]) {
+                |net|::TransferOutcome::Ok { count as actual } -> actual == count,
+                _ -> false
+            },
+        false -> false
+    };
+    transition {
+        send_result == -1 -> true,
+        !sent || fuel == 0 -> false,
+        _ -> blocks? flush(connection, socket, fuel - 1)
+    }
+}
+
+machine receive(
+    connection: @|model|::Connection,
+    socket: @mutable |net|::DatagramSocket
+) -> u8
+    blocks?
+{
+    let time: u64 = now();
+    let left: u64 = connection.deadline -| time;
+    let timer: u64 = |provider|::Provider::timeout(connection.quic);
+    let wait: u64 = match {
+        timer < left -> timer,
+        _ -> left
+    };
+    mutable bytes: [u8; 1501];
+    let info: [u64; 4] = [
+        address_of(@connection.remote) as u64,
+        connection.addrlen as u64,
+        address_of(@connection.local) as u64,
+        connection.addrlen as u64
+    ];
+    let status: u8 = match {
+        time >= connection.deadline || wait > 300000 -> |model|::TIMED_OUT,
+        _ ->
+            match blocks? |udp|::receive(socket, @mutable bytes[..], wait as u32) {
+                |net|::DatagramReceiveOutcome::Error { kind } ->
+                    match {
+                        !(kind in |net|::NetworkErrorKind::TimedOut) -> |model|::FAILED,
+                        now() >= connection.deadline -> |model|::TIMED_OUT,
+                        _ -> {
+                            |provider|::Provider::expire(connection.quic);
+                            0
+                        }
+                    },
+                |net|::DatagramReceiveOutcome::Ok { count, peer } ->
+                    match {
+                        !|udp|::same_peer(peer, connection.peer) || count == 0 -> 0,
+                        count > 1500 -> |model|::LIMIT,
+                        _ -> {
+                            let receive_result: i64 = |provider|::Provider::receive(connection.quic, @mutable bytes, count, @info);
+                            match {
+                                receive_result >= 0 || receive_result == -1 -> 0,
+                                |provider|::Provider::established(connection.quic) == 0 -> |model|::HANDSHAKE,
+                                _ -> |model|::FAILED
+                            }
+                        }
+                    }
+            }
+    };
+    status
+}
+
+machine now(
+) -> u64 {
+    |time_host|::TimeHost::monotonic_ticks() / 1000000
+}

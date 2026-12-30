@@ -1,5 +1,13 @@
 # Secure WebSocket client on Linux x86-64
 
+Start at [session.omg](session.omg) for `run` and the handler loop.
+[request.omg](request.omg) validates the grant and constructs the handshake.
+[lifetime.omg](lifetime.omg) owns setup, handshake completion and teardown.
+Even a partially opened channel goes through `release`. Native callbacks in
+[provider.omg](provider.omg) share one queue. The handshake consumes its
+completion before the tick timer starts. Message tags own a retained payload
+that either the handler loop or the shutdown drain must release.
+
 Use [the caller](../../tests/wss/main.omg) and its [build graph](../../tests/wss/build.omg)
 to connect a typed state machine. Call `run::<YourState, YourHandler::step>` with an
 explicit canonical `wss://host[:port]` grant, absolute WSS URL, CA path (empty
