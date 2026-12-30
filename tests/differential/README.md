@@ -6,6 +6,11 @@ Only local synthetic captures are read. TShark runs with name resolution
 disabled and IPv4, TCP and UDP checksum verification enabled. Both raw outputs
 and the normalized rows are saved in `build/differential`.
 
+[NTP timing and exchange export](ntp.mk) compares five captures
+against TShark, including IPv4 and IPv6 [chronyd replies](../../examples/streams/sntp/).
+Run `make -f tests/differential/ntp.mk` to isolate row, clock,
+duplicate, ambiguity and export checks.
+
 For each row, compare packet number, timestamp, captured and original lengths
 and the complete set of [mapped numeric fields](fields.tsv). Preserve wire
 order for repeated fields. Missing and unexpected fields fail the comparison.

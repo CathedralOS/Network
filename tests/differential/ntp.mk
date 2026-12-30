@@ -7,7 +7,7 @@ INSPECT ?= build/inspect/inspect
 TSHARK ?= tshark
 EDITCAP ?= editcap
 SOURCE := tests/differential/ntp.pcap
-GUEST ?= examples/streams/sntp
+SNTP_CAPTURES ?= examples/streams/sntp
 compare:
 	mkdir -p build/differential
 	dir=$$(mktemp -d build/differential/ntp.XXXXXXXX)
@@ -19,7 +19,7 @@ compare:
 	    test "$${fraction:6}" = 000
 	    printf '%s\n' "$$((10#$$seconds * 1000000 + 10#$${fraction:0:6}))"
 	}
-	for capture in $(SOURCE) $(GUEST)/{alarm,observed}-{4,6}.pcap; do
+	for capture in $(SOURCE) $(SNTP_CAPTURES)/{alarm,observed}-{4,6}.pcap; do
 	    prefix="$$dir/$$(basename "$$capture")"
 	    timeout 10 "$(TSHARK)" -n -r "$$capture" -o udp.check_checksum:TRUE -Y ntp -T fields \
 	        -e frame.number -e frame.time_epoch -e ntp.flags.mode -e ntp.flags.li \
@@ -127,4 +127,19 @@ compare:
 	# Fill a clock with 16 outstanding requests then force eviction.
 	{ head -c24 $(SOURCE); for packet in {1..17}; do tail -c106 "$$dir/question"; done; } >"$$dir/full"
 	refuse 4 "$$dir/full"
+	# At expiry an unanswered request keeps its own unresolved
+	# selection, even after the new query takes its slot.
+	cp $(SOURCE) "$$dir/fresh"
+	printf '\037' | dd of="$$dir/fresh" bs=1 seek=24 conv=notrunc status=none
+	printf '\040' | dd of="$$dir/fresh" bs=1 seek=130 conv=notrunc status=none
+	{ cat "$$dir/question"; tail -c212 "$$dir/fresh"; } >"$$dir/slot"
+	refuse 19 "$$dir/slot" --where 'frame.number=1'
+	inspect "$$dir/slot" --capture-exchanges --where 'frame.number=3' | cmp - "$$dir/fresh"
+	# Two queries, the second at t=2. An ambiguous response at t=2
+	# disputes the later surviving candidate despite a unique hit at t=31.
+	cp "$$dir/ambiguous" "$$dir/disputed"
+	printf '\002' | dd of="$$dir/disputed" bs=1 seek=130 conv=notrunc status=none
+	tail -c106 "$$dir/late" >>"$$dir/disputed"
+	inspect "$$dir/disputed" | jq -es 'length==4 and .[2].outcome=="ambiguous" and .[3].outcome=="matched" and .[3].request==2' >/dev/null
+	refuse 19 "$$dir/disputed" --where 'frame.number=4'
 	printf 'NTP captures and derived rows in %s\n' "$$dir"

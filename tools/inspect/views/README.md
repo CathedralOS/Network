@@ -37,6 +37,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--reassemble` | `emit` hands off fragments before display selection | [Fragment domains and expiry](fragments.omg) |
 | `--stats` or `--interval` | `emit` updates [statistics](../../../analysis/statistics/) | [Protocol counts](statistics.omg) or [time intervals](interval.omg) |
 | `--values` | `run` chooses compact storage or an explicit capacity | [Field counts](values.omg) for packet or event rows |
+| `--ntp` | [Track NTP on each interface](ntp.omg) | [Reject disputed pairs](ntp_exchanges.omg) before [UDP export](udp_capture.omg) |
 | `--dns` | `emit` passes the report and selection state | [DNS correlation](dns.omg) |
 | `--joins` | [First TCP packet](joins.omg) selects a [DNS snapshot](../../../analysis/joins/) | [Candidate and handshake rows](joins/report.omg) |
 | `--conversations` | [Size a listing](../../../analysis/conversations/listing.omg) and assign each packet once | [Filter each identity](conversations.omg) and [record timing](timing.omg) |
