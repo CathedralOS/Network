@@ -93,3 +93,20 @@ tls-joins:
 	for args in '--tls' '--tls 0' '--tls 65536' '--tls abc' '--tls 443 --protobuf' '--tls 443 --capture'; do \
 	  rc=0; timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins $$args >/dev/null 2>&1 || rc=$$?; test "$$rc" = 2; \
 	done
+
+.PHONY: service-times
+compare: service-times
+service-times: tls-joins
+	ulimit -s 6144; timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins --tls 443 --latency >$(D)/service-times.jsonl
+	jq -esf $(SRC)/service-times.jq $(D)/service-times.jsonl
+	# Recover the first connection's six phase durations from the TShark clock.
+	timeout 10 $(TSHARK) -nr $(D)/joins-tls.pcap -Y 'tcp.stream==0 or frame.number<3' -Tfields -e frame.number -e frame.time_relative | \
+	  awk '{ticks[$$1]=int($$2*1000000+.5)} END {print ticks[2]-ticks[1];print ticks[3]-ticks[2];print ticks[5]-ticks[3];print ticks[7]-ticks[5];print ticks[9]-ticks[7];print ticks[9]-ticks[1]}' >$(D)/service-times.reference
+	timeout 10 $(INSPECT) $(D)/joins-tls.pcapng --joins --tls 443 --latency --where 'tcp.stream=0' | \
+	  jq -r 'select(.samples==1 and .p50.low==.p99.high) | (.p50.low|tonumber)*1000000|round' | diff -u $(D)/service-times.reference -
+	timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins --tls 443 --latency --where 'tcp.stream=2' | \
+	  jq -es 'map(.samples)==[0,0,1,1,1,0,null] and .[-1].selected==1 and .[-1].responses==12'
+	timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins --tls 8443 --latency | \
+	  jq -es 'length==7 and all(.[:6][]; .samples==0 and .missing==0 and .p50==null) and .[-1].selected==0'
+	rc=0; timeout 10 $(INSPECT) $(D)/joins-busy.pcap --joins --tls 443 --latency >$(D)/service-limited.jsonl 2>/dev/null || rc=$$?; test "$$rc" = 4
+	jq -es 'length==7 and .[2].samples==65 and .[4].missing==65 and .[-1].tls_limited==1' $(D)/service-limited.jsonl

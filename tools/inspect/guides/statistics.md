@@ -178,6 +178,9 @@ build/inspect/inspect tests/differential/joins.pcap --dns --latency
 build/inspect/inspect tests/replay/dns.pcap --dns --latency --flows 512 --where 'dns.flags.response=true && flow.reverse=true'
 ```
 
+For a common connection population across DNS, TCP and TLS use
+[`--joins --tls PORT --latency`](joins.md#compare-service-phases).
+
 ### Group responses by a numeric field
 
 Add `--by FIELD` after `--latency` for HTTP or TLS responses, DNS replies over
