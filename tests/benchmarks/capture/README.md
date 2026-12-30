@@ -10,6 +10,28 @@ The **check** target generates two local files over 2 MiB, verifies a final matc
 
 The time printed by Bash measures each complete pipeline including generation, pipe I/O, filtering, dissection and JSON export. This is a throughput test of scanning over large records with one matching field. It does not estimate the cost of full protocol decoding or printing every packet. For a rough GiB/s measurement divide four by elapsed seconds for each pipeline.
 
+## Large TCP export
+
+Run `make -f tests/benchmarks/capture/Makefile long-stream` with TShark,
+Perl and GNU time. Allow about 260 MiB of working space. The target
+writes a synthetic capture and [inspector](../../../tools/inspect/guides/tcp.md#large-transfers)
+output. It decodes TShark's `-z follow,tcp,raw,0` hexadecimal rows and
+compares all 133,955,584 bytes. The timings include dissection and output.
+TShark writes hex to a pipe, and the inspector writes binary to a file.
+The final column gives peak resident memory in KiB.
+
+The shorter `check` uses 33 TCP payloads delivered in reverse sequence
+order, crossing both 1 MiB and sequence wrap. It checks every byte under
+a 3,072 KiB stack limit. Repeating the final segment with matching data
+must preserve the export. Changing one repeated byte or dropping the
+low-address segment must return exit 9 and no output.
+
+The `stream-capacity` target repeats the same five bytes in 1,048,576
+segments. The index must accept exactly that many payload ranges, validate
+every duplicate and return five bytes. Adding a single repeat after the
+FINs must return exit 4 without output. One local run reached 34,200 KiB
+peak RSS in 5.14 seconds at the limit.
+
 ## Field value capacity
 
 Run `make -f tests/benchmarks/capture/Makefile capacity` with jq and awk.

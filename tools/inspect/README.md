@@ -28,6 +28,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Match addresses, bytes and field comparisons, or export columns | `--where`, `--tsv` | [Filters and fields](guides/filters.md) |
 | Count packets, endpoints or values | `--stats`, `--interval`, `--endpoints`, `--dns`, `--values` | [Statistics](guides/statistics.md) |
 | Identify a conversation or examine loss and retransmission | `--conversations`, `--follow FIRST` | [TCP and UDP conversations](guides/tcp.md) |
+| Export a complete TCP direction from a file | `--follow FIRST --large --raw-a` or `--raw-b` | [Large transfers](guides/tcp.md#large-transfers) |
 | Read messages in one TCP conversation | `--follow FIRST --full` with a protocol | [Application records](guides/applications.md) |
 | Query HTTP, TLS, DNS, MQTT or WebSocket across conversations | `--decode NAME PORT` | [Stream events](guides/events.md) |
 | List or export HTTP/1 and HTTP/2 responses | `--follow FIRST --objects` | [HTTP objects](guides/objects.md) |

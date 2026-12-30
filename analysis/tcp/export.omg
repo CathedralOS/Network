@@ -27,21 +27,21 @@ public data Stream {
 public machine capacity(
     bytes: u64
 ) -> u64 {
-    let n: u64 = (bytes / 9) * 8;
-    transition n > 0x7fffffff {
+    let usable: u64 = (bytes / 9) * 8;
+    transition usable > 0x7fffffff {
         true -> 0x7fffffff,
-        false -> n
+        false -> usable
     }
 }
 
 public machine status(
-    s: @Stream
+    stream: @Stream
 ) -> u8 {
     transition {
-        s.failure != 0 -> s.failure,
-        !s.anchored -> START_MISSING,
-        !s.fin -> END_MISSING,
-        s.extent != s.covered -> GAP,
+        stream.failure != 0 -> stream.failure,
+        !stream.anchored -> START_MISSING,
+        !stream.fin -> END_MISSING,
+        stream.extent != stream.covered -> GAP,
         _ -> COMPLETE
     }
 }
@@ -51,107 +51,137 @@ public machine status(
 // retransmission. Never use the output prefix until status is COMPLETE
 // after observing the entire capture.
 public machine observe(
-    s: @mutable Stream,
+    stream: @mutable Stream,
     scratch: @mutable [u8],
     segment: @[u8],
     declared: u64
 ) {
-    let t: |tcp|::View = |tcp|::decode(segment);
-    let n: u64 = t.header_length;
-    let syn: bool8 = (t.flags & |tcp|::SYN) != 0;
-    let fin: bool8 = (t.flags & |tcp|::FIN) != 0;
-    let limit: u64 = capacity(scratch.length);
+    let placement: Placement = plan(stream, capacity(scratch.length), segment, declared);
+    let start: u64 = placement.header;
+    match placement.captured != 0 && start <= segment.length {
+        true -> insert(stream, scratch, @segment[start..], placement.offset, 0),
+        false -> {}
+    };
+}
+
+public data Placement [copy] {
+    offset: u64;
+    header: u64;
+    captured: u64;
+}
+
+// Validate the shared SYN, FIN and sequence policy before choosing a
+// storage strategy. The caller accounts for coverage and comparisons.
+public machine plan(
+    stream: @mutable Stream,
+    limit: u64,
+    segment: @[u8],
+    declared: u64
+) -> Placement {
+    let header: |tcp|::View = |tcp|::decode(segment);
+    let header_length: u64 = header.header_length;
+    let syn: bool8 = (header.flags & |tcp|::SYN) != 0;
+    let fin: bool8 = (header.flags & |tcp|::FIN) != 0;
+    mutable range: Placement;
     match {
-        s.failure != 0 -> {},
-        t.status != |tcp|::OK || declared < segment.length || declared > 65535 || n > segment.length || (syn && fin) -> {
-            s.failure = INVALID;
+        stream.failure != 0 -> {},
+        limit > 0x7fffffff -> {
+            stream.failure = LIMIT;
         },
-        (t.flags & |tcp|::RST) != 0 -> {
-            s.failure = RESET;
+        header.status != |tcp|::OK || declared < segment.length || declared > 65535 || header_length > segment.length || (syn && fin) -> {
+            stream.failure = INVALID;
         },
-        !s.anchored && !syn -> {
-            s.failure = START_MISSING;
+        (header.flags & |tcp|::RST) != 0 -> {
+            stream.failure = RESET;
         },
-        s.anchored && s.capacity != limit -> {
-            s.failure = INVALID;
+        !stream.anchored && !syn -> {
+            stream.failure = START_MISSING;
         },
-        n == declared && !syn && !fin -> {},
+        stream.anchored && stream.capacity != limit -> {
+            stream.failure = INVALID;
+        },
+        header_length == declared && !syn && !fin -> {},
         _ -> {
             let start: u32 = match syn {
-                true -> t.sequence +% 1,
-                false -> t.sequence
+                true -> header.sequence +% 1,
+                false -> header.sequence
             };
-            match !s.anchored {
+            match !stream.anchored {
                 true -> {
-                    s.anchored = true;
-                    s.base = start;
-                    s.capacity = limit;
+                    stream.anchored = true;
+                    stream.base = start;
+                    stream.capacity = limit;
                 },
                 false -> {}
             };
-            let offset: u64 = |serial|::distance(s.base, start) as u64;
-            let end: u64 = offset +| (declared - n);
+            let offset: u64 = |serial|::distance(stream.base, start) as u64;
+            let end: u64 = offset +| (declared - header_length);
             match {
                 offset >= 0x80000000 || (syn && offset != 0) -> {
-                    s.failure = OUTSIDE;
+                    stream.failure = OUTSIDE;
                 },
                 end > limit -> {
-                    s.failure = LIMIT;
+                    stream.failure = LIMIT;
                 },
-                (s.fin && end > s.extent) || (fin && (end < s.extent || (s.fin && end != s.extent))) -> {
-                    s.failure = CONFLICT;
+                (stream.fin && end > stream.extent) || (fin && (end < stream.extent || (stream.fin && end != stream.extent))) -> {
+                    stream.failure = CONFLICT;
                 },
                 _ -> {
-                    s.fin = s.fin || fin;
-                    match end > s.extent {
+                    stream.fin = stream.fin || fin;
+                    match end > stream.extent {
                         true -> {
-                            s.extent = end;
+                            stream.extent = end;
                         },
                         false -> {}
                     };
-                    insert(s, scratch, @segment[n..], offset, 0);
+                    range = Placement {
+                        offset: offset,
+                        header: header_length,
+                        captured: segment.length - header_length
+                    };
                 }
             };
         }
     };
+    range
 }
 
 machine insert(
-    s: @mutable Stream,
+    stream: @mutable Stream,
     scratch: @mutable [u8],
     payload: @[u8],
     offset: u64,
-    i: u64
+    byte_index: u64
 )
-    terminates by payload.length -| i
+    terminates by payload.length -| byte_index
 {
-    let at: u64 = offset +| i;
-    let index: u64 = s.capacity +| (at / 8);
+    let at: u64 = offset +| byte_index;
+    let index: u64 = stream.capacity +| (at / 8);
     match {
-        i >= payload.length -> {},
-        at >= s.capacity || at >= scratch.length || index >= scratch.length -> {
-            s.failure = LIMIT;
+        byte_index >= payload.length -> {},
+        at >= stream.capacity || at >= scratch.length || index >= scratch.length -> {
+            stream.failure = LIMIT;
         },
         _ -> {
             let mask: u8 = 1u8 << ((at % 8) as u8);
             match {
                 (scratch[index] & mask) == 0 -> {
                     scratch[index] = scratch[index] | mask;
-                    scratch[at] = payload[i];
-                    s.covered = s.covered +| 1;
+                    scratch[at] = payload[byte_index];
+                    stream.covered = stream.covered +| 1;
                 },
-                scratch[at] == payload[i] -> {
-                    s.repeated = s.repeated +| 1;
+                scratch[at] == payload[byte_index] -> {
+                    stream.repeated = stream.repeated +| 1;
                 },
                 _ -> {
-                    s.failure = CONFLICT;
+                    stream.failure = CONFLICT;
                 }
             };
         }
     };
     transition {
-        i >= payload.length || s.failure != 0 -> {},
-        _ -> insert(s, scratch, payload, offset, i + 1)
+        byte_index >= payload.length || stream.failure != 0 -> {},
+        _ -> insert(stream, scratch, payload, offset, byte_index + 1)
     }
 }
 

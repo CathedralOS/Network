@@ -152,6 +152,8 @@ compare:
 	test -s $(D)/raw-a && test -s $(D)/raw-b
 	grep -E '^[0-9a-f]+$$' $(D)/raw.tshark | tr -d '\n' | cmp - $(D)/raw-a
 	grep -E '^[[:blank:]]+[0-9a-f]+$$' $(D)/raw.tshark | tr -d '\t \n' | cmp - $(D)/raw-b
+	timeout 10 $(EDITCAP) -F pcapng tools/inspect/fixtures/export.pcap $(D)/raw.pcapng
+	for side in a b; do timeout 10 $(INSPECT) $(D)/raw.pcapng --follow 1 --large --raw-$$side | od -An -tx1 -v | tr -d ' \n' | cmp - $(D)/raw-$$side; done
 	for kind in udp tcp; do \
 	  case $$kind in udp) capture=$(D)/dns.pcap;; tcp) capture=tools/inspect/fixtures/export.pcap;; esac; \
 	  timeout 10 $(TSHARK) -n -r "$$capture" -q -z "endpoints,$$kind" >$(D)/$$kind.endpoints; \

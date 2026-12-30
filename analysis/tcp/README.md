@@ -130,3 +130,37 @@ out-of-order tail can have an earlier `source` than its `ready` packet.
 A segment repairing the first byte can release the entire suffix at
 once. The search uses the coverage bitmap already owned by the export
 observer and one 32-bit prefix length per contributing segment.
+
+## Export with payloads in external storage
+
+Use [ranges.omg](ranges.omg) when a caller can revisit the original
+capture. The [inspector](../../tools/inspect/views/large/follow.omg)
+demonstrates file access. The range index itself needs no filesystem or
+allocation authority.
+
+1. Create a zeroed `Index` and caller-owned `Range` array. Call `record`
+   once per observed TCP segment in capture order. Supply the absolute
+   source offset of the TCP header and the same segment and declared
+   length as [directional export](export.omg). Include SYN and FIN.
+   The caller selects a single conversation and rejects observed resets
+   in either direction even when exporting just one.
+2. Call `seal` to order ranges by direction, sequence offset from the SYN
+   and source offset. In-place heapsort bounds work by O(n log n).
+   The array holds at most 1,048,576 payload observations including
+   retransmissions. Each direction spans at most 2,147,483,647 bytes.
+3. While there is no failure and `consumed < count`, call `next`.
+   For a nonzero comparison length, supply both complete byte slices
+   from unchanged storage to `confirm` before advancing. A different
+   byte poisons the entire export. A gap is definitive after sorting.
+4. Check `status` for each requested direction. Only `COMPLETE` authorizes
+   reading the ranges in `[..retained]`. Call `locate` on that compact
+   slice to map a direction and byte offset to an ordinal. An ordinal
+   equal to the slice length means the byte is absent.
+
+The sorted scan retains the untrimmed observation with the furthest
+end in the current direction. Since each new start is at or beyond
+that observation's start, a single comparison covers its entire
+overlap. Only the previously unseen suffix enters the compact output.
+A nested repeat can therefore be checked against bytes already
+trimmed from an earlier range. See `nested_retransmissions` in
+[tests.omg](tests.omg) for a conflicting suffix.
