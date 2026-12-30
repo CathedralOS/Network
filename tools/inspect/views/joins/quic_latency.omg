@@ -1,0 +1,111 @@
+// Each phase sees precisely the selected client Initials, including
+// unanswered attempts. A Retry is the first visible reaction even if
+// server Initial and Handshake packets arrive later.
+use views/joins/quic.omg;
+use views/joins/latency.omg as phases;
+use views/joins/report.omg as rows;
+use views/latency.omg;
+use output.omg as out;
+use {network_statistics}/latency.omg as histogram;
+use {network_joins}/answers.omg;
+use {network_joins}/connect.omg;
+use {network_joins}/age.omg;
+use {network_quic_observe}/attempt.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+public machine write(
+    history: @|rows|::History,
+    work: @|quic|::Workspace,
+    line: @mutable |out|::Line,
+    limits: @mutable |phases|::Limits
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    phase(history, work, line, limits, |latency|::Metric::DnsResponse) && phase(history, work, line, limits, |latency|::Metric::ReplyToInitial)
+        && phase(history, work, line, limits, |latency|::Metric::QuicResponse) && phase(history, work, line, limits, |latency|::Metric::ServerInitial)
+        && phase(history, work, line, limits, |latency|::Metric::QuicHandshake) && phase(history, work, line, limits, |latency|::Metric::QueryToQuic)
+}
+
+machine phase(
+    history: @|rows|::History,
+    work: @|quic|::Workspace,
+    line: @mutable |out|::Line,
+    limits: @mutable |phases|::Limits,
+    metric: |latency|::Metric
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable series: |latency|::Series;
+    collect(@history.answers, work, @mutable series, metric, 0);
+    |phases|::emit(line, @series, @work.columns, history.selected, metric, limits)
+}
+
+machine collect(
+    table: @|answers|::Table,
+    work: @|quic|::Workspace,
+    series: @mutable |latency|::Series,
+    metric: |latency|::Metric,
+    number: u64
+)
+    terminates by 32768u64 -| number
+{
+    match number < 32768 && number < work.tally.quic.connections && work.rows[number].matches != 0 {
+        true -> {
+            let snapshot: @|quic|::Snapshot = @work.dns[number];
+            let sample: |histogram|::Sample = measure(metric, table, snapshot, @work.rows[number].summary);
+            |phases|::add(series, sample, snapshot.group, work.columns.count == 1);
+        },
+        false -> {}
+    };
+    transition {
+        number >= 32768 || number >= work.tally.quic.connections -> {},
+        _ -> collect(table, work, series, metric, number + 1)
+    }
+}
+
+machine measure(
+    metric: |latency|::Metric,
+    table: @|answers|::Table,
+    snapshot: @|quic|::Snapshot,
+    summary: @|attempt|::Summary
+) -> |histogram|::Sample {
+    let arrival: |attempt|::Arrival = match metric {
+        |latency|::Metric::QuicHandshake -> summary.handshake,
+        |latency|::Metric::ServerInitial -> summary.server_initial,
+        _ -> summary.response
+    };
+    let unique: bool8 = snapshot.finding.status == |connect|::Status::Candidate && snapshot.finding.candidates == 1;
+    transition {
+        metric == |latency|::Metric::DnsResponse || metric == |latency|::Metric::ReplyToInitial ->
+            |phases|::dns(metric, table, snapshot.finding.live[0].reply_index, snapshot.opening, summary.initial.packet, unique),
+        metric == |latency|::Metric::QueryToQuic -> total_delay(table, snapshot, arrival),
+        _ -> |phases|::sample(arrival.packet != 0 && arrival.timed, arrival.packet, arrival.ticks, snapshot.opening.resolution)
+    }
+}
+
+// A unique address match supports timing, never a hostname assertion.
+public machine total_delay(
+    table: @|answers|::Table,
+    snapshot: @|quic|::Snapshot,
+    response: |attempt|::Arrival
+) -> |histogram|::Sample {
+    let reply_index: u64 = snapshot.finding.live[0].reply_index;
+    let unique: bool8 = snapshot.finding.status == |connect|::Status::Candidate && snapshot.finding.candidates == 1;
+    let valid: bool8 = unique && response.timed && response.packet != 0 && reply_index < table.count && reply_index < |answers|::CAPACITY;
+    let result: |histogram|::Sample = match valid && reply_index < |answers|::CAPACITY {
+        true -> {
+            let reply: @|answers|::Reply = @table.replies[reply_index];
+            let start: u64 = reply.capture.timestamp -| reply.delay_ticks;
+            let elapsed: u64 = snapshot.opening.timestamp -| start;
+            let comparable: bool8 = |age|::comparable_ticks(reply.capture, snapshot.opening) && reply.has_delay && reply.delay_ticks <= reply.capture.timestamp;
+            |phases|::sample(
+                comparable && response.ticks <= 0xffffffffffffffff - elapsed,
+                response.packet,
+                elapsed +| response.ticks,
+                snapshot.opening.resolution
+            )
+        },
+        false -> |histogram|::Sample { .. }
+    };
+    result
+}

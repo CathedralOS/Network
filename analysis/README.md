@@ -10,7 +10,7 @@ input available to stateful analysis so earlier packets can explain a match.
 - For a connection follow [conversation accounting](conversations/),
   [TCP reconstruction](tcp/) and [application messages](streams/).
 - For traffic over time start with [statistics](statistics/).
-- For a new UDP protocol follow the [dissector contract](dissector/).
+- Add [TCP stream messages](dissector/tcp.md) or [UDP datagrams](dissector/) with a build-time decoder.
 
 The [inspector](../tools/inspect/) owns files and reports. A partial
 record may still contain evidence. Preserve its status when projecting it.

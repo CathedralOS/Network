@@ -1,4 +1,9 @@
 length == 7 and all(.[:6][]; .kind=="dns_quic" and .dns.basis=="address")
+and .[0].evidence=="disputed" and .[0].disputed_packet==8 and .[0].evidence_packets==[3,4,10,12]
+and .[1].evidence=="complete" and .[1].disputed_packet==null and .[1].evidence_packets==[7,11]
+and .[2].evidence=="missing" and .[2].evidence_packets==[17]
+and all(.[3:5][]; .evidence=="disputed" and .disputed_packet==19)
+and .[5].evidence=="missing" and .[5].evidence_packets==[21,22]
 and .[0]."quic.initial_in"==3 and .[0]."quic.response_in"==4
 and .[0].server_initial_in==12 and .[0]."quic.handshake_in"==12
 and .[0].client_initials==2 and .[0].last_client_initial==10

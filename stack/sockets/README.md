@@ -74,6 +74,23 @@ routers fail and inspect the shared counters for the cause. The
 [portable tests](tests.omg) exercise two owners, wrong MAC refusal,
 expiry, return to the primary and shared terminal failure.
 
+## Select TCP timestamps per socket
+
+Timestamps are off by default. On a fixed active or passive tuple,
+call `service.enable_timestamps(service, owner, handle, first, now)`
+once after `open` and before the first SYN in either direction.
+The service rejects stale handles, wrong owners, expired permissions,
+regressing time, datagrams and listening sockets.
+
+For new listener children use `driver.input_with_opening` in place
+of `input_with_syn`. Pass `model.Opening` with the initial `sequence`,
+`timestamps` enabled and a fresh independent `first_timestamp` per
+admission. Zero is valid. An existing connection keeps its own
+settings. The shorter `input_with_syn` API leaves timestamps disabled.
+The [endpoint](../endpoints/tcp_window/#negotiate-tcp-timestamps)
+handles option negotiation, stale segments and wrapping. See the
+[Linux example](../../tests/tcp_linux/timestamps.md) for both roles.
+
 ## Monitor an idle TCP peer
 
 Call `service.set_keepalive(service, owner, handle, policy, now)`

@@ -19,6 +19,11 @@ BEGIN {
     resolver="c0000235"
     service=8443
     port=52000
+    if (overflow) {
+        for (serial=1;serial<=64;serial++) udp(1000*serial,0,initial("cc01","dd01"))
+        udp(65000,1,initial("bb01","cc01"))
+        exit
+    }
     if (pressure) {
         for (serial=1;serial<=10;serial++) udp(1000*serial,0,initial(sprintf("%04x",serial),"dd00"))
         exit
@@ -31,7 +36,8 @@ BEGIN {
     udp(17000,1,retry("aa09","cc01"))
     udp(18000,0,initial("cc01","aa09"))
     udp(19000,0,initial("cc01","aa01"))
-    udp(20000,1,initial("bb02","cc02") next_flight("bb02","cc02"))
+    # Keep a short-header suffix after two long headers in the selected frame.
+    udp(20000,1,initial("bb02","cc02") next_flight("bb02","cc02") "40dddd")
     udp(21000,1,initial("bb01","cc01") next_flight("bb01","cc01"))
     udp(22000,0,next_flight("cc01","bb01"))
     udp(23000,1,next_flight("bb09","cc01"))
