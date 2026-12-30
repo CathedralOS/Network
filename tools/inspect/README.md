@@ -749,6 +749,31 @@ to a wire offset to locate the first byte in the input file. Fields can
 share bytes. The projection exports coordinates and values without reading
 data outside the captured prefix.
 
+## MQTT 3.1.1
+
+```sh
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --mqtt
+```
+
+The sample contains a subscriber publishing to its own filter through
+Mosquitto. Select `jq 'select(.kind=="mqtt" and .type==3)'` for the
+six copies of three publications. Use the direction, message ID and
+control type together. IDs can overlap across directions.
+
+Each MQTT row gives numeric metadata, TCP stream offsets and the packet
+holding the first and last byte. The header counts the fixed byte and
+Remaining Length encoding. Payload counts all remaining bytes. PUBLISH
+has a separate message range. Name ranges describe client IDs, topics
+or the first filter. List summaries show the first code or requested
+QoS and entry count. No names, credentials or message contents are
+printed. Raw stream export exposes sensitive bytes.
+
+Use the client SYN as FIRST. A supported CONNECT is required before
+observing the broker direction. This mode checks framing and sender
+roles, without asserting session success or delivery guarantees.
+The usual 4096 bytes and 32 units per direction apply. Check each
+application_end for missing, invalid, disputed or unsupported data.
+
 ## QUIC long headers
 
 Use the [passive decoder](../../analysis/quic/) to find coalesced

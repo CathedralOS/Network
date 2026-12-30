@@ -11,6 +11,9 @@ CHECKSUMS := -o tcp.relative_sequence_numbers:FALSE -o ip.check_checksum:TRUE -o
 .PHONY: compare
 compare:
 	mkdir -p $(D)
+	timeout 10 $(TSHARK) -n -r $(SRC)/mqtt.pcap -d tcp.port==19883,mqtt -Y mqtt -T json -e frame.number -e tcp.srcport -e tcp.len -e mqtt.msgtype -e mqtt.len -e mqtt.msgid -e mqtt.qos -e mqtt.msg -e mqtt.topic_len -e mqtt.clientid_len -e mqtt.sub.qos -e mqtt.suback.qos -e mqtt.conack.val >$(D)/mqtt-reference
+	timeout 10 $(INSPECT) $(SRC)/mqtt.pcap --follow 1 --mqtt >$(D)/mqtt-observed
+	jq -es --slurpfile packets $(D)/mqtt-reference -f $(SRC)/mqtt.jq $(D)/mqtt-observed
 	timeout 10 $(INSPECT) tests/cathedral_http/exchange.pcap --follow 13 --object 1 | cmp - <(printf NET-HTTP)
 	timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --objects | cmp - tools/inspect/fixtures/objects.jsonl
 	@dir=$$(mktemp -d "$(D)/objects.XXXXXXXX"); \
