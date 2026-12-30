@@ -73,6 +73,8 @@ including the cookie jar, and use [the ordinary session limits](../wss/).
 Run `make -f tests/wss_browser/Makefile trace` with nginx, websocketd,
 OpenSSL, libsoup 3, glib-networking, libidn2, libpsl and strace on Linux
 x86-64. The [peer log](../../tests/wss_browser/expected.txt) checks
-credentials, Origin, SNI, path and order. Nine numeric connections close,
-including one certificate-name failure before any request. Refused
+credentials, Origin, SNI, path and order. Thirteen numeric connections close,
+including one certificate-name failure before any request. Four anonymous
+upgrades also check the [subprotocol contract](../wss/#require-a-subprotocol).
+Refused
 origins, grants, revoked profiles and disallowed WS URLs make no contact.

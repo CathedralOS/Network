@@ -16,7 +16,7 @@ must be authorized to contact that origin, including addresses returned by the
 system resolver. There is no IP filtering or browser sandbox here.
 
 The direct libsoup 3 session sends the corresponding HTTPS Origin. No proxy,
-redirect following, ambient cookie jar, subprotocol selection or cleartext
+redirect following, ambient cookie jar, extension offer or cleartext
 fallback. GIO and the installed TLS provider authenticate the peer. The
 provider handles the handshake, frame processing and control frames. The
 private GLib context runs synchronously on the caller's thread.
@@ -69,6 +69,21 @@ close counts with strace. Five websocketd peers run on loopback, including
 `chat.invalid` over both families. Only the authorized pinned upgrades
 appear in their HTTP logs. The tests also attempt a wrong name and a
 system-roots request after a successful private-CA exchange.
+
+## Require a subprotocol
+
+Use `protocol_to::<State, Handler::step>(endpoint, grant, address, ca,
+timeout_ms, protocol, state)` for a pinned session that requires one
+specific application protocol. Supply the token from trusted configuration.
+The same entry accepts an interactive adapter. The other entry points expect
+no selection. No entry permits compression.
+
+The client checks 1 to 128 ASCII HTTP token bytes before opening a socket.
+It requires a single exact, case-sensitive Sec-WebSocket-Protocol response
+before OPEN. A missing, changed or duplicate selection fails the upgrade
+without delivering any event. See [the nginx and websocketd fixtures](../../tests/wss_browser/main.omg).
+The public [Result](model.omg) numbers identify the outcome, peer close
+code, received count and sent count. They do not assign WebSocket opcodes.
 
 ## Interactive applications
 
