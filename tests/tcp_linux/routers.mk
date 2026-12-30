@@ -4,7 +4,7 @@ SHELL := /bin/bash
 .ONESHELL:
 .DEFAULT_GOAL := replay
 OMEGA ?= omega
-.PHONY: run replay handover
+.PHONY: run replay handover silent
 
 include tests/tcp_linux/handover.mk
 
@@ -44,6 +44,7 @@ define verify
 	        }
 	    }
 	    END {
+	        if (profile=="silent" || profile=="neither") exit bad || datagrams || !primary || !backup || !probe || withdraw || unavailable || restore
 	        if (profile=="lost") exit bad || datagrams || !primary || !backup || !probe || !withdraw || !unavailable || restore
 	        if (profile=="tcp") exit bad || datagrams || !primary || !backup || !probe || !withdraw || !restore || unavailable
 	        if (profile=="refused") exit bad || datagrams || !primary || !unknown || backup || !probe
@@ -58,7 +59,7 @@ define verify
 	' "$$summary"
 endef
 
-run handover:
+run handover silent:
 	@export DNSMASQ="$${DNSMASQ:-dnsmasq}" SOCAT="$${SOCAT:-socat}" DUMPCAP="$${DUMPCAP:-dumpcap}"
 	for tool in "$$DNSMASQ" "$$SOCAT" "$$DUMPCAP" tshark ip unshare; do command -v "$$tool" >/dev/null; done
 	test -x build/inspect/inspect
@@ -66,8 +67,9 @@ run handover:
 	set -euo pipefail
 	export LC_ALL=C
 	profiles=(live refused)
-	if test "$@" = handover; then
+	if test "$@" != run; then
 	    profiles=(tcp lost)
+	    if test "$@" = silent; then profiles=(silent neither); fi
 	    export IP6TABLES="$${IP6TABLES:-ip6tables}"
 	    command -v "$$IP6TABLES" >/dev/null
 	    test -x /bin/dd
@@ -94,6 +96,7 @@ run handover:
 	ip -6 addr add 2001:db8:2::2/128 dev lo nodad
 	entry=--routers
 	if test "$$profile" = tcp || test "$$profile" = lost; then entry=--handover; fi
+	if test "$$profile" = silent || test "$$profile" = neither; then entry=--silent; fi
 	"$$STATION" "$$entry" </dev/null >station.log 2>&1 &
 	station=$$!
 	cleanup() {
@@ -144,10 +147,12 @@ run handover:
 	    echo_pid=$$!
 	}
 	if test "$$profile" = live; then echo_once; fi
-	if test "$$entry" = --handover; then
+	if test "$$entry" != --routers; then
 	    export XTABLES_LOCKFILE="$$PWD/xtables.lock"
-	    "$$IP6TABLES" -A INPUT -i router3 -s 2001:db8:1::1 -d 2001:db8:2::2 -p tcp --sport 48181 --dport 18181 \
-	        -m length --length 64 -m statistic --mode nth --every 100 --packet 0 -j DROP
+	    if test "$$entry" = --handover; then
+	        "$$IP6TABLES" -A INPUT -i router3 -s 2001:db8:1::1 -d 2001:db8:2::2 -p tcp --sport 48181 --dport 18181 \
+	            -m length --length 64 -m statistic --mode nth --every 100 --packet 0 -j DROP
+	    fi
 	    "$$SOCAT" -T40 'TCP6-LISTEN:18181,bind=[2001:db8:2::2],reuseaddr' 'EXEC:/bin/dd bs=1 count=12 status=none' </dev/null >echo.log 2>&1 &
 	    echo_pid=$$!
 	fi
@@ -171,6 +176,31 @@ run handover:
 	if test "$$profile" = refused; then
 	    await_event 'No approved router pair'
 	    expected=40
+	elif test "$$entry" = --silent; then
+	    await_event 'Primary echoed one'
+	    isolated 2
+	    silence() {
+	        "$$IP6TABLES" "$$1" INPUT -i "router$$2" -s 2001:db8:1::1 -p ipv6-icmp --icmpv6-type 135 -j DROP
+	        "$$IP6TABLES" "$$1" INPUT -i "router$$2" -s 2001:db8:1::1 -d 2001:db8:2::2 -p tcp --sport 48181 --dport 18181 -j DROP
+	    }
+	    silence -A 2
+	    if test "$$profile" = neither; then silence -A 3; fi
+	    peer 3
+	    isolated 3
+	    if test "$$profile" = neither; then
+	        await_event 'Both neighbors failed, four bytes released'
+	        "$$IP6TABLES" -nvxL INPUT >drops.log
+	        expected=61
+	    else
+	        await_event 'Secondary echoed two'
+	        "$$IP6TABLES" -nvxL INPUT >drops.log
+	        silence -D 2
+	        peer 2
+	        isolated 2
+	        await_event 'One socket closed with 12 bytes each way and two four-byte retries'
+	        wait "$$echo_pid"
+	        expected=0
+	    fi
 	else
 	    await_event 'Primary echoed one'
 	    if test "$$profile" = live; then wait "$$echo_pid"; fi
@@ -224,7 +254,7 @@ run handover:
 	file="$$LABDIR/routers.pcap"
 	summary="$$LABDIR/inspect.tsv"
 	$(verify)
-	if test "$$profile" = tcp || test "$$profile" = lost; then
+	if test "$$profile" != live && test "$$profile" != refused; then
 	    $(verify_tcp)
 	    $(compare_tcp)
 	fi
@@ -253,11 +283,11 @@ run handover:
 
 replay:
 	@inspect=build/inspect/inspect
-	for profile in live refused tcp lost; do
+	for profile in live refused tcp lost silent neither; do
 	    file="tests/tcp_linux/routers-$$profile.pcap"
 	    summary="build/routers-$$profile.tsv"
 	    $(verify)
-	    if test "$$profile" = tcp || test "$$profile" = lost; then
+	    if test "$$profile" != live && test "$$profile" != refused; then
 	        $(verify_tcp)
 	    fi
 	done
