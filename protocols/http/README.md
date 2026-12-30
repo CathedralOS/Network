@@ -85,9 +85,27 @@ earlier chunks. A size line accepts up to 16 hexadecimal digits.
 Extensions and nonempty trailers are unsupported. Bound total bytes,
 elapsed time and event counts at the caller.
 
-[Media checks](media.omg) expose the narrow `text/event-stream`
-Content-Type profile shared by the [EventSource client](../../clients/eventsource/)
-and passive observation. The caller checks field count and response status.
+## Checking the response media type
+
+Use [media.parse](media.omg) on a single Content-Type field. A valid
+result gives byte ranges for the original type/subtype and an optional
+charset label without quotes. A zero length means the sender omitted the
+label. The parser accepts up to 2,048 bytes, spaces or tabs around the
+field and semicolon, and one token or quoted token after `charset=`.
+It rejects duplicate, extra, escaped and incomplete parameters. This
+strict subset of [RFC 9110 section 8.3](https://www.rfc-editor.org/rfc/rfc9110#section-8.3)
+does no MIME sniffing or error recovery.
+
+The consumer selects its own media types and encoding labels. Compare
+the original essence with `syntax.same` and ASCII case folding. For
+`Text/HTML;charset="UTF-8"`, the first span covers `Text/HTML` and the
+second covers `UTF-8`. Check for duplicate fields, appropriate response
+status and valid body bytes separately. Keep the original bytes for
+integrity checks.
+
+`media.event_stream` retains the narrower `text/event-stream` profile
+shared by the [EventSource client](../../clients/eventsource/) and
+passive observation.
 
 ## Reading verified windows
 

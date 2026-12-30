@@ -322,6 +322,7 @@ proxy-events:
 	$(MAKE) -s -f tests/differential/proxy-peer.mk offline
 include tests/differential/joins.mk
 include tests/differential/headers.mk
+include tests/differential/mask.mk
 include tests/differential/alignment.mk
 include tests/differential/clocks.mk
 compare: tls-events

@@ -1,6 +1,7 @@
 // Keep the last contiguous payload bytes for one TCP sender. Only a
 // byte-for-byte match can bypass ordered.accept's overlap stop.
 use ordered.omg as order;
+use recent_segments.omg as packets;
 use {omega}/language/core/collections/slice.omg;
 
 public const WIDTH: u64 = 4096;
@@ -8,6 +9,7 @@ public const WIDTH: u64 = 4096;
 public data Window {
     order: |order|::State;
     stored: u64;
+    observed: u64;
     bytes: [u8; WIDTH];
 }
 
@@ -74,8 +76,33 @@ machine agrees(
     equal
 }
 
+machine compare(
+    window: @Window,
+    stores: @[|packets|::Store],
+    sender: u64,
+    sequence: u32,
+    prior: u64,
+    prefix: @[u8]
+) -> |packets|::Comparison {
+    let missing: u64 = prior -| window.stored;
+    let older: u64 = match missing < prefix.length {
+        true -> missing,
+        false -> prefix.length
+    };
+    let same: bool8 = older <= 0x7fffffff && older <= prefix.length && agrees(window, sequence +% (older as u32), @prefix[older..]);
+    transition {
+        prior > window.observed || window.observed == 0xffffffffffffffff || older > prefix.length -> |packets|::Comparison::Missing,
+        older != 0 && stores.length != 1 -> |packets|::Comparison::Missing,
+        !same -> |packets|::Comparison::Different,
+        older == 0 -> |packets|::Comparison::Equal,
+        _ -> |packets|::compare(@stores[0], sender, window.observed - prior, @prefix[..older])
+    }
+}
+
 machine classify(
     window: @Window,
+    stores: @[|packets|::Store],
+    sender: u64,
     segment: |order|::Segment,
     sequence: u32,
     payload: @[u8]
@@ -93,11 +120,17 @@ machine classify(
         window.order.status != |order|::RUNNING || segment.packet == 0 || size == 0 || size > 0x7fffffff || segment.declared != size -> original,
         (segment.flags & 4) != 0 || (syn && (fin || segment.sequence != window.order.initial)) -> original,
         prior == 0 || prior > 0x80000000 -> original,
-        prior > window.stored || prior > WIDTH || length > payload.length -> Decision { status: Status::Unknown, .. },
-        (window.order.fin && size > prior) || (fin && size < prior) -> Decision { status: Status::Conflict, .. },
-        !agrees(window, sequence, @payload[..length]) -> Decision { status: Status::Conflict, .. },
-        size > prior || (fin && !window.order.fin) -> Decision { status: Status::Prefix, repeated: length },
-        _ -> Decision { status: Status::Duplicate, repeated: length }
+        length > payload.length -> Decision { status: Status::Unknown, .. },
+        _ -> {
+            let comparison: |packets|::Comparison = compare(window, stores, sender, sequence, prior, @payload[..length]);
+            match {
+                comparison == |packets|::Comparison::Missing -> Decision { status: Status::Unknown, .. },
+                comparison == |packets|::Comparison::Different || (window.order.fin && size > prior) || (fin && size < prior) ->
+                    Decision { status: Status::Conflict, .. },
+                size > prior || (fin && !window.order.fin) -> Decision { status: Status::Prefix, repeated: length },
+                _ -> Decision { status: Status::Duplicate, repeated: length }
+            }
+        }
     };
     result
 }
@@ -110,7 +143,7 @@ public machine suffix(
 ) -> |order|::Segment {
     let syn: u32 = ((segment.flags & 2) >> 1) as u32;
     transition {
-        repeated > WIDTH || repeated > segment.declared -> segment,
+        repeated > 0x7fffffff || repeated > segment.declared -> segment,
         _ ->
             |order|::Segment {
                 packet: segment.packet,
@@ -129,16 +162,36 @@ public machine observe(
     segment: |order|::Segment,
     payload: @[u8]
 ) -> Decision {
+    mutable empty: [|packets|::Store; 0];
+    observe_shared(window, @mutable empty[..], 0, segment, payload)
+}
+
+// A one-element shared store can verify a repeated prefix older than
+// the per-sender ring. Never reuse a sender key within that store.
+public machine observe_shared(
+    window: @mutable Window,
+    stores: @mutable [|packets|::Store],
+    sender: u64,
+    segment: |order|::Segment,
+    payload: @[u8]
+) -> Decision {
     let sequence: u32 = segment.sequence +% (((segment.flags & 2) >> 1) as u32);
-    let decision: Decision = classify(window, segment, sequence, payload);
+    let decision: Decision = classify(window, stores, sender, segment, sequence, payload);
     let next: |order|::Segment = match decision.status {
         Status::Prefix -> suffix(segment, decision.repeated),
         _ -> segment
     };
     let skip: u64 = decision.repeated;
     match {
-        decision.status == Status::Duplicate || skip > payload.length || skip > WIDTH -> {},
-        |order|::accept(@mutable window.order, next, payload.length -| skip) -> remember(window, sequence +% (skip as u32), @payload[skip..]),
+        decision.status == Status::Duplicate || skip > payload.length || skip > 0x7fffffff -> {},
+        |order|::accept(@mutable window.order, next, payload.length -| skip) -> {
+            match stores.length == 1 {
+                true -> |packets|::remember(@mutable stores[0], sender, window.observed, @payload[skip..]),
+                false -> {}
+            };
+            window.observed = window.observed +| (payload.length -| skip);
+            remember(window, sequence +% (skip as u32), @payload[skip..]);
+        },
         _ -> {}
     };
     decision

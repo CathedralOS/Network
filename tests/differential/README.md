@@ -237,13 +237,20 @@ checks the other fragment events separately.
 Run `make -f tests/differential/Makefile repeated-payload` after
 `make inspect`. [These checks](retransmissions.mk) use the recorded
 HTTP object flow to compare a 256-byte repeat, a repeated prefix with
-a new suffix, a single altered byte and an 8,421-byte repeat outside
-the 4,096-byte verification window. Modified copies are offline only.
+a new suffix, a single altered byte and an 8,421-byte repeat across
+the per-sender and shared verification windows. Modified copies are offline only.
 TShark marks frame 11 as a retransmission even when the bytes differ.
 The inspector stops on a conflict or insufficient history and rejects
 a pending exchange export. Verified data yields the original message
 lengths and an editcap-identical subset. Additional cases repeat a
 single byte of a split DNS prefix and a complete TLS record.
+
+[Shared history pressure](large-repeats.awk) repeats 5,041 bytes from
+two segments and appends the rest of the HTTP response. Thirty other
+senders leave the oldest required segment in the final shared slot.
+The next sender evicts it. Even then a mismatch in the retained tail
+must report a conflict. A matching tail with no opening bytes must
+report an unknown overlap and withhold the transfer.
 
 To compare both isolated guest PUT captures, run
 `make -f tests/differential/retransmissions.mk guest` with
