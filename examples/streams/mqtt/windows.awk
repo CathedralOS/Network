@@ -56,6 +56,15 @@ END {
     held_command="101f00044d5154540502001e082100012700002000000a6f6d6567612d68656c64" \
                  "8212000900000c666978747572652f68656c6402c000"
     if (content["41940:1"]!=held_command) bad=1
+    # The approved active CONNECT names omega-active. Its 512-byte
+    # allowance and both exact subscriptions precede the binary reply
+    # check in peer.mk. The denied publication cannot consume any bytes.
+    active_start="102100044d5154540502001e082100012700000200000c6f6d6567612d616374697665" \
+                 "8215000900000f666978747572652f636f6d6d616e6402"
+    active_end="500200016202000170020001c000a214000a00000f666978747572652f636f6d6d616e64e000"
+    active_bytes=content["41941:1"]
+    if (substr(active_bytes,1,length(active_start))!=active_start ||
+        substr(active_bytes,length(active_bytes)-length(active_end)+1)!=active_end) bad=1
     # No PUBREC was sent on the incomplete delivery.
     if (content["41940:0"] !~ /^20[0-9a-f]+900400090002359130000c666978747572652f68656c640001000+$/) bad=1
     if (dns!=2 || !answer || !first[41940] || !first[41941] || !zero || !reset || length(content["41941:1"])!=746 || bad) exit 1

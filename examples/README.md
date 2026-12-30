@@ -18,6 +18,8 @@ device handle, see [the stream client](streams/). To accept incoming
 connections on one authorized listener, run [two workers](streams/incoming/).
 To preserve UDP message boundaries while resolving two DNS records,
 run [the datagram clients](streams/datagrams/).
+To exchange two QoS 2 messages while a different reader has no
+receive credit, see the [MQTT 5 guest](streams/mqtt/).
 To fetch one exact resource only after checking its DNS answer, follow
 [the service grants](resources/dns/dispatch/) on one guest channel.
 To observe a Linux TLS decision from a cleartext guest connection,

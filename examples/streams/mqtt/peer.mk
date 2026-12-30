@@ -11,6 +11,8 @@ include $(APP)/../capture.mk
 define check_mqtt
 	inspect="$(NETWORK)/build/inspect/inspect"
 	$(inspect_segments)
+	timeout 10 "$$inspect" "$$capture" --tsv frame.number --where 'udp && !(udp.port=67)' </dev/null >"$$summary.udp"
+	cmp <(cut -f1 "$$summary.dns") <(cut -f1 "$$summary.udp")
 	awk -v family="$$family" -f "$(APP)/windows.awk" "$$summary.dns" "$$summary" >"$$summary.frames"
 	read -r held zero active broker_fin guest_fin reset <"$$summary.frames"
 	timeout 10 "$$inspect" "$$capture" --decode mqtt5 1883 --tsv tcp.stream,mqtt.client,mqtt.msgtype,mqtt.msgid,mqtt.qos,mqtt.msg_length,mqtt.len </dev/null >"$$summary.mqtt"
@@ -40,12 +42,39 @@ define check_mqtt
 	echo "PASS: IPv$$family MQTT pressure and paired QoS 2 $$(cat "$$summary.frames")"
 endef
 
+# Exercise the evidence checks independently of packet decoding.
+define reject_changes
+	for change in credit reset prefix; do
+	    awk -F '\t' -v change="$$change" 'BEGIN {OFS="\t"}
+	        change=="credit" && $$2==41940 && $$7==0 {$$7=1}
+	        change=="reset" && $$4==20 {next}
+	        change=="prefix" && $$2==41940 && $$9=="c000" {$$9="d000"}
+	        {print}' "$$summary" >"$$summary.changed"
+	    if awk -v family="$$family" -f "$(APP)/windows.awk" "$$summary.dns" "$$summary.changed" >/dev/null; then
+	        echo "accepted a changed $$change" >&2
+	        exit 1
+	    fi
+	done
+	for change in identifier release qos; do
+	    awk -F '\t' -v change="$$change" 'BEGIN {OFS="\t"}
+	        change=="identifier" && $$3==1 && $$4==5 {$$5=2}
+	        change=="release" && $$3==0 && $$4==6 {next}
+	        change=="qos" && $$3==1 && $$4==3 {$$6=1}
+	        {print}' "$$summary.mqtt" >"$$summary.changed"
+	    if awk -f "$(APP)/controls.awk" "$$summary.changed"; then
+	        echo "accepted a changed $$change" >&2
+	        exit 1
+	    fi
+	done
+endef
+
 replay:
 	@for family in 4 6; do
 	    summary="build/guest-mqtt-$$family.tsv"
 	    capture="build/guest-mqtt-$$family.pcap"
 	    gzip -dc "$(APP)/exchange-$$family.pcap.gz" >"$$capture"
 	    $(check_mqtt)
+	    $(reject_changes)
 	done
 
 verify:
