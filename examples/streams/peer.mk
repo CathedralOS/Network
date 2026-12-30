@@ -6,19 +6,10 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := replay
 .PHONY: verify replay
 
+include $(dir $(lastword $(MAKEFILE_LIST)))capture.mk
+
 define inspect_streams
-	case "$$family" in
-	    4) guest=10.0.2.15; peer=10.0.2.2;;
-	    6) guest=2001:db8:1::15; peer=2001:db8:1::2;;
-	    *) exit 1;;
-	esac
-	timeout 10 "$$inspect" "$$capture" --tsv dns.id,dns.answer.a,dns.answer.aaaa.high,dns.answer.aaaa.low,udp.checksum_status \
-	    --where 'dns.qname=omega.invalid' </dev/null >"$$summary.dns"
-	timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.seq,tcp.ack,tcp.window,tcp.checksum_status,tcp.payload \
-	    --where tcp </dev/null >"$$summary"
-	timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where \
-	    "tcp && !((ipv$$family.src==$$guest && ipv$$family.dst==$$peer) || (ipv$$family.src==$$peer && ipv$$family.dst==$$guest))" </dev/null >"$$summary.other"
-	test "$$(wc -l <"$$summary.other")" = 1
+	$(inspect_segments)
 	awk -v family="$$family" -F '\t' '
 	    BEGIN {
 	        body[1]="6f6e650a74776f0a"; body[2]="736b790a7365610a"
@@ -121,13 +112,7 @@ verify:
 	capture=streams.pcap
 	summary=streams/segments.tsv
 	$(inspect_streams)
-	timeout 10 tshark -r "$$capture" -o tcp.check_checksum:TRUE -Y tcp -Tfields -e frame.number -e tcp.srcport -e tcp.dstport -e tcp.flags \
-	    -e tcp.seq_raw -e tcp.ack_raw -e tcp.window_size_value -e tcp.checksum.status -e tcp.payload </dev/null |
-	    while IFS=$$'\t' read -r packet source destination flags sequence ack window checksum payload; do
-	        test "$$checksum" = 1
-	        printf '%s\t%s\t%s\t%d\t%s\t%s\t%s\t2\t%s\n' "$$packet" "$$source" "$$destination" "$$flags" "$$sequence" "$$ack" "$$window" "$$payload"
-	    done >streams/tshark.tsv
-	tail -n +2 "$$summary" | cmp - streams/tshark.tsv
+	$(verify_segments)
 	cat "$$summary.account"
 	echo 'PASS: two device-free readers, short writes, reconnect, withheld credit and cancellation'
 

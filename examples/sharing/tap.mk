@@ -6,6 +6,7 @@ SHELL := /bin/bash
 .PHONY: run
 
 include $(NETWORK)/examples/listening/peer.mk
+include $(NETWORK)/examples/streams/incoming/connect.mk
 include $(NETWORK)/examples/resources/dns/peers.mk
 
 run:
@@ -106,6 +107,8 @@ run:
 	elif test "$${TAP_GUEST:-sharing}" = gallery || test "$${TAP_GUEST:-sharing}" = resources; then
 	    make -C "$$MODE" --no-print-directory -f "$$NETWORK/examples/$$http_profile/peer.mk" prepare
 	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/$$http_profile/nginx.conf" >"$$MODE/nginx.conf"
+	elif test "$$MODE" = streams && test "$${ACCEPT:-0}" = 1; then
+	    command -v ss >/dev/null
 	elif test "$$MODE" = streams; then
 	    printf '%s\n' 'set -eu' 'dd bs=1 count=4 status=none >streams/request' 'test "$$(cat streams/request)" = hold' 'head -c 8192 /dev/zero' >streams/hold
 	else
@@ -131,7 +134,9 @@ run:
 	if test "$${DNS_TCP:-0}" = 1 && test "$$MODE" != encoded; then
 	    $(start_dns_tcp)
 	fi
-	if test "$$MODE" = streams; then
+	if test "$$MODE" = streams && test "$${ACCEPT:-0}" = 1; then
+	    : # This guest listens. Wait for its startup signal below.
+	elif test "$$MODE" = streams; then
 	    "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18182,bind=$$endpoint,reuseaddr" 'EXEC:/bin/sh streams/hold' </dev/null >streams/hold.log 2>&1 &
 	    peers+=($$!)
 	    "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18183,bind=$$endpoint,reuseaddr,fork" 'EXEC:/bin/dd bs=1 count=8 status=none' </dev/null >streams/echo.log 2>&1 &
@@ -166,6 +171,8 @@ run:
 	        if grep -aq 'Gallery cancelled unread preview\|Cathedral kernel: user bundle exited' "$$MODE.log"; then break; fi
 	        sleep .04
 	    done
+	elif test "$$MODE" = streams && test "$${ACCEPT:-0}" = 1; then
+	    $(connect_workers)
 	elif test "$$MODE" = listener; then
 	    $(connect_listener)
 	elif test "$$MODE" = stream || test "$$MODE" = pressure; then
@@ -195,7 +202,11 @@ run:
 	grep -aq 'Cathedral kernel: user bundle exited ok' "$$MODE.log"
 	NET
 	    if test "$$mode" = streams; then
-	        make --no-print-directory -f "$$NETWORK/examples/streams/peer.mk" verify
+	        if test "$${ACCEPT:-0}" = 1; then
+	            make --no-print-directory -f "$$NETWORK/examples/streams/incoming/peer.mk" verify
+	        else
+	            make --no-print-directory -f "$$NETWORK/examples/streams/peer.mk" verify
+	        fi
 	        exit 0
 	    fi
 	    if test "$$mode" = listener; then
