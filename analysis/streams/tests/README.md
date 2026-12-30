@@ -1,0 +1,33 @@
+# Stream evidence tests
+
+Start with the [protocol table](../README.md#find-a-decoder-and-a-regression).
+Each file owns a test group in the [package build](../build.omg).
+[Support](support.omg) constructs small TCP segments and HTTP batches
+for the HTTP and WebSocket tests. It carries no live socket authority.
+
+Run these commands from the repository root.
+
+```sh
+make check-analysis/streams
+make check-tools/inspect inspect
+make -f tests/differential/Makefile replay-events
+make -f tests/benchmarks/capture/Makefile records long-http
+```
+
+The first command compares native and Psi outcomes. The inspector tests
+check field selection and reporting. The final two commands require
+TShark, editcap and jq. They check real packet IDs, retransmissions,
+source order and complete messages spanning many packet buffers.
+
+When a parser rejects a message, identify the layer that stopped.
+
+- [TCP sequence acceptance](../ordered.omg) rejects a gap before any
+  protocol-specific parsing. [TLS tests](tls.omg) exercise gaps, FIN,
+  wrap and retransmission.
+- [HTTP framing](../../../protocols/http/) checks lengths. [Object
+  tests](http_objects.omg) check that a bad suffix prevents export.
+- [DNS tracking](../dns_timeline.omg) can lose reply history after a
+  bounded queue fills. [DNS tests](dns.omg) distinguish a missing
+  request from ambiguous candidates.
+- The [command comparisons](../../../tests/differential/events.mk)
+  independently check event fields and privacy at the output boundary.
