@@ -1,30 +1,48 @@
-# Network release gates
+# Network release evidence and open work
 
-The initial library is a foundation. A release claim requires working consumers and independent evidence. Each PR should identify the gate it advances, the tested platform, exact reproducer, unresolved limits and any extra authority it grants. Use only local fixtures or authorized captures. Track supported profiles separately from features still in development.
+The table tracks **specific workflows**. Each release claim needs a
+consumer, an independent comparison, refusal behavior and a resource
+limit. Use synthetic or authorized inputs. Report omitted packets,
+conflicts and unsupported data even when other output is available.
 
-| Area | Initial evidence | Evidence required for release |
+## Capture analysis
+
+| Workflow | Tested evidence | Open work |
 | --- | --- | --- |
-| Capture ingestion | 1 MiB offline CLI, PCAP and PCAPNG readers | Streaming both formats, bounded memory with files above 4 GiB, section and time handling, local capture with explicit consent and drop counters |
-| Investigation | 77 numeric fields, existence/equality predicates, JSON Lines | Composable typed filters, protocol trees and spans, conversations, statistics, follow stream, search, export, explanations for gaps and ambiguous interpretation |
-| Independent analyzer | tcpdump on one two-frame DNS capture | Repeatable TShark comparisons across protocols, link types, capture sizes, truncation, reordering, malformed data and timestamps. Record deviations, RSS and throughput |
-| IP service | Ethernet, ARP, ICMP, IPv4 and IPv6 wire primitives | IPv4 and IPv6 reassembly, bounded neighbor cache and discovery, routes, PMTU handling, address configuration, expiry and integration with a real provider |
-| TCP | Stop-and-wait endpoint model and passive observation | Sliding windows, out-of-order reception, RTT and retransmission, congestion and loss recovery, flow control, independent peer interop under adverse schedules |
-| Name resolution | DNS wire, single-answer client and observation | Multiple addresses, aliases, expiry, negative caching, safe truncation fallback, cancellation, scoped resolution and controlled peer tests |
-| Browser fetch | HTTP/1.1 parser, socket fixture, WebSocket framing | Chromatic navigates a permitted origin, redirects and subresources through the service. Test URL and IDNA, cookies, cache partitioning, proxy, content coding, CORS, redirect policy, deadlines, cancellation, pooling and concurrent v4/v6 connections |
-| Protected transports | TLS outer record metadata | Maintained providers, trust and hostname validation, ALPN, certificate failures, full WebSocket opening and messaging, HTTP/2 multiplexing and HPACK, QUIC and HTTP/3 against independent peers |
-| Cathedral | Adapter using native Frame | Guest provider deployment, revocation and quotas, interoperability with a separate host and verifiable guest logs |
+| Ingest large files and pipes | [Both formats](../benchmarks/capture/) stream more than 4 GiB with a final selected record at packet 65,537. The comparison checks reader RSS, position and timestamp. | Mixed traffic at high packet rates, small packets, corrupt blocks, rotated files and sustained output pressure |
+| Collect traffic | [Opt-in loopback](../tools/capture/) filters a numeric port with packet and time limits. A [disconnected Linux guest](../tests/guest/) exercises a live echo, drop counters and independent payload decoding. | Authorized device selection, multi-interface clocks, capture rings and overload accounting |
+| Filter and inspect | [TShark comparison](../tests/differential/) checks 84 field names across 48 rows. Compare link and protocol spans, checksum status, two compound predicates, TSV projections and byte search. | Far wider protocol and field catalog, stable extension interface, richer typed expressions, export of filtered capture files |
+| Trace a conversation | [Bidirectional evidence](../analysis/conversations/) retains sequence gaps and disputed bytes. Complete SYN-to-FIN streams export through 1 MiB per direction. [Stream analysis](../analysis/streams/) compares eight application units against TShark. | Longer and midstream flows, additional application dispatch, explicit resource accounting across reassembly and follow, time-series search |
+| Summarize | [Statistics](../analysis/statistics/) report clocks, interface counts, size buckets, errors and protocol paths. Eight inputs compared to TShark protocol hierarchies. | More endpoint and service statistics, latency distributions and error explanations across layers |
 
-## Consumer boundaries
+The CLI implements its own expression language. A field match on this
+corpus does not imply compatibility with Wireshark display filters, plugin
+APIs or its dissector library. For a reproducible comparison see
+[verification](verification.md). Include the raw input provenance, version
+and normalization rule with any new baseline.
 
-[Chromatic's plan](https://github.com/CathedralOS/Chromatic/blob/7874758debb22d057dfe9bce32eed8360fac44522456d86576eec99e9ab40e9f/docs/plan.md)
-already defines URL records, canonical hosts, resolution and origin semantics.
-Keep its offline parser and rendering entry point free of ambient network access.
-A separate hosted navigation boundary should request transport for an authorized
-origin, recheck redirects, and expose bounded events and body bytes to the engine.
-Test actual rendering and authority refusal, including cancellation on navigation.
+## Userspace and browser
 
-Cathedral owns device access, authenticated caller identity and grants. Keep
-DNS lookup and endpoint selection distinct from sending on a fixed channel.
-Packet observation has no inherent send rights. Cryptographic operations
-belong in [Cryptography](https://github.com/CathedralOS/Cryptography) behind
-documented provider boundaries. Select browser policy in the consumer.
+| Workflow | Tested evidence | Open work |
+| --- | --- | --- |
+| Resolve a name | [DNS client](../clients/dns/) handles aliases, multiple addresses, negative caching and explicit TCP fallback against [dnsmasq](../examples/resolver/). | Connect the [dual-stack dialer](../hosted/racing/) to resolver and browser sessions. Add encrypted resolver transports and DNSSEC validation via maintained providers. |
+| Navigate | [Chromatic](https://github.com/CathedralOS/Chromatic/pull/99) renders pinned HTTPS documents and one independently pinned same-origin stylesheet in cascade order. [Session](../hosted/navigation/) handles same-origin redirects, private cookies, one cached representation and 304 revalidation. | Multiple subresources, shared pool across navigations, revocation, backpressure and cancellation at the consumer. The single-entry cache is insufficient for a general browser. |
+| Enforce policy | Strict [URLs](../protocols/url/), [IDNA](../hosted/idna/), [public suffixes](../hosted/psl/), [HSTS](../hosted/hsts/) and [credentialed CORS](../hosted/cors/) with explicit OPTIONS permission. | Connect all policies at every browser entry point. Exercise Fetch and URL interoperability against web-platform tests. Keep credentials partitioned through redirects and revocation. |
+| Protected HTTP | [HTTP/1.1 and HTTP/2](../hosted/http/) verify local peers, negotiate protocols, decode gzip, multiplex GETs and cancel stalled jobs. [HTTP/3](../hosted/http3/) exchanges data with ngtcp2 across both initial flow-control windows. | Uploads, safe proxy selection, event-driven body delivery, connection coalescing policy, IPv6 QUIC, multiple HTTP/3 streams and audited alternate services |
+| WebSocket | [Opening and messaging](../clients/websocket/) tested against websocketd with fragmentation, control frames and close. | WSS integration, deadlines, backpressure, compression negotiation and wider independent suites |
+| Peer connectivity | [STUN Binding](../clients/stun/) checks IPv4 and IPv6 mapped ports against coturn. | Authenticated transactions, ICE connectivity checks and authorized relay allocations |
+
+## IP service and operating system
+
+| Workflow | Tested evidence | Open work |
+| --- | --- | --- |
+| Admit an address | [DHCPv4 and IPv6 proposals](../stack/configuration/) include conflict probes, route installation and expiry. | Live lease renewal, multiple routers, privacy addressing and failover |
+| Deliver a datagram | [IPv4 and IPv6 reassembly](../stack/reassembly/), [neighbors](../stack/neighbor/), [routing](../stack/routing/) and [PMTU](../stack/pmtu/) feed bounded service profiles. [Cathedral](../integrations/cathedral/) exercises actual Frame values. | OS broker deployment, quotas, revocation during queued work, interface churn and real guest traffic |
+| Deliver a byte stream | [Windowed TCP](../endpoints/tcp_window/) exercises loss, zero windows, sequence wrap and dual-stack SACK against smoltcp transcripts. | Live independent TCP peers, more congestion and recovery scenarios, larger windows, multi-connection listening and long duration tests |
+
+Cathedral owns authenticated identity, device access and grants. Keep
+endpoint selection distinct from sending on a fixed channel. Packet
+observation confers no sending rights. Shared cryptographic operations
+belong in [Cryptography](https://github.com/CathedralOS/Cryptography)
+behind documented provider boundaries. The browser owns user and page
+policy. Its default renderer must remain usable without network access.

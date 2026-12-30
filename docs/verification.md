@@ -1,43 +1,79 @@
-# Development verification
+# Reproduce the release checks
 
-Run from the repository root with Omega on PATH and OMEGA_LIBRARY_ROOT
-pointing to the matching source/library directory. The integration tests
-import Cathedral from the sibling checkout. The standalone packages and
-example applications need only Omega.
+Run from Network on Linux x86-64 with GNU Make, Bash, timeout and a
+release Omega on PATH. Set OMEGA_LIBRARY_ROOT to that compiler's
+source/library. [CI](../.github/workflows/verify.yml) records the exact
+revisions and runs the first two profiles on pull requests and main.
+
+## Portable core and OS adapter
 
 ```sh
 make -j2 verify
 make source-check
 ```
 
-The reference run used Linux x86-64, Rust 1.100.1, release Omega f0013bcf
-and Cathedral a7e77ec6. It exercised 136 test cases from 27 roots on native
-and Psi. Every pair agreed. Each test invocation writes its own results.log
-under build/check. A failed runner or a target without a compared test fails
-the build. Additional behaviors exercised outside the package tests include
+The [7115fc4](https://github.com/CathedralOS/Network/commit/7115fc48f7680cfcace776400236490035949db3)
+source tree passed 316 native/Psi comparisons from 44 roots with Omega
+f0013bcf and Cathedral a7e77ec6. The Cathedral adapter and replay require
+the sibling Cathedral checkout. Use `make test` for the standalone roots.
+The compiler verifies the source graphs separately. Per-root logs are in
+`build/check/<path>/results.log`. A root with no comparisons fails.
 
-- UDP DNS exchange on ephemeral loopback sockets, including poll timeout and oversized datagram recovery.
-- TCP HTTP/1.1 local exchange including partial reads and a chunked response.
-- Packet projection and selection compared with [expected JSON lines](../tests/replay/ttl.jsonl).
-- Simulated capture production compared byte for byte with the [independently decoded PCAP](../tests/replay/README.md).
-- A [native benchmark](../benchmarks/packet/README.md) checking both DNS results and packet evidence.
-- A separate consumer importing the DNS wire package with the README snippet and no network, clock or capture dependencies.
+The verification target also checks formatting, local UDP and TCP examples,
+expected CLI output, [deterministic replay](../tests/replay/) and the
+[packet benchmark](../benchmarks/packet/). These exercises use loopback
+or offline fixtures. The Frame adapter checks OS types and protocol behavior.
+An actual Cathedral boot and service cutover require separate tests.
 
-Source verification checks the reachable source graphs under the selected
-compiler. It does not prove protocol conformance. Interoperability with a
-second capture decoder is limited to the recorded DNS example. Testing of
-the hosted transport paths is limited to Linux x86-64. No live interface
-capture or Internet target is used.
+## Independent hosted peers and readers
 
-## Remaining integration work
+Check out [Cryptography](https://github.com/CathedralOS/Cryptography/tree/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
+as a sibling for the WebSocket opening test. Use the Debian 13 package
+list in the workflow. CI runs the matrix with a private loopback interface,
+external networking disabled and all container capabilities dropped.
+Run the commands serially to keep the fixture ports free.
 
-- The [Cathedral adapter](../integrations/cathedral/) runs against the OS Frame type.
-  The legacy UDP modules and boot harness still need strict Omega control-flow
-  and type migration before a guest cutover can be compared with this adapter.
-  Grant issuance, revocation and queue accounting remain OS responsibilities.
-- The [endpoint model](../endpoints/tcp/) exercises the two-peer lifecycle
-  under controlled loss. Live applications use the OS TCP stack.
-- Capture analysis is bounded. Fragmented IP stops at fragment evidence.
-  Flow observers require the caller to supply stream identity and direction.
-- The TLS reader describes outer framing. See the [provider boundary](encrypted-transports.md)
-  before adding authenticated transport.
+```sh
+make -f tests/peers/Makefile
+```
+
+| Reproduce separately | What to inspect |
+| --- | --- |
+| `make -f tests/peers/Makefile resolver` | [dnsmasq](../examples/resolver/) serves aliases, negative responses and a truncated datagram retried over TCP. |
+| `make idna psl` | IDNA normalization and public suffix policy use native providers. |
+| `make -f tests/https/Makefile` | nghttpd and OpenSSL check ALPN, HTTP versions, wrong trust or name, gzip, cancellation and concurrent transfers. |
+| `make -f tests/navigation/Makefile` | Verify private session reuse, cookie selection, status 304 and redirect authorization. |
+| `make -f tests/cors/Makefile` | nginx logs preflights, permitted requests and withheld credentials. Compare line by line. |
+| `make -f tests/hsts/Makefile` | curl and Omega learn from the same TLS response and upgrade a child domain. |
+| `make -f tests/websocket/Makefile` | websocketd independently checks the upgrade, fragmented echo, ping and shutdown. |
+| `make -f tools/capture/Makefile check` | libpcap selects packets from a synthetic file. Includes short input, output failure and invalid filter arguments. |
+| `make inspect && make -f tests/differential/Makefile` | [TShark, editcap and jq](../tests/differential/) compare fields, trees, timestamps, filters, stream bytes, application units and protocol hierarchies. |
+
+## Additional fixtures
+
+These targets require extra native packages, disk or guest assets.
+Use trusted dependencies. Do not substitute a live public peer.
+
+- [HTTP/3](../hosted/http3/) uses a pinned quiche build and independent
+  ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path.
+- [STUN](../clients/stun/) uses coturn with authenticated services disabled,
+  bound only to the two loopback addresses. Run `make -f tests/stun/Makefile`.
+- [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run
+  `make -f tests/racing/Makefile trace` with strace to count connects and closes.
+- [Live capture](../tests/guest/) runs in a QEMU Linux guest with no NIC.
+  The recorded run captured ten TCP packets with zero reported drops.
+  The inspector and TShark recovered the same eleven bytes each way.
+  This exercise does not require host packet-capture privileges.
+- [Large-stream comparison](../benchmarks/capture/) checks offsets above
+  4 GiB, timestamps and reader peak memory. Run
+  `make -f benchmarks/capture/Makefile compare` with GNU time.
+- [Windowed TCP](../endpoints/tcp_window/interop.md) describes the
+  independent smoltcp exchange. The committed tests replay its segments.
+- [Chromatic](https://github.com/CathedralOS/Chromatic/pull/99) pins the
+  compiler, Network and Cryptography separately. Its `python3 tools/verify.py hosted`
+  builds both modes and checks actual PNG equality, named fixtures,
+  same-origin redirects, stylesheet cascade order and refused inputs.
+
+Record test versions and raw results before updating a comparison. Keep
+captures and decoded fields private unless their contents are explicitly
+safe to publish. [Open release work](frontier.md) is tracked by workflow.

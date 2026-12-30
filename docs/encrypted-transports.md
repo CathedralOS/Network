@@ -8,17 +8,33 @@ label an encrypted application-data record as HTTP or infer its inner type.
 Treat truncated ciphertext, an unseen handshake and unknown application
 protocol as ordinary incomplete evidence. No decryption keys are required.
 
-For hosted clients, prefer an existing maintained provider through a separate
-adapter. In the reviewed Omega revision, NetworkService transports bytes.
+Hosted clients select a provider through a separate adapter. In the reviewed Omega revision, NetworkService transports bytes.
 It provides no TLS peer verification. Cathedral's
 [session implementation](https://github.com/CathedralOS/Cathedral/blob/a7e77ec6d5c292aa235f546633242f8a88cc4f41/source/platform/services/network/tls/session.omg)
 and [manifest](https://github.com/CathedralOS/Cathedral/blob/a7e77ec6d5c292aa235f546633242f8a88cc4f41/source/platform/services/network/tls/build.omg)
 bind OpenSSL 3 DLLs on Windows x86-64 and exercise a paired client/server
 through memory BIOs. That is a useful boundary precedent. It does not
 establish a portable TLS implementation on Linux or a live trust store.
-No TLS endpoint, QUIC transport or HTTP/3 support is claimed here.
+## Hosted choices
 
-## Provider contract for a future adapter
+| Caller | Provider and trust | Boundaries |
+| --- | --- | --- |
+| [HTTP exchange and batch](../hosted/http/) | libsoup 3, GIO TLS, host resolver, system roots or a replacement PEM database | Origin grant, ALPN, HTTP/1.1 and HTTP/2, decoded bodies. Batch uses a shared session and timer. Single exchange exposes normalized fields. |
+| [HTTP/3](../hosted/http3/) | quiche 0.30.2 with BoringSSL, TLS 1.3 and an additional PEM bundle | Caller selects both IPv4 addresses. A fresh connection offers only h3. No retry on another transport. |
+| [WebSocket opening](../clients/websocket/) | [Cryptography](https://github.com/CathedralOS/Cryptography/tree/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07/openssl) computes the opening challenge through EVP | The challenge checks protocol participation. It does not authenticate a server. The raw echo fixture has no TLS. |
+
+The PEM arguments have **different semantics**. Supplying a private root
+to the HTTP/3 provider does not exclude system roots. Do not select HTTP/3
+when the policy requires a replacement trust database. Neither provider
+exposes a permission to ignore validation errors. Chromium-style trust
+policy, CT and browser revocation behavior have not been established.
+
+Do not promote the browser's same-origin or CORS authorization to a grant
+for a new peer. The hosted adapters cannot sandbox native dependencies,
+loader paths, resolver behavior or filesystem access. Protect the host,
+configuration, trust files, keys, certificates, capture inputs and output.
+
+## Requirements for wider deployment
 
 - The host owns trust anchors, expected service name, ALPN choices, clock,
   randomness, key storage and grant lifetime. Require name and chain
@@ -35,8 +51,8 @@ No TLS endpoint, QUIC transport or HTTP/3 support is claimed here.
   untrusted issuer, wrong name, expiration, incomplete transport shutdown,
   mismatched protocol, cancellation and backpressure on each supported host.
 
-QUIC needs a provider that explicitly supports its TLS integration, transport
-parameters, packet number spaces, loss recovery and stream flow control.
-A TLS-over-TCP adapter cannot supply those semantics. Keep HTTP/3 behind
-a tested QUIC stream API. Decide packaging and host targets when a specific
-application requires them.
+Keep QUIC-specific keying, packet protection, transport parameters, loss
+recovery and stream control inside the maintained implementation. The
+application owns peer selection, monotonic deadlines and network authority.
+Test certificate, proxy and protocol-negotiation behavior independently for
+each transport before enabling automatic selection.
