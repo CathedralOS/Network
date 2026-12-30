@@ -30,6 +30,13 @@ Unscoped IPv4 or IPv6 endpoints only. All grant checks precede contact.
 No cookies, redirects, proxy, credential or extension negotiation.
 The caller owns partition, revocation and application policy.
 
+For one credentialed tunnel use the [HTTP/2 browser adapter](../wss_browser/http2/).
+Only a trusted adapter should use `authorized` with an already selected
+cookie and an opening response callback. It passes the authenticated
+regular fields to the callback once. A refusal ends the exchange
+before the application receives Opened. Neither of the ordinary entries
+provides response headers to the application.
+
 ## Exchange messages
 
 Implement [Application.react](application.omg) with `reaches none`.

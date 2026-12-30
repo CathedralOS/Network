@@ -14,10 +14,16 @@ three polls before sending, verifies the echo and writes it to stdout.
 A second tunnel uses a handler with no service authority. The subsequent
 HTTPS visit verifies the original cookie and HSTS rule still apply.
 
-[The independent peer](peer.cjs) checks that neither CONNECT receives
+[The independent peer](peer.cjs) checks that neither anonymous CONNECT receives
 credentials and sends conflicting Set-Cookie and Strict-Transport-Security
 fields that must be ignored. An inactive or revoked profile, different
 partition, changed CA, different query and other origin must fail before
-contact. The shared recipe checks four loopback connections and all four
-closes inside an isolated namespace. No browser or system credentials
+contact.
+
+Three private openings then present the original HttpOnly cookie.
+A redirect and a 2,049-byte Content-Type attempt to replace the cookie
+and remove HSTS. Both must leave the profile intact and the callback
+unopened. A successful tunnel rotates the cookie before the next page.
+The peer verifies the new value and another HSTS upgrade. The shared
+recipe checks eight loopback connections and all eight closes inside an isolated namespace. No browser or system credentials
 are used.

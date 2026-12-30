@@ -45,11 +45,11 @@ run:
 	test "$$status" = 0
 	kill -0 "$$peer"
 	if test '$(CASE)' = wss2_browser; then
-		printf echo | cmp - client.out
-		printf 'ready\npage /visit\nanonymous\necho\nclosed\nanonymous\necho\nclosed\npage /check\n' | diff -u - observed
-		test "$$(grep -c 'connect(' sockets)" = 4
-		test "$$(grep -c 'sin_port=htons(38091).*inet_addr("127.0.0.1")' sockets)" = 4
-		awk -F '[(),]' '/connect\(.*AF_INET/ { live[$$2]=1 } /close\(.*= 0$$/ && live[$$2] { delete live[$$2]; closed++ } END { exit (closed != 4) }' sockets
+		printf echoecho | cmp - client.out
+		printf 'ready\npage /visit\nanonymous\necho\nclosed\nanonymous\necho\nclosed\npage /check\nredirect\noversized\nprivate\necho\nclosed\npage /final\n' | diff -u - observed
+		test "$$(grep -c 'connect(' sockets)" = 8
+		test "$$(grep -c 'sin_port=htons(38091).*inet_addr("127.0.0.1")' sockets)" = 8
+		awk -F '[(),]' '/connect\(.*AF_INET/ { live[$$2]=1 } /close\(.*= 0$$/ && live[$$2] { delete live[$$2]; closed++ } END { exit (closed != 8) }' sockets
 		exit 0
 	fi
 	grep -qx multiplexed observed
