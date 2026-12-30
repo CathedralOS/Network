@@ -109,3 +109,39 @@ compare: merge-check
 	cmp $(D)/reference.raw $(D)/mixed.raw
 	# A three-way tie is preceded and followed by a one-nanosecond neighbor.
 	sed -n '8,12p' $(D)/mixed.tsv | cut -f1,2 | cmp - <(printf '1\t1.000122999\n2\t1.000123000\n1\t1.000123000\n0\t1.000123000\n1\t1.000123001\n')
+
+.PHONY: ring
+compare check: ring
+ring: build
+	# Keep only the last two files. A reader holding the first file still
+	# gets a complete record when that name is evicted.
+	dir=$$(mktemp -d $(D)/retention.XXXXXX); mkfifo "$$dir/source"; \
+	  $(S) ring "$$dir/new" 1 256 2 <"$$dir/source" >"$$dir/out" 2>"$$dir/stats" & reader=$$!; \
+	  exec 3>"$$dir/source"; head -c 86 $(F) >&3; \
+	  first="$$dir/new/00000000000000000001.pcap"; \
+	  for i in {1..100}; do test -e "$$first" && break; sleep 0.02; done; \
+	  exec 4<"$$first"; tail -c +87 $(F) >&3; exec 3>&-; wait $$reader; \
+	  test ! -e "$$first"; head -c 86 $(F) | cmp - /dev/fd/4; exec 4<&-; \
+	  test "$$(stat -c %a "$$dir/new")" = 700; cmp $(F) "$$dir/out"; \
+	  jq -e '.published==3 and .evicted==1 and .retained==2 and .packets==3' "$$dir/stats"; \
+	  { head -c 24 $(F); tail -c +87 $(F); } >"$$dir/tail"; \
+	  $(S) join "$$dir/new"/*.pcap 2>"$$dir/join" | cmp - "$$dir/tail"; \
+	  ln -s new "$$dir/link"; for path in new link; do \
+	    rc=0; $(S) ring "$$dir/$$path" 1 256 2 <$(F) >"$$dir/failed" 2>/dev/null || rc=$$?; \
+	    test $$rc = 3; test ! -s "$$dir/failed"; \
+	  done; $(S) join "$$dir/new"/*.pcap 2>/dev/null | cmp - "$$dir/tail"
+	# A rejected partial final record never replaces the previous valid one.
+	dir=$$(mktemp -d $(D)/truncated.XXXXXX); \
+	  head -c 245 $(F) >"$$dir/src"; rc=0; \
+	  $(S) ring "$$dir/new" 1 256 1 <"$$dir/src" >"$$dir/out" 2>"$$dir/stats" || rc=$$?; \
+	  test $$rc = 5; head -c 176 $(F) | cmp - "$$dir/out"; \
+	  { head -c 24 $(F); head -c 176 $(F) | tail -c +87; } | cmp - "$$dir/new/00000000000000000002.pcap"; \
+	  tail -1 "$$dir/stats" | jq -e '.published==2 and .evicted==1 and .retained==1'
+	# A 12,000-generation recording crosses both the split limit and 9999.
+	dir=$$(mktemp -d $(D)/long.XXXXXX); tail -c +25 $(F) >"$$dir/records"; \
+	  { head -c 24 $(F); for i in {1..4000}; do echo "$$dir/records"; done | xargs cat; } >"$$dir/src"; \
+	  timeout 60 $(D)/segments ring "$$dir/new" 1 256 3 <"$$dir/src" >"$$dir/out" 2>"$$dir/stats"; \
+	  cmp "$$dir/src" "$$dir/out"; test "$$(find "$$dir/new" -type f | wc -l)" = 3; \
+	  test -e "$$dir/new/00000000000000012000.pcap"; \
+	  jq -e '.published==12000 and .evicted==11997 and .retained==3' "$$dir/stats"; \
+	  $(S) join "$$dir/new"/*.pcap 2>/dev/null | cmp - $(F)

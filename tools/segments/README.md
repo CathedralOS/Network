@@ -57,6 +57,41 @@ produces a header-only stream and no files.
   incomplete. A malformed input can still publish its complete prefix.
   If any command fails, treat the overall recording as partial.
 
+## Rolling retention
+
+Use `segments ring NEW_DIR PACKETS BYTES FILES` to keep the most recent
+FILES segments. The limits for each file and the stdout stream are the
+same as for split. The output directory **must not exist**. The writer
+creates it with mode 0700 before umask. Use a trusted private parent. Do
+not change names in this directory during capture. A second invocation
+cannot resume or erase an existing recording.
+
+```sh
+dir=$(mktemp -d build/flight.XXXXXX)
+build/segments/segments ring "$dir/last" 1 256 2 <tools/capture/selected.pcap >"$dir/all.pcap"
+build/segments/segments join "$dir/last"/*.pcap >"$dir/tail.pcap"
+```
+
+The writer uses increasing 20-digit sequence numbers. After it publishes
+a complete new segment, it unlinks the oldest published name outside the
+retention window. The new file becomes visible before the old one expires.
+There is room for one extra segment during recording, so plan for
+`(FILES + 1) * BYTES` plus filesystem overhead and any old files held
+open by readers. Publication or eviction failure stops the writer. The
+last good data may coexist with a partial or extra file. Check exit
+status and the `published`, `evicted` and `retained` counters. An interrupted
+process can leave an incomplete directory without a final report.
+
+A reader with an open descriptor may finish an evicted segment. A live
+directory listing is not a snapshot. For consistent replay, use the
+ordered names after the writer exits, or process its complete stdout
+while recording. There is no expiry by elapsed time. The source owns
+the capture deadline.
+
+`make -f tools/segments/Makefile ring` checks a FIFO reader held across
+eviction, partial input, collision refusals and 12,000 publications with
+three retained files. The last three rejoin to the original fixture.
+
 ## Ordered replay
 
 `segments join FILE...` reads 1 to 4096 inputs in argument order, one
