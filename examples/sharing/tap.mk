@@ -39,6 +39,9 @@ run:
 	# The timed-out Linux peer can outlive its parent listener. Reap its
 	# blocked descendants with a private PID namespace at the end of the run.
 	processes=()
+	if test "$${TAIL:-0}" != 0; then
+	    test "$${TAP_GUEST:-sharing}:$$TAIL:$${IDLE:-0}:$${ACCEPT:-0}:$${DATAGRAM:-0}:$${MQTT:-0}:$${SNTP:-0}" = streams:1:0:0:0:0:0
+	fi
 	if test "$${IDLE:-0}" != 0; then
 	    test "$${TAP_GUEST:-sharing}:$$IDLE:$${ACCEPT:-0}:$${DATAGRAM:-0}:$${MQTT:-0}:$${SNTP:-0}" = streams:1:0:0:0:0
 	    processes=(--pid --fork --kill-child)
@@ -140,6 +143,16 @@ run:
 	isolated
 	ip -o link show >"$$MODE/links.log"
 	ip -"$$IP_VERSION" route show >"$$MODE/routes.log"
+	if test "$$MODE" = streams && test "$${TAIL:-0}" = 1; then
+	    # Accept the first four-byte write. Drop the second exactly
+	    # once after TAP capture, leaving the repair and other ports live.
+	    length=44
+	    if test "$$IP_VERSION" = 6; then length=64; fi
+	    rule=(-i guest-tap -s "$$guest_address" -d "$$peer" -p tcp --sport 41901 --dport 18183
+	          --tcp-flags ALL PSH,ACK -m length --length "$$length" -m statistic --mode nth --every 1000 --packet 0)
+	    "$$firewall" -A INPUT "$${rule[@]}" -j ACCEPT
+	    "$$firewall" -A INPUT "$${rule[@]}" -j DROP
+	fi
 	if test "$$MODE" = streams && test "$${IDLE:-0}" = 1; then
 	    # Only bare Linux ACKs to the first echo socket. The SYN ACK,
 	    # the next source port and the independent reader remain live.
@@ -349,7 +362,7 @@ run:
 	wait "$$guest" || true
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
 	isolated
-	if test "$$MODE" = retry; then "$$firewall" -nvxL INPUT >"$$MODE/drops.log"; fi
+	if test "$$MODE" = retry || test "$${TAIL:-0}" = 1; then "$$firewall" -nvxL INPUT >"$$MODE/drops.log"; fi
 	if test "$$MODE" = pressure || test "$${IDLE:-0}" = 1; then "$$firewall" -nvxL OUTPUT >"$$MODE/drops.log"; fi
 	tail -18 "$$MODE.log"
 	grep -aq 'Cathedral kernel: user bundle exited ok' "$$MODE.log"

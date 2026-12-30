@@ -17,6 +17,12 @@ DATAGRAM ?= 0
 MQTT ?= 0
 SNTP ?= 0
 IDLE ?= 0
+TAIL ?= 0
+ifneq ($(TAIL),0)
+ifneq ($(GUEST):$(TAIL):$(IDLE):$(ACCEPT):$(DATAGRAM):$(MQTT):$(SNTP),streams:1:0:0:0:0:0)
+$(error Select TAIL=1 only with GUEST=streams and no other stream profile)
+endif
+endif
 ifneq ($(IDLE),0)
 ifneq ($(GUEST):$(IDLE):$(ACCEPT):$(DATAGRAM):$(MQTT):$(SNTP),streams:1:0:0:0:0)
 $(error Select IDLE=1 only with GUEST=streams and no other stream profile)
@@ -321,7 +327,11 @@ stage:
 	    sed -i 's/|provider|::run(/|provider|::run_with_dns_tcp(/' "$$entry"
 	    grep -Fq '|provider|::run_with_dns_tcp(' "$$entry"
 	fi
-	if test "$(IDLE)" = 1; then
+	if test "$(TAIL)" = 1; then
+	    profile="$$stage/examples/streams/settings.omg"
+	    sed -i 's/^public const TAIL: bool8 = false;$$/public const TAIL: bool8 = true;/' "$$profile"
+	    grep -Fxq 'public const TAIL: bool8 = true;' "$$profile"
+	elif test "$(IDLE)" = 1; then
 	    profile="$$stage/examples/streams/settings.omg"
 	    sed -i 's/^public const IDLE: bool8 = false;$$/public const IDLE: bool8 = true;/' "$$profile"
 	    grep -Fxq 'public const IDLE: bool8 = true;' "$$profile"
