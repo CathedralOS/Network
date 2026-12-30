@@ -55,7 +55,7 @@ make -f tests/peers/Makefile
 | `make -f tests/http_retry/Makefile trace` | nginx checks single-attempt requests on 421 across buffered, batched, POST and WSS paths and enforces read limits for slow 401 and 407 bodies. socat verifies no duplicate CONNECT on a persistent proxy connection. |
 | `make -f tests/eventsource/Makefile trace` | nginx checks HTTP/2 event delivery, gzip, UTF-8 resume IDs, cancellation, changed grants, explicit redirect approval, resume ID isolation, pinned GET and PUT, browser cookie rotation, invalidation after leaving the origin and 35 closed connections without DNS fallback. |
 | `make -f tests/doh/Makefile` | Unbound answers A, AAAA, aliases and negatives over HTTPS. nginx and fixture logs check wrong trust, media, redirects and invalid DNS payloads. |
-| `make -f tests/pool/Makefile` | nginx checks session-scoped HTTP/1.1 and HTTP/2 transport reuse, ordered cookies, timeouts and isolation. |
+| `make -f tests/pool/Makefile` | nginx checks session-scoped HTTP/1.1 and HTTP/2 transport reuse, ordered cookies, timeouts, isolation and document discovery. The `trace` variant checks all 13 connects and closes. |
 | `make -f tests/scheduled/Makefile trace` | Five GETs share one pinned HTTP/2 connection. Verify per-slot cancellation, deadlines, 421 isolation, cookie and HSTS commit and a declined sixth job. |
 | `make -f tests/resources/Makefile` | nginx verifies six CSS requests on one HTTP/2 connection, independent byte limits and cookie state across pages. |
 | `make -f tests/navigation/Makefile` | Verify private session reuse, cookie selection, status 304 and redirect authorization. |
