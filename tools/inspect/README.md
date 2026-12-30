@@ -59,6 +59,7 @@ Each direction retains up to 4096 bytes of [TCP evidence](../../analysis/tcp/). 
 | 5 | Malformed, incomplete or unsupported capture |
 | 6 | Export failed, including an output line over 16384 bytes |
 | 8 | No observed TCP conversation starts at the given packet number |
+| 9 | Requested binary TCP direction lacks complete, consistent sequence evidence |
 
 Diagnostics go to standard error. A late error can leave earlier complete lines on standard output. Check the process exit code before treating a result as complete.
 
@@ -209,3 +210,32 @@ packets and selects one 88-byte DNS response.
 Byte totals and clock values are decimal strings for exact export. See
 [statistics](../../analysis/statistics/) for the bounded interface and
 protocol tables, timestamp rules and interpretation of missing evidence.
+
+## Binary TCP export
+
+**These flags write captured payload bytes to standard output.** Use
+authorized inputs and redirect output to a file. Never execute the bytes.
+
+```sh
+build/inspect/inspect tools/inspect/export.pcap --follow 1 --raw-a >build/sent.bin
+build/inspect/inspect tools/inspect/export.pcap --follow 1 --raw-b >build/received.bin
+```
+
+The selected direction is the sender named `a` or `b` in the conversation
+row. No JSON, header or extra newline is emitted. The example exports
+five bytes `00 ff 41 42 0a` from A and one byte `52` from B.
+
+Binary export waits for successful end of input and requires SYN through
+FIN for the chosen direction, complete byte coverage, no disputed overlaps,
+and no observed reset in either direction. Matching retransmissions can
+fill a gap. Missing boundaries, contradictory data or an unfinished gap
+cause exit 9 with no payload. A clean zero-byte direction can succeed.
+A late output error can still leave partial bytes, so check the exit code.
+
+The [complete observer](../../analysis/tcp/#complete-directional-export)
+retains at most 1 MiB of directional payload plus a 128 KiB presence map.
+Larger sequences return exit 4. The 128-conversation table limit remains.
+This mode inspects the same recognized TCP segments as ordinary follow.
+It does not combine IP fragment reassembly, checksum enforcement or peer
+acknowledgements. Any evidence lost before the transport header was
+recognized is outside its observations.

@@ -52,3 +52,27 @@ omega build --compare-tests --build-dir build/tcp-observe analysis/tcp/build.omg
 The suite covers a full ring, sequence wrap, holes, late arrival, capture
 truncation, midstream prepend, repeated bytes, disputed overlap, boundary
 conflicts, capacity refusal and slot reuse.
+
+## Complete directional export
+
+`export.omg` is a second pure observer for extracting a complete byte
+sequence. Use a fresh `Stream` and the same zero-filled scratch slice for
+one sender in one connection. Call `observe` with each TCP segment starting
+at the TCP header and the full declared TCP segment length from IP. Use
+one additional scratch byte for the coverage map for every eight payload
+bytes. For example, 1152 KiB of scratch admits 1 MiB of payload.
+The capacity is bounded to less than half the sequence space.
+
+After the last observation, only a `COMPLETE` status permits reading
+`scratch[..stream.extent]`. The first observed segment must include SYN.
+FIN fixes the end. Reordered payload and matching retransmissions can fill
+holes left by truncated segments. Any conflicting byte, incompatible
+boundary, observed reset, invalid TCP header, out-of-range offset or
+capacity failure disqualifies the export. The caller must reject a reset
+seen in the opposite direction as well. These are passive sequence
+observations. They provide no proof of checksum validity, acknowledgement
+or application delivery.
+
+Use `reassemble.omg` when packet provenance, partial evidence or competing
+byte values matter. The complete observer stores presence bits and the
+first observed value alone.

@@ -42,6 +42,12 @@ compare:
 	timeout 10 $(INSPECT) $(D)/tcp.pcap --follow 1 --hex >$(D)/follow.jsonl
 	timeout 10 $(TSHARK) -n -r $(D)/tcp.pcap -T json -e frame.number -e tcp.stream -e frame.len -e frame.cap_len -e tcp.len -e tcp.seq_raw -e tcp.payload -e tcp.srcport >$(D)/follow.tshark
 	jq -ne --slurpfile observed $(D)/follow.jsonl --slurpfile reference $(D)/follow.tshark -f $(SRC)/follow.jq
+	timeout 10 $(TSHARK) -n -r tools/inspect/export.pcap -q -z follow,tcp,raw,0 >$(D)/raw.tshark
+	timeout 10 $(INSPECT) tools/inspect/export.pcap --follow 1 --raw-a | od -An -tx1 -v | tr -d ' \n' >$(D)/raw-a
+	timeout 10 $(INSPECT) tools/inspect/export.pcap --follow 1 --raw-b | od -An -tx1 -v | tr -d ' \n' >$(D)/raw-b
+	test -s $(D)/raw-a && test -s $(D)/raw-b
+	grep -E '^[0-9a-f]+$$' $(D)/raw.tshark | tr -d '\n' | cmp - $(D)/raw-a
+	grep -E '^[[:blank:]]+[0-9a-f]+$$' $(D)/raw.tshark | tr -d '\t \n' | cmp - $(D)/raw-b
 	timeout 10 $(TSHARK) -n -r $(D)/mixed.pcap -Y 'ipv6.src == 2001:db8::/32 && (vlan.id || udp.srcport > 1024) && !ipv6.fraghdr.ident' -T fields -e frame.number -e tcp.seq_raw -e udp.srcport >$(D)/mixed.reference.tsv
 	timeout 10 $(INSPECT) $(D)/mixed.pcap --tsv tcp.seq,udp.src_port --where 'ipv6.src == 2001:db8::/32 && (vlan.tci || udp.src_port > 1024) && !ipv6.fragment_id' >$(D)/mixed.actual.tsv
 	tail -n +2 $(D)/mixed.actual.tsv | diff -u $(D)/mixed.reference.tsv -

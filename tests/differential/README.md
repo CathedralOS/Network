@@ -84,3 +84,9 @@ counts and bytes against `-z io,phs` on the same eight inputs. The common
 hierarchy omits IPv6 extensions, DNS subfields, zero-byte speculative
 layers and TShark's data and diagnostic leaves. It combines the two SLL
 versions and the two BSD loopback link types.
+
+The seven-record [binary export fixture](../../tools/inspect/export.pcap)
+contains a synthetic TCP handshake, two payloads and an orderly shutdown.
+It uses raw IPv4 with valid IP and TCP checksums. Both binary output
+directions are compared with TShark's `-z follow,tcp,raw,0` in hex.
+The first includes a NUL, a non-UTF-8 byte and a newline.
