@@ -9,6 +9,7 @@ package has no file, socket or console authority.
 | Two retained TCP prefixes | [Check the SYN and stop at disputed bytes](decode.omg) | [Prefix analysis](#retained-prefixes) |
 | One contiguous TCP direction through FIN | [Advance a record cursor](records.omg) | [Paired HTTP or WebSocket exchanges](exchange.omg) or [DNS transaction order](transactions.omg) |
 | TCP payload with recent retransmissions | [Verify previously observed bytes](recent.omg) | [Handle repeats before parsing](#handle-repeats-before-parsing) |
+| A new TCP application | [Define a decoder](../dissector/tcp.md) | [Track message offsets and original packet numbers](extension.omg) |
 | Ordered TCP segments across many flows | [Check sequence continuity](ordered.omg) | [Protocol adapters](../../tools/inspect/views/events/README.md) drive the per-sender decoders below |
 | Verified byte ranges in a large file | [Check both directions](../../tools/inspect/views/large/sources.omg) | [HTTP/1.1 windows](object_windows.omg), [HTTP/2 windows](h2_windows.omg) or [event replay](../../tools/inspect/views/large/replay.omg) |
 

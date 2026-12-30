@@ -1,0 +1,144 @@
+// One decoder state per TCP direction. Callers decide the service port
+// and supply contiguous bytes after handling transport-level evidence.
+public const VERSION: u8 = 1;
+public const CAPACITY: u64 = 16;
+
+public data Schema [copy] {
+    # 1 version: u8;
+    # 2 fields: u16;
+    # 3 maximum: u64;
+}
+
+public data Context [copy] {
+    # 1 port: u16;
+    # 2 client: bool8;
+    # 3 prefix: u64;
+}
+
+public data Status [copy] {
+    # 1 case More;
+    # 2 case Message;
+    # 3 case Invalid;
+    # 4 case Unsupported;
+    # 5 case Limit;
+    # 6 case Rejected;
+}
+
+public data Field [copy] {
+    # 1 code: u16;
+    # 2 offset: u64;
+    # 3 length: u64;
+    # 4 value: u64;
+}
+
+// consumed counts bytes of this call only. Field offsets always start
+// at the beginning of the message, including any earlier prefix.
+public data Step [copy] {
+    # 1 status: Status;
+    # 2 consumed: u64;
+    # 3 count: u64;
+    # 4 fields: [Field; CAPACITY];
+}
+
+public trait Decoder<State> {
+    machine schema(
+    ) -> Schema
+        reaches none;
+
+    machine read(
+        state: @mutable State,
+        context: Context,
+        bytes: @[u8]
+    ) -> Step
+        reaches none;
+}
+
+public machine add(
+    step: @mutable Step,
+    code: u16,
+    offset: u64,
+    length: u64,
+    value: u64
+) {
+    let position: u64 = step.count;
+    match {
+        step.status != Status::Message -> {},
+        position >= CAPACITY -> {
+            step.status = Status::Limit;
+            step.count = 0;
+            step.consumed = 0;
+        },
+        _ -> {
+            step.fields[position] = Field { code: code, offset: offset, length: length, value: value };
+            step.count = position + 1;
+        }
+    };
+}
+
+// Cap the input before calling the decoder, and validate its complete
+// result before it reaches a report. A refusal ends this direction.
+public machine advance<State, const Handler: Decoder<State>>(
+    state: @mutable State,
+    context: Context,
+    bytes: @[u8]
+) -> Step {
+    let schema: Schema = Handler::schema();
+    let remaining: u64 = schema.maximum -| context.prefix;
+    let available: u64 = match bytes.length <= remaining {
+        true -> bytes.length,
+        false -> remaining
+    };
+    let result: Step = match {
+        schema.version != VERSION || schema.fields == 0 || schema.maximum == 0 || context.port == 0 || bytes.length == 0 -> Step { status: Status::Rejected, .. },
+        available == 0 -> Step { status: Status::Limit, .. },
+        available > bytes.length -> Step { status: Status::Rejected, .. },
+        _ -> {
+            let step: Step = Handler::read(state, context, @bytes[..available]);
+            checked(schema, context.prefix, available, step)
+        }
+    };
+    result
+}
+
+machine checked(
+    schema: Schema,
+    prefix: u64,
+    available: u64,
+    step: Step
+) -> Step {
+    let length: u64 = prefix +| step.consumed;
+    let accepted: bool8 = match step.status {
+        Status::More -> step.consumed == available && step.count == 0,
+        Status::Message -> step.consumed != 0 && step.consumed <= available && step.count <= CAPACITY && spans(@step, schema.fields, length, 0, 0),
+        Status::Rejected -> false,
+        _ -> step.consumed == 0 && step.count == 0
+    };
+    transition {
+        !accepted -> Step { status: Status::Rejected, .. },
+        step.status == Status::More && length == schema.maximum -> Step { status: Status::Limit, .. },
+        _ -> step
+    }
+}
+
+// Codes are unique within a message and strictly increasing. Two
+// observations may describe the same wire bytes.
+machine spans(
+    step: @Step,
+    fields: u16,
+    length: u64,
+    prior: u16,
+    field_index: u64
+) -> bool8
+    terminates by CAPACITY -| field_index
+{
+    let field: Field = match field_index < CAPACITY {
+        true -> step.fields[field_index],
+        false -> Field { .. }
+    };
+    transition {
+        field_index >= step.count -> true,
+        field_index >= CAPACITY || field.code <= prior || field.code > fields -> false,
+        field.length == 0 || field.offset >= length || field.length > length - field.offset -> false,
+        _ -> spans(step, fields, length, field.code, field_index + 1)
+    }
+}
