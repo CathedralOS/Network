@@ -2,7 +2,7 @@
 
 [Inspector guide](../README.md) · [Exit codes](../README.md#exit-codes) · [Code paths](../views/README.md)
 
-Use `--decode NAME PORT` to decode one protocol across matching conversations before filtering. The [event adapters](../views/events/README.md) track each sender and emit a row for each completed event. Run commands from the Network root.
+Use `--decode NAME PORT` to decode one protocol across matching conversations before filtering. Use [the web profile](web.md) to query HTTP/1.1 and HTTP/2 in the same scan. The [event adapters](../views/events/README.md) track each sender and emit a row for each completed event. Run commands from the Network root.
 
 For UDP, see [QUIC connection attempts](quic.md) and
 [DNS questions and response times](statistics.md#dns-questions-and-response-times).

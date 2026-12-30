@@ -884,6 +884,16 @@ field comparisons, frequency counts and interval sums under a 4 MiB stack
 limit. See [capture benchmarks](../benchmarks/capture/README.md#stream-field-cost)
 for split records and a larger workload.
 
+## One query across both HTTP versions
+
+The [mixed web comparison](web-mixed.mk) combines independent HTTP/1.1
+and HTTP/2 PCAPNG sections and joins TShark request evidence to all
+status blocks. A single filter can select successful GET and PUT
+responses across both ports. [Same-port traffic](web-mixed.awk)
+interleaves a split POST method, HTTP/2 preface, SETTINGS and
+CONTINUATION. A 102-connection replay checks that provisional parser
+scratch is released after each choice.
+
 ## HTTP/2 response timing
 
 [http2-timing.mk](http2-timing.mk) replays a [private loopback
