@@ -348,6 +348,22 @@ around a token are optional. Only the names in the catalog are valid.
 dissectors. A combined expression retains both scope bits so a single
 profile can reject the mismatch before reading input.
 
+### Response durations
+
+`http.time` and `dns.time` compare the elapsed seconds between paired
+message completion packets. Both use exact decimal seconds, including
+binary capture fractions smaller than a nanosecond. For example,
+`http.time >= 0.05` selects responses taking at least 50 ms, and
+`dns.time in {0.01..0.05,1}` includes both interval boundaries.
+Absent times fail all comparisons. The [duration reader](display.omg)
+uses the completion packet's resolution and excludes its UTC offset.
+Duration and epoch literals share the 16-entry time pool.
+
+Use TSV to preserve the decimal representation. Use `http.time_ticks`
+or `dns.time_ticks` for unsigned frequency counts within a single
+resolution. The [available filters](../../tools/inspect/guides/filters.md)
+identify decimal durations as `duration_seconds`.
+
 ## DNS messages over TCP
 
 Use `display.matches_dns` with the completion packet, its context, and an
