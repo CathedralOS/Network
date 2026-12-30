@@ -5,7 +5,7 @@ SHELL := /bin/bash
 OMEGA ?= omega
 PIN ?=
 export PIN
-.PHONY: list local fetch
+.PHONY: list local fetch catalog
 list:
 	@awk -F'"' '/workspace\|::with_member/ {print $$2}' build.omg |
 	while read -r member; do
@@ -14,7 +14,19 @@ list:
 	    printf '%s\t%s\n' "$$name" "$$member"
 	done
 
-local:
+# A missing transitive member works locally but breaks Git consumers.
+# These four packages need a sibling Cryptography checkout.
+catalog:
+	@expected() {
+	    git ls-files -- 'core/*build.omg' 'protocols/*build.omg' 'clients/*build.omg' 'hosted/*build.omg' 'analysis/*build.omg' 'stack/*build.omg' 'integrations/omega/build.omg' |
+	    sed 's:/build.omg$$::' |
+	    grep -Ev '^clients/(ice_lite|stun_auth|turn|websocket)$$' | LC_ALL=C sort
+	}
+	members=$$($(MAKE) --no-print-directory -f tests/packages/Makefile list)
+	diff -u <(expected) <(cut -f2 <<<"$$members" | LC_ALL=C sort)
+	cut -f1 <<<"$$members" | awk 'seen[$$0]++ {print "Duplicate package", $$0; exit 1}'
+
+local: catalog
 	timeout 900 $(OMEGA) --check --verify build.omg </dev/null
 	timeout 120 $(OMEGA) build --compare-tests --build-dir build/consumer tests/packages/build.omg </dev/null
 
