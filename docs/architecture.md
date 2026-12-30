@@ -62,3 +62,8 @@ together with the dependency pin. The same paths apply to Make targets.
 | `endpoints` | [stack/endpoints](../stack/endpoints/) |
 | `simulation` | [stack/simulation](../stack/simulation/) |
 | `benchmarks` | [tests/benchmarks](../tests/benchmarks/) |
+
+The benchmark commands now publish under `build/benchmarks/packet` and
+`build/benchmarks/capture`. Omega records each build directory's original
+source. A checkout can keep its old `build/bench` and `build/generator`
+outputs while rebuilding from the new locations.
