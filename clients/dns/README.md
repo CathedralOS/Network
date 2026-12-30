@@ -72,3 +72,27 @@ The 54-ID budget covers the original name and eight aliases, up to three
 attempts and two transports. The resolver rejects ID reuse within a lookup.
 The host must also guard against delayed duplicates across lookups and use
 unpredictable production IDs and source ports.
+
+## Authenticated resolver cache
+
+[session.omg](session.omg) binds an eight-entry answer cache to one
+trusted resolver configuration and application partition. A session
+belongs to a trusted caller. Never deserialize it from network or
+untrusted storage. Use separate sessions for concurrent partitions.
+
+Before lookup check the current authorization, question and endpoint.
+Call `admit` with a nonzero partition, a nonzero increasing policy epoch,
+the exact peer, authenticated identity, CA path and monotonic seconds.
+Within an epoch all inputs must match. Changing partition, protocol,
+numeric address, port, scope, grant key, server identity or CA path
+requires a new epoch. Increment the epoch whenever policy or the
+**contents** of a trust file, provider or system trust store change.
+A path alone cannot detect rotations. The first valid operation in a
+higher epoch clears existing entries.
+
+Serialize operations with the exclusive mutable session. On revocation
+call `revoke(@mutable session, through)` to erase all entries and refuse
+replay through that epoch. A stale revocation cannot erase newer grants.
+Use the maximum epoch for permanent retirement. A new or reset session
+must always receive freshly authorized inputs. No DNS answer grants
+permission to contact an address.

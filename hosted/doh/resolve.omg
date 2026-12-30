@@ -1,6 +1,8 @@
 use {network_dns}/rrset.omg as rr;
 use {network_dns_client}/resolver.omg;
 use {network_dns_client}/cache.omg;
+use {network_dns_client}/session.omg;
+use {network_cache}/cache.omg as http_cache;
 use {network_url}/target.omg as url;
 use {network_hosted_http}/fetch.omg;
 use {omega}/language/core/collections/slice.omg;
@@ -20,11 +22,14 @@ public data Result [copy] {
     http_status: u32;
     version: u32;
     attempts: u64;
+    cached: bool8;
     answer: |rr|::Result;
 }
 
 data Body {
     failed: u8;
+    headers: [u8; 8192];
+    length: u64;
     bytes: [u8; 65535];
 }
 
@@ -81,6 +86,13 @@ Collect satisfies |fetch|::Consumer<Body> {
     ) -> bool8
         reaches none
     {
+        match bytes.length == 0 {
+            true -> {
+                state.length = headers.length;
+                _ = |slice|::copy_bytes_range(@headers.bytes[..], @mutable state.headers[..], 0, 0, headers.length);
+            },
+            false -> {}
+        };
         state.failed = match {
             response.status != 200 -> HTTP_STATUS,
             bytes.length == 0 && !media(headers, 0, false) -> MEDIA,
@@ -101,9 +113,55 @@ machine now(
     }
 }
 
+machine wall(
+) -> u64 {
+    let raw: u64 = |clock|::TimeHost::wall_clock_raw();
+    let rate: u64 = |clock|::TimeHost::wall_clock_units_per_second();
+    let offset: u64 = |clock|::TimeHost::wall_clock_epoch_offset_seconds();
+    transition rate != 0 {
+        true -> (raw / rate) -| offset,
+        false -> 0
+    }
+}
+
 // A fixed endpoint, one explicit grant and one overall deadline. Even
 // follow-up questions stay on the same authenticated HTTPS origin.
 public machine resolve(
+    grant: @[u8],
+    origin: @[u8],
+    ca: @[u8],
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable storage: |session|::Session;
+    let scope: |session|::Scope = |session|::Scope { partition: 0, epoch: 0 };
+    blocks? run(@mutable storage, scope, false, grant, origin, ca, name, kind, timeout_ms)
+}
+
+public machine resolve_cached(
+    storage: @mutable |session|::Session,
+    scope: |session|::Scope,
+    grant: @[u8],
+    origin: @[u8],
+    ca: @[u8],
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    blocks? run(storage, scope, true, grant, origin, ca, name, kind, timeout_ms)
+}
+
+machine run(
+    storage: @mutable |session|::Session,
+    scope: |session|::Scope,
+    share: bool8,
     grant: @[u8],
     origin: @[u8],
     ca: @[u8],
@@ -125,16 +183,33 @@ public machine resolve(
     let deadline: u64 = start +| (timeout_ms as u64);
     let policy: |resolver|::Policy = |resolver|::Policy { peer: 1, allow_tcp: false, attempts: 1, timeout: 301 };
     let valid: bool8 = allowed && start < deadline && |resolver|::begin(@mutable t, @mutable cache, name, kind, policy, start / 1000);
-    r.outcome = match valid {
-        true -> blocks? ask(@mutable r, @mutable t, @mutable cache, origin, ca, deadline),
-        false -> REFUSED
+    let peer: |session|::Peer = |session|::Peer {
+        transport: |session|::HTTPS,
+        grant: 1,
+        family: match target.host_kind == |url|::IPV4 {
+            true -> 4,
+            false -> 6
+        },
+        octets: target.address,
+        port: target.port,
+        scope: 0
     };
-    match r.outcome == OK {
+    let admitted: bool8 = valid && (!share || |session|::admit(storage, scope, peer, origin, ca, start / 1000));
+    r.cached = share && admitted && |cache|::get(@mutable storage.answers, 1, @t.original, kind, start / 1000, @mutable r.answer);
+    r.outcome = match {
+        !admitted -> REFUSED,
+        r.cached -> OK,
+        _ -> blocks? ask(@mutable r, @mutable t, @mutable cache, origin, ca, deadline, share)
+    };
+    match r.outcome == OK && !r.cached {
         true -> {
-            // No reuse across calls. HTTP cache freshness and DNS TTL
-            // are different bounds and the profile maintains no HTTP cache.
             r.answer = t.result;
-            r.answer.ttl = 0;
+            match share {
+                true -> |cache|::put(@mutable storage.answers, 1, @t.original, kind, t.alias_time, @r.answer),
+                false -> {
+                    r.answer.ttl = 0;
+                }
+            };
         },
         false -> {}
     };
@@ -147,7 +222,8 @@ machine ask(
     c: @mutable |cache|::Cache,
     origin: @[u8],
     ca: @[u8],
-    deadline: u64
+    deadline: u64,
+    share: bool8
 ) -> u8
     blocks?
     terminates?
@@ -165,13 +241,13 @@ machine ask(
         n == 0 || n > 273 -> INVALID_REPLY,
         _ -> {
             r.attempts = attempt +| 1;
-            blocks? exchange(r, t, c, origin, ca, deadline, remaining as u32, @question[..n])
+            blocks? exchange(r, t, c, origin, ca, deadline, remaining as u32, @question[..n], share)
         }
     };
     transition {
         status != OK -> status,
         t.phase in |resolver|::Phase::Complete -> OK,
-        t.phase in |resolver|::Phase::Ready -> blocks? ask(r, t, c, origin, ca, deadline),
+        t.phase in |resolver|::Phase::Ready -> blocks? ask(r, t, c, origin, ca, deadline, share),
         _ -> INVALID_REPLY
     }
 }
@@ -184,15 +260,21 @@ machine exchange(
     ca: @[u8],
     deadline: u64,
     ms: u32,
-    question: @[u8]
+    question: @[u8],
+    share: bool8
 ) -> u8
     blocks?
     terminates?
 {
     mutable body: Body;
+    let sent: u64 = wall();
+    let media: u8 = match share {
+        true -> |fetch|::DNS_REVALIDATE,
+        false -> |fetch|::DNS_MESSAGE
+    };
     let o: |fetch|::Transfer = |fetch|::Transfer {
         method: |fetch|::POST,
-        media: |fetch|::DNS_MESSAGE,
+        media: media,
         header_ms: ms,
         idle_ms: ms,
         total_ms: ms,
@@ -215,6 +297,17 @@ machine exchange(
         !|resolver|::sent(t, generation, end / 1000, true) -> INVALID_REPLY,
         !|resolver|::receive(t, c, generation, 1, false, end / 1000, @body.bytes[..n]) -> INVALID_REPLY,
         _ -> OK
+    };
+    match status == OK && share {
+        true -> {
+            let h: u64 = body.length;
+            let received: u64 = wall();
+            t.result.ttl = match h <= 8192 && sent > 0 && received >= sent {
+                true -> |http_cache|::private_lifetime(@body.headers[..h], sent, received, t.result.ttl),
+                false -> 0
+            };
+        },
+        false -> {}
     };
     status
 }

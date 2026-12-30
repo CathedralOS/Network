@@ -275,7 +275,9 @@ bytes, including an empty body, with BINARY (`application/octet-stream`),
 TEXT (`text/plain`) or JSON (`application/json`). The caller is responsible
 for encoding and validating the payload. POST also supports DNS_MESSAGE
 with 12–65,535 bytes, fixed Accept and Content-Type of
-`application/dns-message` and Cache-Control set to no-store. Use
+`application/dns-message` and Cache-Control set to no-store.
+DNS_REVALIDATE differs only in sending no-cache for the explicit
+private answer cache. Use
 [the encrypted resolver](../doh/) for DNS transaction matching and
 peer policy. A private immutable copy backs
 the upload. The service sends no caller-supplied arbitrary fields. It

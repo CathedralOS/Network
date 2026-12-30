@@ -51,12 +51,39 @@ and limits both encoded and decoded bodies to 65,535 bytes. Keep result
 data and request logs private. The test fixture intentionally records
 only synthetic names.
 
+## Opt-in private answer reuse
+
+For repeated lookups, call `resolve_cached` with a mutable
+[DNS session](../../clients/dns/#authenticated-resolver-cache) and Scope
+before the ordinary arguments. Include the pure DNS client as a direct
+build dependency. See [the application](../../tests/doh/cached.omg).
+
+Keep one session per active trust and site partition. Use a higher policy
+epoch when the site, resolver, grant or trust contents change. Revoke the
+old epoch on logout, revocation or policy rotation. Reauthorize the exact
+resolver on every call and independently check every returned address
+against the current contact policy before connecting.
+
+A hit reports `cached`, zero attempts and the remaining TTL. Transport
+diagnostics are zero on hits. The eight-entry store retains final DNS
+answers only, keyed by name and query type, with covering SOA requirements
+for negative answers. It never stores or replays an HTTP response.
+
+The cached variant sends `Cache-Control: no-cache` on each POST to require
+HTTP cache validation. It caps the DNS TTL at each exchange by HTTP
+max-age or Expires when present, then deducts the corrected response age.
+Absent explicit HTTP freshness, the DNS TTL remains the upper bound.
+The response cannot populate a reusable entry when it disallows storage,
+requires revalidation, has Vary, exceeds 8192 metadata bytes or has
+malformed freshness fields. The default `resolve` keeps no-store and
+never uses this session.
+
 ## Local verification
 
 Run `make -f tests/doh/Makefile` with Debian 13 Unbound built with
 nghttp2, nginx, OpenSSL, glib-networking with GnuTLS and libsoup 3.
 Set UNBOUND and NGINX_BIN to absolute paths if needed. The optional
-`trace` target requires strace. It checks that all seventeen client
+`trace` target requires strace. It checks that all 31 client
 connections stayed on the designated loopback ports and that every
 connected descriptor closed.
 
@@ -68,3 +95,9 @@ must send no question. nginx on ports 30681–30689 checks the POST
 method and media headers and supplies a mismatched certificate, redirect,
 HTTP failure, wrong or repeated media, wrong DNS ID, TC, oversized body
 and stalled transfer. The fixture uses ephemeral local certificates.
+
+The extended lab verifies cache hits and absence of extra resolver
+questions, mixed-case lookup, type isolation, alias and negative TTLs,
+expiry, grant and trust mismatches, revocation and an authorized epoch
+change. nginx on ports 30750–30752 controls Age, max-age and no-store
+while checking the explicit POST request policy.
