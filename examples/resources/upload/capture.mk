@@ -14,10 +14,8 @@ define check_upload
 	{
 	    printf 'PUT /drop/records.bin HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\n'
 	    printf 'Content-Type: application/octet-stream\r\nContent-Length: 8192\r\n\r\n'
-	    if test "$$mode" != early; then
-	        records
-	        if test "$$mode" != conflict-put; then request /drop/records.bin; fi
-	    fi
+	    records
+	    if test "$$mode" != early && test "$$mode" != conflict-put; then request /drop/records.bin; fi
 	} >"$$out.expected"
 	inspect --tsv dns.id,dns.qtype,dns.answer.a,dns.answer.aaaa.high,dns.answer.aaaa.low,udp.checksum_status --where 'udp.port=53 && dns.qname=omega.invalid' >"$$out.dns"
 	awk -F '\t' -v family="$$family" '
@@ -60,12 +58,12 @@ define check_upload
 	        if (client!=41911 || !bytes) next
 	        if (!outgoing) {
 	            if (mode=="conflict-put" || mode=="early") {
-	                if ($$5!=(start[client]+length(reply)/2)%4294967296 || $$6!=first[client]+(mode=="early" ? 150 : 8342)) bad=1
+	                if ($$5!=(start[client]+length(reply)/2)%4294967296 || (mode=="early" ? $$6<first[client]+150 || $$6>=first[client]+8342 : $$6!=first[client]+8342)) bad=1
 	                reply=reply $$7
 	            }
 	            next
 	        }
-	        if (bytes>256) bad=1
+	        if (bytes>256 || (mode=="early" && $$6!=start[client])) bad=1
 	        if ($$5!=first[client]+length(sent)/2) {
 	            if (mode!="retry" || repeated || bytes!=256 || !selected || $$5!=sequence || $$7!=payload) bad=1
 	            repeated=$$1
@@ -82,15 +80,16 @@ define check_upload
 	    }
 	    END {
 	        if (!closed[41910] || !response[41910] || !response[41911] || syn[41910]>=response[41911] || syn[41911]>=closed[41910]) bad=1
-	        if (sent!=expected || (mode=="retry" ? !selected || !repeated : repeated)) bad=1
+	        if (mode=="retry" ? !selected || !repeated : repeated) bad=1
+	        if (mode=="early" ? length(sent)<300 || length(sent)>=16684 || sent!=substr(expected,1,length(sent)) : sent!=expected) bad=1
 	        if (mode=="early") {
 	            if (fin[41911] || index(reply,early)!=1) bad=1
 	        } else if (mode=="conflict-put" ? fin[41911] || ended[41911] || index(reply,refusal)!=1 : !closed[41911]) bad=1
-	        print syn[41910],syn[41911],first_body+0,repeated+0,selected+0,sequence+0
+	        print syn[41910],syn[41911],first_body+0,repeated+0,selected+0,sequence+0,length(sent)/2
 	        exit bad
 	    }
 	' "$$out.tcp" >"$$out.flows"
-	read -r asset page first_body repeated selected sequence <"$$out.flows"
+	read -r asset page first_body repeated selected sequence sent <"$$out.flows"
 	inspect --follow "$$asset" --raw-a >"$$out.asset"
 	request /asset | cmp - "$$out.asset"
 	inspect --follow "$$asset" --object 1 >"$$out.download"

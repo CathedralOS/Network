@@ -29,17 +29,17 @@ verify inspect-capture:
 	grep -aq 'Network supervisor has no device' "$$mode.log"
 	grep -aq 'Network concurrent HTTP asset verified' "$$mode.log"
 	test "$$(grep -ac 'Network cross-origin PUT denied before write' "$$mode.log")" = 1
-	awk -v mode="$$mode" '
+	awk -v mode="$$mode" -v sent="$$sent" '
 	    /^Network PUT body / {
 	        if (mode=="early") {
-	            if (NF!=8 || $$4<=0 || $$5 || $$6 || $$7 || $$8) bad=1
+	            if (NF!=8 || $$4<=$$5 || $$4>4097 || $$6!=512*$$5 || $$7+150!=sent || $$8!=$$5) bad=1
 	        } else if (NF!=8 || $$4<$$5 || $$4>4097 || $$5<32 || $$6<=8192 || $$6>512*$$5 || $$7!=8192 || $$8!=$$5-1 || (mode=="retry" && $$4<=$$5)) bad=1
 	        bodies++
 	    }
 	    /^Network PUT account / {
 	        if (NF!=7) bad=1
 	        if (mode=="early") {
-	            if ($$4!=150 || $$5!=0 || $$6!=1 || $$7!=1) bad=1
+	            if ($$4!=sent || $$5!=0 || $$6!=1 || $$7!=1) bad=1
 	        } else if (mode=="conflict-put" ? $$4!=8342 || $$5<=0 || $$6!=1 || $$7!=1 : $$4!=8449 || $$5<=8192 || $$6!=0 || $$7!=2) bad=1
 	        accounts++
 	    }
@@ -50,7 +50,7 @@ verify inspect-capture:
 	    END {exit bad || bodies!=1 || accounts!=1 || overlap!=1 || !seen[0] || !seen[1] || !seen[2]}
 	' "$$mode.log"
 	if test "$$mode" = early; then
-	    grep -aq 'Network PUT stopped before first body write' "$$mode.log"
+	    grep -aq 'Network PUT stopped before body completion' "$$mode.log"
 	    grep -aq 'Network HTTP service released one orderly connection and one cancelled session' "$$mode.log"
 	    grep -aq 'Cathedral kernel: initial program stopped: Returned(57)' "$$mode.log"
 	    grep -Fq 'client intended to send too large body: 8192 bytes' "$$mode-http.log"
