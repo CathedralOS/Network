@@ -297,6 +297,30 @@ negotiation, last accepted window and sequence state. No payload is kept.
   declared lengths and says nothing about packet delivery beyond the
   capture point, the sender's congestion window or packet corruption.
 
+### Identify idle TCP probes
+
+Use [feedback.observe](feedback.omg) for every segment in the same
+order as [sequence.observe](sequence.omg). A `keep_alive` observation
+requires the complete three-way handshake, a normal sequence history,
+positive windows, both observed cumulative ACKs at the opposite right
+edges, and an empty ACK exactly one sequence position behind its sender.
+The advertised window must be unchanged. An empty reverse ACK at the
+expected sequence can then report `keep_alive_ack`.
+
+`keep_alive_candidates` counts consecutive matching probes. On a reply
+with one candidate, `keep_alive_frame` names the observed probe.
+`keep_alive_delay.known` requires comparable nondecreasing capture
+timestamps. Several candidates suppress the frame and delay. An
+ordinary segment clears the pending candidates in both directions.
+Crossed probes can therefore lack a matching reply.
+
+The tracker stops identifying probes on FIN, reset, malformed header
+or options, inconsistent ACK progress, gaps, overlaps or a repeated
+opening. It skips captures starting midstream, one-byte forms and
+zero-window checks. The observer does not know the endpoint's policy
+or which packets arrived. See the
+[trace and ambiguity tests](../../tools/inspect/guides/tcp.md#inspect-keepalives).
+
 ### Time a zero receive window
 
 Feed each [sequence event](sequence.omg) and its capture stamp to
@@ -345,7 +369,7 @@ history of its own. See [the inspector workflow](../../tools/inspect/guides/tcp.
 
 Call [collect](links.omg) with the four observations for a selected
 packet. The numbered `Links` record can be exported independently.
-Field 1 is the current frame. Fields 2 through 7 are direct references
+Field 1 is the current frame. Fields 2 through 8 are direct references
 in [schema order](../../tests/schema/segments.omg). Zero means absent.
 Use capture-wide packet IDs starting at one, including across interfaces.
 

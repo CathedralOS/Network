@@ -109,6 +109,12 @@ and links to the latest eligible peer ACK when available. Inspect
 `repetition.delay.known` before reading its ticks. Older producers omit
 this field even when coverage detects overlap.
 
+Feedback fields 12–16 describe [idle probes](tcp.md#inspect-keepalives).
+Check `keep_alive` and `keep_alive_ack` before using
+`keep_alive_candidates`. Only a reply with a unique candidate has a
+nonzero `keep_alive_frame`. Check `keep_alive_delay.known` before using
+the delay. Older producers omit all five fields.
+
 Require a single field 2 summary with version 1, a matching `selected`
 count and successful exit. For `--decode tcp PORT` the summary reports
 the port. Zero selects all ports. If `--flows N` fills, check `untracked`
