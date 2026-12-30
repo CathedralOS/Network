@@ -1,5 +1,8 @@
 # Routed TCP against Linux
 
+See [the sustained TCP lab](bulk.md) for three concurrent 16 MiB responses,
+zero-window backpressure, repeated loss and unicast neighbor refresh.
+
 See [the lease lab](leases.md) for DHCP renewal, gateway failover and expiry.
 
 See [the listener lab](listener.md) to run several Linux clients against

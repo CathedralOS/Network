@@ -1,3 +1,4 @@
+use bulk.omg;
 // Test-only single-request HTTP server, driven by Linux clients on the TAP.
 use device.omg;
 use {network_cathedral}/listener.omg as l;
@@ -19,6 +20,7 @@ data Request {
     used: u64;
     parser: |http|::Stream;
     replied: bool8;
+    body: |bulk|::Body;
 }
 
 data State {
@@ -32,11 +34,14 @@ data State {
     large: u64;
     ready: bool8;
     reused: bool8;
+    stress: bool8;
+    evidence: |bulk|::Evidence;
 }
 
 public machine run(
     fd: i32,
-    v6: bool8
+    v6: bool8,
+    stress: bool8
 ) -> i32
     reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
     blocks?
@@ -44,6 +49,11 @@ public machine run(
 {
     |console|::Console::write_line("Exclusive omega-lab TAP ready");
     mutable x: State;
+    x.stress = stress;
+    let limit: u64 = match stress {
+        true -> 420000,
+        false -> 18000
+    };
     let local: |ip|::IP = match v6 {
         true -> |ip|::ipv6([32, 1, 13, 184, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
         false -> |ip|::ipv4(0xc0000201)
@@ -71,20 +81,24 @@ public machine run(
         port: 18181,
         per_peer: 3,
         handshake_ms: 3000,
-        idle_ms: 4000,
-        expires: 18000,
+        idle_ms: match stress {
+            true -> 30000,
+            false -> 4000
+        },
+        expires: limit,
         selective: true
     };
     let valid: bool8 = (|rt|::put(@mutable x.ctx.routes, route, 0) in |rt|::Status::Added) && |l|::listen(@mutable x.listener, policy, 0);
     blocks? |clock|::TimeHost::sleep(1000);
     let status: i32 = match valid {
-        true -> blocks? drive(fd, @mutable x, |clock|::TimeHost::monotonic_ticks(), 18000),
+        true -> blocks? drive(fd, @mutable x, |clock|::TimeHost::monotonic_ticks(), limit),
         false -> 11
     };
     |l|::stop(@mutable x.listener);
-    match status == 0 {
-        true -> |console|::Console::write_line("Five Linux connections, two GETs, malformed and oversized requests rejected, one expired, slot reused"),
-        false -> |console|::Console::write_line("Listener failed")
+    match {
+        status == 0 && stress -> |console|::Console::write_line("Three bulk streams complete, repeated loss repaired, neighbor probed"),
+        status == 0 -> |console|::Console::write_line("Five Linux connections, two GETs, malformed and oversized requests rejected, one expired, slot reused"),
+        _ -> |console|::Console::write_line("Listener failed")
     };
     status
 }
@@ -101,10 +115,11 @@ machine drive(
 {
     let now: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
     let status: i32 = match {
-        remaining == 0 || now >= 18000 -> 12,
+        remaining == 0 || now >= x.listener.policy.expires -> 12,
         !input(fd, x, now) -> 13,
         !serve(x, now) -> 14,
         !output(fd, x, now) -> 15,
+        x.stress -> bulk_status(x),
         x.listener.active != 0 || x.listener.serial < 5 -> 1,
         x.listener.serial == 5 && x.listener.closed == 4 && x.listener.expired == 1 && x.listener.high_water == 3 && x.good == 2 && x.bad == 2 && x.invalid == 1 && x.large == 1 && x.reused ->
             0,
@@ -145,7 +160,11 @@ machine input(
                 false -> {
                     // Deterministic, lab-only initial sequence numbers.
                     let isn: u32 = 1000 + (((x.listener.serial & 65535) as u32) << 15);
-                    _ = |l|::input(@mutable x.ctx, @mutable x.listener, x.peer, @frame, isn, now, 30000);
+                    let result: |r|::Status = |l|::input(@mutable x.ctx, @mutable x.listener, x.peer, @frame, isn, now, 30000);
+                    match x.stress && x.ready {
+                        true -> |bulk|::observe(@mutable x.evidence, @frame, x.peer.version == 6, result),
+                        false -> {}
+                    };
                     true
                 }
             }
@@ -176,6 +195,12 @@ machine output(
         },
         true -> {
             let event: |s|::Event = |l|::poll(@mutable x.ctx, @mutable x.listener, @mutable frame, now);
+            match x.stress && |bulk|::omit(@mutable x.evidence, @frame, x.peer.version == 6, event) {
+                true -> {
+                    frame.size = 0;
+                },
+                false -> {}
+            };
             event.status
         }
     };
@@ -228,6 +253,7 @@ machine request(
     let start: u64 = x.requests[i].used;
     let ok: bool8 = match {
         !view.valid || view.closing -> true,
+        x.stress && x.requests[i].replied -> |bulk|::send(@mutable x.listener, h, @mutable x.requests[i].body, now, view.eof),
         x.requests[i].replied && view.eof -> |l|::close(@mutable x.listener, h, now),
         x.requests[i].replied -> {
             mutable extra: [u8; 512];
@@ -278,7 +304,11 @@ machine reply(
         true -> "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
         false -> "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBAD"
     };
-    let n: u64 = |l|::write(@mutable x.listener, x.requests[i].owner, message, now);
+    let h: |l|::Handle = x.requests[i].owner;
+    let sent: bool8 = match x.stress {
+        true -> good && |bulk|::begin(@mutable x.listener, h, @mutable x.requests[i].body, now),
+        false -> |l|::write(@mutable x.listener, h, message, now) == message.length
+    };
     x.requests[i].replied = true;
     match good {
         true -> {
@@ -288,7 +318,7 @@ machine reply(
             x.bad = x.bad +| 1;
         }
     };
-    n == message.length
+    sent
 }
 
 machine parse(
@@ -298,4 +328,19 @@ machine parse(
     requires end <= 512
 {
     |http|::feed(@mutable req.parser, @req.bytes[..end], false)
+}
+
+machine bulk_status(
+    x: @State
+) -> i32 {
+    transition {
+        x.listener.expired > 0 || x.listener.reset > 0 -> 31,
+        x.listener.active != 0 || x.listener.serial < 3 -> 1,
+        x.listener.serial != 3 || x.listener.closed != 3 || x.listener.high_water != 3 || x.good != 3 -> 32,
+        x.evidence.dropped < 30 || x.evidence.repaired != x.evidence.dropped -> 33,
+        x.evidence.probes == 0 || x.evidence.refreshed != x.evidence.probes || x.evidence.lost_neighbor -> 34,
+        !x.evidence.zero_window -> 35,
+        !x.evidence.progress_b || !x.evidence.progress_c -> 36,
+        _ -> 0
+    }
 }

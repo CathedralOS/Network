@@ -1,0 +1,166 @@
+// Test-only payload profiles. A 31-byte period crosses MSS boundaries,
+// application writes, TCP ring wrap and the last partial response.
+use {network_cathedral}/listener.omg as l;
+use {network_cathedral}/stream.omg as s;
+use {network_cathedral}/routed.omg as r;
+use {cathedral_network_wire}/ethernet.omg as d;
+use {omega}/language/core/collections/slice.omg;
+
+const LENGTH: u64 = 16777216;
+
+public data Body {
+    bytes: [u8; 3968];
+    written: u64;
+}
+
+public data Evidence {
+    sent: u64;
+    dropped: u64;
+    repaired: u64;
+    waiting: bool8;
+    missing: u32;
+    zero_window: bool8;
+    blocked: bool8;
+    progress_b: bool8;
+    progress_c: bool8;
+    probes: u64;
+    refreshed: u64;
+    lost_neighbor: bool8;
+}
+
+public machine begin(
+    t: @mutable |l|::Listener,
+    h: |l|::Handle,
+    body: @mutable Body,
+    now: u64
+) -> bool8 {
+    let state: |l|::Info = |l|::info(t, h, now);
+    let pattern: @[u8] = match state.port {
+        44000 -> "Omega flow A 0123456789abcdef!\n",
+        44001 -> "Omega flow B 0123456789abcdef!\n",
+        44002 -> "Omega flow C 0123456789abcdef!\n",
+        _ -> ""
+    };
+    let header: @[u8] = "HTTP/1.1 200 OK\r\nContent-Length: 16777216\r\nConnection: close\r\n\r\n";
+    pattern.length == 31 && fill(body, pattern, 128) && |l|::write(t, h, header, now) == header.length
+
+    machine fill(
+        body: @mutable Body,
+        pattern: @[u8],
+        count: u64
+    ) -> bool8
+        requires count <= 128
+        terminates by count
+    {
+        let result: bool8 = match {
+            count == 0 -> true,
+            !|slice|::copy_bytes_range(pattern, @mutable body.bytes[..], 0, (count - 1) * 31, 31) -> false,
+            _ -> fill(body, pattern, count - 1)
+        };
+        result
+    }
+}
+
+public machine send(
+    t: @mutable |l|::Listener,
+    h: |l|::Handle,
+    body: @mutable Body,
+    now: u64,
+    eof: bool8
+) -> bool8 {
+    let start: u64 = body.written % 3968;
+    let left: u64 = LENGTH -| body.written;
+    let end: u64 = match left < 3968 - start {
+        true -> start + left,
+        false -> 3968
+    };
+    let result: bool8 = match {
+        eof -> left == 0 && |l|::close(t, h, now),
+        left == 0 -> true,
+        start > end || end > 3968 -> false,
+        _ -> {
+            let n: u64 = |l|::write(t, h, @body.bytes[start..end], now);
+            body.written = body.written +| n;
+            body.written <= LENGTH
+        }
+    };
+    result
+}
+
+public machine observe(
+    e: @mutable Evidence,
+    f: @|d|::Frame,
+    v6: bool8,
+    status: |r|::Status
+) {
+    let i: u64 = match v6 {
+        true -> 54,
+        false -> 34
+    };
+    match {
+        status in |r|::Status::Confirmed -> {
+            e.refreshed = e.refreshed +| 1;
+        },
+        (status in |r|::Status::Accepted) && i <= 54 && f.size >= i + 20 && |d|::word(f, i) == 44000 -> {
+            e.blocked = |d|::word(f, i + 14) == 0;
+        },
+        _ -> {}
+    };
+    e.zero_window = e.zero_window || e.blocked;
+}
+
+// Withhold an original payload on B roughly every half MiB. Count
+// recovery only for the same sequence number and destination port.
+public machine omit(
+    e: @mutable Evidence,
+    f: @|d|::Frame,
+    v6: bool8,
+    event: |s|::Event
+) -> bool8 {
+    let i: u64 = match v6 {
+        true -> 54,
+        false -> 34
+    };
+    match {
+        event.status in |r|::Status::Probe -> {
+            e.probes = e.probes +| 1;
+        },
+        event.status in |r|::Status::Resolve -> {
+            e.lost_neighbor = true;
+        },
+        _ -> {}
+    };
+    let drop: bool8 = match {
+        !(event.status in |r|::Status::Sent) || i > 54 || f.size <= i + 60 || |d|::word(f, i + 2) != 44001 -> false,
+        event.retry -> {
+            match e.waiting && |d|::ipv4(f, i + 4) == e.missing {
+                true -> {
+                    e.waiting = false;
+                    e.repaired = e.repaired +| 1;
+                },
+                false -> {}
+            };
+            false
+        },
+        _ -> {
+            e.sent = e.sent +| 1;
+            match !e.waiting && e.sent % 1024 == 256 {
+                true -> {
+                    e.missing = |d|::ipv4(f, i + 4);
+                    e.waiting = true;
+                    e.dropped = e.dropped +| 1;
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    match !drop && e.blocked && !event.retry && (event.status in |r|::Status::Sent) && i <= 54 && f.size > i + 60 {
+        true -> {
+            e.progress_b = e.progress_b || |d|::word(f, i + 2) == 44001;
+            e.progress_c = e.progress_c || |d|::word(f, i + 2) == 44002;
+        },
+        false -> {}
+    };
+    drop
+}
