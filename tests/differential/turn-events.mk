@@ -22,3 +22,27 @@ turn-events:
 	jq -es 'length>4096 and length<=8193 and .[-1].status=="limit" and all(.[:-1][]; .status=="pending")' $(D)/turn-pressure.rows
 	rc=0; timeout 10 $(INSPECT) $(D)/turn-pressure.pcap --turn 3478 --where 'frame.number=1' >$(D)/turn-hidden.rows 2>/dev/null || rc=$$?; test $$rc = 4
 	test "$$(wc -l <$(D)/turn-hidden.rows)" = 1
+	# Either end of a control pair selects both original records.
+	timeout 10 $(EDITCAP) -r -F pcap $(D)/channels.pcap $(D)/bind 51 52
+	for packet in 51 52; do \
+	  timeout 10 $(INSPECT) $(D)/channels.pcap --turn 30635 --capture-exchanges --where frame.number=$$packet | cmp - $(D)/bind; \
+	done
+	timeout 10 $(EDITCAP) -r -F pcap $(D)/channels.pcap $(D)/bind-data 51 52 54
+	timeout 10 $(INSPECT) $(D)/channels.pcap --turn 30635 --capture-exchanges --where 'udp.stream=2 && frame.number=54' | cmp - $(D)/bind-data
+	timeout 10 $(EDITCAP) -r -F pcap $(D)/channels.pcap $(D)/bind-both 51 52 53 54
+	timeout 10 $(INSPECT) $(D)/channels.pcap --turn 30635 --capture-exchanges --where 'frame.number=53 || frame.number=54' | cmp - $(D)/bind-both
+	# One-way Send and Data indications have no control pair.
+	timeout 10 $(EDITCAP) -F pcap $(D)/channels.pcap $(D)/all-paired 9 10 29 30 49 50 69 70
+	timeout 10 $(INSPECT) $(D)/channels.pcap --turn 30635 --capture-exchanges | cmp - $(D)/all-paired
+	cat $(D)/channels.pcapng $(D)/channels.pcapng >$(D)/twice
+	timeout 10 $(INSPECT) $(D)/twice --turn 30635 --capture-exchanges --where 'frame.number=94' >$(D)/second
+	timeout 10 $(TSHARK) -n -2 -r $(D)/second -d udp.port==30635,stun -Tfields -e udp.srcport -e udp.dstport -e udp.payload >$(D)/ch-selected
+	timeout 10 $(TSHARK) -n -2 -r $(D)/twice -d udp.port==30635,stun -Y 'frame.number in {91,92,94}' -Tfields -e udp.srcport -e udp.dstport -e udp.payload | diff -u - $(D)/ch-selected
+	for packet in 51 52 54; do \
+	  timeout 10 $(EDITCAP) -r -F pcap $(D)/channels.pcap $(D)/alone $$packet; \
+	  rc=0; timeout 10 $(INSPECT) $(D)/alone --turn 30635 --capture-exchanges >$(D)/refused 2>/dev/null || rc=$$?; test $$rc = 19; test ! -s $(D)/refused; \
+	done
+	timeout 10 $(EDITCAP) -r -F pcap $(D)/channels.pcap $(D)/opening 51
+	cat $(D)/opening <(tail -c +25 $(D)/bind) >$(D)/duplicate
+	rc=0; timeout 10 $(INSPECT) $(D)/duplicate --turn 30635 --capture-exchanges --where 'frame.number=3' >$(D)/refused 2>/dev/null || rc=$$?; test $$rc = 19; test ! -s $(D)/refused
+	rc=0; timeout 10 $(INSPECT) $(D)/turn-pressure.pcap --turn 3478 --capture-exchanges --where 'frame.number=1' >$(D)/refused 2>/dev/null || rc=$$?; test $$rc = 4; test ! -s $(D)/refused

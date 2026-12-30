@@ -50,3 +50,36 @@ The [coturn recording](../../../tests/turn/) supplies 80 packets across
 four flows. TShark verifies request links and delays for 28 replies.
 Separate checks verify all 16 channel links, isolated PCAPNG sections,
 an orphaned packet and pressure with 8,193 different transaction IDs.
+
+## Save a channel and its binding
+
+Use a stable, seekable file. Selection runs before checked replay so that
+a filter on a reply or channel packet can retain the original request.
+
+```sh
+gzip -dc tests/turn/channels.pcap.gz >build/channels.pcap
+build/inspect/inspect build/channels.pcap --turn 30635 --capture-exchanges \
+  --where 'udp.stream=2 && frame.number=54' >build/channel.pcap
+build/inspect/inspect build/channel.pcap --turn 30635
+```
+
+The subset holds packets 51, 52 and 54 in that order. Reopening numbers
+them 1 through 3. Selecting both channel directions retains the bind pair
+once. Selecting either side of a control transaction retains both sides
+including a matching error response. Selecting a bind alone does not add
+subsequent application data. Unrecognized packets, fragments and one-way
+indications have no transaction here. The example with no predicate keeps
+72 of the 80 packets.
+
+A selected orphan, ambiguous request, repeated response, invalid message
+or unlinked channel fails with exit 19 before replay. Table exhaustion or
+an over-budget message anywhere in scope fails with exit 4. This path
+shares the [checked UDP scan](../views/udp_capture.omg) and tracks the
+first 4,096 conversations by default, including unrelated traffic. It can
+mark up to 1,024 groups of 65,536 packet numbers. A failed replay can leave
+a prefix, so check the exit code before consuming the file.
+
+The output retains **full packet bytes**, including credentials sent on the
+wire, peer addresses, channel payloads and capture metadata. Restrict access
+as for the input. The [header-only export](captures.md#mask-addresses) can
+reduce disclosure at the cost of the TURN evidence.
