@@ -15,6 +15,10 @@ and TLS 1.3 through its BoringSSL backend. See the [application
 build](../../tests/http3/build.omg) for required services. No linked
 provider is needed for [response field tests](../../protocols/http/response_fields.omg).
 
+For HSTS, cookies, IDNA and Alt-Svc across navigations, start with
+[HTTP/3 browser navigation](../http3_browser/). It keeps browser state
+separate from the replacement trust model used by other transports.
+
 ## Calling the client
 
 Pass an independent grant such as `https://fixture.test:35443`, a full
@@ -55,6 +59,16 @@ The [shared layout](../../protocols/http/metadata.omg) preserves repeated
 fields and order. Use the recorded spans for names and values. The status
 is separate. Treat these bytes as sensitive, including any Set-Cookie.
 The client never follows Location or sends a cookie on its own.
+
+`exchange` adds an explicit Route and a slice of Cookie values before
+the arguments of `batch_with_headers`. Use Direct or Alternative with
+the same [Alt-Svc requirements](../../clients/alt_svc/) as `batch_via`.
+For a trusted caller only, supply exactly one already authorized cookie
+field value per request. Zero length omits the field. Each value is at
+most 4096 printable ASCII bytes. A single invalid field rejects the
+entire group before binding a socket. Existing GET, POST and PUT entry
+points send no cookies. Never trust a page or an arbitrary header list
+to select these credentials.
 
 The opt-in header buffer holds 64 ordinary fields and 16384 bytes per
 response, including the four formatting bytes per field. Exceeding either

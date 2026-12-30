@@ -126,7 +126,9 @@ let status: u8 = blocks? |browser|::pages(@mutable app, mode, route, partition, 
   `browser.resources` for subresources after binding an origin.
   The [DNSSEC adapter](../validated_navigation/) also offers `strict_visit`.
   For a single GET through a caller-approved resolver and TCP race winner
-  use [routed browser navigation](../routed_browser/).
+  use [routed browser navigation](../routed_browser/). Use a dedicated
+  [HTTP/3 session](../http3_browser/) for providers with extended CA
+  roots. Browser state cannot cross these trust models.
 - [Text URL processing](../idna/browser.omg) applies IDNA and encodes
   UTF-8 path and query text. Then [HSTS](#opt-in-strict-transport)
   runs before the HTTPS grant check, including on Location. An HTTP
@@ -289,7 +291,9 @@ a fresh zeroed Exchange, the Browser and one Resource exclusively for
 the full operation. The Exchange contains selected cookie bytes. Never
 accept one from a peer or return it to page code.
 
-- Call `begin` once before resolving. On OK use only the prepared origin,
+- Call `begin` once before resolving. A provider that extends its
+  built-in root set must instead use `begin_extended` with an explicit
+  CA file and its own dedicated Browser. On OK use only the prepared origin,
   path and cookie field with the authorized, authenticated HTTPS peer.
 - Call `head` once with the provider-validated final
   [metadata block](../../protocols/http/metadata.omg). Preserve separate
