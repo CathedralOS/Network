@@ -11,6 +11,25 @@ Initialize a zeroed `observe.omg` Table. For each frame call `observe(@mutable t
 - Per direction, count packets, captured and original frame bytes, observed transport payload bytes and capture-truncated frames. Payload excludes headers and padding. Retransmissions contribute to byte totals. Counters saturate at the u64 limit. Checksum observations do not decide delivery.
 - Skip fragments, packets without a complete supported transport header and lengths that cannot fit the original frame. At 4096 retained conversations, new tuples increment the limited packet count. Existing conversations continue to update without eviction.
 
+## Size a listing for a busy capture
+
+For more than 4096 rows use [listing.observe](listing.omg). Start with
+a zeroed Listing and a zeroed slice of 1 to 1,048,576 Cells. Pass the
+same slice for every packet, including those that fail a display
+predicate. The returned slot is one-based. Read
+`cells[slot - 1].conversation` only for a nonzero slot. Use the
+adjacent history for optional [handshake timing](timing.omg).
+The [inspector](../../tools/inspect/views/conversations.omg) evaluates the
+filter against the resulting identity and updates timing for both directions.
+
+Each cell holds a bucket head independent of its row, and a link to
+an earlier entry. A match checks the complete scoped tuple. Different
+initial sequences create separate TCP incarnations. Filtering never
+evicts or reassigns a row. After capacity is reached, `limited` counts
+omitted packets and existing flows still accumulate. To change capacity,
+restart at the beginning with fresh storage. Do not reuse a listing across
+captures.
+
 ## Follow one conversation
 
 When the selected packet is available before the scan, call
