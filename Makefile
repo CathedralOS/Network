@@ -7,7 +7,7 @@ PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations 
            analysis/query analysis/quic analysis/resp analysis/statistics analysis/streams analysis/stun \
            analysis/tcp \
            clients/alt_svc clients/cache clients/cookies clients/cors clients/dhcp clients/dns \
-           clients/eventsource clients/hsts clients/http clients/mqtt clients/ntp clients/racing clients/stun \
+           clients/eventsource clients/hsts clients/http clients/http/http2 clients/mqtt clients/ntp clients/racing clients/stun \
            clients/websocket/http2 \
            core/internet \
            protocols/arp protocols/dhcp protocols/dns protocols/ethernet protocols/git protocols/http \
