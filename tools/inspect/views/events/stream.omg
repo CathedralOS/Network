@@ -1,3 +1,7 @@
+use {network_streams}/recent.omg;
+use views/events/retransmissions.omg as repeats;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
 use {network_joins}/fallback_packets.omg as fallback;
 use views/exchange_ranges.omg;
 // Scan each record in capture order. Only explicit binary selectors rewind.
@@ -38,23 +42,63 @@ public machine passes<Storage, const Handler: |profile|::Profile<Storage>>(
     predicate: @|query|::Program
 ) -> i32
     blocks?
-    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead + |vm|::OsPageMemory
 {
-    let first: i32 = blocks? stream::<Storage, Handler>(
-        state,
-        storage,
-        entries,
-        selections,
-        http_plans,
-        range_plans,
-        source,
-        file,
-        values_index,
-        columns,
-        predicate,
-        1,
-        0xffffffffffffffff
-    );
+    // Allocate one short history per sender only for application scans.
+    // The second pass uses original packet ranges, never decoded bytes.
+    mutable empty: [|recent|::Window; 0];
+    let first: i32 = match {
+        state.family == |event|::TCP || state.family == |event|::QUIC -> {
+            blocks? stream::<Storage, Handler>(
+                state,
+                storage,
+                entries,
+                @mutable empty[..],
+                selections,
+                http_plans,
+                range_plans,
+                source,
+                file,
+                values_index,
+                columns,
+                predicate,
+                1,
+                0xffffffffffffffff
+            )
+        },
+        entries.length > 4096 -> 4,
+        _ ->
+            match |pages|::allocate_zeroed::<|recent|::Window>(entries.length * 2) {
+                |pages|::ZeroedAllocation::Failed -> 4,
+                |pages|::ZeroedAllocation::Ready { storage as allocation } -> {
+                    mutable history: |pages|::PageBuffer<|recent|::Window> = move allocation;
+                    let windows: @mutable [|recent|::Window] = |pages|::as_mut_slice::<|recent|::Window>(@mutable history);
+                    let result: i32 = match windows.length == entries.length * 2 {
+                        true -> {
+                            blocks? stream::<Storage, Handler>(
+                                state,
+                                storage,
+                                entries,
+                                windows,
+                                selections,
+                                http_plans,
+                                range_plans,
+                                source,
+                                file,
+                                values_index,
+                                columns,
+                                predicate,
+                                1,
+                                0xffffffffffffffff
+                            )
+                        },
+                        false -> 4
+                    };
+                    |pages|::release_plain::<|recent|::Window>(move history);
+                    result
+                }
+            }
+    };
     Handler::total(state, storage);
     let conversations: u64 = state.table.count;
     let exchange_status: i32 = match {
@@ -73,6 +117,7 @@ public machine passes<Storage, const Handler: |profile|::Profile<Storage>>(
                 state,
                 storage,
                 entries,
+                @mutable empty[..],
                 selections,
                 http_plans,
                 range_plans,
@@ -98,6 +143,7 @@ machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
     state: @mutable |profile|::State,
     storage: @mutable Storage,
     entries: @mutable [|listing|::Cell],
+    windows: @mutable [|recent|::Window],
     selections: @mutable [|flows|::Selection],
     http_plans: @mutable [|exchanges|::Plan],
     range_plans: @mutable [|exchange_ranges|::Plan],
@@ -124,7 +170,7 @@ machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
         result == |input|::END_OF_INPUT -> 0,
         result != |input|::PACKET -> result,
         start > stop || stop >|input|::CAPACITY -> |input|::INVALID,
-        !observe::<Storage, Handler>(state, storage, entries, selections, http_plans, range_plans, source.checks.checking, values_index, columns, predicate, number, source.packet, @source.window.bytes[start..stop]) ->
+        !observe::<Storage, Handler>(state, storage, entries, windows, selections, http_plans, range_plans, source.checks.checking, values_index, columns, predicate, number, source.packet, @source.window.bytes[start..stop]) ->
             6,
         _ -> |input|::PACKET
     };
@@ -140,7 +186,22 @@ machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
         !packet && !metadata -> step,
         remaining == 0 || number == 0xffffffffffffffff -> |input|::LIMIT,
         _ -> blocks? stream::<Storage,
-        Handler>(state, storage, entries, selections, http_plans, range_plans, source, file, values_index, columns, predicate, next_number, remaining - 1)
+        Handler>(
+            state,
+            storage,
+            entries,
+            windows,
+            selections,
+            http_plans,
+            range_plans,
+            source,
+            file,
+            values_index,
+            columns,
+            predicate,
+            next_number,
+            remaining - 1
+        )
     }
 }
 
@@ -148,6 +209,7 @@ machine observe<Storage, const Handler: |profile|::Profile<Storage>>(
     state: @mutable |profile|::State,
     storage: @mutable Storage,
     entries: @mutable [|listing|::Cell],
+    windows: @mutable [|recent|::Window],
     selections: @mutable [|flows|::Selection],
     http_plans: @mutable [|exchanges|::Plan],
     range_plans: @mutable [|exchange_ranges|::Plan],
@@ -212,13 +274,26 @@ machine observe<Storage, const Handler: |profile|::Profile<Storage>>(
                 flags: transport.flags,
                 declared: transport.declared - transport.header
             };
+            let decision: |recent|::Decision = match transport.protocol == 6 && windows.length > 0 {
+                true -> |repeats|::inspect(windows, @mutable state.tally.repeats, sender, segment, @frame[start..stop]),
+                false -> |recent|::Decision { status: |recent|::Status::Original, .. }
+            };
+            let next: |order|::Segment = match decision.status {
+                |recent|::Status::Prefix -> |recent|::suffix(segment, decision.repeated),
+                _ -> segment
+            };
+            let offset: u64 = start +| decision.repeated;
             let direction: |profile|::Direction = |profile|::Direction {
                 sender: sender,
                 peer: peer,
                 from_client: transport.destination.port == state.port,
-                segment: segment
+                segment: next
             };
-            Handler::consume(state, storage, values_index, columns, predicate, @mutable context, @report, frame, @frame[start..stop], direction)
+            match {
+                offset > stop || stop > frame.length -> false,
+                decision.status == |recent|::Status::Duplicate -> true,
+                _ -> Handler::consume(state, storage, values_index, columns, predicate, @mutable context, @report, frame, @frame[offset..stop], direction)
+            }
         }
     };
     // Count a matching frame once even if one TCP segment completes

@@ -21,6 +21,11 @@ tls-events:
 	  rc=0; timeout 10 $(INSPECT) $(TLS_INPUT) $$args >$(D)/event-bad 2>/dev/null || rc=$$?; test "$$rc" = 2 && test ! -s $(D)/event-bad || exit 1; \
 	done
 
+.PHONY: repeated-payload
+compare: repeated-payload
+repeated-payload:
+	$(MAKE) -s -f tests/differential/retransmissions.mk check
+
 .PHONY: http-events
 compare: http-events
 HTTP_INPUT = tools/inspect/fixtures/objects.pcap
@@ -33,7 +38,7 @@ http-events:
 	tail -n+2 $(D)/http-events.tsv | diff -u $(D)/http-events.reference -
 	timeout 10 $(INSPECT) $(D)/http-reuse.pcap --decode http 38080 --where 'tcp.stream=1 && http.response.request_method in {GET,POST} && http.chunked=true' | jq -es 'length==2 and .[0].packet==27 and .[0]["http.request_in"]==24 and .[0]["http.body_length"]==8198 and .[0]["http.request_number"]==2 and .[0]["http.start_packet"]==26 and .[1].kind=="http_summary" and .[1].conversations==2 and .[1].selected==1 and .[1].pending==0 and .[1].fin==4'
 	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --decode http 80 | jq -es 'length==3 and .[0]["http.start_packet"]==4 and .[0]["http.request.method"]=="GET" and .[1]["http.response.code"]==101 and .[1]["http.tunnel"]==1 and .[1]["http.request_in"]==5 and .[2].handoff==2'
-	timeout 10 $(INSPECT) tests/cathedral_http/exchange.pcap --decode http 18181 --where 'http.response.code in {200..299}' | jq -es 'length==2 and .[0]["http.request_in"]==16 and .[0]["http.body_length"]==8 and .[1].overlap==1'
+	timeout 10 $(INSPECT) tests/cathedral_http/exchange.pcap --decode http 18181 --where 'http.response.code in {200..299}' | jq -es 'length==2 and .[0]["http.request_in"]==16 and .[0]["http.body_length"]==8 and .[1].overlap==0 and .[1].duplicate_segments==1 and .[1].verified_repeat_bytes==65'
 	timeout 10 $(INSPECT) --filters | jq -es '[.[]|select(.scope=="http" and .tsv==true)]|length==22'
 	timeout 10 $(INSPECT) --filters | jq -es 'any(.name=="http.time" and .type=="duration_seconds" and .values==false) and any(.name=="http.time_ticks" and .values==true)'
 	timeout 10 $(TSHARK) -n -r $(D)/http-reuse.pcap -d tcp.port==38080,http -Y 'tcp.stream==1 && http.time>=0.046' -T fields -e frame.number -e http.request_in -e http.time >$(D)/http-time.reference

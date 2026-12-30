@@ -1,0 +1,145 @@
+// Keep the last contiguous payload bytes for one TCP sender. Only a
+// byte-for-byte match can bypass ordered.accept's overlap stop.
+use ordered.omg as order;
+use {omega}/language/core/collections/slice.omg;
+
+public const WIDTH: u64 = 4096;
+
+public data Window {
+    order: |order|::State;
+    stored: u64;
+    bytes: [u8; WIDTH];
+}
+
+public data Status [copy] {
+    # 1 case Original;
+    # 2 case Duplicate;
+    # 3 case Prefix;
+    # 4 case Conflict;
+    # 5 case Unknown;
+}
+
+public data Decision [copy] {
+    # 1 status: Status;
+    # 2 repeated: u64;
+}
+
+// The ring wraps at a divisor of the TCP sequence space. Handle
+// wraparound as two ordinary bounded slice operations.
+machine remember(
+    window: @mutable Window,
+    sequence: u32,
+    payload: @[u8]
+) {
+    let drop: u64 = payload.length -| WIDTH;
+    let size: u64 = payload.length -| drop;
+    let start: u64 = ((sequence as u64) +| drop) % WIDTH;
+    let space: u64 = WIDTH -| start;
+    let first: u64 = match size < space {
+        true -> size,
+        false -> space
+    };
+    let copied: bool8 = |slice|::copy_bytes_range(payload, @mutable window.bytes[..], drop, start, first) && |slice|::copy_bytes_range(
+        payload,
+        @mutable window.bytes[..],
+        drop +| first,
+        0,
+        size -| first
+    );
+    let total: u64 = window.stored +| size;
+    window.stored = match {
+        !copied -> 0,
+        total > WIDTH -> WIDTH,
+        _ -> total
+    };
+}
+
+machine agrees(
+    window: @Window,
+    sequence: u32,
+    prefix: @[u8]
+) -> bool8 {
+    let start: u64 = (sequence as u64) % WIDTH;
+    let space: u64 = WIDTH -| start;
+    let first: u64 = match prefix.length < space {
+        true -> prefix.length,
+        false -> space
+    };
+    let stop: u64 = start +| first;
+    let rest: u64 = prefix.length -| first;
+    let equal: bool8 = match {
+        start > stop || stop > WIDTH || first > prefix.length || rest > WIDTH -> false,
+        _ -> |slice|::bytes_equal(@window.bytes[start..stop], @prefix[..first]) && |slice|::bytes_equal(@window.bytes[..rest], @prefix[first..])
+    };
+    equal
+}
+
+machine classify(
+    window: @Window,
+    segment: |order|::Segment,
+    sequence: u32,
+    payload: @[u8]
+) -> Decision {
+    let size: u64 = payload.length;
+    let prior: u64 = (window.order.expected -% sequence) as u64;
+    let fin: bool8 = (segment.flags & 1) != 0;
+    let syn: bool8 = (segment.flags & 2) != 0;
+    let length: u64 = match prior < size {
+        true -> prior,
+        false -> size
+    };
+    let original: Decision = Decision { status: Status::Original, .. };
+    let result: Decision = match {
+        window.order.status != |order|::RUNNING || segment.packet == 0 || size == 0 || size > 0x7fffffff || segment.declared != size -> original,
+        (segment.flags & 4) != 0 || (syn && (fin || segment.sequence != window.order.initial)) -> original,
+        prior == 0 || prior > 0x80000000 -> original,
+        prior > window.stored || prior > WIDTH || length > payload.length -> Decision { status: Status::Unknown, .. },
+        (window.order.fin && size > prior) || (fin && size < prior) -> Decision { status: Status::Conflict, .. },
+        !agrees(window, sequence, @payload[..length]) -> Decision { status: Status::Conflict, .. },
+        size > prior || (fin && !window.order.fin) -> Decision { status: Status::Prefix, repeated: length },
+        _ -> Decision { status: Status::Duplicate, repeated: length }
+    };
+    result
+}
+
+// Call only for Prefix. A verified retransmission might introduce a
+// previously unseen FIN exactly at the frontier even with no new bytes.
+public machine suffix(
+    segment: |order|::Segment,
+    repeated: u64
+) -> |order|::Segment {
+    let syn: u32 = ((segment.flags & 2) >> 1) as u32;
+    transition {
+        repeated > WIDTH || repeated > segment.declared -> segment,
+        _ ->
+            |order|::Segment {
+                packet: segment.packet,
+                flags: segment.flags & 0xfffd,
+                sequence: segment.sequence +% syn +% (repeated as u32),
+                declared: segment.declared -| repeated
+            }
+    }
+}
+
+// Pass Original, Conflict and Unknown unchanged to the strict consumer.
+// Skip Duplicate. For Prefix pass suffix(segment, repeated) together with
+// payload[repeated..]. Never manufacture bytes for unseen sequence gaps.
+public machine observe(
+    window: @mutable Window,
+    segment: |order|::Segment,
+    payload: @[u8]
+) -> Decision {
+    let sequence: u32 = segment.sequence +% (((segment.flags & 2) >> 1) as u32);
+    let decision: Decision = classify(window, segment, sequence, payload);
+    let next: |order|::Segment = match decision.status {
+        Status::Prefix -> suffix(segment, decision.repeated),
+        _ -> segment
+    };
+    let skip: u64 = decision.repeated;
+    match {
+        decision.status == Status::Duplicate || skip > payload.length || skip > WIDTH -> {},
+        |order|::accept(@mutable window.order, next, payload.length -| skip) -> remember(window, sequence +% (skip as u32), @payload[skip..]),
+        _ -> {}
+    };
+    decision
+}
