@@ -50,6 +50,10 @@ For concurrent users with separate budgets, see [the socket service](../sockets/
    Release with `discard` after closure or immediately on cancellation
    or revocation. UDP uses `unbind`. Retire neighbor entries on link
    revocation.
+6. To interrupt an authorized TCP stream, `abort` discards its state
+   immediately. Emit a nonempty result once on the bound link. Only an
+   Open or CloseWait connection with a current route and usable neighbor
+   can emit a reset. No retries or solicitation are scheduled.
 
 The untagged Ethernet profile admits fixed-header IPv4 and IPv6 packets,
 no fragments or extension headers, positive hop counts and valid transport
