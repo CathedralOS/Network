@@ -108,7 +108,8 @@ The [optional decoder](guides/objects.md#decode-a-stored-representation)
 handles gzip, zlib and Brotli. Use `--large --decoded N --max-bytes B`
 for a bounded export from a seekable HTTP/1.1 capture. Add `--http2`
 between `--large` and `--decoded` for HTTP/2. The default build exports
-the stored representation.
+the stored representation. To select by a shared HTTP/1.1 or HTTP/2
+predicate, use [`--decode web PORT[,PORT] --decoded --max-bytes B --where EXPR`](guides/objects.md#export-by-transfer-filter).
 
 ## Exit codes
 
