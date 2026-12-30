@@ -17,8 +17,8 @@ check:
 	  $(WEBSOCKETD) --sameorigin --address=127.0.0.1 --port=30788 /bin/cat >socket.log 2>&1 & peers+=($$!); \
 	  $(NGINX_BIN) -p "$$PWD/" -c peer.conf -e stderr & peers+=($$!); \
 	  sleep .3; for pid in "$${peers[@]}"; do kill -0 "$$pid" || { cat socket.log; exit 1; }; done; \
-	  HTTPS_PROXY=http://127.0.0.1:30789 ALL_PROXY=http://127.0.0.1:30789 NO_PROXY= G_DEBUG=fatal-warnings timeout 30 $(TRACE) ../wss_browser "$$PWD/ca.pem" </dev/null || { code=$$?; cat observed.log socket.log; exit "$$code"; }; \
-	  diff -u expected.txt observed.log
+	  HTTPS_PROXY=http://127.0.0.1:30789 ALL_PROXY=http://127.0.0.1:30789 NO_PROXY= G_DEBUG=fatal-warnings timeout 30 $(TRACE) ../wss_browser "$$PWD/ca.pem" </dev/null >echoed || { code=$$?; cat observed.log socket.log; exit "$$code"; }; \
+	  printf echo | cmp - echoed; diff -u expected.txt observed.log
 
 .PHONY: trace
 trace: TRACE = strace -f -qq -e trace=connect,close,sendto,sendmsg,sendmmsg -o ../connect.log

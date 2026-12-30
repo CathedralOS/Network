@@ -20,6 +20,22 @@ The application must choose the grant and peer independently of untrusted
 content. Grant the complete normalized path and query, including a slash
 on an empty path.
 
+## Interactive applications
+
+Use `interactive_to::<State, Bridge::step>` with the same arguments
+when a trusted application must forward messages to a local channel.
+Implement [Interactive](../wss/session.omg) with bounded, nonblocking
+I/O. Supply StandardInput, StandardOutput and ForeignCodeExecution on
+the WSS dependency edges as needed. A short write must cancel the
+exchange before another frame can be delivered. The [test bridge](../../tests/wss_browser/main.omg)
+checks an echoed message on standard output. An application using a
+pure `Handler` can keep the narrower grants.
+
+Both paths verify the same exact grant before contact, commit upgrade
+policy before OPEN and use one event loop. The caller owns the browser
+exclusively until the socket closes. Do not queue a navigation and wait
+for it from inside that callback.
+
 ## Before contact
 
 - Accept absolute WS or WSS text up to 4361 bytes without fragments.
