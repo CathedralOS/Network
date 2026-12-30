@@ -101,3 +101,10 @@ to eight informational responses before each final status. Apply the
 An upgrade, successful CONNECT, extra bytes, unsupported syntax, missing
 response or capacity failure rejects the catalog. The [CLI](../../tools/inspect/#http-response-objects)
 lists lengths and byte ranges or exports one body by number.
+
+For MQTT pass `decode::MQTT`. The client direction starts at CONNECT
+and the server at CONNACK. Each Item carries numeric MQTT metadata and
+ranges relative to the start of that control packet. Only the outer
+offset is relative to the stream. A missing or unsupported CONNECT
+leaves broker data unpaired. The [wire parser](../../protocols/mqtt/)
+also serves endpoint applications. This observer handles 3.1.1 only.

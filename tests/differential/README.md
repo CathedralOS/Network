@@ -343,6 +343,23 @@ Replace one ALPN byte in the service-binding fixture and verify TShark's
 updated protocol list. The inspector detects a byte difference with no
 numeric field or layer change.
 
+## MQTT over TCP
+
+[mqtt.pcap](mqtt.pcap) contains one complete synthetic client connection
+from the Omega MQTT broker lab. Mosquitto 2.0.21 bound 127.0.0.1:19883
+in a fresh network namespace with only loopback up. tcpdump captured that
+port. TShark extracted tcp.stream 1 into classic PCAP, excluding the
+independent witness connection. The 35 frames contain 23 control packets
+covering all 14 MQTT 3.1.1 types. This sample has one unit per payload
+segment. Keep the original bytes, including loopback checksum offload.
+
+[mqtt.jq](mqtt.jq) compares direction, packet provenance, unit sizes,
+control types, packet IDs, publication and subscription QoS, reply codes
+and lengths of names and message data with TShark. Require both TCP
+directions to finish cleanly. Split and reordered CONNECT, an incomplete
+control packet at FIN and a rejected MQTT 5 conversation are separate
+pure stream tests.
+
 ## QUIC long headers
 
 Run `make inspect && make -f tests/differential/Makefile quic`.
