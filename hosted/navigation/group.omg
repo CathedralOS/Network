@@ -1,0 +1,224 @@
+// Validate the whole set, snapshot outgoing cookies, then commit responses
+// in caller order. No request can inherit a sibling's cookie updates.
+use {network_hosted_http}/fetch.omg;
+use {network_hosted_psl}/site.omg;
+use {network_hosted_idna}/idna.omg;
+use {network_url}/target.omg as url;
+use {network_cookies}/cookie.omg;
+use {network_cookies}/jar.omg;
+use cookies.omg;
+use model.omg;
+use policy.omg;
+use slots.omg;
+
+domain u64::Cursor requires self <= 8u64;
+
+machine prepare(
+    session: @|model|::Session,
+    grant: @[u8],
+    jobs: @mutable [|model|::Resource],
+    index: u64
+) -> bool8
+    requires index in Cursor
+    terminates by 8u64 - index
+{
+    let valid: bool8 = match index < jobs.length && index < 8 {
+        true -> authorize(session, grant, @mutable jobs[index]),
+        false -> false
+    };
+    transition {
+        index == jobs.length -> true,
+        index >= 8 || !valid -> false,
+        _ -> prepare(session, grant, jobs, index + 1)
+    }
+}
+
+machine authorize(
+    session: @|model|::Session,
+    grant: @[u8],
+    job: @mutable |model|::Resource
+) -> bool8 {
+    let n: u64 = job.size;
+    mutable empty: |model|::Page;
+    job.page = empty;
+    job.connection = 0;
+    job.version = 0;
+    let valid: bool8 = match n > 0 && n <= 4363 && job.max_encoded <= 67108864 && job.max_decoded <= 65536 {
+        false -> false,
+        true -> {
+            job.page.target = |idna|::prepare(@job.address[..n]);
+            |policy|::authorized(session, @job.page.target, grant) && job.page.target.path_length > 0 && job.page.target.path_length <= 4096
+        }
+    };
+    valid
+}
+
+data Batch {
+    requests: [|fetch|::Job; 8];
+    policies: [|fetch|::JobPolicy; 8];
+}
+
+machine run(
+    session: @mutable |model|::Session,
+    grant: @[u8],
+    trust_file: @[u8],
+    timeout_ms: u32,
+    jobs: @mutable [|model|::Resource]
+) -> u8
+    blocks?
+    terminates?
+{
+    mutable batch: Batch;
+    let count: u64 = jobs.length;
+    let start: u64 = |policy|::now();
+    let status: u8 = match {
+        count == 0 || count > 8 -> |model|::REFUSED,
+        start == 0 || start < session.last -> |model|::FAILED,
+        !select(session, @mutable batch, jobs, start, 0) -> |model|::LIMIT,
+        _ -> {
+            session.last = start;
+            let result: u8 = blocks? |fetch|::batch_with_policy(
+                grant,
+                grant,
+                trust_file,
+                timeout_ms,
+                @mutable batch.requests[..count],
+                @mutable batch.policies[..count]
+            );
+            let end: u64 = |policy|::now();
+            match {
+                result != |fetch|::OK || end < start -> |model|::FAILED,
+                _ -> {
+                    session.last = end;
+                    commit(session, grant, @batch, jobs, 0);
+                    |model|::OK
+                }
+            }
+        }
+    };
+    status
+}
+
+machine context(
+    session: @|model|::Session,
+    target_url: @|url|::Target,
+    now: u64
+) -> |cookie|::Context {
+    |cookie|::Context {
+        partition: session.partition,
+        now: now,
+        credentials: |cookie|::SAME_ORIGIN,
+        same_origin: true,
+        same_site: true,
+        navigation: false,
+        safe_method: true,
+        registrable: |site|::registrable(target_url),
+        ..
+    }
+}
+
+machine select(
+    session: @mutable |model|::Session,
+    batch: @mutable Batch,
+    jobs: @mutable [|model|::Resource],
+    now: u64,
+    index: u64
+) -> bool8
+    requires index in Cursor
+    terminates by 8u64 - index
+{
+    let valid: bool8 = match index < jobs.length && index < 8 {
+        false -> false,
+        true -> {
+            let ctx: |cookie|::Context = context(session, @jobs[index].page.target, now);
+            let selected: |jar|::Result = |jar|::header(@mutable session.cookies[..], @jobs[index].page.target, @ctx, @mutable batch.policies[index].cookie[..]);
+            batch.policies[index].cookie_length = selected.length;
+            batch.policies[index].max_encoded = jobs[index].max_encoded;
+            batch.policies[index].max_decoded = jobs[index].max_decoded;
+            batch.requests[index].path = jobs[index].page.target.path;
+            batch.requests[index].size = jobs[index].page.target.path_length;
+            jobs[index].page.sent = selected.count;
+            selected.status == |jar|::OK && selected.length <= 4096
+        }
+    };
+    transition {
+        index == jobs.length -> true,
+        index >= 8 || !valid -> false,
+        _ -> select(session, batch, jobs, now, index + 1)
+    }
+}
+
+machine commit(
+    session: @mutable |model|::Session,
+    grant: @[u8],
+    batch: @Batch,
+    jobs: @mutable [|model|::Resource],
+    index: u64
+)
+    requires index in Cursor
+    terminates by 8u64 - index
+{
+    match index < jobs.length && index < 8 {
+        true -> {
+            let outcome: u8 = receive(session, grant, @batch.requests[index], @batch.policies[index].response_fields, @mutable jobs[index]);
+            jobs[index].page.outcome = outcome;
+        },
+        false -> {}
+    };
+    transition {
+        index >= jobs.length || index >= 8 -> {},
+        _ -> commit(session, grant, batch, jobs, index + 1)
+    }
+}
+
+machine receive(
+    session: @mutable |model|::Session,
+    grant: @[u8],
+    request: @|fetch|::Job,
+    fields: @|fetch|::Block,
+    job: @mutable |model|::Resource
+) -> u8 {
+    let response: @|fetch|::Response = @request.response;
+    job.connection = request.connection;
+    job.version = response.version;
+    let target_url: |url|::Target = job.page.target;
+    let slot: u64 = |slots|::find(session, @target_url, 0);
+    match response.status != 0 && slot < 4 {
+        true -> {
+            session.slots[slot].entry.body = 0;
+        },
+        false -> {}
+    };
+    let result: u8 = match {
+        response.outcome == |fetch|::LIMIT -> |model|::LIMIT,
+        response.outcome != |fetch|::OK -> |model|::FAILED,
+        _ -> {
+            job.page.status = response.status;
+            let ctx: |cookie|::Context = context(session, @target_url, session.last);
+            mutable seen: |cookies|::Seen;
+            |cookies|::accept(session, @target_url, @ctx, fields, @mutable job.page, @mutable seen, 0);
+            let status: u32 = response.status;
+            let location: u64 = response.location.length;
+            let moved: bool8 = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+            match {
+                seen.types > 1 || seen.locations > 1 || status == 304 -> |model|::INVALID,
+                moved && location > 0 && location <= 2048 -> {
+                    job.page.target = |idna|::redirect(@target_url, @response.location.bytes[..location]);
+                    job.page.hops = 1;
+                    match |policy|::authorized(session, @job.page.target, grant) {
+                        true -> |model|::REDIRECT,
+                        false -> |model|::REFUSED
+                    }
+                },
+                moved -> |model|::INVALID,
+                _ -> {
+                    job.page.media = response.content_type;
+                    job.page.length = response.length;
+                    job.bytes = request.bytes;
+                    |model|::OK
+                }
+            }
+        }
+    };
+    result
+}
