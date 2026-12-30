@@ -1,0 +1,164 @@
+// Deliver body bytes from ordered input without retaining earlier chunks.
+// A returned data span is provisional until the final framing check.
+use wire.omg;
+use syntax.omg;
+
+public const DATA: u8 = 7;
+
+public data Phase [copy] {
+    # 1 case Fixed;
+    # 2 case Close;
+    # 3 case Size;
+    # 4 case SizeLf;
+    # 5 case Chunk;
+    # 6 case ChunkCr;
+    # 7 case ChunkLf;
+    # 8 case EndCr;
+    # 9 case EndLf;
+    # 10 case Complete;
+}
+
+public data Decoder {
+    phase: Phase;
+    status: u8;
+    remaining: u64;
+    digits: [u8; 16];
+    used: u64;
+}
+
+// On DATA, bytes[start..consumed] are contiguous entity bytes. On
+// SHORT, supply only new bytes. OK ends exactly at the message boundary.
+public data Result [copy] {
+    status: u8;
+    start: u64;
+    consumed: u64;
+}
+
+// Start only after wire.read_headers returned OK, at message.header_length.
+public machine begin(
+    opening: @|wire|::Stream
+) -> Decoder {
+    mutable decoder: Decoder;
+    decoder.status = match {
+        !opening.headers_only || opening.message.header_length == 0 -> |wire|::INVALID,
+        opening.status != |wire|::OK && opening.status != |wire|::SHORT -> opening.status,
+        _ -> |wire|::SHORT
+    };
+    let length: u64 = opening.message.content_length;
+    decoder.phase = match {
+        opening.message.consumed != 0 -> Phase::Complete,
+        opening.message.chunked -> Phase::Size,
+        opening.message.has_length && length == 0 -> Phase::Complete,
+        opening.message.has_length -> Phase::Fixed,
+        _ -> Phase::Close
+    };
+    decoder.remaining = length;
+    move decoder
+}
+
+public machine next(
+    decoder: @mutable Decoder,
+    bytes: @[u8],
+    eof: bool8
+) -> Result {
+    let result: Result = match {
+        decoder.status == 0 -> Result { status: |wire|::INVALID, .. },
+        decoder.status != |wire|::SHORT && decoder.status != DATA -> Result { status: decoder.status, .. },
+        _ -> consume(decoder, bytes, eof, 0)
+    };
+    decoder.status = result.status;
+    result
+}
+
+machine consume(
+    decoder: @mutable Decoder,
+    bytes: @[u8],
+    eof: bool8,
+    offset: u64
+) -> Result
+    terminates by bytes.length -| offset
+{
+    let phase: Phase = decoder.phase;
+    let outcome: Result = match {
+        phase == Phase::Complete || (phase == Phase::Close && offset == bytes.length && eof) -> Result { status: |wire|::OK, consumed: offset, .. },
+        offset >= bytes.length && eof -> Result { status: |wire|::TRUNCATED, consumed: offset, .. },
+        offset >= bytes.length -> Result { status: |wire|::SHORT, consumed: offset, .. },
+        phase == Phase::Close -> Result { status: DATA, start: offset, consumed: bytes.length },
+        phase == Phase::Fixed || phase == Phase::Chunk -> {
+            let available: u64 = bytes.length - offset;
+            let count: u64 = match available < decoder.remaining {
+                true -> available,
+                false -> decoder.remaining
+            };
+            decoder.remaining = decoder.remaining -| count;
+            match decoder.remaining == 0 {
+                true -> {
+                    decoder.phase = match phase == Phase::Fixed {
+                        true -> Phase::Complete,
+                        false -> Phase::ChunkCr
+                    };
+                },
+                false -> {}
+            };
+            match count == 0 {
+                true -> Result { status: |wire|::INVALID, consumed: offset, .. },
+                false -> Result { status: DATA, start: offset, consumed: offset +| count }
+            }
+        },
+        _ -> Result {
+                status: framing(decoder, bytes[offset]),
+                consumed: offset + 1,
+                ..
+            }
+    };
+    transition {
+        outcome.status != 0 || offset >= bytes.length -> outcome,
+        _ -> consume(decoder, bytes, eof, offset + 1)
+    }
+}
+
+// Return zero while the framing scan should continue. Extensions and
+// nonempty trailers require another profile and cannot enter the entity.
+machine framing(
+    decoder: @mutable Decoder,
+    octet: u8
+) -> u8 {
+    let phase: Phase = decoder.phase;
+    let used: u64 = decoder.used;
+    let status: u8 = match {
+        phase == Phase::Size && octet == 59 -> |wire|::UNSUPPORTED,
+        phase == Phase::Size && octet == 13 -> {
+            let amount: |syntax|::Numeral = |syntax|::numeral(@decoder.digits[..], 0, used, 16);
+            decoder.remaining = amount.value;
+            decoder.phase = Phase::SizeLf;
+            decoder.used = 0;
+            match {
+                !amount.valid -> |wire|::INVALID,
+                amount.value > |wire|::VERIFIED_LIMIT -> |wire|::LIMIT,
+                _ -> 0
+            }
+        },
+        phase == Phase::Size && octet == 10 -> |wire|::INVALID,
+        phase == Phase::Size && used < 16 -> {
+            decoder.digits[used] = octet;
+            decoder.used = used + 1;
+            0
+        },
+        phase == Phase::Size -> |wire|::LIMIT,
+        phase == Phase::EndCr && octet != 13 -> |wire|::UNSUPPORTED,
+        phase == Phase::ChunkCr && octet != 13 -> |wire|::INVALID,
+        phase != Phase::ChunkCr && phase != Phase::EndCr && octet != 10 -> |wire|::INVALID,
+        _ -> {
+            decoder.phase = match {
+                phase == Phase::SizeLf && decoder.remaining == 0 -> Phase::EndCr,
+                phase == Phase::SizeLf -> Phase::Chunk,
+                phase == Phase::ChunkCr -> Phase::ChunkLf,
+                phase == Phase::ChunkLf -> Phase::Size,
+                phase == Phase::EndCr -> Phase::EndLf,
+                _ -> Phase::Complete
+            };
+            0
+        }
+    };
+    status
+}
