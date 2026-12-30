@@ -15,6 +15,7 @@ public data Scope {
     source: [u8; 16];
     source_length: u64;
     signed_until_ms: u64;
+    page_ready: bool8;
 }
 
 machine same_peer(
@@ -53,6 +54,7 @@ machine clear(
 }
 
 machine begin<State, const Active: |dnssec|::Controller<State>::active>(
+    mode: |session|::Mode,
     scope: @mutable Scope,
     app: @mutable |browser|::Browser,
     partition: u64,
@@ -70,24 +72,20 @@ machine begin<State, const Active: |dnssec|::Controller<State>::active>(
     terminates?
 {
     let peers: [|race|::Candidate; 1] = [peer];
-    let authorization: |session|::Lease = match jobs.length == 1 && app.credentials == |browser|::OMIT && source.length <= 16 {
+    let resources: bool8 = mode in |session|::Mode::Resources;
+    let valid: bool8 = match resources {
+        true -> jobs.length > 0 && jobs.length <= 8 && scope.page_ready && scope.signed_until_ms > started_ms && matches(scope, settings, peer, source),
+        false -> jobs.length == 1
+    };
+    let deadline: u64 = started_ms +| (timeout_ms as u64);
+    let until: u64 = match resources && scope.signed_until_ms < deadline {
+        true -> scope.signed_until_ms,
+        false -> deadline
+    };
+    let authorization: |session|::Lease = match valid && app.credentials == |browser|::OMIT && source.length <= 16 {
         false -> |session|::refused(),
         true -> blocks? |session|::authorize::<State,
-        Active>(
-            |session|::Mode::Pages {},
-            app,
-            |browser|::OMIT,
-            partition,
-            origin,
-            settings,
-            resolver_grant,
-            @peers[..],
-            timeout_ms,
-            jobs,
-            state,
-            source.length > 0,
-            started_ms +| (timeout_ms as u64)
-        )
+        Active>(mode, app, |browser|::OMIT, partition, origin, settings, resolver_grant, @peers[..], timeout_ms, jobs, state, source.length > 0, until)
     };
     mutable decision: |session|::Lease = |session|::reusable(authorization);
     // The prior lease may have expired during validation. A fresh
@@ -95,7 +93,17 @@ machine begin<State, const Active: |dnssec|::Controller<State>::active>(
     // an old validator or body. One horizon bounds all four slots.
     let keep: bool8 = decision.visit.outcome == |nav|::OK && scope.signed_until_ms > |session|::now() && matches(scope, settings, peer, source);
     match !keep && decision.visit.outcome == |nav|::OK {
-        true -> clear(scope, app),
+        true -> {
+            clear(scope, app);
+            // New validation can authorize a fresh page. It cannot
+            // replace the page that selected this subresource group.
+            match resources {
+                true -> {
+                    decision.visit.outcome = |nav|::TIMEOUT;
+                },
+                false -> {}
+            };
+        },
         false -> {}
     };
     match decision.visit.outcome == |nav|::OK {
@@ -130,6 +138,29 @@ machine begin<State, const Active: |dnssec|::Controller<State>::active>(
     decision
 }
 
+machine erase(
+    jobs: @mutable [|nav|::Resource],
+    outcome: u8,
+    resource_index: u64
+)
+    terminates by 8u64 -| resource_index
+{
+    match resource_index < jobs.length && resource_index < 8 {
+        true -> {
+            mutable empty: [u8; 65536];
+            jobs[resource_index].bytes = empty;
+            jobs[resource_index].page = |nav|::Page { outcome: outcome, .. };
+            jobs[resource_index].version = 0;
+            jobs[resource_index].connection = 0;
+        },
+        false -> {}
+    };
+    transition {
+        resource_index >= jobs.length || resource_index >= 8 -> {},
+        _ -> erase(jobs, outcome, resource_index + 1)
+    }
+}
+
 machine finish(
     scope: @mutable Scope,
     app: @mutable |browser|::Browser,
@@ -150,18 +181,11 @@ machine finish(
         true -> {
             clear(scope, app);
             result.signed_until_ms = 0;
-            match jobs.length == 1 {
-                true -> {
-                    mutable empty: [u8; 65536];
-                    jobs[0].bytes = empty;
-                    jobs[0].page = |nav|::Page { outcome: result.outcome, .. };
-                    jobs[0].version = 0;
-                    jobs[0].connection = 0;
-                },
-                false -> {}
-            };
+            erase(jobs, result.outcome, 0);
         },
-        false -> {}
+        false -> {
+            scope.page_ready = result.outcome == |nav|::OK && jobs.length > 0 && jobs[0].page.status == 200;
+        }
     };
     result
 }
@@ -182,8 +206,29 @@ public machine page<State, const Active: |dnssec|::Controller<State>::active>(
     blocks?
     terminates?
 {
+    blocks? read::<State, Active>(|session|::Mode::Pages { }, scope, app, partition, origin, settings, resolver_grant, peer, timeout_ms, reload, jobs, state)
+}
+
+public machine read<State, const Active: |dnssec|::Controller<State>::active>(
+    mode: |session|::Mode,
+    scope: @mutable Scope,
+    app: @mutable |browser|::Browser,
+    partition: u64,
+    origin: @[u8],
+    settings: @|session|::Settings,
+    resolver_grant: @[u8],
+    peer: |race|::Candidate,
+    timeout_ms: u32,
+    reload: bool8,
+    jobs: @mutable [|nav|::Resource],
+    state: @mutable State
+) -> |session|::Visit
+    blocks?
+    terminates?
+{
     let started: u64 = |session|::now();
     let decision: |session|::Lease = blocks? begin::<State, Active>(
+        mode,
         scope,
         app,
         partition,
@@ -203,7 +248,10 @@ public machine page<State, const Active: |dnssec|::Controller<State>::active>(
     let outcome: u8 = match {
         decision.visit.outcome != |nav|::OK -> decision.visit.outcome,
         remaining == 0 -> |nav|::TIMEOUT,
-        jobs.length != 1 || ca_length >= 4096 -> |nav|::REFUSED,
+        ca_length >= 4096 -> |nav|::REFUSED,
+        mode in |session|::Mode::Resources ->
+            blocks? |limits|::resources_until(app, route, partition, origin, @settings.origin_ca[..ca_length], remaining, decision.deadline_ms, reload, jobs),
+        jobs.length != 1 -> |nav|::REFUSED,
         _ ->
             blocks? |browser|::cached_page_with_timeout(
                 app,
