@@ -1,0 +1,113 @@
+// Validate all requested address families in one cancellable DNSSEC
+// context, then narrow the numeric grants before HTTP/2 opens any flow.
+use {network_routed_https}/selection.omg;
+use {network_routed_https}/group.omg as direct;
+use {network_routed_https}/fetch.omg as https;
+use {network_hosted_dnssec}/resolve.omg as dnssec;
+use {network_racing}/race.omg;
+use {network_dns}/wire.omg as dns;
+
+public data Result [copy] {
+    # 1 validation: u8;
+    # 2 candidates: u64;
+    # 3 signed_until_ms: u64;
+    # 4 https: |direct|::Result;
+}
+
+data Admission {
+    routes: |selection|::Routes;
+    expires: u64;
+}
+
+// Apply the shortest positive lifetime among families contributing
+// eligible routes. A zero TTL never authorizes a group of later GETs.
+machine admit(
+    admission: @mutable Admission,
+    start: u64,
+    grants: @|race|::Race,
+    family: u8,
+    answer: @|dnssec|::Result
+) {
+    let count: u64 = admission.routes.count;
+    match answer.outcome == |dnssec|::SECURE && answer.status == |dns|::OK {
+        true -> |selection|::narrow(@mutable admission.routes, grants, @answer.addresses, answer.count, family),
+        false -> {}
+    };
+    let expires: u64 = start +| ((answer.ttl as u64) * 1000);
+    match count < admission.routes.count && (count == 0 || expires < admission.expires) {
+        true -> {
+            admission.expires = expires;
+        },
+        false -> {}
+    };
+}
+
+public machine stream<State, const Active: |dnssec|::Controller<State>::active, const Sink: |direct|::Consumer<State>>(
+    grant: @[u8],
+    ca: @[u8],
+    resolver_grant: @[u8],
+    resolver: @|dnssec|::Settings,
+    endpoints: @[|race|::Candidate],
+    options: |https|::Options,
+    jobs: @[|direct|::Resource],
+    state: @mutable State
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable result: Result;
+    mutable budget: |selection|::Window = |selection|::window(options);
+    let start: u64 = budget.deadline -| (options.total_ms as u64);
+    let request: |selection|::Request = |selection|::prepare(grant, grant, ca, endpoints, budget, 0);
+    let length: u64 = request.target.host_length;
+    let first: u8 = request.grants.entries[0].family;
+    let second: u8 = request.grants.entries[1].family;
+    let both: bool8 = request.grants.count > 1 && first != second;
+    let ready: bool8 = request.status == |https|::OK && request.target.port == request.grants.entries[0].port && |direct|::valid(grant, jobs);
+    let remaining: u32 = |selection|::remaining(budget);
+    result.https = match {
+        request.status != |https|::OK -> |direct|::Result { outcome: request.status, .. },
+        !ready || length == 0 || length > 253 -> |direct|::Result { outcome: |https|::REFUSED, .. },
+        remaining == 0 -> |direct|::Result { outcome: |https|::TIMEOUT, .. },
+        _ -> {
+            let answers: |dnssec|::Answers = blocks? |dnssec|::watch::<State, Active>(
+                resolver,
+                resolver_grant,
+                @request.target.host [..length],
+                both || first == 4,
+                both || first == 6,
+                remaining,
+                state
+            );
+            result.validation = answers.outcome;
+            mutable admission: Admission;
+            match answers.outcome == |dnssec|::SECURE {
+                true -> {
+                    admit(@mutable admission, start, @request.grants, 4, @answers.ipv4);
+                    admit(@mutable admission, start, @request.grants, 6, @answers.ipv6);
+                },
+                false -> {}
+            };
+            let count: u64 = admission.routes.count;
+            result.candidates = count;
+            result.signed_until_ms = admission.expires;
+            match count > 0 && admission.expires < budget.deadline {
+                true -> {
+                    budget.deadline = admission.expires;
+                },
+                false -> {}
+            };
+            match {
+                answers.outcome == |dnssec|::CANCELLED -> |direct|::Result { outcome: |https|::CANCELLED, .. },
+                answers.outcome == |dnssec|::TIMEOUT -> |direct|::Result { outcome: |https|::TIMEOUT, .. },
+                answers.outcome == |dnssec|::REFUSED -> |direct|::Result { outcome: |https|::REFUSED, .. },
+                answers.outcome != |dnssec|::SECURE -> |direct|::Result { outcome: |https|::DNS_FAILED, .. },
+                count == 0 || count > 16 -> |direct|::Result { outcome: |https|::NO_ROUTE, .. },
+                |selection|::remaining(budget) == 0 -> |direct|::Result { outcome: |https|::TIMEOUT, .. },
+                _ -> blocks? |direct|::stream::<State,
+                Sink>(grant, ca, @admission.routes.entries[..count], budget, jobs, state)
+            }
+        }
+    };
+    result
+}
