@@ -35,5 +35,11 @@ Two final anonymous peers set the stream window to zero before opening.
 Neither may receive client DATA or trigger a delivery callback after
 Opened. One sends a single message and waits for the client deadline.
 The other sends two messages and must hit the one-message queue bound.
-The recipe checks ten loopback connections and all ten closes inside an
+The recipe checks fifteen loopback connections and all fifteen closes inside an
 isolated namespace. No browser or system credentials are used.
+
+Five extended CONNECT attempts require `chat.v2`. A missing selection,
+case mismatch or unsolicited compression refuses the opening before
+delivery. Anonymous and credentialed sockets then echo successfully
+with the exact token. The final GET retains the expected cookie.
+Empty tokens, comma lists and unknown credential modes add no contact.

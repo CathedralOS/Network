@@ -27,7 +27,7 @@ Each grant is an exact canonical WSS URL with path and query. Both
 must belong to the same initiating HTTPS origin including port.
 A nonzero route grant identifies a caller-approved numeric address.
 Unscoped IPv4 or IPv6 endpoints only. All grant checks precede contact.
-No cookies, redirects, proxy, credential or extension negotiation.
+The ordinary entries omit cookies. No redirects, proxy or extensions.
 The caller owns partition, revocation and application policy.
 
 For one credentialed tunnel use the [HTTP/2 browser adapter](../wss_browser/http2/).
@@ -36,6 +36,12 @@ cookie and an opening response callback. It passes the authenticated
 regular fields to the callback once. A refusal ends the exchange
 before the application receives Opened. Neither of the ordinary entries
 provides response headers to the application.
+
+The `interactive_with` and `authorized_with` variants take one additional
+final protocol slice. Empty requests no protocol. Otherwise the
+[pure client](../../clients/websocket/http2/#require-a-subprotocol)
+requires exactly the requested token before calling either the response
+policy or the application.
 
 ## Exchange messages
 

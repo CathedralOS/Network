@@ -40,6 +40,35 @@ server.on('stream', (stream, headers) => {
   assert.equal(headers[':protocol'], 'websocket')
   assert.equal(headers[':authority'], 'echo.fixture.test:38091')
   const path = headers[':path']
+  if (path.startsWith('/choice/')) {
+    assert.equal(headers['sec-websocket-protocol'], 'chat.v2')
+    assert.equal(headers.cookie, path.endsWith('/anon') ? undefined : 'session=rotated')
+    assert.equal(headers.origin, 'https://echo.fixture.test:38091')
+    const accepted = path.endsWith('/ok') || path.endsWith('/anon')
+    const choice = {':status': 200}
+    if (!path.endsWith('/missing')) choice['sec-websocket-protocol'] = path.endsWith('/wrong') ? 'Chat.v2' : 'chat.v2'
+    if (path.endsWith('/extension')) choice['sec-websocket-extensions'] = 'permessage-deflate'
+    if (!accepted || path.endsWith('/anon')) choice['set-cookie'] = 'session=wrong; Path=/; Secure'
+    stream.respond(choice)
+    console.log('choice', path)
+    if (!accepted) {
+      stream.on('data', () => assert.fail('DATA after failed selection'))
+      return
+    }
+    const reader = new Receiver({isServer: true})
+    stream.on('data', bytes => reader.write(bytes))
+    reader.on('message', (bytes, binary) => {
+      assert(!binary)
+      assert.deepEqual(bytes, Buffer.from('echo'))
+      stream.write(frame(1, bytes))
+    })
+    reader.on('conclude', code => {
+      assert.equal(code, 1000)
+      stream.end(frame(8, [3,232]))
+    })
+    return
+  }
+  assert.equal(headers['sec-websocket-protocol'], undefined)
   if (path === '/blocked' || path === '/flood') {
     assert.equal(headers.cookie, undefined)
     assert.equal(headers.origin, 'https://echo.fixture.test:38091')

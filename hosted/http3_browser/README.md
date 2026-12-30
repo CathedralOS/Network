@@ -36,6 +36,12 @@ before delivering Opened. A failed handshake or rejected response cannot
 change cookies or HSTS. A later message failure does not roll back an
 accepted response. Keep the profile exclusive for the whole exchange.
 
+To require a subprotocol, use `websocket.protocol` with the same
+arguments followed by the page's credential mode and one nonempty HTTP
+token up to 128 bytes. An unsolicited, repeated, missing or different
+selection closes the provider before any opening callback. The other
+entries still request no subprotocol.
+
 ## Trust
 
 A quiche PEM bundle **extends the provider's roots**. Give this service

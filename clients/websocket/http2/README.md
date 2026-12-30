@@ -29,6 +29,16 @@ handshake](../). No fallback occurs between these protocols.
    CONNECT and accommodate the requested stream count. Only then can
    [never-indexed CONNECT headers](request.omg) leave the client.
 
+## Require a subprotocol
+
+After queuing a stream and before `begin`, optionally call
+`require_protocol(session, stream, token)` with stream 1 or 3 and one
+case-sensitive HTTP token of 1–128 bytes. Stop on false. This adds
+a never-indexed field and counts it against the peer's header limit.
+Only an exact single selection on that stream can open the tunnel.
+A sibling's choice cannot satisfy it. Omit the call to forbid selection.
+Rebuild callers because the decoder stores a token per stream.
+
 ## Attach one browser credential
 
 A trusted host can call `queue_profile` with the same arguments and
@@ -96,7 +106,7 @@ consumers for the new `Limits` fields and two 4104-byte buffers.
 - A shared HPACK decoder handles interim responses, CONTINUATION and
   dynamic references. Compressed and decoded sections each fit in
   16 KiB and the decoder accepts up to 128 fields. No extensions,
-  selected subprotocols, redirects or trailers. Cookies are restricted
+  redirects or trailers. Cookies are restricted
   to the explicitly credentialed entry.
 - By default, at most 1024 peer HTTP/2 frames of at most 16 KiB each. The connection
   allows 65,535 DATA bytes in each direction across the two streams,
