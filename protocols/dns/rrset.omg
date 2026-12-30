@@ -1,0 +1,491 @@
+// IN address RRsets with bounded CNAME traversal. Keep transaction matching
+// separate from actual network origin checks, deadlines and cache ownership.
+use wire.omg;
+use {internet}/bytes.omg as be;
+use {omega}/language/core/collections/slice.omg;
+
+// All other statuses are shared with wire.omg.
+public const FOLLOW: u8 = 11;
+public const LOOP: u8 = 12;
+
+public data Address [copy] {
+    bytes: [u8; 16];
+    length: u64;
+}
+
+public data Result [copy] {
+    status: u8;
+    ttl: u32;
+    canonical: |wire|::Name;
+    path: [|wire|::Name; 8];
+    hops: u64;
+    addresses: [Address; 8];
+    count: u64;
+}
+
+data Entry [copy] {
+    owner: |wire|::Name;
+    rr: |wire|::Record;
+    alias: |wire|::Name;
+}
+
+data Index {
+    entries: [Entry; 32];
+    soa_zone: |wire|::Name;
+    soa_ttl: u32;
+    referral: bool8;
+}
+
+public machine addresses(
+    bytes: @[u8],
+    expected: @|wire|::Name,
+    id: u16,
+    kind: u16
+) -> Result {
+    let m: |wire|::Message = |wire|::inspect(bytes);
+    mutable result: Result;
+    result.canonical = $expected;
+    result.ttl = 0x7fffffff;
+    result.status = match {
+        kind != |wire|::A && kind != |wire|::AAAA -> |wire|::INVALID,
+        bytes.length < 12 -> |wire|::SHORT,
+        bytes.length > 65535 -> |wire|::LIMIT,
+        m.id != id || (m.flags & 0xf800) != 0x8000 -> |wire|::MISMATCH,
+        m.status != |wire|::OK -> m.status,
+        m.questions != 1 || m.kind != kind || m.class_code != 1 -> |wire|::MISMATCH,
+        _ -> parse(bytes, expected, m, @mutable result)
+    };
+    match result.status != |wire|::OK && result.status != |wire|::NO_DATA && result.status != |wire|::NXDOMAIN && result.status != FOLLOW {
+        true -> {
+            result.ttl = 0;
+            result.count = 0;
+        },
+        false -> {}
+    };
+    result
+}
+
+machine parse(
+    bytes: @[u8],
+    expected: @|wire|::Name,
+    m: |wire|::Message,
+    result: @mutable Result
+) -> u8 {
+    let question: |wire|::Name = |wire|::read_name(bytes, 12);
+    let matches: bool8 = |wire|::equal(expected, @question);
+    let total: u64 = (m.answers as u64) + (m.authorities as u64) + (m.additional as u64);
+    let code: u16 = m.flags & 15;
+    transition {
+        !matches -> |wire|::MISMATCH,
+        (m.flags & 64) != 0 -> |wire|::INVALID,
+        (m.flags & 512) != 0 -> |wire|::TRUNCATED,
+        code != 0 && code != 3 -> |wire|::SERVER_ERROR,
+        total > 32 -> |wire|::LIMIT,
+        _ -> resolve(bytes, m, total, result)
+    }
+
+    machine resolve(
+        bytes: @[u8],
+        m: |wire|::Message,
+        total: u64,
+        result: @mutable Result
+    ) -> u8 {
+        mutable idx: Index;
+        let original: |wire|::Name = result.canonical;
+        let status: u8 = scan(bytes, m, @mutable idx, 0, m.question_end, total);
+        transition status == |wire|::OK {
+            true -> follow(bytes, m, @idx, result, @original, 9),
+            false -> status
+        }
+    }
+}
+
+machine ttl(
+    value: u32
+) -> u32 {
+    transition value > 0x7fffffff {
+        true -> 0,
+        false -> value
+    }
+}
+
+machine min(
+    a: u32,
+    b: u32
+) -> u32 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine scan(
+    bytes: @[u8],
+    m: |wire|::Message,
+    idx: @mutable Index,
+    i: u64,
+    at: u64,
+    left: u64
+) -> u8
+    terminates by left
+{
+    transition {
+        left == 0 && at == bytes.length -> |wire|::OK,
+        left == 0 -> |wire|::INVALID,
+        i >= 32 -> |wire|::LIMIT,
+        _ -> next(bytes, m, idx, i, at, left)
+    }
+
+    machine next(
+        bytes: @[u8],
+        m: |wire|::Message,
+        idx: @mutable Index,
+        i: u64,
+        at: u64,
+        left: u64
+    ) -> u8
+        requires i < 32 && left > 0
+        terminates by left
+    {
+        let r: |wire|::Record = |wire|::record(bytes, at);
+        let owner: |wire|::Name = |wire|::read_name(bytes, at);
+        let status: u8 = match {
+            r.status != |wire|::OK -> r.status,
+            r.kind == 41 -> |wire|::UNSUPPORTED,
+            r.class_code != 1 -> |wire|::UNSUPPORTED,
+            i < (m.answers as u64) -> index_answer(bytes, @mutable idx.entries[i], owner, r),
+            i < (m.answers as u64) + (m.authorities as u64) && r.kind == 6 -> negative(bytes, idx, owner, r),
+            i < (m.answers as u64) + (m.authorities as u64) && r.kind == 2 -> {
+                idx.referral = true;
+                |wire|::OK
+            },
+            _ -> |wire|::OK
+        };
+        transition status == |wire|::OK {
+            true -> scan(bytes, m, idx, i + 1, r.end, left - 1),
+            false -> status
+        }
+    }
+}
+
+machine index_answer(
+    bytes: @[u8],
+    slot: @mutable Entry,
+    owner: |wire|::Name,
+    r: |wire|::Record
+) -> u8 {
+    slot.owner = owner;
+    slot.rr = r;
+    let status: u8 = match {
+        r.kind == 5 -> {
+            let alias: |wire|::Name = |wire|::read_name(bytes, r.data_offset);
+            slot.alias = alias;
+            match {
+                alias.status != |wire|::OK -> alias.status,
+                alias.end != r.end -> |wire|::INVALID,
+                _ -> |wire|::OK
+            }
+        },
+        r.kind == |wire|::A && r.data_length != 4 -> |wire|::INVALID,
+        r.kind == |wire|::AAAA && r.data_length != 16 -> |wire|::INVALID,
+        _ -> |wire|::OK
+    };
+    status
+}
+
+// RFC 2308 §5. SOA contains two names followed by five 32-bit fields.
+machine negative(
+    bytes: @[u8],
+    idx: @mutable Index,
+    zone: |wire|::Name,
+    r: |wire|::Record
+) -> u8 {
+    let primary: |wire|::Name = |wire|::read_name(bytes, r.data_offset);
+    let mailbox: |wire|::Name = |wire|::read_name(bytes, primary.end);
+    let at: u64 = mailbox.end;
+    let status: u8 = match {
+        idx.soa_zone.status == |wire|::OK -> |wire|::INVALID,
+        primary.status != |wire|::OK || mailbox.status != |wire|::OK -> |wire|::INVALID,
+        at > bytes.length || bytes.length - at < 20 || at + 20 != r.end -> |wire|::INVALID,
+        _ -> {
+            idx.soa_zone = zone;
+            idx.soa_ttl = min(ttl(r.ttl), ttl(|be|::dword(bytes, at + 16)));
+            |wire|::OK
+        }
+    };
+    status
+}
+
+machine covers(
+    zone: @|wire|::Name,
+    name: @|wire|::Name,
+    at: u64
+) -> bool8
+    terminates by 255u64 -| at
+{
+    transition {
+        at >= name.size || at >= 255 -> false,
+        name.size - at == zone.size -> suffix(zone, name, at),
+        _ -> covers(zone, name, at + 1 + (name.labels[at] as u64))
+    }
+
+    machine suffix(
+        zone: @|wire|::Name,
+        name: @|wire|::Name,
+        at: u64
+    ) -> bool8 {
+        mutable tail: |wire|::Name;
+        tail.status = |wire|::OK;
+        tail.size = zone.size;
+        let copied: bool8 = |slice|::copy_bytes_range(@name.labels[..], @mutable tail.labels[..], at, 0, zone.size);
+        copied && |wire|::equal(zone, @tail)
+    }
+}
+
+machine follow(
+    bytes: @[u8],
+    m: |wire|::Message,
+    idx: @Index,
+    result: @mutable Result,
+    original: @|wire|::Name,
+    left: u64
+) -> u8
+    terminates by left
+{
+    mutable alias: |wire|::Name;
+    let status: u8 = collect(bytes, idx, m.kind, result, @mutable alias, 0, m.answers as u64);
+    let looped: bool8 = |wire|::equal(@alias, original) || seen(@alias, result, 0);
+    transition {
+        status != |wire|::OK -> status,
+        alias.status != |wire|::OK -> finish(m, idx, result),
+        result.count != 0 -> |wire|::INVALID,
+        looped -> LOOP,
+        left <= 1 || result.hops >= 8 -> |wire|::LIMIT,
+        _ -> step(bytes, m, idx, result, original, alias, result.hops, left)
+    }
+
+    machine step(
+        bytes: @[u8],
+        m: |wire|::Message,
+        idx: @Index,
+        result: @mutable Result,
+        original: @|wire|::Name,
+        alias: |wire|::Name,
+        i: u64,
+        left: u64
+    ) -> u8
+        requires i < 8 && left > 1
+        terminates by left
+    {
+        result.canonical = alias;
+        result.path[i] = alias;
+        result.hops = i + 1;
+        follow(bytes, m, idx, result, original, left - 1)
+    }
+}
+
+machine seen(
+    name: @|wire|::Name,
+    result: @Result,
+    i: u64
+) -> bool8
+    requires i <= 8
+    terminates by 8u64 - i
+{
+    let found: bool8 = i < result.hops && i < 8 && |wire|::equal(name, @result.path[i]);
+    transition {
+        found -> true,
+        i >= result.hops || i >= 8 -> false,
+        _ -> seen(name, result, i + 1)
+    }
+}
+
+machine finish(
+    m: |wire|::Message,
+    idx: @Index,
+    result: @mutable Result
+) -> u8 {
+    let nx: bool8 = (m.flags & 15) == 3;
+    let valid: bool8 = idx.soa_zone.status == |wire|::OK && covers(@idx.soa_zone, @result.canonical, 0);
+    let status: u8 = match {
+        result.count > 0 && nx -> |wire|::INVALID,
+        result.count > 0 -> |wire|::OK,
+        valid -> {
+            result.ttl = min(result.ttl, idx.soa_ttl);
+            match nx {
+                true -> |wire|::NXDOMAIN,
+                false -> |wire|::NO_DATA
+            }
+        },
+        idx.soa_zone.status == |wire|::OK -> |wire|::MISMATCH,
+        idx.referral -> |wire|::UNSUPPORTED,
+        !nx && result.hops > 0 -> FOLLOW,
+        m.answers > 0 && result.hops == 0 -> |wire|::MISMATCH,
+        _ -> {
+            result.ttl = 0;
+            match nx {
+                true -> |wire|::NXDOMAIN,
+                false -> |wire|::NO_DATA
+            }
+        }
+    };
+    status
+}
+
+machine collect(
+    bytes: @[u8],
+    idx: @Index,
+    kind: u16,
+    result: @mutable Result,
+    alias: @mutable |wire|::Name,
+    i: u64,
+    left: u64
+) -> u8
+    terminates by left
+{
+    transition {
+        left == 0 -> |wire|::OK,
+        i >= 32 -> |wire|::LIMIT,
+        _ -> next(bytes, idx, kind, result, alias, i, left)
+    }
+
+    machine next(
+        bytes: @[u8],
+        idx: @Index,
+        kind: u16,
+        result: @mutable Result,
+        alias: @mutable |wire|::Name,
+        i: u64,
+        left: u64
+    ) -> u8
+        requires i < 32 && left > 0
+        terminates by left
+    {
+        let entry: Entry = idx.entries[i];
+        let r: |wire|::Record = entry.rr;
+        let matches: bool8 = |wire|::equal(@result.canonical, @entry.owner);
+        let status: u8 = match {
+            !matches || (r.kind != 5 && r.kind != kind) -> |wire|::OK,
+            r.kind == 5 && alias.status == |wire|::OK && !|wire|::equal(alias, @entry.alias) -> |wire|::INVALID,
+            r.kind == 5 -> {
+                result.ttl = min(result.ttl, ttl(r.ttl));
+                $alias = entry.alias;
+                |wire|::OK
+            },
+            _ -> address(bytes, result, r)
+        };
+        transition status == |wire|::OK {
+            true -> collect(bytes, idx, kind, result, alias, i + 1, left - 1),
+            false -> status
+        }
+    }
+}
+
+machine address(
+    bytes: @[u8],
+    result: @mutable Result,
+    r: |wire|::Record
+) -> u8 {
+    mutable a: Address;
+    a.length = r.data_length;
+    let n: u64 = result.count;
+    let copied: bool8 = |slice|::copy_bytes_range(bytes, @mutable a.bytes[..], r.data_offset, 0, a.length);
+    result.ttl = min(result.ttl, ttl(r.ttl));
+    let status: u8 = match {
+        !copied -> |wire|::INVALID,
+        duplicate(result, @a, 0) -> |wire|::OK,
+        n >= 8 -> |wire|::LIMIT,
+        _ -> {
+            result.addresses[n] = a;
+            result.count = n + 1;
+            |wire|::OK
+        }
+    };
+    status
+}
+
+machine duplicate(
+    result: @Result,
+    a: @Address,
+    i: u64
+) -> bool8
+    requires i <= 8
+    terminates by 8u64 - i
+{
+    let found: bool8 = i < result.count && i < 8 && identical(@result.addresses[i], a, 0);
+    transition {
+        found -> true,
+        i >= result.count || i >= 8 -> false,
+        _ -> duplicate(result, a, i + 1)
+    }
+}
+
+machine identical(
+    a: @Address,
+    b: @Address,
+    i: u64
+) -> bool8
+    requires i <= 16
+    terminates by 16u64 - i
+{
+    transition {
+        i >= 16 -> true,
+        a.bytes[i] != b.bytes[i] -> false,
+        _ -> identical(a, b, i + 1)
+    }
+}
+
+// Preserve the exact expanded wire labels of a CNAME target, including
+// embedded dots. Never convert untrusted wire labels to presentation text.
+public machine question(
+    out: @mutable [u8],
+    name: @|wire|::Name,
+    id: u16,
+    kind: u16
+) -> u64 {
+    let n: u64 = name.size;
+    let valid: bool8 = name.status == |wire|::OK && n > 0 && n <= 255 && shape(name, 0, n);
+    transition {
+        !valid || n > 255 || n + 16 > out.length || (kind != 1 && kind != 28) -> 0,
+        _ -> write(out, name, n, id, kind)
+    }
+
+    machine shape(
+        name: @|wire|::Name,
+        at: u64,
+        n: u64
+    ) -> bool8
+        requires n <= 255
+        terminates by 255u64 -| at
+    {
+        transition {
+            at >= n -> false,
+            name.labels[at] == 0 -> at + 1 == n,
+            name.labels[at] > 63 -> false,
+            _ -> shape(name, at + 1 + (name.labels[at] as u64), n)
+        }
+    }
+
+    machine write(
+        out: @mutable [u8],
+        name: @|wire|::Name,
+        n: u64,
+        id: u16,
+        kind: u16
+    ) -> u64
+        requires n <= 255 && n + 16 <= out.length
+    {
+        |be|::put(out, 0, id);
+        |be|::put(out, 2, 0x0100);
+        |be|::put(out, 4, 1);
+        |be|::put(out, 6, 0);
+        |be|::put32(out, 8, 0);
+        let copied: bool8 = |slice|::copy_bytes_range(@name.labels[..], out, 0, 12, n);
+        |be|::put(out, n + 12, kind);
+        |be|::put(out, n + 14, 1);
+        transition copied {
+            true -> n + 16,
+            false -> 0
+        }
+    }
+}

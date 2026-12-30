@@ -88,3 +88,34 @@ its prefix. For in-place composition, write the DNS message at offset two
 and call `prefix(output, length)`. The return value includes both prefix
 octets, or zero on failure. The stream layer checks only framing. The
 transport remains caller-owned.
+
+## Address sets and aliases
+
+[rrset.omg](rrset.omg) extends the direct client profile for stub
+resolution. The caller checks the peer before passing the message,
+expected expanded name, ID and type to `addresses`. For TCP, strip the
+two-byte framing prefix first. `question` writes an IN A or AAAA query
+from expanded labels and preserves binary labels during alias follow-up.
+
+* `OK` provides `count` distinct addresses in first-seen order, the
+  canonical owner, the traversed CNAME targets and the shortest TTL over
+  the chain and matching address RRset. Owners are compared ignoring
+  ASCII case. Answer order does not control chain traversal.
+* `FOLLOW` returns the unresolved final target when a positive response
+  contains aliases alone. Further contact is a caller decision. `LOOP`
+  reports a repeated target in this message. Bound a chain across replies
+  separately. Multiple targets at one owner and aliases alongside the
+  requested address type are rejected.
+* `NO_DATA` and `NXDOMAIN` carry a nonzero cache lifetime only with a
+  covering authority SOA. The lifetime uses the lower of SOA TTL and
+  MINIMUM (RFC 2308 §5), further capped by the traversed alias TTLs.
+  Inspect `status` before using any addresses or TTL.
+* Other outcomes use the [wire reader's status codes](wire.omg).
+  A matching question with TC set returns `TRUNCATED` before record
+  traversal. Mismatched responses and malformed records supply no result.
+
+The bounded profile accepts at most 32 total resource records, eight
+aliases and eight distinct addresses. Only the answer section provides
+addresses. The authority section can supply a negative SOA. Referral
+chasing, EDNS, DNSSEC validation and recursive service are outside this
+profile. The wire reader's compression guarantees and limits apply.
