@@ -76,13 +76,17 @@ define check_peers
 	test -s "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe"
 endef
 
-.PHONY: package
-package smoke:
+.PHONY: package tap
+package smoke tap:
 	@for path in "$$LAB" "$$LLVM_BIN" "$$OMEGA_BIN" "$$OMEGA_LIBRARY_ROOT"; do
 	    [[ "$$path" = /* ]] || { echo 'Set absolute paths as shown in examples/cathedral/README.md' >&2; exit 1; }
 	done
 	NETWORK="$$PWD"
-	if test "$@" = smoke; then
+	if test "$@" = tap; then
+	    test "$(GUEST)" = sharing || { echo 'Use GUEST=sharing for tap' >&2; exit 1; }
+	    command -v iptables >/dev/null
+	fi
+	if test "$@" != package; then
 	    $(check_peers)
 	elif test "$(DNS_LOSS)" = 1; then
 	    echo 'DNS_LOSS requires smoke' >&2
@@ -156,6 +160,10 @@ package smoke:
 	export NETWORK PEER="$$NETWORK/build/guest-web/cathedral_http"
 	export DNSMASQ="$${DNSMASQ:-dnsmasq}" QEMU OVMF
 	cd "$$dir"
+	if test "$@" = tap; then
+	    make --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
+	    exit 0
+	fi
 	for mode in "$${modes[@]}"; do
 	    answer=10.0.2.2
 	    if test "$$mode" = refused || test "$$mode" = denied; then answer=10.0.2.9; fi

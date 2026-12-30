@@ -30,7 +30,13 @@ verify:
 	@log="../$$MODE.log"
 	check() { grep -aFq "$$1" "$$log"; }
 	line() { grep -anF "$$1" "$$log" | cut -d: -f1; }
-	test "$$(grep -Fc 'query[A] omega.invalid' "../$$MODE-dns.log")" = 1
+	queries=1
+	if test "$${TRANSPORT:-}" = tap && test "$$MODE" = pressure; then
+	    queries=2
+	    check 'Network DNS question retransmitted'
+	    awk '$$3 == "DROP" { if ($$1 != 1 || $$2 <= 0) exit 1; seen[$$4]++ } END { if (seen["udp"] != 1 || seen["tcp"] != 1) exit 1 }' drops.log
+	fi
+	test "$$(grep -Fc 'query[A] omega.invalid' "../$$MODE-dns.log")" = "$$queries"
 	if test "$$MODE" = refused; then
 	    check 'Network DNS destination refused'
 	    check 'Cathedral kernel: initial program stopped: Returned(12)'
@@ -123,7 +129,31 @@ verify:
 	else
 	    fields 'tcp.srcport == 41812 && tcp.flags.fin == 1' frame.number >fast-stop.tsv
 	fi
-	test "$$(head -1 zero.tsv)" -lt "$$(head -1 fast-stop.tsv)"
+	if test "$${TRANSPORT:-}" = tap; then
+	    check 'Network answered DHCP peer ARP refresh'
+	    check 'Network DHCP lease and ARP probes verified'
+	    grep -Fq 'DHCPACK(guest-tap) 10.0.2.15 52:54:00:12:34:56' "../$$MODE-dns.log"
+	    fields 'dhcp' dhcp.option.dhcp >dhcp.tsv
+	    printf '1\n2\n3\n5\n' | cmp - dhcp.tsv
+	    fields 'arp.opcode == 1 && arp.src.proto_ipv4 == 0.0.0.0 && arp.dst.proto_ipv4 == 10.0.2.15' frame.number >probes.tsv
+	    test "$$(wc -l <probes.tsv)" = 3
+	    fields 'dns.flags.response == 0 && ip.src == 10.0.2.15' frame.number >queries.tsv
+	    fields 'dns.flags.response == 1 && ip.src == 10.0.2.2' frame.number >answers.tsv
+	    test "$$(wc -l <queries.tsv)" = "$$queries"
+	    test "$$(wc -l <answers.tsv)" = 1
+	    fields 'tcp.dstport == 41811 && tcp.len > 0' frame.number >slow-data.tsv
+	    fields 'arp.opcode == 1 && arp.src.proto_ipv4 == 10.0.2.2 && arp.dst.proto_ipv4 == 10.0.2.15' frame.number >discover.tsv
+	    fields 'arp.opcode == 2 && eth.src == 52:54:00:12:34:56 && eth.dst == 52:55:0a:00:02:02 && arp.src.proto_ipv4 == 10.0.2.15 && arp.dst.proto_ipv4 == 10.0.2.2' frame.number >refresh.tsv
+	    test "$$(head -1 slow-data.tsv)" -lt "$$(head -1 discover.tsv)"
+	    test "$$(head -1 discover.tsv)" -lt "$$(head -1 refresh.tsv)"
+	    test "$$(head -1 refresh.tsv)" -lt "$$(head -1 fast-stop.tsv)"
+	    # Linux may wait before sending the last 32 bytes into the
+	    # receiver's window. Require pressure before the fast close.
+	    fields 'tcp.srcport == 41811 && tcp.window_size_value < 536' frame.number >limited.tsv
+	    test "$$(head -1 limited.tsv)" -lt "$$(head -1 fast-stop.tsv)"
+	else
+	    test "$$(head -1 zero.tsv)" -lt "$$(head -1 fast-stop.tsv)"
+	fi
 	for port in 41811 41812; do
 	    fields "tcp.srcport == $$port && tcp.flags.syn == 1" frame.number >"$$port.syn"
 	    if test "$$port" = 41811; then
@@ -145,7 +175,8 @@ verify:
 	    if test "$$interrupted" = 0; then test ! -s reset.tsv; fi
 	    fields 'tcp.srcport == 41811 && tcp.flags.fin == 1' frame.number >slow-fin.tsv
 	    fields 'tcp.srcport == 41811 && tcp.window_size_value > 0' frame.number >open.tsv
-	    awk -v fast="$$(head -1 fast-stop.tsv)" -v slow="$$(head -1 slow-fin.tsv)" '$$1 > fast && $$1 < slow { resumed=1 } END { exit !resumed }' open.tsv
+	    test -s zero.tsv
+	    awk -v fast="$$(head -1 fast-stop.tsv)" -v zero="$$(head -1 zero.tsv)" -v slow="$$(head -1 slow-fin.tsv)" '$$1 > fast && $$1 > zero && $$1 < slow { resumed=1 } END { exit !resumed }' open.tsv
 	elif test "$$MODE" = disconnected; then
 	    test ! -s reset.tsv
 	else
