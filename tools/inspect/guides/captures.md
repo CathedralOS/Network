@@ -160,6 +160,32 @@ translation and different snapshot lengths are outside the matching
 rule. Use [the benchmark](../../../tests/benchmarks/capture/README.md#aligned-comparison)
 to check behavior near a refill or beyond 4 GiB.
 
+### Compare packet clocks
+
+Use `--align --clocks` to measure the observed time difference on each
+pair of identical packets. This example shifts the timestamps and
+removes four packets in the second trace.
+
+```sh
+editcap -t 2.300001 -F pcapng tests/differential/joins.pcap build/later.pcapng 1 4 5 15
+build/inspect/inspect tests/differential/joins.pcap --compare build/later.pcapng --align --clocks
+```
+
+The first `clock_pair` links packet 2 in the first file to packet 1 in
+the second. Subtract `before_time` from `after_time` to obtain
+`delta_seconds`, here `"2.300001000"`. All three are exact decimal
+strings in seconds. Times include the signed interface offset and the
+full resolution of each clock. A missing timestamp gives a null time
+and null difference. Zero is measured.
+
+Use the section and interface numbers from each side when grouping
+samples. The counts `earlier`, `equal`, `later` and `untimed` in the last
+row sum to `same`. Changed, added and removed packets retain their
+normal difference rows and contribute no clock samples. On a real
+path the observed difference can include transit delay, buffering and
+differences between clocks. Check for duplicate frames before drawing
+conclusions about clock drift.
+
 ## Keep fixed headers
 
 Use `--capture-headers` to inspect traffic patterns without retaining
