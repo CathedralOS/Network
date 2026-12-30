@@ -47,7 +47,7 @@ Run `omega build --compare-tests --build-dir build/query analysis/query/build.om
 Display expressions also accept unsigned hexadecimal numbers with a
 `0x` or `0X` prefix and 1–16 digits. A single `&` tests whether any bit of
 a numeric mask is set in an occurrence. Use `&&` for logical conjunction.
-Equality and inequality on named TCP flag bits, SACK permission and IPv4
+Equality and inequality on named TCP flag bits, SACK permission, IPv4 DF and MF, IPv6 fragment M and IPv4
 checksum validity accept lower-case `true` and `false` as aliases for
 1 and 0. A bare flag still tests existence, including observed zero.
 

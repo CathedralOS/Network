@@ -28,6 +28,18 @@ DHCPv4. These selections carry no authority or guarantee of intent.
 | 101–106 | Linux cooked protocol, packet type, hardware type, address length, six-byte source address and SLL2 interface index |
 | 110–118 | TCP declared payload length and individual FIN, SYN, RST, PSH, ACK, URG, ECE and CWR bits |
 | 119–125 | TCP MSS, raw window scale shift, SACK permission, timestamp and echo, repeated SACK left and right edges |
+| 130–135 | IPv4 header length, identification, DF and MF bits, DSCP and ECN |
+| 140–143 | IPv6 traffic class, DSCP, ECN and Fragment header M bit |
+| 144–148 | IPv6 Hop-by-Hop, Destination Options and Routing header lengths, routing type and segments left |
+| 149–151 | Authentication Header payload length code, SPI and sequence number |
+
+Use `field(@report, id, occurrence)` for a stable ID and zero-based occurrence.
+An absent field returns ID zero. Positions in the field array can change
+when a decoder learns new fields. The IPv4 and IPv6 fragment offsets are
+in bytes. A zero offset and zero M bit identify an atomic IPv6 fragment.
+Option and routing lengths are in bytes. The AH payload length code is the
+raw byte from the header, with total bytes equal to four times the code
+plus eight. Reading its metadata provides no authentication.
 
 OK describes these supported fields. It says nothing about omitted sections,
 the trustworthiness of a sender or whether delivery should be permitted.

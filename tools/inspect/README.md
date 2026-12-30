@@ -77,12 +77,23 @@ On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture 
 
 ```sh
 build/inspect/inspect tools/inspect/fragments.pcapng --reassemble
+build/inspect/inspect tools/inspect/fragments.pcapng --where 'ipv4.flags.mf=true || ipv6.fragment_more=true'
+build/inspect/inspect tools/inspect/fragments.pcapng --reassemble --where 'dns.id=0x1234 && ipv6.destination.length=8'
 ```
 
 This mode emits only IP fragment evidence and completed datagrams. Run
 ordinary packet inspection separately for unfragmented traffic or original
-wire bytes' field offsets. It does not combine with conversation tracking,
-predicates or projection.
+wire bytes' field offsets. It does not combine with conversation tracking
+or field projection.
+
+With `--reassemble --where`, selection applies to **completed IP packets**
+and includes their source spans. The predicate sees reconstructed bytes
+from the IP header onward, including retained IPv6 extension headers.
+The IPv6 Fragment header is removed and IPv4 fragment flags and offsets
+are repaired before inspection. To select original fragment metadata,
+omit `--reassemble`. To see pending fragments, rejection and timeout
+events, omit `--where`. The last example selects completion packet 6 and
+both contributors, packets 5 and 6.
 
 - A `fragment` row reports the outcome of each detected non-atomic fragment
   and the absolute file position of its IP header. `first_fragment` is the
@@ -137,7 +148,7 @@ and length semantics.
 
 The example's DNS answer node begins at frame byte 72, file byte 200.
 It spans 16 bytes including 12 bytes of header. Its three fields start at
-index 22. The TTL at index 23 occupies file bytes 206–209. No part of a
+index 28. The TTL at index 29 occupies file bytes 206–209. No part of a
 packet is interpolated into an unquoted label or emitted as raw text.
 
 ## Application framing while following TCP

@@ -9,8 +9,8 @@ and the normalized rows are saved in `build/differential`.
 For each row, compare packet number, timestamp, captured and original lengths
 and the complete set of [mapped numeric fields](fields.tsv). Preserve wire
 order for repeated fields. Missing and unexpected fields fail the comparison.
-The fixture coverage check requires every mapped name to occur. These 50
-rows exercised 100 names locally.
+The fixture coverage check requires every mapped name to occur. These 53
+rows exercised 118 names locally.
 
 | Source | Transformations | Rows |
 | --- | --- | ---: |
@@ -19,6 +19,7 @@ rows exercised 100 names locally.
 | [TCP](../../tools/inspect/tcp.pcap) | IPv4 link type PCAP | 5 |
 | [Capture link types](links.pcapng) | PCAPNG with NULL, LOOP, SLL, SLL2 interfaces | 6 |
 | [TCP options](tcp-options.pcap) | SYN options and an ACK with two SACK blocks | 2 |
+| [IPv6 extensions](ipv6-options.pcap) | Routing, atomic Fragment and Authentication headers | 3 |
 
 The mixed Ethernet PCAP uses independently constructed synthetic frames.
 No Omega writer or dissector produced its bytes. Checksums were calculated
@@ -60,7 +61,7 @@ UDP observations and fragment exclusion. The other combines IPv4 prefix
 matching, a frame byte search for the ASCII label `example` and DNS TTL.
 
 The [tree check](tree.jq) compares offsets and lengths from TShark's
-`jsonraw` representation on the same 50 synthetic rows. For the comparison,
+`jsonraw` representation on the same 53 synthetic rows. For the comparison,
 IPv6 extension header lengths are added to the base header size. Ethernet,
 VLAN, IP, TCP and UDP use header spans. ARP, DHCP, DNS and ICMP use complete
 observed spans. The check also validates containment, parent links and exact
@@ -81,7 +82,7 @@ TShark's SLL layer, and both BSD versions to its NULL layer.
 The [statistics check](statistics.jq) compares frame and byte totals,
 length extrema, truncation, size bins and checksum mismatches against the
 independent TShark field observations. It checks protocol paths and frame
-counts and bytes against `-z io,phs` on the same nine inputs. The common
+counts and bytes against `-z io,phs` on the same ten inputs. The common
 hierarchy omits IPv6 extensions, DNS subfields, zero-byte speculative
 layers and TShark's data and diagnostic leaves. It combines the two SLL
 versions and the two BSD loopback link types.
@@ -116,3 +117,19 @@ sequence display to compare both edges of each block. The adapter converts
 TShark flag booleans to zero or one and the two-octet SACK-permitted
 option to presence. A third filter check combines two named flags and a
 hexadecimal bitmask before comparing MSS, scale shift and timestamp fields.
+
+The IPv6 extensions fixture is hand-authored. It includes nonzero DSCP,
+ECN and flow label values, an experimental routing type with no segments
+left, an atomic fragment and an AH envelope with synthetic data. The check
+reads the header fields only.
+
+The [fragment comparison](fragments.jq) first disables reference
+reassembly to compare IDs, byte offsets, more-fragments bits and IPv6
+Destination Options lengths across all 13 original observations. It then
+uses editcap to isolate each accepted pair by original packet numbers
+(1 and 4, 5 and 6, 7 and 8). This excludes the duplicate, overlapping
+fragments and the deliberate cross-interface and cross-VLAN ambiguity.
+Two-pass TShark reassembly checks source order, length, UDP ports and
+checksum validity, DNS ID and question type against the inspector's
+filtered reconstructed rows. The [full unfiltered output](../../tools/inspect/fragments.jsonl)
+checks the other fragment events separately.
