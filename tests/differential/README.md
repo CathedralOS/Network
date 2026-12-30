@@ -551,6 +551,19 @@ The complete-direction profile must also match the TShark reference and
 produce identical control rows. A WebSocket exchange presented as MQTT
 must emit no control records and leave broker data unpaired.
 
+### MQTT reply timing
+
+Run `make -f tests/differential/Makefile mqtt-pairs`. TShark supplies
+control types, IDs, direction, QoS and timestamps. The independent
+[reference calculation](mqtt-pairs.awk) derives original and preceding
+packet numbers, per-sender control numbers and exact elapsed times.
+Compare all 12 reply stages of the self-publishing client and 11 more
+stages from separate Mosquitto connections. [The tests](mqtt-pairs.mk)
+also check a backwards timestamp, packet loss and a client DUP flag
+while the broker uses the same ID. A length-preserving edit introduces
+17 unacknowledged requests. These negative cases intentionally leave
+packet checksums unchanged. The inspector runs with a 4 MiB stack.
+
 ### MQTT publication export
 
 Run `make -f tests/differential/Makefile mqtt-messages` to compare
