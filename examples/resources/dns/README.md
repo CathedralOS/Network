@@ -115,3 +115,25 @@ logs. Refusals after DNS must have no HTTP packets or access log
 entries. The [native and Psi tests](../../cathedral/service/tests.omg)
 also exercise split lengths and bodies, mismatched IDs, stale timers,
 excess bytes and publication before close.
+
+## Recorded evidence
+
+Network `bd7d95c6c784ded49aad0bcd59822155dda813e7`,
+Cathedral `cca8bf49a568db15db102940f8e359f5017e2a3a` and
+Omega `e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2` produced these
+captures. Each family passed 91 native/Psi comparisons before packaging
+a 437,616-byte ELF. All twelve boots passed. There were ten TCP DNS
+exchanges with one 33-byte question each and two ordinary UDP lookups.
+nginx recorded twelve GETs across the four boots that reached HTTP.
+
+| Resource boot | DNS ID | UDP question and TC packets | TCP question and answer packets | Allowed address |
+| --- | ---: | --- | --- | --- |
+| IPv4 | 469 | 10, 11 | 17, 19 | `10.0.2.2` |
+| IPv6 | 124 | 13, 14 | 20, 22 | `2001:db8:1::2` |
+
+Linux repeated one FIN after the IPv4 oversize refusal. Neither silent
+resolver sent a response. The guest recorded local release on expiry
+in both cases. Development checks also rejected twelve evidence
+changes, including a missing TC, swapped outcomes, a false expiry,
+an unauthorized address reported as allowed, a mismatched dnsmasq
+question type and HTTP activity after refusal.

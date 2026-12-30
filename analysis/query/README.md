@@ -10,8 +10,56 @@ The pure `network_query` package evaluates expressions over a [packet report](..
 | Compare fields | [reference.omg](reference.omg) checks types and resolves the right operand | [display.omg](display.omg) tests the selected pairs |
 | Find bytes inside a packet | [contains.omg](contains.omg) bounds the span and compiles the literal | [display.omg](display.omg) chooses the frame or reconstructed DNS message |
 | Match a time or flow | [metadata.omg](metadata.omg) reads packet context | [display.omg](display.omg) supplies context to the term |
-| Query a completed stream event | [observed.omg](observed.omg) defines profiles and types | [stream_fields.omg](stream_fields.omg) names each slot populated by [the adapters](../../tools/inspect/views/events/README.md) |
+| Query a completed stream event | [event_schema.omg](event_schema.omg) resolves field IDs, profiles and types | [stream_fields.omg](stream_fields.omg) names each slot populated by [the adapters](../../tools/inspect/views/events/README.md) |
 | Select `--tsv` or `--values` columns | [projection.omg](projection.omg) checks field and scope | [catalog.omg](catalog.omg) provides display names |
+
+## Stream field IDs and migration
+
+Use names to persist a display selection. Packet IDs retain their own
+namespace. An event ID, a catalog position and an ordinal in the event
+schema have different meanings. For example, event ID 512 identifies
+`http2.wire_length` at ordinal 254. Only registered IDs have storage.
+Enumerate `1..COUNT` inclusive in [event_schema.omg](event_schema.omg)
+with `at(ordinal)`. The inverse `ordinal(id)` returns zero for missing IDs.
+The public spelling and profile come from `name(id)` and `family(id)`.
+
+```omega
+use {network_query}/catalog.omg as catalog;
+use {network_query}/event_schema.omg as schema;
+use {network_query}/observed.omg as event;
+
+// In a producer with an observed wire length
+mutable fields: |event|::Fields;
+let id: u16 = |catalog|::observed_id("http2.wire_length");
+|schema|::set(@mutable fields, id, 42);
+let stored: |event|::Value = |schema|::get(@fields, id);
+```
+
+* For new consumers, resolve names with `catalog.observed_id` and projected
+  fields with `projection.event_id(detail)`. Both return `u16`, with zero
+  indicating no event field. Use `schema.get` for numeric values, check
+  `present` before reading `number` and call `display.event_duration` for
+  exact durations. Unknown IDs read as absent. Strings still require
+  explicit predicates or projections.
+* To get the extra catalog position, use `catalog.event_column(id)`
+  or `projection.catalog_position(detail)`. Look up its name with
+  `catalog.extra_name(position)`. Diagnostics follow `catalog.EVENT_END`.
+  Enumerate all fields through `catalog.LAST`, including the packet prefix.
+* The byte readers `catalog.observed`, `observed.get`, `observed.set`,
+  `display.duration`, `observed.LAST` and existing constants keep their
+  signatures and values. The original numeric arrays remain in place.
+  High IDs leave both `Detail.observed` and `Detail.position` at zero.
+  `catalog.observed` also returns zero for these names. Never truncate an
+  ID to get a byte value.
+* Existing zero-initialized locals and literals with a `..` tail work
+  unchanged. Exhaustive literals need `Detail.extended` (zero for byte IDs)
+  and `Fields.additional` (zero-initialized). The latter adds 48 bytes per
+  event on x86-64 for the five additional fields. Code reading compiled
+  `Term.observed` or `reference.Operand.observed` directly should use
+  `u16` locals.
+
+See [the adapter guide](../../tools/inspect/views/events/README.md#add-an-event-field)
+to register a new field.
 
 ## Display expressions
 
@@ -206,18 +254,6 @@ time uses `detail.position == catalog.EPOCH` and
 as N+1 so zero can represent all occurrences. `@offset`, `@length` and
 `@count` select span or occurrence information. Counts apply to all
 occurrences. Metadata has no wire coordinates.
-
-Display positions are local to a build. `catalog.EXTRAS` and
-`Detail.position` retain the original byte-sized prefix. New event
-fields beyond that prefix use `Detail.observed` and leave the legacy
-position at zero. Use `projection.catalog_position(detail)` for the full
-`u16` position and `catalog.extra_name(position)` for its name.
-`catalog.EXTRA_COUNT` includes the extension. Enumerate the entire
-catalog with `catalog.name` through `catalog.LAST`. Packet field IDs
-and byte search scopes retain their own namespaces. Read numeric event
-values through [observed.get](observed.omg) and write them through
-`observed.set`. The original public arrays still cover positions 1–183.
-Later numeric positions have separate storage.
 
 Supply the same context to `display.metadata` and `display.matches_in`.
 If either `Columns.flows` or `Program.flows` is true, track flows before

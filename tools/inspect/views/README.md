@@ -20,6 +20,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--decode http PORT --capture-exchanges` | [Collect all messages in each packet](events/http.omg) | [Mark paired request and reply ranges](events/exchanges.omg) for [checked replay](events/stream.omg) |
 | Event `--interval` | Count [matching events on each packet](events/stream.omg) | [Completed event and packet bins](events/interval.omg) |
 | `--tree --protobuf` | [Select original frames](../packets.omg) | [Packet encoder](protobuf/trees.omg) and [wire primitives](protobuf/wire.omg) |
+| `--tcp --protobuf` | [TCP observations](events/tcp.omg) before projection | [Segment encoder](protobuf/segments.omg) and [bounded writes](protobuf/batch.omg) |
 | `--conversations --protobuf` | [Select complete conversations](conversations.omg) | [Flow encoder](protobuf/flows.omg) and [external schema](../conversations.proto) |
 | `--latency` | Select [stream responses and ACKs](events/latency.omg) or [UDP replies](dns_latency.omg) | [Histogram output](latency.omg) and [observed percentile bounds](../../../analysis/statistics/latency.omg) |
 | `--names` or `--capture-names` | `scan` selects a Name Resolution Block | [Address annotations](resolution.omg) and [reader](../../../analysis/capture/pcapng/names.omg) |
