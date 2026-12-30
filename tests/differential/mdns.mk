@@ -15,3 +15,4 @@ mdns4 mdns6:
 	test ! -s $(D)/$@.correlation
 	timeout 10 $(INSPECT) $(D)/$@.pcapng --where 'dns.srv.port == 8080 && mdns.cache_flush == true && dns.additional.a == 192.0.2.1 && !dns.answer.a' | jq -es 'map(.packet) == [2]'
 	timeout 10 $(INSPECT) $(D)/$@.pcapng --where 'dns.authority.a == 192.0.2.2 && mdns.qu == true && !dns.answer.a' | jq -es 'map(.packet) == [3]'
+	timeout 10 $(INSPECT) $(D)/$@.pcapng --where 'dns.qname == web._http._tcp.local && dns.qtype == 12' | jq -es 'map(.packet) == [1]'
