@@ -140,10 +140,16 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 29 socket bindings with
+host, Alt-Used, cookies and paths. It checks 31 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
+
+The [response timer cases](../../tests/http3_browser/deadlines.omg) use
+a rate-limited response and a short sibling. With one stream permitted
+the peer receives the sibling only after cancellation releases credit.
+The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
+zero. Both stream limits require all 31 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)

@@ -150,6 +150,32 @@ and the same final field block throughout each stream.
   irreversible work only after confirmation. The callback runs outside
   native code with no services. A deadline cannot preempt a callback.
 
+### Independent response deadlines
+
+For streaming GETs use `stream_with_timeouts::<State, Sink>`. After the
+outer timeout and before the callback state, pass one millisecond budget
+per request. Each must be positive and at most the outer timeout.
+An empty slice keeps the ordinary shared deadline. Invalid budget lists
+are refused before binding UDP.
+
+The [timer](deadlines.omg) starts for each response when quiche accepts
+its request headers. Time spent waiting for stream credit counts against
+the outer deadline. A response timer covers the full transfer and
+continues across data callbacks. Callbacks run synchronously. The client
+checks the timer at event and chunk boundaries and wakes a blocked
+socket wait at the earliest active deadline.
+
+An expired response stops receiving and reports TIMED_OUT for its slot.
+Siblings can still finish. As with caller cancellation, check the slots
+when the aggregate result is CANCELLED. Only use bodies from slots marked
+OK. If the outer deadline expires, the aggregate result is TIMED_OUT
+and the entire batch must be discarded.
+
+The [nginx example](../../tests/http3_browser/deadlines.omg) lets a
+slow response run for 500 ms and a short one for 300 ms under a single
+three-second deadline. Both run together when possible. With a one-stream
+peer the 300 ms budget starts after the slow stream releases credit.
+
 ## Sending request bodies
 
 Use `upload::<Input, State, Reader, Sink>` for mixed GET, POST and PUT.

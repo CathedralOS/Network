@@ -1,3 +1,4 @@
+use deadlines.omg;
 use delivery.omg;
 // Submit one request per client stream. Check every event against its assigned body range.
 use {omega}/language/core/collections/slice.omg;
@@ -43,6 +44,12 @@ machine issue(
     match issued {
         true -> {
             connection.issued = stream_index +| 1;
+            match connection.timed && stream_index < 8 {
+                true -> {
+                    connection.streams[stream_index].expires = |deadlines|::now() +| (connection.streams[stream_index].budget_ms as u64);
+                },
+                false -> {}
+            };
         },
         false -> {}
     };
@@ -174,6 +181,23 @@ machine submit(
     }
 }
 
+machine expire(
+    connection: @mutable |model|::Connection,
+    current: u64,
+    index: u64
+) -> u8
+    terminates by 8u64 -| index
+{
+    let outcome: u8 = match index < connection.issued && index < 8 && connection.streams[index].response.outcome == 0 && connection.streams[index].expires <= current {
+        true -> cancel(connection, index, |model|::TIMED_OUT),
+        false -> 0
+    };
+    transition {
+        outcome != 0 || index >= 7 || index +| 1 >= connection.issued -> outcome,
+        _ -> expire(connection, current, index + 1)
+    }
+}
+
 machine events<State, const Sink: |delivery|::Consumer<State>>(
     connection: @mutable |model|::Connection,
     body: @mutable [u8],
@@ -194,7 +218,9 @@ machine events<State, const Sink: |delivery|::Consumer<State>>(
             let result: u8 = match {
                 stream_id < connection.first_id || stream_id % 4 != 0 || stream_index >= connection.issued || stream_index >= 8 -> |model|::PROTOCOL,
                 connection.streams[stream_index].response.outcome == |model|::CANCELLED -> 0,
+                connection.streams[stream_index].response.outcome == |model|::TIMED_OUT -> 0,
                 connection.streams[stream_index].response.outcome != 0 -> |model|::PROTOCOL,
+                |deadlines|::elapsed(@connection.streams[stream_index]) -> |model|::TIMED_OUT,
                 kind == EVENT_HEADERS -> {
                     let code: u8 = headers(@mutable connection.streams[stream_index], event);
                     let final: bool8 = code == 0 && connection.streams[stream_index].response.status >= 200;
@@ -229,8 +255,8 @@ machine events<State, const Sink: |delivery|::Consumer<State>>(
                 _ -> |model|::PROTOCOL
             };
             |provider|::Provider::free_event(event);
-            match result == |model|::CANCELLED && stream_index < 8 {
-                true -> cancel(connection, stream_index),
+            match (result == |model|::CANCELLED || result == |model|::TIMED_OUT) && stream_index < 8 {
+                true -> cancel(connection, stream_index, result),
                 false -> result
             }
         },
@@ -248,13 +274,14 @@ machine events<State, const Sink: |delivery|::Consumer<State>>(
 // RFC 9114 H3_REQUEST_CANCELLED. quiche may have already retired a stream.
 machine cancel(
     connection: @mutable |model|::Connection,
-    index: u64
+    index: u64,
+    outcome: u8
 ) -> u8
     requires index in StreamIndex
 {
     let stopped: i32 = |provider|::Provider::stop_reading(connection.quic, connection.streams[index].id, 0, 0x10c);
     connection.cancelled = true;
-    connection.streams[index].response.outcome = |model|::CANCELLED;
+    connection.streams[index].response.outcome = outcome;
     connection.finished = connection.finished +| 1;
     transition {
         stopped != 0 && stopped != -1 -> |model|::FAILED,
@@ -318,7 +345,11 @@ machine drain<State, const Sink: |delivery|::Consumer<State>>(
     terminates by fuel
 {
     mutable chunk: [u8; 16384];
-    let size: i64 = |provider|::Provider::body(http, quic, stream_id, @mutable chunk, 16384);
+    let expired: bool8 = |deadlines|::elapsed(stream);
+    let size: i64 = match expired {
+        true -> 0,
+        false -> |provider|::Provider::body(http, quic, stream_id, @mutable chunk, 16384)
+    };
     let chunk_length: u64 = match size > 0 {
         true -> size as u64,
         false -> 0
@@ -326,6 +357,7 @@ machine drain<State, const Sink: |delivery|::Consumer<State>>(
     let offset: u64 = stream.response.length;
     let count: u64 = offset +| chunk_length;
     let result: u8 = match {
+        expired -> |model|::TIMED_OUT,
         size == -1 -> 0,
         size <= 0 -> |model|::PROTOCOL,
         chunk_length > 16384 || fuel == 0 || count > stream.end -| stream.offset -> |model|::LIMIT,
