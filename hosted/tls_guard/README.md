@@ -43,3 +43,19 @@ handshakes and that no system-trust POST, GET or batch target reached
 the server after a successful private-CA POST. The independent [WSS
 fixture](../../tests/wss/) checks that websocketd sees no second upgrade
 under system trust after a private-CA connection.
+
+## Numeric transport and DNS identity
+
+[pinning.omg](pinning.omg) constructs a private session for one numeric
+destination. The caller validates the family, octets, scope, grant and
+port first. The construct-only GObject property must read back the exact
+socket address. Pair that session with `routed_message(method, uri, true)`.
+The message owns the DNS identity derived from its original URI. In
+addition to the resumption guard, a second callback installs that identity
+on GIO before the handshake and verifies it again after handshaking.
+Failure to install either callback prevents submission. The caller
+owns one reference to each successful object. No raw pointer is accepted
+by either factory.
+
+The [HTTP pool](../../tests/pinned_pool/) and [WSS](../wss/) integration
+tests cover both address families and rejection of an IP-only certificate.
