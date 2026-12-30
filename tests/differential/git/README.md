@@ -7,6 +7,9 @@ and the pack sideband codes. Group observations by TCP stream and
 completion packet. [The recording](v2.pcap.gz) has 60 complete lines
 over two connections. Some payloads start a full TCP segment after
 their four-byte prefix. Other segments complete several lines.
+The ordered replay check selects connections 1 and 41 by their first
+packet numbers and compares each event to the capture-wide report,
+including the two sideband lines ending in packet 80.
 
 ## Generate another recording
 

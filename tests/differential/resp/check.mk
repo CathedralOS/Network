@@ -9,6 +9,13 @@ resp:
 	test ! -s $(RESP)/foreign
 	ulimit -s 3072; timeout 10 $(INSPECT) $(RESP)/redis.pcap --decode resp 16379 >$(RESP)/events
 	jq -es 'length==23 and .[-1].kind=="resp_summary" and .[-1].commands==11 and .[-1].server_messages==11 and .[-1].fin==4 and .[0].packet==6 and .[0]."resp.start_packet"==4 and .[0]."resp.length"==14 and .[1]."resp.offset"==14 and .[2]."resp.type"==42 and (tostring|test("fixture|missing|PING|PONG|EXEC|ERR value|QUEUED")|not)' $(RESP)/events
+	# Match all 22 command and reply rows against the one-pass peer check.
+	ulimit -s 4096; for first in 1 13; do \
+	  timeout 10 $(INSPECT) $(RESP)/redis.pcap --follow $$first --large --decode resp >$(RESP)/flow-$$first; \
+	  jq -es '.[-1].fin==2 and .[-1].messages==(length-1)' $(RESP)/flow-$$first; \
+	  jq -c --argjson first "$$first" 'select(."flow.first"==$$first)' $(RESP)/events | diff -u <(head -n-1 $(RESP)/flow-$$first) -; \
+	done
+	timeout 10 $(INSPECT) $(RESP)/redis.pcap --follow 1 --large --decode resp --values resp.type --where 'resp.client=1' | jq -es '.[-2].rows==10 and .[-2].packets==1 and .[-1].selected==10'
 	# Skip partial arrays without any complete bulk child. TShark can
 	# report the opening array length again in its reassembled frame.
 	timeout 10 $(TSHARK) -n -r $(RESP)/redis.pcap -d tcp.port==16379,resp -Y 'tcp.dstport==16379 && resp.bulk_string.length' \
@@ -36,7 +43,7 @@ resp:
 	jq -es 'length==1 and .[0].limit==1 and .[0].messages==0' $(RESP)/limited
 	@for options in '--decode resp 16379 --capture-exchanges' \
 	    '--decode resp 16379 --latency' \
-	    '--follow 1 --large --decode resp' \
+	    '--follow 1 --large --decode resp --latency' \
 	    '--decode resp 16379 --where mqtt.msgtype' \
 	    '--decode mqtt 16379 --where resp.type' \
 	    '--decode resp 16379 --tsv tls.record.length --where resp.type' \
@@ -44,3 +51,17 @@ resp:
 	    '--decode resp 16379 --where resp.type||tls.record.length'; do \
 	  rc=0; timeout 10 $(INSPECT) $(RESP)/redis.pcap $$options >/dev/null 2>&1 || rc=$$?; test "$$rc" = 2; \
 	done
+
+	# Require a valid entire flow, even when only a valid prefix matches.
+	for mode in reordered silent gap conflict partial invalid unsupported limit; do \
+	  awk -v mode=$$mode -f $(SRC)/joins-packets.awk -f $(SRC)/resp/reordered.awk >$(RESP)/$$mode.dump; \
+	  timeout 10 $(TEXT2PCAP) -q -F pcap -l 101 -t '%H:%M:%S.%f' $(RESP)/$$mode.dump $(RESP)/$$mode.pcap; \
+	  rc=0; timeout 10 $(INSPECT) $(RESP)/$$mode.pcap --follow 1 --large --decode resp --tsv resp.start_packet,resp.length --where 'resp.client=1 && flow.first=1' >$(RESP)/output 2>$(RESP)/errors || rc=$$?; \
+	  case $$mode in \
+	    reordered|silent) test "$$rc" = 0; tail -n+2 $(RESP)/output | cmp - <(printf '3\t4\t14\n'); continue;; \
+	    gap|conflict) test "$$rc" = 9;; \
+	    limit) test "$$rc" = 4;; \
+	    *) test "$$rc" = 20;; \
+	  esac; test ! -s $(RESP)/output; test -s $(RESP)/errors; \
+	done
+	timeout 10 $(INSPECT) $(RESP)/reordered.pcap --follow 1 --large --decode resp | jq -es 'length==3 and .[0].packet==3 and .[1].packet==6 and .[-1].fin==2'
