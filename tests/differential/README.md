@@ -373,6 +373,27 @@ Compare each hello's final packet, role, length, legacy version, cipher
 count, visible ALPN, visible supported versions, server cipher and client
 host name length with TShark. Check the JSON output omits the hostname.
 
+## Visible server certificates
+
+[certificate-peer.mk](certificate-peer.mk) compares each server certificate
+with TShark and reads the exported DER with OpenSSL. The existing hello
+sample supplies a one-entry TLS 1.2 chain and an encrypted TLS 1.3 refusal.
+The [two-entry sample](certificate-peer.pcap.gz) splits one handshake
+across four records using OpenSSL 3.5.7 and a 512-byte fragment size.
+The test checks the encoded versions, lengths, serial widths, exact DER
+bytes and TCP provenance under a 6 MiB stack. It rejects a TCP gap, invalid
+selections and a malformed second envelope even when selecting the first.
+The separate one-pass cursor compares list sizes, counts and leaf lengths
+with TShark, including replay through `--large`. A damaged DER tag leaves
+opaque framing intact. Inconsistent and oversized length prefixes must
+produce separate summary counters and no completed list fields.
+
+Run `make -f tests/differential/certificate-peer.mk offline` after building
+the inspector. The `live` target recreates the test with temporary keys,
+an isolated loopback interface, OpenSSL, libpcap and Linux user and network
+namespaces. It checks zero drops, compares the exported bytes with the
+peer's original certificates and deletes the temporary keys.
+
 ## UDP extension evidence
 
 The hand-assembled NTPv4 capture uses two 90-byte Ethernet frames with

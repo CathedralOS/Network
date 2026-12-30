@@ -20,7 +20,7 @@ decoder requires a client role, it assumes A.
 
 | Protocol | Ordered segment input | Examples and failure cases |
 | --- | --- | --- |
-| TLS | [Record boundaries and visible hello fields](timeline.omg) | [Split records and conflicts](tests/tls.omg) |
+| TLS | [Record boundaries and visible hello fields](timeline.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
 | HTTP CONNECT | [Separate a proxy response from subsequent tunnel bytes](tunnel.omg) | [Split headers, denials and unpaired data](tests/tunnel.omg) |
 | HTTP/1.1 | [Request and response pairing](web.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
 | HTTP/2 | [Frame and header block assembly](h2_timeline.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
@@ -383,6 +383,24 @@ At most eight provisional responses can precede a final response.
 An upgrade, ambiguous framing, early tunnel data or connection reuse
 cannot start another tunnel. A denial stops at the response headers.
 
+## Follow a TLS 1.2 server certificate chain
+
+[certificates.index](certificates.omg) requires complete client and server
+byte streams aligned at the initial hellos. It checks outer record lengths
+in both directions with a 65,536-record limit per direction. It accepts the
+first visible server Certificate immediately after ServerHello. A different
+handshake or a change to another record type ends that attempt. It never
+searches encrypted traffic. The 4,096-byte hello limit applies only to
+the hello, even when the next message shares a record.
+
+A caller-owned catalog stores at most 131,072 handshake bytes and 64
+contributing record spans. Use [certificate.OK](../../protocols/tls/certificate.omg)
+before reading any of its 16 entries. `position` maps a zero-based handshake
+offset to its byte in the server TCP direction and returns zero outside
+that handshake. This accounts for intervening TLS headers. A malformed
+later envelope or incomplete record suffix leaves the catalog empty.
+See [inspect examples](../../tools/inspect/guides/applications.md#export-visible-server-certificates).
+
 ## Streaming TLS dissection across flows
 
 `ordered.omg` verifies TCP sequence continuity separately in each direction.
@@ -397,12 +415,22 @@ of Scratch slots throughout a capture. Call `begin` once for each segment
 and `next` with the same entire payload slice until `ready` is false.
 Reset the opposite sender on RST. Check `status` after EOF. Open means the
 last observed record ended at a boundary with no FIN. Partial identifies
-an unfinished record or first hello at EOF or FIN.
+an unfinished record, first hello or started server Certificate at EOF or FIN.
 
 Each sender holds a five-byte record header and counters. A pending first
 handshake can reserve one slot for up to 4096 plaintext bytes across
 32 consecutive records. A completed, failed or abandoned hello releases
 its slot. Exhaustion yields hello status 4 while outer framing continues.
+
+A visible TLS 1.2 ServerHello with X.509 and no compression arms a
+[certificate list cursor](certificate_timeline.omg) for the immediately
+following handshake. Its fixed per-sender counters retain no certificate
+bytes. A list can start in the same record as the hello, span 64 records
+and cross packet boundaries. The completing event carries counts and
+lengths for a framed list. A malformed or oversized list reports only
+status and provenance. This passive observation requires no client-side
+handshake evidence. [Full follow](#follow-a-tls-12-server-certificate-chain)
+checks both hellos, the DER envelopes and complete record streams.
 No other bodies are retained. A later gap cannot retract earlier events.
 
 ## Streaming HTTP/1.1 dissection

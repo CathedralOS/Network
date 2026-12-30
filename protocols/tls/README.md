@@ -35,3 +35,33 @@ ClientHello, or infer selected protocols from legacy fields.
 
 Run `make check-protocols/tls check-analysis/streams` for independent
 length, duplicate extension and split-handshake examples.
+
+## TLS 1.2 server Certificate
+
+[certificate.read](certificate.omg) accepts the contiguous bytes starting
+with the handshake type 11 after a compatible pair of hellos. Each
+hello's `certificates12` flag reports whether its version and certificate
+format allow this interpretation. The caller chooses direction and checks
+record boundaries. See the [stream collector](../../analysis/streams/certificates.omg).
+
+Check `status == OK` before using the result. The reader consumes the first
+handshake only. `length` includes the four-byte header and each entry's
+`offset` points to the first DER byte. SHORT retains the announced length
+when available. OTHER means another handshake type. LIMIT covers more than
+16 entries or more than 131,072 bytes including all handshake framing.
+INVALID covers empty, inconsistent or malformed lists.
+
+The [DER envelope reader](certificate_der.omg) checks definite minimal
+lengths on outer sequences and expected field boundaries, including the
+version tag and a positive integer serial number. `version` is the encoded
+zero-based value. `serial_length` includes an initial sign octet when present.
+Inner names, algorithms, validity times, extensions, keys and signatures
+remain opaque. A successful read establishes no trust or peer identity.
+
+For one-pass reporting, feed consecutive plaintext handshake fragments
+to [certificate_list.feed](certificate_list.omg) with a zeroed Reader.
+Use the same negotiated profile as above. This cursor checks only the
+TLS framing of opaque entries using fixed counters. SHORT requires
+more bytes. All other statuses are terminal. On OK, `length` is the
+certificate_list vector size, including the three-byte length of each
+entry. `leaf_length` excludes its prefix. No certificate data is retained.
