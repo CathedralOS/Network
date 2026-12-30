@@ -305,6 +305,7 @@ include tests/differential/fractional.mk
 compare: sse-events
 sse-events:
 	$(MAKE) -s -f tests/differential/sse-peer.mk offline
+	$(MAKE) -s -f tests/differential/sse-data.mk offline
 .PHONY: proxy-events
 compare: proxy-events
 proxy-events:

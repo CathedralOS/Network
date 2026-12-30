@@ -275,7 +275,11 @@ long-sse: programs
 	$(GENERATE) s </dev/null >build/bulk-sse.pcap
 	@dir=$$(mktemp -d build/bulk-sse.XXXXXXXX); \
 	  timeout 30 $(TSHARK) -n -r build/bulk-sse.pcap -q --export-objects http,"$$dir"; \
-	  perl -e 'print "id: retained\nretry: 17\n\n", ("event: tick\ndata: ".("x" x 236)."\n\n") x 32768, "event: t"' | cmp - "$$dir/events"
+	  perl -e 'print "id: retained\nretry: 17\n\n", ("event: tick\ndata: ".("x" x 236)."\n\n") x 32768, "event: t"' | cmp - "$$dir/events"; \
+	  ulimit -s 6144; \
+	  for arguments in '--decode sse 80' '--follow 1 --large --decode sse'; do \
+	    $(INSPECT) build/bulk-sse.pcap $$arguments --tsv sse.data --where 'sse.data' | tail -n+2 | cut -f2 | cmp - <(sed -n 's/^data: //p' "$$dir/events"); \
+	  done
 	awk 'BEGIN {OFS="\t"; for(event=1;event<=32768;event++) print 5+2*int((event-1)/128),event,24+256*event,"tick","retained",236,17}' >build/bulk-sse.reference
 	ulimit -s 6144; for arguments in '--decode sse 80' '--follow 1 --large --decode sse'; do \
 	  $(INSPECT) build/bulk-sse.pcap $$arguments --tsv sse.number,sse.end_offset,sse.event,sse.id,sse.data_length,sse.retry_ms | tail -n+2 | cmp - build/bulk-sse.reference; \

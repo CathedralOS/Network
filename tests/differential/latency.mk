@@ -92,3 +92,27 @@ handshake-latency:
 	for arguments in '--conversations --latency --flows 10' '--conversations --latency --where http.time' '--endpoints --latency'; do \
 	  status=0; timeout 10 $(INSPECT) $(HTTP_INPUT) $$arguments >$(D)/opening-errors 2>/dev/null || status=$$?; test $$status = 2 && test ! -s $(D)/opening-errors; \
 	done
+
+.PHONY: latency-groups
+compare: latency-groups
+latency-groups: latency udp-latency
+	# Cross-check arithmetic with TShark's independently paired observations.
+	timeout 10 $(TSHARK) -n -r tests/differential/joins.pcap -Y 'dns.flags.response == 1' -T fields -e dns.qry.type -e dns.time | \
+	  awk -F '\t' '$$2=="" {missing[$$1]++;next} {count[$$1]++;total[$$1]+=$$2} END{for (key in count) printf "%s\t%d\t%d\t%.9f\n",key,count[key],missing[key],total[key]/count[key]}' | sort >$(D)/udp-by-type
+	ulimit -s 3072; timeout 10 $(INSPECT) tests/differential/joins.pcap --dns --latency --by dns.qtype >$(D)/udp-groups
+	jq -r 'select(.kind=="latency_group") | [.value,.samples,.missing,.mean] | @tsv' $(D)/udp-groups | sort | diff -u $(D)/udp-by-type -
+	jq -es '.[0].low_packet==7 and .[0].high_packet==2 and .[2].groups==2 and .[2].field=="dns.qtype" and .[-2].samples==3' $(D)/udp-groups
+	timeout 10 $(INSPECT) $(D)/dns-latency-clocks.pcapng --dns --latency --by dns.qtype | jq -es '.[0].samples==2 and .[0].mean=="0.000006000" and .[0].low_packet==2 and .[0].high_packet==2'
+	awk -F '\t' '$$7!="" {count[$$2]++;total[$$2]+=$$7} END{for (key in count) printf "%s\t%d\t%.9f\n",key,count[key],total[key]/count[key]}' $(D)/http-events.reference | sort >$(D)/http-by-stream
+	ulimit -s 4096; timeout 10 $(INSPECT) $(D)/http-reuse.pcap --decode http 38080 --latency --by tcp.stream | jq -r 'select(.kind=="latency_group") | [.value,.samples,.mean] | @tsv' | sort | diff -u $(D)/http-by-stream -
+	timeout 10 $(INSPECT) $(D)/http-reuse.pcap --follow 17 --large --decode http --latency --by http.response.code --where 'http.time>=0.046' | jq -es '.[0].value=="200" and .[0].samples==1 and .[0].low_packet==27 and .[0].mean=="0.046356000"'
+	timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --decode dns 53 --latency --by dns.qtype | jq -es '.[0].value=="28" and .[0].mean=="1.000000000" and .[1].value=="1" and .[1].mean=="2.000000000"'
+	timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --tcp --latency --by tcp.src_port | jq -es '.[0].value=="53" and .[0].samples==3 and .[1].samples==3 and .[1].value=="49153"'
+	timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --tcp --latency --by udp.src_port | jq -es '.[0].groups==0 and .[0].absent==6 and .[2].samples==6'
+	# Every PCAPNG section has a different key. Omitted keys still affect the global report.
+	for copy in {1..257}; do cat $(D)/dns-latency-us.pcapng; done >$(D)/many-latency.pcapng
+	status=0; timeout 10 $(INSPECT) $(D)/many-latency.pcapng --dns --latency --by frame.section >$(D)/full-groups 2>/dev/null || status=$$?; test $$status = 4
+	jq -es '.[256].groups==256 and .[256].omitted==1 and .[-2].samples==257' $(D)/full-groups
+	for fields in '' 'http.host' 'http.time' 'tls.record.length' 'tcp.stream,frame.number' 'frame.contains' 'tcp.stream --by tcp.stream'; do \
+	  code=0; timeout 10 $(INSPECT) $(HTTP_INPUT) --decode http 38080 --latency --by $$fields >$(D)/bad-groups 2>/dev/null || code=$$?; test $$code = 2 && test ! -s $(D)/bad-groups; \
+	done
