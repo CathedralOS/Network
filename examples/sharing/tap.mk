@@ -39,7 +39,8 @@ run:
 	    else modes=(gallery reordered preview blocked duplicate)
 	    fi
 	elif test "$${TAP_GUEST:-sharing}" = resources; then
-	    if test "$${DNS_TCP:-0}" = 1; then modes=(resources alternate truncated oversize silence encoded)
+	    if test "$${DNS_TTL:-0}" = 1; then modes=(retain expire replace alias)
+	    elif test "$${DNS_TCP:-0}" = 1; then modes=(resources alternate truncated oversize silence encoded)
 	    else modes=(resources encoded); fi
 	elif test "$$IP_VERSION" = 6; then modes+=(refused conflict)
 	fi
@@ -121,11 +122,24 @@ run:
 	    fi
 	fi
 	if test "$$MODE" = refused; then answer=2001:db8:1::9; fi
+	answers=("--address=/omega.invalid/$$answer" --local-ttl=60)
+	if test "$${DNS_TTL:-0}" = 1; then
+	    test "$$http_profile" = resources
+	    case "$$MODE" in
+	        retain) ;;
+	        expire) answers=("--address=/omega.invalid/$$answer" --local-ttl=2);;
+	        replace)
+	            printf '%s omega.invalid\n' "$$answer" >"$$MODE/records"
+	            answers=("--addn-hosts=$$PWD/$$MODE/records" --local-ttl=60);;
+	        alias) answers=("--host-record=target.invalid,$$answer" --cname=omega.invalid,target.invalid --local-ttl=60);;
+	        *) exit 1;;
+	    esac
+	fi
 	LD_LIBRARY_PATH="$${DNS_LIB:-$${LD_LIBRARY_PATH:-}}" "$$DNSMASQ" \
 	    --no-daemon --conf-file=/dev/null --no-hosts --no-resolv --log-queries --log-dhcp --no-ping \
 	    --bind-interfaces --interface=guest-tap --except-interface=lo --dhcp-leasefile="$$PWD/$$MODE/leases" \
 	    "$${service[@]}" \
-	    "--address=/omega.invalid/$$answer" --local-ttl=60 --log-facility=- --pid-file= >"$$MODE-dns.log" 2>&1 &
+	    "$${answers[@]}" --log-facility=- --pid-file= >"$$MODE-dns.log" 2>&1 &
 	peers=($$!)
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
 	if test "$${DNS_TCP:-0}" = 1 && test "$$MODE" != encoded; then
@@ -157,7 +171,18 @@ run:
 	    -monitor none -display none -serial file:"$$MODE.log" -no-reboot </dev/null >"$$MODE-qemu.log" 2>&1 &
 	guest=$$!
 	trap 'kill "$${peers[@]}" "$$guest" 2>/dev/null || true' EXIT
-	if test "$${RESET_ON_CLOSE:-0}" = 1 && test "$$MODE" = preview; then
+	if test "$$MODE" = replace; then
+	    # Change the DNS answer after HTTP is underway. The existing
+	    # permit is still live. Only a new lookup sees the new address.
+	    while kill -0 "$$guest" 2>/dev/null && ! test -s "$$MODE/access.log"; do
+	        if grep -aq 'Cathedral kernel: user bundle exited' "$$MODE.log"; then break; fi
+	        sleep .04
+	    done
+	    test -s "$$MODE/access.log"
+	    if test "$$IP_VERSION" = 6; then answer=2001:db8:1::9; else answer=10.0.2.9; fi
+	    printf '%s omega.invalid\n' "$$answer" >"$$MODE/records"
+	    kill -HUP "$${peers[0]}"
+	elif test "$${RESET_ON_CLOSE:-0}" = 1 && test "$$MODE" = preview; then
 	    while kill -0 "$$guest" 2>/dev/null; do
 	        if grep -aq 'Gallery withholding image reads' "$$MODE.log"; then
 	            ss -Htno '( sport = :18184 and dport = :41910 )' >"$$MODE/stalled.txt"
@@ -208,6 +233,7 @@ run:
 	    fi
 	    MODE="$$mode" TRANSPORT=tap make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/sharing/peer.mk" verify
 	done
+	if test "$${DNS_TTL:-0}" = 1; then echo 'PASS: DNS reuse, expiry and parent replacement'; exit 0; fi
 	if test "$${DNS_TCP:-0}" = 1; then echo 'PASS: bounded DNS TCP fallback'; exit 0; fi
 	if test "$$http_profile" = gallery/redirects; then echo 'PASS: bounded redirects and scoped refusals'; exit 0; fi
 	if test "$$http_profile" = gallery/reload; then

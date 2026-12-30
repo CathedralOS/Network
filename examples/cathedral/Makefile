@@ -13,6 +13,12 @@ IP_VERSION ?= 4
 RELOAD ?= 0
 REDIRECTS ?= 0
 DNS_TCP ?= 0
+DNS_TTL ?= 0
+ifneq ($(DNS_TTL),0)
+ifneq ($(GUEST):$(DNS_TTL):$(DNS_TCP),resources:1:0)
+$(error Select DNS_TTL=1 only with GUEST=resources and DNS_TCP=0)
+endif
+endif
 ifneq ($(DNS_TCP),0)
 ifneq ($(GUEST):$(DNS_TCP),resources:1)
 $(error Select DNS_TCP=1 only with GUEST=resources)
@@ -192,7 +198,17 @@ stage:
 	        grep -Fq '<|main|::omega_app_step6>' "$$build"
 	    fi
 	fi
-	if test "$(DNS_TCP)" = 1; then
+	if test "$(DNS_TTL)" = 1; then
+	    entry="$$stage/examples/resources/main.omg"
+	    sed -i 's/^use consumer.omg;$$/use renewal.omg as consumer;/;s/|provider|::run(/|provider|::run_with_renewals(/' "$$entry"
+	    grep -Fxq 'use renewal.omg as consumer;' "$$entry"
+	    grep -Fq '|provider|::run_with_renewals(' "$$entry"
+	    if test "$(IP_VERSION)" = 6; then
+	        source="$$stage/examples/resources/renewal.omg"
+	        sed -i 's/^const IPV6: bool8 = false;$$/const IPV6: bool8 = true;/' "$$source"
+	        grep -Fxq 'const IPV6: bool8 = true;' "$$source"
+	    fi
+	elif test "$(DNS_TCP)" = 1; then
 	    entry="$$stage/examples/resources/main.omg"
 	    grep -Fq '|provider|::run(' "$$entry"
 	    sed -i 's/|provider|::run(/|provider|::run_with_dns_tcp(/' "$$entry"
@@ -263,6 +279,7 @@ replay:
 	$(MAKE) --no-print-directory -f examples/streams/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-dns
+	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-renewal
 	$(MAKE) --no-print-directory -f examples/gallery/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/reload/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/redirects/peer.mk replay
