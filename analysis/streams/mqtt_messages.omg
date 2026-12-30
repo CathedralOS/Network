@@ -1,0 +1,107 @@
+// Publish ranges only. Credentials, CONNECT payloads, last wills and
+// subscription filters never become exportable rows.
+use {network_mqtt}/wire.omg as mqtt;
+use records.omg;
+use decode.omg as app;
+
+public const OK: u8 = 1;
+public const INVALID: u8 = 2;
+public const LIMIT: u8 = 3;
+
+public data Publication [copy] {
+    reverse: bool8;
+    flags: u8;
+    qos: u8;
+    id: u16;
+    start: u64;
+    stop: u64;
+    topic: u64;
+    topic_length: u64;
+    payload: u64;
+}
+
+public data Catalog [copy] {
+    status: u8;
+    count: u64;
+}
+
+// Require a versioned client CONNECT and a successful matching CONNACK
+// before recording either sender's publications. Validate both suffixes.
+public machine index(
+    rows: @mutable [Publication],
+    client: @[u8],
+    broker: @[u8]
+) -> Catalog {
+    mutable catalog: Catalog;
+    mutable sender: |records|::Cursor;
+    mutable receiver: |records|::Cursor;
+    let connect: |app|::Item = |records|::next(@mutable sender, client, true, |app|::MQTT);
+    let bound: bool8 = |records|::bind_broker(@mutable receiver, @sender);
+    let reply: |app|::Item = |records|::next(@mutable receiver, broker, false, |app|::MQTT);
+    let opening: u8 = match {
+        connect.status == |app|::LIMIT || reply.status == |app|::LIMIT -> LIMIT,
+        !bound || connect.status != |app|::READY || reply.status != |app|::READY -> INVALID,
+        reply.mqtt.reply != 0 || (connect.mqtt.clean && reply.mqtt.session) -> INVALID,
+        _ -> walk(@mutable catalog, rows, @mutable sender, client, true, |records|::ITEMS)
+    };
+    let status: u8 = match opening == OK {
+        true -> walk(@mutable catalog, rows, @mutable receiver, broker, false, |records|::ITEMS),
+        false -> opening
+    };
+    match status != OK {
+        true -> {
+            catalog.count = 0;
+        },
+        false -> {}
+    };
+    catalog.status = status;
+    catalog
+}
+
+machine walk(
+    catalog: @mutable Catalog,
+    rows: @mutable [Publication],
+    cursor: @mutable |records|::Cursor,
+    bytes: @[u8],
+    client: bool8,
+    remaining: u64
+) -> u8
+    terminates by remaining
+{
+    let item: |app|::Item = |records|::next(cursor, bytes, client, |app|::MQTT);
+    let status: u8 = match {
+        item.status == |app|::LIMIT -> LIMIT,
+        item.status == |app|::FIN -> OK,
+        item.status != |app|::READY -> INVALID,
+        item.code == (|mqtt|::DISCONNECT as u64) && cursor.consumed != bytes.length -> INVALID,
+        item.code != (|mqtt|::PUBLISH as u64) -> OK,
+        catalog.count >= rows.length -> LIMIT,
+        _ -> {
+            let topic: u64 = item.offset +| item.mqtt.name_start;
+            let payload: u64 = item.offset +| item.mqtt.application;
+            match topic +| item.mqtt.name_length <= payload && payload <= cursor.consumed && cursor.consumed <= bytes.length {
+                false -> INVALID,
+                true -> {
+                    rows[catalog.count] = Publication {
+                        reverse: !client,
+                        flags: item.flags,
+                        qos: item.mqtt.qos,
+                        id: item.mqtt.id,
+                        start: item.offset,
+                        stop: cursor.consumed,
+                        topic: topic,
+                        topic_length: item.mqtt.name_length,
+                        payload: payload
+                    };
+                    catalog.count = catalog.count + 1;
+                    OK
+                }
+            }
+        }
+    };
+    transition {
+        status != OK || item.status == |app|::FIN -> status,
+        remaining <= 1 -> LIMIT,
+        _ -> walk(catalog, rows, cursor, bytes, client, remaining - 1)
+    }
+}

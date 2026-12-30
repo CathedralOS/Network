@@ -77,7 +77,7 @@ event-strings:
 	test "$$(wc -l <$(D)/paths.reference)" = 2
 	timeout 10 $(INSPECT) $(HTTP_INPUT) --decode http 38080 --where 'http.request.uri.path=/intro' | jq -es 'length==2 and .[0].packet==4 and (.[0]|has("http.host")|not) and (.[0]|has("http.request.uri.path")|not)'
 	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --decode http 80 --tsv http.host,http.request.uri.path,http.response.code | tail -n+2 | cmp - <(printf '5\texample.test\t/chat\t\n6\t\t\t101\n')
-	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.sensitive==true and .tsv_encoding=="escaped_bytes") | .name] | sort == ["http.host","http.request.uri.path","http2.headers.authority","http2.headers.path","mqtt.topic","sse.event","sse.id","tls.handshake.extensions_server_name"]'
+	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.sensitive==true and .tsv_encoding=="escaped_bytes") | .name] | sort == ["http.host","http.request.uri.path","http2.headers.authority","http2.headers.path","mqtt.topic","sse.data","sse.event","sse.id","tls.handshake.extensions_server_name"]'
 
 .PHONY: http2-events
 compare: http2-events

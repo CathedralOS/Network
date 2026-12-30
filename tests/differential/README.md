@@ -234,6 +234,16 @@ example files. It checks dispatch against the known event sequence,
 including the record whose ID must never be committed at EOF.
 The first event in packet 6 precedes HTTP completion in packet 12.
 An editcap prefix ending at that first event exercises an open stream.
+Check data predicates and explicit text columns against the known
+multiline event and ensure no unterminated value escapes.
+
+The [second recording](sse-data.pcap.gz) carries a malformed UTF-8 byte,
+an inherited ID, a multiline 8192-byte event and an empty event. Compare
+TShark's HTTP object with the generated file and the completing TCP
+payload with the matching TSV column. Preserve the complete 32768-byte
+escaped data cell in ordinary and replay modes. Run
+`make -f tests/differential/sse-data.mk offline` or recreate the fixture
+with the [same nginx setup](sse-data.mk) using `live`.
 
 ```sh
 make inspect
@@ -540,6 +550,23 @@ pure stream tests.
 The complete-direction profile must also match the TShark reference and
 produce identical control rows. A WebSocket exchange presented as MQTT
 must emit no control records and leave broker data unpaired.
+
+### MQTT publication export
+
+Run `make -f tests/differential/Makefile mqtt-messages` to compare
+sender, QoS, packet ID, topic and payload bytes in the six PUBLISH
+records above. The additional [Mosquitto sample](mqtt-peer.pcap.gz)
+uses separate subscriber and publisher connections. Compare a
+131081-byte binary payload and a UTF-8 topic with TShark reassembly in
+both directions. Check the first and last TCP source packets, a retained
+empty publication and refusal of MQTT 5 bytes.
+
+The [peer test](mqtt-peer.mk) recreates this trace with
+`make -f tests/differential/mqtt-peer.mk live` on Linux. It requires
+Mosquitto, mosquitto_pub, mosquitto_sub, iproute2, libpcap and unprivileged
+user and network namespaces. The broker and capture run exclusively
+on the new namespace's loopback port 19883. The subscriber independently
+checks the received body against the file supplied to the publisher.
 
 ## Complete exchanges
 
