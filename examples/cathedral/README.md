@@ -80,6 +80,7 @@ timeout 180 omega --check --verify --target linux_x86_64 examples/cathedral/buil
 timeout 240 omega build --compare-tests --build-dir build/cathedral-broker ../Cathedral/source/platform/services/network/build.omg </dev/null
 make -f examples/cathedral/Makefile check
 make -f examples/cathedral/Makefile check-tools
+make -f examples/cathedral/Makefile check GUEST=sharing IP_VERSION=6
 make inspect
 make -f examples/cathedral/Makefile replay
 build/inspect/inspect examples/cathedral/allowed.pcap --follow 14 --full --http

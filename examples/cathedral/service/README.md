@@ -24,7 +24,8 @@ provider decides which channel gets which owner. Read its
 any HTTP work.
 
 While polling application sockets, [pump.input](pump.omg) can answer
-one ARP refresh from the installed DHCP peer per 500 ms. A successful
+one neighbor request per 500 ms from the installed DHCP peer or
+the [IPv6 profile](ipv6.omg)'s approved router or service address. A successful
 answer leaves a socket turn available. An uncertain descriptor completion
 fails the turn. [The TAP trial](../../sharing/tap.md) forces Linux to
 forget the guest's mapping while one client withholds credit.
@@ -91,7 +92,12 @@ for the budgets, host-side loss checks and tested outcomes.
 ## One DNS exchange
 
 The client publishes one question on one authenticated flow. The provider
-checks the exact bytes for an A question for `omega.invalid`. It binds
+checks the exact bytes for an A question for `omega.invalid` on IPv4 or
+an AAAA question on the [IPv6 TAP](../../sharing/tap.md#ipv6-with-a-linux-router).
+Only the dedicated sharing launch supports IPv6. Its supervisor
+checks each address byte separately from provider authorization.
+An AAAA reply never issues a four-byte address for the IPv4 request
+API. The provider binds
 one UDP socket to the authorized peer. [The retry policy](question.omg)
 permits up to three transmissions of those same bytes on that socket.
 Each confirmed submission starts a wait of one, two or four seconds

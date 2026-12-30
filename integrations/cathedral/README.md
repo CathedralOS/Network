@@ -175,6 +175,16 @@ neighbor entries for that exact local scope, address and MAC.
 responsible for stopping affected channels and listeners and limiting
 new bindings to preferred addresses.
 
+An authorized directly attached IPv6 peer can refresh its neighbor cache
+via [`slaac.answer_peer`](slaac.omg). Pass the peer link chosen by the
+provider, the observed scope, the incoming frame and monotonic time.
+The responder requires a preferred address and a live on-link prefix.
+It verifies the solicitation and the peer's source address and MAC.
+Success writes an 86-byte advertisement in place. Failure leaves the
+frame intact. The provider owns rate limiting, submission and the decision
+to authorize a peer. The [guest TAP test](../../examples/sharing/tap.md#ipv6-with-a-linux-router)
+evicts a live Linux entry and exercises both refusal and recovery.
+
 ## Listening for several TCP clients
 
 [listener.omg](listener.omg) multiplexes four routed streams on one scoped
