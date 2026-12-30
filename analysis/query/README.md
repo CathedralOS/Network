@@ -450,7 +450,7 @@ literals share a 1024-byte pool within the expression budget.
 
 For a partial match, put `contains`, `startswith` or `endswith` between
 the field and a quoted string. Separate them with spaces or tabs.
-All eight sensitive string fields support these operators. The same
+All sensitive string fields support these operators. The same
 case rules apply as for equality. For instance, `http.host endswith ".test"`
 matches `EXAMPLE.TEST` but excludes `example.test:443`. An absent value
 never matches. A prefix or suffix can cover the entire field.
@@ -470,10 +470,15 @@ MQTT uses the exact-byte argument of `matches_strings` for the topic or
 first filter. For example, `mqtt.topic="local/+"` matches those seven
 bytes literally. This comparison performs no MQTT wildcard expansion.
 
-Server-sent events bind the type (`sse.event`) and current ID (`sse.id`)
-as the first and second string arguments respectively. Both compare
-case-sensitive bytes. An empty ID fails presence and both comparisons.
-Use `sse.id_length=0` to include events without a current ID.
+For server-sent events use [display.matches_event](display.omg) to
+supply three borrowed strings in order. They are the event type
+(`sse.event`), current ID (`sse.id`) and dispatched data (`sse.data`).
+Call it before advancing the parser. All three compare case-sensitive
+bytes. Join data lines with one LF. For example, `sse.data=left\x0aright`
+selects the corresponding two-line event. Empty values fail presence and
+both comparisons. Use `sse.id_length=0` or `sse.data_length=0` to select
+them. The [numeric observation array](observed.omg) retains its existing
+layout. It never stores the data string.
 
 Use `observed.resolve` and `observed.profile` to translate between
 profile names and their individual scope bits.

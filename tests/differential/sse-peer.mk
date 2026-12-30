@@ -65,13 +65,19 @@ verify:
 	timeout 10 $(EDITCAP) -r "$(DIR)/peer.pcap" "$(DIR)/prefix.pcapng" "1-$$start"
 	timeout 10 $(INSPECT) "$(DIR)/prefix.pcapng" --decode sse 18181 | jq -es 'length==2 and .[0]["sse.number"]==1 and .[0]["sse.retry_ms"]==150 and .[1].open==1 and .[1].ended==0'
 	ulimit -s 6144
+	timeout 10 $(INSPECT) "$(DIR)/prefix.pcapng" --decode sse 18181 --tsv sse.data --where 'sse.event=progress' | tail -n+2 | cut -f2 | cmp - <(echo started)
+	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --tsv sse.data,sse.id | tail -n+2 | cut -f2- | cmp - <(printf 'started\tfirst\nleft\\x0aright\tsecond\nresumed\tfinal\n')
+	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.id=second && sse.data=left\x0aright' | jq -es 'length==2 and .[0]["sse.number"]==2 and (.[0]|has("sse.data")|not)'
+	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.data=Started || sse.data=incomplete' | jq -es 'length==1 and .[0].selected==0'
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --tsv tcp.stream,sse.number,sse.event,sse.id,sse.data_length,sse.retry_ms | tail -n+2 | cut -f2- | cmp - <(printf '0\t1\tprogress\tfirst\t7\t150\n0\t2\tmessage\tsecond\t10\t150\n1\t1\tcomplete\tfinal\t7\t\n')
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.id endswith "ond" && sse.event startswith "mess"' | jq -es 'length==2 and .[0]["sse.number"]==2 and .[1].selected==1'
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.id=second && sse.event=message && sse.data_length>=10' | jq -es 'length==2 and .[0]["sse.number"]==2 and .[1].selected==1'
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.id=Second || sse.event=Progress' | jq -es 'length==1 and .[0].selected==0'
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --values sse.data_length | jq -es '.[0].value=="7" and .[0].occurrences==2 and .[1].value=="10" and .[1].occurrences==1'
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --follow 1 --large --decode sse --tsv sse.event,sse.id | tail -n+2 | cut -f2- | cmp - <(printf 'progress\tfirst\nmessage\tsecond\n')
-	for args in '--decode sse 18181 --values sse.id' '--decode http 18181 --where sse.event' '--decode sse 18181 --where http.request'; do
+	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.data contains "ft\x0ari" && sse.data endswith "ght"' | jq -es 'length==2 and .[0]["sse.number"]==2'
+	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.data startswith "prog" || sse.data contains "second"' | jq -es 'length==1 and .[0].selected==0'
+	for args in '--decode sse 18181 --values sse.data' '--decode http 18181 --tsv sse.data' '--decode sse 18181 --values sse.id' '--decode http 18181 --where sse.event' '--decode sse 18181 --where http.request'; do
 	    status=0
 	    timeout 10 $(INSPECT) "$(DIR)/peer.pcap" $$args >"$(DIR)/refused" 2>/dev/null || status=$$?
 	    test "$$status" = 2 && test ! -s "$(DIR)/refused"

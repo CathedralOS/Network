@@ -34,6 +34,23 @@ observed extrema. A zero rank means an invalid request, no samples or
 counter saturation. See the [clock and rank tests](latency_tests.omg)
 and [CLI examples](../../tools/inspect/guides/statistics.md#response-latency).
 
+### Response groups
+
+[response.omg](response.omg) tracks 256 distinct numeric keys in
+first-observation order. Start with a zeroed Table. Call `add` once
+per response, even if the field is missing or repeated. Only a single
+occurrence supplies a key. A retained key still updates after the table
+fills. Count missing timings within each group separately from absent
+or repeated keys and omitted responses.
+
+`mean` divides the sum of measured durations by the sample count,
+preserving eight decimal chunks of 16 digits each. All supported input
+clocks are exact at that precision. Division truncates after 128 fractional
+digits. Empty groups have no mean. Ties keep the earliest observed
+packet. Sample, Bucket, Bounds, Group and Width have stable field
+numbers checked by an [external consumer](../../tests/schema/flows.omg).
+Do not restore a table from untrusted totals or slots.
+
 ## Value distributions
 
 Use `frequency.omg` to count unsigned scalar values without keeping

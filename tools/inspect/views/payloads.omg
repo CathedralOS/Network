@@ -1,3 +1,4 @@
+use {network_query}/observed.omg as event;
 // Only an explicit TSV projection can reach this view. Stream a selected
 // byte field through the existing line buffer, even for a full-size capture.
 use output.omg as out;
@@ -20,10 +21,41 @@ public machine row(
 ) -> bool8
     reaches |io|::StandardOutput
 {
+    stream(line, context, report, columns, frame, host, path, "", message, secondary)
+}
+
+// Keep the wire frame separate from application data. A row may request
+// both a packet payload (hex) and a parsed event (escaped UTF-8 bytes).
+public machine stream(
+    line: @mutable |out|::Line,
+    context: @|query|::Context,
+    report: @|packet|::Report,
+    columns: @|projection|::Columns,
+    frame: @[u8],
+    host: @[u8],
+    path: @[u8],
+    payload: @[u8],
+    message: @|packet|::Report,
+    secondary: bool8
+) -> bool8
+    reaches |io|::StandardOutput
+{
     line.size = 0;
     line.overflow = false;
     |out|::number(line, context.number);
-    let written: bool8 = columns.valid && columns.tsv && columns.bytes && cells(line, context, report, columns, frame, host, path, message, secondary, 0);
+    let written: bool8 = columns.valid && columns.tsv && (columns.bytes || columns.strings) && cells(
+        line,
+        context,
+        report,
+        columns,
+        frame,
+        host,
+        path,
+        message,
+        secondary,
+        payload,
+        0
+    );
     |out|::text(line, "\n");
     written && |out|::write_line(line)
 }
@@ -38,16 +70,29 @@ machine cells(
     path: @[u8],
     message: @|packet|::Report,
     secondary: bool8,
+    payload: @[u8],
     column_index: u64
 ) -> bool8
     reaches |io|::StandardOutput
     terminates by 16u64 -| column_index
 {
-    let ok: bool8 = match column_index < columns.count && column_index < 16 {
+    // A scalar can repeat once per field. Budget 20 decimal digits,
+    // each comma, a tab and the terminating newline before the next cell.
+    let reserve: u64 = |packet|::MAX_FIELDS *| 21 +| 2;
+    let ready: bool8 = !line.overflow && (line.size +| reserve <= 16384 || flush(line));
+    let ok: bool8 = match ready && column_index < columns.count && column_index < 16 {
         true -> {
             |out|::text(line, "\t");
             let scope: u8 = columns.detail[column_index].byte_scope;
+            let observed: u8 = columns.detail[column_index].observed;
             match {
+                |event|::string(observed) -> {
+                    match {
+                        observed == |event|::SSE_DATA -> escaped(line, payload, 0),
+                        |event|::exact(observed) -> escaped(line, path, 0),
+                        _ -> escaped(line, host, 0)
+                    }
+                },
                 scope == 0 -> {
                     |out|::cell(line, context, report, columns, host, path, message, secondary, column_index);
                     !line.overflow
@@ -56,10 +101,7 @@ machine cells(
                     let span: |ranges|::Span = |ranges|::span(scope, report, frame.length);
                     let start: u64 = span.start;
                     let stop: u64 = span.stop;
-                    let encoded: bool8 = start <= stop && stop <= frame.length && hex(line, @frame[start..stop], 0);
-                    // Reserve room for the final newline or the next scalar.
-                    let last: bool8 = column_index + 1 >= columns.count;
-                    encoded && ((last && line.size < 16384) || (line.size == 0 || flush(line)))
+                    start <= stop && stop <= frame.length && hex(line, @frame[start..stop], 0)
                 }
             }
         },
@@ -67,7 +109,7 @@ machine cells(
     };
     transition {
         !ok || column_index >= columns.count || column_index >= 16 -> ok,
-        _ -> cells(line, context, report, columns, frame, host, path, message, secondary, column_index + 1)
+        _ -> cells(line, context, report, columns, frame, host, path, message, secondary, payload, column_index + 1)
     }
 }
 
@@ -104,5 +146,33 @@ machine hex(
         !ready || output_offset > 16382 -> false,
         byte_index >= bytes.length -> true,
         _ -> hex(line, bytes, byte_index + 1)
+    }
+}
+
+// A single octet can require four output bytes. Retain the original
+// index so a leading spreadsheet operator is escaped only at cell start.
+machine escaped(
+    line: @mutable |out|::Line,
+    bytes: @[u8],
+    byte_index: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    terminates by bytes.length -| byte_index
+{
+    let ready: bool8 = !line.overflow && (line.size <= 16380 || flush(line));
+    let limit: u64 = byte_index +| ((16384u64 -| line.size) / 4);
+    let stop: u64 = match limit < bytes.length {
+        true -> limit,
+        false -> bytes.length
+    };
+    match ready && stop > byte_index && stop <= bytes.length {
+        true -> |out|::escaped(line, @bytes[..stop], byte_index),
+        false -> {}
+    };
+    transition {
+        !ready || line.overflow -> false,
+        stop >= bytes.length -> true,
+        stop <= byte_index -> false,
+        _ -> escaped(line, bytes, stop)
     }
 }
