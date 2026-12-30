@@ -1,0 +1,410 @@
+// Deterministic stop-and-wait profile for simulations with fixed peers.
+// One action is one complete IPv4 TCP segment, with no IP header.
+use {network_tcp}/wire.omg as tcp;
+use {network_tcp}/serial.omg as seq;
+use {omega}/language/core/collections/slice.omg;
+
+public data Route [copy] {
+    local_ip: u32;
+    remote_ip: u32;
+    local_port: u16;
+    remote_port: u16;
+}
+
+public data Segment [copy] {
+    bytes: [u8; 556];
+    size: u64;
+}
+
+public data Phase [copy] {
+    case Closed;
+    case Listening;
+    case SynSent;
+    case SynReceived;
+    case Established;
+    case FinWait1;
+    case FinWait2;
+    case Closing;
+    case CloseWait;
+    case LastAck;
+    case TimeWait;
+    case Reset;
+    case TimedOut;
+}
+
+public data Connection {
+    route: Route;
+    phase: Phase;
+    send_next: u32;
+    receive_next: u32;
+    window: u16;
+    pending: Segment;
+    deadline: u64;
+    retries: u8;
+}
+
+public data Status [copy] {
+    case Ignored;
+    case Invalid;
+    case Busy;
+    case Accepted;
+    case Retry;
+    case Expired;
+    case Reset;
+}
+
+public data Step [copy] {
+    status: Status;
+    output: Segment;
+    delivered: u64;
+}
+
+machine result(
+    status: Status
+) -> Step {
+    Step { status: status, .. }
+}
+
+machine emit(
+    c: @mutable Connection,
+    flags: u16,
+    payload: @[u8],
+    now: u64
+) -> Step {
+    let n: u64 = payload.length;
+    let control: bool8 = (flags & (|tcp|::SYN | |tcp|::FIN)) != 0;
+    let h: |tcp|::View = |tcp|::View {
+        source_port: c.route.local_port,
+        destination_port: c.route.remote_port,
+        flags: flags,
+        header_length: 20,
+        sequence: c.send_next,
+        acknowledgment: c.receive_next,
+        window: 536,
+        ..
+    };
+    mutable segment: Segment;
+    let valid: bool8 = n <= 536 && |slice|::copy_bytes_range(payload, @mutable segment.bytes[..], 0, 20, n) && |tcp|::encode_ipv4(
+        @mutable segment.bytes[0..20 + n],
+        h,
+        c.route.local_ip,
+        c.route.remote_ip
+    );
+    let step: Step = match valid {
+        true -> {
+            segment.size = n +| 20;
+            match control || n > 0 {
+                true -> {
+                    c.pending = segment;
+                    c.deadline = now +| 1000;
+                    c.retries = 0;
+                    let inc: u32 = match control {
+                        true -> 1,
+                        false -> (n & 1023) as u32
+                    };
+                    c.send_next = |seq|::advance(c.send_next, inc);
+                },
+                false -> {}
+            };
+            Step { status: Status::Accepted, output: segment, .. }
+        },
+        false -> result(Status::Invalid)
+    };
+    step
+}
+
+public machine open(
+    c: @mutable Connection,
+    route: Route,
+    initial: u32,
+    listen: bool8,
+    now: u64
+) -> Step {
+    let step: Step = match {
+        !(c.phase in Phase::Closed) -> result(Status::Busy),
+        route.local_port == 0 || route.remote_port == 0 -> result(Status::Invalid),
+        _ -> {
+            c.route = route;
+            c.send_next = initial;
+            c.receive_next = 0;
+            c.pending.size = 0;
+            c.deadline = 0;
+            c.window = 0;
+            c.retries = 0;
+            match listen {
+                true -> {
+                    c.phase = Phase::Listening;
+                    result(Status::Accepted)
+                },
+                false -> {
+                    c.phase = Phase::SynSent;
+                    emit(c, |tcp|::SYN, "", now)
+                }
+            }
+        }
+    };
+    step
+}
+
+public machine send(
+    c: @mutable Connection,
+    payload: @[u8],
+    now: u64
+) -> Step {
+    transition {
+        payload.length == 0 || payload.length > 536 -> result(Status::Invalid),
+        !(c.phase in Phase::Established) && !(c.phase in Phase::CloseWait) -> result(Status::Busy),
+        c.pending.size != 0 || payload.length >(c.window as u64) -> result(Status::Busy),
+        _ -> emit(c, |tcp|::ACK | |tcp|::PSH, payload, now)
+    }
+}
+
+public machine close(
+    c: @mutable Connection,
+    now: u64
+) -> Step {
+    let action: Step = match {
+        c.pending.size != 0 || c.window == 0 -> result(Status::Busy),
+        c.phase in Phase::Established -> {
+            c.phase = Phase::FinWait1;
+            emit(c, |tcp|::ACK | |tcp|::FIN, "", now)
+        },
+        c.phase in Phase::CloseWait -> {
+            c.phase = Phase::LastAck;
+            emit(c, |tcp|::ACK | |tcp|::FIN, "", now)
+        },
+        _ -> result(Status::Busy)
+    };
+    action
+}
+
+// Ticks are milliseconds. An outstanding segment is retained verbatim.
+public machine timer(
+    c: @mutable Connection,
+    now: u64
+) -> Step {
+    let action: Step = match {
+        c.deadline == 0 || now < c.deadline -> result(Status::Ignored),
+        c.phase in Phase::TimeWait -> {
+            c.phase = Phase::Closed;
+            c.deadline = 0;
+            result(Status::Accepted)
+        },
+        c.pending.size == 0 || c.retries >= 4 -> {
+            c.phase = Phase::TimedOut;
+            c.pending.size = 0;
+            c.deadline = 0;
+            result(Status::Expired)
+        },
+        _ -> {
+            c.retries = c.retries +| 1;
+            let delay: u64 = 1000u64 << (c.retries & 7);
+            c.deadline = now +| delay;
+            Step { status: Status::Retry, output: c.pending, .. }
+        }
+    };
+    action
+}
+
+public machine input(
+    c: @mutable Connection,
+    bytes: @[u8],
+    received: @mutable [u8],
+    now: u64
+) -> Step {
+    let h: |tcp|::View = |tcp|::decode(bytes);
+    let valid: bool8 = h.status == |tcp|::OK && h.header_length == 20 && bytes.length >= 20 && bytes.length <= 556 && h.source_port == c.route.remote_port
+        && h.destination_port == c.route.local_port && |tcp|::verify_ipv4(bytes, c.route.remote_ip, c.route.local_ip) == |tcp|::VALID;
+    transition {
+        !valid || bytes.length < 20 || bytes.length > 556 -> result(Status::Invalid),
+        c.phase in Phase::Listening -> accept_syn(c, h, bytes.length, now),
+        c.phase in Phase::SynSent -> accept_syn_ack(c, h, bytes.length, now),
+        c.phase in Phase::Closed || c.phase in Phase::Reset || c.phase in Phase::TimedOut -> result(Status::Ignored),
+        _ -> connected(c, h, @bytes[20..bytes.length], received, now)
+    }
+}
+
+machine accept_syn(
+    c: @mutable Connection,
+    h: |tcp|::View,
+    n: u64,
+    now: u64
+) -> Step {
+    let step: Step = match h.flags == |tcp|::SYN && n == 20 {
+        true -> {
+            c.receive_next = |seq|::advance(h.sequence, 1);
+            c.window = h.window;
+            c.phase = Phase::SynReceived;
+            emit(c, |tcp|::SYN | |tcp|::ACK, "", now)
+        },
+        false -> result(Status::Ignored)
+    };
+    step
+}
+
+machine accept_syn_ack(
+    c: @mutable Connection,
+    h: |tcp|::View,
+    n: u64,
+    now: u64
+) -> Step {
+    let step: Step = match {
+        h.acknowledgment != c.send_next || n != 20 -> result(Status::Ignored),
+        h.flags == (|tcp|::RST | |tcp|::ACK) -> reset(c),
+        h.flags == (|tcp|::SYN | |tcp|::ACK) -> {
+            c.pending.size = 0;
+            c.deadline = 0;
+            c.window = h.window;
+            c.receive_next = |seq|::advance(h.sequence, 1);
+            c.phase = Phase::Established;
+            emit(c, |tcp|::ACK, "", now)
+        },
+        _ -> result(Status::Ignored)
+    };
+    step
+}
+
+machine reset(
+    c: @mutable Connection
+) -> Step {
+    c.phase = Phase::Reset;
+    c.pending.size = 0;
+    c.deadline = 0;
+    result(Status::Reset)
+}
+
+machine connected(
+    c: @mutable Connection,
+    h: |tcp|::View,
+    payload: @[u8],
+    received: @mutable [u8],
+    now: u64
+) -> Step
+    requires payload.length <= 536
+{
+    let fin: bool8 = (h.flags & |tcp|::FIN) != 0;
+    let data: bool8 = payload.length != 0 || fin;
+    let reset_flag: bool8 = (h.flags & |tcp|::RST) != 0;
+    let duplicate_syn: bool8 = |seq|::advance(h.sequence, 1) == c.receive_next;
+    transition {
+        reset_flag && h.sequence == c.receive_next && !(c.phase in Phase::TimeWait) -> reset(c),
+        reset_flag -> result(Status::Ignored),
+        (c.phase in Phase::SynReceived) && h.flags == |tcp|::SYN && duplicate_syn -> retry_syn(c),
+        (c.phase in Phase::Established) && h.flags == (|tcp|::SYN | |tcp|::ACK) && duplicate_syn -> emit(c, |tcp|::ACK, "", now),
+        (h.flags & |tcp|::ACK) == 0 || (h.flags & 0xfe6) != 0 -> result(Status::Ignored),
+        h.sequence != c.receive_next && data -> emit(c, |tcp|::ACK, "", now),
+        h.sequence != c.receive_next -> result(Status::Ignored),
+        c.phase in Phase::TimeWait -> result(Status::Ignored),
+        _ -> acknowledge(c, h, payload, received, fin, now)
+    }
+}
+
+machine retry_syn(
+    c: @Connection
+) -> Step {
+    Step { status: Status::Retry, output: c.pending, .. }
+}
+
+machine acknowledge(
+    c: @mutable Connection,
+    h: |tcp|::View,
+    payload: @[u8],
+    received: @mutable [u8],
+    fin: bool8,
+    now: u64
+) -> Step
+    requires payload.length <= 536
+{
+    let ack: bool8 = h.acknowledgment == c.send_next;
+    let prior: bool8 = c.pending.size >= 20 && h.acknowledgment == |tcp|::decode(@c.pending.bytes[0..20]).sequence;
+    let action: Step = match {
+        !ack && (!prior || (c.phase in Phase::SynReceived)) -> result(Status::Ignored),
+        _ -> {
+            c.window = h.window;
+            match ack && c.pending.size > 0 {
+                true -> accepted(c, now),
+                false -> {}
+            };
+            match {
+                payload.length == 0 && !fin -> result(Status::Accepted),
+                (c.phase in Phase::Established) || (c.phase in Phase::FinWait1) || (c.phase in Phase::FinWait2) -> deliver(c, payload, received, fin, now),
+                _ -> result(Status::Ignored)
+            }
+        }
+    };
+    action
+}
+
+machine accepted(
+    c: @mutable Connection,
+    now: u64
+) {
+    c.pending.size = 0;
+    c.deadline = 0;
+    match c.phase {
+        Phase::SynReceived -> {
+            c.phase = Phase::Established;
+        },
+        Phase::FinWait1 -> {
+            c.phase = Phase::FinWait2;
+            c.deadline = now +| 60000;
+        },
+        Phase::Closing -> linger(c, now),
+        Phase::LastAck -> {
+            c.phase = Phase::Closed;
+        },
+        _ -> {}
+    };
+}
+
+machine linger(
+    c: @mutable Connection,
+    now: u64
+) {
+    c.phase = Phase::TimeWait;
+    c.deadline = now +| 120000;
+}
+
+machine deliver(
+    c: @mutable Connection,
+    payload: @[u8],
+    received: @mutable [u8],
+    fin: bool8,
+    now: u64
+) -> Step
+    requires payload.length <= 536
+{
+    let copied: bool8 = |slice|::copy_bytes_range(payload, received, 0, 0, payload.length);
+    match copied {
+        true -> {
+            c.receive_next = |seq|::advance(c.receive_next, payload.length as u32);
+            match fin {
+                true -> peer_closed(c, now),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    mutable step: Step = emit(c, |tcp|::ACK, "", now);
+    step.delivered = match copied {
+        true -> payload.length,
+        false -> 0
+    };
+    step
+}
+
+machine peer_closed(
+    c: @mutable Connection,
+    now: u64
+) {
+    c.receive_next = |seq|::advance(c.receive_next, 1);
+    match c.phase {
+        Phase::FinWait2 -> linger(c, now),
+        Phase::FinWait1 -> {
+            c.phase = Phase::Closing;
+        },
+        _ -> {
+            c.phase = Phase::CloseWait;
+        }
+    };
+}
