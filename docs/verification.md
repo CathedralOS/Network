@@ -3,7 +3,19 @@
 Run from Network on Linux x86-64 with GNU Make, Bash, timeout and a
 release Omega on PATH. Set OMEGA_LIBRARY_ROOT to that compiler's
 source/library. [CI](../.github/workflows/verify.yml) records the exact
-revisions and runs the first two profiles on pull requests and main.
+revisions. Pull requests and pushes to main run four suites in parallel.
+The required `linux` check succeeds only when all four pass.
+
+| Suite | Coverage |
+| --- | --- |
+| core | Native and Psi comparisons, source checks, gateway build |
+| guest | Cathedral broker, application configurations and four Chromatic guest entries |
+| peers | Independent protocol peers, capture comparisons, TURN relay |
+| browser | Browser pools, authenticated transports, DNSSEC, QUIC and the pinned Chromatic consumer |
+
+Each suite starts from a clean checkout. Both container suites build
+their own peer image and run it without external networking. A failure in
+one suite leaves the other suites running so their logs remain available.
 
 Choose [portable checks](#portable-core-and-os-adapter) for a library
 change, [hosted peers](#independent-hosted-peers-and-readers) for an
