@@ -69,25 +69,30 @@ for the larger generated peer comparison.
 
 ## TCP segment reports
 
-[segments.omg](segments.omg) checks the nine passive TCP records against
+[segments.omg](segments.omg) checks the ten passive TCP records against
 their field names and numbers. The [CLI encoder](../../tools/inspect/views/protobuf/segments.omg)
-reads Position, Progress, Time and the coverage and SACK status numbers
+reads Position, Progress, Time and the repeat, coverage and SACK case numbers
 through Omega reflection. A receiving program can use the
 [TCP schema](../../tools/inspect/tcp.proto) directly.
 
 After `make inspect`, run `make -f tests/schema/tcp.mk`. Protoc decodes
-and re-encodes complete reports for five inputs. The checks compare
+and re-encodes complete reports for five inputs and a filtered repeat trace. The checks compare
 packet links, ACK timing, repeated bytes, stall evidence and totals
 against JSON. TShark supplies an independent comparison of sequence,
 ACK, window and payload length on 169 segments. The fixture also tests
 a filtered recovery, an exhausted flow table and truncation across a
 batch boundary. See [reader requirements](../../tools/inspect/guides/protobuf.md#tcp-segments).
 
+The expert mode round trip includes all eight findings on seven packets
+and checks the exact code and severity for each. A second selection
+matches six segments with no findings. Both must retain a summary.
+
 For a larger check, build `programs` in
 [the benchmark Makefile](../benchmarks/capture/Makefile), then run
 `make -f tests/schema/tcp.mk scale`. A Linux x86-64 run with 131,072
 conversations and 262,144 packets produced 24,960,552 bytes. The
-inspector peaked at 169,752 KiB RSS. After decoding the output with
+inspector peaked at 180,248 KiB RSS with repeat tracking, up from
+169,752 KiB in the earlier run. After decoding the output with
 protoc, all 131,072 frame, stream and acknowledged-frame triples matched
 TShark in order. This synthetic workload retains one ACK boundary per
 sender. Memory use depends on the number and depth of active histories.

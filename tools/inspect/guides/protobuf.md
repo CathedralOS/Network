@@ -103,12 +103,22 @@ only with `stall.timed` and feedback durations only when `known`.
 All use the record clock except `timestamp_delta`, which counts TCP
 timestamp units. [Window scaling and ACK evidence](tcp.md#tcp-segments-across-conversations)
 can be incomplete. [Coverage](tcp.md#payload-coverage) tracks byte positions.
+An optional field 10, `repetition`, identifies [repeated positions](tcp.md#find-repeated-payload-and-inspect-the-peer-ack)
+and links to the latest eligible peer ACK when available. Inspect
+`repetition.delay.known` before reading its ticks. Older producers omit
+this field even when coverage detects overlap.
 
 Require a single field 2 summary with version 1, a matching `selected`
 count and successful exit. For `--decode tcp PORT` the summary reports
 the port. Zero selects all ports. If `--flows N` fills, check `untracked`
 and expect exit 4 even if the summary is present. A truncated capture
 can produce complete observations without a summary.
+
+With `--tcp --expert --protobuf`, each emitted Observation has one or
+more `findings` (field 11). Read the stable Code and Severity enums.
+The summary includes `diagnostics` (field 7) even for an empty result.
+Check that `notes + warnings` matches the number of findings and
+`omitted` is zero. See [the filtered example](tcp.md#diagnose-tcp-conversations).
 
 ## Conversations
 

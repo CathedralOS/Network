@@ -35,7 +35,7 @@ tcp-analysis: tcp-windows handshake-latency
 	timeout 10 $(INSPECT) $(SRC)/joins.pcap --decode tcp 51008 --tsv tcp.stream,tcp.analysis.acks_frame,tcp.analysis.ack_rtt --flows 8 --where 'tcp.src_port=443 && tcp.analysis.ack_rtt>=0.003' | tail -n+2 | cmp - <(printf '18\t7\t17\t0.003000000\n')
 	timeout 10 $(INSPECT) $(SRC)/joins.pcap --tcp --latency --where 'tcp.analysis.acks_frame && flow.reverse=true' | jq -es 'length==4 and .[2].field=="tcp.analysis.ack_rtt" and .[2].samples==2 and .[2].p50.low_packet==18 and .[2].p95.high_packet==4 and .[3].pending==5 and .[3].acknowledged==4'
 	timeout 10 $(INSPECT) $(D)/opening-backward.pcap --tcp --latency | jq -es 'length==3 and .[1].samples==1 and .[1].missing==1 and .[1].excluded==1 and .[2].acknowledged==2'
-	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.scope=="tcp")] | length==50 and all(.[];.tsv==true) and any(.[];.name=="tcp.analysis.ack_rtt" and .type=="duration_seconds" and .values==false)'
+	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.scope=="tcp")] | length==57 and all(.[];.tsv==true) and any(.[];.name=="tcp.analysis.ack_rtt" and .type=="duration_seconds" and .values==false)'
 	for arguments in '--tcp --latency --capacity 99' '--decode tls 443 --tsv tcp.window_size' '--decode tcp 0' '--follow 1 --large --decode tcp' '--tcp --values tcp.analysis.ack_rtt' '--where tcp.analysis.ack_rtt' '--tcp --where http.time' '--tcp --tsv tcp.analysis.ack_rtt --flows 0'; do \
 	  status=0; timeout 10 $(INSPECT) $(HTTP_INPUT) $$arguments >$(D)/tcp-analysis-errors 2>/dev/null || status=$$?; test $$status = 2 && test ! -s $(D)/tcp-analysis-errors; \
 	done
@@ -58,3 +58,28 @@ tcp-feedback: tcp-analysis
 	timeout 10 $(INSPECT) $(D)/tcp-feedback.pcapng --tcp --tsv tcp.analysis.sack_bytes,tcp.analysis.sack_gap --where 'tcp.analysis.sack_bytes' | cmp - <(printf 'packet\ttcp.analysis.sack_bytes\ttcp.analysis.sack_gap\n7\t1\t1\n8\t3\t1\n9\t0\t\n11\t4\t2\n')
 	timeout 10 $(INSPECT) $(D)/tcp-feedback.pcapng --tcp --values tcp.time_delta_ticks | jq -es '.[0].value=="1000" and .[0].occurrences==15 and .[1].value=="0" and .[1].occurrences==1 and .[2].present==16'
 	timeout 10 $(INSPECT) $(D)/tcp-feedback.pcapng --tcp --tsv tcp.analysis.sack_bytes --where 'tcp.analysis.sack_bytes>=tcp.analysis.sack_gap' | cmp - <(printf 'packet\ttcp.analysis.sack_bytes\n7\t1\n8\t3\n11\t4\n')
+
+.PHONY: tcp-repeats
+compare: tcp-repeats
+tcp-repeats: tcp-analysis
+	awk -f $(SRC)/repeats.awk $(SRC)/tcp-feedback.hex >$(D)/repeats.hex
+	timeout 10 $(TEXT2PCAP) -q -l 101 $(D)/repeats.hex $(D)/repeats.pcapng
+	ulimit -s 3072; for capture in $(D)/repeats.pcapng $(D)/stalled.pcap $(D)/window.pcap; do \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -Y tcp -T fields -E occurrence=f -e frame.number -e tcp.analysis.retransmission -e tcp.analysis.fast_retransmission -e tcp.analysis.spurious_retransmission >"$$capture.repeats"; \
+	  timeout 10 $(INSPECT) /dev/stdin --tcp --tsv tcp.analysis.retransmission,tcp.analysis.fast_retransmission,tcp.analysis.spurious_retransmission <"$$capture" | tail -n+2 | diff -u "$$capture.repeats" -; \
+	done
+	timeout 10 $(INSPECT) $(D)/repeats.pcapng --tcp --tsv tcp.analysis.repeat_ack_frame,tcp.analysis.repeat_dup_acks,tcp.analysis.repeat_ack_delay_ticks --where 'tcp.analysis.retransmission && tcp.analysis.repeat_ack_delay<0.020' | tail -n+2 | cmp - <(printf '9\t8\t2\t1000\n11\t10\t0\t1000\n13\t10\t0\t3000\n')
+	timeout 10 $(INSPECT) $(D)/repeats.pcapng --tcp --flows 1 --where 'tcp.analysis.fast_retransmission || tcp.analysis.spurious_retransmission' | jq -es 'map(.packet)==[9,11,null] and .[0]["tcp.analysis.repeat_ack_frame"]==8 and .[1]["tcp.analysis.repeat_dup_acks"]==0'
+
+# Normalize TShark's overlapping labels to the most specific repeat.
+# Only the stalled trace reopens a window in this set of fixtures.
+.PHONY: tcp-diagnosis
+compare: tcp-diagnosis
+tcp-diagnosis: tcp-repeats
+	ulimit -s 3072; for capture in $(D)/repeats.pcapng $(D)/stalled.pcap $(D)/window.pcap; do \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -Y tcp -T fields -E occurrence=f -e frame.number -e tcp.analysis.retransmission -e tcp.analysis.fast_retransmission -e tcp.analysis.spurious_retransmission -e tcp.analysis.duplicate_ack -e tcp.options.sack.dsack -e tcp.analysis.zero_window -e tcp.analysis.zero_window_probe -e tcp.analysis.window_update | \
+	    awk -F '\t' 'BEGIN{OFS=FS} $$2 {print $$1,($$3?"tcp.fast_retransmission":$$4?"tcp.spurious_retransmission":"tcp.retransmission")} $$5 {print $$1,"tcp.duplicate_ack"} $$6 {print $$1,"tcp.duplicate_sack"} $$7 {print $$1,"tcp.zero_window"} $$8 {print $$1,"tcp.zero_window_probe"} $$9 {print $$1,"tcp.zero_window_reopened"}' >"$$capture.diagnosis"; \
+	  timeout 10 $(INSPECT) /dev/stdin --tcp --expert <"$$capture" | jq -r 'select(.kind=="tcp_expert") | .packet as $$packet | .findings[] | [$$packet,.name] | @tsv' | diff -u "$$capture.diagnosis" -; \
+	done
+	timeout 10 $(INSPECT) $(D)/stalled.pcap --decode tcp 44058 --expert --flows 1 --where 'frame.number>=73' | jq -es 'length==2 and .[0].packet==74 and .[0]["tcp.analysis.zero_window_start"]==70 and .[0].findings==[{"name":"tcp.zero_window_reopened","severity":"note"}] and .[1].kind=="tcp_expert_summary" and .[1].matching==97 and .[1].selected==1 and .[1].notes==1 and .[1].warnings==0'
+	timeout 10 $(INSPECT) $(D)/repeats.pcapng --tcp --expert | jq -es '.[-1].matching==15 and .[-1].selected==7 and .[-1].warnings==3 and .[-1].notes==5 and .[-1].omitted_findings==0 and .[-2].packet==14 and (.[-2].findings|length)==2'

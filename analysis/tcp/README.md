@@ -296,3 +296,28 @@ invalid segment clears both. The two endpoint timestamps must be
 present, ordered and use the same resolution and offset for a duration.
 A missing time leaves the packet link intact. See the
 [CLI example](../../tools/inspect/guides/tcp.md#time-a-zero-receive-window).
+
+## Classify repeated payload
+
+Pass the same segment through `sequence.observe`, `feedback.observe` and
+`coverage.observe`. Call [repeats.classify](repeats.omg) with its segment,
+coverage, `feedback.peer_ack(history, reverse)` and capture stamp.
+The two senders each retain one extra ACK stamp. No payload is stored.
+
+A fully captured segment overlapping previously observed positions can
+receive a repeat label. SYN, FIN, RST and zero-window probes are excluded.
+A spurious repeat needs complete overlap and a peer ACK covering the end
+within the forward half of the sequence space. A fast repeat starts at
+the cumulative ACK after at least two duplicate ACKs, strictly less than
+20 ms after the latest one. The delay needs nondecreasing timestamps on
+the same resolution and offset. The ACK frame survives uncertain timing.
+See the [trace and filter example](../../tools/inspect/guides/tcp.md#find-repeated-payload-and-inspect-the-peer-ack).
+
+## Diagnose one observation
+
+Pass the segment, feedback, coverage, stall and repeat results for the
+same frame to [diagnosis.diagnose](diagnosis.omg). The result collects
+all applicable findings before display selection. Each carries a numbered
+code and severity. Keep the observations alongside it for the packet
+references, coverage counts, timing and options. This function has no
+history of its own. See [the inspector workflow](../../tools/inspect/guides/tcp.md#diagnose-tcp-conversations).

@@ -40,6 +40,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Sum up to four numeric fields on one clock | `--interval SECONDS --sum FIELD,...` | [Traffic measures](guides/intervals.md) |
 | Count selected events and completing packets over time | `--decode NAME PORT --interval SECONDS` or `--tcp --interval SECONDS` | [Event intervals](guides/intervals.md#event-intervals) |
 | Measure HTTP/1.1, HTTP/2, TLS, MQTT or DNS response times | `--decode NAME PORT --latency` or `--dns --latency` | [Response latency](guides/statistics.md#response-latency) |
+| Explain retransmissions, stalls and gaps across a conversation | `--tcp --expert [--protobuf]` | [TCP diagnostics](guides/tcp.md#diagnose-tcp-conversations) |
 | Find slow ACKs, closed receive windows or sequence gaps | `--tcp [--latency]` or `--decode tcp PORT` | [TCP segments across conversations](guides/tcp.md#tcp-segments-across-conversations) |
 | Read TCP segment evidence in another program | `--tcp --protobuf` | [TCP report](guides/protobuf.md#tcp-segments) |
 | Export selected TCP and UDP conversations to another program | `--conversations --protobuf` | [Binary schema and reader contract](guides/protobuf.md) |

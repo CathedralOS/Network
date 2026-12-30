@@ -36,6 +36,23 @@ check:
 	    /^  (selected|untracked):/ || /^    (records|acked|measured|stalls|reopened):/ {total[$$1]=$$2}
 	    END {if(summary!=1 || version!=1) exit 1; print "summary",total["selected:"],total["untracked:"],total["records:"],total["acked:"],total["measured:"],total["stalls:"],total["reopened:"]}' $(D)/decoded | diff -u $(D)/json.tsv -
 	done
+	awk -f tests/differential/repeats.awk tests/differential/tcp-feedback.hex >$(D)/repeats.hex
+	text2pcap -q -l 101 $(D)/repeats.hex $(D)/repeats.pcapng
+	$(INSPECT) $(D)/repeats.pcapng --tcp --protobuf --where tcp.analysis.retransmission >$(D)/repeats.pb
+	$(DECODE) <$(D)/repeats.pb >$(D)/repeats
+	$(PROTOC) -Itools/inspect --encode=$(TYPE) tcp.proto <$(D)/repeats | cmp - $(D)/repeats.pb
+	awk '/^  packet:/ {packet=$$2} /^    kind:/ {kind=$$2} /^    peer_frame:/ {peer=$$2} /^    duplicates:/ {print packet,kind,peer,$$2}' $(D)/repeats | cmp - <(printf '9 REPEAT_FAST 8 2\n11 REPEAT_SPURIOUS 10 0\n13 REPEAT_OBSERVED 10 0\n')
+	$(INSPECT) $(D)/repeats.pcapng --tcp --expert --protobuf >$(D)/expert.pb
+	$(DECODE) <$(D)/expert.pb >$(D)/expert
+	$(PROTOC) -Itools/inspect --encode=$(TYPE) tcp.proto <$(D)/expert | cmp - $(D)/expert.pb
+	awk '/^  packet:/ {packet=$$2} /^    code:/ {code=$$2} /^    severity:/ {print packet,code,$$2}' $(D)/expert | cmp - <(printf '%s\n' \
+	  '7 CODE_DUPLICATE_ACK SEVERITY_NOTE' '8 CODE_DUPLICATE_ACK SEVERITY_NOTE' '9 CODE_FAST_RETRANSMISSION SEVERITY_WARNING' \
+	  '10 CODE_DUPLICATE_SACK SEVERITY_NOTE' '11 CODE_SPURIOUS_RETRANSMISSION SEVERITY_WARNING' '13 CODE_RETRANSMISSION SEVERITY_WARNING' \
+	  '14 CODE_DUPLICATE_ACK SEVERITY_NOTE' '14 CODE_DUPLICATE_SACK SEVERITY_NOTE')
+	for line in '  selected: 7' '    matching: 15' '    notes: 5' '    warnings: 3' '    omitted: 0'; do grep -Fxq "$$line" $(D)/expert; done
+	$(INSPECT) $(D)/repeats.pcapng --tcp --expert --protobuf --where 'frame.number<=6' | $(DECODE) >$(D)/quiet
+	grep -x '  selected: 0' $(D)/quiet
+	grep -x '    matching: 6' $(D)/quiet
 	# Raw segment sequence numbers, acknowledgment fields and lengths.
 	$(INSPECT) $(D)/stalled.pcap --tcp --protobuf | $(DECODE) >$(D)/stalled
 	$(TSHARK) -n -r $(D)/stalled.pcap -Y tcp -T fields -e frame.number -e tcp.seq_raw -e tcp.ack_raw -e tcp.window_size_value -e tcp.len >$(D)/reference
@@ -56,7 +73,7 @@ check:
 	test -s $(D)/partial
 	$(DECODE) <$(D)/partial >$(D)/prefix
 	if grep -q '^summary ' $(D)/prefix; then exit 1; fi
-	for options in '--decode tls 443 --protobuf' '--tcp --protobuf --tsv tcp.stream' '--tcp --protobuf --where http.time'; do
+	for options in '--tcp --expert --tsv tcp.stream' '--decode tls 443 --expert' '--tcp --protobuf --expert' '--decode tls 443 --protobuf' '--tcp --protobuf --tsv tcp.stream' '--tcp --protobuf --where http.time'; do
 	  status=0
 	  $(INSPECT) $(D)/stalled.pcap $$options >$(D)/bad 2>/dev/null || status=$$?
 	  test $$status = 2
