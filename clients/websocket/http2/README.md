@@ -3,7 +3,8 @@
 Use [session.omg](session.omg) for one or two RFC 8441 tunnels on a new,
 authenticated HTTP/2 connection. This pure package owns parsing and
 framing. The caller owns the grants, TLS transport, fresh random bytes
-and a deadline. For a classic HTTP/1.1 upgrade see [the opening
+and a deadline. The [Linux host](../../../hosted/wss2/) supplies these
+under explicit authority. For a classic HTTP/1.1 upgrade see [the opening
 handshake](../). No fallback occurs between these protocols.
 
 ## Connect
