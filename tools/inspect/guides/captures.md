@@ -10,6 +10,7 @@ Use [input.omg](../input.omg) to trace file offsets and read decisions. Check ca
 - [Filtered capture output](#filtered-capture-output)
 - [Save packets that complete matching events](#save-packets-that-complete-matching-events)
 - [Save whole flows matching an event](#save-whole-flows-matching-an-event)
+- [Save direct TCP references](#save-direct-tcp-references)
 - [Save a DNS exchange](dns.md)
 - [Save an HTTP exchange](#save-an-http-exchange)
 - [Save an HTTP/2 exchange](#save-an-http2-exchange)
@@ -20,7 +21,7 @@ Use [input.omg](../input.omg) to trace file offsets and read decisions. Check ca
 
 The inspector reads sequentially and retains a 1 MiB window. Each classic packet including its 16-byte header or each complete PCAPNG block must fit. Header, payload and block trailer splits across reads are handled by retaining an incomplete suffix. Previously emitted records are discarded. Positions, packet numbering, predicates, section boundaries and interface clocks survive refills. The packet dissector has a separate 262,144-byte frame budget and can report `limit`.
 
-On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe for single-pass commands. [Whole flows](#save-whole-flows-matching-an-event), [DNS exchanges](dns.md), [HTTP exchanges](#save-an-http-exchange) and [MQTT exchanges](#save-an-mqtt-exchange) require a seekable file. The input must reach EOF for successful completion. The [streaming benchmark](../../../tests/benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
+On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe for single-pass commands. [Whole flows](#save-whole-flows-matching-an-event), [TCP links](#save-direct-tcp-references), [DNS exchanges](dns.md), [HTTP exchanges](#save-an-http-exchange) and [MQTT exchanges](#save-an-mqtt-exchange) require a seekable file. The input must reach EOF for successful completion. The [streaming benchmark](../../../tests/benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
 
 ## Capture metadata
 
@@ -245,6 +246,40 @@ scan fails with code 4 before any header is written. A changed read or
 EOF during replay fails with code 18 and may leave a verified prefix.
 Checks cover the bytes observed on the two scans. They do not lock the
 file or detect changes made after a window was verified.
+
+## Save direct TCP references
+
+Use `--tcp --capture-exchanges` or `--decode tcp PORT --capture-exchanges`
+on an unchanged seekable input. Keep each matching segment and the
+earlier frames directly named by that segment's analysis. The output
+contains original packet bytes, which can include private data.
+
+```sh
+gzip -dc tests/differential/stalled.pcap.gz >build/stalled.pcap
+build/inspect/inspect build/stalled.pcap --tcp --capture-exchanges --flows 1 --where tcp.analysis.zero_window_reopened >build/window-ends.pcap
+build/inspect/inspect tests/differential/joins.pcap --decode tcp 51008 --capture-exchanges --where 'tcp.analysis.ack_rtt>=0.003' >build/slow-ack.pcap
+```
+
+The first command with the inspector selects the reopening at 74 and
+includes the first zero window at 70. The second selects ACK 18 and its
+acknowledged segment 17. All references use the original packet numbers.
+Reopening the saved capture will assign new numbers.
+
+Direct links include the exact ACK boundary, an evicted segment, a
+timestamp echo candidate, the original ACK of a duplicate run, the
+first zero-window report and the peer ACK for a repeat. Shared frames
+are emitted once, in capture order. A match without a link contributes
+only itself. The selection does not recursively follow references or
+infer other supporting packets. Use [whole flows](#save-whole-flows-matching-an-event)
+to replay sequence history, including intervening probes and earlier
+payload overlapping a retransmission.
+
+The sparse selection can mark 1,024 groups of 65,536 packet numbers.
+Only groups containing a selected packet or direct reference count.
+Exhaustion or an untracked flow returns exit 4 before writing bytes.
+The usual replay checks and output error handling still apply.
+[Comparisons](../../../tests/differential/tcp-links.mk) exercise both
+capture formats and include refusal cases.
 
 ## Save an HTTP exchange
 
