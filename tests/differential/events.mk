@@ -39,7 +39,7 @@ http-events:
 	timeout 10 $(INSPECT) $(D)/http-reuse.pcap --decode http 38080 --where 'tcp.stream=1 && http.response.request_method in {GET,POST} && http.chunked=true' | jq -es 'length==2 and .[0].packet==27 and .[0]["http.request_in"]==24 and .[0]["http.body_length"]==8198 and .[0]["http.request_number"]==2 and .[0]["http.start_packet"]==26 and .[1].kind=="http_summary" and .[1].conversations==2 and .[1].selected==1 and .[1].pending==0 and .[1].fin==4'
 	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --decode http 80 | jq -es 'length==3 and .[0]["http.start_packet"]==4 and .[0]["http.request.method"]=="GET" and .[1]["http.response.code"]==101 and .[1]["http.tunnel"]==1 and .[1]["http.request_in"]==5 and .[2].handoff==2'
 	timeout 10 $(INSPECT) tests/cathedral_http/exchange.pcap --decode http 18181 --where 'http.response.code in {200..299}' | jq -es 'length==2 and .[0]["http.request_in"]==16 and .[0]["http.body_length"]==8 and .[1].overlap==0 and .[1].duplicate_segments==1 and .[1].verified_repeat_bytes==65'
-	timeout 10 $(INSPECT) --filters | jq -es '[.[]|select(.scope=="http" and .tsv==true)]|length==22'
+	timeout 10 $(INSPECT) --filters | jq -es 'any(.scope=="http" and .name=="http.request_in") and all(.[]|select(.scope=="http"); .tsv==true)'
 	timeout 10 $(INSPECT) --filters | jq -es 'any(.name=="http.time" and .type=="duration_seconds" and .values==false) and any(.name=="http.time_ticks" and .values==true)'
 	timeout 10 $(TSHARK) -n -r $(D)/http-reuse.pcap -d tcp.port==38080,http -Y 'tcp.stream==1 && http.time>=0.046' -T fields -e frame.number -e http.request_in -e http.time >$(D)/http-time.reference
 	test "$$(wc -l <$(D)/http-time.reference)" = 1
@@ -56,6 +56,11 @@ http-events:
 	for args in '--decode http 38080 --values http.time' '--decode tls 38080 --where http.time' '--where http.request.method=GET' '--decode tls 443 --tsv http.response.code' '--decode http 80 --where tls.record.length' '--decode http 80 --where http.request.method=get'; do \
 	  rc=0; timeout 10 $(INSPECT) $(HTTP_INPUT) $$args >$(D)/http-bad 2>/dev/null || rc=$$?; test "$$rc" = 2 && test ! -s $(D)/http-bad || exit 1; \
 	done
+
+.PHONY: http-request-fields
+compare: http-request-fields
+http-request-fields:
+	$(MAKE) -s -f tests/differential/http-requests.mk check
 
 .PHONY: event-strings
 compare: event-strings

@@ -1,3 +1,5 @@
+use {network_streams}/request_text.omg as text;
+use {network_streams}/ordered.omg as order;
 use views/events/exchanges.omg;
 // HTTP/1.1 request and response pairing, including provisional responses.
 use {network_statistics}/frequency_index.omg as expanded;
@@ -14,6 +16,45 @@ use views/events/report.omg as rendering;
 public data Storage {
     pairs: [|web|::Connection; 4096];
     pool: [|web|::Scratch; 24];
+}
+
+public data Paired {
+    http: Storage;
+    pending: [|text|::Pending; 128];
+}
+
+// Only a response text predicate or projection may retain requests.
+public machine interest(
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> |text|::Interest {
+    mutable requested: |text|::Interest;
+    collect(@mutable requested, columns, predicate, 0);
+    requested
+}
+
+machine collect(
+    requested: @mutable |text|::Interest,
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    position: u64
+)
+    terminates by 32 -| position
+{
+    let column: u16 = match position < columns.count && position < 16 {
+        true -> |proj|::event_id(columns.detail[position]),
+        false -> 0
+    };
+    let term: u16 = match position < predicate.count && position < 32 {
+        true -> predicate.code[position].observed,
+        false -> 0
+    };
+    requested.host = requested.host || column == |field|::HTTP_RESPONSE_REQUEST_HOST || term == |field|::HTTP_RESPONSE_REQUEST_HOST;
+    requested.path = requested.path || column == |field|::HTTP_RESPONSE_REQUEST_PATH || term == |field|::HTTP_RESPONSE_REQUEST_PATH;
+    transition {
+        position >= 32 || (position >= columns.count && position >= predicate.count) -> {},
+        _ -> collect(requested, columns, predicate, position + 1)
+    }
 }
 
 Messages satisfies |profile|::Profile<Storage> {
@@ -40,31 +81,50 @@ Messages satisfies |profile|::Profile<Storage> {
     ) -> bool8
         reaches |io|::StandardOutput
     {
-        let ok: bool8 = match {
-            direction.sender >= 8192 || direction.peer >= 8192 -> false,
-            _ -> {
-                let pair_index: u64 = direction.sender / 2;
-                mutable batch: |web|::Batch = |web|::begin(
-                    @mutable storage.pairs[pair_index],
-                    @mutable storage.pool[..],
-                    direction.segment,
-                    payload.length,
-                    direction.from_client
-                );
-                batch.stamp = |web|::Stamp {
-                    timed: context.record.has_time,
-                    ticks: context.record.timestamp
-                };
-                messages(state, storage, values_index, columns, predicate, context, report, frame, payload, pair_index, @mutable batch, payload.length +| 1)
-            }
-        };
-        ok
+        mutable empty: [|text|::Pending; 0];
+        process(state, storage, @mutable empty[..], values_index, columns, predicate, context, report, frame, payload, direction)
     }
 }
 
-machine messages(
+Linked satisfies |profile|::Profile<Paired> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Paired
+    )
+        reaches none
+    {
+        web_count(@mutable state.tally, @storage.http.pairs[..], 0);
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Paired,
+        values_index: @mutable [|expanded|::Cell],
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        process(state, @mutable storage.http, @mutable storage.pending[..], values_index, columns, predicate, context, report, frame, payload, direction)
+    }
+}
+
+machine cannot_respond(
+    connection: @|web|::Connection
+) -> bool8 {
+    let responder: @|order|::State = @connection.sides[1].tcp;
+    responder.fin || responder.status > |order|::RUNNING
+}
+
+machine process(
     state: @mutable |profile|::State,
-    http: @mutable Storage,
+    storage: @mutable Storage,
+    pending: @mutable [|text|::Pending],
     values_index: @mutable [|expanded|::Cell],
     columns: @|proj|::Columns,
     predicate: @|query|::Program,
@@ -72,17 +132,105 @@ machine messages(
     report: @|packet|::Report,
     frame: @[u8],
     payload: @[u8],
-    sender: u64,
+    direction: |profile|::Direction
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let ok: bool8 = match {
+        direction.sender >= 8192 || direction.peer >= 8192 -> false,
+        _ -> {
+            let pair_index: u64 = direction.sender / 2;
+            mutable batch: |web|::Batch = |web|::begin(
+                @mutable storage.pairs[pair_index],
+                @mutable storage.pool[..],
+                direction.segment,
+                payload.length,
+                direction.from_client
+            );
+            batch.stamp = |web|::Stamp {
+                timed: context.record.has_time,
+                ticks: context.record.timestamp
+            };
+            let written: bool8 = messages(
+                state,
+                storage,
+                pending,
+                values_index,
+                columns,
+                predicate,
+                context,
+                report,
+                frame,
+                payload,
+                pair_index,
+                @mutable batch,
+                payload.length +| 1
+            );
+            match pending.length > 0 && cannot_respond(@storage.pairs[pair_index]) {
+                true -> |text|::discard(pending, pair_index + 1, 0),
+                false -> {}
+            };
+            written
+        }
+    };
+    ok
+}
+
+machine associate(
+    state: @mutable |profile|::State,
+    pending: @mutable [|text|::Pending],
+    owner: u64,
+    packet: u64,
+    item: |web|::Event
+) -> bool8 {
+    let visible: bool8 = match {
+        pending.length == 0 -> true,
+        item.request -> {
+            let saved: bool8 = |text|::remember(pending, owner, packet, item.number, @state.values[0], state.request_text);
+            match !saved {
+                true -> {
+                    state.tally.request_text_limits = state.tally.request_text_limits +| 1;
+                    state.tally.limits = state.tally.limits +| 1;
+                },
+                false -> {}
+            };
+            true
+        },
+        item.linked == 0 -> true,
+        |text|::recall(pending, owner, item.linked, item.number, item.interim, @mutable state.values[0]) -> true,
+        _ -> {
+            // A negated predicate must not mistake missing history for
+            // a response whose request deliberately omitted a value.
+            state.tally.omitted_responses = state.tally.omitted_responses +| 1;
+            state.tally.limits = state.tally.limits +| 1;
+            false
+        }
+    };
+    visible
+}
+
+machine messages(
+    state: @mutable |profile|::State,
+    http: @mutable Storage,
+    pending: @mutable [|text|::Pending],
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    pair_index: u64,
     batch: @mutable |web|::Batch,
     budget: u64
 ) -> bool8
     reaches |io|::StandardOutput
-    requires sender < 4096
+    requires pair_index < 4096
     terminates by budget
 {
     let item: |web|::Event = match columns.strings || predicate.strings {
-        true -> |web|::next_selected(@mutable http.pairs[sender], @mutable http.pool[..], @mutable state.values[..], batch, payload),
-        false -> |web|::next(@mutable http.pairs[sender], @mutable http.pool[..], batch, payload)
+        true -> |web|::next_selected(@mutable http.pairs[pair_index], @mutable http.pool[..], @mutable state.values[..], batch, payload),
+        false -> |web|::next(@mutable http.pairs[pair_index], @mutable http.pool[..], batch, payload)
     };
     let ok: bool8 = match item.ready {
         false -> true,
@@ -98,7 +246,14 @@ machine messages(
             };
             context.observed = fields(item);
             let selected: u64 = state.tally.selected;
-            let ok: bool8 = |rendering|::emit(state, values_index, columns, predicate, context, report, frame, "http_message");
+            let visible: bool8 = match item.request && cannot_respond(@http.pairs[pair_index]) {
+                true -> true,
+                false -> associate(state, pending, pair_index + 1, context.number, item)
+            };
+            let ok: bool8 = match visible {
+                true -> |rendering|::emit(state, values_index, columns, predicate, context, report, frame, "http_message"),
+                false -> true
+            };
             match state.capture_exchanges {
                 true -> |exchanges|::observe(@mutable state.exchange_batch, item, state.tally.selected > selected),
                 false -> {}
@@ -109,7 +264,7 @@ machine messages(
     transition {
         !ok || !item.ready -> ok,
         budget == 0 -> false,
-        _ -> messages(state, http, values_index, columns, predicate, context, report, frame, payload, sender, batch, budget - 1)
+        _ -> messages(state, http, pending, values_index, columns, predicate, context, report, frame, payload, pair_index, batch, budget - 1)
     }
 }
 
