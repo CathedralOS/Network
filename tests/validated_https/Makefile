@@ -56,13 +56,13 @@ trace: TRACE = strace -f -qq -e trace=connect,close,sendto,sendmsg,sendmmsg -o .
 trace: check
 	$(call check_release,build/validated_https/connect.log)
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/validated_https/connect.log
-	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/validated_https/connect.log)" = 44
-	test "$$(grep -c 'sin_port=htons(30765).*inet_addr("127.0.0.1")' build/validated_https/connect.log)" = 28
+	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/validated_https/connect.log)" = 48
+	test "$$(grep -c 'sin_port=htons(30765).*inet_addr("127.0.0.1")' build/validated_https/connect.log)" = 32
 	test "$$(grep -c 'sin_port=htons(30766).*inet_addr("127.0.0.1")' build/validated_https/connect.log)" = 2
 	test "$$(grep -c 'sin_port=htons(30767).*inet_addr("127.0.0.2")' build/validated_https/connect.log)" = 9
 	test "$$(grep -c 'sin_port=htons(30768).*inet_addr("127.0.0.2")' build/validated_https/connect.log)" = 1
 	test "$$(grep -c 'sin6_port=htons(30767).*inet_pton(AF_INET6, "::1"' build/validated_https/connect.log)" = 4
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 44) }' build/validated_https/connect.log
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 48) }' build/validated_https/connect.log
 
 quic-trace: TRACE = strace -f -qq -e trace=connect,bind,close,sendto,sendmsg,sendmmsg -o ../connect.log
 quic-trace: quic
