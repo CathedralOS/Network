@@ -7,6 +7,7 @@ The pure `network_query` package evaluates expressions over a [packet report](..
 | Parse a `--where` expression | [display.omg](display.omg) groups terms | [term.omg](term.omg) checks operators and literal types |
 | Resolve a field or protocol | [catalog.omg](catalog.omg) lists names and types | [selectors.omg](selectors.omg) selects wire fields and aliases |
 | Test a repeated field | [occurrence.omg](occurrence.omg) selects occurrences | [term.omg](term.omg) compares values |
+| Find bytes inside a packet | [contains.omg](contains.omg) bounds the span and compiles the literal | [display.omg](display.omg) chooses the frame or reconstructed DNS message |
 | Match a time or flow | [metadata.omg](metadata.omg) reads packet context | [display.omg](display.omg) supplies context to the term |
 | Query a completed stream event | [observed.omg](observed.omg) defines profiles and types | [stream_fields.omg](stream_fields.omg) names each slot populated by [the adapters](../../tools/inspect/views/events/README.md) |
 | Select `--tsv` or `--values` columns | [projection.omg](projection.omg) checks field and scope | [catalog.omg](catalog.omg) provides display names |
@@ -34,9 +35,41 @@ Bare fields test existence. Comparisons accept `=`, `==`, `!=`, `<`, `<=`, `>` a
 
 Parentheses override the usual precedence of `!`, then `&&`, then `||`. Spaces and tabs around terms and operators are optional. Numeric fields use unsigned decimal values as below. Address fields additionally accept dotted IPv4 or colon-separated two-digit hexadecimal MAC octets as applicable. The filter aliases `ipv6.src` and `ipv6.dst` combine the reported high and low words and accept IPv6 literals. IP comparisons with a CIDR suffix compare the specified prefix and require equality or inequality. Host bits outside the prefix are ignored. Address parsing reuses the [URL package's literal parser](../../protocols/url/host.omg).
 
-`frame.contains` accepts `=` or `==` and 1–64 bytes as contiguous hex pairs. It examines a single captured frame including headers and padding. Searches never cross a packet boundary. The program precomputes Shift-And masks for up to two patterns. Each search takes at most one pass over the frame, even for overlapping matches. Boolean evaluation visits all terms.
-
 Programs accept up to 1024 input bytes, 32 instructions including logical operators, 32 nested parentheses and 128 parser steps. Compilation uses a bounded work stack. Evaluation uses a separate stack of 32 booleans.
+
+## Byte searches
+
+[Choose the search span](contains.omg) before specifying the literal.
+With `contains` as an infix operator, separate it from each operand with
+spaces or tabs. The compact form appends `.contains` to the same scope and
+takes `=` or `==`. All of these match the same four bytes.
+
+```
+tcp.payload contains "GET "
+tcp.payload contains 47:45:54:20
+tcp.payload.contains=47455420
+```
+
+| Scope | Searched bytes |
+| --- | --- |
+| `frame` | Captured frame including headers and link padding |
+| `ipv4`, `ipv6` | Captured IP header and declared payload, clipped to available bytes |
+| `tcp`, `udp` | Transport header and captured payload within the declared segment or datagram |
+| `tcp.payload`, `udp.payload` | As above, starting after the header and options |
+| `dns` | DNS message, excluding a TCP length prefix |
+
+Literals contain 1–64 bytes. Use adjacent hex pairs, colon-separated hex
+pairs or a case-sensitive quoted ASCII string with `\xHH` escapes for
+arbitrary bytes. Quote a literal like `"ff"` to search for the two letters.
+Plain `ff` selects the single byte 255. Absent spans never match. The
+program precomputes Shift-And masks for up to two patterns. Each test
+takes one pass at most, including overlapping matches. Boolean evaluation
+visits all terms.
+
+Transport and IP searches stay within the packet passed to the evaluator.
+In `matches_dns`, only `dns contains` can span TCP segments. It uses the same
+reconstructed message as DNS fields, including when several messages
+complete in one packet. A search predicate emits no matching bytes.
 
 ## Repeated wire fields
 
@@ -283,8 +316,8 @@ profile can reject the mismatch before reading input.
 
 Use `display.matches_dns` with the completion packet, its context, and an
 independent `packet.inspect_dns` report with the corresponding message
-bytes. Packet search and metadata refer to the completion frame. DNS
-question and service binding predicates use the message. Protocol
+bytes. Frame, IP and transport searches and metadata refer to the completion
+frame. DNS byte, question and service binding predicates use the message. Protocol
 presence and wire field predicates see both reports. Set derived
 `dns.tcp.*` fields and `dns.response_to` in the DNS event scope. Existing
 wire predicates such as `dns.id` still work without this scope for UDP.

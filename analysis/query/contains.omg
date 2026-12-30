@@ -1,0 +1,264 @@
+// Byte search scopes. Keep frame offsets tied to captured bytes, including
+// truncations, and keep transport searches out of link and IP padding.
+use strings.omg;
+use {network_url}/syntax.omg;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/collections/slice.omg;
+
+public const FRAME: u8 = 1;
+public const TCP: u8 = 2;
+public const TCP_PAYLOAD: u8 = 3;
+public const UDP: u8 = 4;
+public const UDP_PAYLOAD: u8 = 5;
+public const DNS: u8 = 6;
+public const IPV4: u8 = 7;
+public const IPV6: u8 = 8;
+public const LAST: u8 = IPV6;
+
+data Span [copy] {
+    start: u64;
+    stop: u64;
+}
+
+public machine name(
+    id: u8
+) -> @[u8] {
+    transition {
+        id == FRAME -> "frame.contains",
+        id == TCP -> "tcp.contains",
+        id == TCP_PAYLOAD -> "tcp.payload.contains",
+        id == UDP -> "udp.contains",
+        id == UDP_PAYLOAD -> "udp.payload.contains",
+        id == DNS -> "dns.contains",
+        id == IPV4 -> "ipv4.contains",
+        id == IPV6 -> "ipv6.contains",
+        _ -> "unknown"
+    }
+}
+
+machine identify(
+    text: @[u8],
+    infix: bool8,
+    id: u8
+) -> u8
+    terminates by LAST -| id
+{
+    let full: @[u8] = name(id);
+    // For the infix form omit the final ".contains".
+    let length: u64 = match infix {
+        true -> full.length -| 9,
+        false -> full.length
+    };
+    let matches_name: bool8 = length > 0 && length <= full.length && |slice|::bytes_equal(text, @full[..length]);
+    transition {
+        id == 0 || id > LAST -> 0,
+        matches_name -> id,
+        id == LAST -> 0,
+        _ -> identify(text, infix, id + 1)
+    }
+}
+
+machine word(
+    text: @[u8],
+    index: u64
+) -> u64
+    terminates by text.length -| index
+{
+    transition {
+        index >= text.length || text[index] == 32 || text[index] == 9 || text[index] == 61 -> index,
+        _ -> word(text, index + 1)
+    }
+}
+
+machine space(
+    byte: u8
+) -> bool8 {
+    byte == 32 || byte == 9
+}
+
+machine skip_space(
+    text: @[u8],
+    offset: u64
+) -> u64
+    terminates by text.length -| offset
+{
+    transition {
+        offset >= text.length || (text[offset] != 32 && text[offset] != 9) -> offset,
+        _ -> skip_space(text, offset + 1)
+    }
+}
+
+public data Operand [copy] {
+    scope: u8;
+    start: u64;
+}
+
+// Accept both tcp.payload.contains=474554 and tcp.payload contains "GET".
+// Only the operator before the literal counts. The quoted bytes can include '='.
+public machine operand(
+    text: @[u8]
+) -> Operand {
+    let end: u64 = word(text, 0);
+    let position: u64 = skip_space(text, end);
+    let infix: bool8 = position > end && position < text.length && text.length - position > 8 && |slice|::bytes_equal(@text[position..position + 8], "contains")
+        && space(text[position + 8]);
+    let equals: bool8 = position < text.length && text[position] == 61;
+    let step: u64 = match {
+        infix -> 8,
+        |syntax|::at(text, position +| 1) == 61 -> 2,
+        _ -> 1
+    };
+    let start: u64 = skip_space(text, position +| step);
+    let scope: u8 = match {
+        end == 0 || end > text.length || (!equals && !infix) -> 0,
+        _ -> identify(@text[..end], infix, FRAME)
+    };
+    Operand { scope: scope, start: start }
+}
+
+machine span(
+    id: u8,
+    report: @|packet|::Report,
+    available: u64
+) -> Span {
+    let transport: |packet|::Transport = report.transport;
+    let tcp: bool8 = id == TCP || id == TCP_PAYLOAD;
+    let udp: bool8 = id == UDP || id == UDP_PAYLOAD;
+    let result: Span = match {
+        id == FRAME -> Span { stop: available, .. },
+        id == DNS -> range(report.dns_offset, report.dns_length, available),
+        id == IPV4 || id == IPV6 -> {
+            // ipv4.length includes its header. ipv6.payload_length excludes the fixed header.
+            let key: u16 = match id == IPV4 {
+                true -> 12,
+                false -> 44
+            };
+            let field: |packet|::Field = |packet|::field(report, key, 0);
+            let declared: u64 = match id == IPV6 {
+                true -> 40 +| field.value,
+                false -> field.value
+            };
+            let end: u64 = report.ip_offset +| declared;
+            match {
+                field.id == 0 || declared < 20 || report.ip_offset >= available -> Span { .. },
+                end > available -> Span { start: report.ip_offset, stop: available },
+                _ -> Span { start: report.ip_offset, stop: end }
+            }
+        },
+        (tcp && transport.protocol == 6 && transport.header >= 20) || (udp && transport.protocol == 17 && transport.header == 8) -> {
+            let prefix: u64 = match id == UDP_PAYLOAD || id == TCP_PAYLOAD {
+                true -> transport.header,
+                false -> 0
+            };
+            let captured: u64 = match transport.captured < transport.declared {
+                true -> transport.captured,
+                false -> transport.declared
+            };
+            range(transport.offset +| prefix, captured -| prefix, available)
+        },
+        _ -> Span { .. }
+    };
+    result
+}
+
+machine range(
+    start: u64,
+    length: u64,
+    available: u64
+) -> Span {
+    let end: u64 = start +| length;
+    transition {
+        end <= start || end > available || end - start != length -> Span { .. },
+        _ -> Span { start: start, stop: end }
+    }
+}
+
+// Shift-And uses one bit per byte. A zero final bit means the input was invalid.
+public machine compile(
+    masks: @mutable [u64; 256],
+    literal: @[u8]
+) -> u64 {
+    mutable empty: [u64; 256];
+    $masks = empty;
+    let last: u64 = match {
+        literal.length < 2 -> 0,
+        literal[0] == 34 -> {
+            mutable decoded: |strings|::Pool;
+            let valid: bool8 = |strings|::append(@mutable decoded, literal, false);
+            let length: u64 = decoded.used;
+            match {
+                !valid || length == 0 || length > 64 -> 0,
+                _ -> build_masks(masks, @decoded.bytes[..length], 1, 0, 1)
+            }
+        },
+        literal.length > 2 && literal[2] == 58 -> {
+            match {
+                literal.length > 191 || literal.length % 3 != 2 -> 0,
+                _ -> build_masks(masks, literal, 3, 0, 1)
+            }
+        },
+        literal.length > 128 || literal.length % 2 != 0 -> 0,
+        _ -> build_masks(masks, literal, 2, 0, 1)
+    };
+    last
+}
+
+machine build_masks(
+    masks: @mutable [u64; 256],
+    literal: @[u8],
+    stride: u64,
+    index: u64,
+    bit: u64
+) -> u64
+    terminates by literal.length -| index
+{
+    let byte: u64 = match {
+        stride == 1 -> |syntax|::at(literal, index) as u64,
+        stride == 3 && index > 0 && |syntax|::at(literal, index - 1) != 58 -> 256,
+        _ -> |syntax|::number(literal, index, index +| 2, 16)
+    };
+    match byte < 256 {
+        true -> {
+            masks[byte] = masks[byte] | bit;
+        },
+        false -> {}
+    };
+    transition {
+        byte >= 256 || index >= literal.length || stride == 0 -> 0,
+        literal.length - index <= stride -> bit,
+        _ -> build_masks(masks, literal, stride, index + stride, bit <<% 1)
+    }
+}
+
+public machine matches(
+    scope: u8,
+    masks: @[u64; 256],
+    last: u64,
+    report: @|packet|::Report,
+    bytes: @[u8]
+) -> bool8 {
+    let selected: Span = span(scope, report, bytes.length);
+    let start: u64 = selected.start;
+    let stop: u64 = selected.stop;
+    transition {
+        stop <= start || stop > bytes.length || last == 0 -> false,
+        _ -> scan(masks, last, @bytes[start..stop], 0, 0)
+    }
+}
+
+public machine scan(
+    masks: @[u64; 256],
+    last: u64,
+    bytes: @[u8],
+    index: u64,
+    previous: u64
+) -> bool8
+    terminates by bytes.length -| index
+{
+    let shifted: u64 = ((previous <<% 1) | 1) & masks[|syntax|::at(bytes, index) as u64];
+    transition {
+        index >= bytes.length -> false,
+        (shifted & last) != 0 -> true,
+        _ -> scan(masks, last, bytes, index + 1, shifted)
+    }
+}
