@@ -10,6 +10,7 @@ OUT := build/rebind
 .PHONY: check compile peers
 check: compile
 	$(MAKE) -f $(SRC)/Makefile peers
+	$(MAKE) -f tests/http3/handoff/Makefile after-rebinding
 
 compile:
 	timeout 180 $(OMEGA) --check --verify $(SRC)/build.omg </dev/null
