@@ -8,7 +8,7 @@ const server = http2.createSecureServer({
   key: readFileSync('peer.key'),
   cert: readFileSync('peer.pem'),
   allowHTTP1: true,
-  settings: {enableConnectProtocol: true}
+  settings: {enableConnectProtocol: true, initialWindowSize: 1024}
 })
 function frame(opcode, bytes) {
   return Buffer.concat(Sender.frame(Buffer.from(bytes), {mask: false, opcode, fin: true, readOnly: true}))
@@ -39,7 +39,21 @@ server.on('stream', (stream, headers) => {
   assert.equal(headers[':method'], 'CONNECT')
   assert.equal(headers[':protocol'], 'websocket')
   assert.equal(headers[':authority'], 'echo.fixture.test:38091')
-  assert.equal(headers[':path'], '/socket?data=a')
+  const path = headers[':path']
+  if (path === '/blocked' || path === '/flood') {
+    assert.equal(headers.cookie, undefined)
+    assert.equal(headers.origin, 'https://echo.fixture.test:38091')
+    stream.on('error', error => assert(['ECONNRESET', 'ERR_HTTP2_STREAM_ERROR'].includes(error.code)))
+    stream.on('data', () => assert.fail('sent DATA at zero credit'))
+    stream.session.settings({initialWindowSize: 0}, () => {
+      console.log('stalled', path)
+      stream.respond({':status': 200})
+      stream.write(frame(1, 'first'))
+      if (path === '/flood') stream.write(frame(2, 'second'))
+    })
+    return
+  }
+  assert.equal(path, '/socket?data=a')
   assert.equal(headers.origin, 'https://echo.fixture.test:38091')
   attempts++
   assert.equal(headers.cookie, attempts <= 2 ? undefined : 'session=kept')
@@ -63,15 +77,40 @@ server.on('stream', (stream, headers) => {
     console.log('anonymous')
   }
   const receiver = new Receiver({isServer: true, maxPayload: 4096})
-  stream.on('data', bytes => receiver.write(bytes))
+  const sustained = attempts === 5
+  let rounds = 0
+  let pieces = 0
+  let echoed = false
+  stream.on('data', bytes => {
+    if (sustained && echoed && !pieces++) {
+      assert(bytes.length > 0 && bytes.length <= 1024)
+      stream.write(frame(1, 'early'))
+    }
+    receiver.write(bytes)
+  })
   receiver.on('message', (bytes, binary) => {
-    assert.equal(binary, false)
+    if (binary) {
+      assert(sustained && echoed)
+      const expected = Buffer.alloc(4096)
+      expected.writeUInt16BE(rounds++)
+      expected[4095] = 173
+      assert.deepEqual(bytes, expected)
+      stream.write(frame(2, bytes))
+      return
+    }
+    assert(!echoed)
+    echoed = true
     assert.deepEqual(bytes, Buffer.from('echo'))
     stream.write(frame(1, bytes))
     console.log('echo')
   })
   receiver.on('conclude', code => {
     assert.equal(code, 1000)
+    if (sustained) {
+      assert.equal(rounds, 512)
+      assert(pieces > rounds)
+      console.log('verified', rounds * 4096)
+    }
     stream.end(frame(8, [3,232]))
     console.log('closed')
   })

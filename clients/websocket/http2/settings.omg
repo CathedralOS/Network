@@ -3,7 +3,23 @@
 // and charges separate until a WINDOW_UPDATE makes it possible to send.
 use {network_http2}/connect.omg;
 
+// Extended sessions keep a fixed memory footprint. The outstanding
+// receive charges include padding and never exceed the 65,535 grant.
+public const DATA_LIMIT: u64 = 16777216;
+public const WINDOW: u64 = 65535;
+
+public data Pending {
+    bytes: [u8; 4104];
+    offset: u64;
+    length: u64;
+    finish: bool8;
+}
+
 public data Limits {
+    renewable: bool8;
+    unreturned: u64;
+    stream_debt: [u64; 2];
+    pending: [Pending; 2];
     permission: |connect|::Permission;
     acknowledged: bool8;
     concurrent: u64;
@@ -83,17 +99,28 @@ public machine increase(
 ) -> bool8 {
     let slot: u64 = stream / 2;
     let ok: bool8 = match {
+        amount == 0 || amount > 2147483647 || (stream != 0 && stream != 1 && stream != 3) -> false,
         stream == 0 -> {
             limits.connection = limits.connection +| amount;
             limits.connection <= 2147483647 +| limits.sent
         },
-        slot < 2 -> {
+        _ -> {
             limits.grants[slot] = limits.grants[slot] +| amount;
             fits(limits, slot)
-        },
-        _ -> false
+        }
     };
     ok
+}
+
+// Reserve the entire WebSocket frame before emitting any of it.
+// A blocked sibling may still own some of the total send budget.
+public machine fits_budget(
+    limits: @Limits,
+    size: u64
+) -> bool8 {
+    let first: u64 = limits.pending[0].length -| limits.pending[0].offset;
+    let second: u64 = limits.pending[1].length -| limits.pending[1].offset;
+    limits.sent +| first +| second +| size <= DATA_LIMIT
 }
 
 public machine spend(
@@ -101,9 +128,13 @@ public machine spend(
     slot: u64,
     length: u64
 ) -> bool8 {
+    let ceiling: u64 = match limits.renewable {
+        true -> DATA_LIMIT,
+        false -> WINDOW
+    };
     let total: u64 = limits.sent +| length;
     let ok: bool8 = match {
-        slot >= 2 || total > 65535 || total > limits.connection -> false,
+        slot >= 2 || total > ceiling || total > limits.connection -> false,
         length != 0 && limits.charges[slot] +| length > limits.initial +| limits.grants[slot] -> false,
         _ -> {
             limits.sent = total;
@@ -112,4 +143,42 @@ public machine spend(
         }
     };
     ok
+}
+
+// A SETTINGS change may reduce one stream below zero. Saturating
+// subtraction leaves that stream waiting without affecting the other.
+public machine credit(
+    limits: @Limits,
+    slot: u64
+) -> u64 {
+    let available: u64 = limits.connection -| limits.sent;
+    let per_stream: u64 = match slot < 2 {
+        true -> (limits.initial +| limits.grants[slot]) -| limits.charges[slot],
+        false -> 0
+    };
+    transition {
+        available < per_stream -> available,
+        _ -> per_stream
+    }
+}
+
+public machine receive(
+    limits: @mutable Limits,
+    slot: u64,
+    length: u64
+) -> bool8 {
+    let ceiling: u64 = match limits.renewable {
+        true -> DATA_LIMIT,
+        false -> WINDOW
+    };
+    let valid: bool8 = slot < 2 && limits.received +| length <= ceiling && limits.unreturned +| length <= WINDOW && limits.stream_debt[slot] +| length <= WINDOW;
+    match valid && slot < 2 {
+        true -> {
+            limits.received = limits.received +| length;
+            limits.unreturned = limits.unreturned +| length;
+            limits.stream_debt[slot] = limits.stream_debt[slot] +| length;
+        },
+        false -> {}
+    };
+    valid
 }

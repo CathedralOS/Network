@@ -24,6 +24,16 @@ Three private openings then present the original HttpOnly cookie.
 A redirect and a 2,049-byte Content-Type attempt to replace the cookie
 and remove HSTS. Both must leave the profile intact and the callback
 unopened. A successful tunnel rotates the cookie before the next page.
-The peer verifies the new value and another HSTS upgrade. The shared
-recipe checks eight loopback connections and all eight closes inside an isolated namespace. No browser or system credentials
-are used.
+The peer verifies the new value and another HSTS upgrade.
+The credentialed tunnel also exchanges 512 numbered, 4096-byte binary
+messages. Both sides check every byte of the 2 MiB echo. Node advertises
+1024 bytes of stream credit, checks split delivery and sends a text
+message during the first partial send. This exercises connection and
+stream updates, mask preservation and the crossed-message queue.
+
+Two final anonymous peers set the stream window to zero before opening.
+Neither may receive client DATA or trigger a delivery callback after
+Opened. One sends a single message and waits for the client deadline.
+The other sends two messages and must hit the one-message queue bound.
+The recipe checks ten loopback connections and all ten closes inside an
+isolated namespace. No browser or system credentials are used.

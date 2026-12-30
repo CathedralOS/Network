@@ -25,7 +25,8 @@ adapter has no name resolution or contact authority. It never redials.
   bytes are sent before verification and protocol agreement.
 - Supply 1–4608 DNS or 1–8704 HTTP request bytes and a future deadline in
   milliseconds on the `channel.now()` clock. TLS wire traffic is limited
-  to 512 KiB per direction. The caller bounds framing and response data.
+  to 512 KiB per direction except for the interactive HTTP/2 entry
+  below. The caller bounds framing and response data.
   The deadline cannot interrupt an in-progress native call or decoder.
 
 ## Decoder contract
@@ -50,9 +51,12 @@ Both support independent peers and socket lifetime checks.
 requires TLS 1.3 and exactly `h2` via ALPN. The initial write is a
 connection preface and SETTINGS. The [isolated lab](../../tests/wss2/)
 checks single and concurrent tunnels and rejects legacy negotiation.
-The [browser adapter](../wss_browser/http2/) uses `http2_profile` to
+The [browser adapter](../wss_browser/http2/) uses `http2_interactive` to
 borrow the active profile and its immutable request ticket across the
 same driver. Only the selected protocol receiver gets these arguments.
+This entry allows 32 MiB of encrypted traffic per direction for
+renewable streams. The `http2` and `http2_profile` entries retain
+the original 512 KiB ceiling.
 
 [Broker sessions](../mqtt/) use the same handshake, memory BIOs, trust
 policy, direction budgets and closure path. Only the `mqtt` entry point
