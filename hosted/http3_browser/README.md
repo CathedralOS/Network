@@ -83,7 +83,9 @@ Use [group.resources](group.omg) after binding a page to this origin.
 Supply the same arguments as `visit`, replacing the final Resource with
 a mutable slice of one to eight slots. All addresses are checked before
 binding UDP. One private QUIC connection carries the entire group.
-Every stream sees the same pre-dispatch cookie and HSTS state.
+Every stream sees the same pre-dispatch cookie and HSTS state, including
+requests that wait for the peer to grant additional stream credit.
+The nginx tests exercise both 128 and one concurrent request stream.
 
 The provider stages at most eight 64 KiB encoded bodies and eight
 64 KiB decoded bodies in order of input slots. It validates all responses before

@@ -4,13 +4,18 @@ OMEGA ?= omega
 NGINX_BIN ?= nginx
 BROTLI ?= brotli
 PIGZ ?= pigz
-.PHONY: check trace
+.PHONY: check trace peers
 check:
 	timeout 180 $(OMEGA) --check --verify tests/http3_browser/build.omg </dev/null
 	timeout 180 $(OMEGA) build --build-dir build/http3_browser tests/http3_browser/build.omg </dev/null
+	$(MAKE) -f tests/http3_browser/Makefile peers CREDIT=128 STREAM_IDS="$(STREAM_IDS)" TRACE="$(TRACE)"
+	$(MAKE) -f tests/http3_browser/Makefile peers CREDIT=1 STREAM_IDS="$(STREAM_IDS)" TRACE="$(TRACE)"
+
+peers:
 	@umask 077; d=$$(mktemp -d "$$PWD/build/http3_browser/peer.XXXXXXXX"); pid=""; \
 	  cleanup() { if [[ -n $$pid ]]; then kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; fi; rm -rf "$$d"; }; \
 	  trap cleanup EXIT; cp tests/http3_browser/{peer.conf,expected.txt,resources.txt,content.txt,document.awk} "$$d"; cd "$$d"; \
+	  sed -i '/^http {/a\    http3_max_concurrent_streams $(CREDIT);' peer.conf; \
 	  if [[ -n "$(STREAM_IDS)" ]]; then sed -i 's/^error_log stderr;/error_log quic-debug.log debug;/' peer.conf; fi; \
 	  mkdir -p public/data; printf '%065536d' 1 | gzip -nc >public/data/gzip; \
 	  for name in over wire double; do cp public/data/gzip "public/data/$$name"; done; \
