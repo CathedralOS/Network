@@ -1,0 +1,252 @@
+// Sorted merge, one lookahead per source. Files are assumed to share an
+// epoch after signed interface offsets. Never silently reorder a source.
+use source.omg as src;
+use stream.omg;
+use cli.omg;
+use linux.omg;
+use {network_pcapng}/order.omg;
+use {network_pcapng}/writer.omg;
+use {network_pcap}/record.omg as rec;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/console/stderr.omg;
+
+data Inputs {
+    sources: [|src|::Source; 32];
+    count: u64;
+    finished: u64;
+}
+
+machine initialize(
+    inputs: @mutable Inputs,
+    catalog: @mutable |src|::Catalog
+) -> i32
+    reaches |io|::ProcessArguments + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemNamespaceMutation + |io|::StandardInput
+    blocks?
+    terminates?
+{
+    let index: u64 = inputs.count;
+    mutable path: [u8; 4096];
+    let size: u64 = |cli|::argument(index +| 2, @mutable path[..]);
+    let result: i32 = match {
+        size == |cli|::END && index > 0 -> 0,
+        size == 0 || size >= 4096 -> 2,
+        index >= 32 -> 4,
+        _ -> {
+            let fd: i32 = blocks? |linux|::open(@path, false);
+            match fd >= 0 {
+                true -> {
+                    inputs.sources[index].fd = fd;
+                    inputs.sources[index].number = index + 1;
+                    inputs.count = index + 1;
+                    let code: i32 = blocks? |src|::advance(@mutable inputs.sources[index], catalog);
+                    match code == 0 && !inputs.sources[index].ready {
+                        true -> {
+                            inputs.finished = inputs.finished +| 1;
+                        },
+                        false -> {}
+                    };
+                    match code == 0 {
+                        true -> 1,
+                        false -> code
+                    }
+                },
+                false -> 3
+            }
+        }
+    };
+    transition {
+        result == 1 -> blocks? initialize(inputs, catalog),
+        _ -> result
+    }
+}
+
+machine close_inputs(
+    inputs: @Inputs,
+    i: u64,
+    ok: bool8
+) -> bool8
+    blocks?
+    terminates by 32u64 -| i
+{
+    let done: bool8 = match i < 32 && i < inputs.count {
+        true -> |linux|::Paths::close(inputs.sources[i].fd) == 0,
+        false -> true
+    };
+    transition {
+        i >= 32 || i >= inputs.count -> ok,
+        _ -> blocks? close_inputs(inputs, i + 1, done && ok)
+    }
+}
+
+// A later input wins an exact tie, as in mergecap. Within one file,
+// advance only after the previous packet has reached the output.
+machine choose(
+    inputs: @Inputs,
+    index: u64,
+    prior: u64
+) -> u64
+    terminates by 32u64 -| index
+{
+    let best: u64 = match {
+        index >= 32 || index >= inputs.count || !inputs.sources[index].ready -> prior,
+        prior < 32 && |order|::earlier(@inputs.sources[prior].clock, @inputs.sources[index].clock) -> prior,
+        _ -> index
+    };
+    transition {
+        index >= 32 || index >= inputs.count -> best,
+        _ -> choose(inputs, index + 1, best)
+    }
+}
+
+machine describe(
+    writer: @mutable |writer|::Writer,
+    catalog: @|src|::Catalog
+) -> i32
+    reaches |files|::FilesystemContentWrite + |io|::StandardOutput + |io|::StandardError
+    blocks?
+    terminates?
+{
+    let id: u64 = writer.count;
+    let code: i32 = match {
+        id >= catalog.count -> 0,
+        id >= 32 -> 4,
+        _ -> {
+            let origin: |src|::Origin = catalog.entries[id];
+            mutable data_out: [u8; 44];
+            let n: u64 = |writer|::describe(writer, @mutable data_out[..], origin.info);
+            let ok: bool8 = match n == 44 {
+                true -> blocks? |linux|::send(1, @data_out[..]),
+                false -> false
+            };
+            match ok {
+                true -> {
+                    |stderr|::ErrorConsole::write("{\"kind\":\"interface\",\"output\":");
+                    |cli|::number(id);
+                    |stderr|::ErrorConsole::write(",\"input\":");
+                    |cli|::number(origin.file);
+                    |stderr|::ErrorConsole::write(",\"section\":");
+                    |cli|::number(origin.section);
+                    |stderr|::ErrorConsole::write(",\"interface\":");
+                    |cli|::number(origin.id);
+                    |stderr|::ErrorConsole::write_line("}");
+                    1
+                },
+                false -> 7
+            }
+        }
+    };
+    transition {
+        code == 1 && writer.count > id -> blocks? describe(writer, catalog),
+        code == 1 -> 4,
+        _ -> code
+    }
+}
+
+machine emit(
+    s: @|src|::Source,
+    writer: @|writer|::Writer,
+    block: @mutable [u8; 98336],
+    session: @mutable |stream|::Session
+) -> i32
+    reaches |files|::FilesystemContentWrite + |io|::StandardOutput
+    blocks?
+{
+    let packet: |rec|::Record = s.packet;
+    let start: u64 = packet.offset -| s.base;
+    let end: u64 = start +| packet.captured;
+    let id: u64 = packet.interface_id;
+    let code: i32 = match {
+        packet.offset < s.base || end > s.used || start > end || end > 98304 || id >= 32 -> 5,
+        _ -> {
+            let n: u64 = |writer|::packet(writer, @mutable block[..], s.ids[id], packet.timestamp, packet.original, @s.bytes[start..end]);
+            let ok: bool8 = match n > 0 && n <= 98336 {
+                true -> blocks? |linux|::send(1, @block[..n]),
+                false -> false
+            };
+            match ok {
+                true -> {
+                    session.packets = session.packets +| 1;
+                    session.bytes = session.bytes +| n;
+                    0
+                },
+                false -> 7
+            }
+        }
+    };
+    code
+}
+
+machine ordered(
+    inputs: @mutable Inputs,
+    catalog: @mutable |src|::Catalog,
+    writer: @mutable |writer|::Writer,
+    block: @mutable [u8; 98336],
+    session: @mutable |stream|::Session
+) -> i32
+    reaches |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |io|::StandardOutput + |io|::StandardInput
+    blocks?
+    terminates?
+{
+    let index: u64 = choose(inputs, 0, 32);
+    let metadata: i32 = blocks? describe(writer, catalog);
+    let code: i32 = match {
+        metadata != 0 -> metadata,
+        index >= 32 -> 0,
+        _ -> {
+            let out: i32 = blocks? emit(@inputs.sources[index], writer, block, session);
+            let result: i32 = match out == 0 {
+                true -> blocks? |src|::advance(@mutable inputs.sources[index], catalog),
+                false -> out
+            };
+            match result != 0 {
+                true -> result,
+                false -> {
+                    match !inputs.sources[index].ready {
+                        true -> {
+                            inputs.finished = inputs.finished +| 1;
+                        },
+                        false -> {}
+                    };
+                    1
+                }
+            }
+        }
+    };
+    transition {
+        code == 1 -> blocks? ordered(inputs, catalog, writer, block, session),
+        _ -> code
+    }
+}
+
+machine run(
+    session: @mutable |stream|::Session
+) -> i32
+    reaches |io|::ProcessArguments + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemNamespaceMutation + |io|::StandardOutput + |io|::StandardInput
+    blocks?
+    terminates?
+{
+    mutable inputs: Inputs;
+    mutable catalog: |src|::Catalog;
+    let ready: i32 = blocks? initialize(@mutable inputs, @mutable catalog);
+    let result: i32 = match ready == 0 {
+        true -> {
+            mutable writer: |writer|::Writer;
+            mutable block: [u8; 98336];
+            mutable h: [u8; 28];
+            let n: u64 = |writer|::section(@mutable writer, @mutable h[..], true);
+            let sent: bool8 = blocks? |linux|::send(1, @h[..]);
+            match n == 28 && sent {
+                true -> blocks? ordered(@mutable inputs, @mutable catalog, @mutable writer, @mutable block, session),
+                false -> 7
+            }
+        },
+        false -> ready
+    };
+    let closed: bool8 = blocks? close_inputs(@inputs, 0, true);
+    session.inputs = inputs.finished;
+    transition {
+        result == 0 && !closed -> 3,
+        _ -> result
+    }
+}

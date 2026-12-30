@@ -124,3 +124,43 @@ series: mixed-input
 	    $(INSPECT) /dev/stdin --tsv tcp.src_port,udp.dst_port --where 'tcp.dst_port=38082 || dns.id' >build/joined.tsv; \
 	  test "$$(wc -l <build/joined.tsv)" = 327681; \
 	  $(INSPECT) build/mixed.pcap --tsv tcp.src_port,udp.dst_port --where 'tcp.dst_port=38082 || dns.id' | cmp - build/joined.tsv
+
+# Repeat the equal-time packet in each of three sorted fixtures, retaining
+# the original section headers, earlier packets and later packets.
+ORDERED := build/ordered
+define repeat_tie
+	head -c $(2) $(1) >$(ORDERED)/$(4)
+	dd if=$(1) bs=1 skip=$(2) count=$(3) status=none >$(ORDERED)/record
+	@for round in {1..15}; do \
+	  cat $(ORDERED)/record $(ORDERED)/record >$(ORDERED)/next; mv $(ORDERED)/next $(ORDERED)/record; \
+	done
+	cat $(ORDERED)/record >>$(ORDERED)/$(4)
+	tail -c +$$((1 + $(2) + $(3))) $(1) >>$(ORDERED)/$(4)
+endef
+
+.PHONY: ordered
+ordered: programs
+	$(MAKE) -f tools/segments/Makefile build
+	mkdir -p $(ORDERED)
+	$(call repeat_tie,tools/capture/selected.pcap,24,62,micro.pcap)
+	$(call repeat_tie,tools/segments/fixtures/nano.pcap,72,48,nano.pcap)
+	$(call repeat_tie,tools/segments/fixtures/clocks.pcapng,180,64,clocks.pcapng)
+	@files=($(ORDERED)/{micro.pcap,nano.pcap,clocks.pcapng} tests/differential/links.pcapng); \
+	  for run in {1..3}; do \
+	    timeout 120 $(TIME) -f 'merge %e %U %S %M' -o $(ORDERED)/merge-$$run.time \
+	      build/segments/segments merge "$${files[@]}" >$(ORDERED)/actual.pcapng 2>$(ORDERED)/map; \
+	    cat $(ORDERED)/merge-$$run.time; \
+	    timeout 120 $(TIME) -f 'mergecap %e %U %S %M' -o $(ORDERED)/reference-$$run.time \
+	      $(MERGECAP) -I none -F pcapng -w $(ORDERED)/expected.pcapng "$${files[@]}"; \
+	    cat $(ORDERED)/reference-$$run.time; \
+	  done
+	jq -es 'length==10 and .[9].inputs==4 and .[9].packets==98318' $(ORDERED)/map
+	for name in expected actual; do \
+	  timeout 120 $(TSHARK) -n -r $(ORDERED)/$$name.pcapng -T fields -e frame.interface_id -e frame.time_epoch -e frame.len -e frame.cap_len -e frame.encap_type >$(ORDERED)/$$name.tsv; \
+	  timeout 120 $(TSHARK) -n -r $(ORDERED)/$$name.pcapng -x >$(ORDERED)/$$name.raw; \
+	  $(INSPECT) $(ORDERED)/$$name.pcapng --tsv udp.src_port,udp.dst_port >$(ORDERED)/$$name.ports; \
+	done
+	test "$$(wc -l <$(ORDERED)/actual.tsv)" = 98318
+	cmp $(ORDERED)/expected.tsv $(ORDERED)/actual.tsv
+	cmp $(ORDERED)/expected.raw $(ORDERED)/actual.raw
+	cmp $(ORDERED)/expected.ports $(ORDERED)/actual.ports

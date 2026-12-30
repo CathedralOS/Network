@@ -54,6 +54,7 @@ make -f tests/peers/Makefile
 | `make -f tests/hsts/Makefile` | curl and Omega learn from the same TLS response and upgrade a child domain. |
 | `make -f tests/websocket/Makefile` | websocketd independently checks the upgrade, fragmented echo, ping and shutdown. |
 | `make -f tools/capture/Makefile check` | libpcap selects synthetic packets. Includes live-pipe rotation, replay, short input, output failure and invalid arguments. |
+| `make -f tools/segments/Makefile compare` | TShark and mergecap check timestamp order, per-interface metadata and payload bytes across PCAP and PCAPNG. |
 | `make inspect && make -f tests/differential/Makefile` | [TShark, editcap and jq](../tests/differential/) compare fields, trees, timestamps, filters, stream bytes, application units and protocol hierarchies. |
 
 ## Additional fixtures
@@ -84,7 +85,8 @@ Use trusted dependencies. Do not substitute a live public peer.
   with mergecap, TShark and GNU time. See the benchmark for session resets
   and the default-settings timeout on artificial repetition.
 - [Multi-file replay](../tools/segments/) uses `make -f benchmarks/capture/Makefile series`
-  with mergecap and GNU time. The delayed pipe experiment uses
+  with mergecap and GNU time. The `ordered` target adds TShark and checks a
+  three-way tie across 98,304 packets. The delayed pipe experiment uses
   `make -f tools/capture/Makefile pressure` on Linux.
 - [Linux routed HTTP](../tests/tcp_linux/) requires a disposable network
   namespace with TAP. Run the static example, then use `ASSIGN=1` with

@@ -1,4 +1,4 @@
-# Rotate and replay classic PCAP
+# Rotate, replay and merge packet captures
 
 `segments` is an optional Linux x86-64 tool. It uses explicit local paths,
 standard input and output. It never opens a capture device. The [capture
@@ -67,7 +67,55 @@ length, link flags and reserved words. The output preserves every record
 and drops duplicate global headers. There is no timestamp sorting, gap
 detection, format conversion or directory polling. Use explicit file lists
 for subsets. Packets are renumbered by the downstream reader in replay
-order. PCAPNG inputs are outside the scope of this classic PCAP tool.
+order. Use `join` to restore one continuous classic PCAP from rotated files.
+
+## Timestamp merge
+
+`segments merge FILE...` merges sorted classic PCAP and PCAPNG inputs into
+one little-endian PCAPNG section on stdout. For example, inspect a
+microsecond recording alongside a nanosecond recording and two interfaces
+using different clocks.
+
+```sh
+build/segments/segments merge tools/capture/selected.pcap \
+  tools/segments/fixtures/nano.pcap tools/segments/fixtures/clocks.pcapng \
+  2>build/interfaces.jsonl |
+  build/capture/inspect/inspect /dev/stdin >build/merged.jsonl
+```
+
+Use local completed files. Each must have nondecreasing packet times,
+including across section boundaries. The merger assumes that clocks share
+an epoch after signed interface offsets. It cannot estimate skew or drift.
+The [exact comparison](../../capture/pcapng/order.omg) works with decimal
+and binary resolutions and keeps sub-nanosecond precision. Within an input,
+packets retain their original order. On an exact cross-input tie the later
+file argument wins, as in `mergecap -I none` on Wireshark 4.4.19.
+
+Each input interface gets a distinct output ID, even across different
+sections of one file or identical link types. The merger assigns IDs as
+it encounters interface descriptions, reading to the first packet of each
+file in argument order before emitting output. Stderr reports one JSON
+mapping per emitted interface. `input` is the one-based file argument,
+`section` and `interface` are zero-based in the input and `output` is
+the zero-based ID in the new section. For example,
+
+```json
+{"kind":"interface","output":3,"input":3,"section":0,"interface":1}
+```
+
+The normalized capture keeps each interface's link type, snap length,
+timestamp resolution and signed seconds offset, plus packet ticks, lengths
+and bytes. It discards original file offsets, section metadata, optional
+packet fields, interface names, comments and unrecognized blocks or options.
+Keep the original captures and mapping for provenance. Classic PCAP link
+flags are refused. Simple Packet Blocks lack timestamps and are refused.
+
+[source.omg](source.omg) maintains a 96 KiB window for each of up to 32
+inputs. Each whole input record or block must fit the window, including
+all headers and options. [merge.omg](merge.omg) holds one packet per
+input and up to 32 distinct interfaces in total. It scans only the current
+heads. A late error can leave a valid prefix, including already emitted
+packets when a later timestamp decreases. Always check the exit code.
 
 ## Outcomes and checks
 
@@ -81,10 +129,12 @@ terminate the process before reporting. Check all pipeline statuses.
 | 0 | All inputs processed |
 | 2 | Invalid arguments |
 | 3 | Open, read or input close failed |
-| 4 | Record, input count or file budget exceeded |
-| 5 | Invalid or incomplete classic PCAP |
-| 6 | Incompatible global header |
+| 4 | Record, interface, input count or file budget exceeded |
+| 5 | Invalid or incomplete capture |
+| 6 | Incompatible global header or unsupported capture feature |
 | 7 | Output creation, write, close or publication failed |
+| 8 | Untimed packet in timestamp merge |
+| 9 | Decreasing input times in timestamp merge |
 
 [main.omg](main.omg) owns arguments and process status. [stream.omg](stream.omg)
 keeps the bounded read window, batches and segment lifecycle.
@@ -96,3 +146,8 @@ Run `make -f tools/segments/Makefile check` for pure comparisons, a live
 FIFO, collisions, truncation, incompatible headers and resource limits.
 Run `make -f benchmarks/capture/Makefile series` to [compare file-order
 replay](../../benchmarks/capture/) with mergecap on 128 segments.
+For timestamp ordering, `make -f tools/segments/Makefile compare` compares
+timestamps, encapsulations, interface IDs, lengths and complete packet
+bytes against mergecap and TShark. The [fixtures](fixtures/) exercise
+microsecond, nanosecond and binary clocks. A larger workload runs with
+`make -f benchmarks/capture/Makefile ordered`.
