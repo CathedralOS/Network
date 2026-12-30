@@ -164,7 +164,9 @@ build/inspect/inspect "$file" --follow 1 --object 2 >build/body.bin
 bodies and error statuses. Numbers start at one. Request offsets refer to
 direction A and response offsets to B. The exclusive end includes wire
 framing. Length and part count describe payload bytes only. The catalog
-omits names and header values. Use only authorized inputs.
+omits names and raw header values. When Content-Encoding is present,
+`content_encoding` reports gzip, deflate, br, identity, unsupported or
+conflict. Use only authorized inputs.
 
 **`--object N` exports unredacted, untrusted bytes to standard output.**
 Choose the output path yourself. Never run an exported object. This removes
@@ -173,6 +175,33 @@ complete SYN-to-FIN coverage in both directions and successful parsing of
 the entire [exchange](../../analysis/streams/#complete-http-objects).
 A late hole disqualifies even the first response. A failed write can
 leave partial output. Always check the exit status.
+
+### Decode a stored representation
+
+Use the optional Linux x86-64 build for gzip, zlib-wrapped deflate or
+Brotli. Install libdeflate0 and libbrotli1. The ordinary inspector still
+runs without either provider.
+
+```sh
+omega build --build-dir build/decoded tools/inspect/decoded.omg
+file=tools/inspect/fixtures/encoded-http2.pcap
+build/decoded/inspect_decoded "$file" --follow 1 --http2 --objects
+build/decoded/inspect_decoded "$file" --follow 1 --http2 --decoded 3 >build/body.bin
+```
+
+For HTTP/1.1 omit `--http2`. The selected output is still untrusted.
+`--decoded N` returns the original payload for identity or absent coding.
+It accepts one complete compressed stream up to 256 KiB and up to 256 KiB
+of output. It rejects concatenation, trailing junk, truncated streams,
+unsupported lists, duplicate declarations and coding in trailers. No
+decoded bytes are written until validation succeeds. A write failure
+can still leave a partial file. Use `--object N` to recover stored bytes
+even if the coding is unusable.
+
+[Both builds](plan.omg) use the same indexing code. The
+[standard build](build.omg) declines compression. The
+[optional build](decoded.omg) selects the [native provider](inflate.omg).
+Compare output with [TShark](../../tests/differential/encoded.md).
 
 ## Exit codes
 
@@ -188,6 +217,9 @@ leave partial output. Always check the exit status.
 | 9 | Requested binary TCP direction lacks complete, consistent sequence evidence |
 | 10 | Unsupported, malformed or unpaired HTTP object stream |
 | 11 | Requested object number absent from this exchange |
+| 15 | Compressed output requested from the build without a decoder |
+| 16 | Unsupported or conflicting content coding |
+| 17 | Invalid or incomplete compressed representation |
 
 Diagnostics go to standard error. A late error can leave earlier complete lines on standard output. Check the process exit code before treating a result as complete.
 

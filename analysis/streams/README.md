@@ -102,6 +102,13 @@ An upgrade, successful CONNECT, extra bytes, unsupported syntax, missing
 response or capacity failure rejects the catalog. The [CLI](../../tools/inspect/#http-response-objects)
 lists lengths and byte ranges or exports one body by number.
 
+[Content coding](coding.omg) classifies the final response headers.
+HTTP/1.1 uses wire spans and HTTP/2 uses the decoded HPACK fields.
+Informational responses do not set the coding. A duplicate header or
+a declaration in trailers marks the coding as conflicting. The catalog
+still retains the original parts. The [optional CLI provider](../../tools/inspect/#decode-a-stored-representation)
+owns expansion and its separate resource limits.
+
 For MQTT pass `decode::MQTT`. The client direction starts at CONNECT
 and the server at CONNACK. Each Item carries numeric MQTT metadata and
 ranges relative to the start of that control packet. Only the outer

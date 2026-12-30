@@ -31,6 +31,7 @@ check: resolver
 	$(MAKE) -f tools/segments/Makefile compare
 	$(MAKE) inspect
 	$(MAKE) -f tests/differential/Makefile
+	$(MAKE) -f tests/differential/encoded.mk
 	$(MAKE) -f examples/simulation/Makefile compare
 
 resolver:
