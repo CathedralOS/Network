@@ -1,0 +1,293 @@
+// Facts refer to half-open byte spans in a single captured frame.
+// A status describes interpretation. It never grants permission to deliver.
+use {network_ethernet}/wire.omg as eth;
+use {network_ipv4}/wire.omg as ip;
+use {network_udp}/wire.omg as udp;
+use {network_dns}/wire.omg as dns;
+use {network_internet}/bytes.omg as be;
+
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+public const UNSUPPORTED: u8 = 4;
+public const FRAGMENT: u8 = 5;
+public const LIMIT: u8 = 6;
+
+public data Field [copy] {
+    id: u16;
+    offset: u64;
+    length: u64;
+    value: u64;
+}
+
+public data Report {
+    status: u8;
+    captured: u64;
+    original: u64;
+    count: u64;
+    fields: [Field; 48];
+    overflow: bool8;
+    dns_by_port: bool8;
+    dns_offset: u64;
+    dns_length: u64;
+}
+
+public machine name(
+    id: u16
+) -> @[u8] {
+    transition id {
+        1 -> "eth.dst",
+        2 -> "eth.src",
+        3 -> "eth.type",
+        4 -> "vlan.tci",
+        10 -> "ipv4.src",
+        11 -> "ipv4.dst",
+        12 -> "ipv4.length",
+        13 -> "ipv4.ttl",
+        14 -> "ipv4.protocol",
+        15 -> "ipv4.checksum",
+        16 -> "ipv4.checksum_valid",
+        17 -> "ipv4.fragment_offset",
+        20 -> "udp.src_port",
+        21 -> "udp.dst_port",
+        22 -> "udp.length",
+        23 -> "udp.checksum",
+        24 -> "udp.checksum_status",
+        30 -> "dns.id",
+        31 -> "dns.flags",
+        32 -> "dns.questions",
+        33 -> "dns.answers",
+        34 -> "dns.qtype",
+        35 -> "dns.qclass",
+        36 -> "dns.answer.type",
+        37 -> "dns.answer.ttl",
+        38 -> "dns.answer.a",
+        _ -> "unknown"
+    }
+}
+
+machine add(
+    r: @mutable Report,
+    id: u16,
+    pos: u64,
+    len: u64,
+    value: u64
+) {
+    let i: u64 = r.count;
+    match i < 48 && pos <= r.captured && len <= r.captured - pos {
+        true -> {
+            r.fields[i] = Field { id: id, offset: pos, length: len, value: value };
+            r.count = i + 1;
+        },
+        false -> {
+            r.overflow = true;
+        }
+    };
+}
+
+public machine inspect(
+    bytes: @[u8],
+    link_type: u64,
+    original: u64
+) -> Report {
+    mutable r: Report;
+    r.captured = bytes.length;
+    r.original = original;
+    let status: u8 = match {
+        original < bytes.length -> INVALID,
+        bytes.length > 262144 -> LIMIT,
+        link_type == 1 -> ethernet(@mutable r, bytes),
+        link_type == 228 -> ipv4(@mutable r, bytes, 0),
+        _ -> UNSUPPORTED
+    };
+    r.status = match {
+        r.overflow -> LIMIT,
+        status == SHORT && original == bytes.length -> INVALID,
+        status == OK && original > bytes.length -> SHORT,
+        _ -> status
+    };
+    move r
+}
+
+machine ethernet(
+    r: @mutable Report,
+    bytes: @[u8]
+) -> u8
+    requires bytes.length <= 262144
+{
+    let e: |eth|::View = |eth|::decode(bytes);
+    let n: u64 = e.header_length;
+    match bytes.length >= 14 {
+        true -> {
+            add(r, 1, 0, 6, e.destination);
+            add(r, 2, 6, 6, e.source);
+        },
+        false -> {}
+    };
+    let status: u8 = match {
+        e.status != |eth|::OK -> e.status,
+        n < 14 || n > bytes.length -> INVALID,
+        _ -> {
+            match e.tag_count > 0 {
+                true -> add(r, 4, 14, 2, e.outer_tci as u64),
+                false -> {}
+            };
+            match e.tag_count > 1 {
+                true -> add(r, 4, 18, 2, e.inner_tci as u64),
+                false -> {}
+            };
+            add(r, 3, n - 2, 2, e.ether_type as u64);
+            match e.ether_type == 0x0800 {
+                true -> ipv4(r, @bytes[n..bytes.length], n),
+                false -> UNSUPPORTED
+            }
+        }
+    };
+    status
+}
+
+machine ipv4(
+    r: @mutable Report,
+    bytes: @[u8],
+    base: u64
+) -> u8
+    requires base <= 262144 && bytes.length <= 262144
+{
+    let v: |ip|::View = |ip|::decode(bytes);
+    let end: u64 = match v.total_length < bytes.length {
+        true -> v.total_length,
+        false -> bytes.length
+    };
+    let n: u64 = v.header_length;
+    match bytes.length >= 20 {
+        true -> {
+            add(r, 10, base + 12, 4, v.source as u64);
+            add(r, 11, base + 16, 4, v.destination as u64);
+            add(r, 12, base + 2, 2, v.total_length);
+            add(r, 13, base + 8, 1, v.ttl as u64);
+            add(r, 14, base + 9, 1, v.protocol as u64);
+            add(r, 15, base + 10, 2, v.checksum as u64);
+            add(r, 17, base + 6, 2, v.fragment_offset as u64);
+            match n >= 20 && n <= bytes.length && v.status != |ip|::INVALID {
+                true ->
+                    add(
+                        r,
+                        16,
+                        base,
+                        n,
+                        match v.checksum_valid {
+                            true -> 1,
+                            false -> 0
+                        }
+                    ),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        v.status == |ip|::INVALID -> INVALID,
+        n > end || end > bytes.length || n < 20 -> SHORT,
+        v.fragmented -> FRAGMENT,
+        v.protocol != 17 -> UNSUPPORTED,
+        _ -> datagram(r, @bytes[n..end], base + n, v.total_length - n, v.source, v.destination)
+    }
+}
+
+machine datagram(
+    r: @mutable Report,
+    bytes: @[u8],
+    base: u64,
+    declared: u64,
+    src: u32,
+    dst: u32
+) -> u8
+    requires base <= 524288 && bytes.length <= 262144
+{
+    let u: |udp|::View = |udp|::decode(bytes);
+    let end: u64 = match u.total_length < bytes.length {
+        true -> u.total_length,
+        false -> bytes.length
+    };
+    match bytes.length >= 8 {
+        true -> {
+            add(r, 20, base, 2, u.source_port as u64);
+            add(r, 21, base + 2, 2, u.destination_port as u64);
+            add(r, 22, base + 4, 2, u.total_length);
+            add(r, 23, base + 6, 2, u.checksum as u64);
+            add(r, 24, base + 6, 2, |udp|::verify_ipv4(bytes, src, dst) as u64);
+        },
+        false -> {}
+    };
+    transition {
+        declared < 8 || u.status == |udp|::INVALID || u.total_length > declared -> INVALID,
+        end < 8 || end > bytes.length -> SHORT,
+        u.source_port != 53 && u.destination_port != 53 -> u.status,
+        _ -> domain(r, @bytes[8..end], base + 8)
+    }
+}
+
+machine domain(
+    r: @mutable Report,
+    bytes: @[u8],
+    base: u64
+) -> u8
+    requires base <= 524296 && bytes.length <= 262144
+{
+    r.dns_by_port = true;
+    r.dns_offset = base;
+    r.dns_length = bytes.length;
+    let m: |dns|::Message = |dns|::inspect(bytes);
+    match bytes.length >= 12 {
+        true -> {
+            add(r, 30, base, 2, m.id as u64);
+            add(r, 31, base + 2, 2, m.flags as u64);
+            add(r, 32, base + 4, 2, m.questions as u64);
+            add(r, 33, base + 6, 2, m.answers as u64);
+        },
+        false -> {}
+    };
+    let n: u64 = m.question_end;
+    match m.status == |dns|::OK && m.questions > 0 && n >= 4 && n <= bytes.length {
+        true -> {
+            add(r, 34, base + n - 4, 2, m.kind as u64);
+            add(r, 35, base + n - 2, 2, m.class_code as u64);
+        },
+        false -> {}
+    };
+    transition {
+        m.status == |dns|::LIMIT -> LIMIT,
+        m.status != |dns|::OK -> m.status,
+        m.questions > 1 -> UNSUPPORTED,
+        m.answers == 0 -> OK,
+        _ -> answer(r, bytes, base, n)
+    }
+}
+
+machine answer(
+    r: @mutable Report,
+    bytes: @[u8],
+    base: u64,
+    at: u64
+) -> u8
+    requires base <= 524296 && bytes.length <= 262144
+{
+    let a: |dns|::Record = |dns|::record(bytes, at);
+    let p: u64 = a.data_offset;
+    let offset: u64 = a.owner_end;
+    let status: u8 = match {
+        a.status == |dns|::LIMIT -> LIMIT,
+        a.status != |dns|::OK -> a.status,
+        offset > bytes.length || p > bytes.length -> INVALID,
+        _ -> {
+            add(r, 36, base + offset, 2, a.kind as u64);
+            add(r, 37, base + offset + 4, 4, a.ttl as u64);
+            match a.kind == 1 && a.class_code == 1 && a.data_length == 4 && 4 <= bytes.length - p {
+                true -> add(r, 38, base + p, 4, |be|::dword(bytes, p) as u64),
+                false -> {}
+            };
+            OK
+        }
+    };
+    status
+}
