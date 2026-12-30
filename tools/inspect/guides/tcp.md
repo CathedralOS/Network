@@ -19,7 +19,7 @@ build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1
 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 --hex
 ```
 
-`--conversations` groups observed TCP and UDP traffic across the entire capture. Each JSON row identifies one [conversation](../../../analysis/conversations/) by its first packet number. Endpoints A and B are the first sender and recipient. IP addresses use two unsigned decimal strings in network order, with IPv4 in the low word. The VLAN stack encodes tag count, outer VLAN ID and inner VLAN ID at bit offsets 24, 12 and 0. Counts per sender include retransmissions. Captured and original sizes refer to frames, payload to captured transport data. The final summary reports skipped packets and packets excluded by the 4096-conversation bound. Check these counts for incomplete coverage.
+`--conversations` groups observed TCP and UDP traffic across the entire capture. Each JSON row identifies one [conversation](../../../analysis/conversations/) by its first packet number. Endpoints A and B are the first sender and recipient. IP addresses use two unsigned decimal strings in network order, with IPv4 in the low word. The VLAN stack encodes tag count, outer VLAN ID and inner VLAN ID at bit offsets 24, 12 and 0. Counts per sender include retransmissions. Captured and original sizes refer to frames, payload to captured transport data. The final summary reports skipped packets and packets excluded by the conversation limit. Check these counts for incomplete coverage.
 
 With `--conversations --where EXPR`, one matching packet selects the whole
 conversation. Both directions, timing, and `first` and `last` cover every
@@ -28,6 +28,23 @@ tracked packet so you can use `first` for follow. `first_match`,
 counts selected conversations and matching retained packets separately
 from `tracked_conversations`, skipped and limited packets. Filtering does
 not increase the table budget.
+
+Use `--capacity N` before `--where` to change the listing's limit from
+4096 to any count from 1 through 1048576. For example, the following
+command keeps identities for 131072 TCP or UDP conversations and lists
+those with a packet from the second endpoint.
+
+```sh
+build/inspect/inspect sample.pcapng --conversations --capacity 131072 --where 'flow.reverse=true'
+```
+
+The listing allocates about 400 bytes per row on Linux x86-64. It
+accepts a pipe. A denied allocation exits 4 before reading input.
+An undersized table keeps earlier rows. Check `limited_packets` even
+after exit 0. A filter using a flow identity also returns exit 4 when
+identities were lost. The capacity applies to this listing and its own
+predicate. Other views have independent budgets. See the [comparison
+with TShark](../../../tests/benchmarks/capture/#high-cardinality-conversations).
 
 The `time` object records earliest and latest ticks, their span, and
 backward steps among timed packets. The clock uses capture resolution and
