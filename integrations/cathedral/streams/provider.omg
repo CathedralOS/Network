@@ -12,6 +12,7 @@ use {net}/control.omg;
 use {network_sockets}/model.omg;
 use {network_sockets}/service.omg as sockets;
 use {network_transport}/routed.omg;
+use {network_transport}/frame.omg;
 
 public data Permit [copy] {
     owner: u64;
@@ -164,7 +165,25 @@ public machine control_event(
     sequence: u32,
     now: u64
 ) -> bool8 {
-    let live: bool8 = authorized(endpoint, table, now);
+    mutable unused: |frame|::Frame;
+    control_with_reset(endpoint, table, service, op, sequence, now, false, @mutable unused)
+}
+
+// Only an accepted CLOSE can request a reset, and only while both
+// grants remain live. A missing route or neighbor still retires the
+// socket. Discard any prior output, including on refusal.
+public machine control_with_reset(
+    endpoint: @mutable Endpoint,
+    table: @|broker|::Broker,
+    service: @mutable |model|::Service,
+    op: u64,
+    sequence: u32,
+    now: u64,
+    reset_on_close: bool8,
+    out: @mutable |frame|::Frame
+) -> bool8 {
+    out.size = 0;
+    let live: bool8 = now >= service.now && authorized(endpoint, table, now);
     let port: u64 = (endpoint.permit.route.local_port as u64) +| endpoint.attempts;
     let ok: bool8 = match {
         !live -> false,
@@ -180,7 +199,14 @@ public machine control_event(
         op == |control|::CHECK -> endpoint.flow != 0 && endpoint.flow == endpoint.bound.flow && |binding|::active(table, @endpoint.bound),
         op == |control|::CLOSE && endpoint.flow != 0 && endpoint.bound.flow == 0 -> {
             abandon(endpoint);
-            _ = |sockets|::cancel(service, endpoint.permit.owner, endpoint.opened.handle);
+            match reset_on_close {
+                true -> {
+                    _ = |sockets|::abort(service, endpoint.permit.owner, endpoint.opened.handle, out, now);
+                },
+                false -> {
+                    _ = |sockets|::cancel(service, endpoint.permit.owner, endpoint.opened.handle);
+                }
+            };
             endpoint.closes = endpoint.closes +| 1;
             endpoint.flow = 0;
             endpoint.opened = |model|::Opened { .. };
@@ -331,12 +357,50 @@ public machine step(
 ) -> bool8
     blocks?
 {
+    mutable unused: |frame|::Frame;
+    blocks? turn(gate, endpoint, table, service, sequence, tick, now, false, @mutable unused)
+}
+
+// Consume the returned frame at most once on the permitted interface
+// before another turn. A final reset keeps the grants live for that
+// submission. The next turn retires them without accepting new input.
+public machine step_with_reset(
+    gate: @|kernel|::Gate,
+    endpoint: @mutable Endpoint,
+    table: @mutable |broker|::Broker,
+    service: @mutable |model|::Service,
+    sequence: u32,
+    tick: u64,
+    now: u64,
+    out: @mutable |frame|::Frame
+) -> bool8
+    blocks?
+{
+    blocks? turn(gate, endpoint, table, service, sequence, tick, now, true, out)
+}
+
+machine turn(
+    gate: @|kernel|::Gate,
+    endpoint: @mutable Endpoint,
+    table: @mutable |broker|::Broker,
+    service: @mutable |model|::Service,
+    sequence: u32,
+    tick: u64,
+    now: u64,
+    reset_on_close: bool8,
+    out: @mutable |frame|::Frame
+) -> bool8
+    blocks?
+{
+    out.size = 0;
     mutable page: |channel|::Message;
     let clock: u64 = |kernel|::Kernel::clock(gate);
-    let event: |conversation|::Event = match authorized(endpoint, table, now) {
-        true ->
+    let finishing: bool8 = endpoint.active && endpoint.flow == 0 && endpoint.attempts >= endpoint.permit.connections;
+    let event: |conversation|::Event = match {
+        finishing -> |conversation|::Event::Idle,
+        now >= service.now && authorized(endpoint, table, now) ->
             blocks? |conversation|::step(gate, endpoint.channel.receiver, endpoint.channel.sender, table, @mutable endpoint.bound, clock, tick, @mutable page),
-        false -> |conversation|::Event::Failed
+        _ -> |conversation|::Event::Failed
     };
     let waiting: u64 = endpoint.pending.flow;
     let received: bool8 = match event {
@@ -345,7 +409,7 @@ public machine step(
             endpoint.dropped = endpoint.dropped +| 1;
             true
         },
-        |conversation|::Event::Control { op, accepted } -> !accepted || control_event(endpoint, table, service, op, sequence, now),
+        |conversation|::Event::Control { op, accepted } -> !accepted || control_with_reset(endpoint, table, service, op, sequence, now, reset_on_close, out),
         |conversation|::Event::Message { flow } -> execute(endpoint, table, service, flow, @mutable page, now),
         _ -> false
     };
@@ -371,7 +435,7 @@ public machine step(
         @mutable page
     )));
     let done: bool8 = endpoint.flow == 0 && endpoint.attempts >= endpoint.permit.connections;
-    match endpoint.active && (!live || done) {
+    match endpoint.active && (!live || (done && out.size == 0)) {
         true -> {
             endpoint.last = |sockets|::account(service, endpoint.permit.owner, now);
             revoke(endpoint, table, service);

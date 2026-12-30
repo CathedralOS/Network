@@ -98,7 +98,7 @@ package smoke tap:
 	        else command -v iptables >/dev/null
 	        fi
 	    fi
-	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)"
+	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)"
 	fi
 	if test "$@" != package; then
 	    $(check_peers)

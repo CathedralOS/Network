@@ -10,7 +10,8 @@ To compare a second visit with a cold fetch, see the
 [private cache exercise](reload/). It uses the same two channels and
 checks conditional requests against nginx on both address families.
 To trace a relative Location from its original response to the next
-GET, use the [redirect exercise](redirects/).
+GET, use the [redirect exercise](redirects/). To notify the peer
+when the media reader cancels, see the [reset policy](reset/).
 
 ## Follow a request
 
@@ -22,7 +23,7 @@ GET, use the [redirect exercise](redirects/).
 | Reuse | [follow](consumer.omg) asks the [HTTP client](../../clients/http/) to close after the next accepted GET when one resource remains. No pipelining or replay after a write failure. A final body requires EOF. |
 | Pause | [resource](consumer.omg) begins an image GET, then holds off reads for 240 kernel ticks. The [Cathedral HTTP adapter](../../integrations/cathedral/http/) can finish the pending exchange with deferred reads or cancel it without consuming a byte of that response. |
 | Deliver | A single matching Content-Type and status 200 are required. [Chromatic](../chromatic/navigation/document.omg) matches the CSS selector and resolves the body foreground to `#224466`. Each SVG title must equal its own canonical URL. The poster also carries 8192 bytes of checked comment padding. |
-| Retire | The provider verifies both accounts, matches all deferred reads to a reply or timeout and revokes the grants. Cancellation retires only the selected flow. It does not send FIN or RST. |
+| Retire | The provider verifies both accounts, matches all deferred reads to a reply or timeout and revokes the grants. Cancellation retires only the selected flow. The default policy sends no FIN or RST. |
 
 ## The local fixture
 

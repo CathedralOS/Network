@@ -60,6 +60,32 @@ public machine run(
 ) -> Result
     blocks?
 {
+    blocks? serve(gate, device, channel, ipv6, end, false)
+}
+
+// Trusted policy choice made before either endpoint is attached.
+public machine run_with_reset(
+    gate: @|kernel|::Gate,
+    device: u64,
+    channel: |ipc|::Channel,
+    ipv6: bool8,
+    end: u64
+) -> Result
+    blocks?
+{
+    blocks? serve(gate, device, channel, ipv6, end, true)
+}
+
+machine serve(
+    gate: @|kernel|::Gate,
+    device: u64,
+    channel: |ipc|::Channel,
+    ipv6: bool8,
+    end: u64,
+    reset_on_close: bool8
+) -> Result
+    blocks?
+{
     mutable session: |broker|::Session;
     session.link.ipv6 = ipv6;
     session.link.idle.enabled = true;
@@ -77,7 +103,15 @@ public machine run(
         now
     );
     mutable visits: Visits;
+    visits.reset_on_close = reset_on_close;
     let done: bool8 = granted && (blocks? drive(gate, device, @mutable session, @mutable asset, @mutable page, @mutable visits, 500000));
+    match reset_on_close {
+        true -> {
+            let posted: [u64; 1] = [visits.resets];
+            |costs|::log(gate, "Network HTTP resets", @posted[..]);
+        },
+        false -> {}
+    };
     let counters: [u64; 7] = [
         session.link.idle.timers,
         session.link.idle.signals,
@@ -128,6 +162,8 @@ machine retired(
 }
 
 data Visits {
+    reset_on_close: bool8;
+    resets: u64;
     turns: u64;
     both: u64;
     waiting: u64;
@@ -147,6 +183,8 @@ machine replies(
 // The final account checks still report the failed session.
 machine visit(
     gate: @|kernel|::Gate,
+    device: u64,
+    visits: @mutable Visits,
     session: @mutable |broker|::Session,
     endpoint: @mutable |streams|::Endpoint,
     sequence: u32,
@@ -155,8 +193,30 @@ machine visit(
 ) -> bool8
     blocks?
 {
-    let ok: bool8 = !endpoint.active || (blocks? |streams|::step(gate, endpoint, @mutable session.broker, @mutable session.link.service, sequence, tick, now));
-    ok || !endpoint.active
+    mutable reset: |frame|::Frame;
+    let ok: bool8 = match {
+        !endpoint.active -> true,
+        !visits.reset_on_close -> blocks? |streams|::step(gate, endpoint, @mutable session.broker, @mutable session.link.service, sequence, tick, now),
+        _ -> blocks? |streams|::step_with_reset(gate, endpoint, @mutable session.broker, @mutable session.link.service, sequence, tick, now, @mutable reset)
+    };
+    let healthy: bool8 = match reset.size != 0 {
+        true -> {
+            // Submit once while the provider's grant is still live.
+            // Never queue this frame on a later turn or after expiry.
+            let current: u64 = |clock|::ms(|clock|::ticks(gate));
+            let sent: bool8 = ok && endpoint.active && current >= now && current < endpoint.permit.route.expires && current < session.link.expires
+                && (blocks? |pump|::output(gate, device, @mutable session.link, @mutable reset, current));
+            match sent {
+                true -> {
+                    visits.resets = visits.resets +| 1;
+                },
+                false -> {}
+            };
+            sent
+        },
+        false -> ok || !endpoint.active
+    };
+    healthy
 }
 
 machine drive(
@@ -186,8 +246,9 @@ machine drive(
     let asset_waiting: bool8 = asset.pending.flow != 0;
     let page_waiting: bool8 = page.pending.flow != 0;
     let prior: u64 = replies(asset) +| replies(page);
-    let first: bool8 = live && (blocks? visit(gate, session, asset, 0x33000000, tick, now));
-    let second: bool8 = first && (blocks? visit(gate, session, page, 0x44000000, tick, now));
+    let submitted: u64 = visits.resets;
+    let first: bool8 = live && (blocks? visit(gate, device, visits, session, asset, 0x33000000, tick, now));
+    let second: bool8 = first && (blocks? visit(gate, device, visits, session, page, 0x44000000, tick, now));
     let answered: bool8 = prior != replies(asset) +| replies(page);
     mutable frame: |frame|::Frame;
     let done: bool8 = !asset.active && !page.active;
@@ -221,7 +282,7 @@ machine drive(
     };
     // A received frame, transmitted frame or accepted command can make
     // more work ready. Otherwise sleep until either channel or one tick.
-    let work: bool8 = answered || incoming.received || frame.size > 0 || asset.requests != asset_commands || page.requests != page_commands;
+    let work: bool8 = submitted != visits.resets || answered || incoming.received || frame.size > 0 || asset.requests != asset_commands || page.requests != page_commands;
     let next: bool8 = healthy && (
         done || work || (
             blocks? |idle|::pause(

@@ -12,6 +12,12 @@ GUEST ?= cathedral
 IP_VERSION ?= 4
 RELOAD ?= 0
 REDIRECTS ?= 0
+RESET_ON_CLOSE ?= 0
+ifneq ($(RESET_ON_CLOSE),0)
+ifneq ($(GUEST):$(RESET_ON_CLOSE):$(REDIRECTS):$(RELOAD),gallery:1:0:0)
+$(error Select RESET_ON_CLOSE=1 only with the original GUEST=gallery)
+endif
+endif
 ifneq ($(REDIRECTS),0)
 ifneq ($(GUEST):$(REDIRECTS):$(RELOAD),gallery:1:0)
 $(error Select REDIRECTS=1 only with GUEST=gallery and RELOAD=0)
@@ -69,10 +75,10 @@ endef
 # the two pure packages once across the matrix.
 .PHONY: check-browser browser-entry
 check-browser:
-	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=chromatic IP_VERSION=4 RELOAD=0 REDIRECTS=0
-	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=4 RELOAD=0 REDIRECTS=0
-	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=6 RELOAD=1 REDIRECTS=0
-	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=6 RELOAD=0 REDIRECTS=1
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=chromatic IP_VERSION=4 RELOAD=0 REDIRECTS=0 RESET_ON_CLOSE=0
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=4 RELOAD=0 REDIRECTS=0 RESET_ON_CLOSE=1
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=6 RELOAD=1 REDIRECTS=0 RESET_ON_CLOSE=0
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=6 RELOAD=0 REDIRECTS=1 RESET_ON_CLOSE=0
 
 browser-entry:
 	@$(prepare_source)
@@ -202,7 +208,12 @@ stage:
 	if test "$(GUEST)" = gallery; then
 	    mkdir -p "$$stage/examples/gallery/reload"
 	    cp "$$NETWORK/examples/gallery/reload/"*.omg "$$stage/examples/gallery/reload/"
-	    if test "$(RELOAD)" = 1 || test "$(REDIRECTS)" = 1; then
+	    if test "$(RESET_ON_CLOSE)" = 1; then
+	        entry="$$stage/examples/gallery/main.omg"
+	        grep -Fq '|provider|::run(' "$$entry"
+	        sed -i 's/|provider|::run(/|provider|::run_with_reset(/' "$$entry"
+	        grep -Fq '|provider|::run_with_reset(' "$$entry"
+	    elif test "$(RELOAD)" = 1 || test "$(REDIRECTS)" = 1; then
 	        worker=refresh
 	        if test "$(REDIRECTS)" = 1; then worker=journey; fi
 	        entry="$$stage/examples/gallery/main.omg"

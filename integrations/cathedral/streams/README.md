@@ -45,8 +45,10 @@ kernel binding.
    completion. An active TCP closer can be in TIME_WAIT for 120 seconds.
    Choose an adequate deadline or provide an explicit cancellation policy.
 5. `client.close` sends Cathedral CLOSE. On an active connection this
-   cancels pending work silently. It sends no TCP reset. After a confirmed
-   close the same channel can open a new flow if its permit allows one.
+   cancels pending work. The default provider discards it silently.
+   An [opt-in provider](#signal-an-early-close) can also send one TCP
+   reset. After a confirmed close the same channel can open a new flow
+   if its permit allows one.
    Previously sent bytes cannot be recalled.
 
 A malformed or ambiguous reply sets `stream.failed`. Retire the channel
@@ -130,6 +132,36 @@ For callers driving the state machine directly, a true result from
 `execute` with `page.size == 0` indicates a pending operation. Call
 `resume` on later turns while the flow remains active. Publish only a
 nonempty successful reply and use the original flow identity.
+
+### Signal an early close
+
+A trusted provider can run `provider.step_with_reset` in place of
+`step`. Add a final mutable [Ethernet frame](../../../stack/transport/frame.omg)
+argument. The provider chooses this policy before granting the channel.
+No client operation, broker format or device right changes.
+
+1. Supply an empty frame per turn. An accepted CLOSE on a live stream
+   can call [socket abort](../../../stack/sockets/service.omg) while
+   the route and both broker grants remain current. It immediately
+   retires the handle and abandons any waiting read. An orderly shutdown,
+   a stale handle, expiry, revocation, a failed command and a missing
+   usable next hop emit no reset.
+2. Submit a nonempty frame at most once on the granted link in the same
+   turn. Check the deadline again and discard it on revocation, expiry
+   or transmission failure. This is best effort. The remote TCP may
+   miss the frame or challenge its sequence number if earlier data was
+   lost. A successful CLOSE confirms local release only.
+3. Continue stepping active endpoints. After a final reset the provider
+   keeps its grants for transmission and retires them on the next turn
+   without consuming another command. A stopped provider must still
+   revoke each active endpoint. The [gallery exercise](../../../examples/gallery/reset/)
+   checks sequence numbers, Linux socket state and progress on the
+   second channel.
+
+`control_with_reset` serves an existing provider driving the lower-level
+control dispatcher. Call it only for an accepted event immediately after
+Cathedral's binding dispatch. Pass the trusted reset policy and mutable
+output frame. The caller owns final revocation in this mode.
 
 ## Page format
 

@@ -24,7 +24,11 @@ run:
 	if test "$${TAP_GUEST:-sharing}" = listening; then modes=(listener)
 	elif test "$${TAP_GUEST:-sharing}" = streams; then modes=(streams)
 	elif test "$${TAP_GUEST:-sharing}" = gallery; then
-	    if test "$${REDIRECTS:-0}" = 1; then
+	    if test "$${RESET_ON_CLOSE:-0}" = 1; then
+	        test "$${RELOAD:-0}" = 0 && test "$${REDIRECTS:-0}" = 0 || exit 1
+	        command -v ss >/dev/null
+	        modes=(preview blocked gallery)
+	    elif test "$${REDIRECTS:-0}" = 1; then
 	        test "$${RELOAD:-0}" = 0
 	        export http_profile=gallery/redirects
 	        modes=(follow foreign credentials ambiguous loop limit class)
@@ -140,7 +144,16 @@ run:
 	    -monitor none -display none -serial file:"$$MODE.log" -no-reboot </dev/null >"$$MODE-qemu.log" 2>&1 &
 	guest=$$!
 	trap 'kill "$${peers[@]}" "$$guest" 2>/dev/null || true' EXIT
-	if test "$$MODE" = listener; then
+	if test "$${RESET_ON_CLOSE:-0}" = 1 && test "$$MODE" = preview; then
+	    while kill -0 "$$guest" 2>/dev/null; do
+	        if grep -aq 'Gallery withholding image reads' "$$MODE.log"; then
+	            ss -Htno '( sport = :18184 and dport = :41910 )' >"$$MODE/stalled.txt"
+	            if awk '$$1=="ESTAB" && $$3>0 && $$0 ~ /timer:\(persist,/ {held++} END {exit held!=1}' "$$MODE/stalled.txt"; then break; fi
+	        fi
+	        if grep -aq 'Gallery cancelled unread preview\|Cathedral kernel: user bundle exited' "$$MODE.log"; then break; fi
+	        sleep .04
+	    done
+	elif test "$$MODE" = listener; then
 	    $(connect_listener)
 	elif test "$$MODE" = stream || test "$$MODE" = pressure; then
 	    # Evict a real Linux cache entry mid-transfer. Subsequent server
@@ -155,6 +168,11 @@ run:
 	    ip neigh del "$$guest_address" dev guest-tap
 	fi
 	while kill -0 "$$guest" 2>/dev/null && ! grep -aq 'Cathedral kernel: user bundle exited' "$$MODE.log"; do sleep .2; done
+	if test "$${RESET_ON_CLOSE:-0}" = 1; then
+	    # Observe the same Linux namespace before stopping either peer.
+	    ss -Htnl 'sport = :18184' >"$$MODE/listener.txt"
+	    ss -Htan '( sport = :18184 and dport = :41910 )' >"$$MODE/after.txt"
+	fi
 	kill "$$guest" 2>/dev/null || true
 	wait "$$guest" || true
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT

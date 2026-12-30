@@ -2,7 +2,7 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
 .DEFAULT_GOAL := replay
-.PHONY: prepare capture verify replay
+.PHONY: prepare capture verify replay replay-reset
 NETWORK ?= $(CURDIR)
 export NETWORK
 include $(NETWORK)/examples/gallery/fixtures.mk
@@ -23,6 +23,8 @@ verify:
 	# Require a complete guide exchange while the image reader
 	# has no receive credit. Request references come from TShark reassembly.
 	read -r zero opened writes reads <window
+	reset=$$(cat reset.packet)
+	if test "$$reset" -gt 0; then opened="$$reset"; fi
 	if test "$$zero" -gt 0; then
 	    timeout 20 tshark -r "$$capture" -d tcp.port==18184,http -o tcp.check_checksum:TRUE \
 	        -Y 'tcp.dstport==41911 && http.response.code==200' -Tfields \
@@ -35,6 +37,20 @@ verify:
 	    echo "$$(wc -l <progress.tsv) guide responses paired while the image window was zero"
 	fi
 	log="../$$mode.log"
+	if test "$${RESET_ON_CLOSE:-0}" = 1; then
+	    expected=0
+	    if test "$$reset" -gt 0; then expected=1; fi
+	    grep -aFxq "Network HTTP resets $$expected" "$$log"
+	    timeout 20 tshark -r "$$capture" -o tcp.check_checksum:TRUE -Y 'tcp.flags.reset==1 && tcp.checksum.status==1' -Tfields -e frame.number </dev/null >resets.tsv
+	    if test "$$expected" = 1; then
+	        printf '%s\n' "$$reset" | cmp - resets.tsv
+	        test -s listener.txt && test -f after.txt && test ! -s after.txt || exit 1
+	        if test "$$mode" = preview; then
+	            awk '$$1=="ESTAB" && $$3>0 && $$0 ~ /timer:\(persist,/ {held++} END {exit held!=1}' stalled.txt
+	        fi
+	    else test ! -s resets.tsv
+	    fi
+	fi
 	grep -aq 'Network reader has no device' "$$log"
 	grep -aq 'Network supervisor has no device' "$$log"
 	grep -aFxq "Gallery accounts $$(paste -sd' ' accounts)" "$$log"
@@ -54,12 +70,23 @@ verify:
 	grep -aFq "Cathedral kernel: initial program stopped: Returned($$status)" "$$log"
 	echo "PASS: $$mode IPv$$IP_VERSION $$(wc -l <expected.log) requests on exactly two connections"
 
-replay:
+replay: replay-reset
 	@for trial in gallery-4 reordered-6 preview-6 blocked-4 duplicate-6; do
 	    mode=$${trial%-*}
 	    family=$${trial#*-}
 	    out="build/$$trial"
 	    mkdir -p "$$out"
 	    make -C "$$out" --no-print-directory -f "$$NETWORK/examples/gallery/peer.mk" prepare capture MODE="$$mode" IP_VERSION="$$family" \
-	        CAPTURE="$$NETWORK/examples/gallery/$$trial.pcap"
+	        RESET_ON_CLOSE=0 CAPTURE="$$NETWORK/examples/gallery/$$trial.pcap"
+	done
+
+replay-reset:
+	@for family in 4 6; do
+	    for mode in preview blocked gallery; do
+	        out="build/reset-$$mode-$$family"
+	        mkdir -p "$$out"
+	        gzip -cd "$$NETWORK/examples/gallery/reset/$$mode-$$family.pcap.gz" >"$$out/trace.pcap"
+	        make -C "$$out" --no-print-directory -f "$$NETWORK/examples/gallery/peer.mk" prepare capture MODE="$$mode" \
+	            RESET_ON_CLOSE=1 IP_VERSION="$$family" CAPTURE="$$PWD/$$out/trace.pcap"
+	    done
 	done
