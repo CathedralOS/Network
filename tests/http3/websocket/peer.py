@@ -38,7 +38,16 @@ class Peer(QuicConnectionProtocol):
             return
         for message in self.http.handle_event(event):
             if isinstance(message, HeadersReceived):
-                assert message.stream_id == 0 and not message.stream_ended and self.socket is None
+                assert message.stream_id == 0 and self.socket is None
+                if SCENARIO == "browser" and (b":method", b"GET") in message.headers:
+                    assert (b":path", b"/page") in message.headers
+                    assert (b":authority", b"fixture.test:35461") in message.headers
+                    print("page", flush=True)
+                    self.http.send_headers(0, [(b":status", b"200"), (b"content-type", b"text/html")])
+                    self.http.send_data(0, b"page", end_stream=True)
+                    self.transmit()
+                    return
+                assert not message.stream_ended
                 assert message.headers == [
                     (b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"),
                     (b":authority", b"fixture.test:35461"), (b":path", b"/echo"),
@@ -71,7 +80,7 @@ class Peer(QuicConnectionProtocol):
         if isinstance(event, TextMessage):
             assert event.data == "first" and event.message_finished
             print("text", flush=True)
-            if SCENARIO == "remote":
+            if SCENARIO in ("remote", "browser"):
                 close = self.socket.send(CloseConnection(code=1001, reason="leaving"))
                 self.http.send_data(0, close, end_stream=True)
                 return
@@ -101,7 +110,7 @@ class Peer(QuicConnectionProtocol):
                 self.http.send_data(0, data, end_stream=False)
         elif isinstance(event, CloseConnection):
             print("close", flush=True)
-            if SCENARIO == "remote":
+            if SCENARIO in ("remote", "browser"):
                 assert event.code == 1001 and event.reason == "leaving"
             else:
                 assert event.code == 1000

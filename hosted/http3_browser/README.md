@@ -8,6 +8,25 @@ policy state across calls. Each call owns and closes its own UDP socket.
 To require a secure DNS answer for the granted peer before any UDP
 contact, use [validated navigation](../validated_navigation/#http3).
 
+## Open an anonymous WebSocket
+
+After a successful anonymous origin visit use [websocket.run](websocket.omg)
+for a fresh extended CONNECT. Pass the active Session, partition, exact
+canonical WSS grant, requested URL, source and peer address bytes, trust
+file, timeout in milliseconds and mutable application state. Authorize
+the numeric route in the caller. Use the same trust file and partition.
+The shared [browser checks](../navigation/websocket.omg) normalize the
+target and enforce same origin and HSTS. Recheck the grant on each call.
+A TCP profile with the same trust path cannot substitute for QUIC.
+
+Use the [HTTP/3 callback contract](../http3/websocket/) and inspect both
+the returned outcome and Close code. The service neither reads cookies
+nor imports response headers into the browser. It never follows Alt-Svc
+or redirects. A later navigation can use the same browser profile. The
+[peer test](../../tests/http3/websocket/browser/main.omg) checks empty,
+wrong-path, wrong-partition, changed trust, credentialed and revoked
+sessions alongside navigation before and after a socket.
+
 ## Trust
 
 A quiche PEM bundle **extends the provider's roots**. Give this service
