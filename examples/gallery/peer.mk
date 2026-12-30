@@ -23,6 +23,8 @@ verify:
 	# Require a complete guide exchange while the image reader
 	# has no receive credit. Request references come from TShark reassembly.
 	read -r zero opened writes reads <window
+	reset=$$(cat reset.packet)
+	if test "$$reset" -gt 0; then opened="$$reset"; fi
 	if test "$$zero" -gt 0; then
 	    timeout 20 tshark -r "$$capture" -d tcp.port==18184,http -o tcp.check_checksum:TRUE \
 	        -Y 'tcp.dstport==41911 && http.response.code==200' -Tfields \
@@ -35,6 +37,20 @@ verify:
 	    echo "$$(wc -l <progress.tsv) guide responses paired while the image window was zero"
 	fi
 	log="../$$mode.log"
+	if test "$${RESET_ON_CLOSE:-0}" = 1; then
+	    expected=0
+	    if test "$$reset" -gt 0; then expected=1; fi
+	    grep -aFxq "Network HTTP resets $$expected" "$$log"
+	    timeout 20 tshark -r "$$capture" -o tcp.check_checksum:TRUE -Y 'tcp.flags.reset==1 && tcp.checksum.status==1' -Tfields -e frame.number </dev/null >resets.tsv
+	    if test "$$expected" = 1; then
+	        printf '%s\n' "$$reset" | cmp - resets.tsv
+	        test -s listener.txt && test -f after.txt && test ! -s after.txt || exit 1
+	        if test "$$mode" = preview; then
+	            awk '$$1=="ESTAB" && $$3>0 && $$0 ~ /timer:\(persist,/ {held++} END {exit held!=1}' stalled.txt
+	        fi
+	    else test ! -s resets.tsv
+	    fi
+	fi
 	grep -aq 'Network reader has no device' "$$log"
 	grep -aq 'Network supervisor has no device' "$$log"
 	grep -aFxq "Gallery accounts $$(paste -sd' ' accounts)" "$$log"
