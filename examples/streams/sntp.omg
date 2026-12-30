@@ -1,0 +1,95 @@
+// One resolver and one SNTP worker, each with a different connected
+// UDP grant. Report a peer observation. The guest never sets a clock.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_streams}/datagram.omg as udp;
+use {network_sockets}/model.omg;
+use {network_ntp_client}/client.omg as sntp;
+use datagram_client.omg as resolver;
+
+public machine read(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    fast: bool8,
+    end: u64
+) -> u64
+    blocks?
+{
+    transition fast {
+        true -> blocks? |resolver|::read(gate, channel, true, end),
+        false -> blocks? observe(gate, @channel, end)
+    }
+}
+
+machine observe(
+    gate: @|kernel|::Gate,
+    channel: @|ipc|::Channel,
+    end: u64
+) -> u64
+    blocks?
+{
+    mutable socket: |udp|::Socket;
+    let opened: bool8 = blocks? |udp|::open(gate, @mutable socket, channel, end);
+    let start: u64 = |clock|::ms(|clock|::ticks(gate));
+    let probe: |sntp|::Probe = |sntp|::Probe {
+        // Fixed correlation token for the isolated fixture only.
+        token: 0xe080706050403020,
+        earliest: 1704067200,
+        latest: 2208988800,
+        started: start,
+        deadline: start +| 2000,
+        resolution: 10
+    };
+    mutable message: [u8; 48];
+    let sent: |model|::Result = match opened && |sntp|::query(probe, @mutable message[..]) == 48 {
+        true -> blocks? |udp|::send(gate, @mutable socket, @message[..]),
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    };
+    let reply: |sntp|::Sample = match sent.status in |model|::Status::OK && sent.count == 48 {
+        true -> blocks? answer(gate, @mutable socket, probe, 64),
+        false -> |sntp|::Sample { status: |sntp|::Status::Invalid, .. }
+    };
+    let closed: bool8 = opened && (blocks? |udp|::close(gate, @mutable socket));
+    let values: [u64; 6] = [
+        reply.leap as u64,
+        reply.stratum as u64,
+        reply.reference_id as u64,
+        reply.round_trip_ms,
+        reply.processing_ms,
+        reply.transmit_unix_ms
+    ];
+    |clock|::log(gate, "Network SNTP sample", @values[..]);
+    let result: u64 = match {
+        !closed -> 70,
+        reply.status in |sntp|::Status::Observed -> {
+            |clock|::report(gate, "Network SNTP peer time is unauthenticated\n");
+            0
+        },
+        reply.status in |sntp|::Status::Unsynchronized -> {
+            |clock|::report(gate, "Network SNTP refused unsynchronized peer\n");
+            71
+        },
+        _ -> 72
+    };
+    result
+}
+
+machine answer(
+    gate: @|kernel|::Gate,
+    socket: @mutable |udp|::Socket,
+    probe: |sntp|::Probe,
+    fuel: u64
+) -> |sntp|::Sample
+    blocks?
+    terminates by fuel
+{
+    mutable message: [u8; 48];
+    let packet: |model|::Result = blocks? |udp|::receive_when_ready(gate, socket, @mutable message[..]);
+    let now: u64 = |clock|::ms(|clock|::ticks(gate));
+    transition {
+        packet.status in |model|::Status::OK && packet.count == 48 -> |sntp|::measure(probe, @message[..], now),
+        packet.status in |model|::Status::WouldBlock && now < probe.deadline && fuel > 0 -> blocks? answer(gate, socket, probe, fuel - 1),
+        _ -> |sntp|::Sample { status: |sntp|::Status::Invalid, .. }
+    }
+}

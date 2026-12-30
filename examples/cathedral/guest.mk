@@ -58,7 +58,10 @@ define check_peers
 	    command -v iptables >/dev/null
 	    command -v tshark >/dev/null
 	fi
-	if test "$(MQTT)" = 1; then
+	if test "$(SNTP)" = 1; then
+	    export CHRONYD="$${CHRONYD:-chronyd}"
+	    for peer in "$$CHRONYD" ss tshark; do command -v "$$peer" >/dev/null; done
+	elif test "$(MQTT)" = 1; then
 	    if test "$(MDNS)" = 1; then
 	        export AVAHI="$${AVAHI:-avahi-daemon}"
 	        for tool in "$$AVAHI" chroot ldd; do command -v "$$tool" >/dev/null; done
@@ -115,7 +118,7 @@ package smoke tap:
 	        export SOCAT="$${SOCAT:-socat}"
 	        command -v "$$SOCAT" >/dev/null
 	    fi
-	    export MDNS="$(MDNS)" MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
+	    export SNTP="$(SNTP)" MDNS="$(MDNS)" MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
 	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)" UPLOAD="$(UPLOAD)" DOWNLOAD="$(DOWNLOAD)"
 	fi
 	if test "$@" != package; then
@@ -146,7 +149,11 @@ package smoke tap:
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/question-tests source/distribution/lab/network/Network/examples/cathedral/service/build.omg </dev/null
 	if test -n "$(filter streams resources gallery,$(GUEST))"; then
 	    timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/stream-tests source/distribution/lab/network/Network/integrations/cathedral/streams/build.omg </dev/null
-	    if test "$(MQTT)" = 1; then
+	    if test "$(SNTP)" = 1; then
+	        for package in protocols clients; do
+	            timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir "build/$$package-ntp" "source/distribution/lab/network/Network/$$package/ntp/build.omg" </dev/null
+	        done
+	    elif test "$(MQTT)" = 1; then
 	        for package in protocols clients; do
 	            timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir "build/$$package-mqtt" "source/distribution/lab/network/Network/$$package/mqtt/build.omg" </dev/null
 	        done
@@ -214,8 +221,12 @@ package smoke tap:
 	export DNSMASQ="$${DNSMASQ:-dnsmasq}" QEMU OVMF
 	cd "$$dir"
 	if test "$@" = tap; then
-	    MDNS_CASE=approved make --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
-	    if test "$(MDNS)" = 1; then
+	    SNTP_CASE=observed MDNS_CASE=approved make --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
+	    if test "$(SNTP)" = 1; then
+	        mkdir alarm
+	        cp -a esp alarm/
+	        SNTP_CASE=alarm make -C alarm --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
+	    elif test "$(MDNS)" = 1; then
 	        mkdir alternate
 	        cp -a esp alternate/
 	        MDNS_CASE=alternate make -C alternate --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run

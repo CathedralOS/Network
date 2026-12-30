@@ -1,0 +1,221 @@
+// A dedicated browser and this companion scope have the same lifetime.
+// Fresh validation is mandatory on every read, including a local hit.
+use {network_navigation}/browser.omg;
+use {network_navigation}/session.omg as nav;
+use {network_navigation}/cached.omg as limits;
+use {network_hosted_dnssec}/resolve.omg as dnssec;
+use {network_hosted_http}/pinning.omg;
+use {network_racing}/race.omg;
+use {omega}/language/core/collections/slice.omg;
+use session.omg;
+
+public data Scope {
+    resolver: |dnssec|::Settings;
+    peer: |race|::Candidate;
+    source: [u8; 16];
+    source_length: u64;
+    signed_until_ms: u64;
+}
+
+machine same_peer(
+    prior: |race|::Candidate,
+    current: |race|::Candidate
+) -> bool8 {
+    |pinning|::same(|pinning|::Destination::Pinned { endpoint: prior }, |pinning|::Destination::Pinned { endpoint: current })
+}
+
+machine matches(
+    scope: @Scope,
+    settings: @|session|::Settings,
+    peer: |race|::Candidate,
+    source: @[u8]
+) -> bool8 {
+    let prior: @|dnssec|::Settings = @scope.resolver;
+    let current: @|dnssec|::Settings = @settings.resolver;
+    let identity_length: u64 = prior.identity_length;
+    let ca_length: u64 = prior.ca_length;
+    let anchor_length: u64 = prior.anchor_length;
+    let width: u64 = scope.source_length;
+    same_peer(scope.peer, peer) && same_peer(prior.endpoint, current.endpoint) && width <= 16 && |slice|::bytes_equal(@scope.source[..width], source)
+        && identity_length <= 253 && identity_length == current.identity_length && |slice|::bytes_equal(
+        @prior.identity[..identity_length],
+        @current.identity[..identity_length]
+    ) && ca_length <= 4096 && ca_length == current.ca_length && |slice|::bytes_equal(@prior.ca[..ca_length], @current.ca[..ca_length]) && anchor_length <= 4096
+        && anchor_length == current.anchor_length && |slice|::bytes_equal(@prior.anchor[..anchor_length], @current.anchor[..anchor_length])
+}
+
+machine clear(
+    scope: @mutable Scope,
+    app: @mutable |browser|::Browser
+) {
+    |browser|::leave_origin(app);
+    $scope = Scope { .. };
+}
+
+machine begin<State, const Active: |dnssec|::Controller<State>::active>(
+    scope: @mutable Scope,
+    app: @mutable |browser|::Browser,
+    partition: u64,
+    origin: @[u8],
+    settings: @|session|::Settings,
+    resolver_grant: @[u8],
+    source: @[u8],
+    peer: |race|::Candidate,
+    timeout_ms: u32,
+    jobs: @mutable [|nav|::Resource],
+    state: @mutable State,
+    started_ms: u64
+) -> |session|::Lease
+    blocks?
+    terminates?
+{
+    let peers: [|race|::Candidate; 1] = [peer];
+    let authorization: |session|::Lease = match jobs.length == 1 && app.credentials == |browser|::OMIT && source.length <= 16 {
+        false -> |session|::refused(),
+        true -> blocks? |session|::authorize::<State,
+        Active>(
+            |session|::Mode::Pages {},
+            app,
+            |browser|::OMIT,
+            partition,
+            origin,
+            settings,
+            resolver_grant,
+            @peers[..],
+            timeout_ms,
+            jobs,
+            state,
+            source.length > 0,
+            started_ms +| (timeout_ms as u64)
+        )
+    };
+    mutable decision: |session|::Lease = |session|::reusable(authorization);
+    // The prior lease may have expired during validation. A fresh
+    // positive answer can authorize another unconditional request, never
+    // an old validator or body. One horizon bounds all four slots.
+    let keep: bool8 = decision.visit.outcome == |nav|::OK && scope.signed_until_ms > |session|::now() && matches(scope, settings, peer, source);
+    match !keep && decision.visit.outcome == |nav|::OK {
+        true -> clear(scope, app),
+        false -> {}
+    };
+    match decision.visit.outcome == |nav|::OK {
+        false -> {},
+        true -> {
+            scope.peer = peer;
+            scope.resolver.endpoint = settings.resolver.endpoint;
+            scope.resolver.identity_length = settings.resolver.identity_length;
+            scope.resolver.identity = settings.resolver.identity;
+            scope.resolver.ca_length = settings.resolver.ca_length;
+            scope.resolver.ca = settings.resolver.ca;
+            scope.resolver.anchor_length = settings.resolver.anchor_length;
+            scope.resolver.anchor = settings.resolver.anchor;
+            scope.source_length = source.length;
+            _ = |slice|::copy_bytes_range(source, @mutable scope.source[..], 0, 0, source.length);
+            match keep && scope.signed_until_ms < decision.visit.signed_until_ms {
+                true -> {
+                    decision.visit.signed_until_ms = scope.signed_until_ms;
+                },
+                false -> {
+                    scope.signed_until_ms = decision.visit.signed_until_ms;
+                }
+            };
+            match scope.signed_until_ms < decision.deadline_ms {
+                true -> {
+                    decision.deadline_ms = scope.signed_until_ms;
+                },
+                false -> {}
+            };
+        }
+    };
+    decision
+}
+
+machine finish(
+    scope: @mutable Scope,
+    app: @mutable |browser|::Browser,
+    decision: @|session|::Lease,
+    outcome: u8,
+    jobs: @mutable [|nav|::Resource],
+    started_ms: u64
+) -> |session|::Visit {
+    mutable result: |session|::Visit = decision.visit;
+    let finished_ms: u64 = |session|::now();
+    result.elapsed_ms = finished_ms -| started_ms;
+    result.outcome = match {
+        result.outcome != |nav|::OK -> result.outcome,
+        finished_ms < started_ms || finished_ms >= decision.deadline_ms -> |nav|::TIMEOUT,
+        _ -> outcome
+    };
+    match result.outcome != |nav|::OK && result.outcome != |nav|::REDIRECT {
+        true -> {
+            clear(scope, app);
+            result.signed_until_ms = 0;
+            match jobs.length == 1 {
+                true -> {
+                    mutable empty: [u8; 65536];
+                    jobs[0].bytes = empty;
+                    jobs[0].page = |nav|::Page { outcome: result.outcome, .. };
+                    jobs[0].version = 0;
+                    jobs[0].connection = 0;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    result
+}
+
+public machine page<State, const Active: |dnssec|::Controller<State>::active>(
+    scope: @mutable Scope,
+    app: @mutable |browser|::Browser,
+    partition: u64,
+    origin: @[u8],
+    settings: @|session|::Settings,
+    resolver_grant: @[u8],
+    peer: |race|::Candidate,
+    timeout_ms: u32,
+    reload: bool8,
+    jobs: @mutable [|nav|::Resource],
+    state: @mutable State
+) -> |session|::Visit
+    blocks?
+    terminates?
+{
+    let started: u64 = |session|::now();
+    let decision: |session|::Lease = blocks? begin::<State, Active>(
+        scope,
+        app,
+        partition,
+        origin,
+        settings,
+        resolver_grant,
+        "",
+        peer,
+        timeout_ms,
+        jobs,
+        state,
+        started
+    );
+    let remaining: u32 = |limits|::remaining(decision.deadline_ms);
+    let ca_length: u64 = settings.origin_ca_length;
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: peer };
+    let outcome: u8 = match {
+        decision.visit.outcome != |nav|::OK -> decision.visit.outcome,
+        remaining == 0 -> |nav|::TIMEOUT,
+        jobs.length != 1 || ca_length >= 4096 -> |nav|::REFUSED,
+        _ ->
+            blocks? |browser|::cached_page_with_timeout(
+                app,
+                |browser|::OMIT,
+                route,
+                partition,
+                origin,
+                @settings.origin_ca[..ca_length],
+                remaining,
+                reload,
+                @mutable jobs[0]
+            )
+    };
+    finish(scope, app, @decision, outcome, jobs, started)
+}
