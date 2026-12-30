@@ -243,10 +243,61 @@ replay:
 	    test "$$status" = "$$3"
 	    if test "$$status" != 0; then test ! -s "$$prefix-$$2.body"; fi
 	}
-	for mode in allowed cancelled disconnected stream pressure ambiguous tap-stream tap-pressure; do
+	ipv4() {
+	    timeout 10 "$$inspect" "$$capture" --tsv dhcp.message_type --where dhcp </dev/null >"$$prefix.dhcp"
+	    printf '1\n2\n3\n5\n' | cmp - <(tail -n +2 "$$prefix.dhcp" | cut -f2)
+	    timeout 10 "$$inspect" "$$capture" --tsv dns.id,dns.answer.a --where dns </dev/null >"$$prefix.dns"
+	    if test "$$mode" = tap-pressure; then expected=3; else expected=2; fi
+	    awk -v records="$$expected" 'NR == 2 {id=$$2} NR > 1 && $$2 != id {bad=1} $$3 == 167772674 {responses++} END {exit bad || NR!=records+1 || responses!=1 || $$3!=167772674}' "$$prefix.dns"
+	    timeout 10 "$$inspect" "$$capture" --tsv arp.operation,arp.sender_ip,arp.target_ip --where arp </dev/null >"$$prefix.arp"
+	    awk -v slow="$$slow" -v stop="$$stopped" '
+	        $$2==1 && $$3==0 && $$4==167772687 {probes++}
+	        $$2==1 && $$3==167772674 && $$4==167772687 {request=$$1}
+	        $$2==2 && $$3==167772687 && $$4==167772674 && request>slow && $$1>request && $$1<stop {refreshed=1}
+	        END {exit probes!=3 || !refreshed}' "$$prefix.arp"
+	}
+	# Network TSV prints MACs and the 64-bit IPv6 halves as decimal.
+	ipv6() {
+	    timeout 10 "$$inspect" "$$capture" --tsv icmp.type,eth.src,ndp.target.high,ndp.target.low --where ndp </dev/null >"$$prefix.ndp"
+	    awk -F '\t' -v slow="$$slow" -v stop="$$stopped" -v mode="$$mode" '
+	        BEGIN {guest=90520731923542; peer=90525193470466}
+	        $$2==133 && $$3==guest {solicit=$$1}
+	        $$2==134 && $$3==peer && solicit>0 {advertised=$$1}
+	        $$4=="2306139568115613696" && $$5==21 {
+	            if ($$2==135 && $$3==guest && advertised>0) probe=$$1
+	            if ($$2==136 && $$3==peer && probe>0 && $$1>probe) duplicate=1
+	            if ($$2==135 && $$3==peer && $$1>slow) request=$$1
+	            if ($$2==136 && $$3==guest && request>slow && $$1>request && $$1<stop) refreshed=1
+	        }
+	        END {exit !probe || (mode=="tap6-conflict" ? !duplicate : duplicate || (slow>0 && !refreshed))}' "$$prefix.ndp"
+	    timeout 10 "$$inspect" "$$capture" --tsv dns.id,dns.answer.aaaa.high,dns.answer.aaaa.low --where dns </dev/null >"$$prefix.dns"
+	    if test "$$mode" = tap6-conflict; then
+	        test "$$(wc -l <"$$prefix.dns")" = 1
+	        return
+	    fi
+	    records=2
+	    answer=2
+	    if test "$$mode" = tap6-pressure; then records=3; fi
+	    if test "$$mode" = tap6-refused; then answer=9; fi
+	    awk -v records="$$records" -v answer="$$answer" '
+	        NR == 2 {id=$$2}
+	        NR > 1 && $$2 != id {bad=1}
+	        $$3=="2306139568115613696" && $$4==answer {responses++}
+	        END {exit bad || NR!=records+1 || responses!=1 || $$4!=answer}' "$$prefix.dns"
+	}
+	for mode in allowed cancelled disconnected stream pressure ambiguous tap-stream tap-pressure tap6-stream tap6-pressure tap6-conflict tap6-refused; do
 	    capture="examples/sharing/$$mode.pcap"
 	    prefix="build/sharing-$$mode"
 	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.flags.syn == 1 && tcp.dst_port == 18181' </dev/null >"$$prefix.syn"
+	    case "$$mode" in
+	        tap6-conflict|tap6-refused)
+	            timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where tcp </dev/null >"$$prefix.tcp"
+	            test "$$(wc -l <"$$prefix.tcp")" = 1
+	            slow=0
+	            stopped=0
+	            ipv6
+	            continue;;
+	    esac
 	    test "$$(wc -l <"$$prefix.syn")" = 3
 	    slow=$$(awk '$$2 == 41811 {print $$1}' "$$prefix.syn")
 	    fast=$$(awk '$$2 == 41812 {print $$1}' "$$prefix.syn")
@@ -254,13 +305,13 @@ replay:
 	    zero=$$(sed -nE 's/.*"packet":([0-9]+),"from":"a".*"effective_window":0,.*"zero_window":true,.*/\1/p' "$$prefix.jsonl" | head -1)
 	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.flags.reset == 1' </dev/null >"$$prefix.rst"
 	    case "$$mode" in
-	        pressure|ambiguous|tap-pressure)
+	        pressure|ambiguous|tap-pressure|tap6-pressure)
 	            object "$$fast" fast 9
 	            test "$$(wc -l <"$$prefix.rst")" = 2
 	            stopped=$$(awk '$$2 == 41812 {print $$1}' "$$prefix.rst");;
 	        *)
 	            object "$$fast" fast 0
-	            if test "$$mode" = stream || test "$$mode" = tap-stream; then
+	            if test "$$mode" = stream || test "$$mode" = tap-stream || test "$$mode" = tap6-stream; then
 	                {
 	                    printf 'id: first\nevent: progress\ndata: started\n\n:'
 	                    printf 'pulse%.0s' {1..29}
@@ -277,18 +328,8 @@ replay:
 	            fi;;
 	    esac
 	    case "$$mode" in
-	        tap-*)
-	            timeout 10 "$$inspect" "$$capture" --tsv dhcp.message_type --where dhcp </dev/null >"$$prefix.dhcp"
-	            printf '1\n2\n3\n5\n' | cmp - <(tail -n +2 "$$prefix.dhcp" | cut -f2)
-	            timeout 10 "$$inspect" "$$capture" --tsv dns.id,dns.answer.a --where dns </dev/null >"$$prefix.dns"
-	            if test "$$mode" = tap-pressure; then expected=3; else expected=2; fi
-	            awk -v records="$$expected" 'NR == 2 {id=$$2} NR > 1 && $$2 != id {bad=1} $$3 == 167772674 {responses++} END {exit bad || NR!=records+1 || responses!=1 || $$3!=167772674}' "$$prefix.dns"
-	            timeout 10 "$$inspect" "$$capture" --tsv arp.operation,arp.sender_ip,arp.target_ip --where arp </dev/null >"$$prefix.arp"
-	            awk -v slow="$$slow" -v stop="$$stopped" '
-	                $$2==1 && $$3==0 && $$4==167772687 {probes++}
-	                $$2==1 && $$3==167772674 && $$4==167772687 {request=$$1}
-	                $$2==2 && $$3==167772687 && $$4==167772674 && request>slow && $$1>request && $$1<stop {refreshed=1}
-	                END {exit probes!=3 || !refreshed}' "$$prefix.arp"
+	        tap-*|tap6-*)
+	            case "$$mode" in tap6-*) ipv6;; *) ipv4;; esac
 	            timeout 10 "$$inspect" "$$capture" --tsv tcp.window --where 'tcp.src_port == 41811' </dev/null >"$$prefix.window"
 	            awk -v stop="$$stopped" 'NR>1 && $$2<536 && $$1<stop {small=1} END {exit !small}' "$$prefix.window";;
 	        *) test "$$zero" -lt "$$stopped";;

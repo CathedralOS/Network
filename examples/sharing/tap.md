@@ -173,3 +173,27 @@ The pressure rules counted one UDP drop (75 bytes) and one TCP drop
 (920 bytes). This covers only a directly attached, pinned IPv4 peer on
 an isolated TAP. Hardware, bridges, relays, IPv6, external networks and
 unsolicited neighbors are outside this run.
+
+## IPv6 reference run
+
+The four IPv6 captures use the same Cathedral, kernel, compiler and
+peer tools as the IPv4 reference, with the following application build.
+The platform stayed unchanged. All 1056 package edges, the platform
+boundary, 32 adapter, 15 socket, seven service and seven credit comparisons
+passed. All staged and artifact hashes were rechecked after the boots.
+
+| Component | Revision or SHA-256 |
+| --- | --- |
+| Network | `22976058de5bc6fbb82ef6ab1bb60db530f272f7` |
+| Guest ELF (355696 bytes) | `12a87d63b8610754d3c7c774af87fb502b38b8e9a6f660755fd1dd17e238706e` |
+| Staged manifest | `884bbc7c92dc7626820e663f49b0bc20502208d2e120b220ef920e3509db7274` |
+
+| Boot | DAD probe | DNS queries → answer | Slow / fast SYN | NS → NA after eviction | Slow zero | Fast FIN or reset | Reopen → slow FIN |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| stream | 9 | 12 → 13 | 16 / 18 | 44 → 45 | 55 | FIN 52 | 56 → 73 |
+| pressure | 11 | 14, 15 → 16 | 19 / 21 | 50 → 51 | 53 | Reset 62 | 65 → 82 |
+
+Pressure counted one UDP drop (107 bytes) and one TCP drop
+(940 bytes) before the TAP. The refusal trace carries the
+unexpected AAAA answer in packet 14. The conflict trace shows the
+Linux advertisement for the tentative address in packet 11.
