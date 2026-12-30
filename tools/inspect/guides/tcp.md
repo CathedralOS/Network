@@ -11,6 +11,7 @@ Start with the first observed packet number of a [conversation](../../../analysi
 - [Time a zero receive window](#time-a-zero-receive-window)
 - [Payload coverage](#payload-coverage)
 - [Timestamps and selective ACKs](#timestamps-and-selective-acks)
+- [Inspect keepalives](#inspect-keepalives)
 - [TCP sequence and ACK analysis](#tcp-sequence-and-ack-analysis)
 - [Binary TCP export](#binary-tcp-export)
 - [Large transfers](#large-transfers)
@@ -185,14 +186,53 @@ distinct selected values. A budget of seven flows would omit the
 requested port. `--capacity` sizes the value table independently.
 
 On Linux x86-64 TCP analysis reserves about 29 MiB by default and
-7.2 GiB at the maximum. This includes 352 bytes per flow for both
-coverage trackers and 128 bytes for two zero-window intervals. Packet inspection without TCP analysis avoids these
+7.3 GiB at the maximum. This includes 352 bytes per flow for both
+coverage trackers, 128 bytes for two zero-window intervals and 32 bytes for
+the two idle probe histories. Packet inspection without TCP analysis avoids these
 tables. The [sequence observer](../../../analysis/tcp/#sequence-and-cumulative-ack-evidence)
 groups histories by depth so connections with a few unacknowledged
 segments touch fewer pages. Busy flows can use the entire reservation.
 Allocation refusal returns exit 4 before the TSV heading or input scan.
 See the [million-flow check](../../../tests/benchmarks/capture/#tcp-ack-evidence-at-scale)
 for memory and timing results.
+
+## Inspect keepalives
+
+```sh
+build/inspect/inspect tests/tcp_linux/idle-4.pcap --tcp --tsv tcp.analysis.keep_alive_frame,tcp.analysis.keep_alive_delay --where tcp.analysis.keep_alive_ack
+build/inspect/inspect tests/tcp_linux/idle-4.pcap --follow 5 --sequence
+build/inspect/inspect examples/streams/idle-6.pcap --tcp --expert --where tcp.analysis.keep_alive
+```
+
+The [Linux trial](../../../tests/tcp_linux/idle.md) shows eight probes and
+eight ACKs on each link. The first command returns all eight responses
+while retaining the link to each preceding probe. In the second command,
+packet 14 has sequence 4294967295. The reverse ACK at 15 wraps to zero.
+The measured capture delay is 16836 nanoseconds. TShark 4.4.19 misses
+this wrapped case in its optional heuristic. The [differential test](../../../tests/differential/tcp-idle.mk)
+compares raw sequence numbers, lengths and clocks.
+
+The [guest trial](../../../examples/streams/#reconnect-after-a-timeout)
+shows three probes and no matching reply. Linux dropped replies before
+they reached the TAP. In the first trial the client ignored some replies
+**after** capture. A capture alone cannot establish endpoint delivery
+or timeout.
+
+| Field under `tcp.analysis.` | Interpretation |
+| --- | --- |
+| `keep_alive` | Empty ACK one sequence position before the next expected byte, with both streams fully acknowledged |
+| `keep_alive_ack` | Reverse empty ACK at the expected sequence with at least one outstanding candidate |
+| `keep_alive_candidates` | Running count on the probes and total on a matching ACK |
+| `keep_alive_frame` | Direct frame reference on a reply with exactly one candidate |
+| `keep_alive_delay`, `keep_alive_delay_ticks` | Seconds and ticks between that pair on comparable capture clocks |
+
+Use `tcp.analysis.keep_alive_ack && tcp.analysis.keep_alive_candidates>1`
+to select ambiguous replies. These omit the frame and delay. They can
+still match a display filter. [The observer](../../../analysis/tcp/#identify-idle-tcp-probes)
+requires an observed handshake, unchanged nonzero windows and an
+uninterrupted sequence history. One-byte probes, persist checks and
+ordinary duplicate ACKs are outside this profile. The delay is separate
+from the cumulative-ACK samples used by `--tcp --latency`.
 
 ## Time a zero receive window
 
@@ -301,7 +341,7 @@ findings. Each repeat contributes only its most specific diagnosis.
   windows, abandoned stalls, ambiguous sequence evidence, invalid options
   and exhausted coverage or ACK history.
 * **Notes** cover duplicate ACKs, duplicate SACKs, filled gaps,
-  zero-window probes and reopening.
+  zero-window probes, reopening and idle probes or their replies.
 
 A gap can reflect reordering or a capture omission. A warning can also
 describe a limit of the analyzer. Check `untracked` and `omitted_findings`

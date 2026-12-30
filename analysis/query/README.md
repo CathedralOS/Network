@@ -483,6 +483,11 @@ requires TCP state. A positive flag such as `tcp.analysis.zero_window`
 is absent unless observed. The [TCP guide](../../tools/inspect/guides/tcp.md#tcp-segments-across-conversations)
 shows how packet and segment fields compose.
 
+Use `tcp.analysis.keep_alive_ack && tcp.analysis.keep_alive_candidates>1`
+to find replies that could match several [idle probes](../../tools/inspect/guides/tcp.md#inspect-keepalives).
+A unique link with comparable clocks also supports a duration query such
+as `tcp.analysis.keep_alive_delay<0.001`.
+
 Use `tcp.analysis.repeated_bytes>0` to find payload positions captured
 again, or `tcp.analysis.filled_bytes>0` for positions filling earlier
 holes. A single packet can match both. Include

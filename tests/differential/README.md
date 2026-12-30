@@ -631,6 +631,17 @@ The sequence observer reports one gap, two starts below its prior edge
 and no RTT. The test does not equate the latter starts with TShark's
 heuristic retransmission classifications.
 
+### TCP keepalive probes
+
+After `make inspect`, run `make -f tests/differential/Makefile tcp-idle`.
+The [comparison](tcp-idle.mk) covers two isolated Linux traces with
+eight probes and eight replies each. It calculates the next sequence
+and nanosecond clock difference from [raw fields](tcp-idle.awk).
+It also checks the [wrapped sequence and ambiguous reply](tcp-idle.jq)
+after removing one ACK. Direct export includes a single known probe
+and skips a disputed reference. In both [guest traces](../../examples/streams/#reconnect-after-a-timeout)
+the three unanswered probes remain separate from Linux persist traffic.
+
 ## IPv6 discovery
 
 The NDP fixture contains four IPv6 packets in classic PCAP. The router

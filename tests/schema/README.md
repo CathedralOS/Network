@@ -83,7 +83,12 @@ ACK, window and payload length on 169 segments. The fixture also tests
 a filtered recovery, an exhausted flow table and truncation across a
 batch boundary. See [reader requirements](../../tools/inspect/guides/protobuf.md#tcp-segments).
 
-The expert mode round trip includes all eight findings on seven packets
+The two Linux idle traces also round trip through the expert report.
+Each keeps eight probes, eight replies and their sequence links and
+capture delays. The [independent test](../differential/tcp-idle.mk)
+compares those links and times against raw TShark fields.
+
+The repeat trace in expert mode includes all eight findings on seven packets
 and checks the exact code and severity for each. A second selection
 matches six segments with no findings. Both must retain a summary.
 
