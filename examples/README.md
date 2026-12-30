@@ -17,5 +17,7 @@ To read and write a byte stream from a guest application without a
 device handle, see [the stream client](streams/).
 To fetch a manifest, stylesheet and SVG over one such connection,
 see the [HTTP client guest](resources/).
+To discover and verify up to 30 linked assets from two documents,
+including a paused or cancelled image, see [the Chromatic gallery](gallery/).
 To accept Linux clients, revoke a service grant and check delayed traffic
 after socket reuse, see the [listening guest](listening/).

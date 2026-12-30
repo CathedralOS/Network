@@ -6,6 +6,9 @@ retrieves two resources using the
 task independently loads an 8192-byte asset. Only the
 [provider](service/provider.omg) has access to the network device.
 
+The [Chromatic gallery](../gallery/) uses the same service with two
+independent document readers, up to 32 GETs and an unread image.
+
 ## What the application sees
 
 The [launcher](../cathedral/service/tasks.omg) starts the same ELF
