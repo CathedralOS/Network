@@ -450,7 +450,7 @@ literals share a 1024-byte pool within the expression budget.
 
 For a partial match, put `contains`, `startswith` or `endswith` between
 the field and a quoted string. Separate them with spaces or tabs.
-All eight sensitive string fields support these operators. The same
+All sensitive string fields support these operators. The same
 case rules apply as for equality. For instance, `http.host endswith ".test"`
 matches `EXAMPLE.TEST` but excludes `example.test:443`. An absent value
 never matches. A prefix or suffix can cover the entire field.

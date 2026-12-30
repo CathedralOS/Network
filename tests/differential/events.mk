@@ -67,7 +67,6 @@ event-strings:
 	timeout 10 $(INSPECT) $(MQTT_INPUT) --decode mqtt 19883 --tsv tcp.stream --where 'mqtt.topic contains "/data" && mqtt.topic startswith "local/"' | tail -n+2 | cut -f1 | diff -u $(D)/search-mqtt -
 	test "$$(wc -l <$(D)/search-mqtt)" = 6
 	timeout 10 $(INSPECT) $(H2_INPUT) --decode http2 38082 --tsv http2.streamid --where 'http2.headers.path endswith "b" && http2.headers.authority contains ":380"' | tail -n+2 | cmp - <(printf '6\t15\n')
-	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.operators | index("startswith"))] | length==8 and all(.[]; .sensitive and (.operators | index("contains")) and (.operators | index("endswith")))'
 	timeout 10 $(TSHARK) -n -r $(TLS_INPUT) -d tcp.port==38443,tls -Y tls.handshake.extensions_server_name -T fields -e frame.number -e tcp.stream -e tls.handshake.extensions_server_name >$(D)/sni.reference
 	ulimit -s 6144 && timeout 10 $(INSPECT) $(TLS_INPUT) --decode tls 38443 --tsv tcp.stream,tls.handshake.extensions_server_name --where 'tls.handshake.extensions_server_name=="FIXTURE.test"' | tail -n+2 | diff -u $(D)/sni.reference -
 	test "$$(wc -l <$(D)/sni.reference)" = 2
@@ -77,7 +76,7 @@ event-strings:
 	test "$$(wc -l <$(D)/paths.reference)" = 2
 	timeout 10 $(INSPECT) $(HTTP_INPUT) --decode http 38080 --where 'http.request.uri.path=/intro' | jq -es 'length==2 and .[0].packet==4 and (.[0]|has("http.host")|not) and (.[0]|has("http.request.uri.path")|not)'
 	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --decode http 80 --tsv http.host,http.request.uri.path,http.response.code | tail -n+2 | cmp - <(printf '5\texample.test\t/chat\t\n6\t\t\t101\n')
-	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.sensitive==true and .tsv_encoding=="escaped_bytes") | .name] | sort == ["http.host","http.request.uri.path","http2.headers.authority","http2.headers.path","mqtt.topic","sse.data","sse.event","sse.id","tls.handshake.extensions_server_name"]'
+	timeout 10 $(INSPECT) --filters | jq -es -f tests/differential/event-text.jq
 
 .PHONY: http2-events
 compare: http2-events

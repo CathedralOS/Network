@@ -1,0 +1,14 @@
+# The catalog must advertise each text operation on exactly the fields
+# it marks as escaped, sensitive output.
+def supporting($operator):
+  [.[] | select(.operators | index($operator)) | .name] | sort;
+
+([.[] | select(.sensitive and .tsv_encoding == "escaped_bytes") | .name] | sort) as $escaped |
+$escaped == [
+  "http.host", "http.request.uri.path", "http2.headers.authority",
+  "http2.headers.path", "mqtt.topic", "sse.data", "sse.event", "sse.id",
+  "tls.handshake.extensions_server_name"
+] and
+supporting("startswith") == $escaped and
+supporting("contains") == $escaped and
+supporting("endswith") == $escaped

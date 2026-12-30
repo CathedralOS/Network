@@ -75,6 +75,8 @@ verify:
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.id=Second || sse.event=Progress' | jq -es 'length==1 and .[0].selected==0'
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --values sse.data_length | jq -es '.[0].value=="7" and .[0].occurrences==2 and .[1].value=="10" and .[1].occurrences==1'
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --follow 1 --large --decode sse --tsv sse.event,sse.id | tail -n+2 | cut -f2- | cmp - <(printf 'progress\tfirst\nmessage\tsecond\n')
+	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.data contains "ft\x0ari" && sse.data endswith "ght"' | jq -es 'length==2 and .[0]["sse.number"]==2'
+	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.data startswith "prog" || sse.data contains "second"' | jq -es 'length==1 and .[0].selected==0'
 	for args in '--decode sse 18181 --values sse.data' '--decode http 18181 --tsv sse.data' '--decode sse 18181 --values sse.id' '--decode http 18181 --where sse.event' '--decode sse 18181 --where http.request'; do
 	    status=0
 	    timeout 10 $(INSPECT) "$(DIR)/peer.pcap" $$args >"$(DIR)/refused" 2>/dev/null || status=$$?
