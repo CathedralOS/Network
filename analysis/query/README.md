@@ -113,6 +113,13 @@ Supply the same context to `display.metadata` and `display.matches_in`.
 If either `Columns.flows` or `Program.flows` is true, track flows before
 filtering and share the resulting observation. See [the inspector](../../tools/inspect/README.md#metadata-and-span-columns).
 
+`projection.frequency(name)` selects one integer column for a value
+distribution. Wire occurrences, attributes, frame metadata, flows and
+stream event scalars are available. It rejects sensitive strings and
+exact signed epoch seconds. It sets `Columns.frequency` and clears
+`Columns.tsv`. The application must check `Columns.valid` and scope
+before collecting values.
+
 ## Single predicates
 
 The narrower `predicate.omg` API operates on just the report.
