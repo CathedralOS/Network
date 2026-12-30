@@ -1,0 +1,57 @@
+# MQTT 3.1.1 client
+
+[session.omg](session.omg) drives one clean session on an ordered byte stream.
+The application supplies an approved broker connection, a nonzero grant
+generation, monotonic milliseconds, and disjoint input and output buffers.
+Use authenticated TLS for remote brokers. The test uses plain loopback.
+
+1. Zero-initialize a fresh Session per connection. Call `start` with client
+   ID, keep-alive seconds, timeout (1 to 3,600,000 ms) and independent
+   inbound and outbound topic filters of at most 1,024 bytes each. Empty
+   filters deny that direction. A changed generation or a clock regression
+   cancels the session. Handle external revocation promptly with `cancel`.
+2. Write exactly `event.write` bytes on `Write`, completing partial writes
+   before requesting more output. On transport failure, EOF or inability
+   to commit delivery, cancel and close. The state machine assumes immediate
+   handoff and cannot retract a write.
+3. Feed one direction of broker bytes to `receive` in order. Advance by
+   `consumed` and process any suffix. For `Short` retain the prefix. For
+   `Space` enlarge the output and retry with identical input. Leave four
+   bytes free for replies. The wire limit is 1 MiB per packet. An oversized
+   outbound command cannot be retried with a bigger buffer beyond this limit.
+4. Take custody only when `deliver` is set. The byte ranges belong to the
+   current input prefix. Inspect `packet.name_start..packet.name_end` and
+   `packet.payload..packet.extent`. QoS 1 can repeat. For QoS 2 take custody
+   at PUBLISH before sending PUBREC, suppress repeated delivery until
+   PUBREL and answer duplicate PUBREL with PUBCOMP. There is no durable
+   state across disconnects.
+5. In Active, `subscribe` installs or removes the approved filter. An
+   authorized matching delivery may precede SUBACK. `publish` supports
+   QoS 0, 1 and 2. Use ID zero for QoS 0 and a nonzero ID for other
+   requests. Wait for `pending == 0` before the next command. An independent
+   inbound QoS 2 exchange may use the same ID. A second simultaneous
+   inbound QoS 2 exchange exceeds capacity and closes this session.
+6. Call `poll` before the earliest pending deadline or `ping_at` (half the
+   keep-alive interval). It can generate a PINGREQ while waiting for an ACK.
+   Bound blocking I/O independently. Repeated acknowledgements do not
+   extend the exchange deadline. `disconnect` emits a final packet once
+   pending exchanges drain. Close the transport on Closed.
+
+Denied leaves a command unsent. Rejected reports an unsuccessful SUBACK
+or CONNACK. Check the phase before continuing. Failed, TimedOut, Capacity
+and Cancelled are terminal. This profile omits authentication fields, Will,
+retained writes, persistent sessions and reconnects.
+
+## Verification
+
+Run `make check-clients/mqtt` for deterministic duplicate delivery, timeout,
+short output, cancellation, rejection and crossed exchange tests. With
+Mosquitto 2 and mosquitto-clients installed, run
+`make -f tests/mqtt/Makefile` as an ordinary user. The
+[caller](../../tests/mqtt/main.omg) uses one loopback TCP flow, three-byte
+reads and bounded partial writes. Mosquitto on 127.0.0.1 port 19883
+echoes each message to the subscribing publisher. An independent subscriber
+also checks all three QoS levels and payloads. Then the caller checks a
+ping, an unsubscribe and a clean disconnect. The broker is anonymous,
+temporary and loopback-only. Use an isolated network namespace on shared
+hosts.

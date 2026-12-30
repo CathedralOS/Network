@@ -1,0 +1,417 @@
+// A clean session on one ordered transport. No hidden sends or retries.
+use {network_mqtt}/wire.omg as w;
+use {network_mqtt}/encode.omg as tx;
+use {network_mqtt}/topic.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Phase [copy] {
+    case Idle;
+    case Opening;
+    case Active;
+    case Closed;
+}
+
+public data Status [copy] {
+    case Ready;
+    case Write;
+    case Short;
+    case Space;
+    case Denied;
+    case Failed;
+    case TimedOut;
+    case Cancelled;
+    case Rejected;
+    case Capacity;
+}
+
+public data Event [copy] {
+    status: Status;
+    consumed: u64;
+    write: u64;
+    deliver: bool8;
+    packet: |w|::View;
+}
+
+public data Session {
+    phase: Phase;
+    epoch: u64;
+    now: u64;
+    keep_ms: u64;
+    timeout_ms: u64;
+    ping_at: u64;
+    ping_deadline: u64;
+    deadline: u64;
+    pending: u8;
+    id: u16;
+    incoming: u16;
+    release_deadline: u64;
+    subscribed: bool8;
+    maximum: u8;
+    input: [u8; 1024];
+    input_length: u64;
+    output: [u8; 1024];
+    output_length: u64;
+}
+
+public machine start(
+    s: @mutable Session,
+    epoch: u64,
+    now: u64,
+    keep_seconds: u16,
+    timeout_ms: u64,
+    client: @[u8],
+    input: @[u8],
+    output: @[u8],
+    b: @mutable [u8]
+) -> Event {
+    let ok: bool8 = s.phase == Phase::Idle && epoch != 0 && keep_seconds > 0 && timeout_ms > 0 && timeout_ms <= 3600000 && input.length <= 1024
+        && output.length <= 1024 && (input.length == 0 || |topic|::valid(input, true)) && (output.length == 0 || |topic|::valid(output, true))
+        && client.length > 0 && |topic|::text(client);
+    let n: u64 = match ok {
+        true -> |tx|::connect(b, client, keep_seconds),
+        false -> 0
+    };
+    let result: Status = match {
+        !ok -> Status::Denied,
+        n == 0 -> Status::Space,
+        _ -> {
+            _ = |slice|::copy_bytes_range(input, @mutable s.input[..], 0, 0, input.length);
+            _ = |slice|::copy_bytes_range(output, @mutable s.output[..], 0, 0, output.length);
+            s.input_length = input.length;
+            s.output_length = output.length;
+            s.epoch = epoch;
+            s.now = now;
+            s.keep_ms = (keep_seconds as u64) * 1000;
+            s.timeout_ms = timeout_ms;
+            s.phase = Phase::Opening;
+            wait_for(s, |w|::CONNACK, 0);
+            Status::Write
+        }
+    };
+    Event { status: result, write: n, .. }
+}
+
+machine wait_for(
+    s: @mutable Session,
+    kind: u8,
+    id: u16
+) {
+    s.id = id;
+    s.pending = kind;
+    s.deadline = s.now +| s.timeout_ms;
+    sent(s);
+}
+
+machine sent(
+    s: @mutable Session
+) {
+    s.ping_at = s.now +| (s.keep_ms / 2);
+}
+
+public machine cancel(
+    s: @mutable Session
+) {
+    s.phase = Phase::Closed;
+    s.pending = 0;
+    s.incoming = 0;
+    s.subscribed = false;
+}
+
+machine guard(
+    s: @mutable Session,
+    epoch: u64,
+    now: u64
+) -> Status {
+    let status: Status = match {
+        s.phase == Phase::Closed || s.phase == Phase::Idle -> Status::Denied,
+        epoch == 0 || epoch != s.epoch || now < s.now -> {
+            cancel(s);
+            Status::Cancelled
+        },
+        (s.pending != 0 && now >= s.deadline) || (s.ping_deadline != 0 && now >= s.ping_deadline) || (s.incoming != 0 && now >= s.release_deadline) -> {
+            cancel(s);
+            Status::TimedOut
+        },
+        _ -> {
+            s.now = now;
+            Status::Ready
+        }
+    };
+    status
+}
+
+public machine subscribe(
+    s: @mutable Session,
+    epoch: u64,
+    now: u64,
+    id: u16,
+    qos: u8,
+    remove: bool8,
+    b: @mutable [u8]
+) -> Event {
+    let g: Status = guard(s, epoch, now);
+    let n: u64 = s.input_length;
+    let kind: u8 = match remove {
+        true -> |w|::UNSUBACK,
+        false -> |w|::SUBACK
+    };
+    let e: Event = match {
+        g != Status::Ready -> Event { status: g, .. },
+        s.phase != Phase::Active || s.pending != 0 || s.subscribed != remove || id == 0 || qos > 2 || n == 0 || n > 1024 -> Event { status: Status::Denied, .. },
+        _ -> {
+            let size: u64 = |tx|::subscription(b, @s.input[..n], id, qos, remove);
+            match size == 0 {
+                true -> Event { status: Status::Space, .. },
+                false -> {
+                    match !remove {
+                        true -> {
+                            s.maximum = qos;
+                        },
+                        false -> {}
+                    };
+                    wait_for(s, kind, id);
+                    Event { status: Status::Write, write: size, .. }
+                }
+            }
+        }
+    };
+    e
+}
+
+public machine publish(
+    s: @mutable Session,
+    epoch: u64,
+    now: u64,
+    name: @[u8],
+    payload: @[u8],
+    id: u16,
+    qos: u8,
+    b: @mutable [u8]
+) -> Event {
+    let g: Status = guard(s, epoch, now);
+    let n: u64 = s.output_length;
+    let e: Event = match {
+        g != Status::Ready -> Event { status: g, .. },
+        s.phase != Phase::Active || s.pending != 0 || qos > 2 || (id == 0) != (qos == 0) || n == 0 || n > 1024 || !|topic|::matches(@s.output[..n], name) ->
+            Event { status: Status::Denied, .. },
+        _ -> {
+            let size: u64 = |tx|::publish(b, name, payload, id, qos, false, false);
+            match size == 0 {
+                true -> Event { status: Status::Space, .. },
+                false -> {
+                    match qos {
+                        1 -> wait_for(s, |w|::PUBACK, id),
+                        2 -> wait_for(s, |w|::PUBREC, id),
+                        _ -> sent(s)
+                    };
+                    Event { status: Status::Write, write: size, .. }
+                }
+            }
+        }
+    };
+    e
+}
+
+public machine poll(
+    s: @mutable Session,
+    epoch: u64,
+    now: u64,
+    probe: bool8,
+    b: @mutable [u8]
+) -> Event {
+    let g: Status = guard(s, epoch, now);
+    let e: Event = match {
+        g != Status::Ready || s.phase != Phase::Active || s.ping_deadline != 0 || (!probe && now < s.ping_at) -> Event { status: g, .. },
+        b.length < 2 -> Event { status: Status::Space, .. },
+        _ -> {
+            s.ping_deadline = now +| s.timeout_ms;
+            sent(s);
+            Event {
+                status: Status::Write,
+                write: |tx|::control(b, |w|::PINGREQ, 0),
+                ..
+            }
+        }
+    };
+    e
+}
+
+public machine disconnect(
+    s: @mutable Session,
+    epoch: u64,
+    now: u64,
+    b: @mutable [u8]
+) -> Event {
+    let g: Status = guard(s, epoch, now);
+    let e: Event = match {
+        g != Status::Ready -> Event { status: g, .. },
+        s.phase != Phase::Active || s.pending != 0 || s.incoming != 0 -> Event { status: Status::Denied, .. },
+        b.length < 2 -> Event { status: Status::Space, .. },
+        _ -> {
+            cancel(s);
+            Event {
+                status: Status::Write,
+                write: |tx|::control(b, |w|::DISCONNECT, 0),
+                ..
+            }
+        }
+    };
+    e
+}
+
+public machine receive(
+    s: @mutable Session,
+    epoch: u64,
+    now: u64,
+    data: @[u8],
+    b: @mutable [u8]
+) -> Event {
+    let g: Status = guard(s, epoch, now);
+    let p: |w|::View = match g == Status::Ready {
+        true -> |w|::read(data),
+        false -> |w|::View { .. }
+    };
+    mutable e: Event;
+    e.packet = p;
+    e.status = match {
+        g != Status::Ready -> g,
+        p.status == |w|::Status::Short -> Status::Short,
+        p.status == |w|::Status::Limit -> Status::Capacity,
+        p.status != |w|::Status::Complete -> Status::Failed,
+        s.phase == Phase::Opening ->
+            match {
+                p.kind != |w|::CONNACK || p.session -> Status::Failed,
+                p.code != 0 -> Status::Rejected,
+                _ -> {
+                    s.phase = Phase::Active;
+                    s.pending = 0;
+                    Status::Ready
+                }
+            },
+        p.kind == |w|::PINGRESP && s.ping_deadline != 0 -> {
+            s.ping_deadline = 0;
+            Status::Ready
+        },
+        p.kind == |w|::PUBLISH -> delivery(s, p, data, @mutable e, b),
+        p.kind == |w|::PUBREL -> {
+            let response: Status = ack(s, @mutable e, b, |w|::PUBCOMP, p.id);
+            match response == Status::Write && p.id == s.incoming {
+                true -> {
+                    s.incoming = 0;
+                },
+                false -> {}
+            };
+            response
+        },
+        p.id == 0 || p.id != s.id -> Status::Failed,
+        p.kind == |w|::PUBREC && (s.pending == |w|::PUBREC || s.pending == |w|::PUBCOMP) -> {
+            let response: Status = ack(s, @mutable e, b, |w|::PUBREL, p.id);
+            match response == Status::Write && s.pending == |w|::PUBREC {
+                true -> wait_for(s, |w|::PUBCOMP, p.id),
+                false -> {}
+            };
+            response
+        },
+        p.kind != s.pending -> Status::Failed,
+        _ -> complete(s, p)
+    };
+    match e.status {
+        Status::Ready -> {
+            e.consumed = p.extent;
+        },
+        Status::Write -> {
+            e.consumed = p.extent;
+        },
+        Status::Rejected -> {
+            e.consumed = p.extent;
+            match p.kind == |w|::CONNACK {
+                true -> cancel(s),
+                false -> {}
+            };
+        },
+        Status::Capacity -> cancel(s),
+        Status::Failed -> cancel(s),
+        _ -> {}
+    };
+    e
+}
+
+machine complete(
+    s: @mutable Session,
+    p: |w|::View
+) -> Status {
+    s.pending = 0;
+    let status: Status = match {
+        p.kind == |w|::UNSUBACK -> {
+            s.subscribed = false;
+            Status::Ready
+        },
+        p.kind == |w|::PUBACK || p.kind == |w|::PUBCOMP -> Status::Ready,
+        p.kind != |w|::SUBACK || p.count != 1 -> Status::Failed,
+        p.code == 128 -> Status::Rejected,
+        p.code > s.maximum -> Status::Failed,
+        _ -> {
+            s.maximum = p.code;
+            s.subscribed = true;
+            Status::Ready
+        }
+    };
+    status
+}
+
+machine ack(
+    s: @mutable Session,
+    e: @mutable Event,
+    b: @mutable [u8],
+    kind: u8,
+    id: u16
+) -> Status {
+    e.write = |tx|::control(b, kind, id);
+    let status: Status = match e.write > 0 {
+        true -> {
+            sent(s);
+            Status::Write
+        },
+        false -> Status::Space
+    };
+    status
+}
+
+machine delivery(
+    s: @mutable Session,
+    p: |w|::View,
+    data: @[u8],
+    e: @mutable Event,
+    b: @mutable [u8]
+) -> Status {
+    let n: u64 = s.input_length;
+    let ok: bool8 = (s.subscribed || s.pending == |w|::SUBACK) && p.qos <= s.maximum && n > 0 && n <= 1024 && p.name_start < p.name_end && p.name_end <= data.length
+        && |topic|::matches(@s.input[..n], @data[p.name_start..p.name_end]);
+    let result: Status = match {
+        !ok -> Status::Failed,
+        p.qos == 0 -> {
+            e.deliver = true;
+            Status::Ready
+        },
+        p.qos == 1 && s.incoming == p.id -> Status::Failed,
+        p.qos == 1 -> {
+            let status: Status = ack(s, e, b, |w|::PUBACK, p.id);
+            e.deliver = status == Status::Write;
+            status
+        },
+        s.incoming != 0 && s.incoming != p.id -> Status::Capacity,
+        _ -> {
+            let status: Status = ack(s, e, b, |w|::PUBREC, p.id);
+            match status == Status::Write && s.incoming == 0 {
+                true -> {
+                    e.deliver = true;
+                    s.incoming = p.id;
+                    s.release_deadline = s.now +| s.timeout_ms;
+                },
+                false -> {}
+            };
+            status
+        }
+    };
+    result
+}
