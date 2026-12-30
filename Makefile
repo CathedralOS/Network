@@ -8,6 +8,7 @@ PACKAGES = core/internet protocols/ethernet protocols/arp protocols/ipv4 protoco
 PACKAGES += stack/reassembly
 PACKAGES += protocols/ndp stack/neighbor
 PACKAGES += analysis/conversations
+PACKAGES += clients/cookies
 PACKAGES += stack/routing
 INTEGRATION = integrations/cathedral tests/replay
 CHECKS = $(addprefix check-,$(PACKAGES) $(INTEGRATION))
@@ -54,6 +55,11 @@ bench:
 	timeout 30 build/bench/packet_bench </dev/null
 
 verify: format-check test loopback integration bench
+
+.PHONY: psl
+psl:
+	$(RUN) --build-dir build/psl tests/psl/build.omg </dev/null
+	timeout 10 build/psl/psl </dev/null
 
 .PHONY: source-check
 source-check:
