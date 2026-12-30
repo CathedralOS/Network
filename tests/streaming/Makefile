@@ -3,6 +3,8 @@ SHELL := /bin/bash
 OMEGA ?= omega
 NGINX_BIN ?= nginx
 NGHTTPD ?= nghttpd
+BROTLI ?= brotli
+PIGZ ?= pigz
 .PHONY: check
 check:
 	timeout 120 $(OMEGA) --check --verify tests/streaming/build.omg </dev/null
@@ -21,6 +23,22 @@ check:
 	  (cat public/head; head -c -4 member) >public/truncated; (cat public/head member; printf 'extra') >public/trailing; \
 	  (cat public/head; head -c -8 member; printf '\000\000\000\000'; tail -c 4 member) >public/corrupt; \
 	  (cat public/head; seq 1 10000 | gzip -nc) >public/stored; \
+	  printf 'HTTP/1.1 200 OK\r\nContent-Encoding: Br\r\nConnection: close\r\n\r\n' >br-head; \
+	  printf 'HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nConnection: close\r\n\r\n' >z-head; \
+	  $(BROTLI) -q 5 -c public/compressed >br; $(PIGZ) -p 1 -nzc public/compressed >z; \
+	  printf 'HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n' >chunks; \
+	  (cat chunks; printf '1\r\n'; head -c 1 br; printf '\r\n%x\r\n' "$$(($$(wc -c <br)-1))"; tail -c +2 br; printf '\r\n') >pieces; \
+	  (cat pieces; printf '0\r\n\r\n') >public/br-chunks; \
+	  (cat pieces; printf '1\r\nx\r\n0\r\n\r\n') >public/br-chunk-extra; \
+	  cat br-head br >public/br; cat z-head z >public/zlib; \
+	  (cat br-head; seq 1 10000 | $(BROTLI) -q 5 -c) >public/br-split; \
+	  (cat z-head; seq 1 10000 | $(PIGZ) -p 1 -nzc) >public/z-split; \
+	  (cat br-head; head -c -1 br) >public/br-short; (cat z-head; head -c -1 z) >public/z-short; \
+	  (cat br-head br; printf 'extra') >public/br-extra; (cat z-head z; printf 'extra') >public/z-extra; \
+	  (cat z-head; tail -c +11 member | head -c -8) >public/raw-deflate; \
+	  (cat z-head; head -c -4 z; printf '\000\000\000\000') >public/z-invalid; \
+	  printf 'HTTP/1.1 200 OK\r\nContent-Encoding: br, gzip\r\nConnection: close\r\n\r\n' >public/stacked; \
+	  printf 'HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Encoding: deflate\r\nConnection: close\r\n\r\n' >public/twice; \
 	  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=fixture.test -addext subjectAltName=IP:127.0.0.1 -keyout peer.key -out peer.pem; \
 	  $(NGINX_BIN) -p "$$PWD/" -c peer.conf -e stderr & peers+=($$!); \
 	  $(NGHTTPD) -a 127.0.0.1 -d public 30673 peer.key peer.pem >h2.log 2>&1 & peers+=($$!); \
