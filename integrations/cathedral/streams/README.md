@@ -146,6 +146,27 @@ loop. Use one trusted `provider.Endpoint` per channel.
   replacing its policy. Follow the socket service's
   [tuple reuse guidance](../../../stack/sockets/#delay-tcp-reuse-after-forced-teardown).
 
+### Size segments to the route
+
+For an outgoing TCP grant, call
+`enable_path_mss(@mutable endpoint, @broker, @mutable service, now)`
+after attaching the endpoint and before its first OPEN. Check the
+return value. The provider can request this once. Datagram and listener
+workers, inactive or expired permits, a regressing clock and a second
+configuration are refused. No IPC request selects an MTU.
+
+On each new OPEN, the provider asks the [socket service](../../../stack/sockets/#use-the-route-mtu-for-tcp)
+to check the live route before sending a SYN. Success increments
+`endpoint.path_enabled`. A failed check increments `endpoint.path_refused`,
+cancels the new socket and returns `Denied` on the readiness check.
+Close the failed flow before trying another OPEN. A later attempt within
+the same permit checks the route again.
+
+The [download example](../../../examples/resources/download/#compare-two-grants)
+enables this for one connection. The other worker keeps the 536-byte
+default. Application credit, request size limits, deadlines and
+cancellation policy are independent of the segment limit.
+
 ### Monitor an idle stream
 
 Keepalive starts disabled. After attaching a TCP endpoint and before its

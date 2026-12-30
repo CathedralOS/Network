@@ -87,19 +87,24 @@ verify:
 	    6) guest=2001:db8:1::1; peer=2001:db8:1::2;;
 	    *) exit 2;;
 	esac
-	case "$(PROFILE)" in mss-route|mss-default|bulk-route|bulk-default) ;; *) exit 2;; esac
+	case "$(PROFILE)" in
+	    mss-route|mss-default|bulk-route|bulk-default) ;;
+	    pmtu)
+	        if test "$(IP_VERSION)" = 4; then peer=198.51.100.2; else peer=2001:db8:2::2; fi;;
+	    *) exit 2;;
+	esac
 	file="$(CAPTURE)"
 	test -s "$$file" && test -x "$(INSPECT)" || exit 1
-	rows="build/mss-$(IP_VERSION).tsv"
+	rows="build/$(PROFILE)-$(IP_VERSION).tsv"
 	inspect() { timeout 45 "$(INSPECT)" "$$file" "$$@" </dev/null; }
 	src=ipv$(IP_VERSION).src
 	dst=ipv$(IP_VERSION).dst
 	inspect --tsv frame.number --where "udp || (tcp && !(($$src==$$guest && $$dst==$$peer) || ($$src==$$peer && $$dst==$$guest)))" >"$$rows.other"
 	test "$$(wc -l <"$$rows.other")" = 1
 	inspect --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.seq,tcp.ack,tcp.header_length,tcp.options.mss,tcp.options.timestamp,tcp.checksum_status,tcp.payload,frame.time_epoch --where tcp >"$$rows"
-	awk -v profile="$(PROFILE)" -v family="$(IP_VERSION)" -f tests/tcp_linux/throughput.awk "$$rows"
+	awk -v profile="$(PROFILE)" -v quote="$(QUOTE)" -v family="$(IP_VERSION)" -f tests/tcp_linux/throughput.awk "$$rows"
 	if test "$(REPLAY)" != 1; then
-	    timeout 30 tshark -nr "$$file" -o tcp.check_checksum:TRUE -o tcp.relative_sequence_numbers:FALSE -Y tcp -Tfields \
+	    timeout 30 tshark -nr "$$file" -o tcp.check_checksum:TRUE -o tcp.relative_sequence_numbers:FALSE -Y 'tcp && !icmp && !icmpv6' -Tfields \
 	        -e frame.number -e tcp.srcport -e tcp.dstport -e tcp.flags -e tcp.seq_raw -e tcp.ack_raw -e tcp.hdr_len -e tcp.options.mss_val \
 	        -e tcp.options.timestamp.tsval -e tcp.checksum.status -e tcp.payload -e frame.time_epoch >"$$rows.wireshark"
 	    awk -F '\t' 'BEGIN{

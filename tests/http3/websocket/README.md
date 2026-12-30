@@ -36,6 +36,11 @@ expected ordering. A successful client exit alone is insufficient.
 Run `make -f tests/http3/websocket/Makefile browser` to verify both
 families in the same isolated namespace. For bind and close evidence
 pass `TRACE='strace -qq -e bind,close,connect,sendto -o trace.log'`.
-The [client](browser/main.omg) opens three page connections and one
-CONNECT socket per family. The peer sees a page, the accepted tunnel
-and two more pages. All refusal cases must leave that transcript intact.
+The [client](browser/main.omg) opens eight connections per family.
+The anonymous page, tunnel and next page carry no cookies. A credentialed
+page seeds a secure HttpOnly cookie and a separate page-only cookie.
+The peer checks that only the former reaches CONNECT. A redirect and a
+duplicate content type both try to overwrite it and must fail before
+Opened. The final tunnel rotates the token. The next page must send the
+page-only cookie first and the new token second. Grant refusals, changed
+trust, credential mode mismatches and revocation add no connections.

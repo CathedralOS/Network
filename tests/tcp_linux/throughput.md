@@ -92,4 +92,6 @@ They verify the quoted transmission, reject wrong scope or link
 identity, reduce the IP limit to 1280 and resegment outstanding data.
 A replacement route can lower the effective cap further. Larger
 replacement routes leave the cap unchanged on the same connection.
-The live Linux benchmark keeps the route fixed.
+The live Linux benchmark keeps the route fixed. To see Linux generate
+the ICMP responses on a smaller forwarding hop, run the separate
+[PMTU test](pmtu.md).
