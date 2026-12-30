@@ -19,7 +19,7 @@ smoke:
 	h=build/host/harness/cathedral_harness
 	timeout 180 "$$h" --format "$$PWD" "$$OMEGA_BIN" HEAD
 	timeout 180 "$$h" --format-check "$$PWD" "$$OMEGA_BIN" HEAD
-	if test "$(MIGRATE)" = 0; then git diff --quiet HEAD -- source/platform; fi
+	git diff --quiet HEAD -- source/platform
 	for cmd in source-layout check-boundary; do
 	    timeout 300 "$$h" "--$$cmd" "$$PWD" "$$OMEGA_BIN" linux_x86_64 "$$OMEGA_LIBRARY_ROOT" </dev/null
 	done

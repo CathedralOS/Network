@@ -10,8 +10,8 @@ protocol as ordinary incomplete evidence. No decryption keys are required.
 
 Hosted clients select a provider through a separate adapter. In the reviewed Omega revision, NetworkService transports bytes.
 It provides no TLS peer verification. Cathedral's
-[session implementation](https://github.com/CathedralOS/Cathedral/blob/a7e77ec6d5c292aa235f546633242f8a88cc4f41/source/platform/services/network/tls/session.omg)
-and [manifest](https://github.com/CathedralOS/Cathedral/blob/a7e77ec6d5c292aa235f546633242f8a88cc4f41/source/platform/services/network/tls/build.omg)
+[session implementation](https://github.com/CathedralOS/Cathedral/blob/3f243d88215bb68fca5fb5c016dc560007a6b044/source/platform/services/network/tls/session.omg)
+and [manifest](https://github.com/CathedralOS/Cathedral/blob/3f243d88215bb68fca5fb5c016dc560007a6b044/source/platform/services/network/tls/build.omg)
 bind OpenSSL 3 DLLs on Windows x86-64 and exercise a paired client/server
 through memory BIOs. That is a useful boundary precedent. It does not
 establish a portable TLS implementation on Linux or a live trust store.

@@ -1,8 +1,8 @@
 # Cathedral boot compatibility
 
 See [the routed guest client](../../examples/cathedral/) for a successful
-UEFI smoke boot and DNS-to-HTTP exchange using the newer 1cee10a8 kernel.
-The application is staged separately with scoped compatibility changes.
+UEFI smoke boot and DNS-to-HTTP exchange using the newer 3f243d88 kernel.
+The application is staged separately without edits to platform packages.
 
 This records checks of an **unmodified** Cathedral checkout at
 [6419011d](https://github.com/CathedralOS/Cathedral/tree/6419011d1614508a527b70a0dffc42686fb342ed).

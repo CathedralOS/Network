@@ -143,10 +143,10 @@ Use trusted dependencies. Do not substitute a live public peer.
   checks retransmission, payload and FIN exchange on the same historical pair.
   [Mixed-revision guest](../tests/cathedral_guest/userspace.md) exercises
   the newer application with compatibility edits on the older kernel.
-- [Current-kernel Cathedral](../examples/cathedral/) builds a staged
-  guest with the documented compatibility patch. The successful and
-  refused DNS answers have separate capture fixtures. Replaying these
-  inputs in CI does not boot the guest.
+- [Current-kernel Cathedral](../examples/cathedral/) runs the application
+  against pinned platform packages without modifying Cathedral. CI checks
+  the direct and staged consumers and the broker tests, then replays the
+  three captures. Run the opt-in smoke target for live isolated boots.
 - [Windowed TCP](../endpoints/tcp_window/interop.md) describes the
   independent smoltcp exchange. The committed tests replay its segments.
 - [Chromatic](https://github.com/CathedralOS/Chromatic/pull/116) pins the
