@@ -62,3 +62,20 @@ makes subsequent correlation unavailable for that flow. This avoids
 claiming unique IDs after losing evidence. IDs remain in live state.
 Returned findings expose packet references and timing only.
 See [inspection examples and limitations](../../tools/inspect/guides/quic.md).
+
+## Summarize one attempt
+
+For a final report, allocate one zeroed [attempt.Summary](attempt.omg)
+per assigned number. Call `attempt.append` on the matching summary for
+each linked header. Pass the same position, direction and header that
+went to `connection.observe`. Repeated or out-of-order capture positions,
+missing openings and unrelated findings return false without changing
+the summary. Capture order can include backward timestamps.
+
+`attempt.progress` gives the furthest observed server step, from no reply
+through a server Handshake. `response` keeps the first server reaction,
+including Retry. `server_initial` and `handshake` keep their own positions
+and elapsed times even after Retry. Adjacent client Initials contribute
+one gap when both times are known and nondecreasing. Gaps include zero
+for simultaneous observations. Counters saturate and the report records
+any byte or header count overflow.
