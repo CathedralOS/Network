@@ -197,9 +197,17 @@ build/inspect/inspect tests/differential/tcp-dns.pcap --tcp --latency --by tcp.s
 build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --latency --by mqtt.msgtype
 ```
 
+An explicit IPv6 key such as `ipv6.src` or `ipv6.dst` groups both
+64-bit halves together. Its `value` is a full eight-word hexadecimal
+address. Numeric fields such as `ipv4.src` retain their decimal format.
+Choosing an address field reveals the address. As with other repeated
+fields, `ipv6.addr` on a packet containing both addresses counts as
+repeated. [Service phase groups](joins.md#group-phases-by-an-opening-packet-field)
+use the opening packet instead of each response.
+
 The first command separates two measured A replies (mean 7.5 ms)
 and one untimed A reply from one measured AAAA reply (2 ms).
-A `latency_group` reports the raw numeric key as a decimal string,
+A `latency_group` reports its key,
 sample count and missing durations. Measured groups include the mean,
 extrema in seconds and packet numbers for both extrema.
 

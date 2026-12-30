@@ -11,6 +11,7 @@ The pure `network_query` package evaluates expressions over a [packet report](..
 | Find bytes inside a packet | [contains.omg](contains.omg) bounds the span and compiles the literal | [display.omg](display.omg) chooses the frame or reconstructed DNS message |
 | Match a time or flow | [metadata.omg](metadata.omg) reads packet context | [display.omg](display.omg) supplies context to the term |
 | Query a completed stream event | [event_schema.omg](event_schema.omg) resolves field IDs, profiles and types | [stream_fields.omg](stream_fields.omg) names each slot populated by [the adapters](../../tools/inspect/views/events/README.md) |
+| Group latency samples | [grouping.omg](grouping.omg) resolves one key, including full IPv6 addresses | [Response statistics](../statistics/#response-groups) keep exact groups |
 | Select `--tsv` or `--values` columns | [projection.omg](projection.omg) checks field and scope | [catalog.omg](catalog.omg) provides display names |
 
 ## Stream field IDs and migration

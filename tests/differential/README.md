@@ -588,6 +588,12 @@ The first connection's six durations come from TShark timestamps.
 Ambiguous names must leave only the independent TCP and TLS samples.
 The same recipe checks a missing port and a constrained TLS workspace.
 
+`make -f tests/differential/Makefile service-groups` checks all six
+[phase groupings](../../tools/inspect/guides/joins.md#group-phases-by-an-opening-packet-field).
+Compare the first final HTTP response per connection with TShark on
+the IPv6 guest capture. A 257-section capture checks that omitted
+group keys still contribute to global counts and produce exit 4.
+
 ## Conversation selection and opening timing
 
 [conversations.jq](conversations.jq) reconstructs five inputs from

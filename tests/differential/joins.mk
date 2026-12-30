@@ -145,3 +145,30 @@ tls-evidence: tls-joins
 
 include tests/differential/joins-http.mk
 include tests/differential/joins-quic.mk
+
+.PHONY: service-groups
+compare: service-groups
+service-groups: tls-joins
+	# Compare the first response headers on each connection, using the
+	# original SYN's destination. The peer serves several responses.
+	timeout 10 $(TSHARK) -nr examples/resources/resources-6.pcap -o http.desegment_body:FALSE -Y 'http.response' -Tfields \
+	  -e tcp.stream -e frame.number -e http.time | \
+	  awk -F '\t' '!seen[$$1]++ {count++; sum+=$$3; if (!low || $$3<low) {low=$$3; first=$$2} if ($$3>high) {high=$$3; last=$$2}} END {printf "%d\t%d\t%d\t%.9f\n",count,first,last,sum/count}' >$(D)/service-group.reference
+	ulimit -s 6144; timeout 10 $(INSPECT) examples/resources/resources-6.pcap --joins --http 18184 --latency --by ipv6.dst >$(D)/service-groups.jsonl
+	jq -r 'select(.kind=="latency_group" and .metric=="http.time")|[.samples,.low_packet,.high_packet,.mean]|@tsv' $(D)/service-groups.jsonl | diff -u $(D)/service-group.reference -
+	jq -es 'length==19 and .[-1].selected==2 and ([.[]|select(.kind=="latency_group")]|length)==6 and all(.[]|select(.kind=="latency_group"); .value=="2001:0db8:0001:0000:0000:0000:0000:0002" and .field=="ipv6.dst" and .samples==2)' $(D)/service-groups.jsonl
+	timeout 10 $(INSPECT) examples/resources/resources-6.pcap --joins --http 18184 --latency --by ipv6.addr | \
+	  jq -es 'length==13 and all(.[]|select(.kind=="latency_groups"); .groups==0 and .repeated==2) and .[-2].samples==2'
+	timeout 10 $(INSPECT) examples/resources/resources-6.pcap --joins --http 18184 --latency --by ipv4.dst | \
+	  jq -es 'length==13 and all(.[]|select(.kind=="latency_groups"); .groups==0 and .absent==2)'
+	timeout 10 $(INSPECT) examples/resources/resources-6.pcap --decode http 18184 --latency --by ipv6.src | \
+	  jq -es '.[0].field=="ipv6.src" and .[0].value=="2001:0db8:0001:0000:0000:0000:0000:0002" and .[0].samples>2 and .[1].groups==1'
+	timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins --tls 443 --latency --by tcp.src_port --where 'tcp.stream in {0,2}' | \
+	  jq -es 'length==25 and .[-1].selected==2 and .[0].value=="51001" and .[0].samples==1 and .[1].value=="51003" and .[1].missing==1 and .[-3].groups==2 and .[-2].samples==1 and .[-2].missing==1'
+	timeout 10 $(EDITCAP) -F pcapng -r $(D)/joins-tls.pcap $(D)/service-group.pcapng 3-9
+	for copy in {1..257}; do cat $(D)/service-group.pcapng; done >$(D)/service-many.pcapng
+	rc=0; timeout 10 $(INSPECT) $(D)/service-many.pcapng --joins --tls 443 --latency --by frame.section >$(D)/service-overflow 2>/dev/null || rc=$$?; test "$$rc" = 4
+	jq -es 'length==1549 and all(.[]|select(.kind=="latency_groups"); .groups==256 and .omitted==1) and .[-4].value=="255" and .[-2].missing==257 and .[-1].selected==257' $(D)/service-overflow
+	for fields in '' 'http.host' 'http.time' 'tls.record.length' 'tcp.stream,frame.number' 'frame.contains' 'tcp.stream --by tcp.stream'; do \
+	  rc=0; timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins --tls 443 --latency --by $$fields >$(D)/bad-service-group 2>/dev/null || rc=$$?; test "$$rc" = 2; test ! -s $(D)/bad-service-group; \
+	done
