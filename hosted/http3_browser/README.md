@@ -56,6 +56,21 @@ monotonic clock. Duplicate fields, invalid ages and unsupported offers
 cannot replace the hint. A clear directive removes it. A separate
 authorization check precedes every use.
 
+Use `preferred(@session, grant, partition, granted_port)` only when both
+the ordinary origin and that alternate UDP port are authorized. Before
+each visit it selects the origin unless the exact advertisement is live.
+The transport checks again before opening the alternative. When only
+the alternative is approved, pass `Destination::Alternative` directly.
+
+A completed alternative visit or resource batch containing a 421 retires
+the hint. It returns REFUSED with successful transport and REMOVED
+advertisement. The entire response group is discarded before staging any
+body, Set-Cookie, HSTS or new Alt-Svc fields. No GET is replayed. A later
+request with an independent grant can select the origin again. Incomplete
+transport failures produce no trusted response group. `Destination` case
+numbers and `Result` member IDs are available for external serialization.
+The live session and its grants stay private.
+
 `leave_origin` clears the active origin, cookies and hint while retaining
 the partition's HSTS rules. `revoke` permanently disables the session.
 Rotate the whole Session on login, network, trust or partition changes,
@@ -292,7 +307,7 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 66 socket bindings with
+host, Alt-Used, cookies and paths. It checks 71 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
@@ -317,7 +332,7 @@ The [response timer cases](../../tests/http3_browser/deadlines.omg) use
 a rate-limited response and a short sibling. With one stream permitted
 the peer receives the sibling only after cancellation releases credit.
 The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
-zero. Both stream limits require all 66 sockets to close.
+zero. Both stream limits require all 71 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)

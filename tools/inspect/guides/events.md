@@ -19,6 +19,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Query CONNECT and TLS](#query-connect-and-tls)
 - [Query DNS over TCP across conversations](#query-dns-over-tcp-across-conversations)
 - [Query MQTT 3.1.1 across conversations](#query-mqtt-311-across-conversations)
+- [Match MQTT replies](#match-mqtt-replies)
 - [Query WebSocket frames across conversations](#query-websocket-frames-across-conversations)
 
 ## Replay a complete flow
@@ -123,8 +124,9 @@ for quoting, operator rules and search limits.
 
 The TSV encoding uses `\xHH` byte escapes for whitespace, control and
 non-ASCII bytes, quotes, backslashes and a leading `=`, `+`, `-` or
-`@`. This keeps each value in a single cell. Oversize rows fail with
-exit 6. Treat decoded bytes as untrusted data.
+`@`. This keeps each value in a single cell. [The TSV writer](../views/payloads.omg)
+streams long escaped values through a 16 KiB buffer. A write error can
+leave a partial row. Check the exit code and treat the result as untrusted.
 
 ## Query HTTP/1.1 across conversations
 
@@ -199,12 +201,13 @@ Use `--decode sse PORT` on a cleartext EventSource capture. It reports
 each event at the packet containing its blank line. This works while the
 HTTP response is still open. Try the [nginx fixture](../../../tests/differential/sse-peer.pcap.gz)
 to see which events share a retry hint, then explicitly export their
-potentially sensitive event types and IDs.
+potentially sensitive event types, IDs and data.
 
 ```sh
 gzip -dc tests/differential/sse-peer.pcap.gz > build/sse-peer.pcap
 build/inspect/inspect build/sse-peer.pcap --decode sse 18181 --where 'sse.retry_ms=150'
 build/inspect/inspect build/sse-peer.pcap --decode sse 18181 --tsv tcp.stream,sse.number,sse.event,sse.id,sse.data_length,sse.retry_ms
+build/inspect/inspect build/sse-peer.pcap --decode sse 18181 --tsv sse.id,sse.data --where 'sse.data=left\x0aright'
 build/inspect/inspect build/sse-peer.pcap --follow 1 --large --decode sse --where 'sse.event=message && sse.id=second'
 ```
 
@@ -223,6 +226,15 @@ An unfinished capture can already contain useful events. Check `open`,
 | `sse.data_length`, `sse.type_length`, `sse.id_length` | Byte lengths after parsing, including LF between data lines |
 | `sse.retry_ms`, `sse.chunked` | Most recent valid retry hint if present, and whether HTTP used chunked transfer |
 | `sse.event`, `sse.id` | Case-sensitive text for predicates or explicit TSV columns. The default type is `message` |
+| `sse.data` | Case-sensitive dispatched data. Available for matching and explicit TSV columns |
+
+The `sse.data` predicate in the third inspection selects packet 12.
+The [event parser](../../../protocols/sse/) decodes UTF-8, replacing
+malformed sequences, then joins data lines with one LF. The exported
+value is `left\x0aright` in one TSV cell. For a partial match across that
+line break, use `sse.data contains "ft\x0ari"`. Use `sse.data` alone to match
+nonempty text or `sse.data_length=0` to include empty events. Protect
+command history and output when matching private data.
 
 Blank lines commit IDs, including ID-only records. Later events inherit
 the ID until a new ID or an empty reset. Each connection starts fresh.
@@ -447,7 +459,43 @@ The [streaming profile](../../../analysis/streams/README.md#streaming-mqtt-311)
 requires ordered data after a SYN and a supported client CONNECT before
 broker data. Inspect the JSON summary for `unsupported`, `unpaired`,
 `gap`, `partial` and `limit`. Resource limits return exit 4. For a single
-conversation with out-of-order segments, see the following mode.
+conversation with out-of-order segments, [replay a complete flow](#replay-a-complete-flow).
+
+## Match MQTT replies
+
+```sh
+build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --tsv mqtt.msgtype,mqtt.request_in,mqtt.response_to,mqtt.time,mqtt.step_time --where 'mqtt.msgid=2 && mqtt.response_to'
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --large --decode mqtt --where 'mqtt.complete=true && mqtt.time>=0.04'
+```
+
+Packets 16 and 19 start independent QoS 2 publications with ID 2.
+The final PUBCOMP in packet 25 acknowledges packet 23 and completes
+the publication from packet 19. The first command shows the stages.
+The second selects that final reply, 42.241 ms after packet 19.
+
+| Reply fields | Meaning |
+| --- | --- |
+| `mqtt.request_in`, `mqtt.request_number` | Completing packet and sender-local control number of the original request |
+| `mqtt.response_to`, `mqtt.response_to_number` | Same coordinates for the immediately preceding control on the opposite side |
+| `mqtt.complete` | True on a matching terminal reply. False on PUBREC and PUBREL |
+| `mqtt.time`, `mqtt.time_ticks` | Elapsed seconds and original ticks since the initial request |
+| `mqtt.step_time`, `mqtt.step_time_ticks` | Elapsed seconds and ticks since the preceding control |
+| `mqtt.time_reversed` | A timestamp goes backward. The affected duration is omitted |
+| `mqtt.ambiguous`, `mqtt.unmatched`, `mqtt.history_lost` | A disputed key, a reply without a matching key or an unusable connection history |
+
+The [reply queue](../../../analysis/streams/mqtt_exchanges.omg) tracks
+CONNECT, SUBSCRIBE, UNSUBSCRIBE, PINGREQ and both directions of QoS 1
+and 2 PUBLISH. Linkage shows observed control flow. Check CONNACK and
+SUBACK codes separately for success. Payload delivery remains unknown.
+No time comparison is made when either timestamp is missing.
+
+Each connection allows 16 outstanding or disputed keys. A DUP
+publication, an incorrect stage or an overlapping key stays ambiguous
+until close. Loss of either direction disables further matches.
+The summary counts `matched_stages`, `completed_exchanges` and
+`history_limits` before filtering. Exhausting a queue sets
+`mqtt.history_lost` and returns exit 4. Other connections retain
+their own history.
 
 ## Query WebSocket frames across conversations
 

@@ -234,6 +234,16 @@ example files. It checks dispatch against the known event sequence,
 including the record whose ID must never be committed at EOF.
 The first event in packet 6 precedes HTTP completion in packet 12.
 An editcap prefix ending at that first event exercises an open stream.
+Check data predicates and explicit text columns against the known
+multiline event and ensure no unterminated value escapes.
+
+The [second recording](sse-data.pcap.gz) carries a malformed UTF-8 byte,
+an inherited ID, a multiline 8192-byte event and an empty event. Compare
+TShark's HTTP object with the generated file and the completing TCP
+payload with the matching TSV column. Preserve the complete 32768-byte
+escaped data cell in ordinary and replay modes. Run
+`make -f tests/differential/sse-data.mk offline` or recreate the fixture
+with the [same nginx setup](sse-data.mk) using `live`.
 
 ```sh
 make inspect
@@ -540,6 +550,19 @@ pure stream tests.
 The complete-direction profile must also match the TShark reference and
 produce identical control rows. A WebSocket exchange presented as MQTT
 must emit no control records and leave broker data unpaired.
+
+### MQTT reply timing
+
+Run `make -f tests/differential/Makefile mqtt-pairs`. TShark supplies
+control types, IDs, direction, QoS and timestamps. The independent
+[reference calculation](mqtt-pairs.awk) derives original and preceding
+packet numbers, per-sender control numbers and exact elapsed times.
+Compare all 12 reply stages of the self-publishing client and 11 more
+stages from separate Mosquitto connections. [The tests](mqtt-pairs.mk)
+also check a backwards timestamp, packet loss and a client DUP flag
+while the broker uses the same ID. A length-preserving edit introduces
+17 unacknowledged requests. These negative cases intentionally leave
+packet checksums unchanged. The inspector runs with a 4 MiB stack.
 
 ### MQTT publication export
 

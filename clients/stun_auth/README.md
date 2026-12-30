@@ -25,13 +25,16 @@ and loader configuration trusted.
    `success`. Apply authorization and replay limits before replying.
 4. The requester calls `result` with the expected ID, key and algorithm
    after checking the sender, socket and outstanding deadline. Family
-   zero means refusal. Retire the transaction on acceptance.
+   zero means refusal. Retire the transaction on acceptance. For a signed
+   Binding error use `error_code` with the same association and checks.
+   Zero means no authenticated status. The [consent client](../ice_lite/)
+   acts on a verified 403.
 
 The tag covers the original bytes and padding before its attribute, with
 the header length adjusted through the tag. FINGERPRINT is required last.
 The packet limit is 4096 bytes. There is no socket, automatic peer
 selection, password preparation, retransmission, replay cache, long-term
-credential exchange, authenticated error response, TURN allocation or ICE
+credential exchange, outgoing error builder, TURN allocation or ICE
 checklist here. The [unauthenticated Binding client](../stun/) has its
 own distinct response policy.
 

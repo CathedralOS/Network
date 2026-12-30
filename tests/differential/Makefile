@@ -305,6 +305,7 @@ include tests/differential/fractional.mk
 compare: sse-events
 sse-events:
 	$(MAKE) -s -f tests/differential/sse-peer.mk offline
+	$(MAKE) -s -f tests/differential/sse-data.mk offline
 .PHONY: proxy-events
 compare: proxy-events
 proxy-events:
@@ -314,6 +315,11 @@ compare: tls-events
 
 include tests/differential/http2-objects.mk
 compare: http2-objects
+
+.PHONY: mqtt-pairs
+compare: mqtt-pairs
+mqtt-pairs:
+	$(MAKE) -s -f tests/differential/mqtt-pairs.mk check
 
 .PHONY: mqtt-messages
 compare: mqtt-messages

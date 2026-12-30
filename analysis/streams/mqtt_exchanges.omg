@@ -1,0 +1,191 @@
+// Correlate MQTT 3.1.1 control packets in completion order. Each sender
+// has its own packet identifier space. PUBREL has the same sender as
+// PUBLISH, whereas PUBREC and PUBCOMP travel in the opposite direction.
+use mqtt_timeline.omg as mqtt;
+use {network_mqtt}/wire.omg;
+
+public data Origin [copy] {
+    packet: u64;
+    number: u64;
+    timed: bool8;
+    ticks: u64;
+}
+
+data Slot [copy] {
+    client: bool8;
+    id: u16;
+    expected: u8;
+    ambiguous: bool8;
+    request: Origin;
+    previous: Origin;
+}
+
+public data Queue {
+    slots: [Slot; 16];
+    lost: bool8;
+}
+
+public data Finding [copy] {
+    matched: bool8;
+    complete: bool8;
+    ambiguous: bool8;
+    unmatched: bool8;
+    lost: bool8;
+    exhausted: bool8;
+    request: Origin;
+    previous: Origin;
+}
+
+// The caller supplies one queue per connection, the packet that
+// completed this control and the original interface clock. Losing
+// either sender's history permanently stops pairing in this queue.
+public machine observe(
+    queue: @mutable Queue,
+    item: |mqtt|::Event,
+    packet: u64,
+    timed: bool8,
+    ticks: u64
+) -> Finding {
+    let kind: u8 = match item.kind <= 255 {
+        true -> item.kind as u8,
+        false -> 0
+    };
+    let expect: u8 = expected(kind, item.info.qos);
+    let opening: bool8 = expect != 0;
+    let client: bool8 = match opening || kind == |wire|::PUBREL {
+        true -> item.client,
+        false -> !item.client
+    };
+    let id: u16 = item.info.id;
+    let tracked: bool8 = opening || reply(kind);
+    let current: Origin = Origin {
+        packet: packet,
+        number: item.number,
+        timed: timed,
+        ticks: ticks
+    };
+    let result: Finding = match {
+        !item.ready || packet == 0 || item.number == 0 || !tracked -> Finding { .. },
+        queue.lost -> Finding { lost: true, .. },
+        _ -> {
+            let slot_index: u64 = find(queue, client, id, kind, expect, 0, 16);
+            match {
+                slot_index >= 16 && !opening -> Finding { unmatched: true, .. },
+                slot_index >= 16 -> {
+                    queue.lost = true;
+                    Finding { lost: true, exhausted: true, .. }
+                },
+                opening -> start(@mutable queue.slots[slot_index], client, id, expect, kind == |wire|::PUBLISH && (item.flags & 8) != 0, current),
+                _ -> answer(@mutable queue.slots[slot_index], kind, current)
+            }
+        }
+    };
+    result
+}
+
+machine expected(
+    kind: u8,
+    qos: u8
+) -> u8 {
+    transition {
+        kind == |wire|::CONNECT -> |wire|::CONNACK,
+        kind == |wire|::SUBSCRIBE -> |wire|::SUBACK,
+        kind == |wire|::UNSUBSCRIBE -> |wire|::UNSUBACK,
+        kind == |wire|::PINGREQ -> |wire|::PINGRESP,
+        kind == |wire|::PUBLISH && qos == 1 -> |wire|::PUBACK,
+        kind == |wire|::PUBLISH && qos == 2 -> |wire|::PUBREC,
+        _ -> 0
+    }
+}
+
+machine reply(
+    kind: u8
+) -> bool8 {
+    kind == |wire|::CONNACK || kind == |wire|::SUBACK || kind == |wire|::UNSUBACK || kind == |wire|::PINGRESP || (kind >= |wire|::PUBACK && kind <= |wire|::PUBCOMP)
+}
+
+// CONNECT and PINGREQ carry no identifier. Distinguish them by reply
+// type. For numbered packets the namespace includes subscriptions.
+machine find(
+    queue: @Queue,
+    client: bool8,
+    id: u16,
+    kind: u8,
+    expect: u8,
+    slot_index: u64,
+    vacant: u64
+) -> u64
+    terminates by 16u64 -| slot_index
+{
+    let slot: Slot = match slot_index < 16 {
+        true -> queue.slots[slot_index],
+        false -> Slot { .. }
+    };
+    let same: bool8 = slot.client == client && slot.id == id && (id != 0 || slot.expected == kind || slot.expected == expect);
+    transition {
+        slot_index >= 16 && expect == 0 -> 16,
+        slot_index >= 16 -> vacant,
+        slot.expected == 0 -> find(queue, client, id, kind, expect, slot_index + 1, slot_index),
+        same -> slot_index,
+        _ -> find(queue, client, id, kind, expect, slot_index + 1, vacant)
+    }
+}
+
+// Without the original exchange a DUP publication cannot give a
+// trustworthy origin. Keep a disputed key unavailable until TCP close.
+machine start(
+    slot: @mutable Slot,
+    client: bool8,
+    id: u16,
+    expected_reply: u8,
+    duplicate: bool8,
+    current: Origin
+) -> Finding {
+    match slot.expected == 0 {
+        true -> {
+            $slot = Slot {
+                client: client,
+                id: id,
+                expected: expected_reply,
+                ambiguous: duplicate,
+                request: current,
+                previous: current
+            };
+        },
+        false -> {
+            slot.ambiguous = true;
+        }
+    };
+    Finding { ambiguous: slot.ambiguous, .. }
+}
+
+machine answer(
+    slot: @mutable Slot,
+    kind: u8,
+    current: Origin
+) -> Finding {
+    let result: Finding = match {
+        slot.ambiguous || slot.expected != kind -> {
+            slot.ambiguous = true;
+            Finding { ambiguous: true, .. }
+        },
+        _ -> {
+            let next: u8 = match kind {
+                |wire|::PUBREC -> |wire|::PUBREL,
+                |wire|::PUBREL -> |wire|::PUBCOMP,
+                _ -> 0
+            };
+            let finding: Finding = Finding {
+                matched: true,
+                complete: next == 0,
+                request: slot.request,
+                previous: slot.previous,
+                ..
+            };
+            slot.expected = next;
+            slot.previous = current;
+            finding
+        }
+    };
+    result
+}

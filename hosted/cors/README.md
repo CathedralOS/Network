@@ -1,8 +1,8 @@
-# HTTPS GET with browser sharing checks
+# Browser sharing checks for HTTPS
 
 `network_hosted_cors` connects the [pure CORS policy](../../clients/cors)
 to the Linux [HTTPS provider](../http) and [HTTP/3](../http3/). A call performs at most one
-credential-free OPTIONS exchange and one GET. Both use the same authorized
+credential-free OPTIONS exchange and one GET or PUT. Both use the same authorized
 HTTPS URL, verified TLS and no automatic redirects.
 
 Start at [browser.omg](browser.omg). Choose the entry point by who
@@ -12,6 +12,7 @@ owns the initiating origin and destination credentials.
 | --- | --- | --- |
 | Active page accepting decoded spans | [stream.get_from](stream.omg) or [quic_stream.get_from](quic_stream.omg) | Verify the direct route and [streaming limits](#streaming-anonymous-responses) |
 | Same anonymous read repeated by one browser | `stream.get_with_permit` or `quic_stream.get_with_permit` | Revalidate every grant before [reusing a preflight](#reuse-one-preflight) |
+| Explicit binary PUT | [put.put_to](put.omg) or [put.put_to_quic](put.omg) | Check both grants and the [upload limit](#send-one-binary-put) before any contact |
 | Active HTTP/3 page | [quic.get_from](quic.omg) | Check the local address, pinned UDP destination and extended trust profile |
 | Active HTTPS page | `get_from` | Check a pinned peer and [the browser profile](../navigation/browser.omg) before any contact |
 | Trusted policy with a numeric peer | `get_to` | Validate the [destination](../http/pinning.omg) and an independent origin grant |
@@ -109,6 +110,38 @@ reads that need no preflight clear it. The monotonic timer starts before
 OPTIONS and never restarts on a hit. Max-Age defaults to five seconds
 and is capped at two hours. Zero allows the current GET only.
 
+## Send one binary PUT
+
+Use the separate [PUT entry](put.omg) only for an independently
+authorized write. The initiating page must be active. Both direct
+transports verify the normalized target and profile trust before
+contact, then verify the HTTPS identity at the pinned numeric peer.
+
+Supply a `put.Grant` with a trusted `stream.Grant` target, explicit
+`allow_put` and a `max_upload` of 1 to 65,536 bytes. The target must
+also grant OPTIONS. Both grants apply to the same exact path and query.
+The URL, payload and any earlier GET permit confer no write authority.
+
+```omega
+let result: |browser|::Result = blocks? |put|::put_to::<Observer, accept>(
+    app, grant, address, bytes, limits, @mutable observer
+);
+```
+
+For HTTP/3, call `put_to_quic` with the local interface address after
+the grant. Keep the nonempty bytes borrowed for the call. Each call
+requires a fresh, complete OPTIONS with request method PUT and header
+name `content-type`. Only a successful preflight permits the upload.
+The content type is fixed to `application/octet-stream`. Neither
+exchange sends credentials or additional author fields.
+
+The same [streaming limits](#streaming-anonymous-responses), decoded
+response callbacks and sharing checks apply to the PUT response.
+The operation does not follow redirects or replay writes. A 421
+terminates delivery. After the PUT begins, a refusal, cancellation
+or transport error can still mean the peer applied the write. Avoid
+automatic retries on any of these outcomes.
+
 ## Anonymous reads from an active HTTPS page
 
 Call `get_from` with the browser, pinned destination, active partition,
@@ -165,7 +198,7 @@ denied preflights, including a malformed allow-methods list on a GET. Exact-size
 body, and truncated, trailing and stacked encodings exercise the
 [shared decoder](../http/representation.omg). Direct typed requests
 also check method grants, family mismatch and invalid field lengths
-before contact. Socket traces check all 86 bindings and closes.
+before contact. Socket traces check all 105 bindings and closes.
 
 ## Privileged caller
 
@@ -248,5 +281,11 @@ The [permit sequence](../../tests/cors/permits.omg) and
 [peer log](../../tests/cors/permits.txt) check repeated reads, a changed
 query, field, generation and peer grant, explicit revocation, zero and
 elapsed lifetimes, oversized OPTIONS, and loss of sharing on a hit.
-The TCP trace checks 151 connections and closes, including a
+The [PUT fixture](../../tests/cors/put.omg) compares every preflight
+and upload against [the expected methods and bytes](../../tests/cors/put.txt).
+An nginx proxy buffers the body before replying through a local Unix
+socket. It logs the full 65,536-byte case separately. The same transcript
+covers a second identical write, missed permissions, a preflight redirect,
+hidden responses, 307, 308, 421 and cancellation without replay.
+The TCP trace checks 189 connections and closes, including a
 certificate-name failure before OPTIONS. The second target exercises HTTP/1.1, HTTP/2 and concurrent provider behavior.
