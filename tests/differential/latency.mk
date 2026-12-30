@@ -34,3 +34,27 @@ latency: http-events tcp-dns-events
 	test "$$(wc -l <$(D)/http-dense.reference)" = 32
 	ulimit -s 4096; timeout 10 $(INSPECT) $(D)/http-dense.pcap --decode http 38080 --latency --where 'http.response.code=200' >$(D)/http-dense.jsonl
 	jq -es --rawfile times $(D)/http-dense.reference '($$times|split("\n")) as $$sorted | length==3 and .[0].count==32 and .[0].low==$$sorted[0] and .[0].high==$$sorted[31] and .[1].p50.rank==16 and .[1].p95.rank==31 and .[1].p99.rank==32 and .[1].p99.low==$$sorted[31] and all(.[1] | .p50,.p95,.p99; .low<=$$sorted[.rank-1] and .high>=$$sorted[.rank-1])' $(D)/http-dense.jsonl
+
+.PHONY: udp-latency
+compare: udp-latency
+udp-latency:
+	mkdir -p $(D)
+	timeout 10 $(TSHARK) -n -r tests/differential/joins.pcap -Y dns.time -T fields -e frame.number -e dns.time | sort -nk2 >$(D)/udp-latency.reference
+	ulimit -s 3072; timeout 10 $(INSPECT) tests/differential/joins.pcap --dns --latency >$(D)/udp-latency.jsonl
+	jq -r 'select(.kind=="latency_bucket") | [.low_packet,.low] | @tsv' $(D)/udp-latency.jsonl | diff -u $(D)/udp-latency.reference -
+	jq -es 'length==5 and .[3].field=="dns.time" and .[3].samples==3 and .[3].missing==1 and .[3].excluded==3 and .[3].p50.low_packet==7 and .[3].p95.high_packet==2 and .[4].kind=="dns_udp_summary" and .[4].queries==3 and .[4].matched==3 and .[4].unmatched==1' $(D)/udp-latency.jsonl
+	ulimit -s 3072; timeout 10 $(INSPECT) tests/replay/dns.pcap --dns --latency --flows 512 --where 'dns.flags.response=true && flow.reverse=true' | jq -es 'length==3 and .[0].low_packet==2 and .[1].samples==1 and .[1].excluded==0 and .[2].queries==1 and .[2].selected==1'
+	timeout 10 $(INSPECT) tests/differential/dns-answers.pcap --dns --latency | jq -es 'length==2 and .[0].samples==0 and .[0].missing==2 and .[1].unmatched==2'
+	# The same elapsed time is six ticks in one section and 6,000 in the next.
+	timeout 10 $(EDITCAP) -F nsecpcap tests/replay/dns.pcap $(D)/dns-latency-ns.pcap
+	timeout 10 $(EDITCAP) -F pcapng tests/replay/dns.pcap $(D)/dns-latency-us.pcapng
+	timeout 10 $(EDITCAP) -F pcapng $(D)/dns-latency-ns.pcap $(D)/dns-latency-ns.pcapng
+	cat $(D)/dns-latency-us.pcapng $(D)/dns-latency-ns.pcapng >$(D)/dns-latency-clocks.pcapng
+	timeout 10 $(INSPECT) $(D)/dns-latency-clocks.pcapng --dns | jq -es '.[1].section==0 and .[1].delta_ticks=="6" and .[3].section==1 and .[3].delta_ticks=="6000" and .[3].request==3'
+	timeout 10 $(INSPECT) $(D)/dns-latency-clocks.pcapng --dns --latency | jq -es 'length==3 and .[0].count==2 and .[0].low=="0.000006000" and .[0].low==.[0].high and .[1].buckets==1 and .[2].matched==2'
+	# Two outstanding identical questions leave the response ambiguous.
+	{ head -c112 tests/replay/dns.pcap; tail -c+25 tests/replay/dns.pcap; } >$(D)/dns-latency-tie.pcap
+	timeout 10 $(INSPECT) $(D)/dns-latency-tie.pcap --dns --latency | jq -es 'length==2 and .[0].samples==0 and .[0].missing==1 and .[1].ambiguous==1'
+	for arguments in '--dns --latency --capacity 512' '--dns --latency --where dns.time' '--dns --latency --latency'; do \
+	  status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap $$arguments >$(D)/udp-latency-errors 2>/dev/null || status=$$?; test $$status = 2 && test ! -s $(D)/udp-latency-errors; \
+	done

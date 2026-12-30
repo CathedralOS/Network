@@ -546,8 +546,14 @@ clocks, ambiguous matches, empty filters and replay use the same paths.
 The [long HTTP benchmark](../benchmarks/capture/README.md) checks that
 an interim reply cannot contribute an extra latency sample.
 
+The UDP check compares the three matched responses in [joins.pcap](joins.pcap)
+to TShark. One response has no matching request. A duplicated query
+in another trace must keep its response ambiguous. A two-section
+PCAPNG combines the same six-microsecond delay from a microsecond and
+a nanosecond clock. Both measurements must share a histogram bucket.
+
 ```sh
-make -f tests/differential/Makefile latency
+make -f tests/differential/Makefile latency udp-latency
 ```
 
 ## Exact time selection
