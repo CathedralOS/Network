@@ -66,6 +66,12 @@ For later HTTP sessions the [answer lifetime profile](../examples/resources/dns/
 shows when a new question can use a [retained address](../examples/cathedral/service/resolution.omg)
 and when a changed grant requires a new lookup.
 
+For an outgoing request body, follow [the guest uploader](../examples/resources/upload.omg)
+through [write readiness](../integrations/cathedral/http/client.omg)
+and the [binary transfer captures](../examples/resources/upload/).
+The application observes queued bytes. The Linux peer can separately
+confirm how many reached storage.
+
 The [optional browser entry](../examples/chromatic/build.omg) selects
 [LinkedPage](../examples/chromatic/main.omg) for the device-free supervisor.
 The provider admits the exact request sequence. Compare the valid and

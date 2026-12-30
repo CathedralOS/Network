@@ -14,6 +14,12 @@ RELOAD ?= 0
 REDIRECTS ?= 0
 DNS_TCP ?= 0
 DNS_TTL ?= 0
+UPLOAD ?= 0
+ifneq ($(UPLOAD),0)
+ifneq ($(GUEST):$(UPLOAD):$(DNS_TCP):$(DNS_TTL),resources:1:0:0)
+$(error Select UPLOAD=1 only with GUEST=resources and the default DNS policy)
+endif
+endif
 ifneq ($(DNS_TTL),0)
 ifneq ($(GUEST):$(DNS_TTL):$(DNS_TCP),resources:1:0)
 $(error Select DNS_TTL=1 only with GUEST=resources and DNS_TCP=0)
@@ -198,7 +204,12 @@ stage:
 	        grep -Fq '<|main|::omega_app_step6>' "$$build"
 	    fi
 	fi
-	if test "$(DNS_TTL)" = 1; then
+	if test "$(UPLOAD)" = 1; then
+	    entry="$$stage/examples/resources/main.omg"
+	    sed -i 's/^use consumer.omg;$$/use upload.omg as consumer;/;s/|provider|::run(/|provider|::run_with_upload(/' "$$entry"
+	    grep -Fxq 'use upload.omg as consumer;' "$$entry"
+	    grep -Fq '|provider|::run_with_upload(' "$$entry"
+	elif test "$(DNS_TTL)" = 1; then
 	    entry="$$stage/examples/resources/main.omg"
 	    sed -i 's/^use consumer.omg;$$/use renewal.omg as consumer;/;s/|provider|::run(/|provider|::run_with_renewals(/' "$$entry"
 	    grep -Fxq 'use renewal.omg as consumer;' "$$entry"
@@ -280,6 +291,7 @@ replay:
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-dns
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-renewal
+	$(MAKE) --no-print-directory -f examples/resources/upload/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/reload/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/redirects/peer.mk replay
