@@ -20,7 +20,7 @@ decoder requires a client role, it assumes A.
 
 | Protocol | Ordered segment input | Examples and failure cases |
 | --- | --- | --- |
-| TLS | [Records, hellos and control evidence](timeline.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
+| TLS | [Records, hellos and control evidence](timeline.omg), [response time](hello_timing.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
 | HTTP CONNECT | [Separate a proxy response from subsequent tunnel bytes](tunnel.omg) | [Split headers, denials and unpaired data](tests/tunnel.omg) |
 | HTTP/1.1 | [Request and response pairing](web.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
 | HTTP/2 | [Frame and header assembly](h2_timeline.omg), [multiplexed replies](h2_exchanges.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
@@ -472,6 +472,22 @@ status and provenance. This passive observation requires no client-side
 handshake evidence. [Full follow](#follow-a-tls-12-server-certificate-chain)
 checks both hellos, the DER envelopes and complete record streams.
 No other bodies are retained. A later gap cannot retract earlier events.
+
+### Time the first TLS response
+
+Keep one [clock](hello_timing.omg) per TCP conversation. Pass every
+ready timeline event to `observe` before filtering. Supply the sender
+role, completing packet number, clock availability and original ticks.
+The first visible ServerHello or an initial fatal server alert is
+a response. A HelloRetryRequest occupies the ServerHello slot. The
+clock cannot report further handshake rounds or completion of TLS.
+
+`request` refers to the packet that completed the ClientHello.
+`measured` distinguishes a zero duration from unavailable timing.
+`reversed` retains the link but omits the duration. Missing or repeated
+requests and a response that began before the request completed give
+`unmatched`. Reuse neither the clock nor packet IDs across connections.
+See the [TLS timing examples](../../tools/inspect/guides/events.md#time-the-first-tls-response).
 
 ## Streaming HTTP/1.1 dissection
 

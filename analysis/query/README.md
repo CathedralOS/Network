@@ -408,6 +408,9 @@ execution. The `proxy` profile accepts both `proxy.*` and `tls.*` fields
 on one row. For example, `proxy.target_port=443 && tls.handshake.type=1`
 matches a visible ClientHello after a successful CONNECT to port 443.
 Direct TLS has no proxy metadata, so its profile rejects that query.
+Use `tls.time>=0.005` to select a [first server reaction](../../tools/inspect/guides/events.md#time-the-first-tls-response)
+at least five milliseconds after the completed ClientHello. Both
+direct TLS and CONNECT support this query.
 Use `tls.alert_message.fatal=true` for visible fatal alerts. A zero
 description means close_notify. An absent description can indicate
 a protected control record. Check `tls.control.status` for details.

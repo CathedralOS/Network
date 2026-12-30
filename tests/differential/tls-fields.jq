@@ -2,6 +2,7 @@
 [.[] | select(.scope == "tls")] as $tls |
 all($tls[]; .tsv == true) and
 ([$tls[].name] | sort) == ([
+    "tls.response_to", "tls.time", "tls.time_ticks", "tls.time_reversed", "tls.unmatched",
     "tls.control.status", "tls.change_cipher_spec", "tls.alert_message",
     ("tls.alert_message." + ("level", "desc", "fatal", "close_notify")),
     ("tls.record." + ("content_type", "version", "length", "offset", "start_packet", "number")),

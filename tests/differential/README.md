@@ -373,6 +373,22 @@ Compare each hello's final packet, role, length, legacy version, cipher
 count, visible ALPN, visible supported versions, server cipher and client
 host name length with TShark. Check the JSON output omits the hostname.
 
+## TLS response time
+
+Run `make -f tests/differential/Makefile tls-time`. The [comparison](tls-time.mk)
+uses TShark message types, ports and packet times to derive first-response
+links and durations for two direct handshakes, eight CONNECT tunnels,
+three failed connections and one [retry](tls-retry.pcap.gz). It checks
+grouping by cipher, target port and alert code, as well as a lost
+ClientHello and a timestamp reversal.
+
+Run `make -f tests/differential/tls-time.mk live` on Linux with OpenSSL,
+libpcap, iproute2 and user and network namespaces available. An isolated
+client offers a key share for its first group. The local server selects
+the next mutually supported group and requests another ClientHello.
+A successful HTTP exchange confirms that both peers completed the
+handshake. The capture contains no session keys.
+
 ## TLS controls
 
 [tls-controls.mk](tls-controls.mk) compares frame numbers, streams,
