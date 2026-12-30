@@ -88,3 +88,22 @@ For a reset, it refuses complete object export. The earlier response
 bytes remain evidence. A capture alone cannot show whether an
 application accepted those bytes. The live guest markers supply that
 decision.
+
+## Recorded runs
+
+Both fresh builds used Network
+`63e2dd8885294a93e1aa6664f5167ab10ab9abee`, Cathedral
+`cca8bf49a568db15db102940f8e359f5017e2a3a` and Omega
+`e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2`. Each passed 108 staged
+native and interpreter comparisons. The captures preserve the exact
+repeats observed across both streams in each isolated boot. Frame
+numbers and retransmissions may differ in another run.
+
+| Family | Case | Asset SYN | Download SYN | Reset | Repeated segments | Repeated bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| IPv4 | ranges | 16 | 18 | — | 3 | 1416 |
+| IPv4 | replacement | 15 | 17 | 100 | 2 | 880 |
+| IPv4 | missing | 15 | 17 | 59 | 0 | 0 |
+| IPv6 | ranges | 19 | 21 | — | 1 | 440 |
+| IPv6 | replacement | 19 | 21 | 94 | 0 | 0 |
+| IPv6 | missing | 19 | 21 | 72 | 0 | 0 |

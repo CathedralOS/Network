@@ -386,6 +386,7 @@ replay:
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-renewal
 	$(MAKE) --no-print-directory -f examples/resources/dns/service.mk replay replay-probes replay-gateway
 	$(MAKE) --no-print-directory -f examples/resources/upload/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/resources/download/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/reload/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/redirects/peer.mk replay
