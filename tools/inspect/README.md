@@ -70,6 +70,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | List or export a visible TLS 1.2 server certificate | `--follow FIRST --tls --certificates` | [TLS server certificates](guides/applications.md#export-visible-server-certificates) |
 | Trace MQTT 5 topic aliases and properties | `--decode mqtt5 PORT` | [MQTT 5](guides/events.md#query-mqtt-5) |
 | Save an MQTT payload or its topic | `--follow FIRST (--mqtt or --mqtt5) --messages` | [MQTT publications](guides/applications.md#export-mqtt-publications) |
+| Trace WebSockets across HTTP/2 tunnels | `--decode websocket2 PORT` | [Extended CONNECT](guides/websocket2.md) |
 | Extract a complete WebSocket message | `--follow FIRST --websocket --messages` | [WebSocket messages](guides/applications.md#export-websocket-messages) |
 | Export a response chosen by a filter | `--decode web PORT[,PORT] --object --where EXPR` | [Transfer filter](guides/objects.md#export-by-transfer-filter) |
 | List or export HTTP/1 and HTTP/2 responses | `--follow FIRST --objects` | [HTTP objects](guides/objects.md) |

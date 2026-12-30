@@ -763,6 +763,14 @@ and adds two hand-encoded FIN/ACKs at sequences 177 and 156. Check every
 IP and TCP checksum with TShark, then compare WebSocket frame opcodes,
 payload lengths and packet origins after the upgrade.
 
+### WebSockets over HTTP/2
+
+The [extended CONNECT comparison](websocket2/README.md) replays
+independent nghttp2 and ws peers with a refused stream and a normal
+GET interleaved with two WebSocket tunnels. It checks every frame in
+both directions with TShark. Run
+`make -f tests/differential/websocket2/Makefile` after building the inspector.
+
 ### WebSocket message export
 
 [Replay the websocketd recording](ws-peer.mk) with
