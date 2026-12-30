@@ -110,5 +110,5 @@ verify-reader:
 	cd "$$NETWORK"
 	timeout 360 "$$OMEGA_BIN" build --build-dir build/inspect tools/inspect/build.omg </dev/null
 	for family in 4 6; do
-	    timeout 2400 $(MAKE) --no-print-directory -f examples/cathedral/Makefile tap GUEST=resources SEPARATE_READER=1 IP_VERSION="$$family" | tee "$$LAB/reader-$$family.log"
+	    timeout 2400 $(MAKE) --no-print-directory -f examples/cathedral/Makefile tap GUEST=resources SEPARATE_READER=1 IP_VERSION="$$family" 2>&1 | tee "$$LAB/reader-$$family.log"
 	done

@@ -26,6 +26,8 @@ To fetch one exact resource only after checking its DNS answer, follow
 [the service grants](resources/dns/dispatch/) on one guest channel.
 To observe a Linux TLS decision from a cleartext guest connection,
 run the [fixed origin gateway](resources/gateway/).
+To build a separate application ELF for Cathedral's standard userland
+tools, see the [standalone HTTP reader](resources/reader/).
 To fetch a manifest, stylesheet and SVG over one TCP connection,
 see the [HTTP client guest](resources/).
 To discover and verify up to 30 linked assets from two documents,

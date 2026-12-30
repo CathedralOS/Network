@@ -6,6 +6,10 @@ retrieves two resources using the
 task independently loads an 8192-byte asset. Only the
 [provider](service/provider.omg) has access to the network device.
 
+The [standalone reader](reader/) gives that second task its own ELF
+built from a committed source export. It verifies every byte of the asset
+and refuses a changed final byte while the first task keeps working.
+
 For one name, one application channel and one approved request, see
 [DNS and HTTP service grants](dns/dispatch/). The provider verifies
 the exact request and independently checks the delivered DNS reply. For a
