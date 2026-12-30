@@ -33,6 +33,23 @@ own tracker as well. A recognized reply can have a negative DNS result.
 A correlation indicates an observed sequence. It cannot establish
 why an application opened a connection.
 
+### Select packets for a transport retry
+
+Use [fallback_packets.omg](fallback_packets.omg) for verified replay.
+Call `include` for every selected row after correlation ends. Pass
+`valid_request` only for a complete original UDP question and an
+unambiguous TCP direction. The [event adapter](../../tools/inspect/views/events/dns_fallback.omg)
+checks the query's packet number before its transient slot can be reused.
+If any selected exchange is incomplete, discard the entire selection.
+
+The selection holds four ranges per exchange. Exact UDP packet numbers
+share one group. Each TCP sender has a separate group and up to one
+range per message. A sorted table permits binary search even when
+responses arrive out of order. On replay, check `datagram` for UDP and
+`segment` for TCP with the original stream number and direction.
+[Unit tests](tests.omg) cover adjacent and split messages, hidden
+senders, out-of-order responses and all-or-nothing selection.
+
 ## Follow a connection
 
 1. Number every record from 1 in capture order. Obtain its

@@ -89,11 +89,17 @@ machine read(
 {
     state.port = port;
     state.dns_fallback = output == |view|::EventOutput::DnsFallback;
+    state.tally.quic_attempts = output == |view|::EventOutput::QuicAttempts;
     state.tally.protobuf = output == |view|::EventOutput::Protobuf;
     match output {
         |view|::EventOutput::Interval { seconds, nanoseconds } -> {
             state.tally.intervals.packets.seconds = seconds;
             state.tally.intervals.packets.nanoseconds = nanoseconds;
+        },
+        |view|::EventOutput::CaptureFallback -> {
+            state.dns_fallback = true;
+            state.tally.capture = true;
+            state.capture_exchanges = true;
         },
         |view|::EventOutput::CaptureExchanges -> {
             state.tally.capture = true;
@@ -146,9 +152,12 @@ machine dispatch(
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
 {
     let result: i32 = match state.family {
-        |event|::QUIC -> {
-            blocks? inspect_stream::<|quic|::Storage, |quic|::LongHeaders>(state, source, file, values_index, columns, predicate)
-        },
+        |event|::QUIC ->
+            match state.tally.quic_attempts {
+                true -> blocks? retained::<|quic|::Attempts,
+                |quic|::ByAttempt, |quic|::Results>(state, source, file, values_index, columns, predicate), false -> blocks? inspect_stream::<|quic|::Storage,
+                |quic|::LongHeaders>(state, source, file, values_index, columns, predicate)
+            },
         |event|::TCP -> {
             blocks? tcp_segments(state, source, file, values_index, columns, predicate)
         },
@@ -166,8 +175,9 @@ machine dispatch(
         },
         |event|::DNS ->
             match state.dns_fallback {
-                true -> blocks? dns_fallback(state, source, file, values_index, columns, predicate),
-                false -> blocks? inspect_stream::<|dns|::Storage,
+                true -> blocks? retained::<|fallback|::Storage,
+                |fallback|::Retries, |fallback|::Results>(state, source, file, values_index, columns, predicate), false ->
+                    blocks? inspect_stream::<|dns|::Storage,
                 |dns|::Messages>(state, source, file, values_index, columns, predicate)
             },
         |event|::SSE -> {
@@ -187,8 +197,8 @@ machine dispatch(
     result
 }
 
-// Cross-transport correlation needs the retained rows after the scan.
-machine dns_fallback(
+// Deferred views read the retained decoder rows before releasing storage.
+machine retained<Storage, const Handler: |profile|::Profile<Storage>, const Results: |profile|::Retained<Storage>>(
     state: @mutable |profile|::State,
     source: @mutable |input|::Source,
     file: |fs|::File,
@@ -199,29 +209,29 @@ machine dns_fallback(
     blocks?
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
 {
-    let result: i32 = match |pages|::allocate_zeroed::<|fallback|::Storage>(1) {
+    let result: i32 = match |pages|::allocate_zeroed::<Storage>(1) {
         |pages|::ZeroedAllocation::Failed -> 4,
         |pages|::ZeroedAllocation::Ready { storage } -> {
-            mutable history: |pages|::PageBuffer<|fallback|::Storage> = move storage;
-            let code: i32 = blocks? fallback_scan(
+            mutable history: |pages|::PageBuffer<Storage> = move storage;
+            let code: i32 = blocks? retained_scan::<Storage, Handler, Results>(
                 state,
-                |pages|::as_mut_slice::<|fallback|::Storage>(@mutable history),
+                |pages|::as_mut_slice::<Storage>(@mutable history),
                 source,
                 file,
                 values_index,
                 columns,
                 predicate
             );
-            |pages|::release_plain::<|fallback|::Storage>(move history);
+            |pages|::release_plain::<Storage>(move history);
             code
         }
     };
     result
 }
 
-machine fallback_scan(
+machine retained_scan<Storage, const Handler: |profile|::Profile<Storage>, const Results: |profile|::Retained<Storage>>(
     state: @mutable |profile|::State,
-    instances: @mutable [|fallback|::Storage],
+    instances: @mutable [Storage],
     source: @mutable |input|::Source,
     file: |fs|::File,
     values_index: @mutable [|expanded|::Cell],
@@ -232,13 +242,14 @@ machine fallback_scan(
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
 {
     let status: i32 = match instances.length == 1 {
-        true -> blocks? scan_table::<|fallback|::Storage,
-        |fallback|::Retries>(state, @mutable instances[0], source, file, values_index, columns, predicate), false -> 4
+        true -> blocks? scan_table::<Storage,
+        Handler>(state, @mutable instances[0], source, file, values_index, columns, predicate), false -> 4
     };
     let code: i32 = match {
         status != 0 || instances.length != 1 -> status,
         |rendering|::limited(state) -> 4,
-        _ -> |fallback|::finish(@instances[0], @mutable state.line, @state.tally)
+        state.tally.capture -> 0,
+        _ -> Results::finish(@instances[0], @mutable state.line, @mutable state.tally)
     };
     code
 }
@@ -352,10 +363,10 @@ machine scan_table<Storage, const Handler: |profile|::Profile<Storage>>(
                             let selections: @mutable [|flows|::Selection] = |pages|::as_mut_slice::<|flows|::Selection>(@mutable selection_pages);
                             let status: i32 = match {
                                 selections.length != 1 -> 4,
-                                state.capture_exchanges && state.family != |event|::HTTP -> {
+                                state.capture_exchanges && !state.dns_fallback && state.family != |event|::HTTP -> {
                                     blocks? save_ranges::<Storage, Handler>(state, storage, entries, selections, source, file, values_index, columns, predicate)
                                 },
-                                state.capture_exchanges -> {
+                                state.capture_exchanges && !state.dns_fallback -> {
                                     blocks? save_http::<Storage, Handler>(state, storage, entries, selections, source, file, values_index, columns, predicate)
                                 },
                                 _ -> {

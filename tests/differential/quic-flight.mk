@@ -25,6 +25,13 @@ check:
 	    timeout 10 $(INSPECT) "$$file" --decode quic "$$port" >"$$dir/$$port.json"
 	    jq -se 'all(.[]; (has("tcp.stream") or has("quic.long.dcid") or has("quic.long.scid") or has("quic.long.token")) | not) and
 	      .[-1].kind=="quic_summary" and .[-1].long_headers==(length-1)' "$$dir/$$port.json" >/dev/null
+	    timeout 15 $(TSHARK) -n --disable-protocol quic -r "$$file" -T fields -e frame.number -e frame.time_epoch >"$$dir/clock"
+	    awk -f tests/differential/quic-attempt.awk "$$dir/clock" "$$dir/$$port.ref" >"$$dir/$$port.attempts"
+	    timeout 10 $(INSPECT) "$$file" --decode quic "$$port" --attempts |
+	      jq -r 'select(.kind=="quic_attempt") | [."quic.connection.number",."udp.stream",."quic.long.version",."quic.initial_in",.status,
+	        ."quic.response_in",."quic.time_ticks",."quic.handshake_in",."quic.handshake_time_ticks",.last,.last_index,.long_headers,
+	        .packets,.client_bytes,.server_bytes,.client_initials,.timed_gaps,.min_gap_ticks,.max_gap_ticks] | @tsv' |
+	      diff -u "$$dir/$$port.attempts" -
 	done
 	summary() {
 	    jq -se ".[-1] | .long_headers==$$2 and .connections==$$3 and .first_responses==$$4 and .server_handshakes==$$5 and .conflicts==$$6" "$$dir/$$1.json" >/dev/null
@@ -83,4 +90,32 @@ check:
 	timeout 10 $(INSPECT) "$$dir/full" --decode quic 443 >"$$dir/full.json" || status=$$?
 	test "$$status" = 4
 	jq -se '.[-1].connections==8 and .[-1].limits==2 and [.[] | select(."quic.history_lost"==1) | .packet]==[9,10]' "$$dir/full.json" >/dev/null
+	inspect --attempts --where 'quic.first_handshake && udp.stream=1' |
+	  jq -se 'length==2 and .[0]."quic.connection.number"==1 and .[0].matching_headers==1 and .[0].long_headers==5 and .[0].handshake_index==2 and .[-1].selected_attempts==1' >/dev/null
+	timeout 10 $(INSPECT) /dev/stdin --decode quic 18853 --attempts --where quic.conflict <"$$dir/doq" |
+	  jq -se 'length==1 and .[0].selected_attempts==0 and .[0].selected_unlinked==8' >/dev/null
+	refuse --decode tcp 443 --attempts
+	refuse --decode quic 443 --attempts --latency
+	refuse --decode quic 443 --attempts --where http.request.method
+	status=0
+	timeout 10 $(INSPECT) "$$dir/full" --decode quic 443 --attempts >"$$dir/refused" 2>/dev/null || status=$$?
+	test "$$status" = 4
+	test ! -s "$$dir/refused"
+	# Fill every history in the 4,096-flow capture index. Change the UDP
+	# source port and first client ID byte in offline copies, no disk spool.
+	od -An -tu1 -v "$$dir/initial" | LC_ALL=C awk '
+	  {for (offset=1;offset<=NF;offset++) bytes=bytes sprintf("%c",$$offset)}
+	  END {
+	    header=substr(bytes,1,24)
+	    prefix=substr(bytes,25,50)
+	    between=substr(bytes,77,31)
+	    tail=substr(bytes,109)
+	    printf "%s",header
+	    for (port=30000;port<34096;port++) {
+	      for (attempt=1;attempt<=8;attempt++)
+	        printf "%s%c%c%s%c%s",prefix,int(port/256),port%256,between,attempt,tail
+	    }
+	  }' |
+	timeout 45 $(INSPECT) /dev/stdin --decode quic 443 --attempts --where 'quic.connection.number=32767' |
+	  jq -se 'length==2 and .[0]."udp.stream"==4095 and .[0]."quic.initial_in"==32768 and .[0].status=="unanswered" and .[-1].selected_attempts==1 and .[-1].connections==32768 and .[-1].limits==0' >/dev/null
 	echo 'QUIC long-header correlation matched 96 headers across four ports'

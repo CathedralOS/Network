@@ -62,6 +62,35 @@ requires in-order traffic. The command accepts a pipe and buffers up to
 256 TC replies, 32 UDP interface histories and 4,096 conversations.
 A tracker eviction or budget failure returns exit 4 before reporting.
 
+## Save the UDP and TCP exchange together
+
+Use the same selection as the JSON report. Add `--capture-exchanges`
+after `--fallback` to save both UDP datagrams and the payload segments
+carrying the matched TCP question and reply.
+
+```sh
+gzip -dc tests/differential/dns-fallback/truncated.pcap.gz >build/fallback.pcap
+build/inspect/inspect build/fallback.pcap --dns --fallback --where 'frame.number=2'
+build/inspect/inspect build/fallback.pcap --dns --fallback --capture-exchanges --where 'frame.number=2' >build/retry.pcap
+tshark -n -2 -r build/retry.pcap -Y dns -T fields -e frame.number -e dns.flags.truncated
+```
+
+In this fixture the TCP reply is a complete length-prefixed message
+with TC set again. The output retains original packets 1, 2, 6, 8 and 9.
+TShark reports the complete TCP reply on output packet 5. SYN and ACK-only
+packets stay out. Reopening this subset with an inspector that requires
+a SYN cannot reconstruct the full connection. Shared segments may
+contain unrelated data, names and addresses. Protect the output.
+
+Every selected chain must have status `answered` or `tcp_truncated`,
+a complete original UDP datagram and unambiguous TCP direction.
+A readable question in a partially captured datagram may suffice for
+timing evidence but fails export. Any incomplete selection returns
+19 before writing a header. With no matches, only the usual capture
+metadata remains. The [two-pass verification and metadata policy](captures.md#save-whole-flows-matching-an-event)
+applies. Use a stable seekable source and check the exit code before
+using the result.
+
 ## DNS over UDP
 
 Use `--dns --capture-exchanges` with ordinary packet fields on a seekable

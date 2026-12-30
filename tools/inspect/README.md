@@ -24,6 +24,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | I want to… | Start with | Guide |
 | --- | --- | --- |
 | Read annotations or drop counts, compare files, or write a subset | `--metadata`, `--names`, `--compare`, `--capture`, `--capture-names` | [Capture files](guides/captures.md) |
+| Save a UDP question, truncated reply and paired TCP retry | `--dns --fallback --capture-exchanges` | [DNS fallback packets](guides/dns.md#save-the-udp-and-tcp-exchange-together) |
 | Save paired unicast UDP questions and replies | `--dns --capture-exchanges` | [DNS datagrams](guides/dns.md#dns-over-udp) |
 | Save DNS questions and replies across split TCP segments | `--decode dns PORT --capture-exchanges` | [Matched DNS messages](guides/dns.md) |
 | Save MQTT request and reply packets including QoS 2 stages | `--decode mqtt PORT --capture-exchanges` or `--decode mqtt5 PORT --capture-exchanges` | [MQTT exchanges](guides/captures.md#save-an-mqtt-exchange) |
@@ -49,7 +50,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Export a complete TCP direction from a file | `--follow FIRST --large --raw-a` or `--raw-b` | [Large transfers](guides/tcp.md#large-transfers) |
 | Query events in a large or reordered TCP conversation | `--follow FIRST --large --decode NAME` | [Replay a complete flow](guides/events.md#replay-a-complete-flow) |
 | Read messages in one TCP conversation | `--follow FIRST --full` with a protocol | [Application records](guides/applications.md) |
-| Match QUIC Initials, responses and Handshakes on a UDP service | `--decode quic PORT` | [QUIC attempts](guides/quic.md) |
+| Match QUIC Initials, responses and Handshakes on a UDP service | `--decode quic PORT [--attempts]` | [QUIC attempts](guides/quic.md) |
 | Query HTTP, TLS, DNS, MQTT or WebSocket across conversations | `--decode NAME PORT` | [Stream events](guides/events.md) |
 | Read server-sent data in an open HTTP response | `--decode sse PORT --tsv sse.data` | [EventSource records](guides/events.md#query-server-sent-events) |
 | Match a proxy reply to the TLS records in its tunnel | `--decode proxy PORT` | [CONNECT and TLS](guides/events.md#query-connect-and-tls) |
