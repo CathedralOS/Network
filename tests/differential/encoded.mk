@@ -2,6 +2,7 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 OMEGA ?= omega
+INSPECT ?= build/inspect/inspect
 TSHARK ?= tshark
 FIXTURES := tools/inspect/fixtures
 DECODED := timeout 10 build/decoded/inspect_decoded
@@ -28,7 +29,7 @@ check:
 	    test $$status = 4; test ! -s $(D)/rejected; \
 	    $(DECODED) "$$capture" --follow 1 $$option --decoded $$number | cmp - "$$dir/$$name"; \
 	    $(DECODED) "$$capture" --follow 1 $$option --object $$number >"$$dir/body"; \
-	    timeout 10 build/inspect/inspect "$$capture" --follow 1 $$option --object $$number | cmp - "$$dir/body"; \
+	    timeout 10 $(INSPECT) "$$capture" --follow 1 $$option --object $$number | cmp - "$$dir/body"; \
 	    test "$$(wc -c <"$$dir/body")" = "$$(jq -s ".[$$((number-1))].length" "$$dir/catalog")"; \
 	  done; \
 	done
@@ -41,14 +42,14 @@ check:
 	  test "$$status" = "$${pair#*:}"; test ! -s $(D)/rejected; \
 	  $(DECODED) "$$capture" --follow 1 --object $$number >$(D)/stored; test -s $(D)/stored; \
 	done
-	@status=0; timeout 10 build/inspect/inspect $(FIXTURES)/encoded-http.pcap --follow 1 --decoded 1 >$(D)/rejected 2>$(D)/diagnostic || status=$$?; \
+	@status=0; timeout 10 $(INSPECT) $(FIXTURES)/encoded-http.pcap --follow 1 --decoded 1 >$(D)/rejected 2>$(D)/diagnostic || status=$$?; \
 	test $$status = 15; test ! -s $(D)/rejected
 	$(DECODED) $(FIXTURES)/objects.pcap --follow 1 --decoded 2 >$(D)/plain-body
-	timeout 10 build/inspect/inspect $(FIXTURES)/objects.pcap --follow 1 --object 2 | cmp - $(D)/plain-body
+	timeout 10 $(INSPECT) $(FIXTURES)/objects.pcap --follow 1 --object 2 | cmp - $(D)/plain-body
 
 	$(DECODED) $(FIXTURES)/encoded-http.pcap --follow 1 --large --decoded 7 | cmp - <(head -c 262145 /dev/zero)
-	timeout 10 build/inspect/inspect $(FIXTURES)/objects.pcap --follow 1 --large --decoded 2 | cmp - $(D)/plain-body
-	@status=0; timeout 10 build/inspect/inspect $(FIXTURES)/encoded-http.pcap --follow 1 --large --decoded 1 >$(D)/rejected 2>/dev/null || status=$$?; \
+	timeout 10 $(INSPECT) $(FIXTURES)/objects.pcap --follow 1 --large --decoded 2 | cmp - $(D)/plain-body
+	@status=0; timeout 10 $(INSPECT) $(FIXTURES)/encoded-http.pcap --follow 1 --large --decoded 1 >$(D)/rejected 2>/dev/null || status=$$?; \
 	test $$status = 15; test ! -s $(D)/rejected
 	@for args in '--decoded 0' '--decoded 1 extra' '--decoded 1 --max-bytes' '--decoded 2 --max-bytes 0' \
 	    '--decoded 1 --max-bytes 536870913' '--decoded 1 --max-bytes 12 extra' '--object 1 --max-bytes 10'; do \
@@ -58,3 +59,4 @@ check:
 	@status=0; (ulimit -v 65536 && $(DECODED) $(FIXTURES)/encoded-http.pcap --follow 1 --large --decoded 1) >$(D)/rejected 2>/dev/null || status=$$?; \
 	test $$status = 4; test ! -s $(D)/rejected
 	$(MAKE) -f tests/differential/coding-pairs.mk check
+	$(MAKE) -f tests/differential/web-decoded.mk check

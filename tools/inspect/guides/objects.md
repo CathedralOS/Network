@@ -79,6 +79,25 @@ build/inspect/inspect build/peer.pcap --decode web 38082 --object \
     --where 'web.response.request_path=/alpha' >build/alpha.bin
 ```
 
+To decode one compressed body, use `--decoded` with the same predicate
+and an optional limit *before* `--where`. Build the [optional
+decoder](#decode-a-stored-representation) first. Here the Brotli-coded
+HTTP/2 response decompresses to exactly 37 bytes.
+
+```sh
+build/decoded/inspect_decoded tools/inspect/fixtures/encoded-http2.pcap \
+    --decode web 18289 --decoded --max-bytes 37 \
+    --where 'web.response.request_path=/brotli' >build/decoded-body
+```
+
+The predicate always measures the stored bytes. The [large-object
+limits](#decode-a-stored-representation) apply to filtered exports,
+including the 128 MiB default expanded limit. Every layer must fit.
+An insufficient budget returns 4 and writes nothing. The ordinary build
+can apply the same limit to an identity representation. It returns 15
+for a compressed body. The optional build returns 16 for unsupported
+coding and 17 for damaged content.
+
 A [final pass](../views/large/checked.omg) verifies all original reads
 and EOF again after framing. Random access uses a single 1 MiB cache.
 Each refill must match the original digest. Interleaved reads can repeat
@@ -161,7 +180,9 @@ decoded bytes are written until validation succeeds. A write failure
 can still leave a partial file. Use `--object N` to recover stored bytes
 even if the coding is unusable.
 
-For a larger object, add `--large` on a seekable capture. Optionally
+For a larger object selected by number, add `--large` on a seekable
+capture. [Transfer filters](#export-by-transfer-filter) use this same
+file-backed decoder automatically. Optionally
 bound the output in bytes. This example sets an 8 MiB ceiling.
 
 ```sh

@@ -48,6 +48,22 @@ check:
 		test "$$actual" = "$$expected"
 		test ! -s "$$dir/refused"
 	}
+	# Identity representations need no optional codec. The decoded
+	# limit still applies to the selected body including an exact fit.
+	decoded=("$$dir/mixed" --decode web 38080,38084 --decoded)
+	timeout 12 $(INSPECT) "$${decoded[@]}" --max-bytes 6 --where 'flow.first=1 && web.exchange_id=1' | cmp - "$$reference/intro"
+	reject 4 "$${decoded[@]}" --max-bytes 5 --where 'flow.first=1 && web.exchange_id=1'
+	reject 2 "$${decoded[@]}"
+	reject 2 "$${decoded[@]}" --max-bytes
+	reject 2 "$${decoded[@]}" --max-bytes 6
+	reject 2 "$${decoded[@]}" --object --where web.response
+	reject 2 "$$dir/mixed" --decode web 38080 --object --max-bytes 6 --where web.response
+	reject 2 "$$dir/mixed" --decode http 38080 --decoded --where http.response
+	for maximum in 0 -1 536870913 18446744073709551616 1GiB; do
+		reject 2 "$${decoded[@]}" --max-bytes "$$maximum" --where web.response
+	done
+	reject 9 "$$dir/conflict" --decode web 38080 --decoded --where web.exchange_id=1
+	reject 10 "$$dir/bad-chunk" --decode web 38080 --decoded --where web.exchange_id=1
 	reject 2 "$$dir/mixed" --decode web 38080,38084 --object
 	reject 2 "$$dir/mixed" --decode http 38080 --object --where http.response
 	reject 11 "$$dir/mixed" --decode web 38080,38084 --object --where web.response.status=500
