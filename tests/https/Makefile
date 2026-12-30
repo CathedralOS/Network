@@ -8,8 +8,8 @@ check:
 	timeout 120 $(OMEGA) build --build-dir build/https tests/https/build.omg </dev/null
 	@umask 077; d=$$(mktemp -d "$$PWD/build/https/peer.XXXXXXXX"); peers=(); \
 	  cleanup() { for pid in "$${peers[@]}"; do kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; done; rm -rf "$$d"; }; \
-	  trap cleanup EXIT; cd "$$d"; mkdir public; \
-	  printf '<h1>Cathedral</h1>' >public/index.html; head -c 32768 /dev/zero >public/full; \
+	  trap cleanup EXIT; cd "$$d"; mkdir public; mkfifo public/stall; \
+	  printf '<h1>Cathedral</h1>' >public/index.html; head -c 32768 /dev/zero >public/full; head -c 65537 /dev/zero >public/over; \
 	  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=FixtureRoot -addext basicConstraints=critical,CA:true -keyout ca.key -out ca.pem; \
 	  for port in 30443 30444; do \
 	    ip=127.0.0.1; if [[ $$port == 30444 ]]; then ip=192.0.2.1; fi; \
