@@ -42,3 +42,36 @@ Run from the repository root.
 ```sh
 omega build --compare-tests --build-dir build/dns-observe analysis/dns/build.omg
 ```
+
+## Pipelined DNS over TCP
+
+[tcp.omg](tcp.omg) consumes TCP segments with one `Direction` per side.
+Use a shared `Table` for correlation. The caller supplies an observed SYN
+or calls `align` with the known sequence of the first length octet before
+supplying data. An unaligned capture cannot establish message boundaries.
+
+1. Call `push(direction, packet, bytes, declared)` with a unique capture
+   packet ID, TCP segment bytes and their original length from IP. The
+   caller supplies the connection identity and checksum policy.
+2. On `READY`, inspect `direction.frame` and `direction.message`. Read
+   the latter's status separately. A complete frame can still contain a
+   malformed DNS message. Message bytes start at `direction.prefix[2]`.
+3. Record `source(direction, offset)` for packet ID, TCP sequence and length
+   of the first contiguous run at a DNS offset. Offset zero selects the
+   transaction ID, excluding the framing prefix. Repeat at the next offset
+   until the field ends. A run never crosses into the next frame.
+4. Call `take(direction, table, event, lifetime)` with a **logical message
+   ID** in `event.record_id`. Multiple messages in one packet need distinct
+   IDs. This consumes one frame and returns the correlator finding. Invalid
+   event metadata leaves the frame intact. A malformed message in a frame
+   with valid boundaries is consumed and reported by the correlator.
+5. Call `poll` to find another buffered frame. Repeat while ready. Responses
+   may arrive in a different order from requests.
+
+`WAIT` and `GAP` allow additional input. A captured FIN beyond a gap does
+not supply missing bytes. `END` reports clean EOF while `TRUNCATED` covers
+a short TCP header or verified EOF partway through a frame. `CONFLICT`,
+`INVALID`, `LIMIT`, `RESET`, `OUTSIDE` and `TRUNCATED` halt the direction.
+The 4,096-byte TCP window holds messages up to 4,094 bytes plus prefix.
+The independent [framing codec](../../protocols/dns/stream.omg) supports
+the full 65,535-byte message length.
