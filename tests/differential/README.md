@@ -162,3 +162,11 @@ and the four-bit reply code.
 The HTTP/2 check also compares methods, status codes and the total count
 of 26 decompressed fields with TShark. Both streams use the same
 directional HPACK tables. The second request uses six indexed fields.
+
+The [TCP DNS fixture](tcp-dns.pcap) splits a length prefix between
+segments, then finishes two questions in the same packet. Replies arrive
+in reverse order, with the second crossing a segment boundary. The
+[comparison](tcp-dns.jq) checks all nine IPv4 and TCP checksums, message
+lengths and completion packets, header values, question types and classes,
+and request associations against two-pass TShark. Logical message serials
+also distinguish requests that share a packet number.

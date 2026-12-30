@@ -2,6 +2,9 @@
 // SYN. Application offsets always refer to the original stream base.
 use {network_conversations}/follow.omg;
 use {network_tcp_observe}/reassemble.omg as tcp;
+use {network_dns}/stream.omg as framing;
+use {network_dns_observe}/observe.omg as obs;
+use dns.omg;
 use {network_http}/wire.omg as http;
 use {network_tls_records}/record.omg as tls;
 use {network_websocket}/messages.omg as ws;
@@ -14,6 +17,7 @@ public const HTTP: u8 = 1;
 public const TLS: u8 = 2;
 public const WEBSOCKET: u8 = 3;
 public const HTTP2: u8 = 4;
+public const DNS: u8 = 5;
 
 public const READY: u8 = 1;
 public const SHORT: u8 = 2;
@@ -56,6 +60,7 @@ public data Item [copy] {
     content_start: u64;
     content_size: u64;
     argument: u64;
+    dns: |dns|::Observation;
     compressed: |compression|::Summary;
 }
 
@@ -109,6 +114,15 @@ public machine analyze(
         true -> {
             decode(@mutable result.a, @a[..n], @empty, protocol, true);
             decode(@mutable result.b, @b[..m], @result.a, protocol, false);
+            match protocol == DNS {
+                true -> {
+                    delivery_order(@mutable result.a, @pair.forward.evidence, 0, pair.forward.evidence.syn_packet);
+                    delivery_order(@mutable result.b, @pair.reverse.evidence, 0, pair.reverse.evidence.syn_packet);
+                    mutable table: |obs|::Table;
+                    correlate(@mutable table, @mutable result, @a[..n], @b[..m], 0, 0, 1);
+                },
+                false -> {}
+            };
             let last: u64 = result.b.count;
             match last > 0 && last <= 32 && result.b.items[last - 1].websocket {
                 true -> {
@@ -201,13 +215,15 @@ machine advance(
             mutable item: Item = match {
                 protocol == HTTP -> message(@b[pos..], client, eof, context),
                 protocol == TLS -> record(@b[pos..], eof),
+                protocol == DNS -> domain(@b[pos..], eof),
                 protocol == WEBSOCKET -> frame(@b[pos..], client, eof, stream),
                 _ -> Item { status: UNSUPPORTED, .. }
             };
             item.offset = pos;
-            item.request = match client {
-                true -> i + 1,
-                false -> index +| 1
+            item.request = match {
+                protocol == DNS -> 0,
+                client -> i + 1,
+                _ -> index +| 1
             };
             match {
                 item.status != READY -> {
@@ -423,5 +439,87 @@ machine frames(
     transition {
         code != 0 || fuel == 0 -> {},
         _ -> frames(d, b, client, state, coder, fuel - 1)
+    }
+}
+
+machine domain(
+    bytes: @[u8],
+    eof: bool8
+) -> Item {
+    let frame: |framing|::Frame = |framing|::decode(bytes, eof);
+    let status: u8 = match frame.status {
+        |framing|::OK -> READY,
+        |framing|::SHORT -> SHORT,
+        |framing|::TRUNCATED -> TRUNCATED,
+        _ -> INVALID
+    };
+    Item {
+        status: status,
+        protocol: DNS,
+        length: frame.consumed,
+        header: 2,
+        payload: frame.length,
+        ..
+    }
+}
+
+machine delivery_order(
+    direction: @mutable Direction,
+    stream: @|tcp|::Stream,
+    i: u64,
+    previous: u64
+)
+    terminates by 32u64 -| i
+{
+    let latest: u64 = match i < 32 && i < direction.count {
+        true -> {
+            let start: u64 = direction.items[i].offset;
+            let stop: u64 = start +| direction.items[i].length;
+            let packet: u64 = |dns|::delivery(stream, start, stop, previous);
+            direction.items[i].dns.ready_packet = packet;
+            packet
+        },
+        false -> 0
+    };
+    transition {
+        i >= 32 || i >= direction.count -> {},
+        _ -> delivery_order(direction, stream, i + 1, latest)
+    }
+}
+
+// Merge the two ordered sequences by completion packet. Each message
+// receives a unique ordinal even if several share one capture record.
+machine correlate(
+    table: @mutable |obs|::Table,
+    result: @mutable Analysis,
+    a: @[u8],
+    b: @[u8],
+    i: u64,
+    j: u64,
+    serial: u64
+)
+    terminates by 65u64 -| serial
+{
+    let forward: bool8 = i < 32 && i < result.a.count;
+    let reverse: bool8 = j < 32 && j < result.b.count;
+    let side: u8 = match {
+        serial >= 65 || (!forward && !reverse) -> 0,
+        forward && i < 32 && (!reverse || (j < 32 && result.a.items[i].dns.ready_packet <= result.b.items[j].dns.ready_packet)) -> {
+            let start: u64 = result.a.items[i].offset;
+            let length: u64 = result.a.items[i].length;
+            |dns|::observe(table, @mutable result.a.items[i].dns, a, start, length, serial, 0);
+            1
+        },
+        _ -> {
+            let start: u64 = result.b.items[j].offset;
+            let length: u64 = result.b.items[j].length;
+            |dns|::observe(table, @mutable result.b.items[j].dns, b, start, length, serial, 1);
+            2
+        }
+    };
+    transition {
+        side == 0 || serial >= 65 -> {},
+        side == 1 -> correlate(table, result, a, b, i +| 1, j, serial + 1),
+        _ -> correlate(table, result, a, b, i, j +| 1, serial + 1)
     }
 }

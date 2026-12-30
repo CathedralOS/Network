@@ -112,3 +112,6 @@ compare:
 	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/http2.pcap -d tcp.port==38082,http2 -Y http2.type -T json -e frame.number -e tcp.srcport -e http2.type -e http2.flags -e http2.streamid -e http2.length -e http2.header.name -e http2.headers.method -e http2.headers.status >$(D)/http2-reference
 	timeout 10 $(INSPECT) tools/inspect/fixtures/http2.pcap --follow 1 --http2 >$(D)/http2-observed
 	jq -es --slurpfile reference $(D)/http2-reference -f $(SRC)/http2.jq $(D)/http2-observed
+	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --follow 1 --dns >$(D)/tcp-dns.jsonl
+	timeout 10 $(TSHARK) -n -2 -r $(SRC)/tcp-dns.pcap $(CHECKSUMS) -o tcp.desegment_tcp_streams:TRUE -o dns.desegment_dns_messages:TRUE -T json -e frame.number -e ip.checksum.status -e tcp.checksum.status -e dns.length -e dns.id -e dns.flags -e dns.qry.type -e dns.qry.class -e dns.response_to -e dns.count.answers -e dns.count.queries >$(D)/tcp-dns.tshark
+	jq -es --slurpfile tshark $(D)/tcp-dns.tshark -f $(SRC)/tcp-dns.jq $(D)/tcp-dns.jsonl
