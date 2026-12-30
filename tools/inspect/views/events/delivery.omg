@@ -1,0 +1,200 @@
+// Feed a TCP application only through the shared recent-byte checks.
+// In reorder mode the gap-closing frame supplies all frame predicates,
+// clocks and completion numbers. A replayed suffix also names its own
+// source frame. No protocol adapter borrows the queue after consume.
+use views/events/profile.omg;
+use views/events/retransmissions.omg as repeats;
+use {network_streams}/reorder/queue.omg;
+use {network_streams}/recent.omg;
+use {network_streams}/ordered.omg as order;
+use {network_statistics}/frequency_index.omg as expanded;
+use {network_query}/projection.omg as proj;
+use {network_query}/display.omg as query;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+public data Buffer {
+    queue: |queue|::Queue;
+    payloads: [|queue|::Payload; |queue|::CAPACITY];
+}
+
+public machine finish(
+    state: @mutable |profile|::State,
+    buffers: @[Buffer]
+) {
+    match buffers.length == 1 {
+        true -> |queue|::finish(@buffers[0].queue, @mutable state.tally.reorder.counts),
+        false -> {}
+    };
+}
+
+machine retire(
+    state: @mutable |profile|::State,
+    buffer: @mutable Buffer,
+    direction: |profile|::Direction
+) {
+    |queue|::stop(@mutable buffer.queue, @mutable state.tally.reorder.counts, direction.sender);
+    |queue|::stop(@mutable buffer.queue, @mutable state.tally.reorder.counts, direction.peer);
+}
+
+public machine consume<Storage, const Handler: |profile|::Profile<Storage>>(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    histories: @mutable [|repeats|::History],
+    buffers: @mutable [Buffer],
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    direction: |profile|::Direction
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let sender: u64 = direction.sender;
+    let accepted: bool8 = match {
+        buffers.length == 0 -> deliver::<Storage,
+        Handler>(state, storage, histories, values_index, columns, predicate, context, report, frame, payload, direction), histories.length != 1 || buffers.length != 1 || sender >= |queue|::SENDERS ->
+            false,
+        _ -> {
+            let action: |queue|::Action = check(@mutable buffers[0], @histories[0], @mutable state.tally.reorder.counts, direction, payload);
+            match {
+                action == |queue|::Action::Conflict || action == |queue|::Action::Limit -> {
+                    retire(state, @mutable buffers[0], direction);
+                    true
+                },
+                action != |queue|::Action::Deliver -> true,
+                !deliver::<Storage, Handler>(state, storage, histories, values_index, columns, predicate, context, report, frame, payload, direction) -> false,
+                _ -> release::<Storage,
+                Handler>(state, storage, histories, @mutable buffers[0], values_index, columns, predicate, context, report, frame, direction, |queue|::CAPACITY)
+            }
+        }
+    };
+    state.tally.reorder.source = 0;
+    accepted
+}
+
+machine check(
+    buffer: @mutable Buffer,
+    history: @|repeats|::History,
+    counts: @mutable |queue|::Counts,
+    direction: |profile|::Direction,
+    payload: @[u8]
+) -> |queue|::Action
+    requires direction.sender < |queue|::SENDERS
+{
+    |queue|::inspect(
+        @mutable buffer.queue,
+        @mutable buffer.payloads[..],
+        counts,
+        direction.sender,
+        @history.senders[direction.sender].order,
+        direction.segment,
+        payload
+    )
+}
+
+machine deliver<Storage, const Handler: |profile|::Profile<Storage>>(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    histories: @mutable [|repeats|::History],
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    direction: |profile|::Direction
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let decision: |recent|::Decision = match report.transport.protocol == 6 && histories.length > 0 {
+        true -> |repeats|::inspect(histories, @mutable state.tally.repeats, direction.sender, direction.segment, payload),
+        false -> |recent|::Decision { status: |recent|::Status::Original, .. }
+    };
+    mutable verified: |profile|::Direction = direction;
+    verified.overlap = decision.status;
+    match decision.status == |recent|::Status::Prefix {
+        true -> {
+            verified.segment = |recent|::suffix(direction.segment, decision.repeated);
+        },
+        false -> {}
+    };
+    let accepted: bool8 = match {
+        decision.repeated > payload.length -> false,
+        decision.status == |recent|::Status::Duplicate -> true,
+        _ -> Handler::consume(state, storage, values_index, columns, predicate, context, report, frame, @payload[decision.repeated..], verified)
+    };
+    accepted
+}
+
+machine release<Storage, const Handler: |profile|::Profile<Storage>>(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    histories: @mutable [|repeats|::History],
+    buffer: @mutable Buffer,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    direction: |profile|::Direction,
+    remaining: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires histories.length == 1 && direction.sender < |queue|::SENDERS
+    terminates by remaining
+{
+    let sender: u64 = direction.sender;
+    let history: @|repeats|::History = @histories[0];
+    let status: u8 = history.senders[sender].order.status;
+    let next: |queue|::Ready = match {
+        status > |order|::RUNNING -> {
+            match status != |order|::RESET && state.tally.reorder.failed == 0 {
+                true -> {
+                    state.tally.reorder.failed = context.number;
+                },
+                false -> {}
+            };
+            retire(state, buffer, direction);
+            |queue|::Ready { .. }
+        },
+        _ -> |queue|::take(@mutable buffer.queue, @mutable state.tally.reorder.counts, sender, @history.senders[sender].order)
+    };
+    let accepted: bool8 = match {
+        next.source == 0 -> true,
+        remaining == 0 || next.slot >= |queue|::CAPACITY || next.skip > next.length || next.length > buffer.payloads[next.slot].bytes.length -> false,
+        _ -> {
+            mutable available: |profile|::Direction = direction;
+            available.segment = |order|::Segment {
+                packet: context.number,
+                sequence: next.sequence,
+                flags: next.flags,
+                declared: next.length - next.skip
+            };
+            state.tally.reorder.source = next.source;
+            deliver::<Storage, Handler>(
+                state,
+                storage,
+                histories,
+                values_index,
+                columns,
+                predicate,
+                context,
+                report,
+                frame,
+                @buffer.payloads[next.slot].bytes[next.skip..next.length],
+                available
+            )
+        }
+    };
+    transition {
+        !accepted || next.source == 0 || remaining == 0 -> accepted,
+        _ -> release::<Storage,
+        Handler>(state, storage, histories, buffer, values_index, columns, predicate, context, report, frame, direction, remaining - 1)
+    }
+}
