@@ -15,6 +15,15 @@ REDIRECTS ?= 0
 ACCEPT ?= 0
 DATAGRAM ?= 0
 CHAT ?= 0
+DIRECT_CHAT ?= 0
+ifneq ($(DIRECT_CHAT),0)
+ifneq ($(CHAT):$(DIRECT_CHAT),1:1)
+$(error Use DIRECT_CHAT=1 only with GUEST=streams DATAGRAM=1 CHAT=1)
+endif
+ifneq ($(filter tap smoke,$(MAKECMDGOALS)),)
+$(error Direct guests use the isolated pair runner, not TAP or user-mode networking)
+endif
+endif
 WORKERS ?= none
 ifneq ($(WORKERS),none)
 ifneq ($(GUEST):$(DATAGRAM):$(CHAT),streams:1:0)
@@ -426,6 +435,13 @@ stage:
 	        sed -i 's/^const CANCEL_CHAT: bool8 = false;$$/const CANCEL_CHAT: bool8 = true;/' "$$workers/control.omg"
 	        grep -Fxq 'const CANCEL_CHAT: bool8 = true;' "$$workers/control.omg"
 	    fi
+	elif test "$(DIRECT_CHAT)" = 1; then
+	    guests="$$stage/examples/streams/guests"
+	    mkdir "$$guests"
+	    cp "$$NETWORK/examples/streams/guests/"*.omg "$$guests/"
+	    build="$$stage/examples/streams/build.omg"
+	    sed -i 's|^use main.omg;$$|use guests/main.omg as main;|; /use {cathedral_fetch}\/tasks.omg;/d; /Build::select_provider::<|tasks|::Applications/d' "$$build"
+	    grep -Fxq 'use guests/main.omg as main;' "$$build"
 	elif test "$(CHAT)" = 1; then
 	    for dependency in integrations/cathedral/chat examples/streams/chat; do
 	        mkdir -p "$$stage/$$dependency"
@@ -520,6 +536,7 @@ replay:
 	$(MAKE) --no-print-directory -f examples/streams/datagrams/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/chat/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/workers/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/streams/guests/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/sntp/peer.mk replay replay-token
 	$(MAKE) --no-print-directory -f examples/streams/mqtt/peer.mk replay replay-mdns
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay

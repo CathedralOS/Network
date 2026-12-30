@@ -87,13 +87,22 @@ package-reader:
 # from the compiler and library used for ordinary Network builds.
 export GUEST_OMEGA
 export CATHEDRAL
-.PHONY: verify-reader verify-chat verify-workers
-verify-reader verify-chat verify-workers:
+.PHONY: verify-reader verify-chat verify-workers verify-pair
+verify-reader verify-chat verify-workers verify-pair:
 	@export LC_ALL=C
 	test "$$(id -u)" != 0
-	test -c /dev/net/tun
 	workers=(none)
+	network_tools=()
+	if test "$@" != verify-pair; then
+	    test -c /dev/net/tun
+	    network_tools=("$${DNSMASQ:-dnsmasq}")
+	fi
 	case "$@" in
+	    verify-pair)
+	        profile=(GUEST=streams DATAGRAM=1 CHAT=1 DIRECT_CHAT=1)
+	        cathedral_rev=6fc011b44ab36de69e11712d486684b43dc1a948
+	        peers=(od)
+	        ;;
 	    verify-workers)
 	        profile=(GUEST=streams DATAGRAM=1)
 	        cathedral_rev=6fc011b44ab36de69e11712d486684b43dc1a948
@@ -111,7 +120,7 @@ verify-reader verify-chat verify-workers:
 	        peers=("$${NGINX_BIN:-nginx}")
 	        ;;
 	esac
-	for tool in git ip unshare timeout objdump tshark "$${DNSMASQ:-dnsmasq}" "$${peers[@]}"; do
+	for tool in git ip unshare timeout objdump tshark "$${network_tools[@]}" "$${peers[@]}"; do
 	    command -v "$$tool" >/dev/null
 	done
 	for path in "$$QEMU" "$$OVMF" "$$LLVM_BIN" "$$GUEST_OMEGA"; do
@@ -141,6 +150,18 @@ verify-reader verify-chat verify-workers:
 	cd "$$NETWORK"
 	timeout 360 "$$OMEGA_BIN" build --build-dir build/inspect tools/inspect/build.omg </dev/null
 	for family in 4 6; do
+	    if test "$@" = verify-pair; then
+	        log="$$LAB/pair-$$family.log"
+	        timeout 1800 $(MAKE) --no-print-directory -f examples/cathedral/Makefile package "$${profile[@]}" IP_VERSION="$$family" 2>&1 | tee "$$log"
+	        guest=$$(sed -n 's/^Guest work directory: //p' "$$log")
+	        [[ "$$guest" = "$$LAB"/guest.???????? ]]
+	        dir="$$guest/build/network-guest"
+	        kernel="$$dir/esp/EFI/BOOT/BOOTX64.EFI"
+	        cp "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe" "$$kernel"
+	        sha256sum "$$kernel" "$$NETWORK/build/inspect/inspect" >>"$$dir/build.txt"
+	        IP_VERSION="$$family" timeout 300 $(MAKE) -C "$$dir" --no-print-directory -f "$$NETWORK/examples/streams/guests/peer.mk" run 2>&1 | tee -a "$$log"
+	        continue
+	    fi
 	    for scenario in "$${workers[@]}"; do
 	        log="$$LAB/reader-$$family.log"
 	        if test "$$scenario" != none; then log="$$LAB/workers-$$scenario-$$family.log"; fi

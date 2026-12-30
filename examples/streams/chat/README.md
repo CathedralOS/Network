@@ -40,6 +40,9 @@ establish delivery for this fixture. The relay accepts only the two
 expected guest tuples and fixed text. Traffic is cleartext in an
 isolated namespace. The test does not establish a remote user identity.
 
+To run the same Chat model on two separate VMs without a Linux
+relay, use the [paired guest profile](../guests/).
+
 ## Build and inspect
 
 With the [usual Network compiler](../../../README.md) and a sibling
