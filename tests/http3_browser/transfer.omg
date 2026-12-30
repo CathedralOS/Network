@@ -100,6 +100,33 @@ machine publish(
     !output.invalid && (!output.stop || bytes.length == 0)
 }
 
+machine decoded_span(
+    out: @mutable Output,
+    status: u32,
+    media: @|http|::Header,
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let length: u64 = media.length;
+    let valid: bool8 = match {
+        status != 200 -> false,
+        bytes.length == 0 -> {
+            out.heads = out.heads +| 1;
+            media.present && length <= 2048 && |slice|::bytes_equal(@media.bytes[..length], "application/octet-stream")
+        },
+        bytes.length > 2048 || out.heads != 1 -> false,
+        _ -> {
+            mutable expected: [u8; 2048];
+            pattern(@mutable expected[..bytes.length], out.delivered, 0);
+            out.delivered = out.delivered +| bytes.length;
+            |slice|::bytes_equal(@expected[..bytes.length], bytes)
+        }
+    };
+    out.invalid = out.invalid || !valid;
+    !out.invalid && (!out.stop || bytes.length == 0)
+}
+
 machine options(
     method: u8
 ) -> |binary|::Options {
@@ -250,6 +277,94 @@ machine cancel_upload(
     input.sent == 0 && output.heads == 0 && result.transport == |h3|::CANCELLED && result.outcome == |nav|::STOPPED
 }
 
+machine decoded_get(
+    app: @mutable |quic|::Session,
+    ca: @[u8],
+    path: @[u8],
+    method: u8,
+    wire: u64,
+    decoded: u64,
+    expected: u8,
+    receives_head: bool8
+) -> bool8
+    blocks?
+{
+    mutable address: [u8; 256];
+    let length: u64 = 40 +| path.length;
+    let ready: bool8 = |slice|::copy_bytes_range(@SITE[..], @mutable address[..], 0, 0, 40) && |slice|::copy_bytes_range(
+        path,
+        @mutable address[..],
+        0,
+        40,
+        path.length
+    );
+    mutable limits: |binary|::Options = options(method);
+    limits.max_response = decoded;
+    match expected == |nav|::TIMEOUT {
+        true -> {
+            limits.response_ms = 300;
+        },
+        false -> {}
+    };
+    mutable output: Output;
+    output.stop = expected == |nav|::STOPPED;
+    let result: |stream|::Result = match ready && length <= 256 {
+        true -> blocks? |binary|::get_decoded::<Output,
+        decoded_span>(app, MODE, 101, @SITE[..], path, @address[..length], ca, @IP[..], @IP[..], limits, wire, @mutable output), false ->
+            |stream|::Result { .. }
+    };
+    let visible: bool8 = match {
+        !receives_head -> output.heads == 0 && output.delivered == 0,
+        output.heads != 1 || result.status != 200 -> false,
+        expected == |nav|::OK -> output.delivered == SIZE && result.transport == |h3|::OK,
+        expected == |nav|::STOPPED -> output.delivered > 0 && output.delivered <= 2048,
+        expected == |nav|::LIMIT -> output.delivered > 0 && output.delivered <= decoded,
+        expected == |nav|::TIMEOUT -> output.delivered > 0 && output.delivered < SIZE,
+        _ -> output.delivered <= decoded
+    };
+    visible && !output.invalid && result.outcome == expected && result.delivered == output.delivered && (expected == |nav|::OK || result.accepted == 0)
+}
+
+machine negotiated(
+    app: @mutable |quic|::Session,
+    ca: @[u8]
+) -> i32
+    blocks?
+{
+    let get: u8 = |h3|::GET;
+    let ok: u8 = |nav|::OK;
+    let invalid: u8 = |nav|::INVALID;
+    let refused: u8 = |nav|::REFUSED;
+    let method: bool8 = blocks? decoded_get(app, ca, "/transfer/never", |h3|::POST, SIZE, SIZE, refused, false);
+    let limit: bool8 = blocks? decoded_get(app, ca, "/transfer/never", get, 16777217, SIZE, refused, false);
+    let plain: bool8 = blocks? decoded_get(app, ca, "/transfer/plain", get, SIZE, SIZE, ok, true);
+    let gzip: bool8 = blocks? decoded_get(app, ca, "/transfer/gzip", get, SIZE, SIZE, ok, true);
+    let zlib: bool8 = blocks? decoded_get(app, ca, "/transfer/zlib", get, SIZE + 1024, SIZE, ok, true);
+    let brotli: bool8 = blocks? decoded_get(app, ca, "/transfer/br", get, SIZE, SIZE, ok, true);
+    let stack: bool8 = blocks? decoded_get(app, ca, "/transfer/stacked", get, SIZE, SIZE, invalid, false);
+    let trailing: bool8 = blocks? decoded_get(app, ca, "/transfer/trailing", get, SIZE, SIZE, invalid, true);
+    let truncated: bool8 = blocks? decoded_get(app, ca, "/transfer/truncated", get, SIZE, SIZE, invalid, true);
+    let expansion: bool8 = blocks? decoded_get(app, ca, "/transfer/bomb", get, SIZE, SIZE - 1, |nav|::LIMIT, true);
+    let wire: bool8 = blocks? decoded_get(app, ca, "/transfer/wire", get, 1, SIZE, |nav|::LIMIT, false);
+    let cancel: bool8 = blocks? decoded_get(app, ca, "/transfer/cancel", get, SIZE, SIZE, |nav|::STOPPED, true);
+    let stall: bool8 = blocks? decoded_get(app, ca, "/transfer/stall", get, SIZE + 1024, SIZE, |nav|::TIMEOUT, true);
+    transition {
+        !method || !limit -> 114,
+        !plain -> 115,
+        !gzip -> 116,
+        !zlib -> 117,
+        !brotli -> 118,
+        !stack -> 119,
+        !trailing -> 120,
+        !truncated -> 121,
+        !expansion -> 122,
+        !wire -> 123,
+        !cancel -> 125,
+        !stall -> 126,
+        _ -> 0
+    }
+}
+
 machine test(
     ca: @[u8]
 ) -> i32
@@ -268,6 +383,7 @@ machine test(
     let limited: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::GET, "/transfer/limit", 200, |nav|::LIMIT);
     let slow: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::GET, "/transfer/slow", 200, |nav|::TIMEOUT);
     let cancelled: bool8 = blocks? cancel_upload(@mutable app, ca);
+    let decoding: i32 = blocks? negotiated(@mutable app, ca);
     let final: bool8 = blocks? attempt(@mutable app, ca, MODE, |h3|::GET, "/transfer/download", 200, |nav|::OK);
     transition {
         !seed -> 101,
@@ -283,6 +399,7 @@ machine test(
         !slow -> 111,
         !final -> 112,
         !cancelled -> 113,
+        decoding != 0 -> decoding,
         _ -> 0
     }
 }

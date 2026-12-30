@@ -2,6 +2,12 @@
 
 The `network_pcap` package reads and writes version 2.4 captures, in either byte order, with microsecond or nanosecond timestamps. It accepts every 16-bit LINKTYPE, including types with no dissector. No file handles or allocation are required.
 
+Both readers return the same [numbered Record](record.omg).
+Its case and field identifiers are available through Omega reflection.
+The [external mapping](../../../tests/schema/) demonstrates exporting
+packet coordinates to protobuf, including zero values. These IDs have
+no effect on PCAP or PCAPNG bytes.
+
 ## Iterating
 
 Import `pcap.omg` and `record.omg`. Zero-initialize a `Reader` and call `read(@mutable reader, bytes)` with the whole capture each time. Follow the returned `Record.status`.

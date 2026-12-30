@@ -17,13 +17,26 @@ and port, performs any origin DNS lookup and controls address selection.
 See the [trust boundary](../http/#explicit-http-connect-proxy).
 
 The first valid proxy binds that profile. Keep the profile private
-and call only `proxy.pages` and `proxy.revoke` on it. Never pass
+and call only `proxy.pages`, `proxy.document` and `proxy.revoke` on it. Never pass
 its contained browser to a direct transport. Start over after changing
 proxy, partition, origin, login or trust. The [same ordered page
 driver](browser.omg) checks the entire group and updates cookies and
 HSTS between pages. A redirect or closed tunnel stops the sequence.
-Inspect each result before use. This API has no automatic redirect,
-subresource loading or shared connection between independent calls.
+Inspect each result before use. There is no automatic redirect or
+shared connection between independent calls.
+
+For linked resources, use [proxy.document](proxy.omg) with the same
+grants, one page slot, a discovery callback and up to eight child
+slots. The callback sees the accepted document. It can cancel or
+select a prefix of the slots. The browser checks every selected URL
+before sending any child and prepares credentials from the updated
+document profile. The tunnel carries those requests in order under
+one deadline. A closed tunnel ends the operation. Require overall
+success and check each returned resource before rendering.
+
+Run `make -f tests/proxy/Makefile document` for the [discovery
+fixture](../../tests/proxy/discovery.omg), including refusal of a
+foreign final URL before sending the first child.
 The [example](../../tests/proxy/pages.omg) checks a two-page visit
 and refusal paths with tinyproxy and nginx.
 

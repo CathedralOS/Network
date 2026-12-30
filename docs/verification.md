@@ -12,15 +12,16 @@ make -j2 verify
 make source-check
 ```
 
-The [0c186df](https://github.com/CathedralOS/Network/commit/0c186df13f8280393cd68defc3b484b67a614866)
-source tree passed 622 native/Psi comparisons from 62 test roots and
-70 source checks with Omega b74e4359 and Cathedral 65172782. The Cathedral adapter and replay require
+The [9e7c3b2](https://github.com/CathedralOS/Network/commit/9e7c3b2f2b5f28da45a70511a9c494940a7695ea)
+source tree passed 662 native/Psi comparisons from 64 test roots and
+74 source checks with Omega b74e4359 and Cathedral cca8bf49. The Cathedral adapter and replay require
 the sibling Cathedral checkout. Use `make test` for the standalone roots.
 The compiler verifies the source graphs separately. Per-root logs are in
 `build/check/<path>/results.log`. A root with no comparisons fails.
 
-The same checkout passed `make -f tests/differential/Makefile` with
-TShark 4.4.19. The CLI listed 254 field definitions and 448 filter
+The same checkout passed `make -f tests/schema/Makefile` with protoc and
+`make -f tests/differential/Makefile compare` with
+TShark 4.4.19. The CLI listed 254 field definitions and 472 filter
 entries. Of those fields the [numeric map](../tests/differential/fields.tsv)
 explicitly compares 197 names in 65 packet rows. Separate checks cover
 [DNS service records](../tests/differential/README.md#multicast-dns-and-service-records)
@@ -56,6 +57,7 @@ make -f tests/peers/Makefile
 | `make -f tests/https/Makefile` | nghttpd and OpenSSL check ALPN, HTTP versions, wrong trust or name, gzip, cancellation and concurrent transfers. |
 | `make -f tests/streaming/Makefile` | nginx, OpenSSL and nghttpd check 1,048,583-byte incremental POST and PUT, stalled upload backpressure, gzip, Brotli, deflate, read deadlines and consumer cancellation. Uses brotli and pigz. |
 | `make -f tests/proxy/Makefile trace` | [Ordered proxy pages](../tests/proxy/pages.omg) and single GETs through tinyproxy to nginx. Compare both logs, all ten TCP connects and closes, plaintext CONNECT headers and selected cookie delivery. |
+| `make -f tests/proxy/Makefile document` | Five more CONNECTs cover [linked resources](../tests/proxy/discovery.omg), credentials, refusal of a foreign tail before any child, cancellation and a closed tunnel. |
 | `make -f tests/http_retry/Makefile trace` | nginx checks single-attempt requests on 421 across buffered, batched, POST and WSS paths and enforces read limits for slow 401 and 407 bodies. socat verifies no duplicate CONNECT on a persistent proxy connection. |
 | `make -f tests/eventsource/Makefile trace` | nginx checks HTTP/2 event delivery, gzip, UTF-8 resume IDs, cancellation, changed grants, explicit redirect approval, resume ID isolation, pinned GET and PUT, browser cookie rotation, invalidation after leaving the origin and 35 closed connections without DNS fallback. |
 | `make -f tests/doh/Makefile` | Unbound answers A, AAAA, aliases and negatives over HTTPS. nginx and fixture logs check wrong trust, media, redirects and invalid DNS payloads. |
@@ -66,7 +68,8 @@ make -f tests/peers/Makefile
 | `make -f tests/browser_stream/Makefile trace` | nginx HTTP/2 checks IDNA, HSTS, credentials, POST Origin, WebDAV PUT, a gzip stream, cancellation and no replay on 307 or 421. |
 | `make -f tests/wss_browser/Makefile trace` | nginx and websocketd verify HTTPS and WSS credential sharing, HSTS, cookie omission, rejected upgrades, sibling origin isolation and nine closed TCP connections. |
 | `make -f tests/wss/Makefile` | websocketd over TLS checks echo, cancellation, trust isolation and close. |
-| `make -f tests/cors/Makefile trace` | nginx logs preflights, exact pinned and system requests, withheld source cookies and a destination-selected cookie. Compare both logs and 26 socket closes. |
+| `make -f tests/cors/Makefile fetch` | [Offline Fetch checks](../tests/cors/fetch/) compare selected WPT assertions and 1,024 Chromium field decisions in native and Psi tests. |
+| `make -f tests/cors/Makefile trace` | nginx logs preflights, exact pinned and system requests, withheld source cookies and a destination-selected cookie. Compare both logs and 27 socket closes. |
 | `make -f tests/strict/Makefile` | nginx and process-local libnss-wrapper check HSTS upgrades on redirects and subdomains, TLS trust isolation, expiry, cache behavior and rejected redirect and 304 metadata. |
 | `make -f tests/hsts/Makefile` | curl and Omega learn from the same TLS response and upgrade a child domain. |
 | `make -f tests/websocket/Makefile` | websocketd independently checks the upgrade, fragmented echo, ping and shutdown. |
@@ -83,16 +86,22 @@ Use trusted dependencies. Do not substitute a live public peer.
   GLib and OpenSSL 3. Run `make -f tests/dnssec/Makefile trace` with
   strace to check 29 socket lifetimes including validation failures.
 - [Validated HTTPS](../hosted/validated_https/) also needs nginx. Run
-  `make -f tests/validated_https/Makefile trace` to check all 34
-  connections including [browser pools](../hosted/validated_navigation/) and refusal of a mixed valid and bogus address set.
+  `make -f tests/validated_https/Makefile trace quic-trace` to check 44
+  TCP socket lifetimes and another 17 resolver and QUIC sockets. Check
+  [pool expiry](../hosted/validated_navigation/) during a callback, a
+  short CNAME lifetime and refusal of a mixed valid and bogus address set.
 - [HTTP/3 browser navigation](../tests/http3_browser/) uses nginx QUIC.
-  Run `make -f tests/http3_browser/Makefile trace` to check 36 UDP
+  Run `make -f tests/http3_browser/Makefile trace` to check 66 UDP
   bindings and matching closes with each stream limit. A [slow response](../tests/http3_browser/deadlines.omg)
-  expires independently while the next stream completes.
+  expires independently while the next stream completes. The 66 count
+  includes the [decoded transfer](../tests/http3_browser/transfer.omg)
+  cases added after the portable baseline. That baseline checks 55.
   Use `streams` with a debug build of nginx for independent connection
   and stream IDs on the page and its eight discovered resources, and
   on [ordered navigations](../tests/http3_browser/ordered.omg) including GOAWAY.
   gzip, brotli and pigz supply compressed and malformed representations.
+  Run `make -f tests/cors/Makefile quic` separately for preflight,
+  sharing before decoding and matching UDP bind and close counts.
 - [HTTP/3](../hosted/http3/) uses a pinned quiche build and independent
   ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path,
   expired certificates, concurrent streams on IPv4 and IPv6, independent
@@ -119,7 +128,8 @@ Use trusted dependencies. Do not substitute a live public peer.
   servers. `make -f tests/wss/Makefile trace` checks numeric peers,
   connection counts, certificate failures and close accounting.
 - [MQTT](../clients/mqtt/) uses a local Mosquitto broker and an
-  independent subscriber. The [inspector](../tools/inspect/) compares
+  independent subscriber. Run `make -f tests/mqtt_tls/Makefile trace` for
+  [TLS](../hosted/mqtt/) on IPv4 and IPv6 and 11 socket lifetimes. The [inspector](../tools/inspect/) compares
   all 14 control packet types in a separate loopback capture.
 - [TURN](../clients/turn/) uses the classic authenticated IPv4 UDP
   profile with coturn. Run `make -f tests/turn/Makefile` on Linux with
@@ -130,6 +140,13 @@ Use trusted dependencies. Do not substitute a live public peer.
   The recorded run rotated ten TCP packets across five files with zero reported drops.
   The inspector and TShark recovered the same eleven bytes each way.
   This exercise does not require host packet-capture privileges.
+- [High-cardinality comparison](../tests/benchmarks/capture/#high-cardinality-conversations)
+  uses `make -f tests/benchmarks/capture/Makefile million-flows million-endpoints`.
+  Compare each stream ID and reverse port on 1,048,576 connections, then
+  compare packets and bytes in both directions for 1,048,577 endpoints.
+- [Compressed HTTP objects](../tests/differential/encoded.md#large-objects-from-live-peers)
+  require a separate inspector build. Run the documented prerequisites
+  followed by `make -f tests/differential/large-coded.mk live` on private loopback.
 - [Large-stream comparison](../tests/benchmarks/capture/) checks offsets above
   4 GiB, timestamps and reader peak memory. Run
   `make -f tests/benchmarks/capture/Makefile compare` with GNU time.

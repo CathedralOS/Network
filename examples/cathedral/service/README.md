@@ -30,6 +30,13 @@ answer leaves a socket turn available. An uncertain descriptor completion
 fails the turn. [The TAP trial](../../sharing/tap.md) forces Linux to
 forget the guest's mapping while one client withholds credit.
 
+The [listening guest](../../listening/) has its own task entry and
+[pinned peer policy](../../listening/session.omg). It calls
+[pump.admit](pump.omg) with a nonzero fixture sequence to allow new
+connections on its listener. Outgoing clients leave passive admission
+disabled. [The output path](pump.omg) transmits a reset once or polls
+for a scheduled frame. Both paths stop on uncertain device submission.
+
 The profile comes from the launch artifact. Neither an IPC message nor a
 DNS response can extend it. To trace a request, follow both ends of the
 authenticated channel in [the launch profile](../bundle.env).
@@ -94,7 +101,8 @@ for the budgets, host-side loss checks and tested outcomes.
 The client publishes one question on one authenticated flow. The provider
 checks the exact bytes for an A question for `omega.invalid` on IPv4 or
 an AAAA question on the [IPv6 TAP](../../sharing/tap.md#ipv6-with-a-linux-router).
-Only the dedicated sharing launch supports IPv6. Its supervisor
+The sharing launch uses IPv6 DNS. The listening launch admits an IPv6
+prefix without performing a DNS exchange. The sharing supervisor
 checks each address byte separately from provider authorization.
 An AAAA reply never issues a four-byte address for the IPv4 request
 API. The provider binds

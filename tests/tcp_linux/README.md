@@ -9,6 +9,10 @@ IPv4 and IPv6 DNS and HTTP with four owner accounts.
 See [the sustained TCP lab](bulk.md) for three concurrent 16 MiB responses,
 zero-window backpressure, repeated loss and unicast neighbor refresh.
 
+See [the IPv6 router lab](routers.md) to keep one UDP channel across
+two default route withdrawals and a restoration. A second run requires
+rejection of an unexpected router MAC before the first send.
+
 See [the lease lab](leases.md) for DHCP renewal, gateway failover and expiry.
 
 See [the listener lab](listener.md) to run several Linux clients against

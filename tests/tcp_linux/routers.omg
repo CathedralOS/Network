@@ -1,0 +1,301 @@
+// One authorized off-link UDP service, two pinned routers and one
+// unchanged channel. Each transition requires live Linux evidence.
+use device.omg;
+use socket_link.omg as tap;
+use {network_cathedral}/routed.omg;
+use {network_cathedral}/slaac.omg;
+use {network_configuration}/lifetimes.omg as life;
+use {cathedral_network_wire}/ethernet.omg;
+use {network_neighbor}/frames.omg as neighbor;
+use {network_neighbor}/cache.omg;
+use {network_routing}/table.omg as routes;
+use {network_internet}/address.omg as ip;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/time/time_host.omg as clock;
+use {system}/console/console.omg;
+
+data Step [copy] {
+    # 1 case Primary;
+    # 2 case WithdrawPrimary;
+    # 3 case Secondary;
+    # 4 case WithdrawSecondary;
+    # 5 case Restore;
+    # 6 case Return;
+    # 7 case Done;
+}
+
+data Trial {
+    channel: |routed|::Channel;
+    step: Step;
+    sent: bool8;
+    confirmed: bool8;
+    old_reply: |ethernet|::Frame;
+}
+
+public machine local(
+) -> |neighbor|::Link {
+    |tap|::link(true)
+}
+
+public machine secondary(
+) -> |ip|::IP {
+    |ip|::ipv6([254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3])
+}
+
+machine remote(
+) -> |ip|::IP {
+    |ip|::ipv6([32, 1, 13, 184, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])
+}
+
+public machine exercise(
+    fd: i32,
+    context: @mutable |routed|::Context,
+    session: @mutable |life|::Session,
+    start: u64
+) -> i32
+    reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    let now: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
+    let binding: |routed|::Binding = |routed|::Binding {
+        link: local(),
+        peer: remote(),
+        local_port: 48180,
+        remote_port: 18180,
+        expires: 45000
+    };
+    mutable trial: Trial;
+    trial.step = Step::Primary;
+    let started: bool8 = |routed|::bind(@mutable trial.channel, binding, now);
+    let result: i32 = match started {
+        true -> blocks? drive(fd, context, session, @mutable trial, start, 45000),
+        false -> 41
+    };
+    |routed|::unbind(@mutable trial.channel);
+    |slaac|::withdraw(context, session);
+    let finished: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
+    let clean: bool8 = (|routes|::lookup(@context.routes, 11, binding.peer, finished).status in |routes|::Status::NoRoute) && (|life|::phase(session, finished) in |life|::Phase::Idle);
+    // Keep the exclusive TAP attached while the host flushes its final
+    // echo capture. The live checker times out on missing frames.
+    match clean && result == 0 {
+        true -> blocks? |clock|::TimeHost::sleep(1500),
+        false -> {}
+    };
+    transition clean {
+        true -> result,
+        false -> 42
+    }
+}
+
+machine drive(
+    fd: i32,
+    context: @mutable |routed|::Context,
+    session: @mutable |life|::Session,
+    trial: @mutable Trial,
+    start: u64,
+    turns: u64
+) -> i32
+    reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    let now: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
+    let status: i32 = match {
+        now >= 45000 || turns == 0 -> 43,
+        !(|slaac|::advance(context, session, now) in |life|::Phase::Preferred) -> 44,
+        !input(fd, context, session, trial, now) -> 45,
+        !advance(context, @session.current, trial, now) -> 46,
+        !output(fd, context, @session.current.policy, trial, now) -> 47,
+        trial.step in Step::Done -> 0,
+        _ -> 1
+    };
+    match status == 1 {
+        true -> blocks? |clock|::TimeHost::sleep(1),
+        false -> {}
+    };
+    transition {
+        status != 1 || turns == 0 -> status,
+        _ -> blocks? drive(fd, context, session, trial, start, turns - 1)
+    }
+}
+
+machine advance(
+    context: @mutable |routed|::Context,
+    snapshot: @|life|::Snapshot,
+    trial: @mutable Trial,
+    now: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let primary: bool8 = snapshot.primary_until > now;
+    let secondary: bool8 = snapshot.secondary_until > now;
+    let first: |ip|::IP = snapshot.policy.host.router;
+    let second: |ip|::IP = snapshot.policy.secondary;
+    let ok: bool8 = match {
+        (trial.step in Step::WithdrawPrimary) && !primary -> {
+            trial.step = Step::Secondary;
+            secondary && |cache|::usable(@context.neighbors, snapshot.link, first, now) == 0
+        },
+        (trial.step in Step::WithdrawSecondary) && !secondary -> {
+            mutable packet: |ethernet|::Frame;
+            let result: |routed|::Result = |routed|::send(context, @mutable trial.channel, @mutable packet, "none", now);
+            let skipped: bool8 = !primary && |cache|::usable(@context.neighbors, snapshot.link, second, now) == 0 && (result.status in |routed|::Status::NoRoute)
+                && packet.size == 0;
+            match skipped {
+                true -> |console|::Console::write_line("No route, no datagram"),
+                false -> {}
+            };
+            trial.step = Step::Restore;
+            skipped
+        },
+        (trial.step in Step::Restore) && primary -> {
+            trial.step = Step::Return;
+            !secondary
+        },
+        _ -> true
+    };
+    ok && snapshot.on_link
+}
+
+machine message(
+    step: Step
+) -> [u8; 4] {
+    transition step {
+        Step::Primary -> "one\n",
+        Step::Secondary -> "two\n",
+        _ -> "end\n"
+    }
+}
+
+machine active(
+    step: Step
+) -> bool8 {
+    (step in Step::Primary) || (step in Step::Secondary) || (step in Step::Return)
+}
+
+machine send(
+    fd: i32,
+    packet: @|ethernet|::Frame
+) -> bool8
+    reaches |device|::TestInterface
+{
+    let size: u64 = packet.size;
+    size >= 14 && size <= 1514 && |device|::Tap::write(fd, @packet.bytes, size) == (size as i64)
+}
+
+machine output(
+    fd: i32,
+    context: @mutable |routed|::Context,
+    policy: @|life|::Policy,
+    trial: @mutable Trial,
+    now: u64
+) -> bool8
+    reaches |device|::TestInterface
+{
+    let fallback: bool8 = trial.step in Step::Secondary;
+    let address: |ip|::IP = match fallback {
+        true -> policy.secondary,
+        false -> policy.host.router
+    };
+    let mac: u64 = match fallback {
+        true -> policy.secondary_mac,
+        false -> policy.primary_mac
+    };
+    let ok: bool8 = match !trial.sent && active(trial.step) {
+        false -> true,
+        true -> {
+            let route: |routes|::Decision = |routes|::lookup(@context.routes, 11, trial.channel.binding.peer, now);
+            let payload: [u8; 4] = message(trial.step);
+            mutable packet: |ethernet|::Frame;
+            let result: |routed|::Result = |routed|::send(context, @mutable trial.channel, @mutable packet, @payload[..], now);
+            (route.status in |routes|::Status::Ready) && |ip|::equal(route.next_hop, address) && match result.status {
+                |routed|::Status::Resolve -> send(fd, @packet),
+                |routed|::Status::Waiting -> packet.size == 0,
+                |routed|::Status::Sent -> {
+                    trial.sent = true;
+                    trial.confirmed && |ethernet|::mac(@packet, 0) == mac && send(fd, @packet)
+                },
+                _ -> false
+            }
+        }
+    };
+    ok
+}
+
+machine input(
+    fd: i32,
+    context: @mutable |routed|::Context,
+    session: @mutable |life|::Session,
+    trial: @mutable Trial,
+    now: u64
+) -> bool8
+    reaches |device|::TestInterface + |io|::StandardOutput
+{
+    mutable bytes: [u8; 1515];
+    let size: i64 = |device|::Tap::read(fd, @mutable bytes, 1515);
+    mutable packet: |ethernet|::Frame;
+    let received: bool8 = size >= 14 && size <= 1514 && |slice|::copy_bytes_range(@bytes[..], @mutable packet.bytes[..], 0, 0, size as u64);
+    packet.size = match received {
+        true -> size as u64,
+        false -> 0
+    };
+    let ok: bool8 = match {
+        !received -> true,
+        |slaac|::receive(context, session, @packet, 11, now) in |life|::Status::Applied -> true,
+        !active(trial.step) -> true,
+        _ -> {
+            let result: |routed|::Result = |routed|::input(context, @mutable trial.channel, @packet, now, 30000);
+            match result.status {
+                |routed|::Status::Confirmed -> {
+                    trial.confirmed = true;
+                    !(trial.step in Step::Secondary) || (|routed|::input(context, @mutable trial.channel, @trial.old_reply, now, 30000).status in |routed|::Status::Discarded)
+                },
+                |routed|::Status::Delivered -> accepted(trial, @packet, result),
+                |routed|::Status::Discarded -> true,
+                _ -> false
+            }
+        }
+    };
+    ok
+}
+
+machine accepted(
+    trial: @mutable Trial,
+    packet: @|ethernet|::Frame,
+    result: |routed|::Result
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let payload: [u8; 4] = message(trial.step);
+    let offset: u64 = result.offset;
+    let valid: bool8 = trial.sent && trial.confirmed && result.size == 4 && offset <= 1510 && offset + 4 <= packet.size && |slice|::bytes_equal(
+        @packet.bytes[offset..offset + 4],
+        @payload[..]
+    );
+    match valid {
+        true -> {
+            trial.sent = false;
+            trial.confirmed = false;
+            trial.step = match trial.step {
+                Step::Primary -> {
+                    trial.old_reply.bytes = packet.bytes;
+                    trial.old_reply.size = packet.size;
+                    |console|::Console::write_line("Primary echoed one");
+                    Step::WithdrawPrimary
+                },
+                Step::Secondary -> {
+                    |console|::Console::write_line("Secondary echoed two");
+                    Step::WithdrawSecondary
+                },
+                _ -> {
+                    |console|::Console::write_line("Restored primary echoed end");
+                    Step::Done
+                }
+            };
+        },
+        false -> {}
+    };
+    valid
+}

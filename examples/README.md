@@ -13,3 +13,5 @@ To drive two HTTP sockets and observe a fast response before a slow
 one times out, see the [concurrent guest](concurrent/).
 To run two applications against one device owner and observe how a
 stalled reader affects its own TCP window, see the [shared provider](sharing/).
+To accept Linux clients, revoke a service grant and check delayed traffic
+after socket reuse, see the [listening guest](listening/).

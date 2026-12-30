@@ -14,6 +14,7 @@ progress between calls.
 | [driver.omg](driver.omg) | Demultiplex input, schedule one outgoing frame at a time and determine the next timer |
 | [wait.omg](wait.omg) | Check up to eight interests for one owner and return a readiness mask |
 | [accounts.omg](accounts.omg) | Charge pending bytes, reject duplicate tuples and reclaim expired or retired slots |
+| [reuse.omg](reuse.omg) | Keep recently retired TCP tuples out of circulation after forced teardown |
 | [paths.omg](paths.omg) | Keep the next-hop cache while shared and release the last reference |
 | [tests.omg](tests.omg) | Exchange messages entirely in memory, with loss, short reads, quota limits, expiry and cancellation |
 
@@ -61,11 +62,55 @@ absolute deadlines use monotonic milliseconds.
 
 Cancellation, expiry and revocation discard pending work. Already emitted
 frames cannot be recalled. Only explicit `abort` can produce a reset. A
-handle generation protects local references only. Reserve recently used
-tuples against delayed packets, especially after forced teardown. Use
-fresh application transaction IDs and validate each reply. Neither the
-provider's address policy nor authentication of on-link peers is supplied
-by this package.
+handle generation protects local references only. Use fresh application
+transaction IDs and validate each reply. The provider must enforce its
+address policy and authenticate peers where needed.
+
+## Delay TCP reuse after forced teardown
+
+Choose once, before opening any socket. Call
+`service.delay_reuse(service, 120000)` for a 120-second exclusion
+interval. A zero duration, a second configuration or an attempt to start
+after opening sockets returns false. The default leaves retirement policy
+to the provider.
+
+[Normal TCP closure](../endpoints/tcp_window/) is unchanged. The active
+closer keeps its socket in TIME_WAIT for 120 seconds after the latest
+accepted FIN and can still acknowledge a retransmission. After normal
+closure the endpoint releases the tuple immediately. No extra delay is
+added to a completed TIME_WAIT or the passive closer's final ACK.
+
+With the delay enabled, cancellation, revocation, expiry, abort, reset
+and transport failures release the slot but preserve the scoped local and
+remote IP addresses and TCP ports. This also covers an interrupted
+TIME_WAIT. There is no connection state left to acknowledge a FIN or
+other traffic. Choose a delay long enough for the link's maximum packet
+lifetime. An interval shorter than TIME_WAIT may allow earlier reuse
+after revocation.
+
+- `open` can report `Conflict` across grants and owners. A listener can
+  reopen immediately. A SYN for a held tuple is silently discarded.
+  Different ports and UDP stay independent.
+- Untimed `cancel` and `revoke` start the interval on the next valid
+  timed call. Poll after them, before sleeping. Timed retirement starts
+  at the service's observation of the event. At the deadline the next
+  timed operation frees the entry before checking admission.
+- Each live TCP endpoint, including an unclaimed child, reserves a record.
+  Listeners and UDP reserve none. Sixteen total records permit an entire
+  eight-slot service to be replaced once. At capacity new TCP attempts
+  report `Full`. No unexpired record is evicted. Existing streams can
+  still close, and UDP can use free socket slots.
+- `service.reuse.active` counts reservations and `count` counts held
+  records. `pending` marks untimed retirements awaiting a clock reading.
+  The earliest release appears in `next` and in the final idle poll
+  deadline. A provider restart loses all records. Keep separate state
+  across restarts if the same addresses may be assigned again.
+
+The [Cathedral listener](../../examples/listening/) exercises live Linux
+connections before and after retirement. The [portable tests](tests.omg)
+cover a delayed SYN against a replacement listener, staggered reset
+deadlines, full capacity, uninterrupted and revoked TIME_WAIT, and
+immediate reuse with different sequence spaces when the delay is off.
 
 ## Receive UDP before sending
 

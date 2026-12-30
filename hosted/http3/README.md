@@ -165,7 +165,10 @@ Use the [browser adapter](../http3_browser/#binary-transfers) to send
 or receive a binary stream under an origin and method grant. The adapter
 owns credential policy and filters response metadata. Its lower-level
 `fetch.transfer` boundary accepts preselected cookies and raw authenticated
-fields. Keep that boundary private to trusted code. The existing batch
+fields. For [decoded GETs](../http3_browser/#stream-a-decoded-get),
+`fetch.download` drives the trusted decoder with 2048-byte encoded
+windows and the active Linux monotonic deadline. It accepts no upload
+or alternative port. Keep both boundaries private to trusted code. The existing batch
 `upload` and `stream` APIs keep their pure producer and consumer contracts.
 
 ## Incremental delivery and cancellation

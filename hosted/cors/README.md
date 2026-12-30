@@ -74,11 +74,11 @@ uses IDNA, a non-default port and an escaped query. The [peer log](../../tests/c
 checks both authorities, method, Origin, author fields and cookie
 isolation. Refusals include a certificate-name mismatch, a changed
 trust file, revocation, duplicate response fields, redirects and
-denied preflights. Exact-size decoded output, a compressed 65,537-byte
+denied preflights, including a malformed allow-methods list on a GET. Exact-size decoded output, a compressed 65,537-byte
 body, and truncated, trailing and stacked encodings exercise the
 [shared decoder](../http/representation.omg). Direct typed requests
 also check method grants, family mismatch and invalid field lengths
-before contact. Socket traces check all 23 bindings and closes.
+before contact. Socket traces check all 24 bindings and closes.
 
 ## Privileged caller
 
@@ -150,6 +150,6 @@ requires Allow-Credentials on the actual response. The client also checks duplic
 exposure, redirects, body limits and opaque responses. The [pinned log](../../tests/cors/pinned.txt)
 checks the names, exact authorized path and absence of source cookies on
 127.0.0.2 port 30571 over HTTP/2. A separate destination cookie appears
-only on the explicitly credentialed GET. The trace checks 26 connections
+only on the explicitly credentialed GET. The trace checks 27 connections
 and closes, including a certificate-name failure before OPTIONS. The
 second target exercises HTTP/1.1, HTTP/2 and concurrent provider behavior.

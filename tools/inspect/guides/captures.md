@@ -49,6 +49,33 @@ annotation text. It omits name and address records, decryption secrets,
 private options and unknown blocks. A malformed block stops the stream
 with status 5. Prior output remains valid.
 
+## Stored address names
+
+Use `--names` on authorized PCAPNG files to see stored aliases in file
+order. This reads only Name Resolution Blocks. It never performs DNS
+lookups. Each JSON row identifies its section, absolute block offset
+(as a decimal string), address and name offsets within the block, address
+bytes in network order as hex, and one name. Repeated or conflicting
+bindings stay separate. No records means no output, including on PCAP.
+A name is unverified text supplied by the file.
+
+```sh
+make -f tests/differential/Makefile names
+file=build/differential/names/named
+build/inspect/inspect "$file" --names
+build/inspect/inspect "$file" --capture-names --where 'udp.src_port=53' >build/replies.pcapng
+```
+
+**The packet filter does not filter name tables.** Even with zero
+matching packets, `--capture-names` copies every supported name table
+in every section. Prefer [ordinary capture output](#filtered-capture-output)
+when those names should stay private. Both modes omit secrets and stale
+interface statistics. `--names` rejects packet filters.
+
+Both name modes validate a whole block before output. An invalid or
+unsupported name table returns 5. A [resource limit](../../../analysis/capture/pcapng/#stored-address-names)
+returns 4. Earlier blocks may already have reached stdout.
+
 ## Comparing two captures
 
 ```sh

@@ -41,6 +41,7 @@ loopback:
 
 integration: $(addprefix check-,$(INTEGRATION)) inspect
 	@$(MAKE) --no-print-directory -f examples/cathedral/Makefile replay
+	@$(MAKE) --no-print-directory -f tests/tcp_linux/routers.mk replay
 	timeout 10 build/check/tests/replay/replay </dev/null >build/dns.pcap
 	cmp tests/replay/dns.pcap build/dns.pcap
 	timeout 10 build/inspect/inspect tests/cathedral_http/exchange.pcap --follow 13 --http </dev/null >build/cathedral-http.jsonl
@@ -68,7 +69,7 @@ psl:
 .PHONY: source-check
 source-check:
 	@$(MAKE) --no-print-directory -f examples/cathedral/Makefile check OMEGA="$(OMEGA)"
-	@set -e; for package in $(PACKAGES) $(INTEGRATION) examples/loopback examples/http examples/simulation examples/events examples/concurrent examples/sharing tests/benchmarks/packet; do \
+	@set -e; for package in $(PACKAGES) $(INTEGRATION) examples/loopback examples/http examples/simulation examples/events examples/concurrent examples/sharing examples/listening tests/tcp_linux tests/benchmarks/packet; do \
 		timeout 120 $(OMEGA) --check --verify $$package/build.omg </dev/null; \
 	done
 

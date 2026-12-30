@@ -8,6 +8,7 @@ use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/memory/unsafe.omg as trust;
 use {network_url}/target.omg as url;
 use pool.omg;
+use connect.omg;
 use provider.omg;
 use model.omg;
 use pinning.omg;
@@ -71,6 +72,69 @@ public machine load<Profile, Resource, State, const Page: |pool|::Driver<Profile
     blocks?
     terminates?
 {
+    blocks? run::<Profile, Resource, State, Page, Links, Policy>(route, 0, grant, origin, trust_file, timeout_ms, profile, document, state, children)
+}
+
+// The proxy is a separate grant. A missing native resolver must stop
+// before opening the pool because a null provider would allow direct I/O.
+public machine tunneled<Profile, Resource, State, const Page: |pool|::Driver<Profile, Resource>, const Links: Discover<State, Resource>, const Policy: Admission<Profile, Resource>>(
+    proxy_grant: @[u8],
+    proxy_origin: @[u8],
+    grant: @[u8],
+    origin: @[u8],
+    trust_file: @[u8],
+    timeout_ms: u32,
+    profile: @mutable Profile,
+    document: @mutable Resource,
+    state: @mutable State,
+    children: @mutable [Resource]
+) -> u8
+    reaches |memory|::OsPageMemory + |clock|::ClockObservation + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    blocks?
+    terminates?
+{
+    let permitted: bool8 = |connect|::allowed(proxy_grant, proxy_origin);
+    let resolver: u64 = match permitted {
+        true -> |connect|::create(proxy_origin),
+        false -> 0
+    };
+    let outcome: u8 = match {
+        !permitted -> |model|::REFUSED,
+        resolver == 0 -> |model|::UNAVAILABLE,
+        _ -> blocks? run::<Profile,
+        Resource, State, Page, Links, Policy>(
+            |pinning|::Destination::System {},
+            resolver,
+            grant,
+            origin,
+            trust_file,
+            timeout_ms,
+            profile,
+            document,
+            state,
+            children
+        )
+    };
+    |provider|::unref(resolver);
+    outcome
+}
+
+machine run<Profile, Resource, State, const Page: |pool|::Driver<Profile, Resource>, const Links: Discover<State, Resource>, const Policy: Admission<Profile, Resource>>(
+    route: |pinning|::Destination,
+    resolver: u64,
+    grant: @[u8],
+    origin: @[u8],
+    trust_file: @[u8],
+    timeout_ms: u32,
+    profile: @mutable Profile,
+    document: @mutable Resource,
+    state: @mutable State,
+    children: @mutable [Resource]
+) -> u8
+    reaches |memory|::OsPageMemory + |clock|::ClockObservation + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    blocks?
+    terminates?
+{
     mutable anchors: [u8; 4096];
     let parsed: |url|::Target = |url|::prepare(origin);
     let deadline: u64 = |provider|::Streaming::monotonic() +| ((timeout_ms as u64) * 1000);
@@ -78,7 +142,7 @@ public machine load<Profile, Resource, State, const Page: |pool|::Driver<Profile
         && |request|::granted(grant, origin) && |pinning|::allowed(route, origin) && |request|::prepare_trust(trust_file, @mutable anchors);
     mutable group: |batch|::Group;
     let opened: u8 = match allowed {
-        true -> |batch|::open(@mutable group, route, @anchors, timeout_ms),
+        true -> |batch|::open_with_resolver(@mutable group, route, @anchors, timeout_ms, resolver),
         false -> |model|::REFUSED
     };
     let status: u8 = match opened == |model|::OK {
@@ -126,13 +190,10 @@ machine fetch<Profile, Resource, const Policy: Admission<Profile, Resource>>(
         !|batch|::valid(@jobs.policies[..count], 0) -> |model|::REFUSED,
         |pool|::expired(group, deadline) -> |model|::TOTAL_TIMEOUT,
         _ -> {
-            // The page drive already drained and released slot zero.
-            mutable fresh: |batch|::Pending;
-            group.pending[0] = move fresh;
-            |batch|::submit(group, origin, @mutable jobs.requests[..count], @mutable jobs.policies[..count], 0);
-            |batch|::drive(group, @mutable jobs.requests[..count], @mutable jobs.policies[..count]);
+            let status: u8 = dispatch(group, origin, deadline, @mutable jobs, count, 0);
             let end: u64 = |pool|::now();
             match {
+                status != |model|::OK -> status,
                 end < start -> |model|::FAILED,
                 |pool|::expired(group, deadline) -> |model|::TOTAL_TIMEOUT,
                 _ -> {
@@ -146,4 +207,42 @@ machine fetch<Profile, Resource, const Policy: Admission<Profile, Resource>>(
         }
     };
     result
+}
+
+// A granted tunnel admits one CONNECT. Simultaneous dispatch can open
+// another proxy socket before the previous one has returned to the pool.
+// Admit the whole group first, then drain one child at a time through
+// the same tunnel. Direct routes retain concurrent batch dispatch.
+machine dispatch(
+    group: @mutable |batch|::Group,
+    origin: @[u8],
+    deadline: u64,
+    jobs: @mutable Requests,
+    count: u64,
+    child_index: u64
+) -> u8
+    terminates?
+{
+    let tunneled: bool8 = group.tunnel != 0;
+    let stop: u64 = match tunneled {
+        true -> child_index +| 1,
+        false -> count
+    };
+    let result: u8 = match {
+        child_index >= stop || stop > count || count > 8 -> |model|::REFUSED,
+        |pool|::expired(group, deadline) -> |model|::TOTAL_TIMEOUT,
+        tunneled && !group.pending[0].reusable -> |model|::FAILED,
+        _ -> {
+            // The preceding drive already released the queue in slot zero.
+            mutable fresh: |batch|::Pending;
+            group.pending[0] = move fresh;
+            |batch|::submit(group, origin, @mutable jobs.requests[child_index..stop], @mutable jobs.policies[child_index..stop], 0);
+            |batch|::drive(group, @mutable jobs.requests[child_index..stop], @mutable jobs.policies[child_index..stop]);
+            |model|::OK
+        }
+    };
+    transition {
+        result != |model|::OK || stop >= count -> result,
+        _ -> dispatch(group, origin, deadline, jobs, count, stop)
+    }
 }

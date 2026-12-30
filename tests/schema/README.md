@@ -16,18 +16,24 @@ build/check/tests/schema/schema |
 ```
 
 The output describes a captured packet with an HTTP operation that needed
-300 bytes of output space. This synthetic pair demonstrates two mappings.
+300 bytes of output space. The [input frame](tests.omg) has three stored bytes and an original length of eight. The fixture exports coordinates without copying packet contents.
 
 | Network type | Mapping in this application |
 | --- | --- |
 | [Capture status](../../analysis/capture/pcap/record.omg) | A protobuf enum reserves zero for unspecified and uses the active case number for known statuses. |
 | [HTTP header outcome](../../protocols/http/response_head.omg) | A oneof uses each case number as its field number. Each variant owns a nested message. In Short, field 1 is the required length. In Written, field 1 is the actual length. The empty variants still have a presence tag. |
+| [Record coordinates](../../analysis/capture/pcap/record.omg) | An optional field per numbered member preserves zero-valued metadata. Field 10 uses sint64 for the signed clock offset. Field 11 distinguishes a timestamp of zero from an untimed packet. |
 
-The encoder uses `reflect.visit_active_fields` for the active case and
-its payload. It implements just these two shapes and sizes, including
-ten-byte uint64 values. It rejects unnumbered or unknown cases in these
-types. A new shape requires a new mapping and tests. This fixture supplies
-no general-purpose encoder or decoder.
+[Sum visitation](protobuf.omg) reads the active case number and its
+payload. [Record inspection](coordinates.omg) verifies every name and
+number against the external schema before emitting in field-number
+order. The two scopes are independent. Field 1 in Coordinates carries
+the Status enum, whose Packet case is number 3.
+
+The encoder accepts only these shapes. It tests short output, ten-byte
+integers and the most negative clock offset. Discard the entire buffer
+on error. Treat decoded offsets as untrusted. Verify the capture identity,
+section and byte range before opening the referenced bytes.
 
 ## Maintain a stable mapping
 
