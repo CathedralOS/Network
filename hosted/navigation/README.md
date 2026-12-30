@@ -146,6 +146,38 @@ The fixture verifies connection reuse, ordered cookies, isolation,
 deadline and stop behavior on loopback ports 30713–30715. The optional
 `trace` target uses strace to verify connection and close counts.
 
+## Choose a pool endpoint
+
+Use `pages_to` or `resources_to` with an additional first argument
+of type [pinning.Destination](../http/pinning.omg). The remaining
+arguments and result handling are identical to `pages` and `resources`.
+For example, after a trusted application authorizes a canonical
+origin and one numeric endpoint at the same port it can construct
+
+```omega
+let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: endpoint };
+let result: u8 = blocks? |nav|::pages_to(route, @mutable session, partition, grant, ca, 5000, @mutable jobs[..]);
+```
+
+Import the HTTP pinning module and declare the pure racing package
+as a dependency when building the endpoint. See the [working application](../../tests/pinned_pool/main.omg)
+and its [build graph](../../tests/pinned_pool/build.omg).
+
+Every full list is checked before contact. Pinning covers one pool.
+Every later call needs its own explicit selection. Continue supplying
+the chosen route when loading linked resources or following a permitted
+redirect. The older entry points still use system resolution. A Session
+stores origin, trust and partition state across calls, with no retained
+endpoint or native pool. Never derive a grant solely from a DNS answer.
+The [transport contract](../http/#pin-a-pool-to-one-numeric-peer)
+describes identity checks, scope and provider requirements.
+
+Run `make -f tests/pinned_pool/Makefile trace` with nginx, OpenSSL,
+strace and both loopback families on ports 30771–30773. The fixture
+checks HTTP/2 and HTTP/1.1 reuse, Host, SNI, credential changes,
+ambient proxy exclusion, a certificate for the address alone, an
+untrusted CA and rejection of a cross-origin redirect.
+
 ## Independent same-origin resources
 
 After a successful `get`, verify the document and select up to eight

@@ -178,6 +178,36 @@ starts a fresh pool. No public value retains a live transport handle.
 A callback refusal yields CANCELLED. A deadline yields TOTAL_TIMEOUT.
 Transport failures stop the sequence. Earlier writes to state persist.
 
+## Pin a pool to one numeric peer
+
+Use `fetch.batch_to` or `fetch.sequence_to` with an additional first
+argument of type [pinning.Destination](pinning.omg). The remaining
+arguments are those of `batch_with_policy` or `sequence`. The original
+entries select System, which leaves address resolution to the host.
+
+For Pinned, provide one [Candidate](../../clients/racing/) with a
+current grant, an unscoped IPv4 or IPv6 address and the origin port.
+The origin must be canonical HTTPS with a DNS hostname. The trusted
+caller authorizes the exact hostname and endpoint together. Keep the
+grant and trust configuration valid throughout the call.
+
+A pinned SoupSession uses a construct-only numeric remote connectable.
+Construction checks that the session retained that exact object.
+All retries and new connections made by this pool remain pinned.
+No system DNS, proxy or other peer is selected for the origin. If
+pin setup fails, the call fails without retrying in System mode.
+
+libsoup 3.6.5 initially uses the remote connectable as the TLS identity.
+The pinned message handler assigns a GNetworkAddress for the original
+URI at the TLS-handshaking event, before GIO starts the handshake.
+It checks the identity again on completion. The existing TLS session
+isolation guard remains active. Test this ordering, SNI and certificate
+handling again before changing providers. The supported host profile
+uses Debian 13's GLib networking GnuTLS backend.
+
+See [the browser integration](../navigation/#choose-a-pool-endpoint)
+and [the isolated fixture](../../tests/pinned_pool/).
+
 ## Cookie and cache integration
 
 `exchange` accepts the same first five inputs as get, then a selected
