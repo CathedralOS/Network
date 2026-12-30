@@ -1,0 +1,138 @@
+use delivery.omg;
+use model.omg;
+use provider.omg;
+use {omega}/language/core/collections/slice.omg;
+
+// A grant is independent of the job. A missing list is reserved to the
+// existing GET-only interfaces. Never use an untrusted method as a grant.
+machine authorize(
+    c: @mutable |model|::Connection,
+    grants: @[u8],
+    uploads: @[|model|::Upload],
+    i: u64,
+    remaining: u64
+) -> bool8
+    terminates by 8u64 -| i
+{
+    let n: u64 = match i < uploads.length {
+        true -> uploads[i].length,
+        false -> 0
+    };
+    let valid: bool8 = match {
+        i >= 8 || i >= grants.length || i >= uploads.length || grants[i] != uploads[i].method || n > remaining -> false,
+        _ -> {
+            c.streams[i].pending.upload = uploads[i];
+            match grants[i] {
+                |model|::GET -> n == 0,
+                |model|::POST -> true,
+                |model|::PUT -> true,
+                _ -> false
+            }
+        }
+    };
+    transition {
+        c.count != grants.length || c.count != uploads.length || !valid || i >= 8 || n > remaining -> false,
+        i + 1 >= c.count -> true,
+        _ -> authorize(c, grants, uploads, i + 1, remaining - n)
+    }
+}
+
+// Visit every stream once before flushing the socket. A blocked stream
+// retains its unread suffix and cannot stall other producers.
+machine step<Input, const Reader: |delivery|::Producer<Input>>(
+    c: @mutable |model|::Connection,
+    input: @mutable Input,
+    i: u64
+) -> u8
+    terminates by 8u64 -| i
+{
+    let status: u8 = match {
+        i >= 8 || i >= c.count || c.streams[i].response.outcome != 0 -> 0,
+        _ -> send::<Input,
+        Reader>(@mutable c.streams[i].pending, c.http, c.quic, i, input)
+    };
+    transition {
+        status != 0 || i >= 7 || i +| 1 >= c.count -> status,
+        _ -> step::<Input,
+        Reader>(c, input, i + 1)
+    }
+}
+
+machine send<Input, const Reader: |delivery|::Producer<Input>>(
+    p: @mutable |model|::Pending,
+    http: u64,
+    quic: u64,
+    index: u64,
+    input: @mutable Input
+) -> u8 {
+    let remaining: u64 = p.upload.length -| p.sent;
+    let id: u64 = index *| 4;
+    let capacity: i64 = match remaining > 0 {
+        true -> |provider|::Provider::capacity(quic, id),
+        false -> 0
+    };
+    let available: u64 = match capacity > 3 {
+        true -> (capacity as u64) -| 3,
+        false -> 0
+    };
+    let window: u64 = match {
+        remaining < available && remaining <= 4096 -> remaining,
+        available <= 4096 -> available,
+        _ -> 4096
+    };
+    let result: u8 = match {
+        remaining == 0 -> 0,
+        capacity < 0 -> |model|::PROTOCOL,
+        window == 0 || window > 4096 -> 0,
+        _ -> {
+            let count: u64 = match p.used == 0 {
+                true -> Reader::produce(input, index, p.sent, @mutable p.bytes[..window]),
+                false -> p.used
+            };
+            match {
+                count == 0 -> |model|::CANCELLED,
+                count > 4096 || count > remaining || (p.used == 0 && count > window) -> |model|::FAILED,
+                _ -> {
+                    p.used = count;
+                    let fin: u8 = match count == remaining {
+                        true -> 1,
+                        false -> 0
+                    };
+                    let written: i64 = |provider|::Provider::submit_body(http, quic, id, @p.bytes, count, fin);
+                    match {
+                        written == -1 || written == -13 -> 0,
+                        written <= 0 -> |model|::PROTOCOL,
+                        _ -> accepted(p, written as u64)
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine accepted(
+    p: @mutable |model|::Pending,
+    n: u64
+) -> u8 {
+    let remaining: u64 = p.used -| n;
+    mutable copy: [u8; 4096];
+    let ok: bool8 = n <= p.used && (remaining == 0 || |slice|::copy_bytes_range(@p.bytes[..], @mutable copy[..], n, 0, remaining));
+    match ok {
+        true -> {
+            p.sent = p.sent +| n;
+            p.used = remaining;
+            match remaining != 0 {
+                true -> {
+                    p.bytes = copy;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition ok {
+        true -> 0,
+        false -> |model|::PROTOCOL
+    }
+}
