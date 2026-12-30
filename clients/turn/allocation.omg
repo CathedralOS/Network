@@ -1,0 +1,236 @@
+// Classic long-term UDP allocation. Keep the key outside this state machine.
+// The caller authenticates the server endpoint, local socket and approval
+// on every operation. Only an independently approved IPv4 peer is usable.
+use {network_turn}/wire.omg;
+use {network_turn}/encode.omg;
+use {network_stun}/wire.omg as stun;
+use {network_stun}/envelope.omg;
+use {network_stun_auth}/integrity.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Session {
+    grant: u64;
+    peer: |stun|::Address;
+    relayed: |stun|::Address;
+    mapped: |stun|::Address;
+    nonce: [u8; 127];
+    size: u64;
+    user: [u8; 127];
+    username: u64;
+    domain: [u8; 127];
+    realm: u64;
+    operation: u16;
+    id: [u8; 12];
+    last: u64;
+    started: u64;
+    expires: u64;
+    permission: u64;
+    deleting: bool8;
+    closed: bool8;
+}
+
+machine permitted(
+    s: @Session,
+    grant: u64,
+    now: u64
+) -> bool8 {
+    !s.closed && grant != 0 && s.grant == grant && now >= s.last && (s.expires == 0 || now < s.expires)
+}
+
+public machine begin(
+    s: @mutable Session,
+    grant: u64,
+    now: u64,
+    peer: @|stun|::Address,
+    user: @[u8],
+    realm: @[u8],
+    id: @[u8; 12],
+    out: @mutable [u8]
+) -> u64 {
+    let valid: bool8 = grant != 0 && s.grant == 0 && !s.closed && peer.family == 1 && peer.port != 0 && user.length <= 127 && realm.length <= 127
+        && |envelope|::name(user) && |envelope|::name(realm) && |slice|::copy_bytes_range(user, @mutable s.user[..], 0, 0, user.length) && |slice|::copy_bytes_range(
+        realm,
+        @mutable s.domain[..],
+        0,
+        0,
+        realm.length
+    );
+    let n: u64 = match valid {
+        true -> |encode|::challenge(out, id),
+        false -> 0
+    };
+    match n != 0 {
+        true -> {
+            s.username = user.length;
+            s.realm = realm.length;
+            s.grant = grant;
+            s.peer = $peer;
+            reserve(s, |wire|::ALLOCATE, id, now);
+        },
+        false -> {}
+    };
+    n
+}
+
+machine reserve(
+    s: @mutable Session,
+    kind: u16,
+    id: @[u8; 12],
+    now: u64
+) {
+    s.last = now;
+    s.started = now;
+    s.operation = kind;
+    s.id = $id;
+}
+
+public machine challenge(
+    s: @mutable Session,
+    grant: u64,
+    now: u64,
+    packet: @[u8]
+) -> bool8 {
+    let m: |wire|::Message = |wire|::read(packet);
+    let i: u64 = m.realm.start;
+    let end: u64 = i +| m.realm.length;
+    let valid: bool8 = permitted(s, grant, now) && s.operation == |wire|::ALLOCATE && s.size == 0 && now -| s.started < 10 && m.valid && m.kind == |wire|::CHALLENGE
+        && |slice|::bytes_equal(@s.id[..], @m.id[..]) && i <= end && end <= packet.length && s.realm <= 127 && |slice|::bytes_equal(
+        @s.domain[..s.realm],
+        @packet[i..end]
+    ) && |slice|::copy_bytes_range(packet, @mutable s.nonce[..], m.nonce.start, 0, m.nonce.length);
+    match valid {
+        true -> {
+            s.size = m.nonce.length;
+            s.last = now;
+            s.operation = 0;
+        },
+        false -> {}
+    };
+    valid
+}
+
+public machine request(
+    s: @mutable Session,
+    grant: u64,
+    now: u64,
+    kind: u16,
+    lifetime: u32,
+    id: @[u8; 12],
+    key: @[u8],
+    out: @mutable [u8]
+) -> u64 {
+    let allowed: bool8 = match {
+        kind == |wire|::ALLOCATE -> s.expires == 0 && lifetime == 0,
+        kind == |wire|::PERMISSION -> s.expires > now && lifetime == 0,
+        kind == |wire|::REFRESH -> s.expires > now && lifetime <= 3600,
+        _ -> false
+    };
+    let start: u64 = match allowed && permitted(s, grant, now) && key.length == 16 && s.operation == 0 && s.size > 0 && s.size <= 127 && s.realm <= 127
+            && s.username <= 127 && !|slice|::bytes_equal(@s.id[..], @id[..]) {
+        true -> |encode|::control(out, id, kind, @s.user[..s.username], @s.domain[..s.realm], @s.nonce[..s.size], @s.peer, lifetime),
+        false -> 0
+    };
+    let n: u64 = |integrity|::finish(out, start, key, |envelope|::LEGACY);
+    match n != 0 {
+        true -> {
+            reserve(s, kind, id, now);
+            s.deleting = kind == |wire|::REFRESH && lifetime == 0;
+        },
+        false -> {}
+    };
+    n
+}
+
+public machine confirm(
+    s: @mutable Session,
+    grant: u64,
+    now: u64,
+    packet: @[u8],
+    key: @[u8]
+) -> bool8 {
+    let m: |wire|::Message = |wire|::read(packet);
+    let seconds: u64 = m.lifetime as u64;
+    let expiry: u64 = s.started +| seconds;
+    let valid: bool8 = permitted(s, grant, now) && s.operation != 0 && s.size > 0 && key.length == 16 && now -| s.started < 10 && m.valid && m.kind == (s.operation | 0x100)
+        && |slice|::bytes_equal(@s.id[..], @m.id[..]) && |integrity|::verify(packet, key, |envelope|::LEGACY, m.integrity) && (s.operation == |wire|::PERMISSION
+        || (s.deleting && seconds == 0) || (!s.deleting && expiry > now));
+    match valid {
+        true -> {
+            match {
+                s.operation == |wire|::PERMISSION -> {
+                    s.permission = s.started +| 300;
+                },
+                s.deleting -> {
+                    cancel(s);
+                },
+                _ -> {
+                    s.expires = expiry;
+                    match s.operation == |wire|::ALLOCATE {
+                        true -> {
+                            s.relayed = m.relayed;
+                            s.mapped = m.mapped;
+                        },
+                        false -> {}
+                    };
+                }
+            };
+            s.last = now;
+            s.operation = 0;
+        },
+        false -> {}
+    };
+    valid
+}
+
+public machine cancel(
+    s: @mutable Session
+) {
+    s.closed = true;
+    s.expires = 0;
+    s.permission = 0;
+    s.operation = 0;
+}
+
+public machine send(
+    s: @mutable Session,
+    grant: u64,
+    now: u64,
+    id: @[u8; 12],
+    data_bytes: @[u8],
+    out: @mutable [u8]
+) -> u64 {
+    let n: u64 = match permitted(s, grant, now) && now < s.permission && s.operation == 0 && !|slice|::bytes_equal(@s.id[..], @id[..]) {
+        true -> |encode|::indication(out, id, @s.peer, data_bytes),
+        false -> 0
+    };
+    match n != 0 {
+        true -> {
+            s.last = now;
+            s.id = $id;
+        },
+        false -> {}
+    };
+    n
+}
+
+// Data indications are unauthenticated. Only return a span into this datagram.
+public machine receive(
+    s: @mutable Session,
+    grant: u64,
+    now: u64,
+    packet: @[u8]
+) -> |wire|::Span {
+    let m: |wire|::Message = |wire|::read(packet);
+    let valid: bool8 = permitted(s, grant, now) && now < s.permission && s.operation == 0 && m.valid && m.kind == |wire|::DATA && m.peer.port == s.peer.port
+        && |slice|::bytes_equal(@m.peer.bytes[..], @s.peer.bytes[..]);
+    match valid {
+        true -> {
+            s.last = now;
+        },
+        false -> {}
+    };
+    transition valid {
+        true -> m.payload,
+        false -> |wire|::Span { .. }
+    }
+}

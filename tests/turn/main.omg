@@ -1,0 +1,193 @@
+use {omega}/language/core/process/process_exit.omg as proc;
+use {omega}/language/core/collections/slice.omg;
+use {system}/network/network.omg as net;
+use {network_host}/datagram.omg as udp;
+use {network_turn_client}/allocation.omg as a;
+use {network_turn}/wire.omg;
+use {network_stun}/wire.omg as stun;
+use {crypto_openssl}/stun.omg as credentials;
+
+// Fixed transaction IDs and ticks are for the isolated fixture only.
+machine id(
+    n: u8
+) -> [u8; 12] {
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, n]
+}
+
+machine local(
+    port: u16
+) -> |net|::EndpointAddress {
+    |net|::ipv4_endpoint(127, 0, 0, 1, port)
+}
+
+machine main()
+    blocks?
+{
+    let code: i32 = match blocks? |net|::NetworkService::bind_datagram(local(30636)) {
+        |net|::DatagramSocketOutcome::Ok { socket } -> {
+            mutable client: |net|::DatagramSocket = move socket;
+            let status: i32 = match blocks? |net|::NetworkService::bind_datagram(local(30637)) {
+                |net|::DatagramSocketOutcome::Ok { socket as other } -> {
+                    mutable peer: |net|::DatagramSocket = move other;
+                    mutable key: [u8; 512];
+                    let n: u64 = |credentials|::derive_legacy("fixture", "relay.test", "loopback-test-credential", @mutable key);
+                    let answer: i32 = match n == 16 {
+                        true -> blocks? exchange(@mutable client, @mutable peer, @key[..16]),
+                        false -> 4
+                    };
+                    |credentials|::clear(@mutable key);
+                    let close_peer: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(peer);
+                    match close_peer in |net|::NetworkUnitOutcome::Ok {
+                        true -> answer,
+                        false -> 5
+                    }
+                },
+                _ -> 3
+            };
+            let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(client);
+            match closed in |net|::NetworkUnitOutcome::Ok {
+                true -> status,
+                false -> 6
+            }
+        },
+        _ -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+machine send(
+    socket: @mutable |net|::DatagramSocket,
+    target: u16,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+{
+    let ok: bool8 = match blocks? |net|::NetworkService::send_datagram_to(socket, local(target), bytes) {
+        |net|::TransferOutcome::Ok { count } -> count == bytes.length,
+        _ -> false
+    };
+    ok
+}
+
+machine receive(
+    socket: @mutable |net|::DatagramSocket,
+    port: u16,
+    bytes: @mutable [u8; 4097]
+) -> u64
+    blocks?
+{
+    let n: u64 = match blocks? |udp|::receive(socket, @mutable bytes[..], 1500) {
+        |net|::DatagramReceiveOutcome::Ok { count, peer } ->
+            match count <= 4096 && |udp|::same_peer(peer, local(port)) {
+                true -> count,
+                false -> 0
+            },
+        _ -> 0
+    };
+    n
+}
+
+machine control(
+    socket: @mutable |net|::DatagramSocket,
+    s: @mutable |a|::Session,
+    key: @[u8],
+    kind: u16,
+    lifetime: u32,
+    number: u8
+) -> bool8
+    blocks?
+{
+    mutable tx: [u8; 4096];
+    mutable rx: [u8; 4097];
+    let stamp: u64 = number as u64;
+    let seq: [u8; 12] = id(number);
+    let n: u64 = |a|::request(s, 71, stamp, kind, lifetime, @seq, key, @mutable tx[..]);
+    let count: u64 = match n > 0 && n <= 4096 && blocks? send(socket, 30635, @tx[..n]) {
+        true -> blocks? receive(socket, 30635, @mutable rx),
+        false -> 0
+    };
+    mutable wrong: [u8; 16];
+    count > 0 && count <= 4096 && !|a|::confirm(s, 72, stamp, @rx[..count], key) && !|a|::confirm(s, 71, stamp, @rx[..count], @wrong[..]) && |a|::confirm(
+        s,
+        71,
+        stamp,
+        @rx[..count],
+        key
+    ) && !|a|::confirm(s, 71, stamp, @rx[..count], key)
+}
+
+machine exchange(
+    socket: @mutable |net|::DatagramSocket,
+    peer: @mutable |net|::DatagramSocket,
+    key: @[u8]
+) -> i32
+    blocks?
+{
+    mutable tx: [u8; 4096];
+    mutable rx: [u8; 4097];
+    mutable s: |a|::Session;
+    mutable address: |stun|::Address;
+    address.family = 1;
+    address.port = 30637;
+    address.bytes[0] = 127;
+    address.bytes[3] = 1;
+    let request: [u8; 12] = id(1);
+    let data_id: [u8; 12] = id(5);
+    let n: u64 = |a|::begin(@mutable s, 71, 1, @address, "fixture", "relay.test", @request, @mutable tx[..]);
+    let count: u64 = match n > 0 && n <= 4096 && blocks? send(socket, 30635, @tx[..n]) {
+        true -> blocks? receive(socket, 30635, @mutable rx),
+        false -> 0
+    };
+    let result: i32 = match {
+        count == 0 || count > 4096 -> 10,
+        !|a|::challenge(@mutable s, 71, 1, @rx[..count]) -> 11,
+        !blocks? control(socket, @mutable s, key, |wire|::ALLOCATE, 0, 2) -> 12,
+        s.mapped.port != 30636 || s.relayed.port < 40630 || s.relayed.port > 40649 || !|slice|::bytes_equal(@s.relayed.bytes[..], @address.bytes[..]) -> 13,
+        |a|::send(@mutable s, 71, 2, @data_id, "before", @mutable tx[..]) != 0 -> 14,
+        !blocks? control(socket, @mutable s, key, |wire|::REFRESH, 600, 3) -> 15,
+        !blocks? control(socket, @mutable s, key, |wire|::PERMISSION, 0, 4) -> 16,
+        |a|::send(@mutable s, 72, 5, @data_id, "denied", @mutable tx[..]) != 0 -> 17,
+        !blocks? relay(socket, peer, @mutable s, @data_id) -> 18,
+        !blocks? control(socket, @mutable s, key, |wire|::REFRESH, 0, 6) -> 19,
+        !s.closed || |a|::send(@mutable s, 71, 7, @data_id, "after", @mutable tx[..]) != 0 -> 20,
+        _ -> 0
+    };
+    result
+}
+
+machine relay(
+    socket: @mutable |net|::DatagramSocket,
+    peer: @mutable |net|::DatagramSocket,
+    s: @mutable |a|::Session,
+    data_id: @[u8; 12]
+) -> bool8
+    blocks?
+{
+    mutable tx: [u8; 4096];
+    mutable rx: [u8; 4097];
+    let n: u64 = |a|::send(s, 71, 5, data_id, "cathedral", @mutable tx[..]);
+    let sent: bool8 = n > 0 && n <= 4096 && blocks? send(socket, 30635, @tx[..n]);
+    let delivered: bool8 = sent && blocks? receive(peer, s.relayed.port, @mutable rx) == 9 && @rx[..9] == "cathedral";
+    let count: u64 = match delivered && blocks? send(peer, s.relayed.port, "reply") {
+        true -> blocks? receive(socket, 30635, @mutable rx),
+        false -> 0
+    };
+    let denied: bool8 = match count > 0 && count <= 4096 {
+        true -> {
+            let rollback: |wire|::Span = |a|::receive(s, 71, 4, @rx[..count]);
+            let expired: |wire|::Span = |a|::receive(s, 71, 304, @rx[..count]);
+            let revoked: |wire|::Span = |a|::receive(s, 70, 5, @rx[..count]);
+            s.peer.port = 30638;
+            let unrelated: |wire|::Span = |a|::receive(s, 71, 5, @rx[..count]);
+            s.peer.port = 30637;
+            rollback.start == 0 && expired.start == 0 && revoked.start == 0 && unrelated.start == 0
+        },
+        false -> false
+    };
+    let payload: |wire|::Span = match denied && count > 0 && count <= 4096 {
+        true -> |a|::receive(s, 71, 5, @rx[..count]),
+        false -> |wire|::Span { .. }
+    };
+    let offset: u64 = payload.start;
+    offset > 0 && offset <= 4091 && payload.length == 5 && @rx[offset..offset + 5] == "reply"
+}

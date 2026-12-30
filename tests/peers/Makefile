@@ -29,3 +29,7 @@ resolver:
 	@$(DNSMASQ) --no-daemon --conf-file=examples/resolver/dnsmasq.conf >build/resolver-example/dnsmasq.log 2>&1 & peer=$$!; \
 	  trap 'kill "$$peer" 2>/dev/null || :; wait "$$peer" || :' EXIT; \
 	  sleep .3; kill -0 "$$peer"; timeout 15 build/resolver-example/resolver </dev/null
+
+.PHONY: isolated-turn
+isolated-turn:
+	$(MAKE) -f tests/turn/Makefile isolated
