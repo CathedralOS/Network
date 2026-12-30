@@ -18,6 +18,9 @@ peers:
 	  sed -i '/^http {/a\    http3_max_concurrent_streams $(CREDIT);' peer.conf; \
 	  if [[ -n "$(STREAM_IDS)" ]]; then sed -i 's/^error_log stderr;/error_log quic-debug.log debug;/' peer.conf; fi; \
 	  printf '0123456789ABCDEF%.0s' {1..8193} >upload; printf 012 >>upload; mkdir -p public/transfer; head -c 131091 /dev/zero >public/transfer/download; \
+	  gzip -nc upload >public/transfer/gzip; $(PIGZ) -p 1 -0nzc upload >public/transfer/zlib; $(BROTLI) -q 5 -c upload >public/transfer/br; \
+	  cp upload public/transfer/plain; (cat public/transfer/br; printf X) >public/transfer/trailing; head -c -1 public/transfer/gzip >public/transfer/truncated; \
+	  for name in stacked bomb wire cancel; do cp public/transfer/gzip public/transfer/$$name; done; cp public/transfer/zlib public/transfer/stall; \
 	  for name in slow stop limit; do cp public/transfer/download "public/transfer/$$name"; done; \
 	  mkdir -p public/data public/time public/page; head -c 16384 /dev/zero >public/time/slow; cp public/time/slow public/page/slow; printf '%065536d' 1 | gzip -nc >public/data/gzip; \
 	  for name in over wire double; do cp public/data/gzip "public/data/$$name"; done; \
@@ -52,8 +55,8 @@ trace: check
 	for log in build/http3_browser/network-{1,128}.log; do \
 	  if grep -E 'connect\(.*sa_family=AF_INET' "$$log"; then exit 1; fi; \
 	  if grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' "$$log" | grep -Ev 'sin_port=htons\(3544[89]\).*inet_addr\("127.0.0.[12]"\)'; then exit 1; fi; \
-	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 55; \
-	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 55) }' "$$log"; \
+	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 66; \
+	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 66) }' "$$log"; \
 	done
 
 .PHONY: streams
