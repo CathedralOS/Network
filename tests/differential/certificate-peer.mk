@@ -121,3 +121,9 @@ verify:
 	"$${inspect[@]}" "$$dir/limit.pcap" --decode tls 18443 --where tls.handshake.certificate_status >"$$dir/limit" 2>"$$dir/limit.err" || result=$$?
 	test "$$result" = 4
 	jq -es 'length==2 and .[1].certificate_limits==1 and .[1].hello_limits==0 and .[0]["tls.handshake.certificate_status"]==4 and (.[0]|has("tls.handshake.certificate_count")|not)' "$$dir/limit"
+	"$${inspect[@]}" "$$dir/bad-list.pcap" --decode tls 18443 --expert --where stream.invalid |
+	jq -es 'length==2 and .[0].issue=="tls_certificate_error" and .[0]."stream.start_in"==.[0]."tls.handshake.certificate_start_packet"'
+	result=0
+	"$${inspect[@]}" "$$dir/limit.pcap" --decode tls 18443 --expert --where stream.limit >"$$dir/diagnostic" 2>"$$dir/limit.err" || result=$$?
+	test "$$result" = 4
+	jq -es 'length==2 and .[0].issue=="tls_certificate_limit" and .[0]."stream.limit"==1 and .[1].certificate_limits==1' "$$dir/diagnostic"

@@ -45,6 +45,8 @@ check:
 		awk 'NR>1 {print $$1 "\t" ($$2+$$3)}' | cmp - "$$dir/gap-reference"
 	expert late-error --tsv stream.issue,stream.start_in --where stream.invalid |
 		tail -n+2 | cmp - <(printf '72\t7\t6\n')
+	timeout 10 $(INSPECT) "$$dir/late-error" --decode http 38080 --expert --tsv stream.issue,stream.start_in --where stream.invalid |
+		tail -n+2 | cmp - <(printf '72\t7\t6\n')
 	expert short --tsv stream.issue,stream.start_in --where stream.partial |
 		tail -n+2 | cmp - <(printf '8\t10\t6\n')
 	# Isolated nghttpd cancellation. SETTINGS ACK and RST share packet 26.
