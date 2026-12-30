@@ -63,8 +63,20 @@ check: programs
 	grep -Fq '"received":{"packets":8192,"captured":"327680"' build/flows.jsonl
 	$(INSPECT) build/flows.pcap --follow 4096 </dev/null >build/late-flow.jsonl
 	grep -Fq '"first":4096,"last":4098' build/late-flow.jsonl
-	status=0; $(INSPECT) build/flows.pcap --follow 4097 </dev/null >build/omitted.jsonl || status=$$?; test $$status = 4
+	$(INSPECT) build/flows.pcap --follow 4097 </dev/null >build/focused.jsonl
+	grep -Fq '"first":4097,"last":4097' build/focused.jsonl
+	status=0; $(INSPECT) build/flows.pcap --follow 4098 </dev/null >build/omitted.jsonl || status=$$?; test $$status = 8
 	test ! -s build/omitted.jsonl
+	status=0; cat build/flows.pcap | $(INSPECT) /dev/stdin --follow 4097 >build/omitted.jsonl || status=$$?; test $$status = 4
+	test ! -s build/omitted.jsonl
+	# The export fixture uses port 49153. Remove its SYN and FIN from the
+	# generated prefix, then repeat the remaining 8191 records past 1 MiB.
+	{ head -c24 build/flows.pcap; for i in 1 2 3; do tail -c+81 build/flows.pcap | head -c -56; done; tail -c+25 tools/inspect/fixtures/export.pcap; } >build/late-export.pcap
+	$(INSPECT) build/late-export.pcap --follow 24574 --hex | grep -F '"first":24574,"last":24580' >/dev/null
+	$(INSPECT) build/late-export.pcap --follow 24574 --sequence | grep -F '"first":24574,"packet":24580' >/dev/null
+	for mode in --raw-a --raw-b; do \
+	  $(INSPECT) build/late-export.pcap --follow 24574 $$mode | cmp - <($(INSPECT) tools/inspect/fixtures/export.pcap --follow 1 $$mode); \
+	done
 
 large: programs
 	time $(GENERATE) P </dev/null | $(INSPECT) /dev/stdin $(SELECT) >build/large.jsonl
