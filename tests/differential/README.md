@@ -256,6 +256,14 @@ negative and untimed bins, flow selection, per-clock independence and
 unsigned overflow across PCAPNG sections. The [long SSE test](../benchmarks/capture/Makefile)
 sums 7,733,248 data bytes across 32,768 events.
 
+[Fractional intervals](fractional.mk) compare both packet and TCP
+views against TShark's `io,stat` at 1 ms, 100 ms and 1.25 s. A binary
+PCAPNG interface supplies 1,024 ticks per second. Test observations 102
+and 103 ticks on both sides of the origin and retain ten fractional
+digits in the resulting Unix boundaries. A second capture uses
+one-second ticks and nanosecond bins. It jumps from bin 0 to bin
+4,294,967,296,000,000,000 and reports a later unrepresentable index.
+
 Protocol and either-endpoint predicates select single and stacked VLAN
 traffic by TCP port and IPv4 or IPv6 address. TShark confirms packet
 numbers, repeated IDs and priorities. A second selection covers IPv6

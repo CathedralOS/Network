@@ -2,7 +2,8 @@
 
 [Inspector guide](../README.md) · [Other statistics](statistics.md) · [Exit codes](../README.md#exit-codes)
 
-Use `--interval SECONDS` to count traffic on each capture clock. Choose a
+Use `--interval SECONDS` to count traffic on each capture clock. Set a
+[decimal width](#read-an-interval-start) to resolve short bursts. Choose a
 [packet scan](#traffic-intervals) for wire lengths or an
 [event scan](#event-intervals) for TCP and application observations.
 Add [numeric measures](#numeric-measures) to compare several quantities
@@ -33,6 +34,37 @@ interval may cover less than a full second. Check
 and repeated positions. Short captures can also leave declared bytes
 unobserved. Use the summary's `coverage_unknown` count to spot missing
 measurements.
+
+## Read an interval start
+
+Choose a positive width with a whole seconds part and up to nine
+fractional digits, such as `0.001`, `0.1`, `1` or `1.25`. The output
+field `seconds` removes trailing fractional zeros. For the same stalled
+capture, group TCP data into 100 ms bins.
+
+```sh
+build/inspect/inspect build/stalled.pcap --tcp --interval 0.1 --sum tcp.payload_length |
+  jq -r 'select(.kind=="event_interval") | [.index,.start_epoch,.packets,.measures[0].sum] | @tsv'
+```
+
+| Index | First instant in Unix seconds | Packets | Payload bytes |
+| ---: | ---: | ---: | ---: |
+| 0 | 1798618624.800741000 | 70 | 66,560 |
+| 2 | 1798618625.000741000 | 2 | 0 |
+| 7 | 1798618625.500741000 | 1 | 0 |
+| 13 | 1798618626.100741000 | 96 | 94,464 |
+
+`start_epoch` is the left boundary of the bin, including the interface
+clock offset. It can precede the first selected packet in that bin.
+Keep this value as a string to retain sub-nanosecond capture precision.
+An untimed row has no index or start. If a bin starts before the
+representable [epoch range](../../../analysis/capture/pcapng/README.md#decimal-epoch-seconds), its start is null
+and the signed index still identifies it.
+
+A very long gap needs no intermediate empty rows. If an index magnitude
+cannot fit in 64 bits the summary includes the selected traffic,
+records the omission and returns exit 4. Treat these totals as incomplete
+when reconstructing the timeline.
 
 ## Numeric measures
 
@@ -82,8 +114,7 @@ build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --interval 5
 
 `--interval SECONDS` counts packets, captured and original bytes,
 truncations and length extrema per section, interface and device.
-Supply a positive whole number of seconds. Bin zero starts at the first
-timed packet in each scope before filtering. The first example produces
+Bin zero starts at the first timed packet in each scope before filtering. The first example produces
 one packet and 41 bytes in bin zero, then three packets and 263 bytes in
 bin one. The empty last bin has no row.
 
