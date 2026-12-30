@@ -1,0 +1,295 @@
+use connection.omg as stream;
+use timestamps.omg;
+use {network_tcp}/wire.omg as tcp;
+use {network_tcp}/options.omg;
+use {network_internet}/bytes.omg as be;
+
+public trait TimestampTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine connect(
+    client: @mutable |stream|::Connection,
+    server: @mutable |stream|::Connection,
+    first: u32
+)
+    crashes? Trap
+{
+    let active: |stream|::Route = |stream|::Route {
+        local_ip: 0xc0000201,
+        remote_ip: 0xc0000202,
+        local_port: 50000,
+        remote_port: 80
+    };
+    let passive: |stream|::Route = |stream|::Route {
+        local_ip: 0xc0000202,
+        remote_ip: 0xc0000201,
+        local_port: 80,
+        remote_port: 50000
+    };
+    check(!|stream|::enable_timestamps(client, first));
+    check(|stream|::open(client, active, 99, false));
+    check(|stream|::open(server, passive, 299, true));
+    check(|stream|::enable_timestamps(client, first));
+    check(|stream|::enable_timestamps(server, 0));
+    check(!|stream|::enable_timestamps(server, 44));
+    client.incoming.selective = true;
+    server.incoming.selective = true;
+    let syn: |stream|::Segment = |stream|::poll(client, 1000);
+    check(syn.size == 40 && syn.bytes[30] == 8 && |be|::dword(@syn.bytes[..], 32) == first && |be|::dword(@syn.bytes[..], 36) == 0);
+    check(!|stream|::enable_timestamps(client, 33));
+    check(|stream|::input(server, @syn.bytes[..40], 2000) in |stream|::Status::Accepted);
+    let reply: |stream|::Segment = |stream|::poll(server, 2000);
+    check(reply.size == 40 && |be|::dword(@reply.bytes[..], 32) == 0 && |be|::dword(@reply.bytes[..], 36) == first);
+    check(|stream|::input(client, @reply.bytes[..40], 1001) in |stream|::Status::Accepted);
+    let ack: |stream|::Segment = |stream|::poll(client, 1001);
+    check(ack.size == 32 && |be|::dword(@ack.bytes[..], 24) == first +% 1 && |be|::dword(@ack.bytes[..], 28) == 0);
+    check(|stream|::input(server, @ack.bytes[..32], 2001) in |stream|::Status::Accepted);
+    check(server.timestamps.negotiated && client.timestamps.negotiated && server.timestamps.recent == first +% 1);
+    check(client.outgoing.mss == 524 && server.outgoing.mss == 524);
+}
+
+// Check a scripted packet with an independently controlled sequence,
+// timestamp, window and options layout against the listening endpoint.
+machine receive(
+    server: @mutable |stream|::Connection,
+    sequence: u32,
+    flags: u16,
+    value: u32,
+    count: u64,
+    now: u64
+) -> |stream|::Status
+    requires count <= 2
+{
+    mutable bytes: [u8; 45];
+    let header_size: u64 = 20 + 12 * count;
+    let total: u64 = header_size + match flags == 24 {
+        true -> 1u64,
+        false -> 0u64
+    };
+    match count >= 1 {
+        true -> {
+            bytes[20] = 1;
+            bytes[21] = 1;
+            _ = |options|::timestamp(@mutable bytes[22..32], value, 0);
+        },
+        false -> {}
+    };
+    match count == 2 {
+        true -> {
+            bytes[32] = 1;
+            bytes[33] = 1;
+            _ = |options|::timestamp(@mutable bytes[34..44], value, 0);
+        },
+        false -> {}
+    };
+    bytes[header_size] = 42;
+    let header: |tcp|::View = |tcp|::View {
+        source_port: 50000,
+        destination_port: 80,
+        sequence: sequence,
+        acknowledgment: 300,
+        window: 256,
+        header_length: header_size,
+        flags: flags,
+        ..
+    };
+    let encoded: bool8 = |tcp|::encode_ipv4(@mutable bytes[..total], header, 0xc0000201, 0xc0000202);
+    transition encoded {
+        true -> |stream|::input(server, @bytes[..total], now),
+        false -> |stream|::Status::Invalid
+    }
+}
+
+machine wrap()
+    satisfies TimestampTests::run
+{
+    mutable client: |stream|::Connection;
+    mutable server: |stream|::Connection;
+    connect(@mutable client, @mutable server, 0xfffffffe);
+    check(|stream|::write(@mutable client, "abc") == 3);
+    let segment: |stream|::Segment = |stream|::poll(@mutable client, 1002);
+    check(segment.size == 35 && |be|::dword(@segment.bytes[..], 24) == 0 && segment.bytes[32] == 97);
+    check(|stream|::input(@mutable server, @segment.bytes[..35], 2002) in |stream|::Status::Accepted);
+    check(server.timestamps.recent == 0 && server.incoming.next == 103);
+    let response: |stream|::Segment = |stream|::poll(@mutable server, 2004);
+    check(response.size == 32 && |be|::dword(@response.bytes[..], 24) == 4 && |be|::dword(@response.bytes[..], 28) == 0);
+    check(|stream|::input(@mutable client, @response.bytes[..32], 1005) in |stream|::Status::Accepted);
+    check(client.outgoing.first == 103 && client.timestamps.recent == 4);
+}
+
+machine paws()
+    satisfies TimestampTests::run
+{
+    mutable client: |stream|::Connection;
+    mutable server: |stream|::Connection;
+    connect(@mutable client, @mutable server, 9);
+    check(receive(@mutable server, 100, 24, 9, 1, 2002) in |stream|::Status::Ignored);
+    check(server.timestamps.stale == 1 && server.incoming.next == 100 && server.outgoing.peer_window == 4096);
+    let ack: |stream|::Segment = |stream|::poll(@mutable server, 2002);
+    check(ack.size == 32 && |be|::dword(@ack.bytes[..], 28) == 10);
+    check(receive(@mutable server, 100, 24, 0x8000000a, 1, 2003) in |stream|::Status::Ignored);
+    check(server.timestamps.stale == 2 && server.timestamps.recent == 10);
+    check(|stream|::poll(@mutable server, 2003).size == 32);
+    check(receive(@mutable server, 100, 24, 0, 0, 2004) in |stream|::Status::Ignored);
+    check(server.timestamps.missing == 1 && |stream|::poll(@mutable server, 2004).size == 0);
+    check(receive(@mutable server, 100, 24, 11, 2, 2005) in |stream|::Status::Invalid);
+    check(server.timestamps.recent == 10 && server.incoming.next == 100 && !server.ack_due);
+    check(receive(@mutable server, 100, 24, 10, 1, 2006) in |stream|::Status::Accepted);
+    check(server.timestamps.recent == 10 && server.incoming.next == 101 && server.outgoing.peer_window == 256);
+}
+
+machine restart()
+    satisfies TimestampTests::run
+{
+    mutable client: |stream|::Connection;
+    mutable server: |stream|::Connection;
+    connect(@mutable client, @mutable server, 110);
+    let restart_at: u64 = 2001 + |timestamps|::IDLE;
+    check(receive(@mutable server, 100, 16, 12, 1, restart_at -| 1) in |stream|::Status::Ignored);
+    check(server.timestamps.stale == 1 && server.timestamps.restarts == 0 && server.timestamps.recorded == 2001);
+    check(receive(@mutable server, 100, 16, 12, 1, restart_at) in |stream|::Status::Accepted);
+    check(server.timestamps.recent == 12 && server.timestamps.recorded == restart_at && server.timestamps.restarts == 1);
+    check(receive(@mutable server, 100, 16, 11, 1, restart_at +| 1) in |stream|::Status::Ignored);
+}
+
+machine reset()
+    satisfies TimestampTests::run
+{
+    mutable client: |stream|::Connection;
+    mutable server: |stream|::Connection;
+    connect(@mutable client, @mutable server, 500);
+    check(receive(@mutable server, 101, 20, 1, 1, 2010) in |stream|::Status::Ignored);
+    check(server.timestamps.stale == 0 && server.timestamps.recent == 501 && |stream|::poll(@mutable server, 2010).size == 32);
+    check(receive(@mutable server, 100, 20, 1, 1, 2011) in |stream|::Status::Reset);
+    mutable peer: |stream|::Connection;
+    mutable remote: |stream|::Connection;
+    connect(@mutable peer, @mutable remote, 8);
+    let reset: |stream|::Segment = |stream|::abort(@mutable peer);
+    check(reset.size == 20 && reset.bytes[13] == 20);
+    check(|stream|::input(@mutable remote, @reset.bytes[..20], 2011) in |stream|::Status::Reset);
+    check(remote.timestamps.missing == 0);
+}
+
+machine sack_limit()
+    satisfies TimestampTests::run
+{
+    mutable client: |stream|::Connection;
+    mutable server: |stream|::Connection;
+    connect(@mutable client, @mutable server, 10);
+    check(receive(@mutable server, 102, 24, 15, 1, 2010) in |stream|::Status::Accepted);
+    check(receive(@mutable server, 104, 24, 17, 1, 2011) in |stream|::Status::Accepted);
+    check(receive(@mutable server, 106, 24, 19, 1, 2012) in |stream|::Status::Accepted);
+    check(receive(@mutable server, 108, 24, 21, 1, 2013) in |stream|::Status::Accepted);
+    check(server.timestamps.recent == 11 && server.incoming.next == 100 && server.incoming.report.count == 4);
+    let ack: |stream|::Segment = |stream|::poll(@mutable server, 2014);
+    check(ack.size == 60 && ack.bytes[22] == 5 && ack.bytes[23] == 26 && ack.bytes[50] == 8 && |be|::dword(@ack.bytes[..], 56) == 11);
+    check(|tcp|::verify_ipv4(@ack.bytes[..60], 0xc0000202, 0xc0000201) == |tcp|::VALID);
+    check(|stream|::restrict_payload(@mutable server, 28));
+    check(receive(@mutable server, 100, 24, 12, 1, 2015) in |stream|::Status::Accepted);
+    let small: |stream|::Segment = |stream|::poll(@mutable server, 2016);
+    check(small.size == 44 && small.bytes[23] == 10 && server.timestamps.recent == 12 && |be|::dword(@small.bytes[..], 40) == 12);
+}
+
+machine payload_limit()
+    satisfies TimestampTests::run
+{
+    mutable client: |stream|::Connection;
+    mutable server: |stream|::Connection;
+    connect(@mutable client, @mutable server, 42);
+    mutable bytes: [u8; 536];
+    bytes[523] = 97;
+    check(|stream|::write(@mutable client, @bytes[..]) == 536);
+    let full: |stream|::Segment = |stream|::poll(@mutable client, 1010);
+    check(full.size == 556 && full.bytes[555] == 97 && |tcp|::verify_ipv4(@full.bytes[..], 0xc0000201, 0xc0000202) == |tcp|::VALID);
+    check(|stream|::restrict_payload(@mutable client, 28) && client.outgoing.mss == 16);
+    let shrunk: |stream|::Segment = |stream|::poll(@mutable client, 1011);
+    check(shrunk.retry && shrunk.size == 48 && |be|::dword(@shrunk.bytes[..], 24) == 53);
+}
+
+machine delayed_ack()
+    satisfies TimestampTests::run
+{
+    mutable client: |stream|::Connection;
+    mutable server: |stream|::Connection;
+    connect(@mutable client, @mutable server, 8);
+    check(receive(@mutable server, 100, 24, 12, 1, 2010) in |stream|::Status::Accepted);
+    check(receive(@mutable server, 101, 24, 20, 1, 2011) in |stream|::Status::Accepted);
+    let answer: |stream|::Segment = |stream|::poll(@mutable server, 2012);
+    check(server.incoming.next == 102 && server.timestamps.last_ack == 102 && |be|::dword(@answer.bytes[..], 28) == 12);
+    check(receive(@mutable server, 102, 24, 21, 1, 2013) in |stream|::Status::Accepted);
+    check(server.timestamps.recent == 21 && server.timestamps.last_ack == 102);
+}
+
+machine fallback(
+    local: bool8
+)
+    crashes? Trap
+{
+    mutable client: |stream|::Connection;
+    mutable server: |stream|::Connection;
+    let active: |stream|::Route = |stream|::Route {
+        local_ip: 0xc0000201,
+        remote_ip: 0xc0000202,
+        local_port: 50000,
+        remote_port: 80
+    };
+    let passive: |stream|::Route = |stream|::Route {
+        local_ip: 0xc0000202,
+        remote_ip: 0xc0000201,
+        local_port: 80,
+        remote_port: 50000
+    };
+    check(|stream|::open(@mutable client, active, 99, false) && |stream|::open(@mutable server, passive, 299, true));
+    match local {
+        true -> check(|stream|::enable_timestamps(@mutable client, 0xfffffffe)),
+        false -> check(|stream|::enable_timestamps(@mutable server, 77))
+    };
+    let first: |stream|::Segment = |stream|::poll(@mutable client, 5000);
+    check(!|stream|::enable_timestamps(@mutable client, 100));
+    let retry: |stream|::Segment = |stream|::poll(@mutable client, 6000);
+    check(first.size == retry.size && retry.retry);
+    match local {
+        true -> {
+            check(first.size == 36 && |be|::dword(@first.bytes[..], 28) == 0xfffffffe && |be|::dword(@retry.bytes[..], 28) == 998);
+            check(|stream|::input(@mutable server, @retry.bytes[..36], 1) in |stream|::Status::Accepted);
+        },
+        false -> {
+            check(first.size == 24);
+            check(|stream|::input(@mutable server, @retry.bytes[..24], 1) in |stream|::Status::Accepted);
+        }
+    };
+    check(!|stream|::enable_timestamps(@mutable server, 2));
+    let reply: |stream|::Segment = |stream|::poll(@mutable server, 2);
+    check(reply.size == 24 && |stream|::input(@mutable client, @reply.bytes[..24], 6001) in |stream|::Status::Accepted);
+    let ack: |stream|::Segment = |stream|::poll(@mutable client, 6002);
+    check(ack.size == 20 && |stream|::input(@mutable server, @ack.bytes[..20], 3) in |stream|::Status::Accepted);
+    check(!client.timestamps.negotiated && !server.timestamps.negotiated);
+    check(client.outgoing.mss == 536 && server.outgoing.mss == 536);
+    check(|stream|::write(@mutable server, "hi") == 2 && |stream|::poll(@mutable server, 4).size == 22);
+}
+
+machine optional()
+    satisfies TimestampTests::run
+{
+    fallback(true);
+    fallback(false);
+}
