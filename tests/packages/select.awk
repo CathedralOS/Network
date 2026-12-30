@@ -1,9 +1,11 @@
-# Replace only the local package edges in the two fixed test projects.
+# Replace only the local package edges in the fixed test projects.
 # Preserve the original reach ceiling on each registration.
 BEGIN { FS="\"" }
 /Source::Path/ {
-    if ($2 !~ /^\.\.\/\.\.\/(protocols|clients|analysis|hosted)\/[a-z_]+$/) exit 1
-    build=substr($2,7) "/build.omg"
+    path=$2
+    if (!sub(/^\.\.\/\.\.\/(\.\.\/)?/,"",path)) exit 1
+    if (path !~ /^(protocols|clients|analysis|hosted)\/[a-z0-9_]+$/) exit 1
+    build=path "/build.omg"
     name=""
     while ((getline declaration < build)>0) {
         if (declaration ~ /BuildProduct::Package/) {
