@@ -916,6 +916,12 @@ Retry IDs, version ambiguity, source changes and history pressure.
 [Expected results](joins-quic.jq) preserve original packet identities.
 These examples use [DNS joins](../../tools/inspect/guides/quic.md#compare-previous-dns-answers).
 
+Run `make -f tests/differential/Makefile quic-phases` to compare
+[first response and Handshake groups](../../tools/inspect/guides/quic.md#compare-quic-service-phases)
+to the independent attempt timings. The recipe also distinguishes
+Retry from a later server Initial, checks missing DNS, short-only
+flows and over-limit history and verifies grouped IPv6 addresses.
+
 ### QUIC connection attempts
 
 Run `make inspect && make -f tests/differential/Makefile quic-flight`.

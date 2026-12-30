@@ -106,6 +106,39 @@ plus the ordinary [DNS history limits](joins.md#account-for-gaps).
 An omitted reference, lost conversation or exhausted QUIC profile
 sets exit 4. No capture or Protobuf mode is available for QUIC joins.
 
+## Compare QUIC service phases
+
+Add `--latency` to compare the selected Initials on a common clock.
+Group by an original packet field with `--by FIELD`. For example, these
+two UDP streams each carry four separate HTTP/3 attempts.
+
+```sh
+gzip -dc tests/differential/quic-paths.pcap.gz | build/inspect/inspect /dev/stdin --joins --quic 35448 --latency --by udp.stream
+```
+
+| Metric | Starts at | Ends at |
+| --- | --- | --- |
+| `dns.time` | DNS question | DNS answer |
+| `join.reply_to_initial` | DNS answer | Opening client Initial |
+| `quic.time` | Opening client Initial | First reaction, including Retry or version list |
+| `quic.server_initial_time` | Opening client Initial | First server Initial |
+| `quic.handshake_time` | Opening client Initial | First server Handshake |
+| `join.query_to_response` | DNS question | First reaction |
+
+Every selected attempt contributes a sample or one missing value to each
+metric. The summary counts short-only flows separately. Those flows
+cannot provide a client Initial. DNS phases require one unambiguous
+live address match. Repeated use of an answer counts that lookup
+once per applicable attempt. Timings for absent responses stay missing,
+including after a Retry with no further progress. The visible Handshake
+header does not demonstrate successful authentication.
+
+The [phase group rules](joins.md#group-phases-by-an-opening-packet-field)
+apply using the first Initial packet in place of the TCP opening.
+For a capture-wide clock comparison, read the global
+[percentile bounds](statistics.md#read-the-histogram) in seconds.
+Packet numbers in the bounds refer to the original capture.
+
 ## Find incomplete or conflicting attempts
 
 ```sh
