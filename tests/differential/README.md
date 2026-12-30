@@ -760,6 +760,27 @@ only this exchange on loopback. Run `gtlsclient --exit-on-all-streams-close
 IDs, sizes and packet grouping can change. Regenerate the independent
 observations and verify offsets before updating the fixture.
 
+### QUIC connection attempts
+
+Run `make inspect && make -f tests/differential/Makefile quic-flight`.
+The [fixture](quic-flight.pcap.gz) holds 87 packets and zero reported
+capture drops from the [DNS over QUIC lab in #354](https://github.com/CathedralOS/Network/pull/354).
+The Omega test client and synthetic peer used ephemeral credentials in
+an isolated network namespace. Capture was restricted to loopback and
+UDP ports 18853–18855. This trace contains no kdig traffic. Port 18853
+exercises both address families, 18854 uses an incompatible ALPN and
+18855 has a silent peer. The peer setup establishes those conditions.
+Visible headers alone cannot prove why a connection stopped.
+
+The [comparison](quic-flight.mk) disables QUIC in TShark, passes UDP
+bytes, frame times and conversation IDs to a separate [header reader](quic-flight.awk)
+and compares all 96 clear long headers across both fixtures. It checks
+version-specific packet types, per-datagram byte offsets, attempt numbers
+and timing in microseconds. Eight conflicting server IDs remain unlinked.
+Additional checks exercise latency groups, interval totals, filtered
+capture output, malformed observations and exhausted history under a
+4 MiB stack. No keys or decryption are required.
+
 ## Latency distributions
 
 [latency.mk](latency.mk) checks the HTTP and DNS over TCP distributions

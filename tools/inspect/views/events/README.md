@@ -1,4 +1,4 @@
-# From TCP segments to queryable events
+# From capture packets to queryable events
 
 For `inspect FILE --decode NAME PORT`, start at `decode` in
 [selection_options.omg](../../command/selection_options.omg). [observed.omg](../../../../analysis/query/observed.omg)
@@ -35,7 +35,12 @@ rebuilds the same slots without running event adapters a second time.
 its bytes can reach the writer. [Differential checks](../../../../tests/differential/flow-capture.mk)
 exercise tuple reuse and repeated interfaces.
 
-The [DNS fallback adapter](dns_fallback.omg) alone also receives UDP
+The [QUIC adapter](quic.omg) selects UDP on one service port.
+It passes each long header to the flow's [attempt history](../../../../analysis/quic/connection.omg)
+and emits the observations in wire order. Use the [clear-header comparison](../../../../tests/differential/quic-flight.mk)
+to trace coalesced headers, timing, conflicting IDs and truncated inputs.
+
+The [DNS fallback adapter](dns_fallback.omg) receives both TCP and UDP
 packets. It reuses [UDP question tracking](../dns.omg) and the TCP
 framing helpers in [dns.omg](dns.omg). After both transports reach EOF,
 the [report](../dns_fallback_report.omg) renders completed and unresolved
@@ -72,6 +77,7 @@ the adapter's field mapping also applies to multi-megabyte bodies.
 
 | When this arrives | Adapter and field mapping | Decoder and state transitions |
 | --- | --- | --- |
+| UDP datagram on an explicit QUIC service port | [quic.omg](quic.omg) | [Long headers](../../../../protocols/quic/wire.omg) and [attempt matching](../../../../analysis/quic/connection.omg) |
 | TCP segment including pure ACK | [tcp.omg](tcp.omg) | [Sequence and windows](../../../../analysis/tcp/sequence.omg) plus [clocks and selective ACKs](../../../../analysis/tcp/feedback.omg) |
 | TLS record or hello | [tls.omg](tls.omg) | [Timeline](../../../../analysis/streams/timeline.omg) and [first response clock](../../../../analysis/streams/hello_timing.omg) |
 | HTTP CONNECT response and subsequent TLS record | [proxy.omg](proxy.omg) | [tunnel.omg](../../../../analysis/streams/tunnel.omg) |
