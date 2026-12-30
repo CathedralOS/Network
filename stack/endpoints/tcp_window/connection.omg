@@ -47,6 +47,7 @@ public data Connection {
     path: Path;
     initial: u32;
     payload_cap: u16;
+    path_selected: bool8;
     incoming: |rx|::Window;
     outgoing: |tx|::Window;
     ack_due: bool8;
@@ -59,7 +60,7 @@ public data Connection {
 }
 
 public data Segment {
-    # 1 bytes: [u8; 556];
+    # 1 bytes: [u8; 1480];
     # 2 size: u64;
     # 3 retry: bool8;
     # 4 probe: bool8;
@@ -92,6 +93,7 @@ public machine open(
             connection.retries = 0;
             connection.initial = initial;
             connection.payload_cap = 536;
+            connection.path_selected = false;
             connection.keepalive = |keepalive|::Timer { .. };
             connection.timestamps = |timestamps|::Clock { .. };
             connection.route = route;
@@ -145,6 +147,33 @@ public machine open_ip(
         false -> {}
     };
     ok
+}
+
+// A trusted IP provider supplies the current, verified IP MTU once
+// before the first SYN. Only restrict_payload may lower it after this.
+public machine enable_path_mss(
+    connection: @mutable Connection,
+    mtu: u16
+) -> bool8 {
+    let early: bool8 = (connection.phase in Phase::Listen) || ((connection.phase in Phase::SynSent) && connection.deadline == 0);
+    let ipv6: bool8 = connection.path.local.version == 6;
+    let suitable: bool8 = match ipv6 {
+        true -> mtu >= 1280,
+        false -> mtu >= 68
+    };
+    let fixed: u16 = match ipv6 {
+        true -> 60,
+        false -> 40
+    };
+    let allowed: bool8 = early && suitable && mtu <= 1500 && !connection.path_selected && connection.payload_cap == 536;
+    match allowed {
+        true -> {
+            connection.path_selected = true;
+            connection.payload_cap = mtu -| fixed;
+        },
+        false -> {}
+    };
+    allowed
 }
 
 // Select once before sending or accepting a SYN. Use the supplied
@@ -469,7 +498,7 @@ machine payload(
     let part: |tx|::Piece = |tx|::poll(@mutable connection.outgoing, now);
     transition {
         part.expired -> terminate(connection, Phase::TimedOut),
-        part.count > 0 && part.count <= 536 -> build_segment(connection, |tcp|::ACK | |tcp|::PSH, part),
+        part.count > 0 && part.count <= 1460 -> build_segment(connection, |tcp|::ACK | |tcp|::PSH, part),
         _ -> ack_if_needed(connection)
     }
 }
@@ -504,7 +533,7 @@ machine build_segment(
     flags: u16,
     part: |tx|::Piece
 ) -> Segment
-    requires part.count <= 536
+    requires part.count <= 1460
 {
     mutable result: Segment;
     let syn: bool8 = (flags & |tcp|::SYN) != 0;
@@ -566,7 +595,7 @@ machine build_segment(
             result.bytes[21] = |options|::NOP;
             _ = |options|::sack(@mutable result.bytes[22..base], @feedback.blocks[..count]);
         },
-        header_size <= length && length <= 556 -> copy(@connection.outgoing, @mutable result.bytes[header_size..length], part.start, 0),
+        header_size <= length && length <= 1480 -> copy(@connection.outgoing, @mutable result.bytes[header_size..length], part.start, 0),
         _ -> {}
     };
     let placed: bool8 = !stamp || (base <= header_size && header_size <= 60 && |timestamps|::write(
@@ -576,7 +605,7 @@ machine build_segment(
         header.acknowledgment
     ));
     let written: bool8 = match {
-        !placed || length > 556 -> false,
+        !placed || length > 1480 -> false,
         connection.path.local.version == 6 ->
             |tcp|::encode_ipv6(@mutable result.bytes[0..length], header, @connection.path.local.octets, @connection.path.remote.octets),
         _ -> |tcp|::encode_ipv4(@mutable result.bytes[0..length], header, connection.route.local_ip, connection.route.remote_ip)
@@ -607,7 +636,7 @@ machine build_segment(
         terminates by bytes.length -| payload_offset
     {
         transition {
-            payload_offset >= bytes.length || payload_offset >= 536 -> {},
+            payload_offset >= bytes.length || payload_offset >= 1460 -> {},
             _ -> next_byte(window, bytes, start, payload_offset)
         }
     }
@@ -618,7 +647,7 @@ machine build_segment(
         start: u32,
         payload_offset: u64
     )
-        requires payload_offset < bytes.length && payload_offset < 536
+        requires payload_offset < bytes.length && payload_offset < 1460
         terminates by bytes.length - payload_offset
     {
         bytes[payload_offset] = window.bytes[((start +% (payload_offset as u32)) & 4095) as u64];
@@ -695,6 +724,7 @@ machine process(
 
 machine mss(
     bytes: @[u8],
+    fallback: u32,
     option_offset: u64
 ) -> u32
     requires option_offset <= bytes.length
@@ -702,11 +732,11 @@ machine mss(
 {
     let option: |options|::Option = |options|::read(bytes, option_offset);
     transition {
-        option.status == |options|::DONE -> 536,
+        option.status == |options|::DONE -> fallback,
         option.status != |options|::OK || option.next <= option_offset || option.next > bytes.length -> 0,
-        option.kind == |options|::MSS && option.value <= 536 -> option.value,
-        option.kind == |options|::MSS -> 536,
-        _ -> mss(bytes, option.next)
+        option.kind == |options|::MSS && option.value <= 1460 -> option.value,
+        option.kind == |options|::MSS -> 1460,
+        _ -> mss(bytes, fallback, option.next)
     }
 }
 
@@ -719,7 +749,11 @@ machine handshake(
 ) -> Status {
     let passive: bool8 = connection.phase in Phase::Listen;
     let ack: bool8 = connection.deadline != 0 && header.acknowledgment == connection.initial +% 1;
-    let peer: u32 = mss(extensions, 0);
+    let fallback: u32 = match connection.path.local.version == 6 {
+        true -> 1220,
+        false -> 536
+    };
+    let peer: u32 = mss(extensions, fallback, 0);
     let maximum: u32 = match peer >(connection.payload_cap as u32) {
         true -> connection.payload_cap as u32,
         false -> peer
@@ -728,7 +762,7 @@ machine handshake(
     let selective: bool8 = connection.incoming.selective && |sack|::permitted(extensions, 0);
     transition {
         !passive && ack && header.flags == (|tcp|::RST | |tcp|::ACK) -> reset(connection),
-        header.total_length != header.header_length || size == 0 || size > 536 -> Status::Ignored,
+        header.total_length != header.header_length || size == 0 || size > 1460 -> Status::Ignored,
         passive && header.flags == |tcp|::SYN -> accept(connection, header, true, size, selective, sample, now),
         !passive && ack && header.flags == (|tcp|::SYN | |tcp|::ACK) -> accept(connection, header, false, size, selective, sample, now),
         _ -> Status::Ignored
@@ -743,7 +777,7 @@ machine handshake(
         sample: |timestamps|::Sample,
         now: u64
     ) -> Status
-        requires size > 0 && size <= 536
+        requires size > 0 && size <= 1460
     {
         connection.timestamps.negotiated = sample.present;
         connection.timestamps.recent = sample.value;
