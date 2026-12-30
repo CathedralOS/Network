@@ -52,7 +52,7 @@ event-strings:
 	test "$$(wc -l <$(D)/paths.reference)" = 2
 	timeout 10 $(INSPECT) $(HTTP_INPUT) --decode http 38080 --where 'http.request.uri.path=/intro' | jq -es 'length==2 and .[0].packet==4 and (.[0]|has("http.host")|not) and (.[0]|has("http.request.uri.path")|not)'
 	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --decode http 80 --tsv http.host,http.request.uri.path,http.response.code | tail -n+2 | cmp - <(printf '5\texample.test\t/chat\t\n6\t\t\t101\n')
-	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.sensitive==true and .tsv_encoding=="escaped_bytes") | .name] | sort == ["http.host","http.request.uri.path","http2.headers.authority","http2.headers.path","tls.handshake.extensions_server_name"]'
+	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.sensitive==true and .tsv_encoding=="escaped_bytes") | .name] | sort == ["http.host","http.request.uri.path","http2.headers.authority","http2.headers.path","mqtt.topic","tls.handshake.extensions_server_name"]'
 
 .PHONY: http2-events
 compare: http2-events
@@ -90,3 +90,20 @@ tcp-dns-events:
 	dd if=$(TCP_DNS_INPUT) of=$(D)/tcp-dns-bad.pcap bs=1 skip=249 seek=249 count=31 conv=notrunc status=none
 	dd if=$(TCP_DNS_INPUT) of=$(D)/tcp-dns-bad.pcap bs=1 skip=249 seek=281 count=31 conv=notrunc status=none
 	timeout 10 $(INSPECT) $(D)/tcp-dns-bad.pcap --decode dns 53 --where 'dns.tcp.matches>1' | jq -es 'length==2 and .[0]["dns.tcp.correlation"]==3 and (.[0]|has("dns.response_to")|not) and .[1].ambiguous==1 and .[1].matched==0'
+
+.PHONY: mqtt-events
+compare: mqtt-events
+MQTT_INPUT = tests/differential/mqtt.pcap
+MQTT_FIELDS = tcp.stream mqtt.msgtype mqtt.len mqtt.msgid mqtt.qos mqtt.topic_len mqtt.clientid_len mqtt.sub.qos mqtt.suback.qos mqtt.conack.val mqtt.kalive mqtt.ver mqtt.topic
+mqtt-events:
+	mkdir -p $(D)
+	timeout 10 $(TSHARK) -n -r $(MQTT_INPUT) -d tcp.port==19883,mqtt -Y mqtt -T fields -e frame.number $(addprefix -e ,$(MQTT_FIELDS)) >$(D)/mqtt-events.reference
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(MQTT_INPUT) --decode mqtt 19883 --tsv "$$(echo $(MQTT_FIELDS) | tr ' ' ',')" | tail -n+2 | diff -u $(D)/mqtt-events.reference -
+	test "$$(wc -l <$(D)/mqtt-events.reference)" = 23
+	timeout 10 $(INSPECT) $(MQTT_INPUT) --decode mqtt 19883 --where 'mqtt.topic="local/data" && mqtt.qos=2 && mqtt.retain=false && mqtt.client=true' | jq -es 'length==2 and .[0].packet==16 and .[0]["mqtt.msgid"]==2 and .[0]["mqtt.msg_length"]==3 and (.[0]|has("mqtt.topic")|not) and .[1].kind=="mqtt_summary" and .[1].controls==23 and .[1].publishes==6 and .[1].selected==1 and .[1].fin==2'
+	timeout 10 $(INSPECT) $(MQTT_INPUT) --decode mqtt 19883 | jq -es 'length==24 and ([.[]|select(.kind=="mqtt_control")|.["mqtt.msgtype"]]|unique)==[range(1;15)] and (tostring|contains("local/")|not) and (tostring|contains("Omega")|not)'
+	cp $(MQTT_INPUT) $(D)/mqtt-level5.pcap
+	printf '\005' | dd of=$(D)/mqtt-level5.pcap bs=1 seek=376 conv=notrunc status=none
+	timeout 10 $(INSPECT) $(D)/mqtt-level5.pcap --decode mqtt 19883 | jq -es 'length==1 and .[0].unsupported==1 and .[0].unpaired==1 and .[0].controls==0'
+	timeout 10 $(EDITCAP) $(MQTT_INPUT) $(D)/mqtt-lost.pcapng 12
+	timeout 10 $(INSPECT) $(D)/mqtt-lost.pcapng --decode mqtt 19883 --where 'mqtt.msgtype=3 && mqtt.client=true' | jq -es 'length==2 and .[0].packet==10 and .[1].gap==1 and .[1].fin==1'
