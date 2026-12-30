@@ -160,3 +160,32 @@ add `_<port>._https.` as two wire labels, with a 255-byte total limit.
 A checked Catalog has `empty` set only for NO_DATA with zero answers,
 one covering, well-formed IN SOA authority and no additional records.
 This is evidence supplied by the resolver. DNSSEC is outside this codec.
+
+## Questions and service records
+
+Use [records.omg](records.omg) after a successful `inspect`. Call
+`start` with the header, inspect `section` and call `next` with the
+original bytes and a mutable cursor. Stop at `Section::End`, the first
+failure or a caller-selected work limit. Each successful step advances
+one question or resource record. A short read leaves the cursor on
+the same record. A question provides only its owner, type, class and
+end. For a strict message boundary also require the final cursor offset
+to equal the message size.
+
+[service.omg](service.omg) decodes PTR and SRV targets and TXT strings
+without allocating or contacting a peer. For ordinary DNS, use
+`Profile::Unicast`. SRV target compression is forbidden by RFC 2782.
+For multicast DNS, RFC 6762 permits it. The multicast profile also
+masks the high question or record class bit when calling `class_code`.
+Check the actual transport before interpreting that bit. OPT carries
+a UDP payload size in place of a class and needs separate handling.
+
+- Pass the same bytes and a successful record to `target`. Require OK
+  before using the expanded name. An SRV root target indicates that
+  the service is unavailable. Selection by weight belongs to the caller.
+- For TXT, pass `record.data_offset` to `text`, then the returned
+  exclusive end until End. Each String gives an exact half-open byte
+  range without its length octet. Empty strings are valid. Values can
+  contain zero octets. Reject Invalid even after earlier strings.
+- Record parsing supplies no identity, authorization, cache policy or
+  evidence that a service is reachable.
