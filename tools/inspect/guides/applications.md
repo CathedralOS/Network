@@ -149,8 +149,8 @@ a level 5 client CONNECT. A broker can send AUTH before CONNACK.
 Each `mqtt5` row carries control ranges and selected numeric
 [properties](events.md#query-mqtt-5). An alias-only PUBLISH has no
 name range. For direction-specific alias resolution and reply timing
-use `--follow FIRST --large --decode mqtt5`. The publication export
-options below support MQTT 3.1.1 only.
+use `--follow FIRST --large --decode mqtt5`. To save the resolved name,
+use [publication export](#export-mqtt-publications).
 
 ## Export MQTT publications
 
@@ -176,8 +176,28 @@ covers `length` bytes. All offsets are relative to the sender's TCP data.
 `start_packet` and `end_packet` locate the first and last bytes of the
 whole PUBLISH. The listing omits topic names and message contents.
 
+For MQTT 5, select `--mqtt5`. In this example the second publication
+has no topic bytes on the wire. It uses alias 1 assigned in the first.
+
+```sh
+gzip -dc tests/differential/mqtt5-peer.pcap.gz >build/mqtt5.pcap
+build/inspect/inspect build/mqtt5.pcap --follow 35 --mqtt5 --messages
+build/inspect/inspect build/mqtt5.pcap --follow 35 --mqtt5 --topic 2 >topic.txt
+build/inspect/inspect build/mqtt5.pcap --follow 35 --mqtt5 --message 2 >payload.bin
+```
+
+The files contain `local/five` and `two`. The `mqtt5_message` row
+reports `topic_alias` and, when the name comes from a preceding
+publication, its number in `topic_from_message`. The topic range points
+to those original name bytes. The message and packet spans still locate
+the selected occurrence. Up to 256 distinct direction and alias pairs
+are tracked per conversation. Unknown aliases or values above the
+peer's advertised maximum prevent all output. A complete follow keeps
+the original topic bytes, so the [streaming](events.md#query-mqtt-5)
+512-byte alias retention limit does not apply here.
+
 Use a closed, undisputed TCP connection up to 1 MiB per sender, with A
-as the MQTT 3.1.1 client and a successful CONNACK. The inspector verifies
+as the client and a successful CONNACK for the selected version. The inspector verifies
 both streams before writing any selection. A gap, malformed trailing
 control packet, rejected session or more than 4096 publications blocks
 export. Retransmitted MQTT publications remain separate rows. The

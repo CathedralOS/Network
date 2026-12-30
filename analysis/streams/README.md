@@ -392,6 +392,17 @@ The data occupies `payload..stop`. Either sender can publish. The
 numbers client rows before broker rows. This catalog does not track
 QoS acknowledgment state, subscription matching or application delivery.
 
+Use `index_profile(rows, client, broker, decode::MQTT5)` for version 5.
+AUTH challenges may precede CONNACK but cannot substitute for it.
+The [alias table](mqtt_aliases.omg) maps at most 256 distinct
+sender and alias pairs to row numbers across the two directions.
+Literal names remain in the original byte slices. For an alias-only
+reference, `assignment` is the one-based index of the publication that
+supplies its topic. The new row's `topic` and `topic_length` identify
+those earlier bytes. No topic is copied or truncated. An unknown or
+out-of-range alias, a subscription identifier on a client publication
+or an invalid suffix rejects the entire catalog.
+
 ## CONNECT and tunnel bytes
 
 [tunnel.omg](tunnel.omg) observes a bodyless CONNECT and its final proxy

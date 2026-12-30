@@ -626,7 +626,9 @@ A final MQTT 3.1.1 connection tests protocol isolation. The
 [comparison](mqtt5-peer.mk) checks TShark control types, lengths,
 properties, aliases, topic lengths and resolved names for 21 controls.
 It checks bounded and complete follow results, grouped response
-samples, version refusal and a modified publication with an unknown alias.
+samples and version refusal. It compares all four exported messages and
+their topic bytes against the independent trace. A modified final
+publication with an unknown alias must block even an earlier export.
 
 To capture a fresh trace on Linux, run
 `make -f tests/differential/mqtt5-peer.mk live`. This requires
