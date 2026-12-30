@@ -43,7 +43,8 @@ sequence wrap. A SACK cannot release the stored bytes.
 
 Use the [timestamp lab prerequisites](timestamps.md#record-new-evidence).
 Run as a regular user with private user, PID and network namespaces.
-The [launcher](timestamps.mk) creates a fresh isolated TAP for each
+The [launcher](timestamps.mk) also runs [three tail probe scenarios](tail.md).
+It creates a fresh isolated TAP for each
 case, limits it to 25 seconds and 256 records and compares the
 inspector against raw TShark fields on every TCP packet. The firewall
 drop occurs after capture. Reordering uses no drop rule. Each run

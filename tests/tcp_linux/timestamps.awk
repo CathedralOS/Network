@@ -46,6 +46,9 @@ NR==1 {next}
         next
     }
     if (!syn[source] || !syn[destination] || (flags!=16 && flags!=17 && flags!=24 && flags!=25)) bad=1
+    frontier=(ack+modulo-base[destination])%modulo
+    if (frontier>expected[destination]+1) bad=1
+    if (frontier>acked[destination]) acked[destination]=frontier
     if (source==listener && ack==1298 && !bytes && attempts==1) original_ack=$1
     if (source==listener && profile=="duplicate" && $11!="") {
         if (attempts!=2 || $11!=1033 || $13!=1298 || ack!=1298) bad=1
@@ -71,10 +74,19 @@ NR==1 {next}
                 if (probe && attempts==2) {probe_time=elapsed; probe_packet=$1}
             }
         }
+        # Linux can also repeat a segment before its ACK. Count those
+        # bytes separately and require a byte-exact original with the
+        # same boundaries, flags and still-unacknowledged sequence.
+        linux_peer=source==listener || source==client
+        copy=sent[source,offset,bytes,flags]++
+        if (linux_peer && copy && offset<acked[source]) bad=1
         for (position=offset;position<offset+bytes;position++) {
             if (seen[source,position]++) {
-                if (source!=active || position<lost || position>=lost+size) bad=1
-                repeated++
+                if (linux_peer && copy) peer_repeated++
+                else {
+                    if (source!=active || position<lost || position>=lost+size) bad=1
+                    repeated++
+                }
             } else unique[source]++
         }
     }
@@ -112,6 +124,7 @@ END {
         }
         action=retry
     }
+    if (!bad && peer_repeated) print "Linux unacknowledged payload repeats in bytes",peer_repeated
     if (!bad && probe) printf "Tail probe packet %d after %.3f ms, DSACK packet %d\n", probe_packet,probe_time,duplicate_ack
     if (!bad) printf "TCP %s first %d action %d SACK reports %d unique %d repeated %d Linux FIN repeats %d delay_ms %.3f\n", \
         profile,first,action,sacks,2*(expected[active]+expected[passive]),repeated,repeated_fin,elapsed

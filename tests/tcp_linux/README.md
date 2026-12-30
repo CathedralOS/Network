@@ -6,6 +6,9 @@ using two authorized listeners in one standalone service.
 See [the mixed socket lab](sockets.md) for one service driving concurrent
 IPv4 and IPv6 DNS and HTTP with four owner accounts.
 
+See [tail loss](tail.md) for a lost final segment, a lost probe
+and a Linux duplicate SACK after suppression of the original ACK.
+
 See [short TCP responses](recovery.md) for early retransmission,
 reordering, missing tail data and a larger SACK flight.
 

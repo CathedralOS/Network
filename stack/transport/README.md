@@ -83,6 +83,11 @@ opts into [early SACK recovery](../endpoints/tcp_window/#recover-a-short-flight)
 on an established stream with no queued data. Keep polling at the
 returned deadlines. A route or binding expiry still takes precedence.
 
+Call `stream.enable_tail_probe(stream, now)` once under the same
+conditions for the [last-segment timer](../endpoints/tcp_window/#probe-the-last-data-segment).
+It requires a fresh RTT sample. A `tail_probe` event repeats existing
+data and leaves the ordinary retransmission deadline intact.
+
 For TCP streams, `stream.set_keepalive(stream, policy, now)` can
 enable [idle probes](../endpoints/tcp_window/#probe-an-idle-connection)
 after the provider admits a stream. The normal `poll` result includes

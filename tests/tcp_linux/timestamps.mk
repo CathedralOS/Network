@@ -130,6 +130,13 @@ verify:
 	test "$$(wc -l <"$$rows.other")" = 1
 	inspect --tsv tcp.src_port,tcp.dst_port,tcp.seq,tcp.ack,tcp.flags,tcp.checksum_status,tcp.header_length,tcp.options.timestamp,tcp.options.timestamp_echo,tcp.options.sack_left,tcp.payload,tcp.options.sack_right,frame.time_epoch --where tcp >"$$rows"
 	awk -v profile="$(PROFILE)" -f tests/tcp_linux/timestamps.awk "$$rows"
+	case "$(PROFILE)" in
+	    probe|fallback|duplicate)
+	        inspect --tcp --tsv tcp.options.sack.dsack_le,tcp.options.sack.dsack_re \
+	            --where tcp.options.sack.dsack >"$$rows.dsack"
+	        awk -F '\t' '$$2==18181 && $$11==1033 && $$13==1298 {print $$1 "\t" $$11 "\t" $$13}' "$$rows" >"$$rows.edges"
+	        tail -n+2 "$$rows.dsack" | cmp - "$$rows.edges";;
+	esac
 	if test "$(REPLAY)" != 1; then
 	    timeout 10 tshark -nr "$$file" -o tcp.check_checksum:TRUE -o tcp.relative_sequence_numbers:FALSE -Y tcp -Tfields \
 	        -e frame.number -e tcp.srcport -e tcp.dstport -e tcp.seq_raw -e tcp.ack_raw -e tcp.flags -e tcp.checksum.status \
