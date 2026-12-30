@@ -1,0 +1,305 @@
+// One slot per page position and task, retained only for a second
+// navigation. Callers supply the same approved resource to each step.
+use {network_cache}/cache.omg as policy;
+use {network_cache}/fields.omg;
+use {network_url}/target.omg as url;
+use {network_http}/wire.omg as http;
+use {network_http}/syntax.omg;
+use {network_http_client}/request.omg;
+use {network_http_client}/response.omg;
+use {guest_navigation}/gallery.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Slot {
+    entry: |policy|::Entry;
+    length: u64;
+    bytes: [u8; 9216];
+}
+
+public data Pending {
+    live: bool8;
+    local: bool8;
+    close: bool8;
+    target: |url|::Target;
+    context: |policy|::Request;
+    proof: |policy|::Decision;
+    tag_length: u64;
+    request: [u8; 512];
+    start: u64;
+    end: u64;
+}
+
+machine first_field(
+    bytes: @[u8]
+) -> u64 {
+    let line: u64 = |slice|::find_byte(bytes, 10, 0);
+    transition {
+        line == 0 || line >= bytes.length || bytes[line - 1] != 13 -> 0,
+        _ -> line + 1
+    }
+}
+
+// Recheck the grant before using even a fresh representation. Close
+// always goes to the wire so a final exchange can require EOF.
+public machine begin(
+    pending: @mutable Pending,
+    slot: @Slot,
+    item: @|gallery|::Resource,
+    partition: u64,
+    now: u64,
+    close: bool8
+) -> bool8 {
+    let size: u64 = item.length;
+    let ok: bool8 = match {
+        pending.live || size == 0 || size > 256 || partition == 0 -> false,
+        _ -> {
+            pending.target = |url|::prepare(@item.href[..size]);
+            let origin: u64 = pending.target.origin_length;
+            let allowed: bool8 = pending.target.status == |url|::OK && !pending.target.tls && origin <= 267 && |slice|::bytes_equal(
+                @pending.target.origin[..origin],
+                "http://omega.invalid:18184"
+            );
+            allowed && select(pending, slot, partition, now, close)
+        }
+    };
+    ok
+}
+
+machine select(
+    pending: @mutable Pending,
+    slot: @Slot,
+    partition: u64,
+    now: u64,
+    close: bool8
+) -> bool8 {
+    let size: u64 = |request|::write(@mutable pending.request[..], @pending.target, close);
+    let start: u64 = match size <= 512 {
+        true -> first_field(@pending.request[..size]),
+        false -> 0
+    };
+    let end: u64 = size -| 2;
+    let ready: bool8 = match start > 0 && start < end && end < 512 {
+        true -> {
+            let allow_fresh: bool8 = slot.entry.policy.directives.has_max && slot.entry.policy.directives.max_age <= 60;
+            pending.context = |policy|::Request {
+                partition: partition,
+                now: now,
+                reload: close || !allow_fresh,
+                ..
+            };
+            pending.close = close;
+            pending.start = start;
+            pending.end = end;
+            pending.proof = |policy|::lookup(@slot.entry, @pending.target, @pending.context, @pending.request[start..end]);
+            let status: u8 = pending.proof.status;
+            let cached: bool8 = pending.proof.body != 0 && pending.proof.body == slot.entry.body && slot.length > 0 && slot.length <= 9216;
+            let tag: u64 = pending.proof.validator.length;
+            pending.local = status == |policy|::FRESH;
+            pending.tag_length = tag;
+            pending.live = status == |policy|::MISS || (cached && (pending.local || (status == |policy|::REVALIDATE && pending.proof.etag && tag > 0
+                && tag <= 256)));
+            pending.live
+        },
+        false -> false
+    };
+    ready
+}
+
+machine associated(
+    pending: @Pending,
+    item: @|gallery|::Resource
+) -> bool8 {
+    let origin: u64 = pending.target.origin_length;
+    let path: u64 = pending.target.path_length;
+    let size: u64 = item.length;
+    origin > 0 && path > 0 && origin <= 267 && path <= 4096 && size == origin +| path && origin < size && size <= 256 && |slice|::bytes_equal(
+        @pending.target.origin[..origin],
+        @item.href[..origin]
+    ) && |slice|::bytes_equal(@pending.target.path[..path], @item.href[origin..size])
+}
+
+// Only the same selected representation and still-live lookup can be
+// delivered. No retained bytes are visible after an association failure.
+public machine reuse(
+    pending: @mutable Pending,
+    slot: @Slot,
+    item: @|gallery|::Resource
+) -> bool8 {
+    let ready: bool8 = pending.live && pending.local && associated(pending, item) && !pending.close && pending.proof.body != 0 && pending.proof.body == slot.entry.body
+        && slot.length > 0 && slot.length <= 9216;
+    pending.live = false;
+    let start: u64 = pending.start;
+    let end: u64 = pending.end;
+    let accepted: bool8 = match ready && start < end && end < 512 {
+        true -> {
+            let current: |policy|::Decision = |policy|::lookup(@slot.entry, @pending.target, @pending.context, @pending.request[start..end]);
+            current.status == |policy|::FRESH && current.body == pending.proof.body && slot.length <= 9216 && |gallery|::accepts(
+                item,
+                @slot.bytes[..slot.length]
+            )
+        },
+        false -> false
+    };
+    accepted
+}
+
+machine sent(
+    pending: @Pending,
+    request_bytes: @[u8]
+) -> bool8 {
+    let end: u64 = pending.end +| 2;
+    let tag: u64 = pending.tag_length;
+    let ok: bool8 = match {
+        end > 512 || pending.start == 0 || pending.start >= pending.end || tag > 256 -> false,
+        tag == 0 -> |slice|::bytes_equal(request_bytes, @pending.request[..end]),
+        _ -> {
+            mutable conditional: [u8; 1024];
+            let size: u64 = |request|::conditional(@mutable conditional[..], @pending.target, pending.close, @pending.proof.validator.bytes[..tag]);
+            size > 0 && size <= 1024 && |slice|::bytes_equal(request_bytes, @conditional[..size])
+        }
+    };
+    ok
+}
+
+// The HTTP client has already framed the complete, identity-coded
+// response. This fixture requires a fixed length 200 or a bodyless 304.
+public machine receive(
+    pending: @mutable Pending,
+    slot: @mutable Slot,
+    item: @|gallery|::Resource,
+    request_bytes: @[u8],
+    reply: @[u8],
+    received: u64,
+    body_id: u64
+) -> bool8 {
+    mutable reader: |http|::Stream;
+    let ready: bool8 = pending.live && !pending.local && associated(pending, item) && pending.context.now <= received && body_id != 0 && sent(
+        pending,
+        request_bytes
+    ) && |http|::feed(@mutable reader, reply, true) == |http|::OK;
+    pending.live = false;
+    let start: u64 = first_field(reply);
+    let head: u64 = reader.message.header_length;
+    let first: u64 = pending.start;
+    let end: u64 = pending.end;
+    let accepted: bool8 = match {
+        !ready || !reader.message.is_response || reader.message.consumed != reply.length || reader.message.chunked || reader.message.tunnel -> false,
+        first == 0 || first >= end || end >= 512 || start == 0 || head < 2 || start > head - 2 || head > reply.length -> false,
+        !|response|::check(@reader.message, reply).valid -> false,
+        reader.message.status_code == 304 && head == reply.length && pending.tag_length > 0 && no_override(@reader.message, reply, 0) ->
+            confirm(pending, slot, item, @pending.request[first..end], @reply[start..head - 2], received),
+        reader.message.status_code == 200 && reader.message.has_length -> {
+            let media: @[u8] = match item.style {
+                true -> "text/css",
+                false -> "image/svg+xml"
+            };
+            |response|::content_type(@reader.message, reply, media) && |gallery|::accepts(item, @reply[head..]) && store(
+                pending,
+                slot,
+                @pending.request[first..end],
+                @reply[start..head - 2],
+                @reply[head..],
+                received,
+                body_id
+            )
+        },
+        _ -> false
+    };
+    match accepted {
+        true -> {},
+        false -> clear(slot)
+    };
+    accepted
+}
+
+machine clear(
+    slot: @mutable Slot
+) {
+    slot.entry.body = 0;
+    slot.length = 0;
+}
+
+machine no_override(
+    message: @|http|::Message,
+    bytes: @[u8],
+    field_index: u64
+) -> bool8
+    terminates by message.count -| field_index
+{
+    let conflict: bool8 = match field_index < message.count && field_index < 64 {
+        true -> {
+            let name: |syntax|::Span = message.fields[field_index].name;
+            |syntax|::same(bytes, name.offset, name.offset +| name.length, "content-type", true)
+        },
+        false -> false
+    };
+    transition {
+        field_index >= message.count -> true,
+        conflict || field_index >= 64 -> false,
+        _ -> no_override(message, bytes, field_index + 1)
+    }
+}
+
+machine confirm(
+    pending: @Pending,
+    slot: @mutable Slot,
+    item: @|gallery|::Resource,
+    request_fields: @[u8],
+    response_fields: @[u8],
+    received: u64
+) -> bool8 {
+    mutable headers: |fields|::Fields;
+    let reply: |policy|::Reply = |policy|::Reply {
+        status: 304,
+        sent: pending.context.now,
+        received: received,
+        ..
+    };
+    |fields|::parse(@mutable headers, response_fields, false) && headers.policy.tag.length > 0 && |policy|::revalidate(
+        @mutable slot.entry,
+        @pending.target,
+        @pending.context,
+        request_fields,
+        @pending.proof,
+        @reply,
+        response_fields
+    ) && slot.length > 0 && slot.length <= 9216 && |gallery|::accepts(item, @slot.bytes[..slot.length])
+}
+
+machine store(
+    pending: @Pending,
+    slot: @mutable Slot,
+    request_fields: @[u8],
+    response_fields: @[u8],
+    body: @[u8],
+    received: u64,
+    body_id: u64
+) -> bool8 {
+    clear(slot);
+    mutable headers: |fields|::Fields;
+    let reply: |policy|::Reply = |policy|::Reply {
+        status: 200,
+        sent: pending.context.now,
+        received: received,
+        body: body_id
+    };
+    let ok: bool8 = match {
+        !|fields|::parse(@mutable headers, response_fields, false) -> false,
+        // A full replacement after a conditional request is delivered
+        // once. Its fields describe a different transaction.
+        headers.policy.directives.no_store || pending.tag_length != 0 -> true,
+        body.length == 0 || body.length > 9216 -> false,
+        _ -> {
+            let stored: bool8 = |policy|::store(@mutable slot.entry, @pending.target, @pending.context, request_fields, @reply, response_fields)
+                && |slice|::copy_bytes_range(body, @mutable slot.bytes[..], 0, 0, body.length);
+            match stored {
+                true -> {
+                    slot.length = body.length;
+                },
+                false -> {}
+            };
+            stored
+        }
+    };
+    ok
+}

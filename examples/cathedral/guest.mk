@@ -98,7 +98,7 @@ package smoke tap:
 	        else command -v iptables >/dev/null
 	        fi
 	    fi
-	    export IP_VERSION="$(IP_VERSION)"
+	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)"
 	fi
 	if test "$@" != package; then
 	    $(check_peers)
@@ -138,6 +138,9 @@ package smoke tap:
 	fi
 	if test -n "$(filter chromatic gallery,$(GUEST))"; then
 	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/url-tests source/distribution/lab/network/Network/examples/chromatic/navigation/build.omg </dev/null
+	fi
+	if test "$(RELOAD)" = 1; then
+	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/reload-tests "$(PACKAGE)/reload/build.omg" </dev/null
 	fi
 	$(build_host_tools)
 	timeout 300 "$$builder" build-user-root-options "$$PWD" "$$OMEGA_BIN" linux_x86_64 \

@@ -9,6 +9,15 @@ NETWORK := $(CURDIR)
 SAMPLE := examples/cathedral
 GUEST ?= cathedral
 IP_VERSION ?= 4
+RELOAD ?= 0
+ifneq ($(RELOAD),0)
+ifneq ($(GUEST),gallery)
+$(error RELOAD=1 requires GUEST=gallery)
+endif
+ifneq ($(RELOAD),1)
+$(error Expected RELOAD=0 or RELOAD=1)
+endif
+endif
 ifeq ($(IP_VERSION),6)
 ifeq ($(filter sharing listening streams resources gallery,$(GUEST)),)
 $(error IP_VERSION=6 requires GUEST=sharing, GUEST=streams, GUEST=gallery, GUEST=resources or GUEST=listening)
@@ -59,6 +68,9 @@ check:
 	fi
 	if test -n "$(filter chromatic gallery,$(GUEST))"; then
 	    timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/navigation" "$$tmp/source/distribution/lab/network/Network/examples/chromatic/navigation/build.omg" </dev/null
+	fi
+	if test "$(RELOAD)" = 1; then
+	    timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/private" "$$tmp/$(PACKAGE)/reload/build.omg" </dev/null
 	fi
 	timeout 180 "$(OMEGA)" --check --verify --target linux_x86_64 "$$tmp/$(PACKAGE)/build.omg" </dev/null
 
@@ -150,6 +162,16 @@ stage:
 	    cp "$$NETWORK/examples/chromatic/navigation/"*.omg "$$stage/examples/chromatic/navigation/"
 	    sed -i -e 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' \
 	        -e 's|\.\./\.\./\.\./Chromatic/source|../../Chromatic/source|g' "$$stage/examples/chromatic"/{build,navigation/build}.omg
+	fi
+	if test "$(GUEST)" = gallery; then
+	    mkdir -p "$$stage/examples/gallery/reload"
+	    cp "$$NETWORK/examples/gallery/reload/"*.omg "$$stage/examples/gallery/reload/"
+	    if test "$(RELOAD)" = 1; then
+	        entry="$$stage/examples/gallery/main.omg"
+	        grep -Fxq 'use consumer.omg;' "$$entry"
+	        sed -i 's/^use consumer.omg;$$/use refresh.omg as consumer;/' "$$entry"
+	        grep -Fxq 'use refresh.omg as consumer;' "$$entry"
+	    fi
 	fi
 	cp "$$NETWORK/examples/cathedral/link.json" "$$stage/examples/$(GUEST)/"
 
