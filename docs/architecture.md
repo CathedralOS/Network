@@ -12,6 +12,7 @@ records the design discussion before implementation.
 | A client selects HTTP/3 | [Bind the peer and profile](../hosted/http3_browser/session.omg) | [QUIC provider](../hosted/http3/), [independent server](../tests/http3_browser/) |
 | An app opens a socket on a shared link | [Check ownership](../stack/sockets/service.omg) | [Poll or deliver a frame](../stack/sockets/driver.omg), [compare with Linux](../tests/tcp_linux/sockets.md) |
 | A Cathedral app sends a request | [Guest program](../examples/cathedral/) | [Broker](../examples/cathedral/service/broker.omg), [frame adapter](../integrations/cathedral/adapter.omg), [recorded exchange](../tests/cathedral_http/) |
+| A Cathedral guest follows a redirect | [Check the URL and cookie scope](../examples/chromatic/navigation/session.omg) | [Resolve both links](../examples/chromatic/navigation/document.omg), [validate the stylesheet](../examples/chromatic/navigation/reload.omg), [compare nginx and TShark evidence](../examples/chromatic/peer.mk) |
 | A recording arrives in pieces | [Refill a bounded window](../tools/inspect/input.omg) | [Read a record](../analysis/capture/), [interpret its frame](../analysis/packet/inspect.omg), [compare with TShark](../tests/differential/) |
 | A user requests live capture | [Check arguments](../tools/capture/policy.omg) | [Open libpcap](../tools/capture/linux.omg), [test inside a disconnected guest](../tests/guest/) |
 
@@ -48,6 +49,12 @@ shows which sources cross into Cathedral. The
 [service](https://github.com/CathedralOS/Cathedral/tree/65172782ec4fe021eda8d824b36bb743a72b5d00/source/platform/services/network)
 owns grants and channel budgets. Compare allowed and refused recordings.
 A DNS answer can arrive in both while only the allowed address sees TCP.
+
+The [optional browser entry](../examples/chromatic/build.omg) selects
+[LinkedPage](../examples/chromatic/main.omg) for the device-free supervisor.
+The provider admits the exact request sequence. Compare the valid and
+mismatched cache runs. Both receive HTTP 304, but the changed ETag
+stops the page before the SVG request.
 
 ## Moving a local checkout
 
