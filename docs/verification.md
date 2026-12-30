@@ -81,6 +81,9 @@ Use trusted dependencies. Do not substitute a live public peer.
   128 socket lifetimes, 85 DNS questions, [service grants](../tests/routed_https/discovery.omg),
   TLS identities, HTTP framing and
   incremental [record delivery](../tests/routed_https/streaming.omg).
+- [Pinned browser pools](../tests/pinned_pool/) use nginx on IPv4 and
+  IPv6. Run `make -f tests/pinned_pool/Makefile trace` to check the
+  exact six destinations and matching closes, including TLS failures.
 - [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run
   `make -f tests/racing/Makefile trace` with strace to count connects and closes.
 - [TURN](../clients/turn/) uses the classic authenticated IPv4 UDP
