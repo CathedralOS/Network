@@ -979,6 +979,35 @@ to a wire offset to locate the first byte in the input file. Fields can
 share bytes. The projection exports coordinates and values without reading
 data outside the captured prefix.
 
+## Query MQTT 3.1.1 across conversations
+
+```sh
+build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --where 'mqtt.topic="local/data" && mqtt.qos=2 && mqtt.client=true'
+build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --tsv tcp.stream,mqtt.msgtype,mqtt.msgid,mqtt.qos,mqtt.topic_len,mqtt.msg_length
+```
+
+Choose a known plaintext broker port. Observe one event per MQTT control
+packet, independently of TCP segment boundaries. The first example
+selects one client publication in packet 16. The second lists 23 control
+packets covering all 14 types. `mqtt.len` is Remaining Length, while
+`mqtt.length` includes the fixed header. `mqtt.msg_length` counts only
+application bytes in a PUBLISH. `mqtt.number` starts at one and
+`mqtt.offset` at zero per direction. Frame fields refer to the completion
+packet. The JSON summary includes unfiltered publication and payload counts.
+
+Topic names may disclose private information. `mqtt.topic` matches exact,
+case-sensitive bytes and is exported only when explicitly selected for
+escaped TSV. For SUBSCRIBE and UNSUBSCRIBE it refers to the first filter
+literally. Use `mqtt.item_count` to detect longer lists. QoS and return
+code fields likewise describe the first list entry. Credentials, client
+IDs and application bytes are excluded. Client ID lengths are available.
+
+The [streaming profile](../../analysis/streams/README.md#streaming-mqtt-311)
+requires ordered data after a SYN and a supported client CONNECT before
+broker data. Inspect the JSON summary for `unsupported`, `unpaired`,
+`gap`, `partial` and `limit`. Resource limits return exit 4. For a single
+conversation with out-of-order segments, see the following mode.
+
 ## MQTT 3.1.1
 
 ```sh
