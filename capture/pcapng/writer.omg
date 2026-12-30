@@ -1,3 +1,4 @@
+use {omega}/language/core/collections/byte_observation.omg as obs;
 use {network_pcap}/fields.omg as f;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/numeric/numeric_conversion.omg as convert;
@@ -67,16 +68,7 @@ public machine describe(
             |f|::put_half(output, 24, 14, little);
             |f|::put_half(output, 26, 8, little);
             let bits: u64 = |convert|::narrow_i64_to_u64_wrapping(iface.offset_seconds);
-            let a: u64 = match little {
-                true -> bits,
-                false -> bits >> 32
-            };
-            let z: u64 = match little {
-                true -> bits >> 32,
-                false -> bits
-            };
-            |f|::put_word(output, 28, a, little);
-            |f|::put_word(output, 32, z, little);
+            pair(output, little, 28, bits, false);
             |f|::put_word(output, 36, 0, little);
             writer.snaplens[id] = iface.snaplen;
             writer.count = id + 1;
@@ -105,8 +97,7 @@ public machine packet(
             frame(output, little, |b|::ENHANCED, size);
             |f|::put_word(output, 8, id, little);
             // The high word always precedes the low word, even in little endian sections.
-            |f|::put_word(output, 12, timestamp >> 32, little);
-            |f|::put_word(output, 16, timestamp, little);
+            pair(output, little, 12, timestamp, true);
             |f|::put_word(output, 20, payload.length, little);
             |f|::put_word(output, 24, original, little);
             zero_padding(output, size, payload.length, little);
@@ -126,5 +117,177 @@ machine zero_padding(
     transition (bytes & 3) == 0 {
         true -> {},
         false -> |f|::put_word(output, size -| 8, 0, little)
+    }
+}
+
+// Check the entire suffix before writing even the fixed header. An option
+// replaces the existing terminator or trailer, then both lengths change.
+public machine named(
+    writer: @mutable Writer,
+    output: @mutable [u8],
+    iface: |ng|::Interface,
+    name: @[u8]
+) -> u64 {
+    let total: u64 = 48 +| |b|::padded(name.length);
+    let committed: u64 = match {
+        total > output.length || !valid_text(name) -> 0,
+        describe(writer, output, iface) != 44 -> 0,
+        _ -> finish_text(output, writer.little, 36, 2, name, total)
+    };
+    committed
+}
+
+public machine annotated(
+    writer: @Writer,
+    output: @mutable [u8],
+    id: u64,
+    timestamp: u64,
+    original: u64,
+    payload: @[u8],
+    comment: @[u8]
+) -> u64 {
+    let pos: u64 = 28 +| |b|::padded(payload.length);
+    let total: u64 = pos +| 12 +| |b|::padded(comment.length);
+    let committed: u64 = match {
+        total > 0xffffffff || total > output.length || !valid_text(comment) -> 0,
+        packet(writer, output, id, timestamp, original, payload) == 0 -> 0,
+        _ -> finish_text(output, writer.little, pos, 1, comment, total)
+    };
+    committed
+}
+
+machine valid_text(
+    value: @[u8]
+) -> bool8 {
+    value.length > 0 && value.length <= 65535 && |obs|::no_nul(value) && |obs|::valid_utf8(value)
+}
+
+machine finish_text(
+    output: @mutable [u8],
+    little: bool8,
+    pos: u64,
+    code: u64,
+    value: @[u8],
+    total: u64
+) -> u64 {
+    |f|::put_half(output, pos, code, little);
+    |f|::put_half(output, pos +| 2, value.length, little);
+    // Clear the final padded word, including any stale bytes in this buffer.
+    |f|::put_word(output, total -| 12, 0, little);
+    _ = |slice|::copy_bytes_range(value, output, 0, pos +| 4, value.length);
+    |f|::put_word(output, total -| 8, 0, little);
+    |f|::put_word(output, total -| 4, total, little);
+    |f|::put_word(output, 4, total, little);
+    total
+}
+
+public data Reading [copy] {
+    case Absent;
+    case Value(n: u64);
+}
+
+public data Sample [copy] {
+    ticks: u64;
+    start_ticks: Reading;
+    end_ticks: Reading;
+    received: Reading;
+    interface_dropped: Reading;
+    filter_accepted: Reading;
+    os_dropped: Reading;
+    delivered: Reading;
+}
+
+// Store a single observation. The provider owns the meaning of its clock
+// and counters. Missing measurements must not be converted to zero.
+public machine statistics(
+    writer: @Writer,
+    output: @mutable [u8],
+    id: u64,
+    sample: Sample
+) -> u64 {
+    let values: [Reading; 7] = [
+        sample.start_ticks,
+        sample.end_ticks,
+        sample.received,
+        sample.interface_dropped,
+        sample.filter_accepted,
+        sample.os_dropped,
+        sample.delivered
+    ];
+    let n: u64 = count(@values, 0, 0);
+    let total: u64 = 28 +| (12 *| n);
+    let committed: u64 = match {
+        !writer.active || id >= writer.count || id >= 32 || n == 0 || total > output.length -> 0,
+        _ -> {
+            frame(output, writer.little, |b|::STATISTICS, total);
+            |f|::put_word(output, 8, id, writer.little);
+            pair(output, writer.little, 12, sample.ticks, true);
+            readings(output, writer.little, @values, 0, 20);
+            |f|::put_word(output, total -| 8, 0, writer.little);
+            total
+        }
+    };
+    committed
+}
+
+machine count(
+    values: @[Reading; 7],
+    i: u64,
+    n: u64
+) -> u64
+    terminates by 7u64 -| i
+{
+    transition {
+        i >= 7 -> n,
+        values[i] in Reading::Value -> count(values, i + 1, n +| 1),
+        _ -> count(values, i + 1, n)
+    }
+}
+
+machine pair(
+    output: @mutable [u8],
+    little: bool8,
+    pos: u64,
+    value: u64,
+    time: bool8
+) {
+    let high_first: bool8 = time || !little;
+    let first: u64 = match high_first {
+        true -> value >> 32,
+        false -> value
+    };
+    let last: u64 = match high_first {
+        true -> value,
+        false -> value >> 32
+    };
+    |f|::put_word(output, pos, first, little);
+    |f|::put_word(output, pos +| 4, last, little);
+}
+
+machine readings(
+    output: @mutable [u8],
+    little: bool8,
+    values: @[Reading; 7],
+    i: u64,
+    pos: u64
+)
+    terminates by 7u64 -| i
+{
+    let next: u64 = match i < 7 {
+        true ->
+            match values[i] {
+                Reading::Absent -> pos,
+                Reading::Value { n } -> {
+                    |f|::put_half(output, pos, i + 2, little);
+                    |f|::put_half(output, pos +| 2, 8, little);
+                    pair(output, little, pos +| 4, n, i < 2);
+                    pos +| 12
+                }
+            },
+        false -> pos
+    };
+    transition {
+        i >= 7 -> {},
+        _ -> readings(output, little, values, i + 1, next)
     }
 }
