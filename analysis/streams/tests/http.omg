@@ -1,0 +1,279 @@
+use tests/support.omg;
+use selected.omg;
+use web.omg;
+use ordered.omg;
+use exchange.omg as pair_http;
+use records.omg;
+use {omega}/language/core/collections/slice.omg;
+use decode.omg as app;
+use {network_conversations}/follow.omg;
+
+public trait HttpTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine missing()
+    satisfies HttpTests::run
+{
+    mutable pair: |follow|::Pair;
+    let report: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    |support|::check(report.a.status == |app|::UNALIGNED && report.b.status == |app|::UNALIGNED);
+}
+
+machine pipelined_head_and_chunked()
+    satisfies HttpTests::run
+{
+    mutable pair: |follow|::Pair;
+    |support|::segment(@mutable pair.forward, 1, 0, 2, "");
+    |support|::segment(@mutable pair.reverse, 2, 0, 18, "");
+    |support|::segment(@mutable pair.forward, 3, 5, 16, " / HTTP/1.1\r\nHost: example.test\r\n\r\nGET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    |support|::segment(@mutable pair.forward, 4, 1, 16, "HEAD");
+    |support|::segment(
+        @mutable pair.reverse,
+        5,
+        1,
+        16,
+        "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+    );
+    let result: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    |support|::check(result.a.count == 2 && result.b.count == 3);
+    |support|::check(result.b.items[0].code == 103 && result.b.items[0].request == 1);
+    |support|::check(result.b.items[1].code == 200 && result.b.items[1].request == 1 && result.b.items[1].payload == 0);
+    |support|::check(result.b.items[2].chunked && result.b.items[2].request == 2 && result.b.items[2].payload == 3);
+}
+
+machine close_and_capture_end()
+    satisfies HttpTests::run
+{
+    mutable pair: |follow|::Pair;
+    |support|::segment(@mutable pair.forward, 1, 0, 2, "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    let reply_bytes: @[u8] = "HTTP/1.1 200 OK\r\n\r\nhello";
+    |support|::segment(@mutable pair.reverse, 2, 0, 18, reply_bytes);
+    let first: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    |support|::check(first.b.count == 0 && first.b.status == |app|::SHORT && first.b.boundary == |app|::OPEN);
+    |support|::segment(@mutable pair.reverse, 3, 25, 17, "");
+    let done: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    |support|::check(done.b.count == 1 && done.b.status == |app|::FIN && done.b.items[0].payload == 5);
+}
+
+machine refusal_cases()
+    satisfies HttpTests::run
+{
+    mutable pair: |follow|::Pair;
+    |support|::segment(@mutable pair.forward, 1, 0, 2, "POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx");
+    |support|::segment(@mutable pair.reverse, 2, 0, 18, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    let analysis: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    |support|::check(analysis.a.status == |app|::INVALID && analysis.a.count == 0);
+    |support|::check(analysis.b.status == |app|::UNPAIRED && analysis.b.count == 0);
+    pair.forward.limited = 1;
+    let refused: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    |support|::check(refused.a.status == |app|::LIMIT && refused.a.count == 0);
+}
+
+machine exchange_pairs()
+    satisfies HttpTests::run
+{
+    let requests: @[u8] = "HEAD / HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+    let responses: @[u8] = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 77\r\n\r\nHTTP/1.1 200 OK\r\n\r\ntext";
+    mutable cursor: |pair_http|::Cursor;
+    let head: |records|::Event = |pair_http|::next(@mutable cursor, requests, responses);
+    |support|::check(head.ready && !head.reverse && head.item.request == 1);
+    let provisional: |records|::Event = |pair_http|::next(@mutable cursor, requests, responses);
+    |support|::check(provisional.ready && provisional.reverse && provisional.item.code == 100 && provisional.item.request == 1);
+    let status: |records|::Event = |pair_http|::next(@mutable cursor, requests, responses);
+    |support|::check(status.item.code == 200 && status.item.request == 1 && status.item.payload == 0);
+    let get: |records|::Event = |pair_http|::next(@mutable cursor, requests, responses);
+    let body: |records|::Event = |pair_http|::next(@mutable cursor, requests, responses);
+    |support|::check(get.ready && get.item.request == 2 && get.item.offset == head.item.length);
+    |support|::check(body.ready && body.item.request == 2 && body.item.payload == 4);
+    |support|::check(!|pair_http|::next(@mutable cursor, requests, responses).ready && cursor.a.status == |app|::FIN && cursor.b.status == |app|::FIN
+        && cursor.a.count == 2 && cursor.b.count == 3);
+}
+
+machine exchange_stops()
+    satisfies HttpTests::run
+{
+    mutable tunnel: |pair_http|::Cursor;
+    let request: @[u8] = "CONNECT x:443 HTTP/1.1\r\nHost: x:443\r\n\r\nopaque";
+    let reply: @[u8] = "HTTP/1.1 200 OK\r\n\r\nopaque";
+    |support|::check(|pair_http|::next(@mutable tunnel, request, reply).ready);
+    |support|::check(|pair_http|::next(@mutable tunnel, request, reply).item.tunnel);
+    |support|::check(!|pair_http|::next(@mutable tunnel, request, reply).ready && tunnel.a.status == |app|::HANDOFF && tunnel.b.status == |app|::HANDOFF);
+    mutable extra_reply: |pair_http|::Cursor;
+    |support|::check(!|pair_http|::next(@mutable extra_reply, "", reply).ready && extra_reply.b.status == |app|::UNPAIRED);
+    mutable partial_request: |pair_http|::Cursor;
+    |support|::check(!|pair_http|::next(@mutable partial_request, "GET ", reply).ready && partial_request.a.status == |app|::TRUNCATED && partial_request.b.status == |app|::UNPAIRED);
+    mutable missing_reply: |pair_http|::Cursor;
+    |support|::check(|pair_http|::next(@mutable missing_reply, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", "").ready);
+    |support|::check(!|pair_http|::next(@mutable missing_reply, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", "").ready && missing_reply.b.status == |app|::UNPAIRED);
+}
+
+machine one_web(
+    connection: @mutable |web|::Connection,
+    pool: @mutable [|web|::Scratch],
+    packet: u64,
+    flags: u16,
+    payload: @[u8],
+    client: bool8
+) -> |web|::Event {
+    mutable batch: |web|::Batch = |support|::web_batch(connection, pool, packet, flags, payload, client);
+    |web|::next(connection, pool, @mutable batch, payload)
+}
+
+machine web_pipeline()
+    satisfies HttpTests::run
+{
+    mutable connection: |web|::Connection;
+    mutable pool: [|web|::Scratch; 1];
+    let request: @[u8] = "HEAD / HTTP/1.1\r\nHost: h\r\n\r\nGET /api HTTP/1.1\r\nHost: h\r\n\r\n";
+    mutable requests: |web|::Batch = |support|::web_batch(@mutable connection, @mutable pool[..], 1, 2, request, true);
+    let head_request: |web|::Event = |web|::next(@mutable connection, @mutable pool[..], @mutable requests, request);
+    |support|::check(head_request.ready && head_request.method == 2 && head_request.number == 1 && head_request.offset == 0);
+    let get_request: |web|::Event = |web|::next(@mutable connection, @mutable pool[..], @mutable requests, request);
+    |support|::check(get_request.ready && get_request.method == 1 && get_request.number == 2 && get_request.offset == head_request.length && get_request.uri_length == 4
+        && !requests.active);
+    let reply_bytes: @[u8] = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 7000\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab";
+    mutable replies: |web|::Batch = |support|::web_batch(@mutable connection, @mutable pool[..], 2, 18, reply_bytes, false);
+    let early_hints: |web|::Event = |web|::next(@mutable connection, @mutable pool[..], @mutable replies, reply_bytes);
+    |support|::check(early_hints.ready && early_hints.interim && early_hints.code == 103 && early_hints.linked == 1 && early_hints.number == 1);
+    let head: |web|::Event = |web|::next(@mutable connection, @mutable pool[..], @mutable replies, reply_bytes);
+    |support|::check(head.ready && !head.interim && head.method == 2 && head.body == 0 && head.content_length == 7000);
+    |support|::check(!|web|::next(@mutable connection, @mutable pool[..], @mutable replies, reply_bytes).ready && pool[0].claimed);
+    |support|::check(!one_web(@mutable connection, @mutable pool[..], 3, 16, "c", false).ready);
+    let done: |web|::Event = one_web(@mutable connection, @mutable pool[..], 4, 17, "de", false);
+    |support|::check(done.ready && done.number == 2 && done.start == 2 && done.linked == 1 && done.body == 5 && !pool[0].claimed);
+    |support|::check(|web|::status(@connection.sides[1]) == |ordered|::FIN && connection.requests == 2 && connection.finals == 2);
+}
+
+machine web_boundaries()
+    satisfies HttpTests::run
+{
+    mutable connection: |web|::Connection;
+    mutable pool: [|web|::Scratch; 1];
+    |support|::check(!one_web(@mutable connection, @mutable pool[..], 1, 2, "PO", true).ready);
+    |support|::check(!one_web(@mutable connection, @mutable pool[..], 2, 16, "ST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab", true).ready);
+    let request: |web|::Event = one_web(@mutable connection, @mutable pool[..], 3, 16, "c\r\n0\r\n\r\n", true);
+    |support|::check(request.ready && request.start == 1 && request.chunked && request.body == 3 && request.method == 4);
+    |support|::check(!one_web(@mutable connection, @mutable pool[..], 4, 18, "HTTP/1.1 404 Missing\r\n\r\ntext", false).ready);
+    |support|::check(!one_web(@mutable connection, @mutable pool[..], 5, 16, "data", false).ready);
+    let reply: |web|::Event = one_web(@mutable connection, @mutable pool[..], 6, 17, "", false);
+    |support|::check(reply.ready && reply.start == 4 && reply.linked == 3 && reply.body == 8 && reply.code == 404 && !reply.has_length);
+}
+
+machine web_failures()
+    satisfies HttpTests::run
+{
+    mutable connection: |web|::Connection;
+    mutable pool: [|web|::Scratch; 1];
+    |support|::check(!one_web(@mutable connection, @mutable pool[..], 1, 18, "HTTP/1.1 200 OK\r\n\r\n", false).ready);
+    |support|::check(|web|::status(@connection.sides[1]) == |ordered|::UNPAIRED);
+    |support|::check(!one_web(
+        @mutable connection,
+        @mutable pool[..],
+        2,
+        2,
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 42\r\nTransfer-Encoding: chunked\r\n\r\n",
+        true
+    ).ready);
+    |support|::check(|web|::status(@connection.sides[0]) == |ordered|::INVALID && !pool[0].claimed);
+}
+
+machine web_continue()
+    satisfies HttpTests::run
+{
+    mutable connection: |web|::Connection;
+    mutable pool: [|web|::Scratch; 2];
+    let header: @[u8] = "PUT /data HTTP/1.1\r\nHost: x\r\nContent-Length: 1048576\r\nExpect: 100-continue\r\n\r\n";
+    |support|::check(!one_web(@mutable connection, @mutable pool[..], 1, 2, header, true).ready);
+    let hint: |web|::Event = one_web(@mutable connection, @mutable pool[..], 2, 18, "HTTP/1.1 100 Continue\r\n\r\n", false);
+    |support|::check(hint.ready && hint.interim && hint.method == 6 && hint.number == 1 && hint.linked == 0 && connection.finals == 0);
+    mutable bytes: [u8; 32768];
+    let request: |web|::Event = large_request(@mutable connection, @mutable pool[..], @bytes[..], 3);
+    |support|::check(request.ready && request.start == 1 && request.body == 1048576 && request.length == header.length +| 1048576 && request.number == 1);
+    let reply: |web|::Event = one_web(@mutable connection, @mutable pool[..], 35, 17, "HTTP/1.1 204 No Content\r\n\r\n", false);
+    |support|::check(reply.ready && reply.code == 204 && reply.linked == 34 && reply.number == 1 && connection.finals == 1);
+}
+
+machine large_request(
+    connection: @mutable |web|::Connection,
+    pool: @mutable [|web|::Scratch],
+    payload: @[u8],
+    number: u64
+) -> |web|::Event
+    terminates by 34u64 -| number
+{
+    let event: |web|::Event = one_web(connection, pool, number, 16, payload, true);
+    transition {
+        event.ready || number >= 34 -> event,
+        _ -> large_request(connection, pool, payload, number + 1)
+    }
+}
+
+machine web_handoff()
+    satisfies HttpTests::run
+{
+    mutable connection: |web|::Connection;
+    mutable pool: [|web|::Scratch; 1];
+    let request: |web|::Event = one_web(@mutable connection, @mutable pool[..], 1, 2, "CONNECT host:80 HTTP/1.1\r\nHost: host:80\r\n\r\n", true);
+    |support|::check(request.ready && request.method == 3);
+    let reply: |web|::Event = one_web(@mutable connection, @mutable pool[..], 2, 18, "HTTP/1.1 200 OK\r\n\r\nopaque", false);
+    |support|::check(reply.ready && reply.tunnel && reply.body == 0 && reply.code == 200 && connection.finals == 1);
+    |support|::check(!one_web(@mutable connection, @mutable pool[..], 3, 16, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", true).ready);
+    |support|::check(|web|::status(@connection.sides[0]) == |ordered|::HANDOFF && |web|::status(@connection.sides[1]) == |ordered|::HANDOFF);
+}
+
+machine web_limits()
+    satisfies HttpTests::run
+{
+    mutable connection: |web|::Connection;
+    mutable pool: [|web|::Scratch; 1];
+    let request_bytes: @[u8] = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    |support|::check(full_queue(@mutable connection, @mutable pool[..], request_bytes, 1));
+    |support|::check(connection.requests == 8 && connection.finals == 0 && |web|::status(@connection.sides[0]) == |ordered|::LIMIT);
+    mutable other: |web|::Connection;
+    |support|::check(!one_web(@mutable other, @mutable pool[..], 10, 2, "GET", true).ready);
+    mutable more: |web|::Connection;
+    |support|::check(!one_web(@mutable more, @mutable pool[..], 11, 2, request_bytes, true).ready && |web|::status(@more.sides[0]) == |ordered|::LIMIT);
+    |support|::check(!one_web(@mutable other, @mutable pool[..], 12, 17, "", true).ready && !pool[0].claimed && |web|::status(@other.sides[0]) == |ordered|::PARTIAL);
+}
+
+machine full_queue(
+    connection: @mutable |web|::Connection,
+    pool: @mutable [|web|::Scratch],
+    request_bytes: @[u8],
+    request_index: u64
+) -> bool8
+    terminates by 9u64 -| request_index
+{
+    let flags: u16 = match request_index == 1 {
+        true -> 2,
+        false -> 16
+    };
+    let event: |web|::Event = one_web(connection, pool, request_index, flags, request_bytes, true);
+    transition {
+        request_index >= 9 -> !event.ready,
+        !event.ready -> false,
+        _ -> full_queue(connection, pool, request_bytes, request_index + 1)
+    }
+}
+
+machine selected_http()
+    satisfies HttpTests::run
+{
+    mutable connection: |web|::Connection;
+    mutable pool: [|web|::Scratch; 1];
+    mutable samples: [|selected|::Sample; 1];
+    let request: @[u8] = "POST https://site.test/a%20b?secret=4 HTTP/1.1\r\nHost: SITE.test:443\r\nContent-Length: 3\r\n\r\nab";
+    mutable first_batch: |web|::Batch = |support|::web_batch(@mutable connection, @mutable pool[..], 1, 2, request, true);
+    let first: |web|::Event = |web|::next_selected(@mutable connection, @mutable pool[..], @mutable samples[..], @mutable first_batch, request);
+    |support|::check(!first.ready && samples[0].host_length == 0 && samples[0].path_length == 0);
+    let tail: @[u8] = "cOPTIONS * HTTP/1.1\r\nHost: other\r\n\r\n";
+    mutable second_batch: |web|::Batch = |support|::web_batch(@mutable connection, @mutable pool[..], 2, 16, tail, true);
+    let joined: |web|::Event = |web|::next_selected(@mutable connection, @mutable pool[..], @mutable samples[..], @mutable second_batch, tail);
+    |support|::check(joined.ready && joined.body == 3 && second_batch.at == 1 && samples[0].host_length == 13 && samples[0].path_length == 6);
+    |support|::check(|slice|::bytes_equal(@samples[0].host [..13], "SITE.test:443") && |slice|::bytes_equal(@samples[0].path[..6], "/a%20b"));
+    let next: |web|::Event = |web|::next_selected(@mutable connection, @mutable pool[..], @mutable samples[..], @mutable second_batch, tail);
+    |support|::check(next.ready && samples[0].host_length == 5 && samples[0].path_length == 0 && |slice|::bytes_equal(@samples[0].host [..5], "other"));
+    |support|::check(!|web|::next_selected(@mutable connection, @mutable pool[..], @mutable samples[..], @mutable second_batch, tail).ready && samples[0].host_length == 0);
+}
