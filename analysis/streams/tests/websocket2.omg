@@ -1,0 +1,179 @@
+use websocket2.omg as socket;
+use h2_timeline.omg as http;
+use {network_http2}/websocket.omg as handshake;
+use {network_http2}/frame.omg;
+use tests/support.omg;
+
+public trait ExtendedConnectTests {
+    machine run()
+        crashes? Trap;
+}
+
+data Lab {
+    connection: |socket|::Connection;
+    tunnels: [|socket|::Tunnel; 2];
+    cursor: |socket|::Cursor;
+}
+
+machine sent(
+    lab: @mutable Lab,
+    stream: u64,
+    client: bool8,
+    kind: u8,
+    packet: u64,
+    bytes: @[u8],
+    end_stream: bool8
+) -> |socket|::Event {
+    let item: |http|::Event = |http|::Event {
+        ready: true,
+        first: packet,
+        start: packet,
+        status: 200,
+        frame: |frame|::Frame {
+            status: |frame|::OK,
+            stream: stream,
+            kind: kind,
+            end_headers: true,
+            end_stream: end_stream,
+            start: 9,
+            size: bytes.length -| 9,
+            length: bytes.length -| 9,
+            value: 8,
+            ..
+        },
+        ..
+    };
+    let opening: |http|::Opening = |http|::Opening {
+        offer: |handshake|::Offer::WebSocket,
+        reply: |handshake|::Reply::Established,
+        end_stream: end_stream,
+        ..
+    };
+    |socket|::accept(@mutable lab.connection, @mutable lab.tunnels[..], @mutable lab.cursor, 9, client, packet, @item, opening, bytes)
+}
+
+machine enable(
+    lab: @mutable Lab
+)
+    crashes? Trap
+{
+    let settings: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 1];
+    let signal: |socket|::Event = sent(lab, 0, false, |frame|::SETTINGS, 1, @settings[..], false);
+    |support|::check(signal.kind == |socket|::Kind::Ignored && lab.connection.enabled == 1);
+}
+
+machine open(
+    lab: @mutable Lab,
+    stream: u64
+)
+    crashes? Trap
+{
+    let request: |socket|::Event = sent(lab, stream, true, |frame|::HEADERS, 2, "123456789", false);
+    let reply: |socket|::Event = sent(lab, stream, false, |frame|::HEADERS, 3, "123456789", false);
+    |support|::check(request.kind == |socket|::Kind::Offered && request.enabled == 1);
+    |support|::check(reply.kind == |socket|::Kind::Established && reply.request == 2 && reply.response == 3);
+}
+
+machine read(
+    lab: @mutable Lab,
+    bytes: @[u8]
+) -> |socket|::Event {
+    |socket|::read(@mutable lab.tunnels[..], @mutable lab.cursor, bytes)
+}
+
+machine body(
+    lab: @mutable Lab,
+    stream: u64,
+    client: bool8,
+    packet: u64,
+    bytes: @[u8],
+    end_stream: bool8
+) -> |socket|::Event
+    crashes? Trap
+{
+    let data: |socket|::Event = sent(lab, stream, client, |frame|::DATA, packet, bytes, end_stream);
+    |support|::check(data.kind == |socket|::Kind::Ignored && lab.cursor.slot != 0);
+    read(lab, bytes)
+}
+
+machine negotiation_and_pool()
+    satisfies ExtendedConnectTests::run
+{
+    mutable lab: Lab;
+    let early: |socket|::Event = sent(@mutable lab, 1, true, |frame|::HEADERS, 1, "123456789", false);
+    |support|::check(early.kind == |socket|::Kind::NotEnabled);
+    enable(@mutable lab);
+    let again: |socket|::Event = sent(@mutable lab, 1, true, |frame|::HEADERS, 2, "123456789", false);
+    |support|::check(again.kind == |socket|::Kind::Invalid);
+    open(@mutable lab, 3);
+    open(@mutable lab, 5);
+    |support|::check(sent(@mutable lab, 7, true, |frame|::HEADERS, 4, "123456789", false).kind == |socket|::Kind::Limit);
+    let reset: |socket|::Event = sent(@mutable lab, 5, false, |frame|::RST_STREAM, 5, "123456789abcd", false);
+    |support|::check(reset.kind == |socket|::Kind::Reset && reset.reset_code == 8 && reset.stream == 5);
+    open(@mutable lab, 9);
+    let revoked: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0];
+    let stop: |socket|::Event = sent(@mutable lab, 0, false, |frame|::SETTINGS, 6, @revoked[..], false);
+    |support|::check(stop.kind == |socket|::Kind::Interrupted && stop.interrupted == 2 && lab.connection.stopped);
+    |support|::check(lab.tunnels[0].owner == 0 && lab.tunnels[1].owner == 0);
+}
+
+machine split_masks_and_interleaving()
+    satisfies ExtendedConnectTests::run
+{
+    mutable lab: Lab;
+    enable(@mutable lab);
+    open(@mutable lab, 1);
+    open(@mutable lab, 3);
+    let prefix: [u8; 12] = [0, 0, 3, 0, 0, 0, 0, 0, 1, 1, 129, 1];
+    let suffix: [u8; 20] = [
+        0, 0, 11, 0, 0, 0, 0, 0, 1, 2, 3, 4, 96, 128, 129, 1, 2, 3, 4, 99
+    ];
+    let plain: [u8; 12] = [0, 0, 3, 0, 0, 0, 0, 0, 3, 130, 1, 0];
+    let incomplete: |socket|::Event = body(@mutable lab, 1, true, 4, @prefix[..], false);
+    |support|::check(incomplete.kind == |socket|::Kind::Ignored && lab.cursor.slot == 0);
+    let binary: |socket|::Event = body(@mutable lab, 3, false, 5, @plain[..], false);
+    |support|::check(binary.stream == 3 && binary.frame.complete && binary.frame.opcode == 2);
+    let first: |socket|::Event = body(@mutable lab, 1, true, 6, @suffix[..], false);
+    |support|::check(first.frame.masked && first.frame.start == 4 && !first.frame.complete && first.frame.length == 7);
+    let last: |socket|::Event = read(@mutable lab, @suffix[..]);
+    |support|::check(last.frame.complete && last.frame.message_start == 4 && last.frame.offset == 7 && last.frame.message_offset == 1 && last.frame.message_opcode == 1);
+    let mask_error: |socket|::Event = body(@mutable lab, 3, true, 7, @plain[..], false);
+    |support|::check(mask_error.kind == |socket|::Kind::Invalid && lab.tunnels[1].owner == 0 && lab.tunnels[0].owner == 9);
+    let partial: |socket|::Event = body(@mutable lab, 1, false, 8, "123456789", true);
+    |support|::check(partial.kind == |socket|::Kind::Partial && lab.tunnels[0].owner == 0);
+}
+
+machine closed_both_directions()
+    satisfies ExtendedConnectTests::run
+{
+    mutable lab: Lab;
+    enable(@mutable lab);
+    open(@mutable lab, 1);
+    let client: [u8; 17] = [0, 0, 8, 0, 1, 0, 0, 0, 1, 136, 130, 1, 2, 3, 4, 2, 234];
+    let server: [u8; 13] = [0, 0, 4, 0, 1, 0, 0, 0, 1, 136, 2, 3, 232];
+    let initiated: |socket|::Event = body(@mutable lab, 1, true, 4, @client[..], true);
+    |support|::check(initiated.frame.close_code == 1000 && read(@mutable lab, @client[..]).kind == |socket|::Kind::Ignored);
+    let received: |socket|::Event = body(@mutable lab, 1, false, 5, @server[..], true);
+    |support|::check(received.frame.close_code == 1000 && read(@mutable lab, @server[..]).kind == |socket|::Kind::Closed);
+    |support|::check(lab.tunnels[0].owner == 0);
+}
+
+machine early_data_and_shutdown()
+    satisfies ExtendedConnectTests::run
+{
+    mutable lab: Lab;
+    enable(@mutable lab);
+    let early: |socket|::Event = sent(@mutable lab, 1, true, |frame|::HEADERS, 1, "123456789", false);
+    |support|::check(early.kind == |socket|::Kind::NotEnabled);
+    let offered: |socket|::Event = sent(@mutable lab, 3, true, |frame|::HEADERS, 2, "123456789", false);
+    |support|::check(offered.kind == |socket|::Kind::Offered);
+    let premature: |socket|::Event = sent(@mutable lab, 3, true, |frame|::DATA, 3, "123456789ab", false);
+    |support|::check(premature.kind == |socket|::Kind::Invalid && lab.cursor.slot == 0);
+    let wrong: |socket|::Event = sent(@mutable lab, 5, true, |frame|::HEADERS, 4, "123456789", true);
+    |support|::check(wrong.kind == |socket|::Kind::Invalid);
+    open(@mutable lab, 7);
+    let drain: |socket|::Event = sent(@mutable lab, 0, false, |frame|::GOAWAY, 5, "123456789abcdefgh", false);
+    |support|::check(drain.kind == |socket|::Kind::Ignored && lab.connection.draining);
+    let late: |socket|::Event = sent(@mutable lab, 9, true, |frame|::HEADERS, 6, "123456789", false);
+    |support|::check(late.kind == |socket|::Kind::Invalid && lab.tunnels[0].stream == 7 && lab.tunnels[0].owner == 9);
+}

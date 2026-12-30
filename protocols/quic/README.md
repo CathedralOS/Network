@@ -27,3 +27,23 @@ provider](../../hosted/http3/) for endpoint operations.
 Run `make check-protocols/quic`. Tests include RFC 9000 Appendix A integer
 examples, truncation at every prefix boundary, an overlong ID, absent or
 oversized payloads, negotiation and both type mappings.
+
+## Datagram routing fields
+
+Use `destination.read(datagram, id_length)` for a complete UDP payload
+at a receiver that knows its connection ID width (1–20 bytes). Only a
+`Complete` result supplies a usable `offset` and `length`. Compare the
+**entire** ID with a live local registration. The fields are public and
+do not establish identity, rights, path ownership or freshness. Forward
+the original bytes to the endpoint for validation.
+
+The reader walks at most 16 coalesced packets, requiring identical
+destination bytes and widths. A short header ends the walk. Protected
+packets need the fixed bit and space for a sample of 16 bytes starting
+four bytes after the packet number offset. Version Negotiation and Retry
+are standalone. The reader reports `zero_tail` for quiche's all-zero
+datagram fill immediately after an Initial ending before byte 1200
+in an exactly 1200-byte payload. It leaves that fill in place.
+Unsupported versions, zero-length IDs, fixed-bit greasing and datagrams
+over 65,527 bytes are outside this profile. See the
+[DoQ replay](../../tests/differential/README.md#quic-connection-attempts).

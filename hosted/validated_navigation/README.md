@@ -149,8 +149,8 @@ Run `make -f tests/validated_https/Makefile quic-trace` with the
 OpenSSL and strace. Reserve the same loopback ports as the TCP lab,
 including UDP 30767. The [application](../../tests/validated_https/quic.omg)
 checks an IPv4 document and an IPv6 group sharing private cookies and
-HSTS. The resolver and origin logs and socket trace verify twelve DoT
-connections, five UDP bindings and all seventeen closes. Cases include a
+HSTS. The resolver and origin logs and socket trace verify 22 DoT
+connections, eleven UDP bindings and all 33 closes. Cases include a
 family mismatch, a changed signed record, an ungranted answer, a mixed-origin
 batch, a trust-model switch, cancellation and revocation.
 
@@ -207,3 +207,46 @@ grant. A silent replacement resolver must time out even when an earlier
 pool had a positive signed answer for the same browser and origin. Peer
 logs check every question and request. Socket traces check that the
 previous origin closed before another resolver connection opened.
+
+## Check a cached anonymous page
+
+Choose [cached.page](cached.omg) on TCP or [quic.cached_page](quic.omg)
+on HTTP/3 for a single authorized origin and numeric endpoint. Keep one
+zero-initialized `cached.Scope` and one private browser together inside
+the worker. Reserve them for this API. Revoke the browser and discard
+both on exit, trust changes or a new grant. Use immutable CA and anchor
+files throughout a profile.
+
+```omega
+let visit: |secure|::Visit = blocks? |cached|::page::<State, Monitor::active>(
+    @mutable scope, @mutable app, partition, origin, @settings,
+    resolver_grant, peer, timeout_ms, reload, @mutable jobs[..1], @mutable state
+);
+```
+
+For QUIC supply the granted source before `peer`. Keep the request URL
+in the single job slot. Read the page only on success. A redirect names a
+proposed next target and requires another call for that hop. The
+[test consumer](../../tests/validated_https/cache.omg) checks fresh hits,
+conditional reloads, cancellation, expiry and changes to the grant. A
+two-second alias expires during a rate-limited 200 response. Neither
+transport releases its bytes to the consumer.
+
+* Each call first authorizes the input, then validates a new matching
+  signed address through the specified resolver. Even a fresh hit
+  requires a resolver round trip. A zero TTL cannot authorize a cache.
+* The earliest remaining signed lifetime bounds all four body slots.
+  Another lookup cannot renew it. If it expires before or during
+  resolution, a new valid answer can authorize an unconditional GET.
+  The previous bytes and validators are discarded. Changing the peer
+  grant, resolver or local source also discards them.
+* A fresh HTTP representation needs no origin request. An explicit
+  reload can send its validator and combine a valid 304 with saved
+  bytes. The private cache checks the request variant and trust context.
+  No cookies, credentials, fallback or implicit replay are available.
+* Resolver cancellation, refusal, elapsed budget or transport error
+  clears the cache. The origin has up to five seconds within the
+  remaining caller and signed deadlines. Blocking GIO operations can
+  return late because their socket timeout measures inactivity in whole
+  seconds. The worker checks elapsed time again before releasing bytes.
+  Stop the worker for immediate cancellation during a blocked read.
