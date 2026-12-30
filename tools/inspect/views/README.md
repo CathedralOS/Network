@@ -35,6 +35,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--conversations --latency` | [Validate the opening](../../../analysis/conversations/timing.omg) while observing every segment | [Count each selected TCP conversation once](handshake_latency.omg) |
 | `--endpoints` | [Conversations](conversations.omg) assign packets to scoped tuples | [Endpoint counts](endpoints.omg) |
 | `--follow FIRST` | `follow` validates the mode. [Late packet lookup](target.omg) can select a single tuple for replay. | [TCP evidence](conversations.omg), [sequence analysis](sequence.omg) or [application framing](application.omg) |
+| `--follow FIRST --mqtt --messages` | [Check the CONNECT and CONNACK](../../../analysis/streams/mqtt_messages.omg) | [Publication rows, topic and payload bytes](messages.omg) |
 | `--follow FIRST --websocket --messages` | [Verify both directions](full.omg) | [List messages and export a selection](messages.omg) using the [WebSocket catalog](../../../analysis/streams/ws_messages.omg) |
 | `--follow FIRST --full` | [Both TCP directions](conversations.omg) must be complete | [Application records](full.omg) |
 | `--follow FIRST --large` | [Open one file](large/follow.omg) and [index TCP payload locations](large/sources.omg) | [Range ordering](../../../analysis/tcp/ranges.omg) and [byte comparisons and output](large/bytes.omg) |

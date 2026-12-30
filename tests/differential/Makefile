@@ -313,12 +313,17 @@ include tests/differential/joins.mk
 compare: tls-events
 
 include tests/differential/http2-objects.mk
+compare: http2-objects
+
+.PHONY: mqtt-messages
+compare: mqtt-messages
+mqtt-messages:
+	$(MAKE) -s -f tests/differential/mqtt-peer.mk offline
+
 .PHONY: websocket-messages
 compare: websocket-messages
 websocket-messages:
 	$(MAKE) -s -f tests/differential/ws-peer.mk offline
-
-compare: http2-objects
 
 include tests/differential/metadata.mk
 include tests/differential/names.mk
