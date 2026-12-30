@@ -17,6 +17,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Query cleartext HTTP/2 across conversations](#query-cleartext-http2-across-conversations)
 - [Follow concurrent HTTP/2 responses](#follow-concurrent-http2-responses)
 - [Query TLS across conversations](#query-tls-across-conversations)
+- [Time the first TLS response](#time-the-first-tls-response)
 - [Diagnose visible TLS alerts](#diagnose-visible-tls-alerts)
 - [Query CONNECT and TLS](#query-connect-and-tls)
 - [Query DNS over TCP across conversations](#query-dns-over-tcp-across-conversations)
@@ -404,6 +405,41 @@ Table, hello or certificate limits cause exit 4 after available evidence. Outer 
 use the unknown TLS profile and stream past payloads without retaining
 them. The [capture benchmark](../../../tests/benchmarks/capture/) exercises one
 direction beyond 4 GiB.
+
+### Time the first TLS response
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --tsv tcp.stream,tls.response_to,tls.time,tls.time_ticks --where tls.response_to
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --latency --by tls.handshake.ciphersuite
+gzip -dc tests/differential/tls-retry.pcap.gz >build/retry.pcap
+build/inspect/inspect build/retry.pcap --decode tls 18445 --where 'tls.handshake.retry=true && tls.response_to'
+```
+
+The first capture has two replies. Packet 6 follows the ClientHello in
+packet 4 by 5.419 ms. Packet 19 follows packet 17 by 2.337 ms. The
+second capture includes a HelloRetryRequest and a later ServerHello.
+Only the retry counts as the first response.
+
+Use `--decode tls PORT` for direct TLS or `--decode proxy PORT` within
+a CONNECT tunnel. Each [clock](../../../analysis/streams/hello_timing.omg)
+runs from the packet completing the first ClientHello to the packet
+completing the first ServerHello, HelloRetryRequest or immediate fatal
+server alert. The alert must be the first server record. Client alerts
+and later alerts do not affect the measurement. These times include
+network transit and capture effects. They cannot measure authentication,
+the end of the handshake or the latency of encrypted requests.
+
+| Field | Meaning on the server response |
+| --- | --- |
+| `tls.response_to` | Packet that completed the matched ClientHello |
+| `tls.time`, `tls.time_ticks` | Elapsed seconds and original interface ticks, when available |
+| `tls.time_reversed` | The linked response has an earlier timestamp. Duration fields are absent |
+| `tls.unmatched` | No unique earlier ClientHello, including a response starting before request completion |
+
+[Latency summaries](statistics.md#response-latency) count unmatched and
+untimed responses as missing. For replies that begin with an ordinary
+ServerHello, add `--where 'tls.handshake.retry=false'` to exclude retries
+and refusals. To study immediate refusals group by `tls.alert_message.desc`.
 
 ### Diagnose visible TLS alerts
 

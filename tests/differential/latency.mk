@@ -17,7 +17,7 @@ latency: http-events tcp-dns-events
 	timeout 10 $(INSPECT) $(D)/tcp-dns-gap.pcapng --decode dns 53 --latency | jq -es 'length==2 and .[0].samples==0 and .[0].missing==2 and .[0].excluded==0 and (.[0]|has("p50")|not) and .[1].gap==1'
 	timeout 10 $(INSPECT) $(D)/tcp-dns-bad.pcap --decode dns 53 --latency | jq -es 'length==2 and .[0].missing==2 and .[0].excluded==2 and .[1].ambiguous==1'
 	timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --decode dns 53 --latency --where 'dns.time>9' | jq -es 'length==2 and .[0].samples==0 and .[0].missing==0 and .[0].excluded==0'
-	for arguments in '--decode dns 53 --latency --capacity 99' '--decode tls 443 --latency' '--decode http 80 --latency --tsv tcp.stream' '--follow 1 --large --decode tls --latency'; do \
+	for arguments in '--decode dns 53 --latency --capacity 99' '--decode sse 80 --latency' '--decode http 80 --latency --tsv tcp.stream' '--follow 1 --large --decode websocket --latency'; do \
 	  status=0; timeout 10 $(INSPECT) $(TCP_DNS_INPUT) $$arguments >$(D)/latency-errors 2>/dev/null || status=$$?; test $$status = 2 && test ! -s $(D)/latency-errors; \
 	done
 	# Repeat the object capture with 32 distinct durations in one bucket.
