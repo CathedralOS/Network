@@ -49,7 +49,9 @@ policy, deadlines and transport flow control.
    call `websocket.offer`. Require `WebSocket` and a fresh client stream
    with its send side still open. Ordinary requests and other extended
    protocols do not establish tunnels.
-3. Match `websocket.reply` on the same stream. `Interim` leaves the
+3. Match `websocket.reply` on the same stream. A client requiring a
+   specific protocol calls `websocket.reply_for` with the
+   [exact token](../http/subprotocol.omg) offered on this stream. `Interim` leaves the
    offer pending. Only `Established` with an open stream admits DATA.
    Rejection, malformed headers and unsupported selections leave DATA
    outside the WebSocket decoder.
@@ -63,9 +65,10 @@ The supported request has method CONNECT, protocol `websocket`,
 scheme `http` or `https`, authority, absolute path and version 13.
 The reader rejects legacy Key/Accept and Upgrade handshakes, a
 declared content length on the request or successful reply and
-duplicate required pseudo-fields. A 2xx reply can decline all offered
-extensions and subprotocols. A selected extension or subprotocol
-returns `Unsupported`. The reader does not interpret the offer lists,
+duplicate required pseudo-fields. With `reply`, a 2xx response must decline
+all extensions and subprotocols. With `reply_for`, a requested
+subprotocol is mandatory. A missing, repeated, different or unsolicited
+selection or any accepted extension returns `Unsupported`. The reader does not interpret the offer lists,
 evaluate Origin policy or validate a URL for outbound use. See
 [the checks](connect_tests.omg) for positive and refusal paths.
 

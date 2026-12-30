@@ -27,7 +27,7 @@ fragments and applies the navigation IDNA, path, origin, partition,
 trust and revocation checks before dialing. These two entries omit
 credentials. They leave cookies, HSTS and the browser credential
 mode unchanged. Profile grants are necessary in addition to the URL and route
-grants. No redirect, subprotocol, extension, fallback or redial.
+grants. No redirect, extension, fallback or redial.
 
 ## Send a cookie from the active page
 
@@ -44,6 +44,15 @@ and HSTS changes before Opened. A redirect or invalid opening leaves
 those values unchanged. Errors after Opened do not undo accepted changes.
 Keep the profile exclusive through the exchange. A QUIC profile or
 an anonymous page cannot authorize this entry.
+
+## Require a protocol
+
+Use `protocol_to` with the arguments of `interactive_to`, followed by
+`OMIT` or `SAME_ORIGIN` and one exact protocol such as `chat.v2`.
+Only nonempty HTTP tokens up to 128 bytes are accepted. The selected
+credential mode still has to pass the corresponding profile checks.
+A missing or mismatched selection fails before cookie changes and
+before Opened. The other entries reject unsolicited selections.
 
 ## Local channels
 

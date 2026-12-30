@@ -22,7 +22,14 @@ SETTINGS. A missing or zero ENABLE_CONNECT_PROTOCOL value refuses the
 tunnel before any request. A complete SETTINGS frame must arrive within
 the deadline. The peer still learns the TLS name. Only stream 0 carries
 a request. Require a successful 2xx response without a content length,
-content coding or Sec-WebSocket fields. No subprotocol or compression.
+content coding or unsolicited Sec-WebSocket fields. No compression.
+
+`interactive_with` and `authorized_with` add a final protocol slice to
+the interactive and authorized entries. An empty slice requests none.
+Otherwise supply one exact HTTP token up to 128 bytes. Require one
+matching field on the successful response before processing cookies or
+calling the application. A server selecting a different protocol,
+sending two selections or omitting the requested token fails the opening.
 
 ## Browser credentials
 

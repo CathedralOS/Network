@@ -2,6 +2,11 @@
 
 The pure `network_http` package frames one RFC 9112 request or response from a retained byte stream. It performs no I/O, allocates no heap storage and keeps offsets into the caller's bytes. It never treats one socket read as one message.
 
+[Subprotocol tokens](subprotocol.omg) support HTTP/2 and HTTP/3
+WebSocket negotiation. Record a single nonempty HTTP token of at most
+128 bytes. Repeated selections fail, including identical duplicates.
+Compare the token byte for byte. A zeroed token represents no selection.
+
 ## Feeding input
 
 Import `{network_http}/wire.omg` as `http`. Start with `mutable stream: |http|::Stream;`. Before a response to HEAD or CONNECT set the corresponding `response_to_head` or `response_to_connect` flag. The caller owns request/response association.
