@@ -24,6 +24,16 @@ the deadline. The peer still learns the TLS name. Only stream 0 carries
 a request. Require a successful 2xx response without a content length,
 content coding or Sec-WebSocket fields. No subprotocol or compression.
 
+## Browser credentials
+
+Use the [browser adapter](../../http3_browser/#open-a-websocket) for
+a credentialed profile. Only trusted adapters should call
+`client.authorized` with preselected cookie bytes. It validates the
+cookie before binding and calls `Upgrade.accept` once with the validated
+opening fields. A refusal ends the session before application delivery.
+The ordinary and interactive entries use an empty cookie and ignore
+response metadata.
+
 ## Application turns
 
 Implement [Application.react](application.omg) with no I/O authority.

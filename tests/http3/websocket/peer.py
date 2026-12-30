@@ -25,6 +25,8 @@ class Negotiation(H3Connection):
 
 
 class Peer(QuicConnectionProtocol):
+    pages = 0
+    attempts = 0
     http = None
     socket = None
     binary = b""
@@ -42,20 +44,34 @@ class Peer(QuicConnectionProtocol):
                 if SCENARIO == "browser" and (b":method", b"GET") in message.headers:
                     assert (b":path", b"/page") in message.headers
                     assert (b":authority", b"fixture.test:35461") in message.headers
+                    Peer.pages += 1
+                    expected = [b"other=private; token=opened"] if Peer.pages == 4 else []
+                    assert [value for name, value in message.headers if name == b"cookie"] == expected, message.headers
                     print("page", flush=True)
-                    self.http.send_headers(0, [(b":status", b"200"), (b"content-type", b"text/html")])
+                    self.http.send_headers(0, [(b":status", b"200"), (b"content-type", b"text/html"),
+                                               (b"set-cookie", b"token=seed; Path=/; Secure; HttpOnly"),
+                                               (b"set-cookie", b"other=private; Path=/page; Secure")])
                     self.http.send_data(0, b"page", end_stream=True)
                     self.transmit()
                     return
                 assert not message.stream_ended
+                Peer.attempts += 1
+                credentials = [(b"cookie", b"token=seed")] if SCENARIO == "browser" and Peer.attempts > 1 else []
                 assert message.headers == [
                     (b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"),
                     (b":authority", b"fixture.test:35461"), (b":path", b"/echo"),
                     (b"origin", b"https://fixture.test:35461"), (b"sec-websocket-version", b"13"),
-                ], message.headers
+                ] + credentials, message.headers
                 print("connect", flush=True)
                 self.socket = Connection(ConnectionType.SERVER)
                 headers = [(b":status", b"200")]
+                if SCENARIO == "browser":
+                    if Peer.attempts == 2:
+                        headers = [(b":status", b"302"), (b"location", b"/never")]
+                    if Peer.attempts == 3:
+                        headers.extend([(b"content-type", b"text/plain")] * 2)
+                    value = b"opened" if Peer.attempts == 4 else b"denied"
+                    headers.append((b"set-cookie", b"token=" + value + b"; Path=/; Secure; HttpOnly"))
                 if SCENARIO == "silent":
                     return
                 if SCENARIO == "redirect":
