@@ -2,6 +2,8 @@
 use {runtime}/kernel.omg;
 use {net}/channel.omg;
 use {packets}/page.omg;
+use {packets}/conversation.omg as rpc;
+use {net}/control.omg;
 use {network_dns_client}/client.omg as resolver;
 use {network_dns}/wire.omg as dns;
 use {network_http}/wire.omg as http;
@@ -20,6 +22,47 @@ public data Result [copy] {
     case Verified;
 }
 
+machine open(
+    g: @|kernel|::Gate,
+    rx: u64,
+    tx: u64,
+    end: u64
+) -> u64
+    blocks?
+{
+    let handle: u64 = match blocks? |rpc|::call_until(g, rx, tx, |control|::OPEN, 0, end) {
+        |control|::Result::Ready { flow } -> flow,
+        _ -> 0
+    };
+    handle
+}
+
+// Do not reuse the channel after an ambiguous reply. A new OPEN is
+// permitted only once the provider explicitly denies the retired handle.
+machine close(
+    g: @|kernel|::Gate,
+    rx: u64,
+    tx: u64,
+    flow: u64,
+    end: u64
+) -> bool8
+    blocks?
+{
+    let ok: bool8 = (blocks? |rpc|::call_until(g, rx, tx, |control|::CHECK, flow, end)) in |control|::Result::Ready && (blocks? |rpc|::call_until(
+        g,
+        rx,
+        tx,
+        |control|::CLOSE,
+        flow,
+        end
+    )) in |control|::Result::Ready && (blocks? |rpc|::call_until(g, rx, tx, |control|::CHECK, flow, end)) in |control|::Result::Denied;
+    match ok {
+        true -> |clock|::report(g, "Network closed flow denied\n"),
+        false -> {}
+    };
+    ok
+}
+
 public machine run(
     g: @|kernel|::Gate,
     rx: u64,
@@ -30,12 +73,14 @@ public machine run(
 {
     mutable t: |resolver|::Transaction;
     mutable m: |channel|::Message;
+    let flow: u64 = blocks? open(g, rx, tx, end);
     let now: u64 = |clock|::ticks(g);
     let id: u16 = (now & 65535) as u16;
     m.size = |resolver|::begin(@mutable t, @mutable m.bytes[..], "omega.invalid", id, |dns|::A, DNS, now, end);
     let generation: u64 = t.generation;
-    let sent: bool8 = m.size > 0 && (blocks? |page|::publish(g, tx, DNS, @m));
-    let received: bool8 = |resolver|::sent(@mutable t, generation, |clock|::ticks(g), sent) && sent && (blocks? |page|::take_until(g, rx, DNS, end, @mutable m));
+    let sent: bool8 = flow != 0 && m.size > 0 && (blocks? |page|::publish(g, tx, flow, @m));
+    let received: bool8 = |resolver|::sent(@mutable t, generation, |clock|::ticks(g), sent) && sent && (blocks? |page|::take_until(g, rx, flow, end, @mutable m))
+        && (blocks? close(g, rx, tx, flow, end));
     let n: u64 = m.size;
     let result: Result = match {
         !received || n > 1200 || !|resolver|::receive(@mutable t, DNS, |clock|::ticks(g), @m.bytes[..n]) -> Result::Failed,
@@ -49,7 +94,7 @@ public machine run(
                 },
                 true -> {
                     |clock|::report(g, "Network DNS A answer matched\n");
-                    blocks? request(g, rx, tx, end, address, "GET /stream HTTP/1.1\r\nHost: omega.invalid:18181\r\nConnection: close\r\n\r\n")
+                    blocks? request(g, rx, tx, end, flow, address, "GET /stream HTTP/1.1\r\nHost: omega.invalid:18181\r\nConnection: close\r\n\r\n")
                 }
             }
         }
@@ -62,6 +107,7 @@ machine request(
     rx: u64,
     tx: u64,
     end: u64,
+    previous: u64,
     address: u32,
     bytes: @[u8]
 ) -> Result
@@ -70,14 +116,21 @@ machine request(
     mutable m: |channel|::Message;
     |be|::put32(@mutable m.bytes[..], 0, address);
     m.size = 4 +| bytes.length;
-    let sent: bool8 = |slice|::copy_bytes_range(bytes, @mutable m.bytes[..], 0, 4, bytes.length) && (blocks? |page|::publish(g, tx, WEB, @m));
+    let flow: u64 = blocks? open(g, rx, tx, end);
+    let sent: bool8 = flow != 0 && flow != previous && |slice|::copy_bytes_range(bytes, @mutable m.bytes[..], 0, 4, bytes.length) && (blocks? |page|::publish(
+        g,
+        tx,
+        flow,
+        @m
+    ));
     mutable response: Response;
-    let complete: bool8 = sent && (blocks? receive(g, rx, tx, end, @mutable response, 64));
+    response.flow = flow;
+    let complete: bool8 = sent && (blocks? receive(g, rx, tx, end, @mutable response, 64)) && (blocks? close(g, rx, tx, flow, end));
     mutable record: [u64; 8];
     let result: Result = match {
         !complete || response.pages < 7 -> Result::Failed,
         (blocks? |kernel|::Kernel::ipc_receive_until(g, rx, @mutable record, end)) != 64 -> Result::Failed,
-        record[0] != WEB || record[1] != response.size || record[2] != response.pages -> Result::Failed,
+        record[0] != flow || record[1] != response.size || record[2] != response.pages -> Result::Failed,
         !valid(@response) -> {
             |clock|::report(g, "Network HTTP content refused\n");
             Result::BadBody
@@ -91,6 +144,7 @@ machine request(
 }
 
 data Response {
+    flow: u64;
     parser: |http|::Stream;
     bytes: [u8; 8448];
     size: u64;
@@ -109,7 +163,7 @@ machine receive(
     terminates by left
 {
     mutable m: |channel|::Message;
-    let got: bool8 = left > 0 && (blocks? |page|::take_until(g, rx, WEB, end, @mutable m));
+    let got: bool8 = left > 0 && (blocks? |page|::take_until(g, rx, response.flow, end, @mutable m));
     let size: u64 = response.size +| m.size;
     let ok: bool8 = got && m.size > 0 && m.size <= 1200 && size <= 8448 && |slice|::copy_bytes_range(
         @m.bytes[..],
@@ -125,7 +179,7 @@ machine receive(
     response.size = size;
     response.pages = response.pages +| 1;
     mutable ack: [u64; 8];
-    ack[0] = WEB;
+    ack[0] = response.flow;
     ack[1] = size;
     ack[2] = response.pages;
     let consumed: bool8 = ok && (state == |http|::SHORT || state == |http|::OK) && |kernel|::Kernel::send(g, tx, @ack, 64) == 64;
