@@ -1,0 +1,301 @@
+// Test-only single-request HTTP server, driven by Linux clients on the TAP.
+use device.omg;
+use {network_cathedral}/listener.omg as l;
+use {network_cathedral}/routed.omg as r;
+use {network_cathedral}/stream.omg as s;
+use {cathedral_network_wire}/ethernet.omg as d;
+use {network_neighbor}/frames.omg as f;
+use {network_routing}/table.omg as rt;
+use {network_internet}/address.omg as ip;
+use {network_http}/wire.omg as http;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/time/time_host.omg as clock;
+use {system}/console/console.omg;
+
+data Request {
+    owner: |l|::Handle;
+    bytes: [u8; 512];
+    used: u64;
+    parser: |http|::Stream;
+    replied: bool8;
+}
+
+data State {
+    ctx: |r|::Context;
+    listener: |l|::Listener;
+    peer: |ip|::IP;
+    requests: [Request; 4];
+    good: u64;
+    bad: u64;
+    invalid: u64;
+    large: u64;
+    ready: bool8;
+    reused: bool8;
+}
+
+public machine run(
+    fd: i32,
+    v6: bool8
+) -> i32
+    reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    |console|::Console::write_line("Exclusive omega-lab TAP ready");
+    mutable x: State;
+    let local: |ip|::IP = match v6 {
+        true -> |ip|::ipv6([32, 1, 13, 184, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        false -> |ip|::ipv4(0xc0000201)
+    };
+    x.peer = match v6 {
+        true -> |ip|::ipv6([32, 1, 13, 184, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+        false -> |ip|::ipv4(0xc0000202)
+    };
+    let bits: u8 = match v6 {
+        true -> 64,
+        false -> 24
+    };
+    let route: |rt|::Route = |rt|::Route {
+        id: 1,
+        scope: 11,
+        prefix: |rt|::network(local, bits),
+        bits: bits,
+        kind: |rt|::Kind::OnLink,
+        mtu: 1500,
+        ..
+    };
+    let link: |f|::Link = |f|::Link { local: local, mac: 0x020000000001, scope: 11 };
+    let policy: |l|::Policy = |l|::Policy {
+        link: link,
+        port: 18181,
+        per_peer: 3,
+        handshake_ms: 3000,
+        idle_ms: 4000,
+        expires: 18000,
+        selective: true
+    };
+    let valid: bool8 = (|rt|::put(@mutable x.ctx.routes, route, 0) in |rt|::Status::Added) && |l|::listen(@mutable x.listener, policy, 0);
+    blocks? |clock|::TimeHost::sleep(1000);
+    let status: i32 = match valid {
+        true -> blocks? drive(fd, @mutable x, |clock|::TimeHost::monotonic_ticks(), 18000),
+        false -> 11
+    };
+    |l|::stop(@mutable x.listener);
+    match status == 0 {
+        true -> |console|::Console::write_line("Five Linux connections, two GETs, malformed and oversized requests rejected, one expired, slot reused"),
+        false -> |console|::Console::write_line("Listener failed")
+    };
+    status
+}
+
+machine drive(
+    fd: i32,
+    x: @mutable State,
+    start: u64,
+    remaining: u64
+) -> i32
+    reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    let now: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
+    let status: i32 = match {
+        remaining == 0 || now >= 18000 -> 12,
+        !input(fd, x, now) -> 13,
+        !serve(x, now) -> 14,
+        !output(fd, x, now) -> 15,
+        x.listener.active != 0 || x.listener.serial < 5 -> 1,
+        x.listener.serial == 5 && x.listener.closed == 4 && x.listener.expired == 1 && x.listener.high_water == 3 && x.good == 2 && x.bad == 2 && x.invalid == 1 && x.large == 1 && x.reused ->
+            0,
+        _ -> 16
+    };
+    match status == 1 {
+        true -> blocks? |clock|::TimeHost::sleep(1),
+        false -> {}
+    };
+    transition {
+        status != 1 || remaining == 0 -> status,
+        _ -> blocks? drive(fd, x, start, remaining - 1)
+    }
+}
+
+machine input(
+    fd: i32,
+    x: @mutable State,
+    now: u64
+) -> bool8
+    reaches |device|::TestInterface
+{
+    mutable buf: [u8; 1515];
+    let length: i64 = |device|::Tap::read(fd, @mutable buf, 1515);
+    let ok: bool8 = match length >= 14 && length <= 1514 {
+        false -> true,
+        true -> {
+            mutable frame: |d|::Frame;
+            let n: u64 = length as u64;
+            _ = |slice|::copy_bytes_range(@buf[..], @mutable frame.bytes[..], 0, 0, n);
+            frame.size = n;
+            let reply: |f|::Frame = |f|::answer(x.listener.policy.link, @buf[..n]);
+            match reply.size > 0 && reply.size <= 86 {
+                true -> {
+                    _ = |slice|::copy_bytes_range(@reply.bytes[..], @mutable frame.bytes[..], 0, 0, reply.size);
+                    |device|::Tap::write(fd, @frame.bytes, reply.size) == (reply.size as i64)
+                },
+                false -> {
+                    // Deterministic, lab-only initial sequence numbers.
+                    let isn: u32 = 1000 + (((x.listener.serial & 65535) as u32) << 15);
+                    _ = |l|::input(@mutable x.ctx, @mutable x.listener, x.peer, @frame, isn, now, 30000);
+                    true
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine output(
+    fd: i32,
+    x: @mutable State,
+    now: u64
+) -> bool8
+    reaches |device|::TestInterface + |io|::StandardOutput
+{
+    mutable frame: |d|::Frame;
+    let state: |r|::Status = match x.ready {
+        false -> {
+            let e: |r|::Access = |l|::prime(@mutable x.ctx, @x.listener, x.peer, @mutable frame, now);
+            match e.status in |r|::Status::Ready {
+                true -> {
+                    |console|::Console::write_line("Accepting Linux clients");
+                    x.ready = true;
+                },
+                false -> {}
+            };
+            e.status
+        },
+        true -> {
+            let event: |s|::Event = |l|::poll(@mutable x.ctx, @mutable x.listener, @mutable frame, now);
+            event.status
+        }
+    };
+    let n: u64 = frame.size;
+    !(state in |r|::Status::Invalid) && (n == 0 || (n >= 14 && n <= 1514 && |device|::Tap::write(fd, @frame.bytes, n) == (n as i64)))
+}
+
+machine serve(
+    x: @mutable State,
+    now: u64
+) -> bool8 {
+    let h: |l|::Handle = |l|::accept(@mutable x.listener, now);
+    match h.generation != 0 && h.index < 4 {
+        true -> {
+            x.reused = x.reused || x.requests[h.index].owner.generation != 0;
+            mutable fresh: Request;
+            fresh.owner = h;
+            x.requests[h.index] = move fresh;
+        },
+        false -> {}
+    };
+    process(x, now, 4)
+
+    machine process(
+        x: @mutable State,
+        now: u64,
+        count: u64
+    ) -> bool8
+        requires count <= 4
+        terminates by count
+    {
+        let done: bool8 = match {
+            count == 0 -> true,
+            !request(x, count - 1, now) -> false,
+            _ -> process(x, now, count - 1)
+        };
+        done
+    }
+}
+
+machine request(
+    x: @mutable State,
+    i: u64,
+    now: u64
+) -> bool8
+    requires i < 4
+{
+    let h: |l|::Handle = x.requests[i].owner;
+    let view: |l|::Info = |l|::info(@x.listener, h, now);
+    let start: u64 = x.requests[i].used;
+    let ok: bool8 = match {
+        !view.valid || view.closing -> true,
+        x.requests[i].replied && view.eof -> |l|::close(@mutable x.listener, h, now),
+        x.requests[i].replied -> {
+            mutable extra: [u8; 512];
+            _ = |l|::read(@mutable x.listener, h, @mutable extra[..], now);
+            true
+        },
+        start >= 512 || (view.available == 0 && view.eof) -> reply(x, i, now, false),
+        view.available == 0 -> true,
+        _ -> {
+            let n: u64 = |l|::read(@mutable x.listener, h, @mutable x.requests[i].bytes[start..], now);
+            let end: u64 = start +| n;
+            match end > start && end <= 512 {
+                false -> false,
+                true -> {
+                    x.requests[i].used = end;
+                    let status: u8 = parse(@mutable x.requests[i], end);
+                    match {
+                        status == |http|::INVALID -> {
+                            x.invalid = x.invalid +| 1;
+                        },
+                        status == |http|::SHORT && end == 512 -> {
+                            x.large = x.large +| 1;
+                        },
+                        _ -> {}
+                    };
+                    match {
+                        status == |http|::SHORT && end < 512 -> true,
+                        status == |http|::OK && !x.requests[i].parser.message.is_response && x.requests[i].parser.message.consumed == end && end >= 4 && |slice|::bytes_equal(@x.requests[i].bytes[..4], "GET ") ->
+                            reply(x, i, now, true),
+                        _ -> reply(x, i, now, false)
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine reply(
+    x: @mutable State,
+    i: u64,
+    now: u64,
+    good: bool8
+) -> bool8
+    requires i < 4
+{
+    let message: @[u8] = match good {
+        true -> "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+        false -> "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBAD"
+    };
+    let n: u64 = |l|::write(@mutable x.listener, x.requests[i].owner, message, now);
+    x.requests[i].replied = true;
+    match good {
+        true -> {
+            x.good = x.good +| 1;
+        },
+        false -> {
+            x.bad = x.bad +| 1;
+        }
+    };
+    n == message.length
+}
+
+machine parse(
+    req: @mutable Request,
+    end: u64
+) -> u8
+    requires end <= 512
+{
+    |http|::feed(@mutable req.parser, @req.bytes[..end], false)
+}

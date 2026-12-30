@@ -1,0 +1,342 @@
+use listener.omg as l;
+use stream.omg as s;
+use routed.omg as r;
+use {cathedral_network_wire}/ethernet.omg as d;
+use {network_internet}/address.omg as ip;
+use {network_neighbor}/frames.omg as f;
+use {network_routing}/table.omg as rt;
+use {omega}/language/core/collections/slice.omg;
+
+public trait ListenerTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine station(
+    v6: bool8,
+    side: u8
+) -> |f|::Link {
+    let local: |ip|::IP = match v6 {
+        true -> |ip|::ipv6([32, 1, 13, 184, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, side]),
+        false -> |ip|::ipv4(0xc0000200 + (side as u32))
+    };
+    |f|::Link { scope: 11, local: local, mac: 0x020000000000 + (side as u64) }
+}
+
+machine setup(
+    ctx: @mutable |r|::Context,
+    t: @mutable |l|::Listener,
+    v6: bool8,
+    quota: u8
+)
+    crashes? Trap
+{
+    let here: |f|::Link = station(v6, 1);
+    let bits: u8 = match v6 {
+        true -> 64,
+        false -> 24
+    };
+    let route: |rt|::Route = |rt|::Route {
+        id: 1,
+        scope: 11,
+        prefix: |rt|::network(here.local, bits),
+        bits: bits,
+        kind: |rt|::Kind::OnLink,
+        mtu: 1500,
+        ..
+    };
+    let policy: |l|::Policy = |l|::Policy {
+        link: here,
+        port: 8080,
+        per_peer: quota,
+        idle_ms: 5000,
+        handshake_ms: 2000,
+        expires: 10000,
+        selective: true
+    };
+    check(|rt|::put(@mutable ctx.routes, route, 0) in |rt|::Status::Added);
+    check(|l|::listen(t, policy, 0) && !|l|::listen(t, policy, 0));
+}
+
+machine answer(
+    reply: |f|::Frame
+) -> |d|::Frame
+    crashes? Trap
+{
+    mutable packet: |d|::Frame;
+    check(reply.size > 0 && |slice|::copy_bytes_range(@reply.bytes[..], @mutable packet.bytes[..], 0, 0, reply.size));
+    packet.size = reply.size;
+    packet
+}
+
+machine prime(
+    ctx: @mutable |r|::Context,
+    t: @mutable |l|::Listener,
+    peer: |f|::Link
+)
+    crashes? Trap
+{
+    mutable packet: |d|::Frame;
+    let e: |r|::Access = |l|::prime(ctx, t, peer.local, @mutable packet, 0);
+    check((e.status in |r|::Status::Resolve) && packet.size > 0);
+    let reply: |d|::Frame = answer(|f|::answer(peer, @packet.bytes[..]));
+    check(|l|::input(ctx, t, peer.local, @reply, 0, 1, 30000) in |r|::Status::Confirmed);
+}
+
+machine syn(
+    ctx: @mutable |r|::Context,
+    t: @|l|::Listener,
+    client: @mutable |s|::Stream,
+    peer: |f|::Link,
+    port: u16,
+    now: u64
+) -> |d|::Frame
+    crashes? Trap
+{
+    let b: |r|::Binding = |r|::Binding {
+        link: peer,
+        peer: t.policy.link.local,
+        local_port: port,
+        remote_port: t.policy.port,
+        ..
+    };
+    check(|s|::open(client, b, (port as u32) +% ((now & 0xffffffff) as u32), false, true, now));
+    mutable packet: |d|::Frame;
+    let e: |s|::Event = |s|::poll(ctx, client, @mutable packet, now);
+    match e.status in |r|::Status::Resolve {
+        true -> {
+            let reply: |d|::Frame = answer(|f|::answer(t.policy.link, @packet.bytes[..]));
+            check(|s|::input(ctx, client, @reply, now, 30000) in |r|::Status::Confirmed);
+            _ = |s|::poll(ctx, client, @mutable packet, now);
+        },
+        false -> {}
+    };
+    check(packet.size > 0);
+    packet
+}
+
+machine connect(
+    ctx: @mutable |r|::Context,
+    t: @mutable |l|::Listener,
+    client: @mutable |s|::Stream,
+    peer: |f|::Link,
+    port: u16,
+    now: u64
+) -> |l|::Handle
+    crashes? Trap
+{
+    mutable packet: |d|::Frame = syn(ctx, t, client, peer, port, now);
+    check(|l|::input(ctx, t, peer.local, @packet, ((now & 0xffffffff) as u32) +% 400, now, 30000) in |r|::Status::Accepted);
+    let pending: |l|::Handle = |l|::accept(t, now);
+    check(pending.generation == 0);
+    let e: |s|::Event = |l|::poll(ctx, t, @mutable packet, now);
+    check((e.status in |r|::Status::Sent) && (|s|::input(ctx, client, @packet, now, 30000) in |r|::Status::Accepted));
+    let ack: |s|::Event = |s|::poll(ctx, client, @mutable packet, now);
+    check((ack.status in |r|::Status::Sent) && (|l|::input(ctx, t, peer.local, @packet, 0, now, 30000) in |r|::Status::Accepted));
+    let h: |l|::Handle = |l|::accept(t, now);
+    let info: |l|::Info = |l|::info(t, h, now);
+    let another: |l|::Handle = |l|::accept(t, now);
+    check(info.valid && info.port == port && |ip|::equal(info.peer, peer.local) && another.generation == 0);
+    h
+}
+
+machine test_concurrent()
+    satisfies ListenerTests::run
+{
+    mutable ctx: |r|::Context;
+    mutable t: |l|::Listener;
+    setup(@mutable ctx, @mutable t, false, 2);
+    let peer: |f|::Link = station(false, 2);
+    prime(@mutable ctx, @mutable t, peer);
+    mutable a: |s|::Stream;
+    mutable b: |s|::Stream;
+    let first: |l|::Handle = connect(@mutable ctx, @mutable t, @mutable a, peer, 44000, 10);
+    let second: |l|::Handle = connect(@mutable ctx, @mutable t, @mutable b, peer, 44001, 20);
+    mutable bytes: [u8; 4097];
+    check(t.active == 2 && |l|::write(@mutable t, first, @bytes[..], 21) == 4096 && |l|::write(@mutable t, first, "x", 21) == 0);
+    check(|l|::write(@mutable t, second, "x", 21) == 1);
+    mutable packet: |d|::Frame;
+    _ = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 22);
+    check(|d|::word(@packet, 36) == 44000);
+    _ = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 22);
+    check(|d|::word(@packet, 36) == 44001 && (|s|::input(@mutable ctx, @mutable b, @packet, 23, 30000) in |r|::Status::Accepted));
+    check(|s|::read(@mutable b, @mutable bytes[..], 23) == 1 && bytes[0] == 120);
+    check(|l|::discard(@mutable t, first) && !|l|::discard(@mutable t, first) && t.active == 1);
+    |l|::stop(@mutable t);
+    check(t.active == 0 && t.high_water == 2 && !|l|::close(@mutable t, second, 24));
+}
+
+machine test_admission()
+    satisfies ListenerTests::run
+{
+    mutable ctx: |r|::Context;
+    mutable t: |l|::Listener;
+    setup(@mutable ctx, @mutable t, true, 1);
+    let left: |f|::Link = station(true, 2);
+    let right: |f|::Link = station(true, 3);
+    prime(@mutable ctx, @mutable t, left);
+    prime(@mutable ctx, @mutable t, right);
+    mutable a: |s|::Stream;
+    mutable b: |s|::Stream;
+    mutable c: |s|::Stream;
+    let original: |d|::Frame = syn(@mutable ctx, @t, @mutable a, left, 44000, 10);
+    mutable packet: |d|::Frame = original;
+    packet.bytes[70] = packet.bytes[70] ^ 1;
+    check(|l|::input(@mutable ctx, @mutable t, left.local, @packet, 1, 10, 30000) in |r|::Status::Discarded);
+    packet = original;
+    packet.size = 74;
+    check(|l|::input(@mutable ctx, @mutable t, left.local, @packet, 1, 10, 30000) in |r|::Status::Discarded);
+    check(|l|::input(@mutable ctx, @mutable t, right.local, @original, 1, 10, 30000) in |r|::Status::Discarded);
+    check(t.active == 0 && t.serial == 0);
+    check(|l|::input(@mutable ctx, @mutable t, left.local, @original, 1, 10, 30000) in |r|::Status::Accepted);
+    let duplicate: |d|::Frame = syn(@mutable ctx, @t, @mutable b, left, 44001, 11);
+    check(|l|::input(@mutable ctx, @mutable t, left.local, @duplicate, 2, 11, 30000) in |r|::Status::Full);
+    let distinct: |d|::Frame = syn(@mutable ctx, @t, @mutable c, right, 44000, 25);
+    check(|l|::input(@mutable ctx, @mutable t, right.local, @distinct, 3, 25, 30000) in |r|::Status::Accepted);
+    check(t.active == 2 && t.serial == 2);
+    _ = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 25);
+    check(|d|::mac(@packet, 0) == left.mac);
+    _ = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 25);
+    check(|d|::mac(@packet, 0) == right.mac);
+    let idle: |s|::Event = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 25);
+    check(packet.size == 0 && idle.deadline == 1025);
+    _ = |l|::input(@mutable ctx, @mutable t, left.local, @original, 4, 2009, 30000);
+    _ = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 2010);
+    check(t.active == 1 && t.expired == 1 && t.serial == 2);
+    _ = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 2025);
+    check(t.active == 0 && t.expired == 2 && packet.size == 0);
+}
+
+machine test_reuse()
+    satisfies ListenerTests::run
+{
+    mutable ctx: |r|::Context;
+    mutable t: |l|::Listener;
+    setup(@mutable ctx, @mutable t, true, 2);
+    let peer: |f|::Link = station(true, 2);
+    prime(@mutable ctx, @mutable t, peer);
+    mutable a: |s|::Stream;
+    mutable b: |s|::Stream;
+    let old: |l|::Handle = connect(@mutable ctx, @mutable t, @mutable a, peer, 44000, 10);
+    check(|l|::write(@mutable t, old, "pending", 5009) == 7 && |l|::write(@mutable t, old, "x", 5010) == 0);
+    let fresh: |l|::Handle = connect(@mutable ctx, @mutable t, @mutable b, peer, 44000, 5010);
+    check(old.index == fresh.index && old.generation != fresh.generation && t.expired == 1 && t.active == 1);
+    mutable packet: |d|::Frame;
+    check(|s|::write(@mutable b, "abc", 5011) == 3);
+    _ = |s|::poll(@mutable ctx, @mutable b, @mutable packet, 5011);
+    check(|l|::input(@mutable ctx, @mutable t, peer.local, @packet, 0, 5011, 30000) in |r|::Status::Accepted);
+    mutable bytes: [u8; 8];
+    check(|l|::read(@mutable t, old, @mutable bytes[..], 5012) == 0 && !|l|::discard(@mutable t, old));
+    check(!|l|::close(@mutable t, old, 5012) && |l|::write(@mutable t, old, "x", 5012) == 0);
+    check(|l|::read(@mutable t, fresh, @mutable bytes[..], 5012) == 3 && |slice|::bytes_equal(@bytes[..3], "abc"));
+    check(|l|::close(@mutable t, fresh, 5013));
+    _ = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 5013);
+    check(packet.size == 74 && |d|::word(@packet, 56) == 44000);
+    let inactive: |s|::Event = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 10000);
+    check((inactive.status in |r|::Status::Inactive) && t.active == 0 && packet.size == 0);
+}
+
+machine test_capacity()
+    satisfies ListenerTests::run
+{
+    mutable ctx: |r|::Context;
+    mutable t: |l|::Listener;
+    check(!|l|::listen(@mutable t, |l|::Policy { .. }, 0));
+    setup(@mutable ctx, @mutable t, false, 4);
+    let left: |f|::Link = station(false, 2);
+    let right: |f|::Link = station(false, 3);
+    prime(@mutable ctx, @mutable t, left);
+    prime(@mutable ctx, @mutable t, right);
+    fill(@mutable ctx, @mutable t, left, 4);
+    mutable client: |s|::Stream;
+    mutable packet: |d|::Frame = syn(@mutable ctx, @t, @mutable client, right, 45000, 20);
+    check(|l|::input(@mutable ctx, @mutable t, right.local, @packet, 500, 20, 30000) in |r|::Status::Full);
+    check(t.active == 4 && t.serial == 4);
+    let invalid: |l|::Handle = |l|::Handle { index: 4, generation: 1 };
+    check(!|l|::close(@mutable t, invalid, 20) && !|l|::discard(@mutable t, invalid));
+    _ = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 2010);
+    check(t.active == 0 && t.expired == 4 && t.high_water == 4 && packet.size == 0);
+    let p: |l|::Policy = t.policy;
+    |l|::stop(@mutable t);
+    check(|l|::listen(@mutable t, p, 2011) && t.serial == 4);
+    |s|::discard(@mutable client);
+    t.serial = 0xffffffffffffffff;
+    packet = syn(@mutable ctx, @t, @mutable client, left, 45001, 2011);
+    check(|l|::input(@mutable ctx, @mutable t, left.local, @packet, 600, 2011, 30000) in |r|::Status::Full);
+
+    machine fill(
+        ctx: @mutable |r|::Context,
+        t: @mutable |l|::Listener,
+        peer: |f|::Link,
+        n: u16
+    )
+        crashes? Trap
+        requires n <= 4
+        terminates by n
+    {
+        match n > 0 {
+            true -> {
+                mutable client: |s|::Stream;
+                let packet: |d|::Frame = syn(ctx, t, @mutable client, peer, 44000 + n, 10);
+                check(|l|::input(ctx, t, peer.local, @packet, n as u32, 10, 30000) in |r|::Status::Accepted);
+            },
+            false -> {}
+        };
+        transition {
+            n == 0 -> {},
+            _ -> fill(ctx, t, peer, n - 1)
+        }
+    }
+}
+
+machine test_time_wait()
+    satisfies ListenerTests::run
+{
+    mutable ctx: |r|::Context;
+    mutable t: |l|::Listener;
+    setup(@mutable ctx, @mutable t, false, 2);
+    mutable policy: |l|::Policy = t.policy;
+    |l|::stop(@mutable t);
+    policy.expires = 0;
+    check(|l|::listen(@mutable t, policy, 0));
+    let peer: |f|::Link = station(false, 2);
+    prime(@mutable ctx, @mutable t, peer);
+    mutable a: |s|::Stream;
+    let h: |l|::Handle = connect(@mutable ctx, @mutable t, @mutable a, peer, 44000, 10);
+    check(|l|::close(@mutable t, h, 11));
+    mutable packet: |d|::Frame;
+    _ = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 11);
+    check(|s|::input(@mutable ctx, @mutable a, @packet, 12, 30000) in |r|::Status::Accepted);
+    check(|s|::close(@mutable a, 12));
+    _ = |s|::poll(@mutable ctx, @mutable a, @mutable packet, 12);
+    let fin: |d|::Frame = packet;
+    check(|l|::input(@mutable ctx, @mutable t, peer.local, @fin, 0, 13, 30000) in |r|::Status::Accepted);
+    _ = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 13);
+    check(packet.size == 54);
+    let waiting: |l|::Info = |l|::info(@t, h, 6000);
+    check(waiting.valid && waiting.eof && t.active == 1);
+    _ = |l|::input(@mutable ctx, @mutable t, peer.local, @fin, 0, 6001, 30000);
+    _ = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 6001);
+    check(packet.size == 54);
+    let retained: |l|::Info = |l|::info(@t, h, 120014);
+    check(retained.valid);
+    _ = |l|::poll(@mutable ctx, @mutable t, @mutable packet, 126001);
+    check(t.active == 0 && t.closed == 1 && t.expired == 0 && packet.size == 0);
+}

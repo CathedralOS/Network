@@ -1,5 +1,8 @@
 # Routed TCP against Linux
 
+See [the listener lab](listener.md) to run several Linux clients against
+the Omega server. The procedure below exercises the Omega client instead.
+
 This optional Linux x86-64 test puts the Omega stack on one side of a
 fresh TAP link and the Linux kernel on the other. The Omega program uses
 the Cathedral Ethernet Frame type, scoped routes, ARP or NDP, the windowed
