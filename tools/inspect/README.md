@@ -620,6 +620,31 @@ three distinct extension headers. Layer names and either-endpoint aliases
 are [display predicates](../../analysis/query/README.md#protocol-presence-and-either-endpoint).
 Use `--fields` for numeric projection names.
 
+## Filter or export Host, SNI and paths
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --where 'tls.handshake.extensions_server_name=="fixture.test"'
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --tsv http.host,http.request.uri.path --where 'http.request.uri.path!=/part'
+```
+
+These three fields have `sensitive:true` in `--filters`. A predicate
+can use them without exporting their contents. JSON Lines never emits
+them. Explicit TSV columns reveal the observed strings. Use this on
+authorized captures and protect the output and command history. Host
+names and paths may identify people or contain secrets.
+
+SNI is the visible ClientHello name. HTTP Host preserves an explicit
+port. Both compare with ASCII case folding. Path comparison is exact,
+with percent escapes preserved. Paths include the leading slash and
+exclude query strings and fragments. An absent field produces an empty
+cell. See [string predicates](../../analysis/query/README.md#sensitive-string-predicates)
+for quoting and equality rules.
+
+The TSV encoding uses `\xHH` byte escapes for whitespace, control and
+non-ASCII bytes, quotes, backslashes and a leading `=`, `+`, `-` or
+`@`. This keeps each value in a single cell. Oversize rows fail with
+exit 6. Treat decoded bytes as untrusted data.
+
 ## Query HTTP/1.1 across conversations
 
 ```sh
@@ -648,7 +673,7 @@ terminating blank line. `http.content_length` is the declared field
 when present. `http.body_length` counts payload bytes without chunk
 boundaries or trailers. `http.field_count` includes trailers. A HEAD
 response can declare a nonzero length while carrying no body. No raw
-URLs, fields, unknown method tokens or message bodies are exported.
+URLs, unknown method tokens or message bodies are exported. Host and path require the explicit TSV columns above.
 
 JSON Lines ends with `http_summary`. Check `pending` for requests
 without final responses, `unpaired` for responses lacking request
@@ -692,7 +717,7 @@ supported_versions entries. Use `tls.handshake.start_packet` and
 `tls.handshake.records` for a hello spanning multiple records. Status 1
 means parsed, 2 needs another record, 3 invalid, 4 limited, 5 another
 message. Later handshakes and encrypted contents are outside this view.
-No names, certificates, keys or raw payloads are exported.
+SNI requires an explicit TSV column. Certificates, keys and raw payloads are omitted.
 
 JSON Lines ends with an unfiltered `tls_summary` including the selected
 event count and per-direction outcomes. TSV emits selected rows only.

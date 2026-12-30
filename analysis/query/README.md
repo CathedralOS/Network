@@ -235,3 +235,18 @@ around a token are optional. Only the names in the catalog are valid.
 `other` groups unrecognized tokens. HTTP and TLS fields require different
 dissectors. A combined expression retains both scope bits so a single
 profile can reject the mismatch before reading input.
+
+## Sensitive string predicates
+
+Use `display.matches_strings` to bind the current event's Host or SNI
+and path. Supply an empty slice for a missing value. Bare names test
+presence. Equality and inequality compare the complete value. Missing
+fields fail either comparison. Host and SNI fold ASCII letters. Paths
+compare exact bytes, including percent escapes.
+
+Use double quotes to include logical operators or parentheses, for example
+`http.request.uri.path=="/p(x)&&q"`. Write a byte as `\xHH` with two
+hexadecimal digits. Use this form for quotes and backslashes. Empty
+literals, unmatched quotes, invalid escapes, ranges and membership sets
+are rejected. Multiple comparisons can be joined with `or`. String
+literals share a 1024-byte pool within the expression budget.
