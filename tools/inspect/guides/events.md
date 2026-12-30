@@ -15,6 +15,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Query HTTP/1.1 across conversations](#query-http11-across-conversations)
 - [Query server-sent events](#query-server-sent-events)
 - [Query cleartext HTTP/2 across conversations](#query-cleartext-http2-across-conversations)
+- [Follow concurrent HTTP/2 responses](#follow-concurrent-http2-responses)
 - [Query TLS across conversations](#query-tls-across-conversations)
 - [Query CONNECT and TLS](#query-connect-and-tls)
 - [Query DNS over TCP across conversations](#query-dns-over-tcp-across-conversations)
@@ -288,6 +289,45 @@ joined compressed header block must fit 16 KiB. An exhausted budget
 causes exit 4. The JSON summary counts all frames and header blocks
 before filtering. For complete TCP reassembly and validated response
 bodies use [HTTP/2 object export](objects.md#http2-response-objects).
+
+### Follow concurrent HTTP/2 responses
+
+```sh
+gzip -dc tests/differential/http2-timing.pcap.gz >build/timing.pcap
+build/inspect/inspect build/timing.pcap --decode http2 38082 --tsv http2.streamid,http2.request_in,http2.request_number,http2.time --where http2.time
+build/inspect/inspect build/timing.pcap --decode http2 38082 --tsv http2.streamid,http2.request_in,http2.response_headers_in,http2.response_bytes,http2.elapsed --where 'http2.complete=true || http2.reset=true'
+```
+
+In the sample, packet 24 carries responses for streams 3 and 5. Both
+end with trailing HEADERS. The client cancels stream 1 in packet 26.
+`http2.request_in` identifies the packet that completed the request's
+opening HEADERS frame. For stream 5 this is packet 18, even though
+CONTINUATION in packet 20 completes the block. Use `http2.request_number`
+to distinguish frames within a packet. A matching final status supplies
+`http2.response_headers_in` and `http2.response_number`. Those links
+continue through DATA, trailers and resets. `http2.response_bytes`
+accumulates unpadded DATA.
+
+* `http2.time` appears once on the final status. It measures from the
+  request's opening HEADERS packet to the response's opening HEADERS packet.
+* `http2.elapsed` measures from that request to each linked event's
+  completion packet. Filter on `http2.complete=true` to time END_STREAM,
+  or `http2.reset=true` to time cancellation.
+* Both durations use seconds. The corresponding `_ticks` columns preserve
+  the original capture units. Missing clocks omit the affected duration.
+  A reversed clock sets `http2.time_reversed`.
+* `http2.unmatched` indicates a missing request. Invalid sequences set
+  `http2.sequence_invalid`. Gaps and capacity omissions can instead
+  yield `http2.history_lost`.
+
+The [observer](../../../analysis/streams/h2_exchanges.omg) tracks up to
+64 pending client streams per connection. Extra requests cause exit 4
+without displacing earlier requests. The summary reports accepted
+requests, matched final responses, completed and pending streams, matched
+resets, correlation errors and capacity omissions before filtering.
+Completion records END_STREAM on a linked response. Use the
+[object catalog](objects.md#http2-response-objects) to validate and export
+a body. Push promises and even-numbered streams have no request links.
 
 ## Query TLS across conversations
 

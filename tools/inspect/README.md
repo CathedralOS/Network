@@ -30,13 +30,14 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Save entire TCP flows matching a packet or application event | `--tcp --capture-flows` or `--decode NAME PORT --capture-flows` | [Whole flows](guides/captures.md#save-whole-flows-matching-an-event) |
 | Save packets matching a TCP or application filter | `--tcp --capture` or `--decode NAME PORT --capture` | [Event subsets](guides/captures.md#save-packets-that-complete-matching-events) |
 | Read packet trees in another program | `--tree --protobuf` | [Packet schema and checks](guides/protobuf.md#packet-trees) |
+| Locate packet problems | `--expert` | [Packet diagnostics](guides/packets.md#packet-diagnostics) |
 | Trace protocol spans or reconstruct fragments | `--tree`, `--reassemble` | [Packets](guides/packets.md) |
 | Match addresses, bytes and field comparisons, or export columns | `--where`, `--tsv` | [Filters and fields](guides/filters.md) |
 | Export captured bytes for a frame or transport payload | `--tsv frame.bytes`, `--tsv tcp.payload`, `--tsv udp.payload` | [Hexadecimal bytes](guides/filters.md#export-captured-bytes) |
 | Count packets, endpoints or values | `--stats`, `--interval`, `--endpoints`, `--dns`, `--values` | [Statistics](guides/statistics.md) |
 | Sum up to four numeric fields on one clock | `--interval SECONDS --sum FIELD,...` | [Traffic measures](guides/intervals.md) |
 | Count selected events and completing packets over time | `--decode NAME PORT --interval SECONDS` or `--tcp --interval SECONDS` | [Event intervals](guides/intervals.md#event-intervals) |
-| Measure HTTP or DNS response times | `--decode NAME PORT --latency` or `--dns --latency` | [Response latency](guides/statistics.md#response-latency) |
+| Measure HTTP, MQTT or DNS response times | `--decode NAME PORT --latency` or `--dns --latency` | [Response latency](guides/statistics.md#response-latency) |
 | Find slow ACKs, closed receive windows or sequence gaps | `--tcp [--latency]` or `--decode tcp PORT` | [TCP segments across conversations](guides/tcp.md#tcp-segments-across-conversations) |
 | Export selected TCP and UDP conversations to another program | `--conversations --protobuf` | [Binary schema and reader contract](guides/protobuf.md) |
 | Measure TCP opening times across connections | `--conversations --latency` | [Initial RTT](guides/tcp.md#initial-round-trip-time) |

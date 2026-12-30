@@ -8,6 +8,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | Command or event | First decision | Next owner |
 | --- | --- | --- |
 | `--fields` or `--filters` | `dispatch` skips opening a capture | [Packet field IDs](../../../analysis/packet/inspect.omg) or [filter catalog](catalog.omg) |
+| `--expert` | `emit` diagnoses selected packets | [Findings](../../../analysis/packet/expert.omg) and [JSON rows](expert.omg) |
 | `--compare` | `compare` checks the second path | [Paired reads and differences](comparison.omg) |
 | `--decode` | `decode` checks the protocol and port | [Stream dispatch](events.omg) and [event adapters](events/README.md) |
 | `--tcp` or `--decode tcp PORT` | [Allocate per-conversation histories](events.omg) | [Segment fields](events/tcp.omg) from [sequence and window evidence](../../../analysis/tcp/sequence.omg) |

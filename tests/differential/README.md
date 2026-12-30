@@ -724,6 +724,24 @@ binary resolution. A separate fixture has an untimed packet and a
 timestamp at 56.5029296875 seconds. Check its exact value independently
 because TShark's `frame.time_epoch` exports nine fractional digits.
 
+## HTTP/2 response timing
+
+[http2-timing.mk](http2-timing.mk) replays a [private loopback
+exchange](http2-timing.pcap.gz) with nghttpd. The client opens stream 1,
+fetches two small files on streams 3 and 5 and cancels stream 1. A
+CONTINUATION finishes the last request. Both responses have trailing
+HEADERS. [The reference](http2-times.jq) selects final status fields
+from the full TShark frame tree, keeping responses in a shared packet
+separate. Compare request packet IDs and response times exactly. This
+also runs on the large nghttp peer transfer below, where the second
+response completes first.
+
+Run `make -f tests/differential/http2-timing.mk offline` or use the
+`live` target with nghttpd, iproute2, libpcap and Linux user and network
+namespaces. Offline mutations remove a request, reverse timestamps and
+reuse a stream ID. They check that affected streams lose the appropriate
+links while independent exchanges remain visible.
+
 ## HTTP/2 object integrity
 
 [http2-objects.mk](http2-objects.mk) checks both multiplexed responses
@@ -905,3 +923,14 @@ The transport headers are synthetic. The tests establish field and
 offset behavior. They exercise no live service. The
 `--dns` unicast transaction view skips these packets because unsolicited
 announcements and multiple responders do not follow its matching rules.
+
+### Packet diagnostics
+
+Run `make -f tests/differential/Makefile expert`. The [checks](expert.mk)
+match four failed checksums with TShark expert items, four ICMP errors
+using the outermost type and code, a DNS name error and both zero windows
+in the stalled TCP capture. TShark 4.4.19 marks all 169 checksums in that
+capture partial. Compare packet numbers when the reference exposes
+`tcp.checksum.partial`. The local test always checks the count. The check
+also cuts a PCAPNG record and verifies an empty selection, multiple
+findings per packet, file offsets and totals. Severity is local policy.
