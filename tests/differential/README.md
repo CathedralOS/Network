@@ -9,8 +9,8 @@ and the normalized rows are saved in `build/differential`.
 For each row, compare packet number, timestamp, captured and original lengths
 and the complete set of [mapped numeric fields](fields.tsv). Preserve wire
 order for repeated fields. Missing and unexpected fields fail the comparison.
-The fixture coverage check requires every mapped name to occur. These 57
-rows exercised 150 names locally.
+The fixture coverage check requires every mapped name to occur. These 61
+rows exercised 164 names locally.
 
 | Source | Transformations | Rows |
 | --- | --- | ---: |
@@ -22,6 +22,7 @@ rows exercised 150 names locally.
 | [IPv6 extensions](ipv6-options.pcap) | Routing, atomic Fragment and Authentication headers | 3 |
 | [DNS responses](dns-answers.pcap) | CNAME, A and AAAA answers plus a name error | 2 |
 | [NTPv4](ntp.pcap) | Client request and server response with matching origin timestamp | 2 |
+| [STUN Binding](stun.pcap) | Request with fingerprint, IPv4 and IPv6 mappings, error | 4 |
 
 The mixed Ethernet PCAP uses independently constructed synthetic frames.
 No Omega writer or dissector produced its bytes. Checksums were calculated
@@ -65,7 +66,7 @@ Frame metadata checks compare selections by interface, number, original
 and captured length over mixed links and truncation on shortened DNS frames.
 
 The [tree check](tree.jq) compares offsets and lengths from TShark's
-`jsonraw` representation on the same 57 synthetic rows. For the comparison,
+`jsonraw` representation on the same 61 synthetic rows. For the comparison,
 IPv6 extension header lengths are added to the base header size. Ethernet,
 VLAN, IP, TCP and UDP use header spans. ARP, DHCP, DNS and ICMP use complete
 observed spans. The check also validates containment, parent links and exact
@@ -86,7 +87,7 @@ TShark's SLL layer, and both BSD versions to its NULL layer.
 The [statistics check](statistics.jq) compares frame and byte totals,
 length extrema, truncation, size bins and checksum mismatches against the
 independent TShark field observations. It checks protocol paths and frame
-counts and bytes against `-z io,phs` on the same twelve inputs. The common
+counts and bytes against `-z io,phs` on the same thirteen inputs. The common
 hierarchy omits IPv6 extensions, DNS subfields, zero-byte speculative
 layers and TShark's data and diagnostic leaves. It combines the two SLL
 versions and the two BSD loopback link types.
@@ -223,3 +224,13 @@ fixed-point numbers and timestamps. The reference normalizer keeps both
 captured lengths and layer offsets as for the other fixtures. A separate
 TSV comparison selects the stratum-2 server response via protocol
 presence, mode and stratum.
+
+The four STUN messages were assembled independently in Ethernet/IPv4 UDP
+frames. The common transaction ID and isolated XOR-MAPPED-ADDRESS vectors
+come from RFC 5769 sections 2.2 and 2.3, with outer lengths adjusted. The
+request fingerprint 0xfdf6ae02 uses the gzip CRC of the 20-byte header
+XOR 0x5354554e. The last packet has error 420. TShark provides the
+decoded addresses and port while the wire bytes remain masked. Compare
+both address families by value and by CIDR filters. The mapped IPv6
+fixture has eight nonzero groups and the reference check requires that
+shape. These four packets test individual observations, not pairing.

@@ -531,3 +531,12 @@ build/inspect/inspect tests/differential/ntp.pcap --tsv ntp.stratum,ntp.transmit
 
 For another protocol, see the [UDP extension interface](../../analysis/dissector/)
 and its independent private decoder example. The CLI loads no external code.
+
+The [STUN extension](../../analysis/stun/) recognizes UDP port 3478 with
+a modern STUN header. Query decoded address values even though their
+evidence spans point to the encoded bytes. Use `stun.fingerprint_valid`
+for the framing check only. It conveys no sender authentication.
+
+```sh
+build/inspect/inspect tests/differential/stun.pcap --tsv stun.mapped.port --where 'stun.mapped.ipv4=192.0.2.0/24 || stun.mapped.ipv6=2001:db8::/32'
+```
