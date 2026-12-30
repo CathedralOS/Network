@@ -2,7 +2,7 @@
 
 This optional integration check never opens a host capture interface. The
 guest receives no network adapter, shared filesystem, host sockets or disk.
-An initramfs runs the two Omega executables, libpcap and a BusyBox loopback
+An initramfs runs three Omega executables, libpcap and a BusyBox loopback
 echo peer. Only synthetic TCP traffic on guest port 58322 is in scope.
 The PCAP is carried out on the virtual serial console. The test requires
 no KVM device or host raw socket permissions.
@@ -30,3 +30,10 @@ Packet counts and ephemeral ports can vary. The check requires a successful
 capture with both payloads, the expected conversation and independent
 agreement from TShark and inspect on the returned bytes. The cloud host
 itself denied live capture. The successful run used only guest loopback.
+
+The guest runs capture, [segments](../../tools/segments/) and inspect
+concurrently over named pipes. A second copy of the input is retained
+for verification. Rotation publishes a file every two packets. Joining
+the five resulting files reproduced all 882 original PCAP bytes in one
+run with the kernel above. Both the guest and the host check the returned
+data. The serial console exports only the guest's synthetic capture.

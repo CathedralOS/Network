@@ -98,3 +98,31 @@ No warmup or cache eviction. RSS is GNU time's peak in KiB.
 
 TShark runs a much larger dissector set and tracks connection state.
 These results apply to this specific stateless query and synthetic load.
+
+## Rotating and joining 128 files
+
+Run `make -f benchmarks/capture/Makefile series` on Linux x86-64 with GNU
+time, jq and mergecap. Allow about 400 MiB free. This uses the mixed PCAP
+above, rotates every 7936 packets and checks the simultaneous stream against
+the original. It replays all 128 files three times using each tool. Every
+output must be byte-identical to the original. A final replay through inspect
+must produce exactly the same 327,680 selected rows as single-file input.
+
+One shared-worker run with Wireshark 4.4.19, unsorted file order and no
+cache control yielded these values. The split step took 1.55 seconds and
+1024 KiB peak RSS, including concurrent delivery to a byte comparison. The
+table times file reconstruction alone. Input creation, comparison and final
+inspection are outside the timed commands.
+
+| Run | Tool | Wall s | User s | System s | Peak KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | segments join | 1.64 | 0.03 | 0.54 | 1024 |
+| 1 | mergecap -a | 0.75 | 0.16 | 0.15 | 226368 |
+| 2 | segments join | 0.10 | 0.01 | 0.06 | 1024 |
+| 2 | mergecap -a | 0.56 | 0.20 | 0.19 | 226352 |
+| 3 | segments join | 0.61 | 0.02 | 0.24 | 1024 |
+| 3 | mergecap -a | 0.77 | 0.16 | 0.18 | 226204 |
+
+These timings vary widely. [segments join](../../tools/segments/) handles
+only classic PCAP inputs with identical global headers and reads one file
+at a time. Mergecap supports additional formats and merge policies.

@@ -81,3 +81,33 @@ one-packet live capture on port 58322 with output discarded. The development
 environment returned permission denied with zero bytes emitted. Successful
 live delivery has not been verified there. No live access is attempted by
 the default check.
+
+## Rotation and pressure
+
+Pipe stdout through [segments](../segments/) for bounded packet and byte
+rotation, concurrent inspection, then ordered multi-file replay. The
+[isolated guest](../../tests/guest/) verifies this route with a loopback
+TCP conversation. Use separate stderr logs and enable shell pipefail.
+
+The final statistics include `stop` (EOF, packet limit, deadline, error
+or work limit), `idle_polls`, `rejected` by the user-space filter,
+`failed_packets` during output and `late_reads` returned at or beyond
+the deadline before filtering. For completed reads,
+`examined = written + rejected + failed_packets`. Live kernel filtering
+can discard other traffic before any user-space accounting. The kernel
+receive counter has platform-specific semantics. Never infer lost packets
+by subtracting the written count.
+
+`dump_ticks` and `longest_dump_ticks` measure total and maximum elapsed
+monotonic ticks for dumping and flushing each packet.
+`ticks_per_second` supplies the scale. `dumps_ge_10ms` counts calls
+lasting at least 10 ms, including scheduling delays. These counters
+indicate potential backpressure. They do not prove loss or identify a
+single cause. The writer checks both flush errors and the stream's sticky
+error flag. A broken pipe can terminate a process before final statistics.
+
+The optional `make -f tools/capture/Makefile pressure` delays an offline
+pipe reader for 200 ms. It assumes the Linux pipe buffers less than the
+roughly 300 KiB written during the test. One local run forwarded 4096
+packets unchanged, counted one slow dump, and recorded 234 ms for the
+longest dump. The test requires one slow dump and a byte-exact prefix.

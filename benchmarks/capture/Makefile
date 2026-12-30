@@ -82,8 +82,8 @@ compare: programs
 # Repeat a real HTTP/2 exchange plus synthetic Ethernet cases. Keep the
 # original 24-byte PCAP header once and double only the complete records.
 MERGECAP ?= mergecap
-.PHONY: mixed
-mixed: programs
+.PHONY: mixed mixed-input series
+mixed-input: programs
 	$(MERGECAP) -a -F pcap -w build/seed.pcap tools/inspect/fixtures/http2.pcap tests/differential/{mixed,dns-answers}.pcap
 	head -c 24 build/seed.pcap >build/mixed.pcap
 	tail -c +25 build/seed.pcap >build/records
@@ -92,6 +92,8 @@ mixed: programs
 	done
 	cat build/records >>build/mixed.pcap
 	unlink build/records
+
+mixed: mixed-input
 	@for run in {1..3}; do \
 	  timeout 240 $(TIME) -f '%e %U %S %M' -o build/inspect-$$run.time build/inspect/inspect build/mixed.pcap --tsv tcp.src_port,udp.dst_port --where 'tcp.dst_port=38082 || dns.id' </dev/null >build/inspect.tsv; \
 	  printf 'inspect '; cat build/inspect-$$run.time; \
@@ -100,3 +102,25 @@ mixed: programs
 	  test "$$(wc -l <build/tshark.tsv)" = 327680; \
 	  awk -F'\t' 'BEGIN {OFS="\t"} {if ($$1 == 1 && NR > 1) offset += 31744; $$1 += offset; print}' build/tshark.tsv | cmp - <(tail -n +2 build/inspect.tsv); \
 	done
+
+# Split 1,015,808 packets into exactly 128 files, then reconstruct the input.
+# Compare with file-order mergecap using an identical classic PCAP header.
+series: mixed-input
+	$(MAKE) -f tools/segments/Makefile build
+	@dir=$$(mktemp -d build/series.XXXXXX); echo "recordings $$dir"; \
+	  timeout 120 $(TIME) -f 'split %e %U %S %M' -o build/split.time \
+	    build/segments/segments split "$$dir" 7936 1048576 128 <build/mixed.pcap 2>build/split.stats | cmp - build/mixed.pcap; \
+	  cat build/split.time; jq -e '.published==128 and .packets==1015808' build/split.stats; \
+	  for run in {1..3}; do \
+	    timeout 120 $(TIME) -f 'join %e %U %S %M' -o build/join-$$run.time \
+	      build/segments/segments join "$$dir"/*.pcap >build/joined.pcap 2>build/join.stats; \
+	    cat build/join-$$run.time; cmp build/mixed.pcap build/joined.pcap; \
+	    timeout 120 $(TIME) -f 'mergecap %e %U %S %M' -o build/mergecap-$$run.time \
+	      $(MERGECAP) -a -F pcap -w build/joined.pcap "$$dir"/*.pcap; \
+	    cat build/mergecap-$$run.time; cmp build/mixed.pcap build/joined.pcap; \
+	  done; \
+	  jq -e '.inputs==128 and .packets==1015808' build/join.stats; \
+	  timeout 120 build/segments/segments join "$$dir"/*.pcap 2>build/ordered.stats | \
+	    $(INSPECT) /dev/stdin --tsv tcp.src_port,udp.dst_port --where 'tcp.dst_port=38082 || dns.id' >build/joined.tsv; \
+	  test "$$(wc -l <build/joined.tsv)" = 327681; \
+	  $(INSPECT) build/mixed.pcap --tsv tcp.src_port,udp.dst_port --where 'tcp.dst_port=38082 || dns.id' | cmp - build/joined.tsv
