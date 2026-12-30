@@ -151,7 +151,14 @@ both contributors, packets 5 and 6.
 
 Each PCAPNG interface has a separate bounded table with up to four pending
 datagrams. VLAN depth and IDs separate observation scopes. A datagram can
-hold at most 64 payload spans totaling 4096 bytes and a 256-byte header.
+hold at most 64 payload spans and a 256-byte reconstructed header.
+The [full profile](../../../stack/reassembly/README.md#choose-a-buffer-size)
+supports up to 65,535 bytes for IPv4 including its header or 65,575
+bytes for IPv6 including its fixed header. Per-protocol limits still
+apply once the datagram is complete. The inspector reserves about
+10.5 MiB for 32 interface tables only when reassembly is active.
+The tables live off the stack. Compare both address families with
+TShark using `make -f tests/differential/Makefile large-datagrams`.
 Expiry is 60 seconds from first arrival. Within each section and interface
 the clock uses elapsed capture time in whole milliseconds relative to its
 first timestamp. Constant interface offsets cancel. Backward timestamps and

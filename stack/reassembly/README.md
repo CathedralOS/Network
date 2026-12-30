@@ -32,6 +32,28 @@ by `first_record` supplies the IP prefix. IPv4 length, flags, offset and
 checksum, IPv6 payload length and predecessor Next Header, and congestion
 marking can be derived. Preserve original frames for byte-exact evidence.
 
+## Choose a buffer size
+
+The existing `Table`, `advance`, `insert` and `earliest_record` API
+keeps four slots with 4,096 payload bytes each. `Table` and `Flow`
+are transparent aliases for the same layouts at that size. For larger
+datagrams choose `FullTable`, `advance_full`, `insert_full` and
+`earliest_record_full`. The full profile reserves four 65,535-byte
+payloads and a separate output buffer. Budget about 334 KiB including
+headers and source spans on x86-64. The caller owns this memory.
+
+The maximum IPv4 packet occupies 65,535 bytes **including** its header.
+The maximum IPv6 packet here occupies 65,575 bytes including the fixed
+40-byte header. IPv4 options and IPv6 extension headers before Fragment
+reduce the allowed data. A larger prefix arriving after a high-offset
+tail can invalidate an otherwise plausible datagram. Both profiles
+check this before publication. Jumbograms are unsupported.
+
+The [inspector](../../tools/inspect/guides/packets.md) selects the full
+profile for `--reassemble`. The [TShark comparison](../../tests/differential/large-datagrams.mk)
+checks maximum sizes, reversed fragment order, original record identities
+and refusal when the span budget is exceeded.
+
 ## Policy and limits
 
 - RFC 791 keys include scope, IPv4 addresses, protocol and ID. IPv4 header
@@ -51,7 +73,8 @@ marking can be derived. Preserve original frames for byte-exact evidence.
   rejection, plus the earliest record, counts and known first fragment.
   No ICMP error is sent. A caller can decide how to handle loss.
 - Four flows, two per scoped source, at most 64 disjoint fragments,
-  4096 payload bytes and 256 reconstructed header bytes per flow. LIMIT
+  the selected payload budget and 256 reconstructed header bytes per flow.
+  LIMIT
   reports exhausted resources without evicting unrelated packets. SHORT
   input contributes no bytes. INVALID covers contradictory ends, mixed
   Not-ECT and ECN-capable fragments and structural errors. Any accepted
