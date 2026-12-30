@@ -13,7 +13,7 @@ prepare:
 	    *) exit 1;;
 	esac
 	# Reuse the original stylesheet, two badges and large poster.
-	MODE=gallery make --no-print-directory -f "$$NETWORK/examples/gallery/peer.mk" prepare
+	make --no-print-directory -f "$$NETWORK/examples/gallery/peer.mk" prepare MODE=gallery
 	: >"site/$$MODE"
 	for port in 41910 41911; do
 	    if test "$$port" = 41910; then root=cards; badge=1
