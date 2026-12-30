@@ -8,6 +8,25 @@ cached bodies when credentials change. [slots.omg](slots.omg) handles
 lookup, revalidation and replacement. [model.omg](model.omg) describes
 the state cleared by `revoke` and the page returned to the caller.
 
+For an approved CONNECT proxy, start at [proxy.pages](proxy.omg).
+It takes a separate private Profile, credential mode, proxy grant,
+requested proxy origin, partition, HTTPS origin grant, trust file,
+total milliseconds and one to eight page slots. Use a numeric HTTP
+proxy from trusted configuration. The proxy sees the destination name
+and port, performs any origin DNS lookup and controls address selection.
+See the [trust boundary](../http/#explicit-http-connect-proxy).
+
+The first valid proxy binds that profile. Keep the profile private
+and call only `proxy.pages` and `proxy.revoke` on it. Never pass
+its contained browser to a direct transport. Start over after changing
+proxy, partition, origin, login or trust. The [same ordered page
+driver](browser.omg) checks the entire group and updates cookies and
+HSTS between pages. A redirect or closed tunnel stops the sequence.
+Inspect each result before use. This API has no automatic redirect,
+subresource loading or shared connection between independent calls.
+The [example](../../tests/proxy/pages.omg) checks a two-page visit
+and refusal paths with tinyproxy and nginx.
+
 Build the Linux x86-64 application in tests/navigation for a complete
 caller. This optional service combines the IDNA, public suffix, cookie,
 redirect and private cache policies with the hosted HTTPS provider.

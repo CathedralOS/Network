@@ -21,13 +21,16 @@ check:
 	  $(NGINX_BIN) -p "$$PWD/" -c origin.conf -e stderr & origin=$$!; \
 	  $(TINYPROXY) -d -c "$$PWD/tinyproxy.conf" >startup.log 2>&1 & proxy=$$!; \
 	  sleep .4; kill -0 "$$origin"; kill -0 "$$proxy" || { cat startup.log; exit 1; }; \
-	  code=0; NO_PROXY='*' no_proxy='*' https_proxy=http://127.0.0.1:30665 timeout 30 $(TRACE) ../proxy "$$PWD/ca.pem" </dev/null || code=$$?; \
+	  code=0; G_DEBUG=fatal-warnings NO_PROXY='*' no_proxy='*' https_proxy=http://127.0.0.1:30665 timeout 30 $(TRACE) ../proxy "$$PWD/ca.pem" </dev/null || code=$$?; \
 	  grep -Eo 'CONNECT 127[.]0[.]0[.]2:[0-9]+' proxy.log >routes.txt; \
 	  diff -u connect.txt routes.txt; diff -u origin.txt observed.log; exit "$$code"
 
 .PHONY: trace
-trace: TRACE = strace -f -o ../connect.log -e trace=connect
+trace: TRACE = strace -f -s 4096 -o ../connect.log -e trace=connect,close,sendmsg,sendto,writev
 trace: check
-	test "$$(grep -c 'sa_family=AF_INET' build/proxy/connect.log)" = 6
-	test "$$(grep -c 'sin_port=htons(30660).*inet_addr("127.0.0.1")' build/proxy/connect.log)" = 5
+	test "$$(grep -c 'sa_family=AF_INET' build/proxy/connect.log)" = 10
+	test "$$(grep -c 'sin_port=htons(30660).*inet_addr("127.0.0.1")' build/proxy/connect.log)" = 9
 	test "$$(grep -c 'sin_port=htons(30664).*inet_addr("127.0.0.1")' build/proxy/connect.log)" = 1
+	test "$$(grep -c 'CONNECT 127' build/proxy/connect.log)" = 9
+	! grep -iE 'Cookie:|Authorization:' build/proxy/connect.log
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 10) }' build/proxy/connect.log
