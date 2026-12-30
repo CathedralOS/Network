@@ -15,7 +15,7 @@ check quic:
 	timeout 180 $(OMEGA) build $(BUILD_PROFILE) --build-dir build/$(BINARY) tests/validated_https/build.omg </dev/null
 	@umask 077; d=$$(mktemp -d "$$PWD/build/$(BINARY)/peer.XXXXXXXX"); peers=(); \
 	  cleanup() { for pid in "$${peers[@]}"; do kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; done; rm -rf "$$d"; }; \
-	  trap cleanup EXIT; cp tests/dnssec/unbound.conf tests/validated_https/$(PEER_PREFIX){peer.conf,expected.txt,questions.txt} "$$d"; \
+	  trap cleanup EXIT; cp tests/validated_https/groups.awk tests/dnssec/unbound.conf tests/validated_https/$(PEER_PREFIX){peer.conf,expected.txt,questions.txt} "$$d"; \
 	  cat tests/dnssec/zone tests/validated_https/records >"$$d/zone"; cd "$$d"; \
 	  key=$$(ldns-keygen -a ECDSAP256SHA256 -k signed.example.net.); \
 	  ldns-signzone zone "$$key"; ldns-verify-zone zone.signed; \
@@ -39,6 +39,7 @@ check quic:
 	  code=0; G_DEBUG=fatal-warnings timeout 35 $(TRACE) ../$(BINARY) "$$PWD/ca.pem" "$$PWD/$$key.key" "$$PWD/other.pem" </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then cat observed.log unbound.log; exit "$$code"; fi; \
 	  kill "$${peers[0]}"; wait "$${peers[0]}"; unset 'peers[0]'; \
+	  awk -f groups.awk groups.log || { cat groups.log; exit 1; }; \
 	  if [[ -n "$(PEER_PREFIX)" ]]; then LC_ALL=C sort -o observed.log observed.log; fi; \
 	  diff -u $(PEER_PREFIX)expected.txt observed.log; \
 	  sed -n 's/^.* info: \(.* IN\)$$/\1/p' unbound.log | LC_ALL=C sort | uniq -c | awk '{print $$1,$$2,$$3,$$4,$$5}' | diff -u $(PEER_PREFIX)questions.txt -
@@ -58,9 +59,9 @@ trace: check
 	$(call check_release,build/validated_https/connect.log)
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/validated_https/connect.log
 	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/validated_https/connect.log)" = 83
-	test "$$(grep -c 'sin_port=htons(30765).*inet_addr("127.0.0.1")' build/validated_https/connect.log)" = 51
+	test "$$(grep -c 'sin_port=htons(30765).*inet_addr("127.0.0.1")' build/validated_https/connect.log)" = 52
 	test "$$(grep -c 'sin_port=htons(30766).*inet_addr("127.0.0.1")' build/validated_https/connect.log)" = 2
-	test "$$(grep -c 'sin_port=htons(30767).*inet_addr("127.0.0.2")' build/validated_https/connect.log)" = 25
+	test "$$(grep -c 'sin_port=htons(30767).*inet_addr("127.0.0.2")' build/validated_https/connect.log)" = 24
 	test "$$(grep -c 'sin_port=htons(30768).*inet_addr("127.0.0.2")' build/validated_https/connect.log)" = 1
 	test "$$(grep -c 'sin6_port=htons(30767).*inet_pton(AF_INET6, "::1"' build/validated_https/connect.log)" = 4
 	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 83) }' build/validated_https/connect.log
@@ -68,9 +69,9 @@ trace: check
 quic-trace: TRACE = strace -f -qq -e trace=connect,bind,close,sendto,sendmsg,sendmmsg -o ../connect.log
 quic-trace: quic
 	$(call check_release,build/validated_quic/connect.log)
-	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/validated_quic/connect.log)" = 31
-	test "$$(grep -c 'sin_port=htons(30765).*inet_addr("127.0.0.1")' build/validated_quic/connect.log)" = 30
+	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/validated_quic/connect.log)" = 32
+	test "$$(grep -c 'sin_port=htons(30765).*inet_addr("127.0.0.1")' build/validated_quic/connect.log)" = 31
 	test "$$(grep -c 'sin_port=htons(30766).*inet_addr("127.0.0.1")' build/validated_quic/connect.log)" = 1
-	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/validated_quic/connect.log)" = 21
+	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/validated_quic/connect.log)" = 20
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/validated_quic/connect.log | grep -Ev 'sin_port=htons\(30767\).*inet_addr\("127.0.0.2"\)|sin6_port=htons\(30767\).*inet_pton\(AF_INET6, "::1"'
 	awk -F '[(),]' '/(connect|bind)\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 52) }' build/validated_quic/connect.log

@@ -1,0 +1,148 @@
+// One pinned HTTPS proxy, one canonical HTTPS origin and one h2 GET.
+// Only the proxy resolves the target. Neither grant implies the other.
+use {network_racing}/race.omg;
+use {network_hosted_racing}/dial.omg;
+use {network_http_client}/tunnel.omg as connect;
+use {network_http2_client}/session.omg;
+use {network_tls_flow}/tunnel.omg as tls;
+use {network_tls_flow}/channel.omg;
+use {network_url}/target.omg as url;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as clock;
+use {omega}/language/core/collections/slice.omg;
+use delivery.omg;
+use selection.omg;
+use model.omg;
+use http2.omg;
+
+public data Result [copy] {
+    # 1 response: |model|::Response;
+    # 2 proxy_status: u64;
+    # 3 proxy_tls: i32;
+}
+data Gate {
+    reply: |connect|::Reply;
+    version: i32;
+}
+data Context {
+    opening: |connect|::Opening;
+    gate: Gate;
+    origin: |url|::Target;
+    get: |http2|::Context;
+    preface: [u8; 39];
+}
+
+machine approve(
+    _state: @mutable u8,
+    gate: @mutable Gate,
+    version: i32,
+    _deadline: u64,
+    bytes: @[u8],
+    eof: bool8
+) -> u8
+    reaches |clock|::TimeHost
+    terminates?
+{
+    gate.version = version;
+    let result: |connect|::Decision = |connect|::receive(@mutable gate.reply, bytes, eof);
+    transition result {
+        |connect|::Decision::More -> |model|::AGAIN,
+        |connect|::Decision::Open -> |model|::OK,
+        |connect|::Decision::Limit -> |model|::LIMIT,
+        |connect|::Decision::Refused -> |model|::HTTP_FAILED
+    }
+}
+
+public machine stream<State, const Sink: |delivery|::Consumer<State>>(
+    proxy_grant: @[u8],
+    proxy_origin: @[u8],
+    proxy_ca: @[u8],
+    endpoint: |race|::Candidate,
+    user: @[u8],
+    password: @[u8],
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    budget: |selection|::Window,
+    max_body: u64,
+    state: @mutable State
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable context: Context;
+    context.origin = |url|::prepare(address);
+    let origin_size: u64 = context.origin.origin_length;
+    let host: u64 = context.origin.host_length;
+    let peers: [|race|::Candidate; 1] = [endpoint];
+    mutable proxy: |selection|::Request = |selection|::prepare(proxy_grant, proxy_origin, proxy_ca, @peers[..], budget, 0);
+    let size: u64 = proxy.target.host_length;
+    let outcome: u8 = match {
+        proxy.status != |model|::OK -> proxy.status,
+        proxy.target.port != endpoint.port || size > 253 || !|slice|::bytes_equal(proxy_origin, proxy_grant) -> |model|::REFUSED,
+        context.origin.status != |url|::OK || !context.origin.tls || origin_size > 267 || host > 253 || !|slice|::bytes_equal(grant, @context.origin.origin[..origin_size]) || !|channel|::valid(@context.origin.host [..host], ca) ->
+            |model|::REFUSED,
+        !|connect|::prepare(@mutable context.opening, @context.origin, user, password) -> |model|::REFUSED,
+        |session|::begin(@mutable context.get.client, @context.origin, "", max_body, @mutable context.preface[..]) != 39 -> |model|::REFUSED,
+        _ -> {
+            context.get.response.candidates = 1;
+            blocks? dial::<State, Sink>(@mutable proxy.grants, |dial|::Live::Idle { }, @proxy.target.host [..size], proxy_ca, ca, @mutable context, state)
+        }
+    };
+    context.get.response.outcome = outcome;
+    Result {
+        response: context.get.response,
+        proxy_status: context.gate.reply.status,
+        proxy_tls: context.gate.version
+    }
+}
+
+machine dial<State, const Sink: |delivery|::Consumer<State>>(
+    race: @mutable |race|::Race,
+    live: |dial|::Live,
+    proxy: @[u8],
+    proxy_ca: @[u8],
+    ca: @[u8],
+    context: @mutable Context,
+    state: @mutable State
+) -> u8
+    blocks?
+    terminates?
+{
+    let progress: |dial|::Progress = blocks? |dial|::step(race, live, 250);
+    context.get.response.attempts = race.launched;
+    let failure: u8 = match |model|::now() >= race.deadline {
+        true -> |model|::TIMEOUT,
+        false -> |model|::CONNECT_FAILED
+    };
+    transition progress {
+        |dial|::Progress::Failed -> failure,
+        |dial|::Progress::More { sockets } -> blocks? dial::<State,
+        Sink>(race, sockets, proxy, proxy_ca, ca, context, state), |dial|::Progress::Open { flow } -> blocks? exchange::<State,
+        Sink>(flow, race, proxy, proxy_ca, ca, context, state)
+    }
+}
+
+machine exchange<State, const Sink: |delivery|::Consumer<State>>(
+    flow: |net|::ConnectedFlow,
+    race: @|race|::Race,
+    proxy: @[u8],
+    proxy_ca: @[u8],
+    ca: @[u8],
+    context: @mutable Context,
+    state: @mutable State
+) -> u8
+    blocks?
+    terminates?
+{
+    let host: u64 = context.origin.host_length;
+    let length: u64 = context.opening.size;
+    context.get.response.selected = race.entries[0];
+    let result: u8 = match host <= 253 && length <= 2048 && race.winner == 0 {
+        true -> blocks? |tls|::http2::<State,
+        |http2|::Context, Gate, approve, |http2|::receive::<State, Sink>>(@flow, proxy, proxy_ca, @context.opening.bytes[..length], @mutable context.gate, @context.origin.host [..host], ca, @context.preface[..], race.deadline, state, @mutable context.get), false ->
+            |model|::REFUSED
+    };
+    _ = blocks? |net|::NetworkService::close_flow(flow);
+    result
+}

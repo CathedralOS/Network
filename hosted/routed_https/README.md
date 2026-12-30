@@ -12,6 +12,43 @@ the request and parses authenticated prefixes. [delivery.omg](delivery.omg)
 publishes headers and body slices. [model.omg](model.omg)
 defines results, options and the shared clock.
 
+## Authenticated HTTPS proxy
+
+Use [proxy.stream](proxy.omg) for one HTTP/2 GET through a TLS-protected
+HTTP/1.1 CONNECT proxy. See the [typed caller](../../tests/proxy/secure/main.omg)
+and [build grants](../../tests/proxy/secure/build.omg).
+
+1. Authorize one canonical HTTPS proxy origin, its matching requested
+   origin, trust file and one numeric endpoint grant on the same port.
+   Give the proxy permission to learn the target authority, resolve it
+   and connect. Enforce any target address restrictions at that boundary.
+2. Supply a dedicated Basic username and password as separate slices of
+   1–256 printable ASCII bytes each. A username cannot contain a colon.
+   The client sends this credential once, after the proxy certificate,
+   name and ALPN pass. Keep credentials out of URLs, logs and arguments.
+   Protect process memory. The client does not guarantee zeroization.
+3. Supply an independent HTTPS origin grant, full URL and trust file.
+   Each TLS layer uses its own DNS name and trust settings. An empty
+   file argument selects system roots. Both require TLS 1.3.
+4. Supply a [window](selection.omg), body limit up to 16 MiB, and the
+   same [consumer](delivery.omg) used for direct requests. One deadline
+   covers dial, both handshakes, CONNECT, and delivery. Returning false
+   cancels the stream. Discard any partial result on failure.
+
+`proxy_status` describes CONNECT and `response.status` describes the
+origin. Zero means no status was recorded. `response.selected` identifies
+the proxy socket. A 401 or 407 ends the attempt. There is no credential
+discovery, challenge retry, origin cookie, redirect, direct fallback or
+local target lookup. These grants apply only to this call.
+
+Run `make -f tests/proxy/secure/Makefile trace` on isolated dual-stack
+loopback with OpenSSL 3, nginx with the stream module, tinyproxy and
+strace. The test uses ports 30670–30674. Override `STREAM_MODULE` for
+a non-Debian installation. nginx terminates the proxy TLS layer and
+forwards CONNECT to tinyproxy on private loopback. The separately
+certified origin checks HTTP/2, SNI and the absence of both authorization
+fields. The fixture credentials are public test values.
+
 ## Authorization
 
 See [the application](../../tests/routed_https/main.omg) and

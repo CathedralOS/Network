@@ -1,0 +1,184 @@
+use {network_routed_https}/proxy.omg;
+use {network_routed_https}/fetch.omg;
+use {network_routed_https}/selection.omg;
+use {network_routed_https}/delivery.omg;
+use {network_racing}/race.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+
+const PROXY: [u8; 24] = "https://relay.test:30670";
+const SITE: [u8; 23] = "https://localhost:30672";
+const ADDRESS: [u8; 28] = "https://localhost:30672/data";
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable proxy_file: [u8; 4096];
+    mutable origin_file: [u8; 4096];
+    let first: u64 = match |args|::ProcessArgumentReader::read_argument(1, @mutable proxy_file[..]) {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    let second: u64 = match |args|::ProcessArgumentReader::read_argument(2, @mutable origin_file[..]) {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    let code: i32 = match first > 0 && first < 4096 && second > 0 && second < 4096 {
+        true -> blocks? test(@proxy_file[..first], @origin_file[..second]),
+        false -> 1
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+data Profile [copy] {
+    case Normal;
+    case NoProxyAlpn;
+    case NoOriginAlpn;
+    case Cancel;
+    case Slow;
+}
+
+data Progress {
+    length: u64;
+    cancel: bool8;
+}
+
+Reader satisfies |delivery|::Consumer<Progress> {
+    machine receive(
+        state: @mutable Progress,
+        response: @|fetch|::Response,
+        headers: @|delivery|::Block,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        let ok: bool8 = response.status == 200 && headers.count > 0 && state.length == response.length;
+        state.length = state.length +| bytes.length;
+        ok && (!state.cancel || bytes.length == 0)
+    }
+}
+
+machine exchange(
+    proxy_ca: @[u8],
+    ca: @[u8],
+    proxy_grant: @[u8],
+    grant: @[u8],
+    password: @[u8],
+    family: u8,
+    profile: Profile
+) -> |proxy|::Result
+    blocks?
+    terminates?
+{
+    mutable peer: |race|::Candidate;
+    peer.family = family;
+    peer.grant = 77;
+    peer.port = match profile == Profile::NoProxyAlpn {
+        true -> 30674,
+        false -> 30670
+    };
+    let relay: [u8; 24] = match profile == Profile::NoProxyAlpn {
+        true -> "https://relay.test:30674",
+        false -> PROXY
+    };
+    let address: [u8; 28] = match profile {
+        Profile::NoOriginAlpn -> "https://localhost:30673/data",
+        Profile::Cancel -> "https://localhost:30672/stop",
+        Profile::Slow -> "https://localhost:30672/slow",
+        _ -> ADDRESS
+    };
+    match family == 4 {
+        true -> {
+            peer.octets[0] = 127;
+            peer.octets[3] = 1;
+        },
+        false -> {
+            peer.octets[15] = 1;
+        }
+    };
+    let total_ms: u32 = match profile == Profile::Slow {
+        true -> 1600,
+        false -> 5000
+    };
+    let budget: |selection|::Window = |selection|::window(|fetch|::Options { preferred: family, delay_ms: 25, total_ms: total_ms });
+    mutable received: Progress;
+    received.cancel = profile == Profile::Cancel;
+    blocks? |proxy|::stream::<Progress, Reader>(
+        proxy_grant,
+        @relay[..],
+        proxy_ca,
+        peer,
+        "Fixture",
+        password,
+        grant,
+        @address[..],
+        ca,
+        budget,
+        200000,
+        @mutable received
+    )
+}
+
+machine test(
+    proxy_ca: @[u8],
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let result: |proxy|::Result = blocks? exchange(proxy_ca, ca, @PROXY[..], @SITE[..], "local-test", 4, Profile::Normal);
+    transition {
+        result.response.outcome != |fetch|::OK -> 10 + (result.response.outcome as i32),
+        result.proxy_status != 200 || result.proxy_tls != 772 || result.response.tls_version != 772 || result.response.length != 131073 || result.response.selected.grant != 77 ->
+            30,
+        _ -> blocks? negative(proxy_ca, ca)
+    }
+}
+
+machine negative(
+    proxy_ca: @[u8],
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let ipv6: |proxy|::Result = blocks? exchange(proxy_ca, ca, @PROXY[..], @SITE[..], "local-test", 6, Profile::Normal);
+    let denied: |proxy|::Result = blocks? exchange(proxy_ca, ca, @PROXY[..], @SITE[..], "denied", 4, Profile::Normal);
+    let bad_proxy: |proxy|::Result = blocks? exchange(ca, ca, @PROXY[..], @SITE[..], "local-test", 4, Profile::Normal);
+    let bad_origin: |proxy|::Result = blocks? exchange(proxy_ca, proxy_ca, @PROXY[..], @SITE[..], "local-test", 4, Profile::Normal);
+    let proxy_scope: |proxy|::Result = blocks? exchange(proxy_ca, ca, @SITE[..], @SITE[..], "local-test", 4, Profile::Normal);
+    let origin_scope: |proxy|::Result = blocks? exchange(proxy_ca, ca, @PROXY[..], @PROXY[..], "local-test", 4, Profile::Normal);
+    let outer_protocol: |proxy|::Result = blocks? exchange(proxy_ca, ca, "https://relay.test:30674", @SITE[..], "local-test", 4, Profile::NoProxyAlpn);
+    let inner_protocol: |proxy|::Result = blocks? exchange(proxy_ca, ca, @PROXY[..], "https://localhost:30673", "local-test", 4, Profile::NoOriginAlpn);
+    let invalid: |proxy|::Result = blocks? exchange(proxy_ca, ca, @PROXY[..], @SITE[..], "bad\n", 4, Profile::Normal);
+    transition {
+        ipv6.response.outcome != |fetch|::OK || ipv6.response.length != 131073 || ipv6.response.selected.family != 6 -> 31,
+        denied.response.outcome != |fetch|::HTTP_FAILED -> 50 + (denied.response.outcome as i32),
+        denied.proxy_status != 401 -> 61,
+        denied.response.status != 0 -> 62,
+        bad_proxy.response.outcome != |fetch|::TLS_FAILED || bad_proxy.proxy_status != 0 -> 33,
+        bad_origin.response.outcome != |fetch|::TLS_FAILED || bad_origin.proxy_status != 200 -> 34,
+        outer_protocol.response.outcome != |fetch|::TLS_FAILED || outer_protocol.proxy_status != 0 -> 36,
+        inner_protocol.response.outcome != |fetch|::TLS_FAILED || inner_protocol.proxy_status != 200 -> 37,
+        proxy_scope.response.outcome != |fetch|::REFUSED || origin_scope.response.outcome != |fetch|::REFUSED || invalid.response.outcome != |fetch|::REFUSED ->
+            35,
+        _ -> blocks? interrupted(proxy_ca, ca)
+    }
+}
+
+machine interrupted(
+    proxy_ca: @[u8],
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let cancelled: |proxy|::Result = blocks? exchange(proxy_ca, ca, @PROXY[..], @SITE[..], "local-test", 4, Profile::Cancel);
+    let slow: |proxy|::Result = blocks? exchange(proxy_ca, ca, @PROXY[..], @SITE[..], "local-test", 4, Profile::Slow);
+    transition {
+        cancelled.response.outcome != |fetch|::CANCELLED || cancelled.response.length == 0 || cancelled.response.length >= 131073 -> 38,
+        slow.response.outcome != |fetch|::TIMEOUT || slow.response.length == 0 || slow.response.length >= 131073 -> 39,
+        _ -> 0
+    }
+}

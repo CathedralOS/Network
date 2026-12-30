@@ -12,6 +12,7 @@ check: resolver
 	$(MAKE) -f tests/eventsource/Makefile
 	$(MAKE) -f tests/http_retry/Makefile
 	$(MAKE) -f tests/proxy/Makefile
+	$(MAKE) -f tests/proxy/secure/Makefile
 	$(MAKE) -f tests/schema/Makefile
 	$(MAKE) -f tests/browser_stream/Makefile
 	$(MAKE) -f tests/doh/Makefile

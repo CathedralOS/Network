@@ -63,6 +63,14 @@ The [routed GET adapter](../routed_https/http2.omg) selects
 32 MiB wire limit, exact `h2` and TLS 1.3 requirements. Its callback
 can observe the clock and has no local input or output grants.
 
+[tunnel.http2](tunnel.omg) adds an outer TLS 1.3 session with
+`http/1.1` on the same flow. Only a successful CONNECT approval
+starts the inner session. Its SSL filter borrows the outer session.
+Release the inner session first, then the outer session and its
+socket-facing BIOs. Both layers share the deadline and 32 MiB per
+direction. The [proxy caller](../routed_https/proxy.omg) owns the
+CONNECT policy and always closes the borrowed flow.
+
 [Broker sessions](../mqtt/) use the same handshake, memory BIOs, trust
 policy, direction budgets and closure path. Only the `mqtt` entry point
 offers the four-byte ALPN identifier `mqtt`. A dedicated MQTT broker may

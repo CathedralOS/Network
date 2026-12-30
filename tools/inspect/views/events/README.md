@@ -6,6 +6,13 @@ resolves `NAME`. [events.omg](../events.omg) checks that filters and selected
 columns apply to this protocol. Its `dispatch` binds one
 [Profile](profile.omg) and its storage for the duration of the scan.
 
+For [midstream reports](../../guides/events.md#start-without-a-captured-handshake),
+[midstream.omg](midstream.omg) binds the history and parser to the same
+first visible segment. [Delivery](delivery.omg) keeps these origins
+separate for opposite directions. The TLS adapter keeps an inferred
+direction opaque and the DNS adapter validates each TCP message before
+correlating it.
+
 For `--timeline`, [service bindings](../../command/services.omg) check each
 filter term and projection against the available profiles. The shared
 [timeline dispatcher](../timeline/dispatch.omg) chooses one application

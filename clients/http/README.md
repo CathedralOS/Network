@@ -10,6 +10,17 @@ these turns for two [guest applications](../../examples/resources/).
 For a streaming GET over an authenticated connection see [HTTP/2](http2/).
 For authenticated HTTPS with system libraries see [hosted HTTP](../../hosted/http/).
 
+## Open a tunnel
+
+[tunnel.omg](tunnel.omg) builds a CONNECT request for an independently
+approved HTTPS destination. Treat the entire `Opening` as a secret. Send
+its used prefix only over a verified TLS connection to the approved
+proxy. For each new chunk of the reply call `receive` with **new bytes**
+only. The reply owns a 16 KiB prefix. Only `Open` permits the next TLS
+handshake. A legacy HTTP/1.0 rejection can report a 4xx or 5xx status
+but cannot open a tunnel. See [the hosted caller](../../hosted/routed_https/#authenticated-https-proxy)
+for grants, trust, credentials and deadlines.
+
 ## Run a request
 
 1. Create a zeroed `Session`. Call `bind` with a trusted, canonical origin
