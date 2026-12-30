@@ -24,6 +24,26 @@ source ports. DNS here provides no authentication or recursive resolution.
 [Example](../../examples/loopback/lookup.omg) uses fixed test inputs, a
 reserved domain and a documentation address over ephemeral loopback sockets.
 
+## Explicit service selection
+
+[service.omg](service.omg) checks a complete [HTTPS or SVCB
+response](../../protocols/dns/#https-and-svcb) against the expected owner,
+ID and query type. Supply an independently approved DNS target, port and
+a single explicit ALPN ID. SELECTED returns the index and priority of
+the lowest-priority-number eligible record, preserving wire order for
+ties. A ServiceMode root target means the owner. Omitted HTTPS port
+means 443. Other types require an explicit port.
+
+ALIAS requests a separate policy decision before any further lookup.
+The selector declines unsupported mandatory keys, including mandatory
+address hints, and declines ECH configurations this client cannot use.
+It never assumes protocol defaults. NO_MATCH and malformed responses
+grant no authority. There is no network access or implicit fallback.
+
+Authorize numeric peers independently after selection. Keep the original
+HTTPS origin identity for TLS and HTTP. Neither a target name, an
+advertised port nor an address hint expands the set of allowed peers.
+
 ## Address-set stub resolver
 
 [resolver.omg](resolver.omg) offers a separate `Lookup` for A and AAAA

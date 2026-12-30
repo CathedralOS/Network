@@ -1,0 +1,425 @@
+// RFC 9460 service bindings. Offsets refer to the original DNS message.
+// A syntactically valid binding is not authorization to contact a service.
+use wire.omg;
+use {internet}/bytes.omg as be;
+use {omega}/language/core/collections/slice.omg;
+
+public const SVCB: u16 = 64;
+public const HTTPS: u16 = 65;
+public const MANDATORY: u16 = 0;
+public const ALPN: u16 = 1;
+public const NO_DEFAULT_ALPN: u16 = 2;
+public const PORT: u16 = 3;
+public const IPV4_HINT: u16 = 4;
+public const ECH: u16 = 5;
+public const IPV6_HINT: u16 = 6;
+
+public data Param [copy] {
+    present: bool8;
+    required: bool8;
+    key: u16;
+    start: u64;
+    end: u64;
+}
+
+public data Binding [copy] {
+    status: u8;
+    priority: u16;
+    target: |wire|::Name;
+    count: u64;
+    params: [Param; 16];
+    has_port: bool8;
+    port: u16;
+    explicit_alpn: bool8;
+    no_default: bool8;
+}
+
+public machine question(
+    out: @mutable [u8],
+    owner: @|wire|::Name,
+    id: u16,
+    kind: u16
+) -> u64 {
+    transition {
+        kind != SVCB && kind != HTTPS -> 0,
+        _ -> |wire|::expanded_question(out, owner, id, kind)
+    }
+}
+
+public machine parameter(
+    binding: @Binding,
+    key: u16
+) -> Param {
+    let i: u64 = index(binding, key, 0);
+    transition i < 16 {
+        true -> binding.params[i],
+        false -> Param { .. }
+    }
+}
+
+machine index(
+    binding: @Binding,
+    key: u16,
+    i: u64
+) -> u64
+    requires i <= 16
+    terminates by 16u64 - i
+{
+    transition {
+        i == 16 || i >= binding.count -> 16,
+        binding.params[i].key == key -> i,
+        _ -> index(binding, key, i + 1)
+    }
+}
+
+// Parse only the specified record. TargetName is an uncompressed wire name.
+public machine read(
+    bytes: @[u8],
+    rr: @|wire|::Record
+) -> Binding {
+    mutable b: Binding;
+    let start: u64 = rr.data_offset;
+    let end: u64 = rr.end;
+    b.status = match {
+        rr.status != |wire|::OK -> rr.status,
+        rr.kind != SVCB && rr.kind != HTTPS -> |wire|::UNSUPPORTED,
+        end > bytes.length -> |wire|::SHORT,
+        start > end || end - start < 3 || end - start != rr.data_length -> |wire|::INVALID,
+        _ -> {
+            b.priority = |be|::word(bytes, start);
+            b.target = |wire|::read_name(@bytes[..end], start + 2);
+            let pos: u64 = b.target.end;
+            match {
+                b.target.status != |wire|::OK || b.target.first_target != 0 -> |wire|::INVALID,
+                _ -> scan(@bytes[..end], @mutable b, pos, 0, 0)
+            }
+        }
+    };
+    b
+}
+
+machine scan(
+    bytes: @[u8],
+    b: @mutable Binding,
+    pos: u64,
+    previous: u16,
+    i: u64
+) -> u8
+    requires i <= 16
+    terminates by 16u64 - i
+{
+    mutable p: Param;
+    let status: u8 = match {
+        pos == bytes.length -> finish(bytes, b),
+        pos > bytes.length || bytes.length - pos < 4 -> |wire|::INVALID,
+        i >= 16 -> |wire|::LIMIT,
+        _ -> {
+            p.present = true;
+            p.key = |be|::word(bytes, pos);
+            p.start = pos + 4;
+            let length: u64 = |be|::word(bytes, pos + 2) as u64;
+            p.end = p.start +| length;
+            let valid: bool8 = p.key != 65535 && (i == 0 || p.key > previous) && p.end <= bytes.length;
+            b.params[i] = p;
+            b.count = i + 1;
+            match {
+                !valid -> |wire|::INVALID,
+                // AliasMode parameters are ignored after checking tuple framing.
+                b.priority == 0 -> |wire|::OK,
+                _ -> classify(bytes, b, p)
+            }
+        }
+    };
+    transition {
+        status != |wire|::OK || pos == bytes.length || i == 16 -> status,
+        _ -> scan(bytes, b, p.end, p.key, i + 1)
+    }
+}
+
+machine classify(
+    bytes: @[u8],
+    b: @mutable Binding,
+    p: Param
+) -> u8 {
+    let start: u64 = p.start;
+    let end: u64 = p.end;
+    let n: u64 = end -| start;
+    let result: u8 = match {
+        start > end || end > bytes.length -> |wire|::INVALID,
+        p.key == MANDATORY && (n == 0 || n % 2 != 0) -> |wire|::INVALID,
+        p.key == ALPN -> {
+            b.explicit_alpn = true;
+            match start < end {
+                true -> protocols(@bytes[..end], start, 32),
+                false -> |wire|::INVALID
+            }
+        },
+        p.key == NO_DEFAULT_ALPN -> {
+            b.no_default = true;
+            match n == 0 {
+                true -> |wire|::OK,
+                false -> |wire|::INVALID
+            }
+        },
+        p.key == PORT -> {
+            match end - start == 2 && bytes.length - start >= 2 {
+                true -> {
+                    b.has_port = true;
+                    b.port = |be|::word(bytes, start);
+                    |wire|::OK
+                },
+                false -> |wire|::INVALID
+            }
+        },
+        p.key == IPV4_HINT && (n == 0 || n % 4 != 0) -> |wire|::INVALID,
+        p.key == IPV6_HINT && (n == 0 || n % 16 != 0) -> |wire|::INVALID,
+        _ -> |wire|::OK
+    };
+    result
+}
+
+machine protocols(
+    bytes: @[u8],
+    pos: u64,
+    fuel: u64
+) -> u8
+    terminates by fuel
+{
+    let n: u64 = match pos < bytes.length {
+        true -> bytes[pos] as u64,
+        false -> 0
+    };
+    transition {
+        pos == bytes.length -> |wire|::OK,
+        fuel == 0 -> |wire|::LIMIT,
+        pos >= bytes.length || n == 0 || n >= bytes.length - pos -> |wire|::INVALID,
+        _ -> protocols(bytes, pos + 1 + n, fuel - 1)
+    }
+}
+
+machine finish(
+    bytes: @[u8],
+    b: @mutable Binding
+) -> u8 {
+    let p: Param = b.params[0];
+    transition {
+        b.priority == 0 -> |wire|::OK,
+        b.no_default && !b.explicit_alpn -> |wire|::INVALID,
+        !p.present || p.key != MANDATORY -> |wire|::OK,
+        _ -> required(bytes, b, p.start, p.end, 0, 15)
+    }
+}
+
+machine required(
+    bytes: @[u8],
+    b: @mutable Binding,
+    pos: u64,
+    end: u64,
+    previous: u16,
+    fuel: u64
+) -> u8
+    terminates by fuel
+{
+    let key: u16 = match pos <= bytes.length && bytes.length - pos >= 2 {
+        true -> |be|::word(bytes, pos),
+        false -> 0
+    };
+    let i: u64 = index(b, key, 0);
+    let valid: bool8 = pos < end && key > previous && i < 16;
+    match valid && i < 16 {
+        true -> {
+            b.params[i].required = true;
+        },
+        false -> {}
+    };
+    transition {
+        pos == end -> |wire|::OK,
+        !valid || fuel == 0 -> |wire|::INVALID,
+        _ -> required(bytes, b, pos +| 2, end, key, fuel - 1)
+    }
+}
+
+public machine offers(
+    bytes: @[u8],
+    binding: @Binding,
+    protocol: @[u8]
+) -> bool8 {
+    let p: Param = parameter(binding, ALPN);
+    let end: u64 = p.end;
+    transition {
+        binding.status != |wire|::OK || binding.priority == 0 || !p.present || end > bytes.length -> false,
+        _ -> contains (@bytes[..end], protocol, p.start, 32)
+    }
+}
+
+machine contains(
+    bytes: @[u8],
+    protocol: @[u8],
+    pos: u64,
+    fuel: u64
+) -> bool8
+    terminates by fuel
+{
+    let n: u64 = match pos < bytes.length {
+        true -> bytes[pos] as u64,
+        false -> 0
+    };
+    let start: u64 = pos +| 1;
+    let end: u64 = start +| n;
+    let same: bool8 = start < end && end <= bytes.length && |slice|::bytes_equal(@bytes[start..end], protocol);
+    transition {
+        fuel == 0 || n == 0 || end > bytes.length -> false,
+        same -> true,
+        _ -> contains (bytes, protocol, end, fuel - 1)
+    }
+}
+
+public data Hint [copy] {
+    offset: u64;
+    length: u64;
+    bytes: [u8; 16];
+}
+
+// Decode one wire hint for observation. Zero length indicates absence or
+// invalid bounds. This is not an address record or a connection candidate.
+public machine hint(
+    bytes: @[u8],
+    binding: @Binding,
+    key: u16,
+    i: u64
+) -> Hint {
+    mutable h: Hint;
+    let p: Param = parameter(binding, key);
+    let width: u64 = match {
+        key == IPV4_HINT -> 4,
+        key == IPV6_HINT -> 16,
+        _ -> 0
+    };
+    let at: u64 = p.start +| (i *| width);
+    let valid: bool8 = binding.status == |wire|::OK && binding.priority > 0 && p.present && width > 0 && at < p.end && p.end <= bytes.length && p.end - at >= width;
+    match valid && |slice|::copy_bytes_range(bytes, @mutable h.bytes[..], at, 0, width) {
+        true -> {
+            h.offset = at;
+            h.length = width;
+        },
+        false -> {}
+    };
+    h
+}
+
+// Direct, single-owner response profile. No alias chasing or interpretation
+// of glue. Keep wire order, including ties, until a client applies policy.
+public data Catalog {
+    status: u8;
+    count: u64;
+    entries: [Binding; 8];
+    ttl: u32;
+    alias: bool8;
+}
+
+public machine answers(
+    bytes: @[u8],
+    owner: @|wire|::Name,
+    id: u16,
+    kind: u16
+) -> Catalog {
+    mutable results: Catalog;
+    let m: |wire|::Message = |wire|::inspect(bytes);
+    let name: |wire|::Name = |wire|::read_name(bytes, 12);
+    let total: u64 = (m.answers as u64) + (m.authorities as u64) + (m.additional as u64);
+    let code: u16 = m.flags & 15;
+    results.ttl = 0x7fffffff;
+    results.status = match {
+        kind != HTTPS && kind != SVCB -> |wire|::INVALID,
+        bytes.length > 65535 -> |wire|::LIMIT,
+        m.status != |wire|::OK -> m.status,
+        m.id != id || (m.flags & 0xf800) != 0x8000 || m.questions != 1 || m.kind != kind || m.class_code != 1 || !|wire|::equal(owner, @name) ->
+            |wire|::MISMATCH,
+        (m.flags & 64) != 0 -> |wire|::INVALID,
+        (m.flags & 512) != 0 -> |wire|::TRUNCATED,
+        code != 0 && code != 3 -> |wire|::SERVER_ERROR,
+        total > 32 -> |wire|::LIMIT,
+        _ -> records(@mutable results, bytes, owner, @m, m.question_end, 0, total)
+    };
+    match results.status != |wire|::OK {
+        true -> {
+            results.count = 0;
+            results.ttl = 0;
+            results.alias = false;
+        },
+        false -> {}
+    };
+    results
+}
+
+machine records(
+    results: @mutable Catalog,
+    bytes: @[u8],
+    owner: @|wire|::Name,
+    m: @|wire|::Message,
+    pos: u64,
+    i: u64,
+    remaining: u64
+) -> u8
+    terminates by remaining
+{
+    let r: |wire|::Record = |wire|::record(bytes, pos);
+    let status: u8 = match {
+        remaining == 0 && pos != bytes.length -> |wire|::INVALID,
+        remaining == 0 && (m.flags & 15) == 3 && results.count != 0 -> |wire|::INVALID,
+        remaining == 0 && (m.flags & 15) == 3 -> |wire|::NXDOMAIN,
+        remaining == 0 && results.count == 0 -> |wire|::NO_DATA,
+        remaining == 0 -> |wire|::OK,
+        r.status != |wire|::OK -> r.status,
+        r.kind == 41 || r.class_code != 1 -> |wire|::UNSUPPORTED,
+        i >= (m.answers as u64) -> |wire|::OK,
+        _ -> collect(results, bytes, owner, m.kind, pos, @r)
+    };
+    transition {
+        status != |wire|::OK || remaining == 0 -> status,
+        _ -> records(results, bytes, owner, m, r.end, i +| 1, remaining - 1)
+    }
+}
+
+machine collect(
+    results: @mutable Catalog,
+    bytes: @[u8],
+    owner: @|wire|::Name,
+    kind: u16,
+    pos: u64,
+    r: @|wire|::Record
+) -> u8 {
+    let name: |wire|::Name = |wire|::read_name(bytes, pos);
+    let n: u64 = results.count;
+    let matched: bool8 = r.class_code == 1 && |wire|::equal(@name, owner);
+    let status: u8 = match {
+        !matched -> |wire|::OK,
+        r.kind == 5 -> |wire|::UNSUPPORTED,
+        r.kind != kind -> |wire|::OK,
+        n >= 8 -> |wire|::LIMIT,
+        _ -> {
+            let b: Binding = read(bytes, r);
+            let ttl: u32 = match r.ttl > 0x7fffffff {
+                true -> 0,
+                false -> r.ttl
+            };
+            match {
+                b.status != |wire|::OK -> b.status,
+                n > 0 && (results.alias || b.priority == 0) -> |wire|::UNSUPPORTED,
+                _ -> {
+                    results.entries[n] = b;
+                    results.count = n + 1;
+                    results.alias = b.priority == 0;
+                    match ttl < results.ttl {
+                        true -> {
+                            results.ttl = ttl;
+                        },
+                        false -> {}
+                    };
+                    |wire|::OK
+                }
+            }
+        }
+    };
+    status
+}

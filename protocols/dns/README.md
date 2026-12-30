@@ -119,3 +119,37 @@ aliases and eight distinct addresses. Only the answer section provides
 addresses. The authority section can supply a negative SOA. Referral
 chasing, EDNS, DNSSEC validation and recursive service are outside this
 profile. The wire reader's compression guarantees and limits apply.
+
+## HTTPS and SVCB
+
+[svcb.omg](svcb.omg) provides bounded RFC 9460 record views and direct
+IN response matching. For a single packet, pass the original DNS message
+and an unmodified `wire.record` result to `svcb.read`. Only OK makes
+the complete Binding usable. Priority zero is AliasMode. Preserve the raw
+uncompressed TargetName including its root. AliasMode parameters remain
+visible after structural checks and cannot produce service offers or hints.
+
+- `parameter(binding, key)` returns presence, mandatory status and the
+  exclusive byte range of the value, including unknown keys. Keys are
+  strictly increasing. The mandatory list must be sorted, unique,
+  nonempty, exclude itself and name parameters that are present.
+- `offers(bytes, binding, alpn)` compares explicit length-prefixed protocol
+  IDs byte for byte. An empty protocol ID or no-default-alpn without alpn
+  is invalid. `port` is present only when `has_port` is true.
+- `hint(bytes, binding, IPV4_HINT or IPV6_HINT, index)` exposes the offset,
+  length and octets of one wire hint. Zero length denotes absence. Keep
+  the packet unchanged for all view operations. Hints are unverified
+  evidence and never act as address records or contact permission.
+
+`question` accepts a checked wire Name, ID and type 64 or 65. To preserve
+binary labels or service prefixes use an expanded Name from `read_name`.
+For direct responses, `answers` matches ID, owner, question, class and
+type and checks the complete message boundary. Its Catalog preserves
+answer order and the shortest TTL. Only OK exposes usable entries.
+The bounded profile allows 32 records overall, eight matching bindings,
+16 parameters per binding and 32 ALPN IDs. It declines mixed or multiple
+aliases, CNAME lookup, OPT and non-IN records. Negative results have no
+cache lifetime. Unknown extensions including ECH remain opaque.
+
+See the [client selector](../../clients/dns/service.omg) and [live
+Unbound differential](../../tests/svcb/).

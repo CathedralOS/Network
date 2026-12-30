@@ -10,6 +10,7 @@ check: resolver
 	$(MAKE) -f tests/https/Makefile
 	$(MAKE) -f tests/streaming/Makefile
 	$(MAKE) -f tests/doh/Makefile
+	$(MAKE) -f tests/svcb/Makefile
 	$(MAKE) -f tests/navigation/Makefile
 	$(MAKE) -f tests/resources/Makefile
 	$(MAKE) -f tests/pool/Makefile
