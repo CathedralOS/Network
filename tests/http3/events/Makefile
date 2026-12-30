@@ -42,7 +42,7 @@ peers:
 	{
 	    echo ready
 	    for host in 127.0.0.1 ::1; do
-	        for path in page events events events omit move invalid cancel idle silent; do
+	        for path in 'feed?q' 'feed?q' refuse decline page events events events omit move invalid cancel idle silent; do
 	            echo "$$host /$$path"
 	        done
 	    done
@@ -53,6 +53,6 @@ peers:
 	      /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ }
 	      /connect\(.*sa_family=AF_INET/ { bad=1 }
 	      /sendto\(.*sa_family=AF_INET/ && !/htons\(35462\)/ { bad=1 }
-	      END { exit (bad || bound!=20 || closed!=20) }
+	      END { exit (bad || bound!=28 || closed!=28) }
 	    ' trace.log
 	fi

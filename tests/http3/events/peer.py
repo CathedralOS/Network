@@ -12,6 +12,10 @@ FIRST = "retry: 150\nid: π\ndata: first\n\n".encode()
 SECOND = b"id:\ndata: next\n\n"
 # (path, expected credential, Last-Event-ID, new credential)
 STEPS = [
+    (b"/feed?q", None, None, b"again"),
+    (b"/feed?q", None, "π".encode(), b"stop"),
+    (b"/refuse", None, None, b"move"),
+    (b"/decline", None, None, b"cancel"),
     (b"/page", None, None, b"start"),
     (b"/events", b"start", None, b"again"),
     (b"/events", b"again", "π".encode(), b"reset"),
@@ -58,7 +62,7 @@ class Peer(QuicConnectionProtocol):
         response = [(b"set-cookie", b"token=" + updated + b"; Secure; HttpOnly; Path=/")]
         if updated in (b"stop", b"omit"):
             self.http.send_headers(0, [(b":status", b"204"), *response], end_stream=True)
-        elif path == b"/move":
+        elif path in (b"/move", b"/refuse"):
             self.http.send_headers(0, [(b":status", b"307"), (b"location", b"/never"), *response], end_stream=True)
         else:
             media = b"text/html" if path == b"/page" else b"text/event-stream"
@@ -70,7 +74,7 @@ class Peer(QuicConnectionProtocol):
                 body = SECOND
             elif path == b"/invalid":
                 response.append((b"content-type", b"text/event-stream"))
-            elif path == b"/cancel":
+            elif path in (b"/cancel", b"/decline"):
                 body += SECOND
             self.http.send_headers(0, [(b":status", b"200"), (b"content-type", media), *response])
             self.http.send_data(0, body[:2], end_stream=False)
