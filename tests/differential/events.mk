@@ -20,3 +20,21 @@ tls-events:
 	for args in '--where tls.record.length' '--tsv tls.handshake.type' '--decode tls 0' '--decode tls 65536' '--decode tls 443 --tsv' '--decode unknown 443' '--decode tls 443 --tsv tls.record.length@offset' '--decode tls 443 --where tls.unknown'; do \
 	  rc=0; timeout 10 $(INSPECT) $(TLS_INPUT) $$args >$(D)/event-bad 2>/dev/null || rc=$$?; test "$$rc" = 2 && test ! -s $(D)/event-bad || exit 1; \
 	done
+
+.PHONY: http-events
+compare: http-events
+HTTP_INPUT = tools/inspect/fixtures/objects.pcap
+http-events:
+	mkdir -p $(D)
+	{ cat $(HTTP_INPUT); tail -c+25 $(HTTP_INPUT); } >$(D)/http-reuse.pcap
+	timeout 10 $(TSHARK) -n -r $(D)/http-reuse.pcap -d tcp.port==38080,http -Y 'http.request.method=="GET" || http.response.code==200' -T fields -e frame.number -e tcp.stream -e http.request.method -e http.response.code -e http.request_in -e http.content_length >$(D)/http-events.reference
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(D)/http-reuse.pcap --decode http 38080 --tsv tcp.stream,http.request.method,http.response.code,http.request_in,http.content_length --where 'http.request.method=="GET" || http.response.code==200' >$(D)/http-events.tsv
+	test "$$(wc -l <$(D)/http-events.reference)" = 8
+	tail -n+2 $(D)/http-events.tsv | diff -u $(D)/http-events.reference -
+	timeout 10 $(INSPECT) $(D)/http-reuse.pcap --decode http 38080 --where 'tcp.stream=1 && http.response.request_method in {GET,POST} && http.chunked=true' | jq -es 'length==2 and .[0].packet==27 and .[0]["http.request_in"]==24 and .[0]["http.body_length"]==8198 and .[0]["http.request_number"]==2 and .[0]["http.start_packet"]==26 and .[1].kind=="http_summary" and .[1].conversations==2 and .[1].selected==1 and .[1].pending==0 and .[1].fin==4'
+	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --decode http 80 | jq -es 'length==3 and .[0]["http.start_packet"]==4 and .[0]["http.request.method"]=="GET" and .[1]["http.response.code"]==101 and .[1]["http.tunnel"]==1 and .[1]["http.request_in"]==5 and .[2].handoff==2'
+	timeout 10 $(INSPECT) tests/cathedral_http/exchange.pcap --decode http 18181 --where 'http.response.code in {200..299}' | jq -es 'length==2 and .[0]["http.request_in"]==16 and .[0]["http.body_length"]==8 and .[1].overlap==1'
+	timeout 10 $(INSPECT) --filters | jq -es '[.[]|select(.scope=="http" and .tsv==true)]|length==18'
+	for args in '--where http.request.method=GET' '--decode tls 443 --tsv http.response.code' '--decode http 80 --where tls.record.length' '--decode http 80 --where http.request.method=get'; do \
+	  rc=0; timeout 10 $(INSPECT) $(HTTP_INPUT) $$args >$(D)/http-bad 2>/dev/null || rc=$$?; test "$$rc" = 2 && test ! -s $(D)/http-bad || exit 1; \
+	done

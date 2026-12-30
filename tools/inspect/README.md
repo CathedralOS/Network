@@ -620,6 +620,50 @@ three distinct extension headers. Layer names and either-endpoint aliases
 are [display predicates](../../analysis/query/README.md#protocol-presence-and-either-endpoint).
 Use `--fields` for numeric projection names.
 
+## Query HTTP/1.1 across conversations
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --tsv tcp.stream,http.request.method,http.response.code,http.request_in,http.body_length
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --where 'http.response.request_method=="GET" && http.chunked=true'
+```
+
+`--decode http PORT` treats the chosen port as the server endpoint.
+Use distinct client and server ports. HTTP uses the same TCP continuity
+and packet numbering rules as [TLS](#query-tls-across-conversations).
+Each complete request or response produces one event. A close-delimited
+body completes on the server FIN. TCP data following a successful CONNECT
+or 101 response belongs to the next protocol and ends HTTP inspection.
+
+Discover columns with `--filters` under `"scope":"http"`. Use
+`http.request` and `http.response` to select either side. Method comparisons
+are case-sensitive. Known methods use constant names such as `GET`,
+`HEAD` and `POST`. The `other` symbol covers unrecognized tokens. A
+response can match the paired `http.response.request_method` and the
+`http.request_in` completion packet. Request numbers start at one per
+connection. An interim response preserves the request number. For an
+early 100 Continue, `http.request_in` is absent until the request completes.
+
+`http.length` includes all framing. `http.header_length` includes the
+terminating blank line. `http.content_length` is the declared field
+when present. `http.body_length` counts payload bytes without chunk
+boundaries or trailers. `http.field_count` includes trailers. A HEAD
+response can declare a nonzero length while carrying no body. No raw
+URLs, fields, unknown method tokens or message bodies are exported.
+
+JSON Lines ends with `http_summary`. Check `pending` for requests
+without final responses, `unpaired` for responses lacking request
+context, and `handoff` for directions that switched protocols. Counts
+include all observed messages before filtering. TSV contains only
+the selected message rows.
+
+This profile uses the [strict HTTP/1.1 parser](../../protocols/http/).
+It supports eight outstanding completed requests per connection, 24
+active message slots across all flows, and 32 KiB per header section or
+complete chunked message. Fixed and close-delimited bodies can reach
+1 MiB. A resource limit ends that direction and causes exit 4. A
+response before a completed request requires validated request headers
+and an informational status. Traffic is never decrypted.
+
 ## Query TLS across conversations
 
 ```sh
