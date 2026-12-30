@@ -29,7 +29,8 @@ kernel binding.
 
 1. Call `client.open(gate, @mutable stream, @channel, deadline)`. Use
    an absolute deadline in kernel ticks for the entire flow. A successful
-   OPEN starts an asynchronous connection. Check `client.ready` for
+   OPEN starts an asynchronous connection or reserves an incoming
+   attempt. Check `client.ready` for
    writability and the operation status.
 2. Call `client.write` or `client.read` with a nonempty slice. A call
    waits for one local conversation turn. Network I/O can still report
@@ -108,6 +109,39 @@ loop. Use one trusted `provider.Endpoint` per channel.
   Retire the endpoint, including its local port allocation, before
   replacing its policy. Follow the socket service's
   [tuple reuse guidance](../../../stack/sockets/#delay-tcp-reuse-after-forced-teardown).
+
+### Serve incoming connections
+
+The [server](../../../examples/streams/server.omg) shares one existing
+[listener](../../../stack/sockets/#accept-connections-from-an-approved-peer)
+between two authenticated IPC channels. A worker can only claim a
+connection from the IP and local port the provider already authorized.
+
+1. Grant the listener owner enough sockets for the listener and backlog.
+   Call `service.listen` and drive SYN admission. Assign a distinct
+   account to each worker. The listener, its unclaimed connections and
+   all workers share the service's eight socket slots.
+2. Set `Worker.provider` to the listener owner. Set `owner`, `service`,
+   `connections`, `send_bytes` and `bytes_per_second` as for an
+   outgoing permit. Set `expires` no later than the listener deadline.
+   Pass the channel, listener handle, worker and current milliseconds
+   to `provider.attach_listener` after the endpoint, broker and service.
+3. Drive each active endpoint once per turn. A successful OPEN spends
+   one attempt. Only READY can claim the oldest established child.
+   Until it succeeds, READ, READ_WHEN_READY, WRITE and SHUTDOWN return
+   `WouldBlock` without touching the backlog. Yield between checks.
+   An accepted connection can already have data and EOF. Readiness
+   for writing is independent of EOF.
+4. Check `accepted` and `peer_port` on the endpoint. The port describes
+   the last accepted connection and clears on a new OPEN. The worker
+   receives only its existing stream protocol. No application selects
+   a socket, worker identity or peer. Each worker owns at most one
+   accepted socket at a time.
+5. A CLOSE before assignment releases the attempt without consuming a
+   child. After assignment it releases only that worker's connection.
+   Revoke all worker endpoints as well as the listener to stop the
+   service. Replacing the listener invalidates its old handle and
+   cannot authorize another claim through it.
 
 ### Pending reads
 
