@@ -1,0 +1,147 @@
+// A binary PUT followed by a byte-for-byte GET on the same connection.
+// Check the origin before writing. A refused PUT ends this session.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {runtime}/time.omg;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_http_client}/client.omg as session;
+use {network_http_client}/client.omg as http;
+use {omega}/language/core/collections/slice.omg;
+use consumer.omg;
+use {resource_service}/costs.omg;
+
+public machine asset(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    end: u64
+) -> u64
+    blocks?
+{
+    blocks? |consumer|::asset(gate, channel, end)
+}
+
+// A sequence of distinct eight-byte records. The payload includes
+// embedded zeroes, non-ASCII bytes and CRLF throughout.
+machine fill(
+    payload: @mutable [u8; 8192],
+    record: u64
+)
+    terminates by 1024 -| record
+{
+    match record < 1024 {
+        true -> {
+            let offset: u64 = record * 8;
+            payload[offset] = (48 + record / 1000) as u8;
+            payload[offset + 1] = (48 + (record / 100) % 10) as u8;
+            payload[offset + 2] = (48 + (record / 10) % 10) as u8;
+            payload[offset + 3] = (48 + record % 10) as u8;
+            payload[offset + 4] = 0;
+            payload[offset + 5] = 255;
+            payload[offset + 6] = 13;
+            payload[offset + 7] = 10;
+        },
+        false -> {}
+    };
+    transition record < 1024 {
+        true -> fill(payload, record + 1),
+        false -> {}
+    }
+}
+
+public machine page(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    end: u64
+) -> u64
+    blocks?
+{
+    mutable connection: |session|::Session;
+    mutable payload: [u8; 8192];
+    mutable received: [u8; 8192];
+    fill(@mutable payload, 0);
+    let resume: u64 = |clock|::ticks(gate) +| 20;
+    match resume < end {
+        true -> {
+            _ = blocks? |time|::park_until(gate, resume);
+        },
+        false -> {}
+    };
+    let address: @[u8] = "http://omega.invalid:18184/drop/records.bin";
+    let opened: bool8 = blocks? |session|::open(gate, @mutable connection, @channel, "http://omega.invalid:18184", 2, end);
+    let denied: bool8 = opened && ((blocks? |session|::put_when_ready(
+        gate,
+        @mutable connection,
+        "http://other.invalid:18184/drop/records.bin",
+        @payload[..],
+        @mutable received[..]
+    )) in |http|::Outcome::Denied);
+    let result: u64 = match denied && connection.requests.remaining == 2 {
+        false -> 51,
+        true -> {
+            |clock|::report(gate, "Network cross-origin PUT denied before write\n");
+            let reply: |http|::Outcome = blocks? |session|::put_when_ready(gate, @mutable connection, address, @payload[..], @mutable received[..]);
+            let counts: [u64; 5] = [
+                connection.upload.probes,
+                connection.upload.writes,
+                connection.upload.offered,
+                connection.upload.queued,
+                connection.upload.partial
+            ];
+            |costs|::log(gate, "Network PUT body", @counts[..]);
+            match reply {
+                |http|::Outcome::Received { status, length, reusable } ->
+                    match {
+                        status == 409 && length > 0 -> {
+                            let retired: bool8 = !reusable || (blocks? |session|::cancel(gate, @mutable connection));
+                            match retired {
+                                true -> {
+                                    |clock|::report(gate, "Network PUT conflict retired without replay\n");
+                                    52
+                                },
+                                false -> 53
+                            }
+                        },
+                        status == 201 && length == 0 && reusable -> {
+                            let confirmed: bool8 = blocks? readback(gate, @mutable connection, address, @payload[..], @mutable received[..]);
+                            match confirmed {
+                                true -> {
+                                    |clock|::report(gate, "Network PUT and readback verified 8192 bytes\n");
+                                    0
+                                },
+                                false -> 54
+                            }
+                        },
+                        _ -> 55
+                    },
+                |http|::Outcome::Disconnected -> {
+                    let interrupted: bool8 = connection.upload.probes > connection.upload.writes && connection.upload.queued < 8192 && connection.requests.closed;
+                    match interrupted {
+                        true -> {
+                            |clock|::report(gate, "Network PUT stopped before body completion\n");
+                            57
+                        },
+                        false -> 56
+                    }
+                },
+                _ -> 56
+            }
+        }
+    };
+    result
+}
+
+machine readback(
+    gate: @|kernel|::Gate,
+    connection: @mutable |session|::Session,
+    address: @[u8],
+    expected: @[u8],
+    body: @mutable [u8]
+) -> bool8
+    blocks?
+{
+    let verified: bool8 = match blocks? |session|::get_when_ready(gate, connection, address, body) {
+        |http|::Outcome::Received { status, length, reusable } -> status == 200 && length == 8192 && !reusable && |slice|::bytes_equal(body, expected),
+        _ -> false
+    };
+    verified
+}

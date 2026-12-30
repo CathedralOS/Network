@@ -166,13 +166,35 @@ the owner's limit and the service's eight-slot capacity.
   Its expiry becomes the listener's original binding deadline. Data
   and FIN received before acceptance are preserved.
 - Cancel the listener to stop admission and release all unclaimed
-  children. Claimed sockets remain independent. Revoke the owner to
-  release those too. Reading or writing a listening socket directly
-  returns `Invalid`.
+  children. Claimed sockets remain independent. Revoke each current
+  owner to release its sockets. Reading or writing a listening socket
+  directly returns `Invalid`.
 
 See the [dual-stack listener lab](../../tests/tcp_linux/accept.md)
 for three concurrent Linux clients, data before acceptance and
 listener cancellation while the accepted sockets remain live.
+
+### Hand an accepted connection to another account
+
+Only the trusted provider selects the listener owner, handle and
+destination owner. Use `service.listener_binding(service, owner,
+listener, now)` to read the listener's fixed authorization. A zero
+local port means the listener is unavailable. Revalidate the handle
+on each operation.
+
+`service.accept_for(service, owner, listener, worker, now)` claims
+the next eligible connection directly into an existing worker account.
+Both accounts must be live, distinct and on the same scope. The worker
+must have socket credit. Refusal leaves the live queue intact. Ordinary
+deadline processing still applies.
+
+On success a new generation invalidates any previous handle to this
+slot. The listener owner regains one socket credit. The worker now
+owns the slot and pays for reads and writes under its send limit. The
+earlier of the worker grant and listener binding deadlines applies.
+Socket count, route references and tuple reservations stay unchanged.
+Revoking the listener owner does not recall a transferred connection.
+To revoke the entire service, include all its workers.
 
 ## Event loop and readiness
 
@@ -180,7 +202,10 @@ listener cancellation while the accepted sockets remain live.
   interval of 1–3600000 ms. Only matching admitted sockets receive
   data. New connections require the explicit SYN admission path. Deliveries preserve
   UDP boundaries. A packet arriving while the receive slot is full is
-  dropped and counted. The first message remains readable.
+  dropped and counted. The first message remains readable. To reject
+  a queued message explicitly, call `service.discard_datagram` with
+  the current owner and handle. Success charges one drop and no read
+  bytes. An empty queue or a TCP handle returns false.
 - Call `driver.poll` after input, application operations, route changes
   and each due timer. Send exactly the returned nonzero `frame.size`
   bytes once on the event's scope. An unsent frame counts as loss.

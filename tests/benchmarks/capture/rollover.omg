@@ -1,0 +1,186 @@
+// Start one block before zero. After 131072 more 32 KiB blocks,
+// the same raw sequence positions are legitimate new data.
+use output.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {network_tcp}/wire.omg as tcp;
+use {network_ipv4}/wire.omg as ip;
+use {network_pcap}/pcap.omg as pc;
+use {network_pcapng}/pcapng.omg as ng;
+use {network_pcapng}/writer.omg;
+
+data Trace {
+    section: |writer|::Writer;
+    format: |pc|::Format;
+    next_generation: bool8;
+    packet_number: u64;
+    close: bool8;
+    frame: [u8; 32808];
+    record: [u8; 32840];
+}
+
+machine start(
+    trace: @mutable Trace
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable header: [u8; 72];
+    let interface: |ng|::Interface = |ng|::Interface {
+        link_type: 101,
+        snaplen: 65535,
+        resolution: 6,
+        offset_seconds: 0
+    };
+    let ready: bool8 = match trace.next_generation {
+        true ->
+            |writer|::section(@mutable trace.section, @mutable header[..], true) == 28 && |writer|::describe(
+                @mutable trace.section,
+                @mutable header[28..],
+                interface
+            ) == 44 && |output|::send(@header[..]),
+        false -> |pc|::write_header(@mutable header[..], trace.format) == 24 && |output|::send(@header[..24])
+    };
+    ready
+}
+
+machine emit(
+    trace: @mutable Trace,
+    reverse: bool8,
+    flags: u16,
+    sequence: u32,
+    acknowledgment: u32,
+    payload_length: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires payload_length <= 32768
+{
+    let source: u32 = match reverse {
+        true -> 0xc0000202,
+        false -> 0xc0000201
+    };
+    let destination: u32 = match reverse {
+        true -> 0xc0000201,
+        false -> 0xc0000202
+    };
+    let network: |ip|::View = |ip|::View {
+        source: source,
+        destination: destination,
+        protocol: 6,
+        ttl: 64,
+        ..
+    };
+    let segment: |tcp|::View = |tcp|::View {
+        header_length: 20,
+        source_port: match reverse {
+            true -> 52000,
+            false -> 51000
+        },
+        destination_port: match reverse {
+            true -> 51000,
+            false -> 52000
+        },
+        window: 65535,
+        flags: flags,
+        sequence: sequence,
+        acknowledgment: acknowledgment,
+        ..
+    };
+    let length: u64 = payload_length + 40;
+    trace.packet_number = trace.packet_number +| 1;
+    let ticks: u64 = trace.packet_number *| 1000;
+    let encoded: bool8 = |ip|::encode_header(@mutable trace.frame[..], network, payload_length + 20) == 20 && |tcp|::encode_ipv4(
+        @mutable trace.frame[20..length],
+        segment,
+        source,
+        destination
+    );
+    let written: u64 = match trace.next_generation {
+        true -> |writer|::packet(@trace.section, @mutable trace.record[..], 0, ticks, length, @trace.frame[..length]),
+        false -> |pc|::write_packet(@mutable trace.record[..], trace.format, ticks, length, @trace.frame[..length])
+    };
+    encoded && written > 0 && written <= 32840 && |output|::send(@trace.record[..written])
+}
+
+machine transfer(
+    trace: @mutable Trace,
+    sequence: u32,
+    remaining: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    terminates by remaining
+{
+    let next: u32 = sequence +% 32768;
+    let repeat: bool8 = next == 0 || remaining == 1;
+    // Distinguish the final block from an earlier cycle at the same
+    // raw sequence number. Its retransmission must still match.
+    match trace.close && remaining == 1 {
+        true -> {
+            trace.frame[40] = 65;
+        },
+        false -> {}
+    };
+    let sent: bool8 = remaining == 0 || (emit(trace, false, |tcp|::ACK, sequence, 1001, 32768) && emit(trace, true, |tcp|::ACK, 1001, next, 0)
+        && (!repeat || emit(trace, false, |tcp|::ACK, sequence, 1001, 32768)));
+    transition {
+        remaining == 0 && trace.close -> finish(trace, sequence),
+        remaining == 0 -> true,
+        !sent -> false,
+        _ -> transfer(trace, next, remaining - 1)
+    }
+}
+
+public machine capture(
+    next_generation: bool8,
+    blocks: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    generate(next_generation, blocks, false)
+}
+
+machine finish(
+    trace: @mutable Trace,
+    sequence: u32
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    trace.frame[40] = 66;
+    let next: u32 = sequence +% 1;
+    emit(trace, false, |tcp|::FIN | |tcp|::ACK, sequence, 1001, 0) && emit(trace, true, |tcp|::FIN | |tcp|::ACK, 1001, next, 1) && emit(
+        trace,
+        false,
+        |tcp|::ACK,
+        next,
+        1003,
+        0
+    )
+}
+
+public machine complete(
+    next_generation: bool8,
+    blocks: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    generate(next_generation, blocks, true)
+}
+
+machine generate(
+    next_generation: bool8,
+    blocks: u64,
+    close: bool8
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable trace: Trace;
+    trace.close = close;
+    trace.next_generation = next_generation;
+    trace.format = |pc|::Format { little: true, snaplen: 65535, link_type: 101, .. };
+    start(@mutable trace) && emit(@mutable trace, false, |tcp|::SYN, 0xffff7fff, 0, 0) && emit(
+        @mutable trace,
+        true,
+        |tcp|::SYN | |tcp|::ACK,
+        1000,
+        0xffff8000,
+        0
+    ) && emit(@mutable trace, false, |tcp|::ACK, 0xffff8000, 1001, 0) && transfer(@mutable trace, 0xffff8000, blocks)
+}

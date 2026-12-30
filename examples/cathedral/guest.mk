@@ -58,7 +58,10 @@ define check_peers
 	    command -v iptables >/dev/null
 	    command -v tshark >/dev/null
 	fi
-	if test "$(GUEST)" = listening || test "$(GUEST)" = streams; then
+	if test "$(DATAGRAM)" = 1; then
+	    command -v tshark >/dev/null
+	    timeout 180 "$$OMEGA_BIN" build --build-dir build/datagram-peer examples/streams/datagrams/peer/build.omg </dev/null
+	elif test "$(GUEST)" = listening || test "$(GUEST)" = streams; then
 	    export SOCAT="$${SOCAT:-socat}"
 	    command -v "$$SOCAT" >/dev/null
 	    command -v tshark >/dev/null
@@ -102,7 +105,8 @@ package smoke tap:
 	        export SOCAT="$${SOCAT:-socat}"
 	        command -v "$$SOCAT" >/dev/null
 	    fi
-	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)"
+	    export ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
+	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)" UPLOAD="$(UPLOAD)"
 	fi
 	if test "$@" != package; then
 	    $(check_peers)
