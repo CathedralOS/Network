@@ -202,7 +202,10 @@ To revoke the entire service, include all its workers.
   interval of 1–3600000 ms. Only matching admitted sockets receive
   data. New connections require the explicit SYN admission path. Deliveries preserve
   UDP boundaries. A packet arriving while the receive slot is full is
-  dropped and counted. The first message remains readable.
+  dropped and counted. The first message remains readable. To reject
+  a queued message explicitly, call `service.discard_datagram` with
+  the current owner and handle. Success charges one drop and no read
+  bytes. An empty queue or a TCP handle returns false.
 - Call `driver.poll` after input, application operations, route changes
   and each due timer. Send exactly the returned nonzero `frame.size`
   bytes once on the event's scope. An unsent frame counts as loss.
