@@ -1,0 +1,244 @@
+// Each listening slot authorizes one peer address with any nonzero TCP
+// source port. Pending children share the ordinary socket table.
+use accounts.omg as a;
+use model.omg as m;
+use {network_transport}/stream.omg;
+use {network_transport}/routed.omg as route;
+use {network_transport}/frame.omg;
+use {network_neighbor}/frames.omg as links;
+use {network_internet}/address.omg as ip;
+use {network_internet}/bytes.omg as be;
+use {network_tcp_window}/connection.omg as tcp;
+use {network_pmtu}/cache.omg as mtu;
+use {network_routing}/table.omg as rt;
+
+public machine prepare(
+    slot: @mutable |m|::Slot,
+    b: |route|::Binding,
+    backlog: u64,
+    pending_ms: u64,
+    now: u64
+) -> bool8 {
+    let valid: bool8 = b.local_port != 0 && b.remote_port == 0 && b.expires > now && |links|::valid(b.link) && |ip|::unicast(b.peer) && b.peer.version == b.link.local.version
+        && !|ip|::equal(b.link.local, b.peer);
+    match valid {
+        true -> {
+            slot.flow.channel.binding = b;
+            slot.flow.channel.active = true;
+            slot.backlog = backlog;
+            slot.pending_ms = pending_ms;
+        },
+        false -> {}
+    };
+    valid
+}
+
+// Prime only this listener's fixed, provider-approved next hop.
+public machine prime(
+    ctx: @mutable |route|::Context,
+    b: |route|::Binding,
+    out: @mutable |frame|::Frame,
+    now: u64
+) -> |stream|::Event {
+    let p: |mtu|::Path = |route|::path(ctx, b, now);
+    let result: |route|::Access = match p.route.status in |rt|::Status::Ready {
+        true -> |route|::resolve_link(ctx, b, out, p, now),
+        false -> |route|::Access { status: |route|::Status::NoRoute, .. }
+    };
+    let expiry: u64 = p.route.expires;
+    let deadline: u64 = match expiry != 0 && (result.deadline == 0 || expiry < result.deadline) {
+        true -> expiry,
+        false -> result.deadline
+    };
+    |stream|::Event { status: result.status, deadline: deadline, .. }
+}
+
+data Queue [copy] {
+    pending: u64;
+    ready: u64;
+    index: u64;
+    generation: u64;
+}
+
+machine inspect(
+    s: @|m|::Service,
+    parent: u64
+) -> Queue {
+    scan(s, parent, 0, Queue { index: 8,.. })
+
+    machine scan(
+        s: @|m|::Service,
+        parent: u64,
+        i: u64,
+        found: Queue
+    ) -> Queue
+        requires i < 8
+        terminates by 8 - i
+    {
+        mutable q: Queue = found;
+        match s.slots[i].parent == parent && parent != 0 {
+            true -> {
+                q.pending = q.pending +| 1;
+                let phase: |tcp|::Phase = s.slots[i].flow.connection.phase;
+                match (phase in |tcp|::Phase::Open) || (phase in |tcp|::Phase::CloseWait) {
+                    true -> {
+                        q.ready = q.ready +| 1;
+                        match q.index == 8 || s.slots[i].generation < q.generation {
+                            true -> {
+                                q.index = i;
+                                q.generation = s.slots[i].generation;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition i == 7 {
+            true -> q,
+            false -> scan(s, parent, i + 1, q)
+        }
+    }
+}
+
+public machine ready(
+    s: @|m|::Service,
+    i: u64
+) -> |m|::Ready
+    requires i < 8
+{
+    let q: Queue = inspect(s, s.slots[i].generation);
+    |m|::Ready {
+        status: |m|::Status::OK,
+        readable: q.ready > 0,
+        available: q.ready,
+        expires: s.slots[i].flow.channel.binding.expires,
+        ..
+    }
+}
+
+public machine claim(
+    s: @mutable |m|::Service,
+    i: u64
+) -> |m|::Accepted
+    requires i < 8
+{
+    let q: Queue = inspect(s, s.slots[i].generation);
+    let child: u64 = q.index;
+    let result: |m|::Accepted = match child < 8 {
+        true -> {
+            s.slots[child].parent = 0;
+            s.slots[child].flow.channel.binding.expires = s.slots[i].flow.channel.binding.expires;
+            |m|::Accepted {
+                status: |m|::Status::OK,
+                handle: |m|::Handle { index: child, generation: q.generation },
+                binding: s.slots[child].flow.channel.binding
+            }
+        },
+        false -> |m|::Accepted { status: |m|::Status::WouldBlock, .. }
+    };
+    result
+}
+
+public data Admission [copy] {
+    status: |route|::Status;
+    listener: |m|::Handle;
+}
+
+// The header hint just selects candidates. Only stream.input can admit
+// the complete checksummed SYN for a currently usable route and neighbor.
+public machine offer(
+    s: @mutable |m|::Service,
+    scope: u64,
+    f: @|frame|::Frame,
+    initial: u32,
+    now: u64
+) -> Admission {
+    let n: u64 = f.size;
+    let kind: u16 = |be|::word(@f.bytes[..], 12);
+    let off: u64 = match {
+        kind == 0x0800 && n >= 54 && f.bytes[23] == 6 -> 34,
+        kind == 0x86dd && n >= 74 && f.bytes[20] == 6 -> 54,
+        _ -> 0
+    };
+    let src: u16 = |be|::word(@f.bytes[..], off);
+    let dst: u16 = |be|::word(@f.bytes[..], off + 2);
+    transition {
+        n > 1514 || off == 0 || off > 54 || src == 0 || dst == 0 || f.bytes[off + 13] != 2 -> Admission { status: |route|::Status::Discarded, .. },
+        _ -> find(s, scope, f, initial, now, src, dst, 0)
+    }
+
+    machine find(
+        s: @mutable |m|::Service,
+        scope: u64,
+        f: @|frame|::Frame,
+        initial: u32,
+        now: u64,
+        src: u16,
+        dst: u16,
+        i: u64
+    ) -> Admission
+        requires i < 8
+        terminates by 8 - i
+    {
+        let b: |route|::Binding = s.slots[i].flow.channel.binding;
+        let result: Admission = match s.slots[i].backlog > 0 && b.link.scope == scope && b.local_port == dst {
+            true -> validate(s, i, f, initial, src, now),
+            false -> Admission { status: |route|::Status::Discarded, .. }
+        };
+        transition {
+            i == 7 || !(result.status in |route|::Status::Discarded) -> result,
+            _ -> find(s, scope, f, initial, now, src, dst, i + 1)
+        }
+    }
+}
+
+machine validate(
+    s: @mutable |m|::Service,
+    i: u64,
+    f: @|frame|::Frame,
+    initial: u32,
+    src: u16,
+    now: u64
+) -> Admission
+    requires i < 8
+{
+    let parent: u64 = s.slots[i].generation;
+    let owner: u64 = s.slots[i].owner;
+    let n: u64 = s.slots[i].account;
+    let timeout: u64 = now +| s.slots[i].pending_ms;
+    mutable b: |route|::Binding = s.slots[i].flow.channel.binding;
+    b.remote_port = src;
+    match timeout < b.expires {
+        true -> {
+            b.expires = timeout;
+        },
+        false -> {}
+    };
+    mutable candidate: |stream|::Stream;
+    let valid: bool8 = !|a|::conflict(s, owner, |m|::Mode::Passive, b) && |stream|::open(@mutable candidate, b, initial, true, true, now) && (|stream|::input(
+        @mutable s.context,
+        @mutable candidate,
+        f,
+        now,
+        0
+    ) in |route|::Status::Accepted);
+    let child: u64 = |a|::free(s);
+    let status: |route|::Status = match {
+        !valid -> |route|::Status::Discarded,
+        n >= 4 || child >= 8 || s.serial == 0xffffffffffffffff || s.accounts[n].active >= s.accounts[n].policy.sockets || inspect(s, parent).pending >= s.slots[i].backlog ->
+            |route|::Status::Full,
+        _ -> {
+            s.slots[child].flow = move candidate;
+            s.slots[child].parent = parent;
+            |a|::charge(s, child, n, |m|::Mode::Passive);
+            |route|::Status::Accepted
+        }
+    };
+    Admission {
+        status: status,
+        listener: |m|::Handle { index: i, generation: parent }
+    }
+}
