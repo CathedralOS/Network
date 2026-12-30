@@ -128,3 +128,11 @@ writer as [HTTP/3](../../hosted/http3/).
 GET, HEAD, CONNECT, POST, PUT, DELETE, PATCH, OPTIONS, TRACE or an opaque
 `other` category for analysis. It performs no token validation. The
 framer accepts extension methods according to the usual token grammar.
+
+## Cross-origin request fields
+
+[request_fields.omg](request_fields.omg) bounds the author fields shared
+by TCP and QUIC providers, checks printable ASCII and rejects mixed
+preflight and GET fields. There is no method or credential selection at
+this layer. The [CORS client](../../clients/cors/) decides when a
+preflight is required and when to expose a response.
