@@ -36,3 +36,34 @@ are omitted. Existing entries and frame totals keep accumulating. A nonzero
 once each. Checksum offload may affect local observations.
 
 Run `make check-analysis/statistics` for native and Psi comparisons.
+
+## Streaming intervals
+
+Import [interval.omg](interval.omg) and set a fresh `Series.seconds` to
+a positive whole-second width. Supply every packet in capture order with
+`observe(@mutable series, record, device_index, selected)`. Use the packet
+report's device index, or zero if unavailable. Emit the returned row
+whenever `row.counts.packets` is nonzero. At EOF, also emit the nonempty
+rows from `remaining(@series, i)` for `0 <= i < 2 * series.count`.
+
+The first timed packet on each section, interface and device defines
+that clock's origin even when excluded by the filter. An interval of
+index *k* starts at origin plus *k* times the width and excludes the next
+boundary. Computation uses integer ticks and the interface's decimal or
+binary resolution. An interval too wide for the timestamp domain still
+covers all observations at or after the origin. Empty intervals are
+omitted even across long gaps.
+
+Only the largest selected time bucket remains open per key. Older selected
+observations produce additive rows with `late` set. An observation before
+the origin uses `negative=true` and an unsigned index magnitude, rounded
+away from zero. Combine rows by scope and signed index, summing counts
+and taking the minimum and maximum of the length extrema. Untimed packets
+form a separate row per key with `timed=false`.
+
+Storage is bounded to 64 keys across the capture. Each timed record can
+reserve a key. Selected untimed records can also reserve a key. An
+unrepresentable resolution code, a clock profile change, a zero width
+or an untracked key increments `omitted` for selected packets. The totals
+in `selected` include those packets. Counts saturate at the unsigned
+64-bit maximum and `saturated` indicates overflow.
