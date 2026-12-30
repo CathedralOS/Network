@@ -120,3 +120,12 @@ writes 2, 4 and 5 reach smoltcp initially. Each duplicate ACK reports a
 single range. Retaining the nearest boundary lets the endpoint repair
 write 1 alone. The partial ACK identifies another gap, prompting repair
 of write 3. The listener receives `abcdefghij` before any timeout.
+
+A provider with a verified path limit can call `restrict_payload` before
+polling. Supply the byte budget after fixed IP and TCP headers. Values
+28–535 can lower the connection's 536-byte ceiling. This also limits
+SACK option space and subsequent SYN MSS offers. A decrease below the
+current sender MSS schedules smaller repairs of outstanding bytes.
+Each cumulative ACK through that flight can trigger another repair.
+Larger values never raise the cap. The endpoint itself does not validate
+ICMP messages or choose a route.
