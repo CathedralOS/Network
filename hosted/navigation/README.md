@@ -1,5 +1,13 @@
 # Same-origin HTTPS navigation
 
+Start at [session.omg](session.omg). `get` checks the partition and trust
+path, `follow` checks the grant at every hop, and `load` chooses between
+a cached body and a hosted HTTP exchange. On receipt,
+[cookies.omg](cookies.omg) processes fields in order and invalidates
+cached bodies when credentials change. [slots.omg](slots.omg) handles
+lookup, revalidation and replacement. [model.omg](model.omg) describes
+the state cleared by `revoke` and the page returned to the caller.
+
 Build the Linux x86-64 application in tests/navigation for a complete
 caller. This optional service combines the IDNA, public suffix, cookie,
 redirect and private cache policies with the hosted HTTPS provider.

@@ -26,3 +26,13 @@ Run hosted examples with a timeout. Record what was actually tested.
 - Update imports, links, build recipes and fixture paths together. Keep CLI
   views and fixture data separate. After changing packet evidence, run the
   packet and inspector suites and `make inspect` with local fixtures.
+
+## Hosted requests and sessions
+
+- Keep grant checks visible from the public entry file. Share validation
+  across request modes where their rules match. Keep provider declarations
+  and callback signatures aligned with the native bindings in build.omg.
+- Trace every start through success, partial failure, timeout and cancellation.
+  Finish pending callbacks before freeing their queues. Keep cache and cookie
+  invalidation visible from the response path. Exercise these paths with the
+  isolated local peers in tests/peers.

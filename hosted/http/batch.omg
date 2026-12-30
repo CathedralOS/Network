@@ -1,0 +1,255 @@
+// One context and cancellation token per batch. Drain all pending jobs before disposal.
+use {network_tls_guard}/guard.omg;
+use {omega}/language/core/collections/slice.omg;
+use headers.omg;
+use model.omg;
+use provider.omg;
+use request.omg;
+
+data Pending {
+    message: u64;
+    stream: u64;
+    queue: u64;
+    used: u64;
+}
+
+data Group {
+    session: u64;
+    token: u64;
+    context: u64;
+    pending: [Pending; 8];
+}
+
+machine run(
+    origin: @[u8],
+    anchors: @[u8; 4096],
+    timeout_ms: u32,
+    jobs: @mutable [|model|::Job]
+) -> u8
+    terminates?
+{
+    mutable group: Group;
+    let context: u64 = |provider|::Async::context();
+    group.context = context;
+    let ok: u8 = match context == 0 {
+        true -> |model|::UNAVAILABLE,
+        false -> {
+            |provider|::Async::push(context);
+            group.session = |provider|::Provider::session();
+            group.token = |provider|::Async::token();
+            let timer: u64 = |provider|::Async::timer(timeout_ms);
+            let database: u64 = match anchors[0] == 0 {
+                true -> 0,
+                false -> |provider|::Provider::database(anchors, 0)
+            };
+            let outcome: u8 = match {
+                group.session == 0 || group.token == 0 || timer == 0 -> |model|::UNAVAILABLE,
+                anchors[0] != 0 && database == 0 -> |model|::TRUST_FAILED,
+                _ -> {
+                    |provider|::Provider::proxy(group.session, 0);
+                    |provider|::Provider::timeout(group.session, 1 + (timeout_ms / 1000));
+                    match database != 0 {
+                        true -> |provider|::Provider::trust_store(group.session, database),
+                        false -> {}
+                    };
+                    |provider|::Async::on_timeout::<|provider|::Deadline::fire>(timer, group.token, 0);
+                    match |provider|::Async::attach(timer, context) != 0 {
+                        false -> |model|::UNAVAILABLE,
+                        true -> {
+                            submit(@mutable group, origin, jobs, 0);
+                            drive(@mutable group, jobs);
+                            |model|::OK
+                        }
+                    }
+                }
+            };
+            match timer != 0 {
+                true -> {
+                    |provider|::Async::destroy(timer);
+                    |provider|::Async::free_timer(timer);
+                },
+                false -> {}
+            };
+            |provider|::unref(group.session);
+            |provider|::unref(group.token);
+            |provider|::unref(database);
+            |provider|::drain_closes(context, 64);
+            |provider|::Async::pop(context);
+            |provider|::Async::free_context(context);
+            outcome
+        }
+    };
+    ok
+}
+
+machine submit(
+    group: @mutable Group,
+    origin: @[u8],
+    jobs: @mutable [|model|::Job],
+    job_index: u64
+)
+    requires job_index <= 8
+    terminates by 8u64 - job_index
+{
+    match job_index < 8 && job_index < jobs.length {
+        true -> begin(group.session, group.token, @mutable group.pending[job_index], origin, @mutable jobs[job_index]),
+        false -> {}
+    };
+    transition {
+        job_index >= 8 || job_index >= jobs.length -> {},
+        _ -> submit(group, origin, jobs, job_index + 1)
+    }
+}
+
+machine begin(
+    session: u64,
+    token: u64,
+    pending: @mutable Pending,
+    origin: @[u8],
+    job: @mutable |model|::Job
+) {
+    mutable fresh: |model|::Response;
+    job.response = fresh;
+    job.connection = 0;
+    mutable uri: [u8; 8192];
+    let path_length: u64 = job.size;
+
+    let valid: bool8 = path_length > 0 && path_length <= 4096 && |request|::prepare_uri(origin, @job.path[..path_length], @mutable uri);
+
+    let method: [u8; 8] = [71, 69, 84, 0, 0, 0, 0, 0];
+    let message: u64 = match valid {
+        true -> |guard|::message(@method, @uri),
+        false -> 0
+    };
+    job.response.outcome = match message == 0 {
+        true -> |model|::REFUSED,
+        false -> {
+            pending.message = message;
+            pending.queue = |provider|::Async::queue();
+            |provider|::Provider::flags(message, 2);
+            |provider|::Async::start_send::<|provider|::Dispatch::ready>(session, message, 0, token, pending.queue);
+            0
+        }
+    };
+}
+
+machine drive(
+    group: @mutable Group,
+    jobs: @mutable [|model|::Job]
+)
+    terminates?
+{
+    let waiting: bool8 = sweep(group, jobs, 0, false);
+    match waiting {
+        true -> {
+            _ = |provider|::Async::step(group.context, 1);
+        },
+        false -> {}
+    };
+    transition waiting {
+        true -> drive(group, jobs),
+        false -> {}
+    }
+}
+
+machine sweep(
+    group: @mutable Group,
+    jobs: @mutable [|model|::Job],
+    job_index: u64,
+    waiting: bool8
+) -> bool8
+    requires job_index <= 8
+    terminates by 8u64 - job_index
+{
+    let active: bool8 = job_index < 8 && job_index < jobs.length && group.pending[job_index].queue != 0 && advance(
+        group.session,
+        group.token,
+        @mutable group.pending[job_index],
+        @mutable jobs[job_index]
+    );
+    transition {
+        job_index >= 8 || job_index >= jobs.length -> waiting,
+        _ -> sweep(group, jobs, job_index + 1, waiting || active)
+    }
+}
+
+machine advance(
+    session: u64,
+    token: u64,
+    pending: @mutable Pending,
+    job: @mutable |model|::Job
+) -> bool8 {
+    let result: u64 = |provider|::Async::take(pending.queue);
+    let more: bool8 = match result == 0 {
+        true -> true,
+        false -> {
+            let canceled: bool8 = |provider|::Async::cancelled(token) != 0;
+            let outcome: u8 = match pending.stream == 0 {
+                true -> {
+                    pending.stream = |provider|::Async::finish_send(session, result, 0);
+                    match {
+                        pending.stream == 0 -> |model|::FAILED,
+                        |provider|::Provider::certificate(pending.message) == 0 || |provider|::Provider::errors(pending.message) != 0 -> |model|::TRUST_FAILED,
+                        !|headers|::metadata(pending.message, @mutable job.response) -> |model|::LIMIT,
+                        _ -> {
+                            job.connection = |provider|::Async::connection(pending.message);
+                            0
+                        }
+                    }
+                },
+                false -> chunk(pending, job, result)
+            };
+            |provider|::unref(result);
+            match !canceled && outcome == 0 {
+                true -> {
+                    |provider|::Async::start_read::<|provider|::Dispatch::ready>(pending.stream, 2048, 0, token, pending.queue);
+                    true
+                },
+                false -> {
+                    job.response.outcome = match canceled {
+                        true -> |model|::CANCELLED,
+                        false -> outcome
+                    };
+                    job.response.length = match job.response.outcome == |model|::OK {
+                        true -> pending.used,
+                        false -> 0
+                    };
+                    |provider|::unref(pending.stream);
+                    |provider|::unref(pending.message);
+                    |provider|::Async::free_queue(pending.queue);
+                    pending.queue = 0;
+                    false
+                }
+            }
+        }
+    };
+    more
+}
+
+machine chunk(
+    pending: @mutable Pending,
+    job: @mutable |model|::Job,
+    result: u64
+) -> u8 {
+    let bytes: u64 = |provider|::Async::finish_read(pending.stream, result, 0);
+    let status: u8 = match bytes == 0 {
+        true -> |model|::FAILED,
+        false -> {
+            mutable chunk_length: u64;
+            let data: u64 = |provider|::Async::data_pointer(bytes, @mutable chunk_length);
+            mutable scratch: [u8; 2048];
+            let ok: u8 = match {
+                chunk_length == 0 -> |model|::OK,
+                data == 0 || chunk_length > 2048 || |provider|::Provider::copy(@mutable scratch, data, chunk_length) == 0 -> |model|::FAILED,
+                !|slice|::copy_bytes_range(@scratch[..], @mutable job.bytes[..], 0, pending.used, chunk_length) -> |model|::LIMIT,
+                _ -> {
+                    pending.used = pending.used +| chunk_length;
+                    0
+                }
+            };
+            |provider|::Async::free_bytes(bytes);
+            ok
+        }
+    };
+    status
+}

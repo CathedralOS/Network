@@ -1,5 +1,23 @@
 # Authorized HTTPS on Linux x86-64
 
+Start at [fetch.omg](fetch.omg) for the public calls and
+[model.omg](model.omg) for their data. [Request checks](request.omg)
+and [header handling](headers.omg) are shared. Follow one execution path
+from the caller to its cleanup.
+
+- `get`, `exchange`, `dispatch` and `proxy_get` converge at `route`, then
+  [buffered.omg](buffered.omg) owns the send, bounded read and release.
+- `batch` enters [batch.omg](batch.omg). A shared deadline cancels jobs.
+  Each pending completion must be finished before its queue is freed.
+- `stream` brackets consumer calls with start and end in
+  [transfer.omg](streaming/transfer.omg). Follow
+  [operation.omg](streaming/operation.omg) for deadlines and completion,
+  or [decoding.omg](streaming/decoding.omg) for framing and gzip.
+
+[provider.omg](provider.omg) holds the native contracts and callbacks
+bound by [build.omg](build.omg). Disposal drains outstanding close work
+before releasing a private context.
+
 This optional Omega package delegates HTTP/1.1, HTTP/2, HPACK, ALPN,
 TLS and content decoding to libsoup 3 and GIO. It deliberately stays
 outside the portable wire packages. Install libsoup 3.6, glib-networking,
