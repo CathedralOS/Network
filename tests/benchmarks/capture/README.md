@@ -10,6 +10,45 @@ The **check** target generates two local files over 2 MiB, verifies a final matc
 
 The time printed by Bash measures each complete pipeline including generation, pipe I/O, filtering, dissection and JSON export. This is a throughput test of scanning over large records with one matching field. It does not estimate the cost of full protocol decoding or printing every packet. For a rough GiB/s measurement divide four by elapsed seconds for each pipeline.
 
+## TCP sequence rollover
+
+```sh
+make -f tests/benchmarks/capture/Makefile rollover
+```
+
+Use GNU time, jq and TShark. [The generator](rollover.omg) starts
+one 32 KiB block before sequence zero, sends 131,074 data blocks and
+interleaves cumulative ACKs. Three deliberate repeats follow ACKs.
+There are 4,295,032,832 new bytes and 98,304 repeated positions.
+Each reader gets a fresh, deterministic pipe. Keep about 35 MiB free
+for TSV output. CI runs `rollover-small` after building the inspector.
+
+[Check](rollover.awk) every raw sequence, acknowledgment and ACK frame
+reference against TShark and require valid TCP and IP checksums. Check
+the exact [diagnostic rows](rollover.jq) against the generated trace.
+Across 262,154 packets per format, every sequence number, ACK and frame
+reference matched. Network identified repeats at 6, 262151 and 262154.
+TShark 4.4.19 identified only 262154. On both earlier frames, the
+immediately preceding ACK had raw value zero and acknowledged the
+original block. Report either omission and fail on other differences.
+A repeated position alone cannot determine what happened at the sender.
+
+One run on shared Linux x86-64 with a 4 MiB inspector stack gave
+
+| Input | Reader | User CPU s | System CPU s | Peak RSS KiB |
+| --- | --- | ---: | ---: | ---: |
+| PCAP | Network TCP diagnostics | 3.31 | 2.02 | 2432 |
+| PCAP | Network TSV | 3.48 | 3.48 | 2432 |
+| PCAP | TShark fields | 6.62 | 2.61 | 280816 |
+| PCAPNG | Network TCP diagnostics | 3.50 | 1.24 | 2432 |
+| PCAPNG | Network TSV | 3.61 | 1.52 | 2432 |
+| PCAPNG | TShark fields | 7.48 | 3.19 | 281148 |
+
+These are reader process costs. Pipe waits and producer contention
+affect elapsed time. TShark also checks both checksums and exposes
+two extra columns. TCP desegmentation is disabled for this comparison.
+These results cover one long connection with a short ACK history.
+
 ## Stream field cost
 
 Use GNU time and jq. A prior inspector with the byte-sized event
