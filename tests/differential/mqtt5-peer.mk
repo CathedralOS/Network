@@ -122,3 +122,44 @@ verify:
 	printf '\002' | dd of="$$dir/unknown" bs=1 seek=$$((offset+7)) conv=notrunc status=none
 	timeout 10 $(INSPECT) "$$dir/unknown" --decode mqtt5 19883 --where 'mqtt.unknown_topic_alias && !mqtt.topic' |
 	  jq -es 'length==2 and .[0]["mqtt.property.topic_alias"]==2 and .[0]["mqtt.topic_len"]==0 and (.[0]|has("mqtt.topic_alias_in")|not)'
+
+	# Compare explicit publication exports with TShark, including the
+	# resolved second topic. Neither property strings nor topic names
+	# should appear in the metadata-only catalog.
+	"$${reader[@]}" -Y 'tcp.flags.syn==1 && tcp.flags.ack==0' -T fields -e frame.number >"$$dir/openings"
+	mapfile -t openings <"$$dir/openings"
+	test "$${#openings[@]}" = 4
+	for stream in 0 1 2; do
+	    publish=("$${inspect[@]}" --follow "$${openings[stream]}" --mqtt5)
+	    "$${publish[@]}" --messages >"$$dir/publications"
+	    if grep -Eq 'local/|sample|test-value' "$$dir/publications"; then exit 1; fi
+	    "$${reader[@]}" -Y "tcp.stream==$$stream && mqtt.msgtype==3" -T fields -e frame.number -e mqtt.topic -e mqtt.msg |
+	      awk -F '\t' 'BEGIN { OFS="\t" } {
+	        count=split($$2,topics,",")
+	        gsub(/:/,"",$$3)
+	        split($$3,bodies,",")
+	        for(message=1;message<=count;message++) print $$1,topics[message],bodies[message]
+	      }' >"$$dir/expected"
+	    : >"$$dir/export"
+	    while read -r number packet; do
+	        printf '%s\t' "$$packet" >>"$$dir/export"
+	        "$${publish[@]}" --topic "$$number" >>"$$dir/export"
+	        printf '\t' >>"$$dir/export"
+	        "$${publish[@]}" --message "$$number" | od -An -tx1 -v | tr -d ' \n' >>"$$dir/export"
+	        printf '\n' >>"$$dir/export"
+	    done < <(jq -r '[.number,.end_packet]|@tsv' "$$dir/publications")
+	    diff -u "$$dir/expected" "$$dir/export"
+	done
+	jq -es 'length==2 and all(.[]; .kind=="mqtt5_message" and .topic_alias==1 and .topic_length==10)
+	  and .[1].topic_from_message==1 and .[0].topic_offset==.[1].topic_offset and .[0].message_offset<.[1].message_offset' "$$dir/publications"
+	# The error is in publication 2. Even the earlier bytes must be withheld.
+	for option in '--messages' '--topic 1' '--message 1'; do
+	    status=0
+	    timeout 10 $(INSPECT) "$$dir/unknown" --follow "$${openings[2]}" --mqtt5 $$option >"$$dir/rejected" 2>"$$dir/error" || status=$$?
+	    test "$$status" = 20
+	    test ! -s "$$dir/rejected"
+	done
+	status=0
+	"$${inspect[@]}" --follow "$${openings[3]}" --mqtt5 --messages >"$$dir/rejected" 2>"$$dir/error" || status=$$?
+	test "$$status" = 20
+	test ! -s "$$dir/rejected"
