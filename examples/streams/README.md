@@ -6,6 +6,14 @@ device and decides which Linux peer each application can reach. Neither
 application has a device handle. This is an isolated cleartext test with
 synthetic addresses, fixed TCP initial sequences and no upstream link.
 
+To serve Linux clients through the same IPC calls, see the
+[incoming worker example](incoming/). It handles three half-closes
+while a delayed worker fills its receive window and cancels.
+
+For a connected UDP socket with whole messages and deferred receives,
+see the [datagram example](datagrams/). One application resolves two
+addresses while another has an unread, empty datagram.
+
 ## Follow a connection
 
 1. The [launcher](../cathedral/service/tasks.omg) runs one ELF as three

@@ -16,6 +16,8 @@ records the design discussion before implementation.
 | An app opens a socket on a shared link | [Check ownership](../stack/sockets/service.omg) | [Poll or deliver a frame](../stack/sockets/driver.omg), [compare with Linux](../tests/tcp_linux/sockets.md) |
 | A Cathedral app sends a request | [Guest program](../examples/cathedral/) | [Broker](../examples/cathedral/service/broker.omg), [frame adapter](../integrations/cathedral/adapter.omg), [recorded exchange](../tests/cathedral_http/) |
 | A guest receives two responses | [Wait for the next page](../examples/cathedral/service/responses.omg) | [Schedule both sockets](../examples/cathedral/service/pair.omg), [check completion under loss](../examples/concurrent/peer.mk) |
+| A guest wants one UDP message | [Open a connected datagram socket](../integrations/cathedral/streams/datagram.omg) | [Check sizes and retry a short buffer](../examples/streams/datagram_client.omg), [compare the Linux packets](../examples/streams/datagrams/) |
+| A guest needs an incoming TCP stream | [Attach a worker](../integrations/cathedral/streams/#serve-incoming-connections) | [Transfer ownership](../stack/sockets/#hand-an-accepted-connection-to-another-account), [trace a reset between requests](../examples/streams/incoming/) |
 | A guest wants to wait for bytes | [Start a deferred read](../integrations/cathedral/streams/client.omg) | [Recheck ownership and deadline](../integrations/cathedral/streams/provider.omg), [compare both readers](../examples/resources/reading.md) |
 | A guest reader stalls | [Check its page credit](../examples/sharing/control/credit.omg) | [Advance both owners](../examples/sharing/provider.omg), [verify zero window and sibling progress](../examples/sharing/peer.mk) |
 | A Cathedral guest follows a redirect | [Check the URL and cookie scope](../examples/chromatic/navigation/session.omg) | [Resolve both links](../examples/chromatic/navigation/document.omg), [validate the stylesheet](../examples/chromatic/navigation/reload.omg), [compare nginx and TShark evidence](../examples/chromatic/peer.mk) |
@@ -65,6 +67,12 @@ to distinguish a complete TCP answer from permission to use its address.
 For later HTTP sessions the [answer lifetime profile](../examples/resources/dns/renewal.md)
 shows when a new question can use a [retained address](../examples/cathedral/service/resolution.omg)
 and when a changed grant requires a new lookup.
+
+For an outgoing request body, follow [the guest uploader](../examples/resources/upload.omg)
+through [write readiness](../integrations/cathedral/http/client.omg)
+and the [binary transfer captures](../examples/resources/upload/).
+The application observes queued bytes. The Linux peer can separately
+confirm how many reached storage.
 
 The [optional browser entry](../examples/chromatic/build.omg) selects
 [LinkedPage](../examples/chromatic/main.omg) for the device-free supervisor.

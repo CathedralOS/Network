@@ -1,0 +1,154 @@
+// A single device task, with two launch-authenticated IPC channels.
+// The fixture authorizes a different Linux service for each channel.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_fetch}/interface.omg as nic;
+use {cathedral_fetch}/broker.omg;
+use {cathedral_fetch}/pump.omg;
+use {cathedral_streams}/provider.omg as streams;
+use {network_transport}/frame.omg;
+use {network_transport}/routed.omg;
+use {network_sockets}/service.omg as sockets;
+use {network_sockets}/model.omg;
+
+machine permit(
+    link: @|nic|::Interface,
+    slow: bool8,
+    expiry: u64
+) -> |streams|::Permit {
+    let route: |routed|::Binding = |routed|::Binding {
+        link: |nic|::local(link),
+        peer: |nic|::peer(link),
+        local_port: match slow {
+            true -> 41920,
+            false -> 41922
+        },
+        remote_port: match slow {
+            true -> 18186,
+            false -> 53
+        },
+        expires: expiry
+    };
+    |streams|::Permit {
+        owner: match slow {
+            true -> 4,
+            false -> 2
+        },
+        listener: 3,
+        service: match slow {
+            true -> 2,
+            false -> 3
+        },
+        route: route,
+        connections: match slow {
+            true -> 2,
+            false -> 1
+        },
+        send_bytes: match slow {
+            true -> 1188,
+            false -> 33
+        },
+        bytes_per_second: 65536
+    }
+}
+
+public machine run(
+    gate: @|kernel|::Gate,
+    device: u64,
+    delayed: |ipc|::Channel,
+    ipv6: bool8,
+    end: u64
+) -> bool8
+    blocks?
+{
+    mutable session: |broker|::Session;
+    session.link.ipv6 = ipv6;
+    let online: bool8 = blocks? |broker|::start(gate, device, end, @mutable session);
+    mutable slow: |streams|::Endpoint;
+    mutable fast: |streams|::Endpoint;
+    let control: |ipc|::Channel = |ipc|::Channel { receiver: session.rx, sender: session.tx };
+    let now: u64 = |clock|::ms(|clock|::ticks(gate));
+    let until: u64 = now +| 24000;
+    let expiry: u64 = match until < session.link.expires {
+        true -> until,
+        false -> session.link.expires
+    };
+    let first: |streams|::Permit = permit(@session.link, true, expiry);
+    let second: |streams|::Permit = permit(@session.link, false, expiry);
+    let granted: bool8 = online && |streams|::attach_datagram(@mutable slow, @mutable session.broker, @mutable session.link.service, delayed, first, now)
+        && |streams|::attach_datagram(@mutable fast, @mutable session.broker, @mutable session.link.service, control, second, now);
+    match granted {
+        true -> {
+            |clock|::report(gate, "Network two connected UDP grants ready\n");
+        },
+        false -> {}
+    };
+    let done: bool8 = granted && (blocks? drive(gate, device, @mutable session, @mutable slow, @mutable fast, false, 500000));
+    |streams|::revoke(@mutable slow, @mutable session.broker, @mutable session.link.service);
+    |streams|::revoke(@mutable fast, @mutable session.broker, @mutable session.link.service);
+    let held: bool8 = slow.attempts == 2 && slow.closes == 2 && slow.oversized == 1 && slow.last.dropped == 2 && slow.last.high_water == 1 && slow.last.active == 0
+        && slow.last.written == 1202 && slow.last.read == 1200 && slow.last.cancelled == 2;
+    let dns: bool8 = fast.attempts == 1 && fast.closes == 1 && fast.last.dropped == 0 && fast.last.high_water == 1 && fast.last.active == 0 && fast.last.written == 66
+        && fast.last.read == 110 && fast.last.cancelled == 1;
+    let clean: bool8 = done && held && dns && session.link.service.active == 0 && session.link.service.dropped == 2 && released(@session, @slow)
+        && released(@session, @fast);
+    |nic|::release(@mutable session.link);
+    match {
+        clean -> |clock|::report(gate, "Network UDP three closes, one overflow and one oversized packet released\n"),
+        !done -> |clock|::report(gate, "Network UDP service stopped early\n"),
+        !held -> |clock|::report(gate, "Network UDP delayed reader account mismatch\n"),
+        !dns -> |clock|::report(gate, "Network UDP DNS account mismatch\n"),
+        _ -> |clock|::report(gate, "Network UDP cleanup mismatch\n")
+    };
+    clean
+}
+
+machine released(
+    session: @|broker|::Session,
+    endpoint: @|streams|::Endpoint
+) -> bool8 {
+    endpoint.bound.flow == 0 && session.broker.grants.slots[endpoint.bound.reach % 16].handle == 0 && session.broker.grants.slots[endpoint.bound.serve % 16].handle == 0
+}
+
+machine drive(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable |broker|::Session,
+    slow: @mutable |streams|::Endpoint,
+    fast: @mutable |streams|::Endpoint,
+    observed: bool8,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let tick: u64 = |clock|::ticks(gate);
+    let now: u64 = |clock|::ms(tick);
+    let live: bool8 = fuel > 0 && |nic|::valid(@mutable session.link, now) && (blocks? |pump|::input(gate, device, @mutable session.link, now));
+    let first: bool8 = live && (!slow.active || (blocks? |streams|::step(gate, slow, @mutable session.broker, @mutable session.link.service, 0, tick, now)));
+    // Hold off the first DNS call until Linux has filled the other
+    // worker queue. Once granted, both channels get one turn per pass.
+    let serve: bool8 = fast.active && session.link.service.dropped > 0;
+    let second: bool8 = first && (!serve || (blocks? |streams|::step(gate, fast, @mutable session.broker, @mutable session.link.service, 0, tick, now)));
+    let blocked: bool8 = match serve && !fast.active && slow.active {
+        true -> {
+            let state: |model|::Ready = |sockets|::ready(@mutable session.link.service, slow.permit.owner, slow.opened.handle, now);
+            let full: bool8 = state.readable && !state.eof && state.available == 0 && session.link.service.dropped == 1;
+            match full {
+                true -> |clock|::report(gate, "Network DNS completed beside an unread empty UDP message\n"),
+                false -> {}
+            };
+            full
+        },
+        false -> observed
+    };
+    mutable packet: |frame|::Frame;
+    let done: bool8 = !slow.active && !fast.active;
+    let healthy: bool8 = second && (done || (blocks? |pump|::output(gate, device, @mutable session.link, @mutable packet, now)));
+    transition {
+        !healthy || fuel == 0 -> false,
+        done -> blocked,
+        _ -> blocks? drive(gate, device, session, slow, fast, blocked, fuel - 1)
+    }
+}

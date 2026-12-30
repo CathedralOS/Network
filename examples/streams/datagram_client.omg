@@ -1,0 +1,169 @@
+// Two ordinary applications share a provider. The resolver never
+// receives a device or a socket address from the other worker.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_streams}/datagram.omg as udp;
+use {network_sockets}/model.omg;
+use {network_dns}/wire.omg as dns;
+use {omega}/language/core/collections/slice.omg;
+use consumer.omg as io;
+
+public machine read(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    fast: bool8,
+    end: u64
+) -> u64
+    blocks?
+{
+    mutable socket: |udp|::Socket;
+    let opened: bool8 = blocks? |udp|::open(gate, @mutable socket, @channel, end);
+    let ok: bool8 = match {
+        !opened -> false,
+        fast -> {
+            let ipv4: [u8; 4] = [192, 0, 2, 93];
+            let ipv6: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x93];
+            (blocks? lookup(gate, @mutable socket, 0x3811, |dns|::A, @ipv4[..])) && (blocks? lookup(gate, @mutable socket, 0x3812, |dns|::AAAA, @ipv6[..]))
+        },
+        _ -> blocks? pressure(gate, @mutable socket, @channel, end)
+    };
+    let closed: bool8 = ok && (blocks? |udp|::close(gate, @mutable socket));
+    match {
+        !closed -> |clock|::report(gate, "Network UDP worker failed\n"),
+        fast -> |clock|::report(gate, "Network catalog.invalid A and AAAA matched on one UDP grant\n"),
+        _ -> |clock|::report(gate, "Network connected UDP sizes, source and replacement verified\n")
+    };
+    transition closed {
+        true -> 0,
+        false -> 45
+    }
+}
+
+machine send(
+    gate: @|kernel|::Gate,
+    socket: @mutable |udp|::Socket,
+    payload: @[u8]
+) -> bool8
+    blocks?
+{
+    let sent: |model|::Result = blocks? |udp|::send(gate, socket, payload);
+    (sent.status in |model|::Status::OK) && sent.count == payload.length
+}
+
+machine receive(
+    gate: @|kernel|::Gate,
+    socket: @mutable |udp|::Socket,
+    output: @mutable [u8],
+    fuel: u64
+) -> |model|::Result
+    blocks?
+    terminates by fuel
+{
+    let packet: |model|::Result = blocks? |udp|::receive_when_ready(gate, socket, output);
+    transition fuel > 0 && (packet.status in |model|::Status::WouldBlock) {
+        true -> blocks? receive(gate, socket, output, fuel - 1),
+        false -> packet
+    }
+}
+
+machine lookup(
+    gate: @|kernel|::Gate,
+    socket: @mutable |udp|::Socket,
+    id: u16,
+    kind: u16,
+    expected: @[u8]
+) -> bool8
+    blocks?
+{
+    mutable message: [u8; 512];
+    let size: u64 = |dns|::query(@mutable message[..], "catalog.invalid", id, kind);
+    let sent: bool8 = size == 33 && (blocks? send(gate, socket, @message[..33]));
+    let received: |model|::Result = match sent {
+        true -> blocks? receive(gate, socket, @mutable message[..], 128),
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    };
+    let length: u64 = received.count;
+    let valid: bool8 = match (received.status in |model|::Status::OK) && length <= 512 {
+        true -> {
+            let result: |dns|::Answer = |dns|::answer(@message[..length], "catalog.invalid", id, kind);
+            result.status == |dns|::OK && result.ttl == 60 && result.length <= 16 && |slice|::bytes_equal(@result.address[..result.length], expected)
+        },
+        false -> false
+    };
+    valid
+}
+
+machine pressure(
+    gate: @|kernel|::Gate,
+    socket: @mutable |udp|::Socket,
+    channel: @|ipc|::Channel,
+    end: u64
+) -> bool8
+    blocks?
+{
+    mutable input: [u8; 1188];
+    mutable data: [u8; 1189];
+    let large: |model|::Result = blocks? |udp|::send(gate, socket, @data[..]);
+    let offered: bool8 = (large.status in |model|::Status::TooLarge) && socket.session.number == 0 && (blocks? send(gate, socket, ""));
+    let held: bool8 = offered && (blocks? |io|::pause(gate, end, 700));
+    let empty: bool8 = held && ((blocks? |udp|::receive(gate, socket, @mutable input[..0])).status in |model|::Status::OK) && ((blocks? |udp|::receive(
+        gate,
+        socket,
+        @mutable input[..]
+    )).status in |model|::Status::WouldBlock);
+    match empty {
+        true -> |clock|::report(gate, "Network empty UDP message consumed exactly once\n"),
+        false -> {}
+    };
+    let sizes: bool8 = empty && (blocks? short_buffer(gate, socket)) && (blocks? send(gate, socket, "too-big")) && ((blocks? receive(
+        gate,
+        socket,
+        @mutable input[..],
+        128
+    )).status in |model|::Status::TooLarge);
+    let sent: bool8 = sizes && (blocks? send(gate, socket, @data[..1188]));
+    data[0] = 1;
+    data[1187] = 255;
+    let exact: bool8 = sent && (blocks? expect(gate, socket, @mutable input[..], @data[..1188]));
+    match exact {
+        true -> |clock|::report(gate, "Network full UDP page delivered after oversize refusal\n"),
+        false -> {}
+    };
+    exact && (blocks? |udp|::close(gate, socket)) && (blocks? |udp|::open(gate, socket, channel, end)) && (blocks? send(gate, socket, "new"))
+        && (blocks? expect(gate, socket, @mutable input[..], "fresh"))
+}
+
+machine short_buffer(
+    gate: @|kernel|::Gate,
+    socket: @mutable |udp|::Socket
+) -> bool8
+    blocks?
+{
+    mutable small: [u8; 3] = [1, 2, 3];
+    let unchanged: [u8; 3] = [1, 2, 3];
+    mutable full: [u8; 7];
+    let result: |model|::Result = match blocks? send(gate, socket, "read") {
+        true -> blocks? receive(gate, socket, @mutable small[..], 128),
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    };
+    (result.status in |model|::Status::TooSmall) && result.count == 7 && |slice|::bytes_equal(@small[..], @unchanged[..]) && (blocks? expect(
+        gate,
+        socket,
+        @mutable full[..],
+        "payload"
+    ))
+}
+
+machine expect(
+    gate: @|kernel|::Gate,
+    socket: @mutable |udp|::Socket,
+    output: @mutable [u8],
+    expected: @[u8]
+) -> bool8
+    blocks?
+{
+    let result: |model|::Result = blocks? receive(gate, socket, output, 128);
+    let length: u64 = result.count;
+    (result.status in |model|::Status::OK) && length <= output.length && |slice|::bytes_equal(@output[..length], expected)
+}
