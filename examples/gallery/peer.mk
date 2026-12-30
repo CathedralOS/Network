@@ -2,7 +2,7 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
 .DEFAULT_GOAL := replay
-.PHONY: prepare capture verify replay
+.PHONY: prepare capture verify replay replay-reset
 NETWORK ?= $(CURDIR)
 export NETWORK
 include $(NETWORK)/examples/gallery/fixtures.mk
@@ -70,12 +70,23 @@ verify:
 	grep -aFq "Cathedral kernel: initial program stopped: Returned($$status)" "$$log"
 	echo "PASS: $$mode IPv$$IP_VERSION $$(wc -l <expected.log) requests on exactly two connections"
 
-replay:
+replay: replay-reset
 	@for trial in gallery-4 reordered-6 preview-6 blocked-4 duplicate-6; do
 	    mode=$${trial%-*}
 	    family=$${trial#*-}
 	    out="build/$$trial"
 	    mkdir -p "$$out"
 	    make -C "$$out" --no-print-directory -f "$$NETWORK/examples/gallery/peer.mk" prepare capture MODE="$$mode" IP_VERSION="$$family" \
-	        CAPTURE="$$NETWORK/examples/gallery/$$trial.pcap"
+	        RESET_ON_CLOSE=0 CAPTURE="$$NETWORK/examples/gallery/$$trial.pcap"
+	done
+
+replay-reset:
+	@for family in 4 6; do
+	    for mode in preview blocked gallery; do
+	        out="build/reset-$$mode-$$family"
+	        mkdir -p "$$out"
+	        gzip -cd "$$NETWORK/examples/gallery/reset/$$mode-$$family.pcap.gz" >"$$out/trace.pcap"
+	        make -C "$$out" --no-print-directory -f "$$NETWORK/examples/gallery/peer.mk" prepare capture MODE="$$mode" \
+	            RESET_ON_CLOSE=1 IP_VERSION="$$family" CAPTURE="$$PWD/$$out/trace.pcap"
+	    done
 	done
