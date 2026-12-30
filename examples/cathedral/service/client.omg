@@ -71,6 +71,7 @@ public data Connection {
     sender: u64;
     end: u64;
     previous: u64;
+    active: u64;
     address: u32;
 }
 
@@ -124,15 +125,84 @@ public machine resolve(
     result
 }
 
-// Require a complete fixed-length 200/302 response or a bodyless 304.
-// The application must check status and authorize any redirect.
-// Set mime to enforce a media type. Check contents before use. A failed
-// request retires the connection, including the previous handle.
+public data Response {
+    bytes: [u8; 8448];
+    size: u64;
+    pages: u64;
+    body_start: u64;
+    status: u64;
+    flow: u64;
+    parser: |http|::Stream;
+}
+
+public data Step [copy] {
+    case More;
+    case Complete;
+    case Failed;
+}
+
+machine reset(
+    response: @mutable Response
+) {
+    let parser: |http|::Stream;
+    response.parser = parser;
+    response.size = 0;
+    response.body_start = 0;
+    response.status = 0;
+    response.flow = 0;
+    response.pages = 0;
+}
+
+// Whole-response API. Check status and authorize any redirect separately.
+// Set mime to require exactly one matching field. Retire on all failures.
 public machine request(
     g: @|kernel|::Gate,
     link: @mutable Connection,
     bytes: @[u8],
     mime: @[u8],
+    response: @mutable Response
+) -> bool8
+    blocks?
+{
+    let complete: bool8 = (blocks? begin(g, link, bytes, response)) && (blocks? drain(g, link, response, 64));
+    let ok: bool8 = complete && (mime.length == 0 || content_type(response, mime));
+    match !ok {
+        true -> {
+            match complete {
+                true -> |clock|::report(g, "Network HTTP media type refused\n"),
+                false -> {}
+            };
+            reset(response);
+            link.previous = 0;
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine drain(
+    g: @|kernel|::Gate,
+    link: @mutable Connection,
+    response: @mutable Response,
+    left: u64
+) -> bool8
+    blocks?
+    terminates by left
+{
+    let step: Step = blocks? next(g, link, response);
+    transition {
+        step in Step::Complete -> true,
+        !(step in Step::More) || left <= 1 -> false,
+        _ -> blocks? drain(g, link, response, left - 1)
+    }
+}
+
+// Start a response on a fresh handle. Keep this same pair of objects
+// through the last page. A stop before completion cancels the session.
+public machine begin(
+    g: @|kernel|::Gate,
+    link: @mutable Connection,
+    bytes: @[u8],
     response: @mutable Response
 ) -> bool8
     blocks?
@@ -143,16 +213,11 @@ public machine request(
     let previous: u64 = link.previous;
     let address: u32 = link.address;
     link.previous = 0;
-    mutable parser: |http|::Stream;
-    response.size = 0;
-    response.body_start = 0;
-    response.status = 0;
-    response.field_count = 0;
-    response.pages = 0;
+    reset(response);
     mutable message: |channel|::Message;
     |be|::put32(@mutable message.bytes[..], 0, address);
     message.size = 4 +| bytes.length;
-    let flow: u64 = match previous != 0 && address == EXPECTED_ADDRESS && bytes.length > 0 && bytes.length <= 1196 {
+    let flow: u64 = match link.active == 0 && previous != 0 && address == EXPECTED_ADDRESS && bytes.length > 0 && bytes.length <= 1196 {
         true -> blocks? open(g, rx, tx, end),
         false -> 0
     };
@@ -161,64 +226,32 @@ public machine request(
     let ready: bool8 = flow != 0 && flow != previous && |slice|::copy_bytes_range(bytes, @mutable message.bytes[..], 0, 4, bytes.length);
     let rejected: bool8 = ready && (blocks? |page|::publish(g, tx, previous, @message)) && (blocks? |rpc|::call_until(g, rx, tx, |control|::CHECK, flow, end)) in |control|::Result::Ready;
     let sent: bool8 = rejected && (blocks? |page|::publish(g, tx, flow, @message));
-    let complete: bool8 = sent && (blocks? receive(g, rx, tx, end, flow, @mutable parser, response, 64)) && (blocks? close(g, rx, tx, flow, end));
-    mutable record: [u64; 8];
-    let head: u64 = parser.message.header_length;
-    let length: u64 = response.size;
-    let status: u64 = parser.message.status_code;
-    let supported: bool8 = ((status == 200 || status == 302) && parser.message.has_length) || (status == 304 && head == length && !parser.message.chunked);
-    let framed: bool8 = complete && response.pages > 0 && (blocks? |kernel|::Kernel::ipc_receive_until(g, rx, @mutable record, end)) == 64 && record[0] == flow
-        && record[1] == length && record[2] == response.pages && record[3] == 0 && record[4] == 0 && record[5] == 0 && record[6] == 0 && record[7] == 0
-        && length <= 8448 && head <= length && parser.message.consumed == length && parser.message.is_response && supported && parser.message.body_length == length - head;
-    response.status = parser.message.status_code;
-    response.body_start = head;
-    response.fields = parser.message.fields;
-    response.field_count = parser.message.count;
-    let ok: bool8 = framed && (mime.length == 0 || content_type(response, mime));
-    match ok {
+    match sent {
         true -> {
-            link.previous = flow;
+            response.flow = flow;
+            link.active = flow;
         },
-        false -> {
-            match framed {
-                true -> |clock|::report(g, "Network HTTP media type refused\n"),
-                false -> {}
-            };
-            response.size = 0;
-            response.status = 0;
-            response.body_start = 0;
-            response.field_count = 0;
-            response.pages = 0;
-        }
+        false -> {}
     };
-    ok
+    sent
 }
 
-public data Response {
-    bytes: [u8; 8448];
-    size: u64;
-    pages: u64;
-    body_start: u64;
-    status: u64;
-    fields: [|syntax|::Field; 64];
-    field_count: u64;
-}
-
-machine receive(
+// Consume exactly one checked page. A nonzero body_start exposes a
+// complete header section. A More result exposes only a prefix, never
+// permission to open the next conversation.
+public machine next(
     g: @|kernel|::Gate,
-    rx: u64,
-    tx: u64,
-    end: u64,
-    flow: u64,
-    parser: @mutable |http|::Stream,
-    response: @mutable Response,
-    left: u64
-) -> bool8
+    link: @mutable Connection,
+    response: @mutable Response
+) -> Step
     blocks?
-    terminates by left
 {
+    let rx: u64 = link.receiver;
+    let tx: u64 = link.sender;
+    let end: u64 = link.end;
+    let flow: u64 = link.active;
     mutable message: |channel|::Message;
-    let got: bool8 = left > 0 && (blocks? |page|::take_until(g, rx, flow, end, @mutable message));
+    let got: bool8 = flow != 0 && flow == response.flow && response.pages < 64 && (blocks? |page|::take_until(g, rx, flow, end, @mutable message));
     let size: u64 = response.size +| message.size;
     let ok: bool8 = got && message.size > 0 && message.size <= 1200 && size <= 8448 && |slice|::copy_bytes_range(
         @message.bytes[..],
@@ -228,21 +261,70 @@ machine receive(
         message.size
     );
     let state: u8 = match ok && size <= 8448 {
-        true -> |http|::feed(parser, @response.bytes[..size], false),
+        true -> |http|::feed(@mutable response.parser, @response.bytes[..size], false),
         false -> 0
     };
     response.size = size;
     response.pages = response.pages +| 1;
+    let head: u64 = response.parser.message.header_length;
+    let code: u64 = response.parser.message.status_code;
+    let known: bool8 = (code == 200 || code == 302) && response.parser.message.has_length && response.parser.message.content_length <= 8448 -| head;
+    let no_body: bool8 = (code == 204 || code == 304) && size == head && !response.parser.message.chunked;
+    let pending: bool8 = state == |http|::SHORT && response.pages < 64 && size < 8448;
+    let complete: bool8 = state == |http|::OK && head > 0 && head <= size && response.parser.message.consumed == size && response.parser.message.body_length == size - head;
+    let valid: bool8 = ok && (pending || complete) && (head == 0 || (head <= size && response.parser.message.is_response && (known || no_body)));
     mutable ack: [u64; 8];
     ack[0] = flow;
     ack[1] = size;
     ack[2] = response.pages;
-    let consumed: bool8 = ok && (state == |http|::SHORT || state == |http|::OK) && |kernel|::Kernel::send(g, tx, @ack, 64) == 64;
-    transition {
-        !consumed || left == 0 -> false,
-        state == |http|::OK -> true,
-        _ -> blocks? receive(g, rx, tx, end, flow, parser, response, left - 1)
-    }
+    let accepted: bool8 = valid && |kernel|::Kernel::send(g, tx, @ack, 64) == 64;
+    let result: Step = match {
+        !accepted -> Step::Failed,
+        pending -> Step::More,
+        blocks? finish(g, link, response) -> Step::Complete,
+        _ -> Step::Failed
+    };
+    match result {
+        Step::Failed -> {
+            link.active = 0;
+            link.previous = 0;
+            reset(response);
+        },
+        _ -> {
+            response.body_start = head;
+            response.status = match head > 0 {
+                true -> code,
+                false -> 0
+            };
+        }
+    };
+    result
+}
+
+machine finish(
+    g: @|kernel|::Gate,
+    link: @mutable Connection,
+    response: @Response
+) -> bool8
+    blocks?
+{
+    let flow: u64 = link.active;
+    mutable record: [u64; 8];
+    let done: bool8 = (blocks? close(g, link.receiver, link.sender, flow, link.end)) && (blocks? |kernel|::Kernel::ipc_receive_until(
+        g,
+        link.receiver,
+        @mutable record,
+        link.end
+    )) == 64 && record[0] == flow && record[1] == response.size && record[2] == response.pages && record[3] == 0 && record[4] == 0 && record[5] == 0
+        && record[6] == 0 && record[7] == 0;
+    match done {
+        true -> {
+            link.active = 0;
+            link.previous = flow;
+        },
+        false -> {}
+    };
+    done
 }
 
 public data Span [copy] {
@@ -258,7 +340,7 @@ public machine unique(
 ) -> Span {
     let head: u64 = response.body_start;
     transition {
-        head == 0 || head > response.size || response.size > 8448 || response.field_count > 64 -> Span { .. },
+        head == 0 || head > response.size || response.size > 8448 || response.parser.message.count > 64 -> Span { .. },
         _ -> inspect(response, name, head, 0, Span { .. })
     }
 
@@ -273,9 +355,9 @@ public machine unique(
         terminates by 64 - i
     {
         let result: Span = match {
-            i >= response.field_count || i == 64 -> found,
+            i >= response.parser.message.count || i == 64 -> found,
             _ -> {
-                let field: |syntax|::Field = response.fields[i];
+                let field: |syntax|::Field = response.parser.message.fields[i];
                 let matches: bool8 = |syntax|::same(@response.bytes[..head], field.name.offset, field.name.offset +| field.name.length, name, true);
                 let end: u64 = field.value.offset +| field.value.length;
                 match {

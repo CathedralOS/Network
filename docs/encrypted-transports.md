@@ -37,6 +37,37 @@ for a new peer. The hosted adapters cannot sandbox native dependencies,
 loader paths, resolver behavior or filesystem access. Protect the host,
 configuration, trust files, keys, certificates, capture inputs and output.
 
+## What the Cathedral guest still needs
+
+The [lab bundle](../examples/cathedral/bundle.env) selects a monotonic
+clock, bootstrap channels, shared pages and a single device provider.
+At [Cathedral 65172782](https://github.com/CathedralOS/Cathedral/blob/65172782ec4fe021eda8d824b36bb743a72b5d00/source/platform/libraries/user-runtime/kernel.omg)
+the application has no dedicated entropy source or trusted UTC service.
+The browser fixture's synthetic epoch cannot establish certificate validity.
+The guest ELF uses the Cathedral gate ABI. Its Linux target label alone
+cannot supply Linux syscalls, a dynamic loader or libssl.
+
+| Deployment step | Evidence required |
+| --- | --- |
+| Add a maintained TLS provider | Package a freestanding implementation for the guest or an authenticated, explicitly trusted guest service. Verify the platform bindings, allocator limits and failure behavior independently. |
+| Supply trust and time | Give the provider a read-only trust configuration, authenticated service name, secure randomness and a reliable certificate-validation clock. Keep handshake deadlines on the monotonic clock. |
+| Bind identity to the channel | Authorize the destination before dialing. Associate the origin, service name, route and grant generation with the handshake. A DNS answer cannot replace the authenticated name. |
+| Preserve the request boundary | The [current broker](../examples/cathedral/service/broker.omg) validates cleartext request bytes. Keep that check before encryption in a trusted provider. Treat ciphertext as opaque. Release no response bytes before verification. |
+| Exercise failure and cleanup | Test wrong-name and wrong-issuer peers, expired certificates, missing entropy or time, stalled handshakes, changed grants and partial writes. Require denial without plaintext fallback and verify reclamation. |
+
+The [hosted memory-BIO adapter](../hosted/tls_flow/) illustrates driving
+the provider over an existing flow. The guest needs bounded bidirectional
+writes for the handshake and shutdown before it can use that pattern.
+The current [socket pump](../examples/cathedral/service/pump.omg) sends one
+request and deliberately drops its first segment for the lab.
+
+For [WebSocket](../clients/websocket/), even a cleartext client needs fresh
+random opening nonces and masking keys. The current challenge provider
+also targets [Linux OpenSSL](https://github.com/CathedralOS/Cryptography/tree/e6ad2034c5e8664fd2fe853d2a2391d1247908c0e4db604ff2260905786712c8/openssl).
+The guest's [EventSource example](../examples/events/) exercises incremental
+delivery and reconnection without requiring these host facilities. It
+establishes no peer authentication.
+
 ## Requirements for wider deployment
 
 - The host owns trust anchors, expected service name, ALPN choices, clock,
