@@ -317,6 +317,7 @@ compare: http2-objects
 
 include tests/differential/metadata.mk
 include tests/differential/names.mk
+include tests/differential/event-capture.mk
 compare: names
 compare: metadata
 

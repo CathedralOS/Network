@@ -19,6 +19,14 @@ or linked ACKs after filtering and renders the [distribution](../../../../analys
 For `--interval`, [interval.omg](interval.omg) adds the selected event
 count once per capture packet to the [interval series](../../../../analysis/statistics/interval.omg).
 
+For `--capture` and `--capture-names`, [input.omg](../../input.omg)
+returns one complete capture record at a time, including metadata.
+The dispatcher compares the number of selected events before and after
+each packet. A positive difference triggers [one binary copy](capture.omg)
+through the shared [packet writer](../capture.omg). Only the explicit
+name mode calls [resolution.omg](../resolution.omg) to retain address
+annotations. See the [subset comparison](../../../../tests/differential/event-capture.mk).
+
 For `--follow FIRST --large --decode NAME`, the
 [capture reader](../large/sources.omg) first proves TCP coverage and
 checks every overlap. [Replay](../large/replay.omg) then invokes the
