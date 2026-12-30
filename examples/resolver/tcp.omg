@@ -1,0 +1,120 @@
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+use {network_dns}/stream.omg;
+use {network_dns_client}/resolver.omg;
+use {network_dns_client}/cache.omg;
+use {network_host}/datagram.omg as udp;
+
+public machine resolve(
+    peer: |net|::EndpointAddress,
+    t: @mutable |resolver|::Lookup,
+    c: @mutable |cache|::Cache
+) -> bool8
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    let connected: |poll|::Connect = match blocks? |poll|::Tcp::start(peer) {
+        |poll|::Connect::PendingConnection { attempt } -> blocks? |poll|::finish(attempt, 1000),
+        |poll|::Connect::Connected { flow } -> |poll|::Connect::Connected { flow: flow },
+        |poll|::Connect::Error { kind } -> |poll|::Connect::Error { kind: kind }
+    };
+    let ok: bool8 = match connected {
+        |poll|::Connect::Connected { flow } -> {
+            mutable socket: |net|::ConnectedFlow = move flow;
+            let valid: bool8 = |udp|::same_peer(peer, socket.peer) && |poll|::Readiness::set_nonblocking(@mutable socket.socket, true);
+            mutable output: [u8; 273];
+            mutable input: [u8; 1024];
+            let n: u64 = |resolver|::prepare(t, @mutable output[..], 104, 5);
+            let generation: u64 = t.generation;
+            let sent: bool8 = valid && n > 0 && n <= 273 && blocks? send(@socket, @output[..n], 16) && |resolver|::sent(t, generation, 5, true);
+            let count: u64 = match sent {
+                true -> blocks? receive(@socket, @mutable input, 0, 32),
+                false -> 0
+            };
+            let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_flow(socket);
+            (closed in |net|::NetworkUnitOutcome::Ok) && count >= 14 && count <= 1024 && (input[4] & 4) != 0 && |resolver|::receive(
+                t,
+                c,
+                generation,
+                1,
+                true,
+                6,
+                @input[..count]
+            )
+        },
+        |poll|::Connect::PendingConnection { attempt } -> {
+            _ = blocks? |poll|::Tcp::cancel(attempt);
+            false
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine ready(
+    flow: @|net|::ConnectedFlow,
+    write: bool8
+) -> bool8
+    blocks?
+    reaches |auth|::Network
+{
+    mutable slots: [|poll|::Slot; 1];
+    let watched: bool8 = |poll|::Readiness::watch(@mutable slots[..], 0, @flow.socket, !write, write);
+    let result: |net|::TransferOutcome = blocks? |poll|::Readiness::wait(@mutable slots[..], 1000);
+    let e: |poll|::Events = |poll|::Readiness::events(@slots[..], 0);
+    watched && (result in |net|::TransferOutcome::Ok) && !e.failed && ((write && e.writable) || (!write && (e.readable || e.closed)))
+}
+
+machine send(
+    flow: @|net|::ConnectedFlow,
+    bytes: @[u8],
+    budget: u64
+) -> bool8
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkSend
+    terminates by budget
+{
+    let ok: bool8 = match {
+        bytes.length == 0 -> true,
+        budget == 0 || !(blocks? ready(flow, true)) -> false,
+        _ ->
+            match blocks? |net|::NetworkService::send_flow(flow, bytes) {
+                |net|::TransferOutcome::Ok { count } ->
+                    match count > 0 && count <= bytes.length {
+                        true -> blocks? send(flow, @bytes[count..], budget - 1),
+                        false -> false
+                    },
+                _ -> false
+            }
+    };
+    ok
+}
+
+machine receive(
+    flow: @|net|::ConnectedFlow,
+    bytes: @mutable [u8; 1024],
+    used: u64,
+    budget: u64
+) -> u64
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkReceive
+    requires used <= 1024
+    terminates by budget
+{
+    let frame: |stream|::Frame = |stream|::decode(@bytes[..used], false);
+    let n: u64 = match {
+        frame.status == |stream|::OK && frame.consumed == used -> used,
+        frame.status != |stream|::SHORT || budget == 0 || used == 1024 || !(blocks? ready(flow, false)) -> 0,
+        _ ->
+            match blocks? |net|::NetworkService::receive_flow(flow, @mutable bytes[used..], 1024 - used) {
+                |net|::TransferOutcome::Ok { count } ->
+                    match count > 0 && count <= 1024 - used {
+                        true -> blocks? receive(flow, bytes, used + count, budget - 1),
+                        false -> 0
+                    },
+                _ -> 0
+            }
+    };
+    n
+}
