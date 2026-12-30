@@ -175,6 +175,33 @@ Compare the catalog, both extracted objects, TShark's
 with editcap, retaining both FINs. The gap must withhold even the first
 object. Requesting object number 3 or zero must also emit nothing.
 
+## Server-sent events
+
+[sse-peer.mk](sse-peer.mk) checks a [loopback capture](sse-peer.pcap.gz)
+of three nginx requests from curl against the [EventSource example](../../examples/events/).
+TShark reports the HTTP status, packet references, media type and length.
+The test compares both exported HTTP entities byte for byte with the
+example files. It checks dispatch against the known event sequence,
+including the record whose ID must never be committed at EOF.
+The first event in packet 6 precedes HTTP completion in packet 12.
+An editcap prefix ending at that first event exercises an open stream.
+
+```sh
+make inspect
+make -f tests/differential/sse-peer.mk offline
+```
+
+The optional live run requires Linux user and network namespaces,
+iproute2, libpcap, nginx and curl. It brings up only the new namespace's
+loopback device, listens on port 18181 and limits capture to seven
+seconds and 128 packets. Pass `NGINX_BIN` to select a local nginx.
+The live check uses relative packet ordering to allow for segmentation
+differences.
+
+```sh
+make -f tests/differential/sse-peer.mk live
+```
+
 ## HTTP/2
 
 The 14-packet http2.pcap is a synthetic loopback transaction from nghttp

@@ -1,0 +1,225 @@
+// Observe a single cleartext EventSource exchange per TCP connection.
+// Walk every segment including FIN, and drain a batch before moving on.
+use ordered.omg as order;
+use sse/headers.omg;
+use sse/body.omg;
+
+public data Connection {
+    client: |order|::State;
+    server: |order|::State;
+    status: u8;
+    scratch_id: u64;
+    request: u64;
+    response: u64;
+    chunked: bool8;
+    stopped: bool8;
+    complete: bool8;
+    discarded: bool8;
+    events: u64;
+}
+
+public data Scratch {
+    claimed: bool8;
+    header: |headers|::Buffer;
+    entity: |body|::State;
+}
+
+public data Batch {
+    packet: u64;
+    size: u64;
+    cursor: |body|::Cursor;
+    client: bool8;
+    active: bool8;
+}
+
+machine reserve(
+    pool: @mutable [Scratch],
+    scratch_index: u64
+) -> u64
+    terminates by pool.length -| scratch_index
+{
+    let free: bool8 = scratch_index < pool.length && !pool[scratch_index].claimed;
+    match free && scratch_index < pool.length {
+        true -> {
+            mutable clean: Scratch;
+            clean.claimed = true;
+            pool[scratch_index] = move clean;
+        },
+        false -> {}
+    };
+    transition {
+        scratch_index >= pool.length -> 0,
+        free -> scratch_index + 1,
+        _ -> reserve(pool, scratch_index + 1)
+    }
+}
+
+machine release(
+    connection: @mutable Connection,
+    pool: @mutable [Scratch]
+) {
+    let scratch_id: u64 = connection.scratch_id;
+    match scratch_id > 0 && scratch_id <= pool.length {
+        true -> {
+            pool[scratch_id - 1].claimed = false;
+        },
+        false -> {}
+    };
+    connection.scratch_id = 0;
+}
+
+public machine begin(
+    connection: @mutable Connection,
+    pool: @mutable [Scratch],
+    segment: |order|::Segment,
+    length: u64,
+    client: bool8
+) -> Batch {
+    mutable batch: Batch;
+    batch.client = client;
+    batch.packet = segment.packet;
+    batch.size = length;
+    let data: bool8 = match client {
+        true -> |order|::accept(@mutable connection.client, segment, length),
+        false -> |order|::accept(@mutable connection.server, segment, length)
+    };
+    let status: u8 = match client {
+        true -> connection.client.status,
+        false -> connection.server.status
+    };
+    let finish: bool8 = match client {
+        true -> connection.client.fin && connection.request == 0,
+        false -> connection.server.fin
+    };
+    connection.status = match {
+        connection.status > |order|::RUNNING -> connection.status,
+        status > |order|::RUNNING -> status,
+        data && (connection.complete || (client && connection.request != 0)) -> |order|::UNSUPPORTED,
+        !data && (connection.complete || !finish) -> |order|::RUNNING,
+        !client && connection.request == 0 -> |order|::UNPAIRED,
+        _ -> {
+            match connection.scratch_id == 0 {
+                true -> {
+                    connection.scratch_id = reserve(pool, 0);
+                },
+                false -> {}
+            };
+            batch.active = connection.scratch_id != 0 && connection.scratch_id <= pool.length;
+            match batch.active {
+                true -> |order|::RUNNING,
+                false -> |order|::LIMIT
+            }
+        }
+    };
+    match connection.status > |order|::RUNNING {
+        true -> release(connection, pool),
+        false -> {}
+    };
+    move batch
+}
+
+public machine next(
+    connection: @mutable Connection,
+    pool: @mutable [Scratch],
+    batch: @mutable Batch,
+    payload: @[u8]
+) -> |body|::Event {
+    let scratch_id: u64 = connection.scratch_id;
+    let event: |body|::Event = match {
+        !batch.active -> |body|::Event { status: connection.status, .. },
+        scratch_id == 0 || scratch_id > pool.length || batch.size != payload.length -> |body|::Event { status: |order|::INVALID, .. },
+        _ -> read(connection, @mutable pool[scratch_id - 1], batch, payload)
+    };
+    batch.active = event.ready;
+    connection.status = event.status;
+    match {
+        event.ready -> {
+            connection.events = connection.events +| 1;
+        },
+        connection.complete || connection.status > |order|::RUNNING -> release(connection, pool),
+        _ -> {}
+    };
+    event
+}
+
+machine read(
+    connection: @mutable Connection,
+    scratch: @mutable Scratch,
+    batch: @mutable Batch,
+    payload: @[u8]
+) -> |body|::Event {
+    let opening: u8 = match connection.response == 0 {
+        true -> parse_header(connection, scratch, batch, payload),
+        false -> |order|::RUNNING
+    };
+    let event: |body|::Event = match {
+        opening != |order|::RUNNING || connection.response == 0 || connection.stopped -> |body|::Event { status: opening, .. },
+        _ -> {
+            let result: |body|::Event = |body|::next(@mutable scratch.entity, @mutable batch.cursor, payload, connection.server.fin);
+            connection.complete = scratch.entity.done;
+            connection.discarded = scratch.entity.discarded;
+            result
+        }
+    };
+    event
+}
+
+machine parse_header(
+    connection: @mutable Connection,
+    scratch: @mutable Scratch,
+    batch: @mutable Batch,
+    payload: @[u8]
+) -> u8 {
+    batch.cursor.offset = |headers|::append(@mutable scratch.header, payload, 0);
+    let length: u64 = scratch.header.used;
+    let eof: bool8 = match batch.client {
+        true -> connection.client.fin,
+        false -> connection.server.fin
+    };
+    let result: u8 = match {
+        length > 32768 || (!scratch.header.complete && length == 32768) -> |order|::LIMIT,
+        !scratch.header.complete && eof -> |order|::TRUNCATED,
+        !scratch.header.complete -> |order|::RUNNING,
+        batch.client && batch.cursor.offset != payload.length -> |order|::UNSUPPORTED,
+        batch.client -> {
+            let status: u8 = |headers|::request(@scratch.header.bytes[..length]);
+            match status == |order|::RUNNING {
+                true -> {
+                    scratch.header.used = 0;
+                    scratch.header.complete = false;
+                    connection.request = batch.packet;
+                },
+                false -> {}
+            };
+            status
+        },
+        _ -> {
+            let response: |headers|::Response = |headers|::response(@scratch.header.bytes[..length], @mutable scratch.entity.decoder);
+            match response.status == |order|::RUNNING {
+                true -> {
+                    connection.response = batch.packet;
+                    connection.chunked = response.chunked;
+                    connection.stopped = response.stopped;
+                    connection.complete = response.stopped;
+                },
+                false -> {}
+            };
+            match response.stopped && batch.cursor.offset != payload.length {
+                true -> |order|::INVALID,
+                false -> response.status
+            }
+        }
+    };
+    result
+}
+
+public machine status(
+    connection: @Connection
+) -> u8 {
+    transition {
+        connection.status > |order|::RUNNING -> connection.status,
+        connection.server.fin -> |order|::FIN,
+        connection.scratch_id != 0 && connection.response == 0 -> |order|::PARTIAL,
+        _ -> connection.status
+    }
+}

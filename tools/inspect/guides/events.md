@@ -7,6 +7,7 @@ Use `--decode NAME PORT` to decode one protocol across matching conversations be
 - [Replay a complete flow](#replay-a-complete-flow)
 - [Filter or export Host, SNI and paths](#filter-or-export-host-sni-and-paths)
 - [Query HTTP/1.1 across conversations](#query-http11-across-conversations)
+- [Query server-sent events](#query-server-sent-events)
 - [Query cleartext HTTP/2 across conversations](#query-cleartext-http2-across-conversations)
 - [Query TLS across conversations](#query-tls-across-conversations)
 - [Query DNS over TCP across conversations](#query-dns-over-tcp-across-conversations)
@@ -18,7 +19,7 @@ Use `--decode NAME PORT` to decode one protocol across matching conversations be
 Use `--follow FIRST --large --decode NAME` to query a single TCP flow in
 sequence order, including out-of-order segments and exact retransmissions.
 Choose the first packet number from `--conversations`. The first sender
-is the client. Supply `tls`, `http`, `http2`, `dns`, `mqtt` or `websocket`
+is the client. Supply `tls`, `http`, `http2`, `dns`, `mqtt`, `sse` or `websocket`
 without a port. Each protocol uses the event fields below. HTTP/1.1
 has a separate limit on complete exchanges in this mode.
 
@@ -174,6 +175,55 @@ complete chunked message. Fixed and close-delimited bodies can reach
 1 MiB. A resource limit ends that direction and causes exit 4. A
 response before a completed request requires validated request headers
 and an informational status. Traffic is never decrypted.
+
+## Query server-sent events
+
+Use `--decode sse PORT` on a cleartext EventSource capture. It reports
+each event at the packet containing its blank line. This works while the
+HTTP response is still open. Try the [nginx fixture](../../../tests/differential/sse-peer.pcap.gz)
+to see which events share a retry hint, then explicitly export their
+potentially sensitive event types and IDs.
+
+```sh
+gzip -dc tests/differential/sse-peer.pcap.gz > build/sse-peer.pcap
+build/inspect/inspect build/sse-peer.pcap --decode sse 18181 --where 'sse.retry_ms=150'
+build/inspect/inspect build/sse-peer.pcap --decode sse 18181 --tsv tcp.stream,sse.number,sse.event,sse.id,sse.data_length,sse.retry_ms
+build/inspect/inspect build/sse-peer.pcap --follow 1 --large --decode sse --where 'sse.event=message && sse.id=second'
+```
+
+Packets 6 and 12 dispatch `progress` and `message` with a 150 ms retry
+hint. The next connection dispatches `complete`. The third receives
+HTTP 204 and stops. The final `sse_summary` counts three events, 24 data
+bytes, two ended streams, one discarded tail and one terminal 204.
+An unfinished capture can already contain useful events. Check `open`,
+`ended` and the error counters before interpreting a missing event.
+
+| Field | Meaning |
+| --- | --- |
+| `sse.number` | Event number starting at one per connection |
+| `sse.request_in`, `sse.response_in` | Packets that completed the GET and 200 response headers |
+| `sse.end_offset` | Entity bytes consumed through the blank line, including comments and metadata, excluding HTTP framing. A CR terminates the line before any optional LF |
+| `sse.data_length`, `sse.type_length`, `sse.id_length` | Byte lengths after parsing, including LF between data lines |
+| `sse.retry_ms`, `sse.chunked` | Most recent valid retry hint if present, and whether HTTP used chunked transfer |
+| `sse.event`, `sse.id` | Case-sensitive text for predicates or explicit TSV columns. The default type is `message` |
+
+Blank lines commit IDs, including ID-only records. Later events inherit
+the ID until a new ID or an empty reset. Each connection starts fresh.
+The inspector makes no inference about which client reconnected.
+Default JSON omits type, ID and data text. Raw TCP and frame columns
+can disclose the entire message. Restrict these to trusted captures.
+
+Each connection must start with a bodyless GET and a single HTTP/1.1
+200 response with one `text/event-stream` field (optional UTF-8 charset)
+or a terminal 204. Content coding and connection reuse are unsupported.
+Fixed-length, chunked and close-delimited bodies all work. Only a FIN
+ends the last form. At verified EOF, `discarded_tails` counts responses
+with a partial line or undispatched data. A trailing record without its
+blank line never dispatches.
+
+There are 24 shared parser slots. Each holds up to 32 KiB of headers
+at a time. The [SSE limits](../../../protocols/sse/README.md) apply
+per line or event, so a long response can span many TCP packets.
 
 ## Query cleartext HTTP/2 across conversations
 
