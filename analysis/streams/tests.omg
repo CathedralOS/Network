@@ -1,0 +1,169 @@
+use {network_tcp_observe}/reassemble.omg as tcp;
+use {omega}/language/core/collections/slice.omg;
+use decode.omg as app;
+use {network_conversations}/follow.omg;
+
+public trait StreamTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine missing()
+    satisfies StreamTests::run
+{
+    mutable pair: |follow|::Pair;
+    let report: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    check(report.a.status == |app|::UNALIGNED && report.b.status == |app|::UNALIGNED);
+}
+
+machine segment(
+    d: @mutable |follow|::Direction,
+    packet: u64,
+    seq: u8,
+    flags: u8,
+    data: @[u8]
+)
+    crashes? Trap
+{
+    mutable bytes: [u8; 1024];
+    bytes[7] = seq;
+    bytes[12] = 80;
+    bytes[13] = flags;
+    check(|slice|::copy_range::<u8>(data, @mutable bytes[..], 0, 20, data.length));
+    let n: u64 = data.length +| 20;
+    match n <= 1024 {
+        true -> {
+            let outcome: |tcp|::Finding = |tcp|::observe(@mutable d.evidence, packet, @bytes[..n], n);
+            check(outcome.status == |tcp|::OK || outcome.status == |tcp|::CONFLICT);
+        },
+        false -> check(false)
+    };
+}
+
+machine pipelined_head_and_chunked()
+    satisfies StreamTests::run
+{
+    mutable pair: |follow|::Pair;
+    segment(@mutable pair.forward, 1, 0, 2, "");
+    segment(@mutable pair.reverse, 2, 0, 18, "");
+    segment(@mutable pair.forward, 3, 5, 16, " / HTTP/1.1\r\nHost: example.test\r\n\r\nGET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    segment(@mutable pair.forward, 4, 1, 16, "HEAD");
+    segment(
+        @mutable pair.reverse,
+        5,
+        1,
+        16,
+        "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+    );
+    let result: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    check(result.a.count == 2 && result.b.count == 3);
+    check(result.b.items[0].code == 103 && result.b.items[0].request == 1);
+    check(result.b.items[1].code == 200 && result.b.items[1].request == 1 && result.b.items[1].payload == 0);
+    check(result.b.items[2].chunked && result.b.items[2].request == 2 && result.b.items[2].payload == 3);
+}
+
+machine close_and_capture_end()
+    satisfies StreamTests::run
+{
+    mutable pair: |follow|::Pair;
+    segment(@mutable pair.forward, 1, 0, 2, "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    let b: @[u8] = "HTTP/1.1 200 OK\r\n\r\nhello";
+    segment(@mutable pair.reverse, 2, 0, 18, b);
+    let first: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    check(first.b.count == 0 && first.b.status == |app|::SHORT && first.b.boundary == |app|::OPEN);
+    segment(@mutable pair.reverse, 3, 25, 17, "");
+    let done: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    check(done.b.count == 1 && done.b.status == |app|::FIN && done.b.items[0].payload == 5);
+}
+
+machine tls_evidence()
+    satisfies StreamTests::run
+{
+    mutable pair: |follow|::Pair;
+    segment(@mutable pair.forward, 1, 0, 2, "");
+    let second: [u8; 8] = [23, 3, 3, 0, 3, 9, 8, 7];
+    segment(@mutable pair.forward, 2, 8, 16, @second[..]);
+    let hole: |app|::Analysis = |app|::analyze(@pair, |app|::TLS);
+    check(hole.a.count == 0 && hole.a.boundary == |app|::GAP);
+    let first: [u8; 7] = [22, 3, 1, 0, 2, 5, 6];
+    segment(@mutable pair.forward, 3, 1, 16, @first[..]);
+    let done: |app|::Analysis = |app|::analyze(@pair, |app|::TLS);
+    check(done.a.count == 2 && done.a.items[1].code == 23 && done.a.items[1].offset == 7 && done.a.items[0].version == 769);
+    segment(@mutable pair.forward, 4, 6, 16, "x");
+    let conflict: |app|::Analysis = |app|::analyze(@pair, |app|::TLS);
+    check(conflict.a.count == 0 && conflict.a.status == |app|::SHORT && conflict.a.boundary == |app|::DISPUTED);
+}
+
+machine ws_upgrade()
+    satisfies StreamTests::run
+{
+    mutable pair: |follow|::Pair;
+    let q: @[u8] = "GET /chat HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    segment(@mutable pair.forward, 1, 0, 2, q);
+    segment(
+        @mutable pair.reverse,
+        2,
+        0,
+        18,
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    );
+    let hello: [u8; 11] = [129, 133, 55, 250, 33, 61, 127, 159, 77, 81, 88];
+    segment(@mutable pair.forward, 3, (q.length + 1) as u8, 16, @hello[..]);
+    let decoded: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    check(decoded.a.count == 2 && decoded.b.count == 1);
+    check(decoded.a.items[1].protocol == |app|::WEBSOCKET && decoded.a.items[1].masked && decoded.a.items[1].payload == 5);
+}
+
+machine refusal_cases()
+    satisfies StreamTests::run
+{
+    mutable pair: |follow|::Pair;
+    segment(@mutable pair.forward, 1, 0, 2, "POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx");
+    segment(@mutable pair.reverse, 2, 0, 18, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    let r: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    check(r.a.status == |app|::INVALID && r.a.count == 0);
+    check(r.b.status == |app|::UNPAIRED && r.b.count == 0);
+    pair.forward.limited = 1;
+    let refused: |app|::Analysis = |app|::analyze(@pair, |app|::HTTP);
+    check(refused.a.status == |app|::LIMIT && refused.a.count == 0);
+}
+
+machine wrong_ws_direction()
+    satisfies StreamTests::run
+{
+    mutable pair: |follow|::Pair;
+    let unmasked: [u8; 4] = [129, 2, 79, 75];
+    segment(@mutable pair.forward, 1, 0, 2, @unmasked[..]);
+    segment(@mutable pair.reverse, 2, 0, 18, @unmasked[..]);
+    let r: |app|::Analysis = |app|::analyze(@pair, |app|::WEBSOCKET);
+    check(r.a.status == |app|::INVALID && r.a.count == 0);
+    check(r.b.count == 1 && r.b.items[0].complete && r.b.items[0].payload == 2);
+}
+
+machine tls_short_fin()
+    satisfies StreamTests::run
+{
+    mutable pair: |follow|::Pair;
+    let bytes: [u8; 6] = [23, 3, 3, 0, 2, 1];
+    segment(@mutable pair.forward, 1, 0, 2, @bytes[..]);
+    segment(@mutable pair.forward, 2, 7, 17, "");
+    let r: |app|::Analysis = |app|::analyze(@pair, |app|::TLS);
+    check(r.a.status == |app|::TRUNCATED && r.a.count == 0);
+}

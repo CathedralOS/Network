@@ -44,3 +44,7 @@ compare:
 	timeout 10 $(TSHARK) -n -r $(D)/dns.pcap -Y 'ip.src == 192.0.2.0/24 && frame contains 65:78:61:6d:70:6c:65 && dns.resp.ttl >= 300' -T fields -e frame.number -e udp.srcport -e dns.resp.ttl >$(D)/dns.reference.tsv
 	timeout 10 $(INSPECT) $(D)/dns.pcap --tsv udp.src_port,dns.answer.ttl --where 'ipv4.src == 192.0.2.0/24 && frame.contains=6578616d706c65 && dns.answer.ttl >= 300' >$(D)/dns.actual.tsv
 	tail -n +2 $(D)/dns.actual.tsv | diff -u $(D)/dns.reference.tsv -
+	timeout 10 $(INSPECT) tools/inspect/application.pcap --follow 1 --http >$(D)/application.jsonl
+	timeout 10 $(INSPECT) tools/inspect/application.pcap --follow 9 --tls >>$(D)/application.jsonl
+	timeout 10 $(TSHARK) -n -r tools/inspect/application.pcap -T json -e frame.number -e http.request.method -e http.response.code -e websocket.opcode -e websocket.payload_length -e tls.record.content_type -e tls.record.length >$(D)/application.tshark
+	jq -es --slurpfile tshark $(D)/application.tshark -f $(SRC)/application.jq $(D)/application.jsonl
