@@ -23,6 +23,16 @@ check:
 	  (cat public/head; head -c -4 member) >public/truncated; (cat public/head member; printf 'extra') >public/trailing; \
 	  (cat public/head; head -c -8 member; printf '\000\000\000\000'; tail -c 4 member) >public/corrupt; \
 	  (cat public/head; seq 1 10000 | gzip -nc) >public/stored; \
+	  printf 'HTTP/1.1 200 OK\r\nContent-Encoding: Zstd\r\nConnection: close\r\n\r\n' >zstd-head; \
+	  zstd -q --check -c public/compressed >frame; cp frame public/frame; \
+	  (cat zstd-head; seq 1 10000 | zstd -q --check -c) >public/zstd-split; \
+	  (cat zstd-head; head -c -1 frame) >public/zstd-short; \
+	  (cat zstd-head; seq 1 10000 | zstd -q --check -c | head -c -4; printf '\000\000\000\000') >public/zstd-corrupt; \
+	  (cat zstd-head frame; printf 'x') >public/zstd-extra; \
+	  (cat zstd-head; printf '\050\265\057\375\000\151') >public/zstd-window; \
+	  cat zstd-head frame frame >public/zstd-double; \
+	  printf 'HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n' >public/zstd; \
+	  (printf '1\r\n'; head -c 1 frame; printf '\r\n%x\r\n' "$$(($$(wc -c <frame)-1))"; tail -c +2 frame; printf '\r\n0\r\n\r\n') >>public/zstd; \
 	  printf 'HTTP/1.1 200 OK\r\nContent-Encoding: Br\r\nConnection: close\r\n\r\n' >br-head; \
 	  printf 'HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nConnection: close\r\n\r\n' >z-head; \
 	  $(BROTLI) -q 5 -c public/compressed >br; $(PIGZ) -p 1 -nzc public/compressed >z; \
@@ -49,4 +59,5 @@ check:
 	  if [[ $$code != 0 ]]; then cat observed.log legacy.log; exit "$$code"; fi; \
 	  kill "$${peers[0]}"; wait "$${peers[0]}"; unset 'peers[0]'; \
 	  printf 'HTTP/2.0 GET /delayed\nHTTP/2.0 GET /delayed\n' | cmp - delayed.log; \
+	  printf '. GET /frame - - 200 zstd gzip, deflate, br, zstd\n' | cmp - frame.log; \
 	  diff -u expected.txt observed.log; printf '\000\377\001\000' | cmp - public/save; echo '9e037498ddbb955fba0752812031c14ba299a4875cb400e8b8c1d77b3962c90e  public/large' | sha256sum -c -

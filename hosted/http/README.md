@@ -23,9 +23,9 @@ bound by [build.omg](build.omg). Disposal drains outstanding close work
 before releasing a private context.
 
 This optional Omega package delegates HTTP/1.1, HTTP/2, HPACK, ALPN,
-TLS and content decoding to libsoup 3, GIO and libbrotlidec. It stays
+TLS and content decoding to libsoup 3, GIO, libbrotlidec and libzstd. It stays
 outside the portable wire packages. Install libsoup 3.6, glib-networking,
-libbrotlidec.so.1, the system CA bundle and glibc. Keep these libraries
+libbrotlidec.so.1, libzstd.so.1, the system CA bundle and glibc. Keep these libraries
 updated. Native bindings and dynamically loaded GIO modules run with process privileges.
 The caller trusts the host, environment, resolver and TLS implementation.
 See [the application build](../../tests/https/build.omg) for the explicit
@@ -62,7 +62,7 @@ cache or CORS policy. Bound and supervise it externally for trusted fixture use.
 
 ## Shared response decoding
 
-All entry points in this package request gzip, deflate and br. They
+All entry points in this package request `gzip, deflate, br, zstd`. They
 disable libsoup's automatic content decoder to avoid handing a consumer
 raw bytes when a declared coding fails. The same private Decoder drives
 synchronous GET, CORS and navigation exchange, CONNECT, concurrent jobs
@@ -76,11 +76,19 @@ without a payload.
 | gzip | GIO with a single complete gzip member |
 | deflate | GIO with the RFC 1950 zlib wrapper around DEFLATE |
 | br | libbrotlidec with the standard Brotli window limit |
+| zstd | libzstd with one standard frame and an 8 MiB maximum window |
 
 Treat BAD_ENCODING as a terminal failure. Examples include repeated
 headers, stacked or unsupported codings, raw DEFLATE, decoder errors,
 truncation and trailing data after completion. Brotli does not carry a
 payload checksum. Decoding alone cannot guarantee data integrity.
+
+[Zstandard](zstandard.omg) checks the [frame header](../../protocols/http/zstd.omg)
+before the provider can release output. An excessive window returns LIMIT.
+The provider verifies checksums when present. No external dictionary,
+skippable frame or second frame is accepted. The shared request constant
+`BROWSER_ENCODINGS` now occupies 23 bytes. Compare its slice for cache
+variants, and invalidate entries selected by the previous 17-byte value.
 
 Each decoder reads at most 2048 encoded bytes per operation and drains
 pending output before requesting more. Brotli retains a provider-owned
@@ -578,7 +586,7 @@ Keep it behind a trusted caller that handles those decisions.
 ### Independent peers
 
 Run `make -f tests/streaming/Makefile` with nginx including WebDAV,
-nghttpd, OpenSSL 3, gzip, brotli and pigz on PATH. The fixture uses temporary keys
+nghttpd, OpenSSL 3, gzip, brotli, zstd and pigz on PATH. The fixture uses temporary keys
 and loopback ports 30670–30675. It checks JSON POST and binary PUT
 against an echo and saved file, compares nginx's exact request log,
 and checks redirect handling and local method, size and grant refusals.
