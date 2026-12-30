@@ -144,7 +144,7 @@ verify:
 	if test "$$mode" = resources && test "$${DELAY_MANIFEST:-0}" = 1; then
 	    test -f "$$mode/site/delayed"
 	    awk '/^Network resource reads / {
-	        if (NF!=10 || $$4!=$$5+$$6 || $$7!=$$8+$$9 || $$5<1 || $$6<1 || $$8<1 || $$9<1 || $$10<1) exit 1
+	        if (NF!=12 || $$10>$$11 || $$10>$$12 || $$4!=$$5+$$6 || $$7!=$$8+$$9 || $$5<1 || $$6<1 || $$8<1 || $$9<1 || $$10<1) exit 1
 	        found++
 	    } END {if (found!=1) exit 1}' "$$mode.log"
 	    echo 'PASS: overlapping reads, separate timeouts and delivery to both owners'
