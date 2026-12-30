@@ -48,3 +48,24 @@ The [TLS guard](../tls_guard/) requires a fresh authenticated TLS
 handshake for each connection, before the WebSocket upgrade is sent.
 Use the documented glib-networking GnuTLS backend. Missing session
 properties cause message creation to fail.
+
+## Choosing a numeric peer
+
+Use `run_to::<State, Handler::step>(endpoint, grant, address, ca, timeout_ms, state)`
+when the authority and allowed transport address are separate. Import
+[Candidate](../../clients/racing/race.omg) through the build graph in
+[tests/wss](../../tests/wss/build.omg). Grant the numeric endpoint from
+trusted configuration, independently of the URL. Supply a nonzero grant
+identifier, unscoped IPv4 or IPv6 and the origin port. The WSS grant must
+name a DNS host. A literal host, mismatched port or malformed candidate
+returns REFUSED before connection. There is no lookup or fallback for
+this route. Both entry points use the same callback and teardown paths.
+
+The trusted session connects to the numeric socket and uses the original
+host for TLS verification, HTTP authority and the HTTPS Origin. A certificate
+for the numeric address alone fails. Each run uses a new private session.
+The optional `make -f tests/wss/Makefile trace` checks Linux connect and
+close counts with strace. Five websocketd peers run on loopback, including
+`chat.invalid` over both families. Only the two authorized pinned upgrades
+appear in their HTTP logs. The tests also attempt a wrong name and a
+system-roots request after a successful private-CA exchange.
