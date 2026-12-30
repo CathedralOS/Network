@@ -19,6 +19,7 @@ It recognizes the mode, validates its arguments and chooses a scan.
 | `--conversations` or `--endpoints` | [Conversations](conversations.omg) assign packets to scoped tuples | [Timing](timing.omg) or [endpoint counts](endpoints.omg) |
 | `--follow FIRST` | `follow` validates the mode. [Late packet lookup](target.omg) can select a single tuple for replay. | [TCP evidence](conversations.omg), [sequence analysis](sequence.omg) or [application framing](application.omg) |
 | `--follow FIRST --full` | [Both TCP directions](conversations.omg) must be complete | [Application records](full.omg) |
+| `--follow FIRST --large` | [Index TCP payload locations](large/follow.omg) on a seekable input | [Range ordering](../../../analysis/tcp/ranges.omg) and [byte comparisons and output](large/bytes.omg) |
 | `--objects`, `--object` or `--decoded` | [Object export](objects.omg) validates the exchange | [Optional content decoding](../expansion.omg) |
 
 ## Trace a rejected output

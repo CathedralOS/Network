@@ -1,9 +1,14 @@
 use input.omg;
-use {network_conversations}/observe.omg as c;
+use {network_conversations}/observe.omg as conversation;
 use {network_packet}/inspect.omg as packet;
 use {network_pcap}/record.omg as rec;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {system}/filesystem/filesystem.omg as fs;
+
+public data Result [copy] {
+    status: i32;
+    selection: |conversation|::Target;
+}
 
 // Look up only the selected packet, without moving the descriptor offset.
 // Pipes reject positional reads. An empty target leaves the original
@@ -12,12 +17,12 @@ public machine lookup(
     window: @mutable |input|::Window,
     file: |fs|::File,
     first: u64
-) -> |c|::Target
+) -> Result
     blocks?
     reaches |files|::FilesystemContentRead
 {
     mutable cursor: |input|::Cursor;
-    let found: |c|::Target = blocks? scan(window, @mutable cursor, file, first, 0, 0xffffffffffffffff);
+    let found: Result = blocks? scan(window, @mutable cursor, file, first, 0, 0xffffffffffffffff);
     window.used = 0;
     window.base = 0;
     window.eof = false;
@@ -31,50 +36,65 @@ machine scan(
     first: u64,
     index: u64,
     budget: u64
-) -> |c|::Target
+) -> Result
     blocks?
     reaches |files|::FilesystemContentRead
     terminates by budget
 {
     let used: u64 = window.used;
-    let r: |rec|::Record = match used <= |input|::CAPACITY {
+    let record: |rec|::Record = match used <= |input|::CAPACITY {
         true -> |input|::read(cursor, @window.bytes[..used], window.base),
         false -> |rec|::result_for(|rec|::Status::Limit)
     };
-    let more: bool8 = match {
-        r.status == |rec|::Status::End || r.status == |rec|::Status::Truncated -> {
+    let code: i32 = match {
+        record.status == |rec|::Status::End || record.status == |rec|::Status::Truncated -> {
             let offset: u64 = |input|::position(cursor);
-            blocks? refill(window, file, offset)
+            let read_status: i32 = blocks? refill(window, file, offset);
+            match read_status == |input|::END_OF_INPUT {
+                true ->
+                    match record.status == |rec|::Status::End {
+                        true -> 8,
+                        false -> |input|::INVALID
+                    },
+                false -> read_status
+            }
         },
-        _ -> r.status == |rec|::Status::Metadata || r.status == |rec|::Status::Packet
+        record.status == |rec|::Status::Metadata || record.status == |rec|::Status::Packet -> 0,
+        record.status == |rec|::Status::Limit -> |input|::LIMIT,
+        _ -> |input|::INVALID
     };
-    let number: u64 = match r.status == |rec|::Status::Packet {
+    let number: u64 = match record.status == |rec|::Status::Packet {
         true -> index +| 1,
         false -> index
     };
     transition {
-        !more || budget == 0 -> |c|::Target { .. },
-        r.status == |rec|::Status::Packet && number == first -> identify(window, r, first),
+        code != 0 -> Result { status: code, .. },
+        budget == 0 -> Result { status: |input|::LIMIT, .. },
+        record.status == |rec|::Status::Packet && number == first -> identify(window, record, first),
         _ -> blocks? scan(window, cursor, file, first, number, budget - 1)
     }
 }
 
 machine identify(
     window: @|input|::Window,
-    r: |rec|::Record,
+    record: |rec|::Record,
     first: u64
-) -> |c|::Target {
-    let offset: u64 = r.offset -| window.base;
-    let stop: u64 = offset +| r.captured;
-    let found: |c|::Target = match {
-        r.offset < window.base || offset > stop || stop > window.used || stop > |input|::CAPACITY || stop - offset != r.captured -> |c|::Target { .. },
+) -> Result {
+    let offset: u64 = record.offset -| window.base;
+    let stop: u64 = offset +| record.captured;
+    let found: |conversation|::Target = match {
+        record.offset < window.base || offset > stop || stop > window.used || stop > |input|::CAPACITY || stop - offset != record.captured ->
+            |conversation|::Target { .. },
         _ -> {
-            let report: |packet|::Report = |packet|::inspect(@window.bytes[offset..stop], r.link_type, r.original);
-            let scope: |c|::Scope = |c|::Scope { section: r.section, interface_id: r.interface_id };
-            |c|::target (scope, first, @report)
+            let report: |packet|::Report = |packet|::inspect(@window.bytes[offset..stop], record.link_type, record.original);
+            let scope: |conversation|::Scope = |conversation|::Scope { section: record.section, interface_id: record.interface_id };
+            |conversation|::target (scope, first, @report)
         }
     };
-    found
+    transition {
+        found.expected.first == 0 -> Result { status: 8, .. },
+        _ -> Result { selection: found, .. }
+    }
 }
 
 // When the next record straddles a window, restart at its first byte.
@@ -83,7 +103,7 @@ machine refill(
     window: @mutable |input|::Window,
     file: |fs|::File,
     cursor: u64
-) -> bool8
+) -> i32
     blocks?
     reaches |files|::FilesystemContentRead
 {
@@ -92,22 +112,23 @@ machine refill(
         false -> 0
     };
     let offset: u64 = cursor +| retained;
-    let fetched: bool8 = match {
-        retained >= |input|::CAPACITY || offset > 0x7fffffffffffffff -> false,
+    let fetched: i32 = match {
+        retained >= |input|::CAPACITY || offset > 0x7fffffffffffffff -> |input|::LIMIT,
         _ -> {
-            let n: u64 = |input|::CAPACITY - retained;
-            let got: |fs|::IoResult = blocks? |fs|::Filesystem::read_at(file, @mutable window.bytes[retained..], n, offset as i64);
+            let available: u64 = |input|::CAPACITY - retained;
+            let got: |fs|::IoResult = blocks? |fs|::Filesystem::read_at(file, @mutable window.bytes[retained..], available, offset as i64);
             match got {
                 |fs|::IoResult::Ok { count } ->
-                    match count > 0 && count <= n {
-                        true -> {
+                    match {
+                        count == 0 -> |input|::END_OF_INPUT,
+                        count <= available -> {
                             window.base = cursor;
                             window.used = retained + count;
-                            true
+                            0
                         },
-                        false -> false
+                        _ -> |input|::READ_ERROR
                     },
-                _ -> false
+                _ -> |input|::READ_ERROR
             }
         }
     };

@@ -1,0 +1,201 @@
+use {network_tcp_observe}/ranges.omg;
+use {network_tcp_observe}/export.omg as raw;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/console/console.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+// A range refers to an unchanged capture. Handle short reads independently
+// of the sequential descriptor offset used while indexing the packets.
+machine fetch(
+    file: |fs|::File,
+    source: u64,
+    bytes: @mutable [u8],
+    filled: u64
+) -> bool8
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by bytes.length -| filled
+{
+    let offset: u64 = source +| filled;
+    let count_read: u64 = match {
+        offset > 0x7fffffffffffffff || filled >= bytes.length -> 0,
+        _ ->
+            match blocks? |fs|::Filesystem::read_at(file, @mutable bytes[filled..], bytes.length - filled, offset as i64) {
+                |fs|::IoResult::Ok { count } -> count,
+                _ -> 0
+            }
+    };
+    transition {
+        filled == bytes.length -> true,
+        filled > bytes.length || count_read == 0 || count_read > bytes.length - filled -> false,
+        _ -> blocks? fetch(file, source, bytes, filled + count_read)
+    }
+}
+
+public machine verify(
+    file: |fs|::File,
+    index: @mutable |ranges|::Index,
+    spans: @mutable [|ranges|::Range]
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+{
+    mutable original: [u8; 65536];
+    mutable duplicate: [u8; 65536];
+    |ranges|::seal(index, spans);
+    blocks? comparisons(file, index, spans, @mutable original[..], @mutable duplicate[..], index.count)
+}
+
+machine comparisons(
+    file: |fs|::File,
+    index: @mutable |ranges|::Index,
+    spans: @mutable [|ranges|::Range],
+    original: @mutable [u8],
+    duplicate: @mutable [u8],
+    left: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by left
+{
+    let code: i32 = match {
+        index.failure == |raw|::LIMIT -> 4,
+        index.failure != 0 -> 9,
+        left == 0 -> 0,
+        _ -> {
+            let overlap: |ranges|::Comparison = |ranges|::next(index, spans);
+            let length: u64 = overlap.length;
+            match {
+                length == 0 || index.failure != 0 -> 0,
+                length > original.length || length > duplicate.length -> 4,
+                _ -> {
+                    let first: bool8 = blocks? fetch(file, overlap.original, @mutable original[..length], 0);
+                    let second: bool8 = blocks? fetch(file, overlap.duplicate, @mutable duplicate[..length], 0);
+                    match first && second {
+                        true -> {
+                            |ranges|::confirm(index, @original[..length], @duplicate[..length]);
+                            0
+                        },
+                        false -> 3
+                    }
+                }
+            }
+        }
+    };
+    transition {
+        code != 0 || left == 0 -> code,
+        _ -> blocks? comparisons(file, index, spans, original, duplicate, left - 1)
+    }
+}
+
+// Fill an exact TCP byte window from the compact verified ranges.
+public machine read(
+    file: |fs|::File,
+    spans: @[|ranges|::Range],
+    reverse: bool8,
+    offset: u64,
+    bytes: @mutable [u8]
+) -> bool8
+    blocks?
+    reaches |files|::FilesystemContentRead
+{
+    let first: u64 = |ranges|::locate(spans, reverse, offset);
+    blocks? fill(file, spans, reverse, offset, bytes, first, 0)
+}
+
+machine fill(
+    file: |fs|::File,
+    spans: @[|ranges|::Range],
+    reverse: bool8,
+    offset: u64,
+    bytes: @mutable [u8],
+    ordinal: u64,
+    filled: u64
+) -> bool8
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by bytes.length -| filled
+{
+    let copied: u64 = match ordinal < spans.length && filled < bytes.length {
+        false -> 0,
+        true -> {
+            let span: |ranges|::Range = spans[ordinal];
+            let skip: u64 = offset -| span.offset;
+            let available: u64 = span.length -| skip;
+            let length: u64 = match available < bytes.length - filled {
+                true -> available,
+                false -> bytes.length - filled
+            };
+            let end: u64 = filled +| length;
+            match {
+                span.reverse != reverse || offset < span.offset || end <= filled || end > bytes.length -> 0,
+                _ ->
+                    match blocks? fetch(file, span.source +| skip, @mutable bytes[filled..end], 0) {
+                        true -> length,
+                        false -> 0
+                    }
+            }
+        }
+    };
+    transition {
+        filled == bytes.length -> true,
+        ordinal >= spans.length || filled > bytes.length || copied == 0 || copied > bytes.length - filled -> false,
+        _ -> blocks? fill(file, spans, reverse, offset +| copied, bytes, ordinal + 1, filled + copied)
+    }
+}
+
+public machine emit(
+    file: |fs|::File,
+    spans: @[|ranges|::Range],
+    reverse: bool8,
+    start: u64,
+    end: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead + |io|::StandardOutput
+{
+    mutable buffer: [u8; 65536];
+    blocks? stream(file, spans, reverse, start, end, @mutable buffer[..])
+}
+
+machine stream(
+    file: |fs|::File,
+    spans: @[|ranges|::Range],
+    reverse: bool8,
+    start: u64,
+    end: u64,
+    buffer: @mutable [u8]
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead + |io|::StandardOutput
+    terminates by end -| start
+{
+    let left: u64 = end -| start;
+    let chunk: u64 = match left < buffer.length {
+        true -> left,
+        false -> buffer.length
+    };
+    let result: i32 = match {
+        start == end -> 0,
+        start > end || chunk == 0 || chunk > buffer.length -> 4,
+        _ ->
+            match blocks? read(file, spans, reverse, start, @mutable buffer[..chunk]) {
+                false -> 3,
+                true ->
+                    match |console|::Console::write_stdout_bytes(@buffer[..chunk]) {
+                        |fs|::IoResult::Ok { count } ->
+                            match count == chunk {
+                                true -> 0,
+                                false -> 6
+                            },
+                        _ -> 6
+                    }
+            }
+    };
+    transition {
+        result != 0 || start >= end -> result,
+        chunk == 0 || chunk > end - start -> 4,
+        _ -> blocks? stream(file, spans, reverse, start + chunk, end, buffer)
+    }
+}

@@ -54,6 +54,17 @@ inspect:
 	printf '\000\377AB\n' | cmp - build/export-a.bin
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-b </dev/null >build/export-b.bin
 	printf R | cmp - build/export-b.bin
+	for side in a b; do (ulimit -s 3072; timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --large --raw-$$side) | cmp - build/export-$$side.bin || exit 1; done
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 --large --raw-a </dev/null >build/refused.bin 2>/dev/null ; test $$? = 9
+	test ! -s build/refused.bin
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 3 --large --raw-a </dev/null >build/refused.bin 2>/dev/null ; test $$? = 8
+	test ! -s build/refused.bin
+	cat tools/inspect/fixtures/export.pcap | timeout 10 build/inspect/inspect /dev/stdin --follow 1 --large --raw-a >build/refused.bin 2>/dev/null ; test $$? = 3
+	test ! -s build/refused.bin
+	{ cat tools/inspect/fixtures/export.pcap; printf X; } >build/bad-tail.pcap
+	timeout 10 build/inspect/inspect build/bad-tail.pcap --follow 1 --large --raw-a </dev/null >build/refused.bin 2>/dev/null ; test $$? = 5
+	test ! -s build/refused.bin
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --large --raw-a extra </dev/null >/dev/null 2>/dev/null ; test $$? = 2
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 --raw-a </dev/null >build/refused.bin 2>/dev/null ; test $$? = 9
 	test ! -s build/refused.bin
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-a --hex </dev/null >/dev/null 2>/dev/null ; test $$? = 2

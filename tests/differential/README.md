@@ -113,6 +113,9 @@ The seven-record [binary export fixture](../../tools/inspect/fixtures/export.pca
 contains a synthetic TCP handshake, two payloads and an orderly shutdown.
 It uses raw IPv4 with valid IP and TCP checksums. Both binary output
 directions are compared with TShark's `-z follow,tcp,raw,0` in hex.
+The same check covers `--large` on an editcap PCAPNG conversion.
+The [long-stream benchmark](../benchmarks/capture/#large-tcp-export)
+repeats the byte comparison with over 127 MiB in one direction.
 The first includes a NUL, a non-UTF-8 byte and a newline.
 
 The [endpoint check](endpoints.jq) compares sender and receiver frame

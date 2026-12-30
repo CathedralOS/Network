@@ -37,6 +37,20 @@ check: programs
 	grep -Fq '"packets":34,"samples":0,"ahead":1,"behind":32' build/oversize-sequence.jsonl
 	status=0; $(GENERATE) R </dev/null | $(INSPECT) /dev/stdin --follow 1 --raw-a >build/over-budget.bin || status=$$?; test $$status = 4
 	test ! -s build/over-budget.bin
+	$(GENERATE) R </dev/null >build/long.pcap
+	ulimit -s 3072 && $(INSPECT) build/long.pcap --follow 1 --large --raw-a >build/long.bin
+	for n in {65..97}; do head -c 32768 /dev/zero | tr '\000' "\\$$(printf '%03o' $$n)"; done | cmp - build/long.bin
+	# Append the original low-address segment after all data, then alter
+	# its last payload byte. A late conflict must suppress the whole output.
+	tail -c 32824 build/long.pcap >build/repeat
+	cat build/long.pcap build/repeat >build/duplicate.pcap
+	$(INSPECT) build/duplicate.pcap --follow 1 --large --raw-a | cmp - build/long.bin
+	printf X | dd of=build/duplicate.pcap bs=1 seek=$$(($$(wc -c <build/duplicate.pcap)-1)) conv=notrunc status=none
+	head -c -32824 build/long.pcap >build/gap.pcap
+	for capture in duplicate gap; do \
+	  status=0; $(INSPECT) build/$$capture.pcap --follow 1 --large --raw-a >build/refused-stream || status=$$?; \
+	  test $$status = 9 && test ! -s build/refused-stream || exit 1; \
+	done
 	$(GENERATE) f </dev/null >build/flows.pcap
 	ulimit -s 6144 && $(INSPECT) build/flows.pcap --conversations --where frame.number=4098 </dev/null >build/flow-match.jsonl
 	test "$$(wc -l <build/flow-match.jsonl)" = 2
@@ -203,6 +217,27 @@ records: programs
 .PHONY: large-records
 large-records: programs
 	ulimit -s 6144 && $(GENERATE) g </dev/null | $(INSPECT) /dev/stdin --decode tls 443 --where 'tls.record.offset>=4303322112' | jq -es 'length==2 and .[0].packet==263169 and .[0]["tls.record.number"]==4202464 and .[1].records==4202464 and .[1].fin==2'
+
+.PHONY: long-stream
+long-stream: programs
+	$(GENERATE) T </dev/null >build/long-stream.pcap
+	ulimit -s 3072; timeout 120 $(TIME) -f 'inspect %e %U %S %M' build/inspect/inspect build/long-stream.pcap --follow 1 --large --raw-a >build/long-stream.bin
+	test "$$(wc -c <build/long-stream.bin)" = 133955584
+	timeout 120 $(TIME) -f 'tshark %e %U %S %M' $(TSHARK) -n -r build/long-stream.pcap -q -z follow,tcp,raw,0 | \
+	  perl -ne 'print pack("H*",$$1) if /^([0-9a-f]+)$$/' | cmp - build/long-stream.bin
+
+# The 61-byte third PCAP record starts at byte 136 and carries 5 TCP
+# payload bytes. Require exact acceptance at the range bound.
+.PHONY: stream-capacity
+stream-capacity: programs
+	dd if=tools/inspect/fixtures/export.pcap of=build/repeated-record bs=1 skip=136 count=61 status=none
+	cp build/repeated-record build/records
+	for pass in {1..20}; do cat build/records build/records >build/doubled-records; mv build/doubled-records build/records; done
+	{ head -c136 tools/inspect/fixtures/export.pcap; cat build/records; tail -c+198 tools/inspect/fixtures/export.pcap; } >build/repeated.pcap
+	$(INSPECT) build/repeated.pcap --follow 1 --large --raw-a | cmp - <(printf '\000\377AB\n')
+	cat build/repeated-record >>build/repeated.pcap
+	status=0; $(INSPECT) build/repeated.pcap --follow 1 --large --raw-a >build/refused-stream || status=$$?; test $$status = 4
+	test ! -s build/refused-stream
 
 # Exercise a full index and an omitted value without a staging file for the million rows.
 .PHONY: capacity

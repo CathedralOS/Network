@@ -7,6 +7,7 @@ Start with the first observed packet number of a [conversation](../../../analysi
 - [Conversations and TCP evidence](#conversations-and-tcp-evidence)
 - [TCP sequence and ACK analysis](#tcp-sequence-and-ack-analysis)
 - [Binary TCP export](#binary-tcp-export)
+- [Large transfers](#large-transfers)
 - [Application framing while following TCP](#application-framing-while-following-tcp)
 
 ## Conversations and TCP evidence
@@ -105,6 +106,32 @@ This mode inspects the same recognized TCP segments as ordinary follow.
 It does not combine IP fragment reassembly, checksum enforcement or peer
 acknowledgements. Any evidence lost before the transport header was
 recognized is outside its observations.
+
+## Large transfers
+
+Use `--large` with a **seekable capture that stays unchanged** until
+the command exits. Each direction retains the [binary export](#binary-tcp-export)
+checks and writes captured payload to standard output.
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --large --raw-a >build/large-sent.bin
+build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --large --raw-b >build/large-received.bin
+```
+
+The [index](../views/large/follow.omg) stores file locations for up to
+1,048,576 segments with captured payload in the requested direction.
+Every repeat uses a slot. The sequence span must fit within 2,147,483,647
+payload bytes from the SYN, including across sequence wrap. Exceeding
+either bound returns exit 4. Use ordinary binary export on pipes.
+
+The reader looks up the requested packet and scans through EOF. It then
+orders payload ranges and reads every overlap back from the input for
+comparison. A disagreement anywhere fails before export. After validation,
+the reader revisits the original bytes in TCP order using a 64 KiB buffer.
+The command holds a single input descriptor and creates no payload files.
+The range array reserves 32 MiB on the Linux x86-64 build. Changes to
+the file during these reads can invalidate the result. A late read or
+write error can leave partial output.
 
 ## Application framing while following TCP
 

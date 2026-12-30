@@ -1,0 +1,320 @@
+use export.omg as raw;
+
+// Offsets identify observed payload bytes in an unchanged external source.
+// The index owns no payload memory. Allocate one range per captured segment
+// with data, including retransmissions.
+public const MAX_RANGES: u64 = 1048576;
+public const MAX_LENGTH: u64 = 0x7fffffff;
+public data Range [copy] {
+    source: u64;
+    offset: u64;
+    length: u64;
+    reverse: bool8;
+}
+
+public data Index {
+    forward: |raw|::Stream;
+    reverse: |raw|::Stream;
+    count: u64;
+    ready: bool8;
+    consumed: u64;
+    retained: u64;
+    longest: Range;
+    pending: u64;
+    failure: u8;
+}
+
+public data Comparison [copy] {
+    original: u64;
+    duplicate: u64;
+    length: u64;
+}
+
+// source points to the TCP header. Observe one or both directions using
+// the same array, then seal the index once before reading it.
+public machine record(
+    index: @mutable Index,
+    ranges: @mutable [Range],
+    reverse: bool8,
+    source: u64,
+    segment: @[u8],
+    declared: u64
+) {
+    let slot: u64 = index.count;
+    let placement: |raw|::Placement = match reverse {
+        true -> |raw|::plan(@mutable index.reverse, MAX_LENGTH, segment, declared),
+        false -> |raw|::plan(@mutable index.forward, MAX_LENGTH, segment, declared)
+    };
+    match {
+        index.failure != 0 -> {},
+        index.ready -> {
+            index.failure = |raw|::INVALID;
+        },
+        index.forward.failure != 0 -> {
+            index.failure = index.forward.failure;
+        },
+        index.reverse.failure != 0 -> {
+            index.failure = index.reverse.failure;
+        },
+        placement.captured == 0 -> {},
+        slot >= MAX_RANGES || slot >= ranges.length || source > 0xffffffffffffffff - segment.length -> {
+            index.failure = |raw|::LIMIT;
+        },
+        _ -> {
+            ranges[slot] = Range {
+                source: source +| placement.header,
+                offset: placement.offset,
+                length: placement.captured,
+                reverse: reverse
+            };
+            index.count = slot + 1;
+        }
+    };
+}
+
+public machine seal(
+    index: @mutable Index,
+    ranges: @mutable [Range]
+) {
+    let count: u64 = index.count;
+    match {
+        index.failure != 0 -> {},
+        index.ready || count > ranges.length || count > MAX_RANGES -> {
+            index.failure = |raw|::INVALID;
+        },
+        _ -> {
+            heap(ranges, count, count / 2);
+            extract(ranges, count);
+            index.ready = true;
+        }
+    };
+}
+
+// Sorted starts make each overlap a single comparison against the
+// previously observed range with the furthest end. Keep that range in
+// full, even when its prefix was trimmed from the compact output.
+public machine next(
+    index: @mutable Index,
+    ranges: @mutable [Range]
+) -> Comparison {
+    let cursor: u64 = index.consumed;
+    let result: Comparison = match {
+        index.failure != 0 -> Comparison { .. },
+        !index.ready || index.pending != 0 || cursor >= index.count || cursor >= ranges.length || index.retained > cursor -> {
+            index.failure = |raw|::INVALID;
+            Comparison { .. }
+        },
+        _ -> {
+            let observed: Range = ranges[cursor];
+            let prior: Range = match observed.reverse == index.longest.reverse {
+                true -> index.longest,
+                false -> Range { .. }
+            };
+            let edge: u64 = prior.offset +| prior.length;
+            let extra: u64 = edge -| observed.offset;
+            let overlap: u64 = match extra < observed.length {
+                true -> extra,
+                false -> observed.length
+            };
+            let output: u64 = index.retained;
+            index.consumed = cursor + 1;
+            match {
+                observed.offset > edge -> {
+                    index.failure = |raw|::GAP;
+                },
+                observed.offset < prior.offset || observed.length == 0 || observed.length > 65535 || output >= ranges.length || observed.source > 0xffffffffffffffff - observed.length -> {
+                    index.failure = |raw|::INVALID;
+                },
+                overlap < observed.length -> {
+                    index.longest = observed;
+                    ranges[output] = Range {
+                        source: observed.source +| overlap,
+                        offset: edge,
+                        length: observed.length - overlap,
+                        reverse: observed.reverse
+                    };
+                    index.retained = output + 1;
+                    match observed.reverse {
+                        true -> {
+                            index.reverse.covered = observed.offset +| observed.length;
+                        },
+                        false -> {
+                            index.forward.covered = observed.offset +| observed.length;
+                        }
+                    };
+                },
+                _ -> {}
+            };
+            index.pending = overlap;
+            Comparison {
+                original: prior.source +| (observed.offset -| prior.offset),
+                duplicate: observed.source,
+                length: overlap
+            }
+        }
+    };
+    result
+}
+
+// A mismatch poisons the entire result, even for a late duplicate.
+public machine confirm(
+    index: @mutable Index,
+    original: @[u8],
+    duplicate: @[u8]
+) {
+    let expected: u64 = index.pending;
+    match {
+        index.failure != 0 -> {},
+        expected == 0 || expected != original.length || expected != duplicate.length -> {
+            index.failure = |raw|::INVALID;
+        },
+        original != duplicate -> {
+            index.failure = |raw|::CONFLICT;
+        },
+        _ -> {
+            index.pending = 0;
+        }
+    };
+}
+
+// Evaluate this for every direction to be exported. Only COMPLETE
+// authorizes reading the compact ranges in [0,retained).
+public machine status(
+    index: @Index,
+    reverse: bool8
+) -> u8 {
+    transition {
+        index.failure != 0 -> index.failure,
+        !index.ready || index.pending != 0 || index.consumed != index.count -> |raw|::INVALID,
+        reverse -> |raw|::status(@index.reverse),
+        _ -> |raw|::status(@index.forward)
+    }
+}
+
+machine later(
+    ranges: @[Range],
+    first: u64,
+    second: u64
+) -> bool8 {
+    let result: bool8 = match first < ranges.length && second < ranges.length {
+        false -> false,
+        true -> {
+            let left: Range = ranges[first];
+            let right: Range = ranges[second];
+            match {
+                left.reverse != right.reverse -> left.reverse,
+                left.offset != right.offset -> left.offset > right.offset,
+                _ -> left.source > right.source
+            }
+        }
+    };
+    result
+}
+
+machine swap(
+    ranges: @mutable [Range],
+    first: u64,
+    second: u64
+) {
+    match first < ranges.length && second < ranges.length {
+        true -> {
+            let saved: Range = ranges[first];
+            ranges[first] = ranges[second];
+            ranges[second] = saved;
+        },
+        false -> {}
+    };
+}
+
+machine sink(
+    ranges: @mutable [Range],
+    count: u64,
+    index: u64
+)
+    terminates by count -| index
+{
+    let left: u64 = index *| 2 +| 1;
+    let right: u64 = left +| 1;
+    let latest: u64 = match right < count && later(ranges, right, left) {
+        true -> right,
+        false -> left
+    };
+    let descend: bool8 = latest < count && latest > index && later(ranges, latest, index);
+    match descend {
+        true -> swap(ranges, index, latest),
+        false -> {}
+    };
+    transition {
+        latest >= count || latest <= index || !descend -> {},
+        _ -> sink(ranges, count, latest)
+    }
+}
+
+machine heap(
+    ranges: @mutable [Range],
+    count: u64,
+    pending: u64
+)
+    terminates by pending
+{
+    match pending > 0 {
+        true -> sink(ranges, count, pending - 1),
+        false -> {}
+    };
+    transition {
+        pending == 0 -> {},
+        _ -> heap(ranges, count, pending - 1)
+    }
+}
+
+machine extract(
+    ranges: @mutable [Range],
+    count: u64
+)
+    terminates by count
+{
+    match count > 1 {
+        true -> {
+            swap(ranges, 0, count - 1);
+            sink(ranges, count - 1, 0);
+        },
+        false -> {}
+    };
+    transition {
+        count <= 1 -> {},
+        _ -> extract(ranges, count - 1)
+    }
+}
+
+// Locate a byte in the compact, verified prefix. Returning ranges.length
+// signals an absent byte or a request past the end of that direction.
+public machine locate(
+    ranges: @[Range],
+    reverse: bool8,
+    offset: u64
+) -> u64 {
+    seek(ranges, reverse, offset, 0, ranges.length)
+}
+
+machine seek(
+    ranges: @[Range],
+    reverse: bool8,
+    offset: u64,
+    low: u64,
+    high: u64
+) -> u64
+    requires low <= high && high <= ranges.length
+    terminates by high - low
+{
+    let mid: u64 = low +| ((high - low) / 2);
+    let end: u64 = match mid < high {
+        true -> ranges[mid].offset +| ranges[mid].length,
+        false -> 0
+    };
+    transition {
+        low >= high || mid < low || mid >= high -> ranges.length,
+        (!reverse && ranges[mid].reverse) || (ranges[mid].reverse == reverse && offset < ranges[mid].offset) -> seek(ranges, reverse, offset, low, mid),
+        (reverse && !ranges[mid].reverse) || offset >= end -> seek(ranges, reverse, offset, mid + 1, high),
+        _ -> mid
+    }
+}
