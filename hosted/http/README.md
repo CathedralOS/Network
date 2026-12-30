@@ -275,7 +275,9 @@ Direct, concurrent, CORS and navigation entry points remain direct.
 Run `make -f tests/proxy/Makefile` with nginx, tinyproxy, OpenSSL 3,
 libsoup 3 and GIO. The optional `trace` target also requires strace.
 Use absolute `NGINX_BIN` and `TINYPROXY` overrides for other binary
-locations.
+locations. The [retry fixture](../../tests/http_retry/) also needs
+socat. It verifies a single CONNECT on a persistent connection after
+421 and 407 responses. Set `SOCAT` to override the executable.
 
 The [fixture](../../tests/proxy/main.omg) permits tinyproxy on 127.0.0.1
 port 30660 and keeps 30664 absent. Loopback nginx serves the destination

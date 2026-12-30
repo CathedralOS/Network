@@ -80,13 +80,25 @@ A 421 fails the operation instead of returning a readable body. The
 batch and pool use one cancellation token per group so this can stop
 other work sharing that group. Errors cannot prove a write was never
 processed. Any subsequent request needs a separate authority decision.
-This guard covers application messages including WSS upgrades. A
-proxy's separate CONNECT negotiation is handled internally by libsoup.
+This guard covers application messages including WSS upgrades.
+
+For explicit proxy use, libsoup creates a separate CONNECT message on
+the same session. The private one-request session installs a
+`request-queued` handler before submission. In the supported provider
+the guarded application message has SoupAuthManager disabled and the
+internal message starts with default features. Only the latter can take
+the single prebuilt `got-headers` closure. A proxy refusal, challenge
+or misdirected request cancels the operation before requeue. The
+operation owns a reference until completion, even when opening the
+tunnel fails before the internal message is queued. Verify this feature
+and signal ordering with the peer tests when changing providers.
 
 [tests/http_retry](../../tests/http_retry/) runs against nginx. It
 observes one wire request each for buffered GET, batched GET, streaming
 POST and WebSocket upgrade despite a 421 on every path. Rate-limited
 401 and 407 challenges exceed 32-byte caller budgets and must hit LIMIT
 before the server finishes transmitting. A final authenticated GET
-must still succeed. Run `make -f tests/http_retry/Makefile trace` for
-connection and close accounting.
+must still succeed. Two socat listeners leave an HTTP/1.1 connection
+open after a 421 or 407. Each must receive one CONNECT without
+credentials. Run `make -f tests/http_retry/Makefile trace` for connection
+and close accounting.
