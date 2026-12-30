@@ -294,3 +294,6 @@ compare: tls-events
 
 include tests/differential/http2-objects.mk
 compare: http2-objects
+
+include tests/differential/metadata.mk
+compare: metadata

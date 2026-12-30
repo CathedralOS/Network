@@ -443,3 +443,17 @@ the declared length to eight leaves seven observed DATA bytes. Clearing
 END_STREAM removes the last completion signal. The inspector refuses
 the entire catalog and both individual exports in all three cases.
 Removing a TCP FIN separately tests incomplete transport evidence.
+
+## PCAPNG file dissection
+
+`make -f tests/differential/Makefile metadata` asks TShark to read
+[metadata.pcapng](metadata.pcapng) as a MIME file and dissect the capture
+itself. The hand-built fixture has one little-endian and one big-endian
+section, each with an interface, an enhanced packet carrying repeated
+comments, and a statistics block. The counters include a present zero and
+the largest unsigned 64-bit value. Compare eight ordered lists including
+the packet drop counts and five interface counters. An independent editcap
+fixture covers quotes, tabs, newlines, UTF-8 and a 5,001-byte comment.
+Altered copies check invalid text and an unknown interface. The separate
+section selection fixture contains a mock secrets block that must stay
+out of the metadata stream.
