@@ -26,6 +26,8 @@ establish a portable TLS implementation on Linux or a live trust store.
 | [DNS over QUIC](../hosted/doq/) | [quiche](../hosted/http3/quic.omg) with an explicit trust file. | One authorized resolver and a new bidirectional stream per question. ALPN `doq` only. |
 | [Routed HTTPS](../hosted/routed_https/) | Explicit numeric DoH or DoT peer, dual-stack TCP dialer and OpenSSL 3 memory BIOs. Separate system or replacement trust for each service. | Single origin and endpoint grants. SNI, SAN and Host retain the original DNS identity. HTTP/1.1 only on the winning socket. |
 | [HTTP/3](../hosted/http3/) | quiche 0.30.2 with BoringSSL, TLS 1.3 and an additional PEM bundle | Caller pins IPv4 or IPv6 endpoints and authorizes any alternative port separately. Only h3 is offered. Consumer refusal cancels a stream. No automatic retry on another transport. |
+| [HTTP/2 WebSockets](../hosted/wss_browser/http2/) | OpenSSL 3 memory BIOs, TLS 1.3, system roots or replacement PEM, ALPN `h2` | Require peer permission for extended CONNECT. Same-origin cookies need a separate grant. Charge HTTP/2 DATA and encrypted bytes independently. |
+| [HTTP/3 WebSockets](../hosted/http3/websocket/) | quiche with the HTTP/3 profile above | Explicit source and destination grants. The browser requires a profile created with extended roots. No TCP fallback. |
 | [WebSocket opening](../clients/websocket/) | [Cryptography](https://github.com/CathedralOS/Cryptography/tree/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07/openssl) computes the opening challenge through EVP | The challenge checks protocol participation. It does not authenticate a server. The raw echo fixture has no TLS. |
 
 The PEM arguments have **different semantics**. Supplying a private root

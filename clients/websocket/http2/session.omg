@@ -81,6 +81,16 @@ machine enqueue(
     accepted
 }
 
+// Opt in before starting the connection. The default retains the
+// single-window resource policy used by existing clients.
+public machine renewable(
+    session: @mutable Session
+) -> bool8 {
+    let allowed: bool8 = !session.started && !session.stopped;
+    session.limits.renewable = session.limits.renewable || allowed;
+    allowed
+}
+
 // SETTINGS_ENABLE_PUSH = 0. No address, origin or path is sent yet.
 public machine begin(
     session: @mutable Session,
@@ -169,8 +179,7 @@ machine dispatch(
         slot >= 2 || session.tunnels[slot].ended -> |events|::Event { kind: |events|::Kind::Invalid, .. },
         kind == |frame|::RST_STREAM -> |events|::Event { kind: |events|::Kind::Refused, .. },
         kind == |frame|::DATA && slot < 2 && session.tunnels[slot].opened -> {
-            session.limits.received = session.limits.received +| frame.length;
-            session.input.active = session.limits.received <= 65535;
+            session.input.active = |settings|::receive(@mutable session.limits, slot, frame.length);
             match session.input.active {
                 true -> |events|::Event { kind: |events|::Kind::Progress, .. },
                 false -> |events|::Event { kind: |events|::Kind::Limit, .. }
@@ -184,6 +193,14 @@ machine dispatch(
         _ -> |events|::Event { kind: |events|::Kind::Invalid, .. }
     };
     event
+}
+
+// END_STREAM can precede the peer's final grant for our Close reply.
+// Do not report completion until all DATA has been handed to the host.
+machine complete(
+    session: @Session
+) -> bool8 {
+    session.finished == session.queued && session.limits.pending[0].length == 0 && session.limits.pending[1].length == 0
 }
 
 machine data_event(
@@ -212,14 +229,14 @@ machine data_event(
         _ -> {
             session.input.active = false;
             match {
-                !session.input.frame.end_stream -> |events|::Event { kind: |events|::Kind::Progress, .. },
+                !session.input.frame.end_stream -> |output|::replenish(@mutable session.limits, output, slot, false),
                 !session.tunnels[slot].receiver.closed -> |events|::Event { kind: |events|::Kind::Invalid, .. },
                 _ -> {
                     session.tunnels[slot].ended = true;
                     session.finished = session.finished +| 1;
-                    match session.finished == session.queued {
+                    match complete(session) {
                         true -> |events|::Event { kind: |events|::Kind::Complete, .. },
-                        false -> |events|::Event { kind: |events|::Kind::Progress, .. }
+                        false -> |output|::replenish(@mutable session.limits, output, slot, true)
                     }
                 }
             }
@@ -239,7 +256,8 @@ machine read_frame(
     let frame: |frame|::Frame = session.input.frame;
     mutable event: |events|::Event = match {
         frame.status == |frame|::SHORT -> |events|::Event { kind: |events|::Kind::Read, .. },
-        frame.status == |frame|::LIMIT || session.frames >= 1024 -> |events|::Event { kind: |events|::Kind::Limit, .. },
+        frame.status == |frame|::LIMIT || session.frames >= 65536 || (session.frames >= 1024 && !session.limits.renewable) ->
+            |events|::Event { kind: |events|::Kind::Limit, .. },
         frame.status != |frame|::OK -> |events|::Event { kind: |events|::Kind::Invalid, .. },
         _ -> {
             session.frames = session.frames +| 1;
@@ -261,6 +279,9 @@ public machine next(
 ) -> |events|::Event {
     let event: |events|::Event = match {
         !session.started || session.stopped -> |events|::Event { kind: |events|::Kind::Invalid, .. },
+        |output|::ready(@session.limits, 0) -> |output|::resume(@mutable session.limits, output, 0),
+        |output|::ready(@session.limits, 1) -> |output|::resume(@mutable session.limits, output, 1),
+        complete(session) -> |events|::Event { kind: |events|::Kind::Complete, .. },
         session.input.active -> data_event(session, mask, output),
         session.input.server.settings && session.submitted < session.queued -> submit(session, output),
         _ -> read_frame(session, bytes, output)

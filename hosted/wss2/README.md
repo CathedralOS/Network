@@ -61,19 +61,31 @@ are provisional until completion. Never retry side effects implicitly.
 using `interactive` on one stream. This optional callback can poll
 a preauthorized local channel. It adds `Poll` when the application can
 send, including while network input is idle. It allows a timeout up to
-300,000 milliseconds with the same data, entropy and wire bounds.
+300,000 milliseconds. Interactive and credentialed connections enable
+[renewable flow control](../../clients/websocket/http2/#renew-flow-control).
+A send can span many grants. No application callback or poll occurs
+while that send is waiting for credit. The host keeps one crossed
+message until the local write finishes. A second crossed message or
+required control reply beyond the buffer limit aborts with `Limit`.
+If the grant never arrives, the connection deadline still applies.
 Only the trusted bridge needs local input and output authority.
 `run` continues to use callbacks with no service authority.
 
 ## Limits
 
 The [pure client](../../clients/websocket/http2/) limits each message
-to 4096 bytes and caps DATA at 65,535 bytes per direction. The host
-also reserves 1024 OS-random bytes before dialing. Every masked frame
+to 4096 bytes. Each connection keeps one 16 KiB TLS read buffer.
+
+| Entry | DATA per direction | [TLS wire bytes](../tls_flow/) per direction | OS random reserved before dialing |
+| --- | ---: | ---: | ---: |
+| `run` | 65,535 bytes | 512 KiB | 1024 bytes |
+| `interactive`, `authorized` | 16 MiB | 32 MiB | 16 KiB |
+
+Every masked frame
 consumes four fresh bytes, including automatic Pong and Close. Exhaustion
-ends the session with `Limit`. Additional limits include one 16 KiB TLS
-read buffer and the [TLS channel](../tls_flow/)'s 512 KiB wire allowance
-per direction. Keep callbacks short. The deadline cannot interrupt a
+ends the session with `Limit`. A frame split by flow control uses
+one mask. The provisional sent count includes messages accepted for
+queuing. Keep callbacks short. The deadline cannot interrupt a
 running callback, trust file read or entropy request.
 
 Run the [isolated independent peer check](../../tests/wss2/) to verify
