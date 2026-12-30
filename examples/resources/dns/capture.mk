@@ -26,7 +26,7 @@ define check_dns_tcp
 	    END {exit bad || NR!=3}
 	' "$$out.udp" >"$$out.question"
 	read -r tc identifier kind query truncated <"$$out.question"
-	inspect --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.checksum_status,tcp.payload,tcp.seq,tcp.ack --where tcp >"$$out.wire"
+	inspect --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.checksum_status,tcp.payload,tcp.seq,tcp.ack,tcp.checksum --where tcp >"$$out.wire"
 	awk -F '\t' -v tc="$$tc" -v question="001f$$query" -v truncated="001f$$truncated" -v mode="$$mode" '
 	    NR==1 {next}
 	    {
@@ -47,6 +47,16 @@ define check_dns_tcp
 	            if (client || !syn || connected++ || $$8!=expected[1] || $$6!="") bad=1
 	            expected[0]=($$7+1)%4294967296
 	            next
+	        }
+	        # Local refusal releases the socket without an active FIN.
+	        # Linux may retransmit the same unacknowledged terminal segment.
+	        if (!client && $$4%2 && (mode=="truncated" || mode=="oversize")) {
+	            signature=substr($$0,length($$1)+1)
+	            if (fin[0]) {
+	                if (signature!=terminal || ++repeats>3) bad=1
+	                next
+	            }
+	            terminal=signature
 	        }
 	        if (!connected || int($$4/16)%2!=1 || $$7!=expected[client]) bad=1
 	        if ($$6!="") {
@@ -69,9 +79,10 @@ define check_dns_tcp
 	        if (mode=="resources" || mode=="alternate") {
 	            if (!closed || !reply || (mode=="resources" && !web)) bad=1
 	        }
+	        if (!bad) print repeats+0
 	        exit bad
 	    }
-	' "$$out.wire"
+	' "$$out.wire" >"$$out.fin-retries"
 	inspect --decode dns 53 --tsv dns.id,dns.qtype,dns.flags.truncated,dns.tcp.start_packet,dns.response_to,dns.answer.a,dns.answer.aaaa.high,dns.answer.aaaa.low,dns.answer.ttl >"$$out.stream"
 	awk -F '\t' -v mode="$$mode" -v identifier="$$identifier" -v kind="$$kind" '
 	    NR>1 && ($$2!=identifier || $$3!=kind) {bad=1}
@@ -87,7 +98,7 @@ define check_dns_tcp
 	    }
 	    END {exit bad || NR!=((mode=="oversize" || mode=="silence") ? 2 : 3)}
 	' "$$out.stream"
-	echo "PASS: $$mode IPv$$family DNS $$identifier, UDP TC in packet $$tc and one TCP question"
+	echo "PASS: $$mode IPv$$family DNS $$identifier, UDP TC in packet $$tc and one TCP question, $$(cat "$$out.fin-retries") repeated FINs"
 endef
 
 # Cross-check the inspector's correlation against TShark and the guest
