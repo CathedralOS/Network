@@ -335,3 +335,11 @@ nginx, libsoup 3.6 and glib-networking installed. HTTPS on localhost
 port 35446 advertises port 35447. The ngtcp2 peer verifies one GET,
 the original authority, path and Alt-Used after a port mismatch,
 expired hint and wrong trust store all fail.
+
+## Shared QUIC provider
+
+[DNS over QUIC](../doq/) uses [dns.omg](dns.omg) alongside the HTTP/3
+driver. The two adapters share [quic.omg](quic.omg) and the private
+quiche ABI so no native connection handle crosses a package boundary.
+Each connection offers only its selected ALPN. DNS opens no HTTP control
+streams and accepts no server-initiated streams.

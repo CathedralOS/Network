@@ -206,3 +206,11 @@ a UDP payload size in place of a class and needs separate handling.
   contain zero octets. Reject Invalid even after earlier strings.
 - Record parsing supplies no identity, authorization, cache policy or
   evidence that a service is reachable.
+
+## DNS over QUIC framing
+
+[doq.omg](doq.omg) applies the [stream prefix](stream.omg) to a single
+question and sets its ID to zero. Call `response` on the entire collected
+reply with the QUIC FIN flag. A full message without FIN remains `SHORT`.
+The caller still checks the question and records on a successful frame.
+See the [hosted resolver](../../hosted/doq/) for stream ownership.
