@@ -6,6 +6,10 @@ its complete link list before requesting children on the same HTTP/1.1
 connection. A third task owns the network device. The guide can finish
 requests even when the image reader stops consuming TCP data.
 
+To compare a second visit with a cold fetch, see the
+[private cache exercise](reload/). It uses the same two channels and
+checks conditional requests against nginx on both address families.
+
 ## Follow a request
 
 | Event | Owner and decision |

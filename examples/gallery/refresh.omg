@@ -1,0 +1,219 @@
+// Each worker visits its document twice using one private cache. Every
+// resource on each pass comes from the freshly parsed document.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {cathedral_fetch}/runtime.omg as clock;
+use {resource_service}/costs.omg;
+use {cathedral_http_client}/client.omg as session;
+use {guest_navigation}/gallery.omg;
+use {guest_reload}/cache.omg;
+use {network_http_client}/client.omg as http;
+use {omega}/language/core/collections/slice.omg;
+
+data Counters {
+    partition: u64;
+    complete: u64;
+    validated: u64;
+    reused: u64;
+    body_bytes: u64;
+}
+
+data Reader {
+    connection: |session|::Session;
+    slots: [|cache|::Slot; 3];
+    counts: Counters;
+}
+
+// This one-boot fixture has monotonic ticks but no UTC authority.
+// Only short explicit max-age lifetimes can suppress a GET.
+machine now(
+    gate: @|kernel|::Gate
+) -> u64 {
+    1700000000 +| (|clock|::ticks(gate) / 100)
+}
+
+public machine browse(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    end: u64,
+    media: bool8
+) -> u64
+    blocks?
+{
+    mutable reader: Reader;
+    reader.counts.partition = match media {
+        true -> 2,
+        false -> 1
+    };
+    let base: @[u8] = match media {
+        true -> "http://omega.invalid:18184/cards/index.html",
+        false -> "http://omega.invalid:18184/guide/index.html"
+    };
+    let started: bool8 = blocks? |session|::open(gate, @mutable reader.connection, @channel, "http://omega.invalid:18184", 8, end);
+    let initial: u64 = match started {
+        true -> blocks? visit(gate, @mutable reader, base, false),
+        false -> 41
+    };
+    let result: u64 = match initial == 0 {
+        true -> blocks? visit(gate, @mutable reader, base, true),
+        false -> initial
+    };
+    let clean: bool8 = !started || reader.connection.requests.closed || (blocks? |session|::cancel(gate, @mutable reader.connection));
+    let summary: [u64; 6] = [
+        reader.counts.partition,
+        reader.counts.complete,
+        reader.counts.validated,
+        reader.counts.reused,
+        reader.counts.body_bytes,
+        size_of::<Reader>()
+    ];
+    |costs|::log(gate, "Gallery reload", @summary[..]);
+    transition clean {
+        true -> result,
+        false -> 42
+    }
+}
+
+machine visit(
+    gate: @|kernel|::Gate,
+    reader: @mutable Reader,
+    base: @[u8],
+    again: bool8
+) -> u64
+    blocks?
+{
+    mutable body: [u8; 4096];
+    mutable page: |gallery|::Page;
+    let reply: |http|::Outcome = match blocks? |session|::begin(gate, @mutable reader.connection, base) {
+        |http|::Outcome::Send { .. } -> blocks? |session|::finish_when_ready(gate, @mutable reader.connection, "text/html", @mutable body[..]),
+        other -> other
+    };
+    let result: u64 = match reply {
+        |http|::Outcome::Received { status, length, reusable } -> {
+            let ready: bool8 = reusable && status == 200 && length <= 4096 && |gallery|::discover(@mutable page, base, @body[..length]) && page.count == 3
+                && page.resources[0].style && page.resources[2].poster;
+            match ready {
+                true -> {
+                    reader.counts.complete = reader.counts.complete +| 1;
+                    reader.counts.body_bytes = reader.counts.body_bytes +| length;
+                    blocks? follow(gate, reader, @page, again, 0)
+                },
+                false -> 43
+            }
+        },
+        _ -> 44
+    };
+    result
+}
+
+machine follow(
+    gate: @|kernel|::Gate,
+    reader: @mutable Reader,
+    page: @|gallery|::Page,
+    again: bool8,
+    resource_index: u64
+) -> u64
+    blocks?
+    requires resource_index < 3
+    terminates by 3 - resource_index
+{
+    let close: bool8 = again && resource_index == 2;
+    let body_id: u64 = match again {
+        true -> resource_index + 4,
+        false -> resource_index + 1
+    };
+    let ready: bool8 = !close || |http|::close_after_next(@mutable reader.connection.requests);
+    let outcome: u64 = match ready {
+        true ->
+            blocks? fetch(
+                gate,
+                @mutable reader.connection,
+                @mutable reader.slots[resource_index],
+                @mutable reader.counts,
+                @page.resources[resource_index],
+                close,
+                body_id
+            ),
+        false -> 45
+    };
+    transition {
+        outcome != 0 || resource_index >= 2 -> outcome,
+        _ -> blocks? follow(gate, reader, page, again, resource_index + 1)
+    }
+}
+
+machine fetch(
+    gate: @|kernel|::Gate,
+    connection: @mutable |session|::Session,
+    slot: @mutable |cache|::Slot,
+    counts: @mutable Counters,
+    item: @|gallery|::Resource,
+    close: bool8,
+    body_id: u64
+) -> u64
+    blocks?
+{
+    mutable pending: |cache|::Pending;
+    let begun: bool8 = |cache|::begin(@mutable pending, slot, item, counts.partition, now(gate), close);
+    let result: u64 = match {
+        !begun || item.length == 0 || item.length > 256 || pending.tag_length > 256 -> 46,
+        pending.local -> {
+            match |cache|::reuse(@mutable pending, slot, item) {
+                true -> {
+                    counts.reused = counts.reused +| 1;
+                    0
+                },
+                false -> 47
+            }
+        },
+        _ -> {
+            mutable exchange: |session|::Exchange;
+            mutable body: [u8; 9216];
+            let reply: |http|::Outcome = blocks? |session|::get_recorded(
+                gate,
+                connection,
+                @item.href[..item.length],
+                @pending.proof.validator.bytes[..pending.tag_length],
+                @mutable exchange,
+                @mutable body[..]
+            );
+            match reply {
+                |http|::Outcome::Received { status, length, reusable } -> {
+                    let start: u64 = connection.requests.reader.message.header_length;
+                    let end: u64 = exchange.received;
+                    let exact: bool8 = exchange.sent <= 4864 && start <= end && end <= 16384 && length <= 9216 && reusable != close && |slice|::bytes_equal(
+                        @exchange.response[start..end],
+                        @body[..length]
+                    );
+                    let accepted: bool8 = exact && |cache|::receive(
+                        @mutable pending,
+                        slot,
+                        item,
+                        @exchange.request[..exchange.sent],
+                        @exchange.response[..end],
+                        now(gate),
+                        body_id
+                    );
+                    match {
+                        !accepted && exact && status == 304 && pending.tag_length > 0 && slot.length == 0 -> {
+                            |clock|::report(gate, "Gallery refused unassociated 304\n");
+                            30
+                        },
+                        !accepted -> 48,
+                        status == 304 -> {
+                            counts.validated = counts.validated +| 1;
+                            0
+                        },
+                        _ -> {
+                            counts.complete = counts.complete +| 1;
+                            counts.body_bytes = counts.body_bytes +| length;
+                            0
+                        }
+                    }
+                },
+                _ -> 49
+            }
+        }
+    };
+    result
+}
