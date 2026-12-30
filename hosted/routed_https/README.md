@@ -84,8 +84,9 @@ remaining ciphertext. WouldBlock uses Omega readiness polling.
 
 Use an Omega release with the Linux poll and clock lowering fixes. The
 older f0013bcf compiler fails in the bundled Linux poll provider on
-this graph. Verification used an isolated replay of those compiler fixes.
-The package carries no compiler patches.
+this graph. The native build and full descriptor trace passed with
+[stock Omega b74e4359](https://github.com/CathedralOS/Omega/commit/b74e4359739bf9552b03f121240c735c51a1c224)
+and its matching library. The package carries no compiler patches.
 
 ## Independent test
 

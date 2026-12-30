@@ -66,7 +66,8 @@ Use trusted dependencies. Do not substitute a live public peer.
 - [STUN](../clients/stun/) uses coturn with authenticated services disabled,
   bound only to the two loopback addresses. Run `make -f tests/stun/Makefile`.
 - [Routed HTTPS](../hosted/routed_https/) requires the Linux poll and
-  clock compiler fixes. Use Unbound, nginx, OpenSSL and IPv6 loopback.
+  clock compiler fixes. Stock Omega b74e4359 passed with Unbound, nginx,
+  OpenSSL and IPv6 loopback.
   Run `make -f tests/routed_https/Makefile trace` with strace to check
   47 socket lifetimes, DNS answers, TLS identities and HTTP framing.
 - [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run
