@@ -92,7 +92,11 @@ until the client bytes distinguish HTTP/2. On selection it returns
 unused provisional scratch to the other parser. [web_fields.omg](web_fields.omg)
 renders the same fields for either protocol, using the regular query
 catalog, text capture and output views. The capture-wide limits of the
-underlying decoders still apply.
+underlying decoders still apply. For mixed exchange export,
+[plans.omg](plans.omg) borrows both indexes for the same two scans.
+[stream.omg](stream.omg) records and replays separate packet ranges
+per version, writes each contributing packet once and checks HTTP/2
+history independently of HTTP/1.1 completion.
 
 For [linked HTTP text](../../guides/events.md#match-responses-by-request-host-and-path),
 [requests.omg](requests.omg) checks columns and predicates once to choose

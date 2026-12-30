@@ -322,6 +322,8 @@ For larger bodies use [single-flow object export](objects.md).
 
 ## Save an HTTP/2 exchange
 
+For a file with **both HTTP versions**, see [mixed exchange capture](web.md#save-exchanges-across-both-versions).
+
 Use `--decode http2 PORT --capture-exchanges` on a seekable capture
 of cleartext, prior-knowledge HTTP/2. Filter on a request, DATA frame,
 CONTINUATION, trailer, response or RST_STREAM. This example selects the
