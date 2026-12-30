@@ -13,3 +13,31 @@ The time printed by Bash measures each complete pipeline including generation, p
 Each input contains 32 or 65,536 records of 65,536 bytes followed by an Ethernet frame with experimental EtherType 0x88b5. The generator intentionally chooses large records with unsupported payloads. The inspector should export exactly the last packet for each input, which tests the absolute packet number and offset independently of the rolling window. In PCAP the final frame begins after the 24-byte header, prior records and a 16-byte record header. In PCAPNG the file prefix is 72 bytes and the Enhanced Packet Block header is 28 bytes. Both timings and the second format's signed offset survive the scan.
 
 See [small.jsonl](small.jsonl) and [large.jsonl](large.jsonl) for the expected output.
+
+## Independent reader comparison
+
+With GNU time and Wireshark 4.4.19 on Linux, run
+`make -f benchmarks/capture/Makefile compare`. Each reader consumes a
+separate pipe with the same generated records. TShark runs with name
+resolution off, displays only the selected EtherType and projects
+frame number, timestamp and EtherType. The check fails if either reader
+loses the final record or reports an unexpected timestamp. Inspect also
+checks absolute offset and capture metadata against the JSON fixture.
+
+GNU time reports elapsed, user and system seconds and maximum resident
+set size in KiB for each reader, including startup and pipe stalls.
+Producer memory and CPU are excluded. The raw results are in
+`build/{inspect,tshark}-{P,N}.time`. The first comparison ran on a
+shared Linux x86-64 worker with other builds in progress.
+
+| Container | Reader | Wall s | User s | System s | Peak KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| PCAP | inspect | 4.64 | 0.04 | 0.67 | 2440 |
+| PCAP | tshark | 3.06 | 0.50 | 0.35 | 152284 |
+| PCAPNG | inspect | 2.78 | 0.03 | 0.57 | 2440 |
+| PCAPNG | tshark | 7.34 | 0.62 | 1.19 | 152148 |
+
+These single runs check bounded ingestion with one matched frame.
+The output formats, built-in dissectors and startup costs differ.
+Wall times on shared infrastructure varied even between the two formats.
+Use repeated runs on an idle machine for performance comparisons.
