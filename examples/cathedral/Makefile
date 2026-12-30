@@ -24,9 +24,15 @@ ifneq ($(GUEST):$(ACCEPT),streams:1)
 $(error Select ACCEPT=1 only with GUEST=streams)
 endif
 endif
+SERVICE ?= 0
 DNS_TCP ?= 0
 DNS_TTL ?= 0
 UPLOAD ?= 0
+ifneq ($(SERVICE),0)
+ifneq ($(GUEST):$(SERVICE):$(UPLOAD):$(DNS_TCP):$(DNS_TTL),resources:1:0:0:0)
+$(error Select SERVICE=1 only with GUEST=resources and no other resource profile)
+endif
+endif
 ifneq ($(UPLOAD),0)
 ifneq ($(GUEST):$(UPLOAD):$(DNS_TCP):$(DNS_TTL),resources:1:0:0)
 $(error Select UPLOAD=1 only with GUEST=resources and the default DNS policy)
@@ -219,7 +225,12 @@ stage:
 	        grep -Fq '<|main|::omega_app_step6>' "$$build"
 	    fi
 	fi
-	if test "$(UPLOAD)" = 1; then
+	if test "$(SERVICE)" = 1; then
+	    entry="$$stage/examples/resources/main.omg"
+	    sed -i 's/^use {resource_service}\/costs.omg;$$/use launch.omg;/;s/|costs|::run(/|launch|::run(/' "$$entry"
+	    grep -Fxq 'use launch.omg;' "$$entry"
+	    test "$$(grep -Fc '|launch|::run(' "$$entry")" = 2
+	elif test "$(UPLOAD)" = 1; then
 	    entry="$$stage/examples/resources/main.omg"
 	    sed -i 's/^use consumer.omg;$$/use upload.omg as consumer;/;s/|provider|::run(/|provider|::run_with_upload(/' "$$entry"
 	    grep -Fxq 'use upload.omg as consumer;' "$$entry"

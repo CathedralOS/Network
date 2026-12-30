@@ -1,0 +1,191 @@
+// Device-free resolver and HTTP consumer. The channel is handed back
+// after each completed flow. Every OPEN gets a fresh provider permit.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_fetch}/destination.omg as policy;
+use {cathedral_streams}/datagram.omg as udp;
+use {cathedral_streams}/client.omg as stream;
+use {network_sockets}/model.omg;
+use {resource_service}/dispatch.omg;
+use consumer.omg;
+
+public machine fetch(
+    gate: @|kernel|::Gate,
+    channel: @|ipc|::Channel,
+    ipv6: bool8,
+    end: u64
+) -> bool8
+    blocks?
+{
+    let first: |policy|::Decision = blocks? resolve(gate, channel, ipv6, false, end);
+    let result: |policy|::Decision = match first.fallback {
+        true -> {
+            |clock|::report(gate, "Network application retrying matched TC over TCP\n");
+            blocks? resolve(gate, channel, ipv6, true, end)
+        },
+        false -> first
+    };
+    let now: u64 = blocks? |dispatch|::resume(gate, result, end);
+    let ok: bool8 = match {
+        now >= |clock|::ms(end) || result.status == 0 -> false,
+        !|policy|::authorized(result, now) -> {
+            |clock|::report(gate, "Network application refused HTTP before OPEN\n");
+            true
+        },
+        _ -> {
+            let resource: |ipc|::Channel = |ipc|::Channel { receiver: channel.receiver, sender: channel.sender };
+            let verified: bool8 = (blocks? |consumer|::fetch_asset(gate, resource, result.expires / 10)) == 0;
+            match verified {
+                true -> |clock|::report(gate, "Network application verified 8192 HTTP body bytes\n"),
+                false -> {}
+            };
+            verified
+        }
+    };
+    ok
+}
+
+machine resolve(
+    gate: @|kernel|::Gate,
+    channel: @|ipc|::Channel,
+    ipv6: bool8,
+    tcp: bool8,
+    end: u64
+) -> |policy|::Decision
+    blocks?
+{
+    mutable request: [u8; 33];
+    mutable answer: [u8; 1188];
+    let size: u64 = |policy|::request(@mutable request[..], ipv6, tcp);
+    let start: u64 = |clock|::ms(|clock|::ticks(gate));
+    let limit: u64 = |clock|::ms(end);
+    let count: u64 = match {
+        tcp && size == 33 -> blocks? fallback(gate, channel, end, @request[..], @mutable answer[..]),
+        !tcp && size == 31 -> blocks? datagram(gate, channel, end, @request[..31], @mutable answer[..]),
+        _ -> 0
+    };
+    transition {
+        count == 0 || count > 1188 -> |policy|::Decision { .. },
+        _ -> |policy|::decide(@answer[..count], ipv6, tcp, start, limit)
+    }
+}
+
+machine datagram(
+    gate: @|kernel|::Gate,
+    channel: @|ipc|::Channel,
+    end: u64,
+    query: @[u8],
+    answer: @mutable [u8]
+) -> u64
+    blocks?
+{
+    mutable socket: |udp|::Socket;
+    let opened: bool8 = blocks? |udp|::open(gate, @mutable socket, channel, end);
+    let received: u64 = match opened {
+        true -> {
+            let sent: |model|::Result = blocks? |udp|::send(gate, @mutable socket, query);
+            match (sent.status in |model|::Status::OK) && sent.count == query.length {
+                true -> blocks? wait(gate, @mutable socket, answer, 100),
+                false -> 0
+            }
+        },
+        false -> 0
+    };
+    let closed: bool8 = opened && (blocks? |udp|::close(gate, @mutable socket));
+    transition closed {
+        true -> received,
+        false -> 0
+    }
+}
+
+machine wait(
+    gate: @|kernel|::Gate,
+    socket: @mutable |udp|::Socket,
+    answer: @mutable [u8],
+    fuel: u64
+) -> u64
+    blocks?
+    terminates by fuel
+{
+    let result: |model|::Result = blocks? |udp|::receive_when_ready(gate, socket, answer);
+    transition {
+        result.status in |model|::Status::OK -> result.count,
+        (result.status in |model|::Status::WouldBlock) && fuel > 0 -> blocks? wait(gate, socket, answer, fuel - 1),
+        _ -> 0
+    }
+}
+
+machine fallback(
+    gate: @|kernel|::Gate,
+    channel: @|ipc|::Channel,
+    end: u64,
+    query: @[u8],
+    answer: @mutable [u8]
+) -> u64
+    blocks?
+{
+    mutable socket: |stream|::Stream;
+    let opened: bool8 = blocks? |stream|::open(gate, @mutable socket, channel, end);
+    let sent: bool8 = opened && (blocks? send(gate, @mutable socket, query, 0, 1000));
+    let received: u64 = match sent {
+        true -> blocks? collect(gate, @mutable socket, answer, 0, 1400),
+        false -> 0
+    };
+    let closed: bool8 = opened && (blocks? |stream|::close(gate, @mutable socket));
+    transition closed {
+        true -> received,
+        false -> 0
+    }
+}
+
+machine send(
+    gate: @|kernel|::Gate,
+    socket: @mutable |stream|::Stream,
+    query: @[u8],
+    offset: u64,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let write: |model|::Result = match offset < query.length {
+        true -> blocks? |stream|::write(gate, socket, @query[offset..]),
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    };
+    let next: u64 = offset +| write.count;
+    transition {
+        (write.status in |model|::Status::OK) && next == query.length -> true,
+        fuel == 0 || next >= query.length -> false,
+        (write.status in |model|::Status::OK) || (write.status in |model|::Status::WouldBlock) -> blocks? send(gate, socket, query, next, fuel - 1),
+        _ -> false
+    }
+}
+
+machine collect(
+    gate: @|kernel|::Gate,
+    socket: @mutable |stream|::Stream,
+    answer: @mutable [u8],
+    position: u64,
+    fuel: u64
+) -> u64
+    blocks?
+    terminates by fuel
+{
+    let read: |model|::Result = match position < answer.length {
+        true -> blocks? |stream|::read_when_ready(gate, socket, @mutable answer[position..]),
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    };
+    let next: u64 = position +| read.count;
+    let length: u64 = match next <= answer.length {
+        true -> |policy|::size(@answer[..next]),
+        false -> 1189
+    };
+    transition {
+        length > 1188 -> 0,
+        length > 0 -> length,
+        fuel == 0 || next >= answer.length -> 0,
+        (read.status in |model|::Status::OK) || (read.status in |model|::Status::WouldBlock) -> blocks? collect(gate, socket, answer, next, fuel - 1),
+        _ -> 0
+    }
+}
