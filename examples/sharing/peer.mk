@@ -30,7 +30,13 @@ verify:
 	@log="../$$MODE.log"
 	check() { grep -aFq "$$1" "$$log"; }
 	line() { grep -anF "$$1" "$$log" | cut -d: -f1; }
-	test "$$(grep -Fc 'query[A] omega.invalid' "../$$MODE-dns.log")" = 1
+	queries=1
+	if test "$${TRANSPORT:-}" = tap && test "$$MODE" = pressure; then
+	    queries=2
+	    check 'Network DNS question retransmitted'
+	    awk '$$3 == "DROP" { if ($$1 != 1 || $$2 <= 0) exit 1; seen[$$4]++ } END { if (seen["udp"] != 1 || seen["tcp"] != 1) exit 1 }' drops.log
+	fi
+	test "$$(grep -Fc 'query[A] omega.invalid' "../$$MODE-dns.log")" = "$$queries"
 	if test "$$MODE" = refused; then
 	    check 'Network DNS destination refused'
 	    check 'Cathedral kernel: initial program stopped: Returned(12)'
@@ -123,7 +129,31 @@ verify:
 	else
 	    fields 'tcp.srcport == 41812 && tcp.flags.fin == 1' frame.number >fast-stop.tsv
 	fi
-	test "$$(head -1 zero.tsv)" -lt "$$(head -1 fast-stop.tsv)"
+	if test "$${TRANSPORT:-}" = tap; then
+	    check 'Network answered DHCP peer ARP refresh'
+	    check 'Network DHCP lease and ARP probes verified'
+	    grep -Fq 'DHCPACK(guest-tap) 10.0.2.15 52:54:00:12:34:56' "../$$MODE-dns.log"
+	    fields 'dhcp' dhcp.option.dhcp >dhcp.tsv
+	    printf '1\n2\n3\n5\n' | cmp - dhcp.tsv
+	    fields 'arp.opcode == 1 && arp.src.proto_ipv4 == 0.0.0.0 && arp.dst.proto_ipv4 == 10.0.2.15' frame.number >probes.tsv
+	    test "$$(wc -l <probes.tsv)" = 3
+	    fields 'dns.flags.response == 0 && ip.src == 10.0.2.15' frame.number >queries.tsv
+	    fields 'dns.flags.response == 1 && ip.src == 10.0.2.2' frame.number >answers.tsv
+	    test "$$(wc -l <queries.tsv)" = "$$queries"
+	    test "$$(wc -l <answers.tsv)" = 1
+	    fields 'tcp.dstport == 41811 && tcp.len > 0' frame.number >slow-data.tsv
+	    fields 'arp.opcode == 1 && arp.src.proto_ipv4 == 10.0.2.2 && arp.dst.proto_ipv4 == 10.0.2.15' frame.number >discover.tsv
+	    fields 'arp.opcode == 2 && eth.src == 52:54:00:12:34:56 && eth.dst == 52:55:0a:00:02:02 && arp.src.proto_ipv4 == 10.0.2.15 && arp.dst.proto_ipv4 == 10.0.2.2' frame.number >refresh.tsv
+	    test "$$(head -1 slow-data.tsv)" -lt "$$(head -1 discover.tsv)"
+	    test "$$(head -1 discover.tsv)" -lt "$$(head -1 refresh.tsv)"
+	    test "$$(head -1 refresh.tsv)" -lt "$$(head -1 fast-stop.tsv)"
+	    # Linux may wait before sending the last 32 bytes into the
+	    # receiver's window. Require pressure before the fast close.
+	    fields 'tcp.srcport == 41811 && tcp.window_size_value < 536' frame.number >limited.tsv
+	    test "$$(head -1 limited.tsv)" -lt "$$(head -1 fast-stop.tsv)"
+	else
+	    test "$$(head -1 zero.tsv)" -lt "$$(head -1 fast-stop.tsv)"
+	fi
 	for port in 41811 41812; do
 	    fields "tcp.srcport == $$port && tcp.flags.syn == 1" frame.number >"$$port.syn"
 	    if test "$$port" = 41811; then
@@ -145,7 +175,8 @@ verify:
 	    if test "$$interrupted" = 0; then test ! -s reset.tsv; fi
 	    fields 'tcp.srcport == 41811 && tcp.flags.fin == 1' frame.number >slow-fin.tsv
 	    fields 'tcp.srcport == 41811 && tcp.window_size_value > 0' frame.number >open.tsv
-	    awk -v fast="$$(head -1 fast-stop.tsv)" -v slow="$$(head -1 slow-fin.tsv)" '$$1 > fast && $$1 < slow { resumed=1 } END { exit !resumed }' open.tsv
+	    test -s zero.tsv
+	    awk -v fast="$$(head -1 fast-stop.tsv)" -v zero="$$(head -1 zero.tsv)" -v slow="$$(head -1 slow-fin.tsv)" '$$1 > fast && $$1 > zero && $$1 < slow { resumed=1 } END { exit !resumed }' open.tsv
 	elif test "$$MODE" = disconnected; then
 	    test ! -s reset.tsv
 	else
@@ -169,7 +200,7 @@ replay:
 	    test "$$status" = "$$3"
 	    if test "$$status" != 0; then test ! -s "$$prefix-$$2.body"; fi
 	}
-	for mode in allowed cancelled disconnected stream pressure ambiguous; do
+	for mode in allowed cancelled disconnected stream pressure ambiguous tap-stream tap-pressure; do
 	    capture="examples/sharing/$$mode.pcap"
 	    prefix="build/sharing-$$mode"
 	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.flags.syn == 1 && tcp.dst_port == 18181' </dev/null >"$$prefix.syn"
@@ -180,13 +211,13 @@ replay:
 	    zero=$$(sed -nE 's/.*"packet":([0-9]+),"from":"a".*"effective_window":0,.*"zero_window":true,.*/\1/p' "$$prefix.jsonl" | head -1)
 	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.flags.reset == 1' </dev/null >"$$prefix.rst"
 	    case "$$mode" in
-	        pressure|ambiguous)
+	        pressure|ambiguous|tap-pressure)
 	            object "$$fast" fast 9
 	            test "$$(wc -l <"$$prefix.rst")" = 2
 	            stopped=$$(awk '$$2 == 41812 {print $$1}' "$$prefix.rst");;
 	        *)
 	            object "$$fast" fast 0
-	            if test "$$mode" = stream; then
+	            if test "$$mode" = stream || test "$$mode" = tap-stream; then
 	                {
 	                    printf 'id: first\nevent: progress\ndata: started\n\n:'
 	                    printf 'pulse%.0s' {1..29}
@@ -202,7 +233,23 @@ replay:
 	            else test "$$(wc -l <"$$prefix.rst")" = 1
 	            fi;;
 	    esac
-	    test "$$zero" -lt "$$stopped"
+	    case "$$mode" in
+	        tap-*)
+	            timeout 10 "$$inspect" "$$capture" --tsv dhcp.message_type --where dhcp </dev/null >"$$prefix.dhcp"
+	            printf '1\n2\n3\n5\n' | cmp - <(tail -n +2 "$$prefix.dhcp" | cut -f2)
+	            timeout 10 "$$inspect" "$$capture" --tsv dns.id,dns.answer.a --where dns </dev/null >"$$prefix.dns"
+	            if test "$$mode" = tap-pressure; then expected=3; else expected=2; fi
+	            awk -v records="$$expected" 'NR == 2 {id=$$2} NR > 1 && $$2 != id {bad=1} $$3 == 167772674 {responses++} END {exit bad || NR!=records+1 || responses!=1 || $$3!=167772674}' "$$prefix.dns"
+	            timeout 10 "$$inspect" "$$capture" --tsv arp.operation,arp.sender_ip,arp.target_ip --where arp </dev/null >"$$prefix.arp"
+	            awk -v slow="$$slow" -v stop="$$stopped" '
+	                $$2==1 && $$3==0 && $$4==167772687 {probes++}
+	                $$2==1 && $$3==167772674 && $$4==167772687 {request=$$1}
+	                $$2==2 && $$3==167772687 && $$4==167772674 && request>slow && $$1>request && $$1<stop {refreshed=1}
+	                END {exit probes!=3 || !refreshed}' "$$prefix.arp"
+	            timeout 10 "$$inspect" "$$capture" --tsv tcp.window --where 'tcp.src_port == 41811' </dev/null >"$$prefix.window"
+	            awk -v stop="$$stopped" 'NR>1 && $$2<536 && $$1<stop {small=1} END {exit !small}' "$$prefix.window";;
+	        *) test "$$zero" -lt "$$stopped";;
+	    esac
 	    if test "$$mode" = cancelled || test "$$mode" = disconnected; then
 	        object "$$slow" slow 9
 	        if grep -Fq '"window_update":true' "$$prefix.jsonl"; then exit 1; fi
@@ -210,6 +257,7 @@ replay:
 	        object "$$slow" slow 0
 	        printf 's%.0s' {1..8192} | cmp - "$$prefix-slow.body"
 	        opened=$$(sed -nE 's/.*"packet":([0-9]+),"from":"a".*"effective_window":[1-9][0-9]*,.*"window_update":true,.*/\1/p' "$$prefix.jsonl" | head -1)
+	        test "$$zero" -lt "$$opened"
 	        test "$$stopped" -lt "$$opened"
 	    fi
 	done

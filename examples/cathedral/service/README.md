@@ -23,6 +23,12 @@ provider decides which channel gets which owner. Read its
 [control contract](../../sharing/control/credit.omg) before sending
 any HTTP work.
 
+While polling application sockets, [pump.input](pump.omg) can answer
+one ARP refresh from the installed DHCP peer per 500 ms. A successful
+answer leaves a socket turn available. An uncertain descriptor completion
+fails the turn. [The TAP trial](../../sharing/tap.md) forces Linux to
+forget the guest's mapping while one client withholds credit.
+
 The profile comes from the launch artifact. Neither an IPC message nor a
 DNS response can extend it. To trace a request, follow both ends of the
 authenticated channel in [the launch profile](../bundle.env).

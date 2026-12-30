@@ -11,6 +11,8 @@ even while the slow receive window is zero.
 This optional [bundle](bundle.env) runs one ELF three times. The
 [concurrent guest](../concurrent/) exercises two responses on a single
 application channel. Use this example to test independent readers.
+For Linux TCP directly on Ethernet, including live ARP eviction and
+packet loss, see [the isolated TAP trial](tap.md).
 
 ## Follow one request
 
@@ -118,7 +120,8 @@ result together.
 
 ## Replay without QEMU
 
-The checked-in [allowed](allowed.pcap), [cancelled](cancelled.pcap)
+The [two TAP captures](tap.md) also exercise DHCP, ARP recovery and
+direct Linux TCP. The checked-in [allowed](allowed.pcap), [cancelled](cancelled.pcap)
 [disconnected](disconnected.pcap), [stream](stream.pcap),
 [pressure](pressure.pcap) and [ambiguous](ambiguous.pcap) traces
 contain only the isolated
