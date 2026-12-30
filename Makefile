@@ -50,6 +50,7 @@ integration: $(addprefix check-,$(INTEGRATION)) inspect
 	@$(MAKE) --no-print-directory -f tests/tcp_linux/idle.mk replay
 	@$(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk replay
 	@$(MAKE) --no-print-directory -f tests/tcp_linux/throughput.mk replay
+	@$(MAKE) --no-print-directory -f tests/tcp_linux/pmtu.mk replay
 	timeout 10 build/check/tests/replay/replay </dev/null >build/dns.pcap
 	cmp tests/replay/dns.pcap build/dns.pcap
 	timeout 10 build/inspect/inspect tests/cathedral_http/exchange.pcap --follow 13 --http </dev/null >build/cathedral-http.jsonl
