@@ -68,6 +68,19 @@ and admits 16 common and 16 additional observations, subject to the
 overall packet budget. Repeated peer addresses are in wire order. Invalid
 lengths, bad fingerprints and exhausted limits withhold all decoded
 attributes. Unsupported required attributes retain just the header.
-ChannelData lacks the STUN cookie and remains opaque. No user, realm,
+The packet classifier leaves ChannelData opaque. No user, realm,
 nonce, key, MAC or DATA content is added to this field set. The original
 capture still contains these bytes where transmitted.
+
+## Relate UDP transactions and channels
+
+For a known service port, pass the UDP payload length and captured
+bytes to [events.read](events.omg). Feed its numbered `Message` to
+[timeline.observe](timeline.omg) with a nonzero packet number and
+flow identifier. Keep IDs unique across interfaces, VLANs and sections.
+Use a fresh zeroed Timeline per scan. For a timed capture supply raw
+ticks and the interface tick count for 600 seconds. Zero channel ticks
+means the lifetime exceeds every representable interval. The numbered
+`Evidence` records a transaction match or a link to an earlier bind.
+`Status.Limit` is sticky. The [inspector guide](../../tools/inspect/guides/turn.md)
+explains late replies, missing clocks, pressure and comparison to TShark.
