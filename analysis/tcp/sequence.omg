@@ -2,6 +2,7 @@
 // Keep only segment boundaries, never payload. Call in capture order.
 use {network_tcp}/wire.omg as tcp;
 use {network_tcp}/serial.omg;
+use windows.omg;
 
 public const CAPACITY: u64 = 64;
 
@@ -52,6 +53,7 @@ public data Event [copy] {
     acknowledgment: u32;
     flags: u16;
     window: u16;
+    analysis: |windows|::Sample;
     declared_payload: u64;
     captured_payload: u64;
     distance: u64;
@@ -67,6 +69,7 @@ data Boundary [copy] {
 }
 
 public data Direction {
+    feedback: |windows|::Tracker;
     started: bool8;
     edge: u32;
     has_ack: bool8;
@@ -89,31 +92,31 @@ public machine observe(
     bytes: @[u8],
     declared: u64
 ) -> Event {
-    let h: |tcp|::View = |tcp|::decode(bytes);
-    let invalid: bool8 = stamp.packet == 0 || h.status != |tcp|::OK || declared < bytes.length || declared > 65535;
+    let header: |tcp|::View = |tcp|::decode(bytes);
+    let invalid: bool8 = stamp.packet == 0 || header.status != |tcp|::OK || declared < bytes.length || declared > 65535;
     let event: Event = match {
         invalid -> Event { .. },
         stream.reset -> Event { position: Position::AfterReset, .. },
-        (h.flags & |tcp|::RST) != 0 -> {
+        (header.flags & |tcp|::RST) != 0 -> {
             stream.reset = true;
             let dropped: u64 = stream.a.count +| stream.b.count;
             stream.a.count = 0;
             stream.b.count = 0;
             Event {
                 position: Position::Reset,
-                sequence: h.sequence,
-                next: h.sequence,
-                acknowledgment: h.acknowledgment,
-                flags: h.flags,
-                window: h.window,
-                declared_payload: declared -| h.header_length,
-                captured_payload: h.total_length -| h.header_length,
+                sequence: header.sequence,
+                next: header.sequence,
+                acknowledgment: header.acknowledgment,
+                flags: header.flags,
+                window: header.window,
+                declared_payload: declared -| header.header_length,
+                captured_payload: header.total_length -| header.header_length,
                 discarded: dropped,
                 ..
             }
         },
-        reverse -> segment(@mutable stream.b, @mutable stream.a, stamp, h, declared),
-        _ -> segment(@mutable stream.a, @mutable stream.b, stamp, h, declared)
+        reverse -> segment(@mutable stream.b, @mutable stream.a, stamp, header, bytes, declared),
+        _ -> segment(@mutable stream.a, @mutable stream.b, stamp, header, bytes, declared)
     };
     event
 }
@@ -122,88 +125,102 @@ machine segment(
     sent: @mutable Direction,
     peer: @mutable Direction,
     stamp: Stamp,
-    h: |tcp|::View,
+    header: |tcp|::View,
+    bytes: @[u8],
     declared: u64
 ) -> Event {
-    let syn: u64 = match (h.flags & |tcp|::SYN) != 0 {
+    let syn: u64 = match (header.flags & |tcp|::SYN) != 0 {
         true -> 1,
         false -> 0
     };
-    let fin: u64 = match (h.flags & |tcp|::FIN) != 0 {
+    let fin: u64 = match (header.flags & |tcp|::FIN) != 0 {
         true -> 1,
         false -> 0
     };
-    let payload: u64 = declared -| h.header_length;
+    let payload: u64 = declared -| header.header_length;
     let length: u64 = payload +| syn +| fin;
     let step: u32 = match length <= 65537 {
         true -> length as u32,
         false -> 0
     };
-    mutable e: Event = Event {
-        sequence: h.sequence,
-        next: h.sequence +% step,
-        acknowledgment: h.acknowledgment,
-        flags: h.flags,
-        window: h.window,
+    mutable event: Event = Event {
+        sequence: header.sequence,
+        next: header.sequence +% step,
+        acknowledgment: header.acknowledgment,
+        flags: header.flags,
+        window: header.window,
         declared_payload: payload,
-        captured_payload: h.total_length -| h.header_length,
+        captured_payload: header.total_length -| header.header_length,
         ..
     };
-    match (h.flags & |tcp|::ACK) != 0 {
-        true -> acknowledge(peer, @mutable e, stamp),
+    match (header.flags & |tcp|::ACK) != 0 {
+        true -> acknowledge(peer, @mutable event, stamp),
         false -> {}
     };
-    advance(sent, @mutable e, stamp, length);
-    e
+    let history: |windows|::History = |windows|::History {
+        acknowledged: sent.has_ack,
+        previous_edge: sent.edge,
+        last_ack: sent.last_ack,
+        contiguous: sent.started && sent.edge == header.sequence,
+        fresh_ack: event.progress == Progress::Initial || event.progress == Progress::Advanced || event.progress == Progress::Repeated,
+        repeated_ack: event.progress == Progress::Repeated,
+        caught_up: peer.started && peer.edge == header.acknowledgment
+    };
+    event.analysis = |windows|::observe(@mutable sent.feedback, @mutable peer.feedback, header, bytes, payload, history);
+    advance(sent, @mutable event, stamp, length);
+    event
 }
 
 // Record a gap from the previous right edge or a start below it. A
 // below-edge observation may fill a hole, repeat bytes or overlap them.
 machine advance(
-    d: @mutable Direction,
-    e: @mutable Event,
+    direction: @mutable Direction,
+    event: @mutable Event,
     stamp: Stamp,
     length: u64
 ) {
-    let ahead: u64 = |serial|::distance(d.edge, e.sequence) as u64;
-    let behind: u64 = |serial|::distance(e.sequence, d.edge) as u64;
-    e.position = match {
+    let ahead: u64 = |serial|::distance(direction.edge, event.sequence) as u64;
+    let behind: u64 = |serial|::distance(event.sequence, direction.edge) as u64;
+    event.position = match {
         length == 0 -> Position::Control,
-        !d.started -> Position::Initial,
+        !direction.started -> Position::Initial,
         ahead == 0 -> Position::Contiguous,
         ahead <= 0x80000000 && ahead +| length >= 0x80000000 -> Position::Ambiguous,
         ahead < 0x80000000 -> Position::Ahead,
         _ -> Position::Behind
     };
-    let ordinary: bool8 = e.position == Position::Initial || e.position == Position::Contiguous;
+    let ordinary: bool8 = event.position == Position::Initial || event.position == Position::Contiguous;
     match {
-        e.position == Position::Control -> {},
+        event.position == Position::Control -> {},
         ordinary -> {
-            d.started = true;
-            d.edge = e.next;
-            match !d.has_ack || ((d.last_ack == e.sequence || |serial|::before(d.last_ack, e.sequence)) && |serial|::before(d.last_ack, e.next)) {
-                true -> remember(d, e, stamp),
+            direction.started = true;
+            direction.edge = event.next;
+            match !direction.has_ack || ((direction.last_ack == event.sequence || |serial|::before(direction.last_ack, event.sequence)) && |serial|::before(
+                    direction.last_ack,
+                    event.next
+                )) {
+                true -> remember(direction, event, stamp),
                 false -> {}
             };
         },
         _ -> {
-            e.discarded = e.discarded +| d.count;
-            d.count = 0;
-            match e.position {
+            event.discarded = event.discarded +| direction.count;
+            direction.count = 0;
+            match event.position {
                 Position::Ahead -> {
-                    e.distance = ahead;
-                    d.edge = e.next;
+                    event.distance = ahead;
+                    direction.edge = event.next;
                 },
                 Position::Behind -> {
-                    e.distance = behind;
-                    d.edge = match behind < length {
-                        true -> e.next,
-                        false -> d.edge
+                    event.distance = behind;
+                    direction.edge = match behind < length {
+                        true -> event.next,
+                        false -> direction.edge
                     };
                 },
                 _ -> {
-                    d.started = false;
-                    d.has_ack = false;
+                    direction.started = false;
+                    direction.has_ack = false;
                 }
             };
         }
@@ -211,55 +228,56 @@ machine advance(
 }
 
 machine remember(
-    d: @mutable Direction,
-    e: @mutable Event,
+    direction: @mutable Direction,
+    event: @mutable Event,
     stamp: Stamp
 ) {
-    let i: u64 = (d.head +| d.count) % CAPACITY;
-    match d.count >= CAPACITY {
+    let boundary_index: u64 = (direction.head +| direction.count) % CAPACITY;
+    match direction.count >= CAPACITY {
         true -> {
-            e.evicted_packet = d.pending[i].sent.packet;
-            d.head = (i + 1) % CAPACITY;
+            event.evicted_packet = direction.pending[boundary_index].sent.packet;
+            direction.head = (boundary_index + 1) % CAPACITY;
         },
         false -> {
-            d.count = d.count + 1;
+            direction.count = direction.count + 1;
         }
     };
-    d.pending[i] = Boundary { end: e.next, sent: stamp };
+    direction.pending[boundary_index] = Boundary { end: event.next, sent: stamp };
 }
 
 machine acknowledge(
-    d: @mutable Direction,
-    e: @mutable Event,
+    direction: @mutable Direction,
+    event: @mutable Event,
     stamp: Stamp
 ) {
-    let ack: u32 = e.acknowledgment;
-    e.progress = match {
-        d.has_ack && d.last_ack == ack -> Progress::Repeated,
-        (d.has_ack && |serial|::ambiguous(d.last_ack, ack)) || (d.started && |serial|::ambiguous(d.edge, ack)) -> Progress::Ambiguous,
-        d.has_ack && |serial|::before(ack, d.last_ack) -> Progress::Behind,
-        d.started && |serial|::before(d.edge, ack) -> Progress::Beyond,
-        d.has_ack -> Progress::Advanced,
+    let ack: u32 = event.acknowledgment;
+    event.progress = match {
+        direction.has_ack && direction.last_ack == ack -> Progress::Repeated,
+        (direction.has_ack && |serial|::ambiguous(direction.last_ack, ack)) || (direction.started && |serial|::ambiguous(direction.edge, ack)) ->
+            Progress::Ambiguous,
+        direction.has_ack && |serial|::before(ack, direction.last_ack) -> Progress::Behind,
+        direction.started && |serial|::before(direction.edge, ack) -> Progress::Beyond,
+        direction.has_ack -> Progress::Advanced,
         _ -> Progress::Initial
     };
-    match e.progress {
+    match event.progress {
         Progress::Repeated -> {},
         Progress::Behind -> {},
         Progress::Ambiguous -> {
-            e.discarded = e.discarded +| d.count;
-            d.count = 0;
-            d.has_ack = false;
+            event.discarded = event.discarded +| direction.count;
+            direction.count = 0;
+            direction.has_ack = false;
         },
         Progress::Beyond -> {
-            e.discarded = e.discarded +| d.count;
-            d.count = 0;
-            d.has_ack = true;
-            d.last_ack = ack;
+            event.discarded = event.discarded +| direction.count;
+            direction.count = 0;
+            direction.has_ack = true;
+            direction.last_ack = ack;
         },
         _ -> {
-            d.has_ack = true;
-            d.last_ack = ack;
-            retire(d, e, stamp, CAPACITY);
+            direction.has_ack = true;
+            direction.last_ack = ack;
+            retire(direction, event, stamp, CAPACITY);
         }
     };
 }
@@ -267,26 +285,26 @@ machine acknowledge(
 // Match only a retained boundary equal to this cumulative ACK. Retire
 // earlier covered boundaries without assigning them individual times.
 machine retire(
-    d: @mutable Direction,
-    e: @mutable Event,
+    direction: @mutable Direction,
+    event: @mutable Event,
     stamp: Stamp,
     budget: u64
 )
     terminates by budget
 {
-    let i: u64 = d.head;
+    let boundary_index: u64 = direction.head;
     let more: bool8 = match {
-        budget == 0 || i >= CAPACITY || d.count == 0 -> false,
+        budget == 0 || boundary_index >= CAPACITY || direction.count == 0 -> false,
         _ -> {
-            let item: Boundary = d.pending[i];
-            let exact: bool8 = item.end == e.acknowledgment;
-            let earlier: bool8 = |serial|::before(item.end, e.acknowledgment);
+            let item: Boundary = direction.pending[boundary_index];
+            let exact: bool8 = item.end == event.acknowledgment;
+            let earlier: bool8 = |serial|::before(item.end, event.acknowledgment);
             match exact || earlier {
                 true -> {
-                    d.head = (i + 1) % CAPACITY;
-                    d.count = d.count - 1;
+                    direction.head = (boundary_index + 1) % CAPACITY;
+                    direction.count = direction.count - 1;
                     match exact {
-                        true -> measure(e, item.sent, stamp),
+                        true -> measure(event, item.sent, stamp),
                         false -> {}
                     };
                 },
@@ -297,22 +315,22 @@ machine retire(
     };
     transition {
         !more || budget == 0 -> {},
-        _ -> retire(d, e, stamp, budget - 1)
+        _ -> retire(direction, event, stamp, budget - 1)
     }
 }
 
 machine measure(
-    e: @mutable Event,
+    event: @mutable Event,
     sent: Stamp,
     received: Stamp
 ) {
-    e.ack_packet = sent.packet;
-    e.time = match {
+    event.ack_packet = sent.packet;
+    event.time = match {
         !sent.timed || !received.timed -> Time::Untimed,
         sent.resolution != received.resolution || sent.offset_seconds != received.offset_seconds -> Time::Mixed,
         received.ticks < sent.ticks -> Time::Backward,
         _ -> {
-            e.delta_ticks = received.ticks -| sent.ticks;
+            event.delta_ticks = received.ticks -| sent.ticks;
             Time::Measured
         }
     };

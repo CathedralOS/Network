@@ -78,6 +78,30 @@ names an entry lost at the 64-boundary per-direction limit. `discarded`
 counts timing candidates dropped for uncertainty. See
 [sequence analysis](../../../analysis/tcp/) for exact rules.
 
+### Receive windows and bytes in flight
+
+The original `window` is the raw 16-bit field. `effective_window`
+reports the number of bytes this sender advertises to its peer.
+`window_factor` is the multiplier applied to that field, including 1
+for unscaled windows after negotiation. SYN windows are always literal.
+Midstream traffic can have a known raw window and an unknown effective
+size. `bytes_in_flight` measures outstanding payload in the opposite
+sense, from this sender toward the peer. Null denotes missing evidence.
+
+Try the [stalled receiver](../../../tests/differential/README.md#tcp-receive-windows).
+
+```sh
+gzip -dc tests/differential/stalled.pcap.gz >build/stalled.pcap
+build/inspect/inspect build/stalled.pcap --follow 1 --sequence |
+  jq 'select(.zero_window or .window_update) | [.packet, .from, .effective_window]'
+```
+
+Packets 70 and 72 advertise zero. Packet 74 reopens the window.
+`window_full` marks data ending at the peer's advertised right edge.
+`zero_window_probe` marks a one-byte attempt at the next acknowledged
+sequence in a closed window. These are capture observations, insufficient
+to establish the cause of a stall. See [limits](../../../analysis/tcp/#receive-windows).
+
 ## Binary TCP export
 
 **These flags write captured payload bytes to standard output.** Use

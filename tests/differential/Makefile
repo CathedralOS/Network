@@ -304,3 +304,16 @@ include tests/differential/metadata.mk
 compare: metadata
 
 include tests/differential/query.mk
+
+.PHONY: tcp-windows
+compare: tcp-windows
+tcp-windows:
+	mkdir -p $(D)
+	for sample in window stalled; do \
+	  gzip -dc $(SRC)/$$sample.pcap.gz >$(D)/$$sample.pcap; \
+	  timeout 10 $(TSHARK) -n -r $(D)/$$sample.pcap -T fields -e frame.number -e tcp.window_size_value -e tcp.window_size_scalefactor -e tcp.window_size -e tcp.analysis.bytes_in_flight -e tcp.analysis.window_full -e tcp.analysis.zero_window -e tcp.analysis.zero_window_probe -e tcp.analysis.window_update >$(D)/$$sample.tsv; \
+	  timeout 10 $(INSPECT) $(D)/$$sample.pcap --follow 1 --sequence >$(D)/$$sample.jsonl; \
+	  jq -r 'select(.kind=="tcp_sequence") | [.packet,.window,.window_factor,.effective_window,.bytes_in_flight, (.window_full,.zero_window,.zero_window_probe,.window_update | if . then 1 else null end)] | @tsv' $(D)/$$sample.jsonl | diff -u $(D)/$$sample.tsv -; \
+	done
+	jq -es 'length==23 and .[2].window_factor==1024 and .[14].bytes_in_flight==2048 and .[14].window_full' $(D)/window.jsonl
+	jq -es 'length==170 and .[68].bytes_in_flight==2048 and .[69].zero_window and .[71].zero_window and .[73].window_update' $(D)/stalled.jsonl

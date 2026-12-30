@@ -164,3 +164,29 @@ overlap. Only the previously unseen suffix enters the compact output.
 A nested repeat can therefore be checked against bytes already
 trimmed from an earlier range. See `nested_retransmissions` in
 [tests.omg](tests.omg) for a conflicting suffix.
+
+## Receive windows
+
+[windows.omg](windows.omg) receives the decoded TCP header, option bytes
+and prior sequence evidence from [sequence.observe](sequence.omg). Start
+with a fresh Pair for each conversation. Its two directions retain only
+negotiation, last accepted window and sequence state. No payload is kept.
+
+- A SYN always uses the raw window. Accept scaling after a SYN and
+  matching SYN-ACK without data, with at most one shift in 0–14 per
+  side. If either omits the option, both use a factor of 1. An ambiguous
+  opening, duplicate option, out-of-range shift or missing handshake
+  leaves scaling unknown. A raw zero still has a known size.
+- A current cumulative ACK supplies the peer's receive bound. An ACK
+  repeating the same acknowledgment at the expected sequence with no
+  data can update the window. A stale ACK cannot move the bound.
+  A one-byte zero-window probe is an observation, without a flight
+  estimate. Pure ACK probes with a sequence one below the next byte
+  are outside this heuristic.
+- For data, measure sequence space from the peer's cumulative ACK to
+  the end of observed bytes. An entirely covered retransmission preserves
+  the prior extent. Exclude FIN from the length. A gap, partial overlap
+  or half-space ambiguity suspends estimation until the peer acknowledges
+  the observed edge. SACK blocks are not subtracted. This estimate uses
+  declared lengths and says nothing about packet delivery beyond the
+  capture point, the sender's congestion window or packet corruption.
