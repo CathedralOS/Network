@@ -50,11 +50,20 @@ metadata absent. Comparisons on absent values fail, including `!=`.
 | `frame.link_type` | Capture link type, including zero for NULL |
 | `frame.offset` | File byte offset of the first packet byte |
 | `frame.time_ticks`, `frame.resolution` | Timestamp and resolution code before applying the interface time offset, both absent for untimed records |
+| `frame.time_epoch` | Exact Unix seconds after applying resolution and signed interface offset, absent for untimed records |
 
 Boolean aliases `true` and `false` work on truncation and DNS dispatch.
 A short protocol body may occur in a fully captured frame. To find these
 cases use `frame.status=short && frame.truncated=false`.
 Compare raw timestamp ticks only within a common interface clock.
+
+Use `frame.time_epoch>=1.000123 && frame.time_epoch<2` for a half-open
+window. This compares [signed decimal seconds](../../capture/pcapng/README.md#decimal-epoch-seconds)
+without rounding on either side. Use `in` for closed intervals and
+individual times. A query can contain 16 timestamp literals, counting
+each range as two. Bare presence requires a timed capture record.
+Clock comparability remains the caller's responsibility. A shared
+encoding does not synchronize separate observation clocks.
 
 For reassembled IP packets set `context.reconstructed` and provide the
 completion record. Number, section, interface and timestamp come from that
@@ -66,8 +75,8 @@ IP packet. Its link type is 101 (raw IP) and it has no single file offset.
 Compile a comma-separated field list with `projection.omg`'s `parse(bytes, tsv)`. A valid selection retains up to 16 columns in caller order. For JSON, an empty list selects all fields and an unknown single name selects none, preserving the original CLI behavior. Special display aliases do not introduce wire field IDs.
 
 Tabular output requires at least one known field or frame or flow metadata
-key. Each column uses a packet ID or a nonempty `detail.key` with an
-associated display catalog position. `title` and `suffix` return canonical
+key. Wire columns use a packet ID. Integer metadata uses a nonempty `detail.key` with an
+associated display catalog position. Exact time uses `detail.position == catalog.EPOCH` and `display.time(context)`. `title` and `suffix` return canonical
 text. The optional `[N]` selects zero-based occurrence N, encoded internally
 as N+1 so zero can represent all occurrences. `@offset`, `@length` and
 `@count` select span or occurrence information. Counts apply to all

@@ -235,3 +235,6 @@ compare:
 
 include tests/differential/quic.mk
 compare: quic
+
+include tests/differential/clock.mk
+compare: clocks
