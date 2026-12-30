@@ -51,6 +51,27 @@ public machine grant(
     status
 }
 
+// Select once before the first socket, including an accepted child.
+// Existing grants have no cumulative cap until their provider opts in.
+public machine set_byte_limits(
+    service: @mutable |model|::Service,
+    owner: u64,
+    limits: |model|::ByteLimits,
+    now: u64
+) -> bool8 {
+    let current: bool8 = |accounts|::advance(service, now);
+    let account_index: u64 = |accounts|::account(service, owner);
+    let allowed: bool8 = match current && owner != 0 && account_index < 4 && !service.accounts[account_index].limited && service.accounts[account_index].high_water == 0 {
+        true -> {
+            service.accounts[account_index].limited = true;
+            service.accounts[account_index].limits = limits;
+            true
+        },
+        false -> false
+    };
+    allowed
+}
+
 public machine revoke(
     service: @mutable |model|::Service,
     owner: u64
@@ -449,10 +470,34 @@ public machine ready(
             true -> service.accounts[account_index].policy.send_bytes -| |accounts|::pending(service, owner),
             false -> 0
         };
-        transition service.slots[slot_index].mode in |model|::Mode::Datagram {
+        let datagram: bool8 = service.slots[slot_index].mode in |model|::Mode::Datagram;
+        mutable state: |model|::Ready = match datagram {
             true -> message(@service.slots[slot_index], budget),
             false -> stream_state(@service.slots[slot_index], budget)
-        }
+        };
+        match account_index < 4 && service.accounts[account_index].limited {
+            true -> restrict(@mutable state, @service.accounts[account_index], datagram),
+            false -> {}
+        };
+        state
+    }
+
+    machine restrict(
+        state: @mutable |model|::Ready,
+        account: @|model|::Account,
+        datagram: bool8
+    ) {
+        let read: u64 = account.limits.read -| account.read;
+        let write: u64 = account.limits.write -| account.written;
+        state.read_denied = !state.eof && (read == 0 || (datagram && state.available > read));
+        state.write_denied = write == 0;
+        state.readable = state.readable && !state.read_denied;
+        state.writable = state.writable && !state.write_denied;
+        state.available = match state.read_denied {
+            true -> 0,
+            false -> minimum(state.available, read)
+        };
+        state.room = minimum(state.room, write);
     }
 
     machine message(
@@ -497,7 +542,8 @@ public machine ready(
             eof: eof,
             available: receiving,
             room: room,
-            expires: slot.flow.channel.binding.expires
+            expires: slot.flow.channel.binding.expires,
+            ..
         }
     }
 }
@@ -516,6 +562,7 @@ public machine write(
         service.slots[slot_index].backlog > 0 -> |model|::Result { status: |model|::Status::Invalid, .. },
         service.slots[slot_index].mode in |model|::Mode::Datagram -> send(service, slot_index, bytes, state),
         service.slots[slot_index].flow.connection.close_requested -> |model|::Result { status: |model|::Status::Closed, .. },
+        state.write_denied -> |model|::Result { status: |model|::Status::Denied, .. },
         !state.writable -> |model|::Result { status: |model|::Status::WouldBlock, .. },
         _ -> {
             let count: u64 = minimum(bytes.length, state.room);
@@ -556,6 +603,8 @@ public machine write(
         };
         let status: |model|::Status = match {
             account_index >= 4 || length > limit || length > service.accounts[account_index].policy.send_bytes -> |model|::Status::TooLarge,
+            state.write_denied || (account_index < 4 && service.accounts[account_index].limited && length > service.accounts[account_index].limits.write -| service.accounts[account_index].written) ->
+                |model|::Status::Denied,
             !state.writable || length > state.room -> |model|::Status::WouldBlock,
             !|slice|::copy_bytes_range(bytes, @mutable service.slots[slot_index].tx.bytes[..], 0, 0, length) -> |model|::Status::Invalid,
             _ -> {
@@ -584,12 +633,17 @@ public machine read(
         state.eof -> |model|::Result { status: |model|::Status::End, .. },
         !(state.status in |model|::Status::OK) || slot_index >= 8 -> |model|::Result { status: state.status, .. },
         service.slots[slot_index].backlog > 0 -> |model|::Result { status: |model|::Status::Invalid, .. },
+        state.read_denied -> |model|::Result { status: |model|::Status::Denied, .. },
         !state.readable -> |model|::Result { status: |model|::Status::WouldBlock, .. },
         service.slots[slot_index].mode in |model|::Mode::Datagram -> take(@mutable service.slots[slot_index].rx, out),
-        _ -> |model|::Result {
-                status: |model|::Status::OK,
-                count: |stream|::read(@mutable service.slots[slot_index].flow, out, now)
-            }
+        _ -> {
+            let count: u64 = minimum(out.length, state.available);
+            let read: u64 = match count <= out.length {
+                true -> |stream|::read(@mutable service.slots[slot_index].flow, @mutable out[..count], now),
+                false -> 0
+            };
+            |model|::Result { status: |model|::Status::OK, count: read }
+        }
     };
     match slot_index < 8 && (result.status in |model|::Status::OK) {
         true -> {
@@ -633,7 +687,8 @@ public machine discard_datagram(
 ) -> bool8 {
     let state: |model|::Ready = ready(service, owner, handle, now);
     let slot_index: u64 = handle.index;
-    let allowed: bool8 = (state.status in |model|::Status::OK) && state.readable && slot_index < 8 && (service.slots[slot_index].mode in |model|::Mode::Datagram);
+    let allowed: bool8 = (state.status in |model|::Status::OK) && slot_index < 8 && (service.slots[slot_index].mode in |model|::Mode::Datagram)
+        && service.slots[slot_index].rx.queued;
     let discarded: bool8 = match allowed && slot_index < 8 {
         true -> {
             let account_index: u64 = service.slots[slot_index].account;

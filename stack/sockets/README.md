@@ -35,7 +35,8 @@ absolute deadlines use monotonic milliseconds.
    nonzero scope, a slot ceiling of 1–8, a pending send budget of
    1–32768 bytes, and a future expiry. A ceiling is shared across that
    owner's sockets. It does not reserve slots against other owners.
-   Revoke an old policy before replacing it.
+   To also cap total payload, [set byte limits](#total-payload-limits)
+   immediately after the grant. Revoke an old policy before replacing it.
 3. Authorize the exact local and remote addresses, ports, scope, transport
    and deadline before every `open`. Supply a `routed.Binding`. A zero
    binding expiry inherits the grant deadline. Requests exceeding the
@@ -339,6 +340,41 @@ from and delivered to the owner, dropped datagrams, cancellations and
 expiry. These counters last for the grant. Global service counters
 survive account retirement. Rate limits, fair input processing and output
 scheduling budgets remain provider responsibilities.
+
+## Total payload limits
+
+For a grant that should stop after a fixed amount of application data,
+call `service.set_byte_limits(service, owner, limits, now)` once before
+opening any socket or accepting a child. Check the boolean result. If
+setup fails, revoke the grant before dispatching application work. Existing
+grants have no cumulative cap by default.
+
+`model.ByteLimits.read` and `.write` set independent totals across all
+sockets on this grant, including later connections. An accepted worker
+uses its own grant. `account.limited` identifies the optional policy.
+Subtract `account.read` and `.written` from the corresponding `account.limits`
+fields for remaining bytes. A successful read charges the bytes copied
+to the application. A successful write charges bytes queued, even if
+later cancelled or lost. ACKs release pending send capacity. Closing
+a socket, ACKs and retransmissions leave these totals unchanged.
+
+- TCP may return a shorter prefix. If the total runs out, further calls
+  in that direction return `Denied`. An already visible EOF returns `End`.
+  The other direction and transport acknowledgements can still progress.
+- UDP requires enough remaining bytes for a whole message. A denied read
+  leaves the datagram queued for explicit `discard_datagram`. A zero
+  remaining allowance also denies empty datagrams. Positive byte credit
+  allows empty messages without charge. Bound message counts separately.
+- `ready` clips `room` and `available` to what can be delivered. A permanently
+  exhausted direction or a queued datagram too large for the remaining
+  read allowance sets `write_denied` or `read_denied`. The wait mask selects
+  these conditions so callers can stop waiting. A UDP write larger than
+  positive remaining credit can fail even while a smaller one fits.
+
+These limits count payload crossing the application boundary. They do
+not bound packets or headers, receive-buffer occupancy, CPU time or
+retries. Peers can still send excess bytes. The provider chooses when to
+abort a stream, discard a message or revoke the grant.
 
 Run `make check-stack/sockets` for native and Psi comparisons. The
 [Linux peer lab](../../tests/tcp_linux/sockets.md) uses the same service
