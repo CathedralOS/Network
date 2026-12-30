@@ -57,7 +57,10 @@ disagreement remains distinguishable from missing history. Use
 `frame` for HTTP/2 header, reset and exchange findings that do not stop
 the TCP sender. The [inspector](../../tools/inspect/guides/web.md#locate-failed-messages)
 emits the stable number from the active `Code` case. `Clear` is silent.
-See [diagnosis tests](tests/diagnosis.omg).
+[TLS and DNS diagnoses](diagnosis/messages.omg) evaluate complete records
+while retaining the outer stream framing. See
+[diagnosis tests](tests/diagnosis.omg) and the
+[application guide](../../tools/inspect/guides/diagnostics.md).
 
 ## Preserve HTTP header timing
 

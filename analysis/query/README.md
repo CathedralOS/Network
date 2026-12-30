@@ -432,8 +432,9 @@ provide linked response text only when `web.request_in` is present.
 For [completed transfer rows](../../tools/inspect/guides/web.md#compare-completed-transfers),
 pass `WEB | WEB_TRANSFERS` to `supports`. The extra bit admits header and
 body evidence, including exact elapsed times.
-For [stream findings](../../tools/inspect/guides/web.md#locate-failed-messages),
-pass `WEB | APPLICATION_EXPERT`. Fields 1792–1808 are numeric or flags.
+For [stream findings](../../tools/inspect/guides/diagnostics.md),
+combine the decoder scope with `APPLICATION_EXPERT`, for example
+`TLS | APPLICATION_EXPERT`. Fields 1792–1808 are numeric or flags.
 The `stream.issue` value is a [stable code](../streams/diagnosis.omg)
 independent of field ID or catalog position.
 
