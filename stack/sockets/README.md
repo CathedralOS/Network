@@ -58,6 +58,20 @@ fresh application transaction IDs and validate each reply. Neither the
 provider's address policy nor authentication of on-link peers is supplied
 by this package.
 
+## Receive UDP before sending
+
+For a connected UDP service whose approved peer sends first, use
+`service.receive_first` with the same owner and exact binding as `open`.
+The first driver poll can then initiate ARP or NDP without sending
+application data. Continue polling for retries, queued replies and route
+changes. An unreachable next hop retires the socket. Until the next hop
+is usable, input is discarded and cannot start resolution. The peer may
+need to retry its first datagram.
+
+Ordinary `open` in Datagram mode continues to defer discovery until a
+write. Neither mode accepts an unknown source port or IP address.
+Cancellation clears the discovery setting before the slot is reused.
+
 ## Accept connections from an approved peer
 
 Use `service.listen` when the provider permits one specific remote IP to
