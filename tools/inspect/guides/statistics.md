@@ -1,0 +1,161 @@
+# Count traffic, endpoints and field values
+
+[Inspector guide](../README.md) · [Exit codes](../README.md#exit-codes) · [Code paths](../views/README.md)
+
+Choose the unit you want to count before applying a filter. Check each final summary for missing evidence and omitted rows. For per-conversation rows, see [TCP and UDP conversations](tcp.md#conversations-and-tcp-evidence). Run commands from the Network root.
+
+- [Capture statistics](#capture-statistics)
+- [Traffic intervals](#traffic-intervals)
+- [TCP and UDP endpoints](#tcp-and-udp-endpoints)
+- [DNS questions and response times](#dns-questions-and-response-times)
+- [Field value counts](#field-value-counts)
+
+## Capture statistics
+
+```sh
+build/inspect/inspect tests/differential/mixed.pcap --stats
+build/inspect/inspect tests/replay/dns.pcap --stats --where dns.answer.ttl
+```
+
+`--stats` emits JSON Lines after a successful read through EOF. The first
+example scans 15 packets, reports 1418 original bytes, two fragmented
+packets and three packets with checksum mismatches. The second scans two
+packets and selects one 88-byte DNS response.
+
+- `capture_stats` separates scanned packet and byte totals from selected
+  totals, dissection statuses, checksum mismatches and coverage limits.
+  Capture truncation and a short dissection can overlap. Checksum mismatch
+  counts can also overlap any status.
+- Ten `size_stats` rows use inclusive original length ranges. The last
+  starts at 5120 and has no upper bound. Empty ranges omit extrema.
+- `interface_stats` rows include selected timing extrema in raw ticks, clock
+  metadata and backward steps. Untimed groups omit timing extrema.
+- `protocol_stats` rows use one-based IDs and parent references. Frame
+  totals count each packet once per path. `span_bytes` covers all observed
+  instances of the layer including its descendants. Divide original bytes
+  by nonzero packet count for mean frame size.
+
+Byte totals and clock values are decimal strings for exact export. See
+[statistics](../../../analysis/statistics/) for the bounded interface and
+protocol tables, timestamp rules and interpretation of missing evidence.
+
+## Traffic intervals
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --interval 3 --where 'tcp.payload_length>0'
+build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --interval 5
+```
+
+`--interval SECONDS` counts packets, captured and original bytes,
+truncations and length extrema per section, interface and device.
+Supply a positive whole number of seconds. Bin zero starts at the first
+timed packet in each scope before filtering. The first example produces
+one packet and 41 bytes in bin zero, then three packets and 263 bytes in
+bin one. The empty last bin has no row.
+
+An `interval` row uses the exact raw `origin` timestamp, resolution and
+clock offset. Its signed decimal `index` counts intervals from that origin.
+The left boundary is included. No capture timestamp implies a null index.
+Packet order need not match timestamp order. Add `late:true` rows into
+the corresponding signed bin when grouping results. They can also be
+the only observation in a bin. The second example includes a late packet
+in bin 11 of the binary-resolution interface.
+
+The final `interval_summary` covers all selected packets. Check `omitted`
+and `saturated` before reporting totals. See the
+[streaming model](../../../analysis/statistics/README.md#streaming-intervals)
+for the 64-clock bound and exact grouping rules.
+
+## TCP and UDP endpoints
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --endpoints
+build/inspect/inspect tests/replay/dns.pcap --endpoints --where dns.answer.ttl
+```
+
+`--endpoints` groups each transport address and port within a capture
+scope. The JSON rows include first and last participating packet numbers,
+a conversation count, and separate sent and received frame and payload
+totals. Byte totals are decimal strings. The first example shows port 53
+receiving 72 frame bytes and sending 88. The filter in the second example
+selects only packet 2, so port 53 has no received bytes in that view.
+Filtering occurs before grouping. Filtering out a connection's opening
+or closing packets may affect inferred TCP tuple reuse.
+
+The final `endpoint_summary` reports skipped and over-budget packets
+among selected records. Up to 8192 endpoints can participate in the
+4096 retained [conversations](../../../analysis/conversations/). A nonzero
+limited count means new conversations were omitted, which can also
+reduce the reported traffic of already known endpoints.
+
+## DNS questions and response times
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --dns
+build/inspect/inspect tests/replay/dns.pcap --dns --where dns.answer.ttl
+```
+
+**This mode exports DNS question names.** Use it on captures authorized
+for inspecting DNS metadata. It emits a JSON row for each packet selected
+by the UDP port 53 heuristic. Case and label boundaries survive export.
+Within a label only ASCII letters, digits, hyphen and underscore appear
+literally. Other octets use a DNS backslash and three decimal digits after
+JSON decoding. A dot inside a label becomes `\046`. Root is `.`.
+
+A display filter selects rows after correlation. The second example
+emits only response packet 2, paired with query 1, with a delay of six
+ticks at decimal resolution 6, or six microseconds. `delta_ticks` is a
+decimal string and is null without a timed, ordered, unique pair.
+`backward` reports a timestamp below the highest prior DNS timestamp of
+that interface. The capture timestamp offset cancels out.
+
+`first` is the first DNS packet of the scoped UDP tuple. `status` describes
+packet dissection. `outcome` describes question matching, including
+ambiguity, incomplete evidence and unsupported cases. `request` is zero
+without a unique match. Candidate, expiry and eviction IDs are original
+packet numbers. `rcode` is the four-bit DNS header code. See the
+[question correlator](../../../analysis/dns/) for matching and history loss.
+Each interface retains up to 16 outstanding questions for 30 seconds.
+The capture retains up to 4096 observed DNS tuples. Further tuples emit
+`limit` with a zero first packet. This mode does not include IP fragment
+reassembly, TCP DNS or encrypted DNS transports.
+
+## Field value counts
+
+```sh
+build/inspect/inspect tests/differential/dns-answers.pcap --values dns.answer.ttl
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --values dns.qclass
+build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --values mqtt.qos --where 'mqtt.topic="local/data"'
+build/inspect/inspect example.pcap --values tcp.src_port --capacity 65536
+```
+
+Use `--values FIELD` to count one scalar column after selection. Inspect
+`--filters` for `values:true`. Indices and span attributes work as in
+TSV. Sensitive strings and exact epoch seconds are excluded. You can
+still filter on them. Address fields can disclose sensitive metadata.
+
+Each `field_value` has a decimal string value, occurrence count, row
+count, distinct packet count and first and last packet numbers. Status
+and HTTP method columns also include their symbolic value. Rows count
+selected packets, or selected completed events under `--decode`. In the
+second example four questions occur across three completion packets.
+An event projection of a frame field counts that frame again for each
+selected event. A repeated wire value counts once per occurrence.
+
+Output is sorted by descending occurrences with ties in encounter order.
+`field_summary` reports selected rows, distinct packets, rows with and
+without evidence, total occurrences, retained value count and omitted
+occurrences. A stream's normal protocol summary follows. Empty selections
+still produce summaries. By default the first 256 distinct values keep their counts.
+New values above capacity increment `omitted_occurrences` and lead to exit
+4. A saturated occurrence counter also returns 4. See the
+[statistics package](../../../analysis/statistics/README.md#value-distributions).
+
+To choose a different limit, place `--capacity N` immediately after
+`--values FIELD` and before any `--where`. Both packet and `--decode`
+views accept 1 to 1,048,576 values. Only this option requests additional
+OS pages. It budgets 80 bytes per distinct value on Linux x86-64, rounded
+to whole pages, up to 80 MiB. Allocation failure returns exit 4 before
+reading the capture. The inspector releases the pages after success or
+failure. Conversation and stream limits are independent. See the
+[million-value test](../../../tests/benchmarks/capture/README.md#field-value-capacity).

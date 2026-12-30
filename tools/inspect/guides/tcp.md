@@ -1,0 +1,123 @@
+# Track conversations and follow TCP
+
+[Inspector guide](../README.md) · [Exit codes](../README.md#exit-codes) · [Code paths](../views/README.md)
+
+Start with the first observed packet number of a [conversation](../../../analysis/conversations/). Use [application records](applications.md) for individual protocol messages and [stream events](events.md) to query every conversation on a port. Run commands from the Network root.
+
+- [Conversations and TCP evidence](#conversations-and-tcp-evidence)
+- [TCP sequence and ACK analysis](#tcp-sequence-and-ack-analysis)
+- [Binary TCP export](#binary-tcp-export)
+- [Application framing while following TCP](#application-framing-while-following-tcp)
+
+## Conversations and TCP evidence
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --conversations
+build/inspect/inspect tools/inspect/fixtures/export.pcap --conversations --where 'tcp.flags.syn=true && tcp.flags.ack=true'
+build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1
+build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 --hex
+```
+
+`--conversations` groups observed TCP and UDP traffic across the entire capture. Each JSON row identifies one [conversation](../../../analysis/conversations/) by its first packet number. Endpoints A and B are the first sender and recipient. IP addresses use two unsigned decimal strings in network order, with IPv4 in the low word. The VLAN stack encodes tag count, outer VLAN ID and inner VLAN ID at bit offsets 24, 12 and 0. Counts per sender include retransmissions. Captured and original sizes refer to frames, payload to captured transport data. The final summary reports skipped packets and packets excluded by the 4096-conversation bound. Check these counts for incomplete coverage.
+
+With `--conversations --where EXPR`, one matching packet selects the whole
+conversation. Both directions, timing, and `first` and `last` cover every
+tracked packet so you can use `first` for follow. `first_match`,
+`last_match` and `matched_packets` describe the selection. The summary
+counts selected conversations and matching retained packets separately
+from `tracked_conversations`, skipped and limited packets. Filtering does
+not increase the table budget.
+
+The `time` object records earliest and latest ticks, their span, and
+backward steps among timed packets. The clock uses capture resolution and
+offset as in the packet view. It is null when the clock is absent or
+inconsistent. The `tcp` object records observed opening packets, FINs and
+resets. A complete, ordered and timed handshake adds `syn_ack_delay_ticks`
+and `initial_rtt_ticks` measured from the SYN to the SYN-ACK and final ACK
+respectively. Missing packet IDs are zero. Timing estimates are null when
+[the handshake checks](../../../analysis/conversations/) fail.
+
+`--follow FIRST` selects a TCP conversation by that first packet number, emits its conversation row and then two directional stream reports. The listing and ordinary follow read through EOF before emitting results. Follow accepts neither field projection nor a predicate. Use the same capture for both commands.
+
+Each direction retains up to 4096 bytes of [TCP evidence](../../../analysis/tcp/). Check the direction’s rejection counts and boundary conflicts before interpreting its spans. Span offsets start at the direction’s sequence base. Each span names the first contributing packet, with zero for a gap, and the first conflicting packet, with zero for none. Spans split at 512 bytes or a change in provenance. Disputed and missing ranges remain explicit. The synthetic [TCP capture](../fixtures/tcp.pcap) has one missing byte, one disputed byte, a retransmission and one byte in the reverse direction.
+
+**`--hex` exposes payload data.** Only use it on captures authorized for payload inspection. It adds lower-case hexadecimal data to observed spans and a second `alternative` string to disputed spans. Neither is present on a gap. See [expected output](../fixtures/follow.jsonl) for the synthetic example.
+
+## TCP sequence and ACK analysis
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --sequence
+tshark -n -r tools/inspect/fixtures/export.pcap -o tcp.relative_sequence_numbers:FALSE -T fields -e frame.number -e tcp.seq_raw -e tcp.nxtseq -e tcp.ack_raw -e tcp.analysis.acks_frame -e tcp.analysis.ack_rtt
+```
+
+This mode emits one `tcp_sequence` observation per selected segment in
+capture order, then a `tcp_sequence_summary`. It never exports payload and
+does not require a complete byte stream. Output can begin before EOF.
+For example, packet 4 acknowledges packet 3 with raw ACK 106 and
+`ack_rtt_ticks` equal to 1000000 at resolution 6. TShark reports 1 second.
+
+`ahead` and `behind` describe starts relative to the prior sequence edge.
+The distance includes any skipped sequence positions. A start below the
+edge can reflect reordering or retransmission. `acks_packet` is zero when
+no unambiguous cumulative ACK boundary matches. Samples use the original
+clock resolution and remain null if timing is uncertain. `evicted_packet`
+names an entry lost at the 64-boundary per-direction limit. `discarded`
+counts timing candidates dropped for uncertainty. See
+[sequence analysis](../../../analysis/tcp/) for exact rules.
+
+## Binary TCP export
+
+**These flags write captured payload bytes to standard output.** Use
+authorized inputs and redirect output to a file. Never execute the bytes.
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-a >build/sent.bin
+build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-b >build/received.bin
+```
+
+The selected direction is the sender named `a` or `b` in the conversation
+row. No JSON, header or extra newline is emitted. The example exports
+five bytes `00 ff 41 42 0a` from A and one byte `52` from B.
+
+Binary export waits for successful end of input and requires SYN through
+FIN for the chosen direction, complete byte coverage, no disputed overlaps,
+and no observed reset in either direction. Matching retransmissions can
+fill a gap. Missing boundaries, contradictory data or an unfinished gap
+cause exit 9 with no payload. A clean zero-byte direction can succeed.
+A late output error can still leave partial bytes, so check the exit code.
+
+The [complete observer](../../../analysis/tcp/#complete-directional-export)
+retains at most 1 MiB of directional payload plus a 128 KiB presence map.
+Larger sequences return exit 4. The 4096-conversation table limit remains.
+This mode inspects the same recognized TCP segments as ordinary follow.
+It does not combine IP fragment reassembly, checksum enforcement or peer
+acknowledgements. Any evidence lost before the transport header was
+recognized is outside its observations.
+
+## Application framing while following TCP
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/application.pcap --follow 1 --http
+build/inspect/inspect tools/inspect/fixtures/application.pcap --follow 9 --tls
+```
+
+Each command emits the ordinary TCP conversation and span rows followed
+by [application observations](../../../analysis/streams/) for A and then B.
+These modes and `--hex` are mutually exclusive. No raw header values,
+URLs, TLS payloads or WebSocket payloads are exported.
+
+`--http` assumes A is the HTTP/1.1 client. It pairs complete requests and
+responses and reports recognized WebSocket frames after a candidate 101
+upgrade. This does not verify the handshake. `--tls` reports complete
+outer records and first-hello metadata. Neither mode guesses protocol or stream alignment
+based on a port or content search.
+
+The [synthetic capture](../fixtures/application.pcap) has a split GET at packets 4
+and 5, a 101 response, a masked WebSocket text frame and two server
+frames. Its second conversation contains three TLS-shaped outer records
+with synthetic contents. Every application row references its directional
+stream `offset` and `length`. The packets containing the first and last
+byte are `start_packet` and `end_packet`. Use the preceding TCP spans for
+all intermediate contributions. A final `application_end` per direction
+reports usable prefix and consumed lengths, transport boundary and parser
+status. Always inspect these rows for gaps and rejected inputs.

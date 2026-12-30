@@ -1,0 +1,46 @@
+# How the inspector chooses a view
+
+For command examples start at the [inspector guide](../README.md).
+For a change to the command, start at `dispatch` in [main.omg](../main.omg).
+It recognizes the mode, validates its arguments and chooses a scan.
+
+| Command or event | First decision | Next owner |
+| --- | --- | --- |
+| `--fields` or `--filters` | `dispatch` skips opening a capture | [Packet field IDs](../../../analysis/packet/inspect.omg) or [filter catalog](catalog.omg) |
+| `--compare` | `compare` checks the second path | [Paired reads and differences](comparison.omg) |
+| `--decode` | `decode` checks the protocol and port | [Stream dispatch](events.omg) and [event adapters](events/README.md) |
+| `--metadata` or `--capture` | `scan` keeps the original record | [Annotations](annotations.omg) or [capture output](capture.omg) |
+| `--where` | `filtered` compiles the [expression](../../../analysis/query/display.omg) | [Flow context](selection.omg) and the [selected columns](../../../analysis/query/projection.omg) |
+| A packet completes | `emit` requests a packet report or protocol tree | [Field interpretation](../../../analysis/packet/) and [row output](../output.omg) |
+| `--reassemble` | `emit` hands off fragments before display selection | [Fragment domains and expiry](fragments.omg) |
+| `--stats` or `--interval` | `emit` updates [statistics](../../../analysis/statistics/) | [Protocol counts](statistics.omg) or [time intervals](interval.omg) |
+| `--values` | `run` chooses compact storage or an explicit capacity | [Field counts](values.omg) for packet or event rows |
+| `--dns` | `emit` passes the report and selection state | [DNS correlation](dns.omg) |
+| `--conversations` or `--endpoints` | [Conversations](conversations.omg) assign packets to scoped tuples | [Timing](timing.omg) or [endpoint counts](endpoints.omg) |
+| `--follow FIRST` | `follow` validates the requested mode | [TCP evidence](conversations.omg), [sequence analysis](sequence.omg) or [application framing](application.omg) |
+| `--follow FIRST --full` | [Both TCP directions](conversations.omg) must be complete | [Application records](full.omg) |
+| `--objects`, `--object` or `--decoded` | [Object export](objects.omg) validates the exchange | [Optional content decoding](../expansion.omg) |
+
+## Trace a rejected output
+
+A packet has its own dissection status. The process exit code describes
+the capture or requested operation. To see the distinction, run
+`inspect tools/inspect/fixtures/http2.pcap --follow 1 --http2 --object 3`.
+The capture holds two complete responses. The [object selector](objects.omg)
+rejects the absent third response with exit 11 before writing any bytes.
+The [object checks](../../../tests/differential/http2-objects.mk) cover both
+the successful responses and this refusal.
+
+## Check a change
+
+- [Inspector tests](../tests.omg) exercise rendering and field selection.
+  [Command checks](../../../tests/inspect.mk) exercise native arguments,
+  exit codes and output against [fixtures](../fixtures/).
+- [Offline comparisons](../../../tests/differential/) cover packet
+  evidence, [filters](../../../tests/differential/query.mk),
+  [events](../../../tests/differential/events.mk) and
+  [stored representations](../../../tests/differential/encoded.mk).
+- [Capture benchmarks](../../../tests/benchmarks/capture/) check streaming
+  and storage limits. The [build plan](../plan.omg) lists host services.
+  [Default](../build.omg) and [decoder-enabled](../decoded.omg) builds
+  bind their content providers separately.
