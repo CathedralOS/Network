@@ -6,6 +6,8 @@ GTLSSERVER ?= gtlsserver
 check:
 	timeout 120 $(OMEGA) --check --verify tests/http3/build.omg </dev/null
 	timeout 120 $(OMEGA) build --build-dir build/http3 tests/http3/build.omg </dev/null
+	timeout 120 $(OMEGA) --check --verify tests/http3/shared/build.omg </dev/null
+	timeout 120 $(OMEGA) build --build-dir build/shared tests/http3/shared/build.omg </dev/null
 	@umask 077; d=$$(mktemp -d "$$PWD/build/http3/peer.XXXXXXXX"); peers=(); \
 	  cleanup() { for pid in "$${peers[@]}"; do kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; done; rm -rf "$$d"; }; \
 	  trap cleanup EXIT; cd "$$d"; mkdir public; \
@@ -24,8 +26,14 @@ check:
 	  $(GTLSSERVER) --no-quic-dump --early-response --mime-types-file=mime.types -d public 127.0.0.1 35447 leaf.key leaf.pem >early.log 2>&1 & peers+=($$!); \
 	  $(GTLSSERVER) --no-quic-dump --max-streams-bidi=0 --mime-types-file=mime.types -d public 127.0.0.2 35446 leaf.key leaf.pem >zero.log 2>&1 & peers+=($$!); \
 	  $(GTLSSERVER) --no-quic-dump --max-stream-data-bidi-remote=1 --mime-types-file=mime.types -d public 127.0.0.2 35447 leaf.key leaf.pem >blocked.log 2>&1 & peers+=($$!); \
+	  printf finished >public/end; \
+	  $(GTLSSERVER) --no-quic-dump --mime-types-file=mime.types -d public 127.0.0.1 35448 leaf.key leaf.pem >share4.log 2>&1 & peers+=($$!); \
+	  $(GTLSSERVER) --no-quic-dump --mime-types-file=mime.types -d public ::1 35448 leaf.key leaf.pem >share6.log 2>&1 & peers+=($$!); \
 	  sleep .3; for pid in "$${peers[@]}"; do kill -0 "$$pid" || { tail -n 10 *.log; exit 1; }; done; \
 	  timeout 30 $(TRACE) ../http3 "$$PWD/ca.pem" </dev/null || { code=$$?; tail -n 12 *.log; exit "$$code"; }; \
+	  timeout 20 $(TRACE) ../../shared/shared "$$PWD/ca.pem" </dev/null; \
+	  for peer in share4.log share6.log; do awk -f ../../../tests/http3/shared/peer.awk "$$peer"; done; \
+	  if grep -F '[:path: /interrupt]' peer.log; then exit 1; fi; \
 	  grep -F 'stream 0x0 [:method: POST]' upload.log >/dev/null; \
 	  grep -F 'stream 0x0 [content-length: 1048583]' upload.log >/dev/null; \
 	  grep -F 'stream 0x4 [:method: PUT]' upload.log >/dev/null; \
