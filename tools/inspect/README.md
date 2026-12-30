@@ -24,6 +24,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | I want to… | Start with | Guide |
 | --- | --- | --- |
 | Read annotations or drop counts, compare files, or write a subset | `--metadata`, `--names`, `--compare`, `--capture`, `--capture-names` | [Capture files](guides/captures.md) |
+| Save a TCP segment and the frames it references | `--tcp --capture-exchanges` | [TCP links](guides/captures.md#save-direct-tcp-references) |
 | Save a UDP question, truncated reply and paired TCP retry | `--dns --fallback --capture-exchanges` | [DNS fallback packets](guides/dns.md#save-the-udp-and-tcp-exchange-together) |
 | Save paired unicast UDP questions and replies | `--dns --capture-exchanges` | [DNS datagrams](guides/dns.md#dns-over-udp) |
 | Save DNS questions and replies across split TCP segments | `--decode dns PORT --capture-exchanges` | [Matched DNS messages](guides/dns.md) |

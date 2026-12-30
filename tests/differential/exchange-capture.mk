@@ -44,7 +44,7 @@ exchange-capture: flow-capture
 	  timeout 10 $(INSPECT) $(EXCHANGE_PICK)/$$sample --decode http 38080 --capture-exchanges --where http.request.uri.path=/intro | \
 	    cmp - <(timeout 10 $(INSPECT) $(HTTP_INPUT) --capture --where 'frame.number in {4,6}'); \
 	done
-	for arguments in '--follow 1 --large --decode http --capture-exchanges' '--tcp --capture-exchanges' '--decode tls 443 --capture-exchanges' '--decode http 38080 --capture-exchanges --tsv http.request' '--decode http 38080 --capture-exchanges --where tls.record'; do \
+	for arguments in '--follow 1 --large --decode http --capture-exchanges' '--tcp --capture-exchanges --tsv tcp.stream' '--decode tls 443 --capture-exchanges' '--decode http 38080 --capture-exchanges --tsv http.request' '--decode http 38080 --capture-exchanges --where tls.record'; do \
 	  if timeout 10 $(INSPECT) $(HTTP_INPUT) $$arguments >$(EXCHANGE_PICK)/bad 2>/dev/null; then exit 1; else test $$? = 2; fi; \
 	  test ! -s $(EXCHANGE_PICK)/bad; \
 	done
