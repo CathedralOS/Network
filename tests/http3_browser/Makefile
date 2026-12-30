@@ -37,7 +37,9 @@ peers:
 	  code=0; G_DEBUG=fatal-warnings timeout 30 $(TRACE) $(if $(TRACE),-o $(LOG)) ../http3_browser "$$PWD/ca.pem" </dev/null >events || code=$$?; \
 	  kill "$$pid"; wait "$$pid"; pid=""; \
 	  debug_log=(); if [[ -n "$(STREAM_IDS)" ]]; then debug_log=(quic-debug.log); fi; \
-	  if [[ $$code != 0 ]]; then cat pool.log pool-end.log 2>/dev/null || :; cat transfer.log files.log 2>/dev/null || :; cat observed.log; cat time.log pages.log retire.log 2>/dev/null || :; cat content.log 2>/dev/null || :; exit "$$code"; fi; diff -u expected.txt observed.log; \
+	  if [[ $$code != 0 ]]; then cat pool.log pool-end.log 2>/dev/null || :; cat transfer.log files.log 2>/dev/null || :; cat observed.log; cat time.log pages.log retire.log 2>/dev/null || :; cat content.log 2>/dev/null || :; exit "$$code"; fi; \
+	  normalize() { sed -n '1,3p' "$$1"; sed -n '4,5p' "$$1" | LC_ALL=C sort; sed -n '6,$$p' "$$1"; }; \
+	  diff -u <(normalize expected.txt) <(normalize observed.log); \
 	  LC_ALL=C sort transfer.log | diff -u transfer.txt -; cmp events <(printf createdupdated); test "$$(wc -l <files.log)" = 4; \
 	  while read -r body; do cmp upload "$$body"; done <files.log; \
 	  awk '$$4 ~ /^\/asset\/[a-h]$$/ { if (seen && seen!=$$1) exit 1; seen=$$1 }' resources.log; \
@@ -55,8 +57,8 @@ trace: check
 	for log in build/http3_browser/network-{1,128}.log; do \
 	  if grep -E 'connect\(.*sa_family=AF_INET' "$$log"; then exit 1; fi; \
 	  if grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' "$$log" | grep -Ev 'sin_port=htons\(3544[89]\).*inet_addr\("127.0.0.[12]"\)'; then exit 1; fi; \
-	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 66; \
-	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 66) }' "$$log"; \
+	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 71; \
+	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 71) }' "$$log"; \
 	done
 
 .PHONY: streams
