@@ -6,6 +6,7 @@ use {system}/time/time_host.omg as clock;
 use {network_navigation}/session.omg as nav;
 use {network_navigation}/browser.omg;
 use {network_hosted_http}/pinning.omg;
+use {network_hosted_http}/rounds.omg;
 use {network_hosted_dnssec}/resolve.omg as dnssec;
 use {network_dns}/wire.omg as dns;
 use {network_dns}/rrset.omg;
@@ -226,6 +227,15 @@ public data Visit [copy] {
     elapsed_ms: u64;
 }
 
+// A reusable authorization lasts no longer than the selected signed
+// answer. The effective deadline also includes time spent in validation.
+public data Lease [copy] {
+    visit: Visit;
+    ttl_seconds: u32;
+    deadline_ms: u64;
+    goaway: bool8;
+}
+
 // Worker entry point. Preflight all URLs and grants, submit A and AAAA
 // together if allowed and pin one exact match for this private pool.
 public machine watch<State, const Active: |dnssec|::Controller<State>::active>(
@@ -246,7 +256,7 @@ public machine watch<State, const Active: |dnssec|::Controller<State>::active>(
 {
     let start: u64 = now();
     let deadline: u64 = start +| (timeout_ms as u64);
-    mutable result: Visit = blocks? authorize::<State, Active>(
+    let decision: Lease = blocks? authorize::<State, Active>(
         mode,
         app,
         credentials,
@@ -261,6 +271,7 @@ public machine watch<State, const Active: |dnssec|::Controller<State>::active>(
         false,
         deadline
     );
+    mutable result: Visit = decision.visit;
     let remaining: u64 = deadline -| now();
     let ca_length: u64 = settings.origin_ca_length;
     result.outcome = match {
@@ -297,7 +308,7 @@ machine authorize<State, const Active: |dnssec|::Controller<State>::active>(
     state: @mutable State,
     extended_roots: bool8,
     deadline: u64
-) -> Visit
+) -> Lease
     blocks?
     terminates?
 {
@@ -337,6 +348,7 @@ machine authorize<State, const Active: |dnssec|::Controller<State>::active>(
         Active>(@settings.resolver, resolver_grant, @jobs[0].page.target.host [..host_length], families.ipv4, families.ipv6, budget as u32, state)
     };
     mutable result: Visit;
+    mutable ttl_seconds: u32;
     result.dns_ms = now() -| dns_start;
     result.validation = answers.outcome;
     let peer_index: u64 = match answers.outcome == |dnssec|::SECURE {
@@ -352,8 +364,134 @@ machine authorize<State, const Active: |dnssec|::Controller<State>::active>(
         peer_index >= peers.length -> |nav|::REFUSED,
         _ -> {
             result.selected = peers[peer_index];
+            ttl_seconds = match result.selected.family == 4 {
+                true -> answers.ipv4.ttl,
+                false -> answers.ipv6.ttl
+            };
             |nav|::OK
         }
     };
-    result
+    let expires: u64 = dns_start +| ((ttl_seconds as u64) * 1000);
+    let limit: u64 = match {
+        ttl_seconds == 0 -> 0,
+        expires < deadline -> expires,
+        _ -> deadline
+    };
+    Lease {
+        visit: result,
+        ttl_seconds: ttl_seconds,
+        deadline_ms: limit,
+        ..
+    }
+}
+
+machine lease<Controller, const Active: |dnssec|::Controller<Controller>::active>(
+    app: @mutable |browser|::Browser,
+    credentials: u8,
+    partition: u64,
+    origin_grant: @[u8],
+    settings: @Settings,
+    resolver_grant: @[u8],
+    peers: @[|race|::Candidate],
+    timeout_ms: u32,
+    maximum: u64,
+    slots: @mutable [|nav|::Resource],
+    initial: u64,
+    controller: @mutable Controller,
+    extended_roots: bool8,
+    start: u64
+) -> Lease
+    blocks?
+    terminates?
+{
+    mutable decision: Lease = match initial > 0 && initial <= slots.length && slots.length <= 8 && initial <= maximum && maximum <= 1024 {
+        false -> Lease {
+                visit: Visit { outcome: |nav|::REFUSED, validation: |dnssec|::REFUSED, .. },
+                ..
+            },
+        true -> blocks? authorize::<Controller,
+        Active>(
+            Mode::Pages {},
+            app,
+            credentials,
+            partition,
+            origin_grant,
+            settings,
+            resolver_grant,
+            peers,
+            timeout_ms,
+            @mutable slots[..initial],
+            controller,
+            extended_roots,
+            start +| (timeout_ms as u64)
+        )
+    };
+    decision.visit.outcome = match {
+        decision.visit.outcome != |nav|::OK -> decision.visit.outcome,
+        decision.ttl_seconds == 0 -> |nav|::REFUSED,
+        decision.deadline_ms <= now() -> |nav|::TIMEOUT,
+        _ -> |nav|::OK
+    };
+    decision
+}
+
+// Start from fresh signed answers. Refill receives the page slots, never
+// the controller, selected peer, root settings or native connection.
+public machine serve<Controller, State, const Active: |dnssec|::Controller<Controller>::active, const Refill: |rounds|::Next<State, |nav|::Resource>>(
+    app: @mutable |browser|::Browser,
+    credentials: u8,
+    partition: u64,
+    origin_grant: @[u8],
+    settings: @Settings,
+    resolver_grant: @[u8],
+    peers: @[|race|::Candidate],
+    timeout_ms: u32,
+    maximum: u64,
+    controller: @mutable Controller,
+    state: @mutable State,
+    slots: @mutable [|nav|::Resource],
+    initial: u64
+) -> Lease
+    blocks?
+    terminates?
+{
+    let start: u64 = now();
+    mutable decision: Lease = blocks? lease::<Controller, Active>(
+        app,
+        credentials,
+        partition,
+        origin_grant,
+        settings,
+        resolver_grant,
+        peers,
+        timeout_ms,
+        maximum,
+        slots,
+        initial,
+        controller,
+        false,
+        start
+    );
+    let ca_length: u64 = settings.origin_ca_length;
+    decision.visit.outcome = match {
+        decision.visit.outcome != |nav|::OK -> decision.visit.outcome,
+        ca_length >= 4096 -> |nav|::REFUSED,
+        _ -> blocks? |browser|::serve_until::<State,
+        Refill>(
+            app,
+            credentials,
+            |pinning|::Destination::Pinned { endpoint: decision.visit.selected },
+            partition,
+            origin_grant,
+            @settings.origin_ca[..ca_length],
+            timeout_ms,
+            decision.deadline_ms,
+            maximum,
+            state,
+            slots,
+            initial
+        )
+    };
+    decision.visit.elapsed_ms = now() -| start;
+    decision
 }

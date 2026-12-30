@@ -65,6 +65,6 @@ validated NXDOMAIN, invalid grants, replacement origin trust, a
 certificate for the alias target only, an excluded endpoint with a
 valid certificate, streaming cancellation and both address families.
 The test compares all DNS questions and nginx requests, then checks
-all 34 connections and matching closes, including the [validated browser
+all 42 connections and matching closes, including the [validated browser
 pool](../validated_navigation/) on HTTP/2. The combined test also requires
 the browser dependencies for IDNA and public suffixes.
