@@ -80,6 +80,16 @@ public machine run(
         visits.page
     ];
     |costs|::log(gate, "Network resource waits", @counters);
+    let reads: [u64; 7] = [
+        asset.deferred,
+        asset.resumed,
+        asset.timed_out,
+        page.deferred,
+        page.resumed,
+        page.timed_out,
+        visits.waiting
+    ];
+    |costs|::log(gate, "Network resource reads", @reads);
     |streams|::revoke(@mutable asset, @mutable session.broker, @mutable session.link.service);
     |streams|::revoke(@mutable page, @mutable session.broker, @mutable session.link.service);
     let loaded: bool8 = retired(@asset) && asset.last.written == 96 && asset.last.read > 8192 && asset.last.cancelled == 0;
@@ -99,14 +109,38 @@ public machine run(
 machine retired(
     endpoint: @|streams|::Endpoint
 ) -> bool8 {
-    endpoint.attempts == 1 && endpoint.closes == 1 && endpoint.rejected == 0 && endpoint.dropped == 0 && endpoint.last.high_water == 1 && endpoint.last.active == 0
+    endpoint.pending.flow == 0 && endpoint.abandoned == 0 && endpoint.deferred == endpoint.resumed +| endpoint.timed_out && endpoint.attempts == 1
+        && endpoint.closes == 1 && endpoint.rejected == 0 && endpoint.dropped == 0 && endpoint.last.high_water == 1 && endpoint.last.active == 0
 }
 
 data Visits {
     turns: u64;
     both: u64;
+    waiting: u64;
     asset: u64;
     page: u64;
+}
+
+machine replies(
+    endpoint: @|streams|::Endpoint
+) -> u64 {
+    endpoint.resumed +| endpoint.timed_out
+}
+
+// A failed step retires that endpoint. Keep serving the other owner.
+// The final account checks still report the failed session.
+machine visit(
+    gate: @|kernel|::Gate,
+    session: @mutable |broker|::Session,
+    endpoint: @mutable |streams|::Endpoint,
+    sequence: u32,
+    tick: u64,
+    now: u64
+) -> bool8
+    blocks?
+{
+    let ok: bool8 = !endpoint.active || (blocks? |streams|::step(gate, endpoint, @mutable session.broker, @mutable session.link.service, sequence, tick, now));
+    ok || !endpoint.active
 }
 
 machine drive(
@@ -131,24 +165,16 @@ machine drive(
     let asset_commands: u64 = asset.requests;
     let page_commands: u64 = page.requests;
     let together: bool8 = asset.flow != 0 && page.flow != 0;
-    let first: bool8 = live && (!asset.active || (blocks? |streams|::step(
-        gate,
-        asset,
-        @mutable session.broker,
-        @mutable session.link.service,
-        0x33000000,
-        tick,
-        now
-    )));
-    let second: bool8 = first && (!page.active || (blocks? |streams|::step(
-        gate,
-        page,
-        @mutable session.broker,
-        @mutable session.link.service,
-        0x44000000,
-        tick,
-        now
-    )));
+    let prior: u64 = replies(asset) +| replies(page);
+    let first: bool8 = live && (blocks? visit(gate, session, asset, 0x33000000, tick, now));
+    let second: bool8 = first && (blocks? visit(gate, session, page, 0x44000000, tick, now));
+    let answered: bool8 = prior != replies(asset) +| replies(page);
+    match asset.pending.flow != 0 && page.pending.flow != 0 {
+        true -> {
+            visits.waiting = visits.waiting +| 1;
+        },
+        false -> {}
+    };
     mutable frame: |frame|::Frame;
     let done: bool8 = !asset.active && !page.active;
     let healthy: bool8 = second && (done || (blocks? |pump|::output(gate, device, @mutable session.link, @mutable frame, now)));
@@ -163,7 +189,7 @@ machine drive(
     };
     // A received frame, transmitted frame or accepted command can make
     // more work ready. Otherwise sleep until either channel or one tick.
-    let work: bool8 = incoming.received || frame.size > 0 || asset.requests != asset_commands || page.requests != page_commands;
+    let work: bool8 = answered || incoming.received || frame.size > 0 || asset.requests != asset_commands || page.requests != page_commands;
     let next: bool8 = healthy && (
         done || work || (
             blocks? |idle|::pause(
