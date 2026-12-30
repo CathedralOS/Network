@@ -34,6 +34,19 @@ For authenticated HTTPS with system libraries see [hosted HTTP](../../hosted/htt
    server announcing close or a final GET requires EOF before body
    delivery. Release the transport after any terminal response or error.
 
+When a response determines how many resources remain, call
+`close_after_next` between exchanges to reduce the remaining budget
+to one. This marks the next accepted GET as final and preserves the
+restriction across local denials. It cannot reopen a retired session.
+
+To validate a representation before copying it to the application,
+use `receive_as(session, bytes, eof, expected, body)` on every response
+prefix. A nonempty `expected` such as `text/html` requires a single
+Content-Type field matching the bare type and subtype without parameters.
+Only the two tokens compare case-insensitively. A parameter on either
+the expectation or the response, duplicate fields or an absent field yield `Unsupported` and retire the session. Empty `expected`
+keeps the default behavior.
+
 ## Bounds
 
 The [framer](../../protocols/http/) handles split headers, fixed lengths,

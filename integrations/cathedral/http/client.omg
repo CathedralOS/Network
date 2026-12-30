@@ -41,8 +41,7 @@ public machine cancel(
     blocks? |streams|::close(gate, @mutable session.stream)
 }
 
-// The request and response share one scratch buffer. Only Received
-// authorizes the returned body prefix. Denied does not spend a request.
+// Only Received authorizes the returned body prefix. Denied does not spend a request.
 public machine get(
     gate: @|kernel|::Gate,
     session: @mutable Session,
@@ -51,7 +50,12 @@ public machine get(
 ) -> |http|::Outcome
     blocks?
 {
-    blocks? request(gate, session, address, body, false)
+    let sent: |http|::Outcome = blocks? begin(gate, session, address);
+    let result: |http|::Outcome = match sent {
+        |http|::Outcome::Send { .. } -> blocks? finish(gate, session, "", body, false),
+        other -> other
+    };
+    result
 }
 
 // Opt into deferred reads for this response. The preflight probe on a
@@ -64,46 +68,84 @@ public machine get_when_ready(
 ) -> |http|::Outcome
     blocks?
 {
-    blocks? request(gate, session, address, body, true)
+    let sent: |http|::Outcome = blocks? begin(gate, session, address);
+    let result: |http|::Outcome = match sent {
+        |http|::Outcome::Send { .. } -> blocks? finish(gate, session, "", body, true),
+        other -> other
+    };
+    result
 }
 
-machine request(
+// Send confirms that the complete request has reached the stream.
+// The caller can withhold reads, finish the exchange or cancel it.
+public machine begin(
     gate: @|kernel|::Gate,
     session: @mutable Session,
-    address: @[u8],
+    address: @[u8]
+) -> |http|::Outcome
+    blocks?
+{
+    mutable bytes: [u8; 4608];
+    let result: |http|::Outcome = match |http|::get(@mutable session.requests, address, @mutable bytes[..]) {
+        |http|::Outcome::Send { length } -> {
+            let ready: bool8 = session.stream.number == 0 || (blocks? quiet(gate, @mutable session.stream));
+            let written: bool8 = ready && length <= 4608 && (blocks? send(gate, @mutable session.stream, @bytes[..length], 4096));
+            match written {
+                true -> |http|::Outcome::Send { length: length },
+                false -> {
+                    let failure: |http|::Outcome = failed(gate, @session.stream);
+                    _ = blocks? cancel(gate, session);
+                    failure
+                }
+            }
+        },
+        other -> other
+    };
+    result
+}
+
+public machine finish_when_ready(
+    gate: @|kernel|::Gate,
+    session: @mutable Session,
+    expected: @[u8],
+    body: @mutable [u8]
+) -> |http|::Outcome
+    blocks?
+{
+    blocks? finish(gate, session, expected, body, true)
+}
+
+machine finish(
+    gate: @|kernel|::Gate,
+    session: @mutable Session,
+    expected: @[u8],
     body: @mutable [u8],
     defer_reads: bool8
 ) -> |http|::Outcome
     blocks?
 {
-    mutable scratch: [u8; 16384];
-    let result: |http|::Outcome = match |http|::get(@mutable session.requests, address, @mutable scratch[..]) {
-        |http|::Outcome::Send { length } -> {
-            let ready: bool8 = session.stream.number == 0 || (blocks? quiet(gate, @mutable session.stream));
-            let written: bool8 = ready && length <= 16384 && (blocks? send(gate, @mutable session.stream, @scratch[..length], 4096));
-            let received: |http|::Outcome = match written {
-                true -> blocks? receive(gate, session, @mutable scratch, 0, body, defer_reads, 4096),
+    mutable bytes: [u8; 16384];
+    let pending: bool8 = session.requests.pending && !session.requests.closed;
+    let received: |http|::Outcome = match {
+        session.requests.closed -> |http|::Outcome::Closed,
+        !pending -> |http|::Outcome::Invalid,
+        _ -> blocks? receive(gate, session, @mutable bytes, 0, expected, body, defer_reads, 4096)
+    };
+    let result: |http|::Outcome = match received {
+        |http|::Outcome::Received { reusable,.. } -> {
+            let clean: bool8 = reusable || (blocks? shutdown(gate, @mutable session.stream, false, 4096));
+            match clean {
+                true -> received,
                 false -> failed(gate, @session.stream)
-            };
-            match received {
-                |http|::Outcome::Received { reusable,.. } -> {
-                    let clean: bool8 = reusable || (blocks? shutdown(gate, @mutable session.stream, false, 4096));
-                    match clean {
-                        true -> received,
-                        false -> {
-                            let failure: |http|::Outcome = failed(gate, @session.stream);
-                            _ = blocks? cancel(gate, session);
-                            failure
-                        }
-                    }
-                },
-                _ -> {
-                    _ = blocks? cancel(gate, session);
-                    received
-                }
             }
         },
         other -> other
+    };
+    match pending && !(result in |http|::Outcome::Received) {
+        true -> {
+            _ = blocks? cancel(gate, session);
+        },
+        false -> {}
     };
     result
 }
@@ -179,6 +221,7 @@ machine receive(
     session: @mutable Session,
     bytes: @mutable [u8; 16384],
     size: u64,
+    expected: @[u8],
     body: @mutable [u8],
     defer_reads: bool8,
     fuel: u64
@@ -199,12 +242,12 @@ machine receive(
         read.status in |model|::Status::WouldBlock && (blocks? wait(gate, session.stream.until)) -> |http|::Outcome::More,
         !eof && (!(read.status in |model|::Status::OK) || read.count == 0) -> failed(gate, @session.stream),
         end > 16384 -> |http|::Outcome::Limit,
-        _ -> |http|::receive(@mutable session.requests, @bytes[..end], eof, body)
+        _ -> |http|::receive_as(@mutable session.requests, @bytes[..end], eof, expected, body)
     };
     transition {
         !(result in |http|::Outcome::More) -> result,
         eof || fuel == 0 -> |http|::Outcome::Limit,
-        _ -> blocks? receive(gate, session, bytes, end, body, defer_reads, fuel - 1)
+        _ -> blocks? receive(gate, session, bytes, end, expected, body, defer_reads, fuel - 1)
     }
 }
 
