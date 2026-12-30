@@ -58,7 +58,9 @@ Access-Control-Request-Headers from `names.bytes[..names.length]`.
 The latter is lowercased and sorted.
 
 Call `cors.preflight(@plan, status, response_fields, now)` with the
-complete final OPTIONS field section in the same CRLF format. Require
+complete final OPTIONS field section in the same CRLF format. Both
+allow lists must parse even when the request needs no explicit method
+or field match. A malformed list cannot authorize the request. Require
 `permit.allowed` for this operation. A permit with zero lifetime can
 satisfy its current request. Cache it only through the exclusive expiry.
 Use monotonic seconds for both calls. The default lifetime is five
@@ -100,3 +102,8 @@ are conservatively refused. Exposure names are limited to 64 bytes.
 Run `make check-clients/cors` for native/Psi comparisons. The
 [tests](tests.omg) cover request modes, unsafe names, byte limits,
 opaque and tainted origins, credentials, preflights, expiry and exposure.
+
+Use `make -f tests/cors/Makefile fetch` to run the [offline Fetch
+comparisons](../../tests/cors/fetch/). They cover request fields,
+preflight syntax and response exposure against selected Web Platform
+Tests and Chromium byte observations.

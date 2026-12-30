@@ -66,7 +66,8 @@ make -f tests/peers/Makefile
 | `make -f tests/browser_stream/Makefile trace` | nginx HTTP/2 checks IDNA, HSTS, credentials, POST Origin, WebDAV PUT, a gzip stream, cancellation and no replay on 307 or 421. |
 | `make -f tests/wss_browser/Makefile trace` | nginx and websocketd verify HTTPS and WSS credential sharing, HSTS, cookie omission, rejected upgrades, sibling origin isolation and nine closed TCP connections. |
 | `make -f tests/wss/Makefile` | websocketd over TLS checks echo, cancellation, trust isolation and close. |
-| `make -f tests/cors/Makefile trace` | nginx logs preflights, exact pinned and system requests, withheld source cookies and a destination-selected cookie. Compare both logs and 26 socket closes. |
+| `make -f tests/cors/Makefile fetch` | [Offline Fetch checks](../tests/cors/fetch/) compare selected WPT assertions and 1,024 Chromium field decisions in native and Psi tests. |
+| `make -f tests/cors/Makefile trace` | nginx logs preflights, exact pinned and system requests, withheld source cookies and a destination-selected cookie. Compare both logs and 27 socket closes. |
 | `make -f tests/strict/Makefile` | nginx and process-local libnss-wrapper check HSTS upgrades on redirects and subdomains, TLS trust isolation, expiry, cache behavior and rejected redirect and 304 metadata. |
 | `make -f tests/hsts/Makefile` | curl and Omega learn from the same TLS response and upgrade a child domain. |
 | `make -f tests/websocket/Makefile` | websocketd independently checks the upgrade, fragmented echo, ping and shutdown. |
