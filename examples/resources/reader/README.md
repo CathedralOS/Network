@@ -111,9 +111,9 @@ make -f examples/cathedral/Makefile tap GUEST=resources SEPARATE_READER=1 IP_VER
 | `reader-altered` | Refuses the last byte changed from `e` to `X` | Finishes all three requests | 4 |
 | `encoded` | Verifies 8192 bytes | Rejects unsupported content coding | 26 |
 
-On Network `38ee98f7ae4dbe959de05515b18ea68190774d97` both families passed
-125 native/Psi comparisons each and all six boots. The reader ELF
-was 89,456 bytes and the supervisor/provider ELF was 494,960 bytes.
+On Network `b22e486034d99a0a032464e42d60b5ffd8536691` both families passed
+132 native/Psi comparisons each and all six boots. The reader ELF
+was 93,552 bytes and the supervisor/provider ELF was 503,152 bytes.
 All 119 exported files matched the corresponding dependency digests.
 The worker reports acceptance or refusal on serial. Resource cost
 records belong to the supervisor and provider in this profile.
