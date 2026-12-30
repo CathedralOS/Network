@@ -86,7 +86,8 @@ leaves time for the third reply. Scheduling can delay probes.
   close. No application data went to the silent connection.
 
 Run the two commands below with `IDLE=1` appended. The profile also
-needs `setsid` and `iptables` or `ip6tables` inside the namespace. Set
+needs `unshare` with PID namespaces to retire waiting Linux children
+and `iptables` or `ip6tables` inside the network namespace. Set
 `IP6TABLES=ip6tables-nft` if needed. See `streams/drops.log` for counters.
 The replay checks the packet sequence. Only live checks can establish
 why packets disappeared, the result delivered to the client, and the
