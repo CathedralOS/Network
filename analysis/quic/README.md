@@ -79,3 +79,19 @@ and elapsed times even after Retry. Adjacent client Initials contribute
 one gap when both times are known and nondecreasing. Gaps include zero
 for simultaneous observations. Counters saturate and the report records
 any byte or header count overflow.
+
+## Retain first-flight packets
+
+Start with a zeroed [Flight](flight.omg) per selected attempt. Feed
+`flight.retain` the original packet number, direction and type of each
+linked long header. It records up to 64 distinct datagrams. Coalesced
+headers point to a single packet. The first linked server Handshake or
+version list closes the selection. A Retry remains provisional through
+end of input, since another client Initial can follow it.
+
+Use `connection.candidates` on a conflicting or ambiguous observation
+with the **same** remaining bytes and header passed to `observe`. Call
+`flight.dispute` for each possibly affected attempt. Never assign such
+a packet based on the tuple alone. Also dispute linked datagrams clipped
+by capture. Check `flight.status` after processing the full input. Only
+`Complete` and `Retry` can be saved by the [capture adapter](../../tools/inspect/guides/quic.md#save-the-first-flight).

@@ -889,6 +889,14 @@ connection ID bytes and lengths, Initial token length and encoded packet
 lengths. Reports omit ID and token values. No key log or decryption is
 used. Nothing in a short header establishes connection continuity here.
 
+Run `make -f tests/differential/Makefile quic-evidence` to compare
+complete first-flight datagrams against `editcap`. The header reader
+selects each attempt through its first server Handshake. Separate
+short-only handoff paths stay out of the export. The
+[synthetic cases](joins-quic.awk) also check a coalesced short suffix,
+clipped datagrams, ID conflicts on one of two interleaved attempts,
+multiple DNS answers, version ambiguity and exhaustion of the packet list.
+
 The recording contains 357 packets, with zero drops reported by tcpdump.
 It used a fresh Linux network namespace with only loopback, disposable
 certificates and synthetic requests for `fixture.test`. To reproduce
