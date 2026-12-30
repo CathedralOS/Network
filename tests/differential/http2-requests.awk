@@ -10,6 +10,22 @@ BEGIN {
     settings = frame(4, 0, 0, "")
     preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
     get = octet(130) octet(134)
+    if (scenario == "methods") {
+        connect(1)
+        first = get literal(1, "service.test") literal(4, "/missing?key=secret")
+        post = octet(131) octet(134) octet(191) octet(132)
+        put = literal(2, "PUT") octet(134) octet(192) octet(132)
+        write_packet(1, 0, 24, preface settings frame(1, 5, 1, first) frame(1, 5, 3, post) frame(1, 5, 5, put))
+        # 103 is informational. Reset 3 before a final response, but
+        # cancel 5 after a 200. Terminate stream 1 on DATA after 404.
+        write_packet(1, 1, 24, settings frame(1, 4, 1, literal(8, "103")))
+        write_packet(1, 1, 24, frame(1, 4, 1, octet(141)) frame(1, 4, 5, octet(136)))
+        write_packet(1, 1, 24, frame(3, 0, 3, be32(8)) frame(0, 1, 1, "missing"))
+        write_packet(1, 0, 24, frame(3, 0, 5, be32(8)))
+        write_packet(1, 0, 17, "")
+        write_packet(1, 1, 17, "")
+        exit
+    }
     # Reuse authority and path at dynamic table indices 63 and 62.
     indexed = get octet(191) octet(190)
     for (flow = 1; flow <= 3; ++flow) {
