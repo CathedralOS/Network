@@ -306,8 +306,7 @@ within one group.
 The pool closes before return, including after a timeout. The provider
 can cancel a stalled response. Native setup and synchronous policy code
 can outlast the budget. A failed group is unusable, though completed
-reads can update cache and profile state. Use the existing
-`resources_until` adapter for a separate absolute authorization deadline.
+reads can update cache and profile state.
 
 [The HTTP/2 comparison](../../tests/pinned_pool/cache.omg) repeats the
 same 23 requests covering cold loads, revalidation, eviction and sign-in
@@ -316,6 +315,12 @@ changes. They used 23 separate connections with `cached` and 13 with
 [IPv6 HTTP/1.1 test](../../tests/pinned_pool/conditions.omg) also checks
 a local hit between an ETag validation and a Last-Modified replacement,
 plus a stalled response and an unsent sibling.
+
+Use `cache_pool.resources_until` with an additional absolute deadline
+in Linux monotonic milliseconds immediately after the timeout argument.
+It bounds preflight and every stream in the group. For a signed address,
+use the [validated group](../validated_navigation/README.md#load-cached-resources-for-that-page)
+to verify the address and erase all partial results on failure.
 
 ## Private same-origin subresources
 

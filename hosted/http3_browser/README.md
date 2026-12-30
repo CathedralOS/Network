@@ -233,6 +233,12 @@ GOAWAY preventing another GET stops delivery. Prior responses can still
 update the profile. The connection closes before return. There is no
 implicit TCP retry, automatic alternative or new address selection.
 
+Use `cache_pool.resources_until` with an additional absolute deadline
+in Linux monotonic milliseconds immediately after the timeout argument.
+It bounds preflight and every stream in the group. For a signed address,
+use the [validated group](../validated_navigation/README.md#load-cached-resources-for-that-page)
+to verify the address and erase all partial results on failure.
+
 ## Private same-origin subresources
 
 Use the active direct page grant and pass its credential mode before

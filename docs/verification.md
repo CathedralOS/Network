@@ -121,8 +121,8 @@ Use trusted dependencies and keep the test peers isolated.
   GLib and OpenSSL 3. Run `make -f tests/dnssec/Makefile trace` with
   strace to check 29 socket lifetimes including validation failures.
 - [Validated HTTPS](../hosted/validated_https/) also needs nginx. Run
-  `make -f tests/validated_https/Makefile trace quic-trace` to check 44
-  TCP socket lifetimes and another 17 resolver and QUIC sockets. Check
+  `make -f tests/validated_https/Makefile trace quic-trace` to check 83
+  TCP socket lifetimes and another 52 resolver and QUIC sockets. Check
   [pool expiry](../hosted/validated_navigation/) during a callback, a
   short CNAME lifetime and refusal of a mixed valid and bogus address set.
 - [HTTP/3 browser navigation](../tests/http3_browser/) uses nginx QUIC.
