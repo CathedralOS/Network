@@ -76,3 +76,24 @@ The HTTPS suite checks two successful HTTP/2 jobs on one connection, a
 65537-byte overflow and an invalid path in one group. An independent
 HTTP/1.1 peer stalls on a named pipe to test cancellation. A verbose
 nghttpd run on Linux showed streams 1, 3 and 5 on one connection.
+
+## Cookie and cache integration
+
+`exchange` accepts the same first five inputs as get, then a selected
+Cookie field value, a conditional validator, a boolean selecting
+If-None-Match (true) or If-Modified-Since (false), a mutable Fields and a
+mutable body. Empty inputs omit their respective fields. Supply printable
+ASCII only, at most 4096 bytes for Cookie and 256 for the validator. Use
+a trusted policy engine to select fresh values for each destination, site
+and credentials mode, including after a redirect. Do not log the blocks.
+
+On OK, fields.request and fields.response preserve individual field values
+exposed by the provider, including separate Set-Cookie lines. Use fields
+through count and bytes through length. Each field occupies
+`[start..name_end]` and `[value_start..end]` (half-open) in a block of
+CRLF-terminated lines. These are provider-normalized values, not the
+original compressed HTTP/2 representation. The synchronous APIs enforce
+64 fields per block, 16 KiB per block, 2048 bytes per name and 4096 per
+value, in addition to the special Location and Content-Type limits.
+On refusal or failure discard all fields and body bytes, including
+previously written prefixes. Batch jobs have separate metadata limits.
