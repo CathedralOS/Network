@@ -16,7 +16,8 @@ addresses while another has an unread, empty datagram. The
 [SNTP worker](sntp/) checks a clock reply and refuses a leap alarm
 while the resolver keeps its own channel. The [Chat application](chat/)
 edits a refused draft and rejects malformed datagrams on two private
-channels.
+channels. Run [Chat alongside an HTTP reader](workers/) to cancel a
+waiting UDP task partway through a download and verify both grants close.
 
 For a real application protocol, the [MQTT 5 guest](mqtt/) completes
 crossed QoS 2 exchanges while another subscription fills a receive
