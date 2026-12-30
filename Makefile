@@ -1,5 +1,7 @@
 OMEGA ?= omega
 RUN = timeout 120 $(OMEGA) build
+# Keep large inspector modes within a six MiB Linux process stack.
+SMALL_STACK = ulimit -s 6144 && timeout 10 build/inspect/inspect
 PACKAGES = core/internet protocols/ethernet protocols/arp protocols/ipv4 protocols/ipv6 \
            protocols/icmp protocols/udp protocols/dhcp protocols/dns protocols/tcp \
            endpoints/tcp protocols/http protocols/tls protocols/websocket clients/dhcp clients/dns clients/cache \
@@ -47,9 +49,9 @@ inspect:
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --tsv udp.src_port,dns.answer.ttl --where 'ipv4.src=192.0.2.0/24 && frame.contains=6578616d706c65 && dns.answer.ttl>=300' </dev/null >build/answer.tsv
 	printf 'packet\tudp.src_port\tdns.answer.ttl\n2\t53\t300\n' | cmp - build/answer.tsv
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --where 'udp.src_port=53 || unknown' </dev/null 2>/dev/null ; test $$? = 2
-	timeout 10 build/inspect/inspect tests/replay/dns.pcap --conversations </dev/null >build/conversations.jsonl
+	$(SMALL_STACK) tests/replay/dns.pcap --conversations </dev/null >build/conversations.jsonl
 	grep -Fq '"conversations":1,"skipped_packets":0,"limited_packets":0' build/conversations.jsonl
-	timeout 10 build/inspect/inspect tests/replay/dns.pcap --endpoints --where dns.answer.ttl </dev/null >build/endpoints.jsonl
+	$(SMALL_STACK) tests/replay/dns.pcap --endpoints --where dns.answer.ttl </dev/null >build/endpoints.jsonl
 	grep -Fq '"port":53,"first":2,"last":2,"conversations":1,"sent":{"packets":1,"captured":"88"' build/endpoints.jsonl
 	grep -Fq '"endpoints":2,"conversations":1,"skipped_packets":0,"limited_packets":0' build/endpoints.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --dns --where dns.answer.ttl </dev/null >build/dns-question.jsonl
@@ -72,7 +74,9 @@ inspect:
 	! grep -Fq '"hex"' build/provenance.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl
 	cmp tools/inspect/fixtures/follow.jsonl build/follow.jsonl
-	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-a </dev/null >build/export-a.bin
+	$(SMALL_STACK) tools/inspect/fixtures/objects.pcap --follow 1 --objects </dev/null >build/reduced-objects.jsonl
+	cmp tools/inspect/fixtures/objects.jsonl build/reduced-objects.jsonl
+	$(SMALL_STACK) tools/inspect/fixtures/export.pcap --follow 1 --raw-a </dev/null >build/export-a.bin
 	printf '\000\377AB\n' | cmp - build/export-a.bin
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-b </dev/null >build/export-b.bin
 	printf R | cmp - build/export-b.bin
