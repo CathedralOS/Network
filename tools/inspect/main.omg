@@ -1,654 +1,32 @@
-use views/payloads.omg;
-use views/joins.omg;
-use views/large/sources.omg;
-use views/large/follow.omg as large;
-use views/target.omg as replay;
-use {network_statistics}/frequency_index.omg as expanded;
-use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
-use views/values.omg;
-use {network_statistics}/frequency.omg as freq;
 use expansion.omg;
-use {network_streams}/decode.omg as application;
-use {network_query}/observed.omg as event;
-use views/events.omg;
-use views/annotations.omg;
-use views/full.omg;
 use views/comparison.omg;
-use views/selection.omg;
-use {network_conversations}/observe.omg as conversation;
-use {network_conversations}/listing.omg;
 use views/catalog.omg;
-use views/dns.omg;
-use views/capture.omg;
-use views/endpoints.omg;
-use views/application.omg as app;
-use views/statistics.omg;
-use views/interval.omg;
-use {network_statistics}/interval.omg as bins;
-use {network_statistics}/statistics.omg as stats;
-use {network_query}/projection.omg as proj;
-use {omega}/language/core/collections/byte_observation.omg as obs;
-use {system}/filesystem/filesystem_host.omg as paths;
 use {network_query}/display.omg as query;
 use {omega}/language/core/collections/slice.omg;
-use input.omg;
 use output.omg;
-use views/fragments.omg;
-use views/conversations.omg as conv;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/authority/process_authority.omg as io;
 use {omega}/language/core/process/process_exit.omg as proc;
-use {system}/arguments/arguments.omg as args;
-use {system}/console/stderr.omg;
-use {system}/filesystem/filesystem.omg as fs;
-use {network_pcap}/record.omg as rec;
 use {network_packet}/inspect.omg as packet;
-
-machine fail(
-    message: @[u8],
-    code: i32
-) -> i32
-    reaches |io|::StandardError
-{
-    |stderr|::ErrorConsole::write_line(message);
-    code
-}
-
-machine argument(
-    argument_index: u64,
-    buffer: @mutable [u8]
-) -> u64
-    reaches |io|::ProcessArguments
-{
-    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(argument_index, buffer);
-    transition arg {
-        |args|::ArgumentRead::Ok { length } -> length,
-        |args|::ArgumentRead::End -> MISSING,
-        _ -> 0xffffffffffffffff
-    }
-}
+use command/options.omg;
+use command/diagnostic.omg;
+use command/view.omg;
+use command/selection_options.omg;
+use command/follow.omg;
+use report.omg;
 
 public machine main()
     blocks?
     reaches |expansion|::Decompression + |vm|::OsPageMemory + |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |proc|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     mutable path: [u8; 4096];
-    let length: u64 = argument(1, @mutable path[..]);
+    let length: u64 = |options|::argument(1, @mutable path[..]);
     let code: i32 = match {
-        length == 0 || length > 4096 -> usage(),
+        length == 0 || length > 4096 -> |diagnostic|::usage(),
         _ -> blocks? dispatch(@path[..length])
     };
     |proc|::ProcessExit::exit_process(code)
-}
-
-data View [copy] {
-    case Json;
-    case Tsv;
-    case Values;
-    case Tree;
-    case Stats;
-    case Interval(seconds: u64);
-    case Endpoints;
-    case Conversations;
-    case Dns;
-    case Joins;
-    case Capture;
-    case Metadata;
-    case Reassembly;
-    case Decode(first: u64, port: u16, family: u8, distribution: bool8);
-}
-
-machine run(
-    path: @[u8],
-    field: @[u8],
-    predicate: |query|::Program,
-    view: View,
-    capacity: u64
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable compact: [|expanded|::Cell; 0];
-    let result: i32 = match {
-        view == View::Conversations -> blocks? timed(path, predicate, capacity),
-        capacity == 0 -> blocks? execute(path, field, predicate, view, @mutable compact[..]),
-        capacity >|expanded|::MAX_VALUES -> usage(),
-        _ ->
-            match |pages|::allocate_zeroed::<|expanded|::Cell>(capacity) {
-                |pages|::ZeroedAllocation::Failed -> fail("inspect: cannot allocate value index", 4),
-                |pages|::ZeroedAllocation::Ready { storage } -> {
-                    mutable pages: |pages|::PageBuffer<|expanded|::Cell> = move storage;
-                    let cells: @mutable [|expanded|::Cell] = |pages|::as_mut_slice::<|expanded|::Cell>(@mutable pages);
-                    let code: i32 = match cells.length == capacity {
-                        true -> blocks? execute(path, field, predicate, view, cells),
-                        false -> fail("inspect: invalid value index size", 4)
-                    };
-                    |pages|::release_plain::<|expanded|::Cell>(move pages);
-                    code
-                }
-            }
-    };
-    result
-}
-
-machine execute(
-    path: @[u8],
-    field: @[u8],
-    predicate: |query|::Program,
-    view: View,
-    values_index: @mutable [|expanded|::Cell]
-) -> i32
-    blocks?
-    reaches |vm|::OsPageMemory + |expansion|::Decompression + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable mode: |conv|::Mode;
-    mode.summary = view == View::Conversations;
-    let result: i32 = match view {
-        View::Joins -> blocks? |joins|::run(path, @predicate),
-        View::Decode { first, port, family, distribution } -> {
-            let cols: |proj|::Columns = match distribution {
-                true -> |proj|::frequency(field),
-                false -> |proj|::parse(field, field.length != 0)
-            };
-            match first == 0 {
-                true -> blocks? |events|::run(path, port, family, values_index, @cols, @predicate),
-                false ->
-                    blocks? |large|::report(
-                        path,
-                        |sources|::Request {
-                            first: first,
-                            format: |sources|::Format::Events,
-                            family: family,
-                            ..
-                        },
-                        values_index,
-                        @cols,
-                        @predicate
-                    )
-            }
-        },
-        View::Values -> {
-            mutable scratch: [u8; 0];
-            mutable entries: [|listing|::Cell; 0];
-            mutable assembly: [|fragments|::State; 0];
-            blocks? inspect(path, field, predicate, mode, view, @mutable scratch[..], @mutable entries[..], values_index, @mutable assembly[..])
-        },
-        _ -> blocks? run_mode(path, field, predicate, mode, view)
-    };
-    transition {
-        view == View::Joins && result == 2 -> fail("inspect: joins select by the first TCP packet", 2),
-        view == View::Joins && result == 4 -> fail("inspect: join history or output limit reached", 4),
-        !(view in View::Decode) && view != View::Joins -> result,
-        result == 8 -> fail("inspect: no matching first TCP packet", 8),
-        result == 9 -> fail("inspect: incomplete or conflicting TCP stream", 9),
-        result == 10 -> fail("inspect: incomplete, invalid or unsupported HTTP exchange", 10),
-        result == 2 -> fail("inspect: invalid stream projection or predicate scope", 2),
-        result == 3 -> fail("inspect: cannot read capture", 3),
-        result == 4 -> fail("inspect: stream dissection resource limit reached", 4),
-        result == 5 -> fail("inspect: incomplete, invalid or unsupported capture", 5),
-        result == 6 -> fail("inspect: cannot export result", 6),
-        _ -> result
-    }
-}
-
-machine run_mode(
-    path: @[u8],
-    field: @[u8],
-    predicate: |query|::Program,
-    mode: |conv|::Mode,
-    view: View
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable unused: [u8; 1];
-    blocks? buffered(path, field, predicate, mode, view, @mutable unused[..])
-}
-
-machine buffered(
-    path: @[u8],
-    field: @[u8],
-    predicate: |query|::Program,
-    mode: |conv|::Mode,
-    view: View,
-    scratch: @mutable [u8]
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable no_timing: [|listing|::Cell; 0];
-    mutable compact: [|expanded|::Cell; 0];
-    mutable no_fragments: [|fragments|::State; 0];
-    let code: i32 = match view {
-        View::Reassembly -> blocks? reassembling(path, field, predicate, mode, view, scratch),
-        _ -> blocks? inspect(path, field, predicate, mode, view, scratch, @mutable no_timing[..], @mutable compact[..], @mutable no_fragments[..])
-    };
-    code
-}
-
-// Only the conversation listing needs one clock and handshake per slot.
-// Keep this allocation out of raw follow and HTTP object extraction.
-machine timed(
-    path: @[u8],
-    predicate: |query|::Program,
-    requested: u64
-) -> i32
-    blocks?
-    reaches |vm|::OsPageMemory + |expansion|::Decompression + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    let capacity: u64 = match requested == 0 {
-        true -> |conversation|::CAPACITY,
-        false -> requested
-    };
-    let status: i32 = match capacity <= |listing|::MAX_CAPACITY {
-        false -> usage(),
-        true ->
-            match |pages|::allocate_zeroed::<|listing|::Cell>(capacity) {
-                |pages|::ZeroedAllocation::Failed -> fail("inspect: cannot allocate conversation index", 4),
-                |pages|::ZeroedAllocation::Ready { storage } -> {
-                    mutable pages: |pages|::PageBuffer<|listing|::Cell> = move storage;
-                    let entries: @mutable [|listing|::Cell] = |pages|::as_mut_slice::<|listing|::Cell>(@mutable pages);
-                    mutable compact: [|expanded|::Cell; 0];
-                    mutable no_fragments: [|fragments|::State; 0];
-                    mutable scratch: [u8; 0];
-                    mutable mode: |conv|::Mode;
-                    mode.summary = true;
-                    let code: i32 = match entries.length == capacity {
-                        false -> fail("inspect: invalid conversation index size", 4),
-                        true ->
-                            blocks? inspect(
-                                path,
-                                "",
-                                predicate,
-                                mode,
-                                View::Conversations {},
-                                @mutable scratch[..],
-                                entries,
-                                @mutable compact[..],
-                                @mutable no_fragments[..]
-                            )
-                    };
-                    |pages|::release_plain::<|listing|::Cell>(move pages);
-                    code
-                }
-            }
-    };
-    status
-}
-
-// The 32 fragment domains are active only for --reassemble.
-machine reassembling(
-    path: @[u8],
-    field: @[u8],
-    predicate: |query|::Program,
-    mode: |conv|::Mode,
-    view: View,
-    scratch: @mutable [u8]
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable entries: [|listing|::Cell; 0];
-    mutable compact: [|expanded|::Cell; 0];
-    mutable fragments: [|fragments|::State; 1];
-    fragments[0].filtered = predicate.count != 0;
-    blocks? inspect(path, field, predicate, mode, view, scratch, @mutable entries[..], @mutable compact[..], @mutable fragments[..])
-}
-
-machine inspect(
-    path: @[u8],
-    field: @[u8],
-    predicate: |query|::Program,
-    mode: |conv|::Mode,
-    view: View,
-    scratch: @mutable [u8],
-    entries: @mutable [|listing|::Cell],
-    values_index: @mutable [|expanded|::Cell],
-    assembly: @mutable [|fragments|::State]
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    let cols: |proj|::Columns = match view == View::Values {
-        true -> |proj|::frequency(field),
-        false -> |proj|::parse(field, view == View::Tsv)
-    };
-    let status: i32 = match {
-        !cols.valid -> 2,
-        predicate.scope != 0 || cols.scope != 0 -> 14,
-        predicate.flows && view == View::Reassembly -> 13,
-        !|obs|::no_nul(path) -> 3,
-        _ ->
-            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
-                |fs|::OpenResult::Ok { file } -> {
-                    mutable state: State;
-                    state.sessions.mode = mode;
-                    state.predicate = predicate;
-                    state.view = view;
-                    state.series.seconds = match view {
-                        View::Interval { seconds } -> seconds,
-                        _ -> 0
-                    };
-                    state.packet_number = 1;
-                    let code: i32 = match |output|::heading(@mutable state.line, @cols) {
-                        true -> blocks? read_capture(@mutable state, file, @cols, scratch, entries, values_index, assembly),
-                        false -> 6
-                    };
-                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
-                    let result_code: i32 = match closed in |fs|::UnitResult::Ok {
-                        true ->
-                            match code == 0 {
-                                true ->
-                                    match {
-                                        view == View::Endpoints -> |endpoints|::finish(@state.sessions.table, @mutable state.line),
-                                        view == View::Values -> |values|::finish(@state.values, values_index, @cols, @mutable state.line),
-                                        view == View::Stats -> |statistics|::finish(@state.stats, @mutable state.line, 0),
-                                        view in View::Interval -> |interval|::finish(@state.series, @mutable state.line, 0),
-                                        view == View::Reassembly && assembly.length == 0 -> 4,
-                                        view == View::Reassembly ->
-                                            match |fragments|::flush(@mutable assembly[0], @mutable state.line, "eof", 0) {
-                                                true -> 0,
-                                                false -> 6
-                                            },
-                                        _ -> |conv|::finish(@state.sessions, @mutable state.line, scratch, entries)
-                                    },
-                                false -> code
-                            },
-                        false -> 3
-                    };
-                    match result_code == 0 && (state.flow_limit || (view == View::Conversations && predicate.flows && state.sessions.listing.limited != 0)) {
-                        true -> 12,
-                        false -> result_code
-                    }
-                },
-                _ -> 3
-            }
-    };
-    transition status {
-        2 -> fail("inspect: invalid field projection", 2),
-        3 -> fail("inspect: cannot read capture", 3),
-        4 -> fail("inspect: capture resource limit reached", 4),
-        6 -> fail("inspect: cannot export result", 6),
-        8 -> fail("inspect: no TCP conversation with that first packet", 8),
-        10 -> fail("inspect: incomplete, invalid or unsupported HTTP exchange", 10),
-        11 -> fail("inspect: object number outside HTTP catalog", 11),
-        12 -> fail("inspect: flow filter table full, output omits untracked conversations", 4),
-        13 -> fail("inspect: flow filters require original frames and cannot select reassembled packets", 2),
-        15 -> fail("inspect: compressed object requires the optional inspect_decoded build", 15),
-        16 -> fail("inspect: unsupported or conflicting HTTP content coding", 16),
-        17 -> fail("inspect: invalid or incomplete compressed representation", 17),
-        14 -> fail("inspect: stream fields require matching --decode protocol", 2),
-        9 -> fail("inspect: incomplete or conflicting TCP direction, see --follow FIRST", 9),
-        _ -> status
-    }
-}
-
-data State {
-    flow_limit: bool8;
-    view: View;
-    stats: |stats|::Statistics;
-    values: |freq|::Table;
-    series: |bins|::Series;
-    dns: |dns|::State;
-    sessions: |conv|::Sessions;
-    cursor: |input|::Cursor;
-    packet_number: u64;
-    line: |output|::Line;
-    predicate: |query|::Program;
-}
-
-const REFILL: i32 = 7;
-
-// End the 1 MiB input window's lifetime before HTTP object indexing and
-// aggregate output. Both need their own bounded workspaces.
-machine read_capture(
-    state: @mutable State,
-    file: |fs|::File,
-    columns: @|proj|::Columns,
-    scratch: @mutable [u8],
-    entries: @mutable [|listing|::Cell],
-    values_index: @mutable [|expanded|::Cell],
-    assembly: @mutable [|fragments|::State]
-) -> i32
-    blocks?
-    reaches |files|::FilesystemContentRead + |io|::StandardOutput + |io|::StandardError
-{
-    mutable window: |input|::Window;
-    mutable unused: [|conversation|::Table; 0];
-    let first: u64 = state.sessions.mode.first;
-    match first > |conversation|::CAPACITY {
-        true -> {
-            let found: |replay|::Result = blocks? |replay|::lookup(@mutable window, file, first);
-            state.sessions.target = found.selection;
-        },
-        false -> {}
-    };
-    let result: i32 = match state.view != View::Conversations && (state.predicate.flows || columns.flows) {
-        true -> blocks? tracked(state, @mutable window, file, columns, scratch, entries, values_index, assembly),
-        false -> blocks? stream(state, @mutable window, file, columns, scratch, entries, @mutable unused[..], values_index, assembly, 0xffffffffffffffff)
-    };
-    result
-}
-
-// Allocate the predicate index only for a query using flow metadata.
-// Its lifetime ends before any endpoint table or aggregate output exists.
-machine tracked(
-    state: @mutable State,
-    window: @mutable |input|::Window,
-    file: |fs|::File,
-    filter: @|proj|::Columns,
-    scratch: @mutable [u8],
-    entries: @mutable [|listing|::Cell],
-    values_index: @mutable [|expanded|::Cell],
-    assembly: @mutable [|fragments|::State]
-) -> i32
-    blocks?
-    reaches |files|::FilesystemContentRead + |io|::StandardOutput + |io|::StandardError
-{
-    mutable tables: [|conversation|::Table; 1];
-    let code: i32 = blocks? stream(state, window, file, filter, scratch, entries, @mutable tables[..], values_index, assembly, 0xffffffffffffffff);
-    state.flow_limit = tables[0].limited != 0;
-    code
-}
-
-machine stream(
-    state: @mutable State,
-    window: @mutable |input|::Window,
-    file: |fs|::File,
-    filter: @|proj|::Columns,
-    scratch: @mutable [u8],
-    entries: @mutable [|listing|::Cell],
-    tables: @mutable [|conversation|::Table],
-    values_index: @mutable [|expanded|::Cell],
-    assembly: @mutable [|fragments|::State],
-    budget: u64
-) -> i32
-    blocks?
-    reaches |files|::FilesystemContentRead + |io|::StandardOutput + |io|::StandardError
-    terminates by budget
-{
-    let cursor: u64 = |input|::position(@state.cursor);
-    let fetched: i32 = blocks? |input|::refill(window, file, cursor);
-    let buffered: u64 = window.used;
-    let status: i32 = match {
-        fetched != 0 -> fetched,
-        buffered > |input|::CAPACITY -> 4,
-        _ -> {
-            scan(state, @mutable window.bytes[..buffered], filter, window.base, window.eof, scratch, entries, tables, values_index, assembly, buffered)
-        }
-    };
-    transition {
-        status != REFILL -> status,
-        budget == 0 -> 4,
-        _ -> blocks? stream(state, window, file, filter, scratch, entries, tables, values_index, assembly, budget - 1)
-    }
-}
-
-machine scan(
-    state: @mutable State,
-    bytes: @mutable [u8],
-    filter: @|proj|::Columns,
-    base: u64,
-    eof: bool8,
-    scratch: @mutable [u8],
-    entries: @mutable [|listing|::Cell],
-    tables: @mutable [|conversation|::Table],
-    values_index: @mutable [|expanded|::Cell],
-    assembly: @mutable [|fragments|::State],
-    budget: u64
-) -> i32
-    reaches |io|::StandardOutput + |io|::StandardError
-    terminates by budget
-{
-    let before: u64 = |input|::position(@state.cursor);
-    let record: |rec|::Record = |input|::read(@mutable state.cursor, bytes, base);
-    let ok: bool8 = match {
-        (state.view == View::Capture || state.view == View::Metadata) && (record.status == |rec|::Status::Metadata || record.status == |rec|::Status::Packet) -> {
-            let after: u64 = |input|::position(@state.cursor);
-            match {
-                before < base || before >= after || after -| base > bytes.length -> false,
-                state.view == View::Metadata ->
-                    |annotations|::emit(
-                        @mutable state.line,
-                        @state.cursor,
-                        @bytes[before -| base..after -| base],
-                        before,
-                        state.packet_number,
-                        record.status == |rec|::Status::Packet
-                    ),
-                _ ->
-                    |capture|::emit(
-                        tables,
-                        @mutable bytes[before -| base..after -| base],
-                        before,
-                        record,
-                        state.packet_number,
-                        state.cursor.next_generation,
-                        state.cursor.pcapng.little,
-                        @state.predicate
-                    )
-            }
-        },
-        record.status == |rec|::Status::Packet -> {
-            emit(
-                @mutable state.line,
-                bytes,
-                filter,
-                state.packet_number,
-                record,
-                @state.predicate,
-                base,
-                @mutable state.sessions,
-                scratch,
-                entries,
-                tables,
-                values_index,
-                assembly,
-                @mutable state.stats,
-                @mutable state.values,
-                @mutable state.series,
-                @mutable state.dns,
-                state.view
-            )
-        },
-        _ -> true
-    };
-    match record.status == |rec|::Status::Packet {
-        true -> {
-            state.packet_number = state.packet_number +| 1;
-        },
-        false -> {}
-    };
-    transition {
-        !eof && (record.status == |rec|::Status::End || record.status == |rec|::Status::Truncated) -> REFILL,
-        record.status == |rec|::Status::End -> 0,
-        record.status == |rec|::Status::Invalid -> fail("inspect: malformed capture", 5),
-        record.status == |rec|::Status::Truncated -> fail("inspect: incomplete capture", 5),
-        record.status == |rec|::Status::Unsupported -> fail("inspect: unsupported capture format", 5),
-        record.status == |rec|::Status::Limit || budget == 0 -> 4,
-        !ok -> 6,
-        _ -> scan(state, bytes, filter, base, eof, scratch, entries, tables, values_index, assembly, budget - 1)
-    }
-}
-
-machine emit(
-    line: @mutable |output|::Line,
-    bytes: @[u8],
-    filter: @|proj|::Columns,
-    packet_number: u64,
-    record: |rec|::Record,
-    predicate: @|query|::Program,
-    base: u64,
-    sessions: @mutable |conv|::Sessions,
-    scratch: @mutable [u8],
-    entries: @mutable [|listing|::Cell],
-    tables: @mutable [|conversation|::Table],
-    values_index: @mutable [|expanded|::Cell],
-    assembly: @mutable [|fragments|::State],
-    totals: @mutable |stats|::Statistics,
-    values: @mutable |freq|::Table,
-    series: @mutable |bins|::Series,
-    dns: @mutable |dns|::State,
-    view: View
-) -> bool8
-    reaches |io|::StandardOutput
-{
-    let local: u64 = record.offset -| base;
-    let stop: u64 = local +| record.captured;
-    let ok: bool8 = match {
-        record.offset < base || local > stop || stop > bytes.length || stop - local != record.captured -> false,
-        _ -> {
-            let report: |packet|::Report = match view == View::Tree || view == View::Stats {
-                true -> |packet|::inspect_tree(@bytes[local..stop], record.link_type, record.original),
-                false -> |packet|::inspect(@bytes[local..stop], record.link_type, record.original)
-            };
-            mutable context: |query|::Context = |query|::Context { number: packet_number, record: record, .. };
-            let selected: bool8 = view != View::Conversations && view != View::Reassembly && |selection|::prepare(
-                tables,
-                predicate.flows || filter.flows,
-                @mutable context,
-                @report
-            ) && |query|::matches_in(predicate, @report, @bytes[local..stop], @context);
-            match {
-                view == View::Reassembly && assembly.length == 0 -> false,
-                view == View::Reassembly -> |fragments|::observe(@mutable assembly[0], line, packet_number, record, @bytes[local..stop], @report, predicate),
-                view in View::Interval -> |interval|::observe(series, line, record, report.device_index, selected),
-                view == View::Dns -> |dns|::observe(dns, @mutable sessions.table, line, packet_number, record, @bytes[local..stop], @report, selected),
-                view == View::Conversations -> |conv|::record(sessions, entries, @mutable context, @report, @bytes[local..stop], predicate),
-                view == View::Endpoints && !selected -> true,
-                sessions.mode.summary || view == View::Endpoints -> |conv|::add(sessions, line, packet_number, record, @bytes[local..stop], @report, scratch),
-                view == View::Stats -> {
-                    |stats|::observe(totals, record, @report, selected);
-                    true
-                },
-                !selected -> true,
-                filter.tsv && filter.bytes -> |payloads|::row(line, @context, @report, filter, @bytes[local..stop], "", "", @report, false),
-                view == View::Values -> |values|::observe(values, values_index, filter, @context, @report, @report, false),
-                _ -> {
-                    match filter.tsv {
-                        true -> |output|::row(line, @context, @report, filter),
-                        false -> |output|::render(line, packet_number, record, @report, filter)
-                    };
-                    |output|::write_line(line)
-                }
-            }
-        }
-    };
-    ok
-}
-
-const MISSING: u64 = 0xfffffffffffffffe;
-
-machine usage(
-) -> i32
-    reaches |io|::StandardError
-{
-    |stderr|::ErrorConsole::write_line("usage: inspect FILE --conversations [--capacity N] [--where EXPR] (1 to 1048576 conversations)");
-    fail(
-        "usage: inspect --fields | --filters | FILE [FIELD,... | --tsv FIELD,... | --values FIELD [--capacity N] | --tree | --stats | --interval SECONDS | --endpoints | --conversations | --dns | --joins | --capture | --reassemble] [--where EXPR] | FILE --metadata | FILE --decode (tls | http | http2 | dns | mqtt | websocket | sse | proxy) PORT [--tsv FIELD,... | --values FIELD [--capacity N]] [--where EXPR] | FILE --compare OTHER | FILE --follow FIRST [--sequence | --hex | --http | --http2 [--objects | --object N | --decoded N] | --mqtt | --tls | --dns | --raw-a | --raw-b | --large (--decode (tls | http | http2 | dns | mqtt | websocket | sse | proxy) [--tsv FIELD,... | --values FIELD [--capacity N]] [--where EXPR] | --raw-a | --raw-b | [--http2] (--objects | --object N)) | --objects | --object N | --decoded N | --full (--tls | --http2 | --dns | --http | --mqtt)]",
-        2
-    )
 }
 
 machine dispatch(
@@ -658,322 +36,64 @@ machine dispatch(
     reaches |expansion|::Decompression + |vm|::OsPageMemory + |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     mutable field: [u8; 512];
-    let option_length: u64 = argument(2, @mutable field[..]);
+    let option_length: u64 = |options|::argument(2, @mutable field[..]);
     let schema: bool8 = |slice|::bytes_equal(path, "--fields");
     let filters: bool8 = |slice|::bytes_equal(path, "--filters");
     let where: bool8 = option_length <= 512 && |slice|::bytes_equal(@field[..option_length], "--where");
     let code: i32 = match {
-        (schema || filters) && option_length != MISSING -> usage(),
+        (schema || filters) && option_length != |options|::MISSING -> |diagnostic|::usage(),
         filters -> {
             mutable line: |output|::Line;
             match |catalog|::list(@mutable line, 1) {
                 true -> 0,
-                false -> fail("inspect: cannot export filter catalog", 6)
+                false -> |diagnostic|::fail("inspect: cannot export filter catalog", 6)
             }
         },
         schema -> {
             mutable line: |output|::Line;
             list(@mutable line, 1)
         },
-        option_length == MISSING -> blocks? run(path, "", |query|::all(), View::Json, 0),
-        option_length > 512 -> usage(),
-        |slice|::bytes_equal(@field[..option_length], "--hex") -> usage(),
-        |slice|::bytes_equal(@field[..option_length], "--decode") -> blocks? decode(path),
+        option_length == |options|::MISSING -> blocks? |report|::run(path, "", |query|::all(), |view|::View::Json, 0),
+        option_length > 512 -> |diagnostic|::usage(),
+        |slice|::bytes_equal(@field[..option_length], "--decode") -> blocks? |selection_options|::decode(path),
         |slice|::bytes_equal(@field[..option_length], "--compare") -> blocks? compare(path),
-        |slice|::bytes_equal(@field[..option_length], "--metadata") -> blocks? projected(path, "", 3, View::Metadata),
-        |slice|::bytes_equal(@field[..option_length], "--tree") -> blocks? projected(path, "", 3, View::Tree),
-        |slice|::bytes_equal(@field[..option_length], "--stats") -> blocks? projected(path, "", 3, View::Stats),
+        |slice|::bytes_equal(@field[..option_length], "--metadata") -> blocks? |selection_options|::projected(path, "", 3, |view|::View::Metadata),
+        |slice|::bytes_equal(@field[..option_length], "--tree") -> blocks? |selection_options|::projected(path, "", 3, |view|::View::Tree),
+        |slice|::bytes_equal(@field[..option_length], "--stats") -> blocks? |selection_options|::projected(path, "", 3, |view|::View::Stats),
         |slice|::bytes_equal(@field[..option_length], "--interval") -> {
             mutable width: [u8; 20];
-            let length: u64 = argument(3, @mutable width[..]);
+            let length: u64 = |options|::argument(3, @mutable width[..]);
             let seconds: u64 = match length <= 20 {
-                true -> decimal(@width[..length], 0, 0),
+                true -> |options|::decimal(@width[..length], 0, 0),
                 false -> 0
             };
             match seconds > 0 {
-                true -> blocks? projected(path, "", 4, View::Interval { seconds: seconds }),
-                false -> usage()
+                true -> blocks? |selection_options|::projected(path, "", 4, |view|::View::Interval { seconds: seconds }),
+                false -> |diagnostic|::usage()
             }
         },
-        |slice|::bytes_equal(@field[..option_length], "--endpoints") -> blocks? projected(path, "", 3, View::Endpoints),
-        |slice|::bytes_equal(@field[..option_length], "--dns") -> blocks? projected(path, "", 3, View::Dns),
-        |slice|::bytes_equal(@field[..option_length], "--joins") -> blocks? projected(path, "", 3, View::Joins),
-        |slice|::bytes_equal(@field[..option_length], "--capture") -> blocks? projected(path, "", 3, View::Capture),
-        |slice|::bytes_equal(@field[..option_length], "--reassemble") -> blocks? projected(path, "", 3, View::Reassembly),
-        |slice|::bytes_equal(@field[..option_length], "--conversations") -> blocks? projected(path, "", 3, View::Conversations),
-        |slice|::bytes_equal(@field[..option_length], "--follow") -> blocks? follow(path),
-        where -> blocks? filtered(path, "", 3, View::Json, 0),
+        |slice|::bytes_equal(@field[..option_length], "--endpoints") -> blocks? |selection_options|::projected(path, "", 3, |view|::View::Endpoints),
+        |slice|::bytes_equal(@field[..option_length], "--dns") -> blocks? |selection_options|::projected(path, "", 3, |view|::View::Dns),
+        |slice|::bytes_equal(@field[..option_length], "--joins") -> blocks? |selection_options|::projected(path, "", 3, |view|::View::Joins),
+        |slice|::bytes_equal(@field[..option_length], "--capture") -> blocks? |selection_options|::projected(path, "", 3, |view|::View::Capture),
+        |slice|::bytes_equal(@field[..option_length], "--reassemble") -> blocks? |selection_options|::projected(path, "", 3, |view|::View::Reassembly),
+        |slice|::bytes_equal(@field[..option_length], "--conversations") -> blocks? |selection_options|::projected(path, "", 3, |view|::View::Conversations),
+        |slice|::bytes_equal(@field[..option_length], "--follow") -> blocks? |follow|::follow(path),
+        where -> blocks? |selection_options|::filtered(path, "", 3, |view|::View::Json, 0),
         |slice|::bytes_equal(@field[..option_length], "--tsv") || |slice|::bytes_equal(@field[..option_length], "--values") -> {
-            let chosen: View = match option_length == 8 {
-                true -> View::Values,
-                false -> View::Tsv
+            let chosen: |view|::View = match option_length == 8 {
+                true -> |view|::View::Values,
+                false -> |view|::View::Tsv
             };
             mutable list: [u8; 512];
-            let length: u64 = argument(3, @mutable list[..]);
+            let length: u64 = |options|::argument(3, @mutable list[..]);
             match length <= 512 {
-                true -> blocks? projected(path, @list[..length], 4, chosen),
-                false -> usage()
+                true -> blocks? |selection_options|::projected(path, @list[..length], 4, chosen),
+                false -> |diagnostic|::usage()
             }
         },
-        _ -> blocks? projected(path, @field[..option_length], 3, View::Json)
-    };
-    code
-}
-
-machine projected(
-    path: @[u8],
-    field: @[u8],
-    argument_index: u64,
-    view: View
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |vm|::OsPageMemory + |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable flag: [u8; 10];
-    let length: u64 = argument(argument_index, @mutable flag[..]);
-    let code: i32 = match {
-        length == MISSING -> blocks? run(path, field, |query|::all(), view, 0),
-        length == 10 && |slice|::bytes_equal(@flag[..], "--capacity") -> blocks? sized(path, field, argument_index +| 1, view),
-        view != View::Metadata && length == 7 && |slice|::bytes_equal(@flag[..7], "--where") -> blocks? filtered(path, field, argument_index +| 1, view, 0),
-        _ -> usage()
-    };
-    code
-}
-
-machine sized(
-    path: @[u8],
-    field: @[u8],
-    argument_index: u64,
-    view: View
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |vm|::OsPageMemory + |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    let allowed: bool8 = match view {
-        View::Values -> true,
-        View::Conversations -> true,
-        View::Decode { first, port, family, distribution } -> distribution,
-        _ -> false
-    };
-    mutable digits: [u8; 20];
-    let length: u64 = argument(argument_index, @mutable digits[..]);
-    let capacity: u64 = match length <= 20 {
-        true -> decimal(@digits[..length], 0, 0),
-        false -> 0
-    };
-    mutable option: [u8; 7];
-    let size: u64 = argument(argument_index +| 1, @mutable option[..]);
-    let result: i32 = match {
-        !allowed || capacity == 0 || capacity >|expanded|::MAX_VALUES -> usage(),
-        view != View::Conversations && !|proj|::frequency(field).valid -> fail("inspect: invalid field projection", 2),
-        size == MISSING -> blocks? run(path, field, |query|::all(), view, capacity),
-        size == 7 && |slice|::bytes_equal(@option[..], "--where") -> blocks? filtered(path, field, argument_index +| 2, view, capacity),
-        _ -> usage()
-    };
-    result
-}
-
-machine follow(
-    path: @[u8]
-) -> i32
-    blocks?
-    reaches |vm|::OsPageMemory + |expansion|::Decompression + |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable id: [u8; 20];
-    mutable flag: [u8; 10];
-    mutable extra: [u8; 1];
-    let id_length: u64 = argument(3, @mutable id[..]);
-    let flag_length: u64 = argument(4, @mutable flag[..]);
-    mutable option: [u8; 20];
-    let option_length: u64 = argument(5, @mutable option[..]);
-    let rest: u64 = argument(6, @mutable extra[..]);
-    let complete: bool8 = flag_length == 6 && @flag[..6] == "--full";
-    let full_protocol: u8 = match option_length <= 20 {
-        true -> |app|::profile(@option[..option_length]),
-        false -> 0
-    };
-    let list: bool8 = flag_length == 9 && @flag[..9] == "--objects";
-    let sequence: bool8 = flag_length == 10 && @flag[..10] == "--sequence";
-    let decoded: bool8 = flag_length == 9 && @flag[..9] == "--decoded";
-    let object: bool8 = decoded || (flag_length == 8 && @flag[..8] == "--object");
-    let selection: u64 = match option_length <= 20 {
-        true -> decimal(@option[..option_length], 0, 0),
-        false -> 0
-    };
-    let first: u64 = match id_length <= 20 {
-        true -> decimal(@id[..id_length], 0, 0),
-        false -> 0
-    };
-    let hex: bool8 = flag_length == 5 && |slice|::bytes_equal(@flag[..5], "--hex");
-    let raw_a: bool8 = flag_length == 7 && |slice|::bytes_equal(@flag[..7], "--raw-a");
-    let raw_b: bool8 = flag_length == 7 && |slice|::bytes_equal(@flag[..7], "--raw-b");
-    let protocol: u8 = match flag_length <= 7 {
-        true -> |app|::profile(@flag[..flag_length]),
-        false -> 0
-    };
-    let code: i32 = match {
-        first == 0 -> usage(),
-        flag_length == 7 && @flag[..7] == "--large" && option_length <= 20 -> blocks? large_export(path, first, @option[..option_length]),
-        protocol == |application|::HTTP2 && option_length <= 20 -> blocks? http2_objects(path, first, @option[..option_length]),
-        rest != MISSING -> usage(),
-        object && (selection == 0 || selection > 64) -> usage(),
-        complete && |full|::supported(full_protocol) -> blocks? paired(path, first, 0, full_protocol, false, false),
-        complete -> usage(),
-        !object && option_length != MISSING -> usage(),
-        object || list -> blocks? paired(path, first, selection, 0, false, decoded),
-        sequence -> blocks? run_mode(path, "", |query|::all(), |conv|::Mode { summary: true, first: first, sequence: true,.. }, View::Json),
-        raw_a || raw_b -> blocks? export_direction(path, first, raw_b),
-        flag_length != MISSING && !hex && protocol == 0 -> usage(),
-        _ -> blocks? run_mode(path, "", |query|::all(), |conv|::Mode { summary: true, first: first, hex: hex, protocol: protocol,.. }, View::Json)
-    };
-    code
-}
-
-machine large_export(
-    path: @[u8],
-    first: u64,
-    mode: @[u8]
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |io|::ProcessArguments + |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable option: [u8; 10];
-    let length: u64 = argument(6, @mutable option[..]);
-    let result: i32 = match {
-        mode == "--decode" && length <= 10 -> blocks? decode_options(path, first, 0, |event|::resolve(@option[..length]), 7),
-        mode != "--http2" -> blocks? large_mode(path, first, mode, false, 6),
-        length <= 10 -> blocks? large_mode(path, first, @option[..length], true, 7),
-        _ -> usage()
-    };
-    result
-}
-
-machine large_mode(
-    path: @[u8],
-    first: u64,
-    mode: @[u8],
-    http2: bool8,
-    position: u64
-) -> i32
-    blocks?
-    reaches |io|::ProcessArguments + |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable number: [u8; 20];
-    mutable extra: [u8; 1];
-    let length: u64 = argument(position, @mutable number[..]);
-    let rest: u64 = argument(position +| 1, @mutable extra[..]);
-    let selection: u64 = match length <= 20 {
-        true -> decimal(@number[..length], 0, 0),
-        false -> 0
-    };
-    let reverse: bool8 = mode == "--raw-b";
-    let object: bool8 = mode == "--object";
-    let http: bool8 = object || mode == "--objects";
-    let format: |sources|::Format = match {
-        http2 -> |sources|::Format::Http2,
-        http -> |sources|::Format::Http,
-        _ -> |sources|::Format::Raw
-    };
-    let status: i32 = match {
-        http2 && !http -> 2,
-        rest != MISSING || (!object && length != MISSING) -> 2,
-        object && (selection == 0 || selection > 64) -> 2,
-        !http && !reverse && mode != "--raw-a" -> 2,
-        _ -> blocks? |large|::run(path, |sources|::Request { first: first, reverse: reverse, format: format, selection: selection,.. })
-    };
-    transition status {
-        2 -> usage(),
-        3 -> fail("inspect: cannot read capture, --large requires a seekable file", 3),
-        4 -> fail("inspect: capture or stream index limit reached", 4),
-        5 -> fail("inspect: invalid or incomplete capture", 5),
-        6 -> fail("inspect: cannot export result", 6),
-        8 -> fail("inspect: no TCP conversation with that first packet", 8),
-        9 -> fail("inspect: incomplete or conflicting TCP direction, see --follow FIRST", 9),
-        10 -> fail("inspect: incomplete, invalid or unsupported HTTP exchange", 10),
-        11 -> fail("inspect: object number outside HTTP catalog", 11),
-        _ -> status
-    }
-}
-
-machine paired(
-    path: @[u8],
-    first: u64,
-    selection: u64,
-    protocol: u8,
-    http2: bool8,
-    decoded: bool8
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable scratch: [u8; 2359296];
-    let mode: |conv|::Mode = |conv|::Mode {
-        summary: true,
-        first: first,
-        raw: true,
-        paired: true,
-        http2_objects: http2,
-        decoded: decoded,
-        protocol: protocol,
-        selection: selection,
-        ..
-    };
-    blocks? buffered(path, "", |query|::all(), mode, View::Json, @mutable scratch[..])
-}
-
-machine export_direction(
-    path: @[u8],
-    first: u64,
-    reverse: bool8
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    // Keep the 1 MiB payload plus presence map out of other inspector modes.
-    mutable scratch: [u8; 1179648];
-    let mode: |conv|::Mode = |conv|::Mode { summary: true, first: first, raw: true, reverse: reverse, .. };
-    blocks? buffered(path, "", |query|::all(), mode, View::Json, @mutable scratch[..])
-}
-
-machine decimal(
-    text: @[u8],
-    digit_index: u64,
-    value: u64
-) -> u64
-    requires digit_index <= text.length
-    terminates by text.length - digit_index
-{
-    transition {
-        digit_index == text.length -> value,
-        text[digit_index] < 48 || text[digit_index] > 57 -> 0,
-        value > 1844674407370955161 || (value == 1844674407370955161 && text[digit_index] > 53) -> 0,
-        _ -> decimal(text, digit_index + 1, value * 10 + ((text[digit_index] - 48) as u64))
-    }
-}
-
-machine filtered(
-    path: @[u8],
-    field: @[u8],
-    argument_index: u64,
-    view: View,
-    capacity: u64
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |vm|::OsPageMemory + |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable expression: [u8; 1024];
-    mutable extra: [u8; 1];
-    let expression_length: u64 = argument(argument_index, @mutable expression[..]);
-    let rest: u64 = argument(argument_index +| 1, @mutable extra[..]);
-    let code: i32 = match {
-        expression_length > 1024 || rest != MISSING -> usage(),
-        _ -> {
-            let predicate: |query|::Program = |query|::parse(@expression[..expression_length]);
-            match !predicate.valid {
-                true -> fail("inspect: invalid --where predicate (see --filters)", 2),
-                false -> blocks? run(path, field, predicate, view, capacity)
-            }
-        }
+        option_length >= 2 && @field[..2] == "--" -> |diagnostic|::usage(),
+        _ -> blocks? |selection_options|::projected(path, @field[..option_length], 3, |view|::View::Json)
     };
     code
 }
@@ -988,7 +108,7 @@ machine list(
     let include: bool8 = |output|::describe(line, id);
     let ok: bool8 = !include || |output|::write_line(line);
     transition {
-        !ok -> fail("inspect: cannot export field catalog", 6),
+        !ok -> |diagnostic|::fail("inspect: cannot export field catalog", 6),
         id >= |packet|::MAX_FIELD_ID -> 0,
         _ -> list(line, id + 1)
     }
@@ -1002,107 +122,18 @@ machine compare(
 {
     mutable other: [u8; 4096];
     mutable extra: [u8; 1];
-    let path_length: u64 = argument(3, @mutable other[..]);
-    let rest: u64 = argument(4, @mutable extra[..]);
+    let path_length: u64 = |options|::argument(3, @mutable other[..]);
+    let rest: u64 = |options|::argument(4, @mutable extra[..]);
     let status: i32 = match {
-        path_length == 0 || path_length > 4096 || rest != MISSING -> 2,
+        path_length == 0 || path_length > 4096 || rest != |options|::MISSING -> 2,
         _ -> blocks? |comparison|::compare(path, @other[..path_length])
     };
     transition status {
         0 -> 0,
-        2 -> usage(),
-        3 -> fail("inspect: cannot read comparison inputs", 3),
-        4 -> fail("inspect: comparison resource limit reached", 4),
-        6 -> fail("inspect: cannot export comparison", 6),
-        _ -> fail("inspect: incomplete, malformed or unsupported comparison input", 5)
+        2 -> |diagnostic|::usage(),
+        3 -> |diagnostic|::fail("inspect: cannot read comparison inputs", 3),
+        4 -> |diagnostic|::fail("inspect: comparison resource limit reached", 4),
+        6 -> |diagnostic|::fail("inspect: cannot export comparison", 6),
+        _ -> |diagnostic|::fail("inspect: incomplete, malformed or unsupported comparison input", 5)
     }
-}
-
-machine decode(
-    path: @[u8]
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |vm|::OsPageMemory + |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable profile: [u8; 16];
-    mutable port: [u8; 5];
-    let profile_length: u64 = argument(3, @mutable profile[..]);
-    let port_length: u64 = argument(4, @mutable port[..]);
-    let value: u64 = match port_length <= 5 {
-        true -> decimal(@port[..port_length], 0, 0),
-        false -> 0
-    };
-    let family: u8 = match {
-        profile_length > 16 -> 0,
-        _ -> |event|::resolve(@profile[..profile_length])
-    };
-    let code: i32 = match {
-        family == 0 || value == 0 || value > 65535 -> usage(),
-        _ -> blocks? decode_options(path, 0, value as u16, family, 5)
-    };
-    code
-}
-
-machine decode_options(
-    path: @[u8],
-    first: u64,
-    port: u16,
-    family: u8,
-    position: u64
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |vm|::OsPageMemory + |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable option: [u8; 8];
-    let option_length: u64 = argument(position, @mutable option[..]);
-    let code: i32 = match {
-        family == 0 -> usage(),
-        (option_length == 5 && |slice|::bytes_equal(@option[..5], "--tsv")) || (option_length == 8 && |slice|::bytes_equal(@option[..8], "--values")) -> {
-            mutable list: [u8; 512];
-            let length: u64 = argument(position +| 1, @mutable list[..]);
-            match length > 0 && length <= 512 {
-                true ->
-                    blocks? projected(
-                        path,
-                        @list[..length],
-                        position +| 2,
-                        View::Decode {
-                            port: port,
-                            first: first,
-                            family: family,
-                            distribution: option_length == 8
-                        }
-                    ),
-                false -> usage()
-            }
-        },
-        _ -> blocks? projected(path, "", position, View::Decode { port: port, first: first, family: family, distribution: false })
-    };
-    code
-}
-
-machine http2_objects(
-    path: @[u8],
-    first: u64,
-    option: @[u8]
-) -> i32
-    blocks?
-    reaches |expansion|::Decompression + |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
-{
-    mutable digits: [u8; 20];
-    mutable extra: [u8; 1];
-    let digit_count: u64 = argument(6, @mutable digits[..]);
-    let rest: u64 = argument(7, @mutable extra[..]);
-    let object_number: u64 = match digit_count <= 20 {
-        true -> decimal(@digits[..digit_count], 0, 0),
-        false -> 0
-    };
-    let code: i32 = match {
-        rest != MISSING -> usage(),
-        digit_count == MISSING && |slice|::bytes_equal(option, "--objects") -> blocks? paired(path, first, 0, 0, true, false),
-        object_number > 0 && object_number <= 64 && |slice|::bytes_equal(option, "--object") -> blocks? paired(path, first, object_number, 0, true, false),
-        object_number > 0 && object_number <= 64 && |slice|::bytes_equal(option, "--decoded") -> blocks? paired(path, first, object_number, 0, true, true),
-        _ -> usage()
-    };
-    code
 }

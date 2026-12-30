@@ -2,7 +2,8 @@
 
 For command examples start at the [inspector guide](../README.md).
 For a change to the command, start at `dispatch` in [main.omg](../main.omg).
-It recognizes the mode, validates its arguments and chooses a scan.
+It routes [view options](../command/selection_options.omg) and [follow options](../command/follow.omg).
+[Reports](../report.omg) select storage and [packet scans](../packets.omg) handle each record.
 
 | Command or event | First decision | Next owner |
 | --- | --- | --- |

@@ -2,6 +2,10 @@
 inspect:
 	$(RUN) --build-dir build/inspect tools/inspect/build.omg </dev/null
 	timeout 10 build/inspect/inspect --fields </dev/null >build/fields.jsonl
+	# Reject flag typos before even opening the capture.
+	timeout 10 build/inspect/inspect build/no-file.pcap --conversatons </dev/null >build/bad-option.stdout 2>build/bad-option.stderr ; test $$? = 2
+	test ! -s build/bad-option.stdout
+	grep -q '^usage: inspect' build/bad-option.stderr
 	grep -Fq '"name":"dns.answer.ttl"' build/fields.jsonl
 	timeout 10 build/inspect/inspect --filters </dev/null >build/filters.jsonl
 	grep -Fq '"name":"tcp","type":"protocol","bare":true,"operators":[]' build/filters.jsonl

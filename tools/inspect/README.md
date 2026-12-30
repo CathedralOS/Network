@@ -97,9 +97,14 @@ Diagnostics go to standard error. A late error can leave earlier complete lines 
 
 ## Follow the code
 
-Start at [main.omg](main.omg) for command dispatch. The
-[view map](views/README.md) traces each mode from its first decision to
-its output and tests. [Input](input.omg) reads records, the
+Start at [dispatch](main.omg) with the first flag. For example, trace
+`--decode dns 53 --tsv dns.id` through [selection and filters](command/selection_options.omg)
+to [report selection](report.omg). A zero port stops at the argument
+check before opening the capture. A valid port reaches [stream events](views/events.omg).
+The [follow command](command/follow.omg) handles a single TCP conversation.
+[Packet scans](packets.omg) own the read loop and per-record decisions.
+
+The [view map](views/README.md) links each mode to its output and tests. [Input](input.omg) reads records, the
 [packet inspector](../../analysis/packet/) interprets fields and
 [output.omg](output.omg) writes shared JSON Lines and TSV rows.
 [Fixtures](fixtures/) pair synthetic inputs with expected exports.
