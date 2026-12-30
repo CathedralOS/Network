@@ -37,3 +37,14 @@ git-lines:
 	  test "$$rc" = 2; test ! -s $(GIT_LINES)/refused; \
 	done
 	rc=0; timeout 10 $(INSPECT) $(GIT_LINES)/v2.pcap --follow 1 --large --decode resp --tsv resp.length >$(GIT_LINES)/refused 2>/dev/null || rc=$$?; test "$$rc" = 20 && test ! -s $(GIT_LINES)/refused
+
+	timeout 10 $(INSPECT) $(GIT_LINES)/v2.pcap --decode git 19418 --expert | jq -es 'length==1 and .[0].kind=="git_expert_summary" and .[0].findings==0 and .[0].lines==60'
+	LC_ALL=C awk -f $(SRC)/stream-records.awk -f $(SRC)/git/issues.awk >$(GIT_LINES)/errors.pcap
+	timeout 10 $(INSPECT) $(GIT_LINES)/errors.pcap --decode git 38080 --expert --tsv stream.issue,stream.start_in,stream.detail --where 'stream.terminal && stream.from_client=0' | \
+	  tail -n+2 | cmp - <(printf '4\t7\t3\t14\n8\t10\t7\t18\n11\t10\t11\t14\n14\t8\t14\t0\n')
+	timeout 10 $(INSPECT) $(GIT_LINES)/errors.pcap --decode git 38080 --expert --values stream.issue --where stream.partial | \
+	  jq -es '.[0].value=="10" and .[0].rows==2 and .[-1].findings==4 and .[-1].selected==2 and .[-1].partial==3'
+	@for options in '--expert --where git.client' '--expert --tsv tls.record.length' '--where stream.issue' '--expert --where resp.type||stream.partial'; do \
+	  rc=0; timeout 10 $(INSPECT) $(GIT_LINES)/v2.pcap --decode git 19418 $$options >$(GIT_LINES)/refused 2>/dev/null || rc=$$?; \
+	  test "$$rc" = 2; test ! -s $(GIT_LINES)/refused; \
+	done

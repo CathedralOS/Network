@@ -37,6 +37,9 @@ conversations and supports [recent repeats](events.md#check-recent-retransmissio
 These observations cannot prove that a transfer succeeded or that the
 repository contents are valid.
 
+Use [`--expert`](diagnostics.md#locate-a-failed-resp2-command-or-git-packet-line)
+to locate a rejected packet line or a truncated final line at FIN.
+
 For [ordered replay](events.md#replay-complete-resp2-messages-and-git-packet-lines),
 select a complete connection by its first packet. The following query
 finds both pack data lines in packet 80, preserving the original TCP
