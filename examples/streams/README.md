@@ -59,7 +59,8 @@ command, no active sockets and release of broker grants. The clock
 runs at 100 Hz in this guest. The tasks have a 4000-tick budget and
 the host limits each QEMU run to 110 seconds. Scheduling can change
 packet numbers and repetitions. The test requires the two successful
-exchanges to fit completely between zero-window reports.
+exchanges of the default profile to fit completely between zero-window
+reports.
 
 ## Reconnect after a timeout
 
@@ -91,7 +92,11 @@ and `iptables` or `ip6tables` inside the network namespace. Set
 `IP6TABLES=ip6tables-nft` if needed. See `streams/drops.log` for counters.
 The replay checks the packet sequence. Only live checks can establish
 why packets disappeared, the result delivered to the client, and the
-final state of the grants.
+final state of the grants. Linux increases the delay between persist
+checks. The replay requires a repeated zero window during the second
+application's activity and no reopening. It does not require another
+persist check after the last FIN. The live provider verifies the reader
+still has 4096 buffered bytes after the second connection closes.
 
 ## Replay without a device
 
@@ -148,3 +153,23 @@ guest acknowledges packet 56. Both have sequence 2822896939 and ACK 1.
 Replay counts this separately and still requires exactly eight bytes
 per echo in each direction. These measurements are specific to the
 recorded boots.
+
+## Recorded idle boots
+
+[Network b245997](https://github.com/CathedralOS/Network/commit/b24599779b80d6418d1838f9fa5e1a31d8a8053d)
+built both 417136-byte guest executables with the same Cathedral and
+Omega pins above. Each build passed 97 native and Psi comparisons.
+Both bundles booted again with the isolated PID namespace and replay
+checks at Network 4c06886. The captures below come from those runs.
+They use Linux 6.18.64, QEMU 10.0.13 with TCG, socat 1.8.0.3 and
+TShark 4.4.19.
+
+| Capture | Zero-window reports span | Probe frames | Dropped packets / IP bytes | Reconnect SYN to last ACK |
+| --- | ---: | --- | ---: | ---: |
+| [IPv4](idle-4.pcap) | 35–67 | 45, 46, 49 | 3 / 120 | 50–65 |
+| [IPv6](idle-6.pcap) | 37–65 | 45, 46, 47 | 3 / 180 | 48–63 |
+
+Each reader's peer delivered 4320 unique payload bytes. Linux sent
+no repeated payload in either recording. The Linux and guest accounts
+are local evidence from these boots. An interrupted network outside
+the lab can have many other causes.
