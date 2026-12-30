@@ -30,6 +30,10 @@ When a parser rejects a message, identify the layer that stopped.
   masks and interleave a ping. A truncated or invalid suffix must clear
   the catalog. [Replay the independent peer](../../../tests/differential/ws-peer.mk)
   with `make -f tests/differential/Makefile websocket-messages`.
+- [MQTT tests](mqtt.omg) check PUBLISH spans, empty and binary payloads,
+  refused sessions and a trailing packet after DISCONNECT.
+  [Mosquitto replay](../../../tests/differential/mqtt-peer.mk) covers
+  multi-segment publications and explicit topic output.
 - [DNS tracking](../dns_timeline.omg) can lose reply history after a
   bounded queue fills. [DNS tests](dns.omg) distinguish a missing
   request from ambiguous candidates.

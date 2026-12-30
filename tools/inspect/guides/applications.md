@@ -8,6 +8,7 @@ Choose a [TCP conversation](tcp.md) before using these modes. The [bounded reade
 - [Visible TLS handshake metadata](#visible-tls-handshake-metadata)
 - [DNS over TCP](#dns-over-tcp)
 - [MQTT 3.1.1](#mqtt-311)
+- [Export MQTT publications](#export-mqtt-publications)
 - [Complete HTTP and WebSocket streams](#complete-http-and-websocket-streams)
 - [Export WebSocket messages](#export-websocket-messages)
 - [Complete DNS streams](#complete-dns-streams)
@@ -102,6 +103,37 @@ build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --full --mqtt
 The same numeric control fields and packet origins are available for
 up to 1 MiB per sender. Only a valid initial MQTT 3.1.1 CONNECT enables
 broker dissection. A 5.0 CONNECT leaves the server bytes unpaired.
+
+## Export MQTT publications
+
+```sh
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --mqtt --messages
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --mqtt --topic 3 >topic.txt
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --mqtt --message 3 >payload.bin
+```
+
+This [catalog](../../../analysis/streams/mqtt_messages.omg) lists each
+PUBLISH once in sender order, A before B. Use the one-based `number` to
+extract a specific occurrence. Number 3 in the example has topic
+`local/data` and payload `two`. Number 6 carries the broker's copy.
+Topics and bodies are untrusted and potentially sensitive. Both commands
+write the selected bytes without a newline. A successful zero-byte result
+is a valid empty payload. Check the exit code.
+
+Each `mqtt_message` row reports QoS, fixed-header flags and the packet ID
+when present. The full wire span begins at `offset` and covers
+`wire_length` bytes. The topic span uses `topic_offset` and
+`topic_length`. The application data begins at `message_offset` and
+covers `length` bytes. All offsets are relative to the sender's TCP data.
+`start_packet` and `end_packet` locate the first and last bytes of the
+whole PUBLISH. The listing omits topic names and message contents.
+
+Use a closed, undisputed TCP connection up to 1 MiB per sender, with A
+as the MQTT 3.1.1 client and a successful CONNACK. The inspector verifies
+both streams before writing any selection. A gap, malformed trailing
+control packet, rejected session or more than 4096 publications blocks
+export. Retransmitted MQTT publications remain separate rows. The
+inspector does not verify delivery or correlate broker forwarding.
 
 ## Complete HTTP and WebSocket streams
 

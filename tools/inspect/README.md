@@ -48,6 +48,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Query HTTP, TLS, DNS, MQTT or WebSocket across conversations | `--decode NAME PORT` | [Stream events](guides/events.md) |
 | Inspect server-sent events in an open HTTP response | `--decode sse PORT` | [EventSource records](guides/events.md#query-server-sent-events) |
 | Match a proxy reply to the TLS records in its tunnel | `--decode proxy PORT` | [CONNECT and TLS](guides/events.md#query-connect-and-tls) |
+| Save an MQTT payload or its topic | `--follow FIRST --mqtt --messages` | [MQTT publications](guides/applications.md#export-mqtt-publications) |
 | Extract a complete WebSocket message | `--follow FIRST --websocket --messages` | [WebSocket messages](guides/applications.md#export-websocket-messages) |
 | List or export HTTP/1 and HTTP/2 responses | `--follow FIRST --objects` | [HTTP objects](guides/objects.md) |
 
