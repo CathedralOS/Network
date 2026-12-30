@@ -1,0 +1,148 @@
+// A provider can reserve exact TCP tuples across forced retirement.
+// Keep no owner, payload, routing state, link address or sequence number.
+use model.omg;
+use {network_transport}/routed.omg;
+use {network_internet}/address.omg as ip;
+
+// Each live TCP endpoint reserves a place before admission, so even
+// simultaneous revocation of all grants never evicts an unexpired tuple.
+public machine full(
+    reuse: @|model|::Reuse
+) -> bool8 {
+    reuse.active +| reuse.count >= 16
+}
+
+public machine blocked(
+    reuse: @|model|::Reuse,
+    binding: |routed|::Binding
+) -> bool8 {
+    scan(reuse, binding, 0)
+
+    machine scan(
+        reuse: @|model|::Reuse,
+        binding: |routed|::Binding,
+        tuple_index: u64
+    ) -> bool8
+        terminates by 16 -| tuple_index
+    {
+        let held: bool8 = tuple_index < reuse.count && tuple_index < 16 && matches(reuse.tuples[tuple_index], binding);
+        transition {
+            tuple_index >= reuse.count || tuple_index >= 16 -> false,
+            held -> true,
+            _ -> scan(reuse, binding, tuple_index + 1)
+        }
+    }
+
+    machine matches(
+        retired: |model|::Retired,
+        binding: |routed|::Binding
+    ) -> bool8 {
+        retired.scope == binding.link.scope && retired.local_port == binding.local_port && retired.remote_port == binding.remote_port && |ip|::equal(
+            retired.local,
+            binding.link.local
+        ) && |ip|::equal(retired.peer, binding.peer)
+    }
+}
+
+public machine retire(
+    reuse: @mutable |model|::Reuse,
+    binding: |routed|::Binding,
+    reason: |model|::Status,
+    now: u64
+) {
+    let tuple_index: u64 = reuse.count;
+    reuse.active = reuse.active -| 1;
+    match {
+        reason in |model|::Status::Closed -> {},
+        tuple_index < 16 -> {
+            // Cancel and revoke have no clock argument. Start their delay
+            // at the next timed call, even if the service was idle.
+            let deferred: bool8 = (reason in |model|::Status::Cancelled) || (reason in |model|::Status::Denied);
+            let deadline: u64 = match deferred {
+                true -> 0,
+                false -> now +| reuse.delay_ms
+            };
+            reuse.tuples[tuple_index] = |model|::Retired {
+                scope: binding.link.scope,
+                local: binding.link.local,
+                peer: binding.peer,
+                local_port: binding.local_port,
+                remote_port: binding.remote_port,
+                deadline: deadline
+            };
+            reuse.count = tuple_index + 1;
+            reuse.pending = reuse.pending || deferred;
+            note(reuse, deadline)
+        },
+        _ -> {}
+    };
+}
+
+machine note(
+    reuse: @mutable |model|::Reuse,
+    deadline: u64
+) {
+    match deadline > 0 && (reuse.next == 0 || reuse.next > deadline) {
+        true -> {
+            reuse.next = deadline;
+        },
+        false -> {}
+    };
+}
+
+public machine advance(
+    reuse: @mutable |model|::Reuse,
+    now: u64
+) {
+    match reuse.pending || (reuse.next != 0 && now >= reuse.next) {
+        false -> {},
+        true -> {
+            reuse.pending = false;
+            reuse.next = 0;
+            collect(reuse, now, 0, 0);
+        }
+    };
+
+    // Compact in place. Clearing the old tail also releases addresses.
+    machine collect(
+        reuse: @mutable |model|::Reuse,
+        now: u64,
+        tuple_index: u64,
+        keep: u64
+    )
+        terminates by 16 -| tuple_index
+    {
+        let remaining: u64 = match tuple_index < reuse.count && tuple_index < 16 && keep < 16 {
+            false -> keep,
+            true -> {
+                mutable retired: |model|::Retired = reuse.tuples[tuple_index];
+                reuse.tuples[tuple_index] = |model|::Retired { .. };
+                match retired.deadline == 0 {
+                    true -> {
+                        retired.deadline = now +| reuse.delay_ms;
+                    },
+                    false -> {}
+                };
+                match retired.deadline > now {
+                    true -> {
+                        note(reuse, retired.deadline);
+                        reuse.tuples[keep] = retired;
+                        keep + 1
+                    },
+                    false -> keep
+                }
+            }
+        };
+        let done: bool8 = tuple_index >= reuse.count || tuple_index >= 16;
+        match done {
+            true -> {
+                reuse.count = remaining;
+            },
+            false -> {}
+        };
+        transition {
+            tuple_index >= reuse.count || tuple_index >= 16 -> {},
+            _ -> collect(reuse, now, tuple_index + 1, remaining)
+        }
+    }
+}
