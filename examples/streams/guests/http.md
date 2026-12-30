@@ -108,3 +108,20 @@ See `pair-4.log` and `pair-6.log` in the printed lab directory.
 During a live run the check also compares every TCP segment against
 TShark and requires the serial results from both VMs. Only a live run
 checks the pause duration, worker decisions, rights and account cleanup.
+
+## Recorded boots
+
+Network `95b8ff3e55403425c7597eece196a9c660df227d` passed 123 native/Psi
+comparisons per family with the guest pins above. The supervisor and
+provider shared a 281,968-byte ELF. The reader and server used identical
+105,840-byte worker images. All four VMs returned zero. Each capture
+contains two one-byte probes while the reader advertised zero credit.
+
+| Family | Reader | Server | Ethernet frames per side |
+| --- | --- | --- | ---: |
+| IPv4 | [Alice](http-4-alice.pcap) | [Bob](http-4-bob.pcap) | 81 |
+| IPv6 | [Alice](http-6-alice.pcap) | [Bob](http-6-bob.pcap) | 80 |
+
+Timing can change probe, neighbor and firmware frame counts. The same
+build also passed the eight paired Chat boots across the two families,
+including refusal to launch a worker on an unlisted station.
