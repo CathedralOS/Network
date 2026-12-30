@@ -120,6 +120,37 @@ The [differential checks](../../../tests/differential/timeline-filters.mk)
 compare packet selections to TShark on a synthetic workload and
 recordings from independent peers.
 
+## Export a table of matching events
+
+Use `--tsv` with one to sixteen comma-separated columns. The table
+starts with `packet`, `kind`, `service`, `port`, `from_client` and
+`reorder_source`. These identify the row even when several messages
+complete on one packet. The named columns follow in command order.
+A missing field leaves its cell empty.
+
+```sh
+gzip -dc examples/resources/dns/resources-4.pcap.gz |
+  build/inspect/inspect /dev/stdin --timeline dns:53,web:18184 \
+    --tsv tcp.stream,dns.id,dns.response_to,web.response.status,web.request_in \
+    --where 'dns.response_to || web.response.status>=200'
+```
+
+The first data row names DNS response packet 19 and its request in
+packet 17. The last names HTTP response packet 101 and request 32.
+The [TSV comparison](../../../tests/differential/timeline-table.mk)
+also checks out-of-order guest traffic against TShark. On Linux x86-64,
+the 32,768-row comparison used 3,216 KiB peak RSS with a 3 MiB stack.
+
+**Explicit text or byte columns can reveal sensitive data.** Text
+such as `web.response.request_path` or `mqtt.topic` uses the usual
+[byte escapes](events.md). Raw `tcp.payload`, `udp.payload` and
+`frame.bytes` columns include the requested captured bytes in hex,
+which can include credentials and URL queries. With `--reorder`
+those bytes come from the delivery frame.
+
+TSV replaces the JSON rows and summary. Check the exit status even
+after receiving rows. Use `--stats` and `--interval` separately.
+
 ## Distinguish tunnels and messages
 
 Use `proxy` on a plaintext proxy connection. Each `proxy_response`

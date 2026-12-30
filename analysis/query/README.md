@@ -18,7 +18,8 @@ The pure `network_query` package evaluates expressions over a [packet report](..
 ## Filter rows from several decoders
 
 Parse once, then validate a list of available profiles with
-`profiles.accepts`. Evaluate each row with `display.matches_profile`
+`profiles.accepts` and any requested columns with `profiles.projects`.
+Evaluate each row with `display.matches_profile`
 using that row's profile, packet, event fields and borrowed text.
 For example, both RESP2 and Git can contribute rows to one report.
 

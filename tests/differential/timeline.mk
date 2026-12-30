@@ -45,7 +45,7 @@ timeline:
 	LC_ALL=C awk -v pressure=1 -f $(SRC)/stream-records.awk -f $(SRC)/timeline.awk >$(TIMELINE)/pressure
 	rc=0; timeout 15 $(INSPECT) $(TIMELINE)/pressure --timeline resp:38080 --where frame.number=4097 >$(TIMELINE)/busy 2>/dev/null || rc=$$?; test "$$rc" = 4
 	jq -es 'length==1 and .[0].events==4096 and .[0].untracked==1 and .[0].exhausted==1' $(TIMELINE)/busy
-	@for options in 'dns:53,tls:53' 'quic:1,quic:1' 'git:-1' 'web:080' 'tls:443,' 'web:1 --where tls.record.length' 'resp:16379 --tsv frame.number' 'bogus:2'; do \
+	@for options in 'dns:53,tls:53' 'quic:1,quic:1' 'git:-1' 'web:080' 'tls:443,' 'web:1 --where tls.record.length' 'resp:16379 --tsv git.command' 'bogus:2'; do \
 	  rc=0; timeout 10 $(INSPECT) $(TIMELINE)/controls --timeline $$options >$(TIMELINE)/refused 2>/dev/null || rc=$$?; \
 	  test "$$rc" = 2 && test ! -s $(TIMELINE)/refused; \
 	done
@@ -82,3 +82,4 @@ include tests/differential/service-statistics.mk
 include tests/differential/service-intervals.mk
 include tests/differential/timeline-tunnels.mk
 include tests/differential/timeline-filters.mk
+include tests/differential/timeline-table.mk
