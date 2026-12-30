@@ -76,7 +76,10 @@ probe intervals are fixed for this test. There is no static fallback.
 
 A dnsmasq 2.91 run showed DHCP Discover, Offer, Request, ACK, three ARP
 Probes and gateway resolution. IPv6 showed Router Solicitation and
-Advertisement, a DAD solicitation from :: and neighbor resolution. Both
+Advertisement, a DAD solicitation from :: and neighbor resolution.
+After DAD the client now requires a fresh advertisement extending both
+the router and address deadlines. It repeats Router Solicitation every
+four seconds within the setup budget. Both
 families completed HTTP with loss and backpressure. The advertisement
 and matching DAD bytes are also replayed by `test_router_bootstrap`.
 dnsmasq may log a device error during cleanup when the TAP disappears.
@@ -85,6 +88,10 @@ For a negative check, add
 `ip -6 addr add 2001:db8:1::1/64 dev omega-lab nodad` immediately after
 assigning fe80::2. With the same dnsmasq peer the IPv4 request succeeded
 and the IPv6 conflict stopped the test with status 4 before IPv6 HTTP.
+A separate negative run with `--ra-param=omega-lab,60,0` on dnsmasq
+received advertisements with zero router lifetime. IPv4 still passed.
+IPv6 exhausted its setup budget and returned status 4. This lab requires
+router renewal even though the HTTP peer itself is on-link.
 
 ## Evidence and limits
 
@@ -92,9 +99,10 @@ The client uses source port 49152 at 192.0.2.1 and 2001:db8:1::1. The
 initial sequence number is fixed just before wrap. For each family the
 driver withholds the first outbound HTTP request frame after polling.
 The retransmission timer must produce a retry. After sending that retry
-the application pauses reads for 500 ms, draining just enough for an
-additional full MSS if the peer stalls on a small window. It requires
-a zero-window ACK, reopens the window, validates a single HTTP 200 with
+the application lets queued partial segments fill its buffer. After
+100 ms it can drain just enough for another MSS if the peer stalls on
+a small window. It requires a zero-window ACK, waits another 500 ms,
+reopens the window, validates a single HTTP 200 with
 the exact 8192 body bytes and completes passive TCP shutdown. The drop
 is before the TAP, so a capture on the TAP sees only the retry. Each
 exchange is bounded to 12 seconds and 12000 driver iterations.

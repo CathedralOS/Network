@@ -27,7 +27,8 @@ memory. It opens no socket, starts no timer and changes no routes.
    retain a usable MAC during verification. A Failed action invalidates
    it. Always check status before using any address.
 5. Call `remove` to release an entry when a binding or route is revoked
-   or no longer used. The 16 slots have no implicit eviction. Full is
+   or no longer used. Use `remove_link` to revoke all entries with the
+   same local scope, IP and MAC. The 16 slots have no implicit eviction. Full is
    a refusal, never an instruction to bypass policy.
 
 This is a direct Ethernet subset of RFC 826 and RFC 4861 sections 7.2–7.3.
