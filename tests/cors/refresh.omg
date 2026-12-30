@@ -1,0 +1,222 @@
+// Shared application assertions for nginx over HTTP/1.1, HTTP/2 and QUIC.
+use {network_hosted_cors}/refresh.omg;
+use {network_hosted_cors}/stream.omg;
+use {network_hosted_cors}/browser.omg as sharing;
+use {network_navigation}/browser.omg;
+use {network_racing}/race.omg;
+use {omega}/language/core/collections/slice.omg;
+
+data Observer {
+    heads: u64;
+    status: u32;
+    bytes: [u8; 6];
+    length: u64;
+    cancel: bool8;
+}
+
+machine accept(
+    observer: @mutable Observer,
+    status: u32,
+    fields: @[u8],
+    bytes: @[u8]
+) -> bool8 {
+    let result: bool8 = match observer.heads == 0 {
+        true -> {
+            observer.heads = 1;
+            observer.status = status;
+            bytes.length == 0 && fields.length > 0 && !observer.cancel
+        },
+        false -> {
+            let copied: bool8 = fields.length == 0 && bytes.length != 0 && status == 200 && |slice|::copy_bytes_range(
+                bytes,
+                @mutable observer.bytes[..],
+                0,
+                observer.length,
+                bytes.length
+            );
+            observer.length = observer.length +| bytes.length;
+            copied
+        }
+    };
+    result
+}
+
+data Send = machine(
+    app: @mutable |browser|::Browser,
+    grant: @|stream|::Grant,
+    local: @[u8],
+    address: @[u8],
+    limits: |stream|::Limits,
+    entry: @mutable |refresh|::Entry,
+    observer: @mutable Observer
+) -> |sharing|::Result blocks? terminates?;
+
+machine tcp(
+    app: @mutable |browser|::Browser,
+    grant: @|stream|::Grant,
+    _local: @[u8],
+    address: @[u8],
+    limits: |stream|::Limits,
+    entry: @mutable |refresh|::Entry,
+    observer: @mutable Observer
+) -> |sharing|::Result
+    blocks?
+    terminates?
+{
+    blocks? |refresh|::get_from::<Observer, accept>(app, grant, address, limits, entry, observer)
+}
+
+data Site<'site> {
+    local: @'site [u8];
+    source: @'site [u8];
+    destination: @'site [u8];
+    ca: @'site [u8];
+    peer: |race|::Candidate;
+    partition: u64;
+}
+
+machine expect<'site, const Download: Send>(
+    app: @mutable |browser|::Browser,
+    site: @'site Site,
+    entry: @mutable |refresh|::Entry,
+    path: @'site [u8],
+    expected: u8,
+    status: u32,
+    retained: bool8
+) -> bool8
+    blocks?
+    terminates?
+{
+    let grant: |stream|::Grant = |stream|::Grant {
+        source: site.source,
+        destination: site.destination,
+        path: path,
+        trust_file: site.ca,
+        peer: site.peer,
+        partition: site.partition,
+        allow_options: true
+    };
+    let limits: |stream|::Limits = |stream|::Limits {
+        max_encoded: 4096,
+        max_decoded: 4096,
+        header_ms: 3000,
+        idle_ms: 3000,
+        total_ms: 5000
+    };
+    mutable address: [u8; 512];
+    let size: u64 = site.destination.length +| path.length;
+    mutable observer: Observer;
+    observer.cancel = expected == |stream|::CANCELLED;
+    let valid: bool8 = |slice|::copy_bytes_range(site.destination, @mutable address[..], 0, 0, site.destination.length) && |slice|::copy_bytes_range(
+        path,
+        @mutable address[..],
+        0,
+        site.destination.length,
+        path.length
+    );
+    let result: |sharing|::Result = match valid && size <= 512 {
+        false -> |sharing|::Result { .. },
+        true -> blocks? Download(app, @grant, site.local, @address[..size], limits, entry, @mutable observer)
+    };
+    let received: bool8 = match {
+        expected == |stream|::CANCELLED -> observer.heads == 1 && observer.length == 0,
+        expected != |sharing|::OK -> observer.heads == 0 && observer.length == 0,
+        status == 304 -> observer.heads == 1 && observer.length == 0 && result.length == 0,
+        _ -> observer.heads == 1 && observer.length == 6 && @observer.bytes[..] == "public"
+    };
+    result.outcome == expected && observer.status == status && received && |refresh|::retained(entry) == retained
+}
+
+machine challenge<'site, const Download: Send>(
+    app: @mutable |browser|::Browser,
+    site: @'site Site,
+    entry: @mutable |refresh|::Entry,
+    path: @'site [u8],
+    expected: u8
+) -> bool8
+    blocks?
+    terminates?
+{
+    let initial: bool8 = blocks? expect::<Download>(app, site, entry, path, |sharing|::OK, 200, true);
+    let second: bool8 = blocks? expect::<Download>(app, site, entry, path, expected, 0, false);
+    initial && second
+}
+
+public machine test<'site, const Download: Send>(
+    app: @mutable |browser|::Browser,
+    source: @'site [u8],
+    destination: @'site [u8],
+    local: @'site [u8],
+    ca: @'site [u8],
+    port: u16,
+    partition: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable peer: |race|::Candidate;
+    peer.family = 4;
+    peer.octets[0] = 127;
+    peer.octets[3] = 2;
+    peer.port = port;
+    peer.grant = 20;
+    mutable site: Site = Site {
+        local: local,
+        source: source,
+        destination: destination,
+        ca: ca,
+        peer: peer,
+        partition: partition
+    };
+    mutable entry: |refresh|::Entry;
+    let stored: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/static", |sharing|::OK, 200, true);
+    let validated: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/static", |sharing|::OK, 304, true);
+    let repeated: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/static", |sharing|::OK, 304, true);
+    let cancelled: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/static", |stream|::CANCELLED, 304, false);
+    let restarted: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/static", |sharing|::OK, 200, true);
+    let moved: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/static?different", |sharing|::REFUSED, 0, false);
+    let restored: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/static", |sharing|::OK, 200, true);
+    site.peer.grant = 23;
+    let route: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/static", |sharing|::REFUSED, 0, false);
+    site.peer.grant = 20;
+    let bound: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/static", |sharing|::OK, 200, true);
+    site.partition = 99;
+    let partitioned: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/static", |sharing|::REFUSED, 0, false);
+    site.partition = partition;
+    let refused_private: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/private", |sharing|::OK, 200, false);
+    let retried_private: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/private", |sharing|::OK, 200, false);
+    let refused_weak: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/weak", |sharing|::OK, 200, false);
+    let retried_weak: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/weak", |sharing|::OK, 200, false);
+    let refused_star: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/star", |sharing|::OK, 200, false);
+    let retried_star: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/star", |sharing|::OK, 200, false);
+    let refused_provider: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/provider", |sharing|::OK, 200, false);
+    let retried_provider: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/provider", |sharing|::OK, 200, false);
+    let refused_never: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/never", |sharing|::OK, 200, false);
+    let retried_never: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/never", |sharing|::OK, 200, false);
+    let refused_cookie: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/cookie", |sharing|::OK, 200, false);
+    let retried_cookie: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/cookie", |sharing|::OK, 200, false);
+    let first: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/replace", |sharing|::OK, 200, true);
+    let replaced: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/replace", |sharing|::OK, 200, true);
+    let replacement: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/replace", |sharing|::OK, 200, true);
+    |refresh|::revoke(@mutable entry);
+    let forgotten: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/replace", |sharing|::OK, 200, true);
+    |refresh|::revoke(@mutable entry);
+    let bad_changed: bool8 = blocks? challenge::<Download>(app, @site, @mutable entry, "/refresh/changed", |stream|::BAD_VALIDATOR);
+    let bad_missing: bool8 = blocks? challenge::<Download>(app, @site, @mutable entry, "/refresh/missing", |stream|::BAD_VALIDATOR);
+    let bad_hidden: bool8 = blocks? challenge::<Download>(app, @site, @mutable entry, "/refresh/hidden", |stream|::BAD_VALIDATOR);
+    let bad_nostore: bool8 = blocks? challenge::<Download>(app, @site, @mutable entry, "/refresh/nostore", |stream|::BAD_VALIDATOR);
+    let bad_vary: bool8 = blocks? challenge::<Download>(app, @site, @mutable entry, "/refresh/vary", |stream|::BAD_VALIDATOR);
+    let withdrawn: bool8 = blocks? challenge::<Download>(app, @site, @mutable entry, "/refresh/revoked", |sharing|::SHARING_FAILED);
+    let denied: bool8 = blocks? challenge::<Download>(app, @site, @mutable entry, "/refresh/denied", |sharing|::PREFLIGHT_FAILED);
+    let unsolicited: bool8 = blocks? expect::<Download>(app, @site, @mutable entry, "/refresh/unsolicited", |stream|::BAD_VALIDATOR, 0, false);
+    transition {
+        !stored || !validated || !repeated || !cancelled || !restarted || !moved -> 80,
+        !restored || !route || !bound || !partitioned -> 81,
+        !refused_private || !retried_private || !refused_weak || !retried_weak || !refused_star || !retried_star || !refused_provider || !retried_provider || !refused_cookie || !retried_cookie || !refused_never || !retried_never ->
+            82,
+        !first || !replaced || !replacement || !forgotten -> 83,
+        !bad_changed || !bad_missing || !bad_hidden || !bad_nostore || !bad_vary -> 84,
+        !withdrawn || !denied || !unsolicited -> 85,
+        _ -> 0
+    }
+}
