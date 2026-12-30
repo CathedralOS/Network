@@ -3,8 +3,8 @@
 Use [client.omg](client.omg) on a worker with an authenticated channel
 to a provider that grants access to an entire TCP service. A single
 session can issue several GETs and [binary PUTs](#send-a-binary-put) on
-one socket. The
-[guest example](../../../examples/resources/) follows a manifest and
+one socket. The [guest example](../../../examples/resources/)
+follows a manifest and
 loads a stylesheet and badge while a second task fetches an asset. The
 [gallery](../../../examples/gallery/) splits send and receive when its
 application cannot accept the next image.
