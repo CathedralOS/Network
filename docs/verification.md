@@ -66,8 +66,8 @@ Use trusted dependencies. Do not substitute a live public peer.
   GLib and OpenSSL 3. Run `make -f tests/dnssec/Makefile trace` with
   strace to check 29 socket lifetimes including validation failures.
 - [Validated HTTPS](../hosted/validated_https/) also needs nginx. Run
-  `make -f tests/validated_https/Makefile trace` to check all sixteen
-  connections and refusal of a mixed valid and bogus address set.
+  `make -f tests/validated_https/Makefile trace` to check all 22
+  connections including [browser pools](../hosted/validated_navigation/) and refusal of a mixed valid and bogus address set.
 - [HTTP/3](../hosted/http3/) uses a pinned quiche build and independent
   ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path,
   expired certificates, concurrent streams on IPv4 and IPv6, independent

@@ -148,6 +148,9 @@ deadline and stop behavior on loopback ports 30713–30715. The optional
 
 ## Choose a pool endpoint
 
+For local DNSSEC validation before starting a pinned pool use
+[the optional validating adapter](../validated_navigation/).
+
 Use `pages_to` or `resources_to` with an additional first argument
 of type [pinning.Destination](../http/pinning.omg). The remaining
 arguments and result handling are identical to `pages` and `resources`.
