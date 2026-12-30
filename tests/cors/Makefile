@@ -2,6 +2,8 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 OMEGA ?= omega
 NGINX_BIN ?= nginx
+BROTLI ?= brotli
+PIGZ ?= pigz
 .PHONY: check
 check:
 	timeout 120 $(OMEGA) --check --verify tests/cors/build.omg </dev/null
@@ -29,7 +31,10 @@ quic:
 	timeout 150 $(OMEGA) build --profile quic --build-dir build/quic-cors tests/cors/build.omg </dev/null
 	@umask 077; d=$$(mktemp -d "$$PWD/build/quic-cors/peer.XXXXXXXX"); peer=""; \
 	  cleanup() { if [[ -n $$peer ]]; then kill "$$peer" 2>/dev/null || :; wait "$$peer" || :; fi; rm -rf "$$d"; }; \
-	  trap cleanup EXIT; cp tests/cors/quic.{conf,txt} "$$d"; cd "$$d"; \
+	  trap cleanup EXIT; cp tests/cors/quic.{conf,txt} "$$d"; cd "$$d"; mkdir public; \
+	  printf public | gzip -nc >public/gzip; printf public | $(PIGZ) -p 1 -nzc >public/deflate; printf public | $(BROTLI) -q 5 -c >public/br; \
+	  head -c -1 public/gzip >public/truncated; cp public/gzip public/trailing; printf x >>public/trailing; cp public/gzip public/stacked; \
+	  head -c 65537 /dev/zero | gzip -nc >public/overflow; \
 	  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=FixtureRoot -addext basicConstraints=critical,CA:true -keyout ca.key -out ca.pem; \
 	  printf 'subjectAltName=DNS:fixture.test,DNS:xn--bcher-kva.fixture.test\nextendedKeyUsage=serverAuth\n' >san; \
 	  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=fixture.test -keyout peer.key -out leaf.csr; \
@@ -39,5 +44,5 @@ quic:
 	  if [[ $$code != 0 ]]; then cat observed.log; exit "$$code"; fi; diff -u quic.txt observed.log
 	! grep -E 'connect\(.*sa_family=AF_INET' build/quic-cors/connect.log
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/quic-cors/connect.log | grep -Ev 'sin_port=htons\(30570\).*inet_addr\("127.0.0.1"\)|sin_port=htons\(30571\).*inet_addr\("127.0.0.2"\)'
-	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/quic-cors/connect.log)" = 14
-	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 14) }' build/quic-cors/connect.log
+	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/quic-cors/connect.log)" = 23
+	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 23) }' build/quic-cors/connect.log
