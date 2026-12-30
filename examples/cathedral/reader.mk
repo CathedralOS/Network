@@ -87,13 +87,15 @@ verify-reader:
 	done
 	for binary in "$$QEMU" "$$LLVM_BIN/clang" "$$LLVM_BIN/ld.lld"; do test -x "$$binary"; done
 	test "$$(git -C "$$GUEST_OMEGA" rev-parse HEAD)" = e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2
-	test -z "$$(git -C "$$GUEST_OMEGA" status --porcelain --untracked-files=normal)"
+	compiler_changes=$$(git -C "$$GUEST_OMEGA" status --porcelain --untracked-files=normal)
+	test -z "$$compiler_changes"
 	export OMEGA_BIN="$$GUEST_OMEGA/target/release/omega" OMEGA_LIBRARY_ROOT="$$GUEST_OMEGA/source/library"
 	test -x "$$OMEGA_BIN" && test -d "$$OMEGA_LIBRARY_ROOT"
 	export PATH="$$(dirname "$$OMEGA_BIN"):$$PATH"
 	cathedral_rev=7298e36820cf19183926083de30a79b0edeaab95
 	git -C "$$CATHEDRAL" cat-file -e "$$cathedral_rev^{commit}"
-	test -z "$$(git status --porcelain --untracked-files=normal)"
+	network_changes=$$(git status --porcelain --untracked-files=normal)
+	test -z "$$network_changes"
 	network_rev=$$(git rev-parse HEAD)
 	LAB=$$(mktemp -d "$${TMPDIR:-/tmp}/reader.XXXXXXXX")
 	export LAB NETWORK="$$LAB/Network"

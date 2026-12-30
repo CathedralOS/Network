@@ -29,7 +29,8 @@ export:
 	    integrations/cathedral/{http,streams})
 	reader=examples/resources/reader
 	git archive "$$revision" -- "$${packages[@]}" "$$reader" | tar -xC "$$raw"
-	test -z "$$(find "$$raw" -type l -print -quit)"
+	symlink=$$(find "$$raw" -type l -print -quit)
+	test -z "$$symlink"
 	for package in "$${packages[@]}"; do
 	    mkdir -p "$$library/$$package"
 	    cp "$$raw/$$package/"*.omg "$$library/$$package/"
@@ -46,6 +47,8 @@ export:
 	(
 	    cd "$$tree"
 	    while read -r manifest; do
+	        # The component packager records local paths only.
+	        if grep -Eq 'Source::Git' "$$manifest"; then exit 1; fi
 	        while read -r location; do
 	            target=$$(realpath -m "$$(dirname "$$manifest")/$$location")
 	            case "$$target" in
@@ -69,6 +72,10 @@ check:
 	$(MAKE) --no-print-directory -f integrations/cathedral/distribution.mk export OUTPUT="$$tmp/guest"
 	if $(MAKE) --no-print-directory -f integrations/cathedral/distribution.mk export OUTPUT="$$tmp/guest" 2>"$$tmp/repeat.log"; then exit 1; fi
 	grep -Fxq 'Destination already exists' "$$tmp/repeat.log"
+	ln -s "$$tmp/missing" "$$tmp/refused"
+	if $(MAKE) --no-print-directory -f integrations/cathedral/distribution.mk export OUTPUT="$$tmp/refused" 2>"$$tmp/symlink.log"; then exit 1; fi
+	grep -Fxq 'Destination already exists' "$$tmp/symlink.log"
+	test -L "$$tmp/refused" && test ! -e "$$tmp/missing" || exit 1
 	git -C "$(CATHEDRAL)" archive HEAD -- source/platform/{contracts/{network,reference},libraries/user-runtime,services/network} | tar -xC "$$tmp/guest"
 	(cd "$$tmp/guest" && sha256sum --quiet -c network.sha256)
 	reader="$$tmp/guest/source/distribution/applications/network-reader/process"
