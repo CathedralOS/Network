@@ -343,6 +343,9 @@ sequence those calls, inspect the preflight and filter the response.
 
 ## Explicit HTTP CONNECT proxy
 
+For an HTTPS proxy with a dedicated credential and a separate TLS
+session to the origin, use [routed HTTPS](../routed_https/#authenticated-https-proxy).
+
 Use `fetch.proxy_get` for one HTTPS GET through an explicitly selected
 HTTP proxy. The first four arguments are the independent proxy grant,
 requested proxy origin, independent target grant and requested HTTPS
