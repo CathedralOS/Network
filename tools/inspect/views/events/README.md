@@ -6,6 +6,13 @@ resolves `NAME`. [events.omg](../events.omg) checks that filters and selected
 columns apply to this protocol. Its `dispatch` binds one
 [Profile](profile.omg) and its storage for the duration of the scan.
 
+For `--follow FIRST --large --decode NAME`, the
+[capture reader](../large/sources.omg) first proves TCP coverage and
+checks every overlap. [Replay](../large/replay.omg) then invokes the
+same adapters with ordered payload slices and original packet evidence.
+HTTP/1.1 uses [complete message windows](../large/http_events.omg) so
+the adapter's field mapping also applies to multi-megabyte bodies.
+
 | When this arrives | Adapter and field mapping | Decoder and state transitions |
 | --- | --- | --- |
 | TLS record or hello | [tls.omg](tls.omg) | [timeline.omg](../../../../analysis/streams/timeline.omg) |
@@ -31,6 +38,14 @@ columns apply to this protocol. Its `dispatch` binds one
    spans against the reconstructed message.
 4. `total` counts sender outcomes after the scan. `finish` in [report.omg](report.omg)
    writes the final summary where applicable and reports output or capacity failures.
+
+For example, a gap detected in [ordered.omg](../../../../analysis/streams/ordered.omg)
+stops that sender. Its TLS state contributes to the `gap` count in
+the summary, even when a filter hides every record. In replay mode
+a missing range instead stops the command before the TSV heading.
+The [stream test groups](../../../../analysis/streams/tests/) and
+[capture comparisons](../../../../tests/differential/events.mk) cover
+these separate failure paths.
 
 ## Add an event field
 

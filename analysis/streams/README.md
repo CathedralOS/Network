@@ -1,5 +1,38 @@
 # Application evidence over observed TCP streams
 
+Start with the TCP evidence you have. The caller owns the storage,
+selects a protocol, and decides how to present each observation. This
+package has no file, socket or console authority.
+
+| Available evidence | First decision | Next owner |
+| --- | --- | --- |
+| Two retained TCP prefixes | [Check the SYN and stop at disputed bytes](decode.omg) | [Prefix analysis](#retained-prefixes) |
+| One contiguous TCP direction through FIN | [Advance a record cursor](records.omg) | [Paired HTTP or WebSocket exchanges](exchange.omg) or [DNS transaction order](transactions.omg) |
+| Ordered TCP segments across many flows | [Check sequence continuity](ordered.omg) | [Protocol adapters](../../tools/inspect/views/events/README.md) drive the per-sender decoders below |
+| Verified byte ranges in a large file | [Check both directions](../../tools/inspect/views/large/sources.omg) | [HTTP/1.1 windows](object_windows.omg), [HTTP/2 windows](h2_windows.omg) or [event replay](../../tools/inspect/views/large/replay.omg) |
+
+The public direction names `a` and `b` in retained results and paired
+cursors match the inspector's `--raw-a` and `--raw-b`. A sends the
+first observed packet. B sends in the opposite direction. When a
+decoder requires a client role, it assumes A.
+
+## Find a decoder and a regression
+
+| Protocol | Ordered segment input | Examples and failure cases |
+| --- | --- | --- |
+| TLS | [Record boundaries and visible hello fields](timeline.omg) | [Split records and conflicts](tests/tls.omg) |
+| HTTP/1.1 | [Request and response pairing](web.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
+| HTTP/2 | [Frame and header block assembly](h2_timeline.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
+| DNS | [Length-prefixed messages and reply tracking](dns_timeline.omg) | [Reordering and ambiguous replies](tests/dns.omg) |
+| MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg) | [Version refusal and partial packets](tests/mqtt.omg) |
+| WebSocket | [HTTP upgrade and frame state](ws_timeline.omg) | [Early data and fragmented messages](tests/websocket.omg) |
+
+Run `make check-analysis/streams` from the repository root for all
+[registered groups](build.omg). See the [test guide](tests/) for the
+shared fixtures and command-level comparisons.
+
+## Retained prefixes
+
 Import `{network_streams}/decode.omg` as `app`. Call
 `|app|::analyze(@pair, |app|::HTTP)` or `|app|::analyze(@pair, |app|::TLS)`
 on the retained [bidirectional TCP evidence](../conversations/). This pure
