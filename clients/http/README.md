@@ -3,6 +3,8 @@
 Use [client.omg](client.omg) for a bounded group of requests to one
 authorized cleartext origin. This is a pure protocol client. The caller
 opens and drives the TCP connection and owns the deadline and buffers.
+The [Cathedral adapter](../../integrations/cathedral/http/) supplies
+these turns for two [guest applications](../../examples/resources/).
 For authenticated HTTPS with system libraries see [hosted HTTP](../../hosted/http/).
 
 ## Run a request
