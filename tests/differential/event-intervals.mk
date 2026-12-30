@@ -34,7 +34,7 @@ event-intervals: tcp-windows handshake-latency
 	for section in {1..65}; do cat $(D)/interval-single.pcapng; done >$(D)/interval-clocks.pcapng
 	if timeout 10 $(INSPECT) $(D)/interval-clocks.pcapng --tcp --interval 1 >$(D)/interval-clocks.jsonl 2>$(D)/interval-clocks.err; then exit 1; else test $$? = 4; fi
 	jq -es 'length==66 and .[-2].events==65 and .[-2].omitted_events==1 and .[-1].untracked==0 and all(.[:-2][]; .events==1 and .index=="0")' $(D)/interval-clocks.jsonl
-	for arguments in '--tcp --interval 0' '--tcp --intervalx 1' '--decode dns 53 --interval 1 --flows 2' '--decode http 80 --interval 18446744073709551616' '--tcp --interval 1 --latency' '--decode mqtt 19883 --interval 1 --tsv mqtt.msgtype' '--follow 1 --large --decode http --interval 1' '--tcp --interval 1 --where http.time'; do \
+	for arguments in '--tcp --interval 0' '--tcp --intervalx 1' '--decode dns 53 --interval 1 --flows 1048577' '--decode http 80 --interval 18446744073709551616' '--tcp --interval 1 --latency' '--decode mqtt 19883 --interval 1 --tsv mqtt.msgtype' '--follow 1 --large --decode http --interval 1' '--tcp --interval 1 --where http.time'; do \
 	  if timeout 10 $(INSPECT) $(HTTP_INPUT) $$arguments >$(D)/interval-bad.out 2>$(D)/interval-bad.err; then exit 1; else test $$? = 2; fi; \
 	  test ! -s $(D)/interval-bad.out; \
 	done

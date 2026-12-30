@@ -26,10 +26,25 @@ tcp-flow-options: flow-options
 	  status=0; $(INSPECT) build/original.pcap --tcp --flows $$slots --where "tcp.stream=$$((slots - 1))" >build/tcp-edge.jsonl 2>/dev/null || status=$$?; test $$status = 4; \
 	  jq -es --argjson slots $$slots 'length==3 and .[0].packet==$$slots and .[1]["tcp.analysis.acks_frame"]==$$slots and .[2].conversations==$$slots and .[2].untracked==(8192-$$slots)*2' build/tcp-edge.jsonl; \
 	done
-	for options in '--tcp --flows 0' '--tcp --flows 1048577' '--tcp --flows -1' '--tcp --flows 2 --flows 3' '--tcp --flows 1 --capacity 3' '--decode http 80 --flows 2' '--follow 1 --large --decode tls --flows 3'; do \
+	for options in '--tcp --flows 0' '--tcp --flows 1048577' '--tcp --flows -1' '--tcp --flows 2 --flows 3' '--tcp --flows 1 --capacity 3' '--decode http 80 --flows 1048577' '--follow 1 --large --decode tls --flows 3'; do \
 	  status=0; $(INSPECT) build/missing.pcap $$options >build/tcp-refused.tsv 2>/dev/null || status=$$?; test $$status = 2; test ! -s build/tcp-refused.tsv; \
 	done
 	# The first limit denies sequence history. The second denies the index.
 	for memory in 10000 58000; do \
 	  status=0; (ulimit -v $$memory && $(INSPECT) build/original.pcap --tcp --tsv tcp.stream --flows 8192) >build/tcp-memory.tsv 2>/dev/null || status=$$?; test $$status = 4; test ! -s build/tcp-memory.tsv; \
 	done
+
+# Only one in 8,192 connections touches this explicit port. Keep the
+# global TCP ranks in both directions across the reverse reply sweep.
+.PHONY: application-flows million-application-flows
+application-flows: COUNT = 131072
+application-flows: FIXTURE = F
+million-application-flows: COUNT = 1048576
+million-application-flows: FIXTURE = M
+application-flows million-application-flows: programs
+	$(GENERATE) $(FIXTURE) </dev/null >build/$@.pcap
+	ulimit -s 4096; $(TIME) -f 'inspect %e s %M KiB' $(INSPECT) /dev/stdin --timeline tls:57343 --flows $(COUNT) <build/$@.pcap >build/$@.events
+	$(TIME) -f 'tshark %e s %M KiB' timeout 300 $(TSHARK) -n -r build/$@.pcap -Y tcp.port==57343 -T fields -e frame.number -e tcp.stream >build/$@.reference
+	test "$$(wc -l <build/$@.reference)" = $$(( $(COUNT) / 4096 ))
+	jq -r 'select(.kind=="tcp_control") | [.packet,."tcp.stream"] | @tsv' build/$@.events | diff -u build/$@.reference -
+	tail -1 build/$@.events | jq -e '.conversations==($(COUNT)/8192) and .events==($(COUNT)/4096) and .flow_capacity==$(COUNT) and .decoder_capacity==4096 and .decoder_skipped_packets==0 and .untracked==0 and .exhausted==0'
