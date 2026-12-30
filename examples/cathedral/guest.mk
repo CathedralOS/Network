@@ -217,7 +217,7 @@ package smoke tap:
 	    $(build_reader)
 	    if cmp -s "$$reader_image" "$$asset_image"; then exit 1; fi
 	    cat "$$reader_work/build.txt" >>"$$dir/build.txt"
-	elif test "$$SEPARATE_READER" = 1 || test "$(CHAT)" = 1; then
+	elif test "$$SEPARATE_READER" = 1 || test "$(CHAT)" = 1 || test "$(DIRECT_HTTP)" = 1; then
 	    $(call prepare_reader,$(CHAT))
 	    $(build_reader)
 	    if cmp -s "$$reader_image" "$$image_file"; then exit 1; fi

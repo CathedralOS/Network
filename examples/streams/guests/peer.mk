@@ -185,15 +185,15 @@ verify:
 	$(compare)
 	for station in alice bob; do
 	    log="$$station.log"
-	    grep -aFq 'Chat supervisor has no device' "$$log"
+	    grep -aFq 'Direct supervisor has no device' "$$log"
 	    case "$$profile" in
 	        allowed)
 	            grep -aFq 'Chat direct worker has no device' "$$log"
-	            grep -aFq 'Chat task and provider reclaimed' "$$log"
+	            grep -aFq 'Direct task and provider reclaimed' "$$log"
 	            grep -aFq 'initial program stopped: Returned(0)' "$$log";;
 	        refused)
-	            grep -aFq 'Chat provider refused unlisted station before granting access' "$$log"
-	            grep -aFq 'Chat supervisor denied launch' "$$log"
+	            grep -aFq 'Direct provider refused unlisted station before granting access' "$$log"
+	            grep -aFq 'Direct supervisor denied launch' "$$log"
 	            grep -aFq 'initial program stopped: Returned(37)' "$$log"
 	            if grep -aEq 'Chat direct worker|Chat opens' "$$log"; then exit 1; fi;;
 	        *) exit 1;;
