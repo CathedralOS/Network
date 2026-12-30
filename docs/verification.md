@@ -27,8 +27,8 @@ An actual Cathedral boot and service cutover require separate tests.
 
 ## Independent hosted peers and readers
 
-Check out [Cryptography](https://github.com/CathedralOS/Cryptography/tree/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07)
-as a sibling for the WebSocket opening test. Use the Debian 13 package
+Check out [Cryptography](https://github.com/CathedralOS/Cryptography/tree/935cf7cfb47a8a5f926555d493227c04eff45a64cfbc4c4634259c5424a64cb5)
+as a sibling for WebSocket opening and authenticated STUN tests. Use the Debian 13 package
 list in the workflow. CI runs the matrix with a private loopback interface,
 external networking disabled and all container capabilities dropped.
 Run the commands serially to keep the fixture ports free.
@@ -40,6 +40,7 @@ make -f tests/peers/Makefile
 | Reproduce separately | What to inspect |
 | --- | --- |
 | `make -f tests/peers/Makefile resolver` | [dnsmasq](../examples/resolver/) serves aliases, negative responses and a truncated datagram retried over TCP. |
+| `make -f tests/url_interop/Makefile` | [Offline WPT fixtures](../tests/url_interop/) compare browser URLs, redirects and IDNA, including explicit stricter refusals. |
 | `make idna psl` | IDNA normalization and public suffix policy use native providers. |
 | `make -f tests/https/Makefile` | nghttpd and OpenSSL check ALPN, HTTP versions, wrong trust or name, gzip, cancellation and concurrent transfers. |
 | `make -f tests/streaming/Makefile` | nginx, OpenSSL and nghttpd check POST and PUT payloads, gzip, Brotli, deflate, read deadlines and consumer cancellation. Uses brotli and pigz. |

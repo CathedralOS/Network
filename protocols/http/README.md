@@ -23,3 +23,14 @@ Call `|http|::feed(@mutable stream, bytes, eof)` with the entire current prefix.
 - Unsupported profiles include additional transfer codings and chunk extensions. This package does not validate full URI or authority grammar, route requests, interpret general field semantics, validate upgrade handshakes, decompress content or implement HTTP/2 and HTTP/3. The application must apply its own host and trailer policies.
 
 Run `omega build --compare-tests --build-dir build/http protocols/http/build.omg` at the repository root. Fixtures cover byte-at-a-time delivery, split CRLF, pipelines, ambiguous lengths, malformed fields, trailers, EOF and bodyless response contexts.
+
+## Decoded response fields
+
+Use [response_fields.omg](response_fields.omg) to check a decoded
+HTTP/2 or HTTP/3 GET field section and its final body length. The
+[metadata writer](metadata.omg) stores already validated fields with
+ordered spans. It keeps duplicates and empty values, including separate
+Set-Cookie fields. The bytes use a normalized name, colon, space, value
+and CRLF layout. They do not reproduce compressed wire bytes.
+The hosted HTTP adapter retains its own public types and uses the same
+writer as [HTTP/3](../../hosted/http3/).

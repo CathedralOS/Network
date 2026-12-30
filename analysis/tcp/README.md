@@ -76,3 +76,33 @@ or application delivery.
 Use `reassemble.omg` when packet provenance, partial evidence or competing
 byte values matter. The complete observer stores presence bits and the
 first observed value alone.
+
+## Sequence and cumulative ACK evidence
+
+Use [sequence.omg](sequence.omg) with a zeroed `Pair` for one TCP
+incarnation. Call `observe` in file order with the sender direction,
+explicit packet ID and clock stamp, a TCP slice and its original segment
+length from IP. No payload bytes are retained. SYN and FIN each occupy one
+position. The next sequence includes declared data even after a short
+capture. Check the separate declared and captured payload lengths.
+
+`Initial` establishes a sender edge. `Contiguous` starts at that edge.
+`Ahead` reports a gap to the new start. `Behind` reports how far the start
+lies below the edge. A late segment may fill a gap, repeat bytes or overlap
+other data. Use byte reconstruction to compare actual values. A half-space
+ambiguity invalidates the reference. Pure ACKs do not advance sequence
+position. A reset clears pending timing observations and ends this pair.
+
+The observer retains up to 64 unacknowledged segment boundaries per sender.
+A full queue evicts its oldest boundary and names that packet. A gap,
+overlap, ambiguous serial comparison or ACK beyond the observed edge drops
+uncertain history. An ACK newly covering several retained boundaries
+retires them together. Only an exact endpoint match receives a sender
+packet ID and timing sample. A partial, repeated or old ACK gets no
+sample. `Repeated` describes the ACK number alone. It says nothing about
+the sender's congestion control or whether an ACK was necessary.
+
+The sample is the difference between observed capture ticks, including
+any delayed ACK at the receiver. Untimed, reversed or mixed-clock
+observations retain the matched packet ID without a delta. A checksum or
+an observed acknowledgment provides no guarantee of delivery.

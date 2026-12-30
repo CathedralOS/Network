@@ -46,3 +46,40 @@ The two tables use fixed memory and the endpoint table is needed only
 when collecting endpoints. A false return rejects a nonempty destination
 or an invalid or over-capacity source. Inspect the conversation table's
 skipped and limited counts for evidence omitted before aggregation.
+
+## Conversation clocks and TCP openings
+
+For timing, keep one zeroed [timing.Entry](timing.omg) per occupied table
+slot. `observe.Observation.slot` is one-based, zero for skipped and limited
+packets. It stays stable for the lifetime of the table, including after a
+tuple is reused. Call `timing.observe` for each tracked frame with its entry,
+observation, packet ID, report, explicit timestamp and selection flag.
+Selections count matching frames without changing identities or clocks.
+
+A clock counts timed and untimed records, tracks minimum and maximum ticks
+and counts strict decreases in file order. Mixed timestamp resolutions or
+offsets mark the clock unusable. Keep ticks exact using the capture clock.
+A span includes only timed frames. Two packets alone cannot establish
+whether an untimed packet fell inside that span.
+
+The optional initial RTT estimate expects the first three TCP segments to
+be a SYN, a reverse SYN-ACK and a forward ACK. Both SYNs must carry no
+payload. The final ACK may carry data. Check the acknowledgment fields and
+the final sequence with 32-bit wraparound. A repeated SYN, invalid ACK or
+unexpected ordering marks the opening ambiguous. No inference is made
+for midstream captures. The packet IDs can establish the observed opening
+even if a timestamp is absent or decreasing, in which case `measured`
+returns false. This measures the span at the capture point, without
+assuming one-way transit times or inferring endpoint state.
+
+## Stream numbers
+
+A retained conversation also has a zero-based `stream` counted separately
+for TCP and UDP in first-observation order. Numbering covers all scopes
+in that table. A superseding SYN receives a new stream, and opener
+retransmissions keep their existing number. Stream zero is valid.
+`Observation.slot` indexes the table and `Conversation.first` is the
+capture packet number used by follow. These identifiers serve distinct
+purposes. Observe every frame before filtering to reproduce the same
+stream numbers. Different grouping rules for tunnel headers, missing
+segments or endpoint reuse can yield different numbers in other tools.

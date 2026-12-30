@@ -64,17 +64,85 @@ Packet status describes the [dissector](../../analysis/packet/inspect.omg) resul
 
 ```sh
 build/inspect/inspect tests/replay/dns.pcap --conversations
+build/inspect/inspect tools/inspect/fixtures/export.pcap --conversations --where 'tcp.flags.syn=true && tcp.flags.ack=true'
 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1
 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 --hex
 ```
 
 `--conversations` groups observed TCP and UDP traffic across the entire capture. Each JSON row identifies one [conversation](../../analysis/conversations/) by its first packet number. Endpoints A and B are the first sender and recipient. IP addresses use two unsigned decimal strings in network order, with IPv4 in the low word. The VLAN stack encodes tag count, outer VLAN ID and inner VLAN ID at bit offsets 24, 12 and 0. Counts per sender include retransmissions. Captured and original sizes refer to frames, payload to captured transport data. The final summary reports skipped packets and packets excluded by the 4096-conversation bound. Check these counts for incomplete coverage.
 
-`--follow FIRST` selects a TCP conversation by that first packet number, emits its conversation row and then two directional stream reports. Both modes read through EOF before emitting results. Neither accepts field projection or a predicate. Use the same capture for both commands.
+With `--conversations --where EXPR`, one matching packet selects the whole
+conversation. Both directions, timing, and `first` and `last` cover every
+tracked packet so you can use `first` for follow. `first_match`,
+`last_match` and `matched_packets` describe the selection. The summary
+counts selected conversations and matching retained packets separately
+from `tracked_conversations`, skipped and limited packets. Filtering does
+not increase the table budget.
+
+The `time` object records earliest and latest ticks, their span, and
+backward steps among timed packets. The clock uses capture resolution and
+offset as in the packet view. It is null when the clock is absent or
+inconsistent. The `tcp` object records observed opening packets, FINs and
+resets. A complete, ordered and timed handshake adds `syn_ack_delay_ticks`
+and `initial_rtt_ticks` measured from the SYN to the SYN-ACK and final ACK
+respectively. Missing packet IDs are zero. Timing estimates are null when
+[the handshake checks](../../analysis/conversations/) fail.
+
+`--follow FIRST` selects a TCP conversation by that first packet number, emits its conversation row and then two directional stream reports. The listing and ordinary follow read through EOF before emitting results. Follow accepts neither field projection nor a predicate. Use the same capture for both commands.
 
 Each direction retains up to 4096 bytes of [TCP evidence](../../analysis/tcp/). Check the direction’s rejection counts and boundary conflicts before interpreting its spans. Span offsets start at the direction’s sequence base. Each span names the first contributing packet, with zero for a gap, and the first conflicting packet, with zero for none. Spans split at 512 bytes or a change in provenance. Disputed and missing ranges remain explicit. The synthetic [TCP capture](fixtures/tcp.pcap) has one missing byte, one disputed byte, a retransmission and one byte in the reverse direction.
 
 **`--hex` exposes payload data.** Only use it on captures authorized for payload inspection. It adds lower-case hexadecimal data to observed spans and a second `alternative` string to disputed spans. Neither is present on a gap. See [expected output](fixtures/follow.jsonl) for the synthetic example.
+
+## TCP sequence and ACK analysis
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --sequence
+tshark -n -r tools/inspect/fixtures/export.pcap -o tcp.relative_sequence_numbers:FALSE -T fields -e frame.number -e tcp.seq_raw -e tcp.nxtseq -e tcp.ack_raw -e tcp.analysis.acks_frame -e tcp.analysis.ack_rtt
+```
+
+This mode emits one `tcp_sequence` observation per selected segment in
+capture order, then a `tcp_sequence_summary`. It never exports payload and
+does not require a complete byte stream. Output can begin before EOF.
+For example, packet 4 acknowledges packet 3 with raw ACK 106 and
+`ack_rtt_ticks` equal to 1000000 at resolution 6. TShark reports 1 second.
+
+`ahead` and `behind` describe starts relative to the prior sequence edge.
+The distance includes any skipped sequence positions. A start below the
+edge can reflect reordering or retransmission. `acks_packet` is zero when
+no unambiguous cumulative ACK boundary matches. Samples use the original
+clock resolution and remain null if timing is uncertain. `evicted_packet`
+names an entry lost at the 64-boundary per-direction limit. `discarded`
+counts timing candidates dropped for uncertainty. See
+[sequence analysis](../../analysis/tcp/) for exact rules.
+
+## Select packets by conversation
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/application.pcap --conversations
+build/inspect/inspect tools/inspect/fixtures/application.pcap --tsv tcp.src_port --where 'tcp.stream=1 && flow.reverse=true'
+build/inspect/inspect tools/inspect/fixtures/application.pcap --capture --where 'flow.first=9' >build/tls.pcap
+```
+
+Use the row's `first` with `flow.first` or `--follow`. Use its `stream` with
+`tcp.stream` or `udp.stream`, depending on the transport. The example
+selects packets 10 and 14 from B, then exports all six frames of the same
+conversation. Direction follows the first sender. `flow.reverse=false`
+selects A to B. Bare `flow.reverse` matches both tracked directions.
+
+The [filter index](views/selection.omg) numbers TCP and UDP independently
+from zero in file order before packet selection. It uses the same
+[identity rules](../../analysis/conversations/) as unfiltered listing.
+Changing the capture, for example by exporting a subset, can renumber
+streams. A filter using these keys allocates an additional 4096-entry
+index only during the input scan. Untracked frames lack all four keys.
+The CLI rejects these keys for `--reassemble`, which emits reconstructed
+datagrams without a corresponding original transport observation.
+
+If that index fills, the inspector continues matching retained flows.
+It excludes every packet of an omitted flow even for negated expressions,
+reports the omission on standard error and exits 4 after writing retained
+results. Treat such output, including `--capture`, as incomplete.
 
 ## HTTP response objects
 
@@ -540,3 +608,13 @@ for the framing check only. It conveys no sender authentication.
 ```sh
 build/inspect/inspect tests/differential/stun.pcap --tsv stun.mapped.port --where 'stun.mapped.ipv4=192.0.2.0/24 || stun.mapped.ipv6=2001:db8::/32'
 ```
+
+## Inspector stack checks
+
+The CLI allocates its 4096 timing entries only for `--conversations`.
+Raw TCP extraction and HTTP objects keep separate directional scratch
+buffers. On Linux, `make inspect` checks conversation listing, endpoint
+summaries, raw extraction and HTTP objects with a 6144 KiB stack. Run
+`make -f benchmarks/capture/Makefile check` for the full-table case on
+the same stack budget. This checks those fixtures and the tested native
+build. Other targets, compiler versions or deeper callers may need more.

@@ -26,10 +26,28 @@ check: programs
 	test ! -s build/short.jsonl
 	$(GENERATE) r </dev/null | $(INSPECT) /dev/stdin --follow 1 --raw-a >build/ordered.bin
 	for n in {65..96}; do head -c 32768 /dev/zero | tr '\000' "\\$$(printf '%03o' $$n)"; done | cmp - build/ordered.bin
+	$(GENERATE) R </dev/null | $(INSPECT) /dev/stdin --follow 1 --sequence >build/oversize-sequence.jsonl
+	grep -Fq '"packets":34,"samples":0,"ahead":1,"behind":32' build/oversize-sequence.jsonl
 	status=0; $(GENERATE) R </dev/null | $(INSPECT) /dev/stdin --follow 1 --raw-a >build/over-budget.bin || status=$$?; test $$status = 4
 	test ! -s build/over-budget.bin
 	$(GENERATE) f </dev/null >build/flows.pcap
-	$(INSPECT) build/flows.pcap --endpoints </dev/null >build/flows.jsonl
+	ulimit -s 6144 && $(INSPECT) build/flows.pcap --conversations --where frame.number=4098 </dev/null >build/flow-match.jsonl
+	test "$$(wc -l <build/flow-match.jsonl)" = 2
+	grep -Fq '"first":4096,"last":4098' build/flow-match.jsonl
+	grep -Fq '"first_match":4098,"last_match":4098' build/flow-match.jsonl
+	grep -Fq '"limited_packets":1,"tracked_conversations":4096,"matched_packets":1' build/flow-match.jsonl
+	status=0; (ulimit -s 6144 && $(INSPECT) build/flows.pcap --tsv tcp.src_port --where 'tcp.stream=4095 && flow.first=4096') </dev/null >build/last.tsv 2>build/last.stderr || status=$$?; test $$status = 4
+	printf 'packet\ttcp.src_port\n4096\t53248\n4098\t53248\n' | cmp - build/last.tsv
+	grep -Fq 'flow filter table full' build/last.stderr
+	status=0; $(INSPECT) build/flows.pcap --where '!flow.first' </dev/null >build/unassigned 2>build/last.stderr || status=$$?; test $$status = 4
+	test ! -s build/unassigned
+	status=0; (ulimit -s 6144 && $(INSPECT) build/flows.pcap --conversations --where 'flow.first=4096 && frame.number=4098') </dev/null >build/last-flow 2>build/last.stderr || status=$$?; test $$status = 4
+	cmp build/flow-match.jsonl build/last-flow
+	status=0; (ulimit -s 6144 && $(INSPECT) build/flows.pcap --endpoints --where 'tcp.stream=4095') </dev/null >build/last-endpoints 2>build/last.stderr || status=$$?; test $$status = 4
+	grep -Fq '"endpoints":2,"conversations":1' build/last-endpoints
+	status=0; $(INSPECT) build/flows.pcap --capture --where 'flow.first=4096' </dev/null >build/last.pcap 2>build/last.stderr || status=$$?; test $$status = 4
+	$(INSPECT) build/flows.pcap --capture --where 'frame.number=4096 || frame.number=4098' </dev/null | cmp - build/last.pcap
+	ulimit -s 6144 && $(INSPECT) build/flows.pcap --endpoints </dev/null >build/flows.jsonl
 	test "$$(wc -l <build/flows.jsonl)" = 4098
 	grep -Fq '"endpoints":4097,"conversations":4096,"skipped_packets":0,"limited_packets":1' build/flows.jsonl
 	grep -Fq '"received":{"packets":8192,"captured":"327680"' build/flows.jsonl

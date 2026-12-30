@@ -21,7 +21,7 @@ decoder. Neither depends on the other.
 ## Try it
 
 Use a Linux x86-64 host with GNU Make, timeout and the release Omega compiler.
-The development baseline is [Omega f0013bcf](https://github.com/CathedralOS/Omega/commit/f0013bcf0f448dc27469388f2e19a03a9339d98b).
+The development baseline is [Omega b74e4359](https://github.com/CathedralOS/Omega/commit/b74e4359739bf9552b03f121240c735c51a1c224).
 With sibling checkouts, from the Network root
 
 ```sh
@@ -99,7 +99,7 @@ for fixtures, simulations and interoperability checks.
 | Exchange messages | [DNS](protocols/dns/), [DHCPv4](protocols/dhcp/), [HTTP/1.1](protocols/http/), [WebSocket](protocols/websocket/), [TLS record framing](protocols/tls/) |
 | Drive clients | [DNS transactions](clients/dns/), [DHCP leases](clients/dhcp/), [host datagrams](adapters/omega/), [staggered dual-stack dial](hosted/racing/) |
 | Prepare a browser request | [URL](protocols/url/), [IDNA](hosted/idna/), [PSL](hosted/psl/), [HSTS](hosted/hsts/), [cookies](clients/cookies/), [private cache](clients/cache/), [CORS](hosted/cors/) |
-| Establish a session | [WebSocket opening](clients/websocket/), [secure WebSocket client](hosted/wss/), [STUN Binding](clients/stun/), [authenticated Binding](clients/stun_auth/), [authoritative DNS exercise](examples/resolver/) |
+| Establish a session | [WebSocket opening](clients/websocket/), [secure WebSocket client](hosted/wss/), [STUN Binding](clients/stun/), [authenticated Binding](clients/stun_auth/), [ICE Lite](clients/ice_lite/), [authoritative DNS exercise](examples/resolver/) |
 | Manage an IP path | [Address admission](stack/configuration/), [Reassembly](stack/reassembly/), [neighbors](stack/neighbor/), [routes](stack/routing/), [path MTU](stack/pmtu/) |
 | Read and write captures | [PCAP](capture/pcap/), [PCAPNG](capture/pcapng/) |
 | Find evidence | [Statistics](analysis/statistics/), [Packet fields](analysis/packet/), [predicates](analysis/query/), [JSON Lines CLI](tools/inspect/) |

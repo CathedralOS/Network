@@ -18,6 +18,9 @@ wire bytes with Network's current provider and analyzer.
 - The host peer and replay use Network's regular compiler. Keep the
   compiler and bundled library paths together for each build.
 
+See [boot compatibility](compatibility.md) for checks on Cathedral
+6419011d and the incompatible upstream library moves.
+
 This exercise does not qualify current Cathedral for boot. In the
 separate Cathedral dff1e743 checkout, Network's f0013bcf compiler rejects
 the host harness terminal match. The kernel manifest requests the

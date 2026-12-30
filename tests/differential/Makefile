@@ -34,6 +34,7 @@ compare:
 	cp $(SRC)/dns-answers.pcap $(D)/dns-answers.pcap
 	cp $(SRC)/ntp.pcap $(D)/ntp.pcap
 	cp $(SRC)/stun.pcap $(D)/stun.pcap
+	cp tools/inspect/fixtures/export.pcap $(D)/export.pcap
 	cp $(SRC)/links.pcapng $(D)/links.pcapng
 	for name in dns mixed; do timeout 10 $(EDITCAP) -F pcapng $(D)/$$name.pcap $(D)/$$name.pcapng; done
 	timeout 10 $(EDITCAP) -F pcapng -s 42 $(D)/dns.pcap $(D)/short.pcapng
@@ -80,9 +81,39 @@ compare:
 	cut -f1 $(SRC)/fields.tsv | LC_ALL=C sort >$(D)/expected-names
 	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual $(D)/tcp-options.pcap.actual $(D)/ipv6-options.pcap.actual $(D)/dns-answers.pcap.actual $(D)/ntp.pcap.actual $(D)/stun.pcap.actual | LC_ALL=C sort -u >$(D)/observed-names
 	diff -u $(D)/expected-names $(D)/observed-names
+	for name in dns.pcap dns.pcapng stun.pcap tcp.pcap export.pcap; do \
+	  capture=$(D)/$$name; \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -T json -e frame.number -e frame.time_epoch -e frame.len -e frame.cap_len -e ip.src -e ip.dst -e tcp.srcport -e tcp.dstport -e udp.srcport -e udp.dstport -e tcp.stream -e udp.stream -e tcp.analysis.initial_rtt >"$$capture.streams"; \
+	  timeout 10 $(INSPECT) "$$capture" --conversations >"$$capture.flows"; \
+	  timeout 10 $(INSPECT) "$$capture" --conversations --where 'frame.number=2' >"$$capture.match"; \
+	  jq -es --slurpfile filtered "$$capture.match" --slurpfile reference "$$capture.streams" -f $(SRC)/conversations.jq "$$capture.flows"; \
+	done
+	timeout 10 $(INSPECT) $(D)/export.pcap --conversations --where 'udp' | jq -es 'length == 1 and .[0].conversations==0 and .[0].tracked_conversations==1'
+	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/application.pcap -Y 'tcp.stream == 1 && tcp.srcport == 443' -T fields -e frame.number -e tcp.srcport >$(D)/tcp-stream.reference
+	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --tsv tcp.src_port --where 'tcp.stream=1 && flow.first=9 && flow.reverse=true' >$(D)/tcp-stream.actual
+	tail -n +2 $(D)/tcp-stream.actual | diff -u $(D)/tcp-stream.reference -
+	test "$$(wc -l <$(D)/tcp-stream.reference)" = 2
+	timeout 10 $(TSHARK) -n -r $(D)/stun.pcap -Y 'udp.stream >= 1' -T fields -e frame.number -e udp.srcport >$(D)/udp-stream.reference
+	timeout 10 $(INSPECT) $(D)/stun.pcap --tsv udp.src_port --where 'udp.stream>=1 && flow.reverse=false && !tcp.stream' >$(D)/udp-stream.actual
+	tail -n +2 $(D)/udp-stream.actual | diff -u $(D)/udp-stream.reference -
+	test "$$(wc -l <$(D)/udp-stream.reference)" = 2
+	timeout 10 $(INSPECT) $(D)/dns.pcapng --capture --where 'udp.stream=0 && flow.reverse=true' | cmp - $(D)/dns.pcapng.selected
+	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --capture --where 'tcp.stream=1' >$(D)/tcp-stream.pcap
+	timeout 10 $(TSHARK) -n -r $(D)/tcp-stream.pcap -T fields -e frame.time_epoch -e frame.len -e tcp.seq_raw -e tcp.srcport >$(D)/stream-frames.actual
+	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/application.pcap -Y 'tcp.stream==1' -T fields -e frame.time_epoch -e frame.len -e tcp.seq_raw -e tcp.srcport | diff -u $(D)/stream-frames.actual -
+	test "$$(wc -l <$(D)/stream-frames.actual)" = 6
 	timeout 10 $(INSPECT) $(D)/tcp.pcap --follow 1 --hex >$(D)/follow.jsonl
 	timeout 10 $(TSHARK) -n -r $(D)/tcp.pcap -T json -e frame.number -e tcp.stream -e frame.len -e frame.cap_len -e tcp.len -e tcp.seq_raw -e tcp.payload -e tcp.srcport >$(D)/follow.tshark
 	jq -ne --slurpfile observed $(D)/follow.jsonl --slurpfile reference $(D)/follow.tshark -f $(SRC)/follow.jq
+	for tuple in export:1:0 application:1:0 application:9:1 tcp:1:0; do \
+	  IFS=: read -r name first stream <<<"$$tuple"; \
+	  capture=tools/inspect/fixtures/$$name.pcap; target=$(D)/sequence-$$name-$$first; \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -o tcp.relative_sequence_numbers:FALSE -Y "tcp.stream==$$stream" -T json -e frame.number -e tcp.seq_raw -e tcp.nxtseq -e tcp.ack_raw -e tcp.window_size_value -e tcp.len -e tcp.analysis.acks_frame -e tcp.analysis.ack_rtt -e tcp.analysis.lost_segment >"$$target.reference"; \
+	  timeout 10 $(INSPECT) "$$capture" --follow "$$first" --sequence >"$$target.rows"; \
+	  jq -es --argjson first "$$first" --slurpfile reference "$$target.reference" -f $(SRC)/sequence.jq "$$target.rows"; \
+	done
+	jq -es '.[-1].samples==6 and .[-1].pending==0 and .[3].acks_packet==3 and .[3].ack_rtt_ticks=="1000000"' $(D)/sequence-export-1.rows
+	jq -es '.[-1].ahead==1 and .[-1].behind==2 and .[1].distance==1 and .[1].discarded==1 and .[-1].samples==0' $(D)/sequence-tcp-1.rows
 	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/export.pcap -q -z follow,tcp,raw,0 >$(D)/raw.tshark
 	timeout 10 $(INSPECT) tools/inspect/fixtures/export.pcap --follow 1 --raw-a | od -An -tx1 -v | tr -d ' \n' >$(D)/raw-a
 	timeout 10 $(INSPECT) tools/inspect/fixtures/export.pcap --follow 1 --raw-b | od -An -tx1 -v | tr -d ' \n' >$(D)/raw-b

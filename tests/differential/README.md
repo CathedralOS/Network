@@ -234,3 +234,40 @@ decoded addresses and port while the wire bytes remain masked. Compare
 both address families by value and by CIDR filters. The mapped IPv6
 fixture has eight nonzero groups and the reference check requires that
 shape. These four packets test individual observations, not pairing.
+
+## Conversation selection and opening timing
+
+[conversations.jq](conversations.jq) reconstructs five inputs from
+TShark stream IDs and packet fields. It checks both endpoints, per-direction
+counts and sizes, truncation, clock range, and TCP initial RTT on the
+clean SYN-to-FIN exchange. A second run selects frame 2 on each input.
+The conversation still starts at its original packet and retains both
+directions. The STUN fixture keeps three conversations in the table while
+emitting only one. A UDP predicate on the TCP fixture emits an empty
+selection summary. The independent [capacity check](../../benchmarks/capture/Makefile)
+retains the final occupied slot even after an over-budget tuple.
+
+The stream comparison also checks the zero-based number on each
+conversation. Selecting TCP stream 1 in the application capture with a
+reverse direction test yields the two packets sent from port 443.
+Exporting that stream with `--capture` preserves six timestamps, lengths,
+sequence numbers and sender ports as compared with TShark. The UDP check
+selects the other two STUN streams and verifies that a PCAPNG DNS reply
+selected by direction is byte-identical to the field-selected subset.
+
+## TCP analysis example
+
+[sequence.jq](sequence.jq) compares 26 segment rows from four TCP
+conversations. Use `tcp.relative_sequence_numbers:FALSE` for raw
+coordinates. Check sequence and next sequence, ACK, receive window,
+payload length, and TShark's `tcp.analysis.acks_frame`,
+`tcp.analysis.ack_rtt` and `tcp.analysis.lost_segment` observations.
+
+In [export.pcap](../../tools/inspect/fixtures/export.pcap), frame 3 starts
+at 101 and sends five bytes. Frame 4 returns ACK 106. Both readers map
+that ACK to packet 3 with an observed delta of 1 second. The seven-frame
+exchange yields six timing samples. In
+[tcp.pcap](../../tools/inspect/fixtures/tcp.pcap), packet 2 skips a byte.
+The sequence observer reports one gap, two starts below its prior edge
+and no RTT. The test does not equate the latter starts with TShark's
+heuristic retransmission classifications.

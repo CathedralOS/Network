@@ -25,6 +25,42 @@ origin is `https://xn--fa-hia.test:8443`. Supply only an unchanged
 successful result of this API as the redirect base. A plain ASCII parser
 can accept opaque A-labels without IDNA validation.
 
+## Preparing browser text
+
+Use [browser.omg](browser.omg) for the opt-in UTF-8 path and query
+profile. The existing `idna.prepare` and `idna.redirect` retain the
+strict ASCII path contract.
+
+```omega
+use {network_hosted_idna}/browser.omg;
+use {network_url}/target.omg as url;
+
+let first: |url|::Target = |browser|::prepare("https://Bücher.example/雪 中?q='λ'");
+let next: |url|::Target = |browser|::redirect(@first, "../é");
+```
+
+Check each status before consuming any fields or using a result as a
+base. Here the ASCII origin is `https://xn--bcher-kva.example`.
+The first request target is `/%E9%9B%AA%20%E4%B8%AD?q=%27%CE%BB%27`
+and the next is `/%C3%A9`.
+
+**Parsing grants no permission.** Before each use compare the resulting
+scheme, origin and request target with independent policy. Apply HSTS,
+redirect and cookie checks where required. Authorize resolved endpoints
+independently. Never reuse the origin grant for a different host.
+
+The helper separates the authority before escaping text. It preserves
+existing escapes and encodes UTF-8 path and query bytes as uppercase
+percent escapes. It also encodes interior spaces, quotes and angle
+brackets, path backticks, braces and carets, and apostrophes in HTTP(S)
+queries. The fragment is excluded from the request. Leading or trailing
+spaces, ASCII controls, backslashes, malformed escapes, mapped numeric
+hosts and user information remain disallowed. The 8192-byte input and
+4096-byte request-target limits also apply after encoding.
+
+See the [offline WPT comparison](../../tests/url_interop/) for supported
+cases and exact divergence indexes.
+
 ## Trust and limits
 
 * Split authority using ASCII delimiters first. Only the domain component

@@ -47,6 +47,21 @@ stream limits below the request count, blocked submission or any stream
 error fail the batch. Some requests may already have reached the peer.
 The caller must discard the whole output on failure.
 
+Use `batch_with_headers` with an additional mutable slice of exactly
+one Block per request to retain final response fields. Give the
+application a direct dependency on `protocols/http` to read the Block
+and Field members. See [grouped](../../tests/http3/main.omg).
+The [shared layout](../../protocols/http/metadata.omg) preserves repeated
+fields and order. Use the recorded spans for names and values. The status
+is separate. Treat these bytes as sensitive, including any Set-Cookie.
+The client never follows Location or sends a cookie on its own.
+
+The opt-in header buffer holds 64 ordinary fields and 16384 bytes per
+response, including the four formatting bytes per field. Exceeding either
+bound fails the batch with LIMIT. On failure all output Blocks retain
+their prior values. On success use only the first count entries and length
+bytes. As with the body, use outputs only after checking the whole batch.
+
 Only OK makes the HTTP status and first `length` bytes available. Check
 the status, including redirects or errors. Discard any partial writes on
 failure. HANDSHAKE reports a transport rejection before establishment and
@@ -61,7 +76,7 @@ windows are capped at 1 MiB and 512 KiB. The profile accepts up to 32 KiB
 per decoded field section, names through 256 bytes and values through
 8192 bytes. It rejects trailers, duplicate lengths, malformed pseudo-fields
 and body-length mismatches. Body bytes retain any content coding. There
-is no header export, cookie or browser policy, automatic redirect, pool,
+is no cookie or browser policy, automatic redirect, pool,
 0-RTT, connection migration, HTTP/2 fallback or per-stream cancellation here.
 Opaque handles are private. Native structures use the Linux x86-64 layout
 in quiche.h, with 16-byte sockaddr_in, 28-byte sockaddr_in6, 32-byte receive info, 288-byte
@@ -93,4 +108,6 @@ to exercise the 150 ms deadline. Port 35445 presents an expired leaf.
 An eight-stream IPv4 batch mixes a large response, HTML, 404 and full
 buffers. Three requests share an IPv6 connection. Further tests check
 a mixed-origin batch, output space, a ninth request and a one-byte
-per-stream overflow. The whole test has an external timeout.
+per-stream overflow. Check the IPv6 response metadata against the
+server's explicit MIME map and file sizes. A short Block slice is refused
+before contact. A late body overflow leaves both Blocks untouched. The whole test has an external timeout.
