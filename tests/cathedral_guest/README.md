@@ -1,5 +1,8 @@
 # Historical Cathedral UDP guest lab
 
+See [the userspace lab](userspace.md) for the 9594cd9f application
+on this kernel and an offline replay of its DHCP, ARP and ICMP traffic.
+
 This optional Linux x86-64 lab crosses a real emulated device boundary.
 A disposable Cathedral userspace program gets the device grant, acquires
 a DHCP lease, resolves its gateway and verifies an ICMP reply. A small
