@@ -4,6 +4,12 @@ The `network_conversations` package consumes [packet reports](../packet/) and as
 
 Initialize a zeroed `observe.omg` Table. For each frame call `observe(@mutable table, scope, packet_id, @report)`. IDs are unique increasing nonzero file-order numbers. A scope contains PCAPNG section and interface indices, both zero for classic PCAP. The returned observation names the conversation by its first packet and indicates direction. Zero means skipped or over budget.
 
+For a stable external representation, see the [protobuf guide](../../tools/inspect/guides/protobuf.md).
+Field numbers belong to each passive record. Keep the packet, direction,
+scope, clock and opening IDs stable even across declaration moves.
+`Table` and `Cell` contain internal indices. Export the observations and
+selection evidence separately from those structures.
+
 ## Identity and accounting
 
 - Group by capture scope, VLAN depth and IDs, IP version, transport and unordered address/port pair. The first sender is A. Forward means A to B. No client/server role is inferred. For identical endpoint pairs only the forward direction is distinguishable. IPv4 and IPv6 addresses use network-order integers with IPv4 in the low word.
