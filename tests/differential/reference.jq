@@ -12,6 +12,15 @@ def hex:
 def normalize($name):
   if . == "True" then "1"
   elif . == "False" then "0"
+  elif $name == "stun.cookie" then hex
+  elif $name == "stun.id.high" then .[:8] | hex
+  elif $name == "stun.id.low" then .[8:] | hex
+  elif $name | startswith("stun.mapped.ipv6.") then
+    # RFC 5769 section 2.3 has eight nonzero groups. TShark formats the
+    # decoded address while the raw spans still contain the XOR encoding.
+    split(":") | if length != 8 then error("expected eight IPv6 groups") else . end |
+    map(("0000"+.)[-4:]) | join("") |
+    if $name | endswith(".high") then .[:16] else .[16:] end | hex
   elif $name == "ntp.poll_raw" or $name == "ntp.precision_raw" then hex
   elif $name == "tcp.options.sack_permitted" and . == "0402" then "1"
   elif $name | endswith(".checksum_status") then

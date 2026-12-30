@@ -1,0 +1,145 @@
+// STUN and TURN share a UDP port. Require a modern message cookie before
+// attaching evidence, and keep unknown methods outside the Binding profile.
+use {network_dissector}/udp.omg as ext;
+use {network_stun}/wire.omg as stun;
+use {network_internet}/bytes.omg as be;
+
+public const LAYER: u8 = 22;
+public const FIRST: u16 = 220;
+public const LAST: u16 = 233;
+
+public machine schema(
+) -> |ext|::Schema {
+    |ext|::Schema {
+        version: 1,
+        port: 3478,
+        layer: LAYER,
+        first: FIRST,
+        fields: LAST - FIRST + 1
+    }
+}
+
+public machine name(
+    code: u16
+) -> @[u8] {
+    transition code {
+        0 -> "stun",
+        1 -> "stun.type",
+        2 -> "stun.length",
+        3 -> "stun.cookie",
+        4 -> "stun.id.high",
+        5 -> "stun.id.low",
+        6 -> "stun.mapped.family",
+        7 -> "stun.mapped.port",
+        8 -> "stun.mapped.ipv4",
+        9 -> "stun.mapped.ipv6.high",
+        10 -> "stun.mapped.ipv6.low",
+        11 -> "stun.error.class",
+        12 -> "stun.error.number",
+        13 -> "stun.fingerprint",
+        14 -> "stun.fingerprint_valid",
+        _ -> "unknown"
+    }
+}
+
+public machine recognizes(
+    bytes: @[u8]
+) -> bool8 {
+    bytes.length >= 8 && (bytes[0] & 0xc0) == 0 && |be|::dword(bytes, 4) == 0x2112a442
+}
+
+public machine read(
+    context: |ext|::Context,
+    bytes: @[u8]
+) -> |ext|::Evidence satisfies |ext|::Decoder::read {
+    let matched: bool8 = |ext|::matches(schema(), context) && recognizes(bytes);
+    transition {
+        !matched || bytes.length < 8 -> |ext|::Evidence { .. },
+        _ -> decode(context.declared, bytes)
+    }
+}
+
+machine pair(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= bytes.length && bytes.length - offset >= 8
+{
+    ((|be|::dword(bytes, offset) as u64) << 32) | (|be|::dword(bytes, offset + 4) as u64)
+}
+
+machine decode(
+    declared: u64,
+    bytes: @[u8]
+) -> |ext|::Evidence
+    requires bytes.length >= 8
+{
+    let view: |stun|::Message = |stun|::decode(bytes);
+    let length: u64 = |be|::word(bytes, 2) as u64;
+    mutable result: |ext|::Evidence;
+    result.status = match {
+        declared != length +| 20 || length % 4 != 0 || bytes.length > declared -> |ext|::Status::Invalid,
+        declared > 4096 || view.status == |stun|::LIMIT -> |ext|::Status::Limit,
+        bytes.length < declared -> |ext|::Status::Short,
+        view.status == |stun|::UNSUPPORTED -> |ext|::Status::Unsupported,
+        view.status == |stun|::OK -> |ext|::Status::Complete,
+        _ -> |ext|::Status::Invalid
+    };
+    result.header = match bytes.length < 20 {
+        true -> bytes.length,
+        false -> 20
+    };
+    |ext|::add(@mutable result, 1, 0, 2, |be|::word(bytes, 0) as u64);
+    |ext|::add(@mutable result, 2, 2, 2, length);
+    |ext|::add(@mutable result, 3, 4, 4, 0x2112a442);
+    match bytes.length >= 20 {
+        true -> {
+            |ext|::add(@mutable result, 4, 8, 4, |be|::dword(bytes, 8) as u64);
+            |ext|::add(@mutable result, 5, 12, 8, pair(bytes, 12));
+        },
+        false -> {}
+    };
+    match result.status == |ext|::Status::Complete {
+        true -> attributes(@mutable result, @view),
+        false -> {}
+    };
+    match view.fingerprint || view.status == |stun|::BAD_FINGERPRINT {
+        true -> {
+            let valid: u64 = match view.fingerprint {
+                true -> 1,
+                false -> 0
+            };
+            |ext|::add(@mutable result, 13, bytes.length - 4, 4, |be|::dword(bytes, bytes.length - 4) as u64);
+            |ext|::add(@mutable result, 14, bytes.length - 4, 4, valid);
+        },
+        false -> {}
+    };
+    result
+}
+
+// Attribute values are derived by the common wire reader. Spans continue
+// to refer to the encoded bytes on the wire.
+machine attributes(
+    result: @mutable |ext|::Evidence,
+    view: @|stun|::Message
+) {
+    let base: u64 = view.value_offset;
+    match {
+        view.error != 0 -> {
+            |ext|::add(result, 11, base +| 2, 1, (view.error / 100) as u64);
+            |ext|::add(result, 12, base +| 3, 1, (view.error % 100) as u64);
+        },
+        view.mapped.family != 0 -> {
+            |ext|::add(result, 6, base +| 1, 1, view.mapped.family as u64);
+            |ext|::add(result, 7, base +| 2, 2, view.mapped.port as u64);
+            match view.mapped.family == 1 {
+                true -> |ext|::add(result, 8, base +| 4, 4, |be|::dword(@view.mapped.bytes[..], 0) as u64),
+                false -> {
+                    |ext|::add(result, 9, base +| 4, 8, pair(@view.mapped.bytes[..], 0));
+                    |ext|::add(result, 10, base +| 12, 8, pair(@view.mapped.bytes[..], 8));
+                }
+            };
+        },
+        _ -> {}
+    };
+}

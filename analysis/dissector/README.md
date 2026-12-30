@@ -42,8 +42,8 @@ Use [the packet adapter](../packet/extension.omg) with a report from
 [`private_extension`](../packet/tests.omg) uses UDP port 9999 and a
 four-byte message. Private layers 27–31 and field IDs 32768–65535 stay
 separate from built-in additions. Validate the schema with `private_schema`.
-UDP ports 53 and 123 are assigned. Existing DNS and DHCPv4 handling and
-the linked NTP adapter take precedence over private decoders.
+UDP ports 53, 123 and 3478 are assigned. Existing DNS and DHCPv4 handling and
+the linked NTP and STUN adapters take precedence over private decoders.
 
 1. Call `payload(@report)`. Require `available`, a matching schema and
    `offset <= end <= frame.length` before slicing. The body excludes
@@ -56,9 +56,9 @@ the linked NTP adapter take precedence over private decoders.
    unchanged. One payload can have at most one extension.
 3. Read private fields with `field(@report, id, occurrence)`. Your consumer
    owns private names. The standard inspector exposes only its source-linked
-   catalog. To include an adapter there, assign public IDs, link it in
-   [extension.omg](../packet/extension.omg), map names in
-   [inspect.omg](../packet/inspect.omg) and [layers.omg](../packet/layers.omg),
+   catalog. To include an adapter there, assign public IDs, link it and
+   map names in [profiles.omg](../packet/profiles.omg), expose its layer in
+   [layers.omg](../packet/layers.omg),
    and register the presence filter in [catalog.omg](../query/catalog.omg).
 
 Run `make check-analysis/dissector check-analysis/packet` from the root.

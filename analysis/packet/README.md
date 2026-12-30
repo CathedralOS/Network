@@ -20,7 +20,7 @@ SLL (113) and SLL2 (276). The IP lengths bound each transport.
 The inspector does not reassemble traffic. UDP port 53 selects DNS by
 heuristic and sets dns_by_port. IPv4 UDP ports 67 and 68 together select
 DHCPv4. The [extension adapter](extension.omg) handles otherwise unassigned
-UDP port 123 and supports [private observations](../dissector/). These
+UDP ports 123 and 3478 and supports [private observations](../dissector/). These
 selections carry no authority or guarantee of intent.
 
 | Field IDs | Evidence |
@@ -47,6 +47,7 @@ selections carry no authority or guarantee of intent.
 | 171–174 | DNS answer classes, data lengths and IN AAAA network-order high and low halves |
 | 180–183 | Repeated VLAN ID, priority, drop eligible indicator and encapsulated EtherType |
 | 200–212 | [NTPv4](../ntp/) first-byte flags, stratum, exponents, delay, dispersion, reference ID and four timestamps |
+| 220–233 | [STUN](../stun/) message header, transaction ID, decoded IPv4 or IPv6 mapping, error and fingerprint status |
 
 Use `field(@report, id, occurrence)` for a stable ID and zero-based occurrence.
 An absent field returns ID zero. Positions in the field array can change
