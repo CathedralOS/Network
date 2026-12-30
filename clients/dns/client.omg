@@ -1,0 +1,173 @@
+use {omega}/language/core/collections/slice.omg;
+use {network_dns}/wire.omg as dns;
+
+// One transaction per slot. The transport assigns a stable nonzero peer key.
+// Generation identifies local completions and timers, never a wire field.
+public data Phase [copy] {
+    case Idle;
+    case Sending;
+    case Waiting;
+    case Completed;
+    case TimedOut;
+    case Refused;
+    case Cancelled;
+}
+
+public data Transaction {
+    phase: Phase;
+    generation: u64;
+    deadline: u64;
+    peer: u64;
+    id: u16;
+    kind: u16;
+    name: [u8; 253];
+    length: u64;
+    result: |dns|::Answer;
+}
+
+machine active(
+    t: @Transaction
+) -> bool8 {
+    (t.phase in Phase::Sending) || (t.phase in Phase::Waiting)
+}
+
+// A zero result never replaces the slot. Only send the returned prefix once.
+public machine begin(
+    t: @mutable Transaction,
+    out: @mutable [u8],
+    name: @[u8],
+    id: u16,
+    kind: u16,
+    peer: u64,
+    now: u64,
+    deadline: u64
+) -> u64 {
+    let busy: bool8 = active(t);
+    transition {
+        busy || deadline <= now || peer == 0 || name.length > 253 || t.generation == 0xffffffffffffffff -> 0,
+        _ -> prepare(t, out, name, id, kind, peer, deadline)
+    }
+}
+
+machine prepare(
+    t: @mutable Transaction,
+    out: @mutable [u8],
+    name: @[u8],
+    id: u16,
+    kind: u16,
+    peer: u64,
+    deadline: u64
+) -> u64
+    requires t.generation < 0xffffffffffffffff
+{
+    let n: u64 = |dns|::query(out, name, id, kind);
+    let result: u64 = match n > 0 && n <= out.length {
+        true -> {
+            mutable empty: |dns|::Answer;
+            let copied: bool8 = |slice|::copy_bytes_range(name, @mutable t.name[..], 0, 0, name.length);
+            t.generation = t.generation + 1;
+            t.length = name.length;
+            t.id = id;
+            t.kind = kind;
+            t.peer = peer;
+            t.deadline = deadline;
+            t.phase = Phase::Sending;
+            match copied {
+                true -> {
+                    t.result = empty;
+                    n
+                },
+                false -> 0
+            }
+        },
+        false -> 0
+    };
+    result
+}
+
+public machine expire(
+    t: @mutable Transaction,
+    generation: u64,
+    now: u64
+) -> bool8 {
+    let due: bool8 = active(t) && generation == t.generation && now >= t.deadline;
+    let expired: bool8 = match due {
+        true -> {
+            t.phase = Phase::TimedOut;
+            true
+        },
+        false -> false
+    };
+    expired
+}
+
+public machine cancel(
+    t: @mutable Transaction,
+    generation: u64
+) -> bool8 {
+    let open: bool8 = active(t) && generation == t.generation;
+    let cancelled: bool8 = match open {
+        true -> {
+            t.phase = Phase::Cancelled;
+            true
+        },
+        false -> false
+    };
+    cancelled
+}
+
+public machine sent(
+    t: @mutable Transaction,
+    generation: u64,
+    now: u64,
+    success: bool8
+) -> bool8 {
+    let late: bool8 = expire(t, generation, now);
+    let accepted: bool8 = match !late && generation == t.generation && (t.phase in Phase::Sending) {
+        true -> {
+            t.phase = match success {
+                true -> Phase::Waiting,
+                false -> Phase::Refused
+            };
+            true
+        },
+        false -> false
+    };
+    accepted
+}
+
+// Ignore uncorrelated or malformed replies. A trusted local timer wins ties.
+public machine receive(
+    t: @mutable Transaction,
+    peer: u64,
+    now: u64,
+    packet: @[u8]
+) -> bool8 {
+    let generation: u64 = t.generation;
+    let late: bool8 = expire(t, generation, now);
+    let n: u64 = t.length;
+    transition {
+        late || !(t.phase in Phase::Waiting) || t.peer != peer || n > 253 -> false,
+        _ -> interpret(t, n, packet)
+    }
+}
+
+machine interpret(
+    t: @mutable Transaction,
+    n: u64,
+    packet: @[u8]
+) -> bool8
+    requires n <= 253
+{
+    let a: |dns|::Answer = |dns|::answer(packet, @t.name[0..n], t.id, t.kind);
+    let done: bool8 = match a.status == |dns|::OK || a.status == |dns|::TRUNCATED || a.status == |dns|::NXDOMAIN || a.status == |dns|::NO_DATA
+            || a.status == |dns|::UNSUPPORTED || a.status == |dns|::SERVER_ERROR {
+        true -> {
+            t.result = a;
+            t.phase = Phase::Completed;
+            true
+        },
+        false -> false
+    };
+    done
+}
