@@ -113,6 +113,16 @@ no references into prior windows. Only `objects.OK` authorizes export.
 Both readers use [the same pairing checks](objects.omg). The window
 reader preserves field and body offsets across [HTTP framing windows](../../protocols/http/window.omg).
 
+For filtered message reports, supply a fresh one-element array of
+[`http_history.History`](http_history.omg) to `feed_events` on each call
+in place of `feed`. Keep the same array across all windows. Read the
+directional lists only after `objects.OK`. They cover complete requests
+and all replies, including interim statuses. `event.offset` is relative
+to that sender's stream. Host and request-target offsets are relative
+to the message. A close-delimited reply needs the original server FIN
+to identify its completion packet. The [inspector](../../tools/inspect/views/large/http_events.omg)
+maps those coordinates back to the verified capture for field selection.
+
 [Content coding](coding.omg) classifies the final response headers.
 HTTP/1.1 uses wire spans and HTTP/2 uses the decoded HPACK fields.
 Informational responses do not set the coding. A duplicate header or

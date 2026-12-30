@@ -136,8 +136,15 @@ compare: replay-events
 REPLAY = timeout 15 $(INSPECT) $(D)/replay-http2.pcap --follow 1 --large --decode http2
 replay-events:
 	mkdir -p $(D)
+	# Cathedral's response is retransmitted. Emit exactly one response
+	# using the first original packet that supplied these bytes.
+	timeout 10 $(TSHARK) -n -r tests/cathedral_http/exchange.pcap -d tcp.port==18181,http -Y http -T fields -e frame.number -e http.request.method -e http.response.code -e http.request_in -e http.content_length >$(D)/cathedral-events.reference
+	test "$$(wc -l <$(D)/cathedral-events.reference)" = 2
+	ulimit -s 4096; timeout 10 $(INSPECT) tests/cathedral_http/exchange.pcap --follow 13 --large --decode http --tsv http.request.method,http.response.code,http.request_in,http.content_length | tail -n+2 | diff -u $(D)/cathedral-events.reference -
+	timeout 10 $(INSPECT) $(HTTP_INPUT) --follow 1 --large --decode http --tsv http.host,http.request.uri.path --where 'http.request.uri.path=/part' | tail -n+2 | cmp - <(printf '8\t127.0.0.1:38080\t/part\n')
+	rc=0; timeout 10 $(INSPECT) $(H2_INPUT) --follow 1 --large --decode http --tsv http.request.method >$(D)/refused 2>/dev/null || rc=$$?; test "$$rc" = 10 && test ! -s $(D)/refused
 	# Compare complete ordered captures byte-for-byte with live-order dispatch.
-	ulimit -s 6144; for profile in "$(H2_INPUT) http2 38082" "$(TCP_DNS_INPUT) dns 53" "$(MQTT_INPUT) mqtt 19883" "$(WS_INPUT) websocket 80"; do \
+	ulimit -s 6144; for profile in "$(H2_INPUT) http2 38082" "$(TCP_DNS_INPUT) dns 53" "$(MQTT_INPUT) mqtt 19883" "$(WS_INPUT) websocket 80" "$(HTTP_INPUT) http 38080"; do \
 	  read -r path protocol port <<< "$$profile"; \
 	  timeout 10 $(INSPECT) "$$path" --decode "$$protocol" "$$port" >$(D)/ordered.jsonl; \
 	  timeout 10 $(INSPECT) "$$path" --follow 1 --large --decode "$$protocol" | cmp - $(D)/ordered.jsonl; \
