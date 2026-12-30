@@ -19,4 +19,6 @@ check:
 	    $(WEBSOCKETD) --sameorigin "$${extra[@]}" --address=127.0.0.1 --port="$$port" --ssl --sslkey="$$port.key" --sslcert="$$port.pem" /bin/cat >"$$port.log" 2>&1 & peers+=($$!); \
 	  done; \
 	  sleep .3; for pid in "$${peers[@]}"; do kill -0 "$$pid" || { cat 35451.log; exit 1; }; done; \
-	  G_DEBUG=fatal-warnings timeout 35 $(TRACE) ../wss "$$PWD/ca.pem" </dev/null || { code=$$?; tail -6 35451.log 35453.log; exit "$$code"; }
+	  G_DEBUG=fatal-warnings timeout 35 $(TRACE) ../wss "$$PWD/ca.pem" </dev/null || { code=$$?; tail -n 6 35451.log 35453.log; exit "$$code"; }; \
+	  grep -Fq '35451/' 35451.log; \
+	  if grep -Fq '/system-trust' 35451.log; then echo 'WSS upgrade reached peer under an untrusted CA' >&2; exit 1; fi
