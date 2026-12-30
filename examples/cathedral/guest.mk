@@ -6,7 +6,15 @@ smoke:
 	done
 	NETWORK="$$PWD"
 	test -x "$$QEMU" && test -s "$$OVMF" || { echo "Check QEMU and OVMF" >&2; exit 1; }
-	test -x "$$NETWORK/build/guest-web/cathedral_http"
+	modes=(allowed refused altered)
+	if test "$(GUEST)" = chromatic; then
+	    modes+=(offorigin duplicate)
+	    export NGINX_BIN="$${NGINX_BIN:-nginx}"
+	    command -v "$$NGINX_BIN" >/dev/null
+	    command -v tshark >/dev/null
+	else
+	    test -x "$$NETWORK/build/guest-web/cathedral_http"
+	fi
 	test -x "$$NETWORK/build/inspect/inspect"
 	test -s "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe"
 	test -x "$$LAB/Cathedral-tools/build/prior/bundle/omega-program"
@@ -49,10 +57,10 @@ smoke:
 	bundle="$$LAB/Cathedral-tools/build/prior/bundle/omega-program"
 	timeout 10 "$$bundle" --self-test
 	timeout 30 "$$bundle" "$$dir/bundle.env" "$$dir/esp/EFI/CATHEDRAL/BUNDLE.BIN"
-	export PEER="$$NETWORK/build/guest-web/cathedral_http"
+	export NETWORK PEER="$$NETWORK/build/guest-web/cathedral_http"
 	export DNSMASQ="$${DNSMASQ:-dnsmasq}" QEMU OVMF
 	cd "$$dir"
-	for mode in allowed refused altered; do
+	for mode in "$${modes[@]}"; do
 	    answer=10.0.2.2
 	    if test "$$mode" = refused; then answer=10.0.2.9; fi
 	    ANSWER="$$answer" MODE="$$mode" unshare --user --map-root-user --net bash <<'NETNS'
@@ -66,17 +74,30 @@ smoke:
 	    --log-facility=- --pid-file= --bind-interfaces --listen-address=127.0.0.1 \
 	    --port=53 --address=/omega.invalid/"$$ANSWER" --local-ttl=60 >dns.log 2>&1 &
 	dns=$$!
-	peer=("$$PEER")
-	if test "$$MODE" = altered; then peer+=(--alter); fi
-	timeout 130 "$${peer[@]}" >http.log 2>&1 &
+	trap 'kill "$$dns" 2>/dev/null || true' EXIT
+	if test "$(GUEST)" = chromatic; then
+	    mkdir "$$MODE"
+	    make -C "$$MODE" --no-print-directory -f "$$NETWORK/examples/chromatic/peer.mk" prepare
+	    # The user namespace maps only the invoking uid, as root.
+	    timeout 130 "$$NGINX_BIN" -g 'user root;' -p "$$PWD/$$MODE/" -e stderr -c "$$NETWORK/examples/chromatic/nginx.conf" >http.log 2>&1 &
+	else
+	    peer=("$$PEER")
+	    if test "$$MODE" = altered; then peer+=(--alter); fi
+	    timeout 130 "$${peer[@]}" >http.log 2>&1 &
+	fi
 	web=$$!
 	trap 'kill "$$dns" "$$web" 2>/dev/null || true' EXIT
+	web_ready() {
+	    if test "$(GUEST)" = chromatic; then test -s "$$MODE/nginx.pid"
+	    else grep -q 'HTTP peer ready' http.log
+	    fi
+	}
 	for _ in {1..50}; do
-	    if grep -q 'HTTP peer ready' http.log && grep -q 'started' dns.log; then break; fi
+	    if web_ready && grep -q 'started' dns.log; then break; fi
 	    sleep .1
 	done
 	kill -0 "$$dns" "$$web" || { cat dns.log http.log; exit 1; }
-	grep -q 'HTTP peer ready' http.log
+	web_ready
 	grep -q 'started' dns.log
 	: >serial.log
 	timeout 110 "$$QEMU" \
@@ -90,7 +111,7 @@ smoke:
 	while kill -0 "$$job" 2>/dev/null && ! grep -aq 'Cathedral kernel: user bundle exited' serial.log; do sleep .25; done
 	kill "$$job" 2>/dev/null || true
 	wait "$$job" || true
-	tail -17 serial.log
+	tail -22 serial.log
 	test -s guest.pcap
 	grep -Fq 'query[A] omega.invalid' dns.log
 	grep -Fq "omega.invalid is $$ANSWER" dns.log
@@ -98,38 +119,62 @@ smoke:
 	grep -aq 'Network supervisor has no device' serial.log
 	if test "$(GUEST)" = chromatic; then test "$$(grep -ac 'Chromatic origin and URL verified' serial.log)" = 1; fi
 	grep -aq 'Network DHCP lease and ARP probes verified' serial.log
-	if test "$$ANSWER" = 10.0.2.2; then
-	    test "$$(grep -ac 'Network closed flow denied' serial.log)" = 2
-	    grep -aq 'Network stale page dropped' serial.log
-	    grep -aq 'Network DNS A answer matched' serial.log
-	    grep -aq 'Network TCP recovered omitted GET' serial.log
-	    grep -aq 'Network socket accounts and broker grants released' serial.log
-	    if test "$$MODE" = altered; then
-	        grep -q 'Sent 8192 bytes with changed last byte' http.log
-	        grep -aq 'Network HTTP content refused' serial.log
-	        grep -aq 'Cathedral kernel: initial program stopped: Returned(14)' serial.log
-	        if grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
-	    else
-	        grep -q 'Received GET /stream and sent 8192 bytes' http.log
-	        grep -aq 'Network HTTP 8192-byte response verified' serial.log
-	        grep -aq 'Cathedral network: verified' serial.log
-	        grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' serial.log
-	    fi
-	    wait "$$web"
-	    trap 'kill "$$dns" 2>/dev/null || true' EXIT
-	else
+	if test "$(GUEST)" = chromatic; then
+	    kill -0 "$$web"
+	fi
+	if test "$$MODE" = refused; then
 	    test "$$(grep -ac 'Network closed flow denied' serial.log)" = 1
 	    grep -aq 'Network DNS destination refused' serial.log
 	    grep -aq 'Cathedral kernel: initial program stopped: Returned(12)' serial.log
-	    if grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
 	    kill -0 "$$web"
+	else
+	    case "$(GUEST),$$MODE" in
+	        cathedral,*|chromatic,offorigin) count=1;;
+	        chromatic,duplicate) count=2;;
+	        chromatic,allowed|chromatic,altered) count=3;;
+	        *) exit 1;;
+	    esac
+	    test "$$(grep -ac 'Network closed flow denied' serial.log)" = "$$((count + 1))"
+	    test "$$(grep -ac 'Network stale page dropped' serial.log)" = "$$count"
+	    test "$$(grep -ac 'Network TCP recovered omitted GET' serial.log)" = "$$count"
+	    grep -aq 'Network DNS A answer matched' serial.log
+	    if test "$$MODE" = allowed || test "$$MODE" = altered; then grep -aq 'Network socket accounts and broker grants released' serial.log; fi
+	    if test "$(GUEST)" = cathedral; then
+	        wait "$$web"
+	        trap 'kill "$$dns" 2>/dev/null || true' EXIT
+	        if test "$$MODE" = altered; then grep -q 'Sent 8192 bytes with changed last byte' http.log
+	        else grep -q 'Received GET /stream and sent 8192 bytes' http.log
+	        fi
+	    fi
+	    case "$$MODE" in
+	        duplicate)
+	            grep -aq 'Network HTTP media type refused' serial.log
+	            grep -aq 'Cathedral kernel: initial program stopped: Returned(13)' serial.log;;
+	        offorigin)
+	            grep -aq 'Chromatic document links refused' serial.log
+	            grep -aq 'Cathedral kernel: initial program stopped: Returned(15)' serial.log;;
+	        altered)
+	            grep -aq 'Network HTTP content refused' serial.log
+	            grep -aq 'Cathedral kernel: initial program stopped: Returned(14)' serial.log;;
+	        allowed)
+	            if test "$(GUEST)" = chromatic; then grep -aq 'Chromatic document, stylesheet and badge verified' serial.log
+	            else grep -aq 'Network HTTP 8192-byte response verified' serial.log
+	            fi
+	            grep -aq 'Cathedral network: verified' serial.log
+	            grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' serial.log;;
+	    esac
 	fi
+	if test "$$MODE" != allowed && grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
 	mv guest.pcap "$$MODE.pcap"
 	cp serial.log "$$MODE.log"
 	for log in dns http qemu; do mv "$$log.log" "$$MODE-$$log.log"; done
 	NETNS
+	    if test "$(GUEST)" = chromatic; then
+	        MODE="$$mode" make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/chromatic/peer.mk" verify
+	    fi
 	done
 	timeout 10 "$$NETWORK/build/inspect/inspect" refused.pcap --where tcp </dev/null >denied.jsonl
 	test ! -s denied.jsonl
 	echo "PASS: verified HTTP (0), rejected DNS (12), rejected body (14)"
+	if test "$(GUEST)" = chromatic; then echo "PASS: rejected duplicate media type (13), foreign child URL (15), nginx and TShark verified"; fi
 	echo "Captures and logs: $$dir"

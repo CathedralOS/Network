@@ -7,6 +7,7 @@ use {net}/control.omg;
 use {network_dns_client}/client.omg as resolver;
 use {network_dns}/wire.omg as dns;
 use {network_http}/wire.omg as http;
+use {network_http}/syntax.omg;
 use {network_internet}/bytes.omg as be;
 use {omega}/language/core/collections/slice.omg;
 use runtime.omg as clock;
@@ -20,6 +21,8 @@ public data Result [copy] {
     case Refused;
     case BadBody;
     case Verified;
+    case Resolved;
+    case Blocked;
 }
 
 machine open(
@@ -63,16 +66,26 @@ machine close(
     ok
 }
 
-public machine run(
+public data Connection {
+    receiver: u64;
+    sender: u64;
+    end: u64;
+    previous: u64;
+    address: u32;
+}
+
+public machine resolve(
     g: @|kernel|::Gate,
-    rx: u64,
-    tx: u64,
-    end: u64,
-    name: @[u8],
-    bytes: @[u8]
+    link: @mutable Connection,
+    name: @[u8]
 ) -> Result
     blocks?
 {
+    let rx: u64 = link.receiver;
+    let tx: u64 = link.sender;
+    let end: u64 = link.end;
+    link.previous = 0;
+    link.address = 0;
     mutable transaction: |resolver|::Transaction;
     mutable message: |channel|::Message;
     let flow: u64 = blocks? open(g, rx, tx, end);
@@ -101,7 +114,9 @@ public machine run(
                 },
                 true -> {
                     |clock|::report(g, "Network DNS A answer matched\n");
-                    blocks? request(g, rx, tx, end, flow, address, bytes)
+                    link.previous = flow;
+                    link.address = address;
+                    Result::Resolved
                 }
             }
         }
@@ -109,52 +124,71 @@ public machine run(
     result
 }
 
-machine request(
+// A successful reply is a complete fixed-length HTTP 200 response.
+// Set mime to enforce a media type. Check contents before use. A failed
+// request retires the connection, including the previous handle.
+public machine request(
     g: @|kernel|::Gate,
-    rx: u64,
-    tx: u64,
-    end: u64,
-    previous: u64,
-    address: u32,
-    bytes: @[u8]
-) -> Result
+    link: @mutable Connection,
+    bytes: @[u8],
+    mime: @[u8],
+    response: @mutable Response
+) -> bool8
     blocks?
 {
+    let rx: u64 = link.receiver;
+    let tx: u64 = link.sender;
+    let end: u64 = link.end;
+    let previous: u64 = link.previous;
+    let address: u32 = link.address;
+    link.previous = 0;
+    mutable parser: |http|::Stream;
+    response.size = 0;
+    response.body_start = 0;
+    response.pages = 0;
     mutable message: |channel|::Message;
     |be|::put32(@mutable message.bytes[..], 0, address);
     message.size = 4 +| bytes.length;
-    let flow: u64 = blocks? open(g, rx, tx, end);
-    // Send one otherwise valid page under the retired DNS handle. The
-    // provider must discard it before accepting this flow's real request.
+    let flow: u64 = match previous != 0 && address == EXPECTED_ADDRESS && bytes.length > 0 && bytes.length <= 1196 {
+        true -> blocks? open(g, rx, tx, end),
+        false -> 0
+    };
+    // A page carrying the previous handle must be dropped even if its
+    // bytes would otherwise be accepted for the current operation.
     let ready: bool8 = flow != 0 && flow != previous && |slice|::copy_bytes_range(bytes, @mutable message.bytes[..], 0, 4, bytes.length);
     let rejected: bool8 = ready && (blocks? |page|::publish(g, tx, previous, @message)) && (blocks? |rpc|::call_until(g, rx, tx, |control|::CHECK, flow, end)) in |control|::Result::Ready;
     let sent: bool8 = rejected && (blocks? |page|::publish(g, tx, flow, @message));
-    mutable response: Response;
-    response.flow = flow;
-    let complete: bool8 = sent && (blocks? receive(g, rx, tx, end, @mutable response, 64)) && (blocks? close(g, rx, tx, flow, end));
+    let complete: bool8 = sent && (blocks? receive(g, rx, tx, end, flow, @mutable parser, response, 64)) && (blocks? close(g, rx, tx, flow, end));
     mutable record: [u64; 8];
-    let result: Result = match {
-        !complete || response.pages < 7 -> Result::Failed,
-        (blocks? |kernel|::Kernel::ipc_receive_until(g, rx, @mutable record, end)) != 64 -> Result::Failed,
-        record[0] != flow || record[1] != response.size || record[2] != response.pages -> Result::Failed,
-        !valid(@response) -> {
-            |clock|::report(g, "Network HTTP content refused\n");
-            Result::BadBody
+    let head: u64 = parser.message.header_length;
+    let length: u64 = response.size;
+    let framed: bool8 = complete && response.pages > 0 && (blocks? |kernel|::Kernel::ipc_receive_until(g, rx, @mutable record, end)) == 64 && record[0] == flow
+        && record[1] == length && record[2] == response.pages && record[3] == 0 && record[4] == 0 && record[5] == 0 && record[6] == 0 && record[7] == 0
+        && length <= 8448 && head <= length && parser.message.consumed == length && parser.message.is_response && parser.message.status_code == 200
+        && parser.message.has_length && parser.message.body_length == length - head;
+    let ok: bool8 = framed && head <= 8448 && (mime.length == 0 || content_type(@response.bytes[..head], @parser.message, mime));
+    match ok {
+        true -> {
+            link.previous = flow;
+            response.body_start = head;
         },
-        _ -> {
-            |clock|::report(g, "Network HTTP 8192-byte response verified\n");
-            Result::Verified
+        false -> {
+            match framed {
+                true -> |clock|::report(g, "Network HTTP media type refused\n"),
+                false -> {}
+            };
+            response.size = 0;
+            response.pages = 0;
         }
     };
-    result
+    ok
 }
 
-data Response {
-    flow: u64;
-    parser: |http|::Stream;
+public data Response {
     bytes: [u8; 8448];
     size: u64;
     pages: u64;
+    body_start: u64;
 }
 
 machine receive(
@@ -162,6 +196,8 @@ machine receive(
     rx: u64,
     tx: u64,
     end: u64,
+    flow: u64,
+    parser: @mutable |http|::Stream,
     response: @mutable Response,
     left: u64
 ) -> bool8
@@ -169,7 +205,7 @@ machine receive(
     terminates by left
 {
     mutable message: |channel|::Message;
-    let got: bool8 = left > 0 && (blocks? |page|::take_until(g, rx, response.flow, end, @mutable message));
+    let got: bool8 = left > 0 && (blocks? |page|::take_until(g, rx, flow, end, @mutable message));
     let size: u64 = response.size +| message.size;
     let ok: bool8 = got && message.size > 0 && message.size <= 1200 && size <= 8448 && |slice|::copy_bytes_range(
         @message.bytes[..],
@@ -179,46 +215,54 @@ machine receive(
         message.size
     );
     let state: u8 = match ok && size <= 8448 {
-        true -> |http|::feed(@mutable response.parser, @response.bytes[..size], false),
+        true -> |http|::feed(parser, @response.bytes[..size], false),
         false -> 0
     };
     response.size = size;
     response.pages = response.pages +| 1;
     mutable ack: [u64; 8];
-    ack[0] = response.flow;
+    ack[0] = flow;
     ack[1] = size;
     ack[2] = response.pages;
     let consumed: bool8 = ok && (state == |http|::SHORT || state == |http|::OK) && |kernel|::Kernel::send(g, tx, @ack, 64) == 64;
     transition {
         !consumed || left == 0 -> false,
         state == |http|::OK -> true,
-        _ -> blocks? receive(g, rx, tx, end, response, left - 1)
+        _ -> blocks? receive(g, rx, tx, end, flow, parser, response, left - 1)
     }
 }
 
-machine valid(
-    response: @Response
+// Require one Content-Type without parameters. Only accept this profile's
+// known fixed-length resources, with no media sniffing or type overrides.
+machine content_type(
+    bytes: @[u8],
+    message: @|http|::Message,
+    expected: @[u8]
 ) -> bool8 {
-    let length: u64 = response.size;
-    let head: u64 = response.parser.message.header_length;
-    length <= 8448 && head <= length && length - head == 8192 && response.parser.message.consumed == length && response.parser.message.is_response
-        && response.parser.message.status_code == 200 && response.parser.message.has_length && response.parser.message.body_length == 8192 && |slice|::bytes_equal(
-        @response.bytes[..head],
-        "HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n"
-    ) && body(@response.bytes[head..length], 0)
+    message.count <= 64 && inspect(bytes, message, expected, 0, false)
 
-    machine body(
+    machine inspect(
         bytes: @[u8],
-        i: u64
+        message: @|http|::Message,
+        expected: @[u8],
+        i: u64,
+        found: bool8
     ) -> bool8
-        requires i <= bytes.length
-        terminates by bytes.length - i
+        requires i <= 64
+        terminates by 64 - i
     {
-        let pattern: [u8; 8] = [78, 69, 84, 45, 72, 84, 84, 80];
-        transition {
-            i == bytes.length -> true,
-            bytes[i] != pattern[i & 7] -> false,
-            _ -> body(bytes, i + 1)
-        }
+        let ok: bool8 = match {
+            i >= message.count || i == 64 -> found,
+            _ -> {
+                let field: |syntax|::Field = message.fields[i];
+                let matches: bool8 = |syntax|::same(bytes, field.name.offset, field.name.offset +| field.name.length, "content-type", true);
+                match {
+                    matches && (found || field.trailer || !|syntax|::same(bytes, field.value.offset, field.value.offset +| field.value.length, expected, true)) ->
+                        false,
+                    _ -> inspect(bytes, message, expected, i + 1, found || matches)
+                }
+            }
+        };
+        ok
     }
 }

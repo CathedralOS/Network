@@ -1,22 +1,37 @@
-# Scoped guest fetch service
+# Guest fetch service
 
-[entry.omg](entry.omg) is the common entry for the [fixed request](../main.omg)
-and the [Chromatic URL consumer](../../chromatic/main.omg). Each native
-Build selects the same kernel provider. The [service Build](build.omg)
-imports the runtime, driver, broker and shared-page contracts.
+The kernel starts the same ELF twice with different grants. Start at
+[entry.omg](entry.omg). A task with the device runs the provider. The
+device-free supervisor obtains a channel to that task and runs
+`Application::run`. Each [native Build](../build.omg) selects a kernel
+and an application. The [service Build](build.omg) imports the runtime,
+driver, broker and shared-page contracts.
 
-| Event | Decision | Next owner |
+| Build | Application | Provider schedule |
 | --- | --- | --- |
-| A task enters `fetch` | [Check the device handle and deadline](entry.omg) | The supervisor has no device. The provider owns device 3. |
-| The supervisor opens a conversation | [Send OPEN and validate the reply](client.omg) | [Platform control](https://github.com/CathedralOS/Cathedral/blob/65172782ec4fe021eda8d824b36bb743a72b5d00/source/platform/services/network/ipc/conversation.omg) uses the authenticated [provider binding](broker.omg). |
-| A payload page arrives | [Check the active handle, grants and allowed operation](broker.omg) | The [socket pump](pump.omg) drives the authorized request through the [leased interface](interface.omg). |
-| A reply or failure arrives | [Validate counts, status and contents](client.omg) | The [supervisor](entry.omg) closes channels, cancels if needed and waits for the child. |
+| [Default](../build.omg) | [FixedRequest](../main.omg) | DNS, stream |
+| [Chromatic](../../chromatic/build.omg) | [LinkedPage](../../chromatic/main.omg) | DNS, HTML, stylesheet, badge |
 
-The provider alone chooses operation order and limits. DNS cannot change
-the allowed address. A valid request page on a retired flow cannot charge
-its successor. The late page and omitted GET are deliberate tests for
-this fixture. The [runtime helpers](runtime.omg) convert the guest's 100 Hz
-clock and emit serial evidence.
+The profile comes from the launch artifact. Neither an IPC message nor a
+DNS response can extend it. To trace a request, follow both ends of the
+authenticated channel in [the launch profile](../bundle.env).
 
-See [the guest recipe](../README.md) for the grant profile, expected
-returns, captured traffic, build and deployment limits.
+| Event | First decision | Next owner |
+| --- | --- | --- |
+| An app resolves a name | [resolve](client.omg) opens a flow and sends a DNS query | [broker](broker.omg) checks the query before opening UDP |
+| An app requests bytes | [request](client.omg) requires the previous flow to be closed and a permitted DNS answer | [broker](broker.omg) validates the address and exact request, including path and authority |
+| A control or payload page arrives | [Cathedral IPC](https://github.com/CathedralOS/Cathedral/blob/65172782ec4fe021eda8d824b36bb743a72b5d00/source/platform/services/network/ipc/conversation.omg) checks the operation and binding | [broker](broker.omg) checks the grants and dispatches one socket operation |
+| An admitted socket progresses | [pump](pump.omg) checks readiness and accounts bytes | [interface](interface.omg) supplies the leased route and device |
+| A reply arrives | [client](client.omg) checks the flow, counts, framing and requested media type | The application checks content and decides whether to continue |
+| An app stops early | [supervisor](entry.omg) closes the channel and cancels the child | Cathedral reports the child exit after reclamation |
+
+Use one `Connection` for the sequence and reuse a caller-owned `Response`.
+Read bytes from `body_start` through `size` only after `request` succeeds.
+The fixed profile compares the complete response header itself. Linked
+requests require one matching Content-Type without parameters. Responses
+must be fixed-length HTTP 200, up to 8448 bytes including headers and
+at most 64 pages. On failure discard the connection.
+
+The [clock](runtime.omg) converts guest ticks. The deadline covers the
+whole sequence. The [guest recipe](../README.md) describes the grants
+and the deliberate stale page and lost GET before each request.

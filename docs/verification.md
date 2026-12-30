@@ -149,8 +149,9 @@ Use trusted dependencies. Do not substitute a live public peer.
   against pinned platform packages without modifying Cathedral. CI checks
   the direct and staged consumers and the broker tests, then replays the
   three captures. Run the opt-in smoke target for live isolated boots.
-  The [optional Chromatic guest](../examples/chromatic/) uses the
-  URL and origin code inside that guest with the same broker checks.
+  The [optional Chromatic guest](../examples/chromatic/) resolves links
+  from a document served by nginx and computes a CSS color. TShark and
+  the inspector check every resulting connection and response.
 - [Windowed TCP](../stack/endpoints/tcp_window/interop.md) describes the
   independent smoltcp exchange. The committed tests replay its segments.
 - [Chromatic](https://github.com/CathedralOS/Chromatic/pull/116) pins the
