@@ -120,6 +120,13 @@ run:
 	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/$$http_profile/nginx.conf" >"$$MODE/nginx.conf"
 	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
 	    test "$${ACCEPT:-0}" = 0
+	    if test "$$IP_VERSION" = 6; then
+	        ip -6 addr add 2001:db8:1::9/128 nodad noprefixroute dev guest-tap
+	        ip -6 route replace 2001:db8:1::/64 dev guest-tap src "$$peer" metric 256
+	    else
+	        ip -4 addr add 10.0.2.9/32 noprefixroute dev guest-tap
+	    fi
+	    isolated
 	    service+=(--host-record=catalog.invalid,192.0.2.93,2001:db8::93,60)
 	elif test "$$MODE" = streams && test "$${ACCEPT:-0}" = 1; then
 	    command -v ss >/dev/null
