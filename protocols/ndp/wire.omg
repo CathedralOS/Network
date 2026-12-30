@@ -1,0 +1,243 @@
+// RFC 4861 Neighbor Solicitation and Advertisement over Ethernet.
+// Input and output are complete IPv6 packets, excluding the link header.
+use {network_internet}/address.omg as ip;
+use {network_internet}/bytes.omg as be;
+use {network_internet}/checksum.omg as cs;
+use {network_ipv6}/wire.omg as v6;
+use {omega}/language/core/collections/slice.omg;
+
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+public const UNSUPPORTED: u8 = 4;
+public const LIMIT: u8 = 5;
+
+public const SOLICIT: u8 = 135;
+public const ADVERTISE: u8 = 136;
+
+public data View [copy] {
+    status: u8;
+    kind: u8;
+    source: [u8; 16];
+    destination: [u8; 16];
+    target: [u8; 16];
+    solicited: bool8;
+    override: bool8;
+    router: bool8;
+    has_mac: bool8;
+    mac: u64;
+    checksum_valid: bool8;
+    option_count: u8;
+    duplicate_probe: bool8;
+}
+
+public machine solicited_group(
+    target: @[u8; 16]
+) -> [u8; 16] {
+    [
+        255,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        255,
+        target [13],
+        target [14],
+        target [15]
+    ]
+}
+
+public machine multicast_mac(
+    group: @[u8; 16]
+) -> u64 {
+    0x333300000000 | (|be|::dword(@group[..], 12) as u64)
+}
+
+public machine decode(
+    bytes: @[u8]
+) -> View {
+    let packet: |v6|::View = |v6|::decode(bytes);
+    let end: u64 = packet.total_length;
+    transition {
+        packet.status == |v6|::SHORT || end > bytes.length -> View { status: SHORT, .. },
+        packet.status == |v6|::INVALID || packet.has_fragment_header -> View { status: INVALID, .. },
+        packet.status != |v6|::OK || packet.protocol != 58 || packet.header_length != 40 -> View { status: UNSUPPORTED, .. },
+        end < 64 || end > 65575 -> View { status: INVALID, .. },
+        _ -> message(@bytes[0..end], packet)
+    }
+
+    machine message(
+        bytes: @[u8],
+        packet: |v6|::View
+    ) -> View
+        requires bytes.length >= 64 && bytes.length <= 65575
+    {
+        mutable result: View;
+        result.kind = bytes[40];
+        result.source = packet.source;
+        result.destination = packet.destination;
+        let seed: u16 = |cs|::pseudo_ipv6(@packet.source, @packet.destination, 58, (bytes.length - 40) as u32);
+        result.checksum_valid = |cs|::sum(@bytes[40..], seed) == 65535;
+        let copied: bool8 = |slice|::copy_bytes_range(bytes, @mutable result.target [..], 48, 0, 16);
+        let na: bool8 = bytes[40] == ADVERTISE;
+        result.solicited = na && (bytes[44] & 64) != 0;
+        result.router = na && (bytes[44] & 128) != 0;
+        result.override = na && (bytes[44] & 32) != 0;
+        mutable zero: [u8; 16];
+        result.duplicate_probe = !na && |slice|::bytes_equal(@result.source[..], @zero[..]);
+        let status: u8 = match {
+            !na && bytes[40] != SOLICIT -> UNSUPPORTED,
+            !copied || !result.checksum_valid || bytes[41] != 0 || packet.hop_limit != 255 -> INVALID,
+            _ -> options(bytes, 64, @mutable result)
+        };
+        result.status = match status == OK && !valid(@result) {
+            true -> INVALID,
+            false -> status
+        };
+        result
+    }
+}
+
+machine valid(
+    v: @View
+) -> bool8 {
+    let group: [u8; 16] = solicited_group(@v.target);
+    let multicast: bool8 = v.destination[0] == 255;
+    let ns_group: bool8 = |slice|::bytes_equal(@group[..], @v.destination[..]);
+    let ordinary: bool8 = |ip|::unicast(|ip|::ipv6(v.source));
+    mutable zero: [u8; 16];
+    let unspecified: bool8 = |slice|::bytes_equal(@v.source[..], @zero[..]);
+    let target_ok: bool8 = |ip|::unicast(|ip|::ipv6(v.target));
+    let empty_dest: bool8 = |slice|::bytes_equal(@v.destination[..], @zero[..]);
+    transition {
+        !target_ok || empty_dest -> false,
+        v.has_mac && (v.mac == 0 || v.mac > 0xffffffffffff || (v.mac & 0x010000000000) != 0) -> false,
+        v.kind == ADVERTISE -> ordinary && (!v.solicited || !multicast),
+        v.kind != SOLICIT -> false,
+        unspecified -> ns_group && !v.has_mac,
+        multicast -> ordinary && ns_group && v.has_mac,
+        _ -> ordinary
+    }
+}
+
+machine options(
+    bytes: @[u8],
+    at: u64,
+    v: @mutable View
+) -> u8
+    requires at <= bytes.length
+    terminates by bytes.length - at
+{
+    transition {
+        at == bytes.length -> OK,
+        bytes.length - at < 8 -> INVALID,
+        v.option_count >= 32 -> LIMIT,
+        _ -> parse(bytes, at, v)
+    }
+
+    machine parse(
+        bytes: @[u8],
+        at: u64,
+        v: @mutable View
+    ) -> u8
+        requires at <= bytes.length && bytes.length - at >= 8 && v.option_count < 32
+        terminates by bytes.length - at
+    {
+        let n: u64 = (bytes[at + 1] as u64) * 8;
+        let wanted: u8 = match v.kind == SOLICIT {
+            true -> 1,
+            false -> 2
+        };
+        let known: bool8 = bytes[at] == wanted;
+        let duplicate: bool8 = v.has_mac;
+        v.option_count = v.option_count + 1;
+        match known && n == 8 && !duplicate {
+            true -> {
+                v.mac = |be|::word48(bytes, at + 2);
+                v.has_mac = true;
+            },
+            false -> {}
+        };
+        transition {
+            n == 0 || n > bytes.length - at || (known && (n != 8 || duplicate)) -> INVALID,
+            _ -> options(bytes, at + n, v)
+        }
+    }
+}
+
+public machine encode(
+    bytes: @mutable [u8],
+    v: View
+) -> u64 {
+    let length: u64 = match v.has_mac {
+        true -> 72,
+        false -> 64
+    };
+    let allowed: bool8 = valid(@v);
+    transition {
+        !allowed || length > bytes.length || length < 64 -> 0,
+        _ -> write(@mutable bytes[0..length], v)
+    }
+
+    machine write(
+        bytes: @mutable [u8],
+        v: View
+    ) -> u64
+        requires bytes.length >= 64
+    {
+        let packet: |v6|::View = |v6|::View {
+            source: v.source,
+            destination: v.destination,
+            hop_limit: 255,
+            ..
+        };
+        let length: u64 = bytes.length - 40;
+        let n: u64 = |v6|::encode_header(bytes, packet, 58, length);
+        bytes[40] = v.kind;
+        bytes[41] = 0;
+        |be|::put(bytes, 42, 0);
+        |be|::put32(bytes, 44, 0);
+        let r: u8 = match v.router {
+            true -> 128,
+            false -> 0
+        };
+        let s: u8 = match v.solicited {
+            true -> 64,
+            false -> 0
+        };
+        let o: u8 = match v.override {
+            true -> 32,
+            false -> 0
+        };
+        bytes[44] = match v.kind == ADVERTISE {
+            true -> r | s | o,
+            false -> 0
+        };
+        let copied: bool8 = |slice|::copy_bytes_range(@v.target [..], bytes, 0, 48, 16);
+        match bytes.length == 72 {
+            true -> {
+                bytes[64] = match v.kind == SOLICIT {
+                    true -> 1,
+                    false -> 2
+                };
+                bytes[65] = 1;
+                |be|::put48(bytes, 66, v.mac);
+            },
+            false -> {}
+        };
+        let seed: u16 = |cs|::pseudo_ipv6(@v.source, @v.destination, 58, (length & 65535) as u32);
+        let sum: u16 = |cs|::sum(@bytes[40..], seed);
+        |be|::put(bytes, 42, sum ^ 65535);
+        transition n == 40 && copied {
+            true -> bytes.length,
+            false -> 0
+        }
+    }
+}

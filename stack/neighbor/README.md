@@ -1,0 +1,37 @@
+# Direct-link neighbor cache
+
+Use `frames.omg` and `cache.omg` with a provider-selected link and next-hop
+IP address. The package builds and validates untagged Ethernet frames in
+memory. It opens no socket, starts no timer and changes no routes.
+
+1. Supply a nonzero scope, local unicast MAC and IP in a Link. Resolve a
+   different authorized on-link address of the same family. The key
+   includes those local credentials as well as the peer address.
+2. Call `resolve(@mutable table, link, peer, now_ms)` for a zeroed Table.
+   Resolve returns an ARP broadcast or an IPv6 solicited-node multicast.
+   Send only the first frame.size bytes once. Frames exclude padding and
+   FCS. Treat an untransmitted frame as lost.
+3. The optional `answer` helper models a peer on the same link. It
+   answers only a matching solicitation for its configured address.
+   Pass received bytes and a provider-selected reachable interval to
+   `receive`. Only a correlated response before the active deadline can
+   confirm a mapping. The interval is in milliseconds, 1 through 3600000.
+4. Revisit unresolved entries at their deadlines using monotonic time.
+   Three tries one second apart precede failure. A Confirmed lookup
+   returns a MAC until its deadline. On first use after expiration, Stale
+   allows five seconds before unicast probes. Stale and Probe actions
+   retain a usable MAC during verification. A Failed action invalidates
+   it. Always check status before using any address.
+5. Call `remove` to release an entry when a binding or route is revoked
+   or no longer used. The 16 slots have no implicit eviction. Full is
+   a refusal, never an instruction to bypass policy.
+
+This is a direct Ethernet subset of RFC 826 and RFC 4861 sections 7.2–7.3.
+ARP and IPv6 share the same bounded retry policy. No proxy replies,
+unsolicited updates, router advertisements, duplicate address defense,
+queued application traffic or link-layer authentication. A changed MAC
+during probing requires re-resolution. Interface admission, rate limiting,
+randomized reachability intervals and address ownership remain host policy.
+
+Run `make check-stack/neighbor` for ARP and IPv6 frame exchanges, unicast
+refresh, scope isolation, capacity, rejection and loss.

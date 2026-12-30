@@ -15,3 +15,8 @@ before the last must have even length.
 Run `omega build --compare-tests --build-dir build/internet core/internet/build.omg`
 from the repository root. Coverage includes RFC 1071 section 3, odd tails,
 end-around carry, and unaligned fields.
+
+The address module stores IPv4 in the first four octets of an IP value
+followed by twelve zero bytes. IPv6 fills the array. Associate scope and
+zone with the caller's route or cache entry. The basic unicast predicate
+does not decide whether an address is reachable or authorized.
