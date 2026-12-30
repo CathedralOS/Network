@@ -291,3 +291,6 @@ compare: clocks
 
 include tests/differential/events.mk
 compare: tls-events
+
+include tests/differential/http2-objects.mk
+compare: http2-objects
