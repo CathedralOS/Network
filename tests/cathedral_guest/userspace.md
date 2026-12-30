@@ -7,7 +7,8 @@ provides the gate ABI and real VirtIO device access. Neither the kernel
 source nor its EFI image is modified.
 
 The test covers Cathedral's own network implementation. It stops after
-DHCPv4, ARP and ICMP. See [boot compatibility](compatibility.md) for the
+DHCPv4, ARP and ICMP. Continue with [Network DNS and HTTP](../cathedral_stack/)
+to exercise guest broker flows and TCP recovery. See [boot compatibility](compatibility.md) for the
 separate handoff problem preventing a full 9594cd9f kernel boot.
 
 ## Offline replay
