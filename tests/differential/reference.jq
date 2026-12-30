@@ -1,13 +1,41 @@
-# Normalize TShark's hexadecimal fields and dotted addresses to unsigned integers.
-def number:
-  if . == "" then null
-  elif startswith("0x") then
-    reduce (.[2:] | ascii_downcase | split("")[]) as $n
-      (0; . * 16 + ("0123456789abcdef" | index($n) // error("bad hex")))
+# Interpret a hex sequence using two decimal limbs so 64-bit addresses
+# never have to pass through a floating-point representation.
+def hex:
+  reduce (ascii_downcase | split("")[]) as $d
+    ([0,0];
+      ("0123456789abcdef" | index($d) // error("hex digit")) as $n |
+      (.[1]*16+$n) as $lo |
+      [.[0]*16+($lo/1000000000|floor), $lo%1000000000]) |
+  if .[0] == 0 then .[1] | tostring
+  else (.[0] | tostring) + (("000000000"+(.[1] | tostring))[-9:]) end;
+
+def normalize($name):
+  if $name | endswith(".checksum_status") then
+    # TShark bad, good, unverified, absent -> Omega status codes.
+    ({"0":"3","1":"2","2":"4","3":"1"}[.] // error("checksum status"))
+  elif $name | endswith(".fragment_offset") then (tonumber * 8 | tostring)
+  elif startswith("0x") then .[2:] | hex
   elif contains(".") then
-    reduce (split(".")[] | tonumber) as $b (0; . * 256 + $b)
-  else tonumber end;
-split(",") |
-if length != 27 then error("field count") else . end |
-.[1] |= (sub("\\."; "") | tonumber) |
-map(if type == "string" then number else . end)
+    reduce (split(".")[] | tonumber) as $b (0; . * 256 + $b) | tostring
+  elif contains(":") then
+    gsub(":";"") |
+    if $name | endswith(".high") then .[:16]
+    elif $name | endswith(".low") then .[16:]
+    else . end | hex
+  else . end;
+
+($schema | split("\n") | map(select(length>0) | split("\t"))) as $rows |
+.[] | ._source.layers as $f |
+{
+  packet: ($f["frame.number"][0] | tonumber),
+  nanoseconds: ($f["frame.time_epoch"][0] | sub("\\."; "") | tonumber),
+  original: ($f["frame.len"][0] | tonumber),
+  captured: ($f["frame.cap_len"][0] | tonumber),
+  fields: (reduce $rows[] as [$name,$source] ({};
+    [($source | split(",")[]) as $key | $f[$key][]? | normalize($name)] as $values |
+    if ($values | length) == 0 then .
+    elif $name == "eth.type" then .[$name] = [$values[-1]]
+    # The Packet Too Big fixture quotes a second IPv6 base header.
+    elif $f["icmpv6.mtu"] and ($name | startswith("ipv6.")) then .[$name] = [$values[0]]
+    else .[$name] = $values end))
+}
