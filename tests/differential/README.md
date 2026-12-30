@@ -158,3 +158,7 @@ point to the compressed CNAME target in the first record. The checks
 compare repeated type, TTL and RDATA length columns after filtering by
 name and AAAA prefix. A separate NXDOMAIN reply tests suffix selection
 and the four-bit reply code.
+
+The HTTP/2 check also compares methods, status codes and the total count
+of 26 decompressed fields with TShark. Both streams use the same
+directional HPACK tables. The second request uses six indexed fields.

@@ -24,3 +24,33 @@ accounting or process encrypted bytes.
 
 Run `make check-protocols/http2 check-analysis/streams` and see
 [the inspector](../../tools/inspect/) for packet attribution.
+
+## HPACK
+
+[The compression reader](hpack.omg) accepts a complete header block,
+after joining HEADERS or PUSH_PROMISE to its CONTINUATION fragments and
+removing any prefix fields and padding. Start with a zeroed Context per
+direction and pass blocks in wire order across all streams.
+
+Call `decode(@mutable context, bytes, @mutable result)`. Only OK
+publishes fields. Each Field has name and value ranges in result.bytes
+(start to middle, middle to end) and offset and length in the compressed
+block. Mode distinguishes indexed fields, incremental indexing, literals
+and never-indexed literals. Never log arbitrary values or reuse this
+context for a different connection. A subsequent decode reuses storage.
+On INVALID or LIMIT discard the block and stop using the context. Wire
+frame boundaries remain useful after a compression error.
+
+The profile accepts 32-bit integers with up to five continuation octets,
+a 4096-byte dynamic table including entry overhead, 128 fields per
+block, and 16 KiB each of encoded input and decoded string bytes. A pair
+of leading size updates must put the smaller value first. The standalone
+decoder cannot infer SETTINGS exchanges or validate HTTP semantics.
+[Static tables](tables.omg) use RFC 7541 appendices A and B, transcribed
+using python-hpack 4.0.0's constants. The binary tree consumes one bit per
+step. Reject EOS and padding other than at most seven one bits.
+
+Tests include the Huffman request sequence from RFC 7541 appendix C.4,
+an independent encoded value containing every octet, illegal references,
+size updates, truncated integers, corrupt Huffman symbols and a wrapped
+dynamic table. No Python dependency is needed to run the suite.
