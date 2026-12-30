@@ -288,6 +288,15 @@ requests and exactly two authorized HTTP requests reaching the origin.
 The trace target checks that every client network connection, including
 one attempt to the absent proxy, went only to a selected proxy endpoint.
 
+## Retry and challenge handling
+
+The [provider guard](../tls_guard/#preventing-an-automatic-second-request)
+blocks libsoup's automatic replay on HTTP 421, including POST and PUT.
+Treat the resulting failure as a possibly completed write. A batch can
+cancel other jobs sharing its token. No ambient HTTP authentication
+is attempted. Ordinary 401 and 407 response bodies consume the same
+byte budgets as other responses.
+
 ## Streaming a response
 
 `fetch.stream::<State, Sink>` is a blocking, single-request service for
