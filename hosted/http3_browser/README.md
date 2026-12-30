@@ -77,6 +77,38 @@ bytes and reports their length. An output budget failure can return
 navigation LIMIT with transport OK. The timeout covers the transport.
 The final local decode uses byte limits, with no interruptible callback.
 
+## Ordered pages
+
+Use [ordered.pages](ordered.omg) for one to eight consecutive GETs on
+a single authenticated connection. Pass the Session, credential mode,
+partition, canonical HTTPS origin, CA path, numeric source and peer,
+one timeout in milliseconds and a mutable slice of Resources. Fill
+each slot's address, size and byte limits as for `visit`. Only the
+direct origin port is available. All addresses must already be allowed
+at preflight. A mixed-origin tail prevents even the first request.
+
+Each complete page applies HSTS, cookies and service hints before the
+next request is prepared. The worker rechecks policy and selects cookies
+again for every URL. Stream IDs are 0, 4, ..., 28 in order. Each request
+has fresh headers and body state. The socket, QUIC, TLS and QPACK state
+last for this call. Rotate the Session when the peer or authority changes.
+
+Check the aggregate result and the outcome and HTTP status of each
+slot. A redirect stops the sequence. To follow it the caller must grant
+another hop in a fresh call. A transport failure, deadline or GOAWAY
+can leave an accepted prefix. Earlier committed profile changes remain
+in effect. After successful preflight, uncompleted slots have no usable
+body. Ignore all slots after preflight refusal. No failure triggers a
+reconnect or replay. The worker closes the socket on every return after
+binding it.
+
+See the [ordered example](../../tests/http3_browser/ordered.omg) for
+eight pages, cookie replacement, omitted credentials, HSTS, an expired
+sequence, authority refusal, revocation and a peer that retires after
+one GET. The [peer check](../../tests/http3_browser/ordered.awk) counts
+methods and compares paths and credentials. In debug mode it checks stream
+IDs, the parent QUIC connection and the peer's GOAWAY.
+
 ## Concurrent resources
 
 Use [group.resources](group.omg) after binding a page to this origin.
@@ -140,7 +172,7 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 31 socket bindings with
+host, Alt-Used, cookies and paths. It checks 36 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
@@ -149,7 +181,7 @@ The [response timer cases](../../tests/http3_browser/deadlines.omg) use
 a rate-limited response and a short sibling. With one stream permitted
 the peer receives the sibling only after cancellation releases credit.
 The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
-zero. Both stream limits require all 31 sockets to close.
+zero. Both stream limits require all 36 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)
