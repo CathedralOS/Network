@@ -21,6 +21,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Query server-sent events](#query-server-sent-events)
 - [Query cleartext HTTP/2 across conversations](#query-cleartext-http2-across-conversations)
 - [Follow concurrent HTTP/2 responses](#follow-concurrent-http2-responses)
+- [Follow native Git v2 packet lines](git.md)
 - [Inspect RESP2 commands and nested replies](resp.md)
 - [Query TLS across conversations](#query-tls-across-conversations)
 - [Time the first TLS response](#time-the-first-tls-response)
@@ -85,8 +86,8 @@ repeated data inside a matched message's packet range.
 Use `--follow FIRST --large --decode NAME` to query a single TCP flow in
 sequence order, including out-of-order segments and exact retransmissions.
 Choose the first packet number from `--conversations`. The first sender
-is the client. Supply `tls`, `proxy`, `http`, `http2`, `dns`, `mqtt`, `mqtt5`, `sse` or `websocket`
-without a port. Each protocol uses the event fields below. HTTP/1.1
+is the client. Supply `tls`, `proxy`, `http`, `http2`, `dns`, `mqtt`, `mqtt5`, `resp`, `git`,
+`sse` or `websocket` without a port. Each protocol uses the event fields below. HTTP/1.1
 has a separate limit on complete exchanges in this mode.
 
 ```sh
@@ -113,7 +114,7 @@ of virtual memory in addition to 32 MiB for TCP ranges. Only populated
 pages need resident memory. See the [measured workload](../../../tests/benchmarks/capture/README.md#large-event-queries).
 
 Packet fields, timestamps and `frame.contains` refer to the original
-packet supplying the final byte of the event. The decoder sees each
+packet supplying the final byte of the event. Each decoding pass visits each
 payload byte once. Earlier sequence offsets take precedence in matching
 overlaps, with capture order breaking ties. Between directions the
 earlier ready packet advances first. A start packet may therefore have
@@ -124,6 +125,22 @@ After the 4,096-entry conversation table fills, a selected flow can
 still be decoded by its first packet. When its global rank is unknown,
 `tcp.stream` is absent from JSON, blank in TSV and missing in filters.
 Use `flow.first` and `flow.reverse` for selection in this case.
+
+### Replay complete RESP2 messages and Git packet lines
+
+Use [RESP2](resp.md) and [Git v2](git.md) on known cleartext connections.
+For both profiles a silent decoding pass checks all payloads through
+both FINs. Only then does a second pass emit filtered rows or a TSV
+heading. Each pass retains a sender cursor for each direction and reads
+from the unchanged capture. There is no whole-message buffer. A sender
+can close without sending any messages.
+
+A gap or conflicting retransmission returns exit 9. A malformed,
+unsupported or incomplete message returns exit 20, including one after
+the last selected event. Decoder size limits return exit 4. A valid message
+stream can still carry an application error. Capture-wide
+`--decode NAME PORT` can still show earlier events and summarize each
+direction if a stream stops mid-message.
 
 ### HTTP/1.1 replay
 

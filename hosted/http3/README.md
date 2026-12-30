@@ -1,6 +1,11 @@
 # HTTP/3 over QUIC v1
 
 For RFC 9220 extended CONNECT see [WebSockets over HTTP/3](websocket/).
+For an anonymous coded GET with a first-datagram deadline, use
+`fetch.first_get`. The returned Trial reports initial UDP silence.
+Only the [browser adapter](../http3_browser/#grant-both-transports-for-one-anonymous-origin)
+can select another authorized transport.
+
 For request and response bodies start at [fetch.omg](fetch.omg). Both single-request calls enter `batch`,
 which dispatches through [requests.omg](requests.omg). Follow
 [admission.omg](admission.omg) for origin grants, body ranges and cookies.
@@ -277,6 +282,12 @@ fields. For [decoded GETs](../http3_browser/#stream-a-decoded-get),
 windows and the active Linux monotonic deadline. It accepts no upload
 or alternative port. Keep both boundaries private to trusted code. The existing batch
 `upload` and `stream` APIs keep their pure producer and consumer contracts.
+
+For a [same-origin event stream](../eventsource/#subscribe-from-an-http3-page)
+use the browser adapter. Its trusted `fetch.events` entry accepts one
+selected cookie header and a validated UTF-8 cursor. It cannot carry an
+upload, an alternate port, a CORS grant or caller-defined fields. The
+anonymous CORS stream and same-origin stream use the same header writer.
 
 ## Incremental delivery and cancellation
 

@@ -55,7 +55,7 @@ check:
 	"$${inspect[@]}" "$$dir/http2-timing" --decode http2 38082 --expert --tsv http2.streamid,stream.detail \
 		--where 'http2.request_in=14 && stream.reset' | tail -n+2 | cmp - "$$dir/reset"
 	"$${inspect[@]}" --filters |
-		jq -es 'any(.[]; .name=="stream.issue" and .mode=="--expert" and ((.profiles|sort)==["dns","http","http2","tls","web"]))'
+		jq -es 'any(.[]; .name=="stream.issue" and .mode=="--expert" and ((.profiles|sort)==["dns","git","http","http2","resp","tls","web"]))'
 	for command in '--decode tls 38080 --expert --tsv tls.handshake.extensions_server_name' \
 		'--decode dns 38080 --expert --where tls.alert_message' '--decode tls 38080 --where stream.issue' \
 		'--follow 1 --large --decode tls --expert' '--decode http2 38080 --expert --where web.exchange_id'; do

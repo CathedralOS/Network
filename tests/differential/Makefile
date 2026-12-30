@@ -302,6 +302,7 @@ compare: clocks
 
 include tests/differential/events.mk
 include tests/differential/resp/check.mk
+include tests/differential/git/check.mk
 include tests/differential/latency.mk
 .PHONY: event-fields
 compare: event-fields

@@ -12,8 +12,10 @@ check:
 	$(MAKE) -f tests/http3/rebinding/Makefile
 	$(MAKE) -f tests/alt_svc/Makefile
 	$(MAKE) -f tests/http3_browser/Makefile
+	$(MAKE) -f tests/http3/selection/Makefile
 	$(MAKE) -f tests/cors/Makefile quic
 	$(MAKE) -f tests/http3/websocket/Makefile
+	$(MAKE) -f tests/http3/events/Makefile
 
 peers:
 	@umask 077; d=$$(mktemp -d "$$PWD/build/http3/peer.XXXXXXXX"); peers=(); \

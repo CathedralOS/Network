@@ -1,0 +1,128 @@
+// Two simultaneous readings at each end of a measurement interval.
+// Map the second clock onto the first without extrapolating.
+use epoch.omg;
+use order.omg;
+
+const MAX_SPAN: u128 = 0xffffffffffffffff;
+const BILLION: u128 = 1000000000;
+const RADIX: u128 = 10000000000000000;
+const SUB_NS: u128 = 10000000;
+
+public data Anchors [copy] {
+    reference_start: |order|::Instant;
+    measured_start: |order|::Instant;
+    reference_end: |order|::Instant;
+    measured_end: |order|::Instant;
+}
+
+public data Status [copy] {
+    # 1 case Invalid;
+    # 2 case Untimed;
+    # 3 case Outside;
+    # 4 case Mapped;
+}
+
+public data Reading [copy] {
+    status: Status;
+    corrected: |order|::Instant;
+}
+
+// The anchor epochs need not fit a signed nanosecond timestamp.
+// Require positive spans of at most 2^64 - 1 whole nanoseconds.
+machine span(
+    first: @|order|::Instant,
+    last: @|order|::Instant
+) -> u128 {
+    let distance: |epoch|::Difference = |epoch|::difference(first, last);
+    let ticks: u128 = distance.seconds *% BILLION +% ((distance.fraction[0] as u128) / SUB_NS);
+    transition {
+        distance.direction != |epoch|::Direction::Later || ticks > MAX_SPAN -> 0,
+        first.fraction[0] % 10000000 != 0 || last.fraction[0] % 10000000 != 0 -> 0,
+        _ -> exact(first, last, ticks, 1)
+    }
+}
+
+machine exact(
+    first: @|order|::Instant,
+    last: @|order|::Instant,
+    ticks: u128,
+    chunk_index: u64
+) -> u128
+    terminates by 8u64 -| chunk_index
+{
+    transition {
+        chunk_index >= 8 -> ticks,
+        first.fraction[chunk_index] != 0 || last.fraction[chunk_index] != 0 -> 0,
+        _ -> exact(first, last, ticks, chunk_index + 1)
+    }
+}
+
+public machine valid(
+    anchors: @Anchors
+) -> bool8 {
+    span(@anchors.reference_start, @anchors.reference_end) > 0 && span(@anchors.measured_start, @anchors.measured_end) > 0
+}
+
+// Preserve all 127 decimal places through multiplication. Carry from
+// low chunks first. Leave the leading product in units of 10^-16
+// seconds until the half-denominator adjustment is applied.
+machine carry(
+    parts: @[u64; 8],
+    multiplier: u128,
+    remaining: u64,
+    overflow: u128
+) -> u128
+    terminates by remaining
+{
+    transition {
+        remaining == 0 || remaining > 8 -> 0,
+        remaining == 1 -> (parts[0] as u128) *% multiplier +% overflow,
+        _ -> carry(parts, multiplier, remaining - 1, ((parts[remaining - 1] as u128) *% multiplier +% overflow) / RADIX)
+    }
+}
+
+machine add(
+    origin: @|order|::Instant,
+    nanoseconds: u128
+) -> Reading {
+    let combined: u128 = nanoseconds +% ((origin.fraction[0] as u128) / SUB_NS);
+    mutable result: Reading;
+    result.status = Status::Mapped;
+    result.corrected.valid = true;
+    result.corrected.biased_seconds = origin.biased_seconds +% (combined / BILLION);
+    result.corrected.fraction[0] = ((combined % BILLION) *% SUB_NS) as u64;
+    result
+}
+
+public machine project(
+    anchors: @Anchors,
+    observed: @|order|::Instant
+) -> Reading {
+    let reference_span: u128 = span(@anchors.reference_start, @anchors.reference_end);
+    let measured_span: u128 = span(@anchors.measured_start, @anchors.measured_end);
+    let elapsed: |epoch|::Difference = |epoch|::difference(@anchors.measured_start, observed);
+    let beyond: bool8 = |order|::earlier(@anchors.measured_end, observed);
+    transition {
+        reference_span == 0 || measured_span == 0 -> Reading { status: Status::Invalid, .. },
+        elapsed.direction == |epoch|::Direction::Unknown -> Reading { status: Status::Untimed, .. },
+        elapsed.direction == |epoch|::Direction::Earlier || beyond -> Reading { status: Status::Outside, .. },
+        _ -> interpolate(@anchors.reference_start, @elapsed, reference_span, measured_span)
+    }
+}
+
+machine interpolate(
+    origin: @|order|::Instant,
+    elapsed: @|epoch|::Difference,
+    reference_span: u128,
+    measured_span: u128
+) -> Reading
+    requires measured_span > 0
+{
+    // The in-range product is at most (2^64 - 1)^2. Adding half of
+    // the denominator still fits u128. Ties go to the later nanosecond.
+    // Odd denominators need the extra half before discarding the tail.
+    let half: u128 = (measured_span % 2) *% (SUB_NS / 2);
+    let fraction: u128 = carry(@elapsed.fraction, reference_span, 8, 0);
+    let scaled: u128 = elapsed.seconds *% BILLION *% reference_span +% ((fraction +% half) / SUB_NS);
+    add(origin, (scaled +% (measured_span / 2)) / measured_span)
+}

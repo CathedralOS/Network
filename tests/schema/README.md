@@ -123,8 +123,8 @@ every exported reply with TShark after independent protobuf decoding.
 
 ## Transfer reports
 
-[Transfer tests](transfers.omg) check 70 IDs on 14 records, four HTTP/3
-stream phases and eight [handoff](../../hosted/http3/handoff.omg)
+[Transfer tests](transfers.omg) check 87 IDs on 18 records, four HTTP/3
+stream phases, four [transport selections](../../hosted/http3_browser/selection.omg) and eight [handoff](../../hosted/http3/handoff.omg)
 phases. Use separate enums for stream and handoff progress. Treat
 both local port fields as private by default.
 The [HTTP timing fields](../../hosted/http/streaming/timing.omg)
@@ -141,6 +141,14 @@ The pinned compiler needs the defining records for field inspection.
 The ordinary client continues to use the re-exports in `fetch.omg`.
 Omega [#30438](https://github.com/CathedralOS/Omega/pull/30438) adds
 reflection through the transparent aliases.
+
+For [EventSource](../../hosted/eventsource/session.omg), fields 1–5 of
+`Limits` are header, idle and total time in milliseconds followed by the
+encoded and decoded byte limits. Fields 1–7 of `Result` carry phase, reason,
+whether this step attempted a connection, transport outcome, HTTP status,
+delivered event count and the monotonic retry time in milliseconds. Keep the
+clock origin with any persisted time. These numbers describe observations.
+A subscription and the authority to resume it stay with the caller.
 
 ## Describe a route
 

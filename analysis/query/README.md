@@ -434,14 +434,17 @@ For [completed transfer rows](../../tools/inspect/guides/web.md#compare-complete
 pass `WEB | WEB_TRANSFERS` to `supports`. The extra bit admits header and
 body evidence, including exact elapsed times.
 For [stream findings](../../tools/inspect/guides/diagnostics.md),
-combine the decoder scope with `APPLICATION_EXPERT`, for example
-`TLS | APPLICATION_EXPERT`. Fields 1792–1808 are numeric or flags.
+use `diagnostics(family)` as the available scope. For TLS this gives
+`TLS | APPLICATION_EXPERT`. An independent decoder like Git can report
+a terminal failure without a complete message and exposes only
+`APPLICATION_EXPERT`. Fields 1792–1808 are numeric or flags.
 The `stream.issue` value is a [stable code](../streams/diagnosis.omg)
 independent of field ID or catalog position.
 [WebSocket over HTTP/2](../../tools/inspect/guides/websocket2.md) uses
 `WEBSOCKET2`, which also admits `WEBSOCKET` and `HTTP2` fields. Event
 IDs 1856–1858 identify tunnel kind, enabling packet and reset code.
 
+[Git v2](../../tools/inspect/guides/git.md) uses `GIT` for IDs 2112–2125.
 [RESP2](../../tools/inspect/guides/resp.md) uses `RESP` for event IDs
 2048–2064. Application field codes are local to the decoder. The
 [adapter](../../tools/inspect/views/events/resp.omg) maps those codes
