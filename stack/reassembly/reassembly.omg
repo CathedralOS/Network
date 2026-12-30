@@ -1,0 +1,688 @@
+// Deterministic IP reassembly for one caller-owned observation domain.
+// No host clock, peer selection, packet I/O or implicit eviction.
+use {network_ipv4}/wire.omg as ip4;
+use {network_ipv6}/wire.omg as ip6;
+use {network_internet}/bytes.omg as be;
+use {network_internet}/checksum.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const COMPLETE: u8 = 1;
+public const WAITING: u8 = 2;
+public const DUPLICATE: u8 = 3;
+public const OVERLAP: u8 = 4;
+public const INVALID: u8 = 5;
+public const SHORT: u8 = 6;
+public const LIMIT: u8 = 7;
+public const UNSUPPORTED: u8 = 8;
+public const PASSTHROUGH: u8 = 9;
+
+public data Key [copy] {
+    scope: u64;
+    version: u8;
+    protocol: u8;
+    identification: u32;
+    source_high: u64;
+    source_low: u64;
+    destination_high: u64;
+    destination_low: u64;
+}
+
+public data Span [copy] {
+    record_id: u64;
+    input_offset: u64;
+    offset: u64;
+    length: u64;
+    more: bool8;
+}
+
+public data Finding [copy] {
+    status: u8;
+    key: Key;
+    record_id: u64;
+    first_record: u64;
+    conflict_record: u64;
+    length: u64;
+    count: u64;
+    received: u64;
+    deadline: u64;
+}
+
+public data Flow {
+    active: bool8;
+    rejected: u8;
+    key: Key;
+    deadline: u64;
+    first_record: u64;
+    earliest: u64;
+    conflict_record: u64;
+    total: u64;
+    extent: u64;
+    received: u64;
+    count: u64;
+    ecn: u8;
+    header_length: u64;
+    header: [u8; 256];
+    payload: [u8; 4096];
+    spans: [Span; 64];
+}
+
+public data Table {
+    now: u64;
+    flows: [Flow; 4];
+    output: [u8; 4352];
+    sources: [Span; 64];
+}
+
+public data Expired {
+    count: u64;
+    losses: [Finding; 4];
+}
+
+// Expire before inserting a record at the same timestamp. A backward
+// timestamp leaves the monotonic clock unchanged.
+public machine advance(
+    t: @mutable Table,
+    now: u64
+) -> Expired {
+    mutable expired: Expired;
+    match now >= t.now {
+        true -> {
+            t.now = now;
+            sweep(t, now, @mutable expired, 0);
+        },
+        false -> {}
+    };
+    move expired
+
+    machine sweep(
+        t: @mutable Table,
+        now: u64,
+        expired: @mutable Expired,
+        i: u64
+    )
+        requires i <= 4
+        terminates by 4u64 - i
+    {
+        transition i < 4 {
+            true -> check_slot(t, now, expired, i),
+            false -> {}
+        }
+    }
+
+    machine check_slot(
+        t: @mutable Table,
+        now: u64,
+        expired: @mutable Expired,
+        i: u64
+    )
+        requires i < 4
+        terminates by 4u64 - i
+    {
+        let n: u64 = expired.count;
+        match t.flows[i].active && t.flows[i].deadline <= now && n < 4 {
+            true -> {
+                let status: u8 = match t.flows[i].rejected == 0 {
+                    true -> WAITING,
+                    false -> t.flows[i].rejected
+                };
+                expired.losses[n] = summary(@t.flows[i], status, t.flows[i].earliest);
+                expired.count = n + 1;
+                t.flows[i].active = false;
+            },
+            false -> {}
+        };
+        sweep(t, now, expired, i + 1)
+    }
+}
+
+machine summary(
+    flow: @Flow,
+    status: u8,
+    record_id: u64
+) -> Finding {
+    Finding {
+        status: status,
+        key: flow.key,
+        record_id: record_id,
+        first_record: flow.first_record,
+        conflict_record: flow.conflict_record,
+        count: flow.count,
+        received: flow.received,
+        deadline: flow.deadline,
+        ..
+    }
+}
+
+data Fragment [copy] {
+    key: Key;
+    span: Span;
+    ecn: u8;
+    patch: u64;
+    status: u8;
+}
+
+public machine insert(
+    t: @mutable Table,
+    scope: u64,
+    record_id: u64,
+    packet: @[u8]
+) -> Finding {
+    let item: Fragment = match {
+        record_id == 0 -> Fragment { status: INVALID, .. },
+        packet.length == 0 -> Fragment { status: SHORT, .. },
+        packet[0] >> 4 == 4 -> ipv4(scope, record_id, packet),
+        packet[0] >> 4 == 6 -> ipv6(scope, record_id, packet),
+        _ -> Fragment { status: UNSUPPORTED, .. }
+    };
+    transition {
+        item.status != WAITING -> Finding { status: item.status, key: item.key, record_id: record_id, .. },
+        item.span.length == 0 -> Finding { status: INVALID, key: item.key, record_id: record_id, .. },
+        _ -> select_slot(t, packet, item, 0, 4, 0)
+    }
+}
+
+machine ipv4(
+    scope: u64,
+    record_id: u64,
+    packet: @[u8]
+) -> Fragment {
+    let ip: |ip4|::View = |ip4|::decode(packet);
+    let key: Key = Key {
+        scope: scope,
+        version: 4,
+        protocol: ip.protocol,
+        identification: ip.identification as u32,
+        source_low: ip.source as u64,
+        destination_low: ip.destination as u64,
+        ..
+    };
+    let status: u8 = match {
+        ip.status == |ip4|::SHORT -> SHORT,
+        ip.status != |ip4|::OK || !ip.checksum_valid -> INVALID,
+        !ip.fragmented -> PASSTHROUGH,
+        _ -> WAITING
+    };
+    let span: Span = Span {
+        record_id: record_id,
+        input_offset: ip.header_length,
+        length: ip.total_length -| ip.header_length,
+        offset: ip.fragment_offset as u64,
+        more: ip.more_fragments
+    };
+    Fragment {
+        key: key,
+        span: span,
+        ecn: ip.traffic_class & 3,
+        status: status,
+        ..
+    }
+}
+
+machine half(
+    bytes: @[u8; 16],
+    at: u64
+) -> u64
+    requires at <= 8
+{
+    ((|be|::dword(@bytes[..], at) as u64) << 32) | (|be|::dword(@bytes[..], at + 4) as u64)
+}
+
+machine ipv6(
+    scope: u64,
+    record_id: u64,
+    packet: @[u8]
+) -> Fragment {
+    let ip: |ip6|::View = |ip6|::decode(packet);
+    let key: Key = Key {
+        scope: scope,
+        version: 6,
+        protocol: ip.protocol,
+        identification: ip.identification,
+        source_high: half(@ip.source, 0),
+        source_low: half(@ip.source, 8),
+        destination_high: half(@ip.destination, 0),
+        destination_low: half(@ip.destination, 8)
+    };
+    let n: u64 = ip.extension_count as u64;
+    let status: u8 = match {
+        ip.status == |ip6|::SHORT -> SHORT,
+        ip.status == |ip6|::LIMIT -> LIMIT,
+        ip.status == |ip6|::UNSUPPORTED -> UNSUPPORTED,
+        ip.status != |ip6|::OK -> INVALID,
+        !ip.fragmented -> PASSTHROUGH,
+        ip.header_length > 264 -> LIMIT,
+        n == 0 || n > 8 || ip.header_length < 48 -> INVALID,
+        _ -> WAITING
+    };
+    let patch: u64 = match n >= 2 && n <= 8 {
+        true -> ip.extensions[n - 2].at,
+        false -> 6
+    };
+    let span: Span = Span {
+        record_id: record_id,
+        input_offset: ip.header_length,
+        length: ip.total_length -| ip.header_length,
+        offset: ip.fragment_offset as u64,
+        more: ip.more_fragments
+    };
+    Fragment {
+        key: key,
+        span: span,
+        ecn: ip.traffic_class & 3,
+        status: status,
+        patch: patch
+    }
+}
+
+machine same_peer(
+    left: Key,
+    right: Key
+) -> bool8 {
+    left.scope == right.scope && left.version == right.version && left.source_low == right.source_low && left.source_high == right.source_high
+}
+
+machine same_datagram(
+    left: Key,
+    right: Key
+) -> bool8 {
+    left.destination_low == right.destination_low && left.destination_high == right.destination_high && left.identification == right.identification
+        && (left.version == 6 || left.protocol == right.protocol)
+}
+
+machine select_slot(
+    t: @mutable Table,
+    packet: @[u8],
+    item: Fragment,
+    i: u64,
+    free: u64,
+    used: u64
+) -> Finding
+    requires i <= 4
+    terminates by 4u64 - i
+{
+    transition {
+        i < 4 -> scan(t, packet, item, i, free, used),
+        item.span.offset > 4096 || item.span.length > 4096 -| item.span.offset -> Finding {
+                status: LIMIT,
+                key: item.key,
+                record_id: item.span.record_id,
+                ..
+            },
+        used >= 2 || free >= 4 || t.now > 0xffffffffffffffff - 60000 -> Finding {
+                status: LIMIT,
+                key: item.key,
+                record_id: item.span.record_id,
+                ..
+            },
+        _ -> allocate(t, packet, item, free)
+    }
+
+    machine scan(
+        t: @mutable Table,
+        packet: @[u8],
+        item: Fragment,
+        i: u64,
+        free: u64,
+        used: u64
+    ) -> Finding
+        requires i < 4
+        terminates by 4u64 - i
+    {
+        let peer: bool8 = t.flows[i].active && same_peer(t.flows[i].key, item.key);
+        let found: bool8 = peer && same_datagram(t.flows[i].key, item.key);
+        let available: u64 = match !t.flows[i].active && free == 4 {
+            true -> i,
+            false -> free
+        };
+        let count: u64 = match peer {
+            true -> used +| 1,
+            false -> used
+        };
+        transition found {
+            true -> admit(t, packet, item, i),
+            false -> select_slot(t, packet, item, i + 1, available, count)
+        }
+    }
+
+    machine allocate(
+        t: @mutable Table,
+        packet: @[u8],
+        item: Fragment,
+        i: u64
+    ) -> Finding
+        requires i < 4
+    {
+        t.flows[i].active = true;
+        t.flows[i].rejected = 0;
+        t.flows[i].key = item.key;
+        t.flows[i].deadline = t.now +| 60000;
+        t.flows[i].earliest = item.span.record_id;
+        t.flows[i].first_record = 0;
+        t.flows[i].conflict_record = 0;
+        t.flows[i].total = 0;
+        t.flows[i].extent = 0;
+        t.flows[i].received = 0;
+        t.flows[i].count = 0;
+        t.flows[i].ecn = item.ecn;
+        t.flows[i].header_length = 0;
+        admit(t, packet, item, i)
+    }
+}
+
+machine admit(
+    t: @mutable Table,
+    packet: @[u8],
+    item: Fragment,
+    i: u64
+) -> Finding
+    requires i < 4
+{
+    let status: u8 = merge(@mutable t.flows[i], packet, item);
+    let finding: Finding = summary(@t.flows[i], status, item.span.record_id);
+    transition status == COMPLETE {
+        true -> publish(t, i, finding),
+        false -> finding
+    }
+}
+
+machine reject(
+    flow: @mutable Flow,
+    status: u8,
+    previous: u64
+) -> u8 {
+    flow.rejected = status;
+    flow.conflict_record = previous;
+    status
+}
+
+// With a final size and nonoverlapping intervals, the sum of their
+// lengths reaches that size exactly when no byte is missing.
+machine merge(
+    flow: @mutable Flow,
+    packet: @[u8],
+    item: Fragment
+) -> u8 {
+    let start: u64 = item.span.offset;
+    let end: u64 = start +| item.span.length;
+    let final: bool8 = !item.span.more;
+    let bad_tail: bool8 = flow.total != 0 && (end > flow.total || (final && end != flow.total) || (!final && end == flow.total));
+    let collision: u64 = overlap(flow, start, end, 0);
+    transition {
+        flow.rejected != 0 -> flow.rejected,
+        item.span.input_offset > packet.length || item.span.length > packet.length -| item.span.input_offset -> SHORT,
+        (flow.ecn == 0) != (item.ecn == 0) -> reject(flow, INVALID, flow.earliest),
+        collision < 64 -> intersect(flow, packet, item, collision),
+        end > 4096 -> reject(flow, LIMIT, flow.earliest),
+        bad_tail || (final && flow.extent >= end) -> reject(flow, INVALID, flow.earliest),
+        flow.count >= 64 -> reject(flow, LIMIT, flow.earliest),
+        _ -> save(flow, packet, item, end)
+    }
+}
+
+machine overlap(
+    flow: @Flow,
+    start: u64,
+    end: u64,
+    i: u64
+) -> u64
+    requires i <= 64
+    terminates by 64u64 - i
+{
+    transition {
+        i >= flow.count || i >= 64 -> 64,
+        flow.spans[i].offset < end && start < flow.spans[i].offset +| flow.spans[i].length -> i,
+        _ -> overlap(flow, start, end, i + 1)
+    }
+}
+
+// IPv4 permits only an exact repeat. IPv6 abandons the entire datagram
+// for any overlap, including identical data (RFC 5722).
+machine intersect(
+    flow: @mutable Flow,
+    packet: @[u8],
+    item: Fragment,
+    i: u64
+) -> u8
+    requires i < 64
+{
+    let previous: Span = flow.spans[i];
+    let at: u64 = item.span.input_offset;
+    let offset: u64 = previous.offset;
+    let n: u64 = previous.length;
+    let same: bool8 = item.key.version == 4 && offset == item.span.offset && n == item.span.length && previous.more == item.span.more && at <= packet.length
+        && n <= packet.length - at && offset <= 4096 && n <= 4096 - offset && |slice|::bytes_equal(@packet[at..at + n], @flow.payload[offset..offset + n]);
+    transition same {
+        true -> duplicate(flow, item.ecn),
+        false -> reject(flow, OVERLAP, previous.record_id)
+    }
+}
+
+machine duplicate(
+    flow: @mutable Flow,
+    ecn: u8
+) -> u8 {
+    flow.ecn = match ecn == 3 {
+        true -> 3,
+        false -> flow.ecn
+    };
+    DUPLICATE
+}
+
+machine save(
+    flow: @mutable Flow,
+    packet: @[u8],
+    item: Fragment,
+    end: u64
+) -> u8
+    requires flow.count < 64
+{
+    let ok: u8 = match item.span.offset == 0 {
+        true -> first(flow, packet, item),
+        false -> WAITING
+    };
+    let n: u64 = flow.count;
+    transition {
+        ok != WAITING -> reject(flow, ok, item.span.record_id),
+        _ -> store(flow, packet, item, end, n)
+    }
+
+    machine store(
+        flow: @mutable Flow,
+        packet: @[u8],
+        item: Fragment,
+        end: u64,
+        n: u64
+    ) -> u8
+        requires n < 64
+    {
+        let copied: bool8 = |slice|::copy_bytes_range(packet, @mutable flow.payload[..], item.span.input_offset, item.span.offset, item.span.length);
+        flow.spans[n] = item.span;
+        flow.count = n + 1;
+        flow.received = flow.received +| item.span.length;
+        flow.extent = match end > flow.extent {
+            true -> end,
+            false -> flow.extent
+        };
+        flow.total = match item.span.more {
+            true -> flow.total,
+            false -> end
+        };
+        flow.ecn = match item.ecn == 3 {
+            true -> 3,
+            false -> flow.ecn
+        };
+        transition {
+            !copied -> reject(flow, LIMIT, item.span.record_id),
+            flow.total != 0 && flow.received == flow.total && flow.first_record != 0 -> COMPLETE,
+            _ -> WAITING
+        }
+    }
+}
+
+// The fragment at offset zero owns the unfragmentable header and
+// Next Header value. Independently arriving tails cannot override them.
+machine first(
+    flow: @mutable Flow,
+    packet: @[u8],
+    item: Fragment
+) -> u8 {
+    let at: u64 = item.span.input_offset;
+    let size: u64 = match item.key.version == 6 {
+        true -> at -| 8,
+        false -> at
+    };
+    let status: u8 = match item.key.version == 6 {
+        true -> first_v6(packet, item.key.protocol, at, item.span.length),
+        false -> WAITING
+    };
+    transition {
+        status != WAITING -> status,
+        size > 256 || size > packet.length || size < 20 -> INVALID,
+        _ -> keep(flow, packet, item, size)
+    }
+
+    machine keep(
+        flow: @mutable Flow,
+        packet: @[u8],
+        item: Fragment,
+        size: u64
+    ) -> u8
+        requires size <= 256
+    {
+        flow.header_length = size;
+        flow.first_record = item.span.record_id;
+        flow.key = item.key;
+        let copied: bool8 = |slice|::copy_bytes_range(packet, @mutable flow.header[..], 0, 0, size);
+        let patch: u64 = item.patch;
+        let result: u8 = match {
+            !copied -> INVALID,
+            item.key.version == 4 -> WAITING,
+            patch >= size -> INVALID,
+            _ -> {
+                flow.header[patch] = item.key.protocol;
+                WAITING
+            }
+        };
+        result
+    }
+}
+
+// RFC 7112 requires the upper-layer header in the first IPv6 fragment.
+// This profile handles direct TCP, UDP and ICMPv6 after Fragment.
+machine first_v6(
+    packet: @[u8],
+    protocol: u8,
+    at: u64,
+    length: u64
+) -> u8 {
+    transition {
+        protocol == 17 || protocol == 58 -> WAITING,
+        protocol != 6 -> UNSUPPORTED,
+        length < 20 || at > packet.length -> INVALID,
+        packet.length - at < 20 -> INVALID,
+        _ -> tcp(packet, at, length)
+    }
+
+    machine tcp(
+        packet: @[u8],
+        at: u64,
+        length: u64
+    ) -> u8
+        requires at <= packet.length && packet.length - at >= 20
+    {
+        let size: u64 = ((packet[at + 12] >> 4) as u64) * 4;
+        transition size < 20 || size > length {
+            true -> INVALID,
+            false -> WAITING
+        }
+    }
+}
+
+machine publish(
+    t: @mutable Table,
+    i: u64,
+    finding: Finding
+) -> Finding
+    requires i < 4
+{
+    let h: u64 = t.flows[i].header_length;
+    let n: u64 = t.flows[i].total;
+    let copied: bool8 = |slice|::copy_bytes_range(@t.flows[i].header[..], @mutable t.output[..], 0, 0, h) && |slice|::copy_bytes_range(
+        @t.flows[i].payload[..],
+        @mutable t.output[..],
+        0,
+        h,
+        n
+    );
+    t.flows[i].active = false;
+    transition {
+        !copied || n > 4096 || h < 20 || h > 256 -> Finding { status: INVALID, .. },
+        _ -> finish(t, i, finding, h, n)
+    }
+
+    machine finish(
+        t: @mutable Table,
+        i: u64,
+        finding: Finding,
+        h: u64,
+        n: u64
+    ) -> Finding
+        requires i < 4 && h >= 20 && h <= 256 && n <= 4096
+    {
+        let ce: bool8 = t.flows[i].ecn == 3;
+        match finding.key.version == 4 {
+            true -> {
+                |be|::put(@mutable t.output[..], 2, (n + h) as u16);
+                |be|::put(@mutable t.output[..], 6, 0);
+                |be|::put(@mutable t.output[..], 10, 0);
+                t.output[1] = match ce {
+                    true -> t.output[1] | 3,
+                    false -> t.output[1]
+                };
+                let sum: u16 = |checksum|::sum(@t.output[0..h], 0);
+                |be|::put(@mutable t.output[..], 10, sum ^ 65535);
+            },
+            false -> {
+                |be|::put(@mutable t.output[..], 4, ((h + n) -| 40) as u16);
+                t.output[1] = match ce {
+                    true -> t.output[1] | 0x30,
+                    false -> t.output[1]
+                };
+            }
+        };
+        spans(t, i, h, 0);
+        mutable result: Finding = finding;
+        result.length = n + h;
+        result
+    }
+
+    machine spans(
+        t: @mutable Table,
+        i: u64,
+        h: u64,
+        j: u64
+    )
+        requires i < 4 && j <= 64
+        terminates by 64u64 - j
+    {
+        transition {
+            j >= t.flows[i].count || j >= 64 -> {},
+            _ -> append(t, i, h, j)
+        }
+    }
+
+    machine append(
+        t: @mutable Table,
+        i: u64,
+        h: u64,
+        j: u64
+    )
+        requires i < 4 && j < 64
+        terminates by 64u64 - j
+    {
+        mutable span: Span = t.flows[i].spans[j];
+        span.offset = span.offset +| h;
+        t.sources[j] = span;
+        spans(t, i, h, j + 1)
+    }
+}
