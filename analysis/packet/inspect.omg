@@ -10,6 +10,7 @@ use {network_ipv4}/wire.omg as ip;
 use {network_udp}/wire.omg as udp;
 use {network_dns}/wire.omg as dns;
 use {network_internet}/bytes.omg as be;
+use layers.omg as layer;
 
 public const MAX_FIELD_ID: u16 = 95;
 public const OK: u8 = 1;
@@ -48,6 +49,8 @@ public data Transport [copy] {
 }
 
 public data Report {
+    include_layers: bool8;
+    tree: |layer|::Tree;
     fragmented: bool8;
     ip_offset: u64;
     transport: Transport;
@@ -148,6 +151,62 @@ public machine name(
     }
 }
 
+machine enter(
+    r: @mutable Report,
+    kind: u8,
+    base: u64,
+    header: u64,
+    declared: u64,
+    known: bool8
+) {
+    child(r, r.tree.count, kind, 0, base, header, declared, known);
+}
+
+machine child(
+    r: @mutable Report,
+    parent: u64,
+    kind: u8,
+    extension: u8,
+    base: u64,
+    header: u64,
+    declared: u64,
+    known: bool8
+) {
+    let i: u64 = r.tree.count;
+    match {
+        !r.include_layers -> {},
+        i >= 20 || parent > i || parent > 20 || base > r.captured -> {
+            r.overflow = true;
+        },
+        _ -> {
+            let available: u64 = match parent == 0 {
+                true -> r.captured,
+                false -> r.tree.nodes[parent - 1].captured -| (base -| r.tree.nodes[parent - 1].offset)
+            };
+            // Keep a malformed short declaration visible without clipping
+            // already observed header bytes out of the evidence range.
+            let length: u64 = match {
+                !known || parent == 0 -> available,
+                declared < header -> |layer|::minimum(available, header),
+                _ -> |layer|::minimum(available, declared)
+            };
+            r.tree.nodes[i] = |layer|::Layer {
+                kind: kind,
+                extension: extension,
+                parent: parent,
+                offset: base,
+                captured: length,
+                header: |layer|::minimum(header, length),
+                declared: declared,
+                known: known,
+                first_field: r.count,
+                ..
+            };
+            r.tree.count = i + 1;
+        }
+    };
+}
+
 machine add(
     r: @mutable Report,
     id: u16,
@@ -160,6 +219,13 @@ machine add(
         true -> {
             r.fields[i] = Field { id: id, offset: pos, length: len, value: value };
             r.count = i + 1;
+            let n: u64 = r.tree.count;
+            match n > 0 && n <= 20 {
+                true -> {
+                    r.tree.nodes[n - 1].field_count = r.count -| r.tree.nodes[n - 1].first_field;
+                },
+                false -> {}
+            };
         },
         false -> {
             r.overflow = true;
@@ -172,9 +238,28 @@ public machine inspect(
     link_type: u64,
     original: u64
 ) -> Report {
+    decode(bytes, link_type, original, false)
+}
+
+public machine inspect_tree(
+    bytes: @[u8],
+    link_type: u64,
+    original: u64
+) -> Report {
+    decode(bytes, link_type, original, true)
+}
+
+machine decode(
+    bytes: @[u8],
+    link_type: u64,
+    original: u64,
+    tree: bool8
+) -> Report {
     mutable r: Report;
+    r.include_layers = tree;
     r.captured = bytes.length;
     r.original = original;
+    enter(@mutable r, |layer|::FRAME, 0, 0, original, true);
     let status: u8 = match {
         original < bytes.length -> INVALID,
         bytes.length > 262144 -> LIMIT,
@@ -202,6 +287,7 @@ machine ethernet(
     requires bytes.length <= 262144
 {
     let e: |eth|::View = |eth|::decode(bytes);
+    enter(r, |layer|::ETHERNET, 0, 14, r.original, true);
     let n: u64 = e.header_length;
     match bytes.length >= 14 {
         true -> {
@@ -217,11 +303,17 @@ machine ethernet(
             // Include tag depth and VLAN IDs, excluding priority and DEI.
             r.vlan_stack = ((e.tag_count as u64) << 24) | (((e.outer_tci as u64) & 4095) << 12) | ((e.inner_tci as u64) & 4095);
             match e.tag_count > 0 {
-                true -> add(r, 4, 14, 2, e.outer_tci as u64),
+                true -> {
+                    enter(r, |layer|::VLAN, 14, 4, r.original -| 14, true);
+                    add(r, 4, 14, 2, e.outer_tci as u64);
+                },
                 false -> {}
             };
             match e.tag_count > 1 {
-                true -> add(r, 4, 18, 2, e.inner_tci as u64),
+                true -> {
+                    enter(r, |layer|::VLAN, 18, 4, r.original -| 18, true);
+                    add(r, 4, 18, 2, e.inner_tci as u64);
+                },
                 false -> {}
             };
             add(r, 3, n - 2, 2, e.ether_type as u64);
@@ -253,6 +345,11 @@ machine ipv4(
     requires base <= 262144 && bytes.length <= 262144
 {
     let v: |ip|::View = |ip|::decode(bytes);
+    let extent: u64 = match v.header_length < 20 {
+        true -> 20,
+        false -> v.header_length
+    };
+    enter(r, |layer|::IPV4, base, extent, v.total_length, bytes.length >= 20);
     r.fragmented = v.fragmented;
     r.ip_offset = base;
     let end: u64 = match v.total_length < bytes.length {
@@ -304,6 +401,7 @@ machine datagram(
     requires base <= 524288 && bytes.length <= 262144
 {
     let u: |udp|::View = |udp|::decode(bytes);
+    enter(r, |layer|::UDP, base, 8, u.total_length, bytes.length >= 8);
     let end: u64 = match u.total_length < bytes.length {
         true -> u.total_length,
         false -> bytes.length
@@ -340,6 +438,8 @@ machine domain(
     requires base <= 524296 && bytes.length <= 262144
 {
     r.dns_by_port = true;
+    enter(r, |layer|::DNS, base, 12, r.transport.declared -| 8, true);
+    let owner: u64 = r.tree.count;
     r.dns_offset = base;
     r.dns_length = bytes.length;
     let m: |dns|::Message = |dns|::inspect(bytes);
@@ -355,6 +455,7 @@ machine domain(
     let n: u64 = m.question_end;
     match m.status == |dns|::OK && m.questions > 0 && n >= 4 && n <= bytes.length {
         true -> {
+            enter(r, |layer|::QUESTION, base + 12, n -| 12, n -| 12, true);
             add(r, 34, base + n - 4, 2, m.kind as u64);
             add(r, 35, base + n - 2, 2, m.class_code as u64);
         },
@@ -365,7 +466,7 @@ machine domain(
         m.status != |dns|::OK -> m.status,
         m.questions > 1 -> UNSUPPORTED,
         m.answers == 0 -> OK,
-        _ -> answer(r, bytes, base, n)
+        _ -> answer(r, bytes, base, n, owner)
     }
 }
 
@@ -373,7 +474,8 @@ machine answer(
     r: @mutable Report,
     bytes: @[u8],
     base: u64,
-    at: u64
+    at: u64,
+    owner: u64
 ) -> u8
     requires base <= 524296 && bytes.length <= 262144
 {
@@ -385,6 +487,7 @@ machine answer(
         a.status != |dns|::OK -> a.status,
         offset > bytes.length || p > bytes.length -> INVALID,
         _ -> {
+            child(r, owner, |layer|::ANSWER, 0, base +| at, p -| at, a.end -| at, true);
             add(r, 36, base + offset, 2, a.kind as u64);
             add(r, 37, base + offset + 4, 4, a.ttl as u64);
             match a.kind == 1 && a.class_code == 1 && a.data_length == 4 && 4 <= bytes.length - p {
@@ -405,6 +508,7 @@ machine address_resolution(
     requires base <= 262144
 {
     let v: |arp|::View = |arp|::decode(bytes);
+    enter(r, |layer|::ARP, base, 8, v.total_length, bytes.length >= 8);
     match bytes.length >= 8 {
         true -> {
             add(r, 50, base, 2, v.hardware_type as u64);
@@ -442,6 +546,7 @@ machine ipv6(
     requires base <= 262144 && bytes.length <= 262144
 {
     let v: |ip6|::View = |ip6|::decode(bytes);
+    enter(r, |layer|::IPV6, base, 40, v.total_length, bytes.length >= 40);
     r.fragmented = v.fragmented;
     r.ip_offset = base;
     let end: u64 = match v.total_length < bytes.length {
@@ -511,6 +616,7 @@ machine extensions(
         let at: u64 = e.at;
         match at < bytes.length {
             true -> {
+                child(r, r.tree.count, |layer|::EXTENSION, e.kind, base + at, e.length, v.total_length -| at, true);
                 add(r, 46, base + at, 1, bytes[at] as u64);
                 match e.kind == 44 {
                     true -> {
@@ -599,6 +705,11 @@ machine segment(
     requires base <= 524288
 {
     let v: |tcp|::View = |tcp|::decode(bytes);
+    let extent: u64 = match v.header_length < 20 {
+        true -> 20,
+        false -> v.header_length
+    };
+    enter(r, |layer|::TCP, base, extent, declared, true);
     match v.status == |tcp|::OK && v.header_length <= declared {
         true -> {
             describe(r, context, 6, v.source_port, v.destination_port, base, v.header_length, bytes.length, declared);
@@ -647,6 +758,11 @@ machine control(
         true -> |icmp|::decode_ipv6(bytes, @context.source, @context.destination),
         false -> |icmp|::decode_ipv4(bytes)
     };
+    let kind: u8 = match context.v6 {
+        true -> |layer|::ICMP6,
+        false -> |layer|::ICMP
+    };
+    enter(r, kind, base, 8, declared, true);
     match bytes.length >= 4 {
         true -> {
             add(r, 60, base, 1, v.kind as u64);
@@ -691,6 +807,7 @@ machine configuration(
     requires base <= 524296 && bytes.length <= 262144
 {
     let v: |dhcp|::View = |dhcp|::decode(bytes);
+    enter(r, |layer|::DHCP, base, 240, r.transport.declared -| 8, true);
     match bytes.length >= 240 {
         true -> {
             add(r, 80, base, 1, v.operation as u64);
