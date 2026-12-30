@@ -2,7 +2,7 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 OMEGA ?= omega
-GENERATE = timeout 120 build/generator/capture_bench
+GENERATE = timeout 120 build/benchmarks/capture/capture_bench
 INSPECT = timeout 120 build/inspect/inspect
 SELECT = eth.type --where eth.type=34997
 .PHONY: check large programs
@@ -74,7 +74,7 @@ large: programs
 	grep -Fq '"same":65537,"changed":0,"removed":0,"added":0' build/compare-large.jsonl
 
 programs:
-	timeout 120 $(OMEGA) build --build-dir build/generator tests/benchmarks/capture/build.omg </dev/null
+	timeout 120 $(OMEGA) build --build-dir build/benchmarks/capture tests/benchmarks/capture/build.omg </dev/null
 	timeout 120 $(OMEGA) build --build-dir build/inspect tools/inspect/build.omg </dev/null
 
 # Measure only the reader process. Include waiting for the producer.

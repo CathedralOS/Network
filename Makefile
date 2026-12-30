@@ -55,8 +55,8 @@ integration: $(addprefix check-,$(INTEGRATION)) inspect
 	test ! -s build/stack-denied.jsonl
 
 bench:
-	$(RUN) --build-dir build/bench tests/benchmarks/packet/build.omg </dev/null
-	timeout 30 build/bench/packet_bench </dev/null
+	$(RUN) --build-dir build/benchmarks/packet tests/benchmarks/packet/build.omg </dev/null
+	timeout 30 build/benchmarks/packet/packet_bench </dev/null
 
 verify: format-check test loopback integration bench
 
