@@ -67,25 +67,30 @@ define check_upload
 	        }
 	        if (bytes>256) bad=1
 	        if ($$5!=first[client]+length(sent)/2) {
-	            if (mode!="retry" || repeated || bytes!=256 || $$5!=first[client]+150 || length(sent)!=812 || $$7!=substr(sent,301)) bad=1
+	            if (mode!="retry" || repeated || bytes!=256 || !selected || $$5!=sequence || $$7!=payload) bad=1
 	            repeated=$$1
 	            next
 	        }
-	        if (length(sent)==300) dropped=$$1
+	        if (length(sent)==300) first_body=$$1
+	        if (bytes==256 && !selected) {
+	            selected=$$1
+	            sequence=$$5
+	            payload=$$7
+	        }
 	        if (length(sent)>=16684 && !response[client]) bad=1
 	        sent=sent $$7
 	    }
 	    END {
 	        if (!closed[41910] || !response[41910] || !response[41911] || syn[41910]>=response[41911] || syn[41911]>=closed[41910]) bad=1
-	        if (sent!=expected || (mode=="retry" ? !dropped || !repeated : repeated)) bad=1
+	        if (sent!=expected || (mode=="retry" ? !selected || !repeated : repeated)) bad=1
 	        if (mode=="early") {
 	            if (fin[41911] || index(reply,early)!=1) bad=1
 	        } else if (mode=="conflict-put" ? fin[41911] || ended[41911] || index(reply,refusal)!=1 : !closed[41911]) bad=1
-	        print syn[41910],syn[41911],dropped+0,repeated+0
+	        print syn[41910],syn[41911],first_body+0,repeated+0,selected+0,sequence+0
 	        exit bad
 	    }
 	' "$$out.tcp" >"$$out.flows"
-	read -r asset page first_body repeated <"$$out.flows"
+	read -r asset page first_body repeated selected sequence <"$$out.flows"
 	inspect --follow "$$asset" --raw-a >"$$out.asset"
 	request /asset | cmp - "$$out.asset"
 	inspect --follow "$$asset" --object 1 >"$$out.download"
@@ -97,6 +102,8 @@ define check_upload
 	else
 	    inspect --follow "$$page" --raw-a >"$$out.request"
 	    cmp "$$out.expected" "$$out.request"
+	    inspect --follow "$$page" --large --decode http --tsv http.request.method,http.content_length --where http.request.method >"$$out.methods"
+	    awk -F '\t' 'NR==2 && $$2=="PUT" && $$3==8192 {put++} NR==3 && $$2=="GET" && $$3=="" {readback++} END {exit NR!=3 || put!=1 || readback!=1}' "$$out.methods"
 	    inspect --follow "$$page" --full --http >"$$out.http"
 	    grep -Fq '"header":150,"payload":8192,"request":1' "$$out.http"
 	    grep -Fq '"request":1,"status_code":201' "$$out.http"

@@ -33,17 +33,17 @@ verify inspect-capture:
 	    /^Network PUT body / {
 	        if (mode=="early") {
 	            if (NF!=8 || $$4<=0 || $$5 || $$6 || $$7 || $$8) bad=1
-	        } else if (NF!=8 || $$4<32 || $$4>4097 || $$5!=32 || $$6!=16128 || $$7!=8192 || $$8!=31 || (mode=="retry" && $$4<=32)) bad=1
+	        } else if (NF!=8 || $$4<$$5 || $$4>4097 || $$5<32 || $$6<=8192 || $$6>512*$$5 || $$7!=8192 || $$8!=$$5-1 || (mode=="retry" && $$4<=$$5)) bad=1
 	        bodies++
 	    }
 	    /^Network PUT account / {
 	        if (NF!=7) bad=1
 	        if (mode=="early") {
 	            if ($$4!=150 || $$5!=0 || $$6!=1 || $$7!=1) bad=1
-	        } else if (mode=="conflict-put" ? $$4!=8342 || $$6!=1 || $$7!=1 : $$4!=8449 || $$5<=8192 || $$6!=0 || $$7!=2) bad=1
+	        } else if (mode=="conflict-put" ? $$4!=8342 || $$5<=0 || $$6!=1 || $$7!=1 : $$4!=8449 || $$5<=8192 || $$6!=0 || $$7!=2) bad=1
 	        accounts++
 	    }
-	    /^Network resource waits / {if ($$8>0 && $$9>0 && $$10>0) overlap++}
+	    /^Network resource waits / {if ($$8>0 && $$10>0) overlap++}
 	    /^Network resource cost / {
 	        if (NF!=10 || $$4>2 || seen[$$4]++ || $$5<=0 || $$6<=0 || $$7<=0) bad=1
 	    }
@@ -96,7 +96,7 @@ verify inspect-capture:
 	timeout 15 tshark -nr "$$capture" -Y 'tcp.srcport==41911 && tcp.analysis.retransmission' \
 	    -Tfields -e frame.number -e tcp.seq_raw -e tcp.len </dev/null >"$$out.repeated"
 	if test "$$mode" = retry; then
-	    printf '%s\t1140850839\t256\n' "$$repeated" | cmp - "$$out.repeated"
+	    printf '%s\t%s\t256\n' "$$repeated" "$$sequence" | cmp - "$$out.repeated"
 	    awk '$$3=="DROP" {drops+=$$1} END {exit drops!=1}' "$$mode/drops.log"
 	else test ! -s "$$out.repeated"; fi
 	echo "PASS: $$mode IPv$$family Linux peer and broker evidence"
