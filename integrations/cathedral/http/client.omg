@@ -1,6 +1,7 @@
 // Bounded HTTP/1.1 exchanges on an exclusive broker channel.
 // One owner, one in-flight request, no redirects and no retry after send.
 use {runtime}/kernel.omg;
+use {omega}/language/core/collections/slice.omg;
 use {runtime}/ipc/main.omg as ipc;
 use {runtime}/time.omg;
 use {cathedral_streams}/client.omg as streams;
@@ -132,6 +133,100 @@ public machine get_recorded(
                 _ -> {}
             };
             outcome
+        },
+        other -> other
+    };
+    result
+}
+
+// Retain one absolute URL and the validator across calls. Reopening a
+// session after a pause still requires a fresh provider grant. No
+// automatic retries, redirects or full-response fallback.
+public data Download {
+    address: [u8; 4096];
+    length: u64;
+    total: u64;
+    completed: u64;
+    tag: [u8; 256];
+    tag_length: u64;
+}
+
+// Copy the exact address. The live session checks the origin before
+// every write. Use one fresh Download per representation.
+public machine start_download(
+    transfer: @mutable Download,
+    address: @[u8],
+    total: u64
+) -> bool8 {
+    let ready: bool8 = transfer.length == 0 && transfer.completed == 0 && transfer.tag_length == 0 && total > 0 && total < 1000000000000000000
+        && address.length > 0 && address.length <= 4096 && |slice|::copy_bytes_range(address, @mutable transfer.address[..], 0, 0, address.length);
+    match ready {
+        true -> {
+            transfer.length = address.length;
+            transfer.total = total;
+        },
+        false -> {}
+    };
+    ready
+}
+
+// One request for the next body-sized interval (up to 8192 bytes).
+// Only advance the caller's checkpoint after the complete response,
+// including any final TCP shutdown. Leave the destination untouched
+// on denial, truncation, validator change or transport failure.
+public machine download_when_ready(
+    gate: @|kernel|::Gate,
+    session: @mutable Session,
+    transfer: @mutable Download,
+    body: @mutable [u8]
+) -> |http|::Outcome
+    blocks?
+{
+    let size: u64 = transfer.length;
+    let tag_length: u64 = transfer.tag_length;
+    let left: u64 = transfer.total -| transfer.completed;
+    let count: u64 = match body.length < left {
+        true -> body.length,
+        false -> left
+    };
+    mutable header: [u8; 4864];
+    let request: |http|::Outcome = match {
+        size == 0 || size > 4096 || tag_length > 256 || left == 0 -> |http|::Outcome::Invalid,
+        count == 0 || count > 8192 -> |http|::Outcome::Limit,
+        _ ->
+            |http|::get_range(
+                @mutable session.requests,
+                @transfer.address[..size],
+                transfer.completed,
+                count,
+                transfer.total,
+                @transfer.tag[..tag_length],
+                @mutable header[..]
+            )
+    };
+    let result: |http|::Outcome = match blocks? publish(gate, session, request, @header[..], "") {
+        |http|::Outcome::Send { .. } -> {
+            mutable scratch: [u8; 8192];
+            let received: |http|::Outcome = blocks? finish(gate, session, "", @mutable scratch[..], true);
+            match received {
+                |http|::Outcome::Received { length,.. } -> {
+                    let selected: u64 = session.requests.selection.tag_length;
+                    let accepted: bool8 = length == count && selected > 0 && selected <= 256 && |slice|::copy_bytes_range(@scratch[..], body, 0, 0, length);
+                    match accepted {
+                        true -> {
+                            transfer.tag = session.requests.selection.tag;
+                            transfer.tag_length = selected;
+                            transfer.completed = transfer.completed +| length;
+                            received
+                        },
+                        false -> {
+                            _ = blocks? cancel(gate, session);
+                            |http|::Outcome::Invalid
+                        }
+                    }
+                },
+                other -> other
+            }
         },
         other -> other
     };
