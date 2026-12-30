@@ -30,6 +30,9 @@ compare:
 	  timeout 10 $(TSHARK) -n -r "$$capture" -T jsonraw --no-duplicate-keys >"$$capture.raw"; \
 	  timeout 10 $(INSPECT) "$$capture" --tree >"$$capture.tree"; \
 	  jq -es --slurpfile plain "$$capture.jsonl" --slurpfile raw "$$capture.raw" -f $(SRC)/tree.jq "$$capture.tree"; \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -q -z io,phs >"$$capture.phs"; \
+	  timeout 10 $(INSPECT) "$$capture" --stats >"$$capture.stats"; \
+	  jq -es --slurpfile frames "$$capture.reference" --rawfile phs "$$capture.phs" -f $(SRC)/statistics.jq "$$capture.stats"; \
 	done
 	jq -es 'all(.[]; .status == "short" and all(.fields[]; .name | startswith("dns.") | not))' $(D)/short.pcapng.jsonl
 	jq -e '.status == "short"' $(D)/tcp-short.pcapng.jsonl
