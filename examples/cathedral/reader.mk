@@ -87,12 +87,19 @@ package-reader:
 # from the compiler and library used for ordinary Network builds.
 export GUEST_OMEGA
 export CATHEDRAL
-.PHONY: verify-reader verify-chat
-verify-reader verify-chat:
+.PHONY: verify-reader verify-chat verify-workers
+verify-reader verify-chat verify-workers:
 	@export LC_ALL=C
 	test "$$(id -u)" != 0
 	test -c /dev/net/tun
+	workers=(none)
 	case "$@" in
+	    verify-workers)
+	        profile=(GUEST=streams DATAGRAM=1)
+	        cathedral_rev=6fc011b44ab36de69e11712d486684b43dc1a948
+	        workers=(both cancel)
+	        peers=("$${NGINX_BIN:-nginx}")
+	        ;;
 	    verify-chat)
 	        profile=(GUEST=streams DATAGRAM=1 CHAT=1)
 	        cathedral_rev=6fc011b44ab36de69e11712d486684b43dc1a948
@@ -134,5 +141,9 @@ verify-reader verify-chat:
 	cd "$$NETWORK"
 	timeout 360 "$$OMEGA_BIN" build --build-dir build/inspect tools/inspect/build.omg </dev/null
 	for family in 4 6; do
-	    timeout 2400 $(MAKE) --no-print-directory -f examples/cathedral/Makefile tap "$${profile[@]}" IP_VERSION="$$family" 2>&1 | tee "$$LAB/reader-$$family.log"
+	    for scenario in "$${workers[@]}"; do
+	        log="$$LAB/reader-$$family.log"
+	        if test "$$scenario" != none; then log="$$LAB/workers-$$scenario-$$family.log"; fi
+	        timeout 2400 $(MAKE) --no-print-directory -f examples/cathedral/Makefile tap "$${profile[@]}" WORKERS="$$scenario" IP_VERSION="$$family" 2>&1 | tee "$$log"
+	    done
 	done
