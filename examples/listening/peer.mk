@@ -4,7 +4,8 @@ export -f isolated
 export guest_address
 timeout 60 bash <<'CONNECT'
 set -euo pipefail
-test "$$(readlink /proc/self/ns/net)" != "$$parent_namespace"
+namespace=$$(readlink /proc/self/ns/net)
+test -n "$$namespace" && test "$$namespace" != "$$parent_namespace" || exit 1
 wait_for() {
     until grep -aFq "$$1" listener.log; do
         if grep -aq 'user bundle exited' listener.log; then tail -12 listener.log; exit 1; fi
@@ -13,6 +14,31 @@ wait_for() {
 }
 wait_for 'Network listener ready'
 isolated
+# Linux can form another source address from the router advertisement.
+# Exercise a distinct denied source, then force the granted one.
+if test "$$IP_VERSION" = 6; then
+    peer=2001:db8:1::2
+    denied=2001:db8:1::9
+    subnet=2001:db8:1::/64
+    route_options=(metric 256)
+    ip -6 addr add "$$denied/64" nodad noprefixroute dev guest-tap
+else
+    peer=10.0.2.2
+    denied=10.0.2.9
+    subnet=10.0.2.0/24
+    route_options=(scope link)
+    ip -4 addr add "$$denied/24" noprefixroute dev guest-tap
+fi
+select_source() {
+    ip -"$$IP_VERSION" route replace "$$subnet" dev guest-tap src "$$1" "$${route_options[@]}"
+    isolated
+    ip -"$$IP_VERSION" route get "$$guest_address" | grep -Fq "src $$1 "
+}
+select_source "$$denied"
+status=0
+timeout 2 bash -c 'exec 3<>"/dev/tcp/$$guest_address/18180"' || status=$$?
+test "$$status" = 124
+select_source "$$peer"
 exec 3<>"/dev/tcp/$$guest_address/18180"
 printf HOLD >&3
 wait_for 'Network listener paused after two bytes'
@@ -56,9 +82,13 @@ SHELL := /bin/bash
 # late bytes, with the independent peer's wire trace.
 define check_connections
 	timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.checksum_status,tcp.payload --where tcp </dev/null >"$$summary"
+	timeout 10 "$$inspect" "$$capture" --tsv tcp.dst_port,tcp.flags --where \
+	    'tcp && (ipv4.src==10.0.2.9 || ipv6.src==2001:db8:1::9 || ipv4.dst==10.0.2.9 || ipv6.dst==2001:db8:1::9)' </dev/null >"$$summary.denied"
 	awk -F '\t' '
-	    NR==1 {next}
+	    FNR==1 {next}
+	    FNR==NR {if ($$2!=18180 || $$3!=2) bad=1; denied[$$1]=1; attempted++; next}
 	    $$5!=2 {bad=1}
+	    denied[$$1] {next}
 	    $$3==18180 && $$4==2 && !ordinal[$$2] {ordinal[$$2]=++connections}
 	    $$3==18180 {
 	        client=ordinal[$$2]
@@ -87,8 +117,8 @@ define check_connections
 	        before=paused>0 && paused<first && first<echo_one && echo_one<closed
 	        reuse=closed<accepted && accepted<late && late<malformed && malformed<reset
 	        after=reset<fresh && fresh<echo_new && echo_new<finished
-	        exit bad || connections!=4 || !before || !reuse || !after
-	    }' "$$summary"
+	        exit bad || !attempted || connections!=4 || !before || !reuse || !after
+	    }' "$$summary.denied" "$$summary"
 endef
 
 .PHONY: verify replay
