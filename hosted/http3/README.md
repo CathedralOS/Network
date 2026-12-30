@@ -77,11 +77,34 @@ per decoded field section, names through 256 bytes and values through
 8192 bytes. It rejects trailers, duplicate lengths, malformed pseudo-fields
 and body-length mismatches. Body bytes retain any content coding. There
 is no cookie or browser policy, automatic redirect, pool,
-0-RTT, connection migration, HTTP/2 fallback or per-stream cancellation here.
+0-RTT, connection migration, HTTP/2 fallback or connection reuse across batches.
 Opaque handles are private. Native structures use the Linux x86-64 layout
 in quiche.h, with 16-byte sockaddr_in, 28-byte sockaddr_in6, 32-byte receive info, 288-byte
 send info and 32-byte header descriptors. Treat an ABI upgrade as a
 reviewed dependency change.
+
+## Incremental delivery and cancellation
+
+Use `stream::<State, Sink>` with the same arguments as batch, replacing
+the output buffer with mutable application state. Implement
+[delivery.Consumer](delivery.omg). See [Recorder](../../tests/http3/main.omg)
+for a four-stream example. The caller supplies an aggregate capacity
+through individual job limits totaling at most 16 MiB. No body buffer
+of that size is needed. The client offers chunks of up to 16384 bytes
+and the same final field block throughout each stream.
+
+- Empty bytes announce one final response head. Nonempty bytes start
+  at response.length. Bytes keep any content coding. Stream indexes
+  are zero-based request indexes. Responses can interleave.
+- Returning false at either point stops delivery for that index. The
+  client shuts down the QUIC read side with H3_REQUEST_CANCELLED and
+  continues processing siblings. The reported length includes a chunk
+  presented at cancellation. A peer may already have sent more bytes.
+- OK and CANCELLED publish per-request outcomes. Only a per-request OK
+  confirms the final length and normal end. On any other batch outcome
+  discard all tentative output, including delivered prefixes. Perform
+  irreversible work only after confirmation. The callback runs outside
+  native code with no services. A deadline cannot preempt a callback.
 
 ## Independent test
 
@@ -108,7 +131,9 @@ to exercise the 150 ms deadline. Port 35445 presents an expired leaf.
 An eight-stream IPv4 batch mixes a large response, HTML, 404 and full
 buffers. Three requests share an IPv6 connection. Further tests check
 a mixed-origin batch, output space, a ninth request and a one-byte
-per-stream overflow. Check the IPv6 response metadata against the
+per-stream overflow. The peer must record STOP_SENDING on stream 0
+after a data slice and stream 8 after a response head, both with error
+0x10c. The other two responses finish, including a transfer over 1 MiB. Check the IPv6 response metadata against the
 server's explicit MIME map and file sizes. A short Block slice is refused
 before contact. A late body overflow leaves both Blocks untouched. The whole test has an external timeout.
 

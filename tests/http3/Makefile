@@ -21,5 +21,7 @@ check:
 	  $(GTLSSERVER) --mime-types-file=mime.types -r 1 -d public 127.0.0.1 35444 leaf.key leaf.pem >silent.log 2>&1 & peers+=($$!); \
 	  $(GTLSSERVER) --mime-types-file=mime.types -d public ::1 35443 leaf.key leaf.pem >v6.log 2>&1 & peers+=($$!); \
 	  sleep .3; for pid in "$${peers[@]}"; do kill -0 "$$pid" || { tail -n 10 *.log; exit 1; }; done; \
-	  timeout 30 $(TRACE) ../http3 "$$PWD/ca.pem" </dev/null || { code=$$?; tail -n 12 *.log; exit "$$code"; }
+	  timeout 30 $(TRACE) ../http3 "$$PWD/ca.pem" </dev/null || { code=$$?; tail -n 12 *.log; exit "$$code"; }; \
+	  grep -E 'frm rx .*STOP_SENDING.*id=0x0 .*0x10c' peer.log >/dev/null; \
+	  grep -E 'frm rx .*STOP_SENDING.*id=0x8 .*0x10c' peer.log >/dev/null
 	$(MAKE) -f tests/alt_svc/Makefile

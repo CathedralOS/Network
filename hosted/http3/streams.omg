@@ -1,3 +1,4 @@
+use delivery.omg;
 // Submit one request per client stream. Check every event against its assigned body range.
 use {omega}/language/core/collections/slice.omg;
 use {network_http}/response_fields.omg as fields;
@@ -85,9 +86,10 @@ machine submit(
     (count == 4 || (length > 0 && length <= 259)) && |provider|::Provider::request(connection.http, connection.quic, @headers, count, 1) == ((stream_index *| 4) as i64)
 }
 
-machine events(
+machine events<State, const Sink: |delivery|::Consumer<State>>(
     connection: @mutable |model|::Connection,
     body: @mutable [u8],
+    state: @mutable State,
     fuel: u64
 ) -> u8
     terminates by fuel
@@ -102,10 +104,24 @@ machine events(
             let stream_index: u64 = stream_id / 4;
             let result: u8 = match {
                 stream_id % 4 != 0 || stream_index >= connection.count || stream_index >= 8 -> |model|::PROTOCOL,
+                connection.streams[stream_index].response.outcome == |model|::CANCELLED -> 0,
                 connection.streams[stream_index].response.outcome != 0 -> |model|::PROTOCOL,
-                kind == EVENT_HEADERS -> headers(@mutable connection.streams[stream_index], event),
-                kind == EVENT_DATA && connection.streams[stream_index].response.status >= 200 -> payload(connection, body, stream_index),
-                kind == EVENT_FINISHED && |fields|::complete(@connection.streams[stream_index].section, connection.streams[stream_index].response.length) -> {
+                kind == EVENT_HEADERS -> {
+                    let code: u8 = headers(@mutable connection.streams[stream_index], event);
+                    let deliver: bool8 = code == 0 && connection.incremental && connection.streams[stream_index].response.status >= 200;
+                    match deliver && !Sink::receive(
+                            state,
+                            stream_index,
+                            @connection.streams[stream_index].response,
+                            @connection.streams[stream_index].headers,
+                            ""
+                        ) {
+                        true -> |model|::CANCELLED,
+                        false -> code
+                    }
+                },
+                kind == EVENT_DATA && connection.streams[stream_index].response.status >= 200 -> payload::<State,
+                Sink>(connection, body, state, stream_index), kind == EVENT_FINISHED && |fields|::complete(@connection.streams[stream_index].section, connection.streams[stream_index].response.length) -> {
                     connection.streams[stream_index].response.outcome = |model|::OK;
                     connection.finished = connection.finished +| 1;
                     match connection.finished == connection.count {
@@ -116,7 +132,10 @@ machine events(
                 _ -> |model|::PROTOCOL
             };
             |provider|::Provider::free_event(event);
-            result
+            match result == |model|::CANCELLED && stream_index < 8 {
+                true -> cancel(connection, stream_index),
+                false -> result
+            }
         },
         false -> |model|::PROTOCOL
     };
@@ -124,22 +143,45 @@ machine events(
         stream == -1 -> 0,
         status != 0 -> status,
         fuel == 0 -> |model|::LIMIT,
-        _ -> events(connection, body, fuel - 1)
+        _ -> events::<State,
+        Sink>(connection, body, state, fuel - 1)
     }
 }
 
-machine payload(
+// RFC 9114 H3_REQUEST_CANCELLED. quiche may have already retired a stream.
+machine cancel(
+    connection: @mutable |model|::Connection,
+    index: u64
+) -> u8
+    requires index in StreamIndex
+{
+    let stopped: i32 = |provider|::Provider::stop_reading(connection.quic, index *| 4, 0, 0x10c);
+    connection.cancelled = true;
+    connection.streams[index].response.outcome = |model|::CANCELLED;
+    connection.finished = connection.finished +| 1;
+    transition {
+        stopped != 0 && stopped != -1 -> |model|::FAILED,
+        connection.finished == connection.count -> |model|::OK,
+        _ -> 0
+    }
+}
+
+machine payload<State, const Sink: |delivery|::Consumer<State>>(
     connection: @mutable |model|::Connection,
     body: @mutable [u8],
+    state: @mutable State,
     stream_index: u64
 ) -> u8
     requires stream_index in StreamIndex
 {
     let start: u64 = connection.streams[stream_index].offset;
     let end: u64 = connection.streams[stream_index].end;
-    let status: u8 = match start <= end && end <= body.length {
-        true -> drain(connection.http, connection.quic, stream_index *| 4, @mutable connection.streams[stream_index], @mutable body[start..end], 1024),
-        false -> |model|::LIMIT
+    let status: u8 = match {
+        connection.incremental -> drain::<State,
+        Sink>(connection.http, connection.quic, stream_index *| 4, @mutable connection.streams[stream_index], body, state, true, 1024), start <= end && end <= body.length ->
+            drain::<State,
+        Sink>(connection.http, connection.quic, stream_index *| 4, @mutable connection.streams[stream_index], @mutable body[start..end], state, false, 1024), _ ->
+            |model|::LIMIT
     };
     status
 }
@@ -165,12 +207,14 @@ machine headers(
     status
 }
 
-machine drain(
+machine drain<State, const Sink: |delivery|::Consumer<State>>(
     http: u64,
     quic: u64,
     stream_id: u64,
     stream: @mutable |model|::Stream,
     body: @mutable [u8],
+    state: @mutable State,
+    incremental: bool8,
     fuel: u64
 ) -> u8
     terminates by fuel
@@ -182,12 +226,26 @@ machine drain(
         false -> 0
     };
     let offset: u64 = stream.response.length;
-    let copied: bool8 = chunk_length > 0 && chunk_length <= 16384 && |slice|::copy_bytes_range(@chunk[..], body, 0, offset, chunk_length);
-    stream.response.length = offset +| chunk_length;
-    transition {
+    let count: u64 = offset +| chunk_length;
+    let result: u8 = match {
         size == -1 -> 0,
         size <= 0 -> |model|::PROTOCOL,
-        !copied || fuel == 0 -> |model|::LIMIT,
-        _ -> drain(http, quic, stream_id, stream, body, fuel - 1)
+        chunk_length > 16384 || fuel == 0 || count > stream.end -| stream.offset -> |model|::LIMIT,
+        incremental -> {
+            let accepted: bool8 = Sink::receive(state, stream_id / 4, @stream.response, @stream.headers, @chunk[..chunk_length]);
+            match accepted {
+                true -> 0,
+                false -> |model|::CANCELLED
+            }
+        },
+        |slice|::copy_bytes_range(@chunk[..], body, 0, offset, chunk_length) -> 0,
+        _ -> |model|::LIMIT
+    };
+    stream.response.length = count;
+    transition {
+        size == -1 -> 0,
+        result != 0 || fuel == 0 -> result,
+        _ -> drain::<State,
+        Sink>(http, quic, stream_id, stream, body, state, incremental, fuel - 1)
     }
 }
