@@ -1,0 +1,380 @@
+// Directly attached DHCPv4 client. Time is caller-supplied monotonic seconds.
+// The caller owns transport, server admission, address conflict detection
+// and installation or withdrawal of configuration.
+use {network_dhcp}/wire.omg as dhcp;
+
+public data Phase [copy] {
+    case Idle;
+    case Selecting;
+    case Requesting;
+    case Bound;
+    case Renewing;
+    case Rebinding;
+    case TimedOut;
+    case Rejected;
+    case Expired;
+    case Cancelled;
+}
+
+public data Lease [copy] {
+    address: u32;
+    server: u32;
+    subnet_mask: u32;
+    router: u32;
+    dns_server: u32;
+    renew_at: u64;
+    rebind_at: u64;
+    expires_at: u64;
+    permanent: bool8;
+}
+
+public data Client {
+    phase: Phase;
+    mac: u64;
+    xid: u32;
+    server: u32;
+    address: u32;
+    generation: u64;
+    pending: bool8;
+    attempts: u8;
+    started: u64;
+    discover_seconds: u16;
+    requested: u64;
+    deadline: u64;
+    retry_at: u64;
+    lease: Lease;
+}
+
+public data Send [copy] {
+    length: u64;
+    generation: u64;
+    destination: u32;
+}
+
+public machine usable(
+    client: @Client,
+    now: u64
+) -> bool8 {
+    let active: bool8 = (client.phase in Phase::Bound) || (client.phase in Phase::Renewing) || (client.phase in Phase::Rebinding);
+    active && (client.lease.permanent || now < client.lease.expires_at)
+}
+
+machine acquisition(
+    client: @Client
+) -> bool8 {
+    (client.phase in Phase::Selecting) || (client.phase in Phase::Requesting)
+}
+
+public machine begin(
+    client: @mutable Client,
+    mac: u64,
+    xid: u32,
+    now: u64,
+    deadline: u64
+) -> bool8 {
+    let busy: bool8 = acquisition(client) || usable(client, now);
+    let invalid: bool8 = mac == 0 || mac > 0xffffffffffff || (mac & 0x010000000000) != 0;
+    let accepted: bool8 = match !busy && !invalid && deadline > now && client.generation < 0xffffffffffffffff {
+        true -> {
+            mutable empty: Lease;
+            client.phase = Phase::Selecting;
+            client.mac = mac;
+            client.xid = xid;
+            client.started = now;
+            client.deadline = deadline;
+            client.server = 0;
+            client.address = 0;
+            client.lease = empty;
+            reset(client, now);
+            true
+        },
+        false -> false
+    };
+    accepted
+}
+
+machine reset(
+    client: @mutable Client,
+    now: u64
+) {
+    client.pending = false;
+    client.retry_at = now;
+    client.attempts = 0;
+    client.requested = 0;
+}
+
+machine stop(
+    client: @mutable Client,
+    phase: Phase
+) {
+    mutable empty: Lease;
+    client.lease = empty;
+    client.phase = phase;
+    client.pending = false;
+    client.address = 0;
+    client.server = 0;
+}
+
+public machine cancel(
+    client: @mutable Client
+) {
+    stop(client, Phase::Cancelled)
+}
+
+// Deliver timers before offers or ACKs at the same timestamp. A new
+// transaction id is consumed only on leaving Bound for renewal or rebinding.
+public machine advance(
+    client: @mutable Client,
+    now: u64,
+    fresh_xid: u32
+) {
+    let acquiring: bool8 = acquisition(client);
+    let bound: bool8 = client.phase in Phase::Bound;
+    let renewing: bool8 = client.phase in Phase::Renewing;
+    let rebinding: bool8 = client.phase in Phase::Rebinding;
+    transition {
+        acquiring && now >= client.deadline -> stop(client, Phase::TimedOut),
+        !(bound || renewing || rebinding) || client.lease.permanent -> {},
+        now >= client.lease.expires_at -> stop(client, Phase::Expired),
+        rebinding -> {},
+        now >= client.lease.rebind_at -> start_request(client, now, fresh_xid, Phase::Rebinding),
+        bound && now >= client.lease.renew_at -> start_request(client, now, fresh_xid, Phase::Renewing),
+        _ -> {}
+    }
+
+    machine start_request(
+        client: @mutable Client,
+        now: u64,
+        fresh_xid: u32,
+        phase: Phase
+    ) {
+        client.xid = match client.phase in Phase::Bound {
+            true -> fresh_xid,
+            false -> client.xid
+        };
+        client.phase = phase;
+        client.started = now;
+        reset(client, now);
+    }
+}
+
+machine open(
+    client: @Client,
+    now: u64
+) -> bool8 {
+    let acquiring: bool8 = acquisition(client);
+    transition {
+        acquiring -> now < client.deadline,
+        client.phase in Phase::Renewing -> now < client.lease.rebind_at,
+        client.phase in Phase::Rebinding -> now < client.lease.expires_at,
+        _ -> false
+    }
+}
+
+// A zero length means no send. A nonzero result holds one transaction
+// generation until sent() or a phase boundary discards that work.
+public machine prepare(
+    client: @mutable Client,
+    now: u64,
+    out: @mutable [u8]
+) -> Send {
+    mutable empty: Send;
+    let ready: bool8 = open(client, now) && !client.pending && now >= client.retry_at;
+    transition {
+        !ready || client.generation == 0xffffffffffffffff || client.attempts >= 8 -> empty,
+        _ -> write(client, now, out)
+    }
+
+    machine write(
+        client: @mutable Client,
+        now: u64,
+        out: @mutable [u8]
+    ) -> Send
+        requires client.generation < 0xffffffffffffffff
+    {
+        mutable view: |dhcp|::View;
+        view.client_mac = client.mac;
+        view.xid = client.xid;
+        let seconds: u64 = now -| client.started;
+        view.seconds = match seconds < 65535 {
+            true -> seconds as u16,
+            false -> 65535
+        };
+        let destination: u32 = match {
+            client.phase in Phase::Selecting -> {
+                view.flags = 0x8000;
+                view.message_type = |dhcp|::DISCOVER;
+                0xffffffff
+            },
+            client.phase in Phase::Requesting -> {
+                view.flags = 0x8000;
+                view.message_type = |dhcp|::REQUEST;
+                view.seconds = client.discover_seconds;
+                view.requested_ip = client.address;
+                view.server_id = client.server;
+                0xffffffff
+            },
+            _ -> {
+                view.client_ip = client.address;
+                view.message_type = |dhcp|::REQUEST;
+                match client.phase in Phase::Renewing {
+                    true -> client.server,
+                    false -> 0xffffffff
+                }
+            }
+        };
+        let n: u64 = |dhcp|::encode(out, view);
+        let generation: u64 = match n > 0 {
+            true -> {
+                client.generation = client.generation + 1;
+                client.discover_seconds = match client.phase in Phase::Selecting {
+                    true -> view.seconds,
+                    false -> client.discover_seconds
+                };
+                client.pending = true;
+                client.generation
+            },
+            false -> 0
+        };
+        Send { length: n, generation: generation, destination: destination }
+    }
+}
+
+// Supply a jittered retry timestamp. On refusal, no attempt is charged
+// and the caller may retry immediately or schedule a later wakeup.
+public machine sent(
+    client: @mutable Client,
+    generation: u64,
+    now: u64,
+    success: bool8,
+    retry_at: u64
+) -> bool8 {
+    let valid: bool8 = client.pending && generation == client.generation && open(client, now);
+    let accepted: bool8 = match {
+        !valid || client.attempts >= 8 || retry_at < now || (success && retry_at == now) -> false,
+        !success -> {
+            client.pending = false;
+            client.retry_at = retry_at;
+            true
+        },
+        _ -> {
+            client.pending = false;
+            client.requested = match client.attempts == 0 {
+                true -> now,
+                false -> client.requested
+            };
+            client.attempts = client.attempts + 1;
+            client.retry_at = retry_at;
+            true
+        }
+    };
+    accepted
+}
+
+public machine receive(
+    client: @mutable Client,
+    now: u64,
+    peer: u32,
+    packet: @[u8]
+) -> bool8 {
+    let waiting: bool8 = open(client, now) && client.attempts > 0;
+    transition waiting {
+        true -> parse(client, now, peer, packet),
+        false -> false
+    }
+
+    machine parse(
+        client: @mutable Client,
+        now: u64,
+        peer: u32,
+        packet: @[u8]
+    ) -> bool8 {
+        let view: |dhcp|::View = |dhcp|::decode(packet);
+        let selected: bool8 = client.phase in Phase::Selecting;
+        let any_server: bool8 = selected || (client.phase in Phase::Rebinding);
+        transition {
+            view.status != |dhcp|::OK || view.operation != 2 || view.hops != 0 || view.relay_ip != 0 -> false,
+            client.xid != view.xid || client.mac != view.client_mac -> false,
+            peer == 0 || peer == 0xffffffff || peer != view.server_id || (!any_server && peer != client.server) -> false,
+            selected -> offer(client, now, view),
+            view.message_type == |dhcp|::NAK && view.your_ip == 0 -> reject(client),
+            view.message_type != |dhcp|::ACK || view.your_ip != client.address || view.lease_seconds == 0 -> false,
+            _ -> bind(client, now, view)
+        }
+    }
+
+    machine offer(
+        client: @mutable Client,
+        now: u64,
+        view: |dhcp|::View
+    ) -> bool8 {
+        let ok: bool8 = match view.message_type == |dhcp|::OFFER && view.your_ip != 0 && view.your_ip != 0xffffffff && view.lease_seconds != 0 {
+            true -> {
+                client.phase = Phase::Requesting;
+                client.address = view.your_ip;
+                client.server = view.server_id;
+                reset(client, now);
+                true
+            },
+            false -> false
+        };
+        ok
+    }
+
+    machine reject(
+        client: @mutable Client
+    ) -> bool8 {
+        stop(client, Phase::Rejected);
+        true
+    }
+}
+
+// RFC 2131 bases lease expiration on the client's request time. Use the
+// earliest successful send in this phase to avoid extending a delayed ACK.
+machine bind(
+    client: @mutable Client,
+    now: u64,
+    view: |dhcp|::View
+) -> bool8 {
+    let start: u64 = client.requested;
+    let duration: u64 = view.lease_seconds as u64;
+    let permanent: bool8 = duration == 0xffffffff;
+    let renewal: u64 = match (view.present & 16) == 0 {
+        true -> duration / 2,
+        false -> view.renewal_seconds as u64
+    };
+    let rebind: u64 = match (view.present & 32) == 0 {
+        true -> (duration * 7) / 8,
+        false -> view.rebind_seconds as u64
+    };
+    let valid: bool8 = renewal > 0 && renewal < rebind && rebind < duration;
+    transition {
+        permanent -> store(client, view, true, 0, 0, 0),
+        !valid || duration > 0xffffffffffffffff - start || renewal > 0xffffffffffffffff - start || rebind > 0xffffffffffffffff - start -> false,
+        now >= start + duration -> false,
+        _ -> store(client, view, false, start + renewal, start + rebind, start + duration)
+    }
+
+    machine store(
+        client: @mutable Client,
+        view: |dhcp|::View,
+        permanent: bool8,
+        renew: u64,
+        rebind: u64,
+        expiry: u64
+    ) -> bool8 {
+        client.phase = Phase::Bound;
+        client.pending = false;
+        client.server = view.server_id;
+        client.lease.address = view.your_ip;
+        client.lease.server = view.server_id;
+        client.lease.subnet_mask = view.subnet_mask;
+        client.lease.router = view.router;
+        client.lease.dns_server = view.dns_server;
+        client.lease.permanent = permanent;
+        client.lease.renew_at = renew;
+        client.lease.rebind_at = rebind;
+        client.lease.expires_at = expiry;
+        true
+    }
+}
