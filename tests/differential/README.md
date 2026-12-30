@@ -59,6 +59,8 @@ Two additional display-filter checks compare selected packet numbers and
 tab-separated numeric columns. One combines IPv6 prefix matching, VLAN or
 UDP observations and fragment exclusion. The other combines IPv4 prefix
 matching, a frame byte search for the ASCII label `example` and DNS TTL.
+Frame metadata checks compare selections by interface, number, original
+and captured length over mixed links and truncation on shortened DNS frames.
 
 The [tree check](tree.jq) compares offsets and lengths from TShark's
 `jsonraw` representation on the same 53 synthetic rows. For the comparison,
@@ -115,7 +117,7 @@ and raw SACK sequence coordinates. It is independently byte-authored
 with checksums checked against TShark. The reference disables relative
 sequence display to compare both edges of each block. The adapter converts
 TShark flag booleans to zero or one and the two-octet SACK-permitted
-option to presence. A third filter check combines two named flags and a
+option to presence. A filter check combines two named flags and a
 hexadecimal bitmask before comparing MSS, scale shift and timestamp fields.
 
 The IPv6 extensions fixture is hand-authored. It includes nonzero DSCP,

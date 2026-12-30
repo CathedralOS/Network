@@ -22,6 +22,38 @@ Parentheses override the usual precedence of `!`, then `&&`, then `||`. Spaces a
 
 Programs accept up to 1024 input bytes, 32 instructions including logical operators, 32 nested parentheses and 128 parser steps. Compilation uses a bounded work stack. Evaluation uses a separate stack of 32 booleans.
 
+## Frame metadata
+
+`frame.*` values are display predicates. They have no packet byte spans or
+projection IDs. The ordinary `matches` function supplies report metadata only.
+Pass `|display|::matches_in(@program, @report, frame, @context)` for capture
+metadata. Set `context.number` to the original one-based packet number and
+`context.record` to the [record](../../capture/pcap/record.omg) produced by
+either capture reader. A zero number or non-packet record makes capture
+metadata absent. Comparisons on absent values fail, including `!=`.
+
+| Predicate | Value |
+| --- | --- |
+| `frame.length`, `frame.captured` | Original and captured byte counts from the report |
+| `frame.truncated` | Captured byte count is smaller than original |
+| `frame.dns_by_port` | DNS selected by port |
+| `frame.status` | Dissector result, supporting presence and equality or inequality with `ok`, `short`, `invalid`, `unsupported`, `fragment` or `limit` |
+| `frame.number` | Packet number before filtering |
+| `frame.section`, `frame.interface` | Zero-based capture section and interface in that section |
+| `frame.link_type` | Capture link type, including zero for NULL |
+| `frame.offset` | File byte offset of the first packet byte |
+| `frame.time_ticks`, `frame.resolution` | Timestamp and resolution code before applying the interface time offset, both absent for untimed records |
+
+Boolean aliases `true` and `false` work on truncation and DNS dispatch.
+A short protocol body may occur in a fully captured frame. To find these
+cases use `frame.status=short && frame.truncated=false`.
+Compare raw timestamp ticks only within a common interface clock.
+
+For reassembled IP packets set `context.reconstructed` and provide the
+completion record. Number, section, interface and timestamp come from that
+record. The bytes, lengths, status and DNS dispatch describe the completed
+IP packet. Its link type is 101 (raw IP) and it has no single file offset.
+
 ## Projection
 
 Compile a comma-separated field list with `projection.omg`'s `parse(bytes, tsv)`. A valid selection retains up to 16 registered IDs in caller order. Tabular output requires at least one known field. For JSON, an empty list selects all fields and an unknown single name selects none, preserving the original CLI behavior. Special display aliases do not introduce exported fields.
