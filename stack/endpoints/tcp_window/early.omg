@@ -1,0 +1,135 @@
+// Opt-in early retransmission for a short SACK flight (RFC 5827).
+// Only the first whole segment may be missing. A larger flight, a
+// partial ACK or a retransmission returns to ordinary TCP recovery.
+use {network_tcp}/options.omg as option;
+
+public const REORDER_MS: u64 = 40;
+
+public data Tracker {
+    enabled: bool8;
+    segments: u8;
+    first_end: u32;
+    last_sent: u64;
+    deadline: u64;
+    armed: u64;
+    canceled: u64;
+    repairs: u64;
+}
+
+public machine stop(
+    tracker: @mutable Tracker
+) {
+    match tracker.deadline != 0 {
+        true -> {
+            tracker.canceled = tracker.canceled +| 1;
+        },
+        false -> {}
+    };
+    tracker.deadline = 0;
+    tracker.segments = 0;
+}
+
+public machine sent(
+    tracker: @mutable Tracker,
+    new_flight: bool8,
+    next: u32,
+    now: u64
+) {
+    match {
+        !tracker.enabled -> {},
+        new_flight -> {
+            tracker.segments = 1;
+            tracker.first_end = next;
+            tracker.last_sent = now;
+        },
+        tracker.segments == 0 -> {},
+        tracker.segments >= 3 || now < tracker.last_sent || tracker.deadline != 0 -> stop(tracker),
+        _ -> {
+            tracker.segments = tracker.segments + 1;
+            tracker.last_sent = now;
+        }
+    };
+}
+
+// Demand a single SACK from the exact boundary through the last
+// transmission. A second block (including DSACK), another SACK
+// option or a truncated option invalidates this inference.
+machine suffix(
+    bytes: @[u8],
+    left: u32,
+    right: u32
+) -> bool8 {
+    scan(bytes, left, right, 0, false)
+
+    machine scan(
+        bytes: @[u8],
+        left: u32,
+        right: u32,
+        offset: u64,
+        found: bool8
+    ) -> bool8
+        requires offset <= bytes.length
+        terminates by bytes.length - offset
+    {
+        let item: |option|::Option = |option|::read(bytes, offset);
+        transition {
+            item.status == |option|::DONE -> found,
+            item.status != |option|::OK || item.next <= offset || item.next > bytes.length -> false,
+            item.kind != |option|::SACK -> scan(bytes, left, right, item.next, found),
+            found || item.length != 10 -> false,
+            _ -> match_block(bytes, left, right, offset, item.next)
+        }
+    }
+
+    machine match_block(
+        bytes: @[u8],
+        left: u32,
+        right: u32,
+        offset: u64,
+        next: u64
+    ) -> bool8
+        requires offset < next && next <= bytes.length
+        terminates by bytes.length - offset
+    {
+        let block: |option|::Block = |option|::block(bytes, offset, 0);
+        transition block.status == |option|::OK && block.left == left && block.right == right {
+            false -> false,
+            true -> scan(bytes, left, right, next, true)
+        }
+    }
+}
+
+public machine observe(
+    tracker: @mutable Tracker,
+    options: @[u8],
+    next: u32,
+    now: u64,
+    timeout: u64
+) {
+    let exact: bool8 = tracker.segments >= 2 && tracker.segments <= 3 && now >= tracker.last_sent && suffix(options, tracker.first_end, next);
+    // The right edge identifies the latest transmission, never a
+    // retry. Allow a quarter of that RTT and at least 40 ms from
+    // the observation. Never defer or replace the retransmit timer.
+    let quarter: u64 = (now -| tracker.last_sent) / 4;
+    let pause: u64 = match quarter > REORDER_MS {
+        true -> quarter,
+        false -> REORDER_MS
+    };
+    let due: u64 = now +| pause;
+    match {
+        !exact && tracker.deadline != 0 -> stop(tracker),
+        exact && tracker.deadline == 0 && due < timeout -> {
+            tracker.armed = tracker.armed +| 1;
+            tracker.deadline = due;
+        },
+        _ -> {}
+    };
+}
+
+public machine repaired(
+    tracker: @mutable Tracker
+) {
+    tracker.repairs = tracker.repairs +| 1;
+    tracker.deadline = 0;
+    tracker.segments = 0;
+}

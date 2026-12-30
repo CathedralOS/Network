@@ -10,7 +10,7 @@ include $(dir $(lastword $(MAKEFILE_LIST)))capture.mk
 
 define inspect_streams
 	$(inspect_segments)
-	awk -v idle="$$idle" -v family="$$family" -F '\t' '
+	awk -v idle="$$idle" -v tail="$$tail" -v family="$$family" -F '\t' '
 	    BEGIN {
 	        body[1]="6f6e650a74776f0a"; body[2]="736b790a7365610a"
 	        initial[0]=285212672; initial[1]=4294967288; initial[2]=570425344
@@ -45,6 +45,15 @@ define inspect_streams
 	            next
 	        }
 	        if (idle && !client && $$4==16 && $$5==initial[0]+4) bad=1
+	        if (tail && client==1 && bytes && $$5==initial[1]+5) {
+	            if ($$4!=24 || $$6!=(base[1]+4)%modulo || $$9!="74776f0a" || length(echoed[1])!=8) bad=1
+	            if (original) {
+	                if (repair || length(sent[1])!=16) bad=1
+	                repair=$$1
+	                next
+	            }
+	            original=$$1
+	        }
 	        if (bytes) {
 	            if (!accepted[client] || bytes!=4 || $$5!=(initial[client]+1+length(sent[client])/2)%modulo) bad=1
 	            sent[client]=sent[client] $$9
@@ -109,10 +118,18 @@ define inspect_streams
 	            if (sent[client]!=body[client] || echoed[client]!=body[client]) bad=1
 	            if (!(accepted[client]<eof[client] && eof[client]<fin[client] && fin[client]<closed[client])) bad=1
 	        }
+	        if (tail && !(original && original<repair && repair<eof[1])) bad=1
+	        if (!bad && tail) print "tail original",original,"probe",repair,"repeated",4
 	        if (!bad && idle) print "idle probes",probes,"last probe",last_probe,"reconnected",syn[2]
 	        if (!bad) print "slow unique",unique,"repeated",repeated+0,"zero window",blocked,last,"repeated FIN",repeated_fin+0
 	        exit bad
 	    }' "$$summary.dns" "$$summary" >"$$summary.account"
+	if test "$$tail" = 1; then
+	    timeout 10 "$$inspect" "$$capture" --tsv frame.time_epoch --where \
+	        'tcp.src_port==41901 && tcp.seq==4294967293 && tcp.payload' </dev/null >"$$summary.tail"
+	    awk 'NR==2 { first=$$2 } NR==3 { delay=$$2-first }
+	        END { if (NR!=3 || delay<=0) exit 1; printf "capture delay %.3f ms\n",1000*delay }' "$$summary.tail" >>"$$summary.account"
+	fi
 endef
 
 verify:
@@ -120,6 +137,12 @@ verify:
 	grep -aq 'Network reader has no device' streams.log
 	grep -aq 'Network stale page dropped and bad command revoked while other window full' streams.log
 	idle=$${IDLE:-0}
+	tail=$${TAIL:-0}
+	if test "$$tail" = 1; then
+	    grep -aq 'Network tail probe delivered once without ordinary retries' streams.log
+	    awk -v family="$$IP_VERSION" '$$3=="DROP"{count++; if ($$1!=1 || $$2!=(family==4 ? 44 : 64)) bad=1}
+	        END{exit bad || count!=1}' streams/drops.log
+	fi
 	if test "$$idle" = 1; then
 	    grep -aq 'Network idle grants released after timeout, close and cancellation' streams.log
 	    grep -aq 'Network idle timeout followed by one approved reconnection' streams.log
@@ -143,13 +166,18 @@ verify:
 
 replay:
 	@inspect=build/inspect/inspect
-	for idle in 0 1; do
+	for profile in normal idle tail; do
+	    idle=0; tail=0
+	    case "$$profile" in
+	        idle) idle=1;;
+	        tail) tail=1;;
+	    esac
 	    for family in 4 6; do
 	        capture="examples/streams/ipv$$family.pcap"
 	        summary="build/streams-$$family.tsv"
-	        if test "$$idle" = 1; then
-	            capture="examples/streams/idle-$$family.pcap"
-	            summary="build/streams-idle-$$family.tsv"
+	        if test "$$profile" != normal; then
+	            capture="examples/streams/$$profile-$$family.pcap"
+	            summary="build/streams-$$profile-$$family.tsv"
 	        fi
 	        $(inspect_streams)
 	    done

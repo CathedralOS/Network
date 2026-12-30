@@ -279,7 +279,7 @@ a distinct URL, max-age 600, Vary Origin and an exact sharing response.
 Measure requests, Origin, Cookie and a CSS height change from 3 to 17
 pixels. Use `crossorigin="anonymous"` and a valid SHA-256 pin by default.
 
-| Change | Chromium | This profile |
+| Change | Chromium | Unconditional profile |
 | --- | --- | --- |
 | Repeat, then change page port | Two GETs without cookies | New owner needs a new entry |
 | Omit crossorigin and integrity | Sent the cookie | Unsupported |
@@ -289,6 +289,62 @@ pixels. Use `crossorigin="anonymous"` and a valid SHA-256 pin by default.
 | Vary * or no-store | Three GETs | Unconditional GET each time |
 | Wildcard sharing or redirect | Applied | Refused |
 | Stale, 304 without sharing metadata | Reused the shared 200 | Full GET required |
+
+### Revalidate a pinned stylesheet
+
+When the trusted owner authorizes OPTIONS for the same exact URL,
+select `revalidate_from` or `revalidate_from_quic` in
+[stylesheet.omg](stylesheet.omg). Set `grant.allow_options` to true.
+Keep a separate entry per grant and revoke it when withdrawing either
+the route or preflight permission. The unconditional entries continue
+to require `allow_options: false`.
+
+```omega
+let result: |stylesheet|::Result = blocks? |stylesheet|::revalidate_from::<verify>(
+    app, @grant, @request, limits, @mutable entry, @mutable body[..]
+);
+```
+
+The initial GET needs no preflight. A later fresh read still checks
+the digest. On reload or expiry, a retained strong, exposed ETag can
+trigger a conditional request. The entry must match the original pin,
+route, partition, origin generation, variant and trust. Recheck the
+stored digest before sending any validator. After ten minutes of
+staleness, start again with an unconditional GET.
+
+* An explicit If-None-Match requires a new CORS preflight before each
+  conditional GET. Both requests use the same total deadline. A refusal
+  clears the candidate and ends the read.
+* A 304 must authorize the exact source again and expose the identical
+  strong ETag. It cannot add a body, change Vary selectors or supply
+  conflicting media metadata. Verify the stored bytes before copying.
+  Require explicit usable max-age in the new response for fresh reuse.
+* A replacement 200 must still pass all sharing, type, size and digest
+  checks. A private no-store response or unusable variant cannot retain
+  the previous validator. Any failure revokes the entry. No failure
+  serves a stale body or triggers a retry.
+
+Two additional Chromium 156.0.8078.79 runs compared an anonymous link
+with a caller-controlled conditional fetch on separate HTTPS ports.
+Use an exact sharing response, exposed ETag, Vary Origin, max-age zero
+and a valid integrity token. Load the link twice. In a separate path,
+read the ETag with a credentials-omitted no-store fetch, then repeat
+with If-None-Match. Record OPTIONS, GET, response status, exposed tag,
+cookies and final CSS height.
+
+| Second response | Chromium link | Explicit Chromium fetch | Conditional profile |
+| --- | --- | --- | --- |
+| Exact 304 | Applied | 304 with exposed tag | Verify and reuse |
+| Missing sharing | Applied | Failed | Refuse |
+| Wildcard origin | Applied | 304 | Refuse |
+| Hidden or missing tag | Applied | 304 without readable tag | Refuse |
+| Changed tag or conflicting media | Applied | 304 | Refuse |
+| Preflight denies If-None-Match | No preflight | No second GET | No second GET |
+
+All eight variants omitted cookies. The [local peers](../../tests/cors/styles.conf)
+combine nginx conditional file service with controlled failures
+across HTTP/1.1, HTTP/2 and HTTP/3. Their [transcripts](../../tests/cors/styles.txt)
+also check validator removal on replacement.
 
 ## Read one interval
 

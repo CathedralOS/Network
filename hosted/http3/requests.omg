@@ -1,0 +1,160 @@
+// Validate request profiles and dispatch one batch. An invalid profile cannot open a socket.
+use timing.omg;
+use {network_http}/request_fields.omg;
+use deadlines.omg;
+use upload.omg as outgoing;
+use delivery.omg;
+use {network_http}/metadata.omg;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {system}/time/time_host.omg;
+use {system}/random/random.omg;
+use model.omg;
+use admission.omg;
+use exchange.omg;
+
+machine execute(
+    grant: @[u8],
+    jobs: @[|model|::Request],
+    source: @[u8],
+    peer_bytes: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    body: @mutable [u8],
+    headers: @mutable [|metadata|::Block],
+    alternate_port: u16
+) -> |model|::Batch
+    blocks?
+    reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |time_host|::TimeHost + |random|::Random + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable ignored: |timing|::Report;
+    let trial: |model|::Trial = blocks? read_batch(grant, jobs, source, peer_bytes, ca, timeout_ms, body, headers, alternate_port, 0, false, @mutable ignored);
+    trial.batch
+}
+
+machine read_batch(
+    grant: @[u8],
+    jobs: @[|model|::Request],
+    source: @[u8],
+    peer_bytes: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    body: @mutable [u8],
+    headers: @mutable [|metadata|::Block],
+    alternate_port: u16,
+    first_ms: u32,
+    measure: bool8,
+    report: @mutable |timing|::Report
+) -> |model|::Trial
+    blocks?
+    reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |time_host|::TimeHost + |random|::Random + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable connection: |model|::Connection;
+    mutable route: |model|::Handshake;
+    connection.count = jobs.length;
+    connection.alternate_port = alternate_port;
+    let valid: bool8 = (headers.length == 0 || headers.length == jobs.length) && |admission|::authorized_requests(
+        @mutable connection,
+        grant,
+        jobs,
+        source,
+        peer_bytes,
+        body.length,
+        headers.length > 0
+    ) && |admission|::handshake(@connection, @mutable route, source, peer_bytes, ca, timeout_ms);
+    mutable input: u8;
+    mutable unused: u8;
+    mutable policy: u8;
+    match first_ms != 0 && valid {
+        true -> {
+            connection.initial.wait_ms = first_ms;
+            connection.negotiate = true;
+        },
+        false -> {}
+    };
+    match measure && valid {
+        true -> |timing|::start(@mutable connection.clock, jobs.length),
+        false -> {}
+    };
+    let result: |model|::Batch = blocks? |exchange|::send::<u8, u8, u8, |delivery|::empty, |delivery|::buffered>(
+        @mutable connection,
+        @route,
+        valid,
+        timeout_ms,
+        "",
+        body,
+        headers,
+        @mutable unused,
+        @mutable input,
+        @mutable policy
+    );
+    match measure && valid {
+        true -> {
+            connection.clock.report.total_us = |timing|::elapsed(@connection.clock);
+        },
+        false -> {}
+    };
+    $report = connection.clock.report;
+    |model|::Trial { batch: result, silent: connection.initial.silent }
+}
+
+machine dispatch<Input, State, const Reader: |delivery|::Generate<Input>, const Sink: |delivery|::Receive<Input, State, u8>>(
+    condition: |request_fields|::Condition,
+    negotiate: bool8,
+    grant: @[u8],
+    jobs: @[|model|::Request],
+    source: @[u8],
+    peer_bytes: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    body: @mutable [u8],
+    headers: @mutable [|metadata|::Block],
+    alternate_port: u16,
+    incremental: bool8,
+    state: @mutable State,
+    grants: @[u8],
+    uploads: @[|model|::Upload],
+    cookies: @[|model|::Cookie],
+    response_ms: @[u32],
+    input: @mutable Input
+) -> |model|::Batch
+    blocks?
+{
+    mutable connection: |model|::Connection;
+    connection.condition = condition;
+    // Only transfer combines a preselected cookie and method grant.
+    connection.binary = cookies.length > 0 && grants.length > 0;
+    connection.incremental = incremental;
+    connection.negotiate = negotiate;
+    connection.count = jobs.length;
+    let budget: u64 = match incremental {
+        true -> 16777216,
+        false -> body.length
+    };
+    connection.alternate_port = alternate_port;
+    mutable route: |model|::Handshake;
+    let authorized: bool8 = |admission|::authorized_requests(@mutable connection, grant, jobs, source, peer_bytes, budget, incremental || headers.length > 0);
+    let scheduled: bool8 = response_ms.length == 0 || (response_ms.length == jobs.length && |deadlines|::configure(
+        @mutable connection,
+        response_ms,
+        timeout_ms,
+        0
+    ));
+    let read: bool8 = grants.length == 1 && grants[0] == |model|::GET && uploads.length == 1 && uploads[0].method == |model|::GET && uploads[0].length == 0;
+    let operation: bool8 = !connection.binary || (jobs.length == 1 && incremental && (!negotiate || read) && alternate_port == 0);
+    let valid: bool8 = authorized && scheduled && operation && (cookies.length == 0 || (cookies.length == jobs.length && |admission|::select_cookies(
+        @mutable connection,
+        cookies,
+        0
+    ))) && (grants.length == 0 || |outgoing|::authorize(@mutable connection, grants, uploads, 0, 268435456)) && body.length <= 16777216 && |admission|::handshake(
+        @connection,
+        @mutable route,
+        source,
+        peer_bytes,
+        ca,
+        timeout_ms
+    );
+    mutable policy: u8;
+    blocks? |exchange|::send::<Input, State, u8, Reader, Sink>(@mutable connection, @route, valid, timeout_ms, "", body, headers, state, input, @mutable policy)
+}

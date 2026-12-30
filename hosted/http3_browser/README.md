@@ -8,6 +8,25 @@ policy state across calls. Each call owns and closes its own UDP socket.
 To require a secure DNS answer for the granted peer before any UDP
 contact, use [validated navigation](../validated_navigation/#http3).
 
+## Open an anonymous WebSocket
+
+After a successful anonymous origin visit use [websocket.run](websocket.omg)
+for a fresh extended CONNECT. Pass the active Session, partition, exact
+canonical WSS grant, requested URL, source and peer address bytes, trust
+file, timeout in milliseconds and mutable application state. Authorize
+the numeric route in the caller. Use the same trust file and partition.
+The shared [browser checks](../navigation/websocket.omg) normalize the
+target and enforce same origin and HSTS. Recheck the grant on each call.
+A TCP profile with the same trust path cannot substitute for QUIC.
+
+Use the [HTTP/3 callback contract](../http3/websocket/) and inspect both
+the returned outcome and Close code. The service neither reads cookies
+nor imports response headers into the browser. It never follows Alt-Svc
+or redirects. A later navigation can use the same browser profile. The
+[peer test](../../tests/http3/websocket/browser/main.omg) checks empty,
+wrong-path, wrong-partition, changed trust, credentialed and revoked
+sessions alongside navigation before and after a socket.
+
 ## Trust
 
 A quiche PEM bundle **extends the provider's roots**. Give this service
@@ -17,6 +36,36 @@ cookie or HSTS state between this service and a transport using a
 replacement bundle. Keep the profile, service hint, endpoint grants,
 CA path and native library configuration private to a trusted caller.
 Serialize access and never import them from a document.
+
+## Grant both transports for one anonymous origin
+
+[selection.visit](selection.omg) accepts an initially empty `Profile`, a
+partition, the original HTTPS grant, absolute CA path, QUIC source IP,
+numeric peer, total timeout, initial wait and a slice of exactly one
+Resource. The caller must authorize UDP and TCP on the same peer and
+port, including OS source routing for TCP. Validate both trust models.
+QUIC adds the PEM file to the provider roots. TCP uses the file as the
+replacement trust store. No cookies, cache, alternate ports, proxies,
+early data, upload or automatic redirect are available on this path.
+
+Choose a positive initial wait shorter than the total (up to 300,000 ms).
+On the first visit the [anonymous GET](../http3/fetch.omg) arms a receive
+timer after flushing its first flight. Only a silent UDP timeout before
+any datagram, established session or request can select TCP. Close UDP
+first and discard the trial profile. The TCP browser receives the
+remaining budget and rechecks the grant with a fresh trust profile.
+Certificate errors, unusable datagrams and response timeouts cannot
+cause a switch. The outer deadline gates publication. Native calls can
+finish later, including GIO timeouts rounded to whole seconds.
+
+Only read a page on a successful navigation. The result reports the
+selected transport and whether this visit observed initial silence.
+Later calls stay on that transport, including caller-approved redirect
+hops. A changed peer, source, partition or trust file, a terminal error
+or explicit `selection.revoke` closes the profile. Use a new profile for
+another selection. See the [request and socket counts](../../tests/http3/selection/).
+The TCP dependency declares NetworkResolveName for its general request
+API. Selection always passes a pinned route with a numeric connectable.
 
 ## Calls
 
@@ -139,6 +188,20 @@ most five seconds under the remaining group budget. The existing
 concurrent API continues to multiplex independent requests on one
 connection. Only an OK group makes the bodies usable. Always check
 their media types and integrity metadata.
+
+## Private same-origin subresources
+
+Use the active direct page grant and pass its credential mode before
+the partition. Follow the shared [private cache rules](../navigation/#private-same-origin-subresources)
+for credential selection, slot invalidation and failure. The anonymous
+entries keep their existing restrictions.
+
+```omega
+let status: u8 = blocks? |cached|::resources_with_credentials(
+    @mutable session, |browser|::SAME_ORIGIN, partition, grant, ca,
+    source, peer, 5000, reload, @mutable sheets[..count]
+);
+```
 
 ## Binary transfers
 

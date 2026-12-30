@@ -1,0 +1,143 @@
+use {network_http3}/websocket/client.omg;
+use {network_http3}/websocket/application.omg as app;
+use {network_http3}/fetch.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {omega}/language/core/collections/slice.omg;
+use {system}/arguments/arguments.omg as args;
+
+const SITE: [u8; 26] = "https://fixture.test:35461";
+const ECHO: [u8; 29] = "wss://fixture.test:35461/echo";
+
+data State {
+    step: u8;
+    cancel: bool8;
+    invalid_output: bool8;
+    oversized: bool8;
+    remote: bool8;
+}
+
+Handler satisfies |app|::Application<State> {
+    machine react(
+        state: @mutable State,
+        notice: |app|::Notice,
+        message: @[u8],
+        reply: @mutable [u8]
+    ) -> |app|::Command
+        reaches none
+    {
+        let next: |app|::Command = match {
+            state.cancel -> |app|::Command::Cancel {},
+            state.invalid_output && reply.length > 0 -> {
+                reply[0] = 255;
+                |app|::Command::Text { length: 1 }
+            },
+            state.oversized -> |app|::Command::Binary { length: 4097 },
+            state.remote && state.step == 1 && notice in |app|::Notice::Closed -> {
+                state.step = 4;
+                |app|::Command::Wait {}
+            },
+            notice in |app|::Notice::Poll -> |app|::Command::Wait {},
+            state.step == 0 && notice in |app|::Notice::Opened && |slice|::copy_bytes_range("first", @mutable reply[..], 0, 0, 5) -> {
+                state.step = 1;
+                |app|::Command::Text { length: 5 }
+            },
+            state.step == 1 && notice in |app|::Notice::Text && message == "first" && reply.length >= 4096 -> {
+                state.step = 2;
+                reply[4095] = 255;
+                |app|::Command::Binary { length: 4096 }
+            },
+            state.step == 2 && notice in |app|::Notice::Binary && message.length == 4096 && message[4095] == 255 -> {
+                state.step = 3;
+                |app|::Command::Close {}
+            },
+            state.step == 3 && notice in |app|::Notice::Closed -> {
+                state.step = 4;
+                |app|::Command::Wait {}
+            },
+            _ -> |app|::Command::Cancel {}
+        };
+        next
+    }
+}
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable pem: [u8; 4096];
+    let path: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1, @mutable pem[..]);
+    mutable mode: [u8; 24];
+    let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2, @mutable mode[..]);
+    let size: u64 = match option {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    let ipv6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let peer: [u8; 4] = [127, 0, 0, 1];
+    let status: i32 = match path {
+        |args|::ArgumentRead::Ok { length } ->
+            match {
+                length == 0 || length >= 4096 || size < 2 || size >= 24 -> 2,
+                @mode[..1] == "4" -> blocks? run(@pem[..length], @peer[..], @mode[1..size]),
+                @mode[..1] == "6" -> blocks? run(@pem[..length], @ipv6[..], @mode[1..size]),
+                _ -> 2
+            },
+        _ -> 2
+    };
+    |proc|::ProcessExit::exit_process(status)
+}
+
+machine run(
+    ca: @[u8],
+    peer: @[u8],
+    mode: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable state: State;
+    let denied: |app|::Result = blocks? |client|::run::<State, Handler>(
+        @mutable state,
+        @SITE[..],
+        "wss://fixture.test:35461/other",
+        @ECHO[..],
+        peer,
+        peer,
+        ca,
+        4000
+    );
+    let wrong: |app|::Result = blocks? |client|::run::<State, Handler>(@mutable state, "https://other.test:35461", @ECHO[..], @ECHO[..], peer, peer, ca, 4000);
+    let mixed: |app|::Result = blocks? |client|::run::<State, Handler>(@mutable state, @SITE[..], @ECHO[..], @ECHO[..], peer, "", ca, 4000);
+    state.cancel = mode == "cancel";
+    state.invalid_output = mode == "badtext";
+    state.oversized = mode == "big";
+    state.remote = mode == "remote";
+    let deadline: u32 = match mode == "silent" {
+        true -> 700,
+        false -> 4000
+    };
+    let response: |app|::Result = blocks? |client|::run::<State, Handler>(@mutable state, @SITE[..], @ECHO[..], @ECHO[..], peer, peer, ca, deadline);
+    let result: u8 = response.outcome;
+    let before: bool8 = !response.opened && state.step == 0 && !response.closed;
+    transition {
+        denied.outcome != |fetch|::REFUSED || wrong.outcome != |fetch|::REFUSED || mixed.outcome != |fetch|::REFUSED -> 3,
+        (mode == "zero" || mode == "omit") && before && !response.submitted && result == |fetch|::REFUSED -> 0,
+        mode == "untrusted" && before && !response.submitted && (result == |fetch|::HANDSHAKE || result == |fetch|::FAILED) -> 0,
+        !response.submitted -> 70 + (result as i32),
+        mode == "redirect" && before && response.status == 302 && result == |fetch|::REFUSED -> 0,
+        (mode == "declared" || mode == "extension" || mode == "accept") && before && result == |fetch|::PROTOCOL -> 0,
+        mode == "silent" && before && result == |fetch|::TIMED_OUT -> 0,
+        mode == "cancel" && response.opened && response.sent == 0 && state.step == 0 && result == |fetch|::CANCELLED -> 0,
+        mode == "badtext" && response.opened && response.sent == 0 && result == |fetch|::PROTOCOL -> 0,
+        mode == "big" && response.opened && response.sent == 0 && result == |fetch|::LIMIT -> 0,
+        mode == "remote" && state.step == 4 && result == |fetch|::OK && response.sent == 1 && response.received == 0 && response.closed && response.close_code == 1001 ->
+            0,
+        mode == "oversize" && state.step == 1 && result == |fetch|::LIMIT -> 0,
+        (mode == "masked" || mode == "partial" || mode == "utf8") && state.step == 1 && result == |fetch|::PROTOCOL -> 0,
+        response.outcome != |fetch|::OK -> 10 + (response.outcome as i32) + (state.step as i32) * 10,
+        mode != "ok" && mode != "credit" -> 59,
+        !response.opened || response.status != 200 || !response.closed || response.close_code != 1000 -> 60,
+        state.step != 4 || response.sent != 2 || response.received != 2 -> 61,
+        _ -> 0
+    }
+}

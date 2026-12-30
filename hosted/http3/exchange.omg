@@ -1,0 +1,113 @@
+// Own one UDP socket through provider teardown. Publish buffered results only on success.
+use delivery.omg;
+use {network_http}/metadata.omg;
+use {system}/random/random.omg;
+use {system}/network/network.omg as net;
+use model.omg;
+use transport.omg;
+
+machine send<Input, State, Policy, const Reader: |delivery|::Generate<Input>, const Sink: |delivery|::Receive<Input, State, Policy>>(
+    connection: @mutable |model|::Connection,
+    route: @|model|::Handshake,
+    valid: bool8,
+    timeout_ms: u32,
+    payload: @[u8],
+    body: @mutable [u8],
+    headers: @mutable [|metadata|::Block],
+    state: @mutable State,
+    input: @mutable Input,
+    policy: @mutable Policy
+) -> |model|::Batch
+    blocks?
+{
+    mutable connection_id: [u8; 16];
+    let reply: u8 = match {
+        !valid -> |model|::REFUSED,
+        !blocks? |random|::fill(@mutable connection_id[..]) -> |model|::FAILED,
+        _ -> {
+            match blocks? |net|::NetworkService::bind_datagram(route.local) {
+                |net|::DatagramSocketOutcome::Ok { socket } -> {
+                    mutable client: |net|::DatagramSocket = move socket;
+
+                    let outcome: u8 = blocks? |transport|::exchange::<Input, State, Policy, Reader, Sink>(
+                        connection,
+                        @mutable client,
+                        route,
+                        @connection_id,
+                        timeout_ms,
+                        payload,
+                        body,
+                        input,
+                        state,
+                        policy
+                    );
+
+                    let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(client);
+                    match !(closed in |net|::NetworkUnitOutcome::Ok) {
+                        true -> {
+                            connection.initial.silent = false;
+                        },
+                        false -> {}
+                    };
+                    match {
+                        outcome != |model|::OK -> outcome,
+                        !(closed in |net|::NetworkUnitOutcome::Ok) -> |model|::FAILED,
+                        _ -> |model|::OK
+                    }
+                },
+                _ -> |model|::FAILED
+            }
+        }
+    };
+    mutable result: |model|::Batch;
+    result.outcome = reply;
+    match reply == |model|::OK {
+        true -> {
+            collect(@mutable result, connection, headers, 0);
+            match connection.cancelled {
+                true -> {
+                    result.outcome = |model|::CANCELLED;
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            // Report progress on this one incremental operation without
+            // publishing uncommitted metadata after a transport failure.
+            match connection.binary {
+                true -> {
+                    result.responses[0] = connection.streams[0].response;
+                    result.responses[0].outcome = reply;
+                },
+                false -> {}
+            };
+        }
+    };
+    result
+}
+
+machine collect(
+    result: @mutable |model|::Batch,
+    connection: @|model|::Connection,
+    headers: @mutable [|metadata|::Block],
+    stream_index: u64
+)
+    terminates by 8u64 -| stream_index
+{
+    match stream_index < connection.count && stream_index < 8 {
+        true -> {
+            result.responses[stream_index] = connection.streams[stream_index].response;
+            match stream_index < headers.length {
+                true -> {
+                    headers[stream_index] = connection.streams[stream_index].headers;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        stream_index >= connection.count || stream_index >= 8 -> {},
+        _ -> collect(result, connection, headers, stream_index + 1)
+    }
+}

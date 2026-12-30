@@ -2,6 +2,8 @@
 use receive.omg as rx;
 use sack.omg;
 use keepalive.omg;
+use early.omg;
+use tail.omg;
 use timestamps.omg;
 use {network_internet}/address.omg as addr;
 use {network_internet}/bytes.omg as be;
@@ -62,6 +64,7 @@ public data Segment {
     # 3 retry: bool8;
     # 4 probe: bool8;
     # 5 keepalive: bool8;
+    # 6 tail_probe: bool8;
 }
 
 public data Status [copy] {
@@ -162,6 +165,41 @@ public machine enable_timestamps(
     allowed
 }
 
+machine recovery_ready(
+    connection: @Connection
+) -> bool8 {
+    (connection.phase in Phase::Open) && connection.incoming.selective && !connection.close_requested && connection.outgoing.first == connection.outgoing.end
+}
+
+// Enable once on an established SACK stream with no queued bytes.
+public machine enable_early_retransmit(
+    connection: @mutable Connection
+) -> bool8 {
+    let allowed: bool8 = recovery_ready(connection) && !connection.outgoing.early.enabled;
+    match allowed {
+        true -> {
+            connection.outgoing.early.enabled = true;
+        },
+        false -> {}
+    };
+    allowed
+}
+
+// The tail probe requires an established SACK connection and a new
+// unambiguous RTT measurement after enabling.
+public machine enable_tail_probe(
+    connection: @mutable Connection
+) -> bool8 {
+    let allowed: bool8 = recovery_ready(connection) && !connection.outgoing.tail.enabled;
+    match allowed {
+        true -> {
+            connection.outgoing.tail.enabled = true;
+        },
+        false -> {}
+    };
+    allowed
+}
+
 // Opt in on a pending opening or an established stream. Enabling
 // after establishment starts a fresh idle interval at the call.
 public machine set_keepalive(
@@ -214,6 +252,8 @@ public machine restrict_payload(
             let limit: u32 = |timestamps|::limit(connection.timestamps.negotiated, bytes as u32);
             match connection.outgoing.mss > limit {
                 true -> {
+                    |early|::stop(@mutable connection.outgoing.early);
+                    |tail|::clear(@mutable connection.outgoing.tail);
                     connection.outgoing.mss = limit;
                     connection.outgoing.retry_now = connection.outgoing.first != connection.outgoing.next;
                     connection.outgoing.resegment = connection.outgoing.retry_now;
@@ -296,6 +336,8 @@ public machine deadline(
     let ready: bool8 = idle(connection);
     transition {
         connection.deadline != 0 -> connection.deadline,
+        connection.outgoing.early.deadline != 0 -> connection.outgoing.early.deadline,
+        connection.outgoing.tail.deadline != 0 -> connection.outgoing.tail.deadline,
         connection.outgoing.deadline != 0 -> connection.outgoing.deadline,
         ready -> connection.keepalive.deadline,
         _ -> 0
@@ -331,7 +373,7 @@ public machine poll(
         idle_due && connection.keepalive.sent >= connection.keepalive.policy.probes -> terminate(connection, Phase::TimedOut),
         idle_due && !connection.ack_due -> probe_idle(connection, now),
         control && (connection.control_ready || due) -> send_control(connection, now),
-        data && connection.ack_due && connection.incoming.report.count > 0 -> ack_if_needed(connection),
+        data && connection.ack_due && (connection.incoming.report.count > 0 || connection.incoming.dsack.pending) -> ack_if_needed(connection),
         close_now -> begin_close(connection, now),
         data && connection.close_requested && connection.outgoing.first == connection.outgoing.end -> probe_close(connection, now),
         data -> payload(connection, now),
@@ -346,6 +388,8 @@ machine terminate(
     connection.phase = phase;
     connection.deadline = 0;
     connection.outgoing.deadline = 0;
+    |early|::stop(@mutable connection.outgoing.early);
+    |tail|::clear(@mutable connection.outgoing.tail);
     |keepalive|::suspend(@mutable connection.keepalive);
     connection.ack_due = false;
     mutable empty: Segment;
@@ -387,6 +431,8 @@ machine begin_close(
     connection.retries = 0;
     connection.deadline = 0;
     connection.outgoing.deadline = 0;
+    |early|::stop(@mutable connection.outgoing.early);
+    |tail|::clear(@mutable connection.outgoing.tail);
     send_control(connection, now)
 }
 
@@ -473,12 +519,18 @@ machine build_segment(
         false -> connection.payload_cap as u64
     };
     let slots: u64 = (available -| extra -| 4) / 8;
-    let count: u64 = match connection.incoming.report.count > slots {
-        true -> slots,
-        false -> connection.incoming.report.count
-    };
     let selective: bool8 = connection.incoming.selective;
-    let report: bool8 = selective && flags == |tcp|::ACK && payload_size == 0 && count > 0 && count <= 4;
+    let eligible: bool8 = selective && flags == |tcp|::ACK && payload_size == 0;
+    let duplicate: bool8 = eligible && |sack|::include_duplicate(@connection.incoming.dsack, connection.incoming.report, connection.incoming.next, slots);
+    let feedback: |sack|::Report = match duplicate {
+        true -> |sack|::prepend(@connection.incoming.dsack, connection.incoming.report),
+        false -> connection.incoming.report
+    };
+    let count: u64 = match feedback.count > slots {
+        true -> slots,
+        false -> feedback.count
+    };
+    let report: bool8 = eligible && count > 0 && count <= 4;
     let base: u64 = match {
         syn && selective -> 28,
         syn -> 24,
@@ -512,7 +564,7 @@ machine build_segment(
         report && count <= 4 && base >= 32 && base <= 56 -> {
             result.bytes[20] = |options|::NOP;
             result.bytes[21] = |options|::NOP;
-            _ = |options|::sack(@mutable result.bytes[22..base], @connection.incoming.report.blocks[..count]);
+            _ = |options|::sack(@mutable result.bytes[22..base], @feedback.blocks[..count]);
         },
         header_size <= length && length <= 556 -> copy(@connection.outgoing, @mutable result.bytes[header_size..length], part.start, 0),
         _ -> {}
@@ -533,8 +585,16 @@ machine build_segment(
         true -> length,
         false -> 0
     };
+    match duplicate && written {
+        true -> {
+            connection.incoming.dsack.sent = connection.incoming.dsack.sent +| 1;
+            connection.incoming.dsack.pending = false;
+        },
+        false -> |sack|::discard(@mutable connection.incoming.dsack)
+    };
     result.retry = part.retransmit;
     result.probe = part.probe;
+    result.tail_probe = part.tail_probe;
     connection.ack_due = false;
     move result
 
@@ -710,6 +770,8 @@ machine reset(
     connection.phase = Phase::Reset;
     connection.deadline = 0;
     connection.outgoing.deadline = 0;
+    |early|::stop(@mutable connection.outgoing.early);
+    |tail|::clear(@mutable connection.outgoing.tail);
     |keepalive|::suspend(@mutable connection.keepalive);
     connection.ack_due = false;
     Status::Reset
@@ -748,10 +810,19 @@ machine established(
         syn_pending && repeated_syn && header.flags == |tcp|::SYN -> retry_syn(connection),
         repeated_syn && header.flags == (|tcp|::SYN | |tcp|::ACK) -> acknowledge(connection),
         (header.flags & |tcp|::ACK) == 0 || (header.flags & supported) != header.flags -> Status::Ignored,
-        !fits -> acknowledge(connection),
+        !fits -> outside(connection, header.sequence, payload.length as u32),
         syn_pending && (header.acknowledgment != connection.initial +% 1 || connection.deadline == 0 || header.sequence != connection.incoming.next) ->
             Status::Ignored,
         _ -> transfer(connection, header, extensions, payload, fin, now)
+    }
+
+    machine outside(
+        connection: @mutable Connection,
+        sequence: u32,
+        length: u32
+    ) -> Status {
+        |rx|::replay(@mutable connection.incoming, sequence, length);
+        acknowledge(connection)
     }
 
     machine retry_syn(
@@ -800,7 +871,11 @@ machine transfer(
     let prior: u32 = connection.outgoing.first;
     let accepted: bool8 = |tx|::acknowledge(@mutable connection.outgoing, header.sequence, ack, header.window, pure, now);
     match accepted && connection.incoming.selective && ack == connection.outgoing.first {
-        true -> |tx|::report(@mutable connection.outgoing, extensions, prior != ack),
+        true -> {
+            |tx|::report(@mutable connection.outgoing, extensions, prior != ack);
+            |tx|::consider_early_repair(@mutable connection.outgoing, extensions, now);
+            |tx|::tail_feedback(@mutable connection.outgoing, extensions, ack);
+        },
         false -> {}
     };
     transition {

@@ -1,0 +1,101 @@
+use websocket/application.omg as app;
+use websocket/output.omg;
+use model.omg;
+use provider.omg;
+use {network_websocket}/messages.omg;
+use {network_websocket}/wire.omg as ws;
+use {omega}/language/core/collections/slice.omg;
+
+machine control<State, const React: |app|::Delivery<State>>(
+    tunnel: @mutable |app|::Tunnel,
+    state: @mutable State,
+    opcode: u8,
+    close_code: u16,
+    start: u64,
+    end: u64
+) -> u8
+    blocks?
+{
+    mutable payload: [u8; 125];
+    let length: u64 = end -| start;
+    let copied: bool8 = start <= end && length <= 125 && |slice|::copy_bytes_range(@tunnel.frame[..], @mutable payload[..], start, 0, length);
+    let result: u8 = match {
+        !copied || length > 125 -> |model|::PROTOCOL,
+        opcode == |ws|::PONG || (opcode == |ws|::PING && tunnel.closing) -> 0,
+        opcode == |ws|::PING -> blocks? |output|::enqueue(tunnel, |ws|::PONG, @payload[..length]),
+        opcode != |ws|::CLOSE -> |model|::PROTOCOL,
+        _ -> {
+            tunnel.result.closed = true;
+            tunnel.result.close_code = close_code;
+            mutable reply: [u8; 4096];
+            let action: |app|::Command = React(state, |app|::Notice::Closed { code: close_code }, "", @mutable reply[..]);
+            match {
+                action in |app|::Command::Cancel -> |model|::CANCELLED,
+                !(action in |app|::Command::Wait) -> |model|::PROTOCOL,
+                tunnel.closing -> 0,
+                _ -> blocks? |output|::enqueue(tunnel, |ws|::CLOSE, @payload[..length])
+            }
+        }
+    };
+    result
+}
+
+machine frame<State, const React: |app|::Delivery<State>>(
+    tunnel: @mutable |app|::Tunnel,
+    state: @mutable State
+) -> u8
+    blocks?
+{
+    let start: u64 = tunnel.offset;
+    let end: u64 = tunnel.length;
+    let step: |messages|::Step = match start < end && end <= 16384 {
+        true -> |messages|::buffered(@mutable tunnel.receiver, @mutable tunnel.frame[..], @mutable tunnel.used, @tunnel.chunk[start..end], 4096),
+        false -> |messages|::Step { .. }
+    };
+    tunnel.offset = start +| step.consumed;
+    let event: |messages|::Event = step.event;
+    let opcode: u8 = event.opcode;
+    let count: u64 = event.frame.length;
+    let length: u64 = event.message_offset +| count;
+    let notice: |app|::Notice = match opcode == |ws|::TEXT {
+        true -> |app|::Notice::Text {},
+        false -> |app|::Notice::Binary {}
+    };
+    let result: u8 = match {
+        event.status == |ws|::LIMIT -> |model|::LIMIT,
+        step.consumed == 0 || tunnel.offset > end -> |model|::PROTOCOL,
+        event.status == |ws|::SHORT -> 0,
+        event.status != |ws|::OK -> |model|::PROTOCOL,
+        opcode >= |ws|::CLOSE -> blocks? control::<State,
+        React>(tunnel, state, opcode, event.close_code, event.frame.offset, event.frame.consumed), length > 4096 || !|slice|::copy_bytes_range(@tunnel.frame[..], @mutable tunnel.message[..], event.frame.offset, event.message_offset, count) ->
+            |model|::LIMIT,
+        !event.complete || tunnel.closing -> 0,
+        tunnel.result.received >= 4096 -> |model|::LIMIT,
+        _ -> {
+            tunnel.result.received = tunnel.result.received +| 1;
+            blocks? |output|::notify::<State, React>(tunnel, state, notice, length)
+        }
+    };
+    result
+}
+
+// Poll again only after draining the DATA notification to Done.
+machine read(
+    tunnel: @mutable |app|::Tunnel,
+    connection: @|model|::Connection
+) -> u8 {
+    let count: i64 = |provider|::Provider::body(connection.http, connection.path.quic, 0, @mutable tunnel.chunk, 16384);
+    let code: u8 = match {
+        count == -1 -> {
+            tunnel.reading = false;
+            0
+        },
+        count <= 0 || count > 16384 -> |model|::PROTOCOL,
+        _ -> {
+            tunnel.offset = 0;
+            tunnel.length = count as u64;
+            0
+        }
+    };
+    code
+}
