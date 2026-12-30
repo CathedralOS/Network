@@ -1,4 +1,6 @@
-// MQTT 3.1.1 control packets after a supported CONNECT.
+// MQTT control packets after a CONNECT with the selected protocol level.
+use {network_streams}/mqtt_aliases.omg as aliases;
+use views/mqtt_properties.omg;
 use {network_statistics}/frequency_index.omg as expanded;
 use {network_mqtt}/wire.omg;
 use {network_query}/stream_fields.omg as field;
@@ -18,6 +20,7 @@ public data Storage {
     queues: [|exchanges|::Queue; 4096];
     pool: [|mqtt|::Scratch; 2];
     sample: [u8; 65535];
+    aliases: |aliases|::Table;
 }
 
 ControlPackets satisfies |profile|::Profile<Storage> {
@@ -47,7 +50,15 @@ ControlPackets satisfies |profile|::Profile<Storage> {
         let ok: bool8 = match {
             direction.sender >= 8192 || direction.peer >= 8192 -> false,
             _ -> {
-                mutable batch: |mqtt|::Batch = begin(storage, direction.segment, payload.length, direction.sender, direction.peer, direction.from_client);
+                mutable batch: |mqtt|::Batch = begin(
+                    storage,
+                    direction.segment,
+                    payload.length,
+                    direction.sender,
+                    direction.peer,
+                    direction.from_client,
+                    state.family == |event|::MQTT5
+                );
                 let flow_index: u64 = direction.sender / 2;
                 match flow_index < 4096 && (storage.senders[direction.sender].tcp.status >|order|::RUNNING || storage.senders[direction.peer].tcp.status >|order|::RUNNING) {
                     true -> {
@@ -55,7 +66,22 @@ ControlPackets satisfies |profile|::Profile<Storage> {
                     },
                     false -> {}
                 };
-                controls(state, storage, values_index, columns, predicate, context, report, frame, payload, direction.sender, @mutable batch, payload.length)
+                let maximum: u64 = storage.senders[direction.peer].alias_maximum;
+                controls(
+                    state,
+                    storage,
+                    values_index,
+                    columns,
+                    predicate,
+                    context,
+                    report,
+                    frame,
+                    payload,
+                    direction.sender,
+                    maximum,
+                    @mutable batch,
+                    payload.length
+                )
             }
         };
         ok
@@ -68,7 +94,8 @@ machine begin(
     length: u64,
     sender: u64,
     peer: u64,
-    from_client: bool8
+    from_client: bool8,
+    level5: bool8
 ) -> |mqtt|::Batch
     requires sender < 8192 && peer < 8192
 {
@@ -76,15 +103,19 @@ machine begin(
         true -> |mqtt|::reset(@mutable storage.senders[peer], @mutable storage.pool[..]),
         false -> {}
     };
-    let connected: bool8 = storage.senders[peer].number != 0;
+    let connected: bool8 = storage.senders[peer].acknowledged;
     let refused: bool8 = from_client && storage.senders[peer].refused;
-    |mqtt|::begin(@mutable storage.senders[sender], @mutable storage.pool[..], segment, length, from_client, connected, refused)
+    |mqtt|::begin_profile(@mutable storage.senders[sender], @mutable storage.pool[..], segment, length, from_client, connected, refused, level5)
 }
 
 public machine fields(
     item: |mqtt|::Event
 ) -> |event|::Fields {
     mutable fields: |event|::Fields;
+    match item.info.v5.active {
+        true -> |mqtt_properties|::add(@mutable fields, item.info),
+        false -> {}
+    };
     |event|::set(@mutable fields, |field|::MQTT_MESSAGE_TYPE, item.kind);
     |event|::set(@mutable fields, |field|::MQTT_REMAINING_LENGTH, item.remaining);
     match item.info.id != 0 {
@@ -94,7 +125,11 @@ public machine fields(
     match {
         item.kind == (|wire|::CONNECT as u64) -> {
             |event|::set(@mutable fields, |field|::MQTT_CLIENT_ID_LENGTH, item.info.name_length);
-            |event|::set(@mutable fields, |field|::MQTT_VERSION, 4);
+            let version: u64 = match item.info.v5.active {
+                true -> 5,
+                false -> 4
+            };
+            |event|::set(@mutable fields, |field|::MQTT_VERSION, version);
             |event|::set(@mutable fields, |field|::MQTT_KEEP_ALIVE, item.info.keep_alive as u64);
             |event|::set(@mutable fields, |field|::MQTT_CLEAN_SESSION, |profile|::bit(item.info.clean));
         },
@@ -109,7 +144,8 @@ public machine fields(
             |event|::set(@mutable fields, |field|::MQTT_MESSAGE_LENGTH, item.info.size);
         },
         item.kind == (|wire|::SUBSCRIBE as u64) -> |event|::set(@mutable fields, |field|::MQTT_SUB_QOS, item.info.qos as u64),
-        item.kind == (|wire|::SUBACK as u64) -> |event|::set(@mutable fields, |field|::MQTT_SUBACK_QOS, item.info.reply as u64),
+        item.kind == (|wire|::SUBACK as u64) && (!item.info.v5.active || item.info.reply <= 2) ->
+            |event|::set(@mutable fields, |field|::MQTT_SUBACK_QOS, item.info.reply as u64),
         _ -> {}
     };
     match item.kind == (|wire|::PUBLISH as u64) || item.kind == (|wire|::SUBSCRIBE as u64) || item.kind == (|wire|::UNSUBSCRIBE as u64) {
@@ -164,6 +200,7 @@ machine controls(
     frame: @[u8],
     payload: @[u8],
     sender: u64,
+    maximum: u64,
     batch: @mutable |mqtt|::Batch,
     budget: u64
 ) -> bool8
@@ -176,7 +213,20 @@ machine controls(
         false -> 0
     };
     let item: |mqtt|::Event = |mqtt|::next(@mutable broker.senders[sender], @mutable broker.pool[..], batch, payload, @mutable broker.sample[..sample_capacity]);
-    let topic_length: u64 = item.topic;
+    let topic: |aliases|::Finding = match item.ready && item.info.v5.active && item.kind == (|wire|::PUBLISH as u64) {
+        true ->
+            |aliases|::observe(
+                @mutable broker.aliases,
+                sender,
+                context.number,
+                maximum,
+                item.info.v5.alias,
+                item.info.name_length,
+                @mutable broker.sample[..sample_capacity]
+            ),
+        false -> |aliases|::Finding { length: item.topic, .. }
+    };
+    let topic_length: u64 = topic.length;
     let flow_index: u64 = sender / 2;
     let ok: bool8 = match {
         !item.ready -> true,
@@ -194,6 +244,21 @@ machine controls(
                 _ -> {}
             };
             context.observed = fields(item);
+            match topic.source != 0 {
+                true -> |event|::set(@mutable context.observed, |field|::MQTT_ALIAS_IN, topic.source),
+                false -> {}
+            };
+            match topic.unknown {
+                true -> |event|::set(@mutable context.observed, |field|::MQTT_ALIAS_UNKNOWN, 1),
+                false -> {}
+            };
+            match topic.limited {
+                true -> {
+                    state.tally.alias_limits = state.tally.alias_limits +| 1;
+                    |event|::set(@mutable context.observed, |field|::MQTT_ALIAS_LIMIT, 1);
+                },
+                false -> {}
+            };
             let finding: |exchanges|::Finding = |exchanges|::observe(
                 @mutable broker.queues[flow_index],
                 item,
@@ -214,7 +279,10 @@ machine controls(
                 context,
                 report,
                 frame,
-                "mqtt_control",
+                match item.info.v5.active {
+                    true -> "mqtt5_control",
+                    false -> "mqtt_control"
+                },
                 "",
                 @broker.sample[..topic_length],
                 ""
@@ -224,7 +292,7 @@ machine controls(
     transition {
         !ok || !item.ready -> ok,
         budget == 0 -> false,
-        _ -> controls(state, broker, values_index, columns, predicate, context, report, frame, payload, sender, batch, budget - 1)
+        _ -> controls(state, broker, values_index, columns, predicate, context, report, frame, payload, sender, maximum, batch, budget - 1)
     }
 }
 

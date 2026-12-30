@@ -601,6 +601,24 @@ while the broker uses the same ID. A length-preserving edit introduces
 17 unacknowledged requests. These negative cases intentionally leave
 packet checksums unchanged. The inspector runs with a 4 MiB stack.
 
+### MQTT 5 control packets
+
+Run `make -f tests/differential/Makefile mqtt5-events`. The
+[synthetic trace](mqtt5-peer.pcap.gz) includes a Mosquitto subscriber,
+a publisher using QoS 2 and a small client that uses a topic alias twice.
+A final MQTT 3.1.1 connection tests protocol isolation. The
+[comparison](mqtt5-peer.mk) checks TShark control types, lengths,
+properties, aliases, topic lengths and resolved names for 21 controls.
+It checks bounded and complete follow results, grouped response
+samples, version refusal and a modified publication with an unknown alias.
+
+To capture a fresh trace on Linux, run
+`make -f tests/differential/mqtt5-peer.mk live`. This requires
+Mosquitto and its command clients, libpcap, iproute2 and permission
+to create an isolated user and network namespace. The peers run
+on private loopback only. The script checks delivery, packet counts
+and drops before comparing results.
+
 ### MQTT publication export
 
 Run `make -f tests/differential/Makefile mqtt-messages` to compare

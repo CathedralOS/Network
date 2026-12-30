@@ -9,6 +9,7 @@ Choose a [TCP conversation](tcp.md) before using these modes. The [bounded reade
 - [Export visible server certificates](#export-visible-server-certificates)
 - [DNS over TCP](#dns-over-tcp)
 - [MQTT 3.1.1](#mqtt-311)
+- [MQTT 5 controls](#mqtt-5-controls)
 - [Export MQTT publications](#export-mqtt-publications)
 - [Complete HTTP and WebSocket streams](#complete-http-and-websocket-streams)
 - [Export WebSocket messages](#export-websocket-messages)
@@ -134,6 +135,22 @@ build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --full --mqtt
 The same numeric control fields and packet origins are available for
 up to 1 MiB per sender. Only a valid initial MQTT 3.1.1 CONNECT enables
 broker dissection. A 5.0 CONNECT leaves the server bytes unpaired.
+
+## MQTT 5 controls
+
+```sh
+gzip -dc tests/differential/mqtt5-peer.pcap.gz >build/mqtt5.pcap
+build/inspect/inspect build/mqtt5.pcap --follow 1 --mqtt5
+build/inspect/inspect build/mqtt5.pcap --follow 1 --full --mqtt5
+```
+
+The same bounded and complete directions support MQTT 5. Require
+a level 5 client CONNECT. A broker can send AUTH before CONNACK.
+Each `mqtt5` row carries control ranges and selected numeric
+[properties](events.md#query-mqtt-5). An alias-only PUBLISH has no
+name range. For direction-specific alias resolution and reply timing
+use `--follow FIRST --large --decode mqtt5`. The publication export
+options below support MQTT 3.1.1 only.
 
 ## Export MQTT publications
 

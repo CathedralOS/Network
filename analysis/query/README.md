@@ -505,6 +505,11 @@ columns require explicit TSV selection.
 MQTT uses the exact-byte argument of `matches_strings` for the topic or
 first filter. For example, `mqtt.topic="local/+"` matches those seven
 bytes literally. This comparison performs no MQTT wildcard expansion.
+Use `supports` with profile `MQTT5` to allow both the shared MQTT fields
+and [level 5 properties](../../tools/inspect/guides/events.md#query-mqtt-5).
+The producer must supply the resolved topic for an alias-only PUBLISH.
+If unavailable, pass an empty slice. The numeric `mqtt.topic_len` always
+reports the length on the wire.
 
 For server-sent events use [display.matches_event](display.omg) to
 supply three borrowed strings in order. They are the event type
