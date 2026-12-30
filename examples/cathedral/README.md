@@ -38,8 +38,9 @@ With Network's regular Omega compiler and a sibling Cathedral checkout,
 run `make source-check` for compilation and `make integration` for
 the two guest captures. The [sample check](Makefile) exports just the
 required Cathedral packages at the sibling's HEAD to a temporary directory,
-stages the app there and runs `--check --verify`. It does not change
-the source checkout. This check also works with CI's a7e77ec6 pin.
+creates a detached snapshot there and runs `--check --verify` on the staged
+app. It does not change the source checkout. CI checks Cathedral revision
+`a7e77ec6d5c292aa235f546633242f8a88cc4f41` this way.
 
 ```bash
 make -f examples/cathedral/Makefile check
@@ -158,7 +159,9 @@ timeout 180 "$OMEGA_BIN" build --target linux_x86_64 --build-dir build/prior/bun
 Apply the compatibility changes once to the fresh app worktree. Check
 source layout, gate tables and the entire resulting ELF. To test another
 revision, stage it in a fresh detached worktree. Keep the source under
-`$LAB` disposable.
+`$LAB` disposable. Staging requires the root of a detached worktree, a
+tracked and unmodified copy of every patched file, and an absent output
+directory. Symlinks in the input and output paths are refused.
 
 ```bash
 set -eu

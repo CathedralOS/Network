@@ -15,24 +15,41 @@ check:
 	trap 'rm -rf -- "$$tmp"' EXIT
 	git -C "$(CATHEDRAL)" archive HEAD -- source/platform/{contracts/{network,reference},drivers/virtio-net,libraries/{network,user-runtime},services/network} | tar -xC "$$tmp"
 	git -C "$$tmp" init -q
+	git -C "$$tmp" add -f source
+	tree=$$(git -C "$$tmp" write-tree)
+	snapshot=$$(git -C "$$tmp" -c user.name=Network -c user.email=stage@network.invalid -c commit.gpgsign=false commit-tree "$$tree" -m 'Disposable source archive')
+	git -C "$$tmp" update-ref --no-deref HEAD "$$snapshot"
 	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile stage APP="$$tmp"
 	timeout 180 "$(OMEGA)" --check --verify --target linux_x86_64 "$$tmp/$(PACKAGE)/build.omg" </dev/null
 
 stage:
 	@test -n "$(APP)"
 	NETWORK="$(NETWORK)"
-	cd "$(APP)"
-	if git rev-parse --verify HEAD >/dev/null 2>&1 && git symbolic-ref -q HEAD >/dev/null; then
+	cd -P -- "$(APP)"
+	root=$$(git rev-parse --show-toplevel)
+	test "$$root" = "$$PWD"
+	git rev-parse --verify 'HEAD^{commit}' >/dev/null
+	if git symbolic-ref -q HEAD >/dev/null; then
 	    echo 'Use a detached disposable Cathedral worktree' >&2
 	    exit 1
+	else
+	    test $$? -eq 1
 	fi
-	test ! -e source/distribution/lab/network/Network
+	stage=source/distribution/lab/network/Network
+	test ! -e "$$stage" && test ! -L "$$stage" || exit 1
+	test "$$(realpath -m -- "$$stage")" = "$$root/$$stage"
 	runtime=source/platform/libraries/user-runtime
 	paths=(source/platform/drivers/virtio-net/driver.omg
 	       "$$runtime"/{kernel,task/main,arch/x86_64/calling,arch/aarch64/calling,arch/aarch64/kernel}.omg
 	       source/platform/services/network/{account,grants,service,ipc/page}.omg)
-	git diff --quiet -- "$${paths[@]}"
-	git diff --cached --quiet -- "$${paths[@]}"
+	git ls-files --error-unmatch -- "$${paths[@]}" >/dev/null
+	git diff --cached --quiet HEAD -- "$${paths[@]}" "$$stage"
+	git diff --quiet -- "$${paths[@]}" "$$stage"
+	for path in "$${paths[@]}"; do
+	    test -f "$$path"
+	    test "$$(realpath -- "$$path")" = "$$root/$$path"
+	    git show "HEAD:$$path" | cmp - "$$path"
+	done
 	sed -i -E 's/\<bool\>/bool8/g' "$${paths[@]}"
 	sed -i 's|{std}/calling.omg|{std}/calling/calling.omg|' \
 	    "$$runtime"/{kernel,arch/x86_64/calling,arch/aarch64/calling,arch/aarch64/kernel}.omg
@@ -40,7 +57,6 @@ stage:
 	sed -i -E 's/Gate(Low|High|Extra)Fields::KernelIssued/Gate\1::KernelIssued/g' \
 	    "$$runtime"/{kernel,arch/aarch64/kernel}.omg
 	git apply "$$NETWORK/examples/cathedral/runtime.patch"
-	stage="$$PWD/source/distribution/lab/network/Network"
 	for d in core/internet protocols/{ethernet,arp,ipv4,ipv6,icmp,udp,tcp,dhcp,ndp,dns,http} clients/{dhcp,dns} endpoints/tcp_window stack/{configuration,neighbor,pmtu,routing} integrations/cathedral examples/cathedral; do
 	    mkdir -p "$$stage/$$d"
 	    cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
