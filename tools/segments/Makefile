@@ -145,3 +145,4 @@ ring: build
 	  test -e "$$dir/new/00000000000000012000.pcap"; \
 	  jq -e '.published==12000 and .evicted==11997 and .retained==3' "$$dir/stats"; \
 	  $(S) join "$$dir/new"/*.pcap 2>/dev/null | cmp - $(F)
+include tools/segments/calibration.mk

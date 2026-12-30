@@ -428,3 +428,4 @@ expert: mixed-input
 	awk -F '\t' '{if ($$1<previous) offset+=31744;previous=$$1;count=0; for (column=2;column<=5;column++) if ($$column=="0") count++;print ($$1+offset) "\t" count}' build/tshark-expert.tsv | cmp - <(tail -n+2 build/inspect-expert.tsv)
 	awk 'NR>1 {bad+=$$2} END {print NR-1,bad;exit (NR!=98305 || bad!=131072)}' build/inspect-expert.tsv
 	cat build/{inspect,tshark}-expert.time
+include tests/benchmarks/capture/merge.mk
