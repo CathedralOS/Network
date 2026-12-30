@@ -6,6 +6,7 @@ SHELL := /bin/bash
 .PHONY: run
 
 include $(NETWORK)/examples/listening/peer.mk
+include $(NETWORK)/examples/resources/dns/peers.mk
 
 run:
 	@case "$${IP_VERSION:-4}" in
@@ -37,7 +38,9 @@ run:
 	        modes=(cold revalidate fresh changed mismatch)
 	    else modes=(gallery reordered preview blocked duplicate)
 	    fi
-	elif test "$${TAP_GUEST:-sharing}" = resources; then modes=(resources encoded)
+	elif test "$${TAP_GUEST:-sharing}" = resources; then
+	    if test "$${DNS_TCP:-0}" = 1; then modes=(resources alternate truncated oversize silence encoded)
+	    else modes=(resources encoded); fi
 	elif test "$$IP_VERSION" = 6; then modes+=(refused conflict)
 	fi
 	for mode in "$${modes[@]}"; do
@@ -110,6 +113,13 @@ run:
 	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/sharing/nginx.conf" >"$$MODE/nginx.conf"
 	fi
 	answer="$$peer"
+	if test "$${DNS_TCP:-0}" = 1 && test "$$MODE" != encoded; then
+	    test "$$http_profile" = resources
+	    service+=(--port=1053)
+	    if test "$$MODE" = alternate; then
+	        if test "$$IP_VERSION" = 6; then answer=2001:db8:1::9; else answer=10.0.2.9; fi
+	    fi
+	fi
 	if test "$$MODE" = refused; then answer=2001:db8:1::9; fi
 	LD_LIBRARY_PATH="$${DNS_LIB:-$${LD_LIBRARY_PATH:-}}" "$$DNSMASQ" \
 	    --no-daemon --conf-file=/dev/null --no-hosts --no-resolv --log-queries --log-dhcp --no-ping \
@@ -118,6 +128,9 @@ run:
 	    "--address=/omega.invalid/$$answer" --local-ttl=60 --log-facility=- --pid-file= >"$$MODE-dns.log" 2>&1 &
 	peers=($$!)
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
+	if test "$${DNS_TCP:-0}" = 1 && test "$$MODE" != encoded; then
+	    $(start_dns_tcp)
+	fi
 	if test "$$MODE" = streams; then
 	    "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18182,bind=$$endpoint,reuseaddr" 'EXEC:/bin/sh streams/hold' </dev/null >streams/hold.log 2>&1 &
 	    peers+=($$!)
@@ -195,6 +208,7 @@ run:
 	    fi
 	    MODE="$$mode" TRANSPORT=tap make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/sharing/peer.mk" verify
 	done
+	if test "$${DNS_TCP:-0}" = 1; then echo 'PASS: bounded DNS TCP fallback'; exit 0; fi
 	if test "$$http_profile" = gallery/redirects; then echo 'PASS: bounded redirects and scoped refusals'; exit 0; fi
 	if test "$$http_profile" = gallery/reload; then
 	    make --no-print-directory -f "$$NETWORK/examples/gallery/reload/peer.mk" compare

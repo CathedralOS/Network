@@ -12,6 +12,12 @@ GUEST ?= cathedral
 IP_VERSION ?= 4
 RELOAD ?= 0
 REDIRECTS ?= 0
+DNS_TCP ?= 0
+ifneq ($(DNS_TCP),0)
+ifneq ($(GUEST):$(DNS_TCP),resources:1)
+$(error Select DNS_TCP=1 only with GUEST=resources)
+endif
+endif
 RESET_ON_CLOSE ?= 0
 ifneq ($(RESET_ON_CLOSE),0)
 ifneq ($(GUEST):$(RESET_ON_CLOSE):$(REDIRECTS):$(RELOAD),gallery:1:0:0)
@@ -186,6 +192,12 @@ stage:
 	        grep -Fq '<|main|::omega_app_step6>' "$$build"
 	    fi
 	fi
+	if test "$(DNS_TCP)" = 1; then
+	    entry="$$stage/examples/resources/main.omg"
+	    grep -Fq '|provider|::run(' "$$entry"
+	    sed -i 's/|provider|::run(/|provider|::run_with_dns_tcp(/' "$$entry"
+	    grep -Fq '|provider|::run_with_dns_tcp(' "$$entry"
+	fi
 	if test "$(GUEST)" = events; then
 	    for dependency in clients/eventsource protocols/sse examples/events examples/events/subscription; do
 	        mkdir -p "$$stage/$$dependency"
@@ -250,6 +262,7 @@ replay:
 	$(MAKE) --no-print-directory -f examples/listening/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-dns
 	$(MAKE) --no-print-directory -f examples/gallery/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/reload/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/redirects/peer.mk replay
