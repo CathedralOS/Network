@@ -21,7 +21,7 @@ check:
 	  done; \
 	  sleep .3; for pid in "$${peers[@]}"; do kill -0 "$$pid" || { cat *.log; exit 1; }; done; \
 	  HTTPS_PROXY=http://127.0.0.1:35450 ALL_PROXY=http://127.0.0.1:35450 NO_PROXY= G_DEBUG=fatal-warnings timeout 35 $(TRACE) ../wss "$$PWD/ca.pem" </dev/null || { code=$$?; tail -n 6 *.log; exit "$$code"; }; \
-	  grep -Fq 'chat.invalid:35454/v4' 35454.log; grep -Fq 'chat.invalid:35455/v6' 35455.log; \
+	  grep -Fq 'chat.invalid:35454/pressure' 35454.log; grep -Fq 'chat.invalid:35454/v4' 35454.log; grep -Fq 'chat.invalid:35455/v6' 35455.log; \
 	  if grep -E '/(absent|port|unknown|name|literal|numeric|scope)' *.log; then exit 1; fi; \
 	  grep -Fq '35451/' 35451.log; \
 	  if grep -Fq '/system-trust' 35451.log; then echo 'WSS upgrade reached peer under an untrusted CA' >&2; exit 1; fi
@@ -30,7 +30,7 @@ check:
 trace: TRACE = strace -f -qq -e trace=connect,close,sendto,sendmsg,sendmmsg -o ../connect.log
 trace: check
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/wss/connect.log
-	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/wss/connect.log)" = 14
-	test "$$(grep -c 'sin_port=htons(3545[1-4]).*inet_addr("127.0.0.1")' build/wss/connect.log)" = 13
+	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/wss/connect.log)" = 15
+	test "$$(grep -c 'sin_port=htons(3545[1-4]).*inet_addr("127.0.0.1")' build/wss/connect.log)" = 14
 	test "$$(grep -c 'sin6_port=htons(35455).*inet_pton(AF_INET6, "::1"' build/wss/connect.log)" = 1
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 14) }' build/wss/connect.log
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 15) }' build/wss/connect.log

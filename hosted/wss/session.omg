@@ -2,12 +2,11 @@
 use {omega}/language/core/memory/unsafe.omg as trust;
 use {omega}/language/core/authority/network_authority.omg as auth;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
-use {omega}/language/core/collections/slice.omg;
-use {omega}/language/core/collections/byte_observation.omg as obs;
 use {network_racing}/race.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
 use lifetime.omg;
 use model.omg;
-use provider.omg;
+use driver.omg;
 use request.omg;
 
 public const OPEN: u8 = |model|::OPEN;
@@ -66,6 +65,18 @@ public machine run_to<State, const Step: Handler<State>::step>(
     blocks? dispatch::<State, Step>(|request|::Route::Pinned { endpoint: endpoint }, grant, address, ca, timeout_ms, state)
 }
 
+// Trusted nonblocking adapters can poll a local channel without exposing
+// native handles or requiring process I/O for ordinary handlers.
+public trait Interactive<State> {
+    machine step(
+        state: @mutable State,
+        event: u8,
+        bytes: @[u8],
+        reply: @mutable Action
+    )
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput + |io|::StandardOutput;
+}
+
 machine dispatch<State, const Step: Handler<State>::step>(
     route: |request|::Route,
     grant: @[u8],
@@ -78,158 +89,79 @@ machine dispatch<State, const Step: Handler<State>::step>(
     reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
     terminates?
 {
-    mutable uri: [u8; 8192];
-    mutable origin: [u8; 268];
-    mutable anchors: [u8; 4096];
     mutable channel: |lifetime|::Channel;
-    let valid: bool8 = timeout_ms > 0 && timeout_ms <= 300000 && ca.length < 4096 && (ca.length == 0 || ca[0] == 47) && |obs|::no_nul(ca) && |slice|::copy_bytes_range(
-        ca,
-        @mutable anchors[..],
-        0,
-        0,
-        ca.length
-    ) && |request|::prepare(route, grant, address, @mutable uri, @mutable origin);
-    let context: u64 = match valid {
-        true -> |provider|::Native::context(),
-        false -> 0
+    mutable event: |driver|::Event;
+    let status: u8 = blocks? |driver|::enter(route, grant, address, ca, timeout_ms, @mutable channel);
+    let outcome: u8 = match status == OK {
+        true -> drive::<State,
+        Step>(@mutable channel, @mutable event, state), false -> status
     };
-    channel.context = context;
-    let status: u8 = match {
-        !valid -> REFUSED,
-        context == 0 -> FAILED,
-        _ -> {
-            let opened: u8 = |lifetime|::open_channel(route, @mutable channel, @uri, @origin, @anchors, timeout_ms);
-            let outcome: u8 = match opened == OK {
-                true -> chat::<State,
-                Step>(@mutable channel, state), false -> opened
-            };
-            |lifetime|::release(@channel);
-            outcome
-        }
-    };
-    channel.result.outcome = status;
-    channel.result
-}
-
-machine chat<State, const Step: Handler<State>::step>(
-    channel: @mutable |lifetime|::Channel,
-    state: @mutable State
-) -> u8
-    terminates?
-{
-    let signal: [u8; 8] = [109, 101, 115, 115, 97, 103, 101, 0];
-    |provider|::Native::limit(channel.socket, 16384);
-    let listener: u64 = |provider|::Native::listen::<|provider|::Receiver::receive>(channel.socket, @signal, channel.queue, 0, 0);
-    let status: u8 = match listener != 0 {
-        false -> FAILED,
-        true -> {
-            let first: u8 = respond::<State, Step>(channel, state, OPEN, "");
-            let outcome: u8 = match first == 0 {
-                true -> drive::<State,
-                Step>(channel, state), false -> first
-            };
-            |provider|::Native::unlisten(channel.socket, listener);
-            outcome
-        }
-    };
-    channel.result.close_code = |provider|::Native::code(channel.socket);
-    status
+    |driver|::finish(@mutable channel, outcome)
 }
 
 machine drive<State, const Step: Handler<State>::step>(
     channel: @mutable |lifetime|::Channel,
+    event: @mutable |driver|::Event,
     state: @mutable State
 ) -> u8
     terminates?
 {
-    let outcome: u8 = match {
-        |provider|::Native::cancelled(channel.token) != 0 -> DEADLINE,
-        _ -> {
-            let tag: u64 = |provider|::Native::take(channel.queue);
-            match {
-                tag == |provider|::QUEUE_OVERFLOW -> LIMIT,
-                tag == |provider|::QUEUE_TEXT -> {
-                    message::<State, Step>(channel, state, TEXT)
-                },
-                tag == |provider|::QUEUE_BINARY -> {
-                    message::<State, Step>(channel, state, BINARY)
-                },
-                |provider|::Native::state (channel.socket) == |provider|::SOCKET_CLOSED ->
-                    match channel.closing && |provider|::Native::code(channel.socket) == 1000 {
-                        true -> OK,
-                        false -> PEER_CLOSED
-                    },
-                tag == |provider|::QUEUE_TICK && !channel.closing -> {
-                    respond::<State, Step>(channel, state, TICK, "")
-                },
-                _ -> {
-                    _ = |provider|::Native::step(channel.context, 1);
-                    0
-                }
-            }
-        }
+    mutable action: Action;
+    let n: u64 = event.length;
+    let outcome: u8 = match n <= 16384 {
+        true -> {
+            Step(state, event.kind, @event.bytes[..n], @mutable action);
+            |driver|::advance(channel, event, @action)
+        },
+        false -> LIMIT
     };
     transition outcome == 0 {
         true -> drive::<State,
-        Step>(channel, state), false -> outcome
+        Step>(channel, event, state), false -> outcome
     }
 }
 
-machine message<State, const Step: Handler<State>::step>(
-    channel: @mutable |lifetime|::Channel,
-    state: @mutable State,
-    tag: u8
-) -> u8 {
-    let data: u64 = |provider|::Native::take(channel.queue);
-    mutable message_length: u64;
-    mutable bytes: [u8; 16384];
-    let pointer: u64 = |provider|::Native::pointer(data, @mutable message_length);
-    let outcome: u8 = match {
-        message_length > 16384 || channel.result.received >= 1024 -> LIMIT,
-        channel.closing -> 0,
-        _ -> {
-            match message_length > 0 {
-                true -> {
-                    _ = |provider|::Native::copy(@mutable bytes, pointer, message_length);
-                },
-                false -> {}
-            };
-            channel.result.received = channel.result.received +| 1;
-            respond::<State, Step>(channel, state, tag, @bytes[..message_length])
-        }
+public machine interactive_to<State, const Step: Interactive<State>::step>(
+    endpoint: |race|::Candidate,
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    state: @mutable State
+) -> Result
+    blocks?
+    reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardInput + |io|::StandardOutput
+    terminates?
+{
+    let route: |request|::Route = |request|::Route::Pinned { endpoint: endpoint };
+    mutable channel: |lifetime|::Channel;
+    mutable event: |driver|::Event;
+    let status: u8 = blocks? |driver|::enter(route, grant, address, ca, timeout_ms, @mutable channel);
+    let outcome: u8 = match status == OK {
+        true -> interact::<State,
+        Step>(@mutable channel, @mutable event, state), false -> status
     };
-    |provider|::Native::free_bytes(data);
-    outcome
+    |driver|::finish(@mutable channel, outcome)
 }
 
-machine respond<State, const Step: Handler<State>::step>(
+machine interact<State, const Step: Interactive<State>::step>(
     channel: @mutable |lifetime|::Channel,
-    state: @mutable State,
-    event: u8,
-    bytes: @[u8]
-) -> u8 {
+    event: @mutable |driver|::Event,
+    state: @mutable State
+) -> u8
+    terminates?
+{
     mutable action: Action;
-    Step(state, event, bytes, @mutable action);
-    let action_length: u64 = action.length;
-    let status: u8 = match {
-        action.kind == WAIT -> 0,
-        action.kind == CANCEL -> CANCELLED,
-        |provider|::Native::state (channel.socket) != |provider|::SOCKET_OPEN -> PEER_CLOSED,
-        action.kind == CLOSE -> {
-            channel.closing = true;
-            |provider|::Native::close(channel.socket, 1000, 0);
-            0
+    let n: u64 = event.length;
+    let outcome: u8 = match n <= 16384 {
+        true -> {
+            Step(state, event.kind, @event.bytes[..n], @mutable action);
+            |driver|::advance(channel, event, @action)
         },
-        action_length > 16384 || channel.result.sent >= 1024 -> LIMIT,
-        action.kind != TEXT && action.kind != BINARY -> REFUSED,
-        action.kind == TEXT && !|obs|::valid_utf8(@action.bytes[..action_length]) -> REFUSED,
-        _ -> {
-            let data: u64 = |provider|::Native::bytes(@action.bytes, action_length);
-            |provider|::Native::send(channel.socket, action.kind as u32, data);
-            |provider|::Native::free_bytes(data);
-            channel.result.sent = channel.result.sent +| 1;
-            0
-        }
+        false -> LIMIT
     };
-    status
+    transition outcome == 0 {
+        true -> interact::<State,
+        Step>(channel, event, state), false -> outcome
+    }
 }

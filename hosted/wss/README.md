@@ -66,6 +66,26 @@ host for TLS verification, HTTP authority and the HTTPS Origin. A certificate
 for the numeric address alone fails. Each run uses a new private session.
 The optional `make -f tests/wss/Makefile trace` checks Linux connect and
 close counts with strace. Five websocketd peers run on loopback, including
-`chat.invalid` over both families. Only the two authorized pinned upgrades
+`chat.invalid` over both families. Only the authorized pinned upgrades
 appear in their HTTP logs. The tests also attempt a wrong name and a
 system-roots request after a successful private-CA exchange.
+
+## Interactive applications
+
+`interactive_to` takes the same parameters as `run_to`. Implement
+`Interactive<State>::step` for a trusted adapter that needs to poll
+local input and return events to a controlling process while the socket
+is open. It permits standard input, standard output and native code.
+Declare those services on the package dependency. Only call operations
+that return promptly, including when the reader is slow. Treat full
+queues and local disconnects explicitly. Timeouts cannot interrupt the
+handler. Use the original `Handler` when local I/O is unnecessary.
+It still has an empty service reach.
+
+Both loops use [the same driver](driver.omg) and never publish the
+native handles. OPEN precedes any message, and TICK can start a send
+even with a silent peer. A successful return from the handler ends its
+borrow of the input. The [pressure test](../../tests/wss/main.omg)
+waits for a tick before starting an ordered exchange with websocketd.
+It checks each of 1,024 echoes, requests one more send and requires
+LIMIT with unchanged counters.

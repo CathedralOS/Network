@@ -1,0 +1,200 @@
+// Keep all GLib handles in the provider. Both callback contracts take the
+// same path through admission, event delivery, responses and finalization.
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use lifetime.omg;
+use model.omg;
+use provider.omg;
+use request.omg;
+
+// A zeroed event denotes OPEN. The event object stays on the caller stack.
+data Event {
+    kind: u8;
+    length: u64;
+    bytes: [u8; 16384];
+}
+
+machine enter(
+    route: |request|::Route,
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    channel: @mutable |lifetime|::Channel
+) -> u8
+    blocks?
+    reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    terminates?
+{
+    mutable uri: [u8; 8192];
+    mutable origin: [u8; 268];
+    mutable anchors: [u8; 4096];
+    let valid: bool8 = timeout_ms > 0 && timeout_ms <= 300000 && ca.length < 4096 && (ca.length == 0 || ca[0] == 47) && |obs|::no_nul(ca) && |slice|::copy_bytes_range(
+        ca,
+        @mutable anchors[..],
+        0,
+        0,
+        ca.length
+    ) && |request|::prepare(route, grant, address, @mutable uri, @mutable origin);
+    let context: u64 = match valid {
+        true -> |provider|::Native::context(),
+        false -> 0
+    };
+    channel.context = context;
+    let status: u8 = match {
+        !valid -> |model|::REFUSED,
+        context == 0 -> |model|::FAILED,
+        _ -> {
+            let opened: u8 = |lifetime|::open_channel(route, channel, @uri, @origin, @anchors, timeout_ms);
+            match opened == |model|::OK {
+                true -> listen(channel),
+                false -> opened
+            }
+        }
+    };
+    status
+}
+
+machine listen(
+    channel: @mutable |lifetime|::Channel
+) -> u8 {
+    let signal: [u8; 8] = [109, 101, 115, 115, 97, 103, 101, 0];
+    |provider|::Native::limit(channel.socket, 16384);
+    channel.listener = |provider|::Native::listen::<|provider|::Receiver::receive>(channel.socket, @signal, channel.queue, 0, 0);
+    transition channel.listener != 0 {
+        true -> |model|::OK,
+        false -> |model|::FAILED
+    }
+}
+
+machine finish(
+    channel: @mutable |lifetime|::Channel,
+    outcome: u8
+) -> |model|::Result
+    terminates?
+{
+    match channel.listener != 0 {
+        true -> {
+            |provider|::Native::unlisten(channel.socket, channel.listener);
+            channel.result.close_code = |provider|::Native::code(channel.socket);
+        },
+        false -> {}
+    };
+    match channel.context != 0 {
+        true -> |lifetime|::release(channel),
+        false -> {}
+    };
+    channel.result.outcome = outcome;
+    channel.result
+}
+
+// Drop queued payloads during closing but continue driving the provider.
+// Return zero only when a fresh handler event is ready.
+machine next(
+    channel: @mutable |lifetime|::Channel,
+    event: @mutable Event
+) -> u8
+    terminates?
+{
+    let tag: u64 = |provider|::Native::take(channel.queue);
+    let payload: bool8 = |provider|::has_payload(tag);
+    let outcome: u8 = match {
+        payload -> receive(channel, tag, event),
+        |provider|::Native::cancelled(channel.token) != 0 -> |model|::DEADLINE,
+        tag == |provider|::QUEUE_OVERFLOW -> |model|::LIMIT,
+        |provider|::Native::state (channel.socket) == |provider|::SOCKET_CLOSED ->
+            match channel.closing && |provider|::Native::code(channel.socket) == 1000 {
+                true -> |model|::OK,
+                false -> |model|::PEER_CLOSED
+            },
+        tag == |provider|::QUEUE_TICK && !channel.closing -> {
+            event.kind = |model|::TICK;
+            event.length = 0;
+            0
+        },
+        _ -> {
+            _ = |provider|::Native::step(channel.context, 1);
+            0
+        }
+    };
+    transition {
+        outcome != 0 -> outcome,
+        channel.closing || (!payload && tag != |provider|::QUEUE_TICK) -> next(channel, event),
+        _ -> 0
+    }
+}
+
+machine receive(
+    channel: @mutable |lifetime|::Channel,
+    tag: u64,
+    event: @mutable Event
+) -> u8 {
+    let data: u64 = |provider|::Native::take(channel.queue);
+    let pointer: u64 = |provider|::Native::pointer(data, @mutable event.length);
+    let outcome: u8 = match {
+        |provider|::Native::cancelled(channel.token) != 0 -> |model|::DEADLINE,
+        event.length > 16384 || channel.result.received >= 1024 -> |model|::LIMIT,
+        channel.closing -> 0,
+        _ -> {
+            match event.length > 0 {
+                true -> {
+                    _ = |provider|::Native::copy(@mutable event.bytes, pointer, event.length);
+                },
+                false -> {}
+            };
+            event.kind = match tag == |provider|::QUEUE_TEXT {
+                true -> |model|::TEXT,
+                false -> |model|::BINARY
+            };
+            channel.result.received = channel.result.received +| 1;
+            0
+        }
+    };
+    |provider|::Native::free_bytes(data);
+    outcome
+}
+
+machine respond(
+    channel: @mutable |lifetime|::Channel,
+    action: @|model|::Action
+) -> u8 {
+    let action_length: u64 = action.length;
+    let status: u8 = match {
+        action.kind == |model|::WAIT -> 0,
+        action.kind == |model|::CANCEL -> |model|::CANCELLED,
+        |provider|::Native::state (channel.socket) != |provider|::SOCKET_OPEN -> |model|::PEER_CLOSED,
+        action.kind == |model|::CLOSE -> {
+            channel.closing = true;
+            |provider|::Native::close(channel.socket, 1000, 0);
+            0
+        },
+        action_length > 16384 || channel.result.sent >= 1024 -> |model|::LIMIT,
+        action.kind != |model|::TEXT && action.kind != |model|::BINARY -> |model|::REFUSED,
+        action.kind == |model|::TEXT && !|obs|::valid_utf8(@action.bytes[..action_length]) -> |model|::REFUSED,
+        _ -> {
+            let data: u64 = |provider|::Native::bytes(@action.bytes, action_length);
+            |provider|::Native::send(channel.socket, action.kind as u32, data);
+            |provider|::Native::free_bytes(data);
+            channel.result.sent = channel.result.sent +| 1;
+            0
+        }
+    };
+    status
+}
+
+machine advance(
+    channel: @mutable |lifetime|::Channel,
+    event: @mutable Event,
+    action: @|model|::Action
+) -> u8
+    terminates?
+{
+    let result: u8 = respond(channel, action);
+    transition result == 0 {
+        true -> next(channel, event),
+        false -> result
+    }
+}
