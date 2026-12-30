@@ -1,0 +1,353 @@
+// One clean MQTT 3.1.1 session on a dedicated, pinned TLS endpoint.
+// Application callbacks receive only the authorized topic and payload.
+use {network_mqtt_client}/session.omg;
+use {network_racing}/race.omg;
+use {network_hosted_racing}/dial.omg;
+use {network_tls_flow}/channel.omg;
+use {system}/network/network.omg as net;
+use {omega}/language/core/collections/slice.omg;
+
+public data Command [copy] {
+    # 1 case Cancel;
+    # 2 case Wait;
+    # 3 case Publish(# 1 name_length: u64, # 2 payload_length: u64, # 3 qos: u8);
+    # 4 case Ping;
+    # 5 case Disconnect;
+}
+
+public data Outcome [copy] {
+    # 1 case Refused;
+    # 2 case ConnectionFailed;
+    # 3 case TlsFailed;
+    # 4 case TransportFailed;
+    # 5 case ProtocolFailed;
+    # 6 case Limit;
+    # 7 case TimedOut;
+    # 8 case Cancelled;
+    # 9 case Completed;
+}
+
+public data Result [copy] {
+    outcome: Outcome;
+    tls_version: i32;
+    published: u64;
+    received: u64;
+}
+
+public trait Application<State> {
+    machine next(
+        state: @mutable State,
+        topic: @mutable [u8],
+        payload: @mutable [u8]
+    ) -> Command
+        reaches none;
+
+    machine accept(
+        state: @mutable State,
+        topic: @[u8],
+        payload: @[u8],
+        qos: u8
+    ) -> bool8
+        reaches none;
+}
+
+data Broker {
+    session: |session|::Session;
+    result: Result;
+    qos: u8;
+    commands: u64;
+    bytes: [u8; 32768];
+    start: u64;
+    end: u64;
+}
+
+public machine run<State, const App: Application<State>>(
+    state: @mutable State,
+    grant: @[u8],
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    ca: @[u8],
+    client: @[u8],
+    subscription: @[u8],
+    maximum_qos: u8,
+    publications: @[u8],
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable broker: Broker;
+    mutable request: [u8; 512];
+    let now: u64 = |channel|::now();
+    let deadline: u64 = now +| (timeout_ms as u64);
+    let entries: [|race|::Candidate; 1] = [endpoint];
+    mutable route: |race|::Race = |race|::begin(@entries[..], endpoint.family, 50, now, deadline);
+    broker.qos = maximum_qos;
+    // The whole operation expires before a keepalive becomes due.
+    let initial: |session|::Event = |session|::start(
+        @mutable broker.session,
+        endpoint.grant,
+        now,
+        120,
+        timeout_ms as u64,
+        client,
+        subscription,
+        publications,
+        @mutable request[..]
+    );
+    let length: u64 = initial.write;
+    let valid: bool8 = timeout_ms > 0 && timeout_ms <= 30000 && now < deadline && maximum_qos <= 2 && |slice|::bytes_equal(grant, server) && |channel|::valid(
+        server,
+        ca
+    ) && route.status == |race|::RUNNING && initial.status == |session|::Status::Write;
+    let outcome: Outcome = match {
+        !valid || length == 0 || length > 512 -> Outcome::Refused,
+        _ -> blocks? connect::<State,
+        App>(@mutable route, |dial|::Live::Idle { }, server, ca, @request[..length], @mutable broker, state)
+    };
+    |session|::cancel(@mutable broker.session);
+    broker.result.outcome = outcome;
+    broker.result
+}
+
+machine connect<State, const App: Application<State>>(
+    route: @mutable |race|::Race,
+    pending: |dial|::Live,
+    server: @[u8],
+    ca: @[u8],
+    request: @[u8],
+    broker: @mutable Broker,
+    state: @mutable State
+) -> Outcome
+    blocks?
+    terminates?
+{
+    let step: |dial|::Progress = blocks? |dial|::step(route, pending, 250);
+    transition step {
+        |dial|::Progress::Failed -> Outcome::ConnectionFailed,
+        |dial|::Progress::More { sockets } -> blocks? connect::<State,
+        App>(route, sockets, server, ca, request, broker, state), |dial|::Progress::Open { flow } -> blocks? exchange::<State,
+        App>(flow, server, ca, request, route.deadline, broker, state)
+    }
+}
+
+machine exchange<State, const App: Application<State>>(
+    flow: |net|::ConnectedFlow,
+    server: @[u8],
+    ca: @[u8],
+    request: @[u8],
+    deadline: u64,
+    broker: @mutable Broker,
+    state: @mutable State
+) -> Outcome
+    blocks?
+    terminates?
+{
+    let status: u8 = blocks? |channel|::mqtt::<Broker, State, step::<State, App>>(@flow, server, ca, request, deadline, broker, state);
+    let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_flow(flow);
+    transition {
+        status == |channel|::TLS_FAILED -> Outcome::TlsFailed,
+        status == |channel|::TIMEOUT -> Outcome::TimedOut,
+        status == |channel|::CANCELLED -> Outcome::Cancelled,
+        status == |channel|::LIMIT -> Outcome::Limit,
+        status == |channel|::INVALID -> Outcome::ProtocolFailed,
+        status == |channel|::REFUSED -> Outcome::Refused,
+        status == |channel|::OK && (closed in |net|::NetworkUnitOutcome::Ok) -> Outcome::Completed,
+        _ -> Outcome::TransportFailed
+    }
+}
+
+machine step<State, const App: Application<State>>(
+    broker: @mutable Broker,
+    state: @mutable State,
+    version: i32,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> |channel|::Step
+    terminates?
+{
+    broker.result.tls_version = version;
+    let now: u64 = |channel|::now();
+    let retained: u64 = broker.end -| broker.start;
+    let result: |channel|::Step = match {
+        eof -> stop(|channel|::INVALID),
+        now >= deadline -> stop(|channel|::TIMEOUT),
+        broker.session.phase == |session|::Phase::Closed -> stop(|channel|::OK),
+        bytes.length == 0 -> drain::<State,
+        App>(broker, state, now, output), retained > 16384 || bytes.length > 16384 || broker.end > 32768 -> stop(|channel|::LIMIT),
+        _ -> {
+            compact(@mutable broker.bytes, broker.start, retained, 0);
+            broker.start = 0;
+            broker.end = retained + bytes.length;
+            match |slice|::copy_bytes_range(bytes, @mutable broker.bytes[..], 0, retained, bytes.length) {
+                true -> drain::<State,
+                App>(broker, state, now, output), false -> stop(|channel|::LIMIT)
+            }
+        }
+    };
+    result
+}
+
+machine compact(
+    bytes: @mutable [u8; 32768],
+    start: u64,
+    retained: u64,
+    byte_index: u64
+)
+    terminates by retained -| byte_index
+{
+    let source: u64 = start +| byte_index;
+    let copy: bool8 = start > 0 && byte_index < retained && source < 32768 && byte_index < 32768;
+    match copy && source < 32768 && byte_index < 32768 {
+        true -> {
+            bytes[byte_index] = bytes[source];
+        },
+        false -> {}
+    };
+    transition {
+        copy && byte_index < retained -> compact(bytes, start, retained, byte_index + 1),
+        _ -> {}
+    }
+}
+
+machine stop(
+    status: u8
+) -> |channel|::Step {
+    |channel|::Step { status: status, write: 0 }
+}
+
+machine send(
+    event: |session|::Event
+) -> |channel|::Step {
+    transition {
+        event.status == |session|::Status::Write && event.write > 0 -> |channel|::Step { status: |channel|::MORE, write: event.write },
+        event.status == |session|::Status::Denied -> stop(|channel|::REFUSED),
+        event.status == |session|::Status::TimedOut -> stop(|channel|::TIMEOUT),
+        event.status == |session|::Status::Space || event.status == |session|::Status::Capacity -> stop(|channel|::LIMIT),
+        _ -> stop(|channel|::INVALID)
+    }
+}
+
+machine drain<State, const App: Application<State>>(
+    broker: @mutable Broker,
+    state: @mutable State,
+    now: u64,
+    output: @mutable [u8]
+) -> |channel|::Step
+    terminates?
+{
+    let start: u64 = broker.start;
+    let end: u64 = broker.end;
+    let epoch: u64 = broker.session.epoch;
+    let result: |channel|::Step = match {
+        start > end || end > 32768 -> stop(|channel|::INVALID),
+        start == end -> command::<State,
+        App>(broker, state, now, output), _ -> {
+            let event: |session|::Event = |session|::receive(@mutable broker.session, epoch, now, @broker.bytes[start..end], output);
+            let next: u64 = start +| event.consumed;
+            let packet: |channel|::Step = match {
+                event.status == |session|::Status::Short && end - start < 16384 -> stop(|channel|::MORE),
+                event.status == |session|::Status::Short || event.consumed > 16384 -> stop(|channel|::LIMIT),
+                event.status != |session|::Status::Ready && event.status != |session|::Status::Write -> send(event),
+                next <= start || next > end -> stop(|channel|::INVALID),
+                event.deliver && !accept::<State, App>(state, @broker.bytes[start..next], event) -> stop(|channel|::CANCELLED),
+                _ -> {
+                    broker.start = next;
+                    match event.deliver {
+                        true -> {
+                            broker.result.received = broker.result.received +| 1;
+                        },
+                        false -> {}
+                    };
+                    match event.status == |session|::Status::Write {
+                        true -> send(event),
+                        false -> stop(REPEAT)
+                    }
+                }
+            };
+            packet
+        }
+    };
+    transition {
+        result.status == REPEAT -> drain::<State,
+        App>(broker, state, now, output), _ -> result
+    }
+}
+
+const REPEAT: u8 = 255;
+
+machine accept<State, const App: Application<State>>(
+    state: @mutable State,
+    bytes: @[u8],
+    event: |session|::Event
+) -> bool8 {
+    let start: u64 = event.packet.name_start;
+    let end: u64 = event.packet.name_end;
+    let payload: u64 = event.packet.payload;
+    let accepted: bool8 = start < end && end <= payload && payload <= bytes.length && App::accept(
+        state,
+        @bytes[start..end],
+        @bytes[payload..],
+        event.packet.qos
+    );
+    accepted
+}
+
+machine command<State, const App: Application<State>>(
+    broker: @mutable Broker,
+    state: @mutable State,
+    now: u64,
+    output: @mutable [u8]
+) -> |channel|::Step {
+    let epoch: u64 = broker.session.epoch;
+    let waiting: bool8 = broker.session.pending != 0 || broker.session.incoming != 0 || broker.session.ping_deadline != 0;
+    let result: |channel|::Step = match {
+        waiting -> stop(|channel|::MORE),
+        broker.session.input_length > 0 && !broker.session.subscribed ->
+            send(|session|::subscribe(@mutable broker.session, epoch, now, 1, broker.qos, false, output)),
+        broker.commands >= 1024 -> stop(|channel|::LIMIT),
+        _ -> {
+            mutable topic: [u8; 1024];
+            mutable payload: [u8; 7600];
+            broker.commands = broker.commands + 1;
+            let next: Command = App::next(state, @mutable topic[..], @mutable payload[..]);
+            match next {
+                Command::Cancel -> stop(|channel|::CANCELLED),
+                Command::Wait -> stop(|channel|::MORE),
+                Command::Ping -> send(|session|::poll(@mutable broker.session, epoch, now, true, output)),
+                Command::Disconnect -> send(|session|::disconnect(@mutable broker.session, epoch, now, output)),
+                Command::Publish { name_length, payload_length, qos } -> {
+                    let id: u16 = match qos == 0 {
+                        true -> 0,
+                        false -> (broker.commands as u16) +| 1
+                    };
+                    match {
+                        name_length == 0 || name_length > 1024 || payload_length > 7600 -> stop(|channel|::LIMIT),
+                        _ -> {
+                            let event: |session|::Event = |session|::publish(
+                                @mutable broker.session,
+                                epoch,
+                                now,
+                                @topic[..name_length],
+                                @payload[..payload_length],
+                                id,
+                                qos,
+                                output
+                            );
+                            match event.status == |session|::Status::Write {
+                                true -> {
+                                    broker.result.published = broker.result.published +| 1;
+                                },
+                                false -> {}
+                            };
+                            send(event)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
