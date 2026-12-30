@@ -1,0 +1,209 @@
+// All bindings share the packet report's clock per capture interface.
+// Keep one counter set per open bucket and one for untimed packets.
+// Late arrivals produce additive rows immediately.
+use command/services.omg;
+use views/timeline/clock.omg;
+use views/timeline/statistics.omg as service;
+use views/interval.omg as packets;
+use output.omg as out;
+use {network_statistics}/statistics.omg as stats;
+use {network_statistics}/interval.omg as bins;
+use {network_statistics}/width.omg;
+use {network_pcap}/record.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+public data Sample [copy] {
+    # 1 selected: bool8;
+    # 2 number: u64;
+    # 3 tcp: bool8;
+    # 4 events: u64;
+    # 5 controls: u64;
+}
+
+public data Totals [copy] {
+    # 1 frames: |stats|::Counts;
+    # 2 events: u64;
+    # 3 controls: u64;
+    # 4 event_packets: u64;
+    # 5 clients: u64;
+    # 6 tcp: u64;
+    # 7 first: u64;
+    # 8 last: u64;
+}
+
+data Bucket {
+    services: [Totals; |services|::CAPACITY];
+}
+
+public data Series {
+    buckets: [Bucket; 128];
+    omitted_events: u64;
+}
+
+machine count(
+    totals: @mutable Totals,
+    sample: Sample,
+    client: bool8,
+    frame: |record|::Record
+) {
+    |stats|::count(@mutable totals.frames, frame);
+    totals.events = totals.events +| sample.events;
+    totals.controls = totals.controls +| sample.controls;
+    match sample.events != 0 {
+        true -> {
+            totals.event_packets = totals.event_packets +| 1;
+        },
+        false -> {}
+    };
+    match client {
+        true -> {
+            totals.clients = totals.clients +| 1;
+        },
+        false -> {}
+    };
+    match sample.tcp {
+        true -> {
+            totals.tcp = totals.tcp +| 1;
+        },
+        false -> {}
+    };
+    match totals.first == 0 {
+        true -> {
+            totals.first = sample.number;
+        },
+        false -> {}
+    };
+    totals.last = sample.number;
+}
+
+public machine render(
+    line: @mutable |out|::Line,
+    binding: |services|::Service,
+    totals: @Totals,
+    row: |bins|::Row,
+    period: |width|::Width
+) {
+    mutable group: |bins|::Row = row;
+    group.counts = totals.frames;
+    |out|::begin(line, "service_interval");
+    |clock|::binding(line, binding);
+    |packets|::fields(line, group, period);
+    |out|::attribute(line, "first_packet", totals.first);
+    |out|::attribute(line, "last_packet", totals.last);
+    |out|::attribute(line, "client_packets", totals.clients);
+    |out|::attribute(line, "server_packets", totals.frames.packets -| totals.clients);
+    |out|::attribute(line, "tcp_packets", totals.tcp);
+    |out|::attribute(line, "udp_packets", totals.frames.packets -| totals.tcp);
+    |out|::attribute(line, "event_packets", totals.event_packets);
+    |out|::attribute(line, "events", totals.events);
+    |out|::attribute(line, "tcp_controls", totals.controls);
+    |out|::attribute(line, "application_events", totals.events -| totals.controls);
+    |out|::text(line, "}\n");
+}
+
+machine write(
+    line: @mutable |out|::Line,
+    binding: |services|::Service,
+    totals: @Totals,
+    row: |bins|::Row,
+    period: |width|::Width
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    render(line, binding, totals, row, period);
+    |out|::write_line(line)
+}
+
+machine flush(
+    line: @mutable |out|::Line,
+    bindings: @|services|::Bindings,
+    bucket: @mutable Bucket,
+    row: |bins|::Row,
+    period: |width|::Width,
+    service_index: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    terminates by |services|::CAPACITY -| service_index
+{
+    let written: bool8 = match {
+        service_index >= bindings.count || service_index >= |services|::CAPACITY || bucket.services[service_index].frames.packets == 0 -> true,
+        _ -> {
+            let complete: bool8 = write(line, bindings.services[service_index], @bucket.services[service_index], row, period);
+            bucket.services[service_index] = Totals { .. };
+            complete
+        }
+    };
+    transition {
+        !written -> false,
+        service_index >= bindings.count || service_index >= |services|::CAPACITY -> true,
+        _ -> flush(line, bindings, bucket, row, period, service_index + 1)
+    }
+}
+
+public machine observe(
+    series: @mutable Series,
+    clocks: @mutable |bins|::Series,
+    bindings: @|services|::Bindings,
+    choice: |services|::Match,
+    line: @mutable |out|::Line,
+    frame: |record|::Record,
+    device: u32,
+    sample: Sample
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let omitted: u64 = clocks.omitted;
+    let row: |bins|::Row = |bins|::observe(clocks, frame, device, sample.selected);
+    let ok: bool8 = match {
+        !sample.selected -> true,
+        omitted != clocks.omitted -> {
+            series.omitted_events = series.omitted_events +| sample.events;
+            true
+        },
+        row.late -> {
+            mutable single: Totals;
+            count(@mutable single, sample, choice.client, frame);
+            write(line, choice.service, @single, row, |bins|::width(clocks))
+        },
+        _ -> {
+            let clock_index: u64 = |bins|::observed_clock(clocks, frame, device);
+            let bucket_index: u64 = match frame.has_time {
+                true -> clock_index *| 2,
+                false -> (clock_index *| 2) +| 1
+            };
+            let binding_index: u64 = |service|::locate(bindings, choice.service, 0);
+            match {
+                bucket_index >= 128 || binding_index >= |services|::CAPACITY -> false,
+                row.counts.packets > 0 && !flush(line, bindings, @mutable series.buckets[bucket_index], row, |bins|::width(clocks), 0) -> false,
+                _ -> {
+                    count(@mutable series.buckets[bucket_index].services[binding_index], sample, choice.client, frame);
+                    true
+                }
+            }
+        }
+    };
+    ok
+}
+
+public machine finish(
+    series: @mutable Series,
+    clocks: @|bins|::Series,
+    bindings: @|services|::Bindings,
+    line: @mutable |out|::Line,
+    bucket_index: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    terminates by 128u64 -| bucket_index
+{
+    let end: bool8 = bucket_index >= 128 || bucket_index / 2 >= clocks.count;
+    let row: |bins|::Row = |bins|::remaining(clocks, bucket_index);
+    let written: bool8 = match end || bucket_index >= 128 || row.counts.packets == 0 {
+        true -> true,
+        false -> flush(line, bindings, @mutable series.buckets[bucket_index], row, |bins|::width(clocks), 0)
+    };
+    transition {
+        !written -> false,
+        end || bucket_index >= 128 -> true,
+        _ -> finish(series, clocks, bindings, line, bucket_index + 1)
+    }
+}

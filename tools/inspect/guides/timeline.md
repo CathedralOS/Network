@@ -110,6 +110,52 @@ a reply and FIN can yield two events. The sum of the service event
 counts matches `selected` in the final summary. Port ambiguity and
 untracked packets appear in that summary only.
 
+## Count services on a shared clock
+
+Use `--interval SECONDS` after the bindings to emit one
+`service_interval` row per nonempty service and interval. A frame
+can contribute bytes without completing an event.
+
+```sh
+gzip -dc examples/resources/dns/resources-4.pcap.gz |
+  build/inspect/inspect /dev/stdin --timeline dns:53,web:18184 --interval 0.125
+```
+
+All bindings share the clock anchored at the first timed capture packet
+on each interface and device, even before a service appears. The first
+DNS frame in this example falls in interval 43.
+
+| Index | Service | Frames | Frames with events | TCP controls | Application events |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 43 | DNS | 2 | 2 | 0 | 2 |
+| 44 | DNS | 6 | 4 | 2 | 2 |
+| 45 | DNS | 4 | 2 | 2 | 0 |
+| 46 | Web | 4 | 2 | 2 | 0 |
+| 47 | Web | 6 | 1 | 0 | 1 |
+
+`packets` counts matching frames, including ACKs. `event_packets` counts
+those with at least one event. `events` equals `tcp_controls` plus
+`application_events`, including DNS datagrams and individual QUIC long
+headers. A message followed by a FIN in the same frame contributes one
+packet and two events. `captured` and `original` are decimal strings in
+bytes. `first_packet` and `last_packet` retain the capture-order endpoints.
+
+Choose `--stats` for one total per service or `--interval` for buckets.
+Both accept `--flows` and `--where`. See [clock boundaries](intervals.md#read-an-interval-start)
+for exact starts, long gaps and the signed `index`. Add late rows to
+the corresponding service, port, section, interface, device and index.
+Untimed rows have null indices and starts.
+
+The reader keeps one open interval and one untimed group per binding
+on up to 64 clocks. The terminal summary shows `scanned`, selected
+`interval_packets`, `interval_late`, `interval_untimed` and counts of
+omitted packets and events. A missing clock or counter overflow makes
+`exhausted` nonzero and returns exit 4. The
+[streaming comparison](../../../tests/differential/service-intervals.mk)
+requires output before EOF and checks 14 fields per interval against
+TShark. A Linux x86-64 run with a 3 MiB stack used 2,964 KiB peak RSS
+for 32,768 PING commands spanning 257 intervals.
+
 ## Interpret ordering and limits
 
 `section`, `interface` and `packet` identify the original input.
@@ -142,5 +188,5 @@ waiting for a pipe. GNU time measured 3,380 KiB peak resident memory
 on the six-service capture and 21,172 KiB on the 4,097-flow test.
 These are single runs. More active decoders can touch more pages.
 
-Run `make -f tests/differential/Makefile service-statistics` for the
+Run `make -f tests/differential/Makefile service-statistics service-intervals` for the
 [guest and peer comparisons](../../../tests/differential/timeline.mk).
