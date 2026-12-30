@@ -7,6 +7,7 @@ PACKAGES = core/internet protocols/ethernet protocols/arp protocols/ipv4 protoco
            simulation/link tools/inspect
 PACKAGES += stack/reassembly
 PACKAGES += protocols/ndp stack/neighbor
+PACKAGES += analysis/conversations
 PACKAGES += stack/routing
 INTEGRATION = integrations/cathedral tests/replay
 CHECKS = $(addprefix check-,$(PACKAGES) $(INTEGRATION))
@@ -29,6 +30,14 @@ inspect:
 	cmp tests/replay/ttl.jsonl build/ttl.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl --where udp.src_port=53 </dev/null >build/answer.jsonl
 	tail -n 1 tests/replay/ttl.jsonl | cmp - build/answer.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --conversations </dev/null >build/conversations.jsonl
+	grep -Fq '"conversations":1,"skipped_packets":0,"limited_packets":0' build/conversations.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 </dev/null >build/provenance.jsonl
+	! grep -Fq '"hex"' build/provenance.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl
+	cmp tools/inspect/follow.jsonl build/follow.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 2 </dev/null 2>/dev/null ; test $$? = 8
+	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 18446744073709551616 </dev/null 2>/dev/null ; test $$? = 2
 
 loopback:
 	$(RUN) --build-dir build/loopback examples/loopback/build.omg </dev/null

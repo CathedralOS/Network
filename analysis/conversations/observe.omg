@@ -1,0 +1,233 @@
+// Passive accounting. A counter records wire observations, so retransmitted
+// bytes contribute to the total. It never represents application delivery.
+use {network_packet}/inspect.omg as packet;
+use {network_tcp}/wire.omg as tcp;
+
+public const CAPACITY: u64 = 128;
+public data Scope [copy] {
+    section: u64;
+    interface_id: u64;
+}
+
+public data Counts [copy] {
+    packets: u64;
+    captured: u64;
+    original: u64;
+    payload: u64;
+    truncated: u64;
+    syn: bool8;
+    initial: u32;
+    fin: bool8;
+}
+
+public data Conversation [copy] {
+    first: u64;
+    last: u64;
+    scope: Scope;
+    vlan_stack: u64;
+    version: u8;
+    protocol: u8;
+    a: |packet|::Endpoint;
+    b: |packet|::Endpoint;
+    forward: Counts;
+    reverse: Counts;
+    reset: bool8;
+    superseded: bool8;
+}
+
+public data Table {
+    entries: [Conversation; 128];
+    count: u64;
+    skipped: u64;
+    limited: u64;
+}
+
+public data Observation [copy] {
+    first: u64;
+    reverse: bool8;
+}
+
+machine same(
+    a: |packet|::Endpoint,
+    b: |packet|::Endpoint
+) -> bool8 {
+    a.high == b.high && a.low == b.low && a.port == b.port
+}
+
+machine direction(
+    c: Conversation,
+    scope: Scope,
+    vlan_stack: u64,
+    t: |packet|::Transport
+) -> u8 {
+    let here: bool8 = c.scope.section == scope.section && c.scope.interface_id == scope.interface_id && c.vlan_stack == vlan_stack && c.version == t.version
+        && c.protocol == t.protocol && !c.superseded;
+    let forward: bool8 = same(c.a, t.source) && same(c.b, t.destination);
+    let reverse: bool8 = same(c.b, t.source) && same(c.a, t.destination);
+    transition {
+        !here -> 0,
+        forward -> 1,
+        reverse -> 2,
+        _ -> 0
+    }
+}
+
+// An opening SYN with a new initial sequence can identify tuple reuse.
+// Keep exact retransmissions together and allow a SYN-ACK in the other
+// direction. No passive observer can disambiguate every midstream reuse.
+machine restart(
+    c: Conversation,
+    t: |packet|::Transport,
+    reverse: bool8
+) -> bool8 {
+    let side: Counts = match reverse {
+        true -> c.reverse,
+        false -> c.forward
+    };
+    let other: Counts = match reverse {
+        true -> c.forward,
+        false -> c.reverse
+    };
+    transition {
+        t.protocol != 6 || (t.flags & |tcp|::SYN) == 0 -> false,
+        c.reset || (c.forward.fin && c.reverse.fin) -> true,
+        side.syn -> side.initial != t.sequence,
+        other.syn && side.packets == 0 -> false,
+        _ -> true
+    }
+}
+
+machine count(
+    old: Counts,
+    r: @|packet|::Report
+) -> Counts {
+    mutable totals: Counts = old;
+    let t: |packet|::Transport = r.transport;
+    totals.packets = old.packets +| 1;
+    totals.captured = old.captured +| r.captured;
+    totals.original = old.original +| r.original;
+    totals.payload = old.payload +| (t.captured -| t.header);
+    match r.captured < r.original {
+        true -> {
+            totals.truncated = totals.truncated +| 1;
+        },
+        false -> {}
+    };
+    match (t.flags & |tcp|::SYN) != 0 {
+        true -> {
+            totals.syn = true;
+            totals.initial = t.sequence;
+        },
+        false -> {}
+    };
+    totals.fin = old.fin || (t.flags & |tcp|::FIN) != 0;
+    totals
+}
+
+public machine observe(
+    table: @mutable Table,
+    scope: Scope,
+    id: u64,
+    r: @|packet|::Report
+) -> Observation {
+    let t: |packet|::Transport = r.transport;
+    let n: u64 = table.count;
+    let result_row: Observation = match {
+        id == 0 || (t.protocol != 6 && t.protocol != 17) || t.declared < t.captured || t.offset > r.original || t.declared > r.original - t.offset -> {
+            table.skipped = table.skipped +| 1;
+            Observation { first: 0, reverse: false }
+        },
+        n > CAPACITY -> rejected(table),
+        _ -> find(table, scope, id, r, n)
+    };
+    result_row
+}
+
+machine rejected(
+    table: @mutable Table
+) -> Observation {
+    table.limited = table.limited +| 1;
+    Observation { first: 0, reverse: false }
+}
+
+machine find(
+    table: @mutable Table,
+    scope: Scope,
+    id: u64,
+    r: @|packet|::Report,
+    n: u64
+) -> Observation
+    requires n <= CAPACITY
+    terminates by n
+{
+    transition n == 0 {
+        true -> insert(table, scope, id, r),
+        false -> compare(table, scope, id, r, n)
+    }
+
+    machine compare(
+        table: @mutable Table,
+        scope: Scope,
+        id: u64,
+        r: @|packet|::Report,
+        n: u64
+    ) -> Observation
+        requires n > 0 && n <= CAPACITY
+        terminates by n
+    {
+        mutable c: Conversation = table.entries[n - 1];
+        let d: u8 = direction(c, scope, r.vlan_stack, r.transport);
+        let result_row: Observation = match {
+            d == 0 -> find(table, scope, id, r, n - 1),
+            restart(c, r.transport, d == 2) -> {
+                table.entries[n - 1].superseded = true;
+                insert(table, scope, id, r)
+            },
+            _ -> {
+                c.last = id;
+                match d == 2 {
+                    true -> {
+                        c.reverse = count(c.reverse, r);
+                    },
+                    false -> {
+                        c.forward = count(c.forward, r);
+                    }
+                };
+                c.reset = c.reset || (r.transport.flags & |tcp|::RST) != 0;
+                table.entries[n - 1] = c;
+                Observation { first: c.first, reverse: d == 2 }
+            }
+        };
+        result_row
+    }
+}
+
+machine insert(
+    table: @mutable Table,
+    scope: Scope,
+    id: u64,
+    r: @|packet|::Report
+) -> Observation {
+    let n: u64 = table.count;
+    let t: |packet|::Transport = r.transport;
+    let result_row: Observation = match {
+        n >= CAPACITY -> rejected(table),
+        _ -> {
+            mutable c: Conversation;
+            c.first = id;
+            c.last = id;
+            c.scope = scope;
+            c.vlan_stack = r.vlan_stack;
+            c.version = t.version;
+            c.protocol = t.protocol;
+            c.a = t.source;
+            c.b = t.destination;
+            c.forward = count(c.forward, r);
+            c.reset = (t.flags & |tcp|::RST) != 0;
+            table.entries[n] = c;
+            table.count = n + 1;
+            Observation { first: id, reverse: false }
+        }
+    };
+    result_row
+}
