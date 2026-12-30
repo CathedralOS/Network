@@ -3,8 +3,7 @@ SHELL := /bin/bash
 .ONESHELL:
 .DEFAULT_GOAL := replay
 .PHONY: prepare verify replay inspect-capture
-include $(NETWORK)/examples/resources/upload/capture.mk
-NETWORK ?= $(CURDIR)
+include $(dir $(lastword $(MAKEFILE_LIST)))capture.mk
 
 prepare:
 	@mkdir site
@@ -102,7 +101,7 @@ verify inspect-capture:
 	echo "PASS: $$mode IPv$$family Linux peer and broker evidence"
 
 replay:
-	@tool="$$NETWORK/build/inspect/inspect"
+	@tool=build/inspect/inspect
 	for family in 4 6; do
 	    for mode in upload retry conflict-put early; do
 	        out="build/put-$$mode-$$family"
