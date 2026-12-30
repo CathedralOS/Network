@@ -1,0 +1,69 @@
+# HTTP/3 over QUIC v1
+
+This optional Linux x86-64 package serves a single authenticated GET. Omega
+chooses the authority, runs the datagram loop, drives timeouts and validates
+the decoded response. Cloudflare quiche 0.30.2 supplies QUIC, HTTP/3, QPACK
+and TLS 1.3 through its BoringSSL backend. See the [application
+build](../../tests/http3/build.omg) for required services. No linked
+provider is needed for [response field tests](../../protocols/http/response_fields.omg).
+
+## Calling the client
+
+Pass an independent grant such as `https://fixture.test:35443`, a full
+ASCII URL, the four octets of the selected local interface and four octets
+of an authorized peer, an absolute PEM bundle path, a deadline interval
+in milliseconds (1–300000) and a body slice of up to 16 MiB. Only DNS
+names over HTTPS are supported. Prepare IDNA and authorize both the origin
+and the chosen address before entering the provider. Never accept trust
+settings, grants or interface choices from page content.
+
+The [URL package](../../protocols/url/) supplies the canonical origin,
+server name, port, authority and origin-form path. Enable peer verification
+and offer only h3. The additional PEM bundle extends provider defaults.
+It is **not** an exclusive trust store or a certificate pin. Use a trusted
+process environment, including the native library search paths. The host
+loads native code with process privileges.
+
+Only OK makes the HTTP status and first `length` bytes available. Check
+the status, including redirects or errors. Discard any partial writes on
+failure. HANDSHAKE reports a transport rejection before establishment and
+does not distinguish a certificate error from other QUIC failures.
+REFUSED precedes socket creation. TIMED_OUT covers the datagram exchange.
+The deadline cannot interrupt synchronous native calls or file access.
+
+Each call creates a new socket and connection. A pinned peer and disabled
+migration allow a single send destination. Readiness waits are bounded by
+the smaller of the QUIC timer and remaining budget. Connection and stream
+windows are capped at 1 MiB and 512 KiB. The profile accepts up to 32 KiB
+per decoded field section, names through 256 bytes and values through
+8192 bytes. It rejects trailers, duplicate lengths, malformed pseudo-fields
+and body-length mismatches. Body bytes retain any content coding. There
+is no header export, cookie or browser policy, automatic redirect, pool,
+0-RTT, connection migration, HTTP/2 fallback or IPv6 transport here.
+Opaque handles are private. Native structures use the Linux x86-64 layout
+in quiche.h, with 16-byte sockaddr_in, 32-byte receive info, 288-byte
+send info and 32-byte header descriptors. Treat an ABI upgrade as a
+reviewed dependency change.
+
+## Independent test
+
+Use Rust 1.88 or newer, a C/C++ toolchain, CMake, libclang, OpenSSL,
+the system CA bundle and gtlsserver from ngtcp2-server. From Network,
+prepare a private build of the exact C ABI. The upstream crate includes
+a locked dependency graph.
+
+```sh
+mkdir -p build/quiche
+curl --fail --location https://static.crates.io/crates/quiche/quiche-0.30.2.crate -o build/quiche/source.crate
+echo '33a0ad317bb10dfd300574a429f47c9b8e887fe26912721d86b0e0affe31b488  build/quiche/source.crate' | sha256sum -c - &&
+  tar -xf build/quiche/source.crate -C build/quiche
+(cd build/quiche/quiche-0.30.2 && cargo build --release --features ffi --locked --lib)
+LD_LIBRARY_PATH="$PWD/build/quiche/quiche-0.30.2/target/release" make -f tests/http3/Makefile
+make check-protocols/http
+```
+
+The fixture creates a temporary CA and leaf on loopback. Port 35443
+checks exact HTML, 404, wrong origin, name mismatch, missing trust, a
+32768-byte exact fit, one-byte overflow and a 1048584-byte transfer
+across both initial windows. Port 35444 drops every inbound datagram
+to exercise the 150 ms deadline. Each test has an external timeout.

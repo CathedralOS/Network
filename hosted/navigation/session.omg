@@ -1,0 +1,383 @@
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {network_hosted_http}/fetch.omg;
+use {network_hosted_psl}/site.omg;
+use {network_hosted_idna}/idna.omg;
+use {network_url}/target.omg as url;
+use {network_http}/syntax.omg;
+use {network_cookies}/cookie.omg;
+use {network_cookies}/jar.omg;
+use {network_cache}/cache.omg;
+use {omega}/language/core/collections/slice.omg;
+use {system}/time/time.omg;
+
+public const OK: u8 = 1;
+public const REFUSED: u8 = 2;
+public const FAILED: u8 = 3;
+public const LIMIT: u8 = 4;
+public const REDIRECT: u8 = 5;
+public const INVALID: u8 = 6;
+
+public data Session {
+    partition: u64;
+    trust_path: [u8; 4096];
+    trust_length: u64;
+    origin: [u8; 267];
+    origin_length: u64;
+    cookies: [|cookie|::Cookie; 16];
+    entry: |cache|::Entry;
+    generation: u64;
+    bytes: [u8; 65536];
+    length: u64;
+    media: |fetch|::Header;
+    prior: [u8; 8192];
+    prior_length: u64;
+    last: u64;
+}
+
+public data Page {
+    outcome: u8;
+    status: u32;
+    hops: u64;
+    sent: u64;
+    accepted: u64;
+    ignored: u64;
+    hit: bool8;
+    validated: bool8;
+    length: u64;
+    media: |fetch|::Header;
+    target: |url|::Target;
+}
+
+// A partition identifies one profile and trust configuration. Always
+// start with fresh state after revocation, login change or trust change.
+public machine get(
+    s: @mutable Session,
+    partition: u64,
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    reload: bool8,
+    out: @mutable [u8]
+) -> Page
+    blocks?
+{
+    mutable page: Page;
+    page.target = |idna|::prepare(address);
+    let trust: u64 = s.trust_length;
+    let allowed: bool8 = partition != 0 && ca.length < 4096 && (ca.length == 0 || ca[0] == 47) && |obs|::no_nul(ca) && (s.partition == 0 || (s.partition == partition
+        && trust <= 4096 && |slice|::bytes_equal(ca, @s.trust_path[..trust])));
+    page.outcome = match allowed {
+        false -> REFUSED,
+        true -> blocks? follow(s, partition, grant, ca, reload, out, @mutable page, 5)
+    };
+    page
+}
+
+machine follow(
+    s: @mutable Session,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    reload: bool8,
+    out: @mutable [u8],
+    page: @mutable Page,
+    remaining: u64
+) -> u8
+    blocks?
+    terminates by remaining
+{
+    let t: |url|::Target = page.target;
+    let n: u64 = t.origin_length;
+    let saved: u64 = s.origin_length;
+    let valid: bool8 = t.status == |url|::OK && t.tls && n > 0 && n <= 267 && |slice|::bytes_equal(grant, @t.origin[..n]) && (s.partition == 0
+        || (saved <= 267 && |slice|::bytes_equal(grant, @s.origin[..saved])));
+    let result: u8 = match valid {
+        false -> REFUSED,
+        true -> {
+            let copied: bool8 = |slice|::copy_bytes_range(ca, @mutable s.trust_path[..], 0, 0, ca.length);
+            s.trust_length = ca.length;
+            s.partition = partition;
+            s.origin = t.origin;
+            s.origin_length = n;
+            match copied {
+                true -> blocks? visit(s, @t, grant, ca, reload, out, page),
+                false -> REFUSED
+            }
+        }
+    };
+    transition {
+        result != REDIRECT -> result,
+        remaining == 0 -> LIMIT,
+        _ -> blocks? follow(s, partition, grant, ca, reload, out, page, remaining - 1)
+    }
+}
+
+machine now(
+) -> u64 {
+    let clock: |time|::SystemTime = |time|::system_time_now();
+    transition clock.seconds_since_unix_epoch > 0 {
+        true -> clock.seconds_since_unix_epoch as u64,
+        false -> 0
+    }
+}
+
+machine visit(
+    s: @mutable Session,
+    t: @|url|::Target,
+    grant: @[u8],
+    ca: @[u8],
+    reload: bool8,
+    out: @mutable [u8],
+    page: @mutable Page
+) -> u8
+    blocks?
+{
+    mutable context: |cookie|::Context;
+    context.partition = s.partition;
+    context.now = now();
+    context.credentials = |cookie|::SAME_ORIGIN;
+    context.same_origin = true;
+    context.same_site = true;
+    context.navigation = true;
+    context.safe_method = true;
+    context.registrable = |site|::registrable(t);
+    let result: u8 = match {
+        context.now == 0 || context.now < s.last -> FAILED,
+        _ -> {
+            s.last = context.now;
+            mutable selected: [u8; 4096];
+            let cookies: |jar|::Result = |jar|::header(@mutable s.cookies[..], t, @context, @mutable selected[..]);
+            match cookies.status == |jar|::OK && cookies.length <= 4096 {
+                true -> {
+                    page.sent = page.sent +| cookies.count;
+                    blocks? load(s, t, grant, ca, reload, @mutable context, @selected[..cookies.length], out, page)
+                },
+                false -> LIMIT
+            }
+        }
+    };
+    result
+}
+
+// One representation slot. Credential-bearing requests and responses
+// selecting on Vary bypass this profile. No stale-on-error fallback.
+machine load(
+    s: @mutable Session,
+    t: @|url|::Target,
+    grant: @[u8],
+    ca: @[u8],
+    reload: bool8,
+    context: @mutable |cookie|::Context,
+    selected: @[u8],
+    out: @mutable [u8],
+    page: @mutable Page
+) -> u8
+    blocks?
+{
+    let request: |cache|::Request = |cache|::Request {
+        partition: s.partition,
+        now: context.now,
+        reload: reload,
+        no_store: selected.length != 0,
+        ..
+    };
+    let n: u64 = s.prior_length;
+    let decision: |cache|::Decision = match n <= 8192 {
+        true -> |cache|::lookup(@s.entry, t, @request, @s.prior[..n]),
+        false -> |cache|::Decision { status: |cache|::INVALID, .. }
+    };
+    let size: u64 = decision.validator.length;
+    let p: u64 = t.path_length;
+    let code: u8 = match {
+        decision.status == |cache|::FRESH -> cached(s, out, page, false),
+        decision.status == |cache|::UNSATISFIED || decision.status == |cache|::INVALID -> INVALID,
+        p > 4096 || size > 256 -> INVALID,
+        _ -> {
+            mutable fields: |fetch|::Fields;
+            let response: |fetch|::Response = blocks? |fetch|::exchange(
+                grant,
+                grant,
+                @t.path[..p],
+                ca,
+                5,
+                selected,
+                @decision.validator.bytes[..size],
+                decision.etag,
+                @mutable fields,
+                out
+            );
+            context.now = now();
+            match {
+                context.now < s.last -> FAILED,
+                response.outcome == |fetch|::LIMIT -> LIMIT,
+                response.outcome != |fetch|::OK -> FAILED,
+                _ -> {
+                    s.last = context.now;
+                    received(s, t, @request, @decision, context, @response, @fields, out, page)
+                }
+            }
+        }
+    };
+    code
+}
+
+machine cached(
+    s: @Session,
+    out: @mutable [u8],
+    page: @mutable Page,
+    validated: bool8
+) -> u8 {
+    let copied: bool8 = |slice|::copy_bytes_range(@s.bytes[..], out, 0, 0, s.length);
+    page.length = s.length;
+    page.status = 200;
+    page.media = s.media;
+    page.hit = true;
+    page.validated = validated;
+    transition copied {
+        true -> OK,
+        false -> LIMIT
+    }
+}
+
+machine received(
+    s: @mutable Session,
+    t: @|url|::Target,
+    request: @|cache|::Request,
+    decision: @|cache|::Decision,
+    context: @|cookie|::Context,
+    response: @|fetch|::Response,
+    fields: @|fetch|::Fields,
+    out: @mutable [u8],
+    page: @mutable Page
+) -> u8 {
+    let status: u32 = response.status;
+    page.status = status;
+    let loc: u64 = response.location.length;
+    let redirected: bool8 = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+    mutable counts: Seen;
+    accept(s, t, context, @fields.response, page, @mutable counts, 0);
+    let n: u64 = fields.response.length;
+    let prior: u64 = s.prior_length;
+    let result: u8 = match {
+        counts.types > 1 || counts.locations > 1 -> INVALID,
+        redirected && loc > 0 && loc <= 2048 -> {
+            page.target = |idna|::redirect(t, @response.location.bytes[..loc]);
+            page.hops = page.hops +| 1;
+            REDIRECT
+        },
+        redirected -> INVALID,
+        status == 304 && prior <= 8192 && n <= 16384 && counts.types == 0 -> {
+            let reply: |cache|::Reply = |cache|::Reply { status: 304, sent: request.now, received: context.now, .. };
+            let accepted: bool8 = |cache|::revalidate(@mutable s.entry, t, request, @s.prior[..prior], decision, @reply, @fields.response.bytes[..n]);
+            match accepted {
+                true -> cached(s, out, page, true),
+                false -> INVALID
+            }
+        },
+        status == 304 -> INVALID,
+        _ -> {
+            page.media = response.content_type;
+            page.length = response.length;
+            match status == 200 {
+                true -> save(s, t, request, context.now, fields, page, out),
+                false -> {}
+            };
+            OK
+        }
+    };
+    result
+}
+
+data Seen {
+    types: u64;
+    locations: u64;
+}
+
+machine accept(
+    s: @mutable Session,
+    t: @|url|::Target,
+    context: @|cookie|::Context,
+    block: @|fetch|::Block,
+    page: @mutable Page,
+    counts: @mutable Seen,
+    i: u64
+)
+    requires i <= 64
+    terminates by 64u64 - i
+{
+    match i < 64 && i < block.count {
+        true -> {
+            let f: |fetch|::Field = block.fields[i];
+            match {
+                |syntax|::same(@block.bytes[..], f.start, f.name_end, "content-type", true) -> {
+                    counts.types = counts.types +| 1;
+                },
+                |syntax|::same(@block.bytes[..], f.start, f.name_end, "location", true) -> {
+                    counts.locations = counts.locations +| 1;
+                },
+                f.value_start <= f.end && f.end <= 16384 && |syntax|::same(@block.bytes[..], f.start, f.name_end, "set-cookie", true) -> {
+                    let result: u8 = |jar|::store(@mutable s.cookies[..], t, context, @block.bytes[f.value_start..f.end]);
+                    match result == |jar|::REFUSED || result == |jar|::LIMIT {
+                        true -> {
+                            page.ignored = page.ignored +| 1;
+                        },
+                        false -> {
+                            page.accepted = page.accepted +| 1;
+                            s.entry.body = 0;
+                        }
+                    };
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        i == 64 || i >= block.count -> {},
+        _ -> accept(s, t, context, block, page, counts, i + 1)
+    }
+}
+
+machine save(
+    s: @mutable Session,
+    t: @|url|::Target,
+    request: @|cache|::Request,
+    received_at: u64,
+    fields: @|fetch|::Fields,
+    page: @Page,
+    out: @[u8]
+) {
+    s.entry.body = 0;
+    let nr: u64 = fields.request.length;
+    let ns: u64 = fields.response.length;
+    match !request.no_store && nr <= 8192 && ns <= 8192 && page.length <= 65536 && s.generation < 0xffffffffffffffff {
+        true -> {
+            s.generation = s.generation + 1;
+            let reply: |cache|::Reply = |cache|::Reply {
+                status: 200,
+                sent: request.now,
+                received: received_at,
+                body: s.generation
+            };
+            let saved: bool8 = |cache|::store(@mutable s.entry, t, request, @fields.request.bytes[..nr], @reply, @fields.response.bytes[..ns]);
+            let copied: bool8 = saved && s.entry.key.count == 0 && |slice|::copy_bytes_range(out, @mutable s.bytes[..], 0, 0, page.length) && |slice|::copy_bytes_range(
+                @fields.request.bytes[..],
+                @mutable s.prior[..],
+                0,
+                0,
+                nr
+            );
+            match copied {
+                true -> {
+                    s.length = page.length;
+                    s.prior_length = nr;
+                    s.media = page.media;
+                },
+                false -> {
+                    s.entry.body = 0;
+                }
+            };
+        },
+        false -> {}
+    };
+}

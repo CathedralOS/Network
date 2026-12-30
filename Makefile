@@ -7,8 +7,10 @@ PACKAGES = core/internet protocols/ethernet protocols/arp protocols/ipv4 protoco
            simulation/link tools/inspect
 PACKAGES += stack/reassembly stack/pmtu
 PACKAGES += protocols/ndp stack/neighbor
+PACKAGES += protocols/stun clients/stun
 PACKAGES += analysis/conversations
 PACKAGES += clients/cookies
+PACKAGES += analysis/streams
 PACKAGES += stack/routing
 PACKAGES += endpoints/tcp_window
 PACKAGES += protocols/url
@@ -44,6 +46,11 @@ inspect:
 	! grep -Fq '"hex"' build/provenance.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl
 	cmp tools/inspect/follow.jsonl build/follow.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/application.pcap --follow 1 --http </dev/null >build/http-stream.jsonl
+	grep -Fq '"method":"GET"' build/http-stream.jsonl
+	grep -Fq '"opcode":1,"masked":true' build/http-stream.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/application.pcap --follow 9 --tls </dev/null >build/tls-stream.jsonl
+	grep -Fq '"start_packet":12,"end_packet":13,"header":5,"payload":3,"content_type":23' build/tls-stream.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/fragments.pcapng --reassemble </dev/null >build/fragments.jsonl
 	cmp tools/inspect/fragments.jsonl build/fragments.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --tree --where "dns.answer.ttl >= 300" </dev/null >build/tree.jsonl

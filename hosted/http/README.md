@@ -97,3 +97,15 @@ original compressed HTTP/2 representation. The synchronous APIs enforce
 value, in addition to the special Location and Content-Type limits.
 On refusal or failure discard all fields and body bytes, including
 previously written prefixes. Batch jobs have separate metadata limits.
+
+## Typed cross-origin transport
+
+`dispatch` is the low-level operation behind `exchange` and the
+[hosted CORS client](../cors). Its Cross record adds fixed Origin,
+Accept, Accept-Language and X-Requested-With fields to GET. A preflight
+record selects OPTIONS, requires an Origin, supplies
+Access-Control-Request-Method GET and optional preflight names, and
+refuses cookies, validators and author fields. It cannot select any other
+method. This is a trusted transport primitive. The CORS client enforces
+the browser policy, origin derivation and independent OPTIONS permission.
+Never expose dispatch directly to web content.

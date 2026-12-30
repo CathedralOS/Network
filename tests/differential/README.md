@@ -64,3 +64,9 @@ VLAN, IP, TCP and UDP use header spans. ARP, DHCP, DNS and ICMP use complete
 observed spans. The check also validates containment, parent links and exact
 field ownership and compares all original packet fields to the flat output.
 The generated `.raw` files include the synthetic frame bytes.
+
+The [application check](application.jq) compares eight HTTP, WebSocket and
+TLS units across two explicitly selected TCP conversations. The synthetic
+fixture splits the HTTP request and first TLS record across segments. The
+check compares completion packet, HTTP method and response status, frame
+opcodes, content types and payload lengths.
