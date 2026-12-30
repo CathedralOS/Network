@@ -114,6 +114,12 @@ the port. Zero selects all ports. If `--flows N` fills, check `untracked`
 and expect exit 4 even if the summary is present. A truncated capture
 can produce complete observations without a summary.
 
+With `--tcp --expert --protobuf`, each emitted Observation has one or
+more `findings` (field 11). Read the stable Code and Severity enums.
+The summary includes `diagnostics` (field 7) even for an empty result.
+Check that `notes + warnings` matches the number of findings and
+`omitted` is zero. See [the filtered example](tcp.md#diagnose-tcp-conversations).
+
 ## Conversations
 
 Generate bindings from [conversations.proto](../conversations.proto).

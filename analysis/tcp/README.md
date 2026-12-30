@@ -312,3 +312,12 @@ the cumulative ACK after at least two duplicate ACKs, strictly less than
 20 ms after the latest one. The delay needs nondecreasing timestamps on
 the same resolution and offset. The ACK frame survives uncertain timing.
 See the [trace and filter example](../../tools/inspect/guides/tcp.md#find-repeated-payload-and-inspect-the-peer-ack).
+
+## Diagnose one observation
+
+Pass the segment, feedback, coverage, stall and repeat results for the
+same frame to [diagnosis.diagnose](diagnosis.omg). The result collects
+all applicable findings before display selection. Each carries a numbered
+code and severity. Keep the observations alongside it for the packet
+references, coverage counts, timing and options. This function has no
+history of its own. See [the inspector workflow](../../tools/inspect/guides/tcp.md#diagnose-tcp-conversations).

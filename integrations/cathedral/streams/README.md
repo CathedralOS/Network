@@ -80,6 +80,9 @@ a live example with both applications waiting simultaneously.
 
 ## Connected UDP
 
+The [guest applications](../../../examples/streams/datagrams/) resolve
+DNS records and check datagram boundaries on two independent channels.
+
 The provider calls `attach_datagram` with the same channel, permit
 and deadline as `attach`. A single OPEN fixes the local and peer
 addresses and ports. The next OPEN advances the local port. A fresh

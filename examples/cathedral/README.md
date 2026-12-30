@@ -16,6 +16,7 @@ from **this checkout** without changing their implementations.
 | Fetch several resources on a persistent HTTP connection | [Guest HTTP client](../resources/) follows a manifest and measures each task's CPU and memory |
 | Discover linked resources in two documents | [Chromatic gallery](../gallery/) validates links and holds a TCP window closed while another task keeps fetching |
 | Follow a redirect or inspect a refused hop | [Guest redirect chains](../gallery/redirects/) include the exact request paths and independent guide progress |
+| Use a connected UDP socket from a guest task | [Datagram clients](../streams/datagrams/) check DNS answers, empty messages, source restrictions and queue limits |
 | Accept Linux clients on a private TAP | [Listening guest](../listening/) verifies concurrent streams, revocation, slot reuse and reset |
 | Wait for two resources | [Concurrent guest](../concurrent/) verifies one reply while the other socket is pending |
 | Recover from a truncated DNS answer | [One TCP retry](../resources/dns/) reuses the permitted peer and verifies the entire record before HTTP |
@@ -93,6 +94,7 @@ make -f examples/cathedral/Makefile check GUEST=sharing IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=listening IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams ACCEPT=1 IP_VERSION=6
+make -f examples/cathedral/Makefile check GUEST=streams DATAGRAM=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources IP_VERSION=6
 make inspect
 make -f examples/cathedral/Makefile replay

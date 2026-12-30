@@ -54,8 +54,8 @@ let stored: |event|::Value = |schema|::get(@fields, id);
   ID to get a byte value.
 * Existing zero-initialized locals and literals with a `..` tail work
   unchanged. Exhaustive literals need `Detail.extended` (zero for byte IDs)
-  and `Fields.additional` (zero-initialized). The latter adds 384 bytes per
-  event on x86-64 for the 42 additional fields. Code reading compiled
+  and `Fields.additional` (zero-initialized). The latter adds 400 bytes per
+  event on x86-64 for the 44 additional fields. Code reading compiled
   `Term.observed` or `reference.Operand.observed` directly should use
   `u16` locals.
 
@@ -516,6 +516,14 @@ and path. Supply an empty slice for a missing value. Bare names test
 presence. Equality and inequality compare the complete value. Missing
 fields fail either comparison. Host and SNI fold ASCII letters. Paths
 compare exact bytes, including percent escapes.
+
+For HTTP/1.1, supply the current request values on request rows and
+the linked request values on response rows. `event_schema.visible`
+keeps `http.host` and `http.request.uri.path` off response rows. The
+response-only fields `http.response.request_host` and
+`http.response.request_path` require both `http.response` and
+`http.request_in`. Keep their bytes outside `Fields`. See the
+[opt-in matching example](../../tools/inspect/guides/events.md#match-responses-by-request-host-and-path).
 
 Use double quotes to include logical operators or parentheses, for example
 `http.request.uri.path=="/p(x)&&q"`. Write a byte as `\xHH` with two
