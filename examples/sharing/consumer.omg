@@ -1,0 +1,167 @@
+use {runtime}/kernel.omg;
+use {runtime}/time.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {net}/channel.omg;
+use {packets}/page.omg;
+use {guest_control}/credit.omg;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_fetch}/client.omg;
+use {omega}/language/core/collections/slice.omg;
+
+data Request {
+    channel: |ipc|::Channel;
+    tag: u64;
+    end: u64;
+    response: |client|::Response;
+    expected: u64;
+}
+
+public machine read(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    tag: u64,
+    end: u64
+) -> u64
+    blocks?
+{
+    mutable request: Request = Request { channel: channel, tag: tag, end: end, .. };
+    let done: bool8 = signal(gate, @request, |credit|::START) && (blocks? consume(gate, @mutable request, 64));
+    transition done {
+        true -> request.expected,
+        false -> |credit|::FAILED
+    }
+}
+
+machine signal(
+    gate: @|kernel|::Gate,
+    request: @Request,
+    action: u64
+) -> bool8 {
+    let words: [u64; 8] = |credit|::record(request.tag, action, request.response.size, request.response.pages);
+    |kernel|::Kernel::send(gate, request.channel.sender, @words, 64) == 64
+}
+
+machine consume(
+    gate: @|kernel|::Gate,
+    request: @mutable Request,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    mutable page: |channel|::Message;
+    let read: bool8 = blocks? |page|::take_until(gate, request.channel.receiver, request.tag, request.end, @mutable page);
+    let size: u64 = page.size;
+    let parsed: |client|::Step = match read && size > 0 && size <= 1200 {
+        true -> |client|::feed(@mutable request.response, @page.bytes[..size]),
+        false -> |client|::Step::Failed
+    };
+    let valid: bool8 = !(parsed in |client|::Step::Failed);
+    let delayed: bool8 = valid && request.tag == 1 && request.response.pages == 1;
+    let ready: bool8 = valid && (!delayed || (blocks? hold(gate, request)));
+    let pending: bool8 = request.expected == 0;
+    let accepted: bool8 = ready && (!pending || signal(gate, request, |credit|::ACK));
+    transition {
+        !accepted -> false,
+        request.expected == |credit|::DISCONNECTED -> true,
+        !pending -> blocks? finish(gate, request),
+        parsed in |client|::Step::Complete -> blocks? verify(gate, request),
+        fuel <= 1 -> false,
+        _ -> blocks? consume(gate, request, fuel - 1)
+    }
+}
+
+// Only the slow fixture consumer interprets the first body byte. This
+// can only stop or delay its own request. The provider never parses it.
+machine hold(
+    gate: @|kernel|::Gate,
+    request: @mutable Request
+) -> bool8
+    blocks?
+{
+    let start: u64 = request.response.body_start;
+    let mode: u8 = match start > 0 && start < request.response.size && start < 8448 {
+        true -> request.response.bytes[start],
+        false -> 0
+    };
+    let delay: u64 = match {
+        mode == 116 -> 650,
+        mode == 100 -> 70,
+        _ -> 350
+    };
+    let resume: u64 = |clock|::ticks(gate) +| delay;
+    |clock|::report(gate, "Network reader withholding first page credit\n");
+    _ = blocks? |time|::park_until(gate, resume);
+    let ok: bool8 = match {
+        |clock|::ticks(gate) < resume || resume >= request.end -> false,
+        mode == 115 -> {
+            |clock|::report(gate, "Network reader resumed\n");
+            true
+        },
+        mode == 99 -> {
+            request.expected = |credit|::CANCELLED;
+            signal(gate, request, |credit|::CANCEL)
+        },
+        mode == 116 -> {
+            request.expected = |credit|::EXPIRED;
+            true
+        },
+        mode == 100 -> {
+            request.expected = |credit|::DISCONNECTED;
+            |ipc|::close(gate, |ipc|::Channel { receiver: request.channel.receiver, sender: request.channel.sender }) == 0
+        },
+        mode == 120 -> {
+            request.expected = |credit|::REJECTED;
+            let stale: [u64; 8] = |credit|::record(request.tag, |credit|::ACK, 0, 0);
+            |kernel|::Kernel::send(gate, request.channel.sender, @stale, 64) == 64
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine verify(
+    gate: @|kernel|::Gate,
+    request: @mutable Request
+) -> bool8
+    blocks?
+{
+    request.expected = |credit|::CLOSED;
+    let start: u64 = request.response.body_start;
+    let end: u64 = request.response.size;
+    let valid: bool8 = request.response.status == 200 && |client|::content_type(@request.response, "text/plain") && start <= end && end <= 8448
+        && match request.tag == 1 {
+        true -> end - start == 8192 && all_s(@request.response.bytes[start..end], 0),
+        false -> |slice|::bytes_equal(@request.response.bytes[start..end], "pong")
+    };
+    valid && (blocks? finish(gate, request))
+
+    machine all_s(
+        bytes: @[u8],
+        offset: u64
+    ) -> bool8
+        requires offset <= bytes.length
+        terminates by bytes.length - offset
+    {
+        transition {
+            offset == bytes.length -> true,
+            bytes[offset] != 115 -> false,
+            _ -> all_s(bytes, offset + 1)
+        }
+    }
+}
+
+machine finish(
+    gate: @|kernel|::Gate,
+    request: @Request
+) -> bool8
+    blocks?
+{
+    mutable words: [u64; 8];
+    let status: u64 = blocks? |kernel|::Kernel::ipc_receive_until(gate, request.channel.receiver, @mutable words, request.end);
+    status == 64 && words[1] == request.expected && |credit|::matches(@words, request.tag, request.response.size, request.response.pages) && signal(
+        gate,
+        request,
+        |credit|::FINISHED
+    ) && (blocks? |kernel|::Kernel::ipc_receive_until(gate, request.channel.receiver, @mutable words, request.end)) == |kernel|::PEER_CLOSED
+}

@@ -9,8 +9,8 @@ NETWORK := $(CURDIR)
 SAMPLE := examples/cathedral
 GUEST ?= cathedral
 CHROMATIC_REV := 7ac471bea50a08e12631ebc7dc66afb68a756626250dd72df65a624a455e0213
-ifeq ($(filter cathedral concurrent chromatic events,$(GUEST)),)
-$(error Expected GUEST=cathedral, GUEST=chromatic, GUEST=concurrent or GUEST=events)
+ifeq ($(filter cathedral concurrent chromatic events sharing,$(GUEST)),)
+$(error Expected GUEST=cathedral, GUEST=chromatic, GUEST=concurrent, GUEST=sharing or GUEST=events)
 endif
 ifneq ($(words $(GUEST)),1)
 $(error Select exactly one guest)
@@ -33,6 +33,9 @@ check:
 	git -C "$(CATHEDRAL)" archive HEAD -- source/platform/{contracts/{network,reference},drivers/virtio-net,libraries/{network,user-runtime},services/network} | tar -xC "$$tmp"
 	$(stage_archive)
 	timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/questions" "$$tmp/source/distribution/lab/network/Network/examples/cathedral/service/build.omg" </dev/null
+	if test "$(GUEST)" = sharing; then
+	    timeout 120 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/credit" "$$tmp/$(PACKAGE)/control/build.omg" </dev/null
+	fi
 	timeout 180 "$(OMEGA)" --check --verify --target linux_x86_64 "$$tmp/$(PACKAGE)/build.omg" </dev/null
 
 stage:
@@ -75,10 +78,14 @@ stage:
 	    cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
 	done
 	sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{examples/cathedral,examples/cathedral/service,integrations/cathedral}/build.omg
-	if test "$(GUEST)" = concurrent; then
-	    mkdir -p "$$stage/examples/concurrent"
-	    cp "$$NETWORK/examples/concurrent/"*.omg "$$stage/examples/concurrent/"
-	    sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage/examples/concurrent/build.omg"
+	if test "$(GUEST)" = concurrent || test "$(GUEST)" = sharing; then
+	    if test "$(GUEST)" = sharing; then
+	        mkdir -p "$$stage/examples/sharing/control"
+	        cp "$$NETWORK/examples/sharing/control/"*.omg "$$stage/examples/sharing/control/"
+	    fi
+	    mkdir -p "$$stage/examples/$(GUEST)"
+	    cp "$$NETWORK/examples/$(GUEST)/"*.omg "$$stage/examples/$(GUEST)/"
+	    sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage/examples/$(GUEST)/build.omg"
 	fi
 	if test "$(GUEST)" = events; then
 	    for d in clients/eventsource protocols/sse examples/events examples/events/subscription; do

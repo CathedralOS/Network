@@ -24,6 +24,7 @@ smoke:
 	fi
 	if test "$(GUEST)" != cathedral; then
 	    if test "$(GUEST)" = events; then modes=(allowed refused media unsafe)
+	    elif test "$(GUEST)" = sharing; then modes=(allowed refused cancelled expired stale disconnected)
 	    elif test "$(GUEST)" = concurrent; then
 	        modes+=(stalled dropped)
 	        command -v iptables >/dev/null
@@ -54,7 +55,9 @@ smoke:
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/adapter-test source/distribution/lab/network/Network/integrations/cathedral/build.omg </dev/null
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/sockets-test source/distribution/lab/network/Network/stack/sockets/build.omg </dev/null
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/question-tests source/distribution/lab/network/Network/examples/cathedral/service/build.omg </dev/null
-	if test "$(GUEST)" = events; then
+	if test "$(GUEST)" = sharing; then
+	    timeout 120 "$$OMEGA_BIN" build --compare-tests --build-dir build/credit-tests "$(PACKAGE)/control/build.omg" </dev/null
+	elif test "$(GUEST)" = events; then
 	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/event-tests "$(PACKAGE)/subscription/build.omg" </dev/null
 	elif test "$(GUEST)" = chromatic; then
 	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/url-tests "$(PACKAGE)/navigation/build.omg" </dev/null
@@ -89,7 +92,11 @@ smoke:
 	find source/distribution/lab/network/Network -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >"$$dir/staged.sha256"
 	cp "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe" "$$dir/esp/EFI/BOOT/BOOTX64.EFI"
 	{
-	    cat "$$NETWORK/examples/cathedral/bundle.env"
+	    if test "$(GUEST)" = sharing; then
+	        cat "$$NETWORK/examples/sharing/bundle.env"
+	        printf 'CATHEDRAL_LAUNCH_1_ELF=%s\n' "$$img"
+	    else cat "$$NETWORK/examples/cathedral/bundle.env"
+	    fi
 	    printf 'CATHEDRAL_INIT_ELF=%s\nCATHEDRAL_LAUNCH_0_ELF=%s\n' "$$img" "$$img"
 	} >"$$dir/bundle.env"
 	bundle="$$LAB/Cathedral-tools/build/prior/bundle/omega-program"
@@ -182,7 +189,9 @@ smoke:
 	        test "$$(grep -ac 'Network DNS question retransmitted' serial.log)" = "$$((expected == 3 ? 2 : 1))";;
 	    *) if grep -aq 'Network DNS question retransmitted' serial.log; then exit 1; fi;;
 	esac
-	if test "$(GUEST)" = concurrent; then
+	if test "$(GUEST)" = sharing; then
+	    : # Verified by examples/sharing/peer.mk after boot.
+	elif test "$(GUEST)" = concurrent; then
 	    if test "$$MODE" = dropped; then iptables -nvxL INPUT >dropped-drops.log; fi
 	elif test "$$MODE" = silent; then
 	    grep -aq 'Network DNS deadline reached and socket released' serial.log
@@ -273,6 +282,7 @@ smoke:
 	timeout 10 "$$NETWORK/build/inspect/inspect" refused.pcap --where tcp </dev/null >denied.jsonl
 	test ! -s denied.jsonl
 	if test "$(GUEST)" = events; then echo "PASS: incremental SSE, resumed twice and stopped on 204 (0), rejected DNS (12), duplicate type and unsafe ID (15)"
+	elif test "$(GUEST)" = sharing; then echo "PASS: independent guest readers, DNS refusal, cancellation, credit deadline stale ACK and disconnect"
 	elif test "$(GUEST)" = concurrent; then echo "PASS: concurrent HTTP under loss (0), rejected DNS (12), bad body (14), cancelled slow transfer (16)"
 	else echo "PASS: verified HTTP (0), rejected DNS (12), rejected body (14)"
 	fi
