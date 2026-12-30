@@ -70,3 +70,23 @@ most 4096 retries after the first attempt. The deadline applies to
 local IPC as well as retries. Only a complete, accepted response
 permits using the body. There is no TLS, cache, automatic redirect,
 decompression or pipelining.
+
+## Inspect the exact exchange
+
+Use `get_recorded(gate, session, address, tag, exchange, body)` with a
+caller-owned `Exchange` to retain both HTTP messages. Empty `tag` issues
+an unconditional GET. A nonempty [ETag](../../../clients/http/#conditional-get)
+adds If-None-Match. The call uses the same immediate reuse probe, deferred
+response reads, session deadline and closure checks as `get_when_ready`.
+
+Only `Received` authorizes reading `exchange.request[..exchange.sent]`
+and `exchange.response[..exchange.received]`. Inspect
+`session.requests.reader.message` before starting the next request.
+Apply media type and status policy in the caller. On failure both lengths
+are zero, including after an ambiguous write. Keep the buffers private
+and never use a zero length as permission to resend.
+
+The caller reserves 4864 request bytes, 16384 response bytes and a
+separate body slice. The [gallery reload](../../../examples/gallery/reload/)
+binds a cache decision to the exact serialized request and response,
+including the validator and selected variant fields.

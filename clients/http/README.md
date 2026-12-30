@@ -44,8 +44,26 @@ use `receive_as(session, bytes, eof, expected, body)` on every response
 prefix. A nonempty `expected` such as `text/html` requires a single
 Content-Type field matching the bare type and subtype without parameters.
 Only the two tokens compare case-insensitively. A parameter on either
-the expectation or the response, duplicate fields or an absent field yield `Unsupported` and retire the session. Empty `expected`
-keeps the default behavior.
+the expectation or the response, duplicate fields or an absent field
+yield `Unsupported` and retire the session. Empty `expected` keeps the
+default behavior.
+
+## Conditional GET
+
+Use `get_with_validator(session, address, tag, out)` to send
+If-None-Match with a single strong or weak ETag. Pass the original
+quoted value from a [private cache lookup](../cache/) for this exact
+resource, credential scope and request variant. Empty `tag` selects
+the ordinary GET. A 4864-byte output holds the largest request and a
+256-byte validator. A malformed tag, wildcard or list yields `Invalid`.
+A longer tag yields `Limit`. Neither spends the request budget.
+
+Read the response with `receive`. A 304 can omit Content-Type and can
+state the representation's full Content-Length. It delivers zero body
+bytes. Only a successful validation of the original lookup authorizes
+reusing the earlier representation. An unassociated 304 cannot supply a
+body. See the [guest reload](../../examples/gallery/reload/) for both
+unchanged and replaced resources.
 
 ## Bounds
 
