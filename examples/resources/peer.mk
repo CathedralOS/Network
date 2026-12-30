@@ -29,6 +29,12 @@ define check_capture
 	    printf '\r\n'
 	}
 	hex() { od -An -tx1 -v | tr -d ' \n'; }
+	inspect --tsv dns.id,dns.answer.a,dns.answer.aaaa.high,dns.answer.aaaa.low,udp.checksum_status --where 'dns.qname=omega.invalid' >"$$out.dns"
+	awk -F '\t' -v family="$$family" '
+	    NR==2 {question=$$2; if ($$6!=2 || $$3!="" || $$4!="" || $$5!="") bad=1}
+	    NR==3 {if ($$6!=2 || $$2!=question || (family==4 ? $$3!=167772674 : $$4!="2306139568115613696" || $$5!=2)) bad=1}
+	    END {exit bad || NR!=3}
+	' "$$out.dns"
 	inspect --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.seq,tcp.ack,tcp.checksum_status,tcp.payload --where tcp >"$$out.tcp"
 	inspect --tsv tcp.src_port --where \
 	    "tcp && !((ipv$$family.src==$$guest && ipv$$family.dst==$$peer) || (ipv$$family.src==$$peer && ipv$$family.dst==$$guest))" >"$$out.other"
@@ -112,6 +118,11 @@ verify:
 	capture="$$mode.pcap"
 	out="$$mode/observed"
 	$(check_capture)
+	awk '/^Network resource cost / {
+	    if (NF!=10 || $$4>2 || seen[$$4]++ || $$5<=0 || $$6<=0 || $$7<=0) bad=1
+	    print $$4,$$5,$$6,$$7,$$8,$$9,$$10
+	} END {exit bad || !seen[0] || !seen[1] || !seen[2]}' "$$mode.log" | sort >"$$out.costs"
+	cat "$$out.costs"
 	grep -aq 'Network reader has no device' "$$mode.log"
 	grep -aq 'Network supervisor has no device' "$$mode.log"
 	grep -aq 'Network concurrent HTTP asset verified' "$$mode.log"
