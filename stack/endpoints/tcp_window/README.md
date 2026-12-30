@@ -13,7 +13,7 @@ applications can use Omega NetworkService for live TCP.
    holds the two ports and two unicast `network_internet/address.omg` IP
    values in the same family. Both sides know the complete tuple in
    advance. The caller binds any IPv6 scope to the correct interface.
-   `open` keeps the original IPv4 API with a scalar `Route` and MSS only.
+   `open` keeps the original IPv4 API with a scalar `Route` and no SACK.
    For both APIs, `Connection.path` holds the active addresses and ports.
 2. Call `poll` repeatedly at one monotonic millisecond timestamp until
    `Segment.size` is zero. Pass exactly the first `size` bytes of each
@@ -71,12 +71,46 @@ applications can use Omega NetworkService for live TCP.
   one sequence behind when only FIN is queued. Probes back off to 60
   seconds and may continue indefinitely. Apply a simulation deadline
   if the peer can remain blocked forever.
-- The model excludes simultaneous open, data in SYN, scaling, timestamps,
+- The model excludes simultaneous open, data in SYN, scaling,
   urgent data, ECN, path MTU discovery, full Reno and RFC 6675 recovery.
   Payload segments omit SACK options. Multiple losses can still require
   multiple timeouts. Incoming segments over 4,096 payload bytes are
   rejected. No Internet deployment or hostile
   peer qualification is claimed.
+
+## Negotiate TCP timestamps
+
+The caller can opt in once, after opening and before sending or
+accepting a SYN. Call `connection.enable_timestamps(connection, first)`
+with a fresh 32-bit origin specific to that connection. Zero is legal.
+The [clock](timestamps.omg) advances by elapsed monotonic milliseconds
+from the first SYN or SYN+ACK sent and wraps modulo 2³². It needs no
+shared host identifier, absolute time or sequence number. A provider
+should avoid reusing origins or disclosing its boot clock.
+
+- The client offers timestamps on SYN. A listening endpoint echoes
+  the option only when enabled and offered. Both sides continue without
+  timestamps when the peer declines. Inspect `timestamps.negotiated`.
+- With negotiation, every non-reset segment includes 12 extra bytes
+  for two NOPs and the timestamp option. This leaves up to 524 data
+  bytes or three SACK blocks. Lower path and peer limits still apply.
+  An MSS leaving no room for data prevents opening.
+- Protection against wrapped sequence numbers (PAWS) precedes ACK,
+  window and payload processing. The endpoint silently drops a missing
+  timestamp and acknowledges an older value or one exactly half a
+  cycle away. See `timestamps.missing` and `timestamps.stale`.
+  Duplicate or malformed timestamp options are invalid. RST follows
+  normal sequence checks even without a timestamp. Outgoing RST
+  omits the option.
+- Only an accepted segment starting at or before the last ACK sent
+  can refresh the echoed value. This keeps a later segment beyond a
+  hole from blocking its repair. At 24 days since the last eligible
+  sample, the next eligible sample can restart the comparison. See
+  `timestamps.restarts`. Echoed times do not replace the local RTT
+  estimator or authenticate a peer.
+
+See the [timer and option tests](timestamp_tests.omg) and the
+[Linux loss and wrap captures](../../../tests/tcp_linux/timestamps.md).
 
 ## Probe an idle connection
 

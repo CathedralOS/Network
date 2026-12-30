@@ -61,14 +61,18 @@ NR==1 {next}
         }
     }
     if (flags%2) {
-        if (fin[source] || (sequence+bytes)%modulo!=(base[source]+1313)%modulo) bad=1
-        fin[source]=$1
+        if ((sequence+bytes)%modulo!=(base[source]+1313)%modulo) bad=1
+        if (fin[source]) {
+            # Linux can resend a bare FIN before the Omega task runs.
+            if (bytes || confirmed[source] || (source!=client && source!=listener)) bad=1
+            repeated_fin++
+        } else fin[source]=$1
     }
     if (fin[destination] && ack==(base[destination]+1314)%modulo) confirmed[destination]=$1
 }
 END {
     for (port in peer) if (unique[port]!=1313 || !fin[port] || !confirmed[port]) bad=1
     if (attempts!=2 || repeated!=524 || !sacks || !(first<retry && retry<fin[active])) bad=1
-    if (!bad) print "TCP timestamps, first send",first,"retry",retry,"SACK reports",sacks,"unique",4*1313,"repeated",repeated
+    if (!bad) print "TCP timestamps, first send",first,"retry",retry,"SACK reports",sacks,"unique",4*1313,"repeated",repeated,"Linux FIN repeats",repeated_fin+0
     exit bad
 }
