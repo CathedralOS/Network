@@ -123,7 +123,7 @@ package smoke tap:
 	        export SOCAT="$${SOCAT:-socat}"
 	        command -v "$$SOCAT" >/dev/null
 	    fi
-	    export TAIL="$(TAIL)" IDLE="$(IDLE)" CLOCK_TOKEN="$(CLOCK_TOKEN)" SNTP="$(SNTP)" MDNS="$(MDNS)" MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
+	    export CHAT="$(CHAT)" TAIL="$(TAIL)" IDLE="$(IDLE)" CLOCK_TOKEN="$(CLOCK_TOKEN)" SNTP="$(SNTP)" MDNS="$(MDNS)" MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
 	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)" UPLOAD="$(UPLOAD)" DOWNLOAD="$(DOWNLOAD)" PATH_MSS="$(PATH_MSS)" RESUME="$(RESUME)"
 	fi
 	if test "$@" != package; then
@@ -204,7 +204,7 @@ package smoke tap:
 	} >"$$dir/build.txt"
 	export SEPARATE_READER="$(SEPARATE_READER)"
 	reader_image="$$image_file"
-	if test "$$SEPARATE_READER" = 1; then
+	if test "$$SEPARATE_READER" = 1 || test "$(CHAT)" = 1; then
 	    $(prepare_reader)
 	    $(build_reader)
 	    if cmp -s "$$reader_image" "$$image_file"; then exit 1; fi

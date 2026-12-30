@@ -14,6 +14,13 @@ RELOAD ?= 0
 REDIRECTS ?= 0
 ACCEPT ?= 0
 DATAGRAM ?= 0
+CHAT ?= 0
+ifneq ($(CHAT),0)
+ifneq ($(GUEST):$(DATAGRAM):$(CHAT),streams:1:1)
+$(error Select CHAT=1 with GUEST=streams DATAGRAM=1)
+endif
+CHAT_MODEL := source/distribution/applications/chat/app
+endif
 MQTT ?= 0
 SNTP ?= 0
 IDLE ?= 0
@@ -169,7 +176,7 @@ endef
 define prepare_source
 	tmp=$$(mktemp -d)
 	trap 'rm -rf -- "$$tmp"' EXIT
-	git -C "$(CATHEDRAL)" archive HEAD -- source/platform/{contracts/{network,reference},drivers/virtio-net,libraries/{network,user-runtime},services/network} | tar -xC "$$tmp"
+	git -C "$(CATHEDRAL)" archive HEAD -- source/platform/{contracts/{network,reference},drivers/virtio-net,libraries/{network,user-runtime},services/network} $(CHAT_MODEL) | tar -xC "$$tmp"
 	$(stage_archive)
 endef
 
@@ -396,6 +403,22 @@ stage:
 	    for dependency in clients/mqtt protocols/mqtt; do
 	        sed -i "/location: \"..\\/..\\/protocols\\/dns\"/a\\    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"../../$$dependency\" }));" "$$build"
 	        grep -Fq "location: \"../../$$dependency\"" "$$build"
+	    done
+	elif test "$(CHAT)" = 1; then
+	    for dependency in integrations/cathedral/chat examples/streams/chat; do
+	        mkdir -p "$$stage/$$dependency"
+	        cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
+	    done
+	    cp "$$NETWORK/examples/streams/chat/process/session.omg" "$$stage/examples/streams/chat/"
+	    sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage/integrations/cathedral/chat/build.omg"
+	    entry="$$stage/examples/streams/main.omg"
+	    sed -i 's|^use provider.omg;$$|use chat/provider.omg as provider;|;s|^use consumer.omg;$$|use chat/consumer.omg as consumer;|' "$$entry"
+	    grep -Fxq 'use chat/provider.omg as provider;' "$$entry"
+	    grep -Fxq 'use chat/consumer.omg as consumer;' "$$entry"
+	    build="$$stage/examples/streams/build.omg"
+	    for dependency in ../../integrations/cathedral/chat ../../../../../applications/chat/app; do
+	        sed -i "/location: \"..\\/..\\/protocols\\/dns\"/a\\    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"$$dependency\" }));" "$$build"
+	        grep -Fq "location: \"$$dependency\"" "$$build"
 	    done
 	elif test "$(DATAGRAM)" = 1; then
 	    entry="$$stage/examples/streams/main.omg"

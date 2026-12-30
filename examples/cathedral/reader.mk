@@ -11,12 +11,14 @@ define prepare_reader
 	[[ "$$LAB" = /* ]]
 	reader_work=$$(mktemp -d "$$LAB/reader.XXXXXXXX")
 	reader_root="$$reader_work/stock"
-	reader=distribution/applications/network-reader/process
+	application=network-reader
+	if test "$(CHAT)" = 1; then application=network-chat; fi
+	reader="distribution/applications/$$application/process"
 	echo "Reader work directory: $$reader_work"
 	$(MAKE) -C "$$NETWORK" --no-print-directory -f integrations/cathedral/distribution.mk export OUTPUT="$$reader_work/export" NETWORK_REV=HEAD
 	mkdir "$$reader_root"
 	git -C "$$LAB/Cathedral" archive HEAD | tar -xC "$$reader_root"
-	for package in libraries/network applications/network-reader; do
+	for package in libraries/network "applications/$$application"; do
 	    destination="$$reader_root/source/distribution/$$package"
 	    test "$$(realpath -m "$$destination")" = "$$destination"
 	    test ! -e "$$destination" && test ! -L "$$destination" || exit 1
@@ -33,7 +35,15 @@ define build_reader
 	    for cmd in source-layout check-boundary; do
 	        timeout 300 "$$harness" "--$$cmd" "$$PWD" "$$OMEGA_BIN" linux_x86_64 "$$OMEGA_LIBRARY_ROOT" </dev/null
 	    done
-	    timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/reader-tests "source/$$reader/asset/build.omg" </dev/null
+	    checks="source/$$reader/asset"
+	    cp "$$reader_work/export/network.sha256" "$$reader_work/distribution.sha256"
+	    if test "$(CHAT)" = 1; then
+	        checks=source/distribution/libraries/network/integrations/cathedral/chat
+	        sha256sum source/distribution/applications/chat/app/*.omg >>"$$reader_work/distribution.sha256"
+	        LC_ALL=C sort -o "$$reader_work/distribution.sha256" -k2 "$$reader_work/distribution.sha256"
+	        timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/model-tests source/distribution/applications/chat/app/build.omg </dev/null
+	    fi
+	    timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/reader-tests "$$checks/build.omg" </dev/null
 	    timeout 30 "$$packager" deps "$$PWD/source" "$$PWD/source/$$reader" </dev/null >"$$reader_work/inputs.tsv"
 	    # Check every exported file is in the component receipt's input list.
 	    # Refuse physical drivers and any accidental inclusion of the lab.
@@ -42,7 +52,7 @@ define build_reader
 	            print $$3 "  " substr($$2,length(prefix)+1)
 	        }
 	        $$1=="ROOT" && (index($$2,prefix "source/platform/drivers/")==1 || index($$2,prefix "source/distribution/lab/")==1) { exit 1 }
-	    ' "$$reader_work/inputs.tsv" | LC_ALL=C sort -k2 | cmp - "$$reader_work/export/network.sha256"
+	    ' "$$reader_work/inputs.tsv" | LC_ALL=C sort -k2 | cmp - "$$reader_work/distribution.sha256"
 	    timeout 300 "$$builder" build-user-root-options "$$PWD" "$$OMEGA_BIN" linux_x86_64 \
 	        "$$PWD/source/$$reader" "$$LLVM_BIN/clang" "$$LLVM_BIN/ld.lld" \
 	        "$$packager" "$$extractor" "$$manifest" "$$linker" "$$OMEGA_LIBRARY_ROOT" </dev/null
