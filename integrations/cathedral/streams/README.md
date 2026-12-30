@@ -167,6 +167,29 @@ opening another, and check the attempt budget, tuple and deadlines.
 The service never repeats application writes. See the
 [reconnect example](../../../examples/streams/#reconnect-after-a-timeout).
 
+### Probe the last unacknowledged write
+
+After attaching a TCP endpoint and before the first OPEN, call
+`enable_tail_probe(@mutable endpoint, @broker, @mutable service, now)`.
+Check its return value. Only the trusted provider can request this
+once per grant. The call rejects datagrams, stale clocks and inactive
+or expired grants. No IPC command can opt in.
+
+On the first writable WRITE of each new connection or accepted child,
+the provider attempts to enable the [TCP tail probe](../../../stack/endpoints/tcp_window/#probe-the-last-data-segment).
+A successful configuration increments `endpoint.tail_enabled`. An
+ineligible connection, including a peer that declined SACK, increments
+`endpoint.tail_skipped` and keeps ordinary TCP recovery. A blocked
+write before admission does neither.
+
+Keep servicing both input and output. One probe can repeat a fully
+retained segment when an RTT sample exists and the receiver has credit.
+The socket driver reports `event.tail_probe` separately from
+`event.retry`. The [guest example](../../../examples/streams/#recover-a-lost-write)
+checks both counts and the socket generation while a different owner
+keeps a zero window. Revoke via the provider to release both IPC and
+socket grants and cancel outstanding timers.
+
 ### Serve incoming connections
 
 The [server](../../../examples/streams/server.omg) shares one existing

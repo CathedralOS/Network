@@ -12,6 +12,16 @@ Import `network_pcapng/pcapng.omg` and `network_pcap/record.omg` through the two
 
 The reader validates block alignment, trailing length, options, interface references and packet extent before committing state. A bad input does not advance the reader. Resource bounds are 32 interfaces per section and 256 options per recognized block including the end marker. Exceeding either returns Limit. Only the first `count` interfaces belong to the current section.
 
+## Compare independent clocks
+
+Use [calibration.project](calibration.omg) with two pairs of readings
+and one observation from the second clock. Create each Instant with
+`epoch.parse` or `order.instant`. Check `calibration.valid` before
+starting a stream. Projection independently checks both intervals and
+reports invalid anchors, missing readings and observations outside the
+measured interval. See the [inspector example](../../../tools/inspect/guides/captures.md#correct-the-second-clock)
+for units, rounding and how to interpret the residual.
+
 ## Writing
 
 Use a zero-initialized `writer.omg` Writer. Supply a fresh remaining slice to each operation.

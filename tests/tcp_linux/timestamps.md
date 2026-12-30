@@ -12,6 +12,11 @@ drop. Linux reports later bytes with SACK. Omega repeats only those
 524 bytes, at the same sequence with a newer TSval. The Linux client
 can finish its independent request while that gap is still open.
 
+See [the recovery comparison](recovery.md) for an opt-in alternative
+that repairs this specific short flight before the regular timeout.
+The shared replay target also checks those four scenarios,
+[three tail probe profiles](tail.md) and [duplicate ACK evidence](dsack.md).
+
 ## Check the captures
 
 ```sh

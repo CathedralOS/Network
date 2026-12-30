@@ -1,0 +1,252 @@
+use transmit.omg as tx;
+use {network_tcp}/options.omg;
+
+public trait EarlyTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+// The first transmission ends at zero, across sequence wrap.
+machine start(
+    window: @mutable |tx|::Window,
+    bytes: @[u8]
+)
+    crashes? Trap
+{
+    |tx|::initialize(window, 0xfffffffc, 4, 700, 4096);
+    window.early.enabled = true;
+    check(|tx|::enqueue(window, bytes) == bytes.length);
+    check(|tx|::poll(window, 10).count == 4);
+    check(|tx|::poll(window, 11).count > 0);
+}
+
+machine feedback(
+    window: @mutable |tx|::Window,
+    options: @[u8],
+    now: u64
+)
+    crashes? Trap
+{
+    check(|tx|::acknowledge(window, 700, 0xfffffffc, 4096, true, now));
+    |tx|::report(window, options, false);
+    |tx|::consider_early_repair(window, options, now);
+}
+
+machine suffix(
+    window: @mutable |tx|::Window,
+    left: u32,
+    right: u32,
+    now: u64
+)
+    crashes? Trap
+{
+    mutable block: [|options|::Block; 1];
+    block[0] = |options|::Block { left: left, right: right, .. };
+    mutable bytes: [u8; 10];
+    check(|options|::sack(@mutable bytes[..], @block[..]));
+    feedback(window, @bytes[..], now);
+}
+
+machine short_flight()
+    satisfies EarlyTests::run
+{
+    mutable window: |tx|::Window;
+    start(@mutable window, "0123456789");
+    suffix(@mutable window, 0, 4, 12);
+    check(window.early.deadline == 0 && window.next != window.end);
+    check(|tx|::poll(@mutable window, 13).count == 2);
+    suffix(@mutable window, 0, 6, 15);
+    check(window.early.deadline == 55 && window.early.armed == 1 && window.deadline == 1010);
+    check(|tx|::poll(@mutable window, 54).count == 0);
+    let repair: |tx|::Piece = |tx|::poll(@mutable window, 55);
+    check(repair.retransmit && repair.start == 0xfffffffc && repair.count == 4);
+    check(window.early.repairs == 1 && window.early.canceled == 0 && window.early.deadline == 0);
+    check(window.deadline == 1055 && window.rto == 1000 && window.retries == 0 && window.congestion == 8);
+    check(window.first == 0xfffffffc && window.end == 6 && !window.sampled);
+    check(|tx|::acknowledge(@mutable window, 700, 6, 4096, true, 57));
+    check(window.deadline == 0 && window.first == window.end && window.smoothed == 0);
+}
+
+machine reordered()
+    satisfies EarlyTests::run
+{
+    mutable window: |tx|::Window;
+    start(@mutable window, "012345");
+    suffix(@mutable window, 0, 2, 20);
+    suffix(@mutable window, 0, 2, 45);
+    check(window.early.deadline == 60 && window.early.armed == 1);
+    check(|tx|::acknowledge(@mutable window, 700, 2, 4096, true, 59));
+    check(window.early.canceled == 1 && window.early.repairs == 0 && window.early.deadline == 0);
+    check(|tx|::poll(@mutable window, 60).count == 0 && window.smoothed == 49);
+    check(|tx|::enqueue(@mutable window, "next") == 4);
+    check(|tx|::poll(@mutable window, 61).count == 4 && window.early.segments == 1);
+}
+
+machine delay_and_priority()
+    satisfies EarlyTests::run
+{
+    mutable window: |tx|::Window;
+    start(@mutable window, "01234567");
+    suffix(@mutable window, 0, 4, 411);
+    check(window.early.deadline == 511);
+    check(|tx|::poll(@mutable window, 510).count == 0);
+    // If both timers have expired, the RTO takes precedence.
+    check(|tx|::poll(@mutable window, 1010).retransmit);
+    check(window.early.repairs == 0 && window.early.canceled == 1 && window.retries == 1 && window.congestion == 4);
+    mutable late: |tx|::Window;
+    start(@mutable late, "01234567");
+    suffix(@mutable late, 0, 4, 960);
+    check(late.early.deadline == 0 && late.early.armed == 0 && late.deadline == 1010);
+}
+
+machine ambiguous()
+    satisfies EarlyTests::run
+{
+    mutable window: |tx|::Window;
+    start(@mutable window, "01234567");
+    suffix(@mutable window, 0, 3, 15);
+    suffix(@mutable window, 1, 4, 16);
+    check(window.early.deadline == 0 && window.early.armed == 0);
+    mutable duplicate: |tx|::Window;
+    start(@mutable duplicate, "01234567");
+    mutable blocks: [|options|::Block; 2];
+    blocks[0] = |options|::Block { left: 0, right: 4, .. };
+    blocks[1] = |options|::Block { left: 0xfffffffa, right: 0xfffffffc, .. };
+    mutable bytes: [u8; 20];
+    check(|options|::sack(@mutable bytes[..18], @blocks[..]));
+    feedback(@mutable duplicate, @bytes[..18], 12);
+    check(duplicate.early.deadline == 0 && duplicate.hole == 4);
+    check(|options|::sack(@mutable bytes[..10], @blocks[..1]));
+    check(|options|::sack(@mutable bytes[10..], @blocks[..1]));
+    feedback(@mutable duplicate, @bytes[..], 13);
+    check(duplicate.early.deadline == 0 && duplicate.hole == 4);
+}
+
+machine withdrawn()
+    satisfies EarlyTests::run
+{
+    mutable window: |tx|::Window;
+    start(@mutable window, "012345");
+    suffix(@mutable window, 0, 2, 15);
+    feedback(@mutable window, "", 30);
+    check(window.early.canceled == 1 && window.early.deadline == 0);
+    check(|tx|::poll(@mutable window, 55).count == 0);
+    let fallback: |tx|::Piece = |tx|::poll(@mutable window, 1010);
+    check(fallback.count == 4 && fallback.retransmit && window.retries == 1 && window.early.repairs == 0);
+}
+
+machine credit()
+    satisfies EarlyTests::run
+{
+    mutable window: |tx|::Window;
+    start(@mutable window, "01234567");
+    suffix(@mutable window, 0, 4, 15);
+    check(|tx|::acknowledge(@mutable window, 700, 0xfffffffc, 0, true, 17));
+    check(window.early.canceled == 1 && window.early.deadline == 0);
+    check(|tx|::poll(@mutable window, 55).count == 0);
+    check(|tx|::poll(@mutable window, 1010).probe && window.early.repairs == 0);
+    mutable fresh: |tx|::Window;
+    start(@mutable fresh, "012345");
+    suffix(@mutable fresh, 0, 2, 15);
+    check(|tx|::enqueue(@mutable fresh, "next") == 4 && fresh.early.canceled == 1);
+    let more: |tx|::Piece = |tx|::poll(@mutable fresh, 55);
+    check(more.count == 4 && more.start == 2 && !more.retransmit && fresh.early.repairs == 0);
+}
+
+machine more_segments()
+    satisfies EarlyTests::run
+{
+    mutable window: |tx|::Window;
+    start(@mutable window, "0123456789abcde");
+    check(|tx|::poll(@mutable window, 12).count == 4 && |tx|::poll(@mutable window, 13).count == 3);
+    suffix(@mutable window, 0, 4, 15);
+    suffix(@mutable window, 0, 8, 16);
+    suffix(@mutable window, 0, 11, 17);
+    check(window.early.armed == 0 && window.early.deadline == 0 && window.retry_now);
+    check(|tx|::poll(@mutable window, 17).retransmit && window.early.repairs == 0 && window.retries == 0);
+}
+
+machine partial_ack()
+    satisfies EarlyTests::run
+{
+    mutable window: |tx|::Window;
+    start(@mutable window, "01234567");
+    suffix(@mutable window, 0, 4, 15);
+    check(|tx|::acknowledge(@mutable window, 700, 0xfffffffe, 4096, true, 20));
+    check(window.early.canceled == 1 && window.early.deadline == 0);
+    check(|tx|::poll(@mutable window, 55).count == 0 && window.deadline == 1020);
+}
+
+machine no_repeat()
+    satisfies EarlyTests::run
+{
+    mutable window: |tx|::Window;
+    start(@mutable window, "01234567");
+    suffix(@mutable window, 0, 4, 15);
+    check(|tx|::poll(@mutable window, 55).retransmit);
+    suffix(@mutable window, 0, 4, 58);
+    check(window.early.repairs == 1 && window.early.armed == 1 && window.early.deadline == 0);
+    check(|tx|::poll(@mutable window, 100).count == 0);
+    check(|tx|::poll(@mutable window, 1055).retransmit && window.retries == 1 && window.early.repairs == 1);
+}
+
+machine third_ack()
+    satisfies EarlyTests::run
+{
+    mutable window: |tx|::Window;
+    start(@mutable window, "01234567");
+    suffix(@mutable window, 0, 4, 15);
+    suffix(@mutable window, 0, 4, 16);
+    suffix(@mutable window, 0, 4, 17);
+    check(window.early.canceled == 1 && window.early.deadline == 0 && window.retry_now);
+    check(|tx|::poll(@mutable window, 17).retransmit && window.early.repairs == 0);
+}
+
+machine current_flight()
+    satisfies EarlyTests::run
+{
+    mutable window: |tx|::Window;
+    start(@mutable window, "01234567");
+    // A report reaching unsent bytes cannot count as evidence.
+    suffix(@mutable window, 0, 5, 16);
+    check(window.early.armed == 0 && window.hole == 0);
+    // A SACK followed by a truncated timestamp is unusable.
+    mutable block: [|options|::Block; 1];
+    block[0] = |options|::Block { left: 0, right: 4, .. };
+    mutable bytes: [u8; 12];
+    check(|options|::sack(@mutable bytes[..10], @block[..]));
+    bytes[10] = |options|::TIMESTAMP;
+    bytes[11] = 10;
+    feedback(@mutable window, @bytes[..], 17);
+    check(window.early.armed == 0 && window.early.deadline == 0);
+}
+
+machine rollover()
+    satisfies EarlyTests::run
+{
+    mutable window: |tx|::Window;
+    |tx|::initialize(@mutable window, 0xfffffffc, 4, 700, 4096);
+    window.early.enabled = true;
+    check(|tx|::enqueue(@mutable window, "01234567") == 8);
+    check(|tx|::poll(@mutable window, 0xffffffffffffffef).count == 4);
+    check(|tx|::poll(@mutable window, 0xfffffffffffffff0).count == 4);
+    suffix(@mutable window, 0, 4, 0xfffffffffffffff2);
+    check(window.early.armed == 0 && window.early.deadline == 0 && window.deadline == 0xffffffffffffffff);
+}

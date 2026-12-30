@@ -1,0 +1,159 @@
+// One explicitly granted WebSocket over HTTP/3. No DNS, cookies,
+// redirects, fallback or automatic replay.
+use websocket/application.omg as app;
+use websocket/events.omg;
+use websocket/output.omg;
+use admission.omg;
+use deadlines.omg;
+use streams.omg;
+use provider.omg;
+use model.omg;
+use quic.omg;
+use transport.omg;
+use {network_url}/target.omg as url;
+use {omega}/language/core/collections/slice.omg;
+use {system}/random/random.omg;
+use {system}/network/network.omg as net;
+
+public machine run<State, const Application: |app|::Application<State>>(
+    state: @mutable State,
+    origin: @[u8],
+    grant: @[u8],
+    address: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    timeout_ms: u32
+) -> |app|::Result
+    blocks?
+{
+    blocks? execute::<State, deliver::<State, Application>>(state, origin, grant, address, source, peer, ca, timeout_ms)
+}
+
+machine deliver<State, const Application: |app|::Application<State>>(
+    state: @mutable State,
+    notice: |app|::Notice,
+    message: @[u8],
+    reply: @mutable [u8]
+) -> |app|::Command
+    reaches none
+{
+    Application::react(state, notice, message, reply)
+}
+
+public machine interactive<State, const React: |app|::Interactive<State>::react>(
+    state: @mutable State,
+    origin: @[u8],
+    grant: @[u8],
+    address: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    timeout_ms: u32
+) -> |app|::Result
+    blocks?
+{
+    blocks? execute::<State, React>(state, origin, grant, address, source, peer, ca, timeout_ms)
+}
+
+machine execute<State, const React: |app|::Delivery<State>>(
+    state: @mutable State,
+    origin: @[u8],
+    grant: @[u8],
+    address: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    timeout_ms: u32
+) -> |app|::Result
+    blocks?
+{
+    let deadline: u64 = |deadlines|::now() +| (timeout_ms as u64);
+    mutable connection: |model|::Connection;
+    mutable route: |model|::Handshake;
+    mutable tunnel: |app|::Tunnel;
+    mutable identity: [u8; 16];
+    let target: |url|::Target = |url|::secure_websocket(address);
+    connection.streams[0].target = target;
+    connection.streams[0].retain = true;
+    let valid: bool8 = address.length <= 4606 && |slice|::bytes_equal(grant, address) && target.status == |url|::OK && target.origin_length <= 267
+        && |slice|::bytes_equal(origin, @target.origin[..target.origin_length]) && |admission|::handshake(
+        @connection,
+        @mutable route,
+        source,
+        peer,
+        ca,
+        timeout_ms
+    );
+    let code: u8 = match {
+        !valid -> |model|::REFUSED,
+        !blocks? |random|::fill(@mutable identity[..]) -> |model|::FAILED,
+        |deadlines|::now() >= deadline -> |model|::TIMED_OUT,
+        _ ->
+            match blocks? |net|::NetworkService::bind_datagram(route.local) {
+                |net|::DatagramSocketOutcome::Ok { socket } -> {
+                    mutable client: |net|::DatagramSocket = move socket;
+                    let status: u8 = match |transport|::open(@mutable connection, @client, @route, @identity, deadline) {
+                        true -> blocks? drive::<State,
+                        React>(@mutable tunnel, @mutable connection, @mutable client, state, 131072), false -> |model|::FAILED
+                    };
+                    match status == |model|::OK {
+                        true -> blocks? |transport|::finish(@mutable connection, @mutable client),
+                        false -> |transport|::discard(@mutable connection)
+                    };
+                    let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(client);
+                    match status == |model|::OK && !(closed in |net|::NetworkUnitOutcome::Ok) {
+                        true -> |model|::FAILED,
+                        false -> status
+                    }
+                },
+                _ -> |model|::FAILED
+            }
+    };
+    tunnel.result.outcome = code;
+    tunnel.result
+}
+
+machine drive<State, const React: |app|::Delivery<State>>(
+    tunnel: @mutable |app|::Tunnel,
+    connection: @mutable |model|::Connection,
+    socket: @mutable |net|::DatagramSocket,
+    state: @mutable State,
+    rounds: u64
+) -> u8
+    blocks?
+    terminates by rounds
+{
+    let ready: bool8 = connection.http != 0 || |provider|::Provider::established(connection.path.quic) == 0 || |streams|::start(connection);
+    let status: u8 = match {
+        !ready -> |model|::PROTOCOL,
+        connection.http == 0 -> 0,
+        _ -> blocks? |events|::drain::<State,
+        React>(tunnel, connection, state, 8192)
+    };
+    let had_frame: bool8 = tunnel.pending > 0;
+    let sent: u8 = match status == 0 && had_frame {
+        true -> |output|::flush(tunnel, connection, 16),
+        false -> status
+    };
+    let now: u64 = |deadlines|::now();
+    let wake: u64 = match tunnel.result.opened && now +| 10 < connection.deadline {
+        true -> now +| 10,
+        false -> connection.deadline
+    };
+    let outcome: u8 = match {
+        now >= connection.deadline -> |model|::TIMED_OUT,
+        sent != 0 && sent != |model|::OK -> sent,
+        |provider|::Provider::closed(connection.path.quic) != 0 -> |model|::FAILED,
+        !blocks? |quic|::flush(@connection.path, socket, 64) -> |model|::FAILED,
+        sent == |model|::OK && |provider|::Provider::capacity(connection.path.quic, 0) == -7 -> |model|::OK,
+        had_frame && tunnel.pending == 0 -> 0,
+        _ -> blocks? |quic|::receive(@connection.path, socket, connection.deadline, wake, 0)
+    };
+    transition {
+        outcome != 0 -> outcome,
+        rounds == 0 -> |model|::LIMIT,
+        _ -> blocks? drive::<State,
+        React>(tunnel, connection, socket, state, rounds - 1)
+    }
+}

@@ -78,6 +78,110 @@ applications can use Omega NetworkService for live TCP.
   rejected. No Internet deployment or hostile
   peer qualification is claimed.
 
+## Report duplicate sequence ranges
+
+SACK negotiation also enables a bounded RFC 2883 duplicate SACK
+(DSACK) on dedicated ACKs. A repeated segment wholly within the last
+4,096 payload positions below RCV.NXT can arrive after application
+reads or with a zero window. Only a count of received sequence
+positions survives those reads. The report never grants credit or
+delivers data twice. It cannot establish payload equality.
+
+- A partially overlapping payload can supply one contiguous repeated
+  range. Buffered bytes still use first arrival and count conflicting
+  overlaps. Above the cumulative ACK, a DSACK must be followed by its
+  containing SACK range, including when both blocks are identical.
+- Timestamps and the current payload cap limit option space. If only
+  one block fits above the ACK, send the ordinary SACK alone. Retain
+  any displaced ranges for later ACKs. A newer payload can supersede
+  an unsent report. Poll after every input to avoid coalescing.
+- `connection.incoming.dsack` exposes `history`, `pending`, `left`,
+  `right`, `sent` and `skipped`. A report can be sent once for each
+  observed duplicate. Counts describe local output. No DSACK is
+  generated from pure ACKs, pre-SYN history or a closed receive side.
+
+See the [tests](dsack_tests.omg) and [Linux counter and packet
+checks](../../../tests/tcp_linux/dsack.md).
+
+## Recover a short flight
+
+When the first of three segments is lost, a receiver can acknowledge
+the next two with SACK. Two duplicate ACKs fall short of the normal
+fast retransmit threshold. An application sending short responses
+can opt in to one earlier repair with
+`connection.enable_early_retransmit(connection)` after SACK negotiation
+and before queuing bytes. This is disabled by default.
+
+[The sender](early.omg) uses a conservative subset of the
+[RFC 5827](https://www.rfc-editor.org/rfc/rfc5827) SACK approach.
+
+1. Track only the first segment boundary and last send time of a
+   fresh flight with two or three segments. All queued data must have
+   gone out. The receiver must still offer the same positive window.
+2. Require a pure duplicate ACK with one SACK block that covers
+   every byte after the first segment through the current send edge.
+   Another SACK option, a partial report or a duplicate block
+   cannot start the timer. SACK never releases send credit.
+3. Allow time for reordering before declaring loss. The guard starts
+   when the report arrives and lasts the greater of 40 ms and one
+   quarter of the interval from the final original send to that
+   report. Only schedule this when it precedes the regular timeout.
+   `connection.deadline` includes the guard.
+4. If the report still holds at expiry, retransmit the first segment
+   once through the usual congestion response. Retain the regular
+   timeout as a fallback. When both timers have expired by the next
+   poll, timeout wins. Three duplicate ACKs retain priority.
+
+The timer is canceled by cumulative progress, a changed window,
+withdrawn evidence, new queued data, a decrease in sender MSS or an
+ordinary retry. The counters `outgoing.early.armed`, `canceled` and
+`repairs` record these decisions. Full or partial cumulative ACKs end
+tracking for the current flight. A later empty send queue permits
+tracking again. A fourth segment, a missing tail or no useful SACK
+leaves normal recovery in control. Severe reordering can still cause a
+spurious retransmission. A missing final segment requires the
+separate [tail probe](#probe-the-last-data-segment) or normal timeout.
+
+See [the timer tests](early_tests.omg) and [the Linux comparison](../../../tests/tcp_linux/recovery.md).
+
+## Probe the last data segment
+
+A lost final segment cannot produce SACK evidence from later data.
+After SACK negotiation, call `connection.enable_tail_probe(connection)`
+once on an open stream with no queued bytes. The option starts off.
+It can coexist with short-flight recovery. The [probe](tail.omg)
+uses the one-segment case of the tail loss probe design in
+[RFC 8985, section 7](https://www.rfc-editor.org/rfc/rfc8985#section-7).
+
+- Wait for a new unambiguous local data RTT sample. A connection with
+  just one write and no such measurement uses normal timeout.
+- Track only the last original transmission. Arm once its entire
+  sequence range is the only outstanding data, no new data is queued,
+  the receiver has enough credit and no recovery is in progress.
+  Wait twice the smoothed RTT plus 200 ms for a delayed ACK. Only
+  schedule a probe strictly before the retransmission timeout.
+- A cumulative ACK, partial progress through that segment, a
+  non-advancing ACK, new queued data, smaller sender MSS, reset
+  or ordinary retransmission disarms the timer. Normal timeout takes
+  priority when polling late. The probe never moves that deadline.
+- Repeat exactly the retained bytes once. `Segment.tail_probe` is
+  true and `retry`, `probe` (persist) and `keepalive` are false. This
+  consumes no new sequence numbers, byte credit or retry attempts.
+  Ignore the ambiguous RTT. A later ordinary repair is still a retry.
+- An ACK exactly at the probe edge cannot distinguish the two copies.
+  The sender withholds congestion growth while the outcome is pending.
+  An exact duplicate SACK (DSACK) records duplicate delivery. Cumulative
+  progress beyond the probe without that evidence reduces congestion
+  once. A flow that ends at that edge can finish without attribution.
+
+Read `outgoing.tail.armed`, `canceled`, `sent`, `duplicates`,
+`reductions` and `fallbacks` on the live connection. Each count is
+per connection. This bounded policy omits new-data probes,
+multi-segment probes, full RACK loss detection and adaptive
+reordering. Use [the tests](tail_tests.omg) for exact deadlines and
+[the Linux traces](../../../tests/tcp_linux/tail.md) for observed
+probe, fallback and DSACK cases.
+
 ## Negotiate TCP timestamps
 
 The caller can opt in once, after opening and before sending or

@@ -1,8 +1,16 @@
 # HTTP/3 over QUIC v1
 
-Start at [fetch.omg](fetch.omg). Both single-request calls enter `batch`,
-which checks the grant and assigns non-overlapping body ranges before
-opening the UDP socket. [addresses.omg](addresses.omg) handles route
+For RFC 9220 extended CONNECT see [WebSockets over HTTP/3](websocket/).
+For an anonymous coded GET with a first-datagram deadline, use
+`fetch.first_get`. The returned Trial reports initial UDP silence.
+Only the [browser adapter](../http3_browser/#grant-both-transports-for-one-anonymous-origin)
+can select another authorized transport.
+
+For request and response bodies start at [fetch.omg](fetch.omg). Both single-request calls enter `batch`,
+which dispatches through [requests.omg](requests.omg). Follow
+[admission.omg](admission.omg) for origin grants, body ranges and cookies.
+[exchange.omg](exchange.omg) owns the UDP socket through teardown and
+publishes the batch after a successful close. [addresses.omg](addresses.omg) handles route
 admission and native address layout. [transport.omg](transport.omg)
 drives the HTTP/3 lifecycle. [quic.omg](quic.omg) owns QUIC setup, datagram
 exchange, provider timers and teardown. The private [path](model.omg)
@@ -370,7 +378,9 @@ Do not enable request dumps for real application secrets.
 ## Independent test
 
 Use Rust 1.88 or newer, a C/C++ toolchain, CMake, libclang, OpenSSL 3.5,
-the system CA bundle and gtlsserver from ngtcp2-server. From Network,
+the system CA bundle, gtlsserver from ngtcp2-server and the independent
+[WebSocket peer](../../tests/http3/websocket/) packages python3-aioquic and
+python3-wsproto. From Network,
 prepare a private build of the exact C ABI. The upstream crate includes
 a locked dependency graph.
 
@@ -489,3 +499,32 @@ one-byte write clearing a prefilled true flag, verified twice with
 different adjacent bytes. An unrecognized layout or a wider write
 refuses the change. Revalidate the ABI, stream collection and both
 permission outcomes before changing the provider.
+
+## Move a running response
+
+Use [handoff.during_response](handoff.omg) only if the second URL is
+also authorized on the **original** path. Supply the same arguments as
+`exchange` with a minimum body prefix in bytes before the output buffer.
+Choose a positive value smaller than the second capacity. Use the
+`exchange` entry point if the second GET must wait for the new path.
+
+The client confirms the first GET, checks migration permission and sends
+the second GET once on the original connection. It starts validation at
+the first processing boundary with at least the requested prefix in
+the second buffer. The prefix may exceed the threshold, for example
+when one datagram fills an earlier gap. If the response finishes first,
+the operation refuses migration and never binds the second socket.
+During validation the client services both sockets in bounded turns.
+It continues the same request on the validated path with its original
+deadline, body cursor and HTTP/3 stream ID. Late packets on the old
+path can require retransmission by QUIC. No HTTP range request is made.
+
+`Transfer` field 1 contains the ordinary Result. Field 2 records bytes
+buffered on stream 4 when the prefix step stopped. The Initial phase
+includes receiving that prefix. A nonzero prefix alone proves neither
+a successful path change nor delivery of a complete body. Require
+outcome OK, phase Complete and both response outcomes OK before using
+both results together. Check the status codes independently. On any
+failure discard the second body. This API covers one source change on
+a bounded anonymous download. It provides no identity continuity across
+server changes or automatic response to a lost interface.

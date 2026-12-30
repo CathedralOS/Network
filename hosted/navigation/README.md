@@ -270,6 +270,56 @@ to require a fresh match and clear partial results on failure.
   the entire worker separately. Expiry discards the group result and
   prevents the next request.
 
+## Private same-origin subresources
+
+After a direct pinned page with `SAME_ORIGIN`, supply its credential mode
+before the route. The [HTTP/3 entry](../http3_browser/#private-same-origin-subresources)
+uses the same policy. The anonymous `resources` and `resources_until`
+entries still require an active `OMIT` profile.
+
+```omega
+let status: u8 = blocks? |cached|::resources_with_credentials(
+    @mutable app, |browser|::SAME_ORIGIN, route, partition, grant, ca,
+    5000, reload, @mutable sheets[..count]
+);
+```
+
+* The mode must match the active browser. A mismatched mode or partition
+  refuses the group before contact. A new page can choose a different
+  mode, but cached bodies and validators cannot follow it across modes.
+* Select cookies separately for each read. A cookie on `/account` can
+  accompany `/account/theme.css`. That GET bypasses the cache, sends no
+  validator and stores no response. A public `/assets/main.css` outside
+  the cookie path can still be cached. `Vary: Cookie` prevents storage.
+* Any accepted cookie change clears all slots before the next read.
+  A later refusal does not roll back earlier cookie updates. Start a new
+  browser for a different account or trust context. Keep the whole group
+  private until every slot and its content checks pass.
+
+### Comparison with Chromium
+
+Chromium 156.0.8078.79 gave identical results in two runs with six
+successive top-level documents and two more with the same documents
+inside a frame. Use one fresh browser context per run and one numeric
+loopback HTTPS origin. Set a Secure, HttpOnly, SameSite=Strict cookie
+at `/account` on visit one, change it on visit three and delete it on
+visit five. Each no-store document links the same seven stylesheets.
+Encode the selected identity as a distinct CSS height and strong ETag.
+Record each rendered height, Cookie and If-None-Match.
+
+| Stylesheet | Chromium in this test | Private group |
+| --- | --- | --- |
+| Outside the cookie path, max-age 600 | One GET | Re-read after each mutation |
+| Outside the cookie path, max-age 0 | Validated on every repeat | Validate only while the slot survives |
+| Inside the path, private with max-age 600, with and without Vary Cookie | Kept the initial height across all six visits | Read each signed-in request and invalidate on logout |
+| Inside the path, private with max-age 0, with and without Vary Cookie | Sent the prior validator after rotation and deletion | No validator from a cookie-bearing response |
+| Inside the path, no-store | Six unconditional GETs | Six unconditional GETs |
+
+The independent [HTTP/2](../../tests/pinned_pool/cache.omg) and
+[HTTP/3](../../tests/http3_browser/cache.omg) peers reject stale
+validators. Both exercise cookie rotation and deletion between two
+requests in the same group, followed by credential mode changes.
+
 ## Navigate between approved origins
 
 This TCP profile and the [HTTP/3 profile](../http3_browser/README.md#navigate-between-approved-origins)
@@ -522,7 +572,7 @@ ambient proxy exclusion, a certificate for the address alone, an
 untrusted CA and rejection of a cross-origin redirect. The paired-origin
 cases also check delivery on the final connection, child refusal, trust
 and partition changes, cancellation and redirect exhaustion. The trace
-requires 57 TCP contacts and matching closes.
+requires 69 TCP contacts and matching closes.
 
 ## Independent same-origin resources
 

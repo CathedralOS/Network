@@ -74,6 +74,32 @@ routers fail and inspect the shared counters for the cause. The
 [portable tests](tests.omg) exercise two owners, wrong MAC refusal,
 expiry, return to the primary and shared terminal failure.
 
+## Repair a lost short response
+
+Call `service.enable_early_retransmit(service, owner, handle, now)`
+once after connecting or accepting and before writing. The socket
+must be established with SACK, an empty send queue and live
+authorization. The option is independent of timestamps and off on
+new sockets. Keep servicing deadlines even without a new frame.
+Grant expiration wins over a simultaneous repair. See the
+[bounded policy](../endpoints/tcp_window/#recover-a-short-flight)
+and [Linux examples](../../tests/tcp_linux/recovery.md).
+
+## Probe the final segment
+
+For a lost tail, call
+`service.enable_tail_probe(service, owner, handle, now)` under the
+same conditions. The option needs a new RTT sample and enough peer
+credit. It can be enabled separately or alongside early retransmit.
+Neither option grants more time or send credit. Cancel, revoke or
+expire the socket to end all pending work.
+
+A driver event with `tail_probe` repeats existing application bytes.
+Count these separately from `retry`, `probe` (zero-window persist)
+and `keepalive`. The [endpoint](../endpoints/tcp_window/#probe-the-last-data-segment)
+specifies the timer and ACK rules. The [Linux captures](../../tests/tcp_linux/tail.md)
+show an ordinary timeout following loss of both copies.
+
 ## Select TCP timestamps per socket
 
 Timestamps are off by default. On a fixed active or passive tuple,

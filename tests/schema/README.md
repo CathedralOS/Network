@@ -123,8 +123,11 @@ every exported reply with TShark after independent protobuf decoding.
 
 ## Transfer reports
 
-[Transfer tests](transfers.omg) check 62 IDs on 12 records, plus four
-HTTP/3 phase numbers. The [HTTP timing fields](../../hosted/http/streaming/timing.omg)
+[Transfer tests](transfers.omg) check 75 IDs on 16 records, four HTTP/3
+stream phases, four [transport selections](../../hosted/http3_browser/selection.omg) and eight [handoff](../../hosted/http3/handoff.omg)
+phases. Use separate enums for stream and handoff progress. Treat
+both local port fields as private by default.
+The [HTTP timing fields](../../hosted/http/streaming/timing.omg)
 use provider timestamps. The [QUIC report](../../hosted/http3/timing.omg)
 uses elapsed microseconds per batch. Do not combine raw clock origins.
 In the scheduled HTTP Progress record, field 1 retains the public name
