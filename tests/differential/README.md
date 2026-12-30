@@ -884,3 +884,14 @@ The transport headers are synthetic. The tests establish field and
 offset behavior. They exercise no live service. The
 `--dns` unicast transaction view skips these packets because unsolicited
 announcements and multiple responders do not follow its matching rules.
+
+### Packet diagnostics
+
+Run `make -f tests/differential/Makefile expert`. The [checks](expert.mk)
+match four failed checksums with TShark expert items, four ICMP errors
+using the outermost type and code, a DNS name error and both zero windows
+in the stalled TCP capture. TShark 4.4.19 marks all 169 checksums in that
+capture partial. Compare packet numbers when the reference exposes
+`tcp.checksum.partial`. The local test always checks the count. The check
+also cuts a PCAPNG record and verifies an empty selection, multiple
+findings per packet, file offsets and totals. Severity is local policy.

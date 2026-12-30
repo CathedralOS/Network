@@ -1,0 +1,191 @@
+// Packet-local observations. Keep absence, uncertainty and errors distinct.
+// A report can explain a capture without making a delivery decision.
+use {network_internet}/checksum.omg as sum;
+use inspect.omg as packet;
+use layers.omg as layer;
+
+public data Severity [copy] {
+    # 1 case Note;
+    # 2 case Warning;
+    # 3 case Error;
+}
+
+public const TRUNCATED: u8 = 1;
+public const MALFORMED: u8 = 2;
+public const UNSUPPORTED: u8 = 3;
+public const FRAGMENT: u8 = 4;
+public const LIMIT: u8 = 5;
+public const CHECKSUM: u8 = 6;
+public const RESET: u8 = 7;
+public const ZERO_WINDOW: u8 = 8;
+public const UNREACHABLE: u8 = 9;
+public const TIME_EXCEEDED: u8 = 10;
+public const TOO_BIG: u8 = 11;
+public const PARAMETER: u8 = 12;
+public const DNS_TRUNCATED: u8 = 13;
+public const DNS_ERROR: u8 = 14;
+
+public const PARTIAL: u8 = 15;
+
+public data Finding [copy] {
+    # 1 code: u8;
+    # 2 severity: Severity;
+    # 3 evidence: |packet|::Field;
+}
+
+public data Findings {
+    count: u64;
+    items: [Finding; 12];
+    omitted: u64;
+}
+
+public machine name(
+    code: u8
+) -> @[u8] {
+    transition {
+        code == TRUNCATED -> "capture.truncated",
+        code == MALFORMED -> "frame.malformed",
+        code == UNSUPPORTED -> "decode.unsupported",
+        code == FRAGMENT -> "ip.fragment",
+        code == LIMIT -> "decode.limit",
+        code == PARTIAL -> "checksum.partial",
+        code == CHECKSUM -> "checksum.mismatch",
+        code == RESET -> "tcp.reset",
+        code == ZERO_WINDOW -> "tcp.zero_window",
+        code == UNREACHABLE -> "icmp.unreachable",
+        code == TIME_EXCEEDED -> "icmp.time_exceeded",
+        code == TOO_BIG -> "icmp.too_big",
+        code == PARAMETER -> "icmp.parameter_problem",
+        code == DNS_TRUNCATED -> "dns.truncated",
+        code == DNS_ERROR -> "dns.rcode_nonzero",
+        _ -> "unknown"
+    }
+}
+
+public machine severity(
+    code: u8
+) -> Severity {
+    transition {
+        code == MALFORMED -> Severity::Error,
+        code == PARTIAL || code == UNSUPPORTED || code == FRAGMENT || code == DNS_TRUNCATED || code == DNS_ERROR -> Severity::Note,
+        _ -> Severity::Warning
+    }
+}
+
+machine append(
+    findings: @mutable Findings,
+    code: u8,
+    evidence: |packet|::Field
+) {
+    let position: u64 = findings.count;
+    match {
+        code == 0 -> {},
+        position >= 12 -> {
+            findings.omitted = findings.omitted +| 1;
+        },
+        _ -> {
+            findings.items[position] = Finding { code: code, severity: severity(code), evidence: evidence };
+            findings.count = position + 1;
+        }
+    };
+}
+
+public machine diagnose(
+    report: @|packet|::Report
+) -> Findings {
+    mutable findings: Findings;
+    let status: u8 = report.status;
+    let problem: u8 = match {
+        status == |packet|::INVALID -> MALFORMED,
+        status == |packet|::LIMIT -> LIMIT,
+        status == |packet|::UNSUPPORTED -> UNSUPPORTED,
+        status == |packet|::FRAGMENT -> FRAGMENT,
+        _ -> 0
+    };
+    // A short snap length can coincide with a separate decode limit.
+    match report.captured < report.original || status == |packet|::SHORT {
+        true -> append(@mutable findings, TRUNCATED, |packet|::Field { offset: report.captured,.. }),
+        false -> {}
+    };
+    append(@mutable findings, problem, |packet|::Field { length: report.captured,.. });
+    observe(@mutable findings, report, 0);
+    move findings
+}
+
+machine observe(
+    findings: @mutable Findings,
+    report: @|packet|::Report,
+    field_index: u64
+)
+    terminates by 64u64 -| field_index
+{
+    match field_index < 64 && field_index < report.count {
+        true -> {
+            let field: |packet|::Field = report.fields[field_index];
+            let code: u8 = match {
+                field.id == 16 && field.value == 0 -> CHECKSUM,
+                field.id == 63 && field.value == 3 -> CHECKSUM,
+                (field.id == 24 || field.id == 78) && field.value == 3 -> checksum(report, field.id),
+                field.id == 75 && (field.value & 4) != 0 -> RESET,
+                field.id == 76 && report.transport.protocol == 6 && field.value == 0 && (report.transport.flags & 7) == 0 -> ZERO_WINDOW,
+                field.id == 60 -> control(report, field.value),
+                field.id == 162 && field.value == 1 -> DNS_TRUNCATED,
+                field.id == 168 && field.value != 0 -> DNS_ERROR,
+                _ -> 0
+            };
+            append(findings, code, field);
+        },
+        false -> {}
+    };
+    transition {
+        field_index >= 64 || field_index >= report.count -> {},
+        _ -> observe(findings, report, field_index + 1)
+    }
+}
+
+machine control(
+    report: @|packet|::Report,
+    kind: u64
+) -> u8 {
+    let ipv6: bool8 = (report.protocols & |layer|::mask(|layer|::ICMP6, 0)) != 0;
+    let reason: u64 = |packet|::field(report, 61, 0).value;
+    transition {
+        ipv6 && kind == 1 -> UNREACHABLE,
+        ipv6 && kind == 2 -> TOO_BIG,
+        ipv6 && kind == 3 -> TIME_EXCEEDED,
+        ipv6 && kind == 4 -> PARAMETER,
+        ipv6 -> 0,
+        kind == 3 && reason == 4 -> TOO_BIG,
+        kind == 3 -> UNREACHABLE,
+        kind == 11 -> TIME_EXCEEDED,
+        kind == 12 -> PARAMETER,
+        _ -> 0
+    }
+}
+
+// Linux can hand off the folded pseudo-header sum to the NIC. Recognize
+// that exact seed on a mismatch. Keep the original status field untouched.
+machine folded(
+    half: u64
+) -> u16 {
+    let high: u16 = |sum|::add((half >> 48) as u16, ((half >> 32) & 65535) as u16);
+    let low: u16 = |sum|::add(((half >> 16) & 65535) as u16, (half & 65535) as u16);
+    |sum|::add(high, low)
+}
+
+machine checksum(
+    report: @|packet|::Report,
+    status_id: u16
+) -> u8 {
+    let header: |packet|::Transport = report.transport;
+    let source: u16 = |sum|::add(folded(header.source.high), folded(header.source.low));
+    let destination: u16 = |sum|::add(folded(header.destination.high), folded(header.destination.low));
+    let suffix: u16 = |sum|::add(header.protocol as u16, (header.declared & 65535) as u16);
+    let seed: u16 = |sum|::add(|sum|::add(source, destination), suffix);
+    let actual: |packet|::Field = |packet|::field(report, status_id -| 1, 0);
+    transition {
+        header.protocol == 0 || header.declared > 65535 || actual.id == 0 -> CHECKSUM,
+        actual.value == (seed as u64) -> PARTIAL,
+        _ -> CHECKSUM
+    }
+}
