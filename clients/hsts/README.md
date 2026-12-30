@@ -5,6 +5,12 @@ The pure package performs no resolution, clock or storage operations.
 The [hosted adapter](../../hosted/hsts) uses libpsl for the public suffix
 boundary when learning policy.
 
+Start with [policy.prepare](policy.omg) to check the port and active
+rules before granting contact. After a verified response, `policy.learn`
+uses [syntax.parse](syntax.omg) before selecting a slot or removing
+a rule. The [browser adapter](../../hosted/navigation/transport.omg)
+shows both decisions across redirects.
+
 ## Per-request checks
 
 Use 1–64 zero-initialized Entry records per isolated browser profile.

@@ -4,21 +4,29 @@
 consumer. Operations are pure Omega with explicit wall time. There is no
 automatic storage, filesystem access, header injection or network authority.
 
+Start with [jar.omg](jar.omg). On a response, `store` runs
+[Set-Cookie parsing](parse.omg), including [Expires conversion](date.omg),
+before checking protected entries and choosing a replacement. On a
+request, `header` uses [cookie visibility](cookie.omg) before sorting and
+sizing the field. The [hosted browser](../../hosted/navigation/cookies.omg)
+applies each header independently and invalidates cached content after
+a cookie mutation.
+
 ```omega
 use {network_url}/target.omg as url;
-use {network_cookies}/cookie.omg as k;
+use {network_cookies}/cookie.omg;
 use {network_cookies}/jar.omg;
 
-mutable cookies: [|k|::Cookie; 8];
-let t: |url|::Target = |url|::prepare("https://example.test/cart/view");
-mutable c: |k|::Context;
-c.now = 1700000000;
-c.credentials = |k|::SAME_ORIGIN;
-c.same_origin = true;
-c.same_site = true;
-let stored: u8 = |jar|::store(@mutable cookies[..], @t, @c, "theme=dark; Secure; Path=/");
+mutable cookies: [|cookie|::Cookie; 8];
+let target_url: |url|::Target = |url|::prepare("https://example.test/cart/view");
+mutable context: |cookie|::Context;
+context.now = 1700000000;
+context.credentials = |cookie|::SAME_ORIGIN;
+context.same_origin = true;
+context.same_site = true;
+let stored: u8 = |jar|::store(@mutable cookies[..], @target_url, @context, "theme=dark; Secure; Path=/");
 mutable value: [u8; 4096];
-let selected: |jar|::Result = |jar|::header(@mutable cookies[..], @t, @c, @mutable value[..]);
+let selected: |jar|::Result = |jar|::header(@mutable cookies[..], @target_url, @context, @mutable value[..]);
 ```
 
 Pass exactly one Set-Cookie field value per `store` call. Never comma-join
@@ -40,7 +48,7 @@ different users and profiles.
 | Field | Caller responsibility |
 | --- | --- |
 | `now` | Unix seconds in UTC |
-| `credentials` | Zero omits credentials, SAME_ORIGIN needs same_origin, INCLUDE allows credentials subject to policy |
+| `credentials` | `OMIT` suppresses credentials, `SAME_ORIGIN` needs same_origin, `INCLUDE` allows credentials subject to policy |
 | `same_origin` | Check canonical scheme, host and port against the request initiator |
 | `same_site` | Compute schemeful site for cookies including initiator, ancestors and redirect chain |
 | `navigation`, `safe_method` | Identify a top-level navigation and a safe HTTP method independently |
