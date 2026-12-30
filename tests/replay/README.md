@@ -20,3 +20,12 @@ The fixture was checked with tcpdump 4.99.5 and libpcap 1.10.5.
 
 The synthetic capture contains no live network data. The application's local
 UDP example has ephemeral ports and shares DNS semantics with this fixture.
+
+## Historical guest exchange
+
+`test_guest_udp` replays the two UDP challenge records from the
+[isolated Cathedral guest](../cathedral_guest). The current inspector
+excludes two bytes of Ethernet padding on the request. The provider
+decodes both captured directions, emits a byte-identical guest reply
+and refuses a damaged payload. The historical kernel is only needed to
+regenerate that capture.
