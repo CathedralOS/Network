@@ -133,6 +133,12 @@ response completion. HTTP measures the entire transfer, including any
 response body. Use `--decode dns PORT` for length-prefixed messages over
 TCP and `--dns` for UDP port 53. Filter before aggregation to isolate
 a service, flow or response class.
+
+For [MQTT 3.1.1](events.md#match-mqtt-replies), each selected CONNACK,
+PUBACK, PUBCOMP, SUBACK, UNSUBACK or PINGRESP contributes once. The
+elapsed time for QoS 2 runs from PUBLISH to PUBCOMP. Inspect individual
+`mqtt.step_time` fields for the intermediate stages. Unmatched, ambiguous
+or untimed final controls add to `missing`.
 For connection setup, see [TCP initial round-trip time](tcp.md#initial-round-trip-time).
 
 ```sh
@@ -143,7 +149,36 @@ build/inspect/inspect tests/differential/joins.pcap --dns --latency
 build/inspect/inspect tests/replay/dns.pcap --dns --latency --flows 512 --where 'dns.flags.response=true && flow.reverse=true'
 ```
 
-The first capture has two successful responses. Its p50 is 45.339 ms
+### Group responses by a numeric field
+
+Add `--by FIELD` after `--latency` for HTTP responses, DNS replies over
+UDP or TCP, MQTT terminal controls or TCP ACK round trips. Select a single numeric field as
+for `--values`. Use an indexed field to disambiguate repeated values.
+The selection runs after pairing. Unselected requests can still supply
+a duration. The ordinary histogram and protocol totals follow the groups.
+
+```sh
+build/inspect/inspect tests/differential/joins.pcap --dns --latency --by dns.qtype
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --latency --by http.response.code
+build/inspect/inspect tests/differential/tcp-dns.pcap --tcp --latency --by tcp.src_port
+build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --latency --by mqtt.msgtype
+```
+
+The first command separates two measured A replies (mean 7.5 ms)
+and one untimed A reply from one measured AAAA reply (2 ms).
+A `latency_group` reports the raw numeric key as a decimal string,
+sample count and missing durations. Measured groups include the mean,
+extrema in seconds and packet numbers for both extrema.
+
+The `latency_groups` summary counts responses with absent or repeated
+keys. Neither enters a group. The [table](../../../analysis/statistics/#response-groups)
+keeps the first 256 keys. Additional keys increment `omitted` for each
+response and produce exit 4. Those samples remain in the full histogram.
+Saturation also produces exit 4.
+
+### Read the histogram
+
+In the original HTTP example, the capture has two successful responses. Its p50 is 45.339 ms
 at packet 6. Its p95 and p99 are 46.356 ms at packet 11. The TCP DNS
 example has replies after one and two seconds. The replay command
 keeps only packet 6, the slower reply.

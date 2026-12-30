@@ -1,0 +1,109 @@
+// One live controlling peer. Require two independent consent responses
+// before returning the marker to its original sender.
+use {system}/time/time_host.omg as timer;
+use {system}/random/random.omg;
+use {omega}/language/core/collections/slice.omg;
+use {system}/network/network.omg as net;
+use {network_host}/datagram.omg as udp;
+use {network_ice_lite}/pair.omg;
+use {network_ice_lite}/consent.omg;
+
+machine now(
+) -> u64 {
+    |timer|::TimeHost::monotonic_ticks() / 1000000
+}
+
+machine send(
+    socket: @mutable |net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+{
+    let sent: bool8 = match blocks? |net|::NetworkService::send_datagram_to(socket, peer, bytes) {
+        |net|::TransferOutcome::Ok { count } -> count == bytes.length,
+        _ -> false
+    };
+    sent
+}
+
+machine probe(
+    state: @mutable |pair|::Pair,
+    socket: @mutable |net|::DatagramSocket,
+    peer: |net|::EndpointAddress
+) -> bool8
+    blocks?
+{
+    mutable id: [u8; 12];
+    mutable sample: [u8; 2];
+    mutable out: [u8; 128];
+    let fresh: bool8 = blocks? |random|::fill(@mutable id[..]) && blocks? |random|::fill(@mutable sample[..]);
+    let jitter: u16 = ((sample[0] as u16) << 8) | (sample[1] as u16);
+    let size: u64 = match fresh {
+        true -> |consent|::prepare(state, 7, now(), @id, jitter, @mutable out[..]),
+        false -> 0
+    };
+    let ticket: u64 = state.consent.serial;
+    let sent: bool8 = size > 0 && size <= 128 && |consent|::may_send(state, 7, now(), ticket) && blocks? send(socket, peer, @out[..size]);
+    |consent|::confirm(state, 7, now(), ticket, sent)
+}
+
+machine answer(
+    state: @mutable |pair|::Pair,
+    socket: @mutable |net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    packet: @[u8]
+) -> bool8
+    blocks?
+{
+    mutable response: [u8; 128];
+    let size: u64 = |pair|::prepare(state, 7, now(), packet, @mutable response[..]);
+    let ticket: u64 = state.serial;
+    let sent: bool8 = size > 0 && size <= 128 && |pair|::may_reply(state, 7, now(), ticket) && blocks? send(socket, peer, @response[..size]);
+    size == 0 || |pair|::confirm(state, 7, now(), ticket, sent)
+}
+
+machine serve(
+    state: @mutable |pair|::Pair,
+    socket: @mutable |net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    turn: u64,
+    replies: u64
+) -> bool8
+    requires turn <= 80
+    blocks?
+    terminates by 80u64 - turn
+{
+    mutable bytes: [u8; 4097];
+    let ready: bool8 = !|consent|::due(state, 7, now()) || blocks? probe(state, socket, peer);
+    let progress: u8 = match {
+        !ready || state.phase == |pair|::CLOSED -> 0,
+        _ ->
+            match blocks? |udp|::receive(socket, @mutable bytes[..], 200) {
+                |net|::DatagramReceiveOutcome::Ok { count, peer as sender } ->
+                    match {
+                        count > 4096 || !|udp|::same_peer(peer, sender) -> 1,
+                        !state.consent.enabled && |slice|::bytes_equal(@bytes[..count], "nominated") && |consent|::begin(state, 7, now(), "remoteshorttermpassword") ->
+                            1,
+                        |consent|::receive(state, 7, now(), @bytes[..count]) in |consent|::Evidence::Granted -> 2,
+                        blocks? answer(state, socket, peer, @bytes[..count]) -> 1,
+                        _ -> 0
+                    },
+                |net|::DatagramReceiveOutcome::Error { kind } ->
+                    match kind in |net|::NetworkErrorKind::TimedOut {
+                        true -> 1,
+                        false -> 0
+                    }
+            }
+    };
+    let total: u64 = match progress == 2 {
+        true -> replies +| 1,
+        false -> replies
+    };
+    let done: bool8 = total == 2 && |consent|::permitted(state, 7, now()) && blocks? send(socket, peer, "consented");
+    transition {
+        total == 2 -> done,
+        progress == 0 || turn == 80 -> false,
+        _ -> blocks? serve(state, socket, peer, turn + 1, total)
+    }
+}

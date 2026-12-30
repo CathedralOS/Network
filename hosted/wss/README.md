@@ -16,8 +16,8 @@ must be authorized to contact that origin, including addresses returned by the
 system resolver. There is no IP filtering or browser sandbox here.
 
 The direct libsoup 3 session sends the corresponding HTTPS Origin. No proxy,
-redirect following, ambient cookie jar, extension offer or cleartext
-fallback. GIO and the installed TLS provider authenticate the peer. The
+redirect following, ambient cookie jar or cleartext fallback. Only the explicit
+compression entry point offers an extension. GIO and the installed TLS provider authenticate the peer. The
 provider handles the handshake, frame processing and control frames. The
 private GLib context runs synchronously on the caller's thread.
 
@@ -75,8 +75,8 @@ system-roots request after a successful private-CA exchange.
 Use `protocol_to::<State, Handler::step>(endpoint, grant, address, ca,
 timeout_ms, protocol, state)` for a pinned session that requires one
 specific application protocol. Supply the token from trusted configuration.
-The same entry accepts an interactive adapter. The other entry points expect
-no selection. No entry permits compression.
+The same entry accepts an interactive adapter. An empty protocol is only valid for
+sessions that do not require a selection.
 
 The client checks 1 to 128 ASCII HTTP token bytes before opening a socket.
 It requires a single exact, case-sensitive Sec-WebSocket-Protocol response
@@ -84,6 +84,28 @@ before OPEN. A missing, changed or duplicate selection fails the upgrade
 without delivering any event. See [the nginx and websocketd fixtures](../../tests/wss_browser/main.omg).
 The public [Result](model.omg) numbers identify the outcome, peer close
 code, received count and sent count. They do not assign WebSocket opcodes.
+
+## Require isolated compression
+
+Use `deflate_to::<State, Handler::step>(endpoint, grant, address, ca,
+timeout_ms, protocol, state)` only with a trusted pinned peer and
+non-secret data. Pass an empty protocol for no selection or supply the
+same exact token as above. This opt-in grants no cookies. Other sessions
+keep the extension manager disabled, including profile sockets.
+
+The provider negotiates permessage-deflate. Before OPEN the client checks
+for an active extension and one response containing both
+`server_no_context_takeover` and `client_no_context_takeover`, in either
+order. Both directions start each compressed message with fresh history.
+Missing, repeated or additional parameters fail, including explicit window
+sizes. A peer can still send uncompressed messages. Never mix secrets and
+attacker-controlled bytes in a message. Compression can reveal lengths.
+
+The 16 KiB delivery check applies after inflation. The native provider can
+allocate more while processing a frame. Use a resource-limited worker
+and leave compression disabled for untrusted inputs. The nginx fixture
+tests the upgrade only, closing before data exchange. For independent
+compressed frame tests see Chromatic's `tests/origin.py`.
 
 ## Interactive applications
 

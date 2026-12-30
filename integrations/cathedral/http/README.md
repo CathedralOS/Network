@@ -29,6 +29,10 @@ kernel binding and imports shown in the [guest Build](../../../examples/resource
    The call drives short writes and reads, waiting one tick on
    `WouldBlock`. Reuse first checks for unsolicited bytes or idle
    shutdown. There is no replay on a stale connection.
+   With a matching provider, `get_when_ready` takes the same arguments
+   and uses [deferred reads](../streams/#wait-for-readable-data) for the
+   response. The reuse probe is always immediate. The request budget,
+   absolute deadline and terminal cleanup rules apply to both calls.
 3. For `Received`, inspect the HTTP status and use only the returned
    body prefix. Reuse the connection only if `reusable` is true.
    The final request asks the server to close, waits for EOF, sends

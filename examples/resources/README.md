@@ -44,8 +44,9 @@ make inspect
 make -f examples/resources/peer.mk replay
 ```
 
-Replay covers the four baseline runs below and two timing cases,
-[a delayed ACK](delayed-4.pcap) and [a repeated SYN+ACK](retry-6.pcap).
+Replay covers the four baseline runs below and three timing cases,
+[a delayed ACK](delayed-4.pcap), [a repeated SYN+ACK](retry-6.pcap)
+and [two waiting readers](pending-6.pcap).
 [The checks](peer.mk) examine DNS, addresses, TCP checksums, short writes
 and connection closure. The inspector reconstructs exact requests and
 response objects in the completed flows. In the cancelled flow it
@@ -82,7 +83,11 @@ route snapshots, inspector results, TShark output and `observed.costs`.
 
 ## Waiting for work
 
-The current [provider](provider.omg) waits for a client message or a
+The [consumers](consumer.omg) request a bounded wait for each response
+read. See [simultaneous readers](reading.md) to force both requests to
+wait at the same time and compare traffic with immediate reads.
+
+The [provider](provider.omg) waits for a client message or a
 timer after an idle turn. The [comparison guide](waiting.md) explains
 how to measure CPU use, latency, and progress on both channels.
 [Raw timings](timing.tsv) cover 32 guest runs.
