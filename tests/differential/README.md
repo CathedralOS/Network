@@ -905,6 +905,20 @@ percentile ranks and endpoints and the mean by final status. A
 [split POST](web-split.awk) separates the request header from the upload,
 adds an informational response and tests a reversing clock.
 
+[Filtered object export](web-object.mk) compares six response bodies
+with TShark, including interleaved HTTP/2 streams and the PUT echo.
+[Synthetic failures](web-object.awk) cover a conflicting retransmission,
+missing FIN, short and malformed suffixes and exhausted coverage. On Linux
+with strace, run the following commands to change the last chunk of a
+disposable copy after replay of the selected response. Expect exit 18
+and an empty output file from the inspector.
+
+```sh
+make inspect
+make -f tests/differential/web-mixed.mk
+make -f tests/differential/web-object.mk change
+```
+
 ## HTTP/2 response timing
 
 [http2-timing.mk](http2-timing.mk) replays a [private loopback

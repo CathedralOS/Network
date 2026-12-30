@@ -79,3 +79,4 @@ check:
 	done
 	$(MAKE) -s -f tests/differential/web-capture.mk check DIR="$$dir"
 	$(MAKE) -s -f tests/differential/web-transfers.mk check DIR="$$dir"
+	$(MAKE) -s -f tests/differential/web-object.mk check DIR="$$dir"
