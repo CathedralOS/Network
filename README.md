@@ -21,7 +21,7 @@ decoder. Neither depends on the other.
 | Rotate, replay or merge recordings | [segments](tools/segments/) for live PCAP rotation, ordered replay and multi-interface timestamp merge |
 | Share a link across concurrent applications | [Standalone sockets](stack/sockets/) and [mixed Linux peer example](tests/tcp_linux/sockets.md) |
 | Implement a packet provider | [Standalone UDP and TCP](stack/transport/), [Cathedral Frames](integrations/cathedral/) and [windowed TCP](endpoints/tcp_window/) |
-| Run Network inside Cathedral | [Two-task guest client](examples/cathedral/) with DHCP, DNS, scoped broker flows and TCP recovery |
+| Run Network inside Cathedral | [Two-task guest client](examples/cathedral/) with DHCP, DNS, TCP recovery and an optional [Chromatic URL entry](examples/chromatic/) |
 
 ## Try it
 

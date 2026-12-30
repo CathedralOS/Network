@@ -7,14 +7,12 @@ grant. Network supplies DHCP, address probing, routes, ARP, IPv4, UDP,
 DNS, TCP retransmission and HTTP framing. The sample uses the packages
 from **this checkout** without changing their implementations.
 
-| Start here | Responsibility |
+| Event | First decision |
 | --- | --- |
-| [main.omg](main.omg) | Enter the correct role, open kernel control channels, cancel or wait, release the device |
-| [client.omg](client.omg) | Build the DNS transaction, correlate the reply, enforce the destination and validate the HTTP result |
-| [broker.omg](broker.omg) | Issue scoped Reach and Serve grants, enforce the operation, forward both messages, revoke and test the old handle |
-| [interface.omg](interface.omg) | Pin a DHCP authority and reservation, drive the lease through three ARP probes, gate operations by lease generation |
-| [runtime.omg](runtime.omg) | Read the 100 Hz guest clock and emit serial messages |
-| [pump.omg](pump.omg) | Open and drive one authorized UDP or TCP socket over the driver, then reconcile byte counters and revoke the owner |
+| Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
+| Start with a URL | [Optional Chromatic entry](../chromatic/) canonicalizes and checks the origin and path |
+| Enter a guest task | [Shared service](service/entry.omg) checks the device grant and dispatches the role |
+| Follow the IPC exchange | [Service map](service/) links the client, platform control protocol, provider and socket pump |
 | [Socket service](../../stack/sockets/) | Reusable queue limits, timers, readiness and teardown shared with Linux peer tests |
 
 Only the exact A query for `omega.invalid` and `GET /stream` are
@@ -130,7 +128,7 @@ kernel checkout. The following prerequisites apply to the pins below.
   the resulting user ELF for vector instructions needing extended state.
 - The component packager inventories paths beneath Cathedral's source
   root. Stage the Network modules under `distribution/lab/network` and
-  rebase the two manifests' paths to Cathedral's existing libraries.
+  rebase the consumer and service manifests' paths to Cathedral's existing libraries.
   Do not mix different Frame declarations. The app depends on the
   platform's real frame, broker, shared-page and driver types.
 - [bundle.env](bundle.env) gives each task 128 private pages, four shared
@@ -244,7 +242,7 @@ the input or output paths. This target writes to that worktree.
 The clean 65172782 kernel passed the smoke harness with Omega
 e1b53fc4de4. W^X, timer wakes, Ring 3 system call and fault containment
 were reported. The guest used the resulting EFI image unchanged. The
-isolated application passed source layout with 1037 Omega package edges,
+isolated application passed source layout with 1039 Omega package edges,
 the 120-entry ABI check for x86-64 and AArch64, 31 adapter tests and 12
 socket tests on native and Psi. The harness and boundary checker
 reported unreachable branches. The app build reported the two deliberate

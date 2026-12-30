@@ -25,13 +25,16 @@ smoke:
 	done
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/adapter-test source/distribution/lab/network/Network/integrations/cathedral/build.omg </dev/null
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/sockets-test source/distribution/lab/network/Network/stack/sockets/build.omg </dev/null
+	if test "$(GUEST)" = chromatic; then
+	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/url-tests "$(PACKAGE)/navigation/build.omg" </dev/null
+	fi
 	timeout 180 "$$h" --build-tool "$$PWD" "$$OMEGA_BIN" linux_x86_64 omega-component-packager "$$OMEGA_LIBRARY_ROOT" </dev/null
 	tools="$$LAB/Cathedral-tools/build/prior"
 	timeout 300 "$$tools/user/builder/omega-program" build-user "$$PWD" "$$OMEGA_BIN" linux_x86_64 \
-	    "$$PWD/source/distribution/lab/network/Network/examples/cathedral" "$$LLVM_BIN/clang" "$$LLVM_BIN/ld.lld" \
+	    "$$PWD/$(PACKAGE)" "$$LLVM_BIN/clang" "$$LLVM_BIN/ld.lld" \
 	    "$$PWD/build/host/omega-component-packager/cathedral_omega_component_packager" "$$tools/component/elf/omega-program" \
 	    "$$tools/user/manifest/omega-program" "$$tools/user/linker/omega-program" "$$OMEGA_LIBRARY_ROOT" </dev/null
-	f=build/omega-user/distribution/lab/network/Network/examples/cathedral/program.elf
+	f=build/omega-user/$(patsubst source/%,%,$(PACKAGE))/program.elf
 	test -s "$$f"
 	objdump -d "$$f" >build/network-guest.asm
 	if grep -E '[[:space:]]v[a-z0-9]+[[:space:]]' build/network-guest.asm; then exit 1; fi
@@ -93,6 +96,7 @@ smoke:
 	grep -Fq "omega.invalid is $$ANSWER" dns.log
 	grep -aq 'Cathedral kernel: user bundle exited ok' serial.log
 	grep -aq 'Network supervisor has no device' serial.log
+	if test "$(GUEST)" = chromatic; then test "$$(grep -ac 'Chromatic origin and URL verified' serial.log)" = 1; fi
 	grep -aq 'Network DHCP lease and ARP probes verified' serial.log
 	if test "$$ANSWER" = 10.0.2.2; then
 	    test "$$(grep -ac 'Network closed flow denied' serial.log)" = 2
