@@ -15,6 +15,9 @@ driver dependency.
 For applications with access to a provider channel, see the
 [stream client](streams/). The [two-application guest](../../examples/streams/)
 shows how the provider binds independent sockets to those channels.
+The [Chat adapter](chat/) connects Cathedral's existing conversation
+model to one such datagram grant. [Run both participants](../../examples/streams/chat/)
+with a fixed Linux relay.
 [Incoming workers](../../examples/streams/incoming/) use the same
 channel calls to serve Linux connections on one approved listener.
 The [HTTP client](http/) can fetch several resources on one such socket.
