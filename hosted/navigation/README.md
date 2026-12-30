@@ -248,6 +248,30 @@ On OK, read `job.address[..job.size]` for the canonical final URL and
 On failure ignore job contents and supply a fresh URL on retry. Call
 `sites.revoke` to retire the profile. See the [dual-stack example](../../tests/pinned_pool/changes.omg).
 
+### Discover resources after an approved redirect
+
+Use `sites.load` for an uncached document and a dependent group.
+Use a fresh profile and the same grant setup as for `sites.get`.
+
+```omega
+let status: u8 = blocks? |sites|::load::<Discovery, Links>(
+    @mutable profile, partition, ca, @mutable pages[..], @mutable plan, @mutable children[..]
+);
+```
+
+Provide exactly one page slot and space for zero to eight resources.
+The [discovery callback](../../tests/pinned_pool/documents.omg) receives
+the final page and its origin once. Return Cancel to stop, or Ready with
+the number of children. Resolve each URL against the final page. Every
+child must have that origin. Another entry in the top-level grant cannot
+authorize a child. An invalid tail stops the whole group before dispatch.
+
+Each redirect closes its pool. Discovery and the child requests share
+the final pool and its five-second deadline. The underlying HTTP service
+may open additional connections. Check the aggregate status, every slot
+outcome, HTTP status, MIME type and any required integrity before using
+the bytes. On failure, discard all buffers. The document length clears.
+
 ## Authenticated streaming requests
 
 For [QUIC transfers](../http3_browser/#binary-transfers), use the HTTP/3
@@ -446,7 +470,10 @@ Run `make -f tests/pinned_pool/Makefile trace` with nginx, OpenSSL,
 strace and both loopback families on ports 30771–30773. The fixture
 checks HTTP/2 and HTTP/1.1 reuse, Host, SNI, credential changes,
 ambient proxy exclusion, a certificate for the address alone, an
-untrusted CA and rejection of a cross-origin redirect.
+untrusted CA and rejection of a cross-origin redirect. The paired-origin
+cases also check delivery on the final connection, child refusal, trust
+and partition changes, cancellation and redirect exhaustion. The trace
+requires 48 TCP contacts and matching closes.
 
 ## Independent same-origin resources
 
