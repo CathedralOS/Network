@@ -53,6 +53,7 @@ live:
 	jq -e '.written>0 and .written<256 and .dropped==0 and .interface_dropped==0' "$$dir/stats"
 	LAB
 	$(MAKE) -s -f tests/differential/mqtt5-peer.mk verify DIR="$$dir"
+	$(MAKE) -s -f tests/differential/mqtt-exchanges.mk verify PROFILE=mqtt5 PEER="$$dir/peer.pcap" DIR="$$dir"
 
 offline:
 	mkdir -p $(D)/mqtt5

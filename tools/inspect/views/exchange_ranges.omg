@@ -1,0 +1,308 @@
+// Preserve payload packet ranges for complete request/reply exchanges.
+// Each sender list stays in capture order even when requests are pipelined
+// and replies arrive out of order. Backlinks retain intermediate controls.
+public const LIMIT: i32 = 4;
+public const UNPAIRED: i32 = 19;
+
+public data Message [copy] {
+    start: u64;
+    previous: u64;
+    opening: bool8;
+    complete: bool8;
+    slot: u8;
+    selected: bool8;
+    valid: bool8;
+}
+
+public data Batch {
+    messages: [Message; 32];
+    count: u64;
+    error: i32;
+}
+
+public data Range {
+    start: u64;
+    stop: u64;
+    next: u64;
+    previous: u32;
+    selected: bool8;
+    valid: bool8;
+}
+
+public data Flow {
+    pending: [u64; 16];
+    first: [u64; 2];
+    last: [u64; 2];
+}
+
+public data Totals {
+    stored: u64;
+    awaiting: u64;
+    error: i32;
+}
+
+public data Plan {
+    flows: [Flow; 4096];
+    ranges: [Range; 131072];
+    totals: Totals;
+}
+
+// One packet can carry 16 replies and 16 new requests. Intermediate
+// acknowledgments keep their slot and require a turn from the other peer.
+public machine enqueue(
+    batch: @mutable Batch,
+    message: Message
+) {
+    let message_index: u64 = batch.count;
+    match {
+        message.slot == 0 -> {
+            match message.selected && batch.error == 0 {
+                true -> {
+                    batch.error = UNPAIRED;
+                },
+                false -> {}
+            };
+        },
+        message_index >= 32 -> {
+            batch.error = LIMIT;
+        },
+        _ -> {
+            batch.messages[message_index] = message;
+            batch.count = message_index + 1;
+        }
+    };
+}
+
+machine append(
+    totals: @mutable Totals,
+    ranges: @mutable [Range],
+    flow: @mutable Flow,
+    side: u64,
+    packet: u64,
+    message: Message,
+    previous_range: u64
+) -> u64
+    requires side < 2
+{
+    let range_index: u64 = totals.stored;
+    let previous: u64 = flow.last[side];
+    let link: u64 = match {
+        range_index >= ranges.length || previous_range > 0xffffffff -> {
+            totals.error = LIMIT;
+            0
+        },
+        _ -> {
+            ranges[range_index] = Range {
+                start: message.start,
+                stop: packet,
+                previous: previous_range as u32,
+                selected: message.selected,
+                valid: message.valid,
+                ..
+            };
+            let position: u64 = range_index + 1;
+            match previous > 0 && previous <= ranges.length {
+                true -> {
+                    ranges[previous - 1].next = position;
+                },
+                false -> {
+                    flow.first[side] = position;
+                }
+            };
+            totals.stored = position;
+            flow.last[side] = position;
+            position
+        }
+    };
+    link
+}
+
+// An MQTT QoS 2 terminal acknowledgment can refer to three earlier
+// stages. Mark the chain only when the final answer is available.
+machine select_chain(
+    ranges: @mutable [Range],
+    link: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+{
+    let previous: u64 = match link > 0 && link <= ranges.length {
+        true -> {
+            ranges[link - 1].selected = true;
+            ranges[link - 1].previous as u64
+        },
+        false -> 0
+    };
+    transition {
+        link == 0 || link > ranges.length || previous >= link || remaining == 0 -> false,
+        previous == 0 -> true,
+        _ -> select_chain(ranges, previous, remaining - 1)
+    }
+}
+
+public machine record(
+    totals: @mutable Totals,
+    ranges: @mutable [Range],
+    flow: @mutable Flow,
+    side: u64,
+    packet: u64,
+    message: Message
+) {
+    let slot: u64 = message.slot as u64;
+    let prior: u64 = match slot > 0 && slot <= 16 {
+        true -> flow.pending[slot - 1],
+        false -> 0
+    };
+    match {
+        totals.error != 0 -> {},
+        side >= 2 || message.start == 0 || message.start > packet || slot == 0 || slot > 16 -> {
+            totals.error = UNPAIRED;
+        },
+        message.opening -> {
+            // A new request cannot satisfy a selected request that expired
+            // in this slot. Its outstanding count survives slot reuse.
+            let retained: u64 = append(totals, ranges, flow, side, packet, message, 0);
+            flow.pending[slot - 1] = retained;
+            match message.selected {
+                true -> {
+                    totals.awaiting = totals.awaiting +| 1;
+                },
+                false -> {}
+            };
+        },
+        prior == 0 || prior > ranges.length -> {
+            totals.error = UNPAIRED;
+        },
+        _ -> {
+            flow.pending[slot - 1] = 0;
+            let already_selected: bool8 = ranges[prior - 1].selected;
+            mutable current: Message = message;
+            current.selected = already_selected || message.selected;
+            current.valid = ranges[prior - 1].valid && message.valid;
+            match {
+                ranges[prior - 1].stop != message.previous || message.previous >= packet -> {
+                    totals.error = UNPAIRED;
+                },
+                !message.complete -> {
+                    let retained: u64 = append(totals, ranges, flow, side, packet, current, prior);
+                    flow.pending[slot - 1] = retained;
+                    match current.selected && !already_selected {
+                        true -> {
+                            totals.awaiting = totals.awaiting +| 1;
+                        },
+                        false -> {}
+                    };
+                },
+                !current.selected -> {},
+                !current.valid || !select_chain(ranges, prior, 3) -> {
+                    totals.error = UNPAIRED;
+                },
+                _ -> {
+                    match already_selected {
+                        true -> {
+                            totals.awaiting = totals.awaiting -| 1;
+                        },
+                        false -> {}
+                    };
+                    _ = append(totals, ranges, flow, side, packet, current, prior);
+                }
+            };
+        }
+    };
+}
+
+public machine save(
+    totals: @mutable Totals,
+    ranges: @mutable [Range],
+    flow: @mutable Flow,
+    side: u64,
+    packet: u64,
+    batch: @Batch,
+    message_index: u64
+)
+    terminates by 32 -| message_index
+{
+    match {
+        totals.error == LIMIT -> {},
+        batch.error != 0 -> {
+            totals.error = batch.error;
+        },
+        message_index < batch.count && message_index < 32 -> record(totals, ranges, flow, side, packet, batch.messages[message_index]),
+        _ -> {}
+    };
+    transition {
+        totals.error != 0 || message_index >= batch.count || message_index >= 32 -> {},
+        _ -> save(totals, ranges, flow, side, packet, batch, message_index + 1)
+    }
+}
+
+public machine result(
+    totals: @Totals
+) -> i32 {
+    transition {
+        totals.error != 0 -> totals.error,
+        totals.awaiting > 0 -> UNPAIRED,
+        _ -> 0
+    }
+}
+
+machine advance(
+    ranges: @[Range],
+    packet: u64,
+    link: u64
+) -> u64
+    terminates by ranges.length -| link
+{
+    let next: u64 = match link > 0 && link <= ranges.length {
+        true -> ranges[link - 1].next,
+        false -> 0
+    };
+    transition {
+        link == 0 || link > ranges.length -> 0,
+        ranges[link - 1].selected && packet <= ranges[link - 1].stop -> link,
+        next <= link || next > ranges.length -> 0,
+        _ -> advance(ranges, packet, next)
+    }
+}
+
+public machine selected(
+    ranges: @[Range],
+    flow: @mutable Flow,
+    side: u64,
+    packet: u64
+) -> bool8
+    requires side < 2
+{
+    let link: u64 = advance(ranges, packet, flow.first[side]);
+    flow.first[side] = link;
+    transition {
+        link == 0 || link > ranges.length -> false,
+        _ -> packet >= ranges[link - 1].start
+    }
+}
+
+public machine packet(
+    plan: @mutable Plan,
+    batch: @mutable Batch,
+    checking: bool8,
+    slot: u64,
+    number: u64,
+    reverse: bool8,
+    payload: bool8
+) -> bool8 {
+    let side: u64 = match reverse {
+        true -> 1,
+        false -> 0
+    };
+    let keep: bool8 = match {
+        slot == 0 || slot > 4096 || side >= 2 || !payload -> false,
+        checking -> selected(@plan.ranges[..], @mutable plan.flows[slot - 1], side, number),
+        _ -> {
+            save(@mutable plan.totals, @mutable plan.ranges[..], @mutable plan.flows[slot - 1], side, number, batch, 0);
+            false
+        }
+    };
+    batch.count = 0;
+    batch.error = 0;
+    keep
+}
