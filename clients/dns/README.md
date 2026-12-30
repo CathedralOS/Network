@@ -116,3 +116,19 @@ replay through that epoch. A stale revocation cannot erase newer grants.
 Use the maximum epoch for permanent retirement. A new or reset session
 must always receive freshly authorized inputs. No DNS answer grants
 permission to contact an address.
+
+## One HTTPS service offer
+
+Prepare a [service.Request](service.omg) with the origin DNS name and port,
+an independently approved target and port, and the required explicit ALPN.
+`question` builds an ID-zero HTTPS query for a single exclusive encrypted
+exchange. `check` accepts the complete response body and selects a compatible
+binding. An omitted port retains the original port. With a non-default
+origin port use a named target. A root target would denote the prefixed
+owner and cannot match an ordinary hostname in this profile.
+
+A [DoH](../../hosted/doh/discover.omg) or [DoT](../../hosted/dot/discover.omg)
+lookup returns the transport outcome and a separate selection. Check both.
+NO_MATCH can indicate a present but incompatible offer. Only `empty` on
+a checked NO_MATCH indicates a narrowly supported negative answer. See
+[the fallback policy](../../hosted/routed_https/#discover-a-service).
