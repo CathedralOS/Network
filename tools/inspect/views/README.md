@@ -13,6 +13,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--tcp` or `--decode tcp PORT` | [Allocate per-conversation histories](events.omg) | [Segment fields](events/tcp.omg) from [sequence and window evidence](../../../analysis/tcp/sequence.omg) |
 | `--interval SECONDS --sum FIELD,...` | [Read numeric occurrences](../../../analysis/query/numbers.omg) | [Render shared measures](measures.omg) on [each clock](../../../analysis/statistics/measures.omg) |
 | Event `--interval` | Count [matching events on each packet](events.omg) | [Completed event and packet bins](events/interval.omg) |
+| `--conversations --protobuf` | [Select complete conversations](conversations.omg) | [Bounded encoder](protobuf.omg) and [external schema](../conversations.proto) |
 | `--latency` | Select [stream responses and ACKs](events/latency.omg) or [UDP replies](dns_latency.omg) | [Histogram output](latency.omg) and [observed percentile bounds](../../../analysis/statistics/latency.omg) |
 | `--names` or `--capture-names` | `scan` selects a Name Resolution Block | [Address annotations](resolution.omg) and [reader](../../../analysis/capture/pcapng/names.omg) |
 | `--metadata` or `--capture` | `scan` keeps the original record | [Annotations](annotations.omg) or [capture output](capture.omg) |

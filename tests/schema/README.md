@@ -35,6 +35,22 @@ integers and the most negative clock offset. Discard the entire buffer
 on error. Treat decoded offsets as untrusted. Verify the capture identity,
 section and byte range before opening the referenced bytes.
 
+## Conversation reports
+
+[flows.omg](flows.omg) looks up the 56 fields across eight record types
+by their Omega IDs and checks their semantic names. The packet Endpoint
+is declared in evidence.omg and also exported through inspect.omg.
+[The CLI schema](../../tools/inspect/conversations.proto) uses those IDs
+for the corresponding fields. The tool reads the Stage number from
+Omega's active case. Its envelope has a separate numbering scope.
+
+After `make inspect` run `make -f tests/schema/conversations.mk check`.
+The fixture checks both directions against protoc, preserves stream
+numbers through filtering, checks a no-match query and requires a
+partial report and exit 4 at capacity one. The [scale test](conversations.mk)
+runs with `make -f tests/schema/conversations.mk scale` and compares
+every exported reply with TShark after independent protobuf decoding.
+
 ## Maintain a stable mapping
 
 Public outcomes in the wire, analysis, client and stack packages use
