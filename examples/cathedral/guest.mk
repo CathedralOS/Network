@@ -58,7 +58,9 @@ define check_peers
 	    command -v iptables >/dev/null
 	    command -v tshark >/dev/null
 	fi
-	if test "$(GUEST)" != cathedral; then
+	if test "$(GUEST)" = listening; then
+	    command -v tshark >/dev/null
+	elif test "$(GUEST)" != cathedral; then
 	    if test "$(GUEST)" = events; then modes=(allowed refused media unsafe)
 	    elif test "$(GUEST)" = sharing; then modes=(stream pressure ambiguous allowed refused cancelled expired stale disconnected)
 	    elif test "$(GUEST)" = concurrent; then
@@ -83,7 +85,11 @@ package smoke tap:
 	done
 	NETWORK="$$PWD"
 	if test "$@" = tap; then
-	    test "$(GUEST)" = sharing || { echo 'Use GUEST=sharing for tap' >&2; exit 1; }
+	    case "$(GUEST)" in
+	        sharing) export LISTENING=0;;
+	        listening) export LISTENING=1;;
+	        *) echo 'Use GUEST=sharing or GUEST=listening for tap' >&2; exit 1;;
+	    esac
 	    if test "$(IP_VERSION)" = 6; then
 	        export IP6TABLES="$${IP6TABLES:-ip6tables}"
 	        command -v "$$IP6TABLES" >/dev/null
