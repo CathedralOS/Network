@@ -463,6 +463,37 @@ END_STREAM removes the last completion signal. The inspector refuses
 the entire catalog and both individual exports in all three cases.
 Removing a TCP FIN separately tests incomplete transport evidence.
 
+### Large HTTP/2 peer transfer
+
+Run `make inspect` then `make -f tests/differential/http2-peer.mk`.
+The default target expands [a local capture](http2-peer.pcap.gz)
+with gzip. Its only endpoints are loopback peers and its files are
+repeated ASCII A and B bytes. The [test](http2-peer.mk) compares the
+catalog's DATA counts and lengths with TShark per stream, then compares
+both bodies with TShark's HTTP object exports and the original patterns.
+The inspector runs with a 3,072 KiB stack.
+
+| Stream | Nonempty DATA frames | Exported bytes |
+| ---: | ---: | ---: |
+| 1 | 321 | 1,310,720 |
+| 3 | 81 | 327,719 |
+
+For an independent exchange, run
+`make -f tests/differential/http2-peer.mk live` on Linux with unprivileged
+user and network namespaces, libpcap, iproute2, nghttp and nghttpd.
+Set `NGHTTP` and `NGHTTPD` to override the executable paths. The optional
+target creates a fresh network namespace with only its own loopback
+link, serves the synthetic files on 127.0.0.1 port 38082 and records
+that port for three seconds or 4096 packets. A 4095-byte per-stream
+window keeps many DATA frames in flight over the exchange. The run
+fails on reported drops or unavailable isolation. It never falls back
+to capturing on the parent interface.
+
+The included capture used nghttp2 1.64.0 with `nghttp -w 12 --no-dep`
+and zero reported drops. A second run can change packet boundaries,
+stream scheduling and timestamps. Compare the newly observed counts
+to TShark on that same file. Keep fresh files under `build/differential`.
+
 ## PCAPNG file dissection
 
 `make -f tests/differential/Makefile metadata` asks TShark to read

@@ -53,7 +53,9 @@ inspect:
 	(ulimit -s 3072; timeout 10 build/inspect/inspect tools/inspect/fixtures/objects.pcap --follow 1 --large --objects) | cmp - tools/inspect/fixtures/objects.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/objects.pcap --follow 1 --large --object 3 </dev/null >build/refused.bin 2>/dev/null ; test $$? = 11
 	test ! -s build/refused.bin
-	for arguments in '--objects 1' '--object' '--object 0' '--object 65' '--object 1 extra' '--decoded 1' '--http2 --objects'; do timeout 10 build/inspect/inspect tools/inspect/fixtures/objects.pcap --follow 1 --large $$arguments </dev/null >build/refused.bin 2>/dev/null ; test $$? = 2 && test ! -s build/refused.bin || exit 1; done
+	for arguments in '--objects 1' '--object' '--object 0' '--object 65' '--object 1 extra' '--decoded 1' '--http2' '--http2 --decoded 1' '--http2 --object 1 extra' '--http2 --raw-a'; do timeout 10 build/inspect/inspect tools/inspect/fixtures/objects.pcap --follow 1 --large $$arguments </dev/null >build/refused.bin 2>/dev/null ; test $$? = 2 && test ! -s build/refused.bin || exit 1; done
+	(ulimit -s 3072; timeout 10 build/inspect/inspect tools/inspect/fixtures/http2.pcap --follow 1 --large --http2 --object 2) >build/second-large.bin
+	printf 'second!' | cmp - build/second-large.bin
 	$(SMALL_STACK) tools/inspect/fixtures/export.pcap --follow 1 --raw-a </dev/null >build/export-a.bin
 	printf '\000\377AB\n' | cmp - build/export-a.bin
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-b </dev/null >build/export-b.bin

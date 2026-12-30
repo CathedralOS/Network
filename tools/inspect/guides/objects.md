@@ -54,8 +54,8 @@ and request pairing before exporting any object. It accepts up to 64
 final responses and 64 parts per body. A gap in the last object causes
 exit 9 even for `--object 1`. A malformed final chunk causes exit 10.
 
-This mode preserves content coding. Use the retained profiles for
-HTTP/2 or optional decoding. The [benchmark](../../../tests/benchmarks/capture/#large-http-export)
+This mode preserves content coding. Use the retained profile for
+optional decoding. The [benchmark](../../../tests/benchmarks/capture/#large-http-export)
 compares both exported bodies with TShark.
 
 ### Decode a stored representation
@@ -108,3 +108,22 @@ byte. Missing peers, invalid frames or HPACK, inconsistent declared
 lengths, resets and unsupported HTTP semantics reject the whole catalog.
 See the [HTTP/2 object profile](../../../analysis/streams/README.md#http2-object-catalog)
 for limits and `--follow FIRST --full --http2` for frame diagnostics.
+
+### Large HTTP/2 transfers
+
+Use `--large --http2` on a seekable capture that stays unchanged during
+inspection. The example reads two interleaved streams with 321 and 81
+DATA frames from an [isolated peer capture](../../../tests/differential/README.md#large-http2-peer-transfer).
+
+```sh
+gzip -dc tests/differential/http2-peer.pcap.gz >build/http2-peer.pcap
+build/inspect/inspect build/http2-peer.pcap --follow 1 --large --http2 --objects
+build/inspect/inspect build/http2-peer.pcap --follow 1 --large --http2 --object 1 >build/alpha.bin
+```
+
+The [large TCP limits](tcp.md#large-transfers) apply across both directions.
+Each direction permits 65,536 HTTP/2 frames. Up to 64 request streams
+share that frame budget. The [reader](../views/large/http2.omg) reserves
+one maximum-sized HTTP/2 frame buffer and stores selected DATA offsets.
+It re-reads the selected payloads only after validating every stream.
+This mode preserves stored content coding.

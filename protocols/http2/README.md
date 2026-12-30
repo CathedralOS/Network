@@ -8,7 +8,13 @@ use the 24-bit protocol ceiling and avoid claiming negotiated compliance.
 Only OK advances the state. On SHORT retain the prefix and supply more
 bytes. Stop on INVALID or LIMIT.
 
-The envelope is nine bytes. Consume nine plus length on success. The
+The envelope is nine bytes. Call `wire_size` with the envelope to plan a
+read of the complete frame. A zero result means the envelope is short.
+This size includes the header and does not validate the frame. The
+[object reader](../../analysis/streams/h2_windows.omg) uses it to fetch
+one frame at a time from verified storage.
+
+Consume nine plus length on success. The
 start and size identify the content range within that frame. For DATA,
 HEADERS and PUSH_PROMISE this excludes padding and any prefix fields.
 For other types the range covers the whole payload. The value records
