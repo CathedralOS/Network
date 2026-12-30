@@ -153,3 +153,63 @@ from grants for routed application traffic.
 
 See the [isolated TAP recipe](../../tests/tcp_linux) with `ASSIGN=1`
 for a dnsmasq and Linux HTTP interoperability test over both families.
+
+## Listening for several TCP clients
+
+[listener.omg](listener.omg) multiplexes four routed streams on one scoped
+local address and port. A fresh `Listener` owns all connection storage.
+Keep it in provider memory. Each slot has its own TCP state, PMTU history
+and 4096-byte send and receive rings. Never use handles as authorization.
+
+1. Call `listen` with a `Policy`. Set the local link, port, per-peer
+   slot quota (1–4), positive handshake and idle intervals in milliseconds,
+   optional absolute expiry and SACK preference. Half-open and closing
+   connections count against both limits. All clocks are monotonic.
+2. Use `prime` to resolve a provider-authorized remote IP, even before
+   the first SYN. Transmit each returned control frame once and honor
+   the returned retry deadline. Supply replies to `input`. The host
+   answers ARP or NDP requests and authenticates the scope as for a
+   single stream. It must approve the peer IP independently of the frame
+   and pass a fresh initial sequence number for each new connection.
+   This API permits any nonzero remote port for an approved address.
+3. Call `input` with each frame for this listener, including correlated
+   ICMP errors. An existing tuple takes priority. A new tuple needs a
+   valid SYN and the current next-hop MAC. Only successful admission
+   consumes a slot or generation. `Full` means no room for a new SYN
+   candidate or no generation numbers left. It does not certify the
+   candidate's checksum. Rejected packets receive no reset.
+4. Repeatedly call `accept` until the returned handle has generation
+   zero. Only established connections can be claimed, once each. Check
+   `info` for the remote endpoint, phase, readable count, EOF and
+   closure. `read` and `write` return the prefix consumed. Queue an
+   orderly FIN with `close` and keep polling. `discard` forcibly releases
+   that handle, for example on individual revocation. Call `stop` to
+   revoke the entire listener. It preserves the generation counter.
+   Scope all handles to the same table instance, invalidate them when
+   replacing the table and reset application storage on each accept.
+5. Call `poll` after input or application work. Transmit the returned
+   frame once and repeat immediately while size is positive. Scheduling
+   rotates across slots. A peer without a route or usable mapping cannot
+   prevent the other slots from transmitting. The final idle deadline
+   includes all slot deadlines. Also poll after route changes. The
+   provider owns the output budget and the shared neighbor cache.
+
+`input`, `accept` and `poll` reclaim expired and terminal slots.
+A duplicate SYN cannot extend the handshake deadline. Establishment,
+new contiguous bytes, an advancing cumulative ACK or a positive
+application read renew the idle interval. Polls, duplicate packets and
+queued writes alone do not. TCP TIME-WAIT retains the tuple through its
+own deadline, including extensions on duplicate FINs. Listener expiry
+or explicit revocation takes precedence. Closed connections with unread
+bytes remain readable until drained or expired. Use `active`,
+`high_water`, `closed`, `reset` and `expired` to observe occupancy and
+automatic cleanup. This bounded listener has no SYN cookies, automatic
+grant policy, wildcard local address or public network qualification.
+
+Run `make check-integrations/cathedral` with the sibling checkout.
+[listener_tests.omg](listener_tests.omg) exercises both IP families,
+same-port clients on different addresses, checksum and length rejection,
+quota and table exhaustion, round-robin scheduling, independent buffers,
+expiry, stale handles, tuple reuse and TIME-WAIT. The
+[Linux listener lab](../../tests/tcp_linux/listener.md) tests real TCP
+clients and the HTTP parser on an isolated TAP.
