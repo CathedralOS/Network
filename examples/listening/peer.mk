@@ -32,8 +32,10 @@ fi
 select_source() {
     ip -"$$IP_VERSION" route replace "$$subnet" dev guest-tap src "$$1" "$${route_options[@]}"
     isolated
-    ip -"$$IP_VERSION" route get "$$guest_address" | grep -Fq "src $$1 "
+    ip -"$$IP_VERSION" route get "$$guest_address" >"listener/route-$$1.log"
+    grep -Fq "src $$1 " "listener/route-$$1.log"
 }
+ip -o addr show dev guest-tap >listener/addresses.log
 select_source "$$denied"
 status=0
 timeout 2 bash -c 'exec 3<>"/dev/tcp/$$guest_address/18180"' || status=$$?
@@ -138,6 +140,8 @@ verify:
 	        printf '%s\t%s\t%s\t%d\t2\t%s\n' "$$packet" "$$source" "$$destination" "$$flags" "$$payload"
 	    done >listener/tshark.tsv
 	tail -n +2 "$$summary" | cmp - listener/tshark.tsv
+	timeout 10 tshark -r "$$capture" -Y 'tcp && (ip.addr == 10.0.2.9 || ipv6.addr == 2001:db8:1::9)' -Tfields -e frame.number </dev/null >listener/denied.tsv
+	tail -n +2 "$$summary.denied" | cut -f1 | cmp - listener/denied.tsv
 	echo 'PASS: four Linux clients, stale connection, reused slot, reset, two FIN exchanges'
 
 replay:

@@ -30,6 +30,13 @@ answer leaves a socket turn available. An uncertain descriptor completion
 fails the turn. [The TAP trial](../../sharing/tap.md) forces Linux to
 forget the guest's mapping while one client withholds credit.
 
+The [listening guest](../../listening/) has its own task entry and
+[pinned peer policy](../../listening/session.omg). It calls
+[pump.admit](pump.omg) with a nonzero fixture sequence to allow new
+connections on its listener. Outgoing clients leave passive admission
+disabled. [The output path](pump.omg) transmits a reset once or polls
+for a scheduled frame. Both paths stop on uncertain device submission.
+
 The profile comes from the launch artifact. Neither an IPC message nor a
 DNS response can extend it. To trace a request, follow both ends of the
 authenticated channel in [the launch profile](../bundle.env).
