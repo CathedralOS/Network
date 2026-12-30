@@ -10,6 +10,7 @@ PACKAGES += protocols/ndp stack/neighbor
 PACKAGES += analysis/conversations
 PACKAGES += stack/routing
 PACKAGES += endpoints/tcp_window
+PACKAGES += protocols/url
 INTEGRATION = integrations/cathedral tests/replay
 CHECKS = $(addprefix check-,$(PACKAGES) $(INTEGRATION))
 .PHONY: test integration verify inspect loopback bench format-check $(CHECKS)
@@ -37,6 +38,8 @@ inspect:
 	! grep -Fq '"hex"' build/provenance.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl
 	cmp tools/inspect/follow.jsonl build/follow.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fragments.pcapng --reassemble </dev/null >build/fragments.jsonl
+	cmp tools/inspect/fragments.jsonl build/fragments.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 2 </dev/null 2>/dev/null ; test $$? = 8
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 18446744073709551616 </dev/null 2>/dev/null ; test $$? = 2
 
@@ -61,3 +64,8 @@ source-check:
 	@set -e; for package in $(PACKAGES) $(INTEGRATION) examples/loopback examples/http benchmarks/packet; do \
 		timeout 120 $(OMEGA) --check --verify $$package/build.omg </dev/null; \
 	done
+
+.PHONY: idna
+idna:
+	$(RUN) --build-dir build/idna tests/idna/build.omg </dev/null
+	timeout 10 build/idna/idna </dev/null

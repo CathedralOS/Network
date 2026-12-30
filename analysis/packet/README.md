@@ -46,3 +46,8 @@ ARP and DHCP option offsets. The [CLI](../../tools/inspect/README.md)
 projects these fields from local PCAP and PCAPNG files.
 
 Conversation consumers can also read `report.transport`. A protocol of 6 or 17 identifies a decoded TCP or UDP header. Offset, header size, captured extent and declared extent are relative to the frame and exclude padding. Fragmented IP traffic stops before this stage. `vlan_stack` packs the tag count above two 12-bit VLAN IDs, with the outer tag in bits 12–23.
+
+`report.fragmented` records a detected non-atomic IPv4 or IPv6 fragment.
+`report.ip_offset` locates the IP header in that frame, including after
+VLAN tags. The [offline inspector](../../tools/inspect/README.md) uses
+these values to drive optional reassembly outside the packet decoder.
