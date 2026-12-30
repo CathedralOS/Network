@@ -107,6 +107,7 @@ http2-capture:
 compare: mixed-web
 mixed-web:
 	$(MAKE) -s -f tests/differential/web-mixed.mk check
+	$(MAKE) -s -f tests/differential/stream-expert.mk check
 
 .PHONY: http2-events
 compare: http2-events

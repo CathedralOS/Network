@@ -101,6 +101,35 @@ Reuse after a non-success response also requires application approval.
 The [guest adapter](../../integrations/cathedral/http/#send-a-binary-put)
 takes the body slice directly.
 
+## Read a byte range
+
+Use `get_range(session, address, first, count, total, validator, out)`
+for a known-length resource. The [header writer](request.omg) adds
+one closed byte interval. The origin, request budget, short-buffer
+and connection rules are the same as for GET. Use a 4864-byte output
+for a maximal request. Only send the prefix returned by `Send`.
+
+- `total` is a positive size of up to 18 decimal digits, pinned by
+  the caller. The interval starts at the zero-based `first` and spans
+  1–8192 bytes. It must fit inside that representation.
+- The first interval at zero may omit the validator. Continuations
+  require the exact strong ASCII ETag for the same URL and variant.
+  The client writes it as If-Range. A weak tag or invalid interval
+  fails locally without spending a request.
+- [Verify](interval.omg) the 206 response before copying any bytes.
+  Require the exact range, whole length, body count and a single strong
+  ETag of at most 256 bytes. This wraps the [shared interval parser](../../protocols/http/range.omg).
+  A full 200 response, changed tag, missing tag or multipart reply
+  retires the session. No automatic restart or append is safe.
+- After `Received`, save the approved prefix
+  `session.selection.tag[..session.selection.tag_length]` before
+  issuing another request. The caller owns storage and the committed
+  offset. The [Cathedral adapter](../../integrations/cathedral/http/#resume-a-download)
+  maintains those values across intervals.
+
+A server supplies the ETag. Verify integrity
+separately before trusting downloaded data.
+
 ## Bounds
 
 The [framer](../../protocols/http/) handles split headers, fixed lengths,

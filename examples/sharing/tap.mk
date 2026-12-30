@@ -69,6 +69,10 @@ run:
 	            modes=(trusted untrusted wrongname outdated nogrant)
 	        elif test "$${REFUSALS:-0}" = 1; then modes=(probes)
 	        else modes=(direct fallback alternate alias expire wrongid truncated); fi
+	    elif test "$${DOWNLOAD:-0}" = 1; then
+	        test "$${DNS_TTL:-0}:$${DNS_TCP:-0}:$${UPLOAD:-0}" = 0:0:0
+	        export http_profile=resources/download
+	        modes=(ranges replacement missing)
 	    elif test "$${UPLOAD:-0}" = 1; then
 	        test "$${DNS_TTL:-0}" = 0 && test "$${DNS_TCP:-0}" = 0 || exit 1
 	        export http_profile=resources/upload
@@ -384,6 +388,7 @@ run:
 	    MODE="$$mode" TRANSPORT=tap make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/sharing/peer.mk" verify
 	done
 	if test "$${SERVICE:-0}" = 1; then echo 'PASS: verified DNS and scoped HTTP dispatch'; exit 0; fi
+	if test "$$http_profile" = resources/download; then echo 'PASS: bounded downloads and validator refusals'; exit 0; fi
 	if test "$$http_profile" = resources/upload; then echo 'PASS: bounded binary upload and readback'; exit 0; fi
 	if test "$${DNS_TTL:-0}" = 1; then echo 'PASS: DNS reuse, expiry and parent replacement'; exit 0; fi
 	if test "$${DNS_TCP:-0}" = 1; then echo 'PASS: bounded DNS TCP fallback'; exit 0; fi

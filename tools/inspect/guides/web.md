@@ -157,6 +157,7 @@ message, frame or header block began. The reported packet is where
 the failure became visible. These references do not identify an
 offending byte or assign blame to a peer.
 
+The same option supports [direct HTTP, TLS and DNS profiles](diagnostics.md).
 See [the stable diagnostic codes](../../../analysis/streams/diagnosis.omg)
 and the [TShark checks](../../../tests/differential/web-expert.mk).
 

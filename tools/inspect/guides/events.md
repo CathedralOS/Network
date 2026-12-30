@@ -11,6 +11,7 @@ Use [`--tcp` or `--decode tcp PORT`](tcp.md#tcp-segments-across-conversations)
 for ACKs and receive windows in capture order. Payload replay cannot
 recover original segment order, repeated bytes or ACK-only packets.
 
+- [Diagnose stream failures, TLS alerts and ambiguous DNS](diagnostics.md)
 - [Save the completing packets](captures.md#save-packets-that-complete-matching-events)
 - [Count selected events over time](intervals.md#event-intervals)
 - [Check recent retransmissions](#check-recent-retransmissions)

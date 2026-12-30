@@ -73,7 +73,7 @@ check:
 	test -s $(D)/partial
 	$(DECODE) <$(D)/partial >$(D)/prefix
 	if grep -q '^summary ' $(D)/prefix; then exit 1; fi
-	for options in '--tcp --expert --tsv tcp.stream' '--decode tls 443 --expert' '--tcp --protobuf --expert' '--decode tls 443 --protobuf' '--tcp --protobuf --tsv tcp.stream' '--tcp --protobuf --where http.time'; do
+	for options in '--tcp --expert --tsv tcp.stream' '--decode tls 443 --expert --protobuf' '--tcp --protobuf --expert' '--decode tls 443 --protobuf' '--tcp --protobuf --tsv tcp.stream' '--tcp --protobuf --where http.time'; do
 	  status=0
 	  $(INSPECT) $(D)/stalled.pcap $$options >$(D)/bad 2>/dev/null || status=$$?
 	  test $$status = 2
