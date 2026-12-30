@@ -12,6 +12,12 @@ GUEST ?= cathedral
 IP_VERSION ?= 4
 RELOAD ?= 0
 REDIRECTS ?= 0
+ACCEPT ?= 0
+ifneq ($(ACCEPT),0)
+ifneq ($(GUEST):$(ACCEPT),streams:1)
+$(error Select ACCEPT=1 only with GUEST=streams)
+endif
+endif
 DNS_TCP ?= 0
 DNS_TTL ?= 0
 UPLOAD ?= 0
@@ -225,6 +231,12 @@ stage:
 	    sed -i 's/|provider|::run(/|provider|::run_with_dns_tcp(/' "$$entry"
 	    grep -Fq '|provider|::run_with_dns_tcp(' "$$entry"
 	fi
+	if test "$(ACCEPT)" = 1; then
+	    entry="$$stage/examples/streams/main.omg"
+	    sed -i 's/^use provider.omg;$$/use server.omg as provider;/;s/^use consumer.omg;$$/use worker.omg as consumer;/' "$$entry"
+	    grep -Fxq 'use server.omg as provider;' "$$entry"
+	    grep -Fxq 'use worker.omg as consumer;' "$$entry"
+	fi
 	if test "$(GUEST)" = events; then
 	    for dependency in clients/eventsource protocols/sse examples/events examples/events/subscription; do
 	        mkdir -p "$$stage/$$dependency"
@@ -288,6 +300,7 @@ replay:
 	$(MAKE) --no-print-directory -f examples/sharing/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/listening/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/streams/incoming/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-dns
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-renewal

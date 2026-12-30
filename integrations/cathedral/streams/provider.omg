@@ -24,6 +24,18 @@ public data Permit [copy] {
     bytes_per_second: u64;
 }
 
+// The trusted provider owns the listening socket. Each device-free
+// worker may claim one child per authenticated channel flow.
+public data Worker [copy] {
+    owner: u64;
+    provider: u64;
+    service: u64;
+    connections: u64;
+    send_bytes: u64;
+    bytes_per_second: u64;
+    expires: u64;
+}
+
 // A waiting caller holds no shared page on the provider. Keep only
 // the identity and limits needed to answer this exact request.
 public data Pending [copy] {
@@ -40,6 +52,9 @@ public data Endpoint {
     bound: |binding|::Binding;
     permit: Permit;
     active: bool8;
+    listener: |model|::Handle;
+    accepted: u64;
+    peer_port: u16;
     opened: |model|::Opened;
     flow: u64;
     number: u32;
@@ -66,6 +81,50 @@ public machine attach(
     permit: Permit,
     now: u64
 ) -> bool8 {
+    mutable candidate: |routed|::Channel;
+    let valid: bool8 = permit.route.remote_port != 0 && (permit.route.local_port as u64) +| permit.connections <= 65536 && |routed|::bind(
+        @mutable candidate,
+        permit.route,
+        now
+    );
+    valid && reserve(endpoint, table, service, channel, permit, |model|::Handle { .. }, now)
+}
+
+// Authority comes from an existing listening socket. No application
+// page supplies an address, owner, port or socket handle.
+public machine attach_listener(
+    endpoint: @mutable Endpoint,
+    table: @mutable |broker|::Broker,
+    service: @mutable |model|::Service,
+    channel: |ipc|::Channel,
+    listener: |model|::Handle,
+    worker: Worker,
+    now: u64
+) -> bool8 {
+    mutable route: |routed|::Binding = |sockets|::listener_binding(service, worker.provider, listener, now);
+    let allowed: bool8 = route.local_port != 0 && worker.expires > now && worker.expires <= route.expires;
+    route.expires = worker.expires;
+    let permit: Permit = Permit {
+        owner: worker.owner,
+        listener: worker.provider,
+        service: worker.service,
+        route: route,
+        connections: worker.connections,
+        send_bytes: worker.send_bytes,
+        bytes_per_second: worker.bytes_per_second
+    };
+    allowed && reserve(endpoint, table, service, channel, permit, listener, now)
+}
+
+machine reserve(
+    endpoint: @mutable Endpoint,
+    table: @mutable |broker|::Broker,
+    service: @mutable |model|::Service,
+    channel: |ipc|::Channel,
+    permit: Permit,
+    listener: |model|::Handle,
+    now: u64
+) -> bool8 {
     let policy: |model|::Policy = |model|::Policy {
         scope: permit.route.link.scope,
         sockets: 1,
@@ -74,9 +133,8 @@ public machine attach(
     };
     let allowed: bool8 = endpoint.permit.owner == 0 && channel.receiver != channel.sender && channel.receiver != 0 && channel.sender != 0 && permit.owner != 0
         && permit.listener != 0 && permit.owner != permit.listener && permit.service != 0 && permit.connections > 0 && permit.connections <= 16
-        && permit.route.local_port != 0 && permit.route.remote_port != 0 && (permit.route.local_port as u64) +| permit.connections <= 65536 && permit.bytes_per_second >= 2400;
-    mutable candidate: |routed|::Channel;
-    let granted: bool8 = allowed && |routed|::bind(@mutable candidate, permit.route, now) && (|sockets|::grant(service, permit.owner, policy, now) in |model|::Status::OK);
+        && permit.route.local_port != 0 && permit.bytes_per_second >= 2400;
+    let granted: bool8 = allowed && (|sockets|::grant(service, permit.owner, policy, now) in |model|::Status::OK);
     let valid: bool8 = match granted {
         false -> false,
         true -> {
@@ -91,6 +149,7 @@ public machine attach(
                 true -> {
                     endpoint.channel = channel;
                     endpoint.permit = permit;
+                    endpoint.listener = listener;
                     endpoint.bound.caller = permit.owner;
                     endpoint.bound.listener = permit.listener;
                     endpoint.bound.reach = reach;
@@ -184,16 +243,23 @@ public machine control_with_reset(
 ) -> bool8 {
     out.size = 0;
     let live: bool8 = now >= service.now && authorized(endpoint, table, now);
+    let incoming: bool8 = endpoint.listener.generation != 0;
     let port: u64 = (endpoint.permit.route.local_port as u64) +| endpoint.attempts;
     let ok: bool8 = match {
         !live -> false,
-        op == |control|::OPEN && endpoint.flow == 0 && |binding|::active(table, @endpoint.bound) && port <= 65535 && endpoint.attempts < endpoint.permit.connections -> {
-            mutable route: |routed|::Binding = endpoint.permit.route;
-            route.local_port = port as u16;
+        op == |control|::OPEN && endpoint.flow == 0 && |binding|::active(table, @endpoint.bound) && (incoming || port <= 65535) && endpoint.attempts < endpoint.permit.connections -> {
+            endpoint.peer_port = 0;
             endpoint.flow = endpoint.bound.flow;
             endpoint.number = 0;
             endpoint.attempts = endpoint.attempts +| 1;
-            endpoint.opened = |sockets|::open(service, endpoint.permit.owner, |model|::Mode::Connect, route, sequence, now);
+            endpoint.opened = match incoming {
+                true -> |model|::Opened { status: |model|::Status::WouldBlock, .. },
+                false -> {
+                    mutable route: |routed|::Binding = endpoint.permit.route;
+                    route.local_port = port as u16;
+                    |sockets|::open(service, endpoint.permit.owner, |model|::Mode::Connect, route, sequence, now)
+                }
+            };
             true
         },
         op == |control|::CHECK -> endpoint.flow != 0 && endpoint.flow == endpoint.bound.flow && |binding|::active(table, @endpoint.bound),
@@ -253,6 +319,24 @@ machine perform(
     result
 }
 
+// OPEN reserves one attempt. The first READY with a pending established
+// connection claims it. Other commands cannot consume a backlog entry.
+machine admit(
+    endpoint: @mutable Endpoint,
+    service: @mutable |model|::Service,
+    now: u64
+) {
+    let child: |model|::Accepted = |sockets|::accept_for(service, endpoint.permit.listener, endpoint.listener, endpoint.permit.owner, now);
+    endpoint.opened = |model|::Opened { status: child.status, handle: child.handle };
+    match child.status in |model|::Status::OK {
+        true -> {
+            endpoint.accepted = endpoint.accepted +| 1;
+            endpoint.peer_port = child.binding.remote_port;
+        },
+        false -> {}
+    };
+}
+
 // Execute only a charged Message event. A malformed request or an
 // out-of-order number is terminal. A successful empty response means
 // the owner requested a wait. Poll resume before sending that reply.
@@ -273,11 +357,15 @@ public machine execute(
         true -> {
             endpoint.number = command.number;
             endpoint.requests = endpoint.requests +| 1;
+            match command.action == |wire|::READY && endpoint.listener.generation != 0 && (endpoint.opened.status in |model|::Status::WouldBlock) {
+                true -> admit(endpoint, service, now),
+                false -> {}
+            };
             let result: |model|::Result = match endpoint.opened.status in |model|::Status::OK {
                 true -> perform(service, endpoint.permit.owner, endpoint.opened.handle, command, page, now),
                 false -> |model|::Result { status: endpoint.opened.status, .. }
             };
-            match command.action == |wire|::READ_WHEN_READY && (result.status in |model|::Status::WouldBlock) {
+            match (endpoint.opened.status in |model|::Status::OK) && command.action == |wire|::READ_WHEN_READY && (result.status in |model|::Status::WouldBlock) {
                 true -> {
                     endpoint.pending = Pending {
                         flow: flow,

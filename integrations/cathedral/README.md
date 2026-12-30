@@ -9,6 +9,8 @@ Never take a grant, peer identity or deadline from packet bytes.
 For applications with access to a provider channel, see the
 [stream client](streams/). The [two-application guest](../../examples/streams/)
 shows how the provider binds independent sockets to those channels.
+[Incoming workers](../../examples/streams/incoming/) use the same
+channel calls to serve Linux connections on one approved listener.
 The [HTTP client](http/) can fetch several resources on one such socket.
 
 The [standalone transport](../../stack/transport/) owns route, neighbor,
