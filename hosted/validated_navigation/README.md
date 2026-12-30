@@ -4,6 +4,7 @@
 group and verifies its chosen endpoint through [local DNSSEC](../dnssec/).
 Each call owns a new resolver context and a separate [pinned pool](../navigation/#choose-a-pool-endpoint).
 The normal browser transport has no dependency on libunbound.
+For a response-driven page pool, see [signed reuse](#signed-reuse).
 For an HTTP/3 connection, see [quic.watch](#http3).
 
 See the [application](../../tests/validated_https/pages.omg) and
@@ -117,7 +118,54 @@ Run `make -f tests/validated_https/Makefile quic-trace` with the
 OpenSSL and strace. Reserve the same loopback ports as the TCP lab,
 including UDP 30767. The [application](../../tests/validated_https/quic.omg)
 checks an IPv4 document and an IPv6 group sharing private cookies and
-HSTS. The resolver and origin logs and socket trace verify five DoT
-connections, two UDP bindings and all seven closes. Cases include a
+HSTS. The resolver and origin logs and socket trace verify ten DoT
+connections, five UDP bindings and all fifteen closes. Cases include a
 family mismatch, a changed signed record, an ungranted answer, a mixed-origin
 batch, a trust-model switch, cancellation and revocation.
+
+## Signed reuse
+
+Use [session.serve](session.omg) for TCP or [quic.serve](quic.omg) for a
+direct HTTP/3 origin. The caller supplies the same browser, authorized
+peers and resolver settings as for `watch`, plus a page budget of 1 to
+1024, separate controller and refill state, up to eight page slots and
+the initial count. Check the [TCP and QUIC examples](../../tests/validated_https/pool.omg)
+and [QUIC adapter](../../tests/validated_https/quic.omg).
+
+```omega
+let lease: |secure|::Lease = blocks? |secure|::serve::<Controller, Pages, active, refill>(
+    @mutable app, credentials, partition, origin, @settings, resolver_grant,
+    peers, timeout_ms, maximum, @mutable controller, @mutable pages, slots, initial
+);
+```
+
+The first submission must pass browser and grant checks before DNS.
+The DNS controller gets the same cancellation turns as in `watch`.
+A secure answer must match an independently authorized peer and have
+positive TTL. A single-use `watch` can still use a zero-TTL response.
+A successful match fixes the numeric endpoint, TLS identity, origin,
+trust and partition through all subsequent submissions. Every new
+group is preflighted before its first request. One page may change
+cookies and HSTS policy for the next page.
+
+The [refill callback](../http/rounds.omg) sees accepted slots, their
+count and the remaining page budget. Choose Finish, Cancel or Submit
+with a fresh count. Read `lease.visit` for outcome and resolver evidence.
+`lease.goaway` reports peer retirement on HTTP/3. Callers must retain
+their own count of consumed pages. Redirects, failures and early
+retirement can leave slots unprocessed.
+
+`lease.ttl_seconds` is libunbound's TTL for the selected family, including
+alias limits. `lease.deadline_ms` is the earlier of the caller's deadline
+and the TTL measured from just before lookup, in Linux monotonic
+milliseconds. No callback renews that time. A blocking callback can
+delay cleanup. On return, an expired lease stops the transport before
+another request. Each call releases its connection and resolver. To
+continue, make a fresh call with new grants and a fresh DNSSEC check.
+The API never retries or falls back to another resolver or transport.
+
+The loopback labs on both transports sign a zero-TTL address and a
+two-second alias of a longer-lived address. They delay a refill beyond
+that TTL and try a different origin and a changed address grant. Peer
+logs check every question and request. Socket traces check that the
+previous origin closed before another resolver connection opened.

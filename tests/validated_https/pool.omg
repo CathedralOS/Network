@@ -1,0 +1,152 @@
+// Both transports receive the same grants and callback scenarios. A
+// successful group may set a cookie, but never authorizes the next URL.
+use {network_hosted_http}/rounds.omg;
+use {network_navigation}/session.omg as nav;
+use {network_navigation}/browser.omg;
+use {network_racing}/race.omg;
+use {network_validated_navigation}/session.omg as secure;
+use {network_hosted_dnssec}/resolve.omg as dnssec;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use watch.omg;
+use pages.omg;
+
+data Scenario [copy] {
+    case Continue;
+    case CrossOrigin;
+    case Expired;
+}
+
+data State {
+    scenario: Scenario;
+    calls: u64;
+    ready: bool8;
+}
+
+machine refill(
+    state: @mutable State,
+    slots: @mutable [|nav|::Resource],
+    completed: u64,
+    remaining: u64
+) -> |rounds|::Decision
+    blocks?
+    terminates?
+{
+    state.calls = state.calls +| 1;
+    let ready: bool8 = slots.length == 1 && completed == 1 && remaining > 0 && slots[0].page.status == 200 && slots[0].page.outcome == |nav|::OK;
+    let next: |rounds|::Decision = match {
+        !ready || slots.length != 1 -> |rounds|::Decision::Cancel,
+        state.calls == 2 -> {
+            state.ready = slots[0].page.sent == 1 && slots[0].page.length == 3 && @slots[0].bytes[..3] == "yes";
+            |rounds|::Decision::Finish
+        },
+        slots[0].page.length != 2 || @slots[0].bytes[..2] != "ok" -> |rounds|::Decision::Cancel,
+        _ -> {
+            state.ready = match state.scenario {
+                Scenario::CrossOrigin -> |pages|::page(@mutable slots[0], "https://other.signed.example.net:30767/never"),
+                Scenario::Continue -> |pages|::page(@mutable slots[0], "http://app.signed.example.net:30767/inspect"),
+                Scenario::Expired -> {
+                    Pause::sleep(2200000);
+                    |pages|::page(@mutable slots[0], "https://short.signed.example.net:30767/never")
+                }
+            };
+            |rounds|::Decision::Submit { count: 1 }
+        }
+    };
+    next
+}
+
+data Run<App> = machine(
+    app: @mutable App,
+    settings: @|secure|::Settings,
+    peer: |race|::Candidate,
+    grant: @[u8],
+    state: @mutable State,
+    slots: @mutable [|nav|::Resource],
+    initial: u64
+) -> |secure|::Lease blocks? terminates?;
+
+machine tcp(
+    app: @mutable |browser|::Browser,
+    settings: @|secure|::Settings,
+    peer: |race|::Candidate,
+    grant: @[u8],
+    state: @mutable State,
+    slots: @mutable [|nav|::Resource],
+    initial: u64
+) -> |secure|::Lease
+    blocks?
+    terminates?
+{
+    let peers: [|race|::Candidate; 1] = [peer];
+    mutable client: |watch|::Client;
+    blocks? |secure|::serve::<|watch|::Client, State, |watch|::Monitor::active, refill>(
+        app,
+        |browser|::SAME_ORIGIN,
+        10,
+        grant,
+        settings,
+        @|pages|::NAME[..],
+        @peers[..],
+        5000,
+        3,
+        @mutable client,
+        state,
+        slots,
+        initial
+    )
+}
+
+machine test<App, const Serve: Run<App>>(
+    app: @mutable App,
+    fresh: @mutable App,
+    settings: @|secure|::Settings,
+    peer: |race|::Candidate
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable state: State;
+    state.scenario = Scenario::Continue;
+    mutable slots: [|nav|::Resource; 1];
+    let home: bool8 = |pages|::page(@mutable slots[0], "https://app.signed.example.net:30767/home");
+    let invalid: |secure|::Lease = blocks? Serve(app, settings, peer, @|pages|::SITE[..], @mutable state, @mutable slots[..], 2);
+    let valid: |secure|::Lease = blocks? Serve(app, settings, peer, @|pages|::SITE[..], @mutable state, @mutable slots[..], 1);
+    let accepted: bool8 = state.calls == 2 && state.ready && valid.visit.outcome == |nav|::OK && valid.visit.validation == |dnssec|::SECURE && valid.visit.selected.grant == peer.grant
+        && valid.ttl_seconds > 0 && valid.deadline_ms > 0 && !valid.goaway;
+    state = State { scenario: Scenario::CrossOrigin, .. };
+    let again: bool8 = |pages|::page(@mutable slots[0], "https://app.signed.example.net:30767/home");
+    let crossed: |secure|::Lease = blocks? Serve(app, settings, peer, @|pages|::SITE[..], @mutable state, @mutable slots[..], 1);
+    let stopped: bool8 = state.ready && state.calls == 1 && crossed.visit.outcome == |nav|::REFUSED;
+    // A previous signed connection cannot be used with changed grants.
+    mutable missing: |race|::Candidate = peer;
+    missing.octets[3] = 99;
+    let reset: bool8 = |pages|::page(@mutable slots[0], "https://app.signed.example.net:30767/never");
+    let mismatch: |secure|::Lease = blocks? Serve(app, settings, missing, @|pages|::SITE[..], @mutable state, @mutable slots[..], 1);
+    let denied: bool8 = mismatch.visit.validation == |dnssec|::SECURE && mismatch.visit.outcome == |nav|::REFUSED && mismatch.visit.selected.grant == 0;
+    let zero: bool8 = |pages|::page(@mutable slots[0], "https://zero.signed.example.net:30767/never");
+    let unusable: |secure|::Lease = blocks? Serve(fresh, settings, peer, "https://zero.signed.example.net:30767", @mutable state, @mutable slots[..], 1);
+    let refused: bool8 = unusable.visit.validation == |dnssec|::SECURE && unusable.visit.outcome == |nav|::REFUSED && unusable.ttl_seconds == 0
+        && unusable.visit.selected.grant == peer.grant && unusable.deadline_ms == 0 && state.calls == 1;
+    state = State { scenario: Scenario::Expired, .. };
+    let short: bool8 = |pages|::page(@mutable slots[0], "https://short.signed.example.net:30767/home");
+    let expired: |secure|::Lease = blocks? Serve(fresh, settings, peer, "https://short.signed.example.net:30767", @mutable state, @mutable slots[..], 1);
+    transition {
+        !home || !again || !zero || !short || !reset -> 180,
+        invalid.visit.outcome != |nav|::REFUSED || invalid.visit.validation != |dnssec|::REFUSED -> 181,
+        !accepted -> 182,
+        !stopped -> 183,
+        !denied -> 184,
+        !refused -> 185,
+        expired.visit.outcome != |nav|::TIMEOUT || expired.ttl_seconds != 2 || expired.visit.elapsed_ms < 2000 || state.calls != 1 || !state.ready -> 186,
+        _ -> 0
+    }
+}
+
+// Keep the transport's callback ceiling intact. Only the fixture binds
+// GLib's microsecond delay on the already-loaded Linux provider.
+boundary trait Pause {
+    machine sleep(
+        microseconds: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+}
