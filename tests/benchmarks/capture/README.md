@@ -74,6 +74,9 @@ under strace paired each of the three mappings with a release.
 
 The ordinary `check` target exercises an 8192-conversation input, a
 one-row shortfall, invalid capacity and denied allocation. The
+`--conversations --latency` check selects the same 8192 connections
+using only reverse-direction packets. Each incomplete opening must
+appear once in the missing count with a 3072 KiB stack. The
 `flow-options` checks also cover retained stream IDs, histogram counts,
 subset bytes, endpoint filters and negated predicates. It requires
 no large reference file.

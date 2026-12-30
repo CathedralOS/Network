@@ -5,6 +5,7 @@
 Start with the first observed packet number of a [conversation](../../../analysis/conversations/). Use [application records](applications.md) for individual protocol messages and [stream events](events.md) to query every conversation on a port. Run commands from the Network root.
 
 - [Conversations and TCP evidence](#conversations-and-tcp-evidence)
+- [Initial round-trip time](#initial-round-trip-time)
 - [TCP sequence and ACK analysis](#tcp-sequence-and-ack-analysis)
 - [Binary TCP export](#binary-tcp-export)
 - [Large transfers](#large-transfers)
@@ -72,6 +73,45 @@ the table filled.
 Each direction retains up to 4096 bytes of [TCP evidence](../../../analysis/tcp/). Check the direction’s rejection counts and boundary conflicts before interpreting its spans. Span offsets start at the direction’s sequence base. Each span names the first contributing packet, with zero for a gap, and the first conflicting packet, with zero for none. Spans split at 512 bytes or a change in provenance. Disputed and missing ranges remain explicit. The synthetic [TCP capture](../fixtures/tcp.pcap) has one missing byte, one disputed byte, a retransmission and one byte in the reverse direction.
 
 **`--hex` exposes payload data.** Only use it on captures authorized for payload inspection. It adds lower-case hexadecimal data to observed spans and a second `alternative` string to disputed spans. Neither is present on a gap. See [expected output](../fixtures/follow.jsonl) for the synthetic example.
+
+## Initial round-trip time
+
+Use `--conversations --latency [--capacity N] [--where EXPR]` for one
+initial RTT measurement per selected TCP connection. This is the
+elapsed time from the first SYN to the ACK completing the three-way
+handshake. Each observation names the final ACK packet. For time from
+a request to its response, use [response latency](statistics.md#response-latency).
+
+```sh
+build/inspect/inspect tests/differential/joins.pcap --conversations --latency
+build/inspect/inspect tests/differential/joins.pcap --conversations --latency --capacity 512 --where 'frame.number=4'
+gzip -dc tests/differential/proxy-peer.pcap.gz > build/proxy-peer.pcap
+build/inspect/inspect build/proxy-peer.pcap --conversations --latency --where 'tcp.dst_port=30660'
+```
+
+The first command measures 5 ms at packet 19 and 10 ms at packet 5.
+Five other TCP connections have incomplete openings, and one starts
+midstream. The second command matches only the SYN-ACK in packet 4.
+That packet selects the complete connection, including the final ACK
+in packet 5. The last command finds nine handshakes with a p50 of
+119 µs. Later resets do not erase completed openings.
+
+The histogram identifies the metric as `tcp.analysis.initial_rtt`.
+Read its [percentile bounds](statistics.md#response-latency) in seconds.
+Each selected TCP connection that lacks a measurement contributes to
+`missing`. Selected UDP conversations contribute to `excluded`.
+The final `tcp_handshake_summary` distinguishes the following outcomes.
+
+| Counter | Opening evidence |
+| --- | --- |
+| `measured` | Matching SYN, SYN-ACK and final ACK with ordered timestamps |
+| `incomplete` | End of capture before the full handshake |
+| `midstream` | The first segment cannot establish a conventional opening |
+| `ambiguous` | An unexpected segment, such as a repeated SYN or SYN-ACK, interrupts the opening |
+| `untimed` | A complete handshake has missing, reversed or incompatible clocks |
+
+A capacity shortfall leaves the available observations visible and
+returns exit 4. Check `limited_packets` before using the distribution.
 
 ## TCP sequence and ACK analysis
 

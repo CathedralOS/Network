@@ -63,6 +63,7 @@ check: programs
 	grep -Fq '"first":8192,"last":8193' build/distinct-match.jsonl
 	grep -Fq '"stream":8191,"matched_packets":1,"first_match":8193' build/distinct-match.jsonl
 	grep -Fq '"limited_packets":0,"tracked_conversations":8192' build/distinct-match.jsonl
+	ulimit -s 3072; $(INSPECT) build/clients.pcap --conversations --latency --capacity 8192 --where 'flow.reverse=true' | jq -es 'length==2 and .[0].missing==8192 and .[1].incomplete==8192 and .[1].matched_packets==8192 and .[1].limited_packets==0'
 	status=0; $(INSPECT) build/clients.pcap --conversations --capacity 8191 --where 'flow.reverse=true' >build/distinct-limit.jsonl 2>build/distinct-limit.stderr || status=$$?; test $$status = 4
 	grep -Fq '"limited_packets":2,"tracked_conversations":8191,"matched_packets":8191' build/distinct-limit.jsonl
 	for capacity in 0 1048577; do status=0; $(INSPECT) build/clients.pcap --conversations --capacity "$$capacity" >/dev/null 2>/dev/null || status=$$?; test $$status = 2; done

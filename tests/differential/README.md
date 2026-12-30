@@ -552,8 +552,16 @@ in another trace must keep its response ambiguous. A two-section
 PCAPNG combines the same six-microsecond delay from a microsecond and
 a nanosecond clock. Both measurements must share a histogram bucket.
 
+The TCP check compares TShark's `tcp.analysis.initial_rtt` values and
+ACK packet numbers for nine [proxy connections](proxy-peer.pcap.gz)
+and the two complete handshakes in [joins.pcap](joins.pcap). Repeating
+a SYN or SYN-ACK makes the opening ambiguous. An earlier ACK timestamp
+leaves an untimed opening. None of these three cases supplies an RTT
+sample. A filter matching only later packets still selects the entire
+opening exactly once.
+
 ```sh
-make -f tests/differential/Makefile latency udp-latency
+make -f tests/differential/Makefile latency udp-latency handshake-latency
 ```
 
 ## Exact time selection
