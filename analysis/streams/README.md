@@ -618,6 +618,25 @@ after an eviction. Inconsistent FINs and payload past a known FIN also
 fail. No history can fill a sequence gap. See the [boundary tests](tests/recent.omg)
 and [capture adapter](../../tools/inspect/views/events/retransmissions.omg).
 
+## Begin at the first visible payload
+
+Keep the strict `ordered.accept` path when the sender's SYN is required.
+A caller inspecting a capture without that handshake can opt into
+`ordered.start_visible(@mutable state, segment, length)` immediately before
+`accept` on the same complete payload. It returns true only once for an
+unstarted cursor, a nonzero packet ID and a nonempty ACK segment without
+SYN or RST. The caller must validate application framing from the first
+byte. This operation makes no claim about prior bytes, authentication or
+transaction alignment.
+
+The live `ordered.State` has a new `visible_start: u64` field. Explicit
+initializers should set it to zero or use `..`. Zero-initialized callers
+keep the strict behavior. On acceptance, propagate the nonzero origin
+packet through result metadata, including after recent-byte history
+promotion. A subsequent SYN cannot validate an inferred start. See
+[retransmission tests](tests/recent.omg) and the
+[report policy](../../tools/inspect/guides/events.md#start-without-a-captured-handshake).
+
 ## Streaming TLS dissection across flows
 
 `ordered.omg` verifies TCP sequence continuity separately in each direction.

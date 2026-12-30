@@ -39,6 +39,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Query or save HTTP/1.1 and HTTP/2 messages together | `--decode web PORT[,PORT] [--capture-exchanges]` | [Mixed HTTP](guides/web.md) |
 | Track more than 4,096 active service conversations | `--decode http PORT --decoders 8192` | [Busy services](guides/busy.md) |
 | Decode applications on fragmented IPv4 and IPv6 | `--timeline dns:53,web:80 --reassemble --reorder` | [Fragmented application traffic](guides/packets.md#decode-applications-on-fragmented-ip) |
+| Inspect HTTP/1, DNS or TLS after a missing handshake | `--decode http PORT --midstream` | [Visible TCP starts](guides/events.md#start-without-a-captured-handshake) |
 | Wait for missing TCP bytes in an application scan | `--decode http PORT --reorder` | [Out-of-order TCP delivery](guides/reordering.md) |
 | Filter and export replies from several services | `--timeline dns:53,web:80 --tsv dns.id,web.response.status --where 'dns.response_to or web.response'` | [Mixed events](guides/timeline.md#export-a-table-of-matching-events) |
 | Trace several services in capture order | `--timeline dns:53,web:80,tls:443,quic:443` | [Service timeline](guides/timeline.md) |
