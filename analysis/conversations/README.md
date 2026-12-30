@@ -101,6 +101,20 @@ even if a timestamp is absent or decreasing, in which case `measured`
 returns false. This measures the span at the capture point, without
 assuming one-way transit times or inferring endpoint state.
 
+### Aggregate a caller-sized listing
+
+Use [endpoint_index.collect](endpoint_index.omg) for a larger input.
+Supply a fresh zeroed slice with space for two endpoint cells per
+retained conversation and the populated prefix length of the input.
+Check `valid` before reading the first `count` rows. The maximum is
+2097152 endpoint slots for 1048576 conversations. A short slot array
+or an impossible input count fails before the first insertion.
+
+Both collectors share [identity and counter updates](endpoints.omg).
+They group by section, interface, device, VLAN stack, address family,
+transport, IP address and port. A single endpoint talking to itself
+counts one conversation and participates in both directions.
+
 ## Stream numbers
 
 A retained conversation also has a zero-based `stream` counted separately
