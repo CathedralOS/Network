@@ -42,6 +42,7 @@ make -f tests/peers/Makefile
 | `make -f tests/peers/Makefile resolver` | [dnsmasq](../examples/resolver/) serves aliases, negative responses and a truncated datagram retried over TCP. |
 | `make idna psl` | IDNA normalization and public suffix policy use native providers. |
 | `make -f tests/https/Makefile` | nghttpd and OpenSSL check ALPN, HTTP versions, wrong trust or name, gzip, cancellation and concurrent transfers. |
+| `make -f tests/streaming/Makefile` | nginx, OpenSSL and nghttpd check POST and PUT payloads, decoded chunks, read deadlines and consumer cancellation. |
 | `make -f tests/navigation/Makefile` | Verify private session reuse, cookie selection, status 304 and redirect authorization. |
 | `make -f tests/cors/Makefile` | nginx logs preflights, permitted requests and withheld credentials. Compare line by line. |
 | `make -f tests/hsts/Makefile` | curl and Omega learn from the same TLS response and upgrade a child domain. |

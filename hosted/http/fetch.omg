@@ -1,3 +1,4 @@
+use {omega}/language/core/authority/time_authority.omg as clock;
 use {network_url}/target.omg as url;
 use {omega}/language/core/memory/unsafe.omg as trust;
 use {omega}/language/core/authority/network_authority.omg as auth;
@@ -1201,4 +1202,622 @@ machine store_field(
         false -> {}
     };
     copied
+}
+
+// One typed consumer per call, outside the native callback boundary.
+// First delivery has an empty slice and reports the verified response head.
+// Subsequent slices contain decoded bytes. False stops before the next read.
+public trait Consumer<State> {
+    machine receive(
+        state: @mutable State,
+        response: @Response,
+        headers: @Block,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none;
+}
+
+public const GET: u8 = 1;
+public const POST: u8 = 2;
+public const PUT: u8 = 3;
+public const BINARY: u8 = 1;
+public const TEXT: u8 = 2;
+public const JSON: u8 = 3;
+
+public const HEADER_TIMEOUT: u8 = 8;
+public const IDLE_TIMEOUT: u8 = 9;
+public const TOTAL_TIMEOUT: u8 = 10;
+public const BAD_ENCODING: u8 = 11;
+
+public data Transfer [copy] {
+    method: u8;
+    media: u8;
+    header_ms: u32;
+    idle_ms: u32;
+    total_ms: u32;
+    max_encoded: u64;
+    max_decoded: u64;
+}
+
+boundary trait Streaming {
+    machine bytes(
+        data: @[u8; 65536],
+        n: u64
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine upload(
+        message: u64,
+        media: @[u8; 32],
+        bytes: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine monotonic(
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution + |clock|::ClockObservation;
+
+    machine decoder_type(
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine disable(
+        message: u64,
+        feature: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+
+    machine gzip(
+        format: u32
+    ) -> u64
+        reaches |trust|::ForeignCodeExecution;
+
+    machine convert(
+        converter: u64,
+        input: @[u8; 2048],
+        n: u64,
+        output: @mutable [u8; 2048],
+        capacity: u64,
+        flags: u32,
+        used: @mutable u64,
+        written: @mutable u64,
+        error: u64
+    ) -> u32
+        reaches |trust|::ForeignCodeExecution;
+}
+
+data TransferState {
+    context: u64;
+    token: u64;
+    session: u64;
+    message: u64;
+    queue: u64;
+    stream: u64;
+    converter: u64;
+    deadline: u64;
+    input: [u8; 2048];
+    offset: u64;
+    size: u64;
+    done: bool8;
+    eof: bool8;
+    known: bool8;
+    chunked: bool8;
+    expected: u64;
+    encoded: u64;
+    output: [u8; 2048];
+    produced: u64;
+}
+
+public machine stream<State, const Sink: Consumer<State>>(
+    granted_origin: @[u8],
+    granted_method: u8,
+    requested_origin: @[u8],
+    path: @[u8],
+    trust_file: @[u8],
+    options: @Transfer,
+    payload: @[u8],
+    state: @mutable State
+) -> Response
+    blocks?
+    terminates?
+    reaches |clock|::ClockObservation + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable response: Response;
+    mutable headers: Block;
+    mutable transfer: TransferState;
+    let status: u8 = start_transfer(
+        @mutable transfer,
+        granted_origin,
+        granted_method,
+        requested_origin,
+        path,
+        trust_file,
+        options,
+        payload,
+        @mutable response,
+        @mutable headers
+    );
+    let result: u8 = match {
+        status != OK -> status,
+        !Sink::receive(state, @response, @headers, "") -> CANCELLED,
+        _ -> deliver::<State,
+        Sink>(state, @mutable transfer, options, @mutable response, @headers)
+    };
+    end_transfer(@transfer);
+    response.outcome = result;
+    response
+}
+
+machine deliver<State, const Sink: Consumer<State>>(
+    state: @mutable State,
+    t: @mutable TransferState,
+    options: @Transfer,
+    response: @mutable Response,
+    headers: @Block
+) -> u8
+    terminates?
+{
+    let status: u8 = next_part(t, options);
+    let n: u64 = t.produced;
+    let used: u64 = response.length;
+    let limit: u64 = options.max_decoded;
+    let result: u8 = match {
+        status != 0 -> status,
+        n > 2048 || used > limit || n > limit - used -> LIMIT,
+        n == 0 -> 0,
+        _ -> {
+            let accepted: bool8 = Sink::receive(state, response, headers, @t.output[..n]);
+            response.length = used +| n;
+            match accepted {
+                true -> 0,
+                false -> CANCELLED
+            }
+        }
+    };
+    transition result {
+        0 -> deliver::<State,
+        Sink>(state, t, options, response, headers), _ -> result
+    }
+}
+
+machine valid_transfer(
+    o: @Transfer,
+    grant: u8,
+    payload: @[u8]
+) -> bool8 {
+    let reads: bool8 = o.method == GET && o.media == 0 && payload.length == 0;
+    let writes: bool8 = (o.method == POST || o.method == PUT) && (o.media == BINARY || o.media == TEXT || o.media == JSON) && payload.length <= 65536;
+    o.method == grant && (reads || writes) && o.header_ms > 0 && o.header_ms <= 300000 && o.idle_ms > 0 && o.idle_ms <= 300000 && o.total_ms > 0
+        && o.total_ms <= 300000 && o.max_encoded <= 67108864 && o.max_decoded <= 268435456
+}
+
+machine start_transfer(
+    t: @mutable TransferState,
+    grant: @[u8],
+    method: u8,
+    origin: @[u8],
+    path: @[u8],
+    trust_file: @[u8],
+    options: @Transfer,
+    payload: @[u8],
+    response: @mutable Response,
+    headers: @mutable Block
+) -> u8
+    terminates?
+{
+    mutable uri: [u8; 8192];
+    mutable anchors: [u8; 4096];
+    let target_url: |url|::Target = |url|::prepare(origin);
+    let n: u64 = origin.length;
+    let valid: bool8 = valid_transfer(options, method, payload) && canonical(@target_url, origin) && target_url.tls && |slice|::bytes_equal(grant, origin)
+        && n < 8192 && path.length > 0 && path.length < 8192 - n && path[0] == 47 && target (path, 0) && trust_file.length < 4096 && |obs|::no_nul(trust_file)
+        && (trust_file.length == 0 || trust_file[0] == 47) && |slice|::copy_bytes_range(origin, @mutable uri[..], 0, 0, n) && |slice|::copy_bytes_range(
+        path,
+        @mutable uri[..],
+        0,
+        n,
+        path.length
+    ) && |slice|::copy_bytes_range(trust_file, @mutable anchors[..], 0, 0, trust_file.length);
+    let status: u8 = match valid {
+        false -> REFUSED,
+        true -> {
+            t.context = Async::context();
+            match t.context == 0 {
+                true -> UNAVAILABLE,
+                false -> {
+                    Async::push(t.context);
+                    begin_transfer(t, @uri, @anchors, options, payload, response, headers)
+                }
+            }
+        }
+    };
+    status
+}
+
+machine begin_transfer(
+    t: @mutable TransferState,
+    uri: @[u8; 8192],
+    anchors: @[u8; 4096],
+    o: @Transfer,
+    payload: @[u8],
+    response: @mutable Response,
+    headers: @mutable Block
+) -> u8
+    terminates?
+{
+    let verb: [u8; 8] = match {
+        o.method == POST -> [80, 79, 83, 84, 0, 0, 0, 0],
+        o.method == PUT -> [80, 85, 84, 0, 0, 0, 0, 0],
+        _ -> [71, 69, 84, 0, 0, 0, 0, 0]
+    };
+    t.session = Provider::session();
+    t.token = Async::token();
+    t.queue = Async::queue();
+    t.message = Provider::message(@verb, uri);
+    let db: u64 = match anchors[0] == 0 {
+        true -> 0,
+        false -> Provider::database(anchors, 0)
+    };
+    let status: u8 = match {
+        t.session == 0 || t.token == 0 || t.queue == 0 || t.message == 0 -> UNAVAILABLE,
+        anchors[0] != 0 && db == 0 -> TRUST_FAILED,
+        !prepare_upload(t.message, o, payload) -> UNAVAILABLE,
+        _ -> {
+            Provider::proxy(t.session, 0);
+            Provider::timeout(t.session, 1 + (o.total_ms / 1000));
+            match db != 0 {
+                true -> Provider::trust_store(t.session, db),
+                false -> {}
+            };
+            Provider::flags(t.message, 2);
+            let start: u64 = Streaming::monotonic();
+            t.deadline = start +| ((o.total_ms as u64) * 1000);
+            let sent: u8 = match Provider::session_proxy(t.session) == 0 {
+                true -> operation(t, o.header_ms, HEADER_TIMEOUT),
+                false -> UNAVAILABLE
+            };
+            match {
+                sent != OK -> sent,
+                Provider::certificate(t.message) == 0 || Provider::errors(t.message) != 0 -> TRUST_FAILED,
+                !collect(Provider::headers(t.message), headers) || !metadata(t.message, response) -> LIMIT,
+                _ -> configure_decode(t, headers, 0, response.status == 204 || response.status == 304)
+            }
+        }
+    };
+    unref(db);
+    status
+}
+
+machine prepare_upload(
+    message: u64,
+    o: @Transfer,
+    payload: @[u8]
+) -> bool8 {
+    // Decode explicitly. The default decoder can fall back to raw bytes
+    // when gzip fails. This profile requires a complete single member.
+    Streaming::disable(message, Streaming::decoder_type());
+    let headers: u64 = Provider::request_headers(message);
+    let valid: bool8 = headers != 0 && set(headers, "Accept-Encoding", "gzip");
+    let ok: bool8 = match {
+        !valid -> false,
+        o.method == GET -> true,
+        o.media == TEXT -> attach_body(message, "text/plain", payload),
+        o.media == JSON -> attach_body(message, "application/json", payload),
+        _ -> attach_body(message, "application/octet-stream", payload)
+    };
+    ok
+}
+
+machine attach_body(
+    message: u64,
+    media: @[u8],
+    payload: @[u8]
+) -> bool8 {
+    mutable input: [u8; 65536];
+    mutable kind: [u8; 32];
+    let copied: bool8 = media.length < 32 && |slice|::copy_bytes_range(media, @mutable kind[..], 0, 0, media.length) && |slice|::copy_bytes_range(
+        payload,
+        @mutable input[..],
+        0,
+        0,
+        payload.length
+    );
+    let bytes: u64 = match copied {
+        true -> Streaming::bytes(@input, payload.length),
+        false -> 0
+    };
+    match bytes != 0 {
+        true -> {
+            Streaming::upload(message, @kind, bytes);
+            Async::free_bytes(bytes);
+        },
+        false -> {}
+    };
+    bytes != 0
+}
+
+machine end_transfer(
+    t: @TransferState
+) {
+    unref(t.converter);
+    unref(t.stream);
+    unref(t.message);
+    unref(t.session);
+    unref(t.token);
+    match t.queue != 0 {
+        true -> Async::free_queue(t.queue),
+        false -> {}
+    };
+    match t.context != 0 {
+        true -> {
+            Async::pop(t.context);
+            Async::free_context(t.context);
+        },
+        false -> {}
+    };
+}
+
+// Exactly one operation outstanding. Even a timed-out operation must
+// dispatch its completion and call finish before the queue is released.
+machine operation(
+    t: @mutable TransferState,
+    timeout: u32,
+    phase: u8
+) -> u8
+    terminates?
+{
+    let now: u64 = Streaming::monotonic();
+    let local: u64 = now +| ((timeout as u64) * 1000);
+    let deadline: u64 = match local < t.deadline {
+        true -> local,
+        false -> t.deadline
+    };
+    let reason: u8 = match local < t.deadline {
+        true -> phase,
+        false -> TOTAL_TIMEOUT
+    };
+    let status: u8 = match now >= deadline {
+        true -> reason,
+        false -> {
+            let ms: u64 = ((deadline - now) +| 999) / 1000;
+            let timer: u64 = match ms <= 300000 {
+                true -> Async::timer(ms as u32),
+                false -> 0
+            };
+            match timer == 0 {
+                true -> UNAVAILABLE,
+                false -> {
+                    Async::on_timeout::<Deadline::fire>(timer, t.token, 0);
+                    let result: u8 = match Async::attach(timer, t.context) != 0 {
+                        false -> UNAVAILABLE,
+                        true -> {
+                            let outcome: u8 = execute_transfer(t);
+                            match Async::cancelled(t.token) != 0 || Streaming::monotonic() >= deadline {
+                                true -> reason,
+                                false -> outcome
+                            }
+                        }
+                    };
+                    Async::destroy(timer);
+                    Async::free_timer(timer);
+                    result
+                }
+            }
+        }
+    };
+    status
+}
+
+machine execute_transfer(
+    t: @mutable TransferState
+) -> u8
+    terminates?
+{
+    match t.stream == 0 {
+        true -> Async::start_send::<Dispatch::ready>(t.session, t.message, 0, t.token, t.queue),
+        false -> Async::start_read::<Dispatch::ready>(t.stream, 2048, 0, t.token, t.queue)
+    };
+    let result: u64 = wait_result(t.context, t.queue);
+    let status: u8 = match t.stream == 0 {
+        true -> {
+            t.stream = Async::finish_send(t.session, result, 0);
+            match t.stream == 0 {
+                true -> FAILED,
+                false -> OK
+            }
+        },
+        false -> {
+            let bytes: u64 = Async::finish_read(t.stream, result, 0);
+            match bytes == 0 {
+                true -> FAILED,
+                false -> {
+                    mutable n: u64;
+                    let ptr: u64 = Async::data_pointer(bytes, @mutable n);
+                    let valid: bool8 = n == 0 || (ptr != 0 && n <= 2048 && Provider::copy(@mutable t.input, ptr, n) != 0);
+                    Async::free_bytes(bytes);
+                    t.offset = 0;
+                    t.size = n;
+                    t.eof = n == 0;
+                    t.encoded = t.encoded +| n;
+                    match valid {
+                        true -> OK,
+                        false -> FAILED
+                    }
+                }
+            }
+        }
+    };
+    unref(result);
+    status
+}
+
+machine wait_result(
+    context: u64,
+    queue: u64
+) -> u64
+    terminates?
+{
+    let result: u64 = Async::take(queue);
+    match result == 0 {
+        true -> {
+            _ = Async::step(context, 1);
+        },
+        false -> {}
+    };
+    transition result {
+        0 -> wait_result(context, queue),
+        _ -> result
+    }
+}
+
+machine ascii_equal(
+    a: @[u8],
+    b: @[u8],
+    i: u64
+) -> bool8
+    requires i <= b.length
+    terminates by b.length - i
+{
+    transition {
+        a.length != b.length -> false,
+        i >= b.length || i >= a.length -> true,
+        a[i] == b[i] || (a[i] >= 65 && a[i] <= 90 && a[i] + 32 == b[i]) -> ascii_equal(a, b, i + 1),
+        _ -> false
+    }
+}
+
+machine configure_decode(
+    t: @mutable TransferState,
+    h: @Block,
+    i: u64,
+    empty: bool8
+) -> u8
+    requires i <= 64
+    terminates by 64u64 - i
+{
+    let status: u8 = match {
+        i >= h.count || i >= 64 || empty -> OK,
+        _ -> {
+            let f: Field = h.fields[i];
+            match {
+                f.start > f.name_end || f.name_end > f.value_start || f.value_start > f.end || f.end > 16384 -> FAILED,
+                ascii_equal(@h.bytes[f.start..f.name_end], "content-encoding", 0) -> {
+                    match t.converter == 0 && ascii_equal(@h.bytes[f.value_start..f.end], "gzip", 0) {
+                        false -> BAD_ENCODING,
+                        true -> {
+                            t.converter = Streaming::gzip(1);
+                            match t.converter == 0 {
+                                true -> UNAVAILABLE,
+                                false -> 0
+                            }
+                        }
+                    }
+                },
+                ascii_equal(@h.bytes[f.start..f.name_end], "transfer-encoding", 0) -> {
+                    let valid: bool8 = !t.known && !t.chunked && ascii_equal(@h.bytes[f.value_start..f.end], "chunked", 0);
+                    t.chunked = valid;
+                    match valid {
+                        true -> 0,
+                        false -> FAILED
+                    }
+                },
+                ascii_equal(@h.bytes[f.start..f.name_end], "content-length", 0) -> {
+                    let valid: bool8 = !t.known && !t.chunked && f.end > f.value_start && decimal(@h.bytes[f.value_start..f.end], 0, 0, t);
+                    t.known = valid;
+                    match valid {
+                        true -> 0,
+                        false -> FAILED
+                    }
+                },
+                _ -> 0
+            }
+        }
+    };
+    transition {
+        status != 0 || i >= 64 -> status,
+        _ -> configure_decode(t, h, i + 1, empty)
+    }
+}
+
+machine decimal(
+    input: @[u8],
+    i: u64,
+    number: u64,
+    t: @mutable TransferState
+) -> bool8
+    requires i <= input.length
+    terminates by input.length - i
+{
+    match i == input.length {
+        true -> {
+            t.expected = number;
+        },
+        false -> {}
+    };
+    transition {
+        i == input.length -> true,
+        input[i] < 48 || input[i] > 57 -> false,
+        _ -> decimal(input, i + 1, (number *| 10) +| ((input[i] - 48) as u64), t)
+    }
+}
+
+// A zero result means progress, OK requires a clean wire EOF. A gzip
+// member ending early must still consume and validate the wire boundary.
+machine next_part(
+    t: @mutable TransferState,
+    o: @Transfer
+) -> u8
+    terminates?
+{
+    t.produced = 0;
+    let read: u8 = match {
+        Streaming::monotonic() >= t.deadline -> TOTAL_TIMEOUT,
+        t.offset == t.size && !t.eof -> operation(t, o.idle_ms, IDLE_TIMEOUT),
+        _ -> OK
+    };
+    let status: u8 = match {
+        read != OK -> read,
+        t.encoded > o.max_encoded -> LIMIT,
+        t.known && (t.encoded > t.expected || (t.eof && t.encoded != t.expected)) -> FAILED,
+        t.eof && (t.converter == 0 || t.done) -> OK,
+        t.done -> BAD_ENCODING,
+        t.converter != 0 -> inflate(t),
+        !|slice|::copy_bytes_range(@t.input[..], @mutable t.output[..], 0, 0, t.size) -> FAILED,
+        _ -> {
+            t.produced = t.size;
+            t.offset = t.size;
+            0
+        }
+    };
+    status
+}
+
+machine inflate(
+    t: @mutable TransferState
+) -> u8 {
+    mutable input: [u8; 2048];
+    let n: u64 = t.size -| t.offset;
+    let copied: bool8 = |slice|::copy_bytes_range(@t.input[..], @mutable input[..], t.offset, 0, n);
+    mutable used: u64;
+    mutable count: u64;
+    let flags: u32 = match t.eof {
+        true -> 1,
+        false -> 0
+    };
+    let status: u32 = match copied {
+        true -> Streaming::convert(t.converter, @input, n, @mutable t.output, 2048, flags, @mutable used, @mutable count, 0),
+        false -> 0
+    };
+    let result: u8 = match {
+        status != 1 && status != 2 -> BAD_ENCODING,
+        used > n || count > 2048 || (status == 1 && used == 0 && count == 0) -> BAD_ENCODING,
+        status == 2 && used != n -> BAD_ENCODING,
+        _ -> {
+            t.offset = t.offset +| used;
+            t.produced = count;
+            t.done = status == 2;
+            0
+        }
+    };
+    result
 }

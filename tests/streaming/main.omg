@@ -1,0 +1,315 @@
+use {network_hosted_http}/fetch.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+
+const SITE: [u8; 23] = "https://127.0.0.1:30670";
+const RAW: [u8; 23] = "https://127.0.0.1:30672";
+const H2: [u8; 23] = "https://127.0.0.1:30673";
+
+data State {
+    heads: u64;
+    chunks: u64;
+    bytes: u64;
+    prefix: [u8; 64];
+    stop_at_head: bool8;
+    stop_at_body: bool8;
+    zeros: bool8;
+    invalid: bool8;
+}
+
+Capture satisfies |fetch|::Consumer<State> {
+    machine receive(
+        state: @mutable State,
+        response: @|fetch|::Response,
+        headers: @|fetch|::Block,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        let valid: bool8 = headers.count > 0 && response.status > 0 && response.tls != 0 && response.length == state.bytes && response.outcome == 0;
+        let keep: bool8 = match bytes.length == 0 {
+            true -> {
+                state.heads = state.heads +| 1;
+                state.invalid = state.invalid || !valid || state.heads != 1 || state.chunks != 0;
+                !state.stop_at_head
+            },
+            false -> {
+                state.invalid = state.invalid || !valid || state.heads != 1 || bytes.length > 2048 || (state.zeros && !all_zero(bytes, 0));
+                _ = |slice|::copy_bytes_range(bytes, @mutable state.prefix[..], 0, state.bytes, bytes.length);
+                state.chunks = state.chunks +| 1;
+                state.bytes = state.bytes +| bytes.length;
+                !state.stop_at_body
+            }
+        };
+        keep
+    }
+}
+
+machine all_zero(
+    b: @[u8],
+    i: u64
+) -> bool8
+    requires i <= b.length
+    terminates by b.length - i
+    reaches none
+{
+    transition {
+        i >= b.length -> true,
+        b[i] != 0 -> false,
+        _ -> all_zero(b, i + 1)
+    }
+}
+
+machine options(
+) -> |fetch|::Transfer {
+    |fetch|::Transfer {
+        method: |fetch|::GET,
+        media: 0,
+        header_ms: 5000,
+        idle_ms: 5000,
+        total_ms: 10000,
+        max_encoded: 131072,
+        max_decoded: 131072
+    }
+}
+
+machine request(
+    origin: @[u8],
+    method: u8,
+    path: @[u8],
+    ca: @[u8],
+    o: @|fetch|::Transfer,
+    body: @[u8],
+    s: @mutable State
+) -> |fetch|::Response
+    blocks?
+    terminates?
+{
+    blocks? |fetch|::stream::<State, Capture>(origin, method, origin, path, ca, o, body, s)
+}
+
+machine get(
+    origin: @[u8],
+    path: @[u8],
+    ca: @[u8],
+    o: @|fetch|::Transfer,
+    s: @mutable State
+) -> |fetch|::Response
+    blocks?
+    terminates?
+{
+    blocks? request(origin, |fetch|::GET, path, ca, o, "", s)
+}
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable file: [u8; 4096];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1, @mutable file[..]);
+    let code: i32 = match arg {
+        |args|::ArgumentRead::Ok { length } ->
+            match length > 0 && length < 4096 {
+                true -> blocks? test(@file[..length]),
+                false -> 2
+            },
+        _ -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+machine test(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable o: |fetch|::Transfer = options();
+    mutable post: State;
+    o.method = |fetch|::POST;
+    o.media = |fetch|::JSON;
+    let a: |fetch|::Response = blocks? request(@SITE[..], |fetch|::POST, "/post", ca, @o, "{\"x\":42}", @mutable post);
+    mutable move_response: State;
+    let b: |fetch|::Response = blocks? request(@SITE[..], |fetch|::POST, "/move", ca, @o, "{}", @mutable move_response);
+    mutable put: State;
+    o.method = |fetch|::PUT;
+    o.media = |fetch|::BINARY;
+    let binary: [u8; 4] = [0, 255, 1, 0];
+    let c: |fetch|::Response = blocks? request(@SITE[..], |fetch|::PUT, "/save", ca, @o, @binary[..], @mutable put);
+    let exact: bool8 = |slice|::bytes_equal(@post.prefix[..8], "{\"x\":42}");
+    transition {
+        a.outcome != |fetch|::OK -> 10 + (a.outcome as i32),
+        a.status != 200 || a.length != 8 || post.invalid || post.bytes != 8 || !exact -> 23,
+        b.outcome != |fetch|::OK || b.status != 307 || !b.location.present || move_response.invalid -> 24,
+        c.outcome != |fetch|::OK || c.status != 201 || put.invalid || put.heads != 1 -> 25,
+        _ -> blocks? decoding(ca)
+    }
+}
+
+machine decoding(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable o: |fetch|::Transfer = options();
+    mutable plain: State;
+    let raw: |fetch|::Response = blocks? get(@RAW[..], "/chunked", ca, @o, @mutable plain);
+    mutable stream: State;
+    stream.zeros = true;
+    o.max_encoded = 1024;
+    let good: |fetch|::Response = blocks? get(@SITE[..], "/compressed", ca, @o, @mutable stream);
+    mutable limited: State;
+    o.max_decoded = 131071;
+    let exceeded: |fetch|::Response = blocks? get(@SITE[..], "/compressed", ca, @o, @mutable limited);
+    mutable wire: State;
+    o.max_encoded = 1;
+    let encoded: |fetch|::Response = blocks? get(@SITE[..], "/compressed", ca, @o, @mutable wire);
+    let content: bool8 = |slice|::bytes_equal(@plain.prefix[..6], "onetwo");
+    transition {
+        raw.outcome != |fetch|::OK || raw.length != 6 || plain.invalid || !content -> 29,
+        good.outcome != |fetch|::OK -> 30 + (good.outcome as i32),
+        good.length != 131072 || stream.chunks < 64 || stream.invalid || stream.bytes != 131072 -> 44,
+        exceeded.outcome != |fetch|::LIMIT || limited.invalid || limited.bytes > 131071 || limited.bytes != exceeded.length -> 45,
+        encoded.outcome != |fetch|::LIMIT || wire.invalid || wire.bytes != 0 -> 46,
+        _ -> blocks? negatives(ca)
+    }
+}
+
+machine negatives(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let o: |fetch|::Transfer = options();
+    mutable unsupported: State;
+    mutable bad: State;
+    mutable truncated: State;
+    mutable trailing: State;
+    mutable short: State;
+    let a: |fetch|::Response = blocks? get(@RAW[..], "/unsupported", ca, @o, @mutable unsupported);
+    let b: |fetch|::Response = blocks? get(@RAW[..], "/bad", ca, @o, @mutable bad);
+    let c: |fetch|::Response = blocks? get(@RAW[..], "/truncated", ca, @o, @mutable truncated);
+    let d: |fetch|::Response = blocks? get(@RAW[..], "/trailing", ca, @o, @mutable trailing);
+    let e: |fetch|::Response = blocks? get(@RAW[..], "/short", ca, @o, @mutable short);
+    transition {
+        a.outcome != |fetch|::BAD_ENCODING || unsupported.heads != 0 -> 50,
+        b.outcome != |fetch|::BAD_ENCODING || bad.bytes != 0 -> 51,
+        c.outcome != |fetch|::BAD_ENCODING || truncated.invalid -> 52,
+        d.outcome != |fetch|::BAD_ENCODING || trailing.invalid -> 53,
+        e.outcome != |fetch|::FAILED || short.invalid -> 54,
+        _ -> blocks? framing(ca)
+    }
+}
+
+machine refusals(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable s: State;
+    mutable o: |fetch|::Transfer = options();
+    let a: |fetch|::Response = blocks? |fetch|::stream::<State, Capture>(@RAW[..], |fetch|::GET, @SITE[..], "/forbidden", ca, @o, "", @mutable s);
+    let b: |fetch|::Response = blocks? get(@SITE[..], "#fragment", ca, @o, @mutable s);
+    let c: |fetch|::Response = blocks? request(@SITE[..], |fetch|::GET, "/forbidden", ca, @o, "body", @mutable s);
+    let tls: |fetch|::Response = blocks? get(@SITE[..], "/forbidden", "", @o, @mutable s);
+    o.method = |fetch|::POST;
+    let d: |fetch|::Response = blocks? request(@SITE[..], |fetch|::POST, "/forbidden", ca, @o, "text", @mutable s);
+    o.media = |fetch|::TEXT;
+    let e: |fetch|::Response = blocks? request(@SITE[..], |fetch|::GET, "/forbidden", ca, @o, "text", @mutable s);
+    mutable big: [u8; 65537];
+    let f: |fetch|::Response = blocks? request(@SITE[..], |fetch|::POST, "/forbidden", ca, @o, @big[..], @mutable s);
+    o.method = 4;
+    let g: |fetch|::Response = blocks? request(@SITE[..], 4, "/forbidden", ca, @o, "", @mutable s);
+    o.method = |fetch|::POST;
+    o.idle_ms = 0;
+    let h: |fetch|::Response = blocks? request(@SITE[..], |fetch|::POST, "/forbidden", ca, @o, "", @mutable s);
+    o.idle_ms = 300001;
+    let i: |fetch|::Response = blocks? request(@SITE[..], |fetch|::POST, "/forbidden", ca, @o, "", @mutable s);
+    transition {
+        a.outcome != |fetch|::REFUSED || b.outcome != |fetch|::REFUSED || c.outcome != |fetch|::REFUSED -> 60,
+        d.outcome != |fetch|::REFUSED || e.outcome != |fetch|::REFUSED || f.outcome != |fetch|::REFUSED -> 61,
+        g.outcome != |fetch|::REFUSED || h.outcome != |fetch|::REFUSED || i.outcome != |fetch|::REFUSED -> 62,
+        tls.outcome != |fetch|::FAILED || s.heads != 0 || s.bytes != 0 -> 63,
+        _ -> blocks? cancel(ca)
+    }
+}
+
+machine cancel(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let o: |fetch|::Transfer = options();
+    mutable head: State;
+    mutable body: State;
+    head.stop_at_head = true;
+    body.stop_at_body = true;
+    let a: |fetch|::Response = blocks? get(@SITE[..], "/cancel", ca, @o, @mutable head);
+    let b: |fetch|::Response = blocks? get(@SITE[..], "/cancel", ca, @o, @mutable body);
+    transition {
+        a.outcome != |fetch|::CANCELLED || a.length != 0 || head.heads != 1 || head.chunks != 0 || head.invalid -> 70,
+        b.outcome != |fetch|::CANCELLED || b.length == 0 || b.length != body.bytes || body.heads != 1 || body.chunks != 1 || body.invalid -> 71,
+        _ -> blocks? deadlines(ca)
+    }
+}
+
+machine deadlines(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable o: |fetch|::Transfer = options();
+    mutable idle: State;
+    mutable total: State;
+    mutable head: State;
+    o.idle_ms = 100;
+    let a: |fetch|::Response = blocks? get(@SITE[..], "/slow", ca, @o, @mutable idle);
+    o.idle_ms = 5000;
+    o.total_ms = 500;
+    let b: |fetch|::Response = blocks? get(@SITE[..], "/slow", ca, @o, @mutable total);
+    o.header_ms = 300;
+    o.total_ms = 5000;
+    let c: |fetch|::Response = blocks? get(@RAW[..], "/stall", ca, @o, @mutable head);
+    transition {
+        a.outcome != |fetch|::IDLE_TIMEOUT || a.length == 0 || idle.bytes != a.length || idle.invalid -> 80,
+        b.outcome != |fetch|::TOTAL_TIMEOUT || b.length == 0 || total.bytes != b.length || total.invalid -> 81,
+        c.outcome != |fetch|::HEADER_TIMEOUT || head.heads != 0 || head.bytes != 0 -> 82,
+        _ -> 0
+    }
+}
+
+machine framing(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable o: |fetch|::Transfer = options();
+    mutable h2: State;
+    h2.zeros = true;
+    let plain: |fetch|::Response = blocks? get(@H2[..], "/compressed", ca, @o, @mutable h2);
+    mutable crc: State;
+    let corrupt: |fetch|::Response = blocks? get(@RAW[..], "/corrupt", ca, @o, @mutable crc);
+    mutable gzip: State;
+    let split: |fetch|::Response = blocks? get(@RAW[..], "/stored", ca, @o, @mutable gzip);
+    mutable bad: State;
+    let broken: |fetch|::Response = blocks? get(@RAW[..], "/broken", ca, @o, @mutable bad);
+    mutable empty: State;
+    o.max_encoded = 0;
+    o.max_decoded = 0;
+    let unchanged: |fetch|::Response = blocks? get(@RAW[..], "/unchanged", ca, @o, @mutable empty);
+    transition {
+        plain.outcome != |fetch|::OK || plain.version != 2 || plain.length != 131072 || h2.invalid || h2.bytes != 131072 -> 90,
+        corrupt.outcome != |fetch|::BAD_ENCODING || crc.invalid -> 91,
+        split.outcome != |fetch|::OK || split.length != 48894 || gzip.invalid || gzip.chunks < 24 -> 92,
+        broken.outcome != |fetch|::FAILED || bad.invalid -> 93,
+        unchanged.outcome != |fetch|::OK || unchanged.status != 304 || unchanged.length != 0 || empty.heads != 1 || empty.invalid -> 94,
+        _ -> blocks? refusals(ca)
+    }
+}
