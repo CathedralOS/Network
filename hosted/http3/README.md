@@ -1,6 +1,6 @@
 # HTTP/3 over QUIC v1
 
-This optional Linux x86-64 package serves a single authenticated GET. Omega
+This optional Linux x86-64 package serves one to eight concurrent authenticated GETs. Omega
 chooses the authority, runs the datagram loop, drives timeouts and validates
 the decoded response. Cloudflare quiche 0.30.2 supplies QUIC, HTTP/3, QPACK
 and TLS 1.3 through its BoringSSL backend. See the [application
@@ -10,8 +10,8 @@ provider is needed for [response field tests](../../protocols/http/response_fiel
 ## Calling the client
 
 Pass an independent grant such as `https://fixture.test:35443`, a full
-ASCII URL, the four octets of the selected local interface and four octets
-of an authorized peer, an absolute PEM bundle path, a deadline interval
+ASCII URL, the selected local interface and an authorized
+peer (four octets each for `get`, sixteen each for `get6`), an absolute PEM bundle path, a deadline interval
 in milliseconds (1–300000) and a body slice of up to 16 MiB. Only DNS
 names over HTTPS are supported. Prepare IDNA and authorize both the origin
 and the chosen address before entering the provider. Never accept trust
@@ -23,6 +23,21 @@ and offer only h3. The additional PEM bundle extends provider defaults.
 It is **not** an exclusive trust store or a certificate pin. Use a trusted
 process environment, including the native library search paths. The host
 loads native code with process privileges.
+
+Use `batch` with a slice of one to eight requests. Fill URL bytes,
+length and response capacity for each entry. Source and peer must both
+be IPv4 or both IPv6. IPv6 permits ::1, 2000::/3 and fc00::/7. There is
+no scope ID for link-local addresses. All URLs must match the same grant.
+Preflight validates the entire batch and the sum of the capacities
+before creating a socket. On establishment the client submits every GET
+before processing response events. The response at index i belongs to
+stream 4*i. Its body starts after the sum of prior **capacities**, even
+when a prior response used fewer bytes.
+
+The deadline and 16 MiB output limit apply to the entire batch. Peer
+stream limits below the request count, blocked submission or any stream
+error fail the batch. Some requests may already have reached the peer.
+The caller must discard the whole output on failure.
 
 Only OK makes the HTTP status and first `length` bytes available. Check
 the status, including redirects or errors. Discard any partial writes on
@@ -39,15 +54,15 @@ per decoded field section, names through 256 bytes and values through
 8192 bytes. It rejects trailers, duplicate lengths, malformed pseudo-fields
 and body-length mismatches. Body bytes retain any content coding. There
 is no header export, cookie or browser policy, automatic redirect, pool,
-0-RTT, connection migration, HTTP/2 fallback or IPv6 transport here.
+0-RTT, connection migration, HTTP/2 fallback or per-stream cancellation here.
 Opaque handles are private. Native structures use the Linux x86-64 layout
-in quiche.h, with 16-byte sockaddr_in, 32-byte receive info, 288-byte
+in quiche.h, with 16-byte sockaddr_in, 28-byte sockaddr_in6, 32-byte receive info, 288-byte
 send info and 32-byte header descriptors. Treat an ABI upgrade as a
 reviewed dependency change.
 
 ## Independent test
 
-Use Rust 1.88 or newer, a C/C++ toolchain, CMake, libclang, OpenSSL,
+Use Rust 1.88 or newer, a C/C++ toolchain, CMake, libclang, OpenSSL 3.5,
 the system CA bundle and gtlsserver from ngtcp2-server. From Network,
 prepare a private build of the exact C ABI. The upstream crate includes
 a locked dependency graph.
@@ -62,8 +77,12 @@ LD_LIBRARY_PATH="$PWD/build/quiche/quiche-0.30.2/target/release" make -f tests/h
 make check-protocols/http
 ```
 
-The fixture creates a temporary CA and leaf on loopback. Port 35443
+Enable both IP families on loopback. The fixture creates a temporary CA and leaf on loopback. Port 35443
 checks exact HTML, 404, wrong origin, name mismatch, missing trust, a
 32768-byte exact fit, one-byte overflow and a 1048584-byte transfer
 across both initial windows. Port 35444 drops every inbound datagram
-to exercise the 150 ms deadline. Each test has an external timeout.
+to exercise the 150 ms deadline. Port 35445 presents an expired leaf.
+An eight-stream IPv4 batch mixes a large response, HTML, 404 and full
+buffers. Three requests share an IPv6 connection. Further tests check
+a mixed-origin batch, output space, a ninth request and a one-byte
+per-stream overflow. The whole test has an external timeout.
