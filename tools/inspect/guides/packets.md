@@ -8,6 +8,7 @@ Start at [packet inspection](../../../analysis/packet/inspect.omg) for wire fiel
 - [Protocol trees](#protocol-trees)
 - [Cooked and loopback captures](#cooked-and-loopback-captures)
 - [Fragment reassembly](#fragment-reassembly)
+- [Decode applications on fragmented IP](#decode-applications-on-fragmented-ip)
 - [TCP options and flags](#tcp-options-and-flags)
 - [IPv6 neighbor discovery](#ipv6-neighbor-discovery)
 - [ICMP errors and quoted flows](#icmp-errors-and-quoted-flows)
@@ -118,7 +119,7 @@ build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --where 'ipv4.flag
 build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble --where 'dns.id=0x1234 && ipv6.destination.length=8'
 ```
 
-This mode emits only IP fragment evidence and completed datagrams. Run
+Standalone `--reassemble` emits only IP fragment evidence and completed datagrams. Run
 ordinary packet inspection separately for unfragmented traffic or original
 wire bytes' field offsets. It does not combine with conversation tracking
 or field projection.
@@ -165,6 +166,70 @@ queries at records 4, 6 and 8. A TShark 4.4.19 comparison also found valid
 UDP checksums and DNS ID 4660 there. It additionally combined records
 across interfaces at packet 2 and VLANs at packet 12. This inspector
 deliberately keeps those observation domains separate.
+
+## Decode applications on fragmented IP
+
+Use `--reassemble` on text reports under `--decode`, `--timeline` or `--tcp`
+to submit completed IPv4 and IPv6 datagrams to the same decoders as
+ordinary packets. Put it after the projection or aggregate and before
+`--reorder`, `--decoders`, `--flows` and `--where`. To keep the original
+records use [whole-flow capture](captures.md#save-every-fragment-in-a-selected-flow).
+Other binary exports, objects and follow modes reject this option.
+Standalone [fragment reassembly](#fragment-reassembly) still provides each
+source span and outcome.
+
+After `make inspect`, generate the [mixed TCP and UDP fixtures](../../../tests/differential/application-fragments.awk)
+and compare both address families against TShark.
+
+```sh
+make -f tests/differential/Makefile application-fragments
+trace=build/differential/application-fragments/mixed-6
+build/inspect/inspect "$trace" --timeline web:38080,dns:53 --reassemble --reorder
+build/inspect/inspect "$trace" --decode http 38080 \
+  --tsv tcp.stream,http.request.method,http.response.code,http.request_in \
+  --reassemble --reorder --where '!frame.offset && frame.link_type=101'
+```
+
+The DNS datagram at packet 7 came from packets 3 and 7. The TCP segment
+at packet 5 holds the end of an HTTP request and arrives before its
+beginning at packet 8. The [TCP queue](reordering.md) releases it at 8,
+when the GET becomes observable. The response at 10 links back to 8.
+
+| Request row | Meaning |
+| --- | --- |
+| `packet=8` and `ip_sources=[6,8]` | The packet that closes the TCP gap and its accepted IP fragment sources in arrival order |
+| `reorder_source=5` and `reorder_ip_sources=[4,5]` | The previously queued segment that finishes this message, plus its own IP fragments |
+
+These JSON lists describe the immediate delivery and queued segment.
+They omit retransmissions and exact duplicate fragments. A longer
+application message may span additional segments. TSV keeps its normal
+columns. Use the completion number to look up spans in the standalone
+fragment report.
+
+- The completing packet supplies the time, section, interface and
+  `frame.number`. Stream identity retains VLAN and device scope. On
+  reconstructed datagrams, `frame.length`, `frame.captured`, field offsets
+  and byte searches refer to raw IP, `frame.link_type` is 101 and
+  `frame.offset` is absent. Ordinary packets keep capture offsets.
+  In this mode, assigning stream ranks when datagrams complete can
+  change stream numbers compared with an ordinary scan.
+- Interval clocks see every capture record. A service receives one
+  packet per complete datagram. Its byte totals count the **physical
+  completing frame** once, excluding earlier fragments. Use packet
+  reports for whole-wire totals.
+- The [same per-interface limits](#fragment-reassembly) apply before
+  filtering, with at most two active datagrams per scoped sender.
+  `ip_fragments`, `ip_reassembled` and `ip_duplicates` count observed
+  fragments, successful datagrams and tolerated IPv4 duplicates.
+  `ip_rejected` counts rejected fragments including `ip_overlaps`.
+  `ip_expired` counts timed-out datagrams and `ip_pending` counts
+  unfinished datagrams at section boundaries and EOF.
+- Exit 9 flags rejected or incomplete evidence even when no row matched.
+  Check `ip_first_gap` and `ip_first_rejected` for original packet numbers.
+  Exhaustion takes precedence with exit 4, `ip_limits` and
+  `ip_first_limit`. TSV reports errors through exit status. In JSON,
+  these counters cover the entire scan, including fragments whose
+  service cannot yet be identified.
 
 ## TCP options and flags
 
