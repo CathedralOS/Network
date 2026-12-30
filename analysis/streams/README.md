@@ -99,8 +99,19 @@ Pair up to 64 complete requests and final responses in order. Allow up
 to eight informational responses before each final status. Apply the
 [HTTP framing rules](../../protocols/http/) with HEAD and CONNECT context.
 An upgrade, successful CONNECT, extra bytes, unsupported syntax, missing
-response or capacity failure rejects the catalog. The [CLI](../../tools/inspect/#http-response-objects)
+response or capacity failure rejects the catalog. The [CLI](../../tools/inspect/guides/objects.md#http-response-objects)
 lists lengths and byte ranges or exports one body by number.
+
+For [larger HTTP/1.1 transfers](../../tools/inspect/guides/objects.md#large-http-transfers),
+use [object_windows.omg](object_windows.omg) after verifying both streams.
+Call `start(request_bytes, response_bytes)` and provide a fresh zeroed
+`objects.Catalog`. While the reader reports `objects.MORE`, call `request`
+to learn which bytes to supply. Read exactly `length` bytes at the
+given `offset` in the indicated direction. Call `feed` with that window.
+The offset can skip verified payload bytes. The reader and catalog hold
+no references into prior windows. Only `objects.OK` authorizes export.
+Both readers use [the same pairing checks](objects.omg). The window
+reader preserves field and body offsets across [HTTP framing windows](../../protocols/http/window.omg).
 
 [Content coding](coding.omg) classifies the final response headers.
 HTTP/1.1 uses wire spans and HTTP/2 uses the decoded HPACK fields.

@@ -14,6 +14,33 @@ Call `|http|::feed(@mutable stream, bytes, eof)` with the entire current prefix.
 
 `message.fields[0..count]` gives name/value spans, preserving order, duplicates and trailer provenance. Values exclude surrounding optional whitespace. `message.body[0..parts]` gives payload spans in order, with chunk framing excluded. Each span is a byte offset and length relative to the retained input. Use the first `body_length` bytes across these spans. Header metadata can become available before completion. Only OK authorizes treating the message as complete.
 
+## Reading verified windows
+
+Use [window.omg](window.omg) when an external store can supply complete,
+unchanged bytes from the start of a message through a known EOF. A
+validated [TCP range index](../../analysis/tcp/#export-with-payloads-in-external-storage)
+is one example. A socket prefix or packet with a missing tail cannot
+certify the stream extent.
+
+1. Start with a fresh `Reader`. Set response context on `reader.stream`
+   for HEAD or CONNECT before the first call. Keep `extent` fixed at
+   the number of available bytes including any pipelined messages.
+2. Read at `reader.offset` and call `feed(@mutable reader, extent, offset, bytes)`.
+   A window of 8,194 bytes or the remaining suffix guarantees progress.
+   A shorter window can return `SHORT` at the same offset.
+3. On `SHORT` repeat using the updated offset. This can skip a complete
+   body or land at the CRLF terminating a chunk. The caller guarantees
+   availability of skipped body bytes. The parser checks the framing.
+4. On `OK`, read `reader.stream.message`. Its field and body offsets are
+   relative to the message start. Advance by `consumed` and reset the
+   reader for the next message. All other results are terminal.
+
+The verified profile accepts an extent up to 2,147,483,647 bytes.
+Both profiles share the grammar and field, chunk and line budgets in
+[wire.omg](wire.omg). The retained profile still caps bodies at 1 MiB.
+The [tests](tests.omg) include large fixed, chunked and close-delimited
+messages, a missing CRLF and a changed extent.
+
 ## Writing a fixed-length response
 
 Import `{network_http}/response_head.omg` as `response_head`. Supply a

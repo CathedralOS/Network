@@ -32,6 +32,21 @@ every duplicate and return five bytes. Adding a single repeat after the
 FINs must return exit 4 without output. One local run reached 34,200 KiB
 peak RSS in 5.14 seconds at the limit.
 
+## Large HTTP export
+
+Run `make -f tests/benchmarks/capture/Makefile long-http` with jq,
+TShark and editcap. The [generator](http.omg) emits two GETs and two
+responses on a single connection. The first response carries a
+2,097,152-byte body with Content-Length. The second contains a chunk
+of that size, five more bytes and a terminating chunk. The TCP sequence
+wraps in the first response.
+
+The check compares [large HTTP export](../../../tools/inspect/guides/objects.md#large-http-transfers)
+against TShark's `--export-objects http` byte for byte in both PCAP
+and PCAPNG inputs with a 3,072 KiB inspector stack. Removing a packet
+from the second body or corrupting its last CRLF must prevent even the
+first object from being emitted.
+
 ## Field value capacity
 
 Run `make -f tests/benchmarks/capture/Makefile capacity` with jq and awk.
