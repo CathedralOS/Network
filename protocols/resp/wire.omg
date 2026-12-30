@@ -1,0 +1,300 @@
+// One RESP2 token at a time. Array headers precede their children. The
+// reader retains numeric metadata and child counts, never string bytes.
+public const SIMPLE: u8 = 43;
+public const ERROR: u8 = 45;
+public const INTEGER: u8 = 58;
+public const BULK: u8 = 36;
+public const ARRAY: u8 = 42;
+
+public const MAX_DEPTH: u64 = 16;
+public const MAX_CHILDREN: u64 = 65535;
+public const MAX_LINE: u64 = 65535;
+public const MAX_BULK: u64 = 8388608;
+public const MAX_MESSAGE: u64 = 16777216;
+
+public data Status [copy] {
+    # 1 case More;
+    # 2 case Token;
+    # 3 case Invalid;
+    # 4 case Unsupported;
+    # 5 case Limit;
+}
+
+public data Item [copy] {
+    # 1 status: Status;
+    # 2 consumed: u64;
+    # 3 kind: u8;
+    # 4 offset: u64;
+    # 5 length: u64;
+    # 6 body: u64;
+    # 7 size: u64;
+    # 8 magnitude: u64;
+    # 9 negative: bool8;
+    # 10 absent: bool8;
+    # 11 depth: u64;
+    # 12 complete: bool8;
+}
+
+data Phase [copy] {
+    case Prefix;
+    case Line;
+    case LineFeed;
+    case BulkData;
+    case BulkEnd;
+    case BulkFeed;
+}
+
+public data Reader {
+    failed: Status;
+    phase: Phase;
+    length: u64;
+    depth: u64;
+    pending: [u64; MAX_DEPTH];
+    kind: u8;
+    start: u64;
+    body: u64;
+    remaining: u64;
+    magnitude: u64;
+    negative: bool8;
+    digits: u64;
+}
+
+// A complete item exposes offsets relative to the current top-level
+// message. consumed always refers to bytes from this call alone.
+public machine next(
+    reader: @mutable Reader,
+    bytes: @[u8]
+) -> Item {
+    transition {
+        reader.failed != Status::More -> Item { status: reader.failed, .. },
+        _ -> scan(reader, bytes, 0, bytes.length)
+    }
+}
+
+machine scan(
+    reader: @mutable Reader,
+    bytes: @[u8],
+    position: u64,
+    budget: u64
+) -> Item
+    terminates by budget
+{
+    let width: u64 = match {
+        position >= bytes.length || budget == 0 || reader.length >= MAX_MESSAGE -> 0,
+        reader.phase != Phase::BulkData -> 1,
+        reader.remaining <= bytes.length - position -> reader.remaining,
+        _ -> bytes.length - position
+    };
+    let status: Status = match {
+        reader.length >= MAX_MESSAGE || width > MAX_MESSAGE - reader.length -> Status::Limit,
+        position >= bytes.length -> Status::More,
+        width == 0 -> Status::Invalid,
+        reader.phase == Phase::BulkData && width <= reader.remaining -> {
+            reader.length = reader.length +| width;
+            reader.remaining = reader.remaining - width;
+            match reader.remaining == 0 {
+                true -> {
+                    reader.phase = Phase::BulkEnd;
+                },
+                false -> {}
+            };
+            Status::More
+        },
+        _ -> consume(reader, bytes[position])
+    };
+    let end: u64 = position +| width;
+    match status != Status::More && status != Status::Token {
+        true -> {
+            reader.failed = status;
+        },
+        false -> {}
+    };
+    transition {
+        status == Status::Token -> finish(reader, end),
+        status != Status::More || position >= bytes.length || budget == 0 -> Item { status: status, consumed: end, .. },
+        _ -> scan(reader, bytes, end, budget - 1)
+    }
+}
+
+machine consume(
+    reader: @mutable Reader,
+    byte: u8
+) -> Status {
+    let start: u64 = reader.length;
+    reader.length = start +| 1;
+    let status: Status = match reader.phase {
+        Phase::Prefix -> prefix(reader, byte, start),
+        Phase::Line -> line(reader, byte, start),
+        Phase::LineFeed -> line_feed(reader, byte),
+        Phase::BulkEnd -> bulk_end(reader, byte),
+        Phase::BulkFeed ->
+            match byte == 10 {
+                true -> Status::Token,
+                false -> Status::Invalid
+            },
+        Phase::BulkData -> Status::Invalid
+    };
+    status
+}
+
+machine prefix(
+    reader: @mutable Reader,
+    byte: u8,
+    start: u64
+) -> Status {
+    reader.start = start;
+    reader.body = reader.length;
+    reader.kind = byte;
+    reader.magnitude = 0;
+    reader.negative = false;
+    reader.digits = 0;
+    reader.phase = Phase::Line;
+    transition {
+        byte == SIMPLE || byte == ERROR || byte == INTEGER || byte == BULK || byte == ARRAY -> Status::More,
+        byte == 95 || byte == 35 || byte == 44 || byte == 40 || byte == 33 || byte == 61 || byte == 37 || byte == 126 || byte == 62 || byte == 124 ->
+            Status::Unsupported,
+        _ -> Status::Invalid
+    }
+}
+
+machine line(
+    reader: @mutable Reader,
+    byte: u8,
+    position: u64
+) -> Status {
+    let text: bool8 = reader.kind == SIMPLE || reader.kind == ERROR;
+    let result: Status = match {
+        byte == 13 && !text && reader.digits == 0 -> Status::Invalid,
+        byte == 13 -> {
+            reader.phase = Phase::LineFeed;
+            Status::More
+        },
+        byte == 10 -> Status::Invalid,
+        position -| reader.body >= MAX_LINE -> Status::Limit,
+        text -> Status::More,
+        position == reader.body && (byte == 45 || (byte == 43 && reader.kind == INTEGER)) -> {
+            reader.negative = byte == 45;
+            Status::More
+        },
+        byte < 48 || byte > 57 -> Status::Invalid,
+        _ -> digit(reader, (byte - 48) as u64)
+    };
+    result
+}
+
+machine digit(
+    reader: @mutable Reader,
+    value: u64
+) -> Status {
+    let maximum: u64 = match reader.negative {
+        true -> 9223372036854775808,
+        false -> 9223372036854775807
+    };
+    let result: Status = match {
+        reader.kind != INTEGER && reader.digits > 0 && reader.magnitude == 0 -> Status::Invalid,
+        value > 9 || reader.magnitude >(maximum - value) / 10 -> Status::Invalid,
+        _ -> {
+            reader.magnitude = (reader.magnitude *| 10) +| value;
+            reader.digits = reader.digits +| 1;
+            Status::More
+        }
+    };
+    result
+}
+
+machine line_feed(
+    reader: @mutable Reader,
+    byte: u8
+) -> Status {
+    let result: Status = match {
+        byte != 10 -> Status::Invalid,
+        reader.kind != ARRAY && reader.kind != BULK -> Status::Token,
+        reader.negative && (reader.magnitude != 1 || reader.digits != 1) -> Status::Invalid,
+        reader.kind == ARRAY && reader.depth >= MAX_DEPTH -> Status::Limit,
+        reader.negative -> Status::Token,
+        reader.kind == ARRAY && reader.magnitude > MAX_CHILDREN -> Status::Limit,
+        reader.kind == ARRAY -> Status::Token,
+        reader.magnitude > MAX_BULK || reader.magnitude +| 2 > MAX_MESSAGE -| reader.length -> Status::Limit,
+        _ -> {
+            reader.body = reader.length;
+            reader.remaining = reader.magnitude;
+            reader.phase = match reader.remaining == 0 {
+                true -> Phase::BulkEnd,
+                false -> Phase::BulkData
+            };
+            Status::More
+        }
+    };
+    result
+}
+
+machine bulk_end(
+    reader: @mutable Reader,
+    byte: u8
+) -> Status {
+    reader.phase = Phase::BulkFeed;
+    transition byte == 13 {
+        true -> Status::More,
+        false -> Status::Invalid
+    }
+}
+
+// A scalar or empty array finishes exactly one parent element. Finishing
+// the last element also closes that array in its own parent.
+machine close(
+    reader: @mutable Reader,
+    depth: u64
+)
+    terminates by depth
+{
+    let remaining: u64 = match depth > 0 && depth <= MAX_DEPTH {
+        true -> {
+            let tail: u64 = reader.pending[depth - 1] -| 1;
+            reader.pending[depth - 1] = tail;
+            tail
+        },
+        false -> 0
+    };
+    reader.depth = depth;
+    transition {
+        depth == 0 || remaining != 0 -> {},
+        _ -> close(reader, depth - 1)
+    }
+}
+
+machine finish(
+    reader: @mutable Reader,
+    consumed: u64
+) -> Item {
+    let depth: u64 = reader.depth;
+    let absent: bool8 = reader.negative && (reader.kind == BULK || reader.kind == ARRAY);
+    match reader.kind == ARRAY && !absent && reader.magnitude != 0 && depth < MAX_DEPTH {
+        true -> {
+            reader.pending[depth] = reader.magnitude;
+            reader.depth = depth + 1;
+        },
+        false -> close(reader, depth)
+    };
+    let result: Item = Item {
+        status: Status::Token,
+        consumed: consumed,
+        kind: reader.kind,
+        offset: reader.start,
+        length: reader.length -| reader.start,
+        body: reader.body,
+        size: (reader.length -| reader.body) -| 2,
+        magnitude: reader.magnitude,
+        negative: reader.negative,
+        absent: absent,
+        depth: depth,
+        complete: reader.depth == 0
+    };
+    reader.phase = Phase::Prefix;
+    match result.complete {
+        true -> {
+            reader.length = 0;
+        },
+        false -> {}
+    };
+    result
+}
