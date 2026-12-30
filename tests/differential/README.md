@@ -833,6 +833,14 @@ Additional checks exercise latency groups, interval totals, filtered
 capture output, malformed observations and exhausted history under a
 4 MiB stack. No keys or decryption are required.
 
+The [routing check](quic_routes/main.omg) also compares all 87 UDP
+payloads with independently computed destination spans, packet counts,
+terminal short headers and trailing zero lengths. The fixture gives
+short headers a known width by receiver (16 bytes toward quiche, 18
+toward the server). In 24 Initial datagrams quiche filled the remainder
+with zeros up to 1200 bytes. The comparison passes the original bytes
+through unchanged.
+
 A [second comparison](quic-attempt.awk) checks all twelve attempt
 summaries against these clear headers and TShark frame clocks. Check
 the last selected attempt after filling all 32,768 entries from offline
