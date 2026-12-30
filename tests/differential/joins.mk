@@ -31,3 +31,27 @@ joins:
 	{ head -c24 $(JOIN_CAPTURE); for repeat in {1..65}; do tail -c+25 $(JOIN_CAPTURE); done; } >$(D)/joins-full.pcap
 	rc=0; timeout 10 $(INSPECT) $(D)/joins-full.pcap --joins >$(D)/joins-full.jsonl 2>/dev/null || rc=$$?; test "$$rc" = 4
 	jq -es '.[0].candidates==1 and .[0].live[0].reply_packet==2 and .[-1].answer_sets==256 and .[-1].omitted_dns==4' $(D)/joins-full.jsonl
+	# Replay both candidates once, including rejected TTL evidence.
+	ulimit -s 6144; for capture in $(JOIN_CAPTURE) $(D)/joins.pcapng; do \
+	  select_join() { \
+	    timeout 10 $(INSPECT) "$$capture" --joins --capture --where "$$1" | cmp - <(timeout 10 $(INSPECT) "$$capture" --capture --where "$$2"); \
+	  }; \
+	  select_join 'flow.first=17 && tcp.stream=7' 'frame.number in {15,16,17,18,19}'; \
+	  select_join 'flow.first in {3,8}' 'frame.number<=8'; \
+	  select_join 'flow.first in {9,10}' 'frame.number in {1,2,6,7,9,10}'; \
+	  select_join 'flow.first in {12,13,14}' 'frame.number in {11,12,13,14}'; \
+	  select_join 'tcp.src_port=443' 'frame.number=0'; \
+	done
+	# Independent packet extraction on the IPv4 opening and DNS exchange.
+	timeout 10 $(EDITCAP) -F pcap -r $(JOIN_CAPTURE) $(D)/joins-opening.pcap 1-5
+	timeout 10 $(INSPECT) $(JOIN_CAPTURE) --joins --capture --where 'tcp.stream=0' | cmp - $(D)/joins-opening.pcap
+	timeout 10 $(INSPECT) $(JOIN_CAPTURE) --joins --capture | cmp - $(JOIN_CAPTURE)
+	@for input in $(D)/joins-refs.pcap $(D)/joins-full.pcap; do \
+	  rc=0; timeout 10 $(INSPECT) "$$input" --joins --capture >$(D)/joins-refused 2>/dev/null || rc=$$?; test "$$rc" = 4; test ! -s $(D)/joins-refused; \
+	done
+	rc=0; cat $(JOIN_CAPTURE) | timeout 10 $(INSPECT) /dev/stdin --joins --capture >$(D)/joins-refused 2>/dev/null || rc=$$?; test "$$rc" = 3; test ! -s $(D)/joins-refused
+	head -c-1 $(JOIN_CAPTURE) >$(D)/joins-truncated.pcap
+	rc=0; timeout 10 $(INSPECT) $(D)/joins-truncated.pcap --joins --capture --where 'tcp.stream=0' >$(D)/joins-refused 2>/dev/null || rc=$$?; test "$$rc" = 5; test ! -s $(D)/joins-refused
+	@for options in '--flows 1' '--capture' '--where http.request'; do \
+	  rc=0; timeout 10 $(INSPECT) $(JOIN_CAPTURE) --joins --capture $$options >$(D)/joins-refused 2>/dev/null || rc=$$?; test "$$rc" = 2; test ! -s $(D)/joins-refused; \
+	done
