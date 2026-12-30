@@ -46,12 +46,21 @@ absolute deadlines use monotonic milliseconds.
 4. Advance each flow with the event loop below. Use `shutdown` for an
    orderly TCP FIN after pending bytes. Keep draining through EOF and
    polling through closure. `cancel` immediately forgets a single
-   socket. `revoke` removes every socket and unused mapping for that
+   socket silently. `revoke` removes every socket and unused mapping for that
    owner. Call it on authority loss or client disconnect. Retire and
    recreate bindings if address ownership changes.
+5. While authority remains live, a provider can interrupt an individual
+   TCP stream with `abort(service, owner, handle, out, now)`. A successful
+   call records one cancellation and releases the socket immediately.
+   Submit a nonempty `out` once on the approved scope. Only Open and
+   CloseWait streams with a current route and usable neighbor can emit
+   a reset. The peer may miss or reject a reset, especially if earlier
+   data is still in flight. No retry or neighbor probe is scheduled.
+   Listeners, unaccepted children, UDP sockets, stale handles, expired
+   authority and a backwards clock all fail with empty output.
 
 Cancellation, expiry and revocation discard pending work. Already emitted
-frames cannot be recalled. Forced teardown sends no FIN or reset. A
+frames cannot be recalled. Only explicit `abort` can produce a reset. A
 handle generation protects local references only. Reserve recently used
 tuples against delayed packets, especially after forced teardown. Use
 fresh application transaction IDs and validate each reply. Neither the

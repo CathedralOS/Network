@@ -32,6 +32,11 @@ applications can use Omega NetworkService for live TCP.
    Continue reading and polling through shutdown. Drain any remaining
    bytes before reopening a Closed connection. Discard the connection on
    Reset or TimedOut.
+6. To interrupt an Open or CloseWait connection immediately, `abort`
+   returns one RST+ACK using SND.NXT and RCV.NXT, enters Reset and
+   disarms timers. Other phases return an empty segment unchanged.
+   Discard the connection after the call. Reset delivery is best effort.
+   An in-flight gap can make SND.NXT differ from the peer's RCV.NXT.
 
 ## Bounds and policy
 
