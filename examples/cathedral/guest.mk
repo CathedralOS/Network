@@ -282,7 +282,7 @@ smoke:
 	timeout 10 "$$NETWORK/build/inspect/inspect" refused.pcap --where tcp </dev/null >denied.jsonl
 	test ! -s denied.jsonl
 	if test "$(GUEST)" = events; then echo "PASS: incremental SSE, resumed twice and stopped on 204 (0), rejected DNS (12), duplicate type and unsafe ID (15)"
-	elif test "$(GUEST)" = sharing; then echo "PASS: independent guest readers, DNS refusal, cancellation, credit deadline stale ACK and disconnect"
+	elif test "$(GUEST)" = sharing; then echo "PASS: independent guest readers, DNS refusal, cancellation, credit deadline, stale ACK and disconnect"
 	elif test "$(GUEST)" = concurrent; then echo "PASS: concurrent HTTP under loss (0), rejected DNS (12), bad body (14), cancelled slow transfer (16)"
 	else echo "PASS: verified HTTP (0), rejected DNS (12), rejected body (14)"
 	fi

@@ -81,7 +81,8 @@ verify:
 	if test "$$MODE" = allowed; then
 	    test ! -s reset.tsv
 	    fields 'tcp.srcport == 41811 && tcp.flags.fin == 1' frame.number >slow-fin.tsv
-	    test "$$(head -1 fast-fin.tsv)" -lt "$$(head -1 slow-fin.tsv)"
+	    fields 'tcp.srcport == 41811 && tcp.window_size_value > 0' frame.number >open.tsv
+	    awk -v fast="$$(head -1 fast-fin.tsv)" -v slow="$$(head -1 slow-fin.tsv)" '$$1 > fast && $$1 < slow { resumed=1 } END { exit !resumed }' open.tsv
 	elif test "$$MODE" = disconnected; then
 	    test ! -s reset.tsv
 	else
@@ -89,4 +90,8 @@ verify:
 	    printf '41811\n' | cmp - reset.tsv
 	    fields 'tcp.srcport == 41811 && tcp.flags.reset == 1 && tcp.flags.ack == 1 && tcp.len == 0' frame.number >reset-frame.tsv
 	    test "$$(head -1 fast-fin.tsv)" -lt "$$(head -1 reset-frame.tsv)"
+	    fields 'tcp.srcport == 41811 && tcp.flags.reset == 1' tcp.seq >reset-sequence.tsv
+	    fields 'tcp.srcport == 41811 && tcp.flags.reset == 1' tcp.ack >reset-ack.tsv
+	    printf '69\n' | cmp - reset-sequence.tsv
+	    printf '4321\n' | cmp - reset-ack.tsv
 	fi

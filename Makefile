@@ -18,7 +18,7 @@ PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations 
            stack/pmtu stack/reassembly stack/routing stack/simulation/link \
            stack/simulation/topology stack/sockets stack/transport \
            tools/inspect
-INTEGRATION = integrations/cathedral tests/replay tests/schema
+INTEGRATION = integrations/cathedral tests/replay tests/schema examples/sharing/control
 CHECKS = $(addprefix check-,$(PACKAGES) $(INTEGRATION))
 .PHONY: test integration verify inspect loopback bench format-check $(CHECKS)
 test: $(addprefix check-,$(PACKAGES))
@@ -68,7 +68,7 @@ psl:
 .PHONY: source-check
 source-check:
 	@$(MAKE) --no-print-directory -f examples/cathedral/Makefile check OMEGA="$(OMEGA)"
-	@set -e; for package in $(PACKAGES) $(INTEGRATION) examples/loopback examples/http examples/simulation examples/events examples/concurrent tests/benchmarks/packet; do \
+	@set -e; for package in $(PACKAGES) $(INTEGRATION) examples/loopback examples/http examples/simulation examples/events examples/concurrent examples/sharing tests/benchmarks/packet; do \
 		timeout 120 $(OMEGA) --check --verify $$package/build.omg </dev/null; \
 	done
 
