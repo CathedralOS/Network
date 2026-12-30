@@ -95,6 +95,8 @@ smoke:
 	grep -aq 'Network supervisor has no device' serial.log
 	grep -aq 'Network DHCP lease and ARP probes verified' serial.log
 	if test "$$ANSWER" = 10.0.2.2; then
+	    test "$$(grep -ac 'Network closed flow denied' serial.log)" = 2
+	    grep -aq 'Network stale page dropped' serial.log
 	    grep -aq 'Network DNS A answer matched' serial.log
 	    grep -aq 'Network TCP recovered omitted GET' serial.log
 	    grep -aq 'Network socket accounts and broker grants released' serial.log
@@ -112,6 +114,7 @@ smoke:
 	    wait "$$web"
 	    trap 'kill "$$dns" 2>/dev/null || true' EXIT
 	else
+	    test "$$(grep -ac 'Network closed flow denied' serial.log)" = 1
 	    grep -aq 'Network DNS destination refused' serial.log
 	    grep -aq 'Cathedral kernel: initial program stopped: Returned(12)' serial.log
 	    if grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi

@@ -44,8 +44,9 @@ stage:
 	test "$$(realpath -m -- "$$stage")" = "$$root/$$stage"
 	runtime=source/platform/libraries/user-runtime
 	paths=(source/platform/drivers/virtio-net/driver.omg
-	       "$$runtime"/{kernel,task/main,arch/x86_64/calling,arch/aarch64/calling,arch/aarch64/kernel}.omg
-	       source/platform/services/network/{account,grants,service,ipc/page}.omg)
+	       "$$runtime"/{kernel,time,task/main,arch/x86_64/calling,arch/aarch64/calling,arch/aarch64/kernel}.omg
+	       source/platform/contracts/network/control.omg
+	       source/platform/services/network/{account,binding,grants,service,ipc/page,ipc/conversation}.omg)
 	git ls-files --error-unmatch -- "$${paths[@]}" >/dev/null
 	git diff --cached --quiet HEAD -- "$${paths[@]}" "$$stage"
 	git diff --quiet -- "$${paths[@]}" "$$stage"

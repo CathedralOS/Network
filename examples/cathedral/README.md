@@ -24,6 +24,22 @@ writes the request once. The provider deliberately omits the first
 resulting data frame before VirtIO submission and requires a TCP retry.
 Only the retransmission is visible in the capture.
 
+The [Cathedral control API](https://github.com/CathedralOS/Cathedral/pull/1143)
+binds one dedicated service to the authenticated channel. The provider
+chooses the caller, listener, grants and operation order. The client
+sends `OPEN` with a zero handle and tags each page and acknowledgment
+with the returned flow. The provider retains that handle for the entire
+operation. The client sends `CHECK`, then `CLOSE`, and requires a
+second `CHECK` on the retired handle to be denied. An ambiguous control
+reply or timeout ends the exchange.
+
+After opening the HTTP flow, the client deliberately sends a valid
+request page tagged with the retired DNS handle. The provider must
+drop it without charging a single byte. The client then checks the
+active handle and sends the same request on that handle. Only that
+second page can cause a TCP connection. Each HTTP boot checks both
+retired handles and the stale-page event in the serial log.
+
 Each exchange permits one socket for the authenticated owner, a
 1200-byte socket send budget and one broker flow. The broker allows at
 most 1200 queued bytes and 2400 bytes per second for DNS or 9216 for
@@ -51,7 +67,7 @@ the guest captures. The [sample check](Makefile) exports just the
 required Cathedral packages at the sibling's HEAD to a temporary directory,
 creates a detached snapshot there and runs `--check --verify` on the staged
 app. It does not change the source checkout. CI checks Cathedral revision
-`3f243d88215bb68fca5fb5c016dc560007a6b044` this way. CI also checks
+`65172782ec4fe021eda8d824b36bb743a72b5d00` this way. CI also checks
 the direct sibling build and runs Cathedral's broker tests. Use the
 same sibling names and revision for the commands below.
 
@@ -97,8 +113,9 @@ worktrees. Each guest run starts from a fresh Git archive of the
 kernel checkout. The following prerequisites apply to the pins below.
 
 - The [platform migration](https://github.com/CathedralOS/Cathedral/pull/1142)
-  supplies current gate bindings, broker pages and bounded VirtIO transmit
-  on the pinned release. The driver waits for its single descriptor to
+  and [control migration](https://github.com/CathedralOS/Cathedral/pull/1143)
+  supply current gate bindings, flow-tagged pages and bounded VirtIO
+  transmit on the pinned release. The driver waits for its single descriptor to
   return and never repeats a submission with uncertain completion.
   The staging target writes only beneath `distribution/lab/network/Network`.
   The kernel, runtime and other platform sources stay unchanged.
@@ -142,7 +159,7 @@ timeout 180 omega build --build-dir build/inspect tools/inspect/build.omg </dev/
 git clone https://github.com/CathedralOS/Cathedral.git "$LAB/Cathedral"
 git clone https://github.com/CathedralOS/Omega.git "$LAB/Omega"
 cd "$LAB/Cathedral"
-git switch --detach 3f243d88215bb68fca5fb5c016dc560007a6b044
+git switch --detach 65172782ec4fe021eda8d824b36bb743a72b5d00
 git worktree add --detach "$LAB/Cathedral-tools" 9594cd9f30395574b0c4a4ab8cbbe67e22373b6e
 cd "$LAB/Omega"
 git fetch origin e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2
@@ -220,12 +237,11 @@ For separate packaging work, the lower-level target
 `make -f examples/cathedral/Makefile stage APP=/absolute/path` requires
 the root of a detached disposable Cathedral worktree with each input
 tracked and unmodified, an absent output directory and no symlinks in
-the input or output paths. Unlike
-`check` and `smoke`, this target writes to that worktree.
+the input or output paths. This target writes to that worktree.
 
 ## Verification
 
-The clean 3f243d88 kernel passed the smoke harness with Omega
+The clean 65172782 kernel passed the smoke harness with Omega
 e1b53fc4de4. W^X, timer wakes, Ring 3 system call and fault containment
 were reported. The guest used the resulting EFI image unchanged. The
 isolated application passed source layout with 1037 Omega package edges,
@@ -234,11 +250,9 @@ socket tests on native and Psi. The harness and boundary checker
 reported unreachable branches. The app build reported the two deliberate
 optimizer selections. The platform tree remained unchanged.
 
-With QEMU 10.0.13, LLVM 19, dnsmasq 2.91 and a 261488-byte x86-64
+With QEMU 10.0.13, LLVM 19, dnsmasq 2.91 and a 269680-byte x86-64
 ELF the three boots returned 0, 12 and 14 as expected. TShark verified
-every IPv4, UDP and TCP checksum. In the successful run the DNS reply
-appeared at record 13 and the TCP handshake started at 16. The altered
-body run started TCP at 14. The inspector extracted both response
+every IPv4, UDP and TCP checksum. The inspector extracted both response
 bodies byte-for-byte as in the saved fixtures. The refusal had no TCP
 traffic. Only this lab profile was tested, using a single emulated vCPU.
 The checked-in captures are the original 1cee10a8 fixtures.
