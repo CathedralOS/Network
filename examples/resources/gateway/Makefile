@@ -23,7 +23,7 @@ check: build
 	echo "Input evidence $$work"
 	cd "$$work"
 	for family in 4 6; do
-	    for probe in valid path host absolute port; do
+	    for probe in valid path host absolute port redirect short overflow; do
 	        mkdir "$$family-$$probe"
 	        IP_VERSION="$$family" PROBE="$$probe" unshare --user --map-root-user --net bash <<'NET'
 	set -euo pipefail
@@ -49,6 +49,11 @@ check: build
 	MODE=trusted
 	mkdir "$$MODE"
 	$(origin_identity)
+	case "$$PROBE" in
+	    redirect) sed -i 's|location = /asset {}|location = /asset { return 307 https://other.invalid:18443/private; }|' trusted/nginx.conf;;
+	    short) printf 'partial' >trusted/site/asset;;
+	    overflow) printf 'X' >>trusted/site/asset;;
+	esac
 	timeout 25 "$$NGINX_BIN" -g 'user root;' -p "$$PWD/trusted/" -e stderr -c "$$PWD/trusted/nginx.conf" >http.log 2>&1 &
 	peers=($$!)
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
@@ -63,7 +68,7 @@ check: build
 	path=/asset
 	port=41932
 	case "$$PROBE" in
-	    valid) ;;
+	    valid|redirect|short|overflow) ;;
 	    path) path=/other;;
 	    host) host=other.invalid;;
 	    absolute) path=https://other.invalid:18443/asset;;
@@ -87,6 +92,18 @@ check: build
 	        printf 'HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n'
 	        printf 'resource%.0s' {1..1024}
 	    } | cmp - response
+	elif [[ "$$PROBE" = redirect || "$$PROBE" = short || "$$PROBE" = overflow ]]; then
+	    test "$$server" = 1
+	    test "$$client" = 0
+	    test ! -s response
+	    test "$$(wc -l <trusted/connect.log)" = 1
+	    test "$$(wc -l <trusted/access.log)" = 1
+	    grep -Fq 'omega.invalid|TLSv1.3|GET /asset HTTP/1.1|omega.invalid:18443|' trusted/access.log
+	    case "$$PROBE" in
+	        redirect) grep -Fq '|307|' trusted/access.log;;
+	        short) grep -Fq '|200|7' trusted/access.log;;
+	        overflow) grep -Fq '|200|8193' trusted/access.log;;
+	    esac
 	else
 	    test "$$server" = 1
 	    if test "$$client" != 0; then grep -Fq 'Connection reset by peer' client.log; fi

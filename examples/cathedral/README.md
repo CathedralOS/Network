@@ -72,6 +72,8 @@ DNS and cleartext HTTP. The TCP peer must finish with FIN. A long-running
 provider would need ongoing lease supervision, neighbor replies and
 scheduling across clients. See [guest HTTPS requirements](tls.md) for
 the measured TLS provider size and missing runtime capabilities.
+The [optional gateway](../resources/gateway/) verifies a single
+HTTPS origin on Linux and serves the guest over cleartext HTTP.
 
 ## Check and replay without QEMU
 

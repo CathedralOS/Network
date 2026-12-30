@@ -8,7 +8,9 @@ task independently loads an 8192-byte asset. Only the
 
 For one name, one application channel and one approved request, see
 [DNS and HTTP service grants](dns/dispatch/). The provider verifies
-the exact request and independently checks the delivered DNS reply.
+the exact request and independently checks the delivered DNS reply. For a
+fixed asset retrieved from an HTTPS origin by Linux, see the
+[isolated gateway](gateway/). The guest link stays cleartext.
 
 To send a representation, the [binary PUT example](upload/) writes
 8192 bytes to nginx while the other reader fetches an asset. Replay

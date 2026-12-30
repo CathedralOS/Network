@@ -196,6 +196,9 @@ package smoke tap:
 	fi
 	cp "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe" "$$dir/esp/EFI/BOOT/BOOTX64.EFI"
 	sha256sum "$$dir/esp/EFI/BOOT/BOOTX64.EFI" "$$NETWORK/build/inspect/inspect" >>"$$dir/build.txt"
+	if test "$(ORIGIN_TLS)" = 1; then
+	    sha256sum "$$NETWORK/build/gateway/guest_gateway" >>"$$dir/build.txt"
+	fi
 	export NETWORK PEER="$$NETWORK/build/guest-web/cathedral_http"
 	export DNSMASQ="$${DNSMASQ:-dnsmasq}" QEMU OVMF
 	cd "$$dir"

@@ -72,6 +72,10 @@ authentication, TLS or ambient network access. It intentionally
 stops on the first wrong DNS answer. The separate [brokered retry](../)
 has different loss and close rules.
 
+The [optional Linux gateway](../../gateway/) uses the same approved
+request with a separate HTTPS origin. Its trust ends at Linux. The
+guest still exchanges cleartext with the gateway.
+
 ## Seven independent boots per family
 
 Each row starts in its own user and network namespaces. Linux

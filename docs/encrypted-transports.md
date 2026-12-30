@@ -41,6 +41,13 @@ configuration, trust files, keys, certificates, capture inputs and output.
 
 ## What the Cathedral guest still needs
 
+The [isolated gateway](../examples/resources/gateway/) authorizes a
+single loopback HTTPS resource on Linux. The guest sends a fixed GET
+over cleartext TCP and receives a body or a 502. Only Linux verifies
+the upstream certificate. The guest cannot authenticate the gateway.
+Use the [guest provider assessment](../examples/cathedral/tls.md) for
+the measured link and runtime constraints.
+
 The [lab bundle](../examples/cathedral/bundle.env) selects a monotonic
 clock, bootstrap channels, shared pages and a single device provider.
 At [Cathedral 65172782](https://github.com/CathedralOS/Cathedral/blob/65172782ec4fe021eda8d824b36bb743a72b5d00/source/platform/libraries/user-runtime/kernel.omg)
