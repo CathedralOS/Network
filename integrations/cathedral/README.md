@@ -9,6 +9,7 @@ Never take a grant, peer identity or deadline from packet bytes.
 For applications with access to a provider channel, see the
 [stream client](streams/). The [two-application guest](../../examples/streams/)
 shows how the provider binds independent sockets to those channels.
+The [HTTP client](http/) can fetch several resources on one such socket.
 
 The [standalone transport](../../stack/transport/) owns route, neighbor,
 PMTU and transport state. `provider.omg`, `routed.omg` and `stream.omg`

@@ -1,0 +1,205 @@
+// Bounded HTTP/1.1 exchanges on an exclusive broker channel.
+// One owner, one in-flight request, no redirects and no retry after send.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {runtime}/time.omg;
+use {cathedral_streams}/client.omg as streams;
+use {network_http_client}/client.omg as http;
+use {network_sockets}/model.omg;
+
+public data Session {
+    stream: |streams|::Stream;
+    requests: |http|::Session;
+}
+
+public machine open(
+    gate: @|kernel|::Gate,
+    session: @mutable Session,
+    channel: @|ipc|::Channel,
+    origin: @[u8],
+    requests: u64,
+    deadline: u64
+) -> bool8
+    blocks?
+{
+    let allowed: bool8 = |http|::bind(@mutable session.requests, origin, requests);
+    let started: bool8 = allowed && (blocks? |streams|::open(gate, @mutable session.stream, channel, deadline));
+    match allowed && !started {
+        true -> |http|::stop(@mutable session.requests),
+        false -> {}
+    };
+    started
+}
+
+public machine cancel(
+    gate: @|kernel|::Gate,
+    session: @mutable Session
+) -> bool8
+    blocks?
+{
+    |http|::stop(@mutable session.requests);
+    blocks? |streams|::close(gate, @mutable session.stream)
+}
+
+// The request and response share one scratch buffer. Only Received
+// authorizes the returned body prefix. Denied does not spend a request.
+public machine get(
+    gate: @|kernel|::Gate,
+    session: @mutable Session,
+    address: @[u8],
+    body: @mutable [u8]
+) -> |http|::Outcome
+    blocks?
+{
+    mutable scratch: [u8; 16384];
+    let result: |http|::Outcome = match |http|::get(@mutable session.requests, address, @mutable scratch[..]) {
+        |http|::Outcome::Send { length } -> {
+            let ready: bool8 = session.stream.number == 0 || (blocks? quiet(gate, @mutable session.stream));
+            let written: bool8 = ready && length <= 16384 && (blocks? send(gate, @mutable session.stream, @scratch[..length], 4096));
+            let received: |http|::Outcome = match written {
+                true -> blocks? receive(gate, session, @mutable scratch, 0, body, 4096),
+                false -> failed(gate, @session.stream)
+            };
+            match received {
+                |http|::Outcome::Received { reusable,.. } -> {
+                    let clean: bool8 = reusable || (blocks? shutdown(gate, @mutable session.stream, false, 4096));
+                    match clean {
+                        true -> received,
+                        false -> {
+                            let failure: |http|::Outcome = failed(gate, @session.stream);
+                            _ = blocks? cancel(gate, session);
+                            failure
+                        }
+                    }
+                },
+                _ -> {
+                    _ = blocks? cancel(gate, session);
+                    received
+                }
+            }
+        },
+        other -> other
+    };
+    result
+}
+
+machine quiet(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream
+) -> bool8
+    blocks?
+{
+    // Refuse an unsolicited prefix or a peer that closed while idle.
+    mutable extra: [u8; 1];
+    let read: |model|::Result = blocks? |streams|::read(gate, stream, @mutable extra[..]);
+    read.status in |model|::Status::WouldBlock
+}
+
+machine failed(
+    gate: @|kernel|::Gate,
+    stream: @|streams|::Stream
+) -> |http|::Outcome {
+    let elapsed: bool8 = match |time|::read(gate, |kernel|::Kernel::clock(gate)) {
+        |time|::Tick::Read { value } -> value >= stream.until,
+        _ -> false
+    };
+    transition elapsed {
+        true -> |http|::Outcome::Expired,
+        false -> |http|::Outcome::Disconnected
+    }
+}
+
+machine wait(
+    gate: @|kernel|::Gate,
+    until: u64
+) -> bool8
+    blocks?
+{
+    let resume: u64 = match |time|::read(gate, |kernel|::Kernel::clock(gate)) {
+        |time|::Tick::Read { value } -> value +| 1,
+        _ -> until
+    };
+    match resume < until {
+        true -> {
+            _ = blocks? |time|::park_until(gate, resume);
+        },
+        false -> {}
+    };
+    resume < until
+}
+
+machine send(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    bytes: @[u8],
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let result: |model|::Result = blocks? |streams|::write(gate, stream, bytes);
+    let progress: bool8 = (result.status in |model|::Status::OK) && result.count > 0 && result.count <= bytes.length;
+    let again: bool8 = (result.status in |model|::Status::WouldBlock) && (blocks? wait(gate, stream.until));
+    transition {
+        progress && result.count == bytes.length -> true,
+        fuel == 0 -> false,
+        again -> blocks? send(gate, stream, bytes, fuel - 1),
+        progress -> blocks? send(gate, stream, @bytes[result.count..], fuel - 1),
+        _ -> false
+    }
+}
+
+machine receive(
+    gate: @|kernel|::Gate,
+    session: @mutable Session,
+    bytes: @mutable [u8; 16384],
+    size: u64,
+    body: @mutable [u8],
+    fuel: u64
+) -> |http|::Outcome
+    blocks?
+    terminates by fuel
+{
+    mutable probe: [u8; 1];
+    let read: |model|::Result = match size < 16384 {
+        true -> blocks? |streams|::read(gate, @mutable session.stream, @mutable bytes[size..]),
+        false -> blocks? |streams|::read(gate, @mutable session.stream, @mutable probe[..])
+    };
+    let end: u64 = size +| read.count;
+    let eof: bool8 = read.status in |model|::Status::End;
+    let result: |http|::Outcome = match {
+        read.status in |model|::Status::WouldBlock && (blocks? wait(gate, session.stream.until)) -> |http|::Outcome::More,
+        !eof && (!(read.status in |model|::Status::OK) || read.count == 0) -> failed(gate, @session.stream),
+        end > 16384 -> |http|::Outcome::Limit,
+        _ -> |http|::receive(@mutable session.requests, @bytes[..end], eof, body)
+    };
+    transition {
+        !(result in |http|::Outcome::More) -> result,
+        eof || fuel == 0 -> |http|::Outcome::Limit,
+        _ -> blocks? receive(gate, session, bytes, end, body, fuel - 1)
+    }
+}
+
+// A nonreusable Received already includes remote EOF. Complete passive
+// closure before releasing the broker flow and its local socket slot.
+machine shutdown(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    sent: bool8,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let status: |model|::Status = match sent {
+        true -> (blocks? |streams|::ready(gate, stream)).status,
+        false -> blocks? |streams|::shutdown(gate, stream)
+    };
+    let more: bool8 = (status in |model|::Status::OK) || (status in |model|::Status::WouldBlock);
+    let pause: bool8 = more && fuel > 0 && (blocks? wait(gate, stream.until));
+    transition {
+        sent && (status in |model|::Status::Closed) -> blocks? |streams|::close(gate, stream),
+        pause && fuel > 0 -> blocks? shutdown(gate, stream, sent || (status in |model|::Status::OK), fuel - 1),
+        _ -> false
+    }
+}

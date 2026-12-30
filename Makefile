@@ -7,7 +7,7 @@ PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations 
            analysis/query analysis/quic analysis/statistics analysis/streams analysis/stun \
            analysis/tcp \
            clients/alt_svc clients/cache clients/cookies clients/cors clients/dhcp clients/dns \
-           clients/eventsource clients/hsts clients/mqtt clients/racing clients/stun \
+           clients/eventsource clients/hsts clients/http clients/mqtt clients/racing clients/stun \
            core/internet \
            protocols/arp protocols/dhcp protocols/dns protocols/ethernet protocols/http \
            protocols/http2 protocols/icmp protocols/ipv4 protocols/ipv6 protocols/mqtt \
@@ -69,7 +69,7 @@ psl:
 .PHONY: source-check
 source-check:
 	@$(MAKE) --no-print-directory -f examples/cathedral/Makefile check OMEGA="$(OMEGA)"
-	@set -e; for package in $(PACKAGES) $(INTEGRATION) examples/loopback examples/http examples/simulation examples/events examples/concurrent examples/sharing examples/listening examples/streams tests/tcp_linux tests/benchmarks/packet; do \
+	@set -e; for package in $(PACKAGES) $(INTEGRATION) examples/loopback examples/http examples/simulation examples/events examples/concurrent examples/sharing examples/listening examples/streams examples/resources integrations/cathedral/http tests/tcp_linux tests/benchmarks/packet; do \
 		timeout 120 $(OMEGA) --check --verify $$package/build.omg </dev/null; \
 	done
 

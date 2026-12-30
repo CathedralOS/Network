@@ -3,7 +3,8 @@
 An application can write and read bytes on a provider-approved TCP
 connection without a device handle. The provider decides the peer,
 local link, source ports and deadline. The [two-application guest](../../../examples/streams/)
-uses the same API over IPv4 and IPv6.
+uses the same API over IPv4 and IPv6. To fetch resources on a persistent
+connection see the [HTTP client](../http/).
 
 | Entry | Responsibility |
 | --- | --- |
