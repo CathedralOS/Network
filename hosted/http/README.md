@@ -5,8 +5,10 @@ Start at [fetch.omg](fetch.omg) for the public calls and
 and [header handling](headers.omg) are shared. Follow one execution path
 from the caller to its cleanup.
 
-- `get`, `exchange`, `dispatch` and `proxy_get` converge at `route`, then
-  [buffered.omg](buffered.omg) owns the send, bounded read and release.
+- `get`, `exchange`, `dispatch`, `dispatch_to` and `proxy_get` converge at
+  `route`, then [buffered.omg](buffered.omg) owns the send, bounded read
+  and release. [CORS](../cors/) uses `dispatch_to` to bind OPTIONS and
+  GET to one explicit peer. A pinned destination excludes a proxy.
 - `batch` enters [batch.omg](batch.omg). A shared deadline cancels jobs.
   Each pending completion must be finished before its queue is freed.
 - `stream`, `upload` and the policy adapters enter
