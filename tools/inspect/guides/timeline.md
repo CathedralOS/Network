@@ -204,7 +204,13 @@ chosen binding. TCP SYN and SYN-ACK appear before messages, FIN and RST
 after them. They use `kind=tcp_control` and numeric `tcp.flags`. Ordinary
 ACKs produce no row. A packet can complete several messages. The
 [recent-repeat checks](events.md#check-recent-retransmissions) suppress
-verified duplicates. A sequence gap or conflict can stop one sender.
+verified payload duplicates. A sequence gap or conflict can stop one
+sender. Add [`--reorder`](reordering.md#mix-services-in-capture-order)
+before `--flows` or `--where` to hold future TCP segments. UDP and TCP
+control rows retain their capture positions. A message emitted while
+releasing queued bytes can name an earlier `reorder_source`, even
+when that packet is outside the filter. Unresolved or disputed TCP
+data returns exit 9.
 
 The final row counts events before filtering and rows selected. It
 also reports ambiguous ports, missing or reversed times, untracked

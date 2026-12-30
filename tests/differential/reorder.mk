@@ -87,7 +87,7 @@ check:
 	jq -es 'length==1 and .[0].reorder_first_failure==99 and .[0].unverified_repeats==1 and .[0].transfers==0' "$$dir/none"
 	jq -es 'length==1 and .[0].reorder_first_failure==99 and .[0].conflicting_repeats==1 and .[0].transfers==0' "$$dir/tail"
 	for options in '--decode dns 53 --capture --reorder' '--decode web 80 --object --reorder --where frame.number=1' \
-	    '--tcp --reorder' '--decode quic 443 --reorder' '--timeline dns:53 --reorder' '--follow 1 --large --decode dns --reorder' \
+	    '--tcp --reorder' '--decode quic 443 --reorder' '--timeline quic:443 --reorder' '--timeline dns:53 --reorder --capture' '--follow 1 --large --decode dns --reorder' \
 	    '--decode dns 53 --reorder --reorder' '--decode dns 53 --flows 10 --reorder' '--reorder'; do
 	    status=0
 	    timeout 10 $(INSPECT) "$$dir/dns" $$options >"$$dir/refused" 2>/dev/null || status=$$?
