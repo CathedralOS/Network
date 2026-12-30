@@ -123,8 +123,8 @@ every exported reply with TShark after independent protobuf decoding.
 
 ## Transfer reports
 
-[Transfer tests](transfers.omg) check 70 IDs on 14 records, four HTTP/3
-stream phases and eight [handoff](../../hosted/http3/handoff.omg)
+[Transfer tests](transfers.omg) check 75 IDs on 16 records, four HTTP/3
+stream phases, four [transport selections](../../hosted/http3_browser/selection.omg) and eight [handoff](../../hosted/http3/handoff.omg)
 phases. Use separate enums for stream and handoff progress. Treat
 both local port fields as private by default.
 The [HTTP timing fields](../../hosted/http/streaming/timing.omg)
