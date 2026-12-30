@@ -3,7 +3,8 @@ use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as obs;
 use {system}/network/network.omg as net;
 use {network_dns}/wire.omg as dns;
-use {network_hosted_doh}/resolve.omg as doh;
+use {network_dns_client}/session.omg;
+use resolution.omg;
 use {network_url}/target.omg as url;
 use {network_racing}/race.omg;
 use {network_hosted_racing}/dial.omg;
@@ -46,13 +47,47 @@ public machine get(
     blocks?
     terminates?
 {
-    mutable buffer: |delivery|::Buffer;
-    mutable response: Response = blocks? stream::<|delivery|::Buffer, |delivery|::Buffered>(
+    mutable store: |session|::Session;
+    blocks? get_with_dns(
+        @mutable store,
+        |resolution|::Plan::DoH {},
         grant,
         address,
         ca,
         resolver_grant,
         resolver_origin,
+        resolver_ca,
+        endpoints,
+        options,
+        body
+    )
+}
+
+public machine get_with_dns(
+    store: @mutable |session|::Session,
+    plan: |resolution|::Plan,
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    resolver_grant: @[u8],
+    resolver_identity: @[u8],
+    resolver_ca: @[u8],
+    endpoints: @[|race|::Candidate],
+    options: Options,
+    body: @mutable [u8]
+) -> Response
+    blocks?
+    terminates?
+{
+    mutable buffer: |delivery|::Buffer;
+    mutable response: Response = blocks? stream_with_dns::<|delivery|::Buffer, |delivery|::Buffered>(
+        store,
+        plan,
+        grant,
+        address,
+        ca,
+        resolver_grant,
+        resolver_identity,
         resolver_ca,
         endpoints,
         options,
@@ -90,6 +125,40 @@ public machine stream<State, const Sink: |delivery|::Consumer<State>>(
     blocks?
     terminates?
 {
+    mutable store: |session|::Session;
+    blocks? stream_with_dns::<State, Sink>(
+        @mutable store,
+        |resolution|::Plan::DoH {},
+        grant,
+        address,
+        ca,
+        resolver_grant,
+        resolver_origin,
+        resolver_ca,
+        endpoints,
+        options,
+        max_body,
+        state
+    )
+}
+
+public machine stream_with_dns<State, const Sink: |delivery|::Consumer<State>>(
+    store: @mutable |session|::Session,
+    plan: |resolution|::Plan,
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    resolver_grant: @[u8],
+    resolver_identity: @[u8],
+    resolver_ca: @[u8],
+    endpoints: @[|race|::Candidate],
+    options: Options,
+    max_body: u64,
+    state: @mutable State
+) -> Response
+    blocks?
+    terminates?
+{
     mutable result: Response;
     mutable routes: Routes;
     let target_url: |url|::Target = |url|::prepare(address);
@@ -106,7 +175,18 @@ public machine stream<State, const Sink: |delivery|::Consumer<State>>(
     let status: u8 = match !valid || max_body > 65536 || host_length == 0 || host_length > 253 {
         true -> REFUSED,
         false ->
-            blocks? resolve(@mutable routes, @policy, @target_url.host [..host_length], resolver_grant, resolver_origin, resolver_ca, deadline, @mutable result)
+            blocks? resolve(
+                store,
+                plan,
+                @mutable routes,
+                @policy,
+                @target_url.host [..host_length],
+                resolver_grant,
+                resolver_identity,
+                resolver_ca,
+                deadline,
+                @mutable result
+            )
     };
     result.candidates = routes.count;
     result.outcome = match {
@@ -122,6 +202,8 @@ public machine stream<State, const Sink: |delivery|::Consumer<State>>(
 }
 
 machine resolve(
+    store: @mutable |session|::Session,
+    plan: |resolution|::Plan,
     routes: @mutable Routes,
     grants: @|race|::Race,
     name: @[u8],
@@ -139,15 +221,17 @@ machine resolve(
         true -> 6,
         false -> 4
     };
-    let a: u8 = blocks? query(routes, grants, name, resolver_grant, origin, ca, deadline, r, first);
+    let a: u8 = blocks? query(store, plan, routes, grants, name, resolver_grant, origin, ca, deadline, r, first);
     let b: u8 = match a == OK && grants.count >= 2 && grants.entries[1].family == second {
-        true -> blocks? query(routes, grants, name, resolver_grant, origin, ca, deadline, r, second),
+        true -> blocks? query(store, plan, routes, grants, name, resolver_grant, origin, ca, deadline, r, second),
         false -> a
     };
     b
 }
 
 machine query(
+    store: @mutable |session|::Session,
+    plan: |resolution|::Plan,
     routes: @mutable Routes,
     grants: @|race|::Race,
     name: @[u8],
@@ -169,12 +253,17 @@ machine query(
     let status: u8 = match remaining > 0 && remaining <= 300000 {
         false -> TIMEOUT,
         true -> {
-            let reply: |doh|::Result = blocks? |doh|::resolve(resolver_grant, origin, ca, name, kind, remaining as u32);
+            let reply: |resolution|::Reply = blocks? |resolution|::query(store, plan, resolver_grant, origin, ca, name, kind, remaining as u32);
             r.queries = r.queries +| reply.attempts;
+            match reply.cached {
+                true -> {
+                    r.cache_hits = r.cache_hits +| 1;
+                },
+                false -> {}
+            };
             match {
-                reply.outcome == |doh|::REFUSED -> REFUSED,
-                reply.outcome == |doh|::TIMEOUT || |model|::now() >= deadline -> TIMEOUT,
-                reply.outcome != |doh|::OK -> DNS_FAILED,
+                |model|::now() >= deadline -> TIMEOUT,
+                reply.outcome != OK -> reply.outcome,
                 reply.answer.status == |dns|::NXDOMAIN -> NO_ROUTE,
                 reply.answer.status == |dns|::NO_DATA -> OK,
                 reply.answer.status != |dns|::OK -> DNS_FAILED,
@@ -191,7 +280,7 @@ machine query(
 machine intersect(
     routes: @mutable Routes,
     grants: @|race|::Race,
-    reply: @|doh|::Result,
+    reply: @|resolution|::Reply,
     family: u8,
     i: u64
 )
@@ -213,7 +302,7 @@ machine intersect(
 }
 
 machine has(
-    reply: @|doh|::Result,
+    reply: @|resolution|::Reply,
     c: @|race|::Candidate,
     i: u64
 ) -> bool8

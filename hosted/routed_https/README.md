@@ -1,6 +1,6 @@
 # HTTPS GET on a selected socket
 
-This Linux x86-64 adapter connects the [encrypted DNS resolver](../doh/),
+This Linux x86-64 adapter connects the [DoH](../doh/) or [DoT](../dot/) resolver,
 [dual-stack TCP dialer](../racing/), OpenSSL 3 and the [HTTP/1.1
 parser](../../protocols/http/). Use it for a single request when policy
 also restricts the actual addresses the service may contact.
@@ -39,6 +39,40 @@ connection attempts and a shared monotonic deadline of 1–300000 ms.
 The budget includes resolution, racing, handshake and response. It cannot
 preempt native setup or blocked provider code. There is no asynchronous
 revocation callback. An external supervisor is needed for a hard deadline.
+
+## Select an encrypted resolver
+
+The original `get` and `stream` entries continue to use DoH without
+answer reuse. To choose the resolver and answer policy, call
+`get_with_dns` or `stream_with_dns` with a mutable [DNS session](../../clients/dns/#authenticated-resolver-cache)
+and a [resolution.Plan](resolution.omg) before the ordinary arguments.
+Declare the pure DNS client as a direct build dependency. See
+[the policy example](../../tests/routed_https/policy.omg).
+
+| Plan | Resolver grant and requested identity | Behavior |
+| --- | --- | --- |
+| DoH | Canonical numeric HTTPS origin | Fresh POST with no-store |
+| DoT | Canonical DNS authentication name | Fresh authenticated connection to the plan's numeric endpoint |
+| ReuseDoH | Same as DoH | Reuse scoped answers or validate new HTTP exchanges |
+| ReuseDoT | Same as DoT | Reuse scoped answers or open a fresh authenticated connection |
+
+For every plan the resolver grant is independent of the requested identity
+and must match exactly. DoT additionally requires the explicit resolver
+[endpoint grant](../dot/). The origin's endpoint grants cannot authorize a
+resolver. No plan falls back to another transport.
+
+The two reuse plans require a Scope with a partition and a policy epoch.
+Keep the session private. Rotate epochs on policy, partition, peer, grant
+or trust changes, including trust changes at a stable path. Revoke retired
+epochs with `session.revoke`. The two fresh plans do not consult or update
+the session and always require current authorization.
+
+Only DNS answers are reusable. Before every contact, even on a hit,
+the service validates the current origin and intersects the returned
+addresses with the **current** origin endpoints. It then establishes
+a new connection and verifies the origin certificate. `queries` reports
+attempted resolver exchanges and `cache_hits` counts address types
+satisfied from the DNS session.
 
 ## Connection lifecycle
 
@@ -141,4 +175,7 @@ The lab counts records that cross chunk boundaries, checks cancellation
 at the head and during a rate-limited response, and observes a partial
 prefix on timeout. It verifies the atomic buffer stays untouched for
 the same timed-out request.
-Reserve loopback ports 30700–30706 for this test.
+The resolver policy test uses a second Unbound listener with ALPN
+`dot` and checks cross-transport isolation, epoch revocation, changed
+address grants and origin TLS verification on cached answers.
+Reserve loopback ports 30700–30707 for this test.
