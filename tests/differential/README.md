@@ -732,7 +732,10 @@ fetches two small files on streams 3 and 5 and cancels stream 1. A
 CONTINUATION finishes the last request. Both responses have trailing
 HEADERS. [The reference](http2-times.jq) selects final status fields
 from the full TShark frame tree, keeping responses in a shared packet
-separate. Compare request packet IDs and response times exactly. This
+separate. Compare request packet IDs and response times exactly. The
+`--latency` cases compare per-stream means with those times, group
+concurrent replies by status and distinguish absent timings from excluded
+DATA and trailer events. This
 also runs on the large nghttp peer transfer below, where the second
 response completes first.
 
