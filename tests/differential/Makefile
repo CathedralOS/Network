@@ -16,11 +16,12 @@ compare:
 	cp $(SRC)/mixed.pcap $(D)/mixed.pcap
 	cp $(SRC)/tcp-options.pcap $(D)/tcp-options.pcap
 	cp $(SRC)/ipv6-options.pcap $(D)/ipv6-options.pcap
+	cp $(SRC)/dns-answers.pcap $(D)/dns-answers.pcap
 	cp $(SRC)/links.pcapng $(D)/links.pcapng
 	for name in dns mixed; do timeout 10 $(EDITCAP) -F pcapng $(D)/$$name.pcap $(D)/$$name.pcapng; done
 	timeout 10 $(EDITCAP) -F pcapng -s 42 $(D)/dns.pcap $(D)/short.pcapng
 	timeout 10 $(EDITCAP) -F pcapng -r -s 62 $(D)/mixed.pcap $(D)/tcp-short.pcapng 2
-	for name in dns.pcap dns.pcapng short.pcapng mixed.pcap mixed.pcapng tcp-short.pcapng tcp.pcap links.pcapng tcp-options.pcap ipv6-options.pcap; do \
+	for name in dns.pcap dns.pcapng short.pcapng mixed.pcap mixed.pcapng tcp-short.pcapng tcp.pcap links.pcapng tcp-options.pcap ipv6-options.pcap dns-answers.pcap; do \
 	  capture=$(D)/$$name; \
 	  timeout 10 $(TSHARK) -n -r "$$capture" $(CHECKSUMS) -T json $(addprefix -e ,$(FIELDS)) >"$$capture.tshark"; \
 	  timeout 10 $(INSPECT) "$$capture" >"$$capture.jsonl"; \
@@ -60,7 +61,7 @@ compare:
 	test "$$(wc -l <$(D)/truncated.reference.tsv)" = 2
 	jq -e '.status == "short"' $(D)/tcp-short.pcapng.jsonl
 	cut -f1 $(SRC)/fields.tsv | LC_ALL=C sort >$(D)/expected-names
-	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual $(D)/tcp-options.pcap.actual $(D)/ipv6-options.pcap.actual | LC_ALL=C sort -u >$(D)/observed-names
+	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual $(D)/tcp-options.pcap.actual $(D)/ipv6-options.pcap.actual $(D)/dns-answers.pcap.actual | LC_ALL=C sort -u >$(D)/observed-names
 	diff -u $(D)/expected-names $(D)/observed-names
 	timeout 10 $(INSPECT) $(D)/tcp.pcap --follow 1 --hex >$(D)/follow.jsonl
 	timeout 10 $(TSHARK) -n -r $(D)/tcp.pcap -T json -e frame.number -e tcp.stream -e frame.len -e frame.cap_len -e tcp.len -e tcp.seq_raw -e tcp.payload -e tcp.srcport >$(D)/follow.tshark
@@ -83,6 +84,14 @@ compare:
 	timeout 10 $(TSHARK) -n -r $(D)/dns.pcap -Y 'ip.src == 192.0.2.0/24 && frame contains 65:78:61:6d:70:6c:65 && dns.resp.ttl >= 300' -T fields -e frame.number -e udp.srcport -e dns.resp.ttl >$(D)/dns.reference.tsv
 	timeout 10 $(INSPECT) $(D)/dns.pcap --tsv udp.src_port,dns.answer.ttl --where 'ipv4.src == 192.0.2.0/24 && frame.contains=6578616d706c65 && dns.answer.ttl >= 300' >$(D)/dns.actual.tsv
 	tail -n +2 $(D)/dns.actual.tsv | diff -u $(D)/dns.reference.tsv -
+	timeout 10 $(TSHARK) -n -r $(D)/dns-answers.pcap -Y 'lower(dns.qry.name) == "example.test" && dns.aaaa == 2001:db8::/32 && dns.flags.response == 1' -T fields -e frame.number -e dns.resp.type -e dns.resp.ttl -e dns.resp.len >$(D)/answers.reference.tsv
+	timeout 10 $(INSPECT) $(D)/dns-answers.pcap --tsv dns.answer.type,dns.answer.ttl,dns.answer.length --where 'dns.qname=EXAMPLE.test && dns.answer.aaaa=2001:db8::/32 && dns.flags.response=true' >$(D)/answers.actual.tsv
+	tail -n +2 $(D)/answers.actual.tsv | diff -u $(D)/answers.reference.tsv -
+	test "$$(wc -l <$(D)/answers.reference.tsv)" = 1
+	timeout 10 $(TSHARK) -n -r $(D)/dns-answers.pcap -Y 'dns.qry.name matches "(^|[.])test$$" && dns.flags.rcode == 3' -T fields -e frame.number -e dns.flags.rcode >$(D)/negative.reference.tsv
+	timeout 10 $(INSPECT) $(D)/dns-answers.pcap --tsv dns.rcode --where 'dns.qname_suffix=test && dns.rcode=3' >$(D)/negative.actual.tsv
+	tail -n +2 $(D)/negative.actual.tsv | diff -u $(D)/negative.reference.tsv -
+	test "$$(wc -l <$(D)/negative.reference.tsv)" = 1
 	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --follow 1 --http >$(D)/application.jsonl
 	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --follow 9 --tls >>$(D)/application.jsonl
 	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/application.pcap -T json -e frame.number -e http.request.method -e http.response.code -e websocket.opcode -e websocket.payload_length -e tls.record.content_type -e tls.record.length >$(D)/application.tshark

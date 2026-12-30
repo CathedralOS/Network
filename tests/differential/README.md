@@ -9,8 +9,8 @@ and the normalized rows are saved in `build/differential`.
 For each row, compare packet number, timestamp, captured and original lengths
 and the complete set of [mapped numeric fields](fields.tsv). Preserve wire
 order for repeated fields. Missing and unexpected fields fail the comparison.
-The fixture coverage check requires every mapped name to occur. These 53
-rows exercised 118 names locally.
+The fixture coverage check requires every mapped name to occur. These 55
+rows exercised 133 names locally.
 
 | Source | Transformations | Rows |
 | --- | --- | ---: |
@@ -20,6 +20,7 @@ rows exercised 118 names locally.
 | [Capture link types](links.pcapng) | PCAPNG with NULL, LOOP, SLL, SLL2 interfaces | 6 |
 | [TCP options](tcp-options.pcap) | SYN options and an ACK with two SACK blocks | 2 |
 | [IPv6 extensions](ipv6-options.pcap) | Routing, atomic Fragment and Authentication headers | 3 |
+| [DNS responses](dns-answers.pcap) | CNAME, A and AAAA answers plus a name error | 2 |
 
 The mixed Ethernet PCAP uses independently constructed synthetic frames.
 No Omega writer or dissector produced its bytes. Checksums were calculated
@@ -63,7 +64,7 @@ Frame metadata checks compare selections by interface, number, original
 and captured length over mixed links and truncation on shortened DNS frames.
 
 The [tree check](tree.jq) compares offsets and lengths from TShark's
-`jsonraw` representation on the same 53 synthetic rows. For the comparison,
+`jsonraw` representation on the same 55 synthetic rows. For the comparison,
 IPv6 extension header lengths are added to the base header size. Ethernet,
 VLAN, IP, TCP and UDP use header spans. ARP, DHCP, DNS and ICMP use complete
 observed spans. The check also validates containment, parent links and exact
@@ -84,7 +85,7 @@ TShark's SLL layer, and both BSD versions to its NULL layer.
 The [statistics check](statistics.jq) compares frame and byte totals,
 length extrema, truncation, size bins and checksum mismatches against the
 independent TShark field observations. It checks protocol paths and frame
-counts and bytes against `-z io,phs` on the same ten inputs. The common
+counts and bytes against `-z io,phs` on the same eleven inputs. The common
 hierarchy omits IPv6 extensions, DNS subfields, zero-byte speculative
 layers and TShark's data and diagnostic leaves. It combines the two SLL
 versions and the two BSD loopback link types.
@@ -150,3 +151,10 @@ TShark decodes TCP port 38082 as HTTP/2. Compare all 16 frames in order
 per direction, including lengths, flags, stream IDs and packet numbers.
 The capture groups several frames into single packets. Separate native
 and Psi tests cover out-of-order fragments of one frame.
+
+The hand-authored DNS responses use IPv4 with absent UDP checksums.
+A mixed-case ANY question has three answers. The second and third owners
+point to the compressed CNAME target in the first record. The checks
+compare repeated type, TTL and RDATA length columns after filtering by
+name and AAAA prefix. A separate NXDOMAIN reply tests suffix selection
+and the four-bit reply code.

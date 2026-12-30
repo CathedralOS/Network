@@ -387,3 +387,17 @@ pipe the output to `jq 'select(.kind=="http2" and .stream_id==13)'`.
 Offsets are relative to the beginning of the corresponding TCP direction.
 The application window is 4096 bytes and 32 frames per direction. The
 [frame reader](../../protocols/http2/) reports wire structure only.
+
+## DNS question and answer filters
+
+```sh
+build/inspect/inspect tests/differential/dns-answers.pcap --tsv dns.answer.type,dns.answer.ttl --where 'dns.qname=example.test && dns.answer.aaaa=2001:db8::/32'
+build/inspect/inspect tests/differential/dns-answers.pcap --tree --where 'dns.qname_suffix=test && dns.rcode=3'
+```
+
+The first command selects a mixed-case question and projects the CNAME,
+A and AAAA types and TTLs in wire order. The second selects the name-error
+response. [DNS name predicates](../../analysis/query/README.md#dns-selection)
+work on labels without printing names. The separate `--dns` view includes
+names. Use `--tree` to associate each answer's fields or inspect partial
+evidence and limits.
