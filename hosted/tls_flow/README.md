@@ -1,6 +1,7 @@
 # TLS over a connected flow
 
-Linux x86-64 host adapter for one authenticated request and its reply.
+Linux x86-64 host adapter for an authenticated request and its reply or
+an ordered exchange with a dedicated MQTT broker.
 The [routed HTTPS service](../routed_https/) uses this after choosing
 an approved socket. Ordinary applications should start with the service
 that owns their protocol and grants.
@@ -8,7 +9,7 @@ that owns their protocol and grants.
 [channel.omg](channel.omg) owns each private OpenSSL 3 context and session,
 two memory BIOs and all temporary buffers. [provider.omg](provider.omg)
 declares the foreign calls. A caller lends one fresh, nonblocking
-ConnectedFlow exclusively through `exchange`, guarantees permission to
+ConnectedFlow exclusively through `exchange` or `mqtt`, guarantees permission to
 send the supplied bytes and closes the flow on **every** return. The
 adapter has no name resolution or contact authority. It never redials.
 
@@ -42,3 +43,18 @@ status. Any result other than OK invalidates provisional decoder output.
 Run the [routed HTTPS lab](../../tests/routed_https/) for the negotiated
 HTTP profile and the [DoT lab](../../tests/dot/) for the DNS profile.
 Both support independent peers and socket lifetime checks.
+
+## MQTT turns
+
+[Broker sessions](../mqtt/) use the same handshake, memory BIOs, trust
+policy, direction budgets and closure path. Only the `mqtt` entry point
+offers the four-byte ALPN identifier `mqtt`. A dedicated MQTT broker may
+omit ALPN. Never use this profile on an endpoint that requires ALPN for
+protocol selection. HTTP and DNS continue to require an exact match.
+
+The first write contains CONNECT. After flushing a complete write,
+the driver calls the handler with an empty input and `eof=false`.
+Nonempty input contains a plaintext read. The handler can request the
+next read with MORE and zero output, queue 1–8704 bytes with MORE,
+or end the session. OK flushes close_notify. EOF cannot request more
+work. No handler receives a TLS handle, socket or filesystem access.

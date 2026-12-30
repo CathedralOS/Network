@@ -22,6 +22,24 @@ public const CANCELLED: u8 = 11;
 
 public const HTTP: u8 = 1;
 public const DNS: u8 = 2;
+const MQTT: u8 = 3;
+
+public data Step [copy] {
+    status: u8;
+    write: u64;
+}
+
+// Empty non-EOF input acknowledges the previous complete write. Returning
+// MORE with a positive write count queues a reply before the next read.
+public data Conversation<State, Context> = machine(
+    state: @mutable State,
+    context: @mutable Context,
+    version: i32,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> Step reaches |clock|::TimeHost terminates?;
 
 public data Receiver<State, Context> = machine(state: @mutable State, context: @mutable Context, version: i32, deadline: u64, bytes: @[u8], eof: bool8) -> u8 reaches |clock|::TimeHost terminates?;
 
@@ -41,6 +59,10 @@ const WRITING: u8 = 1;
 const READING: u8 = 2;
 const WIRE_LIMIT: u64 = 524288;
 const DATA: u8 = 13;
+const NOTIFY: u8 = 3;
+const WRITTEN: u8 = 14;
+const MQTT_OFFER: [u8; 9] = [4, 109, 113, 116, 116, 0, 0, 0, 0];
+const MQTT_NAME: [u8; 8] = [109, 113, 116, 116, 0, 0, 0, 0];
 const DOT_OFFER: [u8; 9] = [3, 100, 111, 116, 0, 0, 0, 0, 0];
 const DOT: [u8; 8] = [100, 111, 116, 0, 0, 0, 0, 0];
 const OFFER: [u8; 9] = [8, 104, 116, 116, 112, 47, 49, 46, 49];
@@ -67,12 +89,65 @@ public machine valid(
     ca: @[u8]
 ) -> bool8 {
     let name: |hosts|::Host = |hosts|::parse(server, false);
-    let n: u64 = name.length;
-    name.kind == |hosts|::DOMAIN && n > 0 && n <= 253 && |slice|::bytes_equal(server, @name.bytes[..n]) && ca.length < 4096 && (ca.length == 0 || ca[0] == 47)
-        && |obs|::no_nul(ca)
+    let name_length: u64 = name.length;
+    name.kind == |hosts|::DOMAIN && name_length > 0 && name_length <= 253 && |slice|::bytes_equal(server, @name.bytes[..name_length]) && ca.length < 4096
+        && (ca.length == 0 || ca[0] == 47) && |obs|::no_nul(ca)
 }
 
 public machine exchange<State, Context, const Handler: Receiver<State, Context>>(
+    flow: @|net|::ConnectedFlow,
+    server: @[u8],
+    ca: @[u8],
+    mode: u8,
+    request: @[u8],
+    deadline: u64,
+    state: @mutable State,
+    context: @mutable Context
+) -> u8
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    transition mode == HTTP || mode == DNS {
+        true -> blocks? run::<State,
+        Context, respond::<State, Context, Handler>>(flow, server, ca, mode, request, deadline, state, context), false -> REFUSED
+    }
+}
+
+machine respond<State, Context, const Handler: Receiver<State, Context>>(
+    state: @mutable State,
+    context: @mutable Context,
+    version: i32,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> Step
+    reaches |clock|::TimeHost
+    terminates?
+{
+    let status: u8 = Handler(state, context, version, deadline, bytes, eof);
+    Step { status: status, write: 0 }
+}
+
+// Only use a dedicated MQTT TLS endpoint. A broker can omit ALPN.
+public machine mqtt<State, Context, const Handler: Conversation<State, Context>>(
+    flow: @|net|::ConnectedFlow,
+    server: @[u8],
+    ca: @[u8],
+    request: @[u8],
+    deadline: u64,
+    state: @mutable State,
+    context: @mutable Context
+) -> u8
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    blocks? run::<State, Context, Handler>(flow, server, ca, MQTT, request, deadline, state, context)
+}
+
+machine run<State, Context, const Handler: Conversation<State, Context>>(
     flow: @|net|::ConnectedFlow,
     server: @[u8],
     ca: @[u8],
@@ -92,13 +167,14 @@ public machine exchange<State, Context, const Handler: Receiver<State, Context>>
     channel.deadline = deadline;
     channel.mode = mode;
     channel.size = request.length;
-    let prepared: bool8 = (mode == HTTP || (mode == DNS && request.length <= 4608)) && valid(server, ca) && request.length > 0 && |slice|::copy_bytes_range(
-        request,
-        @mutable channel.request[..],
+    let prepared: bool8 = (mode == HTTP || mode == MQTT || (mode == DNS && request.length <= 4608)) && valid(server, ca) && request.length > 0
+        && |slice|::copy_bytes_range(request, @mutable channel.request[..], 0, 0, request.length) && |slice|::copy_bytes_range(
+        server,
+        @mutable name[..],
         0,
         0,
-        request.length
-    ) && |slice|::copy_bytes_range(server, @mutable name[..], 0, 0, server.length) && |slice|::copy_bytes_range(ca, @mutable anchors[..], 0, 0, ca.length);
+        server.length
+    ) && |slice|::copy_bytes_range(ca, @mutable anchors[..], 0, 0, ca.length);
     let outcome: u8 = match {
         !prepared -> REFUSED,
         now() >= deadline -> TIMEOUT,
@@ -188,9 +264,10 @@ machine offer(
     ssl: u64,
     mode: u8
 ) -> bool8 {
-    let offered: bool8 = match mode == DNS {
-        true -> |provider|::Native::offer(ssl, @DOT_OFFER, 4) == 0,
-        false -> |provider|::Native::offer(ssl, @OFFER, 9) == 0
+    let offered: bool8 = match {
+        mode == DNS -> |provider|::Native::offer(ssl, @DOT_OFFER, 4) == 0,
+        mode == MQTT -> |provider|::Native::offer(ssl, @MQTT_OFFER, 5) == 0,
+        _ -> |provider|::Native::offer(ssl, @OFFER, 9) == 0
     };
     offered
 }
@@ -200,11 +277,12 @@ machine authenticated(
     mode: u8
 ) -> bool8 {
     mutable protocol: u64;
-    mutable n: u32;
-    |provider|::Native::selected(ssl, @mutable protocol, @mutable n);
-    let negotiated: bool8 = match mode == DNS {
-        true -> n == 3 && protocol != 0 && |provider|::Native::compare(protocol, @DOT, 3) == 0,
-        false -> n == 8 && protocol != 0 && |provider|::Native::compare(protocol, @HTTP11, 8) == 0
+    mutable protocol_length: u32;
+    |provider|::Native::selected(ssl, @mutable protocol, @mutable protocol_length);
+    let negotiated: bool8 = match {
+        mode == MQTT -> protocol_length == 0 || (protocol_length == 4 && protocol != 0 && |provider|::Native::compare(protocol, @MQTT_NAME, 4) == 0),
+        mode == DNS -> protocol_length == 3 && protocol != 0 && |provider|::Native::compare(protocol, @DOT, 3) == 0,
+        _ -> protocol_length == 8 && protocol != 0 && |provider|::Native::compare(protocol, @HTTP11, 8) == 0
     };
     let valid: bool8 = |provider|::Native::verification(ssl) == 1 && |provider|::Native::peer(ssl) != 0 && |provider|::Native::verified(ssl) == 0
         && |provider|::Native::version(ssl) >= 0x0303 && negotiated;
@@ -242,7 +320,10 @@ machine advance(
             MORE
         },
         phase == WRITING && (rc as u64) == size -> {
-            channel.phase = READING;
+            channel.phase = match channel.mode == MQTT {
+                true -> NOTIFY,
+                false -> READING
+            };
             MORE
         },
         phase == READING -> {
@@ -254,7 +335,7 @@ machine advance(
     action
 }
 
-machine drive<State, Context, const Handler: Receiver<State, Context>>(
+machine drive<State, Context, const Handler: Conversation<State, Context>>(
     channel: @mutable Channel,
     flow: @|net|::ConnectedFlow,
     state: @mutable State,
@@ -263,20 +344,35 @@ machine drive<State, Context, const Handler: Receiver<State, Context>>(
     blocks?
     terminates?
 {
-    let progress: u8 = match now() >= channel.deadline {
-        true -> TIMEOUT,
-        false -> advance(channel)
+    let progress: u8 = match {
+        now() >= channel.deadline -> TIMEOUT,
+        channel.phase == NOTIFY -> {
+            channel.count = 0;
+            channel.phase = READING;
+            WRITTEN
+        },
+        _ -> advance(channel)
     };
     let count: u64 = channel.count;
     let action: u8 = match {
-        progress != DATA -> progress,
+        progress != DATA && progress != WRITTEN -> progress,
         count > 16384 -> TLS_FAILED,
         now() >= channel.deadline -> TIMEOUT,
         _ -> {
             let version: i32 = |provider|::Native::version(channel.ssl);
-            let status: u8 = Handler(state, context, version, channel.deadline, @channel.plaintext[..count], count == 0);
+            let eof: bool8 = progress == DATA && count == 0;
+            let next: Step = Handler(state, context, version, channel.deadline, @channel.plaintext[..count], eof, @mutable channel.request[..]);
+            let status: u8 = next.status;
             match {
-                status == MORE && count == 0 -> INVALID,
+                status == MORE && eof -> INVALID,
+                channel.mode == MQTT && status == REFUSED && next.write == 0 -> REFUSED,
+                next.write > 8704 -> LIMIT,
+                next.write != 0 && (channel.mode != MQTT || status != MORE) -> INVALID,
+                next.write > 0 -> {
+                    channel.size = next.write;
+                    channel.phase = WRITING;
+                    MORE
+                },
                 status == MORE || status == OK || status == CANCELLED || status == LIMIT || status == TIMEOUT -> status,
                 _ -> INVALID
             }
@@ -392,17 +488,17 @@ machine send(
     flow: @|net|::ConnectedFlow,
     bytes: @[u8],
     deadline: u64,
-    at: u64
+    sent_offset: u64
 ) -> u8
     blocks?
     terminates?
 {
-    let remaining: u64 = bytes.length -| at;
-    let result: |net|::TransferOutcome = match at < bytes.length && now() < deadline {
-        true -> blocks? |net|::NetworkService::send_flow(flow, @bytes[at..]),
+    let remaining: u64 = bytes.length -| sent_offset;
+    let result: |net|::TransferOutcome = match sent_offset < bytes.length && now() < deadline {
+        true -> blocks? |net|::NetworkService::send_flow(flow, @bytes[sent_offset..]),
         false -> |net|::TransferOutcome::Error { kind: |net|::NetworkErrorKind::TimedOut { } }
     };
-    let n: u64 = match result {
+    let sent: u64 = match result {
         |net|::TransferOutcome::Ok { count } -> count,
         _ -> 0
     };
@@ -422,7 +518,7 @@ machine send(
             }
     };
     transition status {
-        0 -> blocks? send(flow, bytes, deadline, at +| n),
+        0 -> blocks? send(flow, bytes, deadline, sent_offset +| sent),
         _ -> status
     }
 }

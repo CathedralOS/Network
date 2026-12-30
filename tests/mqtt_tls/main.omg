@@ -1,0 +1,197 @@
+use {omega}/language/core/collections/slice.omg;
+use {network_hosted_mqtt}/client.omg as mqtt;
+use {network_racing}/race.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+
+const NAME: [u8; 19] = "broker.fixture.test";
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable file: [u8; 4096];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1, @mutable file[..]);
+    let code: i32 = match arg {
+        |args|::ArgumentRead::Ok { length } ->
+            match length > 0 && length < 4096 {
+                true -> blocks? test(@file[..length]),
+                false -> 2
+            },
+        _ -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+machine peer(
+    port: u16,
+    ipv6: bool8
+) -> |race|::Candidate {
+    mutable candidate: |race|::Candidate;
+    candidate.grant = 44;
+    candidate.port = port;
+    match ipv6 {
+        true -> {
+            candidate.family = 6;
+            candidate.octets[15] = 1;
+        },
+        false -> {
+            candidate.family = 4;
+            candidate.octets[0] = 127;
+            candidate.octets[3] = 1;
+        }
+    };
+    candidate
+}
+
+data Scenario [copy] {
+    case Exchange;
+    case Cancel;
+    case Deny;
+    case Wait;
+    case PublishLimit;
+    case ReceiveLimit;
+    case Decline;
+    case Retained;
+}
+
+data Journal {
+    sends: u8;
+    deliveries: u8;
+    ping: bool8;
+    mode: Scenario;
+}
+
+machine message(
+    level: u8
+) -> @[u8] {
+    transition level {
+        0 -> "zero",
+        1 -> "one",
+        _ -> "two"
+    }
+}
+
+Observer satisfies |mqtt|::Application<Journal> {
+    machine next(
+        state: @mutable Journal,
+        topic: @mutable [u8],
+        payload: @mutable [u8]
+    ) -> |mqtt|::Command
+        reaches none
+    {
+        let level: u8 = state.sends;
+        let name: @[u8] = match state.mode == Scenario::Deny {
+            true -> "denied/data",
+            false -> "local/data"
+        };
+        let body: @[u8] = message(level);
+        let result: |mqtt|::Command = match {
+            state.mode == Scenario::Retained && state.deliveries == 1 -> |mqtt|::Command::Disconnect,
+            state.mode == Scenario::ReceiveLimit || state.mode == Scenario::Decline || state.mode == Scenario::Retained -> |mqtt|::Command::Wait,
+            state.mode == Scenario::Cancel -> |mqtt|::Command::Cancel,
+            state.mode == Scenario::Wait -> |mqtt|::Command::Wait,
+            state.mode == Scenario::PublishLimit -> |mqtt|::Command::Publish { name_length: 1025, payload_length: 0, qos: 0 },
+            state.deliveries < level -> |mqtt|::Command::Wait,
+            level < 3 -> {
+                let copied: bool8 = |slice|::copy_bytes_range(name, topic, 0, 0, name.length) && |slice|::copy_bytes_range(body, payload, 0, 0, body.length);
+                state.sends = level + 1;
+                match copied {
+                    true -> |mqtt|::Command::Publish {
+                            name_length: name.length,
+                            payload_length: body.length,
+                            qos: level
+                        },
+                    false -> |mqtt|::Command::Cancel
+                }
+            },
+            !state.ping -> {
+                state.ping = true;
+                |mqtt|::Command::Ping
+            },
+            _ -> |mqtt|::Command::Disconnect
+        };
+        result
+    }
+
+    machine accept(
+        state: @mutable Journal,
+        topic: @[u8],
+        payload: @[u8],
+        qos: u8
+    ) -> bool8
+        reaches none
+    {
+        let retained: bool8 = state.mode == Scenario::Retained && qos == 1 && |slice|::bytes_equal(topic, "stored/ok") && payload.length == 15000
+            && payload[0] == 0 && payload[14999] == 0;
+        let accepted: bool8 = retained || (state.mode == Scenario::Exchange && qos == state.deliveries && qos < 3 && |slice|::bytes_equal(topic, "local/data")
+            && |slice|::bytes_equal(payload, message(qos)));
+        match accepted {
+            true -> {
+                state.deliveries = state.deliveries +| 1;
+            },
+            false -> {}
+        };
+        accepted
+    }
+}
+
+machine exercise(
+    ca: @[u8],
+    grant: @[u8],
+    server: @[u8],
+    mode: Scenario,
+    ipv6: bool8
+) -> |mqtt|::Result
+    blocks?
+    terminates?
+{
+    mutable journal: Journal;
+    journal.mode = mode;
+    let timeout: u32 = match mode == Scenario::Wait {
+        true -> 500,
+        false -> 5000
+    };
+    let subscription: @[u8] = match mode {
+        Scenario::ReceiveLimit -> "stored/large",
+        Scenario::Decline -> "stored/deny",
+        Scenario::Retained -> "stored/ok",
+        _ -> "local/+"
+    };
+    blocks? |mqtt|::run::<Journal, Observer>(@mutable journal, grant, peer(28883, ipv6), server, ca, "Omega", subscription, 2, "local/#", timeout)
+}
+
+machine test(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let refused: |mqtt|::Result = blocks? exercise(ca, "other.test", @NAME[..], Scenario::Exchange, false);
+    let wrong: |mqtt|::Result = blocks? exercise(ca, "wrong.fixture.test", "wrong.fixture.test", Scenario::Exchange, false);
+    let untrusted: |mqtt|::Result = blocks? exercise("", @NAME[..], @NAME[..], Scenario::Exchange, false);
+    let cancelled: |mqtt|::Result = blocks? exercise(ca, @NAME[..], @NAME[..], Scenario::Cancel, true);
+    let denied: |mqtt|::Result = blocks? exercise(ca, @NAME[..], @NAME[..], Scenario::Deny, false);
+    let expired: |mqtt|::Result = blocks? exercise(ca, @NAME[..], @NAME[..], Scenario::Wait, false);
+    let large: |mqtt|::Result = blocks? exercise(ca, @NAME[..], @NAME[..], Scenario::PublishLimit, true);
+    let oversized: |mqtt|::Result = blocks? exercise(ca, @NAME[..], @NAME[..], Scenario::ReceiveLimit, true);
+    let declined: |mqtt|::Result = blocks? exercise(ca, @NAME[..], @NAME[..], Scenario::Decline, false);
+    let retained: |mqtt|::Result = blocks? exercise(ca, @NAME[..], @NAME[..], Scenario::Retained, false);
+    let first: |mqtt|::Result = blocks? exercise(ca, @NAME[..], @NAME[..], Scenario::Exchange, false);
+    let second: |mqtt|::Result = blocks? exercise(ca, @NAME[..], @NAME[..], Scenario::Exchange, true);
+    transition {
+        refused.outcome != |mqtt|::Outcome::Refused -> 3,
+        wrong.outcome != |mqtt|::Outcome::TlsFailed || wrong.tls_version != 0 -> 4,
+        untrusted.outcome != |mqtt|::Outcome::TlsFailed || untrusted.tls_version != 0 -> 5,
+        cancelled.outcome != |mqtt|::Outcome::Cancelled -> 6,
+        denied.outcome != |mqtt|::Outcome::Refused || denied.published != 0 -> 7,
+        expired.outcome != |mqtt|::Outcome::TimedOut -> 8,
+        large.outcome != |mqtt|::Outcome::Limit -> 9,
+        first.outcome != |mqtt|::Outcome::Completed || first.published != 3 || first.received != 3 || first.tls_version < 0x0303 -> 10,
+        second.outcome != |mqtt|::Outcome::Completed || second.published != 3 || second.received != 3 || second.tls_version < 0x0303 -> 11,
+        oversized.outcome != |mqtt|::Outcome::Limit || oversized.received != 0 -> 12,
+        declined.outcome != |mqtt|::Outcome::Cancelled || declined.received != 0 -> 13,
+        retained.outcome != |mqtt|::Outcome::Completed || retained.received != 1 -> 14,
+        _ -> 0
+    }
+}
