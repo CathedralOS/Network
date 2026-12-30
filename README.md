@@ -108,7 +108,7 @@ codecs, clients and tools. When updating a sibling checkout, check
 | `make -j2 test` | Native and Psi comparisons for the standalone packages. Per-package counts are printed. Logs are under `build/check`. |
 | `make loopback` | Real local UDP and TCP exchanges with bounded waits. |
 | `make inspect` | Offline CLI, byte-for-byte projection and predicate checks. |
-| `make integration` | Cathedral Frame compatibility and deterministic replay including a dropped response. Requires a sibling [Cathedral](https://github.com/CathedralOS/Cathedral/tree/65172782ec4fe021eda8d824b36bb743a72b5d00) checkout. |
+| `make integration` | Cathedral Frame compatibility and deterministic replay including a dropped response. Requires a sibling [Cathedral](https://github.com/CathedralOS/Cathedral/tree/cca8bf49a568db15db102940f8e359f5017e2a3a) checkout. |
 | `make bench` | [Native microbenchmark](tests/benchmarks/packet/) with validated results. |
 | `make -j2 verify` | Formatting, test, loopback, integration and benchmark targets. |
 | `make source-check` | Omega source verification of package, integration, loopback and benchmark roots. |

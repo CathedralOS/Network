@@ -42,7 +42,7 @@ make -f examples/cathedral/Makefile check GUEST=events
 
 ## Boot with a local peer
 
-Prepare the [guest kernel and host utilities](../cathedral/README.md#build-the-kernel).
+Prepare the [guest toolchain and kernel](../cathedral/README.md#build-the-kernel).
 Install nginx and TShark on `PATH` or export `NGINX_BIN` with the absolute
 path to the nginx executable. Run from the same shell.
 

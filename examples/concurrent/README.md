@@ -58,7 +58,7 @@ The [pure tests](../cathedral/service/tests.omg) cover interleaved input,
 early and repeated closes, invalid ordinals, timeout before a sibling
 completes, malformed media types and resource limits.
 
-Prepare the [guest image and host utilities](../cathedral/README.md#build-the-kernel).
+Prepare the [guest toolchain and kernel](../cathedral/README.md#build-the-kernel).
 Install nginx, TShark and Linux iptables with the statistic match. Set
 `NGINX_BIN` if nginx is outside PATH. Run from that same shell.
 
@@ -120,7 +120,7 @@ the port fields. Live frame numbers can vary between boots.
 [Network 34be3aa](https://github.com/CathedralOS/Network/commit/34be3aabc618464cf9cac967fa21cd3d9fbe5f25)
 used Cathedral `65172782ec4fe021eda8d824b36bb743a72b5d00`, Omega
 `e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2` and the separate
-[host utilities](../cathedral/README.md#build-the-kernel). All four
+[host utilities](https://github.com/CathedralOS/Network/blob/9267b6dd1bc05144897f80a12477699d733965a1/examples/cathedral/README.md#build-the-kernel). All four
 x86-64 profiles used the same EFI image and unchanged platform sources.
 Both 120-entry gate tables and the source layout passed. Native and Psi
 agreed on 31 adapter, 12 socket and six service tests.
