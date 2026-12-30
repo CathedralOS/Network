@@ -1,0 +1,38 @@
+# Streaming capture statistics
+
+Use the pure `network_statistics` package with one zeroed `Statistics`
+per capture. Call `observe(@mutable totals, record, @report, selected)`
+once in file order with the result of `network_packet`'s `inspect_tree`
+for the record. Pass the display predicate's result as `selected`.
+Nonpacket records are ignored. No payload or clock service is retained.
+
+`scanned` counts all packets. Every other breakdown covers only selected
+packets. `Counts` records frame bytes, packet count, snapshot truncations,
+and minimum and maximum original lengths when nonempty. Counters saturate
+at the unsigned 64-bit maximum. `saturated` reports overflow of scanned
+packet or byte totals. The ten size buckets use original lengths and the
+same inclusive lower bounds as TShark's default packet length statistics.
+
+Each interface key is the section number, capture interface ID and SLL2
+device index (zero if unavailable). The first 64 keys retain separate
+clocks. Earliest and latest are raw ticks. Resolution and whole-second
+offset follow the [record model](../../capture/pcap/). A backward step
+compares consecutive timed selected records of the same key. Untimed
+records count toward frame totals. Keep section numbers unique when
+combining sources and avoid comparing ticks across independent clocks.
+
+The first 128 distinct layer paths have a one-based ID in observation
+order. Parent zero denotes a root. A path includes all its ancestors,
+layer kind and IPv6 extension number. This distinguishes stacked VLAN
+depths and the same protocol over IPv4 and IPv6. Siblings of one kind
+under the same path count one frame per packet. Every occurrence still
+contributes its inclusive captured layer span to `span_bytes`. Parent and
+child spans overlap. Summing their byte counts would double count traffic.
+
+Inspect `omitted_interface_packets`, `omitted_layers` and `missing_trees`
+before reporting coverage. New paths beyond capacity and their descendants
+are omitted. Existing entries and frame totals keep accumulating. A nonzero
+`bad_checksum` counts packets with observed IPv4, TCP, UDP or ICMP mismatches
+once each. Checksum offload may affect local observations.
+
+Run `make check-analysis/statistics` for native and Psi comparisons.

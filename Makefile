@@ -11,6 +11,7 @@ PACKAGES += protocols/stun clients/stun
 PACKAGES += analysis/conversations
 PACKAGES += clients/cookies
 PACKAGES += analysis/streams
+PACKAGES += analysis/statistics
 PACKAGES += stack/routing
 PACKAGES += endpoints/tcp_window
 PACKAGES += protocols/url
@@ -55,6 +56,11 @@ inspect:
 	cmp tools/inspect/fragments.jsonl build/fragments.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --tree --where "dns.answer.ttl >= 300" </dev/null >build/tree.jsonl
 	grep -Fq '"name":"dns.answer","parent":5,"offset":72,"file_offset":"200"' build/tree.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --stats --where dns.answer.ttl </dev/null >build/stats.jsonl
+	grep -Fq '"scanned":2,"scanned_captured":"160","scanned_original":"160","packets":1,"captured":"88"' build/stats.jsonl
+	grep -Fq '"parent":5,"name":"dns.answer","packets":1' build/stats.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --stats --where 'tcp.seq' </dev/null >build/empty-stats.jsonl
+	test "$$(wc -l <build/empty-stats.jsonl)" = 11
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 2 </dev/null 2>/dev/null ; test $$? = 8
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 18446744073709551616 </dev/null 2>/dev/null ; test $$? = 2
 

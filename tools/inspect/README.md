@@ -180,3 +180,32 @@ build/inspect/inspect tests/differential/links.pcapng --tsv sll.interface_index,
 The PCAPNG interface ID identifies a capture input. The SLL2 device
 index identifies a device seen on that input. Conversations and fragments
 also distinguish nonzero device indices, exported as `device_index`.
+
+## Capture statistics
+
+```sh
+build/inspect/inspect tests/differential/mixed.pcap --stats
+build/inspect/inspect tests/replay/dns.pcap --stats --where dns.answer.ttl
+```
+
+`--stats` emits JSON Lines after a successful read through EOF. The first
+example scans 15 packets, reports 1418 original bytes, two fragmented
+packets and three packets with checksum mismatches. The second scans two
+packets and selects one 88-byte DNS response.
+
+- `capture_stats` separates scanned packet and byte totals from selected
+  totals, dissection statuses, checksum mismatches and coverage limits.
+  Capture truncation and a short dissection can overlap. Checksum mismatch
+  counts can also overlap any status.
+- Ten `size_stats` rows use inclusive original length ranges. The last
+  starts at 5120 and has no upper bound. Empty ranges omit extrema.
+- `interface_stats` rows include selected timing extrema in raw ticks, clock
+  metadata and backward steps. Untimed groups omit timing extrema.
+- `protocol_stats` rows use one-based IDs and parent references. Frame
+  totals count each packet once per path. `span_bytes` covers all observed
+  instances of the layer including its descendants. Divide original bytes
+  by nonzero packet count for mean frame size.
+
+Byte totals and clock values are decimal strings for exact export. See
+[statistics](../../analysis/statistics/) for the bounded interface and
+protocol tables, timestamp rules and interpretation of missing evidence.

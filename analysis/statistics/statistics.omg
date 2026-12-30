@@ -1,0 +1,360 @@
+// Single-pass counters over packet observations, independent of I/O and clocks.
+use {network_packet}/inspect.omg as packet;
+use {network_packet}/layers.omg as layer;
+use {network_pcap}/record.omg as rec;
+
+public data Counts [copy] {
+    packets: u64;
+    captured: u64;
+    original: u64;
+    truncated: u64;
+    minimum: u64;
+    maximum: u64;
+}
+
+public data Interface [copy] {
+    section: u64;
+    interface_id: u64;
+    device_index: u32;
+    link_type: u64;
+    counts: Counts;
+    timed: u64;
+    backward: u64;
+    earliest: u64;
+    latest: u64;
+    previous: u64;
+    resolution: u64;
+    offset_seconds: i64;
+}
+
+public data Protocol [copy] {
+    parent: u64;
+    kind: u8;
+    extension: u8;
+    counts: Counts;
+    occurrences: u64;
+    span_bytes: u64;
+    last: u64;
+}
+
+public data Statistics {
+    scanned: Counts;
+    selected: Counts;
+    saturated: bool8;
+    short: u64;
+    invalid: u64;
+    unsupported: u64;
+    fragment: u64;
+    limited: u64;
+    bad_checksum: u64;
+    sizes: [Counts; 10];
+    interfaces: [Interface; 64];
+    interface_count: u64;
+    omitted_interface_packets: u64;
+    protocols: [Protocol; 128];
+    protocol_count: u64;
+    omitted_layers: u64;
+    missing_trees: u64;
+}
+
+machine count(
+    c: @mutable Counts,
+    r: |rec|::Record
+) {
+    match c.packets == 0 || r.original < c.minimum {
+        true -> {
+            c.minimum = r.original;
+        },
+        false -> {}
+    };
+    match r.original > c.maximum {
+        true -> {
+            c.maximum = r.original;
+        },
+        false -> {}
+    };
+    c.packets = c.packets +| 1;
+    c.captured = c.captured +| r.captured;
+    c.original = c.original +| r.original;
+    match r.captured < r.original {
+        true -> {
+            c.truncated = c.truncated +| 1;
+        },
+        false -> {}
+    };
+}
+
+public machine lower_bound(
+    bin: u64
+) -> u64 {
+    transition bin {
+        0 -> 0,
+        1 -> 20,
+        2 -> 40,
+        3 -> 80,
+        4 -> 160,
+        5 -> 320,
+        6 -> 640,
+        7 -> 1280,
+        8 -> 2560,
+        _ -> 5120
+    }
+}
+
+machine bucket(
+    length: u64,
+    bin: u64
+) -> u64
+    terminates by bin
+{
+    let threshold: u64 = lower_bound(bin);
+    transition {
+        bin == 0 || length >= threshold -> bin,
+        _ -> bucket(length, bin - 1)
+    }
+}
+
+machine bad(
+    report: @|packet|::Report,
+    i: u64
+) -> bool8
+    terminates by 48u64 -| i
+{
+    let hit: bool8 = match i < report.count && i < 48 {
+        true -> {
+            let f: |packet|::Field = report.fields[i];
+            (f.id == 16 && f.value == 0) || ((f.id == 24 || f.id == 63 || f.id == 78) && f.value == 3)
+        },
+        false -> false
+    };
+    transition {
+        hit -> true,
+        i >= report.count || i >= 48 -> false,
+        _ -> bad(report, i + 1)
+    }
+}
+
+machine scope(
+    s: @Statistics,
+    r: |rec|::Record,
+    device: u32,
+    i: u64
+) -> u64
+    terminates by 64u64 -| i
+{
+    transition {
+        i >= 64 || i >= s.interface_count -> i,
+        s.interfaces[i].section == r.section && s.interfaces[i].interface_id == r.interface_id && s.interfaces[i].device_index == device -> i,
+        _ -> scope(s, r, device, i + 1)
+    }
+}
+
+machine timing(
+    group: @mutable Interface,
+    r: |rec|::Record
+) {
+    match group.timed > 0 && r.timestamp < group.previous {
+        true -> {
+            group.backward = group.backward +| 1;
+        },
+        false -> {}
+    };
+    match group.timed == 0 || r.timestamp < group.earliest {
+        true -> {
+            group.earliest = r.timestamp;
+        },
+        false -> {}
+    };
+    match r.timestamp > group.latest {
+        true -> {
+            group.latest = r.timestamp;
+        },
+        false -> {}
+    };
+    group.previous = r.timestamp;
+    group.timed = group.timed +| 1;
+    group.resolution = r.resolution;
+    group.offset_seconds = r.offset_seconds;
+}
+
+machine group_packet(
+    s: @mutable Statistics,
+    r: |rec|::Record,
+    device: u32
+) {
+    let i: u64 = scope(s, r, device, 0);
+    match i < 64 {
+        true -> {
+            match i == s.interface_count {
+                true -> {
+                    s.interface_count = i + 1;
+                    s.interfaces[i] = Interface {
+                        section: r.section,
+                        interface_id: r.interface_id,
+                        link_type: r.link_type,
+                        device_index: device,
+                        ..
+                    };
+                },
+                false -> {}
+            };
+            count(@mutable s.interfaces[i].counts, r);
+            match r.has_time {
+                true -> timing(@mutable s.interfaces[i], r),
+                false -> {}
+            };
+        },
+        false -> {
+            s.omitted_interface_packets = s.omitted_interface_packets +| 1;
+        }
+    };
+}
+
+machine path(
+    s: @Statistics,
+    parent: u64,
+    node: |layer|::Layer,
+    i: u64
+) -> u64
+    terminates by 128u64 -| i
+{
+    transition {
+        i >= 128 || i >= s.protocol_count -> i,
+        s.protocols[i].parent == parent && s.protocols[i].kind == node.kind && s.protocols[i].extension == node.extension -> i,
+        _ -> path(s, parent, node, i + 1)
+    }
+}
+
+// Returning zero for an unrepresented node also suppresses its descendants.
+// Never silently reparent an omitted subtree to the root.
+machine observe_layer(
+    s: @mutable Statistics,
+    r: |rec|::Record,
+    node: |layer|::Layer,
+    parent: u64
+) -> u64 {
+    let i: u64 = match parent == 0 && node.parent != 0 {
+        true -> 128,
+        false -> path(s, parent, node, 0)
+    };
+    let reference: u64 = match i < 128 {
+        true -> {
+            match i == s.protocol_count {
+                true -> {
+                    s.protocol_count = i + 1;
+                    s.protocols[i] = Protocol {
+                        parent: parent,
+                        kind: node.kind,
+                        extension: node.extension,
+                        ..
+                    };
+                },
+                false -> {}
+            };
+            mutable p: Protocol = s.protocols[i];
+            match p.last != s.selected.packets {
+                true -> {
+                    p.last = s.selected.packets;
+                    count(@mutable p.counts, r);
+                },
+                false -> {}
+            };
+            p.occurrences = p.occurrences +| 1;
+            p.span_bytes = p.span_bytes +| node.captured;
+            s.protocols[i] = p;
+            i + 1
+        },
+        false -> {
+            s.omitted_layers = s.omitted_layers +| 1;
+            0
+        }
+    };
+    reference
+}
+
+machine hierarchy(
+    s: @mutable Statistics,
+    r: |rec|::Record,
+    tree: @|layer|::Tree,
+    ids: @mutable [u64; 20],
+    i: u64
+)
+    terminates by 20u64 -| i
+{
+    match i < tree.count && i < 20 {
+        true -> {
+            let node: |layer|::Layer = tree.nodes[i];
+            let parent: u64 = match node.parent > 0 && node.parent <= i {
+                true -> ids[node.parent - 1],
+                false -> 0
+            };
+            ids[i] = observe_layer(s, r, node, parent);
+        },
+        false -> {}
+    };
+    transition {
+        i >= tree.count || i >= 20 -> {},
+        _ -> hierarchy(s, r, tree, ids, i + 1)
+    }
+}
+
+public machine observe(
+    s: @mutable Statistics,
+    r: |rec|::Record,
+    report: @|packet|::Report,
+    selected: bool8
+) {
+    match r.status == |rec|::Status::Packet {
+        true -> {
+            s.saturated = s.saturated || r.original > 0xffffffffffffffff - s.scanned.original || r.captured > 0xffffffffffffffff - s.scanned.captured
+                || s.scanned.packets == 0xffffffffffffffff;
+            count(@mutable s.scanned, r);
+            match selected {
+                true -> {
+                    count(@mutable s.selected, r);
+                    let i: u64 = bucket(r.original, 9);
+                    match i < 10 {
+                        true -> count(@mutable s.sizes[i], r),
+                        false -> {}
+                    };
+                    match report.status {
+                        |packet|::SHORT -> {
+                            s.short = s.short +| 1;
+                        },
+                        |packet|::INVALID -> {
+                            s.invalid = s.invalid +| 1;
+                        },
+                        |packet|::UNSUPPORTED -> {
+                            s.unsupported = s.unsupported +| 1;
+                        },
+                        |packet|::FRAGMENT -> {
+                            s.fragment = s.fragment +| 1;
+                        },
+                        |packet|::LIMIT -> {
+                            s.limited = s.limited +| 1;
+                        },
+                        _ -> {}
+                    };
+                    match bad(report, 0) {
+                        true -> {
+                            s.bad_checksum = s.bad_checksum +| 1;
+                        },
+                        false -> {}
+                    };
+                    group_packet(s, r, report.device_index);
+                    match report.tree.count == 0 {
+                        true -> {
+                            s.missing_trees = s.missing_trees +| 1;
+                        },
+                        false -> {
+                            mutable ids: [u64; 20];
+                            hierarchy(s, r, @report.tree, @mutable ids, 0);
+                        }
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}

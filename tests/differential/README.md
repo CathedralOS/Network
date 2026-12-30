@@ -76,3 +76,11 @@ The multidevice fixture carries DNS and ICMPv6 over four capture link
 types. It repeats a DNS question on two device indices of the same SLL2
 capture interface. For the tree comparison both Linux versions map to
 TShark's SLL layer, and both BSD versions to its NULL layer.
+
+The [statistics check](statistics.jq) compares frame and byte totals,
+length extrema, truncation, size bins and checksum mismatches against the
+independent TShark field observations. It checks protocol paths and frame
+counts and bytes against `-z io,phs` on the same eight inputs. The common
+hierarchy omits IPv6 extensions, DNS subfields, zero-byte speculative
+layers and TShark's data and diagnostic leaves. It combines the two SLL
+versions and the two BSD loopback link types.
