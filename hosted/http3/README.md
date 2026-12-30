@@ -1,6 +1,7 @@
 # HTTP/3 over QUIC v1
 
-Start at [fetch.omg](fetch.omg). Both single-request calls enter `batch`,
+For RFC 9220 extended CONNECT see [WebSockets over HTTP/3](websocket/).
+For request and response bodies start at [fetch.omg](fetch.omg). Both single-request calls enter `batch`,
 which dispatches through [requests.omg](requests.omg). Follow
 [admission.omg](admission.omg) for origin grants, body ranges and cookies.
 [exchange.omg](exchange.omg) owns the UDP socket through teardown and
@@ -372,7 +373,9 @@ Do not enable request dumps for real application secrets.
 ## Independent test
 
 Use Rust 1.88 or newer, a C/C++ toolchain, CMake, libclang, OpenSSL 3.5,
-the system CA bundle and gtlsserver from ngtcp2-server. From Network,
+the system CA bundle, gtlsserver from ngtcp2-server and the independent
+[WebSocket peer](../../tests/http3/websocket/) packages python3-aioquic and
+python3-wsproto. From Network,
 prepare a private build of the exact C ABI. The upstream crate includes
 a locked dependency graph.
 
