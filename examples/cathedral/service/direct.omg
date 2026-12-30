@@ -1,0 +1,141 @@
+// Exactly two private Ethernet stations. The provider decides which local
+// application can use the fixed route. The worker sees no NIC identifiers.
+use {runtime}/kernel.omg;
+use {nic}/driver.omg;
+use {network_cathedral}/adapter.omg;
+use {network_sockets}/driver.omg as sockets;
+use {network_transport}/frame.omg;
+use {network_routing}/table.omg as routing;
+use {network_neighbor}/frames.omg;
+use {network_neighbor}/cache.omg;
+use {network_internet}/address.omg as ip;
+use {network_internet}/bytes.omg;
+use {omega}/language/core/collections/slice.omg;
+use interface.omg as nic;
+
+const FIRST: u64 = 0x525400123456;
+const SECOND: u64 = 0x525400123457;
+
+public data Pair [copy] {
+    local: |frames|::Link;
+    remote: |frames|::Link;
+    alice: bool8;
+    refused: bool8;
+}
+
+machine station(
+    ipv6: bool8,
+    alice: bool8
+) -> |frames|::Link {
+    let address: |ip|::IP = match {
+        ipv6 && alice -> |ip|::ipv6([32, 1, 13, 184, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        ipv6 -> |ip|::ipv6([32, 1, 13, 184, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+        alice -> |ip|::ipv4(0xc0000201),
+        _ -> |ip|::ipv4(0xc0000202)
+    };
+    |frames|::Link {
+        scope: 1,
+        local: address,
+        mac: match alice {
+            true -> FIRST,
+            false -> SECOND
+        }
+    }
+}
+
+public machine acquire(
+    gate: @|kernel|::Gate,
+    device: u64,
+    link: @mutable |nic|::Interface,
+    now: u64
+) -> Pair
+    blocks?
+{
+    let mac: u64 = blocks? |driver|::start(gate, device);
+    let alice: bool8 = mac == FIRST;
+    let local: |frames|::Link = station(link.ipv6, alice);
+    let remote: |frames|::Link = station(link.ipv6, !alice);
+    let route: |routing|::Route = |routing|::Route {
+        id: 1,
+        scope: 1,
+        prefix: remote.local,
+        bits: match link.ipv6 {
+            true -> 128,
+            false -> 32
+        },
+        kind: |routing|::Kind::OnLink,
+        mtu: 1500,
+        expires: link.expires,
+        ..
+    };
+    let allowed: bool8 = local.mac == mac && link.expires > now && (|routing|::put(@mutable link.service.context.routes, route, now) in |routing|::Status::Added);
+    let pair: Pair = match allowed {
+        true -> Pair { local: local, remote: remote, alice: alice, .. },
+        false -> Pair { refused: |frames|::mac_ok(mac) && mac != local.mac, .. }
+    };
+    pair
+}
+
+// Both stations resolve their peer on OPEN. Bob answers Alice's request
+// only after confirming her MAC. Her first message then arrives on a
+// socket ready to receive it, even when the two kernels boot out of order.
+public machine admit(
+    gate: @|kernel|::Gate,
+    device: u64,
+    link: @mutable |nic|::Interface,
+    pair: Pair,
+    now: u64
+) -> bool8
+    blocks?
+{
+    let read: bool8 = blocks? |driver|::poll(gate, device, @mutable link.frame);
+    let size: u64 = link.frame.size;
+    let expected: bool8 = read && size >= 14 && size <= 1514 && pair.remote.mac == |bytes|::word48(@link.frame.bytes[..], 6);
+    let valid: bool8 = match {
+        !expected || size > 1514 -> true,
+        _ -> {
+            let response: |frames|::Frame = |frames|::answer(pair.local, @link.frame.bytes[..size]);
+            match response.size > 0 {
+                true -> blocks? answer(gate, device, link, pair, response, now),
+                false -> {
+                    let packet: |frame|::Frame = |adapter|::capture(@link.frame);
+                    _ = |sockets|::input(@mutable link.service, 1, @packet, now, 30000);
+                    true
+                }
+            }
+        }
+    };
+    valid
+}
+
+machine answer(
+    gate: @|kernel|::Gate,
+    device: u64,
+    link: @mutable |nic|::Interface,
+    pair: Pair,
+    response: |frames|::Frame,
+    now: u64
+) -> bool8
+    blocks?
+{
+    let ready: bool8 = pair.alice || |cache|::usable(@link.service.context.neighbors, pair.local, pair.remote.local, now) == pair.remote.mac;
+    let query: |frames|::Frame = |frames|::request(pair.remote, pair.local.local, 0);
+    let exact: bool8 = query.size > 0 && query.size <= 86 && query.size <= link.frame.size && |slice|::bytes_equal(
+        @query.bytes[..query.size],
+        @link.frame.bytes[..query.size]
+    );
+    let result: bool8 = match ready && exact && now >= link.next_neighbor_answer {
+        false -> true,
+        true -> {
+            link.next_neighbor_answer = now +| 500;
+            link.frame.size = response.size;
+            |slice|::copy_bytes_range(@response.bytes[..], @mutable link.frame.bytes[..], 0, 0, response.size) && (blocks? |driver|::transmit(
+                gate,
+                device,
+                @link.frame,
+                20000
+            ))
+        }
+    };
+    result
+}
