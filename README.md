@@ -20,7 +20,7 @@ decoder. Neither depends on the other.
 ## Try it
 
 Use a Linux x86-64 host with GNU Make, timeout and the release Omega compiler.
-The development baseline is [Omega f0013bcf](https://github.com/CathedralOS/Omega/commit/f0013bcf0f448dc27469388f2e19a03a9339d98b).
+The development baseline is [Omega b74e4359](https://github.com/CathedralOS/Omega/commit/b74e4359739bf9552b03f121240c735c51a1c224).
 With sibling checkouts, from the Network root
 
 ```sh

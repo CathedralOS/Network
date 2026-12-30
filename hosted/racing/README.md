@@ -43,7 +43,7 @@ Only winners exchange HTTP bytes. The fixture checks the exact nginx log.
 The optional strace target verifies ten nonblocking connects, a two-socket
 poll, refused connection status and ten closes on this Linux provider.
 
-Minimal connection-only applications can encounter the Omega lowering
-issue tracked by [Omega #30279](https://github.com/CathedralOS/Omega/pull/30279).
-The complete fixture selects send and receive as well and was exercised
-on Network's pinned f0013bcf compiler.
+The pinned compiler includes the [scalar loan fix](https://github.com/CathedralOS/Omega/pull/30268)
+for minimal connection-only applications. On the former f0013bcf
+baseline the larger socket fixture passed but compiling the status poll
+in isolation failed. See [the regression](https://github.com/CathedralOS/Omega/pull/30279).
