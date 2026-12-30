@@ -272,7 +272,8 @@ must match the entire request. Reads may start only after the last
 request byte was accepted. Allow one received datagram or successive
 stream reads up to the supplied capacity. Short writes advance by the
 accepted count. A deferred timeout consumes no data. Check every return
-value, including CLOSE. Discard the transcript and revoke on failure.
+value, including CLOSE. Submit any final TCP reset at most once as
+for `step_with_reset`. Discard the transcript and revoke on failure.
 
 The provider sees only the delivered prefix through `received` and the
 `answered` flag distinguishes an empty datagram. Only trust a response
