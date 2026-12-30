@@ -478,6 +478,15 @@ most 8 KiB. Return the byte count written, or zero to cancel. The
 publisher sees only a 2xx status, Content-Type and the borrowed decoded
 span, with an empty span for the head. Return false to cancel.
 
+Use `transfer_monitored::<Input, State, Reader, Check, Sink>` when a
+caller must withdraw an operation even while the peer is silent. Keep
+the cancellation signal in `Input`, including for a bodyless GET.
+`Check` implements `Active<Input>` and returns false to stop. The
+transport checks on the calling thread before submission and between
+operations, scheduling a 20 ms wakeup while awaiting the response.
+This interval does not guarantee a deadline. Cancellation leaves the
+profile usable but cannot undo published bytes or an upload.
+
 The static callbacks run synchronously and cannot be preempted. Limit
 their work and any wait independently. Grant any required standard
 input or output explicitly on the navigation and HTTP dependency paths
@@ -488,7 +497,7 @@ retains an application pointer or retries an operation on callback failure.
 See the [nginx application](../../tests/browser_stream/main.omg) for
 a complete consumer, 128 KiB gzip response, IDNA and HSTS upgrade, JSON
 POST and WebDAV PUT. `make -f tests/browser_stream/Makefile trace`
-checks twelve expected requests including a single cookie-bearing POST on
+checks thirteen expected requests including a single cookie-bearing POST on
 421 and refusal of a 307 replay. It also verifies that cancellation and
 invalid metadata cannot replace a cookie or remove HSTS. An application
 with a standard output grant writes a transcript of the upload offsets

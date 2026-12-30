@@ -1,6 +1,7 @@
 // The producer runs synchronously on the caller's stack. Only GLib objects
 // cross the callback boundary. A consumer can share no pointers with GIO.
 use provider.omg;
+use streaming/cancel.omg;
 use model.omg;
 use streaming/state.omg as stream_state;
 use {omega}/language/core/collections/slice.omg;
@@ -12,6 +13,37 @@ public trait Producer<Input> {
         window: @mutable [u8]
     ) -> u64
         reaches none;
+}
+
+// Trusted callers may poll a local cancellation source. The check must
+// return promptly, including when no more upload bytes are requested.
+public data Active<Input> = machine(input: @mutable Input) -> bool8;
+
+public machine always<Input>(
+    _input: @mutable Input
+) -> bool8
+    reaches none
+{
+    true
+}
+
+machine observe<Input, const Check: Active<Input>>(
+    input: @mutable Input,
+    transfer: @mutable |stream_state|::TransferState
+) -> bool8 {
+    match transfer.monitored && !transfer.withdrawn && !Check(input) {
+        true -> {
+            transfer.withdrawn = true;
+            // Only a pending head can stay blocked after GCancellable.
+            // Body cancellation uses the ordinary idle-timeout path.
+            match transfer.stream == 0 {
+                true -> |cancel|::interrupt(transfer.token),
+                false -> |provider|::Async::cancel(transfer.token)
+            };
+        },
+        false -> {}
+    };
+    !transfer.withdrawn
 }
 
 // A statically bound provider may read from a trusted external source.
@@ -154,7 +186,7 @@ machine feed<Input, const Reader: Generate<Input>>(
     result
 }
 
-machine drive<Input, const Reader: Generate<Input>>(
+machine drive<Input, const Reader: Generate<Input>, const Check: Active<Input>>(
     input: @mutable Input,
     channel: @mutable Channel,
     transfer: @mutable |stream_state|::TransferState,
@@ -163,6 +195,7 @@ machine drive<Input, const Reader: Generate<Input>>(
     terminates?
 {
     _ = |provider|::Async::step(transfer.context, 1);
+    let active: bool8 = observe::<Input, Check>(input, transfer);
     let result: u64 = |provider|::Async::take(transfer.queue);
     let status: u8 = match {
         result != 0 -> {
@@ -173,6 +206,7 @@ machine drive<Input, const Reader: Generate<Input>>(
                 false -> |model|::FAILED
             }
         },
+        !active -> |model|::CANCELLED,
         !channel.active -> 0,
         |provider|::Async::cancelled(transfer.token) != 0 -> |model|::CANCELLED,
         |provider|::Async::take(channel.signals) == 0 -> 0,
@@ -193,15 +227,16 @@ machine drive<Input, const Reader: Generate<Input>>(
         false -> {}
     };
     transition {
+        result != 0 && !active -> |model|::CANCELLED,
         result != 0 && refusal != 0 -> refusal,
         result != 0 -> status,
         status != 0 -> drive::<Input,
-        Reader>(input, channel, transfer, status), _ -> drive::<Input,
-        Reader>(input, channel, transfer, refusal)
+        Reader, Check>(input, channel, transfer, status), _ -> drive::<Input,
+        Reader, Check>(input, channel, transfer, refusal)
     }
 }
 
-machine send<Input, const Reader: Generate<Input>>(
+machine send<Input, const Reader: Generate<Input>, const Check: Active<Input>>(
     input: @mutable Input,
     transfer: @mutable |stream_state|::TransferState,
     length: u64,
@@ -215,7 +250,7 @@ machine send<Input, const Reader: Generate<Input>>(
         false -> |model|::UNAVAILABLE,
         true -> {
             |provider|::Async::start_send::<|provider|::Dispatch::ready>(transfer.session, transfer.message, 0, transfer.token, transfer.queue);
-            drive::<Input, Reader>(input, @mutable channel, transfer, 0)
+            drive::<Input, Reader, Check>(input, @mutable channel, transfer, 0)
         }
     };
     close(@mutable channel);
