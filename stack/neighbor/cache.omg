@@ -1,0 +1,238 @@
+// A cache keyed by the full local binding and remote IP address.
+// Deadline arithmetic is in monotonic milliseconds. The caller polls
+// only while a route remains authorized and sends returned frames once.
+use frames.omg;
+use {network_internet}/address.omg as ip;
+
+public data Phase [copy] {
+    case Empty;
+    case Incomplete;
+    case Reachable;
+    case Delay;
+    case Probe;
+}
+
+public data Entry {
+    phase: Phase;
+    link: |frames|::Link;
+    peer: |ip|::IP;
+    mac: u64;
+    deadline: u64;
+    probes: u8;
+}
+
+public data Table {
+    entries: [Entry; 16];
+}
+
+public data Status [copy] {
+    case Invalid;
+    case Waiting;
+    case Resolve;
+    case Confirmed;
+    case Stale;
+    case Probe;
+    case Failed;
+    case Full;
+}
+
+public data Action [copy] {
+    status: Status;
+    frame: |frames|::Frame;
+    deadline: u64;
+    mac: u64;
+}
+
+machine locate(
+    t: @Table,
+    link: |frames|::Link,
+    peer: |ip|::IP
+) -> u64 {
+    seek(t, link, peer, 0, 16)
+
+    machine seek(
+        t: @Table,
+        link: |frames|::Link,
+        peer: |ip|::IP,
+        i: u64,
+        free: u64
+    ) -> u64
+        requires i <= 16
+        terminates by 16u64 - i
+    {
+        transition i < 16 {
+            true -> inspect(t, link, peer, i, free),
+            false -> free
+        }
+    }
+
+    machine inspect(
+        t: @Table,
+        link: |frames|::Link,
+        peer: |ip|::IP,
+        i: u64,
+        free: u64
+    ) -> u64
+        requires i < 16
+        terminates by 16u64 - i
+    {
+        let empty: bool8 = t.entries[i].phase in Phase::Empty;
+        let next: u64 = match empty && free == 16 {
+            true -> i,
+            false -> free
+        };
+        let binding: |frames|::Link = t.entries[i].link;
+        let found: bool8 = !empty && binding.scope == link.scope && binding.mac == link.mac && |ip|::equal(binding.local, link.local) && |ip|::equal(
+            t.entries[i].peer,
+            peer
+        );
+        transition found {
+            true -> i,
+            false -> seek(t, link, peer, i + 1, next)
+        }
+    }
+}
+
+// Calling resolve on an expired Reachable entry counts as actual use.
+// The returned stale mapping remains available during Delay and Probe.
+public machine resolve(
+    t: @mutable Table,
+    link: |frames|::Link,
+    peer: |ip|::IP,
+    now: u64
+) -> Action {
+    let i: u64 = locate(t, link, peer);
+    let ok: bool8 = |frames|::valid(link) && |ip|::unicast(peer) && link.local.version == peer.version && !|ip|::equal(link.local, peer);
+    transition {
+        !ok || now > 0xffffffffffffffff - 5000 -> Action { status: Status::Invalid, .. },
+        i >= 16 -> Action { status: Status::Full, .. },
+        _ -> step(@mutable t.entries[i], link, peer, now)
+    }
+}
+
+machine step(
+    entry: @mutable Entry,
+    link: |frames|::Link,
+    peer: |ip|::IP,
+    now: u64
+) -> Action {
+    let action: Action = match {
+        entry.phase in Phase::Empty -> {
+            entry.link = link;
+            entry.peer = peer;
+            entry.phase = Phase::Incomplete;
+            entry.mac = 0;
+            entry.probes = 0;
+            probe(entry, now)
+        },
+        entry.phase in Phase::Reachable && now >= entry.deadline -> {
+            entry.phase = Phase::Delay;
+            entry.deadline = now +| 5000;
+            entry.probes = 0;
+            Action {
+                status: Status::Stale,
+                deadline: entry.deadline,
+                mac: entry.mac,
+                ..
+            }
+        },
+        entry.phase in Phase::Reachable -> Action {
+                status: Status::Confirmed,
+                deadline: entry.deadline,
+                mac: entry.mac,
+                ..
+            },
+        now < entry.deadline -> {
+            let status: Status = match entry.mac == 0 {
+                true -> Status::Waiting,
+                false -> Status::Stale
+            };
+            Action { status: status, deadline: entry.deadline, mac: entry.mac, .. }
+        },
+        entry.probes >= 3 -> {
+            entry.phase = Phase::Empty;
+            entry.mac = 0;
+            Action { status: Status::Failed, .. }
+        },
+        _ -> probe(entry, now)
+    };
+    action
+}
+
+machine probe(
+    entry: @mutable Entry,
+    now: u64
+) -> Action {
+    let frame: |frames|::Frame = |frames|::request(entry.link, entry.peer, entry.mac);
+    entry.probes = entry.probes +| 1;
+    entry.deadline = now +| 1000;
+    let status: Status = match entry.mac == 0 {
+        true -> Status::Resolve,
+        false -> {
+            entry.phase = Phase::Probe;
+            Status::Probe
+        }
+    };
+    Action {
+        status: status,
+        frame: frame,
+        mac: entry.mac,
+        deadline: entry.deadline
+    }
+}
+
+// The provider chooses a bounded reachability interval. Ignore unsolicited
+// advertisements, including a changed MAC during unicast
+// probing. Re-resolve through multicast/broadcast after probe failure.
+public machine receive(
+    t: @mutable Table,
+    link: |frames|::Link,
+    peer: |ip|::IP,
+    bytes: @[u8],
+    now: u64,
+    reachable_ms: u64
+) -> bool8 {
+    let i: u64 = locate(t, link, peer);
+    transition {
+        i >= 16 || reachable_ms == 0 || reachable_ms > 3600000 || reachable_ms > 0xffffffffffffffff - now -> false,
+        _ -> accept(@mutable t.entries[i], bytes, now, now + reachable_ms)
+    }
+
+    machine accept(
+        entry: @mutable Entry,
+        bytes: @[u8],
+        now: u64,
+        deadline: u64
+    ) -> bool8 {
+        let pending: bool8 = (entry.phase in Phase::Incomplete) || (entry.phase in Phase::Probe);
+        let mac: u64 = |frames|::match_reply(entry.link, entry.peer, bytes);
+        let accepted: bool8 = match pending && now < entry.deadline && mac != 0 && (entry.mac == 0 || mac == entry.mac) {
+            true -> {
+                entry.phase = Phase::Reachable;
+                entry.mac = mac;
+                entry.deadline = deadline;
+                entry.probes = 0;
+                true
+            },
+            false -> false
+        };
+        accepted
+    }
+}
+
+public machine remove(
+    t: @mutable Table,
+    link: |frames|::Link,
+    peer: |ip|::IP
+) -> bool8 {
+    let i: u64 = locate(t, link, peer);
+    let removed: bool8 = match i < 16 && !(t.entries[i].phase in Phase::Empty) {
+        true -> {
+            t.entries[i].phase = Phase::Empty;
+            t.entries[i].mac = 0;
+            true
+        },
+        false -> false
+    };
+    removed
+}

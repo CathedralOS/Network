@@ -1,0 +1,225 @@
+// Emit and match untagged Ethernet frames. A Link comes from the caller's
+// authorized interface configuration, never from a received frame.
+use {network_internet}/address.omg as ip;
+use {network_internet}/bytes.omg as be;
+use {network_ethernet}/wire.omg as eth;
+use {network_arp}/wire.omg as arp;
+use {network_ndp}/wire.omg as ndp;
+use {omega}/language/core/collections/slice.omg;
+
+public data Link [copy] {
+    scope: u64;
+    mac: u64;
+    local: |ip|::IP;
+}
+
+public data Frame [copy] {
+    size: u64;
+    bytes: [u8; 86];
+}
+
+public machine mac_ok(
+    mac: u64
+) -> bool8 {
+    mac != 0 && mac <= 0xffffffffffff && (mac & 0x010000000000) == 0
+}
+
+public machine valid(
+    link: Link
+) -> bool8 {
+    link.scope != 0 && mac_ok(link.mac) && |ip|::unicast(link.local)
+}
+
+machine arp_frame(
+    sender: u64,
+    destination: u64,
+    message: |arp|::View
+) -> Frame {
+    mutable frame: Frame;
+    let header: |eth|::View = |eth|::View {
+        source: sender,
+        destination: destination,
+        ether_type: 0x0806,
+        ..
+    };
+    let ok: bool8 = |eth|::encode_header(@mutable frame.bytes[..], header) == 14 && |arp|::encode(@mutable frame.bytes[14..], message) == 28;
+    frame.size = match ok {
+        true -> 42,
+        false -> 0
+    };
+    frame
+}
+
+machine ndp_frame(
+    sender: u64,
+    destination: u64,
+    message: |ndp|::View
+) -> Frame {
+    mutable frame: Frame;
+    let header: |eth|::View = |eth|::View {
+        source: sender,
+        destination: destination,
+        ether_type: 0x86dd,
+        ..
+    };
+    let ok: bool8 = |eth|::encode_header(@mutable frame.bytes[..], header) == 14 && |ndp|::encode(@mutable frame.bytes[14..], message) == 72;
+    frame.size = match ok {
+        true -> 86,
+        false -> 0
+    };
+    frame
+}
+
+public machine request(
+    link: Link,
+    peer: |ip|::IP,
+    hint: u64
+) -> Frame {
+    let ok: bool8 = valid(link) && |ip|::unicast(peer) && peer.version == link.local.version && !|ip|::equal(link.local, peer) && (hint == 0 || mac_ok(hint));
+    let result: Frame = match {
+        !ok -> Frame { .. },
+        peer.version == 4 -> {
+            let destination: u64 = match hint == 0 {
+                true -> 0xffffffffffff,
+                false -> hint
+            };
+            let message: |arp|::View = |arp|::View {
+                operation: |arp|::REQUEST,
+                sender_mac: link.mac,
+                sender_ip: |be|::dword(@link.local.octets[..], 0),
+                target_ip: |be|::dword(@peer.octets[..], 0),
+                target_mac: hint,
+                ..
+            };
+            arp_frame(link.mac, destination, message)
+        },
+        _ -> {
+            let group: [u8; 16] = |ndp|::solicited_group(@peer.octets);
+            let destination: u64 = match hint == 0 {
+                true -> |ndp|::multicast_mac(@group),
+                false -> hint
+            };
+            let target: [u8; 16] = match hint == 0 {
+                true -> group,
+                false -> peer.octets
+            };
+            let message: |ndp|::View = |ndp|::View {
+                kind: |ndp|::SOLICIT,
+                source: link.local.octets,
+                destination: target,
+                target: peer.octets,
+                mac: link.mac,
+                has_mac: true,
+                ..
+            };
+            ndp_frame(link.mac, destination, message)
+        }
+    };
+    result
+}
+
+// Return a matching link address or zero. Always require a solicited
+// reply from this exact neighbor. Proxy ARP/NDP are outside this profile.
+public machine match_reply(
+    link: Link,
+    peer: |ip|::IP,
+    bytes: @[u8]
+) -> u64 {
+    let h: |eth|::View = |eth|::decode(bytes);
+    let ok: bool8 = valid(link) && |ip|::unicast(peer) && peer.version == link.local.version && mac_ok(h.source) && h.status == |eth|::OK && h.tag_count == 0
+        && h.destination == link.mac && h.source != link.mac;
+    let result: u64 = match {
+        !ok || bytes.length < 14 -> 0,
+        h.ether_type == 0x0806 && peer.version == 4 -> {
+            let a: |arp|::View = |arp|::decode(@bytes[14..]);
+            let matched: bool8 = a.status == |arp|::OK && a.operation == |arp|::REPLY && a.sender_mac == h.source && a.target_mac == link.mac
+                && a.sender_ip == |be|::dword(@peer.octets[..], 0) && a.target_ip == |be|::dword(@link.local.octets[..], 0);
+            match matched {
+                true -> h.source,
+                false -> 0
+            }
+        },
+        h.ether_type == 0x86dd && peer.version == 6 -> {
+            let a: |ndp|::View = |ndp|::decode(@bytes[14..]);
+            let matched: bool8 = a.status == |ndp|::OK && a.kind == |ndp|::ADVERTISE && a.solicited && a.has_mac && a.mac == h.source && |slice|::bytes_equal(
+                @a.target [..],
+                @peer.octets[..]
+            ) && |slice|::bytes_equal(@a.source[..], @peer.octets[..]) && |slice|::bytes_equal(@a.destination[..], @link.local.octets[..]);
+            match matched {
+                true -> h.source,
+                false -> 0
+            }
+        },
+        _ -> 0
+    };
+    result
+}
+
+// Optional responder for a configured local address. This produces data
+// only and does not learn mappings. DAD defense belongs to the host.
+public machine answer(
+    link: Link,
+    bytes: @[u8]
+) -> Frame {
+    let h: |eth|::View = |eth|::decode(bytes);
+    let ok: bool8 = valid(link) && mac_ok(h.source) && h.source != link.mac && h.status == |eth|::OK && h.tag_count == 0;
+    transition {
+        !ok || bytes.length < 14 -> Frame { .. },
+        h.ether_type == 0x0806 && link.local.version == 4 -> reply4(link, h, @bytes[14..]),
+        h.ether_type == 0x86dd && link.local.version == 6 -> reply6(link, h, @bytes[14..]),
+        _ -> Frame { .. }
+    }
+
+    machine reply4(
+        link: Link,
+        h: |eth|::View,
+        bytes: @[u8]
+    ) -> Frame {
+        let q: |arp|::View = |arp|::decode(bytes);
+        let eligible: bool8 = (h.destination == 0xffffffffffff || h.destination == link.mac) && q.status == |arp|::OK && q.operation == |arp|::REQUEST
+            && q.sender_mac == h.source && q.target_ip == |be|::dword(@link.local.octets[..], 0) && q.sender_ip != q.target_ip && |ip|::unicast(|ip|::ipv4(q.sender_ip));
+        let a: |arp|::View = |arp|::View {
+            operation: |arp|::REPLY,
+            sender_ip: q.target_ip,
+            sender_mac: link.mac,
+            target_ip: q.sender_ip,
+            target_mac: h.source,
+            ..
+        };
+        transition eligible {
+            true -> arp_frame(link.mac, h.source, a),
+            false -> Frame { .. }
+        }
+    }
+
+    machine reply6(
+        link: Link,
+        h: |eth|::View,
+        bytes: @[u8]
+    ) -> Frame {
+        let q: |ndp|::View = |ndp|::decode(bytes);
+        let group: [u8; 16] = |ndp|::solicited_group(@link.local.octets);
+        let direct: bool8 = h.destination == link.mac && |slice|::bytes_equal(@q.destination[..], @link.local.octets[..]);
+        let multicast: bool8 = h.destination == |ndp|::multicast_mac(@group) && |slice|::bytes_equal(@q.destination[..], @group[..]);
+        let eligible: bool8 = (direct || multicast) && q.status == |ndp|::OK && q.kind == |ndp|::SOLICIT && !q.duplicate_probe && (!q.has_mac
+            || q.mac == h.source) && |slice|::bytes_equal(@q.target [..], @link.local.octets[..]) && !|slice|::bytes_equal(
+            @q.source[..],
+            @link.local.octets[..]
+        );
+        let a: |ndp|::View = |ndp|::View {
+            kind: |ndp|::ADVERTISE,
+            source: link.local.octets,
+            destination: q.source,
+            target: link.local.octets,
+            has_mac: true,
+            mac: link.mac,
+            solicited: true,
+            override: true,
+            ..
+        };
+        transition eligible {
+            true -> ndp_frame(link.mac, h.source, a),
+            false -> Frame { .. }
+        }
+    }
+}
