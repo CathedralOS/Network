@@ -104,7 +104,44 @@ Storage is separate from TCP joins. A zeroed workspace reserves one
 attempt summary and DNS snapshot for each of at most 32,768 openings,
 plus the ordinary [DNS history limits](joins.md#account-for-gaps).
 An omitted reference, lost conversation or exhausted QUIC profile
-sets exit 4. No capture or Protobuf mode is available for QUIC joins.
+sets exit 4. Use JSON Lines for this report.
+
+## Save the first flight
+
+Review `evidence_packets` on a join row, then select the original
+Initial by frame number. The following example keeps four packets from
+one of four interleaved attempts on a shared socket.
+
+```sh
+gzip -dc tests/differential/quic-paths.pcap.gz >build/paths.pcap
+build/inspect/inspect build/paths.pcap --joins --quic 35448 --where 'frame.number=3'
+build/inspect/inspect build/paths.pcap --joins --quic 35448 --capture --where 'frame.number=3' >build/first-flight.pcap
+```
+
+**Treat the output as sensitive.** It includes unmodified datagrams,
+all live and rejected DNS query and reply references, and capture
+metadata under the [join replay policy](joins.md#save-the-referenced-packets).
+Each linked datagram appears once through the first server Handshake
+or version list. Other headers sharing the packet, including a final
+short header, stay intact. Standalone short headers, handoffs visible
+only on short headers and unrelated attempts stay out. Missing DNS is
+allowed. The JSON packet list covers QUIC frames only. Consult `dns`
+for the remaining packet numbers. All numbers refer to the input.
+
+| `evidence` | Export policy |
+| --- | --- |
+| `complete` | Save through the first linked server Handshake or version list |
+| `retry` | Save through the Retry when no linked continuation follows |
+| `missing` | Refuse an unanswered Initial or an Initial reply without a Handshake |
+| `disputed` | Refuse affected attempts. `disputed_packet` identifies the first ID or state conflict, ambiguous reply or clipped linked datagram |
+| `limit` | Refuse when the first flight needs more than 64 distinct datagrams |
+
+The exporter checks the entire selection before its first write. Any
+missing or disputed flight stops the batch with exit 9. Resource
+exhaustion stops it with exit 4. The packet lists reserve about 17 MiB
+of additional virtual space for QUIC joins. Latency reports skip
+collection. The capture must be seekable and stable during replay.
+
 
 ## Compare QUIC service phases
 

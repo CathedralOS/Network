@@ -1,8 +1,10 @@
 // Select exactly the DNS and handshake evidence in each reported row.
 // The table is immutable at this point. Packets can belong to many rows.
 use views/joins/report.omg as rows;
-use views/joins/trace.omg as observation;
+use views/joins/quic.omg;
 use views/joins/evidence.omg;
+use {network_quic_observe}/flight.omg;
+use views/joins/trace.omg as observation;
 use views/events/capture.omg as recording;
 use {network_tcp_observe}/links.omg;
 use {network_joins}/answers.omg;
@@ -93,21 +95,36 @@ machine collect(
     }
 }
 
+machine tcp_payloads(
+    workspace: @mutable Workspace,
+    manifest: @|evidence|::Manifest
+) -> bool8 {
+    payloads(workspace, @manifest.packets[..], manifest.count, 0)
+}
+
+machine udp_payloads(
+    workspace: @mutable Workspace,
+    retained: @|flight|::Flight
+) -> bool8 {
+    payloads(workspace, @retained.packets[..], retained.count, 0)
+}
+
 machine payloads(
     workspace: @mutable Workspace,
-    manifest: @|evidence|::Manifest,
+    packets: @[u64],
+    count: u64,
     packet_index: u64
 ) -> bool8
-    terminates by 128u64 -| packet_index
+    terminates by packets.length -| packet_index
 {
-    match packet_index < manifest.count && packet_index < 128 {
-        true -> mark(workspace, manifest.packets[packet_index]),
+    match packet_index < count && packet_index < packets.length {
+        true -> mark(workspace, packets[packet_index]),
         false -> {}
     };
     transition {
-        manifest.count > 128 || workspace.directory.failed -> false,
-        packet_index >= manifest.count || packet_index >= 128 -> true,
-        _ -> payloads(workspace, manifest, packet_index + 1)
+        count > packets.length || workspace.directory.failed -> false,
+        packet_index >= count || packet_index >= packets.length -> true,
+        _ -> payloads(workspace, packets, count, packet_index + 1)
     }
 }
 
@@ -128,7 +145,7 @@ machine application(
         _ -> {
             let trace: @|observation|::Trace = @service.rows[flow_index];
             let complete: bool8 = trace.failed == 0 && trace.pairing.response && !trace.pairing.unmatched && trace.clock.packet != 0 && trace.server_packet != 0;
-            let retained: bool8 = complete && payloads(workspace, @trace.manifest, 0);
+            let retained: bool8 = complete && tcp_payloads(workspace, @trace.manifest);
             match {
                 !complete -> 9,
                 !retained -> 4,
@@ -142,20 +159,59 @@ machine application(
     }
 }
 
+machine select_attempts(
+    workspace: @mutable Workspace,
+    answers: @|answers|::Table,
+    work: @|quic|::Workspace,
+    number: u64
+) -> i32
+    terminates by 32768u64 -| number
+{
+    let result: i32 = match {
+        work.tally.limits != 0 || work.tally.quic.connections > 32768 -> 4,
+        number >= 32768 || number >= work.tally.quic.connections || work.rows[number].matches == 0 -> 0,
+        _ -> {
+            let snapshot: @|quic|::Snapshot = @work.dns[number];
+            let status: |flight|::Status = |flight|::status(@snapshot.flight);
+            let ready: bool8 = status == |flight|::Status::Complete || status == |flight|::Status::Retry;
+            let rejected: u64 = snapshot.finding.incomplete +| snapshot.finding.expired;
+            let selected: bool8 = ready && references(workspace, answers, @snapshot.finding.live, snapshot.finding.candidates, 0) && references(
+                workspace,
+                answers,
+                @snapshot.finding.rejected,
+                rejected,
+                0
+            ) && udp_payloads(workspace, @snapshot.flight);
+            match {
+                !ready -> 9,
+                !selected -> 4,
+                _ -> 0
+            }
+        }
+    };
+    transition {
+        result != 0 || number >= work.tally.quic.connections || number >= 32768 -> result,
+        _ -> select_attempts(workspace, answers, work, number + 1)
+    }
+}
+
 public machine write(
     workspace: @mutable Workspace,
     history: @|rows|::History,
     source: @mutable |input|::Source,
     file: |fs|::File,
-    services: @[|observation|::Workspace]
+    services: @[|observation|::Workspace],
+    attempts: @[|quic|::Workspace]
 ) -> i32
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
-    let ready: bool8 = history.answers.omitted == 0 && history.answers.evicted == 0 && history.flows.limited == 0 && collect(workspace, history, 0);
-    let additional: i32 = match ready && services.length == 1 {
-        true -> application(workspace, history, @services[0], 0),
-        false -> 0
+    let ready: bool8 = history.answers.omitted == 0 && history.answers.evicted == 0 && history.flows.limited == 0 && history.omitted_references == 0
+        && collect(workspace, history, 0);
+    let additional: i32 = match {
+        ready && services.length == 1 -> application(workspace, history, @services[0], 0),
+        ready && attempts.length == 1 -> select_attempts(workspace, @history.answers, @attempts[0], 0),
+        _ -> 0
     };
     let rewound: bool8 = ready && additional == 0 && |input|::rewind(source);
     transition {

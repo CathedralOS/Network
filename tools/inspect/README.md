@@ -67,6 +67,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Export a complete TCP direction from a file | `--follow FIRST --large --raw-a` or `--raw-b` | [Large transfers](guides/tcp.md#large-transfers) |
 | Query events in a large or reordered TCP conversation | `--follow FIRST --large --decode NAME` | [Replay a complete flow](guides/events.md#replay-a-complete-flow) |
 | Read messages in one TCP conversation | `--follow FIRST --full` with a protocol | [Application records](guides/applications.md) |
+| Save DNS and the opening QUIC datagrams | `--joins --quic PORT --capture` | [First flight](guides/quic.md#save-the-first-flight) |
 | Compare QUIC attempts with preceding DNS answers | `--joins --quic PORT` | [DNS and QUIC](guides/quic.md#compare-previous-dns-answers) |
 | Match QUIC Initials, responses and Handshakes on a UDP service | `--decode quic PORT [--attempts]` | [QUIC attempts](guides/quic.md) |
 | Query HTTP, TLS, DNS, MQTT or WebSocket across conversations | `--decode NAME PORT` | [Stream events](guides/events.md) |
@@ -130,7 +131,7 @@ predicate, use [`--decode web PORT[,PORT] --decoded --max-bytes B --where EXPR`]
 | 5 | Malformed, incomplete or unsupported capture |
 | 6 | Export failed, including an output line over 16384 bytes |
 | 8 | No observed TCP conversation starts at the given packet number |
-| 9 | Requested TCP data or application evidence lacks a complete, consistent stream |
+| 9 | Requested TCP data, application evidence or QUIC first flight is incomplete or disputed |
 | 10 | Unsupported, malformed or incomplete HTTP exchange or object stream |
 | 11 | Requested object absent or no complete response matched the filter |
 | 15 | Compressed output requested from the build without a decoder |

@@ -46,8 +46,9 @@ public machine run(
             match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
                 |fs|::OpenResult::Ok { file } -> {
                     match format {
-                        |view|::JoinOutput::Quic { port } -> blocks? datagrams(file, predicate, port, columns, false),
-                        |view|::JoinOutput::QuicLatency { port } -> blocks? datagrams(file, predicate, port, columns, true),
+                        |view|::JoinOutput::Quic { port } -> blocks? datagrams(file, predicate, port, columns, format),
+                        |view|::JoinOutput::QuicCapture { port } -> blocks? datagrams(file, predicate, port, columns, format),
+                        |view|::JoinOutput::QuicLatency { port } -> blocks? datagrams(file, predicate, port, columns, format),
                         |view|::JoinOutput::Tls { port } -> blocks? service(file, predicate, port, format, columns),
                         |view|::JoinOutput::TlsLatency { port } -> blocks? service(file, predicate, port, format, columns),
                         |view|::JoinOutput::TlsCapture { port } -> blocks? service(file, predicate, port, format, columns),
@@ -107,7 +108,7 @@ machine datagrams(
     predicate: @|query|::Program,
     port: u16,
     columns: |projection|::Columns,
-    latency: bool8
+    format: |view|::JoinOutput
 ) -> i32
     blocks?
 {
@@ -123,8 +124,9 @@ machine datagrams(
                 true -> {
                     attempts[0].port = port;
                     attempts[0].columns = columns;
-                    attempts[0].latency = latency;
-                    blocks? quic_scan(file, predicate, attempts)
+                    attempts[0].latency = format in |view|::JoinOutput::QuicLatency;
+                    mutable empty: [|observation|::Workspace; 0];
+                    blocks? scan_file(file, predicate, format, @mutable empty[..], attempts)
                 },
                 false -> {
                     _ = blocks? |fs|::Filesystem::close(file);
@@ -138,28 +140,6 @@ machine datagrams(
     code
 }
 
-machine quic_scan(
-    file: |fs|::File,
-    predicate: @|query|::Program,
-    attempts: @mutable [|quic|::Workspace]
-) -> i32
-    blocks?
-    reaches |io|::StandardOutput + |files|::FilesystemContentRead
-{
-    mutable history: |rows|::History;
-    mutable source: |input|::Source;
-    mutable chunks: [|file_checks|::Chunk; 0];
-    mutable empty: [|observation|::Workspace; 0];
-    let status: i32 = blocks? scan(file, @mutable history, @mutable source, @mutable chunks[..], predicate, @mutable empty[..], attempts, 1);
-    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
-    transition {
-        !(closed in |fs|::UnitResult::Ok) -> 3,
-        status != 0 -> status,
-        attempts.length != 1 -> 4,
-        _ -> |quic_report|::finish(@history, @attempts[0])
-    }
-}
-
 machine process(
     file: |fs|::File,
     predicate: @|query|::Program,
@@ -168,19 +148,33 @@ machine process(
 ) -> i32
     blocks?
 {
+    mutable attempts: [|quic|::Workspace; 0];
+    blocks? scan_file(file, predicate, format, services, @mutable attempts[..])
+}
+
+machine scan_file(
+    file: |fs|::File,
+    predicate: @|query|::Program,
+    format: |view|::JoinOutput,
+    services: @mutable [|observation|::Workspace],
+    attempts: @mutable [|quic|::Workspace]
+) -> i32
+    blocks?
+{
     mutable history: |rows|::History;
     mutable source: |input|::Source;
     mutable empty: [|file_checks|::Chunk; 0];
-    mutable attempts: [|quic|::Workspace; 0];
-    let capture: bool8 = format == |view|::JoinOutput::Capture || (format in |view|::JoinOutput::TlsCapture) || (format in |view|::JoinOutput::HttpCapture);
+    let capture: bool8 = format == |view|::JoinOutput::Capture || (format in |view|::JoinOutput::TlsCapture) || (format in |view|::JoinOutput::HttpCapture)
+        || (format in |view|::JoinOutput::QuicCapture);
     let status: i32 = match capture {
-        true -> blocks? collect(file, @mutable history, @mutable source, predicate, services),
-        false -> blocks? scan(file, @mutable history, @mutable source, @mutable empty[..], predicate, services, @mutable attempts[..], 1)
+        true -> blocks? collect(file, @mutable history, @mutable source, predicate, services, attempts),
+        false -> blocks? scan(file, @mutable history, @mutable source, @mutable empty[..], predicate, services, attempts, 1)
     };
     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
     transition {
         !(closed in |fs|::UnitResult::Ok) -> 3,
         capture || status != 0 -> status,
+        attempts.length == 1 -> |quic_report|::finish(@history, @attempts[0]),
         (format in |view|::JoinOutput::HttpLatency) || (format in |view|::JoinOutput::TlsLatency) -> |phases|::finish(@history, services),
         _ -> |rows|::finish(@history, format == |view|::JoinOutput::Protobuf, services)
     }
@@ -191,7 +185,8 @@ machine collect(
     history: @mutable |rows|::History,
     source: @mutable |input|::Source,
     predicate: @|query|::Program,
-    services: @mutable [|observation|::Workspace]
+    services: @mutable [|observation|::Workspace],
+    attempts: @mutable [|quic|::Workspace]
 ) -> i32
     blocks?
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
@@ -202,7 +197,7 @@ machine collect(
             mutable plan: |pages|::PageBuffer<|packets|::Workspace> = move storage;
             let slots: @mutable [|packets|::Workspace] = |pages|::as_mut_slice::<|packets|::Workspace>(@mutable plan);
             let result: i32 = match slots.length == 1 {
-                true -> blocks? checked(file, history, source, @mutable slots[0], predicate, services),
+                true -> blocks? checked(file, history, source, @mutable slots[0], predicate, services, attempts),
                 false -> 4
             };
             |pages|::release_plain::<|packets|::Workspace>(move plan);
@@ -218,16 +213,16 @@ machine checked(
     source: @mutable |input|::Source,
     workspace: @mutable |packets|::Workspace,
     predicate: @|query|::Program,
-    services: @mutable [|observation|::Workspace]
+    services: @mutable [|observation|::Workspace],
+    attempts: @mutable [|quic|::Workspace]
 ) -> i32
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
-    mutable attempts: [|quic|::Workspace; 0];
-    let first: i32 = blocks? scan(file, history, source, @mutable workspace.checks[..], predicate, services, @mutable attempts[..], 1);
+    let first: i32 = blocks? scan(file, history, source, @mutable workspace.checks[..], predicate, services, attempts, 1);
     transition {
         first != 0 -> first,
-        _ -> blocks? |packets|::write(workspace, history, source, file, services)
+        _ -> blocks? |packets|::write(workspace, history, source, file, services, attempts)
     }
 }
 
