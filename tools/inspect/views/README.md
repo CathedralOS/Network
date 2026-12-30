@@ -13,6 +13,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--tcp` or `--decode tcp PORT` | [Allocate per-conversation histories](events.omg) | [Segment fields](events/tcp.omg) from [sequence and window evidence](../../../analysis/tcp/sequence.omg) |
 | `--interval SECONDS --sum FIELD,...` | [Read numeric occurrences](../../../analysis/query/numbers.omg) | [Render shared measures](measures.omg) on [each clock](../../../analysis/statistics/measures.omg) |
 | Event `--capture` or `--capture-names` | `stream` in [events.omg](events.omg) asks for metadata as well as packets | [Forward selected records](events/capture.omg) with the ordinary [subset policy](capture.omg) |
+| Event `--capture-flows` | [Mark matching conversation slots](events/flows.omg) | [Verify reads](../file_checks.omg) before replay through the same [capture writer](events/capture.omg) |
 | Event `--interval` | Count [matching events on each packet](events.omg) | [Completed event and packet bins](events/interval.omg) |
 | `--conversations --protobuf` | [Select complete conversations](conversations.omg) | [Bounded encoder](protobuf.omg) and [external schema](../conversations.proto) |
 | `--latency` | Select [stream responses and ACKs](events/latency.omg) or [UDP replies](dns_latency.omg) | [Histogram output](latency.omg) and [observed percentile bounds](../../../analysis/statistics/latency.omg) |

@@ -9,13 +9,14 @@ Use [input.omg](../input.omg) to trace file offsets and read decisions. Check ca
 - [Comparing two captures](#comparing-two-captures)
 - [Filtered capture output](#filtered-capture-output)
 - [Save packets that complete matching events](#save-packets-that-complete-matching-events)
+- [Save whole flows matching an event](#save-whole-flows-matching-an-event)
 - [Inspector stack checks](#inspector-stack-checks)
 
 ## Streaming larger captures
 
 The inspector reads sequentially and retains a 1 MiB window. Each classic packet including its 16-byte header or each complete PCAPNG block must fit. Header, payload and block trailer splits across reads are handled by retaining an incomplete suffix. Previously emitted records are discarded. Positions, packet numbering, predicates, section boundaries and interface clocks survive refills. The packet dissector has a separate 262,144-byte frame budget and can report `limit`.
 
-On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe. The input must reach EOF for successful completion. The [streaming benchmark](../../../tests/benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
+On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe for single-pass commands. [Whole-flow export](#save-whole-flows-matching-an-event) requires a seekable file. The input must reach EOF for successful completion. The [streaming benchmark](../../../tests/benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
 
 ## Capture metadata
 
@@ -180,15 +181,62 @@ includes only packets that complete selected events. The writer does
 not add contributing segments of a split message, earlier IP fragments,
 requests for selected responses or handshake dependencies. A standalone
 subset can therefore lose the context needed to decode the same event.
-For a complete conversation use a [flow predicate](filters.md#select-packets-by-conversation)
-on the original file with ordinary `--capture`. Verify the resulting
-subset before relying on it.
+To retain the conversation, [save whole flows](#save-whole-flows-matching-an-event)
+or use a [flow predicate](filters.md#select-packets-by-conversation)
+with ordinary `--capture`.
 
 Both modes follow the [metadata policy](#filtered-capture-output).
 Specify `--capture-names` in place of `--capture` only when the output
 may include **all** retained address annotations, even in sections with
 no matching packet. Binary selection requires capture order. It cannot
 be combined with replay, interval or tabular output.
+
+## Save whole flows matching an event
+
+Use `--capture-flows` to keep both directions of each TCP connection
+with a matching event. Start with the same DNS ID as above. Confirm
+that all nine packets survive, including the handshake and the other
+query's response.
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --capture-flows --where 'dns.id=45057 && frame.number=4' >build/dns-flow.pcap
+tshark -n -r build/dns-flow.pcap -T fields -e frame.number -e tcp.stream -e dns.id
+build/inspect/inspect tests/differential/joins.pcap --tcp --capture-flows --flows 8 --where 'tcp.stream=7 && frame.number=18' >build/ipv6-flow.pcap
+```
+
+The IPv6 example selects the reply at packet 18 and writes original
+packets 17 through 19. The selector uses the input's packet numbers,
+stream IDs and conversation boundaries. It can distinguish interfaces,
+VLANs, sections and observed tuple reuse. Opening the subset assigns
+new packet numbers and stream IDs. A flow with several matches still
+appears once, in capture order. Omitting `--where` selects every TCP flow
+with at least one event for the chosen decoder.
+
+**The output may contain unrelated private data.** Each selected flow
+includes all its recognized packets, even ones which failed the filter,
+including pure ACKs, retransmissions and later traffic. The usual
+[metadata policy](#filtered-capture-output) applies. Name tables and
+standalone secrets are dropped. A capture gap, an unrecognized IP
+fragment or a truncated header can prevent identification of a packet.
+This command neither reconstructs missing bytes nor follows other
+connections. Inspect the ordinary event summary first to check sender
+gaps or decoding failures.
+
+Use a stable seekable file and a separate output path. Two scans use
+the same open descriptor. The first records matching slots plus a
+SHA-256 digest for each read. The second checks each read before parsing
+and writing. This mode reserves another 3,276,800 bytes for a bit per
+possible flow and 65,536 read checks. Each read fills the remaining
+space in a 1 MiB window, so the exact file limit depends on record
+boundaries. The normal flow and decoder limits apply. Only the TCP
+profile accepts [`--flows`](filters.md#size-the-flow-index).
+
+Check the process exit code before using a subset. A pipe fails with
+code 3. Exhausting a flow, read-check or decoder budget on the first
+scan fails with code 4 before any header is written. A changed read or
+EOF during replay fails with code 18 and may leave a verified prefix.
+Checks cover the bytes observed on the two scans. They do not lock the
+file or detect changes made after a window was verified.
 
 ## Inspector stack checks
 

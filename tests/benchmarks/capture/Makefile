@@ -286,6 +286,22 @@ long-sse: programs
 	  '.[-2].scanned==519 and .[-2].events==32768 and .[-2].packets==256 and .[-2].captured=="8398848" and .[-2].original=="8398848" and .[-1].selected==32768 and .[-2].measures[0].sum=="7733248" and all(.[:-2][]; .events==128*.packets and .events*236==(.measures[0].sum|tonumber))'
 	ulimit -s 6144; $(INSPECT) build/bulk-sse.pcap --decode sse 80 --capture --where 'sse.number=32768' | \
 	  cmp - <($(INSPECT) build/bulk-sse.pcap --capture --where 'frame.number=515')
+	ulimit -s 6144; $(INSPECT) build/bulk-sse.pcap --decode sse 80 --capture-flows --where 'sse.number=32768' | cmp - build/bulk-sse.pcap
+	# Mutate a private copy only after replay begins. The blocked pipe keeps
+	# the last chunk unread. Require a verified prefix and an explicit error.
+	@dir=$$(mktemp -d build/flow-change.XXXXXXXX); \
+	  capture="$$dir/changing.pcap"; cp build/bulk-sse.pcap "$$capture"; \
+	  length=$$(stat -c%s "$$capture"); last=$$(tail -c1 "$$capture" | od -An -tu1); \
+	  set +e; $(INSPECT) "$$capture" --tcp --capture-flows --where 'frame.number=1' 2>"$$dir/errors" | { \
+	    head -c24 >"$$dir/header"; \
+	    if ((last)); then printf '\000'; else printf '\001'; fi | dd of="$$capture" bs=1 seek=$$((length-1)) conv=notrunc status=none; \
+	    cat >"$$dir/tail"; \
+	  }; results=("$${PIPESTATUS[@]}"); set -e; \
+	  test "$${results[0]}" = 18; test "$${results[1]}" = 0; grep -q 'capture changed' "$$dir/errors"; \
+	  test $$(stat -c%s "$$capture") = "$$length"; \
+	  prefix=$$((24+$$(stat -c%s "$$dir/tail"))); test "$$prefix" -gt 24; test "$$prefix" -lt "$$length"; \
+	  cat "$$dir/header" "$$dir/tail" | cmp -n "$$prefix" - build/bulk-sse.pcap; \
+	  rm "$$dir/"{changing.pcap,errors,header,tail}; rmdir "$$dir"
 
 .PHONY: long-http
 long-http: programs

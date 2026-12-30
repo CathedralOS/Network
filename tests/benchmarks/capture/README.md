@@ -151,6 +151,13 @@ offset, type, ID, length and retry hint in both capture-wide and
 single-flow modes with a 6,144 KiB stack. A final partial record
 must appear only in the discarded tail count.
 
+The last event selects packet 515 in completion mode and the original
+file byte for byte with `--capture-flows`. In a separate replay the
+test reads only the header from a pipe, changes the last byte in a
+private copy of the input and then drains the pipe. This puts the
+change after the first scan and before the final read. Expect status
+18 and a proper prefix of the original capture, byte for byte.
+
 Run `make -f tests/benchmarks/capture/Makefile long-http` with jq,
 TShark and editcap. The [generator](http.omg) emits two GETs and two
 responses on a single connection. The first response carries a
