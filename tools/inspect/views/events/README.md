@@ -101,10 +101,16 @@ these separate failure paths.
 
 ## Add an event field
 
-Give the slot a name in [stream_fields.omg](../../../../analysis/query/stream_fields.omg).
-Update the name, profile range and literal type in
-[observed.omg](../../../../analysis/query/observed.omg). Populate it in the
-adapter's `fields` only when observed. A measured zero differs from a missing
+Declare a unique `u16` constant in [stream_fields.omg](../../../../analysis/query/stream_fields.omg)
+and increment `ADDITIONAL`. Register the constant in ascending ID order
+in `additional_id` in [event_schema.omg](../../../../analysis/query/event_schema.omg).
+Define the spelling in `name`, profile in `family` and relevant type
+(`flag` or `duration` and `duration_id`). Reference the constant and
+`name(id)` wherever possible. Keep the original byte fields in
+[observed.omg](../../../../analysis/query/observed.omg) unchanged.
+Call `schema.set` in the adapter only when observed. See the
+[query API](../../../../analysis/query/README.md#stream-field-ids-and-migration)
+for byte caller compatibility. A measured zero differs from a missing
 field. Keep private strings behind explicit predicates or projections.
 Add a [query test](../../../../analysis/query/tests.omg), an
 [adapter test](../../tests.omg) and a [capture comparison](../../../../tests/differential/events.mk).
