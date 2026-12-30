@@ -76,7 +76,7 @@ make -f tests/peers/Makefile
 | `make -f tests/url_interop/Makefile` | [Offline WPT fixtures](../tests/url_interop/) compare browser URLs, redirects and IDNA, including explicit stricter refusals. |
 | `make idna psl` | IDNA normalization and public suffix policy use native providers. |
 | `make -f tests/https/Makefile` | nghttpd and OpenSSL check ALPN, HTTP versions, wrong trust or name, gzip, cancellation and concurrent transfers. |
-| `make -f tests/streaming/Makefile` | nginx, OpenSSL and nghttpd check 1,048,583-byte incremental POST and PUT, stalled upload backpressure, gzip, Brotli, deflate, read deadlines and consumer cancellation. Uses brotli and pigz. |
+| `make -f tests/streaming/Makefile` | nginx, OpenSSL and nghttpd check 1,048,583-byte incremental POST and PUT, stalled upload backpressure, gzip, Brotli, deflate, Zstandard over HTTP/1.1 and HTTP/2, read deadlines and consumer cancellation. Uses brotli, zstd and pigz. |
 | `make -f tests/proxy/Makefile trace` | [Ordered proxy pages](../tests/proxy/pages.omg) and single GETs through tinyproxy to nginx. Compare both logs, all ten TCP connects and closes, plaintext CONNECT headers and selected cookie delivery. |
 | `make -f tests/proxy/Makefile document` | Five more CONNECTs cover [linked resources](../tests/proxy/discovery.omg), credentials, refusal of a foreign tail before any child, cancellation and a closed tunnel. |
 | `make -f tests/http_retry/Makefile trace` | nginx checks single-attempt requests on 421 across buffered, batched, POST and WSS paths and enforces read limits for slow 401 and 407 bodies. socat verifies no duplicate CONNECT on a persistent proxy connection. |
@@ -122,7 +122,7 @@ Use trusted dependencies and keep the test peers isolated.
   Use `streams` with a debug build of nginx for independent connection
   and stream IDs on the page and its eight discovered resources, and
   on [ordered navigations](../tests/http3_browser/ordered.omg) including GOAWAY.
-  gzip, brotli and pigz supply compressed and malformed representations.
+  gzip, brotli, zstd and pigz supply compressed and malformed representations.
   Run `make -f tests/cors/Makefile quic` separately for preflight,
   reuse, binary PUT, sharing before decoding and 105 matching UDP binds and closes.
 - [HTTP/3](../hosted/http3/) uses a pinned quiche build and independent

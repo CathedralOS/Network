@@ -219,7 +219,7 @@ remain unprivileged.
 
 ## Content decoding
 
-The browser asks for `gzip, deflate, br` and accepts an unencoded body
+The browser asks for `gzip, deflate, br, zstd` and accepts an unencoded body
 or one complete stream in one of those formats. Deflate requires a
 zlib wrapper. Stacked and duplicate Content-Encoding fields, unsupported
 formats, malformed input, incomplete streams and trailing bytes fail
@@ -228,7 +228,8 @@ closed. There is no fallback to the coded body.
 The QUIC provider checks Content-Length on the encoded representation.
 For buffered pages the [HTTP decoder](../http/representation.omg)
 consumes it in 2048-byte windows and writes to a separate bounded buffer.
-This uses GIO, GLib and libbrotlidec. The browser publishes only decoded
+This uses GIO, GLib, libbrotlidec and libzstd. A zstd response must use
+one standard frame with at most 8 MiB of history. The browser publishes only decoded
 bytes and reports their length. An output budget failure can return
 navigation LIMIT with transport OK. The timeout covers the transport.
 The final local decode uses byte limits, with no interruptible callback.
@@ -408,7 +409,7 @@ or the group fails.
 
 Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
-and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
+and OpenSSL, gzip, brotli, zstd and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
 host, Alt-Used, cookies and paths. It checks 137 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
@@ -466,7 +467,7 @@ response and a malformed coded page produce no child requests.
 
 The [coding cases](../../tests/http3_browser/content.omg) verify a
 64 KiB decoded gzip response with a 512-byte wire allowance, multi-window
-Brotli and deflate on the same connection, independent input/output
+Brotli, Zstandard and deflate on the same connection, independent input/output
 limit failures, trailing, truncated and duplicate codings. A lower-level
 exchange verifies that ordinary HTTP/3 clients send no new negotiation
 field.
