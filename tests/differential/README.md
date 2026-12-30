@@ -706,6 +706,12 @@ Replace one ALPN byte in the service-binding fixture and verify TShark's
 updated protocol list. The inspector detects a byte difference with no
 numeric field or layer change.
 
+## RESP2 over TCP
+
+[The Redis comparison](resp/) checks a split command, pipelined replies,
+binary values and nested arrays against TShark and real peer bytes.
+Run `make -f tests/differential/Makefile resp`.
+
 ## MQTT over TCP
 
 [mqtt.pcap](mqtt.pcap) contains one complete synthetic client connection

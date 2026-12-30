@@ -50,6 +50,12 @@ rebuilds the same slots without running event adapters a second time.
 its bytes can reach the writer. [Differential checks](../../../../tests/differential/flow-capture.mk)
 exercise tuple reuse and repeated interfaces.
 
+The [RESP2 adapter](resp.omg) binds the [TCP extension](../../../../analysis/dissector/tcp.md)
+to its own per-direction parser and the shared reporting profile.
+Transport checks happen before the [pure decoder](../../../../analysis/resp/)
+sees a contiguous slice. Local field codes become [query fields](../../../../analysis/query/event_schema.omg)
+only for complete messages. See [one split command and its completion packet](../../guides/resp.md#find-the-message-boundaries).
+
 The [QUIC adapter](quic.omg) selects UDP on one service port.
 It passes each long header to the flow's [attempt history](../../../../analysis/quic/connection.omg)
 and emits the observations in wire order. Use the [clear-header comparison](../../../../tests/differential/quic-flight.mk)

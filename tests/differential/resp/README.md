@@ -1,5 +1,24 @@
 # Redis interoperability
 
+## Replay the checked recording
+
+Run `make inspect` and `make -f tests/differential/Makefile resp`.
+[The recording](redis.pcap.gz) contains 22 local packets from the lab
+below with Redis 8.0.2 and zero reported drops. The
+[offline check](check.mk) rejects traffic outside its address and port
+scope. TShark decodes RESP independently. Compare complete command
+arrays and binary argument lengths, then compare all reply bytes and
+token counts per server frame. A partial array can appear in TShark on
+both the first frame and the reassembled frame. Only the latter has a
+complete bulk argument in this example.
+
+[Additional generated segments](negative.awk) check a verified repeat,
+a conflicting repeat, missing bytes, partial input, malformed arrays,
+RESP3, reset and a size beyond the decoder budget. See the
+[inspector guide](../../../tools/inspect/guides/resp.md) for examples.
+
+## Record a fresh session
+
 Run `make -f tests/differential/resp/Makefile live` at the repository root
 on Linux with Omega, Redis Server, redis-cli, libpcap, iproute2, jq,
 Bash and unprivileged user and network namespaces.
