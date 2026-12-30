@@ -109,3 +109,9 @@ layout check with 1043 package edges, both 120-entry gate checks, 31
 adapter tests and 12 socket tests. The isolated peers used nginx 1.26.3,
 dnsmasq 2.91 and TShark 4.4.19 with the [same kernel and grants](../cathedral/)
 as the default entry.
+
+The 351600-byte x86-64 guest ELF ran in all five modes with the
+returns and connection counts above. nginx observed exactly the expected
+requests. TShark validated all IPv4, UDP and TCP checksums and identified
+both Content-Type fields on the duplicate response. The inspector
+extracted all nine served bodies byte-for-byte, including refused input.
