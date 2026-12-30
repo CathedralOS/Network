@@ -340,3 +340,20 @@ all applicable findings before display selection. Each carries a numbered
 code and severity. Keep the observations alongside it for the packet
 references, coverage counts, timing and options. This function has no
 history of its own. See [the inspector workflow](../../tools/inspect/guides/tcp.md#diagnose-tcp-conversations).
+
+## Select packets referenced by a segment
+
+Call [collect](links.omg) with the four observations for a selected
+packet. The numbered `Links` record can be exported independently.
+Field 1 is the current frame. Fields 2 through 7 are direct references
+in [schema order](../../tests/schema/segments.omg). Zero means absent.
+Use capture-wide packet IDs starting at one, including across interfaces.
+
+Supply a zeroed `Directory` and zeroed `Page` slice to `include`.
+Each nonempty group of 65,536 packet numbers consumes one 8 KiB page.
+The input limit is 2^32 packets. Unknown, forward and over-budget
+selections fail closed. A missing optional reference simply contributes
+no packet. Once `failed` is true, discard the set. After a successful
+scan, keep the same storage and call `selected` in original capture order.
+See [the inspector](../../tools/inspect/guides/captures.md#save-direct-tcp-references)
+for the checked two-pass use of this API.

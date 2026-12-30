@@ -201,6 +201,13 @@ to check method and final status for interleaved GET, POST and PUT
 requests with 103, 404, DATA and resets before and after final headers.
 The checks also verify that predicates cannot expose query strings.
 
+The [HTTP/2 exchange comparison](http2-capture.mk) reconstructs the
+packet list for the second interleaved transfer from TShark frame
+and reassembly observations. It compares all 83 records byte for byte
+with editcap. Separate fixtures cover split request and reply blocks,
+bidirectional DATA, resets, shared packets, PCAPNG comments, missing
+payload and bounded history.
+
 The two-record TCP options fixture uses IPv4, negotiated-option examples
 and raw SACK sequence coordinates. It is independently byte-authored
 with checksums checked against TShark. The reference disables relative
@@ -943,6 +950,37 @@ The included capture used nghttp2 1.64.0 with `nghttp -w 12 --no-dep`
 and zero reported drops. A second run can change packet boundaries,
 stream scheduling and timestamps. Compare the newly observed counts
 to TShark on that same file. Keep fresh files under `build/differential`.
+
+### Reused HTTP/2 connection with uploads
+
+Run `make -f tests/differential/http2-upload.mk` to compare the
+[loopback capture](http2-upload.pcap.gz) with TShark. Curl 8.14.1 used
+one cleartext HTTP/2 connection to nghttpd 1.64.0 on port 38084. The
+server echoed a 24,209-byte POST followed by a 49,301-byte PUT. HEAD
+returned no body and GET received a 404. The capture contains only
+fixture values and no credentials. The recorder reported zero drops.
+
+The [test](http2-upload.mk) compares all four request and response
+links in capture order and in file-backed replay. For each method,
+editcap copies the packet set identified by TShark, including segments
+of a split DATA frame. Compare those bytes to `--capture-exchanges`
+and compare `--object` bytes with the TShark reassembled uploads and
+replies. Test query strings remain absent from displayed paths.
+
+For a fresh run use Linux with user and network namespaces, iproute2,
+libpcap, curl with HTTP/2, and nghttpd with `--echo-upload`.
+
+```sh
+make inspect
+make -f tools/capture/Makefile build
+make -f tests/differential/http2-upload.mk live
+```
+
+The target creates an isolated loopback, captures only port 38084 for
+three seconds or 4,096 packets and disables curl proxy and config-file
+use. It checks one connection, zero drops and the echoed body bytes.
+If isolation or capture fails the target stops. Fresh files stay under
+`build/differential`.
 
 ## PCAPNG file dissection
 
