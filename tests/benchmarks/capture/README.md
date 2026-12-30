@@ -294,8 +294,12 @@ of that size, five more bytes and a terminating chunk. The TCP sequence
 wraps in the first response.
 
 The check compares [large HTTP export](../../../tools/inspect/guides/objects.md#large-http-transfers)
+and [transfer-filtered export](../../../tools/inspect/guides/objects.md#export-by-transfer-filter)
 against TShark's `--export-objects http` byte for byte in both PCAP
-and PCAPNG inputs with a 3,072 KiB inspector stack. Removing a packet
+and PCAPNG inputs with a 3,072 KiB inspector stack. A paused pipe
+test changes a late byte in a private copy during transfer-filtered
+output. The process must return 18 and the prefix already written
+must match the unchanged payload byte for byte. Removing a packet
 from the second body or corrupting its last CRLF must prevent even the
 first object from being emitted.
 

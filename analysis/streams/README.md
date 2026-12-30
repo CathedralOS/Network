@@ -176,7 +176,10 @@ connection and the length of its response bytes. The selector compares
 method, status, body size and exchange identity, then checks every part
 range. A zero result rejects missing, duplicate or inconsistent evidence.
 For HTTP/2 the exchange identity is the stream ID. It can differ from
-the ordinal. See [direct export](../../tools/inspect/guides/objects.md#export-by-transfer-filter).
+the ordinal. For an external HTTP/2 catalog use `external_number` with
+the unpadded DATA spans for that stream only. It checks up to 65,536
+ordered parts, their summed size and the end of the last part before
+authorizing the first byte. See [direct export](../../tools/inspect/guides/objects.md#export-by-transfer-filter).
 
 For [larger HTTP/1.1 transfers](../../tools/inspect/guides/objects.md#large-http-transfers),
 use [object_windows.omg](object_windows.omg) after verifying both streams.

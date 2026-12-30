@@ -1,0 +1,168 @@
+// A random read must use the same bytes as the selection scan. Hold
+// one verified input chunk, even when a TCP span crosses its boundary.
+use file_checks.omg;
+use input.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/collections/slice.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+public data Capture {
+    chunks: [|file_checks|::Chunk; 65536];
+    count: u64;
+    status: i32;
+    offset: u64;
+    length: u64;
+    bytes: [u8; |input|::CAPACITY];
+}
+
+// Force a fresh verification of the entire file including EOF after
+// range comparisons and HTTP framing, just before sending any bytes.
+public machine preflight(
+    file: |fs|::File,
+    capture: @mutable Capture
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+{
+    transition {
+        capture.status != 0 -> capture.status,
+        capture.count == 0 || capture.count > 65536 -> |file_checks|::CHANGED,
+        _ -> blocks? verify_all(file, capture, 0, 0)
+    }
+}
+
+machine verify_all(
+    file: |fs|::File,
+    capture: @mutable Capture,
+    chunk_index: u64,
+    expected: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by 65536u64 -| chunk_index
+{
+    mutable extra: [u8; 1];
+    let result: i32 = match {
+        chunk_index == capture.count ->
+            match blocks? |file_checks|::fill(file, expected, @mutable extra[..], 0) {
+                |fs|::IoResult::Ok { count } ->
+                    match count == 0 {
+                        true -> 0,
+                        false -> |file_checks|::CHANGED
+                    },
+                _ -> |input|::READ_ERROR
+            },
+        chunk_index >= 65536 || capture.chunks[chunk_index].offset != expected -> |file_checks|::CHANGED,
+        _ -> blocks? load(file, capture, chunk_index)
+    };
+    transition {
+        result != 0 || chunk_index >= capture.count || chunk_index >= 65536 -> result,
+        _ -> blocks? verify_all(file, capture, chunk_index + 1, expected +| capture.length)
+    }
+}
+
+// The parser can retain partial records when it refills, so chunks
+// are contiguous but need not all have the same length.
+machine locate(
+    chunks: @[|file_checks|::Chunk],
+    offset: u64,
+    first: u64,
+    after: u64
+) -> u64
+    requires first <= after && after <= chunks.length
+    terminates by after - first
+{
+    let middle: u64 = first +| ((after - first) / 2);
+    transition {
+        first >= after || middle < first || middle >= after -> chunks.length,
+        offset < chunks[middle].offset -> locate(chunks, offset, first, middle),
+        offset >= chunks[middle].offset +| chunks[middle].length -> locate(chunks, offset, middle + 1, after),
+        _ -> middle
+    }
+}
+
+machine load(
+    file: |fs|::File,
+    capture: @mutable Capture,
+    chunk_index: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+{
+    capture.length = 0;
+    let result: i32 = match {
+        chunk_index >= capture.count || chunk_index >= 65536 -> |file_checks|::CHANGED,
+        _ -> {
+            let offset: u64 = capture.chunks[chunk_index].offset;
+            let length: u64 = capture.chunks[chunk_index].length;
+            mutable checks: |file_checks|::State = |file_checks|::State {
+                checking: true,
+                count: capture.count,
+                verified: chunk_index,
+                ..
+            };
+            let status: i32 = match {
+                length == 0 || length > |input|::CAPACITY -> |file_checks|::CHANGED,
+                _ ->
+                    match blocks? |file_checks|::fill(file, offset, @mutable capture.bytes[..length], 0) {
+                        |fs|::IoResult::Ok { count } ->
+                            match count == length {
+                                true -> |file_checks|::review(@mutable checks, @mutable capture.chunks[..], offset, @capture.bytes[..length]),
+                                false -> |file_checks|::CHANGED
+                            },
+                        _ -> |input|::READ_ERROR
+                    }
+            };
+            match status == 0 {
+                true -> {
+                    capture.offset = offset;
+                    capture.length = length;
+                },
+                false -> {}
+            };
+            status
+        }
+    };
+    result
+}
+
+public machine read(
+    file: |fs|::File,
+    capture: @mutable Capture,
+    offset: u64,
+    bytes: @mutable [u8],
+    filled: u64
+) -> bool8
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by bytes.length -| filled
+{
+    let remaining: u64 = bytes.length -| filled;
+    let cached: bool8 = offset >= capture.offset && offset -| capture.offset < capture.length;
+    let status: i32 = match {
+        capture.status != 0 || remaining == 0 || cached -> capture.status,
+        capture.count > 65536 -> |file_checks|::CHANGED,
+        _ -> {
+            let chunk_index: u64 = locate(@capture.chunks[..capture.count], offset, 0, capture.count);
+            blocks? load(file, capture, chunk_index)
+        }
+    };
+    let start: u64 = offset -| capture.offset;
+    let available: u64 = capture.length -| start;
+    let length: u64 = match available < remaining {
+        true -> available,
+        false -> remaining
+    };
+    capture.status = match {
+        status != 0 || remaining == 0 -> status,
+        offset < capture.offset || length == 0 -> |file_checks|::CHANGED,
+        !|slice|::copy_bytes_range(@capture.bytes[..], bytes, start, filled, length) -> |file_checks|::CHANGED,
+        _ -> 0
+    };
+    transition {
+        capture.status != 0 -> false,
+        filled == bytes.length -> true,
+        filled > bytes.length || length == 0 || length > bytes.length - filled -> false,
+        _ -> blocks? read(file, capture, offset +| length, bytes, filled + length)
+    }
+}

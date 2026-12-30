@@ -1,5 +1,5 @@
-// Select a single transfer, then retain only its TCP connection from
-// verified capture bytes. No output uses the original descriptor again.
+// Select a single transfer. Revisit that connection through absolute
+// capture offsets while checking every read against the first scan.
 use {network_streams}/object_selection.omg as selection;
 use {network_conversations}/listing.omg;
 use {network_conversations}/observe.omg as conversation;
@@ -9,6 +9,7 @@ use {network_query}/stream_fields.omg as field;
 use {network_query}/event_schema.omg as schema;
 use {network_query}/display.omg as query;
 use {network_tcp_observe}/export.omg as raw;
+use {network_tcp_observe}/ranges.omg;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/authority/process_authority.omg as io;
 use {system}/filesystem/filesystem.omg as fs;
@@ -16,10 +17,11 @@ use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use file_checks.omg;
 use input.omg;
-use views/objects.omg;
+use views/large/checked.omg as guarded;
+use views/large/bytes.omg as content;
+use views/large/transfer.omg;
 
 public const AMBIGUOUS: i32 = 23;
-const DIRECTION_BYTES: u64 = 1179648;
 
 public data Choice {
     requested: bool8;
@@ -52,19 +54,12 @@ public machine remember(
     saved
 }
 
-data Pair {
-    client: |raw|::Stream;
-    server: |raw|::Stream;
-    request: [u8; DIRECTION_BYTES];
-    response: [u8; DIRECTION_BYTES];
-}
-
 // The flow table has been rewound in the same way as --capture-flows.
 // Check every recorded chunk and EOF before reading from the object index.
 public machine replay(
     file: |fs|::File,
     source: @mutable |input|::Source,
-    chunks: @mutable [|file_checks|::Chunk],
+    captures: @mutable [|guarded|::Capture],
     table: @mutable |listing|::Listing,
     entries: @mutable [|listing|::Cell],
     conversations: u64,
@@ -73,16 +68,16 @@ public machine replay(
     blocks?
     reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |io|::StandardOutput
 {
-    let outcome: i32 = match |pages|::allocate_zeroed::<Pair>(1) {
+    let outcome: i32 = match |pages|::allocate_zeroed::<|ranges|::Range>(|ranges|::MAX_RANGES) {
         |pages|::ZeroedAllocation::Failed -> 4,
         |pages|::ZeroedAllocation::Ready { storage } -> {
-            mutable allocation: |pages|::PageBuffer<Pair> = move storage;
-            let pairs: @mutable [Pair] = |pages|::as_mut_slice::<Pair>(@mutable allocation);
-            let status: i32 = match pairs.length == 1 && source.checks.checking && choice.first > 0 {
+            mutable allocation: |pages|::PageBuffer<|ranges|::Range> = move storage;
+            let spans: @mutable [|ranges|::Range] = |pages|::as_mut_slice::<|ranges|::Range>(@mutable allocation);
+            let status: i32 = match captures.length == 1 && spans.length == |ranges|::MAX_RANGES && source.checks.checking && choice.first > 0 {
                 false -> 4,
-                true -> blocks? checked(file, source, chunks, table, entries, conversations, choice, @mutable pairs[0])
+                true -> blocks? checked(file, source, captures, table, entries, conversations, choice, spans)
             };
-            |pages|::release_plain::<Pair>(move allocation);
+            |pages|::release_plain::<|ranges|::Range>(move allocation);
             status
         }
     };
@@ -92,21 +87,55 @@ public machine replay(
 machine checked(
     file: |fs|::File,
     source: @mutable |input|::Source,
-    chunks: @mutable [|file_checks|::Chunk],
+    captures: @mutable [|guarded|::Capture],
     table: @mutable |listing|::Listing,
     entries: @mutable [|listing|::Cell],
     conversations: u64,
     choice: @Choice,
-    pair: @mutable Pair
+    spans: @mutable [|ranges|::Range]
 ) -> i32
     blocks?
-    reaches |files|::FilesystemContentRead + |io|::StandardOutput
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |io|::StandardOutput
 {
-    let result: i32 = blocks? scan(file, source, chunks, table, entries, choice, pair, 1);
+    mutable payload_index: |ranges|::Index;
+    let status: i32 = match captures.length == 1 {
+        false -> 4,
+        true -> {
+            captures[0].count = source.checks.count;
+            let result: i32 = blocks? scan(file, source, @mutable captures[0].chunks[..], table, entries, choice, @mutable payload_index, spans, 1);
+            let exported: i32 = match {
+                result != 0 -> result,
+                !source.checks.complete || table.count != conversations || table.limited != 0 -> |file_checks|::CHANGED,
+                _ -> blocks? verified(file, captures, @mutable payload_index, spans, choice.transfer)
+            };
+            match captures[0].status != 0 {
+                true -> captures[0].status,
+                false -> exported
+            }
+        }
+    };
+    status
+}
+
+machine verified(
+    file: |fs|::File,
+    captures: @mutable [|guarded|::Capture],
+    payload_index: @mutable |ranges|::Index,
+    spans: @mutable [|ranges|::Range],
+    chosen: |selection|::Transfer
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |io|::StandardOutput
+{
+    let checked: i32 = blocks? |content|::verify_checked(file, captures, payload_index, spans);
+    let requests: u8 = |ranges|::status(payload_index, false);
+    let responses: u8 = |ranges|::status(payload_index, true);
+    let retained: u64 = payload_index.retained;
     transition {
-        result != 0 -> result,
-        !source.checks.complete || table.count != conversations || table.limited != 0 -> |file_checks|::CHANGED,
-        _ -> emit(pair, choice.transfer)
+        checked != 0 -> checked,
+        requests == |raw|::LIMIT || responses == |raw|::LIMIT || retained > spans.length -> 4,
+        requests != |raw|::COMPLETE || responses != |raw|::COMPLETE -> 9,
+        _ -> blocks? |transfer|::emit(file, captures, @spans[..retained], payload_index, chosen)
     }
 }
 
@@ -117,7 +146,8 @@ machine scan(
     table: @mutable |listing|::Listing,
     entries: @mutable [|listing|::Cell],
     choice: @Choice,
-    pair: @mutable Pair,
+    payload_index: @mutable |ranges|::Index,
+    spans: @mutable [|ranges|::Range],
     packet_number: u64
 ) -> i32
     blocks?
@@ -130,13 +160,13 @@ machine scan(
     let status: i32 = match {
         step != |input|::PACKET -> step,
         start > stop || stop > |input|::CAPACITY -> |input|::INVALID,
-        _ -> observe(table, entries, choice, pair, packet_number, source.packet, @source.window.bytes[start..stop])
+        _ -> observe(table, entries, choice, payload_index, spans, packet_number, source.packet, @source.window.bytes[start..stop])
     };
     transition {
         status == |input|::END_OF_INPUT -> 0,
         status != 0 -> status,
         packet_number == 0xffffffffffffffff -> 4,
-        _ -> blocks? scan(file, source, chunks, table, entries, choice, pair, packet_number + 1)
+        _ -> blocks? scan(file, source, chunks, table, entries, choice, payload_index, spans, packet_number + 1)
     }
 }
 
@@ -144,7 +174,8 @@ machine observe(
     table: @mutable |listing|::Listing,
     entries: @mutable [|listing|::Cell],
     choice: @Choice,
-    pair: @mutable Pair,
+    payload_index: @mutable |ranges|::Index,
+    spans: @mutable [|ranges|::Range],
     packet_number: u64,
     record: |record|::Record,
     bytes: @[u8]
@@ -158,32 +189,10 @@ machine observe(
     let result: i32 = match {
         seen.first != choice.first -> 0,
         transport.protocol != 6 || stop < start || stop > bytes.length -> 9,
-        seen.reverse == choice.reverse -> {
-            |raw|::observe(@mutable pair.server, @mutable pair.response[..], @bytes[start..stop], transport.declared);
-            0
-        },
         _ -> {
-            |raw|::observe(@mutable pair.client, @mutable pair.request[..], @bytes[start..stop], transport.declared);
+            |ranges|::record(payload_index, spans, seen.reverse == choice.reverse, record.offset +| start, @bytes[start..stop], transport.declared);
             0
         }
     };
     result
-}
-
-machine emit(
-    pair: @Pair,
-    transfer: |selection|::Transfer
-) -> i32
-    reaches |io|::StandardOutput
-{
-    let client: u8 = |raw|::status(@pair.client);
-    let server: u8 = |raw|::status(@pair.server);
-    let requests: u64 = pair.client.extent;
-    let responses: u64 = pair.server.extent;
-    transition {
-        client == |raw|::LIMIT || server == |raw|::LIMIT -> 4,
-        client != |raw|::COMPLETE || server != |raw|::COMPLETE -> 9,
-        requests > 1048576 || responses > 1048576 -> 4,
-        _ -> |objects|::selected(@pair.request[..requests], @pair.response[..responses], transfer)
-    }
 }

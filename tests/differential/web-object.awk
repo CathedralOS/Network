@@ -18,9 +18,16 @@ BEGIN {
             sub(/verified$/, "disputed", reply)
         write_packet(1, 1, 24, reply)
     }
-    if (scenario == "limit" || scenario == "chunked" || scenario == "close" || scenario == "late-error") {
+    if (scenario == "limit") {
+        # A complete 65th exchange cannot fit the catalog.
+        for (extra = 0; extra < 64; ++extra) {
+            write_packet(1, 0, 24, request)
+            write_packet(1, 1, 24, reply)
+        }
+    }
+    if (scenario == "fixed" || scenario == "chunked" || scenario == "close" || scenario == "late-error") {
         write_packet(1, 0, 24, request)
-        if (scenario == "limit")
+        if (scenario == "fixed")
             write_packet(1, 1, 24, "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n")
         else if (scenario == "close")
             write_packet(1, 1, 24, "HTTP/1.1 200 OK\r\n\r\n")

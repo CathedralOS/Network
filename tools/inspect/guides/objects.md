@@ -53,16 +53,39 @@ returns 4. These results withhold all bytes.
 
 The [second pass](../views/events/web_object.omg) verifies the same file
 through EOF using the [flow export checks](captures.md#save-whole-flows-matching-an-event).
-A detected change returns 18. The selected TCP connection must be complete
-in both directions with no byte conflicts. The inspector retains up to
-1 MiB per direction, including request and response headers, plus a
-coverage bitmap. Both HTTP readers validate the entire selected connection
-before writing, including subsequent responses. Incomplete TCP evidence
-returns 9 and invalid HTTP returns 10. The retained catalog permits up to
-64 objects and 64 payload spans per object. Larger responses can use the
-[file-backed HTTP/1.1](#large-http-transfers) and
-[HTTP/2](#large-http2-transfers) commands below. Always check the exit
-code. An output device failure can leave a partial file.
+A detected change returns 18. Both directions of the selected TCP
+connection must be complete with no byte conflicts. The [TCP range
+index](../../../analysis/tcp/#export-with-payloads-in-external-storage)
+records file offsets rather than copies of the payload. It accepts
+up to 1,048,576 payload observations including retransmissions and
+2,147,483,647 bytes in each direction. The two [HTTP
+readers](../views/large/transfer.omg) validate the whole connection,
+including subsequent responses and every other stream, before writing.
+Incomplete TCP evidence returns 9 and invalid HTTP returns 10.
+
+The range index reserves 32 MiB of virtual memory. Its resident size
+grows with payload observations. Up to 64 requests share the connection.
+HTTP/1.1 accepts up to 64 chunks per response. HTTP/2 reserves a
+16,777,224-byte frame window and keeps up to 65,536 unpadded DATA spans
+from the chosen stream. These budgets apply on top of the conversation
+and read-check tables.
+
+For example, select the 1,310,720-byte response from a multiplexed
+nghttpd connection.
+
+```sh
+gzip -dc tests/differential/http2-peer.pcap.gz >build/peer.pcap
+build/inspect/inspect build/peer.pcap --decode web 38082 --object \
+    --where 'web.response.request_path=/alpha' >build/alpha.bin
+```
+
+A [final pass](../views/large/checked.omg) verifies all original reads
+and EOF again after framing. Random access uses a single 1 MiB cache.
+Each refill must match the original digest. Interleaved reads can repeat
+work, particularly for distant retransmissions. Use an unchanged input.
+There is no file lock. A change detected before output withholds all
+bytes. A later read or write failure can leave a verified prefix.
+Always check the exit code.
 
 ## HTTP response objects
 
