@@ -17,6 +17,7 @@ from **this checkout** without changing their implementations.
 | Follow a redirect or inspect a refused hop | [Guest redirect chains](../gallery/redirects/) include the exact request paths and independent guide progress |
 | Accept Linux clients on a private TAP | [Listening guest](../listening/) verifies concurrent streams, revocation, slot reuse and reset |
 | Wait for two resources | [Concurrent guest](../concurrent/) verifies one reply while the other socket is pending |
+| Recover from a truncated DNS answer | [One TCP retry](../resources/dns/) reuses the permitted peer and verifies the entire record before HTTP |
 | Reproduce DNS loss | [The loss lab](#drop-dns-replies) counts namespace drops, retries and socket release |
 | Consume a live stream | [EventSource guest](../events/) dispatches an event before EOF and resumes with the committed ID |
 | Start with a URL | [Optional Chromatic entry](../chromatic/) follows a redirect and scopes a cookie to the stylesheet |

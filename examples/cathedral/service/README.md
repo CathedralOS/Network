@@ -133,6 +133,13 @@ checks the delivered answer and address independently. This retry
 policy is specific to the fixed DNS request. [The generic datagram
 provider](../../../integrations/cathedral/exchange.omg) still submits once.
 
+Matched TC ends UDP. The default provider returns that reply for
+the client to reject. The [resource profile](../../resources/dns/)
+can instead select one [TCP retry](dns_stream.omg) on the same
+peer after UDP retirement. The TCP attempt inherits the deadline
+and has a separate four-second cap. The supervisor still receives
+one page and validates the address before starting either HTTP client.
+
 [Pure checks](tests.omg) cover stale, mismatched, malformed and duplicate
 input, timer boundaries, retry exhaustion and input limits. [The loss
 lab](../README.md#drop-dns-replies) drops replies outside the guest.

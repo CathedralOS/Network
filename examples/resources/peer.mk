@@ -2,7 +2,9 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
 .DEFAULT_GOAL := replay
-.PHONY: prepare verify replay
+.PHONY: prepare verify replay replay-dns inspect-capture view-dns
+NETWORK ?= $(CURDIR)
+include $(NETWORK)/examples/resources/dns/capture.mk
 
 prepare:
 	@mkdir site
@@ -30,13 +32,30 @@ define check_capture
 	    printf '\r\n'
 	}
 	hex() { od -An -tx1 -v | tr -d ' \n'; }
+	web=tcp
+	if test "$${DNS_TCP:-0}" = 1 && test "$$mode" != encoded; then
+	    $(check_dns_tcp)
+	    web=''
+	    if test "$$mode" = resources; then web='tcp && !(tcp.src_port=53 || tcp.dst_port=53)'; fi
+	else
+	    $(check_udp)
+	fi
+	if test -n "$$web"; then
+	    $(check_http)
+	fi
+endef
+
+define check_udp
 	inspect --tsv dns.id,dns.answer.a,dns.answer.aaaa.high,dns.answer.aaaa.low,udp.checksum_status --where 'dns.qname=omega.invalid' >"$$out.dns"
 	awk -F '\t' -v family="$$family" '
 	    NR==2 {question=$$2; if ($$6!=2 || $$3!="" || $$4!="" || $$5!="") bad=1}
 	    NR==3 {if ($$6!=2 || $$2!=question || (family==4 ? $$3!=167772674 : $$4!="2306139568115613696" || $$5!=2)) bad=1}
 	    END {exit bad || NR!=3}
 	' "$$out.dns"
-	inspect --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.seq,tcp.ack,tcp.checksum_status,tcp.payload,tcp.checksum,tcp.header_length,tcp.window,tcp.options.mss,tcp.options.sack_permitted --where tcp >"$$out.tcp"
+endef
+
+define check_http
+	inspect --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.seq,tcp.ack,tcp.checksum_status,tcp.payload,tcp.checksum,tcp.header_length,tcp.window,tcp.options.mss,tcp.options.sack_permitted --where "$$web" >"$$out.tcp"
 	inspect --tsv tcp.src_port --where \
 	    "tcp && !((ipv$$family.src==$$guest && ipv$$family.dst==$$peer) || (ipv$$family.src==$$peer && ipv$$family.dst==$$guest))" >"$$out.other"
 	test "$$(wc -l <"$$out.other")" = 1
@@ -127,13 +146,21 @@ define check_capture
 	fi
 endef
 
-verify:
+verify inspect-capture:
 	@mode="$$MODE"
 	family="$$IP_VERSION"
 	tool="$$NETWORK/build/inspect/inspect"
 	capture="$$mode.pcap"
 	out="$$mode/observed"
 	$(check_capture)
+	if test "$@" = inspect-capture; then exit 0; fi
+	if test "$${DNS_TCP:-0}" = 1; then
+	    if test "$$mode" = encoded; then
+	        if grep -aq 'Network DNS TCP' "$$mode.log"; then exit 1; fi
+	    else
+	        $(verify_dns_tcp)
+	    fi
+	fi
 	awk '/^Network resource cost / {
 	    if (NF!=10 || $$4>2 || seen[$$4]++ || $$5<=0 || $$6<=0 || $$7<=0) bad=1
 	    print $$4,$$5,$$6,$$7,$$8,$$9,$$10
@@ -176,7 +203,8 @@ verify:
 	echo "PASS: $$mode IPv$$family HTTP requests and independent transfer"
 
 replay:
-	@tool=build/inspect/inspect
+	@export DNS_TCP=0
+	tool=build/inspect/inspect
 	replay() {
 	    family="$$1"
 	    mode="$$2"
@@ -194,3 +222,23 @@ replay:
 	# In this refusal the Linux peer repeated SYN+ACK before data.
 	replay 6 encoded retry-6
 	test "$$(cat build/retry-6.retries)" = '0 1'
+
+replay-dns:
+	@export DNS_TCP=1
+	tool=build/inspect/inspect
+	for family in 4 6; do
+	    for mode in resources alternate truncated oversize silence encoded; do
+	        out="build/dns-$$mode-$$family"
+	        capture="$$out.pcap"
+	        gzip -cd "examples/resources/dns/$$mode-$$family.pcap.gz" >"$$capture"
+	        $(check_capture)
+	    done
+	done
+
+# Show packet-level truncation alongside reassembled questions and answers.
+# The observations in this view alone cannot establish an app's decision.
+view-dns:
+	@test -s "$${CAPTURE:?Set CAPTURE to a pcap or pcapng file}"
+	tool="$$NETWORK/build/inspect/inspect"
+	timeout 15 "$$tool" "$$CAPTURE" --tsv udp.src_port,udp.dst_port,dns.id,dns.qtype,dns.flags.truncated,udp.payload --where 'udp.port=53'
+	timeout 15 "$$tool" "$$CAPTURE" --decode dns 53 --tsv dns.id,dns.qtype,dns.flags.truncated,dns.tcp.start_packet,dns.response_to,dns.answer.a,dns.answer.aaaa.high,dns.answer.aaaa.low,dns.answer.ttl
