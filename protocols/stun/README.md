@@ -32,3 +32,18 @@ Tests isolate RFC 5769 sections 2.2 and 2.3 address vectors with their
 original IDs, adjusting outer lengths to omit authenticated attributes.
 The [independent coturn fixture](../../tests/stun/Makefile) exercises
 fingerprinted Binding requests and replies on both loopback families.
+
+## Short-term credential framing
+
+`wire.inspect_envelope` parses one request or success with a single
+full-width MESSAGE-INTEGRITY or MESSAGE-INTEGRITY-SHA256 and a mandatory
+final fingerprint. Any intervening or repeated tag is invalid. The
+request carries exactly one visible-ASCII USERNAME of 1–508 bytes.
+The parser preserves ICE priority and role attributes for observation.
+
+**This structure is unverified.** OK means only that the fields fit the
+profile. Use the [authenticated client](../../clients/stun_auth/) to
+check the message. The ordinary `wire.decode` still rejects credentialed
+messages. The two construction helpers `named_request` and
+`append_integrity` operate on intermediate bytes. Use the authenticated
+client to construct complete packets.
