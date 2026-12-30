@@ -12,7 +12,8 @@ Choose the entry point by who owns credentials.
 | --- | --- | --- |
 | Subscribe without cookies | [session.open or open_to](session.omg) validates the independent origin and destination | [Scheduler](../../clients/eventsource/schedule.omg) and [event decoder](../../protocols/sse/stream.omg) |
 | Read another origin from a page | [cross_origin.open](cross_origin.omg) binds a direct TCP or QUIC grant with credentials omitted | [Streaming CORS checks](../cors/#streaming-anonymous-responses) on every connection |
-| Subscribe over HTTP/3 | [quic.open](quic.omg) binds a page, local address and peer | [quic.publish](quic.omg) rechecks each attempt and drives the [streaming decoder](../http/streaming/reader.omg) |
+| Subscribe without cookies over HTTP/3 | [quic.open_anonymous](quic.omg) binds the canonical URL, local address and peer | [quic.publish_anonymous](quic.omg) uses an independent cursor without borrowing a page |
+| Subscribe from an active HTTP/3 page | [quic.open](quic.omg) binds a page, local address and peer | [quic.publish](quic.omg) rechecks each attempt and drives the [streaming decoder](../http/streaming/reader.omg) |
 | Subscribe from an active HTTPS page over TCP | [browser.open](browser.omg) checks the active profile and numeric route | [Shared cookie and HSTS policy](../navigation/upgrade.omg) |
 | A retry is due | [browser.step](browser.omg) or [session.step_to](session.omg) checks the grants before claiming a connection | [HTTP dispatch](../http/fetch.omg) and [stream lifetime](../http/streaming/exchange.omg) |
 | The listener declines an event | [session.consume](session.omg) cancels the scheduler | [HTTP cleanup](../http/streaming/transfer.omg) runs before the step returns |
@@ -162,6 +163,41 @@ events remain observed. Relative lifetimes start conservatively at request
 preparation so a long stream cannot extend a cookie or HSTS lifetime.
 The profile represents a first-party context only.
 
+## Subscribe independently over HTTP/3
+
+Use [quic.Anonymous](quic.omg) when a feed should keep running while
+the caller navigates or reads a different feed. Keep one private, zeroed
+subscription per feed. No page visit is needed.
+
+```omega
+mutable feed: |quic|::Anonymous;
+let accepted: bool8 = |quic|::open_anonymous(
+    @mutable feed, peer, source, partition, origin, address, ca, policy, deadline_ms
+);
+```
+
+Provide an exact canonical HTTPS URL including its path and query, a
+nonzero numeric destination grant, an explicit local IP in the same
+family, a nonzero partition and an absolute CA path. A rejected opening
+does not modify the subscription. A successful opening fixes every one
+of those choices. When an attempt is due, repeat the original grants and
+the exact path including the query.
+
+```omega
+let result: |events|::Result = blocks? |quic|::publish_anonymous::<State, record>(
+    @mutable feed, peer, source, partition, origin, path, ca, limits, @mutable state
+);
+```
+
+Each attempt opens one direct QUIC connection. The request carries no
+cookies. Neither Set-Cookie nor HSTS updates a page or later attempt.
+Redirects fail. A complete record can update Last-Event-ID for this feed
+only. A listener returning false cancels further delivery. Between
+attempts call `session.cancel` on `feed.channel`. A blocked read remains
+subject to header, idle and total deadlines. An owner requiring immediate
+cancellation while idle can run the feed in a dedicated worker and stop it.
+See the [dual-stack example](../../tests/http3/events/anonymous.omg).
+
 ## Subscribe from an HTTP/3 page
 
 Call [quic.open](quic.omg) with the active HTTP/3 browser, the original
@@ -189,7 +225,7 @@ See the [consumer](../../tests/http3/events/main.omg) and its
 [independent HTTP/3 peer](../../tests/http3/events/peer.py). On isolated
 loopbacks with the [HTTP/3 dependencies](../http3/) and aioquic, run
 `make -f tests/http3/events/Makefile`. The optional `trace` target checks
-20 UDP binds and closes across both families, the destination port
+28 UDP binds and closes across both families, the destination port
 and the absence of TCP connects.
 
 ## Read another origin from an active page
