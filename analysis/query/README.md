@@ -41,3 +41,17 @@ Import `{network_query}/predicate.omg` as `query`. Parse the expression once wit
 Names are case-sensitive and must match a registered ID. Run `inspect --fields` to enumerate IDs and names. Decimal input accepts 1–20 ASCII digits, including leading zeros, in the unsigned 64-bit range. Whitespace, signs, overflow, other bases and additional operators are invalid. The name limit is 128 bytes.
 
 Run `omega build --compare-tests --build-dir build/query analysis/query/build.omg` to exercise catalog round trips, malformed expressions, numeric boundaries, missing fields and repeated occurrences.
+
+## Flags and masks
+
+Display expressions also accept unsigned hexadecimal numbers with a
+`0x` or `0X` prefix and 1–16 digits. A single `&` tests whether any bit of
+a numeric mask is set in an occurrence. Use `&&` for logical conjunction.
+Equality and inequality on named TCP flag bits, SACK permission and IPv4
+checksum validity accept lower-case `true` and `false` as aliases for
+1 and 0. A bare flag still tests existence, including observed zero.
+
+For example, `tcp.flags.syn=true && tcp.flags.ack=false && tcp.flags & 0xc0`
+selects an opening SYN with ECE or CWR set. To require both flags, compare
+each named bit. These extensions belong to the display compiler. The
+single predicate API retains its decimal-only grammar.
