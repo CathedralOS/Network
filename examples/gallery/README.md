@@ -9,6 +9,8 @@ requests even when the image reader stops consuming TCP data.
 To compare a second visit with a cold fetch, see the
 [private cache exercise](reload/). It uses the same two channels and
 checks conditional requests against nginx on both address families.
+To trace a relative Location from its original response to the next
+GET, use the [redirect exercise](redirects/).
 
 ## Follow a request
 
