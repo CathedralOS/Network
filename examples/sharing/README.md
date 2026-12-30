@@ -1,7 +1,8 @@
 # Two applications sharing a Cathedral network device
 
 Start at [main.omg](main.omg). A supervisor resolves `omega.invalid`,
-requests `/fast` and verifies `pong`. A second application requests
+requests `/fast` and validates a short text reply or a live event stream.
+A second application requests
 `/slow` and withholds its first page acknowledgement. The applications
 have separate IPC rights, socket accounts and deadlines. Only the
 [provider](provider.omg) has the device. The fast request must finish
@@ -42,6 +43,30 @@ a 40-second clock deadline. The provider samples the guest clock once
 per round and uses timed IPC polls. It still polls the virtual device.
 This is a small fixed workload on an isolated cleartext network.
 
+## Follow the subscriber
+
+The fast client offers `text/event-stream` and `text/plain` and disables
+caching. The [consumer](consumer.omg) waits for one unambiguous MIME
+field. For plain text it verifies `pong`. For an event stream the
+[subscriber](control/subscription.omg) feeds each new body byte once
+to the [same event decoder](../events/subscription/feed.omg) used by
+the [reconnecting application](../events/). This launch grants one
+attempt. It cannot follow another URL or reconnect.
+
+The peer sends the fast HTTP response in 192-byte increments. A progress
+event with ID `first` must arrive before the response completes, while
+the other application still holds its first page. A comment spans pages
+before the message with ID `second`. The pressure case extends the
+comment past the subscriber's 256-byte budget. The observer stops after
+one event and cancels the fast socket. A second Content-Type field also
+triggers cancellation, before dispatch. A cancellation requires a
+terminal acknowledgement before the slow reader resumes.
+
+The subscriber budget counts entity bytes offered to the event decoder.
+A page can contain more. The HTTP owner still charges the entire page
+against its own limit and discards the unread suffix on cancellation.
+TCP acknowledgements count bytes received on the wire, including headers.
+
 ## Run
 
 With Network's usual compiler and the [sibling Cathedral checkout](../cathedral/),
@@ -61,6 +86,9 @@ make -C "$NETWORK" -f examples/cathedral/Makefile smoke GUEST=sharing
 
 | Boot | Slow reader | Expected supervisor return |
 | --- | --- | ---: |
+| stream | Verify the full file after the subscriber receives both events | 0 |
+| pressure | Verify the full file after the subscriber stops at byte 256 | 24 |
+| ambiguous | Verify the full file after the subscriber rejects duplicate Content-Type | 24 |
 | allowed | Resume after 3.5 seconds and verify 8192 bytes | 0 |
 | refused | Refuse DNS answer before starting HTTP or launching the reader | 12 |
 | cancelled | Send CANCEL while the page is outstanding | 18 |
@@ -73,7 +101,10 @@ the [reader](consumer.omg) interprets it to delay or stop its own
 request. The pinned nginx response starts the body within 224 bytes.
 On the QEMU link three 1440-byte segments minus this first 224-byte page
 fill the 4096-byte receive ring. TShark independently confirms zero
-window, the fast FIN, and either reopening, reset or silent teardown.
+window, fast FIN or reset, and either reopening, reset or silent teardown.
+For the two rejected subscriptions it checks the advertised media and
+length plus one fast RST+ACK at relative sequence 133. Pressure stops
+at acknowledgement 577 and ambiguous media at 385.
 For cancellation, expiry and stale counts the lab requires one RST+ACK
 on the interrupted stream at relative sequence 69 and acknowledgement
 4321. A lost caller instead releases local state immediately without
@@ -88,7 +119,9 @@ result together.
 ## Replay without QEMU
 
 The checked-in [allowed](allowed.pcap), [cancelled](cancelled.pcap)
-and [disconnected](disconnected.pcap) traces contain only the isolated
+[disconnected](disconnected.pcap), [stream](stream.pcap),
+[pressure](pressure.pcap) and [ambiguous](ambiguous.pcap) traces
+contain only the isolated
 lab exchanges. From Network's root run the following.
 
 ```bash
@@ -97,15 +130,18 @@ make -f examples/sharing/peer.mk replay
 ```
 
 The replay selects the connections by SYN source port, verifies the
-zero window before the fast FIN and exports all three fast bodies.
-Only the resumed stream can export its complete slow object. Both
-interrupted objects must fail with status 9 and no output bytes.
+zero window before the fast FIN or reset and checks each reopening.
+For both directions it compares complete exported objects byte for byte.
+An incomplete object must fail with status 9 and no output bytes.
 
-| Recording | Slow SYN | Fast SYN | Zero window | Fast client FIN | Next slow action |
+| Recording | Slow SYN | Fast SYN | Zero window | Fast client FIN or RST | Next slow action |
 | --- | ---: | ---: | ---: | ---: | --- |
 | allowed | 15 | 17 | 27 | 34 | Record 36 opens 1200 bytes and record 37 opens 2400 |
 | cancelled | 15 | 17 | 27 | 34 | Record 36 resets the stream |
 | disconnected | 14 | 16 | 26 | 33 | No reset or window update |
+| stream | 14 | 16 | 26 | 33 | Record 35 opens 1200 bytes |
+| pressure | 14 | 16 | 26 | 31 | Record 32 opens 1200 bytes |
+| ambiguous | 15 | 17 | 28 | 31 | Record 32 opens 1200 bytes |
 
 Inspect the window changes or save the successful body.
 
@@ -115,6 +151,20 @@ build/inspect/inspect examples/sharing/allowed.pcap --follow 15 --object 1 >buil
 ```
 
 ## Build and verification
+
+[Network b9f106b](https://github.com/CathedralOS/Network/commit/b9f106b8366714c072776e9e9282c38f0cc54b83)
+produced the three subscription captures and verified all nine shared
+boots with the return codes shown above. Its inspector and guest sources
+used that same commit. The guest used the Cathedral and Omega revisions
+below. The layout counted 1056 package edges. The staged platform stayed
+unchanged and all seven control tests passed on native and Psi. The
+314736-byte ELF had SHA-256
+`2284206ef0b91ac7fbf58d1c9c935e6da8fb243287917d937b8195fa24afbe79`
+and the staged manifest had SHA-256
+`4721dd68ac4328af3cb5ffe55a17bae1f02462b0037ded47247b732164a509fb`.
+The build and manifest digests were rechecked after all nine boots.
+
+### Earlier six-boot profile
 
 [Network 7847dd4](https://github.com/CathedralOS/Network/commit/7847dd49553f9213f039ff6db32c8e0987260415)
 used Cathedral `65172782ec4fe021eda8d824b36bb743a72b5d00`,

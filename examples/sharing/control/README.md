@@ -20,6 +20,17 @@ one page may be outstanding. Terminal state stays fixed and can never
 issue another page. On physical endpoint loss the provider separately
 reclaims the account without transmitting a reset.
 
+## Consume a stream
+
+[subscription.omg](subscription.omg) keeps the subscriber's status,
+delivered event count and consumed entity bytes separate from the
+provider's page counters. Call `begin` once with the validated HTTP
+status, unique media value and deadline. Pass only fresh entity bytes
+to `consume`, marking the final slice. The observer accepts at most 256
+bytes. A full budget before message completion, excess input, refusal or
+decoder failure is terminal. The caller must retire the stream. Later
+bytes cannot restart delivery.
+
 Run [the tests](tests.omg) from Network's root.
 
 ```bash

@@ -4,6 +4,7 @@ use {runtime}/ipc/main.omg as ipc;
 use {net}/channel.omg;
 use {packets}/page.omg;
 use {guest_control}/credit.omg;
+use {guest_control}/subscription.omg as events;
 use {cathedral_fetch}/runtime.omg as clock;
 use {cathedral_fetch}/client.omg;
 use {omega}/language/core/collections/slice.omg;
@@ -14,6 +15,7 @@ data Request {
     end: u64;
     response: |client|::Response;
     expected: u64;
+    observer: |events|::Observer;
 }
 
 public machine read(
@@ -58,7 +60,7 @@ machine consume(
     };
     let valid: bool8 = !(parsed in |client|::Step::Failed);
     let delayed: bool8 = valid && request.tag == 1 && request.response.pages == 1;
-    let ready: bool8 = valid && (!delayed || (blocks? hold(gate, request)));
+    let ready: bool8 = valid && (!delayed || (blocks? hold(gate, request))) && (request.tag != 2 || inspect(gate, request, parsed));
     let pending: bool8 = request.expected == 0;
     let accepted: bool8 = ready && (!pending || signal(gate, request, |credit|::ACK));
     transition {
@@ -69,6 +71,65 @@ machine consume(
         fuel <= 1 -> false,
         _ -> blocks? consume(gate, request, fuel - 1)
     }
+}
+
+// The same resource can be delivered as a plain response or a live
+// stream. Reject ambiguous media before the first event is exposed.
+machine inspect(
+    gate: @|kernel|::Gate,
+    request: @mutable Request,
+    parsed: |client|::Step
+) -> bool8 {
+    let start: u64 = request.response.body_start;
+    let end: u64 = request.response.size;
+    let result: bool8 = match {
+        start == 0 -> true,
+        start > end || end > 8448 || request.response.status != 200 -> false,
+        |client|::content_type(@request.response, "text/plain") -> true,
+        _ -> {
+            let media: |client|::Span = |client|::unique(@request.response, "content-type");
+            let ready: bool8 = request.observer.status == |events|::STREAMING || (media.start <= media.end && media.end <= 8448 && |events|::begin(
+                @mutable request.observer,
+                request.response.status,
+                @request.response.bytes[media.start..media.end],
+                |clock|::ms(|clock|::ticks(gate)),
+                |clock|::ms(request.end)
+            ));
+            let cursor: u64 = start +| request.observer.consumed;
+            let before: u64 = request.observer.delivered;
+            let completed: bool8 = parsed in |client|::Step::Complete;
+            let status: u8 = match ready && cursor <= end && end <= 8448 {
+                true -> |events|::consume(@mutable request.observer, @request.response.bytes[cursor..end], completed),
+                false ->
+                    match request.observer.status == |events|::REFUSED {
+                        true -> |events|::REFUSED,
+                        false -> |events|::FAILED
+                    }
+            };
+            match before == 0 && request.observer.delivered == 1 && !completed {
+                true -> |clock|::report(gate, "Network shared EventSource first event before completion\n"),
+                false -> {}
+            };
+            match {
+                status == |events|::REFUSED -> {
+                    |clock|::report(gate, "Network shared EventSource ambiguous media refused\n");
+                    request.expected = |credit|::CANCELLED;
+                    signal(gate, request, |credit|::CANCEL)
+                },
+                status == |events|::CAPPED && request.observer.consumed == |events|::BUDGET && request.observer.delivered == 1 -> {
+                    |clock|::report(gate, "Network shared EventSource stopped at 256 bytes\n");
+                    request.expected = |credit|::CANCELLED;
+                    signal(gate, request, |credit|::CANCEL)
+                },
+                status == |events|::COMPLETE && before == 1 -> {
+                    |clock|::report(gate, "Network shared EventSource second event verified\n");
+                    true
+                },
+                _ -> status == |events|::STREAMING && !completed
+            }
+        }
+    };
+    result
 }
 
 // Only the slow fixture consumer interprets the first body byte. This
@@ -129,10 +190,10 @@ machine verify(
     request.expected = |credit|::CLOSED;
     let start: u64 = request.response.body_start;
     let end: u64 = request.response.size;
-    let valid: bool8 = request.response.status == 200 && |client|::content_type(@request.response, "text/plain") && start <= end && end <= 8448
-        && match request.tag == 1 {
-        true -> end - start == 8192 && all_s(@request.response.bytes[start..end], 0),
-        false -> |slice|::bytes_equal(@request.response.bytes[start..end], "pong")
+    let valid: bool8 = request.response.status == 200 && start <= end && end <= 8448 && match {
+        request.tag == 1 -> |client|::content_type(@request.response, "text/plain") && end - start == 8192 && all_s(@request.response.bytes[start..end], 0),
+        request.observer.status == |events|::COMPLETE -> request.observer.consumed == end - start,
+        _ -> |client|::content_type(@request.response, "text/plain") && |slice|::bytes_equal(@request.response.bytes[start..end], "pong")
     };
     valid && (blocks? finish(gate, request))
 
