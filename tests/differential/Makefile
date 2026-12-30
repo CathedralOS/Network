@@ -209,3 +209,15 @@ compare:
 	test "$$(wc -l <$(D)/prefixes.reference)" = 6
 	timeout 10 $(INSPECT) $(D)/mixed.pcap --where 'vlan.tci in {26000..41000}' >$(D)/vlan-between
 	test ! -s $(D)/vlan-between
+	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/application.pcap -Y 'tcp.stream==1' -T fields -e frame.number -e tcp.stream -e frame.len -e frame.cap_len -e tcp.srcport -e tcp.dstport >$(D)/flow-columns.reference
+	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --tsv tcp.stream,frame.length,frame.captured,tcp.src_port,tcp.dst_port --where 'tcp.stream=1' >$(D)/flow-columns.actual
+	tail -n +2 $(D)/flow-columns.actual | diff -u $(D)/flow-columns.reference -
+	test "$$(wc -l <$(D)/flow-columns.reference)" = 6
+	jq -r '.[0] | [..|objects|select(has("dns.resp.ttl_raw"))|.["dns.resp.ttl_raw"]] | [1,length,(map(.[1])|join(",")),(map(.[2])|join(",")),.[1][1]] | @tsv' $(D)/dns-answers.pcap.raw >$(D)/ttl-spans.reference
+	timeout 10 $(INSPECT) $(D)/dns-answers.pcap --tsv 'dns.answer.ttl@count,dns.answer.ttl@offset,dns.answer.ttl@length,dns.answer.ttl[1]@offset' --where 'frame.number=1' >$(D)/ttl-spans.actual
+	tail -n +2 $(D)/ttl-spans.actual | diff -u $(D)/ttl-spans.reference -
+	printf 'packet\tdns.answer.ttl[0]\tdns.answer.ttl[2]\tdns.answer.ttl[3]\n1\t120\t600\t\n2\t\t\t\n' >$(D)/ttl-indices
+	timeout 10 $(INSPECT) $(D)/dns-answers.pcap --tsv 'dns.answer.ttl[0],dns.answer.ttl[2],dns.answer.ttl[3]' | cmp - $(D)/ttl-indices
+	jq -es 'all(.[]; (.tsv|type)=="boolean") and all(.[]|select(.id or .name=="flow.first" or .name=="frame.time_ticks"); .tsv)' $(D)/filter-catalog
+	timeout 10 $(INSPECT) tools/inspect/fixtures/section-selection.pcapng --tsv frame.section,frame.interface,frame.offset,frame.time_ticks,frame.resolution,frame.status >$(D)/section-columns
+	printf 'packet\tframe.section\tframe.interface\tframe.offset\tframe.time_ticks\tframe.resolution\tframe.status\n1\t0\t0\t60\t\t\tshort\n2\t1\t0\t200\t66051\t138\tshort\n' | cmp - $(D)/section-columns

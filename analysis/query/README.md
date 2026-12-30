@@ -63,7 +63,19 @@ IP packet. Its link type is 101 (raw IP) and it has no single file offset.
 
 ## Projection
 
-Compile a comma-separated field list with `projection.omg`'s `parse(bytes, tsv)`. A valid selection retains up to 16 registered IDs in caller order. Tabular output requires at least one known field. For JSON, an empty list selects all fields and an unknown single name selects none, preserving the original CLI behavior. Special display aliases do not introduce exported fields.
+Compile a comma-separated field list with `projection.omg`'s `parse(bytes, tsv)`. A valid selection retains up to 16 columns in caller order. For JSON, an empty list selects all fields and an unknown single name selects none, preserving the original CLI behavior. Special display aliases do not introduce wire field IDs.
+
+Tabular output requires at least one known field or frame or flow metadata
+key. Each column uses a packet ID or a nonempty `detail.key` with an
+associated display catalog position. `title` and `suffix` return canonical
+text. The optional `[N]` selects zero-based occurrence N, encoded internally
+as N+1 so zero can represent all occurrences. `@offset`, `@length` and
+`@count` select span or occurrence information. Counts apply to all
+occurrences. Metadata has no wire coordinates.
+
+Supply the same context to `display.metadata` and `display.matches_in`.
+If either `Columns.flows` or `Program.flows` is true, track flows before
+filtering and share the resulting observation. See [the inspector](../../tools/inspect/README.md#metadata-and-span-columns).
 
 ## Single predicates
 

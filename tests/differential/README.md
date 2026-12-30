@@ -311,3 +311,11 @@ port sets, frame number ranges, boolean precedence, negation and IP prefix
 sets. The first selects rows 3, 11 and 14. The second selects rows 3–8.
 A third check uses the stacked VLAN packet's TCIs, 25389 and 41248, and
 requires that the intervening range 26000–41000 match neither occurrence.
+
+## TSV coordinates and metadata
+
+Compare TCP stream IDs, packet numbers, captured and original lengths,
+and both ports on the second application flow. The three repeated TTL
+spans in the DNS answer fixture must match TShark JSON raw offsets and
+lengths. The checks also exercise zero-based occurrence selection,
+untimed records, absent fields and section-relative interface IDs.
