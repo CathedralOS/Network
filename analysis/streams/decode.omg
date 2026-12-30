@@ -6,10 +6,13 @@ use {network_http}/wire.omg as http;
 use {network_tls_records}/record.omg as tls;
 use {network_websocket}/messages.omg as ws;
 use opening.omg;
+use {network_http2}/frame.omg as h2;
+use {omega}/language/core/collections/slice.omg;
 
 public const HTTP: u8 = 1;
 public const TLS: u8 = 2;
 public const WEBSOCKET: u8 = 3;
+public const HTTP2: u8 = 4;
 
 public const READY: u8 = 1;
 public const SHORT: u8 = 2;
@@ -46,6 +49,12 @@ public data Item [copy] {
     final: bool8;
     complete: bool8;
     close_code: u16;
+    stream_id: u64;
+    flags: u8;
+    padding: u64;
+    content_start: u64;
+    content_size: u64;
+    argument: u64;
 }
 
 public data Direction {
@@ -145,7 +154,10 @@ machine decode(
     client: bool8
 ) {
     mutable stream: |ws|::Stream;
-    advance(d, b, requests, protocol, client, @mutable stream, 0, 32);
+    match protocol == HTTP2 {
+        true -> http2(d, b, client),
+        false -> advance(d, b, requests, protocol, client, @mutable stream, 0, 32)
+    };
 }
 
 machine advance(
@@ -318,5 +330,90 @@ machine frame(
         complete: e.complete,
         close_code: e.close_code,
         ..
+    }
+}
+
+machine http2(
+    d: @mutable Direction,
+    b: @[u8],
+    client: bool8
+) {
+    let preface: @[u8] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    mutable state: |h2|::State;
+    match {
+        d.boundary == UNALIGNED || d.boundary == LIMIT || d.boundary == CONFLICT -> {},
+        client && b.length < 24 -> {
+            d.status = match |slice|::bytes_equal(b, @preface[..b.length]) {
+                true -> incomplete(d.boundary),
+                false -> INVALID
+            };
+        },
+        client && !|slice|::bytes_equal(@b[..24], preface) -> {
+            d.status = INVALID;
+        },
+        _ -> {
+            d.consumed = match client {
+                true -> 24,
+                false -> 0
+            };
+            frames(d, b, client, @mutable state, 32);
+        }
+    };
+}
+
+machine frames(
+    d: @mutable Direction,
+    b: @[u8],
+    client: bool8,
+    state: @mutable |h2|::State,
+    fuel: u64
+)
+    terminates by fuel
+{
+    let pos: u64 = d.consumed;
+    let i: u64 = d.count;
+    let code: u8 = match {
+        pos >= b.length && (state.continuation != 0 || !state.settings) -> incomplete(d.boundary),
+        pos >= b.length -> d.boundary,
+        i >= 32 || fuel == 0 -> LIMIT,
+        _ -> {
+            let f: |h2|::Frame = |h2|::next(state, @b[pos..], client, 16777215);
+            match {
+                f.status == |h2|::SHORT -> incomplete(d.boundary),
+                f.status == |h2|::LIMIT -> LIMIT,
+                f.status != |h2|::OK -> INVALID,
+                _ -> {
+                    d.items[i] = Item {
+                        status: READY,
+                        protocol: HTTP2,
+                        offset: pos,
+                        length: 9 +| f.length,
+                        header: 9,
+                        payload: f.length,
+                        code: f.kind as u64,
+                        flags: f.flags,
+                        stream_id: f.stream,
+                        padding: f.padding,
+                        content_start: pos +| f.start,
+                        content_size: f.size,
+                        argument: f.value,
+                        final: f.end_stream,
+                        complete: f.end_headers,
+                        ..
+                    };
+                    d.count = i + 1;
+                    d.consumed = pos +| 9 +| f.length;
+                    0
+                }
+            }
+        }
+    };
+    d.status = match code == SHORT && d.available == 4096 {
+        true -> LIMIT,
+        false -> code
+    };
+    transition {
+        code != 0 || fuel == 0 -> {},
+        _ -> frames(d, b, client, state, fuel - 1)
     }
 }

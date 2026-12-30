@@ -1,0 +1,147 @@
+// RFC 9113 sections 4 and 6. One state per sending direction. Track
+// contiguous header blocks, never skip a gap to find a possible header.
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+public const LIMIT: u8 = 4;
+
+public data State {
+    settings: bool8;
+    continuation: u64;
+}
+
+public data Frame [copy] {
+    status: u8;
+    kind: u8;
+    flags: u8;
+    stream: u64;
+    length: u64;
+    start: u64;
+    size: u64;
+    padding: u64;
+    value: u64;
+    end_headers: bool8;
+    end_stream: bool8;
+}
+
+machine integer(
+    bytes: @[u8],
+    i: u64
+) -> u64 {
+    transition {
+        i >= bytes.length || bytes.length - i < 4 -> 0,
+        _ -> ((bytes[i] as u64) << 24) | ((bytes[i + 1] as u64) << 16) | ((bytes[i + 2] as u64) << 8) | (bytes[i + 3] as u64)
+    }
+}
+
+machine parameters(
+    bytes: @[u8],
+    i: u64,
+    client: bool8
+) -> bool8
+    requires i <= bytes.length
+    terminates by bytes.length - i
+{
+    let v: u64 = integer(bytes, i +| 2);
+    let id: u64 = match bytes.length - i >= 6 {
+        true -> (bytes[i] as u64) * 256 + (bytes[i + 1] as u64),
+        false -> 0
+    };
+    transition {
+        i == bytes.length -> true,
+        bytes.length - i < 6 -> false,
+        id == 2 && (v > 1 || (!client && v != 0)) -> false,
+        id == 4 && v > 2147483647 -> false,
+        id == 5 && (v < 16384 || v > 16777215) -> false,
+        _ -> parameters(bytes, i + 6, client)
+    }
+}
+
+// b starts at a frame header, after any client connection preface.
+public machine next(
+    s: @mutable State,
+    b: @[u8],
+    client: bool8,
+    maximum: u64
+) -> Frame {
+    mutable f: Frame;
+    f.status = match {
+        b.length < 9 -> SHORT,
+        _ -> {
+            f.length = (b[0] as u64) * 65536 + (b[1] as u64) * 256 + (b[2] as u64);
+            f.kind = b[3];
+            f.flags = b[4];
+            f.stream = integer(b, 5) & 0x7fffffff;
+            let n: u64 = f.length;
+            let k: u8 = f.kind;
+            let id: u64 = f.stream;
+            let ack: bool8 = (f.flags & 1) != 0;
+            f.end_stream = (k == 0 || k == 1) && ack;
+            f.end_headers = (k == 1 || k == 5 || k == 9) && (f.flags & 4) != 0;
+            match {
+                !s.settings && (k != 4 || ack) -> INVALID,
+                (s.continuation == 0 && k == 9) || (s.continuation != 0 && (k != 9 || id != s.continuation)) -> INVALID,
+                (k == 4 || k == 6 || k == 7) && id != 0 -> INVALID,
+                (k <= 3 || k == 5 || k == 9) && id == 0 -> INVALID,
+                (k == 2 && n != 5) || ((k == 3 || k == 8) && n != 4) || (k == 6 && n != 8) || (k == 7 && n < 8) -> INVALID,
+                k == 4 && ((ack && n != 0) || n % 6 != 0) -> INVALID,
+                k == 5 && client -> INVALID,
+                n > maximum -> LIMIT,
+                n > b.length - 9 -> SHORT,
+                _ -> payload(@mutable f, @b[9..9 + n], client)
+            }
+        }
+    };
+    match f.status == OK {
+        true -> {
+            s.settings = true;
+            s.continuation = match (f.kind == 1 || f.kind == 5 || f.kind == 9) && !f.end_headers {
+                true -> f.stream,
+                false -> 0
+            };
+        },
+        false -> {}
+    };
+    f
+}
+
+machine payload(
+    f: @mutable Frame,
+    p: @[u8],
+    client: bool8
+) -> u8 {
+    let k: u8 = f.kind;
+    let padded: bool8 = (f.flags & 8) != 0 && (k == 0 || k == 1 || k == 5);
+    let priority: bool8 = k == 2 || (k == 1 && (f.flags & 32) != 0);
+    let at: u64 = match padded {
+        true -> 1,
+        false -> 0
+    };
+    let before: u64 = match {
+        k == 5 -> at +| 4,
+        k == 1 && priority -> at +| 5,
+        _ -> at
+    };
+    f.padding = match padded && p.length > 0 {
+        true -> p[0] as u64,
+        false -> 0
+    };
+    f.start = 9 +| before;
+    f.size = p.length -| before -| f.padding;
+    let first: u64 = integer(p, at) & 0x7fffffff;
+    f.value = match {
+        k == 3 -> integer(p, 0),
+        k == 7 -> integer(p, 4),
+        k == 8 || k == 5 || priority -> first,
+        _ -> 0
+    };
+    let ok: u8 = match {
+        before +| f.padding > p.length -> INVALID,
+        priority && first == f.stream -> INVALID,
+        k == 8 && first == 0 -> INVALID,
+        k == 5 && (first == 0 || first % 2 != 0) -> INVALID,
+        k == 4 && !parameters(p, 0, client) -> INVALID,
+        _ -> OK
+    };
+    ok
+}

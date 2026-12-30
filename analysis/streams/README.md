@@ -46,3 +46,11 @@ Run `make check-analysis/streams` at the repository root. The tests exercise
 reordered segments, pipelining, interim responses, HEAD, chunked framing,
 FIN, conflicting retransmissions, HTTP refusal, WebSocket upgrades and
 masking, split TLS records and missing alignment.
+
+For known cleartext HTTP/2 with prior knowledge, use HTTP2. Validate
+the 24-byte client preface on A and read [frames](../../protocols/http2/)
+independently in both directions. The preface counts towards consumed
+bytes. Each Item reports type in code, exact stream ID, raw flags, content
+range, padding, END_STREAM in final and END_HEADERS in complete. A missing
+continuation at FIN is truncated. This profile does not follow h2c Upgrade
+or interpret HTTP/2 inside TLS.
