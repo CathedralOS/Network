@@ -133,6 +133,22 @@ The HTTPS suite checks two successful HTTP/2 jobs on one connection, a
 HTTP/1.1 peer stalls on a named pipe to test cancellation. A verbose
 nghttpd run on Linux showed streams 1, 3 and 5 on one connection.
 
+### Per-job policy
+
+`batch_with_policy` adds a mutable slice of JobPolicy records to the
+batch arguments. Supply one per job. The trusted caller may send a
+selected Cookie value of up to 4096 printable ASCII bytes using
+`cookie[..cookie_length]`. An empty value omits the field. Select
+`max_encoded` up to 64 MiB and `max_decoded` up to 64 KiB. Each zero
+limit permits only an empty body at that stage. The provider checks all
+policies before submission. Invalid paths still fail individually.
+
+Read `response_fields` only on a successful job and batch. They can
+contain credentials. Never expose them to page scripts. The original
+`batch` uses no cookies and the maximum budgets. For same-origin
+browser work, [navigation](../navigation/) selects credentials, applies
+response cookies and checks the full list before contact.
+
 ## Cookie and cache integration
 
 `exchange` accepts the same first five inputs as get, then a selected

@@ -11,7 +11,8 @@ the state cleared by `revoke` and the page returned to the caller.
 Build the Linux x86-64 application in tests/navigation for a complete
 caller. This optional service combines the IDNA, public suffix, cookie,
 redirect and private cache policies with the hosted HTTPS provider.
-Install libidn2, libpsl, libsoup 3.6, glib-networking and system CA data.
+Install libidn2, libpsl, libsoup 3.6, glib-networking, libbrotlidec.so.1
+and system CA data.
 
 Start with a zeroed Session. Keep it private to the calling principal,
 top-level site, user profile, credentials and trust configuration. Serialize
@@ -52,8 +53,8 @@ libraries are trusted. The grant does not constrain the resolved IP range.
   Reload requests validation. There is no stale fallback or disk cache.
 - Each hop uses a five-second provider I/O timeout. Supply an external
   operation deadline. This API fetches buffered HTML or resource bytes.
-  It does not implement script access, cross-origin sharing, proxy or
-  subresource scheduling. Rendering and integrity checks belong to the
+  Use `resources` for independent requests. There is no script access,
+  cross-origin sharing or proxy. Rendering and integrity checks belong to the
   consumer.
 
 Run `make -f tests/navigation/Makefile` with OpenSSL 3 and nghttpd on PATH.
@@ -64,3 +65,60 @@ mismatches and actual If-Modified-Since revalidation against HTTP/2 after
 another fetch. It also checks LRU ordering, no-store bypass, output exhaustion,
 cookie invalidation and revocation. Each session owns its fixed storage, so
 reserve sufficient stack space when nesting calls or use caller-owned storage.
+
+
+## Independent same-origin resources
+
+After a successful `get`, verify the document and select up to eight
+resources. Resolve relative URLs against the final page and authorize
+their use. Pass absolute addresses to `resources`. See the [runnable
+stylesheet example](../../tests/resources/main.omg). The application
+owns document parsing, integrity checks and the order of attachment.
+
+1. Reuse the same private session, partition, origin grant and trust
+   path. Supply a shared provider deadline from 1 to 300000 ms.
+2. Pass a mutable slice of one to eight Resource slots. Fill the first
+   `size` bytes of each address with an absolute HTTPS URL (1–4363 bytes).
+   Supply `max_encoded` (0–67108864 bytes) and `max_decoded` (0–65536
+   bytes) per slot. Zero allows only an empty representation at that stage.
+3. Ignore every slot unless the group status is OK. For each successful
+   `page.outcome`, check `page.status`, media type and any integrity pin
+   before using `bytes[..page.length]`. Slots stay in input order.
+   A failed call can leave earlier output in caller storage.
+
+[Shared policy](policy.omg) checks the partition, revocation, exact
+origin and trust configuration. [Group handling](group.omg) validates
+the entire list before contact. It selects each cookie field before
+starting the batch, with a same-site subresource context.
+Every request in the group sees the same pre-batch cookie state.
+Successful exchanges apply Set-Cookie in input order, including on
+redirects. Cookies selected by an earlier group affect later pages.
+A cookie mutation invalidates cached bodies. Resource requests bypass
+cache lookup and storage, and receiving a response invalidates the
+matching cached path and query.
+
+A fresh HTTPS session serves one group. HTTP/2 can multiplex requests
+on one connection. The per-slot `version` and `connection` report the
+provider observations. A connection ID only has meaning inside one
+group. Completion, decoding failures and byte limits are independent.
+The shared deadline cancels outstanding work. Setup, cookie processing
+and caller work need their own outer deadline. Reserve stack space for
+the session, caller slots and the internal batch (about 800 KiB for
+requests and policies alone).
+
+### Redirect example
+
+The group never follows a redirect automatically. An authorized
+same-origin Location yields REDIRECT and a resolved `page.target`,
+with no body. An invalid or cross-origin destination yields REFUSED.
+Do not resubmit it. The [follow function](../../tests/resources/main.omg)
+checks a five-hop budget, compares the new origin to the trusted grant,
+copies the resolved path and query after that grant and resubmits one
+slot with its original byte limits. Each round needs its own deadline.
+For a whole navigation budget, compute the remaining time before each
+round.
+
+Run `make -f tests/resources/Makefile` with nginx 1.26, OpenSSL and
+brotli. Two loopback listeners on ports 30710 and 30711 check shared
+HTTP/2 connections, request paths, path-scoped cookies, ordering across
+pages, independent failures and absence of contact on policy refusals.
