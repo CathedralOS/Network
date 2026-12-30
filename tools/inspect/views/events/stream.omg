@@ -1,0 +1,247 @@
+// Scan each record in capture order. Only explicit binary selectors rewind.
+use views/events/exchanges.omg;
+use {network_statistics}/interval.omg as bins;
+use file_checks.omg;
+use views/events/flows.omg;
+use views/events/capture.omg as recording;
+use {network_statistics}/frequency_index.omg as expanded;
+use input.omg;
+use {network_streams}/ordered.omg as order;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {network_conversations}/observe.omg as conversation;
+use {network_conversations}/listing.omg;
+use {network_pcap}/record.omg as rec;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/filesystem/filesystem.omg as fs;
+use views/events/profile.omg;
+use views/events/interval.omg as series;
+use views/events/report.omg as rendering;
+
+// Do not output a header until the complete first pass is within budget.
+public machine passes<Storage, const Handler: |profile|::Profile<Storage>>(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    entries: @mutable [|listing|::Cell],
+    selections: @mutable [|flows|::Selection],
+    plans: @mutable [|exchanges|::Plan],
+    source: @mutable |input|::Source,
+    file: |fs|::File,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    let first: i32 = blocks? stream::<Storage, Handler>(
+        state,
+        storage,
+        entries,
+        selections,
+        plans,
+        source,
+        file,
+        values_index,
+        columns,
+        predicate,
+        1,
+        0xffffffffffffffff
+    );
+    Handler::total(state, storage);
+    let conversations: u64 = state.table.count;
+    let exchange_status: i32 = match plans.length > 0 {
+        true -> |exchanges|::result(@plans[0].totals),
+        false -> 0
+    };
+    let result: i32 = match {
+        first != 0 || selections.length == 0 -> first,
+        |rendering|::limited(state) -> 4,
+        exchange_status != 0 -> exchange_status,
+        !|flows|::rewind(source, state, entries) -> |file_checks|::CHANGED,
+        _ -> {
+            let second: i32 = blocks? stream::<Storage, Handler>(
+                state,
+                storage,
+                entries,
+                selections,
+                plans,
+                source,
+                file,
+                values_index,
+                columns,
+                predicate,
+                1,
+                0xffffffffffffffff
+            );
+            match {
+                second != 0 -> second,
+                !source.checks.complete || state.table.count != conversations -> |file_checks|::CHANGED,
+                _ -> 0
+            }
+        }
+    };
+    result
+}
+
+machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    entries: @mutable [|listing|::Cell],
+    selections: @mutable [|flows|::Selection],
+    plans: @mutable [|exchanges|::Plan],
+    source: @mutable |input|::Source,
+    file: |fs|::File,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    number: u64,
+    remaining: u64
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by remaining
+{
+    let before: u64 = |input|::position(@source.cursor);
+    let result: i32 = match selections.length > 0 {
+        true -> blocks? |input|::next_checked(source, file, 0xffffffffffffffff, true, @mutable selections[0].chunks[..]),
+        false -> blocks? |input|::next(source, file, 0xffffffffffffffff, state.tally.capture)
+    };
+    let start: u64 = source.start;
+    let stop: u64 = source.stop;
+    let step: i32 = match {
+        result == |input|::END_OF_INPUT -> 0,
+        result != |input|::PACKET -> result,
+        start > stop || stop >|input|::CAPACITY -> |input|::INVALID,
+        !observe::<Storage, Handler>(state, storage, entries, selections, plans, source.checks.checking, values_index, columns, predicate, number, source.packet, @source.window.bytes[start..stop]) ->
+            6,
+        _ -> |input|::PACKET
+    };
+    let packet: bool8 = step == |input|::PACKET;
+    let metadata: bool8 = step == |input|::METADATA;
+    let copied: i32 = match state.tally.capture && (selections.length == 0 || source.checks.checking) && (metadata || (packet && state.selected_packet)) {
+        true -> |recording|::forward(source, @mutable state.line, before, state.preserve_names),
+        false -> 0
+    };
+    let next_number: u64 = number +| |profile|::bit(packet);
+    transition {
+        copied != 0 -> copied,
+        !packet && !metadata -> step,
+        remaining == 0 || number == 0xffffffffffffffff -> |input|::LIMIT,
+        _ -> blocks? stream::<Storage,
+        Handler>(state, storage, entries, selections, plans, source, file, values_index, columns, predicate, next_number, remaining - 1)
+    }
+}
+
+machine observe<Storage, const Handler: |profile|::Profile<Storage>>(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    entries: @mutable [|listing|::Cell],
+    selections: @mutable [|flows|::Selection],
+    plans: @mutable [|exchanges|::Plan],
+    checking: bool8,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    number: u64,
+    record: |rec|::Record,
+    frame: @[u8]
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let report: |packet|::Report = |packet|::inspect(frame, record.link_type, record.original);
+    let scope: |conversation|::Scope = |conversation|::Scope { section: record.section, interface_id: record.interface_id };
+    let transport: |packet|::Transport = report.transport;
+    let conversation: |conversation|::Observation = match state.family == |event|::TCP && transport.protocol != 6 {
+        true -> |conversation|::Observation { .. },
+        false -> |listing|::observe(@mutable state.table, entries, scope, number, @report)
+    };
+    let slot: u64 = conversation.slot;
+    let start: u64 = transport.offset +| transport.header;
+    let stop: u64 = transport.offset +| transport.captured;
+    let before: u64 = state.tally.selected +| state.tally.dns.selected;
+    let ok: bool8 = match {
+        checking -> true,
+        transport.protocol != 6 || (state.port != 0 && transport.source.port != state.port && transport.destination.port != state.port) -> true,
+        slot == 0 || slot > entries.length || slot > |listing|::MAX_CAPACITY -> true,
+        start > stop || stop > frame.length || transport.declared < transport.header -> false,
+        _ -> {
+            let sender_base: u64 = 2 * (slot - 1);
+            let sender: u64 = match conversation.reverse {
+                true -> sender_base + 1,
+                false -> sender_base
+            };
+            let peer: u64 = match conversation.reverse {
+                true -> sender_base,
+                false -> sender_base + 1
+            };
+            match conversation.first == number {
+                true -> {
+                    state.tally.conversations = state.tally.conversations +| 1;
+                },
+                false -> {}
+            };
+            mutable context: |query|::Context = |query|::Context {
+                number: number,
+                record: record,
+                first: conversation.first,
+                reverse: conversation.reverse,
+                stream: entries[slot - 1].conversation.stream,
+                ..
+            };
+            let segment: |order|::Segment = |order|::Segment {
+                packet: number,
+                sequence: transport.sequence,
+                flags: transport.flags,
+                declared: transport.declared - transport.header
+            };
+            let direction: |profile|::Direction = |profile|::Direction {
+                sender: sender,
+                peer: peer,
+                from_client: transport.destination.port == state.port,
+                segment: segment
+            };
+            Handler::consume(state, storage, values_index, columns, predicate, @mutable context, @report, frame, @frame[start..stop], direction)
+        }
+    };
+    // Count a matching frame once even if one TCP segment completes
+    // multiple selected events. The clock sees unselected packets too.
+    let after: u64 = state.tally.selected +| state.tally.dns.selected;
+    state.selected_packet = match {
+        plans.length > 0 ->
+            |exchanges|::packet(
+                @mutable plans[0],
+                @mutable state.exchange_batch,
+                checking,
+                slot,
+                number,
+                transport.destination.port == state.port,
+                stop > start,
+                (transport.flags & 1) != 0
+            ),
+        checking && selections.length > 0 -> |flows|::selected(@selections[0], slot),
+        _ -> after > before
+    };
+    match !checking && state.selected_packet && selections.length > 0 && plans.length == 0 {
+        true -> |flows|::mark(@mutable selections[0], slot),
+        false -> {}
+    };
+    let timed: bool8 = |bins|::active(@state.tally.intervals.packets);
+    transition {
+        !ok || !timed -> ok,
+        _ ->
+            |series|::observe(
+                @mutable state.tally.intervals,
+                @mutable state.tally.measures,
+                columns,
+                @mutable state.line,
+                state.family,
+                record,
+                report.device_index,
+                after -| before
+            )
+    }
+}

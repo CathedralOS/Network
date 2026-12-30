@@ -1,0 +1,294 @@
+// HTTP/1 matches are event-local, while a complete request and response
+// can occupy many packets. Keep packet ranges in each sender's order.
+// The in-order HTTP decoder stops on gaps and overlaps before emitting
+// events. A range therefore includes every contributing payload packet.
+use {network_streams}/web.omg;
+
+public const LIMIT: i32 = 4;
+public const UNPAIRED: i32 = 10;
+
+data Part [copy] {
+    ordinal: u64;
+    start: u64;
+    linked: u64;
+    request: bool8;
+    interim: bool8;
+    matched: bool8;
+}
+
+public data Batch {
+    parts: [Part; 16];
+    count: u64;
+    limited: bool8;
+}
+
+// One packet can complete multiple messages. A run of replies for
+// one ordinal in that packet shares the earliest contributing packet.
+public machine observe(
+    batch: @mutable Batch,
+    message: |web|::Event,
+    matched: bool8
+) {
+    let previous: u64 = batch.count -| 1;
+    match {
+        !message.request && batch.count > 0 && previous < 16 && batch.parts[previous].interim && batch.parts[previous].ordinal == message.number -> {
+            batch.parts[previous].interim = message.interim;
+            batch.parts[previous].linked = message.linked;
+            batch.parts[previous].matched = batch.parts[previous].matched || matched;
+        },
+        batch.count >= 16 -> {
+            batch.limited = true;
+        },
+        _ -> {
+            let part_index: u64 = batch.count;
+            batch.parts[part_index] = Part {
+                ordinal: message.number,
+                start: message.start,
+                linked: message.linked,
+                request: message.request,
+                interim: message.interim,
+                matched: matched
+            };
+            batch.count = part_index + 1;
+        }
+    };
+}
+
+data Pending [copy] {
+    ordinal: u64;
+    request_first: u64;
+    request_last: u64;
+    reply_first: u64;
+    matched: bool8;
+}
+
+public data Connection {
+    pending: [Pending; 8];
+    tail: u64;
+    requests: u64;
+    replies: u64;
+}
+
+public data Pair [copy] {
+    request_first: u64;
+    request_last: u64;
+    reply_first: u64;
+    reply_last: u64;
+    next: u64;
+}
+
+public data Totals {
+    stored: u64;
+    awaiting: u64;
+    error: i32;
+}
+
+public data Plan {
+    totals: Totals;
+    connections: [Connection; 4096];
+    pairs: [Pair; 65536];
+}
+
+// Per-connection links are one-based and increasing. Independent request
+// and response cursors let replay handle HTTP pipelining in one pass.
+machine append(
+    totals: @mutable Totals,
+    pairs: @mutable [Pair],
+    connection: @mutable Connection,
+    pending: Pending,
+    packet: u64
+) {
+    let slot: u64 = totals.stored;
+    let tail: u64 = connection.tail;
+    match {
+        slot >= pairs.length -> {
+            totals.error = LIMIT;
+        },
+        tail > slot -> {
+            totals.error = UNPAIRED;
+        },
+        _ -> {
+            let link: u64 = slot + 1;
+            pairs[slot] = Pair {
+                request_first: pending.request_first,
+                request_last: pending.request_last,
+                reply_first: pending.reply_first,
+                reply_last: packet,
+                ..
+            };
+            match tail > 0 && tail <= pairs.length {
+                true -> {
+                    pairs[tail - 1].next = link;
+                },
+                false -> {
+                    connection.requests = link;
+                    connection.replies = link;
+                }
+            };
+            connection.tail = link;
+            totals.stored = link;
+            totals.awaiting = totals.awaiting -| 1;
+        }
+    };
+}
+
+// Match either side, including an early 100 Continue that arrives before
+// the request body completes. Only the final reply closes an ordinal.
+machine record(
+    totals: @mutable Totals,
+    pairs: @mutable [Pair],
+    connection: @mutable Connection,
+    packet: u64,
+    part: Part
+) {
+    let queue_slot: u64 = (part.ordinal -| 1) % 8;
+    mutable pending: Pending = connection.pending[queue_slot];
+    match {
+        part.ordinal == 0 || part.start == 0 || part.start > packet || (pending.ordinal != 0 && pending.ordinal != part.ordinal) -> {
+            totals.error = UNPAIRED;
+        },
+        _ -> {
+            pending.ordinal = part.ordinal;
+            match part.matched && !pending.matched {
+                true -> {
+                    pending.matched = true;
+                    totals.awaiting = totals.awaiting +| 1;
+                },
+                false -> {}
+            };
+            match {
+                part.request -> {
+                    pending.request_first = part.start;
+                    pending.request_last = packet;
+                },
+                pending.reply_first == 0 -> {
+                    pending.reply_first = part.start;
+                },
+                _ -> {}
+            };
+            match {
+                part.request || part.interim -> {
+                    connection.pending[queue_slot] = pending;
+                },
+                part.linked == 0 || part.linked != pending.request_last -> {
+                    totals.error = UNPAIRED;
+                },
+                _ -> {
+                    connection.pending[queue_slot] = Pending { .. };
+                    match pending.matched {
+                        true -> append(totals, pairs, connection, pending, packet),
+                        false -> {}
+                    };
+                }
+            };
+        }
+    };
+}
+
+public machine save(
+    totals: @mutable Totals,
+    pairs: @mutable [Pair],
+    connection: @mutable Connection,
+    packet: u64,
+    batch: @Batch,
+    part_index: u64
+)
+    terminates by 16 -| part_index
+{
+    match {
+        batch.limited -> {
+            totals.error = LIMIT;
+        },
+        totals.error == 0 && part_index < batch.count && part_index < 16 -> record(totals, pairs, connection, packet, batch.parts[part_index]),
+        _ -> {}
+    };
+    transition {
+        totals.error != 0 || part_index >= batch.count || part_index >= 16 -> {},
+        _ -> save(totals, pairs, connection, packet, batch, part_index + 1)
+    }
+}
+
+public machine result(
+    totals: @Totals
+) -> i32 {
+    transition {
+        totals.error != 0 -> totals.error,
+        totals.awaiting > 0 -> UNPAIRED,
+        _ -> 0
+    }
+}
+
+machine advance(
+    pairs: @[Pair],
+    packet: u64,
+    client: bool8,
+    link: u64
+) -> u64
+    terminates by pairs.length -| link
+{
+    let pair: Pair = match link > 0 && link <= pairs.length {
+        true -> pairs[link - 1],
+        false -> Pair { .. }
+    };
+    let stop: u64 = match client {
+        true -> pair.request_last,
+        false -> pair.reply_last
+    };
+    transition {
+        link == 0 || link > pairs.length -> 0,
+        packet <= stop -> link,
+        pair.next <= link || pair.next > pairs.length -> 0,
+        _ -> advance(pairs, packet, client, pair.next)
+    }
+}
+
+public machine selected(
+    pairs: @[Pair],
+    connection: @mutable Connection,
+    packet: u64,
+    client: bool8,
+    payload: bool8,
+    fin: bool8
+) -> bool8 {
+    let link: u64 = match client {
+        true -> {
+            connection.requests = advance(pairs, packet, true, connection.requests);
+            connection.requests
+        },
+        false -> {
+            connection.replies = advance(pairs, packet, false, connection.replies);
+            connection.replies
+        }
+    };
+    let keep: bool8 = match {
+        link == 0 || link > pairs.length -> false,
+        client -> payload && packet >= pairs[link - 1].request_first,
+        _ -> packet >= pairs[link - 1].reply_first && (payload || (fin && packet == pairs[link - 1].reply_last))
+    };
+    keep
+}
+
+// On the first pass an HTTP packet gives the decoder zero or more parts.
+// On replay, consult the ranges without running the decoder again.
+public machine packet(
+    plan: @mutable Plan,
+    batch: @mutable Batch,
+    checking: bool8,
+    slot: u64,
+    number: u64,
+    client: bool8,
+    payload: bool8,
+    fin: bool8
+) -> bool8 {
+    let keep: bool8 = match {
+        slot == 0 || slot > 4096 -> false,
+        checking -> selected(@plan.pairs[..], @mutable plan.connections[slot - 1], number, client, payload, fin),
+        _ -> {
+            save(@mutable plan.totals, @mutable plan.pairs[..], @mutable plan.connections[slot - 1], number, batch, 0);
+            false
+        }
+    };
+    batch.count = 0;
+    batch.limited = false;
+    keep
+}

@@ -1,21 +1,16 @@
-use {network_statistics}/interval.omg as bins;
+// Allocate the selected decoder and its output storage for one capture.
+use views/events/exchanges.omg;
+use views/events/stream.omg;
 use command/view.omg;
-use file_checks.omg;
 use views/events/flows.omg;
-use views/events/capture.omg as recording;
-// Open a capture once, select its stream protocol and dispatch each TCP segment before filtering.
 use {network_statistics}/frequency_index.omg as expanded;
 use input.omg;
 use output.omg as out;
-use {network_streams}/ordered.omg as order;
 use {network_query}/observed.omg as event;
 use {network_query}/display.omg as query;
 use {network_query}/projection.omg as proj;
-use {network_packet}/inspect.omg as packet;
-use {network_conversations}/observe.omg as conversation;
 use {network_conversations}/listing.omg;
 use {network_tcp_observe}/sequence.omg;
-use {network_pcap}/record.omg as rec;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/authority/process_authority.omg as io;
 use {omega}/language/core/collections/byte_observation.omg as obs;
@@ -24,7 +19,6 @@ use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use views/events/profile.omg;
-use views/events/interval.omg as series;
 use views/events/report.omg as rendering;
 use views/events/dns.omg;
 use views/events/tls.omg;
@@ -51,7 +45,7 @@ public machine run(
 {
     let scope: u16 = columns.scope | predicate.scope;
     let code: i32 = match {
-        !columns.valid || !|event|::supports(family, scope) -> 2,
+        (output == |view|::EventOutput::CaptureExchanges && family != |event|::HTTP) || !columns.valid || !|event|::supports(family, scope) -> 2,
         flow_limit > |listing|::MAX_CAPACITY || (flow_limit > 0 && family != |event|::TCP) -> 2,
         _ ->
             match |pages|::allocate_zeroed::<|profile|::State>(1) {
@@ -90,6 +84,10 @@ machine read(
         |view|::EventOutput::Interval { seconds, nanoseconds } -> {
             state.tally.intervals.packets.seconds = seconds;
             state.tally.intervals.packets.nanoseconds = nanoseconds;
+        },
+        |view|::EventOutput::CaptureExchanges -> {
+            state.tally.capture = true;
+            state.capture_exchanges = true;
         },
         |view|::EventOutput::CaptureFlows -> {
             state.tally.capture = true;
@@ -236,26 +234,24 @@ machine scan_table<Storage, const Handler: |profile|::Profile<Storage>>(
         |pages|::ZeroedAllocation::Ready { storage as allocation } -> {
             mutable index_pages: |pages|::PageBuffer<|listing|::Cell> = move allocation;
             let entries: @mutable [|listing|::Cell] = |pages|::as_mut_slice::<|listing|::Cell>(@mutable index_pages);
-            mutable empty: [|flows|::Selection; 0];
+            mutable no_selection: [|flows|::Selection; 0];
+            mutable no_exchanges: [|exchanges|::Plan; 0];
             let result: i32 = match {
                 entries.length != state.flow_limit -> 4,
                 !|out|::heading(@mutable state.line, columns) -> 6,
-                !state.capture_flows -> {
-                    let status: i32 = blocks? stream::<Storage, Handler>(
+                !state.capture_flows && !state.capture_exchanges -> {
+                    blocks? |stream|::passes::<Storage, Handler>(
                         state,
                         storage,
                         entries,
-                        @mutable empty[..],
+                        @mutable no_selection[..],
+                        @mutable no_exchanges[..],
                         source,
                         file,
                         values_index,
                         columns,
-                        predicate,
-                        1,
-                        0xffffffffffffffff
-                    );
-                    Handler::total(state, storage);
-                    status
+                        predicate
+                    )
                 },
                 _ ->
                     match |pages|::allocate_zeroed::<|flows|::Selection>(1) {
@@ -263,9 +259,35 @@ machine scan_table<Storage, const Handler: |profile|::Profile<Storage>>(
                         |pages|::ZeroedAllocation::Ready { storage as selection } -> {
                             mutable selection_pages: |pages|::PageBuffer<|flows|::Selection> = move selection;
                             let selections: @mutable [|flows|::Selection] = |pages|::as_mut_slice::<|flows|::Selection>(@mutable selection_pages);
-                            let status: i32 = match selections.length == 1 {
-                                true -> blocks? capture_flows::<Storage,
-                                Handler>(state, storage, entries, selections, source, file, values_index, columns, predicate), false -> 4
+                            let status: i32 = match {
+                                selections.length != 1 -> 4,
+                                state.capture_exchanges -> {
+                                    blocks? save_exchanges::<Storage, Handler>(
+                                        state,
+                                        storage,
+                                        entries,
+                                        selections,
+                                        source,
+                                        file,
+                                        values_index,
+                                        columns,
+                                        predicate
+                                    )
+                                },
+                                _ -> {
+                                    blocks? |stream|::passes::<Storage, Handler>(
+                                        state,
+                                        storage,
+                                        entries,
+                                        selections,
+                                        @mutable no_exchanges[..],
+                                        source,
+                                        file,
+                                        values_index,
+                                        columns,
+                                        predicate
+                                    )
+                                }
                             };
                             |pages|::release_plain::<|flows|::Selection>(move selection_pages);
                             status
@@ -279,8 +301,8 @@ machine scan_table<Storage, const Handler: |profile|::Profile<Storage>>(
     code
 }
 
-// Do not output a header until the complete first pass is within budget.
-machine capture_flows<Storage, const Handler: |profile|::Profile<Storage>>(
+// An HTTP pair index is needed only for --capture-exchanges.
+machine save_exchanges<Storage, const Handler: |profile|::Profile<Storage>>(
     state: @mutable |profile|::State,
     storage: @mutable Storage,
     entries: @mutable [|listing|::Cell],
@@ -292,193 +314,22 @@ machine capture_flows<Storage, const Handler: |profile|::Profile<Storage>>(
     predicate: @|query|::Program
 ) -> i32
     blocks?
-    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
 {
-    let first: i32 = blocks? stream::<Storage, Handler>(
-        state,
-        storage,
-        entries,
-        selections,
-        source,
-        file,
-        values_index,
-        columns,
-        predicate,
-        1,
-        0xffffffffffffffff
-    );
-    Handler::total(state, storage);
-    let conversations: u64 = state.table.count;
-    let result: i32 = match {
-        first != 0 -> first,
-        |rendering|::limited(state) -> 4,
-        !|flows|::rewind(source, state, entries) -> |file_checks|::CHANGED,
-        _ -> {
-            let second: i32 = blocks? stream::<Storage, Handler>(
-                state,
-                storage,
-                entries,
-                selections,
-                source,
-                file,
-                values_index,
-                columns,
-                predicate,
-                1,
-                0xffffffffffffffff
-            );
-            match {
-                second != 0 -> second,
-                !source.checks.complete || state.table.count != conversations -> |file_checks|::CHANGED,
-                _ -> 0
-            }
+    let result: i32 = match |pages|::allocate_zeroed::<|exchanges|::Plan>(1) {
+        |pages|::ZeroedAllocation::Failed -> 4,
+        |pages|::ZeroedAllocation::Ready { storage as allocation } -> {
+            mutable plan_pages: |pages|::PageBuffer<|exchanges|::Plan> = move allocation;
+            let plans: @mutable [|exchanges|::Plan] = |pages|::as_mut_slice::<|exchanges|::Plan>(@mutable plan_pages);
+            let status: i32 = match plans.length == 1 {
+                true -> {
+                    blocks? |stream|::passes::<Storage, Handler>(state, storage, entries, selections, plans, source, file, values_index, columns, predicate)
+                },
+                false -> 4
+            };
+            |pages|::release_plain::<|exchanges|::Plan>(move plan_pages);
+            status
         }
     };
     result
-}
-
-machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
-    state: @mutable |profile|::State,
-    storage: @mutable Storage,
-    entries: @mutable [|listing|::Cell],
-    selections: @mutable [|flows|::Selection],
-    source: @mutable |input|::Source,
-    file: |fs|::File,
-    values_index: @mutable [|expanded|::Cell],
-    columns: @|proj|::Columns,
-    predicate: @|query|::Program,
-    number: u64,
-    remaining: u64
-) -> i32
-    blocks?
-    reaches |io|::StandardOutput + |files|::FilesystemContentRead
-    terminates by remaining
-{
-    let before: u64 = |input|::position(@source.cursor);
-    let result: i32 = match selections.length > 0 {
-        true -> blocks? |input|::next_checked(source, file, 0xffffffffffffffff, true, @mutable selections[0].chunks[..]),
-        false -> blocks? |input|::next(source, file, 0xffffffffffffffff, state.tally.capture)
-    };
-    let start: u64 = source.start;
-    let stop: u64 = source.stop;
-    let step: i32 = match {
-        result == |input|::END_OF_INPUT -> 0,
-        result != |input|::PACKET -> result,
-        start > stop || stop >|input|::CAPACITY -> |input|::INVALID,
-        !observe::<Storage, Handler>(state, storage, entries, selections, source.checks.checking, values_index, columns, predicate, number, source.packet, @source.window.bytes[start..stop]) ->
-            6,
-        _ -> |input|::PACKET
-    };
-    let packet: bool8 = step == |input|::PACKET;
-    let metadata: bool8 = step == |input|::METADATA;
-    let copied: i32 = match state.tally.capture && (selections.length == 0 || source.checks.checking) && (metadata || (packet && state.selected_packet)) {
-        true -> |recording|::forward(source, @mutable state.line, before, state.preserve_names),
-        false -> 0
-    };
-    let next_number: u64 = number +| |profile|::bit(packet);
-    transition {
-        copied != 0 -> copied,
-        !packet && !metadata -> step,
-        remaining == 0 || number == 0xffffffffffffffff -> |input|::LIMIT,
-        _ -> blocks? stream::<Storage,
-        Handler>(state, storage, entries, selections, source, file, values_index, columns, predicate, next_number, remaining - 1)
-    }
-}
-
-machine observe<Storage, const Handler: |profile|::Profile<Storage>>(
-    state: @mutable |profile|::State,
-    storage: @mutable Storage,
-    entries: @mutable [|listing|::Cell],
-    selections: @mutable [|flows|::Selection],
-    checking: bool8,
-    values_index: @mutable [|expanded|::Cell],
-    columns: @|proj|::Columns,
-    predicate: @|query|::Program,
-    number: u64,
-    record: |rec|::Record,
-    frame: @[u8]
-) -> bool8
-    reaches |io|::StandardOutput
-{
-    let report: |packet|::Report = |packet|::inspect(frame, record.link_type, record.original);
-    let scope: |conversation|::Scope = |conversation|::Scope { section: record.section, interface_id: record.interface_id };
-    let transport: |packet|::Transport = report.transport;
-    let conversation: |conversation|::Observation = match state.family == |event|::TCP && transport.protocol != 6 {
-        true -> |conversation|::Observation { .. },
-        false -> |listing|::observe(@mutable state.table, entries, scope, number, @report)
-    };
-    let slot: u64 = conversation.slot;
-    let start: u64 = transport.offset +| transport.header;
-    let stop: u64 = transport.offset +| transport.captured;
-    let before: u64 = state.tally.selected +| state.tally.dns.selected;
-    let ok: bool8 = match {
-        checking -> true,
-        transport.protocol != 6 || (state.port != 0 && transport.source.port != state.port && transport.destination.port != state.port) -> true,
-        slot == 0 || slot > entries.length || slot > |listing|::MAX_CAPACITY -> true,
-        start > stop || stop > frame.length || transport.declared < transport.header -> false,
-        _ -> {
-            let sender_base: u64 = 2 * (slot - 1);
-            let sender: u64 = match conversation.reverse {
-                true -> sender_base + 1,
-                false -> sender_base
-            };
-            let peer: u64 = match conversation.reverse {
-                true -> sender_base,
-                false -> sender_base + 1
-            };
-            match conversation.first == number {
-                true -> {
-                    state.tally.conversations = state.tally.conversations +| 1;
-                },
-                false -> {}
-            };
-            mutable context: |query|::Context = |query|::Context {
-                number: number,
-                record: record,
-                first: conversation.first,
-                reverse: conversation.reverse,
-                stream: entries[slot - 1].conversation.stream,
-                ..
-            };
-            let segment: |order|::Segment = |order|::Segment {
-                packet: number,
-                sequence: transport.sequence,
-                flags: transport.flags,
-                declared: transport.declared - transport.header
-            };
-            let direction: |profile|::Direction = |profile|::Direction {
-                sender: sender,
-                peer: peer,
-                from_client: transport.destination.port == state.port,
-                segment: segment
-            };
-            Handler::consume(state, storage, values_index, columns, predicate, @mutable context, @report, frame, @frame[start..stop], direction)
-        }
-    };
-    // Count a matching frame once even if one TCP segment completes
-    // multiple selected events. The clock sees unselected packets too.
-    let after: u64 = state.tally.selected +| state.tally.dns.selected;
-    state.selected_packet = match checking && selections.length > 0 {
-        true -> |flows|::selected(@selections[0], slot),
-        false -> after > before
-    };
-    match !checking && state.selected_packet && selections.length > 0 {
-        true -> |flows|::mark(@mutable selections[0], slot),
-        false -> {}
-    };
-    let timed: bool8 = |bins|::active(@state.tally.intervals.packets);
-    transition {
-        !ok || !timed -> ok,
-        _ ->
-            |series|::observe(
-                @mutable state.tally.intervals,
-                @mutable state.tally.measures,
-                columns,
-                @mutable state.line,
-                state.family,
-                record,
-                report.device_index,
-                after -| before
-            )
-    }
 }
