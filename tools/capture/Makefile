@@ -39,11 +39,26 @@ check: build
 	rc=0; $(C) --offline $(D)/truncated.pcap 58322 10 1 </dev/null >$(D)/partial.pcap 2>$(D)/short || rc=$$?; test $$rc = 8
 	head -1 $(D)/short | jq -e '.stop=="input_error" and .written==2 and .rejected==4'
 
+	$(C) --offline $(SRC)/loopback.pcap 58322 10 2 --pcapng </dev/null >$(D)/selected.pcapng 2>$(D)/ng-stats
+	for file in selected.pcap selected.pcapng; do \
+	  timeout 10 tshark -n -r $(D)/$$file -T fields -e frame.number -e frame.time_epoch -e frame.len -e frame.cap_len >$(D)/$$file.tsv; \
+	  timeout 10 tshark -n -r $(D)/$$file -x >$(D)/$$file.hex; \
+	done
+	cmp $(D)/selected.pcap.tsv $(D)/selected.pcapng.tsv
+	cmp $(D)/selected.pcap.hex $(D)/selected.pcapng.hex
+	timeout 10 $(D)/inspect/inspect $(D)/selected.pcapng --metadata | jq -es 'length==3 and .[1].resolution==6 and .[2].text=="offline"'
+	rc=0; $(C) --offline $(SRC)/loopback.pcap 58322 10 2 --pcapng >/dev/full 2>$(D)/ng-full || rc=$$?; test $$rc = 7
+	rc=0; $(C) --offline $(SRC)/loopback.pcap 58322 10 2 --pcapng extra >/dev/null 2>/dev/null || rc=$$?; test $$rc = 2
+	cp $(SRC)/selected.pcap $(D)/bad-time.pcap
+	printf '\100\102\017\000' | dd of=$(D)/bad-time.pcap bs=1 seek=28 conv=notrunc status=none
+	rc=0; $(C) --offline $(D)/bad-time.pcap 58322 10 2 --pcapng >$(D)/ng-invalid 2>$(D)/ng-error || rc=$$?; test $$rc = 8
+	head -1 $(D)/ng-error | jq -e '.stop=="input_error" and .written==0'
+
 build:
 	mkdir -p $(D)
 	timeout 120 $(OMEGA) --check --verify $(SRC)/build.omg </dev/null
 	timeout 120 $(OMEGA) build --compare-tests --build-dir $(D) $(SRC)/build.omg </dev/null >$(D)/checks.log 2>&1 || { cat $(D)/checks.log; exit 1; }
-	test "$$(grep -c 'passed on Psi interpreter, native; native/Psi comparison agrees' $(D)/checks.log)" = 3
+	test "$$(grep -c 'passed on Psi interpreter, native; native/Psi comparison agrees' $(D)/checks.log)" = 4
 
 # Only on an authorized isolated machine expected to deny capture.
 denial: build
@@ -63,3 +78,25 @@ pressure: build
 	cat $(D)/pressure-stats
 	jq -e '.stop=="packet_limit" and .written==4096 and .failed_packets==0 and .dumps_ge_10ms>0 and .longest_dump_ticks*100>=.ticks_per_second' $(D)/pressure-stats
 	head -c "$$(wc -c <$(D)/delayed.pcap)" $(D)/pressure.pcap | cmp - $(D)/delayed.pcap
+
+# Opt-in only. The child has its own user and network namespaces. Create no
+# route out of it and enable only its loopback device.
+.PHONY: isolated-ng
+isolated-ng: build
+	timeout 120 $(OMEGA) build --build-dir $(D)/inspect tools/inspect/build.omg </dev/null
+	unshare --user --map-root-user --net bash -eu -c ' \
+	  ip link set lo up; \
+	  $(C) --loopback 42111 2 4 --pcapng </dev/null >$(D)/live.pcapng 2>$(D)/ls & reader=$$!; \
+	  sleep .35; for i in {1..5}; do printf "udp-%s" "$$i" >/dev/udp/127.0.0.1/42111; sleep .04; done; wait $$reader; \
+	  $(C) --loopback 42111 2 1 --pcapng </dev/null >$(D)/idle.pcapng 2>$(D)/idle'
+	timeout 10 tshark -n -r $(D)/live.pcapng -T fields -e frame.interface_name -e udp.payload | cmp - <(printf 'lo\t7564702d31\nlo\t7564702d32\n')
+	for file in live idle; do \
+	  timeout 10 $(D)/inspect/inspect $(D)/$$file.pcapng --metadata | jq -r 'select(.kind=="interface_statistics") | [.received,.os_dropped,.delivered] | @tsv' >$(D)/$$file.tsv; \
+	  timeout 10 tshark -n -X 'read_format:MIME Files Format' -r $(D)/$$file.pcapng -T fields \
+	    -e pcapng.options.option.data.interface.received -e pcapng.options.option.data.interface.dropped_by_os \
+	    -e pcapng.options.option.data.interface.delivered_to_user | diff -u $(D)/$$file.tsv -; \
+	done
+	jq -e '.stop=="packet_limit" and .written==2' $(D)/ls
+	jq -e '.stop=="deadline" and .written==0' $(D)/idle
+	jq -r '[.received,.dropped,.written] | @tsv' $(D)/ls | cmp - $(D)/live.tsv
+	jq -r '[.received,.dropped,.written] | @tsv' $(D)/idle | cmp - $(D)/idle.tsv
