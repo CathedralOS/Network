@@ -154,6 +154,43 @@ one GET. The [peer check](../../tests/http3_browser/ordered.awk) counts
 methods and compares paths and credentials. In debug mode it checks stream
 IDs, the parent QUIC connection and the peer's GOAWAY.
 
+## Choose another group while the connection stays open
+
+Use [ordered.serve](ordered.omg) when the next URL depends on a response.
+The callback uses the same [Decision and Next](../http/rounds.omg) as
+[HTTPS over TCP](../navigation/). The connection belongs to one call.
+It cannot move to a different origin, address, partition or trust profile.
+
+```omega
+let result: |quic|::Result = blocks? |ordered|::serve::<State, refill>(
+    @mutable app, |browser|::SAME_ORIGIN, partition, origin, ca,
+    source, peer, 30000, 64, @mutable state, @mutable slots[..], 1
+);
+```
+
+Initialize one to eight slots and pass the initial count last. The
+total request budget here is 64, with a supported range of 1–1024.
+One monotonic deadline covers the full operation including callbacks.
+Keep synchronous callback waits bounded. An expired callback cannot
+start another request, even if it returns a complete group.
+
+After a fully accepted group, `refill` receives the caller's mutable
+state and slots, completed count and remaining budget. It has no
+reference to the mutable profile or transport. Inspect each outcome
+and status before consuming the body. Copy any results needed later
+before replacing slots. Return Finish to close, Cancel to stop with
+cancellation, or Submit with a positive count within both slot capacity
+and remaining budget. Fill each submitted URL and both limits.
+Every new group passes whole-group preflight before another GET can
+leave the socket. Every page still reselects credentials.
+
+At exhaustion, retirement or an interrupted group, the final slots
+remain with the caller. There may be no callback for that last group.
+A server GOAWAY with an outstanding tail preserves accepted responses
+and reports transport GOAWAY. Ignore all slots for a refused preflight.
+The connection closes on every exit. See the [application](../../tests/http3_browser/pool.omg)
+for refill, cancellation, delayed input and cross-origin refusal.
+
 ## Concurrent resources
 
 Use [group.resources](group.omg) after binding a page to this origin.
@@ -217,10 +254,15 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 48 socket bindings with
+host, Alt-Used, cookies and paths. It checks 55 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
+
+The [refill log check](../../tests/http3_browser/pool.awk) follows eleven
+GETs across six submissions from stream 0 through stream 40 on one
+connection. It checks HSTS, credential scope, fresh connections, the
+absence of rejected requests, and GOAWAY on a second numeric peer.
 
 The [transfer cases](../../tests/http3_browser/transfer.omg) compare
 131091-byte uploads byte for byte with nginx request files. A loopback
@@ -234,7 +276,7 @@ The [response timer cases](../../tests/http3_browser/deadlines.omg) use
 a rate-limited response and a short sibling. With one stream permitted
 the peer receives the sibling only after cancellation releases credit.
 The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
-zero. Both stream limits require all 48 sockets to close.
+zero. Both stream limits require all 55 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)

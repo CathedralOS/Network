@@ -125,6 +125,15 @@ requests, then reports GOAWAY if further requests remain. A GOAWAY
 that excludes an already issued request also terminates the batch.
 There is no automatic fallback.
 
+For [response-driven groups](../http3_browser/#choose-another-group-while-the-connection-stays-open)
+the same driver reuses its socket for up to 1024 direct GETs, submitted
+in groups of at most eight. Each group gets full admission before its
+first GET. Its first stream ID continues from the last completed stream.
+After a callback the transport polls for queued control packets before
+issuing a request. It closes on a backlog of 64 packets. The caller
+supplies the decision type and its interpretation, keeping the transport
+independent of the HTTP/1.1 and HTTP/2 provider.
+
 ## Dependent GETs
 
 [dependent.omg](dependent.omg) is the trusted adapter for a page followed

@@ -1,0 +1,235 @@
+// Resume only from fully accepted groups. nginx observes each request and
+// stream ID independently of this response-driven test.
+use {network_http3_browser}/session.omg as quic;
+use {network_http3_browser}/ordered.omg;
+use {network_http3}/fetch.omg as h3;
+use {network_hosted_http}/rounds.omg;
+use {network_navigation}/session.omg as nav;
+use {network_navigation}/browser.omg;
+use {omega}/language/core/collections/slice.omg;
+use {system}/time/time_host.omg as timer;
+use ordered.omg as example;
+
+data Scenario [copy] {
+    case Normal;
+    case CrossOrigin;
+    case OverBudget;
+    case Cancel;
+    case Expired;
+    case Retire;
+    case Redirect;
+}
+
+data State {
+    scenario: Scenario;
+    received: u64;
+    calls: u64;
+    failed: bool8;
+}
+
+machine page(
+    slot: @|nav|::Resource,
+    expected: @[u8]
+) -> bool8 {
+    let length: u64 = slot.page.length;
+    length <= 65536 && slot.page.status == 200 && slot.version == 3 && slot.page.outcome == |nav|::OK && |slice|::bytes_equal(@slot.bytes[..length], expected)
+}
+
+machine refill(
+    state: @mutable State,
+    slots: @mutable [|nav|::Resource],
+    completed: u64,
+    remaining: u64
+) -> |rounds|::Decision
+    blocks?
+    terminates?
+{
+    state.calls = state.calls +| 1;
+    state.received = state.received +| completed;
+    let ready: bool8 = slots.length == 2 && completed > 0 && completed <= 2 && (state.calls > 1 || page(@slots[0], "start"));
+    let next: |rounds|::Decision = match {
+        !ready || slots.length != 2 || state.scenario in Scenario::Retire -> {
+            state.failed = true;
+            |rounds|::Decision::Cancel
+        },
+        state.scenario in Scenario::Cancel -> |rounds|::Decision::Cancel,
+        state.scenario in Scenario::CrossOrigin -> {
+            |example|::fill(@mutable slots[0], "https://Bücher.fixture.test:35448/pool/never");
+            |example|::fill(@mutable slots[1], "https://other.fixture.test:35448/pool/never");
+            |rounds|::Decision::Submit { count: 2 }
+        },
+        state.scenario in Scenario::OverBudget -> |rounds|::Decision::Submit { count: 2 },
+        state.scenario in Scenario::Expired -> {
+            blocks? |timer|::TimeHost::sleep(600);
+            |example|::fill(@mutable slots[0], "https://Bücher.fixture.test:35448/pool/never");
+            |rounds|::Decision::Submit { count: 1 }
+        },
+        state.scenario in Scenario::Redirect -> {
+            |example|::fill(@mutable slots[0], "https://Bücher.fixture.test:35448/pool/redirect");
+            |example|::fill(@mutable slots[1], "https://Bücher.fixture.test:35448/pool/never");
+            |rounds|::Decision::Submit { count: 2 }
+        },
+        state.received +| remaining != 16 || (state.calls > 1 && (!page(@slots[0], "known") || !page(@slots[1], "known"))) -> {
+            state.failed = true;
+            |rounds|::Decision::Cancel
+        },
+        state.received == 11 -> |rounds|::Decision::Finish,
+        _ -> {
+            // URL admission is repeated after the prior HSTS update.
+            |example|::fill(@mutable slots[0], "http://Bücher.fixture.test:35448/pool/first");
+            |example|::fill(@mutable slots[1], "https://Bücher.fixture.test:35448/pool/second");
+            |rounds|::Decision::Submit { count: 2 }
+        }
+    };
+    next
+}
+
+machine attempt(
+    ca: @[u8],
+    scenario: Scenario,
+    expected: u8
+) -> bool8
+    blocks?
+    terminates?
+{
+    mutable app: |quic|::Session;
+    mutable slots: [|nav|::Resource; 2];
+    mutable state: State;
+    state.scenario = scenario;
+    let timeout_ms: u32 = match scenario {
+        Scenario::Expired -> 400,
+        _ -> 5000
+    };
+    let maximum: u64 = match scenario {
+        Scenario::OverBudget -> 2,
+        _ -> 16
+    };
+    |example|::fill(@mutable slots[0], "https://Bücher.fixture.test:35448/pool/start");
+    let reply: |quic|::Result = match scenario {
+        Scenario::Retire -> {
+            |example|::fill(@mutable slots[0], "https://Bücher.fixture.test:35449/pool/retire");
+            |example|::fill(@mutable slots[1], "https://Bücher.fixture.test:35449/pool/never");
+            blocks? |ordered|::serve::<State, refill>(
+                @mutable app,
+                |browser|::SAME_ORIGIN,
+                101,
+                @|example|::RETIRE[..],
+                ca,
+                @|example|::IP[..],
+                @|example|::OTHER[..],
+                timeout_ms,
+                maximum,
+                @mutable state,
+                @mutable slots[..],
+                2
+            )
+        },
+        _ -> blocks? |ordered|::serve::<State,
+        refill>(
+            @mutable app,
+            |browser|::SAME_ORIGIN,
+            101,
+            @|example|::SITE[..],
+            ca,
+            @|example|::IP[..],
+            @|example|::IP[..],
+            timeout_ms,
+            maximum,
+            @mutable state,
+            @mutable slots[..],
+            1
+        )
+    };
+    |quic|::revoke(@mutable app);
+    let valid: bool8 = match scenario {
+        Scenario::Normal -> state.calls == 6 && state.received == 11 && reply.outcome == |nav|::OK,
+        Scenario::Retire -> state.calls == 0 && slots[0].page.status == 200 && slots[1].page.outcome == 0,
+        Scenario::Redirect -> state.calls == 1 && slots[0].page.status == 307 && slots[1].page.outcome == 0 && reply.outcome == |nav|::REDIRECT,
+        _ -> state.calls == 1 && state.received == 1
+    };
+    reply.transport == expected && valid && !state.failed
+}
+
+machine refused(
+    ca: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+{
+    mutable state: State;
+    mutable app: |quic|::Session;
+    mutable slots: [|nav|::Resource; 2];
+    |example|::fill(@mutable slots[0], "https://Bücher.fixture.test:35448/pool/never");
+    |example|::fill(@mutable slots[1], "https://other.fixture.test:35448/pool/never");
+    let mixed: |quic|::Result = blocks? |ordered|::serve::<State, refill>(
+        @mutable app,
+        |browser|::SAME_ORIGIN,
+        101,
+        @|example|::SITE[..],
+        ca,
+        @|example|::IP[..],
+        @|example|::IP[..],
+        5000,
+        2,
+        @mutable state,
+        @mutable slots[..],
+        2
+    );
+    let over: |quic|::Result = blocks? |ordered|::serve::<State, refill>(
+        @mutable app,
+        |browser|::SAME_ORIGIN,
+        101,
+        @|example|::SITE[..],
+        ca,
+        @|example|::IP[..],
+        @|example|::IP[..],
+        5000,
+        1025,
+        @mutable state,
+        @mutable slots[..],
+        1
+    );
+    |quic|::revoke(@mutable app);
+    let revoked: |quic|::Result = blocks? |ordered|::serve::<State, refill>(
+        @mutable app,
+        |browser|::SAME_ORIGIN,
+        101,
+        @|example|::SITE[..],
+        ca,
+        @|example|::IP[..],
+        @|example|::IP[..],
+        5000,
+        1,
+        @mutable state,
+        @mutable slots[..],
+        1
+    );
+    state.calls == 0 && mixed.outcome == |nav|::REFUSED && over.outcome == |nav|::REFUSED && revoked.outcome == |nav|::REFUSED
+}
+
+machine test(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let denied: bool8 = blocks? refused(ca);
+    let normal: bool8 = blocks? attempt(ca, Scenario::Normal, |h3|::OK);
+    let mixed: bool8 = blocks? attempt(ca, Scenario::CrossOrigin, |h3|::REFUSED);
+    let over: bool8 = blocks? attempt(ca, Scenario::OverBudget, |h3|::LIMIT);
+    let cancel: bool8 = blocks? attempt(ca, Scenario::Cancel, |h3|::CANCELLED);
+    let late: bool8 = blocks? attempt(ca, Scenario::Expired, |h3|::TIMED_OUT);
+    let shutdown: bool8 = blocks? attempt(ca, Scenario::Retire, |h3|::GOAWAY);
+    let redirect: bool8 = blocks? attempt(ca, Scenario::Redirect, |h3|::OK);
+    transition {
+        !denied -> 114,
+        !normal -> 115,
+        !mixed -> 116,
+        !over -> 117,
+        !cancel -> 118,
+        !late -> 119,
+        !shutdown -> 120,
+        !redirect -> 121,
+        _ -> 0
+    }
+}

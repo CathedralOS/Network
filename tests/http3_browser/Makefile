@@ -14,7 +14,7 @@ check:
 peers:
 	@umask 077; d=$$(mktemp -d "$$PWD/build/http3_browser/peer.XXXXXXXX"); pid=""; \
 	  cleanup() { if [[ -n $$pid ]]; then kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; fi; rm -rf "$$d"; }; \
-	  trap cleanup EXIT; cp tests/http3_browser/{peer.conf,transfer.txt,expected.txt,resources.txt,content.txt,streams.awk,document.awk,ordered.awk} "$$d"; cd "$$d"; \
+	  trap cleanup EXIT; cp tests/http3_browser/{peer.conf,transfer.txt,expected.txt,resources.txt,content.txt,streams.awk,document.awk,ordered.awk,pool.awk} "$$d"; cd "$$d"; \
 	  sed -i '/^http {/a\    http3_max_concurrent_streams $(CREDIT);' peer.conf; \
 	  if [[ -n "$(STREAM_IDS)" ]]; then sed -i 's/^error_log stderr;/error_log quic-debug.log debug;/' peer.conf; fi; \
 	  printf '0123456789ABCDEF%.0s' {1..8193} >upload; printf 012 >>upload; mkdir -p public/transfer; head -c 131091 /dev/zero >public/transfer/download; \
@@ -34,7 +34,7 @@ peers:
 	  code=0; G_DEBUG=fatal-warnings timeout 30 $(TRACE) $(if $(TRACE),-o $(LOG)) ../http3_browser "$$PWD/ca.pem" </dev/null >events || code=$$?; \
 	  kill "$$pid"; wait "$$pid"; pid=""; \
 	  debug_log=(); if [[ -n "$(STREAM_IDS)" ]]; then debug_log=(quic-debug.log); fi; \
-	  if [[ $$code != 0 ]]; then cat transfer.log files.log 2>/dev/null || :; cat observed.log; cat time.log pages.log retire.log 2>/dev/null || :; cat content.log 2>/dev/null || :; exit "$$code"; fi; diff -u expected.txt observed.log; \
+	  if [[ $$code != 0 ]]; then cat pool.log pool-end.log 2>/dev/null || :; cat transfer.log files.log 2>/dev/null || :; cat observed.log; cat time.log pages.log retire.log 2>/dev/null || :; cat content.log 2>/dev/null || :; exit "$$code"; fi; diff -u expected.txt observed.log; \
 	  LC_ALL=C sort transfer.log | diff -u transfer.txt -; cmp events <(printf createdupdated); test "$$(wc -l <files.log)" = 4; \
 	  while read -r body; do cmp upload "$$body"; done <files.log; \
 	  awk '$$4 ~ /^\/asset\/[a-h]$$/ { if (seen && seen!=$$1) exit 1; seen=$$1 }' resources.log; \
@@ -42,6 +42,7 @@ peers:
 	  if [[ -n "$(STREAM_IDS)" && "$(CREDIT)" = 1 ]]; then grep -F 'STOP_SENDING id:0x0 err:0x10c' quic-debug.log; fi; \
 	  awk -v debug="$(STREAM_IDS)" -f streams.awk -f document.awk "$${debug_log[@]}" bundle.log; \
 	  awk -v debug="$(STREAM_IDS)" -f streams.awk -f ordered.awk "$${debug_log[@]}" pages.log retire.log; \
+	  awk -v debug="$(STREAM_IDS)" -f streams.awk -f pool.awk "$${debug_log[@]}" pool.log pool-end.log; \
 	  LC_ALL=C sort content.log | diff -u content.txt -; \
 	  cut -d' ' -f2- resources.log | LC_ALL=C sort | diff -u resources.txt -; \
 	  awk '{print $$5,$$6,$$8}' group.log | LC_ALL=C sort | diff -u <(printf '/batch 200 user=first\n/batch 200 user=other\n') -
@@ -51,8 +52,8 @@ trace: check
 	for log in build/http3_browser/network-{1,128}.log; do \
 	  if grep -E 'connect\(.*sa_family=AF_INET' "$$log"; then exit 1; fi; \
 	  if grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' "$$log" | grep -Ev 'sin_port=htons\(3544[89]\).*inet_addr\("127.0.0.[12]"\)'; then exit 1; fi; \
-	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 48; \
-	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 48) }' "$$log"; \
+	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 55; \
+	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 55) }' "$$log"; \
 	done
 
 .PHONY: streams
