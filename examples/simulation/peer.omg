@@ -1,0 +1,169 @@
+use {network_topology}/network.omg as net;
+use {network_sockets}/service.omg as api;
+use {network_sockets}/model.omg as m;
+use {network_internet}/address.omg as ip;
+use {network_neighbor}/frames.omg as neighbor;
+use {network_routing}/table.omg as rt;
+use {network_transport}/routed.omg as r;
+use trace.omg as t;
+public const REQUEST: [u8; 56] = "GET /lab HTTP/1.1\r\nHost: lab.test\r\nConnection: close\r\n\r\n";
+public data Peer {
+    service: |m|::Service;
+    port: |net|::Port;
+    link: |neighbor|::Link;
+    socket: |m|::Handle;
+    listener: |m|::Handle;
+    closing: bool8;
+    sent: bool8;
+    received: bool8;
+    lost: bool8;
+    recovered: bool8;
+}
+
+machine link(
+    v6: bool8,
+    side: u8
+) -> |neighbor|::Link {
+    let local: |ip|::IP = match v6 {
+        true -> |ip|::ipv6([32, 1, 13, 184, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, side]),
+        false -> |ip|::ipv4(0xc0000200 + (side as u32))
+    };
+    |neighbor|::Link { scope: 7, local: local, mac: 0x020000000000 + (side as u64) }
+}
+
+public machine install(
+    p: @mutable Peer,
+    port: |net|::Port
+)
+    crashes? Trap
+{
+    p.port = port;
+    let v6: bool8 = port.index >= 2;
+    let server: bool8 = port.index % 2 == 1;
+    let side: u8 = match server {
+        true -> 2,
+        false -> 1
+    };
+    p.link = link(v6, side);
+    let bits: u8 = match v6 {
+        true -> 64,
+        false -> 24
+    };
+    let route: |rt|::Route = |rt|::Route {
+        id: 3,
+        scope: 7,
+        prefix: |rt|::network(p.link.local, bits),
+        bits: bits,
+        kind: |rt|::Kind::OnLink,
+        mtu: 1500,
+        ..
+    };
+    |t|::check(|rt|::put(@mutable p.service.context.routes, route, 0) in |rt|::Status::Added);
+    let policy: |m|::Policy = |m|::Policy { scope: 7, sockets: 2, send_bytes: 4096, expires: 30000 };
+    |t|::check(|api|::grant(@mutable p.service, 1, policy, 0) in |m|::Status::OK);
+    let service: u16 = match v6 {
+        true -> 7007,
+        false -> 80
+    };
+    let binding: |r|::Binding = |r|::Binding {
+        link: p.link,
+        peer: link(v6, 3u8 -| side).local,
+        local_port: match server {
+            true -> service,
+            false -> 49152
+        },
+        remote_port: match {
+            !server -> service,
+            v6 -> 49152,
+            _ -> 0
+        },
+        ..
+    };
+    let op: |m|::Opened = match {
+        v6 && server -> |api|::receive_first(@mutable p.service, 1, binding, 0),
+        v6 -> |api|::open(@mutable p.service, 1, |m|::Mode::Datagram, binding, 0, 0),
+        server -> |api|::listen(@mutable p.service, 1, binding, 1, 5000, 0),
+        _ -> |api|::open(@mutable p.service, 1, |m|::Mode::Connect, binding, 1200, 0)
+    };
+    |t|::check(op.status in |m|::Status::OK);
+    match server && !v6 {
+        true -> {
+            p.listener = op.handle;
+        },
+        false -> {
+            p.socket = op.handle;
+        }
+    };
+}
+
+machine write(
+    p: @mutable Peer,
+    bytes: @[u8],
+    now: u64
+)
+    crashes? Trap
+{
+    |t|::check(|api|::write(@mutable p.service, 1, p.socket, bytes, now).count == bytes.length);
+    p.sent = true;
+}
+
+machine read(
+    p: @mutable Peer,
+    expected: @[u8],
+    now: u64
+)
+    crashes? Trap
+{
+    mutable b: [u8; 256];
+    let n: u64 = |api|::read(@mutable p.service, 1, p.socket, @mutable b[..], now).count;
+    |t|::check(n <= 256 && @b[..n] == expected);
+    p.received = true;
+}
+
+public machine step(
+    p: @mutable Peer,
+    now: u64
+)
+    crashes? Trap
+{
+    match p.listener.generation != 0 && p.socket.generation == 0 {
+        true -> {
+            let child: |m|::Accepted = |api|::accept(@mutable p.service, 1, p.listener, now);
+            match child.status in |m|::Status::OK {
+                true -> {
+                    |t|::check(child.binding.remote_port == 49152);
+                    p.socket = child.handle;
+                    |t|::check(|api|::cancel(@mutable p.service, 1, p.listener));
+                },
+                false -> |t|::check(child.status in |m|::Status::WouldBlock)
+            };
+        },
+        false -> {}
+    };
+    let state: |m|::Ready = |api|::ready(@mutable p.service, 1, p.socket, now);
+    match !p.received && state.readable {
+        true ->
+            match p.port.index {
+                0 -> read(p, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello\n", now),
+                1 -> read(p, @REQUEST[..], now),
+                _ -> read(p, "datagram", now)
+            },
+        false -> {}
+    };
+    match !p.sent && state.writable && (p.port.index % 2 == 0 || p.received) {
+        true ->
+            match p.port.index {
+                0 -> write(p, @REQUEST[..], now),
+                1 -> write(p, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello\n", now),
+                _ -> write(p, "datagram", now)
+            },
+        false -> {}
+    };
+    match p.port.index < 2 && p.received && p.sent && !p.closing {
+        true -> {
+            p.closing = |api|::shutdown(@mutable p.service, 1, p.socket, now);
+            |t|::check(p.closing);
+        },
+        false -> {}
+    };
+}

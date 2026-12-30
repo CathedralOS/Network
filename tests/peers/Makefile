@@ -29,6 +29,7 @@ check: resolver
 	$(MAKE) -f tools/segments/Makefile compare
 	$(MAKE) inspect
 	$(MAKE) -f tests/differential/Makefile
+	$(MAKE) -f examples/simulation/Makefile compare
 
 resolver:
 	timeout 120 $(OMEGA) build --build-dir build/resolver-example examples/resolver/build.omg </dev/null

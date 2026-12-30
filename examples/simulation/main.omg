@@ -1,0 +1,157 @@
+use {system}/console/console.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {network_link}/link.omg as l;
+use {network_topology}/network.omg as net;
+use {network_neighbor}/frames.omg as neighbor;
+use {network_transport}/frame.omg;
+use {network_sockets}/driver.omg as d;
+use {network_sockets}/service.omg as api;
+use trace.omg as t;
+use peer.omg as p;
+
+data Lab {
+    wire: |net|::Network;
+    peers: [|p|::Peer; 4];
+    trace: |t|::Trace;
+}
+
+machine send(
+    lab: @mutable Lab,
+    i: u64,
+    bytes: @[u8],
+    drop: bool8,
+    note: @[u8]
+)
+    requires i < 4
+    crashes? Trap
+{
+    let src: |net|::Port = lab.peers[i].port;
+    let r: |l|::Result = |net|::send(@mutable lab.wire, src, bytes, 2, drop);
+    |t|::check((drop && r.status == |l|::Status::Lost) || (!drop && r.status == |l|::Status::Queued));
+    |t|::packet(@mutable lab.trace, i, lab.wire.now, bytes, note);
+}
+
+machine receive(
+    lab: @mutable Lab,
+    horizon: u64
+)
+    crashes? Trap
+{
+    mutable f: |frame|::Frame;
+    let result: |net|::Delivery = |net|::advance(@mutable lab.wire, horizon, @mutable f.bytes[..]);
+    let i: u64 = result.event.destination.index;
+    let n: u64 = result.event.transit.size;
+    f.size = n;
+    match result.status == |l|::Status::Delivered && i < 4 && n <= 1514 {
+        true -> {
+            let reply: |neighbor|::Frame = |neighbor|::answer(lab.peers[i].link, @f.bytes[..n]);
+            match reply.size > 0 && reply.size <= 86 {
+                true -> send(lab, i, @reply.bytes[..reply.size], false, "neighbor reply"),
+                false -> {
+                    _ = |d|::input_with_syn(@mutable lab.peers[i].service, 7, @f, 6200, lab.wire.now, 30000);
+                }
+            };
+        },
+        false -> |t|::check(result.status == |l|::Status::Idle)
+    };
+}
+
+machine drain(
+    lab: @mutable Lab,
+    i: u64,
+    left: u64
+) -> u64
+    requires i < 4
+    crashes? Trap
+    terminates by left
+{
+    |t|::check(left > 0);
+    mutable f: |frame|::Frame;
+    let e: |d|::Event = |d|::poll(@mutable lab.peers[i].service, @mutable f, lab.wire.now);
+    let n: u64 = f.size;
+    let request: bool8 = i == 0 && n >= 56 && n <= 1514 && lab.peers[i].sent && @f.bytes[n - 56..n] == @|p|::REQUEST[..];
+    match {
+        n == 0 -> {},
+        n > 1514 -> |t|::check(false),
+        request && !lab.peers[i].lost -> {
+            lab.peers[i].lost = true;
+            send(lab, i, @f.bytes[..n], true, "drop GET after capture");
+        },
+        request && e.retry -> {
+            lab.peers[i].recovered = true;
+            send(lab, i, @f.bytes[..n], false, "retry GET");
+        },
+        _ -> send(lab, i, @f.bytes[..n], false, "send")
+    };
+    transition {
+        n == 0 || left == 0 -> e.deadline,
+        _ -> drain(lab, i, left - 1)
+    }
+}
+
+machine pump(
+    lab: @mutable Lab,
+    i: u64,
+    timer: u64
+) -> u64
+    requires i < 4
+    crashes? Trap
+    terminates by 4u64 -| i
+{
+    |p|::step(@mutable lab.peers[i], lab.wire.now);
+    let due: u64 = drain(lab, i, 16);
+    let wake: u64 = match due != 0 && due < timer {
+        true -> due,
+        false -> timer
+    };
+    transition {
+        i >= 3 -> wake,
+        _ -> pump(lab, i + 1, wake)
+    }
+}
+
+machine run(
+    lab: @mutable Lab,
+    left: u64
+)
+    crashes? Trap
+    terminates by left
+{
+    let wake: u64 = pump(lab, 0, 10000);
+    let done: bool8 = lab.peers[0].received && lab.peers[1].received && lab.peers[2].received && lab.peers[3].received && |net|::next(@lab.wire).transit.token == 0
+        && |api|::pending(@mutable lab.peers[1].service, 1, lab.wire.now) == 0;
+    |t|::check(left > 0 && lab.wire.now < 10000);
+    match !done {
+        true -> receive(lab, wake),
+        false -> {}
+    };
+    transition {
+        done || left == 0 -> {},
+        _ -> run(lab, left - 1)
+    }
+}
+
+public machine main()
+    crashes? Trap
+    reaches |io|::StandardOutput + |proc|::ProcessExit
+{
+    mutable lab: Lab;
+    let slow: |l|::Config = |l|::Config { mtu: 1514, bytes_per_tick: 64 };
+    let fast: |l|::Config = |l|::Config { mtu: 1514, bytes_per_tick: 512 };
+    let web: |net|::Cable = |net|::connect(@mutable lab.wire, 0, 1, slow, fast);
+    let udp: |net|::Cable = |net|::connect(@mutable lab.wire, 2, 3, fast, slow);
+    |p|::install(@mutable lab.peers[0], web.a);
+    |p|::install(@mutable lab.peers[1], web.b);
+    |p|::install(@mutable lab.peers[2], udp.a);
+    |p|::install(@mutable lab.peers[3], udp.b);
+    |t|::start(@mutable lab.trace);
+    run(@mutable lab, 256);
+    |t|::check(lab.peers[0].recovered && |net|::counters(@lab.wire, 0).lost == 1);
+    |t|::finish(@mutable lab.trace, @lab.wire, 0);
+    match lab.trace.size <= 32768 {
+        true -> |console|::Console::write(@lab.trace.bytes[..lab.trace.size]),
+        false -> |t|::check(false)
+    };
+    |proc|::ProcessExit::exit_process(0)
+}
