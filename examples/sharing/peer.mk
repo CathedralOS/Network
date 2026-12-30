@@ -163,37 +163,53 @@ verify:
 .PHONY: replay
 replay:
 	@inspect=build/inspect/inspect
-	for mode in allowed cancelled disconnected; do
+	object() {
+	    local status=0
+	    timeout 10 "$$inspect" "$$capture" --follow "$$1" --object 1 </dev/null >"$$prefix-$$2.body" 2>"$$prefix-$$2.log" || status=$$?
+	    test "$$status" = "$$3"
+	    if test "$$status" != 0; then test ! -s "$$prefix-$$2.body"; fi
+	}
+	for mode in allowed cancelled disconnected stream pressure ambiguous; do
 	    capture="examples/sharing/$$mode.pcap"
 	    prefix="build/sharing-$$mode"
 	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.flags.syn == 1 && tcp.dst_port == 18181' </dev/null >"$$prefix.syn"
 	    test "$$(wc -l <"$$prefix.syn")" = 3
 	    slow=$$(awk '$$2 == 41811 {print $$1}' "$$prefix.syn")
 	    fast=$$(awk '$$2 == 41812 {print $$1}' "$$prefix.syn")
-	    timeout 10 "$$inspect" "$$capture" --follow "$$fast" --object 1 </dev/null >"$$prefix-fast.body"
-	    printf pong | cmp - "$$prefix-fast.body"
 	    timeout 10 "$$inspect" "$$capture" --follow "$$slow" --sequence </dev/null >"$$prefix.jsonl"
 	    zero=$$(sed -nE 's/.*"packet":([0-9]+),"from":"a".*"effective_window":0,.*"zero_window":true,.*/\1/p' "$$prefix.jsonl" | head -1)
-	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.src_port == 41812 && tcp.flags.fin == 1' </dev/null >"$$prefix.fin"
-	    fin=$$(awk 'NR == 2 {print $$1}' "$$prefix.fin")
-	    test "$$zero" -lt "$$fin"
 	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.flags.reset == 1' </dev/null >"$$prefix.rst"
-	    if test "$$mode" = allowed; then
-	        timeout 10 "$$inspect" "$$capture" --follow "$$slow" --object 1 </dev/null >"$$prefix-slow.body"
+	    case "$$mode" in
+	        pressure|ambiguous)
+	            object "$$fast" fast 9
+	            test "$$(wc -l <"$$prefix.rst")" = 2
+	            stopped=$$(awk '$$2 == 41812 {print $$1}' "$$prefix.rst");;
+	        *)
+	            object "$$fast" fast 0
+	            if test "$$mode" = stream; then
+	                {
+	                    printf 'id: first\nevent: progress\ndata: started\n\n:'
+	                    printf 'pulse%.0s' {1..29}
+	                    printf '\nid: second\ndata: left\ndata: right\n\n'
+	                } | cmp - "$$prefix-fast.body"
+	            else printf pong | cmp - "$$prefix-fast.body"
+	            fi
+	            timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.src_port == 41812 && tcp.flags.fin == 1' </dev/null >"$$prefix.fin"
+	            stopped=$$(awk 'NR == 2 {print $$1}' "$$prefix.fin")
+	            if test "$$mode" = cancelled; then
+	                test "$$(wc -l <"$$prefix.rst")" = 2
+	                test "$$stopped" -lt "$$(awk '$$2 == 41811 {print $$1}' "$$prefix.rst")"
+	            else test "$$(wc -l <"$$prefix.rst")" = 1
+	            fi;;
+	    esac
+	    test "$$zero" -lt "$$stopped"
+	    if test "$$mode" = cancelled || test "$$mode" = disconnected; then
+	        object "$$slow" slow 9
+	        if grep -Fq '"window_update":true' "$$prefix.jsonl"; then exit 1; fi
+	    else
+	        object "$$slow" slow 0
 	        printf 's%.0s' {1..8192} | cmp - "$$prefix-slow.body"
 	        opened=$$(sed -nE 's/.*"packet":([0-9]+),"from":"a".*"effective_window":[1-9][0-9]*,.*"window_update":true,.*/\1/p' "$$prefix.jsonl" | head -1)
-	        test "$$fin" -lt "$$opened"
-	    else
-	        status=0
-	        timeout 10 "$$inspect" "$$capture" --follow "$$slow" --object 1 </dev/null >"$$prefix-slow.body" 2>"$$prefix.log" || status=$$?
-	        test "$$status" = 9
-	        test ! -s "$$prefix-slow.body"
-	        if grep -Fq '"window_update":true' "$$prefix.jsonl"; then exit 1; fi
-	    fi
-	    if test "$$mode" = cancelled; then
-	        test "$$(wc -l <"$$prefix.rst")" = 2
-	        test "$$fin" -lt "$$(awk '$$2 == 41811 {print $$1}' "$$prefix.rst")"
-	    else
-	        test "$$(wc -l <"$$prefix.rst")" = 1
+	        test "$$stopped" -lt "$$opened"
 	    fi
 	done

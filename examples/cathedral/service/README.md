@@ -16,7 +16,8 @@ driver, broker and shared-page contracts.
 | [Chromatic](../../chromatic/build.omg) | [LinkedPage](../../chromatic/main.omg) | DNS, redirect, HTML, stylesheet, validation, badge |
 
 The separate [sharing profile](../../sharing/) starts a third task.
-It reuses `broker.start` through DNS and selects a socket owner per
+It can cancel a bounded [EventSource subscription](../../sharing/control/subscription.omg)
+while a file transfer has no credit. It reuses `broker.start` through DNS and selects a socket owner per
 channel via `pump.grant_owner` and `pump.open_for`. Only the trusted
 provider decides which channel gets which owner. Read its
 [control contract](../../sharing/control/credit.omg) before sending

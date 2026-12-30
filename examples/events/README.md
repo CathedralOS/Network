@@ -3,7 +3,8 @@
 Run an isolated subscription from userspace with `GUEST=events`. This
 entry needs Cathedral and the Network checkout. It uses neither a
 browser nor Chromatic. The fixture is cleartext and restricted to a
-synthetic origin on a private loopback network.
+synthetic origin on a private loopback network. For a single subscription
+sharing the device with a stalled reader, see [the sharing guest](../sharing/).
 
 | Event | First decision | Next owner |
 | --- | --- | --- |
