@@ -10,7 +10,10 @@ def hex:
   else (.[0] | tostring) + (("000000000"+(.[1] | tostring))[-9:]) end;
 
 def normalize($name):
-  if $name | endswith(".checksum_status") then
+  if . == "True" then "1"
+  elif . == "False" then "0"
+  elif $name == "tcp.options.sack_permitted" and . == "0402" then "1"
+  elif $name | endswith(".checksum_status") then
     # TShark bad, good, unverified, absent -> Omega status codes.
     ({"0":"3","1":"2","2":"4","3":"1"}[.] // error("checksum status"))
   elif $name | endswith(".fragment_offset") then (tonumber * 8 | tostring)

@@ -1,7 +1,7 @@
 # Packet evidence
 
 Call `inspect(frame, link_type, original_length)` on one record. The returned
-Report owns up to 48 numeric fields and no references into the capture.
+Report owns up to 64 numeric fields and no references into the capture.
 Offsets start at the first byte of the frame. Add the capture record's offset
 to locate a field in the file. Field IDs are stable, and `name(id)` provides
 the query spelling. A repeated ID represents another occurrence in wire order.
@@ -26,6 +26,8 @@ DHCPv4. These selections carry no authority or guarantee of intent.
 | 80–95 | DHCPv4 BOOTP addresses and transaction ID, message type, server identifier, requested IP, lease timers and first router, DNS server and subnet mask |
 | 100 | NULL or LOOP address family |
 | 101–106 | Linux cooked protocol, packet type, hardware type, address length, six-byte source address and SLL2 interface index |
+| 110–118 | TCP declared payload length and individual FIN, SYN, RST, PSH, ACK, URG, ECE and CWR bits |
+| 119–125 | TCP MSS, raw window scale shift, SACK permission, timestamp and echo, repeated SACK left and right edges |
 
 OK describes these supported fields. It says nothing about omitted sections,
 the trustworthiness of a sender or whether delivery should be permitted.
@@ -99,3 +101,17 @@ caller's header. IP, ARP or VLAN processing resumes at its payload without
 rebasing the fields or losing the original capture length. Validate the
 encapsulation and keep its own fields separately. The API neither probes
 unknown headers nor runs third-party plugins.
+
+## TCP flags and options
+
+The eight named flags are numeric booleans on the flags byte. The combined
+`tcp.flags` field retains all nine supported bits. `tcp.payload_length`
+is the declared transport length minus the TCP header length, even for a
+short capture with a valid data offset. It points to the data offset byte
+and never authorizes a payload read. Option fields require a complete,
+validated TCP header. Each SACK block emits its raw left and right sequence
+edges in order. MSS and window scale are observed advertisements and imply
+no negotiated connection state. A zero timestamp echo remains observable.
+
+Use `MAX_FIELDS` when iterating packet observations. A field budget overrun
+sets `overflow` and produces `LIMIT` with the earlier fields retained.

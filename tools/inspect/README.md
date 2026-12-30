@@ -330,3 +330,16 @@ combines a big-endian Simple Packet and a little-endian Enhanced Packet,
 declared section lengths, binary resolution, a negative seconds offset,
 a packet comment, no-copy options and a synthetic secrets block. Filtering
 for `frame.contains=450000` produces this [expected subset](section-subset.pcapng).
+
+## TCP options and flags
+
+```sh
+build/inspect/inspect tests/differential/tcp-options.pcap --tsv tcp.options.mss,tcp.options.window_scale,tcp.options.timestamp --where 'tcp.flags.syn=true && tcp.flags.ack=false && tcp.flags & 0xc0'
+build/inspect/inspect tests/differential/tcp-options.pcap tcp.options.sack_left,tcp.options.sack_right
+```
+
+The first command selects the SYN and reports MSS 1460, raw window scale
+shift 7 and timestamp 74565. The second command preserves both SACK
+blocks on the ACK. Sequence coordinates and timestamps are raw wire
+values. A bare named flag tests field presence. Compare it to `true` or
+`false` to test its value.

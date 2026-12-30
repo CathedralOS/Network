@@ -7,18 +7,19 @@ TSHARK ?= tshark
 EDITCAP ?= editcap
 INSPECT ?= build/inspect/inspect
 FIELDS := frame.number frame.time_epoch frame.len frame.cap_len $(shell cut -f2 $(SRC)/fields.tsv | tr , '\n' | sort -u)
-CHECKSUMS := -o ip.check_checksum:TRUE -o udp.check_checksum:TRUE -o tcp.check_checksum:TRUE
+CHECKSUMS := -o tcp.relative_sequence_numbers:FALSE -o ip.check_checksum:TRUE -o udp.check_checksum:TRUE -o tcp.check_checksum:TRUE
 .PHONY: compare
 compare:
 	mkdir -p $(D)
 	cp tests/replay/dns.pcap $(D)/dns.pcap
 	cp tools/inspect/tcp.pcap $(D)/tcp.pcap
 	cp $(SRC)/mixed.pcap $(D)/mixed.pcap
+	cp $(SRC)/tcp-options.pcap $(D)/tcp-options.pcap
 	cp $(SRC)/links.pcapng $(D)/links.pcapng
 	for name in dns mixed; do timeout 10 $(EDITCAP) -F pcapng $(D)/$$name.pcap $(D)/$$name.pcapng; done
 	timeout 10 $(EDITCAP) -F pcapng -s 42 $(D)/dns.pcap $(D)/short.pcapng
 	timeout 10 $(EDITCAP) -F pcapng -r -s 62 $(D)/mixed.pcap $(D)/tcp-short.pcapng 2
-	for name in dns.pcap dns.pcapng short.pcapng mixed.pcap mixed.pcapng tcp-short.pcapng tcp.pcap links.pcapng; do \
+	for name in dns.pcap dns.pcapng short.pcapng mixed.pcap mixed.pcapng tcp-short.pcapng tcp.pcap links.pcapng tcp-options.pcap; do \
 	  capture=$(D)/$$name; \
 	  timeout 10 $(TSHARK) -n -r "$$capture" $(CHECKSUMS) -T json $(addprefix -e ,$(FIELDS)) >"$$capture.tshark"; \
 	  timeout 10 $(INSPECT) "$$capture" >"$$capture.jsonl"; \
@@ -50,7 +51,7 @@ compare:
 	test -s $(D)/selected-links.tsv
 	jq -e '.status == "short"' $(D)/tcp-short.pcapng.jsonl
 	cut -f1 $(SRC)/fields.tsv | LC_ALL=C sort >$(D)/expected-names
-	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual | LC_ALL=C sort -u >$(D)/observed-names
+	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual $(D)/tcp-options.pcap.actual | LC_ALL=C sort -u >$(D)/observed-names
 	diff -u $(D)/expected-names $(D)/observed-names
 	timeout 10 $(INSPECT) $(D)/tcp.pcap --follow 1 --hex >$(D)/follow.jsonl
 	timeout 10 $(TSHARK) -n -r $(D)/tcp.pcap -T json -e frame.number -e tcp.stream -e frame.len -e frame.cap_len -e tcp.len -e tcp.seq_raw -e tcp.payload -e tcp.srcport >$(D)/follow.tshark
@@ -77,3 +78,7 @@ compare:
 	timeout 10 $(INSPECT) tools/inspect/application.pcap --follow 9 --tls >>$(D)/application.jsonl
 	timeout 10 $(TSHARK) -n -r tools/inspect/application.pcap -T json -e frame.number -e http.request.method -e http.response.code -e websocket.opcode -e websocket.payload_length -e tls.record.content_type -e tls.record.length >$(D)/application.tshark
 	jq -es --slurpfile tshark $(D)/application.tshark -f $(SRC)/application.jq $(D)/application.jsonl
+	timeout 10 $(TSHARK) -n -r $(D)/tcp-options.pcap -Y 'tcp.flags.syn == 1 && tcp.flags.ack == 0 && tcp.flags & 0xc0' -T fields -e frame.number -e tcp.options.mss_val -e tcp.options.wscale.shift -e tcp.options.timestamp.tsval >$(D)/options.reference.tsv
+	timeout 10 $(INSPECT) $(D)/tcp-options.pcap --tsv tcp.options.mss,tcp.options.window_scale,tcp.options.timestamp --where 'tcp.flags.syn=true && tcp.flags.ack=false && tcp.flags & 0xc0' >$(D)/options.actual.tsv
+	tail -n +2 $(D)/options.actual.tsv | diff -u $(D)/options.reference.tsv -
+	test -s $(D)/options.reference.tsv
