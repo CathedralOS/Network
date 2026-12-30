@@ -156,8 +156,10 @@ sequence ranges. A D-SACK is a first range ending at or below the ACK
 or a first above-ACK range contained by the second. The parser rejects
 ambiguous, crossed, empty and otherwise overlapping blocks. It does
 not verify negotiation. A reported gap counts positions between the
-cumulative ACK and the closest above-ACK block. This alone cannot
-identify missing or retransmitted packets.
+cumulative ACK and the closest above-ACK block. `Selective.covered`
+counts positions in the union of above-ACK blocks on this segment,
+excluding duplicates. A below-ACK D-SACK alone has zero coverage. This
+evidence alone cannot identify missing or retransmitted packets.
 
 See the [capture-wide examples](../../tools/inspect/guides/tcp.md#timestamps-and-selective-acks)
 for reporting and [independent comparisons](../../tests/differential/#tcp-clocks-and-selective-acks).
