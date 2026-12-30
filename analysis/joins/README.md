@@ -97,6 +97,16 @@ alias TTL. Zero or high-bit TTLs are expired. Missing or backward time
 stamps cannot supply a live candidate. A raw tick difference is available
 only for comparable clocks.
 
+## Export a reference
+
+Before releasing the answer table, follow a live or rejected reference
+to its retained reply. Pass the first TCP packet number, its original
+record, the reply and the reference reason to [`describe`](evidence.omg).
+The resulting `Evidence` owns 13 numbered fields. A zero query packet
+means unknown. Test `has_delay` and `comparable` separately before using
+the two durations. [Inspector output](../../tools/inspect/guides/protobuf.md#dns-and-tcp-openings)
+shows how to represent absence and zero independently.
+
 ## Bounds and checks
 
 Storage covers 32 interface IDs and 256 retained reply sets per capture.

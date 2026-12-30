@@ -55,3 +55,4 @@ joins:
 	@for options in '--flows 1' '--capture' '--where http.request'; do \
 	  rc=0; timeout 10 $(INSPECT) $(JOIN_CAPTURE) --joins --capture $$options >$(D)/joins-refused 2>/dev/null || rc=$$?; test "$$rc" = 2; test ! -s $(D)/joins-refused; \
 	done
+	$(MAKE) -s -f tests/schema/joins.mk check D=$(D) INSPECT=$(INSPECT)

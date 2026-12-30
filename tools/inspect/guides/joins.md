@@ -51,6 +51,14 @@ interface, device and VLAN stack as the connection. They follow aliases
 within one Answer section and ignore Additional addresses. Connections
 observed before a reply keep their original result.
 
+## Export metadata to another tool
+
+Use [`--joins --protobuf`](protobuf.md#dns-and-tcp-openings) to separate the
+connection rows from the list of supporting and rejected observations.
+Both use the first TCP packet number as the key. The binary report
+omits names, addresses and payloads. It retains ports, sequence numbers
+and timestamps, which can still identify traffic.
+
 ## Save the referenced packets
 
 Use `--joins --capture` with an unchanged seekable file. The predicate

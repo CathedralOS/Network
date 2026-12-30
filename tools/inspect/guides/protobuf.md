@@ -3,7 +3,8 @@
 Choose [packets](#packet-trees) to retain every field occurrence and
 [conversations](#conversations) for bidirectional totals. Use
 [diagnostics](#packet-diagnostics) for just the findings and [TCP segments](#tcp-segments)
-for ACK links and receive windows. Record the
+for ACK links and receive windows. [DNS and TCP openings](#dns-and-tcp-openings)
+connect replies to handshakes. Record the
 command with each file so a reader can choose the corresponding schema.
 
 ## Packet diagnostics
@@ -171,3 +172,27 @@ the inspector emitted 21,937,572 bytes in 0.65 seconds with a 53,252 KiB
 peak resident set. These numbers cover the inspector alone. After decoding
 with protoc 3.21.12, every stream number, final frame and reply destination
 port matched TShark 4.4.19. Measure again on the intended hardware.
+
+## DNS and TCP openings
+
+```sh
+build/inspect/inspect tests/differential/joins.pcap --joins --protobuf \
+  --where 'tcp.stream=7' >build/opening.pb &&
+protoc -Itools/inspect --decode=cathedral.network.joins.v1.Report \
+  joins.proto <build/opening.pb
+```
+
+[Report](../joins.proto) carries connections in field 1 and references
+in field 2, ordered by the first TCP packet number within each list.
+Here `first=17` links query 15 and reply 16 to the opening through ACK 19.
+References can be absent or multiple. Check `reason` on **every** reference.
+Only `LIVE` entries contribute to the candidate count. An unknown query
+has no `query_packet`. An absent duration differs from zero elapsed ticks.
+Use the [clock and matching rules](joins.md) when comparing observations.
+
+Field 3 must end the report with `schema_version=1`. Treat exit 4 as
+partial evidence even when decoding succeeds. Inspect `evicted_queries`,
+`omitted_dns`, `omitted_references` and `untracked_packets`. A filtered
+report still counts all DNS inputs in the summary. Select one format per
+invocation. Use [capture export](joins.md#save-the-referenced-packets) for
+the actual packets.
