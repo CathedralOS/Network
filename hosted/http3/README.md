@@ -8,7 +8,7 @@ owns QUIC setup, datagram exchange, timeouts and teardown. Follow
 [streams.omg](streams.omg) for request submission, response fields and
 body reads, or [provider.omg](provider.omg) for the native ABI.
 
-This optional Linux x86-64 package serves one to eight concurrent authenticated GETs. Omega
+This optional Linux x86-64 package serves one to eight concurrent authenticated GET, POST and PUT requests. Omega
 chooses the authority, runs the datagram loop, drives timeouts and validates
 the decoded response. Cloudflare quiche 0.30.2 supplies QUIC, HTTP/3, QPACK
 and TLS 1.3 through its BoringSSL backend. See the [application
@@ -105,6 +105,49 @@ and the same final field block throughout each stream.
   discard all tentative output, including delivered prefixes. Perform
   irreversible work only after confirmation. The callback runs outside
   native code with no services. A deadline cannot preempt a callback.
+
+## Sending request bodies
+
+Use `upload::<Input, State, Reader, Sink>` for mixed GET, POST and PUT.
+Pass the granted origin, an independent list of allowed methods by index,
+the request list, an equally sized list of Upload values (method and
+length), the interface and destination, trust bundle, deadline interval,
+and separate mutable producer and consumer states. See
+[uploading and rejected](../../tests/http3/main.omg). Never derive the
+grants from untrusted input. Check any application path restrictions
+before submission.
+
+All indices must be authorized and all URLs must share the grant.
+A GET with a nonzero length is refused. POST and PUT carry the exact
+Content-Length, including zero. The total request data budget is 256 MiB.
+Each call uses a fresh connection with no redirects, retries at the HTTP
+layer, early data or Alt-Svc. Retrying a failure can duplicate side effects.
+
+[Producer](delivery.omg) receives an index, the next byte offset for
+that request and a window of 1 to 4096 bytes. Write the next prefix
+and return its length, which may be shorter than the window. Returning
+zero cancels the batch. Reporting more than the window fails it. Expect
+no calls for empty bodies or before successful peer authentication.
+[The sender](upload.omg) checks writable capacity before requesting
+bytes, preserves partially accepted data and visits each stream once per
+transport pass. There are at most eight pending windows and 524288
+transport iterations. The deadline and iteration limit can end very
+small or slow writes early.
+
+Response delivery uses the same consumer contract as `stream`. Reject a
+premature final response before delivering its headers if the request
+body has not been fully accepted by quiche. A producer cancellation
+returns CANCELLED without individual completions. Treat these as unknown.
+Only publish completed responses, and on transport failure discard all
+tentative response output. The producer may already have been read.
+
+The isolated peer check uses 16 KiB connection and 8 KiB stream credit,
+then verifies window updates. [An independent check](../../tests/http3/upload.awk)
+compares each byte in ngtcp2's decoded body logs for a 1,048,583-byte POST
+and a 65,539-byte PUT sharing one connection with GET and empty POST.
+Other peers test wrong identity, packet loss, early final response,
+oversized output and cancellation. The fixture uses synthetic data only.
+Do not enable request dumps for real application secrets.
 
 ## Independent test
 
