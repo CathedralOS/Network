@@ -223,6 +223,10 @@ let status: u8 = blocks? |browser|::cached_page(@mutable app, mode, route, parti
 
 ## Navigate between approved origins
 
+This TCP profile and the [HTTP/3 profile](../http3_browser/README.md#navigate-between-approved-origins)
+share [origin selection](origins.omg). Each profile keeps its own grants.
+The caller chooses the transport before any request.
+
 Start with an empty [sites.Profile](sites.omg) owned by one trusted
 caller. Call `sites.add` once per canonical HTTPS origin with its pinned
 numeric route. Check every return value before use. Duplicate origins,

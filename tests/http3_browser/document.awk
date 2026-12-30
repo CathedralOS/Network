@@ -14,7 +14,8 @@ FNR == 1 { port = $1 }
     if (debug) {
         check(received["*" $2] == expected, "stream ID")
         stream_parent = parent["*" $2]
-        if (FNR <= 9) check(stream_parent == connection, "single QUIC connection")
+        if (FNR == 1) connection = stream_parent
+        if (FNR <= 9) check(connection && stream_parent == connection, "single QUIC connection")
         if (expected == "id:0x0") check(++opened[stream_parent] == 1, "new connection for each page")
         print stream_parent, expected, $3
     }
