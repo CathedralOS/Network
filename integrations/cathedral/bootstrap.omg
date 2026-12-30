@@ -1,0 +1,182 @@
+// Pre-address untagged Ethernet only. The provider pins the authorized
+// interface and peers out of band. A reply cannot select its own peer.
+use provider.omg as udp;
+use {cathedral_network_wire}/ethernet.omg as d;
+use {network_internet}/address.omg as ip;
+use {network_dhcp_client}/client.omg as dhcp;
+use {network_neighbor}/frames.omg;
+use {network_ndp}/router.omg as ra;
+use {network_configuration}/proposals.omg;
+use {network_configuration}/probe.omg as admission;
+use {omega}/language/core/collections/slice.omg;
+
+public data Server [copy] {
+    scope: u64;
+    local_mac: u64;
+    mac: u64;
+    address: u32;
+}
+
+machine eligible(
+    s: Server,
+    c: @|dhcp|::Client
+) -> bool8 {
+    s.scope != 0 && s.local_mac == c.mac && |frames|::mac_ok(s.local_mac) && |frames|::mac_ok(s.mac) && s.mac != c.mac && |ip|::unicast(|ip|::ipv4(s.address))
+}
+
+// Return a generation for client.sent, or zero if no frame was prepared.
+public machine prepare(
+    c: @mutable |dhcp|::Client,
+    s: Server,
+    out: @mutable |d|::Frame,
+    now_ms: u64
+) -> u64 {
+    out.size = 0;
+    let active: bool8 = eligible(s, c) && ((c.phase in |dhcp|::Phase::Selecting) || c.server == s.address);
+    transition active {
+        true -> emit(c, s, out, now_ms / 1000),
+        false -> 0
+    }
+
+    machine emit(
+        c: @mutable |dhcp|::Client,
+        s: Server,
+        out: @mutable |d|::Frame,
+        now: u64
+    ) -> u64 {
+        mutable buf: [u8; 300];
+        let source: u32 = match |dhcp|::usable(c, now) {
+            true -> c.lease.address,
+            false -> 0
+        };
+        let tx: |dhcp|::Send = |dhcp|::prepare(c, now, @mutable buf[..]);
+        let destination: u64 = match tx.destination == 0xffffffff {
+            true -> 0xffffffffffff,
+            false -> s.mac
+        };
+        let local: |udp|::Endpoint = |udp|::Endpoint { mac: c.mac, ip: source, port: 68 };
+        let remote: |udp|::Endpoint = |udp|::Endpoint { mac: destination, ip: tx.destination, port: 67 };
+        let ok: bool8 = tx.length == 300 && (tx.destination == 0xffffffff || tx.destination == s.address) && |udp|::encode(out, local, remote, @buf[..]);
+        match !ok && tx.generation != 0 {
+            true -> {
+                _ = |dhcp|::sent(c, tx.generation, now, false, now);
+            },
+            false -> {}
+        };
+        transition ok {
+            true -> tx.generation,
+            false -> 0
+        }
+    }
+}
+
+// UDP integrity, ports, sender, scope and exact destination precede
+// transaction matching. Accept broadcast and direct unicast replies.
+public machine receive(
+    c: @mutable |dhcp|::Client,
+    s: Server,
+    scope: u64,
+    f: @|d|::Frame,
+    now_ms: u64
+) -> bool8 {
+    let ok: bool8 = scope == s.scope && eligible(s, c);
+    let n: u64 = f.size;
+    transition {
+        !ok || n < 282 || n > 1514 -> false,
+        _ -> accept(c, s, f, n, now_ms / 1000)
+    }
+
+    machine accept(
+        c: @mutable |dhcp|::Client,
+        s: Server,
+        f: @|d|::Frame,
+        n: u64,
+        now: u64
+    ) -> bool8
+        requires n >= 282 && n <= 1514
+    {
+        let destination: u32 = |d|::ipv4(f, 30);
+        let mac: u64 = |d|::mac(f, 0);
+        let selecting: bool8 = c.phase in |dhcp|::Phase::Selecting;
+        let offered: u32 = match selecting {
+            true -> |d|::ipv4(f, 58),
+            false -> c.address
+        };
+        let broadcast: bool8 = destination == 0xffffffff && (mac == 0xffffffffffff || mac == c.mac);
+        let direct: bool8 = mac == c.mac && destination == offered && |ip|::unicast(|ip|::ipv4(destination));
+        let local: |udp|::Endpoint = |udp|::Endpoint { mac: mac, ip: destination, port: 68 };
+        let remote: |udp|::Endpoint = |udp|::Endpoint { mac: s.mac, ip: s.address, port: 67 };
+        let end: u64 = 34 + (|d|::word(f, 38) as u64);
+        let valid: bool8 = (broadcast || direct) && |udp|::decode(f, remote, local);
+        transition valid && end >= 282 && end <= n {
+            true -> |dhcp|::receive(c, now, s.address, @f.bytes[42..end]),
+            false -> false
+        }
+    }
+}
+
+public machine solicit(
+    out: @mutable |d|::Frame,
+    mac: u64
+) -> bool8 {
+    out.size = 0;
+    let valid: bool8 = |frames|::mac_ok(mac) && |ra|::solicit(@mutable out.bytes[14..62]) == 48;
+    match valid {
+        true -> {
+            |d|::header(out, mac, 0x333300000002, 0x86dd);
+            out.size = 62;
+        },
+        false -> {}
+    };
+    valid
+}
+
+public machine advertise(
+    f: @|d|::Frame,
+    scope: u64,
+    mac: u64,
+    policy: |proposals|::Policy6,
+    now_ms: u64
+) -> |proposals|::Proposal {
+    let n: u64 = f.size;
+    let valid: bool8 = scope == policy.scope && |frames|::mac_ok(mac) && mac != policy.mac && |d|::mac(f, 6) == mac && |d|::mac(f, 0) == 0x333300000001
+        && |d|::word(f, 12) == 0x86dd;
+    let result: |proposals|::Proposal = match valid && n >= 70 && n <= 1514 {
+        true -> {
+            let a: |ra|::Advertisement = |ra|::decode(@f.bytes[14..n]);
+            match a.has_mac && a.mac != mac {
+                true -> |proposals|::Proposal { status: |proposals|::Status::Unapproved, .. },
+                false -> |proposals|::ipv6(@a, policy, now_ms)
+            }
+        },
+        false -> |proposals|::Proposal { status: |proposals|::Status::Unapproved, .. }
+    };
+    result
+}
+
+public machine probe(
+    t: @|admission|::Task,
+    out: @mutable |d|::Frame,
+    now_ms: u64
+) -> bool8 {
+    let frame: |frames|::Frame = |admission|::prepare(t, now_ms);
+    let n: u64 = frame.size;
+    let ok: bool8 = n > 0 && n <= 86 && |slice|::copy_bytes_range(@frame.bytes[..], @mutable out.bytes[..], 0, 0, n);
+    out.size = match ok {
+        true -> n,
+        false -> 0
+    };
+    ok
+}
+
+public machine conflict(
+    t: @mutable |admission|::Task,
+    scope: u64,
+    f: @|d|::Frame
+) -> bool8 {
+    let n: u64 = f.size;
+    transition n >= 14 && n <= 1514 {
+        true -> |admission|::observe(t, scope, @f.bytes[..n]),
+        false -> false
+    }
+}
