@@ -1,25 +1,29 @@
-# Windowed TCP over IPv4
+# Windowed TCP over IPv4 and IPv6
 
 Use `network_tcp_window/connection.omg` to simulate a single fixed pair
-of IPv4 endpoints with explicit time, loss and backpressure. This package
-works on complete TCP segments. It has no network authority. The smaller
+of IPv4 or IPv6 endpoints with explicit time, loss and backpressure.
+This package works on complete TCP segments. It has no network authority. The smaller
 [`endpoints/tcp`](../tcp) package keeps its single-segment API. Hosted
 applications can use Omega NetworkService for live TCP.
 
 ## Driving a connection
 
-1. Start with a fresh `Connection`. Call `open` with the local and remote
-   IPv4 addresses and ports, initial sequence number and a passive
-   listener flag. Both sides know the complete tuple in advance.
+1. Start with a fresh `Connection`. Call `open_ip` with a `Path`, initial
+   sequence number, passive listener flag and SACK opt-in flag. The path
+   holds the two ports and two unicast `network_internet/address.omg` IP
+   values in the same family. Both sides know the complete tuple in
+   advance. The caller binds any IPv6 scope to the correct interface.
+   `open` keeps the original IPv4 API with a scalar `Route` and MSS only.
+   For both APIs, `Connection.path` holds the active addresses and ports.
 2. Call `poll` repeatedly at one monotonic millisecond timestamp until
    `Segment.size` is zero. Pass exactly the first `size` bytes of each
    nonempty segment to the peer's `input` or model a loss. Poll again
    after each application operation and each input, including ignored
    segments which can elicit ACKs. Schedule the next nonzero `deadline`.
 3. The caller checks the IP source, destination and protocol before
-   `input`. The endpoint checks the TCP ports, header, options and IPv4
-   pseudo-header checksum. Inspect the returned status and connection
-   phase. Acceptance can mean buffering above a gap.
+   `input`. The endpoint checks the TCP ports, header, options and the
+   family-specific pseudo-header checksum. Inspect the returned status
+   and connection phase. Acceptance can mean buffering above a gap.
 4. In Open or CloseWait, `write` copies as much as fits and returns the
    number queued. Keep the remaining suffix. `read` copies only contiguous
    bytes into caller storage and reopens the window. Zero bytes read with
@@ -45,6 +49,13 @@ applications can use Omega NetworkService for live TCP.
   slow start and then by up to one segment per window. Three duplicate
   ACKs trigger one fast retransmission per unacknowledged frontier. A
   timeout reduces the congestion window to one segment.
+- When both SYNs carry SACK-permitted, dedicated ACKs report up to four
+  buffered ranges with the latest touched range first. The sender keeps
+  the nearest reported gap boundary for each cumulative ACK. During fast
+  recovery it retransmits up to that boundary. A partial cumulative ACK
+  with fresh gap evidence can prompt another repair before timeout. A
+  SACK block never releases send storage. Timeout discards SACK evidence
+  so the peer can renege on reported data.
 - The data timer uses one unambiguous RTT sample per flight, smoothed RTT
   and variation, exponential backoff and a 1–60 second clamp. A cumulative
   ACK restarts or stops the timer. SYN and FIN use separate backoff from
@@ -55,20 +66,25 @@ applications can use Omega NetworkService for live TCP.
   one sequence behind when only FIN is queued. Probes back off to 60
   seconds and may continue indefinitely. Apply a simulation deadline
   if the peer can remain blocked forever.
-- The model excludes simultaneous open, data in SYN, SACK, scaling,
-  timestamps, urgent data, ECN, path MTU discovery and full Reno recovery.
-  Multiple losses can require multiple timeouts. Incoming segments over
-  4,096 payload bytes are rejected. No Internet deployment or hostile
+- The model excludes simultaneous open, data in SYN, scaling, timestamps,
+  urgent data, ECN, path MTU discovery, full Reno and RFC 6675 recovery.
+  Payload segments omit SACK options. Multiple losses can still require
+  multiple timeouts. Incoming segments over 4,096 payload bytes are
+  rejected. No Internet deployment or hostile
   peer qualification is claimed.
 
-## Independent listener fixture
+## Independent listener fixtures
 
-`make check-endpoints/tcp_window` runs an offline, byte-for-byte replay in
-`test_smoltcp`, alongside the two-endpoint and ring tests. The replay
+`make check-endpoints/tcp_window` runs offline replays in `test_smoltcp`
+and `test_smoltcp_v6`, alongside the two-endpoint and ring tests. See the
+[smoltcp reproduction guide](interop.md) for pinned source acquisition
+and the exact steps to check both exchanges with a fresh listener. The replay
 compares every emitted header, checksum and payload with the fixture
 and feeds the independent listener's complete TCP replies to `input`.
 
-The fixture was generated with smoltcp 0.12.0, features `std`, `medium-ip`,
+### IPv4 loss and flow control
+
+The IPv4 fixture was generated with smoltcp 0.12.0, features `std`, `medium-ip`,
 `proto-ipv4` and `socket-tcp` only. The in-memory IP device used MTU 1500
 and default checksum handling. The interface used seed 123 at time zero
 and 192.0.2.2/24. A TCP socket listened on port 80 with 1,072 receive
@@ -89,3 +105,18 @@ wrap the client segments in IPv4 and poll the listener at each step.
 The input is zero-filled with bytes 97, 98, 99, 100 and 101 at offsets 0,
 535, 536, 1,071 and 1,072 respectively. The fixture uses no live sockets
 and the checked-in test needs only Omega.
+
+### IPv6 gaps in both directions
+
+The IPv6 fixture adds the `proto-ipv6` feature. It uses 2001:db8::1 and
+2001:db8::2/64 with the same ports and buffers. The listener disables
+Nagle's algorithm. Both sides negotiate SACK. The listener sends `a`,
+`bb`, `ccc` and `dddd`, delivered to Omega in order 4, 2, 1, 3. The
+endpoint reports the newest range first, acknowledges contiguous data
+and delivers `abbcccdddd` once.
+
+In the return direction the endpoint makes five two-byte writes. Only
+writes 2, 4 and 5 reach smoltcp initially. Each duplicate ACK reports a
+single range. Retaining the nearest boundary lets the endpoint repair
+write 1 alone. The partial ACK identifies another gap, prompting repair
+of write 3. The listener receives `abcdefghij` before any timeout.
