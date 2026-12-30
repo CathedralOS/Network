@@ -190,3 +190,18 @@ the records and the sequence wraps. A 6144 KiB stack test requires
 the inspector to recover all 1024 records and attribute one split
 record to packets 3 and 5. The `records` target compares every payload
 length and ending packet with TShark.
+
+## Capture-wide TLS queries
+
+```sh
+make -f benchmarks/capture/Makefile records
+make -f benchmarks/capture/Makefile large-records
+```
+
+`records` compares 1024 record lengths and completion packets against
+TShark for both full follow and streaming decode. It then pipes 130816
+records through the streaming view. `large-records` generates 4303323136
+TCP data bytes on one stream, checks the final event's packet, offset and
+ordinal, and requires both FINs. The inspector runs with a 6144 KiB stack.
+Inputs are generated offline with opaque synthetic TLS application data.
+No large capture file is written.

@@ -288,3 +288,6 @@ compare: quic
 
 include tests/differential/clock.mk
 compare: clocks
+
+include tests/differential/events.mk
+compare: tls-events

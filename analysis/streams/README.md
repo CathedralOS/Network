@@ -171,3 +171,25 @@ cursor and the observed client cursor to `records.bind_broker`. A valid
 truncated, invalid or unsupported CONNECT leaves broker data `unpaired`.
 The broker direction must begin with CONNACK. Use each cursor only for
 its original role, protocol and complete input slice.
+
+## Streaming TLS dissection across flows
+
+`ordered.omg` verifies TCP sequence continuity separately in each direction.
+It anchors on SYN or SYN-ACK, handles data on SYN, ignores empty ACKs,
+accepts repeated empty SYNs and tracks sequence wrap. A gap or any
+overlapping data ends this direction, including a retransmission whose
+bytes would require retaining old data to compare. RST ends the connection.
+Use the full reassembler for bounded traces with reordering.
+
+`timeline.omg` needs one Sender per direction. Use the same exclusive pool
+of Scratch slots throughout a capture. Call `begin` once for each segment
+and `next` with the same entire payload slice until `ready` is false.
+Reset the opposite sender on RST. Check `status` after EOF. Open means the
+last observed record ended at a boundary with no FIN. Partial identifies
+an unfinished record or first hello at EOF or FIN.
+
+Each sender holds a five-byte record header and counters. A pending first
+handshake can reserve one slot for up to 4096 plaintext bytes across
+32 consecutive records. A completed, failed or abandoned hello releases
+its slot. Exhaustion yields hello status 4 while outer framing continues.
+No other bodies are retained. A later gap cannot retract earlier events.

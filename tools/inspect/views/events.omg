@@ -1,0 +1,386 @@
+use {network_streams}/handshake.omg as hs;
+// Application fields are evaluated together with the packet completing this
+// event. All segments pass through the TCP state machine before filtering.
+use input.omg;
+use output.omg as out;
+use {network_streams}/timeline.omg as time;
+use {network_streams}/ordered.omg as order;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {network_conversations}/observe.omg as c;
+use {network_pcap}/record.omg as rec;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+
+data Tally {
+    conversations: u64;
+    events: u64;
+    selected: u64;
+    hellos: u64;
+    limits: u64;
+    statuses: [u64; 12];
+}
+
+data State {
+    table: |c|::Table;
+    senders: [|time|::Sender; 8192];
+    pool: [|time|::Scratch; 64];
+    tally: Tally;
+    port: u16;
+    line: |out|::Line;
+}
+
+public machine run(
+    path: @[u8],
+    port: u16,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let scope: u8 = cols.scope | predicate.scope;
+    let code: i32 = match {
+        !cols.valid || (scope != 0 && scope != |event|::TLS) -> 2,
+        !|obs|::no_nul(path) -> 3,
+        _ ->
+            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    mutable s: State;
+                    s.port = port;
+                    mutable source: |input|::Source;
+                    let status: i32 = match |out|::heading(@mutable s.line, cols) {
+                        true -> blocks? stream(@mutable s, @mutable source, file, cols, predicate, 1),
+                        false -> 6
+                    };
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    match {
+                        !(closed in |fs|::UnitResult::Ok) -> 3,
+                        status != 0 -> status,
+                        _ -> finish(@mutable s, cols.tsv)
+                    }
+                },
+                _ -> 3
+            }
+    };
+    code
+}
+
+machine stream(
+    s: @mutable State,
+    source: @mutable |input|::Source,
+    file: |fs|::File,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program,
+    number: u64
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by 0xffffffffffffffffu64 - number
+{
+    let result: i32 = blocks? |input|::advance(source, file, 0xffffffffffffffff);
+    let i: u64 = source.start;
+    let j: u64 = source.stop;
+    let step: i32 = match {
+        result == 2 -> 0,
+        result != 1 -> result,
+        i > j || j >|input|::CAPACITY -> 5,
+        !observe(s, cols, predicate, number, source.packet, @source.window.bytes[i..j]) -> 6,
+        _ -> 1
+    };
+    transition {
+        step != 1 -> step,
+        number == 0xffffffffffffffff -> 4,
+        _ -> blocks? stream(s, source, file, cols, predicate, number + 1)
+    }
+}
+
+machine observe(
+    s: @mutable State,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program,
+    number: u64,
+    r: |rec|::Record,
+    frame: @[u8]
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let report: |packet|::Report = |packet|::inspect(frame, r.link_type, r.original);
+    let scope: |c|::Scope = |c|::Scope { section: r.section, interface_id: r.interface_id };
+    let item: |c|::Observation = |c|::observe(@mutable s.table, scope, number, @report);
+    let t: |packet|::Transport = report.transport;
+    let slot: u64 = item.slot;
+    let start: u64 = t.offset +| t.header;
+    let stop: u64 = t.offset +| t.captured;
+    let ok: bool8 = match {
+        t.protocol != 6 || (t.source.port != s.port && t.destination.port != s.port) -> true,
+        slot == 0 || slot > 4096 -> true,
+        start > stop || stop > frame.length || t.declared < t.header -> false,
+        _ -> {
+            let index: u64 = 2 * (slot - 1);
+            let id: u64 = match item.reverse {
+                true -> index + 1,
+                false -> index
+            };
+            let other: u64 = match item.reverse {
+                true -> index,
+                false -> index + 1
+            };
+            match item.first == number {
+                true -> {
+                    s.tally.conversations = s.tally.conversations +| 1;
+                },
+                false -> {}
+            };
+            mutable ctx: |query|::Context = |query|::Context {
+                number: number,
+                record: r,
+                first: item.first,
+                reverse: item.reverse,
+                stream: s.table.entries[slot - 1].stream,
+                ..
+            };
+            let seg: |order|::Segment = |order|::Segment {
+                packet: number,
+                sequence: t.sequence,
+                flags: t.flags,
+                declared: t.declared - t.header
+            };
+            match (t.flags & 4) != 0 {
+                true -> |time|::reset(@mutable s.senders[other], @mutable s.pool[..]),
+                false -> {}
+            };
+            mutable b: |time|::Batch = |time|::begin(@mutable s.senders[id], @mutable s.pool[..], seg, stop - start);
+            events(s, cols, predicate, @mutable ctx, @report, frame, @frame[start..stop], id, @mutable b, stop - start)
+        }
+    };
+    ok
+}
+
+machine events(
+    s: @mutable State,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program,
+    ctx: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    id: u64,
+    b: @mutable |time|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires id < 8192
+    terminates by budget
+{
+    let e: |time|::Event = |time|::next(@mutable s.senders[id], @mutable s.pool[..], b, payload);
+    let ok: bool8 = match e.ready {
+        false -> true,
+        true -> {
+            s.tally.events = s.tally.events +| 1;
+            match e.hello.status {
+                1 -> {
+                    s.tally.hellos = s.tally.hellos +| 1;
+                },
+                4 -> {
+                    s.tally.limits = s.tally.limits +| 1;
+                },
+                _ -> {}
+            };
+            ctx.observed = fields(e);
+            match |query|::matches_in(predicate, report, frame, ctx) {
+                false -> true,
+                true -> {
+                    s.tally.selected = s.tally.selected +| 1;
+                    match cols.tsv {
+                        true -> |out|::row(@mutable s.line, ctx, report, cols),
+                        false -> json(@mutable s.line, ctx)
+                    };
+                    |out|::write_line(@s.line)
+                }
+            }
+        }
+    };
+    transition {
+        !ok || !e.ready -> ok,
+        budget == 0 -> false,
+        _ -> events(s, cols, predicate, ctx, report, frame, payload, id, b, budget - 1)
+    }
+}
+
+machine bit(
+    value: bool8
+) -> u64 {
+    transition value {
+        true -> 1,
+        false -> 0
+    }
+}
+
+public machine fields(
+    e: |time|::Event
+) -> |event|::Fields {
+    mutable f: |event|::Fields;
+    |event|::set(@mutable f, 1, e.content_type as u64);
+    |event|::set(@mutable f, 2, e.legacy as u64);
+    |event|::set(@mutable f, 3, e.length);
+    |event|::set(@mutable f, 4, e.offset);
+    |event|::set(@mutable f, 5, e.start);
+    |event|::set(@mutable f, 6, e.number);
+    let h: |hs|::Summary = e.hello;
+    match h.status != 0 {
+        true -> {
+            |event|::set(@mutable f, 22, e.first);
+            |event|::set(@mutable f, 23, e.number);
+            |event|::set(@mutable f, 24, h.status as u64);
+        },
+        false -> {}
+    };
+    match h.status == 1 {
+        true -> {
+            |event|::set(@mutable f, 7, 1 +| bit(!h.client));
+            |event|::set(@mutable f, 8, h.length -| 4);
+            |event|::set(@mutable f, 9, h.legacy as u64);
+            |event|::set(@mutable f, 15, h.extensions);
+            |event|::set(@mutable f, 21, h.session_length);
+            match h.client {
+                true -> {
+                    |event|::set(@mutable f, 10, h.ciphers);
+                    |event|::set(@mutable f, 16, bit(h.offered13));
+                    |event|::set(@mutable f, 17, bit(h.offered12));
+                },
+                false -> {
+                    |event|::set(@mutable f, 11, h.selected_cipher as u64);
+                    |event|::set(@mutable f, 20, bit(h.retry));
+                }
+            };
+            match h.selected_version != 0 {
+                true -> |event|::set(@mutable f, 12, h.selected_version as u64),
+                false -> {}
+            };
+            match h.server_name_length != 0 {
+                true -> |event|::set(@mutable f, 13, h.server_name_length),
+                false -> {}
+            };
+            match h.alpn != 0 {
+                true -> {
+                    |event|::set(@mutable f, 14, h.alpn);
+                    |event|::set(@mutable f, 18, bit(h.h2));
+                    |event|::set(@mutable f, 19, bit(h.http11));
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    f
+}
+
+machine json(
+    line: @mutable |out|::Line,
+    ctx: @|query|::Context
+) {
+    |out|::begin(line, "tls_record");
+    |out|::attribute(line, "packet", ctx.number);
+    |out|::attribute(line, "tcp.stream", ctx.stream);
+    |out|::attribute(line, "flow.first", ctx.first);
+    |out|::attribute(line, "flow.reverse", bit(ctx.reverse));
+    attributes(line, @ctx.observed, 1);
+    |out|::text(line, "}\n");
+}
+
+machine attributes(
+    line: @mutable |out|::Line,
+    f: @|event|::Fields,
+    id: u8
+)
+    terminates by |event|::LAST -| id
+{
+    let v: |event|::Value = |event|::get(f, id);
+    match v.present {
+        true -> |out|::attribute(line, |event|::name(id), v.number),
+        false -> {}
+    };
+    transition {
+        id >= |event|::LAST -> {},
+        _ -> attributes(line, f, id + 1)
+    }
+}
+
+machine finish(
+    s: @mutable State,
+    tsv: bool8
+) -> i32
+    reaches |io|::StandardOutput
+{
+    count(@mutable s.tally, @s.senders[..], 0);
+    let ok: bool8 = match tsv {
+        true -> true,
+        false -> {
+            |out|::begin(@mutable s.line, "tls_summary");
+            |out|::attribute(@mutable s.line, "port", s.port as u64);
+            |out|::attribute(@mutable s.line, "conversations", s.tally.conversations);
+            |out|::attribute(@mutable s.line, "records", s.tally.events);
+            |out|::attribute(@mutable s.line, "selected", s.tally.selected);
+            |out|::attribute(@mutable s.line, "hellos", s.tally.hellos);
+            |out|::attribute(@mutable s.line, "hello_limits", s.tally.limits);
+            |out|::attribute(@mutable s.line, "untracked", s.table.limited);
+            statuses(@mutable s.line, @s.tally, 1);
+            |out|::text(@mutable s.line, "}\n");
+            |out|::write_line(@s.line)
+        }
+    };
+    transition {
+        !ok -> 6,
+        s.table.limited > 0 || s.tally.limits > 0 || s.tally.statuses[9] > 0 -> 4,
+        _ -> 0
+    }
+}
+
+machine statuses(
+    line: @mutable |out|::Line,
+    tally: @Tally,
+    id: u8
+)
+    terminates by 12u8 -| id
+{
+    let i: u64 = id as u64;
+    match i < 12 {
+        true -> |out|::attribute(line, |order|::name(id), tally.statuses[i]),
+        false -> {}
+    };
+    transition {
+        id >= 11 -> {},
+        _ -> statuses(line, tally, id + 1)
+    }
+}
+
+machine count(
+    tally: @mutable Tally,
+    senders: @[|time|::Sender],
+    i: u64
+)
+    terminates by senders.length -| i
+{
+    match i < senders.length {
+        true -> {
+            let n: u64 = |time|::status(@senders[i]) as u64;
+            match n < 12 {
+                true -> {
+                    tally.statuses[n] = tally.statuses[n] +| 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        i >= senders.length -> {},
+        _ -> count(tally, senders, i + 1)
+    }
+}

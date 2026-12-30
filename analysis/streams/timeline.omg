@@ -1,0 +1,284 @@
+// Streaming TLS framing. Only the first plaintext hello needs retention.
+// Call begin once per packet then next repeatedly until ready is false.
+use ordered.omg as order;
+use handshake.omg as hs;
+use {network_tls_records}/record.omg as tls;
+use {network_tls_records}/hello.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Scratch {
+    claimed: bool8;
+    bytes: [u8; 4096];
+}
+
+public data Sender {
+    tcp: |order|::State;
+    number: u64;
+    position: u64;
+    start: u64;
+    first: u64;
+    header: [u8; 5];
+    used: u64;
+    consumed: u64;
+    hello_done: bool8;
+    slot: u64;
+    copied: u64;
+}
+
+public data Batch {
+    packet: u64;
+    length: u64;
+    at: u64;
+}
+
+public data Event [copy] {
+    ready: bool8;
+    offset: u64;
+    start: u64;
+    first: u64;
+    number: u64;
+    content_type: u8;
+    legacy: u16;
+    length: u64;
+    hello: |hs|::Summary;
+}
+
+public machine status(
+    s: @Sender
+) -> u8 {
+    |order|::final_status(@s.tcp, s.used != 0 || s.slot != 0)
+}
+
+public machine begin(
+    s: @mutable Sender,
+    pool: @mutable [Scratch],
+    seg: |order|::Segment,
+    length: u64
+) -> Batch {
+    let yes: bool8 = |order|::accept(@mutable s.tcp, seg, length);
+    match s.tcp.status >|order|::RUNNING || (s.tcp.fin && !yes) {
+        true -> close(s, pool),
+        false -> {}
+    };
+    let b: Batch = match yes {
+        true -> Batch { packet: seg.packet, length: length, .. },
+        false -> Batch { .. }
+    };
+    move b
+}
+
+public machine reset(
+    s: @mutable Sender,
+    pool: @mutable [Scratch]
+) {
+    match s.tcp.status <= |order|::RUNNING && !s.tcp.fin {
+        true -> {
+            s.tcp.status = |order|::RESET;
+            release(s, pool);
+        },
+        false -> {}
+    };
+}
+
+machine acquire(
+    pool: @mutable [Scratch],
+    i: u64
+) -> u64
+    terminates by pool.length -| i
+{
+    let free: bool8 = i < pool.length && !pool[i].claimed;
+    match free && i < pool.length {
+        true -> {
+            pool[i].claimed = true;
+        },
+        false -> {}
+    };
+    transition {
+        i >= pool.length -> 0,
+        free -> i + 1,
+        _ -> acquire(pool, i + 1)
+    }
+}
+
+machine release(
+    s: @mutable Sender,
+    pool: @mutable [Scratch]
+) {
+    let key: u64 = s.slot;
+    match key > 0 && key <= pool.length {
+        true -> {
+            pool[key - 1].claimed = false;
+        },
+        false -> {}
+    };
+    s.slot = 0;
+    s.hello_done = true;
+}
+
+machine minimum(
+    a: u64,
+    b: u64
+) -> u64 {
+    transition {
+        a < b -> a,
+        _ -> b
+    }
+}
+
+public machine next(
+    s: @mutable Sender,
+    pool: @mutable [Scratch],
+    b: @mutable Batch,
+    bytes: @[u8]
+) -> Event {
+    let event: Event = match {
+        b.at >= b.length || s.tcp.status != |order|::RUNNING -> Event { .. },
+        b.length != bytes.length -> {
+            s.tcp.status = |order|::INVALID;
+            Event { .. }
+        },
+        _ -> read(s, pool, b, bytes)
+    };
+    match s.tcp.status >|order|::RUNNING || (s.tcp.fin && b.at == b.length) {
+        true -> close(s, pool),
+        false -> {}
+    };
+    event
+}
+
+machine read(
+    s: @mutable Sender,
+    pool: @mutable [Scratch],
+    b: @mutable Batch,
+    bytes: @[u8]
+) -> Event {
+    match s.used == 0 {
+        true -> {
+            s.start = b.packet;
+            match s.number == 0 {
+                true -> {
+                    s.first = b.packet;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    let take: u64 = minimum(5 -| s.used, bytes.length -| b.at);
+    let copied: bool8 = |slice|::copy_bytes_range(bytes, @mutable s.header[..], b.at, s.used, take);
+    s.used = s.used +| take;
+    b.at = b.at +| take;
+    let r: |tls|::Record = |tls|::read(@s.header[..], |tls|::Profile::Unknown, false);
+    let event: Event = match {
+        !copied || s.used > 5 || s.consumed > r.declared -> {
+            s.tcp.status = |order|::INVALID;
+            Event { .. }
+        },
+        s.used < 5 -> Event { .. },
+        r.status in |tls|::Status::Unsupported -> {
+            s.tcp.status = |order|::UNSUPPORTED;
+            Event { .. }
+        },
+        r.status in |tls|::Status::Invalid -> {
+            s.tcp.status = |order|::INVALID;
+            Event { .. }
+        },
+        _ -> body(s, pool, b, bytes, r)
+    };
+    event
+}
+
+machine body(
+    s: @mutable Sender,
+    pool: @mutable [Scratch],
+    b: @mutable Batch,
+    bytes: @[u8],
+    r: |tls|::Record
+) -> Event {
+    let take: u64 = minimum(r.declared -| s.consumed, bytes.length -| b.at);
+    match !s.hello_done && s.slot == 0 && s.consumed == 0 && r.content_type == 22 {
+        true -> {
+            s.slot = acquire(pool, 0);
+        },
+        false -> {}
+    };
+    let key: u64 = s.slot;
+    let n: u64 = minimum(take, 4096 -| s.copied);
+    match key > 0 && key <= pool.length && r.content_type == 22 && n > 0 {
+        true -> {
+            match |slice|::copy_bytes_range(bytes, @mutable pool[key - 1].bytes[..], b.at, s.copied, n) {
+                true -> {
+                    s.copied = s.copied +| n;
+                },
+                false -> {
+                    s.tcp.status = |order|::INVALID;
+                }
+            };
+        },
+        false -> {}
+    };
+    b.at = b.at +| take;
+    s.consumed = s.consumed +| take;
+    let event: Event = match {
+        s.consumed < r.declared || s.tcp.status != |order|::RUNNING -> Event { .. },
+        _ -> {
+            s.number = s.number +| 1;
+            let h: |hs|::Summary = match {
+                s.hello_done -> |hs|::Summary { .. },
+                r.content_type != 22 && s.number == 1 -> |hs|::Summary { .. },
+                r.content_type != 22 || r.declared == 0 || r.declared > 16384 -> |hs|::Summary { status: |hello|::INVALID, .. },
+                key == 0 || key > pool.length -> |hs|::Summary { status: |hello|::LIMIT, .. },
+                _ -> inspect(@pool[key - 1], s.copied, s.number)
+            };
+            match h.status != |hello|::SHORT {
+                true -> release(s, pool),
+                false -> {}
+            };
+            let offset: u64 = s.position;
+            s.position = offset +| 5 +| r.declared;
+            s.used = 0;
+            s.consumed = 0;
+            Event {
+                ready: true,
+                offset: offset,
+                start: s.start,
+                first: s.first,
+                number: s.number,
+                content_type: r.content_type,
+                legacy: r.legacy_version,
+                length: r.declared,
+                hello: h
+            }
+        }
+    };
+    event
+}
+
+machine inspect(
+    buffer: @Scratch,
+    n: u64,
+    records: u64
+) -> |hs|::Summary {
+    let h: |hello|::Hello = match n <= 4096 {
+        true -> |hello|::read(@buffer.bytes[..n]),
+        false -> |hello|::read("")
+    };
+    let code: u8 = match {
+        h.status == |hello|::SHORT && (n >= 4096 || h.length > 4096 || records >= 32) -> |hello|::LIMIT,
+        _ -> h.status
+    };
+    |hs|::summarize(@h, code, h.length +| records *| 5, records)
+}
+
+machine close(
+    s: @mutable Sender,
+    pool: @mutable [Scratch]
+) {
+    match s.tcp.status == |order|::RUNNING && (s.used != 0 || s.slot != 0) {
+        true -> {
+            s.tcp.status = |order|::PARTIAL;
+        },
+        false -> {}
+    };
+    release(s, pool);
+}
