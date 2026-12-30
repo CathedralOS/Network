@@ -261,3 +261,24 @@ nonempty response DATA spans per request and the [HPACK limits](../../protocols/
 This is a conservative export profile. It does not check flow control,
 apply SETTINGS limits across directions, validate full URI grammar or
 decode content encodings.
+
+## Streaming HTTP/2 frame events
+
+`h2_timeline.omg` accepts SYN-anchored ordered segments on a chosen port.
+Call `begin` for each packet and `next` until ready is false. Pass the
+same Scratch pool throughout, and either an empty sample slice or
+one Sample for explicit header extraction. Call `reset` for the opposite
+side on RST. Check `status` on both senders at EOF.
+
+The first client bytes must match the HTTP/2 connection preface.
+Each side must start its frame sequence with SETTINGS. A sender holding
+a slot retains its frame prefix, pending compressed header bytes and
+directional HPACK table through successive frames. FIN, reset and fatal
+framing errors release the slot. Each frame payload and joined header
+block is bounded by 16384 bytes. Lost HPACK context prevents further
+header decoding while the outer frame walk continues.
+
+A decoded request section can supply a method, authority and path.
+A response section can supply status. An isolated regular field block
+is reported as a trailer candidate. Use the object catalog for checks
+that require a paired client and server or an entire stream lifetime.

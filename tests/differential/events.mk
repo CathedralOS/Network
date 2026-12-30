@@ -52,4 +52,21 @@ event-strings:
 	test "$$(wc -l <$(D)/paths.reference)" = 2
 	timeout 10 $(INSPECT) $(HTTP_INPUT) --decode http 38080 --where 'http.request.uri.path=/intro' | jq -es 'length==2 and .[0].packet==4 and (.[0]|has("http.host")|not) and (.[0]|has("http.request.uri.path")|not)'
 	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --decode http 80 --tsv http.host,http.request.uri.path,http.response.code | tail -n+2 | cmp - <(printf '5\texample.test\t/chat\t\n6\t\t\t101\n')
-	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.sensitive==true and .tsv_encoding=="escaped_bytes") | .name] | sort == ["http.host","http.request.uri.path","tls.handshake.extensions_server_name"]'
+	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.sensitive==true and .tsv_encoding=="escaped_bytes") | .name] | sort == ["http.host","http.request.uri.path","http2.headers.authority","http2.headers.path","tls.handshake.extensions_server_name"]'
+
+.PHONY: http2-events
+compare: http2-events
+http2-events:
+	mkdir -p $(D)
+	timeout 10 $(TSHARK) -n -r $(H2_INPUT) -d tcp.port==38082,http2 -Y http2.type -T fields -e frame.number -e http2.streamid -e http2.type -e http2.length | awk -F '\t' 'BEGIN{OFS="\t"} {n=split($$2,s,",");split($$3,t,",");split($$4,l,",");for(i=1;i<=n;i++) print $$1,s[i],t[i],l[i]}' >$(D)/frames.reference
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(H2_INPUT) --decode http2 38082 --tsv http2.streamid,http2.type,http2.length | tail -n+2 | diff -u $(D)/frames.reference -
+	test "$$(wc -l <$(D)/frames.reference)" = 16
+	timeout 10 $(TSHARK) -n -r $(H2_INPUT) -d tcp.port==38082,http2 -Y http2.headers.method -T fields -e frame.number -e http2.headers.method -e http2.headers.authority -e http2.headers.path | awk -F '\t' 'BEGIN{OFS="\t"} {n=split($$2,m,",");split($$3,h,",");split($$4,p,",");for(i=1;i<=n;i++) print $$1,m[i],h[i],p[i]}' >$(D)/headers.reference
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(H2_INPUT) --decode http2 38082 --tsv http2.headers.method,http2.headers.authority,http2.headers.path --where 'http2.headers.method=="GET"' | tail -n+2 | diff -u $(D)/headers.reference -
+	test "$$(wc -l <$(D)/headers.reference)" = 2
+	timeout 10 $(INSPECT) $(H2_INPUT) --decode http2 38082 --where 'http2.headers.path=/b && http2.headers.authority=127.0.0.1:38082 && http2.hpack.table_size>100' | jq -es 'length==2 and .[0]["http2.streamid"]==15 and .[0].packet==6 and (.[0]|has("http2.headers.path")|not) and (.[0]|has("http2.headers.authority")|not) and .[1].header_blocks==4 and .[1].frames==16 and .[1].fin==2'
+	timeout 10 $(INSPECT) $(H2_INPUT) --decode http2 38082 --tsv http2.streamid,http2.headers.status,http2.headers.content_length --where 'http2.headers.status in {200..299} && flow.reverse=true' | tail -n+2 | cmp - <(printf '10\t13\t200\t5\n10\t15\t200\t7\n')
+	timeout 10 $(INSPECT) $(H2_INPUT) --decode http2 38082 --tsv http2.streamid,http2.data.length --where 'http2.flags.end_stream=true && http2.type=0' | tail -n+2 | cmp - <(printf '10\t13\t5\n10\t15\t7\n')
+	cp $(H2_INPUT) $(D)/bad-index.pcap
+	printf '\200' | dd of=$(D)/bad-index.pcap bs=1 seek=1183 conv=notrunc status=none
+	timeout 10 $(INSPECT) $(D)/bad-index.pcap --decode http2 38082 --where 'http2.hpack.status==2 || http2.data.length' | jq -es 'length==4 and .[0]["http2.streamid"]==15 and .[0]["http2.hpack.status"]==2 and .[1]["http2.data.length"]==5 and .[2]["http2.data.length"]==7 and .[3].header_errors==1 and .[3].frames==16'
