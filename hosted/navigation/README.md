@@ -238,6 +238,36 @@ invalid metadata cannot replace a cookie or remove HSTS. An application
 with a standard output grant writes a transcript of the upload offsets
 and downloaded bytes, checked against the file stored by nginx.
 
+## Request more pages after a response
+
+Use [browser.serve](browser.omg) for a trusted caller which decides what
+to load next while the connection is still available. Pass the same
+credentials, destination, partition, origin grant and trust path as
+`browser.pages`. Allocate one to eight reusable Resource slots. Fill
+the first `initial` slots. Set a total page budget between `initial`
+and 1024 and a single timeout of 1 to 300000 ms.
+
+[The refill callback](../../tests/pool/main.omg) receives application
+state, the full slot array, the number just completed and the unspent
+page budget. Inspect only the completed prefix. Validate status, media
+and body length before use. Copy out anything needed after refilling.
+The rest of the slots can still contain earlier data.
+
+- Return `Finish` to release the transport or `Cancel` to report STOPPED.
+- To continue, initialize the first `count` slots with new URLs and
+  limits, then return `Submit`. Every group gets a fresh admission check
+  before its first GET. Cookie selection happens again at each GET.
+  A refused group, timeout or redirect ends the call without a refill.
+  Earlier cookie and HSTS changes persist.
+- Bound the callback's own I/O. Its elapsed time counts against the
+  deadline. The provider checks the clock on return and cannot interrupt
+  a blocked application. The callback has no access to the profile,
+  provider handle or trust store through this interface.
+
+The [nginx fixture](../../tests/pool/) checks reuse across 1024 separate
+submissions on a single HTTP/2 connection. A server may close earlier.
+A pool ends with the call. This API has no implicit cross-origin reuse.
+
 ## Ordered pages
 
 Use `pages` for a known sequence of top-level GETs on one canonical

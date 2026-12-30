@@ -8,6 +8,7 @@ records the design discussion before implementation.
 | --- | --- | --- |
 | An app asks for a DNS answer | [Start a transaction](../clients/dns/client.omg) | [Construct a question](../protocols/dns/wire.omg), [receive from a peer](../integrations/omega/datagram.omg), [exercise the exchange](../examples/loopback/lookup.omg) |
 | A browser opens a page | [Bind an origin and credentials](../hosted/navigation/browser.omg) | [Order the requests](../hosted/navigation/ordered.omg), [check the response](../hosted/navigation/validation.omg), [verify reuse](../tests/pool/main.omg) |
+| A response determines the next page | [Check the pool grant](../hosted/navigation/#request-more-pages-after-a-response) | [Admit each submission](../hosted/http/rounds.omg), [check cookies and reject a mixed group](../tests/pool/main.omg) |
 | A page needs stylesheets | [Admit the group](../hosted/navigation/group.omg) | [Start the provider](../hosted/navigation/provider_group.omg), [check independent outcomes](../tests/resources/main.omg) |
 | A client selects HTTP/3 | [Bind the peer and profile](../hosted/http3_browser/session.omg) | [QUIC provider](../hosted/http3/), [independent server](../tests/http3_browser/) |
 | An app opens a socket on a shared link | [Check ownership](../stack/sockets/service.omg) | [Poll or deliver a frame](../stack/sockets/driver.omg), [compare with Linux](../tests/tcp_linux/sockets.md) |

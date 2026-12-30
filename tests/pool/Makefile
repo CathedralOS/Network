@@ -16,10 +16,12 @@ check:
 	  for attempt in {1..30}; do grep -q ' /slow ' observed.log && break; sleep .1; done; \
 	  kill "$$pid"; wait "$$pid"; pid=""; \
 	  if [[ $$code != 0 ]]; then cat observed.log; exit "$$code"; fi; \
-	  awk '{ if (!seen[$$1]) seen[$$1]=++n; $$1=seen[$$1]; print }' observed.log >requests; diff -u expected.txt requests
+	  awk '{ if (!seen[$$1]) seen[$$1]=++n; $$1=seen[$$1]; print }' observed.log >requests; awk 'BEGIN { for (round_number=1; round_number<=1024; round_number++) print "19", round_number, ". HTTP/2.0 /big 200 -" }' >>expected.txt; \
+	  printf '%s\n' '20 1 . HTTP/2.0 /start 200 -' '20 2 . HTTP/2.0 /slow 200 user=alice' >>expected.txt; \
+	  diff -u expected.txt requests
 
 .PHONY: trace
 trace: TRACE = strace -f -qq -e trace=connect,close -o ../connect.log
 trace: check
-	test "$$(grep -c 'sa_family=AF_INET' build/pool/connect.log)" = 13
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 13) }' build/pool/connect.log
+	test "$$(grep -c 'sa_family=AF_INET' build/pool/connect.log)" = 21
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 21) }' build/pool/connect.log
