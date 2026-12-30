@@ -72,6 +72,14 @@ replay:
 	            IP_VERSION="$$family" CAPTURE="tests/tcp_linux/$$profile-$$family.pcap" REPLAY=1
 	    done
 	done
+	for profile in bulk-default bulk-route; do
+	    for family in 4 6; do
+	        capture="build/$$profile-$$family.pcap"
+	        gzip -dc "tests/tcp_linux/$$profile-$$family.pcap.gz" >"$$capture"
+	        $(MAKE) --no-print-directory -f tests/tcp_linux/throughput.mk verify PROFILE="$$profile" \
+	            IP_VERSION="$$family" CAPTURE="$$capture" REPLAY=1
+	    done
+	done
 
 verify:
 	@case "$(IP_VERSION)" in

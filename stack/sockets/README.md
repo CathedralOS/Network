@@ -100,6 +100,32 @@ and `keepalive`. The [endpoint](../endpoints/tcp_window/#probe-the-last-data-seg
 specifies the timer and ACK rules. The [Linux captures](../../tests/tcp_linux/tail.md)
 show an ordinary timeout following loss of both copies.
 
+## Use the route MTU for TCP
+
+A trusted provider can call
+`service.enable_path_mss(service, owner, handle, now)` once after
+opening a fixed TCP tuple and before its first SYN. For accepted
+children, set `path_mss: true` on the provider's `model.Opening` for
+`driver.input_with_opening`. Existing callers constructing a full
+`Opening` literal should add `path_mss: false` or use `..` for defaults.
+The shorter `input_with_syn` path retains the 536-byte default.
+
+No caller supplies an unchecked MTU through this API. The lookup must
+return a live, authorized route. Reject wrong owners, stale grants and
+handles, regressing clocks, listeners, datagrams and late changes. The
+[transport](../transport/) checks the MTU again before each send.
+It can reduce the [segment size](../endpoints/tcp_window/#size-segments-to-a-verified-path)
+after verified feedback or a route change. A larger route will not
+raise the limit on an existing socket.
+
+The [tests](tests.omg) exercise both families with timestamps. They
+reject scope and link mismatches and uncorrelated ICMP, then use a
+verified quote to reduce an outstanding 1500-byte IP packet to a 1280-byte
+path limit. Resegmentation preserves every byte and charges once. Route
+replacement covers a further IPv4 decrease and an IPv6 link that permits
+larger packets. See the [Linux captures](../../tests/tcp_linux/throughput.md)
+for measured transfer costs.
+
 ## Select TCP timestamps per socket
 
 Timestamps are off by default. On a fixed active or passive tuple,

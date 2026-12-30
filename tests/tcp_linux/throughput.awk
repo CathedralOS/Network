@@ -47,14 +47,19 @@ NR==1 { next }
             reply=$1
         }
         if ($4%2) {
-            if (!reply || fin || ($5+bytes)%modulo!=(peer_base+2)%modulo || advance!=total) bad=1
-            fin=$1
+            if (!reply || ($5+bytes)%modulo!=(peer_base+2)%modulo || advance!=total) bad=1
+            # Linux can resend a bare FIN before the next Omega poll.
+            # The sender acknowledges the FIN when sending its own.
+            if (fin) {
+                if (closed || bytes || $4!=17 || $5!=fin_sequence || $6!=fin_ack) bad=1
+                repeated_fin++
+            } else {fin=$1; fin_sequence=$5; fin_ack=$6}
         }
         if (closed && advance==total+1) confirmed=$1
     } else bad=1
 }
 END {
     if (!accepted || !confirmed || sent!=total || !full || last<=first) bad=1
-    if (!bad) printf "IPv%d %s MSS %d payload %d bytes %d segments %d full %d ACK_ms %.3f\n", family,profile,mss,cap,sent,segments,full,(last-first)*1000
+    if (!bad) printf "IPv%d %s MSS %d payload %d bytes %d segments %d full %d ACK_ms %.3f repeated_FIN %d\n", family,profile,mss,cap,sent,segments,full,(last-first)*1000,repeated_fin
     exit bad
 }
