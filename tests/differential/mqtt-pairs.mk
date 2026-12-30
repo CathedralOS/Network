@@ -19,6 +19,8 @@ check:
 	  jq -es 'length==2 and .[0].packet==25 and .[0]["mqtt.request_in"]==19 and .[0]["mqtt.response_to"]==23 and .[-1].selected==1'
 	"$${decode[@]}" --values mqtt.time_ticks --where 'mqtt.msgtype==7' |
 	  jq -es 'map(select(.kind=="field_value") | .value) | sort == ["42","42241"]'
+	timeout 10 $(INSPECT) "$$src" --follow 1 --large --decode mqtt --latency --by mqtt.msgtype --where 'mqtt.msgtype==7' |
+	  jq -es '.[0].mean=="0.021141500" and .[0].low_packet==21 and .[0].high_packet==25 and .[-2].samples==2 and .[-2].field=="mqtt.time"'
 	# The first client QoS 1 PUBLISH in packet 12 now carries DUP.
 	# Broker publication 13 shares its ID but has a distinct origin.
 	cp "$$src" "$$dir/duplicate"
@@ -27,6 +29,8 @@ check:
 	timeout 10 $(INSPECT) "$$dir/duplicate" --decode mqtt 19883 --where 'mqtt.ambiguous && !mqtt.time && !mqtt.response_to' |
 	  jq -es 'map(.packet)==[12,15,null]'
 	timeout 10 $(INSPECT) "$$dir/duplicate" --decode mqtt 19883 --tsv mqtt.response_to --where 'frame.number==14' | tail -n+2 | cmp - <(printf '14\t13\n')
+	timeout 10 $(INSPECT) "$$dir/duplicate" --decode mqtt 19883 --latency --by mqtt.msgtype --where 'mqtt.msgtype=4' |
+	  jq -es '.[0].samples==1 and .[0].missing==1 and .[-2].missing==1 and .[-2].samples==1'
 	# Set packet 17's microsecond fraction to zero. Its PUBREC remains linked.
 	cp "$$src" "$$dir/backward"
 	printf '\000\000\000\000' | dd of="$$dir/backward" bs=1 seek=1499 conv=notrunc status=none
@@ -58,6 +62,13 @@ verify:
 	  timeout 10 $(TSHARK) -n -2 -r "$$src" -d tcp.port==19883,mqtt -Y 'mqtt && tcp.stream<3' -T fields \
 	    -e frame.number -e frame.time_epoch -e tcp.stream -e tcp.srcport -e mqtt.msgtype -e mqtt.msgid -e mqtt.qos >"$$dir/control"
 	  awk -f tests/differential/mqtt-pairs.awk "$$dir/control" >"$$dir/pairs"
+	  # Derive terminal control counts and mean request-to-final durations
+	  # independently, retaining the reference packet type from TShark.
+	  awk -F '\t' 'NR==FNR { types[$$1]=$$5; next } $$7 { kind=types[$$1]; totals[kind]+=$$8; samples[kind]++ }
+	    END { for (kind in samples) printf "%d\t%d\t%.9f\n", kind, samples[kind], int(totals[kind]*1000/samples[kind])/1000000000 }' \
+	    "$$dir/control" "$$dir/pairs" | sort >"$$dir/means"
+	  timeout 10 $(INSPECT) "$$src" --decode mqtt 19883 --latency --by mqtt.msgtype |
+	    jq -r 'select(.kind=="latency_group")|[.value,.samples,.mean[:11]]|@tsv' | sort | diff -u "$$dir/means" -
 	  expected=12; if test "$$src" = "$$dir/peer.pcap"; then expected=11; fi
 	  test $$(wc -l <"$$dir/pairs") = "$$expected"
 	  timeout 10 $(INSPECT) "$$src" --decode mqtt 19883 --tsv "$$columns" --where mqtt.response_to | tail -n+2 | diff -u "$$dir/pairs" -
