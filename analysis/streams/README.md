@@ -85,3 +85,19 @@ does not expire them by time in this profile. The capture supplies order
 without timestamps. Ambiguity, history loss, unsupported and incomplete
 questions are explicit. A match covers the echoed question only. It does
 not validate answer records or authenticate a sender.
+
+## Complete HTTP objects
+
+Pass two closed, contiguous TCP byte slices to `objects.index` with A as
+client and B as server. Read the catalog only on OK. The separate
+[complete TCP observer](../tcp/#complete-directional-export) provides
+the required coverage checks. Each direction may contain up to 1 MiB.
+Use the same slices to interpret the resulting offsets. Part ranges
+are relative to the server byte stream and exclude transfer framing.
+
+Pair up to 64 complete requests and final responses in order. Allow up
+to eight informational responses before each final status. Apply the
+[HTTP framing rules](../../protocols/http/) with HEAD and CONNECT context.
+An upgrade, successful CONNECT, extra bytes, unsupported syntax, missing
+response or capacity failure rejects the catalog. The [CLI](../../tools/inspect/#http-response-objects)
+lists lengths and byte ranges or exports one body by number.

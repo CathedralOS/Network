@@ -1,0 +1,155 @@
+// Index a complete HTTP/1.1 connection. Both directions must already be
+// contiguous and closed. Keep byte offsets, never packet-supplied filenames.
+use {network_http}/wire.omg as http;
+use opening.omg;
+use {network_http}/syntax.omg as s;
+
+public const OK: u8 = 1;
+public const INVALID: u8 = 2;
+public const LIMIT: u8 = 3;
+public const HANDOFF: u8 = 4;
+
+public data Part [copy] {
+    start: u64;
+    end: u64;
+}
+
+public data Object {
+    request: u64;
+    response: u64;
+    status: u64;
+    after: u64;
+    method: u8;
+    chunked: bool8;
+    length: u64;
+    count: u64;
+    parts: [Part; 64];
+}
+
+public data Catalog {
+    count: u64;
+    rows: [Object; 64];
+}
+
+// Only OK authorizes reading the index, including objects before a bad suffix.
+public machine index(
+    catalog: @mutable Catalog,
+    requests: @[u8],
+    responses: @[u8]
+) -> u8 {
+    catalog.count = 0;
+    transition {
+        requests.length == 0 || responses.length == 0 -> INVALID,
+        requests.length > 1048576 || responses.length > 1048576 -> LIMIT,
+        _ -> next(catalog, requests, responses, 0, 0)
+    }
+}
+
+machine next(
+    catalog: @mutable Catalog,
+    requests: @[u8],
+    responses: @[u8],
+    client: u64,
+    server: u64
+) -> u8
+    requires client <= requests.length, server <= responses.length
+    terminates by requests.length - client
+{
+    let i: u64 = catalog.count;
+    mutable request: |http|::Stream;
+    let outcome: u8 = |http|::feed(@mutable request, @requests[client..], true);
+    let kind: u8 = |opening|::method(@requests[client..], @request.message);
+    let after: u64 = client +| request.message.consumed;
+    let status: u8 = match {
+        client == requests.length || server == responses.length -> INVALID,
+        i >= 64 || outcome == |http|::LIMIT -> LIMIT,
+        outcome != |http|::OK || kind == 0 || after <= client || after > requests.length -> INVALID,
+        _ -> {
+            catalog.rows[i].request = client;
+            catalog.rows[i].method = kind;
+            response(@mutable catalog.rows[i], responses, server, 8)
+        }
+    };
+    let past: u64 = match status == OK && i < 64 {
+        true -> {
+            catalog.count = i + 1;
+            catalog.rows[i].after
+        },
+        false -> 0
+    };
+    transition {
+        status != OK -> status,
+        after <= client || after > requests.length || past <= server || past > responses.length -> INVALID,
+        after == requests.length && past == responses.length -> OK,
+        _ -> next(catalog, requests, responses, after, past)
+    }
+}
+
+machine response(
+    entry: @mutable Object,
+    bytes: @[u8],
+    start: u64,
+    remaining: u64
+) -> u8
+    requires start <= bytes.length
+    terminates by remaining
+{
+    mutable stream: |http|::Stream;
+    stream.response_to_head = entry.method == |opening|::HEAD;
+    stream.response_to_connect = entry.method == |opening|::CONNECT;
+    let status: u8 = |http|::feed(@mutable stream, @bytes[start..], true);
+    let end: u64 = start +| stream.message.consumed;
+    let code: u64 = stream.message.status_code;
+    let interim: bool8 = code < 200;
+    let result: u8 = match {
+        status == |http|::LIMIT -> LIMIT,
+        status != |http|::OK || !stream.message.is_response || end <= start || end > bytes.length -> INVALID,
+        stream.message.tunnel -> HANDOFF,
+        interim && remaining == 0 -> LIMIT,
+        interim -> 0,
+        _ -> {
+            entry.after = end;
+            entry.response = start;
+            entry.status = code;
+            entry.length = stream.message.body_length;
+            entry.chunked = stream.message.chunked;
+            entry.count = stream.message.parts;
+            spans(entry, @stream.message, end, 0, 0)
+        }
+    };
+    transition {
+        result != 0 -> result,
+        remaining == 0 || end > bytes.length -> INVALID,
+        _ -> response(entry, bytes, end, remaining - 1)
+    }
+}
+
+machine spans(
+    entry: @mutable Object,
+    message: @|http|::Message,
+    end: u64,
+    i: u64,
+    total: u64
+) -> u8
+    requires i <= 64
+    terminates by 64u64 - i
+{
+    let n: u64 = match i < entry.count && i < 64 {
+        true -> {
+            let part: |s|::Span = message.body[i];
+            let start: u64 = entry.response +| part.offset;
+            let stop: u64 = start +| part.length;
+            entry.parts[i] = Part { start: start, end: stop };
+            match start <= stop && stop <= end && stop - start == part.length {
+                true -> part.length,
+                false -> 0
+            }
+        },
+        false -> 0
+    };
+    transition {
+        i == entry.count && total == entry.length -> OK,
+        i >= entry.count || i == 64 || n == 0 -> INVALID,
+        _ -> spans(entry, message, end, i + 1, total +| n)
+    }
+}

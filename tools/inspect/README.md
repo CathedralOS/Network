@@ -76,6 +76,30 @@ Each direction retains up to 4096 bytes of [TCP evidence](../../analysis/tcp/). 
 
 **`--hex` exposes payload data.** Only use it on captures authorized for payload inspection. It adds lower-case hexadecimal data to observed spans and a second `alternative` string to disputed spans. Neither is present on a gap. See [expected output](fixtures/follow.jsonl) for the synthetic example.
 
+## HTTP response objects
+
+List a closed HTTP/1.1 conversation and extract the second response.
+
+```sh
+file=tools/inspect/fixtures/objects.pcap
+build/inspect/inspect "$file" --follow 1 --objects
+build/inspect/inspect "$file" --follow 1 --object 2 >build/body.bin
+```
+
+`--objects` emits one JSON row per final response, including zero-length
+bodies and error statuses. Numbers start at one. Request offsets refer to
+direction A and response offsets to B. The exclusive end includes wire
+framing. Length and part count describe payload bytes only. The catalog
+omits names and header values. Use only authorized inputs.
+
+**`--object N` exports unredacted, untrusted bytes to standard output.**
+Choose the output path yourself. Never run an exported object. This removes
+chunk framing and trailers and preserves any content coding. Require
+complete SYN-to-FIN coverage in both directions and successful parsing of
+the entire [exchange](../../analysis/streams/#complete-http-objects).
+A late hole disqualifies even the first response. A failed write can
+leave partial output. Always check the exit status.
+
 ## Exit codes
 
 | Exit | Meaning |
@@ -88,6 +112,8 @@ Each direction retains up to 4096 bytes of [TCP evidence](../../analysis/tcp/). 
 | 6 | Export failed, including an output line over 16384 bytes |
 | 8 | No observed TCP conversation starts at the given packet number |
 | 9 | Requested binary TCP direction lacks complete, consistent sequence evidence |
+| 10 | Unsupported, malformed or unpaired HTTP object stream |
+| 11 | Requested object number absent from this exchange |
 
 Diagnostics go to standard error. A late error can leave earlier complete lines on standard output. Check the process exit code before treating a result as complete.
 

@@ -138,6 +138,22 @@ checksum validity, DNS ID and question type against the inspector's
 filtered reconstructed rows. The [full unfiltered output](../../tools/inspect/fixtures/fragments.jsonl)
 checks the other fragment events separately.
 
+## HTTP/1.1 object export
+
+The [16-packet capture](../../tools/inspect/fixtures/objects.pcap) comes
+from curl 8.14.1 and nginx 1.26.3 on 127.0.0.1 port 38080 in a disposable
+network namespace with loopback only. The two HTTP/1.1 GETs use one
+connection. Serve `/intro` as six bytes (`first` and LF) and `/part` as
+8192 uppercase A bytes with nginx `default_type text/html` and
+`add_after_body /tail`. Serve `/tail` as `final` and LF. Request
+`Connection: close` on the second GET. The second response crosses the
+ordinary 4096-byte preview limit and the final chunk arrives separately.
+
+Compare the catalog, both extracted objects, TShark's
+`--export-objects http` files and the original bytes. Remove packet 11
+with editcap, retaining both FINs. The gap must withhold even the first
+object. Requesting object number 3 or zero must also emit nothing.
+
 ## HTTP/2
 
 The 14-packet http2.pcap is a synthetic loopback transaction from nghttp
