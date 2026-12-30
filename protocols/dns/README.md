@@ -66,3 +66,25 @@ omega build --compare-tests --build-dir build/dns protocols/dns/build.omg
 The suite includes manually specified wire vectors, all incomplete prefixes
 of an A response, pointer cycles and jump limits, maximum-length names,
 A and AAAA responses, unknown records and transaction refusal paths.
+
+## DNS over TCP
+
+[stream.omg](stream.omg) implements the length prefix from RFC 1035
+§4.2.2. Supply the entire retained stream suffix to `decode(bytes, eof)`.
+This checks the first two octets and available length in constant time.
+It never assumes an application message fits in a single TCP segment.
+
+* `SHORT` needs at least `missing` more octets. Before both prefix octets
+  arrive, this counts only what is needed to decode the length.
+* `OK` identifies one complete frame. Pass bytes from offset two up to
+  `consumed` to the message codec. All DNS compression offsets start there.
+  Advance by `consumed` and repeat for pipelined messages.
+* `END` is clean EOF. `TRUNCATED` is EOF in the middle of a frame.
+  `INVALID` refuses a length smaller than the 12-byte DNS header. No
+  failure advances into the caller's bytes.
+
+For writes, `encode(output, payload)` copies a 12–65,535 byte message after
+its prefix. For in-place composition, write the DNS message at offset two
+and call `prefix(output, length)`. The return value includes both prefix
+octets, or zero on failure. The stream layer checks only framing. The
+transport remains caller-owned.
