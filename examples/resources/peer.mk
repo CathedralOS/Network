@@ -2,7 +2,7 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
 .DEFAULT_GOAL := replay
-.PHONY: prepare verify replay replay-dns inspect-capture
+.PHONY: prepare verify replay replay-dns inspect-capture view-dns
 NETWORK ?= $(CURDIR)
 include $(NETWORK)/examples/resources/dns/capture.mk
 
@@ -234,3 +234,11 @@ replay-dns:
 	        $(check_capture)
 	    done
 	done
+
+# Show packet-level truncation alongside reassembled questions and answers.
+# The observations in this view alone cannot establish an app's decision.
+view-dns:
+	@test -s "$${CAPTURE:?Set CAPTURE to a pcap or pcapng file}"
+	tool="$$NETWORK/build/inspect/inspect"
+	timeout 15 "$$tool" "$$CAPTURE" --tsv udp.src_port,udp.dst_port,dns.id,dns.qtype,dns.flags.truncated,udp.payload --where 'udp.port=53'
+	timeout 15 "$$tool" "$$CAPTURE" --decode dns 53 --tsv dns.id,dns.qtype,dns.flags.truncated,dns.tcp.start_packet,dns.response_to,dns.answer.a,dns.answer.aaaa.high,dns.answer.aaaa.low,dns.answer.ttl
