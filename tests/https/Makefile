@@ -2,10 +2,13 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 OMEGA ?= omega
 NGHTTPD ?= nghttpd
-.PHONY: check
-check:
+.PHONY: check compile peers
+check: compile
+	$(MAKE) -f tests/https/Makefile peers
+compile:
 	timeout 120 $(OMEGA) --check --verify tests/https/build.omg </dev/null
 	timeout 120 $(OMEGA) build --build-dir build/https tests/https/build.omg </dev/null
+peers:
 	@umask 077; d=$$(mktemp -d "$$PWD/build/https/peer.XXXXXXXX"); peers=(); \
 	  cleanup() { for pid in "$${peers[@]}"; do kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; done; rm -rf "$$d"; }; \
 	  trap cleanup EXIT; cd "$$d"; mkdir public; mkfifo public/stall; \
