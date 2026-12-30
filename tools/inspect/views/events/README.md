@@ -37,8 +37,16 @@ exercise tuple reuse and repeated interfaces.
 
 For DNS `--capture-exchanges`, [dns.omg](dns.omg) gives [dns_exchanges.omg](../dns_exchanges.omg)
 each question and reply. The DNS correlator returns the transient slot
-of a unique question. Two per-connection cursors replay original ranges
-in sender order even if answers arrived out of request order.
+of a unique question.
+
+For MQTT `--capture-exchanges`, [mqtt.omg](mqtt.omg) sends each tracked
+control and the queue's transient slot to the same
+[range index](../exchange_ranges.omg). An intermediate QoS 2 control
+keeps a link to the previous range. The terminal reply can select all
+earlier stages. DNS and MQTT replay a separate list per sender in
+capture order, even when replies completed out of request order.
+[Peer comparisons](../../../../tests/differential/mqtt-exchanges.mk)
+select each stage of a split publication independently.
 
 For HTTP `--capture-exchanges`, [http.omg](http.omg) gives [exchanges.omg](exchanges.omg)
 each completed HTTP/1 message and its match result. A provisional reply

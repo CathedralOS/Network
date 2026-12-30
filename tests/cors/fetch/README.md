@@ -73,3 +73,57 @@ as refusal. Never submit the request.
 The placement between two letters avoids testing whitespace trimming.
 These checks cover one byte in a short field and make no claim about
 all MIME types, combinations or arbitrary lengths.
+
+## Redirect decisions
+
+[redirects.omg](redirects.omg) projects the following cases from the
+same pinned WPT revision onto pure policy decisions. It uses HTTPS
+names and the supported X-Requested-With marker in place of the
+fixture's custom preflight marker. It tests 301, 302, 303, 307 and 308.
+
+* `cors-redirect.any.js` checks the serialized Origin after a local
+  or remote redirect. The first remote request carries the initiating
+  origin. Changing origins after that request sends null, including on
+  a return to the initiator.
+* `cors-preflight-redirect.any.js` rejects redirection during OPTIONS
+  and requires permission again at the next URL.
+* `cors-redirect-preflight.any.js` checks the next preflight with an
+  exact null origin and a missing allowed header.
+* `cors-redirect-credentials.any.js` rejects selected redirect locations
+  containing a username, a password or both.
+
+An independent Chromium 156.0.8078.79 observation used a temporary
+profile in a network namespace with loopback only. Three HTTP servers
+on 127.0.0.1 ports 30790, 30791 and 30792 represented the page, remote
+URL and second remote URL. Each case used a unique path. The browser
+sent 155 requests to the two remote servers and the test endpoints,
+excluding the harness and its result collection. Across 65 cases
+Chromium exposed 35 final responses and rejected 30 fetches.
+
+To repeat it, issue a credential-free CORS GET from the first server
+to the second, with redirect mode follow. Run each row once per code.
+On every hop echo the incoming Origin in Access-Control-Allow-Origin
+unless the row overrides it. For marked requests use X-Requested-With
+and allow that header on a 204 OPTIONS. Redirect only actual requests
+unless the row specifies otherwise. Return the received Origin as the
+200 response body and compare the fetch result and the logged requests.
+
+| Redirect chain from the remote URL | Chromium result |
+| --- | --- |
+| Same remote origin, plain and marked | Two shared responses with the page origin |
+| Second remote origin, plain and marked | Two shared responses with null |
+| Back to the page origin | Shared response with null |
+| Second remote then first remote | Shared response with null |
+| Second remote then another URL there | Shared response with null |
+| Username and password in the redirect | TypeError |
+| Missing permission on redirect | TypeError |
+| Second remote allows only the page origin | TypeError |
+| Redirect the first OPTIONS | TypeError |
+| Second remote denies the marker | TypeError |
+| Second remote preflight allows only the page origin | TypeError |
+
+The pure CORS context covers the return to the page. The hosted
+[redirect profile](../../../hosted/cors/#follow-anonymous-get-redirects)
+requires HTTPS and reserves the initiating origin for the active page,
+so it refuses that return. Its peer tests also check exact paths,
+explicit numeric routes, cancellation, coding and body visibility.

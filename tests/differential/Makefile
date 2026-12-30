@@ -320,6 +320,11 @@ compare: tls-events
 include tests/differential/http2-objects.mk
 compare: http2-objects
 
+.PHONY: mqtt-exchanges
+compare: mqtt-exchanges
+mqtt-exchanges:
+	$(MAKE) -s -f tests/differential/mqtt-exchanges.mk check
+
 .PHONY: mqtt-pairs
 compare: mqtt-pairs
 mqtt-pairs:
