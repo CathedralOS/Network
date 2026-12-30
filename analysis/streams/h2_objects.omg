@@ -1,0 +1,345 @@
+// Two independent HPACK histories. Match by stream ID, preserving request
+// order in the catalog even when response DATA is interleaved or reordered.
+use objects.omg as obj;
+use h2_sections.omg as section;
+use {network_http2}/frame.omg;
+use {network_http2}/hpack.omg as hp;
+use {network_http}/method.omg as verb;
+use {network_http}/response_fields.omg as response;
+use {omega}/language/core/collections/slice.omg;
+
+data Track {
+    request_done: bool8;
+    response_done: bool8;
+    replies: u64;
+    request: |response|::Section;
+    response: |response|::Section;
+    sent: u64;
+}
+
+data Streams {
+    tracks: [Track; 64];
+}
+
+data Direction {
+    state: |frame|::State;
+    coder: |hp|::Context;
+    bytes: [u8; 16384];
+    used: u64;
+    start: u64;
+    final: bool8;
+    stopped: bool8;
+    last_stream: u64;
+}
+
+public machine name(
+    method: u8
+) -> @[u8] {
+    |verb|::name(method)
+}
+
+public machine index(
+    catalog: @mutable |obj|::Catalog,
+    requests: @[u8],
+    responses: @[u8]
+) -> u8 {
+    mutable streams: Streams;
+    catalog.count = 0;
+    let status: u8 = match {
+        requests.length > 1048576 || responses.length > 1048576 -> |obj|::LIMIT,
+        requests.length < 24 || !|slice|::bytes_equal(@requests[..24], "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") -> |obj|::INVALID,
+        _ -> {
+            let client: u8 = direction(catalog, @mutable streams, requests, true, 24);
+            match {
+                client != |obj|::OK -> client,
+                catalog.count == 0 || !closed(@streams, catalog.count, true, 0) -> |obj|::INVALID,
+                _ -> {
+                    let server: u8 = direction(catalog, @mutable streams, responses, false, 0);
+                    match {
+                        server != |obj|::OK -> server,
+                        !closed(@streams, catalog.count, false, 0) -> |obj|::INVALID,
+                        _ -> |obj|::OK
+                    }
+                }
+            }
+        }
+    };
+    match status != |obj|::OK {
+        true -> {
+            catalog.count = 0;
+        },
+        false -> {}
+    };
+    status
+}
+
+machine closed(
+    streams: @Streams,
+    n: u64,
+    client: bool8,
+    i: u64
+) -> bool8
+    terminates by 64u64 -| i
+{
+    transition {
+        i == n -> true,
+        i >= 64 || !streams.tracks[i].request_done -> false,
+        !client && !streams.tracks[i].response_done -> false,
+        _ -> closed(streams, n, client, i + 1)
+    }
+}
+
+machine direction(
+    catalog: @mutable |obj|::Catalog,
+    streams: @mutable Streams,
+    b: @[u8],
+    client: bool8,
+    i: u64
+) -> u8 {
+    mutable d: Direction;
+    frames(catalog, streams, @mutable d, b, client, i, 65536)
+}
+
+machine frames(
+    catalog: @mutable |obj|::Catalog,
+    streams: @mutable Streams,
+    d: @mutable Direction,
+    b: @[u8],
+    client: bool8,
+    i: u64,
+    budget: u64
+) -> u8
+    terminates by budget
+{
+    let f: |frame|::Frame = match i < b.length {
+        true -> |frame|::next(@mutable d.state, @b[i..], client, 16777215),
+        false -> |frame|::Frame { .. }
+    };
+    let next: u64 = i +| 9 +| f.length;
+    let code: u8 = match {
+        i == b.length && d.state.settings && d.state.continuation == 0 -> |obj|::OK,
+        i >= b.length -> |obj|::INVALID,
+        budget == 0 || f.status == |frame|::LIMIT -> |obj|::LIMIT,
+        f.status != |frame|::OK || next > b.length || next <= i -> |obj|::INVALID,
+        f.kind == 1 || f.kind == 9 -> header(catalog, streams, d, b, client, f, i, next),
+        f.kind == 0 -> data_frame(catalog, streams, client, f, i, next),
+        f.kind == 3 || f.kind == 5 -> |obj|::INVALID,
+        f.kind == 7 -> {
+            let n: u64 = catalog.count;
+            let last: u64 = goaway(b, i +| 9);
+            let invalid: bool8 = (d.stopped && last > d.last_stream) || (!client && n > 0 && n <= 64 && catalog.rows[n - 1].stream > last);
+            d.stopped = true;
+            d.last_stream = last;
+            match f.value != 0 || invalid {
+                true -> |obj|::INVALID,
+                false -> 0
+            }
+        },
+        _ -> 0
+    };
+    transition {
+        code != 0 -> code,
+        budget == 0 -> |obj|::LIMIT,
+        _ -> frames(catalog, streams, d, b, client, next, budget - 1)
+    }
+}
+
+machine goaway(
+    b: @[u8],
+    i: u64
+) -> u64 {
+    transition {
+        i >= b.length || b.length - i < 4 -> 0,
+        _ -> (((b[i] & 127) as u64) << 24) | ((b[i + 1] as u64) << 16) | ((b[i + 2] as u64) << 8) | (b[i + 3] as u64)
+    }
+}
+
+machine header(
+    catalog: @mutable |obj|::Catalog,
+    streams: @mutable Streams,
+    d: @mutable Direction,
+    b: @[u8],
+    client: bool8,
+    f: |frame|::Frame,
+    start: u64,
+    end: u64
+) -> u8 {
+    match f.kind == 1 {
+        true -> {
+            d.start = start;
+            d.final = f.end_stream;
+        },
+        false -> {}
+    };
+    let n: u64 = d.used +| f.size;
+    let code: u8 = match {
+        f.stream % 2 == 0 -> |obj|::INVALID,
+        n > 16384 -> |obj|::LIMIT,
+        !|slice|::copy_bytes_range(b, @mutable d.bytes[..], start +| f.start, d.used, f.size) -> |obj|::INVALID,
+        !f.end_headers -> {
+            d.used = n;
+            0
+        },
+        _ -> {
+            d.used = 0;
+            mutable block: |hp|::Block;
+            let result: u8 = |hp|::decode(@mutable d.coder, @d.bytes[..n], @mutable block);
+            match {
+                result == |hp|::LIMIT -> |obj|::LIMIT,
+                result != |hp|::OK -> |obj|::INVALID,
+                _ -> accept(catalog, streams, @block, client, f.stream, d.start, end, d.final, d.stopped)
+            }
+        }
+    };
+    code
+}
+
+machine find(
+    catalog: @|obj|::Catalog,
+    id: u64,
+    i: u64
+) -> u64
+    terminates by 64u64 -| i
+{
+    transition {
+        i >= 64 || i >= catalog.count -> 64,
+        catalog.rows[i].stream == id -> i,
+        _ -> find(catalog, id, i + 1)
+    }
+}
+
+machine accept(
+    catalog: @mutable |obj|::Catalog,
+    streams: @mutable Streams,
+    block: @|hp|::Block,
+    client: bool8,
+    id: u64,
+    start: u64,
+    end: u64,
+    final: bool8,
+    stopped: bool8
+) -> u8 {
+    let i: u64 = find(catalog, id, 0);
+    let n: u64 = catalog.count;
+    let code: u8 = match {
+        i < 64 -> more(@mutable catalog.rows[i], @mutable streams.tracks[i], block, client, start, end, final),
+        !client || stopped -> |obj|::INVALID,
+        n >= 64 -> |obj|::LIMIT,
+        n > 0 && catalog.rows[n - 1].stream >= id -> |obj|::INVALID,
+        _ -> {
+            let fields: |section|::Section = |section|::read(block, true, false);
+            match {
+                !fields.valid || (final && fields.metadata.declared && fields.metadata.length != 0) -> |obj|::INVALID,
+                _ -> {
+                    catalog.count = n + 1;
+                    mutable row: |obj|::Object;
+                    row.stream = id;
+                    row.request = start;
+                    row.method = fields.method;
+                    catalog.rows[n] = move row;
+                    streams.tracks[n].request = fields.metadata;
+                    streams.tracks[n].request_done = final;
+                    0
+                }
+            }
+        }
+    };
+    code
+}
+
+machine more(
+    row: @mutable |obj|::Object,
+    t: @mutable Track,
+    block: @|hp|::Block,
+    client: bool8,
+    start: u64,
+    end: u64,
+    final: bool8
+) -> u8 {
+    let trailer: bool8 = client || row.status != 0;
+    let fields: |section|::Section = |section|::read(block, client, trailer);
+    let status: u64 = fields.metadata.status as u64;
+    let result: u8 = match {
+        (client && t.request_done) || (!client && t.response_done) -> |obj|::INVALID,
+        !fields.valid || (trailer && !final) -> |obj|::INVALID,
+        !trailer && status < 200 && final -> |obj|::INVALID,
+        !trailer && status < 200 && t.replies >= 8 -> |obj|::LIMIT,
+        !trailer && status < 200 -> {
+            t.replies = t.replies + 1;
+            0
+        },
+        _ -> {
+            match !trailer {
+                true -> {
+                    t.response = fields.metadata;
+                    row.status = status;
+                    row.response = start;
+                },
+                false -> {}
+            };
+            finish(row, t, client, final, end)
+        }
+    };
+    result
+}
+
+machine data_frame(
+    catalog: @mutable |obj|::Catalog,
+    streams: @mutable Streams,
+    client: bool8,
+    f: |frame|::Frame,
+    start: u64,
+    end: u64
+) -> u8 {
+    let i: u64 = find(catalog, f.stream, 0);
+    let first: u64 = start +| f.start;
+    let last: u64 = first +| f.size;
+    let result: u8 = match {
+        i >= 64 || first > last || last > end -> |obj|::INVALID,
+        client && streams.tracks[i].request_done -> |obj|::INVALID,
+        !client && (streams.tracks[i].response_done || catalog.rows[i].status == 0) -> |obj|::INVALID,
+        client -> {
+            streams.tracks[i].sent = streams.tracks[i].sent +| f.size;
+            finish(@mutable catalog.rows[i], @mutable streams.tracks[i], true, f.end_stream, end)
+        },
+        _ -> {
+            let n: u64 = catalog.rows[i].count;
+            match {
+                f.size == 0 -> finish(@mutable catalog.rows[i], @mutable streams.tracks[i], false, f.end_stream, end),
+                n >= 64 -> |obj|::LIMIT,
+                _ -> {
+                    catalog.rows[i].count = n + 1;
+                    catalog.rows[i].length = catalog.rows[i].length +| f.size;
+                    catalog.rows[i].parts[n] = |obj|::Part { start: first, end: last };
+                    finish(@mutable catalog.rows[i], @mutable streams.tracks[i], false, f.end_stream, end)
+                }
+            }
+        }
+    };
+    result
+}
+
+machine finish(
+    row: @mutable |obj|::Object,
+    t: @mutable Track,
+    client: bool8,
+    final: bool8,
+    end: u64
+) -> u8 {
+    let result: u8 = match {
+        !final -> 0,
+        client && t.request.declared && t.sent != t.request.length -> |obj|::INVALID,
+        client -> {
+            t.request_done = true;
+            0
+        },
+        row.method == |verb|::HEAD && row.length != 0 -> |obj|::INVALID,
+        row.method != |verb|::HEAD && !|response|::complete(@t.response, row.length) -> |obj|::INVALID,
+        _ -> {
+            t.response_done = true;
+            row.after = end;
+            0
+        }
+    };
+    result
+}
