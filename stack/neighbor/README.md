@@ -16,6 +16,10 @@ memory. It opens no socket, starts no timer and changes no routes.
    Pass received bytes and a provider-selected reachable interval to
    `receive`. Only a correlated response before the active deadline can
    confirm a mapping. The interval is in milliseconds, 1 through 3600000.
+   Initial IPv6 resolution requires the target link-layer address option.
+   A solicited reply during a unicast reachability probe can omit it
+   (RFC 4861 sections 4.4 and 7.2.5). The Ethernet source must still
+   match the cached MAC, as must the option if present.
 4. Revisit unresolved entries at their deadlines using monotonic time.
    Three tries one second apart precede failure. A Confirmed lookup
    returns a MAC until its deadline. On first use after expiration, Stale
