@@ -12,6 +12,7 @@ PACKAGES += clients/cookies
 PACKAGES += stack/routing
 PACKAGES += endpoints/tcp_window
 PACKAGES += protocols/url
+PACKAGES += clients/cors
 INTEGRATION = integrations/cathedral tests/replay
 CHECKS = $(addprefix check-,$(PACKAGES) $(INTEGRATION))
 .PHONY: test integration verify inspect loopback bench format-check $(CHECKS)
