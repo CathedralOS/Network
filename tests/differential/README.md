@@ -241,6 +241,14 @@ against TShark's `-z io,stat,3` for all frames and for TCP data frames.
 It checks original byte totals, packet counts and boundaries aligned
 to the first observed packet even when the filter excludes that packet.
 
+[Event intervals](event-intervals.mk) compare TShark's frame timestamps,
+packet lengths and field occurrences with selected TCP, HTTP, CONNECT,
+MQTT and DNS event totals. The CONNECT comparison disables HTTP body
+reassembly to measure the packet that completes the response headers.
+The DNS trace includes two queries completing in one packet. A generated
+[long SSE stream](../benchmarks/capture/Makefile) packs 32,768 events
+into 256 completing packets and checks their byte totals.
+
 Protocol and either-endpoint predicates select single and stacked VLAN
 traffic by TCP port and IPv4 or IPv6 address. TShark confirms packet
 numbers, repeated IDs and priorities. A second selection covers IPv6

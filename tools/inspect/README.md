@@ -28,6 +28,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Match addresses, bytes and field comparisons, or export columns | `--where`, `--tsv` | [Filters and fields](guides/filters.md) |
 | Export captured bytes for a frame or transport payload | `--tsv frame.bytes`, `--tsv tcp.payload`, `--tsv udp.payload` | [Hexadecimal bytes](guides/filters.md#export-captured-bytes) |
 | Count packets, endpoints or values | `--stats`, `--interval`, `--endpoints`, `--dns`, `--values` | [Statistics](guides/statistics.md) |
+| Count selected events and completing packets over time | `--decode NAME PORT --interval SECONDS` or `--tcp --interval SECONDS` | [Event intervals](guides/statistics.md#event-intervals) |
 | Measure HTTP or DNS response times | `--decode NAME PORT --latency` or `--dns --latency` | [Response latency](guides/statistics.md#response-latency) |
 | Find slow ACKs, closed receive windows or sequence gaps | `--tcp [--latency]` or `--decode tcp PORT` | [TCP segments across conversations](guides/tcp.md#tcp-segments-across-conversations) |
 | Measure TCP opening times across connections | `--conversations --latency` | [Initial RTT](guides/tcp.md#initial-round-trip-time) |

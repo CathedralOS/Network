@@ -113,7 +113,8 @@ a positive whole-second width. Supply every packet in capture order with
 `observe(@mutable series, record, device_index, selected)`. Use the packet
 report's device index, or zero if unavailable. Emit the returned row
 whenever `row.counts.packets` is nonzero. At EOF, also emit the nonempty
-rows from `remaining(@series, i)` for `0 <= i < 2 * series.count`.
+rows from `remaining(@series, row_index)` for
+`0 <= row_index < 2 * series.count`.
 
 The first timed packet on each section, interface and device defines
 that clock's origin even when excluded by the filter. An interval of
@@ -136,3 +137,20 @@ unrepresentable resolution code, a clock profile change, a zero width
 or an untracked key increments `omitted` for selected packets. The totals
 in `selected` include those packets. Counts saturate at the unsigned
 64-bit maximum and `saturated` indicates overflow.
+
+## Event intervals
+
+Set `EventSeries.packets.seconds` to a positive whole-second width.
+Call `observe_events(@mutable series, record, device_index, events)`
+once per packet in capture order. Supply the number of selected events
+completed by the packet, including zero for an unrelated packet. Emit
+each returned row with nonzero `events`. At EOF use
+`remaining_events(@series, row_index)` over the same two rows per clock
+as above, up to `2 * series.packets.count`.
+
+A packet that completes several matching events contributes its length
+once to `row.packets.counts`. Late, untimed and omitted events follow
+the same clock rules as their packets. Check `series.packets.saturated`
+and both omission counts before treating the totals as complete.
+See [event interval reports](../../tools/inspect/guides/statistics.md#event-intervals)
+for a DNS example.

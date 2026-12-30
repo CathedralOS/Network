@@ -15,6 +15,9 @@ and repeated segments, so they require a capture-order scan.
 For `--latency`, [latency.omg](latency.omg) selects final responses
 or linked ACKs after filtering and renders the [distribution](../../../../analysis/statistics/latency.omg).
 
+For `--interval`, [interval.omg](interval.omg) adds the selected event
+count once per capture packet to the [interval series](../../../../analysis/statistics/interval.omg).
+
 For `--follow FIRST --large --decode NAME`, the
 [capture reader](../large/sources.omg) first proves TCP coverage and
 checks every overlap. [Replay](../large/replay.omg) then invokes the
