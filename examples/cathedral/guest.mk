@@ -84,7 +84,12 @@ package smoke tap:
 	NETWORK="$$PWD"
 	if test "$@" = tap; then
 	    test "$(GUEST)" = sharing || { echo 'Use GUEST=sharing for tap' >&2; exit 1; }
-	    command -v iptables >/dev/null
+	    if test "$(IP_VERSION)" = 6; then
+	        export IP6TABLES="$${IP6TABLES:-ip6tables}"
+	        command -v "$$IP6TABLES" >/dev/null
+	    else command -v iptables >/dev/null
+	    fi
+	    export IP_VERSION="$(IP_VERSION)"
 	fi
 	if test "$@" != package; then
 	    $(check_peers)

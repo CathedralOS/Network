@@ -1,0 +1,106 @@
+// One directly attached Linux peer and a pinned SLAAC prefix. No caller
+// supplies the router, resolver, address, MAC or interface scope.
+use {runtime}/kernel.omg;
+use {nic}/driver.omg;
+use {wire}/ethernet.omg;
+use {network_cathedral}/bootstrap.omg as boot;
+use {network_cathedral}/slaac.omg;
+use {network_configuration}/proposals.omg;
+use {network_configuration}/lifetimes.omg as life;
+use {network_configuration}/probe.omg;
+use {network_internet}/address.omg as ip;
+use {network_neighbor}/frames.omg;
+use {network_transport}/routed.omg;
+use runtime.omg as clock;
+
+const SERVER_MAC: u64 = 0x52550a000202;
+
+public machine server(
+) -> |ip|::IP {
+    |ip|::ipv6([32, 1, 13, 184, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])
+}
+
+machine policy(
+    mac: u64
+) -> |life|::Policy {
+    let host: |proposals|::Policy6 = |proposals|::Policy6 {
+        scope: 1,
+        mac: mac,
+        mtu: 1500,
+        router: |ip|::ipv6([254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+        prefix: |ip|::ipv6([32, 1, 13, 184, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        iid: 0x15
+    };
+    |life|::Policy { host: host, primary_mac: SERVER_MAC, id: 1, metric: 10, .. }
+}
+
+public machine acquire(
+    gate: @|kernel|::Gate,
+    device: u64,
+    mac: u64,
+    context: @mutable |routed|::Context,
+    session: @mutable |life|::Session,
+    frame: @mutable |ethernet|::Frame,
+    expires: u64
+) -> bool8
+    blocks?
+{
+    let plan: |life|::Policy = policy(mac);
+    mutable task: |probe|::Task;
+    let started: bool8 = |boot|::solicit(frame, mac) && (blocks? |driver|::transmit(gate, device, frame, 20000));
+    let installed: bool8 = started && (blocks? configure(gate, device, context, session, frame, expires, plan, @mutable task, 500000));
+    match installed {
+        true -> |clock|::report(gate, "Network SLAAC and duplicate address detection verified\n"),
+        false -> {}
+    };
+    installed
+}
+
+machine configure(
+    gate: @|kernel|::Gate,
+    device: u64,
+    context: @mutable |routed|::Context,
+    session: @mutable |life|::Session,
+    frame: @mutable |ethernet|::Frame,
+    expires: u64,
+    plan: |life|::Policy,
+    task: @mutable |probe|::Task,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let now: u64 = |clock|::ms(|clock|::ticks(gate));
+    let read: bool8 = fuel > 0 && now < expires && (blocks? |driver|::poll(gate, device, frame));
+    let ok: bool8 = match {
+        fuel == 0 || now >= expires -> false,
+        read && (task.phase in |probe|::Phase::Idle) -> {
+            let offer: |proposals|::Proposal = |boot|::advertise(frame, 1, SERVER_MAC, plan.host, now);
+            !(offer.status in |proposals|::Status::Proposed) || |probe|::begin(task, offer, now, 100)
+        },
+        read && |boot|::conflict(task, 1, frame) -> false,
+        |boot|::probe(task, frame, now) -> (blocks? |driver|::transmit(gate, device, frame, 20000)) && |probe|::sent(task, now, 0),
+        _ -> true
+    };
+    let ready: bool8 = ok && |probe|::ready(task, now);
+    let installed: bool8 = ready && (|life|::start(session, @mutable context.routes, task, plan, now) in |life|::Status::Applied);
+    transition {
+        !ok || fuel == 0 -> false,
+        ready -> installed,
+        _ -> blocks? configure(gate, device, context, session, frame, expires, plan, task, fuel - 1)
+    }
+}
+
+public machine refresh(
+    session: @|life|::Session,
+    frame: @mutable |ethernet|::Frame,
+    now: u64
+) -> bool8 {
+    let peer: |frames|::Link = |frames|::Link { scope: 1, local: server(), mac: SERVER_MAC };
+    let router: |frames|::Link = |frames|::Link {
+        scope: 1,
+        local: session.current.policy.host.router,
+        mac: SERVER_MAC
+    };
+    |slaac|::answer_peer(session, peer, 1, frame, now) || |slaac|::answer_peer(session, router, 1, frame, now)
+}
