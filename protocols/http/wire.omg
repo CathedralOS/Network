@@ -15,6 +15,7 @@ const CHUNK_DATA: u8 = 4;
 const TRAILERS: u8 = 5;
 const CLOSE: u8 = 6;
 const DONE: u8 = 7;
+public const VERIFIED_LIMIT: u64 = 0x7fffffff;
 
 public data Message {
     is_response: bool8;
@@ -47,18 +48,27 @@ public data Stream {
     previous: u64;
 }
 
+// Retained inputs start at zero. Verified windows contain framing bytes
+// from an externally stored, already complete and contiguous stream.
+data Input [copy] {
+    base: u64;
+    extent: u64;
+    body_limit: u64;
+    eof: bool8;
+}
+
 public machine feed(
     stream: @mutable Stream,
     bytes: @[u8],
     eof: bool8
 ) -> u8 {
-    let n: u64 = bytes.length;
+    let available: u64 = bytes.length;
     let outcome: u8 = match {
         stream.status != 0 && stream.status != SHORT -> stream.status,
-        n < stream.previous -> INVALID,
-        _ -> advance(stream, bytes, eof, 256)
+        available < stream.previous -> INVALID,
+        _ -> advance(stream, bytes, Input { extent: available, body_limit: 1048576, eof: eof,.. }, 256)
     };
-    stream.previous = n;
+    stream.previous = available;
     stream.status = match eof && outcome == SHORT {
         true -> TRUNCATED,
         false -> outcome
@@ -66,28 +76,63 @@ public machine feed(
     stream.status
 }
 
+// For a verified stream the body bytes themselves can stay in storage.
+// Chunk-data CRLF is still mandatory and must be supplied explicitly.
+public machine framing_offset(
+    stream: @Stream
+) -> u64 {
+    transition {
+        stream.phase == CHUNK_DATA -> stream.pos +| stream.pending,
+        _ -> stream.pos
+    }
+}
+
+public machine verified_step(
+    stream: @mutable Stream,
+    bytes: @[u8],
+    base: u64,
+    extent: u64
+) -> u8 {
+    let cursor: u64 = framing_offset(stream);
+    let input: Input = Input {
+        base: base,
+        extent: extent,
+        body_limit: VERIFIED_LIMIT,
+        eof: true
+    };
+    let status: u8 = match {
+        cursor != base || base > extent || bytes.length > extent - base -> INVALID,
+        extent > VERIFIED_LIMIT -> LIMIT,
+        _ -> advance(stream, bytes, input, 256)
+    };
+    transition {
+        status == SHORT && base +| bytes.length == extent -> TRUNCATED,
+        _ -> status
+    }
+}
+
 // Every successful iteration consumes a line or one complete data segment.
 // The field and chunk counts bound the number of iterations per message.
 machine advance(
     stream: @mutable Stream,
     bytes: @[u8],
-    eof: bool8,
+    input: Input,
     budget: u64
 ) -> u8
     terminates by budget
 {
     let status: u8 = match {
-        stream.phase == FIXED -> body(stream, bytes, false),
-        stream.phase == CHUNK_DATA -> body(stream, bytes, true),
-        stream.phase == CLOSE -> close_body(stream, bytes, eof),
+        stream.phase == FIXED -> body(stream, bytes, input, false),
+        stream.phase == CHUNK_DATA -> body(stream, bytes, input, true),
+        stream.phase == CLOSE -> close_body(stream, bytes, input),
         stream.phase == DONE -> OK,
-        _ -> line(stream, bytes)
+        _ -> line(stream, bytes, input)
     };
     transition {
         status != OK -> status,
         stream.phase == DONE -> OK,
         budget == 0 -> LIMIT,
-        _ -> advance(stream, bytes, eof, budget - 1)
+        _ -> advance(stream, bytes, input, budget - 1)
     }
 }
 
@@ -101,11 +146,12 @@ machine finish(
 
 machine line(
     stream: @mutable Stream,
-    bytes: @[u8]
+    bytes: @[u8],
+    input: Input
 ) -> u8 {
-    let start: u64 = stream.pos;
-    let end: u64 = locate(bytes, stream.scanned, start +| 8192);
-    stream.scanned = end;
+    let start: u64 = stream.pos -| input.base;
+    let end: u64 = locate(bytes, stream.scanned -| input.base, start +| 8192);
+    stream.scanned = input.base +| end;
     let cr: u8 = |s|::at(bytes, end);
     let lf: u8 = |s|::at(bytes, end +| 1);
     let outcome: u8 = match {
@@ -115,13 +161,13 @@ machine line(
         bytes.length - end < 2 -> SHORT,
         lf != 10 -> INVALID,
         _ -> {
-            stream.pos = end + 2;
+            stream.pos = input.base +| end +| 2;
             stream.scanned = stream.pos;
             match {
                 stream.phase == START -> start_line(stream, bytes, end),
-                stream.phase == HEADERS -> header(stream, bytes, start, end, false),
-                stream.phase == CHUNK_SIZE -> chunk_size(stream, bytes, start, end),
-                stream.phase == TRAILERS -> header(stream, bytes, start, end, true),
+                stream.phase == HEADERS -> header(stream, bytes, input, start, end, false),
+                stream.phase == CHUNK_SIZE -> chunk_size(stream, bytes, start, end, input.body_limit),
+                stream.phase == TRAILERS -> header(stream, bytes, input, start, end, true),
                 _ -> INVALID
             }
         }
@@ -131,15 +177,15 @@ machine line(
 
 machine locate(
     bytes: @[u8],
-    i: u64,
+    cursor: u64,
     last: u64
 ) -> u64
-    terminates by bytes.length -| i
+    terminates by bytes.length -| cursor
 {
-    let c: u8 = |s|::at(bytes, i);
+    let byte: u8 = |s|::at(bytes, cursor);
     transition {
-        i >= bytes.length || i > last || (c < 32 && c != 9) || c == 127 -> i,
-        _ -> locate(bytes, i + 1, last)
+        cursor >= bytes.length || cursor > last || (byte < 32 && byte != 9) || byte == 127 -> cursor,
+        _ -> locate(bytes, cursor + 1, last)
     }
 }
 
@@ -194,6 +240,7 @@ machine request_line(
 machine header(
     stream: @mutable Stream,
     bytes: @[u8],
+    input: Input,
     start: u64,
     end: u64,
     trailer: bool8
@@ -210,12 +257,12 @@ machine header(
             let begin: u64 = |s|::trim_start(bytes, colon + 1, end);
             let stop: u64 = |s|::trim_end(bytes, begin, end);
             stream.message.fields[index] = |s|::Field {
-                name: |s|::Span { offset: start, length: colon -| start },
-                value: |s|::Span { offset: begin, length: stop -| begin },
+                name: |s|::Span { offset: input.base +| start, length: colon -| start },
+                value: |s|::Span { offset: input.base +| begin, length: stop -| begin },
                 trailer: trailer
             };
             stream.message.count = index + 1;
-            classify(stream, bytes, start, colon, begin, stop, trailer)
+            classify(stream, bytes, start, colon, begin, stop, trailer, input.body_limit)
         }
     };
     outcome
@@ -228,7 +275,8 @@ machine classify(
     colon: u64,
     begin: u64,
     stop: u64,
-    trailer: bool8
+    trailer: bool8,
+    body_limit: u64
 ) -> u8 {
     let length: bool8 = |s|::same(bytes, start, colon, "content-length", true);
     let transfer: bool8 = |s|::same(bytes, start, colon, "transfer-encoding", true);
@@ -237,12 +285,12 @@ machine classify(
         trailer && (length || transfer || host) -> INVALID,
         (length || transfer) && (stream.message.has_length || stream.message.chunked) -> INVALID,
         length -> {
-            let n: u64 = |s|::number(bytes, begin, stop, 10);
+            let amount: |s|::Numeral = |s|::numeral(bytes, begin, stop, 10);
             stream.message.has_length = true;
-            stream.message.content_length = n;
+            stream.message.content_length = amount.value;
             match {
-                n == |s|::MALFORMED -> INVALID,
-                n == |s|::TOO_BIG -> LIMIT,
+                !amount.valid -> INVALID,
+                amount.value > body_limit -> LIMIT,
                 _ -> OK
             }
         },
@@ -302,21 +350,22 @@ machine chunk_size(
     stream: @mutable Stream,
     bytes: @[u8],
     start: u64,
-    end: u64
+    end: u64,
+    body_limit: u64
 ) -> u8 {
     let semicolon: u64 = |s|::find(bytes, start, end, 59);
-    let n: u64 = |s|::number(bytes, start, end, 16);
+    let amount: |s|::Numeral = |s|::numeral(bytes, start, end, 16);
     let outcome: u8 = match {
         semicolon != end -> UNSUPPORTED,
-        n == |s|::MALFORMED -> INVALID,
-        n == 0 -> {
+        !amount.valid -> INVALID,
+        amount.value == 0 -> {
             stream.phase = TRAILERS;
             OK
         },
-        n > 1048576u64 -| stream.message.body_length || stream.message.parts >= 64 -> LIMIT,
+        amount.value > body_limit -| stream.message.body_length || stream.message.parts >= 64 -> LIMIT,
         _ -> {
             stream.phase = CHUNK_DATA;
-            stream.pending = n;
+            stream.pending = amount.value;
             OK
         }
     };
@@ -326,38 +375,41 @@ machine chunk_size(
 machine close_body(
     stream: @mutable Stream,
     bytes: @[u8],
-    eof: bool8
+    input: Input
 ) -> u8 {
-    stream.pending = bytes.length -| stream.pos;
+    stream.pending = input.extent -| stream.pos;
     transition {
-        stream.pending > 1048576 -> LIMIT,
-        !eof -> SHORT,
-        _ -> body(stream, bytes, false)
+        stream.pending > input.body_limit -> LIMIT,
+        !input.eof -> SHORT,
+        _ -> body(stream, bytes, input, false)
     }
 }
 
 machine body(
     stream: @mutable Stream,
     bytes: @[u8],
+    input: Input,
     chunked: bool8
 ) -> u8 {
-    let n: u64 = stream.pending;
+    let length: u64 = stream.pending;
     let start: u64 = stream.pos;
-    let end: u64 = start +| n;
-    let remaining: u64 = bytes.length -| end;
+    let end: u64 = start +| length;
+    let local_end: u64 = end -| input.base;
+    let remaining: u64 = bytes.length -| local_end;
     let index: u64 = stream.message.parts;
-    let cr: u8 = |s|::at(bytes, end);
-    let lf: u8 = |s|::at(bytes, end +| 1);
+    let cr: u8 = |s|::at(bytes, local_end);
+    let lf: u8 = |s|::at(bytes, local_end +| 1);
     let result_code: u8 = match {
-        n == 0 -> finish(stream),
+        length == 0 -> finish(stream),
         index >= 64 -> LIMIT,
-        end > bytes.length -> SHORT,
+        end > input.extent && input.eof -> TRUNCATED,
+        end > input.extent -> SHORT,
         chunked && remaining < 2 -> SHORT,
         chunked && (cr != 13 || lf != 10) -> INVALID,
         _ -> {
-            stream.message.body[index] = |s|::Span { offset: start, length: n };
+            stream.message.body[index] = |s|::Span { offset: start, length: length };
             stream.message.parts = index + 1;
-            stream.message.body_length = stream.message.body_length +| n;
+            stream.message.body_length = stream.message.body_length +| length;
             stream.pos = match chunked {
                 true -> end +| 2,
                 false -> end
