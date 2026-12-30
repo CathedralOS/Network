@@ -1,0 +1,122 @@
+// A receive window belongs to its advertiser. Track the interval between
+// observed advertisements, which can include network and capture delays.
+use sequence.omg;
+use feedback.omg;
+use {network_tcp}/wire.omg as tcp;
+use {network_tcp}/serial.omg;
+
+data Interval {
+    first: |sequence|::Stamp;
+    latest_sequence: u32;
+    reports: u64;
+    probes: u64;
+}
+
+public data History {
+    forward: Interval;
+    reverse: Interval;
+}
+
+public data Observation [copy] {
+    # 1 start_frame: u64;
+    # 2 reports: u64;
+    # 3 probes: u64;
+    # 4 reopened: bool8;
+    # 5 timed: bool8;
+    # 6 ticks: u64;
+    # 7 abandoned: u64;
+}
+
+// Supply every segment in capture order, even those hidden by a filter.
+public machine observe(
+    history: @mutable History,
+    reverse: bool8,
+    stamp: |sequence|::Stamp,
+    event: @|sequence|::Event
+) -> Observation {
+    let invalid: bool8 = stamp.packet == 0 || event.position == |sequence|::Position::Invalid || event.position == |sequence|::Position::Reset
+        || event.position == |sequence|::Position::AfterReset || (event.flags & |tcp|::SYN) != 0;
+    let result: Observation = match {
+        invalid -> {
+            let dropped: u64 = clear(@mutable history.forward) +| clear(@mutable history.reverse);
+            Observation { abandoned: dropped, .. }
+        },
+        reverse -> update(@mutable history.reverse, @mutable history.forward, stamp, event),
+        _ -> update(@mutable history.forward, @mutable history.reverse, stamp, event)
+    };
+    result
+}
+
+machine clear(
+    interval: @mutable Interval
+) -> u64 {
+    // Every SYN visits both directions. Leave untouched zero pages shared
+    // for the common case of connections without a stall.
+    let dropped: u64 = match interval.first.packet != 0 {
+        true -> {
+            interval.first.packet = 0;
+            interval.reports = 0;
+            interval.probes = 0;
+            1
+        },
+        false -> 0
+    };
+    dropped
+}
+
+machine update(
+    sender: @mutable Interval,
+    peer: @mutable Interval,
+    stamp: |sequence|::Stamp,
+    event: @|sequence|::Event
+) -> Observation {
+    match event.analysis.probe && peer.first.packet != 0 {
+        true -> {
+            peer.probes = peer.probes +| 1;
+        },
+        false -> {}
+    };
+    let active: bool8 = sender.first.packet != 0;
+    let uncertain: bool8 = event.progress == |sequence|::Progress::Ambiguous || event.progress == |sequence|::Progress::Beyond || event.position == |sequence|::Position::Ambiguous
+        || (active && |serial|::ambiguous(event.sequence, sender.latest_sequence));
+    // Stale ACKs and old sequence numbers can carry earlier window values.
+    let stale: bool8 = event.progress == |sequence|::Progress::Behind || event.progress == |sequence|::Progress::None || (active && |serial|::before(
+        event.sequence,
+        sender.latest_sequence
+    ));
+    let result: Observation = match {
+        uncertain || (event.flags & |tcp|::FIN) != 0 -> Observation { abandoned: clear(sender), .. },
+        stale || (!event.analysis.zero && (!active || event.window == 0)) -> Observation { .. },
+        event.analysis.zero -> {
+            match !active {
+                true -> {
+                    sender.first = stamp;
+                },
+                false -> {}
+            };
+            sender.latest_sequence = event.sequence;
+            sender.reports = sender.reports +| 1;
+            Observation {
+                start_frame: sender.first.packet,
+                reports: sender.reports,
+                probes: sender.probes,
+                ..
+            }
+        },
+        _ -> {
+            let elapsed: |feedback|::Duration = |feedback|::elapsed(sender.first, stamp);
+            let closed: Observation = Observation {
+                start_frame: sender.first.packet,
+                reports: sender.reports,
+                probes: sender.probes,
+                reopened: true,
+                timed: elapsed.known,
+                ticks: elapsed.ticks,
+                ..
+            };
+            _ = clear(sender);
+            closed
+        }
+    };
+    result
+}

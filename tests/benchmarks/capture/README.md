@@ -107,8 +107,9 @@ reduced measured peak RSS from 859028 KiB to 100116 KiB. Reserving
 the maximum history and flow table took about 6.6 GiB of address
 space in that run. After adding timestamps and SACK history, the
 reservation rose to about 6.7 GiB. Tracking [captured payload positions](../../../analysis/tcp/#payload-sequence-coverage)
-adds 352 bytes per flow for both senders. At 1048576 flows the three
-current mappings total about 7.1 GiB, including the flow index.
+adds 352 bytes per flow for both senders. Two [receive window intervals](../../../analysis/tcp/#time-a-zero-receive-window)
+add 128 bytes per flow. At 1048576 flows the three
+current mappings total about 7.2 GiB, including the flow index.
 Deep queues can touch all of it.
 
 The ordinary `check` includes `tcp-flow-options`. It exercises 8192 flows,

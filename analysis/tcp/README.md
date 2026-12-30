@@ -277,3 +277,22 @@ negotiation, last accepted window and sequence state. No payload is kept.
   the observed edge. SACK blocks are not subtracted. This estimate uses
   declared lengths and says nothing about packet delivery beyond the
   capture point, the sender's congestion window or packet corruption.
+
+### Time a zero receive window
+
+Feed each [sequence event](sequence.omg) and its capture stamp to
+[stalls.observe](stalls.omg) before filtering. Keep a fresh History per
+connection. The first usable zero ACK opens an interval in its sender’s
+direction. Later zero advertisements increment the report count. An
+observed one-byte probe increments the **other** direction’s count.
+The next usable positive ACK closes that sender’s interval, even when
+the ACK advances or carries data. These broader closing conditions can
+apply without a standalone window update.
+
+Ignore regressed ACKs and sequence numbers older than the latest
+accepted zero report. A sender FIN, ambiguous ordering or ACK past
+the observed edge abandons the affected interval. A SYN, reset or
+invalid segment clears both. The two endpoint timestamps must be
+present, ordered and use the same resolution and offset for a duration.
+A missing time leaves the packet link intact. See the
+[CLI example](../../tools/inspect/guides/tcp.md#time-a-zero-receive-window).
