@@ -81,6 +81,38 @@ appear once in the missing count with a 3072 KiB stack. The
 subset bytes, endpoint filters and negated predicates. It requires
 no large reference file.
 
+## TCP ACK evidence at scale
+
+```sh
+make -f tests/benchmarks/capture/Makefile tcp-flows
+make -f tests/benchmarks/capture/Makefile million-tcp-flows
+```
+
+The [TCP comparison](tcp-analysis.mk) reuses the same SYN and SYN-ACK
+workload. Select only segments with an exact ACK link and compare all
+four columns in capture order. They are packet number, stream, original
+SYN number and `tcp.analysis.ack_rtt` in decimal seconds. Both tools
+read a file and write TSV. The check removes the inspector heading.
+
+On a shared Linux x86-64 host, the 1048576 selected rows agreed across
+2097152 input segments. One run with the Omega binary whose SHA-256
+starts with `e01c3b0f432382` took 14.65 s and peaked at 787348 KiB RSS.
+TShark 4.4.19 took 28.71 s and peaked at 2261460 KiB. Times include
+capture reading and TSV output. They exclude generation and comparison.
+The 3072 KiB inspector stack limit applies only to the inspector.
+
+This workload keeps one ACK boundary per sender. At 131072 flows
+grouping boundaries [by queue depth](../../../analysis/tcp/#many-independent-connections)
+reduced measured peak RSS from 859028 KiB to 100116 KiB. Reserving
+the maximum history and flow table still uses about 6.6 GiB of address
+space. Deep queues can touch all of it.
+
+The ordinary `check` includes `tcp-flow-options`. It exercises 8192 flows,
+an empty file with a PCAP header, an unmatched port, counts around the
+64-flow batch boundary, independent value and flow limits, and denied
+history and index allocations. The last two cases must return 4 without
+a header or data.
+
 ## Large TCP export
 
 Run `make -f tests/benchmarks/capture/Makefile long-stream` with TShark,

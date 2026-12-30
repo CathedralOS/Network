@@ -8,6 +8,8 @@ use {network_query}/display.omg as query;
 use {network_query}/projection.omg as proj;
 use {network_packet}/inspect.omg as packet;
 use {network_conversations}/observe.omg as conversation;
+use {network_conversations}/listing.omg;
+use {network_tcp_observe}/sequence.omg;
 use {network_pcap}/record.omg as rec;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/authority/process_authority.omg as io;
@@ -32,6 +34,7 @@ public machine run(
     path: @[u8],
     port: u16,
     family: u16,
+    flow_limit: u64,
     values_index: @mutable [|expanded|::Cell],
     columns: @|proj|::Columns,
     predicate: @|query|::Program
@@ -42,6 +45,7 @@ public machine run(
     let scope: u16 = columns.scope | predicate.scope;
     let code: i32 = match {
         !columns.valid || !|event|::supports(family, scope) -> 2,
+        flow_limit > |listing|::MAX_CAPACITY || (flow_limit > 0 && family != |event|::TCP) -> 2,
         _ ->
             match |pages|::allocate_zeroed::<|profile|::State>(1) {
                 |pages|::ZeroedAllocation::Failed -> 4,
@@ -49,7 +53,7 @@ public machine run(
                     mutable pages: |pages|::PageBuffer<|profile|::State> = move storage;
                     let states: @mutable [|profile|::State] = |pages|::as_mut_slice::<|profile|::State>(@mutable pages);
                     let result: i32 = match states.length == 1 {
-                        true -> blocks? read(@mutable states[0], path, port, family, values_index, columns, predicate),
+                        true -> blocks? read(@mutable states[0], path, port, family, flow_limit, values_index, columns, predicate),
                         false -> 4
                     };
                     |pages|::release_plain::<|profile|::State>(move pages);
@@ -65,6 +69,7 @@ machine read(
     path: @[u8],
     port: u16,
     family: u16,
+    flow_limit: u64,
     values_index: @mutable [|expanded|::Cell],
     columns: @|proj|::Columns,
     predicate: @|query|::Program
@@ -74,6 +79,10 @@ machine read(
 {
     state.port = port;
     state.family = family;
+    state.flow_limit = match flow_limit > 0 {
+        true -> flow_limit,
+        false -> 4096
+    };
     let code: i32 = match {
         !|obs|::no_nul(path) -> |input|::READ_ERROR,
         _ ->
@@ -151,16 +160,21 @@ machine tcp_segments(
     blocks?
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
 {
-    let result: i32 = match |pages|::allocate_zeroed::<|tcp|::Storage>(1) {
+    let batches: u64 = (state.flow_limit +| (|sequence|::WIDTH - 1)) / |sequence|::WIDTH;
+    let result: i32 = match |pages|::allocate_zeroed::<|sequence|::Batch>(batches) {
         |pages|::ZeroedAllocation::Failed -> 4,
         |pages|::ZeroedAllocation::Ready { storage } -> {
-            mutable pages: |pages|::PageBuffer<|tcp|::Storage> = move storage;
-            let tables: @mutable [|tcp|::Storage] = |pages|::as_mut_slice::<|tcp|::Storage>(@mutable pages);
-            let code: i32 = match tables.length == 1 {
-                true -> blocks? scan_table::<|tcp|::Storage,
-                |tcp|::Segments>(state, @mutable tables[0], source, file, values_index, columns, predicate), false -> 4
-            };
-            |pages|::release_plain::<|tcp|::Storage>(move pages);
+            mutable histories: |pages|::PageBuffer<|sequence|::Batch> = move storage;
+            let code: i32 = blocks? scan_table::<|pages|::PageBuffer<|sequence|::Batch>, |tcp|::Segments>(
+                state,
+                @mutable histories,
+                source,
+                file,
+                values_index,
+                columns,
+                predicate
+            );
+            |pages|::release_plain::<|sequence|::Batch>(move histories);
             code
         }
     };
@@ -176,7 +190,7 @@ machine inspect_stream<Storage, const Handler: |profile|::Profile<Storage>>(
     predicate: @|query|::Program
 ) -> i32
     blocks?
-    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
 {
     mutable storage: Storage;
     blocks? scan_table::<Storage, Handler>(state, @mutable storage, source, file, values_index, columns, predicate)
@@ -192,19 +206,31 @@ machine scan_table<Storage, const Handler: |profile|::Profile<Storage>>(
     predicate: @|query|::Program
 ) -> i32
     blocks?
-    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
 {
-    let code: i32 = match |out|::heading(@mutable state.line, columns) {
-        true -> blocks? stream::<Storage,
-        Handler>(state, storage, source, file, values_index, columns, predicate, 1), false -> 6
+    let code: i32 = match |pages|::allocate_zeroed::<|listing|::Cell>(state.flow_limit) {
+        |pages|::ZeroedAllocation::Failed -> 4,
+        |pages|::ZeroedAllocation::Ready { storage as allocation } -> {
+            mutable index_pages: |pages|::PageBuffer<|listing|::Cell> = move allocation;
+            let entries: @mutable [|listing|::Cell] = |pages|::as_mut_slice::<|listing|::Cell>(@mutable index_pages);
+            let result: i32 = match {
+                entries.length != state.flow_limit -> 4,
+                !|out|::heading(@mutable state.line, columns) -> 6,
+                _ -> blocks? stream::<Storage,
+                Handler>(state, storage, entries, source, file, values_index, columns, predicate, 1)
+            };
+            Handler::total(state, storage);
+            |pages|::release_plain::<|listing|::Cell>(move index_pages);
+            result
+        }
     };
-    Handler::total(state, storage);
     code
 }
 
 machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
     state: @mutable |profile|::State,
     storage: @mutable Storage,
+    entries: @mutable [|listing|::Cell],
     source: @mutable |input|::Source,
     file: |fs|::File,
     values_index: @mutable [|expanded|::Cell],
@@ -223,20 +249,21 @@ machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
         result == |input|::END_OF_INPUT -> 0,
         result != |input|::PACKET -> result,
         start > stop || stop >|input|::CAPACITY -> |input|::INVALID,
-        !observe::<Storage, Handler>(state, storage, values_index, columns, predicate, number, source.packet, @source.window.bytes[start..stop]) -> 6,
+        !observe::<Storage, Handler>(state, storage, entries, values_index, columns, predicate, number, source.packet, @source.window.bytes[start..stop]) -> 6,
         _ -> |input|::PACKET
     };
     transition {
         step != |input|::PACKET -> step,
         number == 0xffffffffffffffff -> |input|::LIMIT,
         _ -> blocks? stream::<Storage,
-        Handler>(state, storage, source, file, values_index, columns, predicate, number + 1)
+        Handler>(state, storage, entries, source, file, values_index, columns, predicate, number + 1)
     }
 }
 
 machine observe<Storage, const Handler: |profile|::Profile<Storage>>(
     state: @mutable |profile|::State,
     storage: @mutable Storage,
+    entries: @mutable [|listing|::Cell],
     values_index: @mutable [|expanded|::Cell],
     columns: @|proj|::Columns,
     predicate: @|query|::Program,
@@ -251,14 +278,14 @@ machine observe<Storage, const Handler: |profile|::Profile<Storage>>(
     let transport: |packet|::Transport = report.transport;
     let conversation: |conversation|::Observation = match state.family == |event|::TCP && transport.protocol != 6 {
         true -> |conversation|::Observation { .. },
-        false -> |conversation|::observe(@mutable state.table, scope, number, @report)
+        false -> |listing|::observe(@mutable state.table, entries, scope, number, @report)
     };
     let slot: u64 = conversation.slot;
     let start: u64 = transport.offset +| transport.header;
     let stop: u64 = transport.offset +| transport.captured;
     let ok: bool8 = match {
         transport.protocol != 6 || (state.port != 0 && transport.source.port != state.port && transport.destination.port != state.port) -> true,
-        slot == 0 || slot > 4096 -> true,
+        slot == 0 || slot > entries.length || slot > |listing|::MAX_CAPACITY -> true,
         start > stop || stop > frame.length || transport.declared < transport.header -> false,
         _ -> {
             let sender_base: u64 = 2 * (slot - 1);
@@ -281,7 +308,7 @@ machine observe<Storage, const Handler: |profile|::Profile<Storage>>(
                 record: record,
                 first: conversation.first,
                 reverse: conversation.reverse,
-                stream: state.table.entries[slot - 1].stream,
+                stream: entries[slot - 1].conversation.stream,
                 ..
             };
             let segment: |order|::Segment = |order|::Segment {

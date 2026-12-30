@@ -119,7 +119,7 @@ returns exit 4. Check `limited_packets` before using the distribution.
 Use `--tcp` to inspect ACK timing, sequence gaps and receive windows in
 capture order. Use `--decode tcp PORT` to restrict analysis to either
 endpoint of one port. Both accept `--tsv FIELD,...`, `--values FIELD`
-or `--latency`, followed by an optional `--where EXPR`. You can pipe a
+or `--latency`, followed by optional `--flows N` and `--where EXPR`. You can pipe a
 capture through `/dev/stdin`. Run `--filters` to discover fields with
 `"scope":"tcp"`.
 
@@ -158,12 +158,33 @@ for one sample per opening instead.
 The final `tcp_analysis_summary` counts every analyzed segment before
 filtering and reports `selected` separately. `pending` counts boundaries
 still awaiting an ACK. TSV omits the summary. The observer retains up
-to 64 boundaries per sender for the first 4096 TCP conversations across
-**all** ports. This reserves about 26 MiB on Linux x86-64 including the
-shared state and keeps no payload history. A full conversation table
-increments `untracked` per omitted packet and returns exit 4. Preserve
-the exit code when consuming a pipe. `--capacity` with `--values`
-changes only the distinct value count.
+to 64 boundaries per sender. A full conversation table increments
+`untracked` per omitted TCP packet and returns exit 4. Preserve the exit
+code when consuming a pipe.
+
+### Size TCP analysis
+
+Use `--flows N` for 1 to 1048576 TCP conversations across **all** ports.
+The default `flow_capacity` is 4096. A port selection still needs the
+earlier identities to preserve stream numbers. UDP packets take no
+slots in this view.
+
+```sh
+build/inspect/inspect tests/differential/joins.pcap --tcp --latency --flows 8
+build/inspect/inspect tests/differential/joins.pcap --decode tcp 51008 --values tcp.analysis.acks_frame --capacity 16 --flows 8
+```
+
+The second command keeps eight identities and space for sixteen
+distinct selected values. A budget of seven flows would omit the
+requested port. `--capacity` sizes the value table independently.
+
+On Linux x86-64 the default reserves about 26 MiB. The maximum reserves
+about 6.6 GiB of address space. The [sequence observer](../../../analysis/tcp/#sequence-and-cumulative-ack-evidence)
+groups histories by depth so connections with a few unacknowledged
+segments touch fewer pages. Busy flows can use the entire reservation.
+Allocation refusal returns exit 4 before the TSV heading or input scan.
+See the [million-flow check](../../../tests/benchmarks/capture/#tcp-ack-evidence-at-scale)
+for memory and timing results.
 
 ## TCP sequence and ACK analysis
 

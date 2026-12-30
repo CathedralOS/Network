@@ -671,6 +671,9 @@ and packet 11 in the proxy recording to packet 10 on reset. The
 boundaries. The test verifies both reference values and the absent
 inspector fields. It also checks a backward clock, sparse flags, a
 port selection retaining stream 7, filter ordering and scope errors.
+Every transition on the window and proxy traces must agree for
+`--flows 9` and the default capacity. See the [larger workload](../benchmarks/capture/#tcp-ack-evidence-at-scale)
+for a comparison of over a million ACK links.
 
 ## Multicast DNS and service records
 
