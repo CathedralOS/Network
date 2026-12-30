@@ -70,6 +70,11 @@ offered, including a refused span. Result status and fields are cleared.
 Keep outcome codes private to the browser and report a generic network
 error to content on failure.
 
+A trusted EventSource adapter can use `events_from` with a browser-owned
+resume identifier. Start at [cross_origin.open](../eventsource/cross_origin.omg)
+to bind that identifier to the active profile and exact destination across
+retries. Never accept a resume identifier from page input.
+
 ## Anonymous reads from an active HTTPS page
 
 Call `get_from` with the browser, pinned destination, active partition,
@@ -126,7 +131,7 @@ denied preflights, including a malformed allow-methods list on a GET. Exact-size
 body, and truncated, trailing and stacked encodings exercise the
 [shared decoder](../http/representation.omg). Direct typed requests
 also check method grants, family mismatch and invalid field lengths
-before contact. Socket traces check all 42 bindings and closes.
+before contact. Socket traces check all 53 bindings and closes.
 
 ## Privileged caller
 
@@ -203,5 +208,7 @@ covers each of HTTP/2, HTTP/1.1 on port 30573 and the separate QUIC run.
 All three verify 131,091 decoded bytes for each coding, filtered fields,
 denied preflights, hidden responses, malformed endings, separate byte and
 time limits and cancellation after headers or the first body span.
-The TCP trace checks 63 connections and closes, including a
+The same fixtures exercise [cross-origin EventSource](../eventsource/#read-another-origin-from-an-active-page)
+including withdrawal of permission before a retry can publish.
+The TCP trace checks 85 connections and closes, including a
 certificate-name failure before OPTIONS. The second target exercises HTTP/1.1, HTTP/2 and concurrent provider behavior.
