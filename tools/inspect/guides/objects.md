@@ -142,6 +142,16 @@ build/inspect/inspect build/http2-peer.pcap --follow 1 --large --http2 --objects
 build/inspect/inspect build/http2-peer.pcap --follow 1 --large --http2 --object 1 >build/alpha.bin
 ```
 
+For a mixed-method example, [replay four requests on one connection](../../../tests/differential/README.md#reused-http2-connection-with-uploads).
+The second response echoes all 49,301 bytes from a PUT. HEAD produces
+an empty object and GET returns the stored 404 body.
+
+```sh
+gzip -dc tests/differential/http2-upload.pcap.gz >build/upload.pcap
+build/inspect/inspect build/upload.pcap --decode http2 38084 --tsv http2.streamid,http2.response.request_method,http2.response.status,http2.response_bytes --where 'http2.complete=true'
+build/inspect/inspect build/upload.pcap --follow 1 --large --http2 --object 2 >build/echo.bin
+```
+
 The [large TCP limits](tcp.md#large-transfers) apply across both directions.
 Each direction permits 65,536 HTTP/2 frames. Up to 64 request streams
 share that frame budget. The [reader](../views/large/http2.omg) reserves
