@@ -47,6 +47,23 @@ decoded byte budgets, up to 64 MiB and 256 MiB respectively. Callbacks
 and native calls must themselves be bounded. A timeout cannot preempt
 them.
 
+## Publish during a live response
+
+Use `session.publish` with the arguments of `step_to`, or
+`browser.publish` with those of `browser.step`. Pass a static machine
+matching [Publisher](session.omg). It receives a complete borrowed event
+as soon as the blank line arrives, even if the HTTP peer keeps the
+connection open. Copy or write the bytes before returning. Return false
+to cancel immediately. The event has already been counted.
+
+The compiler checks the selected machine's service requirements through
+both the HTTP and EventSource dependencies. The [example](../../tests/eventsource/main.omg)
+publishes three bytes to standard output and cancels before the second
+event in the same response. Its [build plan](../../tests/eventsource/build.omg)
+grants StandardOutput. Keep ordinary listeners pure with `step` or
+`step_to`. A publisher must bound its work and handle a stalled reader,
+since the transport cannot interrupt an application callback.
+
 ## Delivery and retry
 
 A GET requests text/event-stream and no-cache. The Last-Event-ID field
@@ -157,5 +174,5 @@ path approval, refusal of ambiguous or cross-origin redirects and
 pinned PUT and GET. The [browser trace](../../tests/eventsource/routed.txt)
 checks cookie rotation across retry, redirect and 204, omission, cancellation,
 malformed metadata, sibling refusal and origin invalidation. The browser
-test also uses libpsl. Across both addresses the trace requires 35 sockets
+test also uses libpsl. Across both addresses the trace requires 36 sockets
 and matching closes, including both rejected TLS handshakes.
