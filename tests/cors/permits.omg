@@ -1,0 +1,203 @@
+// The same sequence runs over HTTP/1.1, HTTP/2 and HTTP/3.
+// The peer separately records every OPTIONS and GET in order.
+use {network_hosted_cors}/stream.omg;
+use {network_hosted_cors}/quic_stream.omg;
+use {network_hosted_cors}/permit.omg;
+use {network_hosted_cors}/browser.omg as sharing;
+use {network_navigation}/browser.omg;
+use {network_racing}/race.omg;
+use {omega}/language/core/collections/slice.omg;
+use {system}/time/time_host.omg as timer;
+
+data Observer {
+    calls: u64;
+    received: u64;
+    stop: bool8;
+}
+
+machine accept(
+    state: @mutable Observer,
+    status: u32,
+    fields: @[u8],
+    bytes: @[u8]
+) -> bool8 {
+    let head: bool8 = state.calls == 0;
+    state.calls = state.calls +| 1;
+    state.received = state.received +| bytes.length;
+    status == 200 && (fields.length > 0) == head && (bytes.length == 0) == head && !state.stop
+}
+
+data Read = machine(
+    app: @mutable |browser|::Browser,
+    grant: @|stream|::Grant,
+    local: @[u8],
+    request: @|stream|::Request,
+    limits: |stream|::Limits,
+    cache: @mutable |permit|::Cache,
+    observer: @mutable Observer
+) -> |sharing|::Result blocks? terminates?;
+
+machine tcp(
+    app: @mutable |browser|::Browser,
+    grant: @|stream|::Grant,
+    _local: @[u8],
+    request: @|stream|::Request,
+    limits: |stream|::Limits,
+    cache: @mutable |permit|::Cache,
+    observer: @mutable Observer
+) -> |sharing|::Result
+    blocks?
+    terminates?
+{
+    blocks? |stream|::get_with_permit::<Observer, accept>(app, grant, request, limits, cache, observer)
+}
+
+machine quic(
+    app: @mutable |browser|::Browser,
+    grant: @|stream|::Grant,
+    local: @[u8],
+    request: @|stream|::Request,
+    limits: |stream|::Limits,
+    cache: @mutable |permit|::Cache,
+    observer: @mutable Observer
+) -> |sharing|::Result
+    blocks?
+    terminates?
+{
+    blocks? |quic_stream|::get_with_permit::<Observer, accept>(app, grant, local, request, limits, cache, observer)
+}
+
+data Site<'site> {
+    source: @'site [u8];
+    destination: @'site [u8];
+    local: @'site [u8];
+    ca: @'site [u8];
+    peer: |race|::Candidate;
+    partition: u64;
+    options: bool8;
+}
+
+machine expect<'site, const Send: Read>(
+    app: @mutable |browser|::Browser,
+    site: @'site Site,
+    cache: @mutable |permit|::Cache,
+    path: @'site [u8],
+    author: @'site [u8],
+    expected: u8,
+    retained: bool8
+) -> bool8
+    blocks?
+    terminates?
+{
+    let grant: |stream|::Grant = |stream|::Grant {
+        source: site.source,
+        destination: site.destination,
+        path: path,
+        trust_file: site.ca,
+        peer: site.peer,
+        partition: site.partition,
+        allow_options: site.options
+    };
+    let limits: |stream|::Limits = |stream|::Limits {
+        max_encoded: 1024,
+        max_decoded: 16,
+        header_ms: 3000,
+        idle_ms: 3000,
+        total_ms: 5000
+    };
+    mutable address: [u8; 512];
+    let size: u64 = site.destination.length +| path.length;
+    mutable observer: Observer;
+    observer.stop = expected == |stream|::CANCELLED;
+    let result: |sharing|::Result = match size <= 512 && |slice|::copy_bytes_range(site.destination, @mutable address[..], 0, 0, site.destination.length)
+            && |slice|::copy_bytes_range(path, @mutable address[..], 0, site.destination.length, path.length) {
+        true -> {
+            let request: |stream|::Request = |stream|::Request {
+                address: @address[..size],
+                accept: "text/plain",
+                language: "en",
+                requested_with: author
+            };
+            blocks? Send(app, @grant, site.local, @request, limits, cache, @mutable observer)
+        },
+        false -> |sharing|::Result { .. }
+    };
+    let delivered: bool8 = match expected {
+        |sharing|::OK -> result.status == 200 && observer.received == 6 && result.length == 6,
+        |stream|::CANCELLED -> result.status == 0 && observer.calls == 1 && observer.received == 0,
+        _ -> result.status == 0 && observer.calls == 0 && result.length == 0
+    };
+    delivered && result.outcome == expected && cache.permission.allowed == retained
+}
+
+machine test<'site, const Send: Read>(
+    app: @mutable |browser|::Browser,
+    source: @'site [u8],
+    destination: @'site [u8],
+    local: @'site [u8],
+    ca: @'site [u8],
+    port: u16,
+    partition: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable peer: |race|::Candidate;
+    peer.family = 4;
+    peer.octets[0] = 127;
+    peer.octets[3] = 2;
+    peer.port = port;
+    peer.grant = 19;
+    mutable site: Site = Site {
+        source: source,
+        destination: destination,
+        local: local,
+        ca: ca,
+        peer: peer,
+        partition: partition,
+        options: true
+    };
+    mutable cache: |permit|::Cache;
+    let initial: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/ok?key=a", "Read", |sharing|::OK, true);
+    let started: u64 = cache.started_ms;
+    let reused: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/ok?key=a", "Read", |sharing|::OK, true);
+    let unchanged: bool8 = started == cache.started_ms;
+    let field: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/ok?key=a", "Other", |sharing|::OK, true);
+    site.peer.grant = 20;
+    let replaced: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/ok?key=a", "Other", |sharing|::OK, true);
+    site.options = false;
+    let denied: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/ok?key=a", "Other", |sharing|::REFUSED, false);
+    site.options = true;
+    let restored: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/ok?key=a", "Other", |sharing|::OK, true);
+    |permit|::revoke(@mutable cache);
+    let cleared: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/ok?key=a", "Other", |sharing|::OK, true);
+    let query: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/ok?key=b", "Other", |sharing|::OK, true);
+    // Model a permission left by a different generation, while keeping
+    // every other element of this trusted fixture's grant identical.
+    cache.generation = cache.generation +| 1;
+    let generation: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/ok?key=b", "Other", |sharing|::OK, true);
+    let stopped: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/ok?key=b", "Other", |stream|::CANCELLED, false);
+    let restarted: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/ok?key=b", "Other", |sharing|::OK, true);
+    site.partition = partition +| 1;
+    let wrong: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/ok?key=b", "Other", |sharing|::REFUSED, false);
+    site.partition = partition;
+    let zero: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/zero", "Read", |sharing|::OK, false);
+    let again: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/zero", "Read", |sharing|::OK, false);
+    let short: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/short", "Read", |sharing|::OK, true);
+    blocks? |timer|::TimeHost::sleep(1050);
+    let expired: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/short", "Read", |sharing|::OK, true);
+    let first: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/lost", "Read", |sharing|::OK, true);
+    let withdrawn: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/lost", "Read", |sharing|::SHARING_FAILED, false);
+    let retried: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/lost", "Read", |sharing|::SHARING_FAILED, false);
+    let large: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/oversized", "Read", |sharing|::LIMIT, false);
+    let repeated: bool8 = blocks? expect::<Send>(app, @site, @mutable cache, "/permits/oversized", "Read", |sharing|::LIMIT, false);
+    transition {
+        !initial || !reused || !unchanged -> 200,
+        !field || !replaced || !denied || !restored || !cleared -> 201,
+        !query || !generation || !stopped || !restarted || !wrong -> 202,
+        !zero || !again || !short || !expired -> 203,
+        !first || !withdrawn || !retried -> 204,
+        !large || !repeated -> 205,
+        _ -> 0
+    }
+}
