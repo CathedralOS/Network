@@ -3,7 +3,10 @@
 Use `--joins` to ask which observed DNS answers could explain a connection
 and how much time elapsed before its opening handshake. This is passive
 evidence. Shared addresses, caching and an incomplete capture can all
-change the set of plausible answers.
+change the set of plausible answers. Follow a selected connection into
+[HTTP/1.1 headers](http-joins.md) or [a TLS server reaction](#follow-the-first-tls-response).
+For UDP, compare each [QUIC Initial](quic.md#compare-previous-dns-answers)
+with the earlier answers on the same link.
 
 ```sh
 build/inspect/inspect tests/differential/joins.pcap --joins

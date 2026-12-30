@@ -146,6 +146,27 @@ loop. Use one trusted `provider.Endpoint` per channel.
   replacing its policy. Follow the socket service's
   [tuple reuse guidance](../../../stack/sockets/#delay-tcp-reuse-after-forced-teardown).
 
+### Monitor an idle stream
+
+Keepalive starts disabled. After attaching a TCP endpoint and before its
+first OPEN, the provider can call
+`set_keepalive(@mutable endpoint, @broker, @mutable service, policy, now)`.
+Supply a [policy](../../../stack/endpoints/tcp_window/keepalive.omg) in
+monotonic milliseconds. `defaults()` selects a two-hour idle period,
+75-second intervals and nine probes. An all-zero policy disables checks.
+The call rejects UDP, invalid settings, a stale clock or grant and any
+change after the first OPEN. Always check the result.
+
+The setting applies separately to every outgoing connection or accepted
+child within that permit. No IPC message can select or change it. Keep
+polling the device. A missed probe set reports `TimedOut` on the same
+readiness and I/O calls as other transport failures. A deferred read can
+still report `WouldBlock` while probes continue. A timeout proves only
+that the local transport stopped waiting. Close the IPC flow before
+opening another, and check the attempt budget, tuple and deadlines.
+The service never repeats application writes. See the
+[reconnect example](../../../examples/streams/#reconnect-after-a-timeout).
+
 ### Serve incoming connections
 
 The [server](../../../examples/streams/server.omg) shares one existing

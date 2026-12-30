@@ -552,6 +552,16 @@ through 19 form a complete IPv6 exchange. A PCAPNG conversion checks
 stream selection on standard input, and repeated records fill the
 answer table while preserving the first connection.
 
+Run `make -f tests/differential/Makefile http-joins` for [first HTTP
+response headers](../../tools/inspect/guides/http-joins.md).
+[The recipe](joins-http.mk) disables TShark body reassembly to compare
+request and response completion packets, methods, codes and delays for
+both guest address families and nine proxy connections. A [synthetic
+trace](joins-http.awk) adds interim responses, DNS media and input
+that must remain private. editcap checks exact export membership.
+Negative cases cover duplicate Host fields, conflict, resource pressure
+and incomplete selections.
+
 Run `make -f tests/differential/Makefile tls-joins` for a [TLS service trace](../../tools/inspect/guides/joins.md#follow-the-first-tls-response).
 The [generator](joins-tls.awk) places visible TLS records from the
 isolated [control fixture](tls-controls.pcap.gz) behind synthetic DNS and
@@ -861,6 +871,44 @@ only this exchange on loopback. Run `gtlsclient --exit-on-all-streams-close
 -v v1 127.0.0.1 443 https://127.0.0.1/index.html` and repeat with v2.
 IDs, sizes and packet grouping can change. Regenerate the independent
 observations and verify offsets before updating the fixture.
+
+### Shared QUIC ports and path changes
+
+Run `make -f tests/differential/Makefile quic-joins`. [The check](joins-quic.mk)
+compares 14 attempts in [the loopback recording](quic-paths.pcap.gz)
+with the independent [header](quic-flight.awk) and [attempt](quic-attempt.awk)
+readers. TShark supplies timestamps and UDP bytes with its QUIC dissector
+disabled. Observations use the visible version, long-header type,
+connection ID bytes and lengths, Initial token length and encoded packet
+lengths. Reports omit ID and token values. No key log or decryption is
+used. Nothing in a short header establishes connection continuity here.
+
+The recording contains 357 packets, with zero drops reported by tcpdump.
+It used a fresh Linux network namespace with only loopback, disposable
+certificates and synthetic requests for `fixture.test`. To reproduce
+the workload, compile the HTTP/3 [shared UDP fixture](https://github.com/CathedralOS/Network/tree/61179cdac35ae13ee46ea512d47d7585d9d98731/tests/http3/shared)
+and [handoff and rebinding fixtures](https://github.com/CathedralOS/Network/tree/18c5163a3fd13e4e9531f8fb36b918df0cf02c87/tests/http3/handoff)
+with their quiche provider. Run the following steps entirely inside a
+new `unshare --user --map-root-user --net` shell.
+
+1. Bring up only `lo` with `ip link set lo up`. Start
+   `tcpdump -p -n -i lo -B 4096 -s 0 -U -w paths.pcap 'udp and (port 35441 or port 35448)'`.
+2. Run the shared client portion of `tests/http3/Makefile` with its
+   ephemeral CA, ngtcp2 servers and `shared/peer.awk`. The proxy-free
+   lab observed four distinct client IDs on each of two UDP endpoints.
+   Run `make -f tests/http3/handoff/Makefile peers` with no denial
+   server. It checks IPv4 and IPv6 success, loss and limit cases.
+3. Stop tcpdump with SIGINT. Check its drop count and use
+   `gzip -nc9 paths.pcap >quic-paths.pcap.gz`. Only the compressed
+   capture is retained. Port assignments, counts and timestamps may
+   vary with scheduling. The comparison checks the loopback addresses,
+   service ports and observable outcomes.
+
+A separate [synthetic trace](joins-quic.awk) uses placeholder packet
+bodies and a dummy Retry suffix. It exercises TTL boundaries, competing
+Retry IDs, version ambiguity, source changes and history pressure.
+[Expected results](joins-quic.jq) preserve original packet identities.
+These examples use [DNS joins](../../tools/inspect/guides/quic.md#compare-previous-dns-answers).
 
 ### QUIC connection attempts
 

@@ -1,0 +1,163 @@
+// Select the first visible request and response on a chosen service port.
+// A repeat is accepted only when every repeated byte can be verified.
+use views/joins/trace.omg as observation;
+use views/joins/tls.omg;
+use views/joins/http.omg;
+use views/joins/evidence.omg;
+use {network_streams}/recent.omg;
+use {network_joins}/answers.omg;
+use {network_joins}/connect.omg;
+use {network_joins}/service.omg;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg;
+use {network_conversations}/timing.omg;
+use {network_streams}/timeline.omg;
+use {network_streams}/ordered.omg as order;
+
+public machine remember(
+    work: @mutable |observation|::Workspace,
+    reply_index: u64,
+    report: @|packet|::Report,
+    frame: @[u8]
+) {
+    let start: u64 = report.dns_offset;
+    let stop: u64 = start +| report.dns_length;
+    match start <= stop && stop <= frame.length {
+        true -> |service|::remember(@mutable work.questions, reply_index, @frame[start..stop]),
+        false -> {}
+    };
+}
+
+public machine observe(
+    work: @mutable |observation|::Workspace,
+    flow_index: u64,
+    reverse: bool8,
+    number: u64,
+    capture: |record|::Record,
+    report: @|packet|::Report,
+    frame: @[u8],
+    answers: @|answers|::Table,
+    finding: @|connect|::Finding,
+    opening: |record|::Record,
+    tcp: @|timing|::Entry
+) {
+    let transport: |packet|::Transport = report.transport;
+    let start: u64 = transport.offset +| transport.header;
+    let stop: u64 = transport.offset +| transport.captured;
+    let client: bool8 = transport.destination.port == work.port && (transport.source.port != work.port || !reverse);
+    match {
+        flow_index >= 4096 || finding.status == |connect|::Status::Midstream -> {},
+        work.rows[flow_index].clock.answered || work.rows[flow_index].failed != 0 -> {},
+        start > stop || stop > frame.length || transport.declared < transport.header || report.fragmented -> {
+            work.rows[flow_index].failed = |order|::TRUNCATED;
+            work.rows[flow_index].failed_packet = number;
+            |http|::release(@mutable work.rows[flow_index].http, @mutable work.headers[..]);
+            |timeline|::reset(@mutable work.senders[flow_index * 2], @mutable work.pool[..]);
+            |timeline|::reset(@mutable work.senders[flow_index * 2 + 1], @mutable work.pool[..]);
+        },
+        _ -> {
+            let segment: |order|::Segment = |order|::Segment {
+                packet: number,
+                flags: transport.flags,
+                sequence: transport.sequence,
+                declared: transport.declared - transport.header
+            };
+            let sender: u64 = match client {
+                true -> flow_index * 2,
+                false -> flow_index * 2 + 1
+            };
+            let peer: u64 = match client {
+                true -> sender +| 1,
+                false -> sender -| 1
+            };
+            let trace: @mutable |observation|::Trace = @mutable work.rows[flow_index];
+            let source: @mutable |timeline|::Sender = @mutable work.senders[sender];
+            let pool: @mutable [|timeline|::Scratch] = @mutable work.pool[..];
+            let window: @mutable |recent|::Window = @mutable work.windows[sender];
+            let before: u64 = window.observed;
+            let done: bool8 = match work.http {
+                true -> client && trace.clock.packet != 0,
+                false -> source.hello_done
+            };
+            let decision: |recent|::Decision = |evidence|::observe(@mutable trace.manifest, window, segment, @frame[start..stop], done);
+            let offset: u64 = start +| decision.repeated;
+            match {
+                trace.manifest.count > 128 -> {
+                    trace.failed = |order|::LIMIT;
+                },
+                decision.status == |recent|::Status::Duplicate -> {},
+                offset > stop || stop > frame.length -> {
+                    trace.failed = |order|::INVALID;
+                },
+                work.http ->
+                    |http|::observe(
+                        trace,
+                        @mutable work.headers[..],
+                        @window.order,
+                        number,
+                        @frame[offset..stop],
+                        client,
+                        capture,
+                        @work.questions,
+                        answers,
+                        finding,
+                        opening,
+                        tcp
+                    ),
+                _ -> {
+                    let fresh: |order|::Segment = match decision.status {
+                        |recent|::Status::Prefix -> |recent|::suffix(segment, decision.repeated),
+                        _ -> segment
+                    };
+                    mutable batch: |timeline|::Batch = |timeline|::begin(source, pool, fresh, stop - offset);
+                    match source.tcp.status >|order|::RUNNING || !done {
+                        true ->
+                            |tls|::records(
+                                trace,
+                                source,
+                                pool,
+                                @mutable work.sample,
+                                @mutable batch,
+                                @frame[offset..stop],
+                                client,
+                                capture,
+                                @work.questions,
+                                answers,
+                                finding,
+                                opening,
+                                tcp,
+                                stop - offset
+                            ),
+                        false -> {}
+                    };
+                    match client && !done && source.hello_done {
+                        true -> {
+                            trace.manifest.client_bytes = before +| batch.at;
+                        },
+                        false -> {}
+                    };
+                }
+            };
+            match trace.failed != 0 {
+                true -> {
+                    trace.failed_packet = number;
+                },
+                false -> {}
+            };
+            match trace.failed != 0 || trace.clock.answered {
+                true -> {
+                    |http|::release(@mutable trace.http, @mutable work.headers[..]);
+                    |timeline|::reset(source, pool);
+                    |timeline|::reset(@mutable work.senders[peer], pool);
+                },
+                false -> {}
+            };
+            match trace.failed == |order|::LIMIT {
+                true -> {
+                    work.limited = work.limited +| 1;
+                },
+                false -> {}
+            };
+        }
+    };
+}

@@ -16,6 +16,12 @@ ACCEPT ?= 0
 DATAGRAM ?= 0
 MQTT ?= 0
 SNTP ?= 0
+IDLE ?= 0
+ifneq ($(IDLE),0)
+ifneq ($(GUEST):$(IDLE):$(ACCEPT):$(DATAGRAM):$(MQTT):$(SNTP),streams:1:0:0:0:0)
+$(error Select IDLE=1 only with GUEST=streams and no other stream profile)
+endif
+endif
 CLOCK_TOKEN ?= 0
 ifneq ($(CLOCK_TOKEN),0)
 ifneq ($(SNTP):$(CLOCK_TOKEN),1:1)
@@ -315,7 +321,11 @@ stage:
 	    sed -i 's/|provider|::run(/|provider|::run_with_dns_tcp(/' "$$entry"
 	    grep -Fq '|provider|::run_with_dns_tcp(' "$$entry"
 	fi
-	if test "$(SNTP)" = 1; then
+	if test "$(IDLE)" = 1; then
+	    profile="$$stage/examples/streams/settings.omg"
+	    sed -i 's/^public const IDLE: bool8 = false;$$/public const IDLE: bool8 = true;/' "$$profile"
+	    grep -Fxq 'public const IDLE: bool8 = true;' "$$profile"
+	elif test "$(SNTP)" = 1; then
 	    for dependency in clients/ntp protocols/ntp; do
 	        mkdir -p "$$stage/$$dependency"
 	        cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"

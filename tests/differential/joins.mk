@@ -62,7 +62,7 @@ compare: tls-joins
 TEXT2PCAP ?= text2pcap
 tls-joins:
 	mkdir -p $(D)
-	timeout 10 $(TSHARK) -nr $(SRC)/tls-controls.pcap.gz -Tfields -e frame.number -e tcp.payload | awk -f $(SRC)/joins-tls.awk >$(D)/joins-tls.dump
+	timeout 10 $(TSHARK) -nr $(SRC)/tls-controls.pcap.gz -Tfields -e frame.number -e tcp.payload | awk -f $(SRC)/joins-packets.awk -f $(SRC)/joins-tls.awk >$(D)/joins-tls.dump
 	timeout 10 $(TEXT2PCAP) -q -F pcap -l 101 -t '%H:%M:%S.%f' $(D)/joins-tls.dump $(D)/joins-tls.pcap
 	ulimit -s 6144; timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins --tls 443 >$(D)/joins-tls.jsonl
 	# Independently recover each selected phase and completion packet.
@@ -77,7 +77,7 @@ tls-joins:
 	jq -r 'select(.stream==0) | [.live[0].query_packet,.live[0].reply_packet,.tcp.ack_packet,.tls.client_packet,.tls.server_packet,.tls.ack_to_client_ticks,.tls.response_ticks,.tls.query_to_response_ticks] | @tsv' \
 	  $(D)/joins-tls.jsonl | diff -u $(D)/joins-tls.reference -
 	jq -esf $(SRC)/joins-tls.jq $(D)/joins-tls.jsonl
-	timeout 10 $(TSHARK) -nr $(SRC)/tls-controls.pcap.gz -Tfields -e frame.number -e tcp.payload | awk -v pressure=1 -f $(SRC)/joins-tls.awk >$(D)/joins-busy.dump
+	timeout 10 $(TSHARK) -nr $(SRC)/tls-controls.pcap.gz -Tfields -e frame.number -e tcp.payload | awk -v pressure=1 -f $(SRC)/joins-packets.awk -f $(SRC)/joins-tls.awk >$(D)/joins-busy.dump
 	timeout 10 $(TEXT2PCAP) -q -F pcap -l 101 -t '%H:%M:%S.%f' $(D)/joins-busy.dump $(D)/joins-busy.pcap
 	rc=0; timeout 10 $(INSPECT) $(D)/joins-busy.pcap --joins --tls 443 >$(D)/joins-busy.jsonl 2>/dev/null || rc=$$?; test "$$rc" = 4
 	jq -es 'length==66 and .[64].tls.status=="limit" and .[-1].tls_limited==1 and all(.[:64][]; .tls.status=="partial")' $(D)/joins-busy.jsonl
@@ -114,7 +114,7 @@ service-times: tls-joins
 .PHONY: tls-evidence
 compare: tls-evidence
 tls-evidence: tls-joins
-	timeout 10 $(TSHARK) -nr $(SRC)/tls-controls.pcap.gz -Tfields -e frame.number -e tcp.payload | awk -v evidence=1 -f $(SRC)/joins-tls.awk >$(D)/tls-evidence.dump
+	timeout 10 $(TSHARK) -nr $(SRC)/tls-controls.pcap.gz -Tfields -e frame.number -e tcp.payload | awk -v evidence=1 -f $(SRC)/joins-packets.awk -f $(SRC)/joins-tls.awk >$(D)/tls-evidence.dump
 	timeout 10 $(TEXT2PCAP) -q -F pcap -l 101 -t '%H:%M:%S.%f' $(D)/tls-evidence.dump $(D)/tls-evidence.pcap
 	rc=0; timeout 10 $(INSPECT) $(D)/tls-evidence.pcap --joins --tls 443 >$(D)/tls-evidence.jsonl 2>/dev/null || rc=$$?; test "$$rc" = 4
 	jq -esf $(SRC)/tls-evidence.jq $(D)/tls-evidence.jsonl
@@ -142,3 +142,6 @@ tls-evidence: tls-joins
 	for flow in 6 7 8; do refuse joins-tls "tcp.stream in {0,$$flow}" 9; done; \
 	refuse tls-evidence 'tcp.stream=4' 4; \
 	refuse joins-busy 'tcp.stream>=0' 4
+
+include tests/differential/joins-http.mk
+include tests/differential/joins-quic.mk

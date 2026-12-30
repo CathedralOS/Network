@@ -1,26 +1,5 @@
 # Place the existing TLS peer's visible handshake records behind
 # controlled DNS and TCP openings. Emit raw-IP byte dumps for text2pcap.
-function packet(time, source, destination, protocol, content,    ip, offset, part) {
-    ip = sprintf("4500%04x0000400040%02x0000%s%s", 20 + length(content)/2, protocol, source, destination) content
-    printf "00:00:%02d.%06d ", int(time/1000000), time % 1000000
-    for (offset=0; offset < length(ip); offset+=32) {
-        printf "%04x", offset/2
-        for (part=0; part<32 && offset+part<length(ip); part+=2) printf " %s", substr(ip,offset+part+1,2)
-        print ""
-    }
-    print ""
-}
-function dns(time, name, serial,    request, response, question) {
-    question = name "04746573740000010001"
-    request = sprintf("%04x01000001000000000000",serial) question
-    response = sprintf("%04x81800001000100000000",serial) question "c00c00010001000000010004" server
-    packet(time, client, resolver,17,sprintf("%04x0035%04x0000",50000+serial,8+length(request)/2) request)
-    packet(time+1000, resolver,client,17,sprintf("0035%04x%04x0000",50000+serial,8+length(response)/2) response)
-}
-function tcp(time, reverse, flags, seq, ack, bytes,    header) {
-    header = sprintf("%04x%04x%08x%08x50%02x400000000000",reverse ? 443 : port, reverse ? port : 443, seq, ack, flags)
-    packet(time,reverse ? server : client,reverse ? client : server,6,header bytes)
-}
 function exchange(scenario,    time, destination, next_client, server_data) {
     port = 51000 + ++connections
     server = sprintf("c00002%02x", 7 + connections)
@@ -83,6 +62,7 @@ function evidence_case(scenario,    time, payload, wire, prefix, final_seq,repea
     tcp(time+8300,1,24,201+length(answer)/2,final_seq,early)
 }
 BEGIN {
+    service=443
     FS="\t"
     client="c0000201"
     resolver="c0000235"

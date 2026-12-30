@@ -15,6 +15,17 @@ agreement status and matching packet numbers. The [TLS adapter](../../tools/insp
 checks the TCP and TLS ordering before using `elapsed` for the complete
 query-to-reaction duration. See [the worked example](../../tools/inspect/guides/joins.md#follow-the-first-tls-response).
 
+## Compare an opening QUIC Initial
+
+Call [connect.initial](connect.omg) only after the [QUIC correlator](../quic/)
+identifies a new attempt on the client side. Give it the actual packet
+number, clock and transport report of the opening Initial. Retain the
+returned snapshot per attempt. A later answer, repeated Initial or
+Retry must not revise the candidate list. The function checks the UDP
+direction is distinguishable, both addresses are unicast and the report
+is unfragmented. It does not inspect QUIC bytes. No DNS name match is
+implied. See the [report and example](../../tools/inspect/guides/quic.md#compare-previous-dns-answers).
+
 ## Follow DNS across transports
 
 Use [fallback.omg](fallback.omg) for UDP truncation followed by DNS over
