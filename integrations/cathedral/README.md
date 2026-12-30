@@ -289,8 +289,10 @@ renewal, server replacement, off-link DNS and expiration.
 
 ## One request per grant
 
-Use [the Cathedral guest client](../../examples/cathedral/) for a complete
-example with a device-free supervisor and a separate provider.
+[The Cathedral guest client](../../examples/cathedral/) shows how a
+device-free supervisor and a separate provider use the
+[socket service](../../stack/sockets/) for larger replies with
+per-page acknowledgments.
 
 For short operations, [exchange.omg](exchange.omg) drives a routed UDP
 datagram or a TCP stream from an owned request through a single response.
