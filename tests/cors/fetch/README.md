@@ -233,3 +233,39 @@ decisions or the listed stricter response binding over HTTPS.
 These six additional refusals protect the caller from reusing a body
 without a matching visible validator and stable variant. They constrain
 this opt-in helper, independent of ordinary Fetch field exposure.
+
+### Validators and redirect destinations
+
+An author-supplied condition on Fetch can travel beyond the URL that
+issued the tag. Two isolated Chromium 156.0.8078.79 runs produced identical
+transcripts of 12 fetches and 50 API contacts each. They used the same
+page and remote server as the previous comparison and another HTTP server
+on 127.0.0.1 port 30792. The page had an HttpOnly cookie. No API request
+carried it.
+
+To reproduce this comparison, use a unique path for each case and make
+two GETs per path with automatic redirects. Use credentials `omit`,
+mode `cors` and cache `no-store`. Let the first URL return a 301 and
+the second a 307. Echo the supplied Origin on each response, including
+literal `null`. Permit If-None-Match on each 204 OPTIONS with max-age
+zero. Expose ETag, using `"intermediate"` on the redirects and `"r1"`
+on the final URL. Send 200 on the final URL unless the tag is present,
+then send 304. Set the second fetch's If-None-Match to the first
+response's visible tag.
+
+| Destination or change | Chromium second fetch | Conditional route policy |
+| --- | --- | --- |
+| Same API origin throughout | 304 | 304 after final preflight |
+| Final URL on port 30792 both times | 304 | Reject grant |
+| Add a query to the final URL on repeat | 304 | Refuse changed target |
+| Move the final URL to port 30792 on repeat | 304 | Refuse changed origin |
+| Return 200 at the second URL on repeat | 200, intermediate tag | Refuse early response |
+| Omit Allow-Origin at the second URL on repeat | TypeError | Refuse unshared redirect |
+
+Chromium sent the tag on 16 GETs, including all 12 intermediate URLs
+and two requests with Origin `null` to port 30792. The browser saw an
+explicit author header on the initial URL. A dashboard retaining only
+the final resource must avoid that wider disclosure. The separate
+[conditional route helper](../../../hosted/cors/#revalidate-after-approved-redirects)
+sends no condition on intermediate requests. Its [nginx transcript](../refresh.txt)
+checks method, Origin, requested fields, cookies and validator at each hop.

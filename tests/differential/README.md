@@ -190,6 +190,17 @@ both execution modes. [Generated records](http-requests.awk) cover
 same-packet pipelining, informational responses, duplicate Host and
 pending request exhaustion and reuse. Their checksums are unset.
 
+The [HTTP/2 counterpart](http2-requests.mk) joins [TShark pseudo-headers](http2-requests.jq)
+to response frames from the two multiplexed peer fixtures. It checks
+indexed authority reuse, a CONTINUATION, DATA, trailers and a reset.
+[Offline records](http2-requests.awk) interleave three dynamic tables
+with repeated stream IDs, 129 concurrent requests and a split HEADERS
+followed by CONTINUATION. Both generators share a [pcap writer](stream-records.awk).
+The [transfer comparison](http2-transfers.mk) uses [TShark header fields](http2-transfers.jq)
+to check method and final status for interleaved GET, POST and PUT
+requests with 103, 404, DATA and resets before and after final headers.
+The checks also verify that predicates cannot expose query strings.
+
 The two-record TCP options fixture uses IPv4, negotiated-option examples
 and raw SACK sequence coordinates. It is independently byte-authored
 with checksums checked against TShark. The reference disables relative

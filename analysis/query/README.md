@@ -54,8 +54,8 @@ let stored: |event|::Value = |schema|::get(@fields, id);
   ID to get a byte value.
 * Existing zero-initialized locals and literals with a `..` tail work
   unchanged. Exhaustive literals need `Detail.extended` (zero for byte IDs)
-  and `Fields.additional` (zero-initialized). The latter adds 400 bytes per
-  event on x86-64 for the 44 additional fields. Code reading compiled
+  and `Fields.additional` (zero-initialized). The latter adds 432 bytes per
+  event on x86-64 for the 48 additional fields. Code reading compiled
   `Term.observed` or `reference.Operand.observed` directly should use
   `u16` locals.
 
@@ -544,11 +544,17 @@ The expression shares two search patterns between decoded strings and
 The compiler sets both ASCII letter masks for folded fields. A search
 uses only the selected decoded value. It cannot span separate events.
 
-HTTP/2 has its own scope. `http2.headers.method` accepts the same
-case-sensitive symbols as HTTP/1.1. For explicit headers,
+HTTP/2 has its own scope. `http2.headers.method` and
+`http2.response.request_method` accept the same case-sensitive symbols
+as HTTP/1.1. The latter follows a linked response frame, including
+cancellation. `http2.response.status` is an integer for the linked
+final status. For explicit headers,
 `http2.headers.authority` uses ASCII folding and `http2.headers.path`
-uses byte equality with queries and fragments excluded. The two string
-columns require explicit TSV selection.
+uses byte equality with queries and fragments excluded. For a linked
+frame carrying `http2.request_in`, supply the original request values
+to match `http2.response.request_authority` and
+`http2.response.request_path` instead. All four string columns require
+explicit TSV selection.
 
 MQTT uses the exact-byte argument of `matches_strings` for the topic or
 first filter. For example, `mqtt.topic="local/+"` matches those seven

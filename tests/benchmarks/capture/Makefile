@@ -125,8 +125,14 @@ large: programs
 	ulimit -s 4096 && $(GENERATE) P </dev/null | $(INSPECT) /dev/stdin --compare <($(GENERATE) P </dev/null) >build/compare-large.jsonl
 	grep -Fq '"same":65537,"changed":0,"removed":0,"added":0' build/compare-large.jsonl
 
-programs:
+include tests/benchmarks/capture/rollover.mk
+include tests/benchmarks/capture/acked.mk
+
+.PHONY: generator
+generator:
 	timeout 120 $(OMEGA) build --build-dir build/benchmarks/capture tests/benchmarks/capture/build.omg </dev/null
+
+programs: generator
 	timeout 120 $(OMEGA) build --build-dir build/inspect tools/inspect/build.omg </dev/null
 
 # Measure only the reader process. Include waiting for the producer.

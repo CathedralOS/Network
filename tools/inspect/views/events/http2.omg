@@ -1,3 +1,5 @@
+use views/events/requests.omg;
+use {network_streams}/request_text.omg as text;
 use {network_query}/event_schema.omg as schema;
 use {network_http2}/frame.omg;
 use {network_streams}/h2_exchanges.omg as exchanges;
@@ -19,6 +21,11 @@ public data Storage {
     senders: [|h2|::Sender; 8192];
     pool: [|h2|::Scratch; 48];
     connections: [|exchanges|::Connection; 4096];
+}
+
+public data Paired {
+    http: Storage;
+    pending: [|text|::Pending; 128];
 }
 
 Frames satisfies |profile|::Profile<Storage> {
@@ -45,20 +52,112 @@ Frames satisfies |profile|::Profile<Storage> {
     ) -> bool8
         reaches |io|::StandardOutput
     {
-        let ok: bool8 = match {
-            direction.sender >= 8192 || direction.peer >= 8192 -> false,
-            _ -> {
-                mutable batch: |h2|::Batch = begin(storage, direction.segment, payload.length, direction.sender, direction.peer, direction.from_client);
-                let flow_index: u64 = direction.sender / 2;
-                match flow_index < 4096 && (storage.senders[direction.sender].tcp.status > |order|::RUNNING || storage.senders[direction.peer].tcp.status > |order|::RUNNING) {
-                    true -> |exchanges|::interrupt(@mutable storage.connections[flow_index]),
-                    false -> {}
-                };
-                frames(state, storage, values_index, columns, predicate, context, report, frame, payload, direction.sender, @mutable batch, payload.length)
-            }
-        };
-        ok
+        mutable empty: [|text|::Pending; 0];
+        process(state, storage, @mutable empty[..], values_index, columns, predicate, context, report, frame, payload, direction)
     }
+}
+
+Linked satisfies |profile|::Profile<Paired> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Paired
+    )
+        reaches none
+    {
+        count(@storage.http, @mutable state.tally.statuses, 0);
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Paired,
+        values_index: @mutable [|expanded|::Cell],
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        process(state, @mutable storage.http, @mutable storage.pending[..], values_index, columns, predicate, context, report, frame, payload, direction)
+    }
+}
+
+machine process(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    pending: @mutable [|text|::Pending],
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    direction: |profile|::Direction
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let ok: bool8 = match {
+        direction.sender >= 8192 || direction.peer >= 8192 -> false,
+        _ -> {
+            mutable batch: |h2|::Batch = begin(storage, direction.segment, payload.length, direction.sender, direction.peer, direction.from_client);
+            let flow_index: u64 = direction.sender / 2;
+            match flow_index < 4096 && (storage.senders[direction.sender].tcp.status > |order|::RUNNING || storage.senders[direction.peer].tcp.status > |order|::RUNNING) {
+                true -> |exchanges|::interrupt(@mutable storage.connections[flow_index]),
+                false -> {}
+            };
+            let written: bool8 = frames(
+                state,
+                storage,
+                pending,
+                values_index,
+                columns,
+                predicate,
+                context,
+                report,
+                frame,
+                payload,
+                direction.sender,
+                @mutable batch,
+                payload.length
+            );
+            let sender: @|order|::State = @storage.senders[direction.sender].tcp;
+            let peer: @|order|::State = @storage.senders[direction.peer].tcp;
+            // Either direction can still send a reset on a half-closed connection.
+            match pending.length > 0 && ((sender.fin && peer.fin) || sender.status > |order|::RUNNING || peer.status > |order|::RUNNING) {
+                true -> |text|::discard(pending, flow_index + 1, 0),
+                false -> {}
+            };
+            written
+        }
+    };
+    ok
+}
+
+machine associate(
+    state: @mutable |profile|::State,
+    pending: @mutable [|text|::Pending],
+    owner: u64,
+    stream_id: u64,
+    finding: |exchanges|::Finding
+) -> bool8 {
+    let visible: bool8 = match {
+        pending.length == 0 -> true,
+        finding.opened -> {
+            |requests|::remember(state, pending, owner, finding.request.packet, stream_id);
+            true
+        },
+        finding.invalid -> {
+            |text|::forget(pending, owner, stream_id);
+            true
+        },
+        finding.matched -> |requests|::recall(state, pending, owner, finding.request.packet, stream_id, !finding.complete && !finding.reset),
+        _ -> true
+    };
+    visible
 }
 
 machine begin(
@@ -174,6 +273,7 @@ public machine fields(
 machine frames(
     state: @mutable |profile|::State,
     framed: @mutable Storage,
+    pending: @mutable [|text|::Pending],
     values_index: @mutable [|expanded|::Cell],
     columns: @|proj|::Columns,
     predicate: @|query|::Program,
@@ -181,20 +281,20 @@ machine frames(
     report: @|packet|::Report,
     frame: @[u8],
     payload: @[u8],
-    sender: u64,
+    sender_index: u64,
     batch: @mutable |h2|::Batch,
     budget: u64
 ) -> bool8
     reaches |io|::StandardOutput
-    requires sender < 8192
+    requires sender_index < 8192
     terminates by budget
 {
     let value_capacity: u64 = match columns.strings || predicate.strings {
         true -> 1,
         false -> 0
     };
-    let item: |h2|::Event = |h2|::next(@mutable framed.senders[sender], @mutable framed.pool[..], @mutable state.values[..value_capacity], batch, payload);
-    let flow_index: u64 = sender / 2;
+    let item: |h2|::Event = |h2|::next(@mutable framed.senders[sender_index], @mutable framed.pool[..], @mutable state.values[..value_capacity], batch, payload);
+    let flow_index: u64 = sender_index / 2;
     let ok: bool8 = match item.ready {
         false -> true,
         true -> {
@@ -222,7 +322,7 @@ machine frames(
             let exchange: |exchanges|::Finding = |exchanges|::observe(
                 @mutable framed.connections[flow_index],
                 item,
-                framed.senders[sender].client,
+                framed.senders[sender_index].client,
                 context.number,
                 context.record.has_time,
                 context.record.timestamp
@@ -235,13 +335,16 @@ machine frames(
             state.tally.stream_limits = state.tally.stream_limits +| |profile|::bit(exchange.limit);
             state.tally.stream_errors = state.tally.stream_errors +| |profile|::bit(exchange.invalid);
             link(context, exchange);
-            |rendering|::emit(state, values_index, columns, predicate, context, report, frame, "http2_frame")
+            match associate(state, pending, flow_index + 1, item.frame.stream, exchange) {
+                true -> |rendering|::emit(state, values_index, columns, predicate, context, report, frame, "http2_frame"),
+                false -> true
+            }
         }
     };
     transition {
         !ok || !item.ready -> ok,
         budget == 0 -> false,
-        _ -> frames(state, framed, values_index, columns, predicate, context, report, frame, payload, sender, batch, budget - 1)
+        _ -> frames(state, framed, pending, values_index, columns, predicate, context, report, frame, payload, sender_index, batch, budget - 1)
     }
 }
 
@@ -256,12 +359,14 @@ machine link(
         finding.matched -> {
             |event|::set(@mutable context.observed, |field|::HTTP2_REQUEST_IN, finding.request.packet);
             |event|::set(@mutable context.observed, |field|::HTTP2_REQUEST_NUMBER, finding.request.number);
+            |schema|::set(@mutable context.observed, |field|::HTTP2_RESPONSE_REQUEST_METHOD, finding.request_method as u64);
             |event|::set(@mutable context.observed, |field|::HTTP2_COMPLETE, |profile|::bit(finding.complete));
             |event|::set(@mutable context.observed, |field|::HTTP2_RESET, |profile|::bit(finding.reset));
             match finding.response.packet != 0 {
                 true -> {
                     |event|::set(@mutable context.observed, |field|::HTTP2_RESPONSE_HEADERS_IN, finding.response.packet);
                     |event|::set(@mutable context.observed, |field|::HTTP2_RESPONSE_NUMBER, finding.response.number);
+                    |schema|::set(@mutable context.observed, |field|::HTTP2_RESPONSE_STATUS, finding.response_status as u64);
                     |event|::set(@mutable context.observed, |field|::HTTP2_RESPONSE_BYTES, finding.received);
                     match finding.complete && !finding.reset {
                         true ->
