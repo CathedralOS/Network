@@ -386,7 +386,11 @@ and per-direction stop reason. To isolate one request and its response,
 pipe the output to `jq 'select(.kind=="http2" and .stream_id==13)'`.
 Offsets are relative to the beginning of the corresponding TCP direction.
 The application window is 4096 bytes and 32 frames per direction. The
-[frame reader](../../protocols/http2/) reports wire structure only.
+[frame reader](../../protocols/http2/) preserves frame boundaries even
+after an HPACK failure. At END_HEADERS check hpack for decoded, invalid,
+limit or unavailable. Decoded summaries include field, indexed and
+never-indexed counts, dynamic table occupancy and recognized methods or
+status codes. Header names, paths and arbitrary values are omitted.
 
 ## DNS question and answer filters
 

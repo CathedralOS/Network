@@ -159,6 +159,10 @@ compare repeated type, TTL and RDATA length columns after filtering by
 name and AAAA prefix. A separate NXDOMAIN reply tests suffix selection
 and the four-bit reply code.
 
+The HTTP/2 check also compares methods, status codes and the total count
+of 26 decompressed fields with TShark. Both streams use the same
+directional HPACK tables. The second request uses six indexed fields.
+
 The [TCP DNS fixture](tcp-dns.pcap) splits a length prefix between
 segments, then finishes two questions in the same packet. Replies arrive
 in reverse order, with the second crossing a segment boundary. The

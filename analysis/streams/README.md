@@ -55,6 +55,12 @@ range, padding, END_STREAM in final and END_HEADERS in complete. A missing
 continuation at FIN is truncated. This profile does not follow h2c Upgrade
 or interpret HTTP/2 inside TLS.
 
+[HPACK analysis](headers.omg) joins complete header blocks in each
+direction. Read the compressed summary on the frame carrying END_HEADERS.
+A compression error marks later blocks unavailable in that direction,
+while frame parsing continues. Counts and recognized pseudo-fields are
+observations. They do not establish HTTP validity.
+
 ## DNS over TCP
 
 Use profile `DNS` for a selected plaintext TCP conversation. The
