@@ -1,27 +1,13 @@
-// A routed byte stream over complete Cathedral Ethernet frames. The host
-// owns authorization, demultiplexing and the scope's neighbor responder.
-use routed.omg as link;
-use {network_tcp_window}/connection.omg as tcp;
+// Preserve the Cathedral API while sharing protocol and route state
+// with the standalone transport. Convert only at the frame boundary.
 use {cathedral_network_wire}/ethernet.omg as driver;
-use {network_internet}/address.omg as ip;
-use {network_internet}/bytes.omg as be;
-use {network_ethernet}/wire.omg as eth;
-use {network_ipv4}/wire.omg as v4;
-use {network_ipv6}/wire.omg as v6;
-use {network_pmtu}/cache.omg as mtu;
-use {omega}/language/core/collections/slice.omg;
+use {network_transport}/frame.omg;
+use {network_transport}/stream.omg as transport;
+use adapter.omg;
+use routed.omg as link;
 
-public data Stream {
-    channel: |link|::Channel;
-    connection: |tcp|::Connection;
-}
-
-public data Event [copy] {
-    status: |link|::Status;
-    deadline: u64;
-    retry: bool8;
-    probe: bool8;
-}
+public data Stream = |transport|::Stream;
+public data Event = |transport|::Event;
 
 public machine open(
     s: @mutable Stream,
@@ -31,27 +17,13 @@ public machine open(
     selective: bool8,
     now: u64
 ) -> bool8 {
-    let path: |tcp|::Path = |tcp|::Path {
-        local: b.link.local,
-        remote: b.peer,
-        local_port: b.local_port,
-        remote_port: b.remote_port
-    };
-    let admitted: bool8 = (s.connection.phase in |tcp|::Phase::Closed) && |link|::bind(@mutable s.channel, b, now);
-    let ok: bool8 = admitted && |tcp|::open_ip(@mutable s.connection, path, initial, listen, selective);
-    match admitted && !ok {
-        true -> |link|::unbind(@mutable s.channel),
-        false -> {}
-    };
-    ok
+    |transport|::open(s, b, initial, listen, selective, now)
 }
 
 public machine discard(
     s: @mutable Stream
 ) {
-    |link|::unbind(@mutable s.channel);
-    mutable empty: |tcp|::Connection;
-    s.connection = move empty;
+    |transport|::discard(s);
 }
 
 public machine write(
@@ -59,11 +31,7 @@ public machine write(
     bytes: @[u8],
     now: u64
 ) -> u64 {
-    let ok: bool8 = |link|::active(@s.channel, now);
-    transition ok {
-        true -> |tcp|::write(@mutable s.connection, bytes),
-        false -> 0
-    }
+    |transport|::write(s, bytes, now)
 }
 
 public machine read(
@@ -71,50 +39,14 @@ public machine read(
     out: @mutable [u8],
     now: u64
 ) -> u64 {
-    let ok: bool8 = |link|::active(@s.channel, now);
-    transition ok {
-        true -> |tcp|::read(@mutable s.connection, out),
-        false -> 0
-    }
+    |transport|::read(s, out, now)
 }
 
 public machine close(
     s: @mutable Stream,
     now: u64
 ) -> bool8 {
-    |link|::active(@s.channel, now) && |tcp|::close(@mutable s.connection)
-}
-
-machine earlier(
-    a: u64,
-    b: u64
-) -> u64 {
-    transition a == 0 || (b != 0 && b < a) {
-        true -> b,
-        false -> a
-    }
-}
-
-machine restrict(
-    s: @mutable Stream,
-    limit: u16
-) {
-    let fixed: u16 = match s.channel.binding.peer.version == 6 {
-        true -> 60,
-        false -> 40
-    };
-    _ = |tcp|::restrict_payload(@mutable s.connection, limit -| fixed);
-}
-
-machine phase(
-    c: @|tcp|::Connection
-) -> |link|::Status {
-    transition {
-        c.phase in |tcp|::Phase::Reset -> |link|::Status::Reset,
-        c.phase in |tcp|::Phase::TimedOut -> |link|::Status::TimedOut,
-        c.phase in |tcp|::Phase::Closed -> |link|::Status::Closed,
-        _ -> |link|::Status::Idle
-    }
+    |transport|::close(s, now)
 }
 
 public machine poll(
@@ -123,119 +55,10 @@ public machine poll(
     out: @mutable |driver|::Frame,
     now: u64
 ) -> Event {
-    out.size = 0;
-    let enabled: bool8 = |link|::active(@s.channel, now);
-    let p: |mtu|::Path = |link|::path(ctx, s.channel.binding, now);
-    let limit: u16 = |mtu|::budget(@s.channel.limits, p, now);
-    let status: |link|::Status = phase(@s.connection);
-    transition {
-        !enabled -> Event { status: |link|::Status::Inactive, .. },
-        !(status in |link|::Status::Idle) -> Event { status: status, .. },
-        limit == 0 -> Event { status: |link|::Status::NoRoute, .. },
-        _ -> resolve(ctx, s, out, now, p, limit)
-    }
-
-    machine resolve(
-        ctx: @mutable |link|::Context,
-        s: @mutable Stream,
-        out: @mutable |driver|::Frame,
-        now: u64,
-        p: |mtu|::Path,
-        limit: u16
-    ) -> Event {
-        let access: |link|::Access = |link|::resolve_link(ctx, s.channel.binding, out, p, now);
-        let deadline: u64 = earlier(access.deadline, earlier(s.channel.binding.expires, p.route.expires));
-        transition access.status in |link|::Status::Ready {
-            true -> emit(s, out, p, access.mac, limit, now, deadline),
-            false -> Event { status: access.status, deadline: deadline, .. }
-        }
-    }
-
-    machine emit(
-        s: @mutable Stream,
-        out: @mutable |driver|::Frame,
-        p: |mtu|::Path,
-        mac: u64,
-        limit: u16,
-        now: u64,
-        expires: u64
-    ) -> Event {
-        restrict(s, limit);
-        let segment: |tcp|::Segment = |tcp|::poll(@mutable s.connection, now);
-        let deadline: u64 = earlier(expires, |tcp|::deadline(@s.connection));
-        let status: |link|::Status = phase(@s.connection);
-        let n: u64 = segment.size;
-        transition {
-            n == 0 -> Event { status: status, deadline: deadline, .. },
-            n > 556 || n < 20 -> Event { status: |link|::Status::Invalid, .. },
-            _ -> encode(s, out, p, mac, now, deadline, @segment.bytes[..n], segment.retry, segment.probe)
-        }
-    }
-}
-
-machine encode(
-    s: @mutable Stream,
-    out: @mutable |driver|::Frame,
-    p: |mtu|::Path,
-    mac: u64,
-    now: u64,
-    deadline: u64,
-    bytes: @[u8],
-    retry: bool8,
-    probe: bool8
-) -> Event
-    requires bytes.length >= 20 && bytes.length <= 556
-{
-    let family6: bool8 = p.local.version == 6;
-    let kind: u16 = match family6 {
-        true -> 0x86dd,
-        false -> 0x0800
-    };
-    let h: |eth|::View = |eth|::View {
-        source: s.channel.binding.link.mac,
-        destination: mac,
-        ether_type: kind,
-        ..
-    };
-    let ethernet: bool8 = |eth|::encode_header(@mutable out.bytes[..], h) == 14;
-    let header: u64 = match family6 {
-        true -> {
-            let packet: |v6|::View = |v6|::View {
-                source: p.local.octets,
-                destination: p.peer.octets,
-                hop_limit: 64,
-                ..
-            };
-            |v6|::encode_header(@mutable out.bytes[14..54], packet, 6, bytes.length)
-        },
-        false -> {
-            let packet: |v4|::View = |v4|::View {
-                source: |be|::dword(@p.local.octets[..], 0),
-                destination: |be|::dword(@p.peer.octets[..], 0),
-                protocol: 6,
-                ttl: 64,
-                dont_fragment: true,
-                ..
-            };
-            |v4|::encode_header(@mutable out.bytes[14..34], packet, bytes.length)
-        }
-    };
-    let n: u64 = 14 +| header +| bytes.length;
-    let ok: bool8 = ethernet && header != 0 && n >= 54 && n <= 1514 && |slice|::copy_bytes_range(bytes, @mutable out.bytes[..], 0, 14 +| header, bytes.length)
-        && (|mtu|::remember(@mutable s.channel.limits, p, @out.bytes[14..n], now) in |mtu|::Status::Recorded);
-    out.size = match ok {
-        true -> n,
-        false -> 0
-    };
-    transition ok {
-        true -> Event {
-                status: |link|::Status::Sent,
-                deadline: deadline,
-                retry: retry,
-                probe: probe
-            },
-        false -> Event { status: |link|::Status::Invalid, .. }
-    }
+    mutable packet: |frame|::Frame;
+    let result: Event = |transport|::poll(ctx, s, @mutable packet, now);
+    |adapter|::publish(out, @packet);
+    result
 }
 
 public machine input(
@@ -245,63 +68,6 @@ public machine input(
     now: u64,
     reachable_ms: u64
 ) -> |link|::Status {
-    let a: |link|::Access = |link|::admit(ctx, @mutable s.channel, f, now, reachable_ms);
-    let n: u64 = f.size;
-    let b: |link|::Binding = s.channel.binding;
-    match a.status in |link|::Status::Reduced {
-        true -> restrict(s, a.limit),
-        false -> {}
-    };
-    transition {
-        !(a.status in |link|::Status::Ready) -> a.status,
-        n < 54 || n > 1514 -> |link|::Status::Discarded,
-        b.peer.version == 4 && f.bytes[12] == 8 && f.bytes[13] == 0 -> read4(s, @f.bytes[14..n], b, now),
-        b.peer.version == 6 && f.bytes[12] == 134 && f.bytes[13] == 221 -> read6(s, @f.bytes[14..n], b, now),
-        _ -> |link|::Status::Discarded
-    }
-
-    machine read4(
-        s: @mutable Stream,
-        bytes: @[u8],
-        b: |link|::Binding,
-        now: u64
-    ) -> |link|::Status {
-        let h: |v4|::View = |v4|::decode(bytes);
-        let n: u64 = h.total_length;
-        let allowed: bool8 = h.status == |v4|::OK && h.header_length == 20 && h.protocol == 6 && h.ttl > 0 && !h.fragmented && h.checksum_valid
-            && |ip|::equal(b.peer, |ip|::ipv4(h.source)) && |ip|::equal(b.link.local, |ip|::ipv4(h.destination));
-        transition allowed && n >= 40 && n <= bytes.length {
-            true -> segment(s, @bytes[20..n], now),
-            false -> |link|::Status::Discarded
-        }
-    }
-
-    machine read6(
-        s: @mutable Stream,
-        bytes: @[u8],
-        b: |link|::Binding,
-        now: u64
-    ) -> |link|::Status {
-        let h: |v6|::View = |v6|::decode(bytes);
-        let n: u64 = h.total_length;
-        let allowed: bool8 = h.status == |v6|::OK && h.header_length == 40 && h.protocol == 6 && h.hop_limit > 0 && |ip|::equal(b.peer, |ip|::ipv6(h.source))
-            && |ip|::equal(b.link.local, |ip|::ipv6(h.destination));
-        transition allowed && n >= 60 && n <= bytes.length {
-            true -> segment(s, @bytes[40..n], now),
-            false -> |link|::Status::Discarded
-        }
-    }
-
-    machine segment(
-        s: @mutable Stream,
-        bytes: @[u8],
-        now: u64
-    ) -> |link|::Status {
-        let status: |tcp|::Status = |tcp|::input(@mutable s.connection, bytes, now);
-        transition {
-            status in |tcp|::Status::Accepted -> |link|::Status::Accepted,
-            status in |tcp|::Status::Reset -> |link|::Status::Reset,
-            _ -> |link|::Status::Discarded
-        }
-    }
+    let packet: |frame|::Frame = |adapter|::capture(f);
+    |transport|::input(ctx, s, @packet, now, reachable_ms)
 }

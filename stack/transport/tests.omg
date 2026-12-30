@@ -1,0 +1,147 @@
+use stream.omg;
+use routed.omg as route;
+use datagram.omg as udp;
+use frame.omg;
+use {network_internet}/address.omg as ip;
+use {network_neighbor}/frames.omg as neighbor;
+use {network_routing}/table.omg as rt;
+use {omega}/language/core/collections/slice.omg;
+
+public trait TransportTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine address(
+    v6: bool8,
+    side: u8
+) -> |ip|::IP {
+    transition v6 {
+        true -> |ip|::ipv6([32, 1, 13, 184, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, side]),
+        false -> |ip|::ipv4(0xc0000200 + (side as u32))
+    }
+}
+
+// An ARP or NDP lookup started by the TCP side may complete through the UDP
+// channel. TCP and UDP share a scoped next-hop mapping but no other state.
+machine exercise(
+    v6: bool8
+)
+    crashes? Trap
+{
+    let left: |neighbor|::Link = |neighbor|::Link { scope: 7, local: address(v6, 1), mac: 0x020000000001 };
+    let right: |neighbor|::Link = |neighbor|::Link { scope: 7, local: address(v6, 2), mac: 0x020000000002 };
+    let bits: u8 = match v6 {
+        true -> 64,
+        false -> 24
+    };
+    let entry: |rt|::Route = |rt|::Route {
+        id: 3,
+        scope: 7,
+        prefix: |rt|::network(left.local, bits),
+        bits: bits,
+        kind: |rt|::Kind::OnLink,
+        mtu: 1500,
+        ..
+    };
+    let b: |route|::Binding = |route|::Binding {
+        link: left,
+        peer: right.local,
+        local_port: 49152,
+        remote_port: 53,
+        expires: 9000
+    };
+    mutable ctx: |route|::Context;
+    mutable channel: |route|::Channel;
+    mutable socket: |stream|::Stream;
+    mutable frame: |frame|::Frame;
+    check(|route|::bind(@mutable channel, b, 0));
+    check(|stream|::open(@mutable socket, b, 405, false, true, 0));
+    check(|rt|::put(@mutable ctx.routes, entry, 0) in |rt|::Status::Added);
+    let first: |stream|::Event = |stream|::poll(@mutable ctx, @mutable socket, @mutable frame, 20);
+    check((first.status in |route|::Status::Resolve) && first.deadline == 1020);
+    let response: |neighbor|::Frame = |neighbor|::answer(right, @frame.bytes[..]);
+    let queued: |route|::Result = |route|::send(@mutable ctx, @mutable channel, @mutable frame, "alpha", 21);
+    check((queued.status in |route|::Status::Waiting) && queued.deadline == first.deadline && frame.size == 0);
+    check(response.size > 0 && |slice|::copy_bytes_range(@response.bytes[..], @mutable frame.bytes[..], 0, 0, response.size));
+    frame.size = response.size;
+    let confirmed: |route|::Result = |route|::input(@mutable ctx, @mutable channel, @frame, 22, 30000);
+    check(confirmed.status in |route|::Status::Confirmed);
+    let sent: |route|::Result = |route|::send(@mutable ctx, @mutable channel, @mutable frame, "alpha", 23);
+    check((sent.status in |route|::Status::Sent) && sent.size == 5);
+    validate(@frame, b, right);
+    let syn: |stream|::Event = |stream|::poll(@mutable ctx, @mutable socket, @mutable frame, 24);
+    check((syn.status in |route|::Status::Sent) && syn.deadline == 1024);
+    let tcp: |route|::Result = |route|::input(@mutable ctx, @mutable channel, @frame, 25, 30000);
+    check((tcp.status in |route|::Status::Discarded) && tcp.size == 0 && tcp.offset == 0);
+    let late: |route|::Result = |route|::send(@mutable ctx, @mutable channel, @mutable frame, "", 9000);
+    check((late.status in |route|::Status::Inactive) && frame.size == 0);
+    let gone: |stream|::Event = |stream|::poll(@mutable ctx, @mutable socket, @mutable frame, 9000);
+    check((gone.status in |route|::Status::Inactive) && frame.size == 0);
+}
+
+machine validate(
+    f: @|frame|::Frame,
+    b: |route|::Binding,
+    peer: |neighbor|::Link
+)
+    crashes? Trap
+{
+    let ok: bool8 = match b.peer.version == 6 {
+        true -> {
+            let src: |udp|::Endpoint6 = |udp|::Endpoint6 { mac: b.link.mac, ip: b.link.local.octets, port: b.local_port };
+            let dst: |udp|::Endpoint6 = |udp|::Endpoint6 { mac: peer.mac, ip: peer.local.octets, port: b.remote_port };
+            f.size == 67 && |udp|::decode6(f, src, dst) && |slice|::bytes_equal(@f.bytes[62..67], "alpha")
+        },
+        false -> {
+            let src: |udp|::Endpoint = |udp|::Endpoint { mac: b.link.mac, ip: 0xc0000201, port: b.local_port };
+            let dst: |udp|::Endpoint = |udp|::Endpoint { mac: peer.mac, ip: 0xc0000202, port: b.remote_port };
+            f.size == 47 && |udp|::decode(f, src, dst) && |slice|::bytes_equal(@f.bytes[42..47], "alpha")
+        }
+    };
+    check(ok);
+}
+
+machine test_shared_arp()
+    satisfies TransportTests::run
+{
+    exercise(false);
+}
+
+machine test_shared_ndp()
+    satisfies TransportTests::run
+{
+    exercise(true);
+}
+
+machine test_no_stale_output()
+    satisfies TransportTests::run
+{
+    mutable f: |frame|::Frame;
+    let a: |udp|::Endpoint = |udp|::Endpoint { mac: 0x020000000001, ip: 0xc0000201, port: 12345 };
+    let b: |udp|::Endpoint = |udp|::Endpoint { mac: 0x020000000002, ip: 0xc0000202, port: 53 };
+    check(|udp|::encode(@mutable f, a, b, "") && f.size == 42);
+    check(!|udp|::encode(@mutable f, a, |udp|::Endpoint { .. }, "no peer") && f.size == 0);
+    mutable payload: [u8; 1453];
+    let c: |udp|::Endpoint6 = |udp|::Endpoint6 { mac: a.mac, ip: address(true, 1).octets, port: a.port };
+    let d: |udp|::Endpoint6 = |udp|::Endpoint6 { mac: b.mac, ip: address(true, 2).octets, port: b.port };
+    check(|udp|::encode6(@mutable f, c, d, @payload[..1452]) && f.size == 1514);
+    check(!|udp|::encode6(@mutable f, c, d, @payload[..]) && f.size == 0);
+}

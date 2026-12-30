@@ -278,14 +278,15 @@ test ! -s denied.jsonl
 The clean 1cee10a8 kernel passed the smoke harness with Omega
 e1b53fc4de4. W^X, timer wakes, Ring 3 system call and fault containment
 were reported. Its EFI image was copied unchanged. The isolated app
-worktree passed the source-layout check with 1019 Omega package edges,
+worktree passed the source-layout check with 1030 Omega package edges,
 the 120-entry ABI check for x86-64 and AArch64, and all 31 adapter tests
 on native and Psi. The harness and boundary checker reported unreachable
 branches. The app build reported the two deliberate optimizer selections.
 
 With QEMU 10.0.13, LLVM 19, dnsmasq 2.91 and a 236912-byte x86-64 app
-ELF, four pairs of boots returned 0 for the allowed peer and 12 for the
-refused address. TShark verified all IPv4, UDP and TCP checksums on the
+ELF, four original boot pairs and a fresh pair after extracting the
+standalone transport returned 0 for the allowed peer and 12 for the refused
+address. TShark verified all IPv4, UDP and TCP checksums on the
 saved frames. The application checks the full HTTP bytes before its
 acknowledgment to the broker. The refusal releases the channel and waits
 for the child, with no TCP records. QEMU used software emulation and a

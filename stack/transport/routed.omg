@@ -1,0 +1,391 @@
+// Provider-owned routing and neighbor state can serve several bindings
+// within one policy domain. The host checks grants before every call.
+use datagram.omg as udp;
+use frame.omg as driver;
+use {network_internet}/address.omg as ip;
+use {network_internet}/bytes.omg as be;
+use {network_neighbor}/cache.omg as neighbor;
+use {network_neighbor}/frames.omg;
+use {network_routing}/table.omg as rt;
+use {network_pmtu}/cache.omg as mtu;
+use {omega}/language/core/collections/slice.omg;
+
+public data Context {
+    routes: |rt|::Table;
+    neighbors: |neighbor|::Table;
+}
+
+public data Binding [copy] {
+    link: |frames|::Link;
+    peer: |ip|::IP;
+    local_port: u16;
+    remote_port: u16;
+    expires: u64;
+}
+
+public data Channel {
+    active: bool8;
+    binding: Binding;
+    limits: |mtu|::State;
+}
+
+public data Status [copy] {
+    case Invalid;
+    case Inactive;
+    case NoRoute;
+    case TooLarge;
+    case Resolve;
+    case Probe;
+    case Waiting;
+    case Failed;
+    case Full;
+    case Sent;
+    case Confirmed;
+    case Delivered;
+    case Reduced;
+    case Discarded;
+    case Ready;
+    case Accepted;
+    case Idle;
+    case Reset;
+    case TimedOut;
+    case Closed;
+}
+
+public data Result [copy] {
+    status: Status;
+    deadline: u64;
+    max_payload: u64;
+    offset: u64;
+    size: u64;
+}
+
+public machine bind(
+    c: @mutable Channel,
+    b: Binding,
+    now: u64
+) -> bool8 {
+    let ok: bool8 = !c.active && |frames|::valid(b.link) && |ip|::unicast(b.peer) && b.peer.version == b.link.local.version && !|ip|::equal(
+        b.peer,
+        b.link.local
+    ) && b.local_port != 0 && b.remote_port != 0 && (b.expires == 0 || b.expires > now);
+    match ok {
+        true -> {
+            c.active = true;
+            c.binding = b;
+            |mtu|::reset(@mutable c.limits);
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine unbind(
+    c: @mutable Channel
+) {
+    c.active = false;
+    c.binding = Binding { .. };
+    |mtu|::reset(@mutable c.limits);
+}
+
+public machine active(
+    c: @Channel,
+    now: u64
+) -> bool8 {
+    c.active && (c.binding.expires == 0 || now < c.binding.expires)
+}
+
+public machine path(
+    ctx: @Context,
+    b: Binding,
+    now: u64
+) -> |mtu|::Path {
+    mutable decision: |rt|::Decision = |rt|::lookup(@ctx.routes, b.link.scope, b.peer, now);
+    match decision.mtu > 1500 {
+        true -> {
+            decision.mtu = 1500;
+        },
+        false -> {}
+    };
+    |mtu|::Path { local: b.link.local, peer: b.peer, route: decision }
+}
+
+machine allowance(
+    p: |mtu|::Path,
+    limit: u16
+) -> u64 {
+    let overhead: u64 = match p.local.version == 6 {
+        true -> 48,
+        false -> 28
+    };
+    (limit as u64) -| overhead
+}
+
+// A control frame consumes no application data. Retry the original write
+// on confirmation, immediately after a unicast probe, or at its deadline.
+public machine send(
+    ctx: @mutable Context,
+    c: @mutable Channel,
+    out: @mutable |driver|::Frame,
+    payload: @[u8],
+    now: u64
+) -> Result {
+    out.size = 0;
+    let enabled: bool8 = active(c, now);
+    transition enabled {
+        true -> route(ctx, c, out, payload, now),
+        false -> Result { status: Status::Inactive, .. }
+    }
+
+    machine route(
+        ctx: @mutable Context,
+        c: @mutable Channel,
+        out: @mutable |driver|::Frame,
+        payload: @[u8],
+        now: u64
+    ) -> Result {
+        let p: |mtu|::Path = path(ctx, c.binding, now);
+        let limit: u16 = |mtu|::budget(@c.limits, p, now);
+        let max: u64 = allowance(p, limit);
+        transition {
+            limit == 0 -> Result { status: Status::NoRoute, .. },
+            payload.length > max -> Result { status: Status::TooLarge, max_payload: max, .. },
+            _ -> resolve(ctx, c, out, payload, now, p, max)
+        }
+    }
+
+    machine resolve(
+        ctx: @mutable Context,
+        c: @mutable Channel,
+        out: @mutable |driver|::Frame,
+        payload: @[u8],
+        now: u64,
+        p: |mtu|::Path,
+        max: u64
+    ) -> Result {
+        let a: Access = resolve_link(ctx, c.binding, out, p, now);
+        transition a.status in Status::Ready {
+            true -> datagram(c, out, payload, now, p, max, a.mac),
+            false -> Result { status: a.status, deadline: a.deadline, .. }
+        }
+    }
+}
+
+public data Access [copy] {
+    status: Status;
+    mac: u64;
+    deadline: u64;
+    limit: u16;
+}
+
+// Internal provider helper shared by datagrams and byte streams.
+// Only Ready permits the transport to consume data or arm its timers.
+public machine resolve_link(
+    ctx: @mutable Context,
+    b: Binding,
+    out: @mutable |driver|::Frame,
+    p: |mtu|::Path,
+    now: u64
+) -> Access {
+    let a: |neighbor|::Action = |neighbor|::resolve(@mutable ctx.neighbors, b.link, p.route.next_hop, now);
+    transition {
+        (a.status in |neighbor|::Status::Resolve) || (a.status in |neighbor|::Status::Probe) -> control(out, a),
+        a.status in |neighbor|::Status::Waiting -> Access { status: Status::Waiting, deadline: a.deadline, .. },
+        a.status in |neighbor|::Status::Failed -> Access { status: Status::Failed, .. },
+        a.status in |neighbor|::Status::Full -> Access { status: Status::Full, .. },
+        a.mac == 0 -> Access { status: Status::Invalid, .. },
+        _ -> Access { status: Status::Ready, mac: a.mac, deadline: a.deadline, .. }
+    }
+
+    machine control(
+        out: @mutable |driver|::Frame,
+        a: |neighbor|::Action
+    ) -> Access {
+        let n: u64 = a.frame.size;
+        let ok: bool8 = n > 0 && n <= 86 && |slice|::copy_bytes_range(@a.frame.bytes[..], @mutable out.bytes[..], 0, 0, n);
+        let status: Status = match a.status in |neighbor|::Status::Probe {
+            true -> Status::Probe,
+            false -> Status::Resolve
+        };
+        out.size = match ok {
+            true -> n,
+            false -> 0
+        };
+        transition ok {
+            true -> Access { status: status, deadline: a.deadline, .. },
+            false -> Access { status: Status::Invalid, .. }
+        }
+    }
+}
+
+machine endpoint(
+    mac: u64,
+    address: |ip|::IP,
+    port: u16
+) -> |udp|::Endpoint {
+    |udp|::Endpoint {
+        mac: mac,
+        ip: |be|::dword(@address.octets[..], 0),
+        port: port
+    }
+}
+
+machine endpoint6(
+    mac: u64,
+    address: |ip|::IP,
+    port: u16
+) -> |udp|::Endpoint6 {
+    |udp|::Endpoint6 { mac: mac, ip: address.octets, port: port }
+}
+
+machine datagram(
+    c: @mutable Channel,
+    out: @mutable |driver|::Frame,
+    payload: @[u8],
+    now: u64,
+    p: |mtu|::Path,
+    max: u64,
+    mac: u64
+) -> Result {
+    let b: Binding = c.binding;
+    let built: bool8 = match b.peer.version == 6 {
+        true -> |udp|::encode6(out, endpoint6(b.link.mac, p.local, b.local_port), endpoint6(mac, p.peer, b.remote_port), payload),
+        false -> |udp|::encode(out, endpoint(b.link.mac, p.local, b.local_port), endpoint(mac, p.peer, b.remote_port), payload)
+    };
+    let end: u64 = out.size;
+    let ok: bool8 = built && end >= 42 && end <= 1514 && (|mtu|::remember(@mutable c.limits, p, @out.bytes[14..end], now) in |mtu|::Status::Recorded);
+    out.size = match ok {
+        true -> end,
+        false -> 0
+    };
+    transition ok {
+        true -> Result {
+                status: Status::Sent,
+                size: payload.length,
+                max_payload: max,
+                ..
+            },
+        false -> Result { status: Status::Invalid, .. }
+    }
+}
+
+// Only Delivered grants a range in this frame. Every other result has
+// zero offset and size. No inbound packet initiates neighbor discovery.
+public machine input(
+    ctx: @mutable Context,
+    c: @mutable Channel,
+    f: @|driver|::Frame,
+    now: u64,
+    reachable_ms: u64
+) -> Result {
+    let a: Access = admit(ctx, c, f, now, reachable_ms);
+    let max: u64 = match c.binding.peer.version == 6 {
+        true -> (a.limit as u64) -| 48,
+        false -> (a.limit as u64) -| 28
+    };
+    let n: u64 = f.size;
+    transition {
+        (a.status in Status::Ready) && n >= 14 && n <= 1514 -> receive(c, f, a.mac, n),
+        a.status in Status::Reduced -> Result { status: Status::Reduced, max_payload: max, .. },
+        _ -> Result { status: a.status, .. }
+    }
+}
+
+// Check link, scope and path before either transport sees an IP packet.
+// Neighbor confirmation and correlated PMTU feedback stop here.
+public machine admit(
+    ctx: @mutable Context,
+    c: @mutable Channel,
+    f: @|driver|::Frame,
+    now: u64,
+    reachable_ms: u64
+) -> Access {
+    let n: u64 = f.size;
+    let enabled: bool8 = active(c, now);
+    transition {
+        !enabled -> Access { status: Status::Inactive, .. },
+        n < 14 || n > 1514 -> Access { status: Status::Discarded, .. },
+        _ -> route(ctx, c, f, now, reachable_ms, n)
+    }
+
+    machine route(
+        ctx: @mutable Context,
+        c: @mutable Channel,
+        f: @|driver|::Frame,
+        now: u64,
+        reachable_ms: u64,
+        n: u64
+    ) -> Access
+        requires n >= 14 && n <= 1514
+    {
+        let b: Binding = c.binding;
+        let p: |mtu|::Path = path(ctx, b, now);
+        let limit: u16 = |mtu|::budget(@c.limits, p, now);
+        let peer: |ip|::IP = p.route.next_hop;
+        let confirmed: bool8 = limit != 0 && |neighbor|::receive(@mutable ctx.neighbors, b.link, peer, @f.bytes[..n], now, reachable_ms);
+        let mac: u64 = |neighbor|::usable(@ctx.neighbors, b.link, peer, now);
+        let allowed: bool8 = mac != 0 && |be|::word48(@f.bytes[..], 0) == b.link.mac && |be|::word48(@f.bytes[..], 6) == mac;
+        let v6: bool8 = b.peer.version == 6;
+        let kind: u16 = |be|::word(@f.bytes[..], 12);
+        let end: u64 = match {
+            v6 && kind == 0x86dd && n >= 54 && f.bytes[20] == 58 -> 54 + (|be|::word(@f.bytes[..], 18) as u64),
+            !v6 && kind == 0x0800 && n >= 34 && f.bytes[23] == 1 -> 14 + (|be|::word(@f.bytes[..], 16) as u64),
+            _ -> 0
+        };
+        transition {
+            limit == 0 -> Access { status: Status::NoRoute, .. },
+            confirmed -> Access { status: Status::Confirmed, .. },
+            !allowed -> Access { status: Status::Discarded, .. },
+            end >= 14 && end <= n -> feedback(c, p, @f.bytes[14..end], now),
+            _ -> Access { status: Status::Ready, mac: mac, limit: limit, .. }
+        }
+    }
+
+    machine feedback(
+        c: @mutable Channel,
+        p: |mtu|::Path,
+        bytes: @[u8],
+        now: u64
+    ) -> Access {
+        let status: |mtu|::Status = |mtu|::feedback(@mutable c.limits, p, bytes, now);
+        let limit: u16 = |mtu|::budget(@c.limits, p, now);
+        transition status in |mtu|::Status::Lowered {
+            true -> Access { status: Status::Reduced, limit: limit, .. },
+            false -> Access { status: Status::Discarded, .. }
+        }
+    }
+}
+
+machine receive(
+    c: @mutable Channel,
+    f: @|driver|::Frame,
+    mac: u64,
+    n: u64
+) -> Result
+    requires n >= 14 && n <= 1514
+{
+    let b: Binding = c.binding;
+    let v6: bool8 = b.peer.version == 6;
+    let ok: bool8 = match v6 {
+        true -> |udp|::decode6(f, endpoint6(mac, b.peer, b.remote_port), endpoint6(b.link.mac, b.link.local, b.local_port)),
+        false -> |udp|::decode(f, endpoint(mac, b.peer, b.remote_port), endpoint(b.link.mac, b.link.local, b.local_port))
+    };
+    let offset: u64 = match v6 {
+        true -> 62,
+        false -> 42
+    };
+    let length: u64 = match {
+        !ok -> 0,
+        v6 -> |be|::word(@f.bytes[..], 58) as u64,
+        _ -> |be|::word(@f.bytes[..], 38) as u64
+    };
+    transition {
+        ok && length >= 8 && offset <= n && length - 8 <= n - offset -> Result {
+                status: Status::Delivered,
+                offset: offset,
+                size: length - 8,
+                ..
+            },
+        _ -> Result { status: Status::Discarded, .. }
+    }
+}
