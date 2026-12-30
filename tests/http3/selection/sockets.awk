@@ -24,6 +24,6 @@
 }
 END {
     expected_udp = mode == "invalid" ? 0 : (mode == "success" ? 2 : 1)
-    expected_tcp = mode == "late" ? 1 : (mode == "http1" || mode == "silent" ? 2 : 0)
+    expected_tcp = (mode == "late" || mode == "offsite") ? 1 : (mode == "redirect" || mode == "http1" || mode == "silent" ? 2 : 0)
     if (count || tcp+0 != expected_tcp || udp+0 != expected_udp) exit 1
 }

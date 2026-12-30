@@ -3,7 +3,7 @@ SHELL := /bin/bash
 OMEGA ?= omega
 NGINX_BIN ?= nginx
 PYTHON ?= python3
-MODES ?= invalid success silent http1 noise stall untrusted late
+MODES ?= invalid success silent http1 redirect offsite noise stall untrusted late
 .PHONY: check peers trace
 
 check:
@@ -26,6 +26,7 @@ peers:
 	      printf 'Selection IPv%s %s\n' "$$family" "$$mode"; \
 	      cp "$$fixture/peer.conf" nginx.conf; printf active >public/page; \
 	      if [[ $$mode == http1 ]]; then sed -i 's/http2 on/http2 off/' nginx.conf; fi; \
+	      if [[ $$mode == redirect || $$mode == offsite ]]; then target=/next; if [[ $$mode == offsite ]]; then target=https://other.invalid/; fi; cp public/page public/next; sed -i "s|location = /page { root public; }|absolute_redirect off; location = /page { return 302 $$target; } location = /next { root public; }|" nginx.conf; fi; \
 	      if [[ $$mode == late ]]; then sed -i 's/root public;/root public; limit_rate 1024;/' nginx.conf; head -c 16384 /dev/zero >public/page; fi; \
 	      trust=leaf; if [[ $$mode == untrusted ]]; then trust=other; fi; \
 	      : >tcp.log; : >udp.log; \
@@ -39,7 +40,8 @@ peers:
 	      case $$mode in \
 	        silent|http1) grep -qx initial udp.log; version=2.0; if [[ $$mode == http1 ]]; then version=1.1; fi; \
 	          printf "HTTP/$$version fixture.test fixture.test:35462 GET /page -\n%.0s" 1 2 | diff -u - tcp.log;; \
-	        late) grep -qx initial udp.log; test "$$(wc -l <tcp.log)" = 1;; \
+	        redirect) printf 'HTTP/2.0 fixture.test fixture.test:35462 GET /%s -\n' page next | diff -u - tcp.log;; \
+	        offsite|late) grep -qx initial udp.log; test "$$(wc -l <tcp.log)" = 1;; \
 	        *) test ! -s tcp.log;; \
 	      esac; \
 	      case $$mode in \
