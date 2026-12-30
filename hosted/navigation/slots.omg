@@ -1,0 +1,194 @@
+// Own the four cached bodies. Policy decisions come from network_cache.
+use {network_hosted_http}/fetch.omg;
+use {network_url}/target.omg as url;
+use {network_cache}/cache.omg;
+use {omega}/language/core/collections/slice.omg;
+use model.omg;
+
+// Search may end one past the last slot. Replacement always retains a usable index.
+domain u64::SlotCursor requires self <= 4u64;
+domain u64::SlotIndex requires self < 4u64;
+
+machine invalidate(
+    session: @mutable |model|::Session,
+    cursor: u64
+)
+    requires cursor in SlotCursor
+    terminates by 4u64 - cursor
+{
+    match cursor < 4 {
+        true -> {
+            session.slots[cursor].entry.body = 0;
+        },
+        false -> {}
+    };
+    transition {
+        cursor == 4 -> {},
+        _ -> invalidate(session, cursor + 1)
+    }
+}
+
+// The session already pins the origin. Cache policy checks partition,
+// request eligibility and exact origin again before returning a body.
+machine find(
+    session: @|model|::Session,
+    target_url: @|url|::Target,
+    cursor: u64
+) -> u64
+    requires cursor in SlotCursor
+    terminates by 4u64 - cursor
+{
+    let path_length: u64 = target_url.path_length;
+    let found: bool8 = cursor < 4 && session.slots[cursor].entry.body != 0 && session.slots[cursor].entry.path_length == path_length && path_length <= 4096
+        && |slice|::bytes_equal(@session.slots[cursor].entry.path[..path_length], @target_url.path[..path_length]);
+    transition {
+        cursor == 4 || found -> cursor,
+        _ -> find(session, target_url, cursor + 1)
+    }
+}
+
+machine replace(
+    session: @|model|::Session,
+    cursor: u64,
+    best: u64
+) -> u64
+    requires cursor in SlotCursor
+    requires best in SlotIndex
+    terminates by 4u64 - cursor
+{
+    transition {
+        cursor == 4 -> best,
+        session.slots[cursor].entry.body == 0 -> cursor,
+        session.slots[cursor].recent < session.slots[best].recent -> replace(session, cursor + 1, cursor),
+        _ -> replace(session, cursor + 1, best)
+    }
+}
+
+machine lookup(
+    slot: @|model|::Slot,
+    target_url: @|url|::Target,
+    request: @|cache|::Request
+) -> |cache|::Decision {
+    let prior_length: u64 = slot.prior_length;
+    transition {
+        prior_length > 8192 -> |cache|::Decision { status: |cache|::INVALID, .. },
+        _ -> |cache|::lookup(@slot.entry, target_url, request, @slot.prior[..prior_length])
+    }
+}
+
+machine cached(
+    session: @mutable |model|::Session,
+    index: u64,
+    out: @mutable [u8],
+    page: @mutable |model|::Page,
+    validated: bool8
+) -> u8 {
+    let code: u8 = match index < 4 {
+        true -> {
+            session.slots[index].recent = session.serial;
+            read(@session.slots[index], out, page, validated)
+        },
+        false -> |model|::INVALID
+    };
+    code
+}
+
+machine read(
+    slot: @|model|::Slot,
+    out: @mutable [u8],
+    page: @mutable |model|::Page,
+    validated: bool8
+) -> u8 {
+    let copied: bool8 = |slice|::copy_bytes_range(@slot.bytes[..], out, 0, 0, slot.length);
+    page.length = slot.length;
+    page.status = 200;
+    page.media = slot.media;
+    page.hit = true;
+    page.validated = validated;
+    transition copied {
+        true -> |model|::OK,
+        false -> |model|::LIMIT
+    }
+}
+
+machine refresh(
+    slot: @mutable |model|::Slot,
+    target_url: @|url|::Target,
+    request: @|cache|::Request,
+    decision: @|cache|::Decision,
+    reply: @|cache|::Reply,
+    headers: @[u8]
+) -> bool8 {
+    let prior: u64 = slot.prior_length;
+    transition {
+        prior > 8192 -> false,
+        _ -> |cache|::revalidate(@mutable slot.entry, target_url, request, @slot.prior[..prior], decision, reply, headers)
+    }
+}
+
+machine save(
+    session: @mutable |model|::Session,
+    target_url: @|url|::Target,
+    request: @|cache|::Request,
+    received_at: u64,
+    fields: @|fetch|::Fields,
+    page: @|model|::Page,
+    out: @[u8]
+) {
+    let request_length: u64 = fields.request.length;
+    let response_length: u64 = fields.response.length;
+    match !request.no_store && request_length <= 8192 && response_length <= 8192 && page.length <= 65536 && session.serial < 0xffffffffffffffff {
+        true -> {
+            let reply: |cache|::Reply = |cache|::Reply {
+                status: 200,
+                sent: request.now,
+                received: received_at,
+                body: session.serial
+            };
+            mutable candidate: |cache|::Entry;
+            let saved: bool8 = |cache|::store(
+                @mutable candidate,
+                target_url,
+                request,
+                @fields.request.bytes[..request_length],
+                @reply,
+                @fields.response.bytes[..response_length]
+            );
+            let index: u64 = replace(session, 0, 0);
+            match saved && candidate.key.count == 0 && index < 4 {
+                true -> {
+                    install(@mutable session.slots[index], candidate, @fields.request.bytes[..request_length], page, out);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine install(
+    slot: @mutable |model|::Slot,
+    candidate: |cache|::Entry,
+    fields: @[u8],
+    page: @|model|::Page,
+    out: @[u8]
+) {
+    slot.entry.body = 0;
+    let copied: bool8 = |slice|::copy_bytes_range(out, @mutable slot.bytes[..], 0, 0, page.length) && |slice|::copy_bytes_range(
+        fields,
+        @mutable slot.prior[..],
+        0,
+        0,
+        fields.length
+    );
+    match copied {
+        true -> {
+            slot.length = page.length;
+            slot.prior_length = fields.length;
+            slot.media = page.media;
+            slot.recent = candidate.body;
+            slot.entry = candidate;
+        },
+        false -> {}
+    };
+}
