@@ -90,10 +90,12 @@ package smoke tap:
 	        listening) export LISTENING=1;;
 	        *) echo 'Use GUEST=sharing or GUEST=listening for tap' >&2; exit 1;;
 	    esac
-	    if test "$(IP_VERSION)" = 6; then
-	        export IP6TABLES="$${IP6TABLES:-ip6tables}"
-	        command -v "$$IP6TABLES" >/dev/null
-	    else command -v iptables >/dev/null
+	    if test "$$LISTENING" = 0; then
+	        if test "$(IP_VERSION)" = 6; then
+	            export IP6TABLES="$${IP6TABLES:-ip6tables}"
+	            command -v "$$IP6TABLES" >/dev/null
+	        else command -v iptables >/dev/null
+	        fi
 	    fi
 	    export IP_VERSION="$(IP_VERSION)"
 	fi

@@ -10,7 +10,7 @@ include $(NETWORK)/examples/listening/peer.mk
 run:
 	@case "$${IP_VERSION:-4}" in
 	    4) export IP_VERSION=4;;
-	    6) export IP_VERSION=6; test -n "$$IP6TABLES";;
+	    6) export IP_VERSION=6;;
 	    *) exit 1;;
 	esac
 	test -s esp/EFI/BOOT/BOOTX64.EFI
@@ -49,7 +49,7 @@ run:
 	    ip -6 addr add "$$peer/64" nodad dev guest-tap
 	    if test "$$MODE" = conflict; then ip -6 addr add "$$guest_address/64" nodad dev guest-tap; fi
 	    service=(--dhcp-range=2001:db8:1::,ra-only,64,1h --enable-ra)
-	    firewall="$$IP6TABLES"
+	    firewall="$${IP6TABLES:-ip6tables}"
 	else
 	    peer=10.0.2.2
 	    guest_address=10.0.2.15
