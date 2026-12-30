@@ -7,6 +7,7 @@ PACKAGES = core/internet protocols/ethernet protocols/arp protocols/ipv4 protoco
            simulation/link tools/inspect
 PACKAGES += stack/reassembly
 PACKAGES += protocols/ndp stack/neighbor
+PACKAGES += stack/routing
 INTEGRATION = integrations/cathedral tests/replay
 CHECKS = $(addprefix check-,$(PACKAGES) $(INTEGRATION))
 .PHONY: test integration verify inspect loopback bench format-check $(CHECKS)
