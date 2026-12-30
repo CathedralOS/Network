@@ -6,6 +6,7 @@ PACKAGES = core/internet protocols/ethernet protocols/arp protocols/ipv4 protoco
            capture/pcap capture/pcapng analysis/packet analysis/query analysis/dns analysis/tcp analysis/http \
            simulation/link tools/inspect
 PACKAGES += stack/reassembly
+PACKAGES += clients/hsts
 PACKAGES += protocols/ndp stack/neighbor
 PACKAGES += analysis/conversations
 PACKAGES += clients/cookies
