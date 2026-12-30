@@ -1,0 +1,162 @@
+// One origin, one numeric peer and one trust store. The caller can satisfy
+// a slot locally before the first socket or between two wire requests.
+// Native handles never leave this package.
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/authority/time_authority.omg as clock;
+use {network_http}/request_fields.omg;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use batch.omg;
+use pool.omg;
+use headers.omg;
+use model.omg;
+use pinning.omg;
+use provider.omg;
+use request.omg;
+
+// Prepare one job and its policy at index zero, setting send only
+// for a miss or a validation. Completion receives the original request
+// fields separately from the response in policies[0].response_fields.
+public data Request {
+    now: u64;
+    send: bool8;
+    validator: |request_fields|::Condition;
+    jobs: [|model|::Job; 1];
+    policies: [|model|::JobPolicy; 1];
+    sent_fields: |model|::Block;
+}
+
+public trait Policy<State, Context, Slot> {
+    machine prepare(
+        state: @mutable State,
+        context: @mutable Context,
+        grant: @[u8],
+        ca: @[u8],
+        slot: @mutable Slot,
+        request: @mutable Request
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution;
+
+    machine complete(
+        state: @mutable State,
+        context: @mutable Context,
+        slots: @mutable [Slot],
+        slot_index: u64,
+        request: @mutable Request
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution;
+}
+
+// A local hit needs neither native TLS state nor a readable CA file.
+// Once a miss starts the session, all later misses share its total timer.
+public machine run<State, Context, Slot, const Driver: Policy<State, Context, Slot>>(
+    route: |pinning|::Destination,
+    grant: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    state: @mutable State,
+    context: @mutable Context,
+    slots: @mutable [Slot]
+) -> u8
+    blocks?
+    terminates?
+    reaches |clock|::ClockObservation + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable group: |batch|::Group;
+    mutable anchors: [u8; 4096];
+    let deadline: u64 = |provider|::Streaming::monotonic() +| ((timeout_ms as u64) * 1000);
+    let allowed: bool8 = route in |pinning|::Destination::Pinned && |pinning|::allowed(route, grant) && |request|::granted(grant, grant) && timeout_ms > 0
+        && timeout_ms <= 5000 && slots.length > 0 && slots.length <= 8 && |request|::prepare_trust(ca, @mutable anchors);
+    let outcome: u8 = match allowed {
+        false -> |model|::REFUSED,
+        true -> visit::<State,
+        Context, Slot, Driver>(@mutable group, route, grant, ca, @anchors, deadline, state, context, slots, 0)
+    };
+    |batch|::close(@group);
+    outcome
+}
+
+machine visit<State, Context, Slot, const Driver: Policy<State, Context, Slot>>(
+    group: @mutable |batch|::Group,
+    route: |pinning|::Destination,
+    grant: @[u8],
+    ca: @[u8],
+    anchors: @[u8; 4096],
+    deadline: u64,
+    state: @mutable State,
+    context: @mutable Context,
+    slots: @mutable [Slot],
+    slot_index: u64
+) -> u8
+    terminates?
+{
+    mutable current: Request;
+    current.now = |pool|::now();
+    let status: u8 = match {
+        slot_index >= slots.length || slot_index >= 8 -> |model|::REFUSED,
+        deadline <= |provider|::Streaming::monotonic() -> |model|::TOTAL_TIMEOUT,
+        !Driver::prepare(state, context, grant, ca, @mutable slots[slot_index], @mutable current) -> |model|::CANCELLED,
+        !current.send -> |model|::OK,
+        !|batch|::valid(@current.policies[..], 0) || !|request_fields|::valid_condition(@current.validator) || (current.validator.value.length > 0 && current.policies[0].cookie_length > 0) ->
+            |model|::REFUSED,
+        _ -> {
+            let transport: u8 = exchange(group, route, grant, anchors, deadline, @mutable current);
+            current.now = |pool|::now();
+            match {
+                transport != |model|::OK -> transport,
+                deadline <= |provider|::Streaming::monotonic() -> |model|::TOTAL_TIMEOUT,
+                !Driver::complete(state, context, slots, slot_index, @mutable current) -> |model|::CANCELLED,
+                _ -> |model|::OK
+            }
+        }
+    };
+    let expired: bool8 = deadline <= |provider|::Streaming::monotonic();
+    transition {
+        status != |model|::OK -> status,
+        expired -> |model|::TOTAL_TIMEOUT,
+        slot_index >= 7 || slot_index +| 1 >= slots.length -> status,
+        _ -> visit::<State,
+        Context, Slot, Driver>(group, route, grant, ca, anchors, deadline, state, context, slots, slot_index + 1)
+    }
+}
+
+machine exchange(
+    group: @mutable |batch|::Group,
+    route: |pinning|::Destination,
+    grant: @[u8],
+    anchors: @[u8; 4096],
+    deadline: u64,
+    current: @mutable Request
+) -> u8
+    terminates?
+{
+    let left: u64 = deadline -| |provider|::Streaming::monotonic();
+    let started: u8 = match {
+        left == 0 || left > 5000000 -> |model|::TOTAL_TIMEOUT,
+        group.context != 0 -> |model|::OK,
+        _ -> |batch|::open(group, route, anchors, ((left +| 999) / 1000) as u32)
+    };
+    let result: u8 = match {
+        started != |model|::OK -> started,
+        deadline <= |provider|::Streaming::monotonic() || |provider|::Async::cancelled(group.token) != 0 -> |model|::TOTAL_TIMEOUT,
+        _ -> {
+            mutable fresh: |batch|::Pending;
+            fresh.retain = true;
+            fresh.condition = current.validator;
+            group.pending[0] = move fresh;
+            |batch|::submit(group, grant, @mutable current.jobs[..], @mutable current.policies[..], 0);
+            |batch|::drive(group, @mutable current.jobs[..], @mutable current.policies[..]);
+            let message: u64 = group.pending[0].message;
+            let status: u8 = match {
+                deadline <= |provider|::Streaming::monotonic() || |provider|::Async::cancelled(group.token) != 0 -> |model|::TOTAL_TIMEOUT,
+                current.jobs[0].response.outcome != |model|::OK -> current.jobs[0].response.outcome,
+                message == 0 || !|headers|::collect(|provider|::Provider::request_headers(message), @mutable current.sent_fields) -> |model|::LIMIT,
+                _ -> |model|::OK
+            };
+            |provider|::unref(message);
+            group.pending[0].message = 0;
+            status
+        }
+    };
+    result
+}
