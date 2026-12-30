@@ -291,6 +291,11 @@ compare:
 include tests/differential/quic.mk
 compare: quic
 
+.PHONY: quic-flight
+compare: quic-flight
+quic-flight:
+	$(MAKE) -s -f tests/differential/quic-flight.mk check
+
 include tests/differential/clock.mk
 compare: clocks
 
@@ -366,6 +371,12 @@ include tests/differential/event-capture.mk
 include tests/differential/flow-capture.mk
 include tests/differential/exchange-capture.mk
 include tests/differential/dns-exchanges.mk
+
+.PHONY: dns-fallback
+compare: dns-fallback
+dns-fallback:
+	$(MAKE) -s -f tests/differential/dns-fallback/Makefile check
+
 include tests/differential/udp-exchanges.mk
 compare: names
 compare: metadata

@@ -4,6 +4,9 @@
 
 Use `--decode NAME PORT` to decode one protocol across matching conversations before filtering. The [event adapters](../views/events/README.md) track each sender and emit a row for each completed event. Run commands from the Network root.
 
+For UDP, see [QUIC connection attempts](quic.md) and
+[DNS questions and response times](statistics.md#dns-questions-and-response-times).
+
 Use [`--tcp` or `--decode tcp PORT`](tcp.md#tcp-segments-across-conversations)
 for ACKs and receive windows in capture order. Payload replay cannot
 recover original segment order, repeated bytes or ACK-only packets.

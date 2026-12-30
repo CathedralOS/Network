@@ -27,3 +27,38 @@ not trigger this decoder. The contract limits evidence to 16 fields and
 the walker attempts up to eight packets. Exhaustion reports limit.
 
 Run `make check-analysis/quic` and [the independent comparison](../../tests/differential/#quic-long-headers).
+
+## Follow connection attempts
+
+Use [connection.omg](connection.omg) with one zeroed `History` per UDP
+conversation. Keep the same section, interface, address pair, ports,
+VLAN scope and timestamp resolution throughout that history.
+
+1. Parse a long header with `wire.read(bytes, declared)` at the current
+   UDP payload offset. Use the remaining declared payload length.
+2. Pass the same slice and complete header to
+   `observe(@mutable history, next_connection, origin, from_client, header, bytes)`.
+   Assign the client direction from the known service port. Skip ambiguous
+   directions. Use one-based packet and header numbers in `Origin`.
+3. A `Linked` finding carries the original packet and ordinal. Increment
+   the capture-wide `next_connection` only when both match the current
+   origin. Retain this counter across flows. Connection zero is valid.
+4. Advance by the complete header's packet extent. Stop on a short
+   header, invalid length or unknown version. The
+   [capture adapter](../../tools/inspect/views/events/quic.omg)
+   limits work to eight long headers per datagram.
+
+A client Initial opens an attempt keyed by version and the complete
+client source ID. Both IDs must contain 1–20 bytes. A server Initial
+sets the peer ID. A Retry before any other response must supply a new
+source ID, and a subsequent client Initial must use that destination
+before a server Initial can bind. A server Handshake needs the observed
+server ID. Version Negotiation can match a unique swap of the opening IDs
+across all versions, ending that attempt. These are unverified wire
+observations. Exact ID reuse may be indistinguishable from continuation.
+
+The first eight attempts fit in the history. A ninth distinct attempt
+makes subsequent correlation unavailable for that flow. This avoids
+claiming unique IDs after losing evidence. IDs remain in live state.
+Returned findings expose packet references and timing only.
+See [inspection examples and limitations](../../tools/inspect/guides/quic.md).

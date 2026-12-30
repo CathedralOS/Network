@@ -1,3 +1,5 @@
+use fallback.omg;
+use {network_dns_observe}/timeline.omg;
 use age.omg;
 use answers.omg;
 use connect.omg;
@@ -210,4 +212,150 @@ machine answer_sections()
     check(table.aliases_only == 1 && table.count == 0);
     check(!|answers|::unicast(|packet|::Endpoint { low: 0xe00000fb,.. }, 4));
     check(!|answers|::unicast(|packet|::Endpoint { high: 0xff02000000000000, low: 0xfb,.. }, 6));
+}
+
+// TCP uses both a new client port and a new transaction ID. Preserve
+// sender-local message coordinates for split and coalesced controls.
+machine truncated_reply(
+    table: @mutable |fallback|::Table,
+    packet_number: u64,
+    capture: |record|::Record,
+    selected: bool8
+) {
+    mutable report: |packet|::Report;
+    report.status = |packet|::OK;
+    report.transport.version = 4;
+    report.transport.protocol = 17;
+    report.transport.declared = 27;
+    report.transport.captured = 27;
+    report.transport.destination = |packet|::Endpoint { low: 0xc0000201, port: 50000, .. };
+    report.transport.source = |packet|::Endpoint { low: 0xc0000235, port: 53, .. };
+    let reply: [u8; 19] = [0, 5, 131, 128, 0, 1, 0, 0, 0, 0, 0, 0, 1, 65, 0, 0, 1, 0, 1];
+    let timing: |timeline|::Result = |timeline|::Result {
+        finding: |dns|::Finding {
+            status: |dns|::MATCHED,
+            packet: packet_number,
+            request: packet_number -| 1,
+            ..
+        },
+        has_delta: true,
+        delta: 2,
+        ..
+    };
+    |fallback|::datagram(table, capture, @report, timing, @reply[..], selected);
+}
+
+machine retry(
+    table: @mutable |fallback|::Table,
+    capture: |record|::Record,
+    vlan: u64,
+    server: u64
+) {
+    mutable report: |packet|::Report;
+    report.vlan_stack = vlan;
+    report.transport.version = 4;
+    report.transport.protocol = 6;
+    report.transport.source = |packet|::Endpoint { low: 0xc0000201, port: 50001, .. };
+    report.transport.destination = |packet|::Endpoint { low: server, port: 53, .. };
+    let query: [u8; 19] = [0, 8, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 97, 0, 0, 1, 0, 1];
+    let timing: |timeline|::Result = |timeline|::Result {
+        finding: |dns|::Finding { status: |dns|::QUERY, packet: 10, query_slot: 4, .. },
+        ..
+    };
+    |fallback|::message(table, capture, @report, 9, |fallback|::Control { start: 8, packet: 10, number: 4 }, timing, @query[..], true);
+}
+
+machine retry_reply(
+    table: @mutable |fallback|::Table,
+    stream: u64,
+    slot: u8
+) {
+    mutable report: |packet|::Report;
+    report.transport.version = 4;
+    report.transport.protocol = 6;
+    report.transport.destination = |packet|::Endpoint { low: 0xc0000201, port: 50001, .. };
+    report.transport.source = |packet|::Endpoint { low: 0xc0000235, port: 53, .. };
+    let reply: [u8; 19] = [0, 8, 129, 131, 0, 1, 0, 0, 0, 0, 0, 0, 1, 65, 0, 0, 1, 0, 1];
+    let timing: |timeline|::Result = |timeline|::Result {
+        finding: |dns|::Finding {
+            status: |dns|::MATCHED,
+            packet: 14,
+            request: 10,
+            query_slot: slot,
+            ..
+        },
+        has_delta: true,
+        delta: 5,
+        ..
+    };
+    |fallback|::message(table, clock(17, 131), @report, stream, |fallback|::Control { start: 12, packet: 14, number: 3 }, timing, @reply[..], true);
+}
+
+machine transport_retry()
+    satisfies JoinTests::run
+{
+    mutable table: |fallback|::Table;
+    truncated_reply(@mutable table, 4, clock(9, 131), true);
+    retry(@mutable table, clock(12, 131), 7, 0xc0000235);
+    retry(@mutable table, clock(12, 131), 0, 0xc0000236);
+    mutable other: |record|::Record = clock(12, 131);
+    other.interface_id = 1;
+    retry(@mutable table, other, 0, 0xc0000235);
+    check(table.rows[0].evidence.status == |fallback|::Status::NoRetry);
+    retry(@mutable table, clock(12, 131), 0, 0xc0000235);
+    retry_reply(@mutable table, 8, 4);
+    retry_reply(@mutable table, 9, 5);
+    check(table.rows[0].evidence.status == |fallback|::Status::NoReply);
+    retry_reply(@mutable table, 9, 4);
+    let evidence: |fallback|::Evidence = table.rows[0].evidence;
+    check(evidence.status == |fallback|::Status::Answered && evidence.rcode == 3 && evidence.answers == 0);
+    check(evidence.udp_request == 3 && evidence.truncated == 4 && evidence.udp_id == 5 && evidence.tcp_id == 8 && evidence.stream == 9);
+    check(evidence.query.start == 8 && evidence.query.packet == 10 && evidence.query.number == 4);
+    check(evidence.reply.start == 12 && evidence.reply.packet == 14 && evidence.reply.number == 3);
+    check(evidence.udp_ticks == 2 && evidence.retry_ticks == 3 && evidence.tcp_ticks == 5 && evidence.tcp_timed && evidence.elapsed_ticks == 10);
+}
+
+machine transport_clocks()
+    satisfies JoinTests::run
+{
+    mutable table: |fallback|::Table;
+    truncated_reply(@mutable table, 2, clock(9, 131), true);
+    retry(@mutable table, clock(249, 131), 0, 0xc0000235);
+    check(table.rows[0].evidence.status == |fallback|::Status::Late);
+    truncated_reply(@mutable table, 4, clock(10, 131), true);
+    retry(@mutable table, clock(249, 131), 0, 0xc0000235);
+    check(table.rows[1].evidence.status == |fallback|::Status::NoReply && table.rows[1].evidence.retry_ticks == 239);
+    truncated_reply(@mutable table, 6, clock(12, 131), true);
+    retry(@mutable table, clock(11, 131), 0, 0xc0000235);
+    check(table.rows[2].evidence.status == |fallback|::Status::Backward);
+    truncated_reply(@mutable table, 7, clock(2, 255), true);
+    retry(@mutable table, clock(0xffffffffffffffff, 255), 0, 0xc0000235);
+    check(table.rows[3].evidence.status == |fallback|::Status::NoReply);
+}
+
+machine transport_ambiguity()
+    satisfies JoinTests::run
+{
+    mutable table: |fallback|::Table;
+    truncated_reply(@mutable table, 2, clock(9, 3), false);
+    truncated_reply(@mutable table, 4, clock(10, 3), true);
+    retry(@mutable table, clock(10, 3), 0, 0xc0000235);
+    check(table.rows[0].evidence.status == |fallback|::Status::AmbiguousRetry && !table.rows[0].selected);
+    check(table.rows[1].evidence.status == |fallback|::Status::AmbiguousRetry && table.rows[1].selected);
+    check(table.rows[1].evidence.query.packet == 0);
+    table.count = |fallback|::CAPACITY;
+    truncated_reply(@mutable table, 6, clock(11, 3), true);
+    check(table.omitted == 1);
+}
+
+machine unpaired_competitor()
+    satisfies JoinTests::run
+{
+    mutable table: |fallback|::Table;
+    truncated_reply(@mutable table, 2, clock(100, 3), false);
+    table.rows[0].evidence.status = |fallback|::Status::AmbiguousUdp;
+    truncated_reply(@mutable table, 4, clock(200, 3), true);
+    retry(@mutable table, clock(201, 3), 0, 0xc0000235);
+    check(table.rows[0].evidence.status == |fallback|::Status::AmbiguousUdp);
+    check(table.rows[1].evidence.status == |fallback|::Status::AmbiguousRetry && table.rows[1].evidence.query.packet == 0);
 }

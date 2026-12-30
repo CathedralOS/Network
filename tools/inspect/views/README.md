@@ -15,6 +15,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--interval SECONDS --sum FIELD,...` | [Read numeric occurrences](../../../analysis/query/numbers.omg) | [Render shared measures](measures.omg) on [each clock](../../../analysis/statistics/measures.omg) |
 | Event `--capture` or `--capture-names` | [The event reader](events/stream.omg) asks for metadata as well as packets | [Forward selected records](events/capture.omg) with the ordinary [subset policy](capture.omg) |
 | Event `--capture-flows` | [Mark matching conversation slots](events/flows.omg) | [Verify reads](../file_checks.omg) before replay through the same [capture writer](events/capture.omg) |
+| `--dns --fallback` | [Observe UDP and framed TCP messages](events/dns_fallback.omg) | [Retain candidates](../../../analysis/joins/fallback.omg) and [render packet links](dns_fallback_report.omg) |
 | `--dns --capture-exchanges` | [Identify packets and their DNS clock](udp_capture.omg) | [Correlate unicast DNS](dns.omg) and [retain the unique pair](dns_exchanges.omg) |
 | `--decode mqtt PORT --capture-exchanges` or `--decode mqtt5 PORT --capture-exchanges` | [Pair controls per connection](events/mqtt.omg) | [Link earlier stages and replay the selected ranges](exchange_ranges.omg) |
 | `--decode dns PORT --capture-exchanges` | [Read framed DNS messages](events/dns.omg) | [Select both sides of each unique match](dns_exchanges.omg) |

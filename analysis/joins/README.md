@@ -5,6 +5,34 @@ capture file. Use `network_joins` for an already decoded packet stream.
 The package reads slices and capture metadata. The caller owns storage,
 packet order and the decision to publish a result.
 
+## Follow DNS across transports
+
+Use [fallback.omg](fallback.omg) for UDP truncation followed by DNS over
+TCP. The [CLI guide](../../tools/inspect/guides/dns.md#follow-a-truncated-udp-answer)
+shows a complete example.
+
+1. Keep a zero-initialized `fallback.Table` for the capture. Correlate UDP
+   on each interface with [the DNS timeline](../dns/timeline.omg). Call
+   `datagram` with the result, packet report, clock, payload and display
+   selection. Every identifiable response with TC set needs to reach
+   the table, including those hidden by a display predicate.
+2. For each full DNS over TCP message, call `message` with its own
+   [connection timeline](../streams/dns_timeline.omg), the frame report
+   and an independent validity check of the DNS bytes. Use the same
+   stream number for both directions. Supply the first and last packets
+   of the framed message and its one-based ordinal within that sender.
+3. Read each selected row's `evidence` after the capture ends. The
+   `Status` and `Evidence` tags are numbered. The transient DNS query slot
+   stays local to the candidate. It disambiguates coalesced questions
+   that share the same completion packet. Names are retained internally
+   for case-insensitive comparison only.
+
+The table holds at most 256 TC responses. A nonzero `omitted` count
+invalidates the report. Respect losses reported by either transport's
+own tracker as well. A recognized reply can have a negative DNS result.
+A correlation indicates an observed sequence. It cannot establish
+why an application opened a connection.
+
 ## Follow a connection
 
 1. Number every record from 1 in capture order. Obtain its

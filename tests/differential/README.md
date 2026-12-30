@@ -459,6 +459,13 @@ payload, including when more than one segment supplied the message.
 [Capture checks](../benchmarks/capture/Makefile) exercise fields larger
 than the line buffer on a 4 MiB stack.
 
+## DNS fallback after truncation
+
+Run `make -f tests/differential/Makefile dns-fallback`. The
+[guest samples and comparison](dns-fallback/README.md) cover a split
+TCP answer with TC still set, no response, partial framing, incomplete
+and competing UDP observations, ID changes and exact delays.
+
 ## From a DNS answer to a connection
 
 Run `make -f tests/differential/Makefile joins` after `make inspect`.
@@ -752,6 +759,27 @@ only this exchange on loopback. Run `gtlsclient --exit-on-all-streams-close
 -v v1 127.0.0.1 443 https://127.0.0.1/index.html` and repeat with v2.
 IDs, sizes and packet grouping can change. Regenerate the independent
 observations and verify offsets before updating the fixture.
+
+### QUIC connection attempts
+
+Run `make inspect && make -f tests/differential/Makefile quic-flight`.
+The [fixture](quic-flight.pcap.gz) holds 87 packets and zero reported
+capture drops from the [DNS over QUIC lab in #354](https://github.com/CathedralOS/Network/pull/354).
+The Omega test client and synthetic peer used ephemeral credentials in
+an isolated network namespace. Capture was restricted to loopback and
+UDP ports 18853–18855. This trace contains no kdig traffic. Port 18853
+exercises both address families, 18854 uses an incompatible ALPN and
+18855 has a silent peer. The peer setup establishes those conditions.
+Visible headers alone cannot prove why a connection stopped.
+
+The [comparison](quic-flight.mk) disables QUIC in TShark, passes UDP
+bytes, frame times and conversation IDs to a separate [header reader](quic-flight.awk)
+and compares all 96 clear long headers across both fixtures. It checks
+version-specific packet types, per-datagram byte offsets, attempt numbers
+and timing in microseconds. Eight conflicting server IDs remain unlinked.
+Additional checks exercise latency groups, interval totals, filtered
+capture output, malformed observations and exhausted history under a
+4 MiB stack. No keys or decryption are required.
 
 ## Latency distributions
 

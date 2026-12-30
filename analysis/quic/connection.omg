@@ -1,0 +1,278 @@
+// Passive first-flight correlation within a single UDP conversation.
+// The decoder never examines protected bytes. IDs stay in per-flow state.
+// Repeated Initials are observations, not a claim of retransmission.
+use {network_quic}/wire.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const CAPACITY: u64 = 8;
+
+public data Status [copy] {
+    # 1 case Linked;
+    # 2 case Unmatched;
+    # 3 case Ambiguous;
+    # 4 case Conflict;
+    # 5 case NoIdentifier;
+    # 6 case Limit;
+    # 7 case Invalid;
+}
+
+public data Origin [copy] {
+    # 1 packet: u64;
+    # 2 ordinal: u64;
+    # 3 timed: bool8;
+    # 4 ticks: u64;
+}
+
+public data Finding [copy] {
+    # 1 status: Status;
+    # 2 connection: u64;
+    # 3 initial: Origin;
+    # 4 response: u64;
+    # 5 handshake: u64;
+    # 6 retry: u64;
+    # 7 continued: bool8;
+    # 8 first_response: bool8;
+    # 9 first_handshake: bool8;
+    # 10 timed: bool8;
+    # 11 delta: u64;
+    # 12 backward: bool8;
+}
+
+data Identifier [copy] {
+    bytes: [u8; 20];
+    length: u64;
+}
+
+data Attempt {
+    number: u64;
+    version: u32;
+    origin: Origin;
+    client: Identifier;
+    target: Identifier;
+    retry_source: Identifier;
+    server: Identifier;
+    response: u64;
+    handshake: u64;
+    retry: u64;
+    followed_retry: bool8;
+    negotiated: bool8;
+}
+
+public data History {
+    attempts: [Attempt; CAPACITY];
+    used: u64;
+    limited: bool8;
+}
+
+machine equal(
+    stored: @Identifier,
+    observed: @[u8]
+) -> bool8 {
+    let length: u64 = stored.length;
+    transition {
+        length == 0 || length > 20 || length != observed.length -> false,
+        _ -> |slice|::bytes_equal(@stored.bytes[..length], observed)
+    }
+}
+
+machine remember(
+    stored: @mutable Identifier,
+    observed: @[u8]
+) {
+    match observed.length > 0 && observed.length <= 20 && |slice|::copy_bytes_range(observed, @mutable stored.bytes[..], 0, 0, observed.length) {
+        true -> {
+            stored.length = observed.length;
+        },
+        false -> {}
+    };
+}
+
+// The caller owns the zero-based, capture-wide numbering. Advance
+// next_connection only for a linked opening (initial == current origin).
+public machine observe(
+    history: @mutable History,
+    next_connection: u64,
+    origin: Origin,
+    from_client: bool8,
+    header: |wire|::Packet,
+    bytes: @[u8]
+) -> Finding {
+    let destination_end: u64 = 6 +| header.destination;
+    let source_start: u64 = destination_end +| 1;
+    let end: u64 = source_start +| header.source;
+    let finding: Finding = match {
+        origin.packet == 0 || origin.ordinal == 0 || header.status != |wire|::Status::Complete || header.extent > bytes.length ->
+            Finding { status: Status::Invalid, .. },
+        header.destination == 0 || header.source == 0 || header.destination > 20 || header.source > 20 -> Finding { status: Status::NoIdentifier, .. },
+        end != header.ids_end || end > header.extent || end > bytes.length || source_start > end || destination_end < 6 || destination_end >= bytes.length ->
+            Finding { status: Status::Invalid, .. },
+        history.limited -> Finding { status: Status::Limit, .. },
+        _ -> associate(history, next_connection, origin, from_client, header, @bytes[6..destination_end], @bytes[source_start..end])
+    };
+    finding
+}
+
+machine associate(
+    history: @mutable History,
+    next_connection: u64,
+    origin: Origin,
+    client: bool8,
+    header: |wire|::Packet,
+    destination: @[u8],
+    source: @[u8]
+) -> Finding {
+    let candidate: u64 = search(history, header.version, client, destination, source, 0, 0);
+    let slot: u64 = history.used;
+    let result: Finding = match {
+        candidate > CAPACITY -> Finding { status: Status::Ambiguous, .. },
+        candidate > 0 && candidate <= CAPACITY -> advance(@mutable history.attempts[candidate - 1], origin, client, header.kind, destination, source),
+        !client || header.kind != |wire|::INITIAL -> Finding { status: Status::Unmatched, .. },
+        slot >= CAPACITY -> {
+            history.limited = true;
+            Finding { status: Status::Limit, .. }
+        },
+        _ -> {
+            let attempt: @mutable Attempt = @mutable history.attempts[slot];
+            attempt.number = next_connection;
+            attempt.version = header.version;
+            attempt.origin = origin;
+            remember(@mutable attempt.client, source);
+            remember(@mutable attempt.target, destination);
+            history.used = slot + 1;
+            Finding {
+                status: Status::Linked,
+                connection: next_connection,
+                initial: origin,
+                ..
+            }
+        }
+    };
+    result
+}
+
+// The initiator's SCID is stable across the observed initial flight.
+// A Version Negotiation response swaps both IDs and has no version to
+// disambiguate multiple attempts on the same identifiers.
+machine search(
+    history: @History,
+    version: u32,
+    client: bool8,
+    destination: @[u8],
+    source: @[u8],
+    slot: u64,
+    prior: u64
+) -> u64
+    terminates by CAPACITY -| slot
+{
+    let same: bool8 = match {
+        slot >= history.used || slot >= CAPACITY -> false,
+        version == 0 -> !client && equal(@history.attempts[slot].client, destination) && equal(@history.attempts[slot].target, source),
+        history.attempts[slot].version != version -> false,
+        client -> equal(@history.attempts[slot].client, source),
+        _ -> equal(@history.attempts[slot].client, destination)
+    };
+    transition {
+        slot >= history.used || slot >= CAPACITY -> prior,
+        same && prior != 0 -> CAPACITY + 1,
+        same -> search(history, version, client, destination, source, slot + 1, slot + 1),
+        _ -> search(history, version, client, destination, source, slot + 1, prior)
+    }
+}
+
+machine advance(
+    attempt: @mutable Attempt,
+    origin: Origin,
+    client: bool8,
+    kind: u8,
+    destination: @[u8],
+    source: @[u8]
+) -> Finding {
+    let accepted: bool8 = match {
+        attempt.negotiated -> false,
+        client -> sent(attempt, kind, destination),
+        _ -> received(attempt, kind, source, origin.packet)
+    };
+    mutable result: Finding = Finding { status: Status::Conflict, .. };
+    match accepted {
+        true -> {
+            result.status = Status::Linked;
+            result.connection = attempt.number;
+            result.initial = attempt.origin;
+            result.continued = client && kind == |wire|::INITIAL;
+            result.first_response = !client && attempt.response == 0;
+            result.first_handshake = !client && kind == |wire|::HANDSHAKE && attempt.handshake == 0;
+            match result.first_response {
+                true -> {
+                    attempt.response = origin.packet;
+                },
+                false -> {}
+            };
+            match result.first_handshake {
+                true -> {
+                    attempt.handshake = origin.packet;
+                },
+                false -> {}
+            };
+            result.response = attempt.response;
+            result.handshake = attempt.handshake;
+            result.retry = attempt.retry;
+            let timed: bool8 = origin.timed && attempt.origin.timed;
+            result.backward = timed && origin.ticks < attempt.origin.ticks;
+            result.timed = timed && !result.backward;
+            result.delta = origin.ticks -| attempt.origin.ticks;
+        },
+        false -> {}
+    };
+    result
+}
+
+machine sent(
+    attempt: @mutable Attempt,
+    kind: u8,
+    destination: @[u8]
+) -> bool8 {
+    let accepted: bool8 = match {
+        kind == |wire|::HANDSHAKE -> equal(@attempt.server, destination),
+        kind != |wire|::INITIAL && kind != |wire|::EARLY -> false,
+        equal(@attempt.server, destination) -> true,
+        attempt.retry == 0 -> equal(@attempt.target, destination),
+        !equal(@attempt.retry_source, destination) -> false,
+        _ -> {
+            match kind == |wire|::INITIAL {
+                true -> {
+                    attempt.followed_retry = true;
+                },
+                false -> {}
+            };
+            true
+        }
+    };
+    accepted
+}
+
+machine received(
+    attempt: @mutable Attempt,
+    kind: u8,
+    source: @[u8],
+    packet: u64
+) -> bool8 {
+    let accepted: bool8 = match {
+        kind == |wire|::NEGOTIATION && attempt.response == 0 -> {
+            attempt.negotiated = true;
+            true
+        },
+        kind == |wire|::RETRY && attempt.response == 0 && !equal(@attempt.target, source) -> {
+            attempt.retry = packet;
+            remember(@mutable attempt.retry_source, source);
+            true
+        },
+        kind == |wire|::HANDSHAKE -> equal(@attempt.server, source),
+        kind != |wire|::INITIAL || (attempt.retry != 0 && !attempt.followed_retry) -> false,
+        attempt.server.length != 0 -> equal(@attempt.server, source),
+        _ -> {
+            remember(@mutable attempt.server, source);
+            true
+        }
+    };
+    accepted
+}

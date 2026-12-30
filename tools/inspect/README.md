@@ -28,7 +28,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Save DNS questions and replies across split TCP segments | `--decode dns PORT --capture-exchanges` | [Matched DNS messages](guides/dns.md) |
 | Save MQTT request and reply packets including QoS 2 stages | `--decode mqtt PORT --capture-exchanges` or `--decode mqtt5 PORT --capture-exchanges` | [MQTT exchanges](guides/captures.md#save-an-mqtt-exchange) |
 | Save an HTTP/1 request and its complete response | `--decode http PORT --capture-exchanges` | [HTTP exchange packets](guides/captures.md#save-an-http-exchange) |
-| Save entire TCP flows matching a packet or application event | `--tcp --capture-flows` or `--decode NAME PORT --capture-flows` | [Whole flows](guides/captures.md#save-whole-flows-matching-an-event) |
+| Save entire TCP or UDP flows matching a packet or application event | `--tcp --capture-flows` or `--decode NAME PORT --capture-flows` | [Whole flows](guides/captures.md#save-whole-flows-matching-an-event) |
 | Save packets matching a TCP or application filter | `--tcp --capture` or `--decode NAME PORT --capture` | [Event subsets](guides/captures.md#save-packets-that-complete-matching-events) |
 | Read packet trees in another program | `--tree --protobuf` | [Packet schema and checks](guides/protobuf.md#packet-trees) |
 | Locate packet problems | `--expert`, [protobuf](guides/protobuf.md#packet-diagnostics) | [Packet diagnostics](guides/packets.md#packet-diagnostics) |
@@ -43,11 +43,13 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Read TCP segment evidence in another program | `--tcp --protobuf` | [TCP report](guides/protobuf.md#tcp-segments) |
 | Export selected TCP and UDP conversations to another program | `--conversations --protobuf` | [Binary schema and reader contract](guides/protobuf.md) |
 | Measure TCP opening times across connections | `--conversations --latency` | [Initial RTT](guides/tcp.md#initial-round-trip-time) |
+| Follow a truncated UDP reply into a TCP DNS transaction | `--dns --fallback` | [DNS retries](guides/dns.md#follow-a-truncated-udp-answer) |
 | Trace a DNS reply to a possible TCP connection | `--joins` | [DNS and handshake timing](guides/joins.md) |
 | Identify a conversation or examine loss and retransmission | `--conversations [--capacity N]`, `--follow FIRST` | [TCP and UDP conversations](guides/tcp.md) |
 | Export a complete TCP direction from a file | `--follow FIRST --large --raw-a` or `--raw-b` | [Large transfers](guides/tcp.md#large-transfers) |
 | Query events in a large or reordered TCP conversation | `--follow FIRST --large --decode NAME` | [Replay a complete flow](guides/events.md#replay-a-complete-flow) |
 | Read messages in one TCP conversation | `--follow FIRST --full` with a protocol | [Application records](guides/applications.md) |
+| Match QUIC Initials, responses and Handshakes on a UDP service | `--decode quic PORT` | [QUIC attempts](guides/quic.md) |
 | Query HTTP, TLS, DNS, MQTT or WebSocket across conversations | `--decode NAME PORT` | [Stream events](guides/events.md) |
 | Read server-sent data in an open HTTP response | `--decode sse PORT --tsv sse.data` | [EventSource records](guides/events.md#query-server-sent-events) |
 | Match a proxy reply to the TLS records in its tunnel | `--decode proxy PORT` | [CONNECT and TLS](guides/events.md#query-connect-and-tls) |

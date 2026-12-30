@@ -133,6 +133,12 @@ response body. Use `--decode dns PORT` for length-prefixed messages over
 TCP and `--dns` for UDP port 53. Filter before aggregation to isolate
 a service, flow or response class.
 
+For [QUIC](quic.md), use `--decode quic PORT --latency`. Each linked
+first server Initial, Retry or Version Negotiation contributes one
+sample from the original client Initial. Group by `quic.long.version`
+for the observed response version, including zero for Version Negotiation.
+Export `quic.handshake_time` separately for server Handshake timing.
+
 For [TLS](events.md#time-the-first-tls-response) use `--decode tls PORT`
 or `--decode proxy PORT`. Both measure the first server reaction to a
 visible ClientHello, including a HelloRetryRequest or immediate fatal

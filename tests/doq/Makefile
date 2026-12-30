@@ -16,7 +16,13 @@ check:
 	  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=resolver.test -keyout resolver.key -out resolver.csr; \
 	  openssl x509 -req -in resolver.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out resolver.pem -days 1 -extfile san; \
 	  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=OtherCA -addext basicConstraints=critical,CA:true -keyout other.key -out other.pem; \
-	  mkdir public; touch mime.types; \
+	  printf 'subjectAltName=DNS:page.example.test\nextendedKeyUsage=serverAuth\n' >san; \
+	  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=page.example.test -keyout page.key -out page.csr; \
+	  openssl x509 -req -in page.csr -CA other.pem -CAkey other.key -CAcreateserial -out page.pem -days 1 -extfile san; \
+	  mkdir public; printf 'text/html\thtml\n' >mime.types; printf confirmed >public/index.html; \
+	  for host in 127.0.0.1 ::1; do \
+	    $(GTLSSERVER) --mime-types-file=mime.types -d public "$$host" 18856 page.key page.pem >"site-$$host.log" 2>&1 & peers+=($$!); \
+	  done; \
 	  $(GTLSSERVER) --mime-types-file=mime.types -d public 127.0.0.1 18854 resolver.key resolver.pem >http.log 2>&1 & peers+=($$!); \
 	  $(KNOTD) -c "$$lab/server.conf" >server.log 2>&1 & peers+=($$!); \
 	  for attempt in {1..100}; do grep -q 'server started' server.log && break; sleep .05; done; \
@@ -33,8 +39,9 @@ check:
 
 trace: TRACE = strace -qq -e trace=network,close -o "$$output/connect.log"
 trace: check
-	test "$$(grep -c 'socket(AF_INET' build/doq/connect.log)" = 10
-	test "$$(grep -c 'bind(.*sa_family=AF_INET6' build/doq/connect.log)" = 1
+	test "$$(grep -c 'socket(AF_INET' build/doq/connect.log)" = 26
+	test "$$(grep -c 'bind(.*sa_family=AF_INET6' build/doq/connect.log)" = 2
 	! grep -E 'SOCK_STREAM|connect\(' build/doq/connect.log
-	! grep -E 'send(to|msg|mmsg)\(' build/doq/connect.log | grep -Ev 'sin_port=htons\(1885[345]\).*inet_addr\("127.0.0.1"\)|sin6_port=htons\(18853\).*inet_pton\(AF_INET6, "::1"'
-	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 10) }' build/doq/connect.log
+	! grep -E 'send(to|msg|mmsg)\(' build/doq/connect.log | grep -Ev 'sin_port=htons\(1885[3456]\).*inet_addr\("127.0.0.1"\)|sin6_port=htons\(1885[36]\).*inet_pton\(AF_INET6, "::1"'
+	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 26) }' build/doq/connect.log
+	awk '/^bind\(/ { socket_id++ } /^sendto\(/ && /sin6?_port=htons\(18856\)/ { sites[socket_id]=1 } END { exit (length(sites) != 3) }' build/doq/connect.log

@@ -196,6 +196,10 @@ be combined with replay, interval or tabular output.
 
 ## Save whole flows matching an event
 
+For [QUIC](quic.md), `--capture-flows` saves every recognized packet
+in the selected UDP conversation. A single tuple can carry several
+attempts. Use `--capture` for only the selected datagrams.
+
 Use `--capture-flows` to keep both directions of each TCP connection
 with a matching event. Start with the same DNS ID as above. Confirm
 that all nine packets survive, including the handshake and the other

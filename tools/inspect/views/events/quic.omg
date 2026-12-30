@@ -1,0 +1,309 @@
+// Explicit UDP port selection. Keep the per-header projection independent
+// from the datagram-wide QUIC fields in the packet decoder.
+use views/events/profile.omg;
+use views/events/report.omg as rendering;
+use output.omg as out;
+use {network_quic_observe}/connection.omg;
+use {network_quic}/wire.omg;
+use {network_statistics}/frequency_index.omg as expanded;
+use {network_query}/stream_fields.omg as field;
+use {network_query}/event_schema.omg as schema;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+const MAX_HEADERS: u64 = 8;
+// A byte step never exceeds the UDP payload length. Zero stops the walk.
+const OUTPUT_FAILED: u64 = 0xffffffffffffffff;
+
+public data Storage {
+    flows: [|connection|::History; 4096];
+}
+
+LongHeaders satisfies |profile|::Profile<Storage> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Storage
+    )
+        reaches none
+    {
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Storage,
+        values_index: @mutable [|expanded|::Cell],
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let slot: u64 = direction.sender / 2;
+        let result: bool8 = match {
+            slot >= 4096 || report.transport.protocol != 17 -> false,
+            report.fragmented -> {
+                state.tally.quic.truncated = state.tally.quic.truncated +| 1;
+                true
+            },
+            _ -> walk(state, @mutable storage.flows[slot], values_index, columns, predicate, context, report, frame, payload, direction, 0, 0)
+        };
+        result
+    }
+}
+
+machine walk(
+    state: @mutable |profile|::State,
+    history: @mutable |connection|::History,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    direction: |profile|::Direction,
+    offset: u64,
+    count: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    terminates by MAX_HEADERS -| count
+{
+    let declared: u64 = direction.segment.declared;
+    let step: u64 = match {
+        offset >= declared -> 0,
+        offset >= payload.length -> {
+            state.tally.quic.truncated = state.tally.quic.truncated +| 1;
+            0
+        },
+        (payload[offset] & 0x80) == 0 -> {
+            // A short header has no invariant length. Never guess its end.
+            state.tally.quic.short_headers = state.tally.quic.short_headers +| 1;
+            0
+        },
+        count >= MAX_HEADERS -> {
+            state.tally.limits = state.tally.limits +| 1;
+            0
+        },
+        _ -> {
+            let header: |wire|::Packet = |wire|::read(@payload[offset..], declared - offset);
+            let origin: |connection|::Origin = |connection|::Origin {
+                packet: context.number,
+                ordinal: count + 1,
+                timed: context.record.has_time,
+                ticks: context.record.timestamp
+            };
+            let directed: bool8 = report.transport.destination.port != report.transport.source.port;
+            let finding: |connection|::Finding = match {
+                header.status != |wire|::Status::Complete -> |connection|::Finding { status: |connection|::Status::Invalid, .. },
+                !directed -> |connection|::Finding { status: |connection|::Status::Ambiguous, .. },
+                _ -> |connection|::observe(history, state.tally.quic.connections, origin, direction.from_client, header, @payload[offset..])
+            };
+            state.tally.events = state.tally.events +| 1;
+            count_header(@mutable state.tally, header, origin, finding);
+            context.observed = fields(header, offset, origin.ordinal, directed, direction.from_client, payload.length - offset);
+            links(@mutable context.observed, finding);
+            let wrote: bool8 = |rendering|::emit_fields(
+                @mutable state.line,
+                @mutable state.tally,
+                values_index,
+                columns,
+                predicate,
+                context,
+                report,
+                frame,
+                "quic_long",
+                "",
+                "",
+                ""
+            );
+            match {
+                !wrote -> OUTPUT_FAILED,
+                header.status != |wire|::Status::Complete -> 0,
+                _ -> header.extent
+            }
+        }
+    };
+    transition {
+        step == OUTPUT_FAILED -> false,
+        step == 0 || count >= MAX_HEADERS -> true,
+        _ -> walk(state, history, values_index, columns, predicate, context, report, frame, payload, direction, offset +| step, count + 1)
+    }
+}
+
+machine fields(
+    header: |wire|::Packet,
+    offset: u64,
+    ordinal: u64,
+    directed: bool8,
+    client: bool8,
+    available: u64
+) -> |event|::Fields {
+    mutable fields: |event|::Fields;
+    let status: u64 = match header.status {
+        |wire|::Status::Complete -> 1,
+        |wire|::Status::Short -> 2,
+        |wire|::Status::Invalid -> 3,
+        |wire|::Status::Unsupported -> 4
+    };
+    |schema|::set(@mutable fields, |field|::QUIC_LONG_STATUS, status);
+    |schema|::set(@mutable fields, |field|::QUIC_LONG_INDEX, ordinal);
+    |schema|::set(@mutable fields, |field|::QUIC_LONG_OFFSET, offset);
+    match directed {
+        true -> |schema|::set(@mutable fields, |field|::QUIC_LONG_CLIENT, |profile|::bit(client)),
+        false -> {}
+    };
+    match available >= 5 {
+        true -> |schema|::set(@mutable fields, |field|::QUIC_LONG_VERSION, header.version as u64),
+        false -> {}
+    };
+    match header.kind != 0 {
+        true -> |schema|::set(@mutable fields, |field|::QUIC_LONG_KIND, header.kind as u64),
+        false -> {}
+    };
+    match header.ids_end > 0 {
+        true -> {
+            |schema|::set(@mutable fields, |field|::QUIC_LONG_DCIL, header.destination);
+            |schema|::set(@mutable fields, |field|::QUIC_LONG_SCIL, header.source);
+        },
+        false -> {}
+    };
+    match header.status == |wire|::Status::Complete {
+        true -> {
+            |schema|::set(@mutable fields, |field|::QUIC_LONG_WIRE_LENGTH, header.extent);
+            match header.kind {
+                |wire|::INITIAL -> |schema|::set(@mutable fields, |field|::QUIC_LONG_TOKEN_LENGTH, header.token.value),
+                |wire|::RETRY -> |schema|::set(@mutable fields, |field|::QUIC_LONG_TOKEN_LENGTH, header.extent -| header.ids_end -| 16),
+                |wire|::NEGOTIATION -> |schema|::set(@mutable fields, |field|::QUIC_LONG_OFFERS, (header.extent -| header.ids_end) / 4),
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    fields
+}
+
+machine links(
+    fields: @mutable |event|::Fields,
+    finding: |connection|::Finding
+) {
+    match finding.status {
+        |connection|::Status::Invalid -> {},
+        |connection|::Status::Unmatched -> |schema|::set(fields, |field|::QUIC_UNMATCHED, 1),
+        |connection|::Status::Ambiguous -> |schema|::set(fields, |field|::QUIC_AMBIGUOUS, 1),
+        |connection|::Status::Conflict -> |schema|::set(fields, |field|::QUIC_CONFLICT, 1),
+        |connection|::Status::NoIdentifier -> |schema|::set(fields, |field|::QUIC_NO_IDENTIFIER, 1),
+        |connection|::Status::Limit -> |schema|::set(fields, |field|::QUIC_HISTORY_LOST, 1),
+        |connection|::Status::Linked -> {
+            |schema|::set(fields, |field|::QUIC_CONNECTION_NUMBER, finding.connection);
+            |schema|::set(fields, |field|::QUIC_INITIAL_IN, finding.initial.packet);
+            |schema|::set(fields, |field|::QUIC_INITIAL_INDEX, finding.initial.ordinal);
+            present(fields, |field|::QUIC_RETRY_IN, finding.retry);
+            present(fields, |field|::QUIC_RESPONSE_IN, finding.response);
+            present(fields, |field|::QUIC_HANDSHAKE_IN, finding.handshake);
+            present(fields, |field|::QUIC_INITIAL_AGAIN, |profile|::bit(finding.continued));
+            present(fields, |field|::QUIC_FIRST_RESPONSE, |profile|::bit(finding.first_response));
+            present(fields, |field|::QUIC_FIRST_HANDSHAKE, |profile|::bit(finding.first_handshake));
+            match {
+                finding.backward -> |schema|::set(fields, |field|::QUIC_TIME_REVERSED, 1),
+                finding.first_response && finding.timed -> {
+                    |schema|::set(fields, |field|::QUIC_TIME, finding.delta);
+                    |schema|::set(fields, |field|::QUIC_TIME_TICKS, finding.delta);
+                },
+                finding.first_handshake && finding.timed -> {
+                    |schema|::set(fields, |field|::QUIC_HANDSHAKE_TIME, finding.delta);
+                    |schema|::set(fields, |field|::QUIC_HANDSHAKE_TIME_TICKS, finding.delta);
+                },
+                _ -> {}
+            };
+        }
+    };
+}
+
+machine present(
+    fields: @mutable |event|::Fields,
+    id: u16,
+    value: u64
+) {
+    match value != 0 {
+        true -> |schema|::set(fields, id, value),
+        false -> {}
+    };
+}
+
+machine count_header(
+    tally: @mutable |profile|::Tally,
+    header: |wire|::Packet,
+    origin: |connection|::Origin,
+    finding: |connection|::Finding
+) {
+    let counts: @mutable |profile|::QuicCounts = @mutable tally.quic;
+    match header.status {
+        |wire|::Status::Short -> {
+            counts.truncated = counts.truncated +| 1;
+        },
+        |wire|::Status::Invalid -> {
+            counts.invalid = counts.invalid +| 1;
+        },
+        |wire|::Status::Unsupported -> {
+            counts.unsupported = counts.unsupported +| 1;
+        },
+        |wire|::Status::Complete -> {
+            counts.initials = counts.initials +| |profile|::bit(header.kind == |wire|::INITIAL);
+            counts.retries = counts.retries +| |profile|::bit(header.kind == |wire|::RETRY);
+            counts.negotiations = counts.negotiations +| |profile|::bit(header.kind == |wire|::NEGOTIATION);
+        }
+    };
+    match finding.status {
+        |connection|::Status::Linked -> {
+            counts.connections = counts.connections +| |profile|::bit(finding.initial.packet == origin.packet && finding.initial.ordinal == origin.ordinal);
+            counts.responses = counts.responses +| |profile|::bit(finding.first_response);
+            counts.server_handshakes = counts.server_handshakes +| |profile|::bit(finding.first_handshake);
+        },
+        |connection|::Status::Ambiguous -> {
+            counts.ambiguous = counts.ambiguous +| 1;
+        },
+        |connection|::Status::Conflict -> {
+            counts.conflicts = counts.conflicts +| 1;
+        },
+        |connection|::Status::Unmatched -> {
+            counts.unmatched = counts.unmatched +| 1;
+        },
+        |connection|::Status::NoIdentifier -> {
+            counts.missing_id = counts.missing_id +| 1;
+        },
+        |connection|::Status::Limit -> {
+            tally.limits = tally.limits +| 1;
+        },
+        _ -> {}
+    };
+}
+
+public machine summary(
+    line: @mutable |out|::Line,
+    tally: @|profile|::Tally
+) {
+    let counts: @|profile|::QuicCounts = @tally.quic;
+    |out|::attribute(line, "long_headers", tally.events);
+    |out|::attribute(line, "connections", counts.connections);
+    |out|::attribute(line, "initials", counts.initials);
+    |out|::attribute(line, "first_responses", counts.responses);
+    |out|::attribute(line, "server_handshakes", counts.server_handshakes);
+    |out|::attribute(line, "retries", counts.retries);
+    |out|::attribute(line, "negotiations", counts.negotiations);
+    |out|::attribute(line, "conflicts", counts.conflicts);
+    |out|::attribute(line, "ambiguous", counts.ambiguous);
+    |out|::attribute(line, "unmatched", counts.unmatched);
+    |out|::attribute(line, "missing_id", counts.missing_id);
+    |out|::attribute(line, "short_headers", counts.short_headers);
+    |out|::attribute(line, "truncated", counts.truncated);
+    |out|::attribute(line, "invalid", counts.invalid);
+    |out|::attribute(line, "unsupported", counts.unsupported);
+    |out|::attribute(line, "limits", tally.limits);
+}
