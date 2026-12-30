@@ -35,6 +35,7 @@ check: resolver
 	$(MAKE) -f tests/schema/conversations.mk check
 	$(MAKE) -f tests/schema/packets.mk check
 	$(MAKE) -f tests/schema/expert.mk check
+	$(MAKE) -f tests/schema/tcp.mk check
 	$(MAKE) -f tests/differential/Makefile
 	$(MAKE) -f tests/differential/encoded.mk
 	$(MAKE) -f examples/simulation/Makefile compare

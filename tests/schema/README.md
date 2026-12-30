@@ -67,6 +67,22 @@ a pipe, an empty selection and an interrupted capture. The peer suite
 runs both report checks. Use `make -f tests/schema/packets.mk scale`
 for the larger generated peer comparison.
 
+## TCP segment reports
+
+[segments.omg](segments.omg) checks the nine passive TCP records against
+their field names and numbers. The [CLI encoder](../../tools/inspect/views/protobuf/segments.omg)
+reads Position, Progress, Time and the coverage and SACK status numbers
+through Omega reflection. A receiving program can use the
+[TCP schema](../../tools/inspect/tcp.proto) directly.
+
+After `make inspect`, run `make -f tests/schema/tcp.mk`. Protoc decodes
+and re-encodes complete reports for five inputs. The checks compare
+packet links, ACK timing, repeated bytes, stall evidence and totals
+against JSON. TShark supplies an independent comparison of sequence,
+ACK, window and payload length on 169 segments. The fixture also tests
+a filtered recovery, an exhausted flow table and truncation across a
+batch boundary. See [reader requirements](../../tools/inspect/guides/protobuf.md#tcp-segments).
+
 ## Conversation reports
 
 [flows.omg](flows.omg) looks up the 56 fields across eight record types

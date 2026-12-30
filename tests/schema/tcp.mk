@@ -1,0 +1,64 @@
+# Run after make inspect. Use protobuf's own text reader for every row.
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+.ONESHELL:
+PROTOC ?= protoc
+TSHARK ?= tshark
+D := build/tcp-schema
+TYPE := cathedral.network.tcp.v1.Report
+DECODE := timeout 60 $(PROTOC) -Itools/inspect --decode=$(TYPE) tcp.proto
+INSPECT := timeout 60 build/inspect/inspect
+
+.PHONY: check
+check:
+	mkdir -p $(D)
+	ulimit -s 3072
+	for name in stalled window; do gzip -dc tests/differential/$$name.pcap.gz >$(D)/$$name.pcap; done
+	for capture in $(D)/{stalled,window}.pcap tests/differential/joins.pcap tools/inspect/fixtures/tcp.pcap tests/replay/dns.pcap; do
+	  $(INSPECT) /dev/stdin --tcp --protobuf <"$$capture" >$(D)/report.pb
+	  $(DECODE) <$(D)/report.pb >$(D)/decoded
+	  $(PROTOC) -Itools/inspect --encode=$(TYPE) tcp.proto <$(D)/decoded | cmp - $(D)/report.pb
+	  $(INSPECT) "$$capture" --tcp | jq -r '
+	    if .kind=="tcp_analysis" then [.packet,."tcp.stream",."flow.first",."flow.reverse",(."tcp.analysis.acks_frame"//0),(."tcp.analysis.ack_rtt_ticks"//"0"),(."tcp.analysis.repeated_bytes"//"0"),(."tcp.analysis.zero_window_start"//0),(."tcp.analysis.zero_window_time_ticks"//"0")]
+	    else ["summary",.selected,.untracked,.segments,.acknowledged,.timed_acks,.stalls,.reopened] end | @tsv' >$(D)/json.tsv
+	  awk 'BEGIN {OFS="\t"}
+	    /^  packet:/ {packet=$$2}
+	    /^  stream:/ {stream=$$2}
+	    /^  first:/ {first=$$2}
+	    /^  reverse:/ {reverse=($$2=="true")}
+	    /^    ack_packet:/ {ack=$$2}
+	    /^    delta_ticks:/ {rtt=$$2}
+	    /^    repeated:/ {repeated=$$2}
+	    /^    start_frame:/ {start=$$2}
+	    /^    ticks:/ {print packet,stream,first,reverse,ack,rtt,repeated,start,$$2}
+	    /^summary / {summary++}
+	    /^  version:/ {version=$$2}
+	    /^  (selected|untracked):/ || /^    (records|acked|measured|stalls|reopened):/ {total[$$1]=$$2}
+	    END {if(summary!=1 || version!=1) exit 1; print "summary",total["selected:"],total["untracked:"],total["records:"],total["acked:"],total["measured:"],total["stalls:"],total["reopened:"]}' $(D)/decoded | diff -u $(D)/json.tsv -
+	done
+	# Raw segment sequence numbers, acknowledgment fields and lengths.
+	$(INSPECT) $(D)/stalled.pcap --tcp --protobuf | $(DECODE) >$(D)/stalled
+	$(TSHARK) -n -r $(D)/stalled.pcap -Y tcp -T fields -e frame.number -e tcp.seq_raw -e tcp.ack_raw -e tcp.window_size_value -e tcp.len >$(D)/reference
+	test "$$(wc -l <$(D)/reference)" = 169
+	awk 'BEGIN {OFS="\t"} /^  packet:/ {packet=$$2} /^    sequence:/ {seq=$$2} /^    acknowledgment:/ {ack=$$2} /^    window:/ {size=$$2} /^    declared_payload:/ {print packet,seq,ack,size,$$2}' $(D)/stalled | diff -u $(D)/reference -
+	$(INSPECT) $(D)/stalled.pcap --decode tcp 44058 --protobuf --flows 1 --where tcp.analysis.zero_window_reopened | $(DECODE) >$(D)/selected
+	for line in '  packet: 74' '  port: 44058' '    position: POSITION_CONTROL' '    progress: PROGRESS_REPEATED' '    time: TIME_NONE' '    start_frame: 70' '    ticks: 1312004' '  selected: 1' '    records: 169'; do grep -Fxq "$$line" $(D)/selected; done
+	# Flow pressure retains an explicit partial count. A torn read never
+	# appends a summary, even when a full batch was already flushed.
+	status=0
+	$(INSPECT) tests/differential/joins.pcap --tcp --protobuf --flows 1 >$(D)/partial 2>/dev/null || status=$$?
+	test $$status = 4
+	$(DECODE) <$(D)/partial | grep -x '  untracked: 9'
+	head -c-1 $(D)/stalled.pcap >$(D)/cut
+	status=0
+	$(INSPECT) $(D)/cut --tcp --protobuf >$(D)/partial 2>/dev/null || status=$$?
+	test $$status = 5
+	test -s $(D)/partial
+	$(DECODE) <$(D)/partial >$(D)/prefix
+	if grep -q '^summary ' $(D)/prefix; then exit 1; fi
+	for options in '--decode tls 443 --protobuf' '--tcp --protobuf --tsv tcp.stream' '--tcp --protobuf --where http.time'; do
+	  status=0
+	  $(INSPECT) $(D)/stalled.pcap $$options >$(D)/bad 2>/dev/null || status=$$?
+	  test $$status = 2
+	  test ! -s $(D)/bad
+	done
