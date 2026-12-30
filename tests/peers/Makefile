@@ -24,6 +24,7 @@ check: resolver
 	$(MAKE) -f tests/websocket/Makefile
 	$(MAKE) -f tests/mqtt/Makefile
 	$(MAKE) -f tests/wss/Makefile
+	$(MAKE) -f tests/wss_browser/Makefile
 	$(MAKE) -f tests/stun_auth/Makefile
 	$(MAKE) -f tests/ice/Makefile
 	$(MAKE) -f tools/capture/Makefile check
