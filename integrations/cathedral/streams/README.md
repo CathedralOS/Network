@@ -275,6 +275,21 @@ accepted count. A deferred timeout consumes no data. Check every return
 value, including CLOSE. Submit any final TCP reset at most once as
 for `step_with_reset`. Discard the transcript and revoke on failure.
 
+A well-formed but impermissible command consumes one command number
+and returns `Denied` with count zero. The provider increments
+`endpoint.denied` on each such page. Once denied, later pages on that
+endpoint return the same status without touching the socket, even when
+the bytes would otherwise match. Only the CLOSE control is needed.
+Malformed pages and stale flow IDs still fail without a data reply.
+Check `endpoint.denied == 0` before using a transcript. Never promote
+a denied flow to another service.
+
+A short write can already expose a valid prefix. Each additional
+offer is checked as a whole. A bad suffix cannot retract earlier
+bytes, and none of the matching bytes in that failed offer will be
+sent. [The refused requests](../../../examples/resources/dns/dispatch/refusals.md)
+measure this boundary with real Linux readers.
+
 The provider sees only the delivered prefix through `received` and the
 `answered` flag distinguishes an empty datagram. Only trust a response
 after a successful close, a complete request and an independent check

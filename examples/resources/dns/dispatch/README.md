@@ -7,6 +7,9 @@ can reach the network device. Both tasks check the DNS result before
 using HTTP. A useful answer can narrow an existing permission. It
 cannot grant access to another host.
 
+To see what bytes can escape a refused request, run the
+[three write refusals](refusals.md) against independent Linux readers.
+
 ## Follow the three decisions
 
 1. [Launch](../../launch.omg) starts a single provider and keeps the
@@ -93,7 +96,7 @@ access log is empty.
 Use the [guest prerequisites](../../../cathedral/README.md#build-the-kernel)
 and [isolated TAP guide](../../../sharing/tap.md). Install socat,
 dnsmasq, nginx, QEMU and TShark for live runs. Select one resource
-profile per build. Use the repository compiler for staging and replay,
+profile per build. The optional `REFUSALS=1` check requires `SERVICE=1`. Use the repository compiler for staging and replay,
 then the guest compiler for both TAP commands.
 
 ```bash
