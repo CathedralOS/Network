@@ -157,6 +157,27 @@ cannot identify its type.
   capability from a decoded number. Socket handles, in-flight operations
   and process authority stay local.
 
+### Guest and inspector choices
+
+The following case numbers are local to the named declaration. They
+let a host describe an observed step without transferring any authority.
+
+| Type | Numbered cases in ascending order |
+| --- | --- |
+| [Broker Profile](../../examples/cathedral/service/broker.omg) | 1 Single, 2 Pair, 3 Linked, 4 Events |
+| [Client Result](../../examples/cathedral/service/client.omg) | 1 Failed, 2 Refused, 3 BadBody, 4 TimedOut, 5 Verified, 6 Resolved, 7 Blocked |
+| [Client Step](../../examples/cathedral/service/client.omg) | 1 More, 2 Complete, 3 Failed |
+| [DNS Action](../../examples/cathedral/service/question.omg) | 1 Send, 2 Wait, 3 Expired, 4 Limited, 5 Complete |
+| [Response Event](../../examples/cathedral/service/responses.omg) | 1 More, 2 Fast, 3 Slow, 4 TimedOut, 5 Failed |
+| [Subscription Finish](../../examples/events/subscription/feed.omg) | 1 Retry, 2 Closed, 3 BadID, 4 Media, 5 Failed |
+| [Large export Format](../../tools/inspect/views/large/sources.omg) | 1 Raw, 2 Acknowledged, 3 Http, 4 Http2, 5 Events |
+
+The [hosted dialer](../../hosted/racing/dial.omg) retains unnumbered
+`Live` and `Progress` cases. They hold pending sockets or a connected
+flow. Export an observation about the result instead of serializing a
+handle. The guest control protocol and the RFC codecs each retain their
+own existing byte encodings.
+
 ### Packet export scale
 
 On Linux x86-64 with Omega b74e435, a single local run of the
