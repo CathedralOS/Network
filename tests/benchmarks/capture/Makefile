@@ -191,3 +191,16 @@ records: programs
 .PHONY: large-records
 large-records: programs
 	ulimit -s 6144 && $(GENERATE) g </dev/null | $(INSPECT) /dev/stdin --decode tls 443 --where 'tls.record.offset>=4303322112' | jq -es 'length==2 and .[0].packet==263169 and .[0]["tls.record.number"]==4202464 and .[1].records==4202464 and .[1].fin==2'
+
+# Exercise a full index and an omitted value without a staging file for the million rows.
+.PHONY: capacity
+capacity: programs
+	$(GENERATE) f </dev/null >build/benchmarks/capture/ports.pcap
+	ulimit -s 6144 && $(INSPECT) build/benchmarks/capture/ports.pcap --values tcp.src_port --capacity 4097 >build/benchmarks/capture/ports.jsonl
+	jq -es 'length==4098 and .[0].value=="49153" and .[0].last_packet==8193 and .[4095].occurrences==2 and .[4096].occurrences==1 and .[-1].retained==4097 and .[-1].omitted_occurrences==0' build/benchmarks/capture/ports.jsonl
+	rc=0; $(INSPECT) build/benchmarks/capture/ports.pcap --values tcp.src_port --capacity 4096 >build/benchmarks/capture/limit.jsonl 2>/dev/null || rc=$$?; test $$rc = 4
+	jq -es 'length==4097 and .[0].last_packet==8193 and .[4095].last_packet==4098 and .[-1].retained==4096 and .[-1].omitted_occurrences==1' build/benchmarks/capture/limit.jsonl
+	ulimit -s 6144; \
+	{ head -c24 build/benchmarks/capture/ports.pcap; for n in {1..128}; do tail -c+25 build/benchmarks/capture/ports.pcap; done; } | \
+	$(INSPECT) /dev/stdin --values frame.number --capacity 1048576 --where 'frame.number<=1048576' | \
+	awk -F'"' 'NR<=1048576 && ($$4!="kind" || $$6!="field_value" || $$14+0!=NR){bad=1} NR==1048577 && /"retained":1048576,"omitted_occurrences":0,"saturated":false/{summary=1} END{if (bad || !summary || NR!=1048577)exit 1}'

@@ -81,3 +81,27 @@ field-comparisons:
 	for term in 'ipv4.src == ipv6.dst' 'dns.id == dns.unknown' 'udp.src_port == frame.truncated' 'frame.length>=tls.record.length' 'udp.src_port==http.host' 'frame.status<frame.status';do \
 	  rc=0;timeout 10 $(INSPECT) $(OCCURRENCES) --where "$$term" >$(D)/bad-comparison 2>/dev/null || rc=$$?;test $$rc = 2 && test ! -s $(D)/bad-comparison || exit 1; \
 	done
+
+.PHONY: value-capacity
+compare: value-capacity
+value-capacity: values
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(D)/many-values.pcap --values frame.number --capacity 260 >$(D)/all-values.jsonl
+	jq -es 'length==261 and .[0].value=="1" and .[259].value=="260" and .[-1].retained==260 and .[-1].omitted_occurrences==0' $(D)/all-values.jsonl
+	rc=0; timeout 10 $(INSPECT) $(D)/many-values.pcap --values frame.number --capacity 256 >$(D)/expanded-limit.jsonl 2>/dev/null || rc=$$?; test $$rc = 4
+	cmp $(D)/many-values.jsonl $(D)/expanded-limit.jsonl
+	for args in '$(OCCURRENCES) --values dns.answer.ttl' '$(TLS_INPUT) --decode tls 38443 --values tls.record.length' \
+	    '$(HTTP_INPUT) --decode http 38080 --values http.request.method' '$(H2_INPUT) --decode http2 38082 --values http2.streamid' \
+	    '$(MQTT_INPUT) --decode mqtt 19883 --values mqtt.qos' '$(TCP_DNS_INPUT) --decode dns 53 --values dns.qclass' \
+	    '$(WS_INPUT) --decode websocket 80 --values websocket.opcode'; do \
+	  ulimit -s 6144; \
+	  timeout 10 $(INSPECT) $$args --where 'frame.number>=1' >$(D)/capacity.compact; \
+	  timeout 10 $(INSPECT) $$args --capacity 8191 --where 'frame.number>=1' | cmp - $(D)/capacity.compact; \
+	done
+	for args in '--values dns.id --capacity' '--values dns.id --capacity 0' '--values dns.id --capacity -1' \
+	    '--values dns.id --capacity 1048577' '--values dns.id --capacity 18446744073709551616' \
+	    '--values dns.id --capacity 1 extra' '--values dns.id --capacity 1 --capacity 2' \
+	    '--tsv dns.id --capacity 1' '--decode dns 53 --capacity 1' '--decode mqtt 19883 --tsv mqtt.qos --capacity 1';do \
+	  rc=0;timeout 10 $(INSPECT) $(MQTT_INPUT) $$args >$(D)/capacity-bad 2>/dev/null || rc=$$?;test $$rc = 2 && test ! -s $(D)/capacity-bad || exit 1; \
+	done
+	rc=0; (ulimit -v 32768 && timeout 10 $(INSPECT) $(OCCURRENCES) --values dns.id --capacity 1048576) >$(D)/capacity-bad 2>$(D)/capacity-refused || rc=$$?; test $$rc = 4 && test ! -s $(D)/capacity-bad
+	grep -Fq 'cannot allocate value index' $(D)/capacity-refused

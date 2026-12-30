@@ -723,6 +723,7 @@ For UDP, use `--dns` without `--follow`.
 build/inspect/inspect tests/differential/dns-answers.pcap --values dns.answer.ttl
 build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --values dns.qclass
 build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --values mqtt.qos --where 'mqtt.topic="local/data"'
+build/inspect/inspect example.pcap --values tcp.src_port --capacity 65536
 ```
 
 Use `--values FIELD` to count one scalar column after selection. Inspect
@@ -742,10 +743,19 @@ Output is sorted by descending occurrences with ties in encounter order.
 `field_summary` reports selected rows, distinct packets, rows with and
 without evidence, total occurrences, retained value count and omitted
 occurrences. A stream's normal protocol summary follows. Empty selections
-still produce summaries. The first 256 distinct values keep their counts.
+still produce summaries. By default the first 256 distinct values keep their counts.
 New values above capacity increment `omitted_occurrences` and lead to exit
 4. A saturated occurrence counter also returns 4. See the
 [statistics package](../../analysis/statistics/README.md#value-distributions).
+
+To choose a different limit, place `--capacity N` immediately after
+`--values FIELD` and before any `--where`. Both packet and `--decode`
+views accept 1 to 1,048,576 values. Only this option requests additional
+OS pages. It budgets 80 bytes per distinct value on Linux x86-64, rounded
+to whole pages, up to 80 MiB. Allocation failure returns exit 4 before
+reading the capture. The inspector releases the pages after success or
+failure. Conversation and stream limits are independent. See the
+[million-value test](../../tests/benchmarks/capture/README.md#field-value-capacity).
 
 ## Traffic intervals
 

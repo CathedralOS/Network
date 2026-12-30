@@ -17,6 +17,30 @@ indices in descending frequency with ties in encounter order. Read
 only the first `table.count` indices. Check `saturated` before treating
 the totals as exact.
 
+### Larger distributions
+
+For a caller-sized index, provide a zeroed array of 1 to 1,048,576
+[cells](frequency_index.omg) and a fresh [table](frequency.omg). Use the
+same slice for the lifetime of the table.
+
+1. Start each selected row with `frequency.begin`, as above.
+2. Call `frequency_index.add(@mutable table, @mutable cells[..], value)`
+   for every occurrence. The first distinct values fill the provided cells.
+   Later observations of those values still update their exact counts.
+3. Call `frequency_index.rank(@table, @mutable cells[..])` and check its
+   boolean result. For each `i < table.count`, read
+   `cells[cells[i].order].bucket`. The table holds the totals.
+
+An empty cell slice selects compact storage. Use `frequency.rank` and
+`table.buckets` in that mode. Keep one storage mode for each table.
+
+The larger index is a compressed binary trie. Each new distinct key
+adds one leaf and, after the first, one branching bit. The bit positions
+strictly decrease along a path, so lookup examines at most 64 branches
+even for keys sharing a long prefix. Ranking uses in-place heapsort
+over cell indices and breaks ties by insertion position. The pure
+package requires no allocator or host services.
+
 ## Packet statistics
 
 Use the pure `network_statistics` package with one zeroed `Statistics`
