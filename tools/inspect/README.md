@@ -23,6 +23,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 
 | I want to… | Start with | Guide |
 | --- | --- | --- |
+| Compare captures after insertions or packet loss | `--compare OTHER --align` | [Alignment](guides/captures.md#compare-across-missing-packets) |
 | Read annotations or drop counts, compare files, or write a subset | `--metadata`, `--names`, `--compare`, `--capture`, `--capture-names` | [Capture files](guides/captures.md) |
 | Remove application data and annotations while retaining identifying headers | `--capture-headers` | [Keep fixed headers](guides/captures.md#keep-fixed-headers) |
 | Save a TCP segment and the frames it references | `--tcp --capture-exchanges` | [TCP links](guides/captures.md#save-direct-tcp-references) |
