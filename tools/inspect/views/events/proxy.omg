@@ -1,0 +1,160 @@
+// Pair one CONNECT response with the visible TLS records in its tunnel.
+use {network_streams}/tunnel.omg;
+use {network_streams}/selected.omg;
+use views/events/tls.omg;
+use {network_statistics}/frequency_index.omg as expanded;
+use {network_query}/stream_fields.omg as field;
+use {network_streams}/timeline.omg as time;
+use {network_streams}/ordered.omg as order;
+use {network_query}/observed.omg as event;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/process_authority.omg as io;
+use views/events/profile.omg;
+use views/events/report.omg as rendering;
+
+public data Storage {
+    records: |tls|::Storage;
+    connections: [|tunnel|::Connection; 4096];
+    headers: [|tunnel|::Scratch; 16];
+}
+
+Records satisfies |profile|::Profile<Storage> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Storage
+    )
+        reaches none
+    {
+        count(@mutable state.tally, storage, 0);
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Storage,
+        values_index: @mutable [|expanded|::Cell],
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let sender: u64 = direction.sender;
+        let flow_index: u64 = sender / 2;
+        let ok: bool8 = match {
+            sender >= 8192 || direction.peer >= 8192 || flow_index >= 4096 -> false,
+            _ -> {
+                mutable batch: |time|::Batch = |tls|::begin_tls(@mutable storage.records, direction.segment, payload.length, sender, direction.peer);
+                let step: |tunnel|::Step = |tunnel|::advance(
+                    @mutable storage.connections[flow_index],
+                    @mutable storage.headers[..],
+                    @storage.records.senders[sender].tcp,
+                    direction.segment.packet,
+                    payload,
+                    direction.from_client
+                );
+                let accepted: bool8 = storage.connections[flow_index].tunnel;
+                let sent: bool8 = match step.response {
+                    true -> {
+                        |selected|::clear(@mutable state.values[..]);
+                        context.observed = fields(@storage.connections[flow_index], true);
+                        |rendering|::emit(state, values_index, columns, predicate, context, report, frame, "proxy_response")
+                    },
+                    false -> true
+                };
+                match {
+                    !sent -> false,
+                    !accepted || batch.length == 0 -> true,
+                    _ -> {
+                        let metadata: |event|::Fields = fields(@storage.connections[flow_index], false);
+                        batch.at = step.offset;
+                        |tls|::records(
+                            state,
+                            @mutable storage.records,
+                            values_index,
+                            columns,
+                            predicate,
+                            context,
+                            report,
+                            frame,
+                            payload,
+                            sender,
+                            @mutable batch,
+                            @metadata,
+                            payload.length
+                        )
+                    }
+                }
+            }
+        };
+        ok
+    }
+}
+
+machine fields(
+    connection: @|tunnel|::Connection,
+    response: bool8
+) -> |event|::Fields {
+    mutable fields: |event|::Fields;
+    match response {
+        true -> |event|::set(@mutable fields, |field|::PROXY_RESPONSE, 1),
+        false -> {}
+    };
+    |event|::set(@mutable fields, |field|::PROXY_REQUEST_IN, connection.request_in);
+    |event|::set(@mutable fields, |field|::PROXY_RESPONSE_IN, connection.response_in);
+    |event|::set(@mutable fields, |field|::PROXY_RESPONSE_CODE, connection.code);
+    |event|::set(@mutable fields, |field|::PROXY_TARGET_PORT, connection.target_port);
+    |event|::set(@mutable fields, |field|::PROXY_TUNNEL, |profile|::bit(connection.tunnel));
+    fields
+}
+
+machine count(
+    tally: @mutable |profile|::Tally,
+    storage: @Storage,
+    flow_index: u64
+)
+    terminates by 4096u64 -| flow_index
+{
+    let first: u64 = flow_index *| 2;
+    match flow_index < 4096 && first < 8191 {
+        true -> {
+            let connection: @|tunnel|::Connection = @storage.connections[flow_index];
+            tally.requests = tally.requests +| |profile|::bit(connection.request_in != 0);
+            tally.replies = tally.replies +| |profile|::bit(connection.response_in != 0);
+            tally.connects = tally.connects +| |profile|::bit(connection.tunnel);
+            let status_index: u64 = status(connection, |time|::status(@storage.records.senders[first]), |time|::status(@storage.records.senders[first + 1])) as u64;
+            match status_index > 0 && status_index < 14 {
+                true -> {
+                    tally.statuses[status_index] = tally.statuses[status_index] +| 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        flow_index >= 4096 -> {},
+        _ -> count(tally, storage, flow_index + 1)
+    }
+}
+
+machine status(
+    connection: @|tunnel|::Connection,
+    first: u8,
+    second: u8
+) -> u8 {
+    transition {
+        connection.status > |order|::RUNNING -> connection.status,
+        first > |order|::RUNNING && first != |order|::FIN -> first,
+        second > |order|::RUNNING && second != |order|::FIN -> second,
+        connection.slot != 0 -> |order|::PARTIAL,
+        first == |order|::FIN && second == |order|::FIN -> |order|::FIN,
+        first != 0 || second != 0 -> |order|::RUNNING,
+        _ -> 0
+    }
+}

@@ -355,6 +355,12 @@ around a token are optional. Only the names in the catalog are valid.
 dissectors. A combined expression retains both scope bits so a single
 profile can reject the mismatch before reading input.
 
+Check `observed.supports(profile, columns.scope | program.scope)` before
+execution. The `proxy` profile accepts both `proxy.*` and `tls.*` fields
+on one row. For example, `proxy.target_port=443 && tls.handshake.type=1`
+matches a visible ClientHello after a successful CONNECT to port 443.
+Direct TLS has no proxy metadata, so its profile rejects that query.
+
 ### Response durations
 
 `http.time` and `dns.time` compare the elapsed seconds between paired

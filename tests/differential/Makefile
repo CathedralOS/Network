@@ -299,6 +299,10 @@ include tests/differential/events.mk
 compare: sse-events
 sse-events:
 	$(MAKE) -s -f tests/differential/sse-peer.mk offline
+.PHONY: proxy-events
+compare: proxy-events
+proxy-events:
+	$(MAKE) -s -f tests/differential/proxy-peer.mk offline
 include tests/differential/joins.mk
 compare: tls-events
 
