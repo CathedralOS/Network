@@ -319,3 +319,15 @@ and both ports on the second application flow. The three repeated TTL
 spans in the DNS answer fixture must match TShark JSON raw offsets and
 lengths. The checks also exercise zero-based occurrence selection,
 untimed records, absent fields and section-relative interface IDs.
+
+## Service bindings
+
+[svcb.pcap](svcb.pcap) places three [local Unbound responses obtained
+with ldns drill](../../protocols/dns/svcb_cases.omg) in synthetic raw
+IPv4 and UDP envelopes. The addresses are documentation addresses. The
+first advertises HTTPS ServiceMode with mandatory keys, h2 and h3, port
+8443 and both families of hints. The second is an HTTPS alias. The third
+is an SVCB with root target, dot and port 853. Compare priorities, key
+order, mandatory keys, ALPN lengths and ports with TShark, then compare
+target, ALPN and address selection on the first response. The inspector
+keeps names and ALPN bytes out of its ordinary JSON tree.

@@ -50,6 +50,7 @@ selections carry no authority or guarantee of intent.
 | 220–233 | [STUN](../stun/) message header, transaction ID, decoded IPv4 or IPv6 mapping, error and fingerprint status |
 | 240–262 | ICMPv6 neighbor targets and flags, router advertisements, repeated ND options, MAC addresses, MTU and announced prefixes |
 | 270–292 | ICMP error quote status, inner IP fields, initial transport bytes and RFC 4884 original length |
+| 300–310 | IN HTTPS/SVCB priority, target span, keys, no-default-ALPN, port, address hints and ALPN/ECH lengths |
 
 Use `field(@report, id, occurrence)` for a stable ID and zero-based occurrence.
 An absent field returns ID zero. Positions in the field array can change
@@ -221,3 +222,21 @@ transport, fragment, application or flow state. Non-atomic fragments stop
 at IP. Nested error messages do not recurse. Observing addresses, sequence
 numbers, echo IDs and MTUs provides no authentication or correlation to
 local traffic. For validated feedback, see [path MTU](../../stack/pmtu/).
+
+## HTTPS and SVCB answers
+
+For IN answers of type 64 or 65, [service inspection](decode/services.omg)
+places a `dns.svcb` node under the answer. The header covers priority and
+the full target wire name, including the terminal root label. The
+[shared codec](../../protocols/dns/svcb.omg) checks name and tuple framing
+before parameter values are exposed. AliasMode keeps keys only. Unknown
+parameters retain their keys. ECH remains opaque and contributes only its
+two-byte length field. Each ALPN length covers its own one-byte prefix.
+IPv4 hints repeat in wire order. Each IPv6 hint uses adjacent high and
+low words. Hints never populate A or AAAA answer fields.
+
+An invalid binding retains the enclosing answer evidence. A valid
+binding can exhaust the 64-field budget, yielding a bounded prefix and
+`limit`. Treat an omitted field as unavailable in either case. The
+[display predicates](../query/README.md#dns-selection) compare target
+and ALPN bytes in place.
