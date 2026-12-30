@@ -86,3 +86,13 @@ might survive. See [tests.omg](tests.omg) for full lifecycle examples.
   fits 256 bytes. The pure module never emits partial response bytes.
 
 Run `make check-clients/cache` for native/Psi comparisons.
+
+## Extracted data with its own lifetime
+
+For a separate private data cache, `cache.private_lifetime` caps the
+data's TTL by HTTP max-age or Expires and deducts the corrected response
+age. Call it with complete response fields and send and receipt times
+in Unix seconds. Missing HTTP freshness uses the data's TTL. Malformed
+fields, Vary, no-cache, no-store, Set-Cookie and clock rollback return
+zero. A positive result never authorizes storing or replaying the HTTP
+representation itself.
