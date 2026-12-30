@@ -1,0 +1,53 @@
+# HTTP over a Cathedral broker stream
+
+Use [client.omg](client.omg) on a worker with an authenticated channel
+to a provider that grants access to an entire TCP service. A single
+session can issue several GETs without re-opening the socket. The
+[guest example](../../../examples/resources/) follows a manifest and
+loads a stylesheet and badge while a second task fetches an asset.
+
+## Ownership
+
+The provider controls the connection address, source and destination
+ports, send limit and expiration with a [stream permit](../streams/).
+The application supplies the separate canonical origin it trusts for
+the authorized service. Its [GET policy](../../../clients/http/) checks
+every target against that origin. Neither party infers authority from a
+URL or an HTTP response. A raw stream grant lets its holder send other
+bytes to that service. For a grant restricted to a particular path or
+method, use a [provider that checks requests](../../../examples/cathedral/service/).
+
+## Calls
+
+Use one zeroed `Session` and exclusive use of the channel. Supply the
+kernel binding and imports shown in the [guest Build](../../../examples/resources/build.omg).
+
+1. `open` takes a kernel gate, mutable session, IPC channel, trusted
+   cleartext origin, request budget from 1 to 16, and an absolute kernel
+   tick deadline for the whole session. TCP connects asynchronously.
+2. `get` takes the gate, session, absolute URL and mutable body slice.
+   The call drives short writes and reads, waiting one tick on
+   `WouldBlock`. Reuse first checks for unsolicited bytes or idle
+   shutdown. There is no replay on a stale connection.
+3. For `Received`, inspect the HTTP status and use only the returned
+   body prefix. Reuse the connection only if `reusable` is true.
+   The final request asks the server to close, waits for EOF, sends
+   FIN and confirms TCP closure before releasing the broker flow.
+   A server announcing an earlier close stops reuse as well.
+4. `Denied` rejects a URL locally, leaving an open session unchanged.
+   A framing or transport error ends the session and attempts cleanup.
+   Ignore the body on any failure. If the channel has expired or a
+   command failed ambiguously, discard its rights. The provider owns
+   final revocation and enforces a separate expiration.
+5. Use `cancel` to abandon an open session between calls. A concurrent
+   provider can revoke its permit at any time. There is no concurrent
+   use of one client structure. Cancellation discards local work
+   without sending a reset.
+
+Each GET uses a 16384-byte scratch area for the serialized request
+then the response including headers and framing. The caller supplies
+additional body storage. Each send, receive or shutdown loop has at
+most 4096 retries after the first attempt. The deadline applies to
+local IPC as well as retries. Only a complete, accepted response
+permits using the body. There is no TLS, cache, automatic redirect,
+decompression or pipelining.
