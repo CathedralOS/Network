@@ -46,15 +46,32 @@ Run `make -f tools/capture/Makefile isolated-device` on Linux with user
 and network namespaces, iproute2, socat, jq and TShark. The
 [fixture](isolated.mk) creates both ends of a virtual cable inside a
 new namespace without an external route. It sends three datagrams per
-address family, including the wrong-side example, and checks both
-recordings independently. Namespace creation must succeed before any
-interface is opened.
+trial, including the wrong-side example, and checks each recording
+independently. Namespace creation must succeed before any interface
+is opened.
+
+## Observe the same endpoint on two links
+
+Use `capture --pair FIRST SECOND ADDRESS PORT PACKETS SECONDS --pcapng`
+when authorized to record both devices. The same address and port
+apply to both links. The device names and kernel indices must be
+distinct. Both handles must be ready and filtered before any output.
+An error on the second open releases the first handle too.
+
+PCAPNG interface 0 corresponds to FIRST and 1 to SECOND. The
+[read loop](pump.omg) polls each handle once per round and sleeps
+only on an idle round. Packet and time limits apply to the whole
+recording. Two observations of the same datagram count as two packets.
+Order follows reads, so packet timestamps can decrease between links.
+The two opens happen in sequence and clocks are not synchronized by
+this tool. The [summary](counters.omg) gives one JSON line per device
+with its interface ID and the shared stop reason. Compare packet rows
+to `inspect FILE --metadata` to identify a link and its final counters.
 
 ## PCAPNG and loss observations
 
-Append `--pcapng` to any invocation for a single little-endian
-section with one named Ethernet interface. Classic PCAP remains the
-default. The same fixed filter, port, deadline and packet limits apply.
+Append `--pcapng` for a single little-endian section with one or two
+named Ethernet interfaces. Classic PCAP is the default for single inputs. The same fixed filter, port, deadline and packet limits apply.
 
 ```sh
 build/capture/capture --offline tools/capture/loopback.pcap 58322 10 2 --pcapng >build/filtered.pcapng
@@ -68,7 +85,7 @@ fresh recording. Use the inspector's capture subset mode for preserving
 the original PCAPNG interfaces and copyable options.
 
 Successful live recordings end with an Interface Statistics Block
-timestamped at the observation, including idle captures. Compare
+per device, timestamped at the observation, including idle captures. Compare
 `delivered` to `written` on standard error. When available, `received`
 and `os_dropped` record libpcap's receive and kernel drop counts.
 These counters are platform-specific and can include both loopback
@@ -77,7 +94,7 @@ because zero can mean unsupported. There are no synthetic counters
 on offline input. A failure may leave a partial stream without final
 statistics. Check the exit status.
 
-The [Linux adapter](linux.omg) copies the current 24-byte libpcap
+The [packet reader](pump.omg) copies the current 24-byte libpcap
 header, checks lengths and time, then copies at most 256 KiB into a
 private fixed buffer before advancing libpcap. The [writer](output.omg)
 uses a second buffer for one complete block. Negative times, fractions
@@ -98,11 +115,11 @@ It exits on namespace failure without opening a host capture device.
   devices select one endpoint instead. All modes require Ethernet framing.
   Port matching follows libpcap semantics. Noninitial fragments, extension
   headers and tagged traffic may not match. The tool does not reassemble.
-- Live mode opens one Linux interface with promiscuous mode off, a 65535-byte
+- Live mode opens each Linux interface with promiscuous mode off, a 65535-byte
   snapshot, 10 ms buffer timeout and nonblocking reads. Install the filter
   before reading and recheck each returned record with
   `pcap_offline_filter`. Offline mode applies the latter once per record.
-- The monotonic deadline covers the packet loop. Idle live reads wait 1 ms.
+- The monotonic deadline covers the packet loop. Idle rounds wait 1 ms.
   File open, host calls and blocked output can extend wall time. Use an
   outer timeout to bound a stalled pipeline. The offline snapshot may not
   exceed 262144 bytes. Stop at one million examined packets or 1.1 million

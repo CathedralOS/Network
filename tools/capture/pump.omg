@@ -1,0 +1,271 @@
+use linux.omg as provider;
+use output.omg;
+use policy.omg;
+use counters.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {system}/time/time_host.omg as clock;
+
+data Session {
+    ng: |output|::Stream;
+    dumper: u64;
+    deadline: u64;
+    limit: u64;
+    live: bool8;
+    paired: bool8;
+    expired: bool8;
+}
+
+machine run(
+    options: @|policy|::Options
+) -> i32
+    reaches |io|::StandardError + |io|::StandardOutput + |clock|::TimeHost + |provider|::PcapSession + |provider|::InterfaceCapture + |files|::FilesystemContentRead
+    blocks?
+    terminates?
+{
+    mutable first: |provider|::Source;
+    mutable second: |provider|::Source;
+    let paired: bool8 = options.second_length != 0;
+    let initial: i32 = |provider|::prepare(@mutable first, options, @options.device);
+    let ready: i32 = match initial == 0 && paired {
+        true -> |provider|::prepare(@mutable second, options, @options.second),
+        false -> initial
+    };
+    let result: i32 = match {
+        ready != 0 -> ready,
+        options.live && first.index != |provider|::Pcap::interface_index(@options.device) -> 3,
+        paired && (!options.ng || first.index == second.index || second.index != |provider|::Pcap::interface_index(@options.second)) -> 3,
+        _ -> blocks? export_packets(options, @mutable first, @mutable second)
+    };
+    |provider|::release(@mutable second);
+    |provider|::release(@mutable first);
+    result
+}
+
+machine export_packets(
+    options: @|policy|::Options,
+    first: @mutable |provider|::Source,
+    second: @mutable |provider|::Source
+) -> i32
+    reaches |io|::StandardOutput + |io|::StandardError + |clock|::TimeHost + |provider|::PcapSession + |provider|::InterfaceCapture
+    blocks?
+    terminates?
+{
+    mutable session: Session;
+    let stdout_name: [u8; 2] = [45, 0];
+    let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
+    let start: u64 = |clock|::TimeHost::monotonic_ticks();
+    session.live = options.live;
+    session.limit = options.limit;
+    session.deadline = start +| (options.seconds *| rate);
+    session.paired = options.second_length != 0;
+    first.totals.paired = session.paired;
+    first.totals.rate = rate;
+    second.totals.paired = session.paired;
+    second.totals.interface_id = 1;
+    second.totals.rate = rate;
+    session.dumper = match options.ng {
+        true -> 0,
+        false -> |provider|::Pcap::dump_open(first.handle, @stdout_name)
+    };
+    let result: i32 = match {
+        !options.ng && session.dumper == 0 -> 7,
+        rate == 0 || start == 0 -> 9,
+        options.ng && !|output|::start(@mutable session.ng, options, first.snap, second.snap) -> 7,
+        _ -> blocks? capture(@mutable session, first, second, 1100000)
+    };
+    first.known = session.live && |provider|::Pcap::stats(first.handle, @mutable first.counts) == 0;
+    second.known = session.paired && |provider|::Pcap::stats(second.handle, @mutable second.counts) == 0;
+    let finished: bool8 = match {
+        session.dumper != 0 -> {
+            let ok: bool8 = flushed(session.dumper);
+            |provider|::Pcap::dump_close(session.dumper);
+            ok
+        },
+        result != 0 || !session.live -> true,
+        _ ->
+            |output|::finish(@mutable session.ng, 0, first.totals.written, first.known, @first.counts) && (!session.paired || |output|::finish(
+                @mutable session.ng,
+                1,
+                second.totals.written,
+                second.known,
+                @second.counts
+            ))
+    };
+    let code: i32 = match finished {
+        true -> result,
+        false -> 7
+    };
+    let limited: bool8 = first.totals.written +| second.totals.written >= session.limit;
+    first.totals.packet_limit = limited;
+    first.totals.timed_out = session.expired;
+    |counters|::statistics(@first.totals, code, first.known, @first.counts);
+    match session.paired {
+        true -> {
+            second.totals.packet_limit = limited;
+            second.totals.timed_out = session.expired;
+            |counters|::statistics(@second.totals, code, second.known, @second.counts);
+        },
+        false -> {}
+    };
+    code
+}
+
+// A round visits each active source at most once. Delay only if every
+// source was idle. The second poll must respect the same shared limits.
+machine capture(
+    session: @mutable Session,
+    first: @mutable |provider|::Source,
+    second: @mutable |provider|::Source,
+    budget: u64
+) -> i32
+    reaches |io|::StandardOutput + |clock|::TimeHost + |provider|::PcapSession
+    blocks?
+    terminates?
+{
+    let left: i32 = match budget == 0 {
+        true -> 9,
+        false -> poll(session, first, @second.totals)
+    };
+    let status: i32 = match session.paired && (left == 1 || left == 2) {
+        true -> poll(session, second, @first.totals),
+        false -> left
+    };
+    match left == 2 && status == 2 {
+        true -> blocks? |clock|::TimeHost::sleep(1),
+        false -> {}
+    };
+    transition {
+        budget == 0 || (status != 1 && status != 2) -> status,
+        _ -> blocks? capture(session, first, second, budget - 1)
+    }
+}
+
+machine poll(
+    session: @mutable Session,
+    source: @mutable |provider|::Source,
+    other: @|counters|::Counters
+) -> i32
+    reaches |io|::StandardOutput + |clock|::TimeHost + |provider|::PcapSession
+{
+    let now: u64 = |clock|::TimeHost::monotonic_ticks();
+    let status: i32 = match {
+        source.totals.written +| other.written >= session.limit -> 0,
+        now == 0 || source.totals.examined +| other.examined >= 1000000 -> 9,
+        now >= session.deadline -> {
+            session.expired = true;
+            0
+        },
+        _ -> receive(session, source)
+    };
+    status
+}
+
+// pcap_dump has no return value. A direct fwrite can fail before fflush
+// sees an empty buffer. Check the FILE's sticky error indicator as well.
+machine flushed(
+    dumper: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let done: bool8 = |provider|::Pcap::dump_flush(dumper) == 0;
+    let stream: u64 = |provider|::Pcap::dump_file(dumper);
+    done && stream != 0 && |provider|::Pcap::stream_error(stream) == 0
+}
+
+machine receive(
+    session: @mutable Session,
+    source: @mutable |provider|::Source
+) -> i32
+    reaches |io|::StandardOutput + |clock|::TimeHost + |provider|::PcapSession
+{
+    // Both pointers belong to libpcap until the next read. Pass them
+    // back for filtering before an optional bounded copy for PCAPNG.
+    mutable header: u64;
+    mutable packet: u64;
+    let read_status: i32 = |provider|::Pcap::next_ex(source.handle, @mutable header, @mutable packet);
+    let now: u64 = |clock|::TimeHost::monotonic_ticks();
+    let status: i32 = match {
+        read_status == -2 && !session.live -> 0,
+        read_status == 0 && session.live -> {
+            source.totals.idle = source.totals.idle +| 1;
+            2
+        },
+        read_status != 1 || header == 0 || packet == 0 -> 8,
+        now == 0 -> 9,
+        now >= session.deadline -> {
+            session.expired = true;
+            source.totals.late = 1;
+            0
+        },
+        _ -> {
+            source.totals.examined = source.totals.examined +| 1;
+            match |provider|::Pcap::offline_filter(@source.program, header, packet) != 0 {
+                false -> {
+                    source.totals.rejected = source.totals.rejected +| 1;
+                    1
+                },
+                true -> {
+                    let start: u64 = |clock|::TimeHost::monotonic_ticks();
+                    let code: i32 = match session.dumper == 0 {
+                        false -> {
+                            |provider|::Pcap::dump(session.dumper, header, packet);
+                            match flushed(session.dumper) {
+                                true -> 1,
+                                false -> 7
+                            }
+                        },
+                        true -> record(@mutable session.ng, source.totals.interface_id, source.snap, header, packet)
+                    };
+                    let elapsed: u64 = |clock|::TimeHost::monotonic_ticks() -| start;
+                    source.totals.dump_ticks = source.totals.dump_ticks +| elapsed;
+                    match elapsed > source.totals.longest_dump {
+                        true -> {
+                            source.totals.longest_dump = elapsed;
+                        },
+                        false -> {}
+                    };
+                    match elapsed *| 100 >= source.totals.rate {
+                        true -> {
+                            source.totals.slow_dumps = source.totals.slow_dumps +| 1;
+                        },
+                        false -> {}
+                    };
+                    match code == 1 {
+                        true -> {
+                            source.totals.written = source.totals.written +| 1;
+                            1
+                        },
+                        false -> {
+                            source.totals.failed = 1;
+                            code
+                        }
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+machine record(
+    ng: @mutable |output|::Stream,
+    interface_id: u64,
+    snap: i32,
+    header: u64,
+    packet: u64
+) -> i32
+    reaches |provider|::PcapSession + |io|::StandardOutput
+{
+    mutable words: [u64; 3];
+    let ready: bool8 = header != 0 && packet != 0 && |provider|::Pcap::header(@mutable words, header, 24) != 0;
+    let captured: u64 = words[2] & 0xffffffff;
+    let original: u64 = words[2] >> 32u64;
+    let result: i32 = match {
+        !ready || captured > 262144 || snap <= 0 || captured >(snap as u64) || captured > original || !|output|::valid(words[0], words[1]) -> 8,
+        |provider|::Pcap::data_bytes(@mutable ng.payload, packet, captured) == 0 -> 8,
+        !|output|::packet(ng, interface_id, words[0], words[1], captured, original) -> 7,
+        _ -> 1
+    };
+    result
+}
