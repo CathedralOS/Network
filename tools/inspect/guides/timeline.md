@@ -128,8 +128,10 @@ verified duplicates. A sequence gap or conflict can stop one sender.
 
 The final row counts events before filtering and rows selected. It
 also reports ambiguous ports, missing or reversed times, untracked
-traffic, short QUIC headers and TCP sender outcomes. The 4,096-flow
-table includes unrelated traffic to preserve numbering. Decoder
+traffic, short QUIC headers and TCP sender outcomes. The default 4,096-flow
+table includes unrelated traffic to preserve numbering. Use
+[`--flows N`](events.md#inspect-services-in-busy-captures) before `--where`
+to track more ranks while retaining 4,096 shared decoder slots. Decoder
 tables use zeroed virtual memory and belong only to this invocation.
 Pressure returns exit 4 with `exhausted=1` in the summary when available.
 Earlier rows can already have reached stdout. Check the exit code

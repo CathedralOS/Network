@@ -16,6 +16,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Diagnose stream failures, TLS alerts and ambiguous DNS](diagnostics.md)
 - [Save the completing packets](captures.md#save-packets-that-complete-matching-events)
 - [Count selected events over time](intervals.md#event-intervals)
+- [Inspect services in busy captures](#inspect-services-in-busy-captures)
 - [Check recent retransmissions](#check-recent-retransmissions)
 - [Replay a complete flow](#replay-a-complete-flow)
 - [Filter or export Host, SNI and paths](#filter-or-export-host-sni-and-paths)
@@ -35,6 +36,40 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Match MQTT replies](#match-mqtt-replies)
 - [Trace WebSockets across HTTP/2 tunnels](websocket2.md)
 - [Query WebSocket frames across conversations](#query-websocket-frames-across-conversations)
+
+## Inspect services in busy captures
+
+By default the first 4,096 TCP and UDP conversations share the global
+index. Traffic on unrelated ports still consumes entries, preserving
+`tcp.stream`, `udp.stream` and `flow.first`. If a target service appears
+late, put `--flows N` before `--where` to size this index from 1 through
+1,048,576 conversations.
+
+```sh
+make -f tests/differential/Makefile application-flows
+capture=build/differential/application-flows/combined
+build/inspect/inspect "$capture" --decode mqtt 19883 --tsv tcp.stream,mqtt.msgtype,mqtt.len --flows 4098 --where 'flow.first=4098'
+build/inspect/inspect "$capture" --timeline mqtt:19883 --stats --flows 4098
+```
+
+After 4,097 unrelated connections the MQTT session retains TCP rank
+4,097. It contributes 23 MQTT events from 35 packets. `--flows` applies
+to application rows, TSV, values, intervals, latency, diagnostic reports
+and service timelines. Capture export, direct web object export, DNS
+fallback, QUIC attempt lists and single-flow replay keep separate limits.
+
+When you enlarge the index, up to 4,096 matching conversations receive
+decoder storage, in first-seen order **before** filtering. The timeline
+shares these slots across its bindings. Slots remain assigned through EOF.
+Independent protocol budgets still apply. The JSON summary for a custom
+size reports `flow_capacity`, `decoder_capacity`, the number of eligible
+flows without decoder slots (`decoder_skipped_conversations`) and their
+packet count (`decoder_skipped_packets`). `untracked` counts packets that
+could not enter the global index. Either omission returns exit 4, even
+for TSV. Check the exit code before trusting a partial result.
+
+The flow index grows with `N`. The [million-flow benchmark](../../../tests/benchmarks/capture/README.md#application-selection-at-scale)
+uses a 4 MiB stack and a pipe.
 
 ## Check recent retransmissions
 
@@ -563,7 +598,7 @@ record, hello or started certificate list. Earlier events remain visible. For re
 the [bounded follow limits](applications.md#longer-tls-and-http2-streams), try
 `--follow FIRST --full --tls`.
 
-Storage covers 4096 TCP/UDP conversations across all ports with the same
+The [global index](#inspect-services-in-busy-captures) uses the same
 interface and VLAN scoping as flow filters. Up to 64 first hellos may be
 pending at once, each bounded by 4096 bytes and 32 records. The server
 Certificate limit is 128 KiB, 64 contributing records and 16 entries.
