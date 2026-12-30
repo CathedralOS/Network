@@ -135,6 +135,17 @@ verify:
 	test "$$(tail -n1 "$$rows.outer"|cut -f1)" = "$$quote"
 	printf '%s\t%s\t2\t1280\t2\t%s\t6\t1500\t49163\t18183\t4294965505\t%s\n' \
 	    "$$quote" "$$expected" "$(IP_VERSION)" "$$addresses" | cmp - <(tail -n1 "$$rows")
+	timeout 10 "$(INSPECT)" "$$file" --tsv ipv4.length,ipv4.flags.df,ipv4.flags.mf,ipv4.fragment_offset,ipv6.payload_length,ipv6.fragment_id,tcp.header_length,tcp.payload \
+	    --where 'tcp.src_port==49163' </dev/null >"$$rows.lengths"
+	awk -F '\t' -v family="$(IP_VERSION)" -v quote="$$quote" 'NR>1 {
+	    tcp=$$8+length($$9)/2
+	    if (family==4 && ($$2!=20+tcp || $$3!=1 || $$4!=0 || $$5!=0)) bad=1
+	    if (family==6 && ($$6!=tcp || $$7!="")) bad=1
+	    packet=tcp+(family==4 ? 20 : 40)
+	    if (packet==1500 && $$1<quote) oversize++
+	    else if (packet>1280) bad=1
+	    if (packet==1280 && $$1>quote) full++
+	} END {exit bad || oversize!=1 || !full}' "$$rows.lengths"
 	if test "$(REPLAY)" != 1; then
 	    timeout 10 tshark -nr "$$file" -o tcp.relative_sequence_numbers:FALSE -Y "$$protocol.mtu" -Tfields \
 	        -e frame.number -e "$$protocol.type" -e "$$protocol.code" -e "$$protocol.checksum.status" \
