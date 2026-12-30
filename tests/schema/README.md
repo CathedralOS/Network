@@ -37,8 +37,8 @@ section and byte range before opening the referenced bytes.
 
 ## Protocol evidence
 
-[records.omg](records.omg) gives the external name map for 133 fields
-on 20 DNS, QUIC, TLS and HTTP/2 records. Within each quoted list, the
+[records.omg](records.omg) gives the external name map for 145 fields
+on 23 DNS, QUIC, TLS and HTTP/2 records. Within each quoted list, the
 first name has ID 1. [fields.omg](fields.omg) collects each reflected
 name at its declared ID and compares the complete sequence. This test
 covers contiguous positive IDs only. A future schema with retired

@@ -316,6 +316,16 @@ compare: tls-events
 include tests/differential/http2-objects.mk
 compare: http2-objects
 
+.PHONY: mqtt-pairs
+compare: mqtt-pairs
+mqtt-pairs:
+	$(MAKE) -s -f tests/differential/mqtt-pairs.mk check
+
+.PHONY: tls-certificates
+compare: tls-certificates
+tls-certificates:
+	$(MAKE) -s -f tests/differential/certificate-peer.mk offline
+
 .PHONY: mqtt-messages
 compare: mqtt-messages
 mqtt-messages:

@@ -23,7 +23,7 @@ When a parser rejects a message, identify the layer that stopped.
 
 - [TCP sequence acceptance](../ordered.omg) rejects a gap before any
   protocol-specific parsing. [TLS tests](tls.omg) exercise gaps, FIN,
-  wrap and retransmission.
+  wrap, retransmission and [certificate spans](../certificates.omg) across shared and split records.
 - [HTTP framing](../../../protocols/http/) checks lengths. [Object
   tests](http_objects.omg) check that a bad suffix prevents export.
 - [WebSocket tests](websocket.omg) split a Unicode character across
@@ -31,7 +31,9 @@ When a parser rejects a message, identify the layer that stopped.
   the catalog. [Replay the independent peer](../../../tests/differential/ws-peer.mk)
   with `make -f tests/differential/Makefile websocket-messages`.
 - [MQTT tests](mqtt.omg) check PUBLISH spans, empty and binary payloads,
-  refused sessions and a trailing packet after DISCONNECT.
+  refused sessions and a trailing packet after DISCONNECT. Exchange
+  tests reuse an ID across simultaneous publishers, complete QoS 2 in
+  stages and exercise repeated or disputed IDs and the queue bound.
   [Mosquitto replay](../../../tests/differential/mqtt-peer.mk) covers
   multi-segment publications and explicit topic output.
 - [DNS tracking](../dns_timeline.omg) can lose reply history after a

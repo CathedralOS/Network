@@ -373,6 +373,23 @@ Compare each hello's final packet, role, length, legacy version, cipher
 count, visible ALPN, visible supported versions, server cipher and client
 host name length with TShark. Check the JSON output omits the hostname.
 
+## Visible server certificates
+
+[certificate-peer.mk](certificate-peer.mk) compares each server certificate
+with TShark and reads the exported DER with OpenSSL. The existing hello
+sample supplies a one-entry TLS 1.2 chain and an encrypted TLS 1.3 refusal.
+The [two-entry sample](certificate-peer.pcap.gz) splits one handshake
+across four records using OpenSSL 3.5.7 and a 512-byte fragment size.
+The test checks the encoded versions, lengths, serial widths, exact DER
+bytes and TCP provenance under a 6 MiB stack. It rejects a TCP gap, invalid
+selections and a malformed second envelope even when selecting the first.
+
+Run `make -f tests/differential/certificate-peer.mk offline` after building
+the inspector. The `live` target recreates the test with temporary keys,
+an isolated loopback interface, OpenSSL, libpcap and Linux user and network
+namespaces. It checks zero drops, compares the exported bytes with the
+peer's original certificates and deletes the temporary keys.
+
 ## UDP extension evidence
 
 The hand-assembled NTPv4 capture uses two 90-byte Ethernet frames with
@@ -550,6 +567,19 @@ pure stream tests.
 The complete-direction profile must also match the TShark reference and
 produce identical control rows. A WebSocket exchange presented as MQTT
 must emit no control records and leave broker data unpaired.
+
+### MQTT reply timing
+
+Run `make -f tests/differential/Makefile mqtt-pairs`. TShark supplies
+control types, IDs, direction, QoS and timestamps. The independent
+[reference calculation](mqtt-pairs.awk) derives original and preceding
+packet numbers, per-sender control numbers and exact elapsed times.
+Compare all 12 reply stages of the self-publishing client and 11 more
+stages from separate Mosquitto connections. [The tests](mqtt-pairs.mk)
+also check a backwards timestamp, packet loss and a client DUP flag
+while the broker uses the same ID. A length-preserving edit introduces
+17 unacknowledged requests. These negative cases intentionally leave
+packet checksums unchanged. The inspector runs with a 4 MiB stack.
 
 ### MQTT publication export
 

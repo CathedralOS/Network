@@ -19,6 +19,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Query CONNECT and TLS](#query-connect-and-tls)
 - [Query DNS over TCP across conversations](#query-dns-over-tcp-across-conversations)
 - [Query MQTT 3.1.1 across conversations](#query-mqtt-311-across-conversations)
+- [Match MQTT replies](#match-mqtt-replies)
 - [Query WebSocket frames across conversations](#query-websocket-frames-across-conversations)
 
 ## Replay a complete flow
@@ -458,7 +459,43 @@ The [streaming profile](../../../analysis/streams/README.md#streaming-mqtt-311)
 requires ordered data after a SYN and a supported client CONNECT before
 broker data. Inspect the JSON summary for `unsupported`, `unpaired`,
 `gap`, `partial` and `limit`. Resource limits return exit 4. For a single
-conversation with out-of-order segments, see the following mode.
+conversation with out-of-order segments, [replay a complete flow](#replay-a-complete-flow).
+
+## Match MQTT replies
+
+```sh
+build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 --tsv mqtt.msgtype,mqtt.request_in,mqtt.response_to,mqtt.time,mqtt.step_time --where 'mqtt.msgid=2 && mqtt.response_to'
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --large --decode mqtt --where 'mqtt.complete=true && mqtt.time>=0.04'
+```
+
+Packets 16 and 19 start independent QoS 2 publications with ID 2.
+The final PUBCOMP in packet 25 acknowledges packet 23 and completes
+the publication from packet 19. The first command shows the stages.
+The second selects that final reply, 42.241 ms after packet 19.
+
+| Reply fields | Meaning |
+| --- | --- |
+| `mqtt.request_in`, `mqtt.request_number` | Completing packet and sender-local control number of the original request |
+| `mqtt.response_to`, `mqtt.response_to_number` | Same coordinates for the immediately preceding control on the opposite side |
+| `mqtt.complete` | True on a matching terminal reply. False on PUBREC and PUBREL |
+| `mqtt.time`, `mqtt.time_ticks` | Elapsed seconds and original ticks since the initial request |
+| `mqtt.step_time`, `mqtt.step_time_ticks` | Elapsed seconds and ticks since the preceding control |
+| `mqtt.time_reversed` | A timestamp goes backward. The affected duration is omitted |
+| `mqtt.ambiguous`, `mqtt.unmatched`, `mqtt.history_lost` | A disputed key, a reply without a matching key or an unusable connection history |
+
+The [reply queue](../../../analysis/streams/mqtt_exchanges.omg) tracks
+CONNECT, SUBSCRIBE, UNSUBSCRIBE, PINGREQ and both directions of QoS 1
+and 2 PUBLISH. Linkage shows observed control flow. Check CONNACK and
+SUBACK codes separately for success. Payload delivery remains unknown.
+No time comparison is made when either timestamp is missing.
+
+Each connection allows 16 outstanding or disputed keys. A DUP
+publication, an incorrect stage or an overlapping key stays ambiguous
+until close. Loss of either direction disables further matches.
+The summary counts `matched_stages`, `completed_exchanges` and
+`history_limits` before filtering. Exhausting a queue sets
+`mqtt.history_lost` and returns exit 4. Other connections retain
+their own history.
 
 ## Query WebSocket frames across conversations
 

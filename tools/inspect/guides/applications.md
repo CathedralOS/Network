@@ -6,6 +6,7 @@ Choose a [TCP conversation](tcp.md) before using these modes. The [bounded reade
 
 - [HTTP/2 with prior knowledge](#http2-with-prior-knowledge)
 - [Visible TLS handshake metadata](#visible-tls-handshake-metadata)
+- [Export visible server certificates](#export-visible-server-certificates)
 - [DNS over TCP](#dns-over-tcp)
 - [MQTT 3.1.1](#mqtt-311)
 - [Export MQTT publications](#export-mqtt-publications)
@@ -46,6 +47,30 @@ version 772. ALPN flags and offered versions report only the extensions
 visible in the hello. TLS 1.3 carries server ALPN in encrypted extensions,
 so its absence here says nothing about the selected protocol. The inspector
 reports SNI length without printing the host, session ID or random bytes.
+
+## Export visible server certificates
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --follow 14 --tls --certificates
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --follow 14 --tls --certificate 1 >leaf.der
+openssl x509 -inform DER -in leaf.der -noout -subject
+```
+
+The catalog lists the server's visible TLS 1.2 X.509 chain in wire order.
+Each `tls_certificate` row contains its one-based number, chain count, DER
+length, encoded version (2 means v3), serial byte length, server TCP offset
+and first and last source packet. `wire_length` spans the DER bytes and
+any TLS record headers between them. Only the explicit numbered selection
+writes DER, which can disclose identities, names and public keys.
+
+This mode requires complete, undisputed TCP directions up to 1 MiB each.
+It checks the [chain envelope](../../../protocols/tls/README.md#tls-12-server-certificate)
+and [record framing](../../../analysis/streams/certificates.omg), without
+authenticating certificates or examining encrypted data. It supports up to
+16 entries, 64 contributing records and a 128 KiB handshake. Limits exit
+4 and a TCP gap exits 9. TLS 1.3, absent or malformed server certificates
+and unsupported negotiations exit 20. A valid number beyond the observed
+chain exits 21. These failures produce no certificate bytes.
 
 ## DNS over TCP
 

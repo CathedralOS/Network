@@ -20,12 +20,12 @@ decoder requires a client role, it assumes A.
 
 | Protocol | Ordered segment input | Examples and failure cases |
 | --- | --- | --- |
-| TLS | [Record boundaries and visible hello fields](timeline.omg) | [Split records and conflicts](tests/tls.omg) |
+| TLS | [Record boundaries and visible hello fields](timeline.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
 | HTTP CONNECT | [Separate a proxy response from subsequent tunnel bytes](tunnel.omg) | [Split headers, denials and unpaired data](tests/tunnel.omg) |
 | HTTP/1.1 | [Request and response pairing](web.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
 | HTTP/2 | [Frame and header block assembly](h2_timeline.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
 | DNS | [Length-prefixed messages and reply tracking](dns_timeline.omg) | [Reordering and ambiguous replies](tests/dns.omg) |
-| MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg), [publication ranges](mqtt_messages.omg) | [Version refusal and partial packets](tests/mqtt.omg) |
+| MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg), [publication ranges](mqtt_messages.omg), [reply tracking](mqtt_exchanges.omg) | [Version refusal and partial packets](tests/mqtt.omg) |
 | WebSocket | [HTTP upgrade and frame state](ws_timeline.omg), [message catalog](ws_messages.omg) | [Early data and fragmented messages](tests/websocket.omg) |
 | Server-sent events | [GET, response headers and incremental dispatch](sse.omg) | [ID persistence, split chunks and EOF](tests/sse.omg) |
 
@@ -308,6 +308,30 @@ on exhaustion. An empty sample slice suppresses topic copying. To request
 the full first topic or filter use a 65535-byte buffer and read exactly
 the event's `topic` bytes. Treat scratch and sample storage as sensitive.
 
+### MQTT replies and clocks
+
+Create one [exchange queue](mqtt_exchanges.omg) per TCP conversation.
+Call `observe` once for every ready control event in completion order,
+before filtering. Supply the completing packet number, time availability
+and exact interface ticks. Mark `queue.lost` after a TCP gap, reset,
+overlap or framing error. Reusing a queue across connections can
+associate unrelated packet IDs.
+
+A matched finding retains both the initial request and previous control.
+Each origin includes its packet and sender-local control number. A QoS 2
+PUBCOMP links back to PUBREL and the opening PUBLISH. Match numbered
+packets by the initiating direction and packet ID. Independent
+publishers can both use the same number. An unnumbered CONNECT or
+PINGREQ uses the expected response type. QoS 0 has no reply.
+
+The queue keeps up to 16 outstanding or disputed keys. A completed
+exchange releases its key immediately. Overlapping requests, a DUP
+publication or an unexpected stage on a retained key prevents further
+matching for that key. An unsolicited reply without a key is unmatched.
+Capacity refusal marks the queue lost and reports `exhausted` once.
+[The CLI](../../tools/inspect/guides/events.md#match-mqtt-replies)
+reports measured intervals and the corresponding uncertainty.
+
 ## Complete MQTT 3.1.1 records
 
 For MQTT use `records.next` with protocol MQTT and `client=true` for the
@@ -358,6 +382,24 @@ accepted by [the URL host parser](../../protocols/url/host.omg).
 At most eight provisional responses can precede a final response.
 An upgrade, ambiguous framing, early tunnel data or connection reuse
 cannot start another tunnel. A denial stops at the response headers.
+
+## Follow a TLS 1.2 server certificate chain
+
+[certificates.index](certificates.omg) requires complete client and server
+byte streams aligned at the initial hellos. It checks outer record lengths
+in both directions with a 65,536-record limit per direction. It accepts the
+first visible server Certificate immediately after ServerHello. A different
+handshake or a change to another record type ends that attempt. It never
+searches encrypted traffic. The 4,096-byte hello limit applies only to
+the hello, even when the next message shares a record.
+
+A caller-owned catalog stores at most 131,072 handshake bytes and 64
+contributing record spans. Use [certificate.OK](../../protocols/tls/certificate.omg)
+before reading any of its 16 entries. `position` maps a zero-based handshake
+offset to its byte in the server TCP direction and returns zero outside
+that handshake. This accounts for intervening TLS headers. A malformed
+later envelope or incomplete record suffix leaves the catalog empty.
+See [inspect examples](../../tools/inspect/guides/applications.md#export-visible-server-certificates).
 
 ## Streaming TLS dissection across flows
 
