@@ -35,7 +35,12 @@ rebuilds the same slots without running event adapters a second time.
 its bytes can reach the writer. [Differential checks](../../../../tests/differential/flow-capture.mk)
 exercise tuple reuse and repeated interfaces.
 
-For `--capture-exchanges`, [http.omg](http.omg) gives [exchanges.omg](exchanges.omg)
+For DNS `--capture-exchanges`, [dns.omg](dns.omg) gives [dns_exchanges.omg](../dns_exchanges.omg)
+each question and reply. The DNS correlator returns the transient slot
+of a unique question. Two per-connection cursors replay original ranges
+in sender order even if answers arrived out of request order.
+
+For HTTP `--capture-exchanges`, [http.omg](http.omg) gives [exchanges.omg](exchanges.omg)
 each completed HTTP/1 message and its match result. A provisional reply
 can match before the request body completes. The final response links
 to the request completion packet. The per-connection ordinal distinguishes

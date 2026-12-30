@@ -3,7 +3,9 @@
 `network_dns_observe` is a bounded, offline question correlator. Supply
 `observe(table, event, bytes, lifetime)` with one DNS payload at a time.
 
-* Assign each captured or reassembled message a unique nonzero `record_id`.
+* Assign each captured record a stable, unique nonzero `record_id`.
+  Coalesced messages can share the completion packet ID. Retain the
+  direction and message ordinal as well to distinguish them.
   `flow` is a nonzero identifier for both endpoints, transport, interface
   and capture scope together. For a stream, include connection identity.
   Set `direction` to 0 or 1 consistently for the two directions.
@@ -28,6 +30,14 @@ records separately. TC is distinct from a short captured question.
 | `INCOMPLETE` | Header or question is short. Header fields survive a partial question. |
 | `UNSUPPORTED` | Outside the opcode, question count or decoder budget profile. |
 | `INVALID` | Invalid metadata or malformed question. Invalid metadata leaves the table unchanged. |
+
+For a query or a unique response, `query_slot` is the one-based position
+of the corresponding question in this table. All other findings have
+zero. Two live questions occupy distinct slots even if they arrived in
+the same packet. A matched reply consumes its slot immediately. The next
+insertion can reuse a position after a reply, expiry, eviction or reset.
+Keep this temporary link within its table and request lifetime. Persist
+the packet and message identity separately.
 
 `packet` is always the current record ID. `matches` and `expired` count the
 valid entries in `candidates` and `expired_ids`, respectively. Both arrays

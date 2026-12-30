@@ -24,6 +24,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | I want to… | Start with | Guide |
 | --- | --- | --- |
 | Read annotations or drop counts, compare files, or write a subset | `--metadata`, `--names`, `--compare`, `--capture`, `--capture-names` | [Capture files](guides/captures.md) |
+| Save DNS questions and replies across split TCP segments | `--decode dns PORT --capture-exchanges` | [Matched DNS messages](guides/dns.md) |
 | Save an HTTP/1 request and its complete response | `--decode http PORT --capture-exchanges` | [HTTP exchange packets](guides/captures.md#save-an-http-exchange) |
 | Save entire TCP flows matching a packet or application event | `--tcp --capture-flows` or `--decode NAME PORT --capture-flows` | [Whole flows](guides/captures.md#save-whole-flows-matching-an-event) |
 | Save packets matching a TCP or application filter | `--tcp --capture` or `--decode NAME PORT --capture` | [Event subsets](guides/captures.md#save-packets-that-complete-matching-events) |
@@ -105,6 +106,7 @@ the stored representation.
 | 16 | Unsupported or conflicting content coding |
 | 17 | Invalid or incomplete compressed representation |
 | 18 | Capture changed between reads during flow or exchange export |
+| 19 | Selected DNS exchange is incomplete, invalid or ambiguous |
 
 Diagnostics go to standard error. A late error can leave earlier complete lines on standard output. Check the process exit code before treating a result as complete.
 

@@ -364,6 +364,9 @@ a complete capture, so use a capture-wide query for reset flows.
 
 ## Query DNS over TCP across conversations
 
+To retain the matching questions, replies and contributing TCP segments,
+see [Save matched DNS messages](dns.md).
+
 ```sh
 build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --where 'dns.qname=example.test && dns.response_to=4'
 build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --tsv tcp.stream,dns.id,dns.qtype,dns.tcp.offset,dns.tcp.start_packet,dns.response_to
