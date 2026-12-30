@@ -64,7 +64,7 @@ peers:
 	            ' trace.log
 	        fi
 	        case "$$mode" in
-	            browser) printf "ready\nh3\npage\nh3\nconnect\ntext\nclose\nfin\nh3\npage\nh3\npage\n" | diff -u - peer.log ;;
+	            browser) printf "ready\nh3\npage\nh3\nconnect\ntext\nclose\nfin\nh3\npage\nh3\npage\nh3\nconnect\nh3\nconnect\nh3\nconnect\ntext\nclose\nfin\nh3\npage\n" | diff -u - peer.log ;;
 	            untrusted) if grep -qx connect peer.log; then exit 1; fi ;;
 	            remote) printf "ready\nh3\nconnect\ntext\nclose\nfin\n" | diff -u - peer.log ;;
 	            omit|zero) printf "ready\nh3\n" | diff -u - peer.log ;;
@@ -79,4 +79,4 @@ peers:
 browser:
 	timeout 180 $(OMEGA) --check --verify $(SRC)/browser/build.omg </dev/null
 	timeout 180 $(OMEGA) build --build-dir build/browse $(SRC)/browser/build.omg </dev/null
-	$(MAKE) -f $(SRC)/Makefile peers SCENARIOS=browser OUT=build/browse PROGRAM=socket_browser EXPECTED_BINDS=4
+	$(MAKE) -f $(SRC)/Makefile peers SCENARIOS=browser OUT=build/browse PROGRAM=socket_browser EXPECTED_BINDS=8
