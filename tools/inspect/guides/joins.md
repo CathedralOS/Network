@@ -51,6 +51,58 @@ interface, device and VLAN stack as the connection. They follow aliases
 within one Answer section and ignore Additional addresses. Connections
 observed before a reply keep their original result.
 
+## Follow the first TLS response
+
+`--joins --tls PORT` follows the TCP opening into the first visible
+ClientHello and server reaction on that service port. It keeps original
+packet and stream numbers. DNS candidates still freeze at the SYN.
+Use an explicit nonzero port and optionally filter the first TCP packet.
+
+```sh
+make -f tests/differential/Makefile tls-joins
+build/inspect/inspect build/differential/joins-tls.pcap --joins --tls 443 --where 'tcp.stream=0'
+gzip -dc tests/differential/tls-retry.pcap.gz | build/inspect/inspect /dev/stdin --joins --tls 18445
+```
+
+The generated example starts with DNS packets 1 and 2, then SYN 3,
+SYN-ACK 4 and ACK 5. ClientHello spans packets 6–7. The server reply
+spans packets 8–9. All DNS evidence remains available when filtering.
+In the `tls` object, `client_first` and `server_first` identify the
+starting packets. `client_packet` and `server_packet` identify completion
+of the observed TLS records. The values below share `time.resolution`.
+
+| Duration | Example | Interpretation |
+| --- | --- | --- |
+| `ack_to_client_ticks` | 3000 | Final TCP handshake ACK to complete ClientHello |
+| `response_ticks` | 5000 | Complete ClientHello to complete server reaction |
+| `query_to_response_ticks` | 14000 | Original DNS question to server reaction |
+
+A reaction can be `server_hello`, `retry` (HelloRetryRequest), or
+`fatal_alert` with a visible alert description. None proves successful
+authentication. `clock` describes the response measurement. A missing,
+disputed or reversed duration is null. The full duration additionally
+requires one unambiguous live DNS answer, a matching SNI, comparable
+timestamps and a complete TCP opening before the client hello. No
+encrypted traffic is interpreted.
+
+`sni` describes a case-insensitive comparison of the visible server
+name against **the original question**, even for an alias. Only live
+candidates participate. `agreeing_replies` lists matching reply packet
+numbers. No hostnames leave this report. A shared IP can still have
+`status: ambiguous` with a single `agrees` result. More than one match
+reports `multiple`. Other results include `different`, `no_candidate`,
+`absent` (no SNI), `unobserved` (no ClientHello), `unsupported` and
+`incomplete`. SNI can refer to an outer name or a different intended
+service. Agreement alone cannot prove which lookup an application used.
+
+Only the selected streams occupy TLS storage. They require in-order
+bytes until the first reaction. A gap, overlap, reset, truncated payload,
+partial hello or unanswered request remains explicit. For reordered
+input use [single-stream replay](applications.md). At most 64 partial
+hellos can retain 4096 bytes each. A TLS resource limit increments
+`tls_limited` and sets exit 4. This view produces JSON rows only.
+Use plain `--joins` for opening-only capture and Protobuf output.
+
 ## Export metadata to another tool
 
 Use [`--joins --protobuf`](protobuf.md#dns-and-tcp-openings) to separate the

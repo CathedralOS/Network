@@ -1,0 +1,206 @@
+// Optional state for --joins --tls. TCP and DNS selection still use the
+// first packet. Freeze each observation at the first visible TLS reaction.
+use {network_joins}/answers.omg;
+use {network_joins}/connect.omg;
+use {network_joins}/service.omg;
+use {network_joins}/age.omg;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg;
+use {network_conversations}/timing.omg;
+use {network_streams}/hello_timing.omg as reaction;
+use {network_streams}/timeline.omg;
+use {network_streams}/selected.omg;
+use {network_streams}/ordered.omg as order;
+use {network_tls_records}/hello.omg;
+use {network_tls_records}/control.omg;
+
+public data Trace {
+    clock: |reaction|::Clock;
+    pairing: |reaction|::Finding;
+    client_first: u64;
+    server_first: u64;
+    server_packet: u64;
+    selected_version: u16;
+    retry: bool8;
+    fatal: bool8;
+    description: u8;
+    failed: u8;
+    names: |service|::Comparison;
+    after_ack: |service|::Duration;
+    elapsed: |service|::Duration;
+}
+
+public data Workspace {
+    port: u16;
+    questions: |service|::Questions;
+    rows: [Trace; 4096];
+    senders: [|timeline|::Sender; 8192];
+    pool: [|timeline|::Scratch; 64];
+    sample: [|selected|::Sample; 1];
+    limited: u64;
+}
+
+public machine remember(
+    work: @mutable Workspace,
+    reply_index: u64,
+    report: @|packet|::Report,
+    frame: @[u8]
+) {
+    let start: u64 = report.dns_offset;
+    let stop: u64 = start +| report.dns_length;
+    match start <= stop && stop <= frame.length {
+        true -> |service|::remember(@mutable work.questions, reply_index, @frame[start..stop]),
+        false -> {}
+    };
+}
+
+public machine observe(
+    work: @mutable Workspace,
+    flow_index: u64,
+    reverse: bool8,
+    number: u64,
+    capture: |record|::Record,
+    report: @|packet|::Report,
+    frame: @[u8],
+    answers: @|answers|::Table,
+    finding: @|connect|::Finding,
+    opening: |record|::Record,
+    tcp: @|timing|::Entry
+) {
+    let transport: |packet|::Transport = report.transport;
+    let start: u64 = transport.offset +| transport.header;
+    let stop: u64 = transport.offset +| transport.captured;
+    let client: bool8 = transport.destination.port == work.port && (transport.source.port != work.port || !reverse);
+    match {
+        flow_index >= 4096 || finding.status == |connect|::Status::Midstream -> {},
+        work.rows[flow_index].clock.answered || work.rows[flow_index].failed != 0 -> {},
+        start > stop || stop > frame.length || transport.declared < transport.header || report.fragmented -> {
+            work.rows[flow_index].failed = |order|::TRUNCATED;
+            |timeline|::reset(@mutable work.senders[flow_index * 2], @mutable work.pool[..]);
+            |timeline|::reset(@mutable work.senders[flow_index * 2 + 1], @mutable work.pool[..]);
+        },
+        _ -> {
+            let segment: |order|::Segment = |order|::Segment {
+                packet: number,
+                flags: transport.flags,
+                sequence: transport.sequence,
+                declared: transport.declared - transport.header
+            };
+            let sender: u64 = match client {
+                true -> flow_index * 2,
+                false -> flow_index * 2 + 1
+            };
+            let peer: u64 = match client {
+                true -> sender +| 1,
+                false -> sender -| 1
+            };
+            let trace: @mutable Trace = @mutable work.rows[flow_index];
+            let source: @mutable |timeline|::Sender = @mutable work.senders[sender];
+            let pool: @mutable [|timeline|::Scratch] = @mutable work.pool[..];
+            mutable batch: |timeline|::Batch = |timeline|::begin(source, pool, segment, stop - start);
+            match source.tcp.status >|order|::RUNNING || !source.hello_done {
+                true ->
+                    records(
+                        trace,
+                        source,
+                        pool,
+                        @mutable work.sample,
+                        @mutable batch,
+                        @frame[start..stop],
+                        client,
+                        capture,
+                        @work.questions,
+                        answers,
+                        finding,
+                        opening,
+                        tcp,
+                        stop - start
+                    ),
+                false -> {}
+            };
+            match trace.failed != 0 || trace.clock.answered {
+                true -> {
+                    |timeline|::reset(source, pool);
+                    |timeline|::reset(@mutable work.senders[peer], pool);
+                },
+                false -> {}
+            };
+            match trace.failed == |order|::LIMIT {
+                true -> {
+                    work.limited = work.limited +| 1;
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine records(
+    trace: @mutable Trace,
+    source: @mutable |timeline|::Sender,
+    pool: @mutable [|timeline|::Scratch],
+    sample: @mutable [|selected|::Sample; 1],
+    batch: @mutable |timeline|::Batch,
+    payload: @[u8],
+    client: bool8,
+    capture: |record|::Record,
+    questions: @|service|::Questions,
+    answers: @|answers|::Table,
+    finding: @|connect|::Finding,
+    opening: |record|::Record,
+    tcp: @|timing|::Entry,
+    remaining: u64
+)
+    terminates by remaining
+{
+    let item: |timeline|::Event = |timeline|::next_selected(source, pool, @mutable sample[..], batch, payload);
+    let timed: bool8 = |age|::comparable_ticks(opening, capture);
+    let paired: |reaction|::Finding = |reaction|::observe(@mutable trace.clock, item, client, batch.packet, timed, capture.timestamp);
+    let size: u64 = sample[0].host_length;
+    match {
+        source.tcp.status >|order|::RUNNING -> {
+            trace.failed = source.tcp.status;
+        },
+        !item.ready || item.hello.status == |hello|::SHORT -> {},
+        paired.response -> {
+            trace.pairing = paired;
+            trace.server_first = item.first;
+            trace.server_packet = batch.packet;
+            trace.fatal = item.control.status == |control|::VISIBLE;
+            trace.description = item.control.description;
+            trace.retry = item.hello.retry;
+            trace.selected_version = match item.hello.selected_version != 0 {
+                true -> item.hello.selected_version,
+                false -> item.hello.legacy
+            };
+            match paired.measured && trace.after_ack.measured {
+                true -> {
+                    trace.elapsed = |service|::elapsed(answers, finding, trace.names, opening, capture);
+                },
+                false -> {}
+            };
+        },
+        item.hello.status == |hello|::LIMIT -> {
+            trace.failed = |order|::LIMIT;
+        },
+        client && item.hello.status == |hello|::OK && item.hello.client && size <= 8192 -> {
+            trace.client_first = item.first;
+            trace.names = |service|::compare(questions, answers, finding, @sample[0].host [..size]);
+            let ack: |timing|::Opening = tcp.opening;
+            match ack.stage == |timing|::Stage::Complete && ack.timed && timed && !tcp.clock.mixed && tcp.clock.regressions == 0 && ack.ack <= item.first
+                    && ack.final_tick <= capture.timestamp {
+                true -> {
+                    trace.after_ack = |service|::Duration { measured: true, ticks: capture.timestamp - ack.final_tick };
+                },
+                false -> {}
+            };
+        },
+        _ -> {
+            trace.failed = |order|::INVALID;
+        }
+    };
+    transition {
+        !item.ready || trace.failed != 0 || trace.clock.answered || source.hello_done || remaining == 0 -> {},
+        _ -> records(trace, source, pool, sample, batch, payload, client, capture, questions, answers, finding, opening, tcp, remaining - 1)
+    }
+}

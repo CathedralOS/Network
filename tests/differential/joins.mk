@@ -56,3 +56,40 @@ joins:
 	  rc=0; timeout 10 $(INSPECT) $(JOIN_CAPTURE) --joins --capture $$options >$(D)/joins-refused 2>/dev/null || rc=$$?; test "$$rc" = 2; test ! -s $(D)/joins-refused; \
 	done
 	$(MAKE) -s -f tests/schema/joins.mk check D=$(D) INSPECT=$(INSPECT)
+
+.PHONY: tls-joins
+compare: tls-joins
+TEXT2PCAP ?= text2pcap
+tls-joins:
+	mkdir -p $(D)
+	timeout 10 $(TSHARK) -nr $(SRC)/tls-controls.pcap.gz -Tfields -e frame.number -e tcp.payload | awk -f $(SRC)/joins-tls.awk >$(D)/joins-tls.dump
+	timeout 10 $(TEXT2PCAP) -q -F pcap -l 101 -t '%H:%M:%S.%f' $(D)/joins-tls.dump $(D)/joins-tls.pcap
+	ulimit -s 6144; timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins --tls 443 >$(D)/joins-tls.jsonl
+	# Independently recover each selected phase and completion packet.
+	timeout 10 $(TSHARK) -nr $(D)/joins-tls.pcap -Y 'tcp.stream==0 or frame.number<3' -Tfields \
+	  -e frame.number -e frame.time_relative -e dns.qry.name -e dns.response_to -e tcp.stream -e tcp.analysis.initial_rtt \
+	  -e tls.handshake.type -e tls.handshake.extensions_server_name | \
+	  awk -F '\t' 'function micros(time) { return int(time*1000000+.5) } \
+	    $$4!="" {query=$$4; reply=$$1; name=tolower($$3)} $$6!="" && !ack {ack=$$1} \
+	    $$7=="1" {client=$$1; sni=$$8} $$7~/^2(,|$$)/ {server=$$1} {ticks[$$1]=micros($$2)} \
+	    END {if (!name || name!=sni || !query || !ack || !client || !server) exit 1; OFS="\t"; \
+	      print query,reply,ack,client,server,ticks[client]-ticks[ack],ticks[server]-ticks[client],ticks[server]-ticks[query]}' >$(D)/joins-tls.reference
+	jq -r 'select(.stream==0) | [.live[0].query_packet,.live[0].reply_packet,.tcp.ack_packet,.tls.client_packet,.tls.server_packet,.tls.ack_to_client_ticks,.tls.response_ticks,.tls.query_to_response_ticks] | @tsv' \
+	  $(D)/joins-tls.jsonl | diff -u $(D)/joins-tls.reference -
+	jq -esf $(SRC)/joins-tls.jq $(D)/joins-tls.jsonl
+	timeout 10 $(TSHARK) -nr $(SRC)/tls-controls.pcap.gz -Tfields -e frame.number -e tcp.payload | awk -v pressure=1 -f $(SRC)/joins-tls.awk >$(D)/joins-busy.dump
+	timeout 10 $(TEXT2PCAP) -q -F pcap -l 101 -t '%H:%M:%S.%f' $(D)/joins-busy.dump $(D)/joins-busy.pcap
+	rc=0; timeout 10 $(INSPECT) $(D)/joins-busy.pcap --joins --tls 443 >$(D)/joins-busy.jsonl 2>/dev/null || rc=$$?; test "$$rc" = 4
+	jq -es 'length==66 and .[64].tls.status=="limit" and .[-1].tls_limited==1 and all(.[:64][]; .tls.status=="partial")' $(D)/joins-busy.jsonl
+	timeout 10 $(INSPECT) $(D)/joins-busy.pcap --joins --tls 443 --where 'tcp.stream=64' | \
+	  jq -es 'length==2 and .[0].stream==64 and .[0].tls.status=="unanswered" and .[-1].tls_limited==0'
+	timeout 10 $(EDITCAP) -F pcapng $(D)/joins-tls.pcap $(D)/joins-tls.pcapng
+	timeout 10 $(INSPECT) /dev/stdin --joins --tls 443 --where 'tcp.stream=2' <$(D)/joins-tls.pcapng | \
+	  jq -es 'length==2 and .[0].stream==2 and .[0].tls.agreeing_replies==[20] and .[-1].selected==1 and .[-1].responses==12'
+	gzip -dc $(SRC)/tls-retry.pcap.gz | timeout 10 $(INSPECT) /dev/stdin --joins --tls 18445 | \
+	  jq -es 'length==2 and .[0].tls.status=="retry" and .[0].tls.client_packet==4 and .[0].tls.server_packet==6 and .[0].tls.version==772'
+	gzip -dc $(SRC)/tls-controls.pcap.gz | timeout 10 $(INSPECT) /dev/stdin --joins --tls 18444 | \
+	  jq -es 'map(.tls.alert)==[70,120,null,null] and .[2].tls.status=="server_hello" and .[2].tls.server_packet==26'
+	for args in '--tls' '--tls 0' '--tls 65536' '--tls abc' '--tls 443 --protobuf' '--tls 443 --capture'; do \
+	  rc=0; timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins $$args >/dev/null 2>&1 || rc=$$?; test "$$rc" = 2; \
+	done
