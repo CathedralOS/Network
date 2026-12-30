@@ -18,6 +18,9 @@ build/inspect/inspect tests/replay/dns.pcap --where dns.answer.ttl
 build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl --where udp.src_port=53
 ```
 
+Use [capture metadata](#capture-metadata) to read interface drop counters,
+packet annotations and section information separately.
+
 The syntax is `inspect FILE [FIELD,... | --tsv FIELD,...] [--where EXPR]`. Run `inspect --fields` without a capture to list one JSON object per known field, for example `{"version":1,"id":20,"name":"udp.src_port"}`. Predicates use exact case-sensitive names. An unknown predicate name is an error. A bare name tests existence. See [expression semantics](../../analysis/query/README.md) for logical operators, numeric ranges, IP prefixes, MAC addresses, byte searches and bounded parser limits.
 
 Packet selection precedes field projection. The last command above selects only packet 2, whose UDP source port is 53, and exports its DNS answer TTL of 300. Original packet numbers and byte offsets are preserved. No match yields an empty output stream with exit code zero.
@@ -1009,3 +1012,36 @@ build/inspect/inspect tests/differential/quic.pcap --tsv 'quic.version[1]@offset
 
 The output retains the long-header evidence when a trailing short header
 prevents further decoding. This mode has no connection keys or plaintext.
+
+## Capture metadata
+
+```sh
+build/inspect/inspect tests/differential/metadata.pcapng --metadata
+build/inspect/inspect tests/differential/metadata.pcapng --metadata |
+  jq 'select(.kind=="interface_statistics") | [.section,.interface,.received,.interface_dropped,.os_dropped]'
+```
+
+This independent JSON Lines view accepts no packet filter. Classic captures
+yield one `pcap` row. PCAPNG emits section and interface rows even without
+packets. Join on **section and interface**. Use `resolution` and signed
+`offset_seconds` from that interface for all timestamp ticks. Values that
+can span 64 bits in the option payload are decimal strings. A missing key
+means the writer supplied no value.
+
+- `interface_statistics` gives sample ticks, optional interval bounds,
+  received, accepted, delivered and dropped packet counts. Preserve each
+  observation separately.
+- `packet_metadata` contains optional flags, packet ID, queue and packet
+  drop count. The one-based packet number follows the normal inspector.
+- `annotation` records a comment, interface name or description, hardware,
+  OS or writer application with block and value offsets. Multiple comments
+  stay separate. UTF-8 values through 2,048 bytes appear as JSON text with
+  control bytes escaped. Longer values or invalid UTF-8 use lowercase hex
+  in chunks of at most 2,048 original bytes. Join by `value_offset` and
+  order by byte `chunk_offset`. The total `length` counts bytes.
+
+Comments, host metadata and packet annotations may contain sensitive or
+misleading data. Treat them as untrusted. Only this opt-in view prints
+annotation text. It omits name and address records, decryption secrets,
+private options and unknown blocks. A malformed block stops the stream
+with status 5. Prior output remains valid.

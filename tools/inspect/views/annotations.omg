@@ -1,0 +1,242 @@
+// The only view that prints capture-supplied annotation text. Deliberately
+// skip secrets, addresses, private options and name resolution blocks.
+use input.omg;
+use output.omg as out;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {network_pcapng}/blocks.omg as b;
+use {network_pcapng}/metadata.omg as meta;
+use {network_pcap}/pcap.omg as pc;
+use {network_pcapng}/pcapng.omg as ng;
+use {network_pcapng}/options.omg as opt;
+
+data Source [copy] {
+    section: u64;
+    block: u64;
+    id: u64;
+    kind: u64;
+    index: u64;
+}
+
+machine start(
+    line: @mutable |out|::Line,
+    source: Source,
+    label: @[u8]
+) {
+    |out|::begin(line, label);
+    |out|::attribute(line, "section", source.section);
+    |out|::attribute(line, "block_offset", source.block);
+    match source.kind != |b|::HEADER {
+        true -> |out|::attribute(line, "interface", source.id),
+        false -> {}
+    };
+    match source.kind == |b|::ENHANCED {
+        true -> |out|::attribute(line, "packet", source.index),
+        false -> {}
+    };
+}
+
+machine end(
+    line: @mutable |out|::Line
+) -> bool8 {
+    |out|::text(line, "}\n");
+    |out|::write_line(line)
+}
+
+public machine emit(
+    line: @mutable |out|::Line,
+    cursor: @|input|::Cursor,
+    block: @[u8],
+    offset: u64,
+    index: u64,
+    packet: bool8
+) -> bool8 {
+    mutable info: |meta|::Details;
+    let valid: bool8 = cursor.next_generation && |meta|::read(@cursor.pcapng, block, @mutable info);
+    let source: Source = Source {
+        section: cursor.pcapng.section,
+        block: offset,
+        id: info.interface_id,
+        kind: info.block.kind,
+        index: index
+    };
+    let ok: bool8 = match {
+        !cursor.next_generation && packet -> true,
+        !cursor.next_generation -> {
+            let fmt: |pc|::Format = cursor.pcap.format;
+            |out|::begin(line, "pcap");
+            byte_order(line, fmt.little);
+            |out|::attribute(line, "snaplen", fmt.snaplen);
+            |out|::attribute(line, "link_type", fmt.link_type);
+            |out|::attribute(line, "link_flags", fmt.link_flags);
+            match fmt.nanos {
+                true -> |out|::attribute(line, "resolution", 9),
+                false -> |out|::attribute(line, "resolution", 6)
+            };
+            end(line)
+        },
+        !valid -> false,
+        source.kind == |b|::HEADER -> {
+            start(line, source, "section");
+            byte_order(line, info.block.little);
+            end(line)
+        },
+        source.kind == |b|::INTERFACE && source.id < 32 -> {
+            let iface: |ng|::Interface = cursor.pcapng.interfaces[source.id];
+            start(line, source, "interface");
+            |out|::attribute(line, "link_type", iface.link_type);
+            |out|::attribute(line, "snaplen", iface.snaplen);
+            |out|::attribute(line, "resolution", iface.resolution);
+            |out|::text(line, ",\"offset_seconds\":\"");
+            |out|::signed(line, iface.offset_seconds);
+            |out|::text(line, "\"");
+            end(line)
+        },
+        source.kind == |b|::ENHANCED && (info.present[2] || info.present[4] || info.present[5] || info.present[6]) -> {
+            start(line, source, "packet_metadata");
+            counters(line, @info, 2);
+            end(line)
+        },
+        source.kind == |b|::STATISTICS -> {
+            start(line, source, "interface_statistics");
+            |out|::quoted(line, "ticks", info.ticks);
+            counters(line, @info, 2);
+            end(line)
+        },
+        _ -> true
+    };
+    ok && strings(line, source, block, @info, 0)
+}
+
+machine byte_order(
+    line: @mutable |out|::Line,
+    little: bool8
+) {
+    match little {
+        true -> |out|::text(line, ",\"order\":\"little\""),
+        false -> |out|::text(line, ",\"order\":\"big\"")
+    };
+}
+
+machine counters(
+    line: @mutable |out|::Line,
+    info: @|meta|::Details,
+    i: u64
+)
+    terminates by 9u64 -| i
+{
+    match i < 9 && info.present[i] {
+        true -> |out|::quoted(line, |meta|::counter(info.block.kind, i), info.counters[i]),
+        false -> {}
+    };
+    transition {
+        i >= 8 -> {},
+        _ -> counters(line, info, i + 1)
+    }
+}
+
+machine strings(
+    line: @mutable |out|::Line,
+    source: Source,
+    block: @[u8],
+    info: @|meta|::Details,
+    i: u64
+) -> bool8
+    terminates by 256u64 -| i
+{
+    let ok: bool8 = match i < 256 && i < info.count {
+        true -> {
+            let item: |opt|::Option = info.strings[i];
+            let stop: u64 = item.start +| item.size;
+            item.start <= stop && stop <= block.length && chunks(
+                line,
+                source,
+                |meta|::label(source.kind, item.code),
+                @block[item.start..stop],
+                source.block +| item.start,
+                0
+            )
+        },
+        false -> false
+    };
+    transition {
+        i == info.count -> true,
+        i >= 256 || !ok -> false,
+        _ -> strings(line, source, block, info, i + 1)
+    }
+}
+
+// Keep exact original bytes even for invalid UTF-8 and very long strings.
+// Emit at most 2048 input bytes per row, preserving unambiguous offsets.
+machine chunks(
+    line: @mutable |out|::Line,
+    source: Source,
+    label: @[u8],
+    bytes: @[u8],
+    offset: u64,
+    pos: u64
+) -> bool8
+    requires pos <= bytes.length
+    terminates by bytes.length - pos
+{
+    let stop: u64 = match bytes.length - pos > 2048 {
+        true -> pos + 2048,
+        false -> bytes.length
+    };
+    start(line, source, "annotation");
+    |out|::attribute(line, "block_type", source.kind);
+    |out|::attribute(line, "value_offset", offset);
+    |out|::attribute(line, "length", bytes.length);
+    |out|::text(line, ",\"option\":\"");
+    |out|::text(line, label);
+    |out|::text(line, "\"");
+    match bytes.length <= 2048 && |obs|::valid_utf8(bytes) {
+        true -> {
+            |out|::text(line, ",\"text\":\"");
+            escape(line, bytes, 0, false);
+        },
+        false -> {
+            |out|::attribute(line, "chunk_offset", pos);
+            |out|::text(line, ",\"hex\":\"");
+            escape(line, @bytes[pos..stop], 0, true);
+        }
+    };
+    |out|::text(line, "\"");
+    let written: bool8 = end(line);
+    transition {
+        !written -> false,
+        stop == bytes.length -> true,
+        _ -> chunks(line, source, label, bytes, offset, stop)
+    }
+}
+
+machine escape(
+    line: @mutable |out|::Line,
+    bytes: @[u8],
+    i: u64,
+    hex: bool8
+)
+    terminates by bytes.length -| i
+{
+    let digits: [u8; 16] = "0123456789abcdef";
+    match i < bytes.length {
+        true -> {
+            let c: u8 = bytes[i];
+            let pair: [u8; 2] = [digits[(c as u64) >> 4u64], digits[(c as u64) & 15]];
+            match {
+                hex -> |out|::text(line, @pair[..]),
+                c < 32 || c == 127 -> {
+                    |out|::text(line, "\\u00");
+                    |out|::text(line, @pair[..]);
+                },
+                c == 34 -> |out|::text(line, "\\\""),
+                c == 92 -> |out|::text(line, "\\\\"),
+                _ -> |out|::text(line, @bytes[i..i + 1])
+            };
+        },
+        false -> {}
+    };
+    transition {
+        i >= bytes.length -> {},
+        _ -> escape(line, bytes, i + 1, hex)
+    }
+}

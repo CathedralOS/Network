@@ -8,7 +8,7 @@ Import `network_pcapng/pcapng.omg` and `network_pcap/record.omg` through the two
 - Interface Description Blocks with LINKTYPE, snapshot length, decimal or binary timestamp resolution and signed seconds offset. The default resolution is microseconds. Snapshot length zero means unlimited.
 - Enhanced Packet Blocks with original length, captured length, section and interface IDs, raw 64-bit timestamp and zero-copy payload coordinates. The two timestamp words are always high then low. Each word uses section byte order.
 - Simple Packet Blocks use interface zero and expose `has_time == false`. The captured size is derived from original length and the interface snapshot limit.
-- Unknown blocks with valid framing are skipped as Metadata. Obsolete Packet Blocks and unsupported versions return Unsupported. Unknown options are skipped after checking their lengths. No private block semantics, name lookup, secrets interpretation or annotation export.
+- Unknown blocks with valid framing are skipped as Metadata. Obsolete Packet Blocks and unsupported versions return Unsupported. Unknown options are skipped after checking their lengths. No private block semantics, name lookup or secrets interpretation.
 
 The reader validates block alignment, trailing length, options, interface references and packet extent before committing state. A bad input does not advance the reader. Resource bounds are 32 interfaces per section and 256 options per recognized block including the end marker. Exceeding either returns Limit. Only the first `count` interfaces belong to the current section.
 
@@ -84,3 +84,27 @@ fractional digits and keeps every nonzero digit beyond nanoseconds.
 Negative fractional times use a minus sign on the full magnitude. The
 tests round-trip both one tick and the maximum tick count at every binary
 and decimal resolution code.
+
+## Annotations and loss counters
+
+Pass the exact retained block to [metadata.read](metadata.omg) immediately
+after a successful `read_window`. Use the current Reader and fresh Details
+storage. Discard the result on failure. Option spans are relative to the
+start of that block. Add its original file offset for absolute coordinates.
+Comments retain wire order and may repeat. Interface IDs start at zero
+again after a new Section Header Block.
+
+The reader now recognizes Interface Statistics Blocks. It checks the fixed
+length, interface reference and options before advancing. Options 2–8
+are singletons of eight bytes. Start, end and observation timestamps use a
+high word followed by a low word. Counters use ordinary section byte order.
+For Enhanced Packet Blocks, flags and queue are four-byte singletons.
+Packet ID and drop count are eight-byte singletons. A second occurrence or
+wrong width is invalid. The `present` array distinguishes an absent counter
+from a recorded zero. Index it by option code and use `counter(kind, code)`
+for the corresponding name.
+
+An interface sample describes the original observation interval. Never add
+successive samples or packet drop counts together without knowing the
+capture provider's semantics. A filtered subset still omits statistics
+blocks since their counts would describe the source rather than the subset.
