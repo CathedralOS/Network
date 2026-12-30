@@ -18,6 +18,8 @@ provider is needed for [response field tests](../../protocols/http/response_fiel
 For HSTS, cookies, IDNA and Alt-Svc across navigations, start with
 [HTTP/3 browser navigation](../http3_browser/). It keeps browser state
 separate from the replacement trust model used by other transports.
+For one accepted document followed by up to eight linked GETs, use the
+[browser document API](../http3_browser/#document-and-linked-resources).
 
 ## Calling the client
 
@@ -97,11 +99,27 @@ per decoded field section, names through 256 bytes and values through
 8192 bytes. It rejects trailers, duplicate lengths, malformed pseudo-fields
 and body-length mismatches. Body bytes retain any content coding. There
 is no cookie or browser policy, automatic redirect, pool,
-0-RTT, connection migration, HTTP/2 fallback or connection reuse across batches.
+0-RTT, connection migration, HTTP/2 fallback or connection reuse across calls.
 Opaque handles are private. Native structures use the Linux x86-64 layout
 in quiche.h, with 16-byte sockaddr_in, 28-byte sockaddr_in6, 32-byte receive info, 288-byte
 send info and 32-byte header descriptors. Treat an ABI upgrade as a
 reviewed dependency change.
+
+## Dependent GETs
+
+[dependent.omg](dependent.omg) is the trusted adapter for a page followed
+by one group on its original connection. The browser policy accepts the
+first response and supplies a discovery callback. Only after the
+complete group passes browser checks does the adapter recheck every
+request and cookie under the original grant. Stream zero is retired.
+Each child has a new client stream ID, starting with 4. The same native
+QUIC and QPACK state, UDP socket and deadline cover both stages.
+
+No connection handle leaves the adapter. Every return after a successful
+bind closes the socket. A failed group can follow an accepted document,
+and a partial send never triggers a retry. Check the aggregate outcome
+before inspecting child slots. See [the browser caller](../http3_browser/document.omg)
+for the policy, parser and result contract.
 
 ## Incremental delivery and cancellation
 

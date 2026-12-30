@@ -1,0 +1,233 @@
+// Two sequential GET batches on one verified connection. The application
+// sees a decoded document and bounded child slots. Native handles, endpoint
+// selection and the original deadline remain private through teardown.
+use {system}/virtual_memory/virtual_memory.omg as memory;
+use {system}/time/time_host.omg as timer;
+use {system}/network/network.omg as net;
+use {system}/random/random.omg;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/authority/time_authority.omg as clock;
+use model.omg;
+use fetch.omg;
+use streams.omg;
+use transport.omg;
+use delivery.omg;
+
+public data Buffer {
+    jobs: [|model|::Request; 8];
+    cookies: [|model|::Cookie; 8];
+    heads: [|fetch|::Block; 8];
+    body: [u8; 524288];
+}
+
+public data Selection {
+    case Ready(count: u64);
+    case Cancel;
+}
+
+public trait Discover<State, Resource> {
+    machine collect(
+        state: @mutable State,
+        grant: @[u8],
+        document: @Resource,
+        children: @mutable [Resource]
+    ) -> Selection
+        reaches |memory|::OsPageMemory
+        blocks?
+        terminates?;
+}
+
+// A trusted browser adapter owns response metadata, content decoding and
+// credential policy. The discovery callback cannot select outgoing headers.
+public trait Policy<App, Context, Resource> {
+    machine accept(
+        app: @mutable App,
+        context: @mutable Context,
+        grant: @[u8],
+        ca: @[u8],
+        document: @mutable Resource,
+        head: @|fetch|::Block,
+        response: |model|::Response,
+        encoded: @[u8; 65536]
+    ) -> bool8
+        reaches |timer|::TimeHost + |clock|::ClockObservation + |trust|::ForeignCodeExecution;
+
+    machine prepare(
+        app: @mutable App,
+        context: @mutable Context,
+        grant: @[u8],
+        ca: @[u8],
+        timeout_ms: u32,
+        children: @mutable [Resource],
+        buffer: @mutable Buffer
+    ) -> bool8
+        reaches |timer|::TimeHost + |clock|::ClockObservation + |trust|::ForeignCodeExecution;
+}
+
+// Only invoke with a prepared document GET in slot zero. The follow-up
+// result is usable after the application policy accepted the page and
+// authorized a nonempty group. Never replay a partial group.
+public machine load<App, Context, Resource, State, const Browser: Policy<App, Context, Resource>, const Links: Discover<State, Resource>>(
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    timeout_ms: u32,
+    document: @mutable Resource,
+    state: @mutable State,
+    children: @mutable [Resource],
+    buffer: @mutable Buffer
+) -> |model|::Batch
+    blocks?
+    terminates?
+{
+    let deadline: u64 = |transport|::now() +| (timeout_ms as u64);
+    mutable connection: |model|::Connection;
+    mutable route: |model|::Handshake;
+    mutable connection_id: [u8; 16];
+    connection.count = 1;
+    connection.negotiate = true;
+    let authorized: bool8 = children.length <= 8 && |fetch|::prepare(@mutable connection, grant, @buffer.jobs[..1], 0, 65536, 0, true) && |fetch|::select_cookies(
+        @mutable connection,
+        @buffer.cookies[..1],
+        0
+    ) && |fetch|::handshake(@connection, @mutable route, source, peer, ca, timeout_ms);
+    mutable result: |model|::Batch;
+    result.outcome = match {
+        !authorized -> |model|::REFUSED,
+        !blocks? |random|::fill(@mutable connection_id[..]) -> |model|::FAILED,
+        _ ->
+            match blocks? |net|::NetworkService::bind_datagram(route.local) {
+                |net|::DatagramSocketOutcome::Ok { socket } -> {
+                    mutable client: |net|::DatagramSocket = move socket;
+                    let opened: bool8 = |transport|::open(@mutable connection, @client, @route, @connection_id, deadline);
+                    let status: u8 = match opened {
+                        false -> |model|::FAILED,
+                        true -> blocks? exchange::<App,
+                        Context, Resource, State, Browser, Links>(
+                            @mutable connection,
+                            @mutable client,
+                            app,
+                            context,
+                            grant,
+                            ca,
+                            document,
+                            state,
+                            children,
+                            buffer
+                        )
+                    };
+                    blocks? |transport|::finish(@mutable connection, @mutable client);
+                    let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(client);
+                    match {
+                        status != |model|::OK -> status,
+                        !(closed in |net|::NetworkUnitOutcome::Ok) -> |model|::FAILED,
+                        _ -> |model|::OK
+                    }
+                },
+                _ -> |model|::FAILED
+            }
+    };
+    match result.outcome == |model|::OK && connection.first_id == 4 {
+        true -> {
+            |fetch|::collect(@mutable result, @connection, @mutable buffer.heads[..], 0);
+        },
+        false -> {}
+    };
+    result
+}
+
+machine exchange<App, Context, Resource, State, const Browser: Policy<App, Context, Resource>, const Links: Discover<State, Resource>>(
+    connection: @mutable |model|::Connection,
+    client: @mutable |net|::DatagramSocket,
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    document: @mutable Resource,
+    state: @mutable State,
+    children: @mutable [Resource],
+    buffer: @mutable Buffer
+) -> u8
+    blocks?
+    terminates?
+{
+    mutable encoded: [u8; 65536];
+    let status: u8 = blocks? drive(connection, client, @mutable encoded[..]);
+    let accepted: bool8 = status == |model|::OK && Browser::accept(
+        app,
+        context,
+        grant,
+        ca,
+        document,
+        @connection.streams[0].headers,
+        connection.streams[0].response,
+        @encoded
+    );
+    let selection: Selection = match accepted && |transport|::now() < connection.deadline {
+        true -> blocks? Links::collect(state, grant, document, children),
+        false -> Selection::Cancel
+    };
+    let remaining: u64 = connection.deadline -| |transport|::now();
+    let outcome: u8 = match {
+        !accepted -> status,
+        remaining == 0 || remaining > 300000 -> |model|::TIMED_OUT,
+        _ ->
+            match selection {
+                Selection::Cancel -> |model|::CANCELLED,
+                Selection::Ready { count } ->
+                    match {
+                        count == 0 -> |model|::OK,
+                        count > children.length || count > 8 -> |model|::REFUSED,
+                        !Browser::prepare(app, context, grant, ca, remaining as u32, @mutable children[..count], buffer) -> |model|::REFUSED,
+                        _ -> blocks? follow(connection, client, grant, buffer, count)
+                    }
+            }
+    };
+    outcome
+}
+
+machine follow(
+    connection: @mutable |model|::Connection,
+    client: @mutable |net|::DatagramSocket,
+    grant: @[u8],
+    buffer: @mutable Buffer,
+    count: u64
+) -> u8
+    requires count > 0 && count <= 8
+    blocks?
+{
+    // Retire stream zero without resetting transport or QPACK state. No
+    // page headers, lengths or cookies survive in the reused stream slots.
+    mutable clean: [|model|::Stream; 8];
+    connection.streams = move clean;
+    connection.first_id = 4;
+    connection.finished = 0;
+    connection.count = count;
+    let ready: bool8 = |fetch|::prepare(connection, grant, @buffer.jobs[..count], 0, 524288, 0, true) && |fetch|::select_cookies(
+        connection,
+        @buffer.cookies[..count],
+        0
+    );
+    let outcome: u8 = match {
+        !ready -> |model|::REFUSED,
+        |transport|::now() >= connection.deadline -> |model|::TIMED_OUT,
+        !|streams|::issue(connection, 0) -> |model|::PROTOCOL,
+        _ -> blocks? drive(connection, client, @mutable buffer.body[..])
+    };
+    outcome
+}
+
+machine drive(
+    connection: @mutable |model|::Connection,
+    client: @mutable |net|::DatagramSocket,
+    body: @mutable [u8]
+) -> u8
+    blocks?
+{
+    mutable input: u8;
+    mutable state: u8;
+    blocks? |transport|::drive::<u8, u8, |delivery|::Empty, |delivery|::Buffered>(connection, client, body, @mutable input, @mutable state, 524288)
+}
