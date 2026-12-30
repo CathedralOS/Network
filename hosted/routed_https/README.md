@@ -7,7 +7,7 @@ also restricts the actual addresses the service may contact.
 
 Start at [fetch.omg](fetch.omg) for the public grant checks and dialer.
 [tls.omg](tls.omg) drives the winning connection through private
-[OpenSSL bindings](provider.omg). [message.omg](message.omg) prepares
+[TLS over a connected flow](../tls_flow/). [message.omg](message.omg) prepares
 the request and parses authenticated prefixes. [delivery.omg](delivery.omg)
 publishes headers and body slices. [model.omg](model.omg)
 defines results, options and the shared clock.

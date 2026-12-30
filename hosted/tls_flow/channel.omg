@@ -1,0 +1,428 @@
+// Private authenticated TLS over the connected flow. Caller owns and closes the socket.
+use {omega}/language/core/collections/slice.omg;
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+use {network_url}/host.omg as hosts;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {system}/time/time_host.omg as clock;
+use provider.omg;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/memory/unsafe.omg as trust;
+
+public const MORE: u8 = 0;
+public const OK: u8 = 1;
+public const REFUSED: u8 = 2;
+public const TLS_FAILED: u8 = 6;
+public const IO_FAILED: u8 = 7;
+public const INVALID: u8 = 8;
+public const LIMIT: u8 = 9;
+public const TIMEOUT: u8 = 10;
+public const CANCELLED: u8 = 11;
+
+public const HTTP: u8 = 1;
+public const DNS: u8 = 2;
+
+public data Receiver<State, Context> = machine(state: @mutable State, context: @mutable Context, version: i32, deadline: u64, bytes: @[u8], eof: bool8) -> u8 reaches |clock|::TimeHost terminates?;
+
+public machine now(
+) -> u64 {
+    let t: u64 = |clock|::TimeHost::monotonic_ticks();
+    let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
+    transition rate > 0 {
+        true -> (t / rate) *| 1000 +| (((t % rate) *| 1000) / rate),
+        false -> 0xffffffffffffffff
+    }
+}
+
+const NEED_INPUT: u8 = 12;
+const VERIFYING: u8 = 0;
+const WRITING: u8 = 1;
+const READING: u8 = 2;
+const WIRE_LIMIT: u64 = 524288;
+const DATA: u8 = 13;
+const DOT_OFFER: [u8; 9] = [3, 100, 111, 116, 0, 0, 0, 0, 0];
+const DOT: [u8; 8] = [100, 111, 116, 0, 0, 0, 0, 0];
+const OFFER: [u8; 9] = [8, 104, 116, 116, 112, 47, 49, 46, 49];
+const HTTP11: [u8; 8] = "http/1.1";
+
+data Channel {
+    ssl: u64;
+    input: u64;
+    output: u64;
+    deadline: u64;
+    phase: u8;
+    sent: u64;
+    received: u64;
+    encrypted: [u8; 16384];
+    mode: u8;
+    request: [u8; 4608];
+    size: u64;
+    plaintext: [u8; 16384];
+    count: u64;
+}
+
+public machine valid(
+    server: @[u8],
+    ca: @[u8]
+) -> bool8 {
+    let name: |hosts|::Host = |hosts|::parse(server, false);
+    let n: u64 = name.length;
+    name.kind == |hosts|::DOMAIN && n > 0 && n <= 253 && |slice|::bytes_equal(server, @name.bytes[..n]) && ca.length < 4096 && (ca.length == 0 || ca[0] == 47)
+        && |obs|::no_nul(ca)
+}
+
+public machine exchange<State, Context, const Handler: Receiver<State, Context>>(
+    flow: @|net|::ConnectedFlow,
+    server: @[u8],
+    ca: @[u8],
+    mode: u8,
+    request: @[u8],
+    deadline: u64,
+    state: @mutable State,
+    context: @mutable Context
+) -> u8
+    blocks?
+    terminates?
+    reaches |clock|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable channel: Channel;
+    mutable name: [u8; 254];
+    mutable anchors: [u8; 4096];
+    channel.deadline = deadline;
+    channel.mode = mode;
+    channel.size = request.length;
+    let prepared: bool8 = (mode == HTTP || mode == DNS) && valid(server, ca) && request.length > 0 && |slice|::copy_bytes_range(
+        request,
+        @mutable channel.request[..],
+        0,
+        0,
+        request.length
+    ) && |slice|::copy_bytes_range(server, @mutable name[..], 0, 0, server.length) && |slice|::copy_bytes_range(ca, @mutable anchors[..], 0, 0, ca.length);
+    let outcome: u8 = match {
+        !prepared -> REFUSED,
+        now() >= deadline -> TIMEOUT,
+        !initialize(@mutable channel, @name, @anchors) -> TLS_FAILED,
+        _ -> blocks? drive::<State,
+        Context, Handler>(@mutable channel, flow, state, context)
+    };
+    match channel.ssl != 0 {
+        true -> |provider|::Native::free_session(channel.ssl),
+        false -> {}
+    };
+    outcome
+}
+
+machine initialize(
+    channel: @mutable Channel,
+    name: @[u8; 254],
+    ca: @[u8; 4096]
+) -> bool8 {
+    |provider|::Native::clear();
+    let method: u64 = |provider|::Native::method();
+    let ctx: u64 = match method != 0 {
+        true -> |provider|::Native::context(method),
+        false -> 0
+    };
+    // SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION.
+    let trust: bool8 = match {
+        ctx == 0 || |provider|::Native::floor(ctx, 123, 0x0303, 0) != 1 -> false,
+        ca[0] == 0 -> |provider|::Native::system_ca(ctx) == 1,
+        _ -> |provider|::Native::file_ca(ctx, ca, 0) == 1
+    };
+    channel.ssl = match trust {
+        true -> |provider|::Native::session(ctx),
+        false -> 0
+    };
+    match ctx != 0 {
+        true -> |provider|::Native::free_context(ctx),
+        false -> {}
+    };
+    let ready: bool8 = match channel.ssl != 0 {
+        false -> false,
+        true -> {
+            // SSL_VERIFY_PEER, SAN only, no partial-label wildcards.
+            |provider|::Native::verify(channel.ssl, 1, 0);
+            |provider|::Native::host_flags(channel.ssl, 0x24);
+            // SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name.
+            |provider|::Native::verification(channel.ssl) == 1 && |provider|::Native::identity(channel.ssl, name) == 1 && |provider|::Native::sni(
+                channel.ssl,
+                55,
+                0,
+                name
+            ) == 1 && offer(channel.ssl, channel.mode) && attach(channel)
+        }
+    };
+    ready
+}
+
+machine attach(
+    channel: @mutable Channel
+) -> bool8 {
+    let kind: u64 = |provider|::Native::memory();
+    let input: u64 = match kind != 0 {
+        true -> |provider|::Native::allocate(kind),
+        false -> 0
+    };
+    let output: u64 = match input != 0 {
+        true -> |provider|::Native::allocate(kind),
+        false -> 0
+    };
+    let ok: bool8 = input != 0 && output != 0;
+    match {
+        ok -> {
+            channel.input = input;
+            channel.output = output;
+            // SSL_set_bio takes ownership of both new BIOs.
+            |provider|::Native::bind_bios(channel.ssl, input, output);
+        },
+        input != 0 -> {
+            _ = |provider|::Native::release(input);
+        },
+        _ -> {}
+    };
+    ok
+}
+
+machine offer(
+    ssl: u64,
+    mode: u8
+) -> bool8 {
+    let offered: bool8 = match mode == DNS {
+        true -> |provider|::Native::offer(ssl, @DOT_OFFER, 4) == 0,
+        false -> |provider|::Native::offer(ssl, @OFFER, 9) == 0
+    };
+    offered
+}
+
+machine authenticated(
+    ssl: u64,
+    mode: u8
+) -> bool8 {
+    mutable protocol: u64;
+    mutable n: u32;
+    |provider|::Native::selected(ssl, @mutable protocol, @mutable n);
+    let negotiated: bool8 = match mode == DNS {
+        true -> n == 3 && protocol != 0 && |provider|::Native::compare(protocol, @DOT, 3) == 0,
+        false -> n == 8 && protocol != 0 && |provider|::Native::compare(protocol, @HTTP11, 8) == 0
+    };
+    let valid: bool8 = |provider|::Native::verification(ssl) == 1 && |provider|::Native::peer(ssl) != 0 && |provider|::Native::verified(ssl) == 0
+        && |provider|::Native::version(ssl) >= 0x0303 && negotiated;
+    valid
+}
+
+// Resolve SSL_get_error on the calling thread immediately after each
+// failed TLS operation, before touching a BIO or another provider.
+machine advance(
+    channel: @mutable Channel
+) -> u8 {
+    let phase: u8 = channel.phase;
+    let size: u64 = channel.size;
+    |provider|::Native::clear();
+    let rc: i32 = match {
+        phase == VERIFYING -> |provider|::Native::handshake(channel.ssl),
+        phase == WRITING && size > 0 && size <= 4608 -> |provider|::Native::send(channel.ssl, @channel.request, size as i32),
+        phase == READING -> |provider|::Native::receive(channel.ssl, @mutable channel.plaintext, 16384),
+        _ -> 0
+    };
+    let reason: i32 = match rc <= 0 {
+        true -> |provider|::Native::reason(channel.ssl, rc),
+        false -> 0
+    };
+    let action: u8 = match {
+        reason == 2 -> NEED_INPUT,
+        reason == 6 && phase == READING -> {
+            channel.count = 0;
+            DATA
+        },
+        rc <= 0 -> TLS_FAILED,
+        phase == VERIFYING && !authenticated(channel.ssl, channel.mode) -> TLS_FAILED,
+        phase == VERIFYING -> {
+            channel.phase = WRITING;
+            MORE
+        },
+        phase == WRITING && (rc as u64) == size -> {
+            channel.phase = READING;
+            MORE
+        },
+        phase == READING -> {
+            channel.count = rc as u64;
+            DATA
+        },
+        _ -> TLS_FAILED
+    };
+    action
+}
+
+machine drive<State, Context, const Handler: Receiver<State, Context>>(
+    channel: @mutable Channel,
+    flow: @|net|::ConnectedFlow,
+    state: @mutable State,
+    context: @mutable Context
+) -> u8
+    blocks?
+    terminates?
+{
+    let progress: u8 = match now() >= channel.deadline {
+        true -> TIMEOUT,
+        false -> advance(channel)
+    };
+    let count: u64 = channel.count;
+    let action: u8 = match {
+        progress != DATA -> progress,
+        count > 16384 -> TLS_FAILED,
+        now() >= channel.deadline -> TIMEOUT,
+        _ -> {
+            let version: i32 = |provider|::Native::version(channel.ssl);
+            let status: u8 = Handler(state, context, version, channel.deadline, @channel.plaintext[..count], count == 0);
+            match {
+                status == MORE && count == 0 -> INVALID,
+                status == MORE || status == OK || status == CANCELLED || status == LIMIT || status == TIMEOUT -> status,
+                _ -> INVALID
+            }
+        }
+    };
+    match action == OK {
+        true -> {
+            // The receiver accepted the complete response. Send close_notify.
+            _ = |provider|::Native::shutdown(channel.ssl);
+        },
+        false -> {}
+    };
+    let drained: u8 = match action == OK || action == MORE || action == NEED_INPUT {
+        true -> blocks? flush(channel, flow),
+        false -> action
+    };
+    let result: u8 = match {
+        drained != OK -> drained,
+        now() >= channel.deadline -> TIMEOUT,
+        action == NEED_INPUT -> blocks? receive(channel, flow),
+        _ -> action
+    };
+    transition result {
+        0 -> blocks? drive::<State,
+        Context, Handler>(channel, flow, state, context), _ -> result
+    }
+}
+
+machine wait_io(
+    flow: @|net|::ConnectedFlow,
+    read: bool8,
+    deadline: u64
+) -> u8
+    blocks?
+{
+    mutable slots: [|poll|::Slot; 1];
+    let remaining: u64 = deadline -| now();
+    let ready: u8 = match {
+        remaining == 0 || remaining > 300000 -> TIMEOUT,
+        !|poll|::Readiness::watch(@mutable slots[..], 0, @flow.socket, read, !read) -> IO_FAILED,
+        _ ->
+            match blocks? |poll|::Readiness::wait(@mutable slots[..], remaining as u32) {
+                |net|::TransferOutcome::Ok { count } ->
+                    match count == 1 {
+                        true -> MORE,
+                        false -> TIMEOUT
+                    },
+                |net|::TransferOutcome::Error { kind } ->
+                    match kind in |net|::NetworkErrorKind::Interrupted {
+                        true -> MORE,
+                        false -> IO_FAILED
+                    }
+            }
+    };
+    ready
+}
+
+machine receive(
+    channel: @mutable Channel,
+    flow: @|net|::ConnectedFlow
+) -> u8
+    blocks?
+{
+    let action: u8 = match blocks? |net|::NetworkService::receive_flow(flow, @mutable channel.encrypted[..], 16384) {
+        |net|::TransferOutcome::Error { kind } ->
+            match kind {
+                |net|::NetworkErrorKind::WouldBlock -> blocks? wait_io(flow, true, channel.deadline),
+                |net|::NetworkErrorKind::Interrupted -> MORE,
+                _ -> IO_FAILED
+            },
+        |net|::TransferOutcome::Ok { count } -> {
+            channel.received = channel.received +| count;
+            match {
+                // A TCP FIN is never an authenticated TLS EOF.
+                count == 0 -> IO_FAILED,
+                count > 16384 || channel.received > WIRE_LIMIT -> LIMIT,
+                |provider|::Native::push(channel.input, @channel.encrypted, count as i32) != (count as i32) -> TLS_FAILED,
+                _ -> MORE
+            }
+        }
+    };
+    action
+}
+
+machine flush(
+    channel: @mutable Channel,
+    flow: @|net|::ConnectedFlow
+) -> u8
+    blocks?
+    terminates?
+{
+    let pending: u64 = |provider|::Native::pending(channel.output);
+    let count: i32 = match pending > 0 && pending <= WIRE_LIMIT {
+        true -> |provider|::Native::take(channel.output, @mutable channel.encrypted, 16384),
+        false -> 0
+    };
+    let status: u8 = match {
+        pending == 0 -> OK,
+        pending > WIRE_LIMIT || channel.sent +| pending > WIRE_LIMIT -> LIMIT,
+        count <= 0 || count > 16384 -> TLS_FAILED,
+        _ -> {
+            channel.sent = channel.sent +| (count as u64);
+            blocks? send(flow, @channel.encrypted[..count as u64], channel.deadline, 0)
+        }
+    };
+    transition {
+        status != OK || pending == 0 -> status,
+        _ -> blocks? flush(channel, flow)
+    }
+}
+
+machine send(
+    flow: @|net|::ConnectedFlow,
+    bytes: @[u8],
+    deadline: u64,
+    at: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let remaining: u64 = bytes.length -| at;
+    let result: |net|::TransferOutcome = match at < bytes.length && now() < deadline {
+        true -> blocks? |net|::NetworkService::send_flow(flow, @bytes[at..]),
+        false -> |net|::TransferOutcome::Error { kind: |net|::NetworkErrorKind::TimedOut { } }
+    };
+    let n: u64 = match result {
+        |net|::TransferOutcome::Ok { count } -> count,
+        _ -> 0
+    };
+    let status: u8 = match result {
+        |net|::TransferOutcome::Error { kind } ->
+            match kind {
+                |net|::NetworkErrorKind::WouldBlock -> blocks? wait_io(flow, false, deadline),
+                |net|::NetworkErrorKind::Interrupted -> MORE,
+                |net|::NetworkErrorKind::TimedOut -> TIMEOUT,
+                _ -> IO_FAILED
+            },
+        |net|::TransferOutcome::Ok { count } ->
+            match {
+                count == 0 || count > remaining -> IO_FAILED,
+                count == remaining -> OK,
+                _ -> MORE
+            }
+    };
+    transition status {
+        0 -> blocks? send(flow, bytes, deadline, at +| n),
+        _ -> status
+    }
+}
