@@ -53,6 +53,8 @@ Declare the pure DNS client as a direct build dependency. See
 | --- | --- | --- |
 | DoH | Canonical numeric HTTPS origin | Fresh POST with no-store |
 | DoT | Canonical DNS authentication name | Fresh authenticated connection to the plan's numeric endpoint |
+| ServiceDoH | Same as DoH | Require a permitted HTTPS binding or explicit NO_DATA policy |
+| ServiceDoT | Same as DoT | Apply the same service checks over DoT |
 | ReuseDoH | Same as DoH | Reuse scoped answers or validate new HTTP exchanges |
 | ReuseDoT | Same as DoT | Reuse scoped answers or open a fresh authenticated connection |
 
@@ -64,7 +66,7 @@ resolver. No plan falls back to another transport.
 The two reuse plans require a Scope with a partition and a policy epoch.
 Keep the session private. Rotate epochs on policy, partition, peer, grant
 or trust changes, including trust changes at a stable path. Revoke retired
-epochs with `session.revoke`. The two fresh plans do not consult or update
+epochs with `session.revoke`. Fresh plans do not consult or update
 the session and always require current authorization.
 
 Only DNS answers are reusable. Before every contact, even on a hit,
@@ -73,6 +75,47 @@ addresses with the **current** origin endpoints. It then establishes
 a new connection and verifies the origin certificate. `queries` reports
 attempted resolver exchanges and `cache_hits` counts address types
 satisfied from the DNS session.
+
+## Discover a service
+
+The opt-in ServiceDoH and ServiceDoT plans use fresh exchanges for both
+the HTTPS record and target addresses. They add a question for the
+original service to the resolver's disclosure grant. For example, for
+`https://app.fixture.test:30701/service` a trusted caller can authorize
+the following alternative with a separate grant for 127.0.0.2 port 30708.
+
+```omega
+let offer: |resolution|::Service = |resolution|::authorize("edge.fixture.test", 30708, false);
+let plan: |resolution|::Plan = |resolution|::Plan::ServiceDoH { service: offer };
+```
+
+Use the same resolver arguments as DoH. For ServiceDoT, also supply the
+DoT resolver endpoint inside the plan and use the DoT identity arguments.
+The [working example](../../tests/routed_https/discovery.omg) checks both.
+
+The service queries `_30701._https.app.fixture.test` and requires a
+compatible binding for exactly the granted name, port and `http/1.1`.
+It resolves the chosen target through the same resolver and intersects
+the result with the caller's numeric endpoint grants. Address hints have
+no effect. SNI, the certificate check, Host and request target continue
+to use the original URL. An alternative origin grant does not authorize
+a cross-origin redirect.
+
+The final argument to `authorize` permits a narrow direct fallback.
+Leave it false to require a usable service record. Setting it true
+requires granting the **original hostname and port** and permits direct
+address resolution only after an authenticated NO_DATA response with
+a covering SOA. This trusts the resolver, with no DNSSEC validation.
+Failures, NXDOMAIN, unproved absence, incompatible records, AliasMode,
+ECH bindings, unknown mandatory keys and an empty address intersection
+never trigger direct fallback. No plan changes resolver or retries a
+failed connection against the original service.
+
+`queries` includes service discovery. For a received DNS response,
+`service_status` carries the [catalog status](../../protocols/dns/).
+A nonzero `service_priority` identifies a selected ServiceMode priority.
+`direct_fallback` records use of the authorized NO_DATA path.
+`NO_SERVICE` means the answer supplied no permitted route to resolve.
 
 ## Connection lifecycle
 
@@ -178,4 +221,7 @@ the same timed-out request.
 The resolver policy test uses a second Unbound listener with ALPN
 `dot` and checks cross-transport isolation, epoch revocation, changed
 address grants and origin TLS verification on cached answers.
-Reserve loopback ports 30700–30707 for this test.
+Two independent alternative-port fetches and a direct fallback echo the
+actual listener port. The fixture verifies all DNS questions and checks
+that refused alternatives cause no contact.
+Reserve loopback ports 30700–30709 for this test.

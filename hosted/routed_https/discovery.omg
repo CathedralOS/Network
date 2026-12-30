@@ -1,0 +1,145 @@
+// A binding can only restrict a separately approved endpoint and ALPN.
+// No hints enter this route. The HTTP origin remains immutable.
+use {network_hosted_doh}/discover.omg as https;
+use {network_hosted_dot}/discover.omg as tls;
+use {network_hosted_doh}/resolve.omg as doh;
+use {network_hosted_dot}/resolve.omg as dot;
+use {network_dns_client}/service.omg;
+use {network_url}/target.omg as url;
+use {network_url}/host.omg as hosts;
+use {omega}/language/core/collections/slice.omg;
+use model.omg;
+use resolution.omg as dns;
+
+data Route {
+    status: u8;
+    plan: |dns|::Plan;
+    name: [u8; 253];
+    length: u64;
+}
+
+machine select(
+    plan: |dns|::Plan,
+    origin: @|url|::Target,
+    approved_port: u16,
+    grant: @[u8],
+    identity: @[u8],
+    ca: @[u8],
+    deadline: u64,
+    response: @mutable |model|::Response
+) -> Route
+    blocks?
+    terminates?
+{
+    mutable route: Route;
+    route.name = origin.host;
+    route.length = origin.host_length;
+    route.plan = plan;
+    route.status = match plan {
+        |dns|::Plan::ServiceDoH { service } -> {
+            route.plan = |dns|::Plan::DoH {};
+            blocks? check(@mutable route, @service, origin, approved_port, grant, identity, ca, deadline, response)
+        },
+        |dns|::Plan::ServiceDoT { service, endpoint } -> {
+            route.plan = |dns|::Plan::DoT { endpoint: endpoint };
+            blocks? check(@mutable route, @service, origin, approved_port, grant, identity, ca, deadline, response)
+        },
+        _ ->
+            match approved_port == origin.port {
+                true -> |model|::OK,
+                false -> |model|::REFUSED
+            }
+    };
+    route
+}
+
+machine check(
+    route: @mutable Route,
+    policy: @|dns|::Service,
+    origin: @|url|::Target,
+    approved_port: u16,
+    grant: @[u8],
+    identity: @[u8],
+    ca: @[u8],
+    deadline: u64,
+    response: @mutable |model|::Response
+) -> u8
+    blocks?
+    terminates?
+{
+    let n: u64 = policy.length;
+    let m: u64 = origin.host_length;
+    let valid: bool8 = n > 0 && n <= 253 && m > 0 && m <= 253 && policy.port == approved_port && (!policy.allow_missing || (policy.port == origin.port
+        && |slice|::bytes_equal(@policy.host [..n], @origin.host [..m])));
+    let remaining: u64 = deadline -| |model|::now();
+    let status: u8 = match {
+        !valid || n > 253 || m > 253 -> |model|::REFUSED,
+        remaining == 0 || remaining > 300000 -> |model|::TIMEOUT,
+        _ -> {
+            let host: |hosts|::Host = |hosts|::parse(@policy.host [..n], false);
+            let request: |service|::Request = |service|::prepare(@origin.host [..m], origin.port, @policy.host [..n], policy.port, "http/1.1");
+            match host.kind == |hosts|::DOMAIN && host.length == n && |slice|::bytes_equal(@host.bytes[..n], @policy.host [..n]) {
+                false -> |model|::REFUSED,
+                true -> {
+                    route.name = host.bytes;
+                    route.length = n;
+                    blocks? ask(route.plan, @request, policy.allow_missing, grant, identity, ca, remaining as u32, response)
+                }
+            }
+        }
+    };
+    status
+}
+
+machine ask(
+    plan: |dns|::Plan,
+    request: @|service|::Request,
+    allow_missing: bool8,
+    grant: @[u8],
+    identity: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    response: @mutable |model|::Response
+) -> u8
+    blocks?
+    terminates?
+{
+    mutable result: |service|::Discovery;
+    let outcome: u8 = match plan {
+        |dns|::Plan::DoH -> {
+            result = blocks? |https|::lookup(grant, identity, ca, request, timeout_ms);
+            match {
+                result.outcome == |doh|::OK -> |model|::OK,
+                result.outcome == |doh|::TIMEOUT -> |model|::TIMEOUT,
+                result.outcome == |doh|::REFUSED -> |model|::REFUSED,
+                _ -> |model|::DNS_FAILED
+            }
+        },
+        |dns|::Plan::DoT { endpoint } -> {
+            result = blocks? |tls|::lookup(grant, endpoint, identity, ca, request, timeout_ms);
+            match {
+                result.outcome == |dot|::OK -> |model|::OK,
+                result.outcome == |dot|::TIMEOUT -> |model|::TIMEOUT,
+                result.outcome == |dot|::REFUSED -> |model|::REFUSED,
+                _ -> |model|::DNS_FAILED
+            }
+        },
+        _ -> |model|::REFUSED
+    };
+    response.queries = result.attempts;
+    response.service_status = result.selection.status;
+    let status: u8 = match {
+        outcome != |model|::OK -> outcome,
+        result.selection.outcome == |service|::SELECTED -> {
+            response.service_priority = result.selection.priority;
+            |model|::OK
+        },
+        result.selection.outcome == |service|::NO_MATCH && allow_missing && result.selection.empty -> {
+            response.direct_fallback = true;
+            |model|::OK
+        },
+        result.selection.outcome == |service|::INVALID_REPLY -> |model|::DNS_FAILED,
+        _ -> |model|::NO_SERVICE
+    };
+    status
+}

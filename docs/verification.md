@@ -77,7 +77,8 @@ Use trusted dependencies. Do not substitute a live public peer.
   clock compiler fixes. Stock Omega b74e4359 passed with Unbound, nginx,
   OpenSSL and IPv6 loopback.
   Run `make -f tests/routed_https/Makefile trace` with strace to check
-  108 socket lifetimes, DNS answers, TLS identities, HTTP framing and
+  128 socket lifetimes, 85 DNS questions, [service grants](../tests/routed_https/discovery.omg),
+  TLS identities, HTTP framing and
   incremental [record delivery](../tests/routed_https/streaming.omg).
 - [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run
   `make -f tests/racing/Makefile trace` with strace to count connects and closes.

@@ -73,3 +73,12 @@ OpenSSL peers test missing ALPN, a deadline, TC, a mismatched ID, an
 invalid record length and truncated data. With strace, the optional
 `trace` target checks all 24 TCP connections, their closure and the
 absence of datagram sockets.
+
+## HTTPS service lookup
+
+Call [discover.lookup](discover.omg) with the resolver grant, endpoint,
+authentication name, CA file, a [service.Request](../../clients/dns/#one-https-service-offer)
+and timeout in milliseconds. This uses one fresh authenticated connection
+with the same ALPN and identity checks as an address query. Check the
+transport outcome first, then inspect the selection. It neither follows
+targets nor opens a connection to the advertised service.

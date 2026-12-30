@@ -153,3 +153,10 @@ cache lifetime. Unknown extensions including ECH remain opaque.
 
 See the [client selector](../../clients/dns/service.omg) and [live
 Unbound differential](../../tests/svcb/).
+
+For an HTTPS service, `https_owner` takes an expanded origin name and
+its original service port. Port 443 uses the name itself. Other ports
+add `_<port>._https.` as two wire labels, with a 255-byte total limit.
+A checked Catalog has `empty` set only for NO_DATA with zero answers,
+one covering, well-formed IN SOA authority and no additional records.
+This is evidence supplied by the resolver. DNSSEC is outside this codec.
