@@ -1,20 +1,53 @@
-# DNS differential checks
+# Offline TShark comparisons
 
-Run `make inspect && make -f tests/differential/Makefile` from the root
-with jq, TShark and editcap (tested with Wireshark 4.4.19). No live
-interface is opened. TShark runs with name resolution disabled and IP
-and UDP checksum verification enabled. The Omega inspector produces
-its normal JSON Lines output. The jq adapters only normalize representations
-for diff. Find all input variants and both sets of rows in build/differential.
+Run `make inspect && make -f tests/differential/Makefile` at the repository
+root with jq, TShark and editcap. Verified with jq 1.7 and Wireshark 4.4.19.
+Only local synthetic captures are read. TShark runs with name resolution
+disabled and IPv4, TCP and UDP checksum verification enabled. Both raw outputs
+and the normalized rows are saved in `build/differential`.
 
-The checked-in two-packet capture is compared in native PCAP, editcap
-PCAPNG, and PCAPNG cut at the end of the UDP header. The 27 columns in
-Makefile order cover frame identity, timestamp, captured and reported
-lengths, EtherType, IPv4, UDP and the DNS question and first IPv4 answer.
-All six rows matched locally, including absent values. In the cut version
-the IPv4 checksum remains valid, the UDP checksum is unverified and no DNS
-fields are reported. Network additionally reports short input.
+For each row, compare packet number, timestamp, captured and original lengths
+and the complete set of [mapped numeric fields](fields.tsv). Preserve wire
+order for repeated fields. Missing and unexpected fields fail the comparison.
+The fixture coverage check requires every mapped name to occur. These 42
+rows exercised 77 names locally.
 
-These adapters are fixture-specific. They assume small decimal microsecond
-timestamps, unfragmented IPv4, single-valued fields and the two UDP checksum
-outcomes above. They do not measure general dissector coverage.
+| Source | Transformations | Rows |
+| --- | --- | ---: |
+| [DNS](../replay/dns.pcap) | PCAP, PCAPNG, PCAPNG cut after UDP headers | 6 |
+| [Mixed](mixed.pcap) | PCAP, PCAPNG, one TCP packet cut after its header | 31 |
+| [TCP](../../tools/inspect/tcp.pcap) | IPv4 link type PCAP | 5 |
+
+The mixed Ethernet PCAP uses independently constructed synthetic frames.
+No Omega writer or dissector produced its bytes. Checksums were calculated
+with one's-complement addition over the headers and applicable pseudoheaders.
+It includes these records in order.
+
+| Packet | Evidence |
+| --- | --- |
+| 1 | Ethernet/IPv4 ARP reply |
+| 2–3 | TCP with options and two payload bytes, over single-tag IPv4 and double-tag IPv6 |
+| 4–5 | Odd-length ICMPv4 and ICMPv6 echo requests |
+| 6 | ICMPv6 Packet Too Big, MTU 1280, with quoted IPv6 header |
+| 7–8 | Non-initial IPv4 and IPv6 fragments with 16-byte offset |
+| 9 | IPv6 Hop-by-Hop and Destination Options followed by UDP |
+| 10–11 | DHCPv4 acknowledgement with lease timers, router and DNS, then request with requested address |
+| 12 | IPv4 UDP checksum absent |
+| 13–15 | Deliberately incorrect IPv4 and UDP, TCP, then ICMP checksums |
+
+The [reference adapter](reference.jq) converts TShark hex, address, fragment
+and checksum representations. VLAN TCI uses the raw two bytes underlying
+the VLAN ID. IPv6 addresses use two decimal limbs per half to preserve values
+above 2⁵³. The adapter selects the inner EtherType and the outer IPv6 header
+of the ICMPv6 error. It treats that error’s MTU as its complete four-byte
+detail field. Extension order, address lists, DNS answer multiplicity and
+microsecond timestamp range are specific to these captures.
+
+The [follow check](follow.jq) compares both senders’ frame and payload totals
+and each exported byte against frame numbers, raw sequence numbers and
+payloads from TShark. Missing evidence stays a gap. The conflicting byte is
+checked against both contributing frames. This uses packet observations so
+the reference need not choose which overlapping byte to deliver.
+
+These comparisons do not test general dissector coverage, field offsets,
+endpoint delivery, arbitrary reassembly or arbitrary timestamp precision.
