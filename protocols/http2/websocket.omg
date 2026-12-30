@@ -1,0 +1,198 @@
+// RFC 8441 §§4–5. Inspect one complete decompressed header section.
+// Negotiation state and TLS/origin policy belong to the caller.
+use hpack.omg;
+use {network_http}/response_fields.omg as fields;
+use {network_http}/syntax.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Offer [copy] {
+    # 1 case Ordinary;
+    # 2 case WebSocket;
+    # 3 case Invalid;
+    # 4 case OtherProtocol;
+}
+
+public data Reply [copy] {
+    # 1 case Invalid;
+    # 2 case Interim;
+    # 3 case Established;
+    # 4 case Rejected;
+    # 5 case Unsupported;
+}
+
+data Section {
+    regular: bool8;
+    method: bool8;
+    scheme: bool8;
+    authority: bool8;
+    path: bool8;
+    protocol: bool8;
+    websocket: bool8;
+    version: bool8;
+    origin: bool8;
+    selection: bool8;
+    headers: |fields|::Section;
+}
+
+public machine offer(
+    block: @|hpack|::Block
+) -> Offer {
+    mutable request: Section;
+    request.headers.status = 200;
+    let complete: bool8 = readable(block);
+    let extended: bool8 = complete && protocol_present(block, 0);
+    let valid: bool8 = extended && collect(@mutable request, block, true, 0);
+    transition {
+        !complete -> Offer::Invalid,
+        !extended -> Offer::Ordinary,
+        !valid || !request.method || !request.scheme || !request.authority || !request.path -> Offer::Invalid,
+        !request.websocket -> Offer::OtherProtocol,
+        !request.version || request.headers.declared -> Offer::Invalid,
+        _ -> Offer::WebSocket
+    }
+}
+
+// A successful tunnel has no HTTP message length. No permessage
+// extensions or selected subprotocols are supported by this profile.
+public machine reply(
+    block: @|hpack|::Block
+) -> Reply {
+    mutable response: Section;
+    let valid: bool8 = readable(block) && collect(@mutable response, block, false, 0);
+    let status: u32 = response.headers.status;
+    transition {
+        !valid || status == 0 -> Reply::Invalid,
+        status < 200 -> Reply::Interim,
+        status >= 300 -> Reply::Rejected,
+        response.headers.declared || response.version -> Reply::Invalid,
+        response.selection -> Reply::Unsupported,
+        _ -> Reply::Established
+    }
+}
+
+machine readable(
+    block: @|hpack|::Block
+) -> bool8 {
+    block.status == |hpack|::OK && block.count > 0 && block.count <= 128 && block.size <= 16384
+}
+
+// Look for :protocol before validation. A bad earlier pseudo-field
+// cannot turn a malformed extended CONNECT into an ordinary request.
+machine protocol_present(
+    block: @|hpack|::Block,
+    field_index: u64
+) -> bool8
+    terminates by 128u64 -| field_index
+{
+    let present: bool8 = match {
+        field_index >= 128 || field_index >= block.count -> false,
+        _ -> {
+            let header: |hpack|::Field = block.fields[field_index];
+            let start: u64 = header.start;
+            let middle: u64 = header.middle;
+            start < middle && middle <= 16384 && |slice|::bytes_equal(@block.bytes[start..middle], ":protocol")
+        }
+    };
+    transition {
+        field_index >= 128 || field_index >= block.count || present -> present,
+        _ -> protocol_present(block, field_index + 1)
+    }
+}
+
+machine collect(
+    section: @mutable Section,
+    block: @|hpack|::Block,
+    client: bool8,
+    field_index: u64
+) -> bool8
+    terminates by 128u64 -| field_index
+{
+    let accepted: bool8 = match {
+        field_index >= block.count || field_index >= 128 -> false,
+        _ -> {
+            let header: |hpack|::Field = block.fields[field_index];
+            let start: u64 = header.start;
+            let middle: u64 = header.middle;
+            let end: u64 = header.end;
+            start < middle && middle <= end && end <= block.size && end <= 16384 && add(section, client, @block.bytes[start..middle], @block.bytes[middle..end])
+        }
+    };
+    transition {
+        field_index == block.count -> true,
+        field_index >= 128 || !accepted -> false,
+        _ -> collect(section, block, client, field_index + 1)
+    }
+}
+
+machine add(
+    section: @mutable Section,
+    client: bool8,
+    key: @[u8],
+    value: @[u8]
+) -> bool8 {
+    let pseudo: bool8 = key.length != 0 && key[0] == 58;
+    let ok: bool8 = match {
+        client && pseudo -> request(section, key, value),
+        !client && section.headers.status == 0 -> |fields|::add(@mutable section.headers, key, value),
+        pseudo || |slice|::bytes_equal(key, "host") || |slice|::bytes_equal(key, "sec-websocket-key") || |slice|::bytes_equal(key, "sec-websocket-accept") ->
+            false,
+        !|fields|::add(@mutable section.headers, key, value) -> false,
+        _ -> {
+            section.regular = true;
+            match {
+                |slice|::bytes_equal(key, "sec-websocket-version") -> {
+                    let first: bool8 = !section.version;
+                    section.version = true;
+                    first && (!client || |slice|::bytes_equal(value, "13"))
+                },
+                |slice|::bytes_equal(key, "sec-websocket-extensions") || |slice|::bytes_equal(key, "sec-websocket-protocol") -> {
+                    section.selection = true;
+                    value.length > 0
+                },
+                |slice|::bytes_equal(key, "origin") -> {
+                    let first: bool8 = !section.origin;
+                    section.origin = true;
+                    first && value.length > 0
+                },
+                _ -> true
+            }
+        }
+    };
+    ok
+}
+
+machine request(
+    section: @mutable Section,
+    key: @[u8],
+    value: @[u8]
+) -> bool8 {
+    let length: u64 = value.length;
+    let visible: bool8 = !section.regular && length > 0 && length <= 8192 && |syntax|::visible(value, 0, length);
+    let valid: bool8 = match {
+        !section.protocol && |slice|::bytes_equal(key, ":protocol") -> {
+            section.protocol = true;
+            section.websocket = |slice|::bytes_equal(value, "websocket");
+            visible && |syntax|::token(value, 0, length)
+        },
+        !visible -> false,
+        !section.method && |slice|::bytes_equal(key, ":method") -> {
+            section.method = true;
+            |slice|::bytes_equal(value, "CONNECT")
+        },
+        !section.path && |slice|::bytes_equal(key, ":path") -> {
+            section.path = true;
+            length > 0 && value[0] == 47 && |syntax|::find(value, 0, length, 35) == length
+        },
+        !section.scheme && |slice|::bytes_equal(key, ":scheme") -> {
+            section.scheme = true;
+            |slice|::bytes_equal(value, "http") || |slice|::bytes_equal(value, "https")
+        },
+        !section.authority && |slice|::bytes_equal(key, ":authority") -> {
+            section.authority = true;
+            |syntax|::find(value, 0, length, 64) == length && |syntax|::find(value, 0, length, 47) == length && |syntax|::find(value, 0, length, 63) == length
+                && |syntax|::find(value, 0, length, 35) == length
+        },
+        _ -> false
+    };
+    valid
+}
