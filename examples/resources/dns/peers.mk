@@ -5,13 +5,13 @@ define start_dns_tcp
 	    'set -eu' \
 	    'dd bs=31 count=1 iflag=fullblock status=none >"$$MODE/query"' \
 	    'test "$$(wc -c <"$$MODE/query")" = 31' \
-	    '{ head -c2 "$$MODE/query"; printf "\203\200"; tail -c+5 "$$MODE/query"; } >"$$MODE/answer"' \
+	    '{ if test "$$MODE" = wrongid; then printf "\000\001"; else head -c2 "$$MODE/query"; fi; printf "\203\200"; tail -c+5 "$$MODE/query"; } >"$$MODE/answer"' \
 	    'cat "$$MODE/answer"' >"$$MODE/udp"
 	"$$SOCAT" -T10 "UDP$$IP_VERSION-RECVFROM:53,bind=$$endpoint" "EXEC:/bin/sh $$MODE/udp" </dev/null >"$$MODE/udp.log" 2>&1 &
 	peers+=($$!)
 	options=(-T45)
 	case "$$MODE" in
-	    resources|alternate) responder="TCP$$IP_VERSION:$$endpoint:1053";;
+	    resources|fallback|alternate|wrongid) responder="TCP$$IP_VERSION:$$endpoint:1053";;
 	    silence) options+=(-u); responder='OPEN:/dev/null';;
 	    truncated|oversize)
 	        printf '%s\n' \

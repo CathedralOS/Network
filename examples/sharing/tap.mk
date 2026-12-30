@@ -40,7 +40,10 @@ run:
 	    else modes=(gallery reordered preview blocked duplicate)
 	    fi
 	elif test "$${TAP_GUEST:-sharing}" = resources; then
-	    if test "$${UPLOAD:-0}" = 1; then
+	    if test "$${SERVICE:-0}" = 1; then
+	        test "$${DNS_TTL:-0}" = 0 && test "$${DNS_TCP:-0}" = 0 && test "$${UPLOAD:-0}" = 0 || exit 1
+	        modes=(direct fallback alternate alias expire wrongid truncated)
+	    elif test "$${UPLOAD:-0}" = 1; then
 	        test "$${DNS_TTL:-0}" = 0 && test "$${DNS_TCP:-0}" = 0 || exit 1
 	        export http_profile=resources/upload
 	        modes=(upload retry conflict-put early)
@@ -137,7 +140,15 @@ run:
 	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/sharing/nginx.conf" >"$$MODE/nginx.conf"
 	fi
 	answer="$$peer"
+	relay=0
 	if test "$${DNS_TCP:-0}" = 1 && test "$$MODE" != encoded; then
+	    relay=1
+	elif test "$${SERVICE:-0}" = 1; then
+	    case "$$MODE" in
+	        fallback|alternate|wrongid|truncated) relay=1;;
+	    esac
+	fi
+	if test "$$relay" = 1; then
 	    test "$$http_profile" = resources
 	    service+=(--port=1053)
 	    if test "$$MODE" = alternate; then
@@ -146,10 +157,10 @@ run:
 	fi
 	if test "$$MODE" = refused; then answer=2001:db8:1::9; fi
 	answers=("--address=/omega.invalid/$$answer" --local-ttl=60)
-	if test "$${DNS_TTL:-0}" = 1; then
+	if test "$${DNS_TTL:-0}" = 1 || test "$${SERVICE:-0}" = 1; then
 	    test "$$http_profile" = resources
 	    case "$$MODE" in
-	        retain) ;;
+	        retain|direct|fallback|alternate|wrongid|truncated) ;;
 	        expire) answers=("--address=/omega.invalid/$$answer" --local-ttl=2);;
 	        replace)
 	            printf '%s omega.invalid\n' "$$answer" >"$$MODE/records"
@@ -165,7 +176,7 @@ run:
 	    "$${answers[@]}" --log-facility=- --pid-file= >"$$MODE-dns.log" 2>&1 &
 	peers=($$!)
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
-	if test "$${DNS_TCP:-0}" = 1 && test "$$MODE" != encoded; then
+	if test "$$relay" = 1; then
 	    $(start_dns_tcp)
 	fi
 	if test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
@@ -270,12 +281,17 @@ run:
 	        make --no-print-directory -f "$$NETWORK/examples/listening/peer.mk" verify
 	        exit 0
 	    fi
+	    if test "$${SERVICE:-0}" = 1; then
+	        MODE="$$mode" make --no-print-directory -f "$$NETWORK/examples/resources/dns/service.mk" verify
+	        continue
+	    fi
 	    if test "$${TAP_GUEST:-sharing}" = gallery || test "$${TAP_GUEST:-sharing}" = resources; then
 	        MODE="$$mode" make --no-print-directory -f "$$NETWORK/examples/$$http_profile/peer.mk" verify
 	        continue
 	    fi
 	    MODE="$$mode" TRANSPORT=tap make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/sharing/peer.mk" verify
 	done
+	if test "$${SERVICE:-0}" = 1; then echo 'PASS: verified DNS and scoped HTTP dispatch'; exit 0; fi
 	if test "$$http_profile" = resources/upload; then echo 'PASS: bounded binary upload and readback'; exit 0; fi
 	if test "$${DNS_TTL:-0}" = 1; then echo 'PASS: DNS reuse, expiry and parent replacement'; exit 0; fi
 	if test "$${DNS_TCP:-0}" = 1; then echo 'PASS: bounded DNS TCP fallback'; exit 0; fi
