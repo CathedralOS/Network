@@ -7,15 +7,18 @@ $(error Use SEPARATE_READER=1 with GUEST=resources and no other resource profile
 endif
 endif
 
+# The caller supplies 1 for Chat and 0 for the HTTP reader. The two
+# closures are built in different stock trees even in the same boot.
 define prepare_reader
+	reader_chat=$(1)
 	[[ "$$LAB" = /* ]]
 	reader_work=$$(mktemp -d "$$LAB/reader.XXXXXXXX")
 	reader_root="$$reader_work/stock"
 	application=network-reader
-	if test "$(CHAT)" = 1; then application=network-chat; fi
+	if test "$$reader_chat" = 1; then application=network-chat; fi
 	reader="distribution/applications/$$application/process"
 	echo "Reader work directory: $$reader_work"
-	$(MAKE) -C "$$NETWORK" --no-print-directory -f integrations/cathedral/distribution.mk export OUTPUT="$$reader_work/export" NETWORK_REV=HEAD
+	$(MAKE) -C "$$NETWORK" --no-print-directory -f integrations/cathedral/distribution.mk export CHAT="$$reader_chat" OUTPUT="$$reader_work/export" NETWORK_REV=HEAD
 	mkdir "$$reader_root"
 	git -C "$$LAB/Cathedral" archive HEAD | tar -xC "$$reader_root"
 	for package in libraries/network "applications/$$application"; do
@@ -37,7 +40,7 @@ define build_reader
 	    done
 	    checks="source/$$reader/asset"
 	    cp "$$reader_work/export/network.sha256" "$$reader_work/distribution.sha256"
-	    if test "$(CHAT)" = 1; then
+	    if test "$$reader_chat" = 1; then
 	        checks=source/distribution/libraries/network/integrations/cathedral/chat
 	        sha256sum source/distribution/applications/chat/app/*.omg >>"$$reader_work/distribution.sha256"
 	        LC_ALL=C sort -o "$$reader_work/distribution.sha256" -k2 "$$reader_work/distribution.sha256"
@@ -74,7 +77,7 @@ endef
 .PHONY: package-reader
 package-reader:
 	@export NETWORK="$(CURDIR)"
-	$(prepare_reader)
+	$(call prepare_reader,$(CHAT))
 	cd "$$reader_root"
 	$(build_harness)
 	$(build_host_tools)

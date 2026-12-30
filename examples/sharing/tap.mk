@@ -57,6 +57,11 @@ run:
 	if test "$${TAP_GUEST:-sharing}" = listening; then modes=(listener)
 	elif test "$${TAP_GUEST:-sharing}" = streams; then
 	    modes=(streams)
+	    case "$${WORKERS:-none}" in
+	        both|cancel) test "$${DATAGRAM:-0}:$${CHAT:-0}" = 1:0;;
+	        none) ;;
+	        *) exit 1;;
+	    esac
 	    if test "$${SNTP:-0}" = 1; then
 	        test "$${ACCEPT:-0}:$${DATAGRAM:-0}:$${MQTT:-0}:$${MDNS:-0}" = 0:0:0:0
 	    fi
@@ -201,6 +206,10 @@ run:
 	    command -v ss >/dev/null
 	elif test "$$MODE" = streams && test "$${SNTP:-0}" = 1; then
 	    service+=(--host-record=catalog.invalid,192.0.2.93,2001:db8::93,60)
+	elif test "$$MODE" = streams && test "$${WORKERS:-none}" != none; then
+	    mkdir streams/site
+	    printf 'resource%.0s' {1..1024} >streams/site/asset
+	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/resources/nginx.conf" >streams/nginx.conf
 	elif test "$$MODE" = streams && test "$${CHAT:-0}" = 1; then
 	    test "$${DATAGRAM:-0}:$${ACCEPT:-0}" = 1:0
 	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
@@ -278,7 +287,11 @@ run:
 	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
 	    isolated
 	    profile=()
-	    if test "$${CHAT:-0}" = 1; then profile+=(--chat); fi
+	    if test "$${WORKERS:-none}" != none; then
+	        timeout 125 "$$NGINX_BIN" -g 'user root;' -p "$$PWD/streams/" -e stderr -c "$$PWD/streams/nginx.conf" >streams/http.log 2>&1 &
+	        peers+=($$!)
+	        if test "$$WORKERS" = cancel; then profile+=(--silent); else profile+=(--single); fi
+	    elif test "$${CHAT:-0}" = 1; then profile+=(--chat); fi
 	    timeout 100 "$$NETWORK/build/datagram-peer/datagram_peer" "$${profile[@]}" </dev/null >streams/peer.log 2>&1 &
 	    responder=$$!
 	    peers+=($$responder)
@@ -299,6 +312,7 @@ run:
 	    peers+=($$!)
 	fi
 	for attempt in {1..50}; do
+	    if test "$${WORKERS:-none}" != none && ! test -s streams/nginx.pid; then sleep .1; continue; fi
 	    if test "$$MODE" = probes && ss -Htnl 'sport = :18184' | grep -q 18184; then : >probes/listening; fi
 	    if { test "$$MODE" = listener || test "$$MODE" = streams || test -f probes/listening || test -s "$$MODE/nginx.pid"; } && test -s "$$MODE-dns.log" && grep -q started "$$MODE-dns.log"; then break; fi
 	    sleep .1
@@ -306,6 +320,7 @@ run:
 	for peer_pid in "$${peers[@]}"; do kill -0 "$$peer_pid" || { cat "$$MODE-dns.log"; exit 1; }; done
 	if test "$$MODE" = probes; then test -f probes/listening
 	elif test "$$MODE" != listener && test "$$MODE" != streams; then test -s "$$MODE/nginx.pid"; fi
+	if test "$${WORKERS:-none}" != none; then test -s streams/nginx.pid; fi
 	grep -q started "$$MODE-dns.log"
 	isolated
 	if test "$${ORIGIN_TLS:-0}" = 1; then
@@ -400,6 +415,8 @@ run:
 	            make --no-print-directory -f "$$NETWORK/examples/streams/mqtt/peer.mk" verify
 	        elif test "$${SNTP:-0}" = 1; then
 	            make --no-print-directory -f "$$NETWORK/examples/streams/sntp/peer.mk" verify
+	        elif test "$${WORKERS:-none}" != none; then
+	            make --no-print-directory -f "$$NETWORK/examples/streams/workers/peer.mk" verify
 	        elif test "$${CHAT:-0}" = 1; then
 	            make --no-print-directory -f "$$NETWORK/examples/streams/chat/peer.mk" verify
 	        elif test "$${DATAGRAM:-0}" = 1; then

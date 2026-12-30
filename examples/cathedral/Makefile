@@ -15,6 +15,17 @@ REDIRECTS ?= 0
 ACCEPT ?= 0
 DATAGRAM ?= 0
 CHAT ?= 0
+WORKERS ?= none
+ifneq ($(WORKERS),none)
+ifneq ($(GUEST):$(DATAGRAM):$(CHAT),streams:1:0)
+$(error Use WORKERS=both or WORKERS=cancel with GUEST=streams DATAGRAM=1)
+endif
+ifneq ($(WORKERS),both)
+ifneq ($(WORKERS),cancel)
+$(error Expected WORKERS=both or WORKERS=cancel)
+endif
+endif
+endif
 ifneq ($(CHAT),0)
 ifneq ($(GUEST):$(DATAGRAM):$(CHAT),streams:1:1)
 $(error Select CHAT=1 with GUEST=streams DATAGRAM=1)
@@ -404,6 +415,17 @@ stage:
 	        sed -i "/location: \"..\\/..\\/protocols\\/dns\"/a\\    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: \"../../$$dependency\" }));" "$$build"
 	        grep -Fq "location: \"../../$$dependency\"" "$$build"
 	    done
+	elif test "$(WORKERS)" != none; then
+	    workers="$$stage/examples/streams/workers"
+	    mkdir "$$workers"
+	    cp "$$NETWORK/examples/streams/workers/"*.omg "$$workers/"
+	    build="$$stage/examples/streams/build.omg"
+	    sed -i 's|^use main.omg;$$|use workers/main.omg as main;|; /use {cathedral_fetch}\/tasks.omg;/d; /Build::select_provider::<|tasks|::Applications/d' "$$build"
+	    grep -Fxq 'use workers/main.omg as main;' "$$build"
+	    if test "$(WORKERS)" = cancel; then
+	        sed -i 's/^const CANCEL_CHAT: bool8 = false;$$/const CANCEL_CHAT: bool8 = true;/' "$$workers/control.omg"
+	        grep -Fxq 'const CANCEL_CHAT: bool8 = true;' "$$workers/control.omg"
+	    fi
 	elif test "$(CHAT)" = 1; then
 	    for dependency in integrations/cathedral/chat examples/streams/chat; do
 	        mkdir -p "$$stage/$$dependency"
