@@ -1,0 +1,169 @@
+// The stream may accept a prefix only. Preserve every unread suffix and
+// never resubmit a write whose completion is unknown.
+use {runtime}/kernel.omg;
+use {runtime}/time.omg;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_streams}/client.omg as streams;
+use {network_sockets}/model.omg;
+use {network_mqtt_client}/session.omg as mqtt;
+
+public data Connection {
+    stream: |streams|::Stream;
+    session: |mqtt|::Session;
+    written: u64;
+    start: u64;
+    used: u64;
+    input: [u8; 8192];
+    output: [u8; 512];
+}
+
+public machine now(
+    gate: @|kernel|::Gate
+) -> u64 {
+    |clock|::ms(|clock|::ticks(gate))
+}
+
+public machine pause(
+    gate: @|kernel|::Gate,
+    end: u64,
+    ticks: u64
+) -> bool8
+    blocks?
+{
+    let resume: u64 = |clock|::ticks(gate) +| ticks;
+    match resume < end {
+        true -> {
+            _ = blocks? |time|::park_until(gate, resume);
+        },
+        false -> {}
+    };
+    let current: u64 = |clock|::ticks(gate);
+    current >= resume && current < end
+}
+
+public machine send(
+    gate: @|kernel|::Gate,
+    connection: @mutable Connection,
+    event: |mqtt|::Event,
+    limit: u64
+) -> bool8
+    blocks?
+{
+    let size: u64 = event.write;
+    let total: u64 = connection.written +| size;
+    let accepted: bool8 = event.status == |mqtt|::Status::Write && size > 0 && size <= 512 && total <= limit && (blocks? write(
+        gate,
+        @mutable connection.stream,
+        @connection.output[..size],
+        0,
+        400
+    ));
+    match accepted {
+        true -> {
+            connection.written = total;
+        },
+        false -> {}
+    };
+    accepted
+}
+
+machine write(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    bytes: @[u8],
+    offset: u64,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let result: |model|::Result = match offset < bytes.length {
+        true -> blocks? |streams|::write(gate, stream, @bytes[offset..]),
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    };
+    let next: u64 = offset +| result.count;
+    let again: bool8 = fuel > 0 && (result.status in |model|::Status::WouldBlock) && (blocks? pause(gate, stream.until, 1));
+    transition {
+        fuel == 0 -> false,
+        again -> blocks? write(gate, stream, bytes, offset, fuel - 1),
+        !(result.status in |model|::Status::OK) || result.count == 0 || next > bytes.length -> false,
+        next == bytes.length -> true,
+        _ -> blocks? write(gate, stream, bytes, next, fuel - 1)
+    }
+}
+
+public machine append(
+    gate: @|kernel|::Gate,
+    connection: @mutable Connection,
+    limit: u64
+) -> bool8
+    blocks?
+{
+    let start: u64 = connection.used;
+    let finish: u64 = match start +| 32 < limit {
+        true -> start +| 32,
+        false -> limit
+    };
+    let result: |model|::Result = match start < finish && finish <= 8192 {
+        true -> blocks? |streams|::read(gate, @mutable connection.stream, @mutable connection.input[start..finish]),
+        false -> |model|::Result { status: |model|::Status::Invalid, .. }
+    };
+    let ok: bool8 = match {
+        result.status in |model|::Status::WouldBlock -> blocks? pause(gate, connection.stream.until, 1),
+        (result.status in |model|::Status::OK) && result.count > 0 && start +| result.count <= finish -> {
+            connection.used = start +| result.count;
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+// Offset advances only after a complete packet. Until then retry the
+// entire retained prefix. The client's monotonic deadlines stay active.
+public machine next(
+    gate: @|kernel|::Gate,
+    connection: @mutable Connection,
+    limit: u64,
+    fuel: u64
+) -> |mqtt|::Event
+    blocks?
+    terminates by fuel
+{
+    let start: u64 = connection.start;
+    let end: u64 = connection.used;
+    let event: |mqtt|::Event = match start <= end && end <= 8192 {
+        true -> |mqtt|::receive(@mutable connection.session, connection.stream.flow, now(gate), @connection.input[start..end], @mutable connection.output[..]),
+        false -> |mqtt|::Event { status: |mqtt|::Status::Failed, .. }
+    };
+    let repeated: bool8 = event.status == |mqtt|::Status::Short && fuel > 0 && (blocks? append(gate, connection, limit));
+    connection.start = start +| event.consumed;
+    transition {
+        repeated && fuel > 0 -> blocks? next(gate, connection, limit, fuel - 1),
+        connection.start > connection.used -> |mqtt|::Event { status: |mqtt|::Status::Failed, .. },
+        _ -> event
+    }
+}
+
+public machine finish(
+    gate: @|kernel|::Gate,
+    stream: @mutable |streams|::Stream,
+    sent: bool8,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let state: |streams|::State = blocks? |streams|::ready(gate, stream);
+    mutable last: [u8; 1];
+    let shutdown: bool8 = !sent && state.eof && ((blocks? |streams|::read(gate, stream, @mutable last[..])).status in |model|::Status::End) && ((blocks? |streams|::shutdown(
+        gate,
+        stream
+    )) in |model|::Status::OK);
+    let again: bool8 = fuel > 0 && (state.status in |model|::Status::OK) && (sent || shutdown || !state.eof) && (blocks? pause(gate, stream.until, 1));
+    transition {
+        sent && (state.status in |model|::Status::Closed) -> true,
+        again && fuel > 0 -> blocks? finish(gate, stream, sent || shutdown, fuel - 1),
+        _ -> false
+    }
+}

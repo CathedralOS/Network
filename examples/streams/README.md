@@ -14,6 +14,10 @@ For a connected UDP socket with whole messages and deferred receives,
 see the [datagram example](datagrams/). One application resolves two
 addresses while another has an unread, empty datagram.
 
+For a real application protocol, the [MQTT 5 guest](mqtt/) completes
+crossed QoS 2 exchanges while another subscription fills a receive
+window and times out.
+
 ## Follow a connection
 
 1. The [launcher](../cathedral/service/tasks.omg) runs one ELF as three

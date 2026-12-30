@@ -58,7 +58,10 @@ define check_peers
 	    command -v iptables >/dev/null
 	    command -v tshark >/dev/null
 	fi
-	if test "$(DATAGRAM)" = 1; then
+	if test "$(MQTT)" = 1; then
+	    export MOSQUITTO="$${MOSQUITTO:-mosquitto}" MQTT_PUB="$${MQTT_PUB:-mosquitto_pub}" MQTT_SUB="$${MQTT_SUB:-mosquitto_sub}"
+	    for peer in "$$MOSQUITTO" "$$MQTT_PUB" "$$MQTT_SUB" ss tshark; do command -v "$$peer" >/dev/null; done
+	elif test "$(DATAGRAM)" = 1; then
 	    command -v tshark >/dev/null
 	    timeout 180 "$$OMEGA_BIN" build --build-dir build/datagram-peer examples/streams/datagrams/peer/build.omg </dev/null
 	elif test "$(GUEST)" = listening || test "$(GUEST)" = streams; then
@@ -108,7 +111,7 @@ package smoke tap:
 	        export SOCAT="$${SOCAT:-socat}"
 	        command -v "$$SOCAT" >/dev/null
 	    fi
-	    export ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
+	    export MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
 	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)" UPLOAD="$(UPLOAD)"
 	fi
 	if test "$@" != package; then
@@ -139,7 +142,11 @@ package smoke tap:
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/question-tests source/distribution/lab/network/Network/examples/cathedral/service/build.omg </dev/null
 	if test -n "$(filter streams resources gallery,$(GUEST))"; then
 	    timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/stream-tests source/distribution/lab/network/Network/integrations/cathedral/streams/build.omg </dev/null
-	    if test -n "$(filter resources gallery,$(GUEST))"; then
+	    if test "$(MQTT)" = 1; then
+	        for package in protocols clients; do
+	            timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir "build/$$package-mqtt" "source/distribution/lab/network/Network/$$package/mqtt/build.omg" </dev/null
+	        done
+	    elif test -n "$(filter resources gallery,$(GUEST))"; then
 	        timeout 150 "$$OMEGA_BIN" build --compare-tests --build-dir build/http-tests source/distribution/lab/network/Network/clients/http/build.omg </dev/null
 	    fi
 	elif test "$(GUEST)" = sharing; then

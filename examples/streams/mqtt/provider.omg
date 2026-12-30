@@ -1,0 +1,197 @@
+// A single device task, with two launch-authenticated IPC channels.
+// Both permits name a single local Mosquitto endpoint. Topic policy
+// belongs to each MQTT client. The device task sees an ordered stream.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_fetch}/interface.omg as nic;
+use {cathedral_fetch}/broker.omg;
+use {cathedral_fetch}/pump.omg;
+use {cathedral_fetch}/idle.omg;
+use {cathedral_streams}/provider.omg as streams;
+use {network_transport}/frame.omg;
+use {network_transport}/routed.omg;
+use {network_sockets}/service.omg as sockets;
+use {network_sockets}/model.omg;
+
+machine permit(
+    link: @|nic|::Interface,
+    slow: bool8,
+    expiry: u64
+) -> |streams|::Permit {
+    let route: |routed|::Binding = |routed|::Binding {
+        link: |nic|::local(link),
+        peer: |nic|::peer(link),
+        local_port: match slow {
+            true -> 41940,
+            false -> 41941
+        },
+        remote_port: 1883,
+        expires: expiry
+    };
+    |streams|::Permit {
+        owner: match slow {
+            true -> 4,
+            false -> 2
+        },
+        listener: 3,
+        service: match slow {
+            true -> 2,
+            false -> 3
+        },
+        route: route,
+        connections: 1,
+        send_bytes: 64,
+        bytes_per_second: 65536
+    }
+}
+
+public machine run(
+    gate: @|kernel|::Gate,
+    device: u64,
+    delayed: |ipc|::Channel,
+    ipv6: bool8,
+    end: u64
+) -> bool8
+    blocks?
+{
+    mutable session: |broker|::Session;
+    session.link.ipv6 = ipv6;
+    let online: bool8 = blocks? |broker|::start(gate, device, end, @mutable session);
+    mutable slow: |streams|::Endpoint;
+    mutable fast: |streams|::Endpoint;
+    let control: |ipc|::Channel = |ipc|::Channel { receiver: session.rx, sender: session.tx };
+    let now: u64 = |clock|::ms(|clock|::ticks(gate));
+    let until: u64 = now +| 18000;
+    let expiry: u64 = match until < session.link.expires {
+        true -> until,
+        false -> session.link.expires
+    };
+    let first: |streams|::Permit = permit(@session.link, true, expiry);
+    let second: |streams|::Permit = permit(@session.link, false, expiry);
+    let granted: bool8 = online && |streams|::attach(@mutable slow, @mutable session.broker, @mutable session.link.service, delayed, first, now)
+        && |streams|::attach(@mutable fast, @mutable session.broker, @mutable session.link.service, control, second, now);
+    match granted {
+        true -> {
+            |clock|::report(gate, "Network MQTT stream grants ready\n");
+        },
+        false -> {}
+    };
+    session.link.idle.enabled = true;
+    let done: bool8 = granted && (blocks? drive(gate, device, @mutable session, @mutable slow, @mutable fast, false, false, 500000));
+    |streams|::revoke(@mutable slow, @mutable session.broker, @mutable session.link.service);
+    |streams|::revoke(@mutable fast, @mutable session.broker, @mutable session.link.service);
+    let cancelled: bool8 = account(@slow) && slow.last.cancelled == 1 && slow.last.read == 214 && slow.last.written == 55;
+    let exchanged: bool8 = account(@fast) && fast.last.cancelled == 0 && fast.last.read > 256 && fast.last.read <= 512 && fast.last.written == 373;
+    let clean: bool8 = done && cancelled && exchanged && session.link.idle.timers > 0 && session.link.service.active == 0 && session.link.service.closed == 1
+        && session.broker.grants.slots[slow.bound.reach % 16].handle == 0 && session.broker.grants.slots[fast.bound.reach % 16].handle == 0;
+    |nic|::release(@mutable session.link);
+    match {
+        clean -> |clock|::report(gate, "Network MQTT one clean flow and one cancellation released\n"),
+        !done -> |clock|::report(gate, "Network MQTT device loop failed\n"),
+        !cancelled -> |clock|::report(gate, "Network MQTT cancelled account mismatch\n"),
+        !exchanged -> |clock|::report(gate, "Network MQTT active account mismatch\n"),
+        _ -> |clock|::report(gate, "Network MQTT grants incomplete\n")
+    };
+    clean
+}
+
+machine account(
+    endpoint: @|streams|::Endpoint
+) -> bool8 {
+    endpoint.attempts == 1 && endpoint.closes == 1 && endpoint.last.active == 0 && endpoint.last.high_water == 1 && endpoint.dropped == 0 && endpoint.rejected == 0
+}
+
+machine drive(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable |broker|::Session,
+    held: @mutable |streams|::Endpoint,
+    fast: @mutable |streams|::Endpoint,
+    full: bool8,
+    signalled: bool8,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let tick: u64 = |clock|::ticks(gate);
+    let now: u64 = |clock|::ms(tick);
+    let incoming: |pump|::Input = match fuel > 0 && |nic|::valid(@mutable session.link, now) {
+        true -> blocks? |pump|::admit(gate, device, @mutable session.link, 0, now),
+        false -> |pump|::Input { .. }
+    };
+    let live: bool8 = incoming.healthy;
+    let first_commands: u64 = held.requests;
+    let second_commands: u64 = fast.requests;
+    mutable out: |frame|::Frame;
+    // A blocked MQTT session can send a final reset. Independent
+    // ownership lets the other client finish both QoS 2 exchanges.
+    let first: bool8 = live && (!held.active || (blocks? |streams|::step_with_reset(
+        gate,
+        held,
+        @mutable session.broker,
+        @mutable session.link.service,
+        0x23000000,
+        tick,
+        now,
+        @mutable out
+    )));
+    let was_active: bool8 = fast.active;
+    let second: bool8 = first && (!fast.active || (blocks? |streams|::step(
+        gate,
+        fast,
+        @mutable session.broker,
+        @mutable session.link.service,
+        0x25000000,
+        tick,
+        now
+    )));
+    let observed: bool8 = match !full && held.active && was_active && !fast.active && fast.closes == 1 && held.flow != 0 {
+        true -> {
+            let state: |model|::Ready = |sockets|::ready(@mutable session.link.service, held.permit.owner, held.opened.handle, now);
+            let pressure: bool8 = state.available == 4096;
+            match pressure {
+                true -> |clock|::report(gate, "Network MQTT active close while blocked window full\n"),
+                false -> {}
+            };
+            pressure
+        },
+        false -> full
+    };
+    let sending: bool8 = out.size != 0;
+    let current: u64 = |clock|::ms(|clock|::ticks(gate));
+    let allowed: bool8 = !sending || (!signalled && observed && !fast.active && held.active && current >= now && current < held.permit.route.expires
+        && |nic|::valid(@mutable session.link, current));
+    let done: bool8 = !held.active && !fast.active;
+    let ok: bool8 = second && allowed && (done || (blocks? |pump|::output(gate, device, @mutable session.link, @mutable out, current)));
+    match ok && sending {
+        true -> |clock|::report(gate, "Network MQTT blocked stream reset\n"),
+        false -> {}
+    };
+    // An application may intentionally stop reading for six seconds.
+    // Poll the NIC again by the next tick even without a new IPC page.
+    let work: bool8 = incoming.received || sending || out.size > 0 || first_commands != held.requests || second_commands != fast.requests;
+    let ready: bool8 = ok && (
+        done || work || (
+            blocks? |idle|::pause(
+                gate,
+                @mutable session.link.idle,
+                tick,
+                match held.active {
+                    true -> held.channel.receiver,
+                    false -> 0
+                },
+                match fast.active {
+                    true -> fast.channel.receiver,
+                    false -> 0
+                }
+            )
+        )
+    );
+    transition {
+        !ready || fuel == 0 -> false,
+        done -> signalled && full,
+        _ -> blocks? drive(gate, device, session, held, fast, observed, signalled || sending, fuel - 1)
+    }
+}

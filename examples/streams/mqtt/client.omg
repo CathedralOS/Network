@@ -1,0 +1,198 @@
+// Two independently authorized MQTT 5 sessions. The retained commands
+// are synthetic. The fast task must complete while the other has no
+// receive credit and a PING response deadline outstanding.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_streams}/client.omg as streams;
+use {network_mqtt_client}/session.omg as mqtt;
+use {network_mqtt}/wire.omg;
+use mqtt/transfer.omg as io;
+
+public machine read(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    fast: bool8,
+    end: u64
+) -> u64
+    blocks?
+{
+    mutable link: |io|::Connection;
+    let admitted: bool8 = (!fast || (blocks? |io|::pause(gate, end, 240))) && (blocks? |streams|::open(gate, @mutable link.stream, @channel, end));
+    let ok: bool8 = match {
+        !admitted || !(blocks? start(gate, @mutable link, fast)) -> false,
+        fast -> blocks? active(gate, @mutable link),
+        _ -> blocks? held(gate, @mutable link)
+    };
+    |mqtt|::cancel(@mutable link.session);
+    let closed: bool8 = admitted && (blocks? |streams|::close(gate, @mutable link.stream));
+    match {
+        !ok || !closed -> |clock|::report(gate, "Network MQTT application failed\n"),
+        fast -> |clock|::report(gate, "Network MQTT active session complete\n"),
+        _ -> |clock|::report(gate, "Network MQTT blocked session cancelled\n")
+    };
+    transition ok && closed {
+        true -> 0,
+        false -> 37
+    }
+}
+
+machine start(
+    gate: @|kernel|::Gate,
+    link: @mutable |io|::Connection,
+    fast: bool8
+) -> bool8
+    blocks?
+{
+    let epoch: u64 = link.stream.flow;
+    let now: u64 = |io|::now(gate);
+    let limit: u64 = match fast {
+        true -> 512,
+        false -> 214
+    };
+    let connect: |mqtt|::Event = match fast {
+        true -> |mqtt|::start5(@mutable link.session, epoch, now, 30, 5000, "omega-active", "fixture/command", "fixture/reply", 512, @mutable link.output[..]),
+        false -> |mqtt|::start5(@mutable link.session, epoch, now, 30, 6000, "omega-held", "fixture/held", "", 8192, @mutable link.output[..])
+    };
+    let opened: bool8 = (blocks? |io|::send(gate, link, connect, 128)) && (blocks? expect(gate, link, |wire|::CONNACK, limit));
+    let ok: bool8 = match opened {
+        true -> {
+            let subscribe: |mqtt|::Event = |mqtt|::subscribe(@mutable link.session, epoch, |io|::now(gate), 9, 2, false, @mutable link.output[..]);
+            (blocks? |io|::send(gate, link, subscribe, 128)) && (blocks? expect(gate, link, |wire|::SUBACK, limit)) && link.session.subscribed
+                && link.session.maximum == 2
+        },
+        false -> false
+    };
+    match !ok {
+        true -> |clock|::report(gate, "Network MQTT admission failed\n"),
+        false -> {}
+    };
+    ok
+}
+
+machine expect(
+    gate: @|kernel|::Gate,
+    link: @mutable |io|::Connection,
+    kind: u8,
+    limit: u64
+) -> bool8
+    blocks?
+{
+    let event: |mqtt|::Event = blocks? |io|::next(gate, link, limit, 500);
+    event.status == |mqtt|::Status::Ready && event.packet.kind == kind && !event.deliver && event.write == 0
+}
+
+machine held(
+    gate: @|kernel|::Gate,
+    link: @mutable |io|::Connection
+) -> bool8
+    blocks?
+{
+    // Stop after 22 CONNACK/SUBACK bytes and 192 PUBLISH bytes.
+    // With a 4096-byte receive window, Linux can fill exactly eight
+    // 536-byte segments without waiting for a smaller tail.
+    // No whole PUBLISH means no delivery, acknowledgement or custody.
+    let prefix: |mqtt|::Event = blocks? |io|::next(gate, link, 214, 500);
+    let short: bool8 = link.start == 22 && link.used == 214 && prefix.status == |mqtt|::Status::Short && prefix.packet.kind == |wire|::PUBLISH
+        && prefix.packet.extent > 6144 && prefix.packet.qos == 2 && !prefix.deliver && prefix.write == 0;
+    let ping: |mqtt|::Event = |mqtt|::poll(@mutable link.session, link.stream.flow, |io|::now(gate), true, @mutable link.output[..]);
+    let waiting: bool8 = short && (blocks? |io|::send(gate, link, ping, 128));
+    match waiting {
+        true -> |clock|::report(gate, "Network MQTT stopped after 214 bytes with PING outstanding\n"),
+        false -> {}
+    };
+    let deadline: u64 = link.session.ping_deadline;
+    let resumed: bool8 = waiting && (blocks? |io|::pause(gate, link.stream.until, 601));
+    let now: u64 = |io|::now(gate);
+    let late: |mqtt|::Event = |mqtt|::poll(@mutable link.session, link.stream.flow, now, false, @mutable link.output[..]);
+    let expired: bool8 = resumed && now >= deadline && late.status == |mqtt|::Status::TimedOut && late.write == 0 && link.session.phase == |mqtt|::Phase::Closed;
+    match expired {
+        true -> |clock|::report(gate, "Network MQTT unconsumed PING expired\n"),
+        false -> {}
+    };
+    expired
+}
+
+machine active(
+    gate: @|kernel|::Gate,
+    link: @mutable |io|::Connection
+) -> bool8
+    blocks?
+{
+    let epoch: u64 = link.stream.flow;
+    let denied: |mqtt|::Event = |mqtt|::publish(@mutable link.session, epoch, |io|::now(gate), "fixture/other", "refuse", 1, 2, @mutable link.output[..]);
+    let blocked: bool8 = denied.status == |mqtt|::Status::Denied && denied.write == 0 && link.session.pending == 0;
+    match blocked {
+        true -> |clock|::report(gate, "Network MQTT forbidden topic unsent\n"),
+        false -> {}
+    };
+    mutable bytes: [u8; 256];
+    bytes[0] = 191;
+    bytes[255] = 239;
+    let publish: |mqtt|::Event = |mqtt|::publish(@mutable link.session, epoch, |io|::now(gate), "fixture/reply", @bytes[..], 1, 2, @mutable link.output[..]);
+    let paired: bool8 = blocked && (blocks? |io|::send(gate, link, publish, 512)) && (blocks? exchange(gate, link, false, 8));
+    match paired {
+        true -> |clock|::report(gate, "Network MQTT crossed QoS 2 with identifier one\n"),
+        false -> |clock|::report(gate, "Network MQTT exchange failed\n")
+    };
+    let ping: |mqtt|::Event = |mqtt|::poll(@mutable link.session, epoch, |io|::now(gate), true, @mutable link.output[..]);
+    let alive: bool8 = paired && (blocks? |io|::send(gate, link, ping, 512)) && (blocks? expect(gate, link, |wire|::PINGRESP, 512));
+    let remove: |mqtt|::Event = |mqtt|::subscribe(@mutable link.session, epoch, |io|::now(gate), 10, 2, true, @mutable link.output[..]);
+    let removed: bool8 = alive && (blocks? |io|::send(gate, link, remove, 512)) && (blocks? expect(gate, link, |wire|::UNSUBACK, 512)) && !link.session.subscribed
+        && link.start == link.used;
+    let disconnect: |mqtt|::Event = |mqtt|::disconnect(@mutable link.session, epoch, |io|::now(gate), @mutable link.output[..]);
+    removed && (blocks? |io|::send(gate, link, disconnect, 512)) && (blocks? |io|::finish(gate, @mutable link.stream, false, 400))
+}
+
+machine exchange(
+    gate: @|kernel|::Gate,
+    link: @mutable |io|::Connection,
+    delivered: bool8,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let event: |mqtt|::Event = blocks? |io|::next(gate, link, 512, 500);
+    let packet: |wire|::View = event.packet;
+    let first: u64 = link.start -| event.consumed;
+    let valid: bool8 = match {
+        packet.id != 1 || packet.code >= 128 -> false,
+        event.deliver ->
+            !delivered && packet.kind == |wire|::PUBLISH && packet.qos == 2 && link.session.pending != 0 && link.session.incoming == 1 && first <= link.start
+                && link.start <= 512 && command(@link.input[first..link.start], packet),
+        _ -> packet.kind == |wire|::PUBREC || packet.kind == |wire|::PUBREL || packet.kind == |wire|::PUBCOMP
+    };
+    let forwarded: bool8 = valid && (event.status == |mqtt|::Status::Ready || (blocks? |io|::send(gate, link, event, 512)));
+    let accepted: bool8 = delivered || event.deliver;
+    transition {
+        !forwarded -> false,
+        accepted && link.session.incoming == 0 && link.session.pending == 0 -> true,
+        fuel == 0 -> false,
+        _ -> blocks? exchange(gate, link, accepted, fuel - 1)
+    }
+}
+
+machine command(
+    bytes: @[u8],
+    packet: |wire|::View
+) -> bool8 {
+    packet.name_start < packet.name_end && packet.name_end <= bytes.length && @bytes[packet.name_start..packet.name_end] == "fixture/command"
+        && packet.payload <= bytes.length && bytes.length - packet.payload == 256 && repeated(bytes, packet.payload)
+}
+
+machine repeated(
+    bytes: @[u8],
+    offset: u64
+) -> bool8
+    terminates by bytes.length -| offset
+{
+    let end: u64 = offset +| 8;
+    let equal: bool8 = offset < end && end <= bytes.length && @bytes[offset..end - 1] == "command" && bytes[end - 1] == 0;
+    transition {
+        offset == bytes.length -> true,
+        offset >= end || end > bytes.length -> false,
+        !equal -> false,
+        _ -> repeated(bytes, end)
+    }
+}

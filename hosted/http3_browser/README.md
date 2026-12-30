@@ -105,7 +105,9 @@ let result: |quic|::Result = blocks? |quic|::cached_page(
 - A change of numeric grant or credentials mode requires another
   unconditional GET. Selected cookies bypass the cache and accepted
   cookie mutations clear it. The adapter accepts no Authorization input
-  and stores neither Vary-selected nor no-store responses.
+  and skips no-store responses. A combined `Vary` can select only
+  `Accept-Encoding`, matched against the exact browser preference.
+  Changed selectors on a 304 discard the candidate.
 - Keep the profile, trust file contents, local interface and login stable
   until revocation. Do not call this API to bypass a resolver lease.
   There is no cache option on alternative ports, signed or confirmed
@@ -387,16 +389,16 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 126 socket bindings with
+host, Alt-Used, cookies and paths. It checks 131 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
 
 The [page cache cases](../../tests/http3_browser/cache.omg) compare
-[23 expected GETs](../../tests/http3_browser/cache.txt) against nginx.
+[28 expected GETs](../../tests/http3_browser/cache.txt) against nginx.
 They check an IDNA alias, gzip, query separation, fresh hits, reload,
-Age, date and tag validators, changed representations and cookie
-invalidation. A changed tag on 304 discards the old body. An
+Age, date and tag validators, changed representations, duplicate Vary
+lines, wildcard refusal and cookie invalidation. A changed tag on 304 discards the old body. An
 unauthorized route and invalid request fields cannot bind a socket.
 
 The [two-origin transcript](../../tests/http3_browser/paired.txt) uses
@@ -431,7 +433,7 @@ The [response timer cases](../../tests/http3_browser/deadlines.omg) use
 a rate-limited response and a short sibling. With one stream permitted
 the peer receives the sibling only after cancellation releases credit.
 The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
-zero. Both stream limits require all 126 sockets to close.
+zero. Both stream limits require all 131 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)

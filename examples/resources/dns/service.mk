@@ -86,6 +86,30 @@ replay:
 	    done
 	done
 
+	# A real repeated PSH+FIN preceded the guest ACK. Only an exact
+	# repeat of the final DNS segment may pass the application checker.
+	mode=truncated
+	family=6
+	out=build/dispatch-repeated-6
+	capture="$$out.pcap"
+	gzip -cd "$(LOOKUP)/dispatch/repeated-6.pcap.gz" >"$$capture"
+	$(check_dispatch)
+	grep -Fq '"duplicate_segments":1' "$$out.fallback"
+	grep -Fq '"verified_repeat_bytes":27' "$$out.fallback"
+	test "$$answer" = 24
+	for field in 9 10 11 12; do
+	    awk -F '\t' -v field="$$field" 'BEGIN {OFS="\t"}
+	        $$1==25 {
+	            if (field==10) $$10="01" substr($$10,3)
+	            else $$field=$$field-1
+	        }
+	        {print}' "$$out.tsv" >"$$out.changed"
+	    if awk -v family=6 -v mode=truncated -f "$(LOOKUP)/service.awk" "$$out.changed"; then
+	        echo "Accepted a changed retransmission field $$field" >&2
+	        exit 1
+	    fi
+	done
+
 replay-probes:
 	@for family in 4 6; do
 	    mode=probes
