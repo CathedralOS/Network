@@ -27,7 +27,9 @@ live:
 	peer=$$!
 	build/capture/capture --loopback 30953 100 4 >"$$dir/peer.pcap" 2>"$$dir/stats" &
 	monitor=$$!
-	cleanup() { kill "$$peer" "$$monitor" 2>/dev/null || :; wait "$$peer" || :; wait "$$monitor" || :; }
+	build/capture/capture --loopback 53 4 5 >"$$dir/udp.pcap" 2>"$$dir/udp-stats" &
+	udp=$$!
+	cleanup() { kill "$$peer" "$$monitor" "$$udp" 2>/dev/null || :; wait "$$peer" || :; wait "$$monitor" || :; wait "$$udp" || :; }
 	trap cleanup EXIT
 	sleep .5
 	kill -0 "$$peer" || { cat "$$dir/unbound.log"; exit 1; }
@@ -39,13 +41,24 @@ live:
 	cat "$$dir/c" "$$dir/c" >"$$dir/twins"
 	{ head -c1 "$$dir/a"; sleep .1; cat "$$dir/tail"; sleep .2; } | socat - TCP:127.0.0.1:30953,nodelay >"$$dir/distinct"
 	{ cat "$$dir/twins"; sleep .2; } | socat - TCP:127.0.0.1:30953,nodelay >"$$dir/same"
+	# Reuse one UDP tuple and ID after each confirmed answer.
+	for name in a b; do
+	  tail -c+3 "$$dir/$$name" | socat -t .25 - UDP:127.0.0.1:53,sourceport=40053 >"$$dir/$$name.udp"
+	  test $$(wc -c <"$$dir/$$name.udp") = 48
+	done
+	wait "$$udp"
+	jq -e '.written==4 and .dropped==0 and .interface_dropped==0' "$$dir/udp-stats"
 	wait "$$monitor"
 	test $$(wc -c <"$$dir/distinct") = 100
 	test $$(wc -c <"$$dir/same") = 100
 	jq -e '.written>0 and .dropped==0 and .interface_dropped==0' "$$dir/stats"
 	LAB
 	$(MAKE) -s -f tests/differential/dns-peer.mk verify DIR="$$dir"
-	echo "Verified $$dir/peer.pcap"
+	timeout 10 $(TSHARK) -n -2 -r "$$dir/udp.pcap" -Y dns.a -T fields -e frame.number -e dns.response_to -e dns.a |
+	  cmp - <(printf '2\t1\t127.0.0.2\n4\t3\t127.0.0.3\n')
+	timeout 10 $(EDITCAP) -F pcap -r "$$dir/udp.pcap" "$$dir/expected-udp" 3-4
+	timeout 10 $(INSPECT) "$$dir/udp.pcap" --dns --capture-exchanges --where 'dns.qname=b.fixture.test && flow.reverse=true' | cmp - "$$dir/expected-udp"
+	echo "Verified $$dir/peer.pcap and $$dir/udp.pcap"
 
 verify:
 	ulimit -s 6144

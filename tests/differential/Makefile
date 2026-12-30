@@ -321,6 +321,7 @@ include tests/differential/event-capture.mk
 include tests/differential/flow-capture.mk
 include tests/differential/exchange-capture.mk
 include tests/differential/dns-exchanges.mk
+include tests/differential/udp-exchanges.mk
 compare: names
 compare: metadata
 

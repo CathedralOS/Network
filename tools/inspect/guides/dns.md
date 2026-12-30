@@ -2,6 +2,36 @@
 
 [Inspector guide](../README.md) · [DNS over TCP fields](events.md#query-dns-over-tcp-across-conversations) · [Capture output](captures.md#filtered-capture-output)
 
+## DNS over UDP
+
+Use `--dns --capture-exchanges` with ordinary packet fields on a seekable
+file. Match the IPv6 answer in packet 16 and save its original query
+from packet 15 as well.
+
+```sh
+build/inspect/inspect tests/differential/joins.pcap --dns --capture-exchanges --where 'frame.number=16' >build/ipv6-dns.pcap
+build/inspect/inspect build/ipv6-dns.pcap --dns
+```
+
+The unfiltered file contains an orphan reply at packet 11. Selecting
+that reply, or asking for every exchange in this capture, returns 19.
+The filter sees original packet and stream numbers. Opening the subset
+assigns new ones. Each selected datagram retains its entire payload.
+
+Only UDP port 53 is considered. The inspector skips multicast DNS on
+port 5353 and does not reconstruct fragmented datagrams. Question
+history is separate for each interface and resets on section changes.
+Questions expire after 30 seconds on the interface clock. An expired
+question selected by the filter remains unresolved even if a new query
+reuses its slot and ID.
+
+UDP mode allocates 8,597,504 bytes on Linux x86-64 for the read window,
+verification, clocks and 131,072 ranges. Its additional [flow index](filters.md#size-the-flow-index)
+tracks all recognized TCP and UDP conversations in input order. Use
+`--flows N` before `--where` to increase the default 4,096 entries.
+The command fails before output if that index or the 16 live questions
+per interface are exhausted.
+
 ## DNS over TCP
 
 Use `--decode dns PORT --capture-exchanges` on a stable, seekable
@@ -47,8 +77,8 @@ pair. An unobserved or undecodable message cannot match. Check the
 before exporting.
 
 The [two scans](captures.md#save-whole-flows-matching-an-event) retain the
-usual metadata and verify each read. The TCP index records up to 131,072
-ranges for queries and selected replies. It reserves another 4,853,760
-mapped bytes on Linux x86-64. Flow, decoder, history or range exhaustion
+usual metadata and verify each read. Each index records up to 131,072
+ranges for queries and selected replies. The TCP version reserves
+another 4,853,760 mapped bytes on Linux x86-64. Flow, decoder, history or range exhaustion
 fails with code 4 before any output. A changed input can leave a verified
 prefix with exit 18.

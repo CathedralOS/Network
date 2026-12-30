@@ -1,0 +1,214 @@
+// UDP DNS transactions occupy one datagram per message. Position every
+// packet once, correlate on its interface, then replay by packet number.
+use input.omg;
+use file_checks.omg;
+use views/events/capture.omg as recording;
+use views/selection.omg;
+use views/dns.omg;
+use views/dns_exchanges.omg as pairs;
+use output.omg;
+use {network_dns_observe}/timeline.omg;
+use {network_conversations}/observe.omg as conversations;
+use {network_conversations}/listing.omg;
+use {network_pcap}/record.omg;
+use {network_packet}/inspect.omg as packet;
+use {network_query}/display.omg as query;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+data Domain {
+    clock: |dns|::Domain;
+    ranges: |pairs|::Flow;
+}
+
+data Workspace {
+    source: |input|::Source;
+    checks: [|file_checks|::Chunk; 65536];
+    line: |output|::Line;
+    listing: |listing|::Listing;
+    domains: [Domain; 32];
+    ranges: [|pairs|::Range; 131072];
+    totals: |pairs|::Totals;
+}
+
+public machine run(
+    path: @[u8],
+    predicate: @|query|::Program,
+    requested: u64
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let capacity: u64 = match requested == 0 {
+        true -> |conversations|::CAPACITY,
+        false -> requested
+    };
+    let result: i32 = match {
+        predicate.scope != 0 || capacity > |listing|::MAX_CAPACITY -> 2,
+        !|bytes|::no_nul(path) -> 3,
+        _ ->
+            match |pages|::allocate_zeroed::<Workspace>(1) {
+                |pages|::ZeroedAllocation::Failed -> 4,
+                |pages|::ZeroedAllocation::Ready { storage } -> {
+                    mutable buffers: |pages|::PageBuffer<Workspace> = move storage;
+                    let states: @mutable [Workspace] = |pages|::as_mut_slice::<Workspace>(@mutable buffers);
+                    let status: i32 = match states.length == 1 {
+                        true -> blocks? open_capture(@mutable states[0], path as + |paths|::Path, predicate, capacity),
+                        false -> 4
+                    };
+                    |pages|::release_plain::<Workspace>(move buffers);
+                    status
+                }
+            }
+    };
+    result
+}
+
+machine open_capture(
+    workspace: @mutable Workspace,
+    path: @[u8] in |paths|::Path,
+    predicate: @|query|::Program,
+    capacity: u64
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let status: i32 = match blocks? |fs|::Filesystem::open(path) {
+        |fs|::OpenResult::Ok { file } -> {
+            let first: i32 = match |pages|::allocate_zeroed::<|listing|::Cell>(capacity) {
+                |pages|::ZeroedAllocation::Failed -> 4,
+                |pages|::ZeroedAllocation::Ready { storage } -> {
+                    mutable table: |pages|::PageBuffer<|listing|::Cell> = move storage;
+                    let entries: @mutable [|listing|::Cell] = |pages|::as_mut_slice::<|listing|::Cell>(@mutable table);
+                    let code: i32 = match entries.length == capacity {
+                        true -> blocks? scan(workspace, entries, file, predicate, 1, 0xffffffffffffffff),
+                        false -> 4
+                    };
+                    |pages|::release_plain::<|listing|::Cell>(move table);
+                    code
+                }
+            };
+            let selection: i32 = |pairs|::result(@workspace.totals);
+            mutable no_entries: [|listing|::Cell; 0];
+            let result: i32 = match {
+                first != 0 -> first,
+                selection != 0 -> selection,
+                !|input|::rewind(@mutable workspace.source) -> |file_checks|::CHANGED,
+                _ -> blocks? scan(workspace, @mutable no_entries[..], file, predicate, 1, 0xffffffffffffffff)
+            };
+            let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+            match {
+                !(closed in |fs|::UnitResult::Ok) -> 3,
+                result != 0 -> result,
+                !workspace.source.checks.complete -> |file_checks|::CHANGED,
+                _ -> 0
+            }
+        },
+        _ -> 3
+    };
+    status
+}
+
+machine scan(
+    workspace: @mutable Workspace,
+    entries: @mutable [|listing|::Cell],
+    file: |fs|::File,
+    predicate: @|query|::Program,
+    number: u64,
+    remaining: u64
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by remaining
+{
+    let before: u64 = |input|::position(@workspace.source.cursor);
+    let result: i32 = blocks? |input|::next_checked(@mutable workspace.source, file, 0xffffffffffffffff, true, @mutable workspace.checks[..]);
+    let status: i32 = match {
+        result == |input|::END_OF_INPUT -> 0,
+        result != |input|::PACKET && result != |input|::METADATA -> result,
+        workspace.source.checks.checking -> replay(workspace, number, before, result == |input|::METADATA),
+        result == |input|::PACKET -> observe(workspace, entries, predicate, number),
+        _ -> 0
+    };
+    let next: u64 = match result == |input|::PACKET {
+        true -> number +| 1,
+        false -> number
+    };
+    transition {
+        result == |input|::END_OF_INPUT || status != 0 -> status,
+        remaining == 0 || number == 0xffffffffffffffff -> 4,
+        _ -> blocks? scan(workspace, entries, file, predicate, next, remaining - 1)
+    }
+}
+
+machine observe(
+    workspace: @mutable Workspace,
+    entries: @mutable [|listing|::Cell],
+    predicate: @|query|::Program,
+    number: u64
+) -> i32 {
+    let start: u64 = workspace.source.start;
+    let stop: u64 = workspace.source.stop;
+    let record: |record|::Record = workspace.source.packet;
+    let interface_id: u64 = record.interface_id;
+    let status: i32 = match {
+        start > stop || stop > |input|::CAPACITY || interface_id >= 32 -> |input|::INVALID,
+        _ -> {
+            let frame: @[u8] = @workspace.source.window.bytes[start..stop];
+            let report: |packet|::Report = |packet|::inspect(frame, record.link_type, record.original);
+            mutable context: |query|::Context = |query|::Context { number: number, record: record, .. };
+            let offset: u64 = report.dns_offset;
+            let end: u64 = offset +| report.dns_length;
+            match {
+                !|selection|::prepare(@mutable workspace.listing, entries, true, @mutable context, @report) -> 4,
+                !|dns|::unicast(@report) -> 0,
+                context.first == 0 || offset > end || end > frame.length -> |pairs|::UNPAIRED,
+                report.status == |packet|::LIMIT -> 4,
+                _ -> {
+                    let flow: |conversations|::Observation = |conversations|::Observation { first: context.first, reverse: context.reverse, .. };
+                    let result: |timeline|::Result = |dns|::correlate(@mutable workspace.domains[interface_id].clock, record, number, flow, @frame[offset..end]);
+                    let matched: bool8 = |query|::matches_in(predicate, @report, frame, @context);
+                    mutable batch: |pairs|::Batch;
+                    |pairs|::observe(@mutable batch, result.finding, number, matched, report.status == |packet|::OK);
+                    |pairs|::save(
+                        @mutable workspace.totals,
+                        @mutable workspace.ranges[..],
+                        @mutable workspace.domains[interface_id].ranges,
+                        0,
+                        number,
+                        @batch,
+                        0
+                    );
+                    workspace.totals.error
+                }
+            }
+        }
+    };
+    status
+}
+
+machine replay(
+    workspace: @mutable Workspace,
+    number: u64,
+    before: u64,
+    metadata: bool8
+) -> i32
+    reaches |io|::StandardOutput
+{
+    let interface_id: u64 = workspace.source.packet.interface_id;
+    let keep: bool8 = match {
+        metadata -> true,
+        interface_id >= 32 -> false,
+        _ -> |pairs|::selected(@workspace.ranges[..], @mutable workspace.domains[interface_id].ranges, 0, number)
+    };
+    let status: i32 = match keep {
+        true -> |recording|::forward(@mutable workspace.source, @mutable workspace.line, before, false),
+        false -> 0
+    };
+    status
+}
