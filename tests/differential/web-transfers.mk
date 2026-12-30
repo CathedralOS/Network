@@ -9,6 +9,9 @@ DIR ?= build/differential/web-profile
 check:
 	ulimit -s 4096
 	dir=$(DIR)
+	timeout 10 $(INSPECT) --filters |
+		jq -es '([.[] | select(.mode=="--transfers")] | length==8 and all(.scope=="web" and .tsv)) and
+			any(.[]; .name=="web.transfer_time" and .type=="duration_seconds" and .values==false and .mode=="--transfers")'
 	timeout 10 $(TSHARK) -n -2 -r "$$dir/mixed" -d tcp.port==38080,http -o http.desegment_body:FALSE \
 		-Y 'http.response.code && tcp.srcport==38080' -T fields -e frame.number -e http.request_in >"$$dir/header-packets"
 	timeout 10 $(TSHARK) -n -2 -r "$$dir/mixed" -d tcp.port==38080,http -d tcp.port==38084,http2 -T fields \

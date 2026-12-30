@@ -135,7 +135,8 @@ responses including interim statuses, completed transfers, pending
 requests and HTTP/2 resets separately. Resets and incomplete replies
 produce no transfer row. Completed replies with missing or reversed
 clocks add to `missing` in the latency report. The ordinary message view
-rejects transfer-only fields.
+rejects transfer-only fields. Discover them with
+`build/inspect/inspect --filters | jq 'select(.mode=="--transfers")'`.
 
 ## Save exchanges across both versions
 
