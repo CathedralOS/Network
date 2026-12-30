@@ -1,14 +1,16 @@
-# Byte streams on Cathedral channels
+# TCP streams and UDP datagrams on Cathedral channels
 
 An application can write and read bytes on a provider-approved TCP
 connection without a device handle. The provider decides the peer,
 local link, source ports and deadline. The [two-application guest](../../../examples/streams/)
 uses the same API over IPv4 and IPv6. To fetch resources on a persistent
-connection see the [HTTP client](../http/).
+connection see the [HTTP client](../http/). Use a separate channel for
+[connected UDP](#connected-udp).
 
 | Entry | Responsibility |
 | --- | --- |
 | [client.omg](client.omg) | Open, check readiness, send and receive short prefixes, request FIN and close |
+| [datagram.omg](datagram.omg) | Send or receive one complete UDP datagram on the granted tuple |
 | [provider.omg](provider.omg) | Attach a permit to one authenticated channel, dispatch one request, revoke one owner |
 | [wire.omg](wire.omg) | Validate the page version, operation, sequence number, counts and status |
 | [tests.omg](tests.omg) | Exercise malformed records, broker capacity and rollback, independent grants and stale flows |
@@ -75,6 +77,37 @@ a CLOSE. A provider can revoke a waiting stream independently.
 
 See the [two HTTP readers](../../../examples/resources/reading.md) for
 a live example with both applications waiting simultaneously.
+
+## Connected UDP
+
+The provider calls `attach_datagram` with the same channel, permit
+and deadline as `attach`. A single OPEN fixes the local and peer
+addresses and ports. The next OPEN advances the local port. A fresh
+socket generation rejects stale handles. No application message carries
+a destination or selects a protocol. Both endpoints must support the
+datagram operations. Using a TCP-only operation on this channel or a
+datagram operation on a TCP channel is a terminal protocol error.
+
+1. Give [datagram.omg](datagram.omg) one zeroed `Socket`. Use `open`
+   and `ready` with the usual absolute kernel tick deadline.
+2. `send` queues one whole datagram of 0–1188 bytes. A larger page
+   fails locally. A lower provider send ceiling can also return
+   `TooLarge`. A full transmit queue returns `WouldBlock`. Queue
+   admission gives no remote delivery guarantee.
+3. `receive` or `receive_when_ready` takes a caller buffer. `OK` with
+   a zero count means an empty datagram was consumed. A zero-length
+   buffer can accept exactly that case. `WouldBlock` leaves the buffer
+   untouched. `TooSmall` returns the required count, leaves the packet
+   queued and exposes no prefix. Retry with a larger buffer. A packet
+   beyond the 1188-byte channel limit is dropped and reported once as
+   `TooLarge`. The provider increments `oversized` and charges one
+   dropped datagram without charging any read bytes.
+4. There is one receive slot. While it is full, another authorized
+   datagram is dropped and counted against this socket owner. Other
+   owners keep their own queues. A deferred receive follows the
+   [same wait rules](#pending-reads) as a stream. UDP has no FIN or
+   EOF. Use `close` to release the local socket and discard pending work.
+   Even a provider using the reset policy emits no reset for UDP.
 
 ## Provider
 
@@ -208,11 +241,11 @@ once per reply. Close before the 32-bit counter would wrap.
 | Byte offset | Field | Values |
 | --- | --- | --- |
 | 0–3 | Version and direction | Request `4e535401`, reply `4e535481` |
-| 4 | Operation | 1 read, 2 write, 3 readiness, 4 shutdown, 5 read when ready |
-| 5 | Status | Zero for a request. Use the explicit [reply mapping](wire.omg) |
-| 6–7 | Count | Requested or transferred bytes. Zero on failures and shutdown. A successful readiness reply uses bits 0–2 for readable, writable and EOF |
+| 4 | Operation | 1 read, 2 write, 3 readiness, 4 shutdown, 5 read when ready, 6 send datagram, 7 receive datagram, 8 receive datagram when ready |
+| 5 | Status | Zero for a request. The [reply mapping](wire.omg) reserves 13 for TooSmall and 14 for TooLarge |
+| 6–7 | Count | Requested or transferred bytes. Required bytes for TooSmall. Zero on other failures and shutdown. A successful readiness reply uses bits 0–2 for readable, writable and EOF |
 | 8–11 | Command number | Nonzero, echoed by the matching reply |
-| 12 onward | Payload | Only write requests and successful read replies have a body, exactly the indicated size |
+| 12 onward | Payload | Only write/send requests and successful read/receive replies have a body, exactly the indicated size |
 
 All multibyte values use network byte order. Operation and status bytes
 are independent of Omega enum positions. The broker charges both the
