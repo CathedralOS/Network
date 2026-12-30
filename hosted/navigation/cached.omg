@@ -1,0 +1,137 @@
+// Sequential, anonymous, direct cache reads within an existing origin.
+// The caller authorizes the entire list before looking at any entry.
+// Only an all-OK result permits the consumer to inspect the group.
+use {network_hosted_http}/pinning.omg;
+use {system}/time/time_host.omg as timer;
+use browser.omg;
+use session.omg as navigation;
+use model.omg;
+
+public machine resources(
+    app: @mutable |browser|::Browser,
+    route: |pinning|::Destination,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    reload: bool8,
+    jobs: @mutable [|model|::Resource]
+) -> u8
+    blocks?
+{
+    let deadline: u64 = begin(app, route, partition, grant, ca, timeout_ms, jobs, false);
+    transition deadline > 0 {
+        true -> blocks? retrieve(app, route, partition, grant, ca, deadline, reload, jobs, 0),
+        false -> |model|::REFUSED
+    }
+}
+
+// Also used by the HTTP/3 provider. Bind the trust model and validate
+// every normalized URL, even those expected to hit a local body.
+public machine begin(
+    app: @mutable |browser|::Browser,
+    route: |pinning|::Destination,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    jobs: @mutable [|model|::Resource],
+    extended_roots: bool8
+) -> u64 {
+    let started: u64 = now();
+    let allowed: bool8 = started > 0 && route in |pinning|::Destination::Pinned && app.credentials == |browser|::OMIT && |browser|::preflight_with_trust(
+        app,
+        |browser|::OMIT,
+        route,
+        partition,
+        grant,
+        ca,
+        timeout_ms,
+        jobs,
+        true,
+        extended_roots
+    );
+    transition allowed {
+        true -> started +| (timeout_ms as u64),
+        false -> 0
+    }
+}
+
+machine now(
+) -> u64 {
+    let ticks: u64 = |timer|::TimeHost::monotonic_ticks();
+    let rate: u64 = |timer|::TimeHost::monotonic_ticks_per_second();
+    transition rate == 1000000000 {
+        true -> ticks / 1000000,
+        false -> 0
+    }
+}
+
+// Keep the five-second per-request ceiling, including for the last slot.
+public machine remaining(
+    deadline: u64
+) -> u32 {
+    let current: u64 = now();
+    let left: u64 = deadline -| current;
+    transition {
+        current == 0 -> 0,
+        left > 5000 -> 5000,
+        _ -> left as u32
+    }
+}
+
+public machine admit(
+    page: @mutable |model|::Page,
+    outcome: u8,
+    deadline: u64
+) -> u8 {
+    let left: u32 = remaining(deadline);
+    page.outcome = match {
+        left == 0 -> |navigation|::TIMEOUT,
+        outcome == |navigation|::REDIRECT -> |model|::REFUSED,
+        outcome != |model|::OK -> outcome,
+        page.status != 200 -> |model|::REFUSED,
+        _ -> |model|::OK
+    };
+    page.outcome
+}
+
+machine retrieve(
+    app: @mutable |browser|::Browser,
+    route: |pinning|::Destination,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    deadline: u64,
+    reload: bool8,
+    jobs: @mutable [|model|::Resource],
+    resource_index: u64
+) -> u8
+    blocks?
+    terminates by 8u64 -| resource_index
+{
+    let timeout_ms: u32 = remaining(deadline);
+    let result: u8 = match {
+        resource_index >= jobs.length -> |model|::OK,
+        resource_index >= 8 -> |model|::REFUSED,
+        timeout_ms == 0 -> |navigation|::TIMEOUT,
+        _ -> {
+            let outcome: u8 = blocks? |browser|::pinned_hop(
+                app,
+                |browser|::OMIT,
+                route,
+                partition,
+                grant,
+                ca,
+                timeout_ms,
+                reload,
+                @mutable jobs[resource_index]
+            );
+            admit(@mutable jobs[resource_index].page, outcome, deadline)
+        }
+    };
+    transition {
+        result != |model|::OK || resource_index >= 8 || resource_index +| 1 >= jobs.length -> result,
+        _ -> blocks? retrieve(app, route, partition, grant, ca, deadline, reload, jobs, resource_index + 1)
+    }
+}
