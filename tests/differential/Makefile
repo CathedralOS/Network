@@ -43,6 +43,7 @@ compare:
 	cp $(SRC)/ipv6-options.pcap $(D)/ipv6-options.pcap
 	cp $(SRC)/dns-answers.pcap $(D)/dns-answers.pcap
 	cp $(SRC)/ntp.pcap $(D)/ntp.pcap
+	$(MAKE) -s -f $(SRC)/ntp.mk
 	cp $(SRC)/stun.pcap $(D)/stun.pcap
 	cp $(SRC)/ndp.pcap $(D)/ndp.pcap
 	cp tools/inspect/fixtures/export.pcap $(D)/export.pcap

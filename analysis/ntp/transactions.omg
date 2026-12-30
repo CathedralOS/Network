@@ -1,0 +1,324 @@
+// One capture clock and 16 retained requests. Keep completed requests
+// until expiry so a late reply cannot hide reuse of the same token.
+use {network_ntp}/wire.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Status [copy] {
+    # 1 case Invalid;
+    # 2 case Incomplete;
+    # 3 case Unsupported;
+    # 4 case NoToken;
+    # 5 case Query;
+    # 6 case Matched;
+    # 7 case Unmatched;
+    # 8 case Ambiguous;
+    # 9 case Duplicate;
+    # 10 case Conflict;
+    # 11 case Limit;
+}
+
+public data Peer [copy] {
+    # 1 case Unknown;
+    # 2 case Sample;
+    # 3 case Alarm;
+    # 4 case Kiss;
+    # 5 case InvalidStratum;
+    # 6 case MissingTime;
+    # 7 case Reversed;
+}
+
+public data Event [copy] {
+    # 1 packet: u64;
+    # 2 flow: u64;
+    # 3 reverse: bool8;
+    # 4 timed: bool8;
+    # 5 ticks: u64;
+    # 6 declared: u64;
+}
+
+public data Finding [copy] {
+    # 1 status: Status;
+    # 2 packet: u64;
+    # 3 request: u64;
+    # 4 first_reply: u64;
+    # 5 matches: u64;
+    # 6 candidates: [u64; 16];
+    # 7 expired: u64;
+    # 8 expired_ids: [u64; 16];
+    # 9 evicted: u64;
+    # 10 history_lost: bool8;
+    # 11 backward: bool8;
+    # 12 has_delta: bool8;
+    # 13 delta: u64;
+    # 14 peer: Peer;
+    # 15 header: |wire|::View;
+    # 16 pending: u64;
+    # 17 processing: u64;
+    // One-based opening or uniquely resolved slot, zero if unknown.
+    # 18 query_slot: u8;
+    // One bit per retained candidate, bit zero for slot one.
+    # 19 candidate_slots: u16;
+}
+
+public data Entry [copy] {
+    # 1 query: Event;
+    # 2 token: u64;
+    # 3 start: u64;
+    # 4 reply: u64;
+    # 5 response: [u8; 48];
+}
+
+public data Table {
+    entries: [Entry; 16];
+    last: u64;
+    started: bool8;
+    origin: u64;
+    latest: u64;
+    lost: bool8;
+    lost_at: u64;
+    lifetime: u64;
+}
+
+// Use the same positive lifetime throughout a trace. Zero disables
+// time expiry when even a complete tick range cannot reach the limit.
+// Neither capture time nor the echoed token proves a wall-clock date.
+public machine observe(
+    table: @mutable Table,
+    event: Event,
+    bytes: @[u8],
+    lifetime: u64
+) -> Finding {
+    mutable finding: Finding;
+    finding.packet = event.packet;
+    finding.header = |wire|::read(bytes);
+    let valid: bool8 = event.packet > table.last && event.declared >= bytes.length && (table.last == 0 || lifetime == table.lifetime);
+    match {
+        !valid -> {
+            finding.status = Status::Invalid;
+        },
+        _ -> {
+            table.last = event.packet;
+            table.lifetime = lifetime;
+            finding.backward = event.timed && table.started && event.ticks < table.latest;
+            let now: u64 = advance(table, event);
+            finding.status = match event.flow == 0 {
+                true -> Status::Limit,
+                false -> classify(finding.header, event.declared, bytes.length)
+            };
+            let position: u64 = scan(table, @mutable finding, event, now, 0, 16);
+            match {
+                finding.status in Status::Query && position < 16 -> {
+                    let previous: Entry = table.entries[position];
+                    finding.evicted = previous.query.packet;
+                    match previous.query.packet != 0 {
+                        true -> {
+                            lose(table, previous.start);
+                            finding.pending = finding.pending -| pending(previous);
+                        },
+                        false -> {}
+                    };
+                    table.entries[position] = Entry { query: event, token: finding.header.transmit, start: now, .. };
+                    finding.pending = finding.pending +| 1;
+                    finding.request = event.packet;
+                    finding.query_slot = (position + 1) as u8;
+                },
+                finding.status in Status::Unmatched -> {
+                    peer(@mutable finding);
+                    resolve(table, @mutable finding, event, bytes, position);
+                },
+                finding.status in Status::Incomplete && (bytes.length == 0 || (finding.header.version == 4 && finding.header.mode == 3)) -> lose(table, now),
+                _ -> {}
+            };
+            finding.history_lost = table.lost;
+        }
+    };
+    finding
+}
+
+machine classify(
+    header: |wire|::View,
+    declared: u64,
+    captured: u64
+) -> Status {
+    transition {
+        captured > 0 && (header.version != 4 || header.mode > 5) -> Status::Unsupported,
+        declared < 48 || header.status in |wire|::Status::Invalid -> Status::Invalid,
+        captured < declared -> Status::Incomplete,
+        !(header.status in |wire|::Status::Complete) || (header.mode != 3 && header.mode != 4) -> Status::Unsupported,
+        (header.mode == 3 && header.transmit == 0) || (header.mode == 4 && header.origin == 0) -> Status::NoToken,
+        header.mode == 3 -> Status::Query,
+        _ -> Status::Unmatched
+    }
+}
+
+machine advance(
+    table: @mutable Table,
+    event: Event
+) -> u64 {
+    match event.timed && (!table.started || event.ticks > table.latest) {
+        true -> {
+            match !table.started {
+                true -> {
+                    table.started = true;
+                    table.origin = event.ticks;
+                },
+                false -> {}
+            };
+            table.latest = event.ticks;
+        },
+        false -> {}
+    };
+    let now: u64 = table.latest -| table.origin;
+    table.lost = table.lost && (table.lifetime == 0 || now -| table.lost_at < table.lifetime);
+    now
+}
+
+machine lose(
+    table: @mutable Table,
+    start: u64
+) {
+    match !table.lost || table.lost_at < start {
+        true -> {
+            table.lost_at = start;
+        },
+        false -> {}
+    };
+    table.lost = true;
+}
+
+machine pending(
+    entry: Entry
+) -> u64 {
+    transition entry.query.packet != 0 && entry.reply == 0 {
+        true -> 1,
+        false -> 0
+    }
+}
+
+// For a query select a free slot, otherwise the oldest retained packet.
+// For a response collect every candidate, even one already answered.
+machine scan(
+    table: @mutable Table,
+    finding: @mutable Finding,
+    event: Event,
+    now: u64,
+    slot_index: u64,
+    selected: u64
+) -> u64
+    terminates by 16 -| slot_index
+{
+    let next: u64 = match slot_index < 16 {
+        true -> {
+            let entry: Entry = table.entries[slot_index];
+            let active: bool8 = entry.query.packet != 0;
+            let expired: bool8 = active && table.lifetime != 0 && now -| entry.start >= table.lifetime;
+            let waiting: u64 = pending(entry);
+            let removed: u64 = finding.expired;
+            match expired {
+                true -> {
+                    table.entries[slot_index] = Entry { .. };
+                    match waiting != 0 && removed < 16 {
+                        true -> {
+                            finding.expired_ids[removed] = entry.query.packet;
+                            finding.expired = removed + 1;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {
+                    finding.pending = finding.pending +| waiting;
+                }
+            };
+            let token: u64 = finding.header.origin;
+            let count: u64 = finding.matches;
+            match {
+                finding.status in Status::Query && (selected >= 16 || table.entries[slot_index].query.packet < table.entries[selected].query.packet) ->
+                    slot_index,
+                finding.status in Status::Unmatched && token != 0 && active && !expired && count < 16 && entry.token == token && entry.query.flow == event.flow && entry.query.reverse != event.reverse -> {
+                    finding.candidates[count] = entry.query.packet;
+                    finding.candidate_slots = finding.candidate_slots | (1u16 << slot_index);
+                    finding.matches = count + 1;
+                    slot_index
+                },
+                _ -> selected
+            }
+        },
+        false -> selected
+    };
+    transition slot_index < 16 {
+        true -> scan(table, finding, event, now, slot_index + 1, next),
+        false -> next
+    }
+}
+
+machine resolve(
+    table: @mutable Table,
+    finding: @mutable Finding,
+    event: Event,
+    bytes: @[u8],
+    position: u64
+) {
+    finding.status = match {
+        table.lost || finding.matches > 1 -> Status::Ambiguous,
+        position >= 16 || finding.matches != 1 -> Status::Unmatched,
+        _ -> {
+            let entry: Entry = table.entries[position];
+            finding.request = entry.query.packet;
+            finding.query_slot = (position + 1) as u8;
+            finding.first_reply = entry.reply;
+            match {
+                entry.reply != 0 && |slice|::bytes_equal(@entry.response[..], bytes) -> Status::Duplicate,
+                entry.reply != 0 -> Status::Conflict,
+                |slice|::copy_bytes_range(bytes, @mutable table.entries[position].response[..], 0, 0, 48) -> {
+                    table.entries[position].reply = event.packet;
+                    finding.first_reply = event.packet;
+                    finding.pending = finding.pending -| 1;
+                    finding.has_delta = event.timed && entry.query.timed && event.ticks >= entry.query.ticks;
+                    match finding.has_delta {
+                        true -> {
+                            finding.delta = event.ticks -| entry.query.ticks;
+                        },
+                        false -> {}
+                    };
+                    Status::Matched
+                },
+                _ -> Status::Invalid
+            }
+        }
+    };
+}
+
+machine peer(
+    finding: @mutable Finding
+) {
+    let header: |wire|::View = finding.header;
+    // NTP fixed-point subtraction, modulo one era. Only interpret
+    // nonnegative intervals shorter than half an era. Never subtract a
+    // client token from a timestamp or infer a calendar date.
+    let interval: u64 = header.transmit -% header.receive;
+    finding.peer = match {
+        header.stratum == 0 && kiss(header.reference_id, 4) -> Peer::Kiss,
+        header.leap == 3 -> Peer::Alarm,
+        header.stratum == 0 || header.stratum > 15 -> Peer::InvalidStratum,
+        header.transmit == 0 || header.receive == 0 -> Peer::MissingTime,
+        interval >= 0x8000000000000000 -> Peer::Reversed,
+        _ -> {
+            finding.processing = interval;
+            Peer::Sample
+        }
+    };
+}
+
+machine kiss(
+    code: u32,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+{
+    let letter: u32 = code & 255;
+    transition {
+        remaining == 0 -> true,
+        letter < 65 || letter > 90 -> false,
+        _ -> kiss(code >> 8, remaining - 1)
+    }
+}
