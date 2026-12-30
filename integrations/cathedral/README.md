@@ -72,3 +72,46 @@ For initial address selection see [stack/configuration](../../stack/configuratio
 the lease's absolute expiry. The same provider-owned context accepts
 IPv6 routes after duplicate address detection. Recheck the lease and
 your grants before installation, and unbind on early revocation.
+
+## Routed TCP streams
+
+`stream.omg` uses the same `routed.Context` and `Binding` as UDP. Give
+each authorized fixed tuple a fresh `Stream`. Use `open` with the binding,
+a caller-selected initial sequence number, listener flag, SACK opt-in and
+monotonic milliseconds. A listener is for one known peer, including its
+remote port. The provider checks grants on every operation.
+
+- Call `poll` immediately, after each input or application operation and
+  at each nonzero deadline. Send only the returned frame size. Resolve,
+  Probe and Sent supply one frame to transmit. Poll again immediately
+  after Sent or Probe. Waiting and Idle have no frame. The event deadline
+  considers binding expiry, route expiry, neighbor refresh and TCP
+  timers. During resolution no SYN or retransmission is consumed.
+  Untransmitted frames after a successful poll count as loss.
+- Provide preselected inbound Ethernet frames to `input`, including
+  matching ARP or NDP replies. A passive peer also needs to poll to
+  resolve its next hop before accepting incoming SYNs. The host separately
+  answers valid ARP and NDP requests for configured addresses. Admission
+  requires the current next-hop MAC and a fixed, unfragmented IP header
+  with matching addresses. Transport checks include ports, checksum,
+  options and sequence acceptance. Ethernet padding is excluded.
+  Accepted does not imply new readable data. Reduced reports matched ICMP
+  feedback and a smaller MTU.
+- `write` copies the accepted prefix into the 4096-byte send ring.
+  `read` drains contiguous bytes. Zero with `connection.incoming.closed`
+  means EOF while the binding is active. Call `close` to queue an orderly
+  FIN. Continue driving both directions, including TIME-WAIT. Drain unread
+  bytes on Closed. Release with `discard`, which also drops outstanding
+  data. Discard immediately on revoked grants, Inactive, Reset, TimedOut
+  or unhandled terminal errors. If a route is lost, the host decides how
+  long to await restoration and must bound that wait.
+- Each outbound TCP segment records a PMTU quote. A smaller path budget
+  restricts subsequent MSS offers and reslices outstanding data without
+  advancing cumulative acknowledgment. The reduced cap persists for the
+  connection. IPv4 sets DF. No IP fragmentation or offload metadata is
+  used. The [windowed endpoint](../../endpoints/tcp_window) documents
+  congestion control, close behavior, capacities and unsupported options.
+
+`make check-integrations/cathedral` includes complete IPv4 and IPv6 TCP
+handshakes, lost frames, retransmission, Ethernet padding, binding expiry,
+and a minimum-MTU ICMP quote forcing immediate TCP resegmentation.
