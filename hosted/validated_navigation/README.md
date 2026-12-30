@@ -1,9 +1,10 @@
-# DNSSEC before a browser pool
+# DNSSEC before browser navigation
 
 [session.visit](session.omg) authorizes an ordered page list or resource
 group and verifies its chosen endpoint through [local DNSSEC](../dnssec/).
 Each call owns a new resolver context and a separate [pinned pool](../navigation/#choose-a-pool-endpoint).
 The normal browser transport has no dependency on libunbound.
+For an HTTP/3 connection, see [quic.watch](#http3).
 
 See the [application](../../tests/validated_https/pages.omg) and
 [build grants](../../tests/validated_https/build.omg). Pass the following
@@ -86,3 +87,37 @@ The [signed-zone lab](../../tests/validated_https/) verifies caller
 priority across IPv4 and IPv6, HSTS, HttpOnly cookies, mismatches, a
 corrupted AAAA beside a valid A, revocation and cancellation before
 submission, while an authenticated peer is silent and before HTTPS.
+
+
+## HTTP/3
+
+Use [quic.watch](quic.omg) with a dedicated
+[HTTP/3 browser session](../http3_browser/). Supply the same credentials,
+partition, origin, settings and resolver grant as for `session.watch`.
+Replace the peer list with the local interface (four or sixteen octets)
+and one remote candidate. Both use the same address family. The candidate
+must match the granted origin port. Pass one slot in Pages mode or one to
+eight slots in Resources mode.
+
+The browser checks the complete batch, local and remote addresses and
+trust model before resolver contact. HTTP/3 extends provider roots with
+the origin CA. A profile bound to replacement roots is ineligible, even
+with the same CA file. The resolver always uses its own replacement CA.
+Only a secure answer containing the exact granted address can authorize
+the UDP socket. The TLS identity remains the granted origin. Alt-Svc
+offers cannot change this call's port or select a later route.
+
+Check `Visit.outcome` and each slot. The caller supplies a fresh grant and
+budget for each redirect and resource group. Revocation or DNS
+cancellation stops the request before QUIC starts. After that point the
+remaining timeout and normal HTTP/3 transport limits apply.
+
+Run `make -f tests/validated_https/Makefile quic-trace` with the
+[quiche provider](../http3/), QUIC-enabled nginx, Unbound, ldnsutils,
+OpenSSL and strace. Reserve the same loopback ports as the TCP lab,
+including UDP 30767. The [application](../../tests/validated_https/quic.omg)
+checks an IPv4 document and an IPv6 group sharing private cookies and
+HSTS. The resolver and origin logs and socket trace verify five DoT
+connections, two UDP bindings and all seven closes. Cases include a
+family mismatch, a changed signed record, an ungranted answer, a mixed-origin
+batch, a trust-model switch, cancellation and revocation.
