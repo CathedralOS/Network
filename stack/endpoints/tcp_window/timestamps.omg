@@ -1,0 +1,142 @@
+// RFC 7323 timestamps and PAWS for one connection. The provider
+// supplies the first value. Only elapsed local milliseconds go on wire.
+use {network_tcp}/options.omg;
+use {network_tcp}/serial.omg;
+
+public const SIZE: u64 = 12;
+public const IDLE: u64 = 2073600000;
+
+public data Clock {
+    requested: bool8;
+    negotiated: bool8;
+    started: bool8;
+    sent_ack: bool8;
+    last_ack: u32;
+    tick: u32;
+    measured: u64;
+    recent: u32;
+    recorded: u64;
+    missing: u64;
+    stale: u64;
+    restarts: u64;
+}
+
+public data Sample [copy] {
+    # 1 present: bool8;
+    # 2 invalid: bool8;
+    # 3 value: u32;
+}
+
+public machine sample(
+    extensions: @[u8]
+) -> Sample {
+    scan(extensions, 0, Sample { .. })
+
+    machine scan(
+        extensions: @[u8],
+        offset: u64,
+        found: Sample
+    ) -> Sample
+        requires offset <= extensions.length
+        terminates by extensions.length - offset
+    {
+        let item: |options|::Option = |options|::read(extensions, offset);
+        transition {
+            item.status == |options|::DONE -> found,
+            item.status != |options|::OK || item.next <= offset || item.next > extensions.length -> Sample { invalid: true, .. },
+            item.kind != |options|::TIMESTAMP -> scan(extensions, item.next, found),
+            found.present -> Sample { invalid: true, .. },
+            _ -> scan(extensions, item.next, Sample { present: true, value: item.value,.. })
+        }
+    }
+}
+
+public machine advance(
+    clock: @mutable Clock,
+    now: u64
+) {
+    match {
+        !clock.started -> {
+            clock.measured = now;
+            clock.started = true;
+        },
+        now > clock.measured -> {
+            let elapsed: u32 = ((now - clock.measured) & 0xffffffff) as u32;
+            clock.tick = clock.tick +% elapsed;
+            clock.measured = now;
+        },
+        _ -> {}
+    };
+}
+
+// A comparison exactly half a cycle away is ambiguous. Once the
+// recent timestamp has aged out, let ordinary sequence checks decide.
+public machine stale(
+    clock: @Clock,
+    value: u32,
+    now: u64
+) -> bool8 {
+    now < clock.recorded || (now -| clock.recorded < IDLE && |serial|::distance(clock.recent, value) >= 0x80000000)
+}
+
+// Only an acceptable segment at or before Last.ACK.sent can replace
+// TS.Recent. A later out-of-order segment must not poison the gap.
+public machine remember(
+    clock: @mutable Clock,
+    start: u32,
+    value: u32,
+    now: u64
+) {
+    match clock.sent_ack && (start == clock.last_ack || |serial|::before(start, clock.last_ack)) {
+        true -> {
+            match now -| clock.recorded >= IDLE {
+                true -> {
+                    clock.restarts = clock.restarts +| 1;
+                },
+                false -> {}
+            };
+            clock.recent = value;
+            clock.recorded = now;
+        },
+        false -> {}
+    };
+}
+
+public machine write(
+    clock: @mutable Clock,
+    bytes: @mutable [u8],
+    ack: bool8,
+    acknowledgment: u32
+) -> bool8 {
+    let ok: bool8 = match bytes.length == SIZE {
+        true -> {
+            bytes[0] = |options|::NOP;
+            bytes[1] = |options|::NOP;
+            let echo: u32 = match ack {
+                true -> clock.recent,
+                false -> 0
+            };
+            |options|::timestamp(@mutable bytes[2..12], clock.tick, echo)
+        },
+        false -> false
+    };
+    match ok && ack {
+        true -> {
+            clock.sent_ack = true;
+            clock.last_ack = acknowledgment;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// MSS and PMTU constrain the data plus all additional option bytes.
+public machine limit(
+    negotiated: bool8,
+    maximum: u32
+) -> u32 {
+    transition negotiated {
+        true -> maximum -| (SIZE as u32),
+        false -> maximum
+    }
+}
