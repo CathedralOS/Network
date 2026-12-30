@@ -58,3 +58,37 @@ udp-latency:
 	for arguments in '--dns --latency --capacity 512' '--dns --latency --where dns.time' '--dns --latency --latency'; do \
 	  status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap $$arguments >$(D)/udp-latency-errors 2>/dev/null || status=$$?; test $$status = 2 && test ! -s $(D)/udp-latency-errors; \
 	done
+
+.PHONY: handshake-latency
+compare: handshake-latency
+handshake-latency:
+	mkdir -p $(D)
+	gzip -dc tests/differential/proxy-peer.pcap.gz >$(D)/opening-proxy.pcap
+	timeout 10 $(TSHARK) -n -r $(D)/opening-proxy.pcap -Y tcp.analysis.initial_rtt -T fields -e frame.number -e tcp.stream -e tcp.analysis.initial_rtt | \
+	  awk -F '\t' 'BEGIN{OFS="\t"} !observed[$$2]++ {print $$1,$$3}' | sort -nk2 >$(D)/opening-proxy.reference
+	test "$$(wc -l <$(D)/opening-proxy.reference)" = 9
+	ulimit -s 3072; timeout 10 $(INSPECT) $(D)/opening-proxy.pcap --conversations --latency --where 'tcp.dst_port=30660' >$(D)/opening-proxy.jsonl
+	jq -r 'select(.kind=="latency_bucket") | [.low_packet,.low] | @tsv' $(D)/opening-proxy.jsonl | diff -u $(D)/opening-proxy.reference -
+	jq -es '.[-2].samples==9 and .[-2].p50.low=="0.000119000" and .[-2].p99.high=="0.001486000" and .[-1].measured==9' $(D)/opening-proxy.jsonl
+	timeout 10 $(TSHARK) -n -r tests/differential/joins.pcap -Y tcp.analysis.initial_rtt -T fields -e frame.number -e tcp.stream -e tcp.analysis.initial_rtt | \
+	  awk -F '\t' 'BEGIN{OFS="\t"} !observed[$$2]++ {print $$1,$$3}' | sort -nk2 >$(D)/tcp-latency.reference
+	test "$$(wc -l <$(D)/tcp-latency.reference)" = 2
+	ulimit -s 3072; timeout 10 $(INSPECT) tests/differential/joins.pcap --conversations --latency >$(D)/tcp-latency.jsonl
+	jq -r 'select(.kind=="latency_bucket") | [.low_packet,.low] | @tsv' $(D)/tcp-latency.jsonl | diff -u $(D)/tcp-latency.reference -
+	jq -es 'length==4 and .[2].field=="tcp.analysis.initial_rtt" and .[2].samples==2 and .[2].missing==6 and .[2].excluded==4 and .[2].p50.low_packet==19 and .[2].p95.low_packet==5 and .[3].kind=="tcp_handshake_summary" and .[3].tcp==8 and .[3].incomplete==5 and .[3].midstream==1' $(D)/tcp-latency.jsonl
+	# A predicate matching a later packet selects the opening once.
+	ulimit -s 3072; timeout 10 $(INSPECT) $(HTTP_INPUT) --conversations --latency --capacity 16 --where 'frame.number>=10' | jq -es 'length==3 and .[0].low_packet==3 and .[1].samples==1 and .[2].matched_packets>1'
+	timeout 10 $(INSPECT) tests/replay/dns.pcap --conversations --latency | jq -es 'length==2 and .[0].samples==0 and .[0].missing==0 and .[0].excluded==1 and .[1].tcp==0'
+	for packet in 1 2 3; do timeout 10 $(EDITCAP) -r -F pcap $(HTTP_INPUT) $(D)/opening-$$packet.pcap $$packet; done
+	for repeated in 1 2; do \
+	  { cat $(D)/opening-1.pcap; tail -c+25 $(D)/opening-$$repeated.pcap; tail -c+25 $(D)/opening-2.pcap; tail -c+25 $(D)/opening-3.pcap; } >$(D)/opening-repeat.pcap; \
+	  timeout 10 $(INSPECT) $(D)/opening-repeat.pcap --conversations --latency | jq -es 'length==2 and .[0].missing==1 and .[0].samples==0 and .[1].ambiguous==1 and .[1].tcp==1'; \
+	done
+	timeout 10 $(EDITCAP) -r -t -1 -F pcap $(HTTP_INPUT) $(D)/opening-earlier.pcap 3
+	{ cat $(D)/opening-1.pcap; tail -c+25 $(D)/opening-2.pcap; tail -c+25 $(D)/opening-earlier.pcap; } >$(D)/opening-backward.pcap
+	timeout 10 $(INSPECT) $(D)/opening-backward.pcap --conversations --latency | jq -es 'length==2 and .[0].missing==1 and .[0].samples==0 and .[1].untimed==1'
+	status=0; timeout 10 $(INSPECT) tests/differential/joins.pcap --conversations --latency --capacity 1 >$(D)/opening-limited.jsonl 2>/dev/null || status=$$?; test $$status = 4
+	jq -es '.[-1].limited_packets>0 and .[-1].tracked_conversations==1' $(D)/opening-limited.jsonl
+	for arguments in '--conversations --latency --flows 10' '--conversations --latency --where http.time' '--endpoints --latency'; do \
+	  status=0; timeout 10 $(INSPECT) $(HTTP_INPUT) $$arguments >$(D)/opening-errors 2>/dev/null || status=$$?; test $$status = 2 && test ! -s $(D)/opening-errors; \
+	done

@@ -29,6 +29,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Export captured bytes for a frame or transport payload | `--tsv frame.bytes`, `--tsv tcp.payload`, `--tsv udp.payload` | [Hexadecimal bytes](guides/filters.md#export-captured-bytes) |
 | Count packets, endpoints or values | `--stats`, `--interval`, `--endpoints`, `--dns`, `--values` | [Statistics](guides/statistics.md) |
 | Measure HTTP or DNS response times | `--decode NAME PORT --latency` or `--dns --latency` | [Response latency](guides/statistics.md#response-latency) |
+| Measure TCP opening times across connections | `--conversations --latency` | [Initial RTT](guides/tcp.md#initial-round-trip-time) |
 | Trace a DNS reply to a possible TCP connection | `--joins` | [DNS and handshake timing](guides/joins.md) |
 | Identify a conversation or examine loss and retransmission | `--conversations [--capacity N]`, `--follow FIRST` | [TCP and UDP conversations](guides/tcp.md) |
 | Export a complete TCP direction from a file | `--follow FIRST --large --raw-a` or `--raw-b` | [Large transfers](guides/tcp.md#large-transfers) |

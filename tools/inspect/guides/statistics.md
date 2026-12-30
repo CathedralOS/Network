@@ -145,6 +145,7 @@ response completion. HTTP measures the entire transfer, including any
 response body. Use `--decode dns PORT` for length-prefixed messages over
 TCP and `--dns` for UDP port 53. Filter before aggregation to isolate
 a service, flow or response class.
+For connection setup, see [TCP initial round-trip time](tcp.md#initial-round-trip-time).
 
 ```sh
 build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --latency --where 'http.response.code=200'

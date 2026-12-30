@@ -21,6 +21,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--dns` | `emit` passes the report and selection state | [DNS correlation](dns.omg) |
 | `--joins` | [First TCP packet](joins.omg) selects a [DNS snapshot](../../../analysis/joins/) | [Candidate and handshake rows](joins/report.omg) |
 | `--conversations` | [Size a listing](../../../analysis/conversations/listing.omg) and assign each packet once | [Filter each identity](conversations.omg) and [record timing](timing.omg) |
+| `--conversations --latency` | [Validate the opening](../../../analysis/conversations/timing.omg) while observing every segment | [Count each selected TCP conversation once](handshake_latency.omg) |
 | `--endpoints` | [Conversations](conversations.omg) assign packets to scoped tuples | [Endpoint counts](endpoints.omg) |
 | `--follow FIRST` | `follow` validates the mode. [Late packet lookup](target.omg) can select a single tuple for replay. | [TCP evidence](conversations.omg), [sequence analysis](sequence.omg) or [application framing](application.omg) |
 | `--follow FIRST --full` | [Both TCP directions](conversations.omg) must be complete | [Application records](full.omg) |
