@@ -44,9 +44,20 @@ and checks each reply's ID, question, record bounds and chain. Each
 question uses a fresh ID within the lookup. TLS authenticates the peer.
 
 The result includes a conservative remaining DNS TTL. Time spent on
-the network reduces it, including time on alias lookups. This adapter
-does not share a cache between calls. Any caller cache must separately
-isolate grants, trust policy, peer and question.
+the network reduces it, including time on alias lookups. By default, `resolve` carries
+no answers to later calls.
+
+Use `resolve_cached` with a mutable [DNS session](../../clients/dns/#authenticated-resolver-cache)
+and a Scope before the usual arguments to reuse approved answers.
+Declare the pure DNS client as a direct build dependency. See
+[the cached lookup example](../../tests/dot/main.omg). A hit has
+`cached` true, remaining TTL, zero attempts and zero TLS diagnostics.
+
+Use a new epoch whenever the partition, numeric peer, grant, name, CA
+file contents or system trust change. Revoke prior epochs explicitly.
+The service checks the current grant and configuration on every call,
+including hits. DoH and DoT cannot share entries. Callers independently
+authorize every contact to a returned address.
 
 ## Independent lab
 
@@ -60,5 +71,5 @@ and negative answers. Invalid grants, peers and names fail before contact.
 A deliberately misleading certificate common name verifies SAN policy.
 OpenSSL peers test missing ALPN, a deadline, TC, a mismatched ID, an
 invalid record length and truncated data. With strace, the optional
-`trace` target checks all 16 TCP connections, their closure and the
+`trace` target checks all 24 TCP connections, their closure and the
 absence of datagram sockets.
