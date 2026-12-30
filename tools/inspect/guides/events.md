@@ -29,6 +29,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Query MQTT 3.1.1 across conversations](#query-mqtt-311-across-conversations)
 - [Query MQTT 5](#query-mqtt-5)
 - [Match MQTT replies](#match-mqtt-replies)
+- [Trace WebSockets across HTTP/2 tunnels](websocket2.md)
 - [Query WebSocket frames across conversations](#query-websocket-frames-across-conversations)
 
 ## Check recent retransmissions

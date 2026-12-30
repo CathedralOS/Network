@@ -1,6 +1,9 @@
 # Bootstrap (A or AAAA), then independent connected DNS and SNTP sockets.
 # Neither worker must wait for its peer to finish.
-BEGIN { FS="\t" }
+BEGIN {
+    FS="\t"
+    if (token!="none" && (length(token)!=16 || token!~/^[0-9a-f]+$/ || "x" token=="x0000000000000000")) bad=1
+}
 FNR==1 { next }
 FNR==NR {
     frame[++records]=$1
@@ -25,10 +28,10 @@ FNR==NR {
     }
     if (dns<2 || $4!=56 || length($6)!=96 || $6!~/^[0-9a-f]+$/) bad=1
     if (++observations==1) {
-        if ($2!=41923 || $3!=123 || $6!="23000000000000000000000000000000000000000000000000000000000000000000000000000000e080706050403020") bad=1
+        if ($2!=41923 || $3!=123 || $6!="23000000000000000000000000000000000000000000000000000000000000000000000000000000" token) bad=1
         request=$1
     } else {
-        if ($2!=123 || $3!=41923 || substr($6,49,16)!="e080706050403020") bad=1
+        if ($2!=123 || $3!=41923 || "x" substr($6,49,16)!="x" token) bad=1
         if (profile=="observed") {
             if (substr($6,1,4)!="2408" || substr($6,25,8)!="7f7f0101") bad=1
         } else if (profile=="alarm") {
@@ -41,6 +44,7 @@ FNR==NR {
     }
 }
 END {
-    if (bad || records!=6 || dns!=6 || observations!=2) exit 1
+    if (bad || records!=6 || dns!=6 || observations!=(token=="none" ? 0 : 2)) exit 1
+    if (token=="none") exit 0
     print request,response,received,sent
 }

@@ -6,6 +6,11 @@ Only local synthetic captures are read. TShark runs with name resolution
 disabled and IPv4, TCP and UDP checksum verification enabled. Both raw outputs
 and the normalized rows are saved in `build/differential`.
 
+[NTP timing and exchange export](ntp.mk) compares five captures
+against TShark, including IPv4 and IPv6 [chronyd replies](../../examples/streams/sntp/).
+Run `make -f tests/differential/ntp.mk` to isolate row, clock,
+duplicate, ambiguity and export checks.
+
 For each row, compare packet number, timestamp, captured and original lengths
 and the complete set of [mapped numeric fields](fields.tsv). Preserve wire
 order for repeated fields. Missing and unexpected fields fail the comparison.
@@ -762,6 +767,14 @@ of [application.pcap](../../tools/inspect/fixtures/application.pcap)
 and adds two hand-encoded FIN/ACKs at sequences 177 and 156. Check every
 IP and TCP checksum with TShark, then compare WebSocket frame opcodes,
 payload lengths and packet origins after the upgrade.
+
+### WebSockets over HTTP/2
+
+The [extended CONNECT comparison](websocket2/README.md) replays
+independent nghttp2 and ws peers with a refused stream and a normal
+GET interleaved with two WebSocket tunnels. It checks every frame in
+both directions with TShark. Run
+`make -f tests/differential/websocket2/Makefile` after building the inspector.
 
 ### WebSocket message export
 

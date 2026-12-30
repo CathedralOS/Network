@@ -114,8 +114,8 @@ Questions expire after 30 seconds on the interface clock. An expired
 question selected by the filter remains unresolved even if a new query
 reuses its slot and ID.
 
-UDP mode allocates 8,597,504 bytes on Linux x86-64 for the read window,
-verification, clocks and 131,072 ranges. Its additional [flow index](filters.md#size-the-flow-index)
+UDP mode maps 17,883,136 bytes on Linux x86-64 for the read window,
+verification, shared protocol state and 131,072 ranges. Its additional [flow index](filters.md#size-the-flow-index)
 tracks all recognized TCP and UDP conversations in input order. Use
 `--flows N` before `--where` to increase the default 4,096 entries.
 The command fails before output if that index or the 16 live questions

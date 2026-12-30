@@ -1,0 +1,171 @@
+// Advance every live connection once before reading another packet.
+// QUIC timers and request deadlines are independent of the socket wait.
+use {network_quic_dispatch}/dispatch.omg;
+use {network_host}/datagram.omg as udp;
+use {system}/network/network.omg as net;
+use deadlines.omg;
+use delivery.omg;
+use model.omg;
+use provider.omg;
+use quic.omg;
+use shared.omg;
+use transport.omg;
+
+machine drive<State, const Control: |shared|::Controller<State>::active>(
+    session: @mutable |shared|::Session,
+    socket: @mutable |net|::DatagramSocket,
+    body: @mutable [u8],
+    state: @mutable State,
+    fuel: u64
+) -> u8
+    blocks?
+    terminates by fuel
+{
+    let wake: u64 = blocks? advance::<State, Control>(session, socket, body, state, 0, 0);
+    let outcome: u8 = match {
+        wake == 0 -> |model|::OK,
+        fuel == 0 -> |model|::LIMIT,
+        _ -> blocks? receive(session, socket, wake)
+    };
+    transition {
+        outcome != 0 || fuel == 0 -> outcome,
+        _ -> blocks? drive::<State,
+        Control>(session, socket, body, state, fuel - 1)
+    }
+}
+
+machine advance<State, const Control: |shared|::Controller<State>::active>(
+    session: @mutable |shared|::Session,
+    socket: @mutable |net|::DatagramSocket,
+    body: @mutable [u8],
+    state: @mutable State,
+    job_index: u64,
+    wake: u64
+) -> u64
+    blocks?
+    terminates by 4u64 -| job_index
+{
+    mutable next: u64 = wake;
+    match job_index < session.count && job_index < 4 && session.reply.responses[job_index].outcome == 0 {
+        false -> {},
+        true -> {
+            let current: u64 = |deadlines|::now();
+            let deadline: u64 = session.connections[job_index].deadline;
+            let outcome: u8 = match {
+                current >= deadline -> |model|::TIMED_OUT,
+                !Control(state, job_index, session.reply.routed[job_index]) -> |model|::CANCELLED,
+                _ -> blocks? progress(@mutable session.connections[job_index], socket, body)
+            };
+            match outcome {
+                0 -> {
+                    let timer: u64 = |provider|::Provider::timeout(session.connections[job_index].path.quic);
+                    let expiry: u64 = |deadlines|::now() +| timer;
+                    next = match {
+                        wake == 0 || deadline < wake -> deadline,
+                        _ -> wake
+                    };
+                    match expiry < next {
+                        true -> {
+                            next = expiry;
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {
+                    |dispatch|::revoke(@mutable session.table, job_index + 1);
+                    session.reply.responses[job_index] = match outcome == |model|::OK {
+                        true -> {
+                            blocks? |transport|::finish(@mutable session.connections[job_index], socket);
+                            session.connections[job_index].streams[0].response
+                        },
+                        false -> {
+                            |transport|::discard(@mutable session.connections[job_index]);
+                            |model|::Response { outcome: outcome, .. }
+                        }
+                    };
+                }
+            };
+        }
+    };
+    transition {
+        job_index >= 3 || job_index +| 1 >= session.count -> next,
+        _ -> blocks? advance::<State,
+        Control>(session, socket, body, state, job_index + 1, next)
+    }
+}
+
+machine progress(
+    connection: @mutable |model|::Connection,
+    socket: @mutable |net|::DatagramSocket,
+    body: @mutable [u8]
+) -> u8
+    blocks?
+{
+    match |provider|::Provider::timeout(connection.path.quic) == 0 {
+        true -> {
+            |provider|::Provider::expire(connection.path.quic);
+        },
+        false -> {}
+    };
+    mutable input: u8;
+    mutable state: u8;
+    mutable policy: u8;
+    blocks? |transport|::advance::<u8, u8, u8, |delivery|::empty, |delivery|::buffered>(
+        connection,
+        socket,
+        "",
+        body,
+        @mutable input,
+        @mutable state,
+        @mutable policy
+    )
+}
+
+machine receive(
+    session: @mutable |shared|::Session,
+    socket: @mutable |net|::DatagramSocket,
+    wake: u64
+) -> u8
+    blocks?
+{
+    mutable bytes: [u8; 1501];
+    let remaining: u64 = wake -| |deadlines|::now();
+    let wait: u32 = match remaining < 25 {
+        true -> remaining as u32,
+        false -> 25
+    };
+    let outcome: u8 = match blocks? |udp|::receive(socket, @mutable bytes[..], wait) {
+        |net|::DatagramReceiveOutcome::Error { kind } ->
+            match kind in |net|::NetworkErrorKind::TimedOut {
+                true -> 0,
+                false -> |model|::FAILED
+            },
+        |net|::DatagramReceiveOutcome::Ok { count, peer } -> {
+            let delivery: |dispatch|::Delivery = match count <= 1500 {
+                true -> |dispatch|::route(@mutable session.table, @bytes[..count], |deadlines|::now()),
+                false -> |dispatch|::Delivery { .. }
+            };
+            let job_index: u64 = delivery.owner -| 1;
+            match delivery.status == |dispatch|::Status::Complete && job_index < session.count && job_index < 4 && session.reply.responses[job_index].outcome == 0
+                    && |udp|::same_peer(peer, session.connections[job_index].path.peer) {
+                false -> {
+                    session.reply.ignored = session.reply.ignored +| 1;
+                },
+                true -> {
+                    session.reply.routed[job_index] = session.reply.routed[job_index] +| 1;
+                    let status: u8 = |quic|::ingest(@session.connections[job_index].path, peer, @mutable bytes, count);
+                    match status != 0 {
+                        true -> {
+                            |dispatch|::revoke(@mutable session.table, delivery.owner);
+                            |transport|::discard(@mutable session.connections[job_index]);
+                            session.reply.responses[job_index].outcome = status;
+                        },
+                        false -> {}
+                    };
+                }
+            };
+            0
+        }
+    };
+    outcome
+}

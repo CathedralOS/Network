@@ -1,0 +1,213 @@
+// One trusted provider, one local UDP binding. Only the provider names
+// owners, checks grants, supplies monotonic time and modifies this table.
+use {network_internet}/bytes.omg as be;
+use {network_quic}/destination.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Status [copy] {
+    # 1 case Invalid;
+    # 2 case Complete;
+    # 3 case Clock;
+    # 4 case Quota;
+    # 5 case Full;
+    # 6 case Exhausted;
+    # 7 case Unknown;
+    # 8 case Expired;
+    # 9 case Malformed;
+}
+
+public data Registration [copy] {
+    # 1 status: Status;
+    # 2 prefix: u32;
+    # 3 id: [u8; 16];
+}
+
+public data Delivery [copy] {
+    # 1 status: Status;
+    # 2 owner: u64;
+    # 3 prefix: u32;
+    # 4 expires: u64;
+}
+
+public data Slot [copy] {
+    owner: u64;
+    expires: u64;
+    id: [u8; 16];
+}
+
+public data Table {
+    latest: u64;
+    issued: u32;
+    slots: [Slot; 32];
+}
+
+// Reserve one distinct prefix per connection. Its low five bits select
+// the slot. Advance the high-water mark even when skipping busy slots.
+// Never reclaim a prefix for a second connection on this binding.
+public machine issue(
+    table: @mutable Table,
+    owner: u64,
+    suffix: @[u8; 12],
+    expires: u64,
+    now: u64
+) -> Registration {
+    let result: Registration = match {
+        now < table.latest -> Registration { status: Status::Clock, .. },
+        owner == 0 || expires <= now -> Registration { .. },
+        _ -> {
+            table.latest = now;
+            let issued: u32 = table.issued;
+            match count(table, owner, 0, 0) >= 4 {
+                true -> Registration { status: Status::Quota, .. },
+                false -> reserve(table, owner, suffix, expires, issued, 32)
+            }
+        }
+    };
+    result
+}
+
+machine count(
+    table: @Table,
+    owner: u64,
+    slot_index: u64,
+    total: u64
+) -> u64
+    terminates by 32u64 -| slot_index
+{
+    let active: u64 = match slot_index < 32 && table.slots[slot_index].owner == owner && table.slots[slot_index].expires > table.latest {
+        true -> 1,
+        false -> 0
+    };
+    transition {
+        slot_index >= 32 -> total,
+        _ -> count(table, owner, slot_index + 1, total +| active)
+    }
+}
+
+machine reserve(
+    table: @mutable Table,
+    owner: u64,
+    suffix: @[u8; 12],
+    expires: u64,
+    previous: u32,
+    remaining: u64
+) -> Registration
+    terminates by remaining
+{
+    let prefix: u32 = previous +| 1;
+    let slot_index: u64 = (prefix & 31) as u64;
+    let free: bool8 = slot_index < 32 && table.slots[slot_index].expires <= table.latest;
+    mutable result: Registration;
+    match remaining > 0 && previous < 0xffffffff && free && slot_index < 32 {
+        false -> {},
+        true -> {
+            result.status = Status::Complete;
+            result.prefix = prefix;
+            |be|::put32(@mutable result.id[..], 0, prefix);
+            _ = |slice|::copy_bytes_range(@suffix[..], @mutable result.id[..], 0, 4, 12);
+            table.slots[slot_index] = Slot { owner: owner, expires: expires, id: result.id };
+            table.issued = prefix;
+        }
+    };
+    transition {
+        remaining == 0 -> Registration { status: Status::Full, .. },
+        previous == 0xffffffff -> Registration { status: Status::Exhausted, .. },
+        free -> result,
+        _ -> reserve(table, owner, suffix, expires, prefix, remaining - 1)
+    }
+}
+
+public machine retire(
+    table: @mutable Table,
+    owner: u64,
+    prefix: u32
+) -> bool8 {
+    let slot_index: u64 = (prefix & 31) as u64;
+    let valid: bool8 = match slot_index < 32 && owner != 0 && prefix != 0 {
+        false -> false,
+        true -> {
+            let entry: Slot = table.slots[slot_index];
+            entry.owner == owner && |be|::dword(@entry.id[..], 0) == prefix
+        }
+    };
+    match valid && slot_index < 32 {
+        true -> {
+            table.slots[slot_index] = Slot { .. };
+        },
+        false -> {}
+    };
+    valid
+}
+
+// Authority loss must work even when the clock service fails.
+public machine revoke(
+    table: @mutable Table,
+    owner: u64
+) {
+    discard(table, owner, 0)
+}
+
+machine discard(
+    table: @mutable Table,
+    owner: u64,
+    slot_index: u64
+)
+    terminates by 32u64 -| slot_index
+{
+    match slot_index < 32 && table.slots[slot_index].owner == owner {
+        true -> {
+            table.slots[slot_index] = Slot { .. };
+        },
+        false -> {}
+    };
+    transition {
+        slot_index >= 32 -> {},
+        _ -> discard(table, owner, slot_index + 1)
+    }
+}
+
+// Return an immediate delivery hint. Nothing here authenticates the peer.
+public machine route(
+    table: @mutable Table,
+    datagram: @[u8],
+    now: u64
+) -> Delivery {
+    let result: Delivery = match now < table.latest {
+        true -> Delivery { status: Status::Clock, .. },
+        false -> {
+            table.latest = now;
+            let packet: |destination|::Destination = |destination|::read(datagram, 16);
+            let start: u64 = packet.offset;
+            match packet.status == |destination|::Status::Complete && start <= datagram.length && 16 <= datagram.length - start {
+                false -> Delivery { status: Status::Malformed, .. },
+                true -> lookup(table, @datagram[start..start + 16])
+            }
+        }
+    };
+    result
+}
+
+machine lookup(
+    table: @Table,
+    id: @[u8]
+) -> Delivery
+    requires id.length == 16
+{
+    let prefix: u32 = |be|::dword(id, 0);
+    let slot_index: u64 = (prefix & 31) as u64;
+    let entry: Slot = match slot_index < 32 {
+        true -> table.slots[slot_index],
+        false -> Slot { .. }
+    };
+    let matches: bool8 = |slice|::bytes_equal(id, @entry.id[..]);
+    transition {
+        entry.owner == 0 || !matches -> Delivery { status: Status::Unknown, .. },
+        entry.expires <= table.latest -> Delivery { status: Status::Expired, .. },
+        _ -> Delivery {
+                status: Status::Complete,
+                owner: entry.owner,
+                prefix: prefix,
+                expires: entry.expires
+            }
+    }
+}
