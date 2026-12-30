@@ -2,7 +2,7 @@ OMEGA ?= omega
 RUN = timeout 120 $(OMEGA) build
 PACKAGES = core/internet protocols/ethernet protocols/arp protocols/ipv4 protocols/ipv6 \
            protocols/icmp protocols/udp protocols/dhcp protocols/dns protocols/tcp \
-           endpoints/tcp protocols/http protocols/tls protocols/websocket clients/dhcp clients/dns \
+           endpoints/tcp protocols/http protocols/tls protocols/websocket clients/dhcp clients/dns clients/cache \
            capture/pcap capture/pcapng analysis/packet analysis/query analysis/dns analysis/tcp analysis/http \
            simulation/link tools/inspect
 PACKAGES += stack/reassembly
