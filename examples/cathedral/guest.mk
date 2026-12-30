@@ -109,7 +109,7 @@ package smoke tap:
 	        sharing|listening|streams|resources|gallery) export TAP_GUEST="$(GUEST)";;
 	        *) echo 'Use GUEST=sharing, GUEST=streams, GUEST=gallery, GUEST=resources or GUEST=listening for tap' >&2; exit 1;;
 	    esac
-	    if test "$(GUEST)" = sharing; then
+	    if test "$(GUEST)" = sharing || test "$(IDLE)" = 1 || test "$(TAIL)" = 1; then
 	        if test "$(IP_VERSION)" = 6; then
 	            export IP6TABLES="$${IP6TABLES:-ip6tables}"
 	            command -v "$$IP6TABLES" >/dev/null
@@ -123,7 +123,7 @@ package smoke tap:
 	        export SOCAT="$${SOCAT:-socat}"
 	        command -v "$$SOCAT" >/dev/null
 	    fi
-	    export CLOCK_TOKEN="$(CLOCK_TOKEN)" SNTP="$(SNTP)" MDNS="$(MDNS)" MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
+	    export TAIL="$(TAIL)" IDLE="$(IDLE)" CLOCK_TOKEN="$(CLOCK_TOKEN)" SNTP="$(SNTP)" MDNS="$(MDNS)" MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
 	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)" UPLOAD="$(UPLOAD)" DOWNLOAD="$(DOWNLOAD)"
 	fi
 	if test "$@" != package; then

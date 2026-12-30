@@ -56,6 +56,126 @@ The [capacity test](../../../tests/differential/quic-flight.mk) fills
 every slot under a 4 MiB stack. A local x86-64 run used about 22 MiB
 peak resident memory.
 
+## Compare previous DNS answers
+
+Use `--joins --quic PORT` to ask which observed DNS answers could
+explain each opening client Initial. Several connections can use the
+same UDP socket. A [packet predicate](filters.md) selects the Initial
+packet, independently of the UDP stream's first packet. Coalesced
+Initials share the packet selection. The ordinary [attempt
+view](#summarize-each-attempt) also supports event predicates.
+
+```sh
+make -f tests/differential/Makefile quic-joins
+build/inspect/inspect build/differential/joins-quic.pcap --joins --quic 8443 --where 'udp.stream=1'
+gzip -dc tests/differential/quic-paths.pcap.gz | build/inspect/inspect /dev/stdin --joins --quic 35448
+```
+
+Each `dns_quic` row retains the original connection number, UDP stream,
+Initial packet and header ordinal, first reaction, server Initial and
+Handshake. The nested `dns` object preserves [live and rejected
+candidates](joins.md#read-a-row) at the opening. `reply_to_initial_ticks`
+uses the reply clock. `query_to_response_ticks` uses that same clock and
+requires one live candidate, comparable times and a timed first response.
+A Retry counts as that first reaction. The basis is address matching
+only. There is no hostname confirmation, decryption or claim that the
+client used any particular DNS answer.
+
+In the generated example, connection zero opens at packet 3 with one
+matching reply. Retry 4 precedes a second DNS answer at 6. Connection
+one opens at 7 on the same tuple and sees both candidates. The first
+row stays unchanged when the client follows the original Retry on packet
+10. A competing Retry and an Initial following it are conflicts. A
+version list at 19 matches two attempts and stays unassigned.
+
+The final `dns_quic_summary` reports the selected count alongside counters
+for **all** observations on that port. `first_conflict`, `first_ambiguous`
+and `first_unmatched` identify the first disputed packet of each kind.
+`short_only_flows` counts tuples with short-header evidence and no
+observed long header. `first_short_only` identifies the earliest such
+packet. Encrypted NEW_CONNECTION_ID and path validation frames are
+unavailable here. A source change and a short header cannot establish
+which connection moved. A new Initial after a tuple change is evaluated
+independently. The [private peer example](../../../tests/differential/#shared-quic-ports-and-path-changes)
+shows eight observed attempts on two shared tuples, and six more
+attempts with six short-only tuples on the handoff port.
+
+Storage is separate from TCP joins. A zeroed workspace reserves one
+attempt summary and DNS snapshot for each of at most 32,768 openings,
+plus the ordinary [DNS history limits](joins.md#account-for-gaps).
+An omitted reference, lost conversation or exhausted QUIC profile
+sets exit 4. Use JSON Lines for this report.
+
+## Save the first flight
+
+Review `evidence_packets` on a join row, then select the original
+Initial by frame number. The following example keeps four packets from
+one of four interleaved attempts on a shared socket.
+
+```sh
+gzip -dc tests/differential/quic-paths.pcap.gz >build/paths.pcap
+build/inspect/inspect build/paths.pcap --joins --quic 35448 --where 'frame.number=3'
+build/inspect/inspect build/paths.pcap --joins --quic 35448 --capture --where 'frame.number=3' >build/first-flight.pcap
+```
+
+**Treat the output as sensitive.** It includes unmodified datagrams,
+all live and rejected DNS query and reply references, and capture
+metadata under the [join replay policy](joins.md#save-the-referenced-packets).
+Each linked datagram appears once through the first server Handshake
+or version list. Other headers sharing the packet, including a final
+short header, stay intact. Standalone short headers, handoffs visible
+only on short headers and unrelated attempts stay out. Missing DNS is
+allowed. The JSON packet list covers QUIC frames only. Consult `dns`
+for the remaining packet numbers. All numbers refer to the input.
+
+| `evidence` | Export policy |
+| --- | --- |
+| `complete` | Save through the first linked server Handshake or version list |
+| `retry` | Save through the Retry when no linked continuation follows |
+| `missing` | Refuse an unanswered Initial or an Initial reply without a Handshake |
+| `disputed` | Refuse affected attempts. `disputed_packet` identifies the first ID or state conflict, ambiguous reply or clipped linked datagram |
+| `limit` | Refuse when the first flight needs more than 64 distinct datagrams |
+
+The exporter checks the entire selection before its first write. Any
+missing or disputed flight stops the batch with exit 9. Resource
+exhaustion stops it with exit 4. The packet lists reserve about 17 MiB
+of additional virtual space for QUIC joins. Latency reports skip
+collection. The capture must be seekable and stable during replay.
+
+
+## Compare QUIC service phases
+
+Add `--latency` to compare the selected Initials on a common clock.
+Group by an original packet field with `--by FIELD`. For example, these
+two UDP streams each carry four separate HTTP/3 attempts.
+
+```sh
+gzip -dc tests/differential/quic-paths.pcap.gz | build/inspect/inspect /dev/stdin --joins --quic 35448 --latency --by udp.stream
+```
+
+| Metric | Starts at | Ends at |
+| --- | --- | --- |
+| `dns.time` | DNS question | DNS answer |
+| `join.reply_to_initial` | DNS answer | Opening client Initial |
+| `quic.time` | Opening client Initial | First reaction, including Retry or version list |
+| `quic.server_initial_time` | Opening client Initial | First server Initial |
+| `quic.handshake_time` | Opening client Initial | First server Handshake |
+| `join.query_to_response` | DNS question | First reaction |
+
+Every selected attempt contributes a sample or one missing value to each
+metric. The summary counts short-only flows separately. Those flows
+cannot provide a client Initial. DNS phases require one unambiguous
+live address match. Repeated use of an answer counts that lookup
+once per applicable attempt. Timings for absent responses stay missing,
+including after a Retry with no further progress. The visible Handshake
+header does not demonstrate successful authentication.
+
+The [phase group rules](joins.md#group-phases-by-an-opening-packet-field)
+apply using the first Initial packet in place of the TCP opening.
+For a capture-wide clock comparison, read the global
+[percentile bounds](statistics.md#read-the-histogram) in seconds.
+Packet numbers in the bounds refer to the original capture.
+
 ## Find incomplete or conflicting attempts
 
 ```sh

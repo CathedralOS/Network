@@ -59,14 +59,76 @@ command, no active sockets and release of broker grants. The clock
 runs at 100 Hz in this guest. The tasks have a 4000-tick budget and
 the host limits each QEMU run to 110 seconds. Scheduling can change
 packet numbers and repetitions. The test requires the two successful
-exchanges to fit completely between zero-window reports.
+exchanges of the default profile to fit completely between zero-window
+reports.
+
+## Reconnect after a timeout
+
+Select `IDLE=1` to try an independent failure while the first reader's
+window stays closed. The trusted provider opts into
+[keepalive](../../integrations/cathedral/streams/#monitor-an-idle-stream)
+on both TCP grants. This short test policy uses a two-second idle period
+and three probes separated by one second. A final one-second interval
+leaves time for the third reply. Scheduling can delay probes.
+
+- The reader on 41900 holds its full buffer for ten seconds. It keeps
+  answering Linux window checks without sending its own idle probes.
+- After the handshake on 41901 the supervisor issues a deferred read
+  without sending any payload. The [private TAP](../sharing/tap.mk)
+  drops only bare Linux ACKs from 18183 to 41901. The guest sends three
+  empty probes using sequence 4294967288. Exactly three Linux replies
+  must hit that rule. These dropped packets are counted at Linux output
+  and never reach the TAP capture.
+- Only a zero-byte `TimedOut` result permits a retry. The supervisor
+  closes the old broker flow, verifies the retired tag, and uses its
+  remaining attempt on 41902. It rejects a stale write, exchanges
+  `sky\nsea\n` and completes both FINs. The provider still checks all
+  cleanup counters, now expecting one transport failure and one clean
+  close. No application data went to the silent connection.
+
+Run the two commands below with `IDLE=1` appended. The profile also
+needs `unshare` with PID namespaces to retire waiting Linux children
+and `iptables` or `ip6tables` inside the network namespace. Set
+`IP6TABLES=ip6tables-nft` if needed. See `streams/drops.log` for counters.
+The replay checks the packet sequence. Only live checks can establish
+why packets disappeared, the result delivered to the client, and the
+final state of the grants. Linux increases the delay between persist
+checks. The replay requires a repeated zero window during the second
+application's activity and no reopening. It does not require another
+persist check after the last FIN. The live provider verifies the reader
+still has 4096 buffered bytes after the second connection closes.
+
+## Recover a lost write
+
+Append `TAIL=1` to the [isolated TAP commands](#run-on-an-isolated-tap).
+Use the same namespace and firewall prerequisites as the idle profile.
+Run the two profiles separately. The provider requests
+[tail probes](../../integrations/cathedral/streams/#probe-the-last-unacknowledged-write)
+on the supervisor's TCP grant before it opens a socket. Both connections
+negotiate SACK. The delayed reader keeps its own grant without probes.
+
+The first write on 41901 delivers `one\n` and supplies a round-trip
+sample. Linux drops the next four bytes, `two\n`, at INPUT after the TAP
+capture. The [rules](../sharing/tap.mk) match only four-byte PSH+ACK
+segments from the guest's first echo port to 18183. The first matching
+packet passes, the next drops, and later copies pass within this bounded
+exchange. The supervisor writes once at the application layer.
+
+A probe repeats the four bytes from sequence 4294967293 across the
+sequence wrap. The echo must arrive exactly once before a clean close.
+The next connection on 41902 exchanges `sky\nsea\n` without loss.
+The live provider checks the handle and generation at transmission,
+one probe, no ordinary retries, two enabled sockets and no extra quota
+charge. Both sockets must close with the reader still full. The replay
+checks the repeated payload and timing. Packet traces alone cannot
+identify which TCP timer fired.
 
 ## Replay without a device
 
 ```bash
 make inspect
 make -f examples/streams/peer.mk replay
-cat build/streams-{4,6}.tsv.account
+cat build/streams-{4,6}.tsv.account build/streams-{idle,tail}-{4,6}.tsv.account
 ```
 
 The [checks](peer.mk) use the inspector to verify DNS, TCP addresses,
@@ -83,7 +145,7 @@ Use the [guest toolchain, inspector and kernel](../cathedral/README.md#build-the
 and the [private Linux namespace setup](../sharing/tap.md).
 Use dnsmasq with DHCP and router advertisement support, TShark, socat
 and GNU `dd` and `head`. Set `SOCAT` for a nonstandard path.
-This profile starts the two socat services without nginx or loss rules.
+The default profile starts the two socat services without nginx or loss rules.
 The [runner](../sharing/tap.mk) requires an empty child network
 namespace and checks the TAP routes.
 
@@ -116,3 +178,44 @@ guest acknowledges packet 56. Both have sequence 2822896939 and ACK 1.
 Replay counts this separately and still requires exactly eight bytes
 per echo in each direction. These measurements are specific to the
 recorded boots.
+
+## Recorded idle boots
+
+[Network f745d74](https://github.com/CathedralOS/Network/commit/f745d74305aad72a4468f07ef266968c989d0e51)
+built both 417136-byte guest executables with the same Cathedral and
+Omega pins above. Each build passed 97 native and Psi comparisons.
+Both bundles booted with the isolated PID namespace and replay checks.
+The captures below use Linux 6.18.64, QEMU 10.0.13 with TCG, socat 1.8.0.3 and
+TShark 4.4.19.
+
+| Capture | Zero-window reports span | Probe frames | Dropped packets / IP bytes | Reconnect SYN to last ACK |
+| --- | ---: | --- | ---: | ---: |
+| [IPv4](idle-4.pcap) | 39–49 | 45, 46, 47 | 3 / 120 | 50–65 |
+| [IPv6](idle-6.pcap) | 39–52 | 47, 48, 50 | 3 / 180 | 53–67 |
+
+Each reader's peer delivered 4320 unique payload bytes. Linux repeated
+536 payload bytes over IPv4 and none over IPv6. The Linux and guest accounts
+are local evidence from these boots. An interrupted network outside
+the lab can have many other causes.
+
+## Recorded tail probes
+
+[Network db0fbf0](https://github.com/CathedralOS/Network/commit/db0fbf0e369f2e33e7de86528974e60a928bf849)
+used Cathedral `cca8bf49` and Omega `e1b53fc` for both 429424-byte
+guest executables. Each build passed 105 native and Psi comparisons.
+The [guest toolchain guide](../cathedral/README.md#build-the-kernel)
+explains the compiler pins. The inspector used Omega `b74e435`.
+The peer and emulator versions match the idle runs above.
+
+| Capture | First and last zero window | Original → probe | Linux INPUT drops / IP bytes | TAP delay | Reconnect SYN to last ACK |
+| --- | ---: | --- | ---: | ---: | ---: |
+| [IPv4](tail-4.pcap) | 37–78 | 49 → 52 | 1 / 44 | 209.610 ms | 59–74 |
+| [IPv6](tail-6.pcap) | 42–83 | 54 → 57 | 1 / 64 | 217.768 ms | 64–79 |
+
+Both boots verified the serial marker
+`Network tail probe delivered once without ordinary retries`. The
+reader received 4320 unique bytes. Linux repeated zero bytes over
+IPv4 and 344 bytes over IPv6 on that separate stream. TShark matched
+every TCP row. TAP intervals include QEMU scheduling on a shared host.
+The [endpoint tests](../../stack/endpoints/tcp_window/tail_tests.omg)
+use a supplied monotonic clock for exact timer assertions.

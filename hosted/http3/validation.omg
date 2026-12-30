@@ -1,0 +1,161 @@
+// Client path change between HTTP requests. This module never submits
+// HTTP data or changes the remote address.
+use {system}/network/network.omg as net;
+use {system}/random/random.omg;
+use addresses.omg;
+use deadlines.omg;
+use model.omg;
+use paths.omg;
+use provider.omg;
+use quic.omg;
+
+// After a successful GET on stream 0 the stream is known to exist.
+// quiche 0.30.2 collects it only after the response has ended and a
+// 1-RTT ACK covers the request FIN and bytes (or a reset). No early data.
+// RFC 9001 section 4.1.2 permits this acknowledgement as confirmation.
+machine confirm(
+    connection: @|model|::Connection,
+    socket: @mutable |net|::DatagramSocket,
+    rounds: u64
+) -> u8
+    blocks?
+    terminates by rounds
+{
+    let handle: u64 = connection.path.quic;
+    let capacity: i64 = |paths|::Paths::capacity(handle, 0);
+    let status: u8 = match {
+        |deadlines|::now() >= connection.deadline -> |model|::TIMED_OUT,
+        connection.issued != 1 || connection.finished != 1 || connection.streams[0].id != 0 || connection.streams[0].response.outcome != |model|::OK || connection.draining || |provider|::Provider::established(handle) == 0 || |provider|::Provider::closed(handle) != 0 ->
+            |model|::REFUSED,
+        capacity < 0 && capacity != -7 -> |model|::REFUSED,
+        capacity == -7 && |paths|::Paths::spares(handle) > 0 -> |model|::OK,
+        !blocks? |quic|::flush(@connection.path, socket, 64) -> |model|::FAILED,
+        _ -> blocks? |quic|::receive(@connection.path, socket, connection.deadline, connection.deadline, 0)
+    };
+    transition {
+        status != 0 -> status,
+        rounds == 0 -> |model|::LIMIT,
+        _ -> blocks? confirm(connection, socket, rounds - 1)
+    }
+}
+
+// The 0.30.2 Rust FFI TransportParams lacks repr(C). Its sole bool
+// may occupy byte 96 instead of byte 80 from the installed C header.
+// Only trust a one-byte write changing true to false while preserving
+// both distinct padding patterns. A full-width counter cannot satisfy
+// both checks. Refuse an unknown layout or a provider clearing padding.
+machine permitted(
+    handle: u64
+) -> bool8 {
+    mutable first: [u64; 13];
+    mutable second: [u64; 13];
+    first[10] = 0xaaaaaaaaaaaaaa01;
+    first[12] = 0xaaaaaaaaaaaaaa01;
+    second[10] = 0x5555555555555501;
+    second[12] = 0x5555555555555501;
+    let read: bool8 = |paths|::Paths::parameters(handle, @mutable first) != 0 && |paths|::Paths::parameters(handle, @mutable second) != 0;
+    let declared: bool8 = first[10] == 0xaaaaaaaaaaaaaa00 && second[10] == 0x5555555555555500 && first[12] == second[12];
+    let reordered: bool8 = first[12] == 0xaaaaaaaaaaaaaa00 && second[12] == 0x5555555555555500 && first[10] == second[10];
+    read && (declared || reordered)
+}
+
+machine supply(
+    handle: u64
+) -> bool8
+    blocks?
+{
+    mutable identity: [u8; 16];
+    mutable token: [u8; 16];
+    mutable sequence: u64;
+    blocks? |random|::fill(@mutable identity[..]) && blocks? |random|::fill(@mutable token[..]) && |paths|::Paths::new_id(
+        handle,
+        @identity,
+        16,
+        @token,
+        0,
+        @mutable sequence
+    ) == 0 && sequence > 0
+}
+
+machine check(
+    current: @mutable |model|::Path,
+    old_socket: @mutable |net|::DatagramSocket,
+    replacement: @mutable |net|::DatagramSocket,
+    deadline: u64
+) -> u8
+    blocks?
+{
+    let candidate: |model|::Path = |model|::Path {
+        quic: current.quic,
+        local: |addresses|::address_bytes(replacement.local),
+        remote: current.remote,
+        addrlen: current.addrlen,
+        peer: current.peer,
+        select_path: true
+    };
+    mutable proposed: u64;
+    mutable active: u64;
+    current.select_path = true;
+    let checked: u8 = match {
+        |deadlines|::now() >= deadline -> |model|::TIMED_OUT,
+        !blocks? supply(current.quic) -> |model|::FAILED,
+        !blocks? |quic|::flush(current, old_socket, 64) -> |model|::FAILED,
+        |paths|::Paths::probe(current.quic, @candidate.local, candidate.addrlen, @current.remote, current.addrlen, @mutable proposed) != 0 || proposed == 0 ->
+            |model|::REFUSED,
+        _ -> blocks? wait(current, old_socket, @candidate, replacement, deadline, 4096)
+    };
+    // Preserve outstanding data on the original route. Do not wait
+    // for more input or send any more datagrams on that socket.
+    let drained: u8 = match checked == |model|::OK {
+        true -> blocks? |quic|::poll(current, old_socket, deadline, deadline, 128, false),
+        false -> 0
+    };
+    let outcome: u8 = match {
+        checked != |model|::OK -> checked,
+        drained != 0 -> drained,
+        |deadlines|::now() >= deadline -> |model|::TIMED_OUT,
+        |paths|::Paths::activate(current.quic, @candidate.local, candidate.addrlen, @mutable active) != 0 || active != proposed -> |model|::FAILED,
+        _ -> {
+            current.local = candidate.local;
+            |model|::OK
+        }
+    };
+    outcome
+}
+
+machine wait(
+    current: @|model|::Path,
+    old_socket: @mutable |net|::DatagramSocket,
+    candidate: @|model|::Path,
+    replacement: @mutable |net|::DatagramSocket,
+    deadline: u64,
+    rounds: u64
+) -> u8
+    blocks?
+    terminates by rounds
+{
+    let valid: i32 = |paths|::Paths::validated(current.quic, @candidate.local, candidate.addrlen, @current.remote, current.addrlen);
+    let now: u64 = |deadlines|::now();
+    let wake: u64 = match deadline -| now < 5 {
+        true -> deadline,
+        false -> now +| 5
+    };
+    let outcome: u8 = match {
+        now >= deadline -> |model|::TIMED_OUT,
+        valid < 0 || |provider|::Provider::closed(current.quic) != 0 -> |model|::FAILED,
+        valid == 1 -> |model|::OK,
+        !blocks? |quic|::flush(candidate, replacement, 64) || !blocks? |quic|::flush(current, old_socket, 64) -> |model|::FAILED,
+        _ -> {
+            let original: u8 = blocks? |quic|::poll(current, old_socket, deadline, wake, 16, false);
+            match original == 0 {
+                true -> blocks? |quic|::receive(candidate, replacement, deadline, wake, 0),
+                false -> original
+            }
+        }
+    };
+    transition {
+        outcome != 0 -> outcome,
+        rounds == 0 -> |model|::LIMIT,
+        _ -> blocks? wait(current, old_socket, candidate, replacement, deadline, rounds - 1)
+    }
+}

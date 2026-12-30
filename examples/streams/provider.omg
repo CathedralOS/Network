@@ -1,5 +1,7 @@
 // A single device task, with two launch-authenticated IPC channels.
 // The fixture authorizes a different Linux service for each channel.
+use settings.omg;
+use {network_tcp_window}/keepalive.omg;
 use {runtime}/kernel.omg;
 use {runtime}/ipc/main.omg as ipc;
 use {cathedral_fetch}/runtime.omg as clock;
@@ -11,6 +13,13 @@ use {network_transport}/frame.omg;
 use {network_transport}/routed.omg;
 use {network_sockets}/service.omg as sockets;
 use {network_sockets}/model.omg;
+use {network_sockets}/driver.omg;
+
+data Traffic {
+    blocked: bool8;
+    probes: u64;
+    retries: u64;
+}
 
 machine permit(
     link: @|nic|::Interface,
@@ -50,6 +59,15 @@ machine permit(
     }
 }
 
+machine monitor(
+    endpoint: @mutable |streams|::Endpoint,
+    session: @mutable |broker|::Session,
+    now: u64
+) -> bool8 {
+    let policy: |keepalive|::Policy = |keepalive|::Policy { idle: 2000, interval: 1000, probes: 3 };
+    !|settings|::idle() || |streams|::set_keepalive(endpoint, @session.broker, @mutable session.link.service, policy, now)
+}
+
 public machine run(
     gate: @|kernel|::Gate,
     device: u64,
@@ -73,32 +91,82 @@ public machine run(
     };
     let first: |streams|::Permit = permit(@session.link, true, expiry);
     let second: |streams|::Permit = permit(@session.link, false, expiry);
-    let granted: bool8 = online && |streams|::attach(@mutable slow, @mutable session.broker, @mutable session.link.service, delayed, first, now)
+    let attached: bool8 = online && |streams|::attach(@mutable slow, @mutable session.broker, @mutable session.link.service, delayed, first, now)
         && |streams|::attach(@mutable fast, @mutable session.broker, @mutable session.link.service, control, second, now);
+    let granted: bool8 = attached && monitor(@mutable fast, @mutable session, now) && monitor(@mutable slow, @mutable session, now) && (!|settings|::tail()
+        || |streams|::enable_tail_probe(@mutable fast, @session.broker, @mutable session.link.service, now));
     match granted {
         true -> {
             |clock|::report(gate, "Network two stream grants ready\n");
         },
         false -> {}
     };
-    let done: bool8 = granted && (blocks? drive(gate, device, @mutable session, @mutable slow, @mutable fast, false, 500000));
+    mutable traffic: Traffic;
+    let done: bool8 = granted && (blocks? drive(gate, device, @mutable session, @mutable slow, @mutable fast, @mutable traffic, 500000));
     |streams|::revoke(@mutable slow, @mutable session.broker, @mutable session.link.service);
     |streams|::revoke(@mutable fast, @mutable session.broker, @mutable session.link.service);
     let first_ok: bool8 = slow.attempts == 1 && slow.closes == 1 && slow.last.active == 0 && slow.last.high_water == 1 && slow.last.written == 4
         && slow.last.read == 224 && slow.last.cancelled == 1;
-    let second_ok: bool8 = fast.attempts == 2 && fast.closes == 1 && fast.dropped == 1 && fast.rejected == 1 && fast.last.high_water == 1 && fast.last.written == 16
-        && fast.last.read == 16 && fast.last.cancelled == 0;
-    let clean: bool8 = done && first_ok && second_ok && session.link.service.active == 0 && session.link.service.closed == 2 && session.broker.grants.slots[slow.bound.reach % 16].handle == 0
+    let idle: bool8 = |settings|::idle();
+    let expected: u64 = match idle {
+        true -> 8,
+        false -> 16
+    };
+    let outcomes: bool8 = match idle {
+        true -> session.link.service.closed == 1 && session.link.service.failed == 1 && fast.deferred > 0,
+        false -> session.link.service.closed == 2 && session.link.service.failed == 0
+    };
+    let second_ok: bool8 = fast.attempts == 2 && fast.closes == 1 && fast.dropped == 1 && fast.rejected == 1 && fast.last.high_water == 1 && fast.last.written == expected
+        && fast.last.read == expected && fast.last.cancelled == 0;
+    let probes_ok: bool8 = !|settings|::tail() || (fast.tail_enabled == 2 && fast.tail_skipped == 0 && slow.tail_enabled == 0 && traffic.probes == 1
+        && traffic.retries == 0);
+    let clean: bool8 = done && probes_ok && first_ok && second_ok && session.link.service.active == 0 && outcomes && session.broker.grants.slots[slow.bound.reach % 16].handle == 0
         && session.broker.grants.slots[fast.bound.reach % 16].handle == 0;
     |nic|::release(@mutable session.link);
+    match clean && |settings|::tail() {
+        true -> |clock|::report(gate, "Network tail probe delivered once without ordinary retries\n"),
+        false -> {}
+    };
     match {
+        clean && idle -> |clock|::report(gate, "Network idle grants released after timeout, close and cancellation\n"),
         clean -> |clock|::report(gate, "Network stream grants released after two closes and one cancellation\n"),
         !done -> |clock|::report(gate, "Network stream drive stopped early\n"),
+        !probes_ok -> |clock|::report(gate, "Network tail probe account mismatch\n"),
         !first_ok -> |clock|::report(gate, "Network delayed stream account mismatch\n"),
         !second_ok -> |clock|::report(gate, "Network echo stream account mismatch\n"),
         _ -> |clock|::report(gate, "Network stream cleanup mismatch\n")
     };
     clean
+}
+
+machine emit(
+    gate: @|kernel|::Gate,
+    device: u64,
+    link: @mutable |nic|::Interface,
+    fast: @|streams|::Endpoint,
+    traffic: @mutable Traffic,
+    now: u64
+) -> bool8
+    blocks?
+{
+    mutable packet: |frame|::Frame;
+    let result: |pump|::Output = blocks? |pump|::transmit(gate, device, link, @mutable packet, now);
+    let event: |driver|::Event = result.event;
+    match event.retry {
+        true -> {
+            traffic.retries = traffic.retries +| 1;
+        },
+        false -> {}
+    };
+    let expected: bool8 = match event.tail_probe {
+        true -> {
+            traffic.probes = traffic.probes +| 1;
+            result.healthy && |settings|::tail() && !event.retry && !event.keepalive && !event.probe && fast.active && fast.attempts == 1 && event.handle.generation == fast.opened.handle.generation
+                && event.handle.index == fast.opened.handle.index
+        },
+        false -> result.healthy
+    };
+    expected
 }
 
 machine drive(
@@ -107,7 +175,7 @@ machine drive(
     session: @mutable |broker|::Session,
     slow: @mutable |streams|::Endpoint,
     fast: @mutable |streams|::Endpoint,
-    observed: bool8,
+    traffic: @mutable Traffic,
     fuel: u64
 ) -> bool8
     blocks?
@@ -146,14 +214,14 @@ machine drive(
             };
             full
         },
-        false -> observed
+        false -> traffic.blocked
     };
-    mutable packet: |frame|::Frame;
+    traffic.blocked = blocked;
     let done: bool8 = !slow.active && !fast.active;
-    let healthy: bool8 = second && (done || (blocks? |pump|::output(gate, device, @mutable session.link, @mutable packet, now)));
+    let healthy: bool8 = second && (done || (blocks? emit(gate, device, @mutable session.link, fast, traffic, now)));
     transition {
         !healthy || fuel == 0 -> false,
         done -> blocked,
-        _ -> blocks? drive(gate, device, session, slow, fast, blocked, fuel - 1)
+        _ -> blocks? drive(gate, device, session, slow, fast, traffic, fuel - 1)
     }
 }

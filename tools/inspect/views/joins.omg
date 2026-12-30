@@ -1,4 +1,10 @@
-use views/joins/tls.omg;
+use {network_query}/grouping.omg;
+use {network_query}/projection.omg;
+use views/joins/latency.omg as phases;
+use views/joins/trace.omg as observation;
+use views/joins/quic.omg;
+use views/joins/quic_report.omg;
+use views/joins/application.omg;
 use command/view.omg;
 use views/joins/capture.omg as packets;
 use file_checks.omg;
@@ -27,21 +33,30 @@ const UDP: u8 = 17;
 public machine run(
     path: @[u8],
     predicate: @|query|::Program,
-    format: |view|::JoinOutput
+    format: |view|::JoinOutput,
+    columns: |projection|::Columns
 ) -> i32
     blocks?
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     let code: i32 = match {
-        predicate.scope != 0 -> 2,
+        predicate.scope != 0 || !columns.valid || columns.scope != 0 -> 2,
         !|bytes|::no_nul(path) -> 3,
         _ ->
             match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
                 |fs|::OpenResult::Ok { file } -> {
                     match format {
-                        |view|::JoinOutput::Tls { port } -> blocks? secure(file, predicate, port),
+                        |view|::JoinOutput::Quic { port } -> blocks? datagrams(file, predicate, port, columns, format),
+                        |view|::JoinOutput::QuicCapture { port } -> blocks? datagrams(file, predicate, port, columns, format),
+                        |view|::JoinOutput::QuicLatency { port } -> blocks? datagrams(file, predicate, port, columns, format),
+                        |view|::JoinOutput::Tls { port } -> blocks? service(file, predicate, port, format, columns),
+                        |view|::JoinOutput::TlsLatency { port } -> blocks? service(file, predicate, port, format, columns),
+                        |view|::JoinOutput::TlsCapture { port } -> blocks? service(file, predicate, port, format, columns),
+                        |view|::JoinOutput::Http { port } -> blocks? service(file, predicate, port, format, columns),
+                        |view|::JoinOutput::HttpLatency { port } -> blocks? service(file, predicate, port, format, columns),
+                        |view|::JoinOutput::HttpCapture { port } -> blocks? service(file, predicate, port, format, columns),
                         _ -> {
-                            mutable empty: [|tls|::Workspace; 0];
+                            mutable empty: [|observation|::Workspace; 0];
                             blocks? process(file, predicate, format, @mutable empty[..])
                         }
                     }
@@ -52,32 +67,73 @@ public machine run(
     code
 }
 
-machine secure(
+machine service(
     file: |fs|::File,
     predicate: @|query|::Program,
-    port: u16
+    port: u16,
+    format: |view|::JoinOutput,
+    columns: |projection|::Columns
 ) -> i32
     blocks?
 {
-    let code: i32 = match |pages|::allocate_zeroed::<|tls|::Workspace>(1) {
+    let code: i32 = match |pages|::allocate_zeroed::<|observation|::Workspace>(1) {
         |pages|::ZeroedAllocation::Failed -> {
             _ = blocks? |fs|::Filesystem::close(file);
             4
         },
         |pages|::ZeroedAllocation::Ready { storage } -> {
-            mutable workspace: |pages|::PageBuffer<|tls|::Workspace> = move storage;
-            let services: @mutable [|tls|::Workspace] = |pages|::as_mut_slice::<|tls|::Workspace>(@mutable workspace);
+            mutable workspace: |pages|::PageBuffer<|observation|::Workspace> = move storage;
+            let services: @mutable [|observation|::Workspace] = |pages|::as_mut_slice::<|observation|::Workspace>(@mutable workspace);
             let result: i32 = match services.length == 1 {
                 true -> {
                     services[0].port = port;
-                    blocks? process(file, predicate, |view|::JoinOutput::Tls { port: port }, services)
+                    services[0].columns = columns;
+                    services[0].http = (format in |view|::JoinOutput::Http) || (format in |view|::JoinOutput::HttpLatency) || (format in |view|::JoinOutput::HttpCapture);
+                    blocks? process(file, predicate, format, services)
                 },
                 false -> {
                     _ = blocks? |fs|::Filesystem::close(file);
                     4
                 }
             };
-            |pages|::release_plain::<|tls|::Workspace>(move workspace);
+            |pages|::release_plain::<|observation|::Workspace>(move workspace);
+            result
+        }
+    };
+    code
+}
+
+machine datagrams(
+    file: |fs|::File,
+    predicate: @|query|::Program,
+    port: u16,
+    columns: |projection|::Columns,
+    format: |view|::JoinOutput
+) -> i32
+    blocks?
+{
+    let code: i32 = match |pages|::allocate_zeroed::<|quic|::Workspace>(1) {
+        |pages|::ZeroedAllocation::Failed -> {
+            _ = blocks? |fs|::Filesystem::close(file);
+            4
+        },
+        |pages|::ZeroedAllocation::Ready { storage } -> {
+            mutable workspace: |pages|::PageBuffer<|quic|::Workspace> = move storage;
+            let attempts: @mutable [|quic|::Workspace] = |pages|::as_mut_slice::<|quic|::Workspace>(@mutable workspace);
+            let result: i32 = match attempts.length == 1 {
+                true -> {
+                    attempts[0].port = port;
+                    attempts[0].columns = columns;
+                    attempts[0].latency = format in |view|::JoinOutput::QuicLatency;
+                    mutable empty: [|observation|::Workspace; 0];
+                    blocks? scan_file(file, predicate, format, @mutable empty[..], attempts)
+                },
+                false -> {
+                    _ = blocks? |fs|::Filesystem::close(file);
+                    4
+                }
+            };
+            |pages|::release_plain::<|quic|::Workspace>(move workspace);
             result
         }
     };
@@ -88,23 +144,39 @@ machine process(
     file: |fs|::File,
     predicate: @|query|::Program,
     format: |view|::JoinOutput,
-    services: @mutable [|tls|::Workspace]
+    services: @mutable [|observation|::Workspace]
+) -> i32
+    blocks?
+{
+    mutable attempts: [|quic|::Workspace; 0];
+    blocks? scan_file(file, predicate, format, services, @mutable attempts[..])
+}
+
+machine scan_file(
+    file: |fs|::File,
+    predicate: @|query|::Program,
+    format: |view|::JoinOutput,
+    services: @mutable [|observation|::Workspace],
+    attempts: @mutable [|quic|::Workspace]
 ) -> i32
     blocks?
 {
     mutable history: |rows|::History;
     mutable source: |input|::Source;
     mutable empty: [|file_checks|::Chunk; 0];
-    let capture: bool8 = format == |view|::JoinOutput::Capture;
+    let capture: bool8 = format == |view|::JoinOutput::Capture || (format in |view|::JoinOutput::TlsCapture) || (format in |view|::JoinOutput::HttpCapture)
+        || (format in |view|::JoinOutput::QuicCapture);
     let status: i32 = match capture {
-        true -> blocks? collect(file, @mutable history, @mutable source, predicate),
-        false -> blocks? scan(file, @mutable history, @mutable source, @mutable empty[..], predicate, services, 1)
+        true -> blocks? collect(file, @mutable history, @mutable source, predicate, services, attempts),
+        false -> blocks? scan(file, @mutable history, @mutable source, @mutable empty[..], predicate, services, attempts, 1)
     };
     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
     transition {
         !(closed in |fs|::UnitResult::Ok) -> 3,
         capture || status != 0 -> status,
-        _ -> |rows|::finish(@mutable history, format == |view|::JoinOutput::Protobuf, services)
+        attempts.length == 1 -> |quic_report|::finish(@history, @attempts[0]),
+        (format in |view|::JoinOutput::HttpLatency) || (format in |view|::JoinOutput::TlsLatency) -> |phases|::finish(@history, services),
+        _ -> |rows|::finish(@history, format == |view|::JoinOutput::Protobuf, services)
     }
 }
 
@@ -112,7 +184,9 @@ machine collect(
     file: |fs|::File,
     history: @mutable |rows|::History,
     source: @mutable |input|::Source,
-    predicate: @|query|::Program
+    predicate: @|query|::Program,
+    services: @mutable [|observation|::Workspace],
+    attempts: @mutable [|quic|::Workspace]
 ) -> i32
     blocks?
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
@@ -123,7 +197,7 @@ machine collect(
             mutable plan: |pages|::PageBuffer<|packets|::Workspace> = move storage;
             let slots: @mutable [|packets|::Workspace] = |pages|::as_mut_slice::<|packets|::Workspace>(@mutable plan);
             let result: i32 = match slots.length == 1 {
-                true -> blocks? checked(file, history, source, @mutable slots[0], predicate),
+                true -> blocks? checked(file, history, source, @mutable slots[0], predicate, services, attempts),
                 false -> 4
             };
             |pages|::release_plain::<|packets|::Workspace>(move plan);
@@ -138,16 +212,17 @@ machine checked(
     history: @mutable |rows|::History,
     source: @mutable |input|::Source,
     workspace: @mutable |packets|::Workspace,
-    predicate: @|query|::Program
+    predicate: @|query|::Program,
+    services: @mutable [|observation|::Workspace],
+    attempts: @mutable [|quic|::Workspace]
 ) -> i32
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
-    mutable empty: [|tls|::Workspace; 0];
-    let first: i32 = blocks? scan(file, history, source, @mutable workspace.checks[..], predicate, @mutable empty[..], 1);
+    let first: i32 = blocks? scan(file, history, source, @mutable workspace.checks[..], predicate, services, attempts, 1);
     transition {
         first != 0 -> first,
-        _ -> blocks? |packets|::write(workspace, history, source, file)
+        _ -> blocks? |packets|::write(workspace, history, source, file, services, attempts)
     }
 }
 
@@ -157,7 +232,8 @@ machine scan(
     source: @mutable |input|::Source,
     chunks: @mutable [|file_checks|::Chunk],
     predicate: @|query|::Program,
-    services: @mutable [|tls|::Workspace],
+    services: @mutable [|observation|::Workspace],
+    attempts: @mutable [|quic|::Workspace],
     number: u64
 ) -> i32
     blocks?
@@ -168,7 +244,7 @@ machine scan(
     let start: u64 = source.start;
     let stop: u64 = source.stop;
     match step == |input|::PACKET && start <= stop && stop <= |input|::CAPACITY {
-        true -> observe(history, number, source.packet, @source.window.bytes[start..stop], predicate, services),
+        true -> observe(history, number, source.packet, @source.window.bytes[start..stop], predicate, services, attempts),
         false -> {}
     };
     transition {
@@ -176,7 +252,7 @@ machine scan(
         step != |input|::PACKET -> step,
         start > stop || stop >|input|::CAPACITY -> |input|::INVALID,
         number == 0xffffffffffffffff -> |input|::LIMIT,
-        _ -> blocks? scan(file, history, source, chunks, predicate, services, number + 1)
+        _ -> blocks? scan(file, history, source, chunks, predicate, services, attempts, number + 1)
     }
 }
 
@@ -186,7 +262,8 @@ machine observe(
     capture: |record|::Record,
     frame: @[u8],
     predicate: @|query|::Program,
-    services: @mutable [|tls|::Workspace]
+    services: @mutable [|observation|::Workspace],
+    attempts: @mutable [|quic|::Workspace]
 ) {
     let report: |packet|::Report = |packet|::inspect(frame, capture.link_type, capture.original);
     let scope: |conversations|::Scope = |conversations|::Scope { section: capture.section, interface_id: capture.interface_id };
@@ -197,12 +274,16 @@ machine observe(
         report.transport.protocol == UDP -> {
             let before: u64 = history.answers.count;
             |answers|::observe(@mutable history.answers, number, flow.first, flow.reverse, capture, @report, frame);
+            match attempts.length == 1 {
+                true -> |quic|::observe(@mutable attempts[0], history, flow_index, flow.reverse, number, capture, @report, frame, predicate),
+                false -> {}
+            };
             match services.length == 1 && history.answers.count > before {
-                true -> |tls|::remember(@mutable services[0], before, @report, frame),
+                true -> |application|::remember(@mutable services[0], before, @report, frame),
                 false -> {}
             };
         },
-        report.transport.protocol == TCP -> {
+        report.transport.protocol == TCP && attempts.length == 0 -> {
             let row: @mutable |rows|::Row = @mutable history.tcp[flow_index];
             match flow.first == number {
                 true -> {
@@ -218,7 +299,17 @@ machine observe(
                     match row.selected {
                         true -> {
                             row.opening = capture;
+                            match services.length == 1 && services[0].columns.count == 1 {
+                                true -> {
+                                    let key: |grouping|::Key = |grouping|::read(@services[0].columns, @context, @report, @report, false);
+                                    services[0].rows[flow_index].group = key;
+                                },
+                                false -> {}
+                            };
                             row.finding = |connect|::lookup(@history.answers, number, capture, @report);
+                            let rejected: u64 = row.finding.expired +| row.finding.incomplete;
+                            history.selected = history.selected +| 1;
+                            history.omitted_references = history.omitted_references +| (row.finding.candidates -| 8) +| (rejected -| 8);
                         },
                         false -> {}
                     };
@@ -236,7 +327,7 @@ machine observe(
                     |timing|::observe(@mutable row.timing, flow, number, @report, stamp, flow.first == number);
                     match services.length == 1 {
                         true ->
-                            |tls|::observe(
+                            |application|::observe(
                                 @mutable services[0],
                                 flow_index,
                                 flow.reverse,

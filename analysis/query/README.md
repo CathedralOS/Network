@@ -11,6 +11,7 @@ The pure `network_query` package evaluates expressions over a [packet report](..
 | Find bytes inside a packet | [contains.omg](contains.omg) bounds the span and compiles the literal | [display.omg](display.omg) chooses the frame or reconstructed DNS message |
 | Match a time or flow | [metadata.omg](metadata.omg) reads packet context | [display.omg](display.omg) supplies context to the term |
 | Query a completed stream event | [event_schema.omg](event_schema.omg) resolves field IDs, profiles and types | [stream_fields.omg](stream_fields.omg) names each slot populated by [the adapters](../../tools/inspect/views/events/README.md) |
+| Group latency samples | [grouping.omg](grouping.omg) resolves one key, including full IPv6 addresses | [Response statistics](../statistics/#response-groups) keep exact groups |
 | Select `--tsv` or `--values` columns | [projection.omg](projection.omg) checks field and scope | [catalog.omg](catalog.omg) provides display names |
 
 ## Stream field IDs and migration
@@ -441,11 +442,20 @@ independent of field ID or catalog position.
 `WEBSOCKET2`, which also admits `WEBSOCKET` and `HTTP2` fields. Event
 IDs 1856–1858 identify tunnel kind, enabling packet and reset code.
 
+[RESP2](../../tools/inspect/guides/resp.md) uses `RESP` for event IDs
+2048–2064. Application field codes are local to the decoder. The
+[adapter](../../tools/inspect/views/events/resp.omg) maps those codes
+to the display catalog only after a complete validated message.
+
 `observed.omg` defines optional values from a single completed stream
 event. Supply them in `display.Context.observed` with the packet and
 capture metadata for the event's final byte. Check `Program.scope` and
-`Columns.scope` before execution. Both use a `u16` mask. Zero works everywhere. A nonzero bit
-requires the associated dissector. Event names have no packet field ID,
+`Columns.scope` before execution. Both are `u16` values. Zero works
+everywhere. The original fifteen low mask bits and their supported
+combinations are unchanged. Values from 0x8000 through 0xfffe identify
+independent application profiles, starting with RESP2. They require an
+exact profile match. The value 0xffff records incompatible requirements.
+It cannot be selected. Event names have no packet field ID,
 occurrence index or frame-relative offset. A present false flag equals
 zero. Absent values fail comparisons, including inequality.
 
@@ -456,8 +466,14 @@ around a token are optional. Only the names in the catalog are valid.
 dissectors. A combined expression retains both scope bits so a single
 profile can reject the mismatch before reading input.
 
-Check `observed.supports(profile, columns.scope | program.scope)` before
-execution. The `proxy` profile accepts both `proxy.*` and `tls.*` fields
+Check `observed.supports(profile, observed.combine(columns.scope, program.scope))`
+before execution. Callers that combine arbitrary scopes with bitwise OR
+should switch to `observed.combine`. OR can turn two unrelated requirements
+into the ID of a third decoder. Checking each scope independently with
+`supports` is also valid. Existing callers that only use the original
+low masks can continue to combine those masks with OR.
+
+The `proxy` profile accepts both `proxy.*` and `tls.*` fields
 on one row. For example, `proxy.target_port=443 && tls.handshake.type=1`
 matches a visible ClientHello after a successful CONNECT to port 443.
 Direct TLS has no proxy metadata, so its profile rejects that query.
@@ -481,6 +497,11 @@ ACK-only packets. `tcp.window` is a packet field. `tcp.window_size`
 requires TCP state. A positive flag such as `tcp.analysis.zero_window`
 is absent unless observed. The [TCP guide](../../tools/inspect/guides/tcp.md#tcp-segments-across-conversations)
 shows how packet and segment fields compose.
+
+Use `tcp.analysis.keep_alive_ack && tcp.analysis.keep_alive_candidates>1`
+to find replies that could match several [idle probes](../../tools/inspect/guides/tcp.md#inspect-keepalives).
+A unique link with comparable clocks also supports a duration query such
+as `tcp.analysis.keep_alive_delay<0.001`.
 
 Use `tcp.analysis.repeated_bytes>0` to find payload positions captured
 again, or `tcp.analysis.filled_bytes>0` for positions filling earlier

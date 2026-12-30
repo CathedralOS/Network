@@ -445,7 +445,8 @@ Reopening the saved capture will assign new numbers.
 
 Direct links include the exact ACK boundary, an evicted segment, a
 timestamp echo candidate, the original ACK of a duplicate run, the
-first zero-window report and the peer ACK for a repeat. Shared frames
+first zero-window report, the peer ACK for a repeat and a unique
+[idle probe](tcp.md#inspect-keepalives) for a matching reply. Shared frames
 are emitted once, in capture order. A match without a link contributes
 only itself. The selection does not recursively follow references or
 infer other supporting packets. Use [whole flows](#save-whole-flows-matching-an-event)

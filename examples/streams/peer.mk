@@ -10,7 +10,7 @@ include $(dir $(lastword $(MAKEFILE_LIST)))capture.mk
 
 define inspect_streams
 	$(inspect_segments)
-	awk -v family="$$family" -F '\t' '
+	awk -v idle="$$idle" -v tail="$$tail" -v family="$$family" -F '\t' '
 	    BEGIN {
 	        body[1]="6f6e650a74776f0a"; body[2]="736b790a7365610a"
 	        initial[0]=285212672; initial[1]=4294967288; initial[2]=570425344
@@ -37,11 +37,29 @@ define inspect_streams
 	            if (syn[client] || $$5!=initial[client]) bad=1
 	            syn[client]=$$1
 	        }
+	        if (idle && client==1 && $$4!=2) {
+	            if (!accepted[1] || bytes || $$4!=16 || $$6!=base[1]) bad=1
+	            if ($$5==initial[1]+1 && !opened) opened=$$1
+	            else if ($$5==initial[1] && opened) { probes++; last_probe=$$1 }
+	            else bad=1
+	            next
+	        }
+	        if (idle && !client && $$4==16 && $$5==initial[0]+4) bad=1
+	        if (tail && client==1 && bytes && $$5==initial[1]+5) {
+	            if ($$4!=24 || $$6!=(base[1]+4)%modulo || $$9!="74776f0a" || length(echoed[1])!=8) bad=1
+	            if (original) {
+	                if (repair || length(sent[1])!=16) bad=1
+	                repair=$$1
+	                next
+	            }
+	            original=$$1
+	        }
 	        if (bytes) {
 	            if (!accepted[client] || bytes!=4 || $$5!=(initial[client]+1+length(sent[client])/2)%modulo) bad=1
 	            sent[client]=sent[client] $$9
 	            if (client && length(sent[client])==16 && length(echoed[client])!=8) bad=1
 	        }
+	        if (idle && !client && blocked && $$7!=0) bad=1
 	        if (!client && $$7==0) {
 	            if ($$6!=(base[0]+4320)%modulo) bad=1
 	            if (!blocked) blocked=$$1
@@ -59,6 +77,7 @@ define inspect_streams
 	        base[client]=($$5+1)%modulo
 	        next
 	    }
+	    idle && client==1 {bad=1; next}
 	    !client {
 	        if ($$4%2 || $$9 ~ /[^0]/) bad=1
 	        if (bytes) {
@@ -88,22 +107,51 @@ define inspect_streams
 	    }
 	    END {
 	        if (dns!=2 || !answer || answer>=syn[0] || sent[0]!="686f6c64" || unique!=4320) bad=1
-	        if (!(accepted[0]<blocked && blocked<syn[1] && closed[1]<syn[2] && closed[2]<last)) bad=1
-	        for (client=1;client<=2;client++) {
+	        if (idle && (!(accepted[1]<opened && opened<last_probe) || probes!=3)) bad=1
+	        first_end=(idle ? last_probe : closed[1])
+	        # Linux backs off its persist timer. The final zero-window
+	        # report can precede the idle timeout. The provider confirms
+	        # all 4096 bytes are still queued after reconnect and FIN.
+	        overlap=(idle ? syn[1]<last : closed[2]<last)
+	        if (!(accepted[0]<blocked && blocked<syn[1] && first_end<syn[2] && overlap)) bad=1
+	        for (client=(idle ? 2 : 1);client<=2;client++) {
 	            if (sent[client]!=body[client] || echoed[client]!=body[client]) bad=1
 	            if (!(accepted[client]<eof[client] && eof[client]<fin[client] && fin[client]<closed[client])) bad=1
 	        }
+	        if (tail && !(original && original<repair && repair<eof[1])) bad=1
+	        if (!bad && tail) print "tail original",original,"probe",repair,"repeated",4
+	        if (!bad && idle) print "idle probes",probes,"last probe",last_probe,"reconnected",syn[2]
 	        if (!bad) print "slow unique",unique,"repeated",repeated+0,"zero window",blocked,last,"repeated FIN",repeated_fin+0
 	        exit bad
 	    }' "$$summary.dns" "$$summary" >"$$summary.account"
+	if test "$$tail" = 1; then
+	    timeout 10 "$$inspect" "$$capture" --tsv frame.time_epoch --where \
+	        'tcp.src_port==41901 && tcp.seq==4294967293 && tcp.payload' </dev/null >"$$summary.tail"
+	    awk 'NR==2 { first=$$2 } NR==3 { delay=$$2-first }
+	        END { if (NR!=3 || delay<=0) exit 1; printf "capture delay %.3f ms\n",1000*delay }' "$$summary.tail" >>"$$summary.account"
+	fi
 endef
 
 verify:
 	@grep -aq 'Network supervisor has no device' streams.log
 	grep -aq 'Network reader has no device' streams.log
-	grep -aq 'Network stream grants released after two closes and one cancellation' streams.log
 	grep -aq 'Network stale page dropped and bad command revoked while other window full' streams.log
-	grep -aq 'Network stream short writes and reads verified on two connections' streams.log
+	idle=$${IDLE:-0}
+	tail=$${TAIL:-0}
+	if test "$$tail" = 1; then
+	    grep -aq 'Network tail probe delivered once without ordinary retries' streams.log
+	    awk -v family="$$IP_VERSION" '$$3=="DROP"{count++; if ($$1!=1 || $$2!=(family==4 ? 44 : 64)) bad=1}
+	        END{exit bad || count!=1}' streams/drops.log
+	fi
+	if test "$$idle" = 1; then
+	    grep -aq 'Network idle grants released after timeout, close and cancellation' streams.log
+	    grep -aq 'Network idle timeout followed by one approved reconnection' streams.log
+	    awk -v family="$$IP_VERSION" '$$3=="DROP"{count++; if ($$1!=3 || $$2!=(family==4 ? 120 : 180)) bad=1}
+	        END{exit bad || count!=1}' streams/drops.log
+	else
+	    grep -aq 'Network stream grants released after two closes and one cancellation' streams.log
+	    grep -aq 'Network stream short writes and reads verified on two connections' streams.log
+	fi
 	grep -aq 'Network stream reader cancelled' streams.log
 	grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' streams.log
 	test "$$(cat streams/request)" = hold
@@ -118,8 +166,19 @@ verify:
 
 replay:
 	@inspect=build/inspect/inspect
-	for family in 4 6; do
-	    capture="examples/streams/ipv$$family.pcap"
-	    summary="build/streams-$$family.tsv"
-	    $(inspect_streams)
+	for profile in normal idle tail; do
+	    idle=0; tail=0
+	    case "$$profile" in
+	        idle) idle=1;;
+	        tail) tail=1;;
+	    esac
+	    for family in 4 6; do
+	        capture="examples/streams/ipv$$family.pcap"
+	        summary="build/streams-$$family.tsv"
+	        if test "$$profile" != normal; then
+	            capture="examples/streams/$$profile-$$family.pcap"
+	            summary="build/streams-$$profile-$$family.tsv"
+	        fi
+	        $(inspect_streams)
+	    done
 	done

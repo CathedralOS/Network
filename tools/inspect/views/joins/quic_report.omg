@@ -1,0 +1,158 @@
+use {network_quic_observe}/flight.omg;
+use views/joins/quic.omg;
+use views/joins/trace.omg;
+use views/joins/report.omg as rows;
+use views/joins/service_report.omg as fields;
+use views/events/quic.omg as headers;
+use views/events/quic_attempts.omg as attempts;
+use output.omg as out;
+use {network_joins}/answers.omg;
+use views/joins/latency.omg as phases;
+use views/joins/quic_latency.omg;
+use {network_statistics}/latency.omg as histogram;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+data Unknown {
+    flows: u64;
+    first: u64;
+}
+
+machine count(
+    unknown: @mutable Unknown,
+    work: @|quic|::Workspace,
+    total: u64,
+    flow_index: u64
+)
+    terminates by 4096u64 -| flow_index
+{
+    match flow_index < total && flow_index < 4096 {
+        true -> {
+            let flow: @|quic|::Flow = @work.flows[flow_index];
+            match !flow.long_header && flow.first_short != 0 {
+                true -> {
+                    unknown.flows = unknown.flows +| 1;
+                    match unknown.first == 0 || flow.first_short < unknown.first {
+                        true -> {
+                            unknown.first = flow.first_short;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        flow_index >= total || flow_index >= 4096 -> {},
+        _ -> count(unknown, work, total, flow_index + 1)
+    }
+}
+
+public machine finish(
+    history: @|rows|::History,
+    work: @|quic|::Workspace
+) -> i32
+    reaches |io|::StandardOutput
+{
+    mutable empty: [|trace|::Workspace; 0];
+    mutable line: |out|::Line;
+    mutable unknown: Unknown;
+    count(@mutable unknown, work, history.flows.count, 0);
+    mutable limits: |phases|::Limits;
+    let ok: bool8 = match work.latency {
+        true -> |quic_latency|::write(history, work, @mutable line, @mutable limits),
+        false -> selected(@mutable line, @history.answers, work, 0)
+    };
+    |out|::begin(@mutable line, "dns_quic_summary");
+    |out|::attribute(@mutable line, "port", work.port as u64);
+    |rows|::counters(history, @mutable line, @empty[..]);
+    |headers|::summary(@mutable line, @work.tally);
+    |out|::attribute(@mutable line, "short_only_flows", unknown.flows);
+    |fields|::packet(@mutable line, "first_short_only", unknown.first);
+    |fields|::packet(@mutable line, "first_conflict", work.first_conflict);
+    |fields|::packet(@mutable line, "first_ambiguous", work.first_ambiguous);
+    |fields|::packet(@mutable line, "first_unmatched", work.first_unmatched);
+    |out|::text(@mutable line, "}\n");
+    let result: i32 = |rows|::outcome(history, @empty[..], ok && |out|::write_line(@line));
+    transition {
+        result == 0 && (work.tally.limits != 0 || limits.hit) -> 4,
+        _ -> result
+    }
+}
+
+machine selected(
+    line: @mutable |out|::Line,
+    table: @|answers|::Table,
+    work: @|quic|::Workspace,
+    number: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    terminates by 32768u64 -| number
+{
+    let ok: bool8 = match {
+        number >= work.tally.quic.connections -> true,
+        number >= 32768 -> false,
+        work.rows[number].matches == 0 -> true,
+        _ -> {
+            let row: @|attempts|::Row = @work.rows[number];
+            let snapshot: @|quic|::Snapshot = @work.dns[number];
+            |attempts|::begin(line, row, true);
+            |out|::text(line, ",\"evidence\":\"");
+            |out|::text(line, status(|flight|::status(@snapshot.flight)));
+            |out|::text(line, "\",\"evidence_packets\":[");
+            packets(line, @snapshot.flight, 0);
+            |out|::text(line, "]");
+            |fields|::packet(line, "disputed_packet", snapshot.flight.disputed);
+            |out|::attribute(line, "udp.dst_port", work.port as u64);
+            |out|::text(line, ",\"dns\":{\"basis\":\"address\"");
+            let evidence: bool8 = |rows|::dns_snapshot(line, table, row.summary.initial.packet, snapshot.opening, @snapshot.finding, true);
+            let delay: |histogram|::Sample = |quic_latency|::total_delay(table, snapshot, row.summary.response);
+            match delay.packet != 0 {
+                true -> |out|::quoted(line, "query_to_response_ticks", delay.ticks),
+                false -> |fields|::missing(line, "query_to_response_ticks")
+            };
+            |out|::text(line, "}}\n");
+            evidence && |out|::write_line(line)
+        }
+    };
+    transition {
+        !ok || number >= work.tally.quic.connections || number >= 32768 -> ok,
+        _ -> selected(line, table, work, number + 1)
+    }
+}
+
+machine status(
+    value: |flight|::Status
+) -> @[u8] {
+    transition value {
+        |flight|::Status::Missing -> "missing",
+        |flight|::Status::Retry -> "retry",
+        |flight|::Status::Complete -> "complete",
+        |flight|::Status::Disputed -> "disputed",
+        |flight|::Status::Limit -> "limit"
+    }
+}
+
+machine packets(
+    line: @mutable |out|::Line,
+    retained: @|flight|::Flight,
+    packet_index: u64
+)
+    terminates by |flight|::CAPACITY -| packet_index
+{
+    match packet_index < retained.count && packet_index < |flight|::CAPACITY {
+        true -> {
+            match packet_index != 0 {
+                true -> |out|::text(line, ","),
+                false -> {}
+            };
+            |out|::number(line, retained.packets[packet_index]);
+        },
+        false -> {}
+    };
+    transition {
+        packet_index >= retained.count || packet_index >= |flight|::CAPACITY -> {},
+        _ -> packets(line, retained, packet_index + 1)
+    }
+}

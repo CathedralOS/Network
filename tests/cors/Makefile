@@ -4,11 +4,11 @@ OMEGA ?= omega
 NGINX_BIN ?= nginx
 BROTLI ?= brotli
 PIGZ ?= pigz
-STREAM_FILES := refresh.conf,refresh.txt,refresh-maps.conf,follow.conf,follow.txt,range-maps.conf,ranges.conf,ranges.txt,put.conf,put-peer.conf,put.txt,stream.conf,stream-maps.conf,stream.txt,events.conf,events.txt,permits.conf,permits.txt
+STREAM_FILES := styles.conf,style-maps.conf,styles.txt,refresh.conf,refresh.txt,refresh-maps.conf,follow.conf,follow.txt,range-maps.conf,ranges.conf,ranges.txt,put.conf,put-peer.conf,put.txt,stream.conf,stream-maps.conf,stream.txt,events.conf,events.txt,permits.conf,permits.txt
 
 # Expand the common fixture transcripts for each negotiated protocol.
 define compare_streams
-for suite in stream events permits put ranges follow refresh; do \
+for suite in stream events permits put ranges follow refresh styles; do \
   log=$$suite; if [[ $$suite == stream ]]; then log=streaming; fi; \
   sed -e 's|VERSION|HTTP/$(1)|g' -e 's/PORT/30571/g' -e 's/SOURCE/$(2)/g' "$$suite.txt" > expected-"$$suite".log; \
   if [[ "$(1)" == 2.0 ]]; then \
@@ -22,6 +22,10 @@ endef
 
 # Keep the same independent coded entities across all three transports.
 define representations
+mkdir -p public/conditional; printf 'main{color:blue}' >public/conditional/static; touch -d @1735689600 public/conditional/static; \
+mkdir -p public/sheets; \
+for sheet in cached expired private star cookie age hidden wild type; do printf 'main{color:blue}' | gzip -nc > public/sheets/$$sheet; done; \
+printf 'main{color:lime}' | gzip -nc > public/sheets/bad; \
 mkdir -p public/refresh public/follow public/stream public/events public/permits public/ranges; \
 printf public > public/refresh/static; touch -d @1735689600 public/refresh/static; \
 printf public | gzip -nc > public/follow/final; cp public/follow/final public/follow/private; \
@@ -53,7 +57,7 @@ check: fetch
 	  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=fixture.test -addext subjectAltName=IP:127.0.0.1,DNS:fixture.test,DNS:xn--bcher-kva.fixture.test,DNS:next.fixture.test -keyout peer.key -out peer.pem; \
 	  $(NGINX_BIN) -p "$$PWD/" -c peer.conf -e stderr & peer=$$!; \
 	  sleep .3; kill -0 "$$peer"; code=0; HTTPS_PROXY=http://127.0.0.1:30572 ALL_PROXY=http://127.0.0.1:30572 NO_PROXY= G_DEBUG=fatal-warnings timeout 30 $(TRACE) ../cors "$$PWD/peer.pem" </dev/null || code=$$?; \
-	  if [[ $$code != 0 ]]; then cat observed.log pinned.log put.log streaming.log events.log permits.log ranges.log follow.log refresh.log; exit "$$code"; fi; \
+	  if [[ $$code != 0 ]]; then cat observed.log pinned.log put.log streaming.log events.log permits.log ranges.log follow.log refresh.log styles.log; exit "$$code"; fi; \
 	  diff -u expected.txt observed.log; diff -u pinned.txt pinned.log; \
 	  $(call compare_streams,2.0,30571)
 
@@ -61,13 +65,13 @@ check: fetch
 trace: TRACE = strace -f -qq -e trace=connect,close,sendto,sendmsg,sendmmsg -o ../connect.log
 trace: check
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/live-cors/connect.log
-	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/live-cors/connect.log)" = 415
+	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/live-cors/connect.log)" = 533
 	test "$$(grep -c 'sin_port=htons(30570).*inet_addr("127.0.0.1")' build/live-cors/connect.log)" = 14
-	test "$$(grep -c 'sin_port=htons(30571).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 199
+	test "$$(grep -c 'sin_port=htons(30571).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 258
 	test "$$(grep -c 'sin_port=htons(30571).*inet_addr("127.0.0.3")' build/live-cors/connect.log)" = 8
-	test "$$(grep -c 'sin_port=htons(30573).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 186
+	test "$$(grep -c 'sin_port=htons(30573).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 245
 	test "$$(grep -c 'sin_port=htons(30573).*inet_addr("127.0.0.3")' build/live-cors/connect.log)" = 8
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 415) }' build/live-cors/connect.log
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 533) }' build/live-cors/connect.log
 
 .PHONY: quic
 quic:
@@ -84,12 +88,12 @@ quic:
 	  openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -days 1 -extfile san -out peer.pem; \
 	  $(NGINX_BIN) -p "$$PWD/" -c quic.conf -e stderr & peer=$$!; \
 	  sleep .3; kill -0 "$$peer"; code=0; timeout 30 strace -f -qq -e trace=connect,bind,close,sendto,sendmsg,sendmmsg -o ../connect.log ../quic_cors "$$PWD/ca.pem" </dev/null || code=$$?; \
-	  if [[ $$code != 0 ]]; then cat observed.log put.log streaming.log events.log permits.log ranges.log follow.log refresh.log; exit "$$code"; fi; diff -u quic.txt observed.log; \
+	  if [[ $$code != 0 ]]; then cat observed.log put.log streaming.log events.log permits.log ranges.log follow.log refresh.log styles.log; exit "$$code"; fi; diff -u quic.txt observed.log; \
 	  $(call compare_streams,3.0,30570)
 	! grep -E 'connect\(.*sa_family=AF_INET' build/quic-cors/connect.log
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/quic-cors/connect.log | grep -Ev 'sin_port=htons\(30570\).*inet_addr\("127.0.0.1"\)|sin_port=htons\(30571\).*inet_addr\("127.0.0.[23]"\)'
-	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/quic-cors/connect.log)" = 218
-	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 218) }' build/quic-cors/connect.log
+	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/quic-cors/connect.log)" = 277
+	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 277) }' build/quic-cors/connect.log
 
 # Isolate the pure Fetch corpus from the two live provider profiles.
 fetch:

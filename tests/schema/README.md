@@ -83,7 +83,12 @@ ACK, window and payload length on 169 segments. The fixture also tests
 a filtered recovery, an exhausted flow table and truncation across a
 batch boundary. See [reader requirements](../../tools/inspect/guides/protobuf.md#tcp-segments).
 
-The expert mode round trip includes all eight findings on seven packets
+The two Linux idle traces also round trip through the expert report.
+Each keeps eight probes, eight replies and their sequence links and
+capture delays. The [independent test](../differential/tcp-idle.mk)
+compares those links and times against raw TShark fields.
+
+The repeat trace in expert mode includes all eight findings on seven packets
 and checks the exact code and severity for each. A second selection
 matches six segments with no findings. Both must retain a summary.
 
@@ -115,6 +120,27 @@ numbers through filtering, checks a no-match query and requires a
 partial report and exit 4 at capacity one. The [scale test](conversations.mk)
 runs with `make -f tests/schema/conversations.mk scale` and compares
 every exported reply with TShark after independent protobuf decoding.
+
+## Transfer reports
+
+[Transfer tests](transfers.omg) check 70 IDs on 14 records, four HTTP/3
+stream phases and eight [handoff](../../hosted/http3/handoff.omg)
+phases. Use separate enums for stream and handoff progress. Treat
+both local port fields as private by default.
+The [HTTP timing fields](../../hosted/http/streaming/timing.omg)
+use provider timestamps. The [QUIC report](../../hosted/http3/timing.omg)
+uses elapsed microseconds per batch. Do not combine raw clock origins.
+In the scheduled HTTP Progress record, field 1 retains the public name
+`index` and identifies the job. Project it as `job_index` in an external
+schema if desired. Only serialize initialized lengths and approved
+header data. Redact or omit sensitive redirect URLs and media parameters.
+Results with HTTP status and transport outcome retain their original
+numeric values. The field IDs label the members, not their values.
+
+The pinned compiler needs the defining records for field inspection.
+The ordinary client continues to use the re-exports in `fetch.omg`.
+Omega [#30438](https://github.com/CathedralOS/Omega/pull/30438) adds
+reflection through the transparent aliases.
 
 ## Describe a route
 

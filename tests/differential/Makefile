@@ -301,6 +301,7 @@ include tests/differential/clock.mk
 compare: clocks
 
 include tests/differential/events.mk
+include tests/differential/resp/check.mk
 include tests/differential/latency.mk
 .PHONY: event-fields
 compare: event-fields
@@ -308,6 +309,7 @@ event-fields:
 	$(MAKE) -s -f tests/differential/event-fields.mk check
 include tests/differential/tcp-analysis.mk
 include tests/differential/tcp-links.mk
+include tests/differential/tcp-idle.mk
 include tests/differential/tcp-coverage.mk
 include tests/differential/event-intervals.mk
 include tests/differential/measures.mk

@@ -1,5 +1,5 @@
-use views/joins/tls.omg;
-use views/joins/tls_report.omg;
+use views/joins/trace.omg as observation;
+use views/joins/service_report.omg;
 use views/protobuf/joins.omg as binary;
 // Each TCP flow owns an immutable DNS snapshot from its first packet
 // and an evolving handshake. A later answer can never rewrite the join.
@@ -30,9 +30,9 @@ public data History {
 }
 
 public machine finish(
-    history: @mutable History,
+    history: @History,
     protobuf: bool8,
-    services: @[|tls|::Workspace]
+    services: @[|observation|::Workspace]
 ) -> i32
     reaches |io|::StandardOutput
 {
@@ -49,6 +49,14 @@ public machine finish(
             ),
         false -> summary(history, @mutable line, services)
     };
+    outcome(history, services, written)
+}
+
+public machine outcome(
+    history: @History,
+    services: @[|observation|::Workspace],
+    written: bool8
+) -> i32 {
     transition {
         !written -> 6,
         services.length == 1 && services[0].limited != 0 -> 4,
@@ -57,18 +65,29 @@ public machine finish(
     }
 }
 
-machine summary(
+public machine summary(
     history: @History,
     line: @mutable |out|::Line,
-    services: @[|tls|::Workspace]
+    services: @[|observation|::Workspace]
 ) -> bool8
     reaches |io|::StandardOutput
 {
     |out|::begin(line, "join_summary");
+    counters(history, line, services);
+    |out|::text(line, "}\n");
+    |out|::write_line(line)
+}
+
+public machine counters(
+    history: @History,
+    line: @mutable |out|::Line,
+    services: @[|observation|::Workspace]
+) {
     |out|::attribute(line, "selected", history.selected);
-    match services.length == 1 {
-        true -> |out|::attribute(line, "tls_limited", services[0].limited),
-        false -> {}
+    match {
+        services.length == 1 && services[0].http -> |out|::attribute(line, "http_limited", services[0].limited),
+        services.length == 1 -> |out|::attribute(line, "tls_limited", services[0].limited),
+        _ -> {}
     };
     |out|::attribute(line, "queries", history.answers.queries);
     |out|::attribute(line, "responses", history.answers.responses);
@@ -80,15 +99,13 @@ machine summary(
     |out|::attribute(line, "omitted_dns", history.answers.omitted);
     |out|::attribute(line, "omitted_references", history.omitted_references);
     |out|::attribute(line, "untracked_packets", history.flows.limited);
-    |out|::text(line, "}\n");
-    |out|::write_line(line)
 }
 
 machine rows(
-    history: @mutable History,
+    history: @History,
     line: @mutable |out|::Line,
     protobuf: bool8,
-    services: @[|tls|::Workspace],
+    services: @[|observation|::Workspace],
     flow_index: u64
 ) -> bool8
     reaches |io|::StandardOutput
@@ -98,9 +115,6 @@ machine rows(
         true -> {
             let row: @Row = @history.tcp[flow_index];
             let flow: |conversations|::Conversation = history.flows.entries[flow_index];
-            history.selected = history.selected +| 1;
-            let rejected: u64 = row.finding.expired +| row.finding.incomplete;
-            history.omitted_references = history.omitted_references +| (row.finding.candidates -| 8) +| (rejected -| 8);
             match protobuf {
                 true -> |binary|::connection(line, @flow, @row.timing, @row.finding),
                 false -> {
@@ -111,28 +125,14 @@ machine rows(
                     |out|::attribute(line, "vlan_stack", flow.vlan_stack);
                     |out|::attribute(line, "device_index", flow.device_index as u64);
                     |out|::attribute(line, "tcp.dst_port", flow.b.port as u64);
-                    |out|::text(line, ",\"status\":\"");
-                    |out|::text(line, status(row.finding.status));
-                    |out|::text(line, "\"");
-                    |out|::attribute(line, "candidates", row.finding.candidates);
-                    |out|::attribute(line, "expired", row.finding.expired);
-                    |out|::attribute(line, "incomplete", row.finding.incomplete);
-                    match row.finding.limited {
-                        true -> |out|::text(line, ",\"limited\":true"),
-                        false -> {}
-                    };
-                    |out|::text(line, ",\"live\":[");
-                    let live_ok: bool8 = references(line, false, flow.first, @history.answers, row.opening, @row.finding.live, row.finding.candidates, 0);
-                    |out|::text(line, "],\"rejected\":[");
-                    let rejected_ok: bool8 = references(line, false, flow.first, @history.answers, row.opening, @row.finding.rejected, rejected, 0);
-                    |out|::text(line, "]");
+                    let dns_ok: bool8 = dns_snapshot(line, @history.answers, flow.first, row.opening, @row.finding, false);
                     |evidence|::append(line, @row.timing, flow);
                     match services.length == 1 {
-                        true -> |tls_report|::append(line, @services[0], flow_index, row.finding.status),
+                        true -> |service_report|::append(line, @services[0], flow_index, row.finding.status),
                         false -> {}
                     };
                     |out|::text(line, "}\n");
-                    live_ok && rejected_ok && |out|::write_line(line)
+                    dns_ok && |out|::write_line(line)
                 }
             }
         },
@@ -158,9 +158,10 @@ machine links(
         true -> {
             let row: @Row = @history.tcp[flow_index];
             let first: u64 = history.flows.entries[flow_index].first;
-            references(line, true, first, @history.answers, row.opening, @row.finding.live, row.finding.candidates, 0) && references(
+            references(line, true, false, first, @history.answers, row.opening, @row.finding.live, row.finding.candidates, 0) && references(
                 line,
                 true,
+                false,
                 first,
                 @history.answers,
                 row.opening,
@@ -177,9 +178,39 @@ machine links(
     }
 }
 
+public machine dns_snapshot(
+    line: @mutable |out|::Line,
+    table: @|answers|::Table,
+    first: u64,
+    opening: |record|::Record,
+    finding: @|connect|::Finding,
+    quic: bool8
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let rejected: u64 = finding.expired +| finding.incomplete;
+    |out|::text(line, ",\"status\":\"");
+    |out|::text(line, status(finding.status));
+    |out|::text(line, "\"");
+    |out|::attribute(line, "candidates", finding.candidates);
+    |out|::attribute(line, "expired", finding.expired);
+    |out|::attribute(line, "incomplete", finding.incomplete);
+    match finding.limited {
+        true -> |out|::text(line, ",\"limited\":true"),
+        false -> {}
+    };
+    |out|::text(line, ",\"live\":[");
+    let live_ok: bool8 = references(line, false, quic, first, table, opening, @finding.live, finding.candidates, 0);
+    |out|::text(line, "],\"rejected\":[");
+    let rejected_ok: bool8 = references(line, false, quic, first, table, opening, @finding.rejected, rejected, 0);
+    |out|::text(line, "]");
+    live_ok && rejected_ok
+}
+
 machine references(
     line: @mutable |out|::Line,
     protobuf: bool8,
+    quic: bool8,
     first: u64,
     table: @|answers|::Table,
     opening: |record|::Record,
@@ -205,7 +236,7 @@ machine references(
                                 true -> |out|::text(line, ","),
                                 false -> {}
                             };
-                            reference(line, @observation);
+                            reference(line, @observation, quic);
                             true
                         }
                     }
@@ -216,13 +247,14 @@ machine references(
     };
     transition {
         !ok || reference_index >= count || reference_index >= 8 -> ok,
-        _ -> references(line, protobuf, first, table, opening, items, count, reference_index + 1)
+        _ -> references(line, protobuf, quic, first, table, opening, items, count, reference_index + 1)
     }
 }
 
 machine reference(
     line: @mutable |out|::Line,
-    reply: @|link|::Evidence
+    reply: @|link|::Evidence,
+    quic: bool8
 ) {
     |out|::text(line, "{\"reason\":\"");
     |out|::text(line, explain(reply.reason));
@@ -242,9 +274,13 @@ machine reference(
         true -> |out|::quoted(line, "dns_delay_ticks", reply.dns_delay_ticks),
         false -> |out|::text(line, ",\"dns_delay_ticks\":null")
     };
+    let gap: @[u8] = match quic {
+        true -> "reply_to_initial_ticks",
+        false -> "reply_to_syn_ticks"
+    };
     match reply.comparable {
-        true -> |out|::quoted(line, "reply_to_syn_ticks", reply.reply_to_syn_ticks),
-        false -> |out|::text(line, ",\"reply_to_syn_ticks\":null")
+        true -> |out|::quoted(line, gap, reply.reply_to_syn_ticks),
+        false -> |service_report|::missing(line, gap)
     };
     |out|::text(line, "}");
 }

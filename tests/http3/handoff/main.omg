@@ -1,0 +1,193 @@
+use {network_http3}/handoff.omg;
+use {network_http3}/fetch.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+
+const SITE: [u8; 26] = "https://fixture.test:35441";
+const IP: [u8; 4] = [127, 0, 0, 1];
+const IPV6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+data Scenario [copy] {
+    # 1 case Success;
+    # 2 case Lost;
+    # 3 case Denied;
+    # 4 case Limit;
+    # 5 case Invalid;
+    # 6 case During;
+    # 7 case Silent;
+    # 8 case Short;
+}
+
+machine main()
+    blocks?
+{
+    mutable file: [u8; 4096];
+    mutable mode: [u8; 8];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1, @mutable file[..]);
+    let selected: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2, @mutable mode[..]);
+    let scenario: Scenario = match selected {
+        |args|::ArgumentRead::Ok { length } ->
+            match {
+                @mode[..1] != "4" && @mode[..1] != "6" -> Scenario::Invalid,
+                length == 3 && @mode[1..3] == "ok" -> Scenario::Success,
+                length == 5 && @mode[1..5] == "loss" -> Scenario::Lost,
+                length == 5 && @mode[1..5] == "deny" -> Scenario::Denied,
+                length == 6 && @mode[1..6] == "limit" -> Scenario::Limit,
+                length == 7 && @mode[1..7] == "during" -> Scenario::During,
+                length == 7 && @mode[1..7] == "silent" -> Scenario::Silent,
+                length == 6 && @mode[1..6] == "short" -> Scenario::Short,
+                _ -> Scenario::Invalid
+            },
+        _ -> Scenario::Invalid
+    };
+    let alternate: [u8; 4] = [127, 0, 0, 2];
+    let code: i32 = match arg {
+        |args|::ArgumentRead::Ok { length } ->
+            match {
+                scenario == Scenario::Invalid || length == 0 || length >= 4096 -> 2,
+                @mode[..1] == "6" -> blocks? test(@file[..length], @IPV6[..], @IPV6[..], scenario),
+                scenario == Scenario::Lost || scenario == Scenario::Silent -> blocks? test(@file[..length], @IP[..], @IP[..], scenario),
+                _ -> blocks? test(@file[..length], @IP[..], @alternate[..], scenario)
+            },
+        _ -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+machine request(
+    job: @mutable |fetch|::Request,
+    url: @[u8],
+    capacity: u64
+) {
+    _ = |slice|::copy_bytes_range(url, @mutable job.url[..], 0, 0, url.length);
+    job.length = url.length;
+    job.capacity = capacity;
+}
+
+machine test(
+    ca: @[u8],
+    source: @[u8],
+    replacement: @[u8],
+    scenario: Scenario
+) -> i32
+    blocks?
+{
+    mutable jobs: [|fetch|::Request; 2];
+    request(@mutable jobs[0], "https://fixture.test:35441/index.html", 64);
+    request(@mutable jobs[1], "https://wrong.test:35441/end", 64);
+    mutable output: [u8; 32840];
+    let denied: |handoff|::Result = blocks? |handoff|::exchange(@SITE[..], @jobs[..], source, replacement, source, ca, 5000, @mutable output[..]);
+    request(@mutable jobs[1], "https://fixture.test:35441/end", 32776);
+    let invalid: |handoff|::Result = blocks? |handoff|::exchange(@SITE[..], @jobs[..], source, "", source, ca, 5000, @mutable output[..]);
+    let deadline: u32 = match scenario == Scenario::Lost {
+        true -> 800,
+        false -> 5000
+    };
+    match scenario == Scenario::Limit {
+        true -> {
+            jobs[1].capacity = 3;
+        },
+        false -> {}
+    };
+    let migrating: bool8 = scenario == Scenario::During || scenario == Scenario::Silent || scenario == Scenario::Short;
+    let checked: i32 = match migrating {
+        true -> blocks? transfer(@mutable jobs[..], ca, source, replacement, scenario),
+        false -> 0
+    };
+    let reply: |handoff|::Result = match migrating {
+        true -> |handoff|::Result { .. },
+        false -> blocks? |handoff|::exchange(@SITE[..], @jobs[..], source, replacement, source, ca, deadline, @mutable output[..])
+    };
+    let initial: bool8 = reply.first.outcome == |fetch|::OK && reply.first.status == 200 && reply.original_port > 0;
+    let complete: bool8 = initial && reply.first.length == 18 && @output[..18] == "<h1>Cathedral</h1>";
+    let correct: bool8 = pattern(@output[64..32832], 0);
+    let distinct: bool8 = reply.replacement_port != 0 && (source.length == 4 && scenario != Scenario::Lost || reply.original_port != reply.replacement_port);
+    transition {
+        denied.outcome != |fetch|::REFUSED || invalid.outcome != |fetch|::REFUSED || denied.original_port != 0 || invalid.original_port != 0 -> 3,
+        migrating -> checked,
+        scenario == Scenario::Denied && initial && reply.phase in |handoff|::Phase::Permission && reply.outcome == |fetch|::REFUSED && reply.replacement_port == 0 && reply.second.outcome == 0 ->
+            0,
+        scenario == Scenario::Lost && complete && distinct && reply.phase in |handoff|::Phase::Validation && (reply.outcome == |fetch|::FAILED || reply.outcome == |fetch|::TIMED_OUT) && reply.second.outcome == 0 ->
+            0,
+        scenario == Scenario::Limit && complete && distinct && reply.phase in |handoff|::Phase::Resumed && reply.outcome == |fetch|::LIMIT -> 0,
+        reply.phase in |handoff|::Phase::Initial -> 10 + (reply.outcome as i32),
+        reply.phase in |handoff|::Phase::Confirmation -> 20 + (reply.outcome as i32),
+        reply.phase in |handoff|::Phase::Validation -> 30 + (reply.outcome as i32),
+        reply.phase in |handoff|::Phase::Resumed -> 40 + (reply.outcome as i32),
+        reply.outcome != |fetch|::OK -> 50 + (reply.outcome as i32),
+        scenario != Scenario::Success || !complete || !distinct || !(reply.phase in |handoff|::Phase::Complete) -> 60,
+        reply.second.status != 200 || reply.second.length != 32776 || reply.second.outcome != |fetch|::OK || @output[32832..32840] != "finished" || !correct ->
+            61,
+        _ -> 0
+    }
+}
+
+machine pattern(
+    body: @[u8],
+    byte_index: u64
+) -> bool8
+    requires byte_index <= body.length
+    terminates by body.length - byte_index
+{
+    transition {
+        byte_index >= body.length -> true,
+        body[byte_index] != (byte_index % 251) as u8 -> false,
+        _ -> pattern(body, byte_index + 1)
+    }
+}
+
+machine transfer(
+    jobs: @mutable [|fetch|::Request],
+    ca: @[u8],
+    source: @[u8],
+    replacement: @[u8],
+    scenario: Scenario
+) -> i32
+    blocks?
+    requires jobs.length == 2
+{
+    mutable output: [u8; 1048648];
+    request(@mutable jobs[1], "https://fixture.test:35441/file", 1048584);
+    let none: |handoff|::Transfer = blocks? |handoff|::during_response(@SITE[..], jobs, source, replacement, source, ca, 5000, 0, @mutable output[..]);
+    let beyond: |handoff|::Transfer = blocks? |handoff|::during_response(@SITE[..], jobs, source, replacement, source, ca, 5000, 1048584, @mutable output[..]);
+    match scenario == Scenario::Short {
+        true -> request(@mutable jobs[1], "https://fixture.test:35441/end", 1048584),
+        false -> {}
+    };
+    let deadline: u32 = match scenario == Scenario::Silent {
+        true -> 1300,
+        false -> 7000
+    };
+    let transfer: |handoff|::Transfer = blocks? |handoff|::during_response(
+        @SITE[..],
+        jobs,
+        source,
+        replacement,
+        source,
+        ca,
+        deadline,
+        65536,
+        @mutable output[..]
+    );
+    let reply: |handoff|::Result = transfer.result;
+    let prefix: u64 = transfer.bytes_before_probe;
+    let bytes_ok: bool8 = scenario != Scenario::During || pattern(@output[64..1048640], 0);
+    transition {
+        none.result.outcome != |fetch|::REFUSED || beyond.result.outcome != |fetch|::REFUSED || none.result.original_port != 0 || beyond.result.original_port != 0 ->
+            70,
+        reply.first.status != 200 || reply.first.length != 18 || @output[..18] != "<h1>Cathedral</h1>" || reply.first.outcome != |fetch|::OK -> 71,
+        scenario == Scenario::Short && reply.outcome == |fetch|::REFUSED && reply.phase == |handoff|::Phase::Initial && prefix == 32776 && reply.replacement_port == 0 && reply.second.outcome == 0 ->
+            0,
+        prefix < 65536 || prefix >= 1048584 || reply.second.status != 200 -> 72,
+        reply.replacement_port == 0 || (source.length == 16 && reply.replacement_port == reply.original_port) -> 73,
+        scenario == Scenario::Silent && reply.phase == |handoff|::Phase::Validation && (reply.outcome == |fetch|::FAILED || reply.outcome == |fetch|::TIMED_OUT) && reply.second.outcome == 0 ->
+            0,
+        reply.phase == |handoff|::Phase::Validation -> 80 + (reply.outcome as i32),
+        reply.phase == |handoff|::Phase::Resumed -> 90 + (reply.outcome as i32),
+        scenario != Scenario::During || reply.outcome != |fetch|::OK || reply.phase != |handoff|::Phase::Complete || reply.second.outcome != |fetch|::OK || reply.second.length != 1048584 ->
+            100,
+        @output[1048640..1048648] != "finished" || !bytes_ok -> 101,
+        _ -> 0
+    }
+}

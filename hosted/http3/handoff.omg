@@ -1,0 +1,237 @@
+// Two explicitly granted anonymous GETs on one authenticated connection.
+// Neither request is replayed. See exchange and during_response for path policy.
+use {system}/network/network.omg as net;
+use {system}/random/random.omg;
+use addresses.omg;
+use deadlines.omg;
+use admission.omg;
+use model.omg;
+use transport.omg;
+use validation.omg;
+use continuation.omg;
+
+public data Phase [copy] {
+    # 1 case Admission;
+    # 2 case Opening;
+    # 3 case Initial;
+    # 4 case Confirmation;
+    # 5 case Validation;
+    # 6 case Resumed;
+    # 7 case Complete;
+    # 8 case Permission;
+}
+
+public data Result [copy] {
+    # 1 outcome: u8;
+    # 2 phase: Phase;
+    # 3 first: |model|::Response;
+    # 4 second: |model|::Response;
+    # 5 original_port: u16;
+    # 6 replacement_port: u16;
+}
+
+public data Transfer [copy] {
+    # 1 result: Result;
+    # 2 bytes_before_probe: u64;
+}
+
+// Send the second GET only after the replacement path validates.
+public machine exchange(
+    origin: @[u8],
+    jobs: @[|model|::Request],
+    source: @[u8],
+    replacement: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    body: @mutable [u8]
+) -> Result
+    blocks?
+{
+    mutable prefix_bytes: u64;
+    blocks? perform(origin, jobs, source, replacement, peer, ca, timeout_ms, body, 0, @mutable prefix_bytes)
+}
+
+// Authorize the second GET on the original path. Change paths while
+// its response is in progress. Refuse a completed or too-short stream.
+public machine during_response(
+    origin: @[u8],
+    jobs: @[|model|::Request],
+    source: @[u8],
+    replacement: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    minimum: u64,
+    body: @mutable [u8]
+) -> Transfer
+    blocks?
+{
+    mutable prefix_bytes: u64;
+    let result: Result = match minimum > 0 {
+        true -> blocks? perform(origin, jobs, source, replacement, peer, ca, timeout_ms, body, minimum, @mutable prefix_bytes),
+        false -> Result { outcome: |model|::REFUSED, phase: Phase::Admission, .. }
+    };
+    Transfer { result: result, bytes_before_probe: prefix_bytes }
+}
+
+machine perform(
+    origin: @[u8],
+    jobs: @[|model|::Request],
+    source: @[u8],
+    replacement: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    body: @mutable [u8],
+    minimum: u64,
+    prefix_bytes: @mutable u64
+) -> Result
+    blocks?
+{
+    let deadline: u64 = |deadlines|::now() +| (timeout_ms as u64);
+    mutable result: Result;
+    mutable connection: |model|::Connection;
+    mutable route: |model|::Handshake;
+    mutable identity: [u8; 16];
+    result.phase = Phase::Admission;
+    let valid: bool8 = jobs.length == 2 && (minimum == 0 || minimum < jobs[1].capacity) && body.length <= 16777216 && |addresses|::permitted(replacement, peer)
+        && |admission|::prepare(@mutable connection, origin, jobs, 0, body.length, 0, false) && |admission|::handshake(
+        @connection,
+        @mutable route,
+        source,
+        peer,
+        ca,
+        timeout_ms
+    );
+    connection.count = 1;
+    result.outcome = match {
+        !valid -> |model|::REFUSED,
+        !blocks? |random|::fill(@mutable identity[..]) -> |model|::FAILED,
+        |deadlines|::now() >= deadline -> |model|::TIMED_OUT,
+        _ -> {
+            result.phase = Phase::Opening;
+            match blocks? |net|::NetworkService::bind_datagram(route.local) {
+                |net|::DatagramSocketOutcome::Ok { socket } -> {
+                    mutable client: |net|::DatagramSocket = move socket;
+                    result.original_port = client.local.port;
+                    let code: u8 = match |transport|::open(@mutable connection, @client, @route, @identity, deadline) {
+                        true -> blocks? initial(@mutable connection, @mutable client, replacement, body, @mutable result, minimum, prefix_bytes),
+                        false -> |model|::FAILED
+                    };
+                    |transport|::discard(@mutable connection);
+                    blocks? close(move client, code)
+                },
+                _ -> |model|::FAILED
+            }
+        }
+    };
+    result
+}
+
+machine close(
+    socket: |net|::DatagramSocket,
+    code: u8
+) -> u8
+    blocks?
+{
+    let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(socket);
+    transition {
+        code != |model|::OK -> code,
+        !(closed in |net|::NetworkUnitOutcome::Ok) -> |model|::FAILED,
+        _ -> code
+    }
+}
+
+machine initial(
+    connection: @mutable |model|::Connection,
+    client: @mutable |net|::DatagramSocket,
+    replacement: @[u8],
+    body: @mutable [u8],
+    result: @mutable Result,
+    minimum: u64,
+    prefix_bytes: @mutable u64
+) -> u8
+    blocks?
+{
+    result.phase = Phase::Initial;
+    let first: u8 = blocks? |transport|::buffered(connection, client, body);
+    result.first = connection.streams[0].response;
+    result.phase = match first == |model|::OK {
+        true -> Phase::Confirmation,
+        false -> Phase::Initial
+    };
+    let confirmed: u8 = match {
+        first != |model|::OK -> first,
+        result.first.outcome != |model|::OK -> result.first.outcome,
+        !|validation|::permitted(connection.path.quic) -> {
+            result.phase = Phase::Permission;
+            |model|::REFUSED
+        },
+        _ -> blocks? |validation|::confirm(connection, client, 4096)
+    };
+    let prepared: u8 = match {
+        confirmed != |model|::OK || minimum == 0 -> confirmed,
+        _ -> {
+            result.phase = Phase::Initial;
+            |continuation|::prepare(connection);
+            let code: u8 = blocks? |continuation|::prefix(connection, client, body, minimum, 524288);
+            $prefix_bytes = connection.streams[0].response.length;
+            match code == |model|::OK {
+                true -> {
+                    result.second = connection.streams[0].response;
+                },
+                false -> {}
+            };
+            code
+        }
+    };
+    let outcome: u8 = match {
+        prepared != |model|::OK -> prepared,
+        |deadlines|::now() >= connection.deadline -> |model|::TIMED_OUT,
+        _ ->
+            match blocks? |net|::NetworkService::bind_datagram(|addresses|::route(replacement)) {
+                |net|::DatagramSocketOutcome::Ok { socket } -> {
+                    mutable next: |net|::DatagramSocket = move socket;
+                    result.replacement_port = next.local.port;
+                    result.phase = Phase::Validation;
+                    let checked: u8 = blocks? |validation|::check(@mutable connection.path, client, @mutable next, connection.deadline);
+                    let code: u8 = match checked == |model|::OK {
+                        true -> blocks? second(connection, @mutable next, body, result, minimum),
+                        false -> checked
+                    };
+                    blocks? close(move next, code)
+                },
+                _ -> |model|::FAILED
+            }
+    };
+    outcome
+}
+
+machine second(
+    connection: @mutable |model|::Connection,
+    client: @mutable |net|::DatagramSocket,
+    body: @mutable [u8],
+    result: @mutable Result,
+    minimum: u64
+) -> u8
+    blocks?
+{
+    result.phase = Phase::Resumed;
+    match minimum == 0 {
+        true -> |continuation|::prepare(connection),
+        false -> {}
+    };
+    let code: u8 = blocks? |transport|::buffered(connection, client, body);
+    result.second = connection.streams[0].response;
+    let outcome: u8 = match {
+        code != |model|::OK -> code,
+        result.second.outcome != |model|::OK -> result.second.outcome,
+        _ -> {
+            blocks? |transport|::finish(connection, client);
+            result.phase = Phase::Complete;
+            |model|::OK
+        }
+    };
+    outcome
+}

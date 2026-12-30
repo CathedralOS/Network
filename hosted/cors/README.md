@@ -15,6 +15,7 @@ owns the initiating origin and destination credentials.
 | Active page accepting decoded spans | [stream.get_from](stream.omg) or [quic_stream.get_from](quic_stream.omg) | Verify the direct route and [streaming limits](#streaming-anonymous-responses) |
 | Same anonymous read repeated by one browser | `stream.get_with_permit` or `quic_stream.get_with_permit` | Revalidate every grant before [reusing a preflight](#reuse-one-preflight) |
 | Streaming GET with exact redirect grants | [follow.get_from](follow.omg) or `follow.get_from_quic` | Authorize the [ordered HTTPS URLs](#follow-anonymous-get-redirects) |
+| One anonymous stylesheet | [stylesheet.get_from](stylesheet.omg) or `stylesheet.get_from_quic` | Bind [one trusted digest](#cache-one-anonymous-stylesheet) to an exact URL and peer |
 | One byte interval | [range.get_from](range.omg) or [range.get_from_quic](range.omg) | Bind the exact URL, [inclusive bounds and previous validator](#read-one-interval) |
 | Explicit binary PUT | [put.put_to](put.omg) or [put.put_to_quic](put.omg) | Check both grants and the [upload limit](#send-one-binary-put) before any contact |
 | Active HTTP/3 page | [quic.get_from](quic.omg) | Check the local address, pinned UDP destination and extended trust profile |
@@ -223,6 +224,128 @@ Intermediate tags are ignored. Changing a stored URL, peer grant or
 OPTIONS permission refuses the operation before the first GET and
 clears the entry. Revoke explicitly before changing routes.
 
+## Cache one anonymous stylesheet
+
+Use [stylesheet.omg](stylesheet.omg) when an application serves one
+versioned CSS asset from a separate HTTPS origin. Set credentials to
+`OMIT` on the active page. Authorize the canonical destination, path
+including query, numeric peer and trust file in a `stream.Grant` with
+`allow_options: false`. The requested address must equal the literal
+concatenation of destination and path. Bind a trusted 32-byte SHA-256
+pin independently of the document. Validate the complete list of links,
+their destinations and any page-provided integrity declarations before
+issuing a request.
+
+```omega
+mutable entry: |stylesheet|::Entry;
+mutable body: [u8; 65536];
+let request: |stylesheet|::Request = |stylesheet|::Request {
+    address: address, pin: pin, reload: reload
+};
+let result: |stylesheet|::Result = blocks? |stylesheet|::get_from::<verify>(
+    app, @grant, @request, limits, @mutable entry, @mutable body[..]
+);
+```
+
+Use `get_from_quic` with the authorized local address after the grant
+on HTTP/3. Both accept [stream limits](stream.omg) up to 65,536 encoded
+and decoded bytes. Allocate at least `limits.max_decoded` output bytes.
+The provider accepts only 200, exact Access-Control-Allow-Origin and
+a single `text/css` field without parameters. It verifies TLS and fully
+decodes the response before calling the trusted application checker
+`verify(pin, decoded)`. Supply a cryptographic comparison using your
+digest provider. Only use the leading `result.length` bytes on
+`result.outcome == browser.OK`. On error the output is unchanged and
+the cache entry is cleared.
+
+Keep the entry private to one browser. It holds at most one body.
+Every hit rechecks the active source, route, trust, partition, origin
+generation, URL, pin and digest. Call `stylesheet.revoke` before
+changing permissions or replacing a CA file in place. A fresh hit sets
+`result.fresh`. Cache-Control must explicitly supply max-age. Age, Date
+and transport time consume the 600-second maximum. Only Origin and
+Accept-Encoding can select variants. Responses with Set-Cookie,
+no-store, no-cache, unsupported Vary or invalid cache metadata get
+one use. Reload or expiry sends a new unconditional GET. There are no
+OPTIONS requests, validators or redirects.
+
+### Browser comparison
+
+Two independent Chromium 156.0.8078.79 runs with fresh profiles agreed
+on 18 link variants. For each run, serve a page at two loopback HTTPS
+ports and a stylesheet origin at a third. Set one host-only Secure cookie.
+Visit the first page twice, then switch page ports. For each link, use
+a distinct URL, max-age 600, Vary Origin and an exact sharing response.
+Measure requests, Origin, Cookie and a CSS height change from 3 to 17
+pixels. Use `crossorigin="anonymous"` and a valid SHA-256 pin by default.
+
+| Change | Chromium | Unconditional profile |
+| --- | --- | --- |
+| Repeat, then change page port | Two GETs without cookies | New owner needs a new entry |
+| Omit crossorigin and integrity | Sent the cookie | Unsupported |
+| Missing sharing, wrong media type or incorrect pin | Did not apply | Refused |
+| Gzip and pin the wire bytes | Did not apply | Compare only decoded bytes |
+| Change integrity on a fresh hit | Did not apply, no new GET | Require the approved pin on every link |
+| Vary * or no-store | Three GETs | Unconditional GET each time |
+| Wildcard sharing or redirect | Applied | Refused |
+| Stale, 304 without sharing metadata | Reused the shared 200 | Full GET required |
+
+### Revalidate a pinned stylesheet
+
+When the trusted owner authorizes OPTIONS for the same exact URL,
+select `revalidate_from` or `revalidate_from_quic` in
+[stylesheet.omg](stylesheet.omg). Set `grant.allow_options` to true.
+Keep a separate entry per grant and revoke it when withdrawing either
+the route or preflight permission. The unconditional entries continue
+to require `allow_options: false`.
+
+```omega
+let result: |stylesheet|::Result = blocks? |stylesheet|::revalidate_from::<verify>(
+    app, @grant, @request, limits, @mutable entry, @mutable body[..]
+);
+```
+
+The initial GET needs no preflight. A later fresh read still checks
+the digest. On reload or expiry, a retained strong, exposed ETag can
+trigger a conditional request. The entry must match the original pin,
+route, partition, origin generation, variant and trust. Recheck the
+stored digest before sending any validator. After ten minutes of
+staleness, start again with an unconditional GET.
+
+* An explicit If-None-Match requires a new CORS preflight before each
+  conditional GET. Both requests use the same total deadline. A refusal
+  clears the candidate and ends the read.
+* A 304 must authorize the exact source again and expose the identical
+  strong ETag. It cannot add a body, change Vary selectors or supply
+  conflicting media metadata. Verify the stored bytes before copying.
+  Require explicit usable max-age in the new response for fresh reuse.
+* A replacement 200 must still pass all sharing, type, size and digest
+  checks. A private no-store response or unusable variant cannot retain
+  the previous validator. Any failure revokes the entry. No failure
+  serves a stale body or triggers a retry.
+
+Two additional Chromium 156.0.8078.79 runs compared an anonymous link
+with a caller-controlled conditional fetch on separate HTTPS ports.
+Use an exact sharing response, exposed ETag, Vary Origin, max-age zero
+and a valid integrity token. Load the link twice. In a separate path,
+read the ETag with a credentials-omitted no-store fetch, then repeat
+with If-None-Match. Record OPTIONS, GET, response status, exposed tag,
+cookies and final CSS height.
+
+| Second response | Chromium link | Explicit Chromium fetch | Conditional profile |
+| --- | --- | --- | --- |
+| Exact 304 | Applied | 304 with exposed tag | Verify and reuse |
+| Missing sharing | Applied | Failed | Refuse |
+| Wildcard origin | Applied | 304 | Refuse |
+| Hidden or missing tag | Applied | 304 without readable tag | Refuse |
+| Changed tag or conflicting media | Applied | 304 | Refuse |
+| Preflight denies If-None-Match | No preflight | No second GET | No second GET |
+
+All eight variants omitted cookies. The [local peers](../../tests/cors/styles.conf)
+combine nginx conditional file service with controlled failures
+across HTTP/1.1, HTTP/2 and HTTP/3. Their [transcripts](../../tests/cors/styles.txt)
+also check validator removal on replacement.
+
 ## Read one interval
 
 [range.omg](range.omg) requests a single closed byte range from one
@@ -353,7 +476,7 @@ denied preflights, including a malformed allow-methods list on a GET. Exact-size
 body, and truncated, trailing and stacked encodings exercise the
 [shared decoder](../http/representation.omg). Direct typed requests
 also check method grants, family mismatch and invalid field lengths
-before contact. Socket traces check all 218 bindings and closes.
+before contact. Socket traces check all 238 bindings and closes.
 
 ## Privileged caller
 
@@ -454,5 +577,9 @@ unsupported variants, cancelled reads and invalid 304 responses.
 The [redirect cases](../../tests/cors/refresh_redirects.omg) include
 two intermediate ETags, a suppressed early response, a skipped URL,
 a changed grant, a cancelled validation and a forbidden origin change.
-The TCP trace checks 415 connections and closes, including a
+The [stylesheet checks](../../tests/cors/styles.omg) compare
+[20 requests](../../tests/cors/styles.txt) per protocol. The fixture
+compares the entire decoded stylesheet against a fixed expected body
+and checks an unmodified output sentinel on failures.
+The TCP trace checks 455 connections and closes, including a
 certificate-name failure before OPTIONS. The second target exercises HTTP/1.1, HTTP/2 and concurrent provider behavior.

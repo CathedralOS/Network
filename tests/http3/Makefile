@@ -2,12 +2,20 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 OMEGA ?= omega
 GTLSSERVER ?= gtlsserver
-.PHONY: check
+.PHONY: check peers
 check:
 	timeout 120 $(OMEGA) --check --verify tests/http3/build.omg </dev/null
 	timeout 120 $(OMEGA) build --build-dir build/http3 tests/http3/build.omg </dev/null
 	timeout 120 $(OMEGA) --check --verify tests/http3/shared/build.omg </dev/null
 	timeout 120 $(OMEGA) build --build-dir build/shared tests/http3/shared/build.omg </dev/null
+	$(MAKE) -f tests/http3/Makefile peers
+	$(MAKE) -f tests/http3/rebinding/Makefile
+	$(MAKE) -f tests/alt_svc/Makefile
+	$(MAKE) -f tests/http3_browser/Makefile
+	$(MAKE) -f tests/cors/Makefile quic
+	$(MAKE) -f tests/http3/websocket/Makefile
+
+peers:
 	@umask 077; d=$$(mktemp -d "$$PWD/build/http3/peer.XXXXXXXX"); peers=(); \
 	  cleanup() { for pid in "$${peers[@]}"; do kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; done; rm -rf "$$d"; }; \
 	  trap cleanup EXIT; cd "$$d"; mkdir public; \
@@ -49,7 +57,3 @@ check:
 	  awk -f ../../../tests/http3/upload.awk upload.log; \
 	  grep -E 'frm rx .*STOP_SENDING.*id=0x0 .*0x10c' peer.log >/dev/null; \
 	  grep -E 'frm rx .*STOP_SENDING.*id=0x8 .*0x10c' peer.log >/dev/null
-	$(MAKE) -f tests/http3/rebinding/Makefile
-	$(MAKE) -f tests/alt_svc/Makefile
-	$(MAKE) -f tests/http3_browser/Makefile
-	$(MAKE) -f tests/cors/Makefile quic

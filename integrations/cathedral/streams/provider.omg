@@ -1,6 +1,7 @@
 // One endpoint belongs to one authenticated channel and one socket owner.
 // Its policy and the next TCP initial sequence come from the provider.
 use wire.omg;
+use {network_tcp_window}/keepalive.omg;
 use exchange.omg;
 use {runtime}/kernel.omg;
 use {runtime}/ipc/main.omg as ipc;
@@ -52,6 +53,11 @@ public data Endpoint {
     channel: |ipc|::Channel;
     bound: |binding|::Binding;
     permit: Permit;
+    keepalive: |keepalive|::Policy;
+    tail_requested: bool8;
+    tail_checked: bool8;
+    tail_enabled: u64;
+    tail_skipped: u64;
     active: bool8;
     listener: |model|::Handle;
     datagrams: bool8;
@@ -173,6 +179,9 @@ machine reserve(
                 true -> {
                     endpoint.channel = channel;
                     endpoint.permit = permit;
+                    endpoint.keepalive = |keepalive|::Policy { .. };
+                    endpoint.tail_requested = false;
+                    endpoint.tail_checked = false;
                     endpoint.listener = listener;
                     endpoint.bound.caller = permit.owner;
                     endpoint.bound.listener = permit.listener;
@@ -238,6 +247,91 @@ machine authorized(
         && |grants|::allows(table.grants.slots[serve % 16], endpoint.permit.listener, serve, |channel|::SERVE)
 }
 
+// Only the trusted provider can select idle checks. Do it before the
+// first OPEN. The setting belongs to the grant, never to an IPC page.
+public machine set_keepalive(
+    endpoint: @mutable Endpoint,
+    table: @|broker|::Broker,
+    service: @mutable |model|::Service,
+    policy: |keepalive|::Policy,
+    now: u64
+) -> bool8 {
+    let allowed: bool8 = |keepalive|::valid(policy) && configurable(endpoint, table, service, now);
+    match allowed {
+        true -> {
+            endpoint.keepalive = policy;
+        },
+        false -> {}
+    };
+    allowed
+}
+
+machine configurable(
+    endpoint: @Endpoint,
+    table: @|broker|::Broker,
+    service: @mutable |model|::Service,
+    now: u64
+) -> bool8 {
+    let owner: u64 = endpoint.permit.owner;
+    now >= service.now && !endpoint.datagrams && endpoint.flow == 0 && endpoint.bound.flow == 0 && endpoint.attempts == 0 && authorized(endpoint, table, now)
+        && |sockets|::account(service, owner, now).owner == owner
+}
+
+// The provider chooses once for this TCP grant. An IPC client cannot
+// enable timers or select a peer. No timer survives retirement.
+public machine enable_tail_probe(
+    endpoint: @mutable Endpoint,
+    table: @|broker|::Broker,
+    service: @mutable |model|::Service,
+    now: u64
+) -> bool8 {
+    let allowed: bool8 = !endpoint.tail_requested && configurable(endpoint, table, service, now);
+    endpoint.tail_requested = endpoint.tail_requested || allowed;
+    allowed
+}
+
+// Wait for a writable stream, including a fully admitted listener
+// child. A peer that declines SACK can still use ordinary TCP recovery.
+machine prepare_write(
+    endpoint: @mutable Endpoint,
+    service: @mutable |model|::Service,
+    handle: |model|::Handle,
+    now: u64
+) {
+    let owner: u64 = endpoint.permit.owner;
+    match endpoint.tail_requested && !endpoint.tail_checked && |sockets|::ready(service, owner, handle, now).writable {
+        true -> {
+            endpoint.tail_checked = true;
+            match |sockets|::enable_tail_probe(service, owner, handle, now) {
+                true -> {
+                    endpoint.tail_enabled = endpoint.tail_enabled +| 1;
+                },
+                false -> {
+                    endpoint.tail_skipped = endpoint.tail_skipped +| 1;
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
+machine arm(
+    endpoint: @mutable Endpoint,
+    service: @mutable |model|::Service,
+    now: u64
+) {
+    let owner: u64 = endpoint.permit.owner;
+    let handle: |model|::Handle = endpoint.opened.handle;
+    let requested: bool8 = endpoint.keepalive.idle != 0 && (endpoint.opened.status in |model|::Status::OK);
+    match requested && !|sockets|::set_keepalive(service, owner, handle, endpoint.keepalive, now) {
+        true -> {
+            _ = |sockets|::cancel(service, owner, handle);
+            endpoint.opened = |model|::Opened { status: |model|::Status::Denied, .. };
+        },
+        false -> {}
+    };
+}
+
 // A control event follows Cathedral's binding dispatch. OPEN authorizes
 // one connection attempt. The first readiness query reports its outcome.
 public machine control_event(
@@ -274,6 +368,7 @@ public machine control_with_reset(
         op == |control|::OPEN && endpoint.flow == 0 && |binding|::active(table, @endpoint.bound) && (incoming || port <= 65535) && endpoint.attempts < endpoint.permit.connections -> {
             endpoint.peer_port = 0;
             endpoint.flow = endpoint.bound.flow;
+            endpoint.tail_checked = false;
             endpoint.number = 0;
             endpoint.attempts = endpoint.attempts +| 1;
             endpoint.opened = match incoming {
@@ -288,6 +383,7 @@ public machine control_with_reset(
                     |sockets|::open(service, endpoint.permit.owner, mode, route, sequence, now)
                 }
             };
+            arm(endpoint, service, now);
             true
         },
         op == |control|::CHECK -> endpoint.flow != 0 && endpoint.flow == endpoint.bound.flow && |binding|::active(table, @endpoint.bound),
@@ -323,7 +419,10 @@ machine perform(
     let end: u64 = |wire|::HEADER +| command.count;
     let result: |model|::Result = match {
         end < 12 || end > 1200 -> |model|::Result { status: |model|::Status::Invalid, .. },
-        |wire|::writing(command) -> |sockets|::write(service, owner, handle, @page.bytes[12..end], now),
+        |wire|::writing(command) -> {
+            prepare_write(endpoint, service, handle, now);
+            |sockets|::write(service, owner, handle, @page.bytes[12..end], now)
+        },
         |wire|::reading(command) -> {
             let result: |model|::Result = |sockets|::read(service, owner, handle, @mutable page.bytes[12..end], now);
             match |wire|::receiving(command) && (result.status in |model|::Status::TooSmall) && result.count > |wire|::LIMIT {
@@ -371,7 +470,8 @@ machine admit(
 ) {
     let child: |model|::Accepted = |sockets|::accept_for(service, endpoint.permit.listener, endpoint.listener, endpoint.permit.owner, now);
     endpoint.opened = |model|::Opened { status: child.status, handle: child.handle };
-    match child.status in |model|::Status::OK {
+    arm(endpoint, service, now);
+    match endpoint.opened.status in |model|::Status::OK {
         true -> {
             endpoint.accepted = endpoint.accepted +| 1;
             endpoint.peer_port = child.binding.remote_port;
