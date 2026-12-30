@@ -1,0 +1,121 @@
+use websocket/opening.omg;
+use websocket/application.omg as app;
+use websocket/input.omg;
+use websocket/output.omg;
+use streams.omg;
+use model.omg;
+use provider.omg;
+use deadlines.omg;
+
+machine accept(
+    tunnel: @mutable |app|::Tunnel,
+    stream: @mutable |model|::Stream,
+    event: u64
+) -> u8 {
+    let status: u8 = |streams|::headers(stream, event);
+    tunnel.result.status = stream.response.status;
+    let result: u8 = match {
+        status != 0 -> status,
+        stream.response.status == 0 -> {
+            tunnel.interim = tunnel.interim +| 1;
+            match tunnel.interim <= 8 {
+                true -> 0,
+                false -> |model|::LIMIT
+            }
+        },
+        stream.response.status >= 300 -> |model|::REFUSED,
+        stream.section.declared || !|opening|::allowed(@stream.headers, 0) -> |model|::PROTOCOL,
+        _ -> {
+            tunnel.result.opened = true;
+            |model|::OK
+        }
+    };
+    result
+}
+
+machine handle(
+    tunnel: @mutable |app|::Tunnel,
+    connection: @mutable |model|::Connection,
+    event: u64,
+    stream_id: i64
+) -> u8 {
+    let kind: u32 = |provider|::Provider::event_type(event);
+    let status: u8 = match {
+        kind == |streams|::EVENT_GOAWAY -> |model|::GOAWAY,
+        stream_id != 0 || !tunnel.result.submitted || tunnel.ended -> |model|::PROTOCOL,
+        kind == |streams|::EVENT_HEADERS && !tunnel.result.opened -> accept(tunnel, @mutable connection.streams[0], event),
+        !tunnel.result.opened -> |model|::PROTOCOL,
+        kind == |streams|::EVENT_DATA -> {
+            tunnel.reading = true;
+            0
+        },
+        kind == |streams|::EVENT_FINISHED && tunnel.result.closed && tunnel.closing && tunnel.used == 0 -> {
+            tunnel.ended = true;
+            0
+        },
+        _ -> |model|::PROTOCOL
+    };
+    |provider|::Provider::free_event(event);
+    status
+}
+
+machine poll<State, const React: |app|::Delivery<State>>(
+    tunnel: @mutable |app|::Tunnel,
+    connection: @mutable |model|::Connection,
+    state: @mutable State
+) -> u8
+    blocks?
+{
+    mutable event: u64;
+    let stream_id: i64 = |provider|::Provider::next_event(connection.http, connection.path.quic, @mutable event);
+    let code: u8 = match {
+        stream_id >= 0 && event != 0 -> handle(tunnel, connection, event, stream_id),
+        stream_id != -1 -> |model|::PROTOCOL,
+        !tunnel.result.submitted -> {
+            let status: u8 = |opening|::submit(connection.http, connection.path.quic, @connection.streams[0].target);
+            tunnel.result.submitted = status == |model|::OK;
+            match tunnel.result.submitted {
+                true -> 0,
+                false -> status
+            }
+        },
+        tunnel.result.opened && !tunnel.closing -> blocks? |output|::notify::<State,
+        React>(tunnel, state, |app|::Notice::Poll { }, 0), _ -> 0
+    };
+    let result: u8 = match {
+        code == |model|::OK -> blocks? |output|::notify::<State,
+        React>(tunnel, state, |app|::Notice::Opened { }, 0), code != 0 -> code,
+        stream_id == -1 -> YIELD,
+        _ -> 0
+    };
+    result
+}
+
+const YIELD: u8 = 255;
+
+machine drain<State, const React: |app|::Delivery<State>>(
+    tunnel: @mutable |app|::Tunnel,
+    connection: @mutable |model|::Connection,
+    state: @mutable State,
+    rounds: u64
+) -> u8
+    blocks?
+    terminates by rounds
+{
+    let status: u8 = match {
+        |deadlines|::now() >= connection.deadline -> |model|::TIMED_OUT,
+        tunnel.pending > 0 -> YIELD,
+        tunnel.offset < tunnel.length -> blocks? |input|::frame::<State,
+        React>(tunnel, state), tunnel.reading -> |input|::read(tunnel, connection),
+        tunnel.ended -> |model|::OK,
+        _ -> blocks? poll::<State,
+        React>(tunnel, connection, state)
+    };
+    transition {
+        status == YIELD -> 0,
+        status != 0 -> status,
+        rounds == 0 -> |model|::LIMIT,
+        _ -> blocks? drain::<State,
+        React>(tunnel, connection, state, rounds - 1)
+    }
+}

@@ -1,0 +1,112 @@
+use model.omg;
+use provider.omg;
+use websocket/application.omg as app;
+use {network_websocket}/messages.omg;
+use {network_websocket}/wire.omg as ws;
+use {system}/random/random.omg;
+use {omega}/language/core/collections/slice.omg;
+
+// Queue only complete client frames. Mask once even under split credit.
+machine enqueue(
+    tunnel: @mutable |app|::Tunnel,
+    opcode: u8,
+    payload: @[u8]
+) -> u8
+    blocks?
+{
+    mutable key: [u8; 4];
+    let code: u8 = match {
+        tunnel.pending != 0 || tunnel.closing -> |model|::PROTOCOL,
+        payload.length > 4096 || tunnel.frames >= 4096 -> |model|::LIMIT,
+        !blocks? |random|::fill(@mutable key[..]) -> |model|::FAILED,
+        _ -> {
+            let mask: u32 = ((key[0] as u32) << 24) | ((key[1] as u32) << 16) | ((key[2] as u32) << 8) | (key[3] as u32);
+            let count: u64 = |ws|::encode(@mutable tunnel.sending[..], opcode, true, true, mask, payload);
+            mutable validator: |messages|::Stream;
+            match count > 0 && count <= 4104 && |messages|::receive(@mutable validator, @tunnel.sending[..count], true).status == |ws|::OK {
+                true -> {
+                    tunnel.frames = tunnel.frames +| 1;
+                    tunnel.pending = count;
+                    tunnel.written = 0;
+                    tunnel.closing = opcode == |ws|::CLOSE;
+                    match opcode == |ws|::TEXT || opcode == |ws|::BINARY {
+                        true -> {
+                            tunnel.result.sent = tunnel.result.sent +| 1;
+                        },
+                        false -> {}
+                    };
+                    0
+                },
+                false -> |model|::PROTOCOL
+            }
+        }
+    };
+    code
+}
+
+machine notify<State, const React: |app|::Delivery<State>>(
+    tunnel: @mutable |app|::Tunnel,
+    state: @mutable State,
+    notice: |app|::Notice,
+    length: u64
+) -> u8
+    blocks?
+{
+    mutable reply: [u8; 4096];
+    let command: |app|::Command = match length <= 4096 {
+        true -> React(state, notice, @tunnel.message[..length], @mutable reply[..]),
+        false -> |app|::Command::Cancel {}
+    };
+    let close: [u8; 2] = [3, 232];
+    let code: u8 = match command {
+        |app|::Command::Cancel -> |model|::CANCELLED,
+        |app|::Command::Wait -> 0,
+        |app|::Command::Close -> blocks? enqueue(tunnel, |ws|::CLOSE, @close[..]),
+        |app|::Command::Text { length as count } ->
+            match count <= 4096 {
+                true -> blocks? enqueue(tunnel, |ws|::TEXT, @reply[..count]),
+                false -> |model|::LIMIT
+            },
+        |app|::Command::Binary { length as count } ->
+            match count <= 4096 {
+                true -> blocks? enqueue(tunnel, |ws|::BINARY, @reply[..count]),
+                false -> |model|::LIMIT
+            }
+    };
+    code
+}
+
+machine flush(
+    tunnel: @mutable |app|::Tunnel,
+    connection: @|model|::Connection,
+    rounds: u64
+) -> u8
+    terminates by rounds
+{
+    let count: u64 = match tunnel.pending > 4096 {
+        true -> 4096,
+        false -> tunnel.pending
+    };
+    mutable bytes: [u8; 4096];
+    let final: u8 = match tunnel.closing && count == tunnel.pending {
+        true -> 1,
+        false -> 0
+    };
+    let accepted: i64 = match count > 0 && |slice|::copy_bytes_range(@tunnel.sending[..], @mutable bytes[..], tunnel.written, 0, count) {
+        true -> |provider|::Provider::submit_body(connection.http, connection.path.quic, 0, @bytes, count, final),
+        false -> -1
+    };
+    let status: u8 = match {
+        accepted == -1 || accepted == |provider|::STREAM_BLOCKED -> 0,
+        accepted <= 0 || (accepted as u64) > count -> |model|::PROTOCOL,
+        _ -> {
+            tunnel.written = tunnel.written +| (accepted as u64);
+            tunnel.pending = tunnel.pending -| (accepted as u64);
+            0
+        }
+    };
+    transition {
+        status != 0 || accepted <= 0 || tunnel.pending == 0 || rounds == 0 -> status,
+        _ -> flush(tunnel, connection, rounds - 1)
+    }
+}
