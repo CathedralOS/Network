@@ -1,31 +1,41 @@
-# From a Chromatic URL to a Cathedral broker flow
+# Load a linked document inside Cathedral
 
-This optional userspace entry takes a URL through Chromatic's absolute
-URL parser and origin serializer. The ordinary [guest](../cathedral/)
-has no Chromatic dependency.
+This optional guest uses Chromatic's absolute URL parser, relative URL
+resolver, origin serializer and CSS engine. It fetches a document from nginx, checks
+both links and then fetches their contents on separate TCP connections.
+The [default guest](../cathedral/) has no Chromatic dependency.
 
-Start at [main.omg](main.omg). The supervisor prepares a request. The
-device task skips URL handling. Both enter [the shared service](../cathedral/service/entry.omg).
-The kernel's device grant decides which task can drive the interface.
-The [broker](../cathedral/service/broker.omg) checks the DNS message,
-address and HTTP request independently before opening a socket.
+| Event | First decision | Next owner |
+| --- | --- | --- |
+| Start a navigation | [main.omg](main.omg) selects the linked profile | [build.omg](build.omg) binds `Application` to `LinkedPage` |
+| Prepare the first GET | [target.omg](navigation/target.omg) canonicalizes the URL and checks origin and path | [client](../cathedral/service/client.omg) resolves the name and checks the address |
+| Receive HTML | [document.omg](navigation/document.omg) reads the actual href and src values | [resolve](navigation/target.omg) joins both against the canonical document URL before any child GET |
+| Fetch a resource | [broker](../cathedral/service/broker.omg) admits the exact next request | [application](main.omg) checks the response bytes before continuing |
 
-| Input | Decision |
-| --- | --- |
-| `HTTP://OMEGA.INVALID:018181/base/../stream#fragment` | Resolve `omega.invalid`, send `GET /stream` with `Host: omega.invalid:18181` |
-| Credentials, another origin, an unsupported scheme, a different path or a query | Refuse before issuing a DNS request |
-| A DNS reply naming 10.0.2.9 | Close the DNS flow and return 12 without TCP |
-| An altered HTTP body | Check all 8192 bytes and return 14 |
+The initial URL is `HTTP://OMEGA.INVALID:018181/base/../guide/start.html#fragment`.
+The only origin is `http://omega.invalid:18181`. Every URL is limited to
+256 bytes. The [pure tests](navigation/tests.omg) exercise credential,
+scheme, path, query, truncation and origin refusals. A failed lookup clears
+the output lengths. A rejected second link invalidates both requests.
+Only the provider in the [guest service](../cathedral/service/) has the
+network device.
 
-[Target selection](navigation/target.omg) accepts at most 256 bytes
-and conservatively rejects any literal `@`. It requires a ready HTTP
-record, the exact canonical origin and path and no query. Failure clears
-both output lengths. Neither URL normalization nor DNS grants authority.
+| Input | Request path | Accepted body |
+| --- | --- | --- |
+| Initial URL | `/guide/start.html` | Up to 1024 bytes of the fixed markup shape |
+| `../assets/theme.css#style` | `/assets/theme.css` | 8021 bytes, including a long CSS comment |
+| `../assets/./mark.svg#badge` | `/assets/mark.svg` | 67 bytes, including the expected title |
 
-This is a cleartext, synthetic loopback fixture. It exercises URL handling
-and networking inside Cathedral. It excludes TLS, arbitrary site navigation,
-HTML parsing and rendering. For Chromatic's Linux HTTPS fixtures, see
-its [hosted target](https://github.com/CathedralOS/Chromatic/blob/7ac471bea50a08e12631ebc7dc66afb68a756626250dd72df65a624a455e0213/docs/hosted.md).
+The [stylesheet check](navigation/document.omg) verifies the entire
+comment, then passes the returned selector and declarations to Chromatic.
+The rule must match `body` and resolve to foreground `#224466`. The tests
+also cover equivalent RGB syntax, nonmatching selectors and wrong colors.
+
+This is a synthetic cleartext fixture with one DNS lookup, serial requests
+and a 60-second guest deadline. Its two-attribute reader accepts one
+literal document shape. Arbitrary HTML, redirects, rendering, TLS and
+Internet navigation are outside this profile. For Chromatic's Linux HTTPS
+fixtures, see its [hosted target](https://github.com/CathedralOS/Chromatic/blob/7ac471bea50a08e12631ebc7dc66afb68a756626250dd72df65a624a455e0213/docs/hosted.md).
 
 ## Check without a guest
 
@@ -53,31 +63,49 @@ make -f examples/cathedral/Makefile check GUEST=chromatic
 ```
 
 The [application Build](build.omg) selects the Cathedral kernel provider.
-The [navigation Build](navigation/build.omg) keeps the URL tests free of
+The [navigation Build](navigation/build.omg) keeps the URL and CSS tests free of
 device and kernel bindings. The staged check verifies the Chromatic
 revision and archives its committed sources.
 
 ## Boot with isolated peers
 
 Follow [the guest procedure](../cathedral/README.md#build-the-kernel)
-through the kernel and host utility builds. Then select the URL entry.
+through the kernel and host utility builds. Add nginx and TShark to
+`PATH`. For an extracted nginx, export `NGINX_BIN` with its absolute path.
+The Chromatic checkout stays beside Network.
 
 ```bash
 make -C "$NETWORK" -f examples/cathedral/Makefile smoke GUEST=chromatic
 ```
 
-The target runs the navigation tests before packaging. Each boot must
-report `Chromatic origin and URL verified` exactly once. Both HTTP runs
-must reject the stale page, recover the omitted TCP request, account
-for every broker page and release the grants.
+The [guest recipe](../cathedral/guest.mk) runs navigation tests, packages
+the ELF and creates a fresh user and network namespace per boot. Only
+the caller's uid is mapped there. The [nginx configuration](nginx.conf)
+uses that namespace's loopback. Its per-boot directory holds the fixture
+files, temporary storage and access log. The [peer recipe](peer.mk)
+compares each request line, Host, status and served byte count. TShark
+checks media types, checksums and connection counts. The inspector
+follows each SYN and compares the exported response with the served file.
+Look under the printed guest directory in `build/network-guest/`.
+
+| Boot | Evidence | TCP connections | Return |
+| --- | --- | ---: | ---: |
+| `allowed` | Document, stylesheet and badge verified | 3 | 0 |
+| `refused` | DNS answered 10.0.2.9 | 0 | 12 |
+| `duplicate` | Conflicting stylesheet Content-Type headers | 2 | 13 |
+| `altered` | Final title changed without changing body length | 3 | 14 |
+| `offorigin` | Second link points to another origin | 1 | 15 |
+
+Every connection requires a rejected late page on a retired handle,
+one deliberately dropped GET and a successful TCP retry. The stylesheet
+must cross at least seven broker pages. The successful and altered runs
+both require four closed handles and a provider release report.
 
 ## Verification
 
-The three navigation tests passed native and Psi with both the regular
-Network compiler and the guest compiler. The staged build checked 1043
-source edges, the two 120-entry gate tables, 31 adapter and 12 socket
-tests. The 302448-byte user ELF ran on the 65172782 kernel with the
-same grants as the standard entry. The isolated boots returned 0, 12
-and 14. TShark accepted all IPv4, UDP and TCP checksums. The inspector
-extracted both 8192-byte HTTP bodies byte-for-byte as in the fixtures.
-The staged Chromatic source matched the pinned checkout.
+All six navigation tests passed on native and Psi with both the Network
+compiler and the guest compiler. The staged guest passed the source
+layout check with 1043 package edges, both 120-entry gate checks, 31
+adapter tests and 12 socket tests. The isolated peers used nginx 1.26.3,
+dnsmasq 2.91 and TShark 4.4.19 with the [same kernel and grants](../cathedral/)
+as the default entry.

@@ -10,13 +10,14 @@ from **this checkout** without changing their implementations.
 | Event | First decision |
 | --- | --- |
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
-| Start with a URL | [Optional Chromatic entry](../chromatic/) canonicalizes and checks the origin and path |
+| Start with a URL | [Optional Chromatic entry](../chromatic/) fetches a document and two same-origin resources |
 | Enter a guest task | [Shared service](service/entry.omg) checks the device grant and dispatches the role |
 | Follow the IPC exchange | [Service map](service/) links the client, platform control protocol, provider and socket pump |
 | [Socket service](../../stack/sockets/) | Reusable queue limits, timers, readiness and teardown shared with Linux peer tests |
 
-Only the exact A query for `omega.invalid` and `GET /stream` are
-admitted. The returned address must be the allowed gateway, 10.0.2.2.
+The rest of this guide uses the fixed request. Only the exact A
+query for `omega.invalid` and `GET /stream` are admitted.
+The returned address must be the allowed gateway, 10.0.2.2.
 The provider checks this independently before opening TCP. The endpoint
 writes the request once. The provider deliberately omits the first
 resulting data frame before VirtIO submission and requires a TCP retry.
@@ -219,6 +220,7 @@ to succeed. Keep the namespace in place. dnsmasq has no upstream or
 hosts file. To use a locally extracted binary, export `DNSMASQ` and
 `DNS_LIB` with its absolute path and dependency directory. QEMU proxies
 one TCP connection through the gateway to [the loopback peer](../../tests/cathedral_http).
+The [linked profile](../chromatic/) selects nginx and its own checks.
 
 Three independent boots require the same results as the captures above.
 The target checks the DNS peer's answer, the client and provider reports,
@@ -248,7 +250,7 @@ socket tests on native and Psi. The harness and boundary checker
 reported unreachable branches. The app build reported the two deliberate
 optimizer selections. The platform tree remained unchanged.
 
-With QEMU 10.0.13, LLVM 19, dnsmasq 2.91 and a 269680-byte x86-64
+With QEMU 10.0.13, LLVM 19, dnsmasq 2.91 and a 273776-byte x86-64
 ELF the three boots returned 0, 12 and 14 as expected. TShark verified
 every IPv4, UDP and TCP checksum. The inspector extracted both response
 bodies byte-for-byte as in the saved fixtures. The refusal had no TCP
