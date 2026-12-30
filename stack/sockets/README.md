@@ -74,6 +74,23 @@ routers fail and inspect the shared counters for the cause. The
 [portable tests](tests.omg) exercise two owners, wrong MAC refusal,
 expiry, return to the primary and shared terminal failure.
 
+## Monitor an idle TCP peer
+
+Call `service.set_keepalive(service, owner, handle, policy, now)`
+after connecting or accepting. The provider chooses this per socket.
+A wrong owner, stale generation, unaccepted child, listener, datagram,
+expired grant, terminal state, invalid policy or regressing service
+clock returns false. The [policy and timers](../endpoints/tcp_window/#probe-an-idle-connection)
+are disabled by default. Setting them never extends the owner or route
+deadline. A fresh generation begins with no keepalive.
+
+The normal poll and wait loop drives the timer. A frame marked
+`keepalive` tests an idle connection. The independent `probe` flag
+identifies TCP persist. If every idle check goes unanswered, `ready`
+reports `TimedOut` and the service retires only that socket. The
+[Linux TAP run](../../tests/tcp_linux/idle.md) tracks three grants
+through loss, an application echo and terminal cleanup.
+
 ## Delay TCP reuse after forced teardown
 
 Choose once, before opening any socket. Call
