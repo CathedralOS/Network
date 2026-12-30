@@ -1,0 +1,132 @@
+// A one-shot SNTP observation. Neither the cookie nor a connected UDP
+// peer authenticates time. Never discipline a clock from this result.
+use {network_ntp}/wire.omg;
+
+// The caller supplies a deployment interval in Unix seconds, independent
+// of the peer. All elapsed times are milliseconds on the same local clock.
+public data Probe [copy] {
+    # 1 token: u64;
+    # 2 earliest: u64;
+    # 3 latest: u64;
+    # 4 started: u64;
+    # 5 deadline: u64;
+    # 6 resolution: u64;
+}
+
+public data Status [copy] {
+    # 1 case Invalid;
+    # 2 case Unrelated;
+    # 3 case Unsupported;
+    # 4 case Expired;
+    # 5 case Unsynchronized;
+    # 6 case Denied;
+    # 7 case OutsideWindow;
+    # 8 case Inconsistent;
+    # 9 case Observed;
+}
+
+public data Sample [copy] {
+    # 1 status: Status;
+    # 2 leap: u8;
+    # 3 stratum: u8;
+    # 4 reference_id: u32;
+    # 5 round_trip_ms: u64;
+    # 6 processing_ms: u64;
+    # 7 transmit_unix_ms: u64;
+}
+
+machine valid(
+    request: Probe
+) -> bool8 {
+    request.token != 0 && request.earliest < request.latest && request.latest <= 0xffffffff && request.latest - request.earliest < 0x80000000
+        && request.started < request.deadline && request.deadline - request.started <= 60000 && request.resolution > 0 && request.resolution <= 1000
+}
+
+public machine query(
+    request: Probe,
+    output: @mutable [u8]
+) -> u64 {
+    let ok: bool8 = valid(request);
+    transition ok {
+        true -> |wire|::query(output, request.token),
+        false -> 0
+    }
+}
+
+// Map the seconds field into [1970, 2106-02-07 06:28:15] including
+// the NTP era transition at 2036-02-07 06:28:16. The deployment window
+// further narrows this choice. A wire timestamp cannot prove its era.
+machine unix_seconds(
+    timestamp: u64
+) -> u64 {
+    ((timestamp >> 32) + 2085978496) & 0xffffffff
+}
+
+machine milliseconds(
+    timestamp: u64,
+    seconds: u64
+) -> u64 {
+    seconds *| 1000 +| (((timestamp & 0xffffffff) * 1000) >> 32)
+}
+
+public machine measure(
+    request: Probe,
+    packet: @[u8],
+    now: u64
+) -> Sample {
+    let ready: bool8 = valid(request);
+    let header: |wire|::View = |wire|::read(packet);
+    transition {
+        !ready || now < request.started -> Sample { status: Status::Invalid, .. },
+        now >= request.deadline -> Sample { status: Status::Expired, .. },
+        _ -> inspect(request, header, now - request.started)
+    }
+}
+
+machine inspect(
+    request: Probe,
+    response: |wire|::View,
+    elapsed: u64
+) -> Sample {
+    transition {
+        response.status in |wire|::Status::Unsupported -> Sample { status: Status::Unsupported, .. },
+        !(response.status in |wire|::Status::Complete) -> Sample { status: Status::Invalid, .. },
+        response.mode != 4 || response.origin != request.token -> Sample { status: Status::Unrelated, .. },
+        _ -> evaluate(request, response, elapsed)
+    }
+}
+
+machine evaluate(
+    request: Probe,
+    response: |wire|::View,
+    elapsed: u64
+) -> Sample {
+    mutable sample: Sample = Sample {
+        leap: response.leap,
+        stratum: response.stratum,
+        reference_id: response.reference_id,
+        round_trip_ms: elapsed,
+        ..
+    };
+    let received: u64 = unix_seconds(response.receive);
+    let sent: u64 = unix_seconds(response.transmit);
+    let at: u64 = milliseconds(response.transmit, sent);
+    let processing: u64 = at -| milliseconds(response.receive, received);
+    // At the clock's native resolution a single request can measure
+    // zero milliseconds. Allow one local tick and rounding of the two
+    // server timestamps when comparing elapsed durations.
+    sample.status = match {
+        response.stratum == 0 && response.reference_id != 0 -> Status::Denied,
+        response.stratum == 0 || response.leap == 3 || response.stratum > 15 -> Status::Unsynchronized,
+        response.receive == 0 || response.transmit == 0 -> Status::Invalid,
+        received < request.earliest || received > request.latest || sent < request.earliest || sent > request.latest -> Status::OutsideWindow,
+        sent < received || (sent == received && response.transmit < response.receive) -> Status::Inconsistent,
+        processing > elapsed +| request.resolution +| 1 -> Status::Inconsistent,
+        _ -> {
+            sample.processing_ms = processing;
+            sample.transmit_unix_ms = at;
+            Status::Observed
+        }
+    };
+    sample
+}
