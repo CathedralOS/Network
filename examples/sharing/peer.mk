@@ -7,7 +7,7 @@ prepare:
 	@mkdir site
 	printf 'pong' >site/fast
 	case "$$MODE" in
-	    allowed|refused) printf s;;
+	    allowed|refused|stream|pressure|ambiguous) printf s;;
 	    cancelled) printf c;;
 	    expired) printf t;;
 	    stale) printf x;;
@@ -15,6 +15,16 @@ prepare:
 	    *) exit 1;;
 	esac >site/slow
 	printf 's%.0s' {1..8191} >>site/slow
+	case "$$MODE" in
+	    stream|pressure|ambiguous)
+	        if test "$$MODE" = ambiguous; then : >site/duplicate; fi
+	        {
+	            printf 'id: first\nevent: progress\ndata: started\n\n:'
+	            printf 'pulse%.0s' {1..29}
+	            if test "$$MODE" = pressure; then printf 'pulse%.0s' {1..50}; fi
+	            printf '\nid: second\ndata: left\ndata: right\n\n'
+	        } >site/feed.sse;;
+	esac
 
 verify:
 	@log="../$$MODE.log"
@@ -32,7 +42,16 @@ verify:
 	check 'Network reader has no device'
 	test "$$(grep -ac 'Network TCP recovered omitted GET' "$$log")" = 2
 	held=$$(line 'Network reader withholding first page credit')
-	verified=$$(line 'Network quick response verified')
+	interrupted=0
+	case "$$MODE" in
+	    pressure|ambiguous)
+	        interrupted=1
+	        verified=$$(line 'Network quick cancellation confirmed')
+	        check 'Network delayed body verified after subscription cancellation'
+	        test "$$verified" -lt "$$(line 'Network reader resumed')"
+	        check 'Cathedral kernel: initial program stopped: Returned(24)';;
+	    *) verified=$$(line 'Network quick response verified');;
+	esac
 	if test "$$MODE" = disconnected; then
 	    closed=$$(line 'Network departed reader reclaimed while sibling active')
 	    check 'Network both accounts released after reader disconnect'
@@ -43,10 +62,23 @@ verify:
 	test "$$held" -lt "$$closed"
 	test "$$closed" -lt "$$verified"
 	case "$$MODE" in
-	    allowed)
+	    stream|allowed)
+	        if test "$$MODE" = stream; then
+	            first=$$(line 'Network shared EventSource first event before completion')
+	            test "$$held" -lt "$$first"
+	            test "$$first" -lt "$$(line 'Network shared EventSource second event verified')"
+	        fi
 	        test "$$verified" -lt "$$(line 'Network reader resumed')"
 	        check 'Cathedral network: verified'
 	        check 'Cathedral kernel: initial program stopped: Returned(0)';;
+	    pressure)
+	        first=$$(line 'Network shared EventSource first event before completion')
+	        test "$$held" -lt "$$first"
+	        test "$$first" -lt "$$(line 'Network shared EventSource stopped at 256 bytes')"
+	        if check 'Network shared EventSource second event verified'; then exit 1; fi;;
+	    ambiguous)
+	        check 'Network shared EventSource ambiguous media refused'
+	        if check 'Network shared EventSource first event'; then exit 1; fi;;
 	    cancelled) check 'Cathedral kernel: initial program stopped: Returned(18)';;
 	    expired) check 'Cathedral kernel: initial program stopped: Returned(19)';;
 	    stale) check 'Cathedral kernel: initial program stopped: Returned(20)';;
@@ -54,8 +86,16 @@ verify:
 	    *) exit 1;;
 	esac
 	test "$$(wc -l <access.log)" = 2
-	grep -Fxq 'GET /fast HTTP/1.1|omega.invalid:18181|200|4' access.log
-	grep -Fxq 'GET /slow HTTP/1.1|omega.invalid:18181|200|8192' access.log
+	fast_body=fast
+	if test -s site/feed.sse; then fast_body=feed.sse; fi
+	request='GET /fast HTTP/1.1|omega.invalid:18181|200'
+	accept='text/event-stream, text/plain|no-cache'
+	if test "$$interrupted" = 0; then
+	    grep -Fxq "$$request|$$(wc -c <site/"$$fast_body")|$$accept" access.log
+	else
+	    grep -F "$$request|" access.log | grep -Fq "|$$accept"
+	fi
+	grep -Fxq 'GET /slow HTTP/1.1|omega.invalid:18181|200|8192|-|-' access.log
 	capture="../$$MODE.pcap"
 	fields() {
 	    timeout 10 tshark -r "$$capture" -o ip.check_checksum:TRUE -o udp.check_checksum:TRUE -o tcp.check_checksum:TRUE -Y "$$1" -Tfields -e "$$2" </dev/null
@@ -65,31 +105,45 @@ verify:
 	fields 'tcp.flags.syn == 1 && tcp.flags.ack == 0' tcp.srcport | sort -u >sources.tsv
 	printf '41811\n41812\n' | cmp - sources.tsv
 	fields 'tcp.srcport == 41811 && tcp.window_size_value == 0 && tcp.flags.reset == 0' frame.number >zero.tsv
-	fields 'tcp.srcport == 41812 && tcp.flags.fin == 1' frame.number >fast-fin.tsv
-	test "$$(head -1 zero.tsv)" -lt "$$(head -1 fast-fin.tsv)"
 	fields 'tcp.flags.reset == 1' tcp.srcport >reset.tsv
+	if test "$$interrupted" = 1; then
+	    printf '41812\n' | cmp - reset.tsv
+	    fields 'tcp.srcport == 41812 && tcp.flags.reset == 1 && tcp.flags.ack == 1 && tcp.len == 0' frame.number >fast-stop.tsv
+	    fields 'tcp.srcport == 41812 && tcp.flags.reset == 1' tcp.ack >fast-ack.tsv
+	    if test "$$MODE" = pressure; then printf '577\n'; else printf '385\n'; fi | cmp - fast-ack.tsv
+	else
+	    fields 'tcp.srcport == 41812 && tcp.flags.fin == 1' frame.number >fast-stop.tsv
+	fi
+	test "$$(head -1 zero.tsv)" -lt "$$(head -1 fast-stop.tsv)"
 	for port in 41811 41812; do
-	    if test "$$port" = 41811; then
-	        if test "$$MODE" != allowed; then continue; fi
-	        file=slow
-	    else file=fast
-	    fi
 	    fields "tcp.srcport == $$port && tcp.flags.syn == 1" frame.number >"$$port.syn"
-	    timeout 10 "$$NETWORK/build/inspect/inspect" "$$capture" --follow "$$(head -1 "$$port.syn")" --object 1 </dev/null >"$$file.body"
-	    cmp "site/$$file" "$$file.body"
+	    if test "$$port" = 41811; then
+	        if test "$$MODE" != allowed && test ! -s site/feed.sse; then continue; fi
+	        file=slow
+	    else file="$$fast_body"
+	    fi
+	    status=0
+	    timeout 10 "$$NETWORK/build/inspect/inspect" "$$capture" --follow "$$(head -1 "$$port.syn")" --object 1 </dev/null >"$$file.body" 2>"$$file.error" || status=$$?
+	    if test "$$port" = 41812 && test "$$interrupted" = 1; then
+	        test "$$status" = 9
+	        test ! -s "$$file.body"
+	    else
+	        test "$$status" = 0
+	        cmp "site/$$file" "$$file.body"
+	    fi
 	done
-	if test "$$MODE" = allowed; then
-	    test ! -s reset.tsv
+	if test "$$MODE" = allowed || test -s site/feed.sse; then
+	    if test "$$interrupted" = 0; then test ! -s reset.tsv; fi
 	    fields 'tcp.srcport == 41811 && tcp.flags.fin == 1' frame.number >slow-fin.tsv
 	    fields 'tcp.srcport == 41811 && tcp.window_size_value > 0' frame.number >open.tsv
-	    awk -v fast="$$(head -1 fast-fin.tsv)" -v slow="$$(head -1 slow-fin.tsv)" '$$1 > fast && $$1 < slow { resumed=1 } END { exit !resumed }' open.tsv
+	    awk -v fast="$$(head -1 fast-stop.tsv)" -v slow="$$(head -1 slow-fin.tsv)" '$$1 > fast && $$1 < slow { resumed=1 } END { exit !resumed }' open.tsv
 	elif test "$$MODE" = disconnected; then
 	    test ! -s reset.tsv
 	else
 	    test "$$verified" -lt "$$(line 'Network interrupted one stream with reset')"
 	    printf '41811\n' | cmp - reset.tsv
 	    fields 'tcp.srcport == 41811 && tcp.flags.reset == 1 && tcp.flags.ack == 1 && tcp.len == 0' frame.number >reset-frame.tsv
-	    test "$$(head -1 fast-fin.tsv)" -lt "$$(head -1 reset-frame.tsv)"
+	    test "$$(head -1 fast-stop.tsv)" -lt "$$(head -1 reset-frame.tsv)"
 	    fields 'tcp.srcport == 41811 && tcp.flags.reset == 1' tcp.seq >reset-sequence.tsv
 	    fields 'tcp.srcport == 41811 && tcp.flags.reset == 1' tcp.ack >reset-ack.tsv
 	    printf '69\n' | cmp - reset-sequence.tsv

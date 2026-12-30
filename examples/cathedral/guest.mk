@@ -24,7 +24,7 @@ smoke:
 	fi
 	if test "$(GUEST)" != cathedral; then
 	    if test "$(GUEST)" = events; then modes=(allowed refused media unsafe)
-	    elif test "$(GUEST)" = sharing; then modes=(allowed refused cancelled expired stale disconnected)
+	    elif test "$(GUEST)" = sharing; then modes=(stream pressure ambiguous allowed refused cancelled expired stale disconnected)
 	    elif test "$(GUEST)" = concurrent; then
 	        modes+=(stalled dropped)
 	        command -v iptables >/dev/null
@@ -267,7 +267,7 @@ smoke:
 	            grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' serial.log;;
 	    esac
 	fi
-	if test "$$MODE" != allowed && test "$$MODE" != recover && test "$$MODE" != dropped && grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
+	if test "$$MODE" != allowed && test "$$MODE" != stream && test "$$MODE" != recover && test "$$MODE" != dropped && grep -aq 'Cathedral network: verified' serial.log; then exit 1; fi
 	mv guest.pcap "$$MODE.pcap"
 	cp serial.log "$$MODE.log"
 	for log in dns http qemu; do mv "$$log.log" "$$MODE-$$log.log"; done
@@ -282,7 +282,7 @@ smoke:
 	timeout 10 "$$NETWORK/build/inspect/inspect" refused.pcap --where tcp </dev/null >denied.jsonl
 	test ! -s denied.jsonl
 	if test "$(GUEST)" = events; then echo "PASS: incremental SSE, resumed twice and stopped on 204 (0), rejected DNS (12), duplicate type and unsafe ID (15)"
-	elif test "$(GUEST)" = sharing; then echo "PASS: independent guest readers, DNS refusal, cancellation, credit deadline, stale ACK and disconnect"
+	elif test "$(GUEST)" = sharing; then echo "PASS: shared EventSource under pressure, independent guest readers, DNS refusal, cancellation, credit deadline, stale ACK and disconnect"
 	elif test "$(GUEST)" = concurrent; then echo "PASS: concurrent HTTP under loss (0), rejected DNS (12), bad body (14), cancelled slow transfer (16)"
 	else echo "PASS: verified HTTP (0), rejected DNS (12), rejected body (14)"
 	fi

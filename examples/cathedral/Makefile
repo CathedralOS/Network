@@ -80,8 +80,10 @@ stage:
 	sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{examples/cathedral,examples/cathedral/service,integrations/cathedral}/build.omg
 	if test "$(GUEST)" = concurrent || test "$(GUEST)" = sharing; then
 	    if test "$(GUEST)" = sharing; then
-	        mkdir -p "$$stage/examples/sharing/control"
-	        cp "$$NETWORK/examples/sharing/control/"*.omg "$$stage/examples/sharing/control/"
+	        for dependency in clients/eventsource protocols/sse examples/events/subscription examples/sharing/control; do
+	            mkdir -p "$$stage/$$dependency"
+	            cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
+	        done
 	    fi
 	    mkdir -p "$$stage/examples/$(GUEST)"
 	    cp "$$NETWORK/examples/$(GUEST)/"*.omg "$$stage/examples/$(GUEST)/"
