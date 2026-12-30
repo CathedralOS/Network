@@ -1,3 +1,5 @@
+use views/event_websocket.omg as sockets;
+use {network_streams}/ws_timeline.omg as ws;
 use views/event_mqtt.omg as broker;
 use {network_streams}/mqtt_timeline.omg as mqtt;
 use views/event_dns.omg as domains;
@@ -40,6 +42,9 @@ data Tally {
     publishes: u64;
     payload_bytes: u64;
     connects: u64;
+    upgrades: u64;
+    complete: u64;
+    controls: u64;
 }
 
 data State {
@@ -75,7 +80,8 @@ public machine run(
                     let status: i32 = match |out|::heading(@mutable s.line, cols) {
                         true ->
                             match family {
-                                |event|::MQTT -> blocks? over::<|broker|::Storage,
+                                |event|::WEBSOCKET -> blocks? over::<|sockets|::Storage,
+                                Upgraded>(@mutable s, @mutable source, file, cols, predicate), |event|::MQTT -> blocks? over::<|broker|::Storage,
                                 Broker>(@mutable s, @mutable source, file, cols, predicate), |event|::DNS -> blocks? over::<|domains|::Storage,
                                 Domains>(@mutable s, @mutable source, file, cols, predicate), |event|::HTTP2 -> blocks? over::<|frames|::Storage,
                                 Multiplexed>(@mutable s, @mutable source, file, cols, predicate), |event|::HTTP -> blocks? over::<Http,
@@ -302,6 +308,41 @@ Broker satisfies Profile<|broker|::Storage> {
             _ -> {
                 mutable b: |mqtt|::Batch = |broker|::begin(data, d.seg, payload.length, d.id, d.other, d.client);
                 controls(s, data, cols, predicate, ctx, report, frame, payload, d.id, @mutable b, payload.length)
+            }
+        };
+        ok
+    }
+}
+
+Upgraded satisfies Profile<|sockets|::Storage> {
+    machine total(
+        s: @mutable State,
+        data: @|sockets|::Storage
+    )
+        reaches none
+    {
+        s.tally.upgrades = |sockets|::count(data, @mutable s.tally.statuses, 0, 0);
+    }
+
+    machine consume(
+        s: @mutable State,
+        data: @mutable |sockets|::Storage,
+        cols: @|proj|::Columns,
+        predicate: @|query|::Program,
+        ctx: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        d: Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let ok: bool8 = match {
+            d.id >= 8192 || d.other >= 8192 -> false,
+            _ -> {
+                let i: u64 = d.id / 2;
+                mutable b: |web|::Batch = |web|::begin(@mutable data.pairs[i].http, @mutable data.pool[..], d.seg, payload.length, d.client);
+                websocket(s, data, cols, predicate, ctx, report, frame, payload, i, @mutable b, payload.length)
             }
         };
         ok
@@ -563,6 +604,48 @@ machine frames(
     }
 }
 
+machine websocket(
+    s: @mutable State,
+    data: @mutable |sockets|::Storage,
+    cols: @|proj|::Columns,
+    predicate: @|query|::Program,
+    ctx: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    i: u64,
+    b: @mutable |web|::Batch,
+    budget: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    requires i < 4096
+    terminates by budget
+{
+    let e: |ws|::Event = |ws|::next(@mutable data.pairs[i], @mutable data.pool[..], b, payload);
+    let ok: bool8 = match e.ready {
+        false -> true,
+        true -> {
+            s.tally.events = s.tally.events +| 1;
+            match {
+                e.opcode > 2 -> {
+                    s.tally.controls = s.tally.controls +| 1;
+                },
+                _ -> {
+                    s.tally.complete = s.tally.complete +| bit(e.complete);
+                    s.tally.payload_bytes = s.tally.payload_bytes +| e.payload;
+                }
+            };
+            ctx.observed = |sockets|::fields(e);
+            emit(s, cols, predicate, ctx, report, frame, "websocket_frame")
+        }
+    };
+    transition {
+        !ok || !e.ready -> ok,
+        budget == 0 -> false,
+        _ -> websocket(s, data, cols, predicate, ctx, report, frame, payload, i, b, budget - 1)
+    }
+}
+
 machine controls(
     s: @mutable State,
     broker: @mutable |broker|::Storage,
@@ -774,6 +857,7 @@ machine finish(
         false -> {
             let web: bool8 = s.family == |event|::HTTP;
             let kind: @[u8] = match {
+                s.family == |event|::WEBSOCKET -> "websocket_summary",
                 s.family == |event|::MQTT -> "mqtt_summary",
                 s.family == |event|::DNS -> "dns_tcp_summary",
                 s.family == |event|::HTTP2 -> "http2_summary",
@@ -784,6 +868,13 @@ machine finish(
             |out|::attribute(@mutable s.line, "port", s.port as u64);
             |out|::attribute(@mutable s.line, "conversations", s.tally.conversations);
             match {
+                s.family == |event|::WEBSOCKET -> {
+                    |out|::attribute(@mutable s.line, "upgrades", s.tally.upgrades);
+                    |out|::attribute(@mutable s.line, "frames", s.tally.events);
+                    |out|::attribute(@mutable s.line, "messages", s.tally.complete);
+                    |out|::attribute(@mutable s.line, "controls", s.tally.controls);
+                    |out|::attribute(@mutable s.line, "payload_bytes", s.tally.payload_bytes);
+                },
                 s.family == |event|::MQTT -> {
                     |out|::attribute(@mutable s.line, "controls", s.tally.events);
                     |out|::attribute(@mutable s.line, "connects", s.tally.connects);
@@ -812,7 +903,7 @@ machine finish(
             };
             |out|::attribute(@mutable s.line, "selected", s.tally.selected);
             |out|::attribute(@mutable s.line, "untracked", s.table.limited);
-            statuses(@mutable s.line, @s.tally, 1, web);
+            statuses(@mutable s.line, @s.tally, 1, web || s.family == |event|::WEBSOCKET);
             |out|::text(@mutable s.line, "}\n");
             |out|::write_line(@s.line)
         }

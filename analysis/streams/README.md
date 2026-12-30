@@ -183,6 +183,24 @@ peer. Check both per-direction statuses on exhaustion. An invalid frame
 in one WebSocket direction does not authorize skipping ahead in that
 direction or suppress valid evidence in the other.
 
+## Streaming WebSocket frames
+
+Keep a `ws_timeline.Connection` per ordered TCP conversation. Use
+`web.begin` with its `http` state for every segment, including after the
+upgrade. Drain `ws_timeline.next` with that batch until no event is
+ready. Both protocols share the sequence cursor. The first frame can
+start in the very segment completing the 101 response.
+
+The observer requires [opening header evidence](opening.omg) on both
+sides, a paired HTTP response, and no later pipelined or unfinished
+client request. The opening key and accept lengths are checked without
+validating the digest. A negotiated extension prevents frame dissection.
+Inspect shares eight HTTP scratch slots during opening. Each upgraded
+sender keeps a [WebSocket cursor](../../protocols/websocket/README.md#incremental-input)
+with the RFC frame, 1 MiB message and 256 data fragment limits. The
+cursor validates mask direction, UTF-8 and closing metadata without
+retaining application bytes. An invalid frame stops that sender.
+
 ## Streaming MQTT 3.1.1
 
 `mqtt_timeline.omg` accepts sender-specific segments through `begin` and
