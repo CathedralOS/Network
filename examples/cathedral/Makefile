@@ -8,6 +8,17 @@ CATHEDRAL ?= ../Cathedral
 NETWORK := $(CURDIR)
 SAMPLE := examples/cathedral
 GUEST ?= cathedral
+IP_VERSION ?= 4
+ifeq ($(IP_VERSION),6)
+ifneq ($(GUEST),sharing)
+$(error IP_VERSION=6 requires GUEST=sharing)
+endif
+ifneq ($(filter smoke,$(MAKECMDGOALS)),)
+$(error Use tap for the IPv6 guest)
+endif
+else ifneq ($(IP_VERSION),4)
+$(error Select either IP_VERSION=4 or IP_VERSION=6)
+endif
 CHROMATIC_REV := 7ac471bea50a08e12631ebc7dc66afb68a756626250dd72df65a624a455e0213
 ifeq ($(filter cathedral concurrent chromatic events sharing,$(GUEST)),)
 $(error Expected GUEST=cathedral, GUEST=chromatic, GUEST=concurrent, GUEST=sharing or GUEST=events)
@@ -88,6 +99,13 @@ stage:
 	    mkdir -p "$$stage/examples/$(GUEST)"
 	    cp "$$NETWORK/examples/$(GUEST)/"*.omg "$$stage/examples/$(GUEST)/"
 	    sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage/examples/$(GUEST)/build.omg"
+	    if test "$(IP_VERSION)" = 6; then
+	        # Select the reviewed IPv6 entry. Keep the exported ELF symbol.
+	        build="$$stage/examples/sharing/build.omg"
+	        grep -Fq '<|main|::omega_app_step>' "$$build"
+	        sed -i 's/<|main|::omega_app_step>/<|main|::omega_app_step6>/' "$$build"
+	        grep -Fq '<|main|::omega_app_step6>' "$$build"
+	    fi
 	fi
 	if test "$(GUEST)" = events; then
 	    for dependency in clients/eventsource protocols/sse examples/events examples/events/subscription; do
