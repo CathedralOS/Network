@@ -121,7 +121,7 @@ bodies and error statuses. Numbers start at one. Request offsets refer to
 direction A and response offsets to B. The exclusive end includes wire
 framing. Length and part count describe payload bytes only. The catalog
 omits names and raw header values. When Content-Encoding is present,
-`content_encoding` reports gzip, deflate, br, a pair in application order
+`content_encoding` reports gzip, deflate, br, zstd, a pair in application order
 (such as `gzip, br`), identity, unsupported or conflict. Use only authorized inputs.
 
 **`--object N` exports unredacted, untrusted bytes to standard output.**
@@ -158,9 +158,16 @@ compares both exported bodies with TShark.
 
 ### Decode a stored representation
 
-Use the optional Linux x86-64 build for gzip, zlib-wrapped deflate or
-Brotli. Install libdeflate0 and libbrotli1. The ordinary inspector still
-runs without either provider.
+Use the optional Linux x86-64 build for gzip, zlib-wrapped deflate,
+Brotli and Zstandard. Install libdeflate0, libbrotli1 and libzstd1.
+The ordinary inspector still runs without compression libraries.
+
+Zstandard supports a single standard frame with or without a declared
+content size. A nonzero dictionary ID is unsupported. The HTTP window
+ceiling is 8 MiB even when the requested output allowance is larger.
+The provider checks frame extent and any declared content checksum
+before export. Skippable frames and multiple frames are outside this
+profile.
 
 ```sh
 omega build --build-dir build/decoded tools/inspect/decoded.omg

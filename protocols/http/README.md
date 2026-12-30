@@ -230,3 +230,15 @@ The separate Resume record carries a browser-owned Last-Event-ID for
 [EventSource](../../hosted/eventsource/). TCP and QUIC share the same
 UTF-8, control character, length and edge-space checks. A preflight or
 ordinary GET cannot carry this identifier.
+
+## Zstandard frame admission
+
+[Read the prefix](zstd.omg) before starting a Zstandard content
+decoder. Up to 18 bytes suffice to classify a standard frame, check
+its dictionary ID and apply the 8 MiB window ceiling from RFC 8878.
+The window of a single-segment frame equals its content size. A zero
+size is meaningful when `known` is true. `Short` reports the required
+length once the descriptor is present. `Ready` only admits the header.
+The decoder must check the blocks, integrity, end of frame, any size
+claim and an independent output limit. See the [inspector
+provider](../../tools/inspect/inflate.omg).

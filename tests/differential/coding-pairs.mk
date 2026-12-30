@@ -19,10 +19,11 @@ live:
 	        gzip) gzip -n -c ;;
 	        deflate) pigz -z -c ;;
 	        br) brotli -q 1 -c ;;
+	        zstd) zstd -q --check -c ;;
 	    esac
 	}
-	for first in gzip deflate br; do
-	    for second in gzip deflate br; do
+	for first in gzip deflate br zstd; do
+	    for second in gzip deflate br zstd; do
 	        encode "$$first" <"$$dir/source" | encode "$$second" >"$$dir/public/$$first-$$second"
 	        printf 'location = /%s-%s { add_header Content-Encoding "%s, %s"; }\n' "$$first" "$$second" "$$first" "$$second" >>"$$dir/locations"
 	    done
@@ -30,6 +31,25 @@ live:
 	gzip -n -c "$$dir/source" | head -c -2 | encode br >"$$dir/public/damaged"
 	cp "$$dir/public/br-gzip" "$$dir/public/reversed"
 	cp "$$dir/public/gzip-br" "$$dir/public/triple"
+	(
+	    cd "$$dir/public"
+	    zstd -q --check -c ../source >standard
+	    cat ../source | zstd -q --check -c >unknown
+	    zstd -q --check -c </dev/null >empty
+	    head -c -1 standard >truncated
+	    cat standard standard >joined
+	    { cat standard; printf x; } >extra
+	    # Explicit dictionary ID and a window one step above 8 MiB.
+	    printf '\050\265\057\375\041\001\000' >dictionary
+	    printf '\050\265\057\375\000\151' >window
+	    # The final four bytes are the content checksum.
+	    { head -c -4 standard; printf '\000\000\000\000'; } >checksum
+	    for path in standard truncated extra dictionary window checksum joined unknown empty; do
+	        printf 'location = /z%s { alias public/%s; add_header Content-Encoding "Zstd"; }\n' "$$path" "$$path" >>../locations
+	    done
+	    zstd -q -dc standard | cmp - ../source
+	    zstd -q -dc unknown | cmp - ../source
+	)
 	cat >"$$dir/nginx.conf" <<'CONF'
 	daemon off;
 	pid logs/peer.pid;
@@ -70,10 +90,11 @@ live:
 	    sleep .4
 	    kill -0 "$$server"
 	    kill -0 "$$recorder"
-	    timeout 3 curl -q --noproxy '*' -fsS "$$version" "$$base"/{gzip,deflate,br}-{gzip,deflate,br} "$$base"/{damaged,reversed,triple} >/dev/null
+	    timeout 3 curl -q --noproxy '*' -fsS "$$version" "$$base"/{gzip,deflate,br,zstd}-{gzip,deflate,br,zstd} "$$base"/{damaged,reversed,triple} \
+	        "$$base"/z{standard,truncated,extra,dictionary,window,checksum,joined,unknown,empty} >/dev/null
 	    wait "$$recorder"
 	    jq -e '.written>0 and .dropped==0 and .interface_dropped==0 and .failed_packets==0' "$$capture.log"
-	    for path in {gzip,deflate,br}-{gzip,deflate,br}; do
+	    for path in {gzip,deflate,br,zstd}-{gzip,deflate,br,zstd}; do
 	        curl -q --noproxy '*' -fsS "$$version" --compressed "$$base/$$path" >"$$dir/reference"
 	        cmp "$$dir/source" "$$dir/reference"
 	    done
@@ -91,10 +112,10 @@ check:
 	    if test "$$protocol" = http2; then option=--http2; fi
 	    follow=("$(FIXTURES)/pairs-$$protocol.pcap" --follow 1)
 	    timeout 10 $(DECODED) "$${follow[@]}" $$option --objects >"$$dir/catalog"
-	    jq -se 'length==12 and .[11].content_encoding=="unsupported"' "$$dir/catalog"
+	    jq -se 'length==28 and .[18].content_encoding=="unsupported" and .[19].content_encoding=="zstd"' "$$dir/catalog"
 	    number=0
-	    for first in gzip deflate br; do
-	        for second in gzip deflate br; do
+	    for first in gzip deflate br zstd; do
+	        for second in gzip deflate br zstd; do
 	            number=$$((number + 1))
 	            jq -se --arg coding "$$first, $$second" --argjson row "$$((number - 1))" '.[$$row].content_encoding == $$coding' "$$dir/catalog"
 	            for mode in '' --large; do
@@ -102,7 +123,16 @@ check:
 	            done
 	        done
 	    done
-	    for refusal in 10:17 11:17 12:16; do
+	    for number in 20 27; do
+	        timeout 10 $(DECODED) "$${follow[@]}" $$option --decoded "$$number" | cmp - "$$dir/source"
+	        timeout 10 $(DECODED) "$${follow[@]}" --large $$option --decoded "$$number" --max-bytes 37 | cmp - "$$dir/source"
+	        status=0
+	        timeout 10 $(DECODED) "$${follow[@]}" --large $$option --decoded "$$number" --max-bytes 36 >"$$dir/refused" 2>/dev/null || status=$$?
+	        test "$$status" = 4; test ! -s "$$dir/refused"
+	    done
+	    timeout 10 $(DECODED) "$${follow[@]}" $$option --decoded 28 >"$$dir/empty"
+	    test ! -s "$$dir/empty"
+	    for refusal in 17:17 18:17 19:16 21:17 22:17 23:16 24:4 25:17 26:17; do
 	        number=$${refusal%:*}
 	        for mode in '' --large; do
 	            status=0
