@@ -52,6 +52,7 @@ make -f tests/peers/Makefile
 | `make idna psl` | IDNA normalization and public suffix policy use native providers. |
 | `make -f tests/https/Makefile` | nghttpd and OpenSSL check ALPN, HTTP versions, wrong trust or name, gzip, cancellation and concurrent transfers. |
 | `make -f tests/streaming/Makefile` | nginx, OpenSSL and nghttpd check 1,048,583-byte incremental POST and PUT, stalled upload backpressure, gzip, Brotli, deflate, read deadlines and consumer cancellation. Uses brotli and pigz. |
+| `make -f tests/http_retry/Makefile trace` | nginx checks single-attempt requests on 421 across buffered, batched, POST and WSS paths and enforces read limits for slow 401 and 407 bodies. |
 | `make -f tests/eventsource/Makefile trace` | nginx checks HTTP/2 event delivery, gzip, UTF-8 resume IDs, cancellation, changed grants, explicit redirect approval, resume ID isolation, pinned GET and PUT and no DNS fallback. |
 | `make -f tests/doh/Makefile` | Unbound answers A, AAAA, aliases and negatives over HTTPS. nginx and fixture logs check wrong trust, media, redirects and invalid DNS payloads. |
 | `make -f tests/pool/Makefile` | nginx checks session-scoped HTTP/1.1 and HTTP/2 transport reuse, ordered cookies, timeouts and isolation. |
