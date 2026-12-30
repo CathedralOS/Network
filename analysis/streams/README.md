@@ -12,6 +12,15 @@ package has no file, socket or console authority.
 | Ordered TCP segments across many flows | [Check sequence continuity](ordered.omg) | [Protocol adapters](../../tools/inspect/views/events/README.md) drive the per-sender decoders below |
 | Verified byte ranges in a large file | [Check both directions](../../tools/inspect/views/large/sources.omg) | [HTTP/1.1 windows](object_windows.omg), [HTTP/2 windows](h2_windows.omg) or [event replay](../../tools/inspect/views/large/replay.omg) |
 
+[Request text](request_text.omg) lets an application retain just the
+Host or path until the final response. Call `remember` on a completed
+request and `recall` on each linked response. Use a nonzero connection
+key and the request's completion packet and ordinal from the HTTP
+observer. Reuse keys only after `discard`. Caller-provided slots stay
+claimed through provisional responses. A full slice refuses new entries
+without replacing a request. Releasing a slot resets lengths and identity
+but does not erase underlying bytes. Protect this memory as capture data.
+
 The public direction names `a` and `b` in retained results and paired
 cursors match the inspector's `--raw-a` and `--raw-b`. A sends the
 first observed packet. B sends in the opposite direction. When a
@@ -23,7 +32,7 @@ decoder requires a client role, it assumes A.
 | --- | --- | --- |
 | TLS | [Records, hellos and control evidence](timeline.omg), [response time](hello_timing.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
 | HTTP CONNECT | [Separate a proxy response from subsequent tunnel bytes](tunnel.omg) | [Split headers, denials and unpaired data](tests/tunnel.omg) |
-| HTTP/1.1 | [Request and response pairing](web.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
+| HTTP/1.1 | [Request and response pairing](web.omg), [optional request text](request_text.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
 | HTTP/2 | [Frame and header assembly](h2_timeline.omg), [multiplexed replies](h2_exchanges.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
 | DNS | [Length-prefixed messages and reply tracking](dns_timeline.omg) | [Reordering and ambiguous replies](tests/dns.omg) |
 | MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg), [publication ranges](mqtt_messages.omg), [reply tracking](mqtt_exchanges.omg), [MQTT 5 properties](mqtt5.omg) and [topic aliases](mqtt_aliases.omg) | [Version refusal and partial packets](tests/mqtt.omg) |

@@ -184,6 +184,12 @@ link or ordinal. TShark then exports the original object from the
 subset. Also check a split upgrade request, repeated tuples, PCAPNG
 comments and a missing middle or final segment.
 
+The [paired HTTP fields test](http-requests.mk) joins TShark's request
+frames to response events and checks latency, exported packets and
+both execution modes. [Generated records](http-requests.awk) cover
+same-packet pipelining, informational responses, duplicate Host and
+pending request exhaustion and reuse. Their checksums are unset.
+
 The two-record TCP options fixture uses IPv4, negotiated-option examples
 and raw SACK sequence coordinates. It is independently byte-authored
 with checksums checked against TShark. The reference disables relative

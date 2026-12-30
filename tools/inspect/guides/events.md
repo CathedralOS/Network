@@ -221,6 +221,40 @@ Use `--values http.time_ticks` to count raw tick differences. Include
 Use [`--latency`](statistics.md#response-latency) to compare final
 response times across flows and clock resolutions.
 
+### Match responses by request Host and path
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --latency --where 'http.response.request_path=/part'
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --tsv http.request_in,http.response.code,http.response.request_host,http.response.request_path --where http.response
+```
+
+The first command measures the final response at packet 11 without
+printing the path. The second reveals Host and path in escaped TSV
+columns. The same predicates work with `--capture-exchanges` and
+`--follow 1 --large --decode http`. A capture export contains complete
+packets, including sensitive data omitted from text output.
+
+The [Host and path rules](#filter-or-export-host-sni-and-paths) apply.
+Request rows keep `http.host` and `http.request.uri.path`. A response
+can borrow these bytes only when `http.request_in` is known. If several
+requests finish in one packet, the connection and request number
+identify the right one. An early 100 Continue can lack this link until
+the request body completes. A linked 103 and the subsequent final
+response both carry the request fields. Status 101 ends HTTP pairing.
+
+Only predicates or TSV columns that mention these response fields
+reserve additional storage during capture-order scans. Up to 128
+outstanding requests across all conversations share about 2 MiB.
+Each slot retains only the requested values. A final response, server
+FIN or terminal response error releases it. File-backed `--large`
+replay reads the linked request from its verified spans instead.
+
+When the slots fill, existing entries stay in place. The scan exits 4.
+`http_summary.request_text_limits` counts requests that could not be
+saved. `omitted_responses` counts linked responses skipped because
+their request bytes were unavailable. Even a negated expression
+cannot select these responses. Check the exit code before using TSV.
+
 ### Message lengths and limits
 
 `http.length` includes all framing. `http.header_length` includes the
