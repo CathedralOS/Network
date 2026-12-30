@@ -25,6 +25,7 @@ verify:
 	test "$$(grep -ac 'Network TCP recovered omitted GET' "$$log")" = 2
 	test "$$(grep -ac 'Network closed flow denied' "$$log")" = 2
 	check 'Network stale page dropped'
+	check 'Network accounting resumed after busy channel'
 	check 'Network socket accounts and broker grants released'
 	check 'Network fast response verified first'
 	first=$$(grep -anF 'Network fast response verified first' "$$log" | cut -d: -f1)
