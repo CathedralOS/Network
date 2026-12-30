@@ -64,3 +64,48 @@ Run `omega build --compare-tests --build-dir build/inspect-tests tools/inspect/b
 The inspector reads sequentially and retains a 1 MiB window. Each classic packet including its 16-byte header or each complete PCAPNG block must fit. Header, payload and block trailer splits across reads are handled by retaining an incomplete suffix. Previously emitted records are discarded. Positions, packet numbering, predicates, section boundaries and interface clocks survive refills. The packet dissector has a separate 262,144-byte frame budget and can report `limit`.
 
 On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe. The input must reach EOF for successful completion. The [streaming benchmark](../../benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
+
+## Fragment reassembly
+
+```sh
+build/inspect/inspect tools/inspect/fragments.pcapng --reassemble
+```
+
+This mode emits only IP fragment evidence and completed datagrams. Run
+ordinary packet inspection separately for unfragmented traffic or original
+wire bytes' field offsets. It does not combine with conversation tracking,
+predicates or projection.
+
+- A `fragment` row reports the outcome of each detected non-atomic fragment
+  and the absolute file position of its IP header. `first_fragment` is the
+  packet with fragment offset zero, or zero if still unknown. Partial headers
+  can prevent detection. A conflicting or rejected fragment has no decoded
+  transport result.
+- A `reassembled` row follows a completion. Its packet number is the record
+  that completed the datagram. Its field offsets start at the reconstructed
+  IP header. The status describes decoding of those reconstructed bytes.
+- Each `fragment_source` maps a payload span at `offset` in the reconstructed
+  packet to `ip_offset` bytes after the IP header in the indicated source
+  packet. Find the source's `fragment` row and add `ip_file_offset` to locate
+  those bytes. The initial IP prefix comes from `first_fragment` with
+  [derived fields and removed headers](../../stack/reassembly/README.md).
+- A `fragment_end` row names the earliest packet of an unfinished or
+  quarantined datagram on timeout, section change or end of file.
+
+Each PCAPNG interface has a separate bounded table with up to four pending
+datagrams. VLAN depth and IDs separate observation scopes. A datagram can
+hold at most 64 payload spans totaling 4096 bytes and a 256-byte header.
+Expiry is 60 seconds from first arrival. Within each section and interface
+the clock uses elapsed capture time in whole milliseconds relative to its
+first timestamp. Constant interface offsets cancel. Backward timestamps and
+untimed arrivals leave the clock unchanged. The stream is never reordered.
+
+The [13-packet synthetic capture](fragments.pcapng) splits DNS queries across
+IPv4 and IPv6 fragments. It exercises two clocks, reversed arrival, an IPv4
+duplicate, a timed-out datagram, backward time, IPv6 Destination Options,
+overlap rejection, VLAN separation and two sections. The
+[expected output](fragments.jsonl) has exactly three reconstructed DNS
+queries at records 4, 6 and 8. A TShark 4.4.19 comparison also found valid
+UDP checksums and DNS ID 4660 there. It additionally combined records
+across interfaces at packet 2 and VLANs at packet 12. This inspector
+deliberately keeps those observation domains separate.
