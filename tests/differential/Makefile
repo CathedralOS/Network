@@ -301,6 +301,7 @@ include tests/differential/clock.mk
 compare: clocks
 
 include tests/differential/events.mk
+include tests/differential/timeline.mk
 include tests/differential/resp/check.mk
 include tests/differential/git/check.mk
 include tests/differential/latency.mk
