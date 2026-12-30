@@ -27,6 +27,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Trace protocol spans or reconstruct fragments | `--tree`, `--reassemble` | [Packets](guides/packets.md) |
 | Match addresses, bytes and field comparisons, or export columns | `--where`, `--tsv` | [Filters and fields](guides/filters.md) |
 | Count packets, endpoints or values | `--stats`, `--interval`, `--endpoints`, `--dns`, `--values` | [Statistics](guides/statistics.md) |
+| Trace a DNS reply to a possible TCP connection | `--joins` | [DNS and handshake timing](guides/joins.md) |
 | Identify a conversation or examine loss and retransmission | `--conversations`, `--follow FIRST` | [TCP and UDP conversations](guides/tcp.md) |
 | Export a complete TCP direction from a file | `--follow FIRST --large --raw-a` or `--raw-b` | [Large transfers](guides/tcp.md#large-transfers) |
 | Query events in a large or reordered TCP conversation | `--follow FIRST --large --decode NAME` | [Replay a complete flow](guides/events.md#replay-a-complete-flow) |

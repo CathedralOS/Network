@@ -1,0 +1,239 @@
+// Correlate conventional unicast DNS on each capture interface. The
+// caller supplies a stable bidirectional UDP flow ID and capture order.
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg;
+use {network_dns}/wire.omg;
+use {network_dns}/rrset.omg;
+use {network_dns_observe}/observe.omg as dns;
+use {network_dns_observe}/timeline.omg;
+
+public const CAPACITY: u64 = 256;
+public const MAX_ADDRESSES: u64 = 8;
+const UDP: u8 = 17;
+const DNS_PORT: u16 = 53;
+const INTERFACES: u64 = 32;
+
+data Domain {
+    section: u64;
+    resolution: u64;
+    offset_seconds: i64;
+    tracker: |timeline|::Timeline;
+}
+
+public data Reply {
+    packet_number: u64;
+    query_number: u64;
+    transaction: u8;
+    has_delay: bool8;
+    delay_ticks: u64;
+    capture: |record|::Record;
+    vlan_stack: u64;
+    device_index: u32;
+    version: u8;
+    client: |packet|::Endpoint;
+    kind: u16;
+    ttl: u32;
+    aliases: u64;
+    count: u64;
+    addresses: [|rrset|::Address; 8];
+}
+
+public data Table {
+    // Append only. A later selection refers to a stable reply index.
+    replies: [Reply; 256];
+    count: u64;
+    domains: [Domain; 32];
+    queries: u64;
+    responses: u64;
+    unpaired: u64;
+    incomplete: u64;
+    aliases_only: u64;
+    evicted: u64;
+    omitted: u64;
+}
+
+public machine unicast(
+    endpoint: |packet|::Endpoint,
+    version: u8
+) -> bool8 {
+    transition {
+        version == 4 -> endpoint.high == 0 && endpoint.low >= 0x01000000 && endpoint.low < 0xe0000000,
+        version == 6 -> (endpoint.high != 0 || endpoint.low != 0) && (endpoint.high >> 56) != 0xff,
+        _ -> false
+    }
+}
+
+public machine observe(
+    table: @mutable Table,
+    number: u64,
+    flow: u64,
+    reverse: bool8,
+    capture: |record|::Record,
+    report: @|packet|::Report,
+    frame: @[u8]
+) {
+    let transport: |packet|::Transport = report.transport;
+    let start: u64 = report.dns_offset;
+    let stop: u64 = start +| report.dns_length;
+    match {
+        transport.protocol != UDP || !report.dns_by_port || (transport.source.port != DNS_PORT && transport.destination.port != DNS_PORT) -> {},
+        !unicast(transport.source, transport.version) || !unicast(transport.destination, transport.version) -> {},
+        number == 0 || flow == 0 || capture.interface_id >= INTERFACES -> {
+            table.omitted = table.omitted +| 1;
+        },
+        report.fragmented || transport.captured != transport.declared || report.dns_length +| 8 != transport.declared || start > stop || stop > frame.length || report.dns_length < 12 -> {
+            table.incomplete = table.incomplete +| 1;
+        },
+        _ -> message(table, number, flow, reverse, capture, report, @frame[start..stop])
+    };
+}
+
+machine message(
+    table: @mutable Table,
+    number: u64,
+    flow: u64,
+    reverse: bool8,
+    capture: |record|::Record,
+    report: @|packet|::Report,
+    bytes: @[u8]
+) {
+    let header: |wire|::Message = |wire|::inspect(bytes);
+    let reply: bool8 = (header.flags & 0x8000) != 0;
+    let interface_index: u64 = capture.interface_id;
+    let transport: |packet|::Transport = report.transport;
+    match {
+        interface_index >= INTERFACES -> {},
+        (reply && transport.source.port != DNS_PORT) || (!reply && transport.destination.port != DNS_PORT) -> {},
+        header.status != |wire|::OK || header.questions != 1 || (header.flags & 0x7800) != 0 -> {
+            table.incomplete = table.incomplete +| 1;
+        },
+        header.class_code != 1 || (header.kind != |wire|::A && header.kind != |wire|::AAAA) -> {},
+        !reply && ((header.flags & 0x064f) != 0 || header.answers != 0 || header.authorities != 0) -> {
+            table.incomplete = table.incomplete +| 1;
+        },
+        !reply && header.additional > 32 -> {
+            table.omitted = table.omitted +| 1;
+        },
+        !reply && !complete_query(bytes, header.question_end, header.additional) -> {
+            table.incomplete = table.incomplete +| 1;
+        },
+        _ -> {
+            let pairing: |timeline|::Result = correlate(@mutable table.domains[interface_index], capture, number, flow, reverse, bytes);
+            match pairing.finding.evicted != 0 {
+                true -> {
+                    table.evicted = table.evicted +| 1;
+                },
+                false -> {}
+            };
+            match reply {
+                true -> {
+                    table.responses = table.responses +| 1;
+                    match pairing.finding.status != |dns|::MATCHED {
+                        true -> {
+                            table.unpaired = table.unpaired +| 1;
+                        },
+                        false -> {}
+                    };
+                    retain(table, capture, report, number, header, bytes, pairing);
+                },
+                false -> {
+                    table.queries = table.queries +| 1;
+                }
+            };
+        }
+    };
+}
+
+// Validate the extent of any EDNS or other additional records. Their
+// contents never contribute addresses or names to the join.
+machine complete_query(
+    bytes: @[u8],
+    start: u64,
+    remaining: u16
+) -> bool8
+    terminates by remaining
+{
+    let additional: |wire|::Record = match remaining != 0 {
+        true -> |wire|::record(bytes, start),
+        false -> |wire|::Record { .. }
+    };
+    transition {
+        remaining == 0 -> start == bytes.length,
+        additional.status != |wire|::OK -> false,
+        _ -> complete_query(bytes, additional.end, remaining - 1)
+    }
+}
+
+machine correlate(
+    domain: @mutable Domain,
+    capture: |record|::Record,
+    number: u64,
+    flow: u64,
+    reverse: bool8,
+    bytes: @[u8]
+) -> |timeline|::Result {
+    match domain.section != capture.section || domain.resolution != capture.resolution || domain.offset_seconds != capture.offset_seconds {
+        true -> {
+            mutable empty: |timeline|::Timeline;
+            domain.tracker = move empty;
+            domain.section = capture.section;
+            domain.resolution = capture.resolution;
+            domain.offset_seconds = capture.offset_seconds;
+        },
+        false -> {}
+    };
+    let stamp: |timeline|::Stamp = |timeline|::Stamp {
+        record_id: number,
+        timed: capture.has_time,
+        ticks: capture.timestamp
+    };
+    |timeline|::observe(@mutable domain.tracker, stamp, flow, reverse, bytes, |timeline|::duration(30, capture.resolution))
+}
+
+machine retain(
+    table: @mutable Table,
+    capture: |record|::Record,
+    report: @|packet|::Report,
+    number: u64,
+    header: |wire|::Message,
+    bytes: @[u8],
+    pairing: |timeline|::Result
+) {
+    let question: |wire|::Name = |wire|::read_name(bytes, 12);
+    let set: |rrset|::Result = |rrset|::addresses(bytes, @question, header.id, header.kind);
+    let reply_index: u64 = table.count;
+    match {
+        set.status == |rrset|::FOLLOW -> {
+            table.aliases_only = table.aliases_only +| 1;
+        },
+        set.status == |wire|::NO_DATA || set.status == |wire|::NXDOMAIN -> {},
+        set.status == |wire|::LIMIT -> {
+            table.omitted = table.omitted +| 1;
+        },
+        set.status != |wire|::OK || set.count == 0 || set.count > MAX_ADDRESSES -> {
+            table.incomplete = table.incomplete +| 1;
+        },
+        reply_index >= CAPACITY -> {
+            table.omitted = table.omitted +| 1;
+        },
+        _ -> {
+            let stored: @mutable Reply = @mutable table.replies[reply_index];
+            stored.packet_number = number;
+            stored.query_number = pairing.finding.request;
+            stored.transaction = pairing.finding.status;
+            stored.has_delay = pairing.has_delta;
+            stored.delay_ticks = pairing.delta;
+            stored.capture = capture;
+            stored.vlan_stack = report.vlan_stack;
+            stored.device_index = report.device_index;
+            stored.version = report.transport.version;
+            stored.client = report.transport.destination;
+            stored.kind = header.kind;
+            stored.ttl = set.ttl;
+            stored.aliases = set.hops;
+            stored.count = set.count;
+            stored.addresses = set.addresses;
+            table.count = reply_index + 1;
+        }
+    };
+}

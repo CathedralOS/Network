@@ -1,0 +1,128 @@
+// Start on every packet. Keep DNS and conversation state independent of
+// display selection. Only a TCP flow's first packet decides inclusion.
+use input.omg;
+use views/joins/report.omg as rows;
+use {network_joins}/answers.omg;
+use {network_joins}/connect.omg;
+use {network_packet}/inspect.omg as packet;
+use {network_conversations}/observe.omg as conversations;
+use {network_conversations}/timing.omg;
+use {network_pcap}/record.omg;
+use {network_query}/display.omg as query;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+
+const TCP: u8 = 6;
+const UDP: u8 = 17;
+
+public machine run(
+    path: @[u8],
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let code: i32 = match {
+        predicate.scope != 0 -> 2,
+        !|bytes|::no_nul(path) -> 3,
+        _ ->
+            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    mutable history: |rows|::History;
+                    mutable source: |input|::Source;
+                    let status: i32 = blocks? scan(file, @mutable history, @mutable source, predicate, 1);
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    match {
+                        !(closed in |fs|::UnitResult::Ok) -> 3,
+                        status != 0 -> status,
+                        _ -> |rows|::finish(@mutable history)
+                    }
+                },
+                _ -> 3
+            }
+    };
+    code
+}
+
+machine scan(
+    file: |fs|::File,
+    history: @mutable |rows|::History,
+    source: @mutable |input|::Source,
+    predicate: @|query|::Program,
+    number: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by 0xffffffffffffffff - number
+{
+    let step: i32 = blocks? |input|::advance(source, file, 0xffffffffffffffff);
+    let start: u64 = source.start;
+    let stop: u64 = source.stop;
+    match step == |input|::PACKET && start <= stop && stop <= |input|::CAPACITY {
+        true -> observe(history, number, source.packet, @source.window.bytes[start..stop], predicate),
+        false -> {}
+    };
+    transition {
+        step == |input|::END_OF_INPUT -> 0,
+        step != |input|::PACKET -> step,
+        start > stop || stop >|input|::CAPACITY -> |input|::INVALID,
+        number == 0xffffffffffffffff -> |input|::LIMIT,
+        _ -> blocks? scan(file, history, source, predicate, number + 1)
+    }
+}
+
+machine observe(
+    history: @mutable |rows|::History,
+    number: u64,
+    capture: |record|::Record,
+    frame: @[u8],
+    predicate: @|query|::Program
+) {
+    let report: |packet|::Report = |packet|::inspect(frame, capture.link_type, capture.original);
+    let scope: |conversations|::Scope = |conversations|::Scope { section: capture.section, interface_id: capture.interface_id };
+    let flow: |conversations|::Observation = |conversations|::observe(@mutable history.flows, scope, number, @report);
+    let flow_index: u64 = flow.slot -| 1;
+    match {
+        flow.slot == 0 || flow_index >= 4096 -> {},
+        report.transport.protocol == UDP -> |answers|::observe(@mutable history.answers, number, flow.first, flow.reverse, capture, @report, frame),
+        report.transport.protocol == TCP -> {
+            let row: @mutable |rows|::Row = @mutable history.tcp[flow_index];
+            match flow.first == number {
+                true -> {
+                    let context: |query|::Context = |query|::Context {
+                        record: capture,
+                        number: number,
+                        first: number,
+                        stream: history.flows.entries[flow_index].stream,
+                        ..
+                    };
+                    row.selected = |query|::matches_in(predicate, @report, frame, @context);
+                    match row.selected {
+                        true -> {
+                            row.opening = capture;
+                            row.finding = |connect|::lookup(@history.answers, number, capture, @report);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            match row.selected {
+                true -> {
+                    let stamp: |timing|::Stamp = |timing|::Stamp {
+                        timed: capture.has_time,
+                        ticks: capture.timestamp,
+                        resolution: capture.resolution,
+                        offset_seconds: capture.offset_seconds
+                    };
+                    |timing|::observe(@mutable row.timing, flow, number, @report, stamp, flow.first == number);
+                },
+                false -> {}
+            };
+        },
+        _ -> {}
+    };
+}
