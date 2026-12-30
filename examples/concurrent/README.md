@@ -86,7 +86,9 @@ closure order, checksums, exact exported bodies and the order of serial
 messages. The fast response must be verified before the provider
 reports release or timeout. The shared channel still has one outstanding
 page at a time. A stalled supervisor can block both streams. The lab
-uses one application and one fixed set of resources.
+uses one application and one fixed set of resources. For independent
+page credits and cancellation across two applications, see
+[the sharing profile](../sharing/).
 
 ## Replay without a guest
 

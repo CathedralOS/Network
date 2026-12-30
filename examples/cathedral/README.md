@@ -10,6 +10,7 @@ from **this checkout** without changing their implementations.
 | Event | First decision |
 | --- | --- |
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
+| Share a device across two applications | [Independent readers](../sharing/) check per-socket credit, cancellation and cleanup |
 | Wait for two resources | [Concurrent guest](../concurrent/) verifies one reply while the other socket is pending |
 | Reproduce DNS loss | [The loss lab](#drop-dns-replies) counts namespace drops, retries and socket release |
 | Consume a live stream | [EventSource guest](../events/) dispatches an event before EOF and resumes with the committed ID |
@@ -284,7 +285,9 @@ the input or output paths. This target writes to that worktree.
 
 The measurements below cover [Network #205](https://github.com/CathedralOS/Network/pull/205).
 See [the four-profile run](../concurrent/README.md#build-and-verification)
-for the later service with concurrent sockets.
+for the service with concurrent sockets and the
+[five-profile run](../sharing/README.md#build-and-verification) for
+independent applications sharing one device.
 
 The clean 65172782 kernel passed the smoke harness with Omega
 e1b53fc4de4. W^X, timer wakes, Ring 3 system call and fault containment
