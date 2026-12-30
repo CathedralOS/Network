@@ -18,7 +18,9 @@ device handle, see [the stream client](streams/). To accept incoming
 connections on one authorized listener, run [two workers](streams/incoming/).
 To preserve UDP message boundaries while resolving two DNS records,
 run [the datagram clients](streams/datagrams/).
-To fetch a manifest, stylesheet and SVG over one such connection,
+To fetch one exact resource only after checking its DNS answer, follow
+[the service grants](resources/dns/dispatch/) on one guest channel.
+To fetch a manifest, stylesheet and SVG over one TCP connection,
 see the [HTTP client guest](resources/).
 To discover and verify up to 30 linked assets from two documents,
 including a paused or cancelled image, see [the Chromatic gallery](gallery/).

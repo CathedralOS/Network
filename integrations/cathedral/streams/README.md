@@ -280,3 +280,5 @@ The provider sees only the delivered prefix through `received` and the
 after a successful close, a complete request and an independent check
 of the response framing, contents and lifetime. This mechanism has no
 power to issue a permit. Do not mix stepping modes on one endpoint.
+The [service example](../../../examples/resources/dns/dispatch/)
+checks each DNS query and permits one exact GET over a fresh flow.

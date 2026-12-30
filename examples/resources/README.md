@@ -6,6 +6,10 @@ retrieves two resources using the
 task independently loads an 8192-byte asset. Only the
 [provider](service/provider.omg) has access to the network device.
 
+For one name, one application channel and one approved request, see
+[DNS and HTTP service grants](dns/dispatch/). The provider verifies
+the exact request and independently checks the delivered DNS reply.
+
 To send a representation, the [binary PUT example](upload/) writes
 8192 bytes to nginx while the other reader fetches an asset. Replay
 an actual retransmission and compare a 409 with an early 413.
