@@ -1,7 +1,7 @@
 # This macro runs only inside the guarded TAP namespace of tap.mk.
 define connect_listener
 export -f isolated
-export guest_address
+export guest_address LC_ALL=C
 timeout 60 bash <<'CONNECT'
 set -euo pipefail
 namespace=$$(readlink /proc/self/ns/net)
@@ -88,16 +88,18 @@ define check_connections
 	    'tcp && (ipv4.src==10.0.2.9 || ipv6.src==2001:db8:1::9 || ipv4.dst==10.0.2.9 || ipv6.dst==2001:db8:1::9)' </dev/null >"$$summary.denied"
 	awk -F '\t' '
 	    FNR==1 {next}
-	    FNR==NR {if ($$2!=18180 || $$3!=2) bad=1; denied[$$1]=1; attempted++; next}
+	    FNR==NR {if ($$2!=18180 || $$3!=2) bad=1; denied[$$1]=1; attempted++; refused=$$1; next}
 	    $$5!=2 {bad=1}
 	    denied[$$1] {next}
-	    $$3==18180 && $$4==2 && !ordinal[$$2] {ordinal[$$2]=++connections}
+	    $$3==18180 && $$4==2 && !ordinal[$$2] {ordinal[$$2]=++connections; opened[connections]=$$1}
 	    $$3==18180 {
 	        client=ordinal[$$2]
 	        if (!client) bad=1
+	        if ($$4==16 && !established[client]) established[client]=$$1
+	        if ($$4==17 && !closing[client]) closing[client]=$$1
+	        if ($$4==16 && ended[client]) acknowledged[client]=$$1
 	        if (client==1 && $$6=="484f4c44") paused=$$1
 	        if (client==2 && $$6=="4f4e450a") first=$$1
-	        if (client==3 && $$4==16 && !accepted) accepted=$$1
 	        if (client==1 && $$6=="4c4154450a" && !late) late=$$1
 	        if (client==3 && $$6=="42414421") malformed=$$1
 	        if (client==4 && $$6=="4e45570a") fresh=$$1
@@ -106,20 +108,25 @@ define check_connections
 	    $$2==18180 {
 	        client=ordinal[$$3]
 	        if (!client || (client==1 && late)) bad=1
+	        if ($$4==18 && !offered[client]) offered[client]=$$1
+	        if ($$4==17) ended[client]=$$1
 	        if (client==2 && $$6=="4f4e450a") echo_one=$$1
 	        else if (client==4 && $$6=="4e45570a") echo_new=$$1
 	        else if ($$6!="") bad=1
-	        if (client==2 && $$4==17) closed=$$1
 	        if (client==3 && $$4==20) reset=$$1
-	        if (client==4 && $$4==17) finished=$$1
 	        next
 	    }
 	    {bad=1}
 	    END {
-	        before=paused>0 && paused<first && first<echo_one && echo_one<closed
-	        reuse=closed<accepted && accepted<late && late<malformed && malformed<reset
-	        after=reset<fresh && fresh<echo_new && echo_new<finished
-	        exit bad || !attempted || connections!=4 || !before || !reuse || !after
+	        for (client=1;client<=4;client++) {
+	            if (!(opened[client]<offered[client] && offered[client]<established[client])) bad=1
+	        }
+	        before=refused<opened[1] && established[1]<paused && paused<opened[2] && established[2]<first && first<echo_one
+	        closed=echo_one<closing[2] && closing[2]<ended[2] && ended[2]<acknowledged[2]
+	        reuse=acknowledged[2]<opened[3] && established[3]<late && late<malformed && malformed<reset
+	        after=reset<opened[4] && established[4]<fresh && fresh<echo_new
+	        finished=echo_new<closing[4] && closing[4]<ended[4] && ended[4]<acknowledged[4]
+	        exit bad || !attempted || connections!=4 || !before || !closed || !reuse || !after || !finished
 	    }' "$$summary.denied" "$$summary"
 endef
 
