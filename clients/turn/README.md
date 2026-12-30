@@ -1,6 +1,6 @@
 # TURN client
 
-One IPv4 UDP allocation, one pinned peer and one outstanding transaction.
+One IPv4 or IPv6 UDP allocation, one pinned peer and one outstanding transaction.
 See the [coturn exercise](../../tests/turn/main.omg) for the socket boundary.
 Supply a fresh session, a nonzero grant identifying the server, local socket,
 credentials and approved peer, and monotonic seconds. Check that grant and
@@ -12,6 +12,11 @@ unpredictable 96-bit ID per transaction. Keep the password outside Network.
 2. Derive a classic long-term key with Cryptography's STUN module. Pass
    exactly 16 bytes to `request` and `confirm`. Authenticate Allocate,
    Refresh and CreatePermission replies before observing state changes.
+   The approved peer selects the relay family. Use `confirm` when the client
+   socket has the same family, or `confirm_from` with its independently
+   pinned STUN family (1 for IPv4, 2 for IPv6) for mixed routes. This
+   requires a mapped address in that family. The server may refuse a
+   family, and there is no automatic retry with a different one.
    Clear the key after use. A zero result means send nothing.
 3. After CreatePermission, use `send` and `receive`. The latter returns
    a borrowed span into that packet. A zero start signals refusal.
@@ -29,7 +34,7 @@ or TCP relay. UDP provides no confidentiality. Indications have no MAC and
 need independent application authentication. Use dedicated credentials
 and an isolated trusted path. Never treat this as a secure media channel.
 
-Run `make -f tests/turn/Makefile` with coturn, iproute2, unshare, OpenSSL
+Run `make -f tests/turn/Makefile` with TShark, gzip, coturn, iproute2, unshare, OpenSSL
 and the [pinned sibling checkout](../../docs/verification.md). The test
 creates a disconnected namespace. Only this synthetic fixture uses fixed
 IDs, ticks and credentials and enables loopback relay. Its independent
