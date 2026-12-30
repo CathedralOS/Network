@@ -98,6 +98,14 @@ underlying decoders still apply. For mixed exchange export,
 per version, writes each contributing packet once and checks HTTP/2
 history independently of HTTP/1.1 completion.
 
+For [one filtered object](../../guides/objects.md#export-by-transfer-filter),
+[web_object.omg](web_object.omg) retains the selected transfer identity.
+[stream.omg](stream.omg) rejects empty or ambiguous selections before
+replay. The second pass verifies every input chunk and captures the full
+selected TCP connection. [objects.omg](../objects.omg) checks the retained
+HTTP catalog and [transfer identity](../../../../analysis/streams/object_selection.omg)
+before writing the first byte.
+
 For [linked HTTP text](../../guides/events.md#match-responses-by-request-host-and-path),
 [requests.omg](requests.omg) checks columns and predicates once to choose
 the ordinary scan or a scan with [request slots](../../../../analysis/streams/request_text.omg).

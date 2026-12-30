@@ -1,0 +1,189 @@
+// Select a single transfer, then retain only its TCP connection from
+// verified capture bytes. No output uses the original descriptor again.
+use {network_streams}/object_selection.omg as selection;
+use {network_conversations}/listing.omg;
+use {network_conversations}/observe.omg as conversation;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg;
+use {network_query}/stream_fields.omg as field;
+use {network_query}/event_schema.omg as schema;
+use {network_query}/display.omg as query;
+use {network_tcp_observe}/export.omg as raw;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use file_checks.omg;
+use input.omg;
+use views/objects.omg;
+
+public const AMBIGUOUS: i32 = 23;
+const DIRECTION_BYTES: u64 = 1179648;
+
+public data Choice {
+    requested: bool8;
+    first: u64;
+    reverse: bool8;
+    transfer: |selection|::Transfer;
+}
+
+public machine remember(
+    choice: @mutable Choice,
+    context: @|query|::Context
+) -> bool8 {
+    let version: u64 = |schema|::get(@context.observed, |field|::WEB_VERSION).number;
+    let method: u64 = |schema|::get(@context.observed, |field|::WEB_RESPONSE_REQUEST_METHOD).number;
+    let saved: bool8 = match (version == 1 || version == 2) && method > 0 && method <= 255 && context.first > 0 {
+        false -> false,
+        true -> {
+            choice.first = context.first;
+            choice.reverse = context.reverse;
+            choice.transfer = |selection|::Transfer {
+                version: version as u8,
+                exchange: |schema|::get(@context.observed, |field|::WEB_EXCHANGE_ID).number,
+                method: method as u8,
+                status: |schema|::get(@context.observed, |field|::WEB_RESPONSE_STATUS).number,
+                length: |schema|::get(@context.observed, |field|::WEB_RESPONSE_BODY_LENGTH).number
+            };
+            true
+        }
+    };
+    saved
+}
+
+data Pair {
+    client: |raw|::Stream;
+    server: |raw|::Stream;
+    request: [u8; DIRECTION_BYTES];
+    response: [u8; DIRECTION_BYTES];
+}
+
+// The flow table has been rewound in the same way as --capture-flows.
+// Check every recorded chunk and EOF before reading from the object index.
+public machine replay(
+    file: |fs|::File,
+    source: @mutable |input|::Source,
+    chunks: @mutable [|file_checks|::Chunk],
+    table: @mutable |listing|::Listing,
+    entries: @mutable [|listing|::Cell],
+    conversations: u64,
+    choice: @Choice
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |files|::FilesystemContentRead + |io|::StandardOutput
+{
+    let outcome: i32 = match |pages|::allocate_zeroed::<Pair>(1) {
+        |pages|::ZeroedAllocation::Failed -> 4,
+        |pages|::ZeroedAllocation::Ready { storage } -> {
+            mutable allocation: |pages|::PageBuffer<Pair> = move storage;
+            let pairs: @mutable [Pair] = |pages|::as_mut_slice::<Pair>(@mutable allocation);
+            let status: i32 = match pairs.length == 1 && source.checks.checking && choice.first > 0 {
+                false -> 4,
+                true -> blocks? checked(file, source, chunks, table, entries, conversations, choice, @mutable pairs[0])
+            };
+            |pages|::release_plain::<Pair>(move allocation);
+            status
+        }
+    };
+    outcome
+}
+
+machine checked(
+    file: |fs|::File,
+    source: @mutable |input|::Source,
+    chunks: @mutable [|file_checks|::Chunk],
+    table: @mutable |listing|::Listing,
+    entries: @mutable [|listing|::Cell],
+    conversations: u64,
+    choice: @Choice,
+    pair: @mutable Pair
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead + |io|::StandardOutput
+{
+    let result: i32 = blocks? scan(file, source, chunks, table, entries, choice, pair, 1);
+    transition {
+        result != 0 -> result,
+        !source.checks.complete || table.count != conversations || table.limited != 0 -> |file_checks|::CHANGED,
+        _ -> emit(pair, choice.transfer)
+    }
+}
+
+machine scan(
+    file: |fs|::File,
+    source: @mutable |input|::Source,
+    chunks: @mutable [|file_checks|::Chunk],
+    table: @mutable |listing|::Listing,
+    entries: @mutable [|listing|::Cell],
+    choice: @Choice,
+    pair: @mutable Pair,
+    packet_number: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by 0xffffffffffffffff - packet_number
+{
+    let step: i32 = blocks? |input|::next_checked(source, file, 0xffffffffffffffff, false, chunks);
+    let start: u64 = source.start;
+    let stop: u64 = source.stop;
+    let status: i32 = match {
+        step != |input|::PACKET -> step,
+        start > stop || stop > |input|::CAPACITY -> |input|::INVALID,
+        _ -> observe(table, entries, choice, pair, packet_number, source.packet, @source.window.bytes[start..stop])
+    };
+    transition {
+        status == |input|::END_OF_INPUT -> 0,
+        status != 0 -> status,
+        packet_number == 0xffffffffffffffff -> 4,
+        _ -> blocks? scan(file, source, chunks, table, entries, choice, pair, packet_number + 1)
+    }
+}
+
+machine observe(
+    table: @mutable |listing|::Listing,
+    entries: @mutable [|listing|::Cell],
+    choice: @Choice,
+    pair: @mutable Pair,
+    packet_number: u64,
+    record: |record|::Record,
+    bytes: @[u8]
+) -> i32 {
+    let report: |packet|::Report = |packet|::inspect(bytes, record.link_type, record.original);
+    let scope: |conversation|::Scope = |conversation|::Scope { section: record.section, interface_id: record.interface_id };
+    let seen: |conversation|::Observation = |listing|::observe(table, entries, scope, packet_number, @report);
+    let transport: |packet|::Transport = report.transport;
+    let start: u64 = transport.offset;
+    let stop: u64 = start +| transport.captured;
+    let result: i32 = match {
+        seen.first != choice.first -> 0,
+        transport.protocol != 6 || stop < start || stop > bytes.length -> 9,
+        seen.reverse == choice.reverse -> {
+            |raw|::observe(@mutable pair.server, @mutable pair.response[..], @bytes[start..stop], transport.declared);
+            0
+        },
+        _ -> {
+            |raw|::observe(@mutable pair.client, @mutable pair.request[..], @bytes[start..stop], transport.declared);
+            0
+        }
+    };
+    result
+}
+
+machine emit(
+    pair: @Pair,
+    transfer: |selection|::Transfer
+) -> i32
+    reaches |io|::StandardOutput
+{
+    let client: u8 = |raw|::status(@pair.client);
+    let server: u8 = |raw|::status(@pair.server);
+    let requests: u64 = pair.client.extent;
+    let responses: u64 = pair.server.extent;
+    transition {
+        client == |raw|::LIMIT || server == |raw|::LIMIT -> 4,
+        client != |raw|::COMPLETE || server != |raw|::COMPLETE -> 9,
+        requests > 1048576 || responses > 1048576 -> 4,
+        _ -> |objects|::selected(@pair.request[..requests], @pair.response[..responses], transfer)
+    }
+}

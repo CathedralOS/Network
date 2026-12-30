@@ -10,6 +10,28 @@ The **check** target generates two local files over 2 MiB, verifies a final matc
 
 The time printed by Bash measures each complete pipeline including generation, pipe I/O, filtering, dissection and JSON export. This is a throughput test of scanning over large records with one matching field. It does not estimate the cost of full protocol decoding or printing every packet. For a rough GiB/s measurement divide four by elapsed seconds for each pipeline.
 
+## Aligned comparison
+
+```sh
+make -f tests/benchmarks/capture/Makefile programs compare-aligned
+```
+
+[The benchmark](alignment.mk) first distinguishes an extra 65,520-byte
+frame from a run of repeats. It checks the byte limit and a 31-packet
+deletion near the end of 40,965 TCP records. The final test pipes two
+classic PCAP files independently. Each has a common 4 GiB prefix and
+a marker packet. Only the first includes the DNS question before the
+common reply. It must report 65,538 equal pairs and the single removal
+at offset 4,294,967,366.
+
+Two Linux x86-64 runs with GNU time measured 25.91 and 8.74 seconds
+elapsed under different concurrent loads. Both measured 2,700 KiB
+peak resident memory for the timed command. Both generators
+ran separately. This input exercises long exact runs and one loss.
+Repeated mismatches require more work. For small, independently checked
+cases run `make -f tests/differential/Makefile alignment` with TShark
+and editcap.
+
 ## TCP sequence rollover
 
 ```sh

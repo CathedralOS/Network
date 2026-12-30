@@ -146,3 +146,20 @@ An interface sample describes the original observation interval. Never add
 successive samples or packet drop counts together without knowing the
 capture provider's semantics. A filtered subset still omits statistics
 blocks since their counts would describe the source rather than the subset.
+
+## Compare timestamps across captures
+
+Pass records to [`order.instant`](order.omg), then use
+[`epoch.difference(before, after)`](epoch.omg). The numbered result
+represents `after - before`. A missing time produces `Unknown` (1).
+The direction cases `Earlier` (2), `Equal` (3) and `Later` (4) distinguish
+negative, zero and positive differences. The magnitude is unsigned
+whole seconds and eight consecutive 16-digit fractional groups, most
+significant first. The last digit is always zero. Whole seconds may
+exceed a 64-bit integer when signed interface offsets differ.
+
+For storage in a format without a 128-bit integer, use
+`epoch.duration` to render exact decimal seconds. A text length of zero
+indicates an unknown or invalid value. See [paired capture output](../../../tools/inspect/guides/captures.md#compare-packet-clocks)
+for a consumer and [clock tests](tests.omg) for extreme offsets and
+borrowing across all 127 fractional places.
