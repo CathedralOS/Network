@@ -531,3 +531,24 @@ draining. For the ordinary sample send 12000 bytes and use a sleeping
 child process as socat's destination. The resulting packet boundaries
 and the number of zero advertisements depend on kernel buffers, timer
 granularity and scheduling. The checked-in inputs fix those details.
+
+## Multicast DNS and service records
+
+After `make inspect`, run `make -f tests/differential/Makefile mdns`.
+[Four independent payloads](mdns.hex) become UDP frames over IPv4 and
+IPv6 using text2pcap. [Compare](mdns.jq) both questions, cache flush,
+SRV, TXT, TTL and address fields with TShark. TShark combines the three
+resource sections, so the comparison concatenates them in wire order.
+It also converts integer flags to booleans, IN class to hexadecimal
+and the known address words to presentation form. The separate tree
+and filter checks require the sections to stay distinct.
+
+```sh
+build/inspect/inspect build/differential/mdns4.pcapng --tree --where 'dns.srv.port == 8080'
+build/inspect/inspect build/differential/mdns6.pcapng --tsv dns.qtype,mdns.qu --where 'dns.qname == web._http._tcp.local'
+```
+
+The transport headers are synthetic. The tests establish field and
+offset behavior. They exercise no live service. The
+`--dns` unicast transaction view skips these packets because unsolicited
+announcements and multiple responders do not follow its matching rules.

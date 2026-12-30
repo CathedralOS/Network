@@ -42,7 +42,7 @@ Use [the packet adapter](../packet/extension.omg) with a report from
 [`private_extension`](../packet/tests.omg) uses UDP port 9999 and a
 four-byte message. Private layers 27–31 and field IDs 32768–65535 stay
 separate from built-in additions. Validate the schema with `private_schema`.
-UDP ports 53, 123, 443 and 3478 are assigned. Existing DNS and DHCPv4 handling and
+UDP ports 53, 123, 443, 3478 and 5353 are assigned. Existing DNS and DHCPv4 handling and
 the linked NTP, QUIC and STUN adapters take precedence over private decoders.
 
 1. Call `payload(@report)`. Require `available`, a matching schema and

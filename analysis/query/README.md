@@ -227,12 +227,15 @@ single predicate API retains its decimal-only grammar.
 
 ## DNS selection
 
-Compare the first complete DNS question with `dns.qname=Example.test`
+Compare any complete DNS question with `dns.qname=Example.test`
 or select a zone and its descendants with `dns.qname_suffix=test`.
 Both accept `=`, `==` and `!=`. A bare `dns.qname` checks for the
 question. Missing names fail both equality and inequality. Literals use
 the [hostname profile](../../protocols/dns/README.md) without a trailing
-dot. Up to four such comparisons fit in one expression. Matching ignores
+dot. A [service label](../../protocols/dns/wire.omg) may begin with
+an underscore, as in `dns.qname=web._http._tcp.local`. Each comparison
+requires a matching occurrence. For example, with two different questions,
+one can satisfy equality and the other inequality. Up to four comparisons fit in one expression. Matching ignores
 ASCII case and respects label boundaries, including when a captured
 label contains a literal dot. No names are resolved or exported by a
 predicate.

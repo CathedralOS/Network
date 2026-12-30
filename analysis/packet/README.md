@@ -17,8 +17,8 @@ the query spelling. A repeated ID represents another occurrence in wire order.
 The entry point accepts Ethernet II (1) including up to two VLAN tags, raw
 IP (101), IPv4 (228), IPv6 (229), BSD NULL (0), LOOP (108), Linux cooked
 SLL (113) and SLL2 (276). The IP lengths bound each transport.
-The inspector does not reassemble traffic. UDP port 53 selects DNS by
-heuristic and sets dns_by_port. IPv4 UDP ports 67 and 68 together select
+The inspector does not reassemble traffic. UDP port 53 selects DNS and UDP port 5353 selects
+multicast DNS by heuristic. Both set dns_by_port. Port 53 takes precedence. IPv4 UDP ports 67 and 68 together select
 DHCPv4. The [extension adapter](extension.omg) handles otherwise unassigned
 UDP ports 123, 443 and 3478 and supports [private observations](../dissector/). These
 selections carry no authority or guarantee of intent.
@@ -28,7 +28,7 @@ selections carry no authority or guarantee of intent.
 | 1–4 | MAC addresses, EtherType and VLAN TCI occurrences |
 | 10–17 | IPv4 addresses, length, TTL, protocol, checksum and byte fragment offset |
 | 20–24 | UDP ports, length and checksum |
-| 30–38 | DNS header, first question, repeated answer types, TTLs and IN A values |
+| 30–38 | DNS header, questions, repeated answer types, TTLs and IN A values |
 | 40–49 | IPv6 address halves in network order, payload length, hop limit, flow label, each Next Header byte and fragment metadata |
 | 50–56 | ARP hardware and protocol types, operation and both address pairs |
 | 60–67 | ICMPv4 or ICMPv6 type, code, checksum, echo fields, error detail and MTU |
@@ -110,8 +110,7 @@ Ethernet and VLAN inherit the original frame size from their respective
 starting positions. IP and UDP lengths exclude link padding. IPv6 extensions
 nest in Next Header order, each enclosing the subsequent payload. TCP and
 ICMP inherit their IP payload length. DNS and DHCP inherit the UDP payload
-length. The first decoded DNS question and each answer are sibling ranges under
-DNS. A DNS answer's header ends at the start of its RDATA. The tree covers
+length. Questions and resource records are sibling ranges under DNS. A DNS answer's header ends at the start of its RDATA. The tree covers
 the existing decoder profile and leaves opaque payloads uninterpreted.
 
 ## Link adapters
@@ -155,15 +154,32 @@ bytes, starting at its transaction ID. Pass the payload after removing
 any transport framing. This uses the UDP DNS dissector with offsets
 relative to the message, no transport fields and `dns_by_port=false`.
 
-Inspect the first question and up to eight answers in wire order. More
-than one question leaves the first visible and stops with `UNSUPPORTED`.
-Budget checks can stop earlier with `LIMIT` before an answer would exceed
-the field or layer budget. Each complete answer has type, class, raw TTL
-and RDATA length. For IN A and AAAA the address follows. Other types
-retain their metadata, including compressed owner spans in the tree.
-An IN A or AAAA with an incorrect complete RDATA length has status
-`INVALID` and no address fields. A short record retains earlier answers.
-Use tree field ranges to associate addresses with the same answer's TTL.
+[Record dissection](decode/records.omg) handles up to eight questions
+and eight resource records in total, in wire order. Budget checks can
+stop earlier with `LIMIT` before a record would exceed the field or layer
+budget. Each complete record has type, class, raw TTL and RDATA length.
+For IN A and AAAA the address follows. An incorrect complete address length
+is `INVALID`. A short record retains earlier records. Use tree ranges
+to associate each address with its TTL.
+
+| IDs | Meaning |
+| --- | --- |
+| 311–312 | Multicast DNS question unicast-response bit and record cache-flush bit |
+| 313–318 | IN SRV priority, weight, port and encoded target length, PTR encoded target length, each TXT string length |
+| 320–326 | Authority type, class, TTL, data length, A and AAAA high and low words |
+| 330–336 | Additional type, class, TTL, data length, A and AAAA high and low words |
+
+Authority and additional sections use their own field IDs and layer
+names. Neither contributes to `dns.answer.a`. OPT uses its raw UDP payload
+size and extended flags in the class and TTL slots. It contributes no
+cache-flush bit. A multicast question's class and a multicast resource
+class exclude the high bit. No incoming record installs a cache entry.
+
+PTR and SRV target lengths count encoded bytes including compression
+pointers. The [wire decoder](../../protocols/dns/service.omg) also
+returns expanded names. A compressed SRV target requires multicast DNS.
+A TXT length covers its single length octet. At most 16 strings per
+record are reported. The field list omits TXT contents.
 
 The authoritative, recursion available, authenticated and reply code
 fields are specific to responses. The raw flags word is always available
