@@ -102,3 +102,24 @@ spaces. A delayed data segment cannot authorize a new connection or
 deliver stale bytes in those tests. Handle generations protect local
 references only. A real provider still needs unpredictable sequence
 numbers and a policy for retiring recently used tuples.
+
+## Reference runs
+
+Both traces came from Network `bdb4e95fdaec71c1423d2d3365a7e656c6576c4d`,
+Cathedral `cca8bf49a568db15db102940f8e359f5017e2a3a` and Omega
+`e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2`. These x86-64 boots
+used the [same kernel and VirtIO settings](../sharing/tap.md#ipv4-reference-run)
+as the sharing guest. Each passed the platform boundary check, 1047
+Omega package edges, 32 adapter, 17 socket and seven service comparisons
+on native and Psi. The staged source and artifact digests were rechecked
+after each run. The platform tree stayed unchanged.
+
+| Trace | First refused SYN | HOLD | Guest FIN | Late data | Guest reset | Final guest FIN |
+| --- | --- | --- | --- | --- | --- | --- |
+| IPv4 | 10 | 15 | 24 | 31 | 33 | 42 |
+| IPv6 | 14 | 20 | 29 | 36 | 38 | 48 |
+
+| Family | ELF bytes | ELF SHA-256 | Staged manifest SHA-256 |
+| --- | --- | --- | --- |
+| IPv4 | 281968 | `037b6d7b43cc4a5597e2c39d2879b23183f4cf54b2fa74fa45b587c904db91dd` | `6224ddd6b1098f467095358abfa1c5b4c22f0f68404e8e816cadb6bcfb6e06f6` |
+| IPv6 | 281968 | `a3cdfa7b0e5ca217d7a141b6190a17ba8e41a5f089ec12a2624a03d1d7123d9d` | `3af5b4ca4d233f05b9d3d4afac07878c221c784b37defab53ac222cd6d2c312b` |
