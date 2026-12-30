@@ -11,6 +11,7 @@ Choose the entry point by who owns credentials.
 | Event | First decision | Follow through |
 | --- | --- | --- |
 | Subscribe without cookies | [session.open or open_to](session.omg) validates the independent origin and destination | [Scheduler](../../clients/eventsource/schedule.omg) and [event decoder](../../protocols/sse/stream.omg) |
+| Read another origin from a page | [cross_origin.open](cross_origin.omg) binds a direct TCP or QUIC grant with credentials omitted | [Streaming CORS checks](../cors/#streaming-anonymous-responses) on every connection |
 | Subscribe from an active HTTPS page | [browser.open](browser.omg) checks the active profile and numeric route | [Shared cookie and HSTS policy](../navigation/upgrade.omg) |
 | A retry is due | [browser.step](browser.omg) or [session.step_to](session.omg) checks the grants before claiming a connection | [HTTP dispatch](../http/fetch.omg) and [stream lifetime](../http/streaming/exchange.omg) |
 | The listener declines an event | [session.consume](session.omg) cancels the scheduler | [HTTP cleanup](../http/streaming/transfer.omg) runs before the step returns |
@@ -160,6 +161,51 @@ events remain observed. Relative lifetimes start conservatively at request
 preparation so a long stream cannot extend a cookie or HSTS lifetime.
 The profile represents a first-party context only.
 
+## Read another origin from an active page
+
+Use [cross_origin.omg](cross_origin.omg) with the browser that loaded
+the initiating page. Keep its subscription and callback state private
+to the browser. The [shared peer application](../../tests/cors/events.omg)
+uses the same listener for HTTP/1.1, HTTP/2 and HTTP/3.
+
+1. Put one zeroed `Subscription` in the application record. Provide a
+   selector that borrows this same field on every call. The trusted
+   listener can update its own state but must preserve the subscription.
+   Copy event fields before returning if they need to outlive the call.
+2. Call `open` with the active browser, subscription, independent
+   [CORS grant](../cors/stream.omg), local interface, requested URL,
+   retry policy and exclusive monotonic deadline in milliseconds.
+   Use the empty interface for TCP or an explicit local address for
+   QUIC. The grant fixes the source and destination origins, partition,
+   exact normalized path with query, numeric peer including authorization
+   and target port, and trust file. Set `allow_options` to false. This
+   GET has no author fields requiring preflight.
+3. When due, call `publish` for TCP. For HTTP/3 call `publish_quic`
+   with the same local address. Supply the current authorization each
+   time, including after a disconnect. Each operation uses one fresh
+   connection and the [streaming budgets](../cors/#streaming-anonymous-responses).
+   There is no DNS, proxy, redirect or alternate-transport fallback.
+
+```omega
+let result: |session|::Result = blocks? |events|::publish::<Observer, select, accept>(
+    app, observer, grant, limits
+);
+```
+
+The request carries Origin, Accept text/event-stream and Cache-Control
+no-cache. A retry also carries the last committed event ID when present.
+A partial record at EOF cannot advance it. Replacing the numeric grant,
+changing path or trust, or leaving and returning to the initiating
+origin invalidates the subscription. The server must authorize sharing
+again on every response, including a terminal 204. Neither transport
+selects cookies or applies Set-Cookie, HSTS or cache effects.
+
+Only a shared 200 with exactly one valid event-stream Content-Type
+can deliver events. A listener returning false cancels immediately.
+Use `session.cancel` on the subscription channel between attempts.
+A later coding error or sharing refusal ends the subscription without
+invalidating earlier complete events. Keep transport diagnostics private.
+
 ## Loopback verification
 
 Run `make -f tests/eventsource/Makefile trace` with nginx, OpenSSL
@@ -176,3 +222,11 @@ checks cookie rotation across retry, redirect and 204, omission, cancellation,
 malformed metadata, sibling refusal and origin invalidation. The browser
 test also uses libpsl. Across both addresses the trace requires 36 sockets
 and matching closes, including both rejected TLS handshakes.
+
+
+Run `make -f tests/cors/Makefile trace` and
+`make -f tests/cors/Makefile quic` for cross-origin subscriptions.
+The [peer trace](../../tests/cors/events.txt) checks a UTF-8 cursor on a
+second connection, gzip decoding, no credentials, loss of sharing on
+retry, replacement of a numeric authorization, refusal of redirects and
+invalid MIME, callback cancellation and parser limits.
