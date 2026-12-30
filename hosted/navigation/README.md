@@ -125,6 +125,8 @@ let status: u8 = blocks? |browser|::pages(@mutable app, mode, route, partition, 
   HTTPS origin grant, timeout and slot budgets each time. Use
   `browser.resources` for subresources after binding an origin.
   The [DNSSEC adapter](../validated_navigation/) also offers `strict_visit`.
+  For a single GET through a caller-approved resolver and TCP race winner
+  use [routed browser navigation](../routed_browser/).
 - [Text URL processing](../idna/browser.omg) applies IDNA and encodes
   UTF-8 path and query text. Then [HSTS](#opt-in-strict-transport)
   runs before the HTTPS grant check, including on Location. An HTTP
@@ -278,3 +280,24 @@ Run `make -f tests/resources/Makefile` with nginx 1.26, OpenSSL and
 brotli. Two loopback listeners on ports 30710 and 30711 check shared
 HTTP/2 connections, request paths, path-scoped cookies, ordering across
 pages, independent failures and absence of contact on policy refusals.
+
+## Trusted provider integration
+
+[provider.omg](provider.omg) is a transport boundary for application
+integrators. Prefer the browser entry points above. The provider owns
+a fresh zeroed Exchange, the Browser and one Resource exclusively for
+the full operation. The Exchange contains selected cookie bytes. Never
+accept one from a peer or return it to page code.
+
+- Call `begin` once before resolving. On OK use only the prepared origin,
+  path and cookie field with the authorized, authenticated HTTPS peer.
+- Call `head` once with the provider-validated final
+  [metadata block](../../protocols/http/metadata.omg). Preserve separate
+  Set-Cookie fields. Exclude trailers and pseudo-fields. Enforce both
+  request budgets while staging the body in the job buffer.
+- Discard the exchange on any failure. Only a complete authenticated
+  result can set the job response status, version, length and OK outcome
+  and call `complete` once. The original grant, trust file and slot must
+  remain unchanged. Never synthesize an OK result or import untrusted
+  state. Completion updates HSTS and cookies and validates Location under
+  the same rules as ordered pages.

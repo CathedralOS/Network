@@ -36,20 +36,20 @@ check:
 	  if [[ $$code != 0 ]]; then cat observed.log unbound.log legacy.log frames.log; exit "$$code"; fi; \
 	  for attempt in {1..30}; do [[ $$(grep -c "GET /slow " observed.log) == 3 ]] && break; sleep .1; done; \
 	  kill "$${peers[0]}"; wait "$${peers[0]}"; unset 'peers[0]'; \
-	  diff -u expected.txt observed.log; \
+	  diff -u expected.txt observed.log; test "$$(cat wide.log)" = "/wide 8295 200"; \
 	  sed -n 's/^.*info: 127\.0\.0\.1 \(.* IN\)$$/\1/p' unbound.log >queries.txt; \
 	  LC_ALL=C sort queries.txt | uniq -c | awk '{print $$1,$$2,$$3,$$4}' | diff -u ../../../tests/routed_https/questions.txt -
 
 .PHONY: trace
 trace: TRACE = strace -f -qq -e trace=connect,close -o ../connect.log
 trace: check
-	test "$$(grep -c 'sa_family=AF_INET' build/routed_https/connect.log)" = 130
+	test "$$(grep -c 'sa_family=AF_INET' build/routed_https/connect.log)" = 141
 	test "$$(grep -c 'sin_port=htons(30700).*inet_addr("127.0.0.1")' build/routed_https/connect.log)" = 78
-	test "$$(grep -c 'sin_port=htons(30707).*inet_addr("127.0.0.1")' build/routed_https/connect.log)" = 10
-	test "$$(grep -c 'sin_port=htons(30701).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 21
+	test "$$(grep -c 'sin_port=htons(30707).*inet_addr("127.0.0.1")' build/routed_https/connect.log)" = 12
+	test "$$(grep -c 'sin_port=htons(30701).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 30
 	test "$$(grep -c 'sin_port=htons(3070[235]).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 4
 	test "$$(grep -c 'sin_port=htons(30706).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 11
 	test "$$(grep -c 'sin_port=htons(30708).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 2
 	test "$$(grep -c 'sin_port=htons(30709).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 1
 	test "$$(grep -c 'sin6_port=htons(3070[14]).*inet_pton(AF_INET6, "::1"' build/routed_https/connect.log)" = 3
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 130) }' build/routed_https/connect.log
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 141) }' build/routed_https/connect.log

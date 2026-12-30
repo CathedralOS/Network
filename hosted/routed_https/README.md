@@ -174,6 +174,20 @@ limits TLS wire traffic to 512 KiB per direction. Host libraries have
 their own internal allocation limits. Partial writes preserve their
 remaining ciphertext. WouldBlock uses Omega readiness polling.
 
+## Browser requests
+
+Use the optional [routed browser adapter](../routed_browser/) to share
+HSTS, credential selection and text URL processing with pooled sessions.
+
+For a trusted transport integration, `stream_exchange` accepts the same
+arguments as `stream_with_dns` with a selected Cookie field value before
+`max_body`. Empty omits the field. Only the application can authorize
+sending credentials to the canonical origin. The transport rejects more
+than 4096 bytes, controls and non-ASCII before resolving, and never
+forwards this value to a resolver or redirect. Do not pass a header
+line or a value selected by page content. All other entry points send
+no cookie.
+
 ## Incremental delivery
 
 Use `fetch.stream::<State, Sink>` with the same grants, CA files, endpoints
