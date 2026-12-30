@@ -727,8 +727,23 @@ All frame and flow metadata names with `tsv:true` in `--filters` can
 be selected. Missing values are empty, including absent clocks and
 the other transport's stream ID. A zero stream ID is valid.
 `frame.status` uses the lower-case status name. Boolean metadata uses
-1 and 0. Timestamps are raw capture ticks and resolution codes. JSON
+1 and 0. Raw timestamp ticks and resolution codes remain available. JSON
 also includes the signed seconds offset.
+
+Use the derived `frame.time_epoch` column and predicate for
+[exact Unix seconds](../../capture/pcapng/README.md#decimal-epoch-seconds)
+across interfaces sharing a common clock.
+
+```sh
+build/inspect/inspect tools/segments/fixtures/nano.pcap --tsv frame.time_epoch --where 'frame.time_epoch>=1.000123 && frame.time_epoch<2'
+build/inspect/inspect tools/inspect/fixtures/section-selection.pcapng --tsv frame.time_epoch,frame.time_ticks,frame.resolution
+```
+
+The first command selects packets 2 and 3, one nanosecond apart. In the
+second example packet 1 has no clock and gets an empty cell. Packet 2
+has 66,051 binary ticks at 2⁻¹⁰ s each and a −8 s offset. The result
+is exactly `56.5029296875`. Output retains sub-nanosecond digits.
+Use `!frame.time_epoch` to select untimed packets.
 
 Flow columns alone enable the unfiltered conversation index. A combined
 flow filter and projection share a single observation per packet. The

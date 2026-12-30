@@ -376,3 +376,13 @@ only this exchange on loopback. Run `gtlsclient --exit-on-all-streams-close
 -v v1 127.0.0.1 443 https://127.0.0.1/index.html` and repeat with v2.
 IDs, sizes and packet grouping can change. Regenerate the independent
 observations and verify offsets before updating the fixture.
+
+## Exact time selection
+
+[Clock checks](clock.mk) compare TShark's selected frame numbers and
+decimal Unix timestamps for a half-open interval against the
+[mixed-clock fixtures](../../tools/segments/fixtures/). They cover
+big-endian nanosecond PCAP, two PCAPNG sections, signed offsets and
+binary resolution. A separate fixture has an untimed packet and a
+timestamp at 56.5029296875 seconds. Check its exact value independently
+because TShark's `frame.time_epoch` exports nine fractional digits.

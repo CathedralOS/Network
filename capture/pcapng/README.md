@@ -67,3 +67,20 @@ denominator divides 10^127. Eight base-10^16 chunks represent up to 128
 decimal places exactly. Long division uses steps of at most 16 decimal
 or binary places. Each divisor divides the radix, so the remainder can be
 scaled and added to the next quotient chunk without a wide product.
+
+## Decimal epoch seconds
+
+[epoch.omg](epoch.omg) parses and formats exact, signed decimal Unix
+seconds for either capture format. `parse(bytes)` returns the same
+`Instant` used in ordering. Check `valid` before comparison. Supply an
+optional minus sign, 1–20 decimal digits, and optionally a dot followed
+by 1–127 digits. The supported range is −9223372036854775808 through
+27670116110564327422 seconds, inclusive. These are the extremes of a
+signed 64-bit offset plus an unsigned 64-bit count of whole seconds.
+
+`render(@instant)` returns a fixed buffer and its used length. Zero
+length signals an invalid instant. Output always has at least nine
+fractional digits and keeps every nonzero digit beyond nanoseconds.
+Negative fractional times use a minus sign on the full magnitude. The
+tests round-trip both one tick and the maximum tick count at every binary
+and decimal resolution code.
