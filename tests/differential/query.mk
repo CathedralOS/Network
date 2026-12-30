@@ -34,3 +34,30 @@ values:
 	for args in '--values' '--values dns.id,dns.qtype' '--values frame.time_epoch' '--values tls.record.length' '--decode mqtt 19883 --values mqtt.topic' '--decode http 80 --values mqtt.qos';do \
 	  rc=0; timeout 10 $(INSPECT) $(MQTT_INPUT) $$args >$(D)/values-bad 2>/dev/null || rc=$$?;test $$rc = 2 && test ! -s $(D)/values-bad || exit 1; \
 	done
+
+.PHONY: contains
+compare: contains
+contains:
+	mkdir -p $(D)
+	for item in \
+	  'tools/inspect/fixtures/objects.pcap|tcp.payload contains "GET "' \
+	  'tools/inspect/fixtures/objects.pcap|tcp contains 94:c0 && !(tcp.payload contains 94:c0)' \
+	  'tools/inspect/fixtures/objects.pcap|frame contains "Host:"' \
+	  'tests/replay/dns.pcap|udp.payload contains 65:78' \
+	  'tests/replay/dns.pcap|udp contains 00:35' \
+	  'tests/replay/dns.pcap|dns contains "example"' \
+	  'tests/replay/dns.pcap|ip contains c0:00:02' \
+	  'tests/differential/ipv6-options.pcap|ipv6 contains 20:01:0d:b8'; do \
+	  capture=$${item%%|*}; term=$${item#*|}; \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -Y "$$term" -T fields -e frame.number >$(D)/contains.reference; \
+	  test -s $(D)/contains.reference; \
+	  query=$$(printf '%s' "$$term" | sed 's/^ip /ipv4 /'); \
+	  timeout 10 $(INSPECT) "$$capture" --tsv frame.length --where "$$query" | tail -n+2 | cut -f1 | diff -u $(D)/contains.reference -; \
+	done
+	# The DNS message crosses TCP segment boundaries. Payload searches stay packet-local.
+	for scope in dns tcp.payload; do \
+	  term="$$scope contains b0:01:81:80:00:01:00:01"; \
+	  timeout 10 $(TSHARK) -n -r tests/differential/tcp-dns.pcap -Y "$$term" -T fields -e frame.number >$(D)/contains.reference; \
+	  timeout 10 $(INSPECT) tests/differential/tcp-dns.pcap --decode dns 53 --tsv dns.id --where "$$term" | tail -n+2 | cut -f1 | diff -u $(D)/contains.reference -; \
+	done
+	timeout 10 $(INSPECT) --filters | jq -es '[.[]|select(.infix=="contains")] | length==8 and all(.[]; .max_bytes==64 and (.bare or .tsv or .values|not))'

@@ -66,6 +66,12 @@ matching, a frame byte search for the ASCII label `example` and DNS TTL.
 Frame metadata checks compare selections by interface, number, original
 and captured length over mixed links and truncation on shortened DNS frames.
 
+Run `make -f tests/differential/Makefile contains` to compare the
+[byte searches](query.mk) against TShark for frame, IPv4, IPv6, TCP,
+UDP, payload and DNS scopes. The [DNS stream](tcp-dns.pcap) splits a
+response across packets 5 and 6. A search for its first eight bytes
+selects packet 6 in the reconstructed message and no individual payload.
+
 The [tree check](tree.jq) compares offsets and lengths from TShark's
 `jsonraw` representation on the same 65 synthetic rows. For the comparison,
 IPv6 extension header lengths are added to the base header size. Ethernet,

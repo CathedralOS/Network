@@ -49,10 +49,12 @@ build/inspect/inspect tools/inspect/fixtures/section-selection.pcapng --where 'f
 build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble --where 'frame.number=6 && frame.status=ok'
 ```
 
-Select up to 16 comma-separated names. JSON preserves every selected occurrence in wire order. `--tsv` writes a header even when nothing matches. Its first column is the packet number. Subsequent columns follow the requested order, with decimal wire values, empty cells for missing fields and comma-separated repeated values. Include [metadata and span columns](#metadata-and-span-columns) for status and provenance. Raw byte searches run on the captured frame and do not export matching bytes.
+Select up to 16 comma-separated names. JSON preserves every selected occurrence in wire order. `--tsv` writes a header even when nothing matches. Its first column is the packet number. Subsequent columns follow the requested order, with decimal wire values, empty cells for missing fields and comma-separated repeated values. Include [metadata and span columns](#metadata-and-span-columns) for status and provenance. [Byte searches](../../analysis/query/README.md#byte-searches) select a frame, IP packet, transport segment, transport payload or DNS message. No matching bytes are exported.
 
 ```sh
 build/inspect/inspect tests/replay/dns.pcap udp.src_port,dns.id --where 'ipv4.src=192.0.2.0/24 && frame.contains=6578616d706c65'
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --tsv tcp.seq --where 'tcp.payload contains "GET "'
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --tsv dns.id --where 'dns contains b0:01:81:80:00:01:00:01'
 build/inspect/inspect tests/differential/mixed.pcap --tsv vlan.tci,tcp.seq --where 'ipv6.src=2001:db8::/32 && (tcp.seq || udp.src_port > 1024)'
 ```
 
@@ -639,7 +641,9 @@ Correlation runs before filtering. JSON includes numeric metadata and a
 fields explicitly in TSV.
 
 TCP and frame fields, including `frame.contains`, use the completion
-packet. DNS field offsets in TSV start at the DNS ID, excluding the
+packet. `dns contains` searches the whole reconstructed message, so it
+can find bytes split between segments. DNS field offsets in TSV start
+at the DNS ID, excluding the
 two-byte prefix. For the stream position add `dns.tcp.offset` and 2.
 `dns.tcp.length` excludes the prefix. The start packet and zero-based
 stream offset identify its first byte. The message number starts at
