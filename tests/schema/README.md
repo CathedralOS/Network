@@ -83,6 +83,15 @@ ACK, window and payload length on 169 segments. The fixture also tests
 a filtered recovery, an exhausted flow table and truncation across a
 batch boundary. See [reader requirements](../../tools/inspect/guides/protobuf.md#tcp-segments).
 
+For a larger check, build `programs` in
+[the benchmark Makefile](../benchmarks/capture/Makefile), then run
+`make -f tests/schema/tcp.mk scale`. A Linux x86-64 run with 131,072
+conversations and 262,144 packets produced 24,960,552 bytes. The
+inspector peaked at 169,752 KiB RSS. After decoding the output with
+protoc, all 131,072 frame, stream and acknowledged-frame triples matched
+TShark in order. This synthetic workload retains one ACK boundary per
+sender. Memory use depends on the number and depth of active histories.
+
 ## Conversation reports
 
 [flows.omg](flows.omg) looks up the 56 fields across eight record types

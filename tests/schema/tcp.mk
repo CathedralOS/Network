@@ -62,3 +62,25 @@ check:
 	  test $$status = 2
 	  test ! -s $(D)/bad
 	done
+
+# Requires the benchmark generator from tests/benchmarks/capture/Makefile programs.
+TIME ?= /usr/bin/time
+.PHONY: scale
+scale:
+	mkdir -p $(D)
+	timeout 120 build/benchmarks/capture/capture_bench F </dev/null >$(D)/flows.pcap
+	ulimit -s 3072
+	$(TIME) -f '%e %U %S %M' -o $(D)/measurement timeout 180 build/inspect/inspect $(D)/flows.pcap --tcp --protobuf --flows 131072 --where tcp.analysis.acks_frame >$(D)/acks.pb
+	timeout 180 $(TSHARK) -n -r $(D)/flows.pcap -Y tcp.analysis.acks_frame -T fields -e frame.number -e tcp.stream -e tcp.analysis.acks_frame >$(D)/links
+	test "$$(wc -l <$(D)/links)" = 131072
+	timeout 180 $(PROTOC) -Itools/inspect --decode=$(TYPE) tcp.proto <$(D)/acks.pb | awk 'BEGIN {OFS="\t"}
+	  /^  packet:/ {packet=$$2}
+	  /^  stream:/ {stream=$$2}
+	  /^    ack_packet:/ {print packet,stream,$$2}
+	  /^    time: TIME_MEASURED$$/ {measured++}
+	  /^  selected:/ {selected=$$2}
+	  /^  untracked:/ {untracked=$$2}
+	  /^    records:/ {records=$$2}
+	  END {exit !(records==262144 && selected==131072 && measured==selected && untracked=="0")}' | cmp - $(D)/links
+	wc -c $(D)/acks.pb
+	cat $(D)/measurement
