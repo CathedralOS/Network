@@ -186,6 +186,43 @@ path the observed difference can include transit delay, buffering and
 differences between clocks. Check for duplicate frames before drawing
 conclusions about clock drift.
 
+### Correct the second clock
+
+If you have two independent synchronization events, append
+`--calibrate LEFT1 RIGHT1 LEFT2 RIGHT2` to either clock comparison.
+Each pair gives readings taken at the same instant on the two clocks.
+The left clock is the reference. For the shifted example above, use
+
+```sh
+build/inspect/inspect tests/differential/joins.pcap --compare build/later.pcapng --align --clocks --calibrate 1 3.300001 4 6.300001
+```
+
+All 15 paired packets keep their observed `delta_seconds` of 2.300001000.
+Each has `residual_seconds` of 0.000000000. For clocks running at
+different rates, the inspector linearly maps each right timestamp between
+the two right readings onto the interval between the two left readings.
+
+- Use signed Unix seconds, optionally with a decimal fraction. All four
+  anchors must fall on whole nanoseconds. Both intervals must increase
+  strictly and each span can reach 18,446,744,073.709551615 seconds.
+- A `mapped` row includes `corrected_after_time` in the left clock's
+  units. The calculation retains the input precision and rounds once to
+  the nearest nanosecond, with ties going later. `residual_seconds` is
+  that timestamp minus the original left timestamp at full precision.
+- A missing right reading gives `unavailable`. Outside the closed interval
+  the status is `outside`. Both return null corrected values. If only the
+  left reading is missing, the right clock can still be mapped but the
+  residual is null.
+- The comparison summary repeats the anchors. Counts under `calibrated`,
+  `outside_calibration` and `unavailable` refer to the right clock.
+  Earlier, equal and later counts always refer to raw measurements.
+
+Use one clock domain per side. Separate captures with multiple independent
+interface clocks before applying a single correction. Anchoring on packets
+that already include propagation delay absorbs that delay into the model.
+A residual is evidence relative to the chosen readings and can include
+timing error, queueing or a clock discontinuity. Neither input file changes.
+
 ### Compare across a router
 
 Use `--routed` when the observation points have different link headers,
