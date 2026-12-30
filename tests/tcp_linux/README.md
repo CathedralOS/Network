@@ -6,6 +6,9 @@ using two authorized listeners in one standalone service.
 See [the mixed socket lab](sockets.md) for one service driving concurrent
 IPv4 and IPv6 DNS and HTTP with four owner accounts.
 
+See [cumulative grant limits](allowance.md) for a partial TCP write
+and a read cutoff across two connections beside a second owner.
+
 See [TCP segment sizing](throughput.md) to compare 4 KiB and 1 MiB
 transfers with a fixed MSS and a route-derived MSS.
 

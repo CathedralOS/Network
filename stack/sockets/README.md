@@ -376,6 +376,9 @@ not bound packets or headers, receive-buffer occupancy, CPU time or
 retries. Peers can still send excess bytes. The provider chooses when to
 abort a stream, discard a message or revoke the grant.
 
+The [Linux grant lab](../../tests/tcp_linux/allowance.md) checks what
+reaches each peer and which bytes reach the owner.
+
 Run `make check-stack/sockets` for native and Psi comparisons. The
 [Linux peer lab](../../tests/tcp_linux/sockets.md) uses the same service
 to run DNS and HTTP on both families, lose a request, retire grants and

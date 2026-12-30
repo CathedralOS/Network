@@ -47,6 +47,7 @@ loopback:
 integration: $(addprefix check-,$(INTEGRATION)) inspect
 	@$(MAKE) --no-print-directory -f examples/cathedral/Makefile replay
 	@$(MAKE) --no-print-directory -f tests/tcp_linux/routers.mk replay
+	@$(MAKE) --no-print-directory -f tests/tcp_linux/allowance.mk replay
 	@$(MAKE) --no-print-directory -f tests/tcp_linux/idle.mk replay
 	@$(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk replay
 	@$(MAKE) --no-print-directory -f tests/tcp_linux/throughput.mk replay
