@@ -4,7 +4,7 @@ RUN = timeout 120 $(OMEGA) build
 SMALL_STACK = ulimit -s 6144 && timeout 10 build/inspect/inspect
 PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations \
            analysis/dissector analysis/dns analysis/http analysis/joins analysis/ntp analysis/packet \
-           analysis/query analysis/quic analysis/statistics analysis/streams analysis/stun \
+           analysis/query analysis/quic analysis/resp analysis/statistics analysis/streams analysis/stun \
            analysis/tcp \
            clients/alt_svc clients/cache clients/cookies clients/cors clients/dhcp clients/dns \
            clients/eventsource clients/hsts clients/http clients/mqtt clients/ntp clients/racing clients/stun \
