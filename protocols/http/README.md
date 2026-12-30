@@ -137,6 +137,11 @@ preflight and GET fields. There is no method or credential selection at
 this layer. The [CORS client](../../clients/cors/) decides when a
 preflight is required and when to expose a response.
 
+The `binary_put` check accepts only the `content-type` preflight name
+with an empty body or an actual binary upload of 1 to 65,536 bytes.
+[The browser adapter](../../hosted/cors/#send-one-binary-put) owns
+the method grant and preflight sequence.
+
 The separate Resume record carries a browser-owned Last-Event-ID for
 [EventSource](../../hosted/eventsource/). TCP and QUIC share the same
 UTF-8, control character, length and edge-space checks. A preflight or

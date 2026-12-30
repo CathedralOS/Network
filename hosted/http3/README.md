@@ -27,6 +27,12 @@ The [streaming CORS entry](../cors/#streaming-anonymous-responses)
 uses `fetch.anonymous_download` for independent header, idle and total
 deadlines. It checks the raw head and filters fields before delivery.
 
+For a [cross-origin binary PUT](../cors/#send-one-binary-put), use
+`put.put_to_quic`. The trusted adapter verifies a fresh preflight
+before calling `fetch.anonymous_put` with a nonempty upload. Flow
+control keeps an unsent suffix in the ordinary upload window. The
+response decoder and callbacks never need the request body.
+
 For HSTS, cookies, IDNA and Alt-Svc across navigations, start with
 [HTTP/3 browser navigation](../http3_browser/). It keeps browser state
 separate from the replacement trust model used by other transports.

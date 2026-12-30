@@ -23,7 +23,7 @@ When a parser rejects a message, identify the layer that stopped.
 
 - [TCP sequence acceptance](../ordered.omg) rejects a gap before any
   protocol-specific parsing. [TLS tests](tls.omg) exercise gaps, FIN,
-  wrap and retransmission.
+  wrap, retransmission and [certificate spans](../certificates.omg) across shared and split records.
 - [HTTP framing](../../../protocols/http/) checks lengths. [Object
   tests](http_objects.omg) check that a bad suffix prevents export.
 - [WebSocket tests](websocket.omg) split a Unicode character across
