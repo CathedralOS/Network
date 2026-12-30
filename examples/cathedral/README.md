@@ -51,9 +51,13 @@ the guest captures. The [sample check](Makefile) exports just the
 required Cathedral packages at the sibling's HEAD to a temporary directory,
 creates a detached snapshot there and runs `--check --verify` on the staged
 app. It does not change the source checkout. CI checks Cathedral revision
-`a7e77ec6d5c292aa235f546633242f8a88cc4f41` this way.
+`3f243d88215bb68fca5fb5c016dc560007a6b044` this way. CI also checks
+the direct sibling build and runs Cathedral's broker tests. Use the
+same sibling names and revision for the commands below.
 
 ```bash
+timeout 180 omega --check --verify --target linux_x86_64 examples/cathedral/build.omg </dev/null
+timeout 240 omega build --compare-tests --build-dir build/cathedral-broker ../Cathedral/source/platform/services/network/build.omg </dev/null
 make -f examples/cathedral/Makefile check
 make inspect
 make -f examples/cathedral/Makefile replay
@@ -92,14 +96,12 @@ kernel and the host packaging utilities use separate detached
 worktrees. Each guest run starts from a fresh Git archive of the
 kernel checkout. The following prerequisites apply to the pins below.
 
-- Cathedral's user runtime still has the older boolean, calling-module,
-  layout and Gate carrier spellings. The [staging target](Makefile) only
-  touches ten files used by this app. [runtime.patch](runtime.patch)
-  updates control flow in eight of them. It preserves the checked gate
-  ABI and keeps the large byte loops in terminal position. It also adds
-  a bounded VirtIO transmit operation. The driver waits for its single
-  descriptor to return before the next send or device release. It never
-  retries a submission with uncertain completion.
+- The [platform migration](https://github.com/CathedralOS/Cathedral/pull/1142)
+  supplies current gate bindings, broker pages and bounded VirtIO transmit
+  on the pinned release. The driver waits for its single descriptor to
+  return and never repeats a submission with uncertain completion.
+  The staging target writes only beneath `distribution/lab/network/Network`.
+  The kernel, runtime and other platform sources stay unchanged.
 - Current kernel and component-packager tools use the newer compiler.
   The ELF extractor, user builder, manifest, linker and bundle tool
   still require older source syntax. Build those host utilities from
@@ -140,7 +142,7 @@ timeout 180 omega build --build-dir build/inspect tools/inspect/build.omg </dev/
 git clone https://github.com/CathedralOS/Cathedral.git "$LAB/Cathedral"
 git clone https://github.com/CathedralOS/Omega.git "$LAB/Omega"
 cd "$LAB/Cathedral"
-git switch --detach 1cee10a8ebebb45d0611f5df6f71f821fe1924bf
+git switch --detach 3f243d88215bb68fca5fb5c016dc560007a6b044
 git worktree add --detach "$LAB/Cathedral-tools" 9594cd9f30395574b0c4a4ab8cbbe67e22373b6e
 cd "$LAB/Omega"
 git fetch origin e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2
@@ -212,45 +214,34 @@ serial logs and per-peer logs in the printed directory under
 `build/network-guest/`. Each run keeps its own archive and build outputs.
 They can be discarded after review.
 
-### Staging a compatible platform
-
-The default `MIGRATE=1` is required for the two Cathedral pins used above
-and in CI. When testing a Cathedral revision that already has the runtime,
-broker and driver changes described under [Deployment scope](#deployment-scope),
-pass `MIGRATE=0` to `check` or `smoke`. This skips all platform rewrites
-and patching. The smoke target also checks that the platform tree still
-matches the snapshot after formatting. The five older host utilities
-are still required.
+### Staging a guest separately
 
 For separate packaging work, the lower-level target
 `make -f examples/cathedral/Makefile stage APP=/absolute/path` requires
 the root of a detached disposable Cathedral worktree with each input
 tracked and unmodified, an absent output directory and no symlinks in
-the input or output paths. It has the same `MIGRATE` switch. Unlike
+the input or output paths. Unlike
 `check` and `smoke`, this target writes to that worktree.
 
 ## Verification
 
-The clean 1cee10a8 kernel passed the smoke harness with Omega
+The clean 3f243d88 kernel passed the smoke harness with Omega
 e1b53fc4de4. W^X, timer wakes, Ring 3 system call and fault containment
-were reported. Its EFI image was copied unchanged. The isolated app
-build passed the source-layout check with 1037 Omega package edges,
-the 120-entry ABI check for x86-64 and AArch64, and all 31 adapter and
-11 socket tests on native and Psi. The harness and boundary checker
+were reported. The guest used the resulting EFI image unchanged. The
+isolated application passed source layout with 1037 Omega package edges,
+the 120-entry ABI check for x86-64 and AArch64, 31 adapter tests and 12
+socket tests on native and Psi. The harness and boundary checker
 reported unreachable branches. The app build reported the two deliberate
-optimizer selections.
+optimizer selections. The platform tree remained unchanged.
 
 With QEMU 10.0.13, LLVM 19, dnsmasq 2.91 and a 261488-byte x86-64
-ELF, two complete sets of boots returned 0, 12 and 14 as expected.
-Each TCP run completed the retry, acknowledged the transferred pages, released
-the socket and broker grants and waited for the provider. TShark verified
-every IPv4, UDP and TCP checksum in the saved captures. The DNS refusal
-released the channel without sending TCP. QEMU used software emulation
-and a single vCPU. This is a lab application with an explicit compatible
-build path. The stock desktop and other profiles were outside this test.
+ELF the three boots returned 0, 12 and 14 as expected. TShark verified
+every IPv4, UDP and TCP checksum. In the successful run the DNS reply
+appeared at record 13 and the TCP handshake started at 16. The altered
+body run started TCP at 14. The inspector extracted both response
+bodies byte-for-byte as in the saved fixtures. The refusal had no TCP
+traffic. Only this lab profile was tested, using a single emulated vCPU.
+The checked-in captures are the original 1cee10a8 fixtures.
 
-The automated smoke target also passed all three boots from a fresh
-1cee10a8 archive with the default migration. A second run used a local
-Cathedral branch with the ten platform files already migrated and
-`MIGRATE=0`. The platform diff stayed empty and the same three program
-results were observed.
+For the historical ten-file compatibility patch and its original
+1cee10a8 platform pin, see [the previous guest procedure](https://github.com/CathedralOS/Network/tree/3b52803fc47f615aab352f3a56a6037de2a61be7/examples/cathedral).

@@ -14,7 +14,7 @@ preserve their public names with transparent type aliases. Only the
 fields of the aliased types. See the [guest Build](../../examples/cathedral/build.omg).
 
 The adapter composes Network codecs under the untagged fixed-header IPv4 and
-IPv6 UDP policies in Cathedral at a7e77ec6. Both require known peers, positive
+IPv6 UDP policies in Cathedral at 3f243d88. Both require known peers, positive
 hop count, nonzero ports, matching lengths and a valid nonzero UDP checksum.
 IPv4 checks its header checksum and refuses fragments. IPv6 has no extension
 headers in this profile. Ethernet padding is outside the IP length. Return

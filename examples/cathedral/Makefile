@@ -9,8 +9,6 @@ NETWORK := $(CURDIR)
 SAMPLE := examples/cathedral
 PACKAGE := source/distribution/lab/network/Network/examples/cathedral
 
-MIGRATE ?= 1
-
 define stage_archive
 	git -C "$$tmp" init -q
 	git -C "$$tmp" add -f .
@@ -56,19 +54,6 @@ stage:
 	    test "$$(realpath -- "$$path")" = "$$root/$$path"
 	    git show "HEAD:$$path" | cmp - "$$path"
 	done
-	case "$(MIGRATE)" in
-	    1)
-	        sed -i -E 's/\<bool\>/bool8/g' "$${paths[@]}"
-	        sed -i 's|{std}/calling.omg|{std}/calling/calling.omg|' \
-	            "$$runtime"/{kernel,arch/x86_64/calling,arch/aarch64/calling,arch/aarch64/kernel}.omg
-	        sed -i 's/::FixedLayout</::Layout</g' "$$runtime/kernel.omg"
-	        sed -i -E 's/Gate(Low|High|Extra)Fields::KernelIssued/Gate\1::KernelIssued/g' \
-	            "$$runtime"/{kernel,arch/aarch64/kernel}.omg
-	        git apply "$$NETWORK/examples/cathedral/runtime.patch"
-	        ;;
-	    0) ;;
-	    *) echo 'Expected MIGRATE=0 or MIGRATE=1' >&2; exit 1 ;;
-	esac
 	for d in core/internet protocols/{ethernet,arp,ipv4,ipv6,icmp,udp,tcp,dhcp,ndp,dns,http} clients/{dhcp,dns} endpoints/tcp_window stack/{configuration,neighbor,pmtu,routing,transport,sockets} integrations/cathedral examples/cathedral; do
 	    mkdir -p "$$stage/$$d"
 	    cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
