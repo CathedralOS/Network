@@ -73,8 +73,10 @@ build/inspect/inspect tools/inspect/fixtures/objects.pcap --follow 1 --objects
 ### Decode a stored representation
 
 The [optional decoder](guides/objects.md#decode-a-stored-representation)
-handles supported content codings. The default build exports the
-stored representation.
+handles gzip, zlib and Brotli. Use `--large --decoded N --max-bytes B`
+for a bounded export from a seekable HTTP/1.1 capture. Add `--http2`
+between `--large` and `--decoded` for HTTP/2. The default build exports
+the stored representation.
 
 ## Exit codes
 
