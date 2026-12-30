@@ -2,7 +2,8 @@
 
 Run `make -f tests/turn/Makefile check` with the [client prerequisites](../../clients/turn/).
 Each loopback route exercises a separate authenticated allocation, lifetime
-refresh, single peer permission, request and reply, and explicit deletion.
+refresh, single peer permission, request and reply, ChannelBind, renewal,
+two ChannelData round trips and explicit deletion.
 A valid response with a mismatched control or relay family must leave the
 transaction pending. The fixture uses public, disposable test credentials.
 
@@ -13,6 +14,21 @@ transaction pending. The fixture uses public, disposable test credentials.
 | 30640 | 127.0.0.1 | ::1 |
 | 30642 | ::1 | 127.0.0.1 |
 
+## Bound channels
+
+`channels.pcap.gz` contains 80 frames. In a disconnected network namespace
+with only loopback up, build the `program` target. Start the Network capture
+tool with `--loopback 30635 100 4` and run the `exercise` target. Compress
+capture output with `gzip -n`. The original run timed out after four seconds
+with 80 frames written and zero reported drops. The offline `replay` target
+checks all eight request and response links with two-pass TShark. It also
+checks the peer family, peer port, channel ID and exact payloads. The seven
+request bytes and five reply bytes each cost four additional UDP payload
+bytes when sent in a channel.
+
+## Unbound indications
+
+The earlier exercise at f59d7ba omitted the channel phase.
 `dual.pcap.gz` contains only the synthetic client and coturn 4.6.1 server
 datagrams on UDP 30635. In a private network namespace with only loopback
 enabled, run the Network capture tool with `--loopback 30635 64 4` before

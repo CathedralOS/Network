@@ -18,6 +18,12 @@ replay:
 	  -e frame.number -e udp.srcport -e udp.dstport -e stun.type -e stun.att.family \
 	  -e stun.att.ipv4 -e stun.att.ipv6 -e stun.att.port -e stun.att.lifetime >build/turn/fields
 	awk -F '\t' -f tests/turn/dual.awk build/turn/fields
+	gzip -dc tests/turn/channels.pcap.gz >build/turn/channels.pcap
+	timeout 10 $(TSHARK) -n -2 -r build/turn/channels.pcap -d udp.port==30635,stun -T fields \
+	  -e frame.number -e udp.srcport -e udp.dstport -e stun.type -e stun.att.channelnum \
+	  -e stun.channel -e stun.length -e stun.att.family -e stun.att.port -e udp.payload \
+	  -e stun.response-in -e stun.response-to >build/turn/channels.tsv
+	awk -F '\t' -f tests/turn/channels.awk build/turn/channels.tsv
 
 program:
 	@test "$$(sed -n 's/^ *\([^:]*\):.*/\1/p' /proc/net/dev)" = lo
