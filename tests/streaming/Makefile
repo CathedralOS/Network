@@ -26,7 +26,7 @@ check:
 	  $(NGHTTPD) -a 127.0.0.1 -d public 30673 peer.key peer.pem >h2.log 2>&1 & peers+=($$!); \
 	  (cd public; exec openssl s_server -quiet -HTTP -accept 127.0.0.1:30672 -key ../peer.key -cert ../peer.pem) >legacy.log 2>&1 & peers+=($$!); \
 	  sleep .3; for pid in "$${peers[@]}"; do kill -0 "$$pid"; done; \
-	  code=0; timeout 30 ../streaming "$$PWD/peer.pem" </dev/null || code=$$?; \
+	  code=0; G_DEBUG=fatal-warnings timeout 30 ../streaming "$$PWD/peer.pem" </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then cat observed.log legacy.log; exit "$$code"; fi; \
 	  kill "$${peers[0]}"; wait "$${peers[0]}"; unset 'peers[0]'; \
 	  diff -u expected.txt observed.log; printf '\000\377\001\000' | cmp - public/save
