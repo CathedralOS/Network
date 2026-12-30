@@ -1,0 +1,204 @@
+use application.omg as app;
+use {network_tls_flow}/channel.omg;
+use {network_websocket2_client}/session.omg;
+use {network_websocket2_client}/events.omg;
+use {network_websocket}/wire.omg as ws;
+use {omega}/language/core/collections/slice.omg;
+
+public data Connection {
+    session: |session|::Session;
+    interactive: bool8;
+    result: |app|::Result;
+    random: [u8; 1024];
+    used: u64;
+    input: [u8; 16384];
+    start: u64;
+    stop: u64;
+    payload: [u8; 4096];
+}
+
+machine stop(
+    status: u8
+) -> |channel|::Step {
+    |channel|::Step { status: status, write: 0 }
+}
+
+machine write(
+    connection: @mutable Connection,
+    event: |events|::Event
+) -> |channel|::Step {
+    match event.masked {
+        true -> {
+            connection.used = connection.used +| 4;
+        },
+        false -> {}
+    };
+    transition {
+        event.kind == |events|::Kind::Refused -> stop(|channel|::REFUSED),
+        event.kind == |events|::Kind::Invalid -> stop(|channel|::INVALID),
+        event.kind == |events|::Kind::Limit -> stop(|channel|::LIMIT),
+        event.kind == |events|::Kind::Complete -> stop(|channel|::OK),
+        _ -> |channel|::Step { status: |channel|::MORE, write: event.write }
+    }
+}
+
+machine act(
+    connection: @mutable Connection,
+    command: |app|::Command,
+    event: |events|::Event,
+    key: u32,
+    output: @mutable [u8]
+) -> |channel|::Step {
+    let closing: [u8; 2] = [3, 232];
+    let size: u64 = match command {
+        |app|::Command::Text { length } -> length,
+        |app|::Command::Binary { length } -> length,
+        _ -> 0
+    };
+    let opcode: u8 = match command {
+        |app|::Command::Text { length } -> |ws|::TEXT,
+        |app|::Command::Binary { length } -> |ws|::BINARY,
+        _ -> |ws|::CLOSE
+    };
+    let result: |channel|::Step = match {
+        command in |app|::Command::Cancel -> stop(|channel|::CANCELLED),
+        command in |app|::Command::Wait -> write(connection, event),
+        event.kind == |events|::Kind::Closed -> stop(|channel|::INVALID),
+        size > 4096 -> stop(|channel|::LIMIT),
+        _ -> {
+            let sent: |events|::Event = match opcode == |ws|::CLOSE {
+                true -> |session|::send(@mutable connection.session, event.stream, opcode, @closing[..], key, output),
+                false -> |session|::send(@mutable connection.session, event.stream, opcode, @connection.payload[..size], key, output)
+            };
+            match sent.write != 0 && opcode != |ws|::CLOSE {
+                true -> {
+                    connection.result.sent = connection.result.sent +| 1;
+                },
+                false -> {}
+            };
+            write(connection, sent)
+        }
+    };
+    result
+}
+
+machine notify<State, const React: |app|::Delivery<State>>(
+    connection: @mutable Connection,
+    state: @mutable State,
+    event: |events|::Event,
+    key: u32,
+    output: @mutable [u8]
+) -> |channel|::Step {
+    let notice: |app|::Notice = match event.kind {
+        |events|::Kind::Opened -> {
+            connection.result.opened = connection.result.opened +| 1;
+            |app|::Notice::Opened
+        },
+        |events|::Kind::Closed -> {
+            connection.result.closed = connection.result.closed +| 1;
+            |app|::Notice::Closed { code: event.close_code }
+        },
+        _ -> {
+            connection.result.received = connection.result.received +| 1;
+            match event.kind == |events|::Kind::Text {
+                true -> |app|::Notice::Text,
+                false -> |app|::Notice::Binary
+            }
+        }
+    };
+    let slot: u64 = event.stream / 2;
+    let size: u64 = event.length;
+    let result: |channel|::Step = match slot < 2 && size <= 4096 {
+        true -> {
+            let command: |app|::Command = React(state, event.stream, notice, @connection.session.tunnels[slot].message[..size], @mutable connection.payload[..]);
+            act(connection, command, event, key, output)
+        },
+        false -> stop(|channel|::INVALID)
+    };
+    result
+}
+
+machine poll<State, const React: |app|::Delivery<State>>(
+    connection: @mutable Connection,
+    state: @mutable State,
+    key: u32,
+    output: @mutable [u8]
+) -> |channel|::Step {
+    let ready: bool8 = connection.interactive && connection.session.tunnels[0].opened && !connection.session.tunnels[0].closing;
+    let result: |channel|::Step = match ready {
+        false -> stop(|channel|::MORE),
+        true -> {
+            let command: |app|::Command = React(state, 1, |app|::Notice::Poll, "", @mutable connection.payload[..]);
+            let event: |events|::Event = |events|::Event { kind: |events|::Kind::Progress, stream: 1, .. };
+            match command in |app|::Command::Wait {
+                true -> stop(|channel|::IDLE),
+                false -> act(connection, command, event, key, output)
+            }
+        }
+    };
+    result
+}
+
+// A single TLS read can produce many messages or require several
+// responses. Yield at every write. Resume on the flush notification.
+machine drain<State, const React: |app|::Delivery<State>>(
+    connection: @mutable Connection,
+    state: @mutable State,
+    deadline: u64,
+    output: @mutable [u8]
+) -> |channel|::Step
+    terminates?
+{
+    let start: u64 = connection.start;
+    let end: u64 = connection.stop;
+    let used: u64 = connection.used;
+    mutable again: bool8;
+    let result: |channel|::Step = match {
+        |channel|::now() >= deadline -> stop(|channel|::TIMEOUT),
+        start > end || end > 16384 || used > 1020 -> stop(|channel|::LIMIT),
+        _ -> {
+            let key: u32 = ((connection.random[used] as u32) << 24) | ((connection.random[used + 1] as u32) << 16) | ((connection.random[used + 2] as u32) << 8) | (connection.random[used + 3] as u32);
+            let event: |events|::Event = |session|::next(@mutable connection.session, @connection.input[start..end], key, output);
+            connection.start = start +| event.consumed;
+            again = event.kind != |events|::Kind::Read;
+            match {
+                event.kind == |events|::Kind::Opened || event.kind == |events|::Kind::Text || event.kind == |events|::Kind::Binary || event.kind == |events|::Kind::Closed ->
+                    notify::<State,
+                React>(connection, state, event, key, output), event.kind == |events|::Kind::Read -> poll::<State,
+                React>(connection, state, key, output), _ -> write(connection, event)
+            }
+        }
+    };
+    transition {
+        again && result.status == |channel|::MORE && result.write == 0 -> drain::<State,
+        React>(connection, state, deadline, output), _ -> result
+    }
+}
+
+public machine step<State, const React: |app|::Delivery<State>>(
+    connection: @mutable Connection,
+    state: @mutable State,
+    version: i32,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> |channel|::Step
+    terminates?
+{
+    connection.result.tls_version = version;
+    let ready: bool8 = match {
+        bytes.length == 0 -> true,
+        connection.start != connection.stop -> false,
+        _ -> {
+            connection.start = 0;
+            connection.stop = bytes.length;
+            |slice|::copy_bytes_range(bytes, @mutable connection.input[..], 0, 0, bytes.length)
+        }
+    };
+    transition {
+        eof || !ready -> stop(|channel|::INVALID),
+        _ -> drain::<State,
+        React>(connection, state, deadline, output)
+    }
+}

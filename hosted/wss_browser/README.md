@@ -1,5 +1,7 @@
 # WebSocket upgrades in an HTTPS browser profile
 
+For anonymous RFC 8441 sessions see [WebSocket over HTTP/2](http2/).
+
 Use [run_to](session.omg) when a trusted application has an active
 [HTTPS profile](../navigation/browser.omg), an explicit numeric peer
 and an exact canonical WSS URL grant. See [the browser test](../../tests/wss_browser/main.omg)

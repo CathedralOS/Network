@@ -8,6 +8,7 @@ PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations 
            analysis/tcp \
            clients/alt_svc clients/cache clients/cookies clients/cors clients/dhcp clients/dns \
            clients/eventsource clients/hsts clients/http clients/mqtt clients/ntp clients/racing clients/stun \
+           clients/websocket/http2 \
            core/internet \
            protocols/arp protocols/dhcp protocols/dns protocols/ethernet protocols/http \
            protocols/http2 protocols/icmp protocols/ipv4 protocols/ipv6 protocols/mqtt \
@@ -46,6 +47,7 @@ loopback:
 integration: $(addprefix check-,$(INTEGRATION)) inspect
 	@$(MAKE) --no-print-directory -f examples/cathedral/Makefile replay
 	@$(MAKE) --no-print-directory -f tests/tcp_linux/routers.mk replay
+	@$(MAKE) --no-print-directory -f tests/tcp_linux/idle.mk replay
 	timeout 10 build/check/tests/replay/replay </dev/null >build/dns.pcap
 	cmp tests/replay/dns.pcap build/dns.pcap
 	timeout 10 build/inspect/inspect tests/cathedral_http/exchange.pcap --follow 13 --http </dev/null >build/cathedral-http.jsonl
@@ -64,6 +66,7 @@ bench:
 	timeout 30 build/benchmarks/packet/packet_bench </dev/null
 
 verify: format-check test loopback integration bench
+	@$(MAKE) --no-print-directory -f tests/packages/Makefile catalog
 
 .PHONY: psl
 psl:

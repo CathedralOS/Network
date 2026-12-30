@@ -563,6 +563,21 @@ and repeated names, expiration, loss, partial messages, fatal alerts and
 backward timestamps. A 65-way partial-hello workload tests exhaustion.
 The original OpenSSL control and retry captures are checked separately.
 
+Run `make -f tests/differential/Makefile tls-evidence` to compare
+[packet identities](tls-evidence.jq) to an editcap selection. A
+ClientHello spans two TLS records and three TCP segments. TShark
+recovers both completions and two duplicate segments on a control
+connection. For a repeated prefix carrying fresh bytes, the test uses
+the exact packet set and reopens the export. The same recipe checks
+ambiguous and missing DNS, rejected overlaps, reordered packets, an
+ACK-only stream, truncation of history and both TLS resource limits.
+
+Run `make -f tests/differential/Makefile service-times` to compare
+[service phase counts and percentile bounds](service-times.jq).
+The first connection's six durations come from TShark timestamps.
+Ambiguous names must leave only the independent TCP and TLS samples.
+The same recipe checks a missing port and a constrained TLS workspace.
+
 ## Conversation selection and opening timing
 
 [conversations.jq](conversations.jq) reconstructs five inputs from

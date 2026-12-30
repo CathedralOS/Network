@@ -29,6 +29,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Remove application data and annotations while retaining identifying headers | `--capture-headers` | [Keep fixed headers](guides/captures.md#keep-fixed-headers) |
 | Replace IP addresses and remove link identifiers on selected packets | `--capture-masked` | [Mask addresses](guides/captures.md#mask-addresses) |
 | Save a TCP segment and the frames it references | `--tcp --capture-exchanges` | [TCP links](guides/captures.md#save-direct-tcp-references) |
+| Save a connection through the first TLS reply | `--joins --tls PORT --capture` | [TLS evidence](guides/joins.md#retain-the-first-tls-reply) |
 | Save the DNS and handshake evidence for a TCP opening | `--joins --capture` | [Referenced packets](guides/joins.md#save-the-referenced-packets) |
 | Save a UDP question, truncated reply and paired TCP retry | `--dns --fallback --capture-exchanges` | [DNS fallback packets](guides/dns.md#save-the-udp-and-tcp-exchange-together) |
 | Save paired unicast UDP questions and replies | `--dns --capture-exchanges` | [DNS datagrams](guides/dns.md#dns-over-udp) |
@@ -128,7 +129,7 @@ predicate, use [`--decode web PORT[,PORT] --decoded --max-bytes B --where EXPR`]
 | 5 | Malformed, incomplete or unsupported capture |
 | 6 | Export failed, including an output line over 16384 bytes |
 | 8 | No observed TCP conversation starts at the given packet number |
-| 9 | Requested binary TCP direction lacks complete, consistent sequence evidence |
+| 9 | Requested TCP data or TLS evidence lacks a complete, consistent stream |
 | 10 | Unsupported, malformed or incomplete HTTP exchange or object stream |
 | 11 | Requested object absent or no complete response matched the filter |
 | 15 | Compressed output requested from the build without a decoder |

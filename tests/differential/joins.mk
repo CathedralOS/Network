@@ -90,6 +90,55 @@ tls-joins:
 	  jq -es 'length==2 and .[0].tls.status=="retry" and .[0].tls.client_packet==4 and .[0].tls.server_packet==6 and .[0].tls.version==772'
 	gzip -dc $(SRC)/tls-controls.pcap.gz | timeout 10 $(INSPECT) /dev/stdin --joins --tls 18444 | \
 	  jq -es 'map(.tls.alert)==[70,120,null,null] and .[2].tls.status=="server_hello" and .[2].tls.server_packet==26'
-	for args in '--tls' '--tls 0' '--tls 65536' '--tls abc' '--tls 443 --protobuf' '--tls 443 --capture'; do \
+	for args in '--tls' '--tls 0' '--tls 65536' '--tls abc' '--tls 443 --protobuf' '--tls 443 --capture --latency'; do \
 	  rc=0; timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins $$args >/dev/null 2>&1 || rc=$$?; test "$$rc" = 2; \
 	done
+
+.PHONY: service-times
+compare: service-times
+service-times: tls-joins
+	ulimit -s 6144; timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins --tls 443 --latency >$(D)/service-times.jsonl
+	jq -esf $(SRC)/service-times.jq $(D)/service-times.jsonl
+	# Recover the first connection's six phase durations from the TShark clock.
+	timeout 10 $(TSHARK) -nr $(D)/joins-tls.pcap -Y 'tcp.stream==0 or frame.number<3' -Tfields -e frame.number -e frame.time_relative | \
+	  awk '{ticks[$$1]=int($$2*1000000+.5)} END {print ticks[2]-ticks[1];print ticks[3]-ticks[2];print ticks[5]-ticks[3];print ticks[7]-ticks[5];print ticks[9]-ticks[7];print ticks[9]-ticks[1]}' >$(D)/service-times.reference
+	timeout 10 $(INSPECT) $(D)/joins-tls.pcapng --joins --tls 443 --latency --where 'tcp.stream=0' | \
+	  jq -r 'select(.samples==1 and .p50.low==.p99.high) | (.p50.low|tonumber)*1000000|round' | diff -u $(D)/service-times.reference -
+	timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins --tls 443 --latency --where 'tcp.stream=2' | \
+	  jq -es 'map(.samples)==[0,0,1,1,1,0,null] and .[-1].selected==1 and .[-1].responses==12'
+	timeout 10 $(INSPECT) $(D)/joins-tls.pcap --joins --tls 8443 --latency | \
+	  jq -es 'length==7 and all(.[:6][]; .samples==0 and .missing==0 and .p50==null) and .[-1].selected==0'
+	rc=0; timeout 10 $(INSPECT) $(D)/joins-busy.pcap --joins --tls 443 --latency >$(D)/service-limited.jsonl 2>/dev/null || rc=$$?; test "$$rc" = 4
+	jq -es 'length==7 and .[2].samples==65 and .[4].missing==65 and .[-1].tls_limited==1' $(D)/service-limited.jsonl
+
+.PHONY: tls-evidence
+compare: tls-evidence
+tls-evidence: tls-joins
+	timeout 10 $(TSHARK) -nr $(SRC)/tls-controls.pcap.gz -Tfields -e frame.number -e tcp.payload | awk -v evidence=1 -f $(SRC)/joins-tls.awk >$(D)/tls-evidence.dump
+	timeout 10 $(TEXT2PCAP) -q -F pcap -l 101 -t '%H:%M:%S.%f' $(D)/tls-evidence.dump $(D)/tls-evidence.pcap
+	rc=0; timeout 10 $(INSPECT) $(D)/tls-evidence.pcap --joins --tls 443 >$(D)/tls-evidence.jsonl 2>/dev/null || rc=$$?; test "$$rc" = 4
+	jq -esf $(SRC)/tls-evidence.jq $(D)/tls-evidence.jsonl
+	# Verify the original packet set independently. The split records include a repeated prefix.
+	timeout 10 $(EDITCAP) -F pcap -r $(D)/tls-evidence.pcap $(D)/tls-kept.pcap 1-6 8-11 13 15
+	ulimit -s 6144; timeout 10 $(INSPECT) $(D)/tls-evidence.pcap --joins --tls 443 --capture --where 'tcp.stream=0' | cmp - $(D)/tls-kept.pcap
+	timeout 10 $(INSPECT) $(D)/tls-kept.pcap --joins --tls 443 | jq -es '.[0].tls.sni=="agrees" and .[0].tls.status=="server_hello" and .[0].tls.query_to_response_ticks=="8200"'
+	# TShark reconstructs the two-record hello without the overlapping prefix in the control flow.
+	timeout 10 $(TSHARK) -nr $(D)/tls-evidence.pcap -Y 'tcp.stream==5' -Tfields -e frame.number -e tcp.analysis.retransmission -e tls.handshake.type -e tls.handshake.extensions_server_name | \
+	  awk -F '\t' '$$2 {repeats++} $$3=="1" && $$4=="fixture.test" {client=$$1} $$3~/^2(,|$$)/ {server=$$1} END {print client,server,repeats}' >$(D)/tls-control.reference
+	jq -r 'select(.stream==5) | .tls | "\(.client_packet) \(.server_packet) \(.duplicate_segments)"' $(D)/tls-evidence.jsonl | diff -u $(D)/tls-control.reference -
+	# Retain both candidate queries, expired evidence, missing DNS and visible fatal alerts.
+	for file in $(D)/joins-tls.pcap $(D)/joins-tls.pcapng; do \
+	  timeout 10 $(INSPECT) "$$file" --joins --tls 443 --capture --where 'tcp.stream in {2,4,5,9}' >$(D)/tls-selected; \
+	  timeout 10 $(INSPECT) "$$file" --capture --where '(frame.number>=19 && frame.number<=29) || (frame.number>=41 && frame.number<=56) || (frame.number>=79 && frame.number<=87)' | cmp - $(D)/tls-selected; \
+	  timeout 10 $(INSPECT) $(D)/tls-selected --joins --tls 443 | jq -es '.[0].status=="ambiguous" and (.[0].live|length)==2 and .[1].status=="expired" and .[2].status=="missing" and .[3].tls.alert==70'; \
+	done
+	gzip -dc $(SRC)/tls-retry.pcap.gz >$(D)/tls-retry.pcap
+	timeout 10 $(INSPECT) $(D)/tls-retry.pcap --joins --tls 18445 --capture | timeout 10 $(INSPECT) /dev/stdin --joins --tls 18445 | jq -es '.[0].tls.status=="retry"'
+	@refuse() { \
+	  rc=0; timeout 10 $(INSPECT) "$(D)/$$1.pcap" --joins --tls 443 --capture --where "$$2" >$(D)/tls-refused 2>/dev/null || rc=$$?; \
+	  test "$$rc" = "$$3"; test ! -s $(D)/tls-refused; \
+	}; \
+	for flow in 1 2 3 6; do refuse tls-evidence "tcp.stream in {0,$$flow}" 9; done; \
+	for flow in 6 7 8; do refuse joins-tls "tcp.stream in {0,$$flow}" 9; done; \
+	refuse tls-evidence 'tcp.stream=4' 4; \
+	refuse joins-busy 'tcp.stream>=0' 4

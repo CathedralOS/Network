@@ -3,7 +3,8 @@
 Run `make packages` in Network for the catalog. Pick a package by the
 caller’s task, for example `network_dns_client` to run a DNS transaction,
 `network_dns_observe` to pair captured questions and replies, or
-`network_hosted_http` for HTTPS. Each import retains its own dependency
+`network_hosted_http` for HTTPS over TCP. Choose `network_http3` for
+QUIC with a dedicated or shared UDP socket. Each import retains its own dependency
 graph and authority requirements.
 
 ## Pin a Git dependency
@@ -33,7 +34,10 @@ the Omega distribution. Paths which depend on sibling Cathedral and
 Cryptography checkouts stay local. For those, use the [setup and
 verification instructions](../../docs/verification.md). New packages
 need an entry in [the workspace](../../build.omg) to make their names
-available through Git.
+available through Git. `make verify` compares the catalog with the
+tracked packages, including dependencies used only through other
+packages. Run `make -f tests/packages/Makefile catalog` to check just
+this list.
 
 ## Check a release
 
@@ -44,10 +48,15 @@ available through Git.
   explicitly contacts GitHub. Use a commit already published to Network.
   The recipe creates a fresh temporary project outside the checkout,
   replaces local source edges with named Git selections, then runs the
-  same DNS test and builds the hosted HTTPS application. It leaves the
+  same DNS test and builds the HTTPS, HTTP/3 and shared-socket applications. It leaves the
   project at the printed path for inspection.
 - From that temporary project on an isolated loopback with both OpenSSL
   and nghttpd available, run `make -f tests/https/Makefile peers`.
   The independent peers exercise TLS, HTTP/1.1 and HTTP/2 including
   wrong-name, timeout and capacity refusals without fetching any more
   packages.
+- With [quiche and ngtcp2](../../hosted/http3/README.md) available,
+  run `make -f tests/http3/Makefile peers` in the same directory.
+  The HTTP/3 exercise checks both IP families and different connections
+  sharing a single source port. Use Network revision
+  `dabba7778fd6a652e4510100bc179b49aaa40722` or a descendant for these builds.

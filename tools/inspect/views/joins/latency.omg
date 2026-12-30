@@ -1,0 +1,116 @@
+// One sample or one explicit missing value per selected connection and
+// phase. The six passes revisit only retained metadata, never the file.
+use views/joins/tls.omg;
+use views/joins/report.omg as rows;
+use views/latency.omg;
+use output.omg as out;
+use {network_conversations}/timing.omg;
+use {network_statistics}/latency.omg as histogram;
+use {network_joins}/answers.omg;
+use {network_joins}/service.omg;
+use {network_joins}/connect.omg;
+use {network_joins}/age.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+public machine finish(
+    history: @|rows|::History,
+    services: @[|tls|::Workspace]
+) -> i32
+    reaches |io|::StandardOutput
+{
+    mutable line: |out|::Line;
+    let written: bool8 = services.length == 1 && phase(history, @services[0], @mutable line, |latency|::Metric::DnsResponse) && phase(
+        history,
+        @services[0],
+        @mutable line,
+        |latency|::Metric::ReplyToSyn
+    ) && phase(history, @services[0], @mutable line, |latency|::Metric::InitialRtt) && phase(
+        history,
+        @services[0],
+        @mutable line,
+        |latency|::Metric::AckToClientHello
+    ) && phase(history, @services[0], @mutable line, |latency|::Metric::TlsResponse) && phase(
+        history,
+        @services[0],
+        @mutable line,
+        |latency|::Metric::QueryToTls
+    ) && |rows|::summary(history, @mutable line, services);
+    |rows|::outcome(history, services, written)
+}
+
+// Reuse the stack budget for one histogram. A maximum of 4096 samples
+// cannot saturate its 64-bit counters.
+machine phase(
+    history: @|rows|::History,
+    services: @|tls|::Workspace,
+    line: @mutable |out|::Line,
+    metric: |latency|::Metric
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable distribution: |histogram|::Distribution;
+    collect(history, services, @mutable distribution, metric, 0);
+    |latency|::summary(line, @distribution, history.selected, metric)
+}
+
+machine collect(
+    history: @|rows|::History,
+    services: @|tls|::Workspace,
+    distribution: @mutable |histogram|::Distribution,
+    metric: |latency|::Metric,
+    flow_index: u64
+)
+    terminates by 4096u64 -| flow_index
+{
+    match flow_index < history.flows.count && flow_index < 4096 && history.tcp[flow_index].selected {
+        true -> {
+            let row: @|rows|::Row = @history.tcp[flow_index];
+            let sample: |histogram|::Sample = measure(metric, row, @history.answers, @services.rows[flow_index]);
+            |histogram|::add(distribution, sample);
+        },
+        false -> {}
+    };
+    transition {
+        flow_index >= history.flows.count || flow_index >= 4096 -> {},
+        _ -> collect(history, services, distribution, metric, flow_index + 1)
+    }
+}
+
+machine sample(
+    measured: bool8,
+    packet: u64,
+    ticks: u64,
+    resolution: u64
+) -> |histogram|::Sample {
+    transition measured {
+        true -> |histogram|::Sample { packet: packet, ticks: ticks, resolution: resolution },
+        false -> |histogram|::Sample { .. }
+    }
+}
+
+machine measure(
+    metric: |latency|::Metric,
+    row: @|rows|::Row,
+    answers: @|answers|::Table,
+    trace: @|tls|::Trace
+) -> |histogram|::Sample {
+    let resolution: u64 = row.opening.resolution;
+    let tcp: |timing|::Opening = row.timing.opening;
+    let reply_index: u64 = row.finding.live[0].reply_index;
+    let unique: bool8 = row.finding.status == |connect|::Status::Candidate && trace.names.status == |service|::Status::Agrees;
+    let result: |histogram|::Sample = match {
+        metric == |latency|::Metric::InitialRtt -> sample(|timing|::measured(@row.timing), tcp.ack, tcp.final_tick -| tcp.first_tick, resolution),
+        metric == |latency|::Metric::AckToClientHello -> sample(trace.after_ack.measured, trace.clock.packet, trace.after_ack.ticks, resolution),
+        metric == |latency|::Metric::TlsResponse -> sample(trace.pairing.measured, trace.server_packet, trace.pairing.ticks, resolution),
+        metric == |latency|::Metric::QueryToTls -> sample(trace.elapsed.measured, trace.server_packet, trace.elapsed.ticks, resolution),
+        !unique || reply_index >= answers.count || reply_index >= |answers|::CAPACITY -> |histogram|::Sample { .. },
+        _ -> {
+            let reply: @|answers|::Reply = @answers.replies[reply_index];
+            match metric == |latency|::Metric::DnsResponse {
+                true -> sample(reply.has_delay, reply.packet_number, reply.delay_ticks, reply.capture.resolution),
+                false -> sample(|age|::comparable_ticks(reply.capture, row.opening), tcp.syn, row.opening.timestamp -| reply.capture.timestamp, resolution)
+            }
+        }
+    };
+    result
+}

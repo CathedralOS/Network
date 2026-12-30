@@ -1,6 +1,7 @@
 // A single fixed-pair IPv4 or IPv6 endpoint. No ambient authority.
 use receive.omg as rx;
 use sack.omg;
+use keepalive.omg;
 use {network_internet}/address.omg as addr;
 use {network_internet}/bytes.omg as be;
 use transmit.omg as tx;
@@ -50,13 +51,15 @@ public data Connection {
     control_ready: bool8;
     retries: u8;
     deadline: u64;
+    keepalive: |keepalive|::Timer;
 }
 
 public data Segment {
-    bytes: [u8; 556];
-    size: u64;
-    retry: bool8;
-    probe: bool8;
+    # 1 bytes: [u8; 556];
+    # 2 size: u64;
+    # 3 retry: bool8;
+    # 4 probe: bool8;
+    # 5 keepalive: bool8;
 }
 
 public data Status [copy] {
@@ -84,6 +87,7 @@ public machine open(
             connection.retries = 0;
             connection.initial = initial;
             connection.payload_cap = 536;
+            connection.keepalive = |keepalive|::Timer { .. };
             connection.route = route;
             connection.path = Path {
                 local: |addr|::ipv4(route.local_ip),
@@ -137,6 +141,44 @@ public machine open_ip(
     ok
 }
 
+// Opt in on a pending opening or an established stream. Enabling
+// after establishment starts a fresh idle interval at the call.
+public machine set_keepalive(
+    connection: @mutable Connection,
+    policy: |keepalive|::Policy,
+    now: u64
+) -> bool8 {
+    let starting: bool8 = (connection.phase in Phase::Listen) || (connection.phase in Phase::SynSent) || (connection.phase in Phase::SynReceived);
+    let allowed: bool8 = (starting || (connection.phase in Phase::Open)) && !connection.close_requested && |keepalive|::valid(policy);
+    match allowed {
+        true -> {
+            connection.keepalive.policy = policy;
+            refresh(connection, now);
+        },
+        false -> {}
+    };
+    allowed
+}
+
+// Persist, retransmission and shutdown own their own clocks. Suspend
+// liveness checks while either peer is applying backpressure.
+machine idle(
+    connection: @Connection
+) -> bool8 {
+    connection.keepalive.policy.idle != 0 && (connection.phase in Phase::Open) && !connection.close_requested && connection.outgoing.first == connection.outgoing.end
+        && connection.outgoing.peer_window != 0 && |rx|::space(@connection.incoming) != 0
+}
+
+machine refresh(
+    connection: @mutable Connection,
+    now: u64
+) {
+    match idle(connection) {
+        true -> |keepalive|::activity(@mutable connection.keepalive, now),
+        false -> |keepalive|::suspend(@mutable connection.keepalive)
+    };
+}
+
 // Apply a verified path limit, excluding fixed IP and TCP headers.
 // A smaller limit persists through this connection, even if the route
 // grows later. Already outstanding bytes are retained for retransmission.
@@ -168,10 +210,15 @@ public machine write(
     bytes: @[u8]
 ) -> u64 {
     let active: bool8 = (connection.phase in Phase::Open) || (connection.phase in Phase::CloseWait);
-    transition active && !connection.close_requested {
+    let queued: u64 = match active && !connection.close_requested {
         true -> |tx|::enqueue(@mutable connection.outgoing, bytes),
         false -> 0
-    }
+    };
+    match queued != 0 {
+        true -> |keepalive|::suspend(@mutable connection.keepalive),
+        false -> {}
+    };
+    queued
 }
 
 public machine read(
@@ -191,6 +238,10 @@ public machine close(
     let active: bool8 = (connection.phase in Phase::Open) || (connection.phase in Phase::CloseWait);
     let ok: bool8 = active && !connection.close_requested;
     connection.close_requested = connection.close_requested || active;
+    match ok {
+        true -> |keepalive|::suspend(@mutable connection.keepalive),
+        false -> {}
+    };
     ok
 }
 
@@ -220,9 +271,12 @@ machine pending_control(
 public machine deadline(
     connection: @Connection
 ) -> u64 {
-    transition connection.deadline == 0 {
-        true -> connection.outgoing.deadline,
-        false -> connection.deadline
+    let ready: bool8 = idle(connection);
+    transition {
+        connection.deadline != 0 -> connection.deadline,
+        connection.outgoing.deadline != 0 -> connection.outgoing.deadline,
+        ready -> connection.keepalive.deadline,
+        _ -> 0
     }
 }
 
@@ -232,6 +286,13 @@ public machine poll(
     connection: @mutable Connection,
     now: u64
 ) -> Segment {
+    // A local read may reopen a full receive window without a clock.
+    let available: bool8 = idle(connection);
+    match available && connection.keepalive.deadline == 0 {
+        true -> |keepalive|::activity(@mutable connection.keepalive, now),
+        false -> {}
+    };
+    let idle_due: bool8 = available && now >= connection.keepalive.deadline;
     let due: bool8 = connection.deadline != 0 && now >= connection.deadline;
     let control: bool8 = pending_control(connection.phase);
     let exhausted: bool8 = now == 0xffffffffffffffff && deadline(connection) != 0;
@@ -241,6 +302,8 @@ public machine poll(
         (connection.phase in Phase::TimeWait) && due -> terminate(connection, Phase::Closed),
         (connection.phase in Phase::FinWait2) && due -> terminate(connection, Phase::TimedOut),
         exhausted || (control && due && connection.retries >= 6) -> terminate(connection, Phase::TimedOut),
+        idle_due && connection.keepalive.sent >= connection.keepalive.policy.probes -> terminate(connection, Phase::TimedOut),
+        idle_due && !connection.ack_due -> probe_idle(connection, now),
         control && (connection.control_ready || due) -> send_control(connection, now),
         data && connection.ack_due && connection.incoming.report.count > 0 -> ack_if_needed(connection),
         close_now -> begin_close(connection, now),
@@ -257,9 +320,21 @@ machine terminate(
     connection.phase = phase;
     connection.deadline = 0;
     connection.outgoing.deadline = 0;
+    |keepalive|::suspend(@mutable connection.keepalive);
     connection.ack_due = false;
     mutable empty: Segment;
     move empty
+}
+
+machine probe_idle(
+    connection: @mutable Connection,
+    now: u64
+) -> Segment {
+    let sequence: u32 = connection.outgoing.next -% 1;
+    mutable packet: Segment = build_segment(connection, |tcp|::ACK, |tx|::Piece { start: sequence,.. });
+    packet.keepalive = true;
+    |keepalive|::sent(@mutable connection.keepalive, now);
+    move packet
 }
 
 // With FIN held behind a zero window, an old sequence triggers a
@@ -465,13 +540,21 @@ public machine input(
     };
     let ok: bool8 = header.status == |tcp|::OK && header.source_port == connection.route.remote_port && header.destination_port == connection.route.local_port
         && checksum == |tcp|::VALID;
-    transition {
+    let status: Status = match {
         !ok || header_size < 20 || header_size > bytes.length -> Status::Invalid,
         (connection.phase in Phase::Closed) || (connection.phase in Phase::Reset) || (connection.phase in Phase::TimedOut) -> Status::Ignored,
         (connection.phase in Phase::Listen) || (connection.phase in Phase::SynSent) -> handshake(connection, header, @bytes[20..header_size]),
         bytes.length - header_size > 4096 -> Status::Invalid,
         _ -> established(connection, header, @bytes[20..header_size], @bytes[header_size..], now)
-    }
+    };
+    // A stale or out-of-sequence pure ACK cannot postpone timeout.
+    let current: bool8 = bytes.length > header_size || (header.flags & |tcp|::SYN) != 0 || (header.acknowledgment == connection.outgoing.first
+        && header.sequence == connection.incoming.next);
+    match (status in Status::Accepted) && connection.keepalive.policy.idle != 0 && (current || !idle(connection)) {
+        true -> refresh(connection, now),
+        false -> {}
+    };
+    status
 }
 
 machine mss(
@@ -543,6 +626,7 @@ machine reset(
     connection.phase = Phase::Reset;
     connection.deadline = 0;
     connection.outgoing.deadline = 0;
+    |keepalive|::suspend(@mutable connection.keepalive);
     connection.ack_due = false;
     Status::Reset
 }

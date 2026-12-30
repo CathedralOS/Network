@@ -1,0 +1,195 @@
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {network_navigation}/browser.omg;
+use {network_navigation}/session.omg as nav;
+use {network_hosted_http}/pinning.omg;
+use {network_racing}/race.omg;
+use {network_hosted_wss2}/application.omg as app;
+use {network_wss2_browser}/session.omg as secure;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+
+data Journal {
+    opened: bool8;
+    polls: u64;
+    echoed: bool8;
+    closed: bool8;
+}
+
+Echo satisfies |app|::Application<Journal> {
+    machine react(
+        state: @mutable Journal,
+        stream: u64,
+        notice: |app|::Notice,
+        message: @[u8],
+        reply: @mutable [u8]
+    ) -> |app|::Command
+        reaches none
+    {
+        let answer: |app|::Command = match {
+            notice in |app|::Notice::Opened && stream == 1 && |slice|::copy_bytes_range("echo", reply, 0, 0, 4) -> |app|::Command::Text { length: 4 },
+            notice in |app|::Notice::Text && |slice|::bytes_equal(message, "echo") -> {
+                state.echoed = true;
+                |app|::Command::Close
+            },
+            notice in |app|::Notice::Closed && state.echoed -> |app|::Command::Wait,
+            _ -> |app|::Command::Cancel
+        };
+        answer
+    }
+}
+
+Bridge satisfies |app|::Interactive<Journal> {
+    machine react(
+        state: @mutable Journal,
+        stream: u64,
+        notice: |app|::Notice,
+        message: @[u8],
+        reply: @mutable [u8]
+    ) -> |app|::Command
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput + |io|::StandardOutput
+    {
+        let answer: |app|::Command = match {
+            stream != 1 -> |app|::Command::Cancel,
+            notice in |app|::Notice::Opened && !state.opened -> {
+                state.opened = true;
+                |app|::Command::Wait
+            },
+            notice in |app|::Notice::Poll && state.opened -> {
+                state.polls = state.polls +| 1;
+                match state.polls == 3 && |slice|::copy_bytes_range("echo", reply, 0, 0, 4) {
+                    true -> |app|::Command::Text { length: 4 },
+                    false -> |app|::Command::Wait
+                }
+            },
+            notice in |app|::Notice::Text && state.polls >= 3 && |slice|::bytes_equal(message, "echo") -> {
+                let written: bool8 = match |console|::Console::write_stdout_bytes(message) {
+                    |fs|::IoResult::Ok { count } -> count == message.length,
+                    _ -> false
+                };
+                state.echoed = written;
+                match written {
+                    true -> |app|::Command::Close,
+                    false -> |app|::Command::Cancel
+                }
+            },
+            _ ->
+                match notice {
+                    |app|::Notice::Closed { code } -> {
+                        state.closed = state.echoed && code == 1000;
+                        |app|::Command::Wait
+                    },
+                    _ -> |app|::Command::Cancel
+                }
+        };
+        answer
+    }
+}
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable file: [u8; 4096];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1, @mutable file[..]);
+    let code: i32 = match arg {
+        |args|::ArgumentRead::Ok { length } ->
+            match length > 0 && length < 4096 {
+                true -> blocks? test(@file[..length]),
+                false -> 2
+            },
+        _ -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+machine page(
+    app: @mutable |browser|::Browser,
+    peer: |race|::Candidate,
+    address: @[u8],
+    ca: @[u8],
+    accepted: u64,
+    sent: u64
+) -> bool8
+    blocks?
+    terminates?
+{
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: peer };
+    mutable jobs: [|nav|::Resource; 1];
+    jobs[0].max_encoded = 65536;
+    jobs[0].max_decoded = 65536;
+    jobs[0].size = address.length;
+    let copied: bool8 = |slice|::copy_bytes_range(address, @mutable jobs[0].address[..], 0, 0, address.length);
+    let status: u8 = blocks? |browser|::pages(app, |browser|::SAME_ORIGIN, route, 17, "https://echo.fixture.test:38091", ca, 5000, @mutable jobs[..]);
+    copied && status == |nav|::OK && jobs[0].page.status == 200 && jobs[0].page.accepted == accepted && jobs[0].page.sent == sent
+}
+
+machine socket(
+    browser: @mutable |browser|::Browser,
+    partition: u64,
+    endpoint: |race|::Candidate,
+    ca: @[u8],
+    address: @[u8],
+    permitted: bool8
+) -> bool8
+    blocks?
+    terminates?
+{
+    mutable journal: Journal;
+    let grant: @[u8] = "wss://echo.fixture.test:38091/socket?data=a";
+    let result: |app|::Result = blocks? |secure|::interactive_to::<Journal, Bridge::react>(
+        browser,
+        partition,
+        endpoint,
+        grant,
+        address,
+        ca,
+        3000,
+        @mutable journal
+    );
+    transition permitted {
+        true -> result.outcome == |app|::Outcome::Completed && journal.closed && result.sent == 1 && result.received == 1,
+        false -> result.outcome == |app|::Outcome::Refused && result.opened == 0 && !journal.opened
+    }
+}
+
+machine test(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable browser: |browser|::Browser;
+    mutable peer: |race|::Candidate;
+    peer.grant = 1;
+    peer.port = 38091;
+    peer.family = 4;
+    peer.octets[0] = 127;
+    peer.octets[3] = 1;
+    let exact: @[u8] = "wss://echo.fixture.test:38091/socket?data=a";
+    let before: bool8 = blocks? socket(@mutable browser, 17, peer, ca, exact, false);
+    let entered: bool8 = blocks? page(@mutable browser, peer, "https://echo.fixture.test:38091/visit", ca, 1, 0);
+    let trust: bool8 = blocks? socket(@mutable browser, 17, peer, "", exact, false);
+    let partition: bool8 = blocks? socket(@mutable browser, 18, peer, ca, exact, false);
+    let path: bool8 = blocks? socket(@mutable browser, 17, peer, ca, "wss://echo.fixture.test:38091/socket?data=b", false);
+    let target: bool8 = blocks? socket(@mutable browser, 17, peer, ca, "wss://other.fixture.test:38091/socket?data=a", false);
+    let active: bool8 = blocks? socket(@mutable browser, 17, peer, ca, "ws://ECHO.fixture.test:38091/socket?data=a", true);
+    mutable journal: Journal;
+    let pure: |app|::Result = blocks? |secure|::run_to::<Journal, Echo>(@mutable browser, 17, peer, exact, exact, ca, 3000, @mutable journal);
+    let retained: bool8 = browser.credentials == |browser|::SAME_ORIGIN;
+    let checked: bool8 = blocks? page(@mutable browser, peer, "http://echo.fixture.test:38091/check", ca, 0, 1);
+    |browser|::revoke(@mutable browser);
+    let revoked: bool8 = blocks? socket(@mutable browser, 17, peer, ca, exact, false);
+    transition {
+        !before || !entered -> 11,
+        !trust || !partition || !path || !target -> 12,
+        !active -> 13,
+        !retained || !checked -> 14,
+        !revoked -> 15,
+        pure.outcome != |app|::Outcome::Completed || !journal.echoed -> 16,
+        _ -> 0
+    }
+}

@@ -78,6 +78,41 @@ applications can use Omega NetworkService for live TCP.
   rejected. No Internet deployment or hostile
   peer qualification is claimed.
 
+## Probe an idle connection
+
+Keepalive is off on every new connection. A trusted caller can opt in
+with `connection.set_keepalive(connection, policy, now)`. Use
+[`keepalive.defaults()`](keepalive.omg) for two hours of idle time,
+75 seconds between probes and nine attempts. Supply all zeros to
+disable. A custom policy uses monotonic milliseconds, with at least
+1,000 for both `idle` and `interval` and 2–16 probes. Short periods
+increase traffic and the risk of disconnecting a slow peer.
+
+- Configure a pending opening or an Open connection. Before establishment,
+  the SYN timer still controls retransmission. The idle interval starts
+  at establishment or at a successful later configuration.
+- Poll through the reported `deadline`. Each probe carries an ACK at
+  SND.NXT minus one, modulo 2³², with no payload. `Segment.keepalive`
+  identifies it. A probe consumes no sequence number, byte credit or
+  retransmission attempt. `connection.keepalive.sent` counts consecutive
+  probes and `total` counts probes since opening.
+- A current accepted ACK or accepted peer data starts a new idle interval.
+  A stale pure ACK cannot postpone the deadline. Delayed polling sends at
+  most one probe and starts the response interval from that send. The
+  first poll at or after the last unanswered interval gives `TimedOut`.
+  There is no retry or automatic reconnection after that transition.
+- Queued or outstanding data, either zero window, and shutdown suspend
+  liveness checks. Keep polling through ACKs and window changes. The
+  local reader reopening a full window restarts the interval at its next
+  poll. Persist remains independent. Give the application its own
+  deadline if it must complete a request even while a window is closed.
+
+This implements an optional transport signal as described in RFC 1122
+section 4.2.3.6. It cannot authenticate a peer or show that a process
+is reading. A timeout cannot distinguish path loss, peer failure or
+local delay. See the [three Linux peers](../../../tests/tcp_linux/idle.md)
+for a deliberate loss in each family.
+
 ## Independent listener fixtures
 
 `make check-stack/endpoints/tcp_window` runs offline replays in `test_smoltcp`
