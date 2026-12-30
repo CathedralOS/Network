@@ -1,0 +1,210 @@
+// Incrementally count newline-delimited records, including records split
+// across HTTP chunks. No borrowed slice escapes the synchronous callback.
+use {network_routed_https}/fetch.omg;
+use {network_routed_https}/delivery.omg;
+use {network_racing}/race.omg;
+use {omega}/language/core/collections/slice.omg;
+
+const RESOLVER: [u8; 23] = "https://127.0.0.1:30700";
+const SITE: [u8; 30] = "https://app.fixture.test:30701";
+const FRAMES: [u8; 30] = "https://app.fixture.test:30706";
+const OPTIONS: |fetch|::Options = |fetch|::Options { preferred: 4, delay_ms: 50, total_ms: 5000 };
+
+data Summary {
+    heads: u64;
+    chunks: u64;
+    bytes: u64;
+    prefix: [u8; 32];
+    lines: u64;
+    current: u64;
+    longest: u64;
+    invalid: bool8;
+    records: bool8;
+    stop_head: bool8;
+    stop_body: bool8;
+}
+
+Records satisfies |delivery|::Consumer<Summary> {
+    machine receive(
+        state: @mutable Summary,
+        response: @|fetch|::Response,
+        headers: @|delivery|::Block,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        let ok: bool8 = response.outcome == 0 && response.status >= 200 && response.tls_version >= 0x0303 && response.length == state.bytes && response.selected.grant == 4
+            && response.queries == 2 && bytes.length <= 2048;
+        let valid: bool8 = !state.records || exact(headers);
+        state.invalid = state.invalid || !ok || !valid;
+        let accepted: bool8 = match bytes.length == 0 {
+            true -> {
+                state.heads = state.heads +| 1;
+                state.invalid = state.invalid || state.heads != 1 || state.chunks != 0;
+                !state.stop_head
+            },
+            false -> {
+                state.invalid = state.invalid || state.heads != 1;
+                _ = |slice|::copy_bytes_range(bytes, @mutable state.prefix[..], 0, state.bytes, bytes.length);
+                count(state, bytes, 0);
+                state.bytes = state.bytes +| bytes.length;
+                state.chunks = state.chunks +| 1;
+                !state.stop_body
+            }
+        };
+        accepted
+    }
+}
+
+machine count(
+    state: @mutable Summary,
+    bytes: @[u8],
+    i: u64
+)
+    requires i <= bytes.length
+    terminates by bytes.length - i
+    reaches none
+{
+    match i < bytes.length {
+        true -> {
+            match bytes[i] == 10 {
+                true -> {
+                    state.lines = state.lines +| 1;
+                    state.current = 0;
+                },
+                false -> {
+                    state.current = state.current +| 1;
+                    state.longest = match state.current > state.longest {
+                        true -> state.current,
+                        false -> state.longest
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+    transition {
+        i == bytes.length -> {},
+        _ -> count(state, bytes, i + 1)
+    }
+}
+
+// Set-Cookie lines remain separate. A trailer with the same name must
+// never be promoted to a response header.
+machine exact(
+    headers: @|delivery|::Block
+) -> bool8
+    reaches none
+{
+    let n: u64 = headers.length;
+    headers.count == 3 && n <= 16384 && @headers.bytes[..n] == "Transfer-Encoding: chunked\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n"
+}
+
+machine read(
+    peer: |race|::Candidate,
+    address: @[u8],
+    ca: @[u8],
+    trust: bool8,
+    limit: u64,
+    options: |fetch|::Options,
+    state: @mutable Summary
+) -> |fetch|::Response
+    blocks?
+    terminates?
+{
+    let entries: [|race|::Candidate; 1] = [peer];
+    let site: [u8; 30] = match peer.port == 30701 {
+        true -> SITE,
+        false -> FRAMES
+    };
+    let length: u64 = match trust {
+        true -> ca.length,
+        false -> 0
+    };
+    blocks? |fetch|::stream::<Summary, Records>(@site[..], address, @ca[..length], @RESOLVER[..], @RESOLVER[..], ca, @entries[..], options, limit, state)
+}
+
+machine test(
+    ca: @[u8],
+    server: |race|::Candidate,
+    raw: |race|::Candidate
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable full: Summary;
+    let a: |fetch|::Response = blocks? read(server, "https://app.fixture.test:30701/full", ca, true, 65536, OPTIONS, @mutable full);
+    mutable denied: Summary;
+    let b: |fetch|::Response = blocks? read(server, "https://app.fixture.test:30701/full", ca, true, 65535, OPTIONS, @mutable denied);
+    let c: |fetch|::Response = blocks? read(server, "https://app.fixture.test:30701/encoded", ca, true, 65536, OPTIONS, @mutable denied);
+    let d: |fetch|::Response = blocks? read(server, "https://app.fixture.test:30701/untrusted", ca, false, 65536, OPTIONS, @mutable denied);
+    let e: |fetch|::Response = blocks? read(server, "https://app.fixture.test:30701/invalid", ca, true, 65537, OPTIONS, @mutable denied);
+    mutable head: Summary;
+    head.stop_head = true;
+    let f: |fetch|::Response = blocks? read(server, "https://app.fixture.test:30701/probe", ca, true, 5, OPTIONS, @mutable head);
+    transition {
+        a.outcome != |fetch|::OK || a.length != 65536 || full.invalid || full.heads != 1 || full.chunks < 32 || full.longest != 65536 -> 60,
+        b.outcome != |fetch|::LIMIT || c.outcome != |fetch|::HTTP_FAILED || d.outcome != |fetch|::TLS_FAILED -> 61,
+        e.outcome != |fetch|::REFUSED || e.queries != 0 || e.attempts != 0 || denied.heads != 0 || denied.chunks != 0 -> 62,
+        f.outcome != |fetch|::CANCELLED || f.length != 0 || head.invalid || head.heads != 1 || head.chunks != 0 -> 63,
+        _ -> blocks? frames(ca, server, raw)
+    }
+}
+
+machine frames(
+    ca: @[u8],
+    server: |race|::Candidate,
+    raw: |race|::Candidate
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable records: Summary;
+    records.records = true;
+    let a: |fetch|::Response = blocks? read(raw, "https://app.fixture.test:30706/records", ca, true, 8, OPTIONS, @mutable records);
+    mutable limited: Summary;
+    let b: |fetch|::Response = blocks? read(raw, "https://app.fixture.test:30706/chunks", ca, true, 4, OPTIONS, @mutable limited);
+    mutable closed: Summary;
+    let c: |fetch|::Response = blocks? read(raw, "https://app.fixture.test:30706/closed", ca, true, 4, OPTIONS, @mutable closed);
+    mutable short: Summary;
+    let d: |fetch|::Response = blocks? read(raw, "https://app.fixture.test:30706/short", ca, true, 256, OPTIONS, @mutable short);
+    mutable partial: Summary;
+    let e: |fetch|::Response = blocks? read(raw, "https://app.fixture.test:30706/partial", ca, true, 64, OPTIONS, @mutable partial);
+    mutable empty: Summary;
+    let f: |fetch|::Response = blocks? read(raw, "https://app.fixture.test:30706/empty", ca, true, 0, OPTIONS, @mutable empty);
+    mutable denied: Summary;
+    let g: |fetch|::Response = blocks? read(raw, "https://app.fixture.test:30706/oversized", ca, true, 64, OPTIONS, @mutable denied);
+    let h: |fetch|::Response = blocks? read(raw, "https://app.fixture.test:30706/malformed", ca, true, 64, OPTIONS, @mutable denied);
+    transition {
+        a.outcome != |fetch|::OK || a.length != 8 || records.invalid || records.lines != 2 || records.longest != 3 || records.chunks != 3 -> 70,
+        @records.prefix[..8] != "one\ntwo\n" || records.heads != 1 -> 71,
+        b.outcome != |fetch|::LIMIT || b.length != 3 || limited.invalid || @limited.prefix[..3] != "one" -> 72,
+        c.outcome != |fetch|::OK || c.length != 4 || closed.invalid || @closed.prefix[..4] != "done" -> 73,
+        d.outcome != |fetch|::HTTP_FAILED || d.length != 5 || short.invalid || @short.prefix[..5] != "short" -> 74,
+        e.outcome != |fetch|::HTTP_FAILED || e.length != 3 || partial.invalid || @partial.prefix[..3] != "one" -> 75,
+        f.outcome != |fetch|::OK || f.status != 304 || empty.invalid || empty.heads != 1 || empty.chunks != 0 -> 76,
+        g.outcome != |fetch|::LIMIT || h.outcome != |fetch|::HTTP_FAILED || denied.heads != 0 || denied.chunks != 0 -> 77,
+        _ -> blocks? slow(ca, server)
+    }
+}
+
+machine slow(
+    ca: @[u8],
+    server: |race|::Candidate
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable cancel: Summary;
+    cancel.stop_body = true;
+    let a: |fetch|::Response = blocks? read(server, "https://app.fixture.test:30701/slow", ca, true, 65536, OPTIONS, @mutable cancel);
+    mutable bounded: |fetch|::Options = OPTIONS;
+    bounded.total_ms = 1500;
+    mutable timed: Summary;
+    let b: |fetch|::Response = blocks? read(server, "https://app.fixture.test:30701/slow", ca, true, 65536, bounded, @mutable timed);
+    transition {
+        a.outcome != |fetch|::CANCELLED || cancel.invalid || cancel.heads != 1 || cancel.chunks != 1 || a.length == 0 || a.length != cancel.bytes -> 80,
+        b.outcome != |fetch|::TIMEOUT || timed.invalid || timed.heads != 1 || timed.bytes == 0 || b.length >= 65536 || b.length != timed.bytes -> 81,
+        _ -> 0
+    }
+}
