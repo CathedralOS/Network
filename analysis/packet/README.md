@@ -8,6 +8,12 @@ Each layer appends fields through [evidence.omg](evidence.omg), which bounds
 the report and clips child spans to their parent. Keep link decoding in
 [link.omg](link.omg) and shared tree definitions in [layers.omg](layers.omg).
 
+For payload minimization call [`headers.prefix`](headers.omg) with frame
+bytes and the capture link type. The result is the length of the contiguous
+fixed header prefix, from zero through 82 bytes. It makes no claim about
+anonymity or checksum validity. See [capture output](../../tools/inspect/guides/captures.md#keep-fixed-headers)
+for the treatment of lengths, options and metadata.
+
 Call `inspect(frame, link_type, original_length)` on one record. The returned
 Report owns up to 64 numeric fields and no references into the capture.
 Offsets start at the first byte of the frame. Add the capture record's offset

@@ -54,8 +54,8 @@ let stored: |event|::Value = |schema|::get(@fields, id);
   ID to get a byte value.
 * Existing zero-initialized locals and literals with a `..` tail work
   unchanged. Exhaustive literals need `Detail.extended` (zero for byte IDs)
-  and `Fields.additional` (zero-initialized). The latter adds 432 bytes per
-  event on x86-64 for the 48 additional fields. Code reading compiled
+  and `Fields.additional` (zero-initialized). The latter adds 552 bytes per
+  event on x86-64 for the 61 additional fields. Code reading compiled
   `Term.observed` or `reference.Operand.observed` directly should use
   `u16` locals.
 
@@ -424,6 +424,11 @@ additional item. The existing 32-instruction and four-hostname limits
 still apply, so a standalone numeric set can contain up to 16 items.
 
 ## Stream fields
+
+The [web profile](../../tools/inspect/guides/web.md) accepts `web.*`
+fields across both HTTP versions in one scan. These fields use the same
+catalog and type checks as other profiles. Set `WEB` as the profile and
+provide linked response text only when `web.request_in` is present.
 
 `observed.omg` defines optional values from a single completed stream
 event. Supply them in `display.Context.observed` with the packet and

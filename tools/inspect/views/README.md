@@ -26,6 +26,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--conversations --protobuf` | [Select complete conversations](conversations.omg) | [Flow encoder](protobuf/flows.omg) and [external schema](../conversations.proto) |
 | `--latency` | Select [stream responses and ACKs](events/latency.omg) or [UDP replies](dns_latency.omg) | [Histogram output](latency.omg) and [observed percentile bounds](../../../analysis/statistics/latency.omg) |
 | `--names` or `--capture-names` | `scan` selects a Name Resolution Block | [Address annotations](resolution.omg) and [reader](../../../analysis/capture/pcapng/names.omg) |
+| `--capture-headers` | Filter the original frame and [choose a prefix](../../../analysis/packet/headers.omg) | [Rebuild capture records](capture/headers.omg) |
 | `--metadata` or `--capture` | `scan` keeps the original record | [Annotations](annotations.omg) or [capture output](capture.omg) |
 | `--where` | `filtered` compiles the [expression](../../../analysis/query/display.omg) | [Flow context](selection.omg) and the [selected columns](../../../analysis/query/projection.omg) |
 | `--tsv sse.data` | [Borrow the dispatched event](events/sse.omg) | [Compare three text fields](../../../analysis/query/display.omg) and [stream escaped cells](payloads.omg) |

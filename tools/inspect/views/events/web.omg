@@ -1,0 +1,189 @@
+// One protocol choice per TCP connection. Preserve the initial SYN
+// and split preface in each candidate until the client resolves it.
+use {network_streams}/web_version.omg as version;
+use {network_streams}/request_text.omg as text;
+use {network_streams}/web.omg as messages;
+use {network_streams}/h2_timeline.omg as frames;
+use {network_statistics}/frequency_index.omg as expanded;
+use {network_query}/display.omg as query;
+use {network_query}/projection.omg as proj;
+use {network_packet}/inspect.omg as packet;
+use {omega}/language/core/authority/process_authority.omg as io;
+use views/events/http.omg;
+use views/events/http2.omg;
+use views/events/profile.omg;
+
+public data Storage {
+    probes: [|version|::Probe; 4096];
+    single: |http|::Storage;
+    multiplexed: |http2|::Storage;
+}
+
+public data Paired {
+    http: Storage;
+    pending: [|text|::Pending; 128];
+}
+
+Messages satisfies |profile|::Profile<Storage> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Storage
+    )
+        reaches none
+    {
+        count(@mutable state.tally, storage, 0);
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Storage,
+        values_index: @mutable [|expanded|::Cell],
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        mutable empty: [|text|::Pending; 0];
+        process(state, storage, @mutable empty[..], values_index, columns, predicate, context, report, frame, payload, direction)
+    }
+}
+
+Linked satisfies |profile|::Profile<Paired> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Paired
+    )
+        reaches none
+    {
+        count(@mutable state.tally, @storage.http, 0);
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Paired,
+        values_index: @mutable [|expanded|::Cell],
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        process(state, @mutable storage.http, @mutable storage.pending[..], values_index, columns, predicate, context, report, frame, payload, direction)
+    }
+}
+
+machine process(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    pending: @mutable [|text|::Pending],
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program,
+    context: @mutable |query|::Context,
+    report: @|packet|::Report,
+    frame: @[u8],
+    payload: @[u8],
+    direction: |profile|::Direction
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let ok: bool8 = match {
+        direction.sender >= 8192 || direction.peer >= 8192 -> false,
+        _ -> {
+            let pair_index: u64 = direction.sender / 2;
+            let previous: u8 = storage.probes[pair_index].version;
+            let selected: u8 = match direction.from_client && previous == |version|::UNKNOWN {
+                true -> |version|::observe(@mutable storage.probes[pair_index], payload),
+                false -> previous
+            };
+            match previous == |version|::UNKNOWN && selected != previous {
+                true ->
+                    match selected {
+                        |version|::HTTP1 -> {
+                            |frames|::reset(@mutable storage.multiplexed.senders[direction.sender], @mutable storage.multiplexed.pool[..]);
+                            |frames|::reset(@mutable storage.multiplexed.senders[direction.peer], @mutable storage.multiplexed.pool[..]);
+                        },
+                        _ -> |messages|::abandon(@mutable storage.single.pairs[pair_index], @mutable storage.single.pool[..])
+                    },
+                false -> {}
+            };
+            // Before the first client bytes the server can already
+            // have sent its HTTP/2 SETTINGS. HTTP/1.1 has no request
+            // to which such a reply could belong.
+            let try_http1: bool8 = selected == |version|::HTTP1 || (selected == |version|::UNKNOWN && (direction.from_client || payload.length == 0));
+            let written: bool8 = match try_http1 {
+                true -> |http|::process(state, @mutable storage.single, pending, values_index, columns, predicate, context, report, frame, payload, direction),
+                false -> true
+            };
+            match written && selected != |version|::HTTP1 {
+                true ->
+                    |http2|::process(state, @mutable storage.multiplexed, pending, values_index, columns, predicate, context, report, frame, payload, direction),
+                false -> written
+            }
+        }
+    };
+    ok
+}
+
+machine count_status(
+    tally: @mutable |profile|::Tally,
+    status: u8,
+    http2: bool8
+) {
+    let status_index: u64 = status as u64;
+    match status_index < 14 {
+        true -> {
+            tally.statuses[status_index] = tally.statuses[status_index] +| 1;
+            match http2 {
+                true -> {
+                    tally.web_http2_statuses[status_index] = tally.web_http2_statuses[status_index] +| 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// Count only the chosen decoder. A partial preface can still expose
+// a gap or truncated TCP direction without claiming a protocol.
+machine count(
+    tally: @mutable |profile|::Tally,
+    storage: @Storage,
+    pair_index: u64
+)
+    terminates by 4096u64 -| pair_index
+{
+    match pair_index < 4096 {
+        true ->
+            match storage.probes[pair_index].version {
+                |version|::HTTP1 -> {
+                    tally.web_http1 = tally.web_http1 +| |profile|::bit(storage.single.pairs[pair_index].requests > 0);
+                    let pair: @|messages|::Connection = @storage.single.pairs[pair_index];
+                    count_status(tally, |messages|::status(@pair.sides[0]), false);
+                    count_status(tally, |messages|::status(@pair.sides[1]), false);
+                    tally.pending = tally.pending +| (pair.requests -| pair.finals);
+                },
+                _ -> {
+                    tally.web_http2 = tally.web_http2 +| |profile|::bit(storage.probes[pair_index].version == |version|::HTTP2 && storage.multiplexed.connections[pair_index].highest != 0);
+                    let sender_index: u64 = 2 * pair_index;
+                    count_status(tally, |frames|::status(@storage.multiplexed.senders[sender_index], @storage.multiplexed.pool[..]), true);
+                    count_status(tally, |frames|::status(@storage.multiplexed.senders[sender_index + 1], @storage.multiplexed.pool[..]), true);
+                }
+            },
+        false -> {}
+    };
+    transition {
+        pair_index >= 4096 -> {},
+        _ -> count(tally, storage, pair_index + 1)
+    }
+}

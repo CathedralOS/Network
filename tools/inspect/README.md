@@ -24,11 +24,14 @@ The second inspection selects packet 2 and reports an answer TTL of
 | I want to… | Start with | Guide |
 | --- | --- | --- |
 | Read annotations or drop counts, compare files, or write a subset | `--metadata`, `--names`, `--compare`, `--capture`, `--capture-names` | [Capture files](guides/captures.md) |
+| Remove application data and annotations while retaining identifying headers | `--capture-headers` | [Keep fixed headers](guides/captures.md#keep-fixed-headers) |
 | Save a TCP segment and the frames it references | `--tcp --capture-exchanges` | [TCP links](guides/captures.md#save-direct-tcp-references) |
+| Save the DNS and handshake evidence for a TCP opening | `--joins --capture` | [Referenced packets](guides/joins.md#save-the-referenced-packets) |
 | Save a UDP question, truncated reply and paired TCP retry | `--dns --fallback --capture-exchanges` | [DNS fallback packets](guides/dns.md#save-the-udp-and-tcp-exchange-together) |
 | Save paired unicast UDP questions and replies | `--dns --capture-exchanges` | [DNS datagrams](guides/dns.md#dns-over-udp) |
 | Save DNS questions and replies across split TCP segments | `--decode dns PORT --capture-exchanges` | [Matched DNS messages](guides/dns.md) |
 | Save MQTT request and reply packets including QoS 2 stages | `--decode mqtt PORT --capture-exchanges` or `--decode mqtt5 PORT --capture-exchanges` | [MQTT exchanges](guides/captures.md#save-an-mqtt-exchange) |
+| Query or save HTTP/1.1 and HTTP/2 messages together | `--decode web PORT[,PORT] [--capture-exchanges]` | [Mixed HTTP](guides/web.md) |
 | Save the packets contributing to one HTTP/2 stream | `--decode http2 PORT --capture-exchanges` | [HTTP/2 exchange packets](guides/captures.md#save-an-http2-exchange) |
 | Save an HTTP/1 request and its complete response | `--decode http PORT --capture-exchanges` | [HTTP exchange packets](guides/captures.md#save-an-http-exchange) |
 | Save entire TCP or UDP flows matching a packet or application event | `--tcp --capture-flows` or `--decode NAME PORT --capture-flows` | [Whole flows](guides/captures.md#save-whole-flows-matching-an-event) |

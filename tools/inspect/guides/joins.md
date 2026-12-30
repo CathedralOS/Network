@@ -51,6 +51,41 @@ interface, device and VLAN stack as the connection. They follow aliases
 within one Answer section and ignore Additional addresses. Connections
 observed before a reply keep their original result.
 
+## Export metadata to another tool
+
+Use [`--joins --protobuf`](protobuf.md#dns-and-tcp-openings) to separate the
+connection rows from the list of supporting and rejected observations.
+Both use the first TCP packet number as the key. The binary report
+omits names, addresses and payloads. It retains ports, sequence numbers
+and timestamps, which can still identify traffic.
+
+## Save the referenced packets
+
+Use `--joins --capture` with an unchanged seekable file. The predicate
+still runs on the opening packet. To keep a short trace for a reviewer,
+identify the original connection first.
+
+```sh
+build/inspect/inspect tests/differential/joins.pcap --joins --capture --where 'tcp.stream=7' >build/opening.pcap
+```
+
+The output includes the query at 15, the reply at 16 and the three
+handshake packets at 17 through 19. The inspector copies each packet
+once in capture order. It includes every live and rejected reference.
+For example, selecting packet 9 includes two DNS transactions because
+one answer expired before the SYN. A midstream row retains its first
+packet. A missing query or handshake step contributes no synthetic
+packet. Consult the original JSON for these gaps. The new file gets
+new packet and stream numbers when reopened.
+
+This export **includes packet contents**. DNS names and even application
+payload on the final ACK may be visible. Use the same precautions as
+for [filtered captures](captures.md#filtered-capture-output). Resource
+loss in the first pass, including references beyond either list of
+eight, refuses the export with exit 4 and no partial evidence. An
+unreadable input, change during replay or write failure can still
+interrupt output. Check the exit status before using the result.
+
 ## Account for gaps
 
 Read the summary and [exit code](../README.md#exit-codes) before using the

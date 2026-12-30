@@ -7,6 +7,7 @@ Use [input.omg](../input.omg) to trace file offsets and read decisions. Check ca
 - [Streaming larger captures](#streaming-larger-captures)
 - [Capture metadata](#capture-metadata)
 - [Comparing two captures](#comparing-two-captures)
+- [Keep fixed headers](#keep-fixed-headers)
 - [Filtered capture output](#filtered-capture-output)
 - [Save packets that complete matching events](#save-packets-that-complete-matching-events)
 - [Save whole flows matching an event](#save-whole-flows-matching-an-event)
@@ -120,6 +121,42 @@ Both paths use independent 1 MiB read windows, with one packet available
 from each at a time. No seek or full-file buffer is needed. Supply only
 the second path after `--compare`. To compare selected traffic, prepare
 aligned inputs with `--capture` first.
+
+## Keep fixed headers
+
+Use `--capture-headers` to inspect traffic patterns without retaining
+application bytes or free-form capture annotations.
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --capture-headers --where dns.answer.ttl >build/dns-headers.pcap
+tshark -n -r build/dns-headers.pcap -T fields -e frame.len -e frame.cap_len -e udp.srcport
+```
+
+The predicate runs on the original packet. The selected reply retains
+42 bytes of the original 88. Its ports and timestamps survive. The DNS
+name, TTL and address record disappear. Use a separate output path and
+check the exit status. To reduce a selected exchange, pipe the output
+of an exchange export through `inspect /dev/stdin --capture-headers` and
+check both exit codes.
+
+**Identifying information remains.** Addresses, ports, sequence numbers,
+checksums, clock values and lengths can reveal private information.
+Arbitrary data can also be placed in header fields. Review the result
+before sharing it. This is unsuitable for anonymous release.
+
+The [prefix rule](../../../analysis/packet/headers.omg) retains complete
+fixed link and IP headers, then at most 20 bytes of TCP or eight bytes
+of UDP. It stops before TCP or IPv4 options, IPv6 extensions, fragment
+data and other IP payloads. An unsupported link or incomplete link
+header yields zero captured bytes. A shortened packet keeps its original
+length and checksum fields. Expect truncated dissections.
+
+The [writer](../views/capture/headers.omg) rebuilds the original container
+format. It keeps sections, interfaces and clock settings. It discards
+annotations, packet options, statistics, stored names, secrets and unknown
+blocks, and writes zero padding. PCAPNG Simple Packet Blocks have no
+timestamp or independent captured length. Selecting one fails with exit
+5. Previously emitted bytes may already have reached stdout.
 
 ## Filtered capture output
 
@@ -321,6 +358,8 @@ on Linux x86-64. Exceeding the index or decoder limits returns code 4.
 For larger bodies use [single-flow object export](objects.md).
 
 ## Save an HTTP/2 exchange
+
+For a file with **both HTTP versions**, see [mixed exchange capture](web.md#save-exchanges-across-both-versions).
 
 Use `--decode http2 PORT --capture-exchanges` on a seekable capture
 of cleartext, prior-knowledge HTTP/2. Filter on a request, DATA frame,

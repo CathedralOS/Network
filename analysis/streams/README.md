@@ -12,6 +12,13 @@ package has no file, socket or console authority.
 | Ordered TCP segments across many flows | [Check sequence continuity](ordered.omg) | [Protocol adapters](../../tools/inspect/views/events/README.md) drive the per-sender decoders below |
 | Verified byte ranges in a large file | [Check both directions](../../tools/inspect/views/large/sources.omg) | [HTTP/1.1 windows](object_windows.omg), [HTTP/2 windows](h2_windows.omg) or [event replay](../../tools/inspect/views/large/replay.omg) |
 
+[Web version detection](web_version.omg) consumes the initial ordered
+client payload slices. A complete connection preface selects HTTP/2.
+An earlier mismatch selects the HTTP/1.1 parser for validation. A
+partial match needs more bytes. Neither outcome proves valid messages.
+The [mixed observer](../../tools/inspect/views/events/web.omg) keeps both
+initial sequence histories until it can choose.
+
 [Request text](request_text.omg) lets an application retain just the
 Host or path until the final response. Call `remember` on a completed
 request and `recall` on each linked response. Use a nonzero connection
