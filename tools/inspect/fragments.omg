@@ -1,0 +1,250 @@
+use {network_query}/projection.omg as proj;
+// Offline IP datagram evidence. Keep clocks and fragment ownership local
+// to a capture interface. No ordering or clock agreement is assumed.
+use {omega}/language/core/authority/process_authority.omg as io;
+use {network_reassembly}/reassembly.omg as ip;
+use {network_pcap}/record.omg as rec;
+use {network_packet}/inspect.omg as packet;
+use output.omg as out;
+
+data Domain {
+    table: |ip|::Table;
+    started: bool8;
+    origin: u64;
+}
+
+public data State {
+    enabled: bool8;
+    section: u64;
+    domains: [Domain; 32];
+}
+
+public machine elapsed(
+    ticks: u64,
+    resolution: u64
+) -> u64 {
+    let wide: u128 = (ticks as u128) * 1000;
+    let ms: u128 = match {
+        resolution >= 256 -> 0,
+        resolution >= 128 -> wide >>(resolution - 128),
+        _ -> scale(wide, resolution)
+    };
+    transition {
+        ms > 0xffffffffffffffff -> 0xffffffffffffffff,
+        _ -> ms as u64
+    }
+}
+
+machine scale(
+    ticks: u128,
+    n: u64
+) -> u128
+    terminates by n
+{
+    transition {
+        n == 0 || ticks == 0 -> ticks,
+        _ -> scale(ticks / 10, n - 1)
+    }
+}
+
+machine name(
+    status: u8
+) -> @[u8] {
+    transition status {
+        |ip|::COMPLETE -> "complete",
+        |ip|::WAITING -> "waiting",
+        |ip|::DUPLICATE -> "duplicate",
+        |ip|::OVERLAP -> "overlap",
+        |ip|::SHORT -> "short",
+        |ip|::INVALID -> "invalid",
+        |ip|::LIMIT -> "limit",
+        |ip|::UNSUPPORTED -> "unsupported",
+        _ -> "passthrough"
+    }
+}
+
+machine identity(
+    line: @mutable |out|::Line,
+    kind: @[u8],
+    s: u64,
+    i: u64,
+    f: |ip|::Finding
+) {
+    |out|::begin(line, kind);
+    |out|::attribute(line, "section", s);
+    |out|::attribute(line, "interface", i);
+    |out|::attribute(line, "packet", f.record_id);
+    |out|::attribute(line, "first_fragment", f.first_record);
+    |out|::attribute(line, "ip", f.key.version as u64);
+    |out|::attribute(line, "id", f.key.identification as u64);
+    |out|::attribute(line, "fragments", f.count);
+    |out|::attribute(line, "received", f.received);
+    |out|::attribute(line, "conflict", f.conflict_record);
+    |out|::text(line, ",\"outcome\":\"");
+    |out|::text(line, name(f.status));
+    |out|::text(line, "\"");
+}
+
+machine losses(
+    line: @mutable |out|::Line,
+    s: u64,
+    interface_id: u64,
+    reason: @[u8],
+    expired: @|ip|::Expired,
+    i: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    terminates by 4u64 -| i
+{
+    let ok: bool8 = match i < 4 && i < expired.count {
+        true -> {
+            identity(line, "fragment_end", s, interface_id, expired.losses[i]);
+            |out|::text(line, ",\"reason\":\"");
+            |out|::text(line, reason);
+            |out|::text(line, "\"}\n");
+            |out|::write_line(line)
+        },
+        false -> true
+    };
+    transition {
+        !ok -> false,
+        i >= 4 || i >= expired.count -> true,
+        _ -> losses(line, s, interface_id, reason, expired, i + 1)
+    }
+}
+
+public machine flush(
+    state: @mutable State,
+    line: @mutable |out|::Line,
+    reason: @[u8],
+    i: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    terminates by 32u64 -| i
+{
+    let ok: bool8 = match i < 32 {
+        true -> {
+            let expired: |ip|::Expired = |ip|::advance(@mutable state.domains[i].table, 0xffffffffffffffff);
+            state.domains[i].table.now = 0;
+            state.domains[i].started = false;
+            losses(line, state.section, i, reason, @expired, 0)
+        },
+        false -> true
+    };
+    transition {
+        !ok -> false,
+        i >= 32 -> true,
+        _ -> flush(state, line, reason, i + 1)
+    }
+}
+
+public machine observe(
+    state: @mutable State,
+    line: @mutable |out|::Line,
+    id: u64,
+    r: |rec|::Record,
+    frame: @[u8],
+    report: @|packet|::Report
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let ok: bool8 = state.section == r.section || flush(state, line, "section", 0);
+    state.section = r.section;
+    let i: u64 = r.interface_id;
+    transition {
+        !ok || i >= 32 -> false,
+        _ -> arrival(@mutable state.domains[i], line, id, r, frame, report)
+    }
+}
+
+machine arrival(
+    d: @mutable Domain,
+    line: @mutable |out|::Line,
+    id: u64,
+    r: |rec|::Record,
+    frame: @[u8],
+    report: @|packet|::Report
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    match r.has_time && !d.started {
+        true -> {
+            d.origin = r.timestamp;
+            d.started = true;
+        },
+        false -> {}
+    };
+    let now: u64 = match r.has_time {
+        true -> elapsed(r.timestamp -| d.origin, r.resolution),
+        false -> d.table.now
+    };
+    let expired: |ip|::Expired = |ip|::advance(@mutable d.table, now);
+    let ok: bool8 = losses(line, r.section, r.interface_id, "timeout", @expired, 0);
+    let pos: u64 = report.ip_offset;
+    let result: bool8 = match {
+        !ok || pos > frame.length -> false,
+        !report.fragmented -> true,
+        _ -> {
+            let f: |ip|::Finding = |ip|::insert(@mutable d.table, report.vlan_stack, id, @frame[pos..]);
+            identity(line, "fragment", r.section, r.interface_id, f);
+            |out|::attribute(line, "vlan_stack", report.vlan_stack);
+            |out|::attribute(line, "ip_file_offset", r.offset +| pos);
+            |out|::text(line, "}\n");
+            |out|::write_line(line) && (f.status != |ip|::COMPLETE || complete(@d.table, line, r, f))
+        }
+    };
+    result
+}
+
+machine complete(
+    t: @|ip|::Table,
+    line: @mutable |out|::Line,
+    r: |rec|::Record,
+    f: |ip|::Finding
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let n: u64 = f.length;
+    let ok: bool8 = match n <= 4352 && f.count <= 64 {
+        true -> {
+            let report: |packet|::Report = |packet|::inspect(@t.output[..n], 101, n);
+            identity(line, "reassembled", r.section, r.interface_id, f);
+            |out|::attribute(line, "length", n);
+            let cols: |proj|::Columns = |proj|::parse("", false);
+            |out|::finish_packet(line, @report, @cols);
+            |out|::write_line(line) && sources(t, line, f, 0)
+        },
+        false -> false
+    };
+    ok
+}
+
+machine sources(
+    t: @|ip|::Table,
+    line: @mutable |out|::Line,
+    f: |ip|::Finding,
+    i: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    terminates by 64u64 -| i
+{
+    let ok: bool8 = match i < f.count && i < 64 {
+        true -> {
+            let span: |ip|::Span = t.sources[i];
+            |out|::begin(line, "fragment_source");
+            |out|::attribute(line, "packet", f.record_id);
+            |out|::attribute(line, "source", span.record_id);
+            |out|::attribute(line, "ip_offset", span.input_offset);
+            |out|::attribute(line, "offset", span.offset);
+            |out|::attribute(line, "length", span.length);
+            |out|::text(line, "}\n");
+            |out|::write_line(line)
+        },
+        false -> true
+    };
+    transition {
+        !ok -> false,
+        i >= 64 || i >= f.count -> true,
+        _ -> sources(t, line, f, i + 1)
+    }
+}

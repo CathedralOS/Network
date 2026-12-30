@@ -25,3 +25,17 @@ large: programs
 programs:
 	timeout 120 $(OMEGA) build --build-dir build/generator benchmarks/capture/build.omg </dev/null
 	timeout 120 $(OMEGA) build --build-dir build/inspect tools/inspect/build.omg </dev/null
+
+# Measure only the reader process. Include waiting for the producer.
+TIME ?= /usr/bin/time
+TSHARK ?= tshark
+.PHONY: compare
+compare: programs
+	@for format in P N; do \
+	  $(GENERATE) $$format </dev/null | timeout 120 $(TIME) -f '%e %U %S %M' -o build/inspect-$$format.time build/inspect/inspect /dev/stdin $(SELECT) >build/inspect-$$format.jsonl; \
+	  $(GENERATE) $$format </dev/null | timeout 120 $(TIME) -f '%e %U %S %M' -o build/tshark-$$format.time $(TSHARK) -n -r - -Y 'eth.type == 34997' -T fields -e frame.number -e frame.time_epoch -e eth.type >build/tshark-$$format.tsv; \
+	  printf '%s inspect ' "$$format"; cat build/inspect-$$format.time; \
+	  printf '%s tshark  ' "$$format"; cat build/tshark-$$format.time; \
+	done
+	cat build/inspect-{P,N}.jsonl | cmp - benchmarks/capture/large.jsonl
+	printf '65537\t4294.967297000\t0x88b5\n65537\t1.294967297\t0x88b5\n' | diff -u - <(cat build/tshark-{P,N}.tsv)

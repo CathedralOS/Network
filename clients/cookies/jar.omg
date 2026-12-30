@@ -1,0 +1,330 @@
+use cookie.omg as k;
+use parse.omg as parser;
+use {network_url}/target.omg as url;
+use {omega}/language/core/collections/slice.omg;
+
+public const OK: u8 = 1;
+public const REFUSED: u8 = 2;
+public const LIMIT: u8 = 3;
+public const REPLACED: u8 = 4;
+public const REMOVED: u8 = 5;
+public const EVICTED: u8 = 6;
+
+public data Result [copy] {
+    status: u8;
+    count: u64;
+    length: u64;
+}
+
+data Slots [copy] {
+    empty: u64;
+    duplicate: u64;
+    oldest: u64;
+    low: u64;
+    high: u64;
+    blocked: bool8;
+}
+
+machine expired(
+    item: @|k|::Cookie,
+    now: u64
+) -> bool8 {
+    item.persistent && item.expires <= now
+}
+
+machine remove(
+    entries: @mutable [|k|::Cookie],
+    i: u64
+) {
+    mutable empty: |k|::Cookie;
+    match i < entries.length {
+        true -> {
+            entries[i] = empty;
+        },
+        false -> {}
+    };
+}
+
+machine sweep(
+    entries: @mutable [|k|::Cookie],
+    now: u64,
+    session: bool8,
+    i: u64
+)
+    terminates by entries.length -| i
+{
+    match i < entries.length && entries[i].used && (expired(@entries[i], now) || (session && !entries[i].persistent)) {
+        true -> remove(entries, i),
+        false -> {}
+    };
+    transition i < entries.length {
+        true -> sweep(entries, now, session, i + 1),
+        false -> {}
+    }
+}
+
+public machine end_session(
+    entries: @mutable [|k|::Cookie],
+    now: u64
+) {
+    sweep(entries, now, true, 0)
+}
+
+machine conflicts(
+    old: @|k|::Cookie,
+    item: @|k|::Cookie,
+    t: @|url|::Target,
+    c: @|k|::Context,
+    s: @mutable Slots,
+    i: u64
+) {
+    let name: bool8 = old.name_length <= 4096 && item.name_length <= 4096 && |slice|::bytes_equal(@old.pair[..old.name_length], @item.pair[..item.name_length]);
+    match name && old.domain_length <= 253 && item.domain_length <= 253 && old.path_length <= 4096 && item.path_length <= 4096 {
+        true -> {
+            let prior: @[u8] = @old.domain[..old.domain_length];
+            let after: @[u8] = @item.domain[..item.domain_length];
+            let p: @[u8] = @old.path[..old.path_length];
+            let q: @[u8] = @item.path[..item.path_length];
+            let same: bool8 = |slice|::bytes_equal(prior, after) && |slice|::bytes_equal(p, q);
+            match same && old.host_only == item.host_only {
+                true -> {
+                    s.duplicate = i;
+                },
+                false -> {}
+            };
+            let shadows: bool8 = (|k|::domain_match(prior, after) || |k|::domain_match(after, prior)) && |k|::path_match(q, p);
+            s.blocked = s.blocked || (old.http_only && c.script && same) || (old.secure && !t.tls && shadows);
+        },
+        false -> {}
+    };
+}
+
+// A full jar may replace only entries from the same site and partition.
+machine within_site(
+    old: @|k|::Cookie,
+    t: @|url|::Target,
+    c: @|k|::Context
+) -> bool8 {
+    let n: u64 = t.host_length;
+    let d: u64 = old.domain_length;
+    let r: u64 = c.registrable;
+    let ok: bool8 = match {
+        n > 253 || d > 253 -> false,
+        t.host_kind != |url|::DOMAIN || r == 0 || r > n -> |slice|::bytes_equal(@old.domain[..d], @t.host [..n]),
+        _ -> |k|::domain_match(@old.domain[..d], @t.host [n - r..n])
+    };
+    ok
+}
+
+machine inspect(
+    entries: @[|k|::Cookie],
+    item: @|k|::Cookie,
+    t: @|url|::Target,
+    c: @|k|::Context,
+    s: @mutable Slots,
+    i: u64
+)
+    terminates by entries.length -| i
+{
+    match i < entries.length {
+        true -> {
+            let old: @|k|::Cookie = @entries[i];
+            match {
+                !old.used -> {
+                    s.empty = i;
+                },
+                old.partition == item.partition -> {
+                    conflicts(old, item, t, c, s, i);
+                    match old.created < s.low && within_site(old, t, c) && (t.tls || !old.secure) && (!c.script || !old.http_only) {
+                        true -> {
+                            s.low = old.created;
+                            s.oldest = i;
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            };
+            match old.created > s.high {
+                true -> {
+                    s.high = old.created;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition i < entries.length {
+        true -> inspect(entries, item, t, c, s, i + 1),
+        false -> {}
+    }
+}
+
+public machine store(
+    entries: @mutable [|k|::Cookie],
+    t: @|url|::Target,
+    c: @|k|::Context,
+    line: @[u8]
+) -> u8 {
+    mutable item: |k|::Cookie;
+    let code: u8 = match {
+        entries.length == 0 || entries.length > 64 || line.length > 4096 -> LIMIT,
+        !|k|::allowed(t, c) || !|parser|::parse(@mutable item, t, c, line) -> REFUSED,
+        _ -> {
+            sweep(entries, c.now, false, 0);
+            mutable s: Slots;
+            s.empty = entries.length;
+            s.duplicate = entries.length;
+            s.oldest = entries.length;
+            s.low = 18446744073709551615;
+            inspect(entries, @item, t, c, @mutable s, 0);
+            let index: u64 = match {
+                s.duplicate < entries.length -> s.duplicate,
+                s.empty < entries.length -> s.empty,
+                _ -> s.oldest
+            };
+            match {
+                s.blocked -> REFUSED,
+                expired(@item, c.now) -> {
+                    remove(entries, s.duplicate);
+                    REMOVED
+                },
+                index >= entries.length || s.high == 18446744073709551615 -> LIMIT,
+                _ -> {
+                    let change: u8 = match {
+                        s.duplicate == index -> REPLACED,
+                        s.empty == index -> OK,
+                        _ -> EVICTED
+                    };
+                    item.used = true;
+                    item.created = match change == REPLACED {
+                        true -> entries[index].created,
+                        false -> s.high +| 1
+                    };
+                    entries[index] = item;
+                    change
+                }
+            }
+        }
+    };
+    code
+}
+
+data Order [copy] {
+    indices: [u64; 64];
+    count: u64;
+    length: u64;
+}
+
+machine insert(
+    entries: @[|k|::Cookie],
+    order: @mutable Order,
+    index: u64,
+    pos: u64
+)
+    requires pos < 64 && index < entries.length
+    terminates by pos
+{
+    let prev: u64 = order.indices[pos -| 1];
+    let earlier: bool8 = pos > 0 && prev < entries.length && (entries[prev].path_length < entries[index].path_length || (entries[prev].path_length == entries[index].path_length
+        && entries[prev].created > entries[index].created));
+    order.indices[pos] = match earlier {
+        true -> prev,
+        false -> index
+    };
+    transition {
+        pos == 0 || !earlier -> {},
+        _ -> insert(entries, order, index, pos - 1)
+    }
+}
+
+machine select(
+    entries: @[|k|::Cookie],
+    t: @|url|::Target,
+    c: @|k|::Context,
+    p: u64,
+    order: @mutable Order,
+    i: u64
+)
+    terminates by entries.length -| i
+{
+    let n: u64 = order.count;
+    match i < entries.length && n < 64 && |k|::visible(@entries[i], t, c, p) {
+        true -> {
+            insert(entries, order, i, n);
+            let extra: u64 = match n > 0 {
+                true -> 2,
+                false -> 0
+            };
+            order.length = order.length +| extra +| entries[i].length;
+            order.count = n + 1;
+        },
+        false -> {}
+    };
+    transition i < entries.length {
+        true -> select(entries, t, c, p, order, i + 1),
+        false -> {}
+    }
+}
+
+machine emit(
+    entries: @[|k|::Cookie],
+    order: @Order,
+    out: @mutable [u8],
+    i: u64,
+    pos: u64
+) -> bool8
+    terminates by order.count -| i
+{
+    let index: u64 = match i < 64 {
+        true -> order.indices[i],
+        false -> entries.length
+    };
+    let at: u64 = match i > 0 {
+        true -> pos +| 2,
+        false -> pos
+    };
+    let n: u64 = match index < entries.length {
+        true -> entries[index].length,
+        false -> 0
+    };
+    let ok: bool8 = i < order.count && index < entries.length && (i == 0 || |slice|::copy_bytes_range("; ", out, 0, pos, 2)) && |slice|::copy_bytes_range(
+        @entries[index].pair[..],
+        out,
+        0,
+        at,
+        n
+    );
+    transition {
+        i >= order.count -> true,
+        !ok -> false,
+        _ -> emit(entries, order, out, i + 1, at +| n)
+    }
+}
+
+public machine header(
+    entries: @mutable [|k|::Cookie],
+    t: @|url|::Target,
+    c: @|k|::Context,
+    out: @mutable [u8]
+) -> Result {
+    mutable result: Result;
+    mutable order: Order;
+    result.status = match {
+        entries.length == 0 || entries.length > 64 -> LIMIT,
+        !|k|::allowed(t, c) -> REFUSED,
+        _ -> {
+            sweep(entries, c.now, false, 0);
+            select(entries, t, c, |k|::path_length(t), @mutable order, 0);
+            match order.length <= out.length && emit(entries, @order, out, 0, 0) {
+                true -> {
+                    result.count = order.count;
+                    result.length = order.length;
+                    OK
+                },
+                false -> LIMIT
+            }
+        }
+    };
+    result
+}

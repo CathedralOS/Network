@@ -1,9 +1,11 @@
+use {network_query}/projection.omg as proj;
 use {omega}/language/core/collections/byte_observation.omg as obs;
 use {system}/filesystem/filesystem_host.omg as paths;
-use {network_query}/predicate.omg as query;
+use {network_query}/display.omg as query;
 use {omega}/language/core/collections/slice.omg;
 use input.omg;
 use output.omg;
+use fragments.omg;
 use conversations.omg as conv;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/authority/process_authority.omg as io;
@@ -57,40 +59,57 @@ public machine main()
 machine run(
     path: @[u8],
     field: @[u8],
-    predicate: |query|::Predicate
+    predicate: |query|::Program,
+    tsv: bool8
 ) -> i32
     blocks?
     reaches |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     mutable mode: |conv|::Mode;
-    blocks? run_mode(path, field, predicate, mode)
+    blocks? run_mode(path, field, predicate, mode, false, tsv)
 }
 
 machine run_mode(
     path: @[u8],
     field: @[u8],
-    predicate: |query|::Predicate,
-    mode: |conv|::Mode
+    predicate: |query|::Program,
+    mode: |conv|::Mode,
+    reassemble: bool8,
+    tsv: bool8
 ) -> i32
     blocks?
     reaches |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
-    let status: i32 = match |obs|::no_nul(path) {
-        false -> 3,
-        true ->
+    let cols: |proj|::Columns = |proj|::parse(field, tsv);
+    let status: i32 = match {
+        !cols.valid -> 2,
+        !|obs|::no_nul(path) -> 3,
+        _ ->
             match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
                 |fs|::OpenResult::Ok { file } -> {
                     mutable state: State;
                     state.sessions.mode = mode;
+                    state.fragments.enabled = reassemble;
                     state.predicate = predicate;
                     state.index = 1;
                     mutable window: |input|::Window;
-                    let code: i32 = blocks? stream(@mutable state, @mutable window, file, field, 0xffffffffffffffff);
+                    let code: i32 = match |output|::heading(@mutable state.line, @cols) {
+                        true -> blocks? stream(@mutable state, @mutable window, file, @cols, 0xffffffffffffffff),
+                        false -> 6
+                    };
                     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
                     match closed in |fs|::UnitResult::Ok {
                         true ->
                             match code == 0 {
-                                true -> |conv|::finish(@state.sessions, @mutable state.line),
+                                true ->
+                                    match reassemble {
+                                        true ->
+                                            match |fragments|::flush(@mutable state.fragments, @mutable state.line, "eof", 0) {
+                                                true -> 0,
+                                                false -> 6
+                                            },
+                                        false -> |conv|::finish(@state.sessions, @mutable state.line)
+                                    },
                                 false -> code
                             },
                         false -> 3
@@ -100,6 +119,7 @@ machine run_mode(
             }
     };
     transition status {
+        2 -> fail("inspect: invalid field projection", 2),
         3 -> fail("inspect: cannot read capture", 3),
         4 -> fail("inspect: capture resource limit reached", 4),
         6 -> fail("inspect: cannot export result", 6),
@@ -109,13 +129,14 @@ machine run_mode(
 }
 
 data State {
+    fragments: |fragments|::State;
     sessions: |conv|::Sessions;
     pcap: |pc|::Reader;
     pcapng: |ng|::Reader;
     next_generation: bool8;
     index: u64;
     line: |output|::Line;
-    predicate: |query|::Predicate;
+    predicate: |query|::Program;
 }
 
 const REFILL: i32 = 7;
@@ -124,7 +145,7 @@ machine stream(
     state: @mutable State,
     window: @mutable |input|::Window,
     file: |fs|::File,
-    filter: @[u8],
+    filter: @|proj|::Columns,
     budget: u64
 ) -> i32
     blocks?
@@ -160,7 +181,7 @@ machine stream(
 machine scan(
     state: @mutable State,
     bytes: @[u8],
-    filter: @[u8],
+    filter: @|proj|::Columns,
     base: u64,
     eof: bool8,
     budget: u64
@@ -174,7 +195,17 @@ machine scan(
     };
     let ok: bool8 = match record.status == |rec|::Status::Packet {
         true -> {
-            let exported: bool8 = emit(@mutable state.line, bytes, filter, state.index, record, state.predicate, base, @mutable state.sessions);
+            let exported: bool8 = emit(
+                @mutable state.line,
+                bytes,
+                filter,
+                state.index,
+                record,
+                @state.predicate,
+                base,
+                @mutable state.sessions,
+                @mutable state.fragments
+            );
             state.index = state.index +| 1;
             exported
         },
@@ -195,12 +226,13 @@ machine scan(
 machine emit(
     line: @mutable |output|::Line,
     bytes: @[u8],
-    filter: @[u8],
+    filter: @|proj|::Columns,
     index: u64,
     r: |rec|::Record,
-    predicate: |query|::Predicate,
+    predicate: @|query|::Program,
     base: u64,
-    sessions: @mutable |conv|::Sessions
+    sessions: @mutable |conv|::Sessions,
+    assembly: @mutable |fragments|::State
 ) -> bool8
     reaches |io|::StandardOutput
 {
@@ -211,10 +243,14 @@ machine emit(
         _ -> {
             let report: |packet|::Report = |packet|::inspect(@bytes[local..stop], r.link_type, r.original);
             match {
+                assembly.enabled -> |fragments|::observe(assembly, line, index, r, @bytes[local..stop], @report),
                 sessions.mode.summary -> |conv|::add(sessions, index, r, @bytes[local..stop], @report),
-                !|query|::matches(predicate, @report) -> true,
+                !|query|::matches(predicate, @report, @bytes[local..stop]) -> true,
                 _ -> {
-                    |output|::render(line, index, r, @report, filter);
+                    match filter.tsv {
+                        true -> |output|::row(line, index, @report, filter),
+                        false -> |output|::render(line, index, r, @report, filter)
+                    };
                     |output|::write_line(line)
                 }
             }
@@ -229,7 +265,10 @@ machine usage(
 ) -> i32
     reaches |io|::StandardError
 {
-    fail("usage: inspect --fields | FILE [FIELD] [--where NAME[=DECIMAL]] | FILE --conversations | FILE --follow FIRST [--hex]", 2)
+    fail(
+        "usage: inspect --fields | FILE [FIELD,... | --tsv FIELD,...] [--where EXPR] | FILE --conversations | FILE --follow FIRST [--hex] | FILE --reassemble",
+        2
+    )
 }
 
 machine dispatch(
@@ -238,31 +277,58 @@ machine dispatch(
     blocks?
     reaches |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
-    mutable field: [u8; 128];
+    mutable field: [u8; 512];
     let n: u64 = argument(2, @mutable field[..]);
     let schema: bool8 = |slice|::bytes_equal(path, "--fields");
-    let where: bool8 = n <= 128 && |slice|::bytes_equal(@field[..n], "--where");
+    let where: bool8 = n <= 512 && |slice|::bytes_equal(@field[..n], "--where");
     let code: i32 = match {
         schema && n != MISSING -> usage(),
         schema -> {
             mutable line: |output|::Line;
             list(@mutable line, 1)
         },
-        n == MISSING -> blocks? run(path, "", |query|::all()),
-        n > 128 -> usage(),
+        n == MISSING -> blocks? run(path, "", |query|::all(), false),
+        n > 512 -> usage(),
         |slice|::bytes_equal(@field[..n], "--hex") -> usage(),
+        |slice|::bytes_equal(@field[..n], "--reassemble") -> {
+            mutable extra: [u8; 1];
+            mutable mode: |conv|::Mode;
+            match argument(3, @mutable extra[..]) == MISSING {
+                true -> blocks? run_mode(path, "", |query|::all(), mode, true, false),
+                false -> usage()
+            }
+        },
         |slice|::bytes_equal(@field[..n], "--conversations") -> blocks? sessions(path, false),
         |slice|::bytes_equal(@field[..n], "--follow") -> blocks? sessions(path, true),
-        where -> blocks? filtered(path, "", 3),
-        _ -> {
-            mutable flag: [u8; 7];
-            let length: u64 = argument(3, @mutable flag[..]);
-            match {
-                length == MISSING -> blocks? run(path, @field[..n], |query|::all()),
-                length == 7 && |slice|::bytes_equal(@flag[..], "--where") -> blocks? filtered(path, @field[..n], 4),
-                _ -> usage()
+        where -> blocks? filtered(path, "", 3, false),
+        |slice|::bytes_equal(@field[..n], "--tsv") -> {
+            mutable list: [u8; 512];
+            let length: u64 = argument(3, @mutable list[..]);
+            match length <= 512 {
+                true -> blocks? projected(path, @list[..length], 4, true),
+                false -> usage()
             }
-        }
+        },
+        _ -> blocks? projected(path, @field[..n], 3, false)
+    };
+    code
+}
+
+machine projected(
+    path: @[u8],
+    field: @[u8],
+    index: u64,
+    tsv: bool8
+) -> i32
+    blocks?
+    reaches |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    mutable flag: [u8; 7];
+    let length: u64 = argument(index, @mutable flag[..]);
+    let code: i32 = match {
+        length == MISSING -> blocks? run(path, field, |query|::all(), tsv),
+        length == 7 && |slice|::bytes_equal(@flag[..], "--where") -> blocks? filtered(path, field, index +| 1, tsv),
+        _ -> usage()
     };
     code
 }
@@ -289,7 +355,7 @@ machine sessions(
         !following && n != MISSING -> usage(),
         following && first == 0 -> usage(),
         (m != MISSING && !hex) || rest != MISSING -> usage(),
-        _ -> blocks? run_mode(path, "", |query|::all(), |conv|::Mode { summary: true, first: first, hex: hex })
+        _ -> blocks? run_mode(path, "", |query|::all(), |conv|::Mode { summary: true, first: first, hex: hex }, false, false)
     };
     code
 }
@@ -313,22 +379,23 @@ machine decimal(
 machine filtered(
     path: @[u8],
     field: @[u8],
-    index: u64
+    index: u64,
+    tsv: bool8
 ) -> i32
     blocks?
     reaches |io|::ProcessArguments + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
-    mutable expression: [u8; 149];
+    mutable expression: [u8; 1024];
     mutable extra: [u8; 1];
     let n: u64 = argument(index, @mutable expression[..]);
     let rest: u64 = argument(index +| 1, @mutable extra[..]);
     let code: i32 = match {
-        n > 149 || rest != MISSING -> usage(),
+        n > 1024 || rest != MISSING -> usage(),
         _ -> {
-            let predicate: |query|::Predicate = |query|::parse(@expression[..n]);
-            match predicate.kind == |query|::Kind::Invalid {
+            let predicate: |query|::Program = |query|::parse(@expression[..n]);
+            match !predicate.valid {
                 true -> fail("inspect: invalid --where predicate (see --fields)", 2),
-                false -> blocks? run(path, field, predicate)
+                false -> blocks? run(path, field, predicate, tsv)
             }
         }
     };
