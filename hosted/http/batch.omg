@@ -1,5 +1,6 @@
 // One context and cancellation token per batch. Drain all pending jobs before disposal.
 use {network_tls_guard}/guard.omg;
+use {network_tls_guard}/replay.omg;
 use decoding.omg;
 use headers.omg;
 use model.omg;
@@ -8,6 +9,7 @@ use pinning.omg;
 use request.omg;
 
 data Pending {
+    reusable: bool8;
     message: u64;
     stream: u64;
     queue: u64;
@@ -16,6 +18,7 @@ data Pending {
 
 data Group {
     pinned: bool8;
+    tunnel: u64;
     session: u64;
     token: u64;
     context: u64;
@@ -95,6 +98,18 @@ machine open(
     anchors: @[u8; 4096],
     timeout_ms: u32
 ) -> u8 {
+    open_with_resolver(group, route, anchors, timeout_ms, 0)
+}
+
+// Only the ordered CONNECT path passes a nonzero resolver. Keep the
+// replay guard for the lifetime of the pool, including late completions.
+machine open_with_resolver(
+    group: @mutable Group,
+    route: |pinning|::Destination,
+    anchors: @[u8; 4096],
+    timeout_ms: u32,
+    resolver: u64
+) -> u8 {
     let context: u64 = |provider|::Async::context();
     group.context = context;
     let ok: u8 = match context == 0 {
@@ -107,6 +122,10 @@ machine open(
             };
             group.session = |pinning|::session(route);
             group.token = |provider|::Async::token();
+            group.tunnel = match resolver != 0 && !group.pinned {
+                true -> |replay|::tunnel(group.session, group.token),
+                false -> 0
+            };
             let timer: u64 = |provider|::Async::timer(timeout_ms);
             group.timer = timer;
             let database: u64 = match anchors[0] == 0 {
@@ -114,17 +133,17 @@ machine open(
                 false -> |provider|::Provider::database(anchors, 0)
             };
             let outcome: u8 = match {
-                group.session == 0 || group.token == 0 || timer == 0 -> |model|::UNAVAILABLE,
+                group.session == 0 || group.token == 0 || timer == 0 || (resolver != 0 && group.tunnel == 0) -> |model|::UNAVAILABLE,
                 anchors[0] != 0 && database == 0 -> |model|::TRUST_FAILED,
                 _ -> {
-                    |provider|::Provider::proxy(group.session, 0);
+                    |provider|::Provider::proxy(group.session, resolver);
                     |provider|::Provider::timeout(group.session, 1 + (timeout_ms / 1000));
                     match database != 0 {
                         true -> |provider|::Provider::trust_store(group.session, database),
                         false -> {}
                     };
                     |provider|::Async::on_timeout::<|provider|::Deadline::fire>(timer, group.token, 0);
-                    match |provider|::Provider::session_proxy(group.session) == 0 && |provider|::Async::attach(timer, context) != 0 {
+                    match |provider|::Provider::session_proxy(group.session) == resolver && |provider|::Async::attach(timer, context) != 0 {
                         false -> |model|::UNAVAILABLE,
                         true -> |model|::OK
                     }
@@ -148,6 +167,7 @@ machine close(
         false -> {}
     };
     |provider|::unref(group.session);
+    |replay|::release(group.token, group.tunnel);
     |provider|::unref(group.token);
     match group.context != 0 {
         true -> {
@@ -326,6 +346,7 @@ machine advance(
                         true -> pending.decoder.delivered,
                         false -> 0
                     };
+                    pending.reusable = job.response.outcome == |model|::OK && |provider|::Provider::keepalive(pending.message) != 0;
                     |decoding|::release_decoder(@pending.decoder);
                     |provider|::unref(pending.stream);
                     |provider|::unref(pending.message);

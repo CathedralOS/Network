@@ -320,7 +320,18 @@ TLS authenticates the requested destination. REFUSED covers invalid or
 ungranted choices. UNAVAILABLE includes failure to create the resolver.
 Proxy refusals, transport errors and certificate failures can all surface
 as FAILED when no stream is returned. Expose body data only for OK.
-Direct, concurrent, CORS and navigation entry points remain direct.
+Use [connect.sequence](connect.omg) for up to eight ordered GETs on
+one tunnel. Give it the same independent grants and the [pool
+driver](pool.omg), timeout and slots from `fetch.sequence`. The
+[batch](batch.omg) holds the CONNECT replay guard until shutdown.
+It permits one CONNECT. An explicit connection close stops the
+remaining sequence before the next request. If the link disappears
+without notice, libsoup may open another socket to the proxy. The
+guard refuses to start a second tunnel. Earlier accepted pages and
+their cookie updates remain visible. Check both sequence and per-page
+outcomes. Use a fresh call for a new user-authorized navigation.
+
+Other HTTP entry points remain direct.
 
 ### Local verification
 
@@ -337,10 +348,14 @@ on 127.0.0.2 ports 30661–30663. A temporary CA signs one certificate for
 the target and one for the proxy IP. The second cannot authenticate the
 target. The test checks origin and proxy grants, malformed proxy choices,
 denied CONNECT ports, missing proxy, unknown CA, wrong identity,
-non-followed redirect and a tunneled GET. The logs agree on five CONNECT
-requests and exactly two authorized HTTP requests reaching the origin.
+non-followed redirect and a tunneled GET. The [ordered pages](../../tests/proxy/pages.omg) also check private
+cookie delivery, omission, two pages sharing a tunnel, foreign tail
+refusal, proxy changes, redirect stop, explicit close and revocation.
+The logs agree on nine CONNECT requests and seven authorized GETs.
 The trace target checks that every client network connection, including
 one attempt to the absent proxy, went only to a selected proxy endpoint.
+It counts closures and checks for plaintext Cookie or Authorization fields.
+Use this syscall tracing only with synthetic credentials.
 
 ## Retry and challenge handling
 
