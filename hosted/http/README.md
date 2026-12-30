@@ -11,8 +11,9 @@ from the caller to its cleanup.
   GET to one explicit peer. A pinned destination excludes a proxy.
 - `batch` enters [batch.omg](batch.omg). A shared deadline cancels jobs.
   Each pending completion must be finished before its queue is freed.
-- `stream` and `upload` bracket consumer calls with start and end in
-  [transfer.omg](streaming/transfer.omg). Follow
+- `stream`, `upload` and the policy adapters enter
+  [exchange.omg](streaming/exchange.omg), which brackets consumer calls
+  with start and end in [transfer.omg](streaming/transfer.omg). Follow
   [operation.omg](streaming/operation.omg) for deadlines and completion.
 
 All three paths use [decoding.omg](decoding.omg) for framing and decoding.
@@ -379,7 +380,10 @@ The trusted `stream_exchange` adapter adds a policy-selected Cookie
 field and sets Origin on writes from the authorized HTTPS origin.
 It accepts only ordinary GET and BINARY, TEXT or JSON writes. Keep the
 adapter private to the [browser policy](../navigation/#authenticated-streaming-requests).
-Other streaming APIs retain their credential-free behavior.
+The separate `stream_events` adapter accepts an EVENT_STREAM GET, a
+policy-selected cookie and a resume ID. It returns the complete bounded
+response fields to [the EventSource owner](../eventsource/browser.omg).
+Keep both policy adapters private. Other streaming APIs send no cookies.
 
 POST and PUT accept up to 65,536
 bytes, including an empty body, with BINARY (`application/octet-stream`),
