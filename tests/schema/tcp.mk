@@ -53,6 +53,31 @@ check:
 	$(INSPECT) $(D)/repeats.pcapng --tcp --expert --protobuf --where 'frame.number<=6' | $(DECODE) >$(D)/quiet
 	grep -x '  selected: 0' $(D)/quiet
 	grep -x '    matching: 6' $(D)/quiet
+	# Preserve a wrapped zero ACK, its exact request and the independent
+	# capture delay. No application payload appears in these observations.
+	for family in 4 6; do
+	  capture=tests/tcp_linux/idle-$$family.pcap
+	  match='tcp.analysis.keep_alive || tcp.analysis.keep_alive_ack'
+	  $(INSPECT) "$$capture" --tcp --expert --protobuf --where "$$match" >$(D)/idle.pb
+	  $(DECODE) <$(D)/idle.pb >$(D)/idle
+	  $(PROTOC) -Itools/inspect --encode=$(TYPE) tcp.proto <$(D)/idle | cmp - $(D)/idle.pb
+	  $(INSPECT) "$$capture" --tcp --expert --where "$$match" | jq -r '
+	    select(.kind=="tcp_expert") |
+	    [.packet, .findings[0].name, ."tcp.analysis.keep_alive_candidates", (."tcp.analysis.keep_alive_frame"//0), (."tcp.analysis.keep_alive_delay_ticks"//0)] | @tsv' >$(D)/idle.tsv
+	  awk 'BEGIN {OFS="\t"}
+	    /^  packet:/ {packet=$$2}
+	    /^    keep_alive_candidates:/ {count=$$2}
+	    /^    keep_alive_frame:/ {frame=$$2}
+	    /^    keep_alive_delay / {delay=1}
+	    /^      ticks:/ && delay {ticks=$$2; delay=0}
+	    /^    code:/ {
+	      if ($$2=="CODE_KEEP_ALIVE") {name="tcp.keep_alive"; probes++}
+	      else if ($$2=="CODE_KEEP_ALIVE_ACK") {name="tcp.keep_alive_ack"; replies++}
+	      else exit 1
+	      print packet,name,count,frame,ticks
+	    }
+	    END {if(probes!=8 || replies!=8) exit 1}' $(D)/idle | diff -u $(D)/idle.tsv -
+	done
 	# Raw segment sequence numbers, acknowledgment fields and lengths.
 	$(INSPECT) $(D)/stalled.pcap --tcp --protobuf | $(DECODE) >$(D)/stalled
 	$(TSHARK) -n -r $(D)/stalled.pcap -Y tcp -T fields -e frame.number -e tcp.seq_raw -e tcp.ack_raw -e tcp.window_size_value -e tcp.len >$(D)/reference

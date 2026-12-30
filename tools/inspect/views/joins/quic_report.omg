@@ -1,3 +1,4 @@
+use {network_quic_observe}/flight.omg;
 use views/joins/quic.omg;
 use views/joins/trace.omg;
 use views/joins/report.omg as rows;
@@ -6,9 +7,9 @@ use views/events/quic.omg as headers;
 use views/events/quic_attempts.omg as attempts;
 use output.omg as out;
 use {network_joins}/answers.omg;
-use {network_joins}/age.omg;
-use {network_joins}/connect.omg;
-use {network_quic_observe}/attempt.omg;
+use views/joins/latency.omg as phases;
+use views/joins/quic_latency.omg;
+use {network_statistics}/latency.omg as histogram;
 use {omega}/language/core/authority/process_authority.omg as io;
 
 data Unknown {
@@ -58,7 +59,11 @@ public machine finish(
     mutable line: |out|::Line;
     mutable unknown: Unknown;
     count(@mutable unknown, work, history.flows.count, 0);
-    let ok: bool8 = selected(@mutable line, @history.answers, work, 0);
+    mutable limits: |phases|::Limits;
+    let ok: bool8 = match work.latency {
+        true -> |quic_latency|::write(history, work, @mutable line, @mutable limits),
+        false -> selected(@mutable line, @history.answers, work, 0)
+    };
     |out|::begin(@mutable line, "dns_quic_summary");
     |out|::attribute(@mutable line, "port", work.port as u64);
     |rows|::counters(history, @mutable line, @empty[..]);
@@ -71,7 +76,7 @@ public machine finish(
     |out|::text(@mutable line, "}\n");
     let result: i32 = |rows|::outcome(history, @empty[..], ok && |out|::write_line(@line));
     transition {
-        result == 0 && work.tally.limits != 0 -> 4,
+        result == 0 && (work.tally.limits != 0 || limits.hit) -> 4,
         _ -> result
     }
 }
@@ -93,10 +98,20 @@ machine selected(
             let row: @|attempts|::Row = @work.rows[number];
             let snapshot: @|quic|::Snapshot = @work.dns[number];
             |attempts|::begin(line, row, true);
+            |out|::text(line, ",\"evidence\":\"");
+            |out|::text(line, status(|flight|::status(@snapshot.flight)));
+            |out|::text(line, "\",\"evidence_packets\":[");
+            packets(line, @snapshot.flight, 0);
+            |out|::text(line, "]");
+            |fields|::packet(line, "disputed_packet", snapshot.flight.disputed);
             |out|::attribute(line, "udp.dst_port", work.port as u64);
             |out|::text(line, ",\"dns\":{\"basis\":\"address\"");
             let evidence: bool8 = |rows|::dns_snapshot(line, table, row.summary.initial.packet, snapshot.opening, @snapshot.finding, true);
-            total_delay(line, table, snapshot, row.summary.response);
+            let delay: |histogram|::Sample = |quic_latency|::total_delay(table, snapshot, row.summary.response);
+            match delay.packet != 0 {
+                true -> |out|::quoted(line, "query_to_response_ticks", delay.ticks),
+                false -> |fields|::missing(line, "query_to_response_ticks")
+            };
             |out|::text(line, "}}\n");
             evidence && |out|::write_line(line)
         }
@@ -107,27 +122,37 @@ machine selected(
     }
 }
 
-// A unique address match supports timing, never a hostname assertion.
-machine total_delay(
+machine status(
+    value: |flight|::Status
+) -> @[u8] {
+    transition value {
+        |flight|::Status::Missing -> "missing",
+        |flight|::Status::Retry -> "retry",
+        |flight|::Status::Complete -> "complete",
+        |flight|::Status::Disputed -> "disputed",
+        |flight|::Status::Limit -> "limit"
+    }
+}
+
+machine packets(
     line: @mutable |out|::Line,
-    table: @|answers|::Table,
-    snapshot: @|quic|::Snapshot,
-    response: |attempt|::Arrival
-) {
-    let reply_index: u64 = snapshot.finding.live[0].reply_index;
-    let unique: bool8 = snapshot.finding.status == |connect|::Status::Candidate && snapshot.finding.candidates == 1;
-    let valid: bool8 = unique && response.timed && response.packet != 0 && reply_index < table.count && reply_index < |answers|::CAPACITY;
-    match valid && reply_index < |answers|::CAPACITY {
+    retained: @|flight|::Flight,
+    packet_index: u64
+)
+    terminates by |flight|::CAPACITY -| packet_index
+{
+    match packet_index < retained.count && packet_index < |flight|::CAPACITY {
         true -> {
-            let reply: @|answers|::Reply = @table.replies[reply_index];
-            let start: u64 = reply.capture.timestamp -| reply.delay_ticks;
-            let elapsed: u64 = snapshot.opening.timestamp -| start;
-            let comparable: bool8 = |age|::comparable_ticks(reply.capture, snapshot.opening) && reply.has_delay && reply.delay_ticks <= reply.capture.timestamp;
-            match comparable && response.ticks <= 0xffffffffffffffff - elapsed {
-                true -> |out|::quoted(line, "query_to_response_ticks", elapsed +| response.ticks),
-                false -> |fields|::missing(line, "query_to_response_ticks")
+            match packet_index != 0 {
+                true -> |out|::text(line, ","),
+                false -> {}
             };
+            |out|::number(line, retained.packets[packet_index]);
         },
-        false -> |fields|::missing(line, "query_to_response_ticks")
+        false -> {}
     };
+    transition {
+        packet_index >= retained.count || packet_index >= |flight|::CAPACITY -> {},
+        _ -> packets(line, retained, packet_index + 1)
+    }
 }

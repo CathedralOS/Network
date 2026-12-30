@@ -34,6 +34,9 @@ must approve both endpoints and any link group before transmitting.
 2. For UDP, `bind` a new `Channel`, then `send` with the payload.
    Only `Sent` consumes it. For TCP, `open` a new `Stream` and provide
    a fresh initial sequence, active or passive mode and SACK preference.
+   To negotiate [timestamps](../endpoints/tcp_window/#negotiate-tcp-timestamps),
+   call `stream.enable_timestamps(stream, first, now)` before the first
+   SYN in either direction. Choose a fresh origin per stream.
    Passive mode requires a known remote port. Poll immediately, even
    before a passive handshake. Recheck grants and deadlines before
    every operation.
