@@ -73,7 +73,7 @@ timeline-mqtt:
 	timeout 10 $(INSPECT) $(TIMELINE)/mqtt5-peer --decode mqtt5 19883 | jq -Sc 'select(.kind=="mqtt5_control")' >$(TIMELINE)/mqtt5-reference
 	test "$$(wc -l <$(TIMELINE)/mqtt5-reference)" = 21
 	timeout 10 $(INSPECT) $(TIMELINE)/mqtt5-peer --timeline mqtt5:19883 | jq -Sc 'select(.kind=="mqtt5_control")|del(.section,.interface,."frame.time_epoch",.service,.port,.from_client,.time_reversed)' | diff -u $(TIMELINE)/mqtt5-reference -
-	@for options in 'mqtt:1883,mqtt5:1883' 'mqtt5:1883 --where mqtt.topic'; do \
+	@for options in 'mqtt:1883,mqtt5:1883' 'mqtt:1883 --where mqtt.topic_alias_limited'; do \
 	  rc=0; timeout 10 $(INSPECT) $(TIMELINE)/mqtt-pair --timeline $$options >$(TIMELINE)/mqtt-refused 2>/dev/null || rc=$$?; \
 	  test "$$rc" = 2 && test ! -s $(TIMELINE)/mqtt-refused; \
 	done
@@ -81,3 +81,4 @@ timeline-mqtt:
 include tests/differential/service-statistics.mk
 include tests/differential/service-intervals.mk
 include tests/differential/timeline-tunnels.mk
+include tests/differential/timeline-filters.mk

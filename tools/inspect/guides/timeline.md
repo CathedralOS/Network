@@ -76,12 +76,49 @@ Topic names, client identifiers and message bodies stay out of the report.
 The summary counts CONNECT and PUBLISH packets across both MQTT profiles,
 including any topic alias limits.
 
-`--where` accepts packet and flow fields. For TCP it evaluates the
-frame completing each message. The predicate always sees the original
-packet, including for DNS. Use `--decode NAME PORT` for event fields,
-text predicates, projections and protocol diagnostics. The timeline
-does not export payloads or application strings. Timing and message
-sizes can still reveal activity.
+## Filter application events
+
+One `--where` expression can select events from several applications.
+This example selects the DNS retry answer and the HTTP responses in
+the guest trace.
+
+```sh
+gzip -dc examples/resources/dns/resources-4.pcap.gz |
+  build/inspect/inspect /dev/stdin --timeline dns:53,web:18184 \
+    --where 'dns.response_to || web.response.status>=200'
+```
+
+Each row sees only its own event plus the packet and flow fields.
+`web.response.status=404 || proxy.response.code=403` can select either
+kind of reply with the appropriate bindings. A single comparison needs
+one decoder that can supply both operands. An unbound application
+field returns exit 2 before any output. A missing field fails its
+comparison. For instance, `!web.request` also matches TCP control rows.
+Use `web.response` to select only HTTP responses.
+
+| Expression | Packet selection for `--stats` and `--interval` |
+| --- | --- |
+| Only packet and flow fields | Every matching capture packet, including ACKs |
+| Includes application fields | Each frame producing at least one matching event, counted once |
+
+Packet-only filters read DNS fields in the original frame. When a
+predicate includes application fields, it can also inspect each
+completed DNS message. For example, `dns.tcp.length && dns.id=469`
+selects messages from the guest's TCP retry. A message and FIN sharing
+one packet have distinct fields, and their filters run independently.
+
+Text predicates are available for fields such as `mqtt.topic`,
+`tls.handshake.extensions_server_name` and `web.response.request_path`.
+A linked response predicate retains up to 128 outstanding requests
+across HTTP versions. Missing history increments `omitted_responses`
+and returns exit 4, including for a negated predicate. The JSON report
+omits application strings and payloads. Timing, message sizes and
+selection itself can still reveal activity. Use `--decode NAME PORT`
+for single-service projections and diagnostics.
+
+The [differential checks](../../../tests/differential/timeline-filters.mk)
+compare packet selections to TShark on a synthetic workload and
+recordings from independent peers.
 
 ## Distinguish tunnels and messages
 
@@ -223,11 +260,11 @@ Pressure returns exit 4 with `exhausted=1` in the summary when available.
 Earlier rows can already have reached stdout. Check the exit code
 and the terminal counts before relying on completeness.
 
-A Linux x86-64 build reserved about 96 MiB of address space while
-waiting for a pipe. GNU time measured 3,352 KiB peak resident memory
-on the six-service capture, 3,224 KiB on the
+A Linux x86-64 build reserved about 98 MiB of address space while
+waiting for a pipe. GNU time measured 3,380 KiB peak resident memory
+on the six-service capture, 3,124 KiB on the
 [combined tunnel captures](../../../tests/differential/timeline-tunnels.mk)
-and 21,144 KiB on the 4,097-flow test.
+and 21,172 KiB on the 4,097-flow test.
 These are single runs. More active decoders can touch more pages.
 
 Run `make -f tests/differential/Makefile service-statistics service-intervals timeline-tunnels` for the
