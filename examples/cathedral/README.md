@@ -10,7 +10,7 @@ from **this checkout** without changing their implementations.
 | Event | First decision |
 | --- | --- |
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
-| Start with a URL | [Optional Chromatic entry](../chromatic/) fetches a document and two same-origin resources |
+| Start with a URL | [Optional Chromatic entry](../chromatic/) follows a redirect and scopes a cookie to the stylesheet |
 | Enter a guest task | [Shared service](service/entry.omg) checks the device grant and dispatches the role |
 | Follow the IPC exchange | [Service map](service/) links the client, platform control protocol, provider and socket pump |
 | [Socket service](../../stack/sockets/) | Reusable queue limits, timers, readiness and teardown shared with Linux peer tests |

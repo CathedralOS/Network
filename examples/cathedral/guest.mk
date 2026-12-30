@@ -8,7 +8,7 @@ smoke:
 	test -x "$$QEMU" && test -s "$$OVMF" || { echo "Check QEMU and OVMF" >&2; exit 1; }
 	modes=(allowed refused altered)
 	if test "$(GUEST)" = chromatic; then
-	    modes+=(offorigin duplicate)
+	    modes+=(offorigin duplicate foreign broad)
 	    export NGINX_BIN="$${NGINX_BIN:-nginx}"
 	    command -v "$$NGINX_BIN" >/dev/null
 	    command -v tshark >/dev/null
@@ -129,11 +129,15 @@ smoke:
 	    kill -0 "$$web"
 	else
 	    case "$(GUEST),$$MODE" in
-	        cathedral,*|chromatic,offorigin) count=1;;
-	        chromatic,duplicate) count=2;;
-	        chromatic,allowed|chromatic,altered) count=3;;
+	        cathedral,*|chromatic,foreign|chromatic,broad) count=1;;
+	        chromatic,offorigin) count=2;;
+	        chromatic,duplicate) count=3;;
+	        chromatic,allowed|chromatic,altered) count=4;;
 	        *) exit 1;;
 	    esac
+	    if test "$(GUEST)" = chromatic && test "$$count" -gt 1; then
+	        grep -aq 'Chromatic redirect and cookie admitted' serial.log
+	    fi
 	    test "$$(grep -ac 'Network closed flow denied' serial.log)" = "$$((count + 1))"
 	    test "$$(grep -ac 'Network stale page dropped' serial.log)" = "$$count"
 	    test "$$(grep -ac 'Network TCP recovered omitted GET' serial.log)" = "$$count"
@@ -147,6 +151,9 @@ smoke:
 	        fi
 	    fi
 	    case "$$MODE" in
+	        foreign|broad)
+	            grep -aq 'Chromatic redirect or cookie refused' serial.log
+	            grep -aq 'Cathedral kernel: initial program stopped: Returned(15)' serial.log;;
 	        duplicate)
 	            grep -aq 'Network HTTP media type refused' serial.log
 	            grep -aq 'Cathedral kernel: initial program stopped: Returned(13)' serial.log;;
@@ -176,5 +183,5 @@ smoke:
 	timeout 10 "$$NETWORK/build/inspect/inspect" refused.pcap --where tcp </dev/null >denied.jsonl
 	test ! -s denied.jsonl
 	echo "PASS: verified HTTP (0), rejected DNS (12), rejected body (14)"
-	if test "$(GUEST)" = chromatic; then echo "PASS: rejected duplicate media type (13), foreign child URL (15), nginx and TShark verified"; fi
+	if test "$(GUEST)" = chromatic; then echo "PASS: rejected duplicate media type (13), foreign URLs and broad cookie scope (15), nginx and TShark verified"; fi
 	echo "Captures and logs: $$dir"

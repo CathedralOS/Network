@@ -10,7 +10,7 @@ driver, broker and shared-page contracts.
 | Build | Application | Provider schedule |
 | --- | --- | --- |
 | [Default](../build.omg) | [FixedRequest](../main.omg) | DNS, stream |
-| [Chromatic](../../chromatic/build.omg) | [LinkedPage](../../chromatic/main.omg) | DNS, HTML, stylesheet, badge |
+| [Chromatic](../../chromatic/build.omg) | [LinkedPage](../../chromatic/main.omg) | DNS, redirect, HTML, stylesheet, badge |
 
 The profile comes from the launch artifact. Neither an IPC message nor a
 DNS response can extend it. To trace a request, follow both ends of the
@@ -27,9 +27,13 @@ authenticated channel in [the launch profile](../bundle.env).
 
 Use one `Connection` for the sequence and reuse a caller-owned `Response`.
 Read bytes from `body_start` through `size` only after `request` succeeds.
-The fixed profile compares the complete response header itself. Linked
-requests require one matching Content-Type without parameters. Responses
-must be fixed-length HTTP 200, up to 8448 bytes including headers and
+Check `status` before using those bytes. The fixed profile requires HTTP
+200 and compares the complete response header itself. Linked requests
+allow exactly one 302 before the 200 responses and require one matching
+Content-Type without parameters. Use `unique` with a lowercase name
+for a field that must occur once. Missing, empty or duplicate fields
+yield an empty span. A redirect grants no authority to follow its Location.
+Responses must be fixed length, up to 8448 bytes including headers and
 at most 64 pages. On failure discard the connection.
 
 The [clock](runtime.omg) converts guest ticks. The deadline covers the

@@ -124,7 +124,8 @@ public machine resolve(
     result
 }
 
-// A successful reply is a complete fixed-length HTTP 200 response.
+// A successful reply is a complete fixed-length HTTP 200 or 302 response.
+// The application must check status and authorize any redirect.
 // Set mime to enforce a media type. Check contents before use. A failed
 // request retires the connection, including the previous handle.
 public machine request(
@@ -145,6 +146,8 @@ public machine request(
     mutable parser: |http|::Stream;
     response.size = 0;
     response.body_start = 0;
+    response.status = 0;
+    response.field_count = 0;
     response.pages = 0;
     mutable message: |channel|::Message;
     |be|::put32(@mutable message.bytes[..], 0, address);
@@ -164,13 +167,16 @@ public machine request(
     let length: u64 = response.size;
     let framed: bool8 = complete && response.pages > 0 && (blocks? |kernel|::Kernel::ipc_receive_until(g, rx, @mutable record, end)) == 64 && record[0] == flow
         && record[1] == length && record[2] == response.pages && record[3] == 0 && record[4] == 0 && record[5] == 0 && record[6] == 0 && record[7] == 0
-        && length <= 8448 && head <= length && parser.message.consumed == length && parser.message.is_response && parser.message.status_code == 200
-        && parser.message.has_length && parser.message.body_length == length - head;
-    let ok: bool8 = framed && head <= 8448 && (mime.length == 0 || content_type(@response.bytes[..head], @parser.message, mime));
+        && length <= 8448 && head <= length && parser.message.consumed == length && parser.message.is_response && (parser.message.status_code == 200
+        || parser.message.status_code == 302) && parser.message.has_length && parser.message.body_length == length - head;
+    response.status = parser.message.status_code;
+    response.body_start = head;
+    response.fields = parser.message.fields;
+    response.field_count = parser.message.count;
+    let ok: bool8 = framed && (mime.length == 0 || content_type(response, mime));
     match ok {
         true -> {
             link.previous = flow;
-            response.body_start = head;
         },
         false -> {
             match framed {
@@ -178,6 +184,9 @@ public machine request(
                 false -> {}
             };
             response.size = 0;
+            response.status = 0;
+            response.body_start = 0;
+            response.field_count = 0;
             response.pages = 0;
         }
     };
@@ -189,6 +198,9 @@ public data Response {
     size: u64;
     pages: u64;
     body_start: u64;
+    status: u64;
+    fields: [|syntax|::Field; 64];
+    field_count: u64;
 }
 
 machine receive(
@@ -232,37 +244,55 @@ machine receive(
     }
 }
 
-// Require one Content-Type without parameters. Only accept this profile's
-// known fixed-length resources, with no media sniffing or type overrides.
-machine content_type(
-    bytes: @[u8],
-    message: @|http|::Message,
-    expected: @[u8]
-) -> bool8 {
-    message.count <= 64 && inspect(bytes, message, expected, 0, false)
+public data Span [copy] {
+    start: u64;
+    end: u64;
+}
+
+// Require one nonempty field in a successful response. Name is lowercase.
+// Omission, trailers, duplicates or invalid bounds all produce an empty span.
+public machine unique(
+    response: @Response,
+    name: @[u8]
+) -> Span {
+    let head: u64 = response.body_start;
+    transition {
+        head == 0 || head > response.size || response.size > 8448 || response.field_count > 64 -> Span { .. },
+        _ -> inspect(response, name, head, 0, Span { .. })
+    }
 
     machine inspect(
-        bytes: @[u8],
-        message: @|http|::Message,
-        expected: @[u8],
+        response: @Response,
+        name: @[u8],
+        head: u64,
         i: u64,
-        found: bool8
-    ) -> bool8
-        requires i <= 64
+        found: Span
+    ) -> Span
+        requires i <= 64, head <= 8448
         terminates by 64 - i
     {
-        let ok: bool8 = match {
-            i >= message.count || i == 64 -> found,
+        let result: Span = match {
+            i >= response.field_count || i == 64 -> found,
             _ -> {
-                let field: |syntax|::Field = message.fields[i];
-                let matches: bool8 = |syntax|::same(bytes, field.name.offset, field.name.offset +| field.name.length, "content-type", true);
+                let field: |syntax|::Field = response.fields[i];
+                let matches: bool8 = |syntax|::same(@response.bytes[..head], field.name.offset, field.name.offset +| field.name.length, name, true);
+                let end: u64 = field.value.offset +| field.value.length;
                 match {
-                    matches && (found || field.trailer || !|syntax|::same(bytes, field.value.offset, field.value.offset +| field.value.length, expected, true)) ->
-                        false,
-                    _ -> inspect(bytes, message, expected, i + 1, found || matches)
+                    !matches -> inspect(response, name, head, i + 1, found),
+                    found.end != 0 || field.trailer || field.value.offset >= end || end > head -> Span { .. },
+                    _ -> inspect(response, name, head, i + 1, Span { start: field.value.offset, end: end })
                 }
             }
         };
-        ok
+        result
     }
+}
+
+// This profile accepts a single matching type without parameters.
+machine content_type(
+    response: @Response,
+    expected: @[u8]
+) -> bool8 {
+    let value: Span = unique(response, "content-type");
+    value.start < value.end && |syntax|::same(@response.bytes[..], value.start, value.end, expected, true)
 }
