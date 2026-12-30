@@ -1,0 +1,204 @@
+// Keep only headers through the first final response. A split header
+// holds one slot. Release it as soon as the complete head is consumed.
+use views/joins/trace.omg as observation;
+use {network_streams}/http_header.omg;
+use {network_streams}/http_service.omg;
+use {network_streams}/ordered.omg as order;
+use {network_streams}/hello_timing.omg as reaction;
+use {network_joins}/answers.omg;
+use {network_joins}/connect.omg;
+use {network_joins}/service.omg;
+use {network_joins}/age.omg;
+use {network_pcap}/record.omg;
+use {network_conversations}/timing.omg;
+
+machine claim(
+    headers: @mutable [|observation|::Header],
+    slot_index: u64
+) -> u64
+    terminates by headers.length -| slot_index
+{
+    let free: bool8 = slot_index < headers.length && !headers[slot_index].claimed;
+    match free && slot_index < headers.length {
+        true -> {
+            headers[slot_index].claimed = true;
+            headers[slot_index].buffer.used = 0;
+            headers[slot_index].buffer.complete = false;
+        },
+        false -> {}
+    };
+    transition {
+        slot_index >= headers.length -> 0,
+        free -> slot_index + 1,
+        _ -> claim(headers, slot_index + 1)
+    }
+}
+
+public machine release(
+    request: @mutable |observation|::Http,
+    headers: @mutable [|observation|::Header]
+) {
+    let slot: u64 = request.slot;
+    match slot > 0 && slot <= headers.length {
+        true -> {
+            headers[slot - 1].claimed = false;
+        },
+        false -> {}
+    };
+    request.slot = 0;
+}
+
+public machine observe(
+    trace: @mutable |observation|::Trace,
+    headers: @mutable [|observation|::Header],
+    sender: @|order|::State,
+    number: u64,
+    payload: @[u8],
+    client: bool8,
+    capture: |record|::Record,
+    questions: @|service|::Questions,
+    answers: @|answers|::Table,
+    finding: @|connect|::Finding,
+    opening: |record|::Record,
+    tcp: @|timing|::Entry
+) {
+    let requested: bool8 = trace.clock.packet != 0;
+    match {
+        sender.status > |order|::RUNNING -> {
+            trace.failed = sender.status;
+        },
+        client && requested -> {},
+        payload.length == 0 -> {},
+        !client && !requested -> {
+            trace.failed = |order|::UNPAIRED;
+        },
+        _ -> {
+            match trace.http.slot == 0 {
+                true -> {
+                    trace.http.slot = claim(headers, 0);
+                },
+                false -> {}
+            };
+            let slot: u64 = trace.http.slot;
+            match {
+                slot == 0 || slot > headers.length -> {
+                    trace.failed = |order|::LIMIT;
+                },
+                _ -> {
+                    let buffer: @mutable |http_header|::Buffer = @mutable headers[slot - 1].buffer;
+                    consume(trace, buffer, number, payload, client, capture, questions, answers, finding, opening, tcp, 0, 9);
+                    match buffer.used == 0 {
+                        true -> release(@mutable trace.http, headers),
+                        false -> {}
+                    };
+                }
+            };
+        }
+    };
+    match sender.fin && trace.failed == 0 && !trace.clock.answered && (!client || trace.clock.packet == 0) {
+        true -> {
+            trace.failed = |order|::TRUNCATED;
+        },
+        false -> {}
+    };
+}
+
+machine consume(
+    trace: @mutable |observation|::Trace,
+    buffer: @mutable |http_header|::Buffer,
+    number: u64,
+    payload: @[u8],
+    client: bool8,
+    capture: |record|::Record,
+    questions: @|service|::Questions,
+    answers: @|answers|::Table,
+    finding: @|connect|::Finding,
+    opening: |record|::Record,
+    tcp: @|timing|::Entry,
+    offset: u64,
+    remaining: u64
+)
+    terminates by remaining
+{
+    match buffer.used == 0 {
+        true -> {
+            trace.http.start = number;
+        },
+        false -> {}
+    };
+    let stop: u64 = |http_header|::append(buffer, payload, offset);
+    let size: u64 = buffer.used;
+    let complete: bool8 = buffer.complete;
+    match {
+        size > 32768 || (!complete && size == 32768) -> {
+            trace.failed = |order|::LIMIT;
+        },
+        complete && size <= 32768 -> {
+            interpret(trace, @buffer.bytes[..size], number, client, capture, questions, answers, finding, opening, tcp);
+            buffer.used = 0;
+            buffer.complete = false;
+        },
+        _ -> {}
+    };
+    transition {
+        client || trace.failed != 0 || trace.clock.answered || !complete || stop >= payload.length -> {},
+        remaining <= 1 -> {},
+        _ -> consume(trace, buffer, number, payload, client, capture, questions, answers, finding, opening, tcp, stop, remaining - 1)
+    }
+}
+
+machine interpret(
+    trace: @mutable |observation|::Trace,
+    bytes: @[u8],
+    number: u64,
+    client: bool8,
+    capture: |record|::Record,
+    questions: @|service|::Questions,
+    answers: @|answers|::Table,
+    finding: @|connect|::Finding,
+    opening: |record|::Record,
+    tcp: @|timing|::Entry
+) {
+    let head: |http_service|::Head = |http_service|::read(bytes, trace.http.method);
+    let timed: bool8 = |age|::comparable_ticks(opening, capture);
+    match {
+        head.failure != 0 -> {
+            trace.failed = head.failure;
+        },
+        head.interim && trace.http.interim >= 8 -> {
+            trace.failed = |order|::LIMIT;
+        },
+        head.interim -> {
+            trace.http.interim = trace.http.interim +| 1;
+        },
+        client -> {
+            trace.http.method = head.method;
+            trace.http.connect_port = head.connect_port;
+            trace.http.request_dns = head.dns_message;
+            trace.client_first = trace.http.start;
+            trace.manifest.client_bytes = bytes.length;
+            _ = |reaction|::completed(@mutable trace.clock, true, trace.client_first, number, timed, capture.timestamp);
+            let start: u64 = head.host_offset;
+            let end: u64 = start +| head.host_length;
+            trace.names = match start < end && end <= bytes.length {
+                true -> |service|::compare(questions, answers, finding, @bytes[start..end]),
+                false -> |service|::Comparison { status: |service|::Status::Unsupported, .. }
+            };
+            |observation|::after_ack(trace, tcp, capture, timed);
+        },
+        _ -> {
+            trace.http.code = head.response;
+            trace.http.tunnel = head.tunnel;
+            trace.http.response_dns = head.dns_message;
+            trace.server_first = trace.http.start;
+            trace.server_packet = number;
+            trace.pairing = |reaction|::completed(@mutable trace.clock, false, trace.server_first, number, timed, capture.timestamp);
+            match trace.pairing.measured && trace.after_ack.measured {
+                true -> {
+                    trace.elapsed = |service|::elapsed(answers, finding, trace.names, opening, capture);
+                },
+                false -> {}
+            };
+        }
+    };
+}

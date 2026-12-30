@@ -35,9 +35,7 @@ check:
 	    timeout 15 $(TSHARK) -n --disable-protocol quic -r "$$file" -T fields -e frame.number -e frame.time_epoch >"$$dir/clock"
 	    awk -f tests/differential/quic-attempt.awk "$$dir/clock" "$$dir/$$port.ref" >"$$dir/$$port.attempts"
 	    timeout 10 $(INSPECT) "$$file" --decode quic "$$port" --attempts |
-	      jq -r 'select(.kind=="quic_attempt") | [."quic.connection.number",."udp.stream",."quic.long.version",."quic.initial_in",.status,
-	        ."quic.response_in",."quic.time_ticks",."quic.handshake_in",."quic.handshake_time_ticks",.last,.last_index,.long_headers,
-	        .packets,.client_bytes,.server_bytes,.client_initials,.timed_gaps,.min_gap_ticks,.max_gap_ticks] | @tsv' |
+	      jq -rf tests/differential/quic-attempt.jq |
 	      diff -u "$$dir/$$port.attempts" -
 	done
 	summary() {
