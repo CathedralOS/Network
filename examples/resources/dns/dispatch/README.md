@@ -147,3 +147,14 @@ files. Packet numbers can change on new runs.
 | `expire` | [12, 13](expire-4.pcap.gz) | [14, 15](expire-6.pcap.gz) |
 | `wrongid` | [11, 12](wrongid-4.pcap.gz) | [16, 17](wrongid-6.pcap.gz) |
 | `truncated` | [11, 12, 15, 21, 24](truncated-4.pcap.gz) | [14, 15, 18, 23, 26](truncated-6.pcap.gz) |
+
+In a second [IPv6 truncated reply](repeated-6.pcap.gz) from Network
+`4a5ca17e9352f5378f601b44c061123efc187311` on the same Cathedral and
+Omega versions, Linux repeated the 27 final payload bytes with FIN
+before receiving the guest ACK. Packet 24 completed the DNS response.
+Packet 25 repeated the same bytes, flags, sequence and acknowledgment.
+The guest reset DNS at packet 29 and opened no HTTP connection.
+Replay preserves the first completion packet and checks that changing
+any of those four fields fails. This special case covers the repeated
+final DNS segment. General retransmission analysis belongs to the
+[inspector](../../../../tools/inspect/guides/dns.md).

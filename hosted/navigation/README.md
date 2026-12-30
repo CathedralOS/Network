@@ -82,8 +82,12 @@ libraries are trusted. The grant does not constrain the resolved IP range.
   cookies selected for outgoing requests. Accepted and ignored count
   individual cookie updates. A failed call may already have updated cookies.
 - Cache up to four complete responses of up to 64 KiB each. Skip reuse when credentials
-  are sent, bypass Vary-selected responses and invalidate on a cookie
-  mutation. Never save the response that changed a cookie. Cache policy handles lifetime, validators and refreshed
+  are sent and invalidate on a cookie mutation. For `Vary`, the
+  only supported selector is `Accept-Encoding`. Combine all field
+  lines and comma lists before checking the selector. A missing or
+  empty field cannot match the [fixed preference](../../protocols/http/request_fields.omg).
+  A wildcard, additional selector or changed selection on 304 prevents
+  reuse. Never save the response that changed a cookie. Cache policy handles lifetime, validators and refreshed
   metadata. Look up the exact path and query within the pinned origin,
   including for conditional requests. Use free slots first and then evict
   the least recently used representation. An uncacheable response does
@@ -223,6 +227,8 @@ let status: u8 = blocks? |browser|::cached_page(@mutable app, mode, route, parti
   A repeated Content-Type must match the stored value byte for byte.
   An inconsistent conditional response discards the candidate before
   the next visit. No cookie or HSTS changes from that response apply.
+  A cacheable 200 replacement can be reused. The browser removes only
+  its own matching condition before storing the request metadata.
   See [the nginx checks](../../tests/pinned_pool/cache.omg).
 
 ## Navigate between approved origins
@@ -477,7 +483,7 @@ ambient proxy exclusion, a certificate for the address alone, an
 untrusted CA and rejection of a cross-origin redirect. The paired-origin
 cases also check delivery on the final connection, child refusal, trust
 and partition changes, cancellation and redirect exhaustion. The trace
-requires 48 TCP contacts and matching closes.
+requires 52 TCP contacts and matching closes.
 
 ## Independent same-origin resources
 

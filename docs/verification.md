@@ -137,8 +137,9 @@ Use trusted dependencies. Do not substitute a live public peer.
   independent subscriber. Run `make -f tests/mqtt_tls/Makefile trace` for
   [TLS](../hosted/mqtt/) on IPv4 and IPv6 and 15 socket lifetimes. The [inspector](../tools/inspect/) compares
   all 14 control packet types in a separate loopback capture.
-- [TURN](../clients/turn/) uses the classic authenticated IPv4 UDP
-  profile with coturn. Run `make -f tests/turn/Makefile` on Linux with
+- [TURN](../clients/turn/) uses the classic authenticated UDP
+  profile with coturn. Test all four IPv4 and IPv6 control and relay
+  combinations and [replay 48 TShark observations](../tests/turn/). Run `make -f tests/turn/Makefile` on Linux with
   unshare and iproute2. Its isolated namespace has only loopback.
   Check [authenticated STUN](../clients/stun_auth/) and [ICE Lite](../clients/ice_lite/)
   separately with `make -f tests/stun_auth/Makefile` and `make -f tests/ice/Makefile`.

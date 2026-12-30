@@ -272,9 +272,12 @@ the selected message rows.
 
 This profile uses the [strict HTTP/1.1 parser](../../../protocols/http/).
 It supports eight outstanding completed requests per connection, 24
-active message slots across all flows, and 32 KiB per header section or
-complete chunked message. Fixed and close-delimited bodies can reach
-1 MiB. A resource limit ends that direction and causes exit 4. A
+active message slots across all flows, and 32 KiB per opening header
+section. [Ordered framing](../../../protocols/http/#framing-ordered-segments)
+adds 8,194 bytes per slot (about 192 KiB in total), regardless of body
+length. The maximum observed extent per message is 2,147,483,647 bytes
+with up to 64 data chunks and 64 fields including trailers.
+A resource limit ends that direction and causes exit 4. A
 response before a completed request requires validated request headers
 and an informational status. Traffic is never decrypted.
 

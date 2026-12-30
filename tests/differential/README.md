@@ -905,6 +905,12 @@ percentile ranks and endpoints and the mean by final status. A
 [split POST](web-split.awk) separates the request header from the upload,
 adds an informational response and tests a reversing clock.
 
+[Large mixed transfers](web-long.mk) compare a 1,048,577-byte HTTP/1.1
+chunk across a split CRLF and trailer with a multiplexed nghttpd peer.
+TShark supplies the exported body sizes. The same HTTP/1.1 message
+framed by FIN must complete on the closing packet. Corrupting the
+delimiter after the large chunk must leave the transaction pending.
+
 [Filtered object export](web-object.mk) compares six response bodies
 with TShark, including interleaved HTTP/2 streams and the PUT echo.
 [Synthetic failures](web-object.awk) cover a conflicting retransmission,

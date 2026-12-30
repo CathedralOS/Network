@@ -596,10 +596,11 @@ halts that side. A completed request remains observable if a later
 response fails.
 
 Each active message uses one Scratch slot, released at completion,
-error or reset. Initial headers and complete chunked messages have a
-32768-byte budget. Fixed-length and close-delimited bodies use byte
-counters after framing and follow the 1 MiB HTTP codec limit. Only
-a contiguous FIN terminates a close-delimited body.
+error or reset. The [ordered HTTP parser](../../protocols/http/#framing-ordered-segments)
+retains a 32 KiB opening and 8,194 bytes for unfinished framing. This
+supports fixed, chunked and close-delimited messages with an observed
+extent up to 2,147,483,647 bytes. Chunk payloads can span many packets.
+Only a contiguous FIN terminates a close-delimited body.
 
 ## Server-sent events
 
