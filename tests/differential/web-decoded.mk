@@ -33,13 +33,20 @@ check:
 			"$${export_body[@]}" --max-bytes 37 --where "$$select=/$$path" | cmp - "$$dir/plain"
 			reject 4 "$${export_body[@]}" --max-bytes 36 --where "$$select=/$$path"
 		done
-		for inner in gzip deflate br; do
-			for outer in gzip deflate br; do
+		for inner in gzip deflate br zstd; do
+			for outer in gzip deflate br zstd; do
 				"$${export_body[@]}" --where "$$select=/$$inner-$$outer" | cmp - "$$dir/plain"
 			done
 		done
 		"$${export_body[@]}" --max-bytes 56 --where "$$select=/gzip-br" | cmp - "$$dir/plain"
 		reject 4 "$${export_body[@]}" --max-bytes 55 --where "$$select=/gzip-br"
+		"$${export_body[@]}" --max-bytes 37 --where "$$select=/zunknown" | cmp - "$$dir/plain"
+		reject 4 "$${export_body[@]}" --max-bytes 36 --where "$$select=/zstandard"
+		reject 4 "$${export_body[@]}" --where "$$select=/zwindow"
+		reject 16 "$${export_body[@]}" --where "$$select=/zdictionary"
+		for path in ztruncated zextra zchecksum zjoined; do
+			reject 17 "$${export_body[@]}" --where "$$select=/$$path"
+		done
 		reject 16 "$${export_body[@]}" --where "$$select=/triple"
 		reject 17 "$${export_body[@]}" --where "$$select=/damaged"
 		reject 17 "$${export_body[@]}" --where "$$select=/reversed"

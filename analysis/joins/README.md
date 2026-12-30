@@ -5,6 +5,16 @@ capture file. Use `network_joins` for an already decoded packet stream.
 The package reads slices and capture metadata. The caller owns storage,
 packet order and the decision to publish a result.
 
+## Compare a TLS name to DNS candidates
+
+[service.omg](service.omg) keeps names in separate opt-in storage.
+When `answers.observe` appends an answer, pass `remember` its zero-based
+reply index and DNS payload. Call `compare` on the opening's retained
+finding with a complete visible SNI. Its numbered result contains only
+agreement status and matching packet numbers. The [TLS adapter](../../tools/inspect/views/joins/tls.omg)
+checks the TCP and TLS ordering before using `elapsed` for the complete
+query-to-reaction duration. See [the worked example](../../tools/inspect/guides/joins.md#follow-the-first-tls-response).
+
 ## Follow DNS across transports
 
 Use [fallback.omg](fallback.omg) for UDP truncation followed by DNS over

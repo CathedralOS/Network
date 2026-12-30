@@ -6,6 +6,11 @@ Only local synthetic captures are read. TShark runs with name resolution
 disabled and IPv4, TCP and UDP checksum verification enabled. Both raw outputs
 and the normalized rows are saved in `build/differential`.
 
+[NTP timing and exchange export](ntp.mk) compares five captures
+against TShark, including IPv4 and IPv6 [chronyd replies](../../examples/streams/sntp/).
+Run `make -f tests/differential/ntp.mk` to isolate row, clock,
+duplicate, ambiguity and export checks.
+
 For each row, compare packet number, timestamp, captured and original lengths
 and the complete set of [mapped numeric fields](fields.tsv). Preserve wire
 order for repeated fields. Missing and unexpected fields fail the comparison.
@@ -546,6 +551,17 @@ a midstream packet exercise three missing evidence cases. Packets 15
 through 19 form a complete IPv6 exchange. A PCAPNG conversion checks
 stream selection on standard input, and repeated records fill the
 answer table while preserving the first connection.
+
+Run `make -f tests/differential/Makefile tls-joins` for a [TLS service trace](../../tools/inspect/guides/joins.md#follow-the-first-tls-response).
+The [generator](joins-tls.awk) places visible TLS records from the
+isolated [control fixture](tls-controls.pcap.gz) behind synthetic DNS and
+TCP packets using text2pcap. This assembly tests passive evidence only.
+Checksums are placeholders. TShark independently decodes question and
+response, TCP RTT, split handshakes and SNI. Compare completion packets
+and measured times. [Additional checks](joins-tls.jq) cover conflicting
+and repeated names, expiration, loss, partial messages, fatal alerts and
+backward timestamps. A 65-way partial-hello workload tests exhaustion.
+The original OpenSSL control and retry captures are checked separately.
 
 ## Conversation selection and opening timing
 

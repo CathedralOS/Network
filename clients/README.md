@@ -10,5 +10,6 @@ For sequential GETs on one caller-approved byte stream see
 [HTTP/1.1 sessions](http/). For a browser start at [navigation](../hosted/navigation/) to see when
 [cookies](cookies/), [private cache](cache/), [HSTS](hsts/) and
 [alternate services](alt_svc/) apply. For long-lived sessions see
-[MQTT](mqtt/), [EventSource](eventsource/) or [WebSocket](websocket/).
+[MQTT](mqtt/), [EventSource](eventsource/) [WebSocket opening](websocket/)
+or [WebSocket over HTTP/2](websocket/http2/).
 Check each build for provider dependencies such as [STUN authentication](stun_auth/).

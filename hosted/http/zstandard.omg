@@ -1,0 +1,114 @@
+// libzstd streaming API. One standard frame per response. Input is
+// borrowed for one synchronous call. Only the decoder and output scratch
+// buffer survive a read. Both are released on every terminal outcome.
+use {network_http}/zstd.omg as frame;
+use {omega}/language/core/collections/slice.omg;
+use codecs.omg;
+use provider.omg;
+use model.omg;
+
+data State {
+    handle: u64;
+    buffer: u64;
+    pending: bool8;
+    admitted: bool8;
+    prefix: [u8; 18];
+    length: u64;
+}
+
+machine open(
+    state: @mutable State
+) -> u8 {
+    state.handle = |codecs|::Zstandard::create();
+    state.buffer = |codecs|::Memory::buffer(2048);
+    // ZSTD_d_windowLogMax=100, 2^23 = 8 MiB.
+    let ready: bool8 = state.handle != 0 && state.buffer != 0 && |codecs|::Zstandard::configure(state.handle, 100, 23) == 0;
+    transition ready {
+        true -> 0,
+        false -> |model|::UNAVAILABLE
+    }
+}
+
+machine release(
+    state: @State
+) {
+    match state.handle != 0 {
+        true -> {
+            _ = |codecs|::Zstandard::destroy(state.handle);
+        },
+        false -> {}
+    };
+    match state.buffer != 0 {
+        true -> |codecs|::Memory::free(state.buffer),
+        false -> {}
+    };
+}
+
+// libzstd may take a single-pass shortcut for contiguous frames. Check the
+// declared window even on that path, before submitting the last header byte.
+machine admit(
+    state: @mutable State,
+    bytes: @[u8; 2048],
+    size: u64
+) -> u8 {
+    let space: u64 = 18 -| state.length;
+    let extra: u64 = match size < space {
+        true -> size,
+        false -> space
+    };
+    let copied: bool8 = |slice|::copy_bytes_range(@bytes[..], @mutable state.prefix[..], 0, state.length, extra);
+    state.length = state.length +| extra;
+    let length: u64 = state.length;
+    let prefix: |frame|::Header = match copied && length <= 18 {
+        true -> |frame|::read(@state.prefix[..length]),
+        false -> |frame|::Header { status: |frame|::Status::Invalid, .. }
+    };
+    state.admitted = prefix.status == |frame|::Status::Ready;
+    transition {
+        prefix.status == |frame|::Status::WindowLimit -> |model|::LIMIT,
+        state.admitted || (prefix.status == |frame|::Status::Short && length < 18) -> 0,
+        _ -> |model|::BAD_ENCODING
+    }
+}
+
+machine advance(
+    state: @mutable State,
+    bytes: @[u8; 2048],
+    size: u64,
+    offset: @mutable u64,
+    output: @mutable [u8; 2048],
+    produced: @mutable u64,
+    done: @mutable bool8
+) -> u8 {
+    let position: u64 = $offset;
+    let admission: u8 = match {
+        size == 0 || size > 2048 || position > size -> |model|::BAD_ENCODING,
+        !state.admitted && position == 0 -> admit(state, bytes, size),
+        _ -> 0
+    };
+    // Linux x86-64 ZSTD_inBuffer and ZSTD_outBuffer are pointer, size, pos.
+    mutable source: [u64; 3] = [address_of(bytes) as u64, size, position];
+    mutable target: [u64; 3] = [state.buffer, 2048, 0];
+    let result: u64 = match admission == 0 {
+        true -> |codecs|::Zstandard::decode(state.handle, @mutable target, @mutable source),
+        false -> 0
+    };
+    let count: u64 = target [2];
+    let consumed: u64 = source[2];
+    let status: u8 = match {
+        admission != 0 -> admission,
+        |codecs|::Zstandard::failed(result) != 0 || count > 2048 || consumed < position || consumed > size -> |model|::BAD_ENCODING,
+        result == 0 && (consumed != size || !state.admitted) -> |model|::BAD_ENCODING,
+        !state.admitted && count > 0 -> |model|::BAD_ENCODING,
+        consumed == position && count == 0 && position < size -> |model|::BAD_ENCODING,
+        count > 0 && |provider|::Provider::copy(output, state.buffer, count) == 0 -> |model|::FAILED,
+        _ -> {
+            $offset = consumed;
+            $produced = count;
+            $done = result == 0;
+            state.pending = result != 0 && count == 2048;
+            0
+        }
+    };
+    status
+}

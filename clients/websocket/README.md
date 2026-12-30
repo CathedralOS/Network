@@ -1,5 +1,7 @@
 # Client opening handshake
 
+For HTTP/2 extended CONNECT see [the pure RFC 8441 client](http2/).
+
 This optional Linux x86-64 package joins HTTP/1.1, the strict transport
 URL profile and the OpenSSL 3 provider from [Cryptography](https://github.com/CathedralOS/Cryptography/commit/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07).
 Check out Cryptography beside Network. Admit ForeignCodeExecution at each
