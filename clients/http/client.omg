@@ -1,0 +1,144 @@
+// One approved HTTP/1.1 origin, one outstanding GET and a finite request
+// budget. The caller owns the underlying connection and retained bytes.
+use {network_http}/wire.omg as http;
+use {network_url}/target.omg as url;
+use {omega}/language/core/collections/slice.omg;
+use request.omg;
+use response.omg;
+
+public data Session {
+    origin: [u8; 267];
+    length: u64;
+    remaining: u64;
+    pending: bool8;
+    closed: bool8;
+    reader: |http|::Stream;
+}
+
+public data Outcome [copy] {
+    # 1 case Send(# 1 length: u64);
+    # 2 case More;
+    # 3 case Received(# 1 status: u64, # 2 length: u64, # 3 reusable: bool8);
+    # 4 case Denied;
+    # 5 case Closed;
+    # 6 case Truncated;
+    # 7 case Limit;
+    # 8 case Unsupported;
+    # 9 case Invalid;
+    # 10 case Disconnected;
+    # 11 case Expired;
+}
+
+// The grant is supplied by the caller, separately from any untrusted URL.
+// This cleartext client rejects HTTPS instead of silently downgrading it.
+public machine bind(
+    session: @mutable Session,
+    origin: @[u8],
+    requests: u64
+) -> bool8 {
+    let target: |url|::Target = |url|::prepare(origin);
+    let valid: bool8 = !session.closed && session.length == 0 && requests > 0 && requests <= 16 && target.status == |url|::OK && !target.tls && target.origin_length <= 267
+        && |slice|::bytes_equal(origin, @target.origin[..target.origin_length]);
+    match valid {
+        true -> {
+            session.origin = target.origin;
+            session.length = target.origin_length;
+            session.remaining = requests;
+        },
+        false -> {}
+    };
+    valid
+}
+
+public machine stop(
+    session: @mutable Session
+) {
+    session.closed = true;
+    session.pending = false;
+}
+
+// Only Send authorizes writing the serialized prefix. A failed send
+// after this point makes the connection unusable, even if zero bytes
+// were acknowledged. Stop the session and release the transport.
+public machine get(
+    session: @mutable Session,
+    address: @[u8],
+    out: @mutable [u8]
+) -> Outcome {
+    let target: |url|::Target = |url|::prepare(address);
+    let valid: bool8 = target.status == |url|::OK && !target.tls && target.origin_length <= 267 && session.length > 0 && target.origin_length == session.length
+        && |slice|::bytes_equal(@target.origin[..target.origin_length], @session.origin[..session.length]);
+    let result: Outcome = match {
+        session.closed || session.remaining == 0 -> Outcome::Closed,
+        session.pending -> Outcome::Invalid,
+        !valid -> Outcome::Denied,
+        _ -> {
+            let size: u64 = |request|::write(out, @target, session.remaining == 1);
+            match size > 0 {
+                true -> {
+                    session.remaining = session.remaining - 1;
+                    session.pending = true;
+                    session.reader = |http|::Stream { .. };
+                    Outcome::Send { length: size }
+                },
+                false -> Outcome::Limit
+            }
+        }
+    };
+    result
+}
+
+// Retain the entire response prefix through More. No pipeline, trailer,
+// upgrade, content coding or implicit retries. A final GET also requires
+// transport EOF before the body is exposed.
+public machine receive(
+    session: @mutable Session,
+    bytes: @[u8],
+    eof: bool8,
+    body: @mutable [u8]
+) -> Outcome {
+    let outcome: Outcome = match {
+        session.closed -> Outcome::Closed,
+        !session.pending -> Outcome::Invalid,
+        bytes.length > 16384 -> Outcome::Limit,
+        _ -> {
+            let status: u8 = |http|::feed(@mutable session.reader, bytes, eof);
+            let message: @|http|::Message = @session.reader.message;
+            match {
+                status == |http|::SHORT && message.has_length && message.status_code != 304 && (message.content_length > body.length || message.content_length +| message.header_length > 16384) ->
+                    Outcome::Limit,
+                status == |http|::SHORT -> Outcome::More,
+                status == |http|::TRUNCATED -> Outcome::Truncated,
+                status == |http|::LIMIT -> Outcome::Limit,
+                status == |http|::UNSUPPORTED -> Outcome::Unsupported,
+                status != |http|::OK || !message.is_response || message.consumed != bytes.length -> Outcome::Invalid,
+                message.status_code < 200 || message.status_code > 599 || message.tunnel -> Outcome::Unsupported,
+                message.status_code == 205 && message.body_length > 0 -> Outcome::Invalid,
+                message.body_length > body.length -> Outcome::Limit,
+                _ -> {
+                    let policy: |response|::Policy = |response|::check(message, bytes);
+                    let closing: bool8 = policy.close || session.remaining == 0;
+                    match {
+                        !policy.valid -> Outcome::Unsupported,
+                        closing && !eof -> Outcome::More,
+                        !|response|::copy(message, bytes, body, 0, 0) -> Outcome::Invalid,
+                        _ -> Outcome::Received {
+                                status: message.status_code,
+                                length: message.body_length,
+                                reusable: !closing && !eof
+                            }
+                    }
+                }
+            }
+        }
+    };
+    match outcome {
+        Outcome::More -> {},
+        Outcome::Received { reusable,.. } -> {
+            session.pending = false;
+            session.closed = !reusable;
+        },
+        _ -> stop(session)
+    };
+    outcome
+}

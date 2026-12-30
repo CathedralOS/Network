@@ -1,0 +1,47 @@
+# HTTP/1.1 GET sessions
+
+Use [client.omg](client.omg) for a bounded group of requests to one
+authorized cleartext origin. This is a pure protocol client. The caller
+opens and drives the TCP connection and owns the deadline and buffers.
+For authenticated HTTPS with system libraries see [hosted HTTP](../../hosted/http/).
+
+## Run a request
+
+1. Create a zeroed `Session`. Call `bind` with a trusted, canonical origin
+   such as `http://demo.invalid:8080` without a trailing slash, and a
+   budget of 1–16 requests. Independently authorize the actual IP address
+   and port before opening a connection. Use this client only on a
+   dedicated stream to that peer.
+2. Call `get` with a complete URL and a mutable output slice. A 4608-byte
+   buffer suffices. [Target parsing](../../protocols/url/) removes the
+   fragment and normalizes the path. A different scheme, host or port
+   yields `Denied` without spending a request or touching the output.
+   The [writer](request.omg) serializes the origin-form target and Host.
+   It asks for identity coding and adds Connection close on the final GET.
+3. After `Send`, write exactly the indicated prefix, looping on short
+   writes. On an ambiguous or failed write call `stop` and discard the
+   connection. Never replay the prefix automatically.
+4. Call `receive` with the **entire** growing response prefix. Retain
+   earlier bytes, append new data on `More`, and pass EOF only after
+   transport confirmation. Supply a separate body slice. `Received`
+   returns the status, body length and permission to reuse the connection.
+   Treat only that body prefix as valid, including for non-2xx responses.
+   Record headers from `session.reader.message` before the next request.
+5. Reuse only after a complete response with `reusable` true. Discard a
+   connection with unexpected idle bytes or an unconfirmed write. A
+   server announcing close or a final GET requires EOF before body
+   delivery. Release the transport after any terminal response or error.
+
+## Bounds
+
+The [framer](../../protocols/http/) handles split headers, fixed lengths,
+chunks, 204 and 304. [Session policy](response.omg) requires one final
+HTTP/1.1 response. It rejects ambiguous fields, extra bytes, content
+coding, nonempty trailers, upgrades, informational and close-delimited
+responses. A response including framing fits within 16384 bytes, 64
+fields and 64 body parts. A smaller body slice enforces a lower limit.
+There is no pipelining, redirect following, cookie store, caching,
+cross-origin permission or TLS. Transport adapters may use `Expired`
+and `Disconnected` to report I/O failures.
+
+Run `make check-clients/http` from the repository root.
