@@ -1,0 +1,239 @@
+// Four independent Linux connections exercise a single authorized
+// remote address. Only the source ports come from incoming SYNs.
+use {runtime}/kernel.omg;
+use {cathedral_fetch}/interface.omg as nic;
+use {cathedral_fetch}/runtime.omg as clock;
+use {network_transport}/frame.omg;
+use {network_transport}/routed.omg as route;
+use {network_sockets}/model.omg;
+use {network_sockets}/service.omg as sockets;
+use {network_sockets}/driver.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const OWNER: u64 = 2;
+
+public data Phase [copy] {
+    # 1 case Resolving;
+    # 2 case Waiting;
+    # 3 case Paused;
+    # 4 case Replied;
+    # 5 case Closing;
+    # 6 case Replaced;
+    # 7 case Reused;
+    # 8 case Interrupted;
+    # 9 case Echoed;
+    # 10 case Draining;
+    # 11 case Finished;
+}
+
+public data Trial {
+    phase: Phase;
+    listener: |model|::Handle;
+    paused: |model|::Handle;
+    paused_port: u16;
+    client: |model|::Handle;
+    port: u16;
+    bytes: [u8; 4];
+    received: u64;
+}
+
+public machine start(
+    link: @mutable |nic|::Interface,
+    trial: @mutable Trial,
+    now: u64
+) -> bool8 {
+    let policy: |model|::Policy = |model|::Policy { scope: 1, sockets: 3, send_bytes: 64, expires: link.expires };
+    let binding: |route|::Binding = |route|::Binding {
+        link: |nic|::local(link),
+        peer: |nic|::peer(link),
+        local_port: 18180,
+        expires: link.expires,
+        ..
+    };
+    let granted: bool8 = |sockets|::grant(@mutable link.service, OWNER, policy, now) in |model|::Status::OK;
+    let opened: |model|::Opened = match granted {
+        true -> |sockets|::listen(@mutable link.service, OWNER, binding, 2, 3000, now),
+        false -> |model|::Opened { status: |model|::Status::Denied, .. }
+    };
+    trial.listener = opened.handle;
+    trial.phase = Phase::Resolving;
+    granted && (opened.status in |model|::Status::OK) && opened.handle.generation > 0
+}
+
+public machine step(
+    link: @mutable |nic|::Interface,
+    trial: @mutable Trial,
+    event: |driver|::Event,
+    reset: @mutable |frame|::Frame,
+    now: u64
+) -> bool8 {
+    let ok: bool8 = match {
+        (event.status in |route|::Status::Invalid) || (event.status in |route|::Status::Full) -> false,
+        trial.phase in Phase::Resolving -> {
+            match (event.status in |route|::Status::Confirmed) && event.handle.generation == trial.listener.generation {
+                true -> {
+                    trial.phase = Phase::Waiting;
+                },
+                false -> {}
+            };
+            true
+        },
+        trial.phase in Phase::Closing -> link.service.closed == 0 || replace(link, trial, now),
+        trial.phase in Phase::Draining -> link.service.closed == 1 || finish(@mutable link.service, trial, now),
+        trial.client.generation == 0 -> accept(@mutable link.service, trial, now),
+        _ -> progress(@mutable link.service, trial, reset, now)
+    };
+    ok
+}
+
+machine accept(
+    service: @mutable |model|::Service,
+    trial: @mutable Trial,
+    now: u64
+) -> bool8 {
+    let accepted: |model|::Accepted = |sockets|::accept(service, OWNER, trial.listener, now);
+    let port: u16 = accepted.binding.remote_port;
+    let ok: bool8 = match {
+        accepted.status in |model|::Status::WouldBlock -> true,
+        !(accepted.status in |model|::Status::OK) || port == 0 || port == trial.paused_port -> false,
+        _ -> {
+            trial.client = accepted.handle;
+            trial.port = port;
+            trial.received = 0;
+            match trial.phase in Phase::Replaced {
+                true -> {
+                    trial.phase = Phase::Reused;
+                    trial.client.index == trial.paused.index && trial.client.generation != trial.paused.generation && (|sockets|::ready(
+                        service,
+                        OWNER,
+                        trial.paused,
+                        now
+                    ).status in |model|::Status::Denied) && !|sockets|::cancel(service, OWNER, trial.paused) && (|sockets|::write(
+                        service,
+                        OWNER,
+                        trial.paused,
+                        "late",
+                        now
+                    ).status in |model|::Status::Denied)
+                },
+                false -> true
+            }
+        }
+    };
+    ok
+}
+
+machine progress(
+    service: @mutable |model|::Service,
+    trial: @mutable Trial,
+    reset: @mutable |frame|::Frame,
+    now: u64
+) -> bool8 {
+    let ready: |model|::Ready = |sockets|::ready(service, OWNER, trial.client, now);
+    let read_offset: u64 = trial.received;
+    let limit: u64 = match trial.phase in Phase::Waiting {
+        true -> 2,
+        false -> 4
+    };
+    let ok: bool8 = match {
+        !(ready.status in |model|::Status::OK) -> false,
+        !ready.readable -> true,
+        ready.eof -> {
+            let replied: bool8 = trial.phase in Phase::Replied;
+            let complete: bool8 = replied || (trial.phase in Phase::Echoed);
+            trial.phase = match replied {
+                true -> Phase::Closing,
+                false -> Phase::Draining
+            };
+            complete && |sockets|::shutdown(service, OWNER, trial.client, now)
+        },
+        read_offset >= limit || limit > 4 -> false,
+        _ -> {
+            let read: |model|::Result = |sockets|::read(service, OWNER, trial.client, @mutable trial.bytes[read_offset..limit], now);
+            trial.received = read_offset +| read.count;
+            read.count > 0 && (trial.received < limit || complete(service, trial, reset, now))
+        }
+    };
+    ok
+}
+
+machine complete(
+    service: @mutable |model|::Service,
+    trial: @mutable Trial,
+    reset: @mutable |frame|::Frame,
+    now: u64
+) -> bool8 {
+    let ok: bool8 = match trial.phase {
+        Phase::Waiting -> {
+            trial.paused = trial.client;
+            trial.paused_port = trial.port;
+            trial.client = |model|::Handle { .. };
+            trial.phase = Phase::Paused;
+            |slice|::bytes_equal(@trial.bytes[..2], "HO")
+        },
+        Phase::Paused -> {
+            trial.phase = Phase::Replied;
+            |slice|::bytes_equal(@trial.bytes[..], "ONE\n") && |sockets|::write(service, OWNER, trial.client, "ONE\n", now).count == 4
+        },
+        Phase::Reused -> {
+            let aborted: bool8 = |slice|::bytes_equal(@trial.bytes[..], "BAD!") && |sockets|::abort(service, OWNER, trial.client, reset, now);
+            trial.client = |model|::Handle { .. };
+            trial.phase = Phase::Interrupted;
+            aborted && (reset.size == 54 || reset.size == 74)
+        },
+        Phase::Interrupted -> {
+            trial.phase = Phase::Echoed;
+            |slice|::bytes_equal(@trial.bytes[..], "NEW\n") && |sockets|::write(service, OWNER, trial.client, "NEW\n", now).count == 4
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine replace(
+    link: @mutable |nic|::Interface,
+    trial: @mutable Trial,
+    now: u64
+) -> bool8 {
+    let before: |model|::Account = |sockets|::account(@mutable link.service, OWNER, now);
+    let paused: |model|::Ready = |sockets|::ready(@mutable link.service, OWNER, trial.paused, now);
+    let retired: |model|::Handle = trial.listener;
+    let ready: bool8 = before.read == 6 && before.written == 4 && before.high_water == 3 && before.active == 2 && paused.available == 2;
+    let stopped: bool8 = ready && |sockets|::revoke(@mutable link.service, OWNER) && link.service.active == 0 && link.service.revoked == 2;
+    let reopened: bool8 = stopped && start(link, trial, now);
+    trial.client = |model|::Handle { .. };
+    trial.phase = Phase::Replaced;
+    reopened && retired.index == trial.listener.index && retired.generation != trial.listener.generation && (|sockets|::accept(
+        @mutable link.service,
+        OWNER,
+        retired,
+        now
+    ).status in |model|::Status::Denied)
+}
+
+machine finish(
+    service: @mutable |model|::Service,
+    trial: @mutable Trial,
+    now: u64
+) -> bool8 {
+    let after: |model|::Account = |sockets|::account(service, OWNER, now);
+    trial.phase = Phase::Finished;
+    after.read == 8 && after.written == 4 && after.high_water == 2 && after.active == 1 && after.cancelled == 1 && service.high_water == 3 && service.closed == 2
+        && service.revoked == 2 && service.cancelled == 1 && service.failed == 0 && service.expired == 0
+}
+
+public machine report(
+    gate: @|kernel|::Gate,
+    previous: Phase,
+    current: Phase
+) {
+    match {
+        (previous in Phase::Resolving) && (current in Phase::Waiting) -> |clock|::report(gate, "Network listener ready\n"),
+        (previous in Phase::Waiting) && (current in Phase::Paused) -> |clock|::report(gate, "Network listener paused after two bytes\n"),
+        (previous in Phase::Closing) && (current in Phase::Replaced) -> |clock|::report(gate, "Network listener revoked and reopened\n"),
+        (previous in Phase::Replaced) && (current in Phase::Reused) -> |clock|::report(gate, "Network listener reused slot and denied stale handle\n"),
+        (previous in Phase::Reused) && (current in Phase::Interrupted) -> |clock|::report(gate, "Network listener reset malformed connection\n"),
+        (previous in Phase::Draining) && (current in Phase::Finished) -> |clock|::report(gate, "Network listener verified both accounts and two closes\n"),
+        _ -> {}
+    };
+}

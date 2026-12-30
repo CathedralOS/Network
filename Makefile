@@ -68,7 +68,7 @@ psl:
 .PHONY: source-check
 source-check:
 	@$(MAKE) --no-print-directory -f examples/cathedral/Makefile check OMEGA="$(OMEGA)"
-	@set -e; for package in $(PACKAGES) $(INTEGRATION) examples/loopback examples/http examples/simulation examples/events examples/concurrent examples/sharing tests/benchmarks/packet; do \
+	@set -e; for package in $(PACKAGES) $(INTEGRATION) examples/loopback examples/http examples/simulation examples/events examples/concurrent examples/sharing examples/listening tests/benchmarks/packet; do \
 		timeout 120 $(OMEGA) --check --verify $$package/build.omg </dev/null; \
 	done
 

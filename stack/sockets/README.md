@@ -67,6 +67,13 @@ fresh application transaction IDs and validate each reply. Neither the
 provider's address policy nor authentication of on-link peers is supplied
 by this package.
 
+For a live exercise, [the Cathedral listener](../../examples/listening/)
+revokes its grant with an unread stream and accepts a replacement in
+the same slot. The original Linux client then writes to its old port.
+The [portable tests](tests.omg) separately deliver delayed data to
+a new connection with both ports unchanged and a different sequence
+space on IPv4 and IPv6.
+
 ## Receive UDP before sending
 
 For a connected UDP service whose approved peer sends first, use

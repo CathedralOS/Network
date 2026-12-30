@@ -11,6 +11,7 @@ from **this checkout** without changing their implementations.
 | --- | --- |
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
 | Share a device across two applications | [Independent readers](../sharing/) check per-socket credit, cancellation and cleanup |
+| Accept Linux clients on a private TAP | [Listening guest](../listening/) verifies concurrent streams, revocation, slot reuse and reset |
 | Wait for two resources | [Concurrent guest](../concurrent/) verifies one reply while the other socket is pending |
 | Reproduce DNS loss | [The loss lab](#drop-dns-replies) counts namespace drops, retries and socket release |
 | Consume a live stream | [EventSource guest](../events/) dispatches an event before EOF and resumes with the committed ID |
@@ -81,6 +82,7 @@ timeout 240 omega build --compare-tests --build-dir build/cathedral-broker ../Ca
 make -f examples/cathedral/Makefile check
 make -f examples/cathedral/Makefile check-tools
 make -f examples/cathedral/Makefile check GUEST=sharing IP_VERSION=6
+make -f examples/cathedral/Makefile check GUEST=listening IP_VERSION=6
 make inspect
 make -f examples/cathedral/Makefile replay
 build/inspect/inspect examples/cathedral/allowed.pcap --follow 14 --full --http
