@@ -7,9 +7,9 @@ use {network_pcap}/record.omg as rec;
 use {network_packet}/inspect.omg as packet;
 use {network_url}/syntax.omg as s;
 
-const NOT: u8 = 10;
-const AND: u8 = 11;
-const OR: u8 = 12;
+const NOT: u8 = 11;
+const AND: u8 = 12;
+const OR: u8 = 13;
 
 public data Program [copy] {
     flows: bool8;
@@ -39,6 +39,42 @@ data Split [copy] {
     bad: bool8;
     op: u8;
     at: u64;
+    width: u64;
+}
+
+machine space(
+    c: u8
+) -> bool8 {
+    c == 32 || c == 9
+}
+
+machine negate(
+    b: @[u8]
+) -> u64 {
+    let width: u64 = match {
+        b.length > 0 && b[0] == 33 -> 1,
+        b.length > 3 && b[0] == 110 && b[1] == 111 && b[2] == 116 && (space(b[3]) || b[3] == 40) -> 3,
+        _ -> 0
+    };
+    width
+}
+
+// A word operator must be a complete token. Keep names like
+// "dns.qname = or" intact even when followed by another predicate.
+machine word(
+    b: @[u8],
+    i: u64,
+    width: u64
+) -> bool8 {
+    let prior: u64 = |t|::right(b, i);
+    let next: u64 = i +| width;
+    let ok: bool8 = match {
+        i == 0 || i >= b.length || next >= b.length || prior == 0 || prior > i -> false,
+        !space(b[i - 1]) && b[i - 1] != 41 -> false,
+        b[prior - 1] == 61 -> false,
+        _ -> space(b[next]) || b[next] == 40 || b[next] == 33
+    };
+    ok
 }
 
 machine split(
@@ -54,16 +90,30 @@ machine split(
     let op: u8 = match {
         c == 38 && next == 38 -> AND,
         c == 124 && next == 124 -> OR,
+        c == 97 && next == 110 && |s|::at(b, i +| 2) == 100 && word(b, i, 3) -> AND,
+        c == 111 && next == 114 && word(b, i, 2) -> OR,
         _ -> 0
+    };
+    let width: u64 = match c == 97 {
+        true -> 3,
+        false -> 2
+    };
+    let close: u64 = match c == 123 {
+        true -> |s|::find(b, i, b.length, 125),
+        false -> 0
     };
     transition {
         depth > 32 || i > 1024 -> Split { bad: true, .. },
         i >= b.length && depth == 0 -> best,
         i >= b.length || (c == 41 && depth == 0) -> Split { bad: true, .. },
+        c == 123 && (close <= i || close >= b.length) -> Split { bad: true, .. },
+        c == 123 -> split(b, close + 1, depth, best),
+        c == 125 -> Split { bad: true, .. },
         c == 40 -> split(b, i + 1, depth + 1, best),
         c == 41 -> split(b, i + 1, depth - 1, best),
-        depth == 0 && op != 0 && op >= best.op -> split(b, i + 2, depth, Split { op: op, at: i,.. }),
-        op != 0 -> split(b, i + 2, depth, best),
+        op != 0 && (width == 0 || width > b.length - i) -> Split { bad: true, .. },
+        depth == 0 && op != 0 && op >= best.op -> split(b, i + width, depth, Split { op: op, at: i, width: width,.. }),
+        op != 0 -> split(b, i + width, depth, best),
         _ -> split(b, i + 1, depth, best)
     }
 }
@@ -126,24 +176,30 @@ machine expand(
         z > 1024 || a >= z || z > b.length -> 65,
         _ -> {
             let part: Split = split(@b[a..z], 0, 0, Split { .. });
+            let prefix: u64 = negate(@b[a..z]);
             let i: u64 = a +| part.at;
             match {
                 part.bad || i < a || i >= z || i > 1024 -> 65,
-                part.op != 0 && z - i >= 2 && n < 62 -> {
+                part.op != 0 && part.width <= z - i && n < 62 -> {
                     work[n] = Pending { op: part.op, .. };
-                    work[n + 1] = Pending { start: i + 2, finish: z, .. };
+                    work[n + 1] = Pending { start: i +| part.width, finish: z, .. };
                     work[n + 2] = Pending { start: a, finish: i, .. };
                     n + 3
                 },
-                b[a] == 33 && n < 63 -> {
+                prefix > 0 && prefix <= z - a && n < 63 -> {
                     work[n] = Pending { op: NOT, .. };
-                    work[n + 1] = Pending { start: a + 1, finish: z, .. };
+                    work[n + 1] = Pending { start: a +| prefix, finish: z, .. };
                     n + 2
                 },
                 z - a >= 2 && b[a] == 40 && b[z - 1] == 41 -> {
                     work[n] = Pending { start: a + 1, finish: z - 1, .. };
                     n + 1
                 },
+                b[z - 1] == 125 ->
+                    match membership(p, @b[a..z]) {
+                        true -> n,
+                        false -> 65
+                    },
                 _ ->
                     match atom(p, @b[a..z]) {
                         true -> n,
@@ -153,6 +209,45 @@ machine expand(
         }
     };
     next
+}
+
+// Lower a set to a bounded series of ordinary comparisons and postfix ORs.
+// A range is a single comparison, so its endpoints must match the same
+// field occurrence even in a stacked VLAN or multi-answer DNS response.
+machine membership(
+    p: @mutable Program,
+    b: @[u8]
+) -> bool8 {
+    let open: u64 = |s|::find(b, 0, b.length, 123);
+    let end: u64 = |t|::right(b, open);
+    let name_end: u64 = |t|::right(b, end -| 2);
+    transition {
+        open >= b.length || b.length - open < 3 || end < 4 || end > open -> false,
+        b[end - 2] != 105 || b[end - 1] != 110 || name_end == 0 || name_end >= end - 2 -> false,
+        _ -> members(p, @b[..name_end], @b[open + 1..b.length - 1], 0, false)
+    }
+}
+
+machine members(
+    p: @mutable Program,
+    name: @[u8],
+    b: @[u8],
+    pos: u64,
+    prior: bool8
+) -> bool8
+    terminates by b.length -| pos
+{
+    let comma: u64 = |s|::find(b, pos, b.length, 44);
+    let start: u64 = |t|::left(b, pos);
+    let end: u64 = |t|::right(b, comma);
+    mutable term: |t|::Term;
+    let ok: bool8 = pos <= start && start < end && end <= comma && comma <= b.length && |t|::member(@mutable term, name, @b[start..end], @mutable p.names)
+        && emit(p, term) && (!prior || emit(p, |t|::Term { op: OR,.. }));
+    transition {
+        !ok || comma < pos -> false,
+        comma >= b.length -> true,
+        _ -> members(p, name, b, comma + 1, true)
+    }
 }
 
 machine atom(

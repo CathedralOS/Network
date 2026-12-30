@@ -156,3 +156,33 @@ All four are absent on untracked frames. The stream for the other
 transport is absent. Bare names test presence, including `flow.reverse`
 for either direction. Use `flow.reverse=true` for replies from B. The
 selector has no independent notion of request or response.
+
+## Combining filters and testing membership
+
+Lowercase `not`, `and` and `or` are aliases for `!`, `&&` and `||`,
+respectively. Their precedence is unchanged. Use spaces around the words
+or adjacent parentheses. DNS literals named `and`, `or` or `not` remain
+valid hostname operands.
+
+`name in {value, value, lower..upper}` tests whether an occurrence belongs
+to a set. Spaces and tabs inside the braces are optional. Separate items
+with commas. A member uses the same literal syntax as equality. Numeric,
+IP address and MAC ranges are inclusive and ordered. Prefixes such as
+`192.0.2.0/24` and `2001:db8::/32` are individual members and cannot be
+range endpoints. Status names, flags, DNS question names and suffixes accept
+individual values. Protocol presence and byte searches have no membership
+operator. Empty sets, empty items and descending ranges fail compilation.
+
+| Expression | Selection |
+| --- | --- |
+| `tcp.port in {80,443,8000..8099} and not tcp.flags.reset=true` | Either TCP endpoint is in the set and no reset flag is set |
+| `ipv6.src in {::1,2001:db8::/32}` | Local or documentation prefix source |
+| `dns.qname_suffix in {test,example} and frame.status in {ok,short}` | First complete question in either zone on a complete or shortened frame |
+| `not (vlan.tci in {8,9})` | Neither value occurs, including frames without a tag |
+
+Each range tests one occurrence. With VLAN TCIs 8 and 90,
+`vlan.tci in {9..89}` is false, while `vlan.tci>=9 and vlan.tci<=89`
+can match the two different tags. Missing fields never match a set.
+Membership compiles to one comparison per item plus one OR for each
+additional item. The existing 32-instruction and four-hostname limits
+still apply, so a standalone numeric set can contain up to 16 items.
