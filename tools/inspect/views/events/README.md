@@ -53,7 +53,10 @@ framing helpers in [dns.omg](dns.omg). After both transports reach EOF,
 the [report](../dns_fallback_report.omg) renders completed and unresolved
 links from the [candidate table](../../../../analysis/joins/fallback.omg).
 [These tests](../../../../tests/differential/dns-fallback/README.md)
-trace the corresponding guest packets.
+trace the corresponding guest packets. With `--capture-exchanges`,
+the first scan builds a [packet selection](../../../../analysis/joins/fallback_packets.omg)
+from all selected TC candidates. [Verified replay](stream.omg)
+checks each UDP packet number and each TCP sender separately.
 
 For DNS `--capture-exchanges`, [dns.omg](dns.omg) gives [dns_exchanges.omg](../dns_exchanges.omg)
 each question and reply. The DNS correlator returns the transient slot

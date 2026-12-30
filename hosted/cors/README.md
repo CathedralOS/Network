@@ -158,6 +158,46 @@ reads that need no preflight clear it. The monotonic timer starts before
 OPTIONS and never restarts on a hit. Max-Age defaults to five seconds
 and is capped at two hours. Zero allows the current GET only.
 
+## Revalidate an anonymous GET
+
+Use [refresh](refresh.omg) when a caller keeps one decoded result, such
+as a dashboard, and wants to ask whether it has changed. Start with a
+zeroed `refresh.Entry` owned by that browser. Keep it private. Call
+`refresh.revoke` when discarding the result, changing owner or rotating
+trust in place. Never accept validator state from a page.
+
+```omega
+mutable entry: |refresh|::Entry;
+let result: |browser|::Result = blocks? |refresh|::get_from::<Observer, accept>(
+    app, grant, address, limits, @mutable entry, @mutable observer
+);
+```
+
+Pass the same entry on the next call. For HTTP/3 use
+`refresh.get_from_quic` with the local address after the grant. Both
+require OPTIONS permission from the outset. Credentials are omitted.
+The first GET sends no condition. After a complete shared 200,
+`refresh.retained` reports whether the entry holds a strong ETag exposed
+to the caller. Each subsequent conditional GET requires a fresh OPTIONS
+allowing If-None-Match, even when the response has a long max-age.
+
+Only reuse the caller's prior bytes on a **successful 304**. The sink
+receives that response's filtered headers and no body. The server must
+share it, expose the same strong ETag and preserve any supplied Vary
+selectors. An unsolicited or inconsistent 304 fails before the sink
+runs. A 200 supplies replacement bytes. Commit them only after the
+operation succeeds. On cancellation, refusal or any other failure the
+entry is empty. Discard the old result if a replacement cannot be used.
+
+The entry binds the exact address including query, active origin and
+generation, partition, trust file path, numeric grant and local interface.
+Changing any of these refuses the conditional request before contact.
+The author fields are fixed. Only Origin and Accept-Encoding may select
+a variant. A weak or hidden ETag, Vary star, an unknown selector,
+no-store, Set-Cookie or invalid cache metadata prevent retention. The
+API stores no bytes and follows no redirects. Other stream grants have
+no access to its validator.
+
 ## Read one interval
 
 [range.omg](range.omg) requests a single closed byte range from one
@@ -288,7 +328,7 @@ denied preflights, including a malformed allow-methods list on a GET. Exact-size
 body, and truncated, trailing and stacked encodings exercise the
 [shared decoder](../http/representation.omg). Direct typed requests
 also check method grants, family mismatch and invalid field lengths
-before contact. Socket traces check all 149 bindings and closes.
+before contact. Socket traces check all 198 bindings and closes.
 
 ## Privileged caller
 
@@ -382,5 +422,9 @@ static-file selection and conditional restart, stale and changed tags,
 changed representation size, 416, hidden fields and synthetic invalid
 responses. [Expected requests](../../tests/cors/ranges.txt) include
 the exact intervals, validators and credential omissions.
-The TCP trace checks 277 connections and closes, including a
+The [refresh sequence](../../tests/cors/refresh.omg) checks real nginx
+conditional file reads and [49 requests](../../tests/cors/refresh.txt)
+per protocol including replacement, stale grants, withheld sharing,
+unsupported variants, cancelled reads and invalid 304 responses.
+The TCP trace checks 375 connections and closes, including a
 certificate-name failure before OPTIONS. The second target exercises HTTP/1.1, HTTP/2 and concurrent provider behavior.
