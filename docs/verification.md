@@ -49,6 +49,7 @@ make -f tests/peers/Makefile
 | `make -f tests/navigation/Makefile` | Verify private session reuse, cookie selection, status 304 and redirect authorization. |
 | `make -f tests/wss/Makefile` | websocketd over TLS checks echo, cancellation, trust isolation and close. |
 | `make -f tests/cors/Makefile` | nginx logs preflights, permitted requests and withheld credentials. Compare line by line. |
+| `make -f tests/strict/Makefile` | nginx and process-local libnss-wrapper check HSTS upgrades on redirects and subdomains, TLS trust isolation, expiry and cache behavior. |
 | `make -f tests/hsts/Makefile` | curl and Omega learn from the same TLS response and upgrade a child domain. |
 | `make -f tests/websocket/Makefile` | websocketd independently checks the upgrade, fragmented echo, ping and shutdown. |
 | `make -f tools/capture/Makefile check` | libpcap selects packets from a synthetic file. Includes short input, output failure and invalid filter arguments. |

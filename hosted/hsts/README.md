@@ -12,6 +12,10 @@ Strict-Transport-Security field value. The caller owns the TLS proof.
 Public suffixes including private hosting boundaries, literal addresses
 and missing list data cannot create or remove entries.
 
+For opt-in network navigation, use [strict_get](../navigation/#opt-in-strict-transport).
+It obtains the same public suffix boundary with the cookie checks, applies
+policy before every hop, and learns directly from verified response fields.
+
 Run `make -f tests/hsts/Makefile` with OpenSSL 3, libpsl and an HSTS-enabled
 curl supporting header write-out. The fixture uses a temporary certificate
 and an OpenSSL listener on 127.0.0.1 port 30578. It disables proxies and
