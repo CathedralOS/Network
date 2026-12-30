@@ -50,11 +50,23 @@ rebuilds the same slots without running event adapters a second time.
 its bytes can reach the writer. [Differential checks](../../../../tests/differential/flow-capture.mk)
 exercise tuple reuse and repeated interfaces.
 
-The [RESP2 adapter](resp.omg) binds the [TCP extension](../../../../analysis/dissector/tcp.md)
-to its own per-direction parser and the shared reporting profile.
-Transport checks happen before the [pure decoder](../../../../analysis/resp/)
-sees a contiguous slice. Local field codes become [query fields](../../../../analysis/query/event_schema.omg)
-only for complete messages. See [one split command and its completion packet](../../guides/resp.md#find-the-message-boundaries).
+For another independent protocol over ordered TCP, follow the
+[Git adapter](git.omg) or [RESP2 adapter](resp.omg) and [its split command example](../../guides/resp.md#find-the-message-boundaries).
+
+1. Implement the [pure TCP decoder](../../../../analysis/dissector/tcp.md)
+   outside the tool. Its state tracks partial messages for one sender.
+2. Assign [query fields](../../../../analysis/query/event_schema.omg)
+   and a [profile scope](../../../../analysis/query/#stream-fields)
+   for this decoder. Add the profile to capture dispatch in
+   [events.omg](../events.omg). Bind the decoder state and its
+   implementation to [extension.omg](extension.omg).
+3. Implement `Mapping` with five position IDs in order, followed by one
+   numeric query field per local code. Keep these IDs increasing.
+   [Check the complete mapping](catalog_test.omg) in the tool tests.
+4. The common adapter checks transport and direction before decoding,
+   handles multiple messages per packet and passes completed fields to
+   [the shared renderer](report.omg). Verify both accepted and refused
+   inputs against an independent peer.
 
 The [QUIC adapter](quic.omg) selects UDP on one service port.
 It passes each long header to the flow's [attempt history](../../../../analysis/quic/connection.omg)
