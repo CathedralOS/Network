@@ -1,0 +1,190 @@
+// RFC 8999, RFC 9000 section 17, RFC 9369. Expose only the clear prefix.
+// All offsets are relative to the start of the supplied packet.
+use {network_internet}/bytes.omg as be;
+
+public const VERSION1: u32 = 1;
+public const VERSION2: u32 = 0x6b3343cf;
+public const INITIAL: u8 = 1;
+public const EARLY: u8 = 2;
+public const HANDSHAKE: u8 = 3;
+public const RETRY: u8 = 4;
+public const NEGOTIATION: u8 = 5;
+
+public data Status [copy] {
+    case Short;
+    case Invalid;
+    case Unsupported;
+    case Complete;
+}
+
+public data Integer [copy] {
+    width: u64;
+    value: u64;
+}
+
+public data Packet [copy] {
+    status: Status;
+    version: u32;
+    kind: u8;
+    destination: u64;
+    source: u64;
+    ids_end: u64;
+    token: Integer;
+    length_at: u64;
+    length: Integer;
+    prefix: u64;
+    extent: u64;
+}
+
+// General QUIC integers can use a longer than minimal encoding.
+public machine number(
+    bytes: @[u8],
+    at: u64
+) -> Integer {
+    let width: u64 = match at < bytes.length {
+        true -> 1u64 << ((bytes[at] >> 6) as u64),
+        false -> 0
+    };
+    let valid: bool8 = width > 0 && at < bytes.length && width <= bytes.length - at;
+    transition {
+        !valid || at >= bytes.length -> Integer { .. },
+        _ -> accumulate(bytes, at, width, 1, (bytes[at] & 63) as u64)
+    }
+}
+
+machine accumulate(
+    bytes: @[u8],
+    at: u64,
+    width: u64,
+    i: u64,
+    value: u64
+) -> Integer
+    terminates by width -| i
+{
+    let cursor: u64 = at +| i;
+    transition {
+        i >= width -> Integer { width: width, value: value },
+        cursor >= bytes.length || value > 0x00ffffffffffffff -> Integer { .. },
+        _ -> accumulate(bytes, at, width, i + 1, (value << 8u64) | (bytes[cursor] as u64))
+    }
+}
+
+machine missing(
+    bytes: @[u8],
+    declared: u64
+) -> Status {
+    transition {
+        bytes.length < declared -> Status::Short,
+        _ -> Status::Invalid
+    }
+}
+
+public machine read(
+    bytes: @[u8],
+    declared: u64
+) -> Packet {
+    mutable p: Packet;
+    p.status = match {
+        declared == 0 || declared > 65527 || bytes.length > declared -> Status::Invalid,
+        bytes.length == 0 -> Status::Short,
+        (bytes[0] & 0x80) == 0 -> Status::Unsupported,
+        declared < 7 -> Status::Invalid,
+        bytes.length < 5 -> Status::Short,
+        _ -> {
+            p.version = |be|::dword(bytes, 1);
+            let code: u8 = (bytes[0] >> 4) & 3;
+            p.kind = match {
+                p.version == VERSION1 -> code +| 1,
+                p.version == VERSION2 && code == 0 -> RETRY,
+                p.version == VERSION2 -> code,
+                p.version == 0 -> NEGOTIATION,
+                _ -> 0
+            };
+            ids(@mutable p, bytes, declared)
+        }
+    };
+    p
+}
+
+machine ids(
+    p: @mutable Packet,
+    b: @[u8],
+    declared: u64
+) -> Status {
+    p.destination = match b.length > 5 {
+        true -> b[5] as u64,
+        false -> 0
+    };
+    let at: u64 = 6 +| p.destination;
+    p.source = match at < b.length {
+        true -> b[at] as u64,
+        false -> 0
+    };
+    let end: u64 = at +| 1 +| p.source;
+    let known: bool8 = p.version == VERSION1 || p.version == VERSION2;
+    let status: Status = match {
+        end > declared || (known && (p.destination > 20 || p.source > 20)) -> Status::Invalid,
+        end > b.length -> Status::Short,
+        _ -> {
+            p.ids_end = end;
+            p.prefix = end;
+            match {
+                p.kind == 0 -> Status::Unsupported,
+                p.kind == NEGOTIATION || p.kind == RETRY -> terminal(p, b, declared),
+                _ -> payload(p, b, declared)
+            }
+        }
+    };
+    status
+}
+
+machine terminal(
+    p: @mutable Packet,
+    b: @[u8],
+    declared: u64
+) -> Status {
+    let rest: u64 = declared -| p.ids_end;
+    let valid: bool8 = match p.kind == RETRY {
+        true -> rest > 16,
+        false -> rest >= 4 && rest % 4 == 0
+    };
+    p.extent = declared;
+    transition {
+        !valid -> Status::Invalid,
+        b.length < declared -> Status::Short,
+        _ -> Status::Complete
+    }
+}
+
+machine payload(
+    p: @mutable Packet,
+    b: @[u8],
+    declared: u64
+) -> Status {
+    let initial: bool8 = p.kind == INITIAL;
+    match initial {
+        true -> {
+            p.token = number(b, p.ids_end);
+        },
+        false -> {}
+    };
+    let cursor: u64 = p.ids_end +| p.token.width +| p.token.value;
+    let status: Status = match {
+        initial && p.token.width == 0 -> missing(b, declared),
+        cursor >= declared -> Status::Invalid,
+        cursor >= b.length -> Status::Short,
+        _ -> {
+            p.length_at = cursor;
+            p.length = number(b, cursor);
+            p.prefix = cursor +| p.length.width;
+            p.extent = p.prefix +| p.length.value;
+            match {
+                p.length.width == 0 -> missing(b, declared),
+                p.length.value == 0 || p.extent > declared -> Status::Invalid,
+                p.extent > b.length -> Status::Short,
+                _ -> Status::Complete
+            }
+        }
+    };
+    status
+}

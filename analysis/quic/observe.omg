@@ -1,0 +1,201 @@
+// Datagram-local, passive long-header evidence. No endpoint or key material.
+use {network_dissector}/udp.omg as ext;
+use {network_quic}/wire.omg;
+
+public const FIRST: u16 = 340;
+public const LAST: u16 = 350;
+public const LAYER: u8 = 26;
+
+public machine schema(
+) -> |ext|::Schema {
+    |ext|::Schema {
+        version: 1,
+        port: 443,
+        layer: LAYER,
+        first: FIRST,
+        fields: LAST - FIRST + 1
+    }
+}
+
+public machine name(
+    code: u16
+) -> @[u8] {
+    transition code {
+        0 -> "quic",
+        1 -> "quic.version",
+        2 -> "quic.fixed_bit",
+        3 -> "quic.long.packet_type",
+        4 -> "quic.long.packet_type_v2",
+        5 -> "quic.dcil",
+        6 -> "quic.scil",
+        7 -> "quic.token_length",
+        8 -> "quic.length",
+        9 -> "quic.packet_length",
+        10 -> "quic.retry_token_length",
+        11 -> "quic.supported_version",
+        _ -> "unknown"
+    }
+}
+
+machine version(
+    b: @[u8],
+    i: u64
+) -> u64
+    requires i <= b.length && b.length - i >= 4
+{
+    ((b[i] as u64) << 24u64) | ((b[i + 1] as u64) << 16u64) | ((b[i + 2] as u64) << 8u64) | (b[i + 3] as u64)
+}
+
+public machine recognizes(
+    b: @[u8]
+) -> bool8 {
+    let v: u64 = match b.length >= 5 {
+        true -> version(b, 1),
+        false -> 0
+    };
+    b.length >= 5 && (b[0] & 0x80) != 0 && (v == 0 || v == 1 || v == 0x6b3343cf)
+}
+
+public machine read(
+    context: |ext|::Context,
+    bytes: @[u8]
+) -> |ext|::Evidence satisfies |ext|::Decoder::read {
+    mutable r: |ext|::Evidence;
+    match |ext|::matches(schema(), context) && recognizes(bytes) && bytes.length <= context.declared {
+        true -> {
+            r.status = |ext|::Status::Complete;
+            walk(@mutable r, bytes, context.declared, 0, 0);
+        },
+        false -> {}
+    };
+    r
+}
+
+machine walk(
+    r: @mutable |ext|::Evidence,
+    b: @[u8],
+    declared: u64,
+    base: u64,
+    i: u64
+)
+    terminates by 8u64 -| i
+{
+    let step: u64 = match {
+        base >= declared || r.status == |ext|::Status::Limit -> 0,
+        base >= b.length -> {
+            r.status = |ext|::Status::Short;
+            0
+        },
+        (b[base] & 0x80) == 0 -> {
+            r.status = match b.length < declared {
+                true -> |ext|::Status::Short,
+                false -> |ext|::Status::Unsupported
+            };
+            0
+        },
+        i >= 8 -> {
+            r.status = |ext|::Status::Limit;
+            0
+        },
+        _ -> record(r, @b[base..], declared -| base, base)
+    };
+    transition {
+        step == 0 || i >= 8 -> {},
+        _ -> walk(r, b, declared, base +| step, i + 1)
+    }
+}
+
+machine record(
+    r: @mutable |ext|::Evidence,
+    b: @[u8],
+    declared: u64,
+    base: u64
+) -> u64 {
+    let p: |wire|::Packet = |wire|::read(b, declared);
+    let known: bool8 = p.version == |wire|::VERSION1 || p.version == |wire|::VERSION2;
+    match base == 0 {
+        true -> {
+            r.header = p.prefix;
+        },
+        false -> {}
+    };
+    match b.length >= 5 {
+        true -> {
+            match known {
+                true -> {
+                    let code: u16 = match p.version == |wire|::VERSION1 {
+                        true -> 3,
+                        false -> 4
+                    };
+                    |ext|::add(r, 2, base, 1, ((b[0] >> 6) & 1) as u64);
+                    |ext|::add(r, code, base, 1, ((b[0] >> 4) & 3) as u64);
+                },
+                false -> {}
+            };
+            |ext|::add(r, 1, base +| 1, 4, p.version as u64);
+        },
+        false -> {}
+    };
+    match b.length >= 6 && declared >= 7 {
+        true -> {
+            |ext|::add(r, 5, base +| 5, 1, p.destination);
+            let src: u64 = 6 +| p.destination;
+            match src < b.length {
+                true -> |ext|::add(r, 6, base +| src, 1, p.source),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match p.token.width != 0 {
+        true -> |ext|::add(r, 7, base +| p.ids_end, p.token.width, p.token.value),
+        false -> {}
+    };
+    match {
+        p.length.width != 0 -> {
+            |ext|::add(r, 8, base +| p.length_at, p.length.width, p.length.value);
+            match p.extent <= declared {
+                true -> |ext|::add(r, 9, base +| p.length_at, p.length.width, p.extent),
+                false -> {}
+            };
+        },
+        p.kind == |wire|::NEGOTIATION && p.ids_end != 0 -> versions(r, b, base, p.ids_end, 0),
+        p.kind == |wire|::RETRY && p.status == |wire|::Status::Complete ->
+            |ext|::add(r, 10, base +| p.ids_end, declared -| p.ids_end -| 16, declared -| p.ids_end -| 16),
+        _ -> {}
+    };
+    match r.status != |ext|::Status::Limit {
+        true -> {
+            r.status = match p.status {
+                |wire|::Status::Complete -> |ext|::Status::Complete,
+                |wire|::Status::Short -> |ext|::Status::Short,
+                |wire|::Status::Invalid -> |ext|::Status::Invalid,
+                |wire|::Status::Unsupported -> |ext|::Status::Unsupported
+            };
+        },
+        false -> {}
+    };
+    transition r.status == |ext|::Status::Complete {
+        true -> p.extent,
+        false -> 0
+    }
+}
+
+machine versions(
+    r: @mutable |ext|::Evidence,
+    b: @[u8],
+    base: u64,
+    cursor: u64,
+    i: u64
+)
+    terminates by 16u64 -| i
+{
+    match cursor <= b.length && b.length - cursor >= 4 {
+        true -> |ext|::add(r, 11, base +| cursor, 4, version(b, cursor)),
+        false -> {}
+    };
+    transition {
+        cursor >= b.length || i >= 16 || r.status == |ext|::Status::Limit -> {},
+        _ -> versions(r, b, base, cursor +| 4, i + 1)
+    }
+}

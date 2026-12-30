@@ -20,7 +20,7 @@ SLL (113) and SLL2 (276). The IP lengths bound each transport.
 The inspector does not reassemble traffic. UDP port 53 selects DNS by
 heuristic and sets dns_by_port. IPv4 UDP ports 67 and 68 together select
 DHCPv4. The [extension adapter](extension.omg) handles otherwise unassigned
-UDP ports 123 and 3478 and supports [private observations](../dissector/). These
+UDP ports 123, 443 and 3478 and supports [private observations](../dissector/). These
 selections carry no authority or guarantee of intent.
 
 | Field IDs | Evidence |
@@ -51,6 +51,7 @@ selections carry no authority or guarantee of intent.
 | 240–262 | ICMPv6 neighbor targets and flags, router advertisements, repeated ND options, MAC addresses, MTU and announced prefixes |
 | 270–292 | ICMP error quote status, inner IP fields, initial transport bytes and RFC 4884 original length |
 | 300–310 | IN HTTPS/SVCB priority, target span, keys, no-default-ALPN, port, address hints and ALPN/ECH lengths |
+| 340–350 | [QUIC](../quic/) long headers, version-dependent packet types, lengths and negotiation offers |
 
 Use `field(@report, id, occurrence)` for a stable ID and zero-based occurrence.
 An absent field returns ID zero. Positions in the field array can change

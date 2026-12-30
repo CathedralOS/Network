@@ -710,3 +710,17 @@ length accept an optional index. Count has no index. Add `frame.offset`
 to a wire offset to locate the first byte in the input file. Fields can
 share bytes. The projection exports coordinates and values without reading
 data outside the captured prefix.
+
+## QUIC long headers
+
+Use the [passive decoder](../../analysis/quic/) to find coalesced
+handshakes. The following query selects a v2 Handshake anywhere in the
+datagram. The second version field gives the frame offset immediately
+after the second packet's first byte.
+
+```sh
+build/inspect/inspect tests/differential/quic.pcap --tsv 'quic.version[1]@offset,quic.length,quic.packet_length,frame.status' --where 'quic.long.packet_type_v2=3'
+```
+
+The output retains the long-header evidence when a trailing short header
+prevents further decoding. This mode has no connection keys or plaintext.

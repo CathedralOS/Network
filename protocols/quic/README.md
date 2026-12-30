@@ -1,0 +1,29 @@
+# QUIC clear prefixes
+
+`wire.read` takes a captured packet prefix and the number of bytes remaining
+in the UDP payload. It follows RFC 8999 and the long-header layouts of
+RFC 9000 and RFC 9369. It also reads general 1, 2, 4 and 8-byte QUIC
+integers. See the [passive adapter](../../analysis/quic/) for dispatch.
+
+- Check status before advancing. Complete means the declared layout fits
+  and the packet is present. Advance by `extent` to try the next packet.
+  A capture cut reports Short. An impossible enclosing length reports
+  Invalid. Short-form packets and unknown versions are Unsupported.
+- With nonzero `ids_end`, destination bytes begin at offset 6 and source
+  bytes end just before `ids_end`. Their respective sizes are `destination`
+  and `source`. Offsets refer to the slice passed to this call. The known
+  versions limit connection IDs to 20 bytes. The invariant format allows
+  longer IDs. Versions 1 and 2 assign different types to the same bits.
+- Initial packets have a token length integer at `ids_end`. The transmitted
+  Length at `length_at` counts the bytes following the clear prefix.
+  Retry and Version Negotiation consume the remainder of the datagram.
+  No transmitted Length exists for those forms.
+
+This reader checks framing only. It makes no claim of packet authenticity,
+valid negotiation, matching IDs, minimum datagram padding or a live
+connection. It does not read protected fields. Use the [hosted HTTP/3
+provider](../../hosted/http3/) for endpoint operations.
+
+Run `make check-protocols/quic`. Tests include RFC 9000 Appendix A integer
+examples, truncation at every prefix boundary, an overlong ID, absent or
+oversized payloads, negotiation and both type mappings.
