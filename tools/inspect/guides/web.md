@@ -138,6 +138,10 @@ clocks add to `missing` in the latency report. The ordinary message view
 rejects transfer-only fields. Discover them with
 `build/inspect/inspect --filters | jq 'select(.mode=="--transfers")'`.
 
+To export just one complete body, [select an object](objects.md#export-by-transfer-filter)
+with the same predicate. Use `flow.first` and `web.exchange_id` to
+disambiguate requests sharing one response packet.
+
 ## Save exchanges across both versions
 
 Use `--capture-exchanges` on a seekable file to include the request,

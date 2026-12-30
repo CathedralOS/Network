@@ -1,0 +1,95 @@
+# Save exactly one complete representation selected from the web profile.
+# web-mixed.mk builds the input capture before this target.
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+.ONESHELL:
+INSPECT ?= build/inspect/inspect
+TSHARK ?= tshark
+DIR ?= build/differential/web-profile
+
+.PHONY: check
+check:
+	ulimit -s 4096
+	dir=$(DIR)
+	reference=$$(mktemp -d "$$dir/export.XXXXXXXX")
+	trap 'rm -rf "$$reference"' EXIT
+	timeout 15 $(TSHARK) -n -r "$$dir/mixed" -d tcp.port==38080,http -d tcp.port==38084,http2 -q --export-objects http,"$$reference"
+	object=(timeout 12 $(INSPECT) "$$dir/mixed" --decode web 38080,38084 --object --where)
+	"$${object[@]}" 'web.response.request_path=/part' | cmp - "$$reference/part"
+	"$${object[@]}" 'flow.first=1 && web.exchange_id=1' | cmp - "$$reference/intro"
+	"$${object[@]}" 'web.response.status=404' | cmp - "$$reference/absent"
+	# The peer echoed the PUT body. TShark can export both request
+	# and response, with platform-specific filename escaping.
+	replace=$$(find "$$reference" -name 'replace*' -print -quit)
+	test "$$(wc -c <"$$replace")" = 49301
+	"$${object[@]}" 'flow.first=17 && web.exchange_id=3' | cmp - "$$replace"
+	"$${object[@]}" 'web.response.request_path=/replace && web.transfer_time>0.01' | cmp - "$$replace"
+	"$${object[@]}" 'web.response.request_method=HEAD' >"$$dir/empty"
+	test ! -s "$$dir/empty"
+	# Stream IDs 13 and 15 share a response packet and are not object ordinals.
+	h2=tools/inspect/fixtures/http2.pcap
+	timeout 10 $(TSHARK) -n -r "$$h2" -d tcp.port==38082,http2 -q --export-objects http,"$$reference"
+	for stream in 13 15; do
+		name=a
+		if test "$$stream" = 15; then name=b; fi
+		timeout 12 $(INSPECT) "$$h2" --decode web 38082 --transfers --object --where "web.exchange_id=$$stream" | cmp - "$$reference/$$name"
+	done
+	for sample in repeat conflict open short bad-chunk limit; do
+		LC_ALL=C awk -v scenario="$$sample" -f tests/differential/stream-records.awk -f tests/differential/web-object.awk >"$$dir/$$sample"
+	done
+	timeout 10 $(INSPECT) "$$dir/repeat" --decode web 38080 --object --where 'web.exchange_id=1' | cmp - <(printf verified)
+	# Change only stream 15's declared response length. Refuse stream 13 too.
+	cp "$$h2" "$$dir/disagreement"
+	printf '\070' | dd of="$$dir/disagreement" bs=1 seek=$$((1008+182)) conv=notrunc status=none
+	reject() {
+		local expected=$$1 actual=0
+		shift
+		timeout 12 $(INSPECT) "$$@" >"$$dir/refused" 2>/dev/null || actual=$$?
+		test "$$actual" = "$$expected"
+		test ! -s "$$dir/refused"
+	}
+	reject 2 "$$dir/mixed" --decode web 38080,38084 --object
+	reject 2 "$$dir/mixed" --decode http 38080 --object --where http.response
+	reject 11 "$$dir/mixed" --decode web 38080,38084 --object --where web.response.status=500
+	reject 23 "$$dir/mixed" --decode web 38080,38084 --object --where web.response.status=200
+	reject 23 "$$h2" --decode web 38082 --object --where frame.number=10
+	reject 10 "$$dir/disagreement" --decode web 38082 --object --where web.exchange_id=13
+	for sample in conflict open short bad-chunk limit; do
+		case "$$sample" in
+			conflict|open) code=9 ;;
+			limit) code=4 ;;
+			*) code=10 ;;
+		esac
+		reject "$$code" "$$dir/$$sample" --decode web 38080 --object --where web.exchange_id=1
+	done
+	status=0
+	"$${object[@]}" 'web.response.request_path=/replace' >/dev/full 2>/dev/null || status=$$?
+	test "$$status" = 6
+
+# Optional Linux test. Delay the last nonempty positioned read of a
+# disposable input after the selected connection has already been
+# verified. Replace one unrelated byte in the final section.
+.PHONY: change
+change:
+	ulimit -s 4096
+	dir=$$(mktemp -d "$(DIR)/change.XXXXXXXX")
+	trap 'rm -rf "$$dir"' EXIT
+	for section in {1..8}; do cat "$(DIR)/mixed"; done >"$$dir/input"
+	export_body=($(INSPECT) "$$dir/input" --decode web 38080,38084 --object --where 'flow.first=1 && web.exchange_id=1')
+	timeout 15 strace -e trace=pread64 -o "$$dir/first.trace" "$${export_body[@]}" >"$$dir/control"
+	printf 'first\n' | cmp - "$$dir/control"
+	last=$$(awk '/^pread64/ { ++calls; if ($$NF+0>0) last=calls } END { print last }' "$$dir/first.trace")
+	test "$$last" -ge 6
+	timeout 15 strace -e trace=pread64 -e inject=pread64:delay_enter=2s:when=$$last \
+		-o "$$dir/second.trace" "$${export_body[@]}" >"$$dir/output" 2>"$$dir/diagnostic" &
+	process=$$!
+	for attempt in {1..300}; do
+		if test -f "$$dir/second.trace" && test "$$(grep -c '^pread64.* = ' "$$dir/second.trace" || true)" -ge $$((last-1)); then break; fi
+		sleep 0.01
+	done
+	printf '\376' | dd of="$$dir/input" bs=1 seek=$$(($$(stat -c%s "$$dir/input")-1)) conv=notrunc status=none
+	status=0
+	wait "$$process" || status=$$?
+	test "$$status" = 18
+	grep -q 'capture changed' "$$dir/diagnostic"
+	test ! -s "$$dir/output"

@@ -66,6 +66,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Trace MQTT 5 topic aliases and properties | `--decode mqtt5 PORT` | [MQTT 5](guides/events.md#query-mqtt-5) |
 | Save an MQTT payload or its topic | `--follow FIRST (--mqtt or --mqtt5) --messages` | [MQTT publications](guides/applications.md#export-mqtt-publications) |
 | Extract a complete WebSocket message | `--follow FIRST --websocket --messages` | [WebSocket messages](guides/applications.md#export-websocket-messages) |
+| Export a response chosen by a filter | `--decode web PORT[,PORT] --object --where EXPR` | [Transfer filter](guides/objects.md#export-by-transfer-filter) |
 | List or export HTTP/1 and HTTP/2 responses | `--follow FIRST --objects` | [HTTP objects](guides/objects.md) |
 
 Check the [exit code](#exit-codes) and any summary before relying on a
@@ -120,15 +121,16 @@ the stored representation.
 | 8 | No observed TCP conversation starts at the given packet number |
 | 9 | Requested binary TCP direction lacks complete, consistent sequence evidence |
 | 10 | Unsupported, malformed or incomplete HTTP exchange or object stream |
-| 11 | Requested object number absent from this exchange |
+| 11 | Requested object absent or no complete response matched the filter |
 | 15 | Compressed output requested from the build without a decoder |
 | 16 | Unsupported or conflicting content coding |
 | 17 | Invalid or incomplete compressed representation |
-| 18 | Capture changed between reads during flow or exchange export |
+| 18 | Capture changed between reads during flow, exchange or object export |
 | 19 | Selected DNS exchange is incomplete, invalid or ambiguous |
 | 20 | Incomplete, invalid or unsupported application message stream |
 | 21 | Message number outside the application catalog |
 | 22 | Selected MQTT control has no trusted complete exchange |
+| 23 | More than one complete response matched the object filter |
 
 Diagnostics go to standard error. A late error can leave earlier complete lines on standard output. Check the process exit code before treating a result as complete.
 
