@@ -54,6 +54,9 @@ need to retire processed bytes.
   without a corresponding complete request stop as unpaired. Only a FIN
   with complete coverage can terminate a close-delimited response.
   Capture exhaustion or reset does not supply that boundary.
+- [HTTP/1.1](opening.omg) and [HPACK](headers.omg) use the
+  [shared method registry](../../protocols/http/method.omg) for both
+  follow reports and event queries. Unknown verbs render as `other`.
 - A GET and 101 with matching WebSocket Upgrade and Connection tokens,
   version 13, expected key/accept lengths and no accepted extensions
   enable passive frame decoding. This is a framing heuristic. It checks

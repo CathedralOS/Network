@@ -98,7 +98,11 @@ package smoke tap:
 	        else command -v iptables >/dev/null
 	        fi
 	    fi
-	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)"
+	    if test "$(DNS_TCP)" = 1; then
+	        export SOCAT="$${SOCAT:-socat}"
+	        command -v "$$SOCAT" >/dev/null
+	    fi
+	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)"
 	fi
 	if test "$@" != package; then
 	    $(check_peers)

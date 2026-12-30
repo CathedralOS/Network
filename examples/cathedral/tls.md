@@ -104,3 +104,81 @@ nm --undefined-only guest-tls.o
 These flags isolate a size measurement. Deployment would require
 separate review of hardening, code layout, validation failures and
 peak memory on the actual target.
+
+## What a smaller platform interface still needs
+
+The second build keeps certificate time checks enabled. It uses
+ROM tables, disables persistent PSA key storage and file I/O and
+requires an [external cryptographic random source](https://github.com/Mbed-TLS/TF-PSA-Crypto/blob/6315e1554bc28fddeb1d8ef7646fc06a5da6aa8e/include/psa/crypto_config.h#L1172).
+This is an experimental upstream option. The provider entry remains
+unresolved. These are measurements of unlinked objects, with no
+replacement clock, RNG or TLS session.
+
+Use the same source, shell and `flags` as above. Use a working directory
+without spaces so the CMake command can pass the header path.
+
+```bash
+cat > volatile.h <<'CONFIG'
+#undef MBEDTLS_FS_IO
+#undef MBEDTLS_PSA_CRYPTO_STORAGE_C
+#undef MBEDTLS_PSA_ITS_FILE_C
+#undef MBEDTLS_PSA_BUILTIN_GET_ENTROPY
+#define MBEDTLS_PSA_CRYPTO_EXTERNAL_RNG
+#define MBEDTLS_AES_ROM_TABLES
+#if !defined(MBEDTLS_HAVE_TIME) || !defined(MBEDTLS_HAVE_TIME_DATE)
+#error Certificate time required
+#endif
+CONFIG
+flags="$flags -DTF_PSA_CRYPTO_USER_CONFIG_FILE=\\\"$PWD/volatile.h\\\""
+cmake -S mbedtls-4.1.2 -B volatile -DCMAKE_C_COMPILER="$(command -v clang)" \
+    -DCMAKE_C_FLAGS="$flags" -DCMAKE_EXE_LINKER_FLAGS=-no-pie \
+    -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF
+cmake --build volatile --parallel 2
+ld.lld -r --gc-sections \
+    -u mbedtls_psa_crypto_free -u mbedtls_ssl_close_notify \
+    -u mbedtls_ssl_conf_authmode -u mbedtls_ssl_conf_ca_chain \
+    -u mbedtls_ssl_config_defaults -u mbedtls_ssl_config_free \
+    -u mbedtls_ssl_config_init -u mbedtls_ssl_free \
+    -u mbedtls_ssl_get_verify_result -u mbedtls_ssl_handshake \
+    -u mbedtls_ssl_init -u mbedtls_ssl_read -u mbedtls_ssl_set_bio \
+    -u mbedtls_ssl_set_hostname -u mbedtls_ssl_setup -u mbedtls_ssl_write \
+    -u mbedtls_x509_crt_free -u mbedtls_x509_crt_init \
+    -u mbedtls_x509_crt_parse_der -u psa_crypto_init \
+    -o volatile.o volatile/library/{libmbedtls,libmbedx509,libtfpsacrypto}.a
+size guest-tls.o volatile.o
+size -A volatile.o | grep -E '^\.(data|bss)'
+nm --undefined-only volatile.o
+```
+
+| x86-64 object | Text and read-only | Data | BSS | Missing symbols |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 377569 | 368 | 10031 | 29 |
+| Volatile keys, ROM tables and external RNG | 378411 | 360 | 742 | 19 |
+
+Repeating the second build under a path nine bytes longer changed its
+text and read-only row to 378501 with identical data, BSS and missing
+symbols. The second object still needs **1,102 writable bytes** before allocating
+a single TLS session. BSS includes 392 bytes of global state and a
+272-byte cipher suite list. Data includes a 360-byte group information
+table. The unresolved symbols still include `calloc`, `free`,
+`clock_gettime`, `gmtime_r`, `time` and
+`mbedtls_psa_external_get_random`. The reduced storage is insufficient
+to clear the guest image restrictions.
+
+## Before an application can use this provider
+
+1. Define who can request cryptographic random bytes, when that source
+   becomes ready and how failure is reported. The current Cathedral
+   [UEFI RNG protocol](https://github.com/CathedralOS/Cathedral/blob/7298e36820cf19183926083de30a79b0edeaab95/source/contracts/uefi/raw/machine/machine_protocols.omg#L281),
+   [virtio device ID](https://github.com/CathedralOS/Cathedral/blob/7298e36820cf19183926083de30a79b0edeaab95/source/platform/libraries/virtio/common.omg#L20)
+   and [CPU feature predicate](https://github.com/CathedralOS/Cathedral/blob/7298e36820cf19183926083de30a79b0edeaab95/source/platform/libraries/x86_64/instruction_observations.omg#L4)
+   describe interfaces. The user runtime exposes no service to obtain
+   such bytes through them.
+2. Require an authenticated wall clock and rollback policy. Reject
+   untrusted, unavailable or stale time before accepting certificates.
+   Exercise expired and future certificates, unknown issuers, wrong
+   hostnames and loss of time authority independently.
+3. Account for all native objects and provide private mutable state
+   per task. Preserve the loader’s writable and executable separation.
+   Check allocation failures, teardown, key erasure and concurrent
+   application isolation before carrying application secrets.

@@ -48,6 +48,18 @@ the expectation or the response, duplicate fields or an absent field
 yield `Unsupported` and retire the session. Empty `expected` keeps the
 default behavior.
 
+## Inspect a redirect
+
+After `Received`, call [response.redirect](response.omg) with
+`session.reader.message` and that exact complete response. It returns
+a nonempty Location span for GET responses with status 301, 302, 303,
+307 or 308 and a single nonempty Location header. A zero-length span
+refuses the hop. This is a reference in the original response buffer.
+Validate it, resolve it against the current URL, check authority and
+path, and apply cycle and request limits before issuing another GET.
+See the [guest example](../../examples/gallery/redirects/) for a
+same-origin policy and packet evidence.
+
 ## Conditional GET
 
 Use `get_with_validator(session, address, tag, out)` to send

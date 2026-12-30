@@ -6,6 +6,7 @@ SHELL := /bin/bash
 .PHONY: run
 
 include $(NETWORK)/examples/listening/peer.mk
+include $(NETWORK)/examples/resources/dns/peers.mk
 
 run:
 	@case "$${IP_VERSION:-4}" in
@@ -24,12 +25,23 @@ run:
 	if test "$${TAP_GUEST:-sharing}" = listening; then modes=(listener)
 	elif test "$${TAP_GUEST:-sharing}" = streams; then modes=(streams)
 	elif test "$${TAP_GUEST:-sharing}" = gallery; then
-	    if test "$${RELOAD:-0}" = 1; then
+	    if test "$${RESET_ON_CLOSE:-0}" = 1; then
+	        test "$${RELOAD:-0}" = 0 && test "$${REDIRECTS:-0}" = 0 || exit 1
+	        command -v ss >/dev/null
+	        modes=(preview blocked gallery)
+	    elif test "$${REDIRECTS:-0}" = 1; then
+	        test "$${RELOAD:-0}" = 0
+	        export http_profile=gallery/redirects
+	        modes=(follow foreign credentials ambiguous loop limit class)
+	    elif test "$${RELOAD:-0}" = 1; then
 	        export http_profile=gallery/reload
 	        modes=(cold revalidate fresh changed mismatch)
 	    else modes=(gallery reordered preview blocked duplicate)
 	    fi
-	elif test "$${TAP_GUEST:-sharing}" = resources; then modes=(resources encoded)
+	elif test "$${TAP_GUEST:-sharing}" = resources; then
+	    if test "$${DNS_TTL:-0}" = 1; then modes=(retain expire replace alias)
+	    elif test "$${DNS_TCP:-0}" = 1; then modes=(resources alternate truncated oversize silence encoded)
+	    else modes=(resources encoded); fi
 	elif test "$$IP_VERSION" = 6; then modes+=(refused conflict)
 	fi
 	for mode in "$${modes[@]}"; do
@@ -102,14 +114,37 @@ run:
 	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/sharing/nginx.conf" >"$$MODE/nginx.conf"
 	fi
 	answer="$$peer"
+	if test "$${DNS_TCP:-0}" = 1 && test "$$MODE" != encoded; then
+	    test "$$http_profile" = resources
+	    service+=(--port=1053)
+	    if test "$$MODE" = alternate; then
+	        if test "$$IP_VERSION" = 6; then answer=2001:db8:1::9; else answer=10.0.2.9; fi
+	    fi
+	fi
 	if test "$$MODE" = refused; then answer=2001:db8:1::9; fi
+	answers=("--address=/omega.invalid/$$answer" --local-ttl=60)
+	if test "$${DNS_TTL:-0}" = 1; then
+	    test "$$http_profile" = resources
+	    case "$$MODE" in
+	        retain) ;;
+	        expire) answers=("--address=/omega.invalid/$$answer" --local-ttl=2);;
+	        replace)
+	            printf '%s omega.invalid\n' "$$answer" >"$$MODE/records"
+	            answers=("--addn-hosts=$$PWD/$$MODE/records" --local-ttl=60);;
+	        alias) answers=("--host-record=target.invalid,$$answer" --cname=omega.invalid,target.invalid --local-ttl=60);;
+	        *) exit 1;;
+	    esac
+	fi
 	LD_LIBRARY_PATH="$${DNS_LIB:-$${LD_LIBRARY_PATH:-}}" "$$DNSMASQ" \
 	    --no-daemon --conf-file=/dev/null --no-hosts --no-resolv --log-queries --log-dhcp --no-ping \
 	    --bind-interfaces --interface=guest-tap --except-interface=lo --dhcp-leasefile="$$PWD/$$MODE/leases" \
 	    "$${service[@]}" \
-	    "--address=/omega.invalid/$$answer" --local-ttl=60 --log-facility=- --pid-file= >"$$MODE-dns.log" 2>&1 &
+	    "$${answers[@]}" --log-facility=- --pid-file= >"$$MODE-dns.log" 2>&1 &
 	peers=($$!)
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
+	if test "$${DNS_TCP:-0}" = 1 && test "$$MODE" != encoded; then
+	    $(start_dns_tcp)
+	fi
 	if test "$$MODE" = streams; then
 	    "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18182,bind=$$endpoint,reuseaddr" 'EXEC:/bin/sh streams/hold' </dev/null >streams/hold.log 2>&1 &
 	    peers+=($$!)
@@ -136,7 +171,27 @@ run:
 	    -monitor none -display none -serial file:"$$MODE.log" -no-reboot </dev/null >"$$MODE-qemu.log" 2>&1 &
 	guest=$$!
 	trap 'kill "$${peers[@]}" "$$guest" 2>/dev/null || true' EXIT
-	if test "$$MODE" = listener; then
+	if test "$$MODE" = replace; then
+	    # Change the DNS answer after HTTP is underway. The existing
+	    # permit is still live. Only a new lookup sees the new address.
+	    while kill -0 "$$guest" 2>/dev/null && ! test -s "$$MODE/access.log"; do
+	        if grep -aq 'Cathedral kernel: user bundle exited' "$$MODE.log"; then break; fi
+	        sleep .04
+	    done
+	    test -s "$$MODE/access.log"
+	    if test "$$IP_VERSION" = 6; then answer=2001:db8:1::9; else answer=10.0.2.9; fi
+	    printf '%s omega.invalid\n' "$$answer" >"$$MODE/records"
+	    kill -HUP "$${peers[0]}"
+	elif test "$${RESET_ON_CLOSE:-0}" = 1 && test "$$MODE" = preview; then
+	    while kill -0 "$$guest" 2>/dev/null; do
+	        if grep -aq 'Gallery withholding image reads' "$$MODE.log"; then
+	            ss -Htno '( sport = :18184 and dport = :41910 )' >"$$MODE/stalled.txt"
+	            if awk '$$1=="ESTAB" && $$3>0 && $$0 ~ /timer:\(persist,/ {held++} END {exit held!=1}' "$$MODE/stalled.txt"; then break; fi
+	        fi
+	        if grep -aq 'Gallery cancelled unread preview\|Cathedral kernel: user bundle exited' "$$MODE.log"; then break; fi
+	        sleep .04
+	    done
+	elif test "$$MODE" = listener; then
 	    $(connect_listener)
 	elif test "$$MODE" = stream || test "$$MODE" = pressure; then
 	    # Evict a real Linux cache entry mid-transfer. Subsequent server
@@ -151,6 +206,11 @@ run:
 	    ip neigh del "$$guest_address" dev guest-tap
 	fi
 	while kill -0 "$$guest" 2>/dev/null && ! grep -aq 'Cathedral kernel: user bundle exited' "$$MODE.log"; do sleep .2; done
+	if test "$${RESET_ON_CLOSE:-0}" = 1; then
+	    # Observe the same Linux namespace before stopping either peer.
+	    ss -Htnl 'sport = :18184' >"$$MODE/listener.txt"
+	    ss -Htan '( sport = :18184 and dport = :41910 )' >"$$MODE/after.txt"
+	fi
 	kill "$$guest" 2>/dev/null || true
 	wait "$$guest" || true
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
@@ -173,6 +233,9 @@ run:
 	    fi
 	    MODE="$$mode" TRANSPORT=tap make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/sharing/peer.mk" verify
 	done
+	if test "$${DNS_TTL:-0}" = 1; then echo 'PASS: DNS reuse, expiry and parent replacement'; exit 0; fi
+	if test "$${DNS_TCP:-0}" = 1; then echo 'PASS: bounded DNS TCP fallback'; exit 0; fi
+	if test "$$http_profile" = gallery/redirects; then echo 'PASS: bounded redirects and scoped refusals'; exit 0; fi
 	if test "$$http_profile" = gallery/reload; then
 	    make --no-print-directory -f "$$NETWORK/examples/gallery/reload/peer.mk" compare
 	    exit 0

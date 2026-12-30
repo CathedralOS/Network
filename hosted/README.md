@@ -7,7 +7,7 @@ HTTP/3 select [browser policy](http3_browser/) or [QUIC requests](http3/).
 
 | Caller needs | Entry |
 | --- | --- |
-| Resolve through a trusted peer | [DNS over TLS](dot/) or [DNS over HTTPS](doh/) |
+| Resolve through a trusted peer | [DNS over TLS](dot/), [HTTPS](doh/) or [QUIC](doq/) |
 | Verify names locally | [DNSSEC](dnssec/) and [validated navigation](validated_navigation/) |
 | Restrict the destination | [Routed HTTPS](routed_https/) or [routed browser](routed_browser/) |
 | Publish or subscribe through a TLS broker | [MQTT 3.1.1](mqtt/) |

@@ -1,0 +1,291 @@
+// The caller authorizes an ordered sequence of exact canonical HTTPS
+// URLs. Neither Location nor DNS can introduce another destination.
+// All hops use the initiating page, publisher and header choices.
+use browser.omg;
+use stream.omg;
+use quic_stream.omg;
+use permit.omg;
+use {network_cors}/cors.omg;
+use {network_cors}/redirect.omg;
+use {network_hosted_http}/pinning.omg;
+use {network_navigation}/browser.omg as navigation;
+use {network_racing}/race.omg;
+use {network_url}/target.omg as url;
+use {omega}/language/core/collections/slice.omg;
+
+public data Entry [copy] {
+    address: [u8; 4363];
+    size: u64;
+    peer: |race|::Candidate;
+    allow_options: bool8;
+}
+
+public data Routes {
+    entries: [Entry; 5];
+    count: u64;
+}
+
+machine matches(
+    target: @|url|::Target,
+    address: @[u8]
+) -> bool8 {
+    let origin_length: u64 = target.origin_length;
+    let path_length: u64 = target.path_length;
+    target.status == |url|::OK && target.tls && origin_length > 8 && origin_length <= 267 && path_length > 0 && path_length <= 4096 && origin_length +| path_length == address.length
+        && origin_length <= address.length && |slice|::bytes_equal(@target.origin[..origin_length], @address[..origin_length]) && |slice|::bytes_equal(
+        @target.path[..path_length],
+        @address[origin_length..]
+    )
+}
+
+machine numeric(
+    address: @[u8],
+    peer: |race|::Candidate
+) -> bool8 {
+    let target: |url|::Target = |url|::prepare(address);
+    let length: u64 = target.origin_length;
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: peer };
+    matches(@target, address) && length <= 267 && |pinning|::allowed(route, @target.origin[..length])
+}
+
+machine distinct(
+    routes: @Routes,
+    address: @[u8],
+    remaining: u64
+) -> bool8
+    requires remaining <= 5
+    terminates by remaining
+{
+    let route_index: u64 = remaining -| 1;
+    let length: u64 = routes.entries[route_index].size;
+    let duplicate: bool8 = length <= 4363 && |slice|::bytes_equal(address, @routes.entries[route_index].address[..length]);
+    transition {
+        remaining == 0 -> true,
+        duplicate -> false,
+        _ -> distinct(routes, address, remaining - 1)
+    }
+}
+
+// Add only redirect destinations, excluding the initial stream grant.
+public machine add(
+    routes: @mutable Routes,
+    address: @[u8],
+    peer: |race|::Candidate,
+    allow_options: bool8
+) -> bool8 {
+    let route_index: u64 = routes.count;
+    let approved: bool8 = address.length <= 4363 && route_index < 5 && numeric(address, peer) && distinct(routes, address, route_index) && |slice|::copy_bytes_range(
+        address,
+        @mutable routes.entries[route_index].address[..],
+        0,
+        0,
+        address.length
+    );
+    match approved && route_index < 5 {
+        true -> {
+            routes.entries[route_index].size = address.length;
+            routes.entries[route_index].peer = peer;
+            routes.entries[route_index].allow_options = allow_options;
+            routes.count = route_index + 1;
+        },
+        false -> {}
+    };
+    approved
+}
+
+public machine get_from<State, const Sink: |stream|::Publish<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @|stream|::Grant,
+    routes: @Routes,
+    request: @|stream|::Request,
+    limits: |stream|::Limits,
+    state: @mutable State
+) -> |browser|::Result
+    blocks?
+    terminates?
+{
+    blocks? start::<State, |stream|::tcp::<State, Sink>>(app, grant, routes, request, limits, "", false, state)
+}
+
+public machine get_from_quic<State, const Sink: |stream|::Publish<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @|stream|::Grant,
+    routes: @Routes,
+    local: @[u8],
+    request: @|stream|::Request,
+    limits: |stream|::Limits,
+    state: @mutable State
+) -> |browser|::Result
+    blocks?
+    terminates?
+{
+    blocks? start::<State, |quic_stream|::transfer::<State, Sink>>(app, grant, routes, request, limits, local, true, state)
+}
+
+machine authorized(
+    routes: @Routes,
+    source: @|url|::Target,
+    initial: @|url|::Target,
+    remaining: u64
+) -> bool8
+    requires remaining <= 5
+    terminates by remaining
+{
+    let route_index: u64 = remaining -| 1;
+    let entry: Entry = routes.entries[route_index];
+    let size: u64 = entry.size;
+    let valid: bool8 = match remaining > 0 && size > 0 && size <= 4363 {
+        false -> false,
+        true -> {
+            let address: @[u8] = @entry.address[..size];
+            let target: |url|::Target = |url|::prepare(address);
+            let length: u64 = target.origin_length;
+            let forbidden: bool8 = source.origin_length == length && length <= 267 && |slice|::bytes_equal(@source.origin[..length], @target.origin[..length]);
+            !forbidden && !matches(initial, address) && numeric(address, entry.peer) && distinct(routes, address, route_index)
+        }
+    };
+    transition {
+        remaining == 0 -> true,
+        !valid -> false,
+        _ -> authorized(routes, source, initial, remaining - 1)
+    }
+}
+
+machine start<State, const Send: |stream|::Driver<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @|stream|::Grant,
+    routes: @Routes,
+    request: @|stream|::Request,
+    limits: |stream|::Limits,
+    local: @[u8],
+    extended: bool8,
+    state: @mutable State
+) -> |browser|::Result
+    blocks?
+    terminates?
+{
+    let deadline: u64 = |stream|::now() +| (limits.total_ms as u64);
+    let source: |url|::Target = |url|::prepare(grant.source);
+    let initial: |url|::Target = |stream|::target (app, grant, request.address, limits, extended);
+    let count: u64 = routes.count;
+    let approved: bool8 = source.status == |url|::OK && initial.status == |url|::OK && count > 0 && count <= 5 && authorized(routes, @source, @initial, count);
+    mutable policy: |cors|::Context = |cors|::Context {
+        mode: |cors|::CORS,
+        credentials: |cors|::OMIT,
+        partition: grant.partition,
+        ..
+    };
+    let current: Hop = Hop {
+        target: initial,
+        peer: grant.peer,
+        options: grant.allow_options
+    };
+    transition approved {
+        true -> blocks? hop::<State,
+        Send>(app, grant, routes, 0, request, limits, local, extended, @source, current, @mutable policy, deadline, state), false ->
+            |browser|::Result { outcome: |browser|::REFUSED, .. }
+    }
+}
+
+data Hop [copy] {
+    target: |url|::Target;
+    peer: |race|::Candidate;
+    options: bool8;
+}
+
+// Build fresh transport inputs for each canonical URL. Recheck the
+// profile, numeric grant and source interface before every preflight.
+machine issue<'site, State, const Send: |stream|::Driver<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @'site |stream|::Grant,
+    request: @|stream|::Request,
+    limits: |stream|::Limits,
+    local: @[u8],
+    extended: bool8,
+    source: @|url|::Target,
+    current: @'site Hop,
+    policy: @|cors|::Context,
+    gate: @mutable |stream|::Gate,
+    state: @mutable State
+) -> |browser|::Result
+    blocks?
+    terminates?
+{
+    let origin_length: u64 = current.target.origin_length;
+    let path_length: u64 = current.target.path_length;
+    let size: u64 = origin_length +| path_length;
+    mutable address: [u8; 4363];
+    let valid: bool8 = origin_length <= 267 && path_length <= 4096 && |slice|::copy_bytes_range(
+        @current.target.origin[..],
+        @mutable address[..],
+        0,
+        0,
+        origin_length
+    ) && |slice|::copy_bytes_range(@current.target.path[..], @mutable address[..], 0, origin_length, path_length);
+    let result: |browser|::Result = match valid && origin_length <= 267 && path_length <= 4096 && size <= 4363 {
+        false -> |browser|::Result { outcome: |browser|::REFUSED, .. },
+        true -> {
+            let active: |stream|::Grant = |stream|::Grant {
+                partition: grant.partition,
+                source: grant.source,
+                destination: @current.target.origin[..origin_length],
+                path: @current.target.path[..path_length],
+                peer: current.peer,
+                allow_options: current.options,
+                trust_file: grant.trust_file
+            };
+            let target: |url|::Target = |stream|::target (app, @active, @address[..size], limits, extended);
+            mutable empty: |permit|::Cache;
+            match target.status == |url|::OK && (!extended || |quic_stream|::route(@active, local)) {
+                true -> blocks? |stream|::attempt::<State,
+                Send>(app, @active, request, limits, local, source, @target, policy, gate, @mutable empty, state), false ->
+                    |browser|::Result { outcome: |browser|::REFUSED, .. }
+            }
+        }
+    };
+    result
+}
+
+machine hop<State, const Send: |stream|::Driver<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @|stream|::Grant,
+    routes: @Routes,
+    route_index: u64,
+    request: @|stream|::Request,
+    limits: |stream|::Limits,
+    local: @[u8],
+    extended: bool8,
+    source: @|url|::Target,
+    current: Hop,
+    policy: @mutable |cors|::Context,
+    deadline: u64,
+    state: @mutable State
+) -> |browser|::Result
+    requires route_index <= 5
+    blocks?
+    terminates by 5u64 - route_index
+{
+    mutable gate: |stream|::Gate;
+    gate.deadline = deadline;
+    gate.redirects = true;
+    let result: |browser|::Result = blocks? issue::<State, Send>(app, grant, request, limits, local, extended, source, @current, policy, @mutable gate, state);
+    let length: u64 = gate.location.length;
+    mutable next: Hop;
+    let approved: bool8 = match {
+        result.outcome != |browser|::REDIRECT || route_index >= 5 || route_index >= routes.count || length == 0 || length > 2048 -> false,
+        _ -> {
+            let entry: Entry = routes.entries[route_index];
+            next.target = |url|::redirect(@current.target, @gate.location.bytes[..length]);
+            next.peer = entry.peer;
+            next.options = entry.allow_options;
+            let size: u64 = entry.size;
+            size <= 4363 && matches(@next.target, @entry.address[..size]) && |redirect|::follow(policy, source, @current.target, @next.target)
+        }
+    };
+    transition {
+        result.outcome != |browser|::REDIRECT -> result,
+        !approved || route_index >= 5 -> |browser|::Result { outcome: |browser|::REFUSED, .. },
+        _ -> blocks? hop::<State,
+        Send>(app, grant, routes, route_index + 1, request, limits, local, extended, source, next, policy, deadline, state)
+    }
+}

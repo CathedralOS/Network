@@ -1,0 +1,221 @@
+// Strict DNS over QUIC. Authenticate a preapproved numeric route before
+// the first question. All follow-up queries share the connection and deadline.
+use {network_dns}/rrset.omg as rr;
+use {network_dns_client}/resolver.omg;
+use {network_dns_client}/cache.omg;
+use {network_dns_client}/session.omg;
+use {network_racing}/race.omg;
+use {network_http3}/dns.omg as transport;
+use {network_http3}/model.omg;
+use {system}/time/time_host.omg as timer;
+
+public const OK: u8 = |model|::OK;
+public const REFUSED: u8 = |model|::REFUSED;
+public const FAILED: u8 = |model|::FAILED;
+public const HANDSHAKE: u8 = |model|::HANDSHAKE;
+public const INVALID_REPLY: u8 = |model|::PROTOCOL;
+public const LIMIT: u8 = |model|::LIMIT;
+public const TIMEOUT: u8 = |model|::TIMED_OUT;
+
+public data Result [copy] {
+    # 1 outcome: u8;
+    # 2 attempts: u64;
+    # 3 cached: bool8;
+    # 4 answer: |rr|::Result;
+}
+
+data State {
+    lookup: |resolver|::Lookup;
+    local: |cache|::Cache;
+}
+
+Answers satisfies |transport|::Questions<State> {
+    machine prepare(
+        state: @mutable State,
+        output: @mutable [u8],
+        now_ms: u64
+    ) -> u64 {
+        question(state, output, now_ms)
+    }
+
+    machine accept(
+        state: @mutable State,
+        input: @mutable [u8],
+        now_ms: u64
+    ) -> |transport|::Next {
+        response(state, input, now_ms)
+    }
+}
+
+machine question(
+    state: @mutable State,
+    output: @mutable [u8],
+    now_ms: u64
+) -> u64 {
+    let attempt: u64 = state.lookup.used;
+    transition {
+        attempt >= 9 -> 0,
+        _ -> |resolver|::prepare(@mutable state.lookup, output, attempt as u16, now_ms / 1000)
+    }
+}
+
+machine response(
+    state: @mutable State,
+    input: @mutable [u8],
+    now_ms: u64
+) -> |transport|::Next {
+    // The generic resolver correlates fresh local IDs. The transport
+    // already matched the stream and verified zero on the wire.
+    let id: u16 = state.lookup.id;
+    match input.length >= 12 {
+        true -> {
+            input[0] = (id / 256) as u8;
+            input[1] = (id % 256) as u8;
+        },
+        false -> {}
+    };
+    let generation: u64 = state.lookup.generation;
+    let peer: u64 = state.lookup.policy.peer;
+    let now: u64 = now_ms / 1000;
+    let ok: bool8 = |resolver|::sent(@mutable state.lookup, generation, now, true) && |resolver|::receive(
+        @mutable state.lookup,
+        @mutable state.local,
+        generation,
+        peer,
+        false,
+        now,
+        input
+    );
+    transition {
+        !ok -> |transport|::Next::Reject,
+        state.lookup.phase in |resolver|::Phase::Complete -> |transport|::Next::Complete,
+        state.lookup.phase in |resolver|::Phase::Ready -> |transport|::Next::Follow,
+        _ -> |transport|::Next::Reject
+    }
+}
+
+machine now(
+) -> u64 {
+    |timer|::TimeHost::monotonic_ticks() / 1000000
+}
+
+public machine resolve(
+    grant: @[u8],
+    source: @[u8],
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    ca: @[u8],
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable storage: |session|::Session;
+    let scope: |session|::Scope = |session|::Scope { partition: 0, epoch: 0 };
+    blocks? run(@mutable storage, scope, false, grant, source, endpoint, server, ca, name, kind, timeout_ms)
+}
+
+public machine resolve_cached(
+    storage: @mutable |session|::Session,
+    scope: |session|::Scope,
+    grant: @[u8],
+    source: @[u8],
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    ca: @[u8],
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    blocks? run(storage, scope, true, grant, source, endpoint, server, ca, name, kind, timeout_ms)
+}
+
+machine run(
+    storage: @mutable |session|::Session,
+    scope: |session|::Scope,
+    share: bool8,
+    grant: @[u8],
+    source: @[u8],
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    ca: @[u8],
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable resolution: Result;
+    mutable state: State;
+    let size: u64 = match endpoint.family == 4 {
+        true -> 4,
+        false -> 16
+    };
+    let start: u64 = now();
+    let deadline: u64 = start +| (timeout_ms as u64);
+    let policy: |resolver|::Policy = |resolver|::Policy {
+        peer: endpoint.grant,
+        allow_tcp: false,
+        attempts: 1,
+        timeout: 301
+    };
+    let valid: bool8 = timeout_ms > 0 && timeout_ms <= 300000 && start < deadline && |race|::valid(@endpoint) && endpoint.scope == 0 && size <= 16
+        && |transport|::permitted(grant, server, source, @endpoint.octets[..size], endpoint.port, ca) && |resolver|::begin(
+        @mutable state.lookup,
+        @mutable state.local,
+        name,
+        kind,
+        policy,
+        start / 1000
+    );
+    let peer: |session|::Peer = |session|::Peer {
+        transport: |session|::QUIC,
+        grant: endpoint.grant,
+        family: endpoint.family,
+        octets: endpoint.octets,
+        port: endpoint.port,
+        scope: endpoint.scope
+    };
+    let admitted: bool8 = valid && (!share || |session|::admit(storage, scope, peer, server, ca, start / 1000));
+    resolution.cached = share && admitted && |cache|::get(
+        @mutable storage.answers,
+        endpoint.grant,
+        @state.lookup.original,
+        kind,
+        start / 1000,
+        @mutable resolution.answer
+    );
+    resolution.outcome = match {
+        !admitted -> REFUSED,
+        resolution.cached -> OK,
+        _ -> blocks? |transport|::exchange::<State,
+        Answers>(@mutable state, grant, server, source, @endpoint.octets[..size], endpoint.port, ca, deadline)
+    };
+    resolution.attempts = state.lookup.used;
+    match !resolution.cached && resolution.outcome == OK && now() >= deadline {
+        true -> {
+            resolution.outcome = TIMEOUT;
+        },
+        false -> {}
+    };
+    match resolution.outcome == OK && !resolution.cached {
+        true -> {
+            resolution.answer = state.lookup.result;
+            let received: u64 = now() / 1000;
+            // Bound even the first answer's lifetime by time spent on the network.
+            resolution.answer.ttl = |cache|::remaining(state.lookup.result.ttl, start / 1000, received);
+            match share {
+                true -> |cache|::put(@mutable storage.answers, endpoint.grant, @state.lookup.original, kind, received, @resolution.answer),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    resolution
+}
