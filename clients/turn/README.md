@@ -36,15 +36,43 @@ unpredictable 96-bit ID per transaction. Keep the password outside Network.
 
 This is an explicit classic interoperability profile. It uses the legacy
 MD5 key derivation and HMAC-SHA1 required by classic TURN. There is no
-credential negotiation, silent fallback, stale nonce recovery
-or TCP relay. UDP provides no confidentiality. Indications and ChannelData have no MAC and
+credential negotiation, silent fallback or TCP relay. UDP provides no confidentiality. Indications and ChannelData have no MAC and
 need independent application authentication. Use dedicated credentials
 and an isolated trusted path. Never treat this as a secure media channel.
 
 Rebuild consumers that construct exhaustive `Session` literals. Prefer
-zero-initialization for the three additional fields `pending_channel`,
-`channel_number` and `channel_expires`. Session state is local to the
+zero-initialization. The channel profile adds `pending_channel`,
+`channel_number` and `channel_expires`. Challenge retries add
+`pending_lifetime` and `retried`. Session state is local to the
 granted socket and must never be restored from untrusted wire data.
+
+## Handle an expired nonce
+
+An ordinary `confirm` or `confirm_from` rejects an error. If the operation
+is still pending and the source, socket, key and grant are unchanged,
+[stale.retry](stale.omg) can replace that same request once after a 438.
+Supply a fresh ID, the packet and an explicit policy. The default
+zero-initialized `Policy.RequireIntegrity` requires a verified integrity
+tag. A failed tag always refuses, even under the compatibility policy.
+
+Coturn 4.6.1 returned a fingerprinted 438 without a MAC on the isolated
+[fixture](../../tests/turn/#expire-a-challenge). Use
+`AcceptFingerprintedChallenge` only when your caller permits an untrusted
+challenge on that exact path. A fingerprint provides no peer authentication.
+A forged challenge on such a path could consume the one retry. The
+`Unauthenticated` case names the trust level of the challenge. Both
+successful cases return the length of a new authenticated control request.
+Send exactly those bytes to the original server only. A refusal preserves
+the pending operation. Discard the output buffer on refusal.
+
+The retry checks the original method, ID and realm, and requires a changed
+nonce. It cannot change the requested lifetime, permission target or channel.
+It retains the original start time, expiry and ten-second deadline. Only
+a subsequent authenticated success can complete the operation. Do not
+extend the deadline, accept a second challenge or change server. Cancel
+and discard the session on timeout or revocation.
+
+## Verify the profile
 
 Run `make -f tests/turn/Makefile` with TShark, gzip, coturn, iproute2, unshare, OpenSSL
 and the [pinned sibling checkout](../../docs/verification.md). The test
