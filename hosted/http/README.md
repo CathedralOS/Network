@@ -1,4 +1,4 @@
-# Authorized HTTPS GET on Linux x86-64
+# Authorized HTTPS on Linux x86-64
 
 This optional Omega package delegates HTTP/1.1, HTTP/2, HPACK, ALPN,
 TLS and content decoding to libsoup 3 and GIO. It deliberately stays
@@ -156,3 +156,86 @@ non-followed redirect and a tunneled GET. The logs agree on five CONNECT
 requests and exactly two authorized HTTP requests reaching the origin.
 The trace target checks that every client network connection, including
 one attempt to the absent proxy, went only to a selected proxy endpoint.
+
+## Streaming a response
+
+`fetch.stream::<State, Sink>` is a blocking, single-request service for
+trusted callers. See [the runnable consumer](../../tests/streaming/main.omg)
+and its [authority declarations](../../tests/streaming/build.omg), including
+ClockObservation. Supply arguments in this order.
+
+1. Independently granted HTTPS origin and method, requested canonical
+   HTTPS origin, path with optional query, trusted CA file or empty slice.
+2. A Transfer with the requested method, media, timeouts and budgets.
+3. The request payload and a mutable reference to the consumer's own State.
+
+GET requires media zero and no payload. POST and PUT accept up to 65,536
+bytes, including an empty body, with BINARY (`application/octet-stream`),
+TEXT (`text/plain`) or JSON (`application/json`). The caller is responsible
+for encoding and validating the payload. A private immutable copy backs
+the upload. The service sends no caller-supplied arbitrary fields. It
+uses direct HTTPS, no shared credentials and no automatic redirects.
+Authorize the method separately even on the same origin. A redirect
+requires a new policy decision including whether the method and body
+may be sent again. Failure, cancellation or timeout cannot undo a write.
+
+### Delivery contract
+
+Implement `Consumer<State>` with a pure, nonblocking `receive` machine.
+Its arguments are the mutable State, a borrowed Response, the borrowed
+response Block and a borrowed slice. The first call has an empty slice.
+Check the status and raw response fields here. Later calls deliver
+1–2048 decoded bytes each. No further application read starts until the
+consumer returns. Returning false at either stage yields CANCELLED and
+ends delivery. No native pointer is passed to the consumer. The GIO
+callbacks retain only provider-owned objects.
+
+During delivery `response.outcome` is zero and `response.length` gives
+the current decoded offset. On return, length counts all bytes offered,
+including the final slice on cancellation. Only a final OK signals a
+complete response. Stage any effects that require integrity until that
+point. For example, a failed gzip checksum can follow decoded output.
+OK includes HTTP errors and redirects, so check status independently.
+Treat the entire block as privileged. This service does not apply CORS,
+cookie selection, cache, origin-to-IP policy or browser header filtering.
+Keep it behind a trusted caller that handles those decisions.
+
+### Limits and error handling
+
+- Set `max_encoded` from zero through 64 MiB for response bytes after
+  HTTP framing and `max_decoded` from zero through 256 MiB for consumer
+  output. The first over-budget read or decoded slice yields LIMIT before
+  that slice reaches the consumer. A read can inspect up to 2048 excess
+  bytes. The 16 KiB, 64-field Block budget and provider buffers are
+  separate. Total memory in native libraries depends on those libraries.
+- The service requests gzip, disables libsoup's automatic decoder and
+  drives GIO's gzip converter with bounded input and output buffers.
+  It accepts an unencoded body or one complete gzip member. Unknown
+  coding, truncated or corrupt gzip and trailing member bytes yield
+  BAD_ENCODING. The Block retains original response fields including
+  encoded Content-Length. The service checks a declared length against
+  encoded bytes except for bodyless 204 and 304 responses.
+- HTTP/1.1 chunk framing and HTTP/2 are handled by libsoup. A short
+  fixed-length body or incomplete chunk can yield FAILED. This service
+  cannot audit raw framing. For example, libsoup 3.6.5 accepted a nonhex
+  chunk size as an end marker in a local fixture. Use the [portable wire
+  parser](../../protocols/http/) for independent byte-level analysis.
+- All three timeouts are 1–300000 ms. HEADER_TIMEOUT covers sending
+  through receipt of the head. IDLE_TIMEOUT limits each encoded body
+  read. TOTAL_TIMEOUT covers both phases, decoding and consumer time.
+  The total clock starts after session and trust setup. Each operation
+  uses the earlier deadline. On expiry its GCancellable fires and the
+  service drains completion before releasing the private GLib context.
+  Timers cannot preempt a running consumer or unresponsive native code.
+  Use external supervision where a hard wall-clock bound is required.
+
+### Independent peers
+
+Run `make -f tests/streaming/Makefile` with nginx including WebDAV,
+nghttpd, OpenSSL 3 and gzip on PATH. The fixture uses temporary keys
+and loopback ports 30670–30673. It checks JSON POST and binary PUT
+against an echo and saved file, compares nginx's exact request log,
+and checks redirect handling and local method, size and grant refusals.
+It exercises HTTP/2, chunked transfer, gzip split across reads, expansion
+limits, invalid content, both consumer cancellation points and all three
+timeout outcomes. No public address or persistent trust change is needed.
