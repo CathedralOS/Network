@@ -145,6 +145,13 @@ oversized name tables, and check write errors with `/dev/full`.
 The [long SSE recording](../benchmarks/capture/Makefile) checks selection
 of event 32,768 after several window refills.
 
+For [whole flows](flow-capture.mk), derive matching stream numbers in
+TShark, enumerate all original packet numbers for those streams and
+compare to editcap subsets. Shift a reused connection's clock and
+duplicate a PCAPNG interface to check that matching by tuple alone would
+fail. Select three connections across 130 sections. A full table and a
+pipe input must both fail before a header is emitted.
+
 The two-record TCP options fixture uses IPv4, negotiated-option examples
 and raw SACK sequence coordinates. It is independently byte-authored
 with checksums checked against TShark. The reference disables relative
