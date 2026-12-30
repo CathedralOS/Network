@@ -1,0 +1,334 @@
+// Validate content framing and decode one bounded entity across streaming, buffered and batch reads.
+use {omega}/language/core/collections/slice.omg;
+use model.omg;
+use provider.omg;
+use headers.omg;
+
+data Decoder {
+    converter: u64;
+    br: BrotliState;
+    delivered: u64;
+    input: [u8; 2048];
+    offset: u64;
+    size: u64;
+    done: bool8;
+    eof: bool8;
+    known: bool8;
+    chunked: bool8;
+    expected: u64;
+    encoded: u64;
+    output: [u8; 2048];
+    produced: u64;
+}
+
+machine negotiate(
+    message: u64
+) -> bool8 {
+    // Decode explicitly. The default decoder can fall back to raw bytes
+    // on malformed content. Require one complete stream and no fallback.
+    |provider|::Streaming::disable(message, |provider|::Streaming::decoder_type());
+    let headers: u64 = |provider|::Provider::request_headers(message);
+    let valid: bool8 = headers != 0 && |headers|::set(headers, "Accept-Encoding", "gzip, deflate, br");
+    valid
+}
+
+machine ascii_equal(
+    actual: @[u8],
+    expected: @[u8],
+    offset: u64
+) -> bool8
+    requires offset <= expected.length
+    terminates by expected.length - offset
+{
+    transition {
+        actual.length != expected.length -> false,
+        offset >= expected.length || offset >= actual.length -> true,
+        actual[offset] == expected[offset] || (actual[offset] >= 65 && actual[offset] <= 90 && actual[offset] + 32 == expected[offset]) ->
+            ascii_equal(actual, expected, offset + 1),
+        _ -> false
+    }
+}
+
+machine configure_decode(
+    decoder: @mutable Decoder,
+    headers: @|model|::Block,
+    field_index: u64,
+    empty: bool8
+) -> u8
+    requires field_index <= 64
+    terminates by 64u64 - field_index
+{
+    let status: u8 = match {
+        field_index >= headers.count || field_index >= 64 || empty -> |model|::OK,
+        _ -> {
+            let field: |model|::Field = headers.fields[field_index];
+            match {
+                field.start > field.name_end || field.name_end > field.value_start || field.value_start > field.end || field.end > 16384 -> |model|::FAILED,
+                ascii_equal(@headers.bytes[field.start..field.name_end], "content-encoding", 0) -> coding(decoder, @headers.bytes[field.value_start..field.end]),
+                ascii_equal(@headers.bytes[field.start..field.name_end], "transfer-encoding", 0) -> {
+                    let valid: bool8 = !decoder.known && !decoder.chunked && ascii_equal(@headers.bytes[field.value_start..field.end], "chunked", 0);
+                    decoder.chunked = valid;
+                    match valid {
+                        true -> 0,
+                        false -> |model|::FAILED
+                    }
+                },
+                ascii_equal(@headers.bytes[field.start..field.name_end], "content-length", 0) -> {
+                    let valid: bool8 = !decoder.known && !decoder.chunked && field.end > field.value_start && decimal(
+                        @headers.bytes[field.value_start..field.end],
+                        0,
+                        0,
+                        decoder
+                    );
+                    decoder.known = valid;
+                    match valid {
+                        true -> 0,
+                        false -> |model|::FAILED
+                    }
+                },
+                _ -> 0
+            }
+        }
+    };
+    transition {
+        status != 0 || field_index >= 64 -> status,
+        _ -> configure_decode(decoder, headers, field_index + 1, empty)
+    }
+}
+
+machine decimal(
+    input: @[u8],
+    offset: u64,
+    number: u64,
+    decoder: @mutable Decoder
+) -> bool8
+    requires offset <= input.length
+    terminates by input.length - offset
+{
+    match offset == input.length {
+        true -> {
+            decoder.expected = number;
+        },
+        false -> {}
+    };
+    transition {
+        offset == input.length -> true,
+        input[offset] < 48 || input[offset] > 57 -> false,
+        _ -> decimal(input, offset + 1, (number *| 10) +| ((input[offset] - 48) as u64), decoder)
+    }
+}
+
+machine inflate(
+    decoder: @mutable Decoder
+) -> u8 {
+    mutable input: [u8; 2048];
+    let available: u64 = decoder.size -| decoder.offset;
+    let copied: bool8 = |slice|::copy_bytes_range(@decoder.input[..], @mutable input[..], decoder.offset, 0, available);
+    mutable used: u64;
+    mutable count: u64;
+    let flags: u32 = match decoder.eof {
+        true -> 1,
+        false -> 0
+    };
+    let status: u32 = match copied {
+        true -> |provider|::Streaming::convert(decoder.converter, @input, available, @mutable decoder.output, 2048, flags, @mutable used, @mutable count, 0),
+        false -> 0
+    };
+    let result: u8 = match {
+        status != 1 && status != 2 -> |model|::BAD_ENCODING,
+        used > available || count > 2048 || (status == 1 && used == 0 && count == 0) -> |model|::BAD_ENCODING,
+        status == 2 && used != available -> |model|::BAD_ENCODING,
+        _ -> {
+            decoder.offset = decoder.offset +| used;
+            decoder.produced = count;
+            decoder.done = status == 2;
+            0
+        }
+    };
+    result
+}
+
+machine needs_input(
+    decoder: @Decoder
+) -> bool8 {
+    decoder.offset == decoder.size && !decoder.eof && !decoder.br.pending
+}
+
+machine release_decoder(
+    decoder: @Decoder
+) {
+    |provider|::unref(decoder.converter);
+    release_brotli(@decoder.br);
+}
+
+// The buffered and batch APIs share the streaming decoder. Drain all
+// available output before accepting another encoded block from GIO.
+machine consume(
+    decoder: @mutable Decoder,
+    bytes: u64,
+    body: @mutable [u8]
+) -> u8 {
+    let valid: bool8 = bytes != 0 && accept_input(decoder, bytes);
+    transition valid {
+        false -> |model|::FAILED,
+        true -> unpack(decoder, body, body.length +| 2050)
+    }
+}
+
+machine unpack(
+    decoder: @mutable Decoder,
+    body: @mutable [u8],
+    fuel: u64
+) -> u8
+    terminates by fuel
+{
+    let result: u8 = decode(decoder, 67108864);
+    let n: u64 = decoder.produced;
+    let valid: bool8 = decoder.delivered +| n <= 268435456 && |slice|::copy_bytes_range(@decoder.output[..], body, 0, decoder.delivered, n);
+    decoder.delivered = decoder.delivered +| n;
+    let ready: bool8 = needs_input(decoder);
+    transition {
+        result != 0 -> result,
+        !valid || fuel == 0 -> |model|::LIMIT,
+        ready -> 0,
+        _ -> unpack(decoder, body, fuel - 1)
+    }
+}
+
+machine decode(
+    decoder: @mutable Decoder,
+    limit: u64
+) -> u8 {
+    decoder.produced = 0;
+    let status: u8 = match {
+        decoder.encoded > limit -> |model|::LIMIT,
+        decoder.known && (decoder.encoded > decoder.expected || (decoder.eof && decoder.encoded != decoder.expected)) -> |model|::FAILED,
+        decoder.eof && ((decoder.converter == 0 && decoder.br.decoder == 0) || decoder.done) -> |model|::OK,
+        decoder.done -> |model|::BAD_ENCODING,
+        decoder.br.decoder != 0 -> brotli(decoder),
+        decoder.converter != 0 -> inflate(decoder),
+        !|slice|::copy_bytes_range(@decoder.input[..], @mutable decoder.output[..], 0, 0, decoder.size) -> |model|::FAILED,
+        _ -> {
+            decoder.produced = decoder.size;
+            decoder.offset = decoder.size;
+            0
+        }
+    };
+    status
+}
+
+// Retain exactly the GBytes backing the input cursor. The decoder
+// receives only native addresses. Neither address reaches a consumer.
+data BrotliState {
+    decoder: u64;
+    buffer: u64;
+    packet: u64;
+    next: u64;
+    pending: bool8;
+}
+
+machine coding(
+    decoder: @mutable Decoder,
+    value: @[u8]
+) -> u8 {
+    let status: u8 = match {
+        decoder.converter != 0 || decoder.br.decoder != 0 -> |model|::BAD_ENCODING,
+        ascii_equal(value, "br", 0) -> {
+            decoder.br.decoder = |provider|::Brotli::decoder(0, 0, 0);
+            decoder.br.buffer = |provider|::Brotli::buffer(2048);
+            // Explicitly reject the nonstandard large-window extension.
+            match decoder.br.decoder != 0 && decoder.br.buffer != 0 && |provider|::Brotli::set(decoder.br.decoder, 1, 0) != 0 {
+                true -> 0,
+                false -> |model|::UNAVAILABLE
+            }
+        },
+        ascii_equal(value, "gzip", 0) || ascii_equal(value, "deflate", 0) -> {
+            // GZlibCompressorFormat. HTTP deflate requires a zlib wrapper.
+            let format: u32 = match ascii_equal(value, "gzip", 0) {
+                true -> 1,
+                false -> 0
+            };
+            decoder.converter = |provider|::Streaming::zlib(format);
+            match decoder.converter != 0 {
+                true -> 0,
+                false -> |model|::UNAVAILABLE
+            }
+        },
+        _ -> |model|::BAD_ENCODING
+    };
+    status
+}
+
+machine release_brotli(
+    brotli_state: @BrotliState
+) {
+    match brotli_state.decoder != 0 {
+        true -> |provider|::Brotli::destroy(brotli_state.decoder),
+        false -> {}
+    };
+    match brotli_state.packet != 0 {
+        true -> |provider|::Async::free_bytes(brotli_state.packet),
+        false -> {}
+    };
+    match brotli_state.buffer != 0 {
+        true -> |provider|::Brotli::free(brotli_state.buffer),
+        false -> {}
+    };
+}
+
+machine accept_input(
+    decoder: @mutable Decoder,
+    bytes: u64
+) -> bool8 {
+    mutable n: u64;
+    let ptr: u64 = |provider|::Async::data_pointer(bytes, @mutable n);
+    let valid: bool8 = n == 0 || (ptr != 0 && n <= 2048 && (decoder.br.decoder != 0 || |provider|::Provider::copy(@mutable decoder.input, ptr, n) != 0));
+    match decoder.br.decoder != 0 {
+        true -> {
+            match decoder.br.packet != 0 {
+                true -> |provider|::Async::free_bytes(decoder.br.packet),
+                false -> {}
+            };
+            decoder.br.packet = bytes;
+            decoder.br.next = ptr;
+        },
+        false -> |provider|::Async::free_bytes(bytes)
+    };
+    decoder.offset = 0;
+    decoder.size = n;
+    decoder.eof = n == 0;
+    decoder.encoded = decoder.encoded +| n;
+    valid
+}
+
+machine brotli(
+    decoder: @mutable Decoder
+) -> u8 {
+    let n: u64 = decoder.size -| decoder.offset;
+    mutable available: u64 = n;
+    mutable space: u64 = 2048;
+    mutable output: u64 = decoder.br.buffer;
+    let valid: bool8 = !decoder.eof && decoder.size <= 2048 && decoder.offset <= decoder.size && decoder.br.next != 0 && decoder.br.packet != 0
+        && output != 0;
+    let status: u32 = match valid {
+        true -> |provider|::Brotli::decode(decoder.br.decoder, @mutable available, @mutable decoder.br.next, @mutable space, @mutable output, 0),
+        false -> 0
+    };
+    let count: u64 = 2048u64 -| space;
+    // SUCCESS (1) and NEEDS_MORE_INPUT (2) must consume the supplied
+    // bytes. NEEDS_MORE_OUTPUT (3) drains before another network read.
+    let result: u8 = match {
+        status < 1 || status > 3 || available > n || space > 2048 -> |model|::BAD_ENCODING,
+        status != 3 && available != 0 -> |model|::BAD_ENCODING,
+        status == 3 && n == available && count == 0 -> |model|::BAD_ENCODING,
+        count != 0 && |provider|::Provider::copy(@mutable decoder.output, decoder.br.buffer, count) == 0 -> |model|::FAILED,
+        _ -> {
+            decoder.offset = decoder.size -| available;
+            decoder.produced = count;
+            decoder.done = status == 1;
+            decoder.br.pending = status == 3;
+            0
+        }
+    };
+    result
+}

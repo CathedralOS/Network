@@ -15,6 +15,9 @@ data State {
     stop_at_head: bool8;
     stop_at_body: bool8;
     zeros: bool8;
+    sequence: bool8;
+    current: u64;
+    lines: u64;
     invalid: bool8;
 }
 
@@ -36,6 +39,10 @@ Capture satisfies |fetch|::Consumer<State> {
             },
             false -> {
                 state.invalid = state.invalid || !valid || state.heads != 1 || bytes.length > 2048 || (state.zeros && !all_zero(bytes, 0));
+                match state.sequence {
+                    true -> line_numbers(state, bytes, 0),
+                    false -> {}
+                };
                 _ = |slice|::copy_bytes_range(bytes, @mutable state.prefix[..], 0, state.bytes, bytes.length);
                 state.chunks = state.chunks +| 1;
                 state.bytes = state.bytes +| bytes.length;
@@ -312,7 +319,7 @@ machine framing(
         split.outcome != |fetch|::OK || split.length != 48894 || gzip.invalid || gzip.chunks < 24 -> 92,
         broken.outcome != |fetch|::FAILED || bad.invalid -> 93,
         unchanged.outcome != |fetch|::OK || unchanged.status != 304 || unchanged.length != 0 || empty.heads != 1 || empty.invalid -> 94,
-        _ -> blocks? refusals(ca)
+        _ -> blocks? codings(ca)
     }
 }
 
@@ -346,4 +353,189 @@ machine isolated_trust(
     jobs[0].size = 13;
     let batch: u8 = blocks? |fetch|::batch(@SITE[..], @SITE[..], "", 3000, @mutable jobs[..]);
     prepared && post.outcome == |fetch|::FAILED && s.heads == 0 && get.outcome == |fetch|::FAILED && batch == |fetch|::OK && jobs[0].response.outcome == |fetch|::FAILED
+}
+
+machine codings(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable o: |fetch|::Transfer = options();
+    mutable br: State;
+    mutable z: State;
+    mutable br_split: State;
+    mutable z_split: State;
+    br_split.sequence = true;
+    z_split.sequence = true;
+    br.zeros = true;
+    z.zeros = true;
+    let a: |fetch|::Response = blocks? get(@RAW[..], "/br-chunks", ca, @o, @mutable br);
+    let b: |fetch|::Response = blocks? get(@RAW[..], "/zlib", ca, @o, @mutable z);
+    let c: |fetch|::Response = blocks? get(@RAW[..], "/br-split", ca, @o, @mutable br_split);
+    let d: |fetch|::Response = blocks? get(@RAW[..], "/z-split", ca, @o, @mutable z_split);
+    mutable cancelled: State;
+    cancelled.stop_at_body = true;
+    let e: |fetch|::Response = blocks? get(@RAW[..], "/br", ca, @o, @mutable cancelled);
+    mutable limited: State;
+    o.max_decoded = 131071;
+    let f: |fetch|::Response = blocks? get(@RAW[..], "/br", ca, @o, @mutable limited);
+    mutable wire: State;
+    o.max_encoded = 1;
+    let g: |fetch|::Response = blocks? get(@RAW[..], "/br", ca, @o, @mutable wire);
+    transition {
+        a.outcome != |fetch|::OK -> 100 + (a.outcome as i32),
+        a.length != 131072 || br.bytes != a.length || br.invalid || br.chunks < 64 -> 113,
+        b.outcome != |fetch|::OK || b.length != 131072 || z.bytes != b.length || z.invalid || z.chunks < 64 -> 114,
+        c.outcome != |fetch|::OK || c.length != 48894 || br_split.invalid || br_split.lines != 10000 || br_split.chunks < 24 -> 115,
+        d.outcome != |fetch|::OK || d.length != 48894 || z_split.invalid || z_split.lines != 10000 || z_split.chunks < 24 -> 116,
+        e.outcome != |fetch|::CANCELLED || cancelled.invalid || cancelled.chunks != 1 || e.length == 0 -> 117,
+        f.outcome != |fetch|::LIMIT || limited.invalid || limited.bytes > 131071 || limited.bytes != f.length -> 118,
+        g.outcome != |fetch|::LIMIT || wire.invalid || wire.bytes != 0 -> 119,
+        _ -> blocks? rejected_codings(ca)
+    }
+}
+
+machine rejected(
+    ca: @[u8],
+    path: @[u8],
+    before_head: bool8
+) -> bool8
+    blocks?
+    terminates?
+{
+    let o: |fetch|::Transfer = options();
+    mutable s: State;
+    let r: |fetch|::Response = blocks? get(@RAW[..], path, ca, @o, @mutable s);
+    r.outcome == |fetch|::BAD_ENCODING && !s.invalid && r.length == s.bytes && (!before_head || s.heads == 0)
+}
+
+machine rejected_codings(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let a: bool8 = blocks? rejected(ca, "/br-short", false);
+    let b: bool8 = blocks? rejected(ca, "/br-extra", false);
+    let c: bool8 = blocks? rejected(ca, "/z-short", false);
+    let d: bool8 = blocks? rejected(ca, "/z-extra", false);
+    let e: bool8 = blocks? rejected(ca, "/z-invalid", false);
+    let f: bool8 = blocks? rejected(ca, "/raw-deflate", false);
+    let g: bool8 = blocks? rejected(ca, "/stacked", true);
+    let h: bool8 = blocks? rejected(ca, "/twice", true);
+    let i: bool8 = blocks? rejected(ca, "/br-chunk-extra", false);
+    transition {
+        !a -> 121,
+        !b -> 122,
+        !c -> 123,
+        !d -> 124,
+        !e -> 125,
+        !f -> 126,
+        !g -> 127,
+        !h -> 128,
+        !i -> 129,
+        _ -> blocks? buffered(ca)
+    }
+}
+
+// Independent seq fixtures exercise cursors across arbitrary read and
+// decoder boundaries. Validate every number, including split digits.
+machine line_numbers(
+    state: @mutable State,
+    bytes: @[u8],
+    i: u64
+)
+    reaches none
+    requires i <= bytes.length
+    terminates by bytes.length - i
+{
+    match i < bytes.length {
+        true -> {
+            let b: u8 = bytes[i];
+            match {
+                b == 10 -> {
+                    state.lines = state.lines +| 1;
+                    state.invalid = state.invalid || state.lines != state.current;
+                    state.current = 0;
+                },
+                b >= 48 && b <= 57 -> {
+                    state.current = (state.current *| 10) +| ((b - 48) as u64);
+                },
+                _ -> {
+                    state.invalid = true;
+                }
+            }
+        },
+        false -> {}
+    };
+    transition {
+        i >= bytes.length -> {},
+        _ -> line_numbers(state, bytes, i + 1)
+    }
+}
+
+machine numbers(
+    b: @[u8]
+) -> bool8 {
+    mutable s: State;
+    line_numbers(@mutable s, b, 0);
+    s.lines == 10000 && !s.invalid && s.current == 0
+}
+
+machine buffered(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable bytes: [u8; 48894];
+    let a: |fetch|::Response = blocks? |fetch|::get(@RAW[..], @RAW[..], "/br-split", ca, 5, @mutable bytes[..]);
+    let br: bool8 = numbers(@bytes[..]);
+    bytes[0] = 0;
+    let b: |fetch|::Response = blocks? |fetch|::get(@RAW[..], @RAW[..], "/z-split", ca, 5, @mutable bytes[..]);
+    let z: bool8 = numbers(@bytes[..]);
+    let c: |fetch|::Response = blocks? |fetch|::get(@RAW[..], @RAW[..], "/br", ca, 5, @mutable bytes[..]);
+    let d: |fetch|::Response = blocks? |fetch|::get(@RAW[..], @RAW[..], "/bad", ca, 5, @mutable bytes[..]);
+    let e: |fetch|::Response = blocks? |fetch|::get(@RAW[..], @RAW[..], "/z-split", ca, 5, @mutable bytes[..48893]);
+    transition {
+        a.outcome != |fetch|::OK || a.length != 48894 || !br -> 130,
+        b.outcome != |fetch|::OK || b.length != 48894 || !z -> 131,
+        c.outcome != |fetch|::LIMIT || c.length != 0 -> 132,
+        d.outcome != |fetch|::BAD_ENCODING || d.length != 0 -> 133,
+        e.outcome != |fetch|::LIMIT || e.length != 0 -> 134,
+        _ -> blocks? batches(ca)
+    }
+}
+
+machine path(
+    job: @mutable |fetch|::Job,
+    name: @[u8]
+) -> bool8 {
+    job.size = name.length;
+    |slice|::copy_bytes_range(name, @mutable job.path[..], 0, 0, name.length)
+}
+
+machine batches(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable jobs: [|fetch|::Job; 4];
+    let ready: bool8 = path(@mutable jobs[0], "/br-split") && path(@mutable jobs[1], "/z-split") && path(@mutable jobs[2], "/br") && path(
+        @mutable jobs[3],
+        "/raw-deflate"
+    );
+    let status: u8 = blocks? |fetch|::batch(@RAW[..], @RAW[..], ca, 5000, @mutable jobs[..]);
+    let br: bool8 = numbers(@jobs[0].bytes[..48894]);
+    let z: bool8 = numbers(@jobs[1].bytes[..48894]);
+    transition {
+        !ready || status != |fetch|::OK -> 140,
+        jobs[0].response.outcome != |fetch|::OK || jobs[0].response.length != 48894 || !br -> 141,
+        jobs[1].response.outcome != |fetch|::OK || jobs[1].response.length != 48894 || !z -> 142,
+        jobs[2].response.outcome != |fetch|::LIMIT || jobs[2].response.length != 0 -> 143,
+        jobs[3].response.outcome != |fetch|::BAD_ENCODING || jobs[3].response.length != 0 -> 144,
+        _ -> blocks? refusals(ca)
+    }
 }

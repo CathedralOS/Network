@@ -1,6 +1,6 @@
 // One context and cancellation token per batch. Drain all pending jobs before disposal.
 use {network_tls_guard}/guard.omg;
-use {omega}/language/core/collections/slice.omg;
+use decoding.omg;
 use headers.omg;
 use model.omg;
 use provider.omg;
@@ -10,7 +10,7 @@ data Pending {
     message: u64;
     stream: u64;
     queue: u64;
-    used: u64;
+    decoder: |decoding|::Decoder;
 }
 
 data Group {
@@ -121,9 +121,13 @@ machine begin(
         true -> |guard|::message(@method, @uri),
         false -> 0
     };
-    job.response.outcome = match message == 0 {
-        true -> |model|::REFUSED,
-        false -> {
+    job.response.outcome = match {
+        message == 0 -> |model|::REFUSED,
+        !|decoding|::negotiate(message) -> {
+            |provider|::unref(message);
+            |model|::UNAVAILABLE
+        },
+        _ -> {
             pending.message = message;
             pending.queue = |provider|::Async::queue();
             |provider|::Provider::flags(message, 2);
@@ -186,18 +190,29 @@ machine advance(
             let canceled: bool8 = |provider|::Async::cancelled(token) != 0;
             let outcome: u8 = match pending.stream == 0 {
                 true -> {
+                    mutable headers: |model|::Block;
                     pending.stream = |provider|::Async::finish_send(session, result, 0);
                     match {
                         pending.stream == 0 -> |model|::FAILED,
                         |provider|::Provider::certificate(pending.message) == 0 || |provider|::Provider::errors(pending.message) != 0 -> |model|::TRUST_FAILED,
-                        !|headers|::metadata(pending.message, @mutable job.response) -> |model|::LIMIT,
+                        !|headers|::metadata(pending.message, @mutable job.response) || !|headers|::collect(|provider|::Provider::headers(pending.message), @mutable headers) ->
+                            |model|::LIMIT,
                         _ -> {
                             job.connection = |provider|::Async::connection(pending.message);
-                            0
+                            let setup: u8 = |decoding|::configure_decode(
+                                @mutable pending.decoder,
+                                @headers,
+                                0,
+                                job.response.status == 204 || job.response.status == 304
+                            );
+                            match setup == |model|::OK {
+                                true -> 0,
+                                false -> setup
+                            }
                         }
                     }
                 },
-                false -> chunk(pending, job, result)
+                false -> |decoding|::consume(@mutable pending.decoder, |provider|::Async::finish_read(pending.stream, result, 0), @mutable job.bytes[..])
             };
             |provider|::unref(result);
             match !canceled && outcome == 0 {
@@ -211,9 +226,10 @@ machine advance(
                         false -> outcome
                     };
                     job.response.length = match job.response.outcome == |model|::OK {
-                        true -> pending.used,
+                        true -> pending.decoder.delivered,
                         false -> 0
                     };
+                    |decoding|::release_decoder(@pending.decoder);
                     |provider|::unref(pending.stream);
                     |provider|::unref(pending.message);
                     |provider|::Async::free_queue(pending.queue);
@@ -224,32 +240,4 @@ machine advance(
         }
     };
     more
-}
-
-machine chunk(
-    pending: @mutable Pending,
-    job: @mutable |model|::Job,
-    result: u64
-) -> u8 {
-    let bytes: u64 = |provider|::Async::finish_read(pending.stream, result, 0);
-    let status: u8 = match bytes == 0 {
-        true -> |model|::FAILED,
-        false -> {
-            mutable chunk_length: u64;
-            let data: u64 = |provider|::Async::data_pointer(bytes, @mutable chunk_length);
-            mutable scratch: [u8; 2048];
-            let ok: u8 = match {
-                chunk_length == 0 -> |model|::OK,
-                data == 0 || chunk_length > 2048 || |provider|::Provider::copy(@mutable scratch, data, chunk_length) == 0 -> |model|::FAILED,
-                !|slice|::copy_bytes_range(@scratch[..], @mutable job.bytes[..], 0, pending.used, chunk_length) -> |model|::LIMIT,
-                _ -> {
-                    pending.used = pending.used +| chunk_length;
-                    0
-                }
-            };
-            |provider|::Async::free_bytes(bytes);
-            ok
-        }
-    };
-    status
 }

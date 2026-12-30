@@ -19,7 +19,7 @@ establish a portable TLS implementation on Linux or a live trust store.
 
 | Caller | Provider and trust | Boundaries |
 | --- | --- | --- |
-| [HTTP exchange and batch](../hosted/http/) | libsoup 3, GIO TLS, host resolver, system roots or a replacement PEM database | Origin grant, ALPN, HTTP/1.1 and HTTP/2, decoded bodies. Batch uses a shared session and timer. Single exchange exposes normalized fields. |
+| [HTTP exchange and batch](../hosted/http/) | libsoup 3, GIO TLS and zlib, libbrotlidec, host resolver, system roots or a replacement PEM database | Origin grant, ALPN, HTTP/1.1 and HTTP/2, decoded bodies. Batch uses a shared session and timer. Single exchange exposes normalized fields. |
 | [HTTP/3](../hosted/http3/) | quiche 0.30.2 with BoringSSL, TLS 1.3 and an additional PEM bundle | Caller selects both IPv4 addresses. A fresh connection offers only h3. No retry on another transport. |
 | [WebSocket opening](../clients/websocket/) | [Cryptography](https://github.com/CathedralOS/Cryptography/tree/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07/openssl) computes the opening challenge through EVP | The challenge checks protocol participation. It does not authenticate a server. The raw echo fixture has no TLS. |
 

@@ -11,18 +11,19 @@ from the caller to its cleanup.
   Each pending completion must be finished before its queue is freed.
 - `stream` brackets consumer calls with start and end in
   [transfer.omg](streaming/transfer.omg). Follow
-  [operation.omg](streaming/operation.omg) for deadlines and completion,
-  or [decoding.omg](streaming/decoding.omg) for framing and gzip.
+  [operation.omg](streaming/operation.omg) for deadlines and completion.
+
+All three paths use [decoding.omg](decoding.omg) for framing and decoding.
 
 [provider.omg](provider.omg) holds the native contracts and callbacks
 bound by [build.omg](build.omg). Disposal drains outstanding close work
 before releasing a private context.
 
 This optional Omega package delegates HTTP/1.1, HTTP/2, HPACK, ALPN,
-TLS and content decoding to libsoup 3 and GIO. It deliberately stays
+TLS and content decoding to libsoup 3, GIO and libbrotlidec. It stays
 outside the portable wire packages. Install libsoup 3.6, glib-networking,
-the system CA bundle and glibc. Keep those libraries updated. Native
-bindings and dynamically loaded GIO modules run with process privileges.
+libbrotlidec.so.1, the system CA bundle and glibc. Keep these libraries
+updated. Native bindings and dynamically loaded GIO modules run with process privileges.
 The caller trusts the host, environment, resolver and TLS implementation.
 See [the application build](../../tests/https/build.omg) for the explicit
 network, filesystem and foreign execution services.
@@ -49,12 +50,49 @@ path, an I/O timeout in seconds (1–300) and a mutable body slice.
   GTlsProtocolVersion. REFUSED is a local argument or grant error. FAILED
   includes connection and handshake failures. TRUST_FAILED indicates a
   trust-store or post-handshake check failed. LIMIT includes overflow
-  after decoding. UNAVAILABLE indicates message or session creation failure.
+  after decoding. UNAVAILABLE includes provider setup failures.
 
-One blocking session per GET, with a 16 KiB read window and an exact-fit EOF
+One blocking session per GET, with a 2 KiB read window and an exact-fit EOF
 probe. The timeout covers provider socket I/O, not total request duration.
 This profile has no pool, cancellation, streaming consumer callback, browser
 cache or CORS policy. Bound and supervise it externally for trusted fixture use.
+
+## Shared response decoding
+
+All entry points in this package request gzip, deflate and br. They
+disable libsoup's automatic content decoder to avoid handing a consumer
+raw bytes when a declared coding fails. The same private Decoder drives
+synchronous GET, CORS and navigation exchange, CONNECT, concurrent jobs
+and typed streaming. It accepts no Content-Encoding header or a single
+header naming one supported coding. Bodyless 204 and 304 responses skip
+decoder initialization because their fields can describe a representation
+without a payload.
+
+| Coding | Provider and accepted input |
+| --- | --- |
+| gzip | GIO with a single complete gzip member |
+| deflate | GIO with the RFC 1950 zlib wrapper around DEFLATE |
+| br | libbrotlidec with the standard Brotli window limit |
+
+Treat BAD_ENCODING as a terminal failure. Examples include repeated
+headers, stacked or unsupported codings, raw DEFLATE, decoder errors,
+truncation and trailing data after completion. Brotli does not carry a
+payload checksum. Decoding alone cannot guarantee data integrity.
+
+Each decoder reads at most 2048 encoded bytes per operation and drains
+pending output before requesting more. Brotli retains a provider-owned
+GBytes and one native 2048-byte output window. Each consumer slice is
+copied out before the provider advances. Release the decoder and buffers
+on completion, refusal, cancellation or timeout. Providers allocate
+additional history and workspace. In particular a standard Brotli window
+can approach 16 MiB per active job.
+
+Buffered calls and batch jobs cap encoded data at 64 MiB per response.
+Decoded data must fit the caller's buffer and the 256 MiB ceiling.
+Batch jobs retain the smaller 64 KiB per-job output budget. Only OK
+publishes a buffered length. Raw fields describe the encoded message.
+Never interpret its Content-Length as the decoded size. See the
+[streaming contract](#streaming-a-response) for caller-set limits.
 
 ## Independent peers
 
@@ -230,11 +268,8 @@ Keep it behind a trusted caller that handles those decisions.
   that slice reaches the consumer. A read can inspect up to 2048 excess
   bytes. The 16 KiB, 64-field Block budget and provider buffers are
   separate. Total memory in native libraries depends on those libraries.
-- The service requests gzip, disables libsoup's automatic decoder and
-  drives GIO's gzip converter with bounded input and output buffers.
-  It accepts an unencoded body or one complete gzip member. Unknown
-  coding, truncated or corrupt gzip and trailing member bytes yield
-  BAD_ENCODING. The Block retains original response fields including
+- The [shared decoder](#shared-response-decoding) handles the body.
+  The Block retains original response fields including
   encoded Content-Length. The service checks a declared length against
   encoded bytes except for bodyless 204 and 304 responses.
 - HTTP/1.1 chunk framing and HTTP/2 are handled by libsoup. A short
@@ -254,13 +289,16 @@ Keep it behind a trusted caller that handles those decisions.
 ### Independent peers
 
 Run `make -f tests/streaming/Makefile` with nginx including WebDAV,
-nghttpd, OpenSSL 3 and gzip on PATH. The fixture uses temporary keys
+nghttpd, OpenSSL 3, gzip, brotli and pigz on PATH. The fixture uses temporary keys
 and loopback ports 30670–30673. It checks JSON POST and binary PUT
 against an echo and saved file, compares nginx's exact request log,
 and checks redirect handling and local method, size and grant refusals.
-It exercises HTTP/2, chunked transfer, gzip split across reads, expansion
-limits, invalid content, both consumer cancellation points and all three
-timeout outcomes. No public address or persistent trust change is needed.
+It exercises HTTP/2, chunked transfer, all three codings split across
+reads, expansion limits, invalid content, both consumer cancellation
+points and all three timeout outcomes. Independent encoders compress
+synthetic zeroes and a 10,000-line sequence. Streaming, buffered and batch
+consumers check the sequence across arbitrary output boundaries. No
+public address or persistent trust change is needed.
 
 ## TLS session isolation
 
