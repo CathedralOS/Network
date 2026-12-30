@@ -66,6 +66,9 @@ Use trusted dependencies. Do not substitute a live public peer.
   expired certificates and concurrent streams on IPv4 and IPv6.
 - [STUN](../clients/stun/) uses coturn with authenticated services disabled,
   bound only to the two loopback addresses. Run `make -f tests/stun/Makefile`.
+- [DNS over TLS](../hosted/dot/) exercises IPv4 and IPv6 with Unbound
+  and OpenSSL. Use `make -f tests/dot/Makefile trace` with strace for
+  the TCP closure counts and absence of datagram sockets.
 - [Routed HTTPS](../hosted/routed_https/) requires the Linux poll and
   clock compiler fixes. Stock Omega b74e4359 passed with Unbound, nginx,
   OpenSSL and IPv6 loopback.

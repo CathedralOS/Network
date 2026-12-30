@@ -40,4 +40,5 @@ The driver flushes its local shutdown alert after OK and returns a terminal
 status. Any result other than OK invalidates provisional decoder output.
 
 Run the [routed HTTPS lab](../../tests/routed_https/) for the negotiated
-HTTP profile, independent peers and socket lifetime checks.
+HTTP profile and the [DoT lab](../../tests/dot/) for the DNS profile.
+Both support independent peers and socket lifetime checks.
