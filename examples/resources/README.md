@@ -37,13 +37,15 @@ application enforces the origin. The provider enforces the peer address
 and port. The guest runs cleartext HTTP only, with fixed test TCP initial
 sequences and no upstream resolver.
 
-## Replay the four captures
+## Replay the captures
 
 ```bash
 make inspect
 make -f examples/resources/peer.mk replay
 ```
 
+Replay covers the four baseline runs below and two timing cases,
+[a delayed ACK](delayed-4.pcap) and [a repeated SYN+ACK](retry-6.pcap).
 [The checks](peer.mk) examine DNS, addresses, TCP checksums, short writes
 and connection closure. The inspector reconstructs exact requests and
 response objects in the completed flows. In the cancelled flow it
@@ -77,6 +79,13 @@ Each command prints a new work directory. Under `build/network-guest/`
 look for `build.txt`, `resources.log`, `encoded.log` and both PCAPs.
 Each per-mode directory contains the server access log, interface and
 route snapshots, inspector results, TShark output and `observed.costs`.
+
+## Waiting for work
+
+The current [provider](provider.omg) waits for a client message or a
+timer after an idle turn. The [comparison guide](waiting.md) explains
+how to measure CPU use, latency, and progress on both channels.
+[Raw timings](timing.tsv) cover 32 guest runs.
 
 ## Recorded runs
 
@@ -118,8 +127,9 @@ Stack frames, runtime storage, page tables and the kernel's VirtIO pool
 are outside those sizes. All three sampled resource charges were zero
 for all roles at return. They do not measure peak usage.
 
-The provider polled the device and both channels and spent most of its
-elapsed time on CPU, including while nginx was rate-limiting the asset.
+In these baseline runs the provider polled the device and both channels.
+It spent most of its elapsed time on CPU, including while nginx was
+rate-limiting the asset.
 The four samples illustrate that cost. They were collected on a shared
 host with both IP families running concurrently. Use repeated runs under
 controlled load for performance comparisons.

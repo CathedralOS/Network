@@ -35,11 +35,11 @@ define check_capture
 	    NR==3 {if ($$6!=2 || $$2!=question || (family==4 ? $$3!=167772674 : $$4!="2306139568115613696" || $$5!=2)) bad=1}
 	    END {exit bad || NR!=3}
 	' "$$out.dns"
-	inspect --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.seq,tcp.ack,tcp.checksum_status,tcp.payload --where tcp >"$$out.tcp"
+	inspect --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.seq,tcp.ack,tcp.checksum_status,tcp.payload,tcp.checksum,tcp.header_length,tcp.window,tcp.options.mss,tcp.options.sack_permitted --where tcp >"$$out.tcp"
 	inspect --tsv tcp.src_port --where \
 	    "tcp && !((ipv$$family.src==$$guest && ipv$$family.dst==$$peer) || (ipv$$family.src==$$peer && ipv$$family.dst==$$guest))" >"$$out.other"
 	test "$$(wc -l <"$$out.other")" = 1
-	awk -F '\t' -v mode="$$mode" -v manifest="$$(request /manifest keep | hex)" \
+	awk -F '\t' -v retries="$$out.retries" -v mode="$$mode" -v manifest="$$(request /manifest keep | hex)" \
 	    -v body="$$(printf 'http://omega.invalid:18184/theme.css' | hex)" \
 	    -v encoding="$$(printf '\r\nContent-Encoding: gzip\r\n' | hex)" '
 	    NR==1 {next}
@@ -49,16 +49,28 @@ define check_capture
 	        if ($$7!=2 || int($$4/4)%2 || (client!=41910 && client!=41911) || (outgoing ? $$3 : $$2)!=18184) bad=1
 	        bytes=length($$8)/2
 	        if ($$4==2) {
-	            if (!outgoing || syn[client]) bad=1
+	            if (!outgoing || syn[client] || bytes || $$6!=0) bad=1
+	            expected[client]=($$5+1)%4294967296
 	            syn[client]=$$1
 	            next
 	        }
 	        if ($$4==18) {
-	            if (outgoing || !syn[client] || accepted[client]) bad=1
+	            # A busy receive queue can delay the guest ACK. Keep the
+	            # first server ISN. Before any further progress only a
+	            # matching checksum, window, options and sequence can repeat.
+	            signature=substr($$0,length($$1)+1)
+	            if (outgoing || !syn[client] || advanced[client] || bytes || $$6!=expected[client]) bad=1
+	            if (accepted[client]) {
+	                if (answer[client]!=signature) bad=1
+	                repeated[client]++
+	                next
+	            }
+	            answer[client]=signature
 	            accepted[client]=$$1
 	            start[client]=($$5+1)%4294967296
 	            next
 	        }
+	        advanced[client]=1
 	        if (!accepted[client] || (outgoing && bytes>32)) bad=1
 	        if (bytes && !outgoing && !response[client]) response[client]=$$1
 	        if ($$4%2) {
@@ -84,7 +96,10 @@ define check_capture
 	        if (mode=="encoded") {
 	            if (fin[41911] || ended[41911] || sent!=manifest || !index(reply,encoding) || substr(reply,length(reply)-length(body)+1)!=body) bad=1
 	        } else if (!closed[41911]) bad=1
-	        if (!bad) print syn[41910],syn[41911]
+	        if (!bad) {
+	            print syn[41910],syn[41911]
+	            print repeated[41910]+0,repeated[41911]+0 >retries
+	        }
 	        exit bad
 	    }' "$$out.tcp" >"$$out.syn"
 	read -r asset page <"$$out.syn"
@@ -151,10 +166,19 @@ verify:
 
 replay:
 	@tool=build/inspect/inspect
+	replay() {
+	    family="$$1"
+	    mode="$$2"
+	    capture="examples/resources/$$3.pcap"
+	    out="build/$$3"
+	    $(check_capture)
+	}
 	for family in 4 6; do
 	    for mode in resources encoded; do
-	        capture="examples/resources/$$mode-$$family.pcap"
-	        out="build/$$mode-$$family"
-	        $(check_capture)
+	        replay "$$family" "$$mode" "$$mode-$$family"
 	    done
 	done
+	replay 4 resources delayed-4
+	# In this refusal the Linux peer repeated SYN+ACK before data.
+	replay 6 encoded retry-6
+	test "$$(cat build/retry-6.retries)" = '0 1'

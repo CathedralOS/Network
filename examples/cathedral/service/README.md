@@ -21,7 +21,10 @@ for two application tasks plus one provider. It calls the selected
 uses that launch to connect two [stream clients](../../../integrations/cathedral/streams/)
 to separate Linux peers through the same device owner.
 The [resource guest](../../resources/) uses the same launch for two
-HTTP sessions with independent budgets.
+HTTP sessions with independent budgets. It enables [idle waits](idle.omg)
+for the address exchange, DNS and the HTTP provider. See the
+[packet and CPU measurements](../../resources/waiting.md) for the
+polling interval and tradeoffs. The other guests keep polling.
 
 The [sharing profile](../../sharing/) starts a third task.
 It can cancel a bounded [EventSource subscription](../../sharing/control/subscription.omg)

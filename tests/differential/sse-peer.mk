@@ -70,6 +70,7 @@ verify:
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.id=second && sse.data=left\x0aright' | jq -es 'length==2 and .[0]["sse.number"]==2 and (.[0]|has("sse.data")|not)'
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.data=Started || sse.data=incomplete' | jq -es 'length==1 and .[0].selected==0'
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --tsv tcp.stream,sse.number,sse.event,sse.id,sse.data_length,sse.retry_ms | tail -n+2 | cut -f2- | cmp - <(printf '0\t1\tprogress\tfirst\t7\t150\n0\t2\tmessage\tsecond\t10\t150\n1\t1\tcomplete\tfinal\t7\t\n')
+	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.id endswith "ond" && sse.event startswith "mess"' | jq -es 'length==2 and .[0]["sse.number"]==2 and .[1].selected==1'
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.id=second && sse.event=message && sse.data_length>=10' | jq -es 'length==2 and .[0]["sse.number"]==2 and .[1].selected==1'
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --where 'sse.id=Second || sse.event=Progress' | jq -es 'length==1 and .[0].selected==0'
 	timeout 10 $(INSPECT) "$(DIR)/peer.pcap" --decode sse 18181 --values sse.data_length | jq -es '.[0].value=="7" and .[0].occurrences==2 and .[1].value=="10" and .[1].occurrences==1'

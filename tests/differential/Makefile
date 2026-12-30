@@ -353,4 +353,5 @@ tcp-windows:
 	jq -es 'length==170 and .[68].bytes_in_flight==2048 and .[69].zero_window and .[71].zero_window and .[73].window_update' $(D)/stalled.jsonl
 
 include tests/differential/mdns.mk
+include tests/differential/edns.mk
 compare: mdns
