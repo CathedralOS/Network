@@ -99,6 +99,8 @@ latency-groups: latency udp-latency
 	# Cross-check arithmetic with TShark's independently paired observations.
 	timeout 10 $(TSHARK) -n -r tests/differential/joins.pcap -Y 'dns.flags.response == 1' -T fields -e dns.qry.type -e dns.time | \
 	  awk -F '\t' '$$2=="" {missing[$$1]++;next} {count[$$1]++;total[$$1]+=$$2} END{for (key in count) printf "%s\t%d\t%d\t%.9f\n",key,count[key],missing[key],total[key]/count[key]}' | sort >$(D)/udp-by-type
+	# The renderer accepts 127 decimal places. Check all digits of 17 ms / 3.
+	timeout 10 $(INSPECT) tests/differential/joins.pcap --dns --latency --by frame.interface | jq -es '.[0].samples==3 and .[0].missing==1 and .[0].mean==("0.005"+("6"*124))'
 	ulimit -s 3072; timeout 10 $(INSPECT) tests/differential/joins.pcap --dns --latency --by dns.qtype >$(D)/udp-groups
 	jq -r 'select(.kind=="latency_group") | [.value,.samples,.missing,.mean] | @tsv' $(D)/udp-groups | sort | diff -u $(D)/udp-by-type -
 	jq -es '.[0].low_packet==7 and .[0].high_packet==2 and .[2].groups==2 and .[2].field=="dns.qtype" and .[-2].samples==3' $(D)/udp-groups
