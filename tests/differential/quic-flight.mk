@@ -3,6 +3,7 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
 INSPECT ?= build/inspect/inspect
+OMEGA ?= omega
 TSHARK ?= tshark
 EDITCAP ?= editcap
 D ?= build/differential
@@ -12,7 +13,13 @@ check:
 	dir=$(D)/quic-flight
 	mkdir -p "$$dir"
 	gzip -dc tests/differential/quic-flight.pcap.gz >"$$dir/doq"
+	timeout 120 $(OMEGA) build --build-dir "$$dir/routes" tests/differential/quic_routes/build.omg </dev/null
 	ulimit -s 4096
+	timeout 15 $(TSHARK) -n --disable-protocol quic -r "$$dir/doq" -T fields -e frame.number -e frame.time_epoch \
+	  -e udp.stream -e udp.srcport -e udp.dstport -e udp.payload |
+	  LC_ALL=C awk -v routes=1 -f tests/differential/quic-flight.awk |
+	  timeout 10 "$$dir/routes/quic_routes"
+	echo 'QUIC destination spans and packet boundaries matched 87 DoQ datagrams'
 	columns=udp.stream,flow.first,quic.long.index,quic.long.offset,quic.long.version,quic.long.kind,quic.long.wire_length,quic.long.dcil,quic.long.scil,quic.long.client,quic.connection.number,quic.initial_in,quic.response_in,quic.handshake_in,quic.time_ticks,quic.handshake_time_ticks
 	sample=tests/differential/quic.pcap
 	for port in 443 18853 18854 18855; do

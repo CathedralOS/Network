@@ -14,13 +14,13 @@ function integer(offset, first, result, octet) {
     for (octet=1;octet<width;octet++) result=256*result+byte(offset+octet)
     return result
 }
-$4==port || $5==port {
+routes || $4==port || $5==port {
     split($2,stamp,".")
     if (!epoch) epoch=stamp[1]
     now=(stamp[1]-epoch)*1000000+substr(stamp[2]"000000",1,6)
     frame=$1
     stream=$3
-    client=($5==port)
+    client=routes ? ($5>=18853 && $5<=18855) : ($5==port)
     if (!(stream in start)) start[stream]=frame
     data=tolower($6)
     gsub(/:/,"",data)
@@ -47,6 +47,11 @@ $4==port || $5==port {
         stop=cursor+width+size
         if (stop>end || stop<=base) exit 1
 
+        if (routes) {
+            if (ordinal==1) { route_id=destination; route_width=dcil }
+            else if (destination!=route_id || dcil!=route_width) exit 1
+            continue
+        }
         key=stream SUBSEP version SUBSEP (client?source:destination)
         if (!(key in connection)) {
             if (!client || kind!=1) exit 1
@@ -69,5 +74,14 @@ $4==port || $5==port {
         if (!client && !response[key]) { response[key]=frame; first=now-clock[key] }
         if (!client && kind==3 && !handshake[key]) { handshake[key]=frame; hello=now-clock[key] }
         print frame, stream, start[stream], ordinal, base, numeric, kind, stop-base, dcil, scil, client, connection[key], initial[key], response[key], handshake[key], first, hello
+    }
+    if (routes) {
+        # The isolated clients use 16 bytes. The server issues 18.
+        tail_size=(base<end && substr(data,2*base+1)~/^0+$/ ? end-base : 0)
+        short_header=(base<end && !tail_size)
+        if (!ordinal) route_width=(client?18:16)
+        if (ordinal && short_header && substr(data,2*base+3,2*route_width)!=route_id) exit 1
+        printf "%c%c%c%c%c%c%c%c",int(end/256),end%256,route_width,(ordinal?6:1),ordinal+short_header,short_header,int(tail_size/256),tail_size%256
+        for (position=0;position<end;position++) printf "%c",byte(position)
     }
 }
