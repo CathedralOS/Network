@@ -31,7 +31,9 @@ When a parser rejects a message, identify the layer that stopped.
   the catalog. [Replay the independent peer](../../../tests/differential/ws-peer.mk)
   with `make -f tests/differential/Makefile websocket-messages`.
 - [MQTT tests](mqtt.omg) check PUBLISH spans, empty and binary payloads,
-  refused sessions and a trailing packet after DISCONNECT.
+  refused sessions and a trailing packet after DISCONNECT. Exchange
+  tests reuse an ID across simultaneous publishers, complete QoS 2 in
+  stages and exercise repeated or disputed IDs and the queue bound.
   [Mosquitto replay](../../../tests/differential/mqtt-peer.mk) covers
   multi-segment publications and explicit topic output.
 - [DNS tracking](../dns_timeline.omg) can lose reply history after a

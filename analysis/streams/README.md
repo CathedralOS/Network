@@ -25,7 +25,7 @@ decoder requires a client role, it assumes A.
 | HTTP/1.1 | [Request and response pairing](web.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
 | HTTP/2 | [Frame and header block assembly](h2_timeline.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
 | DNS | [Length-prefixed messages and reply tracking](dns_timeline.omg) | [Reordering and ambiguous replies](tests/dns.omg) |
-| MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg), [publication ranges](mqtt_messages.omg) | [Version refusal and partial packets](tests/mqtt.omg) |
+| MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg), [publication ranges](mqtt_messages.omg), [reply tracking](mqtt_exchanges.omg) | [Version refusal and partial packets](tests/mqtt.omg) |
 | WebSocket | [HTTP upgrade and frame state](ws_timeline.omg), [message catalog](ws_messages.omg) | [Early data and fragmented messages](tests/websocket.omg) |
 | Server-sent events | [GET, response headers and incremental dispatch](sse.omg) | [ID persistence, split chunks and EOF](tests/sse.omg) |
 
@@ -307,6 +307,30 @@ uses two slots for simultaneous partial packets and reports `limit`
 on exhaustion. An empty sample slice suppresses topic copying. To request
 the full first topic or filter use a 65535-byte buffer and read exactly
 the event's `topic` bytes. Treat scratch and sample storage as sensitive.
+
+### MQTT replies and clocks
+
+Create one [exchange queue](mqtt_exchanges.omg) per TCP conversation.
+Call `observe` once for every ready control event in completion order,
+before filtering. Supply the completing packet number, time availability
+and exact interface ticks. Mark `queue.lost` after a TCP gap, reset,
+overlap or framing error. Reusing a queue across connections can
+associate unrelated packet IDs.
+
+A matched finding retains both the initial request and previous control.
+Each origin includes its packet and sender-local control number. A QoS 2
+PUBCOMP links back to PUBREL and the opening PUBLISH. Match numbered
+packets by the initiating direction and packet ID. Independent
+publishers can both use the same number. An unnumbered CONNECT or
+PINGREQ uses the expected response type. QoS 0 has no reply.
+
+The queue keeps up to 16 outstanding or disputed keys. A completed
+exchange releases its key immediately. Overlapping requests, a DUP
+publication or an unexpected stage on a retained key prevents further
+matching for that key. An unsolicited reply without a key is unmatched.
+Capacity refusal marks the queue lost and reports `exhausted` once.
+[The CLI](../../tools/inspect/guides/events.md#match-mqtt-replies)
+reports measured intervals and the corresponding uncertainty.
 
 ## Complete MQTT 3.1.1 records
 
