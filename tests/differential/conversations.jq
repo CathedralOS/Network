@@ -19,13 +19,13 @@ def side($addr):
            truncated:([.[]|select(.captured < .original)]|length)};
 def expected:
   (map(.ticks)|min) as $lo | (map(.ticks)|max) as $hi |
-  {first:.[0].packet,last:.[-1].packet,a:side(.[0].src),b:side(.[0].dst),
+  {stream:.[0].stream,first:.[0].packet,last:.[-1].packet,a:side(.[0].src),b:side(.[0].dst),
    timed_packets:length,untimed_packets:0,
    time:{resolution:6, offset_seconds:"0", earliest_ticks:($lo|tostring),latest_ticks:($hi|tostring),
          span_ticks:(($hi-$lo)|tostring),regressions:0},
    rtt:([.[].rtt | select(.!=null) | tostring] | first)};
 def observed:
-  {first,last,a:(.a|del(.ip_high,.payload)),b:(.b|del(.ip_high,.payload)),
+  {stream,first,last,a:(.a|del(.ip_high,.payload)),b:(.b|del(.ip_high,.payload)),
    timed_packets,untimed_packets,time,rtt:.tcp.initial_rtt_ticks};
 
 frames as $groups |

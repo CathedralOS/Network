@@ -94,6 +94,34 @@ Each direction retains up to 4096 bytes of [TCP evidence](../../analysis/tcp/). 
 
 **`--hex` exposes payload data.** Only use it on captures authorized for payload inspection. It adds lower-case hexadecimal data to observed spans and a second `alternative` string to disputed spans. Neither is present on a gap. See [expected output](fixtures/follow.jsonl) for the synthetic example.
 
+## Select packets by conversation
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/application.pcap --conversations
+build/inspect/inspect tools/inspect/fixtures/application.pcap --tsv tcp.src_port --where 'tcp.stream=1 && flow.reverse=true'
+build/inspect/inspect tools/inspect/fixtures/application.pcap --capture --where 'flow.first=9' >build/tls.pcap
+```
+
+Use the row's `first` with `flow.first` or `--follow`. Use its `stream` with
+`tcp.stream` or `udp.stream`, depending on the transport. The example
+selects packets 10 and 14 from B, then exports all six frames of the same
+conversation. Direction follows the first sender. `flow.reverse=false`
+selects A to B. Bare `flow.reverse` matches both tracked directions.
+
+The [filter index](views/selection.omg) numbers TCP and UDP independently
+from zero in file order before packet selection. It uses the same
+[identity rules](../../analysis/conversations/) as unfiltered listing.
+Changing the capture, for example by exporting a subset, can renumber
+streams. A filter using these keys allocates an additional 4096-entry
+index only during the input scan. Untracked frames lack all four keys.
+The CLI rejects these keys for `--reassemble`, which emits reconstructed
+datagrams without a corresponding original transport observation.
+
+If that index fills, the inspector continues matching retained flows.
+It excludes every packet of an omitted flow even for negated expressions,
+reports the omission on standard error and exits 4 after writing retained
+results. Treat such output, including `--capture`, as incomplete.
+
 ## HTTP response objects
 
 List a closed HTTP/1.1 conversation and extract the second response.

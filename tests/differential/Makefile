@@ -89,6 +89,19 @@ compare:
 	  jq -es --slurpfile filtered "$$capture.match" --slurpfile reference "$$capture.streams" -f $(SRC)/conversations.jq "$$capture.flows"; \
 	done
 	timeout 10 $(INSPECT) $(D)/export.pcap --conversations --where 'udp' | jq -es 'length == 1 and .[0].conversations==0 and .[0].tracked_conversations==1'
+	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/application.pcap -Y 'tcp.stream == 1 && tcp.srcport == 443' -T fields -e frame.number -e tcp.srcport >$(D)/tcp-stream.reference
+	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --tsv tcp.src_port --where 'tcp.stream=1 && flow.first=9 && flow.reverse=true' >$(D)/tcp-stream.actual
+	tail -n +2 $(D)/tcp-stream.actual | diff -u $(D)/tcp-stream.reference -
+	test "$$(wc -l <$(D)/tcp-stream.reference)" = 2
+	timeout 10 $(TSHARK) -n -r $(D)/stun.pcap -Y 'udp.stream >= 1' -T fields -e frame.number -e udp.srcport >$(D)/udp-stream.reference
+	timeout 10 $(INSPECT) $(D)/stun.pcap --tsv udp.src_port --where 'udp.stream>=1 && flow.reverse=false && !tcp.stream' >$(D)/udp-stream.actual
+	tail -n +2 $(D)/udp-stream.actual | diff -u $(D)/udp-stream.reference -
+	test "$$(wc -l <$(D)/udp-stream.reference)" = 2
+	timeout 10 $(INSPECT) $(D)/dns.pcapng --capture --where 'udp.stream=0 && flow.reverse=true' | cmp - $(D)/dns.pcapng.selected
+	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --capture --where 'tcp.stream=1' >$(D)/tcp-stream.pcap
+	timeout 10 $(TSHARK) -n -r $(D)/tcp-stream.pcap -T fields -e frame.time_epoch -e frame.len -e tcp.seq_raw -e tcp.srcport >$(D)/stream-frames.actual
+	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/application.pcap -Y 'tcp.stream==1' -T fields -e frame.time_epoch -e frame.len -e tcp.seq_raw -e tcp.srcport | diff -u $(D)/stream-frames.actual -
+	test "$$(wc -l <$(D)/stream-frames.actual)" = 6
 	timeout 10 $(INSPECT) $(D)/tcp.pcap --follow 1 --hex >$(D)/follow.jsonl
 	timeout 10 $(TSHARK) -n -r $(D)/tcp.pcap -T json -e frame.number -e tcp.stream -e frame.len -e frame.cap_len -e tcp.len -e tcp.seq_raw -e tcp.payload -e tcp.srcport >$(D)/follow.tshark
 	jq -ne --slurpfile observed $(D)/follow.jsonl --slurpfile reference $(D)/follow.tshark -f $(SRC)/follow.jq
