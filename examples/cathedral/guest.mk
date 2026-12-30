@@ -101,11 +101,11 @@ package smoke tap:
 	        else command -v iptables >/dev/null
 	        fi
 	    fi
-	    if test "$(DNS_TCP)" = 1; then
+	    if test "$(DNS_TCP)" = 1 || test "$(SERVICE)" = 1; then
 	        export SOCAT="$${SOCAT:-socat}"
 	        command -v "$$SOCAT" >/dev/null
 	    fi
-	    export ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
+	    export REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
 	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)" UPLOAD="$(UPLOAD)"
 	fi
 	if test "$@" != package; then
@@ -178,7 +178,7 @@ package smoke tap:
 	} >"$$dir/build.txt"
 	find source/distribution/lab/network/Network -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >"$$dir/staged.sha256"
 	{
-	    if test "$(GUEST)" = sharing || test -n "$(filter streams resources gallery,$(GUEST))"; then
+	    if test "$(SERVICE)" = 0 && { test "$(GUEST)" = sharing || test -n "$(filter streams resources gallery,$(GUEST))"; }; then
 	        cat "$$NETWORK/examples/sharing/bundle.env"
 	        printf 'CATHEDRAL_LAUNCH_1_ELF=%s\n' "$$image_file"
 	    else cat "$$NETWORK/examples/cathedral/bundle.env"

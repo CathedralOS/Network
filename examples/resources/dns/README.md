@@ -6,7 +6,9 @@ DNS question on its existing Cathedral channel. Only the trusted
 [provider](../service/provider.omg) may select `run_with_dns_tcp`.
 The default `run` leaves TCP fallback disabled. For fresh sessions
 under the same DNS permission, see the separate [answer lifetime
-profile](renewal.md). Select only one of `DNS_TCP=1` and `DNS_TTL=1`.
+profile](renewal.md). The [application resolver](dispatch/) checks
+the same question on connected UDP and TCP sockets before requesting a
+single asset. Use only one resource profile at a time.
 
 ## Follow a request
 

@@ -1,6 +1,7 @@
 // One endpoint belongs to one authenticated channel and one socket owner.
 // Its policy and the next TCP initial sequence come from the provider.
 use wire.omg;
+use exchange.omg;
 use {runtime}/kernel.omg;
 use {runtime}/ipc/main.omg as ipc;
 use {broker}/binding.omg;
@@ -65,6 +66,7 @@ public data Endpoint {
     requests: u64;
     dropped: u64;
     rejected: u64;
+    denied: u64;
     pending: Pending;
     deferred: u64;
     resumed: u64;
@@ -390,13 +392,36 @@ public machine execute(
     now: u64
 ) -> bool8 {
     let command: |wire|::Command = |wire|::parse(page, endpoint.number +| 1);
+    command_result(endpoint, table, service, flow, page, command, true, now)
+}
+
+// A valid but unapproved request gets an explicit Denied reply. Keep
+// this flow available for CLOSE, without ever touching the socket on
+// a later page. Malformed and stale commands still get no reply.
+machine command_result(
+    endpoint: @mutable Endpoint,
+    table: @|broker|::Broker,
+    service: @mutable |model|::Service,
+    flow: u64,
+    page: @mutable |channel|::Message,
+    command: |wire|::Command,
+    allowed: bool8,
+    now: u64
+) -> bool8 {
     let permitted: bool8 = authorized(endpoint, table, now) && flow != 0 && flow == endpoint.flow && flow == endpoint.bound.flow && |binding|::active(
         table,
         @endpoint.bound
     );
     let compatible: bool8 = command.action == |wire|::READY || endpoint.datagrams == |wire|::datagram(command);
-    let accepted: bool8 = match permitted && compatible && endpoint.pending.flow == 0 && command.action != 0 && endpoint.number < 0xffffffff {
-        true -> {
+    let current: bool8 = permitted && compatible && endpoint.pending.flow == 0 && command.action != 0 && endpoint.number < 0xffffffff;
+    let accepted: bool8 = match {
+        current && (!allowed || endpoint.denied != 0) -> {
+            endpoint.number = command.number;
+            endpoint.requests = endpoint.requests +| 1;
+            endpoint.denied = endpoint.denied +| 1;
+            |wire|::reply(page, command, |model|::Result { status: |model|::Status::Denied,.. })
+        },
+        current -> {
             endpoint.number = command.number;
             endpoint.requests = endpoint.requests +| 1;
             match command.action == |wire|::READY && endpoint.listener.generation != 0 && (endpoint.opened.status in |model|::Status::WouldBlock) {
@@ -422,7 +447,7 @@ public machine execute(
                 false -> |wire|::reply(page, command, result)
             }
         },
-        false -> {
+        _ -> {
             endpoint.rejected = endpoint.rejected +| 1;
             page.size = 0;
             false
@@ -488,7 +513,10 @@ public machine step(
     blocks?
 {
     mutable unused: |frame|::Frame;
-    blocks? turn(gate, endpoint, table, service, sequence, tick, now, false, @mutable unused)
+    mutable progress: |exchange|::Progress;
+    let request: [u8; 1];
+    mutable response: [u8; 1];
+    blocks? turn(gate, endpoint, table, service, sequence, tick, now, false, @mutable unused, @mutable progress, @request[..0], @mutable response[..0])
 }
 
 // Consume the returned frame at most once on the permitted interface
@@ -506,7 +534,42 @@ public machine step_with_reset(
 ) -> bool8
     blocks?
 {
-    blocks? turn(gate, endpoint, table, service, sequence, tick, now, true, out)
+    mutable progress: |exchange|::Progress;
+    let request: [u8; 1];
+    mutable response: [u8; 1];
+    blocks? turn(gate, endpoint, table, service, sequence, tick, now, true, out, @mutable progress, @request[..0], @mutable response[..0])
+}
+
+// For one provider-approved request and one bounded reply. Supply a
+// fresh progress record at admission, the same nonempty request and
+// the same response storage on every turn. Discard the transcript on
+// any failure. Only use the received prefix after a successful CLOSE.
+// An unapproved page latches endpoint.denied for this endpoint even
+// if a later page contains approved bytes. Never use a denied reply to
+// authorize another service. Submit any final TCP reset once as for
+// step_with_reset.
+public machine step_checked(
+    gate: @|kernel|::Gate,
+    endpoint: @mutable Endpoint,
+    table: @mutable |broker|::Broker,
+    service: @mutable |model|::Service,
+    sequence: u32,
+    tick: u64,
+    now: u64,
+    progress: @mutable |exchange|::Progress,
+    request: @[u8],
+    response: @mutable [u8],
+    out: @mutable |frame|::Frame
+) -> bool8
+    blocks?
+{
+    out.size = 0;
+    let valid: bool8 = endpoint.permit.connections == 1 && request.length > 0 && response.length > 0;
+    match !valid {
+        true -> revoke(endpoint, table, service),
+        false -> {}
+    };
+    valid && (blocks? turn(gate, endpoint, table, service, sequence, tick, now, true, out, progress, request, response))
 }
 
 machine turn(
@@ -518,7 +581,10 @@ machine turn(
     tick: u64,
     now: u64,
     reset_on_close: bool8,
-    out: @mutable |frame|::Frame
+    out: @mutable |frame|::Frame,
+    progress: @mutable |exchange|::Progress,
+    request: @[u8],
+    response: @mutable [u8]
 ) -> bool8
     blocks?
 {
@@ -533,6 +599,7 @@ machine turn(
         _ -> |conversation|::Event::Failed
     };
     let waiting: u64 = endpoint.pending.flow;
+    mutable command: |wire|::Command = endpoint.pending.command;
     let received: bool8 = match event {
         |conversation|::Event::Idle -> true,
         |conversation|::Event::Dropped -> {
@@ -540,7 +607,11 @@ machine turn(
             true
         },
         |conversation|::Event::Control { op, accepted } -> !accepted || control_with_reset(endpoint, table, service, op, sequence, now, reset_on_close, out),
-        |conversation|::Event::Message { flow } -> execute(endpoint, table, service, flow, @mutable page, now),
+        |conversation|::Event::Message { flow } -> {
+            command = |wire|::parse(@page, endpoint.number +| 1);
+            let allowed: bool8 = request.length == 0 || |exchange|::permits(progress, request, response.length, @page, command, flow);
+            command_result(endpoint, table, service, flow, @mutable page, command, allowed, now)
+        },
         _ -> false
     };
     // CLOSE can retire a pending read. Even a discarded attachment
@@ -555,7 +626,7 @@ machine turn(
             }
     };
     let ready: bool8 = received && (!continuing || resume(endpoint, table, service, @mutable page, now));
-    let live: bool8 = ready && (reply_to == 0 || page.size == 0 || (blocks? |conversation|::respond(
+    let delivered: bool8 = ready && (reply_to == 0 || page.size == 0 || (blocks? |conversation|::respond(
         gate,
         endpoint.channel.sender,
         table,
@@ -564,6 +635,7 @@ machine turn(
         clock,
         @mutable page
     )));
+    let live: bool8 = delivered && (request.length == 0 || reply_to == 0 || page.size == 0 || |exchange|::record(progress, response, @page, command, reply_to));
     let done: bool8 = endpoint.flow == 0 && endpoint.attempts >= endpoint.permit.connections;
     match endpoint.active && (!live || (done && out.size == 0)) {
         true -> {

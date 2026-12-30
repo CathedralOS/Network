@@ -127,6 +127,7 @@ large: programs
 
 include tests/benchmarks/capture/rollover.mk
 include tests/benchmarks/capture/acked.mk
+include tests/benchmarks/capture/alignment.mk
 
 .PHONY: generator
 generator:

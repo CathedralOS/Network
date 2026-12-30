@@ -126,6 +126,10 @@ machine follow(
 // Keep the route used for a conditional request coupled to the original
 // representation. A changed numeric grant cannot reuse its validator.
 data Access {
+    cache_index: u64;
+    serial: u64;
+    request: |cache|::Request;
+    decision: |cache|::Decision;
     route: |pinning|::Destination;
     max_encoded: u64;
     version: u32;
@@ -167,10 +171,19 @@ machine pinned(
             )
     };
     job.version = access.version;
+    after_hop(profile, session.last, status, @mutable job.page)
+}
+
+machine after_hop(
+    profile: @mutable StrictProfile,
+    now: u64,
+    status: u8,
+    page: @mutable Page
+) -> u8 {
     let result: u8 = match {
         status != REDIRECT -> status,
         // The caller checks the next origin against its grants before another hop.
-        |transport|::apply(profile, @mutable job.page, session.last, true) == OK -> REDIRECT,
+        |transport|::apply(profile, page, now, true) == OK -> REDIRECT,
         _ -> REFUSED
     };
     result
@@ -245,6 +258,47 @@ public machine revoke(
 
 // Credential-bearing requests and responses selecting on Vary bypass
 // this profile. No stale-on-error fallback.
+// Every cache decision covers exactly one already-authorized URL and
+// route. A selected cookie bypasses both stored bytes and validators.
+// The caller contacts the provider only on OK without a page hit.
+machine lookup(
+    session: @mutable Session,
+    target_url: @|url|::Target,
+    reload: bool8,
+    context: @|cookie|::Context,
+    selected: bool8,
+    out: @mutable [u8],
+    page: @mutable Page,
+    access: @mutable Access
+) -> u8 {
+    let request: |cache|::Request = |cache|::Request {
+        partition: session.partition,
+        now: context.now,
+        reload: reload,
+        no_store: selected,
+        ..
+    };
+    session.serial = session.serial +| 1;
+    let cache_index: u64 = |slots|::find(session, target_url, 0);
+    let decision: |cache|::Decision = match {
+        cache_index >= 4 -> |cache|::Decision { status: |cache|::MISS, .. },
+        _ -> |slots|::lookup(@session.slots[cache_index], target_url, @request, access.route, context.credentials)
+    };
+    access.serial = session.serial;
+    access.cache_index = cache_index;
+    access.request = request;
+    access.decision = decision;
+    let status: u8 = match {
+        decision.status == |cache|::FRESH && cache_index < 4 -> {
+            access.version = session.slots[cache_index].version;
+            |slots|::cached(session, cache_index, out, page, false)
+        },
+        decision.status == |cache|::UNSATISFIED || decision.status == |cache|::INVALID -> INVALID,
+        _ -> OK
+    };
+    status
+}
+
 machine load(
     profile: @mutable StrictProfile,
     session: @mutable Session,
@@ -260,27 +314,12 @@ machine load(
 ) -> u8
     blocks?
 {
-    let request: |cache|::Request = |cache|::Request {
-        partition: session.partition,
-        now: context.now,
-        reload: reload,
-        no_store: selected.length != 0,
-        ..
-    };
-    session.serial = session.serial +| 1;
-    let cache_index: u64 = |slots|::find(session, target_url, 0);
-    let decision: |cache|::Decision = match {
-        cache_index >= 4 -> |cache|::Decision { status: |cache|::MISS, .. },
-        _ -> |slots|::lookup(@session.slots[cache_index], target_url, @request, access.route, context.credentials)
-    };
+    let status: u8 = lookup(session, target_url, reload, context, selected.length != 0, out, page, access);
+    let decision: |cache|::Decision = access.decision;
     let validator_length: u64 = decision.validator.length;
     let path_length: u64 = target_url.path_length;
     let code: u8 = match {
-        decision.status == |cache|::FRESH && cache_index < 4 -> {
-            access.version = session.slots[cache_index].version;
-            |slots|::cached(session, cache_index, out, page, false)
-        },
-        decision.status == |cache|::UNSATISFIED || decision.status == |cache|::INVALID -> INVALID,
+        status != OK || page.hit -> status,
         path_length > 4096 || validator_length > 256 -> INVALID,
         _ -> {
             mutable fields: |fetch|::Fields;
@@ -299,19 +338,34 @@ machine load(
                 out
             );
             context.now = |policy|::now();
-            match {
-                context.now < session.last || context.now < profile.last -> FAILED,
-                response.outcome == |fetch|::LIMIT -> LIMIT,
-                response.outcome != |fetch|::OK -> FAILED,
-                _ -> {
-                    session.last = context.now;
-                    access.version = response.version;
-                    received(access, profile, session, cache_index, target_url, @request, @decision, context, @response, @fields, out, page)
-                }
-            }
+            commit(access, profile, session, target_url, context, @response, @fields, out, page)
         }
     };
     code
+}
+
+machine commit(
+    access: @mutable Access,
+    profile: @mutable StrictProfile,
+    session: @mutable Session,
+    target_url: @|url|::Target,
+    context: @|cookie|::Context,
+    response: @|fetch|::Response,
+    fields: @|fetch|::Fields,
+    out: @mutable [u8],
+    page: @mutable Page
+) -> u8 {
+    let result: u8 = match {
+        access.serial != session.serial || context.now < session.last || context.now < profile.last -> FAILED,
+        response.outcome == |fetch|::LIMIT -> LIMIT,
+        response.outcome != |fetch|::OK -> FAILED,
+        _ -> {
+            session.last = context.now;
+            access.version = response.version;
+            received(access, profile, session, access.cache_index, target_url, @access.request, @access.decision, context, response, fields, out, page)
+        }
+    };
+    result
 }
 
 machine received(

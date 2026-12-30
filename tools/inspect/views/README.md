@@ -9,6 +9,8 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | --- | --- | --- |
 | `--fields` or `--filters` | `dispatch` skips opening a capture | [Packet field IDs](../../../analysis/packet/inspect.omg) or [filter catalog](catalog.omg) |
 | `--expert` | `emit` diagnoses selected packets | [Findings](../../../analysis/packet/expert.omg) and [JSON rows](expert.omg) and [protobuf](protobuf/findings.omg) |
+| `--compare OTHER --align --clocks` | Preserve both original clock records | [Emit exact-pair time differences](comparison/clocks.omg) using [signed epoch arithmetic](../../../analysis/capture/pcapng/epoch.omg) |
+| `--compare OTHER --align` | [Retain lookahead through refills](comparison/window.omg) | [Find exact matches](../../../analysis/packet/alignment.omg) and [emit differences](comparison.omg) |
 | `--compare` | `compare` checks the second path | [Paired reads and differences](comparison.omg) |
 | `--decode` | `decode` checks the protocol and port | [Stream dispatch](events.omg) and [event adapters](events/README.md) |
 | `--tcp` or `--decode tcp PORT` | [Allocate per-conversation histories](events.omg) | [Segment fields](events/tcp.omg) from [sequence and window evidence](../../../analysis/tcp/sequence.omg) |

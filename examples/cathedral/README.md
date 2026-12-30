@@ -12,6 +12,7 @@ from **this checkout** without changing their implementations.
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
 | Share a device across two applications | [Independent readers](../sharing/) check per-socket credit, cancellation and cleanup |
 | Read and write bytes through a broker | [Stream clients](../streams/) reconnect, shut down and cancel from two device-free tasks |
+| Resolve a name in the app and authorize one GET | [Scoped service](../resources/dns/dispatch/) checks the exact request and refuses stale, aliased and unapproved answers |
 | Upload and read back binary data | [Guest PUT](../resources/upload/) checks short writes, one lost segment and two refusals against nginx |
 | Fetch several resources on a persistent HTTP connection | [Guest HTTP client](../resources/) follows a manifest and measures each task's CPU and memory |
 | Discover linked resources in two documents | [Chromatic gallery](../gallery/) validates links and holds a TCP window closed while another task keeps fetching |
@@ -96,6 +97,8 @@ make -f examples/cathedral/Makefile check GUEST=streams IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams ACCEPT=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams DATAGRAM=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources IP_VERSION=6
+make -f examples/cathedral/Makefile check GUEST=resources SERVICE=1 IP_VERSION=6
+make -f examples/cathedral/Makefile check GUEST=resources SERVICE=1 REFUSALS=1 IP_VERSION=4
 make inspect
 make -f examples/cathedral/Makefile replay
 build/inspect/inspect examples/cathedral/allowed.pcap --follow 14 --full --http

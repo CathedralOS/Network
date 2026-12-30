@@ -107,7 +107,16 @@ to select these credentials.
 and Brotli. It follows the same route, cookie and grant contract as
 `exchange`. Each capacity and resulting length still counts encoded
 bytes. Use the [browser adapter](../http3_browser/#content-decoding)
-for checked decoded content. Other entry points leave negotiation alone.
+for checked decoded content.
+
+`conditional` is the single direct coded GET for the
+[private page cache](../http3_browser/#cache-one-pinned-page). Only
+a trusted caller may select its validator. An empty value sends no
+condition. A nonempty value must be a single HTTP entity tag or an
+[IMF-fixdate](../../protocols/http/date.omg), at most 256 printable
+ASCII bytes. Select the field with the `etag` flag. A condition with
+a cookie is refused before contact. The browser checks a 304 against
+the matching stored representation before using any body.
 
 The opt-in header buffer holds 64 ordinary fields and 16384 bytes per
 response, including the four formatting bytes per field. Exceeding either

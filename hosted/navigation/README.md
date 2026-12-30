@@ -193,6 +193,10 @@ request URI, cookie omission and deletion of a rule mid-sequence.
 
 ## Cache one pinned page
 
+HTTP/1.1 and HTTP/2 use the API below. The [QUIC
+adapter](../http3_browser/#cache-one-pinned-page) uses the same
+lookup and response checks inside its own trust profile.
+
 Use [browser.cached_page](browser.omg) for one buffered GET. Supply the
 same profile and URL inputs as a pool, one numeric route and a Resource.
 Use this mode when repeated visits can avoid a connection. Each miss
