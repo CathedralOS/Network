@@ -1,0 +1,238 @@
+// One anonymous stylesheet, selected by a trusted configuration. No
+// preflight, cookies, redirects, conditional methods or ambient routing.
+use browser.omg;
+use stream.omg;
+use refresh.omg;
+use validators.omg;
+use style_policy.omg;
+use permit.omg;
+use quic_stream.omg;
+use {network_navigation}/browser.omg as navigation;
+use {network_url}/target.omg as url;
+use {network_cors}/cors.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const BAD_INTEGRITY: u8 = 18;
+
+// Implement with an authenticated SHA-256 pin comparison. No I/O. Called
+// again before delivery on every hit, including a fresh response.
+public data Check = machine(pin: @[u8], decoded: @[u8]) -> bool8;
+
+public data Entry {
+    scope: |refresh|::Entry;
+    body: [u8; 65536];
+    length: u64;
+    pin: [u8; 32];
+    expires_ms: u64;
+}
+
+public data Request<'request> {
+    address: @'request [u8];
+    pin: @'request [u8];
+    reload: bool8;
+}
+
+public data Result [copy] {
+    outcome: u8;
+    length: u64;
+    fresh: bool8;
+}
+
+public machine revoke(
+    entry: @mutable Entry
+) {
+    $entry = Entry { .. };
+}
+
+machine collect(
+    entry: @mutable Entry,
+    status: u32,
+    fields: @[u8],
+    bytes: @[u8]
+) -> bool8 {
+    let length: u64 = entry.length;
+    let accepted: bool8 = status == 200 && (fields.length == 0 || length == 0) && |slice|::copy_bytes_range(
+        bytes,
+        @mutable entry.body[..],
+        0,
+        length,
+        bytes.length
+    );
+    match accepted {
+        true -> {
+            entry.length = length +| bytes.length;
+        },
+        false -> {}
+    };
+    accepted
+}
+
+public machine get_from<const Verify: Check>(
+    app: @mutable |navigation|::Browser,
+    grant: @|stream|::Grant,
+    request: @Request,
+    limits: |stream|::Limits,
+    entry: @mutable Entry,
+    output: @mutable [u8]
+) -> Result
+    blocks?
+    terminates?
+{
+    blocks? read::<Verify, |stream|::tcp::<Entry, collect>>(app, grant, request, limits, "", false, entry, output)
+}
+
+public machine get_from_quic<const Verify: Check>(
+    app: @mutable |navigation|::Browser,
+    grant: @|stream|::Grant,
+    local: @[u8],
+    request: @Request,
+    limits: |stream|::Limits,
+    entry: @mutable Entry,
+    output: @mutable [u8]
+) -> Result
+    blocks?
+    terminates?
+{
+    let allowed: bool8 = |quic_stream|::route(grant, local);
+    let result: Result = match allowed {
+        true -> blocks? read::<Verify,
+        |quic_stream|::transfer::<Entry, collect>>(app, grant, request, limits, local, true, entry, output), false -> {
+            revoke(entry);
+            Result { outcome: |browser|::REFUSED, .. }
+        }
+    };
+    result
+}
+
+// No implicit canonicalization at the permission boundary. A repeat
+// also has to pass anonymous_target, including trust and revocation.
+machine exact(
+    grant: @|stream|::Grant,
+    request: @Request
+) -> bool8 {
+    let host_length: u64 = grant.destination.length;
+    let total: u64 = request.address.length;
+    total <= 4363 && host_length < total && request.pin.length == 32 && !grant.allow_options && |slice|::bytes_equal(
+        grant.destination,
+        @request.address[..host_length]
+    ) && |slice|::bytes_equal(grant.path, @request.address[host_length..total])
+}
+
+machine read<const Verify: Check, const Send: |stream|::Driver<Entry>>(
+    app: @mutable |navigation|::Browser,
+    grant: @|stream|::Grant,
+    request: @Request,
+    limits: |stream|::Limits,
+    local: @[u8],
+    extended: bool8,
+    entry: @mutable Entry,
+    output: @mutable [u8]
+) -> Result
+    blocks?
+    terminates?
+{
+    let started: u64 = |stream|::now();
+    let generation: u64 = app.origin_generation;
+    let allowed: bool8 = app.credentials == |navigation|::OMIT && generation != 0xffffffffffffffff && exact(grant, request) && limits.max_encoded <= 65536
+        && limits.max_decoded <= 65536 && limits.max_decoded <= output.length && (entry.expires_ms == 0 || (|refresh|::same(
+        @entry.scope,
+        grant,
+        request.address,
+        generation,
+        local
+    ) && |slice|::bytes_equal(@entry.pin[..], request.pin)));
+    let destination: |url|::Target = match allowed {
+        true -> |stream|::target (app, grant, request.address, limits, extended),
+        false -> |url|::Target { status: |url|::INVALID, .. }
+    };
+    let deadline: u64 = started +| (limits.total_ms as u64);
+    let fresh: bool8 = !request.reload && started < entry.expires_ms;
+    let outcome: u8 = match {
+        destination.status != |url|::OK -> |browser|::REFUSED,
+        fresh -> |browser|::OK,
+        _ -> blocks? fetch::<Send>(app, grant, request, @destination, local, limits, started, deadline, entry)
+    };
+    let length: u64 = entry.length;
+    let result: u8 = match {
+        outcome != |browser|::OK -> outcome,
+        length > 65536 || length > limits.max_decoded -> |browser|::LIMIT,
+        !Verify(request.pin, @entry.body[..length]) -> BAD_INTEGRITY,
+        |stream|::now() >= deadline -> |stream|::TOTAL_TIMEOUT,
+        !|slice|::copy_bytes_range(@entry.body[..], output, 0, 0, length) -> |browser|::LIMIT,
+        _ -> |browser|::OK
+    };
+    match result != |browser|::OK || |stream|::now() >= entry.expires_ms {
+        true -> {
+            revoke(entry);
+        },
+        false -> {}
+    };
+    transition result == |browser|::OK {
+        true -> Result { outcome: result, length: length, fresh: fresh },
+        false -> Result { outcome: result, .. }
+    }
+}
+
+machine fetch<const Send: |stream|::Driver<Entry>>(
+    app: @|navigation|::Browser,
+    grant: @|stream|::Grant,
+    request: @Request,
+    destination: @|url|::Target,
+    local: @[u8],
+    limits: |stream|::Limits,
+    started: u64,
+    deadline: u64,
+    entry: @mutable Entry
+) -> u8
+    blocks?
+    terminates?
+{
+    revoke(entry);
+    mutable gate: |stream|::Gate;
+    gate.stylesheet = true;
+    gate.style.sent = |style_policy|::epoch();
+    gate.deadline = deadline;
+    let source: |url|::Target = |url|::prepare(grant.source);
+    let read: |stream|::Request = |stream|::Request {
+        address: request.address,
+        accept: "",
+        language: "",
+        requested_with: ""
+    };
+    let policy: |cors|::Context = |cors|::Context {
+        mode: |cors|::CORS,
+        credentials: |cors|::OMIT,
+        partition: grant.partition,
+        ..
+    };
+    mutable empty: |permit|::Cache;
+    let response: |browser|::Result = blocks? |stream|::attempt::<Entry, Send>(
+        app,
+        grant,
+        @read,
+        limits,
+        local,
+        @source,
+        destination,
+        @policy,
+        @mutable gate,
+        @mutable empty,
+        entry
+    );
+    let complete: bool8 = response.outcome == |browser|::OK && response.status == 200 && response.length == entry.length;
+    // Use request start as the monotonic reference. Decoding or a slow
+    // consumer can only shorten the freshness interval.
+    match complete && gate.style.lifetime > 0 && |slice|::copy_bytes_range(request.pin, @mutable entry.pin[..], 0, 0, 32) {
+        true -> {
+            mutable variant: |validators|::Representation;
+            |refresh|::remember(@mutable entry.scope, grant, request.address, app.origin_generation, local, @variant);
+            entry.expires_ms = started +| ((gate.style.lifetime as u64) * 1000);
+        },
+        false -> {}
+    };
+    transition {
+        complete -> |browser|::OK,
+        response.outcome != |browser|::OK -> response.outcome,
+        _ -> |browser|::TRANSPORT_FAILED
+    }
+}
