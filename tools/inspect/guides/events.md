@@ -114,8 +114,9 @@ determine why a peer sent the same bytes again. Use
 or recover out-of-order data. Use [TCP analysis](tcp.md) for individual
 segments and ACK evidence.
 
-The first pass reserves 32 MiB of per-sender history for up to 8,192
-senders, plus 2 MiB of shared payload history and bookkeeping. Other
+The first pass reserves about 32 MiB for full windows, 2 MiB for
+[short prefixes](busy.md), 2 MiB for shared payloads and additional
+bookkeeping per group of 8,192 senders. Other
 flows can evict a shared slot without erasing the per-sender tail. A
 disagreement in that tail remains a conflict even when the beginning
 of an overlap is missing. The allocation is released before any export
@@ -310,9 +311,12 @@ the request body completes. A linked 103 and the subsequent final
 response both carry the request fields. Status 101 ends HTTP pairing.
 
 Only predicates or TSV columns that mention these response fields
-reserve additional storage during capture-order scans. Up to 128
-outstanding requests per [decoder group](busy.md) share about 2 MiB.
-Each slot retains only the requested values. A final response, server
+enable request retention during capture-order scans. Each connection
+has room for one short request. Its selected Host and path may total
+up to 256 bytes. Longer values and additional requests on the same
+connection compete for 128 shared full-size slots per [decoder group](busy.md).
+The two tables together reserve about 3.2 MiB per group. Each slot
+retains only the requested values. A final response, server
 FIN or terminal response error releases it. File-backed `--large`
 replay reads the linked request from its verified spans instead.
 
@@ -508,7 +512,7 @@ preserves percent escapes and excludes queries and fragments.
 [TSV escaping and privacy](#filter-or-export-host-sni-and-paths)
 apply here too. The request's own fields keep their original names.
 
-These response fields opt into the [128-slot budget](#match-responses-by-request-host-and-path)
+These response fields opt into the [same request storage](#match-responses-by-request-host-and-path)
 in both capture order and file-backed replay. Matching frames borrow
 the slot through END_STREAM or RST_STREAM. Each connection has its
 own stream ID space. If full, the inspector keeps earlier requests,

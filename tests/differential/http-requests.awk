@@ -22,13 +22,14 @@ BEGIN {
         for (flow = 1; flow <= 129; ++flow) {
             connect(flow)
             if (scenario == "closed" && flow == 129) write_packet(flow, 1, 17, "")
-            write_packet(flow, 0, 24, get("/" flow, "batch.test"))
+            # Long paths must use the shared full-size table.
+            write_packet(flow, 0, 24, get(sprintf("/%0300d",flow), "batch.test"))
             if (scenario == "discard") write_packet(flow, 1, 17, "")
         }
         if (scenario != "discard")
             for (flow = 1; flow <= (scenario == "closed" ? 128 : 129); ++flow) write_packet(flow, 1, 24, ok)
         connect(130)
-        write_packet(130, 0, 24, get("/130", "last.test"))
+        write_packet(130, 0, 24, get(sprintf("/%0300d",130), "last.test"))
         write_packet(130, 1, 24, ok)
     } else exit 1
 }

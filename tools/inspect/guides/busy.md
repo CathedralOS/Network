@@ -59,8 +59,15 @@ second group. Each group has separate application scratch space, a
 when requested, a [128-segment queue](reordering.md). Exhausting a
 group's pool can fail the scan even if another group has spare space.
 For example, [request text](events.md#match-responses-by-request-host-and-path)
-has room for 128 outstanding requests per group. A query for a
-response's request path in this fixture can exceed that limit.
+has room for one short request per connection and 128 additional
+or longer requests per group. The inspector borrows only the fields
+named by a predicate or a column. This filter finds the response to
+the last connection without printing its path.
+
+```sh
+build/inspect/inspect "$capture" --decode web 38080 --reorder \
+  --decoders 4097 --where 'web.response.request_path=/4097'
+```
 
 A sender starts with 256 bytes of contiguous history. A longer stream
 or an overlap promotes it to the 4,096-byte ring, preserving all the
@@ -77,7 +84,9 @@ The target uses GNU time at `/usr/bin/time`. Set `TIME` to override
 that executable. This [offline workload](../../../tests/differential/active-decoders.mk)
 uses 65,536 connections and 327,682 packets. It compares all 131,072
 HTTP rows, including each packet number, stream ID, method, status
-and response's request packet. The inspector runs with a 3 MiB stack.
+and response's request packet. It also compares all 65,536 linked
+Host and path pairs against TShark by joining the request and response
+on `http.request_in`. The inspector runs with a 3 MiB stack.
 
 One Linux x86-64 run with GNU time measured the TSV projection below.
 Both commands project the frame number, `tcp.stream`, `http.request.method`,
@@ -88,6 +97,11 @@ and TShark uses `tcp.reassemble_out_of_order:TRUE`.
 | ---: | ---: | ---: | ---: | ---: |
 | 4,097 | 0.13 s | 8,616 KiB | 0.49 s | 168,440 KiB |
 | 65,536 | 2.54 s | 95,272 KiB | 4.75 s | 444,940 KiB |
+
+The separate linked-field test used 114,592 KiB peak RSS for the
+inspector to retain and project all 65,536 Host and path pairs. TShark
+used 444,440 KiB to produce the source rows. An additional AWK process
+joined those rows by request packet and is excluded from that RSS.
 
 These are short requests and empty responses on an offline synthetic
 workload. At 65,536 connections, using a full ring from each SYN took

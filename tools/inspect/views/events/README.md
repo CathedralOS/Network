@@ -152,7 +152,7 @@ before writing the first byte.
 
 For [linked HTTP text](../../guides/events.md#match-responses-by-request-host-and-path),
 [requests.omg](requests.omg) checks columns and predicates once to choose
-the ordinary scan or a scan with [request slots](../../../../analysis/streams/request_text.omg).
+the ordinary scan or a scan with [request slots](../../../../analysis/streams/request_links.omg).
 [HTTP/1.1](http.omg) keys a lookup by connection, request ordinal and
 completion packet. The large file view reopens the paired request header.
 [HTTP/2](http2.omg) uses connection, stream ID and the opening HEADERS

@@ -8,6 +8,12 @@ ACTIVE_GENERATOR := LC_ALL=C awk -v reorder=1 -f $(SRC)/stream-records.awk -f $(
 ACTIVE_TSHARK := $(TSHARK) -n -o tcp.reassemble_out_of_order:TRUE -d tcp.port==38080,http \
   -Y 'http.request.method || http.response.code' -T fields -e frame.number -e tcp.stream -e http.request.method -e http.response.code -e http.request_in
 ACTIVE_COLUMNS := --decode http 38080 --tsv tcp.stream,http.request.method,http.response.code,http.request_in --reorder
+REQUEST_COLUMNS := --decode http 38080 --tsv tcp.stream,http.request_in,http.response.request_host,http.response.request_path --reorder
+REQUEST_TSHARK := $(TSHARK) -n -o tcp.reassemble_out_of_order:TRUE -d tcp.port==38080,http -Y 'http.request.method || http.response.code' \
+  -T fields -e frame.number -e tcp.stream -e http.request_in -e http.host -e http.request.uri
+# Generated requests contain plain numeric paths without queries.
+REQUEST_LINKS := awk -F '\t' 'BEGIN{OFS=FS} $$3==""{host[$$1]=$$4;path[$$1]=$$5;next} \
+  !($$3 in host) || host[$$3]=="" || path[$$3]==""{exit 1} {print $$1,$$2,$$3,host[$$3],path[$$3]}'
 ACTIVE_SERVICES := $(TUNNEL_PORTS),dns:53,resp:38080
 
 active-decoders: timeline-tunnels timeline
@@ -39,10 +45,13 @@ active-decoders: timeline-tunnels timeline
 	# Force an address-space reservation failure before binary output.
 	status=0; (ulimit -v 65536; timeout 10 $(INSPECT) $(ACTIVE)/live --timeline web:38080 --capture-flows --decoders 65536) \
 	  >$(ACTIVE)/denied 2>/dev/null || status=$$?; test $$status = 4; test ! -s $(ACTIVE)/denied
-	# The request-text pool is independent of the number of decoders.
-	status=0; timeout 20 $(INSPECT) $(ACTIVE)/live --decode web 38080 --reorder --decoders 4097 --where 'web.response.request_path=/4097' \
-	  >$(ACTIVE)/history 2>/dev/null || status=$$?; test $$status = 4
-	jq -es 'length==2 and .[0]."tcp.stream"==4096 and .[-1].request_text_limits==3968 and .[-1].omitted_responses==3968' $(ACTIVE)/history
+	# Request URIs can be retained independently for every sender.
+	timeout 20 $(INSPECT) $(ACTIVE)/live --decode web 38080 --reorder --decoders 4097 --where 'web.response.request_path=/4097' \
+	  >$(ACTIVE)/history
+	jq -es 'length==2 and .[0]."tcp.stream"==4096 and .[-1].request_text_limits==0 and .[-1].omitted_responses==0 and (tostring|test("/4097|example.invalid")|not)' $(ACTIVE)/history
+	timeout 30 $(REQUEST_TSHARK) -r $(ACTIVE)/live | $(REQUEST_LINKS) >$(ACTIVE)/linked
+	test "$$(wc -l <$(ACTIVE)/linked)" = 4097
+	timeout 20 $(INSPECT) $(ACTIVE)/live $(REQUEST_COLUMNS) --decoders 4097 --where http.response | tail -n+2 | cmp - $(ACTIVE)/linked
 	# Replay the same independent peers twice in different PCAPNG
 	# sections, separated by SYNs. Group-local identities may repeat.
 	timeout 10 $(EDITCAP) -F pcapng $(TIMELINE)/pressure $(ACTIVE)/extra
@@ -66,3 +75,8 @@ active-decoder-scale:
 	timeout 120 $(TIME) -f 'tshark %e s %M KiB' $(ACTIVE_TSHARK) -r $(ACTIVE)/max >$(ACTIVE)/reference-max
 	test "$$(wc -l <$(ACTIVE)/reference-max)" = 131072
 	cmp $(ACTIVE)/reference-max $(ACTIVE)/projection-max
+	ulimit -s 3072; timeout 90 $(TIME) -f 'inspect linked %e s %M KiB' $(INSPECT) $(ACTIVE)/max $(REQUEST_COLUMNS) \
+	  --decoders 65536 --where http.response | tail -n+2 >$(ACTIVE)/linked-max
+	timeout 120 $(TIME) -f 'tshark linked %e s %M KiB' $(REQUEST_TSHARK) -r $(ACTIVE)/max | $(REQUEST_LINKS) >$(ACTIVE)/expected-max
+	test "$$(wc -l <$(ACTIVE)/expected-max)" = 65536
+	cmp $(ACTIVE)/expected-max $(ACTIVE)/linked-max

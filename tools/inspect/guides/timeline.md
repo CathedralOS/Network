@@ -117,8 +117,10 @@ one packet have distinct fields, and their filters run independently.
 
 Text predicates are available for fields such as `mqtt.topic`,
 `tls.handshake.extensions_server_name` and `web.response.request_path`.
-A linked response predicate retains up to 128 outstanding requests
-per [decoder group](busy.md) across HTTP versions. Missing history increments `omitted_responses`
+A [linked response predicate](events.md#match-responses-by-request-host-and-path)
+can retain one short request per connection and up to 128 longer or
+additional requests per [decoder group](busy.md). Missing history
+increments `omitted_responses`
 and returns exit 4, including for a negated predicate. The JSON report
 omits application strings and payloads. Timing, message sizes and
 selection itself can still reveal activity. Use `--decode NAME PORT`

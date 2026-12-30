@@ -70,8 +70,9 @@ The first command counts five 200 responses and one 404. The second
 filters by path without printing it. Authority comparisons fold ASCII
 case and preserve explicit ports. Paths compare byte for byte. Only
 [explicit TSV columns](events.md#filter-or-export-host-sni-and-paths)
-reveal text. The [128-slot limit](events.md#match-responses-by-request-host-and-path)
-for response predicates and columns is shared across both versions.
+reveal text. The [request text tables](events.md#match-responses-by-request-host-and-path)
+retain a short request per connection. Both versions share 128 slots for
+additional or longer requests in each [decoder group](busy.md).
 HTTP/2 retains a slot through END_STREAM or reset. Exceeding the limit
 returns code 4. Check the exit code before consuming results.
 

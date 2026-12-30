@@ -30,6 +30,16 @@ claimed through provisional responses. A full slice refuses new entries
 without replacing a request. Releasing a slot resets lengths and identity
 but does not erase underlying bytes. Protect this memory as capture data.
 
+For many simultaneous connections, [request_links.omg](request_links.omg)
+offers the same operations on a caller-owned `Table`. Give each
+connection a stable owner number from 1 through 4,096. One entry per
+owner holds a combined Host and path up to 256 bytes. Additional or
+longer requests use 128 shared full-size slots. Use the same owner
+number, request ordinal and origin packet on recall. A missed lookup
+returns false and clears output lengths. Use `forget` to cancel a
+single HTTP/2 stream or `discard` to clear a connection. A full shared
+pool can still accept a short request for an owner with a free entry.
+
 The public direction names `a` and `b` in retained results and paired
 cursors match the inspector's `--raw-a` and `--raw-b`. A sends the
 first observed packet. B sends in the opposite direction. When a
