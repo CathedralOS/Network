@@ -10,7 +10,7 @@ For each row, compare packet number, timestamp, captured and original lengths
 and the complete set of [mapped numeric fields](fields.tsv). Preserve wire
 order for repeated fields. Missing and unexpected fields fail the comparison.
 The fixture coverage check requires every mapped name to occur. These 65
-rows exercised 187 names locally.
+rows exercised 197 names locally.
 
 | Source | Transformations | Rows |
 | --- | --- | ---: |
@@ -285,3 +285,21 @@ link-layer addresses, advertised MTU and prefix lifetimes. A compound
 predicate selects rows 2 and 4. The hierarchy comparison folds the
 inspector's NDP child into ICMPv6, as TShark groups those fields there.
 The inspector still checks every child span and parent relationship.
+
+## ICMP quoted headers
+
+The main corpus includes the quoted IPv6 header inside packet 6 of
+[mixed.pcap](mixed.pcap). TShark returns two values for each IPv6 field.
+The comparison maps the first value to the outer header and the second to
+`icmp.quote.*`. The quoted length includes 40 header bytes. Its status
+follows from outer and inner payload lengths. The common hierarchy folds
+the child into ICMPv6.
+
+The separate [four-error recording](icmp-quotes.pcap) contains raw IPv4
+fragmentation-needed and time-exceeded messages followed by IPv6
+packet-too-big and time-exceeded messages. Their quoted payloads cover
+eight bytes of UDP, TCP, UDP and a full ICMPv6 echo after Hop-by-Hop
+Options. All outer checksums are valid. Compare the complete port,
+UDP length, TCP sequence and echo sequence projections with TShark,
+plus address, port and identifier selection. The inspector must report
+zero TCP or UDP conversations from these four errors.
