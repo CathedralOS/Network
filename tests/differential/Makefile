@@ -11,6 +11,18 @@ CHECKSUMS := -o tcp.relative_sequence_numbers:FALSE -o ip.check_checksum:TRUE -o
 .PHONY: compare
 compare:
 	mkdir -p $(D)
+	timeout 10 $(INSPECT) tests/cathedral_http/exchange.pcap --follow 13 --object 1 | cmp - <(printf NET-HTTP)
+	timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --objects | cmp - tools/inspect/fixtures/objects.jsonl
+	@dir=$$(mktemp -d "$(D)/objects.XXXXXXXX"); \
+	  timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/objects.pcap -q --export-objects http,"$$dir"; \
+	  timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --object 1 | cmp - "$$dir/intro"; \
+	  timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --object 2 | cmp - "$$dir/part"; \
+	  printf 'first\n' | cmp - "$$dir/intro"; \
+	  { head -c8192 /dev/zero | tr '\000' A; printf 'final\n'; } | cmp - "$$dir/part"
+	$(EDITCAP) tools/inspect/fixtures/objects.pcap $(D)/object-gap.pcapng 11
+	status=0; timeout 10 $(INSPECT) $(D)/object-gap.pcapng --follow 1 --object 1 >$(D)/body || status=$$?; test $$status = 9; test ! -s $(D)/body
+	status=0; timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --object 3 >$(D)/body || status=$$?; test $$status = 11; test ! -s $(D)/body
+	status=0; timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --object 0 >$(D)/body || status=$$?; test $$status = 2; test ! -s $(D)/body
 	timeout 10 $(INSPECT) --fields >$(D)/field-catalog
 	timeout 10 $(INSPECT) --filters >$(D)/filter-catalog
 	jq -es --slurpfile fields $(D)/field-catalog '(length == (map(.name)|unique|length)) and ([.[]|select(.id)|{version,id,name}]==$$fields) and all(.[]; (.type|length)>0 and (.bare or (.operators|length)>0))' $(D)/filter-catalog
