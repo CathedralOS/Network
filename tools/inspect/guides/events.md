@@ -666,6 +666,8 @@ Packets 16 and 19 start independent QoS 2 publications with ID 2.
 The final PUBCOMP in packet 25 acknowledges packet 23 and completes
 the publication from packet 19. The first command shows the stages.
 The second selects that final reply, 42.241 ms after packet 19.
+Use [exchange capture](captures.md#save-an-mqtt-exchange) to save all
+four stages when one matches.
 
 | Reply fields | Meaning |
 | --- | --- |

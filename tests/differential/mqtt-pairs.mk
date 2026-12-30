@@ -51,6 +51,10 @@ check:
 	status=0
 	timeout 10 $(INSPECT) "$$dir/full" --decode mqtt 19883 --where mqtt.history_lost >"$$dir/rows" 2>"$$dir/error" || status=$$?
 	test "$$status" = 4
+	status=0
+	timeout 10 $(INSPECT) "$$dir/full" --decode mqtt 19883 --capture-exchanges --where 'mqtt.msgtype=1' >"$$dir/rejected" 2>"$$dir/error" || status=$$?
+	test "$$status" = 4
+	test ! -s "$$dir/rejected"
 	jq -es '.[0].packet==18 and .[0]["mqtt.msgid"]==17 and .[-1].history_limits==1 and .[-1].selected==4' "$$dir/rows"
 
 verify:

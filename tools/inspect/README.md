@@ -26,6 +26,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Read annotations or drop counts, compare files, or write a subset | `--metadata`, `--names`, `--compare`, `--capture`, `--capture-names` | [Capture files](guides/captures.md) |
 | Save paired unicast UDP questions and replies | `--dns --capture-exchanges` | [DNS datagrams](guides/dns.md#dns-over-udp) |
 | Save DNS questions and replies across split TCP segments | `--decode dns PORT --capture-exchanges` | [Matched DNS messages](guides/dns.md) |
+| Save MQTT request and reply packets including QoS 2 stages | `--decode mqtt PORT --capture-exchanges` or `--decode mqtt5 PORT --capture-exchanges` | [MQTT exchanges](guides/captures.md#save-an-mqtt-exchange) |
 | Save an HTTP/1 request and its complete response | `--decode http PORT --capture-exchanges` | [HTTP exchange packets](guides/captures.md#save-an-http-exchange) |
 | Save entire TCP flows matching a packet or application event | `--tcp --capture-flows` or `--decode NAME PORT --capture-flows` | [Whole flows](guides/captures.md#save-whole-flows-matching-an-event) |
 | Save packets matching a TCP or application filter | `--tcp --capture` or `--decode NAME PORT --capture` | [Event subsets](guides/captures.md#save-packets-that-complete-matching-events) |
@@ -116,6 +117,7 @@ the stored representation.
 | 19 | Selected DNS exchange is incomplete, invalid or ambiguous |
 | 20 | Incomplete, invalid or unsupported application message stream |
 | 21 | Message number outside the application catalog |
+| 22 | Selected MQTT control has no trusted complete exchange |
 
 Diagnostics go to standard error. A late error can leave earlier complete lines on standard output. Check the process exit code before treating a result as complete.
 

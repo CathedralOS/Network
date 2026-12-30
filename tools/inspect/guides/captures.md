@@ -12,13 +12,14 @@ Use [input.omg](../input.omg) to trace file offsets and read decisions. Check ca
 - [Save whole flows matching an event](#save-whole-flows-matching-an-event)
 - [Save a DNS exchange](dns.md)
 - [Save an HTTP exchange](#save-an-http-exchange)
+- [Save an MQTT exchange](#save-an-mqtt-exchange)
 - [Inspector stack checks](#inspector-stack-checks)
 
 ## Streaming larger captures
 
 The inspector reads sequentially and retains a 1 MiB window. Each classic packet including its 16-byte header or each complete PCAPNG block must fit. Header, payload and block trailer splits across reads are handled by retaining an incomplete suffix. Previously emitted records are discarded. Positions, packet numbering, predicates, section boundaries and interface clocks survive refills. The packet dissector has a separate 262,144-byte frame budget and can report `limit`.
 
-On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe for single-pass commands. [Whole flows](#save-whole-flows-matching-an-event), [DNS exchanges](dns.md) and [HTTP exchanges](#save-an-http-exchange) require a seekable file. The input must reach EOF for successful completion. The [streaming benchmark](../../../tests/benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
+On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe for single-pass commands. [Whole flows](#save-whole-flows-matching-an-event), [DNS exchanges](dns.md), [HTTP exchanges](#save-an-http-exchange) and [MQTT exchanges](#save-an-mqtt-exchange) require a seekable file. The input must reach EOF for successful completion. The [streaming benchmark](../../../tests/benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
 
 ## Capture metadata
 
@@ -278,6 +279,50 @@ do not invalidate other completed exchanges. The pair index stores up to
 pending requests per connection. It uses another 4,034,560 mapped bytes
 on Linux x86-64. Exceeding the index or decoder limits returns code 4.
 For larger bodies use [single-flow object export](objects.md).
+
+## Save an MQTT exchange
+
+Use the [reply fields](events.md#match-mqtt-replies) to select the
+PUBLISH and all related control packets from one exchange. In this
+sample both publishers have packet ID 2 outstanding at once. The filter
+matches the PUBCOMP in packet 25. The output contains original packets
+19, 20, 23 and 25 in capture order.
+
+```sh
+build/inspect/inspect tests/differential/mqtt.pcap --decode mqtt 19883 \
+    --capture-exchanges --where 'mqtt.complete=true && mqtt.time>=0.04' >build/publication.pcap
+tshark -n -r build/publication.pcap -d tcp.port==19883,mqtt -T fields -e mqtt.msgtype -e mqtt.msgid
+```
+
+Use `--decode mqtt5 PORT` for MQTT 5. An opening control, intermediate
+stage or terminal reply can select the entire exchange. CONNECT,
+SUBSCRIBE, UNSUBSCRIBE, PINGREQ and QoS 1 PUBLISH each have one reply.
+A QoS 2 exchange includes PUBLISH, PUBREC, PUBREL and PUBCOMP. A
+negative MQTT 5 PUBREC ends it early. Inspect reason codes to determine
+success. The broker's onward delivery uses its own connection and
+identifiers.
+
+Without a predicate this command selects all observed exchanges and
+skips controls without a reply. An explicit match on QoS 0, DISCONNECT
+or AUTH fails with exit 22. The same exit applies to a selected
+unpaired or ambiguous control, an unresolved topic alias in a selected
+exchange or a selected request without its final reply. These failures
+precede the output header. A gap can prevent a control from being
+decoded at all. Review the ordinary decoder summary for losses.
+
+The predicate uses the original completing packet. The export
+includes split segments and each shared payload packet once, including
+any unrelated data or credentials it contains. Separate ACKs, connection
+setup and earlier topic alias assignments are excluded unless selected
+independently. Use [whole flows](#save-whole-flows-matching-an-event)
+to keep that context or replay the strict MQTT decoder.
+
+The same seekable input, two checked scans and capture metadata rules
+apply as for whole flows. The additional index holds 131,072 ranges
+across 4,096 connections, including unselected openings and intermediate
+stages. It reserves about 4.6 MiB on Linux x86-64. The reply queue holds
+16 outstanding or disputed keys per connection. Exceeding a budget
+returns exit 4 before output.
 
 ## Inspector stack checks
 

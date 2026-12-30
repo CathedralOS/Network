@@ -1,294 +1,36 @@
-// Associate each complete query with the slot that the DNS evidence
-// tracker assigned it. Responses can arrive in any order. Append ranges
-// in sender order so a single replay can recover splits and coalescing.
+// UDP datagrams and TCP-framed DNS messages share the same reply
+// criteria. Only the DNS observer can identify a unique question.
+use views/exchange_ranges.omg as ranges;
 use {network_dns_observe}/observe.omg as evidence;
 
-public const LIMIT: i32 = 4;
-public const UNPAIRED: i32 = 19;
-
-public data Message [copy] {
-    start: u64;
-    request: u64;
-    status: u8;
-    slot: u8;
-    selected: bool8;
-    valid: bool8;
-}
-
-public data Batch {
-    messages: [Message; 32];
-    count: u64;
-    error: i32;
-}
-
-public data Range {
-    start: u64;
-    stop: u64;
-    next: u64;
-    selected: bool8;
-    valid: bool8;
-}
-
-public data Flow {
-    pending: [u64; 16];
-    first: [u64; 2];
-    last: [u64; 2];
-}
-
-public data Totals {
-    stored: u64;
-    awaiting: u64;
-    error: i32;
-}
-
-public data Plan {
-    flows: [Flow; 4096];
-    ranges: [Range; 131072];
-    totals: Totals;
-}
-
-public machine observed(
-    finding: |evidence|::Finding,
-    start: u64,
-    selected: bool8,
-    valid: bool8
-) -> Message {
-    Message {
-        start: start,
-        request: finding.request,
-        status: finding.status,
-        slot: finding.query_slot,
-        selected: selected,
-        valid: valid
-    }
-}
-
-// A single sender can answer 16 outstanding questions while adding
-// another 16 without replies. More requires a tracker eviction.
 public machine observe(
-    batch: @mutable Batch,
+    batch: @mutable |ranges|::Batch,
     finding: |evidence|::Finding,
     start: u64,
     selected: bool8,
     valid: bool8
 ) {
-    let message_index: u64 = batch.count;
-    match {
-        finding.history_lost || finding.evicted != 0 -> {
-            batch.error = LIMIT;
-        },
-        finding.status != |evidence|::QUERY && finding.status != |evidence|::MATCHED -> {
-            match selected && batch.error == 0 {
-                true -> {
-                    batch.error = UNPAIRED;
-                },
-                false -> {}
-            };
-        },
-        message_index >= 32 -> {
-            batch.error = LIMIT;
-        },
-        _ -> {
-            batch.messages[message_index] = observed(finding, start, selected, valid);
-            batch.count = message_index + 1;
-        }
+    let tracked: bool8 = finding.status == |evidence|::QUERY || finding.status == |evidence|::MATCHED;
+    let slot: u8 = match tracked {
+        true -> finding.query_slot,
+        false -> 0
     };
-}
-
-machine append(
-    totals: @mutable Totals,
-    ranges: @mutable [Range],
-    flow: @mutable Flow,
-    side: u64,
-    packet: u64,
-    message: Message,
-    selected: bool8
-) -> u64
-    requires side < 2
-{
-    let range_index: u64 = totals.stored;
-    let previous: u64 = flow.last[side];
-    let link: u64 = match {
-        range_index >= ranges.length -> {
-            totals.error = LIMIT;
-            0
+    match finding.history_lost || finding.evicted != 0 {
+        true -> {
+            batch.error = |ranges|::LIMIT;
         },
-        _ -> {
-            ranges[range_index] = Range {
-                start: message.start,
-                stop: packet,
-                selected: selected,
-                valid: message.valid,
-                ..
-            };
-            let position: u64 = range_index + 1;
-            match previous > 0 && previous <= ranges.length {
-                true -> {
-                    ranges[previous - 1].next = position;
-                },
-                false -> {
-                    flow.first[side] = position;
+        false ->
+            |ranges|::enqueue(
+                batch,
+                |ranges|::Message {
+                    start: start,
+                    previous: finding.request,
+                    opening: finding.status == |evidence|::QUERY,
+                    complete: finding.status == |evidence|::MATCHED,
+                    slot: slot,
+                    selected: selected,
+                    valid: valid
                 }
-            };
-            totals.stored = position;
-            flow.last[side] = position;
-            position
-        }
+            )
     };
-    link
-}
-
-public machine record(
-    totals: @mutable Totals,
-    ranges: @mutable [Range],
-    flow: @mutable Flow,
-    side: u64,
-    packet: u64,
-    message: Message
-) {
-    let slot: u64 = message.slot as u64;
-    let query: u64 = match slot > 0 && slot <= 16 {
-        true -> flow.pending[slot - 1],
-        false -> 0
-    };
-    match {
-        totals.error != 0 -> {},
-        side >= 2 || message.start == 0 || message.start > packet || slot == 0 || slot > 16 -> {
-            totals.error = UNPAIRED;
-        },
-        message.status == |evidence|::QUERY -> {
-            // A reused slot cannot satisfy an older selected query. Keep
-            // its outstanding count even after the correlation deadline.
-            let retained: u64 = append(totals, ranges, flow, side, packet, message, message.selected);
-            flow.pending[slot - 1] = retained;
-            match message.selected {
-                true -> {
-                    totals.awaiting = totals.awaiting +| 1;
-                },
-                false -> {}
-            };
-        },
-        message.status != |evidence|::MATCHED || query == 0 || query > ranges.length -> {
-            totals.error = UNPAIRED;
-        },
-        _ -> {
-            flow.pending[slot - 1] = 0;
-            let matched: bool8 = ranges[query - 1].selected;
-            match {
-                ranges[query - 1].stop != message.request || message.request >= packet -> {
-                    totals.error = UNPAIRED;
-                },
-                !matched && !message.selected -> {},
-                !ranges[query - 1].valid || !message.valid -> {
-                    totals.error = UNPAIRED;
-                },
-                _ -> {
-                    ranges[query - 1].selected = true;
-                    match matched {
-                        true -> {
-                            totals.awaiting = totals.awaiting -| 1;
-                        },
-                        false -> {}
-                    };
-                    _ = append(totals, ranges, flow, side, packet, message, true);
-                }
-            };
-        }
-    };
-}
-
-public machine save(
-    totals: @mutable Totals,
-    ranges: @mutable [Range],
-    flow: @mutable Flow,
-    side: u64,
-    packet: u64,
-    batch: @Batch,
-    message_index: u64
-)
-    terminates by 32 -| message_index
-{
-    match {
-        totals.error == LIMIT -> {},
-        batch.error != 0 -> {
-            totals.error = batch.error;
-        },
-        message_index < batch.count && message_index < 32 -> record(totals, ranges, flow, side, packet, batch.messages[message_index]),
-        _ -> {}
-    };
-    transition {
-        totals.error != 0 || message_index >= batch.count || message_index >= 32 -> {},
-        _ -> save(totals, ranges, flow, side, packet, batch, message_index + 1)
-    }
-}
-
-public machine result(
-    totals: @Totals
-) -> i32 {
-    transition {
-        totals.error != 0 -> totals.error,
-        totals.awaiting > 0 -> UNPAIRED,
-        _ -> 0
-    }
-}
-
-machine advance(
-    ranges: @[Range],
-    packet: u64,
-    link: u64
-) -> u64
-    terminates by ranges.length -| link
-{
-    let next: u64 = match link > 0 && link <= ranges.length {
-        true -> ranges[link - 1].next,
-        false -> 0
-    };
-    transition {
-        link == 0 || link > ranges.length -> 0,
-        ranges[link - 1].selected && packet <= ranges[link - 1].stop -> link,
-        next <= link || next > ranges.length -> 0,
-        _ -> advance(ranges, packet, next)
-    }
-}
-
-public machine selected(
-    ranges: @[Range],
-    flow: @mutable Flow,
-    side: u64,
-    packet: u64
-) -> bool8
-    requires side < 2
-{
-    let link: u64 = advance(ranges, packet, flow.first[side]);
-    flow.first[side] = link;
-    transition {
-        link == 0 || link > ranges.length -> false,
-        _ -> packet >= ranges[link - 1].start
-    }
-}
-
-public machine packet(
-    plan: @mutable Plan,
-    batch: @mutable Batch,
-    checking: bool8,
-    slot: u64,
-    number: u64,
-    reverse: bool8,
-    payload: bool8
-) -> bool8 {
-    let side: u64 = match reverse {
-        true -> 1,
-        false -> 0
-    };
-    let keep: bool8 = match {
-        slot == 0 || slot > 4096 || side >= 2 || !payload -> false,
-        checking -> selected(@plan.ranges[..], @mutable plan.flows[slot - 1], side, number),
-        _ -> {
-            save(@mutable plan.totals, @mutable plan.ranges[..], @mutable plan.flows[slot - 1], side, number, batch, 0);
-            false
-        }
-    };
-    batch.count = 0;
-    batch.error = 0;
-    keep
 }
