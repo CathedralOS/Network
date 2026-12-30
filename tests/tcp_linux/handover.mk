@@ -31,7 +31,7 @@ define verify_tcp
 	        next
 	    }
 	    {
-	        if (unavailable && $$1>unavailable) bad=1
+	        if ((unavailable && $$1>unavailable) || (profile=="neither" && $$1>withdraw)) bad=1
 	        router=($$1>withdraw && (!restore || $$1<restore) ? second : first)
 	        if ($$9!=2 || int($$8/4)%2) bad=1
 	    }
