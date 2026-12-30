@@ -1,0 +1,366 @@
+// TCP length framing and bounded transaction evidence for an entire
+// capture. Complete messages in one segment never need a pending slot.
+use ordered.omg as order;
+use {network_dns}/stream.omg as dns;
+use {network_dns_observe}/observe.omg as obs;
+use {omega}/language/core/collections/slice.omg;
+
+public data Sender {
+    tcp: |order|::State;
+    start: u64;
+    slot: u64;
+    offset: u64;
+    number: u64;
+}
+
+public data Scratch {
+    claimed: bool8;
+    bytes: [u8; 65537];
+    used: u64;
+}
+
+public data Batch {
+    packet: u64;
+    length: u64;
+    at: u64;
+}
+
+public data Event [copy] {
+    ready: bool8;
+    start: u64;
+    offset: u64;
+    number: u64;
+    length: u64;
+}
+
+public machine status(
+    s: @Sender
+) -> u8 {
+    |order|::final_status(@s.tcp, s.slot != 0)
+}
+
+machine release(
+    s: @mutable Sender,
+    pool: @mutable [Scratch]
+) {
+    let key: u64 = s.slot;
+    match key > 0 && key <= pool.length {
+        true -> {
+            pool[key - 1].claimed = false;
+        },
+        false -> {}
+    };
+    s.slot = 0;
+}
+
+public machine reset(
+    s: @mutable Sender,
+    pool: @mutable [Scratch]
+) {
+    match s.tcp.status <= |order|::RUNNING && !s.tcp.fin {
+        true -> {
+            s.tcp.status = |order|::RESET;
+            release(s, pool);
+        },
+        false -> {}
+    };
+}
+
+machine close(
+    s: @mutable Sender,
+    pool: @mutable [Scratch]
+) {
+    match s.tcp.status == |order|::RUNNING && s.slot != 0 {
+        true -> {
+            s.tcp.status = |order|::PARTIAL;
+        },
+        false -> {}
+    };
+    release(s, pool);
+}
+
+public machine begin(
+    s: @mutable Sender,
+    pool: @mutable [Scratch],
+    seg: |order|::Segment,
+    length: u64
+) -> Batch {
+    let data: bool8 = |order|::accept(@mutable s.tcp, seg, length);
+    match s.tcp.status >|order|::RUNNING || (s.tcp.fin && !data) {
+        true -> close(s, pool),
+        false -> {}
+    };
+    mutable batch: Batch;
+    batch.packet = seg.packet;
+    batch.length = match data {
+        true -> length,
+        false -> 0
+    };
+    move batch
+}
+
+public machine next(
+    s: @mutable Sender,
+    pool: @mutable [Scratch],
+    b: @mutable Batch,
+    payload: @[u8],
+    out: @mutable [u8; 65535]
+) -> Event {
+    let pos: u64 = b.at;
+    let key: u64 = s.slot;
+    let e: Event = match {
+        pos >= b.length || s.tcp.status != |order|::RUNNING -> Event { .. },
+        b.length != payload.length || key > pool.length -> {
+            s.tcp.status = |order|::INVALID;
+            Event { .. }
+        },
+        key == 0 -> start(s, pool, b, @payload[pos..], out),
+        _ -> {
+            let event: Event = resume(s, @mutable pool[key - 1], b, @payload[pos..], out);
+            match event.ready {
+                true -> release(s, pool),
+                false -> {}
+            };
+            event
+        }
+    };
+    match s.tcp.status >|order|::RUNNING || (s.tcp.fin && b.at == b.length) {
+        true -> close(s, pool),
+        false -> {}
+    };
+    e
+}
+
+machine start(
+    s: @mutable Sender,
+    pool: @mutable [Scratch],
+    b: @mutable Batch,
+    bytes: @[u8],
+    out: @mutable [u8; 65535]
+) -> Event {
+    s.start = b.packet;
+    let f: |dns|::Frame = |dns|::decode(bytes, false);
+    let e: Event = match f.status {
+        |dns|::OK -> {
+            b.at = b.at +| f.consumed;
+            complete(s, bytes, f.length, out)
+        },
+        |dns|::SHORT -> {
+            s.slot = save(pool, bytes, 0);
+            b.at = b.length;
+            match s.slot == 0 {
+                true -> {
+                    s.tcp.status = |order|::LIMIT;
+                },
+                false -> {}
+            };
+            Event { .. }
+        },
+        _ -> {
+            s.tcp.status = |order|::INVALID;
+            Event { .. }
+        }
+    };
+    e
+}
+
+machine save(
+    pool: @mutable [Scratch],
+    bytes: @[u8],
+    i: u64
+) -> u64
+    terminates by pool.length -| i
+{
+    let ready: bool8 = i < pool.length && !pool[i].claimed && |slice|::copy_bytes_range(bytes, @mutable pool[i].bytes[..], 0, 0, bytes.length);
+    match ready && i < pool.length {
+        true -> {
+            pool[i].claimed = true;
+            pool[i].used = bytes.length;
+        },
+        false -> {}
+    };
+    transition {
+        i >= pool.length -> 0,
+        ready -> i + 1,
+        _ -> save(pool, bytes, i + 1)
+    }
+}
+
+machine resume(
+    s: @mutable Sender,
+    slot: @mutable Scratch,
+    b: @mutable Batch,
+    bytes: @[u8],
+    out: @mutable [u8; 65535]
+) -> Event {
+    let extra: u64 = match slot.used == 1 && bytes.length != 0 {
+        true -> {
+            slot.bytes[1] = bytes[0];
+            slot.used = 2;
+            1
+        },
+        false -> 0
+    };
+    let f: |dns|::Frame = |dns|::decode(@slot.bytes[..2], false);
+    let end: u64 = f.length +| 2;
+    let need: u64 = end -| slot.used;
+    let available: u64 = bytes.length -| extra;
+    let n: u64 = match available < need {
+        true -> available,
+        false -> need
+    };
+    let e: Event = match {
+        f.status != |dns|::SHORT || end > 65537 || slot.used < 2 || slot.used > end || !|slice|::copy_bytes_range(bytes, @mutable slot.bytes[..], extra, slot.used, n) -> {
+            s.tcp.status = |order|::INVALID;
+            Event { .. }
+        },
+        _ -> {
+            slot.used = slot.used +| n;
+            b.at = b.at +| extra +| n;
+            match slot.used == end {
+                true -> complete(s, @slot.bytes[..end], f.length, out),
+                false -> Event { .. }
+            }
+        }
+    };
+    e
+}
+
+machine complete(
+    s: @mutable Sender,
+    bytes: @[u8],
+    n: u64,
+    out: @mutable [u8; 65535]
+) -> Event {
+    let e: Event = match |slice|::copy_bytes_range(bytes, @mutable out[..], 2, 0, n) {
+        true -> {
+            let start: u64 = s.offset;
+            s.offset = start +| n +| 2;
+            s.number = s.number +| 1;
+            Event {
+                ready: true,
+                start: s.start,
+                offset: start,
+                number: s.number,
+                length: n
+            }
+        },
+        false -> {
+            s.tcp.status = |order|::INVALID;
+            Event { .. }
+        }
+    };
+    e
+}
+
+public data Queue {
+    claimed: bool8;
+    pending: u64;
+    table: |obs|::Table;
+}
+
+public data Tracker {
+    map: [u8; 4096];
+    queues: [Queue; 64];
+    losses: u64;
+}
+
+machine acquire(
+    queues: @mutable [Queue],
+    i: u64
+) -> u8
+    terminates by 64u64 -| i
+{
+    let ready: bool8 = i < queues.length && i < 64 && !queues[i].claimed;
+    match ready && i < queues.length {
+        true -> {
+            mutable table: |obs|::Table;
+            queues[i].table = move table;
+            queues[i].pending = 0;
+            queues[i].claimed = true;
+        },
+        false -> {}
+    };
+    transition {
+        i >= queues.length || i >= 64 -> 255,
+        ready -> (i + 1) as u8,
+        _ -> acquire(queues, i + 1)
+    }
+}
+
+public machine retire(
+    t: @mutable Tracker,
+    index: u64
+) {
+    match index < 4096 {
+        true -> {
+            let n: u64 = t.map[index] as u64;
+            match n > 0 && n <= 64 {
+                true -> {
+                    t.queues[n - 1].claimed = false;
+                },
+                false -> {}
+            };
+            t.map[index] = 0;
+        },
+        false -> {}
+    };
+}
+
+// Each flow has a unique zero-based index. No expiry without a clock.
+// Loss of a queue cannot turn a subsequent reply into a unique match.
+public machine observe(
+    t: @mutable Tracker,
+    index: u64,
+    reverse: bool8,
+    packet: u64,
+    bytes: @[u8]
+) -> |obs|::Finding {
+    let f: |obs|::Finding = match {
+        index >= 4096 || packet == 0 -> |obs|::Finding { status: |obs|::INVALID, .. },
+        _ -> {
+            match t.map[index] == 0 {
+                true -> {
+                    t.map[index] = acquire(@mutable t.queues[..], 0);
+                    match t.map[index] == 255 {
+                        true -> {
+                            t.losses = t.losses +| 1;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            let n: u64 = t.map[index] as u64;
+            match {
+                n == 0 || n > 64 -> |obs|::Finding { status: 8, history_lost: true, .. },
+                _ -> {
+                    let side: u8 = match reverse {
+                        true -> 1,
+                        false -> 0
+                    };
+                    let e: |obs|::Event = |obs|::Event { flow: index + 1, record_id: packet, direction: side, .. };
+                    let found: |obs|::Finding = |obs|::observe(@mutable t.queues[n - 1].table, e, bytes, 1);
+                    match {
+                        found.evicted != 0 -> {
+                            t.losses = t.losses +| 1;
+                        },
+                        found.status == |obs|::QUERY -> {
+                            t.queues[n - 1].pending = t.queues[n - 1].pending +| 1;
+                        },
+                        found.status == |obs|::MATCHED -> {
+                            t.queues[n - 1].pending = t.queues[n - 1].pending -| 1;
+                        },
+                        _ -> {}
+                    };
+                    match t.queues[n - 1].pending == 0 {
+                        true -> retire(t, index),
+                        false -> {}
+                    };
+                    found
+                }
+            }
+        }
+    };
+    f
+}

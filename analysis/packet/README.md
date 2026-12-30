@@ -150,6 +150,11 @@ sets `overflow` and produces `LIMIT` with the earlier fields retained.
 
 ## DNS answers
 
+`inspect_dns(bytes)` accepts a standalone DNS message of up to 65535
+bytes, starting at its transaction ID. Pass the payload after removing
+any transport framing. This uses the UDP DNS dissector with offsets
+relative to the message, no transport fields and `dns_by_port=false`.
+
 Inspect the first question and up to eight answers in wire order. More
 than one question leaves the first visible and stops with `UNSUPPORTED`.
 Budget checks can stop earlier with `LIMIT` before an answer would exceed

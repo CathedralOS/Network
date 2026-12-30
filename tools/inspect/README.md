@@ -621,6 +621,41 @@ The target and ALPN predicates compare captured bytes without printing
 them. The tree exposes their lengths and spans. A hint carries no address
 authorization, and an offered ALPN does not establish its use.
 
+## Query DNS over TCP across conversations
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --where 'dns.qname=example.test && dns.response_to=4'
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --tsv tcp.stream,dns.id,dns.qtype,dns.tcp.offset,dns.tcp.start_packet,dns.response_to
+```
+
+Select a known plaintext DNS port. Each complete length-prefixed message
+produces a separate event, even when several finish in the same packet.
+The example's queries both finish in packet 4. Their replies finish in
+packets 5 and 6 in reverse order. The first command selects only packet 6.
+Correlation runs before filtering. JSON includes numeric metadata and a
+`dns_tcp_summary`. It omits names and answer contents. Select answer
+fields explicitly in TSV.
+
+TCP and frame fields, including `frame.contains`, use the completion
+packet. DNS field offsets in TSV start at the DNS ID, excluding the
+two-byte prefix. For the stream position add `dns.tcp.offset` and 2.
+`dns.tcp.length` excludes the prefix. The start packet and zero-based
+stream offset identify its first byte. The message number starts at
+one independently per direction.
+
+`dns.response_to` identifies a unique matching query's completion
+packet. `dns.tcp.correlation` codes are 1 query, 2 matched, 3 ambiguous,
+4 unmatched, 5 incomplete, 6 unsupported, 7 invalid and 8 unavailable
+history. `dns.tcp.matches` counts retained candidates. Use
+`dns.tcp.status=ok` separately to test DNS dissection. This field uses
+the same codes as packet status, numeric in JSON and symbolic in TSV.
+
+The [streaming DNS profile](../../analysis/streams/README.md#streaming-dns-over-tcp)
+requires an observed SYN and ordered TCP data per sender. Check the
+summary for gaps, invalid lengths and capture cuts. Resource limits,
+including lost history, return exit 4. For reordered segments in a
+single conversation use the following mode.
+
 ## DNS over TCP
 
 ```sh

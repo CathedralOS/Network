@@ -236,6 +236,16 @@ around a token are optional. Only the names in the catalog are valid.
 dissectors. A combined expression retains both scope bits so a single
 profile can reject the mismatch before reading input.
 
+## DNS messages over TCP
+
+Use `display.matches_dns` with the completion packet, its context, and an
+independent `packet.inspect_dns` report with the corresponding message
+bytes. Packet search and metadata refer to the completion frame. DNS
+question and service binding predicates use the message. Protocol
+presence and wire field predicates see both reports. Set derived
+`dns.tcp.*` fields and `dns.response_to` in the DNS event scope. Existing
+wire predicates such as `dns.id` still work without this scope for UDP.
+
 ## Sensitive string predicates
 
 Use `display.matches_strings` to bind the current event's Host or SNI
