@@ -12,16 +12,16 @@ make -j2 verify
 make source-check
 ```
 
-The [9e7c3b2](https://github.com/CathedralOS/Network/commit/9e7c3b2f2b5f28da45a70511a9c494940a7695ea)
-source tree passed 662 native/Psi comparisons from 64 test roots and
-74 source checks with Omega b74e4359 and Cathedral cca8bf49. The Cathedral adapter and replay require
+The [0797d2a](https://github.com/CathedralOS/Network/commit/0797d2a446a8864374968d7af5f35fa3ab8ae7b0)
+source tree passed 753 native/Psi comparisons from 66 test roots and
+80 source checks with Omega b74e4359 and Cathedral cca8bf49. The Cathedral adapter and replay require
 the sibling Cathedral checkout. Use `make test` for the standalone roots.
 The compiler verifies the source graphs separately. Per-root logs are in
 `build/check/<path>/results.log`. A root with no comparisons fails.
 
 The same checkout passed `make -f tests/schema/Makefile` with protoc and
 `make -f tests/differential/Makefile compare` with
-TShark 4.4.19. The CLI listed 254 field definitions and 472 filter
+TShark 4.4.19. The CLI listed 268 field definitions and 565 filter
 entries. Of those fields the [numeric map](../tests/differential/fields.tsv)
 explicitly compares 197 names in 65 packet rows. Separate checks cover
 [DNS service records](../tests/differential/README.md#multicast-dns-and-service-records)
@@ -132,7 +132,7 @@ Use trusted dependencies. Do not substitute a live public peer.
   connection counts, certificate failures and close accounting.
 - [MQTT](../clients/mqtt/) uses a local Mosquitto broker and an
   independent subscriber. Run `make -f tests/mqtt_tls/Makefile trace` for
-  [TLS](../hosted/mqtt/) on IPv4 and IPv6 and 11 socket lifetimes. The [inspector](../tools/inspect/) compares
+  [TLS](../hosted/mqtt/) on IPv4 and IPv6 and 15 socket lifetimes. The [inspector](../tools/inspect/) compares
   all 14 control packet types in a separate loopback capture.
 - [TURN](../clients/turn/) uses the classic authenticated IPv4 UDP
   profile with coturn. Run `make -f tests/turn/Makefile` on Linux with

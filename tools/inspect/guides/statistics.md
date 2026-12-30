@@ -128,11 +128,16 @@ reassembly, TCP DNS or encrypted DNS transports.
 
 ## Response latency
 
-Use `--latency` to measure the elapsed time between request and final
-response. HTTP/1.1 measures the entire transfer, including any
+Use `--latency` to measure elapsed time between request and response. HTTP/1.1 measures the entire transfer, including any
 response body. Use `--decode dns PORT` for length-prefixed messages over
 TCP and `--dns` for UDP port 53. Filter before aggregation to isolate
 a service, flow or response class.
+
+For [TLS](events.md#time-the-first-tls-response) use `--decode tls PORT`
+or `--decode proxy PORT`. Both measure the first server reaction to a
+visible ClientHello, including a HelloRetryRequest or immediate fatal
+alert. With a proxy, group by `proxy.target_port` to compare tunnels.
+The CONNECT response itself contributes no TLS sample.
 
 For [cleartext HTTP/2](events.md#follow-concurrent-http2-responses),
 `http2.time` measures from the opening request HEADERS packet to the
@@ -144,9 +149,11 @@ statuses, DATA, trailers and resets make no latency sample. To examine
 body completion times, filter on `http2.complete=true` and export
 `http2.elapsed` with `--tsv`.
 
-For [MQTT 3.1.1](events.md#match-mqtt-replies), each selected CONNACK,
+For [MQTT 3.1.1](events.md#match-mqtt-replies) or [MQTT 5](events.md#query-mqtt-5),
+each selected CONNACK,
 PUBACK, PUBCOMP, SUBACK, UNSUBACK or PINGRESP contributes once. The
-elapsed time for QoS 2 runs from PUBLISH to PUBCOMP. Inspect individual
+elapsed time for QoS 2 runs from PUBLISH to PUBCOMP, or to a negative
+PUBREC in MQTT 5. Inspect individual
 `mqtt.step_time` fields for the intermediate stages. Unmatched, ambiguous
 or untimed final controls add to `missing`.
 For connection setup, see [TCP initial round-trip time](tcp.md#initial-round-trip-time).
@@ -161,7 +168,7 @@ build/inspect/inspect tests/replay/dns.pcap --dns --latency --flows 512 --where 
 
 ### Group responses by a numeric field
 
-Add `--by FIELD` after `--latency` for HTTP/1.1 or HTTP/2 responses, DNS replies over
+Add `--by FIELD` after `--latency` for HTTP or TLS responses, DNS replies over
 UDP or TCP, MQTT terminal controls or TCP ACK round trips. Select a single numeric field as
 for `--values`. Use an indexed field to disambiguate repeated values.
 The selection runs after pairing. Unselected requests can still supply
