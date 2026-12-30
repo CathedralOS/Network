@@ -35,7 +35,18 @@ rejects the operation if a field cannot be sent as given.
 | cors-multiple-origins, all six lists | 6 | 0 |
 | cors-cookies, six host and credential combinations | 6 | 0 |
 | cors-preflight-cache-tainted, both directions | 2 | 0 |
-| **Total** | **100** | **6** |
+| http-cache/vary, single-entry cases | 13 | 0 |
+| http-cache/freshness, positive and zero max-age and no-store | 3 | 0 |
+| http-cache/304-update, ETag metadata renewal | 1 | 0 |
+| **Total** | **117** | **6** |
+
+[Private cache cases](revalidate.omg) use the
+[http-cache sources](https://github.com/web-platform-tests/wpt/tree/542a238f92a317d1c6bb0e4a172f8d75904b3435/fetch/http-cache)
+at the same revision. Project Expires onto equivalent positive or expired
+max-age values. For 304-update, check that refreshing the lifetime allows
+the next lookup to reuse the original body ID. Arbitrary response fields
+and the multiple simultaneous Vary entries case are outside these tests.
+The hosted API always contacts the peer, including for fresh entries.
 
 The stricter refusals are deliberate. Two field values contain byte
 0x01. The HTTP parser refuses them before they can trigger OPTIONS.
@@ -186,3 +197,39 @@ the reverse, then repeat the new mode. Chromium required a new
 preflight only when adding credentials. Network's pure permit key
 includes credential eligibility and refuses reuse in both directions.
 The application must revoke a stored permit after a failed operation.
+
+## Explicit If-None-Match
+
+An independent Chromium 156.0.8078.79 run used a fresh temporary profile
+and loopback only. Run the page on 127.0.0.1 port 30790 and set a host-only
+HttpOnly cookie. For each row use a distinct URL on port 30791. Issue
+two GETs with mode `cors`, credentials `omit` and cache `no-store` to
+observe the author request independently of the browser's own cache.
+Add If-None-Match on the second GET only when the first exposed an ETag.
+The unsolicited case uses just one GET.
+
+Echo the page origin, allow If-None-Match on a 204 preflight and set
+Access-Control-Max-Age to zero. Return 200 with body `public`, ETag
+`"r1"`, exposed ETag, Vary on Origin and Accept-Encoding and max-age
+600. Answer a conditional GET with an empty 304. Change only the items
+below. The 21 fetches produced 29 contacts, including nine OPTIONS and
+no credentials. The [peer checks](../refresh.omg) enforce the same
+decisions or the listed stricter response binding over HTTPS.
+
+| Change | Chromium result | Hosted refresh |
+| --- | --- | --- |
+| None | 304, r1 | 304, r1 |
+| Replace with 200 and r2 | 200, r2 | 200, r2 |
+| Hide tag on both calls | Two unconditional GETs | Same |
+| Remove origin on 304 | TypeError | Refuse |
+| Remove allowed fields on OPTIONS | TypeError, no GET | Refuse before GET |
+| Change tag to r2 on 304 | 304, r2 | Refuse |
+| Omit ETag on 304 | 304, hidden | Refuse |
+| Remove exposure on 304 | 304, hidden | Refuse |
+| Narrow Vary to Origin on 304 | 304, r1 | Refuse |
+| Set no-store on 304 | 304, r1 | Refuse |
+| Send 304 unconditionally | 304, r1 | Refuse |
+
+These six additional refusals protect the caller from reusing a body
+without a matching visible validator and stable variant. They constrain
+this opt-in helper, independent of ordinary Fetch field exposure.
