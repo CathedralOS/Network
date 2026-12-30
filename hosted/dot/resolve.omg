@@ -1,0 +1,189 @@
+// Strict DNS-over-TLS stub. The authentication name is never resolved.
+// Every question, including a CNAME follow-up, uses the same approved peer.
+use {network_dns}/rrset.omg as rr;
+use {network_dns}/stream.omg;
+use {network_dns_client}/resolver.omg;
+use {network_dns_client}/cache.omg;
+use {network_racing}/race.omg;
+use {network_hosted_racing}/dial.omg;
+use {network_tls_flow}/channel.omg;
+use {system}/network/network.omg as net;
+use {omega}/language/core/collections/slice.omg;
+
+public const OK: u8 = |channel|::OK;
+public const REFUSED: u8 = |channel|::REFUSED;
+public const CONNECT_FAILED: u8 = 3;
+public const TLS_FAILED: u8 = |channel|::TLS_FAILED;
+public const IO_FAILED: u8 = |channel|::IO_FAILED;
+public const INVALID_REPLY: u8 = |channel|::INVALID;
+public const LIMIT: u8 = |channel|::LIMIT;
+public const TIMEOUT: u8 = |channel|::TIMEOUT;
+
+public data Result [copy] {
+    outcome: u8;
+    attempts: u64;
+    tls_version: i32;
+    answer: |rr|::Result;
+}
+
+data Frame {
+    used: u64;
+    bytes: [u8; 65537];
+}
+
+public machine resolve(
+    grant: @[u8],
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    ca: @[u8],
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable r: Result;
+    mutable lookup: |resolver|::Lookup;
+    mutable local: |cache|::Cache;
+    let start: u64 = |channel|::now();
+    let deadline: u64 = start +| (timeout_ms as u64);
+    let policy: |resolver|::Policy = |resolver|::Policy {
+        peer: endpoint.grant,
+        allow_tcp: false,
+        attempts: 1,
+        timeout: 301
+    };
+    let valid: bool8 = timeout_ms > 0 && timeout_ms <= 300000 && start < deadline && |slice|::bytes_equal(grant, server) && |channel|::valid(server, ca)
+        && |resolver|::begin(@mutable lookup, @mutable local, name, kind, policy, start / 1000);
+    r.outcome = match valid {
+        true -> blocks? ask(@mutable r, @mutable lookup, @mutable local, endpoint, server, ca, deadline),
+        false -> REFUSED
+    };
+    match r.outcome == OK {
+        true -> {
+            r.answer = lookup.result;
+            // Bound even the first answer's lifetime by time spent on the network.
+            r.answer.ttl = |cache|::remaining(lookup.result.ttl, start / 1000, |channel|::now() / 1000);
+        },
+        false -> {}
+    };
+    r
+}
+
+machine ask(
+    r: @mutable Result,
+    lookup: @mutable |resolver|::Lookup,
+    local: @mutable |cache|::Cache,
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    ca: @[u8],
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let now: u64 = |channel|::now();
+    let entries: [|race|::Candidate; 1] = [endpoint];
+    mutable route: |race|::Race = |race|::begin(@entries[..], endpoint.family, 50, now, deadline);
+    mutable question: [u8; 275];
+    let attempt: u64 = r.attempts;
+    let n: u64 = match attempt < 9 && !lookup.tcp {
+        true -> |resolver|::prepare(lookup, @mutable question[2..], attempt as u16, now / 1000),
+        false -> 0
+    };
+    let size: u64 = |stream|::prefix(@mutable question[..], n);
+    let status: u8 = match {
+        now >= deadline -> TIMEOUT,
+        route.status != |race|::RUNNING -> REFUSED,
+        size == 0 || size > 275 -> INVALID_REPLY,
+        _ -> {
+            r.attempts = attempt +| 1;
+            mutable frame: Frame;
+            let outcome: u8 = blocks? connect(@mutable route, |dial|::Live::Idle { }, server, ca, @question[..size], @mutable frame, r);
+            let end: u64 = |channel|::now();
+            let generation: u64 = lookup.generation;
+            let count: u64 = frame.used;
+            match {
+                end >= deadline -> TIMEOUT,
+                outcome != OK -> outcome,
+                count < 14 || count > 65537 -> INVALID_REPLY,
+                !|resolver|::sent(lookup, generation, end / 1000, true) -> INVALID_REPLY,
+                !|resolver|::receive(lookup, local, generation, endpoint.grant, false, end / 1000, @frame.bytes[2..count]) -> INVALID_REPLY,
+                _ -> OK
+            }
+        }
+    };
+    transition {
+        status != OK -> status,
+        lookup.phase in |resolver|::Phase::Complete -> OK,
+        lookup.phase in |resolver|::Phase::Ready -> blocks? ask(r, lookup, local, endpoint, server, ca, deadline),
+        _ -> INVALID_REPLY
+    }
+}
+
+machine connect(
+    route: @mutable |race|::Race,
+    pending: |dial|::Live,
+    server: @[u8],
+    ca: @[u8],
+    question: @[u8],
+    frame: @mutable Frame,
+    r: @mutable Result
+) -> u8
+    blocks?
+    terminates?
+{
+    let step: |dial|::Progress = blocks? |dial|::step(route, pending, 250);
+    transition step {
+        |dial|::Progress::Failed -> CONNECT_FAILED,
+        |dial|::Progress::More { sockets } -> blocks? connect(route, sockets, server, ca, question, frame, r),
+        |dial|::Progress::Open { flow } -> blocks? exchange(flow, server, ca, question, route.deadline, frame, r)
+    }
+}
+
+machine exchange(
+    flow: |net|::ConnectedFlow,
+    server: @[u8],
+    ca: @[u8],
+    question: @[u8],
+    deadline: u64,
+    frame: @mutable Frame,
+    r: @mutable Result
+) -> u8
+    blocks?
+    terminates?
+{
+    let outcome: u8 = blocks? |channel|::exchange::<Frame, Result, receive>(@flow, server, ca, |channel|::DNS, question, deadline, frame, r);
+    _ = blocks? |net|::NetworkService::close_flow(flow);
+    outcome
+}
+
+machine receive(
+    frame: @mutable Frame,
+    r: @mutable Result,
+    version: i32,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8
+) -> u8
+    reaches none
+    terminates?
+{
+    r.tls_version = version;
+    let copied: bool8 = |slice|::copy_bytes_range(bytes, @mutable frame.bytes[..], 0, frame.used, bytes.length);
+    let n: u64 = frame.used +| bytes.length;
+    frame.used = n;
+    let result: u8 = match copied && n <= 65537 {
+        false -> LIMIT,
+        true -> {
+            let record: |stream|::Frame = |stream|::decode(@frame.bytes[..n], eof);
+            match {
+                record.status == |stream|::SHORT -> |channel|::MORE,
+                record.status == |stream|::OK && record.consumed == n -> OK,
+                _ -> INVALID_REPLY
+            }
+        }
+    };
+    result
+}

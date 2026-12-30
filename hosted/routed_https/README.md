@@ -7,8 +7,9 @@ also restricts the actual addresses the service may contact.
 
 Start at [fetch.omg](fetch.omg) for the public grant checks and dialer.
 [tls.omg](tls.omg) drives the winning connection through private
-[OpenSSL bindings](provider.omg). [message.omg](message.omg) prepares
-the request and publishes the bounded response. [model.omg](model.omg)
+[TLS over a connected flow](../tls_flow/). [message.omg](message.omg) prepares
+the request and parses authenticated prefixes. [delivery.omg](delivery.omg)
+publishes headers and body slices. [model.omg](model.omg)
 defines results, options and the shared clock.
 
 ## Authorization
@@ -64,7 +65,7 @@ sent. Revocation, CT and browser origin policy remain outside this adapter.
 
 ## Results and limits
 
-Only OK publishes `length` bytes in the caller's buffer. Check HTTP
+With `get`, only OK publishes `length` bytes in the caller's buffer. Check HTTP
 `status` separately, including for redirects. The result also reports
 DNS exchanges, permitted candidates, launched TCP attempts, the selected
 grant and TLS version. An endpoint selected at TCP time remains diagnostic
@@ -79,6 +80,38 @@ retains at most 80 KiB of HTTP input, returns up to 64 KiB of body and
 limits TLS wire traffic to 512 KiB per direction. Host libraries have
 their own internal allocation limits. Partial writes preserve their
 remaining ciphertext. WouldBlock uses Omega readiness polling.
+
+## Incremental delivery
+
+Use `fetch.stream::<State, Sink>` with the same grants, CA files, endpoints
+and options as `get`. Replace the body buffer with `max_body` (0–65536 bytes)
+and `@mutable state`. Implement `delivery.Consumer<State>` in Omega with
+`reaches none`. See [the record consumer](../../tests/routed_https/streaming.omg)
+and include the pure [HTTP package](../../protocols/http/) as a direct
+dependency to inspect `metadata.Block` fields.
+
+The first callback has an empty body slice and the checked header block,
+including repeated fields such as Set-Cookie in arrival order. It excludes
+trailers. A 16 KiB bound applies to the serialized fields. A declared body
+over budget fails before the first callback. A 304 response can advertise
+a longer representation without sending it.
+
+Later callbacks carry 1–2048 body bytes each. Fixed and EOF-delimited
+bodies can arrive before completion. Chunked data is delivered after
+the complete chunk and its terminating CRLF have been checked. Callbacks
+run synchronously on the request thread and count against the deadline.
+Returning false stops before another socket read and yields CANCELLED.
+
+During each callback, `response.length` is the body offset before the
+slice. After `stream` returns it counts all offered bytes, including any
+slice that caused cancellation. On timeout, truncation, malformed trailers
+or other failures a prefix may already have been delivered. Commit
+consumer state only on OK. For untrusted workloads, check status and
+application policy before processing bytes.
+
+The parser retains the same bounded HTTP input prefix in both modes.
+Streaming avoids the 64 KiB staging buffer used by `get` and allows
+early cancellation. It does not increase the response size limit.
 
 ## Compiler requirement
 
@@ -103,5 +136,9 @@ check the connected peer, SNI, ALPN, Host and request target. The trace
 checks all resolver and target connections and their descriptor closure,
 including an IPv6 refusal followed by a winning IPv4 connection.
 An independent OpenSSL peer serves chunked and close-delimited bodies
-and an incomplete fixed-length body under negotiated HTTP/1.1.
+and incomplete fixed-length and chunked bodies under negotiated HTTP/1.1.
+The lab counts records that cross chunk boundaries, checks cancellation
+at the head and during a rate-limited response, and observes a partial
+prefix on timeout. It verifies the atomic buffer stays untouched for
+the same timed-out request.
 Reserve loopback ports 30700–30706 for this test.

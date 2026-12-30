@@ -24,27 +24,33 @@ check:
 	  printf 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n' >files/chunks; \
 	  printf 'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndone' >files/closed; \
 	  printf 'HTTP/1.1 200 OK\r\nContent-Length: 256\r\nConnection: close\r\n\r\nshort' >files/short; \
+	  printf 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n3\r\none\r\n2\r\n\nt\r\n3\r\nwo\n\r\n0\r\nSet-Cookie: invalid\r\n\r\n' >files/records; \
+	  printf 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n5\r\ntwo' >files/partial; \
+	  printf 'HTTP/1.1 304 Not Modified\r\nContent-Length: 5000\r\n\r\n' >files/empty; \
+	  printf 'HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 2\r\n\r\nxx' >files/malformed; \
+	  printf 'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n' >files/oversized; \
+	  for i in {1..3}; do printf 'X-Long: %06000d\r\n' "$$i" >>files/oversized; done; printf '\r\n' >>files/oversized; \
 	  (cd files; exec openssl s_server -quiet -HTTP -alpn http/1.1 -accept 127.0.0.2:30706 -cert ../app.pem -key ../app.key) >frames.log 2>&1 & peers+=($$!); \
 	  sleep .4; for pid in "$${peers[@]}"; do kill -0 "$$pid" || { cat unbound.log legacy.log frames.log; exit 1; }; done; \
 	  code=0; G_DEBUG=fatal-warnings timeout 35 $(TRACE) ../routed_https "$$PWD/ca.pem" </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then cat observed.log unbound.log legacy.log frames.log; exit "$$code"; fi; \
-	  for attempt in {1..30}; do grep -q "GET /slow " observed.log && break; sleep .1; done; \
+	  for attempt in {1..30}; do [[ $$(grep -c "GET /slow " observed.log) == 3 ]] && break; sleep .1; done; \
 	  kill "$${peers[0]}"; wait "$${peers[0]}"; unset 'peers[0]'; \
 	  diff -u expected.txt observed.log; \
 	  sed -n 's/^.*info: 127\.0\.0\.1 \(.* IN\)$$/\1/p' unbound.log >queries.txt; \
-	  test "$$(wc -l <queries.txt)" = 31; \
+	  test "$$(wc -l <queries.txt)" = 61; \
 	  for name in app edge; do \
-	    test "$$(grep -Fxc "$$name.fixture.test. A IN" queries.txt)" = 13; \
+	    test "$$(grep -Fxc "$$name.fixture.test. A IN" queries.txt)" = 28; \
 	    test "$$(grep -Fxc "$$name.fixture.test. AAAA IN" queries.txt)" = 2; \
 	  done; grep -Fxq 'denied.fixture.test. A IN' queries.txt
 
 .PHONY: trace
 trace: TRACE = strace -f -qq -e trace=connect,close -o ../connect.log
 trace: check
-	test "$$(grep -c 'sa_family=AF_INET' build/routed_https/connect.log)" = 47
-	test "$$(grep -c 'sin_port=htons(30700).*inet_addr("127.0.0.1")' build/routed_https/connect.log)" = 32
-	test "$$(grep -c 'sin_port=htons(30701).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 7
+	test "$$(grep -c 'sa_family=AF_INET' build/routed_https/connect.log)" = 92
+	test "$$(grep -c 'sin_port=htons(30700).*inet_addr("127.0.0.1")' build/routed_https/connect.log)" = 62
+	test "$$(grep -c 'sin_port=htons(30701).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 14
 	test "$$(grep -c 'sin_port=htons(3070[235]).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 3
-	test "$$(grep -c 'sin_port=htons(30706).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 3
+	test "$$(grep -c 'sin_port=htons(30706).*inet_addr("127.0.0.2")' build/routed_https/connect.log)" = 11
 	test "$$(grep -c 'sin6_port=htons(3070[14]).*inet_pton(AF_INET6, "::1"' build/routed_https/connect.log)" = 2
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 47) }' build/routed_https/connect.log
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 92) }' build/routed_https/connect.log

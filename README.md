@@ -8,6 +8,7 @@ decoder. Neither depends on the other.
 
 | Start here | Working example |
 | --- | --- |
+| Resolve over a trusted numeric peer | [DNS over TLS](hosted/dot/) and [DNS over HTTPS](hosted/doh/) |
 | Restrict actual HTTPS destination addresses | [Routed HTTPS](hosted/routed_https/) and [DNS-to-origin example](tests/routed_https/main.omg) |
 | Pool ordered same-origin navigations | [Ordered pages](hosted/navigation/#ordered-pages) and [reuse example](tests/pool/main.omg) |
 | Fetch same-origin stylesheets with independent limits | [Resource groups](hosted/navigation/#independent-same-origin-resources) and [HTTP/2 example](tests/resources/main.omg) |

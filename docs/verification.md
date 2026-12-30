@@ -66,11 +66,15 @@ Use trusted dependencies. Do not substitute a live public peer.
   expired certificates and concurrent streams on IPv4 and IPv6.
 - [STUN](../clients/stun/) uses coturn with authenticated services disabled,
   bound only to the two loopback addresses. Run `make -f tests/stun/Makefile`.
+- [DNS over TLS](../hosted/dot/) exercises IPv4 and IPv6 with Unbound
+  and OpenSSL. Use `make -f tests/dot/Makefile trace` with strace for
+  the TCP closure counts and absence of datagram sockets.
 - [Routed HTTPS](../hosted/routed_https/) requires the Linux poll and
   clock compiler fixes. Stock Omega b74e4359 passed with Unbound, nginx,
   OpenSSL and IPv6 loopback.
   Run `make -f tests/routed_https/Makefile trace` with strace to check
-  47 socket lifetimes, DNS answers, TLS identities and HTTP framing.
+  92 socket lifetimes, DNS answers, TLS identities, HTTP framing and
+  incremental [record delivery](../tests/routed_https/streaming.omg).
 - [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run
   `make -f tests/racing/Makefile trace` with strace to count connects and closes.
 - [Live capture](../tests/guest/) runs in a QEMU Linux guest with no NIC.
