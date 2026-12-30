@@ -1,0 +1,168 @@
+// Each task independently discovers its document's links. Only the
+// media reader delays a large image. The guide keeps processing GETs.
+use {runtime}/kernel.omg;
+use {runtime}/time.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {cathedral_fetch}/runtime.omg as clock;
+use {resource_service}/costs.omg;
+use {cathedral_http_client}/client.omg as session;
+use {guest_navigation}/gallery.omg;
+use {network_http_client}/client.omg as http;
+
+public machine browse(
+    gate: @|kernel|::Gate,
+    channel: |ipc|::Channel,
+    end: u64,
+    media: bool8
+) -> u64
+    blocks?
+{
+    let base: @[u8] = match media {
+        true -> "http://omega.invalid:18184/cards/index.html",
+        false -> "http://omega.invalid:18184/guide/index.html"
+    };
+    // Give the media reader a head start. Its deliberate stall should
+    // overlap delivery of the other task's guide and linked resources.
+    let resume: u64 = |clock|::ticks(gate) +| 50;
+    match !media && resume < end {
+        true -> {
+            _ = blocks? |time|::park_until(gate, resume);
+        },
+        false -> {}
+    };
+    mutable connection: |session|::Session;
+    let started: bool8 = blocks? |session|::open(gate, @mutable connection, @channel, "http://omega.invalid:18184", 16, end);
+    let status: u64 = match started {
+        true -> blocks? load(gate, @mutable connection, base, media),
+        false -> 31
+    };
+    // A local policy failure can leave a reusable connection. A failed
+    // frame or transport operation already attempted terminal cleanup.
+    let released: bool8 = !started || connection.requests.closed || (blocks? |session|::cancel(gate, @mutable connection));
+    transition released {
+        true -> status,
+        false -> 32
+    }
+}
+
+machine load(
+    gate: @|kernel|::Gate,
+    connection: @mutable |session|::Session,
+    base: @[u8],
+    media: bool8
+) -> u64
+    blocks?
+{
+    mutable body: [u8; 4096];
+    mutable page: |gallery|::Page;
+    let result: u64 = match blocks? |session|::get_when_ready(gate, connection, base, @mutable body[..]) {
+        |http|::Outcome::Received { status, length, reusable } -> {
+            match {
+                !reusable || status != 200 || length > 4096 -> 33,
+                !|gallery|::discover(@mutable page, base, @body[..length]) -> {
+                    |clock|::report(gate, "Gallery refused document before linked requests\n");
+                    27
+                },
+                _ -> {
+                    let counts: [u64; 2] = [
+                        match media {
+                            true -> 2,
+                            false -> 0
+                        },
+                        page.count
+                    ];
+                    |costs|::log(gate, "Gallery discovered", @counts[..]);
+                    mutable image: [u8; 9216];
+                    blocks? follow(gate, connection, @page, media, @mutable image[..], 0)
+                }
+            }
+        },
+        _ -> 34
+    };
+    result
+}
+
+machine follow(
+    gate: @|kernel|::Gate,
+    connection: @mutable |session|::Session,
+    page: @|gallery|::Page,
+    media: bool8,
+    body: @mutable [u8],
+    resource_index: u64
+) -> u64
+    blocks?
+    terminates by page.count -| resource_index
+{
+    let last: bool8 = resource_index +| 1 == page.count;
+    let ready: bool8 = !last || |http|::close_after_next(@mutable connection.requests);
+    let status: u64 = match ready && resource_index < page.count && resource_index < 15 {
+        true -> blocks? resource(gate, connection, @page.resources[resource_index], media, last, body),
+        false -> 35
+    };
+    match last && status == 0 {
+        true -> {
+            let counts: [u64; 2] = [
+                match media {
+                    true -> 2,
+                    false -> 0
+                },
+                page.count
+            ];
+            |costs|::log(gate, "Gallery verified", @counts[..]);
+        },
+        false -> {}
+    };
+    transition {
+        status != 0 || last || resource_index >= page.count -> status,
+        _ -> blocks? follow(gate, connection, page, media, body, resource_index + 1)
+    }
+}
+
+machine resource(
+    gate: @|kernel|::Gate,
+    connection: @mutable |session|::Session,
+    item: @|gallery|::Resource,
+    media: bool8,
+    last: bool8,
+    body: @mutable [u8]
+) -> u64
+    blocks?
+{
+    let sent: bool8 = item.length > 0 && item.length <= 256 && ((blocks? |session|::begin(gate, connection, @item.href[..item.length])) in |http|::Outcome::Send);
+    let pause: bool8 = sent && media && (item.poster || item.preview);
+    let resume: u64 = |clock|::ticks(gate) +| 240;
+    match pause && resume < connection.stream.until {
+        true -> {
+            |clock|::report(gate, "Gallery withholding image reads\n");
+            _ = blocks? |time|::park_until(gate, resume);
+        },
+        false -> {}
+    };
+    let result: u64 = match {
+        !sent -> 36,
+        pause && |clock|::ticks(gate) < resume -> 37,
+        pause && item.preview -> {
+            let released: bool8 = blocks? |session|::cancel(gate, connection);
+            let retired: |http|::Outcome = blocks? |session|::finish_when_ready(gate, connection, body);
+            match released && (retired in |http|::Outcome::Closed) {
+                true -> {
+                    |clock|::report(gate, "Gallery cancelled unread preview\n");
+                    28
+                },
+                false -> 38
+            }
+        },
+        _ -> {
+            match blocks? |session|::finish_when_ready(gate, connection, body) {
+                |http|::Outcome::Received { status, length, reusable } -> {
+                    match status == 200 && reusable != last && length <= body.length && |gallery|::accepts(item, @body[..length]) {
+                        true -> 0,
+                        false -> 39
+                    }
+                },
+                _ -> 40
+            }
+        }
+    };
+    result
+}

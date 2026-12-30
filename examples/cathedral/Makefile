@@ -10,8 +10,8 @@ SAMPLE := examples/cathedral
 GUEST ?= cathedral
 IP_VERSION ?= 4
 ifeq ($(IP_VERSION),6)
-ifeq ($(filter sharing listening streams resources,$(GUEST)),)
-$(error IP_VERSION=6 requires GUEST=sharing, GUEST=streams, GUEST=resources or GUEST=listening)
+ifeq ($(filter sharing listening streams resources gallery,$(GUEST)),)
+$(error IP_VERSION=6 requires GUEST=sharing, GUEST=streams, GUEST=gallery, GUEST=resources or GUEST=listening)
 endif
 ifneq ($(filter smoke,$(MAKECMDGOALS)),)
 $(error Use tap for the IPv6 guest)
@@ -20,13 +20,13 @@ else ifneq ($(IP_VERSION),4)
 $(error Select either IP_VERSION=4 or IP_VERSION=6)
 endif
 CHROMATIC_REV := 7ac471bea50a08e12631ebc7dc66afb68a756626250dd72df65a624a455e0213
-ifeq ($(filter cathedral concurrent chromatic events sharing listening streams resources,$(GUEST)),)
-$(error Expected GUEST=cathedral, GUEST=chromatic, GUEST=concurrent, GUEST=sharing, GUEST=streams, GUEST=resources, GUEST=listening or GUEST=events)
+ifeq ($(filter cathedral concurrent chromatic events sharing listening streams resources gallery,$(GUEST)),)
+$(error Expected GUEST=cathedral, GUEST=chromatic, GUEST=concurrent, GUEST=sharing, GUEST=streams, GUEST=gallery, GUEST=resources, GUEST=listening or GUEST=events)
 endif
 ifneq ($(words $(GUEST)),1)
 $(error Select exactly one guest)
 endif
-ifneq ($(filter listening streams resources,$(GUEST)),)
+ifneq ($(filter listening streams resources gallery,$(GUEST)),)
 ifneq ($(filter smoke,$(MAKECMDGOALS)),)
 $(error Use tap for this guest)
 endif
@@ -49,13 +49,16 @@ check:
 	git -C "$(CATHEDRAL)" archive HEAD -- source/platform/{contracts/{network,reference},drivers/virtio-net,libraries/{network,user-runtime},services/network} | tar -xC "$$tmp"
 	$(stage_archive)
 	timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/questions" "$$tmp/source/distribution/lab/network/Network/examples/cathedral/service/build.omg" </dev/null
-	if test "$(GUEST)" = streams || test "$(GUEST)" = resources; then
+	if test -n "$(filter streams resources gallery,$(GUEST))"; then
 	    timeout 180 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/streams" "$$tmp/source/distribution/lab/network/Network/integrations/cathedral/streams/build.omg" </dev/null
-	    if test "$(GUEST)" = resources; then
+	    if test -n "$(filter resources gallery,$(GUEST))"; then
 	        timeout 150 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/http" "$$tmp/source/distribution/lab/network/Network/clients/http/build.omg" </dev/null
 	    fi
 	elif test "$(GUEST)" = sharing; then
 	    timeout 120 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/credit" "$$tmp/$(PACKAGE)/control/build.omg" </dev/null
+	fi
+	if test -n "$(filter chromatic gallery,$(GUEST))"; then
+	    timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/navigation" "$$tmp/source/distribution/lab/network/Network/examples/chromatic/navigation/build.omg" </dev/null
 	fi
 	timeout 180 "$(OMEGA)" --check --verify --target linux_x86_64 "$$tmp/$(PACKAGE)/build.omg" </dev/null
 
@@ -88,7 +91,7 @@ stage:
 	    test "$$(realpath -- "$$path")" = "$$root/$$path"
 	    git show "HEAD:$$path" | cmp - "$$path"
 	done
-	if test "$(GUEST)" = chromatic; then
+	if test -n "$(filter chromatic gallery,$(GUEST))"; then
 	    test "$$(git -C "$$NETWORK/../Chromatic" rev-parse HEAD)" = "$(CHROMATIC_REV)" || {
 	        echo "Use the sibling Chromatic revision $(CHROMATIC_REV)" >&2
 	        exit 1
@@ -99,9 +102,9 @@ stage:
 	    cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
 	done
 	sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{examples/cathedral,examples/cathedral/service,integrations/cathedral}/build.omg
-	if test -n "$(filter concurrent sharing listening streams resources,$(GUEST))"; then
-	    if test "$(GUEST)" = streams || test "$(GUEST)" = resources; then
-	        if test "$(GUEST)" = resources; then
+	if test -n "$(filter concurrent sharing listening streams resources gallery,$(GUEST))"; then
+	    if test -n "$(filter streams resources gallery,$(GUEST))"; then
+	        if test -n "$(filter resources gallery,$(GUEST))"; then
 	            for dependency in protocols/url clients/http integrations/cathedral/http examples/resources/service; do
 	                mkdir -p "$$stage/$$dependency"
 	                cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
@@ -136,7 +139,7 @@ stage:
 	    done
 	    sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage/examples/events/build.omg"
 	fi
-	if test "$(GUEST)" = chromatic; then
+	if test -n "$(filter chromatic gallery,$(GUEST))"; then
 	    for dependency in clients/cache clients/cookies protocols/url; do
 	        mkdir -p "$$stage/$$dependency"
 	        cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
