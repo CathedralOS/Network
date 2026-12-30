@@ -22,6 +22,21 @@ with TShark and the chrony daemon. The recorded runs used Debian
 executable directly. No system daemon or system configuration is
 needed. Set `CHRONYD` to its absolute path if outside PATH and
 `CHRONY_LIB` to the library directory for a private extraction.
+For the exact reference package, obtain
+[`chrony_4.6.1-3+deb13u2_amd64.deb`](https://deb.debian.org/debian/pool/main/c/chrony/chrony_4.6.1-3+deb13u2_amd64.deb)
+from Debian's signed package index and check the digest. On an
+amd64 Debian host with its runtime dependencies installed, the
+following extracts the daemon without starting a host service.
+
+```bash
+package=chrony_4.6.1-3+deb13u2_amd64.deb
+digest=3b3fb6b13818c288ea0121038dc3220da869c6dc5d1e5c4d5f7b13647f3ff7e7
+printf '%s  %s\n' "$digest" "$package" | sha256sum -c - || exit 1
+peer=$(mktemp -d)
+dpkg-deb -x "$package" "$peer"
+export CHRONYD="$peer/usr/sbin/chronyd"
+export CHRONY_LIB="$peer/usr/lib/x86_64-linux-gnu"
+```
 
 ```bash
 make -f examples/cathedral/Makefile check GUEST=streams SNTP=1 IP_VERSION=6
