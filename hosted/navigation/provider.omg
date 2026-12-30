@@ -1,3 +1,7 @@
+use {network_hosted_http}/pinning.omg;
+use {network_cookies}/cookie.omg;
+use {network_url}/target.omg as url;
+use session.omg as nav;
 use origins.omg;
 // Private application boundary for a trusted alternate transport. Keep
 // exclusive access to app, slot and exchange between begin and complete.
@@ -11,8 +15,11 @@ use model.omg;
 use ordered.omg;
 use policy.omg;
 use {network_http}/metadata.omg;
+use {network_http}/request_fields.omg;
 
 public data Exchange {
+    // Nonzero serial only for an explicitly requested private page lookup.
+    cache: |nav|::Access;
     // Empty for ordinary requests. Only an anonymous document can use
     // this snapshot to propose a redirect to another approved origin.
     redirects: |origins|::Table;
@@ -98,6 +105,105 @@ machine start(
     status
 }
 
+// The alternate provider must use the same pinned peer for contact.
+// A successful hit satisfies the GET locally and leaves nothing pending.
+public machine begin_cached(
+    app: @mutable |browser|::Browser,
+    credentials: u8,
+    route: |pinning|::Destination,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    reload: bool8,
+    slot: @mutable |model|::Resource,
+    exchange: @mutable Exchange
+) -> u8 {
+    let pinned: bool8 = (route in |pinning|::Destination::Pinned) && |pinning|::allowed(route, grant);
+    let started: u8 = match pinned {
+        false -> |model|::REFUSED,
+        true -> begin_extended(app, credentials, partition, grant, ca, timeout_ms, slot, exchange)
+    };
+    let capacity: u64 = exchange.limits.max_decoded;
+    let status: u8 = match {
+        started != |model|::OK -> started,
+        capacity > 65536 -> |model|::LIMIT,
+        _ -> {
+            let target: |url|::Target = slot.page.target;
+            let context: |cookie|::Context = |group|::context(credentials, @app.session, @target, app.session.last, true);
+            exchange.cache.route = route;
+            exchange.cache.browser_url = true;
+            let decision: u8 = |nav|::lookup(
+                @mutable app.session,
+                @target,
+                reload,
+                @context,
+                exchange.limits.cookie_length != 0,
+                @mutable slot.bytes[..capacity],
+                @mutable slot.page,
+                @mutable exchange.cache
+            );
+            slot.version = exchange.cache.version;
+            decision
+        }
+    };
+    exchange.pending = status == |model|::OK && !slot.page.hit;
+    status
+}
+
+// Keep storage and cache decision types inside navigation.
+public machine validator(
+    exchange: @Exchange
+) -> |request_fields|::Condition {
+    |request_fields|::Condition {
+        value: |request_fields|::Value {
+            length: exchange.cache.decision.validator.length,
+            bytes: exchange.cache.decision.validator.bytes
+        },
+        etag: exchange.cache.decision.etag
+    }
+}
+
+// The browser cache accepts only no-Vary responses. The QUIC adapter
+// has no author headers, and selected cookies already bypass storage.
+machine commit_cached(
+    app: @mutable |browser|::Browser,
+    grant: @[u8],
+    slot: @mutable |model|::Resource,
+    exchange: @mutable Exchange,
+    now: u64
+) -> u8 {
+    let target: |url|::Target = slot.page.target;
+    let context: |cookie|::Context = |group|::context(exchange.credentials, @app.session, @target, now, true);
+    mutable fields: |fetch|::Fields;
+    fields.response = move exchange.limits.response_fields;
+    exchange.limits.response_fields = |fetch|::Block { .. };
+    let capacity: u64 = exchange.limits.max_decoded;
+    slot.bytes = exchange.job.bytes;
+    let status: u8 = match capacity <= 65536 {
+        false -> |model|::LIMIT,
+        true ->
+            |nav|::commit(
+                @mutable exchange.cache,
+                @mutable app.profile,
+                @mutable app.session,
+                @target,
+                @context,
+                @exchange.job.response,
+                @fields,
+                @mutable slot.bytes[..capacity],
+                @mutable slot.page
+            )
+    };
+    slot.version = exchange.cache.version;
+    let result: u8 = |nav|::after_hop(@mutable app.profile, app.session.last, status, @mutable slot.page);
+    let refused: bool8 = result == |model|::REDIRECT && !|policy|::authorized(@app.session, @slot.page.target, grant);
+    transition refused {
+        true -> |model|::REFUSED,
+        false -> result
+    }
+}
+
 // Commit only a complete, authenticated response for the prepared URL.
 // On a transport error discard the entire exchange.
 public machine complete(
@@ -119,8 +225,13 @@ public machine complete(
         && exchange.job.response.length <= 65536;
     exchange.pending = false;
     slot.page.outcome = |model|::REFUSED;
-    match allowed {
-        true -> {
+    match {
+        !allowed -> {},
+        exchange.cache.serial != 0 -> {
+            let outcome: u8 = commit_cached(app, grant, slot, exchange, now);
+            slot.page.outcome = outcome;
+        },
+        _ -> {
             _ = |ordered|::finish_from(
                 @mutable app.profile,
                 exchange.credentials,
@@ -131,8 +242,7 @@ public machine complete(
                 now,
                 @exchange.redirects
             );
-        },
-        false -> {}
+        }
     };
     slot.page.outcome
 }
