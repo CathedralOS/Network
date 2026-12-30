@@ -279,3 +279,38 @@ unknown and premature alternate replies, stale generations, gateway
 cache removal, route rollback and revocation. See the
 [Linux failover lab](../../tests/tcp_linux/leases.md) for a live
 renewal, server replacement, off-link DNS and expiration.
+
+## One request per grant
+
+For short operations, [exchange.omg](exchange.omg) drives a routed UDP
+datagram or a TCP stream from an owned request through a single response.
+Both must be nonempty and fit in 1200 bytes, the size of one Cathedral
+broker message. No device or host services are required.
+
+1. Check the caller's grant and route, then call `begin` on a fresh
+   `Operation` with a trusted `Binding`, transport, payload, initial TCP
+   sequence and monotonic milliseconds. Set `binding.expires` to the
+   earliest applicable deadline. Zero is refused. An active or uncollected
+   exchange cannot be replaced. Each slot reserves a stream, even for UDP.
+2. While `active`, drive `poll` and `input` as for the underlying stream.
+   Poll immediately after every input and every Resolve, Probe or Sent.
+   Each of those events supplies one frame. Wait for input or a nonzero
+   deadline on Idle or Waiting. The host handles local ARP and NDP requests,
+   validates the generation of the current lease and rechecks authorization.
+   Call `cancel` immediately on revocation, including after completion.
+3. UDP accepts the first nonempty matching datagram after sending once.
+   A correlated MTU reduction ends the operation. The caller validates
+   application identity, transaction and content. TCP opens actively,
+   handles retransmission and PMTU changes, and expects the peer to close
+   after its response. Byte 1201, empty EOF or early data fails closed.
+   No partial TCP data is delivered. Use the underlying stream for a
+   persistent connection, half-close protocol or incremental consumption.
+4. On `Phase::Complete`, call `take` before expiry to consume the bytes
+   once. A small output slice returns zero and allows another attempt.
+   The deadline wins ties even with a staged response. On `Phase::Failed`
+   inspect `status` for the reason. Failure, cancellation and successful
+   collection discard the stream, clear the staging area and allow reuse.
+
+The [in-memory tests](exchange_tests.omg) cover route loss, ARP, early
+and misaddressed responses, cancellation, expiry, a lost TCP request,
+three response segments filling the broker slot, overflow and empty EOF.

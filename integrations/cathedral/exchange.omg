@@ -1,0 +1,309 @@
+// One pre-authorized nonempty request and one nonempty reply. The owner
+// supplies a finite deadline, checks grants, and correlates application data.
+use {cathedral_network_wire}/ethernet.omg as d;
+use {network_tcp_window}/connection.omg as tcp;
+use {omega}/language/core/collections/slice.omg;
+use routed.omg as route;
+use stream.omg;
+
+public data Transport [copy] {
+    case Datagram;
+    case Stream;
+}
+
+public data Phase [copy] {
+    case Idle;
+    case Sending;
+    case Waiting;
+    case Closing;
+    case Complete;
+    case Failed;
+    case Cancelled;
+}
+
+public data Operation {
+    phase: Phase;
+    transport: Transport;
+    flow: |stream|::Stream;
+    // One extra byte distinguishes an oversized reply from an exact fit.
+    bytes: [u8; 1201];
+    size: u64;
+    status: |route|::Status;
+}
+
+public machine active(
+    x: @Operation
+) -> bool8 {
+    (x.phase in Phase::Sending) || (x.phase in Phase::Waiting) || (x.phase in Phase::Closing)
+}
+
+public machine begin(
+    x: @mutable Operation,
+    binding: |route|::Binding,
+    transport: Transport,
+    request: @[u8],
+    initial_sequence: u32,
+    now: u64
+) -> bool8 {
+    let available: bool8 = !active(x) && !(x.phase in Phase::Complete);
+    let ok: bool8 = match {
+        !available || binding.expires <= now || request.length == 0 || request.length > 1200 -> false,
+        transport in Transport::Datagram -> |route|::bind(@mutable x.flow.channel, binding, now),
+        _ -> |stream|::open(@mutable x.flow, binding, initial_sequence, false, true, now)
+    };
+    let ready: bool8 = ok && |slice|::copy_bytes_range(request, @mutable x.bytes[..], 0, 0, request.length);
+    match {
+        ready -> {
+            x.transport = transport;
+            x.size = request.length;
+            x.phase = Phase::Sending;
+            x.status = |route|::Status::Idle;
+        },
+        ok -> cancel(x),
+        _ -> {}
+    };
+    ready
+}
+
+machine clear(
+    x: @mutable Operation,
+    phase: Phase,
+    status: |route|::Status
+) {
+    |stream|::discard(@mutable x.flow);
+    let empty: [u8; 1201];
+    x.bytes = empty;
+    x.size = 0;
+    x.phase = phase;
+    x.status = status;
+}
+
+public machine cancel(
+    x: @mutable Operation
+) {
+    clear(x, Phase::Cancelled, |route|::Status::Inactive)
+}
+
+machine fail(
+    x: @mutable Operation,
+    reason: |route|::Status
+) -> |route|::Status {
+    clear(x, Phase::Failed, reason);
+    reason
+}
+
+// Timers win ties, including a completion still awaiting collection.
+machine current(
+    x: @mutable Operation,
+    now: u64
+) -> bool8 {
+    let enabled: bool8 = active(x) || (x.phase in Phase::Complete);
+    let expired: bool8 = enabled && !|route|::active(@x.flow.channel, now);
+    match expired {
+        true -> {
+            _ = fail(x, |route|::Status::TimedOut);
+        },
+        false -> {}
+    };
+    enabled && !expired
+}
+
+// A small output buffer leaves the complete reply available for a retry.
+public machine take(
+    x: @mutable Operation,
+    out: @mutable [u8],
+    now: u64
+) -> u64 {
+    let ready: bool8 = current(x, now) && (x.phase in Phase::Complete);
+    let n: u64 = x.size;
+    let copied: bool8 = ready && n > 0 && n <= 1200 && |slice|::copy_bytes_range(@x.bytes[..], out, 0, 0, n);
+    match copied {
+        true -> clear(x, Phase::Idle, |route|::Status::Idle),
+        false -> {}
+    };
+    transition copied {
+        true -> n,
+        false -> 0
+    }
+}
+
+// Resolve, Probe and Sent each yield exactly one frame. A lost TCP frame
+// is recovered by the endpoint. A datagram is submitted at most once.
+public machine poll(
+    ctx: @mutable |route|::Context,
+    x: @mutable Operation,
+    out: @mutable |d|::Frame,
+    now: u64
+) -> |stream|::Event {
+    out.size = 0;
+    let ready: bool8 = current(x, now) && active(x);
+    let e: |stream|::Event = match {
+        !ready -> |stream|::Event { status: |route|::Status::Inactive, .. },
+        x.transport in Transport::Datagram -> datagram(ctx, x, out, now),
+        !queue(x, now) -> |stream|::Event { status: |route|::Status::Failed, .. },
+        _ -> |stream|::poll(ctx, @mutable x.flow, out, now)
+    };
+    match ready {
+        true -> {
+            _ = observe(x, e.status);
+        },
+        false -> {}
+    };
+    e
+}
+
+machine datagram(
+    ctx: @mutable |route|::Context,
+    x: @mutable Operation,
+    out: @mutable |d|::Frame,
+    now: u64
+) -> |stream|::Event {
+    let n: u64 = x.size;
+    let expires: u64 = x.flow.channel.binding.expires;
+    let r: |route|::Result = match {
+        x.phase in Phase::Waiting -> |route|::Result { status: |route|::Status::Idle, .. },
+        n == 0 || n > 1200 -> |route|::Result { status: |route|::Status::Invalid, .. },
+        _ -> |route|::send(ctx, @mutable x.flow.channel, out, @x.bytes[..n], now)
+    };
+    match r.status in |route|::Status::Sent {
+        true -> {
+            x.size = 0;
+            x.phase = Phase::Waiting;
+        },
+        false -> {}
+    };
+    let deadline: u64 = match r.deadline != 0 && r.deadline < expires {
+        true -> r.deadline,
+        false -> expires
+    };
+    |stream|::Event { status: r.status, deadline: deadline, .. }
+}
+
+machine queue(
+    x: @mutable Operation,
+    now: u64
+) -> bool8 {
+    let n: u64 = x.size;
+    let first: bool8 = (x.phase in Phase::Sending) && (x.flow.connection.phase in |tcp|::Phase::Open) && !x.flow.connection.ack_due;
+    let queued: bool8 = first && n > 0 && n <= 1200 && |stream|::write(@mutable x.flow, @x.bytes[..n], now) == n;
+    match queued {
+        true -> {
+            x.size = 0;
+            x.phase = Phase::Waiting;
+        },
+        false -> {}
+    };
+    !first || queued
+}
+
+machine observe(
+    x: @mutable Operation,
+    status: |route|::Status
+) -> |route|::Status {
+    x.status = status;
+    let result: |route|::Status = match status {
+        |route|::Status::TimedOut -> fail(x, status),
+        |route|::Status::Reset -> fail(x, status),
+        |route|::Status::TooLarge -> fail(x, status),
+        |route|::Status::Failed -> fail(x, status),
+        |route|::Status::Full -> fail(x, status),
+        |route|::Status::NoRoute -> fail(x, status),
+        |route|::Status::Inactive -> fail(x, status),
+        |route|::Status::Invalid -> fail(x, status),
+        |route|::Status::Closed -> {
+            match (x.phase in Phase::Closing) && x.size > 0 {
+                true -> {
+                    x.phase = Phase::Complete;
+                    status
+                },
+                false -> fail(x, |route|::Status::Invalid)
+            }
+        },
+        _ -> status
+    };
+    result
+}
+
+public machine input(
+    ctx: @mutable |route|::Context,
+    x: @mutable Operation,
+    f: @|d|::Frame,
+    now: u64,
+    reachable_ms: u64
+) -> |route|::Status {
+    let ready: bool8 = current(x, now) && active(x);
+    transition {
+        !ready -> |route|::Status::Inactive,
+        x.transport in Transport::Datagram -> reply(ctx, x, f, now, reachable_ms),
+        _ -> segment(ctx, x, f, now, reachable_ms)
+    }
+}
+
+machine reply(
+    ctx: @mutable |route|::Context,
+    x: @mutable Operation,
+    f: @|d|::Frame,
+    now: u64,
+    reachable_ms: u64
+) -> |route|::Status {
+    let r: |route|::Result = |route|::input(ctx, @mutable x.flow.channel, f, now, reachable_ms);
+    let delivered: bool8 = (r.status in |route|::Status::Delivered) && (x.phase in Phase::Waiting) && r.size > 0;
+    let status: |route|::Status = match {
+        r.status in |route|::Status::Reduced -> |route|::Status::TooLarge,
+        !(r.status in |route|::Status::Delivered) -> r.status,
+        !delivered -> |route|::Status::Discarded,
+        r.size > 1200 -> |route|::Status::TooLarge,
+        !|slice|::copy_bytes_range(@f.bytes[..], @mutable x.bytes[..], r.offset, 0, r.size) -> |route|::Status::Invalid,
+        _ -> {
+            x.size = r.size;
+            x.phase = Phase::Complete;
+            r.status
+        }
+    };
+    observe(x, status)
+}
+
+machine segment(
+    ctx: @mutable |route|::Context,
+    x: @mutable Operation,
+    f: @|d|::Frame,
+    now: u64,
+    reachable_ms: u64
+) -> |route|::Status {
+    let status: |route|::Status = |stream|::input(ctx, @mutable x.flow, f, now, reachable_ms);
+    let p: |tcp|::Phase = x.flow.connection.phase;
+    let next: |route|::Status = match {
+        p in |tcp|::Phase::Reset -> |route|::Status::Reset,
+        p in |tcp|::Phase::Closed -> |route|::Status::Closed,
+        (x.phase in Phase::Sending) && ((p in |tcp|::Phase::CloseWait) || x.flow.connection.incoming.read_next != x.flow.connection.incoming.next) ->
+            |route|::Status::Invalid,
+        !(x.phase in Phase::Waiting) -> status,
+        _ -> drain(x, status, now)
+    };
+    observe(x, next)
+}
+
+machine drain(
+    x: @mutable Operation,
+    status: |route|::Status,
+    now: u64
+) -> |route|::Status {
+    let at: u64 = x.size;
+    let valid: bool8 = at <= 1200;
+    let n: u64 = match valid {
+        true -> |stream|::read(@mutable x.flow, @mutable x.bytes[at..], now),
+        false -> 0
+    };
+    x.size = at +| n;
+    let eof: bool8 = x.flow.connection.phase in |tcp|::Phase::CloseWait;
+    let result: |route|::Status = match {
+        x.size > 1200 -> |route|::Status::TooLarge,
+        !eof -> status,
+        x.size == 0 || !|stream|::close(@mutable x.flow, now) -> |route|::Status::Invalid,
+        _ -> {
+            x.phase = Phase::Closing;
+            status
+        }
+    };
+    result
+}
