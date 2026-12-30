@@ -1,0 +1,161 @@
+// RFC 9114 framing on a single ordered HTTP/3 stream direction.
+// The caller supplies stream identity and clear bytes from its endpoint.
+use {network_quic}/wire.omg as quic;
+use settings.omg;
+
+public data Status [copy] {
+    # 1 case Short;
+    # 2 case Invalid;
+    # 3 case Limit;
+    # 4 case Complete;
+}
+
+public data Frame [copy] {
+    # 1 status: Status;
+    # 2 kind: u64;
+    # 3 prefix: u64;
+    # 4 length: u64;
+    # 5 extent: u64;
+    # 6 value: u64;
+    # 7 value_width: u64;
+}
+
+public const DATA: u64 = 0;
+public const HEADERS: u64 = 1;
+public const CANCEL_PUSH: u64 = 3;
+public const SETTINGS: u64 = 4;
+public const PUSH_PROMISE: u64 = 5;
+public const GOAWAY: u64 = 7;
+public const MAX_PUSH_ID: u64 = 13;
+
+public data Direction [copy] {
+    # 1 case ClientControl;
+    # 2 case ServerControl;
+    # 3 case Request;
+    # 4 case Response;
+    # 5 case Push;
+}
+
+public data State {
+    started: bool8;
+    headers: bool8;
+    direction: Direction;
+    settings: |settings|::List;
+    draining: bool8;
+    last: u64;
+    maximum: u64;
+}
+
+// Accept non-minimal integers. A known extent survives truncation
+// or a resource refusal. Never use it to advance past the supplied bytes.
+public machine read(
+    bytes: @[u8],
+    limit: u64
+) -> Frame {
+    mutable frame: Frame;
+    let kind: |quic|::Integer = |quic|::number(bytes, 0);
+    let size: |quic|::Integer = |quic|::number(bytes, kind.width);
+    frame.kind = kind.value;
+    frame.status = match kind.width > 0 && size.width > 0 {
+        false -> Status::Short,
+        true -> {
+            frame.prefix = kind.width +| size.width;
+            frame.length = size.value;
+            frame.extent = frame.prefix +| frame.length;
+            match {
+                frame.length > limit -> Status::Limit,
+                frame.extent > bytes.length -> Status::Short,
+                _ -> Status::Complete
+            }
+        }
+    };
+    frame
+}
+
+machine allowed(
+    state: @State,
+    direction: Direction,
+    kind: u64
+) -> bool8 {
+    let control: bool8 = direction == Direction::ServerControl || direction == Direction::ClientControl;
+    transition {
+        state.started && state.direction != direction -> false,
+        kind == 2 || kind == 6 || kind == 8 || kind == 9 -> false,
+        kind == SETTINGS -> control && !state.started,
+        control && !state.started -> false,
+        kind == GOAWAY || kind == CANCEL_PUSH -> control,
+        kind == MAX_PUSH_ID -> direction == Direction::ClientControl,
+        kind == PUSH_PROMISE -> direction == Direction::Response,
+        kind == HEADERS -> !control,
+        kind == DATA -> !control && state.headers,
+        _ -> true
+    }
+}
+
+machine payload(
+    state: @mutable State,
+    direction: Direction,
+    frame: @mutable Frame,
+    bytes: @[u8]
+) -> Status {
+    let kind: u64 = frame.kind;
+    let argument: bool8 = kind == GOAWAY || kind == CANCEL_PUSH || kind == MAX_PUSH_ID || kind == PUSH_PROMISE;
+    let value: |quic|::Integer = match argument {
+        true -> |quic|::number(bytes, 0),
+        false -> |quic|::Integer { .. }
+    };
+    frame.value = value.value;
+    frame.value_width = value.width;
+    let status: Status = match {
+        !allowed(state, direction, kind) -> Status::Invalid,
+        kind == SETTINGS -> |settings|::read(@mutable state.settings, bytes),
+        kind == HEADERS && bytes.length < 2 -> Status::Invalid,
+        !argument -> Status::Complete,
+        value.width == 0 -> Status::Invalid,
+        kind == PUSH_PROMISE && bytes.length -| value.width >= 2 -> Status::Complete,
+        kind == PUSH_PROMISE || value.width != bytes.length -> Status::Invalid,
+        kind == GOAWAY && direction == Direction::ServerControl && value.value % 4 != 0 -> Status::Invalid,
+        kind == GOAWAY && state.draining && value.value > state.last -> Status::Invalid,
+        kind == MAX_PUSH_ID && value.value < state.maximum -> Status::Invalid,
+        _ -> Status::Complete
+    };
+    status
+}
+
+public machine next(
+    state: @mutable State,
+    direction: Direction,
+    bytes: @[u8],
+    limit: u64
+) -> Frame {
+    mutable frame: Frame = read(bytes, limit);
+    let start: u64 = frame.prefix;
+    let end: u64 = frame.extent;
+    match frame.status == Status::Complete && start <= end && end <= bytes.length {
+        true -> {
+            frame.status = payload(state, direction, @mutable frame, @bytes[start..end]);
+        },
+        false -> {}
+    };
+    match frame.status == Status::Complete {
+        true -> {
+            state.started = true;
+            state.direction = direction;
+            match {
+                frame.kind == HEADERS -> {
+                    state.headers = true;
+                },
+                frame.kind == GOAWAY -> {
+                    state.draining = true;
+                    state.last = frame.value;
+                },
+                frame.kind == MAX_PUSH_ID -> {
+                    state.maximum = frame.value;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    frame
+}

@@ -2,8 +2,14 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 OMEGA ?= omega
 GTLSSERVER ?= gtlsserver
-.PHONY: check peers
-check:
+.PHONY: check peers frames
+frames:
+	timeout 90 $(OMEGA) --check --verify tests/http3/frames/build.omg </dev/null
+	timeout 90 $(OMEGA) build --build-dir build/frame_peer tests/http3/frames/build.omg </dev/null
+	timeout 8 build/frame_peer/frame_peer </dev/null
+
+.DEFAULT_GOAL := check
+check: frames
 	timeout 120 $(OMEGA) --check --verify tests/http3/build.omg </dev/null
 	timeout 120 $(OMEGA) build --build-dir build/http3 tests/http3/build.omg </dev/null
 	timeout 120 $(OMEGA) --check --verify tests/http3/shared/build.omg </dev/null

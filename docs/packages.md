@@ -4,7 +4,7 @@
 | --- | --- |
 | Read and write frames | [Ethernet and VLAN](../protocols/ethernet/), [ARP](../protocols/arp/), [IPv4](../protocols/ipv4/), [IPv6](../protocols/ipv6/), [ICMP](../protocols/icmp/) |
 | Check transport bytes | [Internet helpers](../core/internet/), [UDP](../protocols/udp/), [TCP, options and sequence arithmetic](../protocols/tcp/) |
-| Exchange messages | [DNS](../protocols/dns/), [DHCPv4](../protocols/dhcp/), [HTTP/1.1](../protocols/http/), [WebSocket](../protocols/websocket/), [MQTT 3.1.1](../protocols/mqtt/), [RESP2](../protocols/resp/), [Git packet lines](../protocols/git/), [TLS record framing](../protocols/tls/) |
+| Exchange messages | [DNS](../protocols/dns/), [DHCPv4](../protocols/dhcp/), [HTTP/1.1](../protocols/http/), [HTTP/2](../protocols/http2/), [HTTP/3 streams](../protocols/http3/), [WebSocket](../protocols/websocket/), [MQTT 3.1.1](../protocols/mqtt/), [RESP2](../protocols/resp/), [Git packet lines](../protocols/git/), [TLS record framing](../protocols/tls/) |
 | Drive clients | [DNS transactions](../clients/dns/), [DHCP leases](../clients/dhcp/), [host datagrams](../integrations/omega/), [staggered dual-stack dial](../hosted/racing/) |
 | Prepare a browser request | [URL](../protocols/url/), [IDNA](../hosted/idna/), [PSL](../hosted/psl/), [HSTS](../hosted/hsts/), [Alt-Svc](../clients/alt_svc/), [cookies](../clients/cookies/), [private cache](../clients/cache/), [CORS](../hosted/cors/) |
 | Authorize HTTPS | [Browser profiles](../hosted/navigation/), [HTTP/3](../hosted/http3_browser/), [DNS over TLS](../hosted/dot/), [DNSSEC](../hosted/dnssec/), [validated TCP and QUIC destinations](../hosted/validated_navigation/) |
