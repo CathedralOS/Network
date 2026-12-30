@@ -203,6 +203,8 @@ package smoke tap:
 	    echo "Cathedral $$(revision "$$LAB/Cathedral")"
 	    echo "Omega-library $$(revision "$$OMEGA_LIBRARY_ROOT")"
 	    if test -n "$(filter chromatic gallery,$(GUEST))"; then echo "Chromatic $(CHROMATIC_REV)"; fi
+	    if test "$(DIRECT_HTTP)" = 1; then echo "Paired HTTP IPv$(IP_VERSION)"; fi
+	    if test "$(DIRECT_CHAT)" = 1; then echo "Paired Chat IPv$(IP_VERSION)"; fi
 	    echo "ELF bytes $$(stat -c %s "$$image_file")"
 	    sha256sum "$$image_file" "$$OMEGA_BIN" "$$out/receipt.json" "$${tools[@]}"
 	} >"$$dir/build.txt"
