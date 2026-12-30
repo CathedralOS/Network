@@ -18,14 +18,26 @@ BEGIN {
             sub(/verified$/, "disputed", reply)
         write_packet(1, 1, 24, reply)
     }
-    if (scenario == "limit") {
+    if (scenario == "limit" || scenario == "chunked" || scenario == "close" || scenario == "late-error") {
         write_packet(1, 0, 24, request)
-        write_packet(1, 1, 24, "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n")
+        if (scenario == "limit")
+            write_packet(1, 1, 24, "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n")
+        else if (scenario == "close")
+            write_packet(1, 1, 24, "HTTP/1.1 200 OK\r\n\r\n")
+        else
+            write_packet(1, 1, 24, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n100001\r\n")
         part = "x"
         for (step = 0; step < 14; ++step)
             part = part part
         for (segment = 0; segment < 64; ++segment)
             write_packet(1, 1, 24, part)
+        if (scenario == "close")
+            write_packet(1, 1, 24, "!")
+        if (scenario == "chunked" || scenario == "late-error") {
+            write_packet(1, 1, 24, "!\r")
+            write_packet(1, 1, 24, (scenario == "late-error" ? "X" : "\n") "0\r\nX-Test: pa")
+            write_packet(1, 1, 24, "ss\r\n\r\n")
+        }
     }
     write_packet(1, 0, 17, "")
     if (scenario != "open")

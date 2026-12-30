@@ -321,9 +321,11 @@ long-http: programs
 	test "$$(wc -l <build/bulk-http.reference)" = 4
 	ulimit -s 4096; $(INSPECT) build/bulk-http.pcap --follow 1 --large --decode http --tsv tcp.stream,http.request.method,http.response.code,http.request_in,http.content_length | tail -n+2 | diff -u build/bulk-http.reference -
 	$(INSPECT) build/bulk-http.pcap --follow 1 --large --decode http --where 'flow.first=1 && flow.reverse=true && http.body_length>2097152 && http.chunked=true' | jq -es 'length==2 and .[0].packet==263 and .[0]["http.request_in"]==133 and .[0]["http.body_length"]==2097157 and .[1].requests==2 and .[1].responses==2 and .[1].fin==2'
-	# An oversized body in the first scan must not produce an apparently
-	# complete subset. Use the large decoder above for such messages.
-	status=0; $(INSPECT) build/bulk-http.pcap --decode http 80 --capture-exchanges --where http.request >build/oversize-exchange 2>/dev/null || status=$$?; test $$status = 4; test ! -s build/oversize-exchange
+	ulimit -s 4096; $(INSPECT) build/bulk-http.pcap --decode http 80 --tsv tcp.stream,http.request.method,http.response.code,http.request_in,http.content_length | tail -n+2 | diff -u build/bulk-http.reference -
+	ulimit -s 4096; $(INSPECT) build/bulk-http.pcap --decode web 80 --transfers --tsv web.response.body_length,web.response.headers_in,web.transfer_time_ticks | tail -n+2 | cmp - <(printf '131\t2097152\t4\t128\n263\t2097157\t134\t130\n')
+	# Both pairs use explicit framing. All payload carriers qualify.
+	ulimit -s 4096; $(INSPECT) build/bulk-http.pcap --decode http 80 --capture-exchanges --where http.request | \
+	  cmp - <($(INSPECT) build/bulk-http.pcap --capture --where tcp.payload)
 	$(GENERATE) H </dev/null >build/pipeline.pcap
 	# The 103 and the first final response share a packet. The second
 	# request shares its packet, but its response also needs the FIN.
