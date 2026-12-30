@@ -35,6 +35,21 @@ integers and the most negative clock offset. Discard the entire buffer
 on error. Treat decoded offsets as untrusted. Verify the capture identity,
 section and byte range before opening the referenced bytes.
 
+## Packet reports
+
+[The packet schema](../../tools/inspect/packets.proto) numbers the
+coordinates, ten Layer fields and four Field members. Metadata checks
+in [flows.omg](flows.omg) cover the two packet types alongside the flow
+records. The exporter adds a name after the numbered members.
+
+After `make inspect`, run `make -f tests/schema/packets.mk check`. Decode
+with protoc, re-encode and compare bytes. Independently compare the
+coordinates, clocks, decode status, DNS hint, layer ranges and every
+field with JSON output. Tests include PCAP, PCAPNG, untimed frames,
+a pipe, an empty selection and an interrupted capture. The peer suite
+runs both report checks. Use `make -f tests/schema/packets.mk scale`
+for the larger generated peer comparison.
+
 ## Conversation reports
 
 [flows.omg](flows.omg) looks up the 56 fields across eight record types
@@ -70,3 +85,13 @@ cannot identify its type.
   format. Preserve unknown data or refuse it explicitly. Never grant a
   capability from a decoded number. Socket handles, in-flight operations
   and process authority stay local.
+
+### Packet export scale
+
+On Linux x86-64 with Omega b74e435, a single local run of the
+[scale recipe](packets.mk) wrote 252,234,559 bytes for 262,144
+packets in 2.07 seconds. GNU time reported 1,960 KiB peak RSS for
+the inspector. This figure excludes generation, the reader and all
+reference work. For an independent comparison, the filtered run
+selected 8,192 replies. Every decoded packet number and destination
+port matched TShark 4.4.19. Recheck on the intended system.

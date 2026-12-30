@@ -1,4 +1,53 @@
-# Read conversation reports in another program
+# Read inspector reports in another program
+
+Choose [packets](#packet-trees) to retain every field occurrence and
+[conversations](#conversations) for bidirectional totals. The two reports
+use different schemas. Record the command with each file.
+
+## Packet trees
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --tree --protobuf \
+  --where 'udp.src_port == 53' > reply.pb &&
+protoc -Itools/inspect --decode=cathedral.network.packets.v1.Report \
+  packets.proto < reply.pb
+```
+
+The [packet schema](../packets.proto) preserves original numbering. This
+example returns one packet numbered 2. Read the record offset in the
+uncompressed capture. Add a field or layer offset with checked arithmetic
+to locate a span. Check both the captured length and the actual file
+before reading. A computed value may have no byte span. Keep captures
+and reports together under the same access controls. The report contains
+addresses and numeric values even though it omits raw frames.
+
+- `record.status` identifies a packet in the capture. `status` describes
+  dissection. A short or unsupported packet can still have useful layers.
+  `overflow` reports a limit on stored evidence. Inspect both values.
+- A parent of zero denotes a root. Other parents are one-based positions
+  in the packet's layer list. Use `first_field` and `field_count` as a
+  zero-based range. Only use `declared` if `known` is true. Names come
+  from the [layer](../../../analysis/packet/layers.omg) and
+  [field](../../../analysis/packet/inspect.omg) catalogs. Preserve order
+  and duplicates. Unknown numeric IDs can appear in future releases.
+- `has_time` distinguishes a missing timestamp from tick zero.
+  `resolution` uses the PCAPNG convention. A clear high bit means a
+  power of ten. A set high bit means a power of two. Divide ticks by
+  that power using the low seven bits as exponent and add the signed
+  seconds offset. Keep 64-bit integers exact throughout.
+
+For large captures, stream field 1 (one length-delimited Packet) until
+field 2 (Summary). The writer batches complete fields into 16 KiB and
+holds at most 20 layers and 64 fields per packet. A generated reader
+that materializes the entire Report can exceed memory or message limits.
+Require exactly one terminal summary, version 1 and exit zero. Compare
+`selected` with the number of received packets and `scanned` with the
+unfiltered input count. The non-OK and overflow counters cover selected
+packets only. A flow limit can make selection incomplete even if a
+summary arrived. Reject a missing summary or failed command, including
+a prefix ending exactly at a packet boundary.
+
+## Conversations
 
 Generate bindings from [conversations.proto](../conversations.proto).
 The inspector writes one binary `cathedral.network.v1.Report` to stdout.

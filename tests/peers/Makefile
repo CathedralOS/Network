@@ -32,6 +32,8 @@ check: resolver
 	$(MAKE) -f tools/capture/Makefile check
 	$(MAKE) -f tools/segments/Makefile compare
 	$(MAKE) inspect
+	$(MAKE) -f tests/schema/conversations.mk check
+	$(MAKE) -f tests/schema/packets.mk check
 	$(MAKE) -f tests/differential/Makefile
 	$(MAKE) -f tests/differential/encoded.mk
 	$(MAKE) -f examples/simulation/Makefile compare
