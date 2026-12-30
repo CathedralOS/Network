@@ -1,0 +1,121 @@
+// Race one send or read against the phase and total deadlines. Finish even after cancellation.
+use model.omg;
+use provider.omg;
+use streaming/state.omg as stream_state;
+
+// Exactly one operation outstanding. Even a timed-out operation must
+// dispatch its completion and call finish before the queue is released.
+machine run_with_deadline(
+    transfer: @mutable |stream_state|::TransferState,
+    timeout: u32,
+    phase: u8
+) -> u8
+    terminates?
+{
+    let now: u64 = |provider|::Streaming::monotonic();
+    let local: u64 = now +| ((timeout as u64) * 1000);
+    let deadline: u64 = match local < transfer.deadline {
+        true -> local,
+        false -> transfer.deadline
+    };
+    let reason: u8 = match local < transfer.deadline {
+        true -> phase,
+        false -> |model|::TOTAL_TIMEOUT
+    };
+    let status: u8 = match now >= deadline {
+        true -> reason,
+        false -> {
+            let milliseconds: u64 = ((deadline - now) +| 999) / 1000;
+            let timer: u64 = match milliseconds <= 300000 {
+                true -> |provider|::Async::timer(milliseconds as u32),
+                false -> 0
+            };
+            match timer == 0 {
+                true -> |model|::UNAVAILABLE,
+                false -> {
+                    |provider|::Async::on_timeout::<|provider|::Deadline::fire>(timer, transfer.token, 0);
+                    let result: u8 = match |provider|::Async::attach(timer, transfer.context) != 0 {
+                        false -> |model|::UNAVAILABLE,
+                        true -> {
+                            let outcome: u8 = execute_transfer(transfer);
+                            match |provider|::Async::cancelled(transfer.token) != 0 || |provider|::Streaming::monotonic() >= deadline {
+                                true -> reason,
+                                false -> outcome
+                            }
+                        }
+                    };
+                    |provider|::Async::destroy(timer);
+                    |provider|::Async::free_timer(timer);
+                    result
+                }
+            }
+        }
+    };
+    status
+}
+
+machine execute_transfer(
+    transfer: @mutable |stream_state|::TransferState
+) -> u8
+    terminates?
+{
+    match transfer.stream == 0 {
+        true -> |provider|::Async::start_send::<|provider|::Dispatch::ready>(transfer.session, transfer.message, 0, transfer.token, transfer.queue),
+        false -> |provider|::Async::start_read::<|provider|::Dispatch::ready>(transfer.stream, 2048, 0, transfer.token, transfer.queue)
+    };
+    let result: u64 = wait_result(transfer.context, transfer.queue);
+    let status: u8 = match transfer.stream == 0 {
+        true -> {
+            transfer.stream = |provider|::Async::finish_send(transfer.session, result, 0);
+            match transfer.stream == 0 {
+                true -> |model|::FAILED,
+                false -> |model|::OK
+            }
+        },
+        false -> {
+            let bytes: u64 = |provider|::Async::finish_read(transfer.stream, result, 0);
+            match bytes == 0 {
+                true -> |model|::FAILED,
+                false -> {
+                    mutable chunk_length: u64;
+                    let pointer: u64 = |provider|::Async::data_pointer(bytes, @mutable chunk_length);
+                    let valid: bool8 = chunk_length == 0 || (pointer != 0 && chunk_length <= 2048 && |provider|::Provider::copy(
+                        @mutable transfer.input,
+                        pointer,
+                        chunk_length
+                    ) != 0);
+                    |provider|::Async::free_bytes(bytes);
+                    transfer.offset = 0;
+                    transfer.size = chunk_length;
+                    transfer.eof = chunk_length == 0;
+                    transfer.encoded = transfer.encoded +| chunk_length;
+                    match valid {
+                        true -> |model|::OK,
+                        false -> |model|::FAILED
+                    }
+                }
+            }
+        }
+    };
+    |provider|::unref(result);
+    status
+}
+
+machine wait_result(
+    context: u64,
+    queue: u64
+) -> u64
+    terminates?
+{
+    let result: u64 = |provider|::Async::take(queue);
+    match result == 0 {
+        true -> {
+            _ = |provider|::Async::step(context, 1);
+        },
+        false -> {}
+    };
+    transition result {
+        0 -> wait_result(context, queue),
+        _ -> result
+    }
+}
