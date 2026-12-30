@@ -1,0 +1,285 @@
+use reassembly.omg as r;
+use {network_ethernet}/wire.omg as eth;
+use {network_udp}/wire.omg as udp;
+
+public trait ReassemblyTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_v6()
+    satisfies ReassemblyTests::run
+{
+    mutable t: |r|::Table;
+    mutable raw: [u8; 56];
+    raw[0] = 0x60;
+    raw[5] = 16;
+    raw[6] = 44;
+    raw[40] = 17;
+    raw[43] = 1;
+    raw[48] = 3;
+    let first: |r|::Finding = |r|::insert(@mutable t, 0, 1, @raw[..]);
+    check(first.status == |r|::WAITING);
+    raw[43] = 8;
+    raw[48] = 4;
+    let last: |r|::Finding = |r|::insert(@mutable t, 0, 2, @raw[..]);
+    check(last.status == |r|::COMPLETE && last.length == 56 && t.output[40] == 3 && t.output[48] == 4);
+}
+
+// Independent frames, carrying a split 192.0.2.1:12345 to
+// 198.51.100.2:53 UDP message. The final frame contains Ethernet padding.
+machine head(
+) -> [u8; 42] {
+    [
+        2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 8, 0, 0x45, 0, 0, 28, 0x12, 0x34, 0x20, 0, 64, 17, 0x5c, 0x66, 192, 0, 2, 1, 198, 51, 100, 2, 0x30, 0x39, 0, 53, 0,
+        11, 0x1e, 0xd0
+    ]
+}
+
+machine tail(
+) -> [u8; 38] {
+    [
+        2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 8, 0, 0x45, 0, 0, 23, 0x12, 0x34, 0, 1, 64, 17, 0x7c, 0x6a, 192, 0, 2, 1, 198, 51, 100, 2, 97, 98, 99, 255
+    ]
+}
+
+machine frame(
+    t: @mutable |r|::Table,
+    id: u64,
+    bytes: @[u8]
+) -> |r|::Finding
+    crashes? Trap
+{
+    let v: |eth|::View = |eth|::decode(bytes);
+    check(v.status == |eth|::OK && (v.ether_type == 0x0800 || v.ether_type == 0x86dd));
+    let at: u64 = v.header_length;
+    transition at <= bytes.length {
+        true -> |r|::insert(t, 1, id, @bytes[at..bytes.length]),
+        false -> |r|::Finding { status: |r|::INVALID, .. }
+    }
+}
+
+machine test_v4_frames()
+    satisfies ReassemblyTests::run
+{
+    mutable t: |r|::Table;
+    let a: [u8; 42] = head();
+    let b: [u8; 38] = tail();
+    let late: |r|::Finding = frame(@mutable t, 7, @b[..]);
+    check(late.status == |r|::WAITING && late.received == 3 && late.first_record == 0);
+    let repeated: |r|::Finding = frame(@mutable t, 8, @b[..]);
+    check(repeated.status == |r|::DUPLICATE && repeated.count == 1);
+    let ready: |r|::Finding = frame(@mutable t, 9, @a[..]);
+    check(ready.status == |r|::COMPLETE && ready.count == 2 && ready.first_record == 9 && ready.length == 31);
+    check(t.sources[0].record_id == 7 && t.sources[0].offset == 28 && t.sources[0].input_offset == 20 && t.sources[0].length == 3);
+    check(t.sources[1].record_id == 9 && t.sources[1].offset == 20);
+    check(t.output[3] == 31 && t.output[6] == 0 && t.output[10] == 0x7c && t.output[11] == 0x63);
+    check(|udp|::verify_ipv4(@t.output[20..31], 0xc0000201, 0xc6336402) == |udp|::VALID);
+}
+
+machine test_v4_disagreement()
+    satisfies ReassemblyTests::run
+{
+    mutable t: |r|::Table;
+    mutable a: [u8; 42] = head();
+    let b: [u8; 38] = tail();
+    a[15] = 1;
+    let bad: |r|::Finding = frame(@mutable t, 1, @a[..]);
+    check(bad.status == |r|::INVALID && !t.flows[0].active);
+    a[15] = 0;
+    let cut: |r|::Finding = frame(@mutable t, 2, @a[0..41]);
+    check(cut.status == |r|::SHORT && !t.flows[0].active);
+    _ = frame(@mutable t, 3, @a[..]);
+    a[41] = 0;
+    let conflict: |r|::Finding = frame(@mutable t, 4, @a[..]);
+    check(conflict.status == |r|::OVERLAP && conflict.conflict_record == 3);
+    let closed: |r|::Finding = frame(@mutable t, 5, @b[..]);
+    check(closed.status == |r|::OVERLAP && closed.length == 0);
+    let expired: |r|::Expired = |r|::advance(@mutable t, 60000);
+    check(expired.count == 1 && expired.losses[0].status == |r|::OVERLAP);
+}
+
+machine test_ecn()
+    satisfies ReassemblyTests::run
+{
+    mutable t: |r|::Table;
+    mutable a: [u8; 42] = head();
+    mutable b: [u8; 38] = tail();
+    a[15] = 2;
+    a[25] = 0x64;
+    b[15] = 3;
+    b[25] = 0x67;
+    _ = frame(@mutable t, 1, @a[..]);
+    let done: |r|::Finding = frame(@mutable t, 2, @b[..]);
+    check(done.status == |r|::COMPLETE && t.output[1] == 3 && t.output[11] == 0x60);
+    a[15] = 0;
+    a[25] = 0x66;
+    _ = frame(@mutable t, 3, @a[..]);
+    let invalid: |r|::Finding = frame(@mutable t, 4, @b[..]);
+    check(invalid.status == |r|::INVALID);
+}
+
+machine test_ipv6_extensions()
+    satisfies ReassemblyTests::run
+{
+    // Destination options before Fragment, followed by UDP.
+    mutable t: |r|::Table;
+    mutable raw: [u8; 78] = [
+        2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 0x86, 0xdd, 0x60, 0, 0, 0, 0, 24, 60, 64, 32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 32, 1, 13, 184, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 44, 0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 1, 0x12, 0x34, 0x56, 0x78, 0x30, 0x39, 0, 53, 0, 11, 0xaf, 0x92
+    ];
+    let first: |r|::Finding = frame(@mutable t, 21, @raw[..]);
+    check(first.status == |r|::WAITING);
+    raw[65] = 0;
+    let atomic: |r|::Finding = frame(@mutable t, 22, @raw[..]);
+    check(atomic.status == |r|::PASSTHROUGH);
+    raw[19] = 19;
+    raw[65] = 8;
+    raw[70] = 97;
+    raw[71] = 98;
+    raw[72] = 99;
+    let ready: |r|::Finding = frame(@mutable t, 23, @raw[..]);
+    check(ready.status == |r|::COMPLETE && ready.length == 59 && ready.first_record == 21);
+    check(t.output[5] == 19 && t.output[6] == 60 && t.output[40] == 17);
+    check(t.sources[1].input_offset == 56 && t.sources[1].offset == 56 && t.sources[1].length == 3);
+    let source: [u8; 16] = [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let destination: [u8; 16] = [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    check(|udp|::verify_ipv6(@t.output[48..59], @source, @destination) == |udp|::VALID);
+}
+
+machine fragment(
+) -> [u8; 64] {
+    mutable raw: [u8; 64];
+    raw[0] = 0x60;
+    raw[5] = 16;
+    raw[6] = 44;
+    raw[40] = 17;
+    raw[43] = 1;
+    raw
+}
+
+machine test_overlap_and_gaps()
+    satisfies ReassemblyTests::run
+{
+    mutable t: |r|::Table;
+    mutable raw: [u8; 64] = fragment();
+    _ = |r|::insert(@mutable t, 0, 1, @raw[..]);
+    let same: |r|::Finding = |r|::insert(@mutable t, 0, 2, @raw[..]);
+    check(same.status == |r|::OVERLAP);
+    raw[47] = 1;
+    raw[5] = 24;
+    _ = |r|::insert(@mutable t, 0, 3, @raw[..]);
+    raw[5] = 16;
+    raw[43] = 8;
+    let partial: |r|::Finding = |r|::insert(@mutable t, 0, 4, @raw[..]);
+    check(partial.status == |r|::OVERLAP && partial.conflict_record == 3);
+    raw[43] = 1;
+    _ = |r|::insert(@mutable t, 1, 5, @raw[..]);
+    raw[43] = 16;
+    let gap: |r|::Finding = |r|::insert(@mutable t, 1, 6, @raw[..]);
+    check(gap.status == |r|::WAITING && gap.received == 16);
+    raw[43] = 9;
+    let filled: |r|::Finding = |r|::insert(@mutable t, 1, 7, @raw[..]);
+    check(filled.status == |r|::COMPLETE && filled.length == 64);
+}
+
+machine test_deadline_and_capacity()
+    satisfies ReassemblyTests::run
+{
+    mutable t: |r|::Table;
+    mutable raw: [u8; 64] = fragment();
+    _ = |r|::advance(@mutable t, 100);
+    let initial: |r|::Finding = |r|::insert(@mutable t, 2, 1, @raw[..]);
+    check(initial.status == |r|::WAITING && initial.deadline == 60100);
+    _ = |r|::advance(@mutable t, 200);
+    raw[47] = 1;
+    _ = |r|::insert(@mutable t, 2, 2, @raw[..]);
+    raw[47] = 2;
+    let peer: |r|::Finding = |r|::insert(@mutable t, 2, 3, @raw[..]);
+    check(peer.status == |r|::LIMIT);
+    raw[8] = 1;
+    _ = |r|::insert(@mutable t, 2, 4, @raw[..]);
+    raw[8] = 2;
+    _ = |r|::insert(@mutable t, 2, 5, @raw[..]);
+    raw[8] = 3;
+    let full: |r|::Finding = |r|::insert(@mutable t, 2, 6, @raw[..]);
+    check(full.status == |r|::LIMIT);
+    let early: |r|::Expired = |r|::advance(@mutable t, 60099);
+    check(early.count == 0);
+    let deadline: |r|::Expired = |r|::advance(@mutable t, 60100);
+    check(deadline.count == 1 && deadline.losses[0].record_id == 1 && deadline.losses[0].received == 8);
+    let again: |r|::Finding = |r|::insert(@mutable t, 2, 7, @raw[..]);
+    check(again.status == |r|::WAITING);
+    _ = |r|::advance(@mutable t, 0);
+    check(t.now == 60100);
+    let all: |r|::Expired = |r|::advance(@mutable t, 60200);
+    check(all.count == 3);
+}
+
+machine test_bounds_and_short_first()
+    satisfies ReassemblyTests::run
+{
+    mutable t: |r|::Table;
+    mutable raw: [u8; 64] = fragment();
+    raw[42] = 16;
+    let too_large: |r|::Finding = |r|::insert(@mutable t, 1, 1, @raw[..]);
+    check(too_large.status == |r|::LIMIT);
+    raw[42] = 0;
+    raw[40] = 6;
+    let missing_tcp_header: |r|::Finding = |r|::insert(@mutable t, 1, 2, @raw[..]);
+    check(missing_tcp_header.status == |r|::INVALID);
+    raw[40] = 17;
+    raw[43] = 16;
+    _ = |r|::insert(@mutable t, 2, 3, @raw[..]);
+    raw[43] = 8;
+    let two_ends: |r|::Finding = |r|::insert(@mutable t, 2, 4, @raw[..]);
+    check(two_ends.status == |r|::INVALID);
+}
+
+machine test_span_limit()
+    satisfies ReassemblyTests::run
+{
+    mutable t: |r|::Table;
+    mutable raw: [u8; 64] = fragment();
+    fill(@mutable t, @mutable raw, 0);
+    raw[42] = 2;
+    raw[43] = 0;
+    let full: |r|::Finding = |r|::insert(@mutable t, 1, 65, @raw[..]);
+    check(full.status == |r|::LIMIT && full.count == 64 && full.received == 512);
+
+    machine fill(
+        t: @mutable |r|::Table,
+        raw: @mutable [u8; 64],
+        i: u64
+    )
+        requires i < 64
+        terminates by 64u64 - i
+        crashes? Trap
+    {
+        raw[42] = (i >> 5) as u8;
+        raw[43] = (((i & 31) << 3) | 1) as u8;
+        let result: |r|::Finding = |r|::insert(t, 1, i + 1, @raw[..]);
+        check(result.status == |r|::WAITING);
+        transition i < 63 {
+            true -> fill(t, raw, i + 1),
+            false -> {}
+        }
+    }
+}
