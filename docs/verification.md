@@ -29,7 +29,7 @@ metrics. They do not measure protocol correctness or filter compatibility.
 
 The verification target also checks formatting, local UDP and TCP examples,
 expected CLI output, [deterministic replay](../tests/replay/) and the
-[packet benchmark](../benchmarks/packet/). These exercises use loopback
+[packet benchmark](../tests/benchmarks/packet/). These exercises use loopback
 or offline fixtures. The Frame adapter checks OS types and protocol behavior.
 An actual Cathedral boot and service cutover require separate tests.
 
@@ -121,16 +121,16 @@ Use trusted dependencies. Do not substitute a live public peer.
   The recorded run rotated ten TCP packets across five files with zero reported drops.
   The inspector and TShark recovered the same eleven bytes each way.
   This exercise does not require host packet-capture privileges.
-- [Large-stream comparison](../benchmarks/capture/) checks offsets above
+- [Large-stream comparison](../tests/benchmarks/capture/) checks offsets above
   4 GiB, timestamps and reader peak memory. Run
-  `make -f benchmarks/capture/Makefile compare` with GNU time.
-- [Streaming TLS](../benchmarks/capture/) uses
-  `make -f benchmarks/capture/Makefile records` to compare 1,024 records
+  `make -f tests/benchmarks/capture/Makefile compare` with GNU time.
+- [Streaming TLS](../tests/benchmarks/capture/) uses
+  `make -f tests/benchmarks/capture/Makefile records` to compare 1,024 records
   with TShark and `large-records` to check the final event beyond 4 GiB.
-- [Small packets](../benchmarks/capture/) use `make -f benchmarks/capture/Makefile mixed`
+- [Small packets](../tests/benchmarks/capture/) use `make -f tests/benchmarks/capture/Makefile mixed`
   with mergecap, TShark and GNU time. See the benchmark for session resets
   and the default-settings timeout on artificial repetition.
-- [Multi-file replay](../tools/segments/) uses `make -f benchmarks/capture/Makefile series`
+- [Multi-file replay](../tools/segments/) uses `make -f tests/benchmarks/capture/Makefile series`
   with mergecap and GNU time. The `ordered` target adds TShark and checks a
   three-way tie across 98,304 packets. The delayed pipe experiment uses
   `make -f tools/capture/Makefile pressure` on Linux.
@@ -149,7 +149,7 @@ Use trusted dependencies. Do not substitute a live public peer.
   against pinned platform packages without modifying Cathedral. CI checks
   the direct and staged consumers and the broker tests, then replays the
   three captures. Run the opt-in smoke target for live isolated boots.
-- [Windowed TCP](../endpoints/tcp_window/interop.md) describes the
+- [Windowed TCP](../stack/endpoints/tcp_window/interop.md) describes the
   independent smoltcp exchange. The committed tests replay its segments.
 - [Chromatic](https://github.com/CathedralOS/Chromatic/pull/116) pins the
   compiler, Network and Cryptography separately. Its `python3 tools/verify.py hosted`

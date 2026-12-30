@@ -3,7 +3,7 @@
 Use `network_tcp_window/connection.omg` to simulate a single fixed pair
 of IPv4 or IPv6 endpoints with explicit time, loss and backpressure.
 This package works on complete TCP segments. It has no network authority. The smaller
-[`endpoints/tcp`](../tcp) package keeps its single-segment API. Hosted
+[`stack/endpoints/tcp`](../tcp) package keeps its single-segment API. Hosted
 applications can use Omega NetworkService for live TCP.
 
 ## Driving a connection
@@ -75,7 +75,7 @@ applications can use Omega NetworkService for live TCP.
 
 ## Independent listener fixtures
 
-`make check-endpoints/tcp_window` runs offline replays in `test_smoltcp`
+`make check-stack/endpoints/tcp_window` runs offline replays in `test_smoltcp`
 and `test_smoltcp_v6`, alongside the two-endpoint and ring tests. See the
 [smoltcp reproduction guide](interop.md) for pinned source acquisition
 and the exact steps to check both exchanges with a fresh listener. The replay

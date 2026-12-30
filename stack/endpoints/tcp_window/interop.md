@@ -13,9 +13,9 @@ unless the sources are cached. The peer itself opens no sockets.
 
 ```sh
 set -eu
-make check-endpoints/tcp_window
-fixture="$PWD/endpoints/tcp_window/tests.omg"
-guide="$PWD/endpoints/tcp_window/interop.md"
+make check-stack/endpoints/tcp_window
+fixture="$PWD/stack/endpoints/tcp_window/tests.omg"
+guide="$PWD/stack/endpoints/tcp_window/interop.md"
 peer=$(mktemp -d)
 mkdir "$peer/src"
 awk '/^```rust$/{p=1; next} /^```$/{p=0} p' "$guide" >"$peer/src/main.rs"

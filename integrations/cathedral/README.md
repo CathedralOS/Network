@@ -116,7 +116,7 @@ remote port. The provider checks grants on every operation.
   restricts subsequent MSS offers and reslices outstanding data without
   advancing cumulative acknowledgment. The reduced cap persists for the
   connection. IPv4 sets DF. No IP fragmentation or offload metadata is
-  used. The [windowed endpoint](../../endpoints/tcp_window) documents
+  used. The [windowed endpoint](../../stack/endpoints/tcp_window) documents
   congestion control, close behavior, capacities and unsupported options.
 
 `make check-integrations/cathedral` includes complete IPv4 and IPv6 TCP

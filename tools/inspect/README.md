@@ -60,7 +60,7 @@ Example output for the filtered synthetic query in [tests.omg](tests.omg)
 {"version":1,"packet":1,"section":0,"interface":0,"link_type":1,"offset":40,"captured":59,"original":59,"time":{"ticks":"1000002","resolution":6,"offset_seconds":"0"},"status":"ok","dns_by_port":true,"fields":[{"id":30,"name":"dns.id","offset":42,"length":2,"value":"4660"}]}
 ```
 
-Packet numbers begin at one in file order. Section and interface IDs begin at zero. The packet starts at the top-level file offset. Each field gives its frame-relative offset and number of bytes. For the example, the DNS transaction ID occupies file bytes 82 and 83. A derived field can point to its contributing bytes. Numeric field values and 64-bit timestamps are decimal strings to preserve precision across JSON runtimes. Time is null for untimed packets. Units and offsets follow the [record model](../../capture/pcap/README.md).
+Packet numbers begin at one in file order. Section and interface IDs begin at zero. The packet starts at the top-level file offset. Each field gives its frame-relative offset and number of bytes. For the example, the DNS transaction ID occupies file bytes 82 and 83. A derived field can point to its contributing bytes. Numeric field values and 64-bit timestamps are decimal strings to preserve precision across JSON runtimes. Time is null for untimed packets. Units and offsets follow the [record model](../../analysis/capture/pcap/README.md).
 
 Packet status describes the [dissector](../../analysis/packet/inspect.omg) result. For example, `ok` permits a reported bad IPv4 checksum. `dns_by_port` records whether port-based dispatch selected DNS. Ordinary output contains no raw payload bytes or strings from the capture. Addresses and other decoded metadata can still be sensitive.
 
@@ -197,7 +197,7 @@ Run `omega build --compare-tests --build-dir build/inspect-tests tools/inspect/b
 
 The inspector reads sequentially and retains a 1 MiB window. Each classic packet including its 16-byte header or each complete PCAPNG block must fit. Header, payload and block trailer splits across reads are handled by retaining an incomplete suffix. Previously emitted records are discarded. Positions, packet numbering, predicates, section boundaries and interface clocks survive refills. The packet dissector has a separate 262,144-byte frame budget and can report `limit`.
 
-On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe. The input must reach EOF for successful completion. The [streaming benchmark](../../benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
+On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe. The input must reach EOF for successful completion. The [streaming benchmark](../../tests/benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
 
 ## Fragment reassembly
 
@@ -489,7 +489,7 @@ header and complete selected records byte for byte. PCAPNG retains all
 sections and interfaces, preserving IDs, timestamps, signed offsets,
 packet lengths, link types and copyable options. It sets section lengths
 to unknown and drops standalone auxiliary blocks, including secrets and
-stale interface statistics. See [packet subsets](../../capture/pcapng/#packet-subsets)
+stale interface statistics. See [packet subsets](../../analysis/capture/pcapng/#packet-subsets)
 for option handling. Retained comments, interface details, unknown
 options, padding and packet data can still contain sensitive information.
 
@@ -832,7 +832,7 @@ interface and VLAN scoping as flow filters. Up to 64 first hellos may be
 pending at once, each bounded by 4096 bytes and 32 records. Table or
 hello limits cause exit 4 after any available evidence. Outer records
 use the unknown TLS profile and stream past payloads without retaining
-them. The [capture benchmark](../../benchmarks/capture/) exercises one
+them. The [capture benchmark](../../tests/benchmarks/capture/) exercises one
 direction beyond 4 GiB.
 
 ## Visible TLS handshake metadata
@@ -880,7 +880,7 @@ The CLI allocates its 4096 timing entries only for `--conversations`.
 Raw TCP extraction and HTTP objects keep separate directional scratch
 buffers. On Linux, `make inspect` checks conversation listing, endpoint
 summaries, raw extraction and HTTP objects with a 6144 KiB stack. Run
-`make -f benchmarks/capture/Makefile check` for the full-table case on
+`make -f tests/benchmarks/capture/Makefile check` for the full-table case on
 the same stack budget. This checks those fixtures and the tested native
 build. Other targets, compiler versions or deeper callers may need more.
 
@@ -946,7 +946,7 @@ the other transport's stream ID. A zero stream ID is valid.
 also includes the signed seconds offset.
 
 Use the derived `frame.time_epoch` column and predicate for
-[exact Unix seconds](../../capture/pcapng/README.md#decimal-epoch-seconds)
+[exact Unix seconds](../../analysis/capture/pcapng/README.md#decimal-epoch-seconds)
 across interfaces sharing a common clock.
 
 ```sh

@@ -37,7 +37,7 @@ the provider supplies and does not infer loss from packet numbers.
 
 All writers return bytes committed, or zero on refusal without changing the output or writer.
 
-Validate with `omega build --compare-tests --build-dir build/pcapng capture/pcapng/build.omg`. Tests cover independent hand-authored captures, both section byte orders in one file, binary timestamps, signed offsets, invalid framing and options, unknown blocks and bounded resources.
+Validate with `omega build --compare-tests --build-dir build/pcapng analysis/capture/pcapng/build.omg`. Tests cover independent hand-authored captures, both section byte orders in one file, binary timestamps, signed offsets, invalid framing and options, unknown blocks and bounded resources.
 
 ## Rolling input
 
@@ -73,7 +73,7 @@ record via `instant(packet)`. Check `valid` before
 `earlier(@left, @right)`. An untimed record or resolution above 255 gives
 an invalid instant. Comparisons involving either invalid operand return
 false. The caller decides whether clocks can be compared and how to handle
-exact ties. [segments merge](../../tools/segments/) provides one such policy.
+exact ties. [segments merge](../../../tools/segments/) provides one such policy.
 
 The key adds the signed interface offset after dividing ticks into whole
 seconds and a fractional part. A fixed positive bias and a 128-bit sum

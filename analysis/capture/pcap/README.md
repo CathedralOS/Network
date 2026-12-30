@@ -25,7 +25,7 @@ Set `Format` with byte order, nanos, positive 32-bit snaplen, 16-bit link_type a
 
 Call `write_header(output, fmt)` once and then `write_packet(remaining, fmt, timestamp, original, payload)` for each record with the same format. Timestamp is the total number of ticks since the Unix epoch. Both return the number of bytes written or zero without modifying output. Payloads are copied exactly, with no record padding.
 
-From the repository root run `omega build --compare-tests --build-dir build/pcap capture/pcap/build.omg`. The suite includes hand-authored opposite-endian fixtures, a maximum timestamp, a snapshot-truncated frame, malformed lengths and fractions, retry after a short input and refused writes.
+From the repository root run `omega build --compare-tests --build-dir build/pcap analysis/capture/pcap/build.omg`. The suite includes hand-authored opposite-endian fixtures, a maximum timestamp, a snapshot-truncated frame, malformed lengths and fractions, retry after a short input and refused writes.
 
 ## Rolling input
 
@@ -36,7 +36,7 @@ At the end of an intermediate window, End and Truncated both request more bytes.
 ## Segment boundaries
 
 [series.omg](series.omg) offers `plan(format, records, room)` for
-[rotation and ordered replay](../../tools/segments/). Supply the format
+[rotation and ordered replay](../../../tools/segments/). Supply the format
 from a validated header, a slice beginning at a packet header and remaining
 packet and byte budgets excluding the global header. `Batch.packets` and
 `Batch.bytes` cover a prefix of complete records even on error. Consume

@@ -12,7 +12,7 @@ check: programs
 	$(GENERATE) n </dev/null >build/test.pcapng
 	$(INSPECT) build/test.pcap $(SELECT) </dev/null >build/stream.jsonl
 	$(INSPECT) build/test.pcapng $(SELECT) </dev/null >>build/stream.jsonl
-	cmp benchmarks/capture/small.jsonl build/stream.jsonl
+	cmp tests/benchmarks/capture/small.jsonl build/stream.jsonl
 	$(GENERATE) t </dev/null >build/bulk-tls.pcap
 	ulimit -s 6144 && $(INSPECT) build/bulk-tls.pcap --follow 1 --full --tls >build/bulk-tls.jsonl
 	test "$$(wc -l <build/bulk-tls.jsonl)" = 1026
@@ -69,12 +69,12 @@ check: programs
 large: programs
 	time $(GENERATE) P </dev/null | $(INSPECT) /dev/stdin $(SELECT) >build/large.jsonl
 	time $(GENERATE) N </dev/null | $(INSPECT) /dev/stdin $(SELECT) >>build/large.jsonl
-	cmp benchmarks/capture/large.jsonl build/large.jsonl
+	cmp tests/benchmarks/capture/large.jsonl build/large.jsonl
 	ulimit -s 4096 && $(GENERATE) P </dev/null | $(INSPECT) /dev/stdin --compare <($(GENERATE) P </dev/null) >build/compare-large.jsonl
 	grep -Fq '"same":65537,"changed":0,"removed":0,"added":0' build/compare-large.jsonl
 
 programs:
-	timeout 120 $(OMEGA) build --build-dir build/generator benchmarks/capture/build.omg </dev/null
+	timeout 120 $(OMEGA) build --build-dir build/generator tests/benchmarks/capture/build.omg </dev/null
 	timeout 120 $(OMEGA) build --build-dir build/inspect tools/inspect/build.omg </dev/null
 
 # Measure only the reader process. Include waiting for the producer.
@@ -88,7 +88,7 @@ compare: programs
 	  printf '%s inspect ' "$$format"; cat build/inspect-$$format.time; \
 	  printf '%s tshark  ' "$$format"; cat build/tshark-$$format.time; \
 	done
-	cat build/inspect-{P,N}.jsonl | cmp - benchmarks/capture/large.jsonl
+	cat build/inspect-{P,N}.jsonl | cmp - tests/benchmarks/capture/large.jsonl
 	printf '65537\t4294.967297000\t0x88b5\n65537\t1.294967297\t0x88b5\n' | diff -u - <(cat build/tshark-{P,N}.tsv)
 
 # Repeat a real HTTP/2 exchange plus synthetic Ethernet cases. Keep the

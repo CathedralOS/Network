@@ -148,7 +148,7 @@ listener cancellation while the accepted sockets remain live.
 
 ## Storage and accounting
 
-There are eight slots. Each reserves the [windowed endpoint](../../endpoints/tcp_window/)
+There are eight slots. Each reserves the [windowed endpoint](../endpoints/tcp_window/)
 with 4096-byte send and receive rings, two fixed 1472-byte datagram
 buffers and per-channel PMTU history. The service fits in bounded
 provider storage. Size it with the host's stack or arena limits in mind.

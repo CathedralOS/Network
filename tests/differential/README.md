@@ -245,7 +245,7 @@ clean SYN-to-FIN exchange. A second run selects frame 2 on each input.
 The conversation still starts at its original packet and retains both
 directions. The STUN fixture keeps three conversations in the table while
 emitting only one. A UDP predicate on the TCP fixture emits an empty
-selection summary. The independent [capacity check](../../benchmarks/capture/Makefile)
+selection summary. The independent [capacity check](../../tests/benchmarks/capture/Makefile)
 retains the final occupied slot even after an over-budget tuple.
 
 The stream comparison also checks the zero-based number on each
@@ -382,7 +382,7 @@ For the TLS hello exchanges and cleartext HTTP/2 conversation, compare
 `--full` application rows byte-for-byte with the TShark-checked ordinary
 follow rows, including frame origins, hello markers and HPACK summaries.
 An open synthetic TLS conversation must refuse complete-stream analysis.
-The [large-record workload](../../benchmarks/capture/README.md#complete-tls-record-stream)
+The [large-record workload](../../tests/benchmarks/capture/README.md#complete-tls-record-stream)
 extends this comparison to 1024 outer TLS records.
 
 ## QUIC long headers

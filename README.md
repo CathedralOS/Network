@@ -6,22 +6,17 @@ Hosted adapters make access to sockets, clocks, trust stores and native
 libraries explicit. A DNS client and an offline packet inspector share a
 decoder. Neither depends on the other.
 
-| Start here | Working example |
-| --- | --- |
-| Require local DNSSEC validation | [Signed address lookup](hosted/dnssec/) and [HTTPS over a validated address](hosted/validated_https/) |
-| Resolve over a trusted numeric peer | [DNS over TLS](hosted/dot/) and [DNS over HTTPS](hosted/doh/) |
-| Restrict actual HTTPS destination addresses | [Routed HTTPS](hosted/routed_https/) and [DNS-to-origin example](tests/routed_https/main.omg) |
-| Pool ordered same-origin navigations | [Ordered pages](hosted/navigation/#ordered-pages) and [reuse example](tests/pool/main.omg) |
-| Fetch same-origin stylesheets with independent limits | [Resource groups](hosted/navigation/#independent-same-origin-resources) and [HTTP/2 example](tests/resources/main.omg) |
-| Fetch a URL with cookies, redirects and conditional requests | [Private HTTPS session](hosted/navigation/) and [test application](tests/navigation/main.omg) |
-| Share a session across concurrent GETs | [HTTP/1.1 and HTTP/2](hosted/http/) with deadlines and cancellation |
-| Fetch over QUIC with a chosen IPv4 peer | [HTTP/3](hosted/http3/) using quiche and TLS 1.3 |
-| Analyze a capture from a terminal or agent | [inspect](tools/inspect/) for filtering, projection, trees and streams |
-| Collect traffic from an authorized local peer | [capture](tools/capture/) and [disconnected guest](tests/guest/) |
-| Rotate, replay or merge recordings | [segments](tools/segments/) for live PCAP rotation, ordered replay and multi-interface timestamp merge |
-| Share a link across concurrent applications | [Standalone sockets](stack/sockets/) and [mixed Linux peer example](tests/tcp_linux/sockets.md) |
-| Implement a packet provider | [Standalone UDP and TCP](stack/transport/), [Cathedral Frames](integrations/cathedral/) and [windowed TCP](endpoints/tcp_window/) |
-| Run Network inside Cathedral | [Two-task guest client](examples/cathedral/) with DHCP, DNS, scoped broker flows and TCP recovery |
+| Start with a task | Entry | Example |
+| --- | --- | --- |
+| Fetch a page | [Browser session](hosted/navigation/) | [Concurrent resources](tests/resources/main.omg) |
+| Resolve a name | [DNS client](clients/dns/) | [Local exchange](examples/loopback/lookup.omg) |
+| Inspect a recording | [Offline inspector](tools/inspect/) | [Reference comparisons](tests/differential/) |
+| Collect or merge traffic | [Capture](tools/capture/) and [segments](tools/segments/) | [Disconnected guest](tests/guest/) |
+| Drive a network link | [Standalone sockets](stack/sockets/) | [Linux peer](tests/tcp_linux/sockets.md) and [Cathedral guest](examples/cathedral/) |
+
+[Follow a request or a packet](docs/architecture.md) from the first
+decision to its test. See [coverage and open work](docs/frontier.md)
+before choosing a protocol profile.
 
 ## Try it
 
@@ -81,7 +76,7 @@ A zero length means no packet should be sent. For the complete transaction
 see [the client](clients/dns/) and [the local exchange](examples/loopback/lookup.omg).
 The [HTTP example](examples/http/) shows how to feed a parser from arbitrary
 socket read boundaries. Ordinary applications use Omega's host sockets. The
-independent [TCP endpoint](endpoints/tcp/) targets controlled simulations.
+independent [TCP endpoint](stack/endpoints/tcp/) targets controlled simulations.
 
 ## Package map
 
@@ -89,10 +84,10 @@ When adding code, choose the owner by what the caller needs.
 
 | Responsibility | Start here | Next step |
 | --- | --- | --- |
-| Read or write bytes | [Internet primitives](core/internet/) | [Wire formats](protocols/) and [capture formats](capture/) |
+| Read or write bytes | [Internet primitives](core/internet/) | [Wire formats](protocols/) and [capture formats](analysis/capture/) |
 | Explain observed traffic | [Packet evidence](analysis/packet/) | [Queries](analysis/query/) and the [offline inspector](tools/inspect/) |
-| Act on a packet or timeout | [IP path](stack/) | [Endpoint state](endpoints/) and [client policy](clients/) |
-| Access a host or provider | [Hosted sessions](hosted/) | [Adapters](adapters/), [integrations](integrations/) and [examples](examples/) |
+| Act on a packet or timeout | [IP path](stack/) | [Endpoint state](stack/endpoints/) and [client policy](clients/) |
+| Access a host or provider | [Hosted sessions](hosted/) | [Platform integrations](integrations/) and [examples](examples/) |
 
 For example, add DNS wire fields in [the DNS codec](protocols/dns/).
 The [resolver](clients/dns/) decides what to do with an answer. The
@@ -101,22 +96,9 @@ present, including partial answers. Test the shared decoder with local bytes
 and the two consumers independently. See [verification](docs/verification.md)
 for fixtures, simulations and interoperability checks.
 
-### Packages by task
-
-| Task | Packages |
-| --- | --- |
-| Read and write frames | [Ethernet and VLAN](protocols/ethernet/), [ARP](protocols/arp/), [IPv4](protocols/ipv4/), [IPv6](protocols/ipv6/), [ICMP](protocols/icmp/) |
-| Check transport bytes | [Internet helpers](core/internet/), [UDP](protocols/udp/), [TCP, options and sequence arithmetic](protocols/tcp/) |
-| Exchange messages | [DNS](protocols/dns/), [DHCPv4](protocols/dhcp/), [HTTP/1.1](protocols/http/), [WebSocket](protocols/websocket/), [MQTT 3.1.1](protocols/mqtt/), [TLS record framing](protocols/tls/) |
-| Drive clients | [DNS transactions](clients/dns/), [DHCP leases](clients/dhcp/), [host datagrams](adapters/omega/), [staggered dual-stack dial](hosted/racing/) |
-| Prepare a browser request | [URL](protocols/url/), [IDNA](hosted/idna/), [PSL](hosted/psl/), [HSTS](hosted/hsts/), [Alt-Svc](clients/alt_svc/), [cookies](clients/cookies/), [private cache](clients/cache/), [CORS](hosted/cors/) |
-| Establish a session | [MQTT](clients/mqtt/), [WebSocket opening](clients/websocket/), [secure WebSocket client](hosted/wss/), [browser WebSocket upgrades](hosted/wss_browser/), [STUN Binding](clients/stun/), [authenticated Binding](clients/stun_auth/), [ICE Lite](clients/ice_lite/), [TURN relay](clients/turn/), [authoritative DNS exercise](examples/resolver/) |
-| Manage an IP path | [Address admission](stack/configuration/), [Reassembly](stack/reassembly/), [neighbors](stack/neighbor/), [routes](stack/routing/), [path MTU](stack/pmtu/), [transport](stack/transport/), [socket service](stack/sockets/) |
-| Read and write captures | [PCAP](capture/pcap/), [PCAPNG](capture/pcapng/) |
-| Find evidence | [Statistics](analysis/statistics/), [Packet fields](analysis/packet/), [predicates](analysis/query/), [JSON Lines CLI](tools/inspect/) |
-| Add a UDP decoder | [Versioned observation contract](analysis/dissector/), [NTPv4 wire reader](protocols/ntp/), [NTP packet evidence](analysis/ntp/), [STUN evidence](analysis/stun/) |
-| Reconstruct conversations | [Bidirectional accounting and TCP follow](analysis/conversations/), [TCP byte provenance](analysis/tcp/), [DNS correlation](analysis/dns/), [HTTP stream evidence](analysis/http/), [HTTP, WebSocket and TLS over TCP](analysis/streams/) |
-| Simulate or integrate | [Link scheduling](simulation/link/), [multi-link simulation](simulation/topology/), [socket lab](examples/simulation/), [TCP endpoint](endpoints/tcp/), [Cathedral provider](integrations/cathedral/), [guest DNS and HTTP](tests/cathedral_stack/), [end-to-end replay](tests/replay/) |
+See the [protocol and package index](docs/packages.md) for individual
+codecs, clients and tools. When updating a sibling checkout, check
+[which local dependency paths moved](docs/architecture.md#moving-a-local-checkout).
 
 ## Verification
 
@@ -126,7 +108,7 @@ for fixtures, simulations and interoperability checks.
 | `make loopback` | Real local UDP and TCP exchanges with bounded waits. |
 | `make inspect` | Offline CLI, byte-for-byte projection and predicate checks. |
 | `make integration` | Cathedral Frame compatibility and deterministic replay including a dropped response. Requires a sibling [Cathedral](https://github.com/CathedralOS/Cathedral/tree/65172782ec4fe021eda8d824b36bb743a72b5d00) checkout. |
-| `make bench` | [Native microbenchmark](benchmarks/packet/) with validated results. |
+| `make bench` | [Native microbenchmark](tests/benchmarks/packet/) with validated results. |
 | `make -j2 verify` | Formatting, test, loopback, integration and benchmark targets. |
 | `make source-check` | Omega source verification of package, integration, loopback and benchmark roots. |
 | `make -f tests/peers/Makefile` | Hosted local peers, offline libpcap and TShark comparisons. See [requirements](docs/verification.md). |

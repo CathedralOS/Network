@@ -121,7 +121,7 @@ build/segments/segments merge tools/capture/selected.pcap \
 Use local completed files. Each must have nondecreasing packet times,
 including across section boundaries. The merger assumes that clocks share
 an epoch after signed interface offsets. It cannot estimate skew or drift.
-The [exact comparison](../../capture/pcapng/order.omg) works with decimal
+The [exact comparison](../../analysis/capture/pcapng/order.omg) works with decimal
 and binary resolutions and keeps sub-nanosecond precision. Within an input,
 packets retain their original order. On an exact cross-input tie the later
 file argument wins, as in `mergecap -I none` on Wireshark 4.4.19.
@@ -174,15 +174,15 @@ terminate the process before reporting. Check all pipeline statuses.
 [main.omg](main.omg) owns arguments and process status. [stream.omg](stream.omg)
 keeps the bounded read window, batches and segment lifecycle.
 [linux.omg](linux.omg) owns the Linux system calls. The pure
-[PCAP batch planner](../../capture/pcap/series.omg) validates record
+[PCAP batch planner](../../analysis/capture/pcap/series.omg) validates record
 boundaries independently of storage and timing.
 
 Run `make -f tools/segments/Makefile check` for pure comparisons, a live
 FIFO, collisions, truncation, incompatible headers and resource limits.
-Run `make -f benchmarks/capture/Makefile series` to [compare file-order
-replay](../../benchmarks/capture/) with mergecap on 128 segments.
+Run `make -f tests/benchmarks/capture/Makefile series` to [compare file-order
+replay](../../tests/benchmarks/capture/) with mergecap on 128 segments.
 For timestamp ordering, `make -f tools/segments/Makefile compare` compares
 timestamps, encapsulations, interface IDs, lengths and complete packet
 bytes against mergecap and TShark. The [fixtures](fixtures/) exercise
 microsecond, nanosecond and binary clocks. A larger workload runs with
-`make -f benchmarks/capture/Makefile ordered`.
+`make -f tests/benchmarks/capture/Makefile ordered`.
