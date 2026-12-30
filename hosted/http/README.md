@@ -172,7 +172,11 @@ ClockObservation. Supply arguments in this order.
 GET requires media zero and no payload. POST and PUT accept up to 65,536
 bytes, including an empty body, with BINARY (`application/octet-stream`),
 TEXT (`text/plain`) or JSON (`application/json`). The caller is responsible
-for encoding and validating the payload. A private immutable copy backs
+for encoding and validating the payload. POST also supports DNS_MESSAGE
+with 12–65,535 bytes, fixed Accept and Content-Type of
+`application/dns-message` and Cache-Control set to no-store. Use
+[the encrypted resolver](../doh/) for DNS transaction matching and
+peer policy. A private immutable copy backs
 the upload. The service sends no caller-supplied arbitrary fields. It
 uses direct HTTPS, no shared credentials and no automatic redirects.
 Authorize the method separately even on the same origin. A redirect
@@ -248,3 +252,10 @@ glib-networking GnuTLS backend. A backend without the required session
 properties causes message creation to fail before sending. Each new TLS
 connection requires a fresh authenticated handshake. HTTP/2 streams
 may still share a connection inside one batch.
+
+The asynchronous batch and streaming paths also dispatch up to 64
+ready operations after session release. This gives libsoup's HTTP/2
+GOAWAY and socket-close callbacks a chance to run before the private
+context is released. It does not wait for an unresponsive peer.
+The [DNS over HTTPS trace](../../tests/doh/) checks descriptor closure
+across repeated HTTP/2 sessions.
