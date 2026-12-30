@@ -29,6 +29,11 @@ check: programs
 	status=0; $(GENERATE) R </dev/null | $(INSPECT) /dev/stdin --follow 1 --raw-a >build/over-budget.bin || status=$$?; test $$status = 4
 	test ! -s build/over-budget.bin
 	$(GENERATE) f </dev/null >build/flows.pcap
+	$(INSPECT) build/flows.pcap --conversations --where frame.number=4098 </dev/null >build/flow-match.jsonl
+	test "$$(wc -l <build/flow-match.jsonl)" = 2
+	grep -Fq '"first":4096,"last":4098' build/flow-match.jsonl
+	grep -Fq '"first_match":4098,"last_match":4098' build/flow-match.jsonl
+	grep -Fq '"limited_packets":1,"tracked_conversations":4096,"matched_packets":1' build/flow-match.jsonl
 	$(INSPECT) build/flows.pcap --endpoints </dev/null >build/flows.jsonl
 	test "$$(wc -l <build/flows.jsonl)" = 4098
 	grep -Fq '"endpoints":4097,"conversations":4096,"skipped_packets":0,"limited_packets":1' build/flows.jsonl

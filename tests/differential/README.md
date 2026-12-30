@@ -234,3 +234,15 @@ decoded addresses and port while the wire bytes remain masked. Compare
 both address families by value and by CIDR filters. The mapped IPv6
 fixture has eight nonzero groups and the reference check requires that
 shape. These four packets test individual observations, not pairing.
+
+## Conversation selection and opening timing
+
+[conversations.jq](conversations.jq) reconstructs five inputs from
+TShark stream IDs and packet fields. It checks both endpoints, per-direction
+counts and sizes, truncation, clock range, and TCP initial RTT on the
+clean SYN-to-FIN exchange. A second run selects frame 2 on each input.
+The conversation still starts at its original packet and retains both
+directions. The STUN fixture keeps three conversations in the table while
+emitting only one. A UDP predicate on the TCP fixture emits an empty
+selection summary. The independent [capacity check](../../benchmarks/capture/Makefile)
+retains the final occupied slot even after an over-budget tuple.
