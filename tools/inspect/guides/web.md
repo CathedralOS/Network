@@ -90,6 +90,54 @@ and `stream_resets` for missing or cancelled responses. The [same
 ordered TCP rules](events.md#check-recent-retransmissions) apply.
 Encrypted traffic, h2c upgrades and HTTP/3 are outside this profile.
 
+## Compare completed transfers
+
+`--transfers` emits one response row when the final reply completes.
+Use it for size, latency, interval or packet export across both versions.
+`--latency` implies `--transfers`. Run these on the mixed capture above.
+
+```sh
+build/inspect/inspect build/mixed.pcapng --decode web 38080,38084 \
+    --transfers --tsv web.version,web.response.status,web.response.body_length,web.headers_time,web.transfer_time
+build/inspect/inspect build/mixed.pcapng --decode web 38080,38084 \
+    --latency --by web.response.status
+build/inspect/inspect build/mixed.pcapng --decode web 38080,38084 \
+    --transfers --capture-exchanges --where 'web.transfer_time>=0.01 && web.response.body_length>=8198' \
+    >build/slow.pcapng
+```
+
+Expect six completed responses. The [percentile report](statistics.md#response-latency)
+places the median at 7.121 ms in packet 55. The 95th and 99th percentiles
+are both 46.356 ms in packet 11. The last command selects the same two
+exchanges as the path example below.
+
+| Transfer field | Meaning |
+| --- | --- |
+| `web.request.headers_in`, `web.response.headers_in` | Request and final response header packets |
+| `web.response.body_length` | Received payload bytes excluding HTTP framing, chunk delimiters and padding, before content decoding |
+| `web.headers_time` | Seconds from the request header to the final response header |
+| `web.transfer_time` | Seconds from the request header to the end of the response, including trailers or a closing FIN |
+| `web.headers_time_ticks`, `web.transfer_time_ticks` | Raw differences in the capture interface clock |
+| `web.time_reversed` | Present if the available timestamps regress. Such transfers lack a transfer duration |
+
+HTTP/1.1 records the packet completing each opening header. This can
+precede `web.request_in` by the duration of a split upload. HTTP/2 uses
+the packet completing the opening HEADERS frame on each side, as in
+`http2.time`. A following CONTINUATION can finish the block later. The
+response completes on END_STREAM, waiting for END_HEADERS if necessary.
+These are observed wire timings, including any upload, download and
+pipelined wait between the measured packets.
+
+Use `web.response.request_method`, `web.response.request_authority` and
+`web.response.request_path` on transfer rows. Packet predicates apply to
+the response completion packet. The summary counts observed requests,
+responses including interim statuses, completed transfers, pending
+requests and HTTP/2 resets separately. Resets and incomplete replies
+produce no transfer row. Completed replies with missing or reversed
+clocks add to `missing` in the latency report. The ordinary message view
+rejects transfer-only fields. Discover them with
+`build/inspect/inspect --filters | jq 'select(.mode=="--transfers")'`.
+
 ## Save exchanges across both versions
 
 Use `--capture-exchanges` on a seekable file to include the request,
