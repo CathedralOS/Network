@@ -4,7 +4,9 @@ Start at [fetch.omg](fetch.omg). Both single-request calls enter `batch`,
 which checks the grant and assigns non-overlapping body ranges before
 opening the UDP socket. [addresses.omg](addresses.omg) handles route
 admission and native address layout. [transport.omg](transport.omg)
-owns QUIC setup, datagram exchange, timeouts and teardown. Follow
+drives the HTTP/3 lifecycle. [quic.omg](quic.omg) owns QUIC setup, datagram
+exchange, provider timers and teardown. The private [path](model.omg)
+holds the handle and socket coordinates. Follow
 [streams.omg](streams.omg) for request submission, response fields and
 body reads, or [provider.omg](provider.omg) for the native ABI.
 
