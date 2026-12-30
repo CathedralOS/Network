@@ -2,13 +2,15 @@
 
 [Inspector](../README.md) · [Stream events](events.md) · [TCP diagnostics](tcp.md#diagnose-tcp-conversations) · [DNS fallback](statistics.md#dns-questions-and-response-times)
 
-Trace several services in a single pass. List up to eight explicit
+Trace several services in a single pass by default. List up to eight explicit
 `NAME:PORT` bindings, separated by commas. The inspector writes JSON
 Lines in capture order and a final `timeline_summary` row. It can read
-a pipe. It never contacts a service or opens a network interface.
+a pipe. Time windows and whole-flow exports need a seekable capture.
+It never contacts a service or opens a network interface.
 
 - [Trace a guest](#follow-one-guest-workload) and [choose bindings](#choose-bindings)
 - [Filter applications](#filter-application-events) and [export TSV](#export-a-table-of-matching-events)
+- [Include nearby events](#include-nearby-events)
 - [Save selected flows](#save-flows-behind-matching-events)
 - [Trace EventSource](#trace-server-sent-events) or [follow tunnels](#distinguish-tunnels-and-messages)
 - [Count each service](#count-packets-and-events-by-service) or [compare intervals](#count-services-on-a-shared-clock)
@@ -129,6 +131,72 @@ for single-service projections and diagnostics.
 The [differential checks](../../../tests/differential/timeline-filters.mk)
 compare packet selections to TShark on a synthetic workload and
 recordings from independent peers.
+
+## Include nearby events
+
+Use `--around SECONDS` to see what happened on other connections before
+and after a matching event. The required `--where` expression picks
+the anchors. The report includes each event within the inclusive radius
+once, in original capture order, even if clocks run backward or several
+windows overlap. Time proximity cannot establish a causal link.
+
+```sh
+gzip -dc examples/resources/dns/resources-4.pcap.gz >build/guest-4.pcap
+build/inspect/inspect build/guest-4.pcap --timeline dns:53,web:18184 \
+  --around 0.1 --where 'dns.tcp.length || web.request'
+```
+
+In this recording, UDP packet 11 precedes the TCP DNS question at
+packet 17 by 99,227 microseconds. Both appear. Packet 10 lies outside
+the radius. A later HTTP response at packet 52 appears 246 microseconds
+after the GET at 50. To restrict what the report **displays**, add
+`--tsv` before `--around`.
+
+```sh
+build/inspect/inspect build/guest-4.pcap --timeline dns:53,web:18184 \
+  --tsv tcp.stream,dns.id,web.request.method,web.response.status \
+  --around 0.1 --where 'dns.tcp.length || web.request'
+```
+
+TSV inserts the following four fields after `reorder_source`. JSON
+includes them on each emitted event. **A predicate can include rows
+that do not match it** when `--around` is present. Explicit text or
+byte columns also apply to those rows.
+
+| Field | Interpretation |
+| --- | --- |
+| `window_match` | 1 for a matching event and 0 for context, even on the same packet |
+| `window_anchor` | The matching event's own packet, or the nearest matching packet for context. Equal distances prefer the earlier timestamp and then the smaller packet number. |
+| `window_delta_ticks` | Event time minus anchor time in ticks. Negative means earlier. |
+| `window_resolution` | Capture resolution code. A tick is 10 to the power of the negated code in seconds below 128, or 2 to the power of 128 minus the code otherwise. |
+
+Only timed events on the same section, interface, cooked device and
+resolution can share a window. Untimed matches stand alone, without
+tick or resolution values. Specify a positive decimal radius with up to
+nine fractional digits. Comparison uses [exact capture ticks](../../../analysis/statistics/README.md#time-windows),
+including fractions finer than one nanosecond. The summary distinguishes
+`window_matches`, `window_context`, `window_timed_packets` and
+`window_untimed_matches`.
+
+The first pass records up to 65,536 timed anchor packets. Several
+matching messages in one packet need only one entry. A second pass
+decodes from fresh state and verifies the capture before each read
+is used. The anchor table reserves 3 MiB and [read checks](../file_checks.omg)
+reserve another 3 MiB. Pages become resident as needed. Decoder state
+is released between passes. No payload rows are buffered for later printing.
+
+A pipe fails with exit 3. Anchor, read-check or flow limits give exit 4.
+Unresolved fragments under `--reassemble` and incomplete queues under
+`--reorder` give exit 9. All these first-pass failures withhold the TSV
+heading and all rows. A changed input during replay gives exit 18 and
+may leave a verified prefix. Always check the status. Use
+`--reassemble`, `--reorder`, `--decoders` and `--flows` after the
+radius. Aggregation and capture export are separate commands.
+
+[Reproduce the comparison](../../../tests/differential/timeline-window.mk)
+with `make -f tests/differential/Makefile timeline-window`. It checks
+the two guest recordings against TShark rows and exercises clock ties,
+very fine resolutions, missing timestamps and the full anchor table.
 
 ## Export a table of matching events
 
