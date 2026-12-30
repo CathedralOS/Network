@@ -29,7 +29,10 @@ client port. The listing selects via `flow.reverse` and the reference
 selects via the ACK flag. These predicates agree for this fixture.
 Reverse the listing order to compare with reply order. Also check the
 original SYN number, both direction counts, opening state, selected
-packet and the absence of skipped and omitted packets.
+packet and the absence of skipped and omitted packets. Then feed the same
+file to the TSV projection through standard input. The flow filter and
+columns share a single original conversation index. Reorder the columns
+and compare every reply directly with the reference in capture order.
 
 A Linux x86-64 run with Omega `b74e4359739` and TShark 4.4.19 on the
 117440536-byte PCAP produced 1048576 matching triples from 2097152
@@ -40,8 +43,17 @@ JSON or three reference columns and exclude generation, normalization
 and comparison. The commands perform different amounts of dissection.
 This measures the stated workflow only.
 
+A second run compared the TSV pipeline using `--flows 1048576` against
+the same TShark selection. All 1048576 rows matched in order. The
+projection took 6.57 s and peaked at 412840 KiB, including reading
+the PCAP on standard input and writing TSV. TShark read the file by
+path in 18.43 s at 2260876 KiB. The listing took 9.82 s at 412968 KiB
+in this run. The data and the 4 MiB inspector stack limit were unchanged.
+
 The ordinary `check` target exercises an 8192-conversation input, a
-one-row shortfall, invalid capacity and denied allocation. It requires
+one-row shortfall, invalid capacity and denied allocation. The
+`flow-options` checks also cover retained stream IDs, histogram counts,
+subset bytes, endpoint filters and negated predicates. It requires
 no large reference file.
 
 ## Large TCP export

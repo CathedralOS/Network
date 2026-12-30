@@ -111,8 +111,8 @@ The [view map](views/README.md) links each mode to its output and tests. [Input]
 
 The host adapter uses the read-only path of `Filesystem::open`. Omega's
 combined open signature also declares write and mutation authorities.
-The hosted conversation listing allocates its rows from OS pages. The
-value counter can also request OS pages for an explicit `--capacity`. Capture and analysis packages have no file or network access.
+The conversation listing and packet flow index use OS pages. [Size the index](guides/filters.md#size-the-flow-index)
+with `--flows`. The value counter can also request OS pages for an explicit `--capacity`. Capture and analysis packages have no file or network access.
 
 From the repository root run `make check-tools/inspect inspect` for
 native and Psi checks and command examples. Use the
