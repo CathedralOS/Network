@@ -144,9 +144,11 @@ statuses, DATA, trailers and resets make no latency sample. To examine
 body completion times, filter on `http2.complete=true` and export
 `http2.elapsed` with `--tsv`.
 
-For [MQTT 3.1.1](events.md#match-mqtt-replies), each selected CONNACK,
+For [MQTT 3.1.1](events.md#match-mqtt-replies) or [MQTT 5](events.md#query-mqtt-5),
+each selected CONNACK,
 PUBACK, PUBCOMP, SUBACK, UNSUBACK or PINGRESP contributes once. The
-elapsed time for QoS 2 runs from PUBLISH to PUBCOMP. Inspect individual
+elapsed time for QoS 2 runs from PUBLISH to PUBCOMP, or to a negative
+PUBREC in MQTT 5. Inspect individual
 `mqtt.step_time` fields for the intermediate stages. Unmatched, ambiguous
 or untimed final controls add to `missing`.
 For connection setup, see [TCP initial round-trip time](tcp.md#initial-round-trip-time).

@@ -331,6 +331,11 @@ compare: tls-certificates
 tls-certificates:
 	$(MAKE) -s -f tests/differential/certificate-peer.mk offline
 
+.PHONY: mqtt5-events
+compare: mqtt5-events
+mqtt5-events:
+	$(MAKE) -s -f tests/differential/mqtt5-peer.mk offline
+
 .PHONY: mqtt-messages
 compare: mqtt-messages
 mqtt-messages:
