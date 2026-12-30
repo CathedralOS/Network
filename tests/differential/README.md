@@ -360,6 +360,19 @@ directions to finish cleanly. Split and reordered CONNECT, an incomplete
 control packet at FIN and a rejected MQTT 5 conversation are separate
 pure stream tests.
 
+## Complete exchanges
+
+Run the same TShark transaction comparison on both DNS follow modes.
+The complete profile orders records by the first packet covering all
+preceding bytes. Reuse the HTTP object exchange for paired HTTP framing
+and compare its split chunked body against the object sizes.
+
+[closed-ws.pcap](closed-ws.pcap) takes the first eight synthetic packets
+of [application.pcap](../../tools/inspect/fixtures/application.pcap)
+and adds two hand-encoded FIN/ACKs at sequences 177 and 156. Check every
+IP and TCP checksum with TShark, then compare WebSocket frame opcodes,
+payload lengths and packet origins after the upgrade.
+
 ## Complete record cursors
 
 For the TLS hello exchanges and cleartext HTTP/2 conversation, compare
