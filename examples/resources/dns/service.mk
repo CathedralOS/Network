@@ -40,7 +40,7 @@ define check_dispatch
 	    *) exit 1;;
 	esac
 	inspect() {
-	    timeout 15 "$$NETWORK/build/inspect/inspect" "$$capture" "$$@" </dev/null
+	    timeout 15 "$(NETWORK)/build/inspect/inspect" "$$capture" "$$@" </dev/null
 	}
 	inspect --tsv frame.number --where \
 	    "((udp.dst_port=53 || tcp.dst_port=53 || tcp.dst_port=18184) && !(ipv$$family.src==$$guest && ipv$$family.dst==$$peer)) || ((udp.src_port=53 || tcp.src_port=53 || tcp.src_port=18184) && !(ipv$$family.src==$$peer && ipv$$family.dst==$$guest))" >"$$out.other"
