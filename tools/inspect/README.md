@@ -558,3 +558,13 @@ for the framing check only. It conveys no sender authentication.
 ```sh
 build/inspect/inspect tests/differential/stun.pcap --tsv stun.mapped.port --where 'stun.mapped.ipv4=192.0.2.0/24 || stun.mapped.ipv6=2001:db8::/32'
 ```
+
+## Inspector stack checks
+
+The CLI allocates its 4096 timing entries only for `--conversations`.
+Raw TCP extraction and HTTP objects keep separate directional scratch
+buffers. On Linux, `make inspect` checks conversation listing, endpoint
+summaries, raw extraction and HTTP objects with a 6144 KiB stack. Run
+`make -f benchmarks/capture/Makefile check` for the full-table case on
+the same stack budget. This checks those fixtures and the tested native
+build. Other targets, compiler versions or deeper callers may need more.
