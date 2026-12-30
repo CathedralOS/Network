@@ -20,6 +20,7 @@ decoder. Neither depends on the other.
 | Collect traffic from an authorized local peer | [capture](tools/capture/) and [disconnected guest](tests/guest/) |
 | Rotate, replay or merge recordings | [segments](tools/segments/) for live PCAP rotation, ordered replay and multi-interface timestamp merge |
 | Implement a packet provider | [Cathedral Frames](integrations/cathedral/) and [windowed TCP](endpoints/tcp_window/) |
+| Run Network inside Cathedral | [Two-task guest client](examples/cathedral/) with DHCP, DNS, scoped broker flows and TCP recovery |
 
 ## Try it
 

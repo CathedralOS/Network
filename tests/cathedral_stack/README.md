@@ -1,5 +1,9 @@
 # DNS and HTTP across a Cathedral guest broker
 
+See [the routed guest client](../../examples/cathedral/) to run the current
+Network packages with the 1cee10a8 kernel and staged userspace. This older
+exercise preserves an independent baseline for the previous compiler.
+
 This optional Linux x86-64 lab runs Network code in a real emulated
 Cathedral userspace process pair. The guest resolves `omega.invalid`,
 requests `GET /guest`, recovers a deliberately omitted TCP segment

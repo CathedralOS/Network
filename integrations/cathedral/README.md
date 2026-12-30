@@ -282,6 +282,9 @@ renewal, server replacement, off-link DNS and expiration.
 
 ## One request per grant
 
+Use [the Cathedral guest client](../../examples/cathedral/) for a complete
+example with a device-free supervisor and a separate provider.
+
 For short operations, [exchange.omg](exchange.omg) drives a routed UDP
 datagram or a TCP stream from an owned request through a single response.
 Both must be nonempty and fit in 1200 bytes, the size of one Cathedral

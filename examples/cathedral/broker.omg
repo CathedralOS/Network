@@ -1,0 +1,214 @@
+// Bind a fixed role to each bootstrap channel. Pages carry payload, never
+// caller IDs, grants, NIC identifiers, ports, route scope or deadlines.
+use {runtime}/kernel.omg;
+use {net}/channel.omg;
+use {packets}/page.omg;
+use {broker}/service.omg;
+use {broker}/grants.omg;
+use {network_cathedral}/exchange.omg as x;
+use {network_cathedral}/routed.omg as route;
+use {network_cathedral}/stream.omg;
+use {network_dns}/wire.omg as dns;
+use {network_internet}/bytes.omg as be;
+use {network_internet}/address.omg as ip;
+use {omega}/language/core/collections/slice.omg;
+use {nic}/driver.omg;
+use runtime.omg as clock;
+use client.omg as app;
+use interface.omg as nic;
+
+data Session {
+    broker: |service|::Broker;
+    link: |nic|::Interface;
+    reach: u64;
+    serve: u64;
+    omitted: bool8;
+    retried: bool8;
+}
+
+public machine run(
+    g: @|kernel|::Gate,
+    device: u64,
+    end: u64
+) -> bool8
+    blocks?
+{
+    mutable s: Session;
+    |clock|::report(g, "Network device provider ready\n");
+    let rx: u64 = |kernel|::Kernel::bootstrap(g, 0);
+    let tx: u64 = |kernel|::Kernel::bootstrap(g, 1);
+    mutable ack: [u64; 8];
+    let online: bool8 = blocks? |nic|::acquire(g, device, @mutable s.link, end);
+    let success: bool8 = online && (blocks? service(g, device, @mutable s, rx, tx, end, |app|::DNS)) && (blocks? service(
+        g,
+        device,
+        @mutable s,
+        rx,
+        tx,
+        end,
+        |app|::WEB
+    )) && (blocks? |kernel|::Kernel::ipc_receive_until(g, rx, @mutable ack, end)) == 64 && ack[0] == |app|::WEB;
+    |nic|::release(@mutable s.link);
+    success && s.omitted && s.retried
+}
+
+machine allowed(
+    s: @Session
+) -> bool8 {
+    let a: |grants|::Grant = s.broker.grants.slots[s.reach % 16];
+    let b: |grants|::Grant = s.broker.grants.slots[s.serve % 16];
+    |grants|::allows(a, 2, s.reach, |channel|::REACH) && |grants|::allows(b, 3, s.serve, |channel|::SERVE)
+}
+
+machine service(
+    g: @|kernel|::Gate,
+    device: u64,
+    s: @mutable Session,
+    rx: u64,
+    tx: u64,
+    end: u64,
+    tag: u64
+) -> bool8
+    blocks?
+{
+    let cap: |channel|::Budget = |channel|::Budget { flows: 1, queued_bytes: 1200, bytes_per_second: 2400 };
+    let root: u64 = |grants|::issue(@mutable s.broker.grants, 1, 1, tag, 5, cap);
+    s.reach = |grants|::delegate(@mutable s.broker.grants, 1, root, 2, 1, cap);
+    s.serve = |grants|::issue(@mutable s.broker.grants, 3, 1, tag, 2, cap);
+    let flow: u64 = |service|::connect(@mutable s.broker, 2, s.reach, 3, s.serve);
+    mutable m: |channel|::Message;
+    mutable op: |x|::Operation;
+    let accepted: bool8 = flow != 0 && (blocks? |page|::take_until(g, rx, tag, end, @mutable m)) && |service|::send(
+        @mutable s.broker,
+        2,
+        flow,
+        @m,
+        |clock|::ticks(g) / 100
+    ) == 1 && |service|::receive(@mutable s.broker, 3, flow, @mutable m) == 1;
+    let opened: bool8 = accepted && allowed(s) && begin(s, @mutable op, tag, @m, |clock|::ms(|clock|::ticks(g)));
+    let done: bool8 = opened && (blocks? drive(g, device, s, @mutable op, 500000));
+    let now: u64 = |clock|::ms(|clock|::ticks(g));
+    m.size = match done && allowed(s) && |nic|::valid(@mutable s.link, now) {
+        true -> |x|::take(@mutable op, @mutable m.bytes[..], now),
+        false -> 0
+    };
+    |x|::cancel(@mutable op);
+    let replied: bool8 = m.size > 0 && |service|::send(@mutable s.broker, 3, flow, @m, now / 1000) == 1 && |service|::receive(
+        @mutable s.broker,
+        2,
+        flow,
+        @mutable m
+    ) == 1;
+    let retired: bool8 = |service|::revoke(@mutable s.broker, 1, root, s.reach) && |service|::send(@mutable s.broker, 2, flow, @m, now / 1000) == |channel|::DENIED;
+    |service|::disconnect(@mutable s.broker, 2);
+    |service|::disconnect(@mutable s.broker, 3);
+    |service|::disconnect(@mutable s.broker, 1);
+    replied && retired && (blocks? |page|::publish(g, tx, tag, @m))
+}
+
+machine begin(
+    s: @mutable Session,
+    op: @mutable |x|::Operation,
+    tag: u64,
+    m: @|channel|::Message,
+    now: u64
+) -> bool8 {
+    let n: u64 = m.size;
+    let web: bool8 = tag == |app|::WEB;
+    let address: u32 = match web {
+        true -> |be|::dword(@m.bytes[..], 0),
+        false -> |app|::PEER
+    };
+    let b: |route|::Binding = |route|::Binding {
+        link: s.link.lease.task.proposal.link,
+        peer: |ip|::ipv4(address),
+        local_port: match web {
+            true -> 41673,
+            false -> 41674
+        },
+        remote_port: match web {
+            true -> 18181,
+            false -> 53
+        },
+        expires: s.link.expires
+    };
+    let ok: bool8 = match {
+        address != |app|::PEER || n == 0 || n > 1200 || !|nic|::valid(@mutable s.link, now) -> false,
+        tag == |app|::DNS -> {
+            let id: u16 = |be|::word(@m.bytes[..], 0);
+            mutable expected: [u8; 64];
+            let size: u64 = |dns|::query(@mutable expected[..], "omega.invalid", id, |dns|::A);
+            size == n && size <= 64 && |slice|::bytes_equal(@m.bytes[..n], @expected[..size]) && |x|::begin(
+                op,
+                b,
+                |x|::Transport::Datagram,
+                @m.bytes[..n],
+                0,
+                now
+            )
+        },
+        web && n > 4 && |slice|::bytes_equal(@m.bytes[4..n], "GET /guest HTTP/1.1\r\nHost: omega.invalid:18181\r\nConnection: close\r\n\r\n") ->
+            |x|::begin(op, b, |x|::Transport::Stream, @m.bytes[4..n], (now & 0xffffffff) as u32, now),
+        _ -> false
+    };
+    ok
+}
+
+machine drive(
+    g: @|kernel|::Gate,
+    device: u64,
+    s: @mutable Session,
+    op: @mutable |x|::Operation,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let now: u64 = |clock|::ms(|clock|::ticks(g));
+    let active: bool8 = fuel > 0 && allowed(s) && |nic|::valid(@mutable s.link, now);
+    let ok: bool8 = active && (blocks? step(g, device, s, op, now));
+    transition {
+        !ok || fuel == 0 || (op.phase in |x|::Phase::Failed) -> false,
+        op.phase in |x|::Phase::Complete -> true,
+        _ -> blocks? drive(g, device, s, op, fuel - 1)
+    }
+}
+
+machine step(
+    g: @|kernel|::Gate,
+    device: u64,
+    s: @mutable Session,
+    op: @mutable |x|::Operation,
+    now: u64
+) -> bool8
+    blocks?
+{
+    match blocks? |driver|::poll(g, device, @mutable s.link.frame) {
+        true -> {
+            _ = |x|::input(@mutable s.link.routes, op, @s.link.frame, now, 30000);
+        },
+        false -> {}
+    };
+    let waiting: bool8 = op.phase in |x|::Phase::Sending;
+    let event: |stream|::Event = |x|::poll(@mutable s.link.routes, op, @mutable s.link.frame, now);
+    let omit: bool8 = (op.transport in |x|::Transport::Stream) && waiting && (op.phase in |x|::Phase::Waiting) && (event.status in |route|::Status::Sent);
+    let ok: bool8 = match {
+        omit -> {
+            s.omitted = true;
+            true
+        },
+        s.link.frame.size == 0 -> true,
+        !(blocks? |driver|::transmit(g, device, @s.link.frame, 20000)) -> false,
+        _ -> {
+            match s.omitted && !s.retried && event.retry {
+                true -> {
+                    s.retried = true;
+                    |clock|::report(g, "Network TCP recovered omitted GET\n");
+                },
+                false -> {}
+            };
+            true
+        }
+    };
+    ok
+}

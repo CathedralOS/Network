@@ -1,0 +1,64 @@
+# Invoke from the Network root. Only stage takes an existing disposable
+# Cathedral worktree. The ordinary check never touches its source checkout.
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+.ONESHELL:
+OMEGA ?= omega
+CATHEDRAL ?= ../Cathedral
+NETWORK := $(CURDIR)
+SAMPLE := examples/cathedral
+PACKAGE := source/distribution/lab/network/Network/examples/cathedral
+
+.PHONY: check stage replay
+check:
+	@tmp=$$(mktemp -d)
+	trap 'rm -rf -- "$$tmp"' EXIT
+	git -C "$(CATHEDRAL)" archive HEAD -- source/platform/{contracts/{network,reference},drivers/virtio-net,libraries/{network,user-runtime},services/network} | tar -xC "$$tmp"
+	git -C "$$tmp" init -q
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile stage APP="$$tmp"
+	timeout 180 "$(OMEGA)" --check --verify --target linux_x86_64 "$$tmp/$(PACKAGE)/build.omg" </dev/null
+
+stage:
+	@test -n "$(APP)"
+	NETWORK="$(NETWORK)"
+	cd "$(APP)"
+	if git rev-parse --verify HEAD >/dev/null 2>&1 && git symbolic-ref -q HEAD >/dev/null; then
+	    echo 'Use a detached disposable Cathedral worktree' >&2
+	    exit 1
+	fi
+	test ! -e source/distribution/lab/network/Network
+	runtime=source/platform/libraries/user-runtime
+	paths=(source/platform/drivers/virtio-net/driver.omg
+	       "$$runtime"/{kernel,task/main,arch/x86_64/calling,arch/aarch64/calling,arch/aarch64/kernel}.omg
+	       source/platform/services/network/{account,grants,service,ipc/page}.omg)
+	git diff --quiet -- "$${paths[@]}"
+	git diff --cached --quiet -- "$${paths[@]}"
+	sed -i -E 's/\<bool\>/bool8/g' "$${paths[@]}"
+	sed -i 's|{std}/calling.omg|{std}/calling/calling.omg|' \
+	    "$$runtime"/{kernel,arch/x86_64/calling,arch/aarch64/calling,arch/aarch64/kernel}.omg
+	sed -i 's/::FixedLayout</::Layout</g' "$$runtime/kernel.omg"
+	sed -i -E 's/Gate(Low|High|Extra)Fields::KernelIssued/Gate\1::KernelIssued/g' \
+	    "$$runtime"/{kernel,arch/aarch64/kernel}.omg
+	git apply "$$NETWORK/examples/cathedral/runtime.patch"
+	stage="$$PWD/source/distribution/lab/network/Network"
+	for d in core/internet protocols/{ethernet,arp,ipv4,ipv6,icmp,udp,tcp,dhcp,ndp,dns,http} clients/{dhcp,dns} endpoints/tcp_window stack/{configuration,neighbor,pmtu,routing} integrations/cathedral examples/cathedral; do
+	    mkdir -p "$$stage/$$d"
+	    cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
+	done
+	cp "$$NETWORK/examples/cathedral/link.json" "$$stage/examples/cathedral/"
+	sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{examples,integrations}/cathedral/build.omg
+
+replay:
+	@inspect=build/inspect/inspect
+	for capture in allowed refused; do
+	    file="$(SAMPLE)/$$capture.pcap"
+	    timeout 10 "$$inspect" "$$file" --tsv arp.target_ip --where 'arp.operation=1 && arp.sender_ip=0.0.0.0' </dev/null >build/guest-probe.tsv
+	    printf 'packet\tarp.target_ip\n5\t167772687\n6\t167772687\n7\t167772687\n' | cmp - build/guest-probe.tsv
+	    timeout 10 "$$inspect" "$$file" --tsv dns.answer.a --where 'udp.checksum_status=2 && dns.qname=omega.invalid && dns.answer.a' </dev/null >build/guest-"$$capture".tsv
+	done
+	printf 'packet\tdns.answer.a\n11\t167772674\n' | cmp - build/guest-allowed.tsv
+	printf 'packet\tdns.answer.a\n11\t167772681\n' | cmp - build/guest-refused.tsv
+	timeout 10 "$$inspect" $(SAMPLE)/allowed.pcap --follow 12 --http </dev/null >build/guest-http.jsonl
+	cmp $(SAMPLE)/follow.jsonl build/guest-http.jsonl
+	timeout 10 "$$inspect" $(SAMPLE)/refused.pcap --where tcp </dev/null >build/guest-denied.jsonl
+	test ! -s build/guest-denied.jsonl
