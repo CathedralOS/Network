@@ -53,7 +53,7 @@ make -f tests/peers/Makefile
 | `make -f tests/strict/Makefile` | nginx and process-local libnss-wrapper check HSTS upgrades on redirects and subdomains, TLS trust isolation, expiry and cache behavior. |
 | `make -f tests/hsts/Makefile` | curl and Omega learn from the same TLS response and upgrade a child domain. |
 | `make -f tests/websocket/Makefile` | websocketd independently checks the upgrade, fragmented echo, ping and shutdown. |
-| `make -f tools/capture/Makefile check` | libpcap selects packets from a synthetic file. Includes short input, output failure and invalid filter arguments. |
+| `make -f tools/capture/Makefile check` | libpcap selects synthetic packets. Includes live-pipe rotation, replay, short input, output failure and invalid arguments. |
 | `make inspect && make -f tests/differential/Makefile` | [TShark, editcap and jq](../tests/differential/) compare fields, trees, timestamps, filters, stream bytes, application units and protocol hierarchies. |
 
 ## Additional fixtures
@@ -74,7 +74,7 @@ Use trusted dependencies. Do not substitute a live public peer.
 - [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run
   `make -f tests/racing/Makefile trace` with strace to count connects and closes.
 - [Live capture](../tests/guest/) runs in a QEMU Linux guest with no NIC.
-  The recorded run captured ten TCP packets with zero reported drops.
+  The recorded run rotated ten TCP packets across five files with zero reported drops.
   The inspector and TShark recovered the same eleven bytes each way.
   This exercise does not require host packet-capture privileges.
 - [Large-stream comparison](../benchmarks/capture/) checks offsets above
@@ -83,6 +83,9 @@ Use trusted dependencies. Do not substitute a live public peer.
 - [Small packets](../benchmarks/capture/) use `make -f benchmarks/capture/Makefile mixed`
   with mergecap, TShark and GNU time. See the benchmark for session resets
   and the default-settings timeout on artificial repetition.
+- [Multi-file replay](../tools/segments/) uses `make -f benchmarks/capture/Makefile series`
+  with mergecap and GNU time. The delayed pipe experiment uses
+  `make -f tools/capture/Makefile pressure` on Linux.
 - [Linux routed HTTP](../tests/tcp_linux/) requires a disposable network
   namespace with TAP. Run the static example, then use `ASSIGN=1` with
   dnsmasq for live DHCP and IPv6 autoconfiguration.

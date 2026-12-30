@@ -16,6 +16,7 @@ decoder. Neither depends on the other.
 | Fetch over QUIC with a chosen IPv4 peer | [HTTP/3](hosted/http3/) using quiche and TLS 1.3 |
 | Analyze a capture from a terminal or agent | [inspect](tools/inspect/) for filtering, projection, trees and streams |
 | Collect traffic from an authorized local peer | [capture](tools/capture/) and [disconnected guest](tests/guest/) |
+| Rotate and replay classic PCAP without losing packet order | [segments](tools/segments/) for live fan-out and multi-file replay |
 | Implement a packet provider | [Cathedral Frames](integrations/cathedral/) and [windowed TCP](endpoints/tcp_window/) |
 
 ## Try it

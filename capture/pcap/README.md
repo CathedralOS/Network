@@ -32,3 +32,15 @@ From the repository root run `omega build --compare-tests --build-dir build/pcap
 Call `read_window(@mutable reader, bytes, base)` to use a bounded window. The first byte of the supplied slice corresponds to file offset `base`. The initial base is zero. Keep the current record or block including its header until the reader advances. Only bytes before `reader.position` can be discarded. Offsets in the returned record and the reader remain absolute. Subtract the base before indexing into a retained window.
 
 At the end of an intermediate window, End and Truncated both request more bytes. At true EOF, End means successful completion and Truncated means a partial capture. An invalid base or a window extending beyond the 64-bit coordinate range is refused without advancing. The original `read` entry point uses base zero.
+
+## Segment boundaries
+
+[series.omg](series.omg) offers `plan(format, records, room)` for
+[rotation and ordered replay](../../tools/segments/). Supply the format
+from a validated header, a slice beginning at a packet header and remaining
+packet and byte budgets excluding the global header. `Batch.packets` and
+`Batch.bytes` cover a prefix of complete records even on error. Consume
+that prefix once. `End` takes the entire view, `Truncated` needs more
+bytes and `Limit` needs a fresh segment. A limit with zero progress in
+a fresh segment means the next record cannot fit. `Invalid` stops at
+the next record without forwarding its bytes.

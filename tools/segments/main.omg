@@ -1,0 +1,202 @@
+use linux.omg;
+use stream.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {omega}/language/core/collections/slice.omg;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/stderr.omg;
+
+const END: u64 = 0xffffffffffffffff;
+
+machine argument(
+    n: u64,
+    b: @mutable [u8]
+) -> u64
+    reaches |io|::ProcessArguments
+{
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(n, b);
+    transition arg {
+        |args|::ArgumentRead::Ok { length } -> length,
+        |args|::ArgumentRead::End -> END,
+        _ -> 0
+    }
+}
+
+machine parse(
+    b: @[u8],
+    i: u64,
+    n: u64
+) -> u64
+    terminates by b.length -| i
+{
+    transition {
+        b.length == 0 || b.length > 10 || b[0] == 48 -> 0,
+        i >= b.length -> n,
+        b[i] < 48 || b[i] > 57 -> 0,
+        _ -> parse(b, i + 1, (n *| 10) +| ((b[i] - 48) as u64))
+    }
+}
+
+machine decimal(
+    index: u64
+) -> u64
+    reaches |io|::ProcessArguments
+{
+    mutable buf: [u8; 10];
+    let n: u64 = argument(index, @mutable buf[..]);
+    transition {
+        n > 10 -> 0,
+        _ -> parse(@buf[..n], 0, 0)
+    }
+}
+
+machine configure(
+    s: @mutable |stream|::Session
+) -> bool8
+    reaches |io|::ProcessArguments
+{
+    mutable mode: [u8; 5];
+    let n: u64 = argument(1, @mutable mode[..]);
+    s.first = true;
+    s.output = -1;
+    s.directory = -1;
+    s.split = n == 5 && |slice|::bytes_equal(@mode[..], "split");
+    let join: bool8 = n == 4 && |slice|::bytes_equal(@mode[..4], "join");
+    let valid: bool8 = match {
+        s.split -> {
+            mutable extra: [u8; 1];
+            let packets: u64 = decimal(3);
+            let bytes: u64 = decimal(4);
+            let files: u64 = decimal(5);
+            s.limits.packets = packets;
+            s.limits.bytes = bytes -| 24;
+            s.max_files = files;
+            packets > 0 && packets <= 1000000 && bytes >= 40 && bytes <= 4294967296 && files > 0 && files <= 4096 && argument(6, @mutable extra[..]) == END
+        },
+        join -> {
+            s.limits.packets = END;
+            s.limits.bytes = END;
+            true
+        },
+        _ -> false
+    };
+    s.remaining = s.limits;
+    valid
+}
+
+machine run(
+    s: @mutable |stream|::Session,
+    window: @mutable |stream|::Window,
+    index: u64
+) -> i32
+    reaches |io|::ProcessArguments + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemNamespaceMutation + |io|::StandardOutput + |io|::StandardInput
+    blocks?
+    terminates?
+{
+    mutable path: [u8; 4096];
+    let n: u64 = argument(index, @mutable path[..]);
+    let code: i32 = match {
+        n == END && index > 2 -> 0,
+        n == 0 || n >= 4096 -> 2,
+        index >= 4098 -> 4,
+        _ -> {
+            let fd: i32 = blocks? |linux|::open(@path, s.split);
+            match {
+                fd < 0 -> 3,
+                _ -> {
+                    let input: i32 = match s.split {
+                        true -> {
+                            s.directory = fd;
+                            0
+                        },
+                        false -> fd
+                    };
+                    let result: i32 = blocks? |stream|::consume(s, input, window);
+                    let closed: bool8 = |linux|::Paths::close(fd) == 0;
+                    match {
+                        result != 0 -> result,
+                        !closed -> 3,
+                        _ -> {
+                            s.inputs = s.inputs +| 1;
+                            match s.split {
+                                true -> 0,
+                                false -> 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    transition {
+        code != 1 -> code,
+        _ -> blocks? run(s, window, index +| 1)
+    }
+}
+
+machine number(
+    n: u64
+)
+    reaches |io|::StandardError
+{
+    mutable digits: [u8; 20];
+    let i: u64 = render(@mutable digits, n, 20);
+    match i <= 20 {
+        true -> |stderr|::ErrorConsole::write(@digits[i..]),
+        false -> {}
+    };
+}
+
+machine render(
+    digits: @mutable [u8; 20],
+    n: u64,
+    i: u64
+) -> u64
+    requires i <= 20
+    terminates by i
+{
+    match i > 0 {
+        true -> {
+            digits[i - 1] = (48 + n % 10) as u8;
+        },
+        false -> {}
+    };
+    transition {
+        i == 0 -> 0,
+        n < 10 -> i - 1,
+        _ -> render(digits, n / 10, i - 1)
+    }
+}
+
+public machine main()
+    reaches |io|::ProcessArguments + |io|::StandardError + |proc|::ProcessExit + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemNamespaceMutation + |io|::StandardOutput + |io|::StandardInput
+    blocks?
+    terminates?
+{
+    mutable s: |stream|::Session;
+    mutable window: |stream|::Window;
+    let code: i32 = match configure(@mutable s) {
+        true -> blocks? run(@mutable s, @mutable window, 2),
+        false -> 2
+    };
+    match code {
+        0 -> {},
+        2 -> |stderr|::ErrorConsole::write_line("usage: segments split DIR PACKETS BYTES FILES | segments join FILE..."),
+        3 -> |stderr|::ErrorConsole::write_line("segments: cannot open or read input or output directory"),
+        4 -> |stderr|::ErrorConsole::write_line("segments: file or record limit exceeded"),
+        5 -> |stderr|::ErrorConsole::write_line("segments: invalid or incomplete classic PCAP"),
+        6 -> |stderr|::ErrorConsole::write_line("segments: incompatible PCAP header"),
+        _ -> |stderr|::ErrorConsole::write_line("segments: cannot create, write or publish output")
+    };
+    |stderr|::ErrorConsole::write("{\"inputs\":");
+    number(s.inputs);
+    |stderr|::ErrorConsole::write(",\"published\":");
+    number(s.published);
+    |stderr|::ErrorConsole::write(",\"packets\":");
+    number(s.packets);
+    |stderr|::ErrorConsole::write(",\"record_bytes\":");
+    number(s.bytes);
+    |stderr|::ErrorConsole::write_line("}");
+    |proc|::ProcessExit::exit_process(code)
+}

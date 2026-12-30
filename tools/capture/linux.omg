@@ -120,6 +120,16 @@ boundary trait Pcap {
     ) -> i32
         reaches |io|::StandardOutput;
 
+    machine dump_file(
+        dumper: u64
+    ) -> u64
+        reaches |io|::StandardOutput;
+
+    machine stream_error(
+        stream: u64
+    ) -> i32
+        reaches |io|::StandardOutput;
+
     machine dump_close(
         dumper: u64
     )
@@ -219,6 +229,26 @@ data Session {
     written: u64;
     live: bool8;
     timed_out: bool8;
+    idle: u64;
+    rejected: u64;
+    late: u64;
+    failed: u64;
+    rate: u64;
+    dump_ticks: u64;
+    longest_dump: u64;
+    slow_dumps: u64;
+}
+
+// pcap_dump has no return value. A direct fwrite can fail before fflush
+// sees an empty buffer. Check the FILE's sticky error indicator as well.
+machine flushed(
+    d: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let done: bool8 = Pcap::dump_flush(d) == 0;
+    let stream: u64 = Pcap::dump_file(d);
+    done && stream != 0 && Pcap::stream_error(stream) == 0
 }
 
 machine export_packets(
@@ -242,18 +272,20 @@ machine export_packets(
             s.input = h;
             s.output = d;
             s.deadline = start +| (o.seconds *| rate);
+            s.rate = rate;
             s.limit = o.limit;
             let result: i32 = match {
                 rate == 0 || start == 0 -> 9,
                 _ -> blocks? capture(@mutable s, program, 1100000)
             };
-            let done: bool8 = Pcap::dump_flush(d) == 0;
+            let done: bool8 = flushed(d);
             Pcap::dump_close(d);
-            statistics(@s);
-            match done {
+            let code: i32 = match done {
                 true -> result,
                 false -> 7
-            }
+            };
+            statistics(@s, code);
+            code
         }
     };
     status
@@ -301,6 +333,7 @@ machine receive(
     let status: i32 = match {
         n == -2 && !s.live -> 0,
         n == 0 && s.live -> {
+            s.idle = s.idle +| 1;
             blocks? |clock|::TimeHost::sleep(1);
             1
         },
@@ -308,20 +341,43 @@ machine receive(
         now == 0 -> 9,
         now >= s.deadline -> {
             s.timed_out = true;
+            s.late = 1;
             0
         },
         _ -> {
             s.examined = s.examined +| 1;
             match Pcap::offline_filter(program, header, packet) != 0 {
-                false -> 1,
+                false -> {
+                    s.rejected = s.rejected +| 1;
+                    1
+                },
                 true -> {
+                    let start: u64 = |clock|::TimeHost::monotonic_ticks();
                     Pcap::dump(s.output, header, packet);
-                    match Pcap::dump_flush(s.output) == 0 {
+                    let done: bool8 = flushed(s.output);
+                    let elapsed: u64 = |clock|::TimeHost::monotonic_ticks() -| start;
+                    s.dump_ticks = s.dump_ticks +| elapsed;
+                    match elapsed > s.longest_dump {
+                        true -> {
+                            s.longest_dump = elapsed;
+                        },
+                        false -> {}
+                    };
+                    match elapsed *| 100 >= s.rate {
+                        true -> {
+                            s.slow_dumps = s.slow_dumps +| 1;
+                        },
+                        false -> {}
+                    };
+                    match done {
                         true -> {
                             s.written = s.written +| 1;
                             1
                         },
-                        false -> 7
+                        false -> {
+                            s.failed = 1;
+                            7
+                        }
                     }
                 }
             }
@@ -331,7 +387,8 @@ machine receive(
 }
 
 machine statistics(
-    s: @Session
+    s: @Session,
+    status: i32
 )
     reaches |io|::StandardError + LoopbackCapture
 {
@@ -356,6 +413,32 @@ machine statistics(
         },
         false -> |stderr|::ErrorConsole::write(",\"received\":null,\"dropped\":null,\"interface_dropped\":null")
     };
+    |stderr|::ErrorConsole::write(",\"stop\":\"");
+    let reason: @[u8] = match {
+        status == 7 -> "output_error",
+        status == 8 -> "input_error",
+        status != 0 -> "clock_or_work_limit",
+        s.timed_out -> "deadline",
+        s.written >= s.limit -> "packet_limit",
+        _ -> "eof"
+    };
+    |stderr|::ErrorConsole::write(reason);
+    |stderr|::ErrorConsole::write("\",\"idle_polls\":");
+    number(s.idle);
+    |stderr|::ErrorConsole::write(",\"rejected\":");
+    number(s.rejected);
+    |stderr|::ErrorConsole::write(",\"late_reads\":");
+    number(s.late);
+    |stderr|::ErrorConsole::write(",\"failed_packets\":");
+    number(s.failed);
+    |stderr|::ErrorConsole::write(",\"ticks_per_second\":");
+    number(s.rate);
+    |stderr|::ErrorConsole::write(",\"dump_ticks\":");
+    number(s.dump_ticks);
+    |stderr|::ErrorConsole::write(",\"longest_dump_ticks\":");
+    number(s.longest_dump);
+    |stderr|::ErrorConsole::write(",\"dumps_ge_10ms\":");
+    number(s.slow_dumps);
     |stderr|::ErrorConsole::write_line("}");
 }
 
