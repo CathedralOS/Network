@@ -295,6 +295,7 @@ include tests/differential/clock.mk
 compare: clocks
 
 include tests/differential/events.mk
+include tests/differential/joins.mk
 compare: tls-events
 
 include tests/differential/http2-objects.mk

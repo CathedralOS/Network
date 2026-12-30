@@ -1,0 +1,205 @@
+// A matching address is evidence, never proof of which name a client
+// used. Keep every viable interpretation and report missing support.
+use answers.omg;
+use age.omg;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg;
+use {network_dns}/rrset.omg;
+use {network_dns_observe}/observe.omg as dns;
+use {network_tcp}/wire.omg as tcp;
+
+const TCP: u8 = 6;
+
+public data Status [copy] {
+    # 1 case Missing;
+    # 2 case Midstream;
+    # 3 case Expired;
+    # 4 case Incomplete;
+    # 5 case Candidate;
+    # 6 case Ambiguous;
+}
+
+public data Reason [copy] {
+    # 1 case Live;
+    # 2 case Expired;
+    # 3 case Untimed;
+    # 4 case Backward;
+    # 5 case Unpaired;
+    # 6 case QueryClock;
+}
+
+public data Reference [copy] {
+    reply_index: u64;
+    reason: Reason;
+}
+
+public data Finding [copy] {
+    status: Status;
+    limited: bool8;
+    candidates: u64;
+    incomplete: u64;
+    expired: u64;
+    live: [Reference; 8];
+    rejected: [Reference; 8];
+}
+
+public machine lookup(
+    table: @|answers|::Table,
+    number: u64,
+    capture: |record|::Record,
+    report: @|packet|::Report
+) -> Finding {
+    let transport: |packet|::Transport = report.transport;
+    let controls: u16 = transport.flags & (|tcp|::SYN | |tcp|::ACK | |tcp|::RST | |tcp|::FIN);
+    let syn: bool8 = number != 0 && transport.protocol == TCP && controls == |tcp|::SYN && !report.fragmented && |answers|::unicast(
+        transport.source,
+        transport.version
+    ) && |answers|::unicast(transport.destination, transport.version);
+    mutable finding: Finding;
+    finding.limited = table.omitted != 0;
+    match syn {
+        true -> search(table, number, capture, report, @mutable finding, 0),
+        false -> {}
+    };
+    finding.status = match {
+        !syn -> Status::Midstream,
+        finding.candidates > 1 -> Status::Ambiguous,
+        finding.limited || finding.incomplete > 0 -> Status::Incomplete,
+        finding.candidates == 1 -> Status::Candidate,
+        finding.expired > 0 -> Status::Expired,
+        _ -> Status::Missing
+    };
+    finding
+}
+
+machine search(
+    table: @|answers|::Table,
+    number: u64,
+    capture: |record|::Record,
+    report: @|packet|::Report,
+    finding: @mutable Finding,
+    reply_index: u64
+)
+    terminates by |answers|::CAPACITY -| reply_index
+{
+    match reply_index < table.count && reply_index < |answers|::CAPACITY {
+        true -> {
+            let reply: @|answers|::Reply = @table.replies[reply_index];
+            let transport: |packet|::Transport = report.transport;
+            let same_client: bool8 = reply.version == transport.version && reply.client.low == transport.source.low && reply.client.high == transport.source.high;
+            let same_link: bool8 = reply.capture.section == capture.section && reply.capture.interface_id == capture.interface_id && reply.device_index == report.device_index
+                && reply.vlan_stack == report.vlan_stack;
+            match reply.packet_number < number && same_link && same_client && has_address(reply, transport.destination, 0) {
+                true -> save(finding, Reference { reply_index: reply_index, reason: reason(reply, capture) }),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        reply_index >= table.count || reply_index >= |answers|::CAPACITY -> {},
+        _ -> search(table, number, capture, report, finding, reply_index + 1)
+    }
+}
+
+machine reason(
+    reply: @|answers|::Reply,
+    capture: |record|::Record
+) -> Reason {
+    let age: |age|::Age = |age|::classify(reply.capture, capture, reply.ttl);
+    transition {
+        age == |age|::Age::Expired -> Reason::Expired,
+        age == |age|::Age::Untimed -> Reason::Untimed,
+        age == |age|::Age::Backward -> Reason::Backward,
+        reply.transaction != |dns|::MATCHED || reply.query_number == 0 -> Reason::Unpaired,
+        !reply.has_delay -> Reason::QueryClock,
+        _ -> Reason::Live
+    }
+}
+
+// Store rejected observations separately. An expired burst cannot hide
+// a later live candidate. Counts include every retained DNS response.
+machine save(
+    finding: @mutable Finding,
+    reference: Reference
+) {
+    let candidate_index: u64 = finding.candidates;
+    let rejected_index: u64 = finding.incomplete +| finding.expired;
+    match reference.reason == Reason::Live {
+        true -> {
+            match candidate_index < 8 {
+                true -> {
+                    finding.live[candidate_index] = reference;
+                },
+                false -> {}
+            };
+            finding.candidates = candidate_index +| 1;
+        },
+        false -> {
+            match rejected_index < 8 {
+                true -> {
+                    finding.rejected[rejected_index] = reference;
+                },
+                false -> {}
+            };
+            match reference.reason == Reason::Expired {
+                true -> {
+                    finding.expired = finding.expired +| 1;
+                },
+                false -> {
+                    finding.incomplete = finding.incomplete +| 1;
+                }
+            };
+        }
+    };
+}
+
+machine has_address(
+    reply: @|answers|::Reply,
+    destination: |packet|::Endpoint,
+    address_index: u64
+) -> bool8
+    terminates by |answers|::MAX_ADDRESSES -| address_index
+{
+    let found: bool8 = address_index < reply.count && address_index < |answers|::MAX_ADDRESSES && matches(
+        @reply.addresses[address_index],
+        reply.version,
+        destination
+    );
+    transition {
+        found -> true,
+        address_index >= reply.count || address_index >= |answers|::MAX_ADDRESSES -> false,
+        _ -> has_address(reply, destination, address_index + 1)
+    }
+}
+
+machine matches(
+    address: @|rrset|::Address,
+    version: u8,
+    destination: |packet|::Endpoint
+) -> bool8 {
+    let size: u64 = address.length;
+    let high: u64 = match size == 16 {
+        true -> integer(@address.bytes[..8], 0, 0),
+        false -> 0
+    };
+    let low: u64 = match {
+        size == 16 -> integer(@address.bytes[8..], 0, 0),
+        size == 4 -> integer(@address.bytes[..4], 0, 0),
+        _ -> 0
+    };
+    ((version == 4 && size == 4) || (version == 6 && size == 16)) && high == destination.high && low == destination.low
+}
+
+machine integer(
+    bytes: @[u8],
+    offset: u64,
+    value: u64
+) -> u64
+    terminates by bytes.length -| offset
+{
+    transition {
+        offset >= bytes.length -> value,
+        _ -> integer(bytes, offset + 1, (value <<% 8) | (bytes[offset] as u64))
+    }
+}

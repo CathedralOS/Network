@@ -3,7 +3,7 @@ RUN = timeout 120 $(OMEGA) build
 # Keep large inspector modes within a six MiB Linux process stack.
 SMALL_STACK = ulimit -s 6144 && timeout 10 build/inspect/inspect
 PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations \
-           analysis/dissector analysis/dns analysis/http analysis/ntp analysis/packet \
+           analysis/dissector analysis/dns analysis/http analysis/joins analysis/ntp analysis/packet \
            analysis/query analysis/quic analysis/statistics analysis/streams analysis/stun \
            analysis/tcp \
            clients/alt_svc clients/cache clients/cookies clients/cors clients/dhcp clients/dns \

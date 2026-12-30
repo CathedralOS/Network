@@ -16,6 +16,7 @@ It recognizes the mode, validates its arguments and chooses a scan.
 | `--stats` or `--interval` | `emit` updates [statistics](../../../analysis/statistics/) | [Protocol counts](statistics.omg) or [time intervals](interval.omg) |
 | `--values` | `run` chooses compact storage or an explicit capacity | [Field counts](values.omg) for packet or event rows |
 | `--dns` | `emit` passes the report and selection state | [DNS correlation](dns.omg) |
+| `--joins` | [First TCP packet](joins.omg) selects a [DNS snapshot](../../../analysis/joins/) | [Candidate and handshake rows](joins/report.omg) |
 | `--conversations` or `--endpoints` | [Conversations](conversations.omg) assign packets to scoped tuples | [Timing](timing.omg) or [endpoint counts](endpoints.omg) |
 | `--follow FIRST` | `follow` validates the mode. [Late packet lookup](target.omg) can select a single tuple for replay. | [TCP evidence](conversations.omg), [sequence analysis](sequence.omg) or [application framing](application.omg) |
 | `--follow FIRST --full` | [Both TCP directions](conversations.omg) must be complete | [Application records](full.omg) |

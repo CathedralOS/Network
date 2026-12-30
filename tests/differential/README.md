@@ -255,6 +255,24 @@ both address families by value and by CIDR filters. The mapped IPv6
 fixture has eight nonzero groups and the reference check requires that
 shape. These four packets test individual observations, not pairing.
 
+## From a DNS answer to a connection
+
+Run `make -f tests/differential/Makefile joins` after `make inspect`.
+The [19-packet fixture](joins.pcap) contains synthetic raw IPv4 and IPv6
+frames assembled independently of Omega. [The reference](joins.awk)
+uses TShark's packet IDs, DNS transaction links, address and TTL lists,
+and microsecond timestamps to calculate live candidates for each SYN.
+[The check](joins.mk) also compares the DNS delays and
+`tcp.analysis.initial_rtt` to the [inspector rows](../../tools/inspect/guides/joins.md).
+
+SYN 3 follows a CNAME whose TTL is shorter than the address TTL. SYN 8
+has two live candidates, one from the same tick. SYNs 9 and 10 land at
+the two expiry boundaries. An unpaired answer, a different client and
+a midstream packet exercise three missing evidence cases. Packets 15
+through 19 form a complete IPv6 exchange. A PCAPNG conversion checks
+stream selection on standard input, and repeated records fill the
+answer table while preserving the first connection.
+
 ## Conversation selection and opening timing
 
 [conversations.jq](conversations.jq) reconstructs five inputs from

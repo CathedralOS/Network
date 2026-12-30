@@ -6,6 +6,7 @@
 input available to stateful analysis so earlier packets can explain a match.
 
 - For a packet pair follow [DNS correlation](dns/).
+- For a DNS reply followed by a TCP opening, check [connection evidence](joins/).
 - For a connection follow [conversation accounting](conversations/),
   [TCP reconstruction](tcp/) and [application messages](streams/).
 - For traffic over time start with [statistics](statistics/).

@@ -52,6 +52,10 @@ check: programs
 	  test $$status = 9 && test ! -s build/refused-stream || exit 1; \
 	done
 	$(GENERATE) f </dev/null >build/flows.pcap
+	status=0; (ulimit -s 6144 && $(INSPECT) build/flows.pcap --joins) </dev/null >build/joins-limit.jsonl 2>build/joins-limit.stderr || status=$$?; test $$status = 4
+	test "$$(wc -l <build/joins-limit.jsonl)" = 4097
+	grep -Fq '"selected":4096' build/joins-limit.jsonl
+	grep -Fq '"untracked_packets":1' build/joins-limit.jsonl
 	ulimit -s 6144 && $(INSPECT) build/flows.pcap --conversations --where frame.number=4098 </dev/null >build/flow-match.jsonl
 	test "$$(wc -l <build/flow-match.jsonl)" = 2
 	grep -Fq '"first":4096,"last":4098' build/flow-match.jsonl
