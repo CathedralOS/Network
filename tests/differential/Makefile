@@ -11,6 +11,9 @@ CHECKSUMS := -o tcp.relative_sequence_numbers:FALSE -o ip.check_checksum:TRUE -o
 .PHONY: compare
 compare:
 	mkdir -p $(D)
+	timeout 10 $(INSPECT) --fields >$(D)/field-catalog
+	timeout 10 $(INSPECT) --filters >$(D)/filter-catalog
+	jq -es --slurpfile fields $(D)/field-catalog '(length == (map(.name)|unique|length)) and ([.[]|select(.id)|{version,id,name}]==$$fields) and all(.[]; (.type|length)>0 and (.bare or (.operators|length)>0))' $(D)/filter-catalog
 	cp tests/replay/dns.pcap $(D)/dns.pcap
 	cp tools/inspect/fixtures/tcp.pcap $(D)/tcp.pcap
 	cp $(SRC)/mixed.pcap $(D)/mixed.pcap
@@ -119,6 +122,14 @@ compare:
 	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --interval 3 >$(D)/interval.jsonl
 	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --interval 3 --where 'tcp.payload_length>0' >$(D)/filtered-interval.jsonl
 	jq -es --rawfile reference $(D)/interval.reference --slurpfile filtered $(D)/filtered-interval.jsonl -f $(SRC)/interval.jq $(D)/interval.jsonl
+	timeout 10 $(TSHARK) -n -r $(D)/mixed.pcap -Y 'eth && vlan && tcp && tcp.port==51201 && (ip.addr==198.51.100.55 || ipv6.addr==2001:db8:0:2::/64)' -T fields -e frame.number -e vlan.id -e vlan.priority >$(D)/vlan.reference.tsv
+	timeout 10 $(INSPECT) $(D)/mixed.pcap --tsv vlan.id,vlan.priority --where 'eth && vlan && tcp && tcp.port=51201 && (ipv4.addr=198.51.100.55 || ipv6.addr=2001:db8:0:2::/64)' >$(D)/vlan.actual.tsv
+	tail -n +2 $(D)/vlan.actual.tsv | diff -u $(D)/vlan.reference.tsv -
+	test "$$(wc -l <$(D)/vlan.reference.tsv)" = 2
+	timeout 10 $(TSHARK) -n -r $(D)/ipv6-options.pcap -Y 'ipv6 && (ipv6.fraghdr || ipv6.routing || ah)' -T fields -e frame.number -e ipv6.hlim >$(D)/extensions.reference.tsv
+	timeout 10 $(INSPECT) $(D)/ipv6-options.pcap --tsv ipv6.hop_limit --where 'ipv6 && (ipv6.fragment || ipv6.routing || ipv6.authentication)' >$(D)/extensions.actual.tsv
+	tail -n +2 $(D)/extensions.actual.tsv | diff -u $(D)/extensions.reference.tsv -
+	test "$$(wc -l <$(D)/extensions.reference.tsv)" = 3
 	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/hello.pcap -d tcp.port==38443,tls -Y 'tls.handshake.type==1 || tls.handshake.type==2' -T json -e frame.number -e tls.handshake.type -e tls.handshake.length -e tls.handshake.version -e tls.handshake.ciphersuite -e tls.handshake.extensions.supported_version -e tls.handshake.extensions_alpn_str -e tls.handshake.extensions_server_name >$(D)/hellos-reference
 	timeout 10 $(INSPECT) tools/inspect/fixtures/hello.pcap --follow 1 --tls >$(D)/hellos-observed
 	timeout 10 $(INSPECT) tools/inspect/fixtures/hello.pcap --follow 14 --tls >>$(D)/hellos-observed

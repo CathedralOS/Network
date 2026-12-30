@@ -13,6 +13,7 @@ omega build --build-dir build/inspect tools/inspect/build.omg
 build/inspect/inspect example.pcap
 build/inspect/inspect example.pcapng dns.id
 build/inspect/inspect --fields
+build/inspect/inspect --filters
 build/inspect/inspect tests/replay/dns.pcap --where dns.answer.ttl
 build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl --where udp.src_port=53
 ```
@@ -20,6 +21,14 @@ build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl --where udp.src_port=
 The syntax is `inspect FILE [FIELD,... | --tsv FIELD,...] [--where EXPR]`. Run `inspect --fields` without a capture to list one JSON object per known field, for example `{"version":1,"id":20,"name":"udp.src_port"}`. Predicates use exact case-sensitive names. An unknown predicate name is an error. A bare name tests existence. See [expression semantics](../../analysis/query/README.md) for logical operators, numeric ranges, IP prefixes, MAC addresses, byte searches and bounded parser limits.
 
 Packet selection precedes field projection. The last command above selects only packet 2, whose UDP source port is 53, and exports its DNS answer TTL of 300. Original packet numbers and byte offsets are preserved. No match yields an empty output stream with exit code zero.
+
+Run `inspect --filters` without a capture to discover the full display
+vocabulary in JSON Lines. Each row has a name, literal type, accepted
+comparison operators and a `bare` flag indicating presence tests.
+An `id` appears only on projectable numeric fields. Flag and status rows
+also list named symbols. For example, `tcp` has an empty operator list
+and supports bare use. `tcp.port` accepts unsigned comparisons while
+`tcp.src_port` also has a field ID.
 
 [Frame predicates](../../analysis/query/README.md#frame-metadata) also
 select by packet number, file offset, interface, timestamp, truncation
@@ -453,6 +462,19 @@ The final `interval_summary` covers all selected packets. Check `omitted`
 and `saturated` before reporting totals. See the
 [streaming model](../../analysis/statistics/README.md#streaming-intervals)
 for the 64-clock bound and exact grouping rules.
+
+## Protocol and endpoint filters
+
+```sh
+build/inspect/inspect tests/differential/mixed.pcap --tsv vlan.id,vlan.priority --where 'eth && vlan && tcp.port=51201 && ipv6.addr=2001:db8::/32'
+build/inspect/inspect tests/differential/ipv6-options.pcap --tree --where 'ipv6.fragment || ipv6.routing || ipv6.authentication'
+```
+
+The first command selects packet 3 with VLAN IDs 813 and 288 and
+priorities 3 and 5. Tags appear outermost first. The second selects
+three distinct extension headers. Layer names and either-endpoint aliases
+are [display predicates](../../analysis/query/README.md#protocol-presence-and-either-endpoint).
+Use `--fields` for numeric projection names.
 
 ## Visible TLS handshake metadata
 
