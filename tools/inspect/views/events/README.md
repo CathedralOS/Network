@@ -86,6 +86,14 @@ capture order, even when replies completed out of request order.
 [Peer comparisons](../../../../tests/differential/mqtt-exchanges.mk)
 select each stage of a split publication independently.
 
+For the [mixed HTTP profile](../../guides/web.md), [web.omg](web.omg)
+runs the existing HTTP decoders through the shared initial TCP segments
+until the client bytes distinguish HTTP/2. On selection it returns
+unused provisional scratch to the other parser. [web_fields.omg](web_fields.omg)
+renders the same fields for either protocol, using the regular query
+catalog, text capture and output views. The capture-wide limits of the
+underlying decoders still apply.
+
 For [linked HTTP text](../../guides/events.md#match-responses-by-request-host-and-path),
 [requests.omg](requests.omg) checks columns and predicates once to choose
 the ordinary scan or a scan with [request slots](../../../../analysis/streams/request_text.omg).

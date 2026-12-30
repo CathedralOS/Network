@@ -29,6 +29,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Save paired unicast UDP questions and replies | `--dns --capture-exchanges` | [DNS datagrams](guides/dns.md#dns-over-udp) |
 | Save DNS questions and replies across split TCP segments | `--decode dns PORT --capture-exchanges` | [Matched DNS messages](guides/dns.md) |
 | Save MQTT request and reply packets including QoS 2 stages | `--decode mqtt PORT --capture-exchanges` or `--decode mqtt5 PORT --capture-exchanges` | [MQTT exchanges](guides/captures.md#save-an-mqtt-exchange) |
+| Query HTTP/1.1 and HTTP/2 messages together | `--decode web PORT[,PORT]` | [Mixed HTTP](guides/web.md) |
 | Save the packets contributing to one HTTP/2 stream | `--decode http2 PORT --capture-exchanges` | [HTTP/2 exchange packets](guides/captures.md#save-an-http2-exchange) |
 | Save an HTTP/1 request and its complete response | `--decode http PORT --capture-exchanges` | [HTTP exchange packets](guides/captures.md#save-an-http-exchange) |
 | Save entire TCP or UDP flows matching a packet or application event | `--tcp --capture-flows` or `--decode NAME PORT --capture-flows` | [Whole flows](guides/captures.md#save-whole-flows-matching-an-event) |
