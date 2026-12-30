@@ -208,6 +208,27 @@ checksum validity, DNS ID and question type against the inspector's
 filtered reconstructed rows. The [full unfiltered output](../../tools/inspect/fixtures/fragments.jsonl)
 checks the other fragment events separately.
 
+## Repeated TCP payload in application scans
+
+Run `make -f tests/differential/Makefile repeated-payload` after
+`make inspect`. [These checks](retransmissions.mk) use the recorded
+HTTP object flow to compare a 256-byte repeat, a repeated prefix with
+a new suffix, a single altered byte and an 8,421-byte repeat outside
+the 4,096-byte verification window. Modified copies are offline only.
+TShark marks frame 11 as a retransmission even when the bytes differ.
+The inspector stops on a conflict or insufficient history and rejects
+a pending exchange export. Verified data yields the original message
+lengths and an editcap-identical subset. Additional cases repeat a
+single byte of a split DNS prefix and a complete TLS record.
+
+To compare both isolated guest PUT captures, run
+`make -f tests/differential/retransmissions.mk guest` with
+`UPLOAD` set to the directory containing `retry-4.pcap.gz` and
+`retry-6.pcap.gz`. This compares all requests, statuses, lengths and
+repeated payload totals to TShark. The PUT-only exchange retains the
+original repeated body segment. Editcap independently selects the
+client upload and the 201 response in that connection.
+
 ## HTTP/1.1 object export
 
 The [16-packet capture](../../tools/inspect/fixtures/objects.pcap) comes
