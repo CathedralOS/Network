@@ -475,3 +475,4 @@ replay:
 	$(MAKE) --no-print-directory -f examples/gallery/redirects/peer.mk replay
 
 include examples/cathedral/guest.mk
+include examples/cathedral/reader.mk
