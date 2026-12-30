@@ -979,6 +979,21 @@ to a wire offset to locate the first byte in the input file. Fields can
 share bytes. The projection exports coordinates and values without reading
 data outside the captured prefix.
 
+The same coordinates work in `--where`. Select the second answer
+only when a packet has exactly three reported TTLs.
+
+```sh
+build/inspect/inspect tests/differential/dns-answers.pcap --tsv 'dns.answer.ttl[1],dns.answer.ttl[1]@offset' --where 'count(dns.answer.ttl)=3 && dns.answer.ttl[1]=300'
+build/inspect/inspect tests/differential/dns-answers.pcap --tsv dns.answer.ttl --where 'all dns.answer.ttl>=120 && max(dns.answer.ttl)==600'
+```
+
+The first example returns packet 1, TTL 300 at byte 96. The second
+reports all three TTLs. Discover functions, attributes and quantifiers
+with `--filters`. See [repeated wire fields](../../analysis/query/README.md#repeated-wire-fields)
+for missing values and type restrictions. In DNS over TCP mode, DNS
+wire offsets start at the message ID and cannot be added to the
+completion packet's file offset.
+
 ## Query MQTT 3.1.1 across conversations
 
 ```sh
