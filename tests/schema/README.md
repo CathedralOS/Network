@@ -56,7 +56,10 @@ for the larger generated peer comparison.
 by their Omega IDs and checks their semantic names. The packet Endpoint
 is declared in evidence.omg and also exported through inspect.omg.
 [The CLI schema](../../tools/inspect/conversations.proto) uses those IDs
-for the corresponding fields. The tool reads the Stage number from
+for the corresponding fields. The same reflection test checks the 18
+numbered fields in five [statistics types](../../analysis/statistics/#response-groups).
+These types have their own numbering scopes outside the flow schema.
+The tool reads the Stage number from
 Omega's active case. Its envelope has a separate numbering scope.
 
 After `make inspect` run `make -f tests/schema/conversations.mk check`.

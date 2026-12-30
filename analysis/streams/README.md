@@ -20,7 +20,7 @@ decoder requires a client role, it assumes A.
 
 | Protocol | Ordered segment input | Examples and failure cases |
 | --- | --- | --- |
-| TLS | [Record boundaries and visible hello fields](timeline.omg) | [Split records and conflicts](tests/tls.omg) |
+| TLS | [Record boundaries and visible hello fields](timeline.omg), [server certificate spans](certificates.omg) | [Split records and conflicts](tests/tls.omg) |
 | HTTP CONNECT | [Separate a proxy response from subsequent tunnel bytes](tunnel.omg) | [Split headers, denials and unpaired data](tests/tunnel.omg) |
 | HTTP/1.1 | [Request and response pairing](web.omg) | [Pipelining and handoff](tests/http.omg), [object framing](tests/http_objects.omg), [large bodies](tests/http_history.omg) |
 | HTTP/2 | [Frame and header block assembly](h2_timeline.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
@@ -382,6 +382,24 @@ accepted by [the URL host parser](../../protocols/url/host.omg).
 At most eight provisional responses can precede a final response.
 An upgrade, ambiguous framing, early tunnel data or connection reuse
 cannot start another tunnel. A denial stops at the response headers.
+
+## Follow a TLS 1.2 server certificate chain
+
+[certificates.index](certificates.omg) requires complete client and server
+byte streams aligned at the initial hellos. It checks outer record lengths
+in both directions with a 65,536-record limit per direction. It accepts the
+first visible server Certificate immediately after ServerHello. A different
+handshake or a change to another record type ends that attempt. It never
+searches encrypted traffic. The 4,096-byte hello limit applies only to
+the hello, even when the next message shares a record.
+
+A caller-owned catalog stores at most 131,072 handshake bytes and 64
+contributing record spans. Use [certificate.OK](../../protocols/tls/certificate.omg)
+before reading any of its 16 entries. `position` maps a zero-based handshake
+offset to its byte in the server TCP direction and returns zero outside
+that handshake. This accounts for intervening TLS headers. A malformed
+later envelope or incomplete record suffix leaves the catalog empty.
+See [inspect examples](../../tools/inspect/guides/applications.md#export-visible-server-certificates).
 
 ## Streaming TLS dissection across flows
 
