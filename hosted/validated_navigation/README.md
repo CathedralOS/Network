@@ -48,3 +48,41 @@ connection reuse on a signed alias, credential selection across two
 pages, an IPv6 resource request, a changed grant and a corrupted AAAA.
 Peer logs also check that mixed origins, premature resource requests
 and revoked sessions cause no resolver contact.
+
+## Asynchronous resolution inside a browser worker
+
+Use [session.watch](session.omg) for a typed application turn during
+resolution. The [caller](../../tests/validated_https/watch.omg) builds
+`Settings` using `configure` with the authorized resolver endpoint,
+resolver DNS identity, resolver CA, static DNS trust anchor and origin
+CA. Keep the files and settings fixed throughout the operation.
+
+Pass the requested mode, browser, credential mode, partition, exact
+origin grant, settings, resolver identity grant, one to sixteen ordered
+numeric destination grants, timeout in milliseconds, resource slots and
+application state. A nonzero grant ID identifies one unique address.
+Use a distinct ID for each peer. All peers must use the origin port.
+
+1. [Destination checks](destinations.omg) validate the entire grant list.
+   The browser checks every URL, budget, active profile and trust path
+   before any resolver contact.
+2. [The resolver](../dnssec/#cancellable-address-sets) submits the permitted
+   families concurrently. The worker calls the controller at Start,
+   Waiting and Complete. Return false to stop before any HTTPS contact.
+   No DNSSEC result can introduce a new address, port or origin name.
+3. After successful validation, choose the first authorized peer present
+   in the secure answers. The browser repeats its checks before using
+   one private pinned HTTPS pool with the remaining time. No alternate
+   endpoint, resolver, proxy or system DNS fallback is attempted.
+
+`Visit.validation` carries the resolver decision. `selected` has a nonzero
+grant only after matching a destination. Check `outcome` and every slot
+for the HTTP result. Cancellation returns STOPPED. Timing uses monotonic
+milliseconds. The controller covers resolution. Once HTTPS starts,
+normal browser deadlines and caller supervision apply. Reauthorize
+every redirect and every later group. This adapter retains no DNS cache.
+
+The [signed-zone lab](../../tests/validated_https/) verifies caller
+priority across IPv4 and IPv6, HSTS, HttpOnly cookies, mismatches, a
+corrupted AAAA beside a valid A, revocation and cancellation before
+submission, while an authenticated peer is silent and before HTTPS.

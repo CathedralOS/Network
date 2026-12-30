@@ -1,0 +1,166 @@
+// One private libunbound context owns at most one question per family.
+// Native callbacks enqueue into separate queues. No pointer to a caller's
+// state or the Omega stack survives submission.
+use {network_dns}/wire.omg as dns;
+use {omega}/language/core/collections/slice.omg;
+use provider.omg;
+use result.omg as reply;
+
+const PENDING: u8 = 0;
+const COMPLETE: u8 = 1;
+
+data Question {
+    queue: u64;
+    token: [i32; 1];
+    pending: bool8;
+    answer: |reply|::Result;
+}
+
+data Pending {
+    context: u64;
+    descriptor: i32;
+    ipv4: Question;
+    ipv6: Question;
+}
+
+machine submit(
+    context: u64,
+    question: @mutable Question,
+    name: @[u8; 256],
+    kind: u16
+) -> bool8 {
+    question.queue = |provider|::Native::queue();
+    question.pending = question.queue != 0 && |provider|::Native::start::<|provider|::Handler::ready>(
+        context,
+        name,
+        kind as i32,
+        1,
+        question.queue,
+        @mutable question.token
+    ) == 0;
+    question.pending
+}
+
+machine start(
+    work: @mutable Pending,
+    name: @[u8],
+    ipv4: bool8,
+    ipv6: bool8
+) -> u8 {
+    mutable absolute: [u8; 256];
+    let ready: bool8 = work.context != 0 && (ipv4 || ipv6) && name.length <= 253 && |slice|::copy_bytes_range(name, @mutable absolute[..], 0, 0, name.length)
+        && (!ipv4 || submit(work.context, @mutable work.ipv4, @absolute, |dns|::A)) && (!ipv6 || submit(
+        work.context,
+        @mutable work.ipv6,
+        @absolute,
+        |dns|::AAAA
+    ));
+    work.descriptor = match ready {
+        true -> |provider|::Native::descriptor(work.context),
+        false -> -1
+    };
+    transition work.descriptor < 0 {
+        true -> |reply|::FAILED,
+        false -> PENDING
+    }
+}
+
+machine receive(
+    question: @mutable Question,
+    kind: u16
+) {
+    let pointer: u64 = match question.pending {
+        true -> |provider|::Native::pop(question.queue),
+        false -> 0
+    };
+    match pointer != 0 {
+        true -> {
+            question.pending = false;
+            question.answer = match pointer == 1 {
+                true -> |reply|::Result { outcome: |reply|::FAILED, .. },
+                false -> {
+                    let answer: |reply|::Result = |reply|::read(pointer, kind);
+                    |provider|::Native::release(pointer);
+                    answer
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
+// pollfd on little-endian Linux has a 32-bit fd and two 16-bit flags.
+// ub_process calls back synchronously only while processing a ready fd.
+machine advance(
+    work: @mutable Pending,
+    wait_ms: u64
+) -> u8
+    blocks?
+{
+    mutable entry: [i32; 2] = [work.descriptor, 1];
+    let status: u8 = match {
+        wait_ms == 0 -> |reply|::TIMEOUT,
+        wait_ms > 300000 || work.descriptor < 0 -> |reply|::FAILED,
+        _ -> {
+            let available: i32 = |provider|::Native::poll(@mutable entry, 1, wait_ms as i32);
+            match {
+                available == 0 -> PENDING,
+                available != 1 || (entry[1] & 65536) == 0 || |provider|::Native::process(work.context) != 0 -> |reply|::FAILED,
+                _ -> {
+                    receive(@mutable work.ipv4, |dns|::A);
+                    receive(@mutable work.ipv6, |dns|::AAAA);
+                    match work.ipv4.pending || work.ipv6.pending {
+                        true -> PENDING,
+                        false -> COMPLETE
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+machine cancel(
+    context: u64,
+    question: @Question
+) {
+    match question.pending {
+        true -> {
+            _ = |provider|::Native::cancel(context, question.token[0]);
+        },
+        false -> {}
+    };
+}
+
+machine drain(
+    question: @Question
+) {
+    match question.queue != 0 {
+        true -> {
+            let pointer: u64 = |provider|::Native::pop(question.queue);
+            match pointer > 1 {
+                true -> |provider|::Native::release(pointer),
+                false -> {}
+            };
+            |provider|::Native::close(question.queue);
+        },
+        false -> {}
+    };
+}
+
+// Also safe after partial submission or a failed ub_process. Join the
+// provider thread before draining and releasing any callback queue.
+machine close(
+    work: @Pending
+) {
+    match work.context != 0 {
+        true -> {
+            cancel(work.context, @work.ipv4);
+            cancel(work.context, @work.ipv6);
+            |provider|::Native::dispose(work.context);
+        },
+        false -> {}
+    };
+    drain(@work.ipv4);
+    drain(@work.ipv6);
+}

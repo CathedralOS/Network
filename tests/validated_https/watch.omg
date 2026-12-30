@@ -1,0 +1,189 @@
+// The application can decline before DNS, on a waiting turn or immediately
+// before the switch from resolver authority to a single pinned HTTPS peer.
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {network_validated_navigation}/session.omg as secure;
+use {network_navigation}/session.omg as nav;
+use {network_navigation}/browser.omg;
+use {network_hosted_dnssec}/resolve.omg as dnssec;
+use {network_racing}/race.omg;
+use pages.omg;
+
+data Client {
+    refuse_start: bool8;
+    refuse_result: bool8;
+    cancel_ms: u64;
+    waiting: u64;
+    finished: bool8;
+}
+
+Monitor satisfies |dnssec|::Controller<Client> {
+    machine active(
+        client: @mutable Client,
+        phase: |dnssec|::Phase,
+        elapsed_ms: u64
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput
+    {
+        let allowed: bool8 = match phase {
+            |dnssec|::Phase::Start -> !client.refuse_start,
+            |dnssec|::Phase::Waiting -> {
+                client.waiting = client.waiting +| 1;
+                client.cancel_ms == 0 || elapsed_ms < client.cancel_ms
+            },
+            |dnssec|::Phase::Complete -> {
+                client.finished = true;
+                !client.refuse_result
+            }
+        };
+        allowed
+    }
+}
+
+machine run(
+    app: @mutable |browser|::Browser,
+    settings: @|secure|::Settings,
+    client: @mutable Client,
+    grant: @[u8],
+    resolver_grant: @[u8],
+    peers: @[|race|::Candidate],
+    jobs: @mutable [|nav|::Resource]
+) -> |secure|::Visit
+    blocks?
+    terminates?
+{
+    blocks? |secure|::watch::<Client, Monitor::active>(
+        |secure|::Mode::Pages {},
+        app,
+        |browser|::SAME_ORIGIN,
+        10,
+        grant,
+        settings,
+        resolver_grant,
+        peers,
+        5000,
+        jobs,
+        client
+    )
+}
+
+machine test(
+    ca: @[u8],
+    anchor: @[u8],
+    resolver: |race|::Candidate,
+    ipv4: |race|::Candidate,
+    ipv6: |race|::Candidate
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable app: |browser|::Browser;
+    mutable settings: |secure|::Settings;
+    mutable jobs: [|nav|::Resource; 1];
+    mutable client: Client;
+    mutable missing: |race|::Candidate = ipv4;
+    missing.grant = 13;
+    missing.octets[3] = 4;
+    mutable peers: [|race|::Candidate; 3] = [missing, ipv6, ipv4];
+    let ready: bool8 = |secure|::configure(@mutable settings, resolver, @|pages|::NAME[..], ca, anchor, ca) && |pages|::page(
+        @mutable jobs[0],
+        "https://app.signed.example.net:30767/home"
+    );
+    let changed: |secure|::Visit = blocks? run(@mutable app, @settings, @mutable client, @|pages|::SITE[..], "other.invalid", @peers[..], @mutable jobs[..]);
+    peers[2].grant = peers[0].grant;
+    let duplicate: |secure|::Visit = blocks? run(
+        @mutable app,
+        @settings,
+        @mutable client,
+        @|pages|::SITE[..],
+        @|pages|::NAME[..],
+        @peers[..],
+        @mutable jobs[..]
+    );
+    peers[2].grant = 0;
+    let invalid: |secure|::Visit = blocks? run(@mutable app, @settings, @mutable client, @|pages|::SITE[..], @|pages|::NAME[..], @peers[..], @mutable jobs[..]);
+    peers[2] = ipv4;
+    client.refuse_start = true;
+    let declined: |secure|::Visit = blocks? run(@mutable app, @settings, @mutable client, @|pages|::SITE[..], @|pages|::NAME[..], @peers[..], @mutable jobs[..]);
+    let quiet: bool8 = client.waiting == 0 && !client.finished;
+    client.refuse_start = false;
+    let active: |secure|::Visit = blocks? run(@mutable app, @settings, @mutable client, @|pages|::SITE[..], @|pages|::NAME[..], @peers[..], @mutable jobs[..]);
+    let committed: bool8 = app.profile.stored == 1 && jobs[0].page.accepted == 1 && jobs[0].page.status == 200 && jobs[0].version == 2;
+    let sheet: bool8 = |pages|::page(@mutable jobs[0], "http://app.signed.example.net:30767/sheet");
+    let linked: |secure|::Visit = blocks? |secure|::watch::<Client, Monitor::active>(
+        |secure|::Mode::Resources {},
+        @mutable app,
+        |browser|::SAME_ORIGIN,
+        10,
+        @|pages|::SITE[..],
+        @settings,
+        @|pages|::NAME[..],
+        @peers[2..],
+        5000,
+        @mutable jobs[..],
+        @mutable client
+    );
+    let received: bool8 = jobs[0].page.sent == 1 && jobs[0].page.length == 3 && @jobs[0].bytes[..3] == "yes";
+    |browser|::revoke(@mutable app);
+    let revoked: |secure|::Visit = blocks? run(@mutable app, @settings, @mutable client, @|pages|::SITE[..], @|pages|::NAME[..], @peers[..], @mutable jobs[..]);
+    transition {
+        !ready || !sheet || changed.outcome != |nav|::REFUSED || invalid.outcome != |nav|::REFUSED || duplicate.outcome != |nav|::REFUSED -> 150,
+        declined.outcome != |nav|::STOPPED || !quiet -> 151,
+        active.outcome != |nav|::OK || active.validation != |dnssec|::SECURE || active.selected.grant != ipv6.grant -> 160 + (active.validation as i32),
+        !committed || !received || client.waiting < 2 || !client.finished || active.elapsed_ms < active.dns_ms -> 171,
+        linked.outcome != |nav|::OK || linked.selected.grant != ipv4.grant || revoked.outcome != |nav|::REFUSED -> 172,
+        _ -> blocks? denied(@mutable settings, ca, anchor, resolver, @peers[..])
+    }
+}
+
+machine denied(
+    settings: @mutable |secure|::Settings,
+    ca: @[u8],
+    anchor: @[u8],
+    resolver: |race|::Candidate,
+    peers: @[|race|::Candidate]
+) -> i32
+    blocks?
+    terminates?
+    requires peers.length == 3
+{
+    mutable app: |browser|::Browser;
+    mutable client: Client;
+    mutable jobs: [|nav|::Resource; 1];
+    let bad: bool8 = |pages|::page(@mutable jobs[0], "https://partial.signed.example.net:30767/never");
+    let bogus: |secure|::Visit = blocks? run(
+        @mutable app,
+        settings,
+        @mutable client,
+        "https://partial.signed.example.net:30767",
+        @|pages|::NAME[..],
+        @peers[1..],
+        @mutable jobs[..]
+    );
+    let same: bool8 = |pages|::page(@mutable jobs[0], "https://app.signed.example.net:30767/never");
+    let mismatch: |secure|::Visit = blocks? run(@mutable app, settings, @mutable client, @|pages|::SITE[..], @|pages|::NAME[..], @peers[..1], @mutable jobs[..]);
+    client.refuse_result = true;
+    let stopped: |secure|::Visit = blocks? run(@mutable app, settings, @mutable client, @|pages|::SITE[..], @|pages|::NAME[..], @peers[2..], @mutable jobs[..]);
+    mutable silent: |race|::Candidate = resolver;
+    silent.port = 30766;
+    let changed: bool8 = |secure|::configure(settings, silent, @|pages|::NAME[..], ca, anchor, ca);
+    mutable interrupt: Client;
+    interrupt.cancel_ms = 250;
+    let cancelled: |secure|::Visit = blocks? run(
+        @mutable app,
+        settings,
+        @mutable interrupt,
+        @|pages|::SITE[..],
+        @|pages|::NAME[..],
+        @peers[..1],
+        @mutable jobs[..]
+    );
+    transition {
+        !bad || !same || bogus.outcome != |nav|::FAILED || bogus.validation != |dnssec|::BOGUS || bogus.selected.grant != 0 -> 173,
+        mismatch.outcome != |nav|::REFUSED || mismatch.validation != |dnssec|::SECURE || mismatch.selected.grant != 0 -> 174,
+        stopped.outcome != |nav|::STOPPED || stopped.selected.grant != 0 -> 175,
+        !changed || interrupt.finished || interrupt.waiting < 2 || cancelled.outcome != |nav|::STOPPED || cancelled.dns_ms < 250 || cancelled.dns_ms >= 5000 ->
+            176,
+        _ -> 0
+    }
+}

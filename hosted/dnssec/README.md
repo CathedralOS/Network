@@ -10,6 +10,30 @@ An upstream AD flag alone cannot authorize data.
 For an end-to-end HTTPS request over a validated address, see
 [the optional HTTPS adapter](../validated_https/).
 
+## Cancellable address sets
+
+Configure private `Settings` with a numeric resolver endpoint, DNS
+identity, CA and DNS trust anchor. Call `watch` with those settings, an
+independent resolver identity grant, the canonical question name, two
+booleans selecting A and AAAA respectively, a timeout in milliseconds
+and application state. [The browser owner](../validated_navigation/)
+selects families solely from authorized numeric endpoints.
+
+[Query ownership](queries.omg) covers asynchronous submission,
+polling and teardown. One private context submits both permitted
+families before waiting. A bogus, insecure or failed result in either
+family suppresses the entire address set. Inconsistent NXDOMAIN and
+positive results also fail. Each question owns a separate callback
+queue. On cancellation, the adapter cancels pending work, disposes
+the context and drains both queues before returning.
+
+A synchronous worker runs `Controller.active` before submission, at
+each polling turn and after completion. Return false to cancel. Poll
+waits are capped at 20 ms. Callbacks, local file loading, provider
+execution and cleanup can add latency. The optional callback can read
+local input and call trusted foreign code. It receives no native handle.
+Use `resolve` for ordinary single-family calls without input authority.
+
 ## Application contract
 
 See the [example](../../tests/dnssec/main.omg) and its [build grants](../../tests/dnssec/build.omg).

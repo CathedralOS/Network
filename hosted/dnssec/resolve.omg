@@ -1,4 +1,5 @@
-// One validating query with a fresh, isolated libunbound context.
+// Each lookup owns an isolated libunbound context. Use resolve for one
+// synchronous question or watch for a cancellable one- or two-family set.
 use {system}/time/time_host.omg as clock;
 use {omega}/language/core/memory/unsafe.omg as trust;
 use {omega}/language/core/authority/network_authority.omg as auth;
@@ -6,6 +7,8 @@ use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/collections/slice.omg;
 use {network_dns}/wire.omg as dns;
 use {network_racing}/race.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+use queries.omg;
 use provider.omg;
 use policy.omg;
 use result.omg as reply;
@@ -38,117 +41,189 @@ public machine resolve(
     let deadline: u64 = start +| (timeout_ms as u64);
     let valid: bool8 = start < deadline && timeout_ms <= 300000 && (kind == |dns|::A || kind == |dns|::AAAA) && endpoint.scope == 0 && |race|::valid(@endpoint)
         && |policy|::name(identity) && |slice|::bytes_equal(grant, identity) && |policy|::name(name) && |policy|::file(ca) && |policy|::file(anchor);
-    let r: Result = match valid {
-        false -> Result { outcome: REFUSED, .. },
+    mutable work: |queries|::Pending;
+    let status: u8 = match valid {
+        false -> REFUSED,
         true -> {
-            let ctx: u64 = |provider|::Native::create();
-            match ctx == 0 {
-                true -> Result { outcome: SETUP, .. },
-                false -> {
-                    let answer: Result = match |policy|::configure(ctx, @endpoint, identity, ca, anchor) {
-                        true -> blocks? query(ctx, name, kind, deadline),
-                        false -> Result { outcome: SETUP, .. }
-                    };
-                    |provider|::Native::dispose(ctx);
-                    answer
-                }
+            work.context = |provider|::Native::create();
+            match {
+                work.context == 0 || !|policy|::configure(work.context, @endpoint, identity, ca, anchor) -> SETUP,
+                now() >= deadline -> TIMEOUT,
+                |queries|::start(@mutable work, name, kind == |dns|::A, kind == |dns|::AAAA) != |queries|::PENDING -> FAILED,
+                _ -> blocks? |queries|::advance(@mutable work, deadline -| now())
             }
         }
     };
+    |queries|::close(@work);
     let timed: bool8 = valid && now() >= deadline;
-    transition timed {
-        true -> Result { outcome: TIMEOUT, .. },
-        false -> r
+    transition {
+        timed || status == |queries|::PENDING -> Result { outcome: TIMEOUT, .. },
+        status != |queries|::COMPLETE -> Result { outcome: status, .. },
+        kind == |dns|::A -> work.ipv4.answer,
+        _ -> work.ipv6.answer
     }
 }
 
 machine now(
 ) -> u64 {
-    let t: u64 = |clock|::TimeHost::monotonic_ticks();
+    let ticks: u64 = |clock|::TimeHost::monotonic_ticks();
     let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
     transition rate > 0 {
-        true -> (t / rate) *| 1000 +| (((t % rate) *| 1000) / rate),
+        true -> (ticks / rate) *| 1000 +| (((ticks % rate) *| 1000) / rate),
         false -> 0xffffffffffffffff
     }
 }
 
-machine query(
-    ctx: u64,
-    name: @[u8],
-    kind: u16,
-    deadline: u64
-) -> Result
-    blocks?
-    terminates?
-{
-    let queue: u64 = |provider|::Native::queue();
-    mutable token: [i32; 1];
-    mutable question: [u8; 256];
-    let r: Result = match {
-        queue == 0 -> Result { outcome: SETUP, .. },
-        !|slice|::copy_bytes_range(name, @mutable question[..], 0, 0, name.length) -> Result { outcome: REFUSED, .. },
-        now() >= deadline -> Result { outcome: TIMEOUT, .. },
-        |provider|::Native::start::<|provider|::Handler::ready>(ctx, @question, kind as i32, 1, queue, @mutable token) != 0 -> Result { outcome: FAILED, .. },
-        _ -> {
-            let fd: i32 = |provider|::Native::descriptor(ctx);
-            let status: u8 = blocks? wait(ctx, fd, deadline);
-            let ptr: u64 = |provider|::Native::pop(queue);
-            match {
-                ptr == 0 -> {
-                    _ = |provider|::Native::cancel(ctx, token[0]);
-                    Result {
-                        outcome: match status == TIMEOUT {
-                            true -> TIMEOUT,
-                            false -> FAILED
-                        },
-                        ..
-                    }
-                },
-                ptr == 1 -> Result { outcome: FAILED, .. },
-                _ -> {
-                    let parsed: Result = match status == 0 {
-                        true -> |reply|::read(ptr, kind),
-                        false -> Result { outcome: status, .. }
-                    };
-                    |provider|::Native::release(ptr);
-                    parsed
-                }
-            }
-        }
-    };
-    match queue != 0 {
+public const CANCELLED: u8 = 9;
+
+// A caller-owned capability description, never a native context. A grant
+// is still required on every use even when these settings are reused.
+public data Settings {
+    endpoint: |race|::Candidate;
+    identity: [u8; 253];
+    identity_length: u64;
+    ca: [u8; 4096];
+    ca_length: u64;
+    anchor: [u8; 4096];
+    anchor_length: u64;
+}
+
+public machine configure(
+    settings: @mutable Settings,
+    endpoint: |race|::Candidate,
+    identity: @[u8],
+    ca: @[u8],
+    anchor: @[u8]
+) -> bool8 {
+    settings.identity_length = 0;
+    let configured: bool8 = endpoint.scope == 0 && |race|::valid(@endpoint) && |policy|::name(identity) && |policy|::file(ca) && |policy|::file(anchor)
+        && |slice|::copy_bytes_range(identity, @mutable settings.identity[..], 0, 0, identity.length) && |slice|::copy_bytes_range(
+        ca,
+        @mutable settings.ca[..],
+        0,
+        0,
+        ca.length
+    ) && |slice|::copy_bytes_range(anchor, @mutable settings.anchor[..], 0, 0, anchor.length);
+    match configured {
         true -> {
-            |provider|::Native::close(queue);
+            settings.endpoint = endpoint;
+            settings.identity_length = identity.length;
+            settings.ca_length = ca.length;
+            settings.anchor_length = anchor.length;
         },
         false -> {}
     };
-    r
+    configured
 }
 
-// pollfd on little-endian Linux has a 32-bit fd and two 16-bit flags.
-// ub_process invokes the one callback synchronously on this thread.
-machine wait(
-    ctx: u64,
-    fd: i32,
+public data Answers [copy] {
+    outcome: u8;
+    ipv4: Result;
+    ipv6: Result;
+}
+
+public data Phase [copy] {
+    case Start;
+    case Waiting;
+    case Complete;
+}
+
+public trait Controller<State> {
+    machine active(
+        state: @mutable State,
+        phase: Phase,
+        elapsed_ms: u64
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution + |io|::StandardInput;
+}
+
+// Launch just the permitted families together. The synchronous worker
+// yields application turns before submission, while waiting and after
+// cleanup. No native handles or results escape on cancellation.
+public machine watch<State, const Active: Controller<State>::active>(
+    settings: @Settings,
+    resolver_grant: @[u8],
+    name: @[u8],
+    ipv4: bool8,
+    ipv6: bool8,
+    timeout_ms: u32,
+    state: @mutable State
+) -> Answers
+    blocks?
+    reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |clock|::TimeHost + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |io|::StandardInput
+    terminates?
+{
+    let start: u64 = now();
+    let deadline: u64 = start +| (timeout_ms as u64);
+    let identity_length: u64 = settings.identity_length;
+    let ca_length: u64 = settings.ca_length;
+    let anchor_length: u64 = settings.anchor_length;
+    let allowed: bool8 = (ipv4 || ipv6) && start < deadline && timeout_ms <= 300000 && |policy|::name(name) && settings.endpoint.scope == 0 && |race|::valid(@settings.endpoint)
+        && identity_length > 0 && identity_length <= 253 && |slice|::bytes_equal(resolver_grant, @settings.identity[..identity_length]) && |policy|::name(resolver_grant)
+        && ca_length < 4096 && anchor_length < 4096 && |policy|::file(@settings.ca[..ca_length]) && |policy|::file(@settings.anchor[..anchor_length]);
+    mutable work: |queries|::Pending;
+    let status: u8 = match {
+        !allowed || ca_length >= 4096 || anchor_length >= 4096 -> REFUSED,
+        !Active(state, Phase::Start { }, 0) -> CANCELLED,
+        _ -> {
+            work.context = |provider|::Native::create();
+            match {
+                work.context == 0 || !|policy|::configure(work.context, @settings.endpoint, resolver_grant, @settings.ca[..ca_length], @settings.anchor[..anchor_length]) ->
+                    SETUP,
+                now() >= deadline -> TIMEOUT,
+                |queries|::start(@mutable work, name, ipv4, ipv6) != |queries|::PENDING -> FAILED,
+                _ -> blocks? wait::<State,
+                Active>(@mutable work, state, start, deadline)
+            }
+        }
+    };
+    |queries|::close(@work);
+    let finished: u64 = now();
+    let outcome: u8 = match {
+        status != |queries|::COMPLETE -> status,
+        finished < start || finished >= deadline -> TIMEOUT,
+        !Active(state, Phase::Complete { }, finished - start) -> CANCELLED,
+        ipv4 && work.ipv4.answer.outcome != SECURE -> work.ipv4.answer.outcome,
+        ipv6 && work.ipv6.answer.outcome != SECURE -> work.ipv6.answer.outcome,
+        ipv4 && ipv6 && ((work.ipv4.answer.status == |dns|::NXDOMAIN) != (work.ipv6.answer.status == |dns|::NXDOMAIN)) -> FAILED,
+        _ -> SECURE
+    };
+    let overdue: bool8 = outcome == SECURE && now() >= deadline;
+    transition {
+        overdue -> Answers { outcome: TIMEOUT, .. },
+        outcome != SECURE -> Answers { outcome: outcome, .. },
+        _ -> Answers {
+                outcome: SECURE,
+                ipv4: work.ipv4.answer,
+                ipv6: work.ipv6.answer
+            }
+    }
+}
+
+machine wait<State, const Active: Controller<State>::active>(
+    work: @mutable |queries|::Pending,
+    state: @mutable State,
+    start: u64,
     deadline: u64
 ) -> u8
     blocks?
     terminates?
 {
-    let ms: u64 = deadline -| now();
-    mutable entry: [i32; 2] = [fd, 1];
-    let status: u8 = match {
-        ms == 0 -> TIMEOUT,
-        ms > 300000 || fd < 0 -> FAILED,
+    let current: u64 = now();
+    let outcome: u8 = match {
+        current < start || current >= deadline -> TIMEOUT,
+        !Active(state, Phase::Waiting { }, current - start) -> CANCELLED,
         _ -> {
-            let n: i32 = |provider|::Native::poll(@mutable entry, 1, ms as i32);
-            match {
-                n == 0 || now() >= deadline -> TIMEOUT,
-                n != 1 || (entry[1] & 65536) == 0 -> FAILED,
-                |provider|::Native::process(ctx) != 0 -> FAILED,
-                _ -> 0
-            }
+            let remaining: u64 = deadline -| now();
+            let slice_ms: u64 = match remaining > 20 {
+                true -> 20,
+                false -> remaining
+            };
+            blocks? |queries|::advance(work, slice_ms)
         }
     };
-    status
+    transition outcome == |queries|::PENDING {
+        true -> blocks? wait::<State,
+        Active>(work, state, start, deadline), false -> outcome
+    }
 }
