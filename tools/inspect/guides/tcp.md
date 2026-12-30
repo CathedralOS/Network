@@ -39,6 +39,18 @@ respectively. Missing packet IDs are zero. Timing estimates are null when
 
 `--follow FIRST` selects a TCP conversation by that first packet number, emits its conversation row and then two directional stream reports. The listing and ordinary follow read through EOF before emitting results. Follow accepts neither field projection nor a predicate. Use the same capture for both commands.
 
+On an unchanged seekable file, follow can also select a TCP conversation
+beyond the listing limit. Find a candidate packet with a field filter
+such as `--tsv tcp.src_port --where 'tcp.dst_port=80'`. For `FIRST`
+above 4096 the [lookup](../views/target.omg) reads the prefix through
+that packet to learn its address pair, ports and capture scope. The
+ordinary scan then checks this tuple from the beginning. Selecting a
+retransmission or a later packet in the same conversation returns exit
+8. All follow modes share this check. The extra pass uses the same
+descriptor and input window. On pipes the single pass still retains
+4096 conversations and returns exit 4 for an unresolved selection if
+the table filled.
+
 Each direction retains up to 4096 bytes of [TCP evidence](../../../analysis/tcp/). Check the direction’s rejection counts and boundary conflicts before interpreting its spans. Span offsets start at the direction’s sequence base. Each span names the first contributing packet, with zero for a gap, and the first conflicting packet, with zero for none. Spans split at 512 bytes or a change in provenance. Disputed and missing ranges remain explicit. The synthetic [TCP capture](../fixtures/tcp.pcap) has one missing byte, one disputed byte, a retransmission and one byte in the reverse direction.
 
 **`--hex` exposes payload data.** Only use it on captures authorized for payload inspection. It adds lower-case hexadecimal data to observed spans and a second `alternative` string to disputed spans. Neither is present on a gap. See [expected output](../fixtures/follow.jsonl) for the synthetic example.
@@ -88,7 +100,7 @@ A late output error can still leave partial bytes, so check the exit code.
 
 The [complete observer](../../../analysis/tcp/#complete-directional-export)
 retains at most 1 MiB of directional payload plus a 128 KiB presence map.
-Larger sequences return exit 4. The 4096-conversation table limit remains.
+Larger sequences return exit 4.
 This mode inspects the same recognized TCP segments as ordinary follow.
 It does not combine IP fragment reassembly, checksum enforcement or peer
 acknowledgements. Any evidence lost before the transport header was

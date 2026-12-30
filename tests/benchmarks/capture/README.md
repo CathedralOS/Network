@@ -63,8 +63,12 @@ The `f` generator covers the conversation limit with 4097 distinct
 synthetic TCP opening tuples and 4096 reverse-order closures on the same
 sender. The check expects one excluded tuple, complete directional
 accounting for the shared service endpoint and successful follow of
-conversation 4096. Selecting the excluded conversation must return
-exit 4 and no data.
+conversation 4096. Following conversation 4097 succeeds on a seekable
+file. The same selection on a pipe returns exit 4 with no data. Packet
+4098 continues an existing conversation, so selecting it on disk must
+return exit 8. A larger prefix places the [export fixture](../../../tools/inspect/fixtures/export.pcap)
+at packet 24574 past the first window. Both raw directions must match
+the originals and diagnostics must retain the shifted packet numbers.
 
 The same test projects flow and stream numbers without a flow filter.
 The late packet of a tracked conversation retains its original identity.

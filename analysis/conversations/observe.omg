@@ -134,16 +134,68 @@ machine count(
     totals
 }
 
+machine eligible(
+    id: u64,
+    r: @|packet|::Report
+) -> bool8 {
+    let t: |packet|::Transport = r.transport;
+    !(id == 0 || (t.protocol != 6 && t.protocol != 17) || t.declared < t.captured || t.offset > r.original || t.declared > r.original - t.offset)
+}
+
+machine start(
+    scope: Scope,
+    id: u64,
+    r: @|packet|::Report
+) -> Conversation {
+    let t: |packet|::Transport = r.transport;
+    mutable c: Conversation;
+    c.first = id;
+    c.last = id;
+    c.scope = scope;
+    c.vlan_stack = r.vlan_stack;
+    c.device_index = r.device_index;
+    c.version = t.version;
+    c.protocol = t.protocol;
+    c.a = t.source;
+    c.b = t.destination;
+    c.forward = count(c.forward, r);
+    c.reset = (t.flags & |tcp|::RST) != 0;
+
+    c
+}
+
+machine update(
+    before: Conversation,
+    reverse: bool8,
+    id: u64,
+    r: @|packet|::Report
+) -> Conversation {
+    let t: |packet|::Transport = r.transport;
+    mutable c: Conversation = before;
+    c.last = id;
+    match reverse {
+        true -> {
+            c.reverse = count(c.reverse, r);
+        },
+        false -> {
+            c.forward = count(c.forward, r);
+        }
+    };
+    c.reset = c.reset || (t.flags & |tcp|::RST) != 0;
+
+    c
+}
+
 public machine observe(
     table: @mutable Table,
     scope: Scope,
     id: u64,
     r: @|packet|::Report
 ) -> Observation {
-    let t: |packet|::Transport = r.transport;
+    let valid: bool8 = eligible(id, r);
     let n: u64 = table.count;
     let result_row: Observation = match {
-        id == 0 || (t.protocol != 6 && t.protocol != 17) || t.declared < t.captured || t.offset > r.original || t.declared > r.original - t.offset -> {
+        !valid -> {
             table.skipped = table.skipped +| 1;
             Observation { .. }
         },
@@ -174,7 +226,7 @@ machine insert(
     let result_row: Observation = match {
         n >= CAPACITY -> rejected(table),
         _ -> {
-            mutable c: Conversation;
+            mutable c: Conversation = start(scope, id, r);
             match t.protocol == 6 {
                 true -> {
                     c.stream = table.tcp_streams;
@@ -185,17 +237,6 @@ machine insert(
                     table.udp_streams = table.udp_streams +| 1;
                 }
             };
-            c.first = id;
-            c.last = id;
-            c.scope = scope;
-            c.vlan_stack = r.vlan_stack;
-            c.device_index = r.device_index;
-            c.version = t.version;
-            c.protocol = t.protocol;
-            c.a = t.source;
-            c.b = t.destination;
-            c.forward = count(c.forward, r);
-            c.reset = (t.flags & |tcp|::RST) != 0;
             table.entries[n] = c;
             table.links[n] = table.heads[bucket];
             table.heads[bucket] = (n + 1) as u16;
@@ -222,7 +263,7 @@ machine route(
             match slot >= CAPACITY {
                 true -> insert(table, scope, id, r, bucket),
                 false -> {
-                    mutable c: Conversation = table.entries[slot];
+                    let c: Conversation = table.entries[slot];
                     let reverse: bool8 = !same(c.a, t.source);
                     match restart(c, t, reverse) {
                         true -> {
@@ -230,17 +271,7 @@ machine route(
                             insert(table, scope, id, r, bucket)
                         },
                         false -> {
-                            c.last = id;
-                            match reverse {
-                                true -> {
-                                    c.reverse = count(c.reverse, r);
-                                },
-                                false -> {
-                                    c.forward = count(c.forward, r);
-                                }
-                            };
-                            c.reset = c.reset || (t.flags & |tcp|::RST) != 0;
-                            table.entries[slot] = c;
+                            table.entries[slot] = update(c, reverse, id, r);
                             Observation { slot: slot + 1, first: c.first, reverse: reverse }
                         }
                     }
@@ -270,4 +301,61 @@ machine find(
         ref_id == 0 || i >= CAPACITY || i >= table.count || budget == 0 -> CAPACITY,
         _ -> find(table, scope, r, table.links[i] as u64, budget - 1)
     }
+}
+
+// The requested packet identifies a tuple to replay from the beginning.
+// An earlier packet can still disqualify it as the start of a conversation.
+// This single-slot tracker does not assign capture-wide stream numbers.
+public data Target [copy] {
+    expected: Conversation;
+    current: Conversation;
+}
+
+public machine target(
+    scope: Scope,
+    id: u64,
+    r: @|packet|::Report
+) -> Target {
+    let valid: bool8 = eligible(id, r);
+    let selected: Target = match {
+        valid && r.transport.protocol == 6 -> Target { expected: start(scope, id, r), .. },
+        _ -> Target { .. }
+    };
+    selected
+}
+
+public machine track(
+    state: @mutable Target,
+    scope: Scope,
+    id: u64,
+    r: @|packet|::Report
+) -> Observation {
+    let c: Conversation = state.current;
+    let expected: Conversation = state.expected;
+    let t: |packet|::Transport = r.transport;
+    let valid: bool8 = eligible(id, r);
+    let way: u8 = direction(expected, scope, r.vlan_stack, r.device_index, t);
+    let chosen: Observation = match {
+        expected.first == 0 || c.superseded || !valid || way == 0 -> Observation { .. },
+        id == expected.first && way != 1 -> Observation { .. },
+        _ -> {
+            let reverse: bool8 = !same(c.a, t.source);
+            let fresh: bool8 = c.first == 0 || restart(c, t, reverse);
+            match {
+                fresh && c.first == expected.first -> {
+                    state.current.superseded = true;
+                    Observation { .. }
+                },
+                fresh -> {
+                    state.current = start(scope, id, r);
+                    Observation { slot: 1, first: id, .. }
+                },
+                _ -> {
+                    state.current = update(c, reverse, id, r);
+                    Observation { slot: 1, first: c.first, reverse: reverse }
+                }
+            }
+        }
+    };
+    chosen
 }

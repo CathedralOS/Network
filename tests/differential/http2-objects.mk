@@ -11,6 +11,15 @@ http2-objects:
 	  ulimit -s 5632; \
 	  $(H2_INSPECT) --object 1 | cmp - "$$dir/a"; \
 	  $(H2_INSPECT) --object 2 | cmp - "$$dir/b"
+	# Repeat one tuple across 1024 independent PCAPNG sections. Section
+	# indices in inspect start at zero. TShark counts from one.
+	timeout 10 $(EDITCAP) -F pcapng $(H2_INPUT) $(D)/sections.pcapng
+	for i in {1..10}; do cat $(D)/sections.pcapng $(D)/sections.pcapng >$(D)/doubled; mv $(D)/doubled $(D)/sections.pcapng; done
+	timeout 15 $(TSHARK) -n -r $(D)/sections.pcapng -Y 'frame.number==14323' -T fields -e frame.section_number -e tcp.srcport | cmp - <(printf '1024\t49632\n')
+	ulimit -s 5632; \
+	  timeout 10 $(INSPECT) $(D)/sections.pcapng --follow 14323 | jq -es '.[0]|.section==1023 and .a.port==49632 and .last==14336'; \
+	  timeout 10 $(INSPECT) $(D)/sections.pcapng --follow 14323 --full --http2 | jq -es '.[0]|.first==14323 and .start_packet==14328'; \
+	  timeout 10 $(INSPECT) $(D)/sections.pcapng --follow 14323 --http2 --object 2 | cmp - <(printf 'second!')
 	# Packet 10 starts at 1008. Alter one stream-15 byte at a time in local copies.
 	for item in 175:200 182:070 202:000; do \
 	  IFS=: read -r offset byte <<< "$$item"; path=$(D)/h2-$$offset.pcap; cp $(H2_INPUT) "$$path"; \

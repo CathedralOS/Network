@@ -13,6 +13,16 @@ Initialize a zeroed `observe.omg` Table. For each frame call `observe(@mutable t
 
 ## Follow one conversation
 
+When the selected packet is available before the scan, call
+`target(scope, id, @report)` in [observe.omg](observe.omg). A zero
+`expected.first` means the packet has no eligible TCP tuple. Otherwise
+feed `track` all reports in capture order from the beginning. Accept
+observations only when `first` matches the requested ID. An opening
+retransmission keeps its original ID, and a subsequent reuse freezes
+the selected counts in `current`. This tracker has one slot and does
+not assign global stream numbers. The [inspector](../../tools/inspect/views/target.omg)
+uses it when a requested conversation might exceed the table limit.
+
 Use one zeroed `follow.omg` Pair for the selected TCP conversation. Call `push` only when the observation matches its ID. Provide the same captured frame and its report’s transport descriptor. The pair separates the two directions and delegates to the [bounded TCP observer](../tcp/). Each direction retains a 4096-byte window, counts repeated and disputed bytes and reports rejected observations. A gap has no value. Disputed bytes retain first and alternative observations. Automatic retirement would erase provenance, so this profile does not retire earlier data.
 
 Run `omega build --compare-tests --build-dir build/conversations analysis/conversations/build.omg` in the repository root.
