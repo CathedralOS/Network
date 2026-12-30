@@ -4,11 +4,11 @@ OMEGA ?= omega
 NGINX_BIN ?= nginx
 BROTLI ?= brotli
 PIGZ ?= pigz
-STREAM_FILES := range-maps.conf,ranges.conf,ranges.txt,put.conf,put-peer.conf,put.txt,stream.conf,stream-maps.conf,stream.txt,events.conf,events.txt,permits.conf,permits.txt
+STREAM_FILES := follow.conf,follow.txt,range-maps.conf,ranges.conf,ranges.txt,put.conf,put-peer.conf,put.txt,stream.conf,stream-maps.conf,stream.txt,events.conf,events.txt,permits.conf,permits.txt
 
 # Expand the common fixture transcripts for each negotiated protocol.
 define compare_streams
-for suite in stream events permits put ranges; do \
+for suite in stream events permits put ranges follow; do \
   log=$$suite; if [[ $$suite == stream ]]; then log=streaming; fi; \
   sed -e 's|VERSION|HTTP/$(1)|g' -e 's/PORT/30571/g' -e 's/SOURCE/$(2)/g' "$$suite.txt" > expected-"$$suite".log; \
   if [[ "$(1)" == 2.0 ]]; then \
@@ -22,7 +22,8 @@ endef
 
 # Keep the same independent coded entities across all three transports.
 define representations
-mkdir -p public/stream public/events public/permits public/ranges; \
+mkdir -p public/follow public/stream public/events public/permits public/ranges; \
+printf public | gzip -nc > public/follow/final; cp public/follow/final public/follow/private; \
 for name in file hidden private; do printf 0123456789abcdef > public/ranges/$$name; done; \
 touch -d @1735689600 public/ranges/*; \
 for name in ok zero short lost; do printf public > public/permits/$$name; done; \
@@ -48,10 +49,10 @@ check: fetch
 	@umask 077; fixture_dir=$$(mktemp -d "$$PWD/build/live-cors/peer.XXXXXXXX"); peer=""; \
 	  cleanup() { if [[ -n $$peer ]]; then kill "$$peer" 2>/dev/null || :; wait "$$peer" || :; fi; rm -rf "$$fixture_dir"; }; \
 	  trap cleanup EXIT; cp tests/cors/{peer.conf,expected.txt,pinned.txt,$(STREAM_FILES)} "$$fixture_dir"; cd "$$fixture_dir"; $(representations); \
-	  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=fixture.test -addext subjectAltName=IP:127.0.0.1,DNS:fixture.test,DNS:xn--bcher-kva.fixture.test -keyout peer.key -out peer.pem; \
+	  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=fixture.test -addext subjectAltName=IP:127.0.0.1,DNS:fixture.test,DNS:xn--bcher-kva.fixture.test,DNS:next.fixture.test -keyout peer.key -out peer.pem; \
 	  $(NGINX_BIN) -p "$$PWD/" -c peer.conf -e stderr & peer=$$!; \
 	  sleep .3; kill -0 "$$peer"; code=0; HTTPS_PROXY=http://127.0.0.1:30572 ALL_PROXY=http://127.0.0.1:30572 NO_PROXY= G_DEBUG=fatal-warnings timeout 30 $(TRACE) ../cors "$$PWD/peer.pem" </dev/null || code=$$?; \
-	  if [[ $$code != 0 ]]; then cat observed.log pinned.log put.log streaming.log events.log permits.log ranges.log; exit "$$code"; fi; \
+	  if [[ $$code != 0 ]]; then cat observed.log pinned.log put.log streaming.log events.log permits.log ranges.log follow.log; exit "$$code"; fi; \
 	  diff -u expected.txt observed.log; diff -u pinned.txt pinned.log; \
 	  $(call compare_streams,2.0,30571)
 
@@ -59,11 +60,13 @@ check: fetch
 trace: TRACE = strace -f -qq -e trace=connect,close,sendto,sendmsg,sendmmsg -o ../connect.log
 trace: check
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/live-cors/connect.log
-	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/live-cors/connect.log)" = 225
+	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/live-cors/connect.log)" = 277
 	test "$$(grep -c 'sin_port=htons(30570).*inet_addr("127.0.0.1")' build/live-cors/connect.log)" = 14
-	test "$$(grep -c 'sin_port=htons(30571).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 112
-	test "$$(grep -c 'sin_port=htons(30573).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 99
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 225) }' build/live-cors/connect.log
+	test "$$(grep -c 'sin_port=htons(30571).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 130
+	test "$$(grep -c 'sin_port=htons(30571).*inet_addr("127.0.0.3")' build/live-cors/connect.log)" = 8
+	test "$$(grep -c 'sin_port=htons(30573).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 117
+	test "$$(grep -c 'sin_port=htons(30573).*inet_addr("127.0.0.3")' build/live-cors/connect.log)" = 8
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 277) }' build/live-cors/connect.log
 
 .PHONY: quic
 quic:
@@ -75,17 +78,17 @@ quic:
 	  head -c -1 public/gzip >public/truncated; cp public/gzip public/trailing; printf x >>public/trailing; cp public/gzip public/stacked; \
 	  head -c 65537 /dev/zero | gzip -nc >public/overflow; \
 	  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=FixtureRoot -addext basicConstraints=critical,CA:true -keyout ca.key -out ca.pem; \
-	  printf 'subjectAltName=DNS:fixture.test,DNS:xn--bcher-kva.fixture.test\nextendedKeyUsage=serverAuth\n' >san; \
+	  printf 'subjectAltName=DNS:fixture.test,DNS:xn--bcher-kva.fixture.test,DNS:next.fixture.test\nextendedKeyUsage=serverAuth\n' >san; \
 	  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=fixture.test -keyout peer.key -out leaf.csr; \
 	  openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -days 1 -extfile san -out peer.pem; \
 	  $(NGINX_BIN) -p "$$PWD/" -c quic.conf -e stderr & peer=$$!; \
 	  sleep .3; kill -0 "$$peer"; code=0; timeout 30 strace -f -qq -e trace=connect,bind,close,sendto,sendmsg,sendmmsg -o ../connect.log ../quic_cors "$$PWD/ca.pem" </dev/null || code=$$?; \
-	  if [[ $$code != 0 ]]; then cat observed.log put.log streaming.log events.log permits.log ranges.log; exit "$$code"; fi; diff -u quic.txt observed.log; \
+	  if [[ $$code != 0 ]]; then cat observed.log put.log streaming.log events.log permits.log ranges.log follow.log; exit "$$code"; fi; diff -u quic.txt observed.log; \
 	  $(call compare_streams,3.0,30570)
 	! grep -E 'connect\(.*sa_family=AF_INET' build/quic-cors/connect.log
-	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/quic-cors/connect.log | grep -Ev 'sin_port=htons\(30570\).*inet_addr\("127.0.0.1"\)|sin_port=htons\(30571\).*inet_addr\("127.0.0.2"\)'
-	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/quic-cors/connect.log)" = 123
-	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 123) }' build/quic-cors/connect.log
+	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/quic-cors/connect.log | grep -Ev 'sin_port=htons\(30570\).*inet_addr\("127.0.0.1"\)|sin_port=htons\(30571\).*inet_addr\("127.0.0.[23]"\)'
+	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/quic-cors/connect.log)" = 149
+	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 149) }' build/quic-cors/connect.log
 
 # Isolate the pure Fetch corpus from the two live provider profiles.
 fetch:
