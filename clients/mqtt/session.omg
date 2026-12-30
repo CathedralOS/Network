@@ -1,3 +1,5 @@
+use level5.omg;
+use {network_mqtt}/v5/write.omg as v5;
 // A clean session on one ordered transport. No hidden sends or retries.
 use {network_mqtt}/wire.omg;
 use {network_mqtt}/encode.omg as tx;
@@ -25,15 +27,16 @@ public data Status [copy] {
 }
 
 public data Event [copy] {
-    status: Status;
-    consumed: u64;
-    write: u64;
-    deliver: bool8;
-    packet: |wire|::View;
+    # 1 status: Status;
+    # 2 consumed: u64;
+    # 3 write: u64;
+    # 4 deliver: bool8;
+    # 5 packet: |wire|::View;
 }
 
 public data Session {
     phase: Phase;
+    limits: |level5|::Limits;
     epoch: u64;
     now: u64;
     keep_ms: u64;
@@ -64,12 +67,46 @@ public machine start(
     output: @[u8],
     buffer: @mutable [u8]
 ) -> Event {
+    begin(session, epoch, now, keep_seconds, timeout_ms, client, input, output, buffer, 0)
+}
+
+public machine start5(
+    session: @mutable Session,
+    epoch: u64,
+    now: u64,
+    keep_seconds: u16,
+    timeout_ms: u64,
+    client: @[u8],
+    input: @[u8],
+    output: @[u8],
+    inbound: u32,
+    buffer: @mutable [u8]
+) -> Event {
+    transition {
+        inbound < 5 || (inbound as u64) > |wire|::MAXIMUM -> Event { status: Status::Denied, .. },
+        _ -> begin(session, epoch, now, keep_seconds, timeout_ms, client, input, output, buffer, inbound)
+    }
+}
+
+machine begin(
+    session: @mutable Session,
+    epoch: u64,
+    now: u64,
+    keep_seconds: u16,
+    timeout_ms: u64,
+    client: @[u8],
+    input: @[u8],
+    output: @[u8],
+    buffer: @mutable [u8],
+    inbound: u32
+) -> Event {
     let ok: bool8 = session.phase == Phase::Idle && epoch != 0 && keep_seconds > 0 && timeout_ms > 0 && timeout_ms <= 3600000 && input.length <= 1024
         && output.length <= 1024 && (input.length == 0 || |topic|::valid(input, true)) && (output.length == 0 || |topic|::valid(output, true))
-        && client.length > 0 && |topic|::text(client);
-    let connect_length: u64 = match ok {
-        true -> |tx|::connect(buffer, client, keep_seconds),
-        false -> 0
+        && (inbound == 0 || !|level5|::shared(input)) && client.length > 0 && |topic|::text(client);
+    let connect_length: u64 = match {
+        !ok -> 0,
+        inbound > 0 -> |v5|::connect(buffer, client, keep_seconds, inbound),
+        _ -> |tx|::connect(buffer, client, keep_seconds)
     };
     let result: Status = match {
         !ok -> Status::Denied,
@@ -79,6 +116,7 @@ public machine start(
             _ = |slice|::copy_bytes_range(output, @mutable session.output[..], 0, 0, output.length);
             session.input_length = input.length;
             session.output_length = output.length;
+            session.limits = |level5|::Limits { inbound: inbound, .. };
             session.epoch = epoch;
             session.now = now;
             session.keep_ms = (keep_seconds as u64) * 1000;
@@ -105,7 +143,10 @@ machine wait_for(
 machine sent(
     session: @mutable Session
 ) {
-    session.ping_at = session.now +| (session.keep_ms / 2);
+    session.ping_at = match session.keep_ms == 0 {
+        true -> 18446744073709551615,
+        false -> session.now +| (session.keep_ms / 2)
+    };
 }
 
 public machine cancel(
@@ -151,6 +192,10 @@ public machine subscribe(
 ) -> Event {
     let permission: Status = guard(session, epoch, now);
     let filter_length: u64 = session.input_length;
+    let overhead: u64 = match remove {
+        true -> 5,
+        false -> 6
+    };
     let kind: u8 = match remove {
         true -> |wire|::UNSUBACK,
         false -> |wire|::SUBACK
@@ -159,8 +204,13 @@ public machine subscribe(
         permission != Status::Ready -> Event { status: permission, .. },
         session.phase != Phase::Active || session.pending != 0 || session.subscribed != remove || id == 0 || qos > 2 || filter_length == 0 || filter_length > 1024 ->
             Event { status: Status::Denied, .. },
+        !|level5|::allows_filter(session.limits, @session.input[..filter_length]) || !|level5|::fits(session.limits, filter_length +| overhead) ->
+            Event { status: Status::Denied, .. },
         _ -> {
-            let size: u64 = |tx|::subscription(buffer, @session.input[..filter_length], id, qos, remove);
+            let size: u64 = match session.limits.inbound > 0 {
+                true -> |v5|::subscription(buffer, @session.input[..filter_length], id, qos, remove),
+                false -> |tx|::subscription(buffer, @session.input[..filter_length], id, qos, remove)
+            };
             match size == 0 {
                 true -> Event { status: Status::Space, .. },
                 false -> {
@@ -191,12 +241,21 @@ public machine publish(
 ) -> Event {
     let permission: Status = guard(session, epoch, now);
     let filter_length: u64 = session.output_length;
+    let overhead: u64 = match qos == 0 {
+        true -> 3,
+        false -> 5
+    };
     let event: Event = match {
         permission != Status::Ready -> Event { status: permission, .. },
         session.phase != Phase::Active || session.pending != 0 || qos > 2 || (id == 0) != (qos == 0) || filter_length == 0 || filter_length > 1024 || !|topic|::matches(@session.output[..filter_length], name) ->
             Event { status: Status::Denied, .. },
+        session.limits.inbound > 0 && (qos > session.limits.qos || !|level5|::fits(session.limits, name.length +| payload.length +| overhead)) ->
+            Event { status: Status::Denied, .. },
         _ -> {
-            let size: u64 = |tx|::publish(buffer, name, payload, id, qos, false, false);
+            let size: u64 = match session.limits.inbound > 0 {
+                true -> |v5|::publish(buffer, name, payload, id, qos, false, ""),
+                false -> |tx|::publish(buffer, name, payload, id, qos, false, false)
+            };
             match size == 0 {
                 true -> Event { status: Status::Space, .. },
                 false -> {
@@ -269,9 +328,10 @@ public machine receive(
     buffer: @mutable [u8]
 ) -> Event {
     let permission: Status = guard(session, epoch, now);
-    let packet: |wire|::View = match permission == Status::Ready {
-        true -> |wire|::read(data),
-        false -> |wire|::View { .. }
+    let packet: |wire|::View = match {
+        permission != Status::Ready -> |wire|::View { .. },
+        session.limits.inbound > 0 -> |level5|::read(@mutable session.limits, data, session.phase == Phase::Opening),
+        _ -> |wire|::read(data)
     };
     mutable event: Event;
     event.packet = packet;
@@ -285,16 +345,28 @@ public machine receive(
                 packet.kind != |wire|::CONNACK || packet.session -> Status::Failed,
                 packet.code != 0 -> Status::Rejected,
                 _ -> {
+                    match session.limits.override_keep {
+                        true -> {
+                            session.keep_ms = session.limits.keep_ms;
+                            sent(session);
+                        },
+                        false -> {}
+                    };
                     session.phase = Phase::Active;
                     session.pending = 0;
                     Status::Ready
                 }
             },
+        packet.kind == |wire|::DISCONNECT && session.limits.inbound > 0 -> {
+            cancel(session);
+            Status::Rejected
+        },
         packet.kind == |wire|::PINGRESP && session.ping_deadline != 0 -> {
             session.ping_deadline = 0;
             Status::Ready
         },
         packet.kind == |wire|::PUBLISH -> delivery(session, packet, data, @mutable event, buffer),
+        packet.kind == |wire|::PUBREL && session.limits.inbound > 0 && packet.id != session.incoming -> missing(session, @mutable event, buffer, packet.id),
         packet.kind == |wire|::PUBREL -> {
             let response: Status = ack(session, @mutable event, buffer, |wire|::PUBCOMP, packet.id);
             match response == Status::Write && packet.id == session.incoming {
@@ -306,6 +378,8 @@ public machine receive(
             response
         },
         packet.id == 0 || packet.id != session.id -> Status::Failed,
+        packet.kind == |wire|::PUBREC && packet.code >= 128 && session.pending == |wire|::PUBREC -> complete(session, packet),
+        packet.kind == |wire|::PUBREC && packet.code >= 128 -> Status::Failed,
         packet.kind == |wire|::PUBREC && (session.pending == |wire|::PUBREC || session.pending == |wire|::PUBCOMP) -> {
             let response: Status = ack(session, @mutable event, buffer, |wire|::PUBREL, packet.id);
             match response == Status::Write && session.pending == |wire|::PUBREC {
@@ -344,18 +418,40 @@ machine complete(
 ) -> Status {
     session.pending = 0;
     let status: Status = match {
+        session.limits.inbound > 0 && (packet.kind == |wire|::SUBACK || packet.kind == |wire|::UNSUBACK) && packet.count != 1 -> Status::Failed,
+        packet.code >= 128 -> Status::Rejected,
         packet.kind == |wire|::UNSUBACK -> {
             session.subscribed = false;
             Status::Ready
         },
         packet.kind == |wire|::PUBACK || packet.kind == |wire|::PUBCOMP -> Status::Ready,
         packet.kind != |wire|::SUBACK || packet.count != 1 -> Status::Failed,
-        packet.code == 128 -> Status::Rejected,
         packet.code > session.maximum -> Status::Failed,
         _ -> {
             session.maximum = packet.code;
             session.subscribed = true;
             Status::Ready
+        }
+    };
+    status
+}
+
+machine missing(
+    session: @mutable Session,
+    event: @mutable Event,
+    buffer: @mutable [u8],
+    id: u16
+) -> Status {
+    let status: Status = match {
+        session.limits.outbound < 5 -> Status::Capacity,
+        buffer.length < 5 -> Status::Space,
+        _ -> {
+            event.write = |tx|::control(buffer, |wire|::PUBCOMP, id);
+            buffer[1] = 3;
+            buffer[4] = 146;
+            event.write = 5;
+            sent(session);
+            Status::Write
         }
     };
     status

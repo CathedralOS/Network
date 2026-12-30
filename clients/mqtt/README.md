@@ -1,4 +1,4 @@
-# MQTT 3.1.1 client
+# MQTT 3.1.1 and MQTT 5 client
 
 [session.omg](session.omg) drives one clean session on an ordered byte stream.
 The application supplies an approved broker connection, a nonzero grant
@@ -43,16 +43,42 @@ or CONNACK. Check the phase before continuing. Failed, TimedOut, Capacity
 and Cancelled are terminal. This profile omits authentication fields, Will,
 retained writes, persistent sessions and reconnects.
 
+## MQTT 5
+
+Call `start5` instead of `start`. Before the output buffer, pass the
+largest incoming packet the caller can retain, including its fixed header
+(5–1,048,576 bytes). Keep space for a five-byte reply. The caller chooses
+one version for the connection. The session never attempts fallback.
+Continue with the same subscribe, publish, receive, poll and disconnect
+operations. [The wire reader](../../protocols/mqtt/v5/) exposes raw
+properties for applications inspecting the same input.
+
+[Negotiation](level5.omg) advertises a Receive Maximum of one, no topic
+aliases and a clean start. It applies the broker's Maximum QoS to outbound
+publications, checks packet size including the variable-length prefix,
+and refuses wildcard subscriptions if the broker disabled them. A Server
+Keep Alive of zero disables scheduled pings. An explicit probe still
+works. Shared subscriptions, enhanced authentication, topic aliases,
+unsolicited subscription IDs and persistent session state are excluded.
+
+A failed PUBREC ends the pending publish without sending PUBREL. A failed
+UNSUBACK leaves the subscription active. An unknown incoming PUBREL gets
+PUBCOMP with reason 146 when it fits. Check `event.packet.code` on
+Rejected, including a peer DISCONNECT, which closes the session.
+A packet over the receive limit closes it as soon as the length is known.
+Check `event.write` before sending. The application remains responsible
+for transport completion and revocation.
+
 ## Verification
 
 Run `make check-clients/mqtt` for deterministic duplicate delivery, timeout,
 short output, cancellation, rejection and crossed exchange tests. With
 Mosquitto 2 and mosquitto-clients installed, run
 `make -f tests/mqtt/Makefile` as an ordinary user. The
-[caller](../../tests/mqtt/main.omg) uses one loopback TCP flow, three-byte
+[caller](../../tests/mqtt/main.omg) uses one loopback TCP flow per version, three-byte
 reads and bounded partial writes. Mosquitto on 127.0.0.1 port 19883
 echoes each message to the subscribing publisher. An independent subscriber
-also checks all three QoS levels and payloads. Then the caller checks a
+also checks all six payloads and their QoS levels. Then the caller checks a
 ping, an unsubscribe and a clean disconnect. The broker is anonymous,
 temporary and loopback-only. Use an isolated network namespace on shared
 hosts.
