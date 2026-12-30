@@ -4,7 +4,9 @@ Use [client.omg](client.omg) on a worker with an authenticated channel
 to a provider that grants access to an entire TCP service. A single
 session can issue several GETs without re-opening the socket. The
 [guest example](../../../examples/resources/) follows a manifest and
-loads a stylesheet and badge while a second task fetches an asset.
+loads a stylesheet and badge while a second task fetches an asset. The
+[gallery](../../../examples/gallery/) splits send and receive when its
+application cannot accept the next image.
 
 ## Ownership
 
@@ -48,8 +50,21 @@ kernel binding and imports shown in the [guest Build](../../../examples/resource
    use of one client structure. Cancellation discards local work
    without sending a reset.
 
-Each GET uses a 16384-byte scratch area for the serialized request
-then the response including headers and framing. The caller supplies
+## Application backpressure
+
+Use `begin(gate, session, address)` to send a GET while postponing
+delivery. `Send` confirms that the entire request has been passed to
+the broker. Do not write it again. When ready, call
+`finish_when_ready(gate, session, expected, body)` for the sole pending
+response. Supply a required Content-Type such as `text/css` or the
+empty string to skip the [type check](../../../clients/http/).
+Until then TCP's receive window bounds incoming data and the original
+deadline keeps running. Call `cancel` to abandon the pending response.
+A second GET cannot replace the first. Finishing without a pending
+exchange returns `Invalid` or `Closed` without reading from the channel.
+
+Each GET uses a 4608-byte request scratch area and a separate
+16384-byte response area including headers and framing. The caller supplies
 additional body storage. Each send, receive or shutdown loop has at
 most 4096 retries after the first attempt. The deadline applies to
 local IPC as well as retries. Only a complete, accepted response

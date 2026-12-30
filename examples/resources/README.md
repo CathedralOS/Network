@@ -4,7 +4,10 @@ Begin at the [consumer](consumer.omg). It follows a manifest URL and
 retrieves two resources using the
 [Cathedral HTTP client](../../integrations/cathedral/http/). A second
 task independently loads an 8192-byte asset. Only the
-[provider](provider.omg) has access to the network device.
+[provider](service/provider.omg) has access to the network device.
+
+The [Chromatic gallery](../gallery/) uses the same service with two
+independent document readers, up to 32 GETs and an unread image.
 
 ## What the application sees
 
@@ -87,7 +90,7 @@ The [consumers](consumer.omg) request a bounded wait for each response
 read. See [simultaneous readers](reading.md) to force both requests to
 wait at the same time and compare traffic with immediate reads.
 
-The [provider](provider.omg) waits for a client message or a
+The [provider](service/provider.omg) waits for a client message or a
 timer after an idle turn. The [comparison guide](waiting.md) explains
 how to measure CPU use, latency, and progress on both channels.
 [Raw timings](timing.tsv) cover 32 guest runs.
@@ -110,7 +113,7 @@ packaging.
 | [IPv6](resources-6.pcap) | 0 | 20, 32 | 219895 / 4973741 | 4566576 / 4872720 | 115708 / 2813204 |
 | [IPv6 coding refusal](encoded-6.pcap) | 26 | 18, 28 | 109342 / 5760328 | 5393465 / 5653300 | 173732 / 3540958 |
 
-[Costs](costs.omg) samples the kernel clock around the task dispatcher.
+[Costs](service/costs.omg) samples the kernel clock around the task dispatcher.
 Role 0 is the supervisor including DNS and the manifest, role 1 is the
 provider and role 2 loads the asset. CPU includes kernel work charged
 to that task. Elapsed time includes waits. The clocks overlap across

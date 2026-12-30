@@ -22,6 +22,7 @@ run:
 	modes=(stream pressure)
 	if test "$${TAP_GUEST:-sharing}" = listening; then modes=(listener)
 	elif test "$${TAP_GUEST:-sharing}" = streams; then modes=(streams)
+	elif test "$${TAP_GUEST:-sharing}" = gallery; then modes=(gallery reordered preview blocked duplicate)
 	elif test "$${TAP_GUEST:-sharing}" = resources; then modes=(resources encoded)
 	elif test "$$IP_VERSION" = 6; then modes+=(refused conflict)
 	fi
@@ -85,9 +86,9 @@ run:
 	fi
 	if test "$$MODE" = listener; then
 	    service+=(--port=0)
-	elif test "$$MODE" = resources || test "$$MODE" = encoded; then
-	    make -C "$$MODE" --no-print-directory -f "$$NETWORK/examples/resources/peer.mk" prepare
-	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/resources/nginx.conf" >"$$MODE/nginx.conf"
+	elif test "$${TAP_GUEST:-sharing}" = gallery || test "$${TAP_GUEST:-sharing}" = resources; then
+	    make -C "$$MODE" --no-print-directory -f "$$NETWORK/examples/$$TAP_GUEST/peer.mk" prepare
+	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/$$TAP_GUEST/nginx.conf" >"$$MODE/nginx.conf"
 	elif test "$$MODE" = streams; then
 	    printf '%s\n' 'set -eu' 'dd bs=1 count=4 status=none >streams/request' 'test "$$(cat streams/request)" = hold' 'head -c 8192 /dev/zero' >streams/hold
 	else
@@ -160,11 +161,12 @@ run:
 	        make --no-print-directory -f "$$NETWORK/examples/listening/peer.mk" verify
 	        exit 0
 	    fi
-	    if test "$$mode" = resources || test "$$mode" = encoded; then
-	        MODE="$$mode" make --no-print-directory -f "$$NETWORK/examples/resources/peer.mk" verify
+	    if test "$${TAP_GUEST:-sharing}" = gallery || test "$${TAP_GUEST:-sharing}" = resources; then
+	        MODE="$$mode" make --no-print-directory -f "$$NETWORK/examples/$$TAP_GUEST/peer.mk" verify
 	        continue
 	    fi
 	    MODE="$$mode" TRANSPORT=tap make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/sharing/peer.mk" verify
 	done
+	if test "$${TAP_GUEST:-sharing}" = gallery; then echo 'PASS: bounded gallery, backpressure and cancellation'; exit 0; fi
 	if test "$${TAP_GUEST:-sharing}" = resources; then echo 'PASS: HTTP connection reuse and isolated rejection'; exit 0; fi
 	echo 'PASS: Linux TAP guests, neighbor refresh, stalled reader, independent subscription and loss recovery'
