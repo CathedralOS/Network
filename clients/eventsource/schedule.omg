@@ -1,0 +1,246 @@
+// Single-flight EventSource controller. Time is supplied in monotonic
+// milliseconds. A wake-up is a request for fresh application authority.
+use {network_sse}/stream.omg;
+use {network_http}/syntax.omg;
+
+public const WAITING: u8 = 1;
+public const CONNECTING: u8 = 2;
+public const OPEN: u8 = 3;
+public const CLOSED: u8 = 4;
+public const CANCELLED: u8 = 5;
+public const FAILED: u8 = 6;
+
+public const CLOCK: u8 = 1;
+public const TIMEOUT: u8 = 2;
+public const EXHAUSTED: u8 = 3;
+public const RESPONSE: u8 = 4;
+public const LIMIT: u8 = 5;
+public const REFUSED: u8 = 6;
+public const TRANSPORT: u8 = 7;
+public const IDENTIFIER: u8 = 8;
+
+public data Policy [copy] {
+    initial_ms: u32;
+    minimum_ms: u32;
+    maximum_ms: u32;
+    max_attempts: u32;
+}
+
+public data Session {
+    stream: |stream|::Stream;
+    policy: Policy;
+    phase: u8;
+    reason: u8;
+    attempts: u32;
+    last: u64;
+    deadline: u64;
+    due: u64;
+}
+
+public machine start(
+    session: @mutable Session,
+    policy: Policy,
+    now: u64,
+    deadline: u64
+) -> bool8 {
+    let valid: bool8 = session.phase == 0 && now < deadline && policy.max_attempts > 0 && policy.max_attempts <= 65535 && policy.minimum_ms > 0
+        && policy.minimum_ms <= policy.initial_ms && policy.initial_ms <= policy.maximum_ms && policy.maximum_ms <= 300000;
+    match valid {
+        true -> {
+            session.policy = policy;
+            session.last = now;
+            session.deadline = deadline;
+            session.due = now;
+            session.phase = WAITING;
+        },
+        false -> {}
+    };
+    valid
+}
+
+public machine fail(
+    session: @mutable Session,
+    reason: u8
+) {
+    match session.phase == WAITING || session.phase == CONNECTING || session.phase == OPEN {
+        true -> {
+            session.phase = FAILED;
+            session.reason = reason;
+        },
+        false -> {}
+    };
+}
+
+public machine cancel(
+    session: @mutable Session
+) {
+    match session.phase < CLOSED {
+        true -> {
+            session.phase = CANCELLED;
+        },
+        false -> {}
+    };
+}
+
+machine observe(
+    session: @mutable Session,
+    now: u64
+) -> bool8 {
+    let observed: bool8 = match {
+        now < session.last -> {
+            fail(session, CLOCK);
+            false
+        },
+        now >= session.deadline -> {
+            fail(session, TIMEOUT);
+            false
+        },
+        _ -> {
+            session.last = now;
+            true
+        }
+    };
+    observed
+}
+
+// IDs are protocol text. Reject values a request header cannot carry
+// exactly. Silent normalization can resume from the wrong event.
+public machine resumable(
+    id: @|stream|::Identifier
+) -> bool8 {
+    let n: u64 = id.length;
+    n == 0 || (n <= 1024 && id.bytes[0] != 32 && id.bytes[n - 1] != 32 && printable(@id.bytes[..n], 0))
+}
+
+machine printable(
+    input: @[u8],
+    offset: u64
+) -> bool8
+    terminates by input.length -| offset
+{
+    transition {
+        offset >= input.length -> true,
+        input[offset] < 32 || input[offset] == 127 -> false,
+        _ -> printable(input, offset + 1)
+    }
+}
+
+// Exactly one successful claim per attempt. Calling repeatedly cannot
+// launch concurrent requests. The host must still reauthorize the URL.
+public machine claim(
+    session: @mutable Session,
+    now: u64
+) -> bool8 {
+    let ready: bool8 = session.phase == WAITING && observe(session, now) && now >= session.due;
+    let accepted: bool8 = match {
+        !ready -> false,
+        !resumable(@session.stream.last) -> {
+            fail(session, IDENTIFIER);
+            false
+        },
+        session.attempts >= session.policy.max_attempts -> {
+            fail(session, EXHAUSTED);
+            false
+        },
+        _ -> {
+            session.attempts = session.attempts +| 1;
+            session.phase = CONNECTING;
+            true
+        }
+    };
+    accepted
+}
+
+// Narrow MIME profile. Require exactly one event-stream field and allow
+// only an optional UTF-8 charset parameter.
+public machine media(
+    value: @[u8]
+) -> bool8 {
+    let n: u64 = value.length;
+    let at: u64 = |syntax|::find(value, 0, n, 59);
+    let kind: bool8 = |syntax|::same(value, 0, at, "text/event-stream", true);
+    let start: u64 = |syntax|::trim_start(value, at +| 1, n);
+    kind && (at == n || |syntax|::same(value, start, n, "charset=utf-8", true) || |syntax|::same(value, start, n, "charset=\"utf-8\"", true))
+}
+
+public machine headers(
+    session: @mutable Session,
+    status: u32,
+    count: u64,
+    value: @[u8]
+) -> bool8 {
+    let accept: bool8 = match {
+        session.phase != CONNECTING -> false,
+        status == 204 -> {
+            session.phase = CLOSED;
+            false
+        },
+        status != 200 || count != 1 || value.length > 2048 || !media(value) -> {
+            fail(session, RESPONSE);
+            false
+        },
+        _ -> {
+            session.phase = OPEN;
+            true
+        }
+    };
+    accept
+}
+
+public machine receive(
+    session: @mutable Session,
+    input: @[u8]
+) -> |stream|::Result {
+    let result: |stream|::Result = match session.phase == OPEN {
+        true -> |stream|::feed(@mutable session.stream, input, false),
+        false -> |stream|::Result { status: |stream|::END, .. }
+    };
+    match result.status == |stream|::LIMIT {
+        true -> fail(session, LIMIT),
+        false -> {}
+    };
+    result
+}
+
+// Only a verified stream ending or an explicitly retryable interruption
+// reaches this path. Policy and authentication failures use fail.
+public machine retry(
+    session: @mutable Session,
+    now: u64
+) -> bool8 {
+    let eligible: bool8 = (session.phase == OPEN || session.phase == CONNECTING) && observe(session, now);
+    let requested: u64 = match session.stream.has_retry {
+        true -> session.stream.retry_ms,
+        false -> session.policy.initial_ms as u64
+    };
+    let low: u64 = session.policy.minimum_ms as u64;
+    let high: u64 = session.policy.maximum_ms as u64;
+    let delay: u64 = match {
+        requested < low -> low,
+        requested > high -> high,
+        _ -> requested
+    };
+    let due: u64 = now +| delay;
+    let scheduled: bool8 = match {
+        !eligible -> false,
+        session.attempts >= session.policy.max_attempts -> {
+            fail(session, EXHAUSTED);
+            false
+        },
+        due >= session.deadline -> {
+            fail(session, TIMEOUT);
+            false
+        },
+        !resumable(@session.stream.last) -> {
+            fail(session, IDENTIFIER);
+            false
+        },
+        _ -> {
+            |stream|::reconnect(@mutable session.stream);
+            session.due = due;
+            session.phase = WAITING;
+            true
+        }
+    };
+    scheduled
+}

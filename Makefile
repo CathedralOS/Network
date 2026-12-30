@@ -21,6 +21,7 @@ PACKAGES += protocols/quic analysis/quic
 PACKAGES += stack/routing stack/transport
 PACKAGES += endpoints/tcp_window
 PACKAGES += protocols/url
+PACKAGES += protocols/sse clients/eventsource
 PACKAGES += clients/cors
 PACKAGES += clients/hsts
 PACKAGES += clients/alt_svc

@@ -1,0 +1,260 @@
+// Incremental WHATWG event stream. Yield exactly one event at a time so
+// callers can decide when to consume the next byte.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use text.omg;
+
+public const MORE: u8 = 1;
+public const EVENT: u8 = 2;
+public const END: u8 = 3;
+public const LIMIT: u8 = 4;
+
+public data Identifier [copy] {
+    bytes: [u8; 1024];
+    length: u64;
+}
+
+public data Event [copy] {
+    id: Identifier;
+    kind: [u8; 256];
+    kind_length: u64;
+    payload: [u8; 8192];
+    length: u64;
+}
+
+public data Stream {
+    event: Event;
+    last: Identifier;
+    retry_ms: u64;
+    has_retry: bool8;
+    line: [u8; 4096];
+    used: u64;
+    status: u8;
+    first_seen: bool8;
+    after_cr: bool8;
+    data_seen: bool8;
+}
+
+public data Result [copy] {
+    status: u8;
+    consumed: u64;
+}
+
+// Carry the last committed ID and retry delay into a new response.
+// An unterminated record cannot change the resume ID.
+public machine reconnect(
+    stream: @mutable Stream
+) {
+    stream.event.id = stream.last;
+    stream.event.kind_length = 0;
+    stream.event.length = 0;
+    stream.data_seen = false;
+    stream.first_seen = false;
+    stream.after_cr = false;
+    stream.used = 0;
+    stream.status = MORE;
+}
+
+public machine feed(
+    stream: @mutable Stream,
+    input: @[u8],
+    eof: bool8
+) -> Result {
+    match stream.status == EVENT {
+        true -> {
+            stream.event.kind_length = 0;
+            stream.event.length = 0;
+            stream.data_seen = false;
+            stream.status = MORE;
+        },
+        false -> {}
+    };
+    let result: Result = read(stream, input, eof, 0);
+    stream.status = result.status;
+    result
+}
+
+machine read(
+    stream: @mutable Stream,
+    input: @[u8],
+    eof: bool8,
+    i: u64
+) -> Result
+    requires i <= input.length
+    terminates by input.length - i
+{
+    let status: u8 = match {
+        stream.status == LIMIT || stream.status == END -> stream.status,
+        i == input.length -> {
+            match eof {
+                true -> {
+                    reconnect(stream);
+                    END
+                },
+                false -> MORE
+            }
+        },
+        _ -> accept(stream, input[i])
+    };
+    transition {
+        stream.status == LIMIT || stream.status == END || i == input.length -> Result { status: status, consumed: i },
+        status != MORE -> Result { status: status, consumed: i + 1 },
+        _ -> read(stream, input, eof, i + 1)
+    }
+}
+
+machine accept(
+    stream: @mutable Stream,
+    byte: u8
+) -> u8 {
+    let skip: bool8 = stream.after_cr && byte == 10;
+    stream.after_cr = byte == 13;
+    let n: u64 = stream.used;
+    let status: u8 = match {
+        skip -> MORE,
+        n > 4096 -> LIMIT,
+        byte == 13 || byte == 10 -> {
+            let begin: u64 = match !stream.first_seen && n >= 3 && stream.line[0] == 239 && stream.line[1] == 187 && stream.line[2] == 191 {
+                true -> 3,
+                false -> 0
+            };
+            stream.first_seen = true;
+            stream.used = 0;
+            match begin == n {
+                true -> dispatch(stream),
+                false -> field(stream, begin, n)
+            }
+        },
+        n == 4096 -> LIMIT,
+        _ -> {
+            stream.line[n] = byte;
+            stream.used = n + 1;
+            MORE
+        }
+    };
+    status
+}
+
+machine dispatch(
+    stream: @mutable Stream
+) -> u8 {
+    stream.last = stream.event.id;
+    let status: u8 = match {
+        !stream.data_seen -> {
+            stream.event.kind_length = 0;
+            MORE
+        },
+        stream.event.kind_length > 0 -> EVENT,
+        _ -> {
+            stream.event.kind_length = 7;
+            _ = |slice|::copy_bytes_range("message", @mutable stream.event.kind[..], 0, 0, 7);
+            EVENT
+        }
+    };
+    status
+}
+
+machine colon(
+    input: @[u8],
+    offset: u64
+) -> u64
+    terminates by input.length -| offset
+{
+    transition {
+        offset >= input.length || input[offset] == 58 -> offset,
+        _ -> colon(input, offset + 1)
+    }
+}
+
+machine field(
+    stream: @mutable Stream,
+    start: u64,
+    end: u64
+) -> u8
+    requires end <= 4096
+{
+    let at: u64 = colon(@stream.line[..end], start);
+    let value: u64 = match {
+        at >= end -> end,
+        at < 4095 && at + 1 < end && stream.line[at + 1] == 32 -> at +| 2,
+        _ -> at +| 1
+    };
+    let status: u8 = match {
+        at <= start || at > end || value > end -> MORE,
+        |slice|::bytes_equal(@stream.line[start..at], "data") -> append(@mutable stream.event, @mutable stream.data_seen, @stream.line[value..end]),
+        |slice|::bytes_equal(@stream.line[start..at], "event") -> {
+            let n: u64 = |text|::append(@stream.line[value..end], @mutable stream.event.kind[..], 0, 0);
+            stream.event.kind_length = n;
+            match n <= 256 {
+                true -> MORE,
+                false -> LIMIT
+            }
+        },
+        |slice|::bytes_equal(@stream.line[start..at], "id") && |obs|::no_nul(@stream.line[value..end]) -> {
+            let n: u64 = |text|::append(@stream.line[value..end], @mutable stream.event.id.bytes[..], 0, 0);
+            stream.event.id.length = n;
+            match n <= 1024 {
+                true -> MORE,
+                false -> LIMIT
+            }
+        },
+        |slice|::bytes_equal(@stream.line[start..at], "retry") && value < end -> {
+            let delay: u64 = decimal(@stream.line[value..end], 0, 0);
+            match delay <= 4294967295 {
+                true -> {
+                    stream.has_retry = true;
+                    stream.retry_ms = delay;
+                },
+                false -> {}
+            };
+            MORE
+        },
+        _ -> MORE
+    };
+    status
+}
+
+machine append(
+    event: @mutable Event,
+    seen: @mutable bool8,
+    input: @[u8]
+) -> u8 {
+    let prior: u64 = event.length;
+    let offset: u64 = match $seen && prior < 8192 {
+        true -> {
+            event.payload[prior] = 10;
+            prior + 1
+        },
+        false -> prior
+    };
+    let size: u64 = |text|::append(input, @mutable event.payload[..], 0, offset);
+    let full: bool8 = $seen && prior >= 8192;
+    $seen = true;
+    event.length = size;
+    transition {
+        full || size > 8192 -> LIMIT,
+        _ -> MORE
+    }
+}
+
+machine decimal(
+    input: @[u8],
+    i: u64,
+    value: u64
+) -> u64
+    terminates by input.length -| i
+{
+    let next: u64 = match i < input.length && input[i] >= 48 && input[i] <= 57 {
+        true -> value *| 10 +| ((input[i] - 48) as u64),
+        false -> 4294967296
+    };
+    let bounded: u64 = match next > 4294967295 {
+        true -> 4294967295,
+        false -> next
+    };
+    transition {
+        i >= input.length -> value,
+        input[i] < 48 || input[i] > 57 -> 4294967296,
+        _ -> decimal(input, i + 1, bounded)
+    }
+}

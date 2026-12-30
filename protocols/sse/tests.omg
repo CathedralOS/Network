@@ -1,0 +1,217 @@
+use stream.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public trait EventTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine simple()
+    satisfies EventTests::run
+{
+    mutable state: |stream|::Stream;
+    let result: |stream|::Result = |stream|::feed(@mutable state, "data: test\n\n", false);
+    check(result.status == |stream|::EVENT && state.event.length == 4);
+}
+
+machine same(
+    event: @|stream|::Event,
+    kind: @[u8],
+    id: @[u8],
+    payload: @[u8]
+) -> bool8 {
+    event.length <= 8192 && event.kind_length <= 256 && event.id.length <= 1024 && |slice|::bytes_equal(@event.payload[..event.length], payload)
+        && |slice|::bytes_equal(@event.id.bytes[..event.id.length], id) && |slice|::bytes_equal(@event.kind[..event.kind_length], kind)
+}
+
+machine splits(
+    bytes: @[u8],
+    at: u64
+) -> bool8
+    requires at <= bytes.length
+    terminates by bytes.length - at
+{
+    mutable state: |stream|::Stream;
+    let a: |stream|::Result = |stream|::feed(@mutable state, @bytes[..at], false);
+    let b: |stream|::Result = |stream|::feed(@mutable state, @bytes[at..], true);
+    let ok: bool8 = a.status == |stream|::MORE && a.consumed == at && b.status == |stream|::EVENT && b.consumed == bytes.length - at && same(
+        @state.event,
+        "update",
+        "42",
+        "café\n🚲"
+    ) && state.has_retry && state.retry_ms == 1234;
+    transition {
+        at == bytes.length -> true,
+        !ok -> false,
+        _ -> splits(bytes, at + 1)
+    }
+}
+
+machine every_split()
+    satisfies EventTests::run
+{
+    check(splits("﻿: hello\r\nretry:1234\nid: 42\revent:update\r\ndata: café\ndata:🚲\n\n", 0));
+}
+
+machine event_boundary()
+    satisfies EventTests::run
+{
+    mutable state: |stream|::Stream;
+    let bytes: @[u8] = "data:1\r\n\r\ndata:2\r\r";
+    let a: |stream|::Result = |stream|::feed(@mutable state, bytes, true);
+    check(a.status == |stream|::EVENT && a.consumed == 9 && same(@state.event, "message", "", "1"));
+    let b: |stream|::Result = |stream|::feed(@mutable state, @bytes[9..], true);
+    check(b.status == |stream|::EVENT && b.consumed == bytes.length - 9 && same(@state.event, "message", "", "2"));
+    let c: |stream|::Result = |stream|::feed(@mutable state, "", true);
+    let d: |stream|::Result = |stream|::feed(@mutable state, bytes, false);
+    check(c.status == |stream|::END && d.status == |stream|::END && d.consumed == 0);
+}
+
+machine dispatch_and_resume()
+    satisfies EventTests::run
+{
+    mutable state: |stream|::Stream;
+    let a: |stream|::Result = |stream|::feed(@mutable state, "event:ignored\nid: saved\n\n", false);
+    check(a.status == |stream|::MORE && state.last.length == 5);
+    let b: |stream|::Result = |stream|::feed(@mutable state, "id:not-committed\ndata:pending\n", true);
+    check(b.status == |stream|::END && state.last.length == 5 && @state.last.bytes[..5] == "saved");
+    |stream|::reconnect(@mutable state);
+    let c: |stream|::Result = |stream|::feed(@mutable state, "﻿data\n\n", true);
+    check(c.status == |stream|::EVENT && same(@state.event, "message", "saved", ""));
+    let d: |stream|::Result = |stream|::feed(@mutable state, "id\ndata:a\n\n", false);
+    check(d.status == |stream|::EVENT && state.last.length == 0 && same(@state.event, "message", "", "a"));
+}
+
+machine field_rules()
+    satisfies EventTests::run
+{
+    mutable state: |stream|::Stream;
+    let a: |stream|::Result = |stream|::feed(
+        @mutable state,
+        "Data:ignored\nunknown:x\n:ignored\n﻿data:ignored\nevent:first\nevent: second\ndata:  one:two\ndata\ndata:\n\n",
+        false
+    );
+    check(a.status == |stream|::EVENT && same(@state.event, "second", "", " one:two\n\n"));
+    let b: |stream|::Result = |stream|::feed(@mutable state, "event:custom\nevent:\ndata:ok\n\n", false);
+    check(b.status == |stream|::EVENT && same(@state.event, "message", "", "ok"));
+}
+
+machine null_identifier()
+    satisfies EventTests::run
+{
+    mutable state: |stream|::Stream;
+    let bytes: [u8; 7] = [105, 100, 58, 120, 0, 121, 10];
+    _ = |stream|::feed(@mutable state, "id:old\n", false);
+    _ = |stream|::feed(@mutable state, @bytes[..], false);
+    let result: |stream|::Result = |stream|::feed(@mutable state, "data:test\n\n", false);
+    check(result.status == |stream|::EVENT && same(@state.event, "message", "old", "test"));
+}
+
+machine retry_digits()
+    satisfies EventTests::run
+{
+    mutable state: |stream|::Stream;
+    _ = |stream|::feed(@mutable state, "retry: 10ms\nretry:  123\nretry:\nretry: -1\n", false);
+    check(!state.has_retry);
+    _ = |stream|::feed(@mutable state, "retry:00045\nretry: 9 0\n", false);
+    check(state.has_retry && state.retry_ms == 45);
+    _ = |stream|::feed(@mutable state, "retry:429496729699999999999999999999999999999\n", false);
+    check(state.retry_ms == 4294967295);
+    _ = |stream|::feed(@mutable state, "retry:0\r", false);
+    check(state.has_retry && state.retry_ms == 0);
+}
+
+machine malformed_text()
+    satisfies EventTests::run
+{
+    mutable state: |stream|::Stream;
+    let bytes: [u8; 13] = [226, 130, 97, 237, 160, 128, 192, 175, 240, 159, 146, 10, 10];
+    _ = |stream|::feed(@mutable state, "data: ", false);
+    let result: |stream|::Result = |stream|::feed(@mutable state, @bytes[..], true);
+    check(result.status == |stream|::EVENT && same(@state.event, "message", "", "�a������"));
+}
+
+machine line_limit()
+    satisfies EventTests::run
+{
+    mutable state: |stream|::Stream;
+    mutable bytes: [u8; 4097];
+    let a: |stream|::Result = |stream|::feed(@mutable state, @bytes[..], false);
+    let b: |stream|::Result = |stream|::feed(@mutable state, "data:ok\n\n", false);
+    check(a.status == |stream|::LIMIT && a.consumed == 4097 && b.status == |stream|::LIMIT && b.consumed == 0);
+}
+
+machine type_limit()
+    satisfies EventTests::run
+{
+    mutable state: |stream|::Stream;
+    mutable bytes: [u8; 257];
+    _ = |stream|::feed(@mutable state, "event:", false);
+    _ = |stream|::feed(@mutable state, @bytes[..], false);
+    let result: |stream|::Result = |stream|::feed(@mutable state, "\n", false);
+    check(result.status == |stream|::LIMIT);
+}
+
+machine payload_limit()
+    satisfies EventTests::run
+{
+    mutable state: |stream|::Stream;
+    mutable bytes: [u8; 4091];
+    _ = |stream|::feed(@mutable state, "data:", false);
+    _ = |stream|::feed(@mutable state, @bytes[..], false);
+    _ = |stream|::feed(@mutable state, "\ndata:", false);
+    _ = |stream|::feed(@mutable state, @bytes[..], false);
+    let result: |stream|::Result = |stream|::feed(@mutable state, "\ndata:123456789\n\n", false);
+    check(result.status == |stream|::LIMIT);
+}
+
+machine identifier_limit()
+    satisfies EventTests::run
+{
+    mutable state: |stream|::Stream;
+    let part: @[u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+    mutable line: [u8; 1025];
+    check(fill(@mutable line, part, 0));
+    _ = |stream|::feed(@mutable state, "id:", false);
+    _ = |stream|::feed(@mutable state, @line[..], false);
+    let result: |stream|::Result = |stream|::feed(@mutable state, "\n", false);
+    check(result.status == |stream|::LIMIT && state.last.length == 0);
+}
+
+machine fill(
+    line: @mutable [u8; 1025],
+    part: @[u8],
+    index: u64
+) -> bool8
+    requires index <= 16
+    terminates by 16u64 - index
+{
+    let copied: bool8 = match index < 16 {
+        true -> |slice|::copy_bytes_range(part, @mutable line[..], 0, index * 64, 64),
+        false -> {
+            line[1024] = 97;
+            true
+        }
+    };
+    transition {
+        index == 16 || !copied -> copied,
+        _ -> fill(line, part, index + 1)
+    }
+}
