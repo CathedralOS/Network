@@ -50,6 +50,18 @@ Run `make check-analysis/streams` from the repository root for all
 [registered groups](build.omg). See the [test guide](tests/) for the
 shared fixtures and command-level comparisons.
 
+## Preserve HTTP header timing
+
+For the [ordered HTTP/1.1 reader](web.omg), give each batch a one-based
+packet number and a `Stamp` in the same capture clock as earlier batches.
+The completed event includes `headers` for the packet that ended its
+opening header. A linked response also carries `request_headers` from the
+oldest pending request. These packet numbers can differ from `linked` and
+the completion packet on a split upload or response. Missing clocks leave
+`timed` false. The existing `delay` still measures message completions.
+[Compare both HTTP versions](../../tools/inspect/guides/web.md#compare-completed-transfers)
+using this evidence alongside the HTTP/2 opening HEADERS clocks.
+
 ## Retained prefixes
 
 Import `{network_streams}/decode.omg` as `app`. Call
