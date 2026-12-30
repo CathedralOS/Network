@@ -78,6 +78,10 @@ repeated DNS TTLs and TLS record lengths. Wireshark 4.4 uses an implicit
 `all` for inequality. The inspector defaults to `any` for all operators.
 Use explicit quantifiers when comparing repeated values across tools.
 
+The [value-capacity target](query.mk) compares the compact and expanded
+indexes on packet fields and all six stream protocols. It checks partial
+results, invalid capacities and a forced allocation failure.
+
 The [tree check](tree.jq) compares offsets and lengths from TShark's
 `jsonraw` representation on the same 65 synthetic rows. For the comparison,
 IPv6 extension header lengths are added to the base header size. Ethernet,
