@@ -9,14 +9,15 @@ and the normalized rows are saved in `build/differential`.
 For each row, compare packet number, timestamp, captured and original lengths
 and the complete set of [mapped numeric fields](fields.tsv). Preserve wire
 order for repeated fields. Missing and unexpected fields fail the comparison.
-The fixture coverage check requires every mapped name to occur. These 42
-rows exercised 77 names locally.
+The fixture coverage check requires every mapped name to occur. These 48
+rows exercised 84 names locally.
 
 | Source | Transformations | Rows |
 | --- | --- | ---: |
 | [DNS](../replay/dns.pcap) | PCAP, PCAPNG, PCAPNG cut after UDP headers | 6 |
 | [Mixed](mixed.pcap) | PCAP, PCAPNG, one TCP packet cut after its header | 31 |
 | [TCP](../../tools/inspect/tcp.pcap) | IPv4 link type PCAP | 5 |
+| [Capture link types](links.pcapng) | PCAPNG with NULL, LOOP, SLL, SLL2 interfaces | 6 |
 
 The mixed Ethernet PCAP uses independently constructed synthetic frames.
 No Omega writer or dissector produced its bytes. Checksums were calculated
@@ -58,7 +59,7 @@ UDP observations and fragment exclusion. The other combines IPv4 prefix
 matching, a frame byte search for the ASCII label `example` and DNS TTL.
 
 The [tree check](tree.jq) compares offsets and lengths from TShark's
-`jsonraw` representation on the same 42 synthetic rows. For the comparison,
+`jsonraw` representation on the same 48 synthetic rows. For the comparison,
 IPv6 extension header lengths are added to the base header size. Ethernet,
 VLAN, IP, TCP and UDP use header spans. ARP, DHCP, DNS and ICMP use complete
 observed spans. The check also validates containment, parent links and exact
@@ -70,3 +71,8 @@ TLS units across two explicitly selected TCP conversations. The synthetic
 fixture splits the HTTP request and first TLS record across segments. The
 check compares completion packet, HTTP method and response status, frame
 opcodes, content types and payload lengths.
+
+The multidevice fixture carries DNS and ICMPv6 over four capture link
+types. It repeats a DNS question on two device indices of the same SLL2
+capture interface. For the tree comparison both Linux versions map to
+TShark's SLL layer, and both BSD versions to its NULL layer.

@@ -7,7 +7,8 @@ to locate a field in the file. Field IDs are stable, and `name(id)` provides
 the query spelling. A repeated ID represents another occurrence in wire order.
 
 The entry point accepts Ethernet II (1) including up to two VLAN tags, raw
-IP (101), IPv4 (228) and IPv6 (229). The IP lengths bound each transport.
+IP (101), IPv4 (228), IPv6 (229), BSD NULL (0), LOOP (108), Linux cooked
+SLL (113) and SLL2 (276). The IP lengths bound each transport.
 The inspector does not reassemble traffic. UDP port 53 selects DNS by
 heuristic and sets dns_by_port. IPv4 UDP ports 67 and 68 together select
 DHCPv4. These selections carry no authority or guarantee of intent.
@@ -23,6 +24,8 @@ DHCPv4. These selections carry no authority or guarantee of intent.
 | 60–67 | ICMPv4 or ICMPv6 type, code, checksum, echo fields, error detail and MTU |
 | 70–79 | TCP ports, sequence and acknowledgment numbers, header length in bytes, flags, window, checksum and urgent pointer |
 | 80–95 | DHCPv4 BOOTP addresses and transaction ID, message type, server identifier, requested IP, lease timers and first router, DNS server and subnet mask |
+| 100 | NULL or LOOP address family |
+| 101–106 | Linux cooked protocol, packet type, hardware type, address length, six-byte source address and SLL2 interface index |
 
 OK describes these supported fields. It says nothing about omitted sections,
 the trustworthiness of a sender or whether delivery should be permitted.
@@ -76,3 +79,23 @@ ICMP inherit their IP payload length. DNS and DHCP inherit the UDP payload
 length. The first decoded DNS question and answer are sibling ranges under
 DNS. A DNS answer's header ends at the start of its RDATA. The tree covers
 the existing decoder profile and leaves opaque payloads uninterpreted.
+
+## Link adapters
+
+The [capture link decoder](link.omg) handles the NULL family in native
+endian order and the LOOP family in network order. IPv4 is family 2.
+IPv6 accepts family 10, 24, 28 or 30. Cooked headers carry an EtherType,
+packet direction and hardware metadata. A six-byte link address can be
+selected with a MAC literal. Other address lengths remain visible without
+interpreting the address bytes. SLL2 supplies a device index, separate from
+the PCAPNG interface ID. SLL1 lacks this information. VLAN tags carried
+after the cooked header support the same two-tag depth as Ethernet.
+Unknown protocols stop at the known fields.
+
+A caller with an additional encapsulation decoder can pass the **whole**
+frame to `inspect_payload(frame, original_length, payload_offset, ether_type)`.
+This bypasses built-in link selection and adds a `custom` node for the
+caller's header. IP, ARP or VLAN processing resumes at its payload without
+rebasing the fields or losing the original capture length. Validate the
+encapsulation and keep its own fields separately. The API neither probes
+unknown headers nor runs third-party plugins.

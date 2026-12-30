@@ -166,3 +166,17 @@ byte are `start_packet` and `end_packet`. Use the preceding TCP spans for
 all intermediate contributions. A final `application_end` per direction
 reports usable prefix and consumed lengths, transport boundary and parser
 status. Always inspect these rows for gaps and rejected inputs.
+
+## Cooked and loopback captures
+
+Linux `any` captures with SLL or SLL2 headers and BSD NULL/LOOP captures
+are supported alongside Ethernet and raw IP. For example, select DNS
+observations on a single SLL2 device in the synthetic multidevice capture.
+
+```sh
+build/inspect/inspect tests/differential/links.pcapng --tsv sll.interface_index,dns.id --where 'sll.interface_index=7 && sll.address=02:00:00:00:00:01'
+```
+
+The PCAPNG interface ID identifies a capture input. The SLL2 device
+index identifies a device seen on that input. Conversations and fragments
+also distinguish nonzero device indices, exported as `device_index`.

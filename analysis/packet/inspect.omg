@@ -11,8 +11,9 @@ use {network_udp}/wire.omg as udp;
 use {network_dns}/wire.omg as dns;
 use {network_internet}/bytes.omg as be;
 use layers.omg as layer;
+use link.omg;
 
-public const MAX_FIELD_ID: u16 = 95;
+public const MAX_FIELD_ID: u16 = 106;
 public const OK: u8 = 1;
 public const SHORT: u8 = 2;
 public const INVALID: u8 = 3;
@@ -49,6 +50,7 @@ public data Transport [copy] {
 }
 
 public data Report {
+    device_index: u32;
     include_layers: bool8;
     tree: |layer|::Tree;
     fragmented: bool8;
@@ -147,6 +149,13 @@ public machine name(
         93 -> "dhcp.router",
         94 -> "dhcp.dns_server",
         95 -> "dhcp.subnet_mask",
+        100 -> "loop.family",
+        101 -> "sll.protocol",
+        102 -> "sll.packet_type",
+        103 -> "sll.hardware_type",
+        104 -> "sll.address_length",
+        105 -> "sll.address",
+        106 -> "sll.interface_index",
         _ -> "unknown"
     }
 }
@@ -263,7 +272,9 @@ machine decode(
     let status: u8 = match {
         original < bytes.length -> INVALID,
         bytes.length > 262144 -> LIMIT,
+        link_type == 0 || link_type == 108 -> loopback(@mutable r, bytes, link_type == 108),
         link_type == 1 -> ethernet(@mutable r, bytes),
+        link_type == 113 || link_type == 276 -> cooked(@mutable r, bytes, link_type == 276),
         link_type == 101 && bytes.length == 0 -> SHORT,
         link_type == 101 && bytes.length > 0 && bytes[0] >> 4 == 4 -> ipv4(@mutable r, bytes, 0),
         link_type == 101 && bytes.length > 0 && bytes[0] >> 4 == 6 -> ipv6(@mutable r, bytes, 0),
@@ -278,6 +289,136 @@ machine decode(
         _ -> status
     };
     move r
+}
+
+// An application-owned encapsulation decoder can hand off the payload
+// while retaining original frame-relative offsets and scope.
+public machine inspect_payload(
+    bytes: @[u8],
+    original: u64,
+    base: u64,
+    ether_type: u16
+) -> Report {
+    mutable r: Report;
+    r.include_layers = true;
+    r.captured = bytes.length;
+    r.original = original;
+    enter(@mutable r, |layer|::FRAME, 0, 0, original, true);
+    enter(@mutable r, |layer|::CUSTOM, 0, base, original, true);
+    let status: u8 = match {
+        original < bytes.length || base > original -> INVALID,
+        bytes.length > 262144 -> LIMIT,
+        base > bytes.length -> SHORT,
+        _ -> payload(@mutable r, bytes, base, ether_type, 0)
+    };
+    r.status = match {
+        r.overflow -> LIMIT,
+        status == SHORT && original == bytes.length -> INVALID,
+        status == OK && original > bytes.length -> SHORT,
+        _ -> status
+    };
+    move r
+}
+
+machine loopback(
+    r: @mutable Report,
+    b: @[u8],
+    network: bool8
+) -> u8
+    requires b.length <= 262144
+{
+    let v: |link|::Link = |link|::loop (b, network);
+    let kind: u8 = match network {
+        true -> |layer|::LOOP,
+        false -> |layer|::NULL_LINK
+    };
+    enter(r, kind, 0, 4, r.original, true);
+    match v.complete {
+        true -> add(r, 100, 0, 4, v.family as u64),
+        false -> {}
+    };
+    transition {
+        b.length < 4 -> SHORT,
+        _ -> payload(r, b, 4, v.protocol, 0)
+    }
+}
+
+machine cooked(
+    r: @mutable Report,
+    b: @[u8],
+    v2: bool8
+) -> u8
+    requires b.length <= 262144
+{
+    let v: |link|::Link = |link|::cooked(b, v2);
+    let kind: u8 = match v2 {
+        true -> |layer|::SLL2,
+        false -> |layer|::SLL
+    };
+    enter(r, kind, 0, v.header, r.original, true);
+    match {
+        !v.complete -> {},
+        v2 -> {
+            r.device_index = v.interface_index;
+            add(r, 101, 0, 2, v.protocol as u64);
+            add(r, 106, 4, 4, v.interface_index as u64);
+            add(r, 103, 8, 2, v.hardware as u64);
+            add(r, 102, 10, 1, v.packet_type as u64);
+            add(r, 104, 11, 1, v.address_length as u64);
+            match v.address_length == 6 {
+                true -> add(r, 105, 12, 6, v.address),
+                false -> {}
+            };
+        },
+        _ -> {
+            add(r, 102, 0, 2, v.packet_type as u64);
+            add(r, 103, 2, 2, v.hardware as u64);
+            add(r, 104, 4, 2, v.address_length as u64);
+            match v.address_length == 6 {
+                true -> add(r, 105, 6, 6, v.address),
+                false -> {}
+            };
+            add(r, 101, 14, 2, v.protocol as u64);
+        }
+    };
+    transition {
+        !v.complete || v.header > b.length -> SHORT,
+        _ -> payload(r, b, v.header, v.protocol, 0)
+    }
+}
+
+machine payload(
+    r: @mutable Report,
+    b: @[u8],
+    at: u64,
+    kind: u16,
+    depth: u64
+) -> u8
+    requires at <= b.length && b.length <= 262144
+    terminates by 2u64 -| depth
+{
+    let tag: bool8 = kind == 0x8100 || kind == 0x88a8;
+    let next: u16 = match tag && depth < 2 && b.length - at >= 4 {
+        true -> {
+            let tci: u16 = |be|::word(b, at);
+            enter(r, |layer|::VLAN, at, 4, r.original -| at, true);
+            add(r, 4, at, 2, tci as u64);
+            r.vlan_stack = match depth == 0 {
+                true -> 0x01000000 | (((tci as u64) & 4095) << 12),
+                false -> 0x02000000 | (r.vlan_stack & 0xfff000) | ((tci as u64) & 4095)
+            };
+            |be|::word(b, at + 2)
+        },
+        false -> 0
+    };
+    transition {
+        kind == 0x0800 -> ipv4(r, @b[at..], at),
+        kind == 0x86dd -> ipv6(r, @b[at..], at),
+        kind == 0x0806 -> address_resolution(r, @b[at..], at),
+        !tag || depth >= 2 -> UNSUPPORTED,
+        b.length - at < 4 -> SHORT,
+        _ -> payload(r, b, at + 4, next, depth + 1)
+    }
 }
 
 machine ethernet(
@@ -317,12 +458,7 @@ machine ethernet(
                 false -> {}
             };
             add(r, 3, n - 2, 2, e.ether_type as u64);
-            match e.ether_type {
-                0x0800 -> ipv4(r, @bytes[n..bytes.length], n),
-                0x86dd -> ipv6(r, @bytes[n..bytes.length], n),
-                0x0806 -> address_resolution(r, @bytes[n..bytes.length], n),
-                _ -> UNSUPPORTED
-            }
+            payload(r, bytes, n, e.ether_type, 2)
         }
     };
     status
