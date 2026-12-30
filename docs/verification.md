@@ -129,7 +129,7 @@ Use trusted dependencies and keep the test peers isolated.
   ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path,
   expired certificates, concurrent streams on IPv4 and IPv6, independent
   stream cancellation, deferred uploads, zero stream or insufficient
-  header credit, and explicit same-host Alt-Svc grants.
+  header credit, [source migration](../tests/http3/handoff/) and explicit same-host Alt-Svc grants.
 - [STUN](../clients/stun/) uses coturn with authenticated services disabled,
   bound only to the two loopback addresses. Run `make -f tests/stun/Makefile`.
 - [DNS over QUIC](../hosted/doq/) exercises both address families against
