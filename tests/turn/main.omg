@@ -1,3 +1,6 @@
+use expiry.omg;
+use {network_turn_client}/stale.omg;
+use {system}/time/time_host.omg as timer;
 use {omega}/language/core/process/process_exit.omg as proc;
 use {omega}/language/core/collections/slice.omg;
 use {system}/network/network.omg as net;
@@ -32,12 +35,15 @@ machine local(
 
 machine main()
     blocks?
+    terminates?
 {
+    let expired: i32 = blocks? run(Route { control_family: 1, relay_family: 1, port: 30644 });
     let direct4: i32 = blocks? run(Route { control_family: 1, relay_family: 1, port: 30636 });
     let direct6: i32 = blocks? run(Route { control_family: 2, relay_family: 2, port: 30638 });
     let mixed6: i32 = blocks? run(Route { control_family: 1, relay_family: 2, port: 30640 });
     let mixed4: i32 = blocks? run(Route { control_family: 2, relay_family: 1, port: 30642 });
     let result: i32 = match {
+        expired != 0 -> 120 +| expired,
         direct4 != 0 -> direct4,
         direct6 != 0 -> 30 +| direct6,
         mixed6 != 0 -> 60 +| mixed6,
@@ -51,6 +57,7 @@ machine run(
     route: Route
 ) -> i32
     blocks?
+    terminates?
 {
     let code: i32 = match blocks? |net|::NetworkService::bind_datagram(local(route.control_family, route.port)) {
         |net|::DatagramSocketOutcome::Ok { socket } -> {
@@ -60,7 +67,7 @@ machine run(
                     mutable peer: |net|::DatagramSocket = move other;
                     mutable key: [u8; 512];
                     let key_length: u64 = |credentials|::derive_legacy("fixture", "relay.test", "loopback-test-credential", @mutable key);
-                    let answer: i32 = match key_length == 16 {
+                    let answer: i32 = match key_length == 16 && (route.port != 30644 || |expiry|::signed(@key[..16])) {
                         true -> blocks? exchange(route, @mutable client, @mutable peer, @key[..16]),
                         false -> 4
                     };
@@ -128,11 +135,16 @@ machine control(
     number: u8
 ) -> bool8
     blocks?
+    terminates?
 {
     mutable outgoing: [u8; 4096];
     mutable incoming: [u8; 4097];
     let stamp: u64 = number as u64;
     let transaction: [u8; 12] = id(number);
+    match route.port == 30644 && kind == |wire|::PERMISSION {
+        true -> blocks? |timer|::TimeHost::sleep(4500),
+        false -> {}
+    };
     let request_length: u64 = match kind == |wire|::CHANNEL_BIND {
         true -> |allocation|::bind_channel(session, 71, stamp, 0x4001, @transaction, key, @mutable outgoing[..]),
         false -> |allocation|::request(session, 71, stamp, kind, lifetime, @transaction, key, @mutable outgoing[..])
@@ -145,7 +157,7 @@ machine control(
         "pending",
         @mutable probe[..]
     ) == 0);
-    let count: u64 = match pending && request_length > 0 && request_length <= 4096 && blocks? send(
+    let first: u64 = match pending && request_length > 0 && request_length <= 4096 && blocks? send(
             route.control_family,
             socket,
             30635,
@@ -153,6 +165,10 @@ machine control(
         ) {
         true -> blocks? receive(route.control_family, socket, 30635, @mutable incoming),
         false -> 0
+    };
+    let count: u64 = match route.port == 30644 && kind == |wire|::PERMISSION {
+        true -> blocks? renew(socket, session, key, @mutable incoming, first),
+        false -> first
     };
     mutable wrong: [u8; 16];
     let family: u8 = route.control_family;
@@ -200,6 +216,7 @@ machine exchange(
     key: @[u8]
 ) -> i32
     blocks?
+    terminates?
 {
     mutable outgoing: [u8; 4096];
     mutable incoming: [u8; 4097];
@@ -346,4 +363,64 @@ machine channel_route(
         false -> false
     };
     ok
+}
+
+machine renew(
+    socket: @mutable |net|::DatagramSocket,
+    session: @mutable |allocation|::Session,
+    key: @[u8],
+    incoming: @mutable [u8; 4097],
+    count: u64
+) -> u64
+    blocks?
+{
+    mutable outgoing: [u8; 4096];
+    let fresh: [u8; 12] = id(44);
+    let repeated: [u8; 12] = id(4);
+    let policy: |stale|::Policy = |stale|::Policy::AcceptFingerprintedChallenge;
+    let retry: u64 = match count > 0 && count <= 4096 {
+        false -> 0,
+        true -> {
+            let packet: @[u8] = @incoming[..count];
+            let refused: bool8 = !|allocation|::confirm(session, 71, 4, packet, key) && |stale|::retry(
+                session,
+                71,
+                4,
+                packet,
+                |stale|::Policy::RequireIntegrity,
+                @fresh,
+                key,
+                @mutable outgoing[..]
+            ) in |stale|::Retry::Refused && |stale|::retry(session, 72, 4, packet, policy, @fresh, key, @mutable outgoing[..]) in |stale|::Retry::Refused
+                && |stale|::retry(session, 71, 14, packet, policy, @fresh, key, @mutable outgoing[..]) in |stale|::Retry::Refused && |stale|::retry(
+                session,
+                71,
+                4,
+                packet,
+                policy,
+                @repeated,
+                key,
+                @mutable outgoing[..]
+            ) in |stale|::Retry::Refused && |stale|::retry(session, 71, 4, packet, policy, @fresh, key, @mutable outgoing[..7]) in |stale|::Retry::Refused;
+            match refused {
+                false -> 0,
+                true ->
+                    match |stale|::retry(session, 71, 4, packet, policy, @fresh, key, @mutable outgoing[..]) {
+                        |stale|::Retry::Unauthenticated { bytes } -> bytes,
+                        _ -> 0
+                    }
+            }
+        }
+    };
+    let received: u64 = match retry > 0 && retry <= 4096 && count <= 4096 && session.permission == 0 && session.started == 4 && session.retried
+            && |stale|::retry(session, 71, 4, @incoming[..count], policy, @repeated, key, @mutable outgoing[..]) in |stale|::Retry::Refused && blocks? send(
+            1,
+            socket,
+            30635,
+            @outgoing[..retry]
+        ) {
+        true -> blocks? receive(1, socket, 30635, incoming),
+        false -> 0
+    };
+    received
 }
