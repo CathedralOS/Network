@@ -22,6 +22,7 @@ endef
 
 # Keep the same independent coded entities across all three transports.
 define representations
+mkdir -p public/conditional; printf 'main{color:blue}' >public/conditional/static; touch -d @1735689600 public/conditional/static; \
 mkdir -p public/sheets; \
 for sheet in cached expired private star cookie age hidden wild type; do printf 'main{color:blue}' | gzip -nc > public/sheets/$$sheet; done; \
 printf 'main{color:lime}' | gzip -nc > public/sheets/bad; \
@@ -64,13 +65,13 @@ check: fetch
 trace: TRACE = strace -f -qq -e trace=connect,close,sendto,sendmsg,sendmmsg -o ../connect.log
 trace: check
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/live-cors/connect.log
-	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/live-cors/connect.log)" = 455
+	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/live-cors/connect.log)" = 533
 	test "$$(grep -c 'sin_port=htons(30570).*inet_addr("127.0.0.1")' build/live-cors/connect.log)" = 14
-	test "$$(grep -c 'sin_port=htons(30571).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 219
+	test "$$(grep -c 'sin_port=htons(30571).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 258
 	test "$$(grep -c 'sin_port=htons(30571).*inet_addr("127.0.0.3")' build/live-cors/connect.log)" = 8
-	test "$$(grep -c 'sin_port=htons(30573).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 206
+	test "$$(grep -c 'sin_port=htons(30573).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 245
 	test "$$(grep -c 'sin_port=htons(30573).*inet_addr("127.0.0.3")' build/live-cors/connect.log)" = 8
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 455) }' build/live-cors/connect.log
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 533) }' build/live-cors/connect.log
 
 .PHONY: quic
 quic:
@@ -91,8 +92,8 @@ quic:
 	  $(call compare_streams,3.0,30570)
 	! grep -E 'connect\(.*sa_family=AF_INET' build/quic-cors/connect.log
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/quic-cors/connect.log | grep -Ev 'sin_port=htons\(30570\).*inet_addr\("127.0.0.1"\)|sin_port=htons\(30571\).*inet_addr\("127.0.0.[23]"\)'
-	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/quic-cors/connect.log)" = 238
-	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 238) }' build/quic-cors/connect.log
+	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/quic-cors/connect.log)" = 277
+	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 277) }' build/quic-cors/connect.log
 
 # Isolate the pure Fetch corpus from the two live provider profiles.
 fetch:
