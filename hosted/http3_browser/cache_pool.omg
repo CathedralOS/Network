@@ -1,0 +1,152 @@
+// One direct QUIC connection for the misses in a preflighted resource
+// group. A local hit never allocates a stream or consumes peer credit.
+use {network_http3}/conditional.omg;
+use {network_http3}/fetch.omg as h3;
+use {network_navigation}/cached.omg;
+use {network_navigation}/session.omg as navigation;
+use {network_navigation}/provider.omg;
+use {network_hosted_http}/pinning.omg;
+use {network_racing}/race.omg;
+use {system}/time/time_host.omg as timer;
+use {omega}/language/core/authority/time_authority.omg as clock;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use session.omg;
+
+data Context {
+    route: |pinning|::Destination;
+    credentials: u8;
+    partition: u64;
+    deadline: u64;
+    reload: bool8;
+    exchange: |provider|::Exchange;
+    outcome: u8;
+}
+
+public machine resources(
+    app: @mutable |session|::Session,
+    credentials: u8,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    source: @[u8],
+    peer: |race|::Candidate,
+    timeout_ms: u32,
+    reload: bool8,
+    slots: @mutable [|navigation|::Resource]
+) -> u8
+    blocks?
+{
+    mutable context: Context;
+    context.route = |pinning|::Destination::Pinned { endpoint: peer };
+    context.credentials = credentials;
+    context.partition = partition;
+    context.reload = reload;
+    context.deadline = match timeout_ms <= 5000 && |session|::permitted(source, @peer) {
+        true -> |cached|::begin_for(@mutable app.app, credentials, context.route, partition, grant, ca, timeout_ms, slots, true),
+        false -> 0
+    };
+    let width: u64 = source.length;
+    let remaining: u32 = |cached|::remaining(context.deadline);
+    let result: u8 = match {
+        context.deadline == 0 || width > 16 -> |navigation|::REFUSED,
+        remaining == 0 -> |navigation|::TIMEOUT,
+        _ -> {
+            let status: u8 = blocks? |conditional|::run::<|session|::Session, Context, |navigation|::Resource, Controller>(
+                app,
+                @mutable context,
+                grant,
+                ca,
+                source,
+                @peer.octets[..width],
+                remaining,
+                slots
+            );
+            match {
+                |cached|::remaining(context.deadline) == 0 -> |navigation|::TIMEOUT,
+                status == |h3|::OK -> |navigation|::OK,
+                status == |h3|::CANCELLED && context.outcome != 0 && context.outcome != |navigation|::OK -> context.outcome,
+                _ -> |session|::failure(status)
+            }
+        }
+    };
+    result
+}
+
+Controller satisfies |conditional|::Policy<|session|::Session, Context, |navigation|::Resource> {
+    machine prepare(
+        app: @mutable |session|::Session,
+        context: @mutable Context,
+        grant: @[u8],
+        ca: @[u8],
+        timeout_ms: u32,
+        slot: @mutable |navigation|::Resource,
+        request: @mutable |conditional|::Request
+    ) -> bool8
+        reaches |timer|::TimeHost + |clock|::ClockObservation + |trust|::ForeignCodeExecution
+    {
+        mutable fresh: |provider|::Exchange;
+        context.exchange = move fresh;
+        let started: u8 = |provider|::begin_cached(
+            @mutable app.app,
+            context.credentials,
+            context.route,
+            context.partition,
+            grant,
+            ca,
+            timeout_ms,
+            context.reload,
+            slot,
+            @mutable context.exchange
+        );
+        context.outcome = match {
+            started != |navigation|::OK || slot.page.hit -> |cached|::admit(@mutable slot.page, started, context.deadline),
+            !|session|::prepare(grant, @context.exchange.job, @context.exchange.limits, @mutable request.jobs[0], @mutable request.cookies[0]) ->
+                |navigation|::LIMIT,
+            |cached|::remaining(context.deadline) == 0 -> |navigation|::TIMEOUT,
+            _ -> {
+                request.validator = |provider|::validator(@context.exchange);
+                request.send = true;
+                |navigation|::OK
+            }
+        };
+        context.outcome == |navigation|::OK
+    }
+
+    machine complete(
+        app: @mutable |session|::Session,
+        context: @mutable Context,
+        grant: @[u8],
+        ca: @[u8],
+        slots: @mutable [|navigation|::Resource],
+        resource_index: u64,
+        headers: @|h3|::Block,
+        response: |h3|::Response,
+        encoded: @[u8; 65536]
+    ) -> bool8
+        reaches |timer|::TimeHost + |clock|::ClockObservation + |trust|::ForeignCodeExecution
+    {
+        mutable result: |session|::Result;
+        context.outcome = match {
+            resource_index >= slots.length || resource_index >= 8 -> |navigation|::REFUSED,
+            |cached|::remaining(context.deadline) == 0 -> |navigation|::TIMEOUT,
+            _ -> {
+                |cached|::reserve_pending(@mutable app.app.session, @slots[..], resource_index + 1);
+                let status: u8 = |session|::complete(
+                    app,
+                    grant,
+                    ca,
+                    context.partition,
+                    @mutable slots[resource_index],
+                    @mutable context.exchange,
+                    headers,
+                    response,
+                    encoded,
+                    @mutable result
+                );
+                |cached|::release_pending(@mutable app.app.session);
+                |cached|::admit(@mutable slots[resource_index].page, status, context.deadline)
+            }
+        };
+        context.outcome == |navigation|::OK
+    }
+}

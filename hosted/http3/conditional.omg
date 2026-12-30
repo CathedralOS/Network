@@ -1,0 +1,202 @@
+// Read a bounded sequence on one authenticated HTTP/3 connection.
+// Local answers consume no stream ID and require no socket to be bound.
+use {network_http}/request_fields.omg;
+use {system}/network/network.omg as net;
+use {system}/time/time_host.omg as timer;
+use {omega}/language/core/authority/time_authority.omg as clock;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use admission.omg;
+use deadlines.omg;
+use fetch.omg;
+use model.omg;
+use ordered.omg;
+use transport.omg;
+
+public data Request {
+    send: bool8;
+    validator: |request_fields|::Condition;
+    jobs: [|model|::Request; 1];
+    cookies: [|model|::Cookie; 1];
+}
+
+public trait Policy<App, Context, Resource> {
+    machine prepare(
+        app: @mutable App,
+        context: @mutable Context,
+        grant: @[u8],
+        ca: @[u8],
+        timeout_ms: u32,
+        slot: @mutable Resource,
+        request: @mutable Request
+    ) -> bool8
+        reaches |timer|::TimeHost + |clock|::ClockObservation + |trust|::ForeignCodeExecution;
+
+    machine complete(
+        app: @mutable App,
+        context: @mutable Context,
+        grant: @[u8],
+        ca: @[u8],
+        slots: @mutable [Resource],
+        resource_index: u64,
+        headers: @|fetch|::Block,
+        response: |model|::Response,
+        encoded: @[u8; 65536]
+    ) -> bool8
+        reaches |timer|::TimeHost + |clock|::ClockObservation + |trust|::ForeignCodeExecution;
+}
+
+data Next {
+    case Read(resource_index: u64);
+    case Stop(status: u8);
+}
+
+public machine run<App, Context, Resource, const Driver: Policy<App, Context, Resource>>(
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    timeout_ms: u32,
+    slots: @mutable [Resource]
+) -> u8
+    blocks?
+{
+    mutable connection: |model|::Connection;
+    connection.negotiate = true;
+    let deadline: u64 = |deadlines|::now() +| (timeout_ms as u64);
+    let next: Next = match timeout_ms > 0 && timeout_ms <= 5000 && slots.length > 0 && slots.length <= 8 {
+        true -> select::<App,
+        Context, Resource, Driver>(@mutable connection, app, context, grant, ca, slots, deadline, 0, 0), false -> Next::Stop { status: |model|::REFUSED }
+    };
+    let status: u8 = match next {
+        Next::Stop { status } -> status,
+        Next::Read { resource_index } ->
+            match blocks? |ordered|::open(@mutable connection, true, ca, source, peer, timeout_ms, deadline) {
+                |ordered|::Opening::Failed { status } -> status,
+                |ordered|::Opening::Open { socket } -> {
+                    mutable client: |net|::DatagramSocket = move socket;
+                    let outcome: u8 = blocks? visit::<App, Context, Resource, Driver>(
+                        @mutable connection,
+                        @mutable client,
+                        app,
+                        context,
+                        grant,
+                        ca,
+                        slots,
+                        resource_index,
+                        0
+                    );
+                    blocks? |transport|::shutdown(@mutable connection, move client, outcome)
+                }
+            }
+    };
+    status
+}
+
+// Select cookies and validators after committing the previous response.
+// Slots and stream IDs advance independently when a read is local.
+machine select<App, Context, Resource, const Driver: Policy<App, Context, Resource>>(
+    connection: @mutable |model|::Connection,
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    slots: @mutable [Resource],
+    deadline: u64,
+    resource_index: u64,
+    stream_index: u64
+) -> Next
+    terminates by 8u64 -| resource_index
+{
+    mutable current: Request;
+    let left: u64 = deadline -| |deadlines|::now();
+    let status: u8 = match {
+        left == 0 || left > 5000 -> |model|::TIMED_OUT,
+        resource_index == slots.length -> |model|::OK,
+        resource_index >= slots.length || resource_index >= 8 || stream_index >= 8 -> |model|::REFUSED,
+        !Driver::prepare(app, context, grant, ca, left as u32, @mutable slots[resource_index], @mutable current) -> |model|::CANCELLED,
+        |deadlines|::now() >= deadline -> |model|::TIMED_OUT,
+        !current.send -> 0,
+        connection.draining -> |model|::GOAWAY,
+        !prepare(connection, grant, @current, stream_index) -> |model|::REFUSED,
+        _ -> 0
+    };
+    transition {
+        status != 0 || resource_index >= 8 -> Next::Stop { status: status },
+        current.send -> Next::Read { resource_index: resource_index },
+        _ -> select::<App,
+        Context, Resource, Driver>(connection, app, context, grant, ca, slots, deadline, resource_index + 1, stream_index)
+    }
+}
+
+machine prepare(
+    connection: @mutable |model|::Connection,
+    grant: @[u8],
+    current: @Request,
+    stream_index: u64
+) -> bool8 {
+    mutable fresh: |model|::Stream;
+    connection.streams[0] = move fresh;
+    connection.first_id = stream_index *| 4;
+    connection.count = 1;
+    connection.finished = 0;
+    connection.issued = 0;
+    connection.condition = current.validator;
+    (current.validator.value.length == 0 || current.cookies[0].length == 0) && |request_fields|::valid_condition(@current.validator) && |admission|::prepare(
+        connection,
+        grant,
+        @current.jobs[..],
+        0,
+        65536,
+        0,
+        true
+    ) && |admission|::select_cookies(connection, @current.cookies[..], 0)
+}
+
+machine visit<App, Context, Resource, const Driver: Policy<App, Context, Resource>>(
+    connection: @mutable |model|::Connection,
+    client: @mutable |net|::DatagramSocket,
+    app: @mutable App,
+    context: @mutable Context,
+    grant: @[u8],
+    ca: @[u8],
+    slots: @mutable [Resource],
+    resource_index: u64,
+    stream_index: u64
+) -> u8
+    blocks?
+    terminates by 8u64 -| stream_index
+{
+    mutable body: [u8; 65536];
+    let received: u8 = blocks? |transport|::buffered(connection, client, @mutable body[..]);
+    let deadline: u64 = connection.deadline;
+    let next: Next = match {
+        received != |model|::OK -> Next::Stop { status: received },
+        |deadlines|::now() >= deadline -> Next::Stop { status: |model|::TIMED_OUT },
+        !Driver::complete(app, context, grant, ca, slots, resource_index, @connection.streams[0].headers, connection.streams[0].response, @body) ->
+            Next::Stop { status: |model|::CANCELLED },
+        _ -> select::<App,
+        Context, Resource, Driver>(connection, app, context, grant, ca, slots, deadline, resource_index +| 1, stream_index +| 1)
+    };
+    let status: u8 = match next {
+        Next::Stop { status } -> status,
+        _ -> 0
+    };
+    let selected: u64 = match next {
+        Next::Read { resource_index as next_index } -> next_index,
+        _ -> slots.length
+    };
+    // Policy work and intervening hits may have queued a peer GOAWAY.
+    // Leave any native receive failure terminal, with no reconnect.
+    let available: u8 = match status == 0 && selected < slots.length && stream_index < 7 {
+        true -> blocks? |transport|::resume(connection, client),
+        false -> status
+    };
+    transition {
+        available != 0 -> available,
+        stream_index >= 7 || selected >= slots.length -> |model|::REFUSED,
+        _ -> blocks? visit::<App,
+        Context, Resource, Driver>(connection, client, app, context, grant, ca, slots, selected, stream_index + 1)
+    }
+}
