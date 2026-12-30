@@ -8,6 +8,7 @@ SHELL := /bin/bash
 include $(NETWORK)/examples/listening/peer.mk
 include $(NETWORK)/examples/streams/incoming/connect.mk
 include $(NETWORK)/examples/resources/dns/peers.mk
+include $(NETWORK)/examples/resources/gateway/origin.mk
 
 run:
 	@case "$${IP_VERSION:-4}" in
@@ -15,6 +16,9 @@ run:
 	    6) export IP_VERSION=6;;
 	    *) exit 1;;
 	esac
+	if test "$${ORIGIN_TLS:-0}" != 0; then
+	    test "$${TAP_GUEST:-sharing}:$${SERVICE:-0}:$$ORIGIN_TLS" = resources:1:1
+	fi
 	test -s esp/EFI/BOOT/BOOTX64.EFI
 	test -s esp/EFI/CATHEDRAL/BUNDLE.BIN
 	test -c /dev/net/tun
@@ -42,7 +46,10 @@ run:
 	elif test "$${TAP_GUEST:-sharing}" = resources; then
 	    if test "$${SERVICE:-0}" = 1; then
 	        test "$${DNS_TTL:-0}" = 0 && test "$${DNS_TCP:-0}" = 0 && test "$${UPLOAD:-0}" = 0 || exit 1
-	        if test "$${REFUSALS:-0}" = 1; then modes=(probes)
+	        if test "$${ORIGIN_TLS:-0}" = 1; then
+	            test "$${REFUSALS:-0}" = 0
+	            modes=(trusted untrusted wrongname outdated nogrant)
+	        elif test "$${REFUSALS:-0}" = 1; then modes=(probes)
 	        else modes=(direct fallback alternate alias expire wrongid truncated); fi
 	    elif test "$${UPLOAD:-0}" = 1; then
 	        test "$${DNS_TTL:-0}" = 0 && test "$${DNS_TCP:-0}" = 0 || exit 1
@@ -119,6 +126,8 @@ run:
 	fi
 	if test "$$MODE" = listener; then
 	    service+=(--port=0)
+	elif test "$${ORIGIN_TLS:-0}" = 1; then
+	    $(origin_identity)
 	elif test "$$MODE" = probes; then
 	    command -v ss >/dev/null
 	    printf '%s\n' \
@@ -169,7 +178,7 @@ run:
 	if test "$${DNS_TTL:-0}" = 1 || test "$${SERVICE:-0}" = 1; then
 	    test "$$http_profile" = resources
 	    case "$$MODE" in
-	        retain|probes|direct|fallback|alternate|wrongid|truncated) ;;
+	        trusted|untrusted|wrongname|outdated|nogrant|retain|probes|direct|fallback|alternate|wrongid|truncated) ;;
 	        expire) answers=("--address=/omega.invalid/$$answer" --local-ttl=2);;
 	        replace)
 	            printf '%s omega.invalid\n' "$$answer" >"$$MODE/records"
@@ -219,6 +228,10 @@ run:
 	elif test "$$MODE" != listener && test "$$MODE" != streams; then test -s "$$MODE/nginx.pid"; fi
 	grep -q started "$$MODE-dns.log"
 	isolated
+	if test "$${ORIGIN_TLS:-0}" = 1; then
+	    rm "$$MODE/origin.key"
+	    $(start_gateway)
+	fi
 	: >"$$MODE.log"
 	timeout 110 "$$QEMU" -machine q35 -cpu Haswell -accel tcg -smp 1 -m 256 -bios "$$OVMF" \
 	    -drive format=raw,snapshot=on,file=fat:esp \
@@ -289,6 +302,7 @@ run:
 	    grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' streams.log
 	    wait "$$responder"
 	fi
+	if test "$${ORIGIN_TLS:-0}" = 1; then wait "$$gateway"; fi
 	NET
 	    if test "$$mode" = streams; then
 	        if test "$${DATAGRAM:-0}" = 1; then

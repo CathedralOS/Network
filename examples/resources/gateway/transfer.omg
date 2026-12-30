@@ -1,0 +1,119 @@
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+
+// Each nonblocking transfer waits for one descriptor. The attempt budget also
+// bounds retries if readiness changed between the poll and the system call.
+public machine ready(
+    socket: @|net|::SocketHandle,
+    writing: bool8,
+    timeout_ms: u32
+) -> bool8
+    blocks?
+    reaches |auth|::Network
+{
+    mutable slots: [|poll|::Slot; 1];
+    let watched: bool8 = |poll|::Readiness::watch(@mutable slots[..], 0, socket, !writing, writing);
+    let active: bool8 = match watched {
+        true ->
+            match blocks? |poll|::Readiness::wait(@mutable slots[..], timeout_ms) {
+                |net|::TransferOutcome::Ok { count } -> count == 1,
+                _ -> false
+            },
+        false -> false
+    };
+    let flags: |poll|::Events = |poll|::Readiness::events(@slots[..], 0);
+    active && !flags.failed && ((writing && flags.writable) || (!writing && (flags.readable || flags.closed)))
+}
+
+machine retry(
+    kind: |net|::NetworkErrorKind
+) -> bool8 {
+    (kind in |net|::NetworkErrorKind::WouldBlock) || (kind in |net|::NetworkErrorKind::Interrupted)
+}
+
+public machine send(
+    flow: @|net|::ConnectedFlow,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkSend
+{
+    blocks? transmit(flow, bytes, 0, 128)
+}
+
+machine transmit(
+    flow: @|net|::ConnectedFlow,
+    bytes: @[u8],
+    offset: u64,
+    budget: u64
+) -> bool8
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkSend
+    terminates by budget
+{
+    let ok: bool8 = match {
+        offset == bytes.length -> true,
+        budget == 0 || offset >= bytes.length -> false,
+        !(blocks? ready(@flow.socket, true, 3000)) -> false,
+        _ ->
+            match blocks? |net|::NetworkService::send_flow(flow, @bytes[offset..]) {
+                |net|::TransferOutcome::Ok { count } ->
+                    match count > 0 && count <= bytes.length - offset {
+                        true -> blocks? transmit(flow, bytes, offset + count, budget - 1),
+                        false -> false
+                    },
+                |net|::TransferOutcome::Error { kind } ->
+                    match retry(kind) {
+                        true -> blocks? transmit(flow, bytes, offset, budget - 1),
+                        false -> false
+                    }
+            }
+    };
+    ok
+}
+
+const REQUEST: [u8; 96] = "GET /asset HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
+
+// Read one fixed-size command. Reject any trailing byte in the same read.
+// No subsequent command or caller-supplied origin is interpreted.
+public machine authorized(
+    flow: @|net|::ConnectedFlow
+) -> bool8
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkReceive
+{
+    mutable input: [u8; 97];
+    blocks? read_request(flow, @mutable input[..], 0, 128)
+}
+
+machine read_request(
+    flow: @|net|::ConnectedFlow,
+    bytes: @mutable [u8],
+    offset: u64,
+    budget: u64
+) -> bool8
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkReceive
+    terminates by budget
+{
+    let approved: bool8 = match {
+        offset == 96 && bytes.length >= 96 -> @bytes[..96] == @REQUEST[..],
+        budget == 0 || offset > 96 || offset >= bytes.length -> false,
+        !(blocks? ready(@flow.socket, false, 3000)) -> false,
+        _ ->
+            match blocks? |net|::NetworkService::receive_flow(flow, @mutable bytes[offset..], bytes.length - offset) {
+                |net|::TransferOutcome::Ok { count } ->
+                    match count > 0 && count <= bytes.length - offset {
+                        true -> blocks? read_request(flow, bytes, offset + count, budget - 1),
+                        false -> false
+                    },
+                |net|::TransferOutcome::Error { kind } ->
+                    match retry(kind) {
+                        true -> blocks? read_request(flow, bytes, offset, budget - 1),
+                        false -> false
+                    }
+            }
+    };
+    approved
+}

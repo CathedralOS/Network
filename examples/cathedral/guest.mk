@@ -101,11 +101,14 @@ package smoke tap:
 	        else command -v iptables >/dev/null
 	        fi
 	    fi
-	    if test "$(DNS_TCP)" = 1 || test "$(SERVICE)" = 1; then
+	    if test "$(ORIGIN_TLS)" = 1; then
+	        test -x "$$NETWORK/build/gateway/guest_gateway"
+	        for tool in openssl ss strace; do command -v "$$tool" >/dev/null; done
+	    elif test "$(DNS_TCP)" = 1 || test "$(SERVICE)" = 1; then
 	        export SOCAT="$${SOCAT:-socat}"
 	        command -v "$$SOCAT" >/dev/null
 	    fi
-	    export REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
+	    export ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
 	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)" UPLOAD="$(UPLOAD)"
 	fi
 	if test "$@" != package; then
@@ -193,6 +196,9 @@ package smoke tap:
 	fi
 	cp "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe" "$$dir/esp/EFI/BOOT/BOOTX64.EFI"
 	sha256sum "$$dir/esp/EFI/BOOT/BOOTX64.EFI" "$$NETWORK/build/inspect/inspect" >>"$$dir/build.txt"
+	if test "$(ORIGIN_TLS)" = 1; then
+	    sha256sum "$$NETWORK/build/gateway/guest_gateway" >>"$$dir/build.txt"
+	fi
 	export NETWORK PEER="$$NETWORK/build/guest-web/cathedral_http"
 	export DNSMASQ="$${DNSMASQ:-dnsmasq}" QEMU OVMF
 	cd "$$dir"

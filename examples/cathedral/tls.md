@@ -4,6 +4,13 @@ Keep the [guest profiles](README.md) on isolated cleartext fixtures.
 For authenticated HTTPS use the [hosted client](../../hosted/validated_https/).
 The guest has no complete path to a verified TLS connection yet.
 
+The [isolated gateway](../resources/gateway/) exercises a fixed HTTPS
+request through a separate Linux host service. Linux owns the OpenSSL
+provider, time, randomness and replacement CA. A wrong name, wrong
+issuer or expired leaf prevents any origin HTTP request. The guest
+receives only a cleartext HTTP result. An attacker on the TAP could
+replace it. This deployment supplies none of the missing guest grants.
+
 ## Check the boundaries first
 
 The [tested guest revision](https://github.com/CathedralOS/Cathedral/tree/cca8bf49a568db15db102940f8e359f5017e2a3a)

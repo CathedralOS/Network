@@ -20,6 +20,8 @@ To preserve UDP message boundaries while resolving two DNS records,
 run [the datagram clients](streams/datagrams/).
 To fetch one exact resource only after checking its DNS answer, follow
 [the service grants](resources/dns/dispatch/) on one guest channel.
+To observe a Linux TLS decision from a cleartext guest connection,
+run the [fixed origin gateway](resources/gateway/).
 To fetch a manifest, stylesheet and SVG over one TCP connection,
 see the [HTTP client guest](resources/).
 To discover and verify up to 30 linked assets from two documents,

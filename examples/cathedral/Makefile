@@ -26,6 +26,12 @@ endif
 endif
 SERVICE ?= 0
 REFUSALS ?= 0
+ORIGIN_TLS ?= 0
+ifneq ($(ORIGIN_TLS),0)
+ifneq ($(SERVICE):$(ORIGIN_TLS):$(REFUSALS),1:1:0)
+$(error Select ORIGIN_TLS=1 only with SERVICE=1 and REFUSALS=0)
+endif
+endif
 ifneq ($(REFUSALS),0)
 ifneq ($(SERVICE):$(REFUSALS),1:1)
 $(error Select REFUSALS=1 only with SERVICE=1)
@@ -342,7 +348,7 @@ replay:
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-dns
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-renewal
-	$(MAKE) --no-print-directory -f examples/resources/dns/service.mk replay replay-probes
+	$(MAKE) --no-print-directory -f examples/resources/dns/service.mk replay replay-probes replay-gateway
 	$(MAKE) --no-print-directory -f examples/resources/upload/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/reload/peer.mk replay
