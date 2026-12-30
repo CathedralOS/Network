@@ -2,6 +2,15 @@
 
 The pure `network_query` package evaluates expressions over a [packet report](../packet/inspect.omg) and optionally its captured frame. It does not resolve hostnames, read files or transmit packets.
 
+| Starting point | First decision | Next owner |
+| --- | --- | --- |
+| Parse a `--where` expression | [display.omg](display.omg) groups terms | [term.omg](term.omg) checks operators and literal types |
+| Resolve a field or protocol | [catalog.omg](catalog.omg) lists names and types | [selectors.omg](selectors.omg) selects wire fields and aliases |
+| Test a repeated field | [occurrence.omg](occurrence.omg) selects occurrences | [term.omg](term.omg) compares values |
+| Match a time or flow | [metadata.omg](metadata.omg) reads packet context | [display.omg](display.omg) supplies context to the term |
+| Query a completed stream event | [observed.omg](observed.omg) defines profiles and types | [stream_fields.omg](stream_fields.omg) names each slot populated by [the adapters](../../tools/inspect/views/events/README.md) |
+| Select `--tsv` or `--values` columns | [projection.omg](projection.omg) checks field and scope | [catalog.omg](catalog.omg) provides display names |
+
 ## Display expressions
 
 [catalog.omg](catalog.omg) enumerates accepted field and predicate names

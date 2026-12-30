@@ -1,0 +1,45 @@
+# From TCP segments to queryable events
+
+For `inspect FILE --decode NAME PORT`, start at `decode` in
+[main.omg](../../main.omg). [observed.omg](../../../../analysis/query/observed.omg)
+resolves `NAME`. [events.omg](../events.omg) checks that filters and selected
+columns apply to this protocol. Its `dispatch` binds one
+[Profile](profile.omg) and its storage for the duration of the scan.
+
+| When this arrives | Adapter and field mapping | Decoder and state transitions |
+| --- | --- | --- |
+| TLS record or hello | [tls.omg](tls.omg) | [timeline.omg](../../../../analysis/streams/timeline.omg) |
+| HTTP/1 request or response | [http.omg](http.omg) | [web.omg](../../../../analysis/streams/web.omg) |
+| HTTP/2 frame or completed header block | [http2.omg](http2.omg) | [h2_timeline.omg](../../../../analysis/streams/h2_timeline.omg) |
+| Length-prefixed DNS message | [dns.omg](dns.omg) | [dns_timeline.omg](../../../../analysis/streams/dns_timeline.omg) |
+| MQTT control packet | [mqtt.omg](mqtt.omg) | [mqtt_timeline.omg](../../../../analysis/streams/mqtt_timeline.omg) |
+| HTTP Upgrade followed by WebSocket frames | [websocket.omg](websocket.omg) | [ws_timeline.omg](../../../../analysis/streams/ws_timeline.omg) |
+
+## Trace a result
+
+1. `stream` in [events.omg](../events.omg) reads the next record.
+   `observe` updates the [conversation](../../../../analysis/conversations/observe.omg)
+   before checking the port, keeping stream numbers consistent with packet views.
+   `Direction` identifies the sender, peer and declared payload length even if
+   the capture ends early.
+2. The adapter's `consume` processes the TCP segment before filtering.
+   A single packet can complete several events. Each one gets that packet's
+   number, fields and frame while its start packet may be earlier.
+3. [report.omg](report.omg) tests the expression and sends selected events
+   to JSON Lines, TSV or [value counts](../values.omg). DNS also supplies
+   a separate message report, so [dns.omg](dns.omg) evaluates message-relative
+   spans against the reconstructed message.
+4. `total` counts sender outcomes after the scan. `finish` in [report.omg](report.omg)
+   writes the final summary where applicable and reports output or capacity failures.
+
+## Add an event field
+
+Give the slot a name in [stream_fields.omg](../../../../analysis/query/stream_fields.omg).
+Update the name, profile range and literal type in
+[observed.omg](../../../../analysis/query/observed.omg). Populate it in the
+adapter's `fields` only when observed. A measured zero differs from a missing
+field. Keep private strings behind explicit predicates or projections.
+Add a [query test](../../../../analysis/query/tests.omg), an
+[adapter test](../../tests.omg) and a [capture comparison](../../../../tests/differential/events.mk).
+Run `make check-analysis/query check-tools/inspect inspect` and
+`make -f tests/differential/Makefile` from the repository root.

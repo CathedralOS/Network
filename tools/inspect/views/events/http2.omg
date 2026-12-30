@@ -1,5 +1,6 @@
-use {network_query}/stream_fields.omg as field;
 // HTTP/2 frames and HPACK results on the final header block fragment.
+use {network_http2}/hpack.omg;
+use {network_query}/stream_fields.omg as field;
 use {network_streams}/h2_timeline.omg as h2;
 use {network_streams}/ordered.omg as order;
 use {network_query}/observed.omg as event;
@@ -15,25 +16,59 @@ public data Storage {
     pool: [|h2|::Scratch; 48];
 }
 
+Frames satisfies |profile|::Profile<Storage> {
+    machine total(
+        state: @mutable |profile|::State,
+        storage: @Storage
+    )
+        reaches none
+    {
+        count(storage, @mutable state.tally.statuses, 0);
+    }
+
+    machine consume(
+        state: @mutable |profile|::State,
+        storage: @mutable Storage,
+        columns: @|proj|::Columns,
+        predicate: @|query|::Program,
+        context: @mutable |query|::Context,
+        report: @|packet|::Report,
+        frame: @[u8],
+        payload: @[u8],
+        direction: |profile|::Direction
+    ) -> bool8
+        reaches |io|::StandardOutput
+    {
+        let ok: bool8 = match {
+            direction.sender >= 8192 || direction.peer >= 8192 -> false,
+            _ -> {
+                mutable batch: |h2|::Batch = begin(storage, direction.segment, payload.length, direction.sender, direction.peer, direction.from_client);
+                frames(state, storage, columns, predicate, context, report, frame, payload, direction.sender, @mutable batch, payload.length)
+            }
+        };
+        ok
+    }
+}
+
 machine begin(
-    s: @mutable Storage,
-    seg: |order|::Segment,
+    storage: @mutable Storage,
+    segment: |order|::Segment,
     n: u64,
-    id: u64,
-    other: u64,
-    client: bool8
+    sender: u64,
+    peer: u64,
+    from_client: bool8
 ) -> |h2|::Batch
-    requires id < 8192 && other < 8192
+    requires sender < 8192 && peer < 8192
 {
-    match (seg.flags & 4) != 0 {
-        true -> |h2|::reset(@mutable s.senders[other], @mutable s.pool[..]),
+    match (segment.flags & 4) != 0 {
+        true -> |h2|::reset(@mutable storage.senders[peer], @mutable storage.pool[..]),
         false -> {}
     };
-    |h2|::begin(@mutable s.senders[id], @mutable s.pool[..], seg, n, client)
+    |h2|::begin(@mutable storage.senders[sender], @mutable storage.pool[..], segment, n, from_client)
 }
 
 machine count(
-    s: @Storage,
+    storage: @Storage,
     statuses: @mutable [u64; 14],
     i: u64
 )
@@ -41,7 +76,7 @@ machine count(
 {
     match i < 8192 {
         true -> {
-            let n: u64 = |h2|::status(@s.senders[i], @s.pool[..]) as u64;
+            let n: u64 = |h2|::status(@storage.senders[i], @storage.pool[..]) as u64;
             match n < 14 {
                 true -> {
                     statuses[n] = statuses[n] +| 1;
@@ -53,160 +88,137 @@ machine count(
     };
     transition {
         i >= 8192 -> {},
-        _ -> count(s, statuses, i + 1)
+        _ -> count(storage, statuses, i + 1)
     }
 }
+
+// RFC 9113 section 6 defines which flags and fields apply to each frame.
+const DATA: u8 = 0;
+const HEADERS: u8 = 1;
+const PRIORITY: u8 = 2;
+const RST_STREAM: u8 = 3;
+const PUSH_PROMISE: u8 = 5;
+const GOAWAY: u8 = 7;
+const WINDOW_UPDATE: u8 = 8;
+const CONTINUATION: u8 = 9;
+const INVALID_METADATA: u8 = 5;
 
 public machine fields(
-    e: |h2|::Event
+    item: |h2|::Event
 ) -> |event|::Fields {
-    mutable f: |event|::Fields;
-    let kind: u8 = e.frame.kind;
-    |event|::set(@mutable f, |field|::HTTP2_STREAM_ID, e.frame.stream);
-    |event|::set(@mutable f, |field|::HTTP2_TYPE, kind as u64);
-    |event|::set(@mutable f, |field|::HTTP2_LENGTH, e.frame.length);
-    |event|::set(@mutable f, |field|::HTTP2_FLAGS, e.frame.flags as u64);
-    match kind == 0 || kind == 1 {
-        true -> |event|::set(@mutable f, |field|::HTTP2_FLAGS_END_STREAM, |profile|::bit(e.frame.end_stream)),
+    mutable fields: |event|::Fields;
+    let kind: u8 = item.frame.kind;
+    |event|::set(@mutable fields, |field|::HTTP2_STREAM_ID, item.frame.stream);
+    |event|::set(@mutable fields, |field|::HTTP2_TYPE, kind as u64);
+    |event|::set(@mutable fields, |field|::HTTP2_LENGTH, item.frame.length);
+    |event|::set(@mutable fields, |field|::HTTP2_FLAGS, item.frame.flags as u64);
+    match kind == DATA || kind == HEADERS {
+        true -> |event|::set(@mutable fields, |field|::HTTP2_FLAGS_END_STREAM, |profile|::bit(item.frame.end_stream)),
         false -> {}
     };
-    match kind == 1 || kind == 5 || kind == 9 {
+    match kind == HEADERS || kind == PUSH_PROMISE || kind == CONTINUATION {
         true -> {
-            |event|::set(@mutable f, |field|::HTTP2_FLAGS_END_HEADERS, |profile|::bit(e.frame.end_headers));
-            |event|::set(@mutable f, |field|::HTTP2_HPACK_STATUS, e.outcome as u64);
-            |event|::set(@mutable f, |field|::HTTP2_HEADERS_START_PACKET, e.first);
+            |event|::set(@mutable fields, |field|::HTTP2_FLAGS_END_HEADERS, |profile|::bit(item.frame.end_headers));
+            |event|::set(@mutable fields, |field|::HTTP2_HPACK_STATUS, item.outcome as u64);
+            |event|::set(@mutable fields, |field|::HTTP2_HEADERS_START_PACKET, item.first);
         },
         false -> {}
     };
-    match e.outcome == 1 || e.outcome == 5 {
+    match item.outcome == |hpack|::OK || item.outcome == INVALID_METADATA {
         true -> {
-            |event|::set(@mutable f, |field|::HTTP2_HEADER_COUNT, e.count);
-            |event|::set(@mutable f, |field|::HTTP2_HPACK_TABLE_SIZE, e.table_size);
+            |event|::set(@mutable fields, |field|::HTTP2_HEADER_COUNT, item.count);
+            |event|::set(@mutable fields, |field|::HTTP2_HPACK_TABLE_SIZE, item.table_size);
         },
         false -> {}
     };
-    match e.outcome == 1 {
-        true -> |event|::set(@mutable f, |field|::HTTP2_TRAILER, |profile|::bit(e.trailers)),
+    match item.outcome == |hpack|::OK {
+        true -> |event|::set(@mutable fields, |field|::HTTP2_TRAILER, |profile|::bit(item.trailers)),
         false -> {}
     };
-    match e.method != 0 {
-        true -> |event|::set(@mutable f, |field|::HTTP2_METHOD, e.method as u64),
+    match item.method != 0 {
+        true -> |event|::set(@mutable fields, |field|::HTTP2_METHOD, item.method as u64),
         false -> {}
     };
-    match e.status != 0 {
-        true -> |event|::set(@mutable f, |field|::HTTP2_STATUS, e.status),
+    match item.status != 0 {
+        true -> |event|::set(@mutable fields, |field|::HTTP2_STATUS, item.status),
         false -> {}
     };
-    match e.declared {
-        true -> |event|::set(@mutable f, |field|::HTTP2_CONTENT_LENGTH, e.length),
+    match item.declared {
+        true -> |event|::set(@mutable fields, |field|::HTTP2_CONTENT_LENGTH, item.length),
         false -> {}
     };
-    match kind == 0 {
-        true -> |event|::set(@mutable f, |field|::HTTP2_DATA_LENGTH, e.frame.size),
+    match kind == DATA {
+        true -> |event|::set(@mutable fields, |field|::HTTP2_DATA_LENGTH, item.frame.size),
         false -> {}
     };
-    |event|::set(@mutable f, |field|::HTTP2_START_PACKET, e.start);
-    |event|::set(@mutable f, |field|::HTTP2_OFFSET, e.offset);
-    |event|::set(@mutable f, |field|::HTTP2_NUMBER, e.number);
-    match kind == 0 || kind == 1 || kind == 5 {
+    |event|::set(@mutable fields, |field|::HTTP2_START_PACKET, item.start);
+    |event|::set(@mutable fields, |field|::HTTP2_OFFSET, item.offset);
+    |event|::set(@mutable fields, |field|::HTTP2_NUMBER, item.number);
+    match kind == DATA || kind == HEADERS || kind == PUSH_PROMISE {
         true -> {
-            |event|::set(@mutable f, |field|::HTTP2_FLAGS_PADDED, |profile|::bit((e.frame.flags & 8) != 0));
-            |event|::set(@mutable f, |field|::HTTP2_PADDING, e.frame.padding);
+            |event|::set(@mutable fields, |field|::HTTP2_FLAGS_PADDED, |profile|::bit((item.frame.flags & 8) != 0));
+            |event|::set(@mutable fields, |field|::HTTP2_PADDING, item.frame.padding);
         },
         false -> {}
     };
-    match kind == 2 || kind == 3 || kind == 5 || kind == 7 || kind == 8 || (kind == 1 && (e.frame.flags & 32) != 0) {
-        true -> |event|::set(@mutable f, |field|::HTTP2_ARGUMENT, e.frame.value),
+    match kind == PRIORITY || kind == RST_STREAM || kind == PUSH_PROMISE || kind == GOAWAY || kind == WINDOW_UPDATE || (kind == HEADERS && (item.frame.flags & 32) != 0) {
+        true -> |event|::set(@mutable fields, |field|::HTTP2_ARGUMENT, item.frame.value),
         false -> {}
     };
-    f
-}
-
-Frames satisfies |profile|::Profile<Storage> {
-    machine total(
-        s: @mutable |profile|::State,
-        data: @Storage
-    )
-        reaches none
-    {
-        count(data, @mutable s.tally.statuses, 0);
-    }
-
-    machine consume(
-        s: @mutable |profile|::State,
-        data: @mutable Storage,
-        cols: @|proj|::Columns,
-        predicate: @|query|::Program,
-        ctx: @mutable |query|::Context,
-        report: @|packet|::Report,
-        frame: @[u8],
-        payload: @[u8],
-        d: |profile|::Direction
-    ) -> bool8
-        reaches |io|::StandardOutput
-    {
-        let ok: bool8 = match {
-            d.id >= 8192 || d.other >= 8192 -> false,
-            _ -> {
-                mutable b: |h2|::Batch = begin(data, d.seg, payload.length, d.id, d.other, d.client);
-                frames(s, data, cols, predicate, ctx, report, frame, payload, d.id, @mutable b, payload.length)
-            }
-        };
-        ok
-    }
+    fields
 }
 
 machine frames(
-    s: @mutable |profile|::State,
+    state: @mutable |profile|::State,
     framed: @mutable Storage,
-    cols: @|proj|::Columns,
+    columns: @|proj|::Columns,
     predicate: @|query|::Program,
-    ctx: @mutable |query|::Context,
+    context: @mutable |query|::Context,
     report: @|packet|::Report,
     frame: @[u8],
     payload: @[u8],
-    id: u64,
-    b: @mutable |h2|::Batch,
+    sender: u64,
+    batch: @mutable |h2|::Batch,
     budget: u64
 ) -> bool8
     reaches |io|::StandardOutput
-    requires id < 8192
+    requires sender < 8192
     terminates by budget
 {
-    let n: u64 = match cols.strings || predicate.strings {
+    let n: u64 = match columns.strings || predicate.strings {
         true -> 1,
         false -> 0
     };
-    let e: |h2|::Event = |h2|::next(@mutable framed.senders[id], @mutable framed.pool[..], @mutable s.values[..n], b, payload);
-    let ok: bool8 = match e.ready {
+    let item: |h2|::Event = |h2|::next(@mutable framed.senders[sender], @mutable framed.pool[..], @mutable state.values[..n], batch, payload);
+    let ok: bool8 = match item.ready {
         false -> true,
         true -> {
-            s.tally.events = s.tally.events +| 1;
-            match e.frame.end_headers {
+            state.tally.events = state.tally.events +| 1;
+            match item.frame.end_headers {
                 true -> {
-                    s.tally.headers = s.tally.headers +| 1;
+                    state.tally.headers = state.tally.headers +| 1;
                 },
                 false -> {}
             };
-            match e.outcome > 1 {
+            match item.outcome > |hpack|::OK {
                 true -> {
-                    s.tally.failures = s.tally.failures +| 1;
+                    state.tally.failures = state.tally.failures +| 1;
                 },
                 false -> {}
             };
-            match e.outcome == 3 {
+            match item.outcome == |hpack|::LIMIT {
                 true -> {
-                    s.tally.limits = s.tally.limits +| 1;
+                    state.tally.limits = state.tally.limits +| 1;
                 },
                 false -> {}
             };
-            ctx.observed = fields(e);
-            |rendering|::emit(s, cols, predicate, ctx, report, frame, "http2_frame")
+            context.observed = fields(item);
+            |rendering|::emit(state, columns, predicate, context, report, frame, "http2_frame")
         }
     };
     transition {
-        !ok || !e.ready -> ok,
+        !ok || !item.ready -> ok,
         budget == 0 -> false,
-        _ -> frames(s, framed, cols, predicate, ctx, report, frame, payload, id, b, budget - 1)
+        _ -> frames(state, framed, columns, predicate, context, report, frame, payload, sender, batch, budget - 1)
     }
 }
