@@ -1,0 +1,285 @@
+// Bind a fixed role to each bootstrap channel. Pages carry payload, never
+// caller IDs, grants, NIC identifiers, ports, route scope or deadlines.
+use {runtime}/kernel.omg;
+use {net}/channel.omg;
+use {packets}/conversation.omg as rpc;
+use {net}/control.omg;
+use {broker}/binding.omg;
+use {broker}/service.omg;
+use {broker}/grants.omg;
+use pump.omg;
+use {network_transport}/routed.omg as route;
+use {network_dns}/wire.omg as dns;
+use {network_internet}/bytes.omg as be;
+use {network_internet}/address.omg as ip;
+use {omega}/language/core/collections/slice.omg;
+use runtime.omg as clock;
+use interface.omg as nic;
+
+// One dedicated service. Only the provider selects DNS, then HTTP.
+const FETCH_SERVICE: u64 = 1;
+const INTERFACE: u64 = 1;
+const POLICY_OWNER: u64 = 1;
+const CLIENT: u64 = 2;
+const PROVIDER: u64 = 3;
+const ALLOWED_ADDRESS: u32 = 0x0a000202;
+
+data Exchange [copy] {
+    case Dns;
+    case Http;
+}
+
+data Session {
+    broker: |service|::Broker;
+    link: |nic|::Interface;
+    bound: |binding|::Binding;
+    rx: u64;
+    tx: u64;
+    end: u64;
+    flow: u64;
+    pages: u64;
+    bytes: u64;
+}
+
+public machine run(
+    g: @|kernel|::Gate,
+    device: u64,
+    end: u64
+) -> bool8
+    blocks?
+{
+    mutable session: Session;
+    |clock|::report(g, "Network device provider ready\n");
+    session.rx = |kernel|::Kernel::bootstrap(g, 0);
+    session.tx = |kernel|::Kernel::bootstrap(g, 1);
+    session.end = end;
+    let online: bool8 = blocks? |nic|::acquire(g, device, @mutable session.link, end);
+    let resolved: bool8 = online && (blocks? exchange(g, device, @mutable session, Exchange::Dns));
+    let success: bool8 = resolved && (blocks? exchange(g, device, @mutable session, Exchange::Http));
+    |nic|::release(@mutable session.link);
+    mutable record: [u64; 8];
+    record[0] = session.flow;
+    record[1] = session.bytes;
+    record[2] = session.pages;
+    let ok: bool8 = success && session.pages >= 7 && |kernel|::Kernel::send(g, session.tx, @record, 64) == 64;
+    match ok {
+        true -> |clock|::report(g, "Network socket accounts and broker grants released\n"),
+        false -> {}
+    };
+    ok
+}
+
+machine allowed(
+    session: @Session
+) -> bool8 {
+    let reach: |grants|::Grant = session.broker.grants.slots[session.bound.reach % 16];
+    let serve: |grants|::Grant = session.broker.grants.slots[session.bound.serve % 16];
+    session.flow == session.bound.flow && |binding|::active(@session.broker, @session.bound) && |grants|::allows(
+        reach,
+        CLIENT,
+        session.bound.reach,
+        |channel|::REACH
+    ) && |grants|::allows(serve, PROVIDER, session.bound.serve, |channel|::SERVE)
+}
+
+// Route one dedicated control channel. A step authenticates a control
+// request or receives a page on the current handle and charges the broker.
+machine event(
+    g: @|kernel|::Gate,
+    session: @mutable Session,
+    message: @mutable |channel|::Message
+) -> |rpc|::Event
+    blocks?
+{
+    blocks? |rpc|::step(g, session.rx, session.tx, @mutable session.broker, @mutable session.bound, |kernel|::Kernel::clock(g), session.end, message)
+}
+
+machine command(
+    g: @|kernel|::Gate,
+    session: @mutable Session,
+    expected: u64,
+    expected_acceptance: bool8
+) -> bool8
+    blocks?
+{
+    mutable message: |channel|::Message;
+    let result: bool8 = match blocks? event(g, session, @mutable message) {
+        |rpc|::Event::Control { op, accepted } -> op == expected && accepted == expected_acceptance,
+        _ -> false
+    };
+    result
+}
+
+// The fixture sends a late page on the closed DNS handle. Prove that it
+// did not consume any of the new conversation's quota before replying.
+machine stale_page(
+    g: @|kernel|::Gate,
+    session: @mutable Session
+) -> bool8
+    blocks?
+{
+    mutable message: |channel|::Message;
+    let dropped: bool8 = (blocks? event(g, session, @mutable message)) in |rpc|::Event::Dropped;
+    let grant: |grants|::Grant = session.broker.grants.slots[session.bound.reach % 16];
+    let ok: bool8 = dropped && message.size == 0 && grant.traffic == 0 && grant.queued == 0 && allowed(session) && (blocks? command(
+        g,
+        session,
+        |control|::CHECK,
+        true
+    ));
+    match ok {
+        true -> |clock|::report(g, "Network stale page dropped\n"),
+        false -> {}
+    };
+    ok
+}
+
+machine exchange(
+    g: @|kernel|::Gate,
+    device: u64,
+    session: @mutable Session,
+    operation: Exchange
+) -> bool8
+    blocks?
+{
+    let rate: u64 = match operation in Exchange::Http {
+        true -> 9216,
+        false -> 2400
+    };
+    let cap: |channel|::Budget = |channel|::Budget { flows: 1, queued_bytes: 1200, bytes_per_second: rate };
+    let root: u64 = |grants|::issue(@mutable session.broker.grants, POLICY_OWNER, INTERFACE, FETCH_SERVICE, |channel|::REACH | |channel|::DELEGATE, cap);
+    session.bound.reach = |grants|::delegate(@mutable session.broker.grants, POLICY_OWNER, root, CLIENT, |channel|::REACH, cap);
+    session.bound.serve = |grants|::issue(@mutable session.broker.grants, PROVIDER, INTERFACE, FETCH_SERVICE, |channel|::SERVE, cap);
+    session.bound.caller = CLIENT;
+    session.bound.listener = PROVIDER;
+    session.bound.flow = 0;
+    mutable message: |channel|::Message;
+    mutable socket: |pump|::Operation;
+    let connected: bool8 = blocks? command(g, session, |control|::OPEN, true);
+    session.flow = session.bound.flow;
+    session.pages = 0;
+    session.bytes = 0;
+    let ready: bool8 = connected && allowed(session) && (!(operation in Exchange::Http) || (blocks? stale_page(g, session)));
+    let accepted: bool8 = ready && match blocks? event(g, session, @mutable message) {
+        |rpc|::Event::Message { flow } -> flow == session.flow,
+        _ -> false
+    };
+    let opened: bool8 = accepted && allowed(session) && begin(session, @mutable socket, operation, @message, |clock|::ms(|clock|::ticks(g)));
+    let done: bool8 = opened && (blocks? drive(g, device, session, @mutable socket, 500000));
+    let now: u64 = |clock|::ms(|clock|::ticks(g));
+    let released: bool8 = |pump|::finish(@mutable session.link, @socket, session.bytes, now);
+    let closed: bool8 = done && released && (blocks? command(g, session, |control|::CHECK, true)) && (blocks? command(g, session, |control|::CLOSE, true))
+        && session.bound.flow == 0 && (blocks? command(g, session, |control|::CHECK, false));
+    let retired: bool8 = |service|::revoke(@mutable session.broker, POLICY_OWNER, root, session.bound.reach) && |service|::send(
+        @mutable session.broker,
+        CLIENT,
+        session.flow,
+        @message,
+        now / 1000
+    ) == |channel|::DENIED;
+    |service|::disconnect(@mutable session.broker, CLIENT);
+    |service|::disconnect(@mutable session.broker, PROVIDER);
+    |service|::disconnect(@mutable session.broker, POLICY_OWNER);
+    closed && retired && session.bytes > 0
+}
+
+machine begin(
+    session: @mutable Session,
+    socket: @mutable |pump|::Operation,
+    operation: Exchange,
+    message: @|channel|::Message,
+    now: u64
+) -> bool8 {
+    let length: u64 = message.size;
+    let web: bool8 = operation in Exchange::Http;
+    let address: u32 = match web {
+        true -> |be|::dword(@message.bytes[..], 0),
+        false -> ALLOWED_ADDRESS
+    };
+    let route_binding: |route|::Binding = |route|::Binding {
+        link: session.link.lease.task.proposal.link,
+        peer: |ip|::ipv4(address),
+        local_port: match web {
+            true -> 41673,
+            false -> 41674
+        },
+        remote_port: match web {
+            true -> 18181,
+            false -> 53
+        },
+        expires: session.link.expires
+    };
+    let ok: bool8 = match {
+        address != ALLOWED_ADDRESS || length == 0 || length > 1200 || !|nic|::valid(@mutable session.link, now) -> false,
+        operation in Exchange::Dns -> {
+            let id: u16 = |be|::word(@message.bytes[..], 0);
+            mutable expected: [u8; 64];
+            let size: u64 = |dns|::query(@mutable expected[..], "omega.invalid", id, |dns|::A);
+            size == length && size <= 64 && |slice|::bytes_equal(@message.bytes[..length], @expected[..size]) && |pump|::begin(
+                @mutable session.link,
+                socket,
+                route_binding,
+                false,
+                @message.bytes[..length],
+                now
+            )
+        },
+        web && length > 4 && |slice|::bytes_equal(@message.bytes[4..length], "GET /stream HTTP/1.1\r\nHost: omega.invalid:18181\r\nConnection: close\r\n\r\n") ->
+            |pump|::begin(@mutable session.link, socket, route_binding, true, @message.bytes[4..length], now),
+        _ -> false
+    };
+    ok
+}
+
+machine drive(
+    g: @|kernel|::Gate,
+    device: u64,
+    session: @mutable Session,
+    socket: @mutable |pump|::Operation,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let now: u64 = |clock|::ms(|clock|::ticks(g));
+    mutable message: |channel|::Message;
+    let active: bool8 = fuel > 0 && allowed(session) && |nic|::valid(@mutable session.link, now);
+    let ok: bool8 = active && (blocks? |pump|::step(g, device, @mutable session.link, socket, @mutable message, now)) && (message.size == 0 || (blocks? deliver(
+        g,
+        session,
+        socket.web,
+        @mutable message
+    )));
+    transition {
+        !ok || fuel == 0 -> false,
+        socket.complete -> true,
+        _ -> blocks? drive(g, device, session, socket, fuel - 1)
+    }
+}
+
+// Do not delegate a second page until the client has acknowledged the
+// exact byte and page totals. DNS is a single datagram.
+machine deliver(
+    g: @|kernel|::Gate,
+    session: @mutable Session,
+    web: bool8,
+    message: @mutable |channel|::Message
+) -> bool8
+    blocks?
+{
+    let now: u64 = |clock|::ms(|clock|::ticks(g));
+    session.bytes = session.bytes +| message.size;
+    session.pages = session.pages +| 1;
+    let ok: bool8 = session.bytes <= 8448 && session.pages <= 64 && allowed(session) && |nic|::valid(@mutable session.link, now) && (blocks? |rpc|::respond(
+        g,
+        session.tx,
+        @mutable session.broker,
+        @session.bound,
+        session.flow,
+        |kernel|::Kernel::clock(g),
+        message
+    ));
+    mutable ack: [u64; 8];
+    ok && (!web || ((blocks? |kernel|::Kernel::ipc_receive_until(g, session.rx, @mutable ack, session.end)) == 64 && ack[0] == session.flow && ack[1] == session.bytes
+        && ack[2] == session.pages && ack[3] == 0 && ack[4] == 0 && ack[5] == 0 && ack[6] == 0 && ack[7] == 0))
+}

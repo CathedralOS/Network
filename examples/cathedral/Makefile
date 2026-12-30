@@ -7,7 +7,13 @@ OMEGA ?= omega
 CATHEDRAL ?= ../Cathedral
 NETWORK := $(CURDIR)
 SAMPLE := examples/cathedral
-PACKAGE := source/distribution/lab/network/Network/examples/cathedral
+GUEST ?= cathedral
+ifeq ($(GUEST),chromatic)
+CHROMATIC_REV := 7ac471bea50a08e12631ebc7dc66afb68a756626250dd72df65a624a455e0213
+else ifneq ($(GUEST),cathedral)
+$(error Expected GUEST=cathedral or GUEST=chromatic)
+endif
+PACKAGE := source/distribution/lab/network/Network/examples/$(GUEST)
 
 define stage_archive
 	git -C "$$tmp" init -q
@@ -55,12 +61,26 @@ stage:
 	    test "$$(realpath -- "$$path")" = "$$root/$$path"
 	    git show "HEAD:$$path" | cmp - "$$path"
 	done
-	for d in core/internet protocols/{ethernet,arp,ipv4,ipv6,icmp,udp,tcp,dhcp,ndp,dns,http} clients/{dhcp,dns} stack/endpoints/tcp_window stack/{configuration,neighbor,pmtu,routing,transport,sockets} integrations/cathedral examples/cathedral; do
+	if test "$(GUEST)" = chromatic; then
+	    test "$$(git -C "$$NETWORK/../Chromatic" rev-parse HEAD)" = "$(CHROMATIC_REV)" || {
+	        echo "Use the sibling Chromatic revision $(CHROMATIC_REV)" >&2
+	        exit 1
+	    }
+	fi
+	for d in core/internet protocols/{ethernet,arp,ipv4,ipv6,icmp,udp,tcp,dhcp,ndp,dns,http} clients/{dhcp,dns} stack/endpoints/tcp_window stack/{configuration,neighbor,pmtu,routing,transport,sockets} integrations/cathedral examples/cathedral examples/cathedral/service; do
 	    mkdir -p "$$stage/$$d"
 	    cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
 	done
-	cp "$$NETWORK/examples/cathedral/link.json" "$$stage/examples/cathedral/"
-	sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{examples,integrations}/cathedral/build.omg
+	sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{examples/cathedral,examples/cathedral/service,integrations/cathedral}/build.omg
+	if test "$(GUEST)" = chromatic; then
+	    mkdir -p "$$stage/Chromatic" "$$stage/examples/chromatic/navigation"
+	    git -C "$$NETWORK/../Chromatic" archive "$(CHROMATIC_REV)" -- source | tar -xC "$$stage/Chromatic"
+	    cp "$$NETWORK/examples/chromatic/"*.omg "$$stage/examples/chromatic/"
+	    cp "$$NETWORK/examples/chromatic/navigation/"*.omg "$$stage/examples/chromatic/navigation/"
+	    sed -i -e 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' \
+	        -e 's|\.\./\.\./\.\./Chromatic/source|../../Chromatic/source|g' "$$stage/examples/chromatic"/{build,navigation/build}.omg
+	fi
+	cp "$$NETWORK/examples/cathedral/link.json" "$$stage/examples/$(GUEST)/"
 
 replay:
 	@inspect=build/inspect/inspect

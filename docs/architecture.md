@@ -11,7 +11,7 @@ records the design discussion before implementation.
 | A page needs stylesheets | [Admit the group](../hosted/navigation/group.omg) | [Start the provider](../hosted/navigation/provider_group.omg), [check independent outcomes](../tests/resources/main.omg) |
 | A client selects HTTP/3 | [Bind the peer and profile](../hosted/http3_browser/session.omg) | [QUIC provider](../hosted/http3/), [independent server](../tests/http3_browser/) |
 | An app opens a socket on a shared link | [Check ownership](../stack/sockets/service.omg) | [Poll or deliver a frame](../stack/sockets/driver.omg), [compare with Linux](../tests/tcp_linux/sockets.md) |
-| A Cathedral app sends a request | [Guest program](../examples/cathedral/) | [Broker](../examples/cathedral/broker.omg), [frame adapter](../integrations/cathedral/adapter.omg), [recorded exchange](../tests/cathedral_http/) |
+| A Cathedral app sends a request | [Guest program](../examples/cathedral/) | [Broker](../examples/cathedral/service/broker.omg), [frame adapter](../integrations/cathedral/adapter.omg), [recorded exchange](../tests/cathedral_http/) |
 | A recording arrives in pieces | [Refill a bounded window](../tools/inspect/input.omg) | [Read a record](../analysis/capture/), [interpret its frame](../analysis/packet/inspect.omg), [compare with TShark](../tests/differential/) |
 | A user requests live capture | [Check arguments](../tools/capture/policy.omg) | [Open libpcap](../tools/capture/linux.omg), [test inside a disconnected guest](../tests/guest/) |
 
