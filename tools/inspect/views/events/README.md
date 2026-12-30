@@ -17,6 +17,11 @@ formats. See [mixed queries](../../guides/timeline.md#filter-application-events)
 
 [plans.omg](plans.omg) sizes the scan table and allocates only the selected
 exchange plan before entering [stream.omg](stream.omg).
+When `--reassemble` is present, [datagrams.omg](datagrams.omg) submits
+the completed IP packet at the final fragment's capture position. The
+[TCP queue](delivery.omg) also remembers contributors to a queued segment.
+For whole-flow export, [fragment_flows.omg](fragment_flows.omg) resolves
+the preceding physical fragments to the completion's conversation slot.
 The reader allocates separate pages for reporting state and the
 [conversation index](../../../../analysis/conversations/listing.omg).
 When `--flows` increases the global index beyond 4,096 slots or the

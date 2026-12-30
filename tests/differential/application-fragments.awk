@@ -30,7 +30,7 @@ function datagram(    question) {
     return checked(17,0,be16(52000) be16(53) be16(8 + length(question)),question)
 }
 
-function part(protocol,reverse,identity,payload,offset,size,    more,bytes,header,flags,extension,source,destination) {
+function part(protocol,reverse,identity,payload,offset,size,    more,bytes,header,flags,extension,source,destination,record,copy_number) {
     more = offset + size < length(payload)
     bytes = substr(payload,offset + 1,size)
     if (family == 4) {
@@ -49,12 +49,30 @@ function part(protocol,reverse,identity,payload,offset,size,    more,bytes,heade
         destination = be32(0) be16(reverse ? 1 : 2)
         bytes = destination source be16(33024) be16(tag) be16(family == 4 ? 2048 : 34525) bytes
     }
-    printf "%s", le32(1700000000) le32(++packet) le32(length(bytes)) le32(length(bytes)) bytes
+    record = le32(1700000000) le32(++packet) le32(length(bytes)) le32(length(bytes)) bytes
+    printf "%s", record
+    if (scenario == "repeat" && packet == 1)
+        for (copy_number = 0; copy_number < repeats; copy_number++) printf "%s", record
 }
 
 BEGIN {
     for (value = 0; value < 256; value++) values[octet(value)] = value
     dns = datagram()
+    if (scenario == "repeat") {
+        part(17,0,15,dns,0,16)
+        part(17,0,15,dns,16,32)
+        exit
+    }
+    if (scenario == "duplicates") {
+        part(17,0,15,dns,0,16)
+        part(17,0,15,dns,16,32)
+        # Repeat the identity after completion, then repeat a physical
+        # fragment while this new datagram is still open.
+        part(17,0,15,dns,16,32)
+        part(17,0,15,dns,16,32)
+        part(17,0,15,dns,0,16)
+        exit
+    }
     if (scenario == "overlap") {
         part(17,0,20,dns,0,24)
         part(17,0,20,dns,16,32)

@@ -172,10 +172,11 @@ deliberately keeps those observation domains separate.
 Use `--reassemble` on text reports under `--decode`, `--timeline` or `--tcp`
 to submit completed IPv4 and IPv6 datagrams to the same decoders as
 ordinary packets. Put it after the projection or aggregate and before
-`--reorder`, `--decoders`, `--flows` and `--where`. Binary captures, objects
-and follow modes require their own original byte ranges and reject this
-option. Standalone [fragment reassembly](#fragment-reassembly) still
-provides each source span and outcome.
+`--reorder`, `--decoders`, `--flows` and `--where`. To keep the original
+records use [whole-flow capture](captures.md#save-every-fragment-in-a-selected-flow).
+Other binary exports, objects and follow modes reject this option.
+Standalone [fragment reassembly](#fragment-reassembly) still provides each
+source span and outcome.
 
 After `make inspect`, generate the [mixed TCP and UDP fixtures](../../../tests/differential/application-fragments.awk)
 and compare both address families against TShark.

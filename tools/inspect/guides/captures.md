@@ -489,6 +489,42 @@ EOF during replay fails with code 18 and may leave a verified prefix.
 Checks cover the bytes observed on the two scans. They do not lock the
 file or detect changes made after a window was verified.
 
+## Save every fragment in a selected flow
+
+To preserve the original wire evidence behind [reassembled events](packets.md#decode-applications-on-fragmented-ip),
+combine `--capture-flows` with `--reassemble`. This works with
+`--decode`, `--timeline` and `--tcp`. **The resulting capture is sensitive.**
+It includes full payloads, retransmissions, headers and unrelated messages
+on the same conversation. Check the exit code before using the file.
+
+```sh
+make -f tests/differential/Makefile fragment-flows
+trace=build/differential/application-fragments/mixed-6
+build/inspect/inspect "$trace" --timeline web:38080,dns:53 \
+  --capture-flows --reassemble --reorder \
+  --where 'web.request && frame.number=8' >build/fragmented-http.pcap
+```
+
+The single matching GET selects eight TCP frames, including the earlier
+fragments of both split TCP segments, the response fragments and the
+opening handshake. DNS at 3 and 7 stays out. The output retains the
+physical frames in input order, including any accepted duplicate IPv4
+fragments. Packet and stream numbers used for selection belong to the
+original capture. A reader of the subset will assign its own numbers.
+Capture metadata follows the usual name-table policy.
+
+The first scan keeps one four-byte entry per **physical fragment** to
+recover its conversation once the datagram completes. It reserves 4 MiB
+of virtual address space in the selection plan and touches entries as
+needed. Up to 1,048,576 fragments across all sections can be retained.
+Text reports do not require this history. Any rejected, expired or
+unfinished datagram in the capture prevents export with exit 9, even
+if a missing transport header could have belonged to another service.
+Budget exhaustion gives exit 4. Both failures occur before a header
+is written. Checked replay still detects changed input with exit 18.
+Run `make -f tests/differential/Makefile fragment-flow-scale` to test
+the exact limit and a one-fragment overflow.
+
 ## Save direct TCP references
 
 Use `--tcp --capture-exchanges` or `--decode tcp PORT --capture-exchanges`

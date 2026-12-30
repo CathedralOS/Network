@@ -48,7 +48,7 @@ application-fragments:
 	result=0; timeout 10 $(INSPECT) tools/inspect/fixtures/fragments.pcapng --timeline dns:53 --reassemble --where 'frame.number=99' \
 	  >$(APP_FRAG)/sections 2>$(APP_FRAG)/error || result=$$?; test $$result = 9
 	jq -es 'length==1 and .[0].ip_reassembled==3 and .[0].ip_duplicates==1 and .[0].ip_expired==1 and .[0].ip_pending==3 and .[0].ip_first_gap==2' $(APP_FRAG)/sections
-	for request in '--decode http 38080 --capture' '--decode http 38080 --capture-exchanges' '--timeline web:38080 --capture-flows' '--tcp --protobuf' '--tcp --reassemble'; do \
+	for request in '--decode http 38080 --capture' '--decode http 38080 --capture-exchanges' '--tcp --protobuf' '--tcp --reassemble'; do \
 	  result=0; timeout 10 $(INSPECT) $(APP_FRAG)/mixed-4 $$request --reassemble --where 'frame.number=8' >$(APP_FRAG)/refused 2>$(APP_FRAG)/error || result=$$?; \
 	  test $$result = 2; test ! -s $(APP_FRAG)/refused; \
 	done
