@@ -102,11 +102,11 @@ stage:
 	if test -n "$(filter concurrent sharing listening streams resources,$(GUEST))"; then
 	    if test "$(GUEST)" = streams || test "$(GUEST)" = resources; then
 	        if test "$(GUEST)" = resources; then
-	            for dependency in protocols/url clients/http integrations/cathedral/http; do
+	            for dependency in protocols/url clients/http integrations/cathedral/http examples/resources/service; do
 	                mkdir -p "$$stage/$$dependency"
 	                cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
 	            done
-	            sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage/integrations/cathedral/http/build.omg"
+	            sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{integrations/cathedral/http,examples/resources/service}/build.omg
 	        fi
 	        dependency=integrations/cathedral/streams
 	        mkdir -p "$$stage/$$dependency"

@@ -1,6 +1,6 @@
 # Waiting between guest network turns
 
-The [HTTP provider](provider.omg) asks the kernel to wake it for an
+The [HTTP provider](service/provider.omg) asks the kernel to wake it for an
 application request or at the next clock tick. The [wait policy](../cathedral/service/idle.omg)
 also lets DHCP, address probes and DNS give up the CPU between polls.
 The guest uses its existing clock and channel rights. Other profiles
@@ -75,7 +75,7 @@ sample one of the same fixture's live captures.
 ## Clocks and checks
 
 CPU and elapsed columns in [the results](timing.tsv) use the
-[provider's guest clock](costs.omg), including address acquisition.
+[provider's guest clock](service/costs.omg), including address acquisition.
 The TCP columns use QEMU capture timestamps, which have their own
 time base. All durations except `max_ticks` are microseconds. The kernel
 [calibrates](https://github.com/CathedralOS/Cathedral/blob/cca8bf49a568db15db102940f8e359f5017e2a3a/source/kernel/boot/uefi/runtime/interrupts/timer.omg#L457)
