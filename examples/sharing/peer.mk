@@ -100,6 +100,13 @@ verify:
 	fields() {
 	    timeout 10 tshark -r "$$capture" -o ip.check_checksum:TRUE -o udp.check_checksum:TRUE -o tcp.check_checksum:TRUE -Y "$$1" -Tfields -e "$$2" </dev/null
 	}
+	if test -s site/feed.sse; then
+	    timeout 10 tshark -r "$$capture" -o http.desegment_body:FALSE -d tcp.port==18181,http \
+	        -Y 'http.response && tcp.dstport == 41812' -Tfields -e http.content_type -e http.content_length </dev/null >media.tsv
+	    media=text/event-stream
+	    if test "$$MODE" = ambiguous; then media+=,text/plain; fi
+	    printf '%s\t%s\n' "$$media" "$$(wc -c <site/feed.sse)" | cmp - media.tsv
+	fi
 	fields '(ip && !(ip.checksum.status == 1)) || (tcp && !(tcp.checksum.status == 1)) || (udp && !(udp.checksum.status == 1))' frame.number >invalid.tsv
 	test ! -s invalid.tsv
 	fields 'tcp.flags.syn == 1 && tcp.flags.ack == 0' tcp.srcport | sort -u >sources.tsv
@@ -109,6 +116,8 @@ verify:
 	if test "$$interrupted" = 1; then
 	    printf '41812\n' | cmp - reset.tsv
 	    fields 'tcp.srcport == 41812 && tcp.flags.reset == 1 && tcp.flags.ack == 1 && tcp.len == 0' frame.number >fast-stop.tsv
+	    fields 'tcp.srcport == 41812 && tcp.flags.reset == 1' tcp.seq >fast-seq.tsv
+	    printf '133\n' | cmp - fast-seq.tsv
 	    fields 'tcp.srcport == 41812 && tcp.flags.reset == 1' tcp.ack >fast-ack.tsv
 	    if test "$$MODE" = pressure; then printf '577\n'; else printf '385\n'; fi | cmp - fast-ack.tsv
 	else
