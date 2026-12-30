@@ -91,6 +91,12 @@ Run `make check-clients/cache` for native/Psi comparisons.
 
 ## Extracted data with its own lifetime
 
+For a caller that parsed the response and checked every Vary selector,
+`cache.remaining` computes the seconds remaining for that selected
+representation. Supply sent and received UTC seconds and a lifetime cap.
+The cap also serves as fallback when neither max-age nor Expires appears.
+Require explicit freshness first if the application forbids a fallback.
+
 For a separate private data cache, `cache.private_lifetime` caps the
 data's TTL by HTTP max-age or Expires and deducts the corrected response
 age. Call it with complete response fields and send and receipt times
