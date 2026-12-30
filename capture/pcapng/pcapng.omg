@@ -1,0 +1,186 @@
+use {network_pcap}/fields.omg as f;
+use {network_pcap}/record.omg as rec;
+use blocks.omg as b;
+use options.omg as opt;
+
+public data Interface [copy] {
+    link_type: u64;
+    snaplen: u64;
+    resolution: u64;
+    offset_seconds: i64;
+}
+
+public data Reader {
+    position: u64;
+    little: bool8;
+    section: u64;
+    section_end: u64;
+    interfaces: [Interface; 32];
+    count: u64;
+}
+
+public machine read(
+    reader: @mutable Reader,
+    bytes: @[u8]
+) -> |rec|::Record {
+    let pos: u64 = reader.position;
+    transition {
+        pos == bytes.length && pos != 0 && (reader.section_end == 0 || pos == reader.section_end) -> |rec|::result_for(|rec|::Status::End),
+        _ -> next_block(reader, bytes, pos)
+    }
+}
+
+machine next_block(
+    reader: @mutable Reader,
+    bytes: @[u8],
+    pos: u64
+) -> |rec|::Record {
+    mutable block: |b|::Block;
+    let ok: |rec|::Status = |b|::inspect(@mutable block, bytes, pos, reader.little);
+    let outcome: |rec|::Record = match {
+        ok != |rec|::Status::Metadata -> |rec|::result_for(ok),
+        block.kind == |b|::HEADER && reader.section_end != 0 && pos != reader.section_end -> |rec|::result_for(|rec|::Status::Invalid),
+        block.kind == |b|::HEADER -> section_header(reader, bytes, block),
+        reader.section_end != 0 && block.end > reader.section_end -> |rec|::result_for(|rec|::Status::Invalid),
+        block.kind == |b|::INTERFACE -> describe(reader, bytes, block),
+        block.kind == |b|::ENHANCED || block.kind == |b|::SIMPLE -> packet(reader, bytes, block),
+        block.kind == 2 -> |rec|::result_for(|rec|::Status::Unsupported),
+        _ -> {
+            reader.position = block.end;
+            |rec|::result_for(|rec|::Status::Metadata)
+        }
+    };
+    outcome
+}
+
+machine section_header(
+    reader: @mutable Reader,
+    bytes: @[u8],
+    block: |b|::Block
+) -> |rec|::Record {
+    let major: u64 = |f|::half(bytes, block.start +| 12, block.little);
+    let minor: u64 = |f|::half(bytes, block.start +| 14, block.little);
+    let size: u64 = |b|::double_word(bytes, block.start +| 16, block.little);
+    let unknown: bool8 = size == 0xffffffffffffffff;
+    mutable ignored: |opt|::Timing;
+    let options: |rec|::Status = |opt|::scan(bytes, block, block.start +| 24, @mutable ignored);
+    let outcome: |rec|::Record = match {
+        major != 1 || minor != 0 -> |rec|::result_for(|rec|::Status::Unsupported),
+        !unknown && ((size & 3) != 0 || size > 0x7fffffffffffffff || size > 0xffffffffffffffff - block.end) -> |rec|::result_for(|rec|::Status::Invalid),
+        options != |rec|::Status::Metadata -> |rec|::result_for(options),
+        _ -> {
+            reader.section = match block.start == 0 {
+                true -> 0,
+                false -> reader.section +| 1
+            };
+            reader.section_end = match unknown {
+                true -> 0,
+                false -> block.end +| size
+            };
+            reader.little = block.little;
+            reader.position = block.end;
+            reader.count = 0;
+            |rec|::result_for(|rec|::Status::Metadata)
+        }
+    };
+    outcome
+}
+
+machine describe(
+    reader: @mutable Reader,
+    bytes: @[u8],
+    block: |b|::Block
+) -> |rec|::Record {
+    mutable time: |opt|::Timing;
+    let options: |rec|::Status = |opt|::scan(bytes, block, block.start +| 16, @mutable time);
+    let index: u64 = reader.count;
+    let outcome: |rec|::Record = match {
+        options != |rec|::Status::Metadata -> |rec|::result_for(options),
+        index >= 32 -> |rec|::result_for(|rec|::Status::Limit),
+        _ -> {
+            reader.interfaces[index] = Interface {
+                link_type: |f|::half(bytes, block.start +| 8, block.little),
+                snaplen: |f|::word(bytes, block.start +| 12, block.little),
+                resolution: time.resolution,
+                offset_seconds: time.seconds
+            };
+            reader.position = block.end;
+            reader.count = index + 1;
+            |rec|::result_for(|rec|::Status::Metadata)
+        }
+    };
+    outcome
+}
+
+machine packet(
+    reader: @mutable Reader,
+    bytes: @[u8],
+    block: |b|::Block
+) -> |rec|::Record {
+    let enhanced: bool8 = block.kind == |b|::ENHANCED;
+    let id: u64 = match enhanced {
+        true -> |f|::word(bytes, block.start +| 8, block.little),
+        false -> 0
+    };
+    transition {
+        id >= reader.count || id >= 32 -> |rec|::result_for(|rec|::Status::Invalid),
+        _ -> decode(reader, bytes, block, id, enhanced)
+    }
+}
+
+machine decode(
+    reader: @mutable Reader,
+    bytes: @[u8],
+    block: |b|::Block,
+    id: u64,
+    enhanced: bool8
+) -> |rec|::Record
+    requires id < 32
+{
+    let iface: Interface = reader.interfaces[id];
+    let start: u64 = match enhanced {
+        true -> block.start +| 28,
+        false -> block.start +| 12
+    };
+    let original: u64 = |f|::word(bytes, start -| 4, block.little);
+    let captured: u64 = match {
+        enhanced -> |f|::word(bytes, start -| 8, block.little),
+        iface.snaplen != 0 && original > iface.snaplen -> iface.snaplen,
+        _ -> original
+    };
+    let padded: u64 = |b|::padded(captured);
+    let high: u64 = |f|::word(bytes, block.start +| 12, block.little);
+    let low: u64 = |f|::word(bytes, block.start +| 16, block.little);
+    let ticks: u64 = match enhanced {
+        true -> high * 4294967296 + low,
+        false -> 0
+    };
+    let next_pos: u64 = start +| padded;
+    mutable ignored: |opt|::Timing;
+    let ok: |rec|::Status = match {
+        captured > original || (iface.snaplen != 0 && captured > iface.snaplen) -> |rec|::Status::Invalid,
+        start > block.trailer || padded > block.trailer - start -> |rec|::Status::Invalid,
+        !enhanced && next_pos != block.trailer -> |rec|::Status::Invalid,
+        _ -> |opt|::scan(bytes, block, next_pos, @mutable ignored)
+    };
+    let outcome: |rec|::Record = match {
+        ok != |rec|::Status::Metadata -> |rec|::result_for(ok),
+        _ -> {
+            reader.position = block.end;
+            |rec|::Record {
+                status: |rec|::Status::Packet,
+                offset: start,
+                captured: captured,
+                original: original,
+                link_type: iface.link_type,
+                section: reader.section,
+                interface_id: id,
+                timestamp: ticks,
+                resolution: iface.resolution,
+                offset_seconds: iface.offset_seconds,
+                has_time: enhanced
+            }
+        }
+    };
+    outcome
+}
