@@ -36,3 +36,14 @@ before using any advertisement. This parser does not authorize a route.
 
 Tests use Scapy 2.6.1 ICMPv6ND_RS and ICMPv6ND_RA vectors, including
 checksum-valid malformed options. See RFC 4861 sections 4.1, 4.2 and 6.1.
+
+## Structural observations
+
+[fields.omg](fields.omg) reads a slice beginning at the ICMPv6 type byte.
+`read` reports the fixed header size for types 133–136 and whether those
+bytes are complete. `option` reads one option at a supplied offset. Its
+`units` are eight-byte words and `length` is bytes. Only a complete option
+of the correct type and size supplies a MAC, MTU or prefix. Check bounds
+and impose an option budget while iterating. Both endpoint readers use
+these routines before applying their validation rules. For passive capture
+use [packet evidence](../../analysis/packet/) with the full frame.

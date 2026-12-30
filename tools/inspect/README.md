@@ -618,3 +618,14 @@ summaries, raw extraction and HTTP objects with a 6144 KiB stack. Run
 `make -f benchmarks/capture/Makefile check` for the full-table case on
 the same stack budget. This checks those fixtures and the tested native
 build. Other targets, compiler versions or deeper callers may need more.
+
+## IPv6 neighbor discovery
+
+```sh
+build/inspect/inspect tests/differential/ndp.pcap --tree --where 'ndp && ndp.target=fe80::2'
+build/inspect/inspect tests/differential/ndp.pcap --tsv ndp.mtu,ndp.prefix.valid --where 'ndp.prefix=2001:db8::/32 && ndp.prefix.autonomous=true'
+```
+
+[Neighbor and router discovery](../../analysis/packet/) retain ICMPv6
+checksum status and include repeated options in wire order. Presence
+alone confers no trust in an advertisement.

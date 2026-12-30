@@ -34,18 +34,19 @@ compare:
 	cp $(SRC)/dns-answers.pcap $(D)/dns-answers.pcap
 	cp $(SRC)/ntp.pcap $(D)/ntp.pcap
 	cp $(SRC)/stun.pcap $(D)/stun.pcap
+	cp $(SRC)/ndp.pcap $(D)/ndp.pcap
 	cp tools/inspect/fixtures/export.pcap $(D)/export.pcap
 	cp $(SRC)/links.pcapng $(D)/links.pcapng
 	for name in dns mixed; do timeout 10 $(EDITCAP) -F pcapng $(D)/$$name.pcap $(D)/$$name.pcapng; done
 	timeout 10 $(EDITCAP) -F pcapng -s 42 $(D)/dns.pcap $(D)/short.pcapng
 	timeout 10 $(EDITCAP) -F pcapng -r -s 62 $(D)/mixed.pcap $(D)/tcp-short.pcapng 2
-	for name in dns.pcap dns.pcapng short.pcapng mixed.pcap mixed.pcapng tcp-short.pcapng tcp.pcap links.pcapng tcp-options.pcap ipv6-options.pcap dns-answers.pcap ntp.pcap stun.pcap; do \
+	for name in dns.pcap dns.pcapng short.pcapng mixed.pcap mixed.pcapng tcp-short.pcapng tcp.pcap links.pcapng tcp-options.pcap ipv6-options.pcap dns-answers.pcap ntp.pcap stun.pcap ndp.pcap; do \
 	  capture=$(D)/$$name; \
 	  timeout 10 $(TSHARK) -n -r "$$capture" $(CHECKSUMS) -T json $(addprefix -e ,$(FIELDS)) >"$$capture.tshark"; \
 	  timeout 10 $(INSPECT) "$$capture" >"$$capture.jsonl"; \
 	  jq -Sc --rawfile schema $(SRC)/fields.tsv -f $(SRC)/reference.jq "$$capture.tshark" >"$$capture.reference"; \
 	  jq -Scf $(SRC)/observed.jq "$$capture.jsonl" >"$$capture.actual"; \
-	  case $$name in stun.pcap) n=4;; ipv6-options.pcap) n=3;; links.*) n=6;; mixed.*) n=15;; tcp-short.*) n=1;; tcp.pcap) n=5;; *) n=2;; esac; \
+	  case $$name in stun.pcap|ndp.pcap) n=4;; ipv6-options.pcap) n=3;; links.*) n=6;; mixed.*) n=15;; tcp-short.*) n=1;; tcp.pcap) n=5;; *) n=2;; esac; \
 	  test "$$(wc -l <"$$capture.actual")" = "$$n"; \
 	  diff -u "$$capture.reference" "$$capture.actual"; \
 	  timeout 10 $(TSHARK) -n -r "$$capture" -T jsonraw --no-duplicate-keys >"$$capture.raw"; \
@@ -79,7 +80,7 @@ compare:
 	test "$$(wc -l <$(D)/truncated.reference.tsv)" = 2
 	jq -e '.status == "short"' $(D)/tcp-short.pcapng.jsonl
 	cut -f1 $(SRC)/fields.tsv | LC_ALL=C sort >$(D)/expected-names
-	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual $(D)/tcp-options.pcap.actual $(D)/ipv6-options.pcap.actual $(D)/dns-answers.pcap.actual $(D)/ntp.pcap.actual $(D)/stun.pcap.actual | LC_ALL=C sort -u >$(D)/observed-names
+	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual $(D)/tcp-options.pcap.actual $(D)/ipv6-options.pcap.actual $(D)/dns-answers.pcap.actual $(D)/ntp.pcap.actual $(D)/stun.pcap.actual $(D)/ndp.pcap.actual | LC_ALL=C sort -u >$(D)/observed-names
 	diff -u $(D)/expected-names $(D)/observed-names
 	for name in dns.pcap dns.pcapng stun.pcap tcp.pcap export.pcap; do \
 	  capture=$(D)/$$name; \
@@ -187,3 +188,7 @@ compare:
 	timeout 10 $(INSPECT) $(D)/stun.pcap --tsv stun.mapped.port --where 'stun && (stun.mapped.ipv4=192.0.2.0/24 || stun.mapped.ipv6=2001:db8::/32)' >$(D)/stun.actual.tsv
 	tail -n +2 $(D)/stun.actual.tsv | diff -u $(D)/stun.reference.tsv -
 	test "$$(wc -l <$(D)/stun.reference.tsv)" = 2
+	timeout 10 $(TSHARK) -n -r $(D)/ndp.pcap -Y '(icmpv6.opt.prefix == 2001:db8::/32 && icmpv6.opt.prefix.flag.a==1) || (icmpv6.nd.na.target_address == fe80::2 && icmpv6.opt.target_linkaddr == 02:00:00:00:00:02)' -T fields -e frame.number -e icmpv6.type -e icmpv6.opt.type >$(D)/ndp.reference.tsv
+	timeout 10 $(INSPECT) $(D)/ndp.pcap --tsv icmp.type,ndp.option.type --where 'ndp && ((ndp.prefix=2001:db8::/32 && ndp.prefix.autonomous=true) || (ndp.target=fe80::2 && ndp.target_mac=02:00:00:00:00:02))' >$(D)/ndp.actual.tsv
+	tail -n +2 $(D)/ndp.actual.tsv | diff -u $(D)/ndp.reference.tsv -
+	test "$$(wc -l <$(D)/ndp.reference.tsv)" = 2
