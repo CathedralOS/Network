@@ -1,0 +1,142 @@
+// Frame one HTTP/1.1 message from successive ordered segments. Keep the
+// opening headers for later field extraction and one unfinished chunk
+// boundary. Message spans are offsets in the complete wire sequence.
+use wire.omg;
+use window.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Framing {
+    bytes: [u8; |window|::LINE_CAPACITY];
+}
+
+// Start with a new Stream and two retained buffers. Supply only new
+// bytes, including FIN with an empty slice when needed. After OK,
+// message.consumed is the exact end even if another message follows.
+public machine feed(
+    stream: @mutable |wire|::Stream,
+    opening: @mutable [u8],
+    framing: @mutable Framing,
+    bytes: @[u8],
+    eof: bool8
+) -> u8 {
+    let previous: u64 = stream.previous;
+    let result: u8 = match {
+        stream.status != 0 && stream.status != |wire|::SHORT -> stream.status,
+        stream.headers_only -> |wire|::INVALID,
+        previous +| bytes.length > |wire|::VERIFIED_LIMIT -> |wire|::LIMIT,
+        stream.message.header_length != 0 -> body(stream, framing, bytes, eof),
+        _ -> prefix(stream, opening, framing, bytes, eof)
+    };
+    stream.status = result;
+    result
+}
+
+machine prefix(
+    stream: @mutable |wire|::Stream,
+    opening: @mutable [u8],
+    framing: @mutable Framing,
+    bytes: @[u8],
+    eof: bool8
+) -> u8 {
+    let previous: u64 = stream.previous;
+    let space: u64 = opening.length -| previous;
+    let count: u64 = match bytes.length < space {
+        true -> bytes.length,
+        false -> space
+    };
+    let end: u64 = previous +| count;
+    let outcome: u8 = match {
+        previous > opening.length || count > bytes.length || end > opening.length -> |wire|::LIMIT,
+        !|slice|::copy_bytes_range(bytes, opening, 0, previous, count) -> |wire|::INVALID,
+        _ -> {
+            let status: u8 = |wire|::ordered_step(stream, 0, @opening[..end], eof && count == bytes.length);
+            let cursor: u64 = |wire|::framing_offset(stream);
+            match {
+                status != |wire|::SHORT -> status,
+                stream.message.header_length == 0 && end >= opening.length -> |wire|::LIMIT,
+                stream.message.header_length == 0 -> status,
+                stream.message.chunked && cursor < end && !|slice|::copy_bytes_range(@opening[..end], @mutable framing.bytes[..], cursor, 0, end - cursor) ->
+                    |wire|::LIMIT,
+                count < bytes.length -> body(stream, framing, @bytes[count..], eof),
+                _ -> status
+            }
+        }
+    };
+    outcome
+}
+
+machine body(
+    stream: @mutable |wire|::Stream,
+    framing: @mutable Framing,
+    bytes: @[u8],
+    eof: bool8
+) -> u8 {
+    let previous: u64 = stream.previous;
+    let cursor: u64 = |wire|::framing_offset(stream);
+    let status: u8 = match {
+        !stream.message.chunked -> |wire|::ordered_step(stream, previous, bytes, eof),
+        cursor >= previous -> fresh(stream, framing, bytes, previous, eof),
+        _ -> {
+            // Complete the prior line or CRLF first. Once complete,
+            // the next framing offset lies in this segment or later.
+            let used: u64 = previous - cursor;
+            let room: u64 = |window|::LINE_CAPACITY -| used;
+            let count: u64 = match bytes.length < room {
+                true -> bytes.length,
+                false -> room
+            };
+            let end: u64 = used +| count;
+            let result: u8 = match {
+                end > |window|::LINE_CAPACITY -> |wire|::LIMIT,
+                !|slice|::copy_bytes_range(bytes, @mutable framing.bytes[..], 0, used, count) -> |wire|::INVALID,
+                _ -> |wire|::ordered_step(stream, cursor, @framing.bytes[..end], eof && count == bytes.length)
+            };
+            let next: u64 = |wire|::framing_offset(stream);
+            match {
+                result != |wire|::SHORT -> result,
+                next < previous && (next != cursor || count < bytes.length) -> |wire|::LIMIT,
+                next < previous -> result,
+                _ -> fresh(stream, framing, bytes, previous, eof)
+            }
+        }
+    };
+    status
+}
+
+// Process a complete segment suffix directly. A pending chunk can
+// extend beyond this segment. The parser must still see the CRLF at
+// the first framing offset in a later segment.
+machine fresh(
+    stream: @mutable |wire|::Stream,
+    framing: @mutable Framing,
+    bytes: @[u8],
+    previous: u64,
+    eof: bool8
+) -> u8 {
+    let cursor: u64 = |wire|::framing_offset(stream);
+    let start: u64 = cursor -| previous;
+    let extent: u64 = previous +| bytes.length;
+    let status: u8 = match {
+        cursor < previous -> |wire|::INVALID,
+        start >= bytes.length -> {
+            stream.previous = extent;
+            match eof {
+                true -> |wire|::TRUNCATED,
+                false -> |wire|::SHORT
+            }
+        },
+        _ -> |wire|::ordered_step(stream, cursor, @bytes[start..], eof)
+    };
+    let next: u64 = |wire|::framing_offset(stream);
+    let saved: bool8 = status != |wire|::SHORT || next >= extent || (next >= previous && |slice|::copy_bytes_range(
+        bytes,
+        @mutable framing.bytes[..],
+        next - previous,
+        0,
+        extent - next
+    ));
+    transition {
+        !saved -> |wire|::LIMIT,
+        _ -> status
+    }
+}

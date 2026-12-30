@@ -20,6 +20,35 @@ validator is ineligible. The checks reject lists and `*`. They leave
 field cardinality, size limits and association with a particular
 representation to the caller.
 
+## Framing ordered segments
+
+Use [segments.omg](segments.omg) to count a large body, observe message
+boundaries and inspect the opening headers without keeping the body.
+For example, a packet observer can own these values per active message.
+
+```omega
+mutable stream: |wire|::Stream;
+mutable opening: [u8; 32768];
+mutable framing: |segments|::Framing;
+```
+
+Set the response context just as for `wire::feed`. Call
+`segments::feed(@mutable stream, @mutable opening[..], @mutable framing, bytes, eof)`
+with **only new bytes in order**. Pass an empty slice for a bare FIN.
+On `SHORT` keep all three values for the next segment. On `OK` the
+logical end of this message is `stream.message.consumed`. Subtract
+the value of `stream.previous` from **before** the call to find how
+many bytes of this segment belong to this message. Start a new parser
+for any remaining bytes. Other results are terminal.
+
+The opening, including the empty line, must fit the caller's buffer.
+Read only its first `header_length` bytes. Chunk and trailer offsets
+refer to the full logical message, potentially far outside that buffer.
+The caller must keep a separate copy to read those bytes. Framing adds
+8,194 bytes for a partial line or CRLF. It accepts an observed extent
+through 2,147,483,647 bytes and uses the same line, chunk and field
+limits as the [verified window reader](#reading-verified-windows).
+
 ## Streaming an entity as it arrives
 
 For a long-lived body, keep only the opening header and the current
@@ -112,7 +141,7 @@ applies to input.
 - RFC 9112 §§2–6. Strict CRLF, one space between start-line components, token method, visible request target, exactly one nonempty Host on requests, field-name syntax and trimmed optional whitespace. Status codes 100–599. Responses without other framing finish at EOF when a body is permitted.
 - RFC 9112 §7.1. Single chunked transfer coding with hexadecimal sizes, per-chunk CRLF, terminal zero chunk and optional syntactically checked trailers. Host and framing fields cannot be trailers.
 - Reject duplicate Content-Length, comma-separated lengths, repeated Transfer-Encoding, simultaneous length and transfer coding, forbidden framing on informational, 204 and successful CONNECT responses, line folding and whitespace before a colon. This profile deliberately refuses some inputs that a more permissive recipient might normalize.
-- Limit each line to 8192 bytes excluding CRLF, the combined field count including trailers to 64, the data chunk count to 64 and the declared or captured body to 1 MiB.
+- Limit each line to 8192 bytes excluding CRLF, the combined field count including trailers to 64, the data chunk count to 64 and the declared or captured body in the retained profile to 1 MiB.
 - Unsupported profiles include additional transfer codings and chunk extensions. This package does not validate full URI or authority grammar, route requests, interpret general field semantics, validate upgrade handshakes, decompress content or implement HTTP/2 and HTTP/3. The application must apply its own host and trailer policies.
 
 Run `omega build --compare-tests --build-dir build/http protocols/http/build.omg` at the repository root. Fixtures cover byte-at-a-time delivery, split CRLF, pipelines, ambiguous lengths, malformed fields, trailers, EOF and bodyless response contexts.
