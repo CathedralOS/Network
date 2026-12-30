@@ -7,6 +7,7 @@ use {network_neighbor}/frames.omg as neighbor;
 use {network_neighbor}/cache.omg;
 use {network_routing}/table.omg as rt;
 use {network_transport}/frame.omg;
+use {network_transport}/gateways.omg;
 use {network_transport}/routed.omg as route;
 use {omega}/language/core/collections/slice.omg;
 
@@ -924,4 +925,231 @@ machine revoked_time_wait()
     satisfies SocketTests::run
 {
     time_wait(true);
+}
+
+// Two owners share a single neighbor retry budget on each authorized hop.
+machine pair_router(
+    suffix: u8
+) -> |neighbor|::Link {
+    let address: |ip|::IP = |ip|::ipv6([254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, suffix]);
+    |neighbor|::Link {
+        scope: 7,
+        local: address,
+        mac: 0x020000000000 + (suffix as u64)
+    }
+}
+
+machine configure_pair(
+    service: @mutable |model|::Service,
+    enabled: bool8
+)
+    crashes? Trap
+{
+    let primary: |neighbor|::Link = pair_router(3);
+    let secondary: |neighbor|::Link = pair_router(4);
+    mutable route_entry: |rt|::Route = |rt|::Route {
+        id: 1,
+        scope: 7,
+        bits: 64,
+        prefix: |rt|::network(primary.local, 64),
+        kind: |rt|::Kind::OnLink,
+        mtu: 1500,
+        ..
+    };
+    check(|rt|::put(@mutable service.context.routes, route_entry, 0) in |rt|::Status::Added);
+    route_entry.id = 2;
+    route_entry.bits = 0;
+    route_entry.kind = |rt|::Kind::Gateway;
+    route_entry.prefix = |rt|::network(primary.local, 0);
+    route_entry.via = primary.local;
+    check(|rt|::put(@mutable service.context.routes, route_entry, 0) in |rt|::Status::Added);
+    route_entry.id = 3;
+    route_entry.metric = 1;
+    route_entry.via = secondary.local;
+    check(|rt|::put(@mutable service.context.routes, route_entry, 0) in |rt|::Status::Added);
+    mutable pair: |gateways|::Pair = |gateways|::Pair {
+        link: link(true, 1),
+        primary: |gateways|::Router { id: 2, address: primary.local, mac: primary.mac },
+        secondary: |gateways|::Router { id: 3, address: secondary.local, mac: secondary.mac },
+        hold_ms: 4999
+    };
+    check(!|route|::enable_failover(@mutable service.context, pair));
+    pair.hold_ms = 5000;
+    pair.secondary.mac = primary.mac;
+    check(!|route|::enable_failover(@mutable service.context, pair));
+    pair.secondary.mac = secondary.mac;
+    match enabled {
+        true -> {
+            check(|route|::enable_failover(@mutable service.context, pair));
+            check(!|route|::enable_failover(@mutable service.context, pair));
+        },
+        false -> {}
+    };
+    check(|api|::grant(service, 1, policy(1, 10), 0) in |model|::Status::OK);
+    check(|api|::grant(service, 2, policy(1, 10), 0) in |model|::Status::OK);
+}
+
+machine open_datagram(
+    service: @mutable |model|::Service,
+    owner: u64,
+    port: u16,
+    now: u64
+) -> |model|::Handle
+    crashes? Trap
+{
+    let handle: |model|::Handle = |api|::open(service, owner, |model|::Mode::Datagram, binding(true, false, port, 0), 0, now).handle;
+    check(handle.generation > 0 && |api|::write(service, owner, handle, "ping", now).count == 4);
+    handle
+}
+
+machine expect_probe(
+    service: @mutable |model|::Service,
+    packet: @mutable |frame|::Frame,
+    expected: u8,
+    now: u64
+)
+    crashes? Trap
+{
+    let event: |driver|::Event = |driver|::poll(service, packet, now);
+    check((event.status in |route|::Status::Resolve) && packet.size == 86 && packet.bytes[5] == expected);
+    check(event.deadline == now +| 1000);
+}
+
+machine shared_probes(
+    service: @mutable |model|::Service,
+    packet: @mutable |frame|::Frame
+)
+    crashes? Trap
+{
+    expect_probe(service, packet, 3, 0);
+    expect_probe(service, packet, 3, 1000);
+    expect_probe(service, packet, 3, 2000);
+    expect_probe(service, packet, 4, 3000);
+    check(service.context.gateways.switches == 1 && service.context.gateways.retry_at == 8000);
+}
+
+machine reply(
+    service: @mutable |model|::Service,
+    request: @|frame|::Frame,
+    responder: |neighbor|::Link,
+    now: u64
+) -> |route|::Status
+    crashes? Trap
+{
+    let answer: |neighbor|::Frame = |neighbor|::answer(responder, @request.bytes[..]);
+    mutable packet: |frame|::Frame;
+    check(answer.size > 0 && |slice|::copy_bytes_range(@answer.bytes[..], @mutable packet.bytes[..], 0, 0, answer.size));
+    packet.size = answer.size;
+    |driver|::input(service, 7, @packet, now, 30000).status
+}
+
+machine shared_backup()
+    satisfies SocketTests::run
+{
+    mutable service: |model|::Service;
+    configure_pair(@mutable service, true);
+    // A previous lookup on this same link must not let a silent
+    // secondary inherit an otherwise usable mapping after the switch.
+    let local: |neighbor|::Link = link(true, 1);
+    let prior: |neighbor|::Link = pair_router(4);
+    let lookup: |cache|::Action = |cache|::resolve(@mutable service.context.neighbors, local, prior.local, 0);
+    let known: |neighbor|::Frame = |neighbor|::answer(prior, @lookup.frame.bytes[..]);
+    check(|cache|::receive(@mutable service.context.neighbors, local, prior.local, @known.bytes[..], 0, 30000));
+    check(|cache|::usable(@service.context.neighbors, local, prior.local, 0) == prior.mac);
+    mutable packet: |frame|::Frame;
+    let first: |model|::Handle = open_datagram(@mutable service, 1, 8193, 0);
+    let second: |model|::Handle = open_datagram(@mutable service, 2, 8194, 0);
+    shared_probes(@mutable service, @mutable packet);
+    mutable wrong: |neighbor|::Link = pair_router(4);
+    wrong.mac = 0x020000000005;
+    check(reply(@mutable service, @packet, wrong, 3001) in |route|::Status::Discarded);
+    check(reply(@mutable service, @packet, pair_router(4), 3001) in |route|::Status::Confirmed);
+    check((|driver|::poll(@mutable service, @mutable packet, 3001).status in |route|::Status::Sent) && packet.bytes[5] == 4);
+    check((|driver|::poll(@mutable service, @mutable packet, 3001).status in |route|::Status::Sent) && packet.bytes[5] == 4);
+    check(|api|::write(@mutable service, 1, first, "ping", 7999).count == 4);
+    check((|driver|::poll(@mutable service, @mutable packet, 7999).status in |route|::Status::Sent) && packet.bytes[5] == 4);
+    check(|api|::write(@mutable service, 2, second, "ping", 8000).count == 4);
+    expect_probe(@mutable service, @mutable packet, 3, 8000);
+    check(reply(@mutable service, @packet, pair_router(3), 8001) in |route|::Status::Confirmed);
+    check((|driver|::poll(@mutable service, @mutable packet, 8001).status in |route|::Status::Sent) && packet.bytes[5] == 3);
+    check(service.active == 2 && service.failed == 0 && service.context.gateways.switches == 1);
+    check(|api|::revoke(@mutable service, 1) && |api|::revoke(@mutable service, 2));
+    check(|cache|::usable(@service.context.neighbors, link(true, 1), pair_router(3).local, 8002) == 0);
+    check(|cache|::usable(@service.context.neighbors, link(true, 1), pair_router(4).local, 8002) == 0);
+}
+
+machine exhausted_routers()
+    satisfies SocketTests::run
+{
+    mutable service: |model|::Service;
+    configure_pair(@mutable service, true);
+    mutable packet: |frame|::Frame;
+    let first: |model|::Handle = open_datagram(@mutable service, 1, 8193, 0);
+    let second: |model|::Handle = open_datagram(@mutable service, 2, 8194, 0);
+    shared_probes(@mutable service, @mutable packet);
+    expect_probe(@mutable service, @mutable packet, 4, 4000);
+    expect_probe(@mutable service, @mutable packet, 4, 5000);
+    check((|driver|::poll(@mutable service, @mutable packet, 6000).status in |route|::Status::Idle) && packet.size == 0);
+    check(service.active == 0 && service.failed == 2 && service.context.gateways.failures == 1);
+    check(|api|::ready(@mutable service, 1, first, 6000).status in |model|::Status::Unreachable);
+    check(|api|::ready(@mutable service, 2, second, 6000).status in |model|::Status::Unreachable);
+    check(|api|::pending(@mutable service, 1, 6000) == 0 && |api|::pending(@mutable service, 2, 6000) == 0);
+    _ = open_datagram(@mutable service, 1, 8195, 10999);
+    check((|driver|::poll(@mutable service, @mutable packet, 10999).status in |route|::Status::Idle) && packet.size == 0);
+    check(service.active == 0 && service.failed == 3 && service.context.gateways.failures == 1);
+    _ = open_datagram(@mutable service, 1, 8195, 11000);
+    expect_probe(@mutable service, @mutable packet, 3, 11000);
+}
+
+machine default_without_failover()
+    satisfies SocketTests::run
+{
+    mutable service: |model|::Service;
+    configure_pair(@mutable service, false);
+    mutable packet: |frame|::Frame;
+    let first: |model|::Handle = open_datagram(@mutable service, 1, 8193, 0);
+    expect_probe(@mutable service, @mutable packet, 3, 0);
+    expect_probe(@mutable service, @mutable packet, 3, 1000);
+    expect_probe(@mutable service, @mutable packet, 3, 2000);
+    check((|driver|::poll(@mutable service, @mutable packet, 3000).status in |route|::Status::Idle) && packet.size == 0);
+    check(|api|::ready(@mutable service, 1, first, 3000).status in |model|::Status::Unreachable);
+    check(service.active == 0 && service.failed == 1 && service.context.gateways.switches == 0);
+}
+
+machine alternate_route_changes()
+    satisfies SocketTests::run
+{
+    mutable service: |model|::Service;
+    configure_pair(@mutable service, true);
+    mutable packet: |frame|::Frame;
+    let socket: |model|::Handle = open_datagram(@mutable service, 1, 8193, 0);
+    expect_probe(@mutable service, @mutable packet, 3, 0);
+    expect_probe(@mutable service, @mutable packet, 3, 1000);
+    expect_probe(@mutable service, @mutable packet, 3, 2000);
+    let event: |driver|::Event = |driver|::poll(@mutable service, @mutable packet, 3000);
+    check((event.status in |route|::Status::Idle) && packet.size == 0 && event.deadline == 3001);
+    let target: |route|::Binding = binding(true, false, 8193, 0);
+    let chosen: |rt|::Decision = |route|::path(@service.context, target, 3000).route;
+    check(chosen.route_id == 3 && chosen.expires == 8000);
+    mutable another: |route|::Binding = target;
+    another.link = link(true, 5);
+    check(|route|::path(@service.context, another, 3000).route.route_id == 2);
+    mutable reused: |rt|::Route = |rt|::Route {
+        id: 3,
+        scope: 7,
+        prefix: |rt|::network(target.peer, 0),
+        kind: |rt|::Kind::Gateway,
+        via: pair_router(5).local,
+        metric: 1,
+        mtu: 1500,
+        ..
+    };
+    check(|rt|::put(@mutable service.context.routes, reused, 3000) in |rt|::Status::Updated);
+    check(|route|::path(@service.context, target, 3000).route.status in |rt|::Status::GatewayUnavailable);
+    reused.via = pair_router(4).local;
+    reused.expires = 3001;
+    check(|rt|::put(@mutable service.context.routes, reused, 3000) in |rt|::Status::Updated);
+    check(|route|::path(@service.context, target, 3000).route.expires == 3001);
+    check((|driver|::poll(@mutable service, @mutable packet, 3001).status in |route|::Status::Idle) && packet.size == 0);
+    check(|api|::ready(@mutable service, 1, socket, 3001).status in |model|::Status::Unreachable);
 }

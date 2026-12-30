@@ -66,6 +66,14 @@ handle generation protects local references only. Use fresh application
 transaction IDs and validate each reply. The provider must enforce its
 address policy and authenticate peers where needed.
 
+For two authorized default routers on one IPv6 link, optionally enable
+[failover](../transport/#two-ipv6-default-routers) on `service.context`
+before granting any owner access. Pending writes and listener priming
+share the same neighbor probe budget. Observe `Unreachable` after both
+routers fail and inspect the shared counters for the cause. The
+[portable tests](tests.omg) exercise two owners, wrong MAC refusal,
+expiry, return to the primary and shared terminal failure.
+
 ## Delay TCP reuse after forced teardown
 
 Choose once, before opening any socket. Call

@@ -16,6 +16,10 @@ rejection of an unexpected router MAC before the first send.
 See [TCP over two routers](handover.md) for one connection across IPv6
 route changes, a dropped data segment and a wrap in sequence numbers.
 
+See [silent router failure](silent.md) to drop neighbor probes and data
+without withdrawing either route. The same socket recovers on the
+secondary or reports failure if both are silent.
+
 See [the lease lab](leases.md) for DHCP renewal, gateway failover and expiry.
 
 See [the listener lab](listener.md) to run several Linux clients against
