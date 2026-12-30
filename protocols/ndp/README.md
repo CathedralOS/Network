@@ -21,3 +21,18 @@ The caller owns neighbor policy and duplicate address detection.
 Run `make check-protocols/ndp` to verify an independent advertisement,
 solicitation and duplicate probe checksums, malformed options, hop limit,
 short captures and capacity refusal.
+
+## Router discovery
+
+`router.omg` emits a 48-byte Router Solicitation to ff02::2 from the
+unspecified source. Its decoder accepts fixed-header Router Advertisements
+from link-local sources, validates checksum, hop limit 255 and code,
+and reports up to four prefix options, one Ethernet source address and
+one MTU within 32 options. It rejects fragments, malformed options and
+duplicates of the latter two singleton options. Unknown options are
+skipped. All reported lifetimes are seconds. The caller must check
+`status == OK` and apply router, destination, prefix and interface policy
+before using any advertisement. This parser does not authorize a route.
+
+Tests use Scapy 2.6.1 ICMPv6ND_RS and ICMPv6ND_RA vectors, including
+checksum-valid malformed options. See RFC 4861 sections 4.1, 4.2 and 6.1.

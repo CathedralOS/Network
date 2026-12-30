@@ -66,3 +66,9 @@ sibling Cathedral checkout. Tests exercise ARP and IPv6 solicitation
 through a gateway, delayed probes, route removal during resolution,
 expiry, unbinding, payload extraction from padded frames and reductions
 from independent Scapy 2.6.1 packet-too-big fixtures for both families.
+
+For initial address selection see [stack/configuration](../../stack/configuration).
+`test_dhcp_routes` binds a newly probed lease to a routed channel using
+the lease's absolute expiry. The same provider-owned context accepts
+IPv6 routes after duplicate address detection. Recheck the lease and
+your grants before installation, and unbind on early revocation.
