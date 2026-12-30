@@ -171,6 +171,11 @@ lengths and completion packets, header values, question types and classes,
 and request associations against two-pass TShark. Logical message serials
 also distinguish requests that share a packet number.
 
+The [interval check](interval.jq) compares the same TCP DNS capture
+against TShark's `-z io,stat,3` for all frames and for TCP data frames.
+It checks original byte totals, packet counts and boundaries aligned
+to the first observed packet even when the filter excludes that packet.
+
 ## Visible TLS hellos
 
 The synthetic hello.pcap contains two private loopback exchanges from

@@ -1,0 +1,230 @@
+// A single open time bucket and an untimed counter per capture clock.
+// Late packets are additive rows, never silently moved to a newer interval.
+use {network_pcap}/record.omg as rec;
+use statistics.omg as stats;
+
+public data Scope [copy] {
+    section: u64;
+    interface_id: u64;
+    device_index: u32;
+}
+
+public data Clock [copy] {
+    scope: Scope;
+    started: bool8;
+    origin: u64;
+    resolution: u64;
+    offset_seconds: i64;
+    width_ticks: u64;
+    index: u64;
+    active: |stats|::Counts;
+    untimed: |stats|::Counts;
+}
+
+public data Series {
+    seconds: u64;
+    clocks: [Clock; 64];
+    count: u64;
+    scanned: u64;
+    selected: |stats|::Counts;
+    late: u64;
+    untimed: u64;
+    omitted: u64;
+    saturated: bool8;
+}
+
+public data Row [copy] {
+    scope: Scope;
+    counts: |stats|::Counts;
+    timed: bool8;
+    origin: u64;
+    resolution: u64;
+    offset_seconds: i64;
+    index: u64;
+    negative: bool8;
+    late: bool8;
+}
+
+machine slot(
+    s: @Series,
+    key: Scope,
+    i: u64
+) -> u64
+    terminates by 64u64 -| i
+{
+    let match_key: bool8 = match i < 64 && i < s.count {
+        true -> {
+            let current: Scope = s.clocks[i].scope;
+            current.section == key.section && current.interface_id == key.interface_id && current.device_index == key.device_index
+        },
+        false -> false
+    };
+    transition {
+        i >= 64 || i >= s.count || match_key -> i,
+        _ -> slot(s, key, i + 1)
+    }
+}
+
+// A zero width in ticks denotes an interval wider than the entire range
+// of raw timestamps. Every nonnegative difference then belongs to bin 0.
+machine scale(
+    n: u64,
+    base: u64,
+    exponent: u64
+) -> u64
+    requires base > 0
+    terminates by exponent
+{
+    transition {
+        exponent == 0 -> n,
+        n > 0xffffffffffffffff / base -> 0,
+        _ -> scale(n *| base, base, exponent - 1)
+    }
+}
+
+machine row(
+    c: @Clock
+) -> Row {
+    Row {
+        scope: c.scope,
+        counts: c.active,
+        timed: true,
+        origin: c.origin,
+        resolution: c.resolution,
+        offset_seconds: c.offset_seconds,
+        index: c.index,
+        ..
+    }
+}
+
+machine include(
+    c: @mutable Clock,
+    r: |rec|::Record
+) -> Row {
+    let before: bool8 = r.timestamp < c.origin;
+    let distance: u64 = match before {
+        true -> c.origin -| r.timestamp,
+        false -> r.timestamp -| c.origin
+    };
+    let width: u64 = c.width_ticks;
+    // For negative differences, floor division rounds away from zero.
+    let index: u64 = match {
+        width == 0 && before -> 1,
+        width == 0 -> 0,
+        before -> ((distance -| 1) / width) +| 1,
+        _ -> distance / width
+    };
+    mutable previous: Row;
+    match before || index < c.index {
+        true -> {
+            previous = row(c);
+            previous.late = true;
+            previous.index = index;
+            previous.negative = before;
+            previous.counts = |stats|::Counts { .. };
+            |stats|::count(@mutable previous.counts, r);
+        },
+        false -> {
+            match index > c.index {
+                true -> {
+                    previous = row(c);
+                    c.active = |stats|::Counts { .. };
+                    c.index = index;
+                },
+                false -> {}
+            };
+            |stats|::count(@mutable c.active, r);
+        }
+    };
+    previous
+}
+
+public machine observe(
+    s: @mutable Series,
+    r: |rec|::Record,
+    device: u32,
+    selected: bool8
+) -> Row {
+    let packet: bool8 = r.status == |rec|::Status::Packet;
+    let key: Scope = Scope {
+        section: r.section,
+        interface_id: r.interface_id,
+        device_index: device
+    };
+    let i: u64 = slot(s, key, 0);
+    match packet {
+        true -> {
+            s.saturated = s.saturated || s.scanned == 0xffffffffffffffff;
+            s.scanned = s.scanned +| 1;
+            match selected {
+                true -> {
+                    s.saturated = s.saturated || r.original > 0xffffffffffffffff - s.selected.original || r.captured > 0xffffffffffffffff - s.selected.captured;
+                    |stats|::count(@mutable s.selected, r);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    let valid: bool8 = match {
+        !packet || s.seconds == 0 || i >= 64 || (r.has_time && r.resolution > 255) -> false,
+        !r.has_time && !selected -> false,
+        _ -> {
+            match i == s.count {
+                true -> {
+                    s.clocks[i].scope = key;
+                    s.count = i + 1;
+                },
+                false -> {}
+            };
+            match r.has_time && !s.clocks[i].started {
+                true -> {
+                    s.clocks[i].started = true;
+                    s.clocks[i].origin = r.timestamp;
+                    s.clocks[i].resolution = r.resolution;
+                    s.clocks[i].offset_seconds = r.offset_seconds;
+                    s.clocks[i].width_ticks = match r.resolution < 128 {
+                        true -> scale(s.seconds, 10, r.resolution),
+                        false -> scale(s.seconds, 2, r.resolution -| 128)
+                    };
+                },
+                false -> {}
+            };
+            !r.has_time || (s.clocks[i].resolution == r.resolution && s.clocks[i].offset_seconds == r.offset_seconds)
+        }
+    };
+    mutable event: Row;
+    match {
+        !packet || !selected -> {},
+        !valid || i >= 64 -> {
+            s.omitted = s.omitted +| 1;
+        },
+        !r.has_time -> {
+            s.untimed = s.untimed +| 1;
+            |stats|::count(@mutable s.clocks[i].untimed, r);
+        },
+        _ -> {
+            event = include(@mutable s.clocks[i], r);
+            match event.late {
+                true -> {
+                    s.late = s.late +| 1;
+                },
+                false -> {}
+            };
+        }
+    };
+    event
+}
+
+// At EOF, visit slots 0..2*count. Empty rows have zero packets.
+public machine remaining(
+    s: @Series,
+    position: u64
+) -> Row {
+    let i: u64 = position / 2;
+    transition {
+        i >= 64 || i >= s.count -> Row { .. },
+        position % 2 == 0 -> row(@s.clocks[i]),
+        _ -> Row { scope: s.clocks[i].scope, counts: s.clocks[i].untimed, .. }
+    }
+}

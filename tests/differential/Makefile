@@ -115,6 +115,10 @@ compare:
 	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --follow 1 --dns >$(D)/tcp-dns.jsonl
 	timeout 10 $(TSHARK) -n -2 -r $(SRC)/tcp-dns.pcap $(CHECKSUMS) -o tcp.desegment_tcp_streams:TRUE -o dns.desegment_dns_messages:TRUE -T json -e frame.number -e ip.checksum.status -e tcp.checksum.status -e dns.length -e dns.id -e dns.flags -e dns.qry.type -e dns.qry.class -e dns.response_to -e dns.count.answers -e dns.count.queries >$(D)/tcp-dns.tshark
 	jq -es --slurpfile tshark $(D)/tcp-dns.tshark -f $(SRC)/tcp-dns.jq $(D)/tcp-dns.jsonl
+	timeout 10 $(TSHARK) -n -r $(SRC)/tcp-dns.pcap -q -z 'io,stat,3,,tcp.len > 0' >$(D)/interval.reference
+	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --interval 3 >$(D)/interval.jsonl
+	timeout 10 $(INSPECT) $(SRC)/tcp-dns.pcap --interval 3 --where 'tcp.payload_length>0' >$(D)/filtered-interval.jsonl
+	jq -es --rawfile reference $(D)/interval.reference --slurpfile filtered $(D)/filtered-interval.jsonl -f $(SRC)/interval.jq $(D)/interval.jsonl
 	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/hello.pcap -d tcp.port==38443,tls -Y 'tls.handshake.type==1 || tls.handshake.type==2' -T json -e frame.number -e tls.handshake.type -e tls.handshake.length -e tls.handshake.version -e tls.handshake.ciphersuite -e tls.handshake.extensions.supported_version -e tls.handshake.extensions_alpn_str -e tls.handshake.extensions_server_name >$(D)/hellos-reference
 	timeout 10 $(INSPECT) tools/inspect/fixtures/hello.pcap --follow 1 --tls >$(D)/hellos-observed
 	timeout 10 $(INSPECT) tools/inspect/fixtures/hello.pcap --follow 14 --tls >>$(D)/hellos-observed
