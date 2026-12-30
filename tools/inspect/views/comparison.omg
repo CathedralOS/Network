@@ -1,5 +1,6 @@
-// Offline positional comparison. Two independent windows, no retained
-// packet bytes or untrusted strings in the output.
+// Compare by position or align exact packets after an insertion or loss.
+use views/comparison/window.omg;
+use {network_packet}/alignment.omg as align;
 use input.omg;
 use output.omg as out;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
@@ -17,16 +18,23 @@ public data Counts {
     changed: u64;
     removed: u64;
     added: u64;
+    aligned: bool8;
+    skip_before: u64;
+    skip_after: u64;
+    unanchored: u64;
+    byte_limited: u64;
 }
 
 public machine compare(
     path: @[u8],
-    other: @[u8]
+    other: @[u8],
+    aligned: bool8
 ) -> i32
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     mutable totals: Counts;
+    totals.aligned = aligned;
     mutable line: |out|::Line;
     let code: i32 = match {
         !|obs|::no_nul(path) || !|obs|::no_nul(other) -> 3,
@@ -66,14 +74,22 @@ public machine finish(
     |out|::attribute(line, "changed", totals.changed);
     |out|::attribute(line, "removed", totals.removed);
     |out|::attribute(line, "added", totals.added);
+    match totals.aligned {
+        true -> {
+            |out|::attribute(line, "lookahead", |align|::CAPACITY);
+            |out|::attribute(line, "unanchored", totals.unanchored);
+            |out|::attribute(line, "byte_limited", totals.byte_limited);
+        },
+        false -> {}
+    };
     |out|::text(line, "}\n");
 }
 
 machine pairs(
     totals: @mutable Counts,
     line: @mutable |out|::Line,
-    before: @mutable |input|::Source,
-    after: @mutable |input|::Source,
+    before: @mutable |window|::Side,
+    after: @mutable |window|::Side,
     before_file: |fs|::File,
     after_file: |fs|::File,
     packet_number: u64
@@ -82,52 +98,156 @@ machine pairs(
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
     terminates by 0xffffffffffffffffu64 - packet_number
 {
-    let before_status: i32 = blocks? |input|::advance(before, before_file, 0xffffffffffffffff);
-    let after_status: i32 = match before_status == |input|::PACKET || before_status == |input|::END_OF_INPUT {
-        true -> blocks? |input|::advance(after, after_file, 0xffffffffffffffff),
-        false -> before_status
+    let left: i32 = blocks? |window|::fill(before, before_file, 1, 1);
+    let right: i32 = match left == 0 {
+        true -> blocks? |window|::fill(after, after_file, 1, 1),
+        false -> left
     };
-    let before_start: u64 = before.start;
-    let before_stop: u64 = before.stop;
-    let after_start: u64 = after.start;
-    let after_stop: u64 = after.stop;
     let step: i32 = match {
-        before_status != |input|::PACKET && before_status != |input|::END_OF_INPUT -> before_status,
-        after_status != |input|::PACKET && after_status != |input|::END_OF_INPUT -> after_status,
-        before_status == |input|::END_OF_INPUT && after_status == |input|::END_OF_INPUT -> 0,
-        before_status == |input|::END_OF_INPUT || after_status == |input|::END_OF_INPUT -> {
-            match before_status == |input|::END_OF_INPUT {
-                true -> {
-                    totals.added = totals.added +| 1;
-                },
-                false -> {
-                    totals.removed = totals.removed +| 1;
-                }
+        right != 0 -> right,
+        before.queued.count == 0 && after.queued.count == 0 -> 0,
+        before.queued.count == 0 -> single(totals, line, packet_number, after, true),
+        after.queued.count == 0 -> single(totals, line, packet_number, before, false),
+        _ -> {
+            let pending: bool8 = totals.skip_before > 0 || totals.skip_after > 0;
+            let identical: bool8 = totals.aligned && !pending && |align|::identical(
+                before.queued.frames[0],
+                before.queued.base,
+                @before.source.window.bytes[..],
+                after.queued.frames[0],
+                after.queued.base,
+                @after.source.window.bytes[..]
+            );
+            let status: i32 = match totals.aligned && !pending && !identical {
+                true -> blocks? locate(totals, before, after, before_file, after_file),
+                false -> 0
             };
-            header(line, packet_number, before.packet, 0, after.packet, 0);
-            |out|::text(line, "}\n");
-            match |out|::write_line(line) {
-                true -> 1,
-                false -> 6
+            match {
+                status != 0 -> status,
+                identical -> {
+                    totals.same = totals.same +| 1;
+                    |window|::consume(before);
+                    |window|::consume(after);
+                    1
+                },
+                totals.skip_before > 0 && totals.skip_after == 0 -> single(totals, line, packet_number, before, false),
+                totals.skip_after > 0 && totals.skip_before == 0 -> single(totals, line, packet_number, after, true),
+                _ -> paired(totals, line, packet_number, before, after)
             }
-        },
-        before_start > before_stop || before_stop >|input|::CAPACITY || after_start > after_stop || after_stop >|input|::CAPACITY -> |input|::INVALID,
-        _ ->
-            pair(
-                totals,
-                line,
-                packet_number,
-                before.packet,
-                @before.window.bytes[before_start..before_stop],
-                after.packet,
-                @after.window.bytes[after_start..after_stop]
-            )
+        }
     };
     transition {
         step != 1 -> step,
         packet_number == 0xffffffffffffffff -> 4,
         _ -> blocks? pairs(totals, line, before, after, before_file, after_file, packet_number + 1)
     }
+}
+
+machine locate(
+    totals: @mutable Counts,
+    before: @mutable |window|::Side,
+    after: @mutable |window|::Side,
+    before_file: |fs|::File,
+    after_file: |fs|::File
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+{
+    let left: i32 = blocks? |window|::fill(before, before_file, 32, 32);
+    let status: i32 = match left == 0 {
+        true -> blocks? |window|::fill(after, after_file, 32, 32),
+        false -> left
+    };
+    match status == 0 {
+        true -> {
+            let anchor: |align|::Anchor = |align|::find(@before.queued, @before.source.window.bytes[..], @after.queued, @after.source.window.bytes[..]);
+            totals.skip_before = anchor.skip_before;
+            totals.skip_after = anchor.skip_after;
+            match before.full || after.full {
+                true -> {
+                    totals.byte_limited = totals.byte_limited +| 1;
+                },
+                false -> {}
+            };
+            match anchor.common == 0 && (!before.end || !after.end) {
+                true -> {
+                    totals.unanchored = totals.unanchored +| 1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    status
+}
+
+machine single(
+    totals: @mutable Counts,
+    line: @mutable |out|::Line,
+    packet_number: u64,
+    side: @mutable |window|::Side,
+    added: bool8
+) -> i32
+    reaches |io|::StandardOutput
+{
+    let absent: |rec|::Record = |rec|::result_for(|rec|::Status::End);
+    let frame: |rec|::Record = |window|::head(side);
+    match added {
+        true -> {
+            totals.added = totals.added +| 1;
+            totals.skip_after = totals.skip_after -| 1;
+            header(line, totals, packet_number, absent, 0, frame, 0);
+        },
+        false -> {
+            totals.removed = totals.removed +| 1;
+            totals.skip_before = totals.skip_before -| 1;
+            header(line, totals, packet_number, frame, 0, absent, 0);
+        }
+    };
+    |window|::consume(side);
+    |out|::text(line, "}\n");
+    let written: bool8 = |out|::write_line(line);
+    transition written {
+        true -> 1,
+        false -> 6
+    }
+}
+
+machine paired(
+    totals: @mutable Counts,
+    line: @mutable |out|::Line,
+    packet_number: u64,
+    before: @mutable |window|::Side,
+    after: @mutable |window|::Side
+) -> i32
+    reaches |io|::StandardOutput
+{
+    let original: |rec|::Record = |window|::head(before);
+    let revised: |rec|::Record = |window|::head(after);
+    let before_start: u64 = original.offset -| before.queued.base;
+    let before_stop: u64 = before_start +| original.captured;
+    let after_start: u64 = revised.offset -| after.queued.base;
+    let after_stop: u64 = after_start +| revised.captured;
+    let status: i32 = match {
+        original.offset < before.queued.base || revised.offset < after.queued.base -> |input|::INVALID,
+        before_start > before_stop || before_stop > |input|::CAPACITY || before_stop > before.source.window.used -> |input|::INVALID,
+        after_start > after_stop || after_stop > |input|::CAPACITY || after_stop > after.source.window.used -> |input|::INVALID,
+        _ ->
+            pair(
+                totals,
+                line,
+                packet_number,
+                original,
+                @before.source.window.bytes[before_start..before_stop],
+                revised,
+                @after.source.window.bytes[after_start..after_stop]
+            )
+    };
+    totals.skip_before = totals.skip_before -| 1;
+    totals.skip_after = totals.skip_after -| 1;
+    |window|::consume(before);
+    |window|::consume(after);
+    status
 }
 
 machine pair(
@@ -152,7 +272,7 @@ machine pair(
             let before_report: |packet|::Report = |packet|::inspect_tree(before_bytes, before.link_type, before.original);
             let after_report: |packet|::Report = |packet|::inspect_tree(after_bytes, after.link_type, after.original);
             let differences: |delta|::Delta = |delta|::compare(@before_report, @after_report);
-            header(line, packet_number, before, before_report.status, after, after_report.status);
+            header(line, totals, packet_number, before, before_report.status, after, after_report.status);
             match same_bytes {
                 true -> |out|::text(line, ",\"first_byte\":null"),
                 false -> |out|::attribute(line, "first_byte", first(before_bytes, after_bytes, 0))
@@ -184,8 +304,9 @@ public machine first(
     }
 }
 
-public machine header(
+machine header(
     line: @mutable |out|::Line,
+    totals: @Counts,
     packet_number: u64,
     before_record: |rec|::Record,
     before_status: u8,
@@ -193,6 +314,15 @@ public machine header(
     after_status: u8
 ) {
     |out|::begin(line, "packet_difference");
+    let paired_count: u64 = totals.same +| totals.changed;
+    match totals.aligned && before_record.status == |rec|::Status::Packet {
+        true -> |out|::attribute(line, "before_packet", paired_count +| totals.removed),
+        false -> {}
+    };
+    match totals.aligned && after_record.status == |rec|::Status::Packet {
+        true -> |out|::attribute(line, "after_packet", paired_count +| totals.added),
+        false -> {}
+    };
     |out|::attribute(line, "packet", packet_number);
     |out|::text(line, ",\"before\":");
     side(line, before_record, before_status);
@@ -335,8 +465,8 @@ machine against(
 {
     let status: i32 = match blocks? |fs|::Filesystem::open(other) {
         |fs|::OpenResult::Ok { file } -> {
-            mutable before: |input|::Source;
-            mutable after: |input|::Source;
+            mutable before: |window|::Side;
+            mutable after: |window|::Side;
             let result: i32 = blocks? pairs(totals, line, @mutable before, @mutable after, left, file, 1);
             let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
             match closed in |fs|::UnitResult::Ok {
