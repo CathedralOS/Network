@@ -15,6 +15,8 @@ check: programs
 	cmp benchmarks/capture/small.jsonl build/stream.jsonl
 	for file in build/test.pcap build/test.pcapng; do \
 	  $(INSPECT) "$$file" --capture </dev/null | cmp - "$$file"; \
+	  $(INSPECT) "$$file" --capture --where 'frame.number=33 && frame.offset>2097152 && frame.time_ticks=4294967297' </dev/null >build/selected-frame.pcap; \
+	  $(INSPECT) "$$file" --capture --where eth.type=34997 </dev/null | cmp - build/selected-frame.pcap; \
 	  $(INSPECT) "$$file" --capture --where eth.type=34997 </dev/null | $(INSPECT) /dev/stdin eth.type >build/selected.jsonl; \
 	  test "$$(wc -l <build/selected.jsonl)" = 1; \
 	  grep -Fq '"value":"34997"' build/selected.jsonl; \
