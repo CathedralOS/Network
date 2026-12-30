@@ -1,0 +1,193 @@
+// A short-lived connection pool for one preflighted group. Apply each
+// response before selecting the next cookie header or cache validator.
+use {network_hosted_http}/conditional.omg;
+use {network_hosted_http}/fetch.omg;
+use {network_hosted_http}/pinning.omg;
+use {network_cookies}/cookie.omg;
+use {network_url}/target.omg as url;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use browser.omg;
+use cached.omg;
+use group.omg;
+use model.omg;
+use ordered.omg;
+use policy.omg;
+use session.omg as navigation;
+
+data Context {
+    route: |pinning|::Destination;
+    partition: u64;
+    timeout_ms: u32;
+    reload: bool8;
+    outcome: u8;
+    access: |navigation|::Access;
+}
+
+public machine resources(
+    app: @mutable |browser|::Browser,
+    credentials: u8,
+    route: |pinning|::Destination,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    reload: bool8,
+    jobs: @mutable [|model|::Resource]
+) -> u8
+    blocks?
+    terminates?
+{
+    let deadline: u64 = match timeout_ms <= 5000 {
+        false -> 0,
+        true -> |cached|::begin_for(app, credentials, route, partition, grant, ca, timeout_ms, jobs, false)
+    };
+    mutable context: Context;
+    context.route = route;
+    context.partition = partition;
+    context.timeout_ms = |cached|::remaining(deadline);
+    context.reload = reload;
+    let result: u8 = match {
+        deadline == 0 -> |model|::REFUSED,
+        context.timeout_ms == 0 -> |navigation|::TIMEOUT,
+        _ -> {
+            let status: u8 = blocks? |conditional|::run::<|browser|::Browser, Context, |model|::Resource, Controller>(
+                route,
+                grant,
+                ca,
+                context.timeout_ms,
+                app,
+                @mutable context,
+                jobs
+            );
+            match {
+                status == |fetch|::TOTAL_TIMEOUT || |cached|::remaining(deadline) == 0 -> |navigation|::TIMEOUT,
+                status == |fetch|::OK -> |model|::OK,
+                status == |fetch|::CANCELLED && context.outcome != 0 && context.outcome != |model|::OK -> context.outcome,
+                status == |fetch|::LIMIT -> |model|::LIMIT,
+                status == |fetch|::REFUSED -> |model|::REFUSED,
+                _ -> |model|::FAILED
+            }
+        }
+    };
+    result
+}
+
+Controller satisfies |conditional|::Policy<|browser|::Browser, Context, |model|::Resource> {
+    machine prepare(
+        app: @mutable |browser|::Browser,
+        context: @mutable Context,
+        grant: @[u8],
+        ca: @[u8],
+        slot: @mutable |model|::Resource,
+        request: @mutable |conditional|::Request
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution
+    {
+        let credentials: u8 = app.credentials;
+        let now: u64 = request.now;
+        let allowed: bool8 = |browser|::bind(app, credentials, false, context.partition, ca, context.timeout_ms, now) && |group|::authorize(
+            @mutable app.profile,
+            @app.session,
+            grant,
+            slot,
+            now,
+            true
+        ) && |policy|::pin(@mutable app.session, @slot.page.target, context.partition, ca);
+        let capacity: u64 = slot.max_decoded;
+        context.outcome = match {
+            !allowed -> |model|::REFUSED,
+            capacity > 65536 || !|ordered|::begin(credentials, @mutable app.session, slot, @mutable request.jobs[0], @mutable request.policies[0], now) ->
+                |model|::LIMIT,
+            _ -> {
+                mutable fresh: |navigation|::Access;
+                fresh.route = context.route;
+                fresh.browser_url = true;
+                let target: |url|::Target = slot.page.target;
+                let selection: |cookie|::Context = |group|::context(credentials, @app.session, @target, now, true);
+                let outcome: u8 = |navigation|::lookup(
+                    @mutable app.session,
+                    @target,
+                    context.reload,
+                    @selection,
+                    request.policies[0].cookie_length != 0,
+                    @mutable slot.bytes[..capacity],
+                    @mutable slot.page,
+                    @mutable fresh
+                );
+                slot.version = fresh.version;
+                request.validator.value.bytes = fresh.decision.validator.bytes;
+                request.validator.value.length = fresh.decision.validator.length;
+                request.validator.etag = fresh.decision.etag;
+                context.access = move fresh;
+                outcome
+            }
+        };
+        request.send = context.outcome == |model|::OK && !slot.page.hit;
+        slot.page.outcome = match request.send {
+            true -> 0,
+            false -> context.outcome
+        };
+        context.outcome == |model|::OK
+    }
+
+    machine complete(
+        app: @mutable |browser|::Browser,
+        context: @mutable Context,
+        slots: @mutable [|model|::Resource],
+        slot_index: u64,
+        request: @mutable |conditional|::Request
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution
+    {
+        context.outcome = match slot_index < slots.length && slot_index < 8 {
+            false -> |model|::REFUSED,
+            true -> {
+                |cached|::reserve_pending(@mutable app.session, @slots[..], slot_index + 1);
+                let outcome: u8 = finish(app, @mutable context.access, @mutable slots[slot_index], request);
+                |cached|::release_pending(@mutable app.session);
+                outcome
+            }
+        };
+        context.outcome == |model|::OK
+    }
+}
+
+machine finish(
+    app: @mutable |browser|::Browser,
+    access: @mutable |navigation|::Access,
+    slot: @mutable |model|::Resource,
+    request: @mutable |conditional|::Request
+) -> u8 {
+    let target: |url|::Target = slot.page.target;
+    let selection: |cookie|::Context = |group|::context(app.credentials, @app.session, @target, request.now, true);
+    let capacity: u64 = slot.max_decoded;
+    slot.bytes = request.jobs[0].bytes;
+    slot.connection = request.jobs[0].connection;
+    mutable fields: |fetch|::Fields;
+    fields.request = move request.sent_fields;
+    request.sent_fields = |fetch|::Block { .. };
+    fields.response = move request.policies[0].response_fields;
+    request.policies[0].response_fields = |fetch|::Block { .. };
+    let outcome: u8 = match capacity <= 65536 {
+        true ->
+            |navigation|::commit(
+                access,
+                @mutable app.profile,
+                @mutable app.session,
+                @target,
+                @selection,
+                @request.jobs[0].response,
+                @fields,
+                @mutable slot.bytes[..capacity],
+                @mutable slot.page
+            ),
+        false -> |model|::LIMIT
+    };
+    slot.version = access.version;
+    let checked: u8 = |navigation|::after_hop(@mutable app.profile, app.session.last, outcome, @mutable slot.page);
+    slot.page.outcome = match {
+        checked == |model|::REDIRECT || (checked == |model|::OK && slot.page.status != 200) -> |model|::REFUSED,
+        _ -> checked
+    };
+    slot.page.outcome
+}

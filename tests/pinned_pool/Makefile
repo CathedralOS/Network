@@ -25,8 +25,8 @@ check:
 trace: TRACE = strace -f -qq -e trace=connect,close,sendto,sendmsg,sendmmsg -o ../connect.log
 trace: check
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/pinned_pool/connect.log
-	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/pinned_pool/connect.log)" = 75
-	test "$$(grep -c 'sin_port=htons(30771).*inet_addr("127.0.0.2")' build/pinned_pool/connect.log)" = 67
+	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/pinned_pool/connect.log)" = 97
+	test "$$(grep -c 'sin_port=htons(30771).*inet_addr("127.0.0.2")' build/pinned_pool/connect.log)" = 84
 	test "$$(grep -c 'sin_port=htons(30773).*inet_addr("127.0.0.2")' build/pinned_pool/connect.log)" = 1
-	test "$$(grep -c 'sin6_port=htons(30772).*inet_pton(AF_INET6, "::1"' build/pinned_pool/connect.log)" = 7
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 75) }' build/pinned_pool/connect.log
+	test "$$(grep -c 'sin6_port=htons(30772).*inet_pton(AF_INET6, "::1"' build/pinned_pool/connect.log)" = 12
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 97) }' build/pinned_pool/connect.log
