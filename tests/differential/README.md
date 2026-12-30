@@ -135,6 +135,16 @@ check after the suite, run `tcpdump -nn -tt -r` on
 `build/differential/dns.pcap.selected` and
 `build/differential/dns.pcapng.selected`.
 
+For [event subsets](event-capture.mk), use TShark to select original
+packet numbers and editcap to copy only those records. Compare the files
+byte for byte for DNS over TCP, HTTP responses, MQTT publishes and a TCP
+repeat. Two selected DNS queries share one frame. Check its original
+comment and clock after combining four PCAPNG sections. Test name
+retention separately from packet selection, including malformed and
+oversized name tables, and check write errors with `/dev/full`.
+The [long SSE recording](../benchmarks/capture/Makefile) checks selection
+of event 32,768 after several window refills.
+
 The two-record TCP options fixture uses IPv4, negotiated-option examples
 and raw SACK sequence coordinates. It is independently byte-authored
 with checksums checked against TShark. The reference disables relative

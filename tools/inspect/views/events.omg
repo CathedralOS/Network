@@ -1,5 +1,6 @@
 use {network_statistics}/interval.omg as bins;
-use {network_statistics}/width.omg as duration;
+use command/view.omg;
+use views/events/capture.omg as recording;
 // Open a capture once, select its stream protocol and dispatch each TCP segment before filtering.
 use {network_statistics}/frequency_index.omg as expanded;
 use input.omg;
@@ -38,7 +39,7 @@ public machine run(
     port: u16,
     family: u16,
     flow_limit: u64,
-    width: |duration|::Width,
+    output: |view|::EventOutput,
     values_index: @mutable [|expanded|::Cell],
     columns: @|proj|::Columns,
     predicate: @|query|::Program
@@ -57,7 +58,7 @@ public machine run(
                     mutable pages: |pages|::PageBuffer<|profile|::State> = move storage;
                     let states: @mutable [|profile|::State] = |pages|::as_mut_slice::<|profile|::State>(@mutable pages);
                     let result: i32 = match states.length == 1 {
-                        true -> blocks? read(@mutable states[0], path, port, family, flow_limit, width, values_index, columns, predicate),
+                        true -> blocks? read(@mutable states[0], path, port, family, flow_limit, output, values_index, columns, predicate),
                         false -> 4
                     };
                     |pages|::release_plain::<|profile|::State>(move pages);
@@ -74,7 +75,7 @@ machine read(
     port: u16,
     family: u16,
     flow_limit: u64,
-    width: |duration|::Width,
+    output: |view|::EventOutput,
     values_index: @mutable [|expanded|::Cell],
     columns: @|proj|::Columns,
     predicate: @|query|::Program
@@ -83,8 +84,17 @@ machine read(
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     state.port = port;
-    state.tally.intervals.packets.seconds = width.seconds;
-    state.tally.intervals.packets.nanoseconds = width.nanoseconds;
+    match output {
+        |view|::EventOutput::Interval { seconds, nanoseconds } -> {
+            state.tally.intervals.packets.seconds = seconds;
+            state.tally.intervals.packets.nanoseconds = nanoseconds;
+        },
+        |view|::EventOutput::Capture { names } -> {
+            state.tally.capture = true;
+            state.preserve_names = names;
+        },
+        _ -> {}
+    };
     state.family = family;
     state.flow_limit = match flow_limit > 0 {
         true -> flow_limit,
@@ -224,7 +234,7 @@ machine scan_table<Storage, const Handler: |profile|::Profile<Storage>>(
                 entries.length != state.flow_limit -> 4,
                 !|out|::heading(@mutable state.line, columns) -> 6,
                 _ -> blocks? stream::<Storage,
-                Handler>(state, storage, entries, source, file, values_index, columns, predicate, 1)
+                Handler>(state, storage, entries, source, file, values_index, columns, predicate, 1, 0xffffffffffffffff)
             };
             Handler::total(state, storage);
             |pages|::release_plain::<|listing|::Cell>(move index_pages);
@@ -243,13 +253,15 @@ machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
     values_index: @mutable [|expanded|::Cell],
     columns: @|proj|::Columns,
     predicate: @|query|::Program,
-    number: u64
+    number: u64,
+    remaining: u64
 ) -> i32
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
-    terminates by 0xffffffffffffffffu64 - number
+    terminates by remaining
 {
-    let result: i32 = blocks? |input|::advance(source, file, 0xffffffffffffffff);
+    let before: u64 = |input|::position(@source.cursor);
+    let result: i32 = blocks? |input|::next(source, file, 0xffffffffffffffff, state.tally.capture);
     let start: u64 = source.start;
     let stop: u64 = source.stop;
     let step: i32 = match {
@@ -259,11 +271,19 @@ machine stream<Storage, const Handler: |profile|::Profile<Storage>>(
         !observe::<Storage, Handler>(state, storage, entries, values_index, columns, predicate, number, source.packet, @source.window.bytes[start..stop]) -> 6,
         _ -> |input|::PACKET
     };
+    let packet: bool8 = step == |input|::PACKET;
+    let metadata: bool8 = step == |input|::METADATA;
+    let copied: i32 = match state.tally.capture && (metadata || (packet && state.selected_packet)) {
+        true -> |recording|::forward(source, @mutable state.line, before, state.preserve_names),
+        false -> 0
+    };
+    let next_number: u64 = number +| |profile|::bit(packet);
     transition {
-        step != |input|::PACKET -> step,
-        number == 0xffffffffffffffff -> |input|::LIMIT,
+        copied != 0 -> copied,
+        !packet && !metadata -> step,
+        remaining == 0 || number == 0xffffffffffffffff -> |input|::LIMIT,
         _ -> blocks? stream::<Storage,
-        Handler>(state, storage, entries, source, file, values_index, columns, predicate, number + 1)
+        Handler>(state, storage, entries, source, file, values_index, columns, predicate, next_number, remaining - 1)
     }
 }
 
@@ -337,6 +357,7 @@ machine observe<Storage, const Handler: |profile|::Profile<Storage>>(
     // Count a matching frame once even if one TCP segment completes
     // multiple selected events. The clock sees unselected packets too.
     let after: u64 = state.tally.selected +| state.tally.dns.selected;
+    state.selected_packet = after > before;
     let timed: bool8 = |bins|::active(@state.tally.intervals.packets);
     transition {
         !ok || !timed -> ok,

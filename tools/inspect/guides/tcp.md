@@ -121,7 +121,8 @@ returns exit 4. Check `limited_packets` before using the distribution.
 Use `--tcp` to inspect ACK timing, sequence gaps and receive windows in
 capture order. Use `--decode tcp PORT` to restrict analysis to either
 endpoint of one port. Both accept `--tsv FIELD,...`, `--values FIELD`,
-`--latency` or [`--interval SECONDS`](intervals.md#event-intervals),
+`--latency`, [`--interval SECONDS`](intervals.md#event-intervals) or
+[binary capture output](captures.md#save-packets-that-complete-matching-events),
 followed by optional `--flows N` and `--where EXPR`. You can pipe a
 capture through `/dev/stdin`. Run `--filters` to discover fields with
 `"scope":"tcp"`.

@@ -8,6 +8,7 @@ Use [input.omg](../input.omg) to trace file offsets and read decisions. Check ca
 - [Capture metadata](#capture-metadata)
 - [Comparing two captures](#comparing-two-captures)
 - [Filtered capture output](#filtered-capture-output)
+- [Save packets that complete matching events](#save-packets-that-complete-matching-events)
 - [Inspector stack checks](#inspector-stack-checks)
 
 ## Streaming larger captures
@@ -150,6 +151,44 @@ combines a big-endian Simple Packet and a little-endian Enhanced Packet,
 declared section lengths, binary resolution, a negative seconds offset,
 a packet comment, no-copy options and a synthetic secrets block. Filtering
 for `frame.contains=450000` produces this [expected subset](../fixtures/section-subset.pcapng).
+
+## Save packets that complete matching events
+
+Use `--capture` after `--tcp` or `--decode NAME PORT` to write a binary
+subset based on TCP state or application fields. Run the same selection
+first with JSON output to check decoder limits and original packet
+numbers. The binary mode emits no summary.
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --where 'dns.id=45057'
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --capture --where 'dns.id=45057' >build/exchange.pcap
+tcpdump -nn -tt -r build/exchange.pcap
+
+gzip -dc tests/differential/stalled.pcap.gz >build/stalled.pcap
+build/inspect/inspect build/stalled.pcap --tcp --capture --flows 1 --where 'tcp.analysis.repeated_bytes>0' >build/repeats.pcap
+```
+
+The DNS subset contains original packets 4 and 6. Packet 4 also
+completes query 45058. **A selected packet includes all captured bytes,
+including other messages and unrelated data.** Omitting the predicate
+keeps packets 4, 5 and 6. Two matching queries in packet 4 still produce
+one copy. The TCP example keeps original packet 69, the only segment
+with repeated positions.
+
+The decoder sees earlier packets before applying the filter. Export
+includes only packets that complete selected events. The writer does
+not add contributing segments of a split message, earlier IP fragments,
+requests for selected responses or handshake dependencies. A standalone
+subset can therefore lose the context needed to decode the same event.
+For a complete conversation use a [flow predicate](filters.md#select-packets-by-conversation)
+on the original file with ordinary `--capture`. Verify the resulting
+subset before relying on it.
+
+Both modes follow the [metadata policy](#filtered-capture-output).
+Specify `--capture-names` in place of `--capture` only when the output
+may include **all** retained address annotations, even in sections with
+no matching packet. Binary selection requires capture order. It cannot
+be combined with replay, interval or tabular output.
 
 ## Inspector stack checks
 
