@@ -1,0 +1,390 @@
+use paths.omg;
+// Provider operations. Authenticate owner out of band, authorize each
+// exact tuple at open, and recheck the owner's grant before every call.
+use model.omg as m;
+use accounts.omg as a;
+use {network_transport}/routed.omg;
+use {network_transport}/stream.omg;
+use {network_tcp_window}/connection.omg as tcp;
+use {network_tcp_window}/receive.omg as rx;
+use {omega}/language/core/collections/slice.omg;
+
+public machine grant(
+    s: @mutable |m|::Service,
+    owner: u64,
+    p: |m|::Policy,
+    now: u64
+) -> |m|::Status {
+    let current: bool8 = |a|::advance(s, now);
+    let occupied: bool8 = |a|::account(s, owner) < 4;
+    let i: u64 = |a|::account(s, 0);
+    let status: |m|::Status = match {
+        !current -> |m|::Status::Clock,
+        owner == 0 || p.scope == 0 || p.sockets == 0 || p.sockets > 8 || p.send_bytes == 0 || p.send_bytes > 32768 || p.expires <= now -> |m|::Status::Invalid,
+        occupied -> |m|::Status::Conflict,
+        i >= 4 -> |m|::Status::Full,
+        _ -> {
+            s.accounts[i] = |m|::Account { owner: owner, policy: p, .. };
+            |m|::Status::OK
+        }
+    };
+    status
+}
+
+public machine revoke(
+    s: @mutable |m|::Service,
+    owner: u64
+) -> bool8 {
+    |a|::revoke(s, owner)
+}
+
+public machine account(
+    s: @mutable |m|::Service,
+    owner: u64,
+    now: u64
+) -> |m|::Account {
+    let valid: bool8 = |a|::advance(s, now);
+    let i: u64 = |a|::account(s, owner);
+    transition valid && owner != 0 && i < 4 {
+        true -> s.accounts[i],
+        false -> |m|::Account { .. }
+    }
+}
+
+public machine pending(
+    s: @mutable |m|::Service,
+    owner: u64,
+    now: u64
+) -> u64 {
+    let valid: bool8 = |a|::advance(s, now);
+    transition valid && owner != 0 {
+        true -> |a|::pending(s, owner),
+        false -> 0
+    }
+}
+
+public machine open(
+    s: @mutable |m|::Service,
+    owner: u64,
+    mode: |m|::Mode,
+    binding: |routed|::Binding,
+    initial: u32,
+    now: u64
+) -> |m|::Opened {
+    let current: bool8 = |a|::advance(s, now);
+    let n: u64 = |a|::account(s, owner);
+    let i: u64 = |a|::free(s);
+    let conflict: bool8 = |a|::conflict(s, mode, binding);
+    transition {
+        !current -> |m|::Opened { status: |m|::Status::Clock, .. },
+        owner == 0 || n >= 4 -> |m|::Opened { status: |m|::Status::Denied, .. },
+        binding.link.scope != s.accounts[n].policy.scope || binding.expires > s.accounts[n].policy.expires -> |m|::Opened { status: |m|::Status::Denied, .. },
+        i >= 8 || s.serial == 0xffffffffffffffff || s.accounts[n].active >= s.accounts[n].policy.sockets -> |m|::Opened { status: |m|::Status::Full, .. },
+        conflict -> |m|::Opened { status: |m|::Status::Conflict, .. },
+        _ -> install(s, i, n, mode, binding, initial, now)
+    }
+}
+
+machine install(
+    s: @mutable |m|::Service,
+    i: u64,
+    n: u64,
+    mode: |m|::Mode,
+    binding: |routed|::Binding,
+    initial: u32,
+    now: u64
+) -> |m|::Opened
+    requires i < 8 && n < 4
+{
+    mutable b: |routed|::Binding = binding;
+    match b.expires == 0 {
+        true -> {
+            b.expires = s.accounts[n].policy.expires;
+        },
+        false -> {}
+    };
+    let ok: bool8 = match mode {
+        |m|::Mode::Datagram -> |routed|::bind(@mutable s.slots[i].flow.channel, b, now),
+        _ -> |stream|::open(@mutable s.slots[i].flow, b, initial, mode in |m|::Mode::Passive, true, now)
+    };
+    match ok {
+        true -> {
+            s.serial = s.serial +| 1;
+            s.slots[i].owner = s.accounts[n].owner;
+            s.slots[i].generation = s.serial;
+            s.slots[i].account = n;
+            s.slots[i].mode = mode;
+            s.slots[i].status = |m|::Status::OK;
+            |paths|::refresh(s, i);
+            s.active = s.active +| 1;
+            s.accounts[n].active = s.accounts[n].active +| 1;
+            match s.active > s.high_water {
+                true -> {
+                    s.high_water = s.active;
+                },
+                false -> {}
+            };
+            match s.accounts[n].active > s.accounts[n].high_water {
+                true -> {
+                    s.accounts[n].high_water = s.accounts[n].active;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition ok {
+        true -> |m|::Opened {
+                status: |m|::Status::OK,
+                handle: |m|::Handle { index: i, generation: s.serial }
+            },
+        false -> |m|::Opened { status: |m|::Status::Invalid, .. }
+    }
+}
+
+machine lookup(
+    s: @|m|::Service,
+    owner: u64,
+    h: |m|::Handle
+) -> |m|::Status {
+    let i: u64 = h.index;
+    transition {
+        i >= 8 || owner == 0 || h.generation == 0 -> |m|::Status::Denied,
+        s.slots[i].owner != owner || s.slots[i].generation != h.generation -> |m|::Status::Denied,
+        _ -> s.slots[i].status
+    }
+}
+
+public machine cancel(
+    s: @mutable |m|::Service,
+    owner: u64,
+    h: |m|::Handle
+) -> bool8 {
+    let ok: bool8 = lookup(s, owner, h) in |m|::Status::OK;
+    match ok && h.index < 8 {
+        true -> |a|::retire(s, h.index, |m|::Status::Cancelled),
+        false -> {}
+    };
+    ok
+}
+
+public machine shutdown(
+    s: @mutable |m|::Service,
+    owner: u64,
+    h: |m|::Handle,
+    now: u64
+) -> bool8 {
+    |a|::advance(s, now) && (lookup(s, owner, h) in |m|::Status::OK) && h.index < 8 && !(s.slots[h.index].mode in |m|::Mode::Datagram) && |stream|::close(
+        @mutable s.slots[h.index].flow,
+        now
+    )
+}
+
+machine minimum(
+    a: u64,
+    b: u64
+) -> u64 {
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+public machine ready(
+    s: @mutable |m|::Service,
+    owner: u64,
+    h: |m|::Handle,
+    now: u64
+) -> |m|::Ready {
+    let current: bool8 = |a|::advance(s, now);
+    let status: |m|::Status = lookup(s, owner, h);
+    let i: u64 = h.index;
+    transition {
+        !current -> |m|::Ready { status: |m|::Status::Clock, .. },
+        !(status in |m|::Status::OK) || i >= 8 -> |m|::Ready { status: status, eof: status in |m|::Status::Closed, .. },
+        _ -> inspect(s, i, owner)
+    }
+
+    machine inspect(
+        s: @|m|::Service,
+        i: u64,
+        owner: u64
+    ) -> |m|::Ready
+        requires i < 8
+    {
+        let n: u64 = s.slots[i].account;
+        let budget: u64 = match n < 4 {
+            true -> s.accounts[n].policy.send_bytes -| |a|::pending(s, owner),
+            false -> 0
+        };
+        transition s.slots[i].mode in |m|::Mode::Datagram {
+            true -> message(@s.slots[i], budget),
+            false -> stream_state(@s.slots[i], budget)
+        }
+    }
+
+    machine message(
+        slot: @|m|::Slot,
+        budget: u64
+    ) -> |m|::Ready {
+        let capacity: u64 = match slot.flow.channel.binding.peer.version == 6 {
+            true -> 1452,
+            false -> 1472
+        };
+        let room: u64 = match slot.tx.queued {
+            true -> 0,
+            false -> minimum(budget, capacity)
+        };
+        |m|::Ready {
+            status: |m|::Status::OK,
+            readable: slot.rx.queued,
+            writable: room > 0,
+            available: slot.rx.size,
+            room: room,
+            expires: slot.flow.channel.binding.expires,
+            ..
+        }
+    }
+
+    machine stream_state(
+        slot: @|m|::Slot,
+        budget: u64
+    ) -> |m|::Ready {
+        let receiving: u64 = |rx|::available(@slot.flow.connection.incoming);
+        let eof: bool8 = slot.flow.connection.incoming.closed && receiving == 0;
+        let phase: |tcp|::Phase = slot.flow.connection.phase;
+        let can_write: bool8 = ((phase in |tcp|::Phase::Open) || (phase in |tcp|::Phase::CloseWait)) && !slot.flow.connection.close_requested;
+        let room: u64 = match can_write {
+            true -> minimum(budget, 4096 -| |a|::queued(slot)),
+            false -> 0
+        };
+        |m|::Ready {
+            status: |m|::Status::OK,
+            readable: receiving > 0 || eof,
+            writable: room > 0,
+            eof: eof,
+            available: receiving,
+            room: room,
+            expires: slot.flow.channel.binding.expires
+        }
+    }
+}
+
+public machine write(
+    s: @mutable |m|::Service,
+    owner: u64,
+    h: |m|::Handle,
+    bytes: @[u8],
+    now: u64
+) -> |m|::Result {
+    let state: |m|::Ready = ready(s, owner, h, now);
+    let i: u64 = h.index;
+    let result: |m|::Result = match {
+        !(state.status in |m|::Status::OK) || i >= 8 -> |m|::Result { status: state.status, .. },
+        s.slots[i].mode in |m|::Mode::Datagram -> send(s, i, bytes, state),
+        s.slots[i].flow.connection.close_requested -> |m|::Result { status: |m|::Status::Closed, .. },
+        !state.writable -> |m|::Result { status: |m|::Status::WouldBlock, .. },
+        _ -> {
+            let count: u64 = minimum(bytes.length, state.room);
+            let written: u64 = match count <= bytes.length {
+                true -> |stream|::write(@mutable s.slots[i].flow, @bytes[..count], now),
+                false -> 0
+            };
+            |m|::Result { status: |m|::Status::OK, count: written }
+        }
+    };
+    match i < 8 && result.count > 0 {
+        true -> {
+            let n: u64 = s.slots[i].account;
+            match n < 4 {
+                true -> {
+                    s.accounts[n].written = s.accounts[n].written +| result.count;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    result
+
+    machine send(
+        s: @mutable |m|::Service,
+        i: u64,
+        bytes: @[u8],
+        state: |m|::Ready
+    ) -> |m|::Result
+        requires i < 8
+    {
+        let n: u64 = s.slots[i].account;
+        let length: u64 = bytes.length;
+        let limit: u64 = match s.slots[i].flow.channel.binding.peer.version == 6 {
+            true -> 1452,
+            false -> 1472
+        };
+        let status: |m|::Status = match {
+            n >= 4 || length > limit || length > s.accounts[n].policy.send_bytes -> |m|::Status::TooLarge,
+            !state.writable || length > state.room -> |m|::Status::WouldBlock,
+            !|slice|::copy_bytes_range(bytes, @mutable s.slots[i].tx.bytes[..], 0, 0, length) -> |m|::Status::Invalid,
+            _ -> {
+                s.slots[i].tx.size = length;
+                s.slots[i].tx.queued = true;
+                |m|::Status::OK
+            }
+        };
+        transition status in |m|::Status::OK {
+            true -> |m|::Result { status: status, count: length },
+            false -> |m|::Result { status: status, .. }
+        }
+    }
+}
+
+public machine read(
+    s: @mutable |m|::Service,
+    owner: u64,
+    h: |m|::Handle,
+    out: @mutable [u8],
+    now: u64
+) -> |m|::Result {
+    let state: |m|::Ready = ready(s, owner, h, now);
+    let i: u64 = h.index;
+    let result: |m|::Result = match {
+        state.eof -> |m|::Result { status: |m|::Status::End, .. },
+        !(state.status in |m|::Status::OK) || i >= 8 -> |m|::Result { status: state.status, .. },
+        !state.readable -> |m|::Result { status: |m|::Status::WouldBlock, .. },
+        s.slots[i].mode in |m|::Mode::Datagram -> take(@mutable s.slots[i].rx, out),
+        _ -> |m|::Result {
+                status: |m|::Status::OK,
+                count: |stream|::read(@mutable s.slots[i].flow, out, now)
+            }
+    };
+    match i < 8 && (result.status in |m|::Status::OK) {
+        true -> {
+            let n: u64 = s.slots[i].account;
+            match n < 4 {
+                true -> {
+                    s.accounts[n].read = s.accounts[n].read +| result.count;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    result
+
+    machine take(
+        packet: @mutable |m|::Packet,
+        out: @mutable [u8]
+    ) -> |m|::Result {
+        let length: u64 = packet.size;
+        let status: |m|::Status = match {
+            out.length < length -> |m|::Status::TooSmall,
+            !|slice|::copy_bytes_range(@packet.bytes[..], out, 0, 0, length) -> |m|::Status::Invalid,
+            _ -> {
+                packet.queued = false;
+                packet.size = 0;
+                |m|::Status::OK
+            }
+        };
+        |m|::Result { status: status, count: length }
+    }
+}

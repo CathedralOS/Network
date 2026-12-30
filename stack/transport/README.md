@@ -14,6 +14,8 @@ this package opens a socket or accesses a device.
 | [stream.omg](stream.omg) | Open, poll, read, write and close a TCP stream on a fixed tuple |
 | [tests.omg](tests.omg) | Set up a route and complete a shared ARP or IPv6 neighbor lookup across TCP and UDP |
 
+For concurrent users with separate budgets, see [the socket service](../sockets/).
+
 ## A provider's event loop
 
 1. Own one `routed.Context` for a policy domain. Install approved
