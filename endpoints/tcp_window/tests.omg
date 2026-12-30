@@ -1,0 +1,481 @@
+use {omega}/language/core/collections/slice.omg;
+use connection.omg as c;
+use receive.omg as rx;
+use transmit.omg as tx;
+use {network_tcp}/wire.omg as tcp;
+public trait WindowTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_ring()
+    satisfies WindowTests::run
+{
+    mutable w: |rx|::Window;
+    w.read_next = 0xfffffffe;
+    w.next = 0xfffffffe;
+    |rx|::insert(@mutable w, 1, "def", true);
+    check(|rx|::available(@w) == 0 && !w.closed && w.pending_fin);
+    |rx|::insert(@mutable w, 1, "dem", false);
+    check(w.duplicates == 2 && w.conflicts == 1);
+    |rx|::insert(@mutable w, 0xfffffffe, "abc", false);
+    check(|rx|::available(@w) == 6 && w.closed && w.next == 5);
+    mutable b: [u8; 6];
+    check(|rx|::drain(@mutable w, @mutable b[..]) == 6 && b[0] == 97 && b[5] == 102);
+}
+
+machine test_partial_ack()
+    satisfies WindowTests::run
+{
+    mutable w: |tx|::Window;
+    |tx|::initialize(@mutable w, 0xfffffffe, 5, 20, 20);
+    check(|tx|::enqueue(@mutable w, "0123456789") == 10 && w.end == 8);
+    let a: |tx|::Piece = |tx|::poll(@mutable w, 10);
+    let b: |tx|::Piece = |tx|::poll(@mutable w, 11);
+    check(a.count == 5 && b.count == 5 && b.start == 3);
+    check(|tx|::acknowledge(@mutable w, 20, 0, 18, true, 12));
+    check(w.first == 0 && w.next == 8);
+    let retry: |tx|::Piece = |tx|::poll(@mutable w, 1012);
+    check(retry.retransmit && retry.start == 0 && retry.count == 5);
+    check(w.congestion == 5 && w.rto == 2000 && !w.sampled);
+}
+
+machine test_open()
+    satisfies WindowTests::run
+{
+    mutable a: |c|::Connection;
+    let route: |c|::Route = |c|::Route { local_ip: 1, remote_ip: 2, local_port: 1000, remote_port: 80 };
+    check(|c|::open(@mutable a, route, 42, false));
+    let syn: |c|::Segment = |c|::poll(@mutable a, 0);
+    check(syn.size == 24 && syn.bytes[13] == 2 && a.deadline == 1000);
+}
+
+machine pair(
+    a: @mutable |c|::Connection,
+    b: @mutable |c|::Connection
+)
+    crashes? Trap
+{
+    let route: |c|::Route = |c|::Route { local_ip: 1, remote_ip: 2, local_port: 1000, remote_port: 80 };
+    let reverse: |c|::Route = |c|::Route { local_ip: 2, remote_ip: 1, local_port: 80, remote_port: 1000 };
+    check(|c|::open(a, route, 0xfffffffe, false));
+    check(|c|::open(b, reverse, 42, true));
+    let syn: |c|::Segment = |c|::poll(a, 0);
+    let listening: |c|::Status = |c|::input(b, @syn.bytes[0..24], 1);
+    check(listening in |c|::Status::Accepted);
+    let response: |c|::Segment = |c|::poll(b, 1);
+    _ = |c|::input(a, @response.bytes[0..24], 2);
+    let ack: |c|::Segment = |c|::poll(a, 2);
+    check(ack.size == 20);
+    _ = |c|::input(b, @ack.bytes[0..20], 3);
+    check((a.phase in |c|::Phase::Open) && (b.phase in |c|::Phase::Open));
+}
+
+machine test_pair()
+    satisfies WindowTests::run
+{
+    mutable a: |c|::Connection;
+    mutable b: |c|::Connection;
+    pair(@mutable a, @mutable b);
+    check(|c|::write(@mutable a, "abc") == 3);
+    let segment: |c|::Segment = |c|::poll(@mutable a, 4);
+    check(segment.size == 23);
+    _ = |c|::input(@mutable b, @segment.bytes[0..23], 5);
+    mutable data: [u8; 3];
+    check(|c|::read(@mutable b, @mutable data[..]) == 3 && data[2] == 99);
+    let ack: |c|::Segment = |c|::poll(@mutable b, 6);
+    _ = |c|::input(@mutable a, @ack.bytes[0..20], 7);
+    check(a.outgoing.first == 2 && a.outgoing.deadline == 0 && a.outgoing.smoothed == 3);
+}
+
+// Actual smoltcp 0.12.0 listener transcript. Check every outgoing TCP
+// header (including checksum, MSS and advertised window) and payload.
+// See README for the isolated peer's configuration and loss schedule.
+machine test_smoltcp()
+    satisfies WindowTests::run
+{
+    let syn: [u8; 24] = [
+        192, 0, 0, 80, 0, 0, 0, 42, 0, 0, 0, 0, 96, 2, 16, 0, 71, 68, 0, 0, 2, 4, 2, 24
+    ];
+    let synack: [u8; 24] = [
+        0, 80, 192, 0, 173, 176, 225, 28, 0, 0, 0, 43, 96, 18, 4, 48, 192, 153, 0, 0, 2, 4, 5, 180
+    ];
+    let ack: [u8; 20] = [
+        192, 0, 0, 80, 0, 0, 0, 43, 173, 176, 225, 29, 80, 16, 16, 0, 204, 134, 0, 0
+    ];
+    let first: [u8; 20] = [
+        192, 0, 0, 80, 0, 0, 0, 43, 173, 176, 225, 29, 80, 24, 16, 0, 105, 4, 0, 0
+    ];
+    let second: [u8; 20] = [
+        192, 0, 0, 80, 0, 0, 2, 67, 173, 176, 225, 29, 80, 24, 16, 0, 100, 234, 0, 0
+    ];
+    let gap: [u8; 20] = [
+        0, 80, 192, 0, 173, 176, 225, 29, 0, 0, 0, 43, 80, 16, 4, 48, 216, 86, 0, 0
+    ];
+    let full: [u8; 20] = [
+        0, 80, 192, 0, 173, 176, 225, 29, 0, 0, 4, 91, 80, 16, 0, 0, 216, 86, 0, 0
+    ];
+    let tail: [u8; 20] = [
+        192, 0, 0, 80, 0, 0, 4, 91, 173, 176, 225, 29, 80, 24, 16, 0, 99, 77, 0, 0
+    ];
+    let reopen: [u8; 20] = [
+        0, 80, 192, 0, 173, 176, 225, 29, 0, 0, 4, 91, 80, 16, 4, 48, 212, 38, 0, 0
+    ];
+    let received: [u8; 20] = [
+        0, 80, 192, 0, 173, 176, 225, 29, 0, 0, 4, 92, 80, 16, 4, 47, 212, 38, 0, 0
+    ];
+    let fin: [u8; 20] = [
+        192, 0, 0, 80, 0, 0, 4, 92, 173, 176, 225, 29, 80, 17, 16, 0, 200, 84, 0, 0
+    ];
+    let finack: [u8; 20] = [
+        0, 80, 192, 0, 173, 176, 225, 29, 0, 0, 4, 93, 80, 16, 4, 48, 212, 36, 0, 0
+    ];
+    let peer_fin: [u8; 20] = [
+        0, 80, 192, 0, 173, 176, 225, 29, 0, 0, 4, 93, 80, 17, 4, 48, 212, 35, 0, 0
+    ];
+    let last: [u8; 20] = [
+        192, 0, 0, 80, 0, 0, 4, 93, 173, 176, 225, 30, 80, 16, 16, 0, 200, 83, 0, 0
+    ];
+    mutable a: |c|::Connection;
+    let route: |c|::Route = |c|::Route {
+        local_ip: 0xc0000201,
+        remote_ip: 0xc0000202,
+        local_port: 49152,
+        remote_port: 80
+    };
+    check(|c|::open(@mutable a, route, 42, false));
+    expect(@mutable a, 0, @syn[..], "", false, false);
+    receive(@mutable a, 0, @synack[..]);
+    expect(@mutable a, 1, @ack[..], "", false, false);
+    mutable data: [u8; 1073];
+    data[0] = 97;
+    data[535] = 98;
+    data[536] = 99;
+    data[1071] = 100;
+    data[1072] = 101;
+    check(|c|::write(@mutable a, @data[..]) == 1073);
+    expect(@mutable a, 2, @first[..], @data[..536], false, false);
+    expect(@mutable a, 2, @second[..], @data[536..1072], false, false);
+    receive(@mutable a, 2, @gap[..]);
+    expect(@mutable a, 1001, "", "", false, false);
+    expect(@mutable a, 1002, @first[..], @data[..536], true, false);
+    receive(@mutable a, 1002, @full[..]);
+    expect(@mutable a, 1002, "", "", false, false);
+    check(|c|::deadline(@a) == 3002);
+    expect(@mutable a, 3002, @tail[..], @data[1072..], false, true);
+    receive(@mutable a, 3002, @full[..]);
+    receive(@mutable a, 3003, @reopen[..]);
+    expect(@mutable a, 3004, @tail[..], @data[1072..], true, false);
+    receive(@mutable a, 3004, @received[..]);
+    check(a.outgoing.first == a.outgoing.end && |c|::close(@mutable a));
+    expect(@mutable a, 3005, @fin[..], "", false, false);
+    receive(@mutable a, 3005, @finack[..]);
+    receive(@mutable a, 3006, @peer_fin[..]);
+    expect(@mutable a, 3007, @last[..], "", false, false);
+    check(a.phase in |c|::Phase::TimeWait);
+    expect(@mutable a, 123006, "", "", false, false);
+    check(a.phase in |c|::Phase::Closed);
+
+    machine receive(
+        a: @mutable |c|::Connection,
+        now: u64,
+        bytes: @[u8]
+    )
+        crashes? Trap
+    {
+        let status: |c|::Status = |c|::input(a, bytes, now);
+        check(status in |c|::Status::Accepted);
+    }
+
+    machine expect(
+        a: @mutable |c|::Connection,
+        now: u64,
+        header: @[u8],
+        data: @[u8],
+        retry: bool8,
+        probe: bool8
+    )
+        crashes? Trap
+    {
+        let v: |c|::Segment = |c|::poll(a, now);
+        let n: u64 = header.length;
+        let m: u64 = v.size;
+        check(v.retry == retry && v.probe == probe);
+        check(n <= m && m <= 556 && |slice|::bytes_equal(@v.bytes[..n], header) && |slice|::bytes_equal(@v.bytes[n..m], data));
+    }
+}
+
+machine deliver(
+    to: @mutable |c|::Connection,
+    part: @|c|::Segment,
+    now: u64
+)
+    crashes? Trap
+{
+    let n: u64 = part.size;
+    match n > 0 && n <= 556 {
+        true -> {
+            let status: |c|::Status = |c|::input(to, @part.bytes[..n], now);
+            check(status in |c|::Status::Accepted);
+        },
+        false -> check(false)
+    };
+}
+
+machine move_one(
+    sender: @mutable |c|::Connection,
+    receiver: @mutable |c|::Connection,
+    now: u64
+)
+    crashes? Trap
+{
+    let part: |c|::Segment = |c|::poll(sender, now);
+    deliver(receiver, @part, now);
+}
+
+machine test_fast_retransmit()
+    satisfies WindowTests::run
+{
+    mutable a: |c|::Connection;
+    mutable b: |c|::Connection;
+    pair(@mutable a, @mutable b);
+    mutable data: [u8; 2144];
+    data[0] = 1;
+    data[535] = 2;
+    data[1072] = 3;
+    data[2143] = 4;
+    check(|c|::write(@mutable a, @data[..]) == 2144);
+    let lost: |c|::Segment = |c|::poll(@mutable a, 4);
+    check(lost.size == 556 && !lost.retry);
+    move_one(@mutable a, @mutable b, 4);
+    move_one(@mutable b, @mutable a, 4);
+    move_one(@mutable a, @mutable b, 4);
+    move_one(@mutable b, @mutable a, 4);
+    check(!a.outgoing.retry_now && a.outgoing.duplicates == 2);
+    move_one(@mutable a, @mutable b, 4);
+    move_one(@mutable b, @mutable a, 4);
+    check(a.outgoing.retry_now && |rx|::available(@b.incoming) == 0);
+    let again: |c|::Segment = |c|::poll(@mutable a, 5);
+    check(again.retry && again.size == 556 && |slice|::bytes_equal(@lost.bytes[..], @again.bytes[..]));
+    check(a.outgoing.congestion == 1072 && a.outgoing.rto == 1000);
+    deliver(@mutable b, @again, 5);
+    move_one(@mutable b, @mutable a, 6);
+    check(a.outgoing.first == a.outgoing.end && a.outgoing.smoothed == 0 && a.outgoing.peer_window == 1952);
+    mutable out: [u8; 2144];
+    check(|c|::read(@mutable b, @mutable out[..]) == 2144 && |slice|::bytes_equal(@data[..], @out[..]));
+    move_one(@mutable b, @mutable a, 7);
+    check(a.outgoing.peer_window == 4096);
+}
+
+machine test_zero_window_close()
+    satisfies WindowTests::run
+{
+    mutable a: |c|::Connection;
+    mutable b: |c|::Connection;
+    pair(@mutable a, @mutable b);
+    mutable data: [u8; 4097];
+    data[0] = 7;
+    data[4095] = 8;
+    check(|c|::write(@mutable a, @data[..]) == 4096);
+    check(|c|::write(@mutable a, "x") == 0 && |c|::close(@mutable a));
+    check(|c|::write(@mutable a, "x") == 0);
+    pump(@mutable a, @mutable b, 8);
+    check(|rx|::available(@b.incoming) == 4096 && a.outgoing.peer_window == 0);
+    let waiting: |c|::Segment = |c|::poll(@mutable a, 5);
+    check(waiting.size == 0 && |c|::deadline(@a) == 1005);
+    mutable out: [u8; 4096];
+    check(|c|::read(@mutable b, @mutable out[..]) == 4096);
+    check(|slice|::bytes_equal(@out[..], @data[..4096]));
+    let lost: |c|::Segment = |c|::poll(@mutable b, 6);
+    check(lost.size == 20);
+    let probe: |c|::Segment = |c|::poll(@mutable a, 1005);
+    let rejected: |c|::Status = |c|::input(@mutable b, @probe.bytes[..20], 1005);
+    check(probe.size == 20 && probe.probe && (rejected in |c|::Status::Ignored));
+    move_one(@mutable b, @mutable a, 1006);
+    check(a.outgoing.peer_window == 4096 && |c|::deadline(@a) == 0);
+    move_one(@mutable a, @mutable b, 1007);
+    check((a.phase in |c|::Phase::FinWait1) && (b.phase in |c|::Phase::CloseWait));
+    check(|c|::write(@mutable b, "reply") == 5 && |c|::close(@mutable b));
+    move_one(@mutable b, @mutable a, 1008);
+    check((a.phase in |c|::Phase::FinWait2) && |rx|::available(@a.incoming) == 5);
+    move_one(@mutable a, @mutable b, 1009);
+    move_one(@mutable b, @mutable a, 1010);
+    check((b.phase in |c|::Phase::LastAck) && (a.phase in |c|::Phase::TimeWait));
+    move_one(@mutable a, @mutable b, 1011);
+    check(b.phase in |c|::Phase::Closed);
+}
+
+machine pump(
+    a: @mutable |c|::Connection,
+    b: @mutable |c|::Connection,
+    left: u8
+)
+    crashes? Trap
+    terminates by left
+{
+    transition left == 0 {
+        true -> {},
+        false -> one(a, b, left)
+    }
+}
+
+machine one(
+    a: @mutable |c|::Connection,
+    b: @mutable |c|::Connection,
+    left: u8
+)
+    requires left > 0
+    crashes? Trap
+    terminates by left
+{
+    move_one(a, b, 4);
+    move_one(b, a, 4);
+    pump(a, b, left - 1)
+}
+
+machine test_invalid_segments()
+    satisfies WindowTests::run
+{
+    mutable a: |c|::Connection;
+    mutable b: |c|::Connection;
+    pair(@mutable a, @mutable b);
+    check(|c|::write(@mutable a, "abc") == 3);
+    mutable s: |c|::Segment = |c|::poll(@mutable a, 4);
+    s.bytes[20] = 98;
+    let bad: |c|::Status = |c|::input(@mutable b, @s.bytes[..23], 5);
+    check((bad in |c|::Status::Invalid) && !b.ack_due && |rx|::available(@b.incoming) == 0);
+    mutable h: |tcp|::View = |tcp|::decode(@s.bytes[..23]);
+    h.acknowledgment = h.acknowledgment +% 1;
+    check(|tcp|::encode_ipv4(@mutable s.bytes[..23], h, 1, 2));
+    let future: |c|::Status = |c|::input(@mutable b, @s.bytes[..23], 6);
+    check((future in |c|::Status::Ignored) && b.ack_due && |rx|::available(@b.incoming) == 0);
+    h.flags = |tcp|::RST;
+    h.sequence = 0;
+    check(|tcp|::encode_ipv4(@mutable s.bytes[..20], h, 1, 2));
+    let inexact: |c|::Status = |c|::input(@mutable b, @s.bytes[..20], 7);
+    check((inexact in |c|::Status::Ignored) && (b.phase in |c|::Phase::Open));
+    h.sequence = 0xffffffff;
+    check(|tcp|::encode_ipv4(@mutable s.bytes[..20], h, 1, 2));
+    let exact: |c|::Status = |c|::input(@mutable b, @s.bytes[..20], 8);
+    check((exact in |c|::Status::Reset) && (b.phase in |c|::Phase::Reset) && !b.ack_due && |c|::deadline(@b) == 0);
+}
+
+machine test_crossed_fin()
+    satisfies WindowTests::run
+{
+    mutable a: |c|::Connection;
+    mutable b: |c|::Connection;
+    pair(@mutable a, @mutable b);
+    check(|c|::close(@mutable a) && |c|::close(@mutable b));
+    let left: |c|::Segment = |c|::poll(@mutable a, 4);
+    let right: |c|::Segment = |c|::poll(@mutable b, 4);
+    deliver(@mutable a, @right, 5);
+    deliver(@mutable b, @left, 5);
+    check((a.phase in |c|::Phase::Closing) && (b.phase in |c|::Phase::Closing));
+    let lost: |c|::Segment = |c|::poll(@mutable a, 5);
+    check(lost.size == 20);
+    move_one(@mutable b, @mutable a, 5);
+    check(a.phase in |c|::Phase::TimeWait);
+    let retry: |c|::Segment = |c|::poll(@mutable b, 1004);
+    check(retry.retry && retry.size == 20);
+    let duplicate: |c|::Status = |c|::input(@mutable a, @retry.bytes[..20], 1004);
+    check((duplicate in |c|::Status::Ignored) && a.deadline == 121004 && a.ack_due);
+    move_one(@mutable a, @mutable b, 1005);
+    check(b.phase in |c|::Phase::TimeWait);
+}
+
+machine test_timeout()
+    satisfies WindowTests::run
+{
+    mutable a: |c|::Connection;
+    mutable b: |c|::Connection;
+    pair(@mutable a, @mutable b);
+    check(|c|::write(@mutable a, "x") == 1);
+    _ = |c|::poll(@mutable a, 4);
+    retry(@mutable a, 1004);
+    retry(@mutable a, 3004);
+    retry(@mutable a, 7004);
+    retry(@mutable a, 15004);
+    retry(@mutable a, 31004);
+    retry(@mutable a, 63004);
+    let end: |c|::Segment = |c|::poll(@mutable a, 123004);
+    check(end.size == 0 && (a.phase in |c|::Phase::TimedOut) && |c|::deadline(@a) == 0);
+    check(|c|::close(@mutable b));
+    _ = |c|::poll(@mutable b, 0xfffffffffffffffe);
+    check(|c|::deadline(@b) == 0xffffffffffffffff);
+    _ = |c|::poll(@mutable b, 0xffffffffffffffff);
+    check((b.phase in |c|::Phase::TimedOut) && |c|::deadline(@b) == 0);
+
+    machine retry(
+        a: @mutable |c|::Connection,
+        now: u64
+    )
+        crashes? Trap
+    {
+        check(|c|::deadline(a) == now);
+        let seg: |c|::Segment = |c|::poll(a, now);
+        check(seg.retry && seg.size == 21);
+    }
+}
+
+machine test_lost_handshake()
+    satisfies WindowTests::run
+{
+    mutable a: |c|::Connection;
+    mutable b: |c|::Connection;
+    let route: |c|::Route = |c|::Route { local_ip: 1, remote_ip: 2, local_port: 1000, remote_port: 80 };
+    let reverse: |c|::Route = |c|::Route { local_ip: 2, remote_ip: 1, local_port: 80, remote_port: 1000 };
+    check(|c|::open(@mutable a, route, 0xffffffff, false));
+    check(|c|::open(@mutable b, reverse, 42, true));
+    _ = |c|::poll(@mutable a, 0);
+    move_one(@mutable a, @mutable b, 1000);
+    move_one(@mutable b, @mutable a, 1001);
+    _ = |c|::poll(@mutable a, 1002);
+    let retry: |c|::Segment = |c|::poll(@mutable b, 2001);
+    let ignored: |c|::Status = |c|::input(@mutable a, @retry.bytes[..24], 2002);
+    check(retry.retry && (ignored in |c|::Status::Ignored) && a.ack_due);
+    move_one(@mutable a, @mutable b, 2003);
+    check((b.phase in |c|::Phase::Open) && b.incoming.next == 0 && |c|::deadline(@b) == 0);
+}
+
+machine test_crossed_probes()
+    satisfies WindowTests::run
+{
+    mutable a: |c|::Connection;
+    mutable b: |c|::Connection;
+    pair(@mutable a, @mutable b);
+    mutable data: [u8; 4096];
+    check(|c|::write(@mutable a, @data[..]) == 4096);
+    pump(@mutable a, @mutable b, 8);
+    check(|c|::write(@mutable b, @data[..]) == 4096);
+    pump(@mutable b, @mutable a, 8);
+    check(a.outgoing.peer_window == 0 && b.outgoing.peer_window == 0);
+    check(|c|::write(@mutable a, "a") == 1 && |c|::write(@mutable b, "b") == 1);
+    _ = |c|::poll(@mutable a, 5);
+    _ = |c|::poll(@mutable b, 5);
+    let left: |c|::Segment = |c|::poll(@mutable a, 1005);
+    let right: |c|::Segment = |c|::poll(@mutable b, 1005);
+    check(left.probe && right.probe);
+    _ = |c|::input(@mutable a, @right.bytes[..21], 1006);
+    _ = |c|::input(@mutable b, @left.bytes[..21], 1006);
+    move_one(@mutable a, @mutable b, 1007);
+    move_one(@mutable b, @mutable a, 1007);
+    check(!a.ack_due && !b.ack_due && |rx|::available(@a.incoming) == 4096 && |rx|::available(@b.incoming) == 4096);
+}

@@ -1,0 +1,168 @@
+// RFC 6455 client opening. Caller supplies a fresh random nonce and validates
+// the transport peer. This package has no socket or random source.
+use {network_http}/wire.omg as http;
+use {network_http}/syntax.omg as s;
+use {network_url}/target.omg as url;
+use {crypto_openssl}/digest.omg;
+use {omega}/language/core/encoding/base64.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Opening {
+    bytes: [u8; 4608];
+    length: u64;
+    accept: [u8; 28];
+}
+
+public machine request(
+    endpoint: @[u8],
+    nonce: @[u8; 16]
+) -> Opening {
+    let peer: |url|::Target = |url|::prepare(endpoint);
+    mutable opening: Opening;
+    mutable scratch: [u8; 2048];
+    let size: u64 = |base64|::encode(@nonce[..], @mutable scratch, false, true);
+    mutable challenge: [u8; 60];
+    let ok: bool8 = size == 24 && |slice|::copy_bytes_range(@scratch[..], @mutable challenge[..], 0, 0, 24) && |slice|::copy_bytes_range(
+        "258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+        @mutable challenge[..],
+        0,
+        24,
+        36
+    );
+    let result: |digest|::Digest = |digest|::websocket_challenge(@challenge);
+    let ready: bool8 = ok && result.length == 20 && |base64|::encode(@result.bytes[..20], @mutable scratch, false, true) == 28 && |slice|::copy_bytes_range(
+        @scratch[..],
+        @mutable opening.accept[..],
+        0,
+        0,
+        28
+    ) && peer.status == |url|::OK && peer.path_length <= 4096 && peer.authority_length <= 259 && append(@mutable opening, "GET ") && append(
+        @mutable opening,
+        @peer.path[..peer.path_length]
+    ) && append(@mutable opening, " HTTP/1.1\r\nHost: ") && append(@mutable opening, @peer.authority[..peer.authority_length]) && append(
+        @mutable opening,
+        "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
+    ) && append(@mutable opening, @challenge[..24]) && append(@mutable opening, "\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    match !ready {
+        true -> {
+            opening.length = 0;
+        },
+        false -> {}
+    };
+    opening
+}
+
+machine append(
+    opening: @mutable Opening,
+    text: @[u8]
+) -> bool8 {
+    let at: u64 = opening.length;
+    let ok: bool8 = |slice|::copy_bytes_range(text, @mutable opening.bytes[..], 0, at, text.length);
+    match ok {
+        true -> {
+            opening.length = at +| text.length;
+        },
+        false -> {}
+    };
+    ok
+}
+
+public const READY: u8 = 1;
+public const SHORT: u8 = 2;
+public const REFUSED: u8 = 3;
+public data Switch [copy] {
+    status: u8;
+    consumed: u64;
+}
+
+data Seen {
+    connection: bool8;
+    upgrade: bool8;
+    accept: bool8;
+}
+
+// Retain the entire prefix up to the end of the headers. Any suffix is
+// already WebSocket data, including a partial first frame.
+public machine verify(
+    opening: @Opening,
+    prefix: @[u8],
+    eof: bool8
+) -> Switch {
+    mutable parser: |http|::Stream;
+    let parsed: u8 = |http|::feed(@mutable parser, prefix, eof);
+    mutable seen: Seen;
+    let valid: bool8 = opening.length != 0 && parsed == |http|::OK && parser.message.is_response && parser.message.status_code == 101 && parser.message.tunnel
+        && inspect(prefix, @parser.message, @opening.accept, @mutable seen, 0) && seen.connection && seen.upgrade && seen.accept;
+    transition {
+        valid -> Switch { status: READY, consumed: parser.message.consumed },
+        parsed == |http|::SHORT && opening.length != 0 -> Switch { status: SHORT, .. },
+        _ -> Switch { status: REFUSED, .. }
+    }
+}
+
+machine inspect(
+    bytes: @[u8],
+    message: @|http|::Message,
+    expected: @[u8; 28],
+    seen: @mutable Seen,
+    i: u64
+) -> bool8
+    requires i <= 64
+    terminates by 64u64 - i
+{
+    let ok: bool8 = i < message.count && i < 64 && field(bytes, message.fields[i], expected, seen);
+    transition {
+        i == message.count -> true,
+        !ok || i >= 64 -> false,
+        _ -> inspect(bytes, message, expected, seen, i + 1)
+    }
+}
+
+machine field(
+    bytes: @[u8],
+    f: |s|::Field,
+    expected: @[u8; 28],
+    seen: @mutable Seen
+) -> bool8 {
+    let from: u64 = f.name.offset;
+    let end: u64 = from +| f.name.length;
+    let a: u64 = f.value.offset;
+    let b: u64 = a +| f.value.length;
+    let ok: bool8 = match {
+        |s|::same(bytes, from, end, "connection", true) -> connection(bytes, a, b, seen, 64),
+        |s|::same(bytes, from, end, "upgrade", true) -> {
+            let valid: bool8 = !seen.upgrade && |s|::same(bytes, a, b, "websocket", true);
+            seen.upgrade = true;
+            valid
+        },
+        |s|::same(bytes, from, end, "sec-websocket-accept", true) -> {
+            let valid: bool8 = !seen.accept && |s|::same(bytes, a, b, @expected[..], false);
+            seen.accept = true;
+            valid
+        },
+        |s|::same(bytes, from, end, "sec-websocket-protocol", true) || |s|::same(bytes, from, end, "sec-websocket-extensions", true) -> false,
+        _ -> true
+    };
+    ok
+}
+
+machine connection(
+    bytes: @[u8],
+    at: u64,
+    end: u64,
+    seen: @mutable Seen,
+    left: u64
+) -> bool8
+    terminates by left
+{
+    let comma: u64 = |s|::find(bytes, at, end, 44);
+    let begin: u64 = |s|::trim_start(bytes, at, comma);
+    let stop: u64 = |s|::trim_end(bytes, begin, comma);
+    let valid: bool8 = begin < stop && |s|::token(bytes, begin, stop) && !|s|::same(bytes, begin, stop, "close", true);
+    seen.connection = seen.connection || |s|::same(bytes, begin, stop, "upgrade", true);
+    transition {
+        !valid || left == 0 -> false,
+        comma >= end -> true,
+        _ -> connection(bytes, comma + 1, end, seen, left - 1)
+    }
+}
