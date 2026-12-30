@@ -115,3 +115,7 @@ remote port. The provider checks grants on every operation.
 `make check-integrations/cathedral` includes complete IPv4 and IPv6 TCP
 handshakes, lost frames, retransmission, Ethernet padding, binding expiry,
 and a minimum-MTU ICMP quote forcing immediate TCP resegmentation.
+
+For an opt-in real Linux peer, see the [isolated TAP test](../../tests/tcp_linux).
+It drives an HTTP request and response through the same stream API
+over both IP families, including loss, a closed receive window and EOF.
