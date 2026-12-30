@@ -66,9 +66,11 @@ might survive. See [tests.omg](tests.omg) for full lifecycle examples.
 * Exact canonical origin and path including query, partition, credential
   mode and scope. Vary names compare case-insensitively and values compare
   byte-for-byte after trimming surrounding HTTP whitespace. Absence and
-  an empty field are different. Reject wildcard Vary, multiple Vary
-  lines, repeated selected request fields and selectors for Authorization,
-  Proxy-Authorization or Cookie.
+  an empty field are different. Combine comma lists and all Vary lines
+  into one set of up to eight distinct names. Repeated selectors and
+  their order do not change that set, including on 304. Reject wildcard
+  Vary, empty members, repeated selected request fields and selectors
+  for Authorization, Proxy-Authorization or Cookie.
 * Initial age is the greater of apparent age from Date and the Age value
   plus response delay. Add resident time on lookup. Missing Date uses
   receipt time. Freshness lifetime uses max-age before Expires. An
