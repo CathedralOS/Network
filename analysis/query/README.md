@@ -212,6 +212,19 @@ exact signed epoch seconds. It sets `Columns.frequency` and clears
 `Columns.tsv`. The application must check `Columns.valid` and scope
 before collecting values.
 
+### Numeric occurrences
+
+[Projection](projection.omg) accepts at most four distinct unsigned
+columns for `sums`, using the same indexed wire occurrences, offsets,
+lengths and counts as TSV. An empty list selects regular interval
+output. Reject address values, flags, methods, decimal times and text.
+[The numeric reader](numbers.omg) collects up to 64 occurrences from the
+selected event, metadata or wire report. For DNS over TCP, prefer
+message fields when present and fall back to the completing packet.
+Both value frequencies and [interval sums](../../tools/inspect/guides/intervals.md)
+use this traversal. A missing field contributes no occurrence while
+`@count` contributes zero.
+
 ## Single predicates
 
 The narrower `predicate.omg` API operates on just the report.

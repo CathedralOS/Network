@@ -282,8 +282,8 @@ long-sse: programs
 	  $(INSPECT) build/bulk-sse.pcap $$arguments --where 'sse.id=retained && sse.event=tick && sse.number=32768' | jq -es \
 	    'length==2 and .[0].packet==515 and .[1].ended==1 and .[1].discarded_tails==1 and .[1].selected==1 and .[1].events==32768 and .[1].data_bytes==7733248'; \
 	done
-	ulimit -s 6144; $(INSPECT) build/bulk-sse.pcap --decode sse 80 --interval 1 --where 'sse.event=tick' | jq -es \
-	  '.[-2].scanned==519 and .[-2].events==32768 and .[-2].packets==256 and .[-2].captured=="8398848" and .[-2].original=="8398848" and .[-1].selected==32768 and all(.[:-2][]; .events==128*.packets)'
+	ulimit -s 6144; $(INSPECT) build/bulk-sse.pcap --decode sse 80 --interval 1 --sum sse.data_length --where 'sse.event=tick' | jq -es \
+	  '.[-2].scanned==519 and .[-2].events==32768 and .[-2].packets==256 and .[-2].captured=="8398848" and .[-2].original=="8398848" and .[-1].selected==32768 and .[-2].measures[0].sum=="7733248" and all(.[:-2][]; .events==128*.packets and .events*236==(.measures[0].sum|tonumber))'
 
 .PHONY: long-http
 long-http: programs

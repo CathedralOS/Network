@@ -1,5 +1,13 @@
 # Streaming capture statistics
 
+- [Response latency](#response-latency)
+- [Value distributions](#value-distributions)
+- [Packet statistics](#packet-statistics)
+- [Streaming intervals](#streaming-intervals)
+- [Event intervals](#event-intervals)
+- [Numeric measures](#numeric-measures)
+
+
 ## Response latency
 
 Use [latency.omg](latency.omg) to combine paired durations measured
@@ -152,5 +160,28 @@ A packet that completes several matching events contributes its length
 once to `row.packets.counts`. Late, untimed and omitted events follow
 the same clock rules as their packets. Check `series.packets.saturated`
 and both omission counts before treating the totals as complete.
-See [event interval reports](../../tools/inspect/guides/statistics.md#event-intervals)
+See [event interval reports](../../tools/inspect/guides/intervals.md#event-intervals)
 for a DNS example.
+
+## Numeric measures
+
+Use [measures.omg](measures.omg) with a `Series` or the packet series
+inside an `EventSeries`. The optional `Accumulator` holds four unsigned
+measures for the same 64 clocks. Each clock has one active and one
+untimed group. The accumulator also holds the current packet and overall totals.
+
+1. For each selected packet or event, call
+   `include(@mutable accumulator, column_index, values)` once per requested
+   measure, passing all occurrences for that row. Use indices 0 to 3.
+   An empty slice contributes no row. A zero value contributes one.
+2. Save the packet series' `omitted` count. Observe the packet once with
+   the usual interval API. For a selected packet pass the returned
+   packet row to `advance(@mutable accumulator, @series, record, device, row, omitted)`.
+   Pair its result with the emitted interval. A late packet emits its own
+   group without changing the open one.
+3. At EOF use `remaining(@accumulator, row_index)` for each corresponding
+   nonempty packet row. `accumulator.totals` includes selected values from
+   omitted clocks. Check `saturated(@accumulator)` before using totals.
+
+The [CLI guide](../../tools/inspect/guides/intervals.md#numeric-measures)
+explains repeated fields and coalesced messages.

@@ -299,6 +299,7 @@ include tests/differential/latency.mk
 include tests/differential/tcp-analysis.mk
 include tests/differential/tcp-coverage.mk
 include tests/differential/event-intervals.mk
+include tests/differential/measures.mk
 .PHONY: sse-events
 compare: sse-events
 sse-events:
