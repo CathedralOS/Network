@@ -6,6 +6,7 @@ Use `--interval SECONDS` to count traffic on each capture clock. Set a
 [decimal width](#read-an-interval-start) to resolve short bursts. Choose a
 [packet scan](#traffic-intervals) for wire lengths or an
 [event scan](#event-intervals) for TCP and application observations.
+To compare several services at once, use [a shared service clock](timeline.md#count-services-on-a-shared-clock).
 Add [numeric measures](#numeric-measures) to compare several quantities
 in one pass. Run the commands from the Network root.
 
