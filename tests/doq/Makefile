@@ -33,8 +33,8 @@ check:
 
 trace: TRACE = strace -qq -e trace=network,close -o "$$output/connect.log"
 trace: check
-	test "$$(grep -c 'socket(AF_INET' build/doq/connect.log)" = 10
+	test "$$(grep -c 'socket(AF_INET' build/doq/connect.log)" = 18
 	test "$$(grep -c 'bind(.*sa_family=AF_INET6' build/doq/connect.log)" = 1
 	! grep -E 'SOCK_STREAM|connect\(' build/doq/connect.log
 	! grep -E 'send(to|msg|mmsg)\(' build/doq/connect.log | grep -Ev 'sin_port=htons\(1885[345]\).*inet_addr\("127.0.0.1"\)|sin6_port=htons\(18853\).*inet_pton\(AF_INET6, "::1"'
-	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 10) }' build/doq/connect.log
+	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 18) }' build/doq/connect.log

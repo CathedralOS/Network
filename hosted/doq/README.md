@@ -50,6 +50,20 @@ stream. It runs questions sequentially and closes the connection at the end
 of the lookup. No early data, plaintext fallback, zone transfer or DNSSEC
 validation is performed. Use [DNSSEC](../dnssec/) for local validation.
 
+## Confirm a browser destination
+
+[discover.confirm](discover.omg) accepts the resolver grant, source, numeric
+endpoint, server name and trust path, followed by the authorized site name,
+its independently granted candidate and the budget in milliseconds. It
+requires an HTTPS service record offering `h3` on that same host and port.
+For a non-default origin port use a named target as described by the
+[client selector](../../clients/dns/service.omg). On a match it asks for
+A or AAAA on the next stream and checks the exact address. Hints never
+substitute for an address answer. Missing or incompatible offers stop
+before the address query. Only `OK` confirms the route. The returned
+`ttl` is the shorter remaining lifetime rounded down to whole seconds.
+A result with less than one second left is refused.
+
 ## Verify
 
 Run `make -f tests/doq/Makefile trace` in an isolated dual-stack loopback
@@ -58,5 +72,5 @@ namespace with quiche 0.30.2, Knot 3.4.6, kdig, OpenSSL, ngtcp2's
 two local zones. A cross-zone CNAME requires two streams on one socket.
 The HTTP/3 peer rejects the ALPN offer. The test also changes the
 certificate name and root, leaves a port silent, exercises positive and
-negative cache hits and revokes a grant. The trace checks all ten sockets
+negative cache hits and revokes a grant. The trace checks all eighteen sockets
 close and confines datagrams to the three approved loopback ports.
