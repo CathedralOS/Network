@@ -10,6 +10,7 @@ PACKAGES += protocols/ndp stack/neighbor
 PACKAGES += analysis/conversations
 PACKAGES += clients/cookies
 PACKAGES += stack/routing
+PACKAGES += endpoints/tcp_window
 PACKAGES += protocols/url
 INTEGRATION = integrations/cathedral tests/replay
 CHECKS = $(addprefix check-,$(PACKAGES) $(INTEGRATION))
