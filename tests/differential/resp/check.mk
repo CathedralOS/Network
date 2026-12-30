@@ -34,6 +34,13 @@ resp:
 	timeout 10 $(INSPECT) $(RESP)/case-0.pcap --decode resp 16379 | jq -es 'length==2 and .[0]."resp.start_packet"==3 and .[0].packet==5 and (.[-1]|.gap==1 and .partial==1 and .overlap==1 and .invalid==1 and .unsupported==1 and .conflicting_repeats==1 and .duplicate_segments==1 and .reset==2)'
 	rc=0; timeout 10 $(INSPECT) $(RESP)/case-1.pcap --decode resp 16379 >$(RESP)/limited 2>/dev/null || rc=$$?; test "$$rc" = 4
 	jq -es 'length==1 and .[0].limit==1 and .[0].messages==0' $(RESP)/limited
-	@for options in '--decode resp 16379 --capture-exchanges' '--decode resp 16379 --latency' '--follow 1 --large --decode resp' '--decode resp 16379 --where mqtt.msgtype' '--decode mqtt 16379 --where resp.type'; do \
+	@for options in '--decode resp 16379 --capture-exchanges' \
+	    '--decode resp 16379 --latency' \
+	    '--follow 1 --large --decode resp' \
+	    '--decode resp 16379 --where mqtt.msgtype' \
+	    '--decode mqtt 16379 --where resp.type' \
+	    '--decode resp 16379 --tsv tls.record.length --where resp.type' \
+	    '--decode resp 16379 --tsv resp.number,tls.record.length' \
+	    '--decode resp 16379 --where resp.type||tls.record.length'; do \
 	  rc=0; timeout 10 $(INSPECT) $(RESP)/redis.pcap $$options >/dev/null 2>&1 || rc=$$?; test "$$rc" = 2; \
 	done
