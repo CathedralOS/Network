@@ -1,7 +1,7 @@
 # Internet wire primitives
 
 Import the network_internet package by path. The byte operations read and
-write big-endian 16- and 32-bit words. Prove the full field fits before
+write big-endian 16-, 32- and 48-bit words. Prove the full field fits before
 calling them. The preconditions use subtraction so offsets near the end
 of the integer range do not wrap.
 
