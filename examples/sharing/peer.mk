@@ -7,7 +7,7 @@ prepare:
 	@mkdir site
 	printf 'pong' >site/fast
 	case "$$MODE" in
-	    allowed|refused|stream|pressure|ambiguous) printf s;;
+	    allowed|refused|conflict|stream|pressure|ambiguous) printf s;;
 	    cancelled) printf c;;
 	    expired) printf t;;
 	    stale) printf x;;
@@ -36,7 +36,48 @@ verify:
 	    check 'Network DNS question retransmitted'
 	    awk '$$3 == "DROP" { if ($$1 != 1 || $$2 <= 0) exit 1; seen[$$4]++ } END { if (seen["udp"] != 1 || seen["tcp"] != 1) exit 1 }' drops.log
 	fi
-	test "$$(grep -Fc 'query[A] omega.invalid' "../$$MODE-dns.log")" = "$$queries"
+	capture="../$$MODE.pcap"
+	fields() {
+	    timeout 10 tshark -r "$$capture" -o ip.check_checksum:TRUE -o udp.check_checksum:TRUE -o tcp.check_checksum:TRUE -Y "$$1" -Tfields -e "$$2" </dev/null
+	}
+	if test "$${TRANSPORT:-}" = tap && test "$${IP_VERSION:-4}" = 6; then
+	    grep -Fq 'RTR-SOLICIT(guest-tap)' "../$$MODE-dns.log"
+	    grep -Fq 'RTR-ADVERT(guest-tap) 2001:db8:1::' "../$$MODE-dns.log"
+	    fields 'ip || arp || (icmpv6 && !(icmpv6.checksum.status == 1))' frame.number >unexpected.tsv
+	    test ! -s unexpected.tsv
+	    fields 'icmpv6.type == 133 && ipv6.src == :: && eth.src == 52:54:00:12:34:56' frame.number >router-request.tsv
+	    fields 'icmpv6.type == 134 && ipv6.src == fe80::2 && eth.src == 52:55:0a:00:02:02' frame.number >router-advert.tsv
+	    fields 'icmpv6.type == 135 && ipv6.src == :: && icmpv6.nd.ns.target_address == 2001:db8:1::15 && eth.src == 52:54:00:12:34:56' frame.number >probes.tsv
+	    test "$$(wc -l <probes.tsv)" = 1
+	    test "$$(head -1 router-request.tsv)" -lt "$$(cat probes.tsv)"
+	    test "$$(head -1 router-advert.tsv)" -lt "$$(cat probes.tsv)"
+	    if test "$$MODE" = conflict; then
+	        check 'Network IPv6 duplicate address refused'
+	        check 'Cathedral kernel: initial program stopped: Returned(102)'
+	        if check 'Network SLAAC and duplicate address detection verified' || check 'Network reader has no device'; then exit 1; fi
+	        fields 'icmpv6.type == 136 && eth.src == 52:55:0a:00:02:02 && icmpv6.nd.na.target_address == 2001:db8:1::15' frame.number >duplicate.tsv
+	        test "$$(cat probes.tsv)" -lt "$$(head -1 duplicate.tsv)"
+	        fields 'dns || tcp || (ipv6.src == 2001:db8:1::15 && eth.src == 52:54:00:12:34:56)' frame.number >after-conflict.tsv
+	        test ! -s after-conflict.tsv
+	        test ! -s access.log
+	        exit 0
+	    fi
+	    check 'Network SLAAC and duplicate address detection verified'
+	    answer=2001:db8:1::2
+	    if test "$$MODE" = refused; then answer=2001:db8:1::9; fi
+	    fields 'dns.flags.response == 0 && ipv6.src == 2001:db8:1::15 && dns.qry.type == 28' frame.number >queries.tsv
+	    fields "dns.flags.response == 1 && ipv6.src == 2001:db8:1::2 && dns.aaaa == $$answer" frame.number >answers.tsv
+	    test "$$(cat probes.tsv)" -lt "$$(head -1 queries.tsv)"
+	    test "$$(wc -l <queries.tsv)" = "$$queries"
+	    test "$$(wc -l <answers.tsv)" = 1
+	    if test "$$MODE" = refused; then
+	        fields 'tcp' frame.number >refused.tsv
+	        test ! -s refused.tsv
+	    fi
+	fi
+	query=A
+	if test "$${IP_VERSION:-4}" = 6; then query=AAAA; fi
+	test "$$(grep -Fc "query[$$query] omega.invalid" "../$$MODE-dns.log")" = "$$queries"
 	if test "$$MODE" = refused; then
 	    check 'Network DNS destination refused'
 	    check 'Cathedral kernel: initial program stopped: Returned(12)'
@@ -44,7 +85,7 @@ verify:
 	    test ! -s access.log
 	    exit 0
 	fi
-	check 'Network DNS A answer matched'
+	check "Network DNS $$query answer matched"
 	check 'Network reader has no device'
 	test "$$(grep -ac 'Network TCP recovered omitted GET' "$$log")" = 2
 	held=$$(line 'Network reader withholding first page credit')
@@ -102,10 +143,6 @@ verify:
 	    grep -F "$$request|" access.log | grep -Fq "|$$accept"
 	fi
 	grep -Fxq 'GET /slow HTTP/1.1|omega.invalid:18181|200|8192|-|-' access.log
-	capture="../$$MODE.pcap"
-	fields() {
-	    timeout 10 tshark -r "$$capture" -o ip.check_checksum:TRUE -o udp.check_checksum:TRUE -o tcp.check_checksum:TRUE -Y "$$1" -Tfields -e "$$2" </dev/null
-	}
 	if test -s site/feed.sse; then
 	    timeout 10 tshark -r "$$capture" -o http.desegment_body:FALSE -d tcp.port==18181,http \
 	        -Y 'http.response && tcp.dstport == 41812' -Tfields -e http.content_type -e http.content_length </dev/null >media.tsv
@@ -130,20 +167,26 @@ verify:
 	    fields 'tcp.srcport == 41812 && tcp.flags.fin == 1' frame.number >fast-stop.tsv
 	fi
 	if test "$${TRANSPORT:-}" = tap; then
-	    check 'Network answered DHCP peer ARP refresh'
-	    check 'Network DHCP lease and ARP probes verified'
-	    grep -Fq 'DHCPACK(guest-tap) 10.0.2.15 52:54:00:12:34:56' "../$$MODE-dns.log"
-	    fields 'dhcp' dhcp.option.dhcp >dhcp.tsv
-	    printf '1\n2\n3\n5\n' | cmp - dhcp.tsv
-	    fields 'arp.opcode == 1 && arp.src.proto_ipv4 == 0.0.0.0 && arp.dst.proto_ipv4 == 10.0.2.15' frame.number >probes.tsv
-	    test "$$(wc -l <probes.tsv)" = 3
-	    fields 'dns.flags.response == 0 && ip.src == 10.0.2.15' frame.number >queries.tsv
-	    fields 'dns.flags.response == 1 && ip.src == 10.0.2.2' frame.number >answers.tsv
+	    if test "$$query" = AAAA; then
+	        check 'Network answered IPv6 peer solicitation'
+	        fields 'icmpv6.type == 135 && ipv6.src == 2001:db8:1::2 && icmpv6.nd.ns.target_address == 2001:db8:1::15' frame.number >discover.tsv
+	        fields 'icmpv6.type == 136 && ipv6.src == 2001:db8:1::15 && eth.dst == 52:55:0a:00:02:02 && icmpv6.nd.na.target_address == 2001:db8:1::15' frame.number >refresh.tsv
+	    else
+	        check 'Network answered DHCP peer ARP refresh'
+	        check 'Network DHCP lease and ARP probes verified'
+	        grep -Fq 'DHCPACK(guest-tap) 10.0.2.15 52:54:00:12:34:56' "../$$MODE-dns.log"
+	        fields 'dhcp' dhcp.option.dhcp >dhcp.tsv
+	        printf '1\n2\n3\n5\n' | cmp - dhcp.tsv
+	        fields 'arp.opcode == 1 && arp.src.proto_ipv4 == 0.0.0.0 && arp.dst.proto_ipv4 == 10.0.2.15' frame.number >probes.tsv
+	        test "$$(wc -l <probes.tsv)" = 3
+	        fields 'dns.flags.response == 0 && ip.src == 10.0.2.15' frame.number >queries.tsv
+	        fields 'dns.flags.response == 1 && ip.src == 10.0.2.2' frame.number >answers.tsv
+	        fields 'arp.opcode == 1 && arp.src.proto_ipv4 == 10.0.2.2 && arp.dst.proto_ipv4 == 10.0.2.15' frame.number >discover.tsv
+	        fields 'arp.opcode == 2 && eth.src == 52:54:00:12:34:56 && eth.dst == 52:55:0a:00:02:02 && arp.src.proto_ipv4 == 10.0.2.15 && arp.dst.proto_ipv4 == 10.0.2.2' frame.number >refresh.tsv
+	    fi
 	    test "$$(wc -l <queries.tsv)" = "$$queries"
 	    test "$$(wc -l <answers.tsv)" = 1
 	    fields 'tcp.dstport == 41811 && tcp.len > 0' frame.number >slow-data.tsv
-	    fields 'arp.opcode == 1 && arp.src.proto_ipv4 == 10.0.2.2 && arp.dst.proto_ipv4 == 10.0.2.15' frame.number >discover.tsv
-	    fields 'arp.opcode == 2 && eth.src == 52:54:00:12:34:56 && eth.dst == 52:55:0a:00:02:02 && arp.src.proto_ipv4 == 10.0.2.15 && arp.dst.proto_ipv4 == 10.0.2.2' frame.number >refresh.tsv
 	    test "$$(head -1 slow-data.tsv)" -lt "$$(head -1 discover.tsv)"
 	    test "$$(head -1 discover.tsv)" -lt "$$(head -1 refresh.tsv)"
 	    test "$$(head -1 refresh.tsv)" -lt "$$(head -1 fast-stop.tsv)"
