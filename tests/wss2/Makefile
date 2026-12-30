@@ -54,10 +54,10 @@ run:
 	kill -0 "$$peer"
 	if test '$(CASE)' = wss2_browser; then
 		printf echoecho | cmp - client.out
-		printf 'ready\npage /visit\nanonymous\necho\nclosed\nanonymous\necho\nclosed\npage /check\nredirect\noversized\nprivate\necho\nverified 2097152\nclosed\npage /final\nstalled /blocked\nstalled /flood\n' | diff -u - observed
-		test "$$(grep -c 'connect(' sockets)" = 10
-		test "$$(grep -c 'sin_port=htons(38091).*inet_addr("127.0.0.1")' sockets)" = 10
-		awk -F '[(),]' '/connect\(.*AF_INET/ { live[$$2]=1 } /close\(.*= 0$$/ && live[$$2] { delete live[$$2]; closed++ } END { exit (closed != 10) }' sockets
+		printf 'ready\npage /visit\nanonymous\necho\nclosed\nanonymous\necho\nclosed\npage /check\nredirect\noversized\nprivate\necho\nverified 2097152\nclosed\nchoice /choice/missing\nchoice /choice/wrong\nchoice /choice/extension\nchoice /choice/anon\nchoice /choice/ok\npage /final\nstalled /blocked\nstalled /flood\n' | diff -u - observed
+		test "$$(grep -c 'connect(' sockets)" = 15
+		test "$$(grep -c 'sin_port=htons(38091).*inet_addr("127.0.0.1")' sockets)" = 15
+		awk -F '[(),]' '/connect\(.*AF_INET/ { live[$$2]=1 } /close\(.*= 0$$/ && live[$$2] { delete live[$$2]; closed++ } END { exit (closed != 15) }' sockets
 		exit 0
 	fi
 	grep -qx multiplexed observed

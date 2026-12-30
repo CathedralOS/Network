@@ -36,11 +36,17 @@ expected ordering. A successful client exit alone is insufficient.
 Run `make -f tests/http3/websocket/Makefile browser` to verify both
 families in the same isolated namespace. For bind and close evidence
 pass `TRACE='strace -qq -e bind,close,connect,sendto -o trace.log'`.
-The [client](browser/main.omg) opens eight connections per family.
-The anonymous page, tunnel and next page carry no cookies. A credentialed
+The [client](browser/main.omg) opens thirteen connections per family.
+The anonymous page, two tunnels and next page carry no cookies. A credentialed
 page seeds a secure HttpOnly cookie and a separate page-only cookie.
 The peer checks that only the former reaches CONNECT. A redirect and a
 duplicate content type both try to overwrite it and must fail before
 Opened. The final tunnel rotates the token. The next page must send the
 page-only cookie first and the new token second. Grant refusals, changed
 trust, credential mode mismatches and revocation add no connections.
+
+Both credential modes exercise an exact `chat.v2` selection. Three
+additional private tunnels present the wrong case, duplicate matching
+selections and no selection. They cannot change the next request's
+cookie. Empty, comma-separated and unknown-credential grants fail
+before binding.

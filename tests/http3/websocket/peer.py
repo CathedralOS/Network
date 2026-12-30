@@ -56,21 +56,30 @@ class Peer(QuicConnectionProtocol):
                     return
                 assert not message.stream_ended
                 Peer.attempts += 1
-                credentials = [(b"cookie", b"token=seed")] if SCENARIO == "browser" and Peer.attempts > 1 else []
+                credentials = [(b"cookie", b"token=seed")] if SCENARIO == "browser" and Peer.attempts > 2 else []
+                choice = [(b"sec-websocket-protocol", b"chat.v2")]
+                selecting = SCENARIO == "browser" and Peer.attempts in (2, 5, 6, 7, 8)
                 assert message.headers == [
                     (b":method", b"CONNECT"), (b":protocol", b"websocket"), (b":scheme", b"https"),
                     (b":authority", b"fixture.test:35461"), (b":path", b"/echo"),
                     (b"origin", b"https://fixture.test:35461"), (b"sec-websocket-version", b"13"),
-                ] + credentials, message.headers
+                ] + credentials + (choice if selecting else []), message.headers
                 print("connect", flush=True)
                 self.socket = Connection(ConnectionType.SERVER)
                 headers = [(b":status", b"200")]
                 if SCENARIO == "browser":
-                    if Peer.attempts == 2:
-                        headers = [(b":status", b"302"), (b"location", b"/never")]
                     if Peer.attempts == 3:
+                        headers = [(b":status", b"302"), (b"location", b"/never")]
+                    if Peer.attempts == 4:
                         headers.extend([(b"content-type", b"text/plain")] * 2)
-                    value = b"opened" if Peer.attempts == 4 else b"denied"
+                    if Peer.attempts in (2, 8):
+                        headers.extend(choice)
+                    if Peer.attempts == 5:
+                        headers.append((b"sec-websocket-protocol", b"Chat.v2"))
+                    if Peer.attempts == 6:
+                        headers.extend(choice * 2)
+                    # Attempt 7 deliberately omits a required selection.
+                    value = {8: b"seed", 9: b"opened"}.get(Peer.attempts, b"denied")
                     headers.append((b"set-cookie", b"token=" + value + b"; Path=/; Secure; HttpOnly"))
                 if SCENARIO == "silent":
                     return
