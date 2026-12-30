@@ -569,3 +569,22 @@ TCP data bytes on one stream, checks the final event's packet, offset and
 ordinal, and requires both FINs. The inspector runs with a 6144 KiB stack.
 Inputs are generated offline with opaque synthetic TLS application data.
 No large capture file is written.
+
+## Merge captures while correcting an independent clock
+
+Run `make -f tests/benchmarks/capture/Makefile merge-large` on Linux
+with GNU time. Two synthetic producers stream over 4 GiB each. One
+writes microsecond PCAP. The other writes big-endian PCAPNG with a
+−3 second interface offset and nanosecond resolution. The
+[merger](../../../tools/segments/#merge-recordings-from-different-clocks)
+maps −3 and 3 measured seconds onto 0 and 6 reference seconds. A second
+process reads the result as it arrives. The check compares each packet
+number, input interface, corrected epoch and captured length, including
+the two distinct sentinel packets after the 4 GiB boundaries.
+
+A local Linux x86-64 run with a 6 MiB stack limit forwarded
+131,074 packets and 8,590,983,264 record bytes in 20.15 seconds.
+GNU time reported 3,200 KiB peak RSS for the timed merge command.
+Time includes waiting on the producers and on the inspector and awk
+consumer. This single run measures the full streaming pipeline with
+large records, including backpressure. It excludes compilation.

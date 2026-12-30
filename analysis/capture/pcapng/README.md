@@ -173,3 +173,18 @@ For storage in a format without a 128-bit integer, use
 indicates an unknown or invalid value. See [paired capture output](../../../tools/inspect/guides/captures.md#compare-packet-clocks)
 for a consumer and [clock tests](tests.omg) for extreme offsets and
 borrowing across all 127 fractional places.
+
+### Write corrected timestamps
+
+For [calibrated merge](../../../tools/segments/#merge-recordings-from-different-clocks)
+use [recording.select_clock](recording.omg) before describing an output
+interface. Require a valid result, set resolution 9 and use the returned
+signed seconds offset. The writer uses offset zero when possible.
+Otherwise it takes the latest whole-second origin at or before the
+first reference anchor, capped at the largest signed offset. A range
+that still exceeds the unsigned tick limit fails.
+
+Call `recording.encode` on each successfully projected instant. Check
+`valid` before writing `timestamp`. A zero tick is a valid reading.
+The encoder rejects fractional nanoseconds and out-of-range readings.
+Keep the unmodified input clock for checking the original packet order.
