@@ -26,6 +26,8 @@ check: programs
 	test ! -s build/short.jsonl
 	$(GENERATE) r </dev/null | $(INSPECT) /dev/stdin --follow 1 --raw-a >build/ordered.bin
 	for n in {65..96}; do head -c 32768 /dev/zero | tr '\000' "\\$$(printf '%03o' $$n)"; done | cmp - build/ordered.bin
+	$(GENERATE) R </dev/null | $(INSPECT) /dev/stdin --follow 1 --sequence >build/oversize-sequence.jsonl
+	grep -Fq '"packets":34,"samples":0,"ahead":1,"behind":32' build/oversize-sequence.jsonl
 	status=0; $(GENERATE) R </dev/null | $(INSPECT) /dev/stdin --follow 1 --raw-a >build/over-budget.bin || status=$$?; test $$status = 4
 	test ! -s build/over-budget.bin
 	$(GENERATE) f </dev/null >build/flows.pcap

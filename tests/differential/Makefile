@@ -105,6 +105,15 @@ compare:
 	timeout 10 $(INSPECT) $(D)/tcp.pcap --follow 1 --hex >$(D)/follow.jsonl
 	timeout 10 $(TSHARK) -n -r $(D)/tcp.pcap -T json -e frame.number -e tcp.stream -e frame.len -e frame.cap_len -e tcp.len -e tcp.seq_raw -e tcp.payload -e tcp.srcport >$(D)/follow.tshark
 	jq -ne --slurpfile observed $(D)/follow.jsonl --slurpfile reference $(D)/follow.tshark -f $(SRC)/follow.jq
+	for tuple in export:1:0 application:1:0 application:9:1 tcp:1:0; do \
+	  IFS=: read -r name first stream <<<"$$tuple"; \
+	  capture=tools/inspect/fixtures/$$name.pcap; target=$(D)/sequence-$$name-$$first; \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -o tcp.relative_sequence_numbers:FALSE -Y "tcp.stream==$$stream" -T json -e frame.number -e tcp.seq_raw -e tcp.nxtseq -e tcp.ack_raw -e tcp.window_size_value -e tcp.len -e tcp.analysis.acks_frame -e tcp.analysis.ack_rtt -e tcp.analysis.lost_segment >"$$target.reference"; \
+	  timeout 10 $(INSPECT) "$$capture" --follow "$$first" --sequence >"$$target.rows"; \
+	  jq -es --argjson first "$$first" --slurpfile reference "$$target.reference" -f $(SRC)/sequence.jq "$$target.rows"; \
+	done
+	jq -es '.[-1].samples==6 and .[-1].pending==0 and .[3].acks_packet==3 and .[3].ack_rtt_ticks=="1000000"' $(D)/sequence-export-1.rows
+	jq -es '.[-1].ahead==1 and .[-1].behind==2 and .[1].distance==1 and .[1].discarded==1 and .[-1].samples==0' $(D)/sequence-tcp-1.rows
 	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/export.pcap -q -z follow,tcp,raw,0 >$(D)/raw.tshark
 	timeout 10 $(INSPECT) tools/inspect/fixtures/export.pcap --follow 1 --raw-a | od -An -tx1 -v | tr -d ' \n' >$(D)/raw-a
 	timeout 10 $(INSPECT) tools/inspect/fixtures/export.pcap --follow 1 --raw-b | od -An -tx1 -v | tr -d ' \n' >$(D)/raw-b
