@@ -124,6 +124,17 @@ from the same answer. DNS flags accept `true` and `false`. A conjunction
 such as `dns.answer.type=28 && dns.answer.ttl<60` can match different
 records in one packet. Inspect the tree to associate values by answer.
 
+For IN HTTPS and SVCB answers, `dns.svcb.target=example.test` matches
+the wire target case-insensitively. Use `dns.svcb.target=.` for the root
+label. The target remains distinct from the owner. `dns.svcb.alpn=h3`
+matches an entire, case-sensitive protocol ID. ALPN literals accept 1–255
+ASCII letters, digits, dots, slashes, underscores and hyphens. Both names
+support bare presence, equality, inequality and `in`, sharing the four
+literal slots above. Every comparison is existential across occurrences.
+Use `! (dns.svcb.alpn=h3)` to exclude packets offering h3 even when h2
+also occurs. `dns.svcb.ipv4_hint` and `dns.svcb.ipv6_hint` accept IP
+addresses and prefixes independently of the A and AAAA predicates.
+
 ## Protocol presence and either endpoint
 
 Bare layer names test whether the dissector entered that protocol.

@@ -510,6 +510,17 @@ work on labels without printing names. The separate `--dns` view includes
 names. Use `--tree` to associate each answer's fields or inspect partial
 evidence and limits.
 
+Select an HTTPS answer advertising h3 and inspect its address hints.
+
+```sh
+build/inspect/inspect tests/differential/svcb.pcap --tree --where 'dns.svcb.target=edge.fixture.test && dns.svcb.alpn=h3 && dns.svcb.ipv6_hint=2001:db8::/32'
+build/inspect/inspect tests/differential/svcb.pcap --tsv dns.svcb.priority,dns.svcb.param.key,dns.svcb.port --where dns.svcb
+```
+
+The target and ALPN predicates compare captured bytes without printing
+them. The tree exposes their lengths and spans. A hint carries no address
+authorization, and an offered ALPN does not establish its use.
+
 ## DNS over TCP
 
 ```sh

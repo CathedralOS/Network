@@ -192,6 +192,17 @@ compare:
 	timeout 10 $(INSPECT) $(D)/ndp.pcap --tsv icmp.type,ndp.option.type --where 'ndp && ((ndp.prefix=2001:db8::/32 && ndp.prefix.autonomous=true) || (ndp.target=fe80::2 && ndp.target_mac=02:00:00:00:00:02))' >$(D)/ndp.actual.tsv
 	tail -n +2 $(D)/ndp.actual.tsv | diff -u $(D)/ndp.reference.tsv -
 	test "$$(wc -l <$(D)/ndp.reference.tsv)" = 2
+	timeout 10 $(TSHARK) -n -r $(SRC)/svcb.pcap -T fields -e frame.number -e dns.svcb.svcpriority -e dns.svcb.svcparam.key -e dns.svcb.svcparam.mandatory.key -e dns.svcb.svcparam.alpn.length -e dns.svcb.svcparam.port >$(D)/svcb.reference
+	timeout 10 $(INSPECT) $(SRC)/svcb.pcap --tsv dns.svcb.priority,dns.svcb.param.key,dns.svcb.mandatory.key,dns.svcb.alpn.length,dns.svcb.port --where 'dns.svcb && frame.status=ok && ipv4.checksum_valid=true' >$(D)/svcb.actual
+	tail -n +2 $(D)/svcb.actual | diff -u $(D)/svcb.reference -
+	test "$$(wc -l <$(D)/svcb.reference)" = 3
+	timeout 10 $(TSHARK) -n -r $(SRC)/svcb.pcap -Y 'dns.svcb.targetname == "edge.fixture.test" && dns.svcb.svcparam.alpn == "h3" && dns.svcb.svcparam.ipv4hint.ip == 192.0.2.2 && dns.svcb.svcparam.ipv6hint.ip == 2001:db8::/32' -T fields -e frame.number >$(D)/service.reference
+	timeout 10 $(INSPECT) $(SRC)/svcb.pcap --tree --where 'dns.svcb.target=EDGE.fixture.test && dns.svcb.alpn=h3 && dns.svcb.ipv4_hint=192.0.2.2 && dns.svcb.ipv6_hint=2001:db8::/32' >$(D)/service.jsonl
+	jq -r .packet $(D)/service.jsonl | diff -u $(D)/service.reference -
+	jq -es 'length==1 and .[0].layers[-1].name=="dns.svcb" and .[0].layers[-1].offset==74 and .[0].layers[-1].parent==.[0].layers[-2].id and .[0].layers[-2].name=="dns.answer"' $(D)/service.jsonl
+	! grep -E 'fixture|edge|h[23]' $(D)/service.jsonl
+	timeout 10 $(INSPECT) $(SRC)/svcb.pcap --where 'dns.svcb.priority=0 && dns.svcb.target=svc.fixture.test && !dns.svcb.alpn' | jq -es 'map(.packet)==[2]'
+	timeout 10 $(INSPECT) $(SRC)/svcb.pcap --where 'dns.svcb.alpn=dot && dns.svcb.port=853 && dns.svcb.target=.' | jq -es 'map(.packet)==[3]'
 	timeout 10 $(TSHARK) -n -r $(SRC)/icmp-quotes.pcap -o tcp.relative_sequence_numbers:FALSE -T fields -e frame.number -e udp.srcport -e udp.dstport -e udp.length -e tcp.srcport -e tcp.dstport -e tcp.seq -e icmpv6.echo.sequence_number >$(D)/quotes.reference
 	timeout 10 $(INSPECT) $(SRC)/icmp-quotes.pcap --tsv icmp.quote.udp.src_port,icmp.quote.udp.dst_port,icmp.quote.udp.length,icmp.quote.tcp.src_port,icmp.quote.tcp.dst_port,icmp.quote.tcp.seq,icmp.quote.echo.sequence --where 'icmp.quote && !tcp && !udp && icmp.checksum_status=2 && frame.status=ok' >$(D)/quotes.actual
 	tail -n +2 $(D)/quotes.actual | diff -u $(D)/quotes.reference -
