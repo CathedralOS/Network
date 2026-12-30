@@ -1,0 +1,281 @@
+use {network_dns}/wire.omg as dns;
+
+public const QUERY: u8 = 1;
+public const MATCHED: u8 = 2;
+public const AMBIGUOUS: u8 = 3;
+public const UNMATCHED: u8 = 4;
+public const INCOMPLETE: u8 = 5;
+public const UNSUPPORTED: u8 = 6;
+public const INVALID: u8 = 7;
+
+// Flow identifies the unordered pair of transport endpoints within one
+// capture and interface. Tick is a monotonic observation clock.
+public data Event [copy] {
+    record_id: u64;
+    flow: u64;
+    direction: u8;
+    tick: u64;
+}
+
+public data Finding [copy] {
+    status: u8;
+    packet: u64;
+    request: u64;
+    matches: u64;
+    candidates: [u64; 16];
+    expired: u64;
+    expired_ids: [u64; 16];
+    evicted: u64;
+    history_lost: bool8;
+    id: u16;
+    flags: u16;
+    kind: u16;
+    wire_status: u8;
+}
+
+public data Pending [copy] {
+    source: Event;
+    lifetime: u64;
+    id: u16;
+    kind: u16;
+    class_code: u16;
+    name: |dns|::Name;
+}
+
+public data Table {
+    slots: [Pending; 16];
+    tick: u64;
+    uncertain_for: u64;
+}
+
+// The caller supplies a complete measured message or its captured prefix.
+// A match is evidence from the question only, independent of answer validity.
+public machine observe(
+    t: @mutable Table,
+    e: Event,
+    bytes: @[u8],
+    lifetime: u64
+) -> Finding {
+    let m: |dns|::Message = |dns|::inspect(bytes);
+    mutable f: Finding;
+    f.packet = e.record_id;
+    f.id = m.id;
+    f.flags = m.flags;
+    f.kind = m.kind;
+    f.wire_status = m.status;
+    let valid: bool8 = e.record_id != 0 && e.flow != 0 && e.direction <= 1 && e.tick >= t.tick && lifetime != 0;
+    match valid {
+        true -> {
+            t.uncertain_for = t.uncertain_for -| (e.tick -| t.tick);
+            t.tick = e.tick;
+            expire(t, e.tick, @mutable f, 16);
+            f.status = correlate(t, e, bytes, lifetime, m, @mutable f);
+        },
+        false -> {
+            f.status = INVALID;
+        }
+    };
+    f.history_lost = t.uncertain_for != 0;
+    f
+}
+
+machine expire(
+    t: @mutable Table,
+    now: u64,
+    f: @mutable Finding,
+    left: u64
+)
+    requires left <= 16
+    terminates by left
+{
+    transition left == 0 {
+        true -> {},
+        false -> advance(t, now, f, left)
+    }
+
+    machine advance(
+        t: @mutable Table,
+        now: u64,
+        f: @mutable Finding,
+        left: u64
+    )
+        requires left <= 16 && left > 0
+        terminates by left
+    {
+        let i: u64 = left - 1;
+        let origin: Event = t.slots[i].source;
+        let count: u64 = f.expired;
+        match origin.record_id != 0 && now -| origin.tick >= t.slots[i].lifetime && count < 16 {
+            true -> {
+                f.expired_ids[count] = origin.record_id;
+                f.expired = count + 1;
+                t.slots[i].source.record_id = 0;
+            },
+            false -> {}
+        };
+        expire(t, now, f, i)
+    }
+}
+
+machine correlate(
+    t: @mutable Table,
+    e: Event,
+    bytes: @[u8],
+    lifetime: u64,
+    m: |dns|::Message,
+    f: @mutable Finding
+) -> u8 {
+    transition {
+        m.status == |dns|::SHORT -> INCOMPLETE,
+        m.status == |dns|::LIMIT -> UNSUPPORTED,
+        m.status != |dns|::OK -> INVALID,
+        m.questions != 1 || (m.flags & 0x7800) != 0 -> UNSUPPORTED,
+        _ -> dispatch(t, e, bytes, lifetime, m, f)
+    }
+
+    machine dispatch(
+        t: @mutable Table,
+        e: Event,
+        bytes: @[u8],
+        lifetime: u64,
+        m: |dns|::Message,
+        f: @mutable Finding
+    ) -> u8 {
+        let name: |dns|::Name = |dns|::read_name(bytes, 12);
+        let key: Pending = Pending {
+            source: e,
+            lifetime: lifetime,
+            id: m.id,
+            kind: m.kind,
+            class_code: m.class_code,
+            name: name
+        };
+        transition (m.flags & 0x8000) == 0 {
+            true -> remember(t, @key, f),
+            false -> response(t, @key, f)
+        }
+    }
+}
+
+// Keep duplicates. Repeated observations may be retransmissions or
+// distinct requests with the same ID. Resolve only a unique candidate.
+machine remember(
+    t: @mutable Table,
+    key: @Pending,
+    f: @mutable Finding
+) -> u8 {
+    let i: u64 = choose(t, 0, 0);
+    transition i < 16 {
+        true -> insert(t, key, f, i),
+        false -> INVALID
+    }
+
+    machine insert(
+        t: @mutable Table,
+        key: @Pending,
+        f: @mutable Finding,
+        i: u64
+    ) -> u8
+        requires i < 16
+    {
+        f.evicted = t.slots[i].source.record_id;
+        let remaining: u64 = t.slots[i].lifetime -| (t.tick -| t.slots[i].source.tick);
+        match f.evicted != 0 && remaining > t.uncertain_for {
+            true -> {
+                t.uncertain_for = remaining;
+            },
+            false -> {}
+        };
+        t.slots[i] = $key;
+        QUERY
+    }
+
+    machine choose(
+        t: @Table,
+        i: u64,
+        oldest: u64
+    ) -> u64
+        requires i <= 16 && oldest < 16
+        terminates by 16u64 - i
+    {
+        transition {
+            i == 16 -> oldest,
+            t.slots[i].source.record_id == 0 -> i,
+            t.slots[i].source.tick < t.slots[oldest].source.tick -> choose(t, i + 1, i),
+            _ -> choose(t, i + 1, oldest)
+        }
+    }
+}
+
+machine response(
+    t: @mutable Table,
+    key: @Pending,
+    f: @mutable Finding
+) -> u8 {
+    let candidate: u64 = lookup(t, key, f, 16, 0);
+    transition {
+        f.matches == 0 -> UNMATCHED,
+        f.matches > 1 || t.uncertain_for > 0 -> AMBIGUOUS,
+        candidate < 16 -> consume(t, f, candidate),
+        _ -> INVALID
+    }
+
+    machine consume(
+        t: @mutable Table,
+        f: @mutable Finding,
+        i: u64
+    ) -> u8
+        requires i < 16
+    {
+        f.request = t.slots[i].source.record_id;
+        t.slots[i].source.record_id = 0;
+        MATCHED
+    }
+
+    machine lookup(
+        t: @Table,
+        key: @Pending,
+        f: @mutable Finding,
+        left: u64,
+        candidate: u64
+    ) -> u64
+        requires left <= 16
+        terminates by left
+    {
+        transition left == 0 {
+            true -> candidate,
+            false -> advance(t, key, f, left, candidate)
+        }
+    }
+
+    machine advance(
+        t: @Table,
+        key: @Pending,
+        f: @mutable Finding,
+        left: u64,
+        candidate: u64
+    ) -> u64
+        requires left > 0 && left <= 16
+        terminates by left
+    {
+        let i: u64 = left - 1;
+        let count: u64 = f.matches;
+        let chosen: u64 = match count < 16 && same(@t.slots[i], key) {
+            true -> {
+                f.candidates[count] = t.slots[i].source.record_id;
+                f.matches = count + 1;
+                i
+            },
+            false -> candidate
+        };
+        lookup(t, key, f, i, chosen)
+    }
+
+    machine same(
+        a: @Pending,
+        b: @Pending
+    ) -> bool8 {
+        a.source.record_id != 0 && a.source.flow == b.source.flow && a.source.direction != b.source.direction && a.id == b.id && a.kind == b.kind
+            && a.class_code == b.class_code && |dns|::equal(@a.name, @b.name)
+    }
+}
