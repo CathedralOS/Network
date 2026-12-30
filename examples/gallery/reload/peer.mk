@@ -72,8 +72,9 @@ replay:
 	    out="build/reload-$$family"
 	    for mode in cold revalidate fresh changed mismatch; do
 	        mkdir -p "$$out/$$mode"
+	        gzip -cd "$$NETWORK/examples/gallery/reload/$$mode-$$family.pcap.gz" >"$$out/$$mode.pcap"
 	        make -C "$$out/$$mode" --no-print-directory -f "$$NETWORK/examples/gallery/reload/peer.mk" prepare capture \
-	            MODE="$$mode" IP_VERSION="$$family" CAPTURE="$$NETWORK/examples/gallery/reload/$$mode-$$family.pcap"
+	            MODE="$$mode" IP_VERSION="$$family" CAPTURE="$$PWD/$$out/$$mode.pcap"
 	    done
 	    make -C "$$out" --no-print-directory -f "$$NETWORK/examples/gallery/reload/peer.mk" compare
 	done
