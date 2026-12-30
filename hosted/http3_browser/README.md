@@ -18,6 +18,36 @@ replacement bundle. Keep the profile, service hint, endpoint grants,
 CA path and native library configuration private to a trusted caller.
 Serialize access and never import them from a document.
 
+## Grant both transports for one anonymous origin
+
+[selection.visit](selection.omg) accepts an initially empty `Profile`, a
+partition, the original HTTPS grant, absolute CA path, QUIC source IP,
+numeric peer, total timeout, initial wait and a slice of exactly one
+Resource. The caller must authorize UDP and TCP on the same peer and
+port, including OS source routing for TCP. Validate both trust models.
+QUIC adds the PEM file to the provider roots. TCP uses the file as the
+replacement trust store. No cookies, cache, alternate ports, proxies,
+early data, upload or automatic redirect are available on this path.
+
+Choose a positive initial wait shorter than the total (up to 300,000 ms).
+On the first visit the [anonymous GET](../http3/fetch.omg) arms a receive
+timer after flushing its first flight. Only a silent UDP timeout before
+any datagram, established session or request can select TCP. Close UDP
+first and discard the trial profile. The TCP browser receives the
+remaining budget and rechecks the grant with a fresh trust profile.
+Certificate errors, unusable datagrams and response timeouts cannot
+cause a switch. The outer deadline gates publication. Native calls can
+finish later, including GIO timeouts rounded to whole seconds.
+
+Only read a page on a successful navigation. The result reports the
+selected transport and whether this visit observed initial silence.
+Later calls stay on that transport, including caller-approved redirect
+hops. A changed peer, source, partition or trust file, a terminal error
+or explicit `selection.revoke` closes the profile. Use a new profile for
+another selection. See the [request and socket counts](../../tests/http3/selection/).
+The TCP dependency declares NetworkResolveName for its general request
+API. Selection always passes a pinned route with a numeric connectable.
+
 ## Calls
 
 Start with a zeroed Session and supply the following arguments in order.

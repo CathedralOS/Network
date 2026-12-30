@@ -1,0 +1,238 @@
+// One anonymous origin with explicit permission to use both UDP and TCP.
+// A fresh profile may switch once, only before the first server datagram.
+use session.omg as quic;
+use {network_navigation}/browser.omg;
+use {network_navigation}/provider.omg;
+use {network_navigation}/session.omg as nav;
+use {network_hosted_http}/pinning.omg;
+use {network_http3}/fetch.omg;
+use {network_racing}/race.omg;
+use {omega}/language/core/collections/slice.omg;
+use {system}/time/time_host.omg as clock;
+
+public data Transport [copy] {
+    # 1 case Fresh;
+    # 2 case Http3;
+    # 3 case Tcp;
+    # 4 case Closed;
+}
+
+public data Result [copy] {
+    # 1 outcome: u8;
+    # 2 transport: Transport;
+    # 3 silent: bool8;
+}
+
+public data Profile {
+    state: Transport;
+    active: |quic|::Session;
+    route: |pinning|::Destination;
+    source: [u8; 16];
+    width: u64;
+}
+
+public machine revoke(
+    profile: @mutable Profile
+) {
+    |quic|::revoke(@mutable profile.active);
+    profile.state = Transport::Closed;
+}
+
+machine now(
+) -> u64 {
+    |clock|::TimeHost::monotonic_ticks() / 1000000
+}
+
+// Both paths use the original HTTPS identity, port and numeric peer.
+// The local IP selects the QUIC interface. TCP uses the OS route.
+public machine visit(
+    profile: @mutable Profile,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    source: @[u8],
+    peer: |race|::Candidate,
+    timeout_ms: u32,
+    first_ms: u32,
+    jobs: @mutable [|nav|::Resource]
+) -> Result
+    blocks?
+    terminates?
+{
+    let deadline: u64 = now() +| (timeout_ms as u64);
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: peer };
+    let width: u64 = source.length;
+    let valid: bool8 = jobs.length == 1 && first_ms > 0 && first_ms < timeout_ms && timeout_ms <= 300000 && width <= 16 && |quic|::permitted(source, @peer)
+        && |pinning|::allowed(route, grant);
+    let same: bool8 = valid && width <= 16 && width == profile.width && |pinning|::same(profile.route, route) && @profile.source[..width] == source;
+    mutable result: Result = Result { outcome: |nav|::REFUSED, transport: profile.state, .. };
+    match {
+        !valid || jobs.length != 1 || width > 16 || profile.state in Transport::Closed -> {},
+        profile.state in Transport::Fresh -> {
+            profile.route = route;
+            profile.width = width;
+            match |slice|::copy_bytes_range(source, @mutable profile.source[..], 0, 0, width) {
+                true -> {
+                    result = blocks? open(profile, partition, grant, ca, source, @peer.octets[..width], timeout_ms, first_ms, @mutable jobs[0]);
+                    match result.silent {
+                        true -> {
+                            result.outcome = blocks? tcp(profile, partition, grant, ca, deadline, jobs);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        !same -> {},
+        profile.state in Transport::Http3 -> {
+            let reply: |quic|::Result = blocks? |quic|::visit(
+                @mutable profile.active,
+                |browser|::OMIT,
+                partition,
+                grant,
+                ca,
+                |quic|::Destination::Origin {},
+                source,
+                @peer.octets[..width],
+                timeout_ms,
+                @mutable jobs[0]
+            );
+            result.outcome = reply.outcome;
+        },
+        profile.state in Transport::Tcp -> {
+            result.outcome = blocks? tcp(profile, partition, grant, ca, deadline, jobs);
+        },
+        _ -> {}
+    };
+    finish(profile, jobs, deadline, result)
+}
+
+machine tcp(
+    profile: @mutable Profile,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    deadline: u64,
+    jobs: @mutable [|nav|::Resource]
+) -> u8
+    blocks?
+    terminates?
+{
+    let remaining: u64 = deadline -| now();
+    let outcome: u8 = match {
+        jobs.length != 1 || !(profile.state in Transport::Tcp) -> |nav|::REFUSED,
+        remaining == 0 || remaining > 300000 -> |nav|::TIMEOUT,
+        _ -> {
+            let sequence: u8 = blocks? |browser|::pages(
+                @mutable profile.active.app,
+                |browser|::OMIT,
+                profile.route,
+                partition,
+                grant,
+                ca,
+                remaining as u32,
+                jobs
+            );
+            match sequence == |nav|::OK {
+                true -> jobs[0].page.outcome,
+                false -> sequence
+            }
+        }
+    };
+    outcome
+}
+
+machine finish(
+    profile: @mutable Profile,
+    jobs: @mutable [|nav|::Resource],
+    deadline: u64,
+    reply: Result
+) -> Result {
+    mutable result: Result = reply;
+    match now() >= deadline && (result.outcome == |nav|::OK || result.outcome == |nav|::REDIRECT) {
+        true -> {
+            result.outcome = |nav|::TIMEOUT;
+        },
+        false -> {}
+    };
+    match result.outcome != |nav|::OK && result.outcome != |nav|::REDIRECT {
+        true -> {
+            revoke(profile);
+            match jobs.length == 1 {
+                true -> {
+                    jobs[0].page = |nav|::Page { outcome: result.outcome, .. };
+                    jobs[0].connection = 0;
+                    jobs[0].version = 0;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    result
+}
+
+// Keep the trial trust store completely separate from the still unused
+// TCP profile. Only an authenticated HTTP/3 page can commit its state.
+machine open(
+    profile: @mutable Profile,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    timeout_ms: u32,
+    first_ms: u32,
+    slot: @mutable |nav|::Resource
+) -> Result
+    blocks?
+{
+    mutable candidate: |quic|::Session;
+    mutable exchange: |provider|::Exchange;
+    mutable jobs: [|fetch|::Request; 1];
+    mutable cookie: |fetch|::Cookie;
+    mutable headers: [|fetch|::Block; 1];
+    mutable encoded: [u8; 65536];
+    mutable response: |quic|::Result;
+    mutable result: Result = Result { outcome: |nav|::REFUSED, transport: Transport::Http3, .. };
+    let started: u8 = |provider|::begin_extended(@mutable candidate.app, |browser|::OMIT, partition, grant, ca, timeout_ms, slot, @mutable exchange);
+    match {
+        started != |nav|::OK -> {
+            result.outcome = started;
+        },
+        !|quic|::prepare(grant, @exchange.job, @exchange.limits, @mutable jobs[0], @mutable cookie) || cookie.length != 0 -> {},
+        _ -> {
+            let trial: |fetch|::Trial = blocks? |fetch|::first_get(grant, @jobs, source, peer, ca, timeout_ms, first_ms, @mutable encoded[..], @mutable headers);
+            result.outcome = match {
+                trial.silent && trial.batch.outcome == |fetch|::TIMED_OUT -> {
+                    result.silent = true;
+                    result.transport = Transport::Tcp;
+                    |nav|::TIMEOUT
+                },
+                trial.batch.outcome != |fetch|::OK -> |quic|::failure(trial.batch.outcome),
+                _ ->
+                    |quic|::complete(
+                        @mutable candidate,
+                        grant,
+                        ca,
+                        partition,
+                        slot,
+                        @mutable exchange,
+                        @headers[0],
+                        trial.batch.responses[0],
+                        @encoded,
+                        @mutable response
+                    )
+            };
+        }
+    };
+    profile.state = result.transport;
+    match !result.silent && (result.outcome == |nav|::OK || result.outcome == |nav|::REDIRECT) {
+        true -> {
+            profile.active = move candidate;
+        },
+        false -> |quic|::revoke(@mutable candidate)
+    };
+    result
+}

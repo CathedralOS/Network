@@ -1,6 +1,11 @@
 # HTTP/3 over QUIC v1
 
 For RFC 9220 extended CONNECT see [WebSockets over HTTP/3](websocket/).
+For an anonymous coded GET with a first-datagram deadline, use
+`fetch.first_get`. The returned Trial reports initial UDP silence.
+Only the [browser adapter](../http3_browser/#grant-both-transports-for-one-anonymous-origin)
+can select another authorized transport.
+
 For request and response bodies start at [fetch.omg](fetch.omg). Both single-request calls enter `batch`,
 which dispatches through [requests.omg](requests.omg). Follow
 [admission.omg](admission.omg) for origin grants, body ranges and cookies.
