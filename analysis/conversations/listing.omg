@@ -1,0 +1,148 @@
+// One caller-owned slot per retained conversation, in first-packet order.
+// Each slot also anchors one independent bucket. Updating a row must never
+// replace the bucket head stored alongside it.
+use observe.omg as flows;
+use index.omg as buckets;
+use timing.omg;
+use {network_packet}/inspect.omg as packet;
+
+public const MAX_CAPACITY: u64 = 1048576;
+
+public data Cell {
+    head: u32;
+    next: u32;
+    conversation: |flows|::Conversation;
+    history: |timing|::Entry;
+}
+
+public data Listing {
+    count: u64;
+    skipped: u64;
+    limited: u64;
+    tcp_streams: u64;
+    udp_streams: u64;
+}
+
+public machine observe(
+    listing: @mutable Listing,
+    cells: @mutable [Cell],
+    scope: |flows|::Scope,
+    packet_number: u64,
+    report: @|packet|::Report
+) -> |flows|::Observation {
+    let transport: |packet|::Transport = report.transport;
+    let network: u64 = |buckets|::scope(scope.section, scope.interface_id, report.device_index, report.vlan_stack, transport.version, transport.protocol);
+    let observed: |flows|::Observation = match {
+        !|flows|::eligible(packet_number, report) -> {
+            listing.skipped = listing.skipped +| 1;
+            |flows|::Observation { .. }
+        },
+        cells.length == 0 || cells.length > MAX_CAPACITY || listing.count > cells.length -> reject(listing),
+        _ -> {
+            let bucket: u64 = |buckets|::pair_hash(network, transport.source, transport.destination) % cells.length;
+            route(listing, cells, scope, packet_number, report, bucket)
+        }
+    };
+    observed
+}
+
+machine reject(
+    listing: @mutable Listing
+) -> |flows|::Observation {
+    listing.limited = listing.limited +| 1;
+    |flows|::Observation { .. }
+}
+
+machine route(
+    listing: @mutable Listing,
+    cells: @mutable [Cell],
+    scope: |flows|::Scope,
+    packet_number: u64,
+    report: @|packet|::Report,
+    bucket: u64
+) -> |flows|::Observation
+    requires bucket < cells.length
+{
+    let head: u64 = cells[bucket].head as u64;
+    let slot: u64 = find(cells, scope, report, head, listing.count);
+    let result: |flows|::Observation = match {
+        slot >= cells.length -> insert(listing, cells, scope, packet_number, report, bucket),
+        _ -> {
+            let current: |flows|::Conversation = cells[slot].conversation;
+            let reverse: bool8 = !|flows|::same(current.a, report.transport.source);
+            match |flows|::restart(current, report.transport, reverse) {
+                true -> {
+                    cells[slot].conversation.superseded = true;
+                    insert(listing, cells, scope, packet_number, report, bucket)
+                },
+                false -> {
+                    cells[slot].conversation = |flows|::update(current, reverse, packet_number, report);
+                    |flows|::Observation { slot: slot +| 1, first: current.first, reverse: reverse }
+                }
+            }
+        }
+    };
+    result
+}
+
+// One-based links always point to an earlier row. Traversal is bounded
+// even if a caller supplies a malformed list.
+machine find(
+    cells: @[Cell],
+    scope: |flows|::Scope,
+    report: @|packet|::Report,
+    link: u64,
+    ceiling: u64
+) -> u64
+    terminates by ceiling
+{
+    let slot: u64 = link -| 1;
+    let hit: bool8 = link > 0 && slot < ceiling && slot < cells.length && |flows|::direction(
+        cells[slot].conversation,
+        scope,
+        report.vlan_stack,
+        report.device_index,
+        report.transport
+    ) != 0;
+    transition {
+        hit -> slot,
+        link == 0 || slot >= ceiling || slot >= cells.length -> cells.length,
+        _ -> find(cells, scope, report, cells[slot].next as u64, slot)
+    }
+}
+
+machine insert(
+    listing: @mutable Listing,
+    cells: @mutable [Cell],
+    scope: |flows|::Scope,
+    packet_number: u64,
+    report: @|packet|::Report,
+    bucket: u64
+) -> |flows|::Observation
+    requires bucket < cells.length
+{
+    let slot: u64 = listing.count;
+    let result: |flows|::Observation = match {
+        slot >= cells.length || slot >= MAX_CAPACITY -> reject(listing),
+        _ -> {
+            mutable entry: |flows|::Conversation = |flows|::start(scope, packet_number, report);
+            match entry.protocol == 6 {
+                true -> {
+                    entry.stream = listing.tcp_streams;
+                    listing.tcp_streams = listing.tcp_streams +| 1;
+                },
+                false -> {
+                    entry.stream = listing.udp_streams;
+                    listing.udp_streams = listing.udp_streams +| 1;
+                }
+            };
+            let previous: u32 = cells[bucket].head;
+            cells[slot].conversation = entry;
+            cells[slot].next = previous;
+            cells[bucket].head = (slot + 1) as u32;
+            listing.count = slot + 1;
+            |flows|::Observation { slot: slot + 1, first: packet_number, reverse: false }
+        }
+    };
+    result
+}
