@@ -53,7 +53,9 @@ kernel binding and imports shown in the [guest Build](../../../examples/resource
 Use `begin(gate, session, address)` to send a GET while postponing
 delivery. `Send` confirms that the entire request has been passed to
 the broker. Do not write it again. When ready, call
-`finish_when_ready(gate, session, body)` for the sole pending response.
+`finish_when_ready(gate, session, expected, body)` for the sole pending
+response. Supply a required Content-Type such as `text/css` or the
+empty string to skip the [type check](../../../clients/http/).
 Until then TCP's receive window bounds incoming data and the original
 deadline keeps running. Call `cancel` to abandon the pending response.
 A second GET cannot replace the first. Finishing without a pending

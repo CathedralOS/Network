@@ -27,11 +27,12 @@ verify:
 	read -r media guide <counts
 	grep -aFxq "Gallery discovered 0 $$guide" "$$log"
 	grep -aFxq "Gallery verified 0 $$guide" "$$log"
-	if test "$$mode" != blocked; then
+	if test "$$mode" != blocked && test "$$mode" != duplicate; then
 	    grep -aFxq "Gallery discovered 2 $$media" "$$log"
 	    grep -aq 'Gallery withholding image reads' "$$log"
 	fi
 	case "$$mode" in
+	    duplicate) status=29; grep -aq 'Gallery rejected unsupported response before delivery' "$$log";;
 	    blocked) status=27; grep -aq 'Gallery refused document before linked requests' "$$log";;
 	    preview) status=28; grep -aq 'Gallery cancelled unread preview' "$$log";;
 	    *) status=0; grep -aFxq "Gallery verified 2 $$media" "$$log";;

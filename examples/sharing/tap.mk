@@ -22,7 +22,7 @@ run:
 	modes=(stream pressure)
 	if test "$${TAP_GUEST:-sharing}" = listening; then modes=(listener)
 	elif test "$${TAP_GUEST:-sharing}" = streams; then modes=(streams)
-	elif test "$${TAP_GUEST:-sharing}" = gallery; then modes=(gallery reordered preview blocked)
+	elif test "$${TAP_GUEST:-sharing}" = gallery; then modes=(gallery reordered preview blocked duplicate)
 	elif test "$${TAP_GUEST:-sharing}" = resources; then modes=(resources encoded)
 	elif test "$$IP_VERSION" = 6; then modes+=(refused conflict)
 	fi

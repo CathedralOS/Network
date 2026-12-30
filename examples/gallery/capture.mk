@@ -54,7 +54,7 @@ capture:
 	            } else ended[port]=$$1
 	        }
 	        if (!client && $$4==16 && fin[port] && $$6==ack[port]) closed[port]=$$1
-	        if (port==41910 && (mode=="preview" || mode=="blocked") && amount) {
+	        if (port==41910 && (mode=="preview" || mode=="blocked" || mode=="duplicate") && amount) {
 	            relative=($$5-(client ? initial[port] : server[port])+4294967296)%4294967296
 	            # Direct capture. Permit a repeated prefix only if its bytes match.
 	            known=length(stream[client])/2
@@ -66,10 +66,10 @@ capture:
 	        }
 	    }
 	    END {
-	        cancelled=mode=="preview" || mode=="blocked"
+	        cancelled=mode=="preview" || mode=="blocked" || mode=="duplicate"
 	        if (!started[41910] || !closed[41911]) bad=1
 	        if (cancelled ? ended[41910] || fin[41910] : !closed[41910]) bad=1
-	        if (mode=="blocked" ? zero : !zero || !reads || !writes) bad=1
+	        if ((mode=="blocked" || mode=="duplicate") ? zero : !zero || !reads || !writes) bad=1
 	        if (cancelled ? opened : !opened) bad=1
 	        if (cancelled) {
 	            print stream[1] >"41910.sent"
@@ -88,7 +88,7 @@ capture:
 	    first=$$(cat "$$port.syn")
 	    count=$$(wc -l <"$$port.paths")
 	    cancelled=0
-	    if test "$$port" = 41910 && { test "$$MODE" = preview || test "$$MODE" = blocked; }; then cancelled=1; fi
+	    if test "$$port" = 41910 && { test "$$MODE" = preview || test "$$MODE" = blocked || test "$$MODE" = duplicate; }; then cancelled=1; fi
 	    request=0
 	    : >"$$port.expected"
 	    while read -r path; do
@@ -120,6 +120,10 @@ capture:
 	        bytes=$$(cat "$$port.received")
 	        document=$$(hex <site/cards/index.html)
 	        [[ "$$bytes" = *0d0a0d0a"$$document"* ]]
+	        if test "$$MODE" = duplicate; then
+	            [[ "$$bytes" = *"$$(printf '\r\nContent-Type: text/html\r\n' | hex)"* ]]
+	            [[ "$$bytes" = *"$$(printf '\r\nContent-Type: text/plain\r\n' | hex)"* ]]
+	        fi
 	        tail=$${bytes#*"$$document"}
 	        if test "$$MODE" = preview; then
 	            # Exactly one unconsumed 4096-byte receive ring. Linux

@@ -7,6 +7,7 @@ prepare:
 	    gallery) media=(poster.svg theme.css {15..27}.svg);;
 	    reordered) media=(22.svg poster.svg 20.svg theme.css 18.svg); guide=(3.svg 2.svg 1.svg 4.svg theme.css);;
 	    preview) media=(preview.svg theme.css 18.svg);;
+	    duplicate) media=(17.svg theme.css 1.svg); : >site/duplicate;;
 	    blocked) media=(17.svg theme.css refused.svg);;
 	    *) exit 1;;
 	esac
@@ -41,7 +42,7 @@ prepare:
 	    echo /cards/index.html
 	    case "$$MODE" in
 	        preview) echo /cards/preview.svg;;
-	        blocked) ;;
+	        blocked|duplicate) ;;
 	        *) printf '/cards/%s\n' "$${media[@]}";;
 	    esac
 	} >41910.paths

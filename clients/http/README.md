@@ -39,6 +39,14 @@ When a response determines how many resources remain, call
 to one. This marks the next accepted GET as final and preserves the
 restriction across local denials. It cannot reopen a retired session.
 
+To validate a representation before copying it to the application,
+use `receive_as(session, bytes, eof, expected, body)` on every response
+prefix. A nonempty `expected` such as `text/html` requires a single
+Content-Type field with an ASCII case-insensitive match, including the
+whole field value. Extra parameters, duplicate fields or an absent
+field yield `Unsupported` and retire the session. Empty `expected`
+keeps the default behavior.
+
 ## Bounds
 
 The [framer](../../protocols/http/) handles split headers, fixed lengths,
