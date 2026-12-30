@@ -3,9 +3,28 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
-.PHONY: replay verify
+.PHONY: replay verify replay-probes
 NETWORK ?= $(CURDIR)
 LOOKUP := $(NETWORK)/examples/resources/dns
+
+# The first TCP flow carries no application bytes. The second carries
+# the five-byte approved prefix. Both terminate with a reset.
+define denied_writes
+	for marker in 'Network denied both DNS sends before delivery' 'Network denied both HTTP writes before delivery' \
+	    'Network denied both suffixes after five accepted bytes' 'Network application observed six denied writes'; do
+	    test "$$(grep -acF "$$marker" probes.log)" = 1
+	done
+	if grep -aqF 'HTTP grant' probes.log; then exit 1; fi
+	test -f probes/live
+	test ! -s probes/live
+	test "$$(grep -c 'Connection reset by peer' probes/peer.log)" = 2
+	test -f probes/41934.bytes
+	test ! -s probes/41934.bytes
+	printf 'GET /' | cmp - probes/41935.bytes
+	test "$$(grep -c 'query\[.*\] omega.invalid from' probes-dns.log)" = 1
+	if grep -q 'xmega.invalid' probes-dns.log; then exit 1; fi
+	echo 'PASS: denied probes delivered zero and five application bytes'
+endef
 
 define check_dispatch
 	case "$$family" in
@@ -14,7 +33,7 @@ define check_dispatch
 	    *) exit 1;;
 	esac
 	case "$$mode" in
-	    direct|expire|alias) status=;;
+	    direct|expire|alias|probes) status=;;
 	    fallback|alternate) status=answered;;
 	    truncated) status=tcp_truncated;;
 	    wrongid) status=unpaired_udp;;
@@ -27,7 +46,7 @@ define check_dispatch
 	    "((udp.dst_port=53 || tcp.dst_port=53 || tcp.dst_port=18184) && !(ipv$$family.src==$$guest && ipv$$family.dst==$$peer)) || ((udp.src_port=53 || tcp.src_port=53 || tcp.src_port=18184) && !(ipv$$family.src==$$peer && ipv$$family.dst==$$guest))" >"$$out.other"
 	test "$$(wc -l <"$$out.other")" = 1
 	inspect --tsv udp.src_port,udp.dst_port,udp.checksum_status,udp.payload,tcp.src_port,tcp.dst_port,tcp.checksum_status,tcp.flags,tcp.payload,tcp.seq,tcp.ack --where '(udp && !(udp.port=67)) || tcp' >"$$out.tsv"
-	awk -v family="$$family" -v mode="$$mode" -f "$(LOOKUP)/service.awk" "$$out.tsv" >"$$out.frames"
+	awk -v family="$$family" -v mode="$$mode" -v probe_frames="$$out.probes" -f "$(LOOKUP)/service.awk" "$$out.tsv" >"$$out.frames"
 	read -r query reply syn answer reset http <"$$out.frames"
 	inspect --dns --fallback >"$$out.fallback"
 	if test -n "$$status"; then
@@ -57,6 +76,15 @@ replay:
 	        gzip -cd "$(LOOKUP)/dispatch/$$mode-$$family.pcap.gz" >"$$capture"
 	        $(check_dispatch)
 	    done
+	done
+
+replay-probes:
+	@for family in 4 6; do
+	    mode=probes
+	    out="build/dispatch-probes-$$family"
+	    capture="$$out.pcap"
+	    gzip -cd "$(LOOKUP)/dispatch/probes-$$family.pcap.gz" >"$$capture"
+	    $(check_dispatch)
 	done
 
 verify:
@@ -93,7 +121,9 @@ verify:
 	    else test "$$(grep -acF "$$marker" "$$mode.log")" = 1
 	    fi
 	done
-	if test "$$http" != 0; then
+	if test "$$mode" = probes; then
+	    $(denied_writes)
+	elif test "$$http" != 0; then
 	    grep -aqF 'Network application verified 8192 HTTP body bytes' "$$mode.log"
 	    grep -aqF 'Network provider released one HTTP grant' "$$mode.log"
 	    if grep -aq 'refused' "$$mode.log"; then exit 1; fi
