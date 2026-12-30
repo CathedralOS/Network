@@ -14,6 +14,12 @@ Call `|http|::feed(@mutable stream, bytes, eof)` with the entire current prefix.
 
 `message.fields[0..count]` gives name/value spans, preserving order, duplicates and trailer provenance. Values exclude surrounding optional whitespace. `message.body[0..parts]` gives payload spans in order, with chunk framing excluded. Each span is a byte offset and length relative to the retained input. Use the first `body_length` bytes across these spans. Header metadata can become available before completion. Only OK authorizes treating the message as complete.
 
+For a complete ETag field value, use [syntax.entity_tag](syntax.omg)
+to accept one strong or weak validator. Use `strong_tag` when a weak
+validator is ineligible. The checks reject lists and `*`. They leave
+field cardinality, size limits and association with a particular
+representation to the caller.
+
 ## Streaming an entity as it arrives
 
 For a long-lived body, keep only the opening header and the current
