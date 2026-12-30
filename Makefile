@@ -7,6 +7,7 @@ PACKAGES = core/internet protocols/ethernet protocols/arp protocols/ipv4 protoco
            simulation/link tools/inspect
 PACKAGES += stack/reassembly stack/pmtu
 PACKAGES += protocols/ndp stack/neighbor
+PACKAGES += protocols/stun clients/stun
 PACKAGES += analysis/conversations
 PACKAGES += clients/cookies
 PACKAGES += analysis/streams

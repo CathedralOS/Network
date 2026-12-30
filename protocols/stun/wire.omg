@@ -1,0 +1,301 @@
+use {internet}/bytes.omg as be;
+use {omega}/language/core/collections/slice.omg;
+
+public const REQUEST: u16 = 0x0001;
+public const SUCCESS: u16 = 0x0101;
+public const ERROR: u16 = 0x0111;
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+public const UNSUPPORTED: u8 = 4;
+public const LIMIT: u8 = 5;
+public const BAD_FINGERPRINT: u8 = 6;
+const MAGIC: u32 = 0x2112a442;
+
+public data Address [copy] {
+    family: u8;
+    port: u16;
+    bytes: [u8; 16];
+}
+
+public data Message [copy] {
+    status: u8;
+    kind: u16;
+    id: [u8; 12];
+    mapped: Address;
+    error: u16;
+    fingerprint: bool8;
+    count: u64;
+}
+
+machine step(
+    crc: u32,
+    bits: u8
+) -> u32
+    terminates by bits
+{
+    let term: u32 = match (crc & 1) == 0 {
+        true -> 0,
+        false -> 0xedb88320
+    };
+    transition bits == 0 {
+        true -> crc,
+        false -> step((crc >> 1) ^ term, bits - 1)
+    }
+}
+
+// STUN FINGERPRINT provides a framing check only. No sender authentication.
+public machine fingerprint(
+    b: @[u8]
+) -> u32 {
+    crc(b, 0, 0xffffffff)
+
+    machine crc(
+        b: @[u8],
+        i: u64,
+        x: u32
+    ) -> u32
+        terminates by b.length -| i
+    {
+        let value: u32 = match i < b.length {
+            true -> step(x ^ (b[i] as u32), 8),
+            false -> x
+        };
+        transition {
+            i >= b.length -> x ^ 0xffffffff ^ 0x5354554e,
+            _ -> crc(b, i + 1, value)
+        }
+    }
+}
+
+machine mask(
+    id: @[u8; 12],
+    i: u64
+) -> u8
+    requires i < 16
+{
+    transition i {
+        0 -> 0x21,
+        1 -> 0x12,
+        2 -> 0xa4,
+        3 -> 0x42,
+        _ -> id[i -| 4]
+    }
+}
+
+machine transform(
+    dst: @mutable [u8],
+    src: @[u8],
+    id: @[u8; 12],
+    i: u64,
+    n: u64
+)
+    terminates by n -| i
+{
+    match i < n && i < 16 && i < src.length && i < dst.length {
+        true -> {
+            dst[i] = src[i] ^ mask(id, i);
+        },
+        false -> {}
+    };
+    transition {
+        i >= n -> {},
+        _ -> transform(dst, src, id, i + 1, n)
+    }
+}
+
+machine mapped(
+    m: @mutable Message,
+    v: @[u8]
+) -> u8 {
+    let code: u8 = match {
+        m.kind != SUCCESS || m.mapped.family != 0 || v.length < 4 -> INVALID,
+        (v[1] == 1 && v.length == 8) || (v[1] == 2 && v.length == 20) -> {
+            m.mapped.family = v[1];
+            m.mapped.port = |be|::word(v, 2) ^ 0x2112;
+            transform(@mutable m.mapped.bytes[..], @v[4..], @m.id, 0, v.length - 4);
+            match m.mapped.port == 0 {
+                true -> INVALID,
+                false -> OK
+            }
+        },
+        _ -> INVALID
+    };
+    code
+}
+
+machine attribute(
+    m: @mutable Message,
+    b: @[u8],
+    i: u64,
+    k: u16,
+    v: @[u8]
+) -> u8 {
+    let code: u8 = match {
+        k == 0x0020 -> mapped(m, v),
+        k == 0x0009 -> {
+            match {
+                m.kind != ERROR || m.error != 0 || v.length < 4 || v[3] > 99 || (v[2] & 7) < 3 || (v[2] & 7) > 6 -> INVALID,
+                _ -> {
+                    m.error = ((v[2] & 7) as u16) *| 100 +| (v[3] as u16);
+                    OK
+                }
+            }
+        },
+        k == 0x8028 -> {
+            match {
+                v.length != 4 || i > b.length || b.length - i != 8 -> INVALID,
+                |be|::dword(v, 0) != fingerprint(@b[..i]) -> BAD_FINGERPRINT,
+                _ -> {
+                    m.fingerprint = true;
+                    OK
+                }
+            }
+        },
+        // Legacy MAPPED-ADDRESS may accompany XOR-MAPPED-ADDRESS. Never
+        // accept it as a substitute. Reject integrity-dependent profiles.
+        k == 0x0001 && m.kind == SUCCESS -> OK,
+        k < 0x8000 -> UNSUPPORTED,
+        _ -> OK
+    };
+    code
+}
+
+machine attributes(
+    m: @mutable Message,
+    b: @[u8],
+    i: u64
+) -> u8
+    terminates by b.length -| i
+{
+    let next: u64 = match {
+        i > b.length || b.length - i < 4 -> 0,
+        _ -> i + 4 +| (|be|::word(b, i + 2) as u64)
+    };
+    let padded: u64 = next +| ((4 - (next % 4)) % 4);
+    let status: u8 = match {
+        i == b.length && m.kind == SUCCESS && m.mapped.family == 0 -> INVALID,
+        i == b.length && m.kind == ERROR && m.error == 0 -> INVALID,
+        i == b.length -> OK,
+        m.count >= 64 -> LIMIT,
+        i > b.length || b.length - i < 4 || next < i + 4 || next > b.length || padded > b.length -> INVALID,
+        _ -> {
+            m.count = m.count +| 1;
+            attribute(m, b, i, |be|::word(b, i), @b[i + 4..next])
+        }
+    };
+    transition {
+        status != OK || i >= b.length || padded <= i -> status,
+        _ -> attributes(m, b, padded)
+    }
+}
+
+public machine decode(
+    b: @[u8]
+) -> Message {
+    mutable m: Message;
+    m.status = match {
+        b.length < 20 -> SHORT,
+        b.length > 4096 -> LIMIT,
+        _ -> {
+            m.kind = |be|::word(b, 0);
+            let n: u64 = |be|::word(b, 2) as u64;
+            _ = |slice|::copy_bytes_range(b, @mutable m.id[..], 8, 0, 12);
+            match {
+                (m.kind & 0xc000) != 0 || n % 4 != 0 || |be|::dword(b, 4) != MAGIC -> INVALID,
+                n > b.length - 20 -> SHORT,
+                n != b.length - 20 -> INVALID,
+                m.kind != REQUEST && m.kind != SUCCESS && m.kind != ERROR -> UNSUPPORTED,
+                _ -> attributes(@mutable m, b, 20)
+            }
+        }
+    };
+    m
+}
+
+// Return zero if the exact output does not fit. n includes any final
+// fingerprint attribute when writing the outer header.
+machine header(
+    out: @mutable [u8],
+    kind: u16,
+    id: @[u8; 12],
+    n: u64
+)
+    requires out.length >= 20 && n >= 20 && n <= 64
+{
+    |be|::put(out, 0, kind);
+    |be|::put(out, 2, (n - 20) as u16);
+    |be|::put32(out, 4, MAGIC);
+    _ = |slice|::copy_bytes_range(@id[..], out, 0, 8, 12);
+}
+
+machine finish(
+    out: @mutable [u8],
+    n: u64,
+    stamp: bool8
+) -> u64 {
+    let result: u64 = match {
+        n > out.length -> 0,
+        !stamp -> n,
+        out.length - n < 8 -> 0,
+        _ -> {
+            let value: u32 = fingerprint(@out[..n]);
+            |be|::put(out, n, 0x8028);
+            |be|::put(out, n + 2, 4);
+            |be|::put32(out, n + 4, value);
+            n + 8
+        }
+    };
+    result
+}
+
+public machine request(
+    out: @mutable [u8],
+    id: @[u8; 12],
+    stamp: bool8
+) -> u64 {
+    let n: u64 = match stamp {
+        true -> 28,
+        false -> 20
+    };
+    let result: u64 = match out.length >= 28 || (!stamp && out.length >= 20) {
+        true -> {
+            header(out, REQUEST, id, n);
+            finish(out, 20, stamp)
+        },
+        false -> 0
+    };
+    result
+}
+
+public machine success(
+    out: @mutable [u8],
+    id: @[u8; 12],
+    a: @Address,
+    stamp: bool8
+) -> u64 {
+    let len: u64 = match a.family {
+        1 -> 4,
+        2 -> 16,
+        _ -> 0
+    };
+    let extra: u64 = match stamp {
+        true -> 8,
+        false -> 0
+    };
+    let n: u64 = 28 +| len +| extra;
+    let result: u64 = match {
+        len == 0 || a.port == 0 || out.length < 28 || n > 64 || n < 28 || n > out.length -> 0,
+        _ -> {
+            header(out, SUCCESS, id, n);
+            |be|::put(out, 20, 0x0020);
+            |be|::put(out, 22, (4 +| len) as u16);
+            out[24] = 0;
+            out[25] = a.family;
+            |be|::put(out, 26, a.port ^ 0x2112);
+            transform(@mutable out[28..], @a.bytes[..], id, 0, len);
+            finish(out, 28 +| len, stamp)
+        }
+    };
+    result
+}
