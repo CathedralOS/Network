@@ -1,0 +1,143 @@
+// Select exactly the DNS and handshake evidence in each reported row.
+// The table is immutable at this point. Packets can belong to many rows.
+use views/joins/report.omg as rows;
+use views/events/capture.omg as recording;
+use {network_tcp_observe}/links.omg;
+use {network_joins}/answers.omg;
+use {network_joins}/connect.omg;
+use {network_conversations}/timing.omg;
+use input.omg;
+use output.omg;
+use file_checks.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/filesystem/filesystem.omg as fs;
+
+public data Workspace {
+    checks: [|file_checks|::Chunk; 65536];
+    directory: |links|::Directory;
+    pages: [|links|::Page; 1024];
+    line: |output|::Line;
+}
+
+machine mark(
+    workspace: @mutable Workspace,
+    packet: u64
+) {
+    |links|::include_packet(@mutable workspace.directory, @mutable workspace.pages[..], packet)
+}
+
+machine references(
+    workspace: @mutable Workspace,
+    answers: @|answers|::Table,
+    items: @[|connect|::Reference; 8],
+    count: u64,
+    reference_index: u64
+) -> bool8
+    terminates by 8u64 -| reference_index
+{
+    let valid: bool8 = match reference_index < count && reference_index < 8 {
+        false -> false,
+        true -> {
+            let reply_index: u64 = items[reference_index].reply_index;
+            match reply_index < answers.count && reply_index < 256 {
+                false -> false,
+                true -> {
+                    mark(workspace, answers.replies[reply_index].query_number);
+                    mark(workspace, answers.replies[reply_index].packet_number);
+                    !workspace.directory.failed
+                }
+            }
+        }
+    };
+    transition {
+        count > 8 -> false,
+        reference_index == count -> true,
+        !valid || reference_index >= 8 -> false,
+        _ -> references(workspace, answers, items, count, reference_index + 1)
+    }
+}
+
+machine collect(
+    workspace: @mutable Workspace,
+    history: @|rows|::History,
+    flow_index: u64
+) -> bool8
+    terminates by 4096u64 -| flow_index
+{
+    let valid: bool8 = match {
+        flow_index >= 4096 || flow_index >= history.flows.count -> false,
+        !history.tcp[flow_index].selected -> true,
+        _ -> {
+            let row: @|rows|::Row = @history.tcp[flow_index];
+            let opening: |timing|::Opening = row.timing.opening;
+            mark(workspace, history.flows.entries[flow_index].first);
+            mark(workspace, opening.syn);
+            mark(workspace, opening.syn_ack);
+            mark(workspace, opening.ack);
+            !workspace.directory.failed && references(workspace, @history.answers, @row.finding.live, row.finding.candidates, 0) && references(
+                workspace,
+                @history.answers,
+                @row.finding.rejected,
+                row.finding.incomplete +| row.finding.expired,
+                0
+            )
+        }
+    };
+    transition {
+        flow_index == history.flows.count -> true,
+        !valid || flow_index >= 4096 -> false,
+        _ -> collect(workspace, history, flow_index + 1)
+    }
+}
+
+public machine write(
+    workspace: @mutable Workspace,
+    history: @|rows|::History,
+    source: @mutable |input|::Source,
+    file: |fs|::File
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    let ready: bool8 = history.answers.omitted == 0 && history.answers.evicted == 0 && history.flows.limited == 0 && collect(workspace, history, 0);
+    let rewound: bool8 = ready && |input|::rewind(source);
+    transition {
+        !ready -> 4,
+        !rewound -> |file_checks|::CHANGED,
+        _ -> blocks? replay(workspace, source, file, 1, 0xffffffffffffffff)
+    }
+}
+
+machine replay(
+    workspace: @mutable Workspace,
+    source: @mutable |input|::Source,
+    file: |fs|::File,
+    packet_number: u64,
+    remaining: u64
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by remaining
+{
+    let before: u64 = |input|::position(@source.cursor);
+    let step: i32 = blocks? |input|::next_checked(source, file, 0xffffffffffffffff, true, @mutable workspace.checks[..]);
+    let packet: bool8 = step == |input|::PACKET;
+    let status: i32 = match {
+        step == |input|::METADATA || (packet && |links|::selected(@workspace.directory, @workspace.pages[..], packet_number)) ->
+            |recording|::forward(source, @mutable workspace.line, before, false),
+        packet -> 0,
+        step == |input|::END_OF_INPUT && !source.checks.complete -> |file_checks|::CHANGED,
+        step == |input|::END_OF_INPUT -> 0,
+        _ -> step
+    };
+    let next: u64 = match packet {
+        true -> packet_number +| 1,
+        false -> packet_number
+    };
+    transition {
+        step == |input|::END_OF_INPUT || status != 0 -> status,
+        remaining == 0 || packet_number == 0xffffffffffffffff -> 4,
+        _ -> blocks? replay(workspace, source, file, next, remaining - 1)
+    }
+}
