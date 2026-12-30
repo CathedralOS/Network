@@ -89,3 +89,13 @@ borrow of the input. The [pressure test](../../tests/wss/main.omg)
 waits for a tick before starting an ordered exchange with websocketd.
 It checks each of 1,024 echoes, requests one more send and requires
 LIMIT with unchanged counters.
+
+## Browser adapter
+
+Use [the browser entry point](../wss_browser/) to share credentials and
+HSTS with an active HTTPS profile. The lower-level `authorized_to` hook
+is intended for trusted policy adapters only. It accepts a caller-selected
+Cookie value and exposes the verified 101 fields synchronously to that
+adapter before the first handler event. The adapter owns both the
+credential decision and the exact URL grant. Keep these details out of
+application handlers. The ordinary entry points send no cookies.

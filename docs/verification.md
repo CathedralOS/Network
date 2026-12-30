@@ -60,6 +60,7 @@ make -f tests/peers/Makefile
 | `make -f tests/resources/Makefile` | nginx verifies six CSS requests on one HTTP/2 connection, independent byte limits and cookie state across pages. |
 | `make -f tests/navigation/Makefile` | Verify private session reuse, cookie selection, status 304 and redirect authorization. |
 | `make -f tests/browser_stream/Makefile trace` | nginx HTTP/2 checks IDNA, HSTS, credentials, POST Origin, WebDAV PUT, a gzip stream, cancellation and no replay on 307 or 421. |
+| `make -f tests/wss_browser/Makefile trace` | nginx and websocketd verify HTTPS and WSS credential sharing, HSTS, cookie omission, rejected upgrades, sibling origin isolation and nine closed TCP connections. |
 | `make -f tests/wss/Makefile` | websocketd over TLS checks echo, cancellation, trust isolation and close. |
 | `make -f tests/cors/Makefile` | nginx logs preflights, permitted requests and withheld credentials. Compare line by line. |
 | `make -f tests/strict/Makefile` | nginx and process-local libnss-wrapper check HSTS upgrades on redirects and subdomains, TLS trust isolation, expiry, cache behavior and rejected redirect and 304 metadata. |
