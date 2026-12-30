@@ -40,7 +40,7 @@ build/inspect/inspect tools/inspect/tcp.pcap --follow 1
 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --hex
 ```
 
-`--conversations` groups observed TCP and UDP traffic across the entire capture. Each JSON row identifies one [conversation](../../analysis/conversations/) by its first packet number. Endpoints A and B are the first sender and recipient. IP addresses use two unsigned decimal strings in network order, with IPv4 in the low word. The VLAN stack encodes tag count, outer VLAN ID and inner VLAN ID at bit offsets 24, 12 and 0. Counts per sender include retransmissions. Captured and original sizes refer to frames, payload to captured transport data. The final summary reports skipped packets and packets excluded by the 128-conversation bound. Check these counts for incomplete coverage.
+`--conversations` groups observed TCP and UDP traffic across the entire capture. Each JSON row identifies one [conversation](../../analysis/conversations/) by its first packet number. Endpoints A and B are the first sender and recipient. IP addresses use two unsigned decimal strings in network order, with IPv4 in the low word. The VLAN stack encodes tag count, outer VLAN ID and inner VLAN ID at bit offsets 24, 12 and 0. Counts per sender include retransmissions. Captured and original sizes refer to frames, payload to captured transport data. The final summary reports skipped packets and packets excluded by the 4096-conversation bound. Check these counts for incomplete coverage.
 
 `--follow FIRST` selects a TCP conversation by that first packet number, emits its conversation row and then two directional stream reports. Both modes read through EOF before emitting results. Neither accepts field projection or a predicate. Use the same capture for both commands.
 
@@ -234,8 +234,30 @@ A late output error can still leave partial bytes, so check the exit code.
 
 The [complete observer](../../analysis/tcp/#complete-directional-export)
 retains at most 1 MiB of directional payload plus a 128 KiB presence map.
-Larger sequences return exit 4. The 128-conversation table limit remains.
+Larger sequences return exit 4. The 4096-conversation table limit remains.
 This mode inspects the same recognized TCP segments as ordinary follow.
 It does not combine IP fragment reassembly, checksum enforcement or peer
 acknowledgements. Any evidence lost before the transport header was
 recognized is outside its observations.
+
+## TCP and UDP endpoints
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --endpoints
+build/inspect/inspect tests/replay/dns.pcap --endpoints --where dns.answer.ttl
+```
+
+`--endpoints` groups each transport address and port within a capture
+scope. The JSON rows include first and last participating packet numbers,
+a conversation count, and separate sent and received frame and payload
+totals. Byte totals are decimal strings. The first example shows port 53
+receiving 72 frame bytes and sending 88. The filter in the second example
+selects only packet 2, so port 53 has no received bytes in that view.
+Filtering occurs before grouping. Filtering out a connection's opening
+or closing packets may affect inferred TCP tuple reuse.
+
+The final `endpoint_summary` reports skipped and over-budget packets
+among selected records. Up to 8192 endpoints can participate in the
+4096 retained [conversations](../../analysis/conversations/). A nonzero
+limited count means new conversations were omitted, which can also
+reduce the reported traffic of already known endpoints.

@@ -44,6 +44,9 @@ inspect:
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --where 'udp.src_port=53 || unknown' </dev/null 2>/dev/null ; test $$? = 2
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --conversations </dev/null >build/conversations.jsonl
 	grep -Fq '"conversations":1,"skipped_packets":0,"limited_packets":0' build/conversations.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --endpoints --where dns.answer.ttl </dev/null >build/endpoints.jsonl
+	grep -Fq '"port":53,"first":2,"last":2,"conversations":1,"sent":{"packets":1,"captured":"88"' build/endpoints.jsonl
+	grep -Fq '"endpoints":2,"conversations":1,"skipped_packets":0,"limited_packets":0' build/endpoints.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 </dev/null >build/provenance.jsonl
 	! grep -Fq '"hex"' build/provenance.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl

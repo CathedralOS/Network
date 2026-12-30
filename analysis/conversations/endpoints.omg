@@ -1,0 +1,167 @@
+// An endpoint names a transport, address and port in one observation scope.
+// Aggregate retained conversations without storing payload or packet reports.
+use observe.omg as conv;
+use index.omg as idx;
+use {network_packet}/inspect.omg as packet;
+
+public data Traffic [copy] {
+    packets: u64;
+    captured: u64;
+    original: u64;
+    payload: u64;
+    truncated: u64;
+}
+
+public data Endpoint [copy] {
+    scope: |conv|::Scope;
+    vlan_stack: u64;
+    device_index: u32;
+    version: u8;
+    protocol: u8;
+    address: |packet|::Endpoint;
+    first: u64;
+    last: u64;
+    conversations: u64;
+    sent: Traffic;
+    received: Traffic;
+}
+
+public data Table {
+    entries: [Endpoint; 8192];
+    heads: [u16; 16384];
+    links: [u16; 8192];
+    count: u64;
+}
+
+machine add(
+    a: @mutable Traffic,
+    b: |conv|::Counts
+) {
+    a.packets = a.packets +| b.packets;
+    a.original = a.original +| b.original;
+    a.captured = a.captured +| b.captured;
+    a.payload = a.payload +| b.payload;
+    a.truncated = a.truncated +| b.truncated;
+}
+
+machine same(
+    a: |packet|::Endpoint,
+    b: |packet|::Endpoint
+) -> bool8 {
+    a.high == b.high && a.low == b.low && a.port == b.port
+}
+
+machine matches(
+    item: Endpoint,
+    key: Endpoint
+) -> bool8 {
+    item.scope.section == key.scope.section && item.scope.interface_id == key.scope.interface_id && item.device_index == key.device_index && item.vlan_stack == key.vlan_stack
+        && item.protocol == key.protocol && item.version == key.version && same(item.address, key.address)
+}
+
+machine find(
+    table: @Table,
+    key: Endpoint,
+    ref_id: u64,
+    budget: u64
+) -> u64
+    terminates by budget
+{
+    let i: u64 = ref_id -| 1;
+    let hit: bool8 = ref_id > 0 && i < table.count && i < 8192 && matches(table.entries[i], key);
+    transition {
+        hit -> i,
+        ref_id == 0 || i >= table.count || i >= 8192 || budget == 0 -> table.count,
+        _ -> find(table, key, table.links[i] as u64, budget - 1)
+    }
+}
+
+machine include(
+    table: @mutable Table,
+    c: |conv|::Conversation,
+    reverse: bool8
+) -> bool8 {
+    let address: |packet|::Endpoint = match reverse {
+        true -> c.b,
+        false -> c.a
+    };
+    let key: Endpoint = Endpoint {
+        scope: c.scope,
+        device_index: c.device_index,
+        vlan_stack: c.vlan_stack,
+        version: c.version,
+        protocol: c.protocol,
+        address: address,
+        first: c.first,
+        last: c.last,
+        ..
+    };
+    let scope: u64 = |idx|::scope(c.scope.section, c.scope.interface_id, c.device_index, c.vlan_stack, c.version, c.protocol);
+    let bucket: u64 = |idx|::endpoint(scope, address);
+    let slot: u64 = match bucket < 16384 {
+        true -> find(table, key, table.heads[bucket] as u64, table.count),
+        false -> 8192
+    };
+    let ok: bool8 = match {
+        bucket >= 16384 || slot >= 8192 -> false,
+        _ -> {
+            match slot == table.count {
+                true -> {
+                    table.entries[slot] = key;
+                    table.links[slot] = table.heads[bucket];
+                    table.heads[bucket] = (slot + 1) as u16;
+                    table.count = slot + 1;
+                },
+                false -> {}
+            };
+            mutable item: Endpoint = table.entries[slot];
+            match c.last > item.last {
+                true -> {
+                    item.last = c.last;
+                },
+                false -> {}
+            };
+            match !reverse || !same(c.a, c.b) {
+                true -> {
+                    item.conversations = item.conversations +| 1;
+                },
+                false -> {}
+            };
+            match reverse {
+                true -> {
+                    add(@mutable item.sent, c.reverse);
+                    add(@mutable item.received, c.forward);
+                },
+                false -> {
+                    add(@mutable item.sent, c.forward);
+                    add(@mutable item.received, c.reverse);
+                }
+            };
+            table.entries[slot] = item;
+            true
+        }
+    };
+    ok
+}
+
+public machine collect(
+    result_table: @mutable Table,
+    source: @|conv|::Table
+) -> bool8 {
+    result_table.count == 0 && source.count <= |conv|::CAPACITY && accumulate(result_table, source, 0)
+}
+
+machine accumulate(
+    table: @mutable Table,
+    source: @|conv|::Table,
+    i: u64
+) -> bool8
+    terminates by |conv|::CAPACITY -| i
+{
+    let ok: bool8 = i >= source.count || (i < |conv|::CAPACITY && include(table, source.entries[i], false) && include(table, source.entries[i], true));
+    transition {
+        !ok -> false,
+        i >= source.count || i >= |conv|::CAPACITY -> true,
+        _ -> accumulate(table, source, i + 1)
+    }
+}

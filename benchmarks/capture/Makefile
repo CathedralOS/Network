@@ -20,6 +20,15 @@ check: programs
 	for n in {65..96}; do head -c 32768 /dev/zero | tr '\000' "\\$$(printf '%03o' $$n)"; done | cmp - build/ordered.bin
 	status=0; $(GENERATE) R </dev/null | $(INSPECT) /dev/stdin --follow 1 --raw-a >build/over-budget.bin || status=$$?; test $$status = 4
 	test ! -s build/over-budget.bin
+	$(GENERATE) f </dev/null >build/flows.pcap
+	$(INSPECT) build/flows.pcap --endpoints </dev/null >build/flows.jsonl
+	test "$$(wc -l <build/flows.jsonl)" = 4098
+	grep -Fq '"endpoints":4097,"conversations":4096,"skipped_packets":0,"limited_packets":1' build/flows.jsonl
+	grep -Fq '"received":{"packets":8192,"captured":"327680"' build/flows.jsonl
+	$(INSPECT) build/flows.pcap --follow 4096 </dev/null >build/late-flow.jsonl
+	grep -Fq '"first":4096,"last":4098' build/late-flow.jsonl
+	status=0; $(INSPECT) build/flows.pcap --follow 4097 </dev/null >build/omitted.jsonl || status=$$?; test $$status = 4
+	test ! -s build/omitted.jsonl
 
 large: programs
 	time $(GENERATE) P </dev/null | $(INSPECT) /dev/stdin $(SELECT) >build/large.jsonl

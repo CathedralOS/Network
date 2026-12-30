@@ -90,3 +90,7 @@ contains a synthetic TCP handshake, two payloads and an orderly shutdown.
 It uses raw IPv4 with valid IP and TCP checksums. Both binary output
 directions are compared with TShark's `-z follow,tcp,raw,0` in hex.
 The first includes a NUL, a non-UTF-8 byte and a newline.
+
+The [endpoint check](endpoints.jq) compares sender and receiver frame
+counts and original byte totals by IP and port with TShark's
+`-z endpoints,tcp` and `-z endpoints,udp` on the export and DNS fixtures.

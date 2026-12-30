@@ -49,3 +49,10 @@ through zero and FIN arrives before the gaps close. An independent
 comparison checks every byte of the resulting 1 MiB export. A second
 case exceeds the limit by one segment and requires status 4 with empty
 standard output.
+
+The `f` generator covers the conversation limit with 4097 distinct
+synthetic TCP opening tuples and 4096 reverse-order closures on the same
+sender. The check expects one excluded tuple, complete directional
+accounting for the shared service endpoint and successful follow of
+conversation 4096. Selecting the excluded conversation must return
+exit 4 and no data.
