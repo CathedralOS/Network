@@ -1,0 +1,202 @@
+// Append complete packet messages to a bounded batch. No capture bytes
+// enter the output. Field and layer names come from the linked decoders.
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/types/reflect.omg;
+use {network_pcap}/record.omg as rec;
+use {network_packet}/inspect.omg as packet;
+use {network_packet}/layers.omg as layer;
+use views/protobuf/wire.omg;
+use output.omg as out;
+
+public data Totals {
+    selected: u64;
+    non_ok: u64;
+    overflow: u64;
+}
+
+machine coordinates(
+    child: @mutable |wire|::Buffer,
+    source: @|rec|::Record
+) {
+    |wire|::key(child, 1, 0);
+    |reflect|::visit_active_fields::<|rec|::Status, |wire|::enum_value, |wire|::unexpected>(@source.status, child);
+    |wire|::integer(child, 2, source.offset);
+    |wire|::integer(child, 3, source.captured);
+    |wire|::integer(child, 4, source.original);
+    |wire|::integer(child, 5, source.link_type);
+    |wire|::integer(child, 6, source.section);
+    |wire|::integer(child, 7, source.interface_id);
+    |wire|::integer(child, 8, source.timestamp);
+    |wire|::integer(child, 9, source.resolution);
+    |wire|::integer(child, 10, |wire|::zigzag(source.offset_seconds));
+    |wire|::integer(child, 11, |wire|::boolean(source.has_time));
+}
+
+machine node(
+    child: @mutable |wire|::Buffer,
+    source: |layer|::Layer
+) {
+    |wire|::integer(child, 1, source.kind as u64);
+    |wire|::integer(child, 2, source.extension as u64);
+    |wire|::integer(child, 3, source.parent);
+    |wire|::integer(child, 4, source.offset);
+    |wire|::integer(child, 5, source.captured);
+    |wire|::integer(child, 6, source.header);
+    |wire|::integer(child, 7, source.declared);
+    |wire|::integer(child, 8, |wire|::boolean(source.known));
+    |wire|::integer(child, 9, source.first_field);
+    |wire|::integer(child, 10, source.field_count);
+    |wire|::label(child, 11, |layer|::name(source))
+}
+
+machine field(
+    child: @mutable |wire|::Buffer,
+    source: |packet|::Field
+) {
+    |wire|::integer(child, 1, source.id as u64);
+    |wire|::integer(child, 2, source.offset);
+    |wire|::integer(child, 3, source.length);
+    |wire|::integer(child, 4, source.value);
+    |wire|::label(child, 5, |packet|::name(source.id))
+}
+
+machine append(
+    body: @mutable |out|::Line,
+    part: @|wire|::Buffer
+) {
+    let length: u64 = part.length;
+    match !part.failed && length > 0 && length <= 1024 {
+        true -> |out|::text(body, @part.bytes[..length]),
+        false -> {
+            body.overflow = true;
+        }
+    };
+}
+
+// Reuse the same two small buffers across all 20 layers and 64 fields.
+machine children(
+    body: @mutable |out|::Line,
+    report: @|packet|::Report,
+    part: @mutable |wire|::Buffer,
+    child: @mutable |wire|::Buffer,
+    layer_index: u64,
+    field_index: u64
+)
+    requires layer_index <= 20
+    requires field_index <= 64
+    terminates by 84u64 - layer_index - field_index
+{
+    let have_layer: bool8 = layer_index < report.tree.count && layer_index < 20;
+    let have_field: bool8 = field_index < report.count && field_index < 64;
+    part.length = 0;
+    child.length = 0;
+    match {
+        have_layer && layer_index < 20 -> {
+            node(child, report.tree.nodes[layer_index]);
+            |wire|::nested(part, 10, child);
+            append(body, part);
+        },
+        have_field && field_index < 64 -> {
+            field(child, report.fields[field_index]);
+            |wire|::nested(part, 11, child);
+            append(body, part);
+        },
+        _ -> {}
+    };
+    transition {
+        body.overflow -> {},
+        have_layer && layer_index < 20 -> children(body, report, part, child, layer_index + 1, field_index),
+        have_field && field_index < 64 -> children(body, report, part, child, layer_index, field_index + 1),
+        _ -> {}
+    }
+}
+
+public machine encode(
+    body: @mutable |out|::Line,
+    packet_number: u64,
+    record: @|rec|::Record,
+    report: @|packet|::Report
+) {
+    mutable child: |wire|::Buffer;
+    mutable part: |wire|::Buffer;
+    body.size = 0;
+    body.overflow = !report.include_layers || report.tree.count > 20 || report.count > 64;
+    coordinates(@mutable child, record);
+    |wire|::integer(@mutable part, 1, packet_number);
+    |wire|::nested(@mutable part, 2, @child);
+    |wire|::integer(@mutable part, 3, report.status as u64);
+    |wire|::integer(@mutable part, 4, |wire|::boolean(report.overflow));
+    |wire|::integer(@mutable part, 5, report.protocols);
+    |wire|::integer(@mutable part, 6, report.vlan_stack);
+    |wire|::integer(@mutable part, 7, report.device_index as u64);
+    |wire|::integer(@mutable part, 8, |wire|::boolean(report.fragmented));
+    |wire|::integer(@mutable part, 9, |wire|::boolean(report.dns_by_port));
+    append(body, @part);
+    children(body, report, @mutable part, @mutable child, 0, 0)
+}
+
+public machine emit(
+    batch: @mutable |out|::Line,
+    totals: @mutable Totals,
+    packet_number: u64,
+    record: @|rec|::Record,
+    report: @|packet|::Report
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable body: |out|::Line;
+    mutable header: |wire|::Buffer;
+    encode(@mutable body, packet_number, record, report);
+    let length: u64 = body.size;
+    |wire|::key(@mutable header, 1, 2);
+    |wire|::varint(@mutable header, length, 10);
+    let size: u64 = header.length +| length;
+    let flush: bool8 = size +| batch.size > 16384;
+    let ready: bool8 = !body.overflow && !header.failed && size <= 16384 && (!flush || |out|::write_line(batch));
+    match ready && length <= 16384 {
+        true -> {
+            match flush {
+                true -> {
+                    batch.size = 0;
+                },
+                false -> {}
+            };
+            append(batch, @header);
+            |out|::text(batch, @body.bytes[..length]);
+            totals.selected = totals.selected +| 1;
+            totals.non_ok = totals.non_ok +| |wire|::boolean(report.status != |packet|::OK);
+            totals.overflow = totals.overflow +| |wire|::boolean(report.overflow);
+        },
+        false -> {
+            batch.overflow = true;
+        }
+    };
+    !batch.overflow
+}
+
+public machine finish(
+    batch: @mutable |out|::Line,
+    totals: @Totals,
+    scanned: u64,
+    limited: u64
+) -> i32
+    reaches |io|::StandardOutput
+{
+    mutable child: |wire|::Buffer;
+    mutable message: |wire|::Buffer;
+    |wire|::integer(@mutable child, 1, scanned);
+    |wire|::integer(@mutable child, 2, totals.selected);
+    |wire|::integer(@mutable child, 3, totals.non_ok);
+    |wire|::integer(@mutable child, 4, totals.overflow);
+    |wire|::integer(@mutable child, 5, limited);
+    |wire|::integer(@mutable child, 6, 1);
+    |wire|::nested(@mutable message, 2, @child);
+    let ok: bool8 = (batch.size == 0 || |out|::write_line(batch)) && !batch.overflow;
+    batch.size = 0;
+    append(batch, @message);
+    let finished: bool8 = ok && |out|::write_line(batch);
+    transition finished {
+        true -> 0,
+        false -> 6
+    }
+}

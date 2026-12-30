@@ -16,7 +16,8 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | Event `--capture-flows` | [Mark matching conversation slots](events/flows.omg) | [Verify reads](../file_checks.omg) before replay through the same [capture writer](events/capture.omg) |
 | `--decode http PORT --capture-exchanges` | [Collect all messages in each packet](events/http.omg) | [Mark paired request and reply ranges](events/exchanges.omg) for [checked replay](events/stream.omg) |
 | Event `--interval` | Count [matching events on each packet](events/stream.omg) | [Completed event and packet bins](events/interval.omg) |
-| `--conversations --protobuf` | [Select complete conversations](conversations.omg) | [Bounded encoder](protobuf.omg) and [external schema](../conversations.proto) |
+| `--tree --protobuf` | [Select original frames](../packets.omg) | [Packet encoder](protobuf/trees.omg) and [wire primitives](protobuf/wire.omg) |
+| `--conversations --protobuf` | [Select complete conversations](conversations.omg) | [Flow encoder](protobuf/flows.omg) and [external schema](../conversations.proto) |
 | `--latency` | Select [stream responses and ACKs](events/latency.omg) or [UDP replies](dns_latency.omg) | [Histogram output](latency.omg) and [observed percentile bounds](../../../analysis/statistics/latency.omg) |
 | `--names` or `--capture-names` | `scan` selects a Name Resolution Block | [Address annotations](resolution.omg) and [reader](../../../analysis/capture/pcapng/names.omg) |
 | `--metadata` or `--capture` | `scan` keeps the original record | [Annotations](annotations.omg) or [capture output](capture.omg) |
