@@ -1,0 +1,362 @@
+// Synchronous application scheduler. Each request has its own native
+// cancellation token. Only the session and the wakeup source are shared.
+use {omega}/language/core/memory/unsafe.omg as trust;
+use batch.omg;
+use model.omg;
+use pinning.omg;
+use provider.omg;
+use request.omg;
+
+public const READY: u8 = 1;
+public const ACTIVE: u8 = 2;
+public const FINISHED: u8 = 3;
+
+public data Progress [copy] {
+    index: u64;
+    phase: u8;
+    elapsed_ms: u64;
+    status: u32;
+    decoded: u64;
+    outcome: u8;
+    submitted: bool8;
+}
+
+public trait Observer<State> {
+    machine poll(
+        state: @mutable State,
+        event: Progress
+    ) -> bool8
+        reaches none;
+}
+
+data Slot {
+    token: u64;
+    deadline: u64;
+    next: u64;
+    seen: u64;
+    status: u32;
+    stopped: u8;
+    submitted: bool8;
+}
+
+data Schedule {
+    group: |batch|::Group;
+    slots: [Slot; 8];
+    start: u64;
+}
+
+domain u64::Cursor requires self <= 8u64;
+
+// This source wakes the private context during a stalled read. It
+// never borrows the application, touches the buffers or runs user code.
+Pulse satisfies |provider|::Timer {
+    machine fire(
+        unused: u64
+    ) -> i32
+        reaches |trust|::ForeignCodeExecution
+    {
+        1
+    }
+}
+
+public machine run<State, const Driver: Observer<State>>(
+    route: |pinning|::Destination,
+    grant: @[u8],
+    origin: @[u8],
+    trust_file: @[u8],
+    timeout_ms: u32,
+    budgets: @[u32],
+    jobs: @mutable [|model|::Job],
+    policies: @mutable [|model|::JobPolicy],
+    state: @mutable State
+) -> u8
+    blocks?
+    terminates?
+{
+    mutable anchors: [u8; 4096];
+    let valid: bool8 = jobs.length > 0 && jobs.length <= 8 && jobs.length == policies.length && jobs.length == budgets.length && timeout_ms > 0
+        && timeout_ms <= 300000 && |pinning|::allowed(route, origin) && |request|::granted(grant, origin) && |request|::prepare_trust(
+        trust_file,
+        @mutable anchors
+    ) && |batch|::valid(policies, 0) && inspect(origin, timeout_ms, budgets, jobs, 0);
+    mutable schedule: Schedule;
+    let result: u8 = match valid {
+        false -> |model|::REFUSED,
+        true -> {
+            schedule.start = |provider|::Streaming::monotonic();
+            let status: u8 = |batch|::open(@mutable schedule.group, route, @anchors, timeout_ms);
+            let outcome: u8 = match status == |model|::OK {
+                true -> execute::<State,
+                Driver>(@mutable schedule, origin, budgets, jobs, policies, state), false -> status
+            };
+            |batch|::close(@schedule.group);
+            outcome
+        }
+    };
+    result
+}
+
+machine inspect(
+    origin: @[u8],
+    timeout: u32,
+    budgets: @[u32],
+    jobs: @[|model|::Job],
+    i: u64
+) -> bool8
+    requires i in Cursor
+    terminates by 8u64 - i
+{
+    let ok: bool8 = match i < jobs.length && i < budgets.length && i < 8 {
+        true -> {
+            mutable uri: [u8; 8192];
+            let n: u64 = jobs[i].size;
+            budgets[i] > 0 && budgets[i] <= timeout && n > 0 && n <= 4096 && |request|::prepare_uri(origin, @jobs[i].path[..n], @mutable uri)
+        },
+        false -> false
+    };
+    transition {
+        i == jobs.length -> true,
+        !ok || i >= 8 -> false,
+        _ -> inspect(origin, timeout, budgets, jobs, i + 1)
+    }
+}
+
+machine execute<State, const Driver: Observer<State>>(
+    schedule: @mutable Schedule,
+    origin: @[u8],
+    budgets: @[u32],
+    jobs: @mutable [|model|::Job],
+    policies: @mutable [|model|::JobPolicy],
+    state: @mutable State
+) -> u8
+    terminates?
+{
+    let pulse: u64 = |provider|::Async::timer(10);
+    let result: u8 = match pulse == 0 {
+        true -> |model|::UNAVAILABLE,
+        false -> {
+            |provider|::Async::on_timeout::<Pulse::fire>(pulse, 0, 0);
+            let attached: bool8 = |provider|::Async::attach(pulse, schedule.group.context) != 0;
+            let status: u8 = match attached {
+                true -> {
+                    submit::<State, Driver>(schedule, origin, budgets, jobs, policies, state, 0);
+                    drive::<State, Driver>(schedule, jobs, policies, state);
+                    |model|::OK
+                },
+                false -> |model|::UNAVAILABLE
+            };
+            |provider|::Async::destroy(pulse);
+            |provider|::Async::free_timer(pulse);
+            status
+        }
+    };
+    result
+}
+
+machine submit<State, const Driver: Observer<State>>(
+    schedule: @mutable Schedule,
+    origin: @[u8],
+    budgets: @[u32],
+    jobs: @mutable [|model|::Job],
+    policies: @mutable [|model|::JobPolicy],
+    state: @mutable State,
+    i: u64
+)
+    requires i in Cursor
+    terminates by 8u64 - i
+{
+    match i < jobs.length && i < policies.length && i < budgets.length && i < 8 {
+        true -> {
+            let deadline: u64 = schedule.start +| ((budgets[i] as u64) * 1000);
+            schedule.slots[i].deadline = deadline;
+            let accept: bool8 = Driver::poll(
+                state,
+                Progress {
+                    index: i,
+                    phase: READY,
+                    elapsed_ms: (|provider|::Streaming::monotonic() -| schedule.start) / 1000,
+                    ..
+                }
+            );
+            let now: u64 = |provider|::Streaming::monotonic();
+            let token: u64 = match accept && now < deadline {
+                true -> |provider|::Async::token(),
+                false -> 0
+            };
+            schedule.slots[i].token = token;
+            jobs[i].response = |model|::Response { .. };
+            jobs[i].connection = 0;
+            policies[i].response_fields.count = 0;
+            policies[i].response_fields.length = 0;
+            match token == 0 {
+                true -> {
+                    jobs[i].response.outcome = match {
+                        !accept -> |model|::CANCELLED,
+                        now >= deadline -> |model|::TOTAL_TIMEOUT,
+                        _ -> |model|::UNAVAILABLE
+                    };
+                },
+                false -> {
+                    |batch|::begin(
+                        schedule.group.session,
+                        schedule.group.pinned,
+                        token,
+                        @mutable schedule.group.pending[i],
+                        origin,
+                        @mutable jobs[i],
+                        @policies[i]
+                    );
+                    schedule.slots[i].submitted = schedule.group.pending[i].queue != 0;
+                }
+            };
+            match !schedule.slots[i].submitted {
+                true -> finish::<State,
+                Driver>(state, i, schedule.start, @mutable schedule.slots[i], @mutable jobs[i]), false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        i >= jobs.length || i >= 8 -> {},
+        _ -> submit::<State,
+        Driver>(schedule, origin, budgets, jobs, policies, state, i + 1)
+    }
+}
+
+machine drive<State, const Driver: Observer<State>>(
+    schedule: @mutable Schedule,
+    jobs: @mutable [|model|::Job],
+    policies: @mutable [|model|::JobPolicy],
+    state: @mutable State
+)
+    terminates?
+{
+    let active: bool8 = sweep::<State, Driver>(schedule, jobs, policies, state, 0, false);
+    match active {
+        true -> {
+            _ = |provider|::Async::step(schedule.group.context, 1);
+        },
+        false -> {}
+    };
+    transition active {
+        true -> drive::<State,
+        Driver>(schedule, jobs, policies, state), false -> {}
+    }
+}
+
+machine sweep<State, const Driver: Observer<State>>(
+    schedule: @mutable Schedule,
+    jobs: @mutable [|model|::Job],
+    policies: @mutable [|model|::JobPolicy],
+    state: @mutable State,
+    i: u64,
+    waiting: bool8
+) -> bool8
+    requires i in Cursor
+    terminates by 8u64 - i
+{
+    let more: bool8 = match i < jobs.length && i < policies.length && i < 8 && schedule.group.pending[i].queue != 0 {
+        true -> {
+            observe::<State, Driver>(state, i, schedule.start, @mutable schedule.slots[i], jobs[i].response.status, schedule.group.pending[i].decoder.delivered);
+            let running: bool8 = |batch|::advance(
+                schedule.group.session,
+                schedule.slots[i].token,
+                @mutable schedule.group.pending[i],
+                @mutable jobs[i],
+                @mutable policies[i]
+            );
+            match !running {
+                true -> finish::<State,
+                Driver>(state, i, schedule.start, @mutable schedule.slots[i], @mutable jobs[i]), false -> {}
+            };
+            running
+        },
+        false -> false
+    };
+    transition {
+        i >= jobs.length || i >= 8 -> waiting,
+        _ -> sweep::<State,
+        Driver>(schedule, jobs, policies, state, i + 1, waiting || more)
+    }
+}
+
+machine observe<State, const Driver: Observer<State>>(
+    state: @mutable State,
+    index: u64,
+    start: u64,
+    slot: @mutable Slot,
+    status: u32,
+    decoded: u64
+) {
+    let now: u64 = |provider|::Streaming::monotonic();
+    let due: bool8 = now >= slot.next || slot.seen != decoded || slot.status != status;
+    let keep: bool8 = match slot.stopped == 0 && due && now < slot.deadline {
+        true -> {
+            slot.next = now +| 50000;
+            slot.seen = decoded;
+            slot.status = status;
+            Driver::poll(
+                state,
+                Progress {
+                    index: index,
+                    phase: ACTIVE,
+                    elapsed_ms: (now -| start) / 1000,
+                    status: status,
+                    decoded: decoded,
+                    submitted: true,
+                    ..
+                }
+            )
+        },
+        false -> true
+    };
+    let late: bool8 = |provider|::Streaming::monotonic() >= slot.deadline;
+    match slot.stopped == 0 && (!keep || late) {
+        true -> {
+            slot.stopped = match late {
+                true -> |model|::TOTAL_TIMEOUT,
+                false -> |model|::CANCELLED
+            };
+            |provider|::Async::cancel(slot.token);
+        },
+        false -> {}
+    };
+}
+
+machine finish<State, const Driver: Observer<State>>(
+    state: @mutable State,
+    index: u64,
+    start: u64,
+    slot: @mutable Slot,
+    job: @mutable |model|::Job
+) {
+    let now: u64 = |provider|::Streaming::monotonic();
+    |provider|::unref(slot.token);
+    slot.token = 0;
+    match slot.stopped != 0 || (slot.submitted && now >= slot.deadline) {
+        true -> {
+            job.response.length = 0;
+            job.response.outcome = match slot.stopped == 0 {
+                true -> |model|::TOTAL_TIMEOUT,
+                false -> slot.stopped
+            };
+        },
+        false -> {}
+    };
+    let observed: u64 = match slot.seen > job.response.length {
+        true -> slot.seen,
+        false -> job.response.length
+    };
+    _ = Driver::poll(
+        state,
+        Progress {
+            index: index,
+            phase: FINISHED,
+            elapsed_ms: (now -| start) / 1000,
+            status: job.response.status,
+            decoded: observed,
+            outcome: job.response.outcome,
+            submitted: slot.submitted
+        }
+    );
+}

@@ -149,6 +149,41 @@ contain credentials. Never expose them to page scripts. The original
 browser work, [navigation](../navigation/) selects credentials, applies
 response cookies and checks the full list before contact.
 
+## Scheduling individual GET requests
+
+[scheduled.run](scheduled.omg) adds cooperative progress reporting and
+one cancellation token per request. Use a private observer and state,
+the exact origin and route grants, the immutable trust path, a total
+timeout, one millisecond budget per job, Job and JobPolicy slices.
+All lengths must agree, with one to eight jobs. Each budget is positive
+and at most the total timeout of 1–300000 ms. All paths and policy
+fields are checked before any submission. Grant ClockObservation in
+addition to the batch services.
+
+- The synchronous `Observer.poll` receives a zero-based index and a
+  Progress snapshot. It sees no request bytes, headers or native handles.
+  READY runs once before submission. Returning false declines that
+  request without opening it. ACTIVE reports progress after submission
+  and permits cancellation even while waiting for headers. A late
+  cancellation cannot undo a request already sent to the server.
+- FINISHED runs once per accepted batch slot, including those declined
+  at READY. Its return value is ignored. `submitted` marks submission to
+  the provider. `decoded` is a progress counter and may include a
+  discarded prefix. Only a successful job publishes a readable body.
+  Cancellation and an independent HTTP 421 refusal yield CANCELLED.
+  Expiry yields TOTAL_TIMEOUT. Siblings retain independent outcomes.
+- Deadlines share the monotonic start immediately before provider setup.
+  Dispatch waits on a private context. A 10 ms source wakes it during
+  stalled I/O. ACTIVE runs on status or decoded count changes and about
+  every 50 ms during a stall. This is cooperative scheduling. Callbacks
+  and host I/O must be bounded. Neither setup nor a callback is preempted.
+  Completions drain even after cancellation before any handle is released.
+
+For browser applications see [scheduled resources](../navigation/#scheduled-resources).
+The [loopback fixture](../../tests/scheduled/) records five concurrent
+requests on one pinned HTTP/2 connection and rejects a sixth before
+submission.
+
 ## Ordered transport pool
 
 Use [navigation.pages](../navigation/#ordered-pages) when a later request
