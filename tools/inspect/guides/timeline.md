@@ -80,6 +80,36 @@ text predicates, projections and protocol diagnostics. The timeline
 does not export payloads or application strings. Timing and message
 sizes can still reveal activity.
 
+## Count packets and events by service
+
+Add `--stats` after the bindings. The result has one `service_statistics`
+row per binding in command order and a final `timeline_summary`. Empty
+bindings still get a row.
+
+```sh
+gzip -dc examples/resources/dns/resources-4.pcap.gz |
+  build/inspect/inspect /dev/stdin --timeline dns:53,web:18184,tls:443 --stats
+```
+
+The guest sends or receives 12 DNS frames and 81 web frames. There are
+8 DNS events and 16 web events. The guest uses no TLS on port 443.
+
+| Field | Meaning |
+| --- | --- |
+| `observed_packets`, `observed_conversations` | Tracked packets and flows for this service before applying `--where` |
+| `conversations`, `packets` | Distinct selected flows and matching frames, including ACKs and retransmissions |
+| `client_packets`, `server_packets` | Packets to and from the service port |
+| `tcp_packets`, `udp_packets` | Selected frame counts by transport |
+| `captured_bytes`, `original_bytes` | Sums of captured and original frame sizes, including link headers |
+| `events`, `tcp_controls` | Selected timeline events and the subset reporting a TCP open or close |
+| `first_packet`, `last_packet`, `first_time`, `last_time` | Capture-order endpoints of selected packets, omitted for empty selections. An untimed endpoint has a null time |
+
+Try `--stats --where frame.number=16` with the same example. The DNS
+row counts one TCP ACK and zero events. Conversely a packet carrying
+a reply and FIN can yield two events. The sum of the service event
+counts matches `selected` in the final summary. Port ambiguity and
+untracked packets appear in that summary only.
+
 ## Interpret ordering and limits
 
 `section`, `interface` and `packet` identify the original input.
@@ -110,5 +140,5 @@ waiting for a pipe. GNU time measured 3,380 KiB peak resident memory
 on the six-service capture and 21,172 KiB on the 4,097-flow test.
 These are single runs. More active decoders can touch more pages.
 
-Run `make -f tests/differential/Makefile timeline timeline-mqtt` for the
+Run `make -f tests/differential/Makefile service-statistics` for the
 [guest and peer comparisons](../../../tests/differential/timeline.mk).

@@ -5,6 +5,7 @@
 Choose the unit you want to count before applying a filter. Check each final summary for missing evidence and omitted rows. For per-conversation rows, see [TCP and UDP conversations](tcp.md#conversations-and-tcp-evidence). Run commands from the Network root.
 
 - [Capture statistics](#capture-statistics)
+- [Service statistics](timeline.md#count-packets-and-events-by-service)
 - [Traffic intervals](#traffic-intervals)
 - [Event intervals](#event-intervals)
 - [TCP and UDP endpoints](#tcp-and-udp-endpoints)
