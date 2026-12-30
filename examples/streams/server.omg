@@ -1,0 +1,177 @@
+// One authorized listener and two independent authenticated worker flows.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_fetch}/interface.omg as nic;
+use {cathedral_fetch}/broker.omg;
+use {cathedral_fetch}/pump.omg;
+use {cathedral_streams}/provider.omg as streams;
+use {network_transport}/frame.omg;
+use {network_transport}/routed.omg;
+use {network_sockets}/service.omg as sockets;
+use {network_sockets}/model.omg;
+
+const PROVIDER: u64 = 3;
+
+machine worker(
+    owner: u64,
+    attempts: u64,
+    expires: u64
+) -> |streams|::Worker {
+    |streams|::Worker {
+        owner: owner,
+        provider: PROVIDER,
+        service: 5,
+        connections: attempts,
+        send_bytes: 4,
+        bytes_per_second: 65536,
+        expires: expires
+    }
+}
+
+public machine run(
+    gate: @|kernel|::Gate,
+    device: u64,
+    channel: |ipc|::Channel,
+    ipv6: bool8,
+    end: u64
+) -> bool8
+    blocks?
+{
+    mutable session: |broker|::Session;
+    session.link.ipv6 = ipv6;
+    let online: bool8 = blocks? |broker|::start(gate, device, end, @mutable session);
+    let control: |ipc|::Channel = |ipc|::Channel { receiver: session.rx, sender: session.tx };
+    let now: u64 = |clock|::ms(|clock|::ticks(gate));
+    let limit: u64 = now +| 26000;
+    let expires: u64 = match session.link.expires < limit {
+        true -> session.link.expires,
+        false -> limit
+    };
+    let policy: |model|::Policy = |model|::Policy { scope: 1, sockets: 3, send_bytes: 4, expires: expires };
+    let route: |routed|::Binding = |routed|::Binding {
+        link: |nic|::local(@session.link),
+        peer: |nic|::peer(@session.link),
+        local_port: 18185,
+        expires: expires,
+        ..
+    };
+    let granted: bool8 = online && (|sockets|::grant(@mutable session.link.service, PROVIDER, policy, now) in |model|::Status::OK);
+    let opened: |model|::Opened = match granted {
+        true -> |sockets|::listen(@mutable session.link.service, PROVIDER, route, 2, 4000, now),
+        false -> |model|::Opened { status: |model|::Status::Denied, .. }
+    };
+    mutable held: |streams|::Endpoint;
+    mutable fast: |streams|::Endpoint;
+    let serving: bool8 = (opened.status in |model|::Status::OK) && |streams|::attach_listener(
+        @mutable held,
+        @mutable session.broker,
+        @mutable session.link.service,
+        channel,
+        opened.handle,
+        worker(4, 1, expires),
+        now
+    ) && |streams|::attach_listener(@mutable fast, @mutable session.broker, @mutable session.link.service, control, opened.handle, worker(2, 3, expires), now);
+    match serving {
+        true -> |clock|::report(gate, "Network incoming listener ready\n"),
+        false -> {}
+    };
+    let done: bool8 = serving && (blocks? drive(gate, device, @mutable session, @mutable held, @mutable fast, false, false, 500000));
+    |streams|::revoke(@mutable held, @mutable session.broker, @mutable session.link.service);
+    |streams|::revoke(@mutable fast, @mutable session.broker, @mutable session.link.service);
+    let cancelled: bool8 = held.accepted == 1 && held.closes == 1 && held.last.high_water == 1 && held.last.active == 0 && held.last.read == 4
+        && held.last.written == 0 && held.last.cancelled == 1;
+    let closed: bool8 = fast.accepted == 3 && fast.closes == 3 && fast.last.high_water == 1 && fast.last.active == 0 && fast.last.read == 12 && fast.last.written == 24
+        && fast.last.cancelled == 0;
+    let retired: bool8 = session.link.service.active == 1 && session.link.service.closed == 3 && session.link.service.cancelled == 1;
+    let released: bool8 = granted && |sockets|::revoke(@mutable session.link.service, PROVIDER);
+    let clean: bool8 = done && retired && released && session.link.service.active == 0 && cancelled && closed && cleared(@session, @held) && cleared(
+        @session,
+        @fast
+    );
+    |nic|::release(@mutable session.link);
+    match {
+        clean -> |clock|::report(gate, "Network incoming grants released after three closes and one cancellation\n"),
+        !serving -> |clock|::report(gate, "Network incoming admission failed\n"),
+        !done -> |clock|::report(gate, "Network incoming drive stopped early\n"),
+        !cancelled -> |clock|::report(gate, "Network held account mismatch\n"),
+        !closed -> |clock|::report(gate, "Network reply account mismatch\n"),
+        _ -> |clock|::report(gate, "Network incoming cleanup mismatch\n")
+    };
+    clean
+}
+
+machine cleared(
+    session: @|broker|::Session,
+    worker: @|streams|::Endpoint
+) -> bool8 {
+    worker.bound.flow == 0 && session.broker.grants.slots[worker.bound.reach % 16].handle == 0 && session.broker.grants.slots[worker.bound.serve % 16].handle == 0
+}
+
+machine drive(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable |broker|::Session,
+    held: @mutable |streams|::Endpoint,
+    fast: @mutable |streams|::Endpoint,
+    full: bool8,
+    signalled: bool8,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let tick: u64 = |clock|::ticks(gate);
+    let now: u64 = |clock|::ms(tick);
+    let sequence: u32 = 0x38000000 +% ((session.link.service.serial % 65536) as u32);
+    let live: bool8 = fuel > 0 && |nic|::valid(@mutable session.link, now) && (blocks? |pump|::admit(gate, device, @mutable session.link, sequence, now)).healthy;
+    mutable out: |frame|::Frame;
+    // Reserve the first connection for the delayed reader. Once it
+    // claims a child both channels get one turn on each pass.
+    let first: bool8 = live && (!held.active || (blocks? |streams|::step_with_reset(
+        gate,
+        held,
+        @mutable session.broker,
+        @mutable session.link.service,
+        0,
+        tick,
+        now,
+        @mutable out
+    )));
+    let second: bool8 = first && (held.accepted == 0 || !fast.active || (blocks? |streams|::step(
+        gate,
+        fast,
+        @mutable session.broker,
+        @mutable session.link.service,
+        0,
+        tick,
+        now
+    )));
+    let observed: bool8 = match !full && held.active && fast.closes == 1 && held.accepted == 1 {
+        true -> {
+            let state: |model|::Ready = |sockets|::ready(@mutable session.link.service, held.permit.owner, held.opened.handle, now);
+            let pressure: bool8 = state.available == 4096;
+            match pressure {
+                true -> |clock|::report(gate, "Network first reply closed while held receive window full\n"),
+                false -> {}
+            };
+            pressure
+        },
+        false -> full
+    };
+    let sending: bool8 = out.size != 0;
+    let current: u64 = |clock|::ms(|clock|::ticks(gate));
+    let allowed: bool8 = !sending || (!signalled && observed && fast.accepted == 2 && fast.flow != 0 && held.active && current >= now && current < held.permit.route.expires
+        && |nic|::valid(@mutable session.link, current));
+    let done: bool8 = !held.active && !fast.active;
+    let ok: bool8 = second && allowed && (done || (blocks? |pump|::output(gate, device, @mutable session.link, @mutable out, current)));
+    match ok && sending {
+        true -> |clock|::report(gate, "Network held socket reset with second reply pending\n"),
+        false -> {}
+    };
+    transition {
+        !ok || fuel == 0 -> false,
+        done -> signalled && full,
+        _ -> blocks? drive(gate, device, session, held, fast, observed, signalled || sending, fuel - 1)
+    }
+}

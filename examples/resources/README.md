@@ -6,6 +6,10 @@ retrieves two resources using the
 task independently loads an 8192-byte asset. Only the
 [provider](service/provider.omg) has access to the network device.
 
+To send a representation, the [binary PUT example](upload/) writes
+8192 bytes to nginx while the other reader fetches an asset. Replay
+an actual retransmission and compare a 409 with an early 413.
+
 For one authorized retry when a UDP answer is truncated, see
 [DNS over TCP](dns/). The client keeps the same channel and checks
 the destination independently before either HTTP connection opens.

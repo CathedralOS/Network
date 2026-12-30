@@ -1,8 +1,10 @@
-# HTTP/1.1 GET sessions
+# HTTP/1.1 sessions
 
 Use [client.omg](client.omg) for a bounded group of requests to one
 authorized cleartext origin. This is a pure protocol client. The caller
 opens and drives the TCP connection and owns the deadline and buffers.
+Use [GET](#run-a-request) to retrieve a resource and [PUT](#upload-a-binary-body)
+to send a fixed-length representation.
 The [Cathedral adapter](../../integrations/cathedral/http/) supplies
 these turns for two [guest applications](../../examples/resources/).
 For authenticated HTTPS with system libraries see [hosted HTTP](../../hosted/http/).
@@ -31,12 +33,12 @@ For authenticated HTTPS with system libraries see [hosted HTTP](../../hosted/htt
    Record headers from `session.reader.message` before the next request.
 5. Reuse only after a complete response with `reusable` true. Discard a
    connection with unexpected idle bytes or an unconfirmed write. A
-   server announcing close or a final GET requires EOF before body
+   server announcing close or a final request requires EOF before body
    delivery. Release the transport after any terminal response or error.
 
 When a response determines how many resources remain, call
 `close_after_next` between exchanges to reduce the remaining budget
-to one. This marks the next accepted GET as final and preserves the
+to one. This marks the next accepted request as final and preserves the
 restriction across local denials. It cannot reopen a retired session.
 
 To validate a representation before copying it to the application,
@@ -76,6 +78,28 @@ bytes. Only a successful validation of the original lookup authorizes
 reusing the earlier representation. An unassociated 304 cannot supply a
 body. See the [guest reload](../../examples/gallery/reload/) for both
 unchanged and replaced resources.
+
+## Upload a binary body
+
+Call `put_head(session, address, body_length, out)` on the same bound
+session. Use a length of 1–16,384 bytes and a 4608-byte header buffer.
+The [writer](request.omg) emits PUT with a single decimal Content-Length,
+Content-Type `application/octet-stream` and the same Host, identity and
+closure rules as GET. A size outside the limit or a short output buffer
+returns `Limit`. A denied target leaves the output and budget untouched.
+
+After `Send`, write the indicated header prefix **and exactly the declared
+body length**. Keep both private and stable until sent. Handle short
+writes by advancing only over confirmed bytes. Stop the session on an
+ambiguous write, early reply, timeout or cancellation. Never infer
+whether the server stored a partial request. No automatic retry,
+pipelining, Expect exchange, chunked request or redirect is supported.
+
+Use the existing response path once the entire payload is queued. Check
+the HTTP status even after `Received`. A PUT response cannot use 304.
+Reuse after a non-success response also requires application approval.
+The [guest adapter](../../integrations/cathedral/http/#send-a-binary-put)
+takes the body slice directly.
 
 ## Bounds
 

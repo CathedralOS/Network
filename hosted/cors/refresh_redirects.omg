@@ -1,0 +1,178 @@
+// Follow a fixed same-API-origin chain afresh on every call. Retain
+// only the final resource's validator. Intermediate URLs never see it.
+use browser.omg;
+use follow.omg;
+use refresh.omg;
+use stream.omg;
+use quic_stream.omg;
+use {network_navigation}/browser.omg as navigation;
+use {network_hosted_http}/pinning.omg;
+use {network_racing}/race.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Entry {
+    initial: |follow|::Entry;
+    routes: [|follow|::Entry; 5];
+    count: u64;
+    final_response: |refresh|::Entry;
+}
+
+public machine retained(
+    entry: @Entry
+) -> bool8 {
+    |refresh|::retained(@entry.final_response)
+}
+
+public machine revoke(
+    entry: @mutable Entry
+) {
+    $entry = Entry { .. };
+}
+
+machine matches(
+    stored: @|follow|::Entry,
+    address: @[u8],
+    peer: |race|::Candidate,
+    options: bool8
+) -> bool8 {
+    let size: u64 = stored.size;
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: peer };
+    stored.allow_options == options && size <= 4363 && |slice|::bytes_equal(@stored.address[..size], address) && |pinning|::same(
+        route,
+        |pinning|::Destination::Pinned { endpoint: stored.peer }
+    )
+}
+
+// Canonical URLs are checked by follow before the first GET. A slash
+// after the complete serialized origin excludes a suffix or new port.
+machine approved(
+    routes: @|follow|::Routes,
+    origin: @[u8],
+    stored: @Entry,
+    route_index: u64
+) -> bool8
+    terminates by routes.count -| route_index
+{
+    let valid: bool8 = match route_index < routes.count && route_index < 5 {
+        false -> false,
+        true -> {
+            let route: |follow|::Entry = routes.entries[route_index];
+            let size: u64 = route.size;
+            let length: u64 = origin.length;
+            length < size && size <= 4363 && route.address[length] == 47 && |slice|::bytes_equal(@route.address[..length], origin) && (!retained(stored)
+                || matches(@stored.routes[route_index], @route.address[..size], route.peer, route.allow_options))
+        }
+    };
+    transition {
+        route_index == routes.count -> true,
+        !valid || route_index >= 5 -> false,
+        _ -> approved(routes, origin, stored, route_index + 1)
+    }
+}
+
+public machine get_from<State, const Sink: |stream|::Publish<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @|stream|::Grant,
+    routes: @|follow|::Routes,
+    address: @[u8],
+    limits: |stream|::Limits,
+    entry: @mutable Entry,
+    state: @mutable State
+) -> |browser|::Result
+    blocks?
+    terminates?
+{
+    blocks? execute::<State, |stream|::tcp::<State, Sink>>(app, grant, routes, address, limits, "", false, entry, state)
+}
+
+public machine get_from_quic<State, const Sink: |stream|::Publish<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @|stream|::Grant,
+    routes: @|follow|::Routes,
+    local: @[u8],
+    address: @[u8],
+    limits: |stream|::Limits,
+    entry: @mutable Entry,
+    state: @mutable State
+) -> |browser|::Result
+    blocks?
+    terminates?
+{
+    blocks? execute::<State, |quic_stream|::transfer::<State, Sink>>(app, grant, routes, address, limits, local, true, entry, state)
+}
+
+machine execute<'site, State, const Send: |stream|::Driver<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @'site |stream|::Grant,
+    routes: @'site |follow|::Routes,
+    address: @[u8],
+    limits: |stream|::Limits,
+    local: @[u8],
+    extended: bool8,
+    entry: @mutable Entry,
+    state: @mutable State
+) -> |browser|::Result
+    blocks?
+    terminates?
+{
+    let deadline: u64 = |stream|::now() +| (limits.total_ms as u64);
+    let count: u64 = routes.count;
+    let last: u64 = count -| 1;
+    let active: bool8 = retained(entry);
+    let ready: bool8 = count > 0 && count <= 5 && address.length <= 4363 && (!active || (entry.count == count && matches(
+        @entry.initial,
+        address,
+        grant.peer,
+        grant.allow_options
+    ))) && approved(routes, grant.destination, entry, 0);
+    let refused: |browser|::Result = |browser|::Result { outcome: |browser|::REFUSED, .. };
+    let result: |browser|::Result = match ready && last < 5 {
+        false -> refused,
+        true -> {
+            let route: |follow|::Entry = routes.entries[last];
+            let size: u64 = route.size;
+            let length: u64 = grant.destination.length;
+            match route.allow_options && size <= 4363 && length < size {
+                false -> refused,
+                true -> {
+                    let final_grant: |stream|::Grant = |stream|::Grant {
+                        source: grant.source,
+                        destination: grant.destination,
+                        path: @route.address[length..size],
+                        peer: route.peer,
+                        partition: grant.partition,
+                        allow_options: true,
+                        trust_file: grant.trust_file
+                    };
+                    let end: @[u8] = @route.address[..size];
+                    let same: bool8 = !active || |refresh|::same(@entry.final_response, @final_grant, end, app.origin_generation, local);
+                    let request: |stream|::Request = |stream|::Request {
+                        address: address,
+                        accept: "",
+                        language: "",
+                        requested_with: ""
+                    };
+                    let reached: |browser|::Result = match same && (!extended || |quic_stream|::route(@final_grant, local)) {
+                        true -> blocks? |follow|::start::<State,
+                        Send>(app, grant, routes, @request, limits, local, extended, true, deadline, state), false -> refused
+                    };
+                    match reached.outcome == |browser|::OK {
+                        true -> blocks? |refresh|::execute::<State,
+                        Send>(app, @final_grant, end, limits, local, extended, deadline, @mutable entry.final_response, state), false -> reached
+                    }
+                }
+            }
+        }
+    };
+    match result.outcome == |browser|::OK && retained(entry) && |slice|::copy_bytes_range(address, @mutable entry.initial.address[..], 0, 0, address.length) {
+        true -> {
+            entry.initial.size = address.length;
+            entry.initial.peer = grant.peer;
+            entry.initial.allow_options = grant.allow_options;
+            entry.count = count;
+            entry.routes = routes.entries;
+        },
+        false -> revoke(entry)
+    };
+    result
+}

@@ -14,7 +14,10 @@ one times out, see the [concurrent guest](concurrent/).
 To run two applications against one device owner and observe how a
 stalled reader affects its own TCP window, see the [shared provider](sharing/).
 To read and write a byte stream from a guest application without a
-device handle, see [the stream client](streams/).
+device handle, see [the stream client](streams/). To accept incoming
+connections on one authorized listener, run [two workers](streams/incoming/).
+To preserve UDP message boundaries while resolving two DNS records,
+run [the datagram clients](streams/datagrams/).
 To fetch a manifest, stylesheet and SVG over one such connection,
 see the [HTTP client guest](resources/).
 To discover and verify up to 30 linked assets from two documents,

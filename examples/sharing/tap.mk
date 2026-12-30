@@ -6,6 +6,7 @@ SHELL := /bin/bash
 .PHONY: run
 
 include $(NETWORK)/examples/listening/peer.mk
+include $(NETWORK)/examples/streams/incoming/connect.mk
 include $(NETWORK)/examples/resources/dns/peers.mk
 
 run:
@@ -39,7 +40,11 @@ run:
 	    else modes=(gallery reordered preview blocked duplicate)
 	    fi
 	elif test "$${TAP_GUEST:-sharing}" = resources; then
-	    if test "$${DNS_TTL:-0}" = 1; then modes=(retain expire replace alias)
+	    if test "$${UPLOAD:-0}" = 1; then
+	        test "$${DNS_TTL:-0}" = 0 && test "$${DNS_TCP:-0}" = 0 || exit 1
+	        export http_profile=resources/upload
+	        modes=(upload retry conflict-put early)
+	    elif test "$${DNS_TTL:-0}" = 1; then modes=(retain expire replace alias)
 	    elif test "$${DNS_TCP:-0}" = 1; then modes=(resources alternate truncated oversize silence encoded)
 	    else modes=(resources encoded); fi
 	elif test "$$IP_VERSION" = 6; then modes+=(refused conflict)
@@ -95,6 +100,12 @@ run:
 	isolated
 	ip -o link show >"$$MODE/links.log"
 	ip -"$$IP_VERSION" route show >"$$MODE/routes.log"
+	if test "$$MODE" = retry; then
+	    # Drop the first full upload segment at Linux input. The TAP
+	    # records both attempts. All other socket traffic is unaffected.
+	    "$$firewall" -A INPUT -i guest-tap -s "$$guest_address" -d "$$peer" -p tcp --sport 41911 --dport 18184 \
+	        -m length --length 252:412 -m statistic --mode nth --every 1000 --packet 0 -j DROP
+	fi
 	if test "$$MODE" = pressure; then
 	    # Drop one DNS reply and one slow TCP data packet before the TAP.
 	    rule=(-o guest-tap -s "$$peer" -d "$$guest_address")
@@ -107,6 +118,18 @@ run:
 	elif test "$${TAP_GUEST:-sharing}" = gallery || test "$${TAP_GUEST:-sharing}" = resources; then
 	    make -C "$$MODE" --no-print-directory -f "$$NETWORK/examples/$$http_profile/peer.mk" prepare
 	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/$$http_profile/nginx.conf" >"$$MODE/nginx.conf"
+	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
+	    test "$${ACCEPT:-0}" = 0
+	    if test "$$IP_VERSION" = 6; then
+	        ip -6 addr add 2001:db8:1::9/128 nodad noprefixroute dev guest-tap
+	        ip -6 route replace 2001:db8:1::/64 dev guest-tap src "$$peer" metric 256
+	    else
+	        ip -4 addr add 10.0.2.9/32 noprefixroute dev guest-tap
+	    fi
+	    isolated
+	    service+=(--host-record=catalog.invalid,192.0.2.93,2001:db8::93,60)
+	elif test "$$MODE" = streams && test "$${ACCEPT:-0}" = 1; then
+	    command -v ss >/dev/null
 	elif test "$$MODE" = streams; then
 	    printf '%s\n' 'set -eu' 'dd bs=1 count=4 status=none >streams/request' 'test "$$(cat streams/request)" = hold' 'head -c 8192 /dev/zero' >streams/hold
 	else
@@ -145,7 +168,14 @@ run:
 	if test "$${DNS_TCP:-0}" = 1 && test "$$MODE" != encoded; then
 	    $(start_dns_tcp)
 	fi
-	if test "$$MODE" = streams; then
+	if test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
+	    isolated
+	    timeout 100 "$$NETWORK/build/datagram-peer/datagram_peer" </dev/null >streams/peer.log 2>&1 &
+	    responder=$$!
+	    peers+=($$responder)
+	elif test "$$MODE" = streams && test "$${ACCEPT:-0}" = 1; then
+	    : # This guest listens. Wait for its startup signal below.
+	elif test "$$MODE" = streams; then
 	    "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18182,bind=$$endpoint,reuseaddr" 'EXEC:/bin/sh streams/hold' </dev/null >streams/hold.log 2>&1 &
 	    peers+=($$!)
 	    "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18183,bind=$$endpoint,reuseaddr,fork" 'EXEC:/bin/dd bs=1 count=8 status=none' </dev/null >streams/echo.log 2>&1 &
@@ -191,6 +221,8 @@ run:
 	        if grep -aq 'Gallery cancelled unread preview\|Cathedral kernel: user bundle exited' "$$MODE.log"; then break; fi
 	        sleep .04
 	    done
+	elif test "$$MODE" = streams && test "$${ACCEPT:-0}" = 1; then
+	    $(connect_workers)
 	elif test "$$MODE" = listener; then
 	    $(connect_listener)
 	elif test "$$MODE" = stream || test "$$MODE" = pressure; then
@@ -215,12 +247,23 @@ run:
 	wait "$$guest" || true
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
 	isolated
+	if test "$$MODE" = retry; then "$$firewall" -nvxL INPUT >"$$MODE/drops.log"; fi
 	if test "$$MODE" = pressure; then "$$firewall" -nvxL OUTPUT >"$$MODE/drops.log"; fi
 	tail -18 "$$MODE.log"
 	grep -aq 'Cathedral kernel: user bundle exited ok' "$$MODE.log"
+	if test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
+	    grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' streams.log
+	    wait "$$responder"
+	fi
 	NET
 	    if test "$$mode" = streams; then
-	        make --no-print-directory -f "$$NETWORK/examples/streams/peer.mk" verify
+	        if test "$${DATAGRAM:-0}" = 1; then
+	            make --no-print-directory -f "$$NETWORK/examples/streams/datagrams/peer.mk" verify
+	        elif test "$${ACCEPT:-0}" = 1; then
+	            make --no-print-directory -f "$$NETWORK/examples/streams/incoming/peer.mk" verify
+	        else
+	            make --no-print-directory -f "$$NETWORK/examples/streams/peer.mk" verify
+	        fi
 	        exit 0
 	    fi
 	    if test "$$mode" = listener; then
@@ -233,6 +276,7 @@ run:
 	    fi
 	    MODE="$$mode" TRANSPORT=tap make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/sharing/peer.mk" verify
 	done
+	if test "$$http_profile" = resources/upload; then echo 'PASS: bounded binary upload and readback'; exit 0; fi
 	if test "$${DNS_TTL:-0}" = 1; then echo 'PASS: DNS reuse, expiry and parent replacement'; exit 0; fi
 	if test "$${DNS_TCP:-0}" = 1; then echo 'PASS: bounded DNS TCP fallback'; exit 0; fi
 	if test "$$http_profile" = gallery/redirects; then echo 'PASS: bounded redirects and scoped refusals'; exit 0; fi
