@@ -6,6 +6,7 @@ use views/events/report.omg as rendering;
 use output.omg as out;
 use {network_quic_observe}/connection.omg;
 use {network_quic}/wire.omg;
+use {network_pcap}/record.omg;
 use {network_statistics}/frequency_index.omg as expanded;
 use {network_query}/stream_fields.omg as field;
 use {network_query}/event_schema.omg as schema;
@@ -15,7 +16,7 @@ use {network_query}/projection.omg as proj;
 use {network_packet}/inspect.omg as packet;
 use {omega}/language/core/authority/process_authority.omg as io;
 
-const MAX_HEADERS: u64 = 8;
+public const MAX_HEADERS: u64 = 8;
 // A byte step never exceeds the UDP payload length. Zero stops the walk.
 const OUTPUT_FAILED: u64 = 0xffffffffffffffff;
 
@@ -126,6 +127,68 @@ machine process(
     result
 }
 
+// Both per-header dissection and DNS joins advance through a datagram
+// here. An unavailable packet extent always ends the walk.
+public data Parsed [copy] {
+    # 1 present: bool8;
+    # 2 header: |wire|::Packet;
+    # 3 origin: |connection|::Origin;
+    # 4 finding: |connection|::Finding;
+}
+
+public machine next(
+    tally: @mutable |profile|::Tally,
+    history: @mutable |connection|::History,
+    number: u64,
+    capture: |record|::Record,
+    payload: @[u8],
+    declared: u64,
+    directed: bool8,
+    client: bool8,
+    offset: u64,
+    count: u64
+) -> Parsed {
+    let result: Parsed = match {
+        offset >= declared -> Parsed { .. },
+        offset >= payload.length -> {
+            tally.quic.truncated = tally.quic.truncated +| 1;
+            Parsed { .. }
+        },
+        (payload[offset] & 0x80) == 0 -> {
+            // A short header has no invariant length. Never guess its end.
+            tally.quic.short_headers = tally.quic.short_headers +| 1;
+            Parsed { .. }
+        },
+        count >= MAX_HEADERS -> {
+            tally.limits = tally.limits +| 1;
+            Parsed { .. }
+        },
+        _ -> {
+            let header: |wire|::Packet = |wire|::read(@payload[offset..], declared - offset);
+            let origin: |connection|::Origin = |connection|::Origin {
+                packet: number,
+                ordinal: count + 1,
+                timed: capture.has_time,
+                ticks: capture.timestamp
+            };
+            let finding: |connection|::Finding = match {
+                header.status != |wire|::Status::Complete -> |connection|::Finding { status: |connection|::Status::Invalid, .. },
+                !directed -> |connection|::Finding { status: |connection|::Status::Ambiguous, .. },
+                _ -> |connection|::observe(history, tally.quic.connections, origin, client, header, @payload[offset..])
+            };
+            tally.events = tally.events +| 1;
+            count_header(tally, header, origin, finding);
+            Parsed {
+                present: true,
+                header: header,
+                origin: origin,
+                finding: finding
+            }
+        }
+    };
+    result
+}
+
 machine walk(
     state: @mutable |profile|::State,
     history: @mutable |connection|::History,
@@ -145,37 +208,14 @@ machine walk(
     terminates by MAX_HEADERS -| count
 {
     let declared: u64 = direction.segment.declared;
+    let directed: bool8 = report.transport.destination.port != report.transport.source.port;
+    let parsed: Parsed = next(@mutable state.tally, history, context.number, context.record, payload, declared, directed, direction.from_client, offset, count);
     let step: u64 = match {
-        offset >= declared -> 0,
-        offset >= payload.length -> {
-            state.tally.quic.truncated = state.tally.quic.truncated +| 1;
-            0
-        },
-        (payload[offset] & 0x80) == 0 -> {
-            // A short header has no invariant length. Never guess its end.
-            state.tally.quic.short_headers = state.tally.quic.short_headers +| 1;
-            0
-        },
-        count >= MAX_HEADERS -> {
-            state.tally.limits = state.tally.limits +| 1;
-            0
-        },
+        !parsed.present || offset >= payload.length -> 0,
         _ -> {
-            let header: |wire|::Packet = |wire|::read(@payload[offset..], declared - offset);
-            let origin: |connection|::Origin = |connection|::Origin {
-                packet: context.number,
-                ordinal: count + 1,
-                timed: context.record.has_time,
-                ticks: context.record.timestamp
-            };
-            let directed: bool8 = report.transport.destination.port != report.transport.source.port;
-            let finding: |connection|::Finding = match {
-                header.status != |wire|::Status::Complete -> |connection|::Finding { status: |connection|::Status::Invalid, .. },
-                !directed -> |connection|::Finding { status: |connection|::Status::Ambiguous, .. },
-                _ -> |connection|::observe(history, state.tally.quic.connections, origin, direction.from_client, header, @payload[offset..])
-            };
-            state.tally.events = state.tally.events +| 1;
-            count_header(@mutable state.tally, header, origin, finding);
+            let header: |wire|::Packet = parsed.header;
+            let origin: |connection|::Origin = parsed.origin;
+            let finding: |connection|::Finding = parsed.finding;
             context.observed = fields(header, offset, origin.ordinal, directed, direction.from_client, payload.length - offset);
             links(@mutable context.observed, finding);
             let previous_selected: u64 = state.tally.selected;

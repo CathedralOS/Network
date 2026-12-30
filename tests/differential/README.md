@@ -872,6 +872,44 @@ only this exchange on loopback. Run `gtlsclient --exit-on-all-streams-close
 IDs, sizes and packet grouping can change. Regenerate the independent
 observations and verify offsets before updating the fixture.
 
+### Shared QUIC ports and path changes
+
+Run `make -f tests/differential/Makefile quic-joins`. [The check](joins-quic.mk)
+compares 14 attempts in [the loopback recording](quic-paths.pcap.gz)
+with the independent [header](quic-flight.awk) and [attempt](quic-attempt.awk)
+readers. TShark supplies timestamps and UDP bytes with its QUIC dissector
+disabled. Observations use the visible version, long-header type,
+connection ID bytes and lengths, Initial token length and encoded packet
+lengths. Reports omit ID and token values. No key log or decryption is
+used. Nothing in a short header establishes connection continuity here.
+
+The recording contains 357 packets, with zero drops reported by tcpdump.
+It used a fresh Linux network namespace with only loopback, disposable
+certificates and synthetic requests for `fixture.test`. To reproduce
+the workload, compile the HTTP/3 [shared UDP fixture](https://github.com/CathedralOS/Network/tree/61179cdac35ae13ee46ea512d47d7585d9d98731/tests/http3/shared)
+and [handoff and rebinding fixtures](https://github.com/CathedralOS/Network/tree/18c5163a3fd13e4e9531f8fb36b918df0cf02c87/tests/http3/handoff)
+with their quiche provider. Run the following steps entirely inside a
+new `unshare --user --map-root-user --net` shell.
+
+1. Bring up only `lo` with `ip link set lo up`. Start
+   `tcpdump -p -n -i lo -B 4096 -s 0 -U -w paths.pcap 'udp and (port 35441 or port 35448)'`.
+2. Run the shared client portion of `tests/http3/Makefile` with its
+   ephemeral CA, ngtcp2 servers and `shared/peer.awk`. The proxy-free
+   lab observed four distinct client IDs on each of two UDP endpoints.
+   Run `make -f tests/http3/handoff/Makefile peers` with no denial
+   server. It checks IPv4 and IPv6 success, loss and limit cases.
+3. Stop tcpdump with SIGINT. Check its drop count and use
+   `gzip -nc9 paths.pcap >quic-paths.pcap.gz`. Only the compressed
+   capture is retained. Port assignments, counts and timestamps may
+   vary with scheduling. The comparison checks the loopback addresses,
+   service ports and observable outcomes.
+
+A separate [synthetic trace](joins-quic.awk) uses placeholder packet
+bodies and a dummy Retry suffix. It exercises TTL boundaries, competing
+Retry IDs, version ambiguity, source changes and history pressure.
+[Expected results](joins-quic.jq) preserve original packet identities.
+These examples use [DNS joins](../../tools/inspect/guides/quic.md#compare-previous-dns-answers).
+
 ### QUIC connection attempts
 
 Run `make inspect && make -f tests/differential/Makefile quic-flight`.

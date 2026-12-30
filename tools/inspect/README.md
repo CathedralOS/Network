@@ -67,6 +67,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Export a complete TCP direction from a file | `--follow FIRST --large --raw-a` or `--raw-b` | [Large transfers](guides/tcp.md#large-transfers) |
 | Query events in a large or reordered TCP conversation | `--follow FIRST --large --decode NAME` | [Replay a complete flow](guides/events.md#replay-a-complete-flow) |
 | Read messages in one TCP conversation | `--follow FIRST --full` with a protocol | [Application records](guides/applications.md) |
+| Compare QUIC attempts with preceding DNS answers | `--joins --quic PORT` | [DNS and QUIC](guides/quic.md#compare-previous-dns-answers) |
 | Match QUIC Initials, responses and Handshakes on a UDP service | `--decode quic PORT [--attempts]` | [QUIC attempts](guides/quic.md) |
 | Query HTTP, TLS, DNS, MQTT or WebSocket across conversations | `--decode NAME PORT` | [Stream events](guides/events.md) |
 | Read server-sent data in an open HTTP response | `--decode sse PORT --tsv sse.data` | [EventSource records](guides/events.md#query-server-sent-events) |

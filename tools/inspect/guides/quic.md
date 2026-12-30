@@ -56,6 +56,56 @@ The [capacity test](../../../tests/differential/quic-flight.mk) fills
 every slot under a 4 MiB stack. A local x86-64 run used about 22 MiB
 peak resident memory.
 
+## Compare previous DNS answers
+
+Use `--joins --quic PORT` to ask which observed DNS answers could
+explain each opening client Initial. Several connections can use the
+same UDP socket. A [packet predicate](filters.md) selects the Initial
+packet, independently of the UDP stream's first packet. Coalesced
+Initials share the packet selection. The ordinary [attempt
+view](#summarize-each-attempt) also supports event predicates.
+
+```sh
+make -f tests/differential/Makefile quic-joins
+build/inspect/inspect build/differential/joins-quic.pcap --joins --quic 8443 --where 'udp.stream=1'
+gzip -dc tests/differential/quic-paths.pcap.gz | build/inspect/inspect /dev/stdin --joins --quic 35448
+```
+
+Each `dns_quic` row retains the original connection number, UDP stream,
+Initial packet and header ordinal, first reaction, server Initial and
+Handshake. The nested `dns` object preserves [live and rejected
+candidates](joins.md#read-a-row) at the opening. `reply_to_initial_ticks`
+uses the reply clock. `query_to_response_ticks` uses that same clock and
+requires one live candidate, comparable times and a timed first response.
+A Retry counts as that first reaction. The basis is address matching
+only. There is no hostname confirmation, decryption or claim that the
+client used any particular DNS answer.
+
+In the generated example, connection zero opens at packet 3 with one
+matching reply. Retry 4 precedes a second DNS answer at 6. Connection
+one opens at 7 on the same tuple and sees both candidates. The first
+row stays unchanged when the client follows the original Retry on packet
+10. A competing Retry and an Initial following it are conflicts. A
+version list at 19 matches two attempts and stays unassigned.
+
+The final `dns_quic_summary` reports the selected count alongside counters
+for **all** observations on that port. `first_conflict`, `first_ambiguous`
+and `first_unmatched` identify the first disputed packet of each kind.
+`short_only_flows` counts tuples with short-header evidence and no
+observed long header. `first_short_only` identifies the earliest such
+packet. Encrypted NEW_CONNECTION_ID and path validation frames are
+unavailable here. A source change and a short header cannot establish
+which connection moved. A new Initial after a tuple change is evaluated
+independently. The [private peer example](../../../tests/differential/#shared-quic-ports-and-path-changes)
+shows eight observed attempts on two shared tuples, and six more
+attempts with six short-only tuples on the handoff port.
+
+Storage is separate from TCP joins. A zeroed workspace reserves one
+attempt summary and DNS snapshot for each of at most 32,768 openings,
+plus the ordinary [DNS history limits](joins.md#account-for-gaps).
+An omitted reference, lost conversation or exhausted QUIC profile
+sets exit 4. No capture or Protobuf mode is available for QUIC joins.
+
 ## Find incomplete or conflicting attempts
 
 ```sh
