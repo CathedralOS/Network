@@ -44,3 +44,18 @@ is unknown and `consumed` remains zero. Use `wire.decode` or
 - Frame and total message payloads are capped at 1 MiB. A message can have at most 256 data fragments. Exceeding either budget returns LIMIT. Controls do not count as data fragments.
 
 Run `omega build --compare-tests --build-dir build/websocket protocols/websocket/build.omg` at the repository root. Fixtures include RFC 6455 §5.7’s masked Hello, fragmented text interleaved with a ping, extended sizes, partial input, malformed UTF-8, refusal cases and close events.
+
+## Buffering transport chunks
+
+Use [messages.buffered](messages.omg) when a server frame can span
+several reads and the next transport chunk may include another frame.
+Supply a fresh Stream per direction, fixed storage and a retained byte
+count initially zero. Provide a nonempty chunk and a per-frame payload
+limit. The caller also bounds the cumulative message length.
+
+Advance by `Step.consumed` on SHORT or OK. SHORT retains the prefix,
+OK leaves exactly one complete frame at the start of storage and
+resets the count. Inspect the frame before reusing that storage.
+Stop on any other result. A declared payload over the cap fails at
+header completion. The [HTTP/2 caller](../../clients/websocket/http2/tunnel.omg)
+keeps separate buffers and close state for each CONNECT stream.
