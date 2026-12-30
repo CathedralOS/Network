@@ -26,7 +26,9 @@ transaction IDs without updating checksums, separate the transports
 across sections, hide a competing response with a filter and exhaust
 the 256-reply budget. They remain offline.
 
-For the separate IPv4 and IPv6 guest recordings, run
-`make -f tests/differential/dns-fallback/Makefile guests` with
-`GUESTS` pointing at the guest DNS sample directory. This also checks
-a normal UDP answer without truncation in each family.
+The same target checks [twelve untrimmed guest captures](../../../examples/resources/dns/)
+on IPv4 and IPv6. Each family includes an ordinary UDP reply without
+truncation, a complete TCP answer, an alternate address, a second TC,
+an oversized prefix and a silent resolver. Run only this part with
+`make -f tests/differential/dns-fallback/Makefile guests`. Use
+`GUESTS=/path/to/recordings` to replay a fresh lab run.
