@@ -426,3 +426,30 @@ values are 2 and 1. Zero indicates no unique match. `ready_packet` can
 be later than `end_packet` when a missing segment arrives out of order.
 Check the separate `application_end` rows for gaps and parser stops.
 For UDP, use `--dns` without `--follow`.
+
+## Traffic intervals
+
+```sh
+build/inspect/inspect tests/differential/tcp-dns.pcap --interval 3 --where 'tcp.payload_length>0'
+build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --interval 5
+```
+
+`--interval SECONDS` counts packets, captured and original bytes,
+truncations and length extrema per section, interface and device.
+Supply a positive whole number of seconds. Bin zero starts at the first
+timed packet in each scope before filtering. The first example produces
+one packet and 41 bytes in bin zero, then three packets and 263 bytes in
+bin one. The empty last bin has no row.
+
+An `interval` row uses the exact raw `origin` timestamp, resolution and
+clock offset. Its signed decimal `index` counts intervals from that origin.
+The left boundary is included. No capture timestamp implies a null index.
+Packet order need not match timestamp order. Add `late:true` rows into
+the corresponding signed bin when grouping results. They can also be
+the only observation in a bin. The second example includes a late packet
+in bin 11 of the binary-resolution interface.
+
+The final `interval_summary` covers all selected packets. Check `omitted`
+and `saturated` before reporting totals. See the
+[streaming model](../../analysis/statistics/README.md#streaming-intervals)
+for the 64-clock bound and exact grouping rules.
