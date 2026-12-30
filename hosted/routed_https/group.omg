@@ -1,0 +1,177 @@
+// One caller-authorized origin, one winning socket and up to eight GETs.
+// Validate every URL and resource budget before dialing.
+use {network_http2_client}/group.omg as client;
+use {network_hosted_racing}/dial.omg;
+use {network_racing}/race.omg;
+use {network_tls_flow}/channel.omg;
+use {system}/network/network.omg as net;
+use {omega}/language/core/collections/slice.omg;
+use delivery.omg;
+use selection.omg;
+use model.omg;
+use multiplex.omg;
+
+public data Resource [copy] {
+    address: [u8; 4363];
+    size: u64;
+    limit: u64;
+}
+
+public data Transfer [copy] {
+    # 1 status: u64;
+    # 2 length: u64;
+    # 3 complete: bool8;
+}
+
+public data Result [copy] {
+    # 1 outcome: u8;
+    # 2 attempts: u64;
+    # 3 selected: |race|::Candidate;
+    # 4 tls_version: i32;
+    # 5 submitted: u64;
+    # 6 completed: u64;
+    # 7 transfers: [Transfer; 8];
+}
+
+public trait Consumer<State> {
+    machine receive(
+        state: @mutable State,
+        request_index: u64,
+        transfer: Transfer,
+        headers: @|delivery|::Block,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none;
+}
+
+public machine resource(
+    address: @[u8],
+    limit: u64
+) -> Resource {
+    mutable item: Resource;
+    item.limit = limit;
+    item.size = match |slice|::copy_bytes_range(address, @mutable item.address[..], 0, 0, address.length) {
+        true -> address.length,
+        false -> 0
+    };
+    item
+}
+
+data Context {
+    client: |client|::Group;
+    result: Result;
+    opening: [u8; 39];
+    input: [u8; 16384];
+    offset: u64;
+    size: u64;
+}
+
+machine prepare(
+    client: @mutable |client|::Group,
+    grant: @[u8],
+    jobs: @[Resource],
+    request_index: u64,
+    remaining: u64
+) -> bool8
+    requires request_index <= 8
+    terminates by 8u64 - request_index
+{
+    let valid: bool8 = match request_index < jobs.length {
+        false -> false,
+        true -> {
+            let size: u64 = jobs[request_index].size;
+            let limit: u64 = jobs[request_index].limit;
+            size > 0 && size <= 4363 && limit <= remaining && |client|::add(client, grant, @jobs[request_index].address[..size], limit)
+        }
+    };
+    transition {
+        request_index == jobs.length -> true,
+        !valid || request_index >= jobs.length || request_index == 8 -> false,
+        _ -> prepare(client, grant, jobs, request_index + 1, remaining -| jobs[request_index].limit)
+    }
+}
+
+public machine stream<State, const Sink: Consumer<State>>(
+    grant: @[u8],
+    ca: @[u8],
+    endpoints: @[|race|::Candidate],
+    budget: |selection|::Window,
+    jobs: @[Resource],
+    state: @mutable State
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable context: Context;
+    mutable route: |selection|::Request = |selection|::prepare_for(|model|::Protocol::Http2, grant, grant, ca, endpoints, budget, 0);
+    let size: u64 = route.target.host_length;
+    let outcome: u8 = match {
+        route.status != |model|::OK -> route.status,
+        route.target.port != route.grants.entries[0].port || size > 253 || jobs.length == 0 || jobs.length > 8 -> |model|::REFUSED,
+        !prepare(@mutable context.client, grant, jobs, 0, 16777216) -> |model|::REFUSED,
+        |client|::begin(@mutable context.client, @mutable context.opening[..]) != 39 -> |model|::REFUSED,
+        _ -> blocks? connect::<State,
+        Sink>(@mutable route.grants, |dial|::Live::Idle { }, @route.target.host [..size], ca, state, @mutable context)
+    };
+    context.result.outcome = outcome;
+    context.result.submitted = context.client.submitted;
+    context.result.completed = context.client.completed;
+    context.result
+}
+
+machine connect<State, const Sink: Consumer<State>>(
+    race: @mutable |race|::Race,
+    sockets: |dial|::Live,
+    host: @[u8],
+    ca: @[u8],
+    state: @mutable State,
+    context: @mutable Context
+) -> u8
+    blocks?
+    terminates?
+{
+    let progress: |dial|::Progress = blocks? |dial|::step(race, sockets, 250);
+    context.result.attempts = race.launched;
+    let failure: u8 = match race.status == |race|::TIMEOUT || |model|::now() >= race.deadline {
+        true -> |model|::TIMEOUT,
+        false -> |model|::CONNECT_FAILED
+    };
+    transition progress {
+        |dial|::Progress::Failed -> failure,
+        |dial|::Progress::More { sockets as pending } -> blocks? connect::<State,
+        Sink>(race, pending, host, ca, state, context), |dial|::Progress::Open { flow } -> blocks? exchange::<State,
+        Sink>(flow, race, host, ca, state, context)
+    }
+}
+
+machine exchange<State, const Sink: Consumer<State>>(
+    flow: |net|::ConnectedFlow,
+    race: @|race|::Race,
+    host: @[u8],
+    ca: @[u8],
+    state: @mutable State,
+    context: @mutable Context
+) -> u8
+    blocks?
+    terminates?
+{
+    let winner: u64 = race.winner;
+    let opening: [u8; 39] = context.opening;
+    let outcome: u8 = match winner < race.count && winner < 16 {
+        true -> {
+            context.result.selected = race.entries[winner];
+            blocks? |channel|::http2_download::<State, Context, |multiplex|::receive::<State, Sink>>(
+                @flow,
+                host,
+                ca,
+                @opening[..],
+                race.deadline,
+                state,
+                context
+            )
+        },
+        false -> |model|::CONNECT_FAILED
+    };
+    _ = blocks? |net|::NetworkService::close_flow(flow);
+    outcome
+}

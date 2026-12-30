@@ -6,6 +6,37 @@ TLS and exact ALPN `h2`, owns the connection, and enforces the deadline.
 See [the selected-socket adapter](../../../hosted/routed_https/http2.omg).
 The package has no network, clock or crypto authority.
 
+## Fetch several resources
+
+Use [group.omg](group.omg) to run one to eight anonymous GETs on a
+single authorized origin. The [hosted caller](../../../hosted/routed_https/#stream-a-group)
+provides a complete transport example.
+
+1. Zero a Group. For each item call `add` with the exact same authorized
+   HTTPS origin, a URL and a body limit of 0–16777216 bytes. A single
+   rejection disables the whole plan. Call `begin` and send the 39-byte
+   preface before processing input.
+2. Call `receive` for each input chunk. Advance by `event.consumed`.
+   For a head, body or completion, `group.input.frame.stream >> 1`
+   gives the zero-based input row. The matching entry owns the headers,
+   status and length. Use the same body range as the single session.
+   `event.complete` applies to that row alone.
+3. Send each nonempty control write before continuing. After consuming
+   buffered input, call `dispatch` until it returns a zero write, sending
+   each new request in full. Use 8704 bytes of output space. Repeat this
+   step after processing more input, including a SETTINGS change or
+   response completion. The peer can reduce concurrency to zero.
+4. Stop when `completed == count`, before calling either entry again.
+   Stop on any error, including a reset or a GOAWAY that leaves a
+   request unserved. Discard partial work, close and never retry
+   automatically.
+
+The group shares one HPACK decoder and connection window. Each stream
+owns an informational response count, content length, field block and
+[credit](credit.omg). The connection recovers credit for padding and
+the final frame of a finished stream while other transfers continue.
+A group admits at most 65536 frames across all streams.
+
 ## Drive the session
 
 1. Start a zeroed Session. Give `begin` a checked

@@ -5,6 +5,7 @@ NGINX_BIN ?= nginx
 UNBOUND ?= /usr/sbin/unbound
 .PHONY: check
 check:
+	$(MAKE) -f tests/routed_https/group/Makefile
 	timeout 180 $(OMEGA) --check --verify tests/routed_https/build.omg </dev/null
 	timeout 180 $(OMEGA) build --build-dir build/routed_https tests/routed_https/build.omg </dev/null
 	@umask 077; d=$$(mktemp -d "$$PWD/build/routed_https/peer.XXXXXXXX"); peers=(); \
