@@ -48,6 +48,16 @@ the callback for application success. Any failure aborts the entire
 connection, including an active sibling. Counts and callback state
 are provisional until completion. Never retry side effects implicitly.
 
+## Interactive bridges
+
+[The browser adapter](../wss_browser/http2/) checks active grants before
+using `interactive` on one stream. This optional callback can poll
+a preauthorized local channel. It adds `Poll` when the application can
+send, including while network input is idle. It allows a timeout up to
+300,000 milliseconds with the same data, entropy and wire bounds.
+Only the trusted bridge needs local input and output authority.
+`run` continues to use callbacks with no service authority.
+
 ## Limits
 
 The [pure client](../../clients/websocket/http2/) limits each message

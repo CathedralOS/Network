@@ -7,6 +7,7 @@ use {omega}/language/core/collections/byte_observation.omg as obs;
 use {system}/time/time_host.omg as clock;
 use provider.omg;
 use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/process_authority.omg as io;
 use {omega}/language/core/authority/filesystem_authority.omg as files;
 use {omega}/language/core/memory/unsafe.omg as trust;
 
@@ -19,6 +20,8 @@ public const INVALID: u8 = 8;
 public const LIMIT: u8 = 9;
 public const TIMEOUT: u8 = 10;
 public const CANCELLED: u8 = 11;
+// An interactive h2 receiver can request another turn when input is idle.
+public const IDLE: u8 = 15;
 
 public const HTTP: u8 = 1;
 public const DNS: u8 = 2;
@@ -41,6 +44,28 @@ public data Conversation<State, Context> = machine(
     eof: bool8,
     output: @mutable [u8]
 ) -> Step reaches |clock|::TimeHost terminates?;
+
+// Resolve local callback services at specialization. Only the interactive
+// WebSocket host requests periodic turns and admits a local channel.
+data Turn<State, Context> = machine(
+    state: @mutable State,
+    context: @mutable Context,
+    version: i32,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> Step terminates?;
+
+public data Http2Receiver<State, Context> = machine(
+    state: @mutable State,
+    context: @mutable Context,
+    version: i32,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> Step reaches |clock|::TimeHost + |trust|::ForeignCodeExecution + |io|::StandardInput + |io|::StandardOutput terminates?;
 
 public data Receiver<State, Context> = machine(state: @mutable State, context: @mutable Context, version: i32, deadline: u64, bytes: @[u8], eof: bool8) -> u8 reaches |clock|::TimeHost terminates?;
 
@@ -85,6 +110,7 @@ data Channel {
     size: u64;
     plaintext: [u8; 16384];
     count: u64;
+    wake: bool8;
 }
 
 public machine valid(
@@ -151,7 +177,7 @@ public machine mqtt<State, Context, const Handler: Conversation<State, Context>>
 }
 
 // Do not write the connection preface unless ALPN selected exactly h2.
-public machine http2<State, Context, const Handler: Conversation<State, Context>>(
+public machine http2<State, Context, const Handler: Http2Receiver<State, Context>>(
     flow: @|net|::ConnectedFlow,
     server: @[u8],
     ca: @[u8],
@@ -162,7 +188,6 @@ public machine http2<State, Context, const Handler: Conversation<State, Context>
 ) -> u8
     blocks?
     terminates?
-    reaches |clock|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
 {
     blocks? run::<State, Context, Handler>(flow, server, ca, H2, request, deadline, state, context)
 }
@@ -173,7 +198,7 @@ machine conversation(
     mode == MQTT || mode == H2
 }
 
-machine run<State, Context, const Handler: Conversation<State, Context>>(
+machine run<State, Context, const Handler: Turn<State, Context>>(
     flow: @|net|::ConnectedFlow,
     server: @[u8],
     ca: @[u8],
@@ -185,7 +210,6 @@ machine run<State, Context, const Handler: Conversation<State, Context>>(
 ) -> u8
     blocks?
     terminates?
-    reaches |clock|::TimeHost + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkSend + |auth|::NetworkReceive
 {
     mutable channel: Channel;
     mutable name: [u8; 254];
@@ -367,7 +391,7 @@ machine advance(
     action
 }
 
-machine drive<State, Context, const Handler: Conversation<State, Context>>(
+machine drive<State, Context, const Handler: Turn<State, Context>>(
     channel: @mutable Channel,
     flow: @|net|::ConnectedFlow,
     state: @mutable State,
@@ -395,7 +419,10 @@ machine drive<State, Context, const Handler: Conversation<State, Context>>(
             let eof: bool8 = progress == DATA && count == 0;
             let next: Step = Handler(state, context, version, channel.deadline, @channel.plaintext[..count], eof, @mutable channel.request[..]);
             let status: u8 = next.status;
+            channel.wake = channel.mode == H2 && status == IDLE;
             match {
+                channel.wake && (eof || next.write != 0) -> INVALID,
+                channel.wake -> MORE,
                 status == MORE && eof -> INVALID,
                 conversation(channel.mode) && status == REFUSED && next.write == 0 -> REFUSED,
                 next.write > 8704 -> LIMIT,
@@ -462,6 +489,32 @@ machine wait_io(
     ready
 }
 
+machine wait_input(
+    channel: @mutable Channel,
+    flow: @|net|::ConnectedFlow
+) -> u8
+    blocks?
+{
+    let wake: u64 = now() +| 20;
+    let tick: bool8 = channel.wake && channel.phase == READING && wake < channel.deadline;
+    let deadline: u64 = match tick {
+        true -> wake,
+        false -> channel.deadline
+    };
+    let result: u8 = blocks? wait_io(flow, true, deadline);
+    let idle: bool8 = tick && result == TIMEOUT && now() < channel.deadline;
+    match idle {
+        true -> {
+            channel.phase = NOTIFY;
+        },
+        false -> {}
+    };
+    transition idle {
+        true -> MORE,
+        false -> result
+    }
+}
+
 machine receive(
     channel: @mutable Channel,
     flow: @|net|::ConnectedFlow
@@ -471,7 +524,7 @@ machine receive(
     let action: u8 = match blocks? |net|::NetworkService::receive_flow(flow, @mutable channel.encrypted[..], 16384) {
         |net|::TransferOutcome::Error { kind } ->
             match kind {
-                |net|::NetworkErrorKind::WouldBlock -> blocks? wait_io(flow, true, channel.deadline),
+                |net|::NetworkErrorKind::WouldBlock -> blocks? wait_input(channel, flow),
                 |net|::NetworkErrorKind::Interrupted -> MORE,
                 _ -> IO_FAILED
             },

@@ -3,17 +3,22 @@ SHELL := /bin/bash
 .ONESHELL:
 OMEGA ?= omega
 NODE ?= node
-.PHONY: check run
+.DEFAULT_GOAL := check
+CASE ?= wss2
+.PHONY: check run browser
+browser:
+	$(MAKE) -f tests/wss2/Makefile CASE=wss2_browser check
+
 check:
-	timeout 120 $(OMEGA) build --build-dir build/wss2 tests/wss2/build.omg </dev/null
-	$(MAKE) -f tests/wss2/Makefile run
+	timeout 120 $(OMEGA) build --build-dir build/$(CASE) tests/$(CASE)/build.omg </dev/null
+	$(MAKE) -f tests/wss2/Makefile CASE=$(CASE) run
 
 run:
 	@export NODE="$(NODE)"
 	timeout 20 unshare --user --map-root-user --net bash -eu -o pipefail <<'LAB'
 	ip link set lo up
 	umask 077
-	directory=$$(mktemp -d "$$PWD/build/wss2/isolated.XXXXXXXX")
+	directory=$$(mktemp -d "$$PWD/build/$(CASE)/isolated.XXXXXXXX")
 	root=$$PWD
 	cd "$$directory"
 	cleanup() {
@@ -25,19 +30,28 @@ run:
 	printf 'subjectAltName=DNS:echo.fixture.test\nextendedKeyUsage=serverAuth\n' >san
 	openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=wrong.fixture.test -keyout peer.key -out peer.csr
 	openssl x509 -req -in peer.csr -CA ca.pem -CAkey ca.key -days 1 -extfile san -out peer.pem
-	"$$NODE" "$$root/tests/wss2/peer.cjs" >observed &
+	: >observed
+	"$$NODE" "$$root/tests/$(CASE)/peer.cjs" >observed &
 	peer=$$!
 	for attempt in {1..100}; do grep -qx ready observed && break; sleep .02; done
 	kill -0 "$$peer"
 	grep -qx ready observed
-	ulimit -s 4096
+	if test '$(CASE)' = wss2; then ulimit -s 4096; else ulimit -s 8192; fi
 	status=0
-	timeout 10 strace -f -qq -e trace=socket,connect,close -o sockets ../wss2 "$$PWD/ca.pem" </dev/null || status=$$?
+	timeout 10 strace -f -qq -e trace=socket,connect,close -o sockets ../$(CASE) "$$PWD/ca.pem" >client.out </dev/null || status=$$?
 	sleep .2
 	cat observed
 	echo "client status $$status, evidence $$directory"
 	test "$$status" = 0
 	kill -0 "$$peer"
+	if test '$(CASE)' = wss2_browser; then
+		printf echo | cmp - client.out
+		printf 'ready\npage /visit\nanonymous\necho\nclosed\nanonymous\necho\nclosed\npage /check\n' | diff -u - observed
+		test "$$(grep -c 'connect(' sockets)" = 4
+		test "$$(grep -c 'sin_port=htons(38091).*inet_addr("127.0.0.1")' sockets)" = 4
+		awk -F '[(),]' '/connect\(.*AF_INET/ { live[$$2]=1 } /close\(.*= 0$$/ && live[$$2] { delete live[$$2]; closed++ } END { exit (closed != 4) }' sockets
+		exit 0
+	fi
 	grep -qx multiplexed observed
 	grep -qx pong observed
 	grep -qx 'close /b' observed

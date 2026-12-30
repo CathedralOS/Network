@@ -64,3 +64,10 @@ Nonempty input contains a plaintext read. The handler can request the
 next read with MORE and zero output, queue 1–8704 bytes with MORE,
 or end the session. OK flushes close_notify. EOF cannot request more
 work. No handler receives a TLS handle, socket or filesystem access.
+
+A statically selected HTTP/2 handler can also request `IDLE` with no
+output while waiting for input. In that case a short idle wait returns
+another empty non-EOF turn. This lets [trusted local bridges](../wss_browser/http2/)
+poll without network traffic. The next handler result controls the next
+wait. The absolute deadline still applies. Ordinary HTTP, DNS and MQTT
+handlers keep their original grants and readiness behavior.
