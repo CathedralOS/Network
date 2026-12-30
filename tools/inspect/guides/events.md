@@ -17,6 +17,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Query cleartext HTTP/2 across conversations](#query-cleartext-http2-across-conversations)
 - [Follow concurrent HTTP/2 responses](#follow-concurrent-http2-responses)
 - [Query TLS across conversations](#query-tls-across-conversations)
+- [Diagnose visible TLS alerts](#diagnose-visible-tls-alerts)
 - [Query CONNECT and TLS](#query-connect-and-tls)
 - [Query DNS over TCP across conversations](#query-dns-over-tcp-across-conversations)
 - [Query MQTT 3.1.1 across conversations](#query-mqtt-311-across-conversations)
@@ -402,6 +403,33 @@ Table, hello or certificate limits cause exit 4 after available evidence. Outer 
 use the unknown TLS profile and stream past payloads without retaining
 them. The [capture benchmark](../../../tests/benchmarks/capture/) exercises one
 direction beyond 4 GiB.
+
+### Diagnose visible TLS alerts
+
+```sh
+gzip -dc tests/differential/tls-controls.pcap.gz >build/alerts.pcap
+build/inspect/inspect build/alerts.pcap --decode tls 18444 --tsv tcp.stream,flow.reverse,tls.alert_message.level,tls.alert_message.desc --where 'tls.alert_message.fatal=true'
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --where 'tls.record.content_type=21 && tls.control.status=2'
+```
+
+The first command after unpacking returns three visible fatal alerts.
+The server rejected a protocol version (70) and an ALPN offer (120).
+The client rejected an untrusted issuer (48). A visible warning has
+level 1 and a fatal alert has level 2. The description is numeric,
+including zero for `tls.alert_message.close_notify=true`.
+`visible_alerts` and `fatal_alerts` count all visible alerts in the
+TLS or proxy summary before filters.
+
+The second query finds two records after the TLS 1.2 cipher change.
+Their contents remain opaque. `tls.control.status` is 1 for a visible
+single alert or `tls.change_cipher_spec`, 2 for an opaque control,
+3 for another layout and 4 for malformed control bytes. Only visible
+alerts expose `tls.alert_message` and its fields. The
+[tracker](../../../protocols/tls/control.omg) stops after a cipher
+change or application data in that direction. It also suppresses
+alerts after a TLS 1.3 ServerHello, while recognizing the compatibility
+CCS marker. Encrypted TLS 1.3 alerts inside application data are
+indistinguishable here.
 
 ## Query CONNECT and TLS
 
