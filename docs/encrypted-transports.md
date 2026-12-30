@@ -23,7 +23,7 @@ establish a portable TLS implementation on Linux or a live trust store.
 | [DNSSEC](../hosted/dnssec/) | libunbound with a caller-supplied DNS trust anchor and separate TLS CA file | Single numeric DoT forwarder with authenticated name. Only locally secured answers are usable. |
 | [DNS over TLS](../hosted/dot/) | [OpenSSL over a connected flow](../hosted/tls_flow/) with system or replacement trust. | One granted numeric endpoint and authenticated name. ALPN `dot` only, no cleartext fallback. |
 | [Routed HTTPS](../hosted/routed_https/) | Explicit numeric DoH or DoT peer, dual-stack TCP dialer and OpenSSL 3 memory BIOs. Separate system or replacement trust for each service. | Single origin and endpoint grants. SNI, SAN and Host retain the original DNS identity. HTTP/1.1 only on the winning socket. |
-| [HTTP/3](../hosted/http3/) | quiche 0.30.2 with BoringSSL, TLS 1.3 and an additional PEM bundle | Caller selects both IPv4 addresses. A fresh connection offers only h3. No retry on another transport. |
+| [HTTP/3](../hosted/http3/) | quiche 0.30.2 with BoringSSL, TLS 1.3 and an additional PEM bundle | Caller pins IPv4 or IPv6 endpoints and authorizes any alternative port separately. Only h3 is offered. Consumer refusal cancels a stream. No automatic retry on another transport. |
 | [WebSocket opening](../clients/websocket/) | [Cryptography](https://github.com/CathedralOS/Cryptography/tree/29a81b9b08873f3cffd2b248bd214ca0c8f909b9159553acaca92db656656f07/openssl) computes the opening challenge through EVP | The challenge checks protocol participation. It does not authenticate a server. The raw echo fixture has no TLS. |
 
 The PEM arguments have **different semantics**. Supplying a private root
