@@ -142,8 +142,10 @@ To export just one complete body, [select an object](objects.md#export-by-transf
 with the same predicate. Use `flow.first` and `web.exchange_id` to
 disambiguate requests sharing one response packet. Transfer reporting
 can count [large HTTP/1.1 bodies](events.md#query-http11-across-conversations) without
-retaining them. Direct object export still requires 1 MiB or less in
-each direction of the selected connection.
+retaining them. Direct object export uses
+[checked ranges](objects.md#export-by-transfer-filter) from the same file.
+Use `--object` for stored bytes or `--decoded` for an expanded body with
+an explicit `--max-bytes` budget.
 
 ## Save exchanges across both versions
 

@@ -14,7 +14,7 @@ check:
 	mkdir -p "$$dir"
 	reference=$$(mktemp -d "$$dir/long.XXXXXXXX")
 	trap 'rm -rf "$$reference"' EXIT
-	for sample in chunked close late-error; do
+	for sample in fixed chunked close late-error; do
 		LC_ALL=C awk -v scenario="$$sample" -f tests/differential/stream-records.awk -f tests/differential/web-object.awk >"$$dir/$$sample"
 	done
 	gzip -dc tests/differential/http2-peer.pcap.gz >"$$dir/peer"
@@ -35,6 +35,20 @@ check:
 		tail -n+2 | diff -u "$$dir/long.reference" -
 	"$${mixed[@]}" --interval 1 --sum web.response.body_length |
 		jq -es '.[-2].measures[0].sum=="2687024" and .[-1].transfers==4 and .[-1].limit==0 and .[-1].invalid==0'
+	# Selection can span the old 1 MiB direction limit or hundreds of
+	# HTTP/2 DATA frames interleaved with a second active response.
+	object=(timeout 15 $(INSPECT) "$$dir/long" --decode web 38080,38082 --object --where)
+	"$${object[@]}" 'web.version=1 && web.exchange_id=2' | cmp - "$$reference/only(1)"
+	"$${object[@]}" 'web.response.request_path=/alpha' | cmp - "$$reference/alpha"
+	"$${object[@]}" 'web.response.request_path=/beta' | cmp - "$$reference/beta"
+	timeout 12 $(INSPECT) "$$dir/fixed" --decode web 38080 --object --where 'web.exchange_id=2' |
+		cmp - <(head -c1048576 "$$reference/only(1)")
+	timeout 12 $(INSPECT) "$$dir/close" --decode web 38080 --object --where 'web.exchange_id=2' |
+		cmp - "$$reference/only(1)"
+	status=0
+	timeout 12 $(INSPECT) "$$dir/late-error" --decode web 38080 --object --where 'web.exchange_id=1' >"$$dir/refused" 2>/dev/null || status=$$?
+	test "$$status" = 10
+	test ! -s "$$dir/refused"
 	# A split CRLF and a trailer complete at packet 73 in the chunked
 	# response. In the close-delimited variant this packet is a bare FIN.
 	for sample in chunked close; do

@@ -350,15 +350,35 @@ long-http: programs
 	  for file in build/bulk-http.pcap "$$dir/all.pcapng"; do \
 	    $(INSPECT) "$$file" --follow 1 --large --object 1 | cmp - "$$dir/fixed"; \
 	    $(INSPECT) "$$file" --follow 1 --large --object 2 | cmp - "$$dir/chunked"; \
+	    $(INSPECT) "$$file" --decode web 80 --object --where 'web.exchange_id=1' | cmp - "$$dir/fixed"; \
+	    $(INSPECT) "$$file" --decode web 80 --object --where 'web.response.body_length>2097152' | cmp - "$$dir/chunked"; \
 	  done
+	# Pause the pipe after the first verified bytes. Change a late
+	# payload byte before its chunk can be loaded for output.
+	@dir=$$(mktemp -d build/body-change.XXXXXXXX); \
+	  capture="$$dir/input"; cp build/bulk-http.pcap "$$capture"; \
+	  offset=$$(($$(stat -c%s "$$capture")-184)); \
+	  original=$$(od -An -tu1 -j"$$offset" -N1 "$$capture"); \
+	  set +e; $(INSPECT) "$$capture" --decode web 80 --object --where 'web.exchange_id=2' 2>"$$dir/errors" | { \
+	    head -c1024 >"$$dir/prefix"; \
+	    if ((original)); then printf '\000'; else printf '\001'; fi | dd of="$$capture" bs=1 seek="$$offset" conv=notrunc status=none; \
+	    cat >>"$$dir/prefix"; \
+	  }; results=("$${PIPESTATUS[@]}"); set -e; \
+	  test "$${results[0]}" = 18; test "$${results[1]}" = 0; grep -q 'capture changed' "$$dir/errors"; \
+	  length=$$(stat -c%s "$$dir/prefix"); test "$$length" -gt 1024; test "$$length" -lt 2097157; \
+	  $(INSPECT) build/bulk-http.pcap --follow 1 --large --object 2 >"$$dir/control"; \
+	  cmp -n "$$length" "$$dir/prefix" "$$dir/control"; \
+	  rm "$$dir/"{input,prefix,errors,control}; rmdir "$$dir"
 	# The last response ends 3 empty TCP records (3 * 56 bytes) before
 	# EOF. Corrupt its last CRLF and try exporting the earlier object.
 	cp build/bulk-http.pcap build/late-framing.pcap
 	printf X | dd of=build/late-framing.pcap bs=1 seek=$$(($$(wc -c <build/late-framing.pcap)-169)) conv=notrunc status=none
 	status=0; $(INSPECT) build/late-framing.pcap --follow 1 --large --object 1 >build/refused-http || status=$$?; test $$status = 10; test ! -s build/refused-http
+	status=0; $(INSPECT) build/late-framing.pcap --decode web 80 --object --where 'web.exchange_id=1' >build/refused-http || status=$$?; test $$status = 10; test ! -s build/refused-http
 	status=0; $(INSPECT) build/late-framing.pcap --follow 1 --large --decode http --tsv http.host >build/refused-http || status=$$?; test $$status = 10; test ! -s build/refused-http
 	timeout 30 $(EDITCAP) -F pcapng build/bulk-http.pcap build/late-gap.pcapng 245
 	status=0; $(INSPECT) build/late-gap.pcapng --follow 1 --large --object 1 >build/refused-http || status=$$?; test $$status = 9; test ! -s build/refused-http
+	status=0; $(INSPECT) build/late-gap.pcapng --decode web 80 --object --where 'web.exchange_id=1' >build/refused-http || status=$$?; test $$status = 9; test ! -s build/refused-http
 
 # The 61-byte third PCAP record starts at byte 136 and carries 5 TCP
 # payload bytes. Require exact acceptance at the range bound.
