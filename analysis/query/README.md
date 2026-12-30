@@ -54,8 +54,8 @@ let stored: |event|::Value = |schema|::get(@fields, id);
   ID to get a byte value.
 * Existing zero-initialized locals and literals with a `..` tail work
   unchanged. Exhaustive literals need `Detail.extended` (zero for byte IDs)
-  and `Fields.additional` (zero-initialized). The latter adds 776 bytes per
-  event on x86-64 for the 86 additional fields. Code reading compiled
+  and `Fields.additional` (zero-initialized). The latter adds 808 bytes per
+  event on x86-64 for the 89 additional fields. Code reading compiled
   `Term.observed` or `reference.Operand.observed` directly should use
   `u16` locals.
 
@@ -437,6 +437,9 @@ combine the decoder scope with `APPLICATION_EXPERT`, for example
 `TLS | APPLICATION_EXPERT`. Fields 1792–1808 are numeric or flags.
 The `stream.issue` value is a [stable code](../streams/diagnosis.omg)
 independent of field ID or catalog position.
+[WebSocket over HTTP/2](../../tools/inspect/guides/websocket2.md) uses
+`WEBSOCKET2`, which also admits `WEBSOCKET` and `HTTP2` fields. Event
+IDs 1856–1858 identify tunnel kind, enabling packet and reset code.
 
 `observed.omg` defines optional values from a single completed stream
 event. Supply them in `display.Context.observed` with the packet and

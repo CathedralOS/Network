@@ -49,11 +49,11 @@ needed.
 
 ## Build an application
 
-Git consumers can select the pure `network_http` package by name from
-the root workspace. Pin a commit containing the workspace declaration
-and use `PackageSelection::Named { package: "network_http" }` with
-`Source::Git`. See [HTTP message framing](protocols/http/) for incremental
-reading and fixed-length response writing.
+Select a package from the [workspace](build.omg) by its declared name.
+Run `make packages` to list names and paths. For example, the DNS wire
+codec, active resolver and passive analyzer are separate dependencies.
+See the [consumer test](tests/packages/) for a complete exchange and
+a pinned Git build with no sibling checkout.
 
 For a sibling project, add this dependency inside its Omega build machine
 after importing `{omega}/build/dependency.omg`.

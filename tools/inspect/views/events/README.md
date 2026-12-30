@@ -146,6 +146,7 @@ the adapter's field mapping also applies to multi-megabyte bodies.
 | HTTP/2 frame or completed header block | [http2.omg](http2.omg) | [h2_timeline.omg](../../../../analysis/streams/h2_timeline.omg), [multiplexed responses](../../../../analysis/streams/h2_exchanges.omg) |
 | Length-prefixed DNS message | [dns.omg](dns.omg) | [dns_timeline.omg](../../../../analysis/streams/dns_timeline.omg) |
 | MQTT 3.1.1 and 5 | [mqtt.omg](mqtt.omg) | [Framing](../../../../analysis/streams/mqtt_timeline.omg), [reply queue](../../../../analysis/streams/mqtt_exchanges.omg), [properties](../mqtt_properties.omg) and [aliases](../../../../analysis/streams/mqtt_aliases.omg) |
+| HTTP/2 WebSocket negotiation and frames | [websocket2.omg](websocket2.omg), [counts](socket_counts.omg) | [Tunnel state and DATA](../../../../analysis/streams/websocket2.omg) |
 | HTTP Upgrade followed by WebSocket frames | [websocket.omg](websocket.omg) | [ws_timeline.omg](../../../../analysis/streams/ws_timeline.omg) |
 | Server-sent events before HTTP completion | [sse.omg](sse.omg) | [sse.omg](../../../../analysis/streams/sse.omg) |
 

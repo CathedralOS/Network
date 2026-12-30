@@ -57,6 +57,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Export selected TCP and UDP conversations to another program | `--conversations --protobuf` | [Binary schema and reader contract](guides/protobuf.md) |
 | Measure TCP opening times across connections | `--conversations --latency` | [Initial RTT](guides/tcp.md#initial-round-trip-time) |
 | Link a TURN channel to its peer and bind exchange | `--turn PORT [--capture-exchanges]` | [TURN history](guides/turn.md) |
+| Match NTP requests with replies and save a pair | `--ntp [--capture-exchanges]` | [Clock evidence](guides/ntp.md) |
 | Follow a truncated UDP reply into a TCP DNS transaction | `--dns --fallback` | [DNS retries](guides/dns.md#follow-a-truncated-udp-answer) |
 | Trace a DNS reply to a possible TCP connection | `--joins` | [DNS and handshake timing](guides/joins.md) |
 | Identify a conversation or examine loss and retransmission | `--conversations [--capacity N]`, `--follow FIRST` | [TCP and UDP conversations](guides/tcp.md) |
@@ -70,6 +71,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | List or export a visible TLS 1.2 server certificate | `--follow FIRST --tls --certificates` | [TLS server certificates](guides/applications.md#export-visible-server-certificates) |
 | Trace MQTT 5 topic aliases and properties | `--decode mqtt5 PORT` | [MQTT 5](guides/events.md#query-mqtt-5) |
 | Save an MQTT payload or its topic | `--follow FIRST (--mqtt or --mqtt5) --messages` | [MQTT publications](guides/applications.md#export-mqtt-publications) |
+| Trace WebSockets across HTTP/2 tunnels | `--decode websocket2 PORT` | [Extended CONNECT](guides/websocket2.md) |
 | Extract a complete WebSocket message | `--follow FIRST --websocket --messages` | [WebSocket messages](guides/applications.md#export-websocket-messages) |
 | Export a response chosen by a filter | `--decode web PORT[,PORT] --object --where EXPR` | [Transfer filter](guides/objects.md#export-by-transfer-filter) |
 | List or export HTTP/1 and HTTP/2 responses | `--follow FIRST --objects` | [HTTP objects](guides/objects.md) |
