@@ -40,6 +40,9 @@ full-width MESSAGE-INTEGRITY or MESSAGE-INTEGRITY-SHA256 and a mandatory
 final fingerprint. Any intervening or repeated tag is invalid. The
 request carries exactly one visible-ASCII USERNAME of 1–508 bytes.
 The parser preserves ICE priority and role attributes for observation.
+`wire.inspect_error` is separate and accepts only a Binding error with
+one ERROR-CODE before the integrity tag. `Address` and `Message` carry
+stable member IDs for external evidence formats.
 
 **This structure is unverified.** OK means only that the fields fit the
 profile. Use the [authenticated client](../../clients/stun_auth/) to

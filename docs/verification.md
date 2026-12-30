@@ -91,7 +91,7 @@ Use trusted dependencies. Do not substitute a live public peer.
   [pool expiry](../hosted/validated_navigation/) during a callback, a
   short CNAME lifetime and refusal of a mixed valid and bogus address set.
 - [HTTP/3 browser navigation](../tests/http3_browser/) uses nginx QUIC.
-  Run `make -f tests/http3_browser/Makefile trace` to check 66 UDP
+  Run `make -f tests/http3_browser/Makefile trace` to check 71 UDP
   bindings and matching closes with each stream limit. A [slow response](../tests/http3_browser/deadlines.omg)
   expires independently while the next stream completes. The 66 count
   includes the [decoded transfer](../tests/http3_browser/transfer.omg)

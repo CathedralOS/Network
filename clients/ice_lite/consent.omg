@@ -1,0 +1,174 @@
+// Outbound consent on one selected pair. All times, including the
+// original pair grant, are monotonic milliseconds. Serialize all calls.
+use pair.omg;
+use pending.omg;
+use {network_stun_auth}/binding.omg as auth;
+use {network_stun}/envelope.omg as env;
+use {omega}/language/core/collections/slice.omg;
+
+public data Evidence [copy] {
+    # 1 case Ignored;
+    # 2 case Granted;
+    # 3 case Refused(# 1 code: u16);
+    # 4 case Revoked;
+    # 5 case Closed;
+}
+
+// A nomination received from the peer is not evidence of its permission
+// to receive our traffic. Require a successful outgoing check first.
+public machine begin(
+    state: @mutable |pair|::Pair,
+    peer: u64,
+    now_ms: u64,
+    remote_password: @[u8]
+) -> bool8 {
+    let local_length: u64 = state.local_length;
+    let username_length: u64 = state.size;
+    let remote_length: u64 = username_length -| local_length -| 1;
+    let valid: bool8 = |pair|::selected(state, peer, now_ms) && !state.consent.enabled && remote_password.length >= 22 && remote_password.length <= 256
+        && |pair|::chars(remote_password, 0) && local_length >= 4 && local_length <= 128 && remote_length >= 4 && remote_length <= 128 && |slice|::copy_bytes_range(
+        @state.username[..],
+        @mutable state.consent.username[..],
+        local_length + 1,
+        0,
+        remote_length
+    ) && |slice|::copy_bytes_range(@state.username[..], @mutable state.consent.username[..], 0, remote_length + 1, local_length) && |slice|::copy_bytes_range(
+        remote_password,
+        @mutable state.consent.password[..],
+        0,
+        0,
+        remote_password.length
+    );
+    match valid && remote_length <= 128 {
+        true -> {
+            state.consent.username[remote_length] = 58;
+            state.consent.length = remote_password.length;
+            state.consent.enabled = true;
+            state.consent.next_ms = now_ms;
+            state.consent.expires_ms = now_ms +| 30000;
+        },
+        false -> {}
+    };
+    valid
+}
+
+public machine permitted(
+    state: @mutable |pair|::Pair,
+    peer: u64,
+    now_ms: u64
+) -> bool8 {
+    |pair|::selected(state, peer, now_ms) && state.consent.enabled && state.consent.granted
+}
+
+public machine due(
+    state: @mutable |pair|::Pair,
+    peer: u64,
+    now_ms: u64
+) -> bool8 {
+    |pair|::selected(state, peer, now_ms) && state.consent.enabled && !state.consent.reserved && state.consent.serial < 0xffffffffffffffff && now_ms >= state.consent.next_ms
+}
+
+// Supply a fresh unpredictable transaction ID and an independent uniform
+// 16-bit sample. The sample spreads a nominal 5 s interval over 4 to 6 s.
+public machine prepare(
+    state: @mutable |pair|::Pair,
+    peer: u64,
+    now_ms: u64,
+    id: @[u8; 12],
+    jitter: u16,
+    out: @mutable [u8]
+) -> u64 {
+    let ready: bool8 = due(state, peer, now_ms) && |pending|::find(@state.consent, id, now_ms, 0) == 8;
+    let slot_index: u64 = |pending|::free(@state.consent, now_ms, 0);
+    let username_length: u64 = state.size;
+    let length: u64 = state.consent.length;
+    let written: u64 = match ready && slot_index < 8 && username_length <= 257 && length <= 256 {
+        true -> |auth|::request(out, id, @state.consent.username[..username_length], @state.consent.password[..length], |env|::LEGACY),
+        false -> 0
+    };
+    match written != 0 && slot_index < 8 {
+        true -> {
+            state.consent.reserved = true;
+            state.consent.serial = state.consent.serial +| 1;
+            state.consent.pending_slot = slot_index;
+            state.consent.delay_ms = 4000 + (((jitter as u64) * 2001) / 65536);
+            state.consent.slots[slot_index].id = $id;
+            state.consent.slots[slot_index].awaiting = false;
+        },
+        false -> {}
+    };
+    written
+}
+
+public machine may_send(
+    state: @mutable |pair|::Pair,
+    peer: u64,
+    now_ms: u64,
+    serial: u64
+) -> bool8 {
+    |pair|::selected(state, peer, now_ms) && state.consent.reserved && serial == state.consent.serial
+}
+
+// Never retransmit a check. Pace the next attempt even on send failure.
+public machine confirm(
+    state: @mutable |pair|::Pair,
+    peer: u64,
+    now_ms: u64,
+    serial: u64,
+    sent: bool8
+) -> bool8 {
+    let live: bool8 = may_send(state, peer, now_ms, serial);
+    let slot_index: u64 = state.consent.pending_slot;
+    match live && slot_index < 8 {
+        true -> {
+            state.consent.reserved = false;
+            state.consent.next_ms = now_ms +| state.consent.delay_ms;
+            state.consent.slots[slot_index].awaiting = sent;
+            state.consent.slots[slot_index].expires_ms = now_ms +| 30000;
+        },
+        false -> {}
+    };
+    live && sent && slot_index < 8
+}
+
+// An incoming Binding request never grants or renews outbound consent.
+// Only consume a transaction after authenticating the exact response.
+public machine receive(
+    state: @mutable |pair|::Pair,
+    peer: u64,
+    now_ms: u64,
+    packet: @[u8]
+) -> Evidence {
+    mutable id: [u8; 12];
+    let active: bool8 = |pair|::selected(state, peer, now_ms) && state.consent.enabled;
+    let slot_index: u64 = match active && packet.length >= 20 && packet.length <= 4096 && |slice|::copy_bytes_range(packet, @mutable id[..], 8, 0, 12) {
+        true -> |pending|::find(@state.consent, @id, now_ms, 0),
+        false -> 8
+    };
+    let length: u64 = state.consent.length;
+    let result: Evidence = match {
+        state.phase == |pair|::CLOSED -> Evidence::Closed {},
+        slot_index >= 8 || !state.consent.slots[slot_index].awaiting || length > 256 -> Evidence::Ignored {},
+        |auth|::result(packet, @id, @state.consent.password[..length], |env|::LEGACY).family != 0 -> {
+            state.consent.slots[slot_index].awaiting = false;
+            state.consent.granted = true;
+            state.consent.expires_ms = now_ms +| 30000;
+            Evidence::Granted {}
+        },
+        _ -> {
+            let code: u16 = |auth|::error_code(packet, @id, @state.consent.password[..length], |env|::LEGACY);
+            match {
+                code == 0 -> Evidence::Ignored {},
+                code == 403 -> {
+                    |pair|::close(state);
+                    Evidence::Revoked {}
+                },
+                _ -> {
+                    state.consent.slots[slot_index].awaiting = false;
+                    Evidence::Refused { code: code }
+                }
+            }
+        }
+    };
+    result
+}
