@@ -11,3 +11,18 @@ Read the nearest package README for scope. Format touched Omega files with
 build/<package> <path>/build.omg` for pure packages and check the reported
 native and Psi test counts. Keep independent fixtures and cover refusal paths.
 Run hosted examples with a timeout. Record what was actually tested.
+
+## Keep navigation predictable
+
+- Start with the [package map](README.md#package-map) and extend the existing
+  owner. Keep shared wire decoding in protocols, observation in analysis,
+  endpoint decisions in endpoints or clients and host services at the edge.
+- Give a package a clear entry file and a short route from caller to helpers
+  in its README. Keep public import paths stable. Group mixed responsibilities
+  behind a few meaningful choices. A protocol or test catalog can stay flat.
+- Name values by role, including offsets, lengths, views and cursors. Use an
+  Omega domain for a recurring invariant. Keep slice bounds tied to the actual
+  bytes and preserve field IDs, ordering, partial results and limits.
+- Update imports, links, build recipes and fixture paths together. Keep CLI
+  views and fixture data separate. After changing packet evidence, run the
+  packet and inspector suites and `make inspect` with local fixtures.

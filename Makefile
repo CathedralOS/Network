@@ -56,30 +56,30 @@ inspect:
 	{ head -c 24 tests/replay/dns.pcap; tail -c 104 tests/replay/dns.pcap; } | cmp - build/capture-answer.pcap
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --capture --where tcp.seq </dev/null >build/capture-empty.pcap
 	head -c 24 tests/replay/dns.pcap | cmp - build/capture-empty.pcap
-	timeout 10 build/inspect/inspect tools/inspect/section-selection.pcapng --capture --where frame.contains=450000 </dev/null >build/capture-subset.pcapng
-	cmp tools/inspect/section-subset.pcapng build/capture-subset.pcapng
-	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 </dev/null >build/provenance.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/section-selection.pcapng --capture --where frame.contains=450000 </dev/null >build/capture-subset.pcapng
+	cmp tools/inspect/fixtures/section-subset.pcapng build/capture-subset.pcapng
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 </dev/null >build/provenance.jsonl
 	! grep -Fq '"hex"' build/provenance.jsonl
-	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl
-	cmp tools/inspect/follow.jsonl build/follow.jsonl
-	timeout 10 build/inspect/inspect tools/inspect/export.pcap --follow 1 --raw-a </dev/null >build/export-a.bin
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl
+	cmp tools/inspect/fixtures/follow.jsonl build/follow.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-a </dev/null >build/export-a.bin
 	printf '\000\377AB\n' | cmp - build/export-a.bin
-	timeout 10 build/inspect/inspect tools/inspect/export.pcap --follow 1 --raw-b </dev/null >build/export-b.bin
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-b </dev/null >build/export-b.bin
 	printf R | cmp - build/export-b.bin
-	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --raw-a </dev/null >build/refused.bin 2>/dev/null ; test $$? = 9
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 --raw-a </dev/null >build/refused.bin 2>/dev/null ; test $$? = 9
 	test ! -s build/refused.bin
-	timeout 10 build/inspect/inspect tools/inspect/export.pcap --follow 1 --raw-a --hex </dev/null >/dev/null 2>/dev/null ; test $$? = 2
-	timeout 10 build/inspect/inspect tools/inspect/application.pcap --follow 1 --http </dev/null >build/http-stream.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-a --hex </dev/null >/dev/null 2>/dev/null ; test $$? = 2
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/application.pcap --follow 1 --http </dev/null >build/http-stream.jsonl
 	grep -Fq '"method":"GET"' build/http-stream.jsonl
 	grep -Fq '"opcode":1,"masked":true' build/http-stream.jsonl
-	timeout 10 build/inspect/inspect tools/inspect/application.pcap --follow 9 --tls </dev/null >build/tls-stream.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/application.pcap --follow 9 --tls </dev/null >build/tls-stream.jsonl
 	grep -Fq '"start_packet":12,"end_packet":13,"header":5,"payload":3,"content_type":23' build/tls-stream.jsonl
-	timeout 10 build/inspect/inspect tools/inspect/fragments.pcapng --reassemble </dev/null >build/fragments.jsonl
-	cmp tools/inspect/fragments.jsonl build/fragments.jsonl
-	timeout 10 build/inspect/inspect tools/inspect/fragments.pcapng --reassemble --where 'dns.id=0x1234 && ipv6.destination.length=8' </dev/null >build/selected-fragments.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble </dev/null >build/fragments.jsonl
+	cmp tools/inspect/fixtures/fragments.jsonl build/fragments.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble --where 'dns.id=0x1234 && ipv6.destination.length=8' </dev/null >build/selected-fragments.jsonl
 	test "$$(wc -l <build/selected-fragments.jsonl)" = 3
 	grep -Fq '"kind":"fragment_source","packet":6,"source":5' build/selected-fragments.jsonl
-	timeout 10 build/inspect/inspect tools/inspect/fragments.pcapng --reassemble --where 'ipv6.fragment_more=true' </dev/null >build/stripped-fragment-header.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble --where 'ipv6.fragment_more=true' </dev/null >build/stripped-fragment-header.jsonl
 	test ! -s build/stripped-fragment-header.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --tree --where "dns.answer.ttl >= 300" </dev/null >build/tree.jsonl
 	grep -Fq '"name":"dns.answer","parent":5,"offset":72,"file_offset":"200"' build/tree.jsonl
@@ -88,8 +88,8 @@ inspect:
 	grep -Fq '"parent":5,"name":"dns.answer","packets":1' build/stats.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --stats --where 'tcp.seq' </dev/null >build/empty-stats.jsonl
 	test "$$(wc -l <build/empty-stats.jsonl)" = 11
-	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 2 </dev/null 2>/dev/null ; test $$? = 8
-	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 18446744073709551616 </dev/null 2>/dev/null ; test $$? = 2
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 2 </dev/null 2>/dev/null ; test $$? = 8
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 18446744073709551616 </dev/null 2>/dev/null ; test $$? = 2
 
 loopback:
 	$(RUN) --build-dir build/loopback examples/loopback/build.omg </dev/null

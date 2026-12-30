@@ -12,7 +12,7 @@ CHECKSUMS := -o tcp.relative_sequence_numbers:FALSE -o ip.check_checksum:TRUE -o
 compare:
 	mkdir -p $(D)
 	cp tests/replay/dns.pcap $(D)/dns.pcap
-	cp tools/inspect/tcp.pcap $(D)/tcp.pcap
+	cp tools/inspect/fixtures/tcp.pcap $(D)/tcp.pcap
 	cp $(SRC)/mixed.pcap $(D)/mixed.pcap
 	cp $(SRC)/tcp-options.pcap $(D)/tcp-options.pcap
 	cp $(SRC)/ipv6-options.pcap $(D)/ipv6-options.pcap
@@ -57,14 +57,14 @@ compare:
 	timeout 10 $(INSPECT) $(D)/tcp.pcap --follow 1 --hex >$(D)/follow.jsonl
 	timeout 10 $(TSHARK) -n -r $(D)/tcp.pcap -T json -e frame.number -e tcp.stream -e frame.len -e frame.cap_len -e tcp.len -e tcp.seq_raw -e tcp.payload -e tcp.srcport >$(D)/follow.tshark
 	jq -ne --slurpfile observed $(D)/follow.jsonl --slurpfile reference $(D)/follow.tshark -f $(SRC)/follow.jq
-	timeout 10 $(TSHARK) -n -r tools/inspect/export.pcap -q -z follow,tcp,raw,0 >$(D)/raw.tshark
-	timeout 10 $(INSPECT) tools/inspect/export.pcap --follow 1 --raw-a | od -An -tx1 -v | tr -d ' \n' >$(D)/raw-a
-	timeout 10 $(INSPECT) tools/inspect/export.pcap --follow 1 --raw-b | od -An -tx1 -v | tr -d ' \n' >$(D)/raw-b
+	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/export.pcap -q -z follow,tcp,raw,0 >$(D)/raw.tshark
+	timeout 10 $(INSPECT) tools/inspect/fixtures/export.pcap --follow 1 --raw-a | od -An -tx1 -v | tr -d ' \n' >$(D)/raw-a
+	timeout 10 $(INSPECT) tools/inspect/fixtures/export.pcap --follow 1 --raw-b | od -An -tx1 -v | tr -d ' \n' >$(D)/raw-b
 	test -s $(D)/raw-a && test -s $(D)/raw-b
 	grep -E '^[0-9a-f]+$$' $(D)/raw.tshark | tr -d '\n' | cmp - $(D)/raw-a
 	grep -E '^[[:blank:]]+[0-9a-f]+$$' $(D)/raw.tshark | tr -d '\t \n' | cmp - $(D)/raw-b
 	for kind in udp tcp; do \
-	  case $$kind in udp) capture=$(D)/dns.pcap;; tcp) capture=tools/inspect/export.pcap;; esac; \
+	  case $$kind in udp) capture=$(D)/dns.pcap;; tcp) capture=tools/inspect/fixtures/export.pcap;; esac; \
 	  timeout 10 $(TSHARK) -n -r "$$capture" -q -z "endpoints,$$kind" >$(D)/$$kind.endpoints; \
 	  timeout 10 $(INSPECT) "$$capture" --endpoints >$(D)/$$kind.endpoint-rows; \
 	  jq -es --rawfile endpoints $(D)/$$kind.endpoints -f $(SRC)/endpoints.jq $(D)/$$kind.endpoint-rows; \
@@ -75,20 +75,20 @@ compare:
 	timeout 10 $(TSHARK) -n -r $(D)/dns.pcap -Y 'ip.src == 192.0.2.0/24 && frame contains 65:78:61:6d:70:6c:65 && dns.resp.ttl >= 300' -T fields -e frame.number -e udp.srcport -e dns.resp.ttl >$(D)/dns.reference.tsv
 	timeout 10 $(INSPECT) $(D)/dns.pcap --tsv udp.src_port,dns.answer.ttl --where 'ipv4.src == 192.0.2.0/24 && frame.contains=6578616d706c65 && dns.answer.ttl >= 300' >$(D)/dns.actual.tsv
 	tail -n +2 $(D)/dns.actual.tsv | diff -u $(D)/dns.reference.tsv -
-	timeout 10 $(INSPECT) tools/inspect/application.pcap --follow 1 --http >$(D)/application.jsonl
-	timeout 10 $(INSPECT) tools/inspect/application.pcap --follow 9 --tls >>$(D)/application.jsonl
-	timeout 10 $(TSHARK) -n -r tools/inspect/application.pcap -T json -e frame.number -e http.request.method -e http.response.code -e websocket.opcode -e websocket.payload_length -e tls.record.content_type -e tls.record.length >$(D)/application.tshark
+	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --follow 1 --http >$(D)/application.jsonl
+	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --follow 9 --tls >>$(D)/application.jsonl
+	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/application.pcap -T json -e frame.number -e http.request.method -e http.response.code -e websocket.opcode -e websocket.payload_length -e tls.record.content_type -e tls.record.length >$(D)/application.tshark
 	jq -es --slurpfile tshark $(D)/application.tshark -f $(SRC)/application.jq $(D)/application.jsonl
 	timeout 10 $(TSHARK) -n -r $(D)/tcp-options.pcap -Y 'tcp.flags.syn == 1 && tcp.flags.ack == 0 && tcp.flags & 0xc0' -T fields -e frame.number -e tcp.options.mss_val -e tcp.options.wscale.shift -e tcp.options.timestamp.tsval >$(D)/options.reference.tsv
 	timeout 10 $(INSPECT) $(D)/tcp-options.pcap --tsv tcp.options.mss,tcp.options.window_scale,tcp.options.timestamp --where 'tcp.flags.syn=true && tcp.flags.ack=false && tcp.flags & 0xc0' >$(D)/options.actual.tsv
 	tail -n +2 $(D)/options.actual.tsv | diff -u $(D)/options.reference.tsv -
 	test -s $(D)/options.reference.tsv
-	timeout 10 $(INSPECT) tools/inspect/fragments.pcapng >$(D)/fragment-records.jsonl
-	timeout 10 $(INSPECT) tools/inspect/fragments.pcapng --reassemble --where 'dns.id=0x1234' >$(D)/datagrams.jsonl
-	timeout 10 $(TSHARK) -n -r tools/inspect/fragments.pcapng -o ip.defragment:FALSE -o ipv6.defragment:FALSE -T json -e ip.id -e ip.flags.mf -e ip.frag_offset -e ipv6.fraghdr.ident -e ipv6.fraghdr.more -e ipv6.fraghdr.offset -e ipv6.dstopts.len_oct >$(D)/fragment-wire.json
+	timeout 10 $(INSPECT) tools/inspect/fixtures/fragments.pcapng >$(D)/fragment-records.jsonl
+	timeout 10 $(INSPECT) tools/inspect/fixtures/fragments.pcapng --reassemble --where 'dns.id=0x1234' >$(D)/datagrams.jsonl
+	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/fragments.pcapng -o ip.defragment:FALSE -o ipv6.defragment:FALSE -T json -e ip.id -e ip.flags.mf -e ip.frag_offset -e ipv6.fraghdr.ident -e ipv6.fraghdr.more -e ipv6.fraghdr.offset -e ipv6.dstopts.len_oct >$(D)/fragment-wire.json
 	for pair in '1 4' '5 6' '7 8'; do \
 	  read -r first last <<<"$$pair"; \
-	  timeout 10 $(EDITCAP) -F pcapng -r tools/inspect/fragments.pcapng $(D)/pair-$$last.pcapng "$$first" "$$last"; \
+	  timeout 10 $(EDITCAP) -F pcapng -r tools/inspect/fixtures/fragments.pcapng $(D)/pair-$$last.pcapng "$$first" "$$last"; \
 	  timeout 10 $(TSHARK) -n -2 -r $(D)/pair-$$last.pcapng -o ip.defragment:TRUE -o ipv6.defragment:TRUE -o udp.check_checksum:TRUE -T json -e ip.fragment -e ipv6.fragment -e ip.reassembled.length -e ipv6.reassembled.length -e udp.srcport -e udp.dstport -e udp.checksum.status -e dns.id -e dns.qry.type >$(D)/pair-$$last.json; \
 	  jq -es --argjson first "$$first" --argjson last "$$last" --slurpfile pair $(D)/pair-$$last.json --slurpfile records $(D)/fragment-records.jsonl --slurpfile wire $(D)/fragment-wire.json -f $(SRC)/fragments.jq $(D)/datagrams.jsonl; \
 	done

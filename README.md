@@ -30,8 +30,8 @@ build/inspect/inspect --fields
 build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl --where udp.src_port=53
 build/inspect/inspect tests/replay/dns.pcap --conversations
 build/inspect/inspect tests/differential/mixed.pcap --stats
-build/inspect/inspect tools/inspect/application.pcap --follow 1 --http
-build/inspect/inspect tools/inspect/tcp.pcap --follow 1
+build/inspect/inspect tools/inspect/fixtures/application.pcap --follow 1 --http
+build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1
 build/inspect/inspect tests/replay/dns.pcap --tree --where 'dns.answer.ttl >= 300'
 build/inspect/inspect tests/differential/mixed.pcap --tsv vlan.tci,tcp.seq --where 'ipv6.src=2001:db8::/32 && (tcp.seq || udp.src_port > 1024)'
 ```
@@ -70,6 +70,24 @@ socket read boundaries. Ordinary applications use Omega's host sockets. The
 independent [TCP endpoint](endpoints/tcp/) targets controlled simulations.
 
 ## Package map
+
+When adding code, choose the owner by what the caller needs.
+
+| Responsibility | Start here | Next step |
+| --- | --- | --- |
+| Read or write bytes | [Internet primitives](core/internet/) | [Wire formats](protocols/) and [capture formats](capture/) |
+| Explain observed traffic | [Packet evidence](analysis/packet/) | [Queries](analysis/query/) and the [offline inspector](tools/inspect/) |
+| Act on a packet or timeout | [IP path](stack/) | [Endpoint state](endpoints/) and [client policy](clients/) |
+| Access a host or provider | [Hosted sessions](hosted/) | [Adapters](adapters/), [integrations](integrations/) and [examples](examples/) |
+
+For example, add DNS wire fields in [the DNS codec](protocols/dns/).
+The [resolver](clients/dns/) decides what to do with an answer. The
+[packet inspector](analysis/packet/decode/applications.omg) records what was
+present, including partial answers. Test the shared decoder with local bytes
+and the two consumers independently. See [verification](docs/verification.md)
+for fixtures, simulations and interoperability checks.
+
+### Packages by task
 
 | Task | Packages |
 | --- | --- |
