@@ -94,4 +94,6 @@ target. Neither is permitted to receive an HTTP request. Exact logs
 check the connected peer, SNI, ALPN, Host and request target. The trace
 checks all resolver and target connections and their descriptor closure,
 including an IPv6 refusal followed by a winning IPv4 connection.
-Reserve loopback ports 30700–30705 for this test.
+An independent OpenSSL peer serves chunked and close-delimited bodies
+and an incomplete fixed-length body under negotiated HTTP/1.1.
+Reserve loopback ports 30700–30706 for this test.
