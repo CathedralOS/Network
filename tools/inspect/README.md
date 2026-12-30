@@ -906,12 +906,16 @@ build/inspect/inspect tests/differential/stun.pcap --tsv stun.mapped.port --wher
 
 ## Inspector stack checks
 
-The CLI allocates its 4096 timing entries only for `--conversations`.
+The CLI allocates its 4096 timing entries only for `--conversations`
+and its 32 fragment domains only for `--reassemble`. The 1 MiB input
+window expires before aggregate output and HTTP object indexing.
 Raw TCP extraction and HTTP objects keep separate directional scratch
 buffers. On Linux, `make inspect` checks conversation listing, endpoint
 summaries, raw extraction and HTTP objects with a 6144 KiB stack. Run
 `make -f tests/benchmarks/capture/Makefile check` for the full-table case on
-the same stack budget. This checks those fixtures and the tested native
+the same stack budget. The [HTTP/2 comparison](../../tests/differential/http2-objects.mk)
+checks both object listing and extraction at 5632 KiB for additional
+headroom. This checks those fixtures and the tested native
 build. Other targets, compiler versions or deeper callers may need more.
 
 ## IPv6 neighbor discovery
