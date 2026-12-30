@@ -75,3 +75,20 @@ a short TCP header or verified EOF partway through a frame. `CONFLICT`,
 The 4,096-byte TCP window holds messages up to 4,094 bytes plus prefix.
 The independent [framing codec](../../protocols/dns/stream.omg) supports
 the full 65,535-byte message length.
+
+## Capture clocks
+
+Use [timeline.omg](timeline.omg) with a fresh `Timeline` for each section
+and interface clock. Supply a unique nonzero record ID in each `Stamp`, the
+scoped conversation identifier, direction, DNS payload and a fixed expiry
+duration in raw ticks. `duration(30, resolution)` converts 30 seconds using
+the PCAPNG decimal or binary clock. Zero disables expiry for durations that
+cannot fit the clock's representable tick range. Choose one lifetime for a
+timeline.
+
+The expiry clock measures elapsed ticks since the first timed observation.
+Backward and untimed observations do not advance it. A timed observation
+below the previous maximum sets `backward`. For a unique match, `has_delta`
+requires two timed records and a nonnegative raw timestamp difference.
+`delta` then preserves the exact difference in ticks, independent of the
+expiry clock. A constant whole-second interface offset cancels out.

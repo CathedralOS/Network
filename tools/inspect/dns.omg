@@ -1,0 +1,225 @@
+use {network_dns}/wire.omg as dns;
+use {network_dns_observe}/observe.omg as obs;
+use {network_dns_observe}/timeline.omg as time;
+use {network_pcap}/record.omg as rec;
+use {network_packet}/inspect.omg as packet;
+use {network_conversations}/observe.omg as conv;
+use {omega}/language/core/authority/process_authority.omg as io;
+use output.omg as out;
+
+data Domain {
+    section: u64;
+    tracker: |time|::Timeline;
+}
+
+public data State {
+    domains: [Domain; 32];
+}
+
+machine result_name(
+    code: u8
+) -> @[u8] {
+    transition code {
+        |obs|::QUERY -> "query",
+        |obs|::MATCHED -> "matched",
+        |obs|::AMBIGUOUS -> "ambiguous",
+        |obs|::UNMATCHED -> "unmatched",
+        |obs|::INCOMPLETE -> "incomplete",
+        |obs|::UNSUPPORTED -> "unsupported",
+        |obs|::INVALID -> "invalid",
+        _ -> "limit"
+    }
+}
+
+public machine observe(
+    state: @mutable State,
+    table: @mutable |conv|::Table,
+    line: @mutable |out|::Line,
+    id: u64,
+    r: |rec|::Record,
+    frame: @[u8],
+    report: @|packet|::Report,
+    selected: bool8
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let i: u64 = r.interface_id;
+    let start: u64 = report.dns_offset;
+    let n: u64 = report.dns_length;
+    let ok: bool8 = match {
+        !report.dns_by_port -> true,
+        i >= 32 || start > frame.length || n > frame.length - start -> false,
+        _ -> {
+            let scope: |conv|::Scope = |conv|::Scope { section: r.section, interface_id: i };
+            let flow: |conv|::Observation = |conv|::observe(table, scope, id, report);
+            let result_row: |time|::Result = correlate(@mutable state.domains[i], r, id, flow, @frame[start..start + n]);
+            match selected {
+                true -> {
+                    render(line, r, id, flow.first, @frame[start..start + n], result_row, report.status);
+                    |out|::write_line(line)
+                },
+                false -> true
+            }
+        }
+    };
+    ok
+}
+
+machine correlate(
+    domain: @mutable Domain,
+    r: |rec|::Record,
+    id: u64,
+    flow: |conv|::Observation,
+    bytes: @[u8]
+) -> |time|::Result {
+    match domain.section != r.section {
+        true -> {
+            mutable fresh: |time|::Timeline;
+            domain.tracker = move fresh;
+            domain.section = r.section;
+        },
+        false -> {}
+    };
+    let stamp: |time|::Stamp = |time|::Stamp { record_id: id, timed: r.has_time, ticks: r.timestamp };
+    let lifetime: u64 = |time|::duration(30, r.resolution);
+    transition flow.first == 0 {
+        true -> |time|::Result { .. },
+        false -> |time|::observe(@mutable domain.tracker, stamp, flow.first, flow.reverse, bytes, lifetime)
+    }
+}
+
+public machine render(
+    line: @mutable |out|::Line,
+    r: |rec|::Record,
+    id: u64,
+    flow: u64,
+    bytes: @[u8],
+    timing: |time|::Result,
+    status: u8
+) {
+    let f: |obs|::Finding = timing.finding;
+    let m: |dns|::Message = |dns|::inspect(bytes);
+    |out|::begin(line, "dns");
+    |out|::attribute(line, "packet", id);
+    |out|::attribute(line, "section", r.section);
+    |out|::attribute(line, "interface", r.interface_id);
+    |out|::attribute(line, "first", flow);
+    |out|::text(line, ",\"status\":\"");
+    |out|::text(line, |out|::status(status));
+    |out|::text(line, "\",\"outcome\":\"");
+    |out|::text(line, result_name(f.status));
+    |out|::text(line, "\"");
+    match bytes.length >= 12 {
+        true -> {
+            |out|::attribute(line, "id", m.id as u64);
+            |out|::attribute(line, "flags", m.flags as u64);
+            |out|::attribute(line, "rcode", (m.flags & 15) as u64);
+            |out|::attribute(line, "questions", m.questions as u64);
+            |out|::attribute(line, "answers", m.answers as u64);
+        },
+        false -> {}
+    };
+    match m.status == |dns|::OK && m.questions == 1 {
+        true -> {
+            let name: |dns|::Name = |dns|::read_name(bytes, 12);
+            |out|::attribute(line, "qtype", m.kind as u64);
+            |out|::attribute(line, "qclass", m.class_code as u64);
+            |out|::text(line, ",\"name\":\"");
+            labels(line, @name, 0, 0);
+            |out|::text(line, "\"");
+        },
+        false -> {}
+    };
+    |out|::attribute(line, "request", f.request);
+    |out|::attribute(line, "resolution", r.resolution);
+    match timing.has_delta {
+        true -> |out|::quoted(line, "delta_ticks", timing.delta),
+        false -> |out|::text(line, ",\"delta_ticks\":null")
+    };
+    match timing.backward {
+        true -> |out|::text(line, ",\"backward\":true"),
+        false -> |out|::text(line, ",\"backward\":false")
+    };
+    |out|::attribute(line, "evicted", f.evicted);
+    match f.history_lost {
+        true -> |out|::text(line, ",\"history_lost\":true"),
+        false -> |out|::text(line, ",\"history_lost\":false")
+    };
+    |out|::text(line, ",\"candidates\":[");
+    ids(line, @f.candidates, f.matches, 0);
+    |out|::text(line, "],\"expired\":[");
+    ids(line, @f.expired_ids, f.expired, 0);
+    |out|::text(line, "]}\n");
+}
+
+machine ids(
+    line: @mutable |out|::Line,
+    items: @[u64; 16],
+    n: u64,
+    i: u64
+)
+    terminates by 16u64 -| i
+{
+    match i < 16 && i < n {
+        true -> {
+            match i != 0 {
+                true -> |out|::text(line, ","),
+                false -> {}
+            };
+            |out|::number(line, items[i]);
+        },
+        false -> {}
+    };
+    transition {
+        i >= 16 || i >= n -> {},
+        _ -> ids(line, items, n, i + 1)
+    }
+}
+
+// DNS is an octet protocol. Escape every non-LDH/underscore label byte
+// as a decimal DNS escape, including an embedded dot, quote or backslash.
+public machine labels(
+    line: @mutable |out|::Line,
+    n: @|dns|::Name,
+    i: u64,
+    left: u64
+)
+    terminates by 255u64 -| i
+{
+    let next: u64 = match {
+        i >= 255 || i >= n.size -> 0,
+        left > 0 -> {
+            label_byte(line, n.labels[i]);
+            left - 1
+        },
+        _ -> {
+            let length: u64 = n.labels[i] as u64;
+            match (i != 0 && length > 0) || (i == 0 && length == 0) {
+                true -> |out|::text(line, "."),
+                false -> {}
+            };
+            length
+        }
+    };
+    transition {
+        i >= 255 || i >= n.size -> {},
+        _ -> labels(line, n, i + 1, next)
+    }
+}
+
+machine label_byte(
+    line: @mutable |out|::Line,
+    b: u8
+) {
+    let safe: bool8 = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95;
+    match safe {
+        true -> {
+            let letter: [u8; 1] = [b];
+            |out|::text(line, @letter[..]);
+        },
+        false -> {
+            let digits: [u8; 5] = [92, 92, 48 + b / 100, 48 + (b / 10) % 10, 48 + b % 10];
+            |out|::text(line, @digits[..]);
+        }
+    };
+}
