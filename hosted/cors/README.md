@@ -12,6 +12,7 @@ owns the initiating origin and destination credentials.
 | --- | --- | --- |
 | Active page accepting decoded spans | [stream.get_from](stream.omg) or [quic_stream.get_from](quic_stream.omg) | Verify the direct route and [streaming limits](#streaming-anonymous-responses) |
 | Same anonymous read repeated by one browser | `stream.get_with_permit` or `quic_stream.get_with_permit` | Revalidate every grant before [reusing a preflight](#reuse-one-preflight) |
+| One byte interval | [range.get_from](range.omg) or [range.get_from_quic](range.omg) | Bind the exact URL, [inclusive bounds and previous validator](#read-one-interval) |
 | Explicit binary PUT | [put.put_to](put.omg) or [put.put_to_quic](put.omg) | Check both grants and the [upload limit](#send-one-binary-put) before any contact |
 | Active HTTP/3 page | [quic.get_from](quic.omg) | Check the local address, pinned UDP destination and extended trust profile |
 | Active HTTPS page | `get_from` | Check a pinned peer and [the browser profile](../navigation/browser.omg) before any contact |
@@ -110,6 +111,48 @@ reads that need no preflight clear it. The monotonic timer starts before
 OPTIONS and never restarts on a hit. Max-Age defaults to five seconds
 and is capped at two hours. Zero allows the current GET only.
 
+## Read one interval
+
+[range.omg](range.omg) requests a single closed byte range from one
+authorized HTTPS URL. Its `Grant.target` is the same [streaming grant](#streaming-anonymous-responses).
+Set `interval.first` and `interval.last` to the inclusive offsets approved
+by the caller. The full requested span must fit both byte budgets.
+The TCP and QUIC entries accept the same sink. Supply the granted local
+address before the requested URL for QUIC.
+
+For the first part set `if_range` to empty and `previous_size` to zero.
+Set `require_tag` to true to require an exposed strong ETag for resuming.
+This initial range needs no preflight. The request asks for identity coding
+and omits credentials. The server must expose Content-Range under CORS.
+
+```omega
+let reply: |range|::Result = blocks? |range|::get_from::<Observer, accept>(
+    app, grant, address, limits, @mutable observer
+);
+```
+
+Only `reply.response.outcome == |browser|::OK` commits the bytes.
+A successful `reply.part` holds the exact delivered length, complete
+representation size in `total`, and the quoted strong ETag if exposed.
+A server may trim the requested upper bound only at the actual end.
+The [pure verifier](../../protocols/http/range.omg) refuses multipart,
+coding changes, unknown sizes, inconsistent lengths and duplicate fields.
+A truncated or overlong body can abort after an otherwise valid prefix.
+
+To resume, retain the same authorized URL, peer, trust and partition.
+Advance the first offset by the completed length. Stop at the authorized
+end or the representation size. Require a nonempty exposed tag, set
+`if_range` to exactly its quoted bytes and `previous_size` to the prior
+total. Grant OPTIONS explicitly. The adapter verifies fresh permission
+for If-Range before sending either field. A changed tag or total size,
+even with an otherwise valid 206, blocks delivery.
+
+A shared 200 returns `stream.RANGE_IGNORED` and a shared 416 returns
+`stream.UNSATISFIED`. Other interval inconsistencies can return
+`stream.BAD_RANGE`. Keep these diagnostics private. These responses
+trigger no fallback, bytes or automatic retry. Invalidate a checkpoint
+on cancellation, failure, a changed grant or loss of the active page.
+
 ## Send one binary PUT
 
 Use the separate [PUT entry](put.omg) only for an independently
@@ -198,7 +241,7 @@ denied preflights, including a malformed allow-methods list on a GET. Exact-size
 body, and truncated, trailing and stacked encodings exercise the
 [shared decoder](../http/representation.omg). Direct typed requests
 also check method grants, family mismatch and invalid field lengths
-before contact. Socket traces check all 105 bindings and closes.
+before contact. Socket traces check all 123 bindings and closes.
 
 ## Privileged caller
 
@@ -287,5 +330,10 @@ An nginx proxy buffers the body before replying through a local Unix
 socket. It logs the full 65,536-byte case separately. The same transcript
 covers a second identical write, missed permissions, a preflight redirect,
 hidden responses, 307, 308, 421 and cancellation without replay.
-The TCP trace checks 189 connections and closes, including a
+The [interval suite](../../tests/cors/ranges.omg) checks real nginx
+static-file selection and conditional restart, stale and changed tags,
+changed representation size, 416, hidden fields and synthetic invalid
+responses. [Expected requests](../../tests/cors/ranges.txt) include
+the exact intervals, validators and credential omissions.
+The TCP trace checks 225 connections and closes, including a
 certificate-name failure before OPTIONS. The second target exercises HTTP/1.1, HTTP/2 and concurrent provider behavior.

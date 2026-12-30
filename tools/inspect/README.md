@@ -37,7 +37,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Count packets, endpoints or values | `--stats`, `--interval`, `--endpoints`, `--dns`, `--values` | [Statistics](guides/statistics.md) |
 | Sum up to four numeric fields on one clock | `--interval SECONDS --sum FIELD,...` | [Traffic measures](guides/intervals.md) |
 | Count selected events and completing packets over time | `--decode NAME PORT --interval SECONDS` or `--tcp --interval SECONDS` | [Event intervals](guides/intervals.md#event-intervals) |
-| Measure HTTP, MQTT or DNS response times | `--decode NAME PORT --latency` or `--dns --latency` | [Response latency](guides/statistics.md#response-latency) |
+| Measure HTTP/1.1, HTTP/2, MQTT or DNS response times | `--decode NAME PORT --latency` or `--dns --latency` | [Response latency](guides/statistics.md#response-latency) |
 | Find slow ACKs, closed receive windows or sequence gaps | `--tcp [--latency]` or `--decode tcp PORT` | [TCP segments across conversations](guides/tcp.md#tcp-segments-across-conversations) |
 | Export selected TCP and UDP conversations to another program | `--conversations --protobuf` | [Binary schema and reader contract](guides/protobuf.md) |
 | Measure TCP opening times across connections | `--conversations --latency` | [Initial RTT](guides/tcp.md#initial-round-trip-time) |

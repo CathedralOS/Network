@@ -373,6 +373,22 @@ Compare each hello's final packet, role, length, legacy version, cipher
 count, visible ALPN, visible supported versions, server cipher and client
 host name length with TShark. Check the JSON output omits the hostname.
 
+## TLS controls
+
+[tls-controls.mk](tls-controls.mk) compares frame numbers, streams,
+visible alert levels and descriptions with TShark on an [OpenSSL
+sample](tls-controls.pcap.gz). Three local handshakes fail with alert
+70 (protocol version), 120 (ALPN mismatch) and 48 (unknown issuer).
+Offline variants check a valid warning with a zero description and a
+malformed alert. The hello fixture checks TLS 1.2 and TLS 1.3 CCS
+markers and suppresses both encrypted TLS 1.2 alert payloads.
+
+Run `make -f tests/differential/tls-controls.mk offline` after building
+the inspector. The `live` target creates temporary credentials, starts
+OpenSSL in an isolated loopback namespace, verifies drop counters and
+removes the private key. It needs Linux user and network namespaces,
+OpenSSL, libpcap and iproute2.
+
 ## Visible server certificates
 
 [certificate-peer.mk](certificate-peer.mk) compares each server certificate
@@ -732,7 +748,10 @@ fetches two small files on streams 3 and 5 and cancels stream 1. A
 CONTINUATION finishes the last request. Both responses have trailing
 HEADERS. [The reference](http2-times.jq) selects final status fields
 from the full TShark frame tree, keeping responses in a shared packet
-separate. Compare request packet IDs and response times exactly. This
+separate. Compare request packet IDs and response times exactly. The
+`--latency` cases compare per-stream means with those times, group
+concurrent replies by status and distinguish absent timings from excluded
+DATA and trailer events. This
 also runs on the large nghttp peer transfer below, where the second
 response completes first.
 

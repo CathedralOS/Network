@@ -1,0 +1,271 @@
+// RFC 9110 single, finite byte intervals on an identity representation.
+// Bounds are inclusive. Limit decimal input to 18 digits, matching CORS.
+use {omega}/language/core/collections/slice.omg;
+use metadata.omg;
+use response_head.omg;
+use syntax.omg;
+
+public data Interval [copy] {
+    first: u64;
+    last: u64;
+}
+
+const INVALID: u64 = 1000000000000000000;
+
+public machine length(
+    interval: Interval
+) -> u64 {
+    transition interval.first <= interval.last && interval.last < INVALID - 1 {
+        true -> interval.last - interval.first + 1,
+        false -> 0
+    }
+}
+
+public machine write(
+    interval: Interval,
+    out: @mutable [u8]
+) -> u64 {
+    mutable digits: [u8; 20];
+    let start: u64 = |response_head|::decimal(@mutable digits, interval.first, 20);
+    let separator: u64 = 26 - start;
+    mutable suffix: [u8; 20];
+    let end: u64 = |response_head|::decimal(@mutable suffix, interval.last, 20);
+    let size: u64 = separator +| (21 - end);
+    let copied: bool8 = length(interval) > 0 && size <= out.length && |slice|::copy_bytes_range("bytes=", out, 0, 0, 6) && |slice|::copy_bytes_range(
+        @digits[..],
+        out,
+        start,
+        6,
+        20 - start
+    ) && |slice|::copy_bytes_range("-", out, 0, separator, 1) && |slice|::copy_bytes_range(@suffix[..], out, end, separator +| 1, 20 - end);
+    transition copied {
+        true -> size,
+        false -> 0
+    }
+}
+
+machine decimal(
+    bytes: @[u8],
+    start: u64,
+    end: u64
+) -> u64 {
+    transition start < end && end <= bytes.length && end - start <= 18 {
+        true -> digits(bytes, start, end, 0),
+        false -> INVALID
+    }
+
+    machine digits(
+        bytes: @[u8],
+        digit_index: u64,
+        end: u64,
+        value: u64
+    ) -> u64
+        terminates by end -| digit_index
+    {
+        let digit: u8 = |syntax|::at(bytes, digit_index);
+        transition {
+            digit_index >= end -> value,
+            digit < 48 || digit > 57 -> INVALID,
+            _ -> digits(bytes, digit_index + 1, end, value *| 10 +| ((digit - 48) as u64))
+        }
+    }
+}
+
+// A zero length marks an invalid request. Open, suffix and multipart
+// requests need different authorization and never enter this profile.
+public machine read(
+    bytes: @[u8]
+) -> Interval {
+    let separator: u64 = |syntax|::find(bytes, 6, min_end(bytes.length, 25), 45);
+    let interval: Interval = match |syntax|::same(bytes, 0, 6, "bytes=", false) && separator < bytes.length {
+        true -> Interval {
+                first: decimal(bytes, 6, separator),
+                last: decimal(bytes, separator + 1, bytes.length)
+            },
+        false -> Interval { first: INVALID, .. }
+    };
+    interval
+}
+
+machine min_end(
+    size: u64,
+    maximum: u64
+) -> u64 {
+    transition size < maximum {
+        true -> size,
+        false -> maximum
+    }
+}
+
+// Accept one strong ASCII entity-tag, preserving exact quoted bytes.
+public machine strong(
+    tag: @[u8]
+) -> bool8 {
+    tag.length <= 256 && |syntax|::strong_tag(tag) && |syntax|::visible(tag, 0, tag.length)
+}
+
+machine selected(
+    request: Interval,
+    value: @[u8],
+    part: @mutable Part
+) -> bool8 {
+    let separator: u64 = |syntax|::find(value, 6, min_end(value.length, 25), 45);
+    let slash: u64 = |syntax|::find(value, separator +| 1, min_end(value.length, 44), 47);
+    let first: u64 = decimal(value, 6, separator);
+    let last: u64 = decimal(value, separator +| 1, slash);
+    let size: u64 = decimal(value, slash +| 1, value.length);
+    let valid: bool8 = |syntax|::same(value, 0, 6, "bytes ", true) && first == request.first && last >= first && size < INVALID && last < size
+        && last == min_end(request.last, size - 1);
+    match valid {
+        true -> {
+            part.length = last -| first +| 1;
+            part.total = size;
+        },
+        false -> {}
+    };
+    valid
+}
+
+// The complete representation size and optional strong tag identify
+// whether a later interval can continue the current representation.
+public data Part [copy] {
+    length: u64;
+    total: u64;
+    tag_length: u64;
+    tag: [u8; 256];
+}
+
+data Seen {
+    part: Part;
+    declared: u64;
+    coding: bool8;
+    media: bool8;
+}
+
+// A zero length means the caller must withhold all bytes.
+// Validate before delivery. The caller must also enforce the returned
+// count during delivery and compare it again at end of message.
+public machine verify(
+    request: Interval,
+    validator: @[u8],
+    status: u32,
+    block: @|metadata|::Block
+) -> Part {
+    let size: u64 = block.length;
+    transition size <= 16384 {
+        true -> verify_fields::<|metadata|::Block,
+        field_at>(request, validator, status, block, @block.bytes[..size], block.count), false -> Part { .. }
+    }
+}
+
+machine field_at(
+    block: @|metadata|::Block,
+    field_index: u64
+) -> |metadata|::Field {
+    transition field_index < 64 {
+        true -> block.fields[field_index],
+        false -> |metadata|::Field { .. }
+    }
+}
+
+// A transport with its own field table supplies offsets into its
+// validated final header section. The section stays borrowed.
+public data Reader<Table> = machine(table: @Table, field_index: u64) -> |metadata|::Field;
+
+public machine verify_fields<Table, const Read: Reader<Table>>(
+    request: Interval,
+    validator: @[u8],
+    status: u32,
+    table: @Table,
+    bytes: @[u8],
+    count: u64
+) -> Part {
+    mutable seen: Seen;
+    let valid: bool8 = status == 206 && length(request) != 0 && (validator.length == 0 || strong(validator)) && bytes.length <= 16384 && count <= 64
+        && inspect::<Table, Read>(request, validator, table, bytes, count, 0, @mutable seen);
+    transition valid && seen.part.length > 0 && (validator.length == 0 || seen.part.tag_length > 0) && (seen.declared == 0 || seen.declared == seen.part.length) {
+        true -> seen.part,
+        false -> Part { .. }
+    }
+}
+
+machine inspect<Table, const Read: Reader<Table>>(
+    request: Interval,
+    validator: @[u8],
+    table: @Table,
+    bytes: @[u8],
+    count: u64,
+    field_index: u64,
+    seen: @mutable Seen
+) -> bool8
+    terminates by count -| field_index
+{
+    let ok: bool8 = match field_index < count {
+        false -> false,
+        true -> {
+            let field: |metadata|::Field = Read(table, field_index);
+            let start: u64 = field.start;
+            let name_end: u64 = field.name_end;
+            let value_start: u64 = field.value_start;
+            let end: u64 = field.end;
+            start < name_end && name_end <= value_start && value_start <= end && end <= bytes.length && accept(
+                request,
+                validator,
+                @bytes[start..name_end],
+                @bytes[value_start..end],
+                seen
+            )
+        }
+    };
+    transition {
+        field_index == count -> true,
+        !ok || field_index >= count -> false,
+        _ -> inspect::<Table,
+        Read>(request, validator, table, bytes, count, field_index + 1, seen)
+    }
+}
+
+machine accept(
+    request: Interval,
+    validator: @[u8],
+    name: @[u8],
+    value: @[u8],
+    seen: @mutable Seen
+) -> bool8 {
+    let ok: bool8 = match {
+        |syntax|::same(name, 0, name.length, "content-range", true) -> {
+            seen.part.length == 0 && selected(request, value, @mutable seen.part)
+        },
+        |syntax|::same(name, 0, name.length, "content-length", true) -> {
+            let fresh: bool8 = seen.declared == 0;
+            seen.declared = decimal(value, 0, value.length);
+            fresh && seen.declared > 0 && seen.declared < INVALID
+        },
+        |syntax|::same(name, 0, name.length, "etag", true) -> {
+            let fresh: bool8 = seen.part.tag_length == 0;
+            seen.part.tag_length = value.length;
+            fresh && strong(value) && (validator.length == 0 || |slice|::bytes_equal(validator, value)) && |slice|::copy_bytes_range(
+                value,
+                @mutable seen.part.tag[..],
+                0,
+                0,
+                value.length
+            )
+        },
+        |syntax|::same(name, 0, name.length, "content-encoding", true) -> {
+            let fresh: bool8 = !seen.coding;
+            seen.coding = true;
+            fresh && |syntax|::same(value, 0, value.length, "identity", true)
+        },
+        |syntax|::same(name, 0, name.length, "content-type", true) -> {
+            let fresh: bool8 = !seen.media;
+            seen.media = true;
+            let separator: u64 = |syntax|::find(value, 0, value.length, 47);
+            let end: u64 = |syntax|::find(value, 0, value.length, 59);
+            fresh && separator > 0 && separator +| 1 < end && |syntax|::token(value, 0, separator) && |syntax|::token(value, separator +| 1, end)
+                && !|syntax|::same(value, 0, separator, "multipart", true)
+        },
+        _ -> true
+    };
+    ok
+}

@@ -55,6 +55,23 @@ omitted findings. The last two kinds appear only at EOF. Check the exit
 status when reading a pipe. A damaged capture container can stop the scan
 even when earlier records were valid.
 
+### Select and export frames with findings
+
+```sh
+build/inspect/inspect tests/differential/mixed.pcap --tsv expert.count,expert.checksum --where 'expert.checksum>0'
+build/inspect/inspect tests/differential/mixed.pcap --capture --where 'expert.warnings>0' >build/warnings.pcapng
+build/inspect/inspect build/warnings.pcapng --expert
+build/inspect/inspect tests/differential/mixed.pcap --interval 3 --sum expert.checksum,expert.too_big
+```
+
+The subset contains four packets with five warnings. It also contains their
+original bytes. Treat it with the same care as the source capture.
+[Diagnostic counts](../../../analysis/query/README.md#count-packet-findings)
+select entire packets. The report includes every finding on those packets.
+For example, `--expert --where 'expert.zero_window>0'` still shows any
+checksum notes on the same frame. Filter the JSON rows by `name` to keep
+only one kind.
+
 ## Protocol trees
 
 Use [`--tree --protobuf`](protobuf.md#packet-trees) for binary output with exact integer timestamps and field values.

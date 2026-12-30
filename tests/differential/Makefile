@@ -321,6 +321,11 @@ compare: mqtt-pairs
 mqtt-pairs:
 	$(MAKE) -s -f tests/differential/mqtt-pairs.mk check
 
+.PHONY: tls-controls
+compare: tls-controls
+tls-controls:
+	$(MAKE) -s -f tests/differential/tls-controls.mk offline
+
 .PHONY: tls-certificates
 compare: tls-certificates
 tls-certificates:

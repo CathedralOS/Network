@@ -1,0 +1,193 @@
+// The independent server selects bytes from a static 16-byte file.
+use {network_hosted_cors}/range.omg as selection;
+use {network_hosted_cors}/stream.omg;
+use {network_hosted_cors}/browser.omg as sharing;
+use {network_navigation}/browser.omg;
+use {network_racing}/race.omg;
+use {network_http}/range.omg;
+use {omega}/language/core/collections/slice.omg;
+
+data Observer {
+    calls: u64;
+    received: u64;
+    bytes: [u8; 16];
+    stop: bool8;
+}
+
+machine accept(
+    state: @mutable Observer,
+    status: u32,
+    fields: @[u8],
+    bytes: @[u8]
+) -> bool8 {
+    let head: bool8 = state.calls == 0;
+    let copied: bool8 = |slice|::copy_bytes_range(bytes, @mutable state.bytes[..], 0, state.received, bytes.length);
+    state.calls = state.calls +| 1;
+    state.received = state.received +| bytes.length;
+    copied && status == 206 && (fields.length > 0) == head && (bytes.length == 0) == head && !state.stop
+}
+
+data Site<'site> {
+    local: @'site [u8];
+    source: @'site [u8];
+    destination: @'site [u8];
+    ca: @'site [u8];
+    peer: |race|::Candidate;
+    partition: u64;
+    options: bool8;
+}
+
+data Download = machine(
+    app: @mutable |browser|::Browser,
+    grant: @|selection|::Grant,
+    local: @[u8],
+    address: @[u8],
+    limits: |stream|::Limits,
+    state: @mutable Observer
+) -> |selection|::Result blocks? terminates?;
+
+machine tcp(
+    app: @mutable |browser|::Browser,
+    grant: @|selection|::Grant,
+    _local: @[u8],
+    address: @[u8],
+    limits: |stream|::Limits,
+    state: @mutable Observer
+) -> |selection|::Result
+    blocks?
+    terminates?
+{
+    blocks? |selection|::get_from::<Observer, accept>(app, grant, address, limits, state)
+}
+
+machine expect<'site, const Send: Download>(
+    app: @mutable |browser|::Browser,
+    site: @'site Site,
+    path: @'site [u8],
+    first: u64,
+    last: u64,
+    validator: @'site [u8],
+    expected: u8,
+    body: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+{
+    let grant: |selection|::Grant = |selection|::Grant {
+        target: |stream|::Grant {
+            source: site.source,
+            destination: site.destination,
+            path: path,
+            trust_file: site.ca,
+            peer: site.peer,
+            partition: site.partition,
+            allow_options: site.options
+        },
+        interval: |range|::Interval { first: first, last: last },
+        if_range: validator,
+        previous_size: match validator.length > 0 {
+            true -> 16,
+            false -> 0
+        },
+        require_tag: true
+    };
+    let limits: |stream|::Limits = |stream|::Limits {
+        max_encoded: 4096,
+        max_decoded: 4096,
+        header_ms: 3000,
+        idle_ms: 3000,
+        total_ms: 5000
+    };
+    mutable address: [u8; 512];
+    let size: u64 = site.destination.length +| path.length;
+    mutable observer: Observer;
+    observer.stop = expected == |stream|::CANCELLED;
+    let valid: bool8 = |slice|::copy_bytes_range(site.destination, @mutable address[..], 0, 0, site.destination.length) && |slice|::copy_bytes_range(
+        path,
+        @mutable address[..],
+        0,
+        site.destination.length,
+        path.length
+    );
+    let reply: |selection|::Result = match {
+        !valid || size > 512 -> |selection|::Result { .. },
+        _ -> blocks? Send(app, @grant, site.local, @address[..size], limits, @mutable observer)
+    };
+    let result: |sharing|::Result = reply.response;
+    let received: u64 = observer.received;
+    let metadata: bool8 = match expected == |sharing|::OK {
+        true ->
+            reply.part.total == 16 && reply.part.length == received && reply.part.tag_length == 13 && |slice|::bytes_equal(
+                @reply.part.tag[..13],
+                "\"67748580-10\""
+            ),
+        false -> reply.part.total == 0 && reply.part.tag_length == 0 && reply.part.length == 0
+    };
+    let delivered: bool8 = match expected {
+        |sharing|::OK -> result.status == 206 && received <= 16 && result.length == received && |slice|::bytes_equal(@observer.bytes[..received], body),
+        |stream|::CANCELLED -> result.status == 0 && observer.calls == 1 && received == 0,
+        _ -> result.status == 0 && result.field_length == 0 && observer.calls == 0 && result.length == 0
+    };
+    metadata && delivered && result.outcome == expected
+}
+
+machine test<'site, const Send: Download>(
+    app: @mutable |browser|::Browser,
+    source: @'site [u8],
+    destination: @'site [u8],
+    local: @'site [u8],
+    ca: @'site [u8],
+    port: u16,
+    partition: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable peer: |race|::Candidate;
+    peer.family = 4;
+    peer.octets[0] = 127;
+    peer.octets[3] = 2;
+    peer.port = port;
+    peer.grant = 19;
+    mutable site: Site = Site {
+        local: local,
+        source: source,
+        destination: destination,
+        ca: ca,
+        peer: peer,
+        partition: partition,
+        options: false
+    };
+    let reversed: bool8 = blocks? expect::<Send>(app, @site, "/ranges/no", 1, 0, "", |sharing|::REFUSED, "");
+    let oversized: bool8 = blocks? expect::<Send>(app, @site, "/ranges/no", 0, 4096, "", |sharing|::REFUSED, "");
+    let ungranted: bool8 = blocks? expect::<Send>(app, @site, "/ranges/no", 0, 3, "\"tag\"", |sharing|::REFUSED, "");
+    let prefix: bool8 = blocks? expect::<Send>(app, @site, "/ranges/file", 0, 6, "", |sharing|::OK, "0123456");
+    site.options = true;
+    let weak: bool8 = blocks? expect::<Send>(app, @site, "/ranges/no", 0, 3, "W/\"tag\"", |sharing|::REFUSED, "");
+    let resumed: bool8 = blocks? expect::<Send>(app, @site, "/ranges/file", 7, 32, "\"67748580-10\"", |sharing|::OK, "789abcdef");
+    let stale: bool8 = blocks? expect::<Send>(app, @site, "/ranges/file", 7, 32, "\"old\"", |stream|::RANGE_IGNORED, "");
+    let denied: bool8 = blocks? expect::<Send>(app, @site, "/ranges/denied", 0, 3, "\"tag\"", |sharing|::PREFLIGHT_FAILED, "");
+    let unsatisfied: bool8 = blocks? expect::<Send>(app, @site, "/ranges/file", 16, 32, "", |stream|::UNSATISFIED, "");
+    let hidden: bool8 = blocks? expect::<Send>(app, @site, "/ranges/hidden", 0, 3, "", |sharing|::SHARING_FAILED, "");
+    let invisible: bool8 = blocks? expect::<Send>(app, @site, "/ranges/private", 0, 3, "\"67748580-10\"", |sharing|::SHARING_FAILED, "");
+    let replaced: bool8 = blocks? expect::<Send>(app, @site, "/ranges/replaced", 0, 3, "\"tag\"", |stream|::BAD_RANGE, "");
+    let resized: bool8 = blocks? expect::<Send>(app, @site, "/ranges/resized", 0, 3, "\"tag\"", |stream|::BAD_RANGE, "");
+    let wrong: bool8 = blocks? expect::<Send>(app, @site, "/ranges/wrong", 0, 3, "", |stream|::BAD_RANGE, "");
+    let coded: bool8 = blocks? expect::<Send>(app, @site, "/ranges/coded", 0, 3, "", |stream|::BAD_RANGE, "");
+    let multipart: bool8 = blocks? expect::<Send>(app, @site, "/ranges/multi", 0, 3, "", |stream|::BAD_RANGE, "");
+    let cancelled: bool8 = blocks? expect::<Send>(app, @site, "/ranges/file", 0, 3, "", |stream|::CANCELLED, "");
+    transition {
+        !reversed || !oversized || !ungranted || !weak -> 201,
+        !prefix -> 202,
+        !resumed -> 203,
+        !stale -> 204,
+        !denied -> 205,
+        !unsatisfied -> 206,
+        !hidden || !invisible -> 207,
+        !replaced || !wrong || !resized -> 208,
+        !coded -> 209,
+        !multipart -> 210,
+        !cancelled -> 211,
+        _ -> 0
+    }
+}

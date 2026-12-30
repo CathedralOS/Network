@@ -22,3 +22,9 @@ expert:
 	  timeout 10 $(TSHARK) -n $(CHECKSUMS) -r $(SRC)/stalled.pcap.gz -Y 'tcp.checksum.partial && _ws.expert' -T fields -e frame.number >$(D)/expert.partial; \
 	  jq 'select(.kind=="expert" and .name=="checksum.partial")|.packet' $(D)/expert.stalled | diff -u $(D)/expert.partial -; \
 	fi
+	timeout 10 $(INSPECT) --filters | jq -es 'map(select(.name|startswith("expert.")))|length==20 and all(.[]; .tsv and .values and .type=="unsigned" and (has("id")|not))'
+	timeout 10 $(INSPECT) $(SRC)/mixed.pcap --tsv expert.count,expert.checksum --where 'expert.checksum>0 && expert.count=expert.warnings' | diff -u <(printf 'packet\texpert.count\texpert.checksum\n13\t2\t2\n14\t1\t1\n15\t1\t1\n') -
+	timeout 10 $(INSPECT) $(SRC)/mixed.pcap --capture --where 'expert.warnings>0' | timeout 10 $(INSPECT) /dev/stdin --expert | jq -es '.[-1].packets==4 and .[-1].warnings==5 and .[-1].notes==0'
+	timeout 10 $(INSPECT) $(SRC)/mixed.pcap --values expert.count | jq -es 'map(.rows)==[9,5,1,15] and .[-1].missing==0'
+	timeout 10 $(INSPECT) $(SRC)/mixed.pcap --interval 3 --sum expert.checksum,expert.too_big | jq -es '[.[]|select(.kind=="interval")|.measures[0].sum|tonumber]|add==4'
+	gzip -dc $(SRC)/stalled.pcap.gz | timeout 10 $(INSPECT) /dev/stdin --tsv expert.warnings,expert.notes --where 'expert.zero_window>0 && expert.partial=1 && expert.checksum=0' | cut -f1 | tail -n+2 | diff -u $(D)/expert.window -
