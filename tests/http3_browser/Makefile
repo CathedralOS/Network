@@ -14,7 +14,7 @@ check:
 peers:
 	@umask 077; d=$$(mktemp -d "$$PWD/build/http3_browser/peer.XXXXXXXX"); pid=""; \
 	  cleanup() { if [[ -n $$pid ]]; then kill "$$pid" 2>/dev/null || :; wait "$$pid" || :; fi; rm -rf "$$d"; }; \
-	  trap cleanup EXIT; cp tests/http3_browser/{peer.conf,cache.txt,transfer.txt,expected.txt,resources.txt,content.txt,streams.awk,sites.awk,document.awk,ordered.awk,pool.awk} "$$d"; cd "$$d"; \
+	  trap cleanup EXIT; cp tests/http3_browser/{peer.conf,cache.txt,paired.txt,transfer.txt,expected.txt,resources.txt,content.txt,streams.awk,sites.awk,document.awk,ordered.awk,pool.awk} "$$d"; cd "$$d"; \
 	  sed -i '/^http {/a\    http3_max_concurrent_streams $(CREDIT);' peer.conf; \
 	  if [[ -n "$(STREAM_IDS)" ]]; then sed -i 's/^error_log stderr;/error_log quic-debug.log debug;/' peer.conf; fi; \
 	  printf '0123456789ABCDEF%.0s' {1..8193} >upload; printf 012 >>upload; mkdir -p public/transfer; head -c 131091 /dev/zero >public/transfer/download; \
@@ -38,9 +38,9 @@ peers:
 	  code=0; G_DEBUG=fatal-warnings timeout 30 $(TRACE) $(if $(TRACE),-o $(LOG)) ../http3_browser "$$PWD/ca.pem" </dev/null >events || code=$$?; \
 	  kill "$$pid"; wait "$$pid"; pid=""; \
 	  debug_log=(); if [[ -n "$(STREAM_IDS)" ]]; then debug_log=(quic-debug.log); fi; \
-	  if [[ $$code != 0 ]]; then cat cache.log pool.log pool-end.log 2>/dev/null || :; cat transfer.log files.log 2>/dev/null || :; cat observed.log sites.log; cat time.log pages.log retire.log 2>/dev/null || :; cat content.log 2>/dev/null || :; exit "$$code"; fi; \
+	  if [[ $$code != 0 ]]; then cat paired.log cache.log pool.log pool-end.log 2>/dev/null || :; cat transfer.log files.log 2>/dev/null || :; cat observed.log sites.log; cat time.log pages.log retire.log 2>/dev/null || :; cat content.log 2>/dev/null || :; exit "$$code"; fi; \
 	  normalize() { sed -n '1,3p' "$$1"; sed -n '4,5p' "$$1" | LC_ALL=C sort; sed -n '6,$$p' "$$1"; }; \
-	  diff -u cache.txt cache.log; \
+	  diff -u cache.txt cache.log; diff -u paired.txt paired.log; \
 	  diff -u <(normalize expected.txt) <(normalize observed.log); \
 	  LC_ALL=C sort transfer.log | diff -u transfer.txt -; cmp events <(printf createdupdated); test "$$(wc -l <files.log)" = 4; \
 	  while read -r body; do cmp upload "$$body"; done <files.log; \
@@ -60,8 +60,8 @@ trace: check
 	for log in build/http3_browser/network-{1,128}.log; do \
 	  if grep -E 'connect\(.*sa_family=AF_INET' "$$log"; then exit 1; fi; \
 	  if grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' "$$log" | grep -Ev 'sin_port=htons\(3544[89]\).*inet_addr\("127.0.0.[12]"\)'; then exit 1; fi; \
-	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 109; \
-	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 109) }' "$$log"; \
+	  test "$$(grep -c 'bind(.*sa_family=AF_INET' "$$log")" = 126; \
+	  awk -F '[(),]' '/bind\(.*AF_INET/ { opened[$$2]=1 } /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ } END { exit (closed != 126) }' "$$log"; \
 	done
 
 .PHONY: streams
