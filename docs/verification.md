@@ -121,7 +121,9 @@ Use trusted dependencies. Do not substitute a live public peer.
   incremental [record delivery](../tests/routed_https/streaming.omg).
 - [Pinned browser pools](../tests/pinned_pool/) use nginx on IPv4 and
   IPv6. Run `make -f tests/pinned_pool/Makefile trace` to check the
-  exact 12 connections and matching closes, including TLS failures.
+  exact 20 connections and matching closes, including TLS failures,
+  [page revalidation](../tests/pinned_pool/cache.omg), route and
+  credential changes and refusal of a relabelled body.
 - [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run
   `make -f tests/racing/Makefile trace` with strace to count connects and closes.
 - [WebSocket origin identity](../hosted/wss/) uses five websocketd

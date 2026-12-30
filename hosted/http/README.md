@@ -5,7 +5,7 @@ Start at [fetch.omg](fetch.omg) for the public calls and
 and [header handling](headers.omg) are shared. Follow one execution path
 from the caller to its cleanup.
 
-- `get`, `exchange`, `dispatch`, `dispatch_to` and `proxy_get` converge at
+- `get`, `exchange`, `conditional_to`, `dispatch`, `dispatch_to` and `proxy_get` converge at
   `route`, then [buffered.omg](buffered.omg) owns the send, bounded read
   and release. [CORS](../cors/) uses `dispatch_to` to bind OPTIONS and
   GET to one explicit peer. A pinned destination excludes a proxy.
@@ -276,6 +276,12 @@ mutable body. Empty inputs omit their respective fields. Supply printable
 ASCII only, at most 4096 bytes for Cookie and 256 for the validator. Use
 a trusted policy engine to select fresh values for each destination, site
 and credentials mode, including after a redirect. Do not log the blocks.
+
+`conditional_to` takes the destination before the origin grants and
+an encoded byte limit after the validator selector. The ceiling is
+64 MiB. The body slice bounds the decoded bytes independently. See
+[the browser entry point](../navigation/#cache-one-pinned-page) for
+route checks before reusing a validator or body.
 
 On OK, fields.request and fields.response preserve individual field values
 exposed by the provider, including separate Set-Cookie lines. Use fields

@@ -1,8 +1,8 @@
 use {network_hosted_http}/pinning.omg;
 // Follow one authorized navigation from get through redirects, cache decisions and response handling.
 use {network_hosted_http}/fetch.omg;
-use {network_hosted_psl}/site.omg;
 use {network_hosted_idna}/idna.omg;
+use {network_hosted_idna}/browser.omg as text_url;
 use {network_url}/target.omg as url;
 use {network_cookies}/cookie.omg;
 use {network_cookies}/jar.omg;
@@ -123,6 +123,58 @@ machine follow(
     }
 }
 
+// Keep the route used for a conditional request coupled to the original
+// representation. A changed numeric grant cannot reuse its validator.
+data Access {
+    route: |pinning|::Destination;
+    max_encoded: u64;
+    version: u32;
+    browser_url: bool8;
+}
+
+machine pinned(
+    profile: @mutable StrictProfile,
+    session: @mutable Session,
+    credentials: u8,
+    route: |pinning|::Destination,
+    grant: @[u8],
+    trust_file: @[u8],
+    reload: bool8,
+    job: @mutable Resource
+) -> u8
+    blocks?
+{
+    mutable access: Access;
+    access.route = route;
+    access.browser_url = true;
+    access.max_encoded = job.max_encoded;
+    let target: |url|::Target = job.page.target;
+    let capacity: u64 = job.max_decoded;
+    let status: u8 = match capacity <= 65536 {
+        false -> REFUSED,
+        true ->
+            blocks? retrieve(
+                profile,
+                session,
+                @target,
+                grant,
+                trust_file,
+                reload,
+                @mutable job.bytes[..capacity],
+                @mutable job.page,
+                credentials,
+                @mutable access
+            )
+    };
+    job.version = access.version;
+    let result: u8 = match {
+        status != REDIRECT -> status,
+        |transport|::apply(profile, @mutable job.page, session.last, true) == OK && |policy|::authorized(session, @job.page.target, grant) -> REDIRECT,
+        _ -> REFUSED
+    };
+    result
+}
+
 machine visit(
     profile: @mutable StrictProfile,
     session: @mutable Session,
@@ -135,25 +187,37 @@ machine visit(
 ) -> u8
     blocks?
 {
-    mutable context: |cookie|::Context;
-    context.partition = session.partition;
-    context.now = |policy|::now();
-    context.credentials = |cookie|::SAME_ORIGIN;
-    context.same_origin = true;
-    context.same_site = true;
-    context.navigation = true;
-    context.safe_method = true;
-    context.registrable = |site|::registrable(target_url);
+    mutable access: Access;
+    access.route = |pinning|::Destination::System {};
+    access.max_encoded = 67108864;
+    blocks? retrieve(profile, session, target_url, grant, trust_file, reload, out, page, |cookie|::SAME_ORIGIN, @mutable access)
+}
+
+machine retrieve(
+    profile: @mutable StrictProfile,
+    session: @mutable Session,
+    target_url: @|url|::Target,
+    grant: @[u8],
+    trust_file: @[u8],
+    reload: bool8,
+    out: @mutable [u8],
+    page: @mutable Page,
+    credentials: u8,
+    access: @mutable Access
+) -> u8
+    blocks?
+{
+    mutable context: |cookie|::Context = |group|::context(credentials, session, target_url, |policy|::now(), true);
     let result: u8 = match {
         context.now == 0 || context.now < session.last || context.now < profile.last -> FAILED,
         _ -> {
             session.last = context.now;
             mutable selected: [u8; 4096];
-            let cookies: |jar|::Result = |jar|::header(@mutable session.cookies[..], target_url, @context, @mutable selected[..]);
+            let cookies: |jar|::Result = |group|::select_header(session, target_url, @context, @mutable selected[..]);
             match cookies.status == |jar|::OK && cookies.length <= 4096 {
                 true -> {
                     page.sent = page.sent +| cookies.count;
-                    blocks? load(profile, session, target_url, grant, trust_file, reload, @mutable context, @selected[..cookies.length], out, page)
+                    blocks? load(profile, session, target_url, grant, trust_file, reload, @mutable context, @selected[..cookies.length], out, page, access)
                 },
                 false -> LIMIT
             }
@@ -190,7 +254,8 @@ machine load(
     context: @mutable |cookie|::Context,
     selected: @[u8],
     out: @mutable [u8],
-    page: @mutable Page
+    page: @mutable Page,
+    access: @mutable Access
 ) -> u8
     blocks?
 {
@@ -205,17 +270,21 @@ machine load(
     let cache_index: u64 = |slots|::find(session, target_url, 0);
     let decision: |cache|::Decision = match {
         cache_index >= 4 -> |cache|::Decision { status: |cache|::MISS, .. },
-        _ -> |slots|::lookup(@session.slots[cache_index], target_url, @request)
+        _ -> |slots|::lookup(@session.slots[cache_index], target_url, @request, access.route, context.credentials)
     };
     let validator_length: u64 = decision.validator.length;
     let path_length: u64 = target_url.path_length;
     let code: u8 = match {
-        decision.status == |cache|::FRESH -> |slots|::cached(session, cache_index, out, page, false),
+        decision.status == |cache|::FRESH && cache_index < 4 -> {
+            access.version = session.slots[cache_index].version;
+            |slots|::cached(session, cache_index, out, page, false)
+        },
         decision.status == |cache|::UNSATISFIED || decision.status == |cache|::INVALID -> INVALID,
         path_length > 4096 || validator_length > 256 -> INVALID,
         _ -> {
             mutable fields: |fetch|::Fields;
-            let response: |fetch|::Response = blocks? |fetch|::exchange(
+            let response: |fetch|::Response = blocks? |fetch|::conditional_to(
+                access.route,
                 grant,
                 grant,
                 @target_url.path[..path_length],
@@ -224,6 +293,7 @@ machine load(
                 selected,
                 @decision.validator.bytes[..validator_length],
                 decision.etag,
+                access.max_encoded,
                 @mutable fields,
                 out
             );
@@ -234,7 +304,8 @@ machine load(
                 response.outcome != |fetch|::OK -> FAILED,
                 _ -> {
                     session.last = context.now;
-                    received(profile, session, cache_index, target_url, @request, @decision, context, @response, @fields, out, page)
+                    access.version = response.version;
+                    received(access, profile, session, cache_index, target_url, @request, @decision, context, @response, @fields, out, page)
                 }
             }
         }
@@ -243,6 +314,7 @@ machine load(
 }
 
 machine received(
+    access: @Access,
     profile: @mutable StrictProfile,
     session: @mutable Session,
     cache_index: u64,
@@ -266,7 +338,10 @@ machine received(
         },
         false -> {}
     };
-    let eligible: bool8 = cache_index < 4 && decision.status == |cache|::REVALIDATE;
+    let eligible: bool8 = cache_index < 4 && decision.status == |cache|::REVALIDATE && |validation|::unchanged_media(
+        @session.slots[cache_index].media,
+        @response.content_type
+    );
     let valid: bool8 = |validation|::valid(response, @fields.response, eligible);
     let accepted: bool8 = match valid && status == 304 && cache_index < 4 && response_length <= 16384 {
         true -> {
@@ -274,6 +349,12 @@ machine received(
             |slots|::refresh(@mutable session.slots[cache_index], target_url, request, decision, @reply, @fields.response.bytes[..response_length])
         },
         false -> valid && status != 304
+    };
+    match !accepted && status == 304 && cache_index < 4 && decision.status == |cache|::REVALIDATE {
+        true -> {
+            session.slots[cache_index].entry.body = 0;
+        },
+        false -> {}
     };
     match accepted {
         true -> {
@@ -291,7 +372,10 @@ machine received(
     let result: u8 = match {
         !accepted -> INVALID,
         redirected && location_length > 0 && location_length <= 2048 -> {
-            page.target = |idna|::redirect(target_url, @response.location.bytes[..location_length]);
+            page.target = match access.browser_url {
+                true -> |text_url|::redirect(target_url, @response.location.bytes[..location_length]),
+                false -> |idna|::redirect(target_url, @response.location.bytes[..location_length])
+            };
             page.hops = page.hops +| 1;
             REDIRECT
         },
@@ -301,7 +385,7 @@ machine received(
             page.media = response.content_type;
             page.length = response.length;
             match status == 200 && page.accepted == 0 {
-                true -> |slots|::save(session, target_url, request, context.now, fields, page, out),
+                true -> |slots|::save(session, target_url, request, context.now, access.route, context.credentials, response.version, fields, page, out),
                 false -> {}
             };
             OK
