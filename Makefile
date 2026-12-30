@@ -33,6 +33,9 @@ inspect:
 	cmp tests/replay/ttl.jsonl build/ttl.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl --where udp.src_port=53 </dev/null >build/answer.jsonl
 	tail -n 1 tests/replay/ttl.jsonl | cmp - build/answer.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --tsv udp.src_port,dns.answer.ttl --where 'ipv4.src=192.0.2.0/24 && frame.contains=6578616d706c65 && dns.answer.ttl>=300' </dev/null >build/answer.tsv
+	printf 'packet\tudp.src_port\tdns.answer.ttl\n2\t53\t300\n' | cmp - build/answer.tsv
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --where 'udp.src_port=53 || unknown' </dev/null 2>/dev/null ; test $$? = 2
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --conversations </dev/null >build/conversations.jsonl
 	grep -Fq '"conversations":1,"skipped_packets":0,"limited_packets":0' build/conversations.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 </dev/null >build/provenance.jsonl
