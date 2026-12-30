@@ -17,6 +17,12 @@ authority. It does not choose peers or establish that a source is trusted.
    original IP slice instead, including for atomic IPv6 fragments.
    All other outcomes leave no consumable packet.
 
+Call `earliest_record(@table, finding)` immediately after `insert` for
+the first contributing record in arrival order. This is stable across
+WAITING, DUPLICATE and COMPLETE for a datagram, even when the offset-zero
+fragment arrives last. Other outcomes return zero. Use distinct nonzero
+record IDs when retaining associations across successive datagrams.
+
 For each successful assembly, `table.sources[0..finding.count]` lists
 nonoverlapping payload spans in arrival order. Each gives a record ID,
 input offset relative to that record's IP header, offset in the completed

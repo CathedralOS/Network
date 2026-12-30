@@ -38,6 +38,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Save MQTT request and reply packets including QoS 2 stages | `--decode mqtt PORT --capture-exchanges` or `--decode mqtt5 PORT --capture-exchanges` | [MQTT exchanges](guides/captures.md#save-an-mqtt-exchange) |
 | Query or save HTTP/1.1 and HTTP/2 messages together | `--decode web PORT[,PORT] [--capture-exchanges]` | [Mixed HTTP](guides/web.md) |
 | Track more than 4,096 active service conversations | `--decode http PORT --decoders 8192` | [Busy services](guides/busy.md) |
+| Decode applications on fragmented IPv4 and IPv6 | `--timeline dns:53,web:80 --reassemble --reorder` | [Fragmented application traffic](guides/packets.md#decode-applications-on-fragmented-ip) |
 | Wait for missing TCP bytes in an application scan | `--decode http PORT --reorder` | [Out-of-order TCP delivery](guides/reordering.md) |
 | Filter and export replies from several services | `--timeline dns:53,web:80 --tsv dns.id,web.response.status --where 'dns.response_to or web.response'` | [Mixed events](guides/timeline.md#export-a-table-of-matching-events) |
 | Trace several services in capture order | `--timeline dns:53,web:80,tls:443,quic:443` | [Service timeline](guides/timeline.md) |
@@ -140,7 +141,7 @@ predicate, use [`--decode web PORT[,PORT] --decoded --max-bytes B --where EXPR`]
 | 5 | Malformed, incomplete or unsupported capture |
 | 6 | Export failed, including an output line over 16384 bytes |
 | 8 | No observed TCP conversation starts at the given packet number |
-| 9 | Requested TCP data, application evidence or QUIC first flight is incomplete or disputed |
+| 9 | Requested IP reassembly, TCP data, application evidence or QUIC first flight is incomplete or disputed |
 | 10 | Unsupported, malformed or incomplete HTTP exchange or object stream |
 | 11 | Requested object absent or no complete response matched the filter |
 | 15 | Compressed output requested from the build without a decoder |
