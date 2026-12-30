@@ -57,6 +57,18 @@ check: programs
 	  status=0; $(INSPECT) build/$$capture.pcap --follow 1 --large --raw-a >build/refused-stream || status=$$?; \
 	  test $$status = 9 && test ! -s build/refused-stream || exit 1; \
 	done
+	$(GENERATE) C </dev/null >build/clients.pcap
+	ulimit -s 4096 && $(INSPECT) /dev/stdin --conversations --capacity 8192 --where 'tcp.stream=8191 && flow.reverse=true' <build/clients.pcap >build/distinct-match.jsonl
+	test "$$(wc -l <build/distinct-match.jsonl)" = 2
+	grep -Fq '"first":8192,"last":8193' build/distinct-match.jsonl
+	grep -Fq '"stream":8191,"matched_packets":1,"first_match":8193' build/distinct-match.jsonl
+	grep -Fq '"limited_packets":0,"tracked_conversations":8192' build/distinct-match.jsonl
+	status=0; $(INSPECT) build/clients.pcap --conversations --capacity 8191 --where 'flow.reverse=true' >build/distinct-limit.jsonl 2>build/distinct-limit.stderr || status=$$?; test $$status = 4
+	grep -Fq '"limited_packets":2,"tracked_conversations":8191,"matched_packets":8191' build/distinct-limit.jsonl
+	for capacity in 0 1048577; do status=0; $(INSPECT) build/clients.pcap --conversations --capacity "$$capacity" >/dev/null 2>/dev/null || status=$$?; test $$status = 2; done
+	status=0; (ulimit -v 131072 && $(INSPECT) build/clients.pcap --conversations --capacity 1048576) >build/distinct-memory.jsonl 2>build/distinct-memory.stderr || status=$$?; test $$status = 4
+	test ! -s build/distinct-memory.jsonl
+	grep -Fq 'cannot allocate conversation index' build/distinct-memory.stderr
 	$(GENERATE) f </dev/null >build/flows.pcap
 	status=0; (ulimit -s 6144 && $(INSPECT) build/flows.pcap --joins) </dev/null >build/joins-limit.jsonl 2>build/joins-limit.stderr || status=$$?; test $$status = 4
 	test "$$(wc -l <build/joins-limit.jsonl)" = 4097
@@ -320,3 +332,5 @@ replay: programs
 	awk -F '\t' '{count=split($$3,sizes,",");for(record=1;record<=count;record++)print $$1"\t"$$2"\t"sizes[record]}' build/replay-long.raw >build/replay-long.reference
 	test "$$(wc -l <build/replay-long.reference)" = 130816
 	tail -n+2 build/replay-long.tsv | cmp - build/replay-long.reference
+
+include tests/benchmarks/capture/conversations.mk

@@ -10,6 +10,40 @@ The **check** target generates two local files over 2 MiB, verifies a final matc
 
 The time printed by Bash measures each complete pipeline including generation, pipe I/O, filtering, dissection and JSON export. This is a throughput test of scanning over large records with one matching field. It does not estimate the cost of full protocol decoding or printing every packet. For a rough GiB/s measurement divide four by elapsed seconds for each pipeline.
 
+## High cardinality conversations
+
+```sh
+make -f tests/benchmarks/capture/Makefile conversations
+make -f tests/benchmarks/capture/Makefile million-flows
+```
+
+The [generator](cardinality.omg) sends nothing on the network. It writes
+one raw-IP PCAP of TCP SYNs from many client tuples followed by SYN-ACKs
+in reverse order. The smaller run uses 131072 tuples and the larger uses
+1048576. Allow 2 GiB of free disk space and several GiB of memory for
+the large reference run. Both targets require TShark, jq, GNU time and
+tac. Override `TIME` and `TSHARK` to select binaries.
+
+[Compare](conversations.mk) every stream number, reply frame number and
+client port. The listing selects via `flow.reverse` and the reference
+selects via the ACK flag. These predicates agree for this fixture.
+Reverse the listing order to compare with reply order. Also check the
+original SYN number, both direction counts, opening state, selected
+packet and the absence of skipped and omitted packets.
+
+A Linux x86-64 run with Omega `b74e4359739` and TShark 4.4.19 on the
+117440536-byte PCAP produced 1048576 matching triples from 2097152
+packets. The inspector took 12.32 s and peaked at 412728 KiB RSS with a
+4 MiB stack. TShark took 24.56 s and peaked at 2260748 KiB RSS. These
+are single runs on a shared host. Times include writing conversation
+JSON or three reference columns and exclude generation, normalization
+and comparison. The commands perform different amounts of dissection.
+This measures the stated workflow only.
+
+The ordinary `check` target exercises an 8192-conversation input, a
+one-row shortfall, invalid capacity and denied allocation. It requires
+no large reference file.
+
 ## Large TCP export
 
 Run `make -f tests/benchmarks/capture/Makefile long-stream` with TShark,
