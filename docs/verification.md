@@ -66,10 +66,10 @@ make -f tests/peers/Makefile
 | `make -f tests/resources/Makefile` | nginx verifies six CSS requests on one HTTP/2 connection, independent byte limits and cookie state across pages. |
 | `make -f tests/navigation/Makefile` | Verify private session reuse, cookie selection, status 304 and redirect authorization. |
 | `make -f tests/browser_stream/Makefile trace` | nginx HTTP/2 checks IDNA, HSTS, credentials, POST Origin, WebDAV PUT, a gzip stream, cancellation and no replay on 307 or 421. |
-| `make -f tests/wss_browser/Makefile trace` | nginx and websocketd verify HTTPS and WSS credential sharing, HSTS, cookie omission, rejected upgrades, sibling origin isolation and nine closed TCP connections. |
+| `make -f tests/wss_browser/Makefile trace` | nginx and websocketd verify HTTPS and WSS credential sharing, HSTS, cookie omission, rejected upgrades, sibling origin isolation, subprotocol and compression negotiation and twenty closed TCP connections. |
 | `make -f tests/wss/Makefile` | websocketd over TLS checks echo, cancellation, trust isolation and close. |
 | `make -f tests/cors/Makefile fetch` | [Offline Fetch checks](../tests/cors/fetch/) compare selected WPT assertions and 1,024 Chromium field decisions in native and Psi tests. |
-| `make -f tests/cors/Makefile trace` | nginx logs preflights, exact pinned and system requests, withheld source cookies and a destination-selected cookie. Compare both logs and 27 socket closes. |
+| `make -f tests/cors/Makefile trace` | nginx logs preflights, exact pinned and system requests, withheld source cookies and a destination-selected cookie. Compare the method logs, including [reused preflights](../tests/cors/permits.txt), and all 151 socket closes. |
 | `make -f tests/strict/Makefile` | nginx and process-local libnss-wrapper check HSTS upgrades on redirects and subdomains, TLS trust isolation, expiry, cache behavior and rejected redirect and 304 metadata. |
 | `make -f tests/hsts/Makefile` | curl and Omega learn from the same TLS response and upgrade a child domain. |
 | `make -f tests/websocket/Makefile` | websocketd independently checks the upgrade, fragmented echo, ping and shutdown. |
@@ -101,7 +101,7 @@ Use trusted dependencies. Do not substitute a live public peer.
   on [ordered navigations](../tests/http3_browser/ordered.omg) including GOAWAY.
   gzip, brotli and pigz supply compressed and malformed representations.
   Run `make -f tests/cors/Makefile quic` separately for preflight,
-  sharing before decoding and matching UDP bind and close counts.
+  reuse, sharing before decoding and 86 matching UDP binds and closes.
 - [HTTP/3](../hosted/http3/) uses a pinned quiche build and independent
   ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path,
   expired certificates, concurrent streams on IPv4 and IPv6, independent

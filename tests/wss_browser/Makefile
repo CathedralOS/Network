@@ -24,7 +24,7 @@ check:
 trace: TRACE = strace -f -qq -e trace=connect,close,sendto,sendmsg,sendmmsg -o ../connect.log
 trace: check
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/wss_browser/connect.log
-	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/wss_browser/connect.log)" = 13
-	test "$$(grep -c 'sin_port=htons(30787).*inet_addr("127.0.0.2")' build/wss_browser/connect.log)" = 12
+	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/wss_browser/connect.log)" = 20
+	test "$$(grep -c 'sin_port=htons(30787).*inet_addr("127.0.0.2")' build/wss_browser/connect.log)" = 19
 	test "$$(grep -c 'sin_port=htons(30787).*inet_addr("127.0.0.3")' build/wss_browser/connect.log)" = 1
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 13) }' build/wss_browser/connect.log
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 20) }' build/wss_browser/connect.log
