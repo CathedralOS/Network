@@ -238,8 +238,9 @@ stage:
 	    test "$$(grep -Fc '|launch|::run(' "$$entry")" = 2
 	    if test "$(REFUSALS)" = 1; then
 	        source="$$stage/examples/resources/launch.omg"
-	        sed -i 's/^const REFUSALS: bool8 = false;$$/const REFUSALS: bool8 = true;/' "$$source"
-	        grep -Fxq 'const REFUSALS: bool8 = true;' "$$source"
+	        sed -i 's/^use lookup.omg;$$/use refusal.omg as lookup;/;s/|dispatch|::run(/|dispatch|::run_refusals(/' "$$source"
+	        grep -Fxq 'use refusal.omg as lookup;' "$$source"
+	        grep -Fq '|dispatch|::run_refusals(' "$$source"
 	    fi
 	elif test "$(UPLOAD)" = 1; then
 	    entry="$$stage/examples/resources/main.omg"
