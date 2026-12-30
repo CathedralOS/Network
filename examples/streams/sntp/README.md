@@ -82,3 +82,21 @@ build/inspect/inspect examples/streams/sntp/alarm-6.pcap \
 A [capture](packet.awk) establishes what both peers sent, including
 the timestamps in the alarm reply. Only the live guest outcome tells
 you whether the worker accepted the observation.
+
+## Recorded checks
+
+Two clean builds of Network
+`dbb5092bcf5b918db01999c5e4ed00324e6acdf1` used Cathedral
+`cca8bf49a568db15db102940f8e359f5017e2a3a` and Omega
+`e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2`. Each passed 101 staged
+interpreter and native comparisons. Each ELF measured 413040 bytes.
+The table reports guest measurements from these boots. Processing
+includes any scheduling delay on the Linux peer. These times are
+observations in a shared software emulator, without an accuracy claim.
+
+| Capture | Request | Reply | Round trip ms | Published processing ms | Published transmit Unix ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [IPv4 local](observed-4.pcap) | 16 | 18 | 80 | 44 | 1798651949005 |
+| [IPv4 alarm](alarm-4.pcap) | 18 | 19 | 120 | — | — |
+| [IPv6 local](observed-6.pcap) | 16 | 17 | 80 | 5 | 1798652259657 |
+| [IPv6 alarm](alarm-6.pcap) | 17 | 18 | 90 | — | — |
