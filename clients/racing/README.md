@@ -13,6 +13,7 @@ to local source and destination preferences first. Supply network-order
 octets, zero-extending IPv4 to sixteen bytes, and a nonzero IPv6 scope
 only for link-local addresses. Use literal IPv4 in place of mapped IPv6.
 
+Call `race.valid` to check one candidate without starting a race.
 Each grant is a nonzero caller-attested key for an authorized endpoint.
 The browser or service broker validates every address and owns revocation.
 Never deserialize candidates or a Race from an untrusted request.
