@@ -552,8 +552,12 @@ Keep it behind a trusted caller that handles those decisions.
   through receipt of the head. IDLE_TIMEOUT limits each encoded body
   read. TOTAL_TIMEOUT covers both phases, decoding and consumer time.
   The total clock starts after session and trust setup. Each operation
-  uses the earlier deadline. On expiry its GCancellable fires and the
-  service drains completion before releasing the private GLib context.
+  uses the earlier deadline. On expiry its GCancellable fires. While
+  waiting for headers the [deadline handler](streaming/cancel.omg)
+  also shuts down the fresh connection's socket. This wakes pending
+  HTTP/2 reads that may otherwise sleep until the socket timeout.
+  The service drains completion before releasing the private GLib
+  context. The handler never runs on shared or pooled connections.
   Timers cannot preempt a running consumer or unresponsive native code.
   Use external supervision where a hard wall-clock bound is required.
 
@@ -561,12 +565,16 @@ Keep it behind a trusted caller that handles those decisions.
 
 Run `make -f tests/streaming/Makefile` with nginx including WebDAV,
 nghttpd, OpenSSL 3, gzip, brotli and pigz on PATH. The fixture uses temporary keys
-and loopback ports 30670–30673. It checks JSON POST and binary PUT
+and loopback ports 30670–30675. It checks JSON POST and binary PUT
 against an echo and saved file, compares nginx's exact request log,
 and checks redirect handling and local method, size and grant refusals.
 It exercises HTTP/2, chunked transfer, all three codings split across
 reads, expansion limits, invalid content, both consumer cancellation
-points and all three timeout outcomes. Independent encoders compress
+points and all three timeout outcomes. An nginx HTTP/2 peer handles
+a warmup GET and delays headers for the second GET by ten seconds.
+A 300 ms header deadline must return within 2.5 seconds without a
+consumer callback. An independent log checks both HTTP/2 requests.
+Independent encoders compress
 synthetic zeroes and a 10,000-line sequence. Streaming, buffered and batch
 consumers check the sequence across arbitrary output boundaries. No
 public address or persistent trust change is needed.
