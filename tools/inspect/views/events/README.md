@@ -5,9 +5,11 @@ For `inspect FILE --decode NAME PORT`, start at `decode` in
 resolves `NAME`. [events.omg](../events.omg) checks that filters and selected
 columns apply to this protocol. Its `dispatch` binds one
 [Profile](profile.omg) and its storage for the duration of the scan.
-The shared conversation and reporting state lives in a zeroed page
-allocation. The reader releases it after reporting or any read error.
-The `tcp` profile also maps a separate table of sequence pairs. Its
+The reader allocates separate pages for reporting state and the
+[conversation index](../../../../analysis/conversations/listing.omg).
+The `tcp` profile also maps [sequence histories](../../../../analysis/tcp/sequence.omg)
+in groups of 64 flows. Its `--flows N` option sizes both tables. The
+reader releases all three allocations on success or error. Its
 `--tcp` shortcut selects all ports. Both paths keep ACK-only packets
 and repeated segments, so they require a capture-order scan.
 For `--latency`, [latency.omg](latency.omg) selects final responses

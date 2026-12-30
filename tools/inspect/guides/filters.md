@@ -179,8 +179,10 @@ allocation returns 4 before any heading or record is written. For
 `--capture` this budget applies before writing the subset. DNS transactions
 and [selected endpoint counts](statistics.md#tcp-and-udp-endpoints) retain
 their own budgets. For the conversation
-listing use [`--conversations --capacity N`](tcp.md). Event decoders and
-single-stream replay manage their own state.
+listing use [`--conversations --capacity N`](tcp.md). [TCP analysis](tcp.md#size-tcp-analysis)
+also accepts `--flows` to size its TCP identity and sequence history
+storage together. Application decoders and single-stream replay manage
+their own state.
 
 ## DNS question and answer filters
 

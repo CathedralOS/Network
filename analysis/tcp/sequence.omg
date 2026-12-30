@@ -85,8 +85,130 @@ public data Pair {
     reset: bool8;
 }
 
+// The public Pair keeps its original single-flow layout. A Batch
+// stores the same metadata together and interleaves boundary queues
+// by depth. Short-lived flows touch just their first few rows.
+data Sender [copy] {
+    feedback: |windows|::Tracker;
+    started: bool8;
+    edge: u32;
+    has_ack: bool8;
+    last_ack: u32;
+    head: u64;
+    count: u64;
+}
+
+public const WIDTH: u64 = 64;
+
+public data Batch {
+    forward: [Sender; 64];
+    reverse: [Sender; 64];
+    reset: [bool8; 64];
+    forward_pending: [Boundary; 4096];
+    reverse_pending: [Boundary; 4096];
+}
+
+machine load(
+    direction: @Direction
+) -> Sender {
+    Sender {
+        feedback: direction.feedback,
+        started: direction.started,
+        edge: direction.edge,
+        has_ack: direction.has_ack,
+        last_ack: direction.last_ack,
+        head: direction.head,
+        count: direction.count
+    }
+}
+
+machine save(
+    direction: @mutable Direction,
+    sender: Sender
+) {
+    direction.feedback = sender.feedback;
+    direction.started = sender.started;
+    direction.edge = sender.edge;
+    direction.has_ack = sender.has_ack;
+    direction.last_ack = sender.last_ack;
+    direction.head = sender.head;
+    direction.count = sender.count;
+}
+
+public machine pending(
+    batch: @Batch,
+    column: u64
+) -> u64 {
+    transition {
+        column >= WIDTH -> 0,
+        _ -> batch.forward[column].count +| batch.reverse[column].count
+    }
+}
+
+public machine observe_batch(
+    batch: @mutable Batch,
+    column: u64,
+    reverse: bool8,
+    stamp: Stamp,
+    bytes: @[u8],
+    declared: u64
+) -> Event {
+    let event: Event = match column < WIDTH {
+        true -> {
+            let result: Event = update(
+                @mutable batch.forward[column],
+                @mutable batch.reverse[column],
+                @mutable batch.forward_pending[..],
+                @mutable batch.reverse_pending[..],
+                column,
+                batch.reset[column],
+                reverse,
+                stamp,
+                bytes,
+                declared
+            );
+            batch.reset[column] = batch.reset[column] || result.position == Position::Reset;
+            result
+        },
+        false -> Event { .. }
+    };
+    event
+}
+
 public machine observe(
     stream: @mutable Pair,
+    reverse: bool8,
+    stamp: Stamp,
+    bytes: @[u8],
+    declared: u64
+) -> Event {
+    mutable forward: Sender = load(@stream.a);
+    mutable backward: Sender = load(@stream.b);
+    let event: Event = update(
+        @mutable forward,
+        @mutable backward,
+        @mutable stream.a.pending[..],
+        @mutable stream.b.pending[..],
+        0,
+        stream.reset,
+        reverse,
+        stamp,
+        bytes,
+        declared
+    );
+    save(@mutable stream.a, forward);
+    save(@mutable stream.b, backward);
+    stream.reset = stream.reset || event.position == Position::Reset;
+    event
+}
+
+machine update(
+    forward: @mutable Sender,
+    backward: @mutable Sender,
+    forward_pending: @mutable [Boundary],
+    reverse_pending: @mutable [Boundary],
+    column: u64,
+    reset: bool8,
     reverse: bool8,
     stamp: Stamp,
     bytes: @[u8],
@@ -96,12 +218,11 @@ public machine observe(
     let invalid: bool8 = stamp.packet == 0 || header.status != |tcp|::OK || declared < bytes.length || declared > 65535;
     let event: Event = match {
         invalid -> Event { .. },
-        stream.reset -> Event { position: Position::AfterReset, .. },
+        reset -> Event { position: Position::AfterReset, .. },
         (header.flags & |tcp|::RST) != 0 -> {
-            stream.reset = true;
-            let dropped: u64 = stream.a.count +| stream.b.count;
-            stream.a.count = 0;
-            stream.b.count = 0;
+            let dropped: u64 = forward.count +| backward.count;
+            forward.count = 0;
+            backward.count = 0;
             Event {
                 position: Position::Reset,
                 sequence: header.sequence,
@@ -115,15 +236,18 @@ public machine observe(
                 ..
             }
         },
-        reverse -> segment(@mutable stream.b, @mutable stream.a, stamp, header, bytes, declared),
-        _ -> segment(@mutable stream.a, @mutable stream.b, stamp, header, bytes, declared)
+        reverse -> segment(backward, forward, reverse_pending, forward_pending, column, stamp, header, bytes, declared),
+        _ -> segment(forward, backward, forward_pending, reverse_pending, column, stamp, header, bytes, declared)
     };
     event
 }
 
 machine segment(
-    sent: @mutable Direction,
-    peer: @mutable Direction,
+    sent: @mutable Sender,
+    peer: @mutable Sender,
+    pending: @mutable [Boundary],
+    peer_pending: @[Boundary],
+    column: u64,
     stamp: Stamp,
     header: |tcp|::View,
     bytes: @[u8],
@@ -154,7 +278,7 @@ machine segment(
         ..
     };
     match (header.flags & |tcp|::ACK) != 0 {
-        true -> acknowledge(peer, @mutable event, stamp),
+        true -> acknowledge(peer, peer_pending, column, @mutable event, stamp),
         false -> {}
     };
     let history: |windows|::History = |windows|::History {
@@ -167,14 +291,16 @@ machine segment(
         caught_up: peer.started && peer.edge == header.acknowledgment
     };
     event.analysis = |windows|::observe(@mutable sent.feedback, @mutable peer.feedback, header, bytes, payload, history);
-    advance(sent, @mutable event, stamp, length);
+    advance(sent, pending, column, @mutable event, stamp, length);
     event
 }
 
 // Record a gap from the previous right edge or a start below it. A
 // below-edge observation may fill a hole, repeat bytes or overlap them.
 machine advance(
-    direction: @mutable Direction,
+    direction: @mutable Sender,
+    pending: @mutable [Boundary],
+    column: u64,
     event: @mutable Event,
     stamp: Stamp,
     length: u64
@@ -199,7 +325,7 @@ machine advance(
                     direction.last_ack,
                     event.next
                 )) {
-                true -> remember(direction, event, stamp),
+                true -> remember(direction, pending, column, event, stamp),
                 false -> {}
             };
         },
@@ -228,25 +354,38 @@ machine advance(
 }
 
 machine remember(
-    direction: @mutable Direction,
+    direction: @mutable Sender,
+    pending: @mutable [Boundary],
+    column: u64,
     event: @mutable Event,
     stamp: Stamp
 ) {
     let boundary_index: u64 = (direction.head +| direction.count) % CAPACITY;
+    let cell: u64 = boundary_index *| (pending.length / CAPACITY) +| column;
     match direction.count >= CAPACITY {
         true -> {
-            event.evicted_packet = direction.pending[boundary_index].sent.packet;
+            event.evicted_packet = match cell < pending.length {
+                true -> pending[cell].sent.packet,
+                false -> 0
+            };
             direction.head = (boundary_index + 1) % CAPACITY;
         },
         false -> {
             direction.count = direction.count + 1;
         }
     };
-    direction.pending[boundary_index] = Boundary { end: event.next, sent: stamp };
+    match cell < pending.length {
+        true -> {
+            pending[cell] = Boundary { end: event.next, sent: stamp };
+        },
+        false -> {}
+    };
 }
 
 machine acknowledge(
-    direction: @mutable Direction,
+    direction: @mutable Sender,
+    pending: @[Boundary],
+    column: u64,
     event: @mutable Event,
     stamp: Stamp
 ) {
@@ -277,7 +416,7 @@ machine acknowledge(
         _ -> {
             direction.has_ack = true;
             direction.last_ack = ack;
-            retire(direction, event, stamp, CAPACITY);
+            retire(direction, pending, column, event, stamp, CAPACITY);
         }
     };
 }
@@ -285,7 +424,9 @@ machine acknowledge(
 // Match only a retained boundary equal to this cumulative ACK. Retire
 // earlier covered boundaries without assigning them individual times.
 machine retire(
-    direction: @mutable Direction,
+    direction: @mutable Sender,
+    pending: @[Boundary],
+    column: u64,
     event: @mutable Event,
     stamp: Stamp,
     budget: u64
@@ -293,10 +434,11 @@ machine retire(
     terminates by budget
 {
     let boundary_index: u64 = direction.head;
+    let cell: u64 = boundary_index *| (pending.length / CAPACITY) +| column;
     let more: bool8 = match {
-        budget == 0 || boundary_index >= CAPACITY || direction.count == 0 -> false,
+        budget == 0 || boundary_index >= CAPACITY || cell >= pending.length || direction.count == 0 -> false,
         _ -> {
-            let item: Boundary = direction.pending[boundary_index];
+            let item: Boundary = pending[cell];
             let exact: bool8 = item.end == event.acknowledgment;
             let earlier: bool8 = |serial|::before(item.end, event.acknowledgment);
             match exact || earlier {
@@ -315,7 +457,7 @@ machine retire(
     };
     transition {
         !more || budget == 0 -> {},
-        _ -> retire(direction, event, stamp, budget - 1)
+        _ -> retire(direction, pending, column, event, stamp, budget - 1)
     }
 }
 

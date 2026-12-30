@@ -352,3 +352,4 @@ replay: programs
 	tail -n+2 build/replay-long.tsv | cmp - build/replay-long.reference
 
 include tests/benchmarks/capture/conversations.mk
+include tests/benchmarks/capture/tcp-analysis.mk

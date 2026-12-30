@@ -107,6 +107,25 @@ any delayed ACK at the receiver. Untimed, reversed or mixed-clock
 observations retain the matched packet ID without a delta. A checksum or
 an observed acknowledgment provides no guarantee of delivery.
 
+### Many independent connections
+
+To scan many flows, supply one zeroed `Batch` per 64 connections.
+Assign each TCP incarnation its own column. Pass the batch, column,
+sender direction and the same arguments as `observe` to `observe_batch`.
+Use `flow_index / WIDTH` for the batch and `flow_index % WIDTH` for
+the column. An out-of-range column returns `Position::Invalid` and
+changes no state. A reset ends only the selected column.
+`pending(batch, column)` counts both senders' retained boundaries.
+
+The single-connection `Pair` and the batch both use `update` in
+[sequence.omg](sequence.omg). They differ in where they keep pending
+boundaries. The single observer keeps each sender's queue together.
+A batch keeps one row per queue depth, with one entry per flow. The
+cell for a boundary is `depth * WIDTH + column`. Flows with shallow
+queues can leave most pages of a zeroed allocation untouched. Each
+sender still gets the full 64-entry capacity. To follow the hosted
+path, start with [the TCP adapter](../../tools/inspect/views/events/tcp.omg).
+
 ## Packet origins for a complete stream
 
 Use [provenance.omg](provenance.omg) alongside the strict export observer.
