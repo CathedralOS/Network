@@ -1,0 +1,290 @@
+// RFC 8200. Header offsets are relative to the first IPv6 byte.
+use {network_internet}/bytes.omg as be;
+
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+public const UNSUPPORTED: u8 = 4;
+public const LIMIT: u8 = 5;
+
+public data Extension [copy] {
+    kind: u8;
+    at: u64;
+    length: u64;
+}
+
+public data View [copy] {
+    status: u8;
+    header_length: u64;
+    total_length: u64;
+    source: [u8; 16];
+    destination: [u8; 16];
+    traffic_class: u8;
+    flow_label: u32;
+    protocol: u8;
+    hop_limit: u8;
+    extension_count: u8;
+    extensions: [Extension; 8];
+    has_fragment_header: bool8;
+    fragment_offset: u16;
+    more_fragments: bool8;
+    fragmented: bool8;
+    identification: u32;
+    routing_pending: bool8;
+}
+
+machine address(
+    bytes: @[u8],
+    offset: u64
+) -> [u8; 16]
+    requires offset <= bytes.length && 16 <= bytes.length - offset
+{
+    mutable result: [u8; 16];
+    read(bytes, offset, @mutable result, 0);
+    result
+
+    machine read(
+        bytes: @[u8],
+        offset: u64,
+        result: @mutable [u8; 16],
+        i: u64
+    )
+        requires offset <= bytes.length && 16 <= bytes.length - offset && i <= 16
+        terminates by 16u64 - i
+    {
+        transition i < 16 {
+            true -> next(bytes, offset, result, i),
+            false -> {}
+        }
+    }
+
+    machine next(
+        bytes: @[u8],
+        offset: u64,
+        result: @mutable [u8; 16],
+        i: u64
+    )
+        requires offset <= bytes.length && 16 <= bytes.length - offset && i < 16
+        terminates by 16u64 - i
+    {
+        result[i] = bytes[offset + i];
+        read(bytes, offset, result, i + 1)
+    }
+}
+
+machine stop(
+    view: View,
+    status: u8
+) -> View {
+    mutable result: View = view;
+    result.status = status;
+    result
+}
+
+public machine decode(
+    bytes: @[u8]
+) -> View {
+    mutable empty: View;
+    empty.header_length = 40;
+    empty.status = SHORT;
+    transition bytes.length < 40 {
+        true -> empty,
+        false -> fixed(bytes)
+    }
+
+    machine fixed(
+        bytes: @[u8]
+    ) -> View
+        requires bytes.length >= 40
+    {
+        mutable view: View;
+        view.header_length = 40;
+        view.total_length = 40 + (|be|::word(bytes, 4) as u64);
+        view.source = address(bytes, 8);
+        view.destination = address(bytes, 24);
+        view.protocol = bytes[6];
+        view.hop_limit = bytes[7];
+        let label: u32 = |be|::dword(bytes, 0);
+        view.traffic_class = ((label >> 20) & 255) as u8;
+        view.flow_label = label & 0xfffff;
+        view.status = match {
+            label >> 28 != 6 -> INVALID,
+            view.total_length == 40 && view.protocol == 0 -> UNSUPPORTED,
+            _ -> OK
+        };
+        walk(bytes, view, 0)
+    }
+
+    machine walk(
+        bytes: @[u8],
+        view: View,
+        index: u64
+    ) -> View
+        requires index <= 8
+        terminates by 8u64 - index
+    {
+        let p: u8 = view.protocol;
+        let extension: bool8 = p == 0 || p == 60 || p == 43 || p == 44 || p == 51;
+        let at: u64 = view.header_length;
+        transition {
+            view.status != OK -> view,
+            view.fragmented -> finish(bytes, view),
+            p == 50 -> stop(view, UNSUPPORTED),
+            !extension -> finish(bytes, view),
+            p == 0 && index != 0 -> stop(view, INVALID),
+            p == 44 && view.has_fragment_header -> stop(view, INVALID),
+            index >= 8 -> stop(view, LIMIT),
+            at > view.total_length || view.total_length -| at < 8 -> stop(view, INVALID),
+            at > bytes.length -> stop(view, SHORT),
+            bytes.length - at < 8 -> stop(view, SHORT),
+            _ -> advance(bytes, view, index, at)
+        }
+    }
+
+    machine finish(
+        bytes: @[u8],
+        view: View
+    ) -> View {
+        transition view.total_length > bytes.length {
+            true -> stop(view, SHORT),
+            false -> view
+        }
+    }
+
+    machine advance(
+        bytes: @[u8],
+        view: View,
+        index: u64,
+        at: u64
+    ) -> View
+        requires index < 8 && at <= bytes.length && 8 <= bytes.length - at
+        terminates by 8u64 - index
+    {
+        let length_byte: u64 = bytes[at + 1] as u64;
+        let length: u64 = match {
+            view.protocol == 44 -> 8,
+            view.protocol == 51 -> 4 * (length_byte + 2),
+            _ -> 8 * (length_byte + 1)
+        };
+        let following: View = inspect(bytes, view, index, at, length);
+        walk(bytes, following, index + 1)
+    }
+}
+
+machine inspect(
+    bytes: @[u8],
+    view: View,
+    index: u64,
+    at: u64,
+    length: u64
+) -> View
+    requires index < 8 && at <= bytes.length && 8 <= bytes.length - at
+{
+    transition {
+        view.protocol == 51 && (length < 12 || length % 8 != 0) -> stop(view, INVALID),
+        length > view.total_length -| at -> stop(view, INVALID),
+        length > bytes.length - at -> stop(view, SHORT),
+        _ -> accept(bytes, view, index, at, length)
+    }
+
+    machine accept(
+        bytes: @[u8],
+        view: View,
+        index: u64,
+        at: u64,
+        length: u64
+    ) -> View
+        requires index < 8 && at <= bytes.length && 8 <= bytes.length - at && length <= bytes.length - at
+    {
+        mutable result: View = view;
+        result.extensions[index] = Extension { kind: view.protocol, at: at, length: length };
+        result.extension_count = (index + 1) as u8;
+        result.protocol = bytes[at];
+        result.header_length = at + length;
+        result.routing_pending = view.routing_pending || (view.protocol == 43 && bytes[at + 3] != 0);
+        transition view.protocol == 44 {
+            true -> fragment(bytes, result, at),
+            false -> result
+        }
+    }
+
+    machine fragment(
+        bytes: @[u8],
+        view: View,
+        at: u64
+    ) -> View
+        requires at <= bytes.length && 8 <= bytes.length - at
+    {
+        mutable result: View = view;
+        let flags: u16 = |be|::word(bytes, at + 2);
+        result.has_fragment_header = true;
+        result.fragment_offset = flags & 0xfff8;
+        result.more_fragments = (flags & 1) != 0;
+        result.fragmented = result.more_fragments || result.fragment_offset != 0;
+        result.identification = |be|::dword(bytes, at + 4);
+        let remaining: u64 = view.total_length -| view.header_length;
+        let available: u64 = 65535u64 -| (at -| 40u64) -| (result.fragment_offset as u64);
+        transition {
+            result.more_fragments && remaining % 8 != 0 -> stop(result, INVALID),
+            remaining > available -> stop(result, INVALID),
+            _ -> result
+        }
+    }
+}
+
+// Encode a 40-byte header. Caller supplies the following bytes separately.
+// next_header describes the first following header, including extensions.
+public machine encode_header(
+    bytes: @mutable [u8],
+    view: View,
+    next_header: u8,
+    payload_length: u64
+) -> u64 {
+    transition {
+        bytes.length < 40 || payload_length > 65535 || view.flow_label > 0xfffff -> 0,
+        _ -> write(bytes, view, next_header, payload_length)
+    }
+
+    machine write(
+        bytes: @mutable [u8],
+        view: View,
+        next_header: u8,
+        payload_length: u64
+    ) -> u64
+        requires bytes.length >= 40 && payload_length <= 65535
+    {
+        |be|::put32(bytes, 0, 0x60000000 | ((view.traffic_class as u32) << 20) | view.flow_label);
+        |be|::put(bytes, 4, payload_length as u16);
+        bytes[6] = next_header;
+        bytes[7] = view.hop_limit;
+        addresses(bytes, @view, 0);
+        40
+    }
+
+    machine addresses(
+        bytes: @mutable [u8],
+        view: @View,
+        i: u64
+    )
+        requires bytes.length >= 40 && i <= 16
+        terminates by 16u64 - i
+    {
+        transition i < 16 {
+            true -> next(bytes, view, i),
+            false -> {}
+        }
+    }
+
+    machine next(
+        bytes: @mutable [u8],
+        view: @View,
+        i: u64
+    )
+        requires bytes.length >= 40 && i < 16
+        terminates by 16u64 - i
+    {
+        bytes[8 + i] = view.source[i];
+        bytes[24 + i] = view.destination[i];
+        addresses(bytes, view, i + 1)
+    }
+}
