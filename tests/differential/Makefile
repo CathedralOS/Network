@@ -130,3 +130,7 @@ compare:
 	timeout 10 $(INSPECT) $(D)/ipv6-options.pcap --tsv ipv6.hop_limit --where 'ipv6 && (ipv6.fragment || ipv6.routing || ipv6.authentication)' >$(D)/extensions.actual.tsv
 	tail -n +2 $(D)/extensions.actual.tsv | diff -u $(D)/extensions.reference.tsv -
 	test "$$(wc -l <$(D)/extensions.reference.tsv)" = 3
+	timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/hello.pcap -d tcp.port==38443,tls -Y 'tls.handshake.type==1 || tls.handshake.type==2' -T json -e frame.number -e tls.handshake.type -e tls.handshake.length -e tls.handshake.version -e tls.handshake.ciphersuite -e tls.handshake.extensions.supported_version -e tls.handshake.extensions_alpn_str -e tls.handshake.extensions_server_name >$(D)/hellos-reference
+	timeout 10 $(INSPECT) tools/inspect/fixtures/hello.pcap --follow 1 --tls >$(D)/hellos-observed
+	timeout 10 $(INSPECT) tools/inspect/fixtures/hello.pcap --follow 14 --tls >>$(D)/hellos-observed
+	jq -es --slurpfile packets $(D)/hellos-reference -f $(SRC)/hello.jq $(D)/hellos-observed
