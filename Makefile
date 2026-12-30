@@ -136,6 +136,14 @@ integration: $(addprefix check-,$(INTEGRATION)) inspect
 	cmp tests/replay/dns.pcap build/dns.pcap
 	timeout 10 build/inspect/inspect tests/cathedral_http/exchange.pcap --follow 13 --http </dev/null >build/cathedral-http.jsonl
 	cmp tests/cathedral_http/follow.jsonl build/cathedral-http.jsonl
+	timeout 10 build/inspect/inspect tests/cathedral_stack/allowed.pcap --follow 11 --http </dev/null >build/stack-http.jsonl
+	cmp tests/cathedral_stack/follow.jsonl build/stack-http.jsonl
+	timeout 10 build/inspect/inspect tests/cathedral_stack/allowed.pcap --tsv dns.id,udp.src_port,dns.answer.a,dns.answer.ttl --where 'udp.checksum_status=2 && dns.qname=omega.invalid && dns.answer.a' </dev/null >build/stack-answer.tsv
+	printf 'packet\tdns.id\tudp.src_port\tdns.answer.a\tdns.answer.ttl\n10\t11\t53\t167772674\t60\n' | cmp - build/stack-answer.tsv
+	timeout 10 build/inspect/inspect tests/cathedral_stack/refused.pcap --tsv dns.id,udp.src_port,dns.answer.a,dns.answer.ttl --where 'udp.checksum_status=2 && dns.qname=omega.invalid && dns.answer.a' </dev/null >build/stack-refused.tsv
+	printf 'packet\tdns.id\tudp.src_port\tdns.answer.a\tdns.answer.ttl\n11\t11\t53\t167772681\t60\n' | cmp - build/stack-refused.tsv
+	timeout 10 build/inspect/inspect tests/cathedral_stack/refused.pcap --where tcp </dev/null >build/stack-denied.jsonl
+	test ! -s build/stack-denied.jsonl
 
 bench:
 	$(RUN) --build-dir build/bench benchmarks/packet/build.omg </dev/null

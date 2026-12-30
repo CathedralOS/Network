@@ -108,7 +108,7 @@ for fixtures, simulations and interoperability checks.
 | Find evidence | [Statistics](analysis/statistics/), [Packet fields](analysis/packet/), [predicates](analysis/query/), [JSON Lines CLI](tools/inspect/) |
 | Add a UDP decoder | [Versioned observation contract](analysis/dissector/), [NTPv4 wire reader](protocols/ntp/), [NTP packet evidence](analysis/ntp/), [STUN evidence](analysis/stun/) |
 | Reconstruct conversations | [Bidirectional accounting and TCP follow](analysis/conversations/), [TCP byte provenance](analysis/tcp/), [DNS correlation](analysis/dns/), [HTTP stream evidence](analysis/http/), [HTTP, WebSocket and TLS over TCP](analysis/streams/) |
-| Simulate or integrate | [Link scheduling](simulation/link/), [TCP endpoint](endpoints/tcp/), [Cathedral provider](integrations/cathedral/), [end-to-end replay](tests/replay/) |
+| Simulate or integrate | [Link scheduling](simulation/link/), [TCP endpoint](endpoints/tcp/), [Cathedral provider](integrations/cathedral/), [guest DNS and HTTP](tests/cathedral_stack/), [end-to-end replay](tests/replay/) |
 
 ## Verification
 
