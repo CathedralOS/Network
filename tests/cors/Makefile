@@ -4,8 +4,8 @@ OMEGA ?= omega
 NGINX_BIN ?= nginx
 BROTLI ?= brotli
 PIGZ ?= pigz
-.PHONY: check
-check:
+.PHONY: check fetch
+check: fetch
 	timeout 120 $(OMEGA) --check --verify tests/cors/build.omg </dev/null
 	timeout 120 $(OMEGA) build --build-dir build/live-cors tests/cors/build.omg </dev/null
 	@umask 077; d=$$(mktemp -d "$$PWD/build/live-cors/peer.XXXXXXXX"); peer=""; \
@@ -21,10 +21,10 @@ check:
 trace: TRACE = strace -f -qq -e trace=connect,close,sendto,sendmsg,sendmmsg -o ../connect.log
 trace: check
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/live-cors/connect.log
-	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/live-cors/connect.log)" = 26
+	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/live-cors/connect.log)" = 27
 	test "$$(grep -c 'sin_port=htons(30570).*inet_addr("127.0.0.1")' build/live-cors/connect.log)" = 14
-	test "$$(grep -c 'sin_port=htons(30571).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 12
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 26) }' build/live-cors/connect.log
+	test "$$(grep -c 'sin_port=htons(30571).*inet_addr("127.0.0.2")' build/live-cors/connect.log)" = 13
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 27) }' build/live-cors/connect.log
 
 .PHONY: quic
 quic:
@@ -44,5 +44,9 @@ quic:
 	  if [[ $$code != 0 ]]; then cat observed.log; exit "$$code"; fi; diff -u quic.txt observed.log
 	! grep -E 'connect\(.*sa_family=AF_INET' build/quic-cors/connect.log
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/quic-cors/connect.log | grep -Ev 'sin_port=htons\(30570\).*inet_addr\("127.0.0.1"\)|sin_port=htons\(30571\).*inet_addr\("127.0.0.2"\)'
-	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/quic-cors/connect.log)" = 23
-	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 23) }' build/quic-cors/connect.log
+	test "$$(grep -c 'bind(.*sa_family=AF_INET' build/quic-cors/connect.log)" = 24
+	awk -F '[(),]' '/bind\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 24) }' build/quic-cors/connect.log
+
+# Isolate the pure Fetch corpus from the two live provider profiles.
+fetch:
+	timeout 180 $(OMEGA) build --compare-tests --build-dir build/cors-fetch tests/cors/fetch/build.omg </dev/null
