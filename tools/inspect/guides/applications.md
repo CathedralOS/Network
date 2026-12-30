@@ -48,6 +48,12 @@ visible in the hello. TLS 1.3 carries server ALPN in encrypted extensions,
 so its absence here says nothing about the selected protocol. The inspector
 reports SNI length without printing the host, session ID or random bytes.
 
+A TLS control record also carries `control_status`. A visible alert
+includes `alert_level`, `alert_description`, `alert_fatal` and
+`close_notify`. A visible cipher change has `change_cipher_spec:true`.
+See [alert filters and status codes](events.md#diagnose-visible-tls-alerts)
+for an example across multiple conversations.
+
 ## Export visible server certificates
 
 ```sh

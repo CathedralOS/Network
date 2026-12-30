@@ -373,6 +373,22 @@ Compare each hello's final packet, role, length, legacy version, cipher
 count, visible ALPN, visible supported versions, server cipher and client
 host name length with TShark. Check the JSON output omits the hostname.
 
+## TLS controls
+
+[tls-controls.mk](tls-controls.mk) compares frame numbers, streams,
+visible alert levels and descriptions with TShark on an [OpenSSL
+sample](tls-controls.pcap.gz). Three local handshakes fail with alert
+70 (protocol version), 120 (ALPN mismatch) and 48 (unknown issuer).
+Offline variants check a valid warning with a zero description and a
+malformed alert. The hello fixture checks TLS 1.2 and TLS 1.3 CCS
+markers and suppresses both encrypted TLS 1.2 alert payloads.
+
+Run `make -f tests/differential/tls-controls.mk offline` after building
+the inspector. The `live` target creates temporary credentials, starts
+OpenSSL in an isolated loopback namespace, verifies drop counters and
+removes the private key. It needs Linux user and network namespaces,
+OpenSSL, libpcap and iproute2.
+
 ## Visible server certificates
 
 [certificate-peer.mk](certificate-peer.mk) compares each server certificate

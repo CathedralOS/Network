@@ -408,6 +408,9 @@ execution. The `proxy` profile accepts both `proxy.*` and `tls.*` fields
 on one row. For example, `proxy.target_port=443 && tls.handshake.type=1`
 matches a visible ClientHello after a successful CONNECT to port 443.
 Direct TLS has no proxy metadata, so its profile rejects that query.
+Use `tls.alert_message.fatal=true` for visible fatal alerts. A zero
+description means close_notify. An absent description can indicate
+a protected control record. Check `tls.control.status` for details.
 Use `tls.handshake.certificate_count>1` to find framed multi-entry lists
 on either profile. The [TLS guide](../../tools/inspect/guides/events.md#query-tls-across-conversations)
 describes lengths, completion boundaries and limits.
