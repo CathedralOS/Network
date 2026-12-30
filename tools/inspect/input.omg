@@ -1,41 +1,50 @@
 use {omega}/language/core/authority/filesystem_authority.omg as files;
-use {omega}/language/core/collections/byte_observation.omg as obs;
+use {omega}/language/core/collections/byte_observation.omg as bytes_io;
 use {system}/filesystem/filesystem.omg as fs;
-use {network_pcap}/pcap.omg as pc;
-use {network_pcap}/record.omg as rec;
+use {network_pcap}/pcap.omg as classic;
+use {network_pcap}/record.omg;
 use {network_pcap}/fields.omg;
-use {network_pcapng}/pcapng.omg as ng;
+use {network_pcapng}/pcapng.omg;
+
+// advance returns PACKET or END_OF_INPUT to the reader. The other
+// outcomes are CLI exit codes. A refill is internal and never emits a packet.
+public const PACKET: i32 = 1;
+public const END_OF_INPUT: i32 = 2;
+public const READ_ERROR: i32 = 3;
+public const LIMIT: i32 = 4;
+public const INVALID: i32 = 5;
+const SECTION_HEADER_MAGIC: u64 = 0x0a0d0d0a;
 
 public data Cursor {
-    pcap: |pc|::Reader;
-    pcapng: |ng|::Reader;
+    pcap: |classic|::Reader;
+    pcapng: |pcapng|::Reader;
     next_generation: bool8;
 }
 
 public machine position(
-    c: @Cursor
+    cursor: @Cursor
 ) -> u64 {
-    transition c.next_generation {
-        true -> c.pcapng.position,
-        false -> c.pcap.position
+    transition cursor.next_generation {
+        true -> cursor.pcapng.position,
+        false -> cursor.pcap.position
     }
 }
 
 // Short reads can split the magic, so repeat detection until the header commits.
 public machine read(
-    c: @mutable Cursor,
+    cursor: @mutable Cursor,
     bytes: @[u8],
     base: u64
-) -> |rec|::Record {
-    match position(c) == 0 {
+) -> |record|::Record {
+    match position(cursor) == 0 {
         true -> {
-            c.next_generation = |fields|::word(bytes, 0, false) == 0x0a0d0d0a;
+            cursor.next_generation = |fields|::word(bytes, 0, false) == SECTION_HEADER_MAGIC;
         },
         false -> {}
     };
-    transition c.next_generation {
-        true -> |ng|::read_window(@mutable c.pcapng, bytes, base),
-        false -> |pc|::read_window(@mutable c.pcap, bytes, base)
+    transition cursor.next_generation {
+        true -> |pcapng|::read_window(@mutable cursor.pcapng, bytes, base),
+        false -> |classic|::read_window(@mutable cursor.pcap, bytes, base)
     }
 }
 
@@ -58,22 +67,22 @@ public machine refill(
     reaches |files|::FilesystemContentRead
 {
     let used: u64 = window.used;
-    let drop: u64 = cursor -| window.base;
-    let retained: u64 = used -| drop;
+    let consumed: u64 = cursor -| window.base;
+    let retained: u64 = used -| consumed;
     let code: i32 = match {
-        cursor < window.base || drop > used || used > CAPACITY -> 5,
-        retained >= CAPACITY -> 4,
+        cursor < window.base || consumed > used || used > CAPACITY -> INVALID,
+        retained >= CAPACITY -> LIMIT,
         _ -> {
-            match drop != 0 && retained != 0 {
-                true -> shift(@mutable window.bytes[..used], drop, 0),
+            match consumed != 0 && retained != 0 {
+                true -> shift(@mutable window.bytes[..used], consumed, 0),
                 false -> {}
             };
-            let io: |fs|::IoResult = blocks? |fs|::Filesystem::read(file, @mutable window.bytes[retained..], CAPACITY - retained);
-            match io {
+            let read_result: |fs|::IoResult = blocks? |fs|::Filesystem::read(file, @mutable window.bytes[retained..], CAPACITY - retained);
+            match read_result {
                 |fs|::IoResult::Ok { count } ->
                     match {
-                        count > CAPACITY - retained -> 3,
-                        count + retained > 0xffffffffffffffff - cursor -> 4,
+                        count > CAPACITY - retained -> READ_ERROR,
+                        count + retained > 0xffffffffffffffff - cursor -> LIMIT,
                         _ -> {
                             window.base = cursor;
                             window.used = retained + count;
@@ -81,7 +90,7 @@ public machine refill(
                             0
                         }
                     },
-                _ -> 3
+                _ -> READ_ERROR
             }
         }
     };
@@ -92,54 +101,55 @@ public machine refill(
 machine shift(
     bytes: @mutable [u8],
     source: u64,
-    dest: u64
+    destination: u64
 )
-    requires bytes.length <= CAPACITY && dest <= source && source <= bytes.length
+    requires bytes.length <= CAPACITY && destination <= source && source <= bytes.length
     terminates by bytes.length - source
 {
     transition {
-        bytes.length - source >= 8 -> word(bytes, source, dest),
-        source < bytes.length -> byte(bytes, source, dest),
+        bytes.length - source >= 8 -> word(bytes, source, destination),
+        source < bytes.length -> byte(bytes, source, destination),
         _ -> {}
     }
 
     machine word(
         bytes: @mutable [u8],
         source: u64,
-        dest: u64
+        destination: u64
     )
-        requires bytes.length <= CAPACITY && dest <= source && source <= bytes.length && bytes.length - source >= 8
+        requires bytes.length <= CAPACITY && destination <= source && source <= bytes.length && bytes.length - source >= 8
         terminates by bytes.length - source
     {
-        let value: u64 = |obs|::load_u64_le(bytes, source);
-        |obs|::store_u64_le(bytes, dest, value);
-        shift(bytes, source + 8, dest + 8);
+        let value: u64 = |bytes_io|::load_u64_le(bytes, source);
+        |bytes_io|::store_u64_le(bytes, destination, value);
+        shift(bytes, source + 8, destination + 8);
     }
 
     machine byte(
         bytes: @mutable [u8],
         source: u64,
-        dest: u64
+        destination: u64
     )
-        requires bytes.length <= CAPACITY && dest <= source && source < bytes.length
+        requires bytes.length <= CAPACITY && destination <= source && source < bytes.length
         terminates by bytes.length - source
     {
-        bytes[dest] = bytes[source];
-        shift(bytes, source + 1, dest + 1);
+        bytes[destination] = bytes[source];
+        shift(bytes, source + 1, destination + 1);
     }
 }
 
-// Paired comparisons need one independently advancing lookahead per side.
+// Each side of a comparison advances independently. Event views use
+// one Source. Only PACKET makes start..stop valid, until the next read.
 public data Source {
     cursor: Cursor;
     window: Window;
-    packet: |rec|::Record;
+    packet: |record|::Record;
     start: u64;
     stop: u64;
 }
 
 public machine advance(
-    s: @mutable Source,
+    source: @mutable Source,
     file: |fs|::File,
     budget: u64
 ) -> i32
@@ -147,35 +157,35 @@ public machine advance(
     reaches |files|::FilesystemContentRead
     terminates by budget
 {
-    let n: u64 = s.window.used;
-    let r: |rec|::Record = match n <= CAPACITY {
-        true -> read(@mutable s.cursor, @s.window.bytes[..n], s.window.base),
-        false -> |rec|::result_for(|rec|::Status::Limit)
+    let available: u64 = source.window.used;
+    let entry: |record|::Record = match available <= CAPACITY {
+        true -> read(@mutable source.cursor, @source.window.bytes[..available], source.window.base),
+        false -> |record|::result_for(|record|::Status::Limit)
     };
-    s.packet = r;
+    source.packet = entry;
     let step: i32 = match {
-        r.status == |rec|::Status::Metadata -> 0,
-        r.status == |rec|::Status::Packet -> {
-            let at: u64 = r.offset -| s.window.base;
-            let end: u64 = at +| r.captured;
-            s.start = at;
-            s.stop = end;
-            match r.offset >= s.window.base && at <= end && end <= n && end - at == r.captured {
-                true -> 1,
-                false -> 5
+        entry.status == |record|::Status::Metadata -> 0,
+        entry.status == |record|::Status::Packet -> {
+            let packet_start: u64 = entry.offset -| source.window.base;
+            let packet_end: u64 = packet_start +| entry.captured;
+            source.start = packet_start;
+            source.stop = packet_end;
+            match entry.offset >= source.window.base && packet_start <= packet_end && packet_end <= available && packet_end - packet_start == entry.captured {
+                true -> PACKET,
+                false -> INVALID
             }
         },
-        !s.window.eof && (r.status == |rec|::Status::End || r.status == |rec|::Status::Truncated) -> {
-            let cursor: u64 = position(@s.cursor);
-            blocks? refill(@mutable s.window, file, cursor)
+        !source.window.eof && (entry.status == |record|::Status::End || entry.status == |record|::Status::Truncated) -> {
+            let cursor: u64 = position(@source.cursor);
+            blocks? refill(@mutable source.window, file, cursor)
         },
-        r.status == |rec|::Status::End -> 2,
-        r.status == |rec|::Status::Limit -> 4,
-        _ -> 5
+        entry.status == |record|::Status::End -> END_OF_INPUT,
+        entry.status == |record|::Status::Limit -> LIMIT,
+        _ -> INVALID
     };
     transition {
         step != 0 -> step,
-        budget == 0 -> 4,
-        _ -> blocks? advance(s, file, budget - 1)
+        budget == 0 -> LIMIT,
+        _ -> blocks? advance(source, file, budget - 1)
     }
 }
