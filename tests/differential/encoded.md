@@ -39,6 +39,18 @@ These are local export policies. On this fixture TShark also wrote
 37 bytes for /short, /double and /mismatch and expanded /oversize.
 We do not require the two tools to handle malformed data identically.
 
+## Filtered exports
+
+The [mixed export check](web-decoded.mk) joins these two captures with
+both [two-layer fixtures](#two-layers). One predicate selects a response
+by protocol and path. The 24 successful cases cover both HTTP versions
+and all one- and two-layer combinations. A 37-byte output fails at 36.
+A 37-byte result with a 56-byte intermediate fails at 55. Malformed
+suffixes, ambiguous requests, unsupported lists and missing decoder
+support must produce no bytes. The [ordinary inspector checks](web-object.mk)
+also exercise exact identity limits, invalid arguments, conflicting
+retransmissions and a damaged later response.
+
 ## Large objects from live peers
 
 Run the following after the offline checks. This requires Linux user
