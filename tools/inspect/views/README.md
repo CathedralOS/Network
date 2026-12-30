@@ -17,7 +17,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--tcp` or `--decode tcp PORT` | [Allocate per-conversation histories](events.omg) | [Segment fields](events/tcp.omg) from [sequence and window evidence](../../../analysis/tcp/sequence.omg) |
 | `--interval SECONDS --sum FIELD,...` | [Read numeric occurrences](../../../analysis/query/numbers.omg) | [Render shared measures](measures.omg) on [each clock](../../../analysis/statistics/measures.omg) |
 | Event `--capture` or `--capture-names` | [The event reader](events/stream.omg) asks for metadata as well as packets | [Forward selected records](events/capture.omg) with the ordinary [subset policy](capture.omg) |
-| Event `--capture-flows` | [Mark matching conversation slots](events/flows.omg) | [Verify reads](../file_checks.omg) before replay through the same [capture writer](events/capture.omg) |
+| Event `--capture-flows` | [Mark matching conversation slots](events/flows.omg) and [resolve fragment ownership](events/fragment_flows.omg) | [Verify reads](../file_checks.omg) before replay through the same [capture writer](events/capture.omg) |
 | `--dns --fallback` | [Observe UDP and framed TCP messages](events/dns_fallback.omg) | [Retain candidates](../../../analysis/joins/fallback.omg) and [render packet links](dns_fallback_report.omg) |
 | `--dns --capture-exchanges` | [Identify packets and their DNS clock](udp_capture.omg) | [Correlate unicast DNS](dns.omg) and [retain the unique pair](dns_exchanges.omg) |
 | `--decode mqtt PORT --capture-exchanges` or `--decode mqtt5 PORT --capture-exchanges` | [Pair controls per connection](events/mqtt.omg) | [Link earlier stages and replay the selected ranges](exchange_ranges.omg) |
@@ -35,6 +35,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--tsv sse.data` | [Borrow the dispatched event](events/sse.omg) | [Compare three text fields](../../../analysis/query/display.omg) and [stream escaped cells](payloads.omg) |
 | `--tsv tcp.payload` or another byte column | [Projection](../../../analysis/query/projection.omg) marks explicit byte export | [Captured ranges](../../../analysis/query/contains.omg) and [streamed hex cells](payloads.omg) |
 | A packet completes | `emit` requests a packet report or protocol tree | [Field interpretation](../../../analysis/packet/) and [row output](../output.omg) |
+| Application `--reassemble` | [Stream scan](events/stream.omg) admits a datagram on its completing record | [Counters and source packets](events/datagrams.omg) travel with [queued TCP segments](events/delivery.omg) |
 | `--reassemble` | `emit` hands off fragments before display selection | [Fragment domains and expiry](fragments.omg) |
 | `--stats` or `--interval` | `emit` updates [statistics](../../../analysis/statistics/) | [Protocol counts](statistics.omg) or [time intervals](interval.omg) |
 | `--values` | `run` chooses compact storage or an explicit capacity | [Field counts](values.omg) for packet or event rows |
