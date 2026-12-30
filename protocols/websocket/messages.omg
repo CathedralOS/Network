@@ -1,0 +1,158 @@
+// A receive cursor belongs to one sender. Frame events retain input offsets
+// instead of copying or allocating message payloads. The caller answers pings.
+use wire.omg as ws;
+
+public data Stream [copy] {
+    opcode: u8;
+    fragments: u64;
+    length: u64;
+    pending: u8;
+    lower: u8;
+    upper: u8;
+    closed: bool8;
+}
+
+public data Event [copy] {
+    frame: |ws|::Frame;
+    status: u8;
+    opcode: u8;
+    message_offset: u64;
+    complete: bool8;
+    close_code: u16;
+}
+
+public machine receive(
+    stream: @mutable Stream,
+    bytes: @[u8],
+    from_client: bool8
+) -> Event {
+    let frame: |ws|::Frame = |ws|::decode(bytes, from_client);
+    mutable event: Event;
+    event.frame = frame;
+    event.opcode = frame.opcode;
+    event.status = match {
+        stream.closed -> |ws|::INVALID,
+        frame.status != |ws|::OK -> frame.status,
+        frame.opcode >= |ws|::CLOSE -> control(stream, bytes, frame, @mutable event),
+        _ -> part(stream, bytes, frame, @mutable event)
+    };
+    event
+}
+
+machine control(
+    stream: @mutable Stream,
+    bytes: @[u8],
+    frame: |ws|::Frame,
+    event: @mutable Event
+) -> u8 {
+    let code: u16 = ((|ws|::octet(bytes, frame, 0) as u16) << 8) | (|ws|::octet(bytes, frame, 1) as u16);
+    let allowed: bool8 = (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) || (code >= 3000 && code <= 4999);
+    mutable reason: Stream;
+    let outcome: u8 = match {
+        frame.opcode != |ws|::CLOSE -> |ws|::OK,
+        frame.length == 0 -> |ws|::OK,
+        !allowed -> |ws|::INVALID,
+        !text(@mutable reason, bytes, frame, 2) || reason.pending != 0 -> |ws|::INVALID,
+        _ -> {
+            event.close_code = code;
+            |ws|::OK
+        }
+    };
+    event.complete = outcome == |ws|::OK;
+    stream.closed = event.complete && frame.opcode == |ws|::CLOSE;
+    outcome
+}
+
+machine part(
+    stream: @mutable Stream,
+    bytes: @[u8],
+    frame: |ws|::Frame,
+    event: @mutable Event
+) -> u8 {
+    let continuing: bool8 = frame.opcode == |ws|::CONTINUATION;
+    let started: bool8 = stream.opcode != 0;
+    mutable next: Stream = $stream;
+    next.opcode = match continuing {
+        true -> stream.opcode,
+        false -> frame.opcode
+    };
+    let outcome: u8 = match {
+        continuing != started -> |ws|::INVALID,
+        stream.fragments >= 256 || frame.length > |ws|::MAX_PAYLOAD -| stream.length -> |ws|::LIMIT,
+        next.opcode == |ws|::TEXT && !text(@mutable next, bytes, frame, 0) -> |ws|::INVALID,
+        frame.final && next.pending != 0 -> |ws|::INVALID,
+        _ -> {
+            event.message_offset = stream.length;
+            event.opcode = next.opcode;
+            event.complete = frame.final;
+            next.opcode = match frame.final {
+                true -> 0,
+                false -> next.opcode
+            };
+            next.fragments = match frame.final {
+                true -> 0,
+                false -> stream.fragments +| 1
+            };
+            next.length = match frame.final {
+                true -> 0,
+                false -> stream.length +| frame.length
+            };
+            $stream = next;
+            |ws|::OK
+        }
+    };
+    outcome
+}
+
+// RFC 3629. The next continuation interval excludes overlong encodings,
+// surrogate code points and values beyond U+10FFFF. Keep it across frames.
+machine text(
+    stream: @mutable Stream,
+    bytes: @[u8],
+    frame: |ws|::Frame,
+    i: u64
+) -> bool8
+    terminates by frame.length -| i
+{
+    let c: u8 = |ws|::octet(bytes, frame, i);
+    let accepted: bool8 = match {
+        i >= frame.length -> true,
+        stream.pending != 0 -> continuation(stream, c),
+        c <= 127 -> true,
+        c < 194 || c > 244 -> false,
+        _ -> {
+            stream.pending = match {
+                c < 224 -> 1,
+                c < 240 -> 2,
+                _ -> 3
+            };
+            stream.lower = match c {
+                224 -> 160,
+                240 -> 144,
+                _ -> 128
+            };
+            stream.upper = match c {
+                237 -> 159,
+                244 -> 143,
+                _ -> 191
+            };
+            true
+        }
+    };
+    transition {
+        i >= frame.length -> true,
+        !accepted -> false,
+        _ -> text(stream, bytes, frame, i + 1)
+    }
+}
+
+machine continuation(
+    stream: @mutable Stream,
+    c: u8
+) -> bool8 {
+    let ok: bool8 = c >= stream.lower && c <= stream.upper;
+    stream.pending = stream.pending -| 1;
+    stream.lower = 128;
+    stream.upper = 191;
+    ok
+}

@@ -1,0 +1,240 @@
+// RFC 6455 section 5. No extensions negotiated. The caller owns mask key
+// generation and supplies a fresh unpredictable key for each client frame.
+use {network_internet}/bytes.omg as be;
+
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+public const UNSUPPORTED: u8 = 4;
+public const LIMIT: u8 = 6;
+public const MAX_PAYLOAD: u64 = 1048576;
+public const CONTINUATION: u8 = 0;
+public const TEXT: u8 = 1;
+public const BINARY: u8 = 2;
+public const CLOSE: u8 = 8;
+public const PING: u8 = 9;
+public const PONG: u8 = 10;
+
+public data Frame [copy] {
+    status: u8;
+    opcode: u8;
+    final: bool8;
+    masked: bool8;
+    mask: u32;
+    offset: u64;
+    length: u64;
+    consumed: u64;
+}
+
+machine rules(
+    op: u8,
+    final: bool8,
+    length: u64
+) -> u8 {
+    transition {
+        op > BINARY && op != CLOSE && op != PING && op != PONG -> INVALID,
+        op >= CLOSE && (!final || length > 125) -> INVALID,
+        op == CLOSE && length == 1 -> INVALID,
+        length > MAX_PAYLOAD -> LIMIT,
+        _ -> OK
+    }
+}
+
+public machine decode(
+    bytes: @[u8],
+    from_client: bool8
+) -> Frame {
+    mutable frame: Frame;
+    frame.status = match bytes.length < 2 {
+        true -> SHORT,
+        false -> header(@mutable frame, bytes, from_client)
+    };
+    frame
+}
+
+machine header(
+    frame: @mutable Frame,
+    bytes: @[u8],
+    from_client: bool8
+) -> u8
+    requires bytes.length >= 2
+{
+    let first: u8 = bytes[0];
+    let tag: u8 = bytes[1] & 127;
+    frame.final = (first & 128) != 0;
+    frame.opcode = first & 15;
+    frame.masked = (bytes[1] & 128) != 0;
+    let valid: u8 = rules(frame.opcode, frame.final, tag as u64);
+    transition {
+        (first & 112) != 0 -> UNSUPPORTED,
+        frame.masked != from_client || valid != OK -> INVALID,
+        tag == 126 && bytes.length < 4 -> SHORT,
+        tag == 127 && bytes.length < 10 -> SHORT,
+        _ -> extended(frame, bytes, tag)
+    }
+}
+
+machine extended(
+    frame: @mutable Frame,
+    bytes: @[u8],
+    tag: u8
+) -> u8 {
+    let base: u64 = match tag {
+        126 -> 4,
+        127 -> 10,
+        _ -> 2
+    };
+    let length: u64 = match {
+        tag == 126 && bytes.length >= 4 -> |be|::word(bytes, 2) as u64,
+        tag == 127 && bytes.length >= 10 -> ((|be|::dword(bytes, 2) as u64) << 32) | (|be|::dword(bytes, 6) as u64),
+        _ -> tag as u64
+    };
+    let extra: u64 = match frame.masked {
+        true -> 4,
+        false -> 0
+    };
+    frame.offset = base + extra;
+    frame.length = length;
+    let result_code: u8 = match {
+        (tag == 126 && length < 126) || (tag == 127 && length <= 65535) || length > 0x7fffffffffffffff -> INVALID,
+        length > MAX_PAYLOAD -> LIMIT,
+        frame.offset > bytes.length || length > bytes.length - frame.offset -> SHORT,
+        _ -> {
+            frame.mask = match frame.masked && base <= bytes.length && 4 <= bytes.length - base {
+                true -> |be|::dword(bytes, base),
+                false -> 0
+            };
+            frame.consumed = frame.offset + length;
+            OK
+        }
+    };
+    result_code
+}
+
+machine key(
+    mask: u32,
+    i: u64
+) -> u8 {
+    let pos: u64 = i & 3;
+    transition pos {
+        0 -> (mask >> 24) as u8,
+        1 -> ((mask >> 16) & 255) as u8,
+        2 -> ((mask >> 8) & 255) as u8,
+        _ -> (mask & 255) as u8
+    }
+}
+
+public machine octet(
+    bytes: @[u8],
+    frame: Frame,
+    i: u64
+) -> u8 {
+    let pos: u64 = frame.offset +| i;
+    let k: u8 = key(frame.mask, i);
+    transition {
+        i >= frame.length || pos >= bytes.length -> 0,
+        _ -> bytes[pos] ^ k
+    }
+}
+
+public machine copy_payload(
+    bytes: @[u8],
+    frame: Frame,
+    output: @mutable [u8]
+) -> bool8 {
+    let copied: bool8 = match {
+        frame.status != OK || frame.offset > bytes.length || frame.length > bytes.length - frame.offset -> false,
+        frame.length > output.length -> false,
+        _ -> {
+            transform(@bytes[frame.offset..frame.offset + frame.length], output, frame.mask, 0);
+            true
+        }
+    };
+    copied
+}
+
+machine transform(
+    input: @[u8],
+    output: @mutable [u8],
+    mask: u32,
+    i: u64
+)
+    requires input.length <= output.length && i <= input.length
+    terminates by input.length - i
+{
+    transition i < input.length {
+        true -> one(input, output, mask, i),
+        false -> {}
+    }
+
+    machine one(
+        input: @[u8],
+        output: @mutable [u8],
+        mask: u32,
+        i: u64
+    )
+        requires input.length <= output.length && i < input.length
+        terminates by input.length - i
+    {
+        output[i] = input[i] ^ key(mask, i);
+        transform(input, output, mask, i + 1);
+    }
+}
+
+public machine encode(
+    output: @mutable [u8],
+    opcode: u8,
+    final: bool8,
+    from_client: bool8,
+    mask: u32,
+    payload: @[u8]
+) -> u64 {
+    let n: u64 = payload.length;
+    let allowed: u8 = rules(opcode, final, n);
+    let base: u64 = match {
+        n < 126 -> 2,
+        n <= 65535 -> 4,
+        _ -> 10
+    };
+    let extra: u64 = match from_client {
+        true -> 4,
+        false -> 0
+    };
+    let header_size: u64 = base + extra;
+    let size: u64 = match {
+        allowed != OK || (!from_client && mask != 0) -> 0,
+        output.length < 2 || output.length < header_size || n > output.length - header_size -> 0,
+        _ -> {
+            let fin: u8 = match final {
+                true -> 128,
+                false -> 0
+            };
+            let flag: u8 = match from_client {
+                true -> 128,
+                false -> 0
+            };
+            let tag: u8 = match {
+                n < 126 -> n as u8,
+                n <= 65535 -> 126,
+                _ -> 127
+            };
+            output[0] = fin | opcode;
+            output[1] = flag | tag;
+            match {
+                base == 4 && output.length >= 4 && n <= 65535 -> |be|::put(output, 2, n as u16),
+                base == 10 && output.length >= 10 && n <= MAX_PAYLOAD -> {
+                    |be|::put32(output, 2, 0);
+                    |be|::put32(output, 6, n as u32);
+                },
+                _ -> {}
+            };
+            match from_client && base <= output.length && 4 <= output.length - base {
+                true -> |be|::put32(output, base, mask),
+                false -> {}
+            };
+            transform(payload, @mutable output[header_size..], mask, 0);
+            header_size + n
+        }
+    };
+    size
+}
