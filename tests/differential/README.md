@@ -152,6 +152,23 @@ duplicate a PCAPNG interface to check that matching by tuple alone would
 fail. Select three connections across 130 sections. A full table and a
 pipe input must both fail before a header is emitted.
 
+The [DNS exchange tests](dns-exchanges.mk) compare split, coalesced
+questions and reverse-order replies against editcap subsets. An
+[Unbound recording](dns-peer.pcap.gz) uses ID 0xb101 for every query.
+The first connection splits a prefix and then completes two differently
+named questions together. The second duplicates one question. TShark
+checks the names, split and answer bytes. The inspector must preserve
+the unique pairs and refuse duplicate candidates. TShark's
+`dns.response_to` can be ambiguous for reused IDs, so compare the actual
+payload packets using their direction, names and addresses.
+
+To regenerate in an isolated Linux namespace with Unbound, socat, ip,
+libpcap and the usual inspector test tools, run
+`make -f tests/differential/dns-peer.mk live` after `make inspect`.
+[Peer settings](dns-peer.conf) bind only to the namespace loopback.
+The checked-in capture was collected with Unbound 1.26.2 and no host
+interfaces. The default suite runs [offline](dns-peer.mk).
+
 The [HTTP/1 exchange test](exchange-capture.mk) asks TShark for the
 request packet and reassembled response segments of `/part`. The same
 three packets must be selected by path, chunked framing, request
