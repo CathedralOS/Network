@@ -67,6 +67,46 @@ cookie invalidation and revocation. Each session owns its fixed storage, so
 reserve sufficient stack space when nesting calls or use caller-owned storage.
 
 
+## Ordered pages
+
+Use `pages` for a known sequence of top-level GETs on one canonical
+HTTPS origin. Pass a fresh or existing Session, partition, origin grant,
+trust path, total timeout and one to eight [Resource slots](model.omg).
+Fill each address, size and independent byte limits as for
+[resources](#independent-same-origin-resources). See the [application
+and grants](../../tests/pool/). This entry point needs ClockObservation.
+
+The service authorizes the entire sequence before network contact and
+pins a fresh session to the chosen partition, origin and trust path.
+[Ordered processing](ordered.omg) selects cookies immediately before
+each request and applies the response before selecting the next cookies.
+Use a single identity and trust configuration for the entire sequence.
+Do not schedule a login, logout or trust change inside it. A completed
+response can set cookies. Its cache effects follow the resource profile
+below. For ordinary conditional requests use `get`.
+
+One [transport pool](../http/#ordered-transport-pool) serves the sequence.
+A later `pages` call reuses the session's cookies and starts another pool.
+There is no cross-origin coalescing or shared transport between tenants.
+The server can force reconnection. Connection IDs are local to one call.
+The provider deadline spans setup and all exchanges after policy checks.
+Revocation applies between calls.
+
+- OK means every exchange completed. Check each HTTP status and media
+  type, and verify any required integrity before using the body.
+- STOPPED means the controller interrupted the sequence. Redirects always
+  stop. A REDIRECT slot reports the resolved same-origin target and a
+  REFUSED slot signals an unauthorized destination. Consider the next
+  target separately. No later page was sent.
+- REFUSED, LIMIT, TIMEOUT and FAILED report policy, resource, deadline
+  and transport failure. On any non-OK aggregate result, discard body
+  buffers. Session updates already applied remain in effect.
+
+Run `make -f tests/pool/Makefile` with nginx 1.26 and OpenSSL.
+The fixture verifies connection reuse, ordered cookies, isolation,
+deadline and stop behavior on loopback ports 30713–30715. The optional
+`trace` target uses strace to verify connection and close counts.
+
 ## Independent same-origin resources
 
 After a successful `get`, verify the document and select up to eight

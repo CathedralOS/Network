@@ -11,6 +11,7 @@ check: resolver
 	$(MAKE) -f tests/doh/Makefile
 	$(MAKE) -f tests/navigation/Makefile
 	$(MAKE) -f tests/resources/Makefile
+	$(MAKE) -f tests/pool/Makefile
 	$(MAKE) -f tests/cors/Makefile
 	$(MAKE) -f tests/hsts/Makefile
 	$(MAKE) -f tests/websocket/Makefile
