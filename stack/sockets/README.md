@@ -10,6 +10,7 @@ progress between calls.
 | --- | --- |
 | [service.omg](service.omg) | Grant an owner a budget. Open, read, write, check readiness, shut down, cancel and revoke |
 | [model.omg](model.omg) | Handle, result, interest state, limits, counters and provider storage |
+| [inbound.omg](inbound.omg) | Admit valid SYNs from an approved address, bound the queue and claim established connections |
 | [driver.omg](driver.omg) | Demultiplex input, schedule one outgoing frame at a time and determine the next timer |
 | [wait.omg](wait.omg) | Check up to eight interests for one owner and return a readiness mask |
 | [accounts.omg](accounts.omg) | Charge pending bytes, reject duplicate tuples and reclaim expired or retired slots |
@@ -57,11 +58,51 @@ fresh application transaction IDs and validate each reply. Neither the
 provider's address policy nor authentication of on-link peers is supplied
 by this package.
 
+## Accept connections from an approved peer
+
+Use `service.listen` when the provider permits one specific remote IP to
+connect from any nonzero TCP source port. Supply the same binding as
+`open` with `remote_port = 0`, a backlog of 1–7 and a positive pending
+interval in milliseconds. The listener needs one socket slot. The
+backlog must fit within the owner's remaining policy ceiling after
+counting the listener. Other sockets may still compete for space. Each
+admitted handshake consumes an ordinary slot and counts against both
+the owner's limit and the service's eight-slot capacity.
+
+- Poll the driver even before the first connection to resolve the
+  approved next hop. For incoming frames use `driver.input_with_syn`
+  with a fresh provider-supplied initial sequence number. The ordinary
+  `driver.input` still works for control, established and fixed-peer
+  traffic but cannot create new sockets. Exact tuples take priority.
+  A new admission requires the configured link, scope, IP addresses,
+  local port, usable neighbor, valid checksums and a supported SYN.
+  There is no wildcard peer IP, SYN cookie or reset on refusal.
+- The pending interval covers the entire period from SYN until application
+  acceptance, including the handshake. It is capped by listener expiry.
+  Duplicate SYNs neither allocate another slot nor extend that timer.
+  The child stays private until accepted. A successful SYN event identifies
+  the listener. Never return an unclaimed child handle from driver events
+  to an application.
+- Watch for listener readability. `available` reports the number of
+  established, unclaimed sockets. Call `service.accept` until
+  `WouldBlock`. The oldest eligible connection by SYN admission is
+  returned first, with the actual peer port and a fresh handle.
+  Its expiry becomes the listener's original binding deadline. Data
+  and FIN received before acceptance are preserved.
+- Cancel the listener to stop admission and release all unclaimed
+  children. Claimed sockets remain independent. Revoke the owner to
+  release those too. Reading or writing a listening socket directly
+  returns `Invalid`.
+
+See the [dual-stack listener lab](../../tests/tcp_linux/accept.md)
+for three concurrent Linux clients, data before acceptance and
+listener cancellation while the accepted sockets remain live.
+
 ## Event loop and readiness
 
 - Call `driver.input` on a frame with the observed scope and a reachable
   interval of 1–3600000 ms. Only matching admitted sockets receive
-  data. An unsolicited frame never creates a socket. Deliveries preserve
+  data. New connections require the explicit SYN admission path. Deliveries preserve
   UDP boundaries. A packet arriving while the receive slot is full is
   dropped and counted. The first message remains readable.
 - Call `driver.poll` after input, application operations, route changes

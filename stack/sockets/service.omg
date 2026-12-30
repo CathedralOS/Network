@@ -1,6 +1,6 @@
-use paths.omg;
-// Provider operations. Authenticate owner out of band, authorize each
-// exact tuple at open, and recheck the owner's grant before every call.
+// Provider operations. Authenticate owner out of band, approve exact
+// tuples or a listening peer, and recheck grants before every call.
+use inbound.omg;
 use model.omg as m;
 use accounts.omg as a;
 use {network_transport}/routed.omg;
@@ -71,17 +71,63 @@ public machine open(
     initial: u32,
     now: u64
 ) -> |m|::Opened {
+    request(s, owner, mode, binding, initial, 0, 0, now)
+}
+
+public machine listen(
+    s: @mutable |m|::Service,
+    owner: u64,
+    binding: |routed|::Binding,
+    backlog: u64,
+    pending_ms: u64,
+    now: u64
+) -> |m|::Opened {
+    let valid: bool8 = |a|::advance(s, now);
+    transition {
+        !valid -> |m|::Opened { status: |m|::Status::Clock, .. },
+        backlog == 0 || backlog > 7 || pending_ms == 0 || binding.remote_port != 0 -> |m|::Opened { status: |m|::Status::Invalid, .. },
+        _ -> request(s, owner, |m|::Mode::Passive, binding, 0, backlog, pending_ms, now)
+    }
+}
+
+public machine accept(
+    s: @mutable |m|::Service,
+    owner: u64,
+    listener: |m|::Handle,
+    now: u64
+) -> |m|::Accepted {
+    let valid: bool8 = |a|::advance(s, now);
+    let status: |m|::Status = lookup(s, owner, listener);
+    transition {
+        !valid -> |m|::Accepted { status: |m|::Status::Clock, .. },
+        !(status in |m|::Status::OK) -> |m|::Accepted { status: status, .. },
+        listener.index >= 8 || s.slots[listener.index].backlog == 0 -> |m|::Accepted { status: |m|::Status::Invalid, .. },
+        _ -> |inbound|::claim(s, listener.index)
+    }
+}
+
+machine request(
+    s: @mutable |m|::Service,
+    owner: u64,
+    mode: |m|::Mode,
+    binding: |routed|::Binding,
+    initial: u32,
+    backlog: u64,
+    pending_ms: u64,
+    now: u64
+) -> |m|::Opened {
     let current: bool8 = |a|::advance(s, now);
     let n: u64 = |a|::account(s, owner);
     let i: u64 = |a|::free(s);
-    let conflict: bool8 = |a|::conflict(s, mode, binding);
+    let conflict: bool8 = |a|::conflict(s, owner, mode, binding);
     transition {
         !current -> |m|::Opened { status: |m|::Status::Clock, .. },
         owner == 0 || n >= 4 -> |m|::Opened { status: |m|::Status::Denied, .. },
         binding.link.scope != s.accounts[n].policy.scope || binding.expires > s.accounts[n].policy.expires -> |m|::Opened { status: |m|::Status::Denied, .. },
         i >= 8 || s.serial == 0xffffffffffffffff || s.accounts[n].active >= s.accounts[n].policy.sockets -> |m|::Opened { status: |m|::Status::Full, .. },
+        backlog >= s.accounts[n].policy.sockets -> |m|::Opened { status: |m|::Status::Invalid, .. },
         conflict -> |m|::Opened { status: |m|::Status::Conflict, .. },
-        _ -> install(s, i, n, mode, binding, initial, now)
+        _ -> install(s, i, n, mode, binding, initial, backlog, pending_ms, now)
     }
 }
 
@@ -92,6 +138,8 @@ machine install(
     mode: |m|::Mode,
     binding: |routed|::Binding,
     initial: u32,
+    backlog: u64,
+    pending_ms: u64,
     now: u64
 ) -> |m|::Opened
     requires i < 8 && n < 4
@@ -103,33 +151,14 @@ machine install(
         },
         false -> {}
     };
-    let ok: bool8 = match mode {
-        |m|::Mode::Datagram -> |routed|::bind(@mutable s.slots[i].flow.channel, b, now),
+    let ok: bool8 = match {
+        backlog > 0 -> |inbound|::prepare(@mutable s.slots[i], b, backlog, pending_ms, now),
+        mode in |m|::Mode::Datagram -> |routed|::bind(@mutable s.slots[i].flow.channel, b, now),
         _ -> |stream|::open(@mutable s.slots[i].flow, b, initial, mode in |m|::Mode::Passive, true, now)
     };
     match ok {
         true -> {
-            s.serial = s.serial +| 1;
-            s.slots[i].owner = s.accounts[n].owner;
-            s.slots[i].generation = s.serial;
-            s.slots[i].account = n;
-            s.slots[i].mode = mode;
-            s.slots[i].status = |m|::Status::OK;
-            |paths|::refresh(s, i);
-            s.active = s.active +| 1;
-            s.accounts[n].active = s.accounts[n].active +| 1;
-            match s.active > s.high_water {
-                true -> {
-                    s.high_water = s.active;
-                },
-                false -> {}
-            };
-            match s.accounts[n].active > s.accounts[n].high_water {
-                true -> {
-                    s.accounts[n].high_water = s.accounts[n].active;
-                },
-                false -> {}
-            };
+            |a|::charge(s, i, n, mode);
         },
         false -> {}
     };
@@ -150,7 +179,7 @@ machine lookup(
     let i: u64 = h.index;
     transition {
         i >= 8 || owner == 0 || h.generation == 0 -> |m|::Status::Denied,
-        s.slots[i].owner != owner || s.slots[i].generation != h.generation -> |m|::Status::Denied,
+        s.slots[i].parent != 0 || s.slots[i].owner != owner || s.slots[i].generation != h.generation -> |m|::Status::Denied,
         _ -> s.slots[i].status
     }
 }
@@ -202,6 +231,7 @@ public machine ready(
     transition {
         !current -> |m|::Ready { status: |m|::Status::Clock, .. },
         !(status in |m|::Status::OK) || i >= 8 -> |m|::Ready { status: status, eof: status in |m|::Status::Closed, .. },
+        s.slots[i].backlog > 0 -> |inbound|::ready(s, i),
         _ -> inspect(s, i, owner)
     }
 
@@ -281,6 +311,7 @@ public machine write(
     let i: u64 = h.index;
     let result: |m|::Result = match {
         !(state.status in |m|::Status::OK) || i >= 8 -> |m|::Result { status: state.status, .. },
+        s.slots[i].backlog > 0 -> |m|::Result { status: |m|::Status::Invalid, .. },
         s.slots[i].mode in |m|::Mode::Datagram -> send(s, i, bytes, state),
         s.slots[i].flow.connection.close_requested -> |m|::Result { status: |m|::Status::Closed, .. },
         !state.writable -> |m|::Result { status: |m|::Status::WouldBlock, .. },
@@ -350,6 +381,7 @@ public machine read(
     let result: |m|::Result = match {
         state.eof -> |m|::Result { status: |m|::Status::End, .. },
         !(state.status in |m|::Status::OK) || i >= 8 -> |m|::Result { status: state.status, .. },
+        s.slots[i].backlog > 0 -> |m|::Result { status: |m|::Status::Invalid, .. },
         !state.readable -> |m|::Result { status: |m|::Status::WouldBlock, .. },
         s.slots[i].mode in |m|::Mode::Datagram -> take(@mutable s.slots[i].rx, out),
         _ -> |m|::Result {

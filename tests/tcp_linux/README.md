@@ -1,5 +1,8 @@
 # Routed TCP against Linux
 
+See [the dual-stack accept lab](accept.md) for concurrent Linux clients
+using two authorized listeners in one standalone service.
+
 See [the mixed socket lab](sockets.md) for one service driving concurrent
 IPv4 and IPv6 DNS and HTTP with four owner accounts.
 
