@@ -18,6 +18,8 @@ define measure
 	    </dev/null >"$$packets"
 	awk -F '\t' '
 	    {now=int($$1*1000000+0.5)}
+	    $$2==41910 && $$7=="0x0002" && !asset_syn {asset_syn=now}
+	    $$2==41911 && $$7=="0x0002" && !page_syn {page_syn=now}
 	    $$2==18184 && $$3==41911 && $$6 && !page {
 	        page=now
 	        page_end=$$4+$$6
@@ -42,9 +44,10 @@ define measure
 	        pending=0
 	    }
 	    $$2==41910 && ($$7=="0x0011" || $$7=="0x0019") && !fin {fin=now}
+	    $$2==41911 && ($$7=="0x0011" || $$7=="0x0019") && !page_fin {page_fin=now}
 	    END {
-	        if (!asset || !page || page_ack<page || !idle_count || pending || !fin || page_ack>=fin) exit 1
-	        printf "%d\t%d\t%d\n",page_ack-page,idle_count,worst+0
+	        if (!asset_syn || !page_syn || asset<asset_syn || page<page_syn || page_ack<page || !idle_count || pending || !fin || page_ack>=fin) exit 1
+	        printf "%d\t%d\t%d\t%d\t%d\t%s\n",page_ack-page,idle_count,worst+0,page_ack-page_syn,fin-asset_syn,page_fin ? page_fin-page_syn : "-"
 	    }' "$$packets"
 endef
 
@@ -98,7 +101,7 @@ compare:
 	    tshark --version
 	    sha256sum "$$NETWORK/build/inspect/inspect" "$$NETWORK/examples/sharing/tap.mk" "$$NETWORK/examples/resources/"{peer,compare}.mk
 	} >"$$out/tools.txt"
-	printf 'round\tbuild\tmode\tcpu_us\telapsed_us\tmanifest_ack_us\tidle_samples\tmax_idle_ack_us\ttimers\tipc\tmax_ticks\tturns\toverlap\tasset_calls\tpage_calls\n' >"$$out/times.tsv"
+	printf 'round\tbuild\tmode\tcpu_us\telapsed_us\tmanifest_ack_us\tidle_samples\tmax_idle_ack_us\tmanifest_total_us\tasset_total_us\tpage_close_us\ttimers\tipc\tmax_ticks\tturns\toverlap\tasset_calls\tpage_calls\n' >"$$out/times.tsv"
 	for ((round=1;round<=$(ROUNDS);round++)); do
 	    order='baseline candidate'
 	    if ((round%2==0)); then order='candidate baseline'; fi
