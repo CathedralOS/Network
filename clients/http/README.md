@@ -42,9 +42,9 @@ restriction across local denials. It cannot reopen a retired session.
 To validate a representation before copying it to the application,
 use `receive_as(session, bytes, eof, expected, body)` on every response
 prefix. A nonempty `expected` such as `text/html` requires a single
-Content-Type field with an ASCII case-insensitive match, including the
-whole field value. Extra parameters, duplicate fields or an absent
-field yield `Unsupported` and retire the session. Empty `expected`
+Content-Type field matching the bare type and subtype without parameters.
+Only the two tokens compare case-insensitively. A parameter on either
+the expectation or the response, duplicate fields or an absent field yield `Unsupported` and retire the session. Empty `expected`
 keeps the default behavior.
 
 ## Bounds
