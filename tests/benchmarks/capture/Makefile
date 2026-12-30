@@ -58,6 +58,9 @@ check: programs
 	  test $$status = 9 && test ! -s build/refused-stream || exit 1; \
 	done
 	$(GENERATE) C </dev/null >build/clients.pcap
+	status=0; (ulimit -s 3072 && $(INSPECT) build/clients.pcap --tcp --where tcp.stream=4095) >build/limited-tcp.jsonl 2>/dev/null || status=$$?; test $$status = 4
+	jq -es 'length==3 and .[0].packet==4096 and .[1]["tcp.analysis.acks_frame"]==4096 and .[2].conversations==4096 and .[2].untracked==8192 and .[2].pending==4096' build/limited-tcp.jsonl
+	status=0; (ulimit -v 12000 && $(INSPECT) build/clients.pcap --tcp --tsv tcp.analysis.acks_frame) >build/limited-tcp-memory.jsonl 2>/dev/null || status=$$?; test $$status = 4 && test ! -s build/limited-tcp-memory.jsonl
 	ulimit -s 4096 && $(INSPECT) /dev/stdin --conversations --capacity 8192 --where 'tcp.stream=8191 && flow.reverse=true' <build/clients.pcap >build/distinct-match.jsonl
 	test "$$(wc -l <build/distinct-match.jsonl)" = 2
 	grep -Fq '"first":8192,"last":8193' build/distinct-match.jsonl

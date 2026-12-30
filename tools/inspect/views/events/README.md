@@ -7,8 +7,11 @@ columns apply to this protocol. Its `dispatch` binds one
 [Profile](profile.omg) and its storage for the duration of the scan.
 The shared conversation and reporting state lives in a zeroed page
 allocation. The reader releases it after reporting or any read error.
-For `--latency`, [latency.omg](latency.omg) selects final response
-events after filtering and renders the [distribution](../../../../analysis/statistics/latency.omg).
+The `tcp` profile also maps a separate table of sequence pairs. Its
+`--tcp` shortcut selects all ports. Both paths keep ACK-only packets
+and repeated segments, so they require a capture-order scan.
+For `--latency`, [latency.omg](latency.omg) selects final responses
+or linked ACKs after filtering and renders the [distribution](../../../../analysis/statistics/latency.omg).
 
 For `--follow FIRST --large --decode NAME`, the
 [capture reader](../large/sources.omg) first proves TCP coverage and
@@ -19,6 +22,7 @@ the adapter's field mapping also applies to multi-megabyte bodies.
 
 | When this arrives | Adapter and field mapping | Decoder and state transitions |
 | --- | --- | --- |
+| TCP segment including pure ACK | [tcp.omg](tcp.omg) | [sequence.omg](../../../../analysis/tcp/sequence.omg) |
 | TLS record or hello | [tls.omg](tls.omg) | [timeline.omg](../../../../analysis/streams/timeline.omg) |
 | HTTP CONNECT response and subsequent TLS record | [proxy.omg](proxy.omg) | [tunnel.omg](../../../../analysis/streams/tunnel.omg) |
 | HTTP/1 request or response | [http.omg](http.omg) | [web.omg](../../../../analysis/streams/web.omg) |

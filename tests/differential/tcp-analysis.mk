@@ -1,0 +1,29 @@
+# Compare every segment, including ACK-only packets and repeated bytes.
+.PHONY: tcp-analysis
+compare: tcp-analysis
+tcp-analysis: tcp-windows handshake-latency
+	ulimit -s 3072; for sample in window stalled; do \
+	  timeout 10 $(INSPECT) $(D)/$$sample.pcap --tcp --tsv tcp.window,tcp.window_size_scalefactor,tcp.window_size,tcp.analysis.bytes_in_flight,tcp.analysis.window_full,tcp.analysis.zero_window,tcp.analysis.zero_window_probe,tcp.analysis.window_update | tail -n+2 | diff -u $(D)/$$sample.tsv -; \
+	done
+	# TShark times packet 70 against a retransmitted boundary and packet 11 at RST.
+	# Keep those two differences explicit. Compare all other rows without changes.
+	ulimit -s 3072; for capture in $(D)/window.pcap $(D)/stalled.pcap $(D)/opening-proxy.pcap $(SRC)/joins.pcap; do \
+	  target=$(D)/tcp-$$(basename "$$capture"); \
+	  timeout 10 $(TSHARK) -n -r "$$capture" -Y tcp -T fields -e frame.number -e tcp.stream -e tcp.analysis.acks_frame -e tcp.analysis.ack_rtt >"$$target.reference"; \
+	  exceptional=0; case "$$capture" in \
+	    */stalled.pcap) exceptional=70; grep -Fxq "$$(printf '70\t0\t68\t0.042015000')" "$$target.reference" ;; \
+	    */opening-proxy.pcap) exceptional=11; grep -Fxq "$$(printf '11\t0\t10\t0.000055000')" "$$target.reference" ;; \
+	  esac; \
+	  awk -F '\t' -v packet="$$exceptional" 'BEGIN{OFS=FS} $$1==packet {$$3=$$4=""} {print}' "$$target.reference" >"$$target.expected"; \
+	  timeout 10 $(INSPECT) /dev/stdin --tcp --tsv tcp.stream,tcp.analysis.acks_frame,tcp.analysis.ack_rtt <"$$capture" | tail -n+2 | diff -u "$$target.expected" -; \
+	done
+	timeout 10 $(INSPECT) $(D)/stalled.pcap --tcp --where 'tcp.analysis.behind || tcp.analysis.zero_window || tcp.analysis.window_update' | jq -es 'map(.packet)==[69,70,72,74,null] and .[0]["tcp.analysis.behind"]==1024 and .[0]["tcp.analysis.discarded"]==1 and .[1]["tcp.analysis.acks_frame"]==null and .[4].kind=="tcp_analysis_summary" and .[4].discarded==1 and .[4].window_full==79 and .[4].selected==4 and .[4].segments==169'
+	timeout 10 $(INSPECT) $(D)/opening-proxy.pcap --tcp --where 'tcp.flags.reset=true' | jq -es 'length==5 and .[0].packet==11 and .[0]["tcp.analysis.discarded"]==1 and all(.[]; has("tcp.window_size")|not) and .[4].conversations==9 and .[4].discarded==4'
+	timeout 10 $(INSPECT) $(D)/stalled.pcap --tcp --values tcp.window_size --capacity 16 --where tcp.analysis.zero_window | jq -es 'length==3 and .[0].value=="0" and .[0].occurrences==2 and .[1].missing==0 and .[2].selected==2'
+	timeout 10 $(INSPECT) $(SRC)/joins.pcap --decode tcp 51008 --tsv tcp.stream,tcp.analysis.acks_frame,tcp.analysis.ack_rtt --where 'tcp.src_port=443 && tcp.analysis.ack_rtt>=0.003' | tail -n+2 | cmp - <(printf '18\t7\t17\t0.003000000\n')
+	timeout 10 $(INSPECT) $(SRC)/joins.pcap --tcp --latency --where 'tcp.analysis.acks_frame && flow.reverse=true' | jq -es 'length==4 and .[2].field=="tcp.analysis.ack_rtt" and .[2].samples==2 and .[2].p50.low_packet==18 and .[2].p95.high_packet==4 and .[3].pending==5 and .[3].acknowledged==4'
+	timeout 10 $(INSPECT) $(D)/opening-backward.pcap --tcp --latency | jq -es 'length==3 and .[1].samples==1 and .[1].missing==1 and .[1].excluded==1 and .[2].acknowledged==2'
+	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.scope=="tcp")] | length==19 and all(.[];.tsv==true) and any(.[];.name=="tcp.analysis.ack_rtt" and .type=="duration_seconds" and .values==false)'
+	for arguments in '--tcp --latency --capacity 99' '--decode tls 443 --tsv tcp.window_size' '--decode tcp 0' '--follow 1 --large --decode tcp' '--tcp --values tcp.analysis.ack_rtt' '--where tcp.analysis.ack_rtt' '--tcp --where http.time' '--tcp --tsv tcp.analysis.ack_rtt --flows 8192'; do \
+	  status=0; timeout 10 $(INSPECT) $(HTTP_INPUT) $$arguments >$(D)/tcp-analysis-errors 2>/dev/null || status=$$?; test $$status = 2 && test ! -s $(D)/tcp-analysis-errors; \
+	done

@@ -20,6 +20,7 @@ use views/events/profile.omg;
 use views/events/report.omg as rendering;
 use views/events/dns.omg;
 use views/events/tls.omg;
+use views/events/tcp.omg;
 use views/events/proxy.omg;
 use views/events/http.omg;
 use views/events/http2.omg;
@@ -30,7 +31,7 @@ use views/events/sse.omg;
 public machine run(
     path: @[u8],
     port: u16,
-    family: u8,
+    family: u16,
     values_index: @mutable [|expanded|::Cell],
     columns: @|proj|::Columns,
     predicate: @|query|::Program
@@ -38,7 +39,7 @@ public machine run(
     blocks?
     reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
-    let scope: u8 = columns.scope | predicate.scope;
+    let scope: u16 = columns.scope | predicate.scope;
     let code: i32 = match {
         !columns.valid || !|event|::supports(family, scope) -> 2,
         _ ->
@@ -63,13 +64,13 @@ machine read(
     state: @mutable |profile|::State,
     path: @[u8],
     port: u16,
-    family: u8,
+    family: u16,
     values_index: @mutable [|expanded|::Cell],
     columns: @|proj|::Columns,
     predicate: @|query|::Program
 ) -> i32
     blocks?
-    reaches |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
     state.port = port;
     state.family = family;
@@ -79,10 +80,7 @@ machine read(
             match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
                 |fs|::OpenResult::Ok { file } -> {
                     mutable source: |input|::Source;
-                    let status: i32 = match |out|::heading(@mutable state.line, columns) {
-                        true -> blocks? dispatch(state, @mutable source, file, values_index, columns, predicate),
-                        false -> 6
-                    };
+                    let status: i32 = blocks? dispatch(state, @mutable source, file, values_index, columns, predicate);
                     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
                     match {
                         !(closed in |fs|::UnitResult::Ok) -> |input|::READ_ERROR,
@@ -105,9 +103,12 @@ machine dispatch(
     predicate: @|query|::Program
 ) -> i32
     blocks?
-    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
 {
     let result: i32 = match state.family {
+        |event|::TCP -> {
+            blocks? tcp_segments(state, source, file, values_index, columns, predicate)
+        },
         |event|::TLS -> {
             blocks? inspect_stream::<|tls|::Storage, |tls|::Records>(state, source, file, values_index, columns, predicate)
         },
@@ -137,6 +138,35 @@ machine dispatch(
     result
 }
 
+// Each TCP direction can retain 64 pending ACK boundaries. Keep that
+// storage off the stack and allocate it only for this transport view.
+machine tcp_segments(
+    state: @mutable |profile|::State,
+    source: @mutable |input|::Source,
+    file: |fs|::File,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    let result: i32 = match |pages|::allocate_zeroed::<|tcp|::Storage>(1) {
+        |pages|::ZeroedAllocation::Failed -> 4,
+        |pages|::ZeroedAllocation::Ready { storage } -> {
+            mutable pages: |pages|::PageBuffer<|tcp|::Storage> = move storage;
+            let tables: @mutable [|tcp|::Storage] = |pages|::as_mut_slice::<|tcp|::Storage>(@mutable pages);
+            let code: i32 = match tables.length == 1 {
+                true -> blocks? scan_table::<|tcp|::Storage,
+                |tcp|::Segments>(state, @mutable tables[0], source, file, values_index, columns, predicate), false -> 4
+            };
+            |pages|::release_plain::<|tcp|::Storage>(move pages);
+            code
+        }
+    };
+    result
+}
+
 machine inspect_stream<Storage, const Handler: |profile|::Profile<Storage>>(
     state: @mutable |profile|::State,
     source: @mutable |input|::Source,
@@ -149,8 +179,26 @@ machine inspect_stream<Storage, const Handler: |profile|::Profile<Storage>>(
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
     mutable storage: Storage;
-    let code: i32 = blocks? stream::<Storage, Handler>(state, @mutable storage, source, file, values_index, columns, predicate, 1);
-    Handler::total(state, @storage);
+    blocks? scan_table::<Storage, Handler>(state, @mutable storage, source, file, values_index, columns, predicate)
+}
+
+machine scan_table<Storage, const Handler: |profile|::Profile<Storage>>(
+    state: @mutable |profile|::State,
+    storage: @mutable Storage,
+    source: @mutable |input|::Source,
+    file: |fs|::File,
+    values_index: @mutable [|expanded|::Cell],
+    columns: @|proj|::Columns,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    let code: i32 = match |out|::heading(@mutable state.line, columns) {
+        true -> blocks? stream::<Storage,
+        Handler>(state, storage, source, file, values_index, columns, predicate, 1), false -> 6
+    };
+    Handler::total(state, storage);
     code
 }
 
@@ -200,13 +248,16 @@ machine observe<Storage, const Handler: |profile|::Profile<Storage>>(
 {
     let report: |packet|::Report = |packet|::inspect(frame, record.link_type, record.original);
     let scope: |conversation|::Scope = |conversation|::Scope { section: record.section, interface_id: record.interface_id };
-    let conversation: |conversation|::Observation = |conversation|::observe(@mutable state.table, scope, number, @report);
     let transport: |packet|::Transport = report.transport;
+    let conversation: |conversation|::Observation = match state.family == |event|::TCP && transport.protocol != 6 {
+        true -> |conversation|::Observation { .. },
+        false -> |conversation|::observe(@mutable state.table, scope, number, @report)
+    };
     let slot: u64 = conversation.slot;
     let start: u64 = transport.offset +| transport.header;
     let stop: u64 = transport.offset +| transport.captured;
     let ok: bool8 = match {
-        transport.protocol != 6 || (transport.source.port != state.port && transport.destination.port != state.port) -> true,
+        transport.protocol != 6 || (state.port != 0 && transport.source.port != state.port && transport.destination.port != state.port) -> true,
         slot == 0 || slot > 4096 -> true,
         start > stop || stop > frame.length || transport.declared < transport.header -> false,
         _ -> {

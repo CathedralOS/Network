@@ -296,6 +296,7 @@ compare: clocks
 
 include tests/differential/events.mk
 include tests/differential/latency.mk
+include tests/differential/tcp-analysis.mk
 .PHONY: sse-events
 compare: sse-events
 sse-events:
