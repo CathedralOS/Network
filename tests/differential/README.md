@@ -157,6 +157,13 @@ duplicate a PCAPNG interface to check that matching by tuple alone would
 fail. Select three connections across 130 sections. A full table and a
 pipe input must both fail before a header is emitted.
 
+The [service timeline tests](timeline-flows.mk) select UDP and TCP
+conversations together, including guest traffic with out-of-order
+payloads. Compare both address families byte for byte against editcap.
+Conflicts and queue pressure must fail before any output. Mutate the
+last byte of a private capture during replay and verify the emitted
+prefix against the unchanged original.
+
 The [DNS exchange tests](dns-exchanges.mk) compare split, coalesced
 questions and reverse-order replies against editcap subsets. An
 [Unbound recording](dns-peer.pcap.gz) uses ID 0xb101 for every query.

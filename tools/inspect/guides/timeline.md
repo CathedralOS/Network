@@ -9,6 +9,7 @@ a pipe. It never contacts a service or opens a network interface.
 
 - [Trace a guest](#follow-one-guest-workload) and [choose bindings](#choose-bindings)
 - [Filter applications](#filter-application-events) and [export TSV](#export-a-table-of-matching-events)
+- [Save selected flows](#save-flows-behind-matching-events)
 - [Trace EventSource](#trace-server-sent-events) or [follow tunnels](#distinguish-tunnels-and-messages)
 - [Count each service](#count-packets-and-events-by-service) or [compare intervals](#count-services-on-a-shared-clock)
 - [Check completeness](#interpret-ordering-and-limits)
@@ -157,6 +158,36 @@ those bytes come from the delivery frame.
 
 TSV replaces the JSON rows and summary. Check the exit status even
 after receiving rows. Use `--stats` and `--interval` separately.
+
+## Save flows behind matching events
+
+`--capture-flows` writes both directions of each recognized UDP or TCP
+conversation with at least one matching row. Start with a seekable
+capture and use a separate destination. This example keeps DNS
+datagrams and one TCP connection from a guest with reordered requests.
+
+```sh
+make -f tests/differential/Makefile timeline-flows
+build/inspect/inspect build/differential/reorder/reordered-4 \
+  --timeline dns:53,web:18184 --capture-flows --reorder --flows 8192 \
+  --where 'udp || (tcp.stream=1 && web.request.method=GET)' >build/guest-flows.pcap
+build/inspect/inspect build/guest-flows.pcap --timeline dns:53,web:18184 --reorder
+```
+
+The result has two DNS packets and the entire matching TCP stream,
+including the earlier queued suffix, handshake and ACKs. It preserves
+capture order. The predicate uses the input's stream and packet numbers.
+Reopening this subset assigns the TCP stream number 0. Omitting
+`--where` also selects flows with only control events. A pure ACK
+without a matching row cannot select a flow on its own.
+
+**A whole conversation can contain credentials and unrelated traffic.**
+The [whole-flow metadata and replay checks](captures.md#save-whole-flows-matching-an-event)
+apply. Unrecognized fragments may be missing. A UDP tuple can carry
+several QUIC attempts. Review the timeline summary for gaps before
+export. With `--reorder`, unresolved gaps or contradictory retransmissions
+fail before any output. Check the exit code before using the file.
+If the input changes during replay, a verified prefix can remain.
 
 ## Trace server-sent events
 

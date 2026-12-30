@@ -458,8 +458,9 @@ and writing. The selection reserves about 4.13 MiB of virtual
 memory for a bit per possible flow, 65,536 read checks and a 1 MiB
 cache touched only for [filtered object export](objects.md#export-by-transfer-filter). Each read fills the remaining
 space in a 1 MiB window, so the exact file limit depends on record
-boundaries. The normal flow and decoder limits apply. Only the TCP
-profile accepts [`--flows`](filters.md#size-the-flow-index).
+boundaries. The normal flow and decoder limits apply. The TCP profile and
+[mixed service timelines](timeline.md#save-flows-behind-matching-events)
+accept [`--flows`](filters.md#size-the-flow-index).
 
 Check the process exit code before using a subset. A pipe fails with
 code 3. Exhausting a flow, read-check or decoder budget on the first
