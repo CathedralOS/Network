@@ -1,0 +1,282 @@
+use {omega}/language/core/collections/slice.omg;
+use {network_racing}/race.omg as r;
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+use {system}/time/time_host.omg as clock;
+
+public data Live {
+    case Idle;
+    case One(index: u64, attempt: |poll|::Pending);
+    case Both(a: u64, first: |poll|::Pending, b: u64, second: |poll|::Pending);
+}
+
+public data Progress {
+    case Failed;
+    case Open(flow: |net|::ConnectedFlow);
+    case More(sockets: Live);
+}
+
+machine now(
+) -> u64 {
+    let t: u64 = |clock|::TimeHost::monotonic_ticks();
+    let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
+    transition rate > 0 {
+        true -> (t / rate) *| 1000 +| (((t % rate) *| 1000) / rate),
+        false -> 0xffffffffffffffff
+    }
+}
+
+public machine begin(
+    candidates: @[|r|::Candidate],
+    preferred: u8,
+    delay: u64,
+    timeout_ms: u32
+) -> |r|::Race {
+    let t: u64 = now();
+    |r|::begin(candidates, preferred, delay, t, t +| (timeout_ms as u64))
+}
+
+machine close(
+    sockets: Live
+)
+    blocks?
+{
+    match sockets {
+        Live::Idle -> {},
+        Live::One { attempt,.. } -> {
+            _ = blocks? |poll|::Tcp::cancel(attempt);
+        },
+        Live::Both { first, second,.. } -> {
+            _ = blocks? |poll|::Tcp::cancel(first);
+            _ = blocks? |poll|::Tcp::cancel(second);
+        }
+    };
+}
+
+machine released(
+    r: @mutable |r|::Race
+) {
+    mutable empty: [bool8; 16];
+    r.active = 0;
+    r.live = empty;
+}
+
+machine same(
+    c: @|r|::Candidate,
+    peer: |net|::EndpointAddress
+) -> bool8 {
+    let family: bool8 = (c.family == 4 && (peer.family in |net|::AddressFamily::Ipv4)) || (c.family == 6 && (peer.family in |net|::AddressFamily::Ipv6));
+    family && c.port == peer.port && c.scope == peer.scope_id && |slice|::bytes_equal(@c.octets[..], @peer.octets[..])
+}
+
+public machine cancel(
+    r: @mutable |r|::Race,
+    sockets: Live
+)
+    blocks?
+{
+    |r|::cancel(r);
+    released(r);
+    blocks? close(sockets)
+}
+
+machine stop(
+    r: @mutable |r|::Race,
+    sockets: Live
+) -> Progress
+    blocks?
+{
+    match r.status == |r|::RUNNING {
+        true -> {
+            r.status = |r|::FAILED;
+        },
+        false -> {}
+    };
+    blocks? close(sockets);
+    released(r);
+    Progress::Failed {}
+}
+
+machine keep(
+    r: @mutable |r|::Race,
+    sockets: Live
+) -> Progress
+    blocks?
+{
+    let running: bool8 = |r|::tick(r, now());
+    transition running {
+        true -> Progress::More { sockets: sockets },
+        false -> blocks? stop(r, sockets)
+    }
+}
+
+machine pending(
+    r: @mutable |r|::Race,
+    index: u64,
+    new_attempt: |poll|::Pending,
+    others: Live
+) -> Progress
+    blocks?
+{
+    let result: Progress = match others {
+        Live::Idle -> blocks? keep(r, Live::One { index: index, attempt: new_attempt }),
+        Live::One { index as existing, attempt } -> blocks? keep(r, Live::Both { a: existing, first: attempt, b: index, second: new_attempt }),
+        Live::Both { a, first, b, second } -> {
+            _ = blocks? |poll|::Tcp::cancel(new_attempt);
+            blocks? stop(r, Live::Both { a: a, first: first, b: b, second: second })
+        }
+    };
+    result
+}
+
+machine complete(
+    r: @mutable |r|::Race,
+    index: u64,
+    result: |poll|::Connect,
+    others: Live
+) -> Progress
+    blocks?
+{
+    let grant: u64 = match index < 16 {
+        true -> r.entries[index].grant,
+        false -> 0
+    };
+    let outcome: Progress = match result {
+        |poll|::Connect::Error { .. } -> {
+            _ = |r|::finish(r, index, grant, now(), false);
+            blocks? keep(r, others)
+        },
+        |poll|::Connect::PendingConnection { attempt } -> blocks? pending(r, index, attempt, others),
+        |poll|::Connect::Connected { flow } -> {
+            let won: bool8 = index < 16 && same(@r.entries[index], flow.peer) && |r|::finish(r, index, grant, now(), true);
+            blocks? close(others);
+            released(r);
+            match r.status == |r|::RUNNING {
+                true -> {
+                    r.status = |r|::INVALID;
+                },
+                false -> {}
+            };
+            match won {
+                true -> Progress::Open { flow: flow },
+                false -> {
+                    _ = blocks? |net|::NetworkService::close_flow(flow);
+                    Progress::Failed {}
+                }
+            }
+        }
+    };
+    outcome
+}
+
+machine start(
+    r: @mutable |r|::Race,
+    index: u64,
+    others: Live
+) -> Progress
+    blocks?
+{
+    let result: Progress = match index < 16 {
+        false -> blocks? stop(r, others),
+        true -> {
+            let c: |r|::Candidate = r.entries[index];
+            mutable peer: |net|::EndpointAddress;
+            peer.family = match c.family == 6 {
+                true -> |net|::AddressFamily::Ipv6,
+                false -> |net|::AddressFamily::Ipv4
+            };
+            peer.port = c.port;
+            peer.scope_id = c.scope;
+            peer.octets = c.octets;
+            let attempt: |poll|::Connect = blocks? |poll|::Tcp::start(peer);
+            blocks? complete(r, index, attempt, others)
+        }
+    };
+    result
+}
+
+machine two(
+    r: @mutable |r|::Race,
+    a: u64,
+    first: |poll|::Pending,
+    b: u64,
+    second: |poll|::Pending,
+    wait: u32
+) -> Progress
+    blocks?
+{
+    mutable slots: [|poll|::Slot; 2];
+    let watched: bool8 = |poll|::Readiness::watch(@mutable slots[..], 0, @first.socket, false, true) && |poll|::Readiness::watch(
+        @mutable slots[..],
+        1,
+        @second.socket,
+        false,
+        true
+    );
+    let ready: u8 = match watched {
+        false -> 3,
+        true ->
+            match blocks? |poll|::Readiness::wait(@mutable slots[..], wait) {
+                |net|::TransferOutcome::Ok { count } -> {
+                    let left: |poll|::Events = |poll|::Readiness::events(@slots[..], 0);
+                    let right: |poll|::Events = |poll|::Readiness::events(@slots[..], 1);
+                    match {
+                        count == 0 -> 0,
+                        left.writable || left.failed || left.closed -> 1,
+                        right.writable || right.failed || right.closed -> 2,
+                        _ -> 3
+                    }
+                },
+                |net|::TransferOutcome::Error { kind } ->
+                    match kind in |net|::NetworkErrorKind::Interrupted {
+                        true -> 0,
+                        false -> 3
+                    }
+            }
+    };
+    let result: Progress = match ready {
+        0 -> blocks? keep(r, Live::Both { a: a, first: first, b: b, second: second }),
+        1 -> {
+            let finished: |poll|::Connect = blocks? |poll|::finish(first, 0);
+            blocks? complete(r, a, finished, Live::One { index: b, attempt: second })
+        },
+        2 -> {
+            let finished: |poll|::Connect = blocks? |poll|::finish(second, 0);
+            blocks? complete(r, b, finished, Live::One { index: a, attempt: first })
+        },
+        _ -> blocks? stop(r, Live::Both { a: a, first: first, b: b, second: second })
+    };
+    result
+}
+
+// A zero budget polls without waiting. At most one new connection attempt
+// is started per call. Consume the returned state exactly once.
+public machine step(
+    r: @mutable |r|::Race,
+    sockets: Live,
+    budget_ms: u32
+) -> Progress
+    blocks?
+{
+    let ok: bool8 = budget_ms <= 2147483647 && |r|::tick(r, now());
+    let wait: u32 = |r|::wait_ms(r, budget_ms);
+    let tick: u64 = r.now;
+    let next: u64 = match ok {
+        true -> |r|::take(r, tick),
+        false -> |r|::NONE
+    };
+    let outcome: Progress = match {
+        !ok -> blocks? stop(r, sockets),
+        next != |r|::NONE -> blocks? start(r, next, sockets),
+        _ ->
+            match sockets {
+                Live::Idle -> blocks? stop(r, Live::Idle { }),
+                Live::One { index, attempt } -> {
+                    let result: |poll|::Connect = blocks? |poll|::finish(attempt, wait);
+                    blocks? complete(r, index, result, Live::Idle { })
+                },
+                Live::Both { a, first, b, second } -> blocks? two(r, a, first, b, second, wait)
+            }
+    };
+    outcome
+}

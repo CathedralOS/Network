@@ -1,0 +1,159 @@
+use {network_hosted_racing}/dial.omg;
+use {network_racing}/race.omg as r;
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+use {system}/time/time_host.omg as clock;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {omega}/language/core/collections/slice.omg;
+
+machine candidate(
+    family: u8,
+    port: u16
+) -> |r|::Candidate {
+    mutable c: |r|::Candidate;
+    c.family = family;
+    c.port = port;
+    c.grant = family as u64;
+    match family == 6 {
+        true -> {
+            c.octets[15] = 1;
+        },
+        false -> {
+            c.octets[0] = 127;
+            c.octets[3] = 1;
+        }
+    };
+    c
+}
+
+machine probe(
+    flow: |net|::ConnectedFlow,
+    family: u8
+) -> bool8
+    blocks?
+{
+    let request: @[u8] = "GET /probe HTTP/1.1\r\nHost: loopback.test\r\nConnection: close\r\n\r\n";
+    let right: bool8 = match family == 6 {
+        true -> flow.peer.family in |net|::AddressFamily::Ipv6,
+        false -> flow.peer.family in |net|::AddressFamily::Ipv4
+    };
+    let sent: bool8 = match blocks? |net|::NetworkService::send_flow(@flow, request) {
+        |net|::TransferOutcome::Ok { count } -> count == request.length,
+        _ -> false
+    };
+    mutable slots: [|poll|::Slot; 1];
+    let watched: bool8 = |poll|::Readiness::watch(@mutable slots[..], 0, @flow.socket, true, false);
+    let ready: bool8 = match blocks? |poll|::Readiness::wait(@mutable slots[..], 1000) {
+        |net|::TransferOutcome::Ok { count } -> count == 1,
+        _ -> false
+    };
+    mutable buffer: [u8; 1024];
+    let ok: bool8 = match sent && right && watched && ready {
+        true ->
+            match blocks? |net|::NetworkService::receive_flow(@flow, @mutable buffer[..], 1024) {
+                |net|::TransferOutcome::Ok { count } -> count >= 12 && |slice|::bytes_equal(@buffer[..12], "HTTP/1.1 200"),
+                _ -> false
+            },
+        false -> false
+    };
+    _ = blocks? |net|::NetworkService::close_flow(flow);
+    ok
+}
+
+machine drive(
+    s: @mutable |r|::Race,
+    sockets: |dial|::Live,
+    expected: u8,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let result: bool8 = match blocks? |dial|::step(s, sockets, 500) {
+        |dial|::Progress::Open { flow } -> blocks? probe(flow, expected),
+        |dial|::Progress::More { sockets as pending } ->
+            match fuel > 0 {
+                true -> blocks? drive(s, pending, expected, fuel - 1),
+                false -> {
+                    blocks? |dial|::cancel(s, pending);
+                    false
+                }
+            },
+        |dial|::Progress::Failed -> expected == 0 && s.status == |r|::FAILED
+    };
+    result
+}
+
+machine fallback(
+    port: u16,
+    first: u8,
+    expected: u8
+) -> bool8
+    blocks?
+{
+    let candidates: [|r|::Candidate; 2] = [candidate(4, port), candidate(6, port)];
+    mutable s: |r|::Race = |dial|::begin(@candidates[..], first, 250, 2000);
+    let ok: bool8 = blocks? drive(@mutable s, |dial|::Live::Idle { }, expected, 10);
+    ok && s.launched == 2 && (expected == 0 || s.winner == 1)
+}
+
+// Hold the first pending socket past the stagger interval. Both connect
+// attempts then exist concurrently before either one is finished.
+machine overlap(
+    cancel: bool8
+) -> bool8
+    blocks?
+    terminates?
+{
+    let candidates: [|r|::Candidate; 2] = [candidate(4, 30642), candidate(6, 30642)];
+    mutable s: |r|::Race = |dial|::begin(@candidates[..], 6, 10, 2000);
+    let ok: bool8 = match blocks? |dial|::step(@mutable s, |dial|::Live::Idle { }, 0) {
+        |dial|::Progress::More { sockets } -> {
+            blocks? |clock|::TimeHost::sleep(20);
+            match blocks? |dial|::step(@mutable s, sockets, 0) {
+                |dial|::Progress::More { sockets as both } -> {
+                    let live: bool8 = s.active == 2 && s.launched == 2;
+                    let done: bool8 = match cancel {
+                        true -> {
+                            blocks? |dial|::cancel(@mutable s, both);
+                            s.status == |r|::CANCELLED && s.active == 0
+                        },
+                        false -> blocks? drive(@mutable s, both, 6, 6)
+                    };
+                    live && done
+                },
+                |dial|::Progress::Open { flow } -> {
+                    _ = blocks? |net|::NetworkService::close_flow(flow);
+                    false
+                },
+                _ -> false
+            }
+        },
+        |dial|::Progress::Open { flow } -> {
+            _ = blocks? |net|::NetworkService::close_flow(flow);
+            false
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine main()
+    blocks?
+    terminates?
+{
+    let v4: bool8 = blocks? fallback(30640, 6, 4);
+    let v6: bool8 = blocks? fallback(30641, 4, 6);
+    let both: bool8 = blocks? overlap(false);
+    let cancelled: bool8 = blocks? overlap(true);
+    let refused: bool8 = blocks? fallback(30643, 6, 0);
+    let code: i32 = match {
+        !v4 -> 4,
+        !v6 -> 6,
+        !both -> 7,
+        !cancelled -> 8,
+        !refused -> 9,
+        _ -> 0
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
