@@ -1,0 +1,145 @@
+// Window sizes in the SYN exchange are never scaled. Both directions
+// must offer the option before either uses its own advertised shift.
+use {network_tcp}/wire.omg as tcp;
+use {network_tcp}/options.omg;
+use {network_tcp}/serial.omg;
+
+public data Sample [copy] {
+    factor: u64;
+    known: bool8;
+    effective: u64;
+    full: bool8;
+    zero: bool8;
+    update: bool8;
+    probe: bool8;
+    flight_known: bool8;
+    in_flight: u64;
+}
+
+data Tracker {
+    opening: bool8;
+    reply: bool8;
+    initial: u32;
+    offered: u64;
+    uncertain: bool8;
+    advertised: bool8;
+    size: u64;
+    unconfirmed: bool8;
+    finished: bool8;
+}
+
+// Zero means absent, one is an explicit shift of zero.
+machine offer(
+    bytes: @[u8],
+    offset: u64,
+    factor: u64
+) -> u64
+    terminates by bytes.length -| offset
+{
+    let item: |options|::Option = |options|::read(bytes, offset);
+    transition {
+        offset >= bytes.length -> factor,
+        item.status != |options|::OK || item.next <= offset || item.next > bytes.length -> 65536,
+        item.kind != |options|::WINDOW_SCALE -> offer(bytes, item.next, factor),
+        factor != 0 || item.value > 14 -> 65536,
+        _ -> offer(bytes, item.next, 1u64 << (item.value as u64))
+    }
+}
+
+machine opening(
+    sender: @mutable Tracker,
+    peer: @Tracker,
+    header: |tcp|::View,
+    bytes: @[u8],
+    payload: u64
+) {
+    let length: u64 = header.header_length;
+    let factor: u64 = match length >= 20 && length <= bytes.length {
+        true -> offer(@bytes[20..length], 0, 0),
+        false -> 65536
+    };
+    let reply: bool8 = (header.flags & |tcp|::ACK) != 0;
+    let consistent: bool8 = !sender.opening || (sender.initial == header.sequence && sender.offered == factor && sender.reply == reply);
+    let paired: bool8 = !reply || (peer.opening && !peer.reply && header.acknowledgment == peer.initial +% 1);
+    sender.uncertain = sender.uncertain || !consistent || !paired || factor > 16384 || payload != 0 || (header.flags & |tcp|::FIN) != 0;
+    sender.opening = true;
+    sender.reply = reply;
+    sender.initial = header.sequence;
+    sender.offered = factor;
+}
+
+data History [copy] {
+    acknowledged: bool8;
+    previous_edge: u32;
+    last_ack: u32;
+    contiguous: bool8;
+    fresh_ack: bool8;
+    repeated_ack: bool8;
+    caught_up: bool8;
+}
+
+// A retransmission inside the outstanding interval consumes no new
+// sequence positions. Gaps and ambiguous overlaps suspend the estimate.
+machine observe(
+    sender: @mutable Tracker,
+    peer: @mutable Tracker,
+    header: |tcp|::View,
+    bytes: @[u8],
+    payload: u64,
+    history: History
+) -> Sample {
+    mutable sample: Sample;
+    let syn: bool8 = (header.flags & |tcp|::SYN) != 0;
+    let fin: bool8 = (header.flags & |tcp|::FIN) != 0;
+    let ack: bool8 = (header.flags & |tcp|::ACK) != 0;
+    match syn {
+        true -> opening(sender, peer, header, bytes, payload),
+        false -> {
+            sender.uncertain = sender.uncertain || !sender.opening;
+        }
+    };
+    let negotiated: bool8 = sender.opening && peer.opening && sender.reply != peer.reply && !sender.uncertain && !peer.uncertain;
+    sample.factor = match {
+        syn || !negotiated -> 0,
+        sender.offered == 0 || peer.offered == 0 -> 1,
+        _ -> sender.offered
+    };
+    sample.known = syn || sample.factor > 0 || header.window == 0;
+    sample.effective = match syn {
+        true -> header.window as u64,
+        false -> (header.window as u64) *| sample.factor
+    };
+    sample.zero = header.window == 0 && ack && !syn && !fin;
+    let accepted: bool8 = negotiated && history.fresh_ack && ack;
+    sample.update = accepted && history.repeated_ack && sender.advertised && !syn && !fin && payload == 0 && sample.effective != 0 && sender.size != sample.effective
+        && history.contiguous;
+    match accepted {
+        true -> {
+            sender.advertised = true;
+            sender.size = sample.effective;
+            match history.caught_up {
+                true -> {
+                    peer.unconfirmed = false;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    let data: bool8 = ack && payload > 0 && !syn && !sender.finished;
+    let outstanding: u64 = (|serial|::distance(history.last_ack, header.sequence) as u64) +| payload;
+    sample.probe = data && !fin && payload == 1 && history.contiguous && history.acknowledged && header.sequence == history.last_ack && negotiated
+        && peer.advertised && peer.size == 0;
+    sample.full = data && negotiated && peer.advertised && peer.size > 0 && history.acknowledged && outstanding == peer.size;
+    sender.finished = sender.finished || fin;
+    let previous: u64 = |serial|::distance(history.last_ack, history.previous_edge) as u64;
+    let covered: bool8 = history.acknowledged && previous < 0x80000000 && outstanding <= previous;
+    sender.unconfirmed = sender.unconfirmed || (payload > 0 && ((!history.contiguous && !covered) || outstanding >= 0x80000000));
+    sample.flight_known = data && negotiated && history.acknowledged && !sender.unconfirmed && !sample.probe;
+    sample.in_flight = match {
+        !sample.flight_known -> 0,
+        covered -> previous,
+        _ -> outstanding
+    };
+    sample
+}

@@ -510,3 +510,24 @@ out of the metadata stream.
 
 For complete representations see the [optional compressed object check](encoded.md)
 with three codings on both HTTP versions and six strict refusals.
+
+## TCP receive windows
+
+Run `make -f tests/differential/Makefile tcp-windows` after building the
+inspector. Compare every row for frame number, raw window, scale factor,
+effective size, bytes in flight, window full, zero, probe and update.
+The [ordinary](window.pcap.gz) and [stalled](stalled.pcap.gz) recordings
+contain only synthetic zero bytes on an isolated Linux loopback link.
+The capture tool reported zero drops for both. The latter includes a
+covered retransmission and two zero advertisements. A one-byte probe is
+covered separately by the native and Psi tests.
+
+To produce a similar trace, use a fresh user and network namespace
+with just loopback up. Start `capture --loopback 44058 1024 4` there.
+Run a local socat TCP listener with receive buffer 2048 on 127.0.0.1
+port 44058. Send 160000 zero bytes from a second socat. Give the
+listener a stdout pipe with a reader that sleeps 1.6 seconds before
+draining. For the ordinary sample send 12000 bytes and use a sleeping
+child process as socat's destination. The resulting packet boundaries
+and the number of zero advertisements depend on kernel buffers, timer
+granularity and scheduling. The checked-in inputs fix those details.
