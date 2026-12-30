@@ -51,6 +51,7 @@ define evidence
 	    {bad=1}
 	    END {exit bad || asset!=1 || page!=1}' "$$summary.syn"
 	awk -v sized="$$sized" -v family="$$family" -v mode="$$mode" -v prefix="$$summary" -f "$(APP)/sequence.awk" "$$summary.dns" "$$summary" >"$$summary.flows"
+	read -r late late_bytes <"$$summary.late"
 	read -r offered largest segments sent received asset_bytes <"$$summary.sizes"
 	read -r asset page reset repeats repeated <"$$summary.flows"
 	awk -v mode="$$mode" -f "$(APP)/replies.awk" "$$summary.replies.hex"
@@ -86,7 +87,7 @@ define evidence
 	        --where 'tcp.port=41911' </dev/null >"$$summary.http"
 	fi
 	test "$$(wc -l <"$$summary.http")" = $$((1+2*count))
-	echo "IPv$$family $$mode download MSS $$offered largest $$largest segments $$segments HTTP bytes $$sent $$received asset $$asset_bytes"
+	echo "IPv$$family $$mode download MSS $$offered largest $$largest segments $$segments HTTP bytes $$sent $$received asset $$asset_bytes late $$late $$late_bytes"
 	echo "PASS: IPv$$family $$mode SYNs $$asset $$page reset $$reset verified repeats $$repeats bytes $$repeated"
 endef
 
@@ -176,4 +177,18 @@ replay:
 	            $(evidence)
 	        done
 	    done
+	done
+	# One repeated server segment crossed the client reset. The late
+	# copy is evidence only. Altering any field below must fail replay.
+	summary="build/guest-download-path-missing-6"
+	printf '1 27\n' | cmp - "$$summary.late"
+	for column in 4 5 6 7 9; do
+	    awk -v column="$$column" -F '\t' 'BEGIN{OFS=FS}
+	        $$1==71 {$$column=column==9 ? ("ff" substr($$9,3)) : $$column+1}
+	        {print}' "$$summary" >"$$summary.changed"
+	    if awk -v family=6 -v sized=1 -v mode=missing -v prefix="$$summary.negative" -f "$(APP)/sequence.awk" \
+	          "$$summary.dns" "$$summary.changed" >/dev/null; then
+	        echo "Accepted changed late field $$column" >&2
+	        exit 1
+	    fi
 	done

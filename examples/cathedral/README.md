@@ -15,6 +15,7 @@ from **this checkout** without changing their implementations.
 | Recover a missing write before the regular timeout | [Tail probes](../streams/#recover-a-lost-write) check grant selection, Linux packet loss and exact echo delivery |
 | Read and write bytes through a broker | [Stream clients](../streams/) reconnect, shut down and cancel from two device-free tasks |
 | Resolve a name in the app and authorize one GET | [Scoped service](../resources/dns/dispatch/) checks the exact request and refuses stale, aliased and unapproved answers |
+| Resume a binary download | [Two concurrent grants](../resources/download/#compare-two-grants) use independent segment limits and isolate cancellation |
 | Upload and read back binary data | [Guest PUT](../resources/upload/) checks short writes, one lost segment and two refusals against nginx |
 | Fetch several resources on a persistent HTTP connection | [Guest HTTP client](../resources/) follows a manifest and measures each task's CPU and memory |
 | Discover linked resources in two documents | [Chromatic gallery](../gallery/) validates links and holds a TCP window closed while another task keeps fetching |
@@ -110,6 +111,7 @@ make -f examples/cathedral/Makefile check GUEST=streams MQTT=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=streams MQTT=1 MDNS=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources DOWNLOAD=1 IP_VERSION=6
+make -f examples/cathedral/Makefile check GUEST=resources DOWNLOAD=1 PATH_MSS=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources SERVICE=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources SERVICE=1 REFUSALS=1 IP_VERSION=4
 make inspect
