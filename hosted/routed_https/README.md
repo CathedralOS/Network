@@ -194,6 +194,35 @@ come from the original URL, including when DNS returns a CNAME. The default
 requires negotiated `http/1.1`. No early application data is
 sent. Revocation, CT and browser origin policy remain outside this adapter.
 
+## Stream a group
+
+[group.stream](group.omg) accepts one canonical HTTPS origin grant,
+a trust file, numeric endpoint grants, a [window](selection.omg),
+a slice of one to eight resources and mutable consumer state. Create
+each resource with `group.resource(url, limit)`. All addresses must
+belong to the granted origin. The sum of the body limits cannot exceed
+16 MiB. The adapter checks the whole list before dialing.
+
+The [multiplexer](multiplex.omg) runs anonymous GETs on the same verified
+TLS 1.3 connection with ALPN `h2`. It respects peer concurrency even when
+the server permits just one stream. Each call to `Consumer.receive` gives
+the original zero-based request index, status and preceding byte count,
+validated headers, and either an empty head notification or new bytes.
+Rows can alternate or finish out of order. Returning false cancels the
+group. The result records each row separately. `submitted` counts requests
+prepared for writing, without implying delivery. `completed` counts
+responses that reached their wire end. Only commit on group success after
+checking individual HTTP statuses. No cookies, retries, redirects, DNS
+or socket reuse across calls.
+
+Run `make -f tests/routed_https/group/Makefile trace` for the
+[example](../../tests/routed_https/group/main.omg). With IPv4 nginx on
+30711, two streams overlap. With IPv6 nghttpd on 30712, eight requests
+take turns. The test checks all body lengths and end markers, both
+connection logs, five TCP connects and matching closes, a refused
+eighth item, aggregate and per-item limits, cancellation and partial
+delivery on timeout.
+
 ## Results and limits
 
 With `get`, only OK publishes `length` bytes in the caller's buffer. Check HTTP

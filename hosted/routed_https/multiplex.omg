@@ -1,0 +1,125 @@
+// Dispatch queued requests after each control write or stream completion.
+// Keep any unconsumed TLS plaintext while waiting for write acknowledgement.
+use {network_http2_client}/group.omg as client;
+use {network_http2_client}/events.omg;
+use {network_tls_flow}/channel.omg;
+use {system}/time/time_host.omg as clock;
+use {omega}/language/core/collections/slice.omg;
+use group.omg;
+use model.omg;
+data Kind = |events|::Kind;
+data Step = |channel|::Step;
+data Context = |group|::Context;
+
+machine publish<State, const Sink: |group|::Consumer<State>>(
+    state: @mutable State,
+    context: @mutable Context,
+    event: |events|::Event
+) -> u8 {
+    let row: u64 = context.client.input.frame.stream >> 1;
+    let start: u64 = context.client.input.position;
+    let stop: u64 = context.client.input.stop;
+    let offered: bool8 = event.kind == Kind::Head || event.kind == Kind::Body;
+    let outcome: u8 = match {
+        event.kind == Kind::Limit -> |model|::LIMIT,
+        |events|::failed(event.kind) -> |model|::HTTP_FAILED,
+        !offered && !event.complete -> |model|::AGAIN,
+        row >= 8 || row >= context.client.submitted -> |model|::HTTP_FAILED,
+        _ -> {
+            context.result.transfers[row].status = context.client.entries[row].response.fields.status as u64;
+            let accepted: bool8 = match {
+                !offered -> true,
+                event.kind == Kind::Head -> Sink::receive(state, row, context.result.transfers[row], @context.client.entries[row].response.headers, ""),
+                start < stop && stop <= 16393 ->
+                    Sink::receive(
+                        state,
+                        row,
+                        context.result.transfers[row],
+                        @context.client.entries[row].response.headers,
+                        @context.client.input.bytes[start..stop]
+                    ),
+                _ -> false
+            };
+            context.result.transfers[row].length = context.client.entries[row].response.length;
+            context.result.transfers[row].complete = event.complete;
+            match {
+                !accepted -> |model|::CANCELLED,
+                context.client.completed == context.client.count -> |model|::OK,
+                _ -> |model|::AGAIN
+            }
+        }
+    };
+    outcome
+}
+
+machine drain<State, const Sink: |group|::Consumer<State>>(
+    state: @mutable State,
+    context: @mutable Context,
+    deadline: u64,
+    output: @mutable [u8]
+) -> Step
+    terminates?
+{
+    let start: u64 = context.offset;
+    let end: u64 = context.size;
+    // Apply all available control frames before authorizing the next GET.
+    let send: |events|::Event = match start == end && |model|::now() < deadline {
+        true -> |client|::dispatch(@mutable context.client, output),
+        false -> |events|::Event { kind: Kind::Progress, .. }
+    };
+    let step: Step = match {
+        |model|::now() >= deadline -> Step { status: |model|::TIMEOUT, .. },
+        send.kind == Kind::Limit -> Step { status: |model|::LIMIT, .. },
+        |events|::failed(send.kind) -> Step { status: |model|::HTTP_FAILED, .. },
+        send.write > 0 || start == end -> Step { status: |model|::AGAIN, write: send.write },
+        start > end || end > 16384 -> Step { status: |model|::HTTP_FAILED, .. },
+        _ -> {
+            let event: |events|::Event = |client|::receive(@mutable context.client, @context.input[start..end], output);
+            context.offset = start +| event.consumed;
+            let result: u8 = match {
+                event.consumed == 0 || event.consumed > end - start -> |model|::HTTP_FAILED,
+                _ -> publish::<State,
+                Sink>(state, context, event)
+            };
+            let write: u64 = match result == |model|::AGAIN {
+                true -> event.write,
+                false -> 0
+            };
+            Step { status: result, write: write }
+        }
+    };
+    transition {
+        step.status != |model|::AGAIN || step.write > 0 || start == end -> step,
+        _ -> drain::<State,
+        Sink>(state, context, deadline, output)
+    }
+}
+
+machine receive<State, const Sink: |group|::Consumer<State>>(
+    state: @mutable State,
+    context: @mutable Context,
+    version: i32,
+    deadline: u64,
+    bytes: @[u8],
+    eof: bool8,
+    output: @mutable [u8]
+) -> Step
+    reaches |clock|::TimeHost
+    terminates?
+{
+    context.result.tls_version = version;
+    let valid: bool8 = match {
+        eof -> false,
+        bytes.length == 0 -> true,
+        context.offset != context.size -> false,
+        _ -> {
+            context.offset = 0;
+            context.size = bytes.length;
+            |slice|::copy_bytes_range(bytes, @mutable context.input[..], 0, 0, bytes.length)
+        }
+    };
+    transition valid {
+        true -> drain::<State,
+        Sink>(state, context, deadline, output), false -> Step { status: |model|::HTTP_FAILED, .. }
+    }
+}

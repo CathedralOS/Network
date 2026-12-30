@@ -1,0 +1,201 @@
+use {network_routed_https}/group.omg;
+use {network_routed_https}/fetch.omg;
+use {network_routed_https}/selection.omg;
+use {network_routed_https}/delivery.omg;
+use {network_racing}/race.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+
+const SITE: [u8; 30] = "https://app.fixture.test:30711";
+const SECOND: [u8; 30] = "https://app.fixture.test:30712";
+
+data Profile [copy] {
+    case Parallel;
+    case Limited;
+    case Foreign;
+    case TooLarge;
+    case Cancel;
+    case OverBudget;
+    case Timeout;
+}
+
+data State {
+    heads: [bool8; 8];
+    lengths: [u64; 8];
+    last: [u8; 8];
+    overlap: bool8;
+    cancel: bool8;
+}
+
+Reader satisfies |group|::Consumer<State> {
+    machine receive(
+        state: @mutable State,
+        request_index: u64,
+        transfer: |group|::Transfer,
+        headers: @|delivery|::Block,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        let valid: bool8 = match {
+            request_index >= 8 || transfer.status != 200 || headers.count == 0 || transfer.length != state.lengths[request_index] -> false,
+            bytes.length == 0 && !state.heads[request_index] -> {
+                state.heads[request_index] = true;
+                true
+            },
+            bytes.length == 0 || !state.heads[request_index] -> false,
+            _ -> {
+                let length: u64 = transfer.length +| bytes.length;
+                state.lengths[request_index] = length;
+                state.last[request_index] = bytes[bytes.length - 1];
+                state.overlap = state.overlap || (request_index == 1 && length == 131073 && state.lengths[0] < 262145);
+                !state.cancel
+            }
+        };
+        valid
+    }
+}
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable path: [u8; 4096];
+    let size: u64 = match |args|::ProcessArgumentReader::read_argument(1, @mutable path[..]) {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    let code: i32 = match size > 0 && size < 4096 {
+        true -> blocks? run(@path[..size]),
+        false -> 1
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+machine exchange(
+    ca: @[u8],
+    profile: Profile,
+    state: @mutable State
+) -> |group|::Result
+    blocks?
+    terminates?
+{
+    let limited: bool8 = profile == Profile::Limited;
+    let origin: [u8; 30] = match limited {
+        true -> SECOND,
+        false -> SITE
+    };
+    mutable endpoint: |race|::Candidate;
+    endpoint.grant = 71;
+    match limited {
+        true -> {
+            endpoint.family = 6;
+            endpoint.port = 30712;
+            endpoint.octets[15] = 1;
+        },
+        false -> {
+            endpoint.family = 4;
+            endpoint.port = 30711;
+            endpoint.octets[0] = 127;
+            endpoint.octets[3] = 1;
+        }
+    };
+    let peers: [|race|::Candidate; 1] = [endpoint];
+    let first: |group|::Resource = match {
+        limited -> |group|::resource("https://app.fixture.test:30712/first", 262145),
+        profile == Profile::Timeout -> |group|::resource("https://app.fixture.test:30711/slow", 262145),
+        profile == Profile::OverBudget -> |group|::resource("https://app.fixture.test:30711/first", 262144),
+        _ -> |group|::resource("https://app.fixture.test:30711/first", 262145)
+    };
+    let next: |group|::Resource = match limited {
+        true -> |group|::resource("https://app.fixture.test:30712/second", 131073),
+        false -> |group|::resource("https://app.fixture.test:30711/second", 131073)
+    };
+    let tail: |group|::Resource = match profile {
+        Profile::Foreign -> |group|::resource("https://other.fixture.test:30711/second", 131073),
+        Profile::TooLarge -> |group|::resource("https://app.fixture.test:30711/second", 16777216),
+        _ -> next
+    };
+    let items: [|group|::Resource; 8] = [first, next, first, next, first, next, first, tail];
+    let timeout_ms: u32 = match profile == Profile::Timeout {
+        true -> 1500,
+        false -> 8000
+    };
+    let budget: |selection|::Window = |selection|::window(|fetch|::Options { preferred: endpoint.family, delay_ms: 25, total_ms: timeout_ms });
+    state.cancel = profile == Profile::Cancel;
+    blocks? |group|::stream::<State, Reader>(@origin[..], ca, @peers[..], budget, @items[..], state)
+}
+
+machine exact(
+    result: @|group|::Result,
+    state: @State,
+    row: u64
+) -> bool8
+    requires row <= 8
+    terminates by 8u64 - row
+{
+    let first: bool8 = row % 2 == 0;
+    let size: u64 = match first {
+        true -> 262145,
+        false -> 131073
+    };
+    let marker: u8 = match first {
+        true -> 65,
+        false -> 66
+    };
+    transition {
+        row == 8 -> true,
+        !result.transfers[row].complete || result.transfers[row].status != 200 || result.transfers[row].length != size -> false,
+        state.lengths[row] != size || state.last[row] != marker -> false,
+        _ -> exact(result, state, row + 1)
+    }
+}
+
+machine check(
+    ca: @[u8],
+    profile: Profile
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable state: State;
+    let result: |group|::Result = blocks? exchange(ca, profile, @mutable state);
+    let valid: bool8 = match {
+        profile == Profile::Foreign || profile == Profile::TooLarge -> result.outcome == |fetch|::REFUSED && result.attempts == 0,
+        result.attempts != 1 || result.selected.grant != 71 || result.tls_version != 772 -> false,
+        profile == Profile::Cancel -> result.outcome == |fetch|::CANCELLED && result.completed == 0,
+        profile == Profile::Timeout -> result.outcome == |fetch|::TIMEOUT && state.lengths[0] > 0 && state.lengths[0] < 262145,
+        profile == Profile::OverBudget -> result.outcome == |fetch|::LIMIT,
+        profile == Profile::Parallel && !state.overlap -> false,
+        _ -> result.outcome == |fetch|::OK && result.submitted == 8 && result.completed == 8 && exact(@result, @state, 0)
+    };
+    transition valid {
+        true -> 0,
+        false -> (result.outcome as i32) + 1
+    }
+}
+
+machine run(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let parallel: i32 = blocks? check(ca, Profile::Parallel);
+    let limited: i32 = blocks? check(ca, Profile::Limited);
+    let cancel: i32 = blocks? check(ca, Profile::Cancel);
+    let limit: i32 = blocks? check(ca, Profile::OverBudget);
+    let slow: i32 = blocks? check(ca, Profile::Timeout);
+    let foreign: i32 = blocks? check(ca, Profile::Foreign);
+    let excessive: i32 = blocks? check(ca, Profile::TooLarge);
+    transition {
+        parallel != 0 -> 20 +| parallel,
+        limited != 0 -> 40 +| limited,
+        cancel != 0 -> 60 +| cancel,
+        limit != 0 -> 80 +| limit,
+        slow != 0 -> 100 +| slow,
+        foreign != 0 -> 120 +| foreign,
+        excessive != 0 -> 140 +| excessive,
+        _ -> 0
+    }
+}

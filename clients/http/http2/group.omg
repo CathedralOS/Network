@@ -1,0 +1,235 @@
+// A preflighted, anonymous batch. One compression context for the
+// connection, independent response metadata and windows for each GET.
+use {network_http2}/frame.omg;
+use {network_http2}/envelope.omg;
+use {network_http2}/write.omg;
+use {network_url}/target.omg as url;
+use {omega}/language/core/collections/slice.omg;
+use control.omg;
+use request.omg;
+use response.omg;
+use events.omg;
+use credit.omg;
+
+public data Event = |events|::Event;
+public data Kind = |events|::Kind;
+public data Entry {
+    request: |request|::Request;
+    response: |response|::Response;
+    credit: |credit|::Window;
+    information: u64;
+    complete: bool8;
+}
+
+public data Group {
+    entries: [Entry; 8];
+    origin: [u8; 267];
+    length: u64;
+    count: u64;
+    submitted: u64;
+    completed: u64;
+    decoder: |response|::Decoder;
+    input: |envelope|::Envelope;
+    peer: |control|::Peer;
+    frames: u64;
+    started: bool8;
+    stopped: bool8;
+}
+
+// A rejected row poisons the plan so an overlooked failure cannot
+// cause a partial batch to contact the server.
+public machine add(
+    group: @mutable Group,
+    grant: @[u8],
+    address: @[u8],
+    limit: u64
+) -> bool8 {
+    let target: |url|::Target = |url|::prepare(address);
+    let size: u64 = target.origin_length;
+    let row: u64 = group.count;
+    let valid: bool8 = !group.started && !group.stopped && row < 8 && limit <= 16777216 && size > 0 && size <= 267 && |slice|::bytes_equal(
+        grant,
+        @target.origin[..size]
+    ) && (row == 0 || (group.length == size && |slice|::bytes_equal(grant, @group.origin[..size])));
+    let ready: bool8 = valid && row < 8 && |request|::prepare_for(@mutable group.entries[row].request, @target, "", 1 + row * 2) && |slice|::copy_bytes_range(
+        grant,
+        @mutable group.origin[..],
+        0,
+        0,
+        size
+    );
+    match ready && row < 8 {
+        true -> {
+            group.entries[row].response.limit = limit;
+            group.length = size;
+            group.count = row + 1;
+        },
+        false -> {
+            group.stopped = true;
+        }
+    };
+    ready
+}
+
+public machine begin(
+    group: @mutable Group,
+    output: @mutable [u8]
+) -> u64 {
+    let allowed: bool8 = !group.started && !group.stopped && group.count > 0 && group.count <= 8 && |write|::preface(output);
+    group.started = true;
+    group.stopped = !allowed;
+    group.peer.initial = 65535;
+    group.peer.connection = 65535;
+    group.peer.headers = 4294967295;
+    group.peer.concurrent = 4294967295;
+    transition allowed {
+        true -> 39,
+        false -> 0
+    }
+}
+
+// Send one pending HEADERS per turn. Drain these turns after SETTINGS
+// or a completed stream, until no more writes are available.
+public machine dispatch(
+    group: @mutable Group,
+    output: @mutable [u8]
+) -> Event {
+    let row: u64 = group.submitted;
+    let active: u64 = row -| group.completed;
+    let event: Event = match {
+        group.stopped || !group.started -> Event { kind: Kind::Invalid, .. },
+        !group.input.server.settings || row >= group.count || active >= group.peer.concurrent -> Event { kind: Kind::Progress, .. },
+        group.peer.draining || row >= 8 -> Event { kind: Kind::Reset, .. },
+        group.entries[row].request.charge > group.peer.headers -> Event { kind: Kind::Refused, .. },
+        _ -> {
+            let size: u64 = group.entries[row].request.size;
+            match |slice|::copy_bytes_range(@group.entries[row].request.bytes[..], output, 0, 0, size) {
+                false -> Event { kind: Kind::Limit, .. },
+                true -> {
+                    group.peer.submitted = true;
+                    group.submitted = row + 1;
+                    Event { kind: Kind::Progress, write: size, .. }
+                }
+            }
+        }
+    };
+    group.stopped = |events|::failed(event.kind);
+    event
+}
+
+machine largest(
+    group: @Group,
+    row: u64,
+    maximum: u64
+) -> u64
+    requires row <= 8
+    terminates by 8u64 - row
+{
+    let next: u64 = match row < 8 && !group.entries[row].complete && group.entries[row].credit.extra > maximum {
+        true -> group.entries[row].credit.extra,
+        false -> maximum
+    };
+    transition {
+        row >= group.submitted || row == 8 -> maximum,
+        _ -> largest(group, row + 1, next)
+    }
+}
+
+machine process(
+    group: @mutable Group,
+    output: @mutable [u8]
+) -> Event {
+    let frame: |frame|::Frame = group.input.frame;
+    let start: u64 = group.input.position;
+    let stop: u64 = group.input.stop;
+    let row: u64 = frame.stream >> 1;
+    let kind: u8 = frame.kind;
+    let global: bool8 = frame.stream == 0 || kind == |frame|::PRIORITY || kind > 9;
+    let invalid: Event = Event { kind: Kind::Invalid, .. };
+    let result: Event = match {
+        start > stop || stop > 16393 -> invalid,
+        global -> {
+            let event: Event = |control|::manage(@mutable group.peer, @frame, @group.input.bytes[start..stop], output);
+            match {
+                |events|::failed(event.kind) -> event,
+                group.peer.draining && (group.submitted < group.count || group.peer.last < (2 *| group.submitted) -| 1) -> Event { kind: Kind::Reset, .. },
+                _ -> event
+            }
+        },
+        (frame.stream & 1) == 0 || row >= 8 || row >= group.submitted -> invalid,
+        group.entries[row].complete -> {
+            match kind == |frame|::WINDOW_UPDATE || kind == |frame|::RST_STREAM {
+                true -> Event { kind: Kind::Progress, .. },
+                false -> invalid
+            }
+        },
+        kind == |frame|::RST_STREAM -> Event { kind: Kind::Reset, .. },
+        kind == |frame|::WINDOW_UPDATE -> |credit|::increment(@mutable group.peer, @mutable group.entries[row].credit, frame.value),
+        kind == |frame|::DATA -> {
+            mutable event: Event = |response|::body(@mutable group.entries[row].response, frame.size, frame.end_stream);
+            match !|events|::failed(event.kind) {
+                true -> |credit|::charge(@mutable group.peer, @mutable group.entries[row].credit, @frame, output, @mutable event),
+                false -> {}
+            };
+            event
+        },
+        kind == |frame|::HEADERS || kind == |frame|::CONTINUATION -> {
+            // The envelope rejects interleaving during CONTINUATION.
+            group.decoder.information = group.entries[row].information;
+            let event: Event = |response|::fragment(
+                @mutable group.decoder,
+                @mutable group.entries[row].response,
+                @group.input.bytes[start..stop],
+                frame.end_stream,
+                frame.end_headers
+            );
+            group.entries[row].information = group.decoder.information;
+            match frame.end_headers {
+                true -> {
+                    group.decoder.ending = false;
+                },
+                false -> {}
+            };
+            event
+        },
+        _ -> invalid
+    };
+    match result.complete && row < 8 && !|events|::failed(result.kind) {
+        true -> {
+            group.entries[row].complete = true;
+            group.completed = group.completed +| 1;
+            group.peer.extra = largest(group, 0, 0);
+        },
+        false -> {}
+    };
+    result
+}
+
+// Event.complete finishes this stream. The whole group is complete
+// only when completed == count. The wire stream ID remains in input.frame.
+public machine receive(
+    group: @mutable Group,
+    bytes: @[u8],
+    output: @mutable [u8]
+) -> Event {
+    mutable result: Event = match !group.started || group.stopped {
+        true -> Event { kind: Kind::Invalid, .. },
+        false -> {
+            let consumed: u64 = |envelope|::fill(@mutable group.input, bytes);
+            let status: u8 = group.input.frame.status;
+            mutable event: Event = match {
+                status == |frame|::SHORT -> Event { kind: Kind::Progress, .. },
+                status == |frame|::LIMIT || group.frames >= 65536 -> Event { kind: Kind::Limit, .. },
+                status != |frame|::OK -> Event { kind: Kind::Invalid, .. },
+                _ -> {
+                    group.frames = group.frames +| 1;
+                    process(group, output)
+                }
+            };
+            event.consumed = consumed;
+            event
+        }
+    };
+    group.stopped = group.completed == group.count || |events|::failed(result.kind);
+    result
+}
