@@ -166,3 +166,13 @@ the inspector. This figure excludes generation, the reader and all
 reference work. For an independent comparison, the filtered run
 selected 8,192 replies. Every decoded packet number and destination
 port matched TShark 4.4.19. Recheck on the intended system.
+
+## DNS answer evidence
+
+[`portable_join_evidence`](tests.omg) verifies all 13 field IDs on the
+[public record](../../analysis/joins/evidence.omg). Run
+`make -f tests/differential/Makefile joins` after `make inspect` to check
+[protobuf output](joins.mk) against JSON and the TShark reference.
+The test compares every DNS reference in the two capture formats,
+round-trips the binary report through protoc, checks partial reports
+and repeats a section 32 times to exercise output buffering and isolation.

@@ -50,6 +50,15 @@ responses arrive out of order. On replay, check `datagram` for UDP and
 [Unit tests](tests.omg) cover adjacent and split messages, hidden
 senders, out-of-order responses and all-or-nothing selection.
 
+## Replay one opening
+
+The [capture adapter](../../tools/inspect/views/joins/capture.omg)
+collects the packet numbers from a completed row. It keeps both reply
+lists, including expired and unpaired observations, and the handshake
+references. It uses the [same packet set](../tcp/links.omg) as TCP
+segment selection to deduplicate shared answers. See the
+[worked example](../../tools/inspect/guides/joins.md#save-the-referenced-packets).
+
 ## Follow a connection
 
 1. Number every record from 1 in capture order. Obtain its
@@ -87,6 +96,16 @@ from receipt up to, and excluding, receipt plus the minimum address and
 alias TTL. Zero or high-bit TTLs are expired. Missing or backward time
 stamps cannot supply a live candidate. A raw tick difference is available
 only for comparable clocks.
+
+## Export a reference
+
+Before releasing the answer table, follow a live or rejected reference
+to its retained reply. Pass the first TCP packet number, its original
+record, the reply and the reference reason to [`describe`](evidence.omg).
+The resulting `Evidence` owns 13 numbered fields. A zero query packet
+means unknown. Test `has_delay` and `comparable` separately before using
+the two durations. [Inspector output](../../tools/inspect/guides/protobuf.md#dns-and-tcp-openings)
+shows how to represent absence and zero independently.
 
 ## Bounds and checks
 
