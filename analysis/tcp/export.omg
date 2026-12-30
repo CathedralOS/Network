@@ -1,0 +1,156 @@
+// A strict complete-direction export policy. The first 8/9 of scratch holds
+// payload bytes. The suffix is a one-bit presence map. No rolling or eviction.
+use {network_tcp}/wire.omg as tcp;
+use {network_tcp}/serial.omg;
+
+public const COMPLETE: u8 = 1;
+public const START_MISSING: u8 = 2;
+public const END_MISSING: u8 = 3;
+public const GAP: u8 = 4;
+public const LIMIT: u8 = 5;
+public const INVALID: u8 = 6;
+public const RESET: u8 = 7;
+public const CONFLICT: u8 = 8;
+public const OUTSIDE: u8 = 9;
+
+public data Stream {
+    failure: u8;
+    anchored: bool8;
+    base: u32;
+    fin: bool8;
+    extent: u64;
+    covered: u64;
+    repeated: u64;
+    capacity: u64;
+}
+
+public machine capacity(
+    bytes: u64
+) -> u64 {
+    let n: u64 = (bytes / 9) * 8;
+    transition n > 0x7fffffff {
+        true -> 0x7fffffff,
+        false -> n
+    }
+}
+
+public machine status(
+    s: @Stream
+) -> u8 {
+    transition {
+        s.failure != 0 -> s.failure,
+        !s.anchored -> START_MISSING,
+        !s.fin -> END_MISSING,
+        s.extent != s.covered -> GAP,
+        _ -> COMPLETE
+    }
+}
+
+// Supply the same initially zeroed scratch and a captured TCP segment
+// for each observation. A truncated segment may later be repaired by
+// retransmission. Never use the output prefix until status is COMPLETE
+// after observing the entire capture.
+public machine observe(
+    s: @mutable Stream,
+    scratch: @mutable [u8],
+    segment: @[u8],
+    declared: u64
+) {
+    let t: |tcp|::View = |tcp|::decode(segment);
+    let n: u64 = t.header_length;
+    let syn: bool8 = (t.flags & |tcp|::SYN) != 0;
+    let fin: bool8 = (t.flags & |tcp|::FIN) != 0;
+    let limit: u64 = capacity(scratch.length);
+    match {
+        s.failure != 0 -> {},
+        t.status != |tcp|::OK || declared < segment.length || declared > 65535 || n > segment.length || (syn && fin) -> {
+            s.failure = INVALID;
+        },
+        (t.flags & |tcp|::RST) != 0 -> {
+            s.failure = RESET;
+        },
+        !s.anchored && !syn -> {
+            s.failure = START_MISSING;
+        },
+        s.anchored && s.capacity != limit -> {
+            s.failure = INVALID;
+        },
+        n == declared && !syn && !fin -> {},
+        _ -> {
+            let start: u32 = match syn {
+                true -> t.sequence +% 1,
+                false -> t.sequence
+            };
+            match !s.anchored {
+                true -> {
+                    s.anchored = true;
+                    s.base = start;
+                    s.capacity = limit;
+                },
+                false -> {}
+            };
+            let offset: u64 = |serial|::distance(s.base, start) as u64;
+            let end: u64 = offset +| (declared - n);
+            match {
+                offset >= 0x80000000 || (syn && offset != 0) -> {
+                    s.failure = OUTSIDE;
+                },
+                end > limit -> {
+                    s.failure = LIMIT;
+                },
+                (s.fin && end > s.extent) || (fin && (end < s.extent || (s.fin && end != s.extent))) -> {
+                    s.failure = CONFLICT;
+                },
+                _ -> {
+                    s.fin = s.fin || fin;
+                    match end > s.extent {
+                        true -> {
+                            s.extent = end;
+                        },
+                        false -> {}
+                    };
+                    insert(s, scratch, @segment[n..], offset, 0);
+                }
+            };
+        }
+    };
+}
+
+machine insert(
+    s: @mutable Stream,
+    scratch: @mutable [u8],
+    payload: @[u8],
+    offset: u64,
+    i: u64
+)
+    terminates by payload.length -| i
+{
+    let at: u64 = offset +| i;
+    let index: u64 = s.capacity +| (at / 8);
+    match {
+        i >= payload.length -> {},
+        at >= s.capacity || at >= scratch.length || index >= scratch.length -> {
+            s.failure = LIMIT;
+        },
+        _ -> {
+            let mask: u8 = 1u8 << ((at % 8) as u8);
+            match {
+                (scratch[index] & mask) == 0 -> {
+                    scratch[index] = scratch[index] | mask;
+                    scratch[at] = payload[i];
+                    s.covered = s.covered +| 1;
+                },
+                scratch[at] == payload[i] -> {
+                    s.repeated = s.repeated +| 1;
+                },
+                _ -> {
+                    s.failure = CONFLICT;
+                }
+            };
+        }
+    };
+    transition {
+        i >= payload.length || s.failure != 0 -> {},
+        _ -> insert(s, scratch, payload, offset, i + 1)
+    }
+}

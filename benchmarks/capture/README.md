@@ -41,3 +41,11 @@ These single runs check bounded ingestion with one matched frame.
 The output formats, built-in dissectors and startup costs differ.
 Wall times on shared infrastructure varied even between the two formats.
 Use repeated runs on an idle machine for performance comparisons.
+
+The **check** target also streams a SYN followed by 32 synthetic TCP
+segments in decreasing sequence order through `--follow 1 --raw-a`.
+Each segment contains 32 KiB of one repeated byte. The sequence wraps
+through zero and FIN arrives before the gaps close. An independent
+comparison checks every byte of the resulting 1 MiB export. A second
+case exceeds the limit by one segment and requires status 4 with empty
+standard output.

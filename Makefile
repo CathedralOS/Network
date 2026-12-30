@@ -47,6 +47,13 @@ inspect:
 	! grep -Fq '"hex"' build/provenance.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl
 	cmp tools/inspect/follow.jsonl build/follow.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/export.pcap --follow 1 --raw-a </dev/null >build/export-a.bin
+	printf '\000\377AB\n' | cmp - build/export-a.bin
+	timeout 10 build/inspect/inspect tools/inspect/export.pcap --follow 1 --raw-b </dev/null >build/export-b.bin
+	printf R | cmp - build/export-b.bin
+	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --raw-a </dev/null >build/refused.bin 2>/dev/null ; test $$? = 9
+	test ! -s build/refused.bin
+	timeout 10 build/inspect/inspect tools/inspect/export.pcap --follow 1 --raw-a --hex </dev/null >/dev/null 2>/dev/null ; test $$? = 2
 	timeout 10 build/inspect/inspect tools/inspect/application.pcap --follow 1 --http </dev/null >build/http-stream.jsonl
 	grep -Fq '"method":"GET"' build/http-stream.jsonl
 	grep -Fq '"opcode":1,"masked":true' build/http-stream.jsonl
