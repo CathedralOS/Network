@@ -303,3 +303,11 @@ Options. All outer checksums are valid. Compare the complete port,
 UDP length, TCP sequence and echo sequence projections with TShark,
 plus address, port and identifier selection. The inspector must report
 zero TCP or UDP conversations from these four errors.
+
+## Membership expressions
+
+Two typed queries over [mixed.pcap](mixed.pcap) compare with TShark on
+port sets, frame number ranges, boolean precedence, negation and IP prefix
+sets. The first selects rows 3, 11 and 14. The second selects rows 3–8.
+A third check uses the stacked VLAN packet's TCIs, 25389 and 41248, and
+requires that the intervening range 26000–41000 match neither occurrence.

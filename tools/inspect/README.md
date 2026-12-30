@@ -649,3 +649,16 @@ when `frame.status=ok` and `icmp.quote.status=short`. A bare
 `frame.status`. Address literals and prefixes are available on
 `icmp.quote.ipv4.src`, `icmp.quote.ipv4.dst`, `icmp.quote.ipv6.src`
 and `icmp.quote.ipv6.dst`.
+
+## Combining typed filters
+
+`--filters` lists `in` for fields that accept sets. Use lowercase
+`not`, `and`, `or` or their symbolic equivalents. Group terms with
+parentheses. [Typed membership](../../analysis/query/README.md#combining-filters-and-testing-membership)
+supports single values, CIDRs and inclusive ranges. A range matches one
+field occurrence, including on repeated fields and endpoint aliases.
+
+```sh
+build/inspect/inspect tests/differential/mixed.pcap --tsv udp.src_port,tcp.src_port --where '(udp.port in {53,67..70} or tcp.port in {80,443,51200..51300}) and not frame.number in {1..2,10}'
+build/inspect/inspect tests/differential/mixed.pcap --where 'frame.number in {1,3..8} and (ipv4.src in {192.0.2.0/24,198.51.100.0/24} or ipv6.src in {2001:db8::/32,::1})'
+```

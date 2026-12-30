@@ -200,3 +200,12 @@ compare:
 	timeout 10 $(INSPECT) $(SRC)/icmp-quotes.pcap --where '(icmp.quote.ipv4.dst=198.51.100.0/24 && icmp.quote.tcp.dst_port=443) || (icmp.quote.ipv6.dst=2001:db8::53 && icmp.quote.udp.dst_port=443) || icmp.quote.echo.identifier=0x1234' | jq -r .packet | diff -u $(D)/quoted-addresses.reference -
 	test "$$(wc -l <$(D)/quoted-addresses.reference)" = 3
 	timeout 10 $(INSPECT) $(SRC)/icmp-quotes.pcap --conversations | jq -es 'length==1 and .[0].conversations==0 and .[0].skipped_packets==4'
+	timeout 10 $(TSHARK) -n -r $(D)/mixed.pcap -Y '(udp.port in {53,67..70} or tcp.port in {80,443,51200..51300}) and not frame.number in {1..2,10}' -T fields -e frame.number -e udp.srcport -e tcp.srcport >$(D)/membership.reference
+	timeout 10 $(INSPECT) $(D)/mixed.pcap --tsv udp.src_port,tcp.src_port --where '(udp.port in {53,67..70} or tcp.port in {80,443,51200..51300}) and not frame.number in {1..2,10}' >$(D)/membership.actual
+	tail -n +2 $(D)/membership.actual | diff -u $(D)/membership.reference -
+	test "$$(wc -l <$(D)/membership.reference)" = 3
+	timeout 10 $(TSHARK) -n -r $(D)/mixed.pcap -Y 'frame.number in {1,3..8} and (ip.src in {192.0.2.0/24,198.51.100.0/24} or ipv6.src in {2001:db8::/32,::1})' -T fields -e frame.number >$(D)/prefixes.reference
+	timeout 10 $(INSPECT) $(D)/mixed.pcap --where 'frame.number in {1,3..8} and (ipv4.src in {192.0.2.0/24,198.51.100.0/24} or ipv6.src in {2001:db8::/32,::1})' | jq -r .packet | diff -u $(D)/prefixes.reference -
+	test "$$(wc -l <$(D)/prefixes.reference)" = 6
+	timeout 10 $(INSPECT) $(D)/mixed.pcap --where 'vlan.tci in {26000..41000}' >$(D)/vlan-between
+	test ! -s $(D)/vlan-between
