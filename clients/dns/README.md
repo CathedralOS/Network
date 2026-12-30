@@ -23,3 +23,52 @@ source ports. DNS here provides no authentication or recursive resolution.
 
 [Example](../../examples/loopback/lookup.omg) uses fixed test inputs, a
 reserved domain and a documentation address over ephemeral loopback sockets.
+
+## Address-set stub resolver
+
+[resolver.omg](resolver.omg) offers a separate `Lookup` for A and AAAA
+RRsets, with [cache.omg](cache.omg) as caller-owned state. The caller
+supplies monotonic seconds, fresh IDs, transport, peer authentication and
+cancellation. No network or wall-clock service is reachable from this code.
+
+1. Call `begin` with an idle or terminal lookup, cache, hostname, record type,
+   `Policy` and current time. The policy requires a nonzero peer key, one
+   to three attempts per name and transport, and a positive timeout in
+   seconds. Grant TCP fallback explicitly. A cache hit returns immediately
+   in `Complete`. Otherwise the phase becomes `Ready`.
+2. In `Ready`, inspect `tcp` and `result.canonical` to enforce any
+   additional contact and alias policy. Call `prepare` with a fresh ID and
+   an output buffer (273 bytes suffices). A nonzero length reserves this
+   send and advances `generation`. Send exactly that prefix on the selected
+   transport to the authorized peer. TCP output includes the length prefix.
+   Keep partial writes pending. Call `sent` once after the entire write or
+   a terminal send failure.
+3. In `Waiting`, call `receive` with the saved generation, verified peer key,
+   actual transport and bytes. A TCP input must be one complete framed
+   message. Split reads and pipelines with [stream.omg](../../protocols/dns/stream.omg).
+   A UDP reply with matching TC can request a fresh TCP transaction on the
+   same peer. Follow-up aliases use that same peer too. This resolver never
+   follows a referral to a new server.
+4. Call `expire` at the absolute `deadline` in either `Sending` or
+   `Waiting`. The deadline wins ties. Check `phase` after each event,
+   even if the event returned false. Timeout, send failure or a matching
+   server error can return to `Ready`. The caller schedules each retry.
+   `cancel` accepts the current generation in any active phase. Stale
+   completions cannot affect a later attempt.
+5. Only `Complete` makes the result available. Check its status for
+   `OK`, `NXDOMAIN` or `NO_DATA`. `Failed`, `Cancelled` and `TimedOut`
+   are terminal. The resolver bounds the entire path to eight CNAME hops,
+   detects cycles across replies and ages earlier alias TTLs while waiting.
+
+Cache keys include the peer key, name and type. Use a new peer key or clear
+the cache when policy, authority or peer identity changes. Eight entries
+use round-robin replacement. Positive answers and covering-SOA negatives
+expire at the exact TTL boundary. Zero TTL, transport failures and unverified
+negative lifetimes cannot create reusable entries. Negative responses are
+scoped by type even for NXDOMAIN. Do not share this cache across trust
+domains. DNS data has no cryptographic authentication here.
+
+The 54-ID budget covers the original name and eight aliases, up to three
+attempts and two transports. The resolver rejects ID reuse within a lookup.
+The host must also guard against delayed duplicates across lookups and use
+unpredictable production IDs and source ports.
