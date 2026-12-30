@@ -227,6 +227,8 @@ let status: u8 = blocks? |browser|::cached_page(@mutable app, mode, route, parti
   A repeated Content-Type must match the stored value byte for byte.
   An inconsistent conditional response discards the candidate before
   the next visit. No cookie or HSTS changes from that response apply.
+  A cacheable 200 replacement can be reused. The browser removes only
+  its own matching condition before storing the request metadata.
   See [the nginx checks](../../tests/pinned_pool/cache.omg).
 
 ## Navigate between approved origins
@@ -481,7 +483,7 @@ ambient proxy exclusion, a certificate for the address alone, an
 untrusted CA and rejection of a cross-origin redirect. The paired-origin
 cases also check delivery on the final connection, child refusal, trust
 and partition changes, cancellation and redirect exhaustion. The trace
-requires 48 TCP contacts and matching closes.
+requires 52 TCP contacts and matching closes.
 
 ## Independent same-origin resources
 
