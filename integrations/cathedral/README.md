@@ -256,6 +256,12 @@ Server identity matching provides no cryptographic authentication.
    and a randomized 0–1000 ms initial probe delay. Keep answering ARP
    for an installed address. Do not answer during probes. An assignment
    that reaches renewal before admission is abandoned.
+   For a directly attached DHCP peer, `lease.answer_server` can
+   replace an eligible request in place with a 42-byte reply. Supply
+   the observed scope, current generation and time. Refusal leaves the
+   input intact. A rebind retires the previous peer. The provider still
+   owns authorization, rate limiting and transmit completion. See the
+   [Linux neighbor eviction test](../../examples/sharing/tap.md).
 3. Call `bootstrap.prepare` with the embedded client and
    `owner.server` and report successful or failed sends to
    `client.sent` as for initial acquisition. Also call `bootstrap.probe`

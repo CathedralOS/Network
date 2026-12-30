@@ -200,7 +200,7 @@ replay:
 	    test "$$status" = "$$3"
 	    if test "$$status" != 0; then test ! -s "$$prefix-$$2.body"; fi
 	}
-	for mode in allowed cancelled disconnected stream pressure ambiguous; do
+	for mode in allowed cancelled disconnected stream pressure ambiguous tap-stream tap-pressure; do
 	    capture="examples/sharing/$$mode.pcap"
 	    prefix="build/sharing-$$mode"
 	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.flags.syn == 1 && tcp.dst_port == 18181' </dev/null >"$$prefix.syn"
@@ -211,13 +211,13 @@ replay:
 	    zero=$$(sed -nE 's/.*"packet":([0-9]+),"from":"a".*"effective_window":0,.*"zero_window":true,.*/\1/p' "$$prefix.jsonl" | head -1)
 	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.flags.reset == 1' </dev/null >"$$prefix.rst"
 	    case "$$mode" in
-	        pressure|ambiguous)
+	        pressure|ambiguous|tap-pressure)
 	            object "$$fast" fast 9
 	            test "$$(wc -l <"$$prefix.rst")" = 2
 	            stopped=$$(awk '$$2 == 41812 {print $$1}' "$$prefix.rst");;
 	        *)
 	            object "$$fast" fast 0
-	            if test "$$mode" = stream; then
+	            if test "$$mode" = stream || test "$$mode" = tap-stream; then
 	                {
 	                    printf 'id: first\nevent: progress\ndata: started\n\n:'
 	                    printf 'pulse%.0s' {1..29}
@@ -233,7 +233,23 @@ replay:
 	            else test "$$(wc -l <"$$prefix.rst")" = 1
 	            fi;;
 	    esac
-	    test "$$zero" -lt "$$stopped"
+	    case "$$mode" in
+	        tap-*)
+	            timeout 10 "$$inspect" "$$capture" --tsv dhcp.message_type --where dhcp </dev/null >"$$prefix.dhcp"
+	            printf '1\n2\n3\n5\n' | cmp - <(tail -n +2 "$$prefix.dhcp" | cut -f2)
+	            timeout 10 "$$inspect" "$$capture" --tsv dns.id,dns.answer.a --where dns </dev/null >"$$prefix.dns"
+	            if test "$$mode" = tap-pressure; then expected=3; else expected=2; fi
+	            awk -v records="$$expected" 'NR == 2 {id=$$2} NR > 1 && $$2 != id {bad=1} $$3 == 167772674 {responses++} END {exit bad || NR!=records+1 || responses!=1 || $$3!=167772674}' "$$prefix.dns"
+	            timeout 10 "$$inspect" "$$capture" --tsv arp.operation,arp.sender_ip,arp.target_ip --where arp </dev/null >"$$prefix.arp"
+	            awk -v slow="$$slow" -v stop="$$stopped" '
+	                $$2==1 && $$3==0 && $$4==167772687 {probes++}
+	                $$2==1 && $$3==167772674 && $$4==167772687 {request=$$1}
+	                $$2==2 && $$3==167772687 && $$4==167772674 && request>slow && $$1>request && $$1<stop {refreshed=1}
+	                END {exit probes!=3 || !refreshed}' "$$prefix.arp"
+	            timeout 10 "$$inspect" "$$capture" --tsv tcp.window --where 'tcp.src_port == 41811' </dev/null >"$$prefix.window"
+	            awk -v stop="$$stopped" 'NR>1 && $$2<536 && $$1<stop {small=1} END {exit !small}' "$$prefix.window";;
+	        *) test "$$zero" -lt "$$stopped";;
+	    esac
 	    if test "$$mode" = cancelled || test "$$mode" = disconnected; then
 	        object "$$slow" slow 9
 	        if grep -Fq '"window_update":true' "$$prefix.jsonl"; then exit 1; fi
@@ -241,6 +257,7 @@ replay:
 	        object "$$slow" slow 0
 	        printf 's%.0s' {1..8192} | cmp - "$$prefix-slow.body"
 	        opened=$$(sed -nE 's/.*"packet":([0-9]+),"from":"a".*"effective_window":[1-9][0-9]*,.*"window_update":true,.*/\1/p' "$$prefix.jsonl" | head -1)
+	        test "$$zero" -lt "$$opened"
 	        test "$$stopped" -lt "$$opened"
 	    fi
 	done
