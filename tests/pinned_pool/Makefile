@@ -11,7 +11,7 @@ check:
 	  trap cleanup EXIT; cp tests/pinned_pool/{peer.conf,expected.txt} "$$d"; cd "$$d"; \
 	  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=TestRoot -addext basicConstraints=critical,CA:true -keyout ca.key -out ca.pem; \
 	  for name in app numeric; do \
-	    identity="DNS:app.fixture.test,DNS:xn--bcher-kva.app.fixture.test"; if [[ $$name == numeric ]]; then identity=IP:127.0.0.2; fi; \
+	    identity="DNS:app.fixture.test,DNS:next.fixture.test,DNS:xn--bcher-kva.app.fixture.test"; if [[ $$name == numeric ]]; then identity=IP:127.0.0.2; fi; \
 	    printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth\n' "$$identity" >san; \
 	    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=fixture.test -keyout "$$name.key" -out leaf.csr; \
 	    openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -days 1 -extfile san -out "$$name.pem"; \
@@ -25,8 +25,8 @@ check:
 trace: TRACE = strace -f -qq -e trace=connect,close,sendto,sendmsg,sendmmsg -o ../connect.log
 trace: check
 	! grep -E 'send(to|msg|mmsg)\(.*sa_family=AF_INET' build/pinned_pool/connect.log
-	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/pinned_pool/connect.log)" = 20
-	test "$$(grep -c 'sin_port=htons(30771).*inet_addr("127.0.0.2")' build/pinned_pool/connect.log)" = 18
+	test "$$(grep -c 'connect(.*sa_family=AF_INET' build/pinned_pool/connect.log)" = 33
+	test "$$(grep -c 'sin_port=htons(30771).*inet_addr("127.0.0.2")' build/pinned_pool/connect.log)" = 28
 	test "$$(grep -c 'sin_port=htons(30773).*inet_addr("127.0.0.2")' build/pinned_pool/connect.log)" = 1
-	test "$$(grep -c 'sin6_port=htons(30772).*inet_pton(AF_INET6, "::1"' build/pinned_pool/connect.log)" = 1
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 20) }' build/pinned_pool/connect.log
+	test "$$(grep -c 'sin6_port=htons(30772).*inet_pton(AF_INET6, "::1"' build/pinned_pool/connect.log)" = 4
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 33) }' build/pinned_pool/connect.log
