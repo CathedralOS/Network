@@ -118,7 +118,7 @@ one packet have distinct fields, and their filters run independently.
 Text predicates are available for fields such as `mqtt.topic`,
 `tls.handshake.extensions_server_name` and `web.response.request_path`.
 A linked response predicate retains up to 128 outstanding requests
-across HTTP versions. Missing history increments `omitted_responses`
+per [decoder group](busy.md) across HTTP versions. Missing history increments `omitted_responses`
 and returns exit 4, including for a negated predicate. The JSON report
 omits application strings and payloads. Timing, message sizes and
 selection itself can still reveal activity. Use `--decode NAME PORT`
@@ -239,7 +239,7 @@ frame rows each count as one event.
 
 `websocket2_resets`, `websocket2_invalid` and `websocket2_limits` track
 HTTP/2 tunnel outcomes separately from TCP sender outcomes. The shared
-pool holds 128 active HTTP/2 tunnels. Exhaustion sets `exhausted=1`
+pool holds 128 active HTTP/2 tunnels per [decoder group](busy.md). Exhaustion sets `exhausted=1`
 and returns exit 4. For a single service use `--decode websocket2 PORT`
 to see the full breakdown by outcome.
 
@@ -346,8 +346,9 @@ also reports ambiguous ports, missing or reversed times, untracked
 traffic, short QUIC headers and TCP sender outcomes. The default 4,096-flow
 table includes unrelated traffic to preserve numbering. Use
 [`--flows N`](events.md#inspect-services-in-busy-captures) before `--where`
-to track more ranks while retaining 4,096 shared decoder slots. Decoder
-tables use zeroed virtual memory and belong only to this invocation.
+to track more ranks while retaining 4,096 shared decoder slots. Add
+[`--decoders N`](busy.md) before `--flows` to retain more active
+service conversations. Decoder tables use zeroed virtual memory and belong only to this invocation.
 Pressure returns exit 4 with `exhausted=1` in the summary when available.
 Earlier rows can already have reached stdout. Check the exit code
 and the terminal counts before relying on completeness.

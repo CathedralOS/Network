@@ -590,6 +590,17 @@ A duplicate consumes no slot. A prefix with new data adds only the
 new suffix. Each slot uses absolute offsets in that sender's payload
 sequence to distinguish wraps.
 
+For many short TCP conversations, use `recent.observe_prefix(prefix,
+window, stores, sender, segment, payload)` for every segment in a
+direction. Supply a zeroed `recent.Prefix` and a separate zeroed
+`recent.Window` for each sender. Keep them paired for the whole scan
+and use `prefix.order` as the current frontier. A short sender stores
+its first 256 contiguous bytes in the prefix. The first noncontiguous
+payload or a longer stream moves that prefix to the full ring before
+checking the segment. The shared store receives each accepted span
+once. Separate arrays let a hosted adapter defer touching full-window
+pages for short senders.
+
 A repeated prefix can span multiple slots. Every byte must match.
 If an older part is missing and the visible part agrees, the result is
 `Unknown`. A changed byte in the visible tail still yields `Conflict`

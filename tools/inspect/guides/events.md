@@ -60,8 +60,9 @@ service timelines and [whole-flow export](captures.md#save-whole-flows-matching-
 Other application capture exports, direct web objects, DNS fallback,
 QUIC attempt lists and single-flow replay keep separate limits.
 
-When you enlarge the index, up to 4,096 matching conversations receive
-decoder storage, in first-seen order **before** filtering. The timeline
+By default up to 4,096 matching conversations receive decoder storage
+in first-seen order **before** filtering. Use [`--decoders N`](busy.md)
+for up to 65,536 service conversations. The timeline
 shares these slots across its bindings. Slots remain assigned through EOF.
 Independent protocol budgets still apply. The JSON summary for a custom
 size reports `flow_capacity`, `decoder_capacity`, the number of eligible
@@ -86,8 +87,8 @@ and `overlap=0`.
 
 Capture-order TCP application decoders remember the latest 4,096
 contiguous payload bytes per sender. A [shared history](../../../analysis/streams/recent_segments.omg)
-also holds the 32 most recent newly accepted payloads across senders,
-up to 65,535 bytes each. This covers larger segments such as those
+also holds the 32 most recent newly accepted payloads per
+[decoder group](busy.md), up to 65,535 bytes each. This covers larger segments such as those
 observed on loopback. When all bytes match, a full repeat produces no
 extra event. A repeated prefix followed by new bytes
 contributes only the suffix. The final event still points to the
@@ -310,7 +311,7 @@ response both carry the request fields. Status 101 ends HTTP pairing.
 
 Only predicates or TSV columns that mention these response fields
 reserve additional storage during capture-order scans. Up to 128
-outstanding requests across all conversations share about 2 MiB.
+outstanding requests per [decoder group](busy.md) share about 2 MiB.
 Each slot retains only the requested values. A final response, server
 FIN or terminal response error releases it. File-backed `--large`
 replay reads the linked request from its verified spans instead.
