@@ -1,0 +1,157 @@
+// Fixed-size histogram for response durations across capture clocks.
+// Group by two leading decimal digits from 10^-15 through 10^19 seconds.
+// Zero and positive durations below one femtosecond each have a bucket.
+// Retain observed bounds and packet evidence even in the smallest bucket.
+use {network_pcapng}/order.omg as clock;
+use {network_pcap}/record.omg as rec;
+
+const PER_DECADE: u64 = 90;
+const FIRST_PAIR: u64 = 2;
+const ONE_SECOND: u64 = FIRST_PAIR + 15 * PER_DECADE;
+const TEN_SECONDS: u64 = ONE_SECOND + PER_DECADE;
+public const BUCKETS: u64 = FIRST_PAIR + 35 * PER_DECADE;
+
+public data Sample [copy] {
+    packet: u64;
+    ticks: u64;
+    resolution: u64;
+}
+
+public data Bucket [copy] {
+    count: u64;
+    low: Sample;
+    high: Sample;
+}
+
+public data Distribution {
+    buckets: [Bucket; 3152];
+    samples: u64;
+    occupied: u64;
+    missing: u64;
+    saturated: bool8;
+}
+
+public data Bounds [copy] {
+    rank: u64;
+    low: Sample;
+    high: Sample;
+}
+
+public machine duration(
+    sample: Sample
+) -> |clock|::Instant {
+    |clock|::instant(|rec|::Record { has_time: sample.packet != 0, resolution: sample.resolution, timestamp: sample.ticks,.. })
+}
+
+machine locate(
+    interval: @|clock|::Instant,
+    ticks: u64
+) -> u64 {
+    let seconds: u128 = interval.biased_seconds -% 0x8000000000000000;
+    // The first clock chunk holds 16 fractional digits. For 1–9 seconds
+    // take the second significant digit from its tenths position.
+    let fraction: u64 = interval.fraction[0];
+    transition {
+        ticks == 0 -> 0,
+        seconds == 0 && fraction < 10 -> 1,
+        seconds == 0 -> leading(fraction as u128, FIRST_PAIR, 16),
+        seconds < 10 -> ONE_SECOND +| ((seconds as u64) *| 10) +| (fraction / 1000000000000000) -| 10,
+        _ -> leading(seconds, TEN_SECONDS, 20)
+    }
+}
+
+machine leading(
+    value: u128,
+    base: u64,
+    remaining: u64
+) -> u64
+    terminates by remaining
+{
+    transition {
+        value < 100 -> base +| (value as u64) -| 10,
+        remaining == 0 -> BUCKETS,
+        _ -> leading(value / 10, base +| PER_DECADE, remaining - 1)
+    }
+}
+
+// A zero packet or invalid clock identifies a response with no usable
+// duration. Zero elapsed ticks on a valid packet are a real measurement.
+public machine add(
+    distribution: @mutable Distribution,
+    sample: Sample
+) {
+    let interval: |clock|::Instant = duration(sample);
+    let bucket_index: u64 = locate(@interval, sample.ticks);
+    let overflow: bool8 = match {
+        !interval.valid -> {
+            let full: bool8 = distribution.missing == 0xffffffffffffffff;
+            distribution.missing = distribution.missing +| 1;
+            full
+        },
+        distribution.samples == 0xffffffffffffffff || bucket_index >= BUCKETS -> true,
+        _ -> {
+            let bucket: Bucket = distribution.buckets[bucket_index];
+            let low: |clock|::Instant = duration(bucket.low);
+            let high: |clock|::Instant = duration(bucket.high);
+            match bucket.count == 0 {
+                true -> {
+                    distribution.occupied = distribution.occupied +| 1;
+                },
+                false -> {}
+            };
+            match bucket.count == 0 || |clock|::earlier(@interval, @low) {
+                true -> {
+                    distribution.buckets[bucket_index].low = sample;
+                },
+                false -> {}
+            };
+            match bucket.count == 0 || |clock|::earlier(@high, @interval) {
+                true -> {
+                    distribution.buckets[bucket_index].high = sample;
+                },
+                false -> {}
+            };
+            distribution.buckets[bucket_index].count = bucket.count +| 1;
+            distribution.samples = distribution.samples +| 1;
+            false
+        }
+    };
+    distribution.saturated = distribution.saturated || overflow;
+}
+
+// Nearest rank, rounded up without multiplying the full count by 100.
+// The endpoints of each bucket are exact. Interior ranks lie between
+// its two observed endpoints. A zero rank indicates no usable result.
+public machine percentile(
+    distribution: @Distribution,
+    percent: u64
+) -> Bounds {
+    let samples: u64 = distribution.samples;
+    let rank: u64 = ((samples / 100) *| percent) +| ((((samples % 100) *| percent) +| 99) / 100);
+    transition {
+        distribution.saturated || samples == 0 || percent == 0 || percent > 100 -> Bounds { .. },
+        _ -> find(distribution, rank, 0, 0)
+    }
+}
+
+machine find(
+    distribution: @Distribution,
+    rank: u64,
+    previous: u64,
+    bucket_index: u64
+) -> Bounds
+    terminates by BUCKETS -| bucket_index
+{
+    let bucket: Bucket = match bucket_index < BUCKETS {
+        true -> distribution.buckets[bucket_index],
+        false -> Bucket { .. }
+    };
+    let cumulative: u64 = previous +| bucket.count;
+    transition {
+        bucket_index >= BUCKETS -> Bounds { .. },
+        rank > cumulative -> find(distribution, rank, cumulative, bucket_index + 1),
+        rank == previous +| 1 -> Bounds { rank: rank, low: bucket.low, high: bucket.low },
+        rank == cumulative -> Bounds { rank: rank, low: bucket.high, high: bucket.high },
+        _ -> Bounds { rank: rank, low: bucket.low, high: bucket.high }
+    }
+}

@@ -289,6 +289,7 @@ long-http: programs
 	$(GENERATE) H </dev/null >build/pipeline.pcap
 	$(INSPECT) build/pipeline.pcap --follow 1 --large --decode http --tsv http.host,http.request.uri.path,http.request.method,http.body_length,http.response.code,http.response.request_method,http.request_in,http.request_number | tail -n+2 | cmp - <(printf '3\ta.test\t/length\tHEAD\t0\t\t\t\t1\n3\tb.test\t/store\tPUT\t2\t\t\t\t2\n4\t\t\t\t0\t103\tHEAD\t3\t1\n4\t\t\t\t0\t200\tHEAD\t3\t1\n6\t\t\t\t5\t201\tPUT\t3\t2\n')
 	$(INSPECT) build/pipeline.pcap --follow 1 --large --decode http --values tcp.stream | jq -es '.[0].rows==5 and .[0].packets==3 and .[0].last_packet==6 and .[2].requests==2 and .[2].responses==3'
+	ulimit -s 4096; $(INSPECT) build/pipeline.pcap --follow 1 --large --decode http --latency | jq -es 'length==4 and .[2].samples==2 and .[2].excluded==3 and .[3].responses==3'
 	$(INSPECT) build/pipeline.pcap --follow 1 --large --decode http --where 'http.host=b.test && http.request.uri.path=/store' | jq -es 'length==2 and .[0]["http.request.method"]=="PUT" and (tostring|contains("secret")|not) and (.[0]|has("http.host")|not)'
 	ulimit -s 3072; $(INSPECT) build/bulk-http.pcap --follow 1 --large --objects | jq -es \
 	  'map([.number,.status,.length,.parts,.chunked])==[[1,200,2097152,1,false],[2,200,2097157,2,true]]'

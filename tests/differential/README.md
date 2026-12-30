@@ -534,6 +534,22 @@ only this exchange on loopback. Run `gtlsclient --exit-on-all-streams-close
 IDs, sizes and packet grouping can change. Regenerate the independent
 observations and verify offsets before updating the fixture.
 
+## Latency distributions
+
+[latency.mk](latency.mk) checks the HTTP and DNS over TCP distributions
+against TShark's elapsed seconds. It also repeats the HTTP object
+capture with 32 distinct response times from 10,000 to 10,031 µs.
+All fall into one histogram bucket. The test compares the endpoints
+and verifies that the actual p50, p95 and p99 from sorted TShark
+measurements lie in the reported bounds. Missing evidence, regressed
+clocks, ambiguous matches, empty filters and replay use the same paths.
+The [long HTTP benchmark](../benchmarks/capture/README.md) checks that
+an interim reply cannot contribute an extra latency sample.
+
+```sh
+make -f tests/differential/Makefile latency
+```
+
 ## Exact time selection
 
 [Clock checks](clock.mk) compare TShark's selected frame numbers and

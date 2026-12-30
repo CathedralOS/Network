@@ -1,10 +1,14 @@
 # From TCP segments to queryable events
 
 For `inspect FILE --decode NAME PORT`, start at `decode` in
-[main.omg](../../main.omg). [observed.omg](../../../../analysis/query/observed.omg)
+[selection_options.omg](../../command/selection_options.omg). [observed.omg](../../../../analysis/query/observed.omg)
 resolves `NAME`. [events.omg](../events.omg) checks that filters and selected
 columns apply to this protocol. Its `dispatch` binds one
 [Profile](profile.omg) and its storage for the duration of the scan.
+The shared conversation and reporting state lives in a zeroed page
+allocation. The reader releases it after reporting or any read error.
+For `--latency`, [latency.omg](latency.omg) selects final response
+events after filtering and renders the [distribution](../../../../analysis/statistics/latency.omg).
 
 For `--follow FIRST --large --decode NAME`, the
 [capture reader](../large/sources.omg) first proves TCP coverage and

@@ -1,5 +1,31 @@
 # Streaming capture statistics
 
+## Response latency
+
+Use [latency.omg](latency.omg) to combine paired durations measured
+on different capture clocks. Start with a zeroed `Distribution`. Call
+`add` once per final response with a `Sample` containing the response
+packet number, elapsed ticks and the interface's PCAPNG resolution byte.
+Use packet zero for missing timing. A positive packet and zero ticks
+is a real observation. Pairing requests and checking clock regressions
+belong to the caller.
+
+The 3,152 fixed buckets cover the full unsigned tick range. There is a
+bucket for zero, a bucket for positive durations below one femtosecond
+and 90 buckets per decimal order from 10⁻¹⁵ through 10¹⁹ seconds. They
+group the two leading decimal digits, so 10.0 ms and 10.9 ms share a
+bucket and 11.0 ms starts the next one. Each occupied bucket stores
+its count and the exact observed extrema, including their source packet
+numbers. [Clock ordering](../capture/pcapng/order.omg) compares decimal
+and binary fractions without converting them to floating point.
+
+`percentile(distribution, percent)` takes a whole percentile from 1 to
+100. It rounds the rank upward. If the rank is the first or last in its
+bucket the answer is exact. An interior rank lies between its bucket's
+observed extrema. A zero rank means an invalid request, no samples or
+counter saturation. See the [clock and rank tests](latency_tests.omg)
+and [CLI examples](../../tools/inspect/guides/statistics.md#response-latency).
+
 ## Value distributions
 
 Use `frequency.omg` to count unsigned scalar values without keeping

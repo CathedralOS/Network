@@ -295,6 +295,7 @@ include tests/differential/clock.mk
 compare: clocks
 
 include tests/differential/events.mk
+include tests/differential/latency.mk
 .PHONY: sse-events
 compare: sse-events
 sse-events:
