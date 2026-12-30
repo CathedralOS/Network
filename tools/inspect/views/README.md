@@ -9,6 +9,8 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | --- | --- | --- |
 | `--fields` or `--filters` | `dispatch` skips opening a capture | [Packet field IDs](../../../analysis/packet/inspect.omg) or [filter catalog](catalog.omg) |
 | `--expert` | `emit` diagnoses selected packets | [Findings](../../../analysis/packet/expert.omg) and [JSON rows](expert.omg) and [protobuf](protobuf/findings.omg) |
+| `--compare OTHER --align --clocks` | Preserve both original clock records | [Emit exact-pair time differences](comparison/clocks.omg) using [signed epoch arithmetic](../../../analysis/capture/pcapng/epoch.omg) |
+| `--compare OTHER --align` | [Retain lookahead through refills](comparison/window.omg) | [Find exact matches](../../../analysis/packet/alignment.omg) and [emit differences](comparison.omg) |
 | `--compare` | `compare` checks the second path | [Paired reads and differences](comparison.omg) |
 | `--decode` | `decode` checks the protocol and port | [Stream dispatch](events.omg) and [event adapters](events/README.md) |
 | `--tcp` or `--decode tcp PORT` | [Allocate per-conversation histories](events.omg) | [Segment fields](events/tcp.omg) from [sequence and window evidence](../../../analysis/tcp/sequence.omg) |
@@ -26,6 +28,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--conversations --protobuf` | [Select complete conversations](conversations.omg) | [Flow encoder](protobuf/flows.omg) and [external schema](../conversations.proto) |
 | `--latency` | Select [stream responses and ACKs](events/latency.omg) or [UDP replies](dns_latency.omg) | [Histogram output](latency.omg) and [observed percentile bounds](../../../analysis/statistics/latency.omg) |
 | `--names` or `--capture-names` | `scan` selects a Name Resolution Block | [Address annotations](resolution.omg) and [reader](../../../analysis/capture/pcapng/names.omg) |
+| `--capture-headers` | Filter the original frame and [choose a prefix](../../../analysis/packet/headers.omg) | [Rebuild capture records](capture/headers.omg) |
 | `--metadata` or `--capture` | `scan` keeps the original record | [Annotations](annotations.omg) or [capture output](capture.omg) |
 | `--where` | `filtered` compiles the [expression](../../../analysis/query/display.omg) | [Flow context](selection.omg) and the [selected columns](../../../analysis/query/projection.omg) |
 | `--tsv sse.data` | [Borrow the dispatched event](events/sse.omg) | [Compare three text fields](../../../analysis/query/display.omg) and [stream escaped cells](payloads.omg) |

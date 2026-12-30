@@ -7,6 +7,8 @@ Use [input.omg](../input.omg) to trace file offsets and read decisions. Check ca
 - [Streaming larger captures](#streaming-larger-captures)
 - [Capture metadata](#capture-metadata)
 - [Comparing two captures](#comparing-two-captures)
+- [Compare across missing packets](#compare-across-missing-packets)
+- [Keep fixed headers](#keep-fixed-headers)
 - [Filtered capture output](#filtered-capture-output)
 - [Save packets that complete matching events](#save-packets-that-complete-matching-events)
 - [Save whole flows matching an event](#save-whole-flows-matching-an-event)
@@ -120,6 +122,105 @@ Both paths use independent 1 MiB read windows, with one packet available
 from each at a time. No seek or full-file buffer is needed. Supply only
 the second path after `--compare`. To compare selected traffic, prepare
 aligned inputs with `--capture` first.
+
+## Compare across missing packets
+
+Use `--compare OTHER --align` when packets disappear from either trace.
+For example, remove four packets while converting the container.
+
+```sh
+editcap -F pcapng tests/differential/joins.pcap build/subset.pcapng 1 4 5 15
+build/inspect/inspect tests/differential/joins.pcap --compare build/subset.pcapng --align
+```
+
+Positional comparison reports 15 changes. With alignment, all 15
+surviving packets match and the four missing packets have a null
+`after`. Each `packet_difference` gives the one-based `before_packet`
+and/or `after_packet` in its own file. Use `packet` to group an edit
+with its layer and field rows. This number counts aligned positions,
+including unchanged pairs. The summary conserves each input count.
+Add `same + changed` to `removed` for the original file and to
+`added` for the second.
+
+Equal packets pair immediately. On a mismatch the inspector looks for
+the first exact pair of a [longest common subsequence](../../../analysis/packet/alignment.omg)
+in two windows of up to 32 packets and 1 MiB each. Each side may be
+a pipe. Comparison uses link type, original length and all captured
+bytes. Ties favor the fewest skipped packets, then the earlier original.
+Before the common pair, it pairs changes in order and counts excess
+packets as additions or removals. When no common packet is visible it
+compares the current pair by position and tries again at the next pair.
+
+Check `byte_limited` for searches shortened by a full read window.
+`unanchored` counts searches with no match before one or both windows
+filled. A zero count cannot prove correspondence. For example, losing
+the first of several identical repeats may look like losing the last.
+A reorder can appear as removal and reinsertion. Clocks, address
+translation and different snapshot lengths are outside the matching
+rule. Use [the benchmark](../../../tests/benchmarks/capture/README.md#aligned-comparison)
+to check behavior near a refill or beyond 4 GiB.
+
+### Compare packet clocks
+
+Use `--align --clocks` to measure the observed time difference on each
+pair of identical packets. This example shifts the timestamps and
+removes four packets in the second trace.
+
+```sh
+editcap -t 2.300001 -F pcapng tests/differential/joins.pcap build/later.pcapng 1 4 5 15
+build/inspect/inspect tests/differential/joins.pcap --compare build/later.pcapng --align --clocks
+```
+
+The first `clock_pair` links packet 2 in the first file to packet 1 in
+the second. Subtract `before_time` from `after_time` to obtain
+`delta_seconds`, here `"2.300001000"`. All three are exact decimal
+strings in seconds. Times include the signed interface offset and the
+full resolution of each clock. A missing timestamp gives a null time
+and null difference. Zero is measured.
+
+Use the section and interface numbers from each side when grouping
+samples. The counts `earlier`, `equal`, `later` and `untimed` in the last
+row sum to `same`. Changed, added and removed packets retain their
+normal difference rows and contribute no clock samples. On a real
+path the observed difference can include transit delay, buffering and
+differences between clocks. Check for duplicate frames before drawing
+conclusions about clock drift.
+
+## Keep fixed headers
+
+Use `--capture-headers` to inspect traffic patterns without retaining
+application bytes or free-form capture annotations.
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --capture-headers --where dns.answer.ttl >build/dns-headers.pcap
+tshark -n -r build/dns-headers.pcap -T fields -e frame.len -e frame.cap_len -e udp.srcport
+```
+
+The predicate runs on the original packet. The selected reply retains
+42 bytes of the original 88. Its ports and timestamps survive. The DNS
+name, TTL and address record disappear. Use a separate output path and
+check the exit status. To reduce a selected exchange, pipe the output
+of an exchange export through `inspect /dev/stdin --capture-headers` and
+check both exit codes.
+
+**Identifying information remains.** Addresses, ports, sequence numbers,
+checksums, clock values and lengths can reveal private information.
+Arbitrary data can also be placed in header fields. Review the result
+before sharing it. This is unsuitable for anonymous release.
+
+The [prefix rule](../../../analysis/packet/headers.omg) retains complete
+fixed link and IP headers, then at most 20 bytes of TCP or eight bytes
+of UDP. It stops before TCP or IPv4 options, IPv6 extensions, fragment
+data and other IP payloads. An unsupported link or incomplete link
+header yields zero captured bytes. A shortened packet keeps its original
+length and checksum fields. Expect truncated dissections.
+
+The [writer](../views/capture/headers.omg) rebuilds the original container
+format. It keeps sections, interfaces and clock settings. It discards
+annotations, packet options, statistics, stored names, secrets and unknown
+blocks, and writes zero padding. PCAPNG Simple Packet Blocks have no
+timestamp or independent captured length. Selecting one fails with exit
+5. Previously emitted bytes may already have reached stdout.
 
 ## Filtered capture output
 

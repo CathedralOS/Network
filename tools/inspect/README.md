@@ -23,7 +23,9 @@ The second inspection selects packet 2 and reports an answer TTL of
 
 | I want to… | Start with | Guide |
 | --- | --- | --- |
+| Compare captures after insertions or packet loss | `--compare OTHER --align` | [Alignment](guides/captures.md#compare-across-missing-packets) |
 | Read annotations or drop counts, compare files, or write a subset | `--metadata`, `--names`, `--compare`, `--capture`, `--capture-names` | [Capture files](guides/captures.md) |
+| Remove application data and annotations while retaining identifying headers | `--capture-headers` | [Keep fixed headers](guides/captures.md#keep-fixed-headers) |
 | Save a TCP segment and the frames it references | `--tcp --capture-exchanges` | [TCP links](guides/captures.md#save-direct-tcp-references) |
 | Save the DNS and handshake evidence for a TCP opening | `--joins --capture` | [Referenced packets](guides/joins.md#save-the-referenced-packets) |
 | Save a UDP question, truncated reply and paired TCP retry | `--dns --fallback --capture-exchanges` | [DNS fallback packets](guides/dns.md#save-the-udp-and-tcp-exchange-together) |
@@ -31,6 +33,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Save DNS questions and replies across split TCP segments | `--decode dns PORT --capture-exchanges` | [Matched DNS messages](guides/dns.md) |
 | Save MQTT request and reply packets including QoS 2 stages | `--decode mqtt PORT --capture-exchanges` or `--decode mqtt5 PORT --capture-exchanges` | [MQTT exchanges](guides/captures.md#save-an-mqtt-exchange) |
 | Query or save HTTP/1.1 and HTTP/2 messages together | `--decode web PORT[,PORT] [--capture-exchanges]` | [Mixed HTTP](guides/web.md) |
+| Compare transfer times and sizes across both versions | `--decode web PORT[,PORT] --transfers` or `--latency` | [Completed transfers](guides/web.md#compare-completed-transfers) |
 | Save the packets contributing to one HTTP/2 stream | `--decode http2 PORT --capture-exchanges` | [HTTP/2 exchange packets](guides/captures.md#save-an-http2-exchange) |
 | Save an HTTP/1 request and its complete response | `--decode http PORT --capture-exchanges` | [HTTP exchange packets](guides/captures.md#save-an-http-exchange) |
 | Save entire TCP or UDP flows matching a packet or application event | `--tcp --capture-flows` or `--decode NAME PORT --capture-flows` | [Whole flows](guides/captures.md#save-whole-flows-matching-an-event) |
@@ -63,6 +66,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Trace MQTT 5 topic aliases and properties | `--decode mqtt5 PORT` | [MQTT 5](guides/events.md#query-mqtt-5) |
 | Save an MQTT payload or its topic | `--follow FIRST (--mqtt or --mqtt5) --messages` | [MQTT publications](guides/applications.md#export-mqtt-publications) |
 | Extract a complete WebSocket message | `--follow FIRST --websocket --messages` | [WebSocket messages](guides/applications.md#export-websocket-messages) |
+| Export a response chosen by a filter | `--decode web PORT[,PORT] --object --where EXPR` | [Transfer filter](guides/objects.md#export-by-transfer-filter) |
 | List or export HTTP/1 and HTTP/2 responses | `--follow FIRST --objects` | [HTTP objects](guides/objects.md) |
 
 Check the [exit code](#exit-codes) and any summary before relying on a
@@ -117,15 +121,16 @@ the stored representation.
 | 8 | No observed TCP conversation starts at the given packet number |
 | 9 | Requested binary TCP direction lacks complete, consistent sequence evidence |
 | 10 | Unsupported, malformed or incomplete HTTP exchange or object stream |
-| 11 | Requested object number absent from this exchange |
+| 11 | Requested object absent or no complete response matched the filter |
 | 15 | Compressed output requested from the build without a decoder |
 | 16 | Unsupported or conflicting content coding |
 | 17 | Invalid or incomplete compressed representation |
-| 18 | Capture changed between reads during flow or exchange export |
+| 18 | Capture changed between reads during flow, exchange or object export |
 | 19 | Selected DNS exchange is incomplete, invalid or ambiguous |
 | 20 | Incomplete, invalid or unsupported application message stream |
 | 21 | Message number outside the application catalog |
 | 22 | Selected MQTT control has no trusted complete exchange |
+| 23 | More than one complete response matched the object filter |
 
 Diagnostics go to standard error. A late error can leave earlier complete lines on standard output. Check the process exit code before treating a result as complete.
 

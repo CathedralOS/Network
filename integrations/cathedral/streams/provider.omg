@@ -66,6 +66,7 @@ public data Endpoint {
     requests: u64;
     dropped: u64;
     rejected: u64;
+    denied: u64;
     pending: Pending;
     deferred: u64;
     resumed: u64;
@@ -391,13 +392,36 @@ public machine execute(
     now: u64
 ) -> bool8 {
     let command: |wire|::Command = |wire|::parse(page, endpoint.number +| 1);
+    command_result(endpoint, table, service, flow, page, command, true, now)
+}
+
+// A valid but unapproved request gets an explicit Denied reply. Keep
+// this flow available for CLOSE, without ever touching the socket on
+// a later page. Malformed and stale commands still get no reply.
+machine command_result(
+    endpoint: @mutable Endpoint,
+    table: @|broker|::Broker,
+    service: @mutable |model|::Service,
+    flow: u64,
+    page: @mutable |channel|::Message,
+    command: |wire|::Command,
+    allowed: bool8,
+    now: u64
+) -> bool8 {
     let permitted: bool8 = authorized(endpoint, table, now) && flow != 0 && flow == endpoint.flow && flow == endpoint.bound.flow && |binding|::active(
         table,
         @endpoint.bound
     );
     let compatible: bool8 = command.action == |wire|::READY || endpoint.datagrams == |wire|::datagram(command);
-    let accepted: bool8 = match permitted && compatible && endpoint.pending.flow == 0 && command.action != 0 && endpoint.number < 0xffffffff {
-        true -> {
+    let current: bool8 = permitted && compatible && endpoint.pending.flow == 0 && command.action != 0 && endpoint.number < 0xffffffff;
+    let accepted: bool8 = match {
+        current && (!allowed || endpoint.denied != 0) -> {
+            endpoint.number = command.number;
+            endpoint.requests = endpoint.requests +| 1;
+            endpoint.denied = endpoint.denied +| 1;
+            |wire|::reply(page, command, |model|::Result { status: |model|::Status::Denied,.. })
+        },
+        current -> {
             endpoint.number = command.number;
             endpoint.requests = endpoint.requests +| 1;
             match command.action == |wire|::READY && endpoint.listener.generation != 0 && (endpoint.opened.status in |model|::Status::WouldBlock) {
@@ -423,7 +447,7 @@ public machine execute(
                 false -> |wire|::reply(page, command, result)
             }
         },
-        false -> {
+        _ -> {
             endpoint.rejected = endpoint.rejected +| 1;
             page.size = 0;
             false
@@ -520,7 +544,10 @@ public machine step_with_reset(
 // fresh progress record at admission, the same nonempty request and
 // the same response storage on every turn. Discard the transcript on
 // any failure. Only use the received prefix after a successful CLOSE.
-// Submit a final TCP reset once as for step_with_reset.
+// An unapproved page latches endpoint.denied for this endpoint even
+// if a later page contains approved bytes. Never use a denied reply to
+// authorize another service. Submit any final TCP reset once as for
+// step_with_reset.
 public machine step_checked(
     gate: @|kernel|::Gate,
     endpoint: @mutable Endpoint,
@@ -581,14 +608,9 @@ machine turn(
         },
         |conversation|::Event::Control { op, accepted } -> !accepted || control_with_reset(endpoint, table, service, op, sequence, now, reset_on_close, out),
         |conversation|::Event::Message { flow } -> {
-            let allowed: bool8 = match request.length == 0 {
-                true -> true,
-                false -> {
-                    command = |wire|::parse(@page, endpoint.number +| 1);
-                    |exchange|::permits(progress, request, response.length, @page, command, flow)
-                }
-            };
-            allowed && execute(endpoint, table, service, flow, @mutable page, now)
+            command = |wire|::parse(@page, endpoint.number +| 1);
+            let allowed: bool8 = request.length == 0 || |exchange|::permits(progress, request, response.length, @page, command, flow);
+            command_result(endpoint, table, service, flow, @mutable page, command, allowed, now)
         },
         _ -> false
     };

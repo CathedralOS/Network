@@ -42,7 +42,8 @@ run:
 	elif test "$${TAP_GUEST:-sharing}" = resources; then
 	    if test "$${SERVICE:-0}" = 1; then
 	        test "$${DNS_TTL:-0}" = 0 && test "$${DNS_TCP:-0}" = 0 && test "$${UPLOAD:-0}" = 0 || exit 1
-	        modes=(direct fallback alternate alias expire wrongid truncated)
+	        if test "$${REFUSALS:-0}" = 1; then modes=(probes)
+	        else modes=(direct fallback alternate alias expire wrongid truncated); fi
 	    elif test "$${UPLOAD:-0}" = 1; then
 	        test "$${DNS_TTL:-0}" = 0 && test "$${DNS_TCP:-0}" = 0 || exit 1
 	        export http_profile=resources/upload
@@ -118,6 +119,14 @@ run:
 	fi
 	if test "$$MODE" = listener; then
 	    service+=(--port=0)
+	elif test "$$MODE" = probes; then
+	    command -v ss >/dev/null
+	    printf '%s\n' \
+	        'set -eu' \
+	        'case "$$SOCAT_PEERPORT" in 41934|41935) ;; *) exit 1;; esac' \
+	        'path="probes/$$SOCAT_PEERPORT"' \
+	        'test ! -e "$$path.bytes"' \
+	        'exec /bin/dd bs=1 count=97 status=none >"$$path.bytes"' >probes/read
 	elif test "$${TAP_GUEST:-sharing}" = gallery || test "$${TAP_GUEST:-sharing}" = resources; then
 	    make -C "$$MODE" --no-print-directory -f "$$NETWORK/examples/$$http_profile/peer.mk" prepare
 	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/$$http_profile/nginx.conf" >"$$MODE/nginx.conf"
@@ -160,7 +169,7 @@ run:
 	if test "$${DNS_TTL:-0}" = 1 || test "$${SERVICE:-0}" = 1; then
 	    test "$$http_profile" = resources
 	    case "$$MODE" in
-	        retain|direct|fallback|alternate|wrongid|truncated) ;;
+	        retain|probes|direct|fallback|alternate|wrongid|truncated) ;;
 	        expire) answers=("--address=/omega.invalid/$$answer" --local-ttl=2);;
 	        replace)
 	            printf '%s omega.invalid\n' "$$answer" >"$$MODE/records"
@@ -191,16 +200,23 @@ run:
 	    peers+=($$!)
 	    "$$SOCAT" -T45 "TCP$$IP_VERSION-LISTEN:18183,bind=$$endpoint,reuseaddr,fork" 'EXEC:/bin/dd bs=1 count=8 status=none' </dev/null >streams/echo.log 2>&1 &
 	    peers+=($$!)
+	elif test "$$MODE" = probes; then
+	    isolated
+	    timeout 100 "$$SOCAT" -u -T45 "TCP$$IP_VERSION-LISTEN:18184,bind=$$endpoint,reuseaddr,fork,max-children=2" \
+	        'EXEC:/bin/sh probes/read' </dev/null >probes/peer.log 2>&1 &
+	    peers+=($$!)
 	elif test "$$MODE" != listener; then
 	    timeout 125 "$$NGINX_BIN" -g 'user root;' -p "$$PWD/$$MODE/" -e stderr -c "$$PWD/$$MODE/nginx.conf" >"$$MODE-http.log" 2>&1 &
 	    peers+=($$!)
 	fi
 	for attempt in {1..50}; do
-	    if { test "$$MODE" = listener || test "$$MODE" = streams || test -s "$$MODE/nginx.pid"; } && test -s "$$MODE-dns.log" && grep -q started "$$MODE-dns.log"; then break; fi
+	    if test "$$MODE" = probes && ss -Htnl 'sport = :18184' | grep -q 18184; then : >probes/listening; fi
+	    if { test "$$MODE" = listener || test "$$MODE" = streams || test -f probes/listening || test -s "$$MODE/nginx.pid"; } && test -s "$$MODE-dns.log" && grep -q started "$$MODE-dns.log"; then break; fi
 	    sleep .1
 	done
 	for peer_pid in "$${peers[@]}"; do kill -0 "$$peer_pid" || { cat "$$MODE-dns.log"; exit 1; }; done
-	if test "$$MODE" != listener && test "$$MODE" != streams; then test -s "$$MODE/nginx.pid"; fi
+	if test "$$MODE" = probes; then test -f probes/listening
+	elif test "$$MODE" != listener && test "$$MODE" != streams; then test -s "$$MODE/nginx.pid"; fi
 	grep -q started "$$MODE-dns.log"
 	isolated
 	: >"$$MODE.log"
@@ -254,6 +270,13 @@ run:
 	    ss -Htnl 'sport = :18184' >"$$MODE/listener.txt"
 	    ss -Htan '( sport = :18184 and dport = :41910 )' >"$$MODE/after.txt"
 	fi
+	if test "$$MODE" = probes; then
+	    for attempt in {1..50}; do
+	        if test "$$(grep -c 'Connection reset by peer' probes/peer.log)" = 2 && test -f probes/41934.bytes && test -s probes/41935.bytes; then break; fi
+	        sleep .04
+	    done
+	    ss -Htan '( sport = :18184 and ( dport = :41934 or dport = :41935 ) )' >probes/live
+	fi
 	kill "$$guest" 2>/dev/null || true
 	wait "$$guest" || true
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
@@ -279,6 +302,10 @@ run:
 	    fi
 	    if test "$$mode" = listener; then
 	        make --no-print-directory -f "$$NETWORK/examples/listening/peer.mk" verify
+	        exit 0
+	    fi
+	    if test "$$mode" = probes; then
+	        MODE=probes make --no-print-directory -f "$$NETWORK/examples/resources/dns/service.mk" verify
 	        exit 0
 	    fi
 	    if test "$${SERVICE:-0}" = 1; then

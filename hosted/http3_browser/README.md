@@ -326,11 +326,27 @@ let outcome: u8 = blocks? |sites|::load::<Discovery, Links>(
 Set the URL and limits as for a document below. Start with HTTPS.
 The shared [origin checks](../navigation/origins.omg) require a grant
 on the first URL and each of up to five redirects after HSTS processing.
-Every hop uses a fresh QUIC connection and a five-second budget. The
+Every network hop uses a fresh QUIC connection and a five-second budget. The
 trust path, partition and HSTS rules survive origin changes. No cookies,
 caller headers, alternative services, DNS lookup or TCP fallback apply.
 
-Discovery can return zero through eight requests for the final document's
+To [cache one page](#cache-one-pinned-page) without discovery, call
+`sites.get` with the same profile and the reload flag.
+
+```omega
+let outcome: u8 = blocks? |sites|::get(
+    @mutable profile, partition, ca, reload, @mutable job
+);
+```
+
+The profile retains only the active origin's decoded pages. A denied
+destination leaves the active origin intact. Switching to a granted
+origin discards its predecessor's bodies and validators before the next
+handshake, even when certificate verification subsequently fails.
+A redirect carries neither a validator nor credentials to the next
+origin. Each hop looks up its own normalized URL.
+
+With `sites.load`, discovery can return zero through eight requests for the final document's
 own origin. Even another listed origin is out of bounds for a child.
 Only consume results on `OK` after checking each page. The job then holds
 the final URL and redirect count. Failure clears its document length.
@@ -371,7 +387,7 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 109 socket bindings with
+host, Alt-Used, cookies and paths. It checks 126 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
@@ -382,6 +398,11 @@ They check an IDNA alias, gzip, query separation, fresh hits, reload,
 Age, date and tag validators, changed representations and cookie
 invalidation. A changed tag on 304 discards the old body. An
 unauthorized route and invalid request fields cannot bind a socket.
+
+The [two-origin transcript](../../tests/http3_browser/paired.txt) uses
+the same path and query on two servers with distinct ETags. Only local
+reloads send validators. It checks a refused redirect, an authorized
+switch followed by a failed certificate check, and the redirect limit.
 
 The [navigation cases](../../tests/http3_browser/sites.omg) and
 [peer log check](../../tests/http3_browser/sites.awk) exercise two names
@@ -410,7 +431,7 @@ The [response timer cases](../../tests/http3_browser/deadlines.omg) use
 a rate-limited response and a short sibling. With one stream permitted
 the peer receives the sibling only after cancellation releases credit.
 The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
-zero. Both stream limits require all 109 sockets to close.
+zero. Both stream limits require all 126 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)

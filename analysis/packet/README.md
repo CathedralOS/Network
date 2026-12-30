@@ -8,6 +8,12 @@ Each layer appends fields through [evidence.omg](evidence.omg), which bounds
 the report and clips child spans to their parent. Keep link decoding in
 [link.omg](link.omg) and shared tree definitions in [layers.omg](layers.omg).
 
+For payload minimization call [`headers.prefix`](headers.omg) with frame
+bytes and the capture link type. The result is the length of the contiguous
+fixed header prefix, from zero through 82 bytes. It makes no claim about
+anonymity or checksum validity. See [capture output](../../tools/inspect/guides/captures.md#keep-fixed-headers)
+for the treatment of lengths, options and metadata.
+
 Call `inspect(frame, link_type, original_length)` on one record. The returned
 Report owns up to 64 numeric fields and no references into the capture.
 Offsets start at the first byte of the frame. Add the capture record's offset
@@ -315,3 +321,17 @@ Call `tally` once per selected packet, including packets with no findings.
 Start with zeroed Totals. The 16 counters are indexed by diagnostic code.
 Slot zero is reserved. The [protobuf summary](../../tools/inspect/expert.proto)
 emits the nonzero counters in code order.
+
+## Align two sequences
+
+[`alignment.find`](alignment.omg) accepts two ordered windows, each with up to
+32 frames. Each frame describes its absolute offset, captured and original
+lengths and link type. Pass the bytes beginning at the corresponding
+window base. Missing or out-of-range spans never match. An invalid
+window count returns an empty anchor. The implementation keeps a single
+score row of 33 entries and checks equality against the original bytes.
+
+The numbered `Anchor` reports the common subsequence length in this window
+and the counts before the first exact pair. Check `common` before using
+the skip counts. The [inspector](../../tools/inspect/guides/captures.md#compare-across-missing-packets)
+handles refills, output and the policy for unpaired prefixes.

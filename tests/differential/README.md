@@ -897,6 +897,28 @@ checks both bodies and all contributing TCP segments against TShark,
 including 11 original packets in two capture sections. It also verifies
 that incomplete exchanges and exhausted frame history withhold output.
 
+[Transfer timing](web-transfers.mk) uses TShark twice, with and without
+HTTP/1 body desegmentation. [The comparison](web-transfers.awk) identifies
+request headers, response headers and final body packets independently.
+It verifies all six transfer lengths and timing deltas, then checks
+percentile ranks and endpoints and the mean by final status. A
+[split POST](web-split.awk) separates the request header from the upload,
+adds an informational response and tests a reversing clock.
+
+[Filtered object export](web-object.mk) compares six response bodies
+with TShark, including interleaved HTTP/2 streams and the PUT echo.
+[Synthetic failures](web-object.awk) cover a conflicting retransmission,
+missing FIN, short and malformed suffixes and exhausted coverage. On Linux
+with strace, run the following commands to change the last chunk of a
+disposable copy after replay of the selected response. Expect exit 18
+and an empty output file from the inspector.
+
+```sh
+make inspect
+make -f tests/differential/web-mixed.mk
+make -f tests/differential/web-object.mk change
+```
+
 ## HTTP/2 response timing
 
 [http2-timing.mk](http2-timing.mk) replays a [private loopback
