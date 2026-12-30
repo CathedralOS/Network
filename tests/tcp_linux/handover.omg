@@ -1,0 +1,301 @@
+// One TCP handle survives both changes of next hop. The independent
+// Linux input rule drops exactly the first four bytes on the fallback.
+use device.omg;
+use routers.omg;
+use socket_link.omg as tap;
+use {network_cathedral}/adapter.omg;
+use {network_cathedral}/slaac.omg;
+use {network_configuration}/lifetimes.omg as life;
+use {cathedral_network_wire}/ethernet.omg;
+use {network_sockets}/service.omg as api;
+use {network_sockets}/model.omg;
+use {network_sockets}/driver.omg;
+use {network_transport}/frame.omg;
+use {network_transport}/routed.omg as route;
+use {network_internet}/bytes.omg as be;
+use {network_routing}/table.omg as routes;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/time/time_host.omg as clock;
+use {system}/console/console.omg;
+
+const PAYLOAD: [u8; 12] = "one\ntwo\nend\n";
+const OWNER: u64 = 1;
+
+data Trial {
+    handle: |model|::Handle;
+    bytes: [u8; 12];
+    received: u64;
+    queued: u64;
+    submitted: u64;
+    retries: u64;
+    confirmed: u64;
+    announced: u64;
+    closing: bool8;
+}
+
+public machine exercise(
+    fd: i32,
+    service: @mutable |model|::Service,
+    session: @mutable |life|::Session,
+    start: u64
+) -> i32
+    reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    let now: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
+    let binding: |route|::Binding = |route|::Binding {
+        link: |routers|::local(),
+        peer: |routers|::remote(),
+        local_port: 48181,
+        remote_port: 18181,
+        expires: 45000
+    };
+    let policy: |model|::Policy = |model|::Policy { scope: 11, sockets: 1, send_bytes: 4, expires: 45000 };
+    let allowed: bool8 = |api|::grant(service, OWNER, policy, now) in |model|::Status::OK;
+    mutable trial: Trial;
+    trial.handle = |api|::open(service, OWNER, |model|::Mode::Connect, binding, 0xfffffff8, now).handle;
+    let result: i32 = match allowed && trial.handle.generation > 0 {
+        true -> blocks? drive(fd, service, session, @mutable trial, start, 45000),
+        false -> 50
+    };
+    let finished: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
+    let ledger: |model|::Account = |api|::account(service, OWNER, finished);
+    let valid: bool8 = match result {
+        0 ->
+            trial.closing && trial.confirmed == 3 && trial.submitted == 16 && trial.received == 12 && |slice|::bytes_equal(@trial.bytes[..], @PAYLOAD[..])
+                && service.closed == 1 && service.failed == 0,
+        60 ->
+            !trial.closing && trial.confirmed == 2 && trial.submitted == 12 && trial.received == 8 && |slice|::bytes_equal(@trial.bytes[..8], @PAYLOAD[..8])
+                && service.closed == 0 && service.failed == 1,
+        _ -> false
+    };
+    let verified: bool8 = valid && trial.queued == 12 && trial.retries == 1 && service.active == 0 && service.serial == trial.handle.generation
+        && ledger.read == trial.received && ledger.written == 12 && ledger.high_water == 1 && ledger.active == 0;
+    let revoked: bool8 = |api|::revoke(service, OWNER);
+    |slaac|::withdraw(@mutable service.context, session);
+    let clean: bool8 = revoked && (|routes|::lookup(@service.context.routes, 11, binding.peer, finished).status in |routes|::Status::NoRoute);
+    match verified && clean {
+        true -> {
+            match result == 0 {
+                true -> |console|::Console::write_line("One socket closed with 12 bytes each way and one four-byte retry"),
+                false -> |console|::Console::write_line("Unreachable after eight bytes each way, four queued bytes released")
+            };
+            blocks? |clock|::TimeHost::sleep(1500);
+        },
+        false -> {}
+    };
+    transition {
+        result != 0 && result != 60 -> result,
+        verified && clean -> result,
+        _ -> 51
+    }
+}
+
+machine drive(
+    fd: i32,
+    service: @mutable |model|::Service,
+    session: @mutable |life|::Session,
+    trial: @mutable Trial,
+    start: u64,
+    turns: u64
+) -> i32
+    reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    let now: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
+    let status: i32 = match {
+        now >= 45000 || turns == 0 -> 52,
+        !(|slaac|::advance(@mutable service.context, session, now) in |life|::Phase::Preferred) -> 53,
+        !input(fd, service, session, trial, now) -> 54,
+        session.current.secondary_until == 0 && session.current.primary_until == 0 -> unreachable(service, trial, now),
+        !progress(service, @session.current, trial, now) -> 55,
+        !output(fd, service, @session.current, trial, now) -> 56,
+        service.closed == 1 -> 0,
+        _ -> 1
+    };
+    match status == 1 {
+        true -> {
+            announce(service, trial, now);
+            blocks? |clock|::TimeHost::sleep(1);
+        },
+        false -> {}
+    };
+    transition {
+        status != 1 || turns == 0 -> status,
+        _ -> blocks? drive(fd, service, session, trial, start, turns - 1)
+    }
+}
+
+// Writes report admission to a queue. A route change can prevent the
+// corresponding bytes from ever being submitted to the device.
+machine unreachable(
+    service: @mutable |model|::Service,
+    trial: @mutable Trial,
+    now: u64
+) -> i32 {
+    let accepted: bool8 = trial.announced == 8 && trial.queued == 8 && |api|::write(service, OWNER, trial.handle, @PAYLOAD[8..], now).count == 4
+        && |api|::pending(service, OWNER, now) == 4;
+    trial.queued = match accepted {
+        true -> 12,
+        false -> trial.queued
+    };
+    mutable packet: |frame|::Frame;
+    let idle: |driver|::Event = |driver|::poll(service, @mutable packet, now);
+    let retired: bool8 = (idle.status in |route|::Status::Idle) && packet.size == 0 && |api|::pending(service, OWNER, now) == 0 && (|api|::ready(
+        service,
+        OWNER,
+        trial.handle,
+        now
+    ).status in |model|::Status::Unreachable) && (|api|::write(service, OWNER, trial.handle, "late", now).status in |model|::Status::Unreachable);
+    transition accepted && retired {
+        true -> 60,
+        false -> 57
+    }
+}
+
+machine input(
+    fd: i32,
+    service: @mutable |model|::Service,
+    session: @mutable |life|::Session,
+    trial: @mutable Trial,
+    now: u64
+) -> bool8
+    reaches |device|::TestInterface
+{
+    mutable packet: |frame|::Frame;
+    let read: bool8 = |tap|::read(fd, @mutable packet);
+    mutable candidate: |ethernet|::Frame;
+    |adapter|::publish(@mutable candidate, @packet);
+    let ok: bool8 = match {
+        !read -> false,
+        packet.size == 0 -> true,
+        |slaac|::receive(@mutable service.context, session, @candidate, 11, now) in |life|::Status::Applied -> true,
+        _ -> {
+            let event: |driver|::Event = |driver|::input(service, 11, @packet, now, 30000);
+            match event.status {
+                |route|::Status::Confirmed -> {
+                    trial.confirmed = trial.confirmed +| 1;
+                    trial.confirmed <= 3 && |be|::word48(@packet.bytes[..], 6) == next_mac(@session.current, now)
+                },
+                |route|::Status::Accepted -> event.handle.generation == trial.handle.generation,
+                |route|::Status::Discarded -> true,
+                _ -> false
+            }
+        }
+    };
+    ok
+}
+
+machine next_mac(
+    snapshot: @|life|::Snapshot,
+    now: u64
+) -> u64 {
+    transition snapshot.primary_until > now {
+        true -> snapshot.policy.primary_mac,
+        false -> snapshot.policy.secondary_mac
+    }
+}
+
+machine progress(
+    service: @mutable |model|::Service,
+    snapshot: @|life|::Snapshot,
+    trial: @mutable Trial,
+    now: u64
+) -> bool8 {
+    let state: |model|::Ready = |api|::ready(service, OWNER, trial.handle, now);
+    let received: u64 = trial.received;
+    let queued: u64 = trial.queued;
+    let changing: bool8 = match trial.announced {
+        4 -> snapshot.primary_until == 0,
+        8 -> snapshot.primary_until > now,
+        _ -> false
+    };
+    let request: bool8 = queued == 0 || (trial.announced == queued && changing);
+    let ok: bool8 = match {
+        !(state.status in |model|::Status::OK) || snapshot.secondary_until <= now -> false,
+        trial.closing -> true,
+        state.eof -> {
+            trial.closing = received == 12 && |api|::shutdown(service, OWNER, trial.handle, now);
+            trial.closing
+        },
+        state.readable && received < queued && queued <= 12 -> {
+            let read: |model|::Result = |api|::read(service, OWNER, trial.handle, @mutable trial.bytes[received..queued], now);
+            trial.received = received +| read.count;
+            read.count > 0 && trial.received <= 12 && |slice|::bytes_equal(@trial.bytes[..trial.received], @PAYLOAD[..trial.received])
+        },
+        state.readable -> false,
+        request && state.writable && queued <= 8 -> {
+            let write: |model|::Result = |api|::write(service, OWNER, trial.handle, @PAYLOAD[queued..queued + 4], now);
+            trial.queued = queued +| write.count;
+            write.count == 4
+        },
+        _ -> true
+    };
+    ok
+}
+
+// Wait for both application delivery and acknowledgment before asking
+// the Linux peer to change its return path.
+machine announce(
+    service: @mutable |model|::Service,
+    trial: @mutable Trial,
+    now: u64
+)
+    reaches |io|::StandardOutput
+{
+    match trial.received == trial.queued && trial.queued > trial.announced && |api|::pending(service, OWNER, now) == 0 {
+        true -> {
+            trial.announced = trial.received;
+            match trial.announced {
+                4 -> |console|::Console::write_line("Primary echoed one"),
+                8 -> |console|::Console::write_line("Secondary echoed two"),
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine output(
+    fd: i32,
+    service: @mutable |model|::Service,
+    snapshot: @|life|::Snapshot,
+    trial: @mutable Trial,
+    now: u64
+) -> bool8
+    reaches |device|::TestInterface
+{
+    mutable packet: |frame|::Frame;
+    let event: |driver|::Event = |driver|::poll(service, @mutable packet, now);
+    let size: u64 = packet.size;
+    let header: u64 = ((packet.bytes[66] >> 4) as u64) * 4;
+    let offset: u64 = 54 +| header;
+    let valid: bool8 = match {
+        size == 0 -> event.status in |route|::Status::Idle,
+        event.scope != 11 || event.handle.generation != trial.handle.generation || size < 14 || size > 1514 -> false,
+        event.status in |route|::Status::Resolve -> true,
+        !(event.status in |route|::Status::Sent) || packet.bytes[20] != 6 || header < 20 || size < offset -> false,
+        |be|::word48(@packet.bytes[..], 0) != next_mac(snapshot, now) -> false,
+        size == offset -> !event.retry,
+        offset < size && size <= 1514 -> {
+            let backup: bool8 = trial.queued == 8;
+            let expected: u64 = trial.queued -| 4;
+            trial.submitted = trial.submitted +| (size - offset);
+            match event.retry {
+                true -> {
+                    trial.retries = trial.retries +| 1;
+                },
+                false -> {}
+            };
+            (!event.retry || backup) && size - offset == 4 && expected <= 8 && |slice|::bytes_equal(
+                @packet.bytes[offset..size],
+                @PAYLOAD[expected..expected + 4]
+            )
+        },
+        _ -> false
+    };
+    valid && size <= 1514 && (size == 0 || |device|::Tap::write(fd, @packet.bytes, size) == (size as i64))
+}
