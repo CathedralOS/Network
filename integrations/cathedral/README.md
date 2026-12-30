@@ -119,3 +119,37 @@ and a minimum-MTU ICMP quote forcing immediate TCP resegmentation.
 For an opt-in real Linux peer, see the [isolated TAP test](../../tests/tcp_linux).
 It drives an HTTP request and response through the same stream API
 over both IP families, including loss, a closed receive window and EOF.
+
+## Before a local address exists
+
+`bootstrap.omg` carries DHCPv4, IPv6 router discovery and tentative
+address probes over the same untagged Cathedral Frame type. The caller
+pins the interface, client MAC and directly attached server or router
+addresses before any exchange. This is a bounded setup path, separate
+from grants for routed application traffic.
+
+1. Start the [DHCP client](../../clients/dhcp) with an explicit MAC, xid
+   and deadline. Call `advance` before events. The client takes seconds,
+   while all time arguments to the Frame adapter are milliseconds.
+   Call `bootstrap.prepare` for a broadcast discovery, selecting request,
+   unicast renewal or broadcast rebinding. The returned generation is
+   zero for no output. Otherwise send exactly frame.size bytes and report
+   completion to `client.sent` with the generation and future retry time.
+2. Pass inbound frames with the observed scope to `bootstrap.receive`.
+   It checks server MAC and IP, direct or broadcast destination, ports,
+   checksum, lengths and transaction. This profile pins one server even
+   while rebinding. Use `proposals.ipv4` for an acknowledged lease.
+3. For IPv6, `bootstrap.solicit` emits an RS from the unspecified address.
+   `bootstrap.advertise` takes an incoming all-nodes RA, observed scope,
+   expected router MAC and IPv6 policy. It verifies the Ethernet
+   addresses and checks any source link-layer option against the sender
+   before applying the policy. The host schedules solicitations.
+4. Follow [address admission](../../stack/configuration). Use
+   `bootstrap.probe` to write due probes. Call `probe.sent` only on
+   successful transmission. Feed incoming frames to `bootstrap.conflict`
+   including during initial and final waits. A conflict stops admission.
+   Only install approved, ready assignments. The adapter never starts
+   an application connection.
+
+See the [isolated TAP recipe](../../tests/tcp_linux) with `ASSIGN=1`
+for a dnsmasq and Linux HTTP interoperability test over both families.

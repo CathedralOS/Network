@@ -2,6 +2,11 @@
 // station to one peer in a private network namespace. No host sockets.
 use {network_cathedral}/routed.omg as r;
 use {network_cathedral}/stream.omg as s;
+use {network_cathedral}/bootstrap.omg as boot;
+use {network_configuration}/proposals.omg as config;
+use {network_configuration}/probe.omg as admission;
+use {network_dhcp_client}/client.omg as dhcp;
+use {system}/arguments/arguments.omg as args;
 use {cathedral_network_wire}/ethernet.omg as d;
 use {network_neighbor}/frames.omg as f;
 use {network_routing}/table.omg as rt;
@@ -64,13 +69,29 @@ data Session {
 }
 
 public machine main()
-    reaches TestInterface + |io|::StandardOutput + |clock|::TimeHost + |proc|::ProcessExit
+    reaches TestInterface + |io|::ProcessArguments + |io|::StandardOutput + |clock|::TimeHost + |proc|::ProcessExit
     blocks?
     terminates?
 {
+    mutable flag: [u8; 16];
+    mutable extra: [u8; 1];
+    let mode: u8 = match |args|::ProcessArgumentReader::read_argument(1, @mutable flag[..]) {
+        |args|::ArgumentRead::End -> 1,
+        |args|::ArgumentRead::Ok { length } ->
+            match length == 10 && |slice|::bytes_equal(@flag[..10], "--assigned") && (|args|::ProcessArgumentReader::read_argument(2, @mutable extra[..]) in |args|::ArgumentRead::End) {
+                true -> 2,
+                false -> 0
+            },
+        _ -> 0
+    };
+    let assigned: bool8 = mode == 2;
+    let valid: bool8 = mode != 0;
     let tun: [u8; 13] = [47, 100, 101, 118, 47, 110, 101, 116, 47, 116, 117, 110, 0];
     // O_CLOEXEC | O_NONBLOCK | O_RDWR. Never attach an existing device.
-    let fd: i32 = Tap::open(@tun, 0x80802);
+    let fd: i32 = match valid {
+        true -> Tap::open(@tun, 0x80802),
+        false -> -1
+    };
     let status: i32 = match fd < 0 {
         true -> 2,
         false -> {
@@ -80,7 +101,7 @@ public machine main()
             ifr[16] = 2;
             ifr[17] = 144;
             let result: i32 = match Tap::ioctl(fd, 0x400454ca, @mutable ifr) == 0 {
-                true -> blocks? run(fd),
+                true -> blocks? run(fd, assigned),
                 false -> 3
             };
             _ = Tap::close(fd);
@@ -91,7 +112,8 @@ public machine main()
 }
 
 machine run(
-    fd: i32
+    fd: i32,
+    assigned: bool8
 ) -> i32
     reaches TestInterface + |io|::StandardOutput + |clock|::TimeHost
     blocks?
@@ -99,11 +121,15 @@ machine run(
 {
     |console|::Console::write_line("Exclusive omega-lab TAP ready");
     blocks? |clock|::TimeHost::sleep(1000);
-    let first: i32 = blocks? exchange(fd, false);
+    match assigned {
+        true -> |console|::Console::write_line("Requiring DHCPv4 and SLAAC assignments with conflict probes"),
+        false -> {}
+    };
+    let first: i32 = blocks? exchange(fd, false, assigned);
     let second: i32 = match first == 0 {
         true -> {
             |console|::Console::write_line("IPv4 HTTP validated, retransmission and zero window observed");
-            blocks? exchange(fd, true)
+            blocks? exchange(fd, true, assigned)
         },
         false -> first
     };
@@ -116,7 +142,8 @@ machine run(
 
 machine exchange(
     fd: i32,
-    v6: bool8
+    v6: bool8,
+    assigned: bool8
 ) -> i32
     reaches TestInterface + |clock|::TimeHost
     blocks?
@@ -150,15 +177,24 @@ machine exchange(
         ..
     };
     let link: |f|::Link = |f|::Link { local: local, mac: 0x020000000001, scope: 11 };
+    let started: u64 = |clock|::TimeHost::monotonic_ticks();
+    let active: |f|::Link = match assigned {
+        true -> blocks? configure(fd, @mutable x.ctx, link, started),
+        false ->
+            match |rt|::put(@mutable x.ctx.routes, route, 0) in |rt|::Status::Added {
+                true -> link,
+                false -> |f|::Link { .. }
+            }
+    };
+    let at: u64 = (|clock|::TimeHost::monotonic_ticks() -| started) / 1000000;
     let b: |r|::Binding = |r|::Binding {
-        link: link,
+        link: active,
         peer: peer,
         local_port: 49152,
         remote_port: 18180,
-        expires: 12000
+        expires: at +| 12000
     };
-    let started: u64 = |clock|::TimeHost::monotonic_ticks();
-    let enabled: bool8 = (|rt|::put(@mutable x.ctx.routes, route, 0) in |rt|::Status::Added) && |s|::open(@mutable x.stream, b, 0xfffffff0, false, true, 0);
+    let enabled: bool8 = at < 12000 && |ip|::equal(active.local, link.local) && |s|::open(@mutable x.stream, b, 0xfffffff0, false, true, at);
     transition enabled {
         true -> blocks? drive(fd, @mutable x, started, 12000),
         false -> 4
@@ -177,7 +213,7 @@ machine drive(
 {
     let now: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
     let status: i32 = match {
-        remaining == 0 || now >= 12000 -> 5,
+        remaining == 0 || now >= x.stream.channel.binding.expires -> 5,
         !input(fd, x, now) -> 6,
         !application(x, now) -> 7,
         _ -> output(fd, x, now)
@@ -344,6 +380,150 @@ machine validate(
             i == bytes.length -> true,
             bytes[i] != pattern[i & 15] -> false,
             _ -> body(bytes, i + 1)
+        }
+    }
+}
+
+// The synthetic deployment pins all interface and router coordinates.
+// The only installable local addresses are the two checked in exchange.
+data Setup {
+    client: |dhcp|::Client;
+    task: |admission|::Task;
+    server: |boot|::Server;
+    policy: |config|::Policy6;
+    next_rs: u64;
+    candidate: |f|::Link;
+}
+
+machine configure(
+    fd: i32,
+    ctx: @mutable |r|::Context,
+    expected: |f|::Link,
+    start: u64
+) -> |f|::Link
+    reaches TestInterface + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    mutable setup: Setup;
+    setup.candidate = expected;
+    setup.server = |boot|::Server {
+        scope: 11,
+        local_mac: expected.mac,
+        mac: 0x020000000002,
+        address: 0xc0000202
+    };
+    setup.policy = |config|::Policy6 {
+        scope: 11,
+        mac: expected.mac,
+        mtu: 1500,
+        router: |ip|::ipv6([254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+        prefix: |rt|::network(expected.local, 64),
+        iid: 1
+    };
+    let ok: bool8 = expected.local.version == 6 || |dhcp|::begin(@mutable setup.client, expected.mac, 0x24816103, 0, 12);
+    transition ok {
+        true -> blocks? acquire(fd, ctx, @mutable setup, start, 12000),
+        false -> |f|::Link { .. }
+    }
+}
+
+machine acquire(
+    fd: i32,
+    ctx: @mutable |r|::Context,
+    x: @mutable Setup,
+    start: u64,
+    fuel: u64
+) -> |f|::Link
+    reaches TestInterface + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    let now: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
+    let ok: bool8 = fuel > 0 && now < 12000 && tick(fd, x, now);
+    let ready: bool8 = ok && |admission|::ready(@x.task, now);
+    let installed: bool8 = ready && (|admission|::install(@mutable x.task, @mutable ctx.routes, 1, 1, now) in |admission|::Status::Installed);
+    match ok && !ready {
+        true -> blocks? |clock|::TimeHost::sleep(1),
+        false -> {}
+    };
+    transition {
+        installed -> x.task.proposal.link,
+        !ok || ready || fuel == 0 -> |f|::Link { .. },
+        _ -> blocks? acquire(fd, ctx, x, start, fuel - 1)
+    }
+}
+
+machine tick(
+    fd: i32,
+    x: @mutable Setup,
+    now: u64
+) -> bool8
+    reaches TestInterface
+{
+    let v6: bool8 = x.candidate.local.version == 6;
+    |dhcp|::advance(@mutable x.client, now / 1000, 0);
+    mutable buf: [u8; 1515];
+    let n: i64 = Tap::read(fd, @mutable buf, 1515);
+    mutable f: |d|::Frame;
+    let received: bool8 = match n > 0 && n <= 1514 {
+        true -> {
+            f.size = n as u64;
+            |slice|::copy_bytes_range(@buf[..], @mutable f.bytes[..], 0, 0, f.size)
+        },
+        false -> false
+    };
+    let eligible: bool8 = match {
+        !received -> true,
+        !(x.task.phase in |admission|::Phase::Idle) -> !|boot|::conflict(@mutable x.task, 11, @f),
+        v6 -> {
+            let p: |config|::Proposal = |boot|::advertise(@f, 11, x.server.mac, x.policy, now);
+            admit(x, p, now)
+        },
+        _ -> {
+            _ = |boot|::receive(@mutable x.client, x.server, 11, @f, now);
+            let p: |config|::Proposal = |config|::ipv4(@x.client, x.server.address, 11, 1500, now);
+            admit(x, p, now)
+        }
+    };
+    let ok: bool8 = match {
+        !eligible -> false,
+        !(x.task.phase in |admission|::Phase::Idle) -> {
+            let pending: bool8 = |boot|::probe(@x.task, @mutable f, now);
+            !pending || (send(fd, @f) && |admission|::sent(@mutable x.task, now, 1100))
+        },
+        v6 && now >= x.next_rs -> {
+            x.next_rs = now +| 4000;
+            |boot|::solicit(@mutable f, x.policy.mac) && send(fd, @f)
+        },
+        v6 -> true,
+        _ -> {
+            let generation: u64 = |boot|::prepare(@mutable x.client, x.server, @mutable f, now);
+            generation == 0 || (send(fd, @f) && |dhcp|::sent(@mutable x.client, generation, now / 1000, true, now / 1000 +| 4))
+        }
+    };
+    ok
+
+    machine send(
+        fd: i32,
+        f: @|d|::Frame
+    ) -> bool8
+        reaches TestInterface
+    {
+        let n: u64 = f.size;
+        n >= 14 && n <= 1514 && Tap::write(fd, @f.bytes, n) == (n as i64)
+    }
+
+    machine admit(
+        x: @mutable Setup,
+        p: |config|::Proposal,
+        now: u64
+    ) -> bool8 {
+        let valid: bool8 = |ip|::equal(p.link.local, x.candidate.local) && |admission|::preferred(p, 24000);
+        transition {
+            !(p.status in |config|::Status::Proposed) -> true,
+            !valid -> false,
+            _ -> |admission|::begin(@mutable x.task, p, now, 100)
         }
     }
 }
