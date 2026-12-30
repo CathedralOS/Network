@@ -2,6 +2,66 @@
 
 [Inspector guide](../README.md) · [DNS over TCP fields](events.md#query-dns-over-tcp-across-conversations) · [Capture output](captures.md#filtered-capture-output)
 
+## Follow a truncated UDP answer
+
+Run `--dns --fallback` to check whether a client retried over TCP.
+This [guest trace](../../../tests/differential/dns-fallback/README.md)
+contains a resolver that sets the DNS TC bit and then replies over TCP.
+
+```sh
+gzip -dc tests/differential/dns-fallback/resources.pcap.gz >build/fallback.pcap
+build/inspect/inspect build/fallback.pcap --dns --fallback --where 'dns.qname=omega.invalid'
+build/inspect/inspect build/fallback.pcap --decode dns 53 --tsv dns.id,dns.answer.a --where 'frame.number=8'
+```
+
+The UDP query in packet 1 receives a truncated response in packet 2.
+TCP stream 0 completes its query in packet 6, 238.293 ms after packet 2.
+The reply completes in packet 8, 323.721 ms after packet 1. The second
+command inspects that response's address separately.
+
+The filter sees the **UDP response packet**. All observations, including
+hidden ones, contribute to correlation. The JSON Lines output has one
+`dns_fallback` row per selected TC response in capture order and one
+`dns_fallback_summary` at EOF. Question names and answer bodies stay
+private. A four-byte DNS prefix with the ID, response flag and TC bit
+is sufficient for an `invalid_udp` row.
+
+| Field | Meaning |
+| --- | --- |
+| `packet`, `udp.request`, `udp.id` | Truncated response, paired question when known and UDP transaction ID |
+| `tcp.stream`, `tcp.id` | Original TCP stream and independent transaction ID |
+| `tcp.query`, `tcp.response` | Message completion packets. The corresponding `_start` and `_number` fields give the opening packet and ordinal per sender |
+| `tcp.rcode`, `tcp.answers` | Reply header result code and declared answer count |
+| `tcp.response_state` | Final responder stream state. With `no_reply`, distinguish `partial` framing from an `open` sender without a complete answer |
+| `retry`, `elapsed` | Seconds from TC to completed TCP query and from first UDP query to completed TCP reply |
+| `udp.time_ticks`, `retry_ticks`, `tcp.time_ticks`, `elapsed_ticks` | Exact intervals on this interface's clock. The first three sum to the last when all clocks are usable |
+
+A candidate must have one valid question, a unique UDP pair and a later
+TCP query on the same section, interface, device, VLAN stack, IP family,
+client IP and resolver IP. Both transports use server port 53. The query
+type, class and case-insensitive name must match. Client ports and IDs
+can change. The TCP message must start after the TC packet and complete
+less than 30 seconds later. Within the TCP stream a separate pairing
+check links its reply. Timing uses completion packets. A missing or
+backward final timestamp omits the affected durations.
+
+| Status | Interpretation |
+| --- | --- |
+| `answered`, `tcp_truncated` | Linked TCP response without or with TC. Check the result code independently |
+| `no_retry`, `no_reply` | No eligible observed TCP query or no paired reply yet |
+| `invalid_udp`, `invalid_tcp` | The observed response failed DNS validation |
+| `unpaired_udp`, `ambiguous_udp` | Missing unique UDP origin |
+| `ambiguous_retry`, `ambiguous_tcp` | Competing TC candidates or a disputed TCP reply |
+| `late`, `untimed`, `backward` | The query missed the window or a required clock failed |
+
+The result is passive evidence of a possible retry. Packet loss,
+unobserved queries and shared addresses limit attribution. Review the
+summary for framing gaps, partial data, midstream starts and overlaps.
+The strict [TCP decoder](events.md#query-dns-over-tcp-across-conversations)
+requires in-order traffic. The command accepts a pipe and buffers up to
+256 TC replies, 32 UDP interface histories and 4,096 conversations.
+A tracker eviction or budget failure returns exit 4 before reporting.
+
 ## DNS over UDP
 
 Use `--dns --capture-exchanges` with ordinary packet fields on a seekable
