@@ -1,0 +1,155 @@
+use tcp.omg;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/console/console.omg;
+use {system}/network/network.omg as net;
+use {network_host}/datagram.omg as udp;
+use {network_dns}/wire.omg as dns;
+use {network_dns}/rrset.omg as rr;
+use {network_dns_client}/cache.omg;
+use {network_dns_client}/resolver.omg;
+
+public machine main()
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive + |proc|::ProcessExit + |io|::StandardOutput
+{
+    let local: |net|::EndpointAddress = |net|::ipv4_endpoint(127, 0, 0, 1, 0);
+    let remote: |net|::EndpointAddress = |net|::ipv4_endpoint(127, 0, 0, 1, 15355);
+    let ok: bool8 = match blocks? |net|::NetworkService::bind_datagram(local) {
+        |net|::DatagramSocketOutcome::Ok { socket } -> {
+            mutable client: |net|::DatagramSocket = move socket;
+            let passed: bool8 = blocks? run(@mutable client, remote);
+            let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(client);
+            passed && (closed in |net|::NetworkUnitOutcome::Ok)
+        },
+        _ -> false
+    };
+    match ok {
+        true -> |console|::Console::write_line("Resolver passed. CNAME, two A addresses, AAAA, negative cache and UDP to TCP fallback."),
+        false -> |console|::Console::write_line("Resolver fixture failed. Check the local authoritative listener and zone.")
+    };
+    let code: i32 = match ok {
+        true -> 0,
+        false -> 1
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+// Fixed IDs and seconds belong only to this deterministic fixture.
+machine run(
+    socket: @mutable |net|::DatagramSocket,
+    peer: |net|::EndpointAddress
+) -> bool8
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable c: |cache|::Cache;
+    mutable t: |resolver|::Lookup;
+    let policy: |resolver|::Policy = |resolver|::Policy { peer: 1, timeout: 5, attempts: 1, allow_tcp: true };
+    let a: bool8 = |resolver|::begin(@mutable t, @mutable c, "www.example.test", 1, policy, 0) && blocks? ask(socket, peer, @mutable t, @mutable c, 100, 0)
+        && t.result.status == |dns|::OK && t.result.hops == 1 && t.result.count == 2 && t.result.ttl == 120 && check_ipv4(@t, 0) && check_ipv4(@t, 1)
+        && t.result.addresses[0].bytes[3] != t.result.addresses[1].bytes[3];
+    let aaaa: bool8 = a && |resolver|::begin(@mutable t, @mutable c, "api.example.test", 28, policy, 1) && blocks? ask(
+        socket,
+        peer,
+        @mutable t,
+        @mutable c,
+        101,
+        1
+    ) && t.result.status == |dns|::OK && t.result.count == 1 && v6(@t.result.addresses[0]) && t.result.addresses[0].bytes[15] == 7;
+    let negative: bool8 = aaaa && |resolver|::begin(@mutable t, @mutable c, "absent.example.test", 1, policy, 2) && blocks? ask(
+        socket,
+        peer,
+        @mutable t,
+        @mutable c,
+        102,
+        2
+    ) && t.result.status == |dns|::NXDOMAIN && t.result.ttl == 120 && |resolver|::begin(@mutable t, @mutable c, "absent.example.test", 1, policy, 3)
+        && t.cached && t.result.ttl == 119 && t.result.status == |dns|::NXDOMAIN;
+    let fallback: bool8 = negative && |resolver|::begin(@mutable t, @mutable c, "large.example.test", 28, policy, 4) && blocks? ask(
+        socket,
+        peer,
+        @mutable t,
+        @mutable c,
+        103,
+        4
+    ) && t.tcp && (t.phase in |resolver|::Phase::Ready) && blocks? |tcp|::resolve(peer, @mutable t, @mutable c);
+    fallback && (t.phase in |resolver|::Phase::Complete) && t.result.status == |dns|::OK && t.result.hops == 1 && t.result.count == 8 && range(@t.result, 0)
+}
+
+machine check_ipv4(
+    t: @|resolver|::Lookup,
+    i: u64
+) -> bool8
+    requires i < 8
+{
+    let a: [u8; 16] = t.result.addresses[i].bytes;
+    t.result.addresses[i].length == 4 && a[0] == 192 && a[1] == 0 && a[2] == 2 && (a[3] == 7 || a[3] == 8)
+}
+
+machine ask(
+    socket: @mutable |net|::DatagramSocket,
+    peer: |net|::EndpointAddress,
+    t: @mutable |resolver|::Lookup,
+    c: @mutable |cache|::Cache,
+    id: u16,
+    now: u64
+) -> bool8
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+{
+    mutable output: [u8; 512];
+    mutable input: [u8; 513];
+    let n: u64 = |resolver|::prepare(t, @mutable output[..], id, now);
+    let written: bool8 = match n > 0 && n <= 512 {
+        true ->
+            match blocks? |net|::NetworkService::send_datagram_to(socket, peer, @output[..n]) {
+                |net|::TransferOutcome::Ok { count } -> count == n,
+                _ -> false
+            },
+        false -> false
+    };
+    let generation: u64 = t.generation;
+    let ok: bool8 = match written && |resolver|::sent(t, generation, now, true) {
+        true ->
+            match blocks? |udp|::receive(socket, @mutable input[..], 1000) {
+                |net|::DatagramReceiveOutcome::Ok { count, peer as sender } ->
+                    count >= 12 && count <= 512 && (input[2] & 4) != 0 && |udp|::same_peer(sender, peer) && |resolver|::receive(
+                        t,
+                        c,
+                        generation,
+                        1,
+                        false,
+                        now,
+                        @input[..count]
+                    ),
+                _ -> false
+            },
+        false -> false
+    };
+    ok
+}
+
+machine v6(
+    a: @|rr|::Address
+) -> bool8 {
+    a.length == 16 && a.bytes[0] == 32 && a.bytes[1] == 1 && a.bytes[2] == 13 && a.bytes[3] == 184 && a.bytes[4] == 0 && a.bytes[5] == 0 && a.bytes[6] == 0
+        && a.bytes[7] == 0 && a.bytes[8] == 0 && a.bytes[9] == 0 && a.bytes[10] == 0 && a.bytes[11] == 0 && a.bytes[12] == 0 && a.bytes[13] == 0
+        && a.bytes[14] == 0
+}
+
+machine range(
+    r: @|rr|::Result,
+    i: u64
+) -> bool8
+    requires i <= 8
+    terminates by 8u64 - i
+{
+    let valid: bool8 = i < 8 && v6(@r.addresses[i]) && r.addresses[i].bytes[15] >= 1 && r.addresses[i].bytes[15] <= 8;
+    transition {
+        i == 8 -> true,
+        !valid -> false,
+        _ -> range(r, i + 1)
+    }
+}
