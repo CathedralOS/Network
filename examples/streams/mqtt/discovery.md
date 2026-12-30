@@ -88,3 +88,21 @@ build/inspect/inspect build/guest-mdns-approved-6.pcap \
 Offline replay verifies the question and response, the address
 decision implied by the payload and all guest TCP traffic. The guest
 logs establish how tasks actually handled the answer.
+
+## Recorded runs
+
+Both fresh builds used Network `8ab0b9a9a2fb684380962ee9147b339b7e0bd758`,
+Cathedral `cca8bf49` and Omega `e1b53fc`. Each passed 124 native and
+Psi comparisons and booted twice. The table gives packet numbers.
+
+| Capture | Question | Unicast answer | First TCP SYN | Active TCP SYN | Guest exit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [IPv4 approved](approved-4.pcap.gz) | 16 | 17 | 20 | 51 | 0 |
+| [IPv4 alternate](alternate-4.pcap.gz) | 16 | 17 | None | None | 37 |
+| [IPv6 approved](approved-6.pcap.gz) | 13 | 14 | 17 | 54 | 0 |
+| [IPv6 alternate](alternate-6.pcap.gz) | 13 | 14 | None | None | 37 |
+
+The approved connections reached zero receive credit at packets 45
+and 48 respectively before the active session connected. In each
+alternate run the observer received no reply, both applications failed
+to open a stream and the provider reported no grant.
