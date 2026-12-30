@@ -1,0 +1,142 @@
+// One explicitly authorized closed byte interval. Resume by granting
+// the next interval with the previously exposed strong entity-tag.
+use browser.omg;
+use stream.omg;
+use quic_stream.omg;
+use {network_navigation}/browser.omg as navigation;
+use {network_hosted_http}/fetch.omg as http;
+use {network_http}/request_fields.omg;
+use {network_http}/range.omg as ranges;
+use {network_cors}/cors.omg;
+use {network_url}/target.omg as url;
+
+public data Grant<'request> {
+    target: |stream|::Grant<'request>;
+    interval: |ranges|::Interval;
+    if_range: @'request [u8];
+    previous_size: u64;
+    require_tag: bool8;
+}
+
+public data Result [copy] {
+    response: |browser|::Result;
+    part: |ranges|::Part;
+}
+
+public machine get_from<State, const Sink: |stream|::Publish<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @Grant,
+    address: @[u8],
+    limits: |stream|::Limits,
+    state: @mutable State
+) -> Result
+    blocks?
+    terminates?
+{
+    blocks? execute::<State, |stream|::tcp::<State, Sink>>(app, grant, address, limits, "", false, state)
+}
+
+public machine get_from_quic<State, const Sink: |stream|::Publish<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @Grant,
+    local: @[u8],
+    address: @[u8],
+    limits: |stream|::Limits,
+    state: @mutable State
+) -> Result
+    blocks?
+    terminates?
+{
+    let result: Result = match |quic_stream|::route(@grant.target, local) {
+        true -> {
+            blocks? execute::<State, |quic_stream|::transfer::<State, Sink>>(app, grant, address, limits, local, true, state)
+        },
+        false -> Result {
+                response: |browser|::Result { outcome: |browser|::REFUSED, .. },
+                ..
+            }
+    };
+    result
+}
+
+machine prepare(
+    grant: @Grant,
+    source: @|url|::Target,
+    target: @|url|::Target,
+    actual: @mutable |http|::Cross
+) -> |cors|::Plan {
+    mutable fields: [u8; 1024];
+    let size: u64 = |ranges|::write(grant.interval, @mutable actual.range.bytes[..]);
+    actual.range.length = size;
+    let prefix: u64 = match size > 0 && size <= 43 {
+        true -> |browser|::append(@mutable fields[..], 0, "Range: ", @actual.range.bytes[..size]),
+        false -> 1025
+    };
+    let end: u64 = |browser|::append(@mutable fields[..], prefix, "If-Range: ", grant.if_range);
+    let policy: |cors|::Context = |cors|::Context {
+        mode: |cors|::CORS,
+        credentials: |cors|::OMIT,
+        partition: grant.target.partition,
+        ..
+    };
+    let plan: |cors|::Plan = match end <= 1024 && |browser|::set(@mutable actual.if_range, grant.if_range) {
+        true -> |cors|::plan(source, target, @policy, "GET", @fields[..end]),
+        false -> |cors|::Plan { .. }
+    };
+    actual.origin = plan.origin;
+    actual.origin_length = plan.origin_length;
+    plan
+}
+
+machine execute<State, const Send: |stream|::Driver<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @Grant,
+    address: @[u8],
+    limits: |stream|::Limits,
+    local: @[u8],
+    extended_roots: bool8,
+    state: @mutable State
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable gate: |stream|::Gate;
+    gate.deadline = |stream|::now() +| (limits.total_ms as u64);
+    gate.partial = true;
+    gate.interval = grant.interval;
+    let size: u64 = |ranges|::length(grant.interval);
+    let conditional: bool8 = grant.if_range.length != 0;
+    gate.previous_size = grant.previous_size;
+    gate.require_tag = grant.require_tag || conditional;
+    let allowed: bool8 = (conditional == (grant.previous_size > 0)) && grant.previous_size < 1000000000000000000 && size > 0 && size <= limits.max_encoded
+        && size <= limits.max_decoded && (!conditional || (grant.target.allow_options && |ranges|::strong(grant.if_range)));
+    let target: |url|::Target = match allowed {
+        true -> |stream|::target (app, @grant.target, address, limits, extended_roots),
+        false -> |url|::Target { status: |url|::INVALID, .. }
+    };
+    let source: |url|::Target = |url|::prepare(grant.target.source);
+    mutable actual: |http|::Cross;
+    gate.plan = match target.status == |url|::OK {
+        true -> prepare(grant, @source, @target, @mutable actual),
+        false -> |cors|::Plan { .. }
+    };
+    gate.validator = actual.if_range;
+    mutable preflight: |http|::Cross;
+    let ready: u8 = match {
+        !allowed || !gate.plan.send_origin || gate.plan.credentialed || !|request_fields|::valid_stream(@actual, grant.target.allow_options) ->
+            |browser|::REFUSED,
+        !conditional && gate.plan.action == |cors|::CHECK -> |browser|::OK,
+        !conditional || gate.plan.action != |cors|::PREFLIGHT || !|browser|::preflight_fields(@gate.plan, @mutable preflight) -> |browser|::REFUSED,
+        _ -> blocks? |stream|::exchange::<State,
+        Send>(@grant.target, local, @preflight, limits, "", @mutable gate, state)
+    };
+    let outcome: u8 = match ready == |browser|::OK {
+        true -> blocks? |stream|::exchange::<State,
+        Send>(@grant.target, local, @actual, limits, "", @mutable gate, state), false -> ready
+    };
+    let response: |browser|::Result = |stream|::finish(@mutable gate, outcome);
+    transition outcome == |browser|::OK {
+        true -> Result { response: response, part: gate.part },
+        false -> Result { response: response, .. }
+    }
+}

@@ -27,6 +27,11 @@ The [streaming CORS entry](../cors/#streaming-anonymous-responses)
 uses `fetch.anonymous_download` for independent header, idle and total
 deadlines. It checks the raw head and filters fields before delivery.
 
+For an identity-coded interval use
+[range.get_from_quic](../cors/#read-one-interval). The trusted adapter
+checks preflight before sending If-Range and requires a matching 206
+before publishing any bytes. Buffered GETs reject these fields.
+
 For a [cross-origin binary PUT](../cors/#send-one-binary-put), use
 `put.put_to_quic`. The trusted adapter verifies a fresh preflight
 before calling `fetch.anonymous_put` with a nonempty upload. Flow
