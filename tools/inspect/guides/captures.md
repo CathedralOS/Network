@@ -458,9 +458,28 @@ and writing. The selection reserves about 4.13 MiB of virtual
 memory for a bit per possible flow, 65,536 read checks and a 1 MiB
 cache touched only for [filtered object export](objects.md#export-by-transfer-filter). Each read fills the remaining
 space in a 1 MiB window, so the exact file limit depends on record
-boundaries. The normal flow and decoder limits apply. The TCP profile and
-[mixed service timelines](timeline.md#save-flows-behind-matching-events)
-accept [`--flows`](filters.md#size-the-flow-index).
+boundaries. The normal flow and decoder limits apply. Use
+[`--flows`](events.md#inspect-services-in-busy-captures) to size the
+index for application decoders, `--tcp` and
+[mixed service timelines](timeline.md#save-flows-behind-matching-events).
+
+For out-of-order TCP payloads, put [`--reorder`](reordering.md)
+after `--capture-flows` and before `--flows` or `--where`. A missing
+segment can arrive later and complete a message. The filter sees
+the packet where the decoder delivers that message. Export keeps
+the entire conversation in the original order.
+
+```sh
+make -f tests/differential/Makefile reordered-payload
+build/inspect/inspect build/differential/reorder/dns --decode dns 53 \
+  --capture-flows --reorder --flows 1 --where 'dns.id=45057 && frame.number=4' >build/dns-queued.pcap
+```
+
+Here packet 4 supplies the missing length byte for two questions
+whose payload arrived in packet 3. The DNS ID matches one question,
+so all nine original TCP packets survive. With `--reorder`, an unresolved
+queue, a disputed retransmission or failed sequence checks in any
+decoded conversation cause exit 9 before any output.
 
 Check the process exit code before using a subset. A pipe fails with
 code 3. Exhausting a flow, read-check or decoder budget on the first
