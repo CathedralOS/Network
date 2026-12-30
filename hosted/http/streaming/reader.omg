@@ -1,0 +1,165 @@
+// Decode one framed response while its transport owns the socket.
+// The driver can feed the private cursor only through its selected Push.
+// No native handles or unfiltered fields reach the application sink.
+use {network_http}/metadata.omg;
+use {omega}/language/core/collections/slice.omg;
+use model.omg;
+use provider.omg;
+use decoding.omg;
+use representation.omg as buffered;
+
+public data Push<State, Cursor> = machine(
+    cursor: @mutable Cursor,
+    state: @mutable State,
+    status: u32,
+    headers: @|metadata|::Block,
+    bytes: @[u8],
+    deadline_ms: u64
+) -> bool8;
+public data Driver<Request> =
+
+machine<State, Cursor, const Feed: Push<State, Cursor>>(
+    request: @mutable Request,
+    state: @mutable State,
+    cursor: @mutable Cursor
+) -> bool8
+    blocks?;
+
+public data Inspect = machine(response: @|model|::Response, fields: @|model|::Block) -> bool8;
+public data Publish<State> = machine(state: @mutable State, status: u32, media: @|model|::Header, bytes: @[u8]) -> bool8;
+
+data Reader {
+    decoder: |decoding|::Decoder;
+    packet_bytes: [u8; 65536];
+    deadline_ms: u64;
+    status: u32;
+    max_encoded: u64;
+    max_decoded: u64;
+    outcome: u8;
+}
+
+// Request owns the provider's result. An interrupted transport may return
+// after earlier spans have reached the sink. Only a successful return from
+// Drive permits EOF, including checksum, trailer and length verification.
+public machine read<Request, State, const Drive: Driver<Request>, const Filter: Inspect, const Sink: Publish<State>>(
+    request: @mutable Request,
+    state: @mutable State,
+    max_encoded: u64,
+    max_decoded: u64
+) -> |buffered|::Result
+    blocks?
+{
+    mutable reader: Reader;
+    reader.max_encoded = max_encoded;
+    reader.max_decoded = max_decoded;
+    let limits: bool8 = max_encoded > 0 && max_encoded <= 16777216 && max_decoded > 0 && max_decoded <= 16777216;
+    let complete: bool8 = limits && blocks? Drive::<State, Reader, feed::<State, Filter, Sink>>(request, state, @mutable reader);
+    let outcome: u8 = match {
+        !limits -> |model|::REFUSED,
+        reader.outcome != 0 -> reader.outcome,
+        !complete || reader.status == 0 -> |model|::FAILED,
+        _ -> consume::<State,
+        Sink>(@mutable reader, state, "")
+    };
+    |decoding|::release_decoder(@reader.decoder);
+    |buffered|::Result { outcome: outcome, length: reader.decoder.delivered }
+}
+
+machine feed<State, const Filter: Inspect, const Sink: Publish<State>>(
+    reader: @mutable Reader,
+    state: @mutable State,
+    status: u32,
+    headers: @|metadata|::Block,
+    bytes: @[u8],
+    deadline_ms: u64
+) -> bool8 {
+    let outcome: u8 = match {
+        reader.outcome != 0 -> reader.outcome,
+        deadline_ms <= |provider|::Streaming::monotonic() / 1000 -> |model|::TOTAL_TIMEOUT,
+        reader.status == 0 && bytes.length == 0 && status >= 200 && status <= 599 -> {
+            reader.deadline_ms = deadline_ms;
+            reader.status = status;
+            open::<State, Filter, Sink>(reader, state, headers)
+        },
+        reader.status != status || reader.status == 0 || reader.deadline_ms != deadline_ms || bytes.length == 0 || bytes.length > 2048 -> |model|::FAILED,
+        _ -> consume::<State,
+        Sink>(reader, state, bytes)
+    };
+    reader.outcome = outcome;
+    outcome == 0
+}
+
+machine open<State, const Filter: Inspect, const Sink: Publish<State>>(
+    reader: @mutable Reader,
+    state: @mutable State,
+    headers: @|metadata|::Block
+) -> u8 {
+    mutable response: |model|::Response;
+    response.status = reader.status;
+    mutable fields: |model|::Block;
+    let framed: bool8 = |buffered|::read_fields(@mutable response, @mutable fields, headers) && Filter(@response, @fields);
+    let empty: bool8 = reader.status == 204 || reader.status == 304;
+    let outcome: u8 = match {
+        !framed -> |model|::REFUSED,
+        |decoding|::configure_decode(@mutable reader.decoder, @fields, 0, empty) != |model|::OK || reader.decoder.chunked -> |model|::BAD_ENCODING,
+        reader.decoder.known && reader.decoder.expected > reader.max_encoded -> |model|::LIMIT,
+        !Sink(state, reader.status, @response.content_type, "") -> |model|::CANCELLED,
+        _ -> 0
+    };
+    outcome
+}
+
+machine consume<State, const Sink: Publish<State>>(
+    reader: @mutable Reader,
+    state: @mutable State,
+    bytes: @[u8]
+) -> u8 {
+    let packet: u64 = match |slice|::copy_bytes_range(bytes, @mutable reader.packet_bytes[..], 0, 0, bytes.length) {
+        true -> |provider|::Streaming::bytes(@reader.packet_bytes, bytes.length),
+        false -> 0
+    };
+    let accepted: bool8 = packet != 0 && |decoding|::accept_input(@mutable reader.decoder, packet);
+    transition accepted {
+        false -> |model|::FAILED,
+        true -> drain::<State,
+        Sink>(reader, state, reader.max_decoded +| 2050)
+    }
+}
+
+// Each conversion consumes input, emits bytes, or reaches a terminal
+// result. Check the same monotonic deadline between expanded spans.
+machine drain<State, const Sink: Publish<State>>(
+    reader: @mutable Reader,
+    state: @mutable State,
+    fuel: u64
+) -> u8
+    terminates by fuel
+{
+    let status: u8 = |decoding|::decode(@mutable reader.decoder, reader.max_encoded);
+    let produced: u64 = reader.decoder.produced;
+    let delivered: u64 = reader.decoder.delivered +| produced;
+    mutable empty: |model|::Header;
+    let outcome: u8 = match {
+        status != 0 -> status,
+        reader.deadline_ms <= |provider|::Streaming::monotonic() / 1000 -> |model|::TOTAL_TIMEOUT,
+        produced > 2048 || delivered > reader.max_decoded || fuel == 0 -> |model|::LIMIT,
+        produced == 0 -> 0,
+        _ -> {
+            reader.decoder.delivered = delivered;
+            match Sink(state, reader.status, @empty, @reader.decoder.output[..produced]) {
+                true -> 0,
+                false -> |model|::CANCELLED
+            }
+        }
+    };
+    let expired: bool8 = reader.deadline_ms <= |provider|::Streaming::monotonic() / 1000;
+    let ready: bool8 = |decoding|::needs_input(@reader.decoder);
+    transition {
+        outcome != 0 -> outcome,
+        expired -> |model|::TOTAL_TIMEOUT,
+        ready -> 0,
+        fuel == 0 -> |model|::LIMIT,
+        _ -> drain::<State,
+        Sink>(reader, state, fuel - 1)
+    }
+}

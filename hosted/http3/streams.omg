@@ -48,7 +48,11 @@ machine issue(
             connection.issued = stream_index +| 1;
             match connection.timed && stream_index < 8 {
                 true -> {
-                    connection.streams[stream_index].expires = |deadlines|::now() +| (connection.streams[stream_index].budget_ms as u64);
+                    let expires: u64 = |deadlines|::now() +| (connection.streams[stream_index].budget_ms as u64);
+                    connection.streams[stream_index].expires = match !connection.negotiate || !connection.binary || expires < connection.deadline {
+                        true -> expires,
+                        false -> connection.deadline
+                    };
                 },
                 false -> {}
             };
@@ -203,7 +207,7 @@ machine submit(
         _ -> count
     };
     let next: u64 = field_count *| 4;
-    let size_fields: u64 = match connection.binary && next <= 32 {
+    let size_fields: u64 = match connection.binary && !connection.negotiate && next <= 32 {
         true -> {
             headers[next] = address_of(@coding) as u64;
             headers[next + 1] = 15;
@@ -315,9 +319,10 @@ machine expire(
     }
 }
 
-machine events<State, const Sink: |delivery|::Receive<State>>(
+machine events<Context, State, const Sink: |delivery|::Receive<Context, State>>(
     connection: @mutable |model|::Connection,
     body: @mutable [u8],
+    context: @mutable Context,
     state: @mutable State,
     fuel: u64
 ) -> u8
@@ -352,7 +357,15 @@ machine events<State, const Sink: |delivery|::Receive<State>>(
                     let final: bool8 = code == 0 && connection.streams[stream_index].response.status >= 200;
                     let premature: bool8 = final && connection.streams[stream_index].pending.sent != connection.streams[stream_index].pending.upload.length;
                     let deliver: bool8 = final && !premature && connection.incremental;
-                    match deliver && !Sink(state, stream_index, @connection.streams[stream_index].response, @connection.streams[stream_index].headers, "") {
+                    match deliver && !Sink(
+                            context,
+                            state,
+                            stream_index,
+                            @connection.streams[stream_index].response,
+                            @connection.streams[stream_index].headers,
+                            "",
+                            connection.streams[stream_index].expires
+                        ) {
                         true -> |model|::CANCELLED,
                         false ->
                             match premature {
@@ -361,8 +374,8 @@ machine events<State, const Sink: |delivery|::Receive<State>>(
                             }
                     }
                 },
-                kind == EVENT_DATA && connection.streams[stream_index].response.status >= 200 -> payload::<State,
-                Sink>(connection, body, state, stream_index), kind == EVENT_FINISHED && connection.streams[stream_index].pending.sent != connection.streams[stream_index].pending.upload.length ->
+                kind == EVENT_DATA && connection.streams[stream_index].response.status >= 200 -> payload::<Context,
+                State, Sink>(connection, body, context, state, stream_index), kind == EVENT_FINISHED && connection.streams[stream_index].pending.sent != connection.streams[stream_index].pending.upload.length ->
                     |model|::PROTOCOL,
                 kind == EVENT_FINISHED && |fields|::complete(@connection.streams[stream_index].section, connection.streams[stream_index].response.length) -> {
                     connection.streams[stream_index].response.outcome = |model|::OK;
@@ -386,8 +399,8 @@ machine events<State, const Sink: |delivery|::Receive<State>>(
         stream == -1 -> 0,
         status != 0 -> status,
         fuel == 0 -> |model|::LIMIT,
-        _ -> events::<State,
-        Sink>(connection, body, state, fuel - 1)
+        _ -> events::<Context,
+        State, Sink>(connection, body, context, state, fuel - 1)
     }
 }
 
@@ -410,9 +423,10 @@ machine cancel(
     }
 }
 
-machine payload<State, const Sink: |delivery|::Receive<State>>(
+machine payload<Context, State, const Sink: |delivery|::Receive<Context, State>>(
     connection: @mutable |model|::Connection,
     body: @mutable [u8],
+    context: @mutable Context,
     state: @mutable State,
     stream_index: u64
 ) -> u8
@@ -422,10 +436,10 @@ machine payload<State, const Sink: |delivery|::Receive<State>>(
     let start: u64 = connection.streams[stream_index].offset;
     let end: u64 = connection.streams[stream_index].end;
     let status: u8 = match {
-        connection.incremental -> drain::<State,
-        Sink>(connection.http, connection.quic, id, @mutable connection.streams[stream_index], body, state, true, connection.binary, 1024), start <= end && end <= body.length ->
-            drain::<State,
-        Sink>(connection.http, connection.quic, id, @mutable connection.streams[stream_index], @mutable body[start..end], state, false, false, 1024), _ ->
+        connection.incremental -> drain::<Context,
+        State, Sink>(connection.http, connection.quic, id, @mutable connection.streams[stream_index], body, context, state, true, connection.binary, 1024), start <= end && end <= body.length ->
+            drain::<Context,
+        State, Sink>(connection.http, connection.quic, id, @mutable connection.streams[stream_index], @mutable body[start..end], context, state, false, false, 1024), _ ->
             |model|::LIMIT
     };
     status
@@ -452,12 +466,13 @@ machine headers(
     status
 }
 
-machine drain<State, const Sink: |delivery|::Receive<State>>(
+machine drain<Context, State, const Sink: |delivery|::Receive<Context, State>>(
     http: u64,
     quic: u64,
     stream_id: u64,
     stream: @mutable |model|::Stream,
     body: @mutable [u8],
+    context: @mutable Context,
     state: @mutable State,
     incremental: bool8,
     binary: bool8,
@@ -487,7 +502,7 @@ machine drain<State, const Sink: |delivery|::Receive<State>>(
         size <= 0 -> |model|::PROTOCOL,
         chunk_length > 16384 || fuel == 0 || count > stream.end -| stream.offset -> |model|::LIMIT,
         incremental -> {
-            let accepted: bool8 = Sink(state, stream_id / 4, @stream.response, @stream.headers, @chunk[..chunk_length]);
+            let accepted: bool8 = Sink(context, state, stream_id / 4, @stream.response, @stream.headers, @chunk[..chunk_length], stream.expires);
             match accepted {
                 true -> 0,
                 false -> |model|::CANCELLED
@@ -506,8 +521,8 @@ machine drain<State, const Sink: |delivery|::Receive<State>>(
     transition {
         size == -1 -> 0,
         result != 0 || fuel == 0 -> result,
-        _ -> drain::<State,
-        Sink>(http, quic, stream_id, stream, body, state, incremental, binary, fuel - 1)
+        _ -> drain::<Context,
+        State, Sink>(http, quic, stream_id, stream, body, context, state, incremental, binary, fuel - 1)
     }
 }
 

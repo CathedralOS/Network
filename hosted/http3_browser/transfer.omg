@@ -1,3 +1,5 @@
+use {network_hosted_http}/streaming/reader.omg;
+use {network_hosted_http}/representation.omg;
 // One authorized binary operation on the origin port. Never follow
 // redirects, retry a write, or use an advertised alternative endpoint.
 use {network_navigation}/stream.omg;
@@ -36,20 +38,7 @@ public machine transfer<Input, State, const Reader: |source|::Generate<Input>, c
     mutable exchange: |stream|::Exchange;
     mutable request: |h3|::Request;
     mutable headers: [|h3|::Block; 1];
-    let read: bool8 = method == |h3|::GET && options.upload_length == 0;
-    let write: bool8 = (method == |h3|::POST || method == |h3|::PUT) && options.upload_length > 0 && options.upload_length <= 268435456;
-    let valid: bool8 = method == options.method && (read || write) && options.max_response > 0 && options.max_response <= 16777216 && options.response_ms > 0
-        && options.response_ms <= options.total_ms && grant.length <= 267 && path.length <= 4096 && |slice|::copy_bytes_range(
-        grant,
-        @mutable request.url[..],
-        0,
-        0,
-        grant.length
-    ) && |slice|::copy_bytes_range(path, @mutable request.url[..], 0, grant.length, path.length);
-    let started: u8 = match valid {
-        false -> |nav|::REFUSED,
-        true -> |stream|::begin_extended(@mutable session.app, credentials, partition, grant, method, path, address, ca, options.total_ms, @mutable exchange)
-    };
+    let started: u8 = begin(session, credentials, partition, grant, method, path, address, ca, options, @mutable exchange, @mutable request);
     let result: |stream|::Result = match started == |nav|::OK {
         false -> |stream|::Result { outcome: started, transport: |h3|::REFUSED, .. },
         true -> {
@@ -84,6 +73,106 @@ public machine transfer<Input, State, const Reader: |source|::Generate<Input>, c
                 transport: reply.outcome,
                 status: reply.status,
                 delivered: reply.length,
+                accepted: exchange.page.accepted,
+                ignored: exchange.page.ignored
+            }
+        }
+    };
+    result
+}
+
+machine begin(
+    session: @mutable |session|::Session,
+    credentials: u8,
+    partition: u64,
+    grant: @[u8],
+    method: u8,
+    path: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    options: Options,
+    exchange: @mutable |stream|::Exchange,
+    request: @mutable |h3|::Request
+) -> u8 {
+    let read: bool8 = method == |h3|::GET && options.upload_length == 0;
+    let write: bool8 = (method == |h3|::POST || method == |h3|::PUT) && options.upload_length > 0 && options.upload_length <= 268435456;
+    let valid: bool8 = method == options.method && (read || write) && options.max_response > 0 && options.max_response <= 16777216 && options.response_ms > 0
+        && options.response_ms <= options.total_ms && grant.length <= 267 && path.length <= 4096 && |slice|::copy_bytes_range(
+        grant,
+        @mutable request.url[..],
+        0,
+        0,
+        grant.length
+    ) && |slice|::copy_bytes_range(path, @mutable request.url[..], 0, grant.length, path.length);
+    let started: u8 = match valid {
+        false -> |nav|::REFUSED,
+        true -> |stream|::begin_extended(@mutable session.app, credentials, partition, grant, method, path, address, ca, options.total_ms, exchange)
+    };
+    started
+}
+
+// Opt into decoded response spans for a bodyless GET only. The existing
+// max_response is the decoded budget. Bound the wire bytes independently.
+public machine get_decoded<'request, State, const Sink: |stream|::Publish<State>>(
+    session: @mutable |session|::Session,
+    credentials: u8,
+    partition: u64,
+    grant: @'request [u8],
+    path: @[u8],
+    address: @[u8],
+    ca: @'request [u8],
+    local: @'request [u8],
+    peer: @'request [u8],
+    options: Options,
+    max_encoded: u64,
+    state: @mutable State
+) -> |stream|::Result
+    blocks?
+{
+    mutable exchange: |stream|::Exchange;
+    mutable request: |h3|::Request;
+    let started: u8 = match max_encoded > 0 && max_encoded <= 16777216 {
+        true -> begin(session, credentials, partition, grant, |h3|::GET, path, address, ca, options, @mutable exchange, @mutable request),
+        false -> |nav|::REFUSED
+    };
+    let result: |stream|::Result = match started == |nav|::OK {
+        false -> |stream|::Result { outcome: started, transport: |h3|::REFUSED, .. },
+        true -> {
+            request.capacity = max_encoded;
+            request.length = grant.length +| path.length;
+            mutable task: |h3|::Download = |h3|::Download {
+                request: request,
+                grant: grant,
+                source: local,
+                peer: peer,
+                ca: ca,
+                cookie: |h3|::Cookie { bytes: exchange.cookie, length: exchange.cookie_length },
+                total_ms: options.total_ms,
+                response_ms: options.response_ms,
+                ..
+            };
+            let decoded: |representation|::Result = blocks? |reader|::read::<|h3|::Download<'request>, State, |h3|::download, |stream|::inspect_decoded, Sink>(
+                @mutable task,
+                state,
+                max_encoded,
+                options.max_response
+            );
+            let reply: |h3|::Response = task.response;
+            let outcome: u8 = match {
+                decoded.outcome == |http|::TOTAL_TIMEOUT -> |nav|::TIMEOUT,
+                decoded.outcome == |http|::LIMIT -> |nav|::LIMIT,
+                decoded.outcome == |http|::CANCELLED -> |nav|::STOPPED,
+                decoded.outcome == |http|::REFUSED || decoded.outcome == |http|::BAD_ENCODING -> |nav|::INVALID,
+                reply.outcome == |h3|::CANCELLED -> |nav|::FAILED,
+                reply.outcome != |h3|::OK -> |session|::failure(reply.outcome),
+                decoded.outcome != |http|::OK -> |nav|::FAILED,
+                _ -> |stream|::complete_decoded(@mutable session.app, grant, ca, @mutable exchange, @task.headers[0], reply.status, decoded.length)
+            };
+            |stream|::Result {
+                outcome: outcome,
+                transport: reply.outcome,
+                status: reply.status,
+                delivered: decoded.length,
                 accepted: exchange.page.accepted,
                 ignored: exchange.page.ignored
             }

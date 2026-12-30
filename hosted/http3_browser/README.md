@@ -92,7 +92,7 @@ let result: |stream|::Result = blocks? |binary|::transfer::<Input, State, provid
   application/octet-stream. The [producer](../http/streaming/source.omg)
   receives the exact offset and a borrowed window of at most 4096 bytes.
   Return the initialized length or zero to cancel.
-- All requests specify identity coding. The [sink](../navigation/stream.omg)
+- `transfer` requests identity coding. The [sink](../navigation/stream.omg)
   receives a 2xx status and optional Content-Type with empty bytes, then
   borrowed spans of up to 2048 bytes. Return false to cancel. Redirects,
   non-2xx statuses, any Content-Encoding and ambiguous singleton headers
@@ -106,6 +106,43 @@ let result: |stream|::Result = blocks? |binary|::transfer::<Input, State, provid
   commits cookies and HSTS only on success. OMIT suppresses cookie selection
   and storage. Use SAME_ORIGIN only with a same-site caller.
 
+### Stream a decoded GET
+
+Opt into content negotiation with [transfer.get_decoded](transfer.omg).
+Only a GET grant with zero upload length is valid. Keep the same
+origin, path, peer, profile and callback checks as for `transfer`.
+
+```omega
+let limits: |binary|::Options = |binary|::Options {
+    method: |h3|::GET, upload_length: 0, max_response: 1048576,
+    total_ms: 5000, response_ms: 4000
+};
+let result: |stream|::Result = blocks? |binary|::get_decoded::<State, publish>(
+    @mutable session, |browser|::OMIT, partition, origin,
+    "/download", address, ca, local, peer, limits, 262144, @mutable state
+);
+```
+
+Here the encoded limit is 262144 bytes. The decoded limit is
+`limits.max_response`. Each is independent, positive and at most 16 MiB.
+The [streaming reader](../http/streaming/reader.omg) supports the same
+encodings as page navigation. After an accepted head it sends decoded
+spans of up to 2048 bytes. `delivered` counts bytes presented to the
+sink, including a rejected span. The response timer and total deadline
+are checked during expansion and after the callback returns.
+
+Treat every span as provisional. An invalid checksum, truncated stream
+or trailing bytes can invalidate previously delivered data, even after
+the authenticated HTTP stream completes. Commit the output only after
+both navigation and transport succeed. Returning false cancels further
+delivery. Bound the wait in the callback itself. A blocked callback
+holds the connection until it returns.
+
+The [test build](../../tests/http3_browser/build.omg) uses a pure sink.
+When the sink needs application services, admit those services for
+the browser adapter, the QUIC driver and the HTTP decoder. Keep service
+selection with the trusted application.
+
 ## Content decoding
 
 The browser asks for `gzip, deflate, br` and accepts an unencoded body
@@ -115,7 +152,7 @@ formats, malformed input, incomplete streams and trailing bytes fail
 closed. There is no fallback to the coded body.
 
 The QUIC provider checks Content-Length on the encoded representation.
-After authenticated completion the [HTTP decoder](../http/representation.omg)
+For buffered pages the [HTTP decoder](../http/representation.omg)
 consumes it in 2048-byte windows and writes to a separate bounded buffer.
 This uses GIO, GLib and libbrotlidec. The browser publishes only decoded
 bytes and reports their length. An output budget failure can return
@@ -254,7 +291,7 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 55 socket bindings with
+host, Alt-Used, cookies and paths. It checks 66 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
@@ -270,13 +307,16 @@ TCP upstream inside the nginx fixture waits for the full body. The client
 uses only UDP. The [request transcript](../../tests/http3_browser/transfer.txt)
 checks cookie scope, coding, method and exact write counts for 307 and 421.
 A cancelled producer, cancelled reader, timeout, invalid response fields
-and over-budget reply all leave the prior cookie intact.
+and over-budget reply all leave the prior cookie intact. Decoded GETs
+compare each span against a 131091-byte pattern, including a multi-packet
+zlib stream, highly compressed gzip and Brotli, cancellation, timeout,
+malformed endings, independent limits and a cookie replacement on success.
 
 The [response timer cases](../../tests/http3_browser/deadlines.omg) use
 a rate-limited response and a short sibling. With one stream permitted
 the peer receives the sibling only after cancellation releases credit.
 The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
-zero. Both stream limits require all 55 sockets to close.
+zero. Both stream limits require all 66 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)
