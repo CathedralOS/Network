@@ -40,7 +40,11 @@ run:
 	    else modes=(gallery reordered preview blocked duplicate)
 	    fi
 	elif test "$${TAP_GUEST:-sharing}" = resources; then
-	    if test "$${DNS_TTL:-0}" = 1; then modes=(retain expire replace alias)
+	    if test "$${UPLOAD:-0}" = 1; then
+	        test "$${DNS_TTL:-0}" = 0 && test "$${DNS_TCP:-0}" = 0 || exit 1
+	        export http_profile=resources/upload
+	        modes=(upload retry conflict-put early)
+	    elif test "$${DNS_TTL:-0}" = 1; then modes=(retain expire replace alias)
 	    elif test "$${DNS_TCP:-0}" = 1; then modes=(resources alternate truncated oversize silence encoded)
 	    else modes=(resources encoded); fi
 	elif test "$$IP_VERSION" = 6; then modes+=(refused conflict)
@@ -96,6 +100,12 @@ run:
 	isolated
 	ip -o link show >"$$MODE/links.log"
 	ip -"$$IP_VERSION" route show >"$$MODE/routes.log"
+	if test "$$MODE" = retry; then
+	    # Drop the first full upload segment at Linux input. The TAP
+	    # records both attempts. All other socket traffic is unaffected.
+	    "$$firewall" -A INPUT -i guest-tap -s "$$guest_address" -d "$$peer" -p tcp --sport 41911 --dport 18184 \
+	        -m length --length 252:412 -m statistic --mode nth --every 1000 --packet 0 -j DROP
+	fi
 	if test "$$MODE" = pressure; then
 	    # Drop one DNS reply and one slow TCP data packet before the TAP.
 	    rule=(-o guest-tap -s "$$peer" -d "$$guest_address")
@@ -222,6 +232,7 @@ run:
 	wait "$$guest" || true
 	trap 'kill "$${peers[@]}" 2>/dev/null || true' EXIT
 	isolated
+	if test "$$MODE" = retry; then "$$firewall" -nvxL INPUT >"$$MODE/drops.log"; fi
 	if test "$$MODE" = pressure; then "$$firewall" -nvxL OUTPUT >"$$MODE/drops.log"; fi
 	tail -18 "$$MODE.log"
 	grep -aq 'Cathedral kernel: user bundle exited ok' "$$MODE.log"
@@ -244,6 +255,7 @@ run:
 	    fi
 	    MODE="$$mode" TRANSPORT=tap make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/sharing/peer.mk" verify
 	done
+	if test "$$http_profile" = resources/upload; then echo 'PASS: bounded binary upload and readback'; exit 0; fi
 	if test "$${DNS_TTL:-0}" = 1; then echo 'PASS: DNS reuse, expiry and parent replacement'; exit 0; fi
 	if test "$${DNS_TCP:-0}" = 1; then echo 'PASS: bounded DNS TCP fallback'; exit 0; fi
 	if test "$$http_profile" = gallery/redirects; then echo 'PASS: bounded redirects and scoped refusals'; exit 0; fi
