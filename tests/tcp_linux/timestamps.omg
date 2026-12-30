@@ -11,17 +11,47 @@ use {omega}/language/core/authority/process_authority.omg as io;
 use {system}/time/time_host.omg as clock;
 use {system}/console/console.omg;
 
+public data Scenario [copy] {
+    # 1 case Baseline;
+    # 2 case Repair;
+    # 3 case Reorder;
+    # 4 case Tail;
+    # 5 case Wide;
+}
+
+public machine scenario(
+    mode: u8
+) -> Scenario {
+    transition {
+        mode >= 24 -> Scenario::Wide,
+        mode >= 22 -> Scenario::Tail,
+        mode >= 20 -> Scenario::Reorder,
+        mode >= 18 -> Scenario::Repair,
+        _ -> Scenario::Baseline
+    }
+}
+
 data Exchange {
+    length: u64;
+    early: bool8;
     handle: |model|::Handle;
     owner: u64;
-    expected: [u8; 1313];
-    body: [u8; 1313];
+    expected: [u8; 4096];
+    body: [u8; 4096];
     received: u64;
     sent: bool8;
     shutdown: bool8;
+    closed: bool8;
 }
 
 data Lab {
+    scenario: Scenario;
+    held: |frame|::Frame;
+    release_at: u64;
+    released: bool8;
+    armed: u64;
+    early: u64;
+    canceled: u64;
     service: |model|::Service;
     listener: |model|::Handle;
     active: Exchange;
@@ -32,7 +62,8 @@ data Lab {
 
 public machine run(
     fd: i32,
-    ipv6: bool8
+    ipv6: bool8,
+    scenario: Scenario
 ) -> i32
     reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
     blocks?
@@ -41,13 +72,21 @@ public machine run(
     |console|::Console::write_line("Exclusive TAP ready for timestamps");
     blocks? |clock|::TimeHost::sleep(2000);
     mutable lab: Lab;
+    lab.scenario = scenario;
     let result: i32 = match setup(@mutable lab, ipv6) {
         true -> blocks? drive(fd, @mutable lab, |clock|::TimeHost::monotonic_ticks(), 14000),
         false -> 10
     };
     match result == 0 {
         true -> {
-            |console|::Console::write_line("Two timestamp echoes of 1313 bytes each, one retry, two closes, zero active sockets");
+            |console|::Console::write_line("Two timestamp echoes, two closes, zero active sockets");
+            match scenario {
+                Scenario::Repair -> |console|::Console::write_line("One early repair"),
+                Scenario::Reorder -> |console|::Console::write_line("Reordered original arrived before repair"),
+                Scenario::Tail -> |console|::Console::write_line("Tail loss used normal timeout"),
+                Scenario::Wide -> |console|::Console::write_line("Full ring used normal recovery"),
+                _ -> |console|::Console::write_line("Ordinary timeout")
+            };
             blocks? |clock|::TimeHost::sleep(1200);
         },
         false -> {}
@@ -59,7 +98,18 @@ machine setup(
     lab: @mutable Lab,
     ipv6: bool8
 ) -> bool8 {
-    let policy: |model|::Policy = |model|::Policy { scope: 11, sockets: 2, send_bytes: 1313, expires: 14000 };
+    lab.active.length = match lab.scenario in Scenario::Wide {
+        true -> 4096,
+        false -> 1313
+    };
+    lab.active.early = !(lab.scenario in Scenario::Baseline);
+    lab.passive.length = 1313;
+    let policy: |model|::Policy = |model|::Policy {
+        scope: 11,
+        sockets: 2,
+        send_bytes: lab.active.length,
+        expires: 14000
+    };
     let ready: bool8 = |tap|::install(@mutable lab.service.context, 1, ipv6) && (|api|::grant(@mutable lab.service, 1, policy, 0) in |model|::Status::OK)
         && (|api|::grant(@mutable lab.service, 2, policy, 0) in |model|::Status::OK);
     mutable binding: |route|::Binding = |route|::Binding {
@@ -76,7 +126,14 @@ machine setup(
     lab.active.expected[0] = 1;
     lab.active.expected[524] = 2;
     lab.active.expected[1048] = 3;
-    lab.active.expected[1312] = 4;
+    match lab.scenario in Scenario::Wide {
+        true -> {
+            lab.active.expected[4095] = 4;
+        },
+        false -> {
+            lab.active.expected[1312] = 4;
+        }
+    };
     lab.passive.owner = 2;
     lab.passive.expected[0] = 5;
     lab.passive.expected[1312] = 6;
@@ -98,8 +155,8 @@ machine drive(
         steps == 0 || now >= 13000 -> 11,
         !input(fd, lab, now) -> 12,
         !claim(lab, now) -> 13,
-        !exchange(@mutable lab.service, @mutable lab.active, now) -> 14,
-        lab.passive.handle.generation != 0 && !exchange(@mutable lab.service, @mutable lab.passive, now) -> 15,
+        !lab.active.closed && !exchange(@mutable lab.service, @mutable lab.active, now) -> 14,
+        lab.passive.handle.generation != 0 && !lab.passive.closed && !exchange(@mutable lab.service, @mutable lab.passive, now) -> 15,
         !output(fd, lab, now) -> 16,
         lab.service.closed == 2 -> finish(lab, now),
         _ -> 1
@@ -177,11 +234,51 @@ machine output(
         },
         false -> {}
     };
-    (frame.size == 0 && (event.status in |route|::Status::Idle)) || (frame.size >= 14 && frame.size <= 1514 && event.scope == 11 && |device|::Tap::write(
-        fd,
-        @frame.bytes,
-        frame.size
-    ) == (frame.size as i64))
+    let slot_index: u64 = lab.active.handle.index;
+    match slot_index < 8 && lab.service.slots[slot_index].generation == lab.active.handle.generation && (lab.service.slots[slot_index].status in |model|::Status::OK) {
+        true -> {
+            lab.armed = lab.service.slots[slot_index].flow.connection.outgoing.early.armed;
+            lab.early = lab.service.slots[slot_index].flow.connection.outgoing.early.repairs;
+            lab.canceled = lab.service.slots[slot_index].flow.connection.outgoing.early.canceled;
+        },
+        false -> {}
+    };
+    // Hold only the original first client segment. Wait for the
+    // complete peer SACK, then expose that same frame on the TAP.
+    let reorder: bool8 = lab.scenario in Scenario::Reorder;
+    match reorder && lab.armed == 1 && lab.release_at == 0 {
+        true -> {
+            lab.release_at = now +| 10;
+        },
+        false -> {}
+    };
+    let released: bool8 = match lab.release_at != 0 && now >= lab.release_at && !lab.released {
+        true -> {
+            lab.released = submit(fd, @lab.held);
+            lab.released
+        },
+        false -> true
+    };
+    let ok: bool8 = match {
+        frame.size == 0 -> event.status in |route|::Status::Idle,
+        frame.size < 14 || frame.size > 1514 || event.scope != 11 -> false,
+        // 14 Ethernet + 20/40 IP + 32 TCP + 524 payload.
+        reorder && lab.held.size == 0 && event.handle.generation == lab.active.handle.generation && (frame.size == 590 || frame.size == 610) -> {
+            lab.held = move frame;
+            true
+        },
+        _ -> submit(fd, @frame)
+    };
+    released && ok
+}
+
+machine submit(
+    fd: i32,
+    frame: @|frame|::Frame
+) -> bool8
+    reaches |device|::TestInterface
+{
+    frame.size >= 14 && frame.size <= 1514 && |device|::Tap::write(fd, @frame.bytes, frame.size) == (frame.size as i64)
 }
 
 machine exchange(
@@ -191,29 +288,40 @@ machine exchange(
 ) -> bool8 {
     let state: |model|::Ready = |api|::ready(service, flow.owner, flow.handle, now);
     let offset: u64 = flow.received;
+    let size: u64 = flow.length;
     let slot_index: u64 = flow.handle.index;
-    let send: bool8 = !flow.sent && (flow.owner == 1 || offset == 1313) && state.writable;
+    let send: bool8 = !flow.sent && (flow.owner == 1 || offset == size) && state.writable;
     let ok: bool8 = match {
-        flow.shutdown -> (state.status in |model|::Status::Closed) || (state.status in |model|::Status::OK),
+        size > 4096 || size == 0 -> false,
+        flow.shutdown -> {
+            // A later accepted socket can reuse this retired slot.
+            flow.closed = state.status in |model|::Status::Closed;
+            flow.closed || (state.status in |model|::Status::OK)
+        },
         !(state.status in |model|::Status::OK) -> false,
         send && slot_index < 8 -> {
             let negotiated: bool8 = service.slots[slot_index].flow.connection.timestamps.negotiated;
             flow.sent = match {
-                !negotiated -> false,
-                flow.owner == 1 -> |api|::write(service, flow.owner, flow.handle, @flow.expected[..], now).count == 1313,
-                @flow.expected[..] == @flow.body[..] -> |api|::write(service, flow.owner, flow.handle, @flow.body[..], now).count == 1313,
+                !negotiated || (flow.early && !|api|::enable_early_retransmit(service, flow.owner, flow.handle, now)) -> false,
+                flow.owner == 1 -> |api|::write(service, flow.owner, flow.handle, @flow.expected[..size], now).count == size,
+                @flow.expected[..size] == @flow.body[..size] -> |api|::write(service, flow.owner, flow.handle, @flow.body[..size], now).count == size,
                 _ -> false
             };
             flow.sent
         },
-        state.available > 0 && offset < 1313 -> {
-            let read: |model|::Result = |api|::read(service, flow.owner, flow.handle, @mutable flow.body[offset..], now);
+        state.available > 0 && offset < size -> {
+            let read: |model|::Result = |api|::read(service, flow.owner, flow.handle, @mutable flow.body[offset..size], now);
             flow.received = offset +| read.count;
-            read.count > 0 && flow.received <= 1313
+            read.count > 0 && flow.received <= size
         },
         state.available > 0 -> false,
         state.eof -> {
-            flow.shutdown = flow.sent && flow.received == 1313 && @flow.expected[..] == @flow.body[..] && |api|::shutdown(service, flow.owner, flow.handle, now);
+            flow.shutdown = flow.sent && flow.received == size && @flow.expected[..size] == @flow.body[..size] && |api|::shutdown(
+                service,
+                flow.owner,
+                flow.handle,
+                now
+            );
             flow.shutdown
         },
         _ -> true
@@ -227,9 +335,14 @@ machine finish(
 ) -> i32 {
     let active: |model|::Account = |api|::account(@mutable lab.service, 1, now);
     let passive: |model|::Account = |api|::account(@mutable lab.service, 2, now);
-    let exact: bool8 = active.read == 1313 && active.written == 1313 && passive.read == 1313 && passive.written == 1313;
+    let exact: bool8 = active.read == lab.active.length && active.written == lab.active.length && passive.read == 1313 && passive.written == 1313;
     let done: bool8 = lab.service.failed == 0 && lab.service.active == 0 && lab.active.shutdown && lab.passive.shutdown;
-    transition exact && done && lab.retries == 1 {
+    let recovery: bool8 = match lab.scenario {
+        Scenario::Repair -> lab.armed == 1 && lab.early == 1 && lab.retries == 1 && lab.canceled == 0,
+        Scenario::Reorder -> lab.armed == 1 && lab.early == 0 && lab.released && lab.canceled == 1 && lab.retries == 0,
+        _ -> lab.armed == 0 && lab.early == 0 && lab.retries == 1
+    };
+    transition exact && done && recovery {
         true -> 0,
         false -> 17
     }

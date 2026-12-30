@@ -6,6 +6,9 @@ using two authorized listeners in one standalone service.
 See [the mixed socket lab](sockets.md) for one service driving concurrent
 IPv4 and IPv6 DNS and HTTP with four owner accounts.
 
+See [short TCP responses](recovery.md) for early retransmission,
+reordering, missing tail data and a larger SACK flight.
+
 See [TCP timestamps](timestamps.md) for a Linux client and server,
 one dropped segment, a zero origin, wrap and SACK evidence.
 

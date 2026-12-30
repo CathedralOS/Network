@@ -78,6 +78,48 @@ applications can use Omega NetworkService for live TCP.
   rejected. No Internet deployment or hostile
   peer qualification is claimed.
 
+## Recover a short flight
+
+When the first of three segments is lost, a receiver can acknowledge
+the next two with SACK. Two duplicate ACKs fall short of the normal
+fast retransmit threshold. An application sending short responses
+can opt in to one earlier repair with
+`connection.enable_early_retransmit(connection)` after SACK negotiation
+and before queuing bytes. This is disabled by default.
+
+[The sender](early.omg) uses a conservative subset of the
+[RFC 5827](https://www.rfc-editor.org/rfc/rfc5827) SACK approach.
+
+1. Track only the first segment boundary and last send time of a
+   fresh flight with two or three segments. All queued data must have
+   gone out. The receiver must still offer the same positive window.
+2. Require a pure duplicate ACK with one SACK block that covers
+   every byte after the first segment through the current send edge.
+   Another SACK option, a partial report or a duplicate block
+   cannot start the timer. SACK never releases send credit.
+3. Allow time for reordering before declaring loss. The guard starts
+   when the report arrives and lasts the greater of 40 ms and one
+   quarter of the interval from the final original send to that
+   report. Only schedule this when it precedes the regular timeout.
+   `connection.deadline` includes the guard.
+4. If the report still holds at expiry, retransmit the first segment
+   once through the usual congestion response. Retain the regular
+   timeout as a fallback. When both timers have expired by the next
+   poll, timeout wins. Three duplicate ACKs retain priority.
+
+The timer is canceled by cumulative progress, a changed window,
+withdrawn evidence, new queued data, a decrease in sender MSS or an
+ordinary retry. The counters `outgoing.early.armed`, `canceled` and
+`repairs` record these decisions. Full or partial cumulative ACKs end
+tracking for the current flight. A later empty send queue permits
+tracking again. A fourth segment, a missing tail or no useful SACK
+leaves normal recovery in control. Severe reordering can still cause a
+spurious retransmission. This limited timer does not implement the
+per-packet loss detection, adaptive reordering or tail loss probes
+of [RFC 8985](https://www.rfc-editor.org/rfc/rfc8985).
+
+See [the timer tests](early_tests.omg) and [the Linux comparison](../../../tests/tcp_linux/recovery.md).
+
 ## Negotiate TCP timestamps
 
 The caller can opt in once, after opening and before sending or
