@@ -12,9 +12,9 @@ make -j2 verify
 make source-check
 ```
 
-The [72ebdbc](https://github.com/CathedralOS/Network/commit/72ebdbc6be501d0a11496737e38b550ce6930f4b)
-source tree passed 369 native/Psi comparisons from 46 test roots and 49 source checks with Omega
-f0013bcf and Cathedral a7e77ec6. The Cathedral adapter and replay require
+The [e149d9d](https://github.com/CathedralOS/Network/commit/e149d9d0e4d253fa9c3ede4704d66c3c4fafae68)
+source tree passed 448 native/Psi comparisons from 52 test roots and
+55 source checks with Omega b74e4359 and Cathedral a7e77ec6. The Cathedral adapter and replay require
 the sibling Cathedral checkout. Use `make test` for the standalone roots.
 The compiler verifies the source graphs separately. Per-root logs are in
 `build/check/<path>/results.log`. A root with no comparisons fails.
@@ -43,7 +43,7 @@ make -f tests/peers/Makefile
 | `make -f tests/url_interop/Makefile` | [Offline WPT fixtures](../tests/url_interop/) compare browser URLs, redirects and IDNA, including explicit stricter refusals. |
 | `make idna psl` | IDNA normalization and public suffix policy use native providers. |
 | `make -f tests/https/Makefile` | nghttpd and OpenSSL check ALPN, HTTP versions, wrong trust or name, gzip, cancellation and concurrent transfers. |
-| `make -f tests/streaming/Makefile` | nginx, OpenSSL and nghttpd check POST and PUT payloads, gzip, Brotli, deflate, read deadlines and consumer cancellation. Uses brotli and pigz. |
+| `make -f tests/streaming/Makefile` | nginx, OpenSSL and nghttpd check 1,048,583-byte incremental POST and PUT, stalled upload backpressure, gzip, Brotli, deflate, read deadlines and consumer cancellation. Uses brotli and pigz. |
 | `make -f tests/doh/Makefile` | Unbound answers A, AAAA, aliases and negatives over HTTPS. nginx and fixture logs check wrong trust, media, redirects and invalid DNS payloads. |
 | `make -f tests/pool/Makefile` | nginx checks session-scoped HTTP/1.1 and HTTP/2 transport reuse, ordered cookies, timeouts and isolation. |
 | `make -f tests/resources/Makefile` | nginx verifies six CSS requests on one HTTP/2 connection, independent byte limits and cookie state across pages. |
@@ -67,7 +67,8 @@ Use trusted dependencies. Do not substitute a live public peer.
   strace to check 29 socket lifetimes including validation failures.
 - [HTTP/3](../hosted/http3/) uses a pinned quiche build and independent
   ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path,
-  expired certificates and concurrent streams on IPv4 and IPv6.
+  expired certificates, concurrent streams on IPv4 and IPv6, independent
+  stream cancellation and explicit same-host Alt-Svc grants.
 - [STUN](../clients/stun/) uses coturn with authenticated services disabled,
   bound only to the two loopback addresses. Run `make -f tests/stun/Makefile`.
 - [DNS over TLS](../hosted/dot/) exercises IPv4 and IPv6 with Unbound
@@ -82,6 +83,11 @@ Use trusted dependencies. Do not substitute a live public peer.
   incremental [record delivery](../tests/routed_https/streaming.omg).
 - [Dual-stack racing](../hosted/racing/) uses nginx on IPv4 and IPv6. Run
   `make -f tests/racing/Makefile trace` with strace to count connects and closes.
+- [TURN](../clients/turn/) uses the classic authenticated IPv4 UDP
+  profile with coturn. Run `make -f tests/turn/Makefile` on Linux with
+  unshare and iproute2. Its isolated namespace has only loopback.
+  Check [authenticated STUN](../clients/stun_auth/) and [ICE Lite](../clients/ice_lite/)
+  separately with `make -f tests/stun_auth/Makefile` and `make -f tests/ice/Makefile`.
 - [Live capture](../tests/guest/) runs in a QEMU Linux guest with no NIC.
   The recorded run rotated ten TCP packets across five files with zero reported drops.
   The inspector and TShark recovered the same eleven bytes each way.
@@ -98,18 +104,23 @@ Use trusted dependencies. Do not substitute a live public peer.
   `make -f tools/capture/Makefile pressure` on Linux.
 - [Linux routed HTTP](../tests/tcp_linux/) requires a disposable network
   namespace with TAP. Run the static example, then use `ASSIGN=1` with
-  dnsmasq for live DHCP and IPv6 autoconfiguration.
+  dnsmasq for live DHCP and IPv6 autoconfiguration. Separate exercises
+  cover [renewal](../tests/tcp_linux/leases.md), [admission and timeouts](../tests/tcp_linux/listener.md)
+  and [three simultaneous streams](../tests/tcp_linux/bulk.md).
 - [Historical Cathedral](../tests/cathedral_guest/) records exact checkouts,
   an isolated lab patch, the QEMU exchange and a 12-frame replay. No
   current Cathedral image is implied by a passing replay. The [HTTP lab](../tests/cathedral_http/)
   checks retransmission, payload and FIN exchange on the same historical pair.
+  [Mixed-revision guest](../tests/cathedral_guest/userspace.md) exercises
+  the newer application with compatibility edits on the older kernel.
 - [Windowed TCP](../endpoints/tcp_window/interop.md) describes the
   independent smoltcp exchange. The committed tests replay its segments.
 - [Chromatic](https://github.com/CathedralOS/Chromatic/pull/116) pins the
   compiler, Network and Cryptography separately. Its `python3 tools/verify.py hosted`
   builds both modes and checks actual PNG equality, named fixtures,
   same-origin redirects, integrity metadata and stylesheet cascade order
-  under reverse response delivery from a Python h2 peer.
+  under reverse response delivery from a Python h2 peer. [The HTTP/3 profile](https://github.com/CathedralOS/Chromatic/pull/123)
+  adds `python3 tools/verify.py quic` and checks IPv4 and IPv6 with ngtcp2.
 
 Record test versions and raw results before updating a comparison. Keep
 captures and decoded fields private unless their contents are explicitly
