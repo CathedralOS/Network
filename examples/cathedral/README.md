@@ -13,6 +13,7 @@ from **this checkout** without changing their implementations.
 | Share a device across two applications | [Independent readers](../sharing/) check per-socket credit, cancellation and cleanup |
 | Read and write bytes through a broker | [Stream clients](../streams/) reconnect, shut down and cancel from two device-free tasks |
 | Fetch several resources on a persistent HTTP connection | [Guest HTTP client](../resources/) follows a manifest and measures each task's CPU and memory |
+| Discover linked resources in two documents | [Chromatic gallery](../gallery/) validates links and holds a TCP window closed while another task keeps fetching |
 | Accept Linux clients on a private TAP | [Listening guest](../listening/) verifies concurrent streams, revocation, slot reuse and reset |
 | Wait for two resources | [Concurrent guest](../concurrent/) verifies one reply while the other socket is pending |
 | Reproduce DNS loss | [The loss lab](#drop-dns-replies) counts namespace drops, retries and socket release |

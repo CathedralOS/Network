@@ -62,6 +62,11 @@ literal document shape. Arbitrary HTML, multiple redirects, rendering, TLS and
 Internet navigation are outside this profile. For Chromatic's Linux HTTPS
 fixtures, see its [hosted target](https://github.com/CathedralOS/Chromatic/blob/7ac471bea50a08e12631ebc7dc66afb68a756626250dd72df65a624a455e0213/docs/hosted.md).
 
+The [gallery](../gallery/) shares this navigation package. See
+[gallery.omg](navigation/gallery.omg) for ordered resource discovery,
+same-origin checks and validation of each linked representation.
+That guest uses a separate stream per reader on a private TAP.
+
 ## Check without a guest
 
 Use Network's pinned Omega, a sibling Cathedral checkout at

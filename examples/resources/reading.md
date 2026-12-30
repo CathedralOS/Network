@@ -20,7 +20,7 @@ at most one command per worker per turn.
    command and a 100 ms deadline. It holds no data page between turns.
    Each worker has one slot. The other channel is serviced even when a
    waiting read fails.
-4. On subsequent turns the [provider](provider.omg) accepts control
+4. On subsequent turns the [provider](service/provider.omg) accepts control
    traffic first, so a CLOSE removes the pending operation before it
    can reach a replacement flow. The endpoint rechecks authorization
    and tries the socket again. A response carries the original tag.
