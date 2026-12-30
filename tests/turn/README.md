@@ -25,3 +25,12 @@ Run `make -f tests/turn/Makefile replay` offline with gzip, awk and TShark
 to check the 48 frame sequence, XOR addresses, requested families, ports
 and lifetimes. Frames 13, 21 and 22 also supply byte vectors for the
 [wire tests](../../protocols/turn/tests.omg).
+
+The second capture `standard.pcap.gz` comes from the same procedure with
+the server, client and capture filter all set to port 3478 in place of
+30635. All 48 frames were written, with zero reported drops. This makes
+the default port classification reproducible without a forced decode.
+Run `make inspect` then `make -f tests/differential/Makefile turn`.
+The comparison associates each TShark address with its attribute type
+and checks 16 projected values per frame including absent values.
+It also selects IPv6 Send and Data indications and a mixed-family relay.
