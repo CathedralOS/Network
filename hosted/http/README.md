@@ -312,6 +312,14 @@ static Handler with the same delivery rules as Consumer. This lets the
 adapter parse input and forward typed callbacks without giving the
 application access to transport state.
 
+For a specific numeric endpoint, use `stream_to`, `stream_with_route`,
+`observe_to` or `upload_to`. These add a [Destination](pinning.omg) as
+the leading argument. A Pinned endpoint needs an independent nonzero
+grant identifier and the authorized origin port. Recheck that grant
+before every call. The numeric address controls socket contact only.
+TLS, SNI and HTTP retain the origin hostname. There is no fallback to
+system resolution or other addresses. See the [pinned peer](../../tests/eventsource/routed.omg).
+
 POST and PUT accept up to 65,536
 bytes, including an empty body, with BINARY (`application/octet-stream`),
 TEXT (`text/plain`) or JSON (`application/json`). The caller is responsible
