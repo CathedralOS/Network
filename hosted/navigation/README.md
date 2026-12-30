@@ -212,12 +212,31 @@ let result: |stream|::Result = blocks? |stream|::send::<State, Sink>(
   response commits Set-Cookie and HSTS changes. Writes invalidate cached
   representations before submission. Streams never populate the cache.
 
+Use `transfer` for a trusted static adapter that needs to publish each
+span or read a bounded input window while the request is live. Supply
+`Generate<Input>` and `Publish<State>` machines and the same grants and
+transfer budgets. A bodyless GET uses length zero and never invokes the
+generator. A POST or PUT needs its own grant and an exact positive length
+up to 256 MiB. The generator receives the next offset and a window of at
+most 8 KiB. Return the byte count written, or zero to cancel. The
+publisher sees only a 2xx status, Content-Type and the borrowed decoded
+span, with an empty span for the head. Return false to cancel.
+
+The static callbacks run synchronously and cannot be preempted. Limit
+their work and any wait independently. Grant any required standard
+input or output explicitly on the navigation and HTTP dependency paths
+as well as to the callback implementation. The pure `Consumer` and
+`Producer` interfaces still require `reaches none`. The transport never
+retains an application pointer or retries an operation on callback failure.
+
 See the [nginx application](../../tests/browser_stream/main.omg) for
 a complete consumer, 128 KiB gzip response, IDNA and HSTS upgrade, JSON
 POST and WebDAV PUT. `make -f tests/browser_stream/Makefile trace`
-checks ten expected requests including a single cookie-bearing POST on
+checks twelve expected requests including a single cookie-bearing POST on
 421 and refusal of a 307 replay. It also verifies that cancellation and
-invalid metadata cannot replace a cookie or remove HSTS.
+invalid metadata cannot replace a cookie or remove HSTS. An application
+with a standard output grant writes a transcript of the upload offsets
+and downloaded bytes, checked against the file stored by nginx.
 
 ## Ordered pages
 

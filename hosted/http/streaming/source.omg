@@ -14,17 +14,29 @@ public trait Producer<Input> {
         reaches none;
 }
 
+// A statically bound provider may read from a trusted external source.
+// The concrete caller retains the selected services. Producer stays pure.
+public data Generate<Input> = machine(input: @mutable Input, offset: u64, window: @mutable [u8]) -> u64;
+
+public machine pull<Input, const Reader: Producer<Input>>(
+    input: @mutable Input,
+    offset: u64,
+    window: @mutable [u8]
+) -> u64
+    reaches none
+{
+    Reader::produce(input, offset, window)
+}
+
 // The normal byte-slice API never reads from an incremental source.
-Buffered satisfies Producer<u64> {
-    machine produce(
-        input: @mutable u64,
-        offset: u64,
-        window: @mutable [u8]
-    ) -> u64
-        reaches none
-    {
-        0
-    }
+machine buffered(
+    input: @mutable u64,
+    offset: u64,
+    window: @mutable [u8]
+) -> u64
+    reaches none
+{
+    0
 }
 
 data Channel {
@@ -37,7 +49,7 @@ data Channel {
 }
 
 machine open(
-    c: @mutable Channel,
+    channel: @mutable Channel,
     message: u64,
     length: u64,
     media: u8
@@ -64,21 +76,21 @@ machine open(
             false
         },
         _ -> {
-            c.writer = fds[1];
-            c.active = true;
-            c.length = length;
-            c.watch = |provider|::Pipe::watch(c.writer, 4);
-            c.signals = |provider|::Async::queue();
+            channel.writer = fds[1];
+            channel.active = true;
+            channel.length = length;
+            channel.watch = |provider|::Pipe::watch(channel.writer, 4);
+            channel.signals = |provider|::Async::queue();
             mutable kind: [u8; 32];
             let valid: bool8 = match media {
                 |model|::TEXT -> |slice|::copy_bytes_range("text/plain", @mutable kind[..], 0, 0, 10),
                 |model|::JSON -> |slice|::copy_bytes_range("application/json", @mutable kind[..], 0, 0, 16),
                 _ -> |slice|::copy_bytes_range("application/octet-stream", @mutable kind[..], 0, 0, 24)
             };
-            match wrapped != 0 && valid && length <= 268435456 && c.watch != 0 && c.signals != 0 {
+            match wrapped != 0 && valid && length <= 268435456 && channel.watch != 0 && channel.signals != 0 {
                 true -> {
                     |provider|::Pipe::body(message, @kind, wrapped, length as i64);
-                    |provider|::Pipe::observe::<|provider|::Notify::writable>(c.watch, c.signals, 0);
+                    |provider|::Pipe::observe::<|provider|::Notify::writable>(channel.watch, channel.signals, 0);
                     true
                 },
                 false -> false
@@ -91,121 +103,121 @@ machine open(
 }
 
 machine close(
-    c: @mutable Channel
+    channel: @mutable Channel
 ) {
-    match c.watch != 0 {
+    match channel.watch != 0 {
         true -> {
-            |provider|::Async::destroy(c.watch);
-            |provider|::Async::free_timer(c.watch);
-            c.watch = 0;
+            |provider|::Async::destroy(channel.watch);
+            |provider|::Async::free_timer(channel.watch);
+            channel.watch = 0;
         },
         false -> {}
     };
-    match c.signals != 0 {
+    match channel.signals != 0 {
         true -> {
-            |provider|::Async::free_queue(c.signals);
-            c.signals = 0;
+            |provider|::Async::free_queue(channel.signals);
+            channel.signals = 0;
         },
         false -> {}
     };
-    match c.active {
+    match channel.active {
         true -> {
-            _ = |provider|::Pipe::close(c.writer);
-            c.active = false;
+            _ = |provider|::Pipe::close(channel.writer);
+            channel.active = false;
         },
         false -> {}
     };
 }
 
-machine feed<Input, const Reader: Producer<Input>>(
+machine feed<Input, const Reader: Generate<Input>>(
     input: @mutable Input,
-    c: @mutable Channel
+    channel: @mutable Channel
 ) -> u8 {
-    let remaining: u64 = c.length -| c.sent;
+    let remaining: u64 = channel.length -| channel.sent;
     let window: u64 = match remaining < 8192 {
         true -> remaining,
         false -> 8192
     };
     mutable bytes: [u8; 8192];
-    let n: u64 = Reader::produce(input, c.sent, @mutable bytes[..window]);
+    let chunk_length: u64 = Reader(input, channel.sent, @mutable bytes[..window]);
     // One writer, one bounded nonblocking send per POLLOUT wakeup. Never
     // replay an application chunk after a short write or a provider error.
     let result: u8 = match {
-        n == 0 -> |model|::CANCELLED,
-        n > window || n > 8192 -> |model|::LIMIT,
-        |provider|::Pipe::write(c.writer, @bytes, n, 0x4040) != (n as i64) -> |model|::FAILED,
+        chunk_length == 0 -> |model|::CANCELLED,
+        chunk_length > window || chunk_length > 8192 -> |model|::LIMIT,
+        |provider|::Pipe::write(channel.writer, @bytes, chunk_length, 0x4040) != (chunk_length as i64) -> |model|::FAILED,
         _ -> {
-            c.sent = c.sent +| n;
+            channel.sent = channel.sent +| chunk_length;
             |model|::OK
         }
     };
     result
 }
 
-machine drive<Input, const Reader: Producer<Input>>(
+machine drive<Input, const Reader: Generate<Input>>(
     input: @mutable Input,
-    c: @mutable Channel,
-    t: @mutable |stream_state|::TransferState,
+    channel: @mutable Channel,
+    transfer: @mutable |stream_state|::TransferState,
     refusal: u8
 ) -> u8
     terminates?
 {
-    _ = |provider|::Async::step(t.context, 1);
-    let result: u64 = |provider|::Async::take(t.queue);
+    _ = |provider|::Async::step(transfer.context, 1);
+    let result: u64 = |provider|::Async::take(transfer.queue);
     let status: u8 = match {
         result != 0 -> {
-            t.stream = |provider|::Async::finish_send(t.session, result, 0);
+            transfer.stream = |provider|::Async::finish_send(transfer.session, result, 0);
             |provider|::unref(result);
-            match t.stream != 0 && c.sent == c.length {
+            match transfer.stream != 0 && channel.sent == channel.length {
                 true -> |model|::OK,
                 false -> |model|::FAILED
             }
         },
-        !c.active -> 0,
-        |provider|::Async::cancelled(t.token) != 0 -> |model|::CANCELLED,
-        |provider|::Async::take(c.signals) == 0 -> 0,
+        !channel.active -> 0,
+        |provider|::Async::cancelled(transfer.token) != 0 -> |model|::CANCELLED,
+        |provider|::Async::take(channel.signals) == 0 -> 0,
         _ -> {
-            let written: u8 = feed::<Input, Reader>(input, c);
+            let written: u8 = feed::<Input, Reader>(input, channel);
             match written == |model|::OK {
                 true -> 0,
                 false -> written
             }
         }
     };
-    match status != 0 || c.sent == c.length {
-        true -> close(c),
+    match status != 0 || channel.sent == channel.length {
+        true -> close(channel),
         false -> {}
     };
     match status != 0 && result == 0 {
-        true -> |provider|::Async::cancel(t.token),
+        true -> |provider|::Async::cancel(transfer.token),
         false -> {}
     };
     transition {
         result != 0 && refusal != 0 -> refusal,
         result != 0 -> status,
         status != 0 -> drive::<Input,
-        Reader>(input, c, t, status), _ -> drive::<Input,
-        Reader>(input, c, t, refusal)
+        Reader>(input, channel, transfer, status), _ -> drive::<Input,
+        Reader>(input, channel, transfer, refusal)
     }
 }
 
-machine send<Input, const Reader: Producer<Input>>(
+machine send<Input, const Reader: Generate<Input>>(
     input: @mutable Input,
-    t: @mutable |stream_state|::TransferState,
+    transfer: @mutable |stream_state|::TransferState,
     length: u64,
     media: u8
 ) -> u8
     terminates?
 {
-    mutable c: Channel;
-    let ok: bool8 = open(@mutable c, t.message, length, media) && |provider|::Async::attach(c.watch, t.context) != 0;
+    mutable channel: Channel;
+    let ok: bool8 = open(@mutable channel, transfer.message, length, media) && |provider|::Async::attach(channel.watch, transfer.context) != 0;
     let status: u8 = match ok {
         false -> |model|::UNAVAILABLE,
         true -> {
-            |provider|::Async::start_send::<|provider|::Dispatch::ready>(t.session, t.message, 0, t.token, t.queue);
-            drive::<Input, Reader>(input, @mutable c, t, 0)
+            |provider|::Async::start_send::<|provider|::Dispatch::ready>(transfer.session, transfer.message, 0, transfer.token, transfer.queue);
+            drive::<Input, Reader>(input, @mutable channel, transfer, 0)
         }
     };
-    close(@mutable c);
+    close(@mutable channel);
     status
 }
