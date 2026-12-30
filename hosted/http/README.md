@@ -573,3 +573,9 @@ GOAWAY and socket-close callbacks a chance to run before the private
 context is released. It does not wait for an unresponsive peer.
 The [DNS over HTTPS trace](../../tests/doh/) checks descriptor closure
 across repeated HTTP/2 sessions.
+
+The public `fetch.Cross` and `fetch.Value` aliases use the shared
+[request field types](../../protocols/http/request_fields.omg). To
+construct or inspect their fields, include a direct dependency on
+`protocols/http` in the calling package. This dependency requires no
+services.

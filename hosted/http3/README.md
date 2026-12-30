@@ -15,6 +15,13 @@ and TLS 1.3 through its BoringSSL backend. See the [application
 build](../../tests/http3/build.omg) for required services. No linked
 provider is needed for [response field tests](../../protocols/http/response_fields.omg).
 
+For a cross-origin GET from an existing page, use [quic.get_from](../cors/#anonymous-reads-on-http3).
+It checks the destination, preflight and sharing rules. The lower-level
+`fetch.anonymous` is a transport primitive for trusted adapters. It sends
+only GET or explicitly granted OPTIONS, a canonical HTTPS Origin,
+identity coding and fixed [request fields](../../protocols/http/request_fields.omg).
+Raw transport responses must remain private until sharing is authorized.
+
 For HSTS, cookies, IDNA and Alt-Svc across navigations, start with
 [HTTP/3 browser navigation](../http3_browser/). It keeps browser state
 separate from the replacement trust model used by other transports.
