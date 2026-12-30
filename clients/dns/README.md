@@ -24,6 +24,30 @@ source ports. DNS here provides no authentication or recursive resolution.
 [Example](../../examples/loopback/lookup.omg) uses fixed test inputs, a
 reserved domain and a documentation address over ephemeral loopback sockets.
 
+## One-shot local name lookup
+
+Use [mdns.omg](mdns.omg) for a single authorized host on one link.
+This is the limited legacy unicast response mode from RFC 6762 sections
+5.1 and 6.7. It has no browsing, cache, multicast listener or retry.
+
+1. `query` accepts a single hostname label, literal lowercase `.local`,
+   nonzero transaction ID and A or AAAA. Send only the returned prefix.
+   Zero means no request. The question uses class IN and clears RD.
+2. Send from an ephemeral UDP port to 224.0.0.251 or ff02::fb on port
+   5353. Set TTL or hop limit to 255. The name will be visible on the
+   local link. Verify authorization before sending it.
+3. Check the response's arrival interface, address pair, ports and
+   checksum. Discard unrequested responses. Call `approved` with the
+   same name and ID and the previously authorized four or sixteen
+   address bytes. It accepts one complete unicast message of at most
+   512 bytes, with AA and QR set, the matching question and exactly one
+   direct IN record. Its TTL must be 1–10 seconds. A zero return
+   refuses the response. Never use this result to expand a grant.
+
+The [Cathedral example](../../examples/streams/mqtt/discovery.md)
+shows packet checks and Linux Avahi interoperability. Local DNS can
+confirm consistency with policy. It cannot authenticate the peer.
+
 ## Explicit service selection
 
 [service.omg](service.omg) checks a complete [HTTPS or SVCB

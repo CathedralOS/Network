@@ -16,7 +16,8 @@ addresses while another has an unread, empty datagram.
 
 For a real application protocol, the [MQTT 5 guest](mqtt/) completes
 crossed QoS 2 exchanges while another subscription fills a receive
-window and times out.
+window and times out. The [optional local lookup](mqtt/discovery.md)
+checks the broker address with Avahi before granting either stream.
 
 ## Follow a connection
 
