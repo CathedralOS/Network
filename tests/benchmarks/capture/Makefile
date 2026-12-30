@@ -126,6 +126,7 @@ large: programs
 	grep -Fq '"same":65537,"changed":0,"removed":0,"added":0' build/compare-large.jsonl
 
 include tests/benchmarks/capture/rollover.mk
+include tests/benchmarks/capture/acked.mk
 
 .PHONY: generator
 generator:

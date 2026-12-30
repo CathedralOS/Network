@@ -32,7 +32,7 @@ check: resolver
 	$(MAKE) -f tools/capture/Makefile check
 	$(MAKE) -f tools/segments/Makefile compare
 	$(MAKE) inspect
-	$(MAKE) -f tests/benchmarks/capture/Makefile rollover-small
+	$(MAKE) -f tests/benchmarks/capture/Makefile rollover-small acked-small acked-peer-small acked-refusals
 	$(MAKE) -f tests/schema/conversations.mk check
 	$(MAKE) -f tests/schema/packets.mk check
 	$(MAKE) -f tests/schema/expert.mk check
