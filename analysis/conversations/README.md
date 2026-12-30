@@ -16,3 +16,8 @@ Initialize a zeroed `observe.omg` Table. For each frame call `observe(@mutable t
 Use one zeroed `follow.omg` Pair for the selected TCP conversation. Call `push` only when the observation matches its ID. Provide the same captured frame and its report’s transport descriptor. The pair separates the two directions and delegates to the [bounded TCP observer](../tcp/). Each direction retains a 4096-byte window, counts repeated and disputed bytes and reports rejected observations. A gap has no value. Disputed bytes retain first and alternative observations. Automatic retirement would erase provenance, so this profile does not retire earlier data.
 
 Run `omega build --compare-tests --build-dir build/conversations analysis/conversations/build.omg` in the repository root.
+
+When Linux cooked SLL2 captures carry an interface index, it also scopes
+the conversation. Within a single PCAPNG interface this prevents two
+devices with the same addresses, ports and VLANs from being merged. A
+zero index records the absence of device information, as with SLL1.

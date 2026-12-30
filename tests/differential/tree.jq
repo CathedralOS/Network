@@ -21,7 +21,7 @@ def check($row):
 # for the other protocols, and a separate layer for uninterpreted data.
 def reference:
   [._source.layers | to_entries[] |
-   select(.key|test("^(frame|eth|vlan|arp|ip|ipv6|tcp|udp|icmp|icmpv6|dns|dhcp)_raw$")) |
+   select(.key|test("^(frame|null|sll|eth|vlan|arp|ip|ipv6|tcp|udp|icmp|icmpv6|dns|dhcp)_raw$")) |
    (.key | sub("_raw$";"")) as $name |
    (.value | if (.[0]|type) == "array" then .[] else . end) |
    [$name,.[1],.[2]]];
@@ -29,9 +29,9 @@ def reference:
 def observed:
   .layers as $nodes |
   [$nodes[] | select(.captured>0 and (.name|test("^(ipv6|dns)\\.")|not)) |
-   [({"ethernet":"eth","ipv4":"ip"}[.name] // .name),.offset,
+   [({"loop":"null","sll2":"sll","ethernet":"eth","ipv4":"ip"}[.name] // .name),.offset,
     (if .name == "ipv6" then .header + ([$nodes[] | select(.name|startswith("ipv6.")) | .header]|add // 0)
-     elif .name|test("^(ethernet|vlan|ipv4|udp|tcp)$") then .header
+     elif .name|test("^(loop|null|sll|sll2|ethernet|vlan|ipv4|udp|tcp)$") then .header
      else .captured end)]];
 
 if length != ($plain|length) or length != ($raw[0]|length) then error("tree row count") else . end |
