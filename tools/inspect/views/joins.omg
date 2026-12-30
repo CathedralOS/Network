@@ -1,3 +1,8 @@
+use command/view.omg;
+use views/joins/capture.omg as packets;
+use file_checks.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
 // Start on every packet. Keep DNS and conversation state independent of
 // display selection. Only a TCP flow's first packet decides inclusion.
 use input.omg;
@@ -20,11 +25,13 @@ const UDP: u8 = 17;
 
 public machine run(
     path: @[u8],
-    predicate: @|query|::Program
+    predicate: @|query|::Program,
+    format: |view|::JoinOutput
 ) -> i32
     blocks?
-    reaches |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
+    let capture: bool8 = format == |view|::JoinOutput::Capture;
     let code: i32 = match {
         predicate.scope != 0 -> 2,
         !|bytes|::no_nul(path) -> 3,
@@ -33,12 +40,16 @@ public machine run(
                 |fs|::OpenResult::Ok { file } -> {
                     mutable history: |rows|::History;
                     mutable source: |input|::Source;
-                    let status: i32 = blocks? scan(file, @mutable history, @mutable source, predicate, 1);
+                    mutable empty: [|file_checks|::Chunk; 0];
+                    let status: i32 = match capture {
+                        true -> blocks? collect(file, @mutable history, @mutable source, predicate),
+                        false -> blocks? scan(file, @mutable history, @mutable source, @mutable empty[..], predicate, 1)
+                    };
                     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
                     match {
                         !(closed in |fs|::UnitResult::Ok) -> 3,
-                        status != 0 -> status,
-                        _ -> |rows|::finish(@mutable history)
+                        capture || status != 0 -> status,
+                        _ -> |rows|::finish(@mutable history, format == |view|::JoinOutput::Protobuf)
                     }
                 },
                 _ -> 3
@@ -47,10 +58,53 @@ public machine run(
     code
 }
 
+machine collect(
+    file: |fs|::File,
+    history: @mutable |rows|::History,
+    source: @mutable |input|::Source,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    let code: i32 = match |pages|::allocate_zeroed::<|packets|::Workspace>(1) {
+        |pages|::ZeroedAllocation::Failed -> 4,
+        |pages|::ZeroedAllocation::Ready { storage } -> {
+            mutable plan: |pages|::PageBuffer<|packets|::Workspace> = move storage;
+            let slots: @mutable [|packets|::Workspace] = |pages|::as_mut_slice::<|packets|::Workspace>(@mutable plan);
+            let result: i32 = match slots.length == 1 {
+                true -> blocks? checked(file, history, source, @mutable slots[0], predicate),
+                false -> 4
+            };
+            |pages|::release_plain::<|packets|::Workspace>(move plan);
+            result
+        }
+    };
+    code
+}
+
+machine checked(
+    file: |fs|::File,
+    history: @mutable |rows|::History,
+    source: @mutable |input|::Source,
+    workspace: @mutable |packets|::Workspace,
+    predicate: @|query|::Program
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    let first: i32 = blocks? scan(file, history, source, @mutable workspace.checks[..], predicate, 1);
+    transition {
+        first != 0 -> first,
+        _ -> blocks? |packets|::write(workspace, history, source, file)
+    }
+}
+
 machine scan(
     file: |fs|::File,
     history: @mutable |rows|::History,
     source: @mutable |input|::Source,
+    chunks: @mutable [|file_checks|::Chunk],
     predicate: @|query|::Program,
     number: u64
 ) -> i32
@@ -58,7 +112,7 @@ machine scan(
     reaches |files|::FilesystemContentRead
     terminates by 0xffffffffffffffff - number
 {
-    let step: i32 = blocks? |input|::advance(source, file, 0xffffffffffffffff);
+    let step: i32 = blocks? |input|::next_checked(source, file, 0xffffffffffffffff, false, chunks);
     let start: u64 = source.start;
     let stop: u64 = source.stop;
     match step == |input|::PACKET && start <= stop && stop <= |input|::CAPACITY {
@@ -70,7 +124,7 @@ machine scan(
         step != |input|::PACKET -> step,
         start > stop || stop >|input|::CAPACITY -> |input|::INVALID,
         number == 0xffffffffffffffff -> |input|::LIMIT,
-        _ -> blocks? scan(file, history, source, predicate, number + 1)
+        _ -> blocks? scan(file, history, source, chunks, predicate, number + 1)
     }
 }
 
