@@ -24,7 +24,8 @@ Packet selection precedes field projection. The last command above selects only 
 
 Run `inspect --filters` without a capture to discover the full display
 vocabulary in JSON Lines. Each row has a name, literal type, accepted
-comparison operators and a `bare` flag indicating presence tests.
+comparison operators, a `bare` flag indicating presence tests and
+`tsv` indicating whether the name is usable as a column.
 An `id` appears only on projectable numeric fields. Flag and status rows
 also list named symbols. For example, `tcp` has an empty operator list
 and supports bare use. `tcp.port` accepts unsigned comparisons while
@@ -43,7 +44,7 @@ build/inspect/inspect tools/inspect/fixtures/section-selection.pcapng --where 'f
 build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble --where 'frame.number=6 && frame.status=ok'
 ```
 
-Select up to 16 comma-separated names. JSON preserves every selected occurrence in wire order. `--tsv` writes a header even when nothing matches. Its first column is the packet number. Subsequent columns follow the requested order, with decimal values, empty cells for missing fields and comma-separated repeated values. The TSV projection omits status and provenance. Use JSON to verify them. Raw byte searches run on the captured frame and do not export matching bytes.
+Select up to 16 comma-separated names. JSON preserves every selected occurrence in wire order. `--tsv` writes a header even when nothing matches. Its first column is the packet number. Subsequent columns follow the requested order, with decimal wire values, empty cells for missing fields and comma-separated repeated values. Include [metadata and span columns](#metadata-and-span-columns) for status and provenance. Raw byte searches run on the captured frame and do not export matching bytes.
 
 ```sh
 build/inspect/inspect tests/replay/dns.pcap udp.src_port,dns.id --where 'ipv4.src=192.0.2.0/24 && frame.contains=6578616d706c65'
@@ -662,3 +663,39 @@ field occurrence, including on repeated fields and endpoint aliases.
 build/inspect/inspect tests/differential/mixed.pcap --tsv udp.src_port,tcp.src_port --where '(udp.port in {53,67..70} or tcp.port in {80,443,51200..51300}) and not frame.number in {1..2,10}'
 build/inspect/inspect tests/differential/mixed.pcap --where 'frame.number in {1,3..8} and (ipv4.src in {192.0.2.0/24,198.51.100.0/24} or ipv6.src in {2001:db8::/32,::1})'
 ```
+
+## Metadata and span columns
+
+Use `--tsv` to put packet data and selected context on the same row.
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/application.pcap --tsv flow.first,flow.reverse,tcp.stream,tcp.src_port --where 'frame.number>=9'
+build/inspect/inspect tests/differential/dns-answers.pcap --tsv 'frame.offset,dns.answer.ttl@count,dns.answer.ttl[1],dns.answer.ttl[1]@offset,dns.answer.ttl@length'
+build/inspect/inspect tools/inspect/fixtures/section-selection.pcapng --tsv frame.section,frame.interface,frame.offset,frame.time_ticks,frame.resolution,frame.status
+```
+
+All frame and flow metadata names with `tsv:true` in `--filters` can
+be selected. Missing values are empty, including absent clocks and
+the other transport's stream ID. A zero stream ID is valid.
+`frame.status` uses the lower-case status name. Boolean metadata uses
+1 and 0. Timestamps are raw capture ticks and resolution codes. JSON
+also includes the signed seconds offset.
+
+Flow columns alone enable the unfiltered conversation index. A combined
+flow filter and projection share a single observation per packet. The
+4096-conversation limit and exit 4 apply to both. An untracked over-limit
+flow contributes no output row.
+
+| Wire-column form | Result |
+| --- | --- |
+| `dns.answer.ttl` | Every occurrence, in report order |
+| `dns.answer.ttl[1]` | The second occurrence, or empty |
+| `dns.answer.ttl@count` | Total occurrences, including zero |
+| `dns.answer.ttl@offset` | Comma-separated offsets relative to the frame |
+| `dns.answer.ttl[1]@length` | Wire length in bytes of the second occurrence |
+
+Occurrence indices use decimal 0–63 without leading zeros. Offset and
+length accept an optional index. Count has no index. Add `frame.offset`
+to a wire offset to locate the first byte in the input file. Fields can
+share bytes. The projection exports coordinates and values without reading
+data outside the captured prefix.

@@ -39,6 +39,9 @@ check: programs
 	status=0; (ulimit -s 6144 && $(INSPECT) build/flows.pcap --tsv tcp.src_port --where 'tcp.stream=4095 && flow.first=4096') </dev/null >build/last.tsv 2>build/last.stderr || status=$$?; test $$status = 4
 	printf 'packet\ttcp.src_port\n4096\t53248\n4098\t53248\n' | cmp - build/last.tsv
 	grep -Fq 'flow filter table full' build/last.stderr
+	status=0; (ulimit -s 6144 && $(INSPECT) build/flows.pcap --tsv flow.first,flow.reverse,tcp.stream --where 'frame.number in {4096..4098}') </dev/null >build/column-limit.tsv 2>build/column-limit.stderr || status=$$?; test $$status = 4
+	printf 'packet\tflow.first\tflow.reverse\ttcp.stream\n4096\t4096\t0\t4095\n4098\t4096\t0\t4095\n' | cmp - build/column-limit.tsv
+	grep -Fq 'flow filter table full' build/column-limit.stderr
 	status=0; $(INSPECT) build/flows.pcap --where '!flow.first' </dev/null >build/unassigned 2>build/last.stderr || status=$$?; test $$status = 4
 	test ! -s build/unassigned
 	status=0; (ulimit -s 6144 && $(INSPECT) build/flows.pcap --conversations --where 'flow.first=4096 && frame.number=4098') </dev/null >build/last-flow 2>build/last.stderr || status=$$?; test $$status = 4
