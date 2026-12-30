@@ -156,20 +156,19 @@ recorded boots.
 
 ## Recorded idle boots
 
-[Network b245997](https://github.com/CathedralOS/Network/commit/b24599779b80d6418d1838f9fa5e1a31d8a8053d)
+[Network f745d74](https://github.com/CathedralOS/Network/commit/f745d74305aad72a4468f07ef266968c989d0e51)
 built both 417136-byte guest executables with the same Cathedral and
 Omega pins above. Each build passed 97 native and Psi comparisons.
-Both bundles booted again with the isolated PID namespace and replay
-checks at Network 4c06886. The captures below come from those runs.
-They use Linux 6.18.64, QEMU 10.0.13 with TCG, socat 1.8.0.3 and
+Both bundles booted with the isolated PID namespace and replay checks.
+The captures below use Linux 6.18.64, QEMU 10.0.13 with TCG, socat 1.8.0.3 and
 TShark 4.4.19.
 
 | Capture | Zero-window reports span | Probe frames | Dropped packets / IP bytes | Reconnect SYN to last ACK |
 | --- | ---: | --- | ---: | ---: |
-| [IPv4](idle-4.pcap) | 35–67 | 45, 46, 49 | 3 / 120 | 50–65 |
-| [IPv6](idle-6.pcap) | 37–65 | 45, 46, 47 | 3 / 180 | 48–63 |
+| [IPv4](idle-4.pcap) | 39–49 | 45, 46, 47 | 3 / 120 | 50–65 |
+| [IPv6](idle-6.pcap) | 39–52 | 47, 48, 50 | 3 / 180 | 53–67 |
 
-Each reader's peer delivered 4320 unique payload bytes. Linux sent
-no repeated payload in either recording. The Linux and guest accounts
+Each reader's peer delivered 4320 unique payload bytes. Linux repeated
+536 payload bytes over IPv4 and none over IPv6. The Linux and guest accounts
 are local evidence from these boots. An interrupted network outside
 the lab can have many other causes.
