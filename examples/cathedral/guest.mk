@@ -106,7 +106,12 @@ package smoke tap:
 	    echo 'DNS_LOSS requires smoke' >&2
 	    exit 1
 	fi
-	tmp=$$(mktemp -d "$$LAB/guest.XXXXXXXX")
+	# The gallery receipt contains hundreds of absolute paths. Keep the
+	# full component input list within the 64 KiB user linker input.
+	root="$$LAB"
+	if test "$(GUEST)" = gallery; then root="$${GALLERY_ROOT:-/tmp}"; fi
+	[[ "$$root" = /* ]] || { echo "Use an absolute gallery build directory" >&2; exit 1; }
+	tmp=$$(mktemp -d "$$root/guest.XXXXXXXX")
 	echo "Guest work directory: $$tmp"
 	git -C "$$LAB/Cathedral" archive HEAD | tar -xC "$$tmp"
 	$(stage_archive)
