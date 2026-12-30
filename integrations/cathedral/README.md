@@ -6,6 +6,13 @@ limit and omission of the FCS. Supply endpoints from the authorized provider
 route. The provider still owns grants, quotas, revocation and the physical NIC.
 Never take a grant, peer identity or deadline from packet bytes.
 
+The [standalone transport](../../stack/transport/) owns route, neighbor,
+PMTU and transport state. `provider.omg`, `routed.omg` and `stream.omg`
+preserve their public names with transparent type aliases. Only the
+[frame adapter](adapter.omg) copies buffers across the boundary. Add
+`stack/transport` as a direct dependency to your Build when accessing
+fields of the aliased types. See the [guest Build](../../examples/cathedral/build.omg).
+
 The adapter composes Network codecs under the untagged fixed-header IPv4 and
 IPv6 UDP policies in Cathedral at a7e77ec6. Both require known peers, positive
 hop count, nonzero ports, matching lengths and a valid nonzero UDP checksum.
