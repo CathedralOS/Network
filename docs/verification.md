@@ -5,6 +5,13 @@ release Omega on PATH. Set OMEGA_LIBRARY_ROOT to that compiler's
 source/library. [CI](../.github/workflows/verify.yml) records the exact
 revisions and runs the first two profiles on pull requests and main.
 
+Choose [portable checks](#portable-core-and-os-adapter) for a library
+change, [hosted peers](#independent-hosted-peers-and-readers) for an
+endpoint, [capture comparisons](#captures-and-large-transfers) for an
+inspector change or [guest checks](#linux-peers-and-cathedral-guests)
+for the standalone stack. [Chromatic](#chromatic-navigation) pins its own
+consumer revisions.
+
 ## Portable core and OS adapter
 
 ```sh
@@ -12,16 +19,30 @@ make -j2 verify
 make source-check
 ```
 
-The [0797d2a](https://github.com/CathedralOS/Network/commit/0797d2a446a8864374968d7af5f35fa3ab8ae7b0)
-source tree passed 753 native/Psi comparisons from 66 test roots and
-80 source checks with Omega b74e4359 and Cathedral cca8bf49. The Cathedral adapter and replay require
+The combined source tree for [TURN history](https://github.com/CathedralOS/Network/pull/411)
+and [routed comparison](https://github.com/CathedralOS/Network/pull/413)
+passed 906 native/Psi comparisons from 66 test roots and 80 source checks
+with Omega b74e4359 and Cathedral cca8bf49. To reproduce that exact tree
+from a clean clone with both PR heads available, create a detached worktree
+beside the pinned Cathedral and Cryptography checkouts.
+
+```sh
+git worktree add --detach ../network-check f1ada3ded746f708d4ff79723fee1a914cd3dfec
+cd ../network-check
+git merge --no-commit --no-ff 651cdb73d4172c273845e637451f78d72d218432
+test "$(git write-tree)" = 06b4b2c4b0840be9c830e5cb6966cc002bed7fad
+make -j2 RUN='timeout 420 omega build' verify
+make source-check
+```
+
+The Cathedral adapter and replay require
 the sibling Cathedral checkout. Use `make test` for the standalone roots.
 The compiler verifies the source graphs separately. Per-root logs are in
 `build/check/<path>/results.log`. A root with no comparisons fails.
 
 The same checkout passed `make -f tests/schema/Makefile` with protoc and
 `make -f tests/differential/Makefile compare` with
-TShark 4.4.19. The CLI listed 268 field definitions and 565 filter
+TShark 4.4.19. The CLI listed 283 field definitions and 721 filter
 entries. Of those fields the [numeric map](../tests/differential/fields.tsv)
 explicitly compares 197 names in 65 packet rows. Separate checks cover
 [DNS service records](../tests/differential/README.md#multicast-dns-and-service-records)
@@ -80,7 +101,9 @@ make -f tests/peers/Makefile
 ## Additional fixtures
 
 These targets require extra native packages, disk or guest assets.
-Use trusted dependencies. Do not substitute a live public peer.
+Use trusted dependencies and keep the test peers isolated.
+
+### Resolvers and browser transports
 
 - [DNSSEC](../hosted/dnssec/) uses libunbound8, ldnsutils, Unbound,
   GLib and OpenSSL 3. Run `make -f tests/dnssec/Makefile trace` with
@@ -143,6 +166,22 @@ Use trusted dependencies. Do not substitute a live public peer.
   unshare and iproute2. Its isolated namespace has only loopback.
   Check [authenticated STUN](../clients/stun_auth/) and [ICE Lite](../clients/ice_lite/)
   separately with `make -f tests/stun_auth/Makefile` and `make -f tests/ice/Makefile`.
+### Captures and large transfers
+
+- [Routed datagrams](../tests/differential/routed/) use
+  `make -f tests/differential/Makefile compare-routed`. Two Linux
+  interfaces observed 16 packets each. After three removals, all 13
+  remaining matches agree with a TShark join by UDP ports and payload.
+  Use [exact alignment](../tools/inspect/guides/captures.md#compare-across-missing-packets)
+  when comparing byte-identical frames.
+- [HTTP diagnostics](../tools/inspect/guides/web.md#locate-failed-messages)
+  distinguish TCP gaps, HTTP framing, HPACK and per-stream resets.
+  The [fixture checks](../tests/differential/web-expert.mk) include
+  cancellation on stream 1 at packet 26 with request packet 14.
+- [TURN control and relay](../tests/turn/) use
+  `make -f tests/differential/Makefile turn-events`. TShark checks
+  request numbers and elapsed times for 28 replies in the 80-packet
+  coturn recording. Separate assertions check 16 links to channel binds.
 - [Live capture](../tests/guest/) runs in a QEMU Linux guest with no NIC.
   The recorded run rotated ten TCP packets across five files with zero reported drops.
   The inspector and TShark recovered the same eleven bytes each way.
@@ -171,6 +210,8 @@ Use trusted dependencies. Do not substitute a live public peer.
   with mergecap and GNU time. The `ordered` target adds TShark and checks a
   three-way tie across 98,304 packets. The delayed pipe experiment uses
   `make -f tools/capture/Makefile pressure` on Linux.
+### Linux peers and Cathedral guests
+
 - [Linux routed HTTP](../tests/tcp_linux/) requires a disposable network
   namespace with TAP. Run the static example, then use `ASSIGN=1` with
   dnsmasq for live DHCP and IPv6 autoconfiguration. Separate exercises
@@ -194,6 +235,8 @@ Use trusted dependencies. Do not substitute a live public peer.
   applications.
 - [Windowed TCP](../stack/endpoints/tcp_window/interop.md) describes the
   independent smoltcp exchange. The committed tests replay its segments.
+### Chromatic navigation
+
 - [Chromatic](https://github.com/CathedralOS/Chromatic/pull/116) pins the
   compiler, Network and Cryptography separately. Its `python3 tools/verify.py hosted`
   builds both modes and checks actual PNG equality, named fixtures,
@@ -207,6 +250,11 @@ Use trusted dependencies. Do not substitute a live public peer.
   and [CORS](https://github.com/CathedralOS/Chromatic/pull/190). Use the pins
   and verification commands in the relevant consumer revision. Its
   optional profiles also include `dnssec` and `quic-dnssec`.
+- [Private HTTP/3 caching](https://github.com/CathedralOS/Chromatic/pull/315),
+  [encoding variants](https://github.com/CathedralOS/Chromatic/pull/324)
+  and [transport media types](https://github.com/CathedralOS/Chromatic/pull/329)
+  add consumer checks for peer requests on cache hits, revalidation and
+  UTF-8 admission of documents and linked stylesheets.
 
 Record test versions and raw results before updating a comparison. Keep
 captures and decoded fields private unless their contents are explicitly

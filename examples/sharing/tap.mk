@@ -8,6 +8,7 @@ SHELL := /bin/bash
 include $(NETWORK)/examples/listening/peer.mk
 include $(NETWORK)/examples/streams/incoming/connect.mk
 include $(NETWORK)/examples/streams/mqtt/broker.mk
+include $(NETWORK)/examples/streams/sntp/chrony.mk
 include $(NETWORK)/examples/streams/mqtt/avahi.mk
 include $(NETWORK)/examples/resources/dns/peers.mk
 include $(NETWORK)/examples/resources/gateway/origin.mk
@@ -36,6 +37,9 @@ run:
 	if test "$${TAP_GUEST:-sharing}" = listening; then modes=(listener)
 	elif test "$${TAP_GUEST:-sharing}" = streams; then
 	    modes=(streams)
+	    if test "$${SNTP:-0}" = 1; then
+	        test "$${ACCEPT:-0}:$${DATAGRAM:-0}:$${MQTT:-0}:$${MDNS:-0}" = 0:0:0:0
+	    fi
 	    if test "$${MQTT:-0}" = 1; then
 	        test "$${ACCEPT:-0}:$${DATAGRAM:-0}" = 0:0
 	    fi
@@ -155,6 +159,8 @@ run:
 	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/$$http_profile/nginx.conf" >"$$MODE/nginx.conf"
 	elif test "$$MODE" = streams && test "$${MQTT:-0}" = 1; then
 	    command -v ss >/dev/null
+	elif test "$$MODE" = streams && test "$${SNTP:-0}" = 1; then
+	    service+=(--host-record=catalog.invalid,192.0.2.93,2001:db8::93,60)
 	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
 	    test "$${ACCEPT:-0}" = 0
 	    if test "$$IP_VERSION" = 6; then
@@ -219,6 +225,9 @@ run:
 	        $(start_mdns)
 	    fi
 	    $(start_mqtt)
+	elif test "$$MODE" = streams && test "$${SNTP:-0}" = 1; then
+	    isolated
+	    $(start_sntp)
 	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
 	    isolated
 	    timeout 100 "$$NETWORK/build/datagram-peer/datagram_peer" </dev/null >streams/peer.log 2>&1 &
@@ -339,6 +348,8 @@ run:
 	    if test "$$mode" = streams; then
 	        if test "$${MQTT:-0}" = 1; then
 	            make --no-print-directory -f "$$NETWORK/examples/streams/mqtt/peer.mk" verify
+	        elif test "$${SNTP:-0}" = 1; then
+	            make --no-print-directory -f "$$NETWORK/examples/streams/sntp/peer.mk" verify
 	        elif test "$${DATAGRAM:-0}" = 1; then
 	            make --no-print-directory -f "$$NETWORK/examples/streams/datagrams/peer.mk" verify
 	        elif test "$${ACCEPT:-0}" = 1; then

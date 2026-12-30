@@ -12,7 +12,9 @@ while a delayed worker fills its receive window and cancels.
 
 For a connected UDP socket with whole messages and deferred receives,
 see the [datagram example](datagrams/). One application resolves two
-addresses while another has an unread, empty datagram.
+addresses while another has an unread, empty datagram. The
+[SNTP worker](sntp/) checks a clock reply and refuses a leap alarm
+while the resolver keeps its own channel.
 
 For a real application protocol, the [MQTT 5 guest](mqtt/) completes
 crossed QoS 2 exchanges while another subscription fills a receive
