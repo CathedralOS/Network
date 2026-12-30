@@ -183,6 +183,23 @@ peer. Check both per-direction statuses on exhaustion. An invalid frame
 in one WebSocket direction does not authorize skipping ahead in that
 direction or suppress valid evidence in the other.
 
+## Streaming MQTT 3.1.1
+
+`mqtt_timeline.omg` accepts sender-specific segments through `begin` and
+drains complete control packets through `next`. Supply a consistent
+client role and indicate whether a supported CONNECT has been observed
+when beginning a broker segment. The first broker packet must be CONNACK.
+A refusal ends further decoding. This provides framing and direction
+checks only. No delivery or acknowledgement state is inferred.
+
+The [MQTT parser](../../protocols/mqtt/README.md) bounds each control
+packet to 1 MiB. Each incomplete packet reserves a caller-owned scratch
+slot. Complete packets in a single segment need no reservation. Inspect
+uses two slots for simultaneous partial packets and reports `limit`
+on exhaustion. An empty sample slice suppresses topic copying. To request
+the full first topic or filter use a 65535-byte buffer and read exactly
+the event's `topic` bytes. Treat scratch and sample storage as sensitive.
+
 ## Complete MQTT 3.1.1 records
 
 For MQTT use `records.next` with protocol MQTT and `client=true` for the

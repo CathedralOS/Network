@@ -266,3 +266,9 @@ case-sensitive symbols as HTTP/1.1. For explicit headers,
 `http2.headers.authority` uses ASCII folding and `http2.headers.path`
 uses byte equality with queries and fragments excluded. The two string
 columns require explicit TSV selection.
+
+MQTT uses the exact-byte argument of `matches_strings` for the topic or
+first filter. For example, `mqtt.topic="local/+"` matches those seven
+bytes literally. This comparison performs no MQTT wildcard expansion.
+Use `observed.resolve` and `observed.profile` to translate between
+profile names and their individual scope bits.
