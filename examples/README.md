@@ -9,3 +9,5 @@ To load a document, stylesheet and SVG through a guest broker, see
 [the Chromatic example](chromatic/).
 For incremental dispatch, retry timing and Last-Event-ID, see
 the [EventSource guest](events/).
+To drive two HTTP sockets and observe a fast response before a slow
+one times out, see the [concurrent guest](concurrent/).

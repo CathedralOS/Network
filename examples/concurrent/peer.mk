@@ -70,3 +70,30 @@ verify:
 	done
 	test "$$(head -1 41711.syn)" -lt "$$(head -1 41712.fin)"
 	if test "$$MODE" != stalled; then test "$$(head -1 41712.fin)" -lt "$$(head -1 41711.fin)"; fi
+
+# Invoked at Network's root. This check has no host peer dependencies.
+.PHONY: replay
+replay:
+	@inspect=build/inspect/inspect
+	for mode in allowed stalled; do
+	    capture="examples/concurrent/$$mode.pcap"
+	    prefix="build/concurrent-$$mode"
+	    timeout 10 "$$inspect" "$$capture" --tsv tcp.src_port --where 'tcp.flags.syn == 1 && tcp.dst_port == 18181' </dev/null >"$$prefix.tsv"
+	    test "$$(wc -l <"$$prefix.tsv")" = 3
+	    fast=$$(awk '$$2 == 41712 {print $$1}' "$$prefix.tsv")
+	    slow=$$(awk '$$2 == 41711 {print $$1}' "$$prefix.tsv")
+	    test "$$slow" -lt "$$fast"
+	    timeout 10 "$$inspect" "$$capture" --follow "$$fast" --object 1 </dev/null >"$$prefix-fast.body"
+	    printf pong | cmp - "$$prefix-fast.body"
+	    if test "$$mode" = allowed; then
+	        timeout 10 "$$inspect" "$$capture" --follow "$$slow" --object 1 </dev/null >"$$prefix-slow.body"
+	        printf 's%.0s' {1..2048} | cmp - "$$prefix-slow.body"
+	    else
+	        timeout 10 "$$inspect" "$$capture" --follow "$$slow" --http </dev/null >"$$prefix-slow.jsonl"
+	        grep -Eq '"kind":"application_end",.*"from":"b","available":[1-9][0-9]*,"consumed":0,"boundary":"open","status":"incomplete"' "$$prefix-slow.jsonl"
+	        status=0
+	        timeout 10 "$$inspect" "$$capture" --follow "$$slow" --object 1 </dev/null >"$$prefix-slow.body" 2>"$$prefix-slow.log" || status=$$?
+	        test "$$status" = 9
+	        test ! -s "$$prefix-slow.body"
+	    fi
+	done

@@ -122,5 +122,6 @@ replay:
 	{ printf 'NET-HTTP%.0s' {1..1023}; printf 'NET-HTTX'; } | cmp - build/guest-altered.body
 	timeout 10 "$$inspect" $(SAMPLE)/refused.pcap --where tcp </dev/null >build/guest-denied.jsonl
 	test ! -s build/guest-denied.jsonl
+	$(MAKE) --no-print-directory -f examples/concurrent/peer.mk replay
 
 include examples/cathedral/guest.mk

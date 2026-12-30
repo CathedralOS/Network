@@ -135,6 +135,10 @@ both require six closed handles and a provider release report.
 
 ## Verification
 
+The measurements below cover [Network #195](https://github.com/CathedralOS/Network/pull/195).
+See [the four-profile run](../concurrent/README.md#build-and-verification)
+for the later service with concurrent sockets.
+
 All nine navigation tests passed on native and Psi with both the Network
 compiler and the guest compiler. The staged guest passed the source
 layout check with 1049 package edges, both 120-entry gate checks, 31
