@@ -6,6 +6,7 @@ DNSMASQ ?= /usr/sbin/dnsmasq
 .PHONY: check resolver
 check: resolver
 	$(MAKE) idna psl
+	$(MAKE) -f tests/url_interop/Makefile
 	$(MAKE) -f tests/https/Makefile
 	$(MAKE) -f tests/streaming/Makefile
 	$(MAKE) -f tests/doh/Makefile
