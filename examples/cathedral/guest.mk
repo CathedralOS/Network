@@ -69,6 +69,21 @@ smoke:
 	dir="$$PWD/build/network-guest"
 	img="$$PWD/$$f"
 	mkdir -p "$$dir/esp/EFI/BOOT" "$$dir/esp/EFI/CATHEDRAL"
+	# Source references aid comparison. Staging includes local work and
+	# separately built artifacts, so preserve their actual digests too.
+	revision() {
+	    git -C "$$1" rev-parse --verify HEAD 2>/dev/null || echo unversioned
+	}
+	{
+	    echo "Network $$(revision "$$NETWORK")"
+	    echo "Cathedral $$(revision "$$LAB/Cathedral")"
+	    echo "Cathedral-tools $$(revision "$$LAB/Cathedral-tools")"
+	    echo "Omega-library $$(revision "$$OMEGA_LIBRARY_ROOT")"
+	    if test "$(GUEST)" = chromatic; then echo "Chromatic $(CHROMATIC_REV)"; fi
+	    echo "ELF bytes $$(stat -c %s "$$img")"
+	    sha256sum "$$img" "$$OMEGA_BIN" "$$NETWORK/build/inspect/inspect" "$$tools"/{bundle,user/builder,user/manifest,user/linker,component/elf}/omega-program
+	} >"$$dir/build.txt"
+	find source/distribution/lab/network/Network -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >"$$dir/staged.sha256"
 	cp "$$LAB/Cathedral/build/boot-harness-rs/omega-kernel/out/cathedral.exe" "$$dir/esp/EFI/BOOT/BOOTX64.EFI"
 	{
 	    cat "$$NETWORK/examples/cathedral/bundle.env"
@@ -77,6 +92,7 @@ smoke:
 	bundle="$$LAB/Cathedral-tools/build/prior/bundle/omega-program"
 	timeout 10 "$$bundle" --self-test
 	timeout 30 "$$bundle" "$$dir/bundle.env" "$$dir/esp/EFI/CATHEDRAL/BUNDLE.BIN"
+	sha256sum "$$dir"/esp/EFI/{BOOT/BOOTX64.EFI,CATHEDRAL/BUNDLE.BIN} "$$dir/staged.sha256" >>"$$dir/build.txt"
 	export NETWORK PEER="$$NETWORK/build/guest-web/cathedral_http"
 	export DNSMASQ="$${DNSMASQ:-dnsmasq}" QEMU OVMF
 	cd "$$dir"
