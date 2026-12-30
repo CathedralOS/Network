@@ -15,7 +15,7 @@ PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations 
            protocols/tcp protocols/tls protocols/turn protocols/udp protocols/url \
            protocols/websocket \
            stack/configuration stack/endpoints/tcp stack/endpoints/tcp_window stack/neighbor \
-           stack/pmtu stack/reassembly stack/routing stack/simulation/link \
+           stack/pmtu stack/quic stack/reassembly stack/routing stack/simulation/link \
            stack/simulation/topology stack/sockets stack/transport \
            tools/inspect
 INTEGRATION = integrations/cathedral integrations/cathedral/streams tests/replay tests/schema examples/sharing/control
