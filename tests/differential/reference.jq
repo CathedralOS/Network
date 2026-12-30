@@ -12,6 +12,7 @@ def hex:
 def normalize($name):
   if . == "True" then "1"
   elif . == "False" then "0"
+  elif $name == "ntp.poll_raw" or $name == "ntp.precision_raw" then hex
   elif $name == "tcp.options.sack_permitted" and . == "0402" then "1"
   elif $name | endswith(".checksum_status") then
     # TShark bad, good, unverified, absent -> Omega status codes.

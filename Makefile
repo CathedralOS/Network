@@ -12,6 +12,7 @@ PACKAGES += analysis/conversations
 PACKAGES += clients/cookies
 PACKAGES += analysis/streams protocols/http2
 PACKAGES += analysis/statistics
+PACKAGES += analysis/dissector protocols/ntp analysis/ntp
 PACKAGES += stack/routing
 PACKAGES += endpoints/tcp_window
 PACKAGES += protocols/url

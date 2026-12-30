@@ -20,11 +20,12 @@ compare:
 	cp $(SRC)/tcp-options.pcap $(D)/tcp-options.pcap
 	cp $(SRC)/ipv6-options.pcap $(D)/ipv6-options.pcap
 	cp $(SRC)/dns-answers.pcap $(D)/dns-answers.pcap
+	cp $(SRC)/ntp.pcap $(D)/ntp.pcap
 	cp $(SRC)/links.pcapng $(D)/links.pcapng
 	for name in dns mixed; do timeout 10 $(EDITCAP) -F pcapng $(D)/$$name.pcap $(D)/$$name.pcapng; done
 	timeout 10 $(EDITCAP) -F pcapng -s 42 $(D)/dns.pcap $(D)/short.pcapng
 	timeout 10 $(EDITCAP) -F pcapng -r -s 62 $(D)/mixed.pcap $(D)/tcp-short.pcapng 2
-	for name in dns.pcap dns.pcapng short.pcapng mixed.pcap mixed.pcapng tcp-short.pcapng tcp.pcap links.pcapng tcp-options.pcap ipv6-options.pcap dns-answers.pcap; do \
+	for name in dns.pcap dns.pcapng short.pcapng mixed.pcap mixed.pcapng tcp-short.pcapng tcp.pcap links.pcapng tcp-options.pcap ipv6-options.pcap dns-answers.pcap ntp.pcap; do \
 	  capture=$(D)/$$name; \
 	  timeout 10 $(TSHARK) -n -r "$$capture" $(CHECKSUMS) -T json $(addprefix -e ,$(FIELDS)) >"$$capture.tshark"; \
 	  timeout 10 $(INSPECT) "$$capture" >"$$capture.jsonl"; \
@@ -64,7 +65,7 @@ compare:
 	test "$$(wc -l <$(D)/truncated.reference.tsv)" = 2
 	jq -e '.status == "short"' $(D)/tcp-short.pcapng.jsonl
 	cut -f1 $(SRC)/fields.tsv | LC_ALL=C sort >$(D)/expected-names
-	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual $(D)/tcp-options.pcap.actual $(D)/ipv6-options.pcap.actual $(D)/dns-answers.pcap.actual | LC_ALL=C sort -u >$(D)/observed-names
+	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual $(D)/tcp-options.pcap.actual $(D)/ipv6-options.pcap.actual $(D)/dns-answers.pcap.actual $(D)/ntp.pcap.actual | LC_ALL=C sort -u >$(D)/observed-names
 	diff -u $(D)/expected-names $(D)/observed-names
 	timeout 10 $(INSPECT) $(D)/tcp.pcap --follow 1 --hex >$(D)/follow.jsonl
 	timeout 10 $(TSHARK) -n -r $(D)/tcp.pcap -T json -e frame.number -e tcp.stream -e frame.len -e frame.cap_len -e tcp.len -e tcp.seq_raw -e tcp.payload -e tcp.srcport >$(D)/follow.tshark
@@ -134,3 +135,7 @@ compare:
 	timeout 10 $(INSPECT) tools/inspect/fixtures/hello.pcap --follow 1 --tls >$(D)/hellos-observed
 	timeout 10 $(INSPECT) tools/inspect/fixtures/hello.pcap --follow 14 --tls >>$(D)/hellos-observed
 	jq -es --slurpfile packets $(D)/hellos-reference -f $(SRC)/hello.jq $(D)/hellos-observed
+	timeout 10 $(TSHARK) -n -r $(D)/ntp.pcap -Y 'ntp && ntp.flags.mode==4 && ntp.stratum<16' -T fields -e frame.number -e ntp.flags.mode -e ntp.stratum >$(D)/ntp.reference.tsv
+	timeout 10 $(INSPECT) $(D)/ntp.pcap --tsv ntp.mode,ntp.stratum --where 'ntp && ntp.mode==4 && ntp.stratum<16' >$(D)/ntp.actual.tsv
+	tail -n +2 $(D)/ntp.actual.tsv | diff -u $(D)/ntp.reference.tsv -
+	test "$$(wc -l <$(D)/ntp.reference.tsv)" = 1

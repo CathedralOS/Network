@@ -1,0 +1,149 @@
+// Explicit, source-linked UDP adapters. A private consumer can use
+// payload() and attach() without adding its decoder to this package.
+use {network_dissector}/udp.omg as ext;
+use {network_ntp_observe}/observe.omg as ntp;
+use evidence.omg;
+use layers.omg as layer;
+
+public data Payload [copy] {
+    available: bool8;
+    context: |ext|::Context;
+    offset: u64;
+    end: u64;
+}
+
+public data Outcome [copy] {
+    case Skipped;
+    case Rejected;
+    case Full;
+    case Applied;
+}
+
+public machine payload(
+    report: @|evidence|::Report
+) -> Payload {
+    let transport: |evidence|::Transport = report.transport;
+    let start: u64 = transport.offset;
+    let stop: u64 = start +| transport.captured;
+    let assigned: bool8 = report.extension_layer != 0 || report.dns_by_port || (report.protocols & |layer|::mask(|layer|::DHCP, 0)) != 0;
+    let valid: bool8 = report.status == |evidence|::OK || report.status == |evidence|::SHORT;
+    transition {
+        assigned || !valid || report.fragmented || report.overflow -> Payload { .. },
+        transport.protocol != 17 || transport.header != 8 || transport.captured < 8 || transport.captured > transport.declared -> Payload { .. },
+        start > stop || stop > report.captured || stop - start != transport.captured -> Payload { .. },
+        _ ->
+            Payload {
+                available: true,
+                context: |ext|::Context {
+                    ip_version: transport.version,
+                    source: transport.source.port,
+                    destination: transport.destination.port,
+                    declared: transport.declared -| 8
+                },
+                offset: start +| 8,
+                end: stop
+            }
+    }
+}
+
+// Keep these ranges separate from future built-ins, even across upgrades.
+public machine private_schema(
+    schema: |ext|::Schema
+) -> bool8 {
+    schema.first >= 0x8000 && schema.layer >= 27 && schema.port != 53 && |ext|::distinct(schema, |ntp|::schema())
+}
+
+// Only Applied changes the caller's report.
+public machine attach(
+    report: @mutable |evidence|::Report,
+    schema: |ext|::Schema,
+    result: @|ext|::Evidence
+) -> Outcome {
+    let body: Payload = payload(report);
+    let reserved: bool8 = !private_schema(schema);
+    transition {
+        reserved -> Outcome::Rejected,
+        _ -> publish(report, body, schema, result)
+    }
+}
+
+machine publish(
+    report: @mutable |evidence|::Report,
+    body: Payload,
+    schema: |ext|::Schema,
+    result: @|ext|::Evidence
+) -> Outcome {
+    let captured: u64 = body.end -| body.offset;
+    let valid: bool8 = |ext|::valid(schema, body.context, captured, result);
+    let n: u64 = report.tree.count;
+    let applied: Outcome = match {
+        !body.available -> Outcome::Skipped,
+        !valid -> Outcome::Rejected,
+        result.status == |ext|::Status::Declined -> Outcome::Skipped,
+        report.count > |evidence|::MAX_FIELDS -| result.count || (report.include_layers && n >= 20) -> Outcome::Full,
+        report.include_layers && (n == 0 || n > 20 || report.tree.nodes[n - 1].kind != |layer|::UDP) -> Outcome::Rejected,
+        _ -> {
+            report.extension_layer = schema.layer;
+            |evidence|::enter(report, schema.layer, body.offset, result.header, body.context.declared, true);
+            copy(report, schema, result, body.offset, 0);
+            report.status = match result.status {
+                |ext|::Status::Invalid -> |evidence|::INVALID,
+                |ext|::Status::Short -> |evidence|::SHORT,
+                |ext|::Status::Unsupported -> |evidence|::UNSUPPORTED,
+                |ext|::Status::Limit -> |evidence|::LIMIT,
+                _ -> report.status
+            };
+            Outcome::Applied
+        }
+    };
+    applied
+}
+
+machine copy(
+    report: @mutable |evidence|::Report,
+    schema: |ext|::Schema,
+    result: @|ext|::Evidence,
+    base: u64,
+    i: u64
+)
+    terminates by |ext|::CAPACITY -| i
+{
+    match i < |ext|::CAPACITY && i < result.count {
+        true -> {
+            let item: |ext|::Field = result.fields[i];
+            |evidence|::add(report, |ext|::id(schema, item.code), base +| item.offset, item.length, item.value);
+        },
+        false -> {}
+    };
+    transition {
+        i >= result.count || i >= |ext|::CAPACITY -> {},
+        _ -> copy(report, schema, result, base, i + 1)
+    }
+}
+
+public machine installed(
+    report: @mutable |evidence|::Report,
+    frame: @[u8]
+) {
+    let body: Payload = payload(report);
+    let schema: |ext|::Schema = |ntp|::schema();
+    let start: u64 = body.offset;
+    let stop: u64 = body.end;
+    match body.available && |ext|::matches(schema, body.context) && start <= stop && stop <= frame.length {
+        true -> {
+            let result: |ext|::Evidence = |ntp|::read(body.context, @frame[start..stop]);
+            let outcome: Outcome = publish(report, body, schema, @result);
+            match outcome {
+                Outcome::Full -> {
+                    report.overflow = true;
+                    report.status = |evidence|::LIMIT;
+                },
+                Outcome::Rejected -> {
+                    report.status = |evidence|::INVALID;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+}

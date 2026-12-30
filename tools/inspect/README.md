@@ -490,3 +490,18 @@ version 772. ALPN flags and offered versions report only the extensions
 visible in the hello. TLS 1.3 carries server ALPN in encrypted extensions,
 so its absence here says nothing about the selected protocol. The inspector
 reports SNI length without printing the host, session ID or random bytes.
+
+## UDP extensions and NTP
+
+The source-linked [NTPv4 observation](../../analysis/ntp/) selects UDP port
+123 after DNS and DHCPv4. Its fields appear in `--fields`, `--filters`,
+packet rows, protocol trees and statistics. Timestamps are exact unsigned
+32.32 words. Use decimal strings in JSON consumers to preserve precision.
+
+```sh
+build/inspect/inspect tests/differential/ntp.pcap --tree --where ntp
+build/inspect/inspect tests/differential/ntp.pcap --tsv ntp.stratum,ntp.transmit --where 'ntp.mode==4 && ntp.stratum<16'
+```
+
+For another protocol, see the [UDP extension interface](../../analysis/dissector/)
+and its independent private decoder example. The CLI loads no external code.
