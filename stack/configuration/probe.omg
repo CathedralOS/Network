@@ -1,0 +1,252 @@
+// One tentative assignment. Scope, frame admission and send completion
+// are provided by the host. Advance only on successful transmission.
+use proposals.omg as p;
+use {network_neighbor}/frames.omg;
+use {network_routing}/table.omg as rt;
+use {network_internet}/address.omg as ip;
+
+public data Phase [copy] {
+    case Idle;
+    case Probing;
+    case Quiet;
+    case Conflict;
+    case Installed;
+}
+
+public data Task {
+    phase: Phase;
+    proposal: |p|::Proposal;
+    count: u8;
+    deadline: u64;
+    route_id: u64;
+    gateway: bool8;
+}
+
+public machine preferred(
+    proposal: |p|::Proposal,
+    now: u64
+) -> bool8 {
+    (proposal.status in |p|::Status::Proposed) && (proposal.expires == 0 || now < proposal.expires) && (proposal.preferred_until == 0 || now < proposal.preferred_until)
+}
+
+public machine begin(
+    t: @mutable Task,
+    proposal: |p|::Proposal,
+    now: u64,
+    delay: u64
+) -> bool8 {
+    let at: u64 = now +| delay;
+    let ok: bool8 = (t.phase in Phase::Idle) && delay <= 1000 && preferred(proposal, at) && |frames|::valid(proposal.link) && proposal.quiet_ms >= 1000;
+    match ok {
+        true -> {
+            t.phase = Phase::Probing;
+            t.proposal = proposal;
+            t.deadline = at;
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine due(
+    t: @Task,
+    now: u64
+) -> bool8 {
+    (t.phase in Phase::Probing) && t.deadline <= now && preferred(t.proposal, now)
+}
+
+public machine prepare(
+    t: @Task,
+    now: u64
+) -> |frames|::Frame {
+    let ok: bool8 = due(t, now);
+    transition ok {
+        true -> |frames|::probe(t.proposal.link),
+        false -> |frames|::Frame { .. }
+    }
+}
+
+public machine sent(
+    t: @mutable Task,
+    now: u64,
+    interval: u64
+) -> bool8 {
+    let more: bool8 = t.proposal.link.local.version == 4 && t.count < 2;
+    let wait: u64 = match more {
+        true -> interval,
+        false -> t.proposal.quiet_ms
+    };
+    let ok: bool8 = due(t, now) && (!more || (interval >= 1000 && interval <= 2000)) && now <= 0xffffffffffffffff - wait;
+    match ok {
+        true -> {
+            t.count = t.count +| 1;
+            t.deadline = now +| wait;
+            t.phase = match more {
+                true -> Phase::Probing,
+                false -> Phase::Quiet
+            };
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine observe(
+    t: @mutable Task,
+    scope: u64,
+    bytes: @[u8]
+) -> bool8 {
+    let watch: bool8 = (t.phase in Phase::Probing) || (t.phase in Phase::Quiet);
+    let conflict: bool8 = watch && scope == t.proposal.link.scope && |frames|::conflicts(t.proposal.link, bytes);
+    match conflict {
+        true -> {
+            t.phase = Phase::Conflict;
+        },
+        false -> {}
+    };
+    conflict
+}
+
+public machine ready(
+    t: @Task,
+    now: u64
+) -> bool8 {
+    (t.phase in Phase::Quiet) && now >= t.deadline && preferred(t.proposal, now)
+}
+
+public data Status [copy] {
+    case Invalid;
+    case Pending;
+    case Conflict;
+    case Unavailable;
+    case Full;
+    case Occupied;
+    case Installed;
+}
+
+public machine install(
+    t: @mutable Task,
+    routes: @mutable |rt|::Table,
+    id: u64,
+    metric: u32,
+    now: u64
+) -> Status {
+    let candidate: |p|::Proposal = t.proposal;
+    let available: bool8 = preferred(candidate, now);
+    let eligible: bool8 = ready(t, now);
+    let gateway: bool8 = candidate.gateway.version != 0 && (candidate.router_expires == 0 || now < candidate.router_expires);
+    transition {
+        id == 0 || id > 0xfffffffffffffffd || (t.phase in Phase::Installed) -> Status::Invalid,
+        t.phase in Phase::Conflict -> Status::Conflict,
+        !available -> Status::Unavailable,
+        !eligible -> Status::Pending,
+        _ -> commit(t, routes, id, metric, now, gateway)
+    }
+
+    machine commit(
+        t: @mutable Task,
+        routes: @mutable |rt|::Table,
+        id: u64,
+        metric: u32,
+        now: u64,
+        gateway: bool8
+    ) -> Status
+        requires id <= 0xfffffffffffffffd
+    {
+        mutable staged: |rt|::Table;
+        staged.slots = routes.slots;
+        let c: |p|::Proposal = t.proposal;
+        let link: |rt|::Route = |rt|::Route {
+            id: id,
+            scope: c.link.scope,
+            prefix: c.prefix,
+            bits: c.bits,
+            kind: |rt|::Kind::OnLink,
+            metric: metric,
+            mtu: c.mtu,
+            expires: c.expires,
+            ..
+        };
+        let expiration: u64 = match c.expires != 0 && (c.router_expires == 0 || c.expires < c.router_expires) {
+            true -> c.expires,
+            false -> c.router_expires
+        };
+        let host: |rt|::Route = |rt|::Route {
+            id: id + 1,
+            scope: c.link.scope,
+            prefix: c.gateway,
+            bits: 128,
+            kind: |rt|::Kind::OnLink,
+            metric: metric,
+            mtu: c.mtu,
+            expires: expiration,
+            ..
+        };
+        let default_route: |rt|::Route = |rt|::Route {
+            id: id + 2,
+            scope: c.link.scope,
+            prefix: |ip|::IP { version: c.prefix.version, .. },
+            kind: |rt|::Kind::Gateway,
+            via: c.gateway,
+            metric: metric,
+            mtu: c.mtu,
+            expires: expiration,
+            ..
+        };
+        let a: |rt|::Status = |rt|::put(@mutable staged, link, now);
+        let b: |rt|::Status = match gateway && c.prefix.version == 6 {
+            true -> |rt|::put(@mutable staged, host, now),
+            false -> |rt|::Status::Added
+        };
+        let d: |rt|::Status = match gateway {
+            true -> |rt|::put(@mutable staged, default_route, now),
+            false -> |rt|::Status::Added
+        };
+        let result: Status = match {
+            (a in |rt|::Status::Updated) || (b in |rt|::Status::Updated) || (d in |rt|::Status::Updated) -> Status::Occupied,
+            (a in |rt|::Status::Full) || (b in |rt|::Status::Full) || (d in |rt|::Status::Full) -> Status::Full,
+            (a in |rt|::Status::Added) && (b in |rt|::Status::Added) && (d in |rt|::Status::Added) -> {
+                routes.slots = staged.slots;
+                t.phase = Phase::Installed;
+                t.route_id = id;
+                t.gateway = gateway;
+                Status::Installed
+            },
+            _ -> Status::Invalid
+        };
+        result
+    }
+}
+
+// Withdraw only the route IDs actually installed. The provider reserves
+// them for this task until withdrawal, including after route expiration.
+public machine withdraw(
+    t: @mutable Task,
+    routes: @mutable |rt|::Table
+) {
+    match t.phase in Phase::Installed {
+        true -> {
+            let scope: u64 = t.proposal.link.scope;
+            _ = |rt|::remove(routes, scope, t.route_id);
+            match t.gateway {
+                true -> {
+                    _ = |rt|::remove(routes, scope, t.route_id +| 2);
+                    match t.proposal.prefix.version == 6 {
+                        true -> {
+                            _ = |rt|::remove(routes, scope, t.route_id +| 1);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    t.phase = Phase::Idle;
+    t.count = 0;
+    t.proposal = |p|::Proposal { .. };
+    t.route_id = 0;
+    t.gateway = false;
+    t.deadline = 0;
+}

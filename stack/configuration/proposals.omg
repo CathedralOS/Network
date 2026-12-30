@@ -1,0 +1,201 @@
+// New address proposals only. No received data grants network access.
+// Input times are monotonic milliseconds in the DHCP client's clock domain.
+use {network_internet}/address.omg as ip;
+use {network_internet}/bytes.omg as be;
+use {network_ndp}/router.omg as ra;
+use {network_ndp}/wire.omg as ndp;
+use {network_dhcp_client}/client.omg as dhcp;
+use {network_neighbor}/frames.omg;
+use {network_routing}/table.omg as rt;
+
+public data Status [copy] {
+    case Invalid;
+    case Unavailable;
+    case Unapproved;
+    case Ambiguous;
+    case Proposed;
+}
+
+public data Proposal [copy] {
+    status: Status;
+    link: |frames|::Link;
+    prefix: |ip|::IP;
+    bits: u8;
+    gateway: |ip|::IP;
+    mtu: u16;
+    preferred_until: u64;
+    expires: u64;
+    router_expires: u64;
+    quiet_ms: u64;
+}
+
+machine width(
+    mask: u32,
+    n: u8
+) -> u8
+    requires n <= 32
+    terminates by 32u8 - n
+{
+    transition {
+        mask == 0 -> n,
+        (mask & 0x80000000) == 0 || n == 32 -> 0,
+        _ -> width((mask & 0x7fffffff) << 1, n + 1)
+    }
+}
+
+machine host4(
+    address: u32,
+    mask: u32
+) -> bool8 {
+    let host: u32 = address & (mask ^ 0xffffffff);
+    |ip|::unicast(|ip|::ipv4(address)) && (address >> 24) != 127 && host != 0 && host != (mask ^ 0xffffffff)
+}
+
+public machine ipv4(
+    client: @|dhcp|::Client,
+    server: u32,
+    scope: u64,
+    mtu: u16,
+    now: u64
+) -> Proposal {
+    let lease: |dhcp|::Lease = client.lease;
+    let mask: u32 = lease.subnet_mask;
+    let bits: u8 = width(mask, 0);
+    let local: |ip|::IP = |ip|::ipv4(lease.address);
+    let link: |frames|::Link = |frames|::Link { scope: scope, local: local, mac: client.mac };
+    let active: bool8 = |dhcp|::usable(client, now / 1000);
+    let valid: bool8 = |frames|::valid(link) && host4(lease.address, mask) && bits >= 1 && bits <= 30 && mtu >= 576;
+    let peer: bool8 = host4(server, mask) && server != lease.address && (server & mask) == (lease.address & mask);
+    let via: u32 = lease.router;
+    let onlink: bool8 = via == 0 || (host4(via, mask) && via != lease.address && (via & mask) == (lease.address & mask));
+    let expires: u64 = match lease.permanent {
+        true -> 0,
+        false -> lease.expires_at *| 1000
+    };
+    let gateway: |ip|::IP = match via == 0 {
+        true -> |ip|::IP { .. },
+        false -> |ip|::ipv4(via)
+    };
+    let prefix: |ip|::IP = |ip|::ipv4(lease.address & mask);
+    transition {
+        !active -> Proposal { status: Status::Unavailable, .. },
+        server != lease.server || !peer -> Proposal { status: Status::Unapproved, .. },
+        !valid || !onlink -> Proposal { status: Status::Invalid, .. },
+        _ ->
+            Proposal {
+                status: Status::Proposed,
+                link: link,
+                prefix: prefix,
+                bits: bits,
+                gateway: gateway,
+                mtu: mtu,
+                expires: expires,
+                preferred_until: expires,
+                router_expires: expires,
+                quiet_ms: 2000
+            }
+    }
+}
+
+public data Policy6 [copy] {
+    scope: u64;
+    mac: u64;
+    mtu: u16;
+    router: |ip|::IP;
+    prefix: |ip|::IP;
+    iid: u64;
+}
+
+machine lifetime(
+    now: u64,
+    seconds: u32
+) -> u64 {
+    transition seconds == 0xffffffff {
+        true -> 0,
+        false -> now +| ((seconds as u64) * 1000)
+    }
+}
+
+public machine ipv6(
+    a: @|ra|::Advertisement,
+    policy: Policy6,
+    now: u64
+) -> Proposal {
+    let source: bool8 = |ip|::equal(policy.router, a.source) && |ip|::equal(a.destination, |ra|::all_nodes());
+    let prefix: |ip|::IP = policy.prefix;
+    let top: u8 = prefix.octets[0];
+    let allowed: bool8 = prefix.version == 6 && |ip|::equal(prefix, |rt|::network(prefix, 64)) && ((top & 224) == 32 || (top & 254) == 252);
+    transition {
+        a.status != |ndp|::OK || !a.checksum_valid || a.prefix_count > 4 || policy.iid == 0 || policy.mtu < 1280 -> Proposal { status: Status::Invalid, .. },
+        !source || !allowed -> Proposal { status: Status::Unapproved, .. },
+        _ -> select(a, policy, now, 0, 4)
+    }
+
+    machine select(
+        a: @|ra|::Advertisement,
+        policy: Policy6,
+        now: u64,
+        i: u64,
+        index: u64
+    ) -> Proposal
+        requires i <= 4
+        terminates by 4u64 - i
+    {
+        let found: bool8 = match i < 4 && i < (a.prefix_count as u64) {
+            true -> |ip|::equal(policy.prefix, a.prefixes[i].network) && a.prefixes[i].width == 64,
+            false -> false
+        };
+        transition {
+            found && index != 4 -> Proposal { status: Status::Ambiguous, .. },
+            found && i < 4 -> select(a, policy, now, i + 1, i),
+            i < 4 && i < (a.prefix_count as u64) -> select(a, policy, now, i + 1, index),
+            index < 4 -> construct(a, policy, now, a.prefixes[index]),
+            _ -> Proposal { status: Status::Unapproved, .. }
+        }
+    }
+
+    machine construct(
+        a: @|ra|::Advertisement,
+        policy: Policy6,
+        now: u64,
+        p: |ra|::Prefix
+    ) -> Proposal {
+        mutable local: |ip|::IP = policy.prefix;
+        |be|::put32(@mutable local.octets[..], 8, (policy.iid >> 32) as u32);
+        |be|::put32(@mutable local.octets[..], 12, (policy.iid & 0xffffffff) as u32);
+        let link: |frames|::Link = |frames|::Link { scope: policy.scope, mac: policy.mac, local: local };
+        let mtu: u16 = match a.has_mtu && a.mtu >= 1280 && a.mtu <= (policy.mtu as u32) {
+            true -> a.mtu as u16,
+            false -> policy.mtu
+        };
+        let gateway: |ip|::IP = match a.router_seconds == 0 {
+            true -> |ip|::IP { .. },
+            false -> a.source
+        };
+        let valid: bool8 = |frames|::valid(link) && p.preferred_seconds <= p.valid_seconds;
+        let expires: u64 = lifetime(now, p.valid_seconds);
+        let preferred: u64 = lifetime(now, p.preferred_seconds);
+        let router_expires: u64 = lifetime(now, a.router_seconds as u32);
+        let quiet: u64 = match a.retransmit_ms > 1000 {
+            true -> a.retransmit_ms as u64,
+            false -> 1000
+        };
+        transition {
+            !valid -> Proposal { status: Status::Invalid, .. },
+            !p.autonomous || !p.on_link || p.preferred_seconds == 0 -> Proposal { status: Status::Unavailable, .. },
+            _ ->
+                Proposal {
+                    status: Status::Proposed,
+                    link: link,
+                    prefix: policy.prefix,
+                    bits: 64,
+                    gateway: gateway,
+                    mtu: mtu,
+                    expires: expires,
+                    preferred_until: preferred,
+                    router_expires: router_expires,
+                    quiet_ms: quiet
+                }
+        }
+    }
+}
