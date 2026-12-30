@@ -1,5 +1,7 @@
 # Routed TCP against Linux
 
+See [the lease lab](leases.md) for DHCP renewal, gateway failover and expiry.
+
 See [the listener lab](listener.md) to run several Linux clients against
 the Omega server. The procedure below exercises the Omega client instead.
 

@@ -1,0 +1,323 @@
+// A pinned DHCP pair with the same reservation. Probe an off-prefix
+// DNS service through each admitted gateway, then let the lease expire.
+use device.omg;
+use {network_cathedral}/lease.omg as l;
+use {network_cathedral}/routed.omg as r;
+use {network_cathedral}/bootstrap.omg as boot;
+use {network_configuration}/probe.omg;
+use {network_dhcp_client}/client.omg as dhcp;
+use {network_dns_client}/client.omg as dns;
+use {cathedral_network_wire}/ethernet.omg as d;
+use {network_internet}/address.omg as ip;
+use {network_internet}/bytes.omg as be;
+use {network_neighbor}/frames.omg;
+use {network_routing}/table.omg as rt;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/slice.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/console/console.omg;
+
+data State {
+    leases: |l|::Lease;
+    ctx: |r|::Context;
+    channel: |r|::Channel;
+    query: |dns|::Transaction;
+    bytes: [u8; 128];
+    length: u64;
+    token: u64;
+    checked: u64;
+    unicast: u64;
+    broadcast: u64;
+    offset: u64;
+    jump_at: u64;
+    wall: bool8;
+}
+
+machine authority(
+    side: u8
+) -> |l|::Authority {
+    let s: |boot|::Server = |boot|::Server {
+        scope: 11,
+        address: 0xc0000200 + (side as u32),
+        mac: 0x020000000000 + (side as u64),
+        local_mac: 0x020000000001
+    };
+    |l|::Authority { server: s, router: s.address }
+}
+
+public machine run(
+    fd: i32,
+    wall: bool8
+) -> i32
+    reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    mutable x: State;
+    x.wall = wall;
+    let p: |l|::Policy = |l|::Policy {
+        primary: authority(2),
+        alternate: authority(3),
+        address: 0xc0000201,
+        mask: 0xffffff00,
+        mtu: 1500,
+        route_id: 1,
+        metric: 1
+    };
+    |console|::Console::write_line("Exclusive omega-lab TAP ready");
+    blocks? |clock|::TimeHost::sleep(1200);
+    let ok: bool8 = |l|::begin(@mutable x.leases, p, 0x12345678, 0, 12000);
+    let code: i32 = match ok {
+        true -> blocks? drive(fd, @mutable x, |clock|::TimeHost::monotonic_ticks(), 360000),
+        false -> 20
+    };
+    |l|::cancel(@mutable x.ctx, @mutable x.leases);
+    code
+}
+
+machine drive(
+    fd: i32,
+    x: @mutable State,
+    start: u64,
+    count: u64
+) -> i32
+    reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    let elapsed: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
+    let now: u64 = timestamp(x, elapsed);
+    let xid: u32 = 0x12345679 + ((x.leases.generation & 255) as u32);
+    let change: |l|::Change = |l|::advance(@mutable x.ctx, @mutable x.leases, now, xid);
+    let status: i32 = match {
+        count == 0 || elapsed >= 360000 -> 21,
+        change in |l|::Change::Expired -> finish(x, now),
+        !x.leases.running || !observe(x, change, now) -> 22,
+        !input(fd, x, now) -> 23,
+        !dhcp_output(fd, x, now) -> 24,
+        !query(fd, x, now) -> 25,
+        _ -> 1
+    };
+    match status == 1 {
+        true -> blocks? |clock|::TimeHost::sleep(3),
+        false -> {}
+    };
+    transition {
+        status != 1 || count == 0 -> status,
+        _ -> blocks? drive(fd, x, start, count - 1)
+    }
+}
+
+// The short run jumps between actual server-provided lease deadlines.
+// --lease-wall keeps the measured monotonic time throughout.
+machine timestamp(
+    x: @mutable State,
+    elapsed: u64
+) -> u64 {
+    let t: u64 = elapsed +| x.offset;
+    let c: |dhcp|::Lease = x.leases.client.lease;
+    let to: u64 = match {
+        x.wall || x.jump_at == 0 || t < x.jump_at -> 0,
+        x.leases.client.phase in |dhcp|::Phase::Bound -> c.renew_at,
+        x.leases.client.phase in |dhcp|::Phase::Renewing -> c.rebind_at,
+        x.leases.client.phase in |dhcp|::Phase::Rebinding -> c.expires_at,
+        _ -> 0
+    };
+    let target: u64 = to *| 1000;
+    match target > t {
+        true -> {
+            x.offset = target -| elapsed;
+            x.jump_at = 0;
+        },
+        false -> {}
+    };
+    elapsed +| x.offset
+}
+
+machine finish(
+    x: @State,
+    now: u64
+) -> i32
+    reaches |io|::StandardOutput
+{
+    let offlink: |rt|::Decision = |rt|::lookup(@x.ctx.routes, 11, |ip|::ipv4(0xc6336409), now);
+    let local: |rt|::Decision = |rt|::lookup(@x.ctx.routes, 11, |ip|::ipv4(0xc0000203), now);
+    let ok: bool8 = x.checked == 3 && x.token == 3 && x.unicast >= 3 && x.broadcast >= 2 && !x.leases.running && (offlink.status in |rt|::Status::NoRoute)
+        && (local.status in |rt|::Status::NoRoute) && !|l|::current(@x.leases, x.token, now);
+    match ok {
+        true -> |console|::Console::write_line("Expired, both routes withdrawn"),
+        false -> |console|::Console::write_line("Unexpected lease expiry")
+    };
+    transition ok {
+        true -> 0,
+        false -> 26
+    }
+}
+
+machine observe(
+    x: @mutable State,
+    change: |l|::Change,
+    now: u64
+) -> bool8 {
+    let expected: u64 = match change {
+        |l|::Change::Installed -> 1,
+        |l|::Change::Renewed -> 2,
+        |l|::Change::Rebound -> 3,
+        _ -> 0
+    };
+    let ok: bool8 = match {
+        !x.leases.running -> false,
+        expected == 0 -> true,
+        x.checked +| 1 != expected || x.leases.generation != expected || |l|::current(@x.leases, x.token, now) -> false,
+        _ -> {
+            x.token = expected;
+            x.jump_at = 0;
+            let b: |r|::Binding = |r|::Binding {
+                link: x.leases.task.proposal.link,
+                peer: |ip|::ipv4(0xc6336409),
+                local_port: 49152,
+                remote_port: 15353,
+                expires: x.leases.task.proposal.expires
+            };
+            |r|::unbind(@mutable x.channel);
+            x.length = |dns|::begin(@mutable x.query, @mutable x.bytes[..], "probe.invalid", (expected & 65535) as u16, 1, x.token, now, now +| 5000);
+            x.length > 0 && |r|::bind(@mutable x.channel, b, now)
+        }
+    };
+    ok
+}
+
+machine input(
+    fd: i32,
+    x: @mutable State,
+    now: u64
+) -> bool8
+    reaches |device|::TestInterface + |io|::StandardOutput
+{
+    mutable raw: [u8; 1515];
+    let len: i64 = |device|::Tap::read(fd, @mutable raw, 1515);
+    let ok: bool8 = match len >= 14 && len <= 1514 {
+        false -> true,
+        true -> {
+            let n: u64 = len as u64;
+            mutable packet: |d|::Frame;
+            packet.size = n;
+            _ = |slice|::copy_bytes_range(@raw[..], @mutable packet.bytes[..], 0, 0, n);
+            let change: |l|::Change = |l|::receive(@mutable x.ctx, @mutable x.leases, 11, @packet, now, 100);
+            match {
+                !observe(x, change, now) -> false,
+                !|l|::current(@x.leases, x.token, now) -> true,
+                _ -> {
+                    let reply: |frames|::Frame = |frames|::answer(x.leases.task.proposal.link, @raw[..n]);
+                    match reply.size > 0 && reply.size <= 86 {
+                        true -> {
+                            packet.size = reply.size;
+                            _ = |slice|::copy_bytes_range(@reply.bytes[..], @mutable packet.bytes[..], 0, 0, reply.size);
+                            send(fd, @packet)
+                        },
+                        false -> response(x, @packet, now)
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine response(
+    x: @mutable State,
+    frame: @|d|::Frame,
+    now: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let r: |r|::Result = |r|::input(@mutable x.ctx, @mutable x.channel, frame, now, 30000);
+    let i: u64 = r.offset;
+    let end: u64 = i +| r.size;
+    let ok: bool8 = match {
+        !(r.status in |r|::Status::Delivered) -> true,
+        i > end || end > 1514 || !|dns|::receive(@mutable x.query, x.token, now, @frame.bytes[i..end]) -> false,
+        |be|::dword(@x.query.result.address[..], 0) != x.leases.owner.server.address -> false,
+        _ -> {
+            x.checked = x.token;
+            x.jump_at = now +| 2000;
+            match x.checked {
+                1 -> |console|::Console::write_line("Installed, primary DNS matched"),
+                2 -> |console|::Console::write_line("Renewed, switch to alternate"),
+                3 -> |console|::Console::write_line("Rebound, stop alternate"),
+                _ -> {}
+            };
+            true
+        }
+    };
+    ok
+}
+
+machine send(
+    fd: i32,
+    f: @|d|::Frame
+) -> bool8
+    reaches |device|::TestInterface
+{
+    let n: u64 = f.size;
+    n >= 14 && n <= 1514 && |device|::Tap::write(fd, @f.bytes, n) == (n as i64)
+}
+
+machine dhcp_output(
+    fd: i32,
+    x: @mutable State,
+    now: u64
+) -> bool8
+    reaches |device|::TestInterface
+{
+    mutable f: |d|::Frame;
+    let tx: u64 = |boot|::prepare(@mutable x.leases.client, x.leases.owner.server, @mutable f, now);
+    let ok: bool8 = match {
+        tx != 0 -> {
+            match x.leases.client.phase {
+                |dhcp|::Phase::Renewing -> {
+                    x.unicast = x.unicast +| 1;
+                    x.jump_at = now +| 2000;
+                },
+                |dhcp|::Phase::Rebinding -> {
+                    x.broadcast = x.broadcast +| 1;
+                    x.jump_at = now +| 2000;
+                },
+                _ -> {}
+            };
+            send(fd, @f) && |dhcp|::sent(@mutable x.leases.client, tx, now / 1000, true, now / 1000 +| 4)
+        },
+        |boot|::probe(@x.leases.task, @mutable f, now) -> send(fd, @f) && |probe|::sent(@mutable x.leases.task, now, 1100),
+        _ -> true
+    };
+    ok
+}
+
+machine query(
+    fd: i32,
+    x: @mutable State,
+    now: u64
+) -> bool8
+    reaches |device|::TestInterface
+{
+    let n: u64 = x.length;
+    let ok: bool8 = match {
+        x.token == x.checked -> true,
+        now >= x.query.deadline || !|l|::current(@x.leases, x.token, now) -> false,
+        x.query.phase in |dns|::Phase::Waiting -> true,
+        n == 0 || n > 128 -> false,
+        _ -> {
+            mutable f: |d|::Frame;
+            let event: |r|::Result = |r|::send(@mutable x.ctx, @mutable x.channel, @mutable f, @x.bytes[..n], now);
+            match event.status {
+                |r|::Status::Waiting -> true,
+                |r|::Status::Resolve -> send(fd, @f),
+                |r|::Status::Probe -> send(fd, @f),
+                |r|::Status::Sent ->
+                    |d|::mac(@f, 0) == x.leases.owner.server.mac && send(fd, @f) && |dns|::sent(@mutable x.query, x.query.generation, now, true),
+                _ -> false
+            }
+        }
+    };
+    ok
+}
