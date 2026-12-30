@@ -63,7 +63,7 @@ make -f tests/tcp_linux/timestamps.mk run PROFILE=duplicate IP_VERSION=6
 make -f tests/tcp_linux/timestamps.mk compare
 ```
 
-The last target exercises all eight profiles over both IP families.
+The last target exercises all profiles over both IP families.
 Each prints its own evidence directory and station status. To repeat
 the TShark comparison alone, run
 

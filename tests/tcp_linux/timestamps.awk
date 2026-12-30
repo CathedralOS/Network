@@ -118,7 +118,10 @@ END {
     for (port in peer) if (unique[port]!=expected[port] || !fin[port] || !confirmed[port]) bad=1
     if (profile=="dsack") {
         if (attempts!=1 || repeated || sacks || peer_repeated!=265 || !tail_data || elapsed<=0) bad=1
-        if (!(tail_data<missing_ack && missing_ack<peer_retry && peer_retry<feedback && feedback<fin[listener])) bad=1
+        # Linux may retransmit while the station is still receiving the
+        # original flight. The later INPUT drop cannot cause that repeat.
+        if (!(tail_data<missing_ack && missing_ack<feedback && tail_data<peer_retry && peer_retry<feedback && feedback<fin[listener])) bad=1
+        if (!bad && peer_retry<missing_ack) print "Linux repeated before the dropped ACK reached the TAP"
         first=tail_data
         action=feedback
         if (!bad) print "Linux echo",tail_data,"lost ACK",missing_ack,"Linux repeat",peer_retry,"Omega DSACK",feedback

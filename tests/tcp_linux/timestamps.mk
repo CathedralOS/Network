@@ -130,7 +130,9 @@ live:
 	$(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk verify CAPTURE="$$evidence/$$profile.pcap" PROFILE="$$profile" IP_VERSION="$$family"
 
 replay:
-	@for profile in timestamps repair reorder tail wide probe fallback duplicate dsack; do
+	@$(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk verify PROFILE=dsack \
+	    IP_VERSION=6 CAPTURE=tests/tcp_linux/dsack-before-6.pcap REPLAY=1
+	for profile in timestamps repair reorder tail wide probe fallback duplicate dsack; do
 	    for family in 4 6; do
 	        $(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk verify PROFILE="$$profile" \
 	            IP_VERSION="$$family" CAPTURE="tests/tcp_linux/$$profile-$$family.pcap" REPLAY=1
