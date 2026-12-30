@@ -1,0 +1,48 @@
+# Application evidence over observed TCP streams
+
+Import `{network_streams}/decode.omg` as `app`. Call
+`|app|::analyze(@pair, |app|::HTTP)` or `|app|::analyze(@pair, |app|::TLS)`
+on the retained [bidirectional TCP evidence](../conversations/). This pure
+offline pass does not modify the pair. Parsing at the end of capture allows
+a late conflicting retransmission to invalidate an earlier interpretation.
+The [incremental HTTP observer](../http/) is also available for callers that
+need to retire processed bytes.
+
+- A is the assumed client for HTTP and WebSocket. Each direction requires
+  an observed SYN. A gap or disputed byte ends the usable prefix. The
+  observer rejects ambiguous sequence order, conflicting boundaries and
+  observations outside capacity. Frame checksum decisions remain with the
+  caller. No scanning for protocol signatures inside arbitrary bytes.
+- HTTP/1.1 requests and responses pair in order. A 1xx informational reply
+  preserves its request context, 101 switches protocols, HEAD suppresses
+  the response body and successful CONNECT hands off the stream. Responses
+  without a corresponding complete request stop as unpaired. Only a FIN
+  with complete coverage can terminate a close-delimited response.
+  Capture exhaustion or reset does not supply that boundary.
+- A GET and 101 with matching WebSocket Upgrade and Connection tokens,
+  version 13, expected key/accept lengths and no accepted extensions
+  enable passive frame decoding. This is a framing heuristic. It checks
+  neither nonce encoding nor the challenge response. Use the WebSocket
+  client for endpoint validation. The framing machine enforces masking,
+  sequencing and UTF-8 rules. For a stream independently known to start
+  at WebSocket frames, the library also accepts `WEBSOCKET` directly.
+- TLS uses the [outer record decoder](../../protocols/tls/) in Unknown
+  mode. The legacy version and content type describe the record envelope.
+  No secrets, decryption, authentication or inference of negotiated version
+  are involved.
+
+Each result direction contains up to 32 complete framing units from a
+4096-byte TCP window. Offsets are relative to that direction's sequence
+base. Intersect each range with TCP spans for per-packet attribution.
+`available` is the contiguous undisputed prefix length. `consumed` covers
+the completed units. `boundary` records transport conditions including
+unaligned, gap, disputed, conflict, reset, FIN and limit. `status` also
+reports parser stops such as incomplete, truncated at FIN, invalid,
+unsupported, unpaired, handoff and limit. The parser never skips a failed
+unit to search for a new boundary. A record larger than the retained
+prefix can remain incomplete.
+
+Run `make check-analysis/streams` at the repository root. The tests exercise
+reordered segments, pipelining, interim responses, HEAD, chunked framing,
+FIN, conflicting retransmissions, HTTP refusal, WebSocket upgrades and
+masking, split TLS records and missing alignment.

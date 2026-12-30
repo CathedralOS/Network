@@ -138,3 +138,31 @@ The example's DNS answer node begins at frame byte 72, file byte 200.
 It spans 16 bytes including 12 bytes of header. Its three fields start at
 index 22. The TTL at index 23 occupies file bytes 206–209. No part of a
 packet is interpolated into an unquoted label or emitted as raw text.
+
+## Application framing while following TCP
+
+```sh
+build/inspect/inspect tools/inspect/application.pcap --follow 1 --http
+build/inspect/inspect tools/inspect/application.pcap --follow 9 --tls
+```
+
+Each command emits the ordinary TCP conversation and span rows followed
+by [application observations](../../analysis/streams/) for A and then B.
+These modes and `--hex` are mutually exclusive. No raw header values,
+URLs, TLS payloads or WebSocket payloads are exported.
+
+`--http` assumes A is the HTTP/1.1 client. It pairs complete requests and
+responses and reports recognized WebSocket frames after a candidate 101
+upgrade. This does not verify the handshake. `--tls` reports complete
+outer records only. Neither mode guesses protocol or stream alignment
+based on a port or content search.
+
+The [synthetic capture](application.pcap) has a split GET at packets 4
+and 5, a 101 response, a masked WebSocket text frame and two server
+frames. Its second conversation contains three TLS-shaped outer records
+with synthetic contents. Every application row references its directional
+stream `offset` and `length`. The packets containing the first and last
+byte are `start_packet` and `end_packet`. Use the preceding TCP spans for
+all intermediate contributions. A final `application_end` per direction
+reports usable prefix and consumed lengths, transport boundary and parser
+status. Always inspect these rows for gaps and rejected inputs.
