@@ -240,6 +240,30 @@ The fixture verifies connection reuse, ordered cookies, isolation,
 deadline and stop behavior on loopback ports 30713–30715. The optional
 `trace` target uses strace to verify connection and close counts.
 
+## Discover resources while the page connection is open
+
+Use [document.load](document.omg) when the URLs depend on the response.
+Pass one document slot and up to eight child slots. The trusted
+[discovery callback](../http/dependent.omg) sees the verified origin
+and a borrowed document. Check the status, MIME type and content before
+populating child addresses and limits. Return `Ready` with the populated
+prefix length (zero is valid) or `Cancel` to stop. The callback may
+allocate pages via `OsPageMemory`. It has no transport handle.
+
+A redirect or failed page ends the call before discovery. The page's
+cookie and HSTS changes already apply during discovery. Every child
+must pass policy before the first one goes on the wire. They share the
+resulting cookie snapshot and may finish out of order. The provider can
+reuse the page connection or open more connections to the approved peer.
+The total deadline covers both stages and is checked after the callback.
+Bound the parser's work because the timer cannot interrupt it.
+
+Only consume bodies on aggregate OK. Also check each child outcome and
+status before rendering. STOPPED covers both a redirect and cancellation.
+Inspect the document outcome for REDIRECT. Discard unused slots even if
+they still contain bytes from a previous call. See the [nginx test](../../tests/pool/main.omg)
+for a working callback and [build permissions](../../tests/pool/build.omg).
+
 ## Choose a pool endpoint
 
 For local DNSSEC validation before starting a pinned pool use

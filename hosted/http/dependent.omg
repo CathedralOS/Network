@@ -1,0 +1,149 @@
+// One verified origin for a document followed by a discovered set.
+// Keep the pool, cancellation token and deadline private until all requests
+// finish. The caller sees borrowed representations, never native handles.
+use {system}/virtual_memory/virtual_memory.omg as memory;
+use {omega}/language/core/authority/time_authority.omg as clock;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {network_url}/target.omg as url;
+use pool.omg;
+use provider.omg;
+use model.omg;
+use pinning.omg;
+use request.omg;
+use batch.omg;
+
+public data Requests {
+    requests: [|model|::Job; 8];
+    policies: [|model|::JobPolicy; 8];
+}
+
+public data Selection {
+    case Ready(count: u64);
+    case Cancel;
+}
+
+public trait Discover<State, Resource> {
+    machine collect(
+        state: @mutable State,
+        origin: @[u8],
+        document: @Resource,
+        children: @mutable [Resource]
+    ) -> Selection
+        reaches |memory|::OsPageMemory
+        blocks?
+        terminates?;
+}
+
+public trait Admission<Profile, Resource> {
+    machine prepare(
+        profile: @mutable Profile,
+        origin: @[u8],
+        children: @mutable [Resource],
+        requests: @mutable Requests,
+        now: u64
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution;
+
+    machine complete(
+        profile: @mutable Profile,
+        origin: @[u8],
+        children: @mutable [Resource],
+        requests: @Requests,
+        now: u64
+    )
+        reaches |trust|::ForeignCodeExecution;
+}
+
+public machine load<Profile, Resource, State, const Page: |pool|::Driver<Profile, Resource>, const Links: Discover<State, Resource>, const Policy: Admission<Profile, Resource>>(
+    route: |pinning|::Destination,
+    grant: @[u8],
+    origin: @[u8],
+    trust_file: @[u8],
+    timeout_ms: u32,
+    profile: @mutable Profile,
+    document: @mutable Resource,
+    state: @mutable State,
+    children: @mutable [Resource]
+) -> u8
+    reaches |memory|::OsPageMemory + |clock|::ClockObservation + |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    blocks?
+    terminates?
+{
+    mutable anchors: [u8; 4096];
+    let parsed: |url|::Target = |url|::prepare(origin);
+    let deadline: u64 = |provider|::Streaming::monotonic() +| ((timeout_ms as u64) * 1000);
+    let allowed: bool8 = children.length <= 8 && timeout_ms > 0 && timeout_ms <= 300000 && parsed.tls && |request|::canonical(@parsed, origin)
+        && |request|::granted(grant, origin) && |pinning|::allowed(route, origin) && |request|::prepare_trust(trust_file, @mutable anchors);
+    mutable group: |batch|::Group;
+    let opened: u8 = match allowed {
+        true -> |batch|::open(@mutable group, route, @anchors, timeout_ms),
+        false -> |model|::REFUSED
+    };
+    let status: u8 = match opened == |model|::OK {
+        false -> opened,
+        true -> |pool|::exchange::<Profile,
+        Resource, Page>(@mutable group, origin, deadline, profile, document)
+    };
+    let result: u8 = match status == |model|::OK {
+        false -> status,
+        true ->
+            match blocks? Links::collect(state, origin, document, children) {
+                Selection::Cancel -> |model|::CANCELLED,
+                Selection::Ready { count } ->
+                    match {
+                        |pool|::expired(@group, deadline) -> |model|::TOTAL_TIMEOUT,
+                        count > children.length || count > 8 -> |model|::REFUSED,
+                        count == 0 -> |model|::OK,
+                        _ -> fetch::<Profile,
+                        Resource, Policy>(@mutable group, origin, deadline, profile, @mutable children[..count])
+                    }
+            }
+    };
+    match allowed {
+        true -> |batch|::close(@group),
+        false -> {}
+    };
+    result
+}
+
+machine fetch<Profile, Resource, const Policy: Admission<Profile, Resource>>(
+    group: @mutable |batch|::Group,
+    origin: @[u8],
+    deadline: u64,
+    profile: @mutable Profile,
+    children: @mutable [Resource]
+) -> u8
+    terminates?
+{
+    mutable jobs: Requests;
+    let count: u64 = children.length;
+    let start: u64 = |pool|::now();
+    let result: u8 = match {
+        start == 0 -> |model|::FAILED,
+        count == 0 || count > 8 || !Policy::prepare(profile, origin, children, @mutable jobs, start) -> |model|::REFUSED,
+        !|batch|::valid(@jobs.policies[..count], 0) -> |model|::REFUSED,
+        |pool|::expired(group, deadline) -> |model|::TOTAL_TIMEOUT,
+        _ -> {
+            // The page drive already drained and released slot zero.
+            mutable fresh: |batch|::Pending;
+            group.pending[0] = move fresh;
+            |batch|::submit(group, origin, @mutable jobs.requests[..count], @mutable jobs.policies[..count], 0);
+            |batch|::drive(group, @mutable jobs.requests[..count], @mutable jobs.policies[..count]);
+            let end: u64 = |pool|::now();
+            match {
+                end < start -> |model|::FAILED,
+                |pool|::expired(group, deadline) -> |model|::TOTAL_TIMEOUT,
+                _ -> {
+                    Policy::complete(profile, origin, children, @jobs, end);
+                    match |pool|::expired(group, deadline) {
+                        true -> |model|::TOTAL_TIMEOUT,
+                        false -> |model|::OK
+                    }
+                }
+            }
+        }
+    };
+    result
+}

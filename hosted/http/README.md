@@ -223,6 +223,13 @@ starts a fresh pool. No public value retains a live transport handle.
 A callback refusal yields CANCELLED. A deadline yields TOTAL_TIMEOUT.
 Transport failures stop the sequence. Earlier writes to state persist.
 
+For a document followed by a concurrent resource batch, use
+[document.load](../navigation/#discover-resources-while-the-page-connection-is-open).
+The underlying [dependent.load](dependent.omg) accepts trusted policy
+code for the document and child admission. It checks the grant and
+origin, passes only data to discovery and releases the pool on every exit.
+An OK batch can contain failed requests. Check individual job results.
+
 ## Pin a pool to one numeric peer
 
 Use `fetch.batch_to` or `fetch.sequence_to` with an additional first
