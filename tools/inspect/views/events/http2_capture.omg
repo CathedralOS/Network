@@ -1,0 +1,386 @@
+// Multiplexed HTTP/2 exchanges. A contiguous request/response range
+// would also select intervening frames of other streams. Keep a range
+// per contributing frame, in each TCP sender's packet order.
+use {network_http2}/frame.omg;
+use {network_streams}/h2_exchanges.omg as links;
+use {network_streams}/h2_timeline.omg as timeline;
+use {network_streams}/ordered.omg as order;
+
+public const LIMIT: i32 = 4;
+public const INCOMPLETE: i32 = 10;
+
+data Part [copy] {
+    stream: u64;
+    start: u64;
+    kind: u8;
+    end_headers: bool8;
+    end_stream: bool8;
+    opened: bool8;
+    complete: bool8;
+    selected: bool8;
+}
+
+public data Batch {
+    parts: [Part; 64];
+    count: u64;
+    error: i32;
+}
+
+// The application observer already validates HPACK and the order
+// of HEADERS and CONTINUATION. Frames with control stream zero do
+// not identify a request. Server push needs separate provenance.
+public machine observe(
+    batch: @mutable Batch,
+    item: |timeline|::Event,
+    finding: |links|::Finding,
+    selected: bool8
+) {
+    let kind: u8 = item.frame.kind;
+    let stream: u64 = item.frame.stream;
+    match {
+        batch.error != 0 || stream == 0 -> {},
+        kind == |frame|::PUSH_PROMISE -> {
+            batch.error = INCOMPLETE;
+        },
+        kind != |frame|::HEADERS && kind != |frame|::CONTINUATION && kind != |frame|::DATA && kind != |frame|::RST_STREAM -> {},
+        finding.limit || batch.count >= 64 -> {
+            batch.error = LIMIT;
+        },
+        stream % 2 == 0 || finding.invalid || finding.lost || finding.unmatched -> {
+            batch.error = INCOMPLETE;
+        },
+        _ -> {
+            let position: u64 = batch.count;
+            batch.parts[position] = Part {
+                stream: stream,
+                start: item.start,
+                kind: kind,
+                end_headers: item.frame.end_headers,
+                end_stream: item.frame.end_stream,
+                opened: finding.opened,
+                complete: finding.complete,
+                selected: selected
+            };
+            batch.count = position + 1;
+        }
+    };
+}
+
+public data Entry {
+    stream: u64;
+    selected: bool8;
+    opened: bool8;
+    close_on_continuation: bool8;
+    request_done: bool8;
+    response_done: bool8;
+}
+
+public data Span {
+    start: u64;
+    last: u64;
+    owner: u64;
+    next: u64;
+}
+
+public data Sender {
+    head: u64;
+    tail: u64;
+}
+
+public data Flow {
+    active: [u16; 64];
+    senders: [Sender; 2];
+}
+
+public data Totals {
+    exchanges: u64;
+    frames: u64;
+    pending: u64;
+    error: i32;
+}
+
+public data Plan {
+    flows: [Flow; 4096];
+    entries: [Entry; 16384];
+    spans: [Span; 65536];
+    totals: Totals;
+}
+
+// A flow keeps only its live exchanges. Links to retained entries
+// are one based, so a released slot can never change a prior span.
+machine locate(
+    flow: @Flow,
+    entries: @[Entry],
+    stream: u64,
+    position: u64,
+    available: u64
+) -> u64
+    terminates by 64u64 -| position
+{
+    let link: u64 = match position < 64 {
+        true -> flow.active[position] as u64,
+        false -> 0
+    };
+    transition {
+        position >= 64 -> available,
+        link != 0 && link <= entries.length && entries[link - 1].stream == stream -> position,
+        link == 0 -> locate(flow, entries, stream, position + 1, position),
+        _ -> locate(flow, entries, stream, position + 1, available)
+    }
+}
+
+machine append(
+    totals: @mutable Totals,
+    spans: @mutable [Span],
+    sender: @mutable Sender,
+    owner: u64,
+    first: u64,
+    packet: u64
+) {
+    let slot: u64 = totals.frames;
+    let tail: u64 = sender.tail;
+    match {
+        slot >= spans.length -> {
+            totals.error = LIMIT;
+        },
+        tail > slot || first == 0 || first > packet -> {
+            totals.error = INCOMPLETE;
+        },
+        _ -> {
+            spans[slot] = Span { start: first, last: packet, owner: owner, .. };
+            match tail > 0 && tail <= spans.length {
+                true -> {
+                    spans[tail - 1].next = slot + 1;
+                },
+                false -> {
+                    sender.head = slot + 1;
+                }
+            };
+            sender.tail = slot + 1;
+            totals.frames = slot + 1;
+        }
+    };
+}
+
+// END_STREAM belongs to HEADERS even if the header block ends on a
+// later CONTINUATION. The response observer handles its own half.
+// A reset retires both halves without needing a final status.
+machine advance(
+    entry: @mutable Entry,
+    part: Part,
+    client: bool8
+) -> bool8 {
+    let valid: bool8 = match {
+        part.kind == |frame|::RST_STREAM -> {
+            entry.request_done = true;
+            entry.response_done = true;
+            entry.opened
+        },
+        !client -> {
+            let allowed: bool8 = entry.opened && !entry.response_done;
+            entry.response_done = part.complete;
+            allowed
+        },
+        entry.request_done -> false,
+        part.kind == |frame|::DATA -> {
+            entry.request_done = part.end_stream;
+            entry.opened
+        },
+        _ -> {
+            match part.kind == |frame|::HEADERS {
+                true -> {
+                    entry.close_on_continuation = part.end_stream;
+                },
+                false -> {}
+            };
+            let request: bool8 = !entry.opened && part.opened;
+            let trailer: bool8 = entry.opened && !part.opened && entry.close_on_continuation;
+            entry.opened = entry.opened || part.opened;
+            entry.request_done = part.end_headers && entry.close_on_continuation;
+            !part.end_headers || request || trailer
+        }
+    };
+    entry.selected = entry.selected || part.selected;
+    valid
+}
+
+machine record(
+    totals: @mutable Totals,
+    entries: @mutable [Entry],
+    spans: @mutable [Span],
+    flow: @mutable Flow,
+    packet: u64,
+    client: bool8,
+    part: Part
+) {
+    let position: u64 = locate(flow, entries, part.stream, 0, 64);
+    let prior: u64 = match position < 64 {
+        true -> flow.active[position] as u64,
+        false -> 0
+    };
+    let owner: u64 = match prior == 0 {
+        true -> totals.exchanges +| 1,
+        false -> prior
+    };
+    match {
+        position >= 64 || owner > entries.length || owner > 16384 -> {
+            totals.error = LIMIT;
+        },
+        owner == 0 || (prior == 0 && (!client || part.kind != |frame|::HEADERS)) -> {
+            totals.error = INCOMPLETE;
+        },
+        _ -> {
+            match prior == 0 {
+                true -> {
+                    totals.exchanges = owner;
+                    totals.pending = totals.pending +| 1;
+                    flow.active[position] = owner as u16;
+                    entries[owner - 1].stream = part.stream;
+                },
+                false -> {}
+            };
+            let valid: bool8 = advance(@mutable entries[owner - 1], part, client);
+            match valid {
+                false -> {
+                    totals.error = INCOMPLETE;
+                },
+                true -> {
+                    let side: u64 = match client {
+                        true -> 0,
+                        false -> 1
+                    };
+                    append(totals, spans, @mutable flow.senders[side], owner, part.start, packet);
+                    match entries[owner - 1].request_done && entries[owner - 1].response_done {
+                        true -> {
+                            flow.active[position] = 0;
+                            totals.pending = totals.pending -| 1;
+                        },
+                        false -> {}
+                    };
+                }
+            };
+        }
+    };
+}
+
+public machine save(
+    totals: @mutable Totals,
+    entries: @mutable [Entry],
+    spans: @mutable [Span],
+    flow: @mutable Flow,
+    packet: u64,
+    client: bool8,
+    batch: @Batch,
+    position: u64
+)
+    terminates by 64u64 -| position
+{
+    match {
+        totals.error != 0 -> {},
+        batch.error != 0 -> {
+            totals.error = batch.error;
+        },
+        position < batch.count && position < 64 -> record(totals, entries, spans, flow, packet, client, batch.parts[position]),
+        _ -> {}
+    };
+    transition {
+        totals.error != 0 || position >= batch.count || position >= 64 -> {},
+        _ -> save(totals, entries, spans, flow, packet, client, batch, position + 1)
+    }
+}
+
+// Several frames can cross or finish in the same packet. Include it
+// once if any selected stream contributed, even when the first did not.
+public machine selected(
+    sender: @mutable Sender,
+    spans: @[Span],
+    entries: @[Entry],
+    packet: u64,
+    link: u64
+) -> bool8
+    terminates by spans.length -| link
+{
+    let current: bool8 = link > 0 && link <= spans.length;
+    let next: u64 = match current {
+        true -> spans[link - 1].next,
+        false -> 0
+    };
+    let owner: u64 = match current {
+        true -> spans[link - 1].owner,
+        false -> 0
+    };
+    let passed: bool8 = current && packet > spans[link - 1].last;
+    match passed {
+        true -> {
+            sender.head = next;
+        },
+        false -> {}
+    };
+    transition {
+        !current || (link > 0 && link <= spans.length && packet < spans[link - 1].start) -> false,
+        !passed && owner > 0 && owner <= entries.length && entries[owner - 1].selected -> true,
+        next <= link || next > spans.length -> false,
+        _ -> selected(sender, spans, entries, packet, next)
+    }
+}
+
+public machine packet(
+    plan: @mutable Plan,
+    batch: @mutable Batch,
+    checking: bool8,
+    slot: u64,
+    number: u64,
+    client: bool8,
+    payload: bool8
+) -> bool8 {
+    let side: u64 = match client {
+        true -> 0,
+        false -> 1
+    };
+    let keep: bool8 = match {
+        slot == 0 || slot > 4096 -> false,
+        checking && !payload -> false,
+        checking -> {
+            let head: u64 = plan.flows[slot - 1].senders[side].head;
+            selected(@mutable plan.flows[slot - 1].senders[side], @plan.spans[..], @plan.entries[..], number, head)
+        },
+        _ -> {
+            save(@mutable plan.totals, @mutable plan.entries[..], @mutable plan.spans[..], @mutable plan.flows[slot - 1], number, client, batch, 0);
+            false
+        }
+    };
+    batch.count = 0;
+    batch.error = 0;
+    keep
+}
+
+// An untouched sender, a clean open direction and a FIN leave no
+// missing frame history. Other terminal states prevent exchange export.
+machine interrupted(
+    statuses: @[u64],
+    status_index: u64
+) -> bool8
+    terminates by statuses.length -| status_index
+{
+    transition {
+        status_index >= statuses.length -> false,
+        statuses[status_index] > 0 && status_index != (|order|::RUNNING as u64) && status_index != (|order|::FIN as u64) -> true,
+        _ -> interrupted(statuses, status_index + 1)
+    }
+}
+
+public machine result(
+    totals: @Totals,
+    statuses: @[u64],
+    header_errors: u64,
+    stream_errors: u64
+) -> i32 {
+    let broken: bool8 = interrupted(statuses, 1);
+    transition {
+        totals.error != 0 -> totals.error,
+        statuses.length < 14 -> INCOMPLETE,
+        statuses[|order|::LIMIT as u64] != 0 -> LIMIT,
+        totals.pending != 0 || header_errors != 0 || stream_errors != 0 || broken -> INCOMPLETE,
+        _ -> 0
+    }
+}

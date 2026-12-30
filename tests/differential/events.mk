@@ -98,6 +98,11 @@ compare: http2-transfer-fields
 http2-transfer-fields:
 	$(MAKE) -s -f tests/differential/http2-transfers.mk check
 
+.PHONY: http2-capture
+compare: http2-capture
+http2-capture:
+	$(MAKE) -s -f tests/differential/http2-capture.mk check
+
 .PHONY: http2-events
 compare: http2-events
 http2-events:

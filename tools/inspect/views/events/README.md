@@ -94,6 +94,13 @@ to the request completion packet. The per-connection ordinal distinguishes
 requests completed in the same packet. On [replay](stream.omg), each
 direction advances its own cursor over selected [packet ranges](../../../../tests/differential/exchange-capture.mk).
 
+For [HTTP/2 exchange export](../../guides/captures.md#save-an-http2-exchange),
+[http2_capture.omg](http2_capture.omg) keeps separate frame spans in
+each direction. A stream owns all its spans until replay, even after
+its active slot is reused. [The comparison](../../../../tests/differential/http2-capture.mk)
+checks split headers, shared packets and refusal before any incomplete
+exchange is exported.
+
 For `--follow FIRST --large --decode NAME`, the
 [capture reader](../large/sources.omg) first proves TCP coverage and
 checks every overlap. [Replay](../large/replay.omg) then invokes the
