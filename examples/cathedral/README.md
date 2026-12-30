@@ -63,7 +63,8 @@ The guest has a 30-second deadline, a limit of 64 response pages and an
 fixed ports, a pinned gateway, clock-derived identifiers, unauthenticated
 DNS and cleartext HTTP. The TCP peer must finish with FIN. A long-running
 provider would need ongoing lease supervision, neighbor replies and
-scheduling across clients.
+scheduling across clients. See [guest HTTPS requirements](tls.md) for
+the measured TLS provider size and missing runtime capabilities.
 
 ## Check and replay without QEMU
 
