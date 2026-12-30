@@ -20,6 +20,8 @@ for two application tasks plus one provider. It calls the selected
 `Applications` implementation. The [stream profile](../../streams/main.omg)
 uses that launch to connect two [stream clients](../../../integrations/cathedral/streams/)
 to separate Linux peers through the same device owner.
+The [resource guest](../../resources/) uses the same launch for two
+HTTP sessions with independent budgets.
 
 The [sharing profile](../../sharing/) starts a third task.
 It can cancel a bounded [EventSource subscription](../../sharing/control/subscription.omg)

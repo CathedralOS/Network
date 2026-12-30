@@ -1,0 +1,316 @@
+// Run the same application and refusal checks through HTTP/1.1, HTTP/2
+// and HTTP/3. The peer supplies real compressed files larger than the
+// buffered CORS allowance and delays both headers and body data.
+use {network_hosted_cors}/stream.omg;
+use {network_hosted_cors}/browser.omg;
+use {network_navigation}/browser.omg as profile;
+use {network_racing}/race.omg;
+use {network_cors}/headers.omg;
+use {network_http}/syntax.omg;
+use {omega}/language/core/collections/slice.omg;
+
+data Observer {
+    heads: u64;
+    chunks: u64;
+    received: u64;
+    invalid: bool8;
+    stop: u8;
+}
+data Result [copy] {
+    outcome: u8;
+    heads: u64;
+    chunks: u64;
+    received: u64;
+}
+
+data Origin<'site> {
+    source: @'site [u8];
+    destination: @'site [u8];
+    ca: @'site [u8];
+    port: u16;
+    partition: u64;
+}
+
+data Read = machine(
+    app: @mutable |profile|::Browser,
+    grant: @|stream|::Grant,
+    request: @|stream|::Request,
+    limits: |stream|::Limits,
+    observer: @mutable Observer
+) -> |browser|::Result blocks? terminates?;
+
+machine fields(
+    section: @[u8],
+    cursor: u64,
+    found: bool8
+) -> bool8
+    terminates by section.length -| cursor
+{
+    mutable field: |syntax|::Field;
+    let next: u64 = |headers|::line(@mutable field, section, cursor);
+    let name_end: u64 = cursor +| field.name.length;
+    let public_value: bool8 = |syntax|::same(section, cursor, name_end, "x-public", true) && |syntax|::same(
+        section,
+        field.value.offset,
+        field.value.offset +| field.value.length,
+        "visible",
+        false
+    );
+    let hidden: bool8 = |syntax|::same(section, cursor, name_end, "x-private", true) || |syntax|::same(section, cursor, name_end, "set-cookie", true)
+        || |syntax|::same(section, cursor, name_end, "content-encoding", true) || |syntax|::same(section, cursor, name_end, "access-control-allow-origin", true);
+    transition {
+        cursor == section.length -> found,
+        hidden || next <= cursor || next > section.length -> false,
+        _ -> fields(section, next, found || public_value)
+    }
+}
+
+machine zeros(
+    bytes: @[u8],
+    byte_index: u64
+) -> bool8
+    terminates by bytes.length -| byte_index
+{
+    transition {
+        byte_index >= bytes.length -> true,
+        bytes[byte_index] != 0 -> false,
+        _ -> zeros(bytes, byte_index + 1)
+    }
+}
+
+machine accept(
+    state: @mutable Observer,
+    status: u32,
+    section: @[u8],
+    part: @[u8]
+) -> bool8 {
+    let head: bool8 = part.length == 0;
+    let valid: bool8 = match head {
+        true -> {
+            state.heads = state.heads +| 1;
+            state.chunks == 0 && fields(section, 0, false)
+        },
+        false -> {
+            state.chunks = state.chunks +| 1;
+            state.received = state.received +| part.length;
+            part.length <= 2048 && section.length == 0 && zeros(part, 0)
+        }
+    };
+    state.invalid = state.invalid || status != 200 || state.heads != 1 || !valid;
+    !state.invalid && ((head && state.stop != 1) || (!head && state.stop != 2))
+}
+
+machine tcp(
+    app: @mutable |profile|::Browser,
+    grant: @|stream|::Grant,
+    request: @|stream|::Request,
+    limits: |stream|::Limits,
+    observer: @mutable Observer
+) -> |browser|::Result
+    blocks?
+    terminates?
+{
+    blocks? |stream|::get_from::<Observer, accept>(app, grant, request, limits, observer)
+}
+
+machine take<const Get: Read>(
+    app: @mutable |profile|::Browser,
+    site: @Origin,
+    path: @[u8],
+    requested: @[u8],
+    allowed: bool8,
+    limits: |stream|::Limits,
+    stop: u8
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable address: [u8; 512];
+    let length: u64 = site.destination.length +| path.length;
+    let copied: bool8 = |slice|::copy_bytes_range(site.destination, @mutable address[..], 0, 0, site.destination.length) && |slice|::copy_bytes_range(
+        path,
+        @mutable address[..],
+        0,
+        site.destination.length,
+        path.length
+    );
+    transition copied && length <= 512 {
+        true -> blocks? run::<Get>(app, site, path, @address[..length], requested, allowed, limits, stop),
+        false -> Result { .. }
+    }
+}
+
+machine run<'request, const Get: Read>(
+    app: @mutable |profile|::Browser,
+    site: @'request Origin,
+    path: @'request [u8],
+    address: @'request [u8],
+    requested: @'request [u8],
+    allowed: bool8,
+    limits: |stream|::Limits,
+    stop: u8
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable peer: |race|::Candidate;
+    peer.family = 4;
+    peer.octets[0] = 127;
+    peer.octets[3] = 2;
+    peer.port = site.port;
+    peer.grant = 18;
+    let grant: |stream|::Grant = |stream|::Grant {
+        partition: site.partition,
+        peer: peer,
+        source: site.source,
+        destination: site.destination,
+        path: path,
+        allow_options: allowed,
+        trust_file: site.ca
+    };
+    let request: |stream|::Request = |stream|::Request {
+        address: address,
+        accept: "",
+        language: "",
+        requested_with: requested
+    };
+    mutable observer: Observer;
+    observer.stop = stop;
+    let result: |browser|::Result = blocks? Get(app, @grant, @request, limits, @mutable observer);
+    let code: u8 = match {
+        observer.invalid || observer.received != result.length -> 0,
+        result.outcome != |browser|::OK && (result.status != 0 || result.field_length != 0) -> 0,
+        _ -> result.outcome
+    };
+    Result {
+        outcome: code,
+        heads: observer.heads,
+        chunks: observer.chunks,
+        received: observer.received
+    }
+}
+
+machine complete(
+    result: Result
+) -> bool8 {
+    result.outcome == |browser|::OK && result.heads == 1 && result.chunks >= 65 && result.received == 131091
+}
+
+machine withheld(
+    result: Result,
+    code: u8
+) -> bool8 {
+    result.outcome == code && result.heads == 0 && result.chunks == 0
+}
+
+machine test<'site, const Get: Read>(
+    app: @mutable |profile|::Browser,
+    source: @'site [u8],
+    destination: @'site [u8],
+    ca: @'site [u8],
+    port: u16,
+    partition: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    let site: Origin = Origin {
+        source: source,
+        destination: destination,
+        ca: ca,
+        port: port,
+        partition: partition
+    };
+    mutable limits: |stream|::Limits = |stream|::Limits {
+        max_encoded: 262144,
+        max_decoded: 131091,
+        header_ms: 3500,
+        idle_ms: 2000,
+        total_ms: 8000
+    };
+    let changed: Origin = Origin {
+        source: source,
+        destination: destination,
+        ca: ca,
+        port: port,
+        partition: partition +| 1
+    };
+    let stale: Result = blocks? take::<Get>(app, @changed, "/stream/never", "", false, limits, 0);
+    let mismatch: Result = blocks? run::<Get>(app, @site, "/stream/never", "https://ungranted.invalid/stream/never", "", false, limits, 0);
+    let denied: Result = blocks? take::<Get>(app, @site, "/stream/never", "Read", false, limits, 0);
+    let malformed: Result = blocks? take::<Get>(app, @site, "/stream/malformed", "Read", true, limits, 0);
+    let hidden: Result = blocks? take::<Get>(app, @site, "/stream/private", "Read", true, limits, 0);
+    let redirect: Result = blocks? take::<Get>(app, @site, "/stream/redirect", "", false, limits, 0);
+    let gzip: Result = blocks? take::<Get>(app, @site, "/stream/gzip", "Read", true, limits, 0);
+    let deflate: Result = blocks? take::<Get>(app, @site, "/stream/deflate", "", false, limits, 0);
+    let brotli: Result = blocks? take::<Get>(app, @site, "/stream/br", "", false, limits, 0);
+    let stop_head: Result = blocks? take::<Get>(app, @site, "/stream/slow", "", false, limits, 1);
+    let stop_data: Result = blocks? take::<Get>(app, @site, "/stream/slow", "", false, limits, 2);
+    let trailing: Result = blocks? take::<Get>(app, @site, "/stream/trailing", "", false, limits, 0);
+    let truncated: Result = blocks? take::<Get>(app, @site, "/stream/truncated", "", false, limits, 0);
+    limits.max_decoded = 131090;
+    let decoded: Result = blocks? take::<Get>(app, @site, "/stream/gzip", "", false, limits, 0);
+    limits.max_encoded = 2;
+    let encoded: Result = blocks? take::<Get>(app, @site, "/stream/gzip", "", false, limits, 0);
+    limits.max_encoded = 0;
+    let invalid: Result = blocks? take::<Get>(app, @site, "/stream/never", "", false, limits, 0);
+    limits.max_encoded = 262144;
+    limits.idle_ms = 0;
+    let no_idle: Result = blocks? take::<Get>(app, @site, "/stream/never", "", false, limits, 0);
+    let valid_gzip: bool8 = complete(gzip);
+    let valid_deflate: bool8 = complete(deflate);
+    let valid_brotli: bool8 = complete(brotli);
+    let no_get: bool8 = withheld(denied, |browser|::REFUSED) && withheld(malformed, |browser|::PREFLIGHT_FAILED);
+    let no_leak: bool8 = withheld(hidden, |browser|::SHARING_FAILED) && withheld(redirect, |browser|::REDIRECT);
+    let restricted: bool8 = withheld(encoded, |browser|::LIMIT) && withheld(invalid, |browser|::REFUSED);
+    let checked_route: bool8 = withheld(stale, |browser|::REFUSED) && withheld(mismatch, |browser|::REFUSED);
+    let finite_idle: bool8 = withheld(no_idle, |browser|::REFUSED);
+    transition {
+        !checked_route -> 116,
+        !finite_idle -> 117,
+        !no_get -> 101,
+        !no_leak -> 102,
+        !valid_gzip -> 103,
+        !valid_deflate -> 104,
+        !valid_brotli -> 105,
+        stop_head.outcome != |stream|::CANCELLED || stop_head.heads != 1 || stop_head.chunks != 0 -> 106,
+        stop_data.outcome != |stream|::CANCELLED || stop_data.chunks != 1 -> 107,
+        trailing.outcome != |stream|::BAD_ENCODING || trailing.received == 0 -> 108,
+        truncated.outcome != |stream|::BAD_ENCODING || truncated.received == 0 -> 109,
+        decoded.outcome != |browser|::LIMIT || decoded.received > 131090 || decoded.received == 0 -> 110,
+        !restricted -> 111,
+        _ -> blocks? timers::<Get>(app, @site)
+    }
+}
+
+machine timers<const Get: Read>(
+    app: @mutable |profile|::Browser,
+    site: @Origin
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable limits: |stream|::Limits = |stream|::Limits {
+        max_encoded: 262144,
+        max_decoded: 262144,
+        header_ms: 2000,
+        idle_ms: 300,
+        total_ms: 4000
+    };
+    let idle: Result = blocks? take::<Get>(app, site, "/stream/slow", "", false, limits, 0);
+    limits.idle_ms = 2000;
+    limits.total_ms = 450;
+    let total: Result = blocks? take::<Get>(app, site, "/stream/slow", "", false, limits, 0);
+    limits.total_ms = 4000;
+    let first: Result = blocks? take::<Get>(app, site, "/stream/header", "", false, limits, 0);
+    limits.header_ms = 300;
+    let header: Result = blocks? take::<Get>(app, site, "/stream/header", "", false, limits, 0);
+    let stopped: bool8 = withheld(header, |stream|::HEADER_TIMEOUT);
+    transition {
+        idle.outcome != |stream|::IDLE_TIMEOUT || idle.received == 0 -> 112,
+        total.outcome != |stream|::TOTAL_TIMEOUT || total.received == 0 -> 113,
+        first.outcome != |browser|::OK -> 114,
+        !stopped -> 115,
+        _ -> 0
+    }
+}

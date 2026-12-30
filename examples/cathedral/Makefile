@@ -10,8 +10,8 @@ SAMPLE := examples/cathedral
 GUEST ?= cathedral
 IP_VERSION ?= 4
 ifeq ($(IP_VERSION),6)
-ifeq ($(filter sharing listening streams,$(GUEST)),)
-$(error IP_VERSION=6 requires GUEST=sharing, GUEST=streams or GUEST=listening)
+ifeq ($(filter sharing listening streams resources,$(GUEST)),)
+$(error IP_VERSION=6 requires GUEST=sharing, GUEST=streams, GUEST=resources or GUEST=listening)
 endif
 ifneq ($(filter smoke,$(MAKECMDGOALS)),)
 $(error Use tap for the IPv6 guest)
@@ -20,13 +20,13 @@ else ifneq ($(IP_VERSION),4)
 $(error Select either IP_VERSION=4 or IP_VERSION=6)
 endif
 CHROMATIC_REV := 7ac471bea50a08e12631ebc7dc66afb68a756626250dd72df65a624a455e0213
-ifeq ($(filter cathedral concurrent chromatic events sharing listening streams,$(GUEST)),)
-$(error Expected GUEST=cathedral, GUEST=chromatic, GUEST=concurrent, GUEST=sharing, GUEST=streams, GUEST=listening or GUEST=events)
+ifeq ($(filter cathedral concurrent chromatic events sharing listening streams resources,$(GUEST)),)
+$(error Expected GUEST=cathedral, GUEST=chromatic, GUEST=concurrent, GUEST=sharing, GUEST=streams, GUEST=resources, GUEST=listening or GUEST=events)
 endif
 ifneq ($(words $(GUEST)),1)
 $(error Select exactly one guest)
 endif
-ifneq ($(filter listening streams,$(GUEST)),)
+ifneq ($(filter listening streams resources,$(GUEST)),)
 ifneq ($(filter smoke,$(MAKECMDGOALS)),)
 $(error Use tap for this guest)
 endif
@@ -49,8 +49,11 @@ check:
 	git -C "$(CATHEDRAL)" archive HEAD -- source/platform/{contracts/{network,reference},drivers/virtio-net,libraries/{network,user-runtime},services/network} | tar -xC "$$tmp"
 	$(stage_archive)
 	timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/questions" "$$tmp/source/distribution/lab/network/Network/examples/cathedral/service/build.omg" </dev/null
-	if test "$(GUEST)" = streams; then
+	if test "$(GUEST)" = streams || test "$(GUEST)" = resources; then
 	    timeout 180 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/streams" "$$tmp/source/distribution/lab/network/Network/integrations/cathedral/streams/build.omg" </dev/null
+	    if test "$(GUEST)" = resources; then
+	        timeout 150 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/http" "$$tmp/source/distribution/lab/network/Network/clients/http/build.omg" </dev/null
+	    fi
 	elif test "$(GUEST)" = sharing; then
 	    timeout 120 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/credit" "$$tmp/$(PACKAGE)/control/build.omg" </dev/null
 	fi
@@ -96,8 +99,15 @@ stage:
 	    cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
 	done
 	sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage"/{examples/cathedral,examples/cathedral/service,integrations/cathedral}/build.omg
-	if test "$(GUEST)" = concurrent || test "$(GUEST)" = sharing || test "$(GUEST)" = listening || test "$(GUEST)" = streams; then
-	    if test "$(GUEST)" = streams; then
+	if test -n "$(filter concurrent sharing listening streams resources,$(GUEST))"; then
+	    if test "$(GUEST)" = streams || test "$(GUEST)" = resources; then
+	        if test "$(GUEST)" = resources; then
+	            for dependency in protocols/url clients/http integrations/cathedral/http; do
+	                mkdir -p "$$stage/$$dependency"
+	                cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
+	            done
+	            sed -i 's|\.\./\.\./\.\./Cathedral/source/|../../../../../../|g' "$$stage/integrations/cathedral/http/build.omg"
+	        fi
 	        dependency=integrations/cathedral/streams
 	        mkdir -p "$$stage/$$dependency"
 	        cp "$$NETWORK/$$dependency/"*.omg "$$stage/$$dependency/"
@@ -165,5 +175,6 @@ replay:
 	$(MAKE) --no-print-directory -f examples/sharing/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/listening/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay
 
 include examples/cathedral/guest.mk

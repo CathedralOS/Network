@@ -15,6 +15,8 @@ Start at [packet inspection](../../../analysis/packet/inspect.omg) for wire fiel
 
 ## Protocol trees
 
+Use [`--tree --protobuf`](protobuf.md#packet-trees) for binary output with exact integer timestamps and field values.
+
 ```sh
 build/inspect/inspect tests/replay/dns.pcap --tree --where 'dns.answer.ttl >= 300'
 ```

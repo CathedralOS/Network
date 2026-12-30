@@ -1,0 +1,341 @@
+// A page authorizes one exact destination. Both transports omit
+// credentials, preflight independently and check the final response
+// before the application sees the head or the first decoded span.
+use browser.omg;
+use {network_hosted_http}/fetch.omg as http;
+use {network_hosted_http}/pinning.omg;
+use {network_navigation}/browser.omg as navigation;
+use {network_racing}/race.omg;
+use {network_url}/target.omg as url;
+use {network_cors}/cors.omg;
+use {network_http}/syntax.omg;
+use {system}/time/time_host.omg as timer;
+
+public const CANCELLED: u8 = 9;
+public const HEADER_TIMEOUT: u8 = 10;
+public const IDLE_TIMEOUT: u8 = 11;
+public const TOTAL_TIMEOUT: u8 = 12;
+public const BAD_ENCODING: u8 = 13;
+
+public data Grant<'request> {
+    partition: u64;
+    source: @'request [u8];
+    destination: @'request [u8];
+    path: @'request [u8];
+    peer: |race|::Candidate;
+    allow_options: bool8;
+    trust_file: @'request [u8];
+}
+
+public data Request<'request> {
+    address: @'request [u8];
+    accept: @'request [u8];
+    language: @'request [u8];
+    requested_with: @'request [u8];
+}
+
+public data Limits [copy] {
+    max_encoded: u64;
+    max_decoded: u64;
+    header_ms: u32;
+    idle_ms: u32;
+    total_ms: u32;
+}
+
+// The first callback has an empty body and filtered CRLF fields.
+// Later callbacks have a nonempty body and an empty field slice.
+// A false result cancels the transport without another callback.
+public data Publish<State> = machine(state: @mutable State, status: u32, fields: @[u8], bytes: @[u8]) -> bool8;
+
+data Gate {
+    plan: |cors|::Plan;
+    deadline: u64;
+    preflight: bool8;
+    checked: bool8;
+    published: bool8;
+    failure: u8;
+    result: |browser|::Result;
+}
+
+data Driver<State> = machine(grant: @Grant, local: @[u8], cross: @|http|::Cross, options: @|http|::Transfer, gate: @mutable Gate, state: @mutable State) -> u8 blocks? terminates?;
+
+public machine get_from<State, const Sink: Publish<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @Grant,
+    request: @Request,
+    limits: Limits,
+    state: @mutable State
+) -> |browser|::Result
+    blocks?
+    terminates?
+{
+    blocks? execute::<State, tcp::<State, Sink>>(app, grant, request, limits, "", false, state)
+}
+
+machine now(
+) -> u64 {
+    |timer|::TimeHost::monotonic_ticks() / 1000000
+}
+
+machine valid(
+    limits: Limits
+) -> bool8 {
+    limits.max_encoded > 0 && limits.max_encoded <= 16777216 && limits.max_decoded > 0 && limits.max_decoded <= 16777216 && limits.header_ms > 0
+        && limits.header_ms <= 300000 && limits.idle_ms > 0 && limits.idle_ms <= 300000 && limits.total_ms > 0 && limits.total_ms <= 300000
+}
+
+machine execute<State, const Send: Driver<State>>(
+    app: @mutable |navigation|::Browser,
+    grant: @Grant,
+    request: @Request,
+    limits: Limits,
+    local: @[u8],
+    extended_roots: bool8,
+    state: @mutable State
+) -> |browser|::Result
+    blocks?
+    terminates?
+{
+    mutable gate: Gate;
+    gate.deadline = now() +| (limits.total_ms as u64);
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: grant.peer };
+    let source: |url|::Target = |url|::prepare(grant.source);
+    let destination: |url|::Target = match valid(limits) && |pinning|::allowed(route, grant.destination) {
+        true ->
+            |navigation|::anonymous_target_with_trust(
+                app,
+                grant.partition,
+                grant.source,
+                grant.destination,
+                grant.path,
+                request.address,
+                grant.trust_file,
+                limits.total_ms,
+                extended_roots
+            ),
+        false -> |url|::Target { status: |url|::INVALID, .. }
+    };
+    let policy: |cors|::Context = |cors|::Context {
+        mode: |cors|::CORS,
+        credentials: |cors|::OMIT,
+        partition: grant.partition,
+        ..
+    };
+    mutable actual: |http|::Cross;
+    gate.plan = |browser|::prepare(
+        route,
+        grant.destination,
+        grant.allow_options,
+        @source,
+        @destination,
+        @policy,
+        request.accept,
+        request.language,
+        request.requested_with,
+        "",
+        @mutable actual
+    );
+    mutable preflight: |http|::Cross;
+    let ready: u8 = match {
+        destination.status != |url|::OK || gate.plan.credentialed || !gate.plan.send_origin -> |browser|::REFUSED,
+        gate.plan.action == |cors|::CHECK -> |browser|::OK,
+        gate.plan.action != |cors|::PREFLIGHT || !grant.allow_options || !|browser|::preflight_fields(@gate.plan, @mutable preflight) -> |browser|::REFUSED,
+        _ -> blocks? exchange::<State,
+        Send>(grant, local, @preflight, limits, @mutable gate, state)
+    };
+    let outcome: u8 = match ready == |browser|::OK {
+        true -> blocks? exchange::<State,
+        Send>(grant, local, @actual, limits, @mutable gate, state), false -> ready
+    };
+    gate.result.outcome = outcome;
+    transition outcome == |browser|::OK {
+        true -> gate.result,
+        false -> |browser|::Result { outcome: outcome, length: gate.result.length, .. }
+    }
+}
+
+machine exchange<State, const Send: Driver<State>>(
+    grant: @Grant,
+    local: @[u8],
+    cross: @|http|::Cross,
+    limits: Limits,
+    gate: @mutable Gate,
+    state: @mutable State
+) -> u8
+    blocks?
+    terminates?
+{
+    gate.preflight = cross.preflight;
+    gate.checked = false;
+    let remaining: u64 = gate.deadline -| now();
+    let outcome: u8 = match remaining > 0 && remaining <= 300000 {
+        false -> TOTAL_TIMEOUT,
+        true -> {
+            let total: u32 = remaining as u32;
+            let header: u32 = match limits.header_ms < total {
+                true -> limits.header_ms,
+                false -> total
+            };
+            let encoded: u64 = match cross.preflight && limits.max_encoded > 16384 {
+                true -> 16384,
+                false -> limits.max_encoded
+            };
+            let decoded: u64 = match cross.preflight && limits.max_decoded > 16384 {
+                true -> 16384,
+                false -> limits.max_decoded
+            };
+            let options: |http|::Transfer = |http|::Transfer {
+                method: |http|::GET,
+                max_encoded: encoded,
+                max_decoded: decoded,
+                header_ms: header,
+                idle_ms: limits.idle_ms,
+                total_ms: total,
+                ..
+            };
+            blocks? Send(grant, local, cross, @options, gate, state)
+        }
+    };
+    let expired: bool8 = now() >= gate.deadline;
+    transition {
+        gate.failure != 0 -> gate.failure,
+        outcome == TOTAL_TIMEOUT || expired -> TOTAL_TIMEOUT,
+        outcome != |browser|::OK -> outcome,
+        !gate.checked || (!gate.preflight && !gate.published) -> |browser|::TRANSPORT_FAILED,
+        _ -> |browser|::OK
+    }
+}
+
+machine identity(
+    fields: @|http|::Block,
+    field_index: u64
+) -> bool8
+    terminates by 64u64 -| field_index
+{
+    let accepted: bool8 = match field_index < 64 && field_index < fields.count {
+        false -> false,
+        true -> {
+            let field: |http|::Field = fields.fields[field_index];
+            !|syntax|::same(@fields.bytes[..], field.start, field.name_end, "content-encoding", true) || |syntax|::same(
+                @fields.bytes[..],
+                field.value_start,
+                field.end,
+                "identity",
+                true
+            )
+        }
+    };
+    transition {
+        field_index == fields.count -> true,
+        !accepted || field_index >= 64 -> false,
+        _ -> identity(fields, field_index + 1)
+    }
+}
+
+machine inspect(
+    gate: @mutable Gate,
+    status: u32,
+    fields: @|http|::Block
+) -> bool8 {
+    let length: u64 = fields.length;
+    gate.failure = match {
+        gate.checked || gate.failure != 0 || status < 200 || status > 599 -> |browser|::TRANSPORT_FAILED,
+        now() >= gate.deadline -> TOTAL_TIMEOUT,
+        length > 8192 -> |browser|::LIMIT,
+        gate.preflight -> {
+            let permit: |cors|::Permit = |cors|::preflight(@gate.plan, status as u16, @fields.bytes[..length], 0);
+            match permit.allowed && identity(fields, 0) {
+                true -> 0,
+                false -> |browser|::PREFLIGHT_FAILED
+            }
+        },
+        status >= 300 && status < 400 -> |browser|::REDIRECT,
+        |cors|::response(@gate.plan, @fields.bytes[..length]) != |cors|::CHECK -> |browser|::SHARING_FAILED,
+        !|browser|::filter(@gate.plan, @fields.bytes[..length], @mutable gate.result, 0, 64) -> |browser|::LIMIT,
+        _ -> {
+            gate.result.status = status;
+            0
+        }
+    };
+    gate.checked = gate.failure == 0;
+    gate.checked
+}
+
+machine publish<State, const Sink: Publish<State>>(
+    gate: @mutable Gate,
+    state: @mutable State,
+    status: u32,
+    bytes: @[u8]
+) -> bool8 {
+    let length: u64 = gate.result.field_length;
+    gate.failure = match {
+        gate.failure != 0 -> gate.failure,
+        now() >= gate.deadline -> TOTAL_TIMEOUT,
+        !gate.checked -> |browser|::TRANSPORT_FAILED,
+        gate.preflight -> 0,
+        status != gate.result.status || length > 8192 || bytes.length > 2048 || gate.published == (bytes.length == 0) -> |browser|::TRANSPORT_FAILED,
+        _ -> {
+            let accepted: bool8 = match gate.published {
+                true -> Sink(state, status, "", bytes),
+                false -> Sink(state, status, @gate.result.fields[..length], "")
+            };
+            gate.published = true;
+            gate.result.length = gate.result.length +| bytes.length;
+            match accepted {
+                true -> 0,
+                false -> CANCELLED
+            }
+        }
+    };
+    gate.failure == 0
+}
+
+machine receive<State, const Sink: Publish<State>>(
+    state: @mutable State,
+    gate: @mutable Gate,
+    response: @|http|::Response,
+    headers: @|http|::Block,
+    bytes: @[u8]
+) -> bool8 {
+    (bytes.length != 0 || inspect(gate, response.status, headers)) && publish::<State, Sink>(gate, state, response.status, bytes)
+}
+
+machine outcome(
+    code: u8
+) -> u8 {
+    transition code {
+        |http|::OK -> |browser|::OK,
+        |http|::LIMIT -> |browser|::LIMIT,
+        |http|::HEADER_TIMEOUT -> HEADER_TIMEOUT,
+        |http|::IDLE_TIMEOUT -> IDLE_TIMEOUT,
+        |http|::TOTAL_TIMEOUT -> TOTAL_TIMEOUT,
+        |http|::BAD_ENCODING -> BAD_ENCODING,
+        _ -> |browser|::TRANSPORT_FAILED
+    }
+}
+
+machine tcp<State, const Sink: Publish<State>>(
+    grant: @Grant,
+    _local: @[u8],
+    cross: @|http|::Cross,
+    options: @|http|::Transfer,
+    gate: @mutable Gate,
+    state: @mutable State
+) -> u8
+    blocks?
+    terminates?
+{
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: grant.peer };
+    let response: |http|::Response = blocks? |http|::stream_anonymous::<State, Gate, receive::<State, Sink>>(
+        route,
+        grant.destination,
+        grant.path,
+        grant.trust_file,
+        options,
+        grant.allow_options,
+        cross,
+        state,
+        gate
+    );
+    outcome(response.outcome)
+}

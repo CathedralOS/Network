@@ -10,17 +10,65 @@ owns the initiating origin and destination credentials.
 
 | Caller | Entry | First decision |
 | --- | --- | --- |
+| Active page accepting decoded spans | [stream.get_from](stream.omg) or [quic_stream.get_from](quic_stream.omg) | Verify the direct route and [streaming limits](#streaming-anonymous-responses) |
 | Active HTTP/3 page | [quic.get_from](quic.omg) | Check the local address, pinned UDP destination and extended trust profile |
 | Active HTTPS page | `get_from` | Check a pinned peer and [the browser profile](../navigation/browser.omg) before any contact |
 | Trusted policy with a numeric peer | `get_to` | Validate the [destination](../http/pinning.omg) and an independent origin grant |
 | Trusted policy using system resolution | `get` | Use the system destination with an independent origin grant |
 
 All requests pass through the same [CORS plan](../../clients/cors/cors.omg).
-If required, `options` verifies a credential-free preflight before
+For buffered calls that need a preflight, `options` verifies a credential-free preflight before
 `exchange` sends a GET. The TCP provider uses [dispatch_to](../http/fetch.omg)
 and the [buffered TLS session](../http/buffered.omg). The session releases
 its handles on every outcome. `publish` and `filter` apply response rules
 before copying any body bytes to application storage.
+
+## Streaming anonymous responses
+
+Use the streaming entries for a consumer that can act on a partial response.
+Each call takes the active browser, an independently authorized `Grant`,
+a `Request`, the following `Limits` and a mutable consumer. For HTTP/3
+also supply the authorized local address after the grant. The browser
+trust profile must match the selected transport.
+
+* Set `Grant` from trusted policy. Bind the partition, initiating origin,
+  distinct destination origin, exact path including query, numeric peer
+  with port and authorization, OPTIONS permission and CA path.
+* Supply the requested address and values for Accept, Accept-Language
+  and X-Requested-With in `Request`. Use empty slices for omitted fields.
+  IDNA and HSTS apply before comparing the target with the grant.
+  Neither method carries credentials, follows redirects, uses a proxy or
+  resolves the destination. Neither updates page cookies, HSTS or cache.
+* Choose `max_encoded` and `max_decoded` independently from 1 to 16,777,216
+  bytes per response. OPTIONS also has a 16,384-byte ceiling and must use
+  identity coding. A required OPTIONS must complete before the GET.
+  GET supports identity, gzip, zlib-wrapped deflate and Brotli.
+* Set `header_ms`, `idle_ms` and `total_ms` from 1 to 300,000 milliseconds.
+  Header waits are bounded per exchange and body waits per read. A single
+  monotonic total budget covers OPTIONS, GET and callback time. Synchronous
+  callbacks and local provider setup cannot be interrupted mid-call.
+
+For example, the [shared test consumer](../../tests/cors/delivery.omg)
+counts decoded bytes while checking that hidden fields never reach it.
+
+```omega
+let result: |browser|::Result = blocks? |stream|::get_from::<Observer, accept>(
+    app, grant, request, limits, @mutable observer
+);
+```
+
+The first callback receives status, filtered CRLF fields and an empty
+body only after the final GET passes sharing checks. Later calls receive
+the same status, empty fields and 1 to 2,048 decoded bytes. Copy borrowed
+slices before returning. Content-Length describes the encoded body.
+Returning false cancels immediately and prevents further callbacks.
+
+Only `OK` confirms complete framing and content decoding. Treat delivered
+prefixes as provisional. A bad trailer, limit, cancellation or timeout
+can follow earlier delivery. On failure `length` counts bytes already
+offered, including a refused span. Result status and fields are cleared.
+Keep outcome codes private to the browser and report a generic network
+error to content on failure.
 
 ## Anonymous reads from an active HTTPS page
 
@@ -78,7 +126,7 @@ denied preflights, including a malformed allow-methods list on a GET. Exact-size
 body, and truncated, trailing and stacked encodings exercise the
 [shared decoder](../http/representation.omg). Direct typed requests
 also check method grants, family mismatch and invalid field lengths
-before contact. Socket traces check all 24 bindings and closes.
+before contact. Socket traces check all 42 bindings and closes.
 
 ## Privileged caller
 
@@ -111,7 +159,7 @@ sandboxing and supervision when needed. Permissions include foreign
 code execution, reading trust material and the network services used
 by the HTTPS provider. Keep this interface out of untrusted script code.
 
-## Results
+## Buffered results
 
 Only `OK` permits reading `status`, the first `length` body bytes and
 `fields[..field_length]`. Fields form a CRLF section filtered by
@@ -132,7 +180,7 @@ credential forwarding is implicit.
 ## Local TLS evidence
 
 Run from the repository root with nginx, OpenSSL 3, glib-networking
-libsoup 3, libidn2, libpsl and strace installed.
+libsoup 3, libidn2, libpsl, gzip, pigz, brotli and strace installed.
 
 ```sh
 make -f tests/cors/Makefile trace
@@ -150,6 +198,10 @@ requires Allow-Credentials on the actual response. The client also checks duplic
 exposure, redirects, body limits and opaque responses. The [pinned log](../../tests/cors/pinned.txt)
 checks the names, exact authorized path and absence of source cookies on
 127.0.0.2 port 30571 over HTTP/2. A separate destination cookie appears
-only on the explicitly credentialed GET. The trace checks 27 connections
-and closes, including a certificate-name failure before OPTIONS. The
-second target exercises HTTP/1.1, HTTP/2 and concurrent provider behavior.
+only on the explicitly credentialed GET. The [streaming log](../../tests/cors/stream.txt)
+covers each of HTTP/2, HTTP/1.1 on port 30573 and the separate QUIC run.
+All three verify 131,091 decoded bytes for each coding, filtered fields,
+denied preflights, hidden responses, malformed endings, separate byte and
+time limits and cancellation after headers or the first body span.
+The TCP trace checks 63 connections and closes, including a
+certificate-name failure before OPTIONS. The second target exercises HTTP/1.1, HTTP/2 and concurrent provider behavior.
