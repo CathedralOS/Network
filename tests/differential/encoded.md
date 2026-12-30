@@ -1,8 +1,8 @@
 # Compressed HTTP object comparison
 
 Run `make inspect`, then `make -f tests/differential/encoded.mk` from the
-repository root with the release Omega compiler, jq, TShark, libdeflate0
-and libbrotli1. This check uses stored packets and opens no connections.
+repository root with the release Omega compiler, jq, TShark, libdeflate0,
+libbrotli1 and libzstd1. This check uses stored packets and opens no connections.
 
 The [HTTP/1.1 capture](../../tools/inspect/fixtures/encoded-http.pcap)
 contains nine requests on one connection. The
@@ -89,21 +89,27 @@ and all three filtered decoded bodies matched TShark.
 The [pair checks](coding-pairs.mk) run offline as part of `encoded.mk`.
 Use `make -f tests/differential/coding-pairs.mk live` to repeat the
 experiment in a fresh loopback namespace. Use the same prerequisites as
-the large-object test plus curl with HTTP/2, zlib and Brotli. No stored
-fixture gets replaced.
+the large-object test plus zstd and curl with HTTP/2, zlib, Brotli and
+Zstandard. The recipe retains fresh captures in the build directory.
 
-Each connection carries twelve responses. The first nine apply each
-ordered pair of gzip, zlib-wrapped deflate and Brotli to the original
-37-byte line. The remaining three have a truncated inner gzip stream,
-a reversed label and a three-element list. Test both export modes,
+Each connection carries 28 responses. The first 16 apply each ordered
+pair of gzip, zlib-wrapped deflate, Brotli and Zstandard to the original
+37-byte line. The next three have a truncated inner gzip stream, a
+reversed label and a three-element list. Response three has a 56-byte
+gzip intermediate. The larger mode must refuse a 55-byte limit even
+though the final representation would fit.
+
+Responses 20–28 cover single Zstandard frames, truncation, trailing
+bytes, a dictionary identifier, an excessive window, checksum damage,
+concatenation, a missing optional content size and empty content.
+Match output with the same source validated with `zstd -dc`. Check
 empty stdout on refusal and continued access to the stored bytes.
-Response three has a 56-byte gzip intermediate. The larger mode must
-refuse a 55-byte limit even though the final representation would fit.
 
-nginx 1.26.3 and curl 8.14.1 produced 32 and 61 packets in the stored
+nginx 1.26.3 and curl 8.14.1 produced 64 and 124 packets in the stored
 HTTP/1.1 and HTTP/2 traces with no reported drops. After capture, curl
-with `--compressed` independently recovered all nine pairs on both
-protocols. Both inspector modes matched the source in all 36 checks.
+with `--compressed` independently recovered all 16 pairs on both
+protocols. Both inspector modes matched the source in all 64 checks.
 With these inputs TShark 4.4.19 `--export-objects http` produced no
-HTTP/1.1 files and twelve HTTP/2 files, none of them 37 bytes. Use
-the source and curl as the references for this test.
+HTTP/1.1 files and 28 HTTP/2 files, none of them 37 bytes, with
+`-d tcp.port==18288,http -d tcp.port==18289,http2`. Use the source and
+curl as the references for this test.
