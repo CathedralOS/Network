@@ -52,10 +52,11 @@ define check_mixed
 	    $$4==2 {syn=$$1; opens++}
 	    $$2==41910 && length($$6)>0 && !request {request=$$1}
 	    $$2==41910 && $$4%2 {guest_fin=$$1}
+	    $$2==18184 && length($$6)>0 {response=$$1}
 	    $$2==18184 && $$4%2 {peer_fin=$$1}
 	    END {
 	        if (bad || opens!=1 || request<=syn || !guest_fin || !peer_fin) exit 1
-	        if (profile=="cancel" && request<=hello) exit 1
+	        if (profile=="cancel" && response<=hello) exit 1
 	        print syn,request,guest_fin,peer_fin
 	    }
 	' "$$out.tcp" >"$$out.frames"
@@ -82,6 +83,7 @@ verify:
 	        grep -Fxq 'Linux Chat peer matched the full conversation' streams/peer.log;;
 	    cancel)
 	        grep -aFq 'Network cancelled pending Chat read and denied retired handle while TCP active' streams.log
+	        awk '/Network HTTP bytes and Chat timeouts before cancellation/ {if ($$9+0>=3072 && $$9+0<8192 && $$10+0>0) pass++} END {exit pass!=1}' streams.log
 	        if grep -aFq 'Chat Bob received hello' streams.log; then exit 1; fi
 	        grep -Fxq 'Linux Chat peer received hi and withheld its answer' streams/peer.log;;
 	    *) exit 1;;
