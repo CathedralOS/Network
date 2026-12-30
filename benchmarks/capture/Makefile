@@ -13,6 +13,11 @@ check: programs
 	$(INSPECT) build/test.pcap $(SELECT) </dev/null >build/stream.jsonl
 	$(INSPECT) build/test.pcapng $(SELECT) </dev/null >>build/stream.jsonl
 	cmp benchmarks/capture/small.jsonl build/stream.jsonl
+	$(GENERATE) t </dev/null >build/bulk-tls.pcap
+	ulimit -s 6144 && $(INSPECT) build/bulk-tls.pcap --follow 1 --full --tls >build/bulk-tls.jsonl
+	test "$$(wc -l <build/bulk-tls.jsonl)" = 1026
+	grep -Fq '"offset":31744,"length":1024,"start_packet":3,"end_packet":5' build/bulk-tls.jsonl
+	grep -Fq '"available":1048576,"consumed":1048576,"items":1024,"boundary":"fin","status":"fin"' build/bulk-tls.jsonl
 	ulimit -s 4096 && $(INSPECT) build/test.pcap --compare build/test.pcapng >build/compare.jsonl
 	tail -1 build/compare.jsonl | grep -Fq '"same":1,"changed":32,"removed":0,"added":0'
 	for file in build/test.pcap build/test.pcapng; do \
@@ -171,3 +176,12 @@ ordered: programs
 	cmp $(ORDERED)/expected.tsv $(ORDERED)/actual.tsv
 	cmp $(ORDERED)/expected.raw $(ORDERED)/actual.raw
 	cmp $(ORDERED)/expected.ports $(ORDERED)/actual.ports
+
+.PHONY: records
+records: programs
+	$(GENERATE) t </dev/null >build/bulk-tls.pcap
+	ulimit -s 6144 && $(INSPECT) build/bulk-tls.pcap --follow 1 --full --tls >build/bulk-tls.jsonl
+	timeout 30 $(TSHARK) -n -r build/bulk-tls.pcap -d tcp.port==443,tls -Y 'tls.record.length' -T fields -e frame.number -e tls.record.length | awk -F '\t' '{n=split($$2,v,","); for(i=1;i<=n;i++) print $$1 "\t" v[i]}' >build/bulk-tls.reference
+	jq -r 'select(.kind=="tls") | [.end_packet,.payload] | @tsv' build/bulk-tls.jsonl >build/bulk-tls.actual
+	test "$$(wc -l <build/bulk-tls.reference)" = 1024
+	diff -u build/bulk-tls.reference build/bulk-tls.actual

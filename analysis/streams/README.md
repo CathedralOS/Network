@@ -108,3 +108,25 @@ ranges relative to the start of that control packet. Only the outer
 offset is relative to the stream. A missing or unsupported CONNECT
 leaves broker data unpaired. The [wire parser](../../protocols/mqtt/)
 also serves endpoint applications. This observer handles 3.1.1 only.
+
+## Complete-direction record cursor
+
+[records.omg](records.omg) provides a second entry point for complete,
+aligned TLS or prior-knowledge HTTP/2 streams up to 1 MiB per direction.
+For capture data, validate the [strict TCP reconstruction](../tcp/README.md#complete-directional-export)
+first. The cursor does no transport validation.
+
+Use one fresh `Cursor` per sender. Call
+`records.next(@mutable cursor, bytes, client, protocol)` repeatedly with
+the same entire direction, sender role and protocol. A `READY` item uses
+stream-relative offsets. Consume each item before advancing. On any other
+status, stop. `FIN` means successful exhaustion. `TRUNCATED`, `INVALID`,
+`UNSUPPORTED` and `LIMIT` report a parser stop without scanning forward.
+The first terminal status persists. Check `cursor.count` for decoded
+records and `cursor.consumed` for the total decoded prefix. This includes
+the 24-byte HTTP/2 client preface.
+
+The limit is 65,536 records per direction. Existing TLS hello and HPACK
+subdecoder limits remain in force. The cursor holds one sender's protocol
+state and no item list or borrowed slices. Use the [source index](../tcp/README.md#packet-origins-for-a-complete-stream)
+to map offsets to packets.

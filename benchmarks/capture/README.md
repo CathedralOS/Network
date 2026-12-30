@@ -175,3 +175,18 @@ named FIFO, took 3.66 s for the matching pair. GNU time measured 2356 KiB
 peak resident memory for the inspector under timeout. This exercises the
 byte equality path. A capture with many changes also pays for both packet
 trees and the difference rows.
+
+## Complete TLS record stream
+
+```sh
+make -f benchmarks/capture/Makefile records
+```
+
+The `t` generator writes a synthetic, closed TCP exchange with exactly
+1 MiB in one direction. Its 1024 TLS application-data envelopes each
+carry 1019 opaque bytes. No handshake, keys or actual encrypted data
+are involved. The 33 TCP payload segments have different alignment from
+the records and the sequence wraps. A 6144 KiB stack test requires
+the inspector to recover all 1024 records and attribute one split
+record to packets 3 and 5. The `records` target compares every payload
+length and ending packet with TShark.
