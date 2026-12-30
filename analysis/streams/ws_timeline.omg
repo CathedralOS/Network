@@ -1,0 +1,171 @@
+// Consume ordered HTTP through a paired Upgrade, then deliver frames.
+// The same sequence state and original stream positions span both protocols.
+use web.omg;
+use ordered.omg as order;
+use {network_websocket}/messages.omg as msg;
+use {network_websocket}/wire.omg;
+
+data Side {
+    cursor: |msg|::Cursor;
+    number: u64;
+    start: u64;
+    message_start: u64;
+}
+
+public data Connection {
+    http: |web|::Connection;
+    pending: u64;
+    request: u64;
+    response: u64;
+    sides: [Side; 2];
+}
+
+public data Event [copy] {
+    ready: bool8;
+    client: bool8;
+    start: u64;
+    offset: u64;
+    number: u64;
+    length: u64;
+    payload: u64;
+    opcode: u8;
+    masked: bool8;
+    final: bool8;
+    request: u64;
+    response: u64;
+    close_code: u16;
+    complete: bool8;
+    message_opcode: u8;
+    message_offset: u64;
+    message_start: u64;
+}
+
+public machine status(
+    c: @Connection,
+    i: u64
+) -> u8
+    requires i < 2
+{
+    let active: bool8 = c.sides[i].cursor.size != 0 || c.sides[i].cursor.stream.opcode != 0;
+    transition {
+        c.response == 0 -> |web|::status(@c.http.sides[i]),
+        _ -> |order|::final_status(@c.http.sides[i].tcp, active)
+    }
+}
+
+public machine next(
+    c: @mutable Connection,
+    pool: @mutable [|web|::Scratch],
+    b: @mutable |web|::Batch,
+    bytes: @[u8]
+) -> Event {
+    match c.response == 0 {
+        true -> upgrade(c, pool, b, bytes, bytes.length +| 1),
+        false -> {}
+    };
+    let i: u64 = b.side;
+    let pos: u64 = b.at;
+    let event: Event = match {
+        c.response == 0 || !b.active || i >= 2 || pos >= bytes.length || b.length != bytes.length -> Event { .. },
+        _ -> {
+            let e: Event = read(@mutable c.sides[i], @mutable c.http.sides[i], b, @bytes[pos..], c.request, c.response);
+            b.active = e.ready && b.at < b.length;
+            e
+        }
+    };
+    event
+}
+
+machine upgrade(
+    c: @mutable Connection,
+    pool: @mutable [|web|::Scratch],
+    b: @mutable |web|::Batch,
+    bytes: @[u8],
+    budget: u64
+)
+    terminates by budget
+{
+    let clean: bool8 = c.http.sides[0].tcp.status == |order|::RUNNING && c.http.sides[0].slot == 0;
+    let e: |web|::Event = |web|::next(@mutable c.http, pool, b, bytes);
+    match {
+        !e.ready || !e.websocket -> {},
+        e.request -> {
+            c.pending = e.number;
+        },
+        e.tunnel && clean && e.number == c.pending && c.http.requests == e.number && e.linked != 0 -> {
+            c.request = e.linked;
+            c.response = b.packet;
+            c.http.sides[0].tcp.status = |order|::RUNNING;
+            c.http.sides[1].tcp.status = |order|::RUNNING;
+            b.active = b.at < b.length;
+        },
+        _ -> {}
+    };
+    transition {
+        !e.ready || !b.active || c.response != 0 || budget == 0 -> {},
+        _ -> upgrade(c, pool, b, bytes, budget - 1)
+    }
+}
+
+machine read(
+    side: @mutable Side,
+    sender: @mutable |web|::Sender,
+    b: @mutable |web|::Batch,
+    bytes: @[u8],
+    request: u64,
+    response: u64
+) -> Event {
+    match side.cursor.size == 0 {
+        true -> {
+            side.start = b.packet;
+        },
+        false -> {}
+    };
+    let client: bool8 = b.side == 0;
+    let step: |msg|::Step = |msg|::read(@mutable side.cursor, bytes, client);
+    b.at = b.at +| step.consumed;
+    let e: |msg|::Event = step.event;
+    let result: Event = match e.status {
+        |wire|::OK -> {
+            let f: |wire|::Frame = e.frame;
+            let offset: u64 = sender.offset;
+            sender.offset = offset +| f.consumed;
+            side.number = side.number +| 1;
+            match f.opcode == |wire|::TEXT || f.opcode == |wire|::BINARY {
+                true -> {
+                    side.message_start = side.start;
+                },
+                false -> {}
+            };
+            Event {
+                ready: true,
+                client: client,
+                start: side.start,
+                offset: offset,
+                number: side.number,
+                length: f.consumed,
+                payload: f.length,
+                opcode: f.opcode,
+                masked: f.masked,
+                final: f.final,
+                request: request,
+                response: response,
+                close_code: e.close_code,
+                complete: e.complete,
+                message_opcode: e.opcode,
+                message_offset: e.message_offset,
+                message_start: side.message_start
+            }
+        },
+        |wire|::SHORT -> Event { .. },
+        _ -> {
+            sender.tcp.status = match e.status {
+                |wire|::UNSUPPORTED -> |order|::UNSUPPORTED,
+                |wire|::LIMIT -> |order|::LIMIT,
+                _ -> |order|::INVALID
+            };
+            Event { .. }
+        }
+    };
+    result
+}
