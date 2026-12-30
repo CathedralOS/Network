@@ -252,6 +252,31 @@ remains available. Holes can arise from a short capture or reordering.
 Coverage cannot identify the cause or compare payload contents. See
 [tracking assumptions](../../../analysis/tcp/#payload-sequence-coverage).
 
+## Find repeated payload and inspect the peer ACK
+
+```sh
+awk -f tests/differential/repeats.awk tests/differential/tcp-feedback.hex >build/repeats.hex
+text2pcap -q -l 101 build/repeats.hex build/repeats.pcapng
+build/inspect/inspect build/repeats.pcapng --tcp --tsv tcp.analysis.fast_retransmission,tcp.analysis.spurious_retransmission,tcp.analysis.repeat_ack_frame,tcp.analysis.repeat_dup_acks,tcp.analysis.repeat_ack_delay --where tcp.analysis.retransmission
+```
+
+Packet 9 starts at the missing position after duplicate ACKs 7 and 8.
+Packet 11 repeats the same four positions after ACK 10 covered them.
+Packet 13 repeats six more positions. Only packet 9 qualifies as fast
+and only packet 11 as spurious. Use `--where 'tcp.analysis.repeat_ack_delay<0.020'`
+to filter by elapsed capture time. The `_ticks` form retains the raw count.
+
+The retransmission flag requires an observed overlap and a complete
+current payload. A gap fill alone, a control segment, a zero-window probe
+or lost coverage history cannot qualify. The two more specific flags
+require [additional peer evidence](../../../analysis/tcp/#classify-repeated-payload).
+These are capture heuristics. Duplicate capture points, changed payload
+and reordered packets can all produce misleading evidence.
+
+With `--tcp --protobuf`, [Observation.repetition](../tcp.proto) appears
+only on these flagged segments. A zero peer frame means no eligible ACK.
+Check `delay.known` before using the elapsed ticks.
+
 ## Timestamps and selective ACKs
 
 Use capture time to measure intervals between frames, and sender

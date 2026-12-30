@@ -103,6 +103,10 @@ only with `stall.timed` and feedback durations only when `known`.
 All use the record clock except `timestamp_delta`, which counts TCP
 timestamp units. [Window scaling and ACK evidence](tcp.md#tcp-segments-across-conversations)
 can be incomplete. [Coverage](tcp.md#payload-coverage) tracks byte positions.
+An optional field 10, `repetition`, identifies [repeated positions](tcp.md#find-repeated-payload-and-inspect-the-peer-ack)
+and links to the latest eligible peer ACK when available. Inspect
+`repetition.delay.known` before reading its ticks. Older producers omit
+this field even when coverage detects overlap.
 
 Require a single field 2 summary with version 1, a matching `selected`
 count and successful exit. For `--decode tcp PORT` the summary reports

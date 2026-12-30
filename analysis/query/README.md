@@ -54,8 +54,8 @@ let stored: |event|::Value = |schema|::get(@fields, id);
   ID to get a byte value.
 * Existing zero-initialized locals and literals with a `..` tail work
   unchanged. Exhaustive literals need `Detail.extended` (zero for byte IDs)
-  and `Fields.additional` (zero-initialized). The latter adds 320 bytes per
-  event on x86-64 for the 35 additional fields. Code reading compiled
+  and `Fields.additional` (zero-initialized). The latter adds 384 bytes per
+  event on x86-64 for the 42 additional fields. Code reading compiled
   `Term.observed` or `reference.Operand.observed` directly should use
   `u16` locals.
 
