@@ -201,6 +201,8 @@ run:
 	    command -v ss >/dev/null
 	elif test "$$MODE" = streams && test "$${SNTP:-0}" = 1; then
 	    service+=(--host-record=catalog.invalid,192.0.2.93,2001:db8::93,60)
+	elif test "$$MODE" = streams && test "$${CHAT:-0}" = 1; then
+	    test "$${DATAGRAM:-0}:$${ACCEPT:-0}" = 1:0
 	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
 	    test "$${ACCEPT:-0}" = 0
 	    if test "$$IP_VERSION" = 6; then
@@ -275,7 +277,9 @@ run:
 	    fi
 	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
 	    isolated
-	    timeout 100 "$$NETWORK/build/datagram-peer/datagram_peer" </dev/null >streams/peer.log 2>&1 &
+	    profile=()
+	    if test "$${CHAT:-0}" = 1; then profile+=(--chat); fi
+	    timeout 100 "$$NETWORK/build/datagram-peer/datagram_peer" "$${profile[@]}" </dev/null >streams/peer.log 2>&1 &
 	    responder=$$!
 	    peers+=($$responder)
 	elif test "$$MODE" = streams && test "$${ACCEPT:-0}" = 1; then
@@ -396,6 +400,8 @@ run:
 	            make --no-print-directory -f "$$NETWORK/examples/streams/mqtt/peer.mk" verify
 	        elif test "$${SNTP:-0}" = 1; then
 	            make --no-print-directory -f "$$NETWORK/examples/streams/sntp/peer.mk" verify
+	        elif test "$${CHAT:-0}" = 1; then
+	            make --no-print-directory -f "$$NETWORK/examples/streams/chat/peer.mk" verify
 	        elif test "$${DATAGRAM:-0}" = 1; then
 	            make --no-print-directory -f "$$NETWORK/examples/streams/datagrams/peer.mk" verify
 	        elif test "$${ACCEPT:-0}" = 1; then

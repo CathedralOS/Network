@@ -1,0 +1,135 @@
+// The device owner binds fixed peers and byte budgets before either
+// worker can open a socket. Each active channel gets one turn per pass.
+use {runtime}/kernel.omg;
+use {runtime}/ipc/main.omg as ipc;
+use {cathedral_fetch}/runtime.omg as clock;
+use {cathedral_fetch}/interface.omg as nic;
+use {cathedral_fetch}/broker.omg;
+use {cathedral_fetch}/pump.omg;
+use {cathedral_streams}/provider.omg as streams;
+use {network_transport}/frame.omg;
+use {network_transport}/routed.omg;
+use {network_sockets}/model.omg;
+
+public machine run(
+    gate: @|kernel|::Gate,
+    device: u64,
+    worker: |ipc|::Channel,
+    ipv6: bool8,
+    end: u64
+) -> bool8
+    blocks?
+{
+    mutable session: |broker|::Session;
+    session.link.ipv6 = ipv6;
+    let online: bool8 = blocks? |broker|::start(gate, device, end, @mutable session);
+    mutable alice: |streams|::Endpoint;
+    mutable bob: |streams|::Endpoint;
+    let supervisor: |ipc|::Channel = |ipc|::Channel { receiver: session.rx, sender: session.tx };
+    let now: u64 = |clock|::ms(|clock|::ticks(gate));
+    let first: |model|::ByteLimits = |model|::ByteLimits { read: 2, write: 5 };
+    let second: |model|::ByteLimits = |model|::ByteLimits { read: 42, write: 6 };
+    let granted: bool8 = online && attach(@mutable session, @mutable alice, supervisor, true, first, now) && attach(
+        @mutable session,
+        @mutable bob,
+        worker,
+        false,
+        second,
+        now
+    );
+    let done: bool8 = granted && (blocks? drive(gate, device, @mutable session, @mutable alice, @mutable bob, 500000));
+    |streams|::revoke(@mutable alice, @mutable session.broker, @mutable session.link.service);
+    |streams|::revoke(@mutable bob, @mutable session.broker, @mutable session.link.service);
+    let clean: bool8 = done && released(@session, @alice, first) && released(@session, @bob, second) && session.link.service.active == 0 && session.link.service.dropped == 0;
+    |nic|::release(@mutable session.link);
+    match clean {
+        true -> |clock|::report(gate, "Chat both grants released after Alice 5/2 and Bob 6/42 bytes\n"),
+        false -> |clock|::report(gate, "Chat grant accounting failed\n")
+    };
+    clean
+}
+
+machine attach(
+    session: @mutable |broker|::Session,
+    endpoint: @mutable |streams|::Endpoint,
+    channel: |ipc|::Channel,
+    alice: bool8,
+    limits: |model|::ByteLimits,
+    now: u64
+) -> bool8 {
+    let expiry: u64 = match now +| 24000 < session.link.expires {
+        true -> now +| 24000,
+        false -> session.link.expires
+    };
+    let route: |routed|::Binding = |routed|::Binding {
+        link: |nic|::local(@session.link),
+        peer: |nic|::peer(@session.link),
+        local_port: match alice {
+            true -> 41930,
+            false -> 41931
+        },
+        remote_port: match alice {
+            true -> 18190,
+            false -> 18191
+        },
+        expires: expiry
+    };
+    let permit: |streams|::Permit = |streams|::Permit {
+        owner: match alice {
+            true -> 2,
+            false -> 4
+        },
+        listener: 3,
+        service: match alice {
+            true -> 3,
+            false -> 2
+        },
+        route: route,
+        connections: 1,
+        send_bytes: 64,
+        bytes_per_second: 4096
+    };
+    |streams|::attach_datagram(endpoint, @mutable session.broker, @mutable session.link.service, channel, permit, now) && |streams|::set_byte_limits(
+        endpoint,
+        @session.broker,
+        @mutable session.link.service,
+        limits,
+        now
+    )
+}
+
+machine released(
+    session: @|broker|::Session,
+    endpoint: @|streams|::Endpoint,
+    limits: |model|::ByteLimits
+) -> bool8 {
+    endpoint.attempts == 1 && endpoint.closes == 1 && endpoint.last.written == limits.write && endpoint.last.read == limits.read && endpoint.last.dropped == 0
+        && endpoint.last.cancelled == 1 && endpoint.last.active == 0 && endpoint.bound.flow == 0 && session.broker.grants.slots[endpoint.bound.reach % 16].handle == 0
+        && session.broker.grants.slots[endpoint.bound.serve % 16].handle == 0
+}
+
+machine drive(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable |broker|::Session,
+    alice: @mutable |streams|::Endpoint,
+    bob: @mutable |streams|::Endpoint,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let tick: u64 = |clock|::ticks(gate);
+    let now: u64 = |clock|::ms(tick);
+    let live: bool8 = fuel > 0 && |nic|::valid(@mutable session.link, now) && (blocks? |pump|::input(gate, device, @mutable session.link, now));
+    let first: bool8 = live && (!alice.active || (blocks? |streams|::step(gate, alice, @mutable session.broker, @mutable session.link.service, 0, tick, now)));
+    let second: bool8 = first && (!bob.active || (blocks? |streams|::step(gate, bob, @mutable session.broker, @mutable session.link.service, 0, tick, now)));
+    mutable packet: |frame|::Frame;
+    let done: bool8 = !alice.active && !bob.active;
+    let healthy: bool8 = second && (done || (blocks? |pump|::output(gate, device, @mutable session.link, @mutable packet, now)));
+    transition {
+        !healthy || fuel == 0 -> false,
+        done -> true,
+        _ -> blocks? drive(gate, device, session, alice, bob, fuel - 1)
+    }
+}

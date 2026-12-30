@@ -11,12 +11,14 @@ define prepare_reader
 	[[ "$$LAB" = /* ]]
 	reader_work=$$(mktemp -d "$$LAB/reader.XXXXXXXX")
 	reader_root="$$reader_work/stock"
-	reader=distribution/applications/network-reader/process
+	application=network-reader
+	if test "$(CHAT)" = 1; then application=network-chat; fi
+	reader="distribution/applications/$$application/process"
 	echo "Reader work directory: $$reader_work"
 	$(MAKE) -C "$$NETWORK" --no-print-directory -f integrations/cathedral/distribution.mk export OUTPUT="$$reader_work/export" NETWORK_REV=HEAD
 	mkdir "$$reader_root"
 	git -C "$$LAB/Cathedral" archive HEAD | tar -xC "$$reader_root"
-	for package in libraries/network applications/network-reader; do
+	for package in libraries/network "applications/$$application"; do
 	    destination="$$reader_root/source/distribution/$$package"
 	    test "$$(realpath -m "$$destination")" = "$$destination"
 	    test ! -e "$$destination" && test ! -L "$$destination" || exit 1
@@ -33,7 +35,15 @@ define build_reader
 	    for cmd in source-layout check-boundary; do
 	        timeout 300 "$$harness" "--$$cmd" "$$PWD" "$$OMEGA_BIN" linux_x86_64 "$$OMEGA_LIBRARY_ROOT" </dev/null
 	    done
-	    timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/reader-tests "source/$$reader/asset/build.omg" </dev/null
+	    checks="source/$$reader/asset"
+	    cp "$$reader_work/export/network.sha256" "$$reader_work/distribution.sha256"
+	    if test "$(CHAT)" = 1; then
+	        checks=source/distribution/libraries/network/integrations/cathedral/chat
+	        sha256sum source/distribution/applications/chat/app/*.omg >>"$$reader_work/distribution.sha256"
+	        LC_ALL=C sort -o "$$reader_work/distribution.sha256" -k2 "$$reader_work/distribution.sha256"
+	        timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/model-tests source/distribution/applications/chat/app/build.omg </dev/null
+	    fi
+	    timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/reader-tests "$$checks/build.omg" </dev/null
 	    timeout 30 "$$packager" deps "$$PWD/source" "$$PWD/source/$$reader" </dev/null >"$$reader_work/inputs.tsv"
 	    # Check every exported file is in the component receipt's input list.
 	    # Refuse physical drivers and any accidental inclusion of the lab.
@@ -42,7 +52,7 @@ define build_reader
 	            print $$3 "  " substr($$2,length(prefix)+1)
 	        }
 	        $$1=="ROOT" && (index($$2,prefix "source/platform/drivers/")==1 || index($$2,prefix "source/distribution/lab/")==1) { exit 1 }
-	    ' "$$reader_work/inputs.tsv" | LC_ALL=C sort -k2 | cmp - "$$reader_work/export/network.sha256"
+	    ' "$$reader_work/inputs.tsv" | LC_ALL=C sort -k2 | cmp - "$$reader_work/distribution.sha256"
 	    timeout 300 "$$builder" build-user-root-options "$$PWD" "$$OMEGA_BIN" linux_x86_64 \
 	        "$$PWD/source/$$reader" "$$LLVM_BIN/clang" "$$LLVM_BIN/ld.lld" \
 	        "$$packager" "$$extractor" "$$manifest" "$$linker" "$$OMEGA_LIBRARY_ROOT" </dev/null
@@ -74,12 +84,24 @@ package-reader:
 # from the compiler and library used for ordinary Network builds.
 export GUEST_OMEGA
 export CATHEDRAL
-.PHONY: verify-reader
-verify-reader:
+.PHONY: verify-reader verify-chat
+verify-reader verify-chat:
 	@export LC_ALL=C
 	test "$$(id -u)" != 0
 	test -c /dev/net/tun
-	for tool in git ip unshare timeout objdump tshark "$${DNSMASQ:-dnsmasq}" "$${NGINX_BIN:-nginx}"; do
+	case "$@" in
+	    verify-chat)
+	        profile=(GUEST=streams DATAGRAM=1 CHAT=1)
+	        cathedral_rev=6fc011b44ab36de69e11712d486684b43dc1a948
+	        peers=()
+	        ;;
+	    verify-reader)
+	        profile=(GUEST=resources SEPARATE_READER=1)
+	        cathedral_rev=7298e36820cf19183926083de30a79b0edeaab95
+	        peers=("$${NGINX_BIN:-nginx}")
+	        ;;
+	esac
+	for tool in git ip unshare timeout objdump tshark "$${DNSMASQ:-dnsmasq}" "$${peers[@]}"; do
 	    command -v "$$tool" >/dev/null
 	done
 	for path in "$$QEMU" "$$OVMF" "$$LLVM_BIN" "$$GUEST_OMEGA"; do
@@ -92,7 +114,6 @@ verify-reader:
 	export OMEGA_BIN="$$GUEST_OMEGA/target/release/omega" OMEGA_LIBRARY_ROOT="$$GUEST_OMEGA/source/library"
 	test -x "$$OMEGA_BIN" && test -d "$$OMEGA_LIBRARY_ROOT"
 	export PATH="$$(dirname "$$OMEGA_BIN"):$$PATH"
-	cathedral_rev=7298e36820cf19183926083de30a79b0edeaab95
 	git -C "$$CATHEDRAL" cat-file -e "$$cathedral_rev^{commit}"
 	network_changes=$$(git status --porcelain --untracked-files=normal)
 	test -z "$$network_changes"
@@ -110,5 +131,5 @@ verify-reader:
 	cd "$$NETWORK"
 	timeout 360 "$$OMEGA_BIN" build --build-dir build/inspect tools/inspect/build.omg </dev/null
 	for family in 4 6; do
-	    timeout 2400 $(MAKE) --no-print-directory -f examples/cathedral/Makefile tap GUEST=resources SEPARATE_READER=1 IP_VERSION="$$family" 2>&1 | tee "$$LAB/reader-$$family.log"
+	    timeout 2400 $(MAKE) --no-print-directory -f examples/cathedral/Makefile tap "$${profile[@]}" IP_VERSION="$$family" 2>&1 | tee "$$LAB/reader-$$family.log"
 	done

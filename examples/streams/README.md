@@ -14,7 +14,9 @@ For a connected UDP socket with whole messages and deferred receives,
 see the [datagram example](datagrams/). One application resolves two
 addresses while another has an unread, empty datagram. The
 [SNTP worker](sntp/) checks a clock reply and refuses a leap alarm
-while the resolver keeps its own channel.
+while the resolver keeps its own channel. The [Chat application](chat/)
+edits a refused draft and rejects malformed datagrams on two private
+channels.
 
 For a real application protocol, the [MQTT 5 guest](mqtt/) completes
 crossed QoS 2 exchanges while another subscription fills a receive
