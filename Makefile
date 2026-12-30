@@ -9,6 +9,7 @@ PACKAGES += stack/reassembly
 PACKAGES += protocols/ndp stack/neighbor
 PACKAGES += analysis/conversations
 PACKAGES += stack/routing
+PACKAGES += protocols/url
 INTEGRATION = integrations/cathedral tests/replay
 CHECKS = $(addprefix check-,$(PACKAGES) $(INTEGRATION))
 .PHONY: test integration verify inspect loopback bench format-check $(CHECKS)
@@ -62,3 +63,8 @@ source-check:
 	@set -e; for package in $(PACKAGES) $(INTEGRATION) examples/loopback examples/http benchmarks/packet; do \
 		timeout 120 $(OMEGA) --check --verify $$package/build.omg </dev/null; \
 	done
+
+.PHONY: idna
+idna:
+	$(RUN) --build-dir build/idna tests/idna/build.omg </dev/null
+	timeout 10 build/idna/idna </dev/null
