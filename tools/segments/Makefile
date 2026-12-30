@@ -76,6 +76,10 @@ TSHARK ?= tshark
 merge-check: build
 	(ulimit -s 6144; $(S) merge $(MIXED)) >$(D)/mixed.pcapng 2>$(D)/mixed.log
 	jq -es 'length==10 and .[8]=={"kind":"interface","output":8,"input":3,"section":1,"interface":0} and .[9].inputs==4 and .[9].packets==17' $(D)/mixed.log
+	# Normalized recording is stable when read again, including late IDBs.
+	$(S) merge $(D)/mixed.pcapng >$(D)/again.pcapng 2>$(D)/again.log
+	cmp $(D)/mixed.pcapng $(D)/again.pcapng
+	jq -es 'length==10 and all(.[:9][]; .input==1 and .section==0 and .output==.interface) and .[9].inputs==1 and .[9].packets==17' $(D)/again.log
 	rc=0; $(S) merge tools/inspect/fixtures/section-selection.pcapng >$(D)/untimed 2>/dev/null || rc=$$?; test $$rc = 8; test ! -s $(D)/untimed
 	rc=0; $(S) merge tools/inspect/fixtures/fragments.pcapng >$(D)/unsorted.pcapng 2>$(D)/unsorted.log || rc=$$?; test $$rc = 9
 	tail -1 $(D)/unsorted.log | jq -e '.packets==7'
