@@ -26,7 +26,7 @@ DHCPv4. These selections carry no authority or guarantee of intent.
 | 1–4 | MAC addresses, EtherType and VLAN TCI occurrences |
 | 10–17 | IPv4 addresses, length, TTL, protocol, checksum and byte fragment offset |
 | 20–24 | UDP ports, length and checksum |
-| 30–38 | DNS header, first question, first answer header and IN A value |
+| 30–38 | DNS header, first question, repeated answer types, TTLs and IN A values |
 | 40–49 | IPv6 address halves in network order, payload length, hop limit, flow label, each Next Header byte and fragment metadata |
 | 50–56 | ARP hardware and protocol types, operation and both address pairs |
 | 60–67 | ICMPv4 or ICMPv6 type, code, checksum, echo fields, error detail and MTU |
@@ -40,6 +40,9 @@ DHCPv4. These selections carry no authority or guarantee of intent.
 | 140–143 | IPv6 traffic class, DSCP, ECN and Fragment header M bit |
 | 144–148 | IPv6 Hop-by-Hop, Destination Options and Routing header lengths, routing type and segments left |
 | 149–151 | Authentication Header payload length code, SPI and sequence number |
+| 160–166 | DNS response, authoritative, truncated, recursion desired and available, authenticated and checking disabled flag bits |
+| 167–170 | DNS opcode, base reply code, authority and additional section counts |
+| 171–174 | DNS answer classes, data lengths and IN AAAA network-order high and low halves |
 
 Use `field(@report, id, occurrence)` for a stable ID and zero-based occurrence.
 An absent field returns ID zero. Positions in the field array can change
@@ -98,7 +101,7 @@ Ethernet and VLAN inherit the original frame size from their respective
 starting positions. IP and UDP lengths exclude link padding. IPv6 extensions
 nest in Next Header order, each enclosing the subsequent payload. TCP and
 ICMP inherit their IP payload length. DNS and DHCP inherit the UDP payload
-length. The first decoded DNS question and answer are sibling ranges under
+length. The first decoded DNS question and each answer are sibling ranges under
 DNS. A DNS answer's header ends at the start of its RDATA. The tree covers
 the existing decoder profile and leaves opaque payloads uninterpreted.
 
@@ -135,3 +138,21 @@ no negotiated connection state. A zero timestamp echo remains observable.
 
 Use `MAX_FIELDS` when iterating packet observations. A field budget overrun
 sets `overflow` and produces `LIMIT` with the earlier fields retained.
+
+## DNS answers
+
+Inspect the first question and up to eight answers in wire order. More
+than one question leaves the first visible and stops with `UNSUPPORTED`.
+Budget checks can stop earlier with `LIMIT` before an answer would exceed
+the field or layer budget. Each complete answer has type, class, raw TTL
+and RDATA length. For IN A and AAAA the address follows. Other types
+retain their metadata, including compressed owner spans in the tree.
+An IN A or AAAA with an incorrect complete RDATA length has status
+`INVALID` and no address fields. A short record retains earlier answers.
+Use tree field ranges to associate addresses with the same answer's TTL.
+
+The authoritative, recursion available, authenticated and reply code
+fields are specific to responses. The raw flags word is always available
+on a complete header. The AD flag is a wire observation and carries no
+validation. Only the four-bit base reply code is decoded. Authority and
+additional sections contribute header counts only.

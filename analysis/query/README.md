@@ -87,3 +87,20 @@ For example, `tcp.flags.syn=true && tcp.flags.ack=false && tcp.flags & 0xc0`
 selects an opening SYN with ECE or CWR set. To require both flags, compare
 each named bit. These extensions belong to the display compiler. The
 single predicate API retains its decimal-only grammar.
+
+## DNS selection
+
+Compare the first complete DNS question with `dns.qname=Example.test`
+or select a zone and its descendants with `dns.qname_suffix=test`.
+Both accept `=`, `==` and `!=`. A bare `dns.qname` checks for the
+question. Missing names fail both equality and inequality. Literals use
+the [hostname profile](../../protocols/dns/README.md) without a trailing
+dot. Up to four such comparisons fit in one expression. Matching ignores
+ASCII case and respects label boundaries, including when a captured
+label contains a literal dot. No names are resolved or exported by a
+predicate.
+
+`dns.answer.aaaa=2001:db8::/32` combines high and low address fields
+from the same answer. DNS flags accept `true` and `false`. A conjunction
+such as `dns.answer.type=28 && dns.answer.ttl<60` can match different
+records in one packet. Inspect the tree to associate values by answer.
