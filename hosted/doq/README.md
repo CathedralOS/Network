@@ -20,6 +20,11 @@ Call `resolve(grant, source, endpoint, server, ca, name, kind, timeout_ms)`.
   `A` or `AAAA`, and a 1–300000 ms budget. All questions share one
   monotonic deadline. A synchronous provider call can overrun it.
 
+The PEM file **extends** the roots loaded by quiche. This arrangement
+cannot restrict trust to that file alone. The [HTTP/3 example](../../tests/doq/site.omg)
+uses a separate CA file for the site and checks failure with the resolver
+file when the site uses a private root.
+
 Read `answer` only on `outcome == OK`. Check its
 [status](../../protocols/dns/wire.omg) for `OK`, `NO_DATA` or `NXDOMAIN`.
 Each address still needs separate application approval before contact.
@@ -72,5 +77,5 @@ namespace with quiche 0.30.2, Knot 3.4.6, kdig, OpenSSL, ngtcp2's
 two local zones. A cross-zone CNAME requires two streams on one socket.
 The HTTP/3 peer rejects the ALPN offer. The test also changes the
 certificate name and root, leaves a port silent, exercises positive and
-negative cache hits and revokes a grant. The trace checks all eighteen sockets
-close and confines datagrams to the three approved loopback ports.
+negative cache hits and revokes a grant. The trace checks all 26 sockets
+close and confines datagrams to the four approved loopback ports.

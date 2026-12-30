@@ -384,3 +384,25 @@ Brotli and deflate on the same connection, independent input/output
 limit failures, trailing, truncated and duplicate codings. A lower-level
 exchange verifies that ordinary HTTP/3 clients send no new negotiation
 field.
+
+## Confirm the granted address over QUIC
+
+Use [confirmed.visit](confirmed.omg) to require both an HTTPS record
+offering `h3` for the original origin and an A or AAAA record matching
+the granted destination. [The peer test](../../tests/doq/site.omg)
+shows separate resolver and site grants. Supply exactly one resource.
+Both PEM files extend the provider roots. Neither file pins a single CA.
+
+The browser checks the URL and numeric grant before disclosing the name
+to [DNS over QUIC](../doq/). After confirmation it selects cookies
+under the current policy. The GET budget is capped by both the remaining
+request time and the shorter DNS lifetime. An address hint, a different
+port, a missing binding or a mismatching address stops before site contact.
+No alternate port or fallback is attempted. Inspect `page.outcome` first.
+The separate `resolution` records what happened before the site exchange.
+
+Run `make -f tests/doq/Makefile trace` for the Knot and ngtcp2 test on
+isolated loopback. Both valid GETs and one wrong site trust bundle reach
+the site port. A wrong site name avoids DNS entirely. An incompatible
+protocol stops after the HTTPS lookup. This profile trusts the resolver.
+Use [validated navigation](../validated_navigation/) for local DNSSEC.
