@@ -54,6 +54,7 @@ define check_gateway
 	        esac
 	    fi
 	    grep -aqF 'Network application rejected HTTP 502 with empty body' "$$mode.log"
+	    grep -aqF 'Network provider exited cleanly after rejected response' "$$mode.log"
 	    grep -aqF 'Cathedral kernel: initial program stopped: Returned(10)' "$$mode.log"
 	    if grep -aqF 'verified 8192' "$$mode.log"; then exit 1; fi
 	fi
