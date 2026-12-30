@@ -5,6 +5,12 @@ This Linux x86-64 adapter connects the [encrypted DNS resolver](../doh/),
 parser](../../protocols/http/). Use it for a single request when policy
 also restricts the actual addresses the service may contact.
 
+Start at [fetch.omg](fetch.omg) for the public grant checks and dialer.
+[tls.omg](tls.omg) drives the winning connection through private
+[OpenSSL bindings](provider.omg). [message.omg](message.omg) prepares
+the request and publishes the bounded response. [model.omg](model.omg)
+defines results, options and the shared clock.
+
 ## Authorization
 
 See [the application](../../tests/routed_https/main.omg) and

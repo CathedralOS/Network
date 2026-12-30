@@ -1,0 +1,122 @@
+// Build one origin-form GET. Only publish a complete, bounded identity response.
+use {omega}/language/core/collections/slice.omg;
+use {network_url}/target.omg as url;
+use {network_http}/wire.omg as http;
+use {network_http}/syntax.omg;
+use model.omg;
+
+data Exchange {
+    plaintext: [u8; 16384];
+    request: [u8; 4608];
+    size: u64;
+    parser: |http|::Stream;
+    used: u64;
+    response: [u8; 81920];
+}
+
+machine append(
+    exchange: @mutable Exchange,
+    bytes: @[u8]
+) -> bool8 {
+    let copied: bool8 = |slice|::copy_bytes_range(bytes, @mutable exchange.request[..], 0, exchange.size, bytes.length);
+    exchange.size = exchange.size +| bytes.length;
+    copied
+}
+
+machine prepare(
+    exchange: @mutable Exchange,
+    target_url: @|url|::Target
+) -> bool8 {
+    let path_length: u64 = target_url.path_length;
+    let authority_length: u64 = target_url.authority_length;
+    let valid: bool8 = path_length <= 4096 && authority_length <= 259 && append(exchange, "GET ") && append(exchange, @target_url.path[..path_length])
+        && append(exchange, " HTTP/1.1\r\nHost: ") && append(exchange, @target_url.authority[..authority_length]) && append(
+        exchange,
+        "\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    );
+    valid
+}
+
+machine parse(
+    exchange: @mutable Exchange,
+    n: u64,
+    eof: bool8
+) -> u8 {
+    let copied: bool8 = |slice|::copy_bytes_range(@exchange.plaintext[..], @mutable exchange.response[..], 0, exchange.used, n);
+    let total: u64 = exchange.used +| n;
+    exchange.used = total;
+    let status: u8 = match copied && total <= 81920 {
+        true -> |http|::feed(@mutable exchange.parser, @exchange.response[..total], eof),
+        false -> |http|::LIMIT
+    };
+    let message: @|http|::Message = @exchange.parser.message;
+    transition {
+        status == |http|::SHORT && !eof -> |model|::AGAIN,
+        status == |http|::LIMIT -> |model|::LIMIT,
+        status != |http|::OK || message.consumed != total || !message.is_response || message.status_code < 200 || message.tunnel -> |model|::HTTP_FAILED,
+        _ -> |model|::OK
+    }
+}
+
+machine finish(
+    exchange: @Exchange,
+    response: @mutable |model|::Response,
+    body: @mutable [u8]
+) -> u8 {
+    let message: @|http|::Message = @exchange.parser.message;
+    response.status = message.status_code;
+    let result: u8 = match {
+        message.body_length > 65536 || message.body_length > body.length -> |model|::LIMIT,
+        message.count > 64 || message.parts > 64 || !identity(exchange, 0) -> |model|::HTTP_FAILED,
+        !copy_body(exchange, body, 0, 0) -> |model|::HTTP_FAILED,
+        _ -> {
+            response.length = message.body_length;
+            |model|::OK
+        }
+    };
+    result
+}
+
+// No automatic content decoding or trailer-based policy in this profile.
+machine identity(
+    exchange: @Exchange,
+    index: u64
+) -> bool8
+    requires index <= 64
+    terminates by 64u64 - index
+{
+    let valid: bool8 = match index < 64 {
+        false -> false,
+        true -> {
+            let key: |syntax|::Span = exchange.parser.message.fields[index].name;
+            !|syntax|::same(@exchange.response[..], key.offset, key.offset +| key.length, "content-encoding", true)
+        }
+    };
+    transition {
+        index >= exchange.parser.message.count -> true,
+        index >= 64 || !valid -> false,
+        _ -> identity(exchange, index + 1)
+    }
+}
+
+machine copy_body(
+    exchange: @Exchange,
+    body: @mutable [u8],
+    index: u64,
+    at: u64
+) -> bool8
+    requires index <= 64
+    terminates by 64u64 - index
+{
+    let message: @|http|::Message = @exchange.parser.message;
+    let n: u64 = match index < 64 {
+        true -> message.body[index].length,
+        false -> 0
+    };
+    let copied: bool8 = index < message.parts && index < 64 && |slice|::copy_bytes_range(@exchange.response[..], body, message.body[index].offset, at, n);
+    transition {
+        index >= message.parts -> at == message.body_length,
+        index >= 64 || !copied -> false,
+        _ -> copy_body(exchange, body, index + 1, at +| n)
+    }
+}
