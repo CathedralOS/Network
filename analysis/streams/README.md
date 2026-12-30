@@ -216,3 +216,18 @@ error or reset. Initial headers and complete chunked messages have a
 32768-byte budget. Fixed-length and close-delimited bodies use byte
 counters after framing and follow the 1 MiB HTTP codec limit. Only
 a contiguous FIN terminates a close-delimited body.
+
+## Explicit string sampling
+
+`timeline.next_selected` and `web.next_selected` take an extra mutable
+slice of [Sample](selected.omg) after the scratch pool. Supply one entry
+to obtain the current event's client SNI or request Host, and request
+path when available. The byte lengths reset on every call. Read only
+the reported prefixes. The buffers may contain sensitive data and are
+not scrubbed after use.
+
+The HTTP path comes from origin-form or absolute HTTP(S) targets with
+a slash. CONNECT and asterisk targets have no path. No query, fragment
+or authority bytes are copied into the path. This extraction does not
+validate or normalize URLs. Host is the trimmed request field, including
+any explicit port.
