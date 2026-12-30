@@ -1,0 +1,135 @@
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+use {network_http}/wire.omg as http;
+
+// Each nonblocking transfer waits for one descriptor. The attempt budget also
+// bounds retries if readiness changed between the poll and the system call.
+public machine ready(
+    socket: @|net|::SocketHandle,
+    writing: bool8
+) -> bool8
+    blocks?
+    reaches |auth|::Network
+{
+    mutable slots: [|poll|::Slot; 1];
+    let watched: bool8 = |poll|::Readiness::watch(@mutable slots[..], 0, socket, !writing, writing);
+    let active: bool8 = match watched {
+        true ->
+            match blocks? |poll|::Readiness::wait(@mutable slots[..], 100) {
+                |net|::TransferOutcome::Ok { count } -> count == 1,
+                _ -> false
+            },
+        false -> false
+    };
+    let flags: |poll|::Events = |poll|::Readiness::events(@slots[..], 0);
+    active && !flags.failed && ((writing && flags.writable) || (!writing && (flags.readable || flags.closed)))
+}
+
+machine retry(
+    kind: |net|::NetworkErrorKind
+) -> bool8 {
+    (kind in |net|::NetworkErrorKind::WouldBlock) || (kind in |net|::NetworkErrorKind::Interrupted)
+}
+
+public machine send(
+    flow: @|net|::ConnectedFlow,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkSend
+{
+    blocks? transmit(flow, bytes, 0, 128)
+}
+
+machine transmit(
+    flow: @|net|::ConnectedFlow,
+    bytes: @[u8],
+    pos: u64,
+    budget: u64
+) -> bool8
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkSend
+    terminates by budget
+{
+    let end: u64 = match bytes.length -| pos > 11 {
+        true -> pos +| 11,
+        false -> bytes.length
+    };
+    let ok: bool8 = match {
+        pos == bytes.length -> true,
+        budget == 0 || pos >= end || end > bytes.length -> false,
+        !(blocks? ready(@flow.socket, true)) -> false,
+        _ ->
+            match blocks? |net|::NetworkService::send_flow(flow, @bytes[pos..end]) {
+                |net|::TransferOutcome::Ok { count } ->
+                    match count > 0 && count <= end - pos {
+                        true -> blocks? transmit(flow, bytes, pos + count, budget - 1),
+                        false -> false
+                    },
+                |net|::TransferOutcome::Error { kind } ->
+                    match retry(kind) {
+                        true -> blocks? transmit(flow, bytes, pos, budget - 1),
+                        false -> false
+                    }
+            }
+    };
+    ok
+}
+
+public data Input {
+    bytes: [u8; 256];
+    parser: |http|::Stream;
+}
+
+public machine receive(
+    flow: @|net|::ConnectedFlow,
+    input: @mutable Input
+) -> bool8
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkReceive
+{
+    blocks? read_prefix(flow, input, 0, 128)
+}
+
+machine read_prefix(
+    flow: @|net|::ConnectedFlow,
+    input: @mutable Input,
+    pos: u64,
+    budget: u64
+) -> bool8
+    blocks?
+    reaches |auth|::Network + |auth|::NetworkReceive
+    terminates by budget
+{
+    let end: u64 = match pos < 249 {
+        true -> pos + 7,
+        false -> 256
+    };
+    let ok: bool8 = match {
+        budget == 0 || pos >= end || end > 256 -> false,
+        !(blocks? ready(@flow.socket, false)) -> false,
+        _ ->
+            match blocks? |net|::NetworkService::receive_flow(flow, @mutable input.bytes[pos..end], end - pos) {
+                |net|::TransferOutcome::Error { kind } ->
+                    match retry(kind) {
+                        true -> blocks? read_prefix(flow, input, pos, budget - 1),
+                        false -> false
+                    },
+                |net|::TransferOutcome::Ok { count } ->
+                    match count <= end - pos {
+                        false -> false,
+                        true -> {
+                            let used: u64 = pos + count;
+                            let status: u8 = |http|::feed(@mutable input.parser, @input.bytes[..used], count == 0);
+                            match {
+                                status == |http|::OK -> used == input.parser.message.consumed,
+                                status == |http|::SHORT && count > 0 -> blocks? read_prefix(flow, input, used, budget - 1),
+                                _ -> false
+                            }
+                        }
+                    }
+            }
+    };
+    ok
+}
