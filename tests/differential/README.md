@@ -294,6 +294,12 @@ An editcap prefix ending at that first event exercises an open stream.
 Check data predicates and explicit text columns against the known
 multiline event and ensure no unterminated value escapes.
 
+[Mixed service replay](timeline-sse.mk) checks those events alongside
+MQTT topics and HTTP request paths. Both `live` targets also check
+timeline selection and escaped output against their freshly recorded
+NGINX traffic. Run `make -f tests/differential/Makefile timeline-sse`
+for the offline comparisons.
+
 The [second recording](sse-data.pcap.gz) carries a malformed UTF-8 byte,
 an inherited ID, a multiline 8192-byte event and an empty event. Compare
 TShark's HTTP object with the generated file and the completing TCP

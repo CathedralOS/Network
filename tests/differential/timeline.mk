@@ -83,3 +83,4 @@ include tests/differential/service-intervals.mk
 include tests/differential/timeline-tunnels.mk
 include tests/differential/timeline-filters.mk
 include tests/differential/timeline-table.mk
+include tests/differential/timeline-sse.mk

@@ -7,6 +7,12 @@ Trace several services in a single pass. List up to eight explicit
 Lines in capture order and a final `timeline_summary` row. It can read
 a pipe. It never contacts a service or opens a network interface.
 
+- [Trace a guest](#follow-one-guest-workload) and [choose bindings](#choose-bindings)
+- [Filter applications](#filter-application-events) and [export TSV](#export-a-table-of-matching-events)
+- [Trace EventSource](#trace-server-sent-events) or [follow tunnels](#distinguish-tunnels-and-messages)
+- [Count each service](#count-packets-and-events-by-service) or [compare intervals](#count-services-on-a-shared-clock)
+- [Check completeness](#interpret-ordering-and-limits)
+
 ## Follow one guest workload
 
 The [IPv4 guest](../../../examples/resources/dns/) receives a truncated
@@ -48,6 +54,7 @@ clock or address alone cannot link independent connections. Use the
 | `quic` | UDP | [Long headers](quic.md), including coalesced headers |
 | `mqtt` | TCP | [MQTT 3.1.1](events.md#query-mqtt-311-across-conversations) controls and reply links |
 | `mqtt5` | TCP | [MQTT 5](events.md#query-mqtt-5) controls, property metadata and reply links |
+| `sse` | TCP | [Server-sent events](events.md#query-server-sent-events) and stream outcomes |
 | `proxy` | TCP | [CONNECT responses and cleartext TLS metadata](events.md#query-connect-and-tls) |
 | `websocket` | TCP | [Frames after a successful HTTP/1.1 Upgrade](events.md#query-websocket-frames-across-conversations) |
 | `websocket2` | TCP | [Extended CONNECT lifecycle and frames by HTTP/2 stream](websocket2.md) |
@@ -150,6 +157,29 @@ those bytes come from the delivery frame.
 
 TSV replaces the JSON rows and summary. Check the exit status even
 after receiving rows. Use `--stats` and `--interval` separately.
+
+## Trace server-sent events
+
+Choose `sse` for a cleartext HTTP/1.1 EventSource service. A blank line
+dispatches each event while the response can still be open. Use `web`
+on a separate port for ordinary HTTP requests and replies. A binding
+assigns a single profile to the TCP port.
+
+```sh
+make -f tests/differential/Makefile timeline-sse
+build/inspect/inspect build/differential/timeline/event-streams \
+  --timeline sse:18181,mqtt:19883,web:38080 \
+  --tsv sse.event,sse.id,sse.data_length,mqtt.topic,web.request.path \
+  --where 'sse.number || mqtt.topic || web.request.path'
+```
+
+This [replay](../../../tests/differential/timeline-sse.mk) includes six
+events in five delivery frames. The last two share packet 85 and the
+same event ID. The last event has zero data bytes. Use `sse.number`
+to include it or `sse.data` for nonempty data. The summary separates
+`sse_ended`, terminal HTTP 204 replies (`sse_stop_204`) and
+`sse_discarded_tails`. A response ending before a blank line can
+contribute a discarded tail without dispatching another event.
 
 ## Distinguish tunnels and messages
 
@@ -291,12 +321,12 @@ Pressure returns exit 4 with `exhausted=1` in the summary when available.
 Earlier rows can already have reached stdout. Check the exit code
 and the terminal counts before relying on completeness.
 
-A Linux x86-64 build reserved about 98 MiB of address space while
-waiting for a pipe. GNU time measured 3,380 KiB peak resident memory
-on the six-service capture, 3,124 KiB on the
+A Linux x86-64 build reserved about 99 MiB of address space while
+waiting for a pipe. GNU time measured 3,344 KiB peak resident memory
+on the six-service capture, 3,216 KiB on the
 [combined tunnel captures](../../../tests/differential/timeline-tunnels.mk)
-and 21,172 KiB on the 4,097-flow test.
+and 21,264 KiB on the 4,097-flow test.
 These are single runs. More active decoders can touch more pages.
 
-Run `make -f tests/differential/Makefile service-statistics service-intervals timeline-tunnels` for the
+Run `make -f tests/differential/Makefile service-statistics timeline-table timeline-sse` for the
 [guest and peer comparisons](../../../tests/differential/timeline.mk).

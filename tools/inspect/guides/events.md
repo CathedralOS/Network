@@ -348,7 +348,8 @@ and an informational status. Traffic is never decrypted.
 
 ## Query server-sent events
 
-Use `--decode sse PORT` on a cleartext EventSource capture. It reports
+Use `--decode sse PORT` on a cleartext EventSource capture or include
+`sse:PORT` in a [service timeline](timeline.md#trace-server-sent-events). It reports
 each event at the packet containing its blank line. This works while the
 HTTP response is still open. Try the [nginx fixture](../../../tests/differential/sse-peer.pcap.gz)
 to see which events share a retry hint, then explicitly export their
