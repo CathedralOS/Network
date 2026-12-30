@@ -1,0 +1,154 @@
+// One validating query with a fresh, isolated libunbound context.
+use {system}/time/time_host.omg as clock;
+use {omega}/language/core/memory/unsafe.omg as trust;
+use {omega}/language/core/authority/network_authority.omg as auth;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/collections/slice.omg;
+use {network_dns}/wire.omg as dns;
+use {network_racing}/race.omg;
+use provider.omg;
+use policy.omg;
+use result.omg as reply;
+
+public data Result = |reply|::Result;
+public const SECURE: u8 = |reply|::SECURE;
+public const REFUSED: u8 = |reply|::REFUSED;
+public const SETUP: u8 = |reply|::SETUP;
+public const FAILED: u8 = |reply|::FAILED;
+public const TIMEOUT: u8 = |reply|::TIMEOUT;
+public const BOGUS: u8 = |reply|::BOGUS;
+public const INSECURE: u8 = |reply|::INSECURE;
+public const LIMIT: u8 = |reply|::LIMIT;
+
+public machine resolve(
+    grant: @[u8],
+    endpoint: |race|::Candidate,
+    identity: @[u8],
+    ca: @[u8],
+    anchor: @[u8],
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    reaches |trust|::ForeignCodeExecution + |files|::FilesystemContentRead + |clock|::TimeHost + |auth|::Network + |auth|::NetworkResolveName + |auth|::NetworkInitiateContact + |auth|::NetworkSend + |auth|::NetworkReceive
+    blocks?
+    terminates?
+{
+    let start: u64 = now();
+    let deadline: u64 = start +| (timeout_ms as u64);
+    let valid: bool8 = start < deadline && timeout_ms <= 300000 && (kind == |dns|::A || kind == |dns|::AAAA) && endpoint.scope == 0 && |race|::valid(@endpoint)
+        && |policy|::name(identity) && |slice|::bytes_equal(grant, identity) && |policy|::name(name) && |policy|::file(ca) && |policy|::file(anchor);
+    let r: Result = match valid {
+        false -> Result { outcome: REFUSED, .. },
+        true -> {
+            let ctx: u64 = |provider|::Native::create();
+            match ctx == 0 {
+                true -> Result { outcome: SETUP, .. },
+                false -> {
+                    let answer: Result = match |policy|::configure(ctx, @endpoint, identity, ca, anchor) {
+                        true -> blocks? query(ctx, name, kind, deadline),
+                        false -> Result { outcome: SETUP, .. }
+                    };
+                    |provider|::Native::dispose(ctx);
+                    answer
+                }
+            }
+        }
+    };
+    let timed: bool8 = valid && now() >= deadline;
+    transition timed {
+        true -> Result { outcome: TIMEOUT, .. },
+        false -> r
+    }
+}
+
+machine now(
+) -> u64 {
+    let t: u64 = |clock|::TimeHost::monotonic_ticks();
+    let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
+    transition rate > 0 {
+        true -> (t / rate) *| 1000 +| (((t % rate) *| 1000) / rate),
+        false -> 0xffffffffffffffff
+    }
+}
+
+machine query(
+    ctx: u64,
+    name: @[u8],
+    kind: u16,
+    deadline: u64
+) -> Result
+    blocks?
+    terminates?
+{
+    let queue: u64 = |provider|::Native::queue();
+    mutable token: [i32; 1];
+    mutable question: [u8; 256];
+    let r: Result = match {
+        queue == 0 -> Result { outcome: SETUP, .. },
+        !|slice|::copy_bytes_range(name, @mutable question[..], 0, 0, name.length) -> Result { outcome: REFUSED, .. },
+        now() >= deadline -> Result { outcome: TIMEOUT, .. },
+        |provider|::Native::start::<|provider|::Handler::ready>(ctx, @question, kind as i32, 1, queue, @mutable token) != 0 -> Result { outcome: FAILED, .. },
+        _ -> {
+            let fd: i32 = |provider|::Native::descriptor(ctx);
+            let status: u8 = blocks? wait(ctx, fd, deadline);
+            let ptr: u64 = |provider|::Native::pop(queue);
+            match {
+                ptr == 0 -> {
+                    _ = |provider|::Native::cancel(ctx, token[0]);
+                    Result {
+                        outcome: match status == TIMEOUT {
+                            true -> TIMEOUT,
+                            false -> FAILED
+                        },
+                        ..
+                    }
+                },
+                ptr == 1 -> Result { outcome: FAILED, .. },
+                _ -> {
+                    let parsed: Result = match status == 0 {
+                        true -> |reply|::read(ptr, kind),
+                        false -> Result { outcome: status, .. }
+                    };
+                    |provider|::Native::release(ptr);
+                    parsed
+                }
+            }
+        }
+    };
+    match queue != 0 {
+        true -> {
+            |provider|::Native::close(queue);
+        },
+        false -> {}
+    };
+    r
+}
+
+// pollfd on little-endian Linux has a 32-bit fd and two 16-bit flags.
+// ub_process invokes the one callback synchronously on this thread.
+machine wait(
+    ctx: u64,
+    fd: i32,
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let ms: u64 = deadline -| now();
+    mutable entry: [i32; 2] = [fd, 1];
+    let status: u8 = match {
+        ms == 0 -> TIMEOUT,
+        ms > 300000 || fd < 0 -> FAILED,
+        _ -> {
+            let n: i32 = |provider|::Native::poll(@mutable entry, 1, ms as i32);
+            match {
+                n == 0 || now() >= deadline -> TIMEOUT,
+                n != 1 || (entry[1] & 65536) == 0 -> FAILED,
+                |provider|::Native::process(ctx) != 0 -> FAILED,
+                _ -> 0
+            }
+        }
+    };
+    status
+}

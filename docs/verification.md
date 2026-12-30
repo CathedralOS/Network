@@ -62,6 +62,9 @@ make -f tests/peers/Makefile
 These targets require extra native packages, disk or guest assets.
 Use trusted dependencies. Do not substitute a live public peer.
 
+- [DNSSEC](../hosted/dnssec/) uses libunbound8, ldnsutils, Unbound,
+  GLib and OpenSSL 3. Run `make -f tests/dnssec/Makefile trace` with
+  strace to check 29 socket lifetimes including validation failures.
 - [HTTP/3](../hosted/http3/) uses a pinned quiche build and independent
   ngtcp2 server. `make -f tests/http3/Makefile` includes a 100% loss path,
   expired certificates and concurrent streams on IPv4 and IPv6.
