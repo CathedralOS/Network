@@ -7,6 +7,8 @@ DNSMASQ ?= /usr/sbin/dnsmasq
 check: resolver
 	$(MAKE) idna psl
 	$(MAKE) -f tests/https/Makefile
+	$(MAKE) -f tests/navigation/Makefile
+	$(MAKE) -f tests/cors/Makefile
 	$(MAKE) -f tests/hsts/Makefile
 	$(MAKE) -f tests/websocket/Makefile
 	$(MAKE) -f tools/capture/Makefile check
