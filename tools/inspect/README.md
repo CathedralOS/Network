@@ -74,6 +74,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Read server-sent data in an open HTTP response | `--decode sse PORT --tsv sse.data` | [EventSource records](guides/events.md#query-server-sent-events) |
 | Match a proxy reply to the TLS records in its tunnel | `--decode proxy PORT` | [CONNECT and TLS](guides/events.md#query-connect-and-tls) |
 | List or export a visible TLS 1.2 server certificate | `--follow FIRST --tls --certificates` | [TLS server certificates](guides/applications.md#export-visible-server-certificates) |
+| Inspect pipelined Redis commands and replies | `--decode resp PORT` | [RESP2 structure](guides/resp.md) |
 | Trace MQTT 5 topic aliases and properties | `--decode mqtt5 PORT` | [MQTT 5](guides/events.md#query-mqtt-5) |
 | Save an MQTT payload or its topic | `--follow FIRST (--mqtt or --mqtt5) --messages` | [MQTT publications](guides/applications.md#export-mqtt-publications) |
 | Trace WebSockets across HTTP/2 tunnels | `--decode websocket2 PORT` | [Extended CONNECT](guides/websocket2.md) |
