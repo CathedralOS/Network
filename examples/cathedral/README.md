@@ -10,6 +10,7 @@ from **this checkout** without changing their implementations.
 | Event | First decision |
 | --- | --- |
 | Start the fixed request | [main.omg](main.omg) supplies the fixture name and HTTP bytes |
+| Reproduce DNS loss | [The loss lab](#drop-dns-replies) counts namespace drops, retries and socket release |
 | Consume a live stream | [EventSource guest](../events/) dispatches an event before EOF and resumes with the committed ID |
 | Start with a URL | [Optional Chromatic entry](../chromatic/) follows a redirect and scopes a cookie to the stylesheet |
 | Enter a guest task | [Shared service](service/entry.omg) checks the device grant and dispatches the role |
@@ -209,7 +210,7 @@ make -C "$NETWORK" -f examples/cathedral/Makefile smoke
 The target creates a unique directory under `$LAB` and prints its
 path before building. It exports the committed Cathedral tree and
 stages the local Network sources, including work in progress. It runs
-the format, source-layout and ABI checks, the adapter and socket
+the format, source-layout and ABI checks, the adapter, socket and DNS relay
 native/Psi tests and the user packaging tools. It checks the user
 ELF disassembly and creates a fresh bundle using the kernel from the
 earlier smoke test. Rebuild the kernel if you change Cathedral.
@@ -233,6 +234,38 @@ serial logs and per-peer logs in the printed directory under
 `build/network-guest/`. Each run keeps its own archive and build outputs.
 They can be discarded after review.
 
+### Drop DNS replies
+
+Run the same default guest with three extra boots. This needs Linux
+`iptables` with the statistic match and TShark. The recipe creates a
+fresh user and network namespace for each boot. Only there, it installs
+an input rule for UDP from 127.0.0.1 port 53 to loopback. The host
+namespace and system firewall remain unchanged. The rule disappears
+when the last process in the private namespace exits.
+
+```bash
+make -C "$NETWORK" -f examples/cathedral/Makefile smoke DNS_LOSS=1
+```
+
+| Boot | Dropped DNS replies | Queries | Answer seen by guest | HTTP | Return |
+| --- | ---: | ---: | --- | --- | ---: |
+| `recover` | 1 | 2 | 10.0.2.2 | All 8192 bytes verified | 0 |
+| `denied` | 1 | 2 | 10.0.2.9 | No TCP | 12 |
+| `silent` | 3 | 3 | None | No TCP | 13 |
+
+Compare `*-drops.log` from the private firewall with dnsmasq's request
+log and the [wire checks](loss.mk). Each dropped reply was sent by the
+peer but absent at the guest. The inspector exports the allowed body
+and checks the other captures for unexpected TCP. The serial log
+records each confirmed retry. Exhaustion requires a report after
+checking socket accounting, revocation and retired-handle denial.
+See [the provider policy](service/#one-dns-exchange) for timing.
+
+The same directory holds `build.txt` with source revisions, the ELF
+size and artifact hashes. Local edits can affect staging. Compare
+`staged.sha256` from the build with the actual staged files from the
+archive root. Neither file certifies a build's origin.
+
 ### Staging a guest separately
 
 For separate packaging work, the lower-level target
@@ -247,17 +280,45 @@ The clean 65172782 kernel passed the smoke harness with Omega
 e1b53fc4de4. W^X, timer wakes, Ring 3 system call and fault containment
 were reported. The guest used the resulting EFI image unchanged. The
 isolated application passed source layout with 1039 Omega package edges,
-the 120-entry ABI check for x86-64 and AArch64, 31 adapter tests and 12
-socket tests on native and Psi. The harness and boundary checker
+the 120-entry ABI check for x86-64 and AArch64, 31 adapter tests, 12
+socket tests and three DNS relay tests on native and Psi. The harness and boundary checker
 reported unreachable branches. The app build reported the two deliberate
 optimizer selections. The platform tree remained unchanged.
 
-With QEMU 10.0.13, LLVM 19, dnsmasq 2.91 and a 273776-byte x86-64
-ELF the three boots returned 0, 12 and 14 as expected. TShark verified
+With QEMU 10.0.13, LLVM 19, dnsmasq 2.91 and the 277872-byte x86-64
+ELF below, the first three boots returned 0, 12 and 14 as expected. TShark verified
 every IPv4, UDP and TCP checksum. The inspector extracted both response
 bodies byte-for-byte as in the saved fixtures. The refusal had no TCP
 traffic. Only this lab profile was tested, using a single emulated vCPU.
 The checked-in captures are the original 1cee10a8 fixtures.
+
+### DNS loss run
+
+[Network b8f735da](https://github.com/CathedralOS/Network/commit/b8f735da5b4e035977f681c5b6c007e3ca25ae38)
+ran with Cathedral `65172782ec4fe021eda8d824b36bb743a72b5d00`,
+Omega `e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2` and the host
+utilities from the [build procedure](#build-the-kernel). TShark 4.4.19
+recorded the following. Capture timestamps include emulator scheduling.
+The retry policy uses the guest clock.
+
+| Boot | Guest query records | Peer replies dropped | Return |
+| --- | --- | --- | ---: |
+| recover | 10, 11 | 1 packet, 75 bytes | 0 |
+| denied | 10, 11 | 1 packet, 75 bytes | 12 |
+| silent | 10, 11, 12 | 3 packets, 225 bytes | 13 |
+
+Every retry matched the original 31-byte UDP payload. Record 12 held
+the answer in the first two cases. The last guest sent three questions,
+reported socket release and exited without TCP. The baseline guest from
+[the previous service](https://github.com/CathedralOS/Network/commit/fe71eeca638876e6660cbe8ff6d0a1bb5ba0dbd1)
+sent no second question after losing its reply and returned 13
+without identifying the cause.
+
+| Artifact in this run | SHA-256 |
+| --- | --- |
+| `staged.sha256` | `691d3987b8777cb00e89c024c79b76ae4faa59c26103c4e36dd50b566b2e3154` |
+| `program.elf` | `a70d659811e70d78fa8e53faf45b6532ad6b240cdbfb52f53f61cbb3e326be0d` |
+| `BOOTX64.EFI` | `f4ce09040814a05dce062ded2341e39bbf2218300738a71a44acd6a26bf10ee0` |
 
 For the historical ten-file compatibility patch and its original
 1cee10a8 platform pin, see [the previous guest procedure](https://github.com/CathedralOS/Network/tree/3b52803fc47f615aab352f3a56a6037de2a61be7/examples/cathedral).

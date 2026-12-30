@@ -19,7 +19,7 @@ authenticated channel in [the launch profile](../bundle.env).
 
 | Event | First decision | Next owner |
 | --- | --- | --- |
-| An app resolves a name | [resolve](client.omg) opens a flow and sends a DNS query | [broker](broker.omg) checks the query before opening UDP |
+| An app resolves a name | [resolve](client.omg) opens a flow and sends a DNS query | [question](question.omg) checks the exact query before [pump](pump.omg) opens UDP |
 | An app requests bytes | [request](client.omg) requires the previous flow to be closed and a permitted DNS answer | [broker](broker.omg) validates the address and exact request, including path and authority |
 | A control or payload page arrives | [Cathedral IPC](https://github.com/CathedralOS/Cathedral/blob/65172782ec4fe021eda8d824b36bb743a72b5d00/source/platform/services/network/ipc/conversation.omg) checks the operation and binding | [broker](broker.omg) checks the grants and dispatches one socket operation |
 | An admitted socket progresses | [pump](pump.omg) checks readiness and accounts bytes | [interface](interface.omg) supplies the leased route and device |
@@ -49,3 +49,27 @@ channel and let the supervisor cancel the provider.
 The [clock](runtime.omg) converts guest ticks. The deadline covers the
 whole sequence. The [guest recipe](../README.md) describes the grants
 and the deliberate stale page and lost GET before each request.
+
+## One DNS exchange
+
+The client publishes one question on one authenticated flow. The provider
+checks the exact bytes for an A question for `omega.invalid`. It binds
+one UDP socket to the authorized peer. [The retry policy](question.omg)
+permits up to three transmissions of those same bytes on that socket.
+Each confirmed submission starts a wait of one, two or four seconds
+respectively. A still-queued request cannot trigger another write. A
+device error, lost grant, route expiry or guest deadline terminates the
+exchange. Never retry an uncertain device submission.
+
+The provider checks [the transaction](../../../clients/dns/client.omg)
+before delivering a page. A reply queued before the first submission
+cannot complete it. With a retry due, read any queued answer first. The
+terminal deadline wins ties. Eight ignored datagrams end the attempt.
+Discarded bytes still count toward the socket's read total. The client
+checks the delivered answer and address independently. This retry
+policy is specific to the fixed DNS request. [The generic datagram
+provider](../../../integrations/cathedral/exchange.omg) still submits once.
+
+[Pure checks](tests.omg) cover stale, mismatched, malformed and duplicate
+input, timer boundaries, retry exhaustion and input limits. [The loss
+lab](../README.md#drop-dns-replies) drops replies outside the guest.
