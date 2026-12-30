@@ -11,7 +11,7 @@ HTTP/3 select [browser policy](http3_browser/) or [QUIC requests](http3/).
 | Verify names locally | [DNSSEC](dnssec/) and [validated navigation](validated_navigation/) |
 | Restrict the destination | [Routed HTTPS](routed_https/) or [routed browser](routed_browser/) |
 | Publish or subscribe through a TLS broker | [MQTT 3.1.1](mqtt/) |
-| Deliver events or messages | [EventSource](eventsource/) or [secure WebSocket](wss/), [browser upgrade](wss_browser/) |
+| Deliver events or messages | [EventSource](eventsource/) or [secure WebSocket](wss/), [secure WebSocket over HTTP/2](wss2/), [browser upgrade](wss_browser/) |
 
 Check the chosen build for native bindings and the corresponding
 [peer tests](../docs/verification.md) for trust, cancellation and limits.

@@ -1,7 +1,7 @@
 # TLS over a connected flow
 
 Linux x86-64 host adapter for an authenticated request and its reply or
-an ordered exchange with a dedicated MQTT broker.
+an ordered exchange with a dedicated MQTT broker or HTTP/2 service.
 The [routed HTTPS service](../routed_https/) uses this after choosing
 an approved socket. Ordinary applications should start with the service
 that owns their protocol and grants.
@@ -9,7 +9,7 @@ that owns their protocol and grants.
 [channel.omg](channel.omg) owns each private OpenSSL 3 context and session,
 two memory BIOs and all temporary buffers. [provider.omg](provider.omg)
 declares the foreign calls. A caller lends one fresh, nonblocking
-ConnectedFlow exclusively through `exchange` or `mqtt`, guarantees permission to
+ConnectedFlow exclusively through `exchange`, `mqtt` or `http2`, guarantees permission to
 send the supplied bytes and closes the flow on **every** return. The
 adapter has no name resolution or contact authority. It never redials.
 
@@ -19,7 +19,7 @@ adapter has no name resolution or contact authority. It never redials.
   It controls both SNI and certificate verification. A CA argument is
   either an absolute replacement PEM file path or empty for system roots.
   Protect provider configuration and trust files. The verifier requires
-  TLS 1.2 or higher and a matching DNS subject alternative name. It
+  TLS 1.2 or higher (TLS 1.3 for `http2`) and a matching DNS subject alternative name. It
   disables partial-label wildcards. Revocation and CT are outside scope.
 - Use HTTP or DNS mode for exact ALPN `http/1.1` or `dot`. No request
   bytes are sent before verification and protocol agreement.
@@ -44,7 +44,13 @@ Run the [routed HTTPS lab](../../tests/routed_https/) for the negotiated
 HTTP profile and the [DoT lab](../../tests/dot/) for the DNS profile.
 Both support independent peers and socket lifetime checks.
 
-## MQTT turns
+## Bidirectional exchanges
+
+[Secure WebSockets over HTTP/2](../wss2/) use `http2`. This profile
+requires TLS 1.3 and exactly `h2` via ALPN. The initial write is a
+connection preface and SETTINGS. The [isolated lab](../../tests/wss2/)
+checks single and concurrent tunnels and rejects legacy negotiation.
+
 
 [Broker sessions](../mqtt/) use the same handshake, memory BIOs, trust
 policy, direction budgets and closure path. Only the `mqtt` entry point
@@ -52,7 +58,7 @@ offers the four-byte ALPN identifier `mqtt`. A dedicated MQTT broker may
 omit ALPN. Never use this profile on an endpoint that requires ALPN for
 protocol selection. HTTP and DNS continue to require an exact match.
 
-The first write contains CONNECT. After flushing a complete write,
+MQTT starts with CONNECT. For both exchanges, after a complete write,
 the driver calls the handler with an empty input and `eof=false`.
 Nonempty input contains a plaintext read. The handler can request the
 next read with MORE and zero output, queue 1–8704 bytes with MORE,
