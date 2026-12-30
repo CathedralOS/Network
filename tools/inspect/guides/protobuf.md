@@ -2,7 +2,8 @@
 
 Choose [packets](#packet-trees) to retain every field occurrence and
 [conversations](#conversations) for bidirectional totals. Use
-[diagnostics](#packet-diagnostics) for just the findings. Record the
+[diagnostics](#packet-diagnostics) for just the findings and [TCP segments](#tcp-segments)
+for ACK links and receive windows. Record the
 command with each file so a reader can choose the corresponding schema.
 
 ## Packet diagnostics
@@ -77,6 +78,37 @@ unfiltered input count. The non-OK and overflow counters cover selected
 packets only. A flow limit can make selection incomplete even if a
 summary arrived. Reject a missing summary or failed command, including
 a prefix ending exactly at a packet boundary.
+
+## TCP segments
+
+```sh
+gzip -dc tests/differential/stalled.pcap.gz |
+  build/inspect/inspect /dev/stdin --tcp --protobuf \
+    --where 'tcp.analysis.zero_window_reopened' >build/recovered.pb &&
+protoc -Itools/inspect --decode=cathedral.network.tcp.v1.Report \
+  tcp.proto <build/recovered.pb
+```
+
+The [TCP schema](../tcp.proto) reuses packet coordinates. Here the only
+selected packet is 74, yet `stall.start_frame` is 70 and the summary
+counts 169 analyzed segments. Filtering follows state updates. Each
+length-delimited field 1 is one observation in capture order. Its
+`stream` is zero-based. Its `first` and other frame references are
+one-based, with zero for a missing link. `reverse` is relative to
+the first sender in that conversation. No packet payload is exported.
+
+Check the status and presence flags before using a numeric value.
+Use `segment.delta_ticks` only with `TIME_MEASURED`, `stall.ticks`
+only with `stall.timed` and feedback durations only when `known`.
+All use the record clock except `timestamp_delta`, which counts TCP
+timestamp units. [Window scaling and ACK evidence](tcp.md#tcp-segments-across-conversations)
+can be incomplete. [Coverage](tcp.md#payload-coverage) tracks byte positions.
+
+Require a single field 2 summary with version 1, a matching `selected`
+count and successful exit. For `--decode tcp PORT` the summary reports
+the port. Zero selects all ports. If `--flows N` fills, check `untracked`
+and expect exit 4 even if the summary is present. A truncated capture
+can produce complete observations without a summary.
 
 ## Conversations
 
