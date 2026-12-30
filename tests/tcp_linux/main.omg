@@ -1,0 +1,349 @@
+// Linux x86-64 isolated test. A fresh exclusive TAP connects one Omega
+// station to one peer in a private network namespace. No host sockets.
+use {network_cathedral}/routed.omg as r;
+use {network_cathedral}/stream.omg as s;
+use {cathedral_network_wire}/ethernet.omg as d;
+use {network_neighbor}/frames.omg as f;
+use {network_routing}/table.omg as rt;
+use {network_internet}/address.omg as ip;
+use {network_tcp_window}/connection.omg as tcp;
+use {network_tcp_window}/receive.omg as rx;
+use {network_http}/wire.omg as http;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/time/time_host.omg as clock;
+use {system}/console/console.omg;
+
+public boundary trait TestInterface {}
+boundary trait Tap {
+    machine open(
+        path: @[u8; 13],
+        flags: i32
+    ) -> i32
+        reaches TestInterface;
+
+    machine ioctl(
+        fd: i32,
+        request: u64,
+        ifr: @mutable [u8; 40]
+    ) -> i32
+        reaches TestInterface;
+
+    machine read(
+        fd: i32,
+        buffer: @mutable [u8; 1515],
+        size: u64
+    ) -> i64
+        reaches TestInterface;
+
+    machine write(
+        fd: i32,
+        buffer: @[u8; 1514],
+        size: u64
+    ) -> i64
+        reaches TestInterface;
+
+    machine close(
+        fd: i32
+    ) -> i32
+        reaches TestInterface;
+}
+
+data Session {
+    ctx: |r|::Context;
+    stream: |s|::Stream;
+    bytes: [u8; 9216];
+    received: u64;
+    resume: u64;
+    requested: bool8;
+    dropped: bool8;
+    retried: bool8;
+    zero_window: bool8;
+    finished: bool8;
+}
+
+public machine main()
+    reaches TestInterface + |io|::StandardOutput + |clock|::TimeHost + |proc|::ProcessExit
+    blocks?
+    terminates?
+{
+    let tun: [u8; 13] = [47, 100, 101, 118, 47, 110, 101, 116, 47, 116, 117, 110, 0];
+    // O_CLOEXEC | O_NONBLOCK | O_RDWR. Never attach an existing device.
+    let fd: i32 = Tap::open(@tun, 0x80802);
+    let status: i32 = match fd < 0 {
+        true -> 2,
+        false -> {
+            mutable ifr: [u8; 40];
+            _ = |slice|::copy_bytes_range("omega-lab", @mutable ifr[..], 0, 0, 9);
+            // IFF_TUN_EXCL | IFF_NO_PI | IFF_TAP
+            ifr[16] = 2;
+            ifr[17] = 144;
+            let result: i32 = match Tap::ioctl(fd, 0x400454ca, @mutable ifr) == 0 {
+                true -> blocks? run(fd),
+                false -> 3
+            };
+            _ = Tap::close(fd);
+            result
+        }
+    };
+    |proc|::ProcessExit::exit_process(status)
+}
+
+machine run(
+    fd: i32
+) -> i32
+    reaches TestInterface + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    |console|::Console::write_line("Exclusive omega-lab TAP ready");
+    blocks? |clock|::TimeHost::sleep(1000);
+    let first: i32 = blocks? exchange(fd, false);
+    let second: i32 = match first == 0 {
+        true -> {
+            |console|::Console::write_line("IPv4 HTTP validated, retransmission and zero window observed");
+            blocks? exchange(fd, true)
+        },
+        false -> first
+    };
+    match second == 0 {
+        true -> |console|::Console::write_line("IPv6 HTTP validated, retransmission and zero window observed"),
+        false -> {}
+    };
+    second
+}
+
+machine exchange(
+    fd: i32,
+    v6: bool8
+) -> i32
+    reaches TestInterface + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    mutable x: Session;
+    let local: |ip|::IP = match v6 {
+        true -> |ip|::ipv6([32, 1, 13, 184, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        false -> |ip|::ipv4(0xc0000201)
+    };
+    mutable peer: |ip|::IP = local;
+    match v6 {
+        true -> {
+            peer.octets[15] = 2;
+        },
+        false -> {
+            peer.octets[3] = 2;
+        }
+    };
+    let bits: u8 = match v6 {
+        true -> 64,
+        false -> 24
+    };
+    let route: |rt|::Route = |rt|::Route {
+        id: 1,
+        scope: 11,
+        prefix: |rt|::network(local, bits),
+        bits: bits,
+        kind: |rt|::Kind::OnLink,
+        mtu: 1500,
+        ..
+    };
+    let link: |f|::Link = |f|::Link { local: local, mac: 0x020000000001, scope: 11 };
+    let b: |r|::Binding = |r|::Binding {
+        link: link,
+        peer: peer,
+        local_port: 49152,
+        remote_port: 18180,
+        expires: 12000
+    };
+    let started: u64 = |clock|::TimeHost::monotonic_ticks();
+    let enabled: bool8 = (|rt|::put(@mutable x.ctx.routes, route, 0) in |rt|::Status::Added) && |s|::open(@mutable x.stream, b, 0xfffffff0, false, true, 0);
+    transition enabled {
+        true -> blocks? drive(fd, @mutable x, started, 12000),
+        false -> 4
+    }
+}
+
+machine drive(
+    fd: i32,
+    x: @mutable Session,
+    start: u64,
+    remaining: u64
+) -> i32
+    reaches TestInterface + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    let now: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
+    let status: i32 = match {
+        remaining == 0 || now >= 12000 -> 5,
+        !input(fd, x, now) -> 6,
+        !application(x, now) -> 7,
+        _ -> output(fd, x, now)
+    };
+    match status == 1 {
+        true -> blocks? |clock|::TimeHost::sleep(1),
+        false -> {}
+    };
+    transition {
+        status != 1 || remaining == 0 -> status,
+        _ -> blocks? drive(fd, x, start, remaining - 1)
+    }
+}
+
+machine input(
+    fd: i32,
+    x: @mutable Session,
+    now: u64
+) -> bool8
+    reaches TestInterface
+{
+    mutable buf: [u8; 1515];
+    let length: i64 = Tap::read(fd, @mutable buf, 1515);
+    let ok: bool8 = match length > 0 && length <= 1514 {
+        false -> true,
+        true -> {
+            mutable frame: |d|::Frame;
+            let n: u64 = length as u64;
+            _ = |slice|::copy_bytes_range(@buf[..], @mutable frame.bytes[..], 0, 0, n);
+            frame.size = n;
+            let reply: |f|::Frame = |f|::answer(x.stream.channel.binding.link, @frame.bytes[..n]);
+            match reply.size > 0 && reply.size <= 86 {
+                true -> {
+                    _ = |slice|::copy_bytes_range(@reply.bytes[..], @mutable frame.bytes[..], 0, 0, reply.size);
+                    Tap::write(fd, @frame.bytes, reply.size) == (reply.size as i64)
+                },
+                false -> {
+                    let status: |r|::Status = |s|::input(@mutable x.ctx, @mutable x.stream, @frame, now, 30000);
+                    !(status in |r|::Status::Reset)
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine application(
+    x: @mutable Session,
+    now: u64
+) -> bool8 {
+    let request_ok: bool8 = match !x.requested && !x.stream.connection.ack_due && (x.stream.connection.phase in |tcp|::Phase::Open) {
+        true -> {
+            x.requested = true;
+            |s|::write(@mutable x.stream, "GET /body HTTP/1.1\r\nHost: omega.invalid\r\nConnection: close\r\n\r\n", now) == 62
+        },
+        false -> true
+    };
+    let at: u64 = x.received;
+    // Linux avoids sending a small partial segment into a tight
+    // window. Drain enough to admit one full MSS, then hold reads
+    // until the test has advertised zero for part of the pause.
+    let space: u64 = |rx|::space(@x.stream.connection.incoming) as u64;
+    let end: u64 = match {
+        x.resume != 0 && now >= x.resume -> 9216,
+        at == 0 && space > 0 && space < 536 -> 536 - space,
+        _ -> 0
+    };
+    match at < end && end <= 9216 {
+        true -> {
+            let count: u64 = |s|::read(@mutable x.stream, @mutable x.bytes[at..end], now);
+            x.received = at +| count;
+        },
+        false -> {}
+    };
+    let done: bool8 = x.stream.connection.incoming.closed;
+    let ok: bool8 = match done && !x.finished {
+        true -> {
+            x.finished = true;
+            validate(x) && |s|::close(@mutable x.stream, now)
+        },
+        false -> true
+    };
+    request_ok && ok
+}
+
+machine output(
+    fd: i32,
+    x: @mutable Session,
+    now: u64
+) -> i32
+    reaches TestInterface
+{
+    mutable frame: |d|::Frame;
+    let event: |s|::Event = |s|::poll(@mutable x.ctx, @mutable x.stream, @mutable frame, now);
+    let n: u64 = frame.size;
+    let offset: u64 = match x.stream.channel.binding.peer.version == 6 {
+        true -> 54,
+        false -> 34
+    };
+    let tcp: bool8 = event.status in |r|::Status::Sent;
+    let data: bool8 = tcp && x.requested && n > offset +| 20;
+    let result: i32 = match {
+        event.status in |r|::Status::Closed ->
+            match x.finished && x.retried && x.zero_window {
+                true -> 0,
+                false -> 8
+            },
+        (event.status in |r|::Status::Waiting) || (event.status in |r|::Status::Idle) -> 1,
+        n < 14 || n > 1514 -> 9,
+        data && !x.dropped -> {
+            x.dropped = true;
+            1
+        },
+        _ -> {
+            match data && event.retry {
+                true -> {
+                    x.retried = true;
+                    x.resume = now +| 500;
+                },
+                false -> {}
+            };
+            match tcp && offset <= 54 && |d|::word(@frame, offset + 14) == 0 {
+                true -> {
+                    x.zero_window = true;
+                },
+                false -> {}
+            };
+            match Tap::write(fd, @frame.bytes, n) == (n as i64) {
+                true -> 1,
+                false -> 10
+            }
+        }
+    };
+    result
+}
+
+machine validate(
+    x: @Session
+) -> bool8 {
+    mutable http: |http|::Stream;
+    let n: u64 = x.received;
+    let result: bool8 = match n <= 9216 {
+        true -> {
+            let status: u8 = |http|::feed(@mutable http, @x.bytes[..n], true);
+            let pos: u64 = http.message.header_length;
+            status == |http|::OK && http.message.is_response && http.message.status_code == 200 && http.message.consumed == n && http.message.has_length
+                && http.message.body_length == 8192 && pos <= n && n - pos == 8192 && body(@x.bytes[pos..n], 0)
+        },
+        false -> false
+    };
+    result
+
+    machine body(
+        bytes: @[u8],
+        i: u64
+    ) -> bool8
+        requires i <= bytes.length
+        terminates by bytes.length - i
+    {
+        let pattern: [u8; 16] = [
+            48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102
+        ];
+        transition {
+            i == bytes.length -> true,
+            bytes[i] != pattern[i & 15] -> false,
+            _ -> body(bytes, i + 1)
+        }
+    }
+}

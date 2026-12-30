@@ -44,6 +44,12 @@ public data Status [copy] {
     case Delivered;
     case Reduced;
     case Discarded;
+    case Ready;
+    case Accepted;
+    case Idle;
+    case Reset;
+    case TimedOut;
+    case Closed;
 }
 
 public data Result [copy] {
@@ -82,14 +88,14 @@ public machine unbind(
     |mtu|::reset(@mutable c.limits);
 }
 
-machine active(
+public machine active(
     c: @Channel,
     now: u64
 ) -> bool8 {
     c.active && (c.binding.expires == 0 || now < c.binding.expires)
 }
 
-machine path(
+public machine path(
     ctx: @Context,
     b: Binding,
     now: u64
@@ -157,21 +163,44 @@ public machine send(
         p: |mtu|::Path,
         max: u64
     ) -> Result {
-        let a: |neighbor|::Action = |neighbor|::resolve(@mutable ctx.neighbors, c.binding.link, p.route.next_hop, now);
-        transition {
-            (a.status in |neighbor|::Status::Resolve) || (a.status in |neighbor|::Status::Probe) -> control(out, a),
-            a.status in |neighbor|::Status::Waiting -> Result { status: Status::Waiting, deadline: a.deadline, .. },
-            a.status in |neighbor|::Status::Failed -> Result { status: Status::Failed, .. },
-            a.status in |neighbor|::Status::Full -> Result { status: Status::Full, .. },
-            a.mac == 0 -> Result { status: Status::Invalid, .. },
-            _ -> datagram(c, out, payload, now, p, max, a.mac)
+        let a: Access = resolve_link(ctx, c.binding, out, p, now);
+        transition a.status in Status::Ready {
+            true -> datagram(c, out, payload, now, p, max, a.mac),
+            false -> Result { status: a.status, deadline: a.deadline, .. }
         }
+    }
+}
+
+public data Access [copy] {
+    status: Status;
+    mac: u64;
+    deadline: u64;
+    limit: u16;
+}
+
+// Internal provider helper shared by datagrams and byte streams.
+// Only Ready permits the transport to consume data or arm its timers.
+public machine resolve_link(
+    ctx: @mutable Context,
+    b: Binding,
+    out: @mutable |driver|::Frame,
+    p: |mtu|::Path,
+    now: u64
+) -> Access {
+    let a: |neighbor|::Action = |neighbor|::resolve(@mutable ctx.neighbors, b.link, p.route.next_hop, now);
+    transition {
+        (a.status in |neighbor|::Status::Resolve) || (a.status in |neighbor|::Status::Probe) -> control(out, a),
+        a.status in |neighbor|::Status::Waiting -> Access { status: Status::Waiting, deadline: a.deadline, .. },
+        a.status in |neighbor|::Status::Failed -> Access { status: Status::Failed, .. },
+        a.status in |neighbor|::Status::Full -> Access { status: Status::Full, .. },
+        a.mac == 0 -> Access { status: Status::Invalid, .. },
+        _ -> Access { status: Status::Ready, mac: a.mac, deadline: a.deadline, .. }
     }
 
     machine control(
         out: @mutable |driver|::Frame,
         a: |neighbor|::Action
-    ) -> Result {
+    ) -> Access {
         let n: u64 = a.frame.size;
         let ok: bool8 = n > 0 && n <= 86 && |slice|::copy_bytes_range(@a.frame.bytes[..], @mutable out.bytes[..], 0, 0, n);
         let status: Status = match a.status in |neighbor|::Status::Probe {
@@ -183,8 +212,8 @@ public machine send(
             false -> 0
         };
         transition ok {
-            true -> Result { status: status, deadline: a.deadline, .. },
-            false -> Result { status: Status::Invalid, .. }
+            true -> Access { status: status, deadline: a.deadline, .. },
+            false -> Access { status: Status::Invalid, .. }
         }
     }
 }
@@ -249,11 +278,33 @@ public machine input(
     now: u64,
     reachable_ms: u64
 ) -> Result {
+    let a: Access = admit(ctx, c, f, now, reachable_ms);
+    let max: u64 = match c.binding.peer.version == 6 {
+        true -> (a.limit as u64) -| 48,
+        false -> (a.limit as u64) -| 28
+    };
+    let n: u64 = f.size;
+    transition {
+        (a.status in Status::Ready) && n >= 14 && n <= 1514 -> receive(c, f, a.mac, n),
+        a.status in Status::Reduced -> Result { status: Status::Reduced, max_payload: max, .. },
+        _ -> Result { status: a.status, .. }
+    }
+}
+
+// Check link, scope and path before either transport sees an IP packet.
+// Neighbor confirmation and correlated PMTU feedback stop here.
+public machine admit(
+    ctx: @mutable Context,
+    c: @mutable Channel,
+    f: @|driver|::Frame,
+    now: u64,
+    reachable_ms: u64
+) -> Access {
     let n: u64 = f.size;
     let enabled: bool8 = active(c, now);
     transition {
-        !enabled -> Result { status: Status::Inactive, .. },
-        n < 14 || n > 1514 -> Result { status: Status::Discarded, .. },
+        !enabled -> Access { status: Status::Inactive, .. },
+        n < 14 || n > 1514 -> Access { status: Status::Discarded, .. },
         _ -> route(ctx, c, f, now, reachable_ms, n)
     }
 
@@ -264,7 +315,7 @@ public machine input(
         now: u64,
         reachable_ms: u64,
         n: u64
-    ) -> Result
+    ) -> Access
         requires n >= 14 && n <= 1514
     {
         let b: Binding = c.binding;
@@ -274,11 +325,33 @@ public machine input(
         let confirmed: bool8 = limit != 0 && |neighbor|::receive(@mutable ctx.neighbors, b.link, peer, @f.bytes[..n], now, reachable_ms);
         let mac: u64 = |neighbor|::usable(@ctx.neighbors, b.link, peer, now);
         let allowed: bool8 = mac != 0 && |driver|::mac(f, 0) == b.link.mac && |driver|::mac(f, 6) == mac;
+        let v6: bool8 = b.peer.version == 6;
+        let kind: u16 = |driver|::word(f, 12);
+        let end: u64 = match {
+            v6 && kind == 0x86dd && n >= 54 && f.bytes[20] == 58 -> 54 + (|driver|::word(f, 18) as u64),
+            !v6 && kind == 0x0800 && n >= 34 && f.bytes[23] == 1 -> 14 + (|driver|::word(f, 16) as u64),
+            _ -> 0
+        };
         transition {
-            limit == 0 -> Result { status: Status::NoRoute, .. },
-            confirmed -> Result { status: Status::Confirmed, .. },
-            !allowed -> Result { status: Status::Discarded, .. },
-            _ -> receive(c, f, p, mac, now, n)
+            limit == 0 -> Access { status: Status::NoRoute, .. },
+            confirmed -> Access { status: Status::Confirmed, .. },
+            !allowed -> Access { status: Status::Discarded, .. },
+            end >= 14 && end <= n -> feedback(c, p, @f.bytes[14..end], now),
+            _ -> Access { status: Status::Ready, mac: mac, limit: limit, .. }
+        }
+    }
+
+    machine feedback(
+        c: @mutable Channel,
+        p: |mtu|::Path,
+        bytes: @[u8],
+        now: u64
+    ) -> Access {
+        let status: |mtu|::Status = |mtu|::feedback(@mutable c.limits, p, bytes, now);
+        let limit: u16 = |mtu|::budget(@c.limits, p, now);
+        transition status in |mtu|::Status::Lowered {
+            true -> Access { status: Status::Reduced, limit: limit, .. },
+            false -> Access { status: Status::Discarded, .. }
         }
     }
 }
@@ -286,9 +359,7 @@ public machine input(
 machine receive(
     c: @mutable Channel,
     f: @|driver|::Frame,
-    p: |mtu|::Path,
     mac: u64,
-    now: u64,
     n: u64
 ) -> Result
     requires n >= 14 && n <= 1514
@@ -296,8 +367,8 @@ machine receive(
     let b: Binding = c.binding;
     let v6: bool8 = b.peer.version == 6;
     let ok: bool8 = match v6 {
-        true -> |udp|::decode6(f, endpoint6(mac, p.peer, b.remote_port), endpoint6(b.link.mac, p.local, b.local_port)),
-        false -> |udp|::decode(f, endpoint(mac, p.peer, b.remote_port), endpoint(b.link.mac, p.local, b.local_port))
+        true -> |udp|::decode6(f, endpoint6(mac, b.peer, b.remote_port), endpoint6(b.link.mac, b.link.local, b.local_port)),
+        false -> |udp|::decode(f, endpoint(mac, b.peer, b.remote_port), endpoint(b.link.mac, b.link.local, b.local_port))
     };
     let offset: u64 = match v6 {
         true -> 62,
@@ -308,12 +379,6 @@ machine receive(
         v6 -> |driver|::word(f, 58) as u64,
         _ -> |driver|::word(f, 38) as u64
     };
-    let kind: u16 = |driver|::word(f, 12);
-    let end: u64 = match {
-        v6 && kind == 0x86dd && n >= 54 && f.bytes[20] == 58 -> 54 + (|driver|::word(f, 18) as u64),
-        !v6 && kind == 0x0800 && n >= 34 && f.bytes[23] == 1 -> 14 + (|driver|::word(f, 16) as u64),
-        _ -> 0
-    };
     transition {
         ok && length >= 8 && offset <= n && length - 8 <= n - offset -> Result {
                 status: Status::Delivered,
@@ -321,21 +386,6 @@ machine receive(
                 size: length - 8,
                 ..
             },
-        end >= 14 && end <= n -> feedback(c, p, @f.bytes[14..end], now),
         _ -> Result { status: Status::Discarded, .. }
-    }
-}
-
-machine feedback(
-    c: @mutable Channel,
-    p: |mtu|::Path,
-    bytes: @[u8],
-    now: u64
-) -> Result {
-    let status: |mtu|::Status = |mtu|::feedback(@mutable c.limits, p, bytes, now);
-    let max: u64 = allowance(p, |mtu|::budget(@c.limits, p, now));
-    transition status in |mtu|::Status::Lowered {
-        true -> Result { status: Status::Reduced, max_payload: max, .. },
-        false -> Result { status: Status::Discarded, .. }
     }
 }
