@@ -42,8 +42,11 @@ The summary includes `duplicate_segments=1`, `verified_repeat_bytes=65`
 and `overlap=0`.
 
 Capture-order TCP application decoders remember the latest 4,096
-contiguous payload bytes per sender. When bytes match, a full repeat
-produces no extra event. A repeated prefix followed by new bytes
+contiguous payload bytes per sender. A [shared history](../../../analysis/streams/recent_segments.omg)
+also holds the 32 most recent newly accepted payloads across senders,
+up to 65,535 bytes each. This covers larger segments such as those
+observed on loopback. When all bytes match, a full repeat produces no
+extra event. A repeated prefix followed by new bytes
 contributes only the suffix. The final event still points to the
 original completion packet, and packet predicates see the entire frame.
 
@@ -56,7 +59,7 @@ JSON summary before relying on projected results.
 | `overlapping_prefixes` | Repeated bytes followed by new data or a new FIN |
 | `verified_repeat_bytes` | Matching byte count across both cases |
 | `conflicting_repeats` | Bytes disagree, FIN precedes known data or data crosses a known FIN |
-| `unverified_repeats` | The segment starts outside the retained window |
+| `unverified_repeats` | Some of the repeated bytes are no longer retained |
 
 A conflict or unknown overlap stops that sender. Earlier observations
 remain visible. Gaps, resets and truncation retain the usual stop rules.
@@ -66,8 +69,11 @@ determine why a peer sent the same bytes again. Use
 or recover out-of-order data. Use [TCP analysis](tcp.md) for individual
 segments and ACK evidence.
 
-The first pass reserves about 32 MiB of payload history plus bookkeeping
-for up to 8,192 senders. The allocation is released before any export
+The first pass reserves 32 MiB of per-sender history for up to 8,192
+senders, plus 2 MiB of shared payload history and bookkeeping. Other
+flows can evict a shared slot without erasing the per-sender tail. A
+disagreement in that tail remains a conflict even when the beginning
+of an overlap is missing. The allocation is released before any export
 replay. Binary exchange selection still copies original packets including
 repeated data inside a matched message's packet range.
 
