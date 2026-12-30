@@ -149,6 +149,35 @@ contain credentials. Never expose them to page scripts. The original
 browser work, [navigation](../navigation/) selects credentials, applies
 response cookies and checks the full list before contact.
 
+## Ordered transport pool
+
+Use [navigation.pages](../navigation/#ordered-pages) when a later request
+depends on the response cookies of an earlier one. The lower-level
+`fetch.sequence` accepts a trusted [Driver](pool.omg) over caller-owned
+State and Slot types. It runs one to eight GETs with a single canonical
+HTTPS origin, independent origin grant, immutable CA selection and
+1–300000 ms total budget.
+
+- `prepare` fills a fresh Job and JobPolicy. Return false to stop before
+  that GET. The provider validates the path, cookie and byte limits.
+- `complete` runs only for a successful exchange and receives the job,
+  fields and current wall-clock seconds. Return false to stop before the
+  next request. HTTP status, credentials, redirect and application
+  decisions belong to the driver.
+- Callbacks are synchronous and run outside the native callback boundary.
+  They may reach ForeignCodeExecution so trusted policy can consult IDNA
+  and the public suffix provider. Never install a controller supplied by
+  page content. ClockObservation is required. The monotonic deadline
+  spans all exchanges. It cannot preempt slow callbacks or native setup.
+
+The [batch lifetime](batch.omg) owns all session, timer and cancellation
+handles. It drains pending completions before disposal on every exit.
+A single SoupSession can reuse an HTTP/1.1 or HTTP/2 connection but the
+server can close it and the provider can reconnect. The next call always
+starts a fresh pool. No public value retains a live transport handle.
+A callback refusal yields CANCELLED. A deadline yields TOTAL_TIMEOUT.
+Transport failures stop the sequence. Earlier writes to state persist.
+
 ## Cookie and cache integration
 
 `exchange` accepts the same first five inputs as get, then a selected
