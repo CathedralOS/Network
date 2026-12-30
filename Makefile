@@ -9,6 +9,7 @@ PACKAGES += stack/reassembly
 PACKAGES += protocols/ndp stack/neighbor
 PACKAGES += analysis/conversations
 PACKAGES += stack/routing
+PACKAGES += endpoints/tcp_window
 INTEGRATION = integrations/cathedral tests/replay
 CHECKS = $(addprefix check-,$(PACKAGES) $(INTEGRATION))
 .PHONY: test integration verify inspect loopback bench format-check $(CHECKS)

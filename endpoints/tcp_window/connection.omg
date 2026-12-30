@@ -1,0 +1,556 @@
+// A single fixed-pair IPv4 endpoint. No ambient authority.
+use receive.omg as rx;
+use transmit.omg as tx;
+use {network_tcp}/wire.omg as tcp;
+use {network_tcp}/options.omg;
+
+public data Route [copy] {
+    local_ip: u32;
+    remote_ip: u32;
+    local_port: u16;
+    remote_port: u16;
+}
+
+public data Phase [copy] {
+    case Closed;
+    case Listen;
+    case SynSent;
+    case SynReceived;
+    case Open;
+    case FinWait1;
+    case FinWait2;
+    case Closing;
+    case CloseWait;
+    case LastAck;
+    case TimeWait;
+    case Reset;
+    case TimedOut;
+}
+
+public data Connection {
+    phase: Phase;
+    route: Route;
+    initial: u32;
+    incoming: |rx|::Window;
+    outgoing: |tx|::Window;
+    ack_due: bool8;
+    close_requested: bool8;
+    control_ready: bool8;
+    retries: u8;
+    deadline: u64;
+}
+
+public data Segment {
+    bytes: [u8; 556];
+    size: u64;
+    retry: bool8;
+    probe: bool8;
+}
+
+public data Status [copy] {
+    case Ignored;
+    case Invalid;
+    case Accepted;
+    case Reset;
+}
+
+public machine open(
+    c: @mutable Connection,
+    route: Route,
+    initial: u32,
+    listen: bool8
+) -> bool8 {
+    let result: bool8 = match (c.phase in Phase::Closed) && route.local_port != 0 && route.remote_port != 0 {
+        true -> {
+            mutable inbound: |rx|::Window;
+            mutable outbound: |tx|::Window;
+            c.incoming = move inbound;
+            c.outgoing = move outbound;
+            c.ack_due = false;
+            c.close_requested = false;
+            c.deadline = 0;
+            c.retries = 0;
+            c.initial = initial;
+            c.route = route;
+            c.control_ready = !listen;
+            c.phase = match listen {
+                true -> Phase::Listen,
+                false -> Phase::SynSent
+            };
+            true
+        },
+        false -> false
+    };
+    result
+}
+
+public machine write(
+    c: @mutable Connection,
+    bytes: @[u8]
+) -> u64 {
+    let active: bool8 = (c.phase in Phase::Open) || (c.phase in Phase::CloseWait);
+    transition active && !c.close_requested {
+        true -> |tx|::enqueue(@mutable c.outgoing, bytes),
+        false -> 0
+    }
+}
+
+public machine read(
+    c: @mutable Connection,
+    out: @mutable [u8]
+) -> u64 {
+    let n: u64 = |rx|::drain(@mutable c.incoming, out);
+    c.ack_due = c.ack_due || (n > 0 && !c.incoming.closed);
+    n
+}
+
+// Queue an orderly FIN behind all outstanding data. No new application
+// writes are accepted after this succeeds.
+public machine close(
+    c: @mutable Connection
+) -> bool8 {
+    let active: bool8 = (c.phase in Phase::Open) || (c.phase in Phase::CloseWait);
+    let ok: bool8 = active && !c.close_requested;
+    c.close_requested = c.close_requested || active;
+    ok
+}
+
+machine pending_control(
+    phase: Phase
+) -> bool8 {
+    (phase in Phase::SynSent) || (phase in Phase::SynReceived) || (phase in Phase::FinWait1) || (phase in Phase::Closing) || (phase in Phase::LastAck)
+}
+
+public machine deadline(
+    c: @Connection
+) -> u64 {
+    transition c.deadline == 0 {
+        true -> c.outgoing.deadline,
+        false -> c.deadline
+    }
+}
+
+// Poll repeatedly at one timestamp until size == 0. The host consumes
+// each nonempty segment exactly once, modeling an unsent segment as loss.
+public machine poll(
+    c: @mutable Connection,
+    now: u64
+) -> Segment {
+    let due: bool8 = c.deadline != 0 && now >= c.deadline;
+    let control: bool8 = pending_control(c.phase);
+    let exhausted: bool8 = now == 0xffffffffffffffff && deadline(c) != 0;
+    let data: bool8 = (c.phase in Phase::Open) || (c.phase in Phase::CloseWait);
+    let close_now: bool8 = data && c.close_requested && c.outgoing.first == c.outgoing.end && c.outgoing.peer_window != 0;
+    transition {
+        (c.phase in Phase::TimeWait) && due -> terminate(c, Phase::Closed),
+        (c.phase in Phase::FinWait2) && due -> terminate(c, Phase::TimedOut),
+        exhausted || (control && due && c.retries >= 6) -> terminate(c, Phase::TimedOut),
+        control && (c.control_ready || due) -> send_control(c, now),
+        close_now -> begin_close(c, now),
+        data && c.close_requested && c.outgoing.first == c.outgoing.end -> probe_close(c, now),
+        data -> payload(c, now),
+        _ -> ack_if_needed(c)
+    }
+}
+
+machine terminate(
+    c: @mutable Connection,
+    phase: Phase
+) -> Segment {
+    c.phase = phase;
+    c.deadline = 0;
+    c.outgoing.deadline = 0;
+    c.ack_due = false;
+    mutable empty: Segment;
+    move empty
+}
+
+// With FIN held behind a zero window, an old sequence triggers a
+// current ACK from the peer without consuming another sequence number.
+machine probe_close(
+    c: @mutable Connection,
+    now: u64
+) -> Segment {
+    let ready: bool8 = |tx|::probe_due(@mutable c.outgoing, now);
+    transition ready {
+        true -> build_segment(c, |tcp|::ACK, |tx|::Piece { start: c.outgoing.first -% 1, probe: true,.. }),
+        false -> ack_if_needed(c)
+    }
+}
+
+machine begin_close(
+    c: @mutable Connection,
+    now: u64
+) -> Segment {
+    c.phase = match c.phase in Phase::Open {
+        true -> Phase::FinWait1,
+        false -> Phase::LastAck
+    };
+    c.retries = 0;
+    c.deadline = 0;
+    c.outgoing.deadline = 0;
+    send_control(c, now)
+}
+
+machine send_control(
+    c: @mutable Connection,
+    now: u64
+) -> Segment {
+    let syn: bool8 = (c.phase in Phase::SynSent) || (c.phase in Phase::SynReceived);
+    let flags: u16 = match {
+        c.phase in Phase::SynSent -> |tcp|::SYN,
+        syn -> |tcp|::SYN | |tcp|::ACK,
+        _ -> |tcp|::FIN | |tcp|::ACK
+    };
+    let sequence: u32 = match syn {
+        true -> c.initial,
+        false -> c.outgoing.next
+    };
+    let again: bool8 = c.deadline != 0;
+    c.retries = match again {
+        true -> c.retries +| 1,
+        false -> 0
+    };
+    let delay: u64 = 1000u64 << (c.retries & 7);
+    c.deadline = now +| delay;
+    c.control_ready = false;
+    let part: |tx|::Piece = |tx|::Piece { start: sequence, retransmit: again, .. };
+    build_segment(c, flags, part)
+}
+
+machine payload(
+    c: @mutable Connection,
+    now: u64
+) -> Segment {
+    let part: |tx|::Piece = |tx|::poll(@mutable c.outgoing, now);
+    transition {
+        part.expired -> terminate(c, Phase::TimedOut),
+        part.count > 0 && part.count <= 536 -> build_segment(c, |tcp|::ACK | |tcp|::PSH, part),
+        _ -> ack_if_needed(c)
+    }
+}
+
+machine ack_if_needed(
+    c: @mutable Connection
+) -> Segment {
+    let after_fin: bool8 = (c.phase in Phase::FinWait1) || (c.phase in Phase::FinWait2) || (c.phase in Phase::Closing) || (c.phase in Phase::LastAck)
+        || (c.phase in Phase::TimeWait);
+    // A persist probe can be one byte past a closed peer window. ACK
+    // crossed probes at the peer's expected sequence to avoid an ACK loop.
+    let next: u32 = match {
+        after_fin -> c.outgoing.next +% 1,
+        c.outgoing.peer_window == 0 -> c.outgoing.first,
+        _ -> c.outgoing.next
+    };
+    let active: bool8 = after_fin || (c.phase in Phase::Open) || (c.phase in Phase::CloseWait);
+    transition c.ack_due && active {
+        true -> build_segment(c, |tcp|::ACK, |tx|::Piece { start: next,.. }),
+        false -> empty()
+    }
+
+    machine empty(
+    ) -> Segment {
+        mutable none: Segment;
+        move none
+    }
+}
+
+machine build_segment(
+    c: @mutable Connection,
+    flags: u16,
+    part: |tx|::Piece
+) -> Segment
+    requires part.count <= 536
+{
+    mutable result: Segment;
+    let syn: bool8 = (flags & |tcp|::SYN) != 0;
+    let n: u64 = part.count as u64;
+    let h: u64 = match syn {
+        true -> 24,
+        false -> 20
+    };
+    let header: |tcp|::View = |tcp|::View {
+        source_port: c.route.local_port,
+        destination_port: c.route.remote_port,
+        sequence: part.start,
+        acknowledgment: c.incoming.next,
+        flags: flags,
+        header_length: h,
+        window: |rx|::space(@c.incoming),
+        ..
+    };
+    let length: u64 = match syn {
+        true -> 24,
+        false -> 20 + n
+    };
+    match syn {
+        true -> {
+            _ = |options|::mss(@mutable result.bytes[20..24], 536);
+        },
+        false -> copy(@c.outgoing, @mutable result.bytes, part.start, n, 0)
+    };
+    let written: bool8 = |tcp|::encode_ipv4(@mutable result.bytes[0..length], header, c.route.local_ip, c.route.remote_ip);
+    result.size = match written {
+        true -> length,
+        false -> 0
+    };
+    result.retry = part.retransmit;
+    result.probe = part.probe;
+    c.ack_due = false;
+    move result
+
+    machine copy(
+        w: @|tx|::Window,
+        bytes: @mutable [u8; 556],
+        start: u32,
+        n: u64,
+        i: u64
+    )
+        requires i <= n && n <= 536
+        terminates by n - i
+    {
+        transition i == n {
+            true -> {},
+            false -> next_byte(w, bytes, start, n, i)
+        }
+    }
+
+    machine next_byte(
+        w: @|tx|::Window,
+        bytes: @mutable [u8; 556],
+        start: u32,
+        n: u64,
+        i: u64
+    )
+        requires i < n && n <= 536
+        terminates by n - i
+    {
+        bytes[20 + i] = w.bytes[((start +% (i as u32)) & 4095) as u64];
+        copy(w, bytes, start, n, i + 1)
+    }
+}
+
+public machine input(
+    c: @mutable Connection,
+    bytes: @[u8],
+    now: u64
+) -> Status {
+    let h: |tcp|::View = |tcp|::decode(bytes);
+    let n: u64 = h.header_length;
+    let ok: bool8 = h.status == |tcp|::OK && h.source_port == c.route.remote_port && h.destination_port == c.route.local_port && |tcp|::verify_ipv4(
+        bytes,
+        c.route.remote_ip,
+        c.route.local_ip
+    ) == |tcp|::VALID;
+    transition {
+        !ok || n < 20 || n > bytes.length -> Status::Invalid,
+        (c.phase in Phase::Closed) || (c.phase in Phase::Reset) || (c.phase in Phase::TimedOut) -> Status::Ignored,
+        (c.phase in Phase::Listen) || (c.phase in Phase::SynSent) -> handshake(c, h, @bytes[20..n]),
+        bytes.length - n > 4096 -> Status::Invalid,
+        _ -> established(c, h, @bytes[n..], now)
+    }
+}
+
+machine mss(
+    bytes: @[u8],
+    i: u64
+) -> u32
+    requires i <= bytes.length
+    terminates by bytes.length - i
+{
+    let o: |options|::Option = |options|::read(bytes, i);
+    transition {
+        o.status == |options|::DONE -> 536,
+        o.status != |options|::OK || o.next <= i || o.next > bytes.length -> 0,
+        o.kind == |options|::MSS && o.value <= 536 -> o.value,
+        o.kind == |options|::MSS -> 536,
+        _ -> mss(bytes, o.next)
+    }
+}
+
+machine handshake(
+    c: @mutable Connection,
+    h: |tcp|::View,
+    extensions: @[u8]
+) -> Status {
+    let passive: bool8 = c.phase in Phase::Listen;
+    let ack: bool8 = c.deadline != 0 && h.acknowledgment == c.initial +% 1;
+    let size: u32 = mss(extensions, 0);
+    transition {
+        !passive && ack && h.flags == (|tcp|::RST | |tcp|::ACK) -> reset(c),
+        h.total_length != h.header_length || size == 0 || size > 536 -> Status::Ignored,
+        passive && h.flags == |tcp|::SYN -> accept(c, h, true, size),
+        !passive && ack && h.flags == (|tcp|::SYN | |tcp|::ACK) -> accept(c, h, false, size),
+        _ -> Status::Ignored
+    }
+
+    machine accept(
+        c: @mutable Connection,
+        h: |tcp|::View,
+        passive: bool8,
+        size: u32
+    ) -> Status
+        requires size > 0 && size <= 536
+    {
+        c.incoming.next = h.sequence +% 1;
+        c.incoming.read_next = c.incoming.next;
+        |tx|::initialize(@mutable c.outgoing, c.initial +% 1, size, h.sequence, h.window);
+        c.control_ready = passive;
+        c.deadline = 0;
+        c.retries = 0;
+        c.ack_due = !passive;
+        c.phase = match passive {
+            true -> Phase::SynReceived,
+            false -> Phase::Open
+        };
+        Status::Accepted
+    }
+}
+
+machine reset(
+    c: @mutable Connection
+) -> Status {
+    c.phase = Phase::Reset;
+    c.deadline = 0;
+    c.outgoing.deadline = 0;
+    c.ack_due = false;
+    Status::Reset
+}
+
+machine acknowledge(
+    c: @mutable Connection
+) -> Status {
+    c.ack_due = true;
+    Status::Ignored
+}
+
+machine established(
+    c: @mutable Connection,
+    h: |tcp|::View,
+    payload: @[u8],
+    now: u64
+) -> Status
+    requires payload.length <= 4096
+{
+    let fin: bool8 = (h.flags & |tcp|::FIN) != 0;
+    let length: u32 = (payload.length as u32) + match fin {
+        true -> 1u32,
+        false -> 0u32
+    };
+    let fits: bool8 = |rx|::acceptable(@c.incoming, h.sequence, length);
+    let repeated_syn: bool8 = h.sequence +% 1 == c.incoming.next;
+    let syn_pending: bool8 = c.phase in Phase::SynReceived;
+    let supported: u16 = |tcp|::ACK | |tcp|::FIN | |tcp|::PSH;
+    transition {
+        c.phase in Phase::TimeWait -> linger(c, h, length, fin, now),
+        (h.flags & |tcp|::RST) != 0 && h.sequence == c.incoming.next -> reset(c),
+        (h.flags & |tcp|::RST) != 0 && fits -> acknowledge(c),
+        (h.flags & |tcp|::RST) != 0 -> Status::Ignored,
+        syn_pending && repeated_syn && h.flags == |tcp|::SYN -> retry_syn(c),
+        repeated_syn && h.flags == (|tcp|::SYN | |tcp|::ACK) -> acknowledge(c),
+        (h.flags & |tcp|::ACK) == 0 || (h.flags & supported) != h.flags -> Status::Ignored,
+        !fits -> acknowledge(c),
+        syn_pending && (h.acknowledgment != c.initial +% 1 || c.deadline == 0 || h.sequence != c.incoming.next) -> Status::Ignored,
+        _ -> transfer(c, h, payload, fin, now)
+    }
+
+    machine retry_syn(
+        c: @mutable Connection
+    ) -> Status {
+        c.control_ready = c.retries < 6;
+        Status::Ignored
+    }
+
+    machine linger(
+        c: @mutable Connection,
+        h: |tcp|::View,
+        length: u32,
+        fin: bool8,
+        now: u64
+    ) -> Status {
+        match fin && (h.flags & (|tcp|::SYN | |tcp|::RST)) == 0 && h.sequence +% length == c.incoming.next {
+            true -> {
+                c.deadline = now +| 120000;
+                c.ack_due = true;
+            },
+            false -> {}
+        };
+        Status::Ignored
+    }
+}
+
+machine transfer(
+    c: @mutable Connection,
+    h: |tcp|::View,
+    payload: @[u8],
+    fin: bool8,
+    now: u64
+) -> Status
+    requires payload.length <= 4096
+{
+    let fin_sent: bool8 = (c.phase in Phase::FinWait1) || (c.phase in Phase::Closing) || (c.phase in Phase::LastAck) || (c.phase in Phase::FinWait2);
+    let fin_ack: bool8 = fin_sent && h.acknowledgment == c.outgoing.next +% 1;
+    let ack: u32 = match fin_ack {
+        true -> c.outgoing.next,
+        false -> h.acknowledgment
+    };
+    let pure: bool8 = payload.length == 0 && !fin;
+    let accepted: bool8 = |tx|::acknowledge(@mutable c.outgoing, h.sequence, ack, h.window, pure, now);
+    transition {
+        !accepted -> acknowledge(c),
+        _ -> update(c, h.sequence, payload, fin, fin_ack, now)
+    }
+
+    machine update(
+        c: @mutable Connection,
+        start: u32,
+        payload: @[u8],
+        fin: bool8,
+        fin_ack: bool8,
+        now: u64
+    ) -> Status
+        requires payload.length <= 4096
+    {
+        match {
+            c.phase in Phase::SynReceived -> {
+                c.phase = Phase::Open;
+                c.deadline = 0;
+                c.control_ready = false;
+            },
+            fin_ack && (c.phase in Phase::LastAck) -> {
+                c.phase = Phase::Closed;
+                c.deadline = 0;
+            },
+            fin_ack && (c.phase in Phase::FinWait1) -> {
+                c.phase = Phase::FinWait2;
+                c.deadline = now +| 60000;
+            },
+            fin_ack && (c.phase in Phase::Closing) -> {
+                c.phase = Phase::TimeWait;
+                c.deadline = now +| 120000;
+            },
+            _ -> {}
+        };
+        match (payload.length != 0 || fin) && !c.incoming.closed {
+            true -> {
+                |rx|::insert(@mutable c.incoming, start, payload, fin);
+                c.ack_due = true;
+                match {
+                    !c.incoming.closed -> {},
+                    c.phase in Phase::FinWait2 -> {
+                        c.phase = Phase::TimeWait;
+                        c.deadline = now +| 120000;
+                    },
+                    c.phase in Phase::FinWait1 -> {
+                        c.phase = Phase::Closing;
+                    },
+                    _ -> {
+                        c.phase = Phase::CloseWait;
+                    }
+                };
+            },
+            false -> {}
+        };
+        Status::Accepted
+    }
+}
