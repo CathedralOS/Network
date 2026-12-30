@@ -28,12 +28,19 @@ name mode calls [resolution.omg](../resolution.omg) to retain address
 annotations. See the [subset comparison](../../../../tests/differential/event-capture.mk).
 
 For `--capture-flows`, [flows.omg](flows.omg) records one bit per matched
-conversation. `capture_flows` in [events.omg](../events.omg) checks limits
+conversation. `passes` in [stream.omg](stream.omg) checks limits
 after the first scan, resets the reader and conversation buckets, then
 rebuilds the same slots without running event adapters a second time.
 [File checks](../../file_checks.omg) verify each positioned read before
 its bytes can reach the writer. [Differential checks](../../../../tests/differential/flow-capture.mk)
 exercise tuple reuse and repeated interfaces.
+
+For `--capture-exchanges`, [http.omg](http.omg) gives [exchanges.omg](exchanges.omg)
+each completed HTTP/1 message and its match result. A provisional reply
+can match before the request body completes. The final response links
+to the request completion packet. The per-connection ordinal distinguishes
+requests completed in the same packet. On [replay](stream.omg), each
+direction advances its own cursor over selected [packet ranges](../../../../tests/differential/exchange-capture.mk).
 
 For `--follow FIRST --large --decode NAME`, the
 [capture reader](../large/sources.omg) first proves TCP coverage and
@@ -56,7 +63,7 @@ the adapter's field mapping also applies to multi-megabyte bodies.
 
 ## Trace a result
 
-1. `stream` in [events.omg](../events.omg) reads the next record.
+1. `stream` in [stream.omg](stream.omg) reads the next record.
    `observe` updates the [conversation](../../../../analysis/conversations/observe.omg)
    before checking the port, keeping stream numbers consistent with packet views.
    `Direction` identifies the sender, peer and declared payload length even if

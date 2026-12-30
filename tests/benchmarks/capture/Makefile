@@ -310,7 +310,20 @@ long-http: programs
 	test "$$(wc -l <build/bulk-http.reference)" = 4
 	ulimit -s 4096; $(INSPECT) build/bulk-http.pcap --follow 1 --large --decode http --tsv tcp.stream,http.request.method,http.response.code,http.request_in,http.content_length | tail -n+2 | diff -u build/bulk-http.reference -
 	$(INSPECT) build/bulk-http.pcap --follow 1 --large --decode http --where 'flow.first=1 && flow.reverse=true && http.body_length>2097152 && http.chunked=true' | jq -es 'length==2 and .[0].packet==263 and .[0]["http.request_in"]==133 and .[0]["http.body_length"]==2097157 and .[1].requests==2 and .[1].responses==2 and .[1].fin==2'
+	# An oversized body in the first scan must not produce an apparently
+	# complete subset. Use the large decoder above for such messages.
+	status=0; $(INSPECT) build/bulk-http.pcap --decode http 80 --capture-exchanges --where http.request >build/oversize-exchange 2>/dev/null || status=$$?; test $$status = 4; test ! -s build/oversize-exchange
 	$(GENERATE) H </dev/null >build/pipeline.pcap
+	# The 103 and the first final response share a packet. The second
+	# request shares its packet, but its response also needs the FIN.
+	ulimit -s 6144; for predicate in 'http.response.interim=true' 'http.request.method=HEAD' 'http.response.code=200'; do \
+	  $(INSPECT) build/pipeline.pcap --decode http 80 --capture-exchanges --where "$$predicate" | \
+	    cmp - <($(INSPECT) build/pipeline.pcap --capture --where 'frame.number in {3,4}'); \
+	done
+	ulimit -s 6144; for predicate in 'http.host=b.test' 'http.response.code=201' 'http.request_number=2' 'http.request_in=3'; do \
+	  $(INSPECT) build/pipeline.pcap --decode http 80 --capture-exchanges --where "$$predicate" | \
+	    cmp - <($(INSPECT) build/pipeline.pcap --capture --where 'frame.number in {3,4,6}'); \
+	done
 	$(INSPECT) build/pipeline.pcap --follow 1 --large --decode http --tsv http.host,http.request.uri.path,http.request.method,http.body_length,http.response.code,http.response.request_method,http.request_in,http.request_number | tail -n+2 | cmp - <(printf '3\ta.test\t/length\tHEAD\t0\t\t\t\t1\n3\tb.test\t/store\tPUT\t2\t\t\t\t2\n4\t\t\t\t0\t103\tHEAD\t3\t1\n4\t\t\t\t0\t200\tHEAD\t3\t1\n6\t\t\t\t5\t201\tPUT\t3\t2\n')
 	$(INSPECT) build/pipeline.pcap --follow 1 --large --decode http --values tcp.stream | jq -es '.[0].rows==5 and .[0].packets==3 and .[0].last_packet==6 and .[2].requests==2 and .[2].responses==3'
 	ulimit -s 4096; $(INSPECT) build/pipeline.pcap --follow 1 --large --decode http --latency | jq -es 'length==4 and .[2].samples==2 and .[2].excluded==3 and .[3].responses==3'

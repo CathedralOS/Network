@@ -152,6 +152,13 @@ duplicate a PCAPNG interface to check that matching by tuple alone would
 fail. Select three connections across 130 sections. A full table and a
 pipe input must both fail before a header is emitted.
 
+The [HTTP/1 exchange test](exchange-capture.mk) asks TShark for the
+request packet and reassembled response segments of `/part`. The same
+three packets must be selected by path, chunked framing, request
+link or ordinal. TShark then exports the original object from the
+subset. Also check a split upgrade request, repeated tuples, PCAPNG
+comments and a missing middle or final segment.
+
 The two-record TCP options fixture uses IPv4, negotiated-option examples
 and raw SACK sequence coordinates. It is independently byte-authored
 with checksums checked against TShark. The reference disables relative

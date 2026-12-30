@@ -10,13 +10,14 @@ Use [input.omg](../input.omg) to trace file offsets and read decisions. Check ca
 - [Filtered capture output](#filtered-capture-output)
 - [Save packets that complete matching events](#save-packets-that-complete-matching-events)
 - [Save whole flows matching an event](#save-whole-flows-matching-an-event)
+- [Save an HTTP exchange](#save-an-http-exchange)
 - [Inspector stack checks](#inspector-stack-checks)
 
 ## Streaming larger captures
 
 The inspector reads sequentially and retains a 1 MiB window. Each classic packet including its 16-byte header or each complete PCAPNG block must fit. Header, payload and block trailer splits across reads are handled by retaining an incomplete suffix. Previously emitted records are discarded. Positions, packet numbering, predicates, section boundaries and interface clocks survive refills. The packet dissector has a separate 262,144-byte frame budget and can report `limit`.
 
-On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe for single-pass commands. [Whole-flow export](#save-whole-flows-matching-an-event) requires a seekable file. The input must reach EOF for successful completion. The [streaming benchmark](../../../tests/benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
+On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture from a pipe for single-pass commands. [Whole flows](#save-whole-flows-matching-an-event) and [HTTP exchanges](#save-an-http-exchange) require a seekable file. The input must reach EOF for successful completion. The [streaming benchmark](../../../tests/benchmarks/capture/) exercises inputs beyond the 32-bit offset range without storing them on disk.
 
 ## Capture metadata
 
@@ -237,6 +238,45 @@ scan fails with code 4 before any header is written. A changed read or
 EOF during replay fails with code 18 and may leave a verified prefix.
 Checks cover the bytes observed on the two scans. They do not lock the
 file or detect changes made after a window was verified.
+
+## Save an HTTP exchange
+
+Use `--decode http PORT --capture-exchanges` for HTTP/1 traffic when a
+persistent connection carries more than one request. This example saves
+the request in packet 8 and both response segments in packets 10 and 11.
+
+```sh
+file=tools/inspect/fixtures/objects.pcap
+build/inspect/inspect "$file" --decode http 38080 --capture-exchanges --where 'http.request.uri.path=/part' >build/part.pcap
+tshark -n -2 -r build/part.pcap -d tcp.port==38080,http -T fields -e frame.number -e tcp.len -e http.response.code
+```
+
+A match on the request, any interim response or the final response
+selects the entire pair. In the example `http.request_in=8` and
+`http.chunked=true` on the final response give the same subset.
+The predicate runs once per complete message. Use `||` to match
+either of two messages. A conjunction must hold on one message.
+
+The writer includes all contributing payload packets in capture order
+and a FIN that ends a close-delimited reply. It skips separate SYNs,
+pure ACKs and traffic after a protocol upgrade. **Packets are indivisible.**
+A shared packet can expose an unrelated request, its credentials or
+part of the next response. No TCP sequence numbers or checksums change.
+Missing intervening traffic can prevent standalone decoding. Use
+[whole flows](#save-whole-flows-matching-an-event) if you need the opening
+handshake or want to run the strict capture-order decoder again.
+
+The [same two scans and metadata rules](#save-whole-flows-matching-an-event)
+apply. Only the in-order HTTP/1 profile accepts this option. Unrecognized,
+incomplete or out-of-order data can prevent a message from being emitted
+and matched. Check the ordinary decoder summary for gaps or truncation.
+A selected request or interim response without a complete paired final
+response fails with code 10 before output. Unselected incomplete requests
+do not invalidate other completed exchanges. The pair index stores up to
+65,536 selected exchanges over 4,096 conversations, with up to eight
+pending requests per connection. It uses another 4,034,560 mapped bytes
+on Linux x86-64. Exceeding the index or decoder limits returns code 4.
+For larger bodies use [single-flow object export](objects.md).
 
 ## Inspector stack checks
 

@@ -160,7 +160,13 @@ change after the first scan and before the final read. Expect status
 
 Run `make -f tests/benchmarks/capture/Makefile long-http` with jq,
 TShark and editcap. The [generator](http.omg) emits two GETs and two
-responses on a single connection. The first response carries a
+responses on a single connection. Exchange capture must reject these
+oversized messages before writing a header. A second fixture checks that
+a matched interim reply selects the whole first pair, and that the second
+pair includes the server FIN needed to delimit the body. Both requests
+share a packet.
+
+In the larger exchange the first response carries a
 2,097,152-byte body with Content-Length. The second contains a chunk
 of that size, five more bytes and a terminating chunk. The TCP sequence
 wraps in the first response.
