@@ -43,6 +43,7 @@ decoder requires a client role, it assumes A.
 | HTTP/2 | [Frame and header assembly](h2_timeline.omg), [multiplexed replies](h2_exchanges.omg) | [Interleaved streams and invalid compression](tests/http2.omg) |
 | DNS | [Length-prefixed messages and reply tracking](dns_timeline.omg) | [Reordering and ambiguous replies](tests/dns.omg) |
 | MQTT | [Control packets and CONNECT checks](mqtt_timeline.omg), [publication ranges](mqtt_messages.omg), [reply tracking](mqtt_exchanges.omg), [MQTT 5 properties](mqtt5.omg) and [topic aliases](mqtt_aliases.omg) | [Version refusal and partial packets](tests/mqtt.omg) |
+| WebSocket over HTTP/2 | [Tunnel observation](websocket2.omg) | [Negotiation and DATA](tests/websocket2.omg) |
 | WebSocket | [HTTP upgrade and frame state](ws_timeline.omg), [message catalog](ws_messages.omg) | [Early data and fragmented messages](tests/websocket.omg) |
 | Server-sent events | [GET, response headers and incremental dispatch](sse.omg) | [ID persistence, split chunks and EOF](tests/sse.omg) |
 
@@ -718,6 +719,48 @@ and `parts` belong to the retained profile. A single direction permits
 65,536 frames and 2,147,483,647 TCP bytes. The same header, HPACK and
 declared length checks apply as in the retained profile. In particular,
 an explicit Content-Length must fit the 16 MiB field profile.
+
+## Observe WebSockets over HTTP/2
+
+[websocket2.omg](websocket2.omg) joins [extended CONNECT](../../protocols/http2/README.md#websocket-extended-connect)
+to HTTP/2 DATA. It keeps one [incremental receiver](ws_timeline.omg)
+per tunnel direction. It never stores message bodies. Keep a separate
+`Connection` and nonzero owner per TCP conversation. Lend a bounded
+array of `Tunnel` values to all active connections.
+
+1. Use [the HTTP/2 timeline](h2_timeline.omg) with ordinary TCP ordering.
+   Before reading a frame save the sender's one-based scratch slot.
+   Call `next_opening` with one `Opening` to inspect a decompressed
+   block. The ordinary `next` API uses an empty slice and preserves
+   its original event semantics.
+2. On a ready event call `websocket2.accept` with the complete validated
+   envelope from the saved scratch slot, including its nine-byte header.
+   Use the same packet number, side and `Opening`. Carry both HPACK
+   contexts across ordinary requests and unrelated responses. A
+   CONTINUATION completing an opening refers back to the HEADERS
+   packet and inherits its END_STREAM flag.
+3. While `cursor.slot` is nonzero call `websocket2.read` with the
+   **same envelope** and tunnel array. Drain before another packet or
+   any use of the scratch pool, even on FIN. An HTTP/2 frame can finish
+   several WebSocket frames and a valid WebSocket frame can span DATA
+   boundaries. Ignore `Ignored` results. Frame offsets are relative to
+   the unpadded DATA bytes of that stream and sending direction. Start
+   references identify the first packet of the containing DATA frame.
+4. Call `interrupt` when a connection loses TCP ordering or terminates
+   with open tunnels. Count still-owned slots at capture EOF as unfinished.
+   Keep all sender, scratch and connection state private to the scan.
+
+The server must advertise support before a fresh odd client stream.
+Offers, successful replies, refusals, resets, normal close and invalid
+stream transitions produce separate evidence. An unsupported response
+selection, early DATA, a bad mask or a partial close releases the affected
+slot. Other streams keep their independent cursors. Running out of slots
+declines the new tunnel. Compression failure or revocation of the setting
+stops new tunnels and retires outstanding ones on that connection.
+The passive profile assumes an intact cleartext preface and in-order
+delivery. It does not authenticate the peer, account for flow-control
+windows or make security decisions for an active connection. See
+[the tests](tests/websocket2.omg).
 
 ## Streaming HTTP/2 frame events
 
