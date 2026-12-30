@@ -1,0 +1,397 @@
+// RFC 2131 and RFC 2132. DHCPv4 over Ethernet. This codec observes the
+// server identifier separately from BOOTP siaddr (the next server).
+use {network_internet}/bytes.omg as be;
+
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+public const UNSUPPORTED: u8 = 4;
+public const LIMIT: u8 = 5;
+
+public const DISCOVER: u8 = 1;
+public const OFFER: u8 = 2;
+public const REQUEST: u8 = 3;
+public const DECLINE: u8 = 4;
+public const ACK: u8 = 5;
+public const NAK: u8 = 6;
+public const RELEASE: u8 = 7;
+public const INFORM: u8 = 8;
+
+public data View [copy] {
+    status: u8;
+    operation: u8;
+    message_type: u8;
+    xid: u32;
+    client_mac: u64;
+    client_ip: u32;
+    your_ip: u32;
+    server_ip: u32;
+    relay_ip: u32;
+    hops: u8;
+    seconds: u16;
+    flags: u16;
+    option_count: u8;
+    end_offset: u64;
+    server_id: u32;
+    requested_ip: u32;
+    lease_seconds: u32;
+    renewal_seconds: u32;
+    rebind_seconds: u32;
+    subnet_mask: u32;
+    router: u32;
+    dns_server: u32;
+    present: u16;
+}
+
+public data Option [copy] {
+    status: u8;
+    tag: u8;
+    length: u64;
+    next_offset: u64;
+}
+
+// Iterate from offset 240, including pads (0) and the mandatory end (255).
+public machine option(
+    bytes: @[u8],
+    at: u64
+) -> Option {
+    mutable empty: Option;
+    empty.status = SHORT;
+    transition at >= bytes.length {
+        true -> empty,
+        false -> read(bytes, at)
+    }
+
+    machine read(
+        bytes: @[u8],
+        at: u64
+    ) -> Option
+        requires at < bytes.length
+    {
+        let tag: u8 = bytes[at];
+        transition {
+            tag == 0 || tag == 255 -> Option { status: OK, tag: tag, length: 0, next_offset: at + 1 },
+            bytes.length - at < 2 -> Option { status: SHORT, tag: tag, length: 0, next_offset: at },
+            _ -> variable(bytes, at, tag)
+        }
+    }
+
+    machine variable(
+        bytes: @[u8],
+        at: u64,
+        tag: u8
+    ) -> Option
+        requires at < bytes.length && bytes.length - at >= 2
+    {
+        let length: u64 = bytes[at + 1] as u64;
+        let start: u64 = at + 2;
+        transition length <= bytes.length - start {
+            true -> Option {
+                    status: OK,
+                    tag: tag,
+                    length: length,
+                    next_offset: start + length
+                },
+            false -> Option { status: SHORT, tag: tag, length: length, next_offset: at }
+        }
+    }
+}
+
+public machine decode(
+    bytes: @[u8]
+) -> View {
+    mutable initial: View;
+    initial.status = SHORT;
+    transition bytes.length < 240 {
+        true -> initial,
+        false -> header(bytes)
+    }
+
+    machine header(
+        bytes: @[u8]
+    ) -> View
+        requires bytes.length >= 240
+    {
+        mutable view: View;
+        view.operation = bytes[0];
+        view.hops = bytes[3];
+        view.xid = |be|::dword(bytes, 4);
+        view.seconds = |be|::word(bytes, 8);
+        view.flags = |be|::word(bytes, 10);
+        view.client_ip = |be|::dword(bytes, 12);
+        view.your_ip = |be|::dword(bytes, 16);
+        view.server_ip = |be|::dword(bytes, 20);
+        view.relay_ip = |be|::dword(bytes, 24);
+        view.client_mac = |be|::word48(bytes, 28);
+        let cookie: u32 = |be|::dword(bytes, 236);
+        let status: u8 = match {
+            bytes[1] != 1 -> UNSUPPORTED,
+            bytes[2] != 6 || (bytes[0] != 1 && bytes[0] != 2) || cookie != 0x63825363 -> INVALID,
+            bytes.length > 4096 -> bounded(bytes, @mutable view),
+            _ -> options(bytes, 240, @mutable view)
+        };
+        view.status = status;
+        view
+    }
+}
+
+machine bounded(
+    bytes: @[u8],
+    view: @mutable View
+) -> u8
+    requires bytes.length > 4096
+{
+    let status: u8 = options(@bytes[0..4096], 240, view);
+    transition status == SHORT {
+        true -> LIMIT,
+        false -> status
+    }
+}
+
+machine options(
+    bytes: @[u8],
+    at: u64,
+    view: @mutable View
+) -> u8
+    requires at <= bytes.length
+    terminates by bytes.length - at
+{
+    let field: Option = option(bytes, at);
+    transition {
+        at >= 4096 -> LIMIT,
+        field.status != OK -> field.status,
+        field.next_offset > bytes.length || field.next_offset <= at -> INVALID,
+        field.next_offset > 4096 -> LIMIT,
+        field.tag == 255 -> finish(view, at),
+        field.tag == 0 -> options(bytes, field.next_offset, view),
+        view.option_count >= 64 -> LIMIT,
+        field.tag == 52 -> UNSUPPORTED,
+        _ -> visit(bytes, at, field, view)
+    }
+
+    machine finish(
+        view: @mutable View,
+        at: u64
+    ) -> u8 {
+        view.end_offset = at;
+        transition {
+            view.message_type == 0 -> INVALID,
+            view.message_type > 8 -> UNSUPPORTED,
+            _ -> OK
+        }
+    }
+
+    machine visit(
+        bytes: @[u8],
+        at: u64,
+        field: Option,
+        view: @mutable View
+    ) -> u8
+        requires at < field.next_offset && field.next_offset <= bytes.length && view.option_count < 64
+        terminates by bytes.length - at
+    {
+        view.option_count = view.option_count + 1;
+        let code: u8 = record(bytes, field, view);
+        transition code == OK {
+            true -> options(bytes, field.next_offset, view),
+            false -> code
+        }
+    }
+}
+
+machine record(
+    bytes: @[u8],
+    field: Option,
+    view: @mutable View
+) -> u8 {
+    let tag: u8 = field.tag;
+    let end: u64 = field.next_offset;
+    let width: u64 = field.length;
+    let list: bool8 = tag == 3 || tag == 6;
+    let bit: u16 = match {
+        tag == 53 -> 1,
+        tag == 54 -> 2,
+        tag == 50 -> 4,
+        tag == 51 -> 8,
+        tag == 58 -> 16,
+        tag == 59 -> 32,
+        tag == 1 -> 64,
+        tag == 3 -> 128,
+        tag == 6 -> 256,
+        _ -> 0
+    };
+    transition {
+        bit == 0 -> OK,
+        (view.present & bit) != 0 -> INVALID,
+        end > bytes.length || width > end -> INVALID,
+        tag == 53 && width != 1 -> INVALID,
+        tag == 53 && end > 0 -> message(bytes, end, view),
+        list && width % 4 != 0 -> INVALID,
+        !list && width != 4 -> INVALID,
+        width < 4 -> INVALID,
+        _ -> number(bytes, end - width, tag, bit, view)
+    }
+
+    machine message(
+        bytes: @[u8],
+        end: u64,
+        view: @mutable View
+    ) -> u8
+        requires end <= bytes.length && end > 0
+    {
+        view.present = view.present | 1;
+        view.message_type = bytes[end - 1];
+        OK
+    }
+
+    machine number(
+        bytes: @[u8],
+        at: u64,
+        tag: u8,
+        bit: u16,
+        view: @mutable View
+    ) -> u8
+        requires at <= bytes.length && bytes.length - at >= 4
+    {
+        view.present = view.present | bit;
+        let value: u32 = |be|::dword(bytes, at);
+        let status: u8 = match {
+            tag == 54 -> {
+                view.server_id = value;
+                OK
+            },
+            tag == 50 -> {
+                view.requested_ip = value;
+                OK
+            },
+            tag == 51 -> {
+                view.lease_seconds = value;
+                OK
+            },
+            tag == 58 -> {
+                view.renewal_seconds = value;
+                OK
+            },
+            tag == 59 -> {
+                view.rebind_seconds = value;
+                OK
+            },
+            tag == 1 -> {
+                view.subnet_mask = value;
+                OK
+            },
+            tag == 3 -> {
+                view.router = value;
+                OK
+            },
+            tag == 6 -> {
+                view.dns_server = value;
+                OK
+            },
+            _ -> INVALID
+        };
+        status
+    }
+}
+
+// Canonical profile, fixed-size BOOTP-compatible datagram. Absent scalar
+// options are zero in the input and their reserved slots become PAD bytes.
+public machine encode(
+    bytes: @mutable [u8],
+    view: View
+) -> u64 {
+    transition {
+        bytes.length < 300 || view.client_mac > 0xffffffffffff -> 0,
+        view.message_type < DISCOVER || view.message_type > INFORM -> 0,
+        _ -> write(bytes, view)
+    }
+
+    machine write(
+        bytes: @mutable [u8],
+        view: View
+    ) -> u64
+        requires bytes.length >= 300
+    {
+        clear(bytes, 0);
+        bytes[0] = match view.message_type == OFFER || view.message_type == ACK || view.message_type == NAK {
+            true -> 2,
+            false -> 1
+        };
+        bytes[1] = 1;
+        bytes[2] = 6;
+        bytes[3] = view.hops;
+        |be|::put32(bytes, 4, view.xid);
+        |be|::put(bytes, 8, view.seconds);
+        |be|::put(bytes, 10, view.flags);
+        |be|::put32(bytes, 12, view.client_ip);
+        |be|::put32(bytes, 16, view.your_ip);
+        |be|::put32(bytes, 20, view.server_ip);
+        |be|::put32(bytes, 24, view.relay_ip);
+        |be|::put48(bytes, 28, view.client_mac);
+        |be|::put32(bytes, 236, 0x63825363);
+        bytes[240] = 53;
+        bytes[241] = 1;
+        bytes[242] = view.message_type;
+        scalar(bytes, 243, 50, view.requested_ip);
+        scalar(bytes, 249, 54, view.server_id);
+        scalar(bytes, 255, 51, view.lease_seconds);
+        scalar(bytes, 261, 58, view.renewal_seconds);
+        scalar(bytes, 267, 59, view.rebind_seconds);
+        scalar(bytes, 273, 1, view.subnet_mask);
+        scalar(bytes, 279, 3, view.router);
+        scalar(bytes, 285, 6, view.dns_server);
+        bytes[291] = 255;
+        300
+    }
+
+    machine clear(
+        bytes: @mutable [u8],
+        i: u64
+    )
+        requires bytes.length >= 300 && i <= 300
+        terminates by 300u64 - i
+    {
+        transition i < 300 {
+            true -> zero(bytes, i),
+            false -> {}
+        }
+    }
+
+    machine zero(
+        bytes: @mutable [u8],
+        i: u64
+    )
+        requires bytes.length >= 300 && i < 300
+        terminates by 300u64 - i
+    {
+        bytes[i] = 0;
+        clear(bytes, i + 1)
+    }
+
+    machine scalar(
+        bytes: @mutable [u8],
+        at: u64,
+        tag: u8,
+        value: u32
+    )
+        requires bytes.length >= 300 && at <= 285
+    {
+        transition value == 0 {
+            true -> {},
+            false -> put(bytes, at, tag, value)
+        }
+    }
+
+    machine put(
+        bytes: @mutable [u8],
+        at: u64,
+        tag: u8,
+        value: u32
+    )
+        requires bytes.length >= 300 && at <= 285
+    {
+        bytes[at] = tag;
+        bytes[at + 1] = 4;
+        |be|::put32(bytes, at + 2, value);
+    }
+}
