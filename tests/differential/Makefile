@@ -365,3 +365,4 @@ tcp-windows:
 include tests/differential/mdns.mk
 include tests/differential/edns.mk
 compare: mdns
+include tests/differential/expert.mk
