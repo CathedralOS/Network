@@ -6,13 +6,20 @@ SHELL := /bin/bash
 .PHONY: run
 
 run:
-	@test -s esp/EFI/BOOT/BOOTX64.EFI
+	@case "$${IP_VERSION:-4}" in
+	    4) export IP_VERSION=4;;
+	    6) export IP_VERSION=6; test -n "$$IP6TABLES";;
+	    *) exit 1;;
+	esac
+	test -s esp/EFI/BOOT/BOOTX64.EFI
 	test -s esp/EFI/CATHEDRAL/BUNDLE.BIN
 	test -c /dev/net/tun
 	parent_namespace=$$(readlink /proc/self/ns/net)
 	export parent_namespace
 	test -n "$$parent_namespace"
-	for mode in stream pressure; do
+	modes=(stream pressure)
+	if test "$$IP_VERSION" = 6; then modes+=(refused conflict); fi
+	for mode in "$${modes[@]}"; do
 	    mkdir "$$mode"
 	    MODE="$$mode" unshare --user --map-root-user --net bash <<'NET'
 	set -euo pipefail
@@ -30,32 +37,55 @@ run:
 	ip tuntap add dev guest-tap mode tap
 	ip link set dev guest-tap addrgenmode none
 	ip link set dev guest-tap address 52:55:0a:00:02:02 up
-	ip addr add 10.0.2.2/24 dev guest-tap
+	if test "$$IP_VERSION" = 6; then
+	    peer=2001:db8:1::2
+	    guest_address=2001:db8:1::15
+	    endpoint="[$$peer]"
+	    ip -6 addr add fe80::2/64 nodad dev guest-tap
+	    ip -6 addr add "$$peer/64" nodad dev guest-tap
+	    if test "$$MODE" = conflict; then ip -6 addr add "$$guest_address/64" nodad dev guest-tap; fi
+	    service=(--dhcp-range=2001:db8:1::,ra-only,64,1h --enable-ra)
+	    firewall="$$IP6TABLES"
+	else
+	    peer=10.0.2.2
+	    guest_address=10.0.2.15
+	    endpoint="$$peer"
+	    ip -4 addr add "$$peer/24" dev guest-tap
+	    service=(--dhcp-range=10.0.2.15,10.0.2.15,255.255.255.0,1h --dhcp-option=3,10.0.2.2 --dhcp-option=6,10.0.2.2)
+	    firewall=iptables
+	fi
 	isolated() {
 	    links=$$(ip -o link show | awk '{print $$2}' | xargs)
 	    routes=$$(ip -4 route show | awk '{print $$1,$$2,$$3}')
-	    routes6=$$(ip -6 route show)
+	    routes6=$$(ip -6 route show | awk '{print $$1,$$2,$$3}')
 	    test "$$links" = 'lo: guest-tap:'
-	    test "$$routes" = '10.0.2.0/24 dev guest-tap'
-	    test -z "$$routes6"
+	    if test "$$IP_VERSION" = 6; then
+	        test -z "$$routes"
+	        test "$$routes6" = $$'2001:db8:1::/64 dev guest-tap\nfe80::/64 dev guest-tap'
+	    else
+	        test "$$routes" = '10.0.2.0/24 dev guest-tap'
+	        test -z "$$routes6"
+	    fi
 	}
 	isolated
 	ip -o link show >"$$MODE/links.log"
-	ip -4 route show >"$$MODE/routes.log"
+	ip -"$$IP_VERSION" route show >"$$MODE/routes.log"
 	if test "$$MODE" = pressure; then
 	    # Drop one DNS reply and one slow TCP data packet before the TAP.
-	    rule=(-o guest-tap -s 10.0.2.2 -d 10.0.2.15)
+	    rule=(-o guest-tap -s "$$peer" -d "$$guest_address")
 	    once=(-m statistic --mode nth --every 100 --packet 0 -j DROP)
-	    iptables -A OUTPUT "$${rule[@]}" -p udp --sport 53 --dport 41674 "$${once[@]}"
-	    iptables -A OUTPUT "$${rule[@]}" -p tcp --sport 18181 --dport 41811 -m length --length 576:1500 "$${once[@]}"
+	    "$$firewall" -A OUTPUT "$${rule[@]}" -p udp --sport 53 --dport 41674 "$${once[@]}"
+	    "$$firewall" -A OUTPUT "$${rule[@]}" -p tcp --sport 18181 --dport 41811 -m length --length 576:1500 "$${once[@]}"
 	fi
 	make -C "$$MODE" --no-print-directory -f "$$NETWORK/examples/sharing/peer.mk" prepare
-	sed 's/listen 127.0.0.1/listen 10.0.2.2/' "$$NETWORK/examples/sharing/nginx.conf" >"$$MODE/nginx.conf"
+	sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/sharing/nginx.conf" >"$$MODE/nginx.conf"
+	answer="$$peer"
+	if test "$$MODE" = refused; then answer=2001:db8:1::9; fi
 	LD_LIBRARY_PATH="$${DNS_LIB:-$${LD_LIBRARY_PATH:-}}" "$$DNSMASQ" \
 	    --no-daemon --conf-file=/dev/null --no-hosts --no-resolv --log-queries --log-dhcp --no-ping \
 	    --bind-interfaces --interface=guest-tap --except-interface=lo --dhcp-leasefile="$$PWD/$$MODE/leases" \
-	    --dhcp-range=10.0.2.15,10.0.2.15,255.255.255.0,1h --dhcp-option=3,10.0.2.2 --dhcp-option=6,10.0.2.2 \
-	    --address=/omega.invalid/10.0.2.2 --local-ttl=60 --log-facility=- --pid-file= >"$$MODE-dns.log" 2>&1 &
+	    "$${service[@]}" \
+	    "--address=/omega.invalid/$$answer" --local-ttl=60 --log-facility=- --pid-file= >"$$MODE-dns.log" 2>&1 &
 	dns=$$!
 	trap 'kill "$$dns" 2>/dev/null || true' EXIT
 	timeout 125 "$$NGINX_BIN" -g 'user root;' -p "$$PWD/$$MODE/" -e stderr -c "$$PWD/$$MODE/nginx.conf" >"$$MODE-http.log" 2>&1 &
@@ -78,25 +108,27 @@ run:
 	    -monitor none -display none -serial file:"$$MODE.log" -no-reboot </dev/null >"$$MODE-qemu.log" 2>&1 &
 	guest=$$!
 	trap 'kill "$$dns" "$$web" "$$guest" 2>/dev/null || true' EXIT
-	# Evict a real Linux cache entry mid-transfer. Subsequent server
-	# packets now depend on a reply from the installed guest address.
-	while kill -0 "$$guest" 2>/dev/null && ! grep -aq 'Network reader withholding first page credit' "$$MODE.log"; do
-	    if grep -aq 'Cathedral kernel: user bundle exited' "$$MODE.log"; then break; fi
-	    sleep .04
-	done
-	grep -aq 'Network reader withholding first page credit' "$$MODE.log"
-	ip neigh show dev guest-tap >"$$MODE/neighbors.log"
-	grep -Fq '10.0.2.15 lladdr 52:54:00:12:34:56' "$$MODE/neighbors.log"
-	ip neigh del 10.0.2.15 dev guest-tap
+	if test "$$MODE" = stream || test "$$MODE" = pressure; then
+	    # Evict a real Linux cache entry mid-transfer. Subsequent server
+	    # packets now depend on a reply from the installed guest address.
+	    while kill -0 "$$guest" 2>/dev/null && ! grep -aq 'Network reader withholding first page credit' "$$MODE.log"; do
+	        if grep -aq 'Cathedral kernel: user bundle exited' "$$MODE.log"; then break; fi
+	        sleep .04
+	    done
+	    grep -aq 'Network reader withholding first page credit' "$$MODE.log"
+	    ip neigh show dev guest-tap >"$$MODE/neighbors.log"
+	    grep -Fq "$$guest_address lladdr 52:54:00:12:34:56" "$$MODE/neighbors.log"
+	    ip neigh del "$$guest_address" dev guest-tap
+	fi
 	while kill -0 "$$guest" 2>/dev/null && ! grep -aq 'Cathedral kernel: user bundle exited' "$$MODE.log"; do sleep .2; done
 	kill "$$guest" 2>/dev/null || true
 	wait "$$guest" || true
 	trap 'kill "$$dns" "$$web" 2>/dev/null || true' EXIT
 	isolated
-	if test "$$MODE" = pressure; then iptables -nvxL OUTPUT >"$$MODE/drops.log"; fi
+	if test "$$MODE" = pressure; then "$$firewall" -nvxL OUTPUT >"$$MODE/drops.log"; fi
 	tail -18 "$$MODE.log"
 	grep -aq 'Cathedral kernel: user bundle exited ok' "$$MODE.log"
 	NET
 	    MODE="$$mode" TRANSPORT=tap make -C "$$mode" --no-print-directory -f "$$NETWORK/examples/sharing/peer.mk" verify
 	done
-	echo 'PASS: two Linux TAP guests, ARP refresh, stalled reader, independent subscription and loss recovery'
+	echo 'PASS: Linux TAP guests, neighbor refresh, stalled reader, independent subscription and loss recovery'

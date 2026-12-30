@@ -54,8 +54,8 @@ and request pairing before exporting any object. It accepts up to 64
 final responses and 64 parts per body. A gap in the last object causes
 exit 9 even for `--object 1`. A malformed final chunk causes exit 10.
 
-This mode preserves content coding. Use the retained profile for
-optional decoding. The [benchmark](../../../tests/benchmarks/capture/#large-http-export)
+`--object` preserves content coding. Use `--decoded` for the expanded
+representation. The [benchmark](../../../tests/benchmarks/capture/#large-http-export)
 compares both exported bodies with TShark.
 
 ### Decode a stored representation
@@ -73,12 +73,29 @@ build/decoded/inspect_decoded "$file" --follow 1 --http2 --decoded 3 >build/body
 
 For HTTP/1.1 omit `--http2`. The selected output is still untrusted.
 `--decoded N` returns the original payload for identity or absent coding.
-It accepts one complete compressed stream up to 256 KiB and up to 256 KiB
-of output. It rejects concatenation, trailing junk, truncated streams,
+The default mode accepts one complete compressed stream up to 256 KiB
+and up to 256 KiB of output. It rejects concatenation, trailing junk, truncated streams,
 unsupported lists, duplicate declarations and coding in trailers. No
 decoded bytes are written until validation succeeds. A write failure
 can still leave a partial file. Use `--object N` to recover stored bytes
 even if the coding is unusable.
+
+For a larger object, add `--large` on a seekable capture. Optionally
+bound the output in bytes. This example sets an 8 MiB ceiling.
+
+```sh
+build/decoded/inspect_decoded "$file" --follow 1 --large --http2 --decoded 3 --max-bytes 8388608 >build/body.bin
+```
+
+The limit defaults to 128 MiB. Acceptable limits range from 1 byte
+through 512 MiB. It applies to the selected identity body too. Use
+`--object` to stream a larger stored representation. For compression,
+the decoder accepts up to 128 MiB of coded data. It reserves the coded
+length and the full output limit in addition to the TCP index and
+decoder state. Set a smaller maximum when processing several files.
+A limit or allocation failure returns 4. Invalid or incomplete coded
+bytes return 17. Neither failure publishes a prefix. The capture must
+stay unchanged throughout both the validation and export passes.
 
 [Both builds](../plan.omg) use the same indexing code. The
 [standard build](../build.omg) declines compression. The
@@ -126,4 +143,5 @@ Each direction permits 65,536 HTTP/2 frames. Up to 64 request streams
 share that frame budget. The [reader](../views/large/http2.omg) reserves
 one maximum-sized HTTP/2 frame buffer and stores selected DATA offsets.
 It re-reads the selected payloads only after validating every stream.
-This mode preserves stored content coding.
+`--object` preserves stored content coding. `--decoded` joins the selected
+DATA bytes in stream order before decoding the complete representation.

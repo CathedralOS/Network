@@ -1,0 +1,249 @@
+// Cross-origin reads on an active direct HTTP/3 profile. Neither the
+// preflight nor the GET inherits cookies, Alt-Svc or an origin connection.
+use {network_http3}/fetch.omg as h3;
+use {network_http3}/addresses.omg;
+use {network_hosted_http}/fetch.omg;
+use {network_hosted_http}/representation.omg;
+use {network_hosted_http}/pinning.omg;
+use {network_navigation}/browser.omg as navigation;
+use {network_racing}/race.omg;
+use {network_url}/target.omg as url;
+use {network_cors}/cors.omg;
+use {network_http}/syntax.omg;
+use {system}/time/time_host.omg as timer;
+use {omega}/language/core/collections/slice.omg;
+use browser.omg;
+
+public machine get_from(
+    app: @mutable |navigation|::Browser,
+    local: @[u8],
+    peer: |race|::Candidate,
+    partition: u64,
+    source_grant: @[u8],
+    destination_grant: @[u8],
+    path_grant: @[u8],
+    allow_options: bool8,
+    address: @[u8],
+    accept: @[u8],
+    language: @[u8],
+    requested_with: @[u8],
+    trust_file: @[u8],
+    timeout_ms: u32,
+    out: @mutable [u8]
+) -> |browser|::Result
+    blocks?
+{
+    let deadline: u64 = now() +| (timeout_ms as u64);
+    let width: u64 = match peer.family == 4 {
+        true -> 4,
+        false -> 16
+    };
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: peer };
+    let source: |url|::Target = |url|::prepare(source_grant);
+    let permitted: bool8 = width <= 16 && |addresses|::permitted(local, @peer.octets[..width]) && |pinning|::allowed(route, destination_grant);
+    let destination: |url|::Target = match permitted {
+        true -> |navigation|::anonymous_target_with_trust(app, partition, source_grant, destination_grant, path_grant, address, trust_file, timeout_ms, true),
+        false -> |url|::Target { status: |url|::INVALID, .. }
+    };
+    let context: |cors|::Context = |cors|::Context { mode: |cors|::CORS, partition: partition, .. };
+    mutable actual: |fetch|::Cross;
+    let plan: |cors|::Plan = |browser|::prepare(
+        route,
+        destination_grant,
+        allow_options,
+        @source,
+        @destination,
+        @context,
+        accept,
+        language,
+        requested_with,
+        "",
+        @mutable actual
+    );
+    mutable target: [u8; 4363];
+    let length: u64 = destination_grant.length +| path_grant.length;
+    mutable result: |browser|::Result;
+    let ready: bool8 = destination.status == |url|::OK && (plan.action == |cors|::CHECK || plan.action == |cors|::PREFLIGHT) && !plan.credentialed
+        && plan.send_origin && |slice|::copy_bytes_range(destination_grant, @mutable target [..], 0, 0, destination_grant.length) && |slice|::copy_bytes_range(
+        path_grant,
+        @mutable target [..],
+        0,
+        destination_grant.length,
+        path_grant.length
+    );
+    result.outcome = match ready && length <= 4363 && width <= 16 {
+        false -> |browser|::REFUSED,
+        true ->
+            blocks? exchange(
+                @plan,
+                actual,
+                destination_grant,
+                @target [..length],
+                local,
+                @peer.octets[..width],
+                trust_file,
+                deadline,
+                allow_options,
+                out,
+                @mutable result
+            )
+    };
+    result
+}
+
+machine now(
+) -> u64 {
+    |timer|::TimeHost::monotonic_ticks() / 1000000
+}
+
+machine options(
+    plan: @|cors|::Plan,
+    grant: @[u8],
+    target: @[u8],
+    local: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    deadline: u64
+) -> bool8
+    blocks?
+{
+    mutable preflight: |fetch|::Cross;
+    mutable discard: [u8; 16384];
+    mutable headers: [|h3|::Block; 1];
+    let remaining: u64 = deadline -| now();
+    let permitted: bool8 = match remaining > 0 && remaining <= 300000 && |browser|::preflight_fields(plan, @mutable preflight) {
+        false -> false,
+        true -> {
+            let response: |h3|::Response = blocks? |h3|::anonymous(
+                grant,
+                target,
+                local,
+                peer,
+                ca,
+                remaining as u32,
+                true,
+                preflight,
+                @mutable discard[..],
+                @mutable headers
+            );
+            let length: u64 = headers[0].length;
+            match response.outcome == |h3|::OK && response.status <= 599 && length <= 8192 && identity(@headers[0], 0) {
+                false -> false,
+                true -> {
+                    let permit: |cors|::Permit = |cors|::preflight(plan, response.status as u16, @headers[0].bytes[..length], 0);
+                    permit.allowed
+                }
+            }
+        }
+    };
+    permitted
+}
+
+machine exchange(
+    plan: @|cors|::Plan,
+    actual: |fetch|::Cross,
+    grant: @[u8],
+    target: @[u8],
+    local: @[u8],
+    peer: @[u8],
+    ca: @[u8],
+    deadline: u64,
+    allow_options: bool8,
+    out: @mutable [u8],
+    result: @mutable |browser|::Result
+) -> u8
+    blocks?
+{
+    let ready: bool8 = plan.action != |cors|::PREFLIGHT || (allow_options && blocks? options(plan, grant, target, local, peer, ca, deadline));
+    mutable body: [u8; 65536];
+    mutable headers: [|h3|::Block; 1];
+    let remaining: u64 = deadline -| now();
+    let code: u8 = match {
+        !ready -> |browser|::PREFLIGHT_FAILED,
+        remaining == 0 || remaining > 300000 -> |browser|::TRANSPORT_FAILED,
+        _ -> {
+            let response: |h3|::Response = blocks? |h3|::anonymous_coded_get(
+                grant,
+                target,
+                local,
+                peer,
+                ca,
+                remaining as u32,
+                actual,
+                @mutable body[..],
+                @mutable headers
+            );
+            let length: u64 = headers[0].length;
+            match {
+                response.outcome == |h3|::REFUSED -> |browser|::REFUSED,
+                response.outcome == |h3|::LIMIT || length > 8192 -> |browser|::LIMIT,
+                response.outcome != |h3|::OK || now() >= deadline -> |browser|::TRANSPORT_FAILED,
+                response.status >= 300 && response.status < 400 -> |browser|::REDIRECT,
+                response.length > 65536 -> |browser|::LIMIT,
+                _ -> decode(plan, response.status, @headers[0], @headers[0].bytes[..length], @body[..response.length], deadline, out, result)
+            }
+        }
+    };
+    code
+}
+
+// Check sharing before spending decoder work on a private response.
+// Both wire and decoded bytes stay in local storage until completion.
+machine decode(
+    plan: @|cors|::Plan,
+    status: u32,
+    headers: @|h3|::Block,
+    section: @[u8],
+    encoded: @[u8],
+    deadline: u64,
+    out: @mutable [u8],
+    result: @mutable |browser|::Result
+) -> u8 {
+    mutable response: |fetch|::Response;
+    mutable fields: |fetch|::Block;
+    mutable decoded: [u8; 65536];
+    let capacity: u64 = match out.length < 65536 {
+        true -> out.length,
+        false -> 65536
+    };
+    let code: u8 = match {
+        |cors|::response(plan, section) != |cors|::CHECK -> |browser|::SHARING_FAILED,
+        capacity > 65536 || !|representation|::read_fields(@mutable response, @mutable fields, headers) -> |browser|::LIMIT,
+        _ -> {
+            let reply: |representation|::Result = |representation|::decode(status, @fields, encoded, 65536, @mutable decoded[..capacity]);
+            match {
+                reply.outcome == |fetch|::LIMIT -> |browser|::LIMIT,
+                reply.outcome != |fetch|::OK || now() >= deadline -> |browser|::TRANSPORT_FAILED,
+                _ -> |browser|::publish(plan, status, reply.length, section, @decoded[..], out, result)
+            }
+        }
+    };
+    code
+}
+
+// OPTIONS requests identity. Never authorize a GET from a coded preflight.
+machine identity(
+    headers: @|h3|::Block,
+    field_index: u64
+) -> bool8
+    terminates by 64u64 -| field_index
+{
+    let allowed: bool8 = match field_index < headers.count && field_index < 64 {
+        false -> false,
+        true -> {
+            let field: |h3|::Field = headers.fields[field_index];
+            !|syntax|::same(@headers.bytes[..], field.start, field.name_end, "content-encoding", true) || |syntax|::same(
+                @headers.bytes[..],
+                field.value_start,
+                field.end,
+                "identity",
+                true
+            )
+        }
+    };
+    transition {
+        field_index == headers.count -> true,
+        !allowed || field_index >= 64 -> false,
+        _ -> identity(headers, field_index + 1)
+    }
+}

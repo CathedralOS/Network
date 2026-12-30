@@ -38,3 +38,29 @@ the refusal code, zero output and continued access to raw bytes.
 These are local export policies. On this fixture TShark also wrote
 37 bytes for /short, /double and /mismatch and expanded /oversize.
 We do not require the two tools to handle malformed data identically.
+
+## Large objects from live peers
+
+Run the following after the offline checks. This requires Linux user
+and network namespaces, iproute2, nginx with HTTP/2, nghttp, curl,
+gzip, pigz, brotli and TShark. Set `NGINX_BIN` for a local executable.
+
+```sh
+make -f tests/differential/large-coded.mk live
+```
+
+The [fixture](large-coded.mk) runs the Network recorder and both
+protocol clients inside a fresh namespace containing only loopback.
+The source is a sequence of decimal numbers from 1 to 400000, each
+followed by LF. nginx serves three coded copies on each connection.
+Compare the stored body to the compressor output, TShark's export to
+the generated source and the decoded body to TShark. A one-byte
+shortfall must exit 4 with empty stdout.
+
+A run with nginx 1.26.3, nghttp 1.64.0 and TShark 4.4.19 recorded
+176 HTTP/1.1 connection packets and 268 HTTP/2 connection packets.
+Both capture summaries reported zero drops. All six decoded exports
+matched the 2688895-byte source. Coded sizes were 853659 bytes for
+gzip, 841953 for deflate and 489798 for Brotli. The HTTP/2 responses
+spanned 118, 118 and 65 nonempty DATA parts respectively. Packet and
+part counts depend on scheduling.
