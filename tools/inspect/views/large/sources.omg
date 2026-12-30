@@ -1,0 +1,250 @@
+use input.omg;
+use views/target.omg as replay;
+use views/large/bytes.omg as content;
+use {network_tcp_observe}/ranges.omg;
+use {network_tcp_observe}/export.omg as raw;
+use {network_conversations}/observe.omg as conversation;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg as rec;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {system}/filesystem/filesystem.omg as fs;
+
+public data Format [copy] {
+    case Raw;
+    case Http;
+    case Http2;
+    case Events;
+}
+
+public data Request [copy] {
+    first: u64;
+    reverse: bool8;
+    format: Format;
+    selection: u64;
+    family: u8;
+}
+
+// One optional capture reference per observed payload. Keep controls
+// separately so a zero-byte direction still has a proven start and end.
+public data Origin [copy] {
+    number: u64;
+    record: |rec|::Record;
+}
+
+public data Scan {
+    ranked: bool8;
+    stream: u64;
+    opening: [Origin; 2];
+    closing: [Origin; 2];
+    request: Request;
+    tuple: |conversation|::Target;
+    payload_index: |ranges|::Index;
+}
+
+public machine prepare(
+    file: |fs|::File,
+    state: @mutable Scan,
+    spans: @mutable [|ranges|::Range],
+    origins: @mutable [Origin]
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+{
+    mutable unused: [|conversation|::Table; 0];
+    let scanned: i32 = match state.request.format == Format::Events {
+        true -> blocks? rank(file, state, spans, origins),
+        false -> blocks? collect_ranges(file, state, spans, origins, @mutable unused[..])
+    };
+    let checked: i32 = match {
+        scanned != 0 -> scanned,
+        state.tuple.current.first != state.request.first -> 8,
+        _ -> blocks? |content|::verify(file, @mutable state.payload_index, spans)
+    };
+    let selected: u8 = |ranges|::status(@state.payload_index, state.request.reverse);
+    let response: u8 = |ranges|::status(@state.payload_index, true);
+    transition {
+        checked != 0 -> checked,
+        selected == |raw|::LIMIT || state.payload_index.retained > spans.length -> 4,
+        selected != |raw|::COMPLETE || (state.request.format != Format::Raw && response != |raw|::COMPLETE) -> 9,
+        _ -> 0
+    }
+}
+
+// Capture-wide tcp.stream numbering needs the ordinary table only
+// through FIRST. Release this storage before event decoder allocation.
+machine rank(
+    file: |fs|::File,
+    state: @mutable Scan,
+    spans: @mutable [|ranges|::Range],
+    origins: @mutable [Origin]
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+{
+    mutable tables: [|conversation|::Table; 1];
+    blocks? collect_ranges(file, state, spans, origins, @mutable tables[..])
+}
+
+// Drop the packet window before overlap comparisons and object extraction.
+machine collect_ranges(
+    file: |fs|::File,
+    state: @mutable Scan,
+    spans: @mutable [|ranges|::Range],
+    origins: @mutable [Origin],
+    tables: @mutable [|conversation|::Table]
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+{
+    mutable source: |input|::Source;
+    let found: |replay|::Result = blocks? |replay|::lookup(@mutable source.window, file, state.request.first);
+    state.tuple = found.selection;
+    transition {
+        found.status != 0 -> found.status,
+        _ -> blocks? scan(file, state, spans, origins, tables, @mutable source, 1)
+    }
+}
+
+machine scan(
+    file: |fs|::File,
+    state: @mutable Scan,
+    spans: @mutable [|ranges|::Range],
+    origins: @mutable [Origin],
+    tables: @mutable [|conversation|::Table],
+    source: @mutable |input|::Source,
+    number: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by 0xffffffffffffffff - number
+{
+    let step: i32 = blocks? |input|::advance(source, file, 0xffffffffffffffff);
+    let start: u64 = source.start;
+    let stop: u64 = source.stop;
+    let status: i32 = match {
+        step != |input|::PACKET -> step,
+        start > stop || stop >|input|::CAPACITY -> |input|::INVALID,
+        _ -> {
+            observe(state, spans, origins, tables, number, source.packet, @source.window.bytes[start..stop]);
+            0
+        }
+    };
+    transition {
+        status == |input|::END_OF_INPUT -> 0,
+        status != 0 -> status,
+        number == 0xffffffffffffffff -> |input|::LIMIT,
+        _ -> blocks? scan(file, state, spans, origins, tables, source, number + 1)
+    }
+}
+
+machine observe(
+    state: @mutable Scan,
+    spans: @mutable [|ranges|::Range],
+    origins: @mutable [Origin],
+    tables: @mutable [|conversation|::Table],
+    number: u64,
+    record: |rec|::Record,
+    bytes: @[u8]
+) {
+    let report: |packet|::Report = |packet|::inspect(bytes, record.link_type, record.original);
+    let scope: |conversation|::Scope = |conversation|::Scope { section: record.section, interface_id: record.interface_id };
+    match tables.length == 1 && number <= state.request.first {
+        true -> {
+            let observed: |conversation|::Observation = |conversation|::observe(@mutable tables[0], scope, number, @report);
+            let flow_slot: u64 = observed.slot;
+            match number == state.request.first && observed.first == number && flow_slot > 0 && flow_slot <= 4096 {
+                true -> {
+                    state.ranked = true;
+                    let ranked: @|conversation|::Table = @tables[0];
+                    state.stream = ranked.entries[flow_slot - 1].stream;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    let item: |conversation|::Observation = |conversation|::track(@mutable state.tuple, scope, number, @report);
+    let transport: |packet|::Transport = report.transport;
+    let start: u64 = transport.offset;
+    let stop: u64 = start +| transport.captured;
+    match {
+        item.first != state.request.first || state.payload_index.failure != 0 -> {},
+        (transport.flags & 4) != 0 -> {
+            state.payload_index.failure = |raw|::RESET;
+        },
+        state.request.format == Format::Raw && item.reverse != state.request.reverse -> {},
+        start > stop || stop > bytes.length || stop - start != transport.captured -> {
+            state.payload_index.failure = |raw|::INVALID;
+        },
+        _ -> {
+            let next_origin: u64 = state.payload_index.count;
+            |ranges|::record(@mutable state.payload_index, spans, item.reverse, record.offset +| start, @bytes[start..stop], transport.declared);
+            match state.request.format == Format::Events {
+                true -> save(state, origins, next_origin, item.reverse, transport.flags, Origin { number: number, record: record }),
+                false -> {}
+            };
+        }
+    };
+}
+
+machine save(
+    state: @mutable Scan,
+    origins: @mutable [Origin],
+    origin_slot: u64,
+    reverse: bool8,
+    flags: u16,
+    origin: Origin
+) {
+    let side: u64 = match reverse {
+        true -> 1,
+        false -> 0
+    };
+    match (flags & 2) != 0 && state.opening[side].number == 0 {
+        true -> {
+            state.opening[side] = origin;
+        },
+        false -> {}
+    };
+    match (flags & 1) != 0 && state.closing[side].number == 0 {
+        true -> {
+            state.closing[side] = origin;
+        },
+        false -> {}
+    };
+    match {
+        state.payload_index.count == origin_slot -> {},
+        origin_slot >= origins.length -> {
+            state.payload_index.failure = |raw|::LIMIT;
+        },
+        _ -> {
+            origins[origin_slot] = origin;
+        }
+    };
+}
+
+// Range compaction can change the start of a span. Map the retained
+// suffix back into the original frame by its absolute capture position.
+public machine source(
+    origins: @[Origin],
+    position: u64
+) -> Origin {
+    search(origins, position, 0, origins.length)
+}
+
+machine search(
+    origins: @[Origin],
+    position: u64,
+    low: u64,
+    high: u64
+) -> Origin
+    requires low <= high && high <= origins.length
+    terminates by high - low
+{
+    let middle: u64 = low +| ((high - low) / 2);
+    transition {
+        low >= high || middle < low || middle >= high -> Origin { .. },
+        position < origins[middle].record.offset -> search(origins, position, low, middle),
+        position -| origins[middle].record.offset >= origins[middle].record.captured -> search(origins, position, middle + 1, high),
+        _ -> origins[middle]
+    }
+}

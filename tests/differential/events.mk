@@ -130,3 +130,30 @@ websocket-events:
 	test "$$(wc -l <$(D)/ws-close.reference)" = 1
 	timeout 10 $(EDITCAP) $(WS_INPUT) $(D)/ws-gap.pcapng 4
 	timeout 10 $(INSPECT) $(D)/ws-gap.pcapng --decode websocket 80 | jq -es 'length==1 and .[0].gap==1 and .[0].unpaired==1 and .[0].upgrades==0'
+
+.PHONY: replay-events
+compare: replay-events
+REPLAY = timeout 15 $(INSPECT) $(D)/replay-http2.pcap --follow 1 --large --decode http2
+replay-events:
+	mkdir -p $(D)
+	# Compare complete ordered captures byte-for-byte with live-order dispatch.
+	ulimit -s 6144; for profile in "$(H2_INPUT) http2 38082" "$(TCP_DNS_INPUT) dns 53" "$(MQTT_INPUT) mqtt 19883" "$(WS_INPUT) websocket 80"; do \
+	  read -r path protocol port <<< "$$profile"; \
+	  timeout 10 $(INSPECT) "$$path" --decode "$$protocol" "$$port" >$(D)/ordered.jsonl; \
+	  timeout 10 $(INSPECT) "$$path" --follow 1 --large --decode "$$protocol" | cmp - $(D)/ordered.jsonl; \
+	done
+	timeout 10 $(TSHARK) -n -r $(TLS_INPUT) -d tcp.port==38443,tls -Y 'tcp.stream==1 && tls.handshake.type in {1,2}' -T fields -E occurrence=f -e frame.number -e tcp.stream -e tls.handshake.type >$(D)/replay-hellos.reference
+	timeout 10 $(INSPECT) $(TLS_INPUT) --follow 14 --large --decode tls --tsv tcp.stream,tls.handshake.type --where 'flow.first=14 && tcp.stream=1 && tls.handshake.type in {1,2}' | tail -n+2 | diff -u $(D)/replay-hellos.reference -
+	# Extract DATA lengths from each coalesced peer response on stream 1.
+	gzip -dc tests/differential/http2-peer.pcap.gz >$(D)/replay-http2.pcap
+	timeout 15 $(TSHARK) -n -r $(D)/replay-http2.pcap -d tcp.port==38082,http2 -Y 'tcp.stream==0 && http2.type==0' -T fields -e frame.number -e tcp.stream -e http2.streamid -e http2.type -e http2.length | \
+	  awk -F '\t' '{count=split($$3,stream,",");split($$4,type,",");split($$5,size,",");for(frame=1;frame<=count;frame++)if(stream[frame]==1&&type[frame]==0)print $$1"\t"$$2"\t"stream[frame]"\t"size[frame]}' >$(D)/replay-data.reference
+	test "$$(wc -l <$(D)/replay-data.reference)" = 321
+	ulimit -s 6144; $(REPLAY) --tsv tcp.stream,http2.streamid,http2.data.length --where 'flow.first=1 && flow.reverse=true && http2.streamid=1 && http2.type=0' | tail -n+2 | diff -u $(D)/replay-data.reference -
+	$(REPLAY) --values http2.streamid --capacity 4096 --where 'http2.type=0' | jq -es '.[0].rows==321 and .[1].rows==81 and .[2].rows==402 and .[2].packets==322 and .[3].fin==2'
+	timeout 10 $(EDITCAP) -F pcapng $(D)/replay-http2.pcap $(D)/replay-gap.pcapng 970
+	rc=0; timeout 10 $(INSPECT) $(D)/replay-gap.pcapng --follow 1 --large --decode http2 --tsv http2.streamid >$(D)/refused 2>/dev/null || rc=$$?; test "$$rc" = 9 && test ! -s $(D)/refused
+	for options in '--tsv tls.record.length' '--where mqtt.topic' '--values http2.streamid --capacity 0' '--tsv' '--decode'; do \
+	  rc=0; $(REPLAY) $$options >$(D)/refused 2>/dev/null || rc=$$?; test "$$rc" = 2 && test ! -s $(D)/refused; \
+	done
+	rc=0; timeout 10 $(INSPECT) <(cat $(TLS_INPUT)) --follow 1 --large --decode tls >$(D)/refused 2>/dev/null || rc=$$?; test "$$rc" = 3 && test ! -s $(D)/refused

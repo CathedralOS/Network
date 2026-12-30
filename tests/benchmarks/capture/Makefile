@@ -209,6 +209,23 @@ records: programs
 	ulimit -s 6144 && $(INSPECT) build/bulk-tls.pcap --follow 1 --full --tls >build/bulk-tls.jsonl
 	timeout 30 $(TSHARK) -n -r build/bulk-tls.pcap -d tcp.port==443,tls -Y 'tls.record.length' -T fields -e frame.number -e tls.record.length | awk -F '\t' '{n=split($$2,v,","); for(i=1;i<=n;i++) print $$1 "\t" v[i]}' >build/bulk-tls.reference
 	jq -r 'select(.kind=="tls") | [.end_packet,.payload] | @tsv' build/bulk-tls.jsonl >build/bulk-tls.actual
+	ulimit -s 6144; $(INSPECT) build/bulk-tls.pcap --follow 1 --large --decode tls --tsv tls.record.length | tail -n+2 | diff -u build/bulk-tls.reference -
+	# Insert a duplicate of packet 5 before packet 3. Record 32 now starts
+	# in packet 4 but its last bytes belong to the earlier packet 3.
+	{ head -c136 build/bulk-tls.pcap; dd if=build/bulk-tls.pcap bs=1 skip=32952 count=32760 status=none; tail -c+137 build/bulk-tls.pcap; } >build/repair.pcap
+	timeout 10 $(EDITCAP) -F pcapng build/repair.pcap build/repair.pcapng
+	$(INSPECT) build/repair.pcapng --follow 1 --large --decode tls --tsv tls.record.number,tls.record.start_packet --where 'tls.record.number in {31..33} && tcp.dst_port=443 && flow.first=1' | tail -n+2 | cmp - <(printf '4\t31\t4\n3\t32\t4\n3\t33\t3\n')
+	for options in '' '--capacity 1024'; do \
+	  $(INSPECT) build/repair.pcap --follow 1 --large --decode tls --values tls.record.length $$options | jq -es '.[0].first_packet==4 and .[0].last_packet==68 and .[0].packets==33 and .[0].rows==1024 and .[2].records==1024'; \
+	done
+	printf X | dd of=build/repair.pcap bs=1 seek=199 conv=notrunc status=none
+	rc=0; $(INSPECT) build/repair.pcap --follow 1 --large --decode tls --tsv tls.record.length >build/refused-replay || rc=$$?; test "$$rc" = 9; test ! -s build/refused-replay
+	# Earlier unrelated flows exhaust the global ranking table.
+	$(GENERATE) f </dev/null >build/replay-flows.pcap
+	{ head -c24 build/replay-flows.pcap; for pass in 1 2 3; do tail -c+81 build/replay-flows.pcap | head -c -56; done; tail -c+25 build/bulk-tls.pcap; } >build/late-tls.pcap
+	$(INSPECT) build/late-tls.pcap --follow 24574 --large --decode tls --tsv flow.first,tcp.stream,tls.record.start_packet --where 'flow.first=24574 && tls.record.number=32' | tail -n+2 | cmp - <(printf '24578\t24574\t\t24576\n')
+	$(INSPECT) build/late-tls.pcap --follow 24574 --large --decode tls --where 'tls.record.number=32' | jq -es 'length==2 and (.[0]|has("tcp.stream")|not) and .[1].selected==1 and .[1].records==1024'
+	$(INSPECT) build/late-tls.pcap --follow 24574 --large --decode tls --where 'tcp.stream=0' | jq -es 'length==1 and .[0].selected==0'
 	test "$$(wc -l <build/bulk-tls.reference)" = 1024
 	diff -u build/bulk-tls.reference build/bulk-tls.actual
 	ulimit -s 6144 && $(INSPECT) build/bulk-tls.pcap --decode tls 443 --tsv tls.record.length | tail -n+2 | diff -u build/bulk-tls.reference -
@@ -273,3 +290,14 @@ capacity: programs
 	{ head -c24 build/benchmarks/capture/ports.pcap; for n in {1..128}; do tail -c+25 build/benchmarks/capture/ports.pcap; done; } | \
 	$(INSPECT) /dev/stdin --values frame.number --capacity 1048576 --where 'frame.number<=1048576' | \
 	awk -F'"' 'NR<=1048576 && ($$4!="kind" || $$6!="field_value" || $$14+0!=NR){bad=1} NR==1048577 && /"retained":1048576,"omitted_occurrences":0,"saturated":false/{summary=1} END{if (bad || !summary || NR!=1048577)exit 1}'
+
+# Compare event extraction on a 128 MiB capture. Exclude generation and
+# output normalization from both time/RSS measurements.
+.PHONY: replay
+replay: programs
+	$(GENERATE) T </dev/null >build/replay-long.pcap
+	ulimit -s 6144; timeout 120 $(TIME) -f 'inspect %e %U %S %M' build/inspect/inspect build/replay-long.pcap --follow 1 --large --decode tls --tsv tcp.stream,tls.record.length --where 'flow.first=1 && tcp.stream=0 && tls.record.length' >build/replay-long.tsv
+	timeout 120 $(TIME) -f 'tshark %e %U %S %M' $(TSHARK) -n -r build/replay-long.pcap -d tcp.port==443,tls -Y 'tcp.stream==0 && tls.record.length' -T fields -e frame.number -e tcp.stream -e tls.record.length >build/replay-long.raw
+	awk -F '\t' '{count=split($$3,sizes,",");for(record=1;record<=count;record++)print $$1"\t"$$2"\t"sizes[record]}' build/replay-long.raw >build/replay-long.reference
+	test "$$(wc -l <build/replay-long.reference)" = 130816
+	tail -n+2 build/replay-long.tsv | cmp - build/replay-long.reference

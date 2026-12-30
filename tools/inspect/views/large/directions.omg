@@ -1,0 +1,125 @@
+// Generate ordered decoder input from verified TCP payload intervals.
+// Keep each original record for packet predicates. SYN and FIN are separate
+// internal transitions even when a single capture record also carries data.
+use views/large/sources.omg;
+use views/events/profile.omg;
+use {network_tcp_observe}/ranges.omg;
+use {network_tcp_observe}/export.omg as raw;
+use {network_streams}/ordered.omg as order;
+
+data Cursor [copy] {
+    started: bool8;
+    next: u64;
+    closed: bool8;
+}
+
+public data Walk {
+    forward: Cursor;
+    reverse: Cursor;
+}
+
+public data Piece [copy] {
+    origin: |sources|::Origin;
+    start: u64;
+    direction: |profile|::Direction;
+}
+
+public machine begin(
+    walk: @mutable Walk,
+    spans: @[|ranges|::Range]
+) {
+    walk.forward.next = |ranges|::locate(spans, false, 0);
+    walk.reverse.next = |ranges|::locate(spans, true, 0);
+}
+
+// Progress the lower packet number when both directions can advance.
+// Newer packets supply missing bytes before deferred higher TCP offsets.
+public machine next(
+    walk: @mutable Walk,
+    scan: @|sources|::Scan,
+    spans: @[|ranges|::Range],
+    origins: @[|sources|::Origin]
+) -> Piece {
+    let forward: Piece = pending(walk.forward, scan, spans, origins, false);
+    let reverse: Piece = pending(walk.reverse, scan, spans, origins, true);
+    let result: Piece = match {
+        walk.forward.closed || (!walk.reverse.closed && reverse.origin.number < forward.origin.number) -> {
+            advance(@mutable walk.reverse, reverse.direction.segment.flags);
+            reverse
+        },
+        _ -> {
+            advance(@mutable walk.forward, forward.direction.segment.flags);
+            forward
+        }
+    };
+    result
+}
+
+machine advance(
+    cursor: @mutable Cursor,
+    flags: u16
+) {
+    match {
+        flags == 2 -> {
+            cursor.started = true;
+        },
+        flags == 1 -> {
+            cursor.closed = true;
+        },
+        _ -> {
+            cursor.next = cursor.next +| 1;
+        }
+    };
+}
+
+machine pending(
+    cursor: Cursor,
+    scan: @|sources|::Scan,
+    spans: @[|ranges|::Range],
+    origins: @[|sources|::Origin],
+    reverse: bool8
+) -> Piece {
+    let span_index: u64 = cursor.next;
+    let sender: u64 = match reverse {
+        true -> 1,
+        false -> 0
+    };
+    let peer: u64 = match reverse {
+        true -> 0,
+        false -> 1
+    };
+    let stream: @|raw|::Stream = match reverse {
+        true -> @scan.payload_index.reverse,
+        false -> @scan.payload_index.forward
+    };
+    mutable piece: Piece;
+    mutable segment: |order|::Segment;
+    match {
+        cursor.closed || sender >= 2 -> {},
+        !cursor.started -> {
+            piece.origin = scan.opening[sender];
+            segment.flags = 2;
+            segment.sequence = stream.base -% 1;
+        },
+        span_index < spans.length && spans[span_index].reverse == reverse -> {
+            let span: |ranges|::Range = spans[span_index];
+            piece.origin = |sources|::source(origins, span.source);
+            piece.start = span.source -| piece.origin.record.offset;
+            segment.declared = span.length;
+            segment.sequence = stream.base +% ((span.offset & 0xffffffff) as u32);
+        },
+        _ -> {
+            piece.origin = scan.closing[sender];
+            segment.flags = 1;
+            segment.sequence = stream.base +% ((stream.extent & 0xffffffff) as u32);
+        }
+    };
+    segment.packet = piece.origin.number;
+    piece.direction = |profile|::Direction {
+        sender: sender,
+        peer: peer,
+        segment: segment,
+        from_client: !reverse
+    };
+    piece
+}
