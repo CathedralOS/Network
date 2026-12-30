@@ -4,11 +4,13 @@ use {network_hosted_http}/pinning.omg;
 use {network_hosted_http}/fetch.omg;
 use {network_hosted_psl}/site.omg;
 use {network_hosted_idna}/idna.omg;
+use {network_hosted_idna}/browser.omg as text_url;
 use {network_url}/target.omg as url;
 use {network_cookies}/cookie.omg;
 use {network_cookies}/jar.omg;
 use cookies.omg;
 use model.omg;
+use transport.omg;
 use policy.omg;
 use slots.omg;
 
@@ -23,21 +25,40 @@ machine prepare(
     requires index in Cursor
     terminates by 8u64 - index
 {
+    mutable inactive: |transport|::Profile;
+    inspect(@mutable inactive, session, grant, jobs, index, 0, false)
+}
+
+machine inspect(
+    profile: @mutable |transport|::Profile,
+    session: @|model|::Session,
+    grant: @[u8],
+    jobs: @mutable [|model|::Resource],
+    index: u64,
+    now: u64,
+    record: bool8
+) -> bool8
+    requires index in Cursor
+    terminates by 8u64 - index
+{
     let valid: bool8 = match index < jobs.length && index < 8 {
-        true -> authorize(session, grant, @mutable jobs[index]),
+        true -> authorize(profile, session, grant, @mutable jobs[index], now, record),
         false -> false
     };
     transition {
         index == jobs.length -> true,
         index >= 8 || !valid -> false,
-        _ -> prepare(session, grant, jobs, index + 1)
+        _ -> inspect(profile, session, grant, jobs, index + 1, now, record)
     }
 }
 
 machine authorize(
+    profile: @mutable |transport|::Profile,
     session: @|model|::Session,
     grant: @[u8],
-    job: @mutable |model|::Resource
+    job: @mutable |model|::Resource,
+    now: u64,
+    record: bool8
 ) -> bool8 {
     let n: u64 = job.size;
     mutable empty: |model|::Page;
@@ -47,8 +68,12 @@ machine authorize(
     let valid: bool8 = match n > 0 && n <= 4363 && job.max_encoded <= 67108864 && job.max_decoded <= 65536 {
         false -> false,
         true -> {
-            job.page.target = |idna|::prepare(@job.address[..n]);
-            |policy|::authorized(session, @job.page.target, grant) && job.page.target.path_length > 0 && job.page.target.path_length <= 4096
+            job.page.target = match profile.partition == 0 {
+                true -> |idna|::prepare(@job.address[..n]),
+                false -> |text_url|::prepare(@job.address[..n])
+            };
+            |transport|::apply(profile, @mutable job.page, now, record) == |model|::OK && |policy|::authorized(session, @job.page.target, grant)
+                && job.page.target.path_length > 0 && job.page.target.path_length <= 4096
         }
     };
     valid
@@ -60,6 +85,8 @@ data Batch {
 }
 
 machine run(
+    profile: @mutable |transport|::Profile,
+    credentials: u8,
     route: |pinning|::Destination,
     session: @mutable |model|::Session,
     grant: @[u8],
@@ -75,8 +102,8 @@ machine run(
     let start: u64 = |policy|::now();
     let status: u8 = match {
         count == 0 || count > 8 -> |model|::REFUSED,
-        start == 0 || start < session.last -> |model|::FAILED,
-        !select(session, @mutable batch, jobs, start, 0) -> |model|::LIMIT,
+        start == 0 || start < session.last || start < profile.last -> |model|::FAILED,
+        !select(credentials, session, @mutable batch, jobs, start, 0) -> |model|::LIMIT,
         _ -> {
             session.last = start;
             let result: u8 = blocks? |fetch|::batch_to(
@@ -93,7 +120,7 @@ machine run(
                 result != |fetch|::OK || end < start -> |model|::FAILED,
                 _ -> {
                     session.last = end;
-                    commit(session, grant, @batch, jobs, 0);
+                    commit(profile, credentials, session, grant, @batch, jobs, 0);
                     |model|::OK
                 }
             }
@@ -103,6 +130,7 @@ machine run(
 }
 
 machine context(
+    credentials: u8,
     session: @|model|::Session,
     target_url: @|url|::Target,
     now: u64,
@@ -111,7 +139,7 @@ machine context(
     |cookie|::Context {
         partition: session.partition,
         now: now,
-        credentials: |cookie|::SAME_ORIGIN,
+        credentials: credentials,
         same_origin: true,
         same_site: true,
         navigation: navigation,
@@ -122,6 +150,7 @@ machine context(
 }
 
 machine select(
+    credentials: u8,
     session: @mutable |model|::Session,
     batch: @mutable Batch,
     jobs: @mutable [|model|::Resource],
@@ -134,8 +163,8 @@ machine select(
     let valid: bool8 = match index < jobs.length && index < 8 {
         false -> false,
         true -> {
-            let ctx: |cookie|::Context = context(session, @jobs[index].page.target, now, false);
-            let selected: |jar|::Result = |jar|::header(@mutable session.cookies[..], @jobs[index].page.target, @ctx, @mutable batch.policies[index].cookie[..]);
+            let ctx: |cookie|::Context = context(credentials, session, @jobs[index].page.target, now, false);
+            let selected: |jar|::Result = select_header(session, @jobs[index].page.target, @ctx, @mutable batch.policies[index].cookie[..]);
             batch.policies[index].cookie_length = selected.length;
             batch.policies[index].max_encoded = jobs[index].max_encoded;
             batch.policies[index].max_decoded = jobs[index].max_decoded;
@@ -148,11 +177,13 @@ machine select(
     transition {
         index == jobs.length -> true,
         index >= 8 || !valid -> false,
-        _ -> select(session, batch, jobs, now, index + 1)
+        _ -> select(credentials, session, batch, jobs, now, index + 1)
     }
 }
 
 machine commit(
+    profile: @mutable |transport|::Profile,
+    credentials: u8,
     session: @mutable |model|::Session,
     grant: @[u8],
     batch: @Batch,
@@ -164,18 +195,29 @@ machine commit(
 {
     match index < jobs.length && index < 8 {
         true -> {
-            let outcome: u8 = receive(session, grant, @batch.requests[index], @batch.policies[index].response_fields, @mutable jobs[index], false);
+            let outcome: u8 = receive(
+                profile,
+                credentials,
+                session,
+                grant,
+                @batch.requests[index],
+                @batch.policies[index].response_fields,
+                @mutable jobs[index],
+                false
+            );
             jobs[index].page.outcome = outcome;
         },
         false -> {}
     };
     transition {
         index >= jobs.length || index >= 8 -> {},
-        _ -> commit(session, grant, batch, jobs, index + 1)
+        _ -> commit(profile, credentials, session, grant, batch, jobs, index + 1)
     }
 }
 
 machine receive(
+    profile: @mutable |transport|::Profile,
+    credentials: u8,
     session: @mutable |model|::Session,
     grant: @[u8],
     request: @|fetch|::Job,
@@ -199,7 +241,14 @@ machine receive(
         response.outcome != |fetch|::OK -> |model|::FAILED,
         _ -> {
             job.page.status = response.status;
-            let ctx: |cookie|::Context = context(session, @target_url, session.last, navigation);
+            let ctx: |cookie|::Context = context(credentials, session, @target_url, session.last, navigation);
+            match profile.partition != 0 {
+                true -> {
+                    profile.last = session.last;
+                    |transport|::learn(profile, @target_url, fields, ctx.registrable, session.last, 0);
+                },
+                false -> {}
+            };
             mutable seen: |cookies|::Seen;
             |cookies|::accept(session, @target_url, @ctx, fields, @mutable job.page, @mutable seen, 0);
             let status: u32 = response.status;
@@ -208,9 +257,16 @@ machine receive(
             match {
                 seen.types > 1 || seen.locations > 1 || status == 304 -> |model|::INVALID,
                 moved && location > 0 && location <= 2048 -> {
-                    job.page.target = |idna|::redirect(@target_url, @response.location.bytes[..location]);
+                    job.page.target = match profile.partition == 0 {
+                        true -> |idna|::redirect(@target_url, @response.location.bytes[..location]),
+                        false -> |text_url|::redirect(@target_url, @response.location.bytes[..location])
+                    };
                     job.page.hops = 1;
-                    match |policy|::authorized(session, @job.page.target, grant) {
+                    match |transport|::apply(profile, @mutable job.page, session.last, true) == |model|::OK && |policy|::authorized(
+                            session,
+                            @job.page.target,
+                            grant
+                        ) {
                         true -> |model|::REDIRECT,
                         false -> |model|::REFUSED
                     }
@@ -226,4 +282,16 @@ machine receive(
         }
     };
     result
+}
+
+machine select_header(
+    session: @mutable |model|::Session,
+    target: @|url|::Target,
+    ctx: @|cookie|::Context,
+    out: @mutable [u8]
+) -> |jar|::Result {
+    transition ctx.credentials == 0 {
+        true -> |jar|::Result { status: |jar|::OK, .. },
+        false -> |jar|::header(@mutable session.cookies[..], target, ctx, out)
+    }
 }

@@ -19,6 +19,13 @@ arguments in order.
    The [DNSSEC contract](../dnssec/#application-contract) applies.
 4. A 1–300000 millisecond budget and one to eight mutable resource slots.
 
+Use `strict_visit` with a mutable [Browser](../navigation/#browser-profile-for-pools)
+and an explicit credentials mode in place of the ordinary session. The
+other arguments stay the same. This variant checks text URL normalization,
+HSTS and credentials mode before any DNS contact, and again before opening
+the pool. The profile may bind its partition and trust path on a refused
+URL. A successful DNS check by itself cannot bind the origin session.
+
 A browser preflight checks the partition, trust path, origin, addresses
 and slot budgets before any DNS call. A failed check cannot bind a fresh
 session. After IDNA and URL normalization, only the address family of
