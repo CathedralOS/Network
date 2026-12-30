@@ -357,6 +357,14 @@ packets by the initiating direction and packet ID. Independent
 publishers can both use the same number. An unnumbered CONNECT or
 PINGREQ uses the expected response type. QoS 0 has no reply.
 
+For [exchange capture](../../tools/inspect/guides/captures.md#save-an-mqtt-exchange),
+`Finding.exchange_slot` identifies the same opening control and every
+matched reply through its terminal control. Values 1–16 are local to
+the active exchange in this queue. The next request may immediately
+reuse a freed slot. Keep a separate queue per connection and save packet
+and control numbers for durable evidence. A zero slot identifies no
+trusted link, including disputed keys and controls without a reply.
+
 The queue keeps up to 16 outstanding or disputed keys. A completed
 exchange releases its key immediately. Overlapping requests, a DUP
 publication or an unexpected stage on a retained key prevents further

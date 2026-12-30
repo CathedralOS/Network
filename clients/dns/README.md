@@ -95,6 +95,9 @@ unpredictable production IDs and source ports.
 
 ## Authenticated resolver cache
 
+[DoQ](../../hosted/doq/) uses a distinct transport identifier from DoH and DoT.
+A matching port and server name alone cannot share their entries.
+
 [session.omg](session.omg) binds an eight-entry answer cache to one
 trusted resolver configuration and application partition. A session
 belongs to a trusted caller. Never deserialize it from network or

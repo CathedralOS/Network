@@ -617,6 +617,23 @@ while the broker uses the same ID. A length-preserving edit introduces
 17 unacknowledged requests. These negative cases intentionally leave
 packet checksums unchanged. The inspector runs with a 4 MiB stack.
 
+### MQTT exchange capture
+
+Run `make -f tests/differential/Makefile mqtt-exchanges`. For both
+protocol levels, [the comparison](mqtt-exchanges.mk) gets each
+publisher's segments and control packet IDs from TShark. Selecting
+any one stage must reproduce the same editcap bytes. The large fixture
+has a split QoS 2 publication in each direction on separate connections.
+The smaller bidirectional sample reuses IDs concurrently. It also
+exercises terminal replies in reverse order.
+
+Additional copies change only fixture bytes to exercise two publications
+in one segment, a duplicate and a negative MQTT 5 PUBREC. The negative
+case extends the final packet and updates the PCAP, IPv4 and MQTT
+lengths. The tests parse these deliberately modified captures offline
+without transport checksum validation. Both isolated Mosquitto recipes
+also compare exchange bytes against fresh traffic.
+
 ### MQTT 5 control packets
 
 Run `make -f tests/differential/Makefile mqtt5-events`. The
