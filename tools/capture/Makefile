@@ -22,7 +22,7 @@ check: build
 	  rc=0; $(C) --offline $(SRC)/loopback.pcap "$$port" 1 1 </dev/null >$(D)/bad 2>/dev/null || rc=$$?; \
 	  test $$rc = 2 && test ! -s $(D)/bad || exit 1; \
 	done
-	rc=0; $(C) --offline tools/inspect/tcp.pcap 58322 2 1 </dev/null >$(D)/bad 2>/dev/null || rc=$$?; test $$rc = 5
+	rc=0; $(C) --offline tools/inspect/fixtures/tcp.pcap 58322 2 1 </dev/null >$(D)/bad 2>/dev/null || rc=$$?; test $$rc = 5
 	rc=0; $(C) --offline $(SRC)/loopback.pcap 58322 2 1 </dev/null >/dev/full 2>/dev/null || rc=$$?; test $$rc = 7
 	head -c -1 $(SRC)/loopback.pcap >$(D)/truncated.pcap
 	rc=0; $(C) --offline $(D)/truncated.pcap 58322 10 1 </dev/null >$(D)/partial.pcap 2>/dev/null || rc=$$?; test $$rc = 8

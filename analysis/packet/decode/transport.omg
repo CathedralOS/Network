@@ -1,0 +1,319 @@
+// internet.omg supplies addresses and lengths. Describe complete transport headers before any UDP payload decoding.
+use {network_tcp}/options.omg as opt;
+use {network_icmp}/wire.omg as icmp;
+use {network_tcp}/wire.omg as tcp;
+use {network_udp}/wire.omg as udp;
+use {network_internet}/bytes.omg as be;
+use layers.omg as layer;
+use decode/applications.omg;
+use evidence.omg;
+
+public data Context [copy] {
+    v6: bool8;
+    uncertain: bool8;
+    src: u32;
+    dst: u32;
+    source: [u8; 16];
+    destination: [u8; 16];
+}
+
+public machine half(
+    bytes: @[u8],
+    at: u64
+) -> u64
+    requires at <= bytes.length && 8 <= bytes.length - at
+{
+    ((|be|::dword(bytes, at) as u64) << 32) | (|be|::dword(bytes, at + 4) as u64)
+}
+
+machine describe(
+    report: @mutable |evidence|::Report,
+    context: Context,
+    protocol: u8,
+    source: u16,
+    destination: u16,
+    offset: u64,
+    header: u64,
+    captured: u64,
+    declared: u64
+) {
+    report.transport.protocol = protocol;
+    report.transport.source.port = source;
+    report.transport.destination.port = destination;
+    report.transport.offset = offset;
+    report.transport.header = header;
+    report.transport.captured = captured;
+    report.transport.declared = declared;
+    match context.v6 {
+        true -> {
+            report.transport.version = 6;
+            report.transport.source.high = half(@context.source[..], 0);
+            report.transport.source.low = half(@context.source[..], 8);
+            report.transport.destination.high = half(@context.destination[..], 0);
+            report.transport.destination.low = half(@context.destination[..], 8);
+        },
+        false -> {
+            report.transport.version = 4;
+            report.transport.source.low = context.src as u64;
+            report.transport.destination.low = context.dst as u64;
+        }
+    };
+}
+
+public machine transport(
+    report: @mutable |evidence|::Report,
+    bytes: @[u8],
+    base: u64,
+    declared: u64,
+    protocol: u8,
+    context: Context
+) -> u8
+    requires base <= 524288 && bytes.length <= 262144
+{
+    transition {
+        protocol == 17 -> datagram(report, bytes, base, declared, context),
+        protocol == 6 -> segment(report, bytes, base, declared, context),
+        (protocol == 1 && !context.v6) || (protocol == 58 && context.v6) -> control(report, bytes, base, declared, context),
+        _ -> |evidence|::UNSUPPORTED
+    }
+}
+
+machine udp_status(
+    bytes: @[u8],
+    context: Context
+) -> u8 {
+    transition {
+        context.uncertain -> |udp|::UNVERIFIED,
+        context.v6 -> |udp|::verify_ipv6(bytes, @context.source, @context.destination),
+        _ -> |udp|::verify_ipv4(bytes, context.src, context.dst)
+    }
+}
+
+machine segment(
+    report: @mutable |evidence|::Report,
+    bytes: @[u8],
+    base: u64,
+    declared: u64,
+    context: Context
+) -> u8
+    requires base <= 524288
+{
+    let view: |tcp|::View = |tcp|::decode(bytes);
+    let extent: u64 = match view.header_length < 20 {
+        true -> 20,
+        false -> view.header_length
+    };
+    |evidence|::enter(report, |layer|::TCP, base, extent, declared, true);
+    match view.status == |tcp|::OK && view.header_length <= declared {
+        true -> {
+            describe(report, context, 6, view.source_port, view.destination_port, base, view.header_length, bytes.length, declared);
+            report.transport.flags = view.flags;
+            report.transport.sequence = view.sequence;
+        },
+        false -> {}
+    };
+    let verified: u8 = match {
+        context.uncertain || bytes.length != declared -> |tcp|::UNVERIFIED,
+        context.v6 -> |tcp|::verify_ipv6(bytes, @context.source, @context.destination),
+        _ -> |tcp|::verify_ipv4(bytes, context.src, context.dst)
+    };
+    match bytes.length >= 20 {
+        true -> {
+            |evidence|::add(report, 70, base, 2, view.source_port as u64);
+            |evidence|::add(report, 71, base + 2, 2, view.destination_port as u64);
+            |evidence|::add(report, 72, base + 4, 4, view.sequence as u64);
+            |evidence|::add(report, 73, base + 8, 4, view.acknowledgment as u64);
+            |evidence|::add(report, 74, base + 12, 1, view.header_length);
+            |evidence|::add(report, 75, base + 12, 2, view.flags as u64);
+            |evidence|::add(report, 76, base + 14, 2, view.window as u64);
+            |evidence|::add(report, 77, base + 16, 2, view.checksum as u64);
+            |evidence|::add(report, 78, base + 16, 2, verified as u64);
+            |evidence|::add(report, 79, base + 18, 2, view.urgent as u64);
+            let header_bytes: u64 = view.header_length;
+            match header_bytes >= 20 && header_bytes <= declared {
+                true -> |evidence|::add(report, 110, base + 12, 1, declared - header_bytes),
+                false -> {}
+            };
+            flags(report, base + 13, view.flags as u64, 0);
+            match view.status == |tcp|::OK && header_bytes >= 20 && header_bytes <= declared && header_bytes <= bytes.length {
+                true -> options(report, @bytes[20..header_bytes], base + 20, 0, 40),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        declared < 20 || view.header_length > declared -> |evidence|::INVALID,
+        bytes.length < declared && view.status == |tcp|::OK -> |evidence|::SHORT,
+        _ -> view.status
+    }
+}
+
+machine control(
+    report: @mutable |evidence|::Report,
+    bytes: @[u8],
+    base: u64,
+    declared: u64,
+    context: Context
+) -> u8
+    requires base <= 524288
+{
+    let view: |icmp|::View = match context.v6 {
+        true -> |icmp|::decode_ipv6(bytes, @context.source, @context.destination),
+        false -> |icmp|::decode_ipv4(bytes)
+    };
+    let kind: u8 = match context.v6 {
+        true -> |layer|::ICMP6,
+        false -> |layer|::ICMP
+    };
+    |evidence|::enter(report, kind, base, 8, declared, true);
+    match bytes.length >= 4 {
+        true -> {
+            |evidence|::add(report, 60, base, 1, view.kind as u64);
+            |evidence|::add(report, 61, base + 1, 1, view.code as u64);
+            |evidence|::add(report, 62, base + 2, 2, view.checksum as u64);
+            let verified: u64 = match {
+                (context.v6 && context.uncertain) || bytes.length != declared || bytes.length < 8 -> 4,
+                view.checksum_valid -> 2,
+                _ -> 3
+            };
+            |evidence|::add(report, 63, base + 2, 2, verified);
+        },
+        false -> {}
+    };
+    match {
+        view.echo -> {
+            |evidence|::add(report, 64, base + 4, 2, view.identifier as u64);
+            |evidence|::add(report, 65, base + 6, 2, view.sequence as u64);
+        },
+        view.error_message -> {
+            |evidence|::add(report, 66, base + 4, 4, view.detail as u64);
+            match {
+                context.v6 && view.kind == 2 -> |evidence|::add(report, 67, base + 4, 4, view.mtu as u64),
+                !context.v6 && view.kind == 3 && view.code == 4 -> |evidence|::add(report, 67, base + 6, 2, view.mtu as u64),
+                _ -> {}
+            };
+        },
+        _ -> {}
+    };
+    transition {
+        declared < 8 -> |evidence|::INVALID,
+        bytes.length < declared && view.status == |icmp|::OK -> |evidence|::SHORT,
+        _ -> view.status
+    }
+}
+
+machine datagram(
+    report: @mutable |evidence|::Report,
+    bytes: @[u8],
+    base: u64,
+    declared: u64,
+    context: Context
+) -> u8
+    requires base <= 524288 && bytes.length <= 262144
+{
+    let datagram_view: |udp|::View = |udp|::decode(bytes);
+    |evidence|::enter(report, |layer|::UDP, base, 8, datagram_view.total_length, bytes.length >= 8);
+    let end: u64 = match datagram_view.total_length < bytes.length {
+        true -> datagram_view.total_length,
+        false -> bytes.length
+    };
+    match bytes.length >= 8 && datagram_view.status != |udp|::INVALID && datagram_view.total_length >= 8 && datagram_view.total_length <= declared {
+        true -> describe(report, context, 17, datagram_view.source_port, datagram_view.destination_port, base, 8, end, datagram_view.total_length),
+        false -> {}
+    };
+    match bytes.length >= 8 {
+        true -> {
+            |evidence|::add(report, 20, base, 2, datagram_view.source_port as u64);
+            |evidence|::add(report, 21, base + 2, 2, datagram_view.destination_port as u64);
+            |evidence|::add(report, 22, base + 4, 2, datagram_view.total_length);
+            |evidence|::add(report, 23, base + 6, 2, datagram_view.checksum as u64);
+            |evidence|::add(report, 24, base + 6, 2, udp_status(bytes, context) as u64);
+        },
+        false -> {}
+    };
+    transition {
+        declared < 8 || datagram_view.status == |udp|::INVALID || datagram_view.total_length > declared -> |evidence|::INVALID,
+        end < 8 || end > bytes.length -> |evidence|::SHORT,
+        !context.v6 && ((datagram_view.source_port == 67 && datagram_view.destination_port == 68) || (datagram_view.source_port == 68 && datagram_view.destination_port == 67)) ->
+            |applications|::dhcp_payload(report, @bytes[8..end], base + 8),
+        datagram_view.source_port != 53 && datagram_view.destination_port != 53 -> datagram_view.status,
+        _ -> |applications|::dns_payload(report, @bytes[8..end], base + 8)
+    }
+}
+
+machine flags(
+    report: @mutable |evidence|::Report,
+    offset: u64,
+    value: u64,
+    index: u16
+)
+    terminates by 8u16 -| index
+{
+    match index < 8 {
+        true -> |evidence|::add(report, 111 + index, offset, 1, value & 1),
+        false -> {}
+    };
+    transition {
+        index >= 8 -> {},
+        _ -> flags(report, offset, value >> 1, index + 1)
+    }
+}
+
+machine options(
+    report: @mutable |evidence|::Report,
+    bytes: @[u8],
+    base: u64,
+    at: u64,
+    budget: u64
+)
+    terminates by budget
+{
+    let option_view: |opt|::Option = |opt|::read(bytes, at);
+    let start: u64 = base +| at;
+    match {
+        budget == 0 || option_view.status != |opt|::OK -> {},
+        option_view.kind == |opt|::MSS -> |evidence|::add(report, 119, start +| 2, 2, option_view.value as u64),
+        option_view.kind == |opt|::WINDOW_SCALE -> |evidence|::add(report, 120, start +| 2, 1, option_view.value as u64),
+        option_view.kind == |opt|::SACK_PERMITTED -> |evidence|::add(report, 121, start, 2, 1),
+        option_view.kind == |opt|::TIMESTAMP -> {
+            |evidence|::add(report, 122, start +| 2, 4, option_view.value as u64);
+            |evidence|::add(report, 123, start +| 6, 4, option_view.echo as u64);
+        },
+        option_view.kind == |opt|::SACK -> sacks(report, bytes, start, at, 0, option_view.value as u64),
+        _ -> {}
+    };
+    transition {
+        budget == 0 || option_view.status != |opt|::OK || option_view.next <= at || option_view.next >= bytes.length -> {},
+        _ -> options(report, bytes, base, option_view.next, budget - 1)
+    }
+}
+
+machine sacks(
+    report: @mutable |evidence|::Report,
+    bytes: @[u8],
+    start: u64,
+    at: u64,
+    index: u64,
+    block_count: u64
+)
+    terminates by 4u64 -| index
+{
+    match index < block_count && index < 4 {
+        true -> {
+            let block: |opt|::Block = |opt|::block(bytes, at, index);
+            match block.status == |opt|::OK {
+                true -> {
+                    |evidence|::add(report, 124, start +| (2 + 8 * index), 4, block.left as u64);
+                    |evidence|::add(report, 125, start +| (6 + 8 * index), 4, block.right as u64);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        index >= block_count || index >= 4 -> {},
+        _ -> sacks(report, bytes, start, at, index + 1, block_count)
+    }
+}

@@ -1,5 +1,13 @@
 # Packet evidence
 
+From the [offline inspector](../../tools/inspect/), start in
+[inspect.omg](inspect.omg) for field names, link selection and frame offsets.
+Follow [IP and extensions](decode/internet.omg) into
+[transport](decode/transport.omg) and [DNS or DHCP](decode/applications.omg).
+Each layer appends fields through [evidence.omg](evidence.omg), which bounds
+the report and clips child spans to their parent. Keep link decoding in
+[link.omg](link.omg) and shared tree definitions in [layers.omg](layers.omg).
+
 Call `inspect(frame, link_type, original_length)` on one record. The returned
 Report owns up to 64 numeric fields and no references into the capture.
 Offsets start at the first byte of the frame. Add the capture record's offset

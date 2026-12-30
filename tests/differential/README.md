@@ -16,7 +16,7 @@ rows exercised 118 names locally.
 | --- | --- | ---: |
 | [DNS](../replay/dns.pcap) | PCAP, PCAPNG, PCAPNG cut after UDP headers | 6 |
 | [Mixed](mixed.pcap) | PCAP, PCAPNG, one TCP packet cut after its header | 31 |
-| [TCP](../../tools/inspect/tcp.pcap) | IPv4 link type PCAP | 5 |
+| [TCP](../../tools/inspect/fixtures/tcp.pcap) | IPv4 link type PCAP | 5 |
 | [Capture link types](links.pcapng) | PCAPNG with NULL, LOOP, SLL, SLL2 interfaces | 6 |
 | [TCP options](tcp-options.pcap) | SYN options and an ACK with two SACK blocks | 2 |
 | [IPv6 extensions](ipv6-options.pcap) | Routing, atomic Fragment and Authentication headers | 3 |
@@ -89,7 +89,7 @@ hierarchy omits IPv6 extensions, DNS subfields, zero-byte speculative
 layers and TShark's data and diagnostic leaves. It combines the two SLL
 versions and the two BSD loopback link types.
 
-The seven-record [binary export fixture](../../tools/inspect/export.pcap)
+The seven-record [binary export fixture](../../tools/inspect/fixtures/export.pcap)
 contains a synthetic TCP handshake, two payloads and an orderly shutdown.
 It uses raw IPv4 with valid IP and TCP checksums. Both binary output
 directions are compared with TShark's `-z follow,tcp,raw,0` in hex.
@@ -133,5 +133,5 @@ uses editcap to isolate each accepted pair by original packet numbers
 fragments and the deliberate cross-interface and cross-VLAN ambiguity.
 Two-pass TShark reassembly checks source order, length, UDP ports and
 checksum validity, DNS ID and question type against the inspector's
-filtered reconstructed rows. The [full unfiltered output](../../tools/inspect/fragments.jsonl)
+filtered reconstructed rows. The [full unfiltered output](../../tools/inspect/fixtures/fragments.jsonl)
 checks the other fragment events separately.

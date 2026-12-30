@@ -1,5 +1,11 @@
 # Offline packet inspector
 
+Start in [main.omg](main.omg) for mode selection and the scan loop. Follow
+[input.omg](input.omg) for record reads, [views](views/) for mode-specific
+work and [output.omg](output.omg) for shared output. The
+[packet inspector](../../analysis/packet/) owns field interpretation.
+[Fixtures](fixtures/) pair synthetic inputs with expected exports.
+
 Build the Linux x86-64 command from the Network root. Supply a local classic PCAP or PCAPNG file of any size representable by a 64-bit byte offset. Each line of standard output is one packet. An optional exact field name projects the fields on every packet. Repeated names preserve every occurrence in order. An absent field yields an empty array. Omitting the field or passing an empty string includes all available fields.
 
 ```sh
@@ -24,8 +30,8 @@ the reconstructed IP packet.
 
 ```sh
 build/inspect/inspect tests/differential/links.pcapng --tsv sll.interface_index --where 'frame.interface=3 && frame.number>=5 && frame.length>70'
-build/inspect/inspect tools/inspect/section-selection.pcapng --where 'frame.truncated=true && !frame.time_ticks'
-build/inspect/inspect tools/inspect/fragments.pcapng --reassemble --where 'frame.number=6 && frame.status=ok'
+build/inspect/inspect tools/inspect/fixtures/section-selection.pcapng --where 'frame.truncated=true && !frame.time_ticks'
+build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble --where 'frame.number=6 && frame.status=ok'
 ```
 
 Select up to 16 comma-separated names. JSON preserves every selected occurrence in wire order. `--tsv` writes a header even when nothing matches. Its first column is the packet number. Subsequent columns follow the requested order, with decimal values, empty cells for missing fields and comma-separated repeated values. The TSV projection omits status and provenance. Use JSON to verify them. Raw byte searches run on the captured frame and do not export matching bytes.
@@ -49,17 +55,17 @@ Packet status describes the [dissector](../../analysis/packet/inspect.omg) resul
 
 ```sh
 build/inspect/inspect tests/replay/dns.pcap --conversations
-build/inspect/inspect tools/inspect/tcp.pcap --follow 1
-build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --hex
+build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1
+build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 --hex
 ```
 
 `--conversations` groups observed TCP and UDP traffic across the entire capture. Each JSON row identifies one [conversation](../../analysis/conversations/) by its first packet number. Endpoints A and B are the first sender and recipient. IP addresses use two unsigned decimal strings in network order, with IPv4 in the low word. The VLAN stack encodes tag count, outer VLAN ID and inner VLAN ID at bit offsets 24, 12 and 0. Counts per sender include retransmissions. Captured and original sizes refer to frames, payload to captured transport data. The final summary reports skipped packets and packets excluded by the 4096-conversation bound. Check these counts for incomplete coverage.
 
 `--follow FIRST` selects a TCP conversation by that first packet number, emits its conversation row and then two directional stream reports. Both modes read through EOF before emitting results. Neither accepts field projection or a predicate. Use the same capture for both commands.
 
-Each direction retains up to 4096 bytes of [TCP evidence](../../analysis/tcp/). Check the direction’s rejection counts and boundary conflicts before interpreting its spans. Span offsets start at the direction’s sequence base. Each span names the first contributing packet, with zero for a gap, and the first conflicting packet, with zero for none. Spans split at 512 bytes or a change in provenance. Disputed and missing ranges remain explicit. The synthetic [TCP capture](tcp.pcap) has one missing byte, one disputed byte, a retransmission and one byte in the reverse direction.
+Each direction retains up to 4096 bytes of [TCP evidence](../../analysis/tcp/). Check the direction’s rejection counts and boundary conflicts before interpreting its spans. Span offsets start at the direction’s sequence base. Each span names the first contributing packet, with zero for a gap, and the first conflicting packet, with zero for none. Spans split at 512 bytes or a change in provenance. Disputed and missing ranges remain explicit. The synthetic [TCP capture](fixtures/tcp.pcap) has one missing byte, one disputed byte, a retransmission and one byte in the reverse direction.
 
-**`--hex` exposes payload data.** Only use it on captures authorized for payload inspection. It adds lower-case hexadecimal data to observed spans and a second `alternative` string to disputed spans. Neither is present on a gap. See [expected output](follow.jsonl) for the synthetic example.
+**`--hex` exposes payload data.** Only use it on captures authorized for payload inspection. It adds lower-case hexadecimal data to observed spans and a second `alternative` string to disputed spans. Neither is present on a gap. See [expected output](fixtures/follow.jsonl) for the synthetic example.
 
 ## Exit codes
 
@@ -89,9 +95,9 @@ On Linux, `inspect /dev/stdin` can consume a finite, authorized offline capture 
 ## Fragment reassembly
 
 ```sh
-build/inspect/inspect tools/inspect/fragments.pcapng --reassemble
-build/inspect/inspect tools/inspect/fragments.pcapng --where 'ipv4.flags.mf=true || ipv6.fragment_more=true'
-build/inspect/inspect tools/inspect/fragments.pcapng --reassemble --where 'dns.id=0x1234 && ipv6.destination.length=8'
+build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble
+build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --where 'ipv4.flags.mf=true || ipv6.fragment_more=true'
+build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble --where 'dns.id=0x1234 && ipv6.destination.length=8'
 ```
 
 This mode emits only IP fragment evidence and completed datagrams. Run
@@ -132,11 +138,11 @@ the clock uses elapsed capture time in whole milliseconds relative to its
 first timestamp. Constant interface offsets cancel. Backward timestamps and
 untimed arrivals leave the clock unchanged. The stream is never reordered.
 
-The [13-packet synthetic capture](fragments.pcapng) splits DNS queries across
+The [13-packet synthetic capture](fixtures/fragments.pcapng) splits DNS queries across
 IPv4 and IPv6 fragments. It exercises two clocks, reversed arrival, an IPv4
 duplicate, a timed-out datagram, backward time, IPv6 Destination Options,
 overlap rejection, VLAN separation and two sections. The
-[expected output](fragments.jsonl) has exactly three reconstructed DNS
+[expected output](fixtures/fragments.jsonl) has exactly three reconstructed DNS
 queries at records 4, 6 and 8. A TShark 4.4.19 comparison also found valid
 UDP checksums and DNS ID 4660 there. It additionally combined records
 across interfaces at packet 2 and VLANs at packet 12. This inspector
@@ -167,8 +173,8 @@ packet is interpolated into an unquoted label or emitted as raw text.
 ## Application framing while following TCP
 
 ```sh
-build/inspect/inspect tools/inspect/application.pcap --follow 1 --http
-build/inspect/inspect tools/inspect/application.pcap --follow 9 --tls
+build/inspect/inspect tools/inspect/fixtures/application.pcap --follow 1 --http
+build/inspect/inspect tools/inspect/fixtures/application.pcap --follow 9 --tls
 ```
 
 Each command emits the ordinary TCP conversation and span rows followed
@@ -182,7 +188,7 @@ upgrade. This does not verify the handshake. `--tls` reports complete
 outer records only. Neither mode guesses protocol or stream alignment
 based on a port or content search.
 
-The [synthetic capture](application.pcap) has a split GET at packets 4
+The [synthetic capture](fixtures/application.pcap) has a split GET at packets 4
 and 5, a 101 response, a masked WebSocket text frame and two server
 frames. Its second conversation contains three TLS-shaped outer records
 with synthetic contents. Every application row references its directional
@@ -241,8 +247,8 @@ protocol tables, timestamp rules and interpretation of missing evidence.
 authorized inputs and redirect output to a file. Never execute the bytes.
 
 ```sh
-build/inspect/inspect tools/inspect/export.pcap --follow 1 --raw-a >build/sent.bin
-build/inspect/inspect tools/inspect/export.pcap --follow 1 --raw-b >build/received.bin
+build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-a >build/sent.bin
+build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-b >build/received.bin
 ```
 
 The selected direction is the sender named `a` or `b` in the conversation
@@ -349,11 +355,11 @@ layout. Readers using libpcap may require a single link type and snapshot
 length across PCAPNG interfaces. Use TShark or inspect for mixed-link
 captures.
 
-The independent [section selection fixture](section-selection.pcapng)
+The independent [section selection fixture](fixtures/section-selection.pcapng)
 combines a big-endian Simple Packet and a little-endian Enhanced Packet,
 declared section lengths, binary resolution, a negative seconds offset,
 a packet comment, no-copy options and a synthetic secrets block. Filtering
-for `frame.contains=450000` produces this [expected subset](section-subset.pcapng).
+for `frame.contains=450000` produces this [expected subset](fixtures/section-subset.pcapng).
 
 ## TCP options and flags
 
