@@ -81,7 +81,7 @@ and bodies from unrelated exchanges. Protect both the output and command
 history. Use `--interval` for counts over time. Use the dedicated
 [HTTP/1.1](events.md#query-http11-across-conversations) or
 [HTTP/2](events.md#query-cleartext-http2-across-conversations) profile
-for response times, body lengths, exchange capture and file-backed replay.
+for response times, body lengths and file-backed replay.
 
 The final `web_summary` counts connections with observed requests by
 version. `undecided` includes connections without a complete request.
@@ -89,3 +89,30 @@ Inspect `gap`, `invalid`, `header_errors`, `stream_errors`, `pending`
 and `stream_resets` for missing or cancelled responses. The [same
 ordered TCP rules](events.md#check-recent-retransmissions) apply.
 Encrypted traffic, h2c upgrades and HTTP/3 are outside this profile.
+
+## Save exchanges across both versions
+
+Use `--capture-exchanges` on a seekable file to include the request,
+its reply and the packets carrying either body. This command extracts
+the GET for `/part` and the PUT for `/replace` from the example above.
+
+```sh
+build/inspect/inspect build/mixed.pcapng --decode web 38080,38084 \
+    --capture-exchanges --where 'web.response.request_path=/part || web.response.request_path=/replace' \
+    >build/exchanges.pcapng
+```
+
+The result keeps both interface descriptions and 11 original packets
+in capture order. A response status can select HTTP/2 DATA and trailers
+that follow the matching row. **Every saved packet retains all bytes.**
+This can expose full query strings, credentials and unrelated exchanges.
+Use `--capture-flows` to retain the TCP handshakes, prefaces and HPACK
+history that a standalone decode may need.
+
+Both [HTTP/1.1](captures.md#save-an-http-exchange) and
+[HTTP/2](captures.md#save-an-http2-exchange) indexes run during the
+same two scans. Together they reserve about 6.8 MiB on Linux x86-64.
+A selected HTTP/1.1 request without a final response or incomplete
+HTTP/2 history, even on an unselected stream, fails with code 10
+before output. A full index fails with code 4. Always check the exit
+code before using the file.

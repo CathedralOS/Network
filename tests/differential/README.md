@@ -892,7 +892,10 @@ status blocks. A single filter can select successful GET and PUT
 responses across both ports. [Same-port traffic](web-mixed.awk)
 interleaves a split POST method, HTTP/2 preface, SETTINGS and
 CONTINUATION. A 102-connection replay checks that provisional parser
-scratch is released after each choice.
+scratch is released after each choice. [Exchange export](web-capture.mk)
+checks both bodies and all contributing TCP segments against TShark,
+including 11 original packets in two capture sections. It also verifies
+that incomplete exchanges and exhausted frame history withhold output.
 
 ## HTTP/2 response timing
 
