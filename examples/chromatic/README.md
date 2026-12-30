@@ -97,6 +97,24 @@ The [navigation Build](navigation/build.omg) keeps the URL and CSS tests free of
 device and kernel bindings. The staged check verifies the Chromatic
 revision and archives its committed sources.
 
+### Compile all four guest entries
+
+With the same sibling checkouts, Network's compiler and GNU readelf,
+run the [CI check](../../.github/workflows/verify.yml) locally.
+
+```bash
+make -f examples/cathedral/Makefile check-browser
+```
+
+The [recipe](../cathedral/Makefile) stages four separate source trees.
+It compiles this linked document and the [gallery](../gallery/) for
+IPv4, then the [private cache](../gallery/reload/) and
+[redirect chains](../gallery/redirects/) for IPv6. It checks the
+exported `omega_app_step` in each x86-64 shared library and compares
+the navigation and gallery cache tests on native and Psi. The check
+ends before packaging or booting and needs no device access. The
+existing TAP exercises cover the gallery on both address families.
+
 ## Boot with isolated peers
 
 Follow [the guest procedure](../cathedral/README.md#build-the-kernel)
