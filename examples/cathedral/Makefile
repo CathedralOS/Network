@@ -3,6 +3,7 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
+.DEFAULT_GOAL := check
 OMEGA ?= omega
 CATHEDRAL ?= ../Cathedral
 NETWORK := $(CURDIR)
@@ -10,6 +11,12 @@ SAMPLE := examples/cathedral
 GUEST ?= cathedral
 IP_VERSION ?= 4
 RELOAD ?= 0
+REDIRECTS ?= 0
+ifneq ($(REDIRECTS),0)
+ifneq ($(GUEST):$(REDIRECTS):$(RELOAD),gallery:1:0)
+$(error Select REDIRECTS=1 only with GUEST=gallery and RELOAD=0)
+endif
+endif
 ifneq ($(RELOAD),0)
 ifneq ($(GUEST),gallery)
 $(error RELOAD=1 requires GUEST=gallery)
@@ -51,12 +58,41 @@ define stage_archive
 	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile stage APP="$$tmp"
 endef
 
-.PHONY: check stage replay smoke
-check:
-	@tmp=$$(mktemp -d)
+define prepare_source
+	tmp=$$(mktemp -d)
 	trap 'rm -rf -- "$$tmp"' EXIT
 	git -C "$(CATHEDRAL)" archive HEAD -- source/platform/{contracts/{network,reference},drivers/virtio-net,libraries/{network,user-runtime},services/network} | tar -xC "$$tmp"
 	$(stage_archive)
+endef
+
+# Compile each guest entry on a fresh staged source tree. Compare
+# the two pure packages once across the matrix.
+.PHONY: check-browser browser-entry
+check-browser:
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=chromatic IP_VERSION=4 RELOAD=0 REDIRECTS=0
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=4 RELOAD=0 REDIRECTS=0
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=6 RELOAD=1 REDIRECTS=0
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=6 RELOAD=0 REDIRECTS=1
+
+browser-entry:
+	@$(prepare_source)
+	case "$(GUEST)" in
+	    chromatic)
+	        library=libcathedral_navigation_lab.so
+	        timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/navigation" "$$tmp/$(PACKAGE)/navigation/build.omg" </dev/null;;
+	    gallery)
+	        library=libcathedral_gallery.so
+	        if test "$(RELOAD)" = 1; then
+	            timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/private" "$$tmp/$(PACKAGE)/reload/build.omg" </dev/null
+	        fi;;
+	    *) exit 1;;
+	esac
+	timeout 240 "$(OMEGA)" build --target linux_x86_64 --build-dir "$$tmp/build/entry" "$$tmp/$(PACKAGE)/build.omg" </dev/null
+	readelf --wide --dyn-syms "$$tmp/build/entry/$$library" | awk '$$4=="FUNC" && $$5=="GLOBAL" && $$7!="UND" && $$8=="omega_app_step" {entries++} END {exit entries!=1}'
+
+.PHONY: check stage replay smoke
+check:
+	@$(prepare_source)
 	timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/questions" "$$tmp/source/distribution/lab/network/Network/examples/cathedral/service/build.omg" </dev/null
 	if test -n "$(filter streams resources gallery,$(GUEST))"; then
 	    timeout 180 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/streams" "$$tmp/source/distribution/lab/network/Network/integrations/cathedral/streams/build.omg" </dev/null
@@ -166,11 +202,13 @@ stage:
 	if test "$(GUEST)" = gallery; then
 	    mkdir -p "$$stage/examples/gallery/reload"
 	    cp "$$NETWORK/examples/gallery/reload/"*.omg "$$stage/examples/gallery/reload/"
-	    if test "$(RELOAD)" = 1; then
+	    if test "$(RELOAD)" = 1 || test "$(REDIRECTS)" = 1; then
+	        worker=refresh
+	        if test "$(REDIRECTS)" = 1; then worker=journey; fi
 	        entry="$$stage/examples/gallery/main.omg"
 	        grep -Fxq 'use consumer.omg;' "$$entry"
-	        sed -i 's/^use consumer.omg;$$/use refresh.omg as consumer;/' "$$entry"
-	        grep -Fxq 'use refresh.omg as consumer;' "$$entry"
+	        sed -i "s/^use consumer.omg;$$/use $$worker.omg as consumer;/" "$$entry"
+	        grep -Fxq "use $$worker.omg as consumer;" "$$entry"
 	    fi
 	fi
 	cp "$$NETWORK/examples/cathedral/link.json" "$$stage/examples/$(GUEST)/"
@@ -203,5 +241,6 @@ replay:
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/reload/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/gallery/redirects/peer.mk replay
 
 include examples/cathedral/guest.mk
