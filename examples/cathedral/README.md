@@ -113,6 +113,7 @@ make -f examples/cathedral/Makefile check GUEST=streams MQTT=1 MDNS=1 IP_VERSION
 make -f examples/cathedral/Makefile check GUEST=resources IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources DOWNLOAD=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources DOWNLOAD=1 PATH_MSS=1 IP_VERSION=6
+make -f examples/cathedral/Makefile check GUEST=resources DOWNLOAD=1 PATH_MSS=1 RESUME=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources SERVICE=1 IP_VERSION=6
 make -f examples/cathedral/Makefile check GUEST=resources SERVICE=1 REFUSALS=1 IP_VERSION=4
 make inspect

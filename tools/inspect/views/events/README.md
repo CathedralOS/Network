@@ -9,6 +9,12 @@ columns apply to this protocol. Its `dispatch` binds one
 exchange plan before entering [stream.omg](stream.omg).
 The reader allocates separate pages for reporting state and the
 [conversation index](../../../../analysis/conversations/listing.omg).
+When `--flows` increases the global index beyond 4,096 slots,
+[decoder_slots.omg](decoder_slots.omg) maps only port-matched application
+flows to their fixed storage. The compact table keeps global slots in
+insertion order for binary lookup. A skipped conversation cannot acquire
+another decoder's history on a later packet.
+
 The `tcp` profile also maps [sequence histories](../../../../analysis/tcp/sequence.omg)
 and [payload coverage](../../../../analysis/tcp/coverage.omg)
 in groups of 64 flows. Its `--flows N` option sizes both tables. The

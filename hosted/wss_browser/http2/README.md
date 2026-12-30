@@ -1,4 +1,4 @@
-# Anonymous WebSocket over HTTP/2
+# WebSocket over HTTP/2
 
 An explicit opt-in for **one** extended CONNECT at the active HTTPS
 origin. Use the [browser session](session.omg) entry points after a
@@ -24,11 +24,26 @@ channel use `interactive_to::<State, Bridge::react>` with an
 
 [Shared normalization](../../navigation/websocket.omg) rejects
 fragments and applies the navigation IDNA, path, origin, partition,
-trust and revocation checks before dialing. Credentials are always
-omitted. This path does not select cookies, send credentials, commit
-response cookies or transport policy, or change the browser credential
-mode. Profile grants are necessary in addition to the URL and route
+trust and revocation checks before dialing. These two entries omit
+credentials. They leave cookies, HSTS and the browser credential
+mode unchanged. Profile grants are necessary in addition to the URL and route
 grants. No redirect, subprotocol, extension, fallback or redial.
+
+## Send a cookie from the active page
+
+Use `credentialed_to::<State, Bridge::react>` with the same arguments
+as `interactive_to` and a SAME_ORIGIN page. This entry selects cookies
+by the normalized HTTPS path, including HttpOnly cookies. The
+[single-stream opening](../../../clients/websocket/http2/#attach-one-browser-credential)
+uses a never-indexed cookie with at most 4,096 bytes and an encoded
+request limit of 5,120 bytes. Shorten the URL or credentials in the
+caller if necessary. The service never silently drops a credential.
+
+The adapter checks the complete successful response and commits cookie
+and HSTS changes before Opened. A redirect or invalid opening leaves
+those values unchanged. Errors after Opened do not undo accepted changes.
+Keep the profile exclusive through the exchange. A QUIC profile or
+an anonymous page cannot authorize this entry.
 
 ## Local channels
 

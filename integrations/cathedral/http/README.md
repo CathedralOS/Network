@@ -79,7 +79,8 @@ The adapter holds the transfer, session, a 4864-byte request buffer,
 a 16384-byte frame buffer and an 8192-byte scratch area in addition
 to the caller's destination. The [live example](../../../examples/resources/download/)
 uses the same 4096-byte destination five times. No file writes or
-persistent checkpoint are implicit.
+persistent checkpoint are implicit. See the [expiry example](../../../examples/resources/download/resume.md)
+for two sessions with distinct grants on one application channel.
 
 ## Send a binary PUT
 

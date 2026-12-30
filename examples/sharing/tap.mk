@@ -39,6 +39,9 @@ run:
 	# The timed-out Linux peer can outlive its parent listener. Reap its
 	# blocked descendants with a private PID namespace at the end of the run.
 	processes=()
+	if test "$${RESUME:-0}" != 0; then
+	    test "$${TAP_GUEST:-sharing}:$${DOWNLOAD:-0}:$${PATH_MSS:-0}:$$RESUME" = resources:1:1:1
+	fi
 	if test "$${PATH_MSS:-0}" != 0; then
 	    test "$${TAP_GUEST:-sharing}:$${DOWNLOAD:-0}:$$PATH_MSS" = resources:1:1
 	fi
@@ -85,7 +88,8 @@ run:
 	    elif test "$${DOWNLOAD:-0}" = 1; then
 	        test "$${DNS_TTL:-0}:$${DNS_TCP:-0}:$${UPLOAD:-0}" = 0:0:0
 	        export http_profile=resources/download
-	        modes=(ranges replacement missing)
+	        if test "$${RESUME:-0}" = 1; then modes=(ranges replacement changed)
+	        else modes=(ranges replacement missing); fi
 	    elif test "$${UPLOAD:-0}" = 1; then
 	        test "$${DNS_TTL:-0}" = 0 && test "$${DNS_TCP:-0}" = 0 || exit 1
 	        export http_profile=resources/upload

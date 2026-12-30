@@ -45,6 +45,11 @@ function part(status,size,interval,tag,body,   count,boundary,lines,field_index,
         if (mode!="ranges") break
     }
     if (mode=="replacement") part(200,8,"","\"6553f10a-8\"","6368616e67656421")
+    if (mode=="changed") {
+        body=""
+        for (offset=0;offset<4096;offset++) body=body "51"
+        part(206,4096,"bytes 4096-8191/16421","\"6553f100-4026\"",body)
+    }
     if (length(bytes)) exit 1
 }
 END {if (NR!=1) exit 1}

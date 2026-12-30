@@ -32,7 +32,7 @@ flow-options: programs
 	status=0; $(INSPECT) build/original.pcap --tsv tcp.stream --flows 8191 >build/limited.tsv 2>build/limited.stderr || status=$$?; test $$status = 4
 	test "$$(wc -l <build/limited.tsv)" = 16383
 	for options in '--tsv tcp.stream --flows' '--tsv tcp.stream --flows -1' '--flows 1' '--flows 0 --where flow.first' \
-	    '--flows 1048577 --where flow.first' '--flows 1 --flows 2' '--decode tls 443 --flows 1 --where flow.first' \
+	    '--flows 1048577 --where flow.first' '--flows 1 --flows 2' '--decode tls 443 --flows -1 --where flow.first' \
 	    '--tsv tcp.stream --flows 2 --capacity 2' '--conversations --flows 2' '--metadata --flows 2' '--joins --flows 2'; do \
 	    status=0; $(INSPECT) build/missing.pcap $$options >build/refused.tsv 2>/dev/null || status=$$?; test $$status = 2; test ! -s build/refused.tsv; \
 	done

@@ -237,6 +237,12 @@ Use trusted dependencies and keep the test peers isolated.
   independent smoltcp exchange. The committed tests replay its segments.
 ### Chromatic navigation
 
+The [hosted consumer check](../tests/chromatic/) compiles a fixed browser
+revision against the candidate Network and executes its startup policy,
+HTTP/3 WebSocket, EventSource and first-transport tests in isolation. The
+guest check has a separate revision. The consumer release profiles below
+verify the other direction with the dependencies declared in Chromatic.
+
 - [Chromatic](https://github.com/CathedralOS/Chromatic/pull/116) pins the
   compiler, Network and Cryptography separately. Its `python3 tools/verify.py hosted`
   builds both modes and checks actual PNG equality, named fixtures,

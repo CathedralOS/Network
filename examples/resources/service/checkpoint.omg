@@ -1,0 +1,102 @@
+// Expiration erases the owner's live account. Save only its counters
+// and the old identifiers needed to check a separate, preapproved grant.
+use {cathedral_fetch}/broker.omg;
+use {network_sockets}/service.omg as sockets;
+use {network_sockets}/model.omg;
+use {cathedral_streams}/provider.omg as streams;
+use {runtime}/kernel.omg;
+use costs.omg;
+
+public data State {
+    collecting: bool8;
+    replaced: bool8;
+    old: |model|::Handle;
+    reach: u64;
+    serve: u64;
+    flow: u64;
+    written: u64;
+    read: u64;
+    expired: u64;
+    checked: bool8;
+}
+
+public machine observe(
+    state: @mutable State,
+    session: @mutable |broker|::Session,
+    endpoint: @|streams|::Endpoint,
+    now: u64
+) {
+    match state.collecting && now < endpoint.permit.route.expires && endpoint.active && endpoint.flow != 0 {
+        true -> {
+            let account: |model|::Account = |sockets|::account(@mutable session.link.service, endpoint.permit.owner, now);
+            state.read = account.read;
+            state.written = account.written;
+        },
+        false -> {}
+    };
+}
+
+public machine retire(
+    gate: @|kernel|::Gate,
+    state: @mutable State,
+    session: @mutable |broker|::Session,
+    endpoint: @mutable |streams|::Endpoint,
+    now: u64
+) -> bool8 {
+    let owner: u64 = endpoint.permit.owner;
+    let deadline: u64 = endpoint.permit.route.expires;
+    state.flow = endpoint.flow;
+    state.old = endpoint.opened.handle;
+    state.reach = endpoint.bound.reach;
+    state.serve = endpoint.bound.serve;
+    let status: |model|::Status = |sockets|::ready(@mutable session.link.service, owner, state.old, now).status;
+    let expired: bool8 = state.collecting && now >= deadline && state.flow != 0 && state.old.generation > 0 && state.reach > 0 && state.serve > 0
+        && endpoint.active && endpoint.pending.flow == 0 && endpoint.attempts == 1 && endpoint.path_enabled == 1 && endpoint.closes == 0 && state.written == 104
+        && state.read > 4096 && (status in |model|::Status::Expired) && session.link.service.expired == state.expired +| 1 && |sockets|::account(
+        @mutable session.link.service,
+        owner,
+        now
+    ).owner == 0;
+    |streams|::revoke(endpoint, @mutable session.broker, @mutable session.link.service);
+    state.collecting = false;
+    state.replaced = expired && !endpoint.active && endpoint.flow == 0;
+    match state.replaced {
+        true -> {
+            let counts: [u64; 5] = [deadline, now, state.flow, state.written, state.read];
+            |costs|::log(gate, "Network retired prefix", @counts[..]);
+        },
+        false -> {}
+    };
+    state.replaced
+}
+
+// Exercise a stale cancel after the new socket has been admitted. Even
+// when the owner and slot match, only the current generation can act.
+public machine current(
+    gate: @|kernel|::Gate,
+    state: @mutable State,
+    session: @mutable |broker|::Session,
+    endpoint: @|streams|::Endpoint,
+    now: u64
+) -> bool8 {
+    let owner: u64 = endpoint.permit.owner;
+    let fresh: |model|::Handle = endpoint.opened.handle;
+    let required: bool8 = state.replaced && !state.checked && endpoint.flow != 0;
+    let valid: bool8 = !required || (endpoint.flow != state.flow && fresh.generation != state.old.generation && fresh.generation != 0 && endpoint.bound.reach != state.reach
+        && endpoint.bound.serve != state.serve && !(|sockets|::ready(@mutable session.link.service, owner, state.old, now).status in |model|::Status::OK)
+        && !|sockets|::cancel(@mutable session.link.service, owner, state.old) && (|sockets|::ready(@mutable session.link.service, owner, fresh, now).status in |model|::Status::OK));
+    match required && valid {
+        true -> {
+            state.checked = true;
+            let handles: [u64; 4] = [
+                state.old.index,
+                state.old.generation,
+                fresh.index,
+                fresh.generation
+            ];
+            |costs|::log(gate, "Network rejected stale socket", @handles[..]);
+        },
+        false -> {}
+    };
+    valid
+}

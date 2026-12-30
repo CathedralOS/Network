@@ -199,6 +199,29 @@ appear once in the missing count with a 3072 KiB stack. The
 subset bytes, endpoint filters and negated predicates. It requires
 no large reference file.
 
+## Application selection at scale
+
+```sh
+make -f tests/benchmarks/capture/Makefile application-flows million-application-flows
+```
+
+The [recipe](tcp-analysis.mk) generates TCP openings followed by replies
+in reverse order. For each group of 8,192 flows one connection uses port
+57343. That port is an explicit timeline selector. There are no application
+bytes. The test checks every selected packet and TCP rank against TShark.
+The inspector reads a pipe with a 4 MiB stack and reserves application
+slots only for the matched flows.
+
+| Conversations | Matched controls | Inspector seconds | Peak KiB | TShark seconds | Peak KiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 131,072 | 32 | 3.10 | 53,916 | 7.80 | 418,428 |
+| 1,048,576 | 256 | 13.86 | 413,212 | 54.86 | 2,253,404 |
+
+GNU time measured one run on a shared Linux x86-64 builder under load.
+Use the recipe on your own hardware to estimate costs. The largest
+generated PCAP takes about 112 MiB. The two commands use different
+dissectors and emit different fields beyond the compared identifiers.
+
 ## TCP ACK evidence at scale
 
 ```sh
