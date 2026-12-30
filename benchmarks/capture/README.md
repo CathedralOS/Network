@@ -56,3 +56,7 @@ sender. The check expects one excluded tuple, complete directional
 accounting for the shared service endpoint and successful follow of
 conversation 4096. Selecting the excluded conversation must return
 exit 4 and no data.
+
+The same multi-window fixtures pass through `--capture` unchanged, then
+through a filtered binary pipe to a second inspector. The filtered pipe
+must contain exactly the final sentinel in each format.

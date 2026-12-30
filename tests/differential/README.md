@@ -99,3 +99,11 @@ The [DNS timeline check](dns.jq) compares the original question name and
 type, unique request ID and exact six-microsecond delay against TShark's
 `dns.qry.name`, `dns.qry.type`, `dns.response_to` and `dns.time` in classic
 PCAP and converted PCAPNG.
+
+TShark also reopens `--capture` output for both DNS formats and for a
+selected SLL2 device in a mixed-link PCAPNG file. The checks compare
+timestamps, lengths, interface and device identity or DNS answer fields
+to independently filtered original records. For an additional libpcap
+check after the suite, run `tcpdump -nn -tt -r` on
+`build/differential/dns.pcap.selected` and
+`build/differential/dns.pcapng.selected`.

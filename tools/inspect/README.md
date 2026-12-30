@@ -293,3 +293,40 @@ Each interface retains up to 16 outstanding questions for 30 seconds.
 The capture retains up to 4096 observed DNS tuples. Further tuples emit
 `limit` with a zero first packet. This mode does not include IP fragment
 reassembly, TCP DNS or encrypted DNS transports.
+
+## Filtered capture output
+
+```sh
+build/inspect/inspect tests/replay/dns.pcap --capture --where dns.answer.ttl >build/answers.pcap
+tcpdump -nn -tt -r build/answers.pcap
+build/inspect/inspect tests/differential/links.pcapng --capture --where 'sll.interface_index=7' >build/device.pcapng
+tshark -n -r build/device.pcapng
+```
+
+**This mode writes binary capture data, including complete selected
+payloads and capture metadata.** Use a new output file or a pipe. Shell
+redirection to the input path would truncate it before inspection begins.
+Check exit status before using the result. A late malformed record, short
+input or write failure can leave an incomplete stream.
+
+`--capture` preserves the input format. Classic PCAP copies the global
+header and complete selected records byte for byte. PCAPNG retains all
+sections and interfaces, preserving IDs, timestamps, signed offsets,
+packet lengths, link types and copyable options. It sets section lengths
+to unknown and drops standalone auxiliary blocks, including secrets and
+stale interface statistics. See [packet subsets](../../capture/pcapng/#packet-subsets)
+for option handling. Retained comments, interface details, unknown
+options, padding and packet data can still contain sensitive information.
+
+The predicate is optional. Without a predicate all packets are kept.
+A zero-match result still contains the capture header and interface
+descriptions. Packet numbers and byte offsets change with the output
+layout. Readers using libpcap may require a single link type and snapshot
+length across PCAPNG interfaces. Use TShark or inspect for mixed-link
+captures.
+
+The independent [section selection fixture](section-selection.pcapng)
+combines a big-endian Simple Packet and a little-endian Enhanced Packet,
+declared section lengths, binary resolution, a negative seconds offset,
+a packet comment, no-copy options and a synthetic secrets block. Filtering
+for `frame.contains=450000` produces this [expected subset](section-subset.pcapng).

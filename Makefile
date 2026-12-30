@@ -50,6 +50,14 @@ inspect:
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --dns --where dns.answer.ttl </dev/null >build/dns-question.jsonl
 	test "$$(wc -l <build/dns-question.jsonl)" = 1
 	grep -Fq '"name":"example.test","request":1,"resolution":6,"delta_ticks":"6"' build/dns-question.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --capture </dev/null >build/capture-copy.pcap
+	cmp tests/replay/dns.pcap build/capture-copy.pcap
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --capture --where dns.answer.ttl </dev/null >build/capture-answer.pcap
+	{ head -c 24 tests/replay/dns.pcap; tail -c 104 tests/replay/dns.pcap; } | cmp - build/capture-answer.pcap
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --capture --where tcp.seq </dev/null >build/capture-empty.pcap
+	head -c 24 tests/replay/dns.pcap | cmp - build/capture-empty.pcap
+	timeout 10 build/inspect/inspect tools/inspect/section-selection.pcapng --capture --where frame.contains=450000 </dev/null >build/capture-subset.pcapng
+	cmp tools/inspect/section-subset.pcapng build/capture-subset.pcapng
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 </dev/null >build/provenance.jsonl
 	! grep -Fq '"hex"' build/provenance.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl
