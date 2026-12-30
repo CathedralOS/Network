@@ -12,15 +12,15 @@ make -j2 verify
 make source-check
 ```
 
-The [dd5dc52](https://github.com/CathedralOS/Network/commit/dd5dc52e72aea638b4b2d915c3fa0973ecd321dc)
-source tree passed 502 native/Psi comparisons from 56 test roots and
-60 source checks with Omega b74e4359 and Cathedral a7e77ec6. The Cathedral adapter and replay require
+The [ae1103c](https://github.com/CathedralOS/Network/commit/ae1103c7fc39c1b2878a408f8a382efdf4fcb98f)
+source tree passed 586 native/Psi comparisons from 61 test roots and
+68 source checks with Omega b74e4359 and Cathedral 65172782. The Cathedral adapter and replay require
 the sibling Cathedral checkout. Use `make test` for the standalone roots.
 The compiler verifies the source graphs separately. Per-root logs are in
 `build/check/<path>/results.log`. A root with no comparisons fails.
 
 The same checkout passed `make -f tests/differential/Makefile` with
-TShark 4.4.19. The CLI listed 232 field definitions and 325 filter
+TShark 4.4.19. The CLI listed 232 field definitions and 419 filter
 entries. Of those fields the [numeric map](../tests/differential/fields.tsv)
 explicitly compares 197 names in 65 packet rows. Separate checks cover
 streams, including TLS records across conversations, and do not contribute
