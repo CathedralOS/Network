@@ -1,0 +1,181 @@
+// A field on the right of a comparison is resolved in the current packet or event.
+// A count is present even when zero. Other absent fields supply no comparisons.
+use {network_packet}/inspect.omg as packet;
+use metadata.omg;
+use occurrence.omg;
+use observed.omg as event;
+use catalog.omg;
+
+public data Operand [copy] {
+    active: bool8;
+    key: |metadata|::Key;
+    observed: u8;
+    id: u16;
+    other: u16;
+    ipv6: bool8;
+    selection: |occurrence|::Selection;
+}
+
+public data Values {
+    count: u64;
+    numbers: [u128; 64];
+}
+
+public data Operators [copy] {
+    case None;
+    case Equality;
+    case Ordered;
+}
+
+// Shared with --filters so the published operator set follows the checker.
+public machine operators(
+    kind: |catalog|::Kind
+) -> Operators {
+    transition kind {
+        |catalog|::Kind::Number -> Operators::Ordered,
+        |catalog|::Kind::Flag -> Operators::Equality,
+        |catalog|::Kind::Status -> Operators::Equality,
+        |catalog|::Kind::IPv4 -> Operators::Equality,
+        |catalog|::Kind::IPv6 -> Operators::Equality,
+        |catalog|::Kind::Mac -> Operators::Equality,
+        _ -> Operators::None
+    }
+}
+
+machine kind(
+    source: Operand
+) -> |catalog|::Kind {
+    let flag: bool8 = source.key == |metadata|::Key::Truncated || source.key == |metadata|::Key::Dns || source.key == |metadata|::Key::FlowReverse;
+    let numeric: bool8 = |occurrence|::numeric(source.selection);
+    transition {
+        source.observed != 0 -> |catalog|::kind(|packet|::MAX_FIELD_ID +| (|catalog|::EPOCH as u16) +| (source.observed as u16)),
+        flag -> |catalog|::Kind::Flag,
+        source.key == |metadata|::Key::Status -> |catalog|::Kind::Status,
+        source.ipv6 -> |catalog|::Kind::IPv6,
+        numeric -> |catalog|::Kind::Number,
+        _ -> |catalog|::scalar(source.id)
+    }
+}
+
+public machine compatible(
+    left: Operand,
+    right: Operand,
+    equality: bool8
+) -> bool8 {
+    let target: |catalog|::Kind = kind(left);
+    let first: u8 = |event|::family(left.observed);
+    let second: u8 = |event|::family(right.observed);
+    let allowed: Operators = operators(target);
+    let quantifier: bool8 = right.selection.mode == |occurrence|::EVERY || (right.selection.mode == |occurrence|::EACH && right.selection.select == 0
+        && !|occurrence|::numeric(right.selection));
+    kind(right) == target && !quantifier && (allowed == Operators::Ordered || (equality && allowed == Operators::Equality)) && (first == 0 || second == 0
+        || first == second)
+}
+
+// Resolve a non-wire field once. Do not read event storage for a field
+// that was omitted or an unselected protocol.
+public machine scalar(
+    source: Operand,
+    metadata: |metadata|::Value,
+    fields: @|event|::Fields
+) -> |metadata|::Value {
+    let value: |event|::Value = |event|::get(fields, source.observed);
+    transition {
+        source.observed == 0 -> metadata,
+        _ -> |metadata|::Value { present: value.present, number: value.number }
+    }
+}
+
+public machine resolve(
+    values: @mutable Values,
+    source: Operand,
+    report: @|packet|::Report,
+    message: @|packet|::Report,
+    secondary: bool8,
+    metadata: |metadata|::Value,
+    fields: @|event|::Fields
+) {
+    values.count = 0;
+    let value: |metadata|::Value = scalar(source, metadata, fields);
+    let in_message: bool8 = secondary && source.id != 0 && |packet|::field(message, source.id, 0).id != 0;
+    match {
+        source.observed != 0 || source.key != |metadata|::Key::None -> {
+            match value.present {
+                true -> {
+                    values.numbers[0] = value.number as u128;
+                    values.count = 1;
+                },
+                false -> {}
+            };
+        },
+        in_message -> collect(values, source, message, 0, 0),
+        _ -> collect(values, source, report, 0, 0)
+    };
+}
+
+machine collect(
+    values: @mutable Values,
+    source: Operand,
+    report: @|packet|::Report,
+    index: u64,
+    found: u64
+)
+    terminates by |packet|::MAX_FIELDS -| index
+{
+    let selected: |occurrence|::Selection = source.selection;
+    let end: bool8 = index >= report.count || index >= |packet|::MAX_FIELDS;
+    let seen: bool8 = match {
+        index >= report.count || index >= |packet|::MAX_FIELDS -> false,
+        report.fields[index].id != source.id && (source.other == 0 || report.fields[index].id != source.other) -> false,
+        source.ipv6 && (index >= |packet|::MAX_FIELDS - 1 || index + 1 >= report.count || report.fields[index + 1].id != report.fields[index].id +| 1) -> false,
+        _ -> {
+            let field: |packet|::Field = report.fields[index];
+            let number: u128 = match {
+                source.ipv6 && index < |packet|::MAX_FIELDS - 1 -> ((field.value as u128) <<% 64) | (report.fields[index + 1].value as u128),
+                _ -> |occurrence|::value(selected, field.value, field.offset, field.length) as u128
+            };
+            match selected.select == 0 || selected.select == found +| 1 {
+                true -> append(values, selected.mode, number),
+                false -> {}
+            };
+            true
+        }
+    };
+    match end && selected.mode == |occurrence|::COUNT {
+        true -> {
+            values.numbers[0] = found as u128;
+            values.count = 1;
+        },
+        false -> {}
+    };
+    transition {
+        end || index >= |packet|::MAX_FIELDS -> {},
+        seen -> collect(values, source, report, index + 1, found +| 1),
+        _ -> collect(values, source, report, index + 1, found)
+    }
+}
+
+machine append(
+    values: @mutable Values,
+    mode: u8,
+    number: u128
+) {
+    let count: u64 = values.count;
+    match {
+        mode == |occurrence|::COUNT -> {},
+        mode == |occurrence|::MIN || mode == |occurrence|::MAX -> {
+            match count == 0 || (mode == |occurrence|::MIN && number < values.numbers[0]) || (mode == |occurrence|::MAX && number > values.numbers[0]) {
+                true -> {
+                    values.numbers[0] = number;
+                    values.count = 1;
+                },
+                false -> {}
+            };
+        },
+        count < 64 -> {
+            values.numbers[count] = number;
+            values.count = count + 1;
+        },
+        _ -> {}
+    };
+}

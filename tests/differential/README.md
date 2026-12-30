@@ -72,6 +72,12 @@ UDP, payload and DNS scopes. The [DNS stream](tcp-dns.pcap) splits a
 response across packets 5 and 6. A search for its first eight bytes
 selects packet 6 in the reconstructed message and no individual payload.
 
+The [field-comparisons target](query.mk) checks field-to-field comparisons
+against TShark on captured and original lengths, addresses, ports, counts,
+repeated DNS TTLs and TLS record lengths. Wireshark 4.4 uses an implicit
+`all` for inequality. The inspector defaults to `any` for all operators.
+Use explicit quantifiers when comparing repeated values across tools.
+
 The [tree check](tree.jq) compares offsets and lengths from TShark's
 `jsonraw` representation on the same 65 synthetic rows. For the comparison,
 IPv6 extension header lengths are added to the base header size. Ethernet,

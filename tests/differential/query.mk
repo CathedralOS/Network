@@ -61,3 +61,23 @@ contains:
 	  timeout 10 $(INSPECT) tests/differential/tcp-dns.pcap --decode dns 53 --tsv dns.id --where "$$term" | tail -n+2 | cut -f1 | diff -u $(D)/contains.reference -; \
 	done
 	timeout 10 $(INSPECT) --filters | jq -es '[.[]|select(.infix=="contains")] | length==8 and all(.[]; .max_bytes==64 and (.bare or .tsv or .values|not))'
+
+.PHONY: field-comparisons
+compare: field-comparisons
+field-comparisons:
+	mkdir -p $(D)
+	for term in 'frame.len == frame.cap_len' 'ip.src != ip.dst' 'udp.srcport < udp.dstport' \
+	    'dns.resp.ttl > frame.len' 'count(dns.resp.ttl)>count(dns.qry.type)' \
+	    'all dns.resp.ttl>=min(dns.resp.ttl)' 'all dns.resp.ttl>=dns.resp.ttl' \
+	    'max(dns.resp.ttl)>min(dns.resp.ttl)'; do \
+	  timeout 10 $(TSHARK) -n -r $(OCCURRENCES) -Y "$$term" -T fields -e frame.number >$(D)/field-comparisons.reference; \
+	  query=$$(printf '%s' "$$term" | sed 's/frame\.len/frame.length/g; s/frame\.cap_len/frame.captured/g; s/ip\./ipv4./g; s/udp\.srcport/udp.src_port/g; s/udp\.dstport/udp.dst_port/g; s/dns\.resp\.ttl/dns.answer.ttl/g; s/dns\.qry\.type/dns.qtype/g'); \
+	  timeout 10 $(INSPECT) $(OCCURRENCES) --tsv frame.length --where "$$query" | tail -n+2 | cut -f1 | diff -u $(D)/field-comparisons.reference -; \
+	done
+	timeout 10 $(TSHARK) -n -r $(TLS_INPUT) -d tcp.port==38443,tls -Y 'frame.len >= tls.record.length' -T fields -e frame.number >$(D)/tls-lengths.reference
+	timeout 10 $(INSPECT) $(TLS_INPUT) --decode tls 38443 --tsv tls.record.length --where 'frame.length>=tls.record.length' | tail -n+2 | cut -f1 | uniq | diff -u $(D)/tls-lengths.reference -
+	timeout 10 $(INSPECT) tests/differential/tcp-dns.pcap --decode dns 53 --tsv dns.id --where 'dns.id>tcp.src_port && frame.number>flow.first' | tail -n+2 | cmp - <(printf '5\t45058\n6\t45057\n')
+	timeout 10 $(INSPECT) --filters | jq -es 'all(.[]|select(.type=="unsigned");.field_operators==["=","==","!=","<","<=",">",">="]) and all(.[]|select(.type=="ipv6");.field_operators==["=","==","!="]) and all(.[]|select(.sensitive);has("field_operators")|not)'
+	for term in 'ipv4.src == ipv6.dst' 'dns.id == dns.unknown' 'udp.src_port == frame.truncated' 'frame.length>=tls.record.length' 'udp.src_port==http.host' 'frame.status<frame.status';do \
+	  rc=0;timeout 10 $(INSPECT) $(OCCURRENCES) --where "$$term" >$(D)/bad-comparison 2>/dev/null || rc=$$?;test $$rc = 2 && test ! -s $(D)/bad-comparison || exit 1; \
+	done
