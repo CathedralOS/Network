@@ -1,5 +1,7 @@
 use views/joins/latency.omg as phases;
 use views/joins/trace.omg as observation;
+use views/joins/quic.omg;
+use views/joins/quic_report.omg;
 use views/joins/application.omg;
 use command/view.omg;
 use views/joins/capture.omg as packets;
@@ -41,6 +43,7 @@ public machine run(
             match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
                 |fs|::OpenResult::Ok { file } -> {
                     match format {
+                        |view|::JoinOutput::Quic { port } -> blocks? datagrams(file, predicate, port),
                         |view|::JoinOutput::Tls { port } -> blocks? service(file, predicate, port, format),
                         |view|::JoinOutput::TlsLatency { port } -> blocks? service(file, predicate, port, format),
                         |view|::JoinOutput::TlsCapture { port } -> blocks? service(file, predicate, port, format),
@@ -93,6 +96,60 @@ machine service(
     code
 }
 
+machine datagrams(
+    file: |fs|::File,
+    predicate: @|query|::Program,
+    port: u16
+) -> i32
+    blocks?
+{
+    let code: i32 = match |pages|::allocate_zeroed::<|quic|::Workspace>(1) {
+        |pages|::ZeroedAllocation::Failed -> {
+            _ = blocks? |fs|::Filesystem::close(file);
+            4
+        },
+        |pages|::ZeroedAllocation::Ready { storage } -> {
+            mutable workspace: |pages|::PageBuffer<|quic|::Workspace> = move storage;
+            let attempts: @mutable [|quic|::Workspace] = |pages|::as_mut_slice::<|quic|::Workspace>(@mutable workspace);
+            let result: i32 = match attempts.length == 1 {
+                true -> {
+                    attempts[0].port = port;
+                    blocks? quic_scan(file, predicate, attempts)
+                },
+                false -> {
+                    _ = blocks? |fs|::Filesystem::close(file);
+                    4
+                }
+            };
+            |pages|::release_plain::<|quic|::Workspace>(move workspace);
+            result
+        }
+    };
+    code
+}
+
+machine quic_scan(
+    file: |fs|::File,
+    predicate: @|query|::Program,
+    attempts: @mutable [|quic|::Workspace]
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+{
+    mutable history: |rows|::History;
+    mutable source: |input|::Source;
+    mutable chunks: [|file_checks|::Chunk; 0];
+    mutable empty: [|observation|::Workspace; 0];
+    let status: i32 = blocks? scan(file, @mutable history, @mutable source, @mutable chunks[..], predicate, @mutable empty[..], attempts, 1);
+    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+    transition {
+        !(closed in |fs|::UnitResult::Ok) -> 3,
+        status != 0 -> status,
+        attempts.length != 1 -> 4,
+        _ -> |quic_report|::finish(@history, @attempts[0])
+    }
+}
+
 machine process(
     file: |fs|::File,
     predicate: @|query|::Program,
@@ -104,10 +161,11 @@ machine process(
     mutable history: |rows|::History;
     mutable source: |input|::Source;
     mutable empty: [|file_checks|::Chunk; 0];
+    mutable attempts: [|quic|::Workspace; 0];
     let capture: bool8 = format == |view|::JoinOutput::Capture || (format in |view|::JoinOutput::TlsCapture) || (format in |view|::JoinOutput::HttpCapture);
     let status: i32 = match capture {
         true -> blocks? collect(file, @mutable history, @mutable source, predicate, services),
-        false -> blocks? scan(file, @mutable history, @mutable source, @mutable empty[..], predicate, services, 1)
+        false -> blocks? scan(file, @mutable history, @mutable source, @mutable empty[..], predicate, services, @mutable attempts[..], 1)
     };
     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
     transition {
@@ -155,7 +213,8 @@ machine checked(
     blocks?
     reaches |io|::StandardOutput + |files|::FilesystemContentRead
 {
-    let first: i32 = blocks? scan(file, history, source, @mutable workspace.checks[..], predicate, services, 1);
+    mutable attempts: [|quic|::Workspace; 0];
+    let first: i32 = blocks? scan(file, history, source, @mutable workspace.checks[..], predicate, services, @mutable attempts[..], 1);
     transition {
         first != 0 -> first,
         _ -> blocks? |packets|::write(workspace, history, source, file, services)
@@ -169,6 +228,7 @@ machine scan(
     chunks: @mutable [|file_checks|::Chunk],
     predicate: @|query|::Program,
     services: @mutable [|observation|::Workspace],
+    attempts: @mutable [|quic|::Workspace],
     number: u64
 ) -> i32
     blocks?
@@ -179,7 +239,7 @@ machine scan(
     let start: u64 = source.start;
     let stop: u64 = source.stop;
     match step == |input|::PACKET && start <= stop && stop <= |input|::CAPACITY {
-        true -> observe(history, number, source.packet, @source.window.bytes[start..stop], predicate, services),
+        true -> observe(history, number, source.packet, @source.window.bytes[start..stop], predicate, services, attempts),
         false -> {}
     };
     transition {
@@ -187,7 +247,7 @@ machine scan(
         step != |input|::PACKET -> step,
         start > stop || stop >|input|::CAPACITY -> |input|::INVALID,
         number == 0xffffffffffffffff -> |input|::LIMIT,
-        _ -> blocks? scan(file, history, source, chunks, predicate, services, number + 1)
+        _ -> blocks? scan(file, history, source, chunks, predicate, services, attempts, number + 1)
     }
 }
 
@@ -197,7 +257,8 @@ machine observe(
     capture: |record|::Record,
     frame: @[u8],
     predicate: @|query|::Program,
-    services: @mutable [|observation|::Workspace]
+    services: @mutable [|observation|::Workspace],
+    attempts: @mutable [|quic|::Workspace]
 ) {
     let report: |packet|::Report = |packet|::inspect(frame, capture.link_type, capture.original);
     let scope: |conversations|::Scope = |conversations|::Scope { section: capture.section, interface_id: capture.interface_id };
@@ -208,12 +269,16 @@ machine observe(
         report.transport.protocol == UDP -> {
             let before: u64 = history.answers.count;
             |answers|::observe(@mutable history.answers, number, flow.first, flow.reverse, capture, @report, frame);
+            match attempts.length == 1 {
+                true -> |quic|::observe(@mutable attempts[0], history, flow_index, flow.reverse, number, capture, @report, frame, predicate),
+                false -> {}
+            };
             match services.length == 1 && history.answers.count > before {
                 true -> |application|::remember(@mutable services[0], before, @report, frame),
                 false -> {}
             };
         },
-        report.transport.protocol == TCP -> {
+        report.transport.protocol == TCP && attempts.length == 0 -> {
             let row: @mutable |rows|::Row = @mutable history.tcp[flow_index];
             match flow.first == number {
                 true -> {

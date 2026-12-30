@@ -144,3 +144,4 @@ tls-evidence: tls-joins
 	refuse joins-busy 'tcp.stream>=0' 4
 
 include tests/differential/joins-http.mk
+include tests/differential/joins-quic.mk
