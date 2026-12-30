@@ -1,0 +1,118 @@
+// The lab owns a single reserved IPv4 address and one pinned QEMU link.
+use {runtime}/kernel.omg;
+use {nic}/driver.omg;
+use {wire}/ethernet.omg;
+use {network_cathedral}/routed.omg as route;
+use {network_cathedral}/bootstrap.omg as boot;
+use {network_cathedral}/lease.omg;
+use {network_configuration}/probe.omg;
+use {network_dhcp_client}/client.omg as dhcp;
+use runtime.omg as clock;
+
+public data Interface {
+    routes: |route|::Context;
+    lease: |lease|::Lease;
+    frame: |ethernet|::Frame;
+    expires: u64;
+    generation: u64;
+}
+
+public machine acquire(
+    g: @|kernel|::Gate,
+    device: u64,
+    x: @mutable Interface,
+    end: u64
+) -> bool8
+    blocks?
+{
+    let mac: u64 = blocks? |driver|::start(g, device);
+    let server: |boot|::Server = |boot|::Server {
+        scope: 1,
+        local_mac: mac,
+        mac: 0x52550a000202,
+        address: 0x0a000202
+    };
+    let policy: |lease|::Policy = |lease|::Policy {
+        primary: |lease|::Authority { server: server, router: server.address },
+        address: 0x0a00020f,
+        mask: 0xffffff00,
+        mtu: 1500,
+        route_id: 1,
+        ..
+    };
+    let now: u64 = |clock|::ms(|clock|::ticks(g));
+    x.expires = |clock|::ms(end);
+    let xid: u32 = ((now & 0xffffffff) as u32) ^ 0x43617468;
+    let started: bool8 = mac == 0x525400123456 && |lease|::begin(@mutable x.lease, policy, xid, now, x.expires);
+    let installed: bool8 = started && (blocks? negotiate(g, device, x, 500000));
+    match installed {
+        true -> {
+            x.generation = x.lease.generation;
+            |clock|::report(g, "Network DHCP lease and ARP probes verified\n");
+        },
+        false -> {}
+    };
+    installed
+}
+
+machine negotiate(
+    g: @|kernel|::Gate,
+    device: u64,
+    x: @mutable Interface,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let now: u64 = |clock|::ms(|clock|::ticks(g));
+    let change: |lease|::Change = |lease|::advance(@mutable x.routes, @mutable x.lease, now, 0);
+    let done: bool8 = change in |lease|::Change::Installed;
+    let ok: bool8 = now < x.expires && fuel > 0 && x.lease.running && (done || (blocks? exchange(g, device, x, now)));
+    transition {
+        !ok || fuel == 0 -> false,
+        done -> true,
+        _ -> blocks? negotiate(g, device, x, fuel - 1)
+    }
+}
+
+machine exchange(
+    g: @|kernel|::Gate,
+    device: u64,
+    x: @mutable Interface,
+    now: u64
+) -> bool8
+    blocks?
+{
+    match blocks? |driver|::poll(g, device, @mutable x.frame) {
+        true -> {
+            _ = |lease|::receive(@mutable x.routes, @mutable x.lease, 1, @x.frame, now, 100);
+        },
+        false -> {}
+    };
+    let token: u64 = |boot|::prepare(@mutable x.lease.client, x.lease.owner.server, @mutable x.frame, now);
+    let ok: bool8 = match {
+        !x.lease.running -> false,
+        token != 0 -> {
+            let sent: bool8 = blocks? |driver|::transmit(g, device, @x.frame, 20000);
+            |dhcp|::sent(@mutable x.lease.client, token, now / 1000, sent, now / 1000 +| 4) && sent
+        },
+        |boot|::probe(@x.lease.task, @mutable x.frame, now) ->
+            (blocks? |driver|::transmit(g, device, @x.frame, 20000)) && |probe|::sent(@mutable x.lease.task, now, 1100),
+        _ -> true
+    };
+    ok
+}
+
+public machine valid(
+    x: @mutable Interface,
+    now: u64
+) -> bool8 {
+    _ = |lease|::advance(@mutable x.routes, @mutable x.lease, now, 0);
+    now < x.expires && |lease|::current(@x.lease, x.generation, now)
+}
+
+public machine release(
+    x: @mutable Interface
+) {
+    |lease|::cancel(@mutable x.routes, @mutable x.lease);
+}
