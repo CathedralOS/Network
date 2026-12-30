@@ -3,9 +3,11 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
-.PHONY: replay verify replay-probes
+.PHONY: replay verify replay-probes replay-gateway
 NETWORK ?= $(CURDIR)
 LOOKUP := $(NETWORK)/examples/resources/dns
+GATEWAY := $(NETWORK)/examples/resources/gateway
+include $(GATEWAY)/check.mk
 
 # The first TCP flow carries no application bytes. The second carries
 # the five-byte approved prefix. Both terminate with a reset.
@@ -32,7 +34,9 @@ define check_dispatch
 	    6) guest=2001:db8:1::15; peer=2001:db8:1::2;;
 	    *) exit 1;;
 	esac
+	profile="$$mode"
 	case "$$mode" in
+	    trusted|untrusted|wrongname|outdated|nogrant) status=; profile=direct;;
 	    direct|expire|alias|probes) status=;;
 	    fallback|alternate) status=answered;;
 	    truncated) status=tcp_truncated;;
@@ -46,7 +50,7 @@ define check_dispatch
 	    "((udp.dst_port=53 || tcp.dst_port=53 || tcp.dst_port=18184) && !(ipv$$family.src==$$guest && ipv$$family.dst==$$peer)) || ((udp.src_port=53 || tcp.src_port=53 || tcp.src_port=18184) && !(ipv$$family.src==$$peer && ipv$$family.dst==$$guest))" >"$$out.other"
 	test "$$(wc -l <"$$out.other")" = 1
 	inspect --tsv udp.src_port,udp.dst_port,udp.checksum_status,udp.payload,tcp.src_port,tcp.dst_port,tcp.checksum_status,tcp.flags,tcp.payload,tcp.seq,tcp.ack --where '(udp && !(udp.port=67)) || tcp' >"$$out.tsv"
-	awk -v family="$$family" -v mode="$$mode" -v probe_frames="$$out.probes" -f "$(LOOKUP)/service.awk" "$$out.tsv" >"$$out.frames"
+	awk -v family="$$family" -v mode="$$profile" -v probe_frames="$$out.probes" -f "$(LOOKUP)/service.awk" "$$out.tsv" >"$$out.frames"
 	read -r query reply syn answer reset http <"$$out.frames"
 	inspect --dns --fallback >"$$out.fallback"
 	if test -n "$$status"; then
@@ -62,8 +66,12 @@ define check_dispatch
 	if test "$$http" != 0; then
 	    inspect --follow "$$http" --raw-a >"$$out.request"
 	    printf 'GET /asset HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n' | cmp - "$$out.request"
-	    inspect --follow "$$http" --object 1 >"$$out.body"
-	    printf 'resource%.0s' {1..1024} | cmp - "$$out.body"
+	    if test "$$profile" != "$$mode"; then
+	        $(gateway_bytes)
+	    else
+	        inspect --follow "$$http" --object 1 >"$$out.body"
+	        printf 'resource%.0s' {1..1024} | cmp - "$$out.body"
+	    fi
 	fi
 	echo "PASS: dispatch IPv$$family $$mode $$(cat "$$out.frames")"
 endef
@@ -85,6 +93,16 @@ replay-probes:
 	    capture="$$out.pcap"
 	    gzip -cd "$(LOOKUP)/dispatch/probes-$$family.pcap.gz" >"$$capture"
 	    $(check_dispatch)
+	done
+
+replay-gateway:
+	@for family in 4 6; do
+	    for mode in $(ORIGIN_MODES); do
+	        out="build/gateway-$$mode-$$family"
+	        capture="$$out.pcap"
+	        gzip -cd "$(GATEWAY)/$$mode-$$family.pcap.gz" >"$$capture"
+	        $(check_dispatch)
+	    done
 	done
 
 verify:
@@ -110,6 +128,10 @@ verify:
 	        $$6!="" {if ($$8!=1) exit 1; $$8=2; $$9=flags($$9)}
 	        {print}' >"$$out.tshark"
 	tail -n +2 "$$out.tsv" | cmp - "$$out.tshark"
+	if test "$$profile" != "$$mode"; then
+	    $(check_gateway)
+	    exit 0
+	fi
 	for marker in 'Network supervisor has no device' 'Network provider released one DNS UDP grant' \
 	    'Network service channel retired' 'Cathedral network: verified' 'Cathedral kernel: initial program stopped: Returned(0)'; do
 	    test "$$(grep -acF "$$marker" "$$mode.log")" = 1

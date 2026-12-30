@@ -26,6 +26,12 @@ endif
 endif
 SERVICE ?= 0
 REFUSALS ?= 0
+ORIGIN_TLS ?= 0
+ifneq ($(ORIGIN_TLS),0)
+ifneq ($(SERVICE):$(ORIGIN_TLS):$(REFUSALS),1:1:0)
+$(error Select ORIGIN_TLS=1 only with SERVICE=1 and REFUSALS=0)
+endif
+endif
 ifneq ($(REFUSALS),0)
 ifneq ($(SERVICE):$(REFUSALS),1:1)
 $(error Select REFUSALS=1 only with SERVICE=1)
