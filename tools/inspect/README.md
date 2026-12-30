@@ -34,6 +34,7 @@ The second inspection selects packet 2 and reports an answer TTL of
 | Save DNS questions and replies across split TCP segments | `--decode dns PORT --capture-exchanges` | [Matched DNS messages](guides/dns.md) |
 | Save MQTT request and reply packets including QoS 2 stages | `--decode mqtt PORT --capture-exchanges` or `--decode mqtt5 PORT --capture-exchanges` | [MQTT exchanges](guides/captures.md#save-an-mqtt-exchange) |
 | Query or save HTTP/1.1 and HTTP/2 messages together | `--decode web PORT[,PORT] [--capture-exchanges]` | [Mixed HTTP](guides/web.md) |
+| Locate failed HTTP decoding or a cancelled exchange | `--decode web PORT[,PORT] --expert` | [Stream diagnostics](guides/web.md#locate-failed-messages) |
 | Compare transfer times and sizes across both versions | `--decode web PORT[,PORT] --transfers` or `--latency` | [Completed transfers](guides/web.md#compare-completed-transfers) |
 | Save the packets contributing to one HTTP/2 stream | `--decode http2 PORT --capture-exchanges` | [HTTP/2 exchange packets](guides/captures.md#save-an-http2-exchange) |
 | Save an HTTP/1 request and its complete response | `--decode http PORT --capture-exchanges` | [HTTP exchange packets](guides/captures.md#save-an-http-exchange) |
