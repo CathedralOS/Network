@@ -45,8 +45,8 @@ or repeated keys and omitted responses.
 
 `mean` divides the sum of measured durations by the sample count,
 preserving eight decimal chunks of 16 digits each. All supported input
-clocks are exact at that precision. Division truncates after 128 fractional
-digits. Empty groups have no mean. Ties keep the earliest observed
+clocks are exact at that precision. Division truncates after the 127 fractional
+digits supported by the epoch renderer. Empty groups have no mean. Ties keep the earliest observed
 packet. Sample, Bucket, Bounds, Group and Width have stable field
 numbers checked by an [external consumer](../../tests/schema/flows.omg).
 Do not restore a table from untrusted totals or slots.
