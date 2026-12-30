@@ -35,6 +35,10 @@ inspect:
 	$(RUN) --build-dir build/inspect tools/inspect/build.omg </dev/null
 	timeout 10 build/inspect/inspect --fields </dev/null >build/fields.jsonl
 	grep -Fq '"name":"dns.answer.ttl"' build/fields.jsonl
+	timeout 10 build/inspect/inspect --filters </dev/null >build/filters.jsonl
+	grep -Fq '"name":"tcp","type":"protocol","bare":true,"operators":[]' build/filters.jsonl
+	grep -Fq '"name":"dns.qname","type":"hostname"' build/filters.jsonl
+	timeout 10 build/inspect/inspect --filters extra </dev/null 2>/dev/null ; test $$? = 2
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl </dev/null >build/ttl.jsonl
 	cmp tests/replay/ttl.jsonl build/ttl.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl --where udp.src_port=53 </dev/null >build/answer.jsonl

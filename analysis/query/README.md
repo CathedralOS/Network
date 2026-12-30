@@ -4,6 +4,13 @@ The pure `network_query` package evaluates expressions over a [packet report](..
 
 ## Display expressions
 
+[catalog.omg](catalog.omg) enumerates accepted field and predicate names
+from position 1 through `LAST`. Skip `unknown` holes. `kind(position)`
+describes the literal type. Positions through `MAX_FIELD_ID` are stable
+packet IDs. Extra predicate positions can change across builds. Use
+their names for persistence. The CLI exposes this catalog as
+`inspect --filters`.
+
 Import `{network_query}/display.omg` as `display`. Compile once with `|display|::parse(expression)`, check `program.valid` and evaluate with `|display|::matches(@program, @report, frame)`. Supply the same captured bytes used to construct the report. An invalid program matches nothing. `|display|::all()` explicitly selects all packets.
 
 | Expression | Selection |

@@ -11,6 +11,9 @@ CHECKSUMS := -o tcp.relative_sequence_numbers:FALSE -o ip.check_checksum:TRUE -o
 .PHONY: compare
 compare:
 	mkdir -p $(D)
+	timeout 10 $(INSPECT) --fields >$(D)/field-catalog
+	timeout 10 $(INSPECT) --filters >$(D)/filter-catalog
+	jq -es --slurpfile fields $(D)/field-catalog '(length == (map(.name)|unique|length)) and ([.[]|select(.id)|{version,id,name}]==$$fields) and all(.[]; (.type|length)>0 and (.bare or (.operators|length)>0))' $(D)/filter-catalog
 	cp tests/replay/dns.pcap $(D)/dns.pcap
 	cp tools/inspect/fixtures/tcp.pcap $(D)/tcp.pcap
 	cp $(SRC)/mixed.pcap $(D)/mixed.pcap
