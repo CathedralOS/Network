@@ -66,6 +66,29 @@ This helper rechecks framing and option bounds. The caller's original
 reader must validate the section, interface IDs and packet extents before
 selection. Filtering does not sanitize packet contents, options or padding.
 
+## Stored address names
+
+The general reader skips standalone name tables as auxiliary blocks.
+To examine one accepted [Name Resolution Block](names.omg), retain its
+whole byte range, run `blocks.inspect_window` on it at offset zero with
+the current section byte order, and call `names.inspect`. Require End
+before publishing any binding. From a zeroed Cursor, call `names.next`
+until End. Each Binding gives a four- or sixteen-byte network address
+and one UTF-8 name. Multiple names can share an address. All offsets
+refer to this block. The End result points past the required record
+terminator to the options.
+
+This profile accepts IPv4 and IPv6 records. It rejects incomplete
+addresses, empty or unterminated names, invalid UTF-8, malformed option
+framing and unsupported record kinds. The limits are 2,048 bytes per
+name, 65,536 names per block and 256 option entries. A stored name is
+untrusted file metadata. It provides no evidence of current DNS state.
+
+Use `selection.with_names` only if authorized to copy the **entire**
+section's name tables. It applies the same option removal rules as
+`selection.prepare`. It retains all aliases, including those unrelated
+to the selected packets. See the [command examples](../../../tools/inspect/guides/captures.md#stored-address-names).
+
 ## Comparing capture clocks
 
 [order.omg](order.omg) computes an `Instant` from a classic or PCAPNG

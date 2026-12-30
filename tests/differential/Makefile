@@ -312,6 +312,8 @@ include tests/differential/http2-objects.mk
 compare: http2-objects
 
 include tests/differential/metadata.mk
+include tests/differential/names.mk
+compare: names
 compare: metadata
 
 include tests/differential/query.mk
