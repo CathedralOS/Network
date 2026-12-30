@@ -207,6 +207,15 @@ compare:
 	timeout 10 $(INSPECT) tools/inspect/fixtures/hello.pcap --follow 1 --tls >$(D)/hellos-observed
 	timeout 10 $(INSPECT) tools/inspect/fixtures/hello.pcap --follow 14 --tls >>$(D)/hellos-observed
 	jq -es --slurpfile packets $(D)/hellos-reference -f $(SRC)/hello.jq $(D)/hellos-observed
+	ulimit -s 6144 && timeout 10 $(INSPECT) tools/inspect/fixtures/http2.pcap --follow 1 --full --http2 >$(D)/http2-full
+	jq -c 'select(.kind=="http2")' $(D)/http2-observed | cmp - <(jq -c 'select(.kind=="http2")' $(D)/http2-full)
+	jq -es '[.[]|select(.kind=="application_end" and .consumed==.available and .status=="fin")]|length==2' $(D)/http2-full
+	ulimit -s 6144 && timeout 10 $(INSPECT) tools/inspect/fixtures/hello.pcap --follow 1 --full --tls >$(D)/hellos-full
+	timeout 10 $(INSPECT) tools/inspect/fixtures/hello.pcap --follow 14 --full --tls >>$(D)/hellos-full
+	jq -c 'select(.kind=="tls")' $(D)/hellos-observed | cmp - <(jq -c 'select(.kind=="tls")' $(D)/hellos-full)
+	status=0; timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --follow 9 --full --tls >$(D)/no-fin || status=$$?; test $$status = 9; test ! -s $(D)/no-fin
+	status=0; timeout 10 $(INSPECT) tools/inspect/fixtures/http2.pcap --follow 1 --full --hex || status=$$?; test $$status = 2
+	status=0; timeout 10 $(INSPECT) tools/inspect/fixtures/http2.pcap --follow 1 --full || status=$$?; test $$status = 2
 	timeout 10 $(TSHARK) -n -r $(D)/ntp.pcap -Y 'ntp && ntp.flags.mode==4 && ntp.stratum<16' -T fields -e frame.number -e ntp.flags.mode -e ntp.stratum >$(D)/ntp.reference.tsv
 	timeout 10 $(INSPECT) $(D)/ntp.pcap --tsv ntp.mode,ntp.stratum --where 'ntp && ntp.mode==4 && ntp.stratum<16' >$(D)/ntp.actual.tsv
 	tail -n +2 $(D)/ntp.actual.tsv | diff -u $(D)/ntp.reference.tsv -

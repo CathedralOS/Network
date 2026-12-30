@@ -106,3 +106,19 @@ The sample is the difference between observed capture ticks, including
 any delayed ACK at the receiver. Untimed, reversed or mixed-clock
 observations retain the matched packet ID without a delta. A checksum or
 an observed acknowledgment provides no guarantee of delivery.
+
+## Packet origins for a complete stream
+
+Use [provenance.omg](provenance.omg) alongside the strict export observer.
+Pass one fresh `Index` and a nonzero packet number to `observe` in place
+of the ordinary export call. Check both `!index.limited` and
+`export.status(@stream)==COMPLETE` after the last packet, then look up
+a zero-based byte offset with `source(@index, offset)`. Zero means no
+source. This map has room for 4096 segments contributing new bytes in
+one direction. Pure retransmissions take no space. A partial repeat can
+overlap earlier spans, so the first contributing packet still wins.
+
+An ordered, nonoverlapping set uses binary search. Reordering or overlap
+switches to bounded capture-order lookup. Offsets refer to payload bytes
+after the SYN, including across sequence wrap. They describe observation
+order only and do not establish a delivery time.

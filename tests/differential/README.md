@@ -360,6 +360,15 @@ directions to finish cleanly. Split and reordered CONNECT, an incomplete
 control packet at FIN and a rejected MQTT 5 conversation are separate
 pure stream tests.
 
+## Complete record cursors
+
+For the TLS hello exchanges and cleartext HTTP/2 conversation, compare
+`--full` application rows byte-for-byte with the TShark-checked ordinary
+follow rows, including frame origins, hello markers and HPACK summaries.
+An open synthetic TLS conversation must refuse complete-stream analysis.
+The [large-record workload](../../benchmarks/capture/README.md#complete-tls-record-stream)
+extends this comparison to 1024 outer TLS records.
+
 ## QUIC long headers
 
 Run `make inspect && make -f tests/differential/Makefile quic`.

@@ -789,6 +789,32 @@ roles, without asserting session success or delivery guarantees.
 The usual 4096 bytes and 32 units per direction apply. Check each
 application_end for missing, invalid, disputed or unsupported data.
 
+## Longer TLS and HTTP/2 streams
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --follow 1 --full --tls
+build/inspect/inspect tools/inspect/fixtures/http2.pcap --follow 1 --full --http2
+```
+
+Use `--full` for a capture with both SYNs, both FINs and complete
+undisputed coverage after any repairs. The inspector validates both
+directions before printing application rows. A reset, missing boundary,
+gap or conflict returns 9 with no application rows. Resource refusal
+returns 4. Each direction retains up to 1 MiB of TCP payload and up to
+4096 segments that added bytes. Identical retransmissions need no
+additional source slots. For partial or conflicting traffic, omit
+`--full` to see the ordinary bounded follow evidence.
+
+The [record cursor](../../analysis/streams/README.md#complete-direction-record-cursor)
+emits application rows and an `application_end` summary for A, then B.
+These rows omit conversation and TCP span lists. `start_packet` and
+`end_packet` identify the first observed sources of the first and last
+byte. Reordering can reverse these packet numbers. The boundary is
+`fin`. Check each summary's `status` and consumed length independently.
+Transport completeness does not imply application validity. A parser
+stop leaves earlier complete rows visible. The limit is 65,536 units
+per direction. The inspector emits no raw payload or header strings.
+
 ## QUIC long headers
 
 Use the [passive decoder](../../analysis/quic/) to find coalesced
