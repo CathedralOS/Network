@@ -1,0 +1,212 @@
+// TURN uses STUN framing. Keep the common field IDs and append one
+// separately validated range to the same layer. Never interpret credentials.
+use observe.omg;
+use {network_dissector}/udp.omg as ext;
+use {network_stun}/wire.omg as stun;
+use {network_internet}/bytes.omg as be;
+use {omega}/language/core/collections/slice.omg;
+
+public const FIRST: u16 = 380;
+public const LAST: u16 = 394;
+
+public machine schema(
+) -> |ext|::Schema {
+    |ext|::Schema {
+        version: 1,
+        port: 3478,
+        layer: |observe|::LAYER,
+        first: FIRST,
+        fields: LAST - FIRST + 1
+    }
+}
+
+public machine name(
+    code: u16
+) -> @[u8] {
+    transition code {
+        1 -> "turn.relayed.family",
+        2 -> "turn.relayed.port",
+        3 -> "turn.relayed.ipv4",
+        4 -> "turn.relayed.ipv6.high",
+        5 -> "turn.relayed.ipv6.low",
+        6 -> "turn.peer.family",
+        7 -> "turn.peer.port",
+        8 -> "turn.peer.ipv4",
+        9 -> "turn.peer.ipv6.high",
+        10 -> "turn.peer.ipv6.low",
+        11 -> "turn.lifetime",
+        12 -> "turn.requested_family",
+        13 -> "turn.transport",
+        14 -> "turn.data_length",
+        15 -> "turn.channel",
+        _ -> "unknown"
+    }
+}
+
+data Attributes {
+    transaction: [u8; 12];
+    common: |ext|::Evidence;
+    relay: |ext|::Evidence;
+    seen: u64;
+    integrity: u16;
+}
+
+machine supported(
+    kind: u16
+) -> bool8 {
+    let method: u16 = kind & 0xfeef;
+    let control: bool8 = method == 3 || method == 4 || method == 8 || method == 9;
+    kind == 0x16 || kind == 0x17 || (control && (kind & 0x110) != 0x10)
+}
+
+// Called after the shared header reader. The extended attributes are
+// committed together only after validating the entire padded sequence.
+public machine extend(
+    common: @mutable |ext|::Evidence,
+    bytes: @[u8]
+) -> |ext|::Evidence {
+    mutable fields: Attributes;
+    let selected: bool8 = common.status == |ext|::Status::Unsupported && bytes.length >= 20 && bytes.length <= 4096 && |observe|::recognizes(bytes)
+        && supported(|be|::word(bytes, 0)) && (|be|::word(bytes, 2) as u64) == bytes.length - 20 && |slice|::copy_bytes_range(
+        bytes,
+        @mutable fields.transaction[..],
+        8,
+        0,
+        12
+    );
+    let result: |ext|::Evidence = match selected {
+        false -> |ext|::Evidence { .. },
+        true -> {
+            fields.common = $common;
+            fields.common.status = |ext|::Status::Complete;
+            fields.relay.status = |ext|::Status::Complete;
+            let status: |ext|::Status = scan(@mutable fields, bytes, 20, 0);
+            common.status = status;
+            match status == |ext|::Status::Complete {
+                true -> {
+                    $common = fields.common;
+                    fields.relay
+                },
+                false -> |ext|::Evidence { .. }
+            }
+        }
+    };
+    result
+}
+
+machine scan(
+    fields: @mutable Attributes,
+    bytes: @[u8],
+    position: u64,
+    count: u64
+) -> |ext|::Status
+    terminates by 32u64 -| count
+{
+    let available: bool8 = position <= bytes.length && bytes.length - position >= 4;
+    let code: u16 = match position <= bytes.length && bytes.length - position >= 4 {
+        true -> |be|::word(bytes, position),
+        false -> 0
+    };
+    let size: u64 = match position <= bytes.length && bytes.length - position >= 4 {
+        true -> |be|::word(bytes, position + 2) as u64,
+        false -> 0
+    };
+    let start: u64 = position +| 4;
+    let end: u64 = start +| size;
+    let next: u64 = end +| (4 - size % 4) % 4;
+    let status: |ext|::Status = match {
+        position == bytes.length -> |ext|::Status::Complete,
+        count >= 32 -> |ext|::Status::Limit,
+        !available || start > end || next > bytes.length || end > bytes.length -> |ext|::Status::Invalid,
+        code == 0x8028 && position <= bytes.length && size == 4 && next == bytes.length && start <= bytes.length && bytes.length - start >= 4 -> {
+            let fingerprint: u32 = |be|::dword(bytes, start);
+            match |stun|::fingerprint(@bytes[..position]) == fingerprint {
+                true -> {
+                    |ext|::add(@mutable fields.common, 13, start, 4, fingerprint as u64);
+                    |ext|::add(@mutable fields.common, 14, start, 4, 1);
+                    |ext|::Status::Complete
+                },
+                false -> |ext|::Status::Invalid
+            }
+        },
+        // A legacy tag may follow SHA-256. No other fields may follow either tag.
+        code == 0x8028 || (fields.integrity != 0 && !(fields.integrity == 0x1c && code == 8)) -> |ext|::Status::Invalid,
+        code >= 0x8000 -> |ext|::Status::Complete,
+        code > 0x20 -> |ext|::Status::Unsupported,
+        _ -> attribute(fields, code, start, @bytes[start..end])
+    };
+    transition {
+        status != |ext|::Status::Complete -> status,
+        fields.common.status == |ext|::Status::Limit || fields.relay.status == |ext|::Status::Limit -> |ext|::Status::Limit,
+        position == bytes.length || count >= 32 -> status,
+        _ -> scan(fields, bytes, next, count + 1)
+    }
+}
+
+machine attribute(
+    fields: @mutable Attributes,
+    code: u16,
+    start: u64,
+    value: @[u8]
+) -> |ext|::Status
+    requires code <= 32
+{
+    let flag: u64 = 1u64 << code;
+    let duplicate: bool8 = (fields.seen & flag) != 0;
+    fields.seen = fields.seen | flag;
+    let size: u64 = value.length;
+    let status: |ext|::Status = match {
+        duplicate && code != 0x12 -> |ext|::Status::Invalid,
+        code == 0x12 || code == 0x16 || code == 0x20 -> {
+            let decoded: |stun|::Address = |stun|::read_xor(value, @fields.transaction);
+            match {
+                decoded.family == 0 -> |ext|::Status::Invalid,
+                code == 0x20 -> {
+                    |observe|::address(@mutable fields.common, 6, start, @decoded);
+                    |ext|::Status::Complete
+                },
+                _ -> {
+                    let first: u16 = match code == 0x16 {
+                        true -> 1,
+                        false -> 6
+                    };
+                    |observe|::address(@mutable fields.relay, first, start, @decoded);
+                    |ext|::Status::Complete
+                }
+            }
+        },
+        code == 9 && size >= 4 && value.length >= 4 && (value[2] & 7) >= 3 && (value[2] & 7) <= 6 && value[3] < 100 -> {
+            |ext|::add(@mutable fields.common, 11, start +| 2, 1, (value[2] & 7) as u64);
+            |ext|::add(@mutable fields.common, 12, start +| 3, 1, value[3] as u64);
+            |ext|::Status::Complete
+        },
+        code == 0x0d && value.length == 4 -> {
+            |ext|::add(@mutable fields.relay, 11, start, 4, |be|::dword(value, 0) as u64);
+            |ext|::Status::Complete
+        },
+        code == 0x17 && value.length == 4 && (value[0] == 1 || value[0] == 2) -> {
+            |ext|::add(@mutable fields.relay, 12, start, 1, value[0] as u64);
+            |ext|::Status::Complete
+        },
+        code == 0x19 && value.length == 4 -> {
+            |ext|::add(@mutable fields.relay, 13, start, 1, value[0] as u64);
+            |ext|::Status::Complete
+        },
+        code == 0x13 -> {
+            |ext|::add(@mutable fields.relay, 14, start -| 2, 2, size);
+            |ext|::Status::Complete
+        },
+        code == 0x0c && value.length == 4 && value[0] >= 0x40 && value[0] <= 0x4f -> {
+            |ext|::add(@mutable fields.relay, 15, start, 2, |be|::word(value, 0) as u64);
+            |ext|::Status::Complete
+        },
+        (code == 8 && size == 20) || (code == 0x1c && size >= 16 && size <= 32 && size % 4 == 0) -> {
+            fields.integrity = code;
+            |ext|::Status::Complete
+        },
+        code == 6 || code == 0x14 || code == 0x15 -> |ext|::Status::Complete,
+        code == 8 || code == 9 || code == 0x0c || code == 0x0d || code == 0x17 || code == 0x19 || code == 0x1c -> |ext|::Status::Invalid,
+        _ -> |ext|::Status::Unsupported
+    };
+    status
+}

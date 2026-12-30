@@ -61,6 +61,7 @@ selections carry no authority or guarantee of intent.
 | 320–326, 330–336 | Authority and additional records including glue addresses |
 | 340–350 | [QUIC](../quic/) long headers, version-dependent packet types, lengths and negotiation offers |
 | 360–373 | [EDNS](decode/edns.omg) header, option ranges and selected metadata |
+| 380–394 | [TURN](../stun/#turn) relay and peer addresses, lifetime, transport, requested family, DATA length and channel number |
 
 For type 41 the legacy additional class and TTL fields show the raw wire
 words. Use `dns.opt.udp_size`, `dns.opt.ext_rcode` (upper eight bits),

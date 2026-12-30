@@ -6,6 +6,12 @@ a packet report or an I/O handle. It covers one IPv4 or IPv6 UDP payload
 at a time. The application links trusted decoder source at build time.
 The interface provides no dynamic loading or process isolation.
 
+The public schema, context, field, evidence and status types carry
+explicit reflection numbers. Serialize only the first `count` entries of
+the evidence array. The member numbers describe the record structure,
+while the decoder assigns the field codes and spans inside each record.
+See [the separate reflection consumer](../../tests/schema/tests.omg).
+
 ## Implement a decoder
 
 1. Keep the wire parser independent. [NTPv4](../../protocols/ntp/wire.omg)
