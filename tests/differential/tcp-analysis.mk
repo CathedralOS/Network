@@ -35,7 +35,8 @@ tcp-analysis: tcp-windows handshake-latency
 	timeout 10 $(INSPECT) $(SRC)/joins.pcap --decode tcp 51008 --tsv tcp.stream,tcp.analysis.acks_frame,tcp.analysis.ack_rtt --flows 8 --where 'tcp.src_port=443 && tcp.analysis.ack_rtt>=0.003' | tail -n+2 | cmp - <(printf '18\t7\t17\t0.003000000\n')
 	timeout 10 $(INSPECT) $(SRC)/joins.pcap --tcp --latency --where 'tcp.analysis.acks_frame && flow.reverse=true' | jq -es 'length==4 and .[2].field=="tcp.analysis.ack_rtt" and .[2].samples==2 and .[2].p50.low_packet==18 and .[2].p95.high_packet==4 and .[3].pending==5 and .[3].acknowledged==4'
 	timeout 10 $(INSPECT) $(D)/opening-backward.pcap --tcp --latency | jq -es 'length==3 and .[1].samples==1 and .[1].missing==1 and .[1].excluded==1 and .[2].acknowledged==2'
-	timeout 10 $(INSPECT) --filters | jq -es '[.[] | select(.scope=="tcp")] | length==57 and all(.[];.tsv==true) and any(.[];.name=="tcp.analysis.ack_rtt" and .type=="duration_seconds" and .values==false)'
+	# Check the original ACK evidence together with the six keep-alive fields.
+	timeout 10 $(INSPECT) --filters | jq -es -f $(SRC)/tcp-filters.jq
 	for arguments in '--tcp --latency --capacity 99' '--decode tls 443 --tsv tcp.window_size' '--decode tcp 0' '--follow 1 --large --decode tcp' '--tcp --values tcp.analysis.ack_rtt' '--where tcp.analysis.ack_rtt' '--tcp --where http.time' '--tcp --tsv tcp.analysis.ack_rtt --flows 0'; do \
 	  status=0; timeout 10 $(INSPECT) $(HTTP_INPUT) $$arguments >$(D)/tcp-analysis-errors 2>/dev/null || status=$$?; test $$status = 2 && test ! -s $(D)/tcp-analysis-errors; \
 	done

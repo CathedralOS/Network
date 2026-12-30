@@ -12,6 +12,9 @@ and a read cutoff across two connections beside a second owner.
 See [TCP segment sizing](throughput.md) to compare 4 KiB and 1 MiB
 transfers with a fixed MSS and a route-derived MSS.
 
+See [the Linux PMTU test](pmtu.md) for a private router reducing a
+1500-byte packet to smaller TCP retries over a 1280-byte hop.
+
 See [duplicate reports](dsack.md) for a repeated Linux echo and the
 peer counter confirming it received Omega's DSACK.
 

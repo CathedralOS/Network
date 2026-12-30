@@ -1,0 +1,168 @@
+use tests/support.omg;
+use ordered.omg as order;
+use reorder/queue.omg;
+
+public trait ReorderTests {
+    machine run()
+        crashes? Trap;
+}
+
+data Trace {
+    queue: |queue|::Queue;
+    counters: |queue|::Counts;
+    storage: [|queue|::Payload; 3];
+    frontier: |order|::State;
+    packet: u64;
+}
+
+machine start(
+    trace: @mutable Trace,
+    sequence: u32
+) {
+    trace.frontier.status = |order|::RUNNING;
+    trace.frontier.expected = sequence;
+}
+
+machine receive(
+    trace: @mutable Trace,
+    sender: u64,
+    sequence: u32,
+    flags: u16,
+    payload: @[u8]
+) -> |queue|::Action {
+    trace.packet = trace.packet +| 1;
+    let segment: |order|::Segment = |order|::Segment {
+        packet: trace.packet,
+        sequence: sequence,
+        flags: flags,
+        declared: payload.length
+    };
+    |queue|::inspect(@mutable trace.queue, @mutable trace.storage[..], @mutable trace.counters, sender, @trace.frontier, segment, payload)
+}
+
+machine ready(
+    trace: @mutable Trace,
+    sender: u64
+) -> |queue|::Ready {
+    |queue|::take(@mutable trace.queue, @mutable trace.counters, sender, @trace.frontier)
+}
+
+machine release_in_sequence_across_wrap()
+    satisfies ReorderTests::run
+{
+    mutable trace: Trace;
+    start(@mutable trace, 0xfffffffc);
+    |support|::check(receive(@mutable trace, 0, 2, 17, "gh") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 0, 0xfffffffe, 16, "cdef") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 0, 0xffffffff, 16, "de") == |queue|::Action::Duplicate);
+    |support|::check(ready(@mutable trace, 0).source == 0);
+    |support|::check(receive(@mutable trace, 0, 0xfffffffc, 16, "abc") == |queue|::Action::Deliver);
+    trace.frontier.expected = 0xffffffff;
+    let first: |queue|::Ready = ready(@mutable trace, 0);
+    |support|::check(first.source == 2 && first.skip == 1 && first.length == 4 && first.slot == 1);
+    |support|::check(@trace.storage[1].bytes[1..4] == "def");
+    trace.frontier.expected = 2;
+    let last: |queue|::Ready = ready(@mutable trace, 0);
+    |support|::check(last.source == 1 && last.skip == 0 && last.length == 2 && last.flags == 17);
+    |support|::check(trace.counters.peak == 2 && trace.counters.pending == 0 && trace.counters.released == 2 && trace.counters.duplicates == 1);
+}
+
+machine dispute_before_delivery()
+    satisfies ReorderTests::run
+{
+    mutable trace: Trace;
+    start(@mutable trace, 100);
+    |support|::check(receive(@mutable trace, 3, 103, 16, "de") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 6, 103, 16, "xx") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 3, 98, 16, "ZZabcdf") == |queue|::Action::Conflict);
+    |support|::check(trace.counters.first_conflict == 3 && trace.counters.disputed_source == 1);
+    |support|::check(receive(@mutable trace, 3, 100, 16, "abc") == |queue|::Action::Stopped);
+    |support|::check(trace.counters.pending == 1 && trace.counters.discarded == 1);
+    |queue|::finish(@trace.queue, @mutable trace.counters);
+    |support|::check(trace.counters.first_pending == 2);
+    trace.frontier.expected = 103;
+    |support|::check(ready(@mutable trace, 6).source == 2);
+}
+
+machine pending_fin_requires_an_exact_end()
+    satisfies ReorderTests::run
+{
+    mutable trace: Trace;
+    start(@mutable trace, 1);
+    |support|::check(receive(@mutable trace, 0, 4, 17, "") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 0, 4, 17, "") == |queue|::Action::Duplicate);
+    |support|::check(receive(@mutable trace, 0, 1, 16, "abc") == |queue|::Action::Deliver);
+    trace.frontier.expected = 4;
+    let fin: |queue|::Ready = ready(@mutable trace, 0);
+    |support|::check(fin.source == 1 && fin.flags == 17 && fin.length == 0);
+    |support|::check(receive(@mutable trace, 1, 7, 17, "x") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 1, 8, 16, "y") == |queue|::Action::Conflict);
+    |support|::check(receive(@mutable trace, 2, 8, 16, "y") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 2, 7, 17, "x") == |queue|::Action::Conflict);
+}
+
+machine overlapping_records_release_only_new_bytes()
+    satisfies ReorderTests::run
+{
+    mutable trace: Trace;
+    start(@mutable trace, 1);
+    |support|::check(receive(@mutable trace, 0, 5, 16, "ef") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 0, 3, 16, "cde") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 0, 6, 16, "fgh") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 0, 1, 16, "abcdef") == |queue|::Action::Deliver);
+    trace.frontier.expected = 7;
+    let last: |queue|::Ready = ready(@mutable trace, 0);
+    |support|::check(last.source == 3 && last.skip == 1 && last.length == 3);
+    |support|::check(trace.counters.pending == 0 && trace.counters.duplicates == 2 && trace.counters.released == 1);
+}
+
+machine bounded_storage_and_ambiguous_offsets()
+    satisfies ReorderTests::run
+{
+    mutable trace: Trace;
+    start(@mutable trace, 0);
+    |support|::check(receive(@mutable trace, 0, 7, 16, "a") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 1, 7, 16, "b") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 2, 7, 16, "c") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 0, 8, 16, "d") == |queue|::Action::Limit);
+    |support|::check(trace.counters.first_limit == 4 && trace.counters.pending == 2);
+    |support|::check(receive(@mutable trace, 8191, 8, 16, "e") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 8191, 0x80000000, 16, "f") == |queue|::Action::Limit);
+    |support|::check(receive(@mutable trace, 3, 0x7fffffff, 16, "g") == |queue|::Action::Limit);
+    |support|::check(trace.counters.pending == 2 && trace.counters.limits == 3);
+}
+
+machine holds_require_syn_and_complete_payload()
+    satisfies ReorderTests::run
+{
+    mutable trace: Trace;
+    |support|::check(receive(@mutable trace, 1, 7, 16, "a") == |queue|::Action::Deliver);
+    start(@mutable trace, 1);
+    |support|::check(receive(@mutable trace, 1, 7, 16, "") == |queue|::Action::Deliver);
+    |support|::check(receive(@mutable trace, 1, 7, 16, "a") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 1, 7, 4, "") == |queue|::Action::Deliver);
+    |support|::check(receive(@mutable trace, 2, 7, 16, "b") == |queue|::Action::Held);
+    let short: |order|::Segment = |order|::Segment { packet: 6, sequence: 1, flags: 16, declared: 6 };
+    let decision: |queue|::Action = |queue|::inspect(
+        @mutable trace.queue,
+        @mutable trace.storage[..],
+        @mutable trace.counters,
+        2,
+        @trace.frontier,
+        short,
+        "abc"
+    );
+    |support|::check(decision == |queue|::Action::Deliver);
+    |support|::check(trace.counters.held == 2 && trace.counters.pending == 0 && trace.counters.discarded == 2);
+}
+
+machine overlapping_held_segments_must_agree()
+    satisfies ReorderTests::run
+{
+    mutable trace: Trace;
+    start(@mutable trace, 1000);
+    |support|::check(receive(@mutable trace, 0, 1004, 16, "efgh") == |queue|::Action::Held);
+    |support|::check(receive(@mutable trace, 0, 1007, 16, "Xij") == |queue|::Action::Conflict);
+    |support|::check(trace.counters.first_conflict == 2 && trace.counters.disputed_source == 1);
+    |support|::check(trace.counters.pending == 0 && trace.counters.conflicts == 1);
+}
