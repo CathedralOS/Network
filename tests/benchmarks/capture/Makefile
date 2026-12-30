@@ -390,3 +390,12 @@ replay: programs
 
 include tests/benchmarks/capture/conversations.mk
 include tests/benchmarks/capture/tcp-analysis.mk
+
+# Identify the same frames using independent checksum verification.
+.PHONY: expert
+expert: mixed-input
+	ulimit -s 3072; timeout 240 $(TIME) -f '%e %U %S %M' -o build/inspect-expert.time build/inspect/inspect build/mixed.pcap --tsv expert.checksum --where 'expert.checksum>0' </dev/null >build/inspect-expert.tsv
+	timeout 240 $(TIME) -f '%e %U %S %M' -o build/tshark-expert.time $(TSHARK) -n -M 31744 -r build/mixed.pcap -o ip.check_checksum:TRUE -o tcp.check_checksum:TRUE -o udp.check_checksum:TRUE -Y '_ws.expert && (ip.checksum.status==0 || tcp.checksum.status==0 || udp.checksum.status==0 || icmp.checksum.status==0)' -T fields -e frame.number -e ip.checksum.status -e udp.checksum.status -e tcp.checksum.status -e icmp.checksum.status >build/tshark-expert.tsv 2>build/expert-resets.log
+	awk -F '\t' '{if ($$1<previous) offset+=31744;previous=$$1;count=0; for (column=2;column<=5;column++) if ($$column=="0") count++;print ($$1+offset) "\t" count}' build/tshark-expert.tsv | cmp - <(tail -n+2 build/inspect-expert.tsv)
+	awk 'NR>1 {bad+=$$2} END {print NR-1,bad;exit (NR!=98305 || bad!=131072)}' build/inspect-expert.tsv
+	cat build/{inspect,tshark}-expert.time

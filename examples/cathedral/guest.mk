@@ -88,8 +88,8 @@ package smoke tap:
 	NETWORK="$$PWD"
 	if test "$@" = tap; then
 	    case "$(GUEST)" in
-	        sharing|listening|streams|resources) export TAP_GUEST="$(GUEST)";;
-	        *) echo 'Use GUEST=sharing, GUEST=streams, GUEST=resources or GUEST=listening for tap' >&2; exit 1;;
+	        sharing|listening|streams|resources|gallery) export TAP_GUEST="$(GUEST)";;
+	        *) echo 'Use GUEST=sharing, GUEST=streams, GUEST=gallery, GUEST=resources or GUEST=listening for tap' >&2; exit 1;;
 	    esac
 	    if test "$(GUEST)" = sharing; then
 	        if test "$(IP_VERSION)" = 6; then
@@ -106,7 +106,12 @@ package smoke tap:
 	    echo 'DNS_LOSS requires smoke' >&2
 	    exit 1
 	fi
-	tmp=$$(mktemp -d "$$LAB/guest.XXXXXXXX")
+	# The gallery receipt contains hundreds of absolute paths. Keep the
+	# full component input list within the 64 KiB user linker input.
+	root="$$LAB"
+	if test "$(GUEST)" = gallery; then root="$${GALLERY_ROOT:-/tmp}"; fi
+	[[ "$$root" = /* ]] || { echo "Use an absolute gallery build directory" >&2; exit 1; }
+	tmp=$$(mktemp -d "$$root/guest.XXXXXXXX")
 	echo "Guest work directory: $$tmp"
 	git -C "$$LAB/Cathedral" archive HEAD | tar -xC "$$tmp"
 	$(stage_archive)
@@ -121,17 +126,18 @@ package smoke tap:
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/adapter-test source/distribution/lab/network/Network/integrations/cathedral/build.omg </dev/null
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/sockets-test source/distribution/lab/network/Network/stack/sockets/build.omg </dev/null
 	timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/question-tests source/distribution/lab/network/Network/examples/cathedral/service/build.omg </dev/null
-	if test "$(GUEST)" = streams || test "$(GUEST)" = resources; then
+	if test -n "$(filter streams resources gallery,$(GUEST))"; then
 	    timeout 180 "$$OMEGA_BIN" build --compare-tests --build-dir build/stream-tests source/distribution/lab/network/Network/integrations/cathedral/streams/build.omg </dev/null
-	    if test "$(GUEST)" = resources; then
+	    if test -n "$(filter resources gallery,$(GUEST))"; then
 	        timeout 150 "$$OMEGA_BIN" build --compare-tests --build-dir build/http-tests source/distribution/lab/network/Network/clients/http/build.omg </dev/null
 	    fi
 	elif test "$(GUEST)" = sharing; then
 	    timeout 120 "$$OMEGA_BIN" build --compare-tests --build-dir build/credit-tests "$(PACKAGE)/control/build.omg" </dev/null
 	elif test "$(GUEST)" = events; then
 	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/event-tests "$(PACKAGE)/subscription/build.omg" </dev/null
-	elif test "$(GUEST)" = chromatic; then
-	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/url-tests "$(PACKAGE)/navigation/build.omg" </dev/null
+	fi
+	if test -n "$(filter chromatic gallery,$(GUEST))"; then
+	    timeout 240 "$$OMEGA_BIN" build --compare-tests --build-dir build/url-tests source/distribution/lab/network/Network/examples/chromatic/navigation/build.omg </dev/null
 	fi
 	$(build_host_tools)
 	timeout 300 "$$builder" build-user-root-options "$$PWD" "$$OMEGA_BIN" linux_x86_64 \
@@ -155,13 +161,13 @@ package smoke tap:
 	    echo "Network $$(revision "$$NETWORK")"
 	    echo "Cathedral $$(revision "$$LAB/Cathedral")"
 	    echo "Omega-library $$(revision "$$OMEGA_LIBRARY_ROOT")"
-	    if test "$(GUEST)" = chromatic; then echo "Chromatic $(CHROMATIC_REV)"; fi
+	    if test -n "$(filter chromatic gallery,$(GUEST))"; then echo "Chromatic $(CHROMATIC_REV)"; fi
 	    echo "ELF bytes $$(stat -c %s "$$image_file")"
 	    sha256sum "$$image_file" "$$OMEGA_BIN" "$$out/receipt.json" "$${tools[@]}"
 	} >"$$dir/build.txt"
 	find source/distribution/lab/network/Network -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >"$$dir/staged.sha256"
 	{
-	    if test "$(GUEST)" = sharing || test "$(GUEST)" = streams || test "$(GUEST)" = resources; then
+	    if test "$(GUEST)" = sharing || test -n "$(filter streams resources gallery,$(GUEST))"; then
 	        cat "$$NETWORK/examples/sharing/bundle.env"
 	        printf 'CATHEDRAL_LAUNCH_1_ELF=%s\n' "$$image_file"
 	    else cat "$$NETWORK/examples/cathedral/bundle.env"
