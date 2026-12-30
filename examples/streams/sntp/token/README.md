@@ -104,3 +104,24 @@ and reply. For the other eight captures it verifies only the expected
 DNS transactions after address setup. Captures cannot distinguish
 the cause of a serial failure. The live checker uses the guest log
 and helper records for that decision.
+
+## Recorded runs
+
+Network `55e93a1d3eefefd26e55467ceafd8adcea46ebe9`, Cathedral
+`cca8bf49a568db15db102940f8e359f5017e2a3a` and Omega
+`e1b53fc4de40737f5fd1a0b9bbd7af8f96fcf3e2` produced two
+417136-byte guest programs. Each build passed 101 native and
+interpreter comparisons. A Linux syscall count on the helper
+observed one `getrandom` call for a valid command and zero for
+an invalid one on both compiler revisions.
+
+| Family | Case | Request | Reply | Guest round trip ms | Published Unix ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| IPv4 | observed | 16 | 17 | 50 | 1798652759861 |
+| IPv4 | alarm | 16 | 19 | 40 | — |
+| IPv6 | observed | 17 | 18 | 30 | 1798652954895 |
+| IPv6 | alarm | 17 | 18 | 40 | — |
+
+All eight refusals before transmission retained exactly the three
+DNS exchanges. Every boot rejected the stale COM2 handle after release.
+The [recorded tokens](supplied.tsv) matched four distinct wire values.

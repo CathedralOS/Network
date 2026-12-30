@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
-.PHONY: replay verify
+.PHONY: replay verify replay-token
 .DEFAULT_GOAL := replay
 NETWORK ?= $(CURDIR)
 APP := $(NETWORK)/examples/streams/sntp
@@ -149,5 +149,31 @@ replay:
 	        token=e080706050403020
 	        $(messages)
 	        $(observe)
+	    done
+	done
+
+# Compare the transmitted and echoed words with the helper's recorded
+# output. The public token is already visible in both network packets.
+replay-token:
+	@for family in 4 6; do
+	    for mode in observed alarm malformed zero partial absent; do
+	        capture="$(APP)/token/$$mode-$$family.pcap"
+	        out="build/sntp-token-$$mode-$$family"
+	        profile=observed
+	        if test "$$mode" = alarm; then profile=alarm; fi
+	        case "$$mode" in
+	            observed|alarm)
+	                token=$$(awk -F '\t' -v family="$$family" -v mode="$$mode" \
+	                    '$$1==family && $$2==mode { print $$3; rows++ } END {exit rows!=1 || NR!=5}' "$(APP)/token/supplied.tsv")
+	                test "$$token" != e080706050403020;;
+	            *) token=none;;
+	        esac
+	        $(messages)
+	        if test "$$token" = none; then
+	            test ! -s "$$out.frames"
+	            echo "PASS: IPv$$family $$mode only DNS"
+	        else
+	            $(observe)
+	        fi
 	    done
 	done
