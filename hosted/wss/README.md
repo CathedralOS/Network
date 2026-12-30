@@ -33,3 +33,10 @@ glib-networking installed. Local peers require the same Origin. Checks cover
 two text exchanges, binary data with zero and 0xff, normal close, deadline,
 cancellation, malformed outgoing text, length limits, URL and permission
 refusals, wrong certificate identity and unknown root.
+
+## TLS session isolation
+
+The [TLS guard](../tls_guard/) requires a fresh authenticated TLS
+handshake for each connection, before the WebSocket upgrade is sent.
+Use the documented glib-networking GnuTLS backend. Missing session
+properties cause message creation to fail.

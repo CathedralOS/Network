@@ -21,6 +21,19 @@ The syntax is `inspect FILE [FIELD,... | --tsv FIELD,...] [--where EXPR]`. Run `
 
 Packet selection precedes field projection. The last command above selects only packet 2, whose UDP source port is 53, and exports its DNS answer TTL of 300. Original packet numbers and byte offsets are preserved. No match yields an empty output stream with exit code zero.
 
+[Frame predicates](../../analysis/query/README.md#frame-metadata) also
+select by packet number, file offset, interface, timestamp, truncation
+and status. They work wherever `--where` is accepted and are separate
+from projected fields in `--fields`. In `--reassemble`, packet number
+and time identify the completing fragment. Length and status describe
+the reconstructed IP packet.
+
+```sh
+build/inspect/inspect tests/differential/links.pcapng --tsv sll.interface_index --where 'frame.interface=3 && frame.number>=5 && frame.length>70'
+build/inspect/inspect tools/inspect/fixtures/section-selection.pcapng --where 'frame.truncated=true && !frame.time_ticks'
+build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble --where 'frame.number=6 && frame.status=ok'
+```
+
 Select up to 16 comma-separated names. JSON preserves every selected occurrence in wire order. `--tsv` writes a header even when nothing matches. Its first column is the packet number. Subsequent columns follow the requested order, with decimal values, empty cells for missing fields and comma-separated repeated values. The TSV projection omits status and provenance. Use JSON to verify them. Raw byte searches run on the captured frame and do not export matching bytes.
 
 ```sh

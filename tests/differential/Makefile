@@ -50,6 +50,14 @@ compare:
 	timeout 10 $(TSHARK) -n -r $(D)/selected-links.pcapng -T fields -e frame.interface_id -e sll.ifindex -e frame.time_epoch -e frame.len >$(D)/selected-links.tsv
 	timeout 10 $(TSHARK) -n -r $(D)/links.pcapng -Y 'sll.ifindex==7' -T fields -e frame.interface_id -e sll.ifindex -e frame.time_epoch -e frame.len | cmp - $(D)/selected-links.tsv
 	test -s $(D)/selected-links.tsv
+	timeout 10 $(TSHARK) -n -r $(D)/links.pcapng -Y 'frame.interface_id == 3 && frame.number >= 5 && frame.len > 70 && frame.cap_len >= 78' -T fields -e frame.number -e sll.ifindex >$(D)/metadata.reference.tsv
+	timeout 10 $(INSPECT) $(D)/links.pcapng --tsv sll.interface_index --where 'frame.interface=3 && frame.number>=5 && frame.length>70 && frame.captured>=78' >$(D)/metadata.actual.tsv
+	tail -n +2 $(D)/metadata.actual.tsv | diff -u $(D)/metadata.reference.tsv -
+	test "$$(wc -l <$(D)/metadata.reference.tsv)" = 1
+	timeout 10 $(TSHARK) -n -r $(D)/short.pcapng -Y 'frame.cap_len < frame.len' -T fields -e frame.number -e udp.srcport >$(D)/truncated.reference.tsv
+	timeout 10 $(INSPECT) $(D)/short.pcapng --tsv udp.src_port --where 'frame.truncated=true && frame.status=short' >$(D)/truncated.actual.tsv
+	tail -n +2 $(D)/truncated.actual.tsv | diff -u $(D)/truncated.reference.tsv -
+	test "$$(wc -l <$(D)/truncated.reference.tsv)" = 2
 	jq -e '.status == "short"' $(D)/tcp-short.pcapng.jsonl
 	cut -f1 $(SRC)/fields.tsv | LC_ALL=C sort >$(D)/expected-names
 	jq -r '.fields | keys[]' $(D)/dns.pcap.actual $(D)/mixed.pcap.actual $(D)/links.pcapng.actual $(D)/tcp-options.pcap.actual $(D)/ipv6-options.pcap.actual | LC_ALL=C sort -u >$(D)/observed-names

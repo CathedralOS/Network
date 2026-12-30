@@ -239,3 +239,12 @@ and checks redirect handling and local method, size and grant refusals.
 It exercises HTTP/2, chunked transfer, gzip split across reads, expansion
 limits, invalid content, both consumer cancellation points and all three
 timeout outcomes. No public address or persistent trust change is needed.
+
+## TLS session isolation
+
+All messages use the [TLS guard](../tls_guard/). This includes synchronous
+requests, CONNECT, batch and streaming calls. Use the documented
+glib-networking GnuTLS backend. A backend without the required session
+properties causes message creation to fail before sending. Each new TLS
+connection requires a fresh authenticated handshake. HTTP/2 streams
+may still share a connection inside one batch.

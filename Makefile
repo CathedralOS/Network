@@ -54,10 +54,15 @@ inspect:
 	cmp tests/replay/dns.pcap build/capture-copy.pcap
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --capture --where dns.answer.ttl </dev/null >build/capture-answer.pcap
 	{ head -c 24 tests/replay/dns.pcap; tail -c 104 tests/replay/dns.pcap; } | cmp - build/capture-answer.pcap
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --capture --where 'frame.number=2 && frame.offset=128 && frame.status=ok && frame.dns_by_port=true' </dev/null | cmp - build/capture-answer.pcap
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --capture --where tcp.seq </dev/null >build/capture-empty.pcap
 	head -c 24 tests/replay/dns.pcap | cmp - build/capture-empty.pcap
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/section-selection.pcapng --capture --where frame.contains=450000 </dev/null >build/capture-subset.pcapng
 	cmp tools/inspect/fixtures/section-subset.pcapng build/capture-subset.pcapng
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/section-selection.pcapng --capture --where 'frame.number=2 && frame.section=1 && frame.interface=0 && frame.time_ticks=66051 && frame.resolution=138 && frame.truncated=true && frame.status=short' </dev/null | cmp - build/capture-subset.pcapng
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/section-selection.pcapng --where '!frame.time_ticks && !frame.resolution && frame.offset=60' </dev/null >build/no-time.jsonl
+	test "$$(wc -l <build/no-time.jsonl)" = 1
+	grep -Fq '"packet":1,"section":0' build/no-time.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 </dev/null >build/provenance.jsonl
 	! grep -Fq '"hex"' build/provenance.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl
@@ -79,6 +84,7 @@ inspect:
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble --where 'dns.id=0x1234 && ipv6.destination.length=8' </dev/null >build/selected-fragments.jsonl
 	test "$$(wc -l <build/selected-fragments.jsonl)" = 3
 	grep -Fq '"kind":"fragment_source","packet":6,"source":5' build/selected-fragments.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble --where 'frame.number=6 && frame.link_type=101 && frame.time_ticks=5000000 && frame.length=86 && !frame.offset' </dev/null | cmp - build/selected-fragments.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble --where 'ipv6.fragment_more=true' </dev/null >build/stripped-fragment-header.jsonl
 	test ! -s build/stripped-fragment-header.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --tree --where "dns.answer.ttl >= 300" </dev/null >build/tree.jsonl
