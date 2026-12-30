@@ -94,6 +94,13 @@ publishes a buffered length. Raw fields describe the encoded message.
 Never interpret its Content-Length as the decoded size. See the
 [streaming contract](#streaming-a-response) for caller-set limits.
 
+The [bounded representation adapter](representation.omg) applies this
+decoder to complete provider-validated input, including [HTTP/3 browser
+responses](../http3_browser/#content-decoding). Supply final ordinary
+fields and a body of at most 65536 encoded bytes. The destination holds
+at most 65536 decoded bytes. Its contents are usable only on OK. This
+entry point performs no network access and consumes no transport handles.
+
 ## Independent peers
 
 Run `make -f tests/https/Makefile` from the repository root with nghttpd

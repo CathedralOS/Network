@@ -28,8 +28,8 @@ Start with a zeroed Session and supply the following arguments in order.
    address separately on every call using four or sixteen octets each.
 3. A timeout in milliseconds (1–300000) and a mutable
    [Resource](../navigation/model.omg). Fill the absolute URL in
-   `address[..size]` and both byte limits. Only identity coding is
-   accepted. The smaller limit applies, up to 64 KiB.
+   `address[..size]` and both byte limits. The encoded and decoded
+   budgets apply independently, each capped at 64 KiB per response.
 
 The browser prepares text URLs with IDNA, applies HSTS, checks the exact
 origin and selects outgoing cookies before contact. An approved
@@ -58,6 +58,22 @@ the partition's HSTS rules. `revoke` permanently disables the session.
 Rotate the whole Session on login, network, trust or partition changes,
 even if the CA path stays the same.
 
+## Content decoding
+
+The browser asks for `gzip, deflate, br` and accepts an unencoded body
+or one complete stream in one of those formats. Deflate requires a
+zlib wrapper. Stacked and duplicate Content-Encoding fields, unsupported
+formats, malformed input, incomplete streams and trailing bytes fail
+closed. There is no fallback to the coded body.
+
+The QUIC provider checks Content-Length on the encoded representation.
+After authenticated completion the [HTTP decoder](../http/representation.omg)
+consumes it in 2048-byte windows and writes to a separate bounded buffer.
+This uses GIO, GLib and libbrotlidec. The browser publishes only decoded
+bytes and reports their length. An output budget failure can return
+navigation LIMIT with transport OK. The timeout covers the transport.
+The final local decode uses byte limits, with no interruptible callback.
+
 ## Concurrent resources
 
 Use [group.resources](group.omg) after binding a page to this origin.
@@ -66,8 +82,8 @@ a mutable slice of one to eight slots. All addresses are checked before
 binding UDP. One private QUIC connection carries the entire group.
 Every stream sees the same pre-dispatch cookie and HSTS state.
 
-The provider stages at most eight 64 KiB bodies in order of input slots,
-each bounded by both byte limits. It validates all responses before
+The provider stages at most eight 64 KiB encoded bodies and eight
+64 KiB decoded bodies in order of input slots. It validates all responses before
 committing any header updates. A failed transfer, unsupported coding or
 staging failure discards the entire group. Reserve several MiB of stack
 for the caller's slots, staging, header buffers and transport.
@@ -81,16 +97,24 @@ starts another request by itself.
 
 The [resource example](../../tests/http3_browser/resources.omg) verifies
 eight streams sharing a single UDP source port, cookie replacement order,
-omitted credentials and rollback when a sibling returns unsupported
-content coding.
+omitted credentials and rollback when a sibling returns invalid
+Brotli data.
 
 ## Verification
 
 Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
-and OpenSSL. The [loopback application](../../tests/http3_browser/main.omg)
+and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks fourteen socket bindings with
+host, Alt-Used, cookies and paths. It checks 21 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
+
+
+The [coding cases](../../tests/http3_browser/content.omg) verify a
+64 KiB decoded gzip response with a 512-byte wire allowance, multi-window
+Brotli and deflate on the same connection, independent input/output
+limit failures, trailing, truncated and duplicate codings. A lower-level
+exchange verifies that ordinary HTTP/3 clients send no new negotiation
+field.
