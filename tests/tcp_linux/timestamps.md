@@ -14,8 +14,8 @@ can finish its independent request while that gap is still open.
 
 See [the recovery comparison](recovery.md) for an opt-in alternative
 that repairs this specific short flight before the regular timeout.
-The shared replay target also checks those four scenarios and
-[three tail probe profiles](tail.md).
+The shared replay target also checks those four scenarios,
+[three tail probe profiles](tail.md) and [duplicate ACK evidence](dsack.md).
 
 ## Check the captures
 

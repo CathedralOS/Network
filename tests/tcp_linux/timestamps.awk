@@ -49,6 +49,16 @@ NR==1 {next}
     frontier=(ack+modulo-base[destination])%modulo
     if (frontier>expected[destination]+1) bad=1
     if (frontier>acked[destination]) acked[destination]=frontier
+    if (profile=="dsack" && source==active && frontier==1313 && flags==16) {
+        if (sequence!=1298 || bytes) bad=1
+        if ($11=="") {
+            if (missing_ack || $8!=32) bad=1
+            missing_ack=$1
+        } else {
+            if (feedback || $8!=44 || $11!=(base[listener]+1048)%modulo || $13!=ack) bad=1
+            feedback=$1
+        }
+    }
     if (source==listener && ack==1298 && !bytes && attempts==1) original_ack=$1
     if (source==listener && profile=="duplicate" && $11!="") {
         if (attempts!=2 || $11!=1033 || $13!=1298 || ack!=1298) bad=1
@@ -79,7 +89,11 @@ NR==1 {next}
         # same boundaries, flags and still-unacknowledged sequence.
         linux_peer=source==listener || source==client
         copy=sent[source,offset,bytes,flags]++
-        if (linux_peer && copy && offset<acked[source]) bad=1
+        if (profile=="dsack" && source==listener && offset==1048) {
+            if (bytes!=265 || flags!=24) bad=1
+            if (!copy) {tail_data=$1; delivered=$14}
+            else {peer_retry=$1; elapsed=1000*($14-delivered)}
+        } else if (linux_peer && copy && offset<acked[source]) bad=1
         for (position=offset;position<offset+bytes;position++) {
             if (seen[source,position]++) {
                 if (linux_peer && copy) peer_repeated++
@@ -102,7 +116,16 @@ NR==1 {next}
 }
 END {
     for (port in peer) if (unique[port]!=expected[port] || !fin[port] || !confirmed[port]) bad=1
-    if (profile=="reorder") {
+    if (profile=="dsack") {
+        if (attempts!=1 || repeated || sacks || peer_repeated!=265 || !tail_data || elapsed<=0) bad=1
+        # Linux may retransmit while the station is still receiving the
+        # original flight. The later INPUT drop cannot cause that repeat.
+        if (!(tail_data<missing_ack && missing_ack<feedback && tail_data<peer_retry && peer_retry<feedback && feedback<fin[listener])) bad=1
+        if (!bad && peer_retry<missing_ack) print "Linux repeated before the dropped ACK reached the TAP"
+        first=tail_data
+        action=feedback
+        if (!bad) print "Linux echo",tail_data,"lost ACK",missing_ack,"Linux repeat",peer_retry,"Omega DSACK",feedback
+    } else if (profile=="reorder") {
         elapsed=1000*(released_at-proof_time)
         if (attempts || repeated || !complete || release<=complete || elapsed<7 || elapsed>=40) bad=1
         first=complete

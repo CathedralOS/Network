@@ -78,6 +78,31 @@ applications can use Omega NetworkService for live TCP.
   rejected. No Internet deployment or hostile
   peer qualification is claimed.
 
+## Report duplicate sequence ranges
+
+SACK negotiation also enables a bounded RFC 2883 duplicate SACK
+(DSACK) on dedicated ACKs. A repeated segment wholly within the last
+4,096 payload positions below RCV.NXT can arrive after application
+reads or with a zero window. Only a count of received sequence
+positions survives those reads. The report never grants credit or
+delivers data twice. It cannot establish payload equality.
+
+- A partially overlapping payload can supply one contiguous repeated
+  range. Buffered bytes still use first arrival and count conflicting
+  overlaps. Above the cumulative ACK, a DSACK must be followed by its
+  containing SACK range, including when both blocks are identical.
+- Timestamps and the current payload cap limit option space. If only
+  one block fits above the ACK, send the ordinary SACK alone. Retain
+  any displaced ranges for later ACKs. A newer payload can supersede
+  an unsent report. Poll after every input to avoid coalescing.
+- `connection.incoming.dsack` exposes `history`, `pending`, `left`,
+  `right`, `sent` and `skipped`. A report can be sent once for each
+  observed duplicate. Counts describe local output. No DSACK is
+  generated from pure ACKs, pre-SYN history or a closed receive side.
+
+See the [tests](dsack_tests.omg) and [Linux counter and packet
+checks](../../../tests/tcp_linux/dsack.md).
+
 ## Recover a short flight
 
 When the first of three segments is lost, a receiver can acknowledge
