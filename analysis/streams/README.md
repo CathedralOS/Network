@@ -694,6 +694,13 @@ END_STREAM flag also comes from that frame. The block only becomes
 observable after END_HEADERS. Data received on other streams can still
 advance independently.
 
+An `opened` finding includes `request` with that opening frame origin.
+Call [remember](request_text.omg) with a nonzero connection key, the
+origin packet and stream ID. Only save bytes after HPACK decoding
+completes. On `matched`, recall with the same key and retain while
+neither `complete` nor `reset` is set. On `invalid`, forget just that
+stream. Discard all keys for the connection on interruption or closure.
+
 A connection tracks up to 64 pending requests on odd stream IDs.
 Informational responses keep a slot open. Final response headers retain
 their origin for DATA and trailers. A response END_STREAM releases its

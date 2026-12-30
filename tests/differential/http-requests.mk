@@ -37,7 +37,7 @@ check:
 	timeout 10 $(INSPECT) tools/inspect/fixtures/application.pcap --decode http 80 --tsv "http.host,http.request.uri.path,$$columns" |
 		tail -n+2 | cmp - <(printf '5\texample.test\t/chat\t\t\t\t\n6\t\t\t101\texample.test\t/chat\t5\n')
 	for scenario in pipeline duplicate overflow discard closed; do
-		LC_ALL=C awk -v scenario="$$scenario" -f tests/differential/http-requests.awk >"$$dir/$$scenario"
+		LC_ALL=C awk -v scenario="$$scenario" -f tests/differential/stream-records.awk -f tests/differential/http-requests.awk >"$$dir/$$scenario"
 	done
 	# Two requests complete in packet 3. The 103 holds its slot through
 	# the 200. A later 100 arrives before completion of the POST body.
