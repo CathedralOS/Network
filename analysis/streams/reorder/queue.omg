@@ -1,0 +1,362 @@
+// One shared queue per capture. Store only payload ahead of a known
+// sender frontier. Caller supplies payload storage and the sender's
+// recent byte window. This module does not advance the window itself.
+use ordered.omg as order;
+use recent_segments.omg as packets;
+use reorder/ranges.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const CAPACITY: u64 = 128;
+public const SENDERS: u64 = 8192;
+
+public data Payload {
+    bytes: [u8; |packets|::MAX_PAYLOAD];
+}
+
+data Entry [copy] {
+    sender: u64;
+    segment: |order|::Segment;
+}
+
+public data Counts {
+    # 1 held: u64;
+    # 2 pending: u64;
+    # 3 peak: u64;
+    # 4 duplicates: u64;
+    # 5 released: u64;
+    # 6 discarded: u64;
+    # 7 conflicts: u64;
+    # 8 limits: u64;
+    # 9 first_conflict: u64;
+    # 10 disputed_source: u64;
+    # 11 first_limit: u64;
+    # 12 first_pending: u64;
+}
+
+public data Queue {
+    entries: [Entry; CAPACITY];
+    per_sender: [u16; SENDERS];
+    stopped: [bool8; SENDERS];
+}
+
+public data Action [copy] {
+    # 1 case Deliver;
+    # 2 case Held;
+    # 3 case Duplicate;
+    # 4 case Conflict;
+    # 5 case Limit;
+    # 6 case Stopped;
+}
+
+// A zero source marks the end of a drain. The returned slot remains
+// readable until the next insertion. Deliver bytes [skip, length).
+public data Ready [copy] {
+    # 1 source: u64;
+    # 2 slot: u64;
+    # 3 skip: u64;
+    # 4 length: u64;
+    # 5 sequence: u32;
+    # 6 flags: u16;
+}
+
+data Scan [copy] {
+    free: u64;
+    dispute: u64;
+    covered: bool8;
+}
+
+machine check_overlaps(
+    queue: @Queue,
+    storage: @[Payload],
+    sender: u64,
+    expected: u32,
+    incoming: |ranges|::Range,
+    payload: @[u8],
+    slot: u64,
+    free: u64
+) -> Scan
+    terminates by CAPACITY -| slot
+{
+    let entry: Entry = match slot < CAPACITY {
+        true -> queue.entries[slot],
+        false -> Entry { .. }
+    };
+    let source: u64 = entry.segment.packet;
+    let comparison: |ranges|::Comparison = match {
+        slot >= storage.length || source == 0 || entry.sender != sender -> |ranges|::Comparison::Compatible,
+        _ -> |ranges|::compare(|ranges|::locate(expected, entry.segment), @storage[slot].bytes[..], incoming, payload)
+    };
+    let available: u64 = match free == CAPACITY && source == 0 {
+        true -> slot,
+        false -> free
+    };
+    transition {
+        slot >= CAPACITY || slot >= storage.length -> Scan { free: free, .. },
+        comparison == |ranges|::Comparison::Conflict -> Scan { dispute: source, .. },
+        comparison == |ranges|::Comparison::Covered -> Scan { covered: true, .. },
+        _ -> check_overlaps(queue, storage, sender, expected, incoming, payload, slot + 1, available)
+    }
+}
+
+machine remove(
+    queue: @mutable Queue,
+    counts: @mutable Counts,
+    slot: u64
+)
+    requires slot < CAPACITY
+{
+    let sender: u64 = queue.entries[slot].sender;
+    queue.entries[slot].segment.packet = 0;
+    counts.pending = counts.pending -| 1;
+    match sender < SENDERS {
+        true -> {
+            queue.per_sender[sender] = queue.per_sender[sender] -| 1;
+        },
+        false -> {}
+    };
+}
+
+machine discard(
+    queue: @mutable Queue,
+    counts: @mutable Counts,
+    sender: u64,
+    slot: u64
+)
+    terminates by CAPACITY -| slot
+{
+    match slot < CAPACITY && queue.entries[slot].segment.packet > 0 && queue.entries[slot].sender == sender {
+        true -> {
+            remove(queue, counts, slot);
+            counts.discarded = counts.discarded +| 1;
+        },
+        false -> {}
+    };
+    transition {
+        slot >= CAPACITY || sender >= SENDERS || queue.per_sender[sender] == 0 -> {},
+        _ -> discard(queue, counts, sender, slot + 1)
+    }
+}
+
+public machine stop(
+    queue: @mutable Queue,
+    counts: @mutable Counts,
+    sender: u64
+) {
+    match sender < SENDERS {
+        true -> {
+            queue.stopped[sender] = true;
+            discard(queue, counts, sender, 0);
+        },
+        false -> {}
+    };
+}
+
+machine hold(
+    queue: @mutable Queue,
+    storage: @mutable [Payload],
+    counts: @mutable Counts,
+    sender: u64,
+    segment: |order|::Segment,
+    payload: @[u8],
+    slot: u64
+) -> Action
+    requires sender < SENDERS
+{
+    let action: Action = match {
+        slot >= CAPACITY || slot >= storage.length || payload.length > |packets|::MAX_PAYLOAD -> Action::Limit,
+        !|slice|::copy_bytes_range(payload, @mutable storage[slot].bytes[..], 0, 0, payload.length) -> Action::Limit,
+        _ -> {
+            queue.entries[slot] = Entry { sender: sender, segment: segment };
+            queue.per_sender[sender] = queue.per_sender[sender] +| 1;
+            counts.held = counts.held +| 1;
+            counts.pending = counts.pending +| 1;
+            match counts.pending > counts.peak {
+                true -> {
+                    counts.peak = counts.pending;
+                },
+                false -> {}
+            };
+            Action::Held
+        }
+    };
+    action
+}
+
+// Call before recent.observe_shared. A Deliver decision passes the
+// original segment through the ordinary overlap and truncation checks.
+public machine inspect(
+    queue: @mutable Queue,
+    storage: @mutable [Payload],
+    counts: @mutable Counts,
+    sender: u64,
+    frontier: @|order|::State,
+    segment: |order|::Segment,
+    payload: @[u8]
+) -> Action {
+    let incoming: |ranges|::Range = |ranges|::locate(frontier.expected, segment);
+    let action: Action = match {
+        sender >= SENDERS || segment.packet == 0 -> Action::Limit,
+        queue.stopped[sender] -> Action::Stopped,
+        frontier.status != |order|::RUNNING || frontier.fin || (segment.flags & 4) != 0 || payload.length != segment.declared -> {
+            discard(queue, counts, sender, 0);
+            Action::Deliver
+        },
+        payload.length == 0 && !incoming.fin -> Action::Deliver,
+        incoming.stop >= |ranges|::HALF_SPACE -> Action::Limit,
+        incoming.start == 0 && queue.per_sender[sender] == 0 -> Action::Deliver,
+        incoming.start > 0 && (segment.flags & 2) != 0 -> Action::Deliver,
+        _ -> {
+            let inspected: Scan = check_overlaps(queue, storage, sender, frontier.expected, incoming, payload, 0, CAPACITY);
+            match {
+                inspected.dispute != 0 -> {
+                    counts.conflicts = counts.conflicts +| 1;
+                    match counts.first_conflict == 0 {
+                        true -> {
+                            counts.first_conflict = segment.packet;
+                            counts.disputed_source = inspected.dispute;
+                        },
+                        false -> {}
+                    };
+                    stop(queue, counts, sender);
+                    Action::Conflict
+                },
+                incoming.start == 0 -> Action::Deliver,
+                inspected.covered -> {
+                    counts.duplicates = counts.duplicates +| 1;
+                    Action::Duplicate
+                },
+                _ -> hold(queue, storage, counts, sender, segment, payload, inspected.free)
+            }
+        }
+    };
+    match action == Action::Limit {
+        true -> {
+            counts.limits = counts.limits +| 1;
+            match counts.first_limit == 0 {
+                true -> {
+                    counts.first_limit = segment.packet;
+                },
+                false -> {}
+            };
+            stop(queue, counts, sender);
+        },
+        false -> {}
+    };
+    action
+}
+
+// Choose the earliest sequence number now covered by the contiguous
+// prefix. On equal starts prefer the original capture packet.
+machine earliest(
+    queue: @Queue,
+    sender: u64,
+    expected: u32,
+    slot: u64,
+    candidate: Ready
+) -> Ready
+    terminates by CAPACITY -| slot
+{
+    let next: Ready = match {
+        slot >= CAPACITY || queue.entries[slot].sender != sender -> candidate,
+        _ -> {
+            let segment: |order|::Segment = queue.entries[slot].segment;
+            let prior: u64 = (expected -% segment.sequence) as u64;
+            match {
+                segment.packet == 0 || prior >= |ranges|::HALF_SPACE -> candidate,
+                candidate.source > 0 && (prior < candidate.skip || (prior == candidate.skip && candidate.source < segment.packet)) -> candidate,
+                _ -> Ready {
+                        source: segment.packet,
+                        slot: slot,
+                        skip: prior,
+                        length: segment.declared,
+                        sequence: expected,
+                        flags: segment.flags
+                    }
+            }
+        }
+    };
+    transition {
+        slot >= CAPACITY -> candidate,
+        _ -> earliest(queue, sender, expected, slot + 1, next)
+    }
+}
+
+public machine take(
+    queue: @mutable Queue,
+    counts: @mutable Counts,
+    sender: u64,
+    frontier: @|order|::State
+) -> Ready {
+    drain(queue, counts, sender, frontier, CAPACITY)
+}
+
+machine drain(
+    queue: @mutable Queue,
+    counts: @mutable Counts,
+    sender: u64,
+    frontier: @|order|::State,
+    budget: u64
+) -> Ready
+    terminates by budget
+{
+    let next: Ready = match {
+        budget == 0 || sender >= SENDERS || queue.per_sender[sender] == 0 -> Ready { .. },
+        frontier.status != |order|::RUNNING -> {
+            discard(queue, counts, sender, 0);
+            Ready { .. }
+        },
+        _ -> earliest(queue, sender, frontier.expected, 0, Ready { .. })
+    };
+    let covered: bool8 = next.skip >= next.length && ((next.flags & 1) == 0 || frontier.fin || next.skip > next.length);
+    match next.source > 0 && next.slot < CAPACITY {
+        true -> {
+            remove(queue, counts, next.slot);
+            match covered {
+                true -> {
+                    counts.duplicates = counts.duplicates +| 1;
+                },
+                false -> {
+                    counts.released = counts.released +| 1;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition {
+        next.source == 0 || !covered || budget == 0 -> next,
+        _ -> drain(queue, counts, sender, frontier, budget - 1)
+    }
+}
+
+public machine finish(
+    queue: @Queue,
+    counts: @mutable Counts
+) {
+    counts.first_pending = 0;
+    earliest_pending(queue, counts, 0);
+}
+
+machine earliest_pending(
+    queue: @Queue,
+    counts: @mutable Counts,
+    slot: u64
+)
+    terminates by CAPACITY -| slot
+{
+    match slot < CAPACITY {
+        true -> {
+            let source: u64 = queue.entries[slot].segment.packet;
+            match source != 0 && (counts.first_pending == 0 || source < counts.first_pending) {
+                true -> {
+                    counts.first_pending = source;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        slot >= CAPACITY -> {},
+        _ -> earliest_pending(queue, counts, slot + 1)
+    }
+}
