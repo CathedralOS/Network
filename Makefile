@@ -80,6 +80,9 @@ inspect:
 	! grep -Fq '"hex"' build/provenance.jsonl
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 1 --hex </dev/null >build/follow.jsonl
 	cmp tools/inspect/fixtures/follow.jsonl build/follow.jsonl
+	$(SMALL_STACK) tools/inspect/fixtures/export.pcap --follow 1 --sequence </dev/null >build/sequence.jsonl
+	grep -Fq '"packets":7,"samples":6,"ahead":0,"behind":0' build/sequence.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --sequence --hex </dev/null >/dev/null 2>/dev/null ; test $$? = 2
 	$(SMALL_STACK) tools/inspect/fixtures/objects.pcap --follow 1 --objects </dev/null >build/reduced-objects.jsonl
 	cmp tools/inspect/fixtures/objects.jsonl build/reduced-objects.jsonl
 	$(SMALL_STACK) tools/inspect/fixtures/export.pcap --follow 1 --raw-a </dev/null >build/export-a.bin

@@ -88,11 +88,33 @@ and `initial_rtt_ticks` measured from the SYN to the SYN-ACK and final ACK
 respectively. Missing packet IDs are zero. Timing estimates are null when
 [the handshake checks](../../analysis/conversations/) fail.
 
-`--follow FIRST` selects a TCP conversation by that first packet number, emits its conversation row and then two directional stream reports. Both modes read through EOF before emitting results. Follow accepts neither field projection nor a predicate. Use the same capture for both commands.
+`--follow FIRST` selects a TCP conversation by that first packet number, emits its conversation row and then two directional stream reports. The listing and ordinary follow read through EOF before emitting results. Follow accepts neither field projection nor a predicate. Use the same capture for both commands.
 
 Each direction retains up to 4096 bytes of [TCP evidence](../../analysis/tcp/). Check the direction’s rejection counts and boundary conflicts before interpreting its spans. Span offsets start at the direction’s sequence base. Each span names the first contributing packet, with zero for a gap, and the first conflicting packet, with zero for none. Spans split at 512 bytes or a change in provenance. Disputed and missing ranges remain explicit. The synthetic [TCP capture](fixtures/tcp.pcap) has one missing byte, one disputed byte, a retransmission and one byte in the reverse direction.
 
 **`--hex` exposes payload data.** Only use it on captures authorized for payload inspection. It adds lower-case hexadecimal data to observed spans and a second `alternative` string to disputed spans. Neither is present on a gap. See [expected output](fixtures/follow.jsonl) for the synthetic example.
+
+## TCP sequence and ACK analysis
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --sequence
+tshark -n -r tools/inspect/fixtures/export.pcap -o tcp.relative_sequence_numbers:FALSE -T fields -e frame.number -e tcp.seq_raw -e tcp.nxtseq -e tcp.ack_raw -e tcp.analysis.acks_frame -e tcp.analysis.ack_rtt
+```
+
+This mode emits one `tcp_sequence` observation per selected segment in
+capture order, then a `tcp_sequence_summary`. It never exports payload and
+does not require a complete byte stream. Output can begin before EOF.
+For example, packet 4 acknowledges packet 3 with raw ACK 106 and
+`ack_rtt_ticks` equal to 1000000 at resolution 6. TShark reports 1 second.
+
+`ahead` and `behind` describe starts relative to the prior sequence edge.
+The distance includes any skipped sequence positions. A start below the
+edge can reflect reordering or retransmission. `acks_packet` is zero when
+no unambiguous cumulative ACK boundary matches. Samples use the original
+clock resolution and remain null if timing is uncertain. `evicted_packet`
+names an entry lost at the 64-boundary per-direction limit. `discarded`
+counts timing candidates dropped for uncertainty. See
+[sequence analysis](../../analysis/tcp/) for exact rules.
 
 ## Select packets by conversation
 
