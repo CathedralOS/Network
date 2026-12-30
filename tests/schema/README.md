@@ -122,7 +122,7 @@ every exported reply with TShark after independent protobuf decoding.
 stream phases and eight [handoff](../../hosted/http3/handoff.omg)
 phases. Use separate enums for stream and handoff progress. Treat
 both local port fields as private by default.
- The [HTTP timing fields](../../hosted/http/streaming/timing.omg)
+The [HTTP timing fields](../../hosted/http/streaming/timing.omg)
 use provider timestamps. The [QUIC report](../../hosted/http3/timing.omg)
 uses elapsed microseconds per batch. Do not combine raw clock origins.
 In the scheduled HTTP Progress record, field 1 retains the public name
