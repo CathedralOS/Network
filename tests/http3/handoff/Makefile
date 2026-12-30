@@ -39,19 +39,21 @@ peers:
 	printf '<h1>Cathedral</h1>' >public/index.html
 	LC_ALL=C awk 'BEGIN { for (byte_index=0;byte_index<32768;byte_index++) printf "%c", byte_index%251; printf "finished" }' >public/end
 	test "$$(wc -c <public/end)" = 32776
+	LC_ALL=C awk 'BEGIN { for (offset=0;offset<1048576;offset++) printf "%c", offset%251; printf "finished" }' >public/file
+	test "$$(wc -c <public/file)" = 1048584
 	printf 'text/html\thtml\n' >mime.types
 	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=FixtureRoot -addext basicConstraints=critical,CA:true -keyout ca.key -out ca.pem
 	printf 'subjectAltName=DNS:fixture.test\nextendedKeyUsage=serverAuth\n' >san
 	openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=fixture.test -keyout cert.key -out leaf.csr
 	openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -days 1 -extfile san -out cert.crt
-	scenarios=(ok loss limit)
+	scenarios=(during short silent ok loss limit)
 	if [[ -n "$(DENY_SERVER)" ]]; then scenarios+=(deny); fi
 	for family in 4 6; do
 	    address=127.0.0.1
 	    if [[ $$family = 6 ]]; then address=::1; fi
 	    for scenario in "$${scenarios[@]}"; do
 	        port=35441
-	        if [[ $$scenario = loss ]]; then port=35442; fi
+	        if [[ $$scenario = loss || $$scenario = silent ]]; then port=35442; fi
 	        if [[ $$scenario = deny ]]; then
 	            "$(DENY_SERVER)" "$$address" "$$port" >peer.log 2>&1 &
 	        else
@@ -59,7 +61,7 @@ peers:
 	        fi
 	        server=$$!
 	        programs=("$$server")
-	        if [[ $$scenario = loss ]]; then
+	        if [[ $$scenario = loss || $$scenario = silent ]]; then
 	            timeout 12 ../../rebind/rebind "$$family" handoff &
 	            relay=$$!
 	            programs+=("$$relay")
@@ -70,7 +72,7 @@ peers:
 	        timeout 12 $(TRACE) ../handoff "$$PWD/ca.pem" "$$family$$scenario" </dev/null || { status=$$?; tail -15 peer.log; exit "$$status"; }
 	        if [[ -n "$(TRACE)" ]]; then
 	            expected=2
-	            if [[ $$scenario = deny ]]; then expected=1; fi
+	            if [[ $$scenario = deny || $$scenario = short ]]; then expected=1; fi
 	            awk -F '[(),]' -v expected="$$expected" '
 	              /bind\(.*sa_family=AF_INET/ { opened[$$2]=1; bound++ }
 	              /close\(.*= 0$$/ && opened[$$2] { delete opened[$$2]; closed++ }
@@ -79,7 +81,7 @@ peers:
 	              END { exit (bad || bound!=expected || closed!=expected) }
 	            ' network.log
 	        fi
-	        if [[ $$scenario = loss ]]; then wait "$$relay"; unset 'programs[1]'; fi
+	        if [[ $$scenario = loss || $$scenario = silent ]]; then wait "$$relay"; unset 'programs[1]'; fi
 	        kill "$$server"; wait "$$server" || :
 	        programs=()
 	        if [[ $$scenario = deny ]]; then
