@@ -23,6 +23,17 @@ public data Permit [copy] {
     bytes_per_second: u64;
 }
 
+// A waiting caller holds no shared page on the provider. Keep only
+// the identity and limits needed to answer this exact request.
+public data Pending [copy] {
+    flow: u64;
+    socket: |model|::Handle;
+    command: |wire|::Command;
+    deadline: u64;
+}
+
+public const READ_WAIT_MS: u64 = 100;
+
 public data Endpoint {
     channel: |ipc|::Channel;
     bound: |binding|::Binding;
@@ -36,6 +47,11 @@ public data Endpoint {
     requests: u64;
     dropped: u64;
     rejected: u64;
+    pending: Pending;
+    deferred: u64;
+    resumed: u64;
+    timed_out: u64;
+    abandoned: u64;
     last: |model|::Account;
 }
 
@@ -93,6 +109,18 @@ public machine attach(
     valid
 }
 
+machine abandon(
+    endpoint: @mutable Endpoint
+) {
+    match endpoint.pending.flow != 0 {
+        true -> {
+            endpoint.pending = Pending { .. };
+            endpoint.abandoned = endpoint.abandoned +| 1;
+        },
+        false -> {}
+    };
+}
+
 public machine revoke(
     endpoint: @mutable Endpoint,
     table: @mutable |broker|::Broker,
@@ -100,6 +128,7 @@ public machine revoke(
 ) {
     match endpoint.active {
         true -> {
+            abandon(endpoint);
             endpoint.active = false;
             _ = |sockets|::revoke(service, endpoint.permit.owner);
             let reach: u64 = endpoint.bound.reach;
@@ -150,6 +179,7 @@ public machine control_event(
         },
         op == |control|::CHECK -> endpoint.flow != 0 && endpoint.flow == endpoint.bound.flow && |binding|::active(table, @endpoint.bound),
         op == |control|::CLOSE && endpoint.flow != 0 && endpoint.bound.flow == 0 -> {
+            abandon(endpoint);
             _ = |sockets|::cancel(service, endpoint.permit.owner, endpoint.opened.handle);
             endpoint.closes = endpoint.closes +| 1;
             endpoint.flow = 0;
@@ -173,7 +203,7 @@ machine perform(
     let result: |model|::Result = match {
         end < 12 || end > 1200 -> |model|::Result { status: |model|::Status::Invalid, .. },
         command.action == |wire|::WRITE -> |sockets|::write(service, owner, handle, @page.bytes[12..end], now),
-        command.action == |wire|::READ -> |sockets|::read(service, owner, handle, @mutable page.bytes[12..end], now),
+        |wire|::reading(command) -> |sockets|::read(service, owner, handle, @mutable page.bytes[12..end], now),
         _ -> {
             let state: |model|::Ready = |sockets|::ready(service, owner, handle, now);
             let flags: u64 = match state.readable {
@@ -198,7 +228,8 @@ machine perform(
 }
 
 // Execute only a charged Message event. A malformed request or an
-// out-of-order number is terminal. Never retry an ambiguous operation.
+// out-of-order number is terminal. A successful empty response means
+// the owner requested a wait. Poll resume before sending that reply.
 public machine execute(
     endpoint: @mutable Endpoint,
     table: @|broker|::Broker,
@@ -212,7 +243,7 @@ public machine execute(
         table,
         @endpoint.bound
     );
-    let accepted: bool8 = match permitted && command.action != 0 && endpoint.number < 0xffffffff {
+    let accepted: bool8 = match permitted && endpoint.pending.flow == 0 && command.action != 0 && endpoint.number < 0xffffffff {
         true -> {
             endpoint.number = command.number;
             endpoint.requests = endpoint.requests +| 1;
@@ -220,7 +251,20 @@ public machine execute(
                 true -> perform(service, endpoint.permit.owner, endpoint.opened.handle, command, page, now),
                 false -> |model|::Result { status: endpoint.opened.status, .. }
             };
-            |wire|::reply(page, command, result)
+            match command.action == |wire|::READ_WHEN_READY && (result.status in |model|::Status::WouldBlock) {
+                true -> {
+                    endpoint.pending = Pending {
+                        flow: flow,
+                        socket: endpoint.opened.handle,
+                        command: command,
+                        deadline: now +| READ_WAIT_MS
+                    };
+                    endpoint.deferred = endpoint.deferred +| 1;
+                    page.size = 0;
+                    true
+                },
+                false -> |wire|::reply(page, command, result)
+            }
         },
         false -> {
             endpoint.rejected = endpoint.rejected +| 1;
@@ -229,6 +273,48 @@ public machine execute(
         }
     };
     accepted
+}
+
+// Called once per turn with no retained page and no new request.
+// Recheck the broker binding, command number, and socket generation
+// before reading. At the deadline leave new bytes for a later command.
+// Success with no page means that the same request remains pending.
+public machine resume(
+    endpoint: @mutable Endpoint,
+    table: @|broker|::Broker,
+    service: @mutable |model|::Service,
+    page: @mutable |channel|::Message,
+    now: u64
+) -> bool8 {
+    page.size = 0;
+    let pending: Pending = endpoint.pending;
+    let current: |model|::Handle = endpoint.opened.handle;
+    let valid: bool8 = authorized(endpoint, table, now) && pending.flow != 0 && pending.flow == endpoint.flow && pending.flow == endpoint.bound.flow
+        && |binding|::active(table, @endpoint.bound) && pending.command.number == endpoint.number && pending.command.action == |wire|::READ_WHEN_READY
+        && current.index == pending.socket.index && current.generation == pending.socket.generation;
+    let expired: bool8 = now >= pending.deadline;
+    let result: |model|::Result = match valid && !expired {
+        true -> perform(service, endpoint.permit.owner, current, pending.command, page, now),
+        false -> |model|::Result { status: |model|::Status::WouldBlock, .. }
+    };
+    let ok: bool8 = match {
+        !valid -> false,
+        !expired && (result.status in |model|::Status::WouldBlock) -> true,
+        !|wire|::reply(page, pending.command, result) -> false,
+        _ -> {
+            endpoint.pending = Pending { .. };
+            match expired {
+                true -> {
+                    endpoint.timed_out = endpoint.timed_out +| 1;
+                },
+                false -> {
+                    endpoint.resumed = endpoint.resumed +| 1;
+                }
+            };
+            true
+        }
+    };
+    ok
 }
 
 // Poll at the current kernel tick, never at a caller-provided deadline.
@@ -252,25 +338,38 @@ public machine step(
             blocks? |conversation|::step(gate, endpoint.channel.receiver, endpoint.channel.sender, table, @mutable endpoint.bound, clock, tick, @mutable page),
         false -> |conversation|::Event::Failed
     };
-    let live: bool8 = match event {
+    let waiting: u64 = endpoint.pending.flow;
+    let received: bool8 = match event {
         |conversation|::Event::Idle -> true,
         |conversation|::Event::Dropped -> {
             endpoint.dropped = endpoint.dropped +| 1;
             true
         },
         |conversation|::Event::Control { op, accepted } -> !accepted || control_event(endpoint, table, service, op, sequence, now),
-        |conversation|::Event::Message { flow } ->
-            execute(endpoint, table, service, flow, @mutable page, now) && (blocks? |conversation|::respond(
-                gate,
-                endpoint.channel.sender,
-                table,
-                @endpoint.bound,
-                flow,
-                clock,
-                @mutable page
-            )),
+        |conversation|::Event::Message { flow } -> execute(endpoint, table, service, flow, @mutable page, now),
         _ -> false
     };
+    // CLOSE can retire a pending read. Even a discarded attachment
+    // cannot postpone another check of a live read's deadline.
+    let continuing: bool8 = waiting != 0 && endpoint.pending.flow != 0;
+    let reply_to: u64 = match event {
+        |conversation|::Event::Message { flow } -> flow,
+        _ ->
+            match continuing {
+                true -> waiting,
+                false -> 0
+            }
+    };
+    let ready: bool8 = received && (!continuing || resume(endpoint, table, service, @mutable page, now));
+    let live: bool8 = ready && (reply_to == 0 || page.size == 0 || (blocks? |conversation|::respond(
+        gate,
+        endpoint.channel.sender,
+        table,
+        @endpoint.bound,
+        reply_to,
+        clock,
+        @mutable page
+    )));
     let done: bool8 = endpoint.flow == 0 && endpoint.attempts >= endpoint.permit.connections;
     match endpoint.active && (!live || done) {
         true -> {

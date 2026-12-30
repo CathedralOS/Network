@@ -210,3 +210,114 @@ machine rollback_full_broker()
         }
     }
 }
+
+machine waiting_page()
+    satisfies StreamTests::run
+{
+    mutable page: |channel|::Message;
+    mutable command: |wire|::Command = |wire|::Command { action: |wire|::READ_WHEN_READY, count: 1188, number: 2 };
+    check(|wire|::request(@mutable page, command) && page.size == 12);
+    check(|wire|::parse(@page, 2).action == 5);
+    page.size = 13;
+    check(|wire|::parse(@page, 2).action == 0);
+    check(|wire|::reply(@mutable page, command, |model|::Result { status: |model|::Status::OK, count: 1188 }) && page.size == 1200);
+    check(|wire|::result(@page, command).count == 1188);
+    command.action = |wire|::READ;
+    check(|wire|::result(@page, command).status in |model|::Status::Invalid);
+    command.action = |wire|::READ_WHEN_READY;
+    check(|wire|::reply(@mutable page, command, |model|::Result { status: |model|::Status::End,.. }) && page.size == 12);
+    check(|wire|::result(@page, command).status in |model|::Status::End);
+    command.count = 0;
+    check(!|wire|::request(@mutable page, command));
+    command.count = 1189;
+    check(!|wire|::request(@mutable page, command));
+}
+
+machine defer(
+    endpoint: @mutable |provider|::Endpoint,
+    table: @mutable |broker|::Broker,
+    service: @mutable |model|::Service,
+    now: u64
+) -> |wire|::Command
+    crashes? Trap
+{
+    mutable page: |channel|::Message;
+    let flow: u64 = endpoint.flow;
+    let command: |wire|::Command = |wire|::Command {
+        number: endpoint.number +| 1,
+        action: |wire|::READ_WHEN_READY,
+        count: 64
+    };
+    check(|wire|::request(@mutable page, command));
+    check(|broker|::send(table, endpoint.permit.owner, flow, @page, 0) == |channel|::OK);
+    check(|broker|::receive(table, endpoint.permit.listener, flow, @mutable page) == |channel|::OK);
+    check(|provider|::execute(endpoint, table, service, flow, @mutable page, now));
+    check(page.size == 0 && endpoint.pending.flow == flow && flow != 0 && endpoint.pending.command.number == command.number);
+    command
+}
+
+machine simultaneous_readers()
+    satisfies StreamTests::run
+{
+    mutable service: |model|::Service;
+    mutable table: |broker|::Broker;
+    mutable first: |provider|::Endpoint;
+    mutable second: |provider|::Endpoint;
+    let first_channel: |ipc|::Channel = |ipc|::Channel { receiver: 21, sender: 22 };
+    let second_channel: |ipc|::Channel = |ipc|::Channel { receiver: 23, sender: 24 };
+    mutable other: |provider|::Permit = permit(4);
+    other.route.local_port = 42000;
+    check(|provider|::attach(@mutable first, @mutable table, @mutable service, first_channel, permit(2), 0));
+    check(|provider|::attach(@mutable second, @mutable table, @mutable service, second_channel, other, 0));
+    _ = dispatch(@mutable first, @mutable table, @mutable service, |control|::OPEN, 0);
+    _ = dispatch(@mutable second, @mutable table, @mutable service, |control|::OPEN, 0);
+    let earlier: |wire|::Command = defer(@mutable first, @mutable table, @mutable service, 5);
+    let later: |wire|::Command = defer(@mutable second, @mutable table, @mutable service, 20);
+    mutable page: |channel|::Message;
+    check(|provider|::resume(@mutable first, @table, @mutable service, @mutable page, 104) && page.size == 0);
+    check(|provider|::resume(@mutable first, @table, @mutable service, @mutable page, 105));
+    check(|wire|::result(@page, earlier).status in |model|::Status::WouldBlock);
+    check(first.pending.flow == 0 && first.deferred == 1 && first.timed_out == 1 && first.resumed == 0);
+    check(!|provider|::resume(@mutable first, @table, @mutable service, @mutable page, 105) && page.size == 0);
+    check(|provider|::resume(@mutable second, @table, @mutable service, @mutable page, 105) && page.size == 0);
+    check(|sockets|::cancel(@mutable service, 4, second.opened.handle));
+    check(|provider|::resume(@mutable second, @table, @mutable service, @mutable page, 110));
+    check(|wire|::result(@page, later).status in |model|::Status::Cancelled);
+    check(second.pending.flow == 0 && second.resumed == 1 && second.timed_out == 0 && second.requests == 1 && service.active == 1);
+    |provider|::revoke(@mutable first, @mutable table, @mutable service);
+    |provider|::revoke(@mutable second, @mutable table, @mutable service);
+    check(service.active == 0);
+}
+
+machine retire_waiting_read()
+    satisfies StreamTests::run
+{
+    mutable service: |model|::Service;
+    mutable table: |broker|::Broker;
+    mutable endpoint: |provider|::Endpoint;
+    let channel: |ipc|::Channel = |ipc|::Channel { receiver: 21, sender: 22 };
+    check(|provider|::attach(@mutable endpoint, @mutable table, @mutable service, channel, permit(2), 0));
+    let flow: u64 = dispatch(@mutable endpoint, @mutable table, @mutable service, |control|::OPEN, 0);
+    _ = defer(@mutable endpoint, @mutable table, @mutable service, 1);
+    let old: |provider|::Pending = endpoint.pending;
+    check(dispatch(@mutable endpoint, @mutable table, @mutable service, |control|::CLOSE, flow) == flow && endpoint.pending.flow == 0 && endpoint.abandoned == 1);
+    let replacement: u64 = dispatch(@mutable endpoint, @mutable table, @mutable service, |control|::OPEN, 0);
+    check(replacement != flow && replacement != 0);
+    _ = defer(@mutable endpoint, @mutable table, @mutable service, 1);
+    let current: |provider|::Pending = endpoint.pending;
+    mutable page: |channel|::Message;
+    endpoint.pending = old;
+    check(!|provider|::resume(@mutable endpoint, @table, @mutable service, @mutable page, 10) && page.size == 0);
+    endpoint.pending = current;
+    endpoint.pending.socket.generation = old.socket.generation;
+    check(!|provider|::resume(@mutable endpoint, @table, @mutable service, @mutable page, 10) && page.size == 0);
+    endpoint.pending = current;
+    let next: |wire|::Command = |wire|::Command { action: |wire|::READ_WHEN_READY, number: 2, count: 64 };
+    check(|wire|::request(@mutable page, next));
+    check(!|provider|::execute(@mutable endpoint, @table, @mutable service, replacement, @mutable page, 11));
+    check(page.size == 0 && endpoint.number == 1 && endpoint.pending.command.number == 1 && endpoint.rejected == 1);
+    check(!|provider|::resume(@mutable endpoint, @table, @mutable service, @mutable page, 10000) && page.size == 0);
+    |provider|::revoke(@mutable endpoint, @mutable table, @mutable service);
+    check(endpoint.pending.flow == 0 && endpoint.abandoned == 2 && service.active == 0);
+    check(!|provider|::resume(@mutable endpoint, @table, @mutable service, @mutable page, 10001) && page.size == 0);
+}

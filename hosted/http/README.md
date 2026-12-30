@@ -309,6 +309,12 @@ pinned peer and omits credentials. Its consumer sees unfiltered metadata.
 Use the [streaming CORS entry](../cors/#streaming-anonymous-responses)
 for browser delivery. Keep both transport operations private.
 
+The separate `stream_anonymous_put` primitive takes independent PUT
+and OPTIONS permissions. It sends either OPTIONS with the PUT request
+method and `content-type` field name, or a bounded binary PUT.
+Only the [trusted CORS adapter](../cors/#send-one-binary-put) should
+sequence those calls, inspect the preflight and filter the response.
+
 ## Explicit HTTP CONNECT proxy
 
 Use `fetch.proxy_get` for one HTTPS GET through an explicitly selected
