@@ -402,10 +402,14 @@ The trusted `stream_exchange` adapter adds a policy-selected Cookie
 field and sets Origin on writes from the authorized HTTPS origin.
 It accepts only ordinary GET and BINARY, TEXT or JSON writes. Keep the
 adapter private to the [browser policy](../navigation/#authenticated-streaming-requests).
+The `stream_channels` variant passes static `Generate` and `Delivery`
+machines through the same HTTP checks. Only trusted policy code should
+see these response fields or choose these callbacks. Applications can
+use [navigation transfer](../navigation/stream.omg) for filtered metadata.
 The separate `stream_events` adapter accepts an EVENT_STREAM GET, a
 policy-selected cookie and a resume ID. It returns the complete bounded
 response fields to [the EventSource owner](../eventsource/browser.omg).
-Keep both policy adapters private. Other streaming APIs send no cookies.
+Keep these policy adapters private. Other streaming APIs send no cookies.
 
 POST and PUT accept up to 65,536
 bytes, including an empty body, with BINARY (`application/octet-stream`),
