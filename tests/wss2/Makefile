@@ -3,6 +3,14 @@ SHELL := /bin/bash
 .ONESHELL:
 OMEGA ?= omega
 NODE ?= node
+ISOLATED ?= 0
+ifeq ($(ISOLATED),1)
+ENTER :=
+LOOPBACK := test "$$(awk -F: 'NR>2{gsub(/ /,"",$$1); print $$1}' /proc/net/dev)" = lo
+else
+ENTER := unshare --user --map-root-user --net
+LOOPBACK := ip link set lo up
+endif
 .DEFAULT_GOAL := check
 CASE ?= wss2
 .PHONY: check run browser
@@ -15,8 +23,8 @@ check:
 
 run:
 	@export NODE="$(NODE)"
-	timeout 35 unshare --user --map-root-user --net bash -eu -o pipefail <<'LAB'
-	ip link set lo up
+	timeout 35 $(ENTER) bash -eu -o pipefail <<'LAB'
+	$(LOOPBACK)
 	umask 077
 	directory=$$(mktemp -d "$$PWD/build/$(CASE)/isolated.XXXXXXXX")
 	root=$$PWD
