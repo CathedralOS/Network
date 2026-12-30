@@ -1,0 +1,324 @@
+// Scoped static routes. No interface discovery, forwarding or ambient
+// fallback. The caller owns route admission, clock and link selection.
+use {network_internet}/address.omg as ip;
+
+public data Kind [copy] {
+    case Unset;
+    case OnLink;
+    case Gateway;
+    case Reject;
+}
+
+public data Route [copy] {
+    id: u64;
+    scope: u64;
+    prefix: |ip|::IP;
+    bits: u8;
+    kind: Kind;
+    via: |ip|::IP;
+    metric: u32;
+    mtu: u16;
+    expires: u64;
+}
+
+public data Table {
+    slots: [Route; 32];
+}
+
+public data Status [copy] {
+    case Invalid;
+    case Added;
+    case Updated;
+    case Full;
+    case NoRoute;
+    case Rejected;
+    case GatewayUnavailable;
+    case Ready;
+}
+
+public data Decision [copy] {
+    status: Status;
+    route_id: u64;
+    link_route_id: u64;
+    scope: u64;
+    next_hop: |ip|::IP;
+    mtu: u16;
+    expires: u64;
+}
+
+machine mask(
+    bits: u8,
+    byte: u64
+) -> u8
+    requires byte < 16
+{
+    let before: u64 = byte * 8;
+    let left: u64 = (bits as u64) -| before;
+    transition {
+        left >= 8 -> 255,
+        left == 0 -> 0,
+        _ -> 255u8 ^ (255u8 >>((left & 7) as u8))
+    }
+}
+
+// Network values are canonical. All bits after the prefix must be clear.
+public machine network(
+    address: |ip|::IP,
+    bits: u8
+) -> |ip|::IP {
+    mutable out: |ip|::IP;
+    let valid: bool8 = |ip|::canonical(address) && ((address.version == 4 && bits <= 32) || (address.version == 6 && bits <= 128));
+    match valid {
+        true -> {
+            out.version = address.version;
+            apply(@address, @mutable out, bits, 0);
+        },
+        false -> {}
+    };
+    out
+
+    machine apply(
+        address: @|ip|::IP,
+        out: @mutable |ip|::IP,
+        bits: u8,
+        i: u64
+    )
+        requires i < 16
+        terminates by 16u64 - i
+    {
+        out.octets[i] = address.octets[i] & mask(bits, i);
+        transition i < 15 {
+            true -> apply(address, out, bits, i + 1),
+            false -> {}
+        }
+    }
+}
+
+machine valid(
+    route: Route,
+    now: u64
+) -> bool8 {
+    let canonical: bool8 = |ip|::canonical(route.prefix) && |ip|::equal(network(route.prefix, route.bits), route.prefix);
+    let valid_gateway: bool8 = route.via.version == route.prefix.version && |ip|::unicast(route.via);
+    transition {
+        route.scope == 0 || route.id == 0 || !canonical -> false,
+        route.expires != 0 && route.expires <= now -> false,
+        route.kind in Kind::Reject -> true,
+        route.mtu < 68 || (route.prefix.version == 6 && route.mtu < 1280) -> false,
+        route.kind in Kind::OnLink -> true,
+        route.kind in Kind::Gateway -> valid_gateway,
+        _ -> false
+    }
+}
+
+public machine put(
+    t: @mutable Table,
+    route: Route,
+    now: u64
+) -> Status {
+    let eligible: bool8 = valid(route, now);
+    transition eligible {
+        true -> store(t, route, now, 0, 32),
+        false -> Status::Invalid
+    }
+
+    machine store(
+        t: @mutable Table,
+        route: Route,
+        now: u64,
+        i: u64,
+        free: u64
+    ) -> Status
+        requires i <= 32
+        terminates by 32u64 - i
+    {
+        transition {
+            i < 32 -> inspect(t, route, now, i, free),
+            free < 32 -> add(t, route, free),
+            _ -> Status::Full
+        }
+    }
+
+    machine inspect(
+        t: @mutable Table,
+        route: Route,
+        now: u64,
+        i: u64,
+        free: u64
+    ) -> Status
+        requires i < 32
+        terminates by 32u64 - i
+    {
+        let previous: Route = t.slots[i];
+        let available: bool8 = previous.id == 0 || (previous.expires != 0 && previous.expires <= now);
+        let candidate: u64 = match available && free == 32 {
+            true -> i,
+            false -> free
+        };
+        transition previous.id == route.id && previous.scope == route.scope {
+            true -> replace(t, route, i),
+            false -> store(t, route, now, i + 1, candidate)
+        }
+    }
+
+    machine replace(
+        t: @mutable Table,
+        route: Route,
+        i: u64
+    ) -> Status
+        requires i < 32
+    {
+        t.slots[i] = route;
+        Status::Updated
+    }
+
+    machine add(
+        t: @mutable Table,
+        route: Route,
+        i: u64
+    ) -> Status
+        requires i < 32
+    {
+        t.slots[i] = route;
+        Status::Added
+    }
+}
+
+public machine remove(
+    t: @mutable Table,
+    scope: u64,
+    id: u64
+) -> bool8 {
+    search(t, scope, id, 0)
+
+    machine search(
+        t: @mutable Table,
+        scope: u64,
+        id: u64,
+        i: u64
+    ) -> bool8
+        requires i < 32
+        terminates by 32u64 - i
+    {
+        transition {
+            scope == 0 || id == 0 -> false,
+            scope == t.slots[i].scope && id == t.slots[i].id -> clear(t, i),
+            i >= 31 -> false,
+            _ -> search(t, scope, id, i + 1)
+        }
+    }
+
+    machine clear(
+        t: @mutable Table,
+        i: u64
+    ) -> bool8
+        requires i < 32
+    {
+        t.slots[i].id = 0;
+        true
+    }
+}
+
+machine preferred(
+    candidate: Route,
+    current: Route
+) -> bool8 {
+    transition {
+        current.id == 0 -> true,
+        candidate.bits != current.bits -> candidate.bits > current.bits,
+        candidate.metric != current.metric -> candidate.metric < current.metric,
+        (candidate.kind in Kind::Reject) != (current.kind in Kind::Reject) -> candidate.kind in Kind::Reject,
+        _ -> candidate.id < current.id
+    }
+}
+
+machine best(
+    t: @Table,
+    scope: u64,
+    address: |ip|::IP,
+    now: u64,
+    i: u64,
+    winner: Route
+) -> Route
+    requires i < 32
+    terminates by 32u64 - i
+{
+    let route: Route = t.slots[i];
+    let active: bool8 = route.id != 0 && route.scope == scope && route.prefix.version == address.version && (route.expires == 0 || now < route.expires);
+    let next: Route = match active && preferred(route, winner) && |ip|::equal(network(address, route.bits), route.prefix) {
+        true -> route,
+        false -> winner
+    };
+    transition i == 31 {
+        true -> next,
+        false -> best(t, scope, address, now, i + 1, next)
+    }
+}
+
+// Only one recursive lookup is permitted. Require a direct on-link result
+// for the gateway, including any more-specific reject route.
+public machine lookup(
+    t: @Table,
+    scope: u64,
+    destination: |ip|::IP,
+    now: u64
+) -> Decision {
+    let candidate: bool8 = |ip|::unicast(destination);
+    let route: Route = best(t, scope, destination, now, 0, Route { .. });
+    transition {
+        !candidate || scope == 0 -> Decision { status: Status::Invalid, .. },
+        route.id == 0 -> Decision { status: Status::NoRoute, scope: scope, .. },
+        route.kind in Kind::Reject -> Decision {
+                status: Status::Rejected,
+                route_id: route.id,
+                scope: scope,
+                ..
+            },
+        route.kind in Kind::OnLink ->
+            Decision {
+                status: Status::Ready,
+                route_id: route.id,
+                link_route_id: route.id,
+                scope: scope,
+                next_hop: destination,
+                mtu: route.mtu,
+                expires: route.expires
+            },
+        _ -> gateway(t, route, now)
+    }
+
+    machine gateway(
+        t: @Table,
+        route: Route,
+        now: u64
+    ) -> Decision {
+        let link: Route = best(t, route.scope, route.via, now, 0, Route { .. });
+        let mtu: u16 = match route.mtu < link.mtu {
+            true -> route.mtu,
+            false -> link.mtu
+        };
+        let lifetime: u64 = match link.expires == 0 || (route.expires != 0 && route.expires < link.expires) {
+            true -> route.expires,
+            false -> link.expires
+        };
+        transition link.kind in Kind::OnLink {
+            true ->
+                Decision {
+                    status: Status::Ready,
+                    scope: route.scope,
+                    route_id: route.id,
+                    link_route_id: link.id,
+                    next_hop: route.via,
+                    mtu: mtu,
+                    expires: lifetime
+                },
+            false -> Decision {
+                    status: Status::GatewayUnavailable,
+                    scope: route.scope,
+                    route_id: route.id,
+                    link_route_id: link.id,
+                    ..
+                }
+        }
+    }
+}
