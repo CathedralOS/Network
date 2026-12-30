@@ -1,0 +1,207 @@
+// A simplex link. Serialization consumes bandwidth even on a dropped packet.
+// Propagation delay and loss are explicit per-transmission inputs.
+use {omega}/language/core/collections/slice.omg;
+
+public data Config [copy] {
+    mtu: u64;
+    bytes_per_tick: u64;
+}
+
+public data Transit [copy] {
+    token: u64;
+    arrival: u64;
+    size: u64;
+}
+
+public data Frame {
+    transit: Transit;
+    bytes: [u8; 1536];
+}
+
+public data Link {
+    now: u64;
+    free_at: u64;
+    last_token: u64;
+    slots: [Frame; 16];
+}
+
+public data Status [copy] {
+    case Invalid;
+    case TooLarge;
+    case Full;
+    case Overflow;
+    case Queued;
+    case Lost;
+    case Delivered;
+    case Idle;
+    case NoSpace;
+    case Past;
+}
+
+public data Result [copy] {
+    status: Status;
+    transit: Transit;
+}
+
+machine refusal(
+    status: Status
+) -> Result {
+    Result { status: status, .. }
+}
+
+machine free_slot(
+    link: @Link,
+    i: u64
+) -> u64
+    requires i <= 16
+    terminates by 16u64 - i
+{
+    transition {
+        i >= 16 -> 16,
+        link.slots[i].transit.token == 0 -> i,
+        _ -> free_slot(link, i + 1)
+    }
+}
+
+// Seal a copy of a frame at the link's current tick. Full and overflow
+// refusals leave the token, serialization budget and pending queue unchanged.
+public machine send(
+    link: @mutable Link,
+    config: Config,
+    bytes: @[u8],
+    delay: u64,
+    drop: bool8
+) -> Result {
+    let slot: u64 = free_slot(link, 0);
+    let start: u64 = match link.free_at > link.now {
+        true -> link.free_at,
+        false -> link.now
+    };
+    transition {
+        config.mtu == 0 || config.mtu > 1536 || config.bytes_per_tick == 0 || bytes.length == 0 -> refusal(Status::Invalid),
+        bytes.length > config.mtu -> refusal(Status::TooLarge),
+        slot >= 16 && !drop -> refusal(Status::Full),
+        link.last_token == 0xffffffffffffffff -> refusal(Status::Overflow),
+        _ -> schedule(link, bytes, config.bytes_per_tick, start, delay, drop, slot)
+    }
+}
+
+machine schedule(
+    link: @mutable Link,
+    bytes: @[u8],
+    rate: u64,
+    start: u64,
+    delay: u64,
+    drop: bool8,
+    slot: u64
+) -> Result
+    requires rate > 0 && bytes.length > 0 && bytes.length <= 1536 && link.last_token < 0xffffffffffffffff
+{
+    let ticks: u64 = (bytes.length - 1) / rate + 1;
+    let finish: u64 = start +| ticks;
+    let result: Result = match {
+        ticks > 0xffffffffffffffff - start || delay > 0xffffffffffffffff - finish -> refusal(Status::Overflow),
+        _ -> {
+            let entry: Transit = Transit {
+                token: link.last_token + 1,
+                arrival: finish +| delay,
+                size: bytes.length
+            };
+            let saved: bool8 = drop || (slot < 16 && |slice|::copy_bytes_range(bytes, @mutable link.slots[slot].bytes[..], 0, 0, bytes.length));
+            match saved {
+                false -> refusal(Status::Invalid),
+                true -> {
+                    link.last_token = entry.token;
+                    link.free_at = finish;
+                    match !drop && slot < 16 {
+                        true -> {
+                            link.slots[slot].transit = entry;
+                        },
+                        false -> {}
+                    };
+                    Result {
+                        status: match drop {
+                            true -> Status::Lost,
+                            false -> Status::Queued
+                        },
+                        transit: entry
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine first(
+    link: @Link,
+    i: u64,
+    best: u64,
+    arrival: u64,
+    token: u64
+) -> u64
+    requires i <= 16
+    terminates by 16u64 - i
+{
+    transition i == 16 {
+        true -> best,
+        false -> consider(link, i, best, arrival, token)
+    }
+
+    machine consider(
+        link: @Link,
+        i: u64,
+        best: u64,
+        arrival: u64,
+        token: u64
+    ) -> u64
+        requires i < 16
+        terminates by 16u64 - i
+    {
+        let entry: Transit = link.slots[i].transit;
+        let before: bool8 = entry.arrival < arrival || (entry.arrival == arrival && entry.token < token);
+        transition entry.token != 0 && (best == 16 || before) {
+            true -> first(link, i + 1, i, entry.arrival, entry.token),
+            false -> first(link, i + 1, best, arrival, token)
+        }
+    }
+}
+
+public machine next(
+    link: @Link
+) -> Transit {
+    let i: u64 = first(link, 0, 16, 0, 0);
+    transition i < 16 {
+        true -> link.slots[i].transit,
+        false -> Transit { token: 0, .. }
+    }
+}
+
+// Advance to one delivery or the requested horizon. NoSpace retains the frame.
+public machine advance(
+    link: @mutable Link,
+    horizon: u64,
+    output: @mutable [u8]
+) -> Result {
+    let i: u64 = first(link, 0, 16, 0, 0);
+    let result: Result = match {
+        horizon < link.now -> refusal(Status::Past),
+        i < 16 && link.slots[i].transit.arrival <= horizon -> {
+            let entry: Transit = link.slots[i].transit;
+            let copied: bool8 = |slice|::copy_bytes_range(@link.slots[i].bytes[..], output, 0, 0, entry.size);
+            match copied {
+                false -> Result { status: Status::NoSpace, transit: entry },
+                true -> {
+                    link.now = entry.arrival;
+                    link.slots[i].transit.token = 0;
+                    Result { status: Status::Delivered, transit: entry }
+                }
+            }
+        },
+        _ -> {
+            link.now = horizon;
+            refusal(Status::Idle)
+        }
+    };
+    result
+}
