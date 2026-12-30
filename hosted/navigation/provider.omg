@@ -1,0 +1,152 @@
+// Private application boundary for a trusted alternate transport. Keep
+// exclusive access to app, slot and exchange between begin and complete.
+// Never accept caller-supplied fields or a synthetic transport result.
+use {network_hosted_http}/fetch.omg;
+use {omega}/language/core/collections/slice.omg;
+use browser.omg;
+use group.omg;
+use model.omg;
+use ordered.omg;
+use policy.omg;
+use {network_http}/metadata.omg;
+use {network_http}/syntax.omg;
+
+public data Exchange {
+    job: |fetch|::Job;
+    limits: |fetch|::JobPolicy;
+    credentials: u8;
+    partition: u64;
+    pending: bool8;
+    received: bool8;
+}
+
+public machine begin(
+    app: @mutable |browser|::Browser,
+    credentials: u8,
+    partition: u64,
+    grant: @[u8],
+    ca: @[u8],
+    timeout_ms: u32,
+    slot: @mutable |model|::Resource,
+    exchange: @mutable Exchange
+) -> u8 {
+    let now: u64 = |policy|::now();
+    let allowed: bool8 = !exchange.pending && exchange.partition == 0 && |browser|::bind(app, credentials, partition, ca, timeout_ms, now) && |group|::authorize(
+        @mutable app.profile,
+        @app.session,
+        grant,
+        slot,
+        now,
+        true
+    ) && |policy|::pin(@mutable app.session, @slot.page.target, partition, ca);
+    let status: u8 = match {
+        !allowed -> |model|::REFUSED,
+        !|ordered|::begin(credentials, @mutable app.session, slot, @mutable exchange.job, @mutable exchange.limits, now) -> |model|::LIMIT,
+        _ -> {
+            app.credentials = credentials;
+            exchange.partition = partition;
+            exchange.credentials = credentials;
+            exchange.pending = true;
+            |model|::OK
+        }
+    };
+    status
+}
+
+// Commit only a complete, authenticated response for the prepared URL.
+// On a transport error discard the entire exchange.
+public machine complete(
+    app: @mutable |browser|::Browser,
+    grant: @[u8],
+    ca: @[u8],
+    slot: @mutable |model|::Resource,
+    exchange: @mutable Exchange
+) -> u8 {
+    let n: u64 = exchange.job.size;
+    let now: u64 = |policy|::now();
+    let allowed: bool8 = exchange.pending && exchange.received && app.credentials == exchange.credentials && exchange.partition != 0 && exchange.partition == app.session.partition
+        && exchange.partition == app.profile.partition && !app.profile.revoked && |policy|::allowed(@app.session, exchange.partition, ca) && |policy|::authorized(
+        @app.session,
+        @slot.page.target,
+        grant
+    ) && n > 0 && n <= 4096 && n == slot.page.target.path_length && |slice|::bytes_equal(@slot.page.target.path[..n], @exchange.job.path[..n])
+        && exchange.job.response.status >= 200 && exchange.job.response.status <= 999 && exchange.job.response.outcome == |fetch|::OK && exchange.job.response.length <= exchange.limits.max_decoded
+        && exchange.job.response.length <= 65536;
+    exchange.pending = false;
+    slot.page.outcome = |model|::REFUSED;
+    match allowed {
+        true -> {
+            _ = |ordered|::finish(@mutable app.profile, exchange.credentials, @mutable app.session, slot, @exchange.job, @exchange.limits, now);
+        },
+        false -> {}
+    };
+    slot.page.outcome
+}
+
+// One provider-decoded final head, preserving Set-Cookie in wire order.
+// The caller has already removed trailers and HTTP/3 pseudo-fields.
+public machine head(
+    state: @mutable Exchange,
+    headers: @|metadata|::Block
+) -> bool8 {
+    let ok: bool8 = state.pending && !state.received && headers.count <= 64 && headers.length <= 16384 && fields(state, headers, 0);
+    match ok {
+        true -> {
+            state.limits.response_fields.bytes = headers.bytes;
+            state.limits.response_fields.length = headers.length;
+            state.limits.response_fields.count = headers.count;
+            state.received = true;
+        },
+        false -> {
+            state.pending = false;
+        }
+    };
+    ok
+}
+
+machine fields(
+    state: @mutable Exchange,
+    headers: @|metadata|::Block,
+    index: u64
+) -> bool8
+    requires index <= 64
+    terminates by 64u64 - index
+{
+    let ok: bool8 = match index < headers.count && index < 64 {
+        false -> false,
+        true -> {
+            let field: |metadata|::Field = headers.fields[index];
+            let start: u64 = field.value_start;
+            let end: u64 = field.end;
+            state.limits.response_fields.fields[index] = |fetch|::Field {
+                start: field.start,
+                name_end: field.name_end,
+                value_start: start,
+                end: end
+            };
+            match {
+                field.start >= field.name_end || field.name_end >= start || start > end || end > headers.length || end > 16384 || end -| start > 4096 || field.name_end -| field.start > 2048 ->
+                    false,
+                |syntax|::same(@headers.bytes[..], field.start, field.name_end, "location", true) ->
+                    capture(@mutable state.job.response.location, @headers.bytes[start..end]),
+                |syntax|::same(@headers.bytes[..], field.start, field.name_end, "content-type", true) ->
+                    capture(@mutable state.job.response.content_type, @headers.bytes[start..end]),
+                _ -> true
+            }
+        }
+    };
+    transition {
+        index == headers.count -> true,
+        !ok || index >= 64 -> false,
+        _ -> fields(state, headers, index + 1)
+    }
+}
+
+machine capture(
+    header: @mutable |fetch|::Header,
+    value: @[u8]
+) -> bool8 {
+    header.length = value.length;
+    header.present = true;
+    |slice|::copy_bytes_range(value, @mutable header.bytes[..], 0, 0, value.length)
+}

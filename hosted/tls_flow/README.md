@@ -22,7 +22,7 @@ adapter has no name resolution or contact authority. It never redials.
   disables partial-label wildcards. Revocation and CT are outside scope.
 - Use HTTP or DNS mode for exact ALPN `http/1.1` or `dot`. No request
   bytes are sent before verification and protocol agreement.
-- Supply 1–4608 request bytes and a future monotonic deadline in
+- Supply 1–4608 DNS or 1–8704 HTTP request bytes and a future deadline in
   milliseconds on the `channel.now()` clock. TLS wire traffic is limited
   to 512 KiB per direction. The caller bounds framing and response data.
   The deadline cannot interrupt an in-progress native call or decoder.

@@ -1,0 +1,261 @@
+use {network_routed_browser}/session.omg;
+use {network_navigation}/browser.omg;
+use {network_navigation}/session.omg as nav;
+use {network_hosted_http}/pinning.omg;
+use {network_routed_https}/resolution.omg;
+use {network_routed_https}/delivery.omg;
+use {network_routed_https}/fetch.omg;
+use {network_dns_client}/session.omg as dns;
+use {network_racing}/race.omg;
+use {omega}/language/core/collections/slice.omg;
+
+const SITE: [u8; 30] = "https://app.fixture.test:30701";
+const NAME: [u8; 21] = "resolver.fixture.test";
+const OPTIONS: |fetch|::Options = |fetch|::Options { preferred: 4, delay_ms: 50, total_ms: 5000 };
+
+machine address(
+    slot: @mutable |nav|::Resource,
+    text: @[u8],
+    limit: u64
+) -> bool8 {
+    slot.max_encoded = limit;
+    slot.max_decoded = 65536;
+    slot.size = text.length;
+    |slice|::copy_bytes_range(text, @mutable slot.address[..], 0, 0, text.length)
+}
+
+machine matches(
+    slot: @|nav|::Resource,
+    text: @[u8]
+) -> bool8 {
+    let n: u64 = slot.page.length;
+    slot.page.outcome == |nav|::OK && slot.page.status == 200 && n <= 65536 && |slice|::bytes_equal(@slot.bytes[..n], text)
+}
+
+data Context {
+    app: |browser|::Browser;
+    store: |dns|::Session;
+    plan: |resolution|::Plan;
+    endpoints: [|race|::Candidate; 1];
+    jobs: [|nav|::Resource; 1];
+}
+
+machine one(
+    state: @mutable Context,
+    ca: @[u8],
+    mode: u8,
+    text: @[u8],
+    limit: u64
+) -> |session|::Result
+    blocks?
+    terminates?
+{
+    let ok: bool8 = address(@mutable state.jobs[0], text, limit);
+    transition ok {
+        true ->
+            blocks? |session|::visit(
+                @mutable state.app,
+                mode,
+                10,
+                @SITE[..],
+                ca,
+                @mutable state.store,
+                state.plan,
+                @NAME[..],
+                @NAME[..],
+                ca,
+                @state.endpoints[..],
+                OPTIONS,
+                @mutable state.jobs[0]
+            ),
+        false -> |session|::Result { .. }
+    }
+}
+
+machine test(
+    ca: @[u8],
+    peer: |race|::Candidate
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable state: Context;
+    state.endpoints[0] = peer;
+    mutable resolver: |race|::Candidate = peer;
+    resolver.port = 30707;
+    resolver.octets[3] = 1;
+    resolver.grant = 44;
+    let bad_scope: |dns|::Scope = |dns|::Scope { partition: 11, epoch: 1 };
+    state.plan = |resolution|::Plan::ReuseDoT { scope: bad_scope, endpoint: resolver };
+    let mode: u8 = |browser|::SAME_ORIGIN;
+    let mismatched: |session|::Result = blocks? one(@mutable state, ca, mode, "https://app.fixture.test:30701/never", 4096);
+    let scope: |dns|::Scope = |dns|::Scope { partition: 10, epoch: 1 };
+    state.plan = |resolution|::Plan::ReuseDoT { scope: scope, endpoint: resolver };
+    let plain: |session|::Result = blocks? one(@mutable state, ca, mode, "http://app.fixture.test:30701/never", 4096);
+    let cross: |session|::Result = blocks? one(@mutable state, ca, mode, "https://other.fixture.test:30701/never", 4096);
+    let idle: bool8 = state.app.session.partition == 0 && !state.store.active;
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: peer };
+    let ready: bool8 = address(@mutable state.jobs[0], "https://app.fixture.test:30701/seed", 4096);
+    let first: u8 = blocks? |browser|::pages(@mutable state.app, mode, route, 10, @SITE[..], ca, 5000, @mutable state.jobs[..]);
+    let seeded: bool8 = matches(@state.jobs[0], "seed") && state.jobs[0].page.accepted == 1 && state.app.profile.stored == 1;
+    let routed: |session|::Result = blocks? one(@mutable state, ca, mode, "http://App.fixture.test:30701/who?q=café noir#local", 4096);
+    let seen: bool8 = matches(@state.jobs[0], "alice") && state.jobs[0].page.sent == 1 && state.app.profile.upgrades == 1;
+    transition {
+        mismatched.outcome != |nav|::REFUSED || plain.outcome != |nav|::REFUSED || cross.outcome != |nav|::REFUSED || !idle -> 180,
+        !ready || first != |nav|::OK || !seeded -> 181,
+        routed.route.outcome != |fetch|::OK -> 182 + (routed.route.outcome as i32),
+        routed.outcome != |nav|::OK || routed.route.queries != 2 || routed.route.selected.grant != peer.grant || !seen -> 195,
+        _ -> blocks? policy(@mutable state, route, ca)
+    }
+}
+
+machine policy(
+    state: @mutable Context,
+    route: |pinning|::Destination,
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let mode: u8 = |browser|::SAME_ORIGIN;
+    let anon: |session|::Result = blocks? one(state, ca, |browser|::OMIT, "http://app.fixture.test:30701/omit", 4096);
+    let ignored: bool8 = matches(@state.jobs[0], "anon") && state.jobs[0].page.sent == 0 && state.jobs[0].page.ignored == 1;
+    let limited: |session|::Result = blocks? one(state, ca, mode, "http://app.fixture.test:30701/limited", 1);
+    let unchanged: bool8 = state.jobs[0].page.accepted == 0 && state.app.profile.removed == 0;
+    let jump: |session|::Result = blocks? one(state, ca, mode, "http://app.fixture.test:30701/same", 4096);
+    let upgraded: bool8 = state.jobs[0].page.target.tls && state.jobs[0].page.hops == 1 && state.app.profile.upgrades == 2;
+    let blocked: |session|::Result = blocks? one(state, ca, mode, "http://app.fixture.test:30701/cross", 4096);
+    let rotated: |session|::Result = blocks? one(state, ca, mode, "http://app.fixture.test:30701/rotate", 4096);
+    let cookies: bool8 = matches(@state.jobs[0], "alice") && state.jobs[0].page.accepted == 2 && state.jobs[0].page.media.present;
+    let ready: bool8 = address(@mutable state.jobs[0], "http://app.fixture.test:30701/recall", 4096);
+    let result: u8 = blocks? |browser|::resources(@mutable state.app, mode, route, 10, @SITE[..], ca, 5000, @mutable state.jobs[..]);
+    let persisted: bool8 = matches(@state.jobs[0], "bob.known") && state.jobs[0].page.sent == 2;
+    |browser|::revoke(@mutable state.app);
+    let revoked: |session|::Result = blocks? one(state, ca, mode, "https://app.fixture.test:30701/never", 4096);
+    transition {
+        anon.outcome != |nav|::OK || anon.route.cache_hits != 1 || !ignored -> 201,
+        limited.outcome != |nav|::LIMIT || !unchanged -> 202,
+        jump.outcome != |nav|::REDIRECT || !upgraded -> 203,
+        blocked.outcome != |nav|::REFUSED || blocked.route.status != 307 -> 204,
+        rotated.outcome != |nav|::OK || !cookies -> 205,
+        !ready || result != |nav|::OK || !persisted || revoked.outcome != |nav|::REFUSED -> 206,
+        _ -> blocks? refuse(state, ca)
+    }
+}
+
+Sentinel satisfies |delivery|::Consumer<u64> {
+    machine receive(
+        state: @mutable u64,
+        response: @|fetch|::Response,
+        headers: @|delivery|::Block,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        $state = $state +| 1;
+        response.status == 200 && headers.count > 0 && bytes.length <= 4
+    }
+}
+
+machine refuse(
+    state: @mutable Context,
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable calls: u64;
+    let plan: |resolution|::Plan = |resolution|::Plan::DoH {};
+    let grant: [u8; 23] = "https://127.0.0.1:30700";
+    let invalid: |fetch|::Response = blocks? |fetch|::stream_exchange::<u64, Sentinel>(
+        @mutable state.store,
+        plan,
+        @SITE[..],
+        @SITE[..],
+        ca,
+        @grant[..],
+        @grant[..],
+        ca,
+        @state.endpoints[..],
+        OPTIONS,
+        "a=b\r\nX-Invalid: 1",
+        4096,
+        @mutable calls
+    );
+    transition {
+        invalid.outcome != |fetch|::REFUSED || invalid.queries != 0 || calls != 0 -> 207,
+        _ -> blocks? wide(state, ca)
+    }
+}
+
+// Exercise both maximum budgets on the same transaction, one more byte
+// of cookie is refused before the resolver can be used.
+machine fill(
+    bytes: @mutable [u8],
+    index: u64
+)
+    requires index <= bytes.length
+    terminates by bytes.length - index
+{
+    match index < bytes.length {
+        true -> {
+            bytes[index] = 97;
+        },
+        false -> {}
+    };
+    transition index < bytes.length {
+        true -> fill(bytes, index + 1),
+        false -> {}
+    }
+}
+
+machine wide(
+    state: @mutable Context,
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable cookie: [u8; 4097];
+    fill(@mutable cookie[..], 0);
+    cookie[1] = 61;
+    mutable text: [u8; 4126];
+    fill(@mutable text[..], 0);
+    let ok: bool8 = |slice|::copy_bytes_range(@SITE[..], @mutable text[..], 0, 0, 30) && |slice|::copy_bytes_range("/wide?q=", @mutable text[..], 0, 30, 8);
+    mutable calls: u64;
+    let too_long: |fetch|::Response = blocks? |fetch|::stream_exchange::<u64, Sentinel>(
+        @mutable state.store,
+        state.plan,
+        @SITE[..],
+        @text[..],
+        ca,
+        @NAME[..],
+        @NAME[..],
+        ca,
+        @state.endpoints[..],
+        OPTIONS,
+        @cookie[..],
+        4096,
+        @mutable calls
+    );
+    let accepted: |fetch|::Response = blocks? |fetch|::stream_exchange::<u64, Sentinel>(
+        @mutable state.store,
+        state.plan,
+        @SITE[..],
+        @text[..],
+        ca,
+        @NAME[..],
+        @NAME[..],
+        ca,
+        @state.endpoints[..],
+        OPTIONS,
+        @cookie[..4096],
+        4096,
+        @mutable calls
+    );
+    transition {
+        !ok || too_long.outcome != |fetch|::REFUSED || too_long.cache_hits != 0 -> 208,
+        accepted.outcome != |fetch|::OK || accepted.status != 200 || calls != 2 -> 210 + (accepted.outcome as i32),
+        _ -> 0
+    }
+}
