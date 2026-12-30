@@ -3,9 +3,11 @@
 use {network_tcp}/serial.omg as seq;
 use sack.omg;
 use early.omg;
+use tail.omg;
 
 public data Window {
     early: |early|::Tracker;
+    tail: |tail|::Tracker;
     first: u32;
     next: u32;
     end: u32;
@@ -69,6 +71,10 @@ public machine enqueue(
         true -> |early|::stop(@mutable window.early),
         false -> {}
     };
+    match count > 0 && window.tail.retained {
+        true -> |tail|::disarm(@mutable window.tail),
+        false -> {}
+    };
     copy(window, bytes, count);
     window.end = window.end +% ((count & 8191) as u32);
     count
@@ -108,6 +114,7 @@ public data Piece [copy] {
     count: u32;
     retransmit: bool8;
     probe: bool8;
+    tail_probe: bool8;
     expired: bool8;
 }
 
@@ -136,8 +143,18 @@ public machine poll(
         flight != 0 && due && window.retries >= 6 -> Piece { expired: true, .. },
         flight != 0 && (window.retry_now || due) -> retry(window, now, flight, due),
         flight != 0 && window.early.deadline != 0 && now >= window.early.deadline -> repair(window, now, flight),
+        flight != 0 && window.tail.deadline != 0 && now >= window.tail.deadline -> tail_probe(window, flight),
         fresh > 0 -> send(window, now, fresh, flight),
         _ -> Piece { .. }
+    }
+
+    machine tail_probe(
+        window: @mutable Window,
+        flight: u32
+    ) -> Piece {
+        |tail|::probe(@mutable window.tail, window.first, window.next);
+        window.sampled = false;
+        Piece { start: window.first, count: flight, tail_probe: true, .. }
     }
 
     machine repair(
@@ -167,6 +184,14 @@ public machine poll(
             },
             false -> {}
         };
+        match window.tail.enabled && window.next == window.end && !window.tail.waiting {
+            true -> {
+                window.tail.start = start;
+                window.tail.retained = true;
+                schedule_tail(window, now);
+            },
+            false -> {}
+        };
         Piece { start: start, count: payload_size, .. }
     }
 
@@ -178,6 +203,7 @@ public machine poll(
         let result: Piece = match ready {
             false -> Piece { .. },
             true -> {
+                |tail|::clear(@mutable window.tail);
                 let repeated: bool8 = window.first != window.next;
                 window.next = match repeated {
                     true -> window.next,
@@ -203,6 +229,13 @@ public machine poll(
         timeout: bool8
     ) -> Piece {
         |early|::stop(@mutable window.early);
+        match window.tail.waiting && |seq|::before(window.first, window.tail.probe_end) {
+            true -> {
+                window.tail.fallbacks = window.tail.fallbacks +| 1;
+            },
+            false -> {}
+        };
+        |tail|::clear(@mutable window.tail);
         let size: u32 = smaller(window.mss, window.peer_window as u32);
         let trim: bool8 = !timeout && window.hole > 0 && window.hole < size;
         let count: u32 = match trim {
@@ -295,6 +328,7 @@ machine sample(
         }
     };
     window.rto = bounded(window.smoothed +| (window.variation *| 4));
+    window.tail.measured = window.tail.enabled;
     window.sampled = false;
 }
 
@@ -341,6 +375,12 @@ public machine acknowledge(
             true -> |early|::stop(@mutable window.early),
             false -> {}
         };
+        // A non-advancing ACK may be window pressure or SACK evidence.
+        // Do not probe on this ambiguous flight.
+        match window.tail.retained && (advance == 0 || advertised == 0 || !newer) {
+            true -> |tail|::disarm(@mutable window.tail),
+            false -> {}
+        };
         match {
             advance > 0 -> progress(window, ack, advance, now),
             prior == 0 && window.peer_window > 0 -> {
@@ -382,8 +422,18 @@ public machine acknowledge(
             true -> 0,
             false -> now +| window.rto
         };
+        match window.tail.retained {
+            true -> {
+                match ack == window.next || |seq|::before(window.tail.start, ack) {
+                    true -> |tail|::disarm(@mutable window.tail),
+                    false -> schedule_tail(window, now)
+                };
+            },
+            false -> {}
+        };
         let credit: u32 = window.credit +| advance;
         match {
+            window.tail.waiting -> {},
             window.congestion < window.threshold -> {
                 window.congestion = smaller(4096, window.congestion +| smaller(advance, window.mss));
             },
@@ -437,5 +487,43 @@ public machine consider_early_repair(
         eligible -> |early|::observe(@mutable window.early, options, window.next, now, window.deadline),
         window.early.deadline != 0 -> |early|::stop(@mutable window.early),
         _ -> {}
+    };
+}
+
+machine schedule_tail(
+    window: @mutable Window,
+    now: u64
+) {
+    let flight: u32 = |seq|::distance(window.first, window.next);
+    let ready: bool8 = window.first == window.tail.start && window.next == window.end && flight > 0 && flight <= window.mss && flight <= (window.peer_window as u32)
+        && window.early.deadline == 0 && !window.retry_now && !window.recovered && !window.repair && !window.resegment && window.retries == 0
+        && window.hole == 0;
+    match ready {
+        true -> |tail|::arm(@mutable window.tail, now, window.smoothed, window.deadline),
+        false -> {}
+    };
+}
+
+public machine tail_feedback(
+    window: @mutable Window,
+    options: @[u8],
+    ack: u32
+) {
+    match window.tail.retained && window.hole > 0 {
+        true -> |tail|::disarm(@mutable window.tail),
+        false -> {}
+    };
+    match window.tail.waiting && |tail|::loss(@mutable window.tail, options, ack) {
+        true -> {
+            let minimum: u32 = window.mss +| window.mss;
+            let reduced: u32 = match window.congestion / 2 > minimum {
+                true -> window.congestion / 2,
+                false -> minimum
+            };
+            window.threshold = smaller(reduced, window.congestion);
+            window.congestion = window.threshold;
+            window.credit = 0;
+        },
+        false -> {}
     };
 }

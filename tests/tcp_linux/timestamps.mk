@@ -19,7 +19,7 @@ run: build-station
 	$(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk live
 
 compare: build-station
-	@for profile in timestamps repair reorder tail wide; do
+	@for profile in timestamps repair reorder tail wide probe fallback duplicate; do
 	    for family in 4 6; do
 	        $(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk live PROFILE="$$profile" IP_VERSION="$$family"
 	    done
@@ -37,7 +37,7 @@ live:
 	esac
 	test -x "$(STATION)"
 	export profile="$(PROFILE)"
-	case "$$profile" in timestamps|repair|reorder|tail|wide) ;; *) exit 2;; esac
+	case "$$profile" in timestamps|repair|reorder|tail|wide|probe|fallback|duplicate) ;; *) exit 2;; esac
 	export binary="$$(realpath "$(STATION)")" family="$(IP_VERSION)"
 	export parent="$$(readlink /proc/self/ns/net)"
 	export evidence="$$(mktemp -d "$$PWD/build/tcp-time/peer-$$family.XXXXXXXX")"
@@ -54,13 +54,27 @@ live:
 	fi
 	request_size=1313
 	if test "$$profile" = wide; then request_size=4096; fi
-	if test "$$profile" = tail; then length=$$((length - 524 + 265)); fi
-	# Capture on the TAP before dropping the first eligible segment.
-	if test "$$profile" != reorder; then
+	case "$$profile" in
+	    tail|probe|fallback|duplicate) length=$$((length - 524 + 265));;
+	esac
+	case "$$profile" in
+	    reorder|duplicate) drops=0;;
+	    fallback) drops=2;;
+	    *) drops=1;;
+	esac
+	# Each rule drops the first eligible segment reaching it. In
+	# fallback the second rule also drops the one tail probe.
+	for ((rule=0;rule<drops;rule++)); do
 	    "$$firewall" -A INPUT -i omega-lab -s "$$source" -d "$$peer" -p tcp --sport 49161 --dport 18181 \
 	        -m length --length "$$length" -m statistic --mode nth --every 1000 --packet 0 -j DROP
+	done
+	reply="EXEC:/bin/dd bs=$$request_size count=1 iflag=fullblock status=none"
+	if test "$$profile" = duplicate; then
+	    test "$$(cat /proc/sys/net/ipv4/tcp_dsack)" != 0
+	    # Leave room for a duplicate ACK before sending the echo.
+	    reply="SYSTEM:sleep .7; exec /bin/dd bs=1313 count=1 iflag=fullblock status=none"
 	fi
-	"$$SOCAT" -T14 "TCP$$family-LISTEN:18181,bind=$$bind,reuseaddr" "EXEC:/bin/dd bs=$$request_size count=1 iflag=fullblock status=none" </dev/null >server.log 2>&1 &
+	"$$SOCAT" -T14 "TCP$$family-LISTEN:18181,bind=$$bind,reuseaddr" "$$reply" </dev/null >server.log 2>&1 &
 	server=$$!
 	until grep -q '^Linux may connect' station.log; do kill -0 "$$station"; sleep .02; done
 	isolated
@@ -88,16 +102,12 @@ live:
 	cat station.time
 	grep -Eq '[0-9]+/0 \(pcap:0/dumpcap:0' dump.log
 	"$$firewall" -nvxL INPUT >drops.log
-	if test "$$profile" = reorder; then
-	    if grep -q DROP drops.log; then exit 1; fi
-	else
-	    awk -v size="$$length" '$$3=="DROP" {count++;if($$1!=1 || $$2!=size) bad=1} END {exit bad || count!=1}' drops.log
-	fi
+	awk -v size="$$length" -v drops="$$drops" '$$3=="DROP" {count++;if($$1!=1 || $$2!=size) bad=1} END {exit bad || count!=drops}' drops.log
 	LAB
 	$(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk verify CAPTURE="$$evidence/$$profile.pcap" PROFILE="$$profile" IP_VERSION="$$family"
 
 replay:
-	@for profile in timestamps repair reorder tail wide; do
+	@for profile in timestamps repair reorder tail wide probe fallback duplicate; do
 	    for family in 4 6; do
 	        $(MAKE) --no-print-directory -f tests/tcp_linux/timestamps.mk verify PROFILE="$$profile" \
 	            IP_VERSION="$$family" CAPTURE="tests/tcp_linux/$$profile-$$family.pcap" REPLAY=1

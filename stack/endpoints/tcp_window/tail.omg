@@ -1,0 +1,131 @@
+// A restricted TCP tail loss probe for one outstanding full segment.
+// Keep ordinary retransmission and persist timers independent.
+use {network_tcp}/options.omg as option;
+use {network_tcp}/serial.omg as seq;
+
+public const DELAYED_ACK_MS: u64 = 200;
+
+public data Tracker {
+    enabled: bool8;
+    measured: bool8;
+    retained: bool8;
+    start: u32;
+    deadline: u64;
+    waiting: bool8;
+    probe_start: u32;
+    probe_end: u32;
+    armed: u64;
+    canceled: u64;
+    sent: u64;
+    duplicates: u64;
+    reductions: u64;
+    fallbacks: u64;
+}
+
+// Data queued after arming or a changed window invalidates the timer.
+// The probe's ACK evidence has a separate lifetime.
+public machine disarm(
+    tracker: @mutable Tracker
+) {
+    match tracker.deadline != 0 {
+        true -> {
+            tracker.canceled = tracker.canceled +| 1;
+        },
+        false -> {}
+    };
+    tracker.deadline = 0;
+    tracker.retained = false;
+}
+
+public machine clear(
+    tracker: @mutable Tracker
+) {
+    disarm(tracker);
+    tracker.waiting = false;
+    tracker.measured = false;
+}
+
+public machine arm(
+    tracker: @mutable Tracker,
+    now: u64,
+    smoothed: u64,
+    timeout: u64
+) {
+    // This profile probes only a single segment. Include a conservative
+    // delayed-ACK allowance and never push back an existing RTO.
+    let due: u64 = now +| (smoothed *| 2) +| DELAYED_ACK_MS;
+    match tracker.enabled && tracker.measured && tracker.retained && !tracker.waiting && tracker.deadline == 0 && smoothed != 0 && due < timeout {
+        true -> {
+            tracker.armed = tracker.armed +| 1;
+            tracker.deadline = due;
+        },
+        false -> {}
+    };
+}
+
+public machine probe(
+    tracker: @mutable Tracker,
+    first: u32,
+    next: u32
+) {
+    tracker.probe_start = first;
+    tracker.probe_end = next;
+    tracker.sent = tracker.sent +| 1;
+    tracker.waiting = true;
+    tracker.measured = false;
+    tracker.retained = false;
+    tracker.deadline = 0;
+}
+
+// A cumulative ACK exactly at the probe edge can acknowledge either
+// copy. A matching DSACK proves duplicate delivery. Advancing past that
+// edge without duplicate evidence calls for a congestion response.
+public machine loss(
+    tracker: @mutable Tracker,
+    options: @[u8],
+    ack: u32
+) -> bool8 {
+    let beyond: bool8 = |seq|::before(tracker.probe_end, ack);
+    let observed: bool8 = tracker.waiting && (ack == tracker.probe_end || beyond);
+    let confirmed: bool8 = observed && duplicate(options, tracker.probe_start, tracker.probe_end, 0);
+    let reduce: bool8 = observed && beyond && !confirmed;
+    match {
+        confirmed -> {
+            tracker.duplicates = tracker.duplicates +| 1;
+            tracker.waiting = false;
+        },
+        reduce -> {
+            tracker.reductions = tracker.reductions +| 1;
+            tracker.waiting = false;
+        },
+        _ -> {}
+    };
+    reduce
+
+    machine duplicate(
+        options: @[u8],
+        first: u32,
+        next: u32,
+        offset: u64
+    ) -> bool8
+        requires offset <= options.length
+        terminates by options.length - offset
+    {
+        let item: |option|::Option = |option|::read(options, offset);
+        transition {
+            item.status != |option|::OK || item.next <= offset || item.next > options.length -> false,
+            item.kind != |option|::SACK -> duplicate(options, first, next, item.next),
+            _ -> match_edges(options, first, next, offset)
+        }
+    }
+
+    machine match_edges(
+        options: @[u8],
+        first: u32,
+        next: u32,
+        offset: u64
+    ) -> bool8 {
+        let block: |option|::Block = |option|::block(options, offset, 0);
+        block.status == |option|::OK && block.left == first && block.right == next
+    }
+}
