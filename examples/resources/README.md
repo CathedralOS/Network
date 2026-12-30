@@ -16,6 +16,10 @@ To send a representation, the [binary PUT example](upload/) writes
 8192 bytes to nginx while the other reader fetches an asset. Replay
 an actual retransmission and compare a 409 with an early 413.
 
+For a representation larger than one response buffer, use the
+[conditional interval example](download/). It pauses after the
+first 4096 bytes and refuses to append a changed representation.
+
 For one authorized retry when a UDP answer is truncated, see
 [DNS over TCP](dns/). The client keeps the same channel and checks
 the destination independently before either HTTP connection opens.
