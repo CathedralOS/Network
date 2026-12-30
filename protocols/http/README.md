@@ -14,6 +14,34 @@ Call `|http|::feed(@mutable stream, bytes, eof)` with the entire current prefix.
 
 `message.fields[0..count]` gives name/value spans, preserving order, duplicates and trailer provenance. Values exclude surrounding optional whitespace. `message.body[0..parts]` gives payload spans in order, with chunk framing excluded. Each span is a byte offset and length relative to the retained input. Use the first `body_length` bytes across these spans. Header metadata can become available before completion. Only OK authorizes treating the message as complete.
 
+## Writing a fixed-length response
+
+Import `{network_http}/response_head.omg` as `response_head`. Supply a
+final status, reason phrase, optional content type, body byte count and
+connection policy. The writer owns no socket or body buffer.
+
+```omega
+mutable head: [u8; 256];
+let result: |response_head|::Outcome = |response_head|::fixed(
+    @mutable head[..], 200, "OK", "text/plain", 3, |response_head|::Connection::Close
+);
+```
+
+For `Written { length }`, send the first `length` bytes followed by the
+three body bytes. `Short { required }` reports the exact space needed
+without modifying the destination. `Persistent` omits the Connection
+field. An empty content type omits that field. The caller selects a
+valid media type and supplies printable ASCII for both text arguments.
+The writer rejects controls and out-of-range status codes with `Invalid`.
+Status 205 requires zero length.
+
+Informational replies, 204 and 304 return `Unsupported`. Use this writer
+only for responses that permit a Content-Length field. The caller
+handles method-specific semantics, including suppressing the body for
+HEAD and choosing different framing for a successful CONNECT. The
+length can span a full `u64`. The reader's retained-body limit below
+applies to input.
+
 ## Coverage
 
 - RFC 9112 §§2–6. Strict CRLF, one space between start-line components, token method, visible request target, exactly one nonempty Host on requests, field-name syntax and trimmed optional whitespace. Status codes 100–599. Responses without other framing finish at EOF when a body is permitted.
