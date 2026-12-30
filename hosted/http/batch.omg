@@ -20,11 +20,53 @@ data Group {
     pending: [Pending; 8];
 }
 
+machine defaults(
+    policies: @mutable [|model|::JobPolicy; 8],
+    index: u64
+)
+    requires index <= 8
+    terminates by 8u64 - index
+{
+    match index < 8 {
+        true -> {
+            policies[index].max_encoded = 67108864;
+            policies[index].max_decoded = 65536;
+        },
+        false -> {}
+    };
+    transition {
+        index >= 8 -> {},
+        _ -> defaults(policies, index + 1)
+    }
+}
+
+machine valid(
+    policies: @[|model|::JobPolicy],
+    index: u64
+) -> bool8
+    requires index <= 8
+    terminates by 8u64 - index
+{
+    let ok: bool8 = match index < policies.length {
+        false -> false,
+        true -> {
+            let n: u64 = policies[index].cookie_length;
+            policies[index].max_encoded <= 67108864 && policies[index].max_decoded <= 65536 && n <= 4096 && |headers|::clean(@policies[index].cookie[..n], 0)
+        }
+    };
+    transition {
+        index >= policies.length -> true,
+        index >= 8 || !ok -> false,
+        _ -> valid(policies, index + 1)
+    }
+}
+
 machine run(
     origin: @[u8],
     anchors: @[u8; 4096],
     timeout_ms: u32,
-    jobs: @mutable [|model|::Job]
+    jobs: @mutable [|model|::Job],
+    policies: @mutable [|model|::JobPolicy]
 ) -> u8
     terminates?
 {
@@ -56,8 +98,8 @@ machine run(
                     match |provider|::Async::attach(timer, context) != 0 {
                         false -> |model|::UNAVAILABLE,
                         true -> {
-                            submit(@mutable group, origin, jobs, 0);
-                            drive(@mutable group, jobs);
+                            submit(@mutable group, origin, jobs, policies, 0);
+                            drive(@mutable group, jobs, policies);
                             |model|::OK
                         }
                     }
@@ -86,18 +128,19 @@ machine submit(
     group: @mutable Group,
     origin: @[u8],
     jobs: @mutable [|model|::Job],
+    policies: @mutable [|model|::JobPolicy],
     job_index: u64
 )
     requires job_index <= 8
     terminates by 8u64 - job_index
 {
-    match job_index < 8 && job_index < jobs.length {
-        true -> begin(group.session, group.token, @mutable group.pending[job_index], origin, @mutable jobs[job_index]),
+    match job_index < 8 && job_index < jobs.length && job_index < policies.length {
+        true -> begin(group.session, group.token, @mutable group.pending[job_index], origin, @mutable jobs[job_index], @policies[job_index]),
         false -> {}
     };
     transition {
         job_index >= 8 || job_index >= jobs.length -> {},
-        _ -> submit(group, origin, jobs, job_index + 1)
+        _ -> submit(group, origin, jobs, policies, job_index + 1)
     }
 }
 
@@ -106,11 +149,13 @@ machine begin(
     token: u64,
     pending: @mutable Pending,
     origin: @[u8],
-    job: @mutable |model|::Job
+    job: @mutable |model|::Job,
+    policy: @|model|::JobPolicy
 ) {
     mutable fresh: |model|::Response;
     job.response = fresh;
     job.connection = 0;
+    let cookie_length: u64 = policy.cookie_length;
     mutable uri: [u8; 8192];
     let path_length: u64 = job.size;
 
@@ -123,7 +168,7 @@ machine begin(
     };
     job.response.outcome = match {
         message == 0 -> |model|::REFUSED,
-        !|decoding|::negotiate(message) -> {
+        cookie_length > 4096 || !|headers|::set_request(message, @policy.cookie[..cookie_length], "", false) || !|decoding|::negotiate(message) -> {
             |provider|::unref(message);
             |model|::UNAVAILABLE
         },
@@ -139,11 +184,12 @@ machine begin(
 
 machine drive(
     group: @mutable Group,
-    jobs: @mutable [|model|::Job]
+    jobs: @mutable [|model|::Job],
+    policies: @mutable [|model|::JobPolicy]
 )
     terminates?
 {
-    let waiting: bool8 = sweep(group, jobs, 0, false);
+    let waiting: bool8 = sweep(group, jobs, policies, 0, false);
     match waiting {
         true -> {
             _ = |provider|::Async::step(group.context, 1);
@@ -151,7 +197,7 @@ machine drive(
         false -> {}
     };
     transition waiting {
-        true -> drive(group, jobs),
+        true -> drive(group, jobs, policies),
         false -> {}
     }
 }
@@ -159,21 +205,23 @@ machine drive(
 machine sweep(
     group: @mutable Group,
     jobs: @mutable [|model|::Job],
+    policies: @mutable [|model|::JobPolicy],
     job_index: u64,
     waiting: bool8
 ) -> bool8
     requires job_index <= 8
     terminates by 8u64 - job_index
 {
-    let active: bool8 = job_index < 8 && job_index < jobs.length && group.pending[job_index].queue != 0 && advance(
+    let active: bool8 = job_index < 8 && job_index < jobs.length && job_index < policies.length && group.pending[job_index].queue != 0 && advance(
         group.session,
         group.token,
         @mutable group.pending[job_index],
-        @mutable jobs[job_index]
+        @mutable jobs[job_index],
+        @mutable policies[job_index]
     );
     transition {
         job_index >= 8 || job_index >= jobs.length -> waiting,
-        _ -> sweep(group, jobs, job_index + 1, waiting || active)
+        _ -> sweep(group, jobs, policies, job_index + 1, waiting || active)
     }
 }
 
@@ -181,7 +229,8 @@ machine advance(
     session: u64,
     token: u64,
     pending: @mutable Pending,
-    job: @mutable |model|::Job
+    job: @mutable |model|::Job,
+    policy: @mutable |model|::JobPolicy
 ) -> bool8 {
     let result: u64 = |provider|::Async::take(pending.queue);
     let more: bool8 = match result == 0 {
@@ -190,18 +239,17 @@ machine advance(
             let canceled: bool8 = |provider|::Async::cancelled(token) != 0;
             let outcome: u8 = match pending.stream == 0 {
                 true -> {
-                    mutable headers: |model|::Block;
                     pending.stream = |provider|::Async::finish_send(session, result, 0);
                     match {
                         pending.stream == 0 -> |model|::FAILED,
                         |provider|::Provider::certificate(pending.message) == 0 || |provider|::Provider::errors(pending.message) != 0 -> |model|::TRUST_FAILED,
-                        !|headers|::metadata(pending.message, @mutable job.response) || !|headers|::collect(|provider|::Provider::headers(pending.message), @mutable headers) ->
+                        !|headers|::metadata(pending.message, @mutable job.response) || !|headers|::collect(|provider|::Provider::headers(pending.message), @mutable policy.response_fields) ->
                             |model|::LIMIT,
                         _ -> {
                             job.connection = |provider|::Async::connection(pending.message);
                             let setup: u8 = |decoding|::configure_decode(
                                 @mutable pending.decoder,
-                                @headers,
+                                @policy.response_fields,
                                 0,
                                 job.response.status == 204 || job.response.status == 304
                             );
@@ -212,7 +260,20 @@ machine advance(
                         }
                     }
                 },
-                false -> |decoding|::consume(@mutable pending.decoder, |provider|::Async::finish_read(pending.stream, result, 0), @mutable job.bytes[..])
+                false -> {
+                    let limit: u64 = policy.max_decoded;
+                    let bytes: u64 = |provider|::Async::finish_read(pending.stream, result, 0);
+                    match limit <= 65536 {
+                        true -> |decoding|::consume(@mutable pending.decoder, bytes, @mutable job.bytes[..limit], policy.max_encoded),
+                        false -> {
+                            match bytes != 0 {
+                                true -> |provider|::Async::free_bytes(bytes),
+                                false -> {}
+                            };
+                            |model|::LIMIT
+                        }
+                    }
+                }
             };
             |provider|::unref(result);
             match !canceled && outcome == 0 {
