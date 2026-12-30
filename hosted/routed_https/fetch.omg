@@ -1,0 +1,234 @@
+// Authorize the URL, constrain DNS by caller grants, then own one winning socket.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {system}/network/network.omg as net;
+use {network_dns}/wire.omg as dns;
+use {network_hosted_doh}/resolve.omg as doh;
+use {network_url}/target.omg as url;
+use {network_racing}/race.omg;
+use {network_hosted_racing}/dial.omg;
+use model.omg;
+use tls.omg;
+
+public const OK: u8 = |model|::OK;
+public const REFUSED: u8 = |model|::REFUSED;
+public const DNS_FAILED: u8 = |model|::DNS_FAILED;
+public const NO_ROUTE: u8 = |model|::NO_ROUTE;
+public const CONNECT_FAILED: u8 = |model|::CONNECT_FAILED;
+public const TLS_FAILED: u8 = |model|::TLS_FAILED;
+public const IO_FAILED: u8 = |model|::IO_FAILED;
+public const HTTP_FAILED: u8 = |model|::HTTP_FAILED;
+public const LIMIT: u8 = |model|::LIMIT;
+public const TIMEOUT: u8 = |model|::TIMEOUT;
+public data Options = |model|::Options;
+public data Response = |model|::Response;
+
+data Routes {
+    entries: [|race|::Candidate; 16];
+    count: u64;
+}
+
+// The endpoint grants are caller policy. DNS can narrow that set, never
+// expand it. A CNAME does not change the original TLS or HTTP identity.
+public machine get(
+    grant: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    resolver_grant: @[u8],
+    resolver_origin: @[u8],
+    resolver_ca: @[u8],
+    endpoints: @[|race|::Candidate],
+    options: Options,
+    body: @mutable [u8]
+) -> Response
+    blocks?
+    terminates?
+{
+    mutable result: Response;
+    mutable routes: Routes;
+    let target_url: |url|::Target = |url|::prepare(address);
+    let origin_length: u64 = target_url.origin_length;
+    let host_length: u64 = target_url.host_length;
+    let start: u64 = |model|::now();
+    let deadline: u64 = start +| (options.total_ms as u64);
+    let policy: |race|::Race = |race|::begin(endpoints, options.preferred, options.delay_ms as u64, start, deadline);
+    let valid: bool8 = target_url.status == |url|::OK && target_url.host_kind == |url|::DOMAIN && target_url.tls && origin_length <= 267 && |slice|::bytes_equal(
+        @target_url.origin[..origin_length],
+        grant
+    ) && target_url.path_length > 0 && target_url.path_length <= 4096 && ca.length < 4096 && (ca.length == 0 || ca[0] == 47) && |obs|::no_nul(ca)
+        && policy.status == |race|::RUNNING && policy.count > 0 && policy.entries[0].port == target_url.port && options.total_ms <= 300000;
+    let status: u8 = match !valid || host_length == 0 || host_length > 253 {
+        true -> REFUSED,
+        false ->
+            blocks? resolve(@mutable routes, @policy, @target_url.host [..host_length], resolver_grant, resolver_origin, resolver_ca, deadline, @mutable result)
+    };
+    result.candidates = routes.count;
+    result.outcome = match {
+        status != OK -> status,
+        routes.count == 0 || routes.count > 16 -> NO_ROUTE,
+        _ -> {
+            let count: u64 = routes.count;
+            mutable r: |race|::Race = |race|::begin(@routes.entries[..count], options.preferred, options.delay_ms as u64, |model|::now(), deadline);
+            blocks? connect(@mutable r, |dial|::Live::Idle { }, @target_url, ca, @mutable result, body)
+        }
+    };
+    result
+}
+
+machine resolve(
+    routes: @mutable Routes,
+    grants: @|race|::Race,
+    name: @[u8],
+    resolver_grant: @[u8],
+    origin: @[u8],
+    ca: @[u8],
+    deadline: u64,
+    r: @mutable Response
+) -> u8
+    blocks?
+    terminates?
+{
+    let first: u8 = grants.entries[0].family;
+    let second: u8 = match first == 4 {
+        true -> 6,
+        false -> 4
+    };
+    let a: u8 = blocks? query(routes, grants, name, resolver_grant, origin, ca, deadline, r, first);
+    let b: u8 = match a == OK && grants.count >= 2 && grants.entries[1].family == second {
+        true -> blocks? query(routes, grants, name, resolver_grant, origin, ca, deadline, r, second),
+        false -> a
+    };
+    b
+}
+
+machine query(
+    routes: @mutable Routes,
+    grants: @|race|::Race,
+    name: @[u8],
+    resolver_grant: @[u8],
+    origin: @[u8],
+    ca: @[u8],
+    deadline: u64,
+    r: @mutable Response,
+    family: u8
+) -> u8
+    blocks?
+    terminates?
+{
+    let remaining: u64 = deadline -| |model|::now();
+    let kind: u16 = match family == 4 {
+        true -> |dns|::A,
+        false -> |dns|::AAAA
+    };
+    let status: u8 = match remaining > 0 && remaining <= 300000 {
+        false -> TIMEOUT,
+        true -> {
+            let reply: |doh|::Result = blocks? |doh|::resolve(resolver_grant, origin, ca, name, kind, remaining as u32);
+            r.queries = r.queries +| reply.attempts;
+            match {
+                reply.outcome == |doh|::REFUSED -> REFUSED,
+                reply.outcome == |doh|::TIMEOUT || |model|::now() >= deadline -> TIMEOUT,
+                reply.outcome != |doh|::OK -> DNS_FAILED,
+                reply.answer.status == |dns|::NXDOMAIN -> NO_ROUTE,
+                reply.answer.status == |dns|::NO_DATA -> OK,
+                reply.answer.status != |dns|::OK -> DNS_FAILED,
+                _ -> {
+                    intersect(routes, grants, @reply, family, 0);
+                    OK
+                }
+            }
+        }
+    };
+    status
+}
+
+machine intersect(
+    routes: @mutable Routes,
+    grants: @|race|::Race,
+    reply: @|doh|::Result,
+    family: u8,
+    i: u64
+)
+    requires i <= 16
+    terminates by 16u64 - i
+{
+    let n: u64 = routes.count;
+    match i < 16 && i < grants.count && n < 16 && grants.entries[i].family == family && has(reply, @grants.entries[i], 0) {
+        true -> {
+            routes.entries[n] = grants.entries[i];
+            routes.count = n + 1;
+        },
+        false -> {}
+    };
+    transition {
+        i >= 16 || i >= grants.count -> {},
+        _ -> intersect(routes, grants, reply, family, i + 1)
+    }
+}
+
+machine has(
+    reply: @|doh|::Result,
+    c: @|race|::Candidate,
+    i: u64
+) -> bool8
+    requires i <= 8
+    terminates by 8u64 - i
+{
+    let n: u64 = match c.family == 4 {
+        true -> 4,
+        false -> 16
+    };
+    let found: bool8 = i < 8 && reply.answer.addresses[i].length == n && |slice|::bytes_equal(@c.octets[..], @reply.answer.addresses[i].bytes[..]);
+    transition {
+        i >= reply.answer.count || i >= 8 -> false,
+        found -> true,
+        _ -> has(reply, c, i + 1)
+    }
+}
+
+machine connect(
+    race_state: @mutable |race|::Race,
+    sockets: |dial|::Live,
+    target_url: @|url|::Target,
+    ca: @[u8],
+    response: @mutable Response,
+    body: @mutable [u8]
+) -> u8
+    blocks?
+    terminates?
+{
+    let progress: |dial|::Progress = blocks? |dial|::step(race_state, sockets, 250);
+    response.attempts = race_state.launched;
+    let failure: u8 = match race_state.status == |race|::TIMEOUT || |model|::now() >= race_state.deadline {
+        true -> TIMEOUT,
+        false -> CONNECT_FAILED
+    };
+    transition progress {
+        |dial|::Progress::Failed -> failure,
+        |dial|::Progress::More { sockets as pending } -> blocks? connect(race_state, pending, target_url, ca, response, body),
+        |dial|::Progress::Open { flow } -> blocks? connected(race_state, flow, target_url, ca, response, body)
+    }
+}
+
+machine connected(
+    race_state: @|race|::Race,
+    flow: |net|::ConnectedFlow,
+    target_url: @|url|::Target,
+    ca: @[u8],
+    response: @mutable Response,
+    body: @mutable [u8]
+) -> u8
+    blocks?
+    terminates?
+{
+    let winner: u64 = race_state.winner;
+    let status: u8 = match winner < 16 && winner < race_state.count {
+        true -> {
+            response.selected = race_state.entries[winner];
+            blocks? |tls|::request(@flow, target_url, ca, race_state.deadline, response, body)
+        },
+        false -> CONNECT_FAILED
+    };
+    _ = blocks? |net|::NetworkService::close_flow(flow);
+    status
+}
