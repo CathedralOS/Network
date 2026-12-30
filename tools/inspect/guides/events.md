@@ -316,8 +316,32 @@ reports a selected ciphersuite. The offered version flags reflect explicit
 supported_versions entries. Use `tls.handshake.start_packet` and
 `tls.handshake.records` for a hello spanning multiple records. Status 1
 means parsed, 2 needs another record, 3 invalid, 4 limited, 5 another
-message. Later handshakes and encrypted contents are outside this view.
-SNI requires an explicit TSV column. Certificates, keys and raw payloads are omitted.
+message. SNI requires an explicit TSV column. Certificate bytes, keys
+and encrypted payloads stay out of this view.
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --tsv tcp.stream,tls.handshake.certificates_length,tls.handshake.certificate_count,tls.handshake.certificate_leaf_length --where 'tls.handshake.certificate_count>=1'
+```
+
+This example selects packet 19 in TCP stream 1. The TLS 1.2 server sent
+one 416-byte leaf in a 419-byte list. After a visible, uncompressed
+TLS 1.2 ServerHello selecting X.509, the inspector checks the next
+handshake for a Certificate. It uses only the server direction.
+`tls.handshake.certificate_status` is 1 for complete list framing,
+3 for inconsistent lengths or interruption and 4 for a limit.
+`tls.handshake.certificate_start_packet` identifies the packet carrying
+the handshake type and `tls.handshake.certificate_records` counts
+contributing records. These fields attach to the final record and can
+coexist with a hello. `tls.handshake.type` retains its hello meaning.
+The same fields work for a proxy tunnel and `--large --decode tls`.
+
+List lengths include the three-byte prefixes on opaque entries. The leaf
+length excludes its prefix. These observations require no certificate
+retention or DER interpretation. For the [DER envelope and selected
+export](applications.md#export-visible-server-certificates), follow a
+complete conversation. The TLS and proxy summaries count framed lists,
+errors and limits separately in `certificate_lists`, `certificate_errors`
+and `certificate_limits`.
 
 JSON Lines ends with an unfiltered `tls_summary` including the selected
 event count and per-direction outcomes. TSV emits selected rows only.
@@ -326,14 +350,15 @@ SYN in each direction and contiguous payload sequence numbers. It stops
 that direction at gaps, retransmitted or overlapping data, short captures,
 invalid or unsupported record headers. Reset ends both active directions.
 Open means no FIN at a record boundary. Partial means an unfinished
-record or hello. Earlier events remain visible. For reordering within
+record, hello or started certificate list. Earlier events remain visible. For reordering within
 the [bounded follow limits](applications.md#longer-tls-and-http2-streams), try
 `--follow FIRST --full --tls`.
 
 Storage covers 4096 TCP/UDP conversations across all ports with the same
 interface and VLAN scoping as flow filters. Up to 64 first hellos may be
-pending at once, each bounded by 4096 bytes and 32 records. Table or
-hello limits cause exit 4 after any available evidence. Outer records
+pending at once, each bounded by 4096 bytes and 32 records. The server
+Certificate limit is 128 KiB, 64 contributing records and 16 entries.
+Table, hello or certificate limits cause exit 4 after available evidence. Outer records
 use the unknown TLS profile and stream past payloads without retaining
 them. The [capture benchmark](../../../tests/benchmarks/capture/) exercises one
 direction beyond 4 GiB.
