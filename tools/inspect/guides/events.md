@@ -15,6 +15,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Query HTTP/1.1 across conversations](#query-http11-across-conversations)
 - [Query server-sent events](#query-server-sent-events)
 - [Query cleartext HTTP/2 across conversations](#query-cleartext-http2-across-conversations)
+- [Follow concurrent HTTP/2 responses](#follow-concurrent-http2-responses)
 - [Query TLS across conversations](#query-tls-across-conversations)
 - [Query CONNECT and TLS](#query-connect-and-tls)
 - [Query DNS over TCP across conversations](#query-dns-over-tcp-across-conversations)
@@ -289,6 +290,45 @@ causes exit 4. The JSON summary counts all frames and header blocks
 before filtering. For complete TCP reassembly and validated response
 bodies use [HTTP/2 object export](objects.md#http2-response-objects).
 
+### Follow concurrent HTTP/2 responses
+
+```sh
+gzip -dc tests/differential/http2-timing.pcap.gz >build/timing.pcap
+build/inspect/inspect build/timing.pcap --decode http2 38082 --tsv http2.streamid,http2.request_in,http2.request_number,http2.time --where http2.time
+build/inspect/inspect build/timing.pcap --decode http2 38082 --tsv http2.streamid,http2.request_in,http2.response_headers_in,http2.response_bytes,http2.elapsed --where 'http2.complete=true || http2.reset=true'
+```
+
+In the sample, packet 24 carries responses for streams 3 and 5. Both
+end with trailing HEADERS. The client cancels stream 1 in packet 26.
+`http2.request_in` identifies the packet that completed the request's
+opening HEADERS frame. For stream 5 this is packet 18, even though
+CONTINUATION in packet 20 completes the block. Use `http2.request_number`
+to distinguish frames within a packet. A matching final status supplies
+`http2.response_headers_in` and `http2.response_number`. Those links
+continue through DATA, trailers and resets. `http2.response_bytes`
+accumulates unpadded DATA.
+
+* `http2.time` appears once on the final status. It measures from the
+  request's opening HEADERS packet to the response's opening HEADERS packet.
+* `http2.elapsed` measures from that request to each linked event's
+  completion packet. Filter on `http2.complete=true` to time END_STREAM,
+  or `http2.reset=true` to time cancellation.
+* Both durations use seconds. The corresponding `_ticks` columns preserve
+  the original capture units. Missing clocks omit the affected duration.
+  A reversed clock sets `http2.time_reversed`.
+* `http2.unmatched` indicates a missing request. Invalid sequences set
+  `http2.sequence_invalid`. Gaps and capacity omissions can instead
+  yield `http2.history_lost`.
+
+The [observer](../../../analysis/streams/h2_exchanges.omg) tracks up to
+64 pending client streams per connection. Extra requests cause exit 4
+without displacing earlier requests. The summary reports accepted
+requests, matched final responses, completed and pending streams, matched
+resets, correlation errors and capacity omissions before filtering.
+Completion records END_STREAM on a linked response. Use the
+[object catalog](objects.md#http2-response-objects) to validate and export
+a body. Push promises and even-numbered streams have no request links.
+
 ## Query TLS across conversations
 
 ```sh
@@ -316,8 +356,32 @@ reports a selected ciphersuite. The offered version flags reflect explicit
 supported_versions entries. Use `tls.handshake.start_packet` and
 `tls.handshake.records` for a hello spanning multiple records. Status 1
 means parsed, 2 needs another record, 3 invalid, 4 limited, 5 another
-message. Later handshakes and encrypted contents are outside this view.
-SNI requires an explicit TSV column. Certificates, keys and raw payloads are omitted.
+message. SNI requires an explicit TSV column. Certificate bytes, keys
+and encrypted payloads stay out of this view.
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/hello.pcap --decode tls 38443 --tsv tcp.stream,tls.handshake.certificates_length,tls.handshake.certificate_count,tls.handshake.certificate_leaf_length --where 'tls.handshake.certificate_count>=1'
+```
+
+This example selects packet 19 in TCP stream 1. The TLS 1.2 server sent
+one 416-byte leaf in a 419-byte list. After a visible, uncompressed
+TLS 1.2 ServerHello selecting X.509, the inspector checks the next
+handshake for a Certificate. It uses only the server direction.
+`tls.handshake.certificate_status` is 1 for complete list framing,
+3 for inconsistent lengths or interruption and 4 for a limit.
+`tls.handshake.certificate_start_packet` identifies the packet carrying
+the handshake type and `tls.handshake.certificate_records` counts
+contributing records. These fields attach to the final record and can
+coexist with a hello. `tls.handshake.type` retains its hello meaning.
+The same fields work for a proxy tunnel and `--large --decode tls`.
+
+List lengths include the three-byte prefixes on opaque entries. The leaf
+length excludes its prefix. These observations require no certificate
+retention or DER interpretation. For the [DER envelope and selected
+export](applications.md#export-visible-server-certificates), follow a
+complete conversation. The TLS and proxy summaries count framed lists,
+errors and limits separately in `certificate_lists`, `certificate_errors`
+and `certificate_limits`.
 
 JSON Lines ends with an unfiltered `tls_summary` including the selected
 event count and per-direction outcomes. TSV emits selected rows only.
@@ -326,14 +390,15 @@ SYN in each direction and contiguous payload sequence numbers. It stops
 that direction at gaps, retransmitted or overlapping data, short captures,
 invalid or unsupported record headers. Reset ends both active directions.
 Open means no FIN at a record boundary. Partial means an unfinished
-record or hello. Earlier events remain visible. For reordering within
+record, hello or started certificate list. Earlier events remain visible. For reordering within
 the [bounded follow limits](applications.md#longer-tls-and-http2-streams), try
 `--follow FIRST --full --tls`.
 
 Storage covers 4096 TCP/UDP conversations across all ports with the same
 interface and VLAN scoping as flow filters. Up to 64 first hellos may be
-pending at once, each bounded by 4096 bytes and 32 records. Table or
-hello limits cause exit 4 after any available evidence. Outer records
+pending at once, each bounded by 4096 bytes and 32 records. The server
+Certificate limit is 128 KiB, 64 contributing records and 16 entries.
+Table, hello or certificate limits cause exit 4 after available evidence. Outer records
 use the unknown TLS profile and stream past payloads without retaining
 them. The [capture benchmark](../../../tests/benchmarks/capture/) exercises one
 direction beyond 4 GiB.

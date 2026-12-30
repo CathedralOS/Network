@@ -1,0 +1,168 @@
+// A TLS 1.2 Certificate can begin in the last ServerHello record and span
+// many records. Keep the TCP span of each contributing handshake fragment.
+use handshake.omg;
+use {network_tls_records}/certificate.omg;
+use {network_tls_records}/hello.omg;
+use {network_tls_records}/record.omg as tls;
+use {omega}/language/core/collections/slice.omg;
+
+public data Fragment [copy] {
+    offset: u64;
+    length: u64;
+    wire: u64;
+}
+
+public data Catalog {
+    bytes: [u8; 131072];
+    used: u64;
+    count: u64;
+    fragments: [Fragment; 64];
+    chain: |certificate|::Chain;
+}
+
+// Callers supply the two contiguous, complete TCP byte streams from SYN.
+public machine index(
+    catalog: @mutable Catalog,
+    client: @[u8],
+    server: @[u8]
+) -> u8 {
+    catalog.used = 0;
+    catalog.count = 0;
+    catalog.chain.count = 0;
+    let request: |handshake|::Summary = |handshake|::inspect(client);
+    let reply: |handshake|::Summary = |handshake|::inspect(server);
+    let status: u8 = match {
+        request.status == |hello|::LIMIT || reply.status == |hello|::LIMIT -> |certificate|::LIMIT,
+        request.status != |hello|::OK || reply.status != |hello|::OK -> |certificate|::INVALID,
+        !request.client || reply.client || !request.certificates12 || !reply.certificates12 -> |certificate|::OTHER,
+        _ -> {
+            let framed: u8 = records(client, 0, 65536);
+            match framed == |certificate|::OK {
+                true -> collect(catalog, server, reply.end, 0, 96),
+                false -> framed
+            }
+        }
+    };
+    match status == |certificate|::OK {
+        true -> {},
+        false -> {
+            catalog.used = 0;
+            catalog.count = 0;
+            catalog.chain = |certificate|::Chain { status: status, .. };
+        }
+    };
+    status
+}
+
+// Check the boundaries of encrypted records without opening their payload.
+machine records(
+    bytes: @[u8],
+    position: u64,
+    remaining: u64
+) -> u8
+    terminates by remaining
+{
+    let record: |tls|::Record = match position < bytes.length {
+        true -> |tls|::read(@bytes[position..], |tls|::Profile::Unknown, true),
+        false -> |tls|::Record { .. }
+    };
+    transition {
+        position == bytes.length -> |certificate|::OK,
+        remaining == 0 -> |certificate|::LIMIT,
+        !(record.status in |tls|::Status::Complete) -> |certificate|::INVALID,
+        _ -> records(bytes, position +| record.consumed, remaining - 1)
+    }
+}
+
+machine collect(
+    catalog: @mutable Catalog,
+    server: @[u8],
+    begin: u64,
+    position: u64,
+    remaining: u64
+) -> u8
+    terminates by remaining
+{
+    let record: |tls|::Record = match position < server.length {
+        true -> |tls|::read(@server[position..], |tls|::Profile::Cleartext, true),
+        false -> |tls|::Record { .. }
+    };
+    let start: u64 = match begin > position +| 5 {
+        true -> begin,
+        false -> position +| 5
+    };
+    let end: u64 = position +| record.consumed;
+    let status: u8 = match {
+        position >= server.length -> |certificate|::SHORT,
+        remaining == 0 -> |certificate|::LIMIT,
+        !(record.status in |tls|::Status::Complete) || record.declared == 0 -> |certificate|::INVALID,
+        record.content_type != |tls|::HANDSHAKE -> |certificate|::OTHER,
+        end <= start -> |certificate|::SHORT,
+        _ -> append(catalog, server, start, end - start)
+    };
+    transition {
+        status == |certificate|::OK -> records(server, end, 65439 +| remaining),
+        status != |certificate|::SHORT || position >= server.length || remaining == 0 -> status,
+        _ -> collect(catalog, server, begin, end, remaining - 1)
+    }
+}
+
+machine append(
+    catalog: @mutable Catalog,
+    server: @[u8],
+    start: u64,
+    length: u64
+) -> u8 {
+    let available: u64 = 131072u64 -| catalog.used;
+    let accepted: u64 = match length < available {
+        true -> length,
+        false -> available
+    };
+    let fragment_index: u64 = catalog.count;
+    let offset: u64 = catalog.used;
+    let end: u64 = offset +| accepted;
+    let status: u8 = match {
+        fragment_index >= 64 || end > 131072 || accepted == 0 -> |certificate|::LIMIT,
+        !|slice|::copy_bytes_range(server, @mutable catalog.bytes[..], start, offset, accepted) -> |certificate|::LIMIT,
+        _ -> {
+            catalog.fragments[fragment_index] = Fragment { offset: offset, length: accepted, wire: start };
+            catalog.count = fragment_index + 1;
+            catalog.used = end;
+            catalog.chain = |certificate|::read(@catalog.bytes[..end]);
+            match catalog.chain.status == |certificate|::OK {
+                true -> {
+                    catalog.used = catalog.chain.length;
+                    catalog.fragments[fragment_index].length = catalog.chain.length -| offset;
+                },
+                false -> {}
+            };
+            catalog.chain.status
+        }
+    };
+    status
+}
+
+public machine position(
+    catalog: @Catalog,
+    offset: u64
+) -> u64 {
+    locate(catalog, offset, 0)
+}
+
+machine locate(
+    catalog: @Catalog,
+    offset: u64,
+    fragment_index: u64
+) -> u64
+    terminates by 64u64 -| fragment_index
+{
+    let fragment: Fragment = match fragment_index < 64 {
+        true -> catalog.fragments[fragment_index],
+        false -> Fragment { .. }
+    };
+    transition {
+        fragment_index >= catalog.count || fragment_index >= 64 -> 0,
+        offset >= fragment.offset && offset - fragment.offset < fragment.length -> fragment.wire +| (offset - fragment.offset),
+        _ -> locate(catalog, offset, fragment_index + 1)
+    }
+}

@@ -373,6 +373,27 @@ Compare each hello's final packet, role, length, legacy version, cipher
 count, visible ALPN, visible supported versions, server cipher and client
 host name length with TShark. Check the JSON output omits the hostname.
 
+## Visible server certificates
+
+[certificate-peer.mk](certificate-peer.mk) compares each server certificate
+with TShark and reads the exported DER with OpenSSL. The existing hello
+sample supplies a one-entry TLS 1.2 chain and an encrypted TLS 1.3 refusal.
+The [two-entry sample](certificate-peer.pcap.gz) splits one handshake
+across four records using OpenSSL 3.5.7 and a 512-byte fragment size.
+The test checks the encoded versions, lengths, serial widths, exact DER
+bytes and TCP provenance under a 6 MiB stack. It rejects a TCP gap, invalid
+selections and a malformed second envelope even when selecting the first.
+The separate one-pass cursor compares list sizes, counts and leaf lengths
+with TShark, including replay through `--large`. A damaged DER tag leaves
+opaque framing intact. Inconsistent and oversized length prefixes must
+produce separate summary counters and no completed list fields.
+
+Run `make -f tests/differential/certificate-peer.mk offline` after building
+the inspector. The `live` target recreates the test with temporary keys,
+an isolated loopback interface, OpenSSL, libpcap and Linux user and network
+namespaces. It checks zero drops, compares the exported bytes with the
+peer's original certificates and deletes the temporary keys.
+
 ## UDP extension evidence
 
 The hand-assembled NTPv4 capture uses two 90-byte Ethernet frames with
@@ -702,6 +723,24 @@ big-endian nanosecond PCAP, two PCAPNG sections, signed offsets and
 binary resolution. A separate fixture has an untimed packet and a
 timestamp at 56.5029296875 seconds. Check its exact value independently
 because TShark's `frame.time_epoch` exports nine fractional digits.
+
+## HTTP/2 response timing
+
+[http2-timing.mk](http2-timing.mk) replays a [private loopback
+exchange](http2-timing.pcap.gz) with nghttpd. The client opens stream 1,
+fetches two small files on streams 3 and 5 and cancels stream 1. A
+CONTINUATION finishes the last request. Both responses have trailing
+HEADERS. [The reference](http2-times.jq) selects final status fields
+from the full TShark frame tree, keeping responses in a shared packet
+separate. Compare request packet IDs and response times exactly. This
+also runs on the large nghttp peer transfer below, where the second
+response completes first.
+
+Run `make -f tests/differential/http2-timing.mk offline` or use the
+`live` target with nghttpd, iproute2, libpcap and Linux user and network
+namespaces. Offline mutations remove a request, reverse timestamps and
+reuse a stream ID. They check that affected streams lose the appropriate
+links while independent exchanges remain visible.
 
 ## HTTP/2 object integrity
 
