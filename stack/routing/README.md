@@ -24,6 +24,16 @@ monotonic milliseconds and use a separate table for unrelated domains.
    before use, including after ARP or neighbor resolution. A route
    decision conveys no grant. Call `remove` on revocation.
 
+For an explicitly approved pair of default gateways,
+`alternate(@table, scope, destination, primary_id, secondary_id, now)`
+returns the second only when the live primary wins and omitting just
+that entry makes the secondary win. Both must have different next hops
+and valid direct routes. A more specific route, a rejection between the
+two metrics, a third candidate ahead of the secondary or an expired
+entry prevents substitution. Ordinary `lookup` remains unchanged.
+The [transport policy](../transport/#two-ipv6-default-routers) decides
+when an alternate may be tried.
+
 The table handles directed unicast routing only. The provider still owns
 link configuration, directed broadcast checks, source-address selection,
 path MTU decisions, grant enforcement and admission of DHCP or other

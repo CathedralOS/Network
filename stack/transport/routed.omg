@@ -1,6 +1,7 @@
 // Provider-owned routing and neighbor state can serve several bindings
 // within one policy domain. The host checks grants before every call.
 use datagram.omg as udp;
+use gateways.omg;
 use frame.omg as driver;
 use {network_internet}/address.omg as ip;
 use {network_internet}/bytes.omg as be;
@@ -13,6 +14,25 @@ use {omega}/language/core/collections/slice.omg;
 public data Context {
     routes: |rt|::Table;
     neighbors: |neighbor|::Table;
+    gateways: |gateways|::State;
+}
+
+// Configure before admitting any sockets. Replacing a pair requires a
+// fresh context so cached mappings and old route IDs cannot carry over.
+public machine enable_failover(
+    context: @mutable Context,
+    pair: |gateways|::Pair
+) -> bool8 {
+    let allowed: bool8 = context.gateways.pair.hold_ms == 0 && |gateways|::valid(pair);
+    match allowed {
+        true -> {
+            context.gateways.pair = pair;
+            _ = |neighbor|::remove(@mutable context.neighbors, pair.link, pair.primary.address);
+            _ = |neighbor|::remove(@mutable context.neighbors, pair.link, pair.secondary.address);
+        },
+        false -> {}
+    };
+    allowed
 }
 
 public data Binding [copy] {
@@ -98,7 +118,7 @@ public machine path(
     binding: Binding,
     now: u64
 ) -> |mtu|::Path {
-    mutable decision: |rt|::Decision = |rt|::lookup(@context.routes, binding.link.scope, binding.peer, now);
+    mutable decision: |rt|::Decision = |gateways|::choose(@context.gateways, @context.routes, binding.link, binding.peer, now);
     match decision.mtu > 1500 {
         true -> {
             decision.mtu = 1500;
@@ -190,18 +210,40 @@ public machine resolve_link(
     now: u64
 ) -> Access {
     let resolution: |neighbor|::Action = |neighbor|::resolve(@mutable context.neighbors, binding.link, current_path.route.next_hop, now);
+    let approved: bool8 = |gateways|::permitted(@context.gateways, binding.link, current_path.route.next_hop, resolution.mac);
     transition {
         (resolution.status in |neighbor|::Status::Resolve) || (resolution.status in |neighbor|::Status::Probe) -> control(out, resolution),
         resolution.status in |neighbor|::Status::Waiting -> Access { status: Status::Waiting, deadline: resolution.deadline, .. },
-        resolution.status in |neighbor|::Status::Failed -> Access { status: Status::Failed, .. },
+        resolution.status in |neighbor|::Status::Failed -> fallback(context, binding, current_path, now),
         resolution.status in |neighbor|::Status::Full -> Access { status: Status::Full, .. },
-        resolution.mac == 0 -> Access { status: Status::Invalid, .. },
+        resolution.mac == 0 || !approved -> Access { status: Status::Invalid, .. },
         _ -> Access {
                 status: Status::Ready,
                 mac: resolution.mac,
                 deadline: resolution.deadline,
                 ..
             }
+    }
+
+    machine fallback(
+        context: @mutable Context,
+        binding: Binding,
+        current_path: |mtu|::Path,
+        now: u64
+    ) -> Access {
+        let retry: bool8 = |gateways|::failed(@mutable context.gateways, @context.routes, binding.link, binding.peer, current_path.route, now);
+        // A formerly usable backup may have gone silent too. Require
+        // its own three-attempt multicast resolution before sending.
+        match retry {
+            true -> {
+                _ = |neighbor|::remove(@mutable context.neighbors, binding.link, context.gateways.pair.secondary.address);
+            },
+            false -> {}
+        };
+        transition retry {
+            true -> Access { status: Status::Waiting, deadline: now +| 1, .. },
+            false -> Access { status: Status::Failed, .. }
+        }
     }
 
     machine control(
@@ -341,9 +383,17 @@ public machine admit(
         let current_path: |mtu|::Path = path(context, binding, now);
         let limit: u16 = |mtu|::budget(@channel.limits, current_path, now);
         let peer: |ip|::IP = current_path.route.next_hop;
-        let confirmed: bool8 = limit != 0 && |neighbor|::receive(@mutable context.neighbors, binding.link, peer, @frame.bytes[..frame_size], now, reachable_ms);
+        let permitted: bool8 = |gateways|::permitted(@context.gateways, binding.link, peer, |be|::word48(@frame.bytes[..], 6));
+        let confirmed: bool8 = limit != 0 && permitted && |neighbor|::receive(
+            @mutable context.neighbors,
+            binding.link,
+            peer,
+            @frame.bytes[..frame_size],
+            now,
+            reachable_ms
+        );
         let mac: u64 = |neighbor|::usable(@context.neighbors, binding.link, peer, now);
-        let allowed: bool8 = mac != 0 && |be|::word48(@frame.bytes[..], 0) == binding.link.mac && |be|::word48(@frame.bytes[..], 6) == mac;
+        let allowed: bool8 = permitted && mac != 0 && |be|::word48(@frame.bytes[..], 0) == binding.link.mac && |be|::word48(@frame.bytes[..], 6) == mac;
         let v6: bool8 = binding.peer.version == 6;
         let kind: u16 = |be|::word(@frame.bytes[..], 12);
         let end: u64 = match {

@@ -1,0 +1,165 @@
+// One provider-owned pair of authorized IPv6 default routers. No router
+// discovery, synthetic route installation or timer-driven network activity.
+use {network_routing}/table.omg as rt;
+use {network_internet}/address.omg as ip;
+use {network_neighbor}/frames.omg;
+
+public data Router [copy] {
+    id: u64;
+    address: |ip|::IP;
+    mac: u64;
+}
+
+public data Pair [copy] {
+    link: |frames|::Link;
+    primary: Router;
+    secondary: Router;
+    hold_ms: u64;
+}
+
+public data State {
+    pair: Pair;
+    retry_at: u64;
+    exhausted: bool8;
+    switches: u64;
+    failures: u64;
+}
+
+public machine valid(
+    pair: Pair
+) -> bool8 {
+    let link: |frames|::Link = pair.link;
+    let primary: Router = pair.primary;
+    let secondary: Router = pair.secondary;
+    pair.hold_ms >= 5000 && pair.hold_ms <= 3600000 && link.local.version == 6 && |frames|::valid(link) && approved(link, primary) && approved(link, secondary)
+        && primary.id != secondary.id && primary.mac != secondary.mac && !|ip|::equal(primary.address, secondary.address)
+
+    machine approved(
+        link: |frames|::Link,
+        router: Router
+    ) -> bool8 {
+        let address: |ip|::IP = router.address;
+        router.id != 0 && address.version == 6 && address.octets[0] == 254 && (address.octets[1] & 192) == 128 && !|ip|::equal(link.local, address)
+            && |frames|::mac_ok(router.mac) && router.mac != link.mac
+    }
+}
+
+machine matches(
+    pair: Pair,
+    link: |frames|::Link
+) -> bool8 {
+    pair.hold_ms != 0 && pair.link.scope == link.scope && pair.link.mac == link.mac && |ip|::equal(pair.link.local, link.local)
+}
+
+public machine permitted(
+    state: @State,
+    link: |frames|::Link,
+    peer: |ip|::IP,
+    mac: u64
+) -> bool8 {
+    let managed: bool8 = matches(state.pair, link);
+    let primary: bool8 = |ip|::equal(peer, state.pair.primary.address);
+    let secondary: bool8 = |ip|::equal(peer, state.pair.secondary.address);
+    transition {
+        !managed -> true,
+        primary -> mac == state.pair.primary.mac,
+        secondary -> mac == state.pair.secondary.mac,
+        _ -> true
+    }
+}
+
+machine identifies(
+    router: Router,
+    route: |rt|::Decision
+) -> bool8 {
+    (route.status in |rt|::Status::Ready) && router.id == route.route_id && route.route_id != route.link_route_id && |ip|::equal(router.address, route.next_hop)
+}
+
+// Ordinary selection remains authoritative for other destinations and
+// links. A withdrawn primary may already have made the secondary first.
+public machine choose(
+    state: @State,
+    table: @|rt|::Table,
+    link: |frames|::Link,
+    peer: |ip|::IP,
+    now: u64
+) -> |rt|::Decision {
+    let route: |rt|::Decision = |rt|::lookup(table, link.scope, peer, now);
+    let pair: Pair = state.pair;
+    let held: bool8 = now < state.retry_at;
+    let managed: bool8 = matches(pair, link);
+    let primary: bool8 = identifies(pair.primary, route);
+    let secondary: bool8 = identifies(pair.secondary, route);
+    let unavailable: |rt|::Decision = |rt|::Decision {
+        status: |rt|::Status::GatewayUnavailable,
+        scope: link.scope,
+        ..
+    };
+    transition {
+        !managed || !(route.status in |rt|::Status::Ready) -> route,
+        route.route_id != pair.primary.id && route.route_id != pair.secondary.id -> route,
+        held && state.exhausted -> unavailable,
+        secondary -> route,
+        !primary -> unavailable,
+        !held -> route,
+        _ -> backup(pair, table, peer, now, state.retry_at)
+    }
+}
+
+machine backup(
+    pair: Pair,
+    table: @|rt|::Table,
+    peer: |ip|::IP,
+    now: u64,
+    deadline: u64
+) -> |rt|::Decision {
+    mutable route: |rt|::Decision = |rt|::alternate(table, pair.link.scope, peer, pair.primary.id, pair.secondary.id, now);
+    match route.expires == 0 || deadline < route.expires {
+        true -> {
+            route.expires = deadline;
+        },
+        false -> {}
+    };
+    let approved: bool8 = identifies(pair.secondary, route);
+    transition approved {
+        true -> route,
+        false -> |rt|::Decision {
+                status: |rt|::Status::GatewayUnavailable,
+                scope: pair.link.scope,
+                ..
+            }
+    }
+}
+
+// Only exhaustion of neighbor probes can trigger fallback. A secondary
+// failure is terminal. Share both decisions across sockets on this link.
+public machine failed(
+    state: @mutable State,
+    table: @|rt|::Table,
+    link: |frames|::Link,
+    peer: |ip|::IP,
+    route: |rt|::Decision,
+    now: u64
+) -> bool8 {
+    let pair: Pair = state.pair;
+    let primary: bool8 = identifies(pair.primary, route);
+    let eligible: bool8 = matches(pair, link) && (primary || identifies(pair.secondary, route));
+    let retry_at: u64 = now +| pair.hold_ms;
+    let available: bool8 = eligible && primary && (backup(pair, table, peer, now, retry_at).status in |rt|::Status::Ready);
+    match eligible {
+        true -> {
+            state.retry_at = retry_at;
+            state.exhausted = !available;
+            match available {
+                true -> {
+                    state.switches = state.switches +| 1;
+                },
+                false -> {
+                    state.failures = state.failures +| 1;
+                }
+            };
+        },
+        false -> {}
+    };
+    available
+}

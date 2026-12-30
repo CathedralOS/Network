@@ -11,6 +11,7 @@ this package opens a socket or accesses a device.
 | [frame.omg](frame.omg) | Store a frame of up to 1514 bytes, including the Ethernet header and excluding FCS |
 | [datagram.omg](datagram.omg) | Encode or check one UDP datagram with explicit IP, MAC and port pairs |
 | [routed.omg](routed.omg) | Share routes and next-hop resolution across authorized channels. Send and receive routed UDP |
+| [gateways.omg](gateways.omg) | Optionally choose a second pinned IPv6 default router after failed neighbor discovery |
 | [stream.omg](stream.omg) | Open, poll, read, write and close a TCP stream on a fixed tuple |
 | [tests.omg](tests.omg) | Set up a route and complete a shared ARP or IPv6 neighbor lookup across TCP and UDP |
 
@@ -67,3 +68,48 @@ Run `make check-stack/transport` for the standalone tests. With a sibling
 Cathedral checkout, `make check-integrations/cathedral` adds bidirectional
 streams, loss, expiry, PMTU, multiple listeners and grant-scoped exchange
 tests through the adapter.
+
+## Two IPv6 default routers
+
+For a trusted provider with two approved IPv6 default routes, call
+`routed.enable_failover` once on the fresh context before opening channels.
+Supply a [Pair](gateways.omg) with the full local link, two distinct
+default route IDs, their respective link-local IPv6 and unicast MAC
+addresses, and a hold interval of 5000–3600000 ms. Invalid settings and
+a second call return false. Start a new context when the assignment or
+approved pair changes. A zero-initialized context still fails on the
+first exhausted neighbor lookup.
+
+1. Install the authorized routes normally. For
+   [SLAAC lifetimes](../configuration/#continuous-ipv6-lifetimes), the
+   default IDs are the policy base plus two and four. Keep updating
+   routes and invalidating withdrawn neighbors. A router advertisement
+   alone does not confirm a neighbor probe.
+2. When resolution or unicast probing of the primary fails after three
+   attempts, [check both routes](../routing/) again. Only a live, directly
+   reachable secondary that independently wins without the primary can
+   replace it. Discard any old secondary mapping and resolve it afresh.
+   Ignore replies with an unapproved Ethernet source. Matching addresses
+   do not authenticate a router.
+3. The switching poll returns `Waiting` with a one-millisecond retry
+   deadline and consumes no payload. Continue polling at the supplied
+   times. Another socket can start the lookup immediately. Route changes
+   retain pending data and the TCP sequence space. The alternate path
+   uses its own MTU, and its use ends at route expiry or the hold
+   deadline, whichever comes first.
+4. All flows on that local link share the decision. If the secondary
+   also exhausts its probes, the operation fails. Suppress attempts on
+   both managed routes for a fresh hold interval. The [socket service](../sockets/)
+   reports `Unreachable` for pending transmissions. At the deadline,
+   normal table precedence applies again and any missing mapping needs
+   fresh discovery. No traffic is generated without a poll.
+
+Observe `context.gateways.switches`, `failures`, `retry_at` and
+`exhausted`. The counters count switches and terminal neighbor failures
+across the context. The flag records the last failure's outcome and
+limits selection only while the clock is below `retry_at`. Check
+`routed.path` for the effective route. The underlying static table never
+changes on a probe failure. A stale mapping can still carry traffic
+during the neighbor cache's five-second delay and three unicast probes.
+TCP loss alone does not change the route. Keep application deadlines
+and poll promptly so each discovery can complete within the interval.
