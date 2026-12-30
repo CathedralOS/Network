@@ -13,6 +13,11 @@ Delay, dispersion, reference ID and the four timestamp words remain in
 their wire representations. No clock, era choice, authentication,
 synchronization policy or time conversion is involved.
 
+`query(output, token)` writes a 48-byte client request. It leaves
+short buffers and zero-token requests untouched and returns zero.
+On success it returns 48 and stores the nonzero token in the
+transmit field. See [SNTP](../../clients/ntp/) for reply checks.
+
 Run `make check-protocols/ntp` at the repository root. Tests cover a
 handwritten response, all proper prefixes, signed exponent boundaries
 and unsupported profiles. See [the separate adapter](../../analysis/ntp/)

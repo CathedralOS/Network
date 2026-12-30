@@ -15,18 +15,21 @@ use {network_sockets}/model.omg;
 machine permit(
     link: @|nic|::Interface,
     slow: bool8,
+    sample: bool8,
     expiry: u64
 ) -> |streams|::Permit {
     let route: |routed|::Binding = |routed|::Binding {
         link: |nic|::local(link),
         peer: |nic|::peer(link),
-        local_port: match slow {
-            true -> 41920,
-            false -> 41922
+        local_port: match {
+            !slow -> 41922,
+            sample -> 41923,
+            _ -> 41920
         },
-        remote_port: match slow {
-            true -> 18186,
-            false -> 53
+        remote_port: match {
+            !slow -> 53,
+            sample -> 123,
+            _ -> 18186
         },
         expires: expiry
     };
@@ -41,13 +44,15 @@ machine permit(
             false -> 3
         },
         route: route,
-        connections: match slow {
-            true -> 2,
-            false -> 1
+        connections: match {
+            !slow -> 1,
+            sample -> 1,
+            _ -> 2
         },
-        send_bytes: match slow {
-            true -> 1188,
-            false -> 33
+        send_bytes: match {
+            !slow -> 33,
+            sample -> 48,
+            _ -> 1188
         },
         bytes_per_second: 65536
     }
@@ -59,6 +64,31 @@ public machine run(
     delayed: |ipc|::Channel,
     ipv6: bool8,
     end: u64
+) -> bool8
+    blocks?
+{
+    blocks? serve(gate, device, delayed, ipv6, end, false)
+}
+
+public machine run_with_clock(
+    gate: @|kernel|::Gate,
+    device: u64,
+    delayed: |ipc|::Channel,
+    ipv6: bool8,
+    end: u64
+) -> bool8
+    blocks?
+{
+    blocks? serve(gate, device, delayed, ipv6, end, true)
+}
+
+machine serve(
+    gate: @|kernel|::Gate,
+    device: u64,
+    delayed: |ipc|::Channel,
+    ipv6: bool8,
+    end: u64,
+    sample: bool8
 ) -> bool8
     blocks?
 {
@@ -74,8 +104,8 @@ public machine run(
         true -> until,
         false -> session.link.expires
     };
-    let first: |streams|::Permit = permit(@session.link, true, expiry);
-    let second: |streams|::Permit = permit(@session.link, false, expiry);
+    let first: |streams|::Permit = permit(@session.link, true, sample, expiry);
+    let second: |streams|::Permit = permit(@session.link, false, sample, expiry);
     let granted: bool8 = online && |streams|::attach_datagram(@mutable slow, @mutable session.broker, @mutable session.link.service, delayed, first, now)
         && |streams|::attach_datagram(@mutable fast, @mutable session.broker, @mutable session.link.service, control, second, now);
     match granted {
@@ -84,17 +114,23 @@ public machine run(
         },
         false -> {}
     };
-    let done: bool8 = granted && (blocks? drive(gate, device, @mutable session, @mutable slow, @mutable fast, false, 500000));
+    let done: bool8 = granted && (blocks? drive(gate, device, @mutable session, @mutable slow, @mutable fast, sample, sample, 500000));
     |streams|::revoke(@mutable slow, @mutable session.broker, @mutable session.link.service);
     |streams|::revoke(@mutable fast, @mutable session.broker, @mutable session.link.service);
-    let held: bool8 = slow.attempts == 2 && slow.closes == 2 && slow.oversized == 1 && slow.last.dropped == 2 && slow.last.high_water == 1 && slow.last.active == 0
-        && slow.last.written == 1202 && slow.last.read == 1200 && slow.last.cancelled == 2;
+    let pressure: bool8 = slow.attempts == 2 && slow.closes == 2 && slow.oversized == 1 && slow.last.dropped == 2 && slow.last.high_water == 1
+        && slow.last.active == 0 && slow.last.written == 1202 && slow.last.read == 1200 && slow.last.cancelled == 2;
+    let observed: bool8 = slow.attempts == 1 && slow.closes == 1 && slow.oversized == 0 && slow.last.dropped == 0 && slow.last.high_water == 1
+        && slow.last.active == 0 && slow.last.written == 48 && slow.last.read == 48 && slow.last.cancelled == 1;
+    let held: bool8 = match sample {
+        true -> observed && session.link.service.dropped == 0,
+        false -> pressure && session.link.service.dropped == 2
+    };
     let dns: bool8 = fast.attempts == 1 && fast.closes == 1 && fast.last.dropped == 0 && fast.last.high_water == 1 && fast.last.active == 0 && fast.last.written == 66
         && fast.last.read == 110 && fast.last.cancelled == 1;
-    let clean: bool8 = done && held && dns && session.link.service.active == 0 && session.link.service.dropped == 2 && released(@session, @slow)
-        && released(@session, @fast);
+    let clean: bool8 = done && held && dns && session.link.service.active == 0 && released(@session, @slow) && released(@session, @fast);
     |nic|::release(@mutable session.link);
     match {
+        clean && sample -> |clock|::report(gate, "Network UDP clock and resolver grants released\n"),
         clean -> |clock|::report(gate, "Network UDP three closes, one overflow and one oversized packet released\n"),
         !done -> |clock|::report(gate, "Network UDP service stopped early\n"),
         !held -> |clock|::report(gate, "Network UDP delayed reader account mismatch\n"),
@@ -117,6 +153,7 @@ machine drive(
     session: @mutable |broker|::Session,
     slow: @mutable |streams|::Endpoint,
     fast: @mutable |streams|::Endpoint,
+    sample: bool8,
     observed: bool8,
     fuel: u64
 ) -> bool8
@@ -127,11 +164,11 @@ machine drive(
     let now: u64 = |clock|::ms(tick);
     let live: bool8 = fuel > 0 && |nic|::valid(@mutable session.link, now) && (blocks? |pump|::input(gate, device, @mutable session.link, now));
     let first: bool8 = live && (!slow.active || (blocks? |streams|::step(gate, slow, @mutable session.broker, @mutable session.link.service, 0, tick, now)));
-    // Hold off the first DNS call until Linux has filled the other
-    // worker queue. Once granted, both channels get one turn per pass.
-    let serve: bool8 = fast.active && session.link.service.dropped > 0;
+    // Only the pressure test waits for Linux to fill the first queue.
+    // Otherwise both channels get one turn per pass.
+    let serve: bool8 = fast.active && (sample || session.link.service.dropped > 0);
     let second: bool8 = first && (!serve || (blocks? |streams|::step(gate, fast, @mutable session.broker, @mutable session.link.service, 0, tick, now)));
-    let blocked: bool8 = match serve && !fast.active && slow.active {
+    let blocked: bool8 = match !sample && serve && !fast.active && slow.active {
         true -> {
             let state: |model|::Ready = |sockets|::ready(@mutable session.link.service, slow.permit.owner, slow.opened.handle, now);
             let full: bool8 = state.readable && !state.eof && state.available == 0 && session.link.service.dropped == 1;
@@ -149,6 +186,6 @@ machine drive(
     transition {
         !healthy || fuel == 0 -> false,
         done -> blocked,
-        _ -> blocks? drive(gate, device, session, slow, fast, blocked, fuel - 1)
+        _ -> blocks? drive(gate, device, session, slow, fast, sample, blocked, fuel - 1)
     }
 }

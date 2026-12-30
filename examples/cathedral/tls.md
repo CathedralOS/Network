@@ -172,6 +172,27 @@ table. The unresolved symbols still include `calloc`, `free`,
 `mbedtls_psa_external_get_random`. The reduced storage is insufficient
 to clear the guest image restrictions.
 
+## Distinguish an observation from a trusted service
+
+The [SNTP guest](../streams/sntp/) can read a remote server clock
+and reject a leap alarm. It has neither signed time sources nor an
+independent rollback anchor. A [launch-time clock shift](https://github.com/CathedralOS/Cathedral/blob/7298e36820cf19183926083de30a79b0edeaab95/wiki/spec/execution/components_and_matrices.md#virtual-clock-at-launch)
+can also change the origin of local monotonic ticks. A trusted UTC
+provider would need measured boot, a durable monotonic anchor,
+authenticated multi-source observations and a bound on holdover.
+The [boot design](https://github.com/CathedralOS/Cathedral/blob/7298e36820cf19183926083de30a79b0edeaab95/wiki/design/part_5_lifecycle/03_boot_and_trust_chain.md)
+specifically treats missing hardware trust as degraded operation.
+
+For a separate randomness service, the current [device admissions](https://github.com/CathedralOS/Cathedral/blob/7298e36820cf19183926083de30a79b0edeaab95/source/kernel/boot/uefi/runtime/execution/session_spawn.omg#L363)
+cover the network aperture, COM2, AC97 and EDU. The [network aperture](https://github.com/CathedralOS/Cathedral/blob/7298e36820cf19183926083de30a79b0edeaab95/source/kernel/boot/uefi/runtime/devices/queue_pair.omg#L13)
+requires one exact PCI slot and VirtIO-net identity. Attaching
+VirtIO RNG in QEMU alone does not expose a guest device.
+A production entropy service needs a separate approved source,
+restricted read interface, bounded IPC, reseeding and health policy.
+The [Silicon x86 decoder](https://github.com/CathedralOS/Silicon/blob/1c06dbfeeede5580504646879c172616ad508f33/processors/x86/decode.omg#L206)
+also rejects RDRAND and RDSEED. Neither a guest timestamp nor a
+public network token can satisfy a cryptographic RNG request.
+
 ## Before an application can use this provider
 
 1. Define who can request cryptographic random bytes, when that source
