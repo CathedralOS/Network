@@ -49,6 +49,7 @@ make -f tests/peers/Makefile
 
 | Reproduce separately | What to inspect |
 | --- | --- |
+| `make -f tests/schema/Makefile` | [Omega case and field numbers](../tests/schema/) map to an external enum and a oneof. Compare bytes and decoded output with protoc. |
 | `make -f tests/peers/Makefile resolver` | [dnsmasq](../examples/resolver/) serves aliases, negative responses and a truncated datagram retried over TCP. |
 | `make -f tests/url_interop/Makefile` | [Offline WPT fixtures](../tests/url_interop/) compare browser URLs, redirects and IDNA, including explicit stricter refusals. |
 | `make idna psl` | IDNA normalization and public suffix policy use native providers. |
@@ -164,6 +165,9 @@ Use trusted dependencies. Do not substitute a live public peer.
   The [optional Chromatic guest](../examples/chromatic/) resolves links
   from a document served by nginx and computes a CSS color. TShark and
   the inspector check every resulting connection and response.
+  The [shared provider](../examples/sharing/) checks backpressure,
+  cancellation and reader disconnects across two independently authorized
+  applications.
 - [Windowed TCP](../stack/endpoints/tcp_window/interop.md) describes the
   independent smoltcp exchange. The committed tests replay its segments.
 - [Chromatic](https://github.com/CathedralOS/Chromatic/pull/116) pins the
