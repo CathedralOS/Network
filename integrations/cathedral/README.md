@@ -154,6 +154,20 @@ from grants for routed application traffic.
 See the [isolated TAP recipe](../../tests/tcp_linux) with `ASSIGN=1`
 for a dnsmasq and Linux HTTP interoperability test over both families.
 
+### IPv6 lifetime updates
+
+For a managed /64 follow the [lifetime procedure](../../stack/configuration#continuous-ipv6-lifetimes).
+After `lifetimes.start` with the DAD task and `ctx.routes`, call
+`slaac.advance` with the same context before each event and at each
+nonzero deadline. Feed Router Advertisements to `slaac.receive` with
+the observed scope. Only an untagged all-nodes frame matching a pinned
+router can change state. The adapter removes a retired gateway's
+neighbor binding. Losing the on-link prefix or assignment clears
+neighbor entries for that exact local scope, address and MAC.
+`slaac.withdraw` performs explicit cleanup. The provider remains
+responsible for stopping affected channels and listeners and limiting
+new bindings to preferred addresses.
+
 ## Listening for several TCP clients
 
 [listener.omg](listener.omg) multiplexes four routed streams on one scoped

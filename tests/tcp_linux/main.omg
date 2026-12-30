@@ -6,6 +6,8 @@ use server.omg;
 use {network_cathedral}/routed.omg as r;
 use {network_cathedral}/stream.omg as s;
 use {network_cathedral}/bootstrap.omg as boot;
+use {network_cathedral}/slaac.omg;
+use {network_configuration}/lifetimes.omg as life;
 use {network_configuration}/proposals.omg as config;
 use {network_configuration}/probe.omg as admission;
 use {network_dhcp_client}/client.omg as dhcp;
@@ -28,6 +30,7 @@ data Session {
     stream: |s|::Stream;
     bytes: [u8; 9216];
     received: u64;
+    align_at: u64;
     resume: u64;
     requested: bool8;
     dropped: bool8;
@@ -250,13 +253,13 @@ machine application(
         false -> true
     };
     let at: u64 = x.received;
-    // Linux avoids sending a small partial segment into a tight
-    // window. Drain enough to admit one full MSS, then hold reads
-    // until the test has advertised zero for part of the pause.
+    // Allow an already queued short tail to fill the initial window.
+    // If Linux held it back, make room for a full MSS. Resume ordinary
+    // reads only after the zero-window ACK has been sent.
     let space: u64 = |rx|::space(@x.stream.connection.incoming) as u64;
     let end: u64 = match {
         x.resume != 0 && now >= x.resume -> 9216,
-        at == 0 && space > 0 && space < 536 -> 536 - space,
+        !x.zero_window && x.align_at != 0 && now >= x.align_at && space > 0 && space < 536 -> at +| (536 - space),
         _ -> 0
     };
     match at < end && end <= 9216 {
@@ -306,16 +309,17 @@ machine output(
             1
         },
         _ -> {
-            match data && event.retry {
+            match data && event.retry && !x.retried {
                 true -> {
                     x.retried = true;
-                    x.resume = now +| 500;
+                    x.align_at = now +| 100;
                 },
                 false -> {}
             };
-            match tcp && offset <= 54 && |d|::word(@frame, offset + 14) == 0 {
+            match !x.zero_window && tcp && offset <= 54 && |d|::word(@frame, offset + 14) == 0 {
                 true -> {
                     x.zero_window = true;
+                    x.resume = now +| 500;
                 },
                 false -> {}
             };
@@ -371,6 +375,8 @@ data Setup {
     policy: |config|::Policy6;
     next_rs: u64;
     candidate: |f|::Link;
+    managed: |life|::Session;
+    refreshed: bool8;
 }
 
 machine configure(
@@ -418,22 +424,33 @@ machine acquire(
     terminates?
 {
     let now: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
-    let ok: bool8 = fuel > 0 && now < 12000 && tick(fd, x, now);
+    let ok: bool8 = fuel > 0 && now < 12000 && tick(fd, ctx, x, now);
     let ready: bool8 = ok && |admission|::ready(@x.task, now);
-    let installed: bool8 = ready && (|admission|::install(@mutable x.task, @mutable ctx.routes, 1, 1, now) in |admission|::Status::Installed);
-    match ok && !ready {
+    let v6: bool8 = x.candidate.local.version == 6;
+    let plan: |life|::Policy = |life|::Policy {
+        host: x.policy,
+        primary_mac: x.server.mac,
+        id: 1,
+        metric: 1,
+        ..
+    };
+    let installed: bool8 = ready && !v6 && (|admission|::install(@mutable x.task, @mutable ctx.routes, 1, 1, now) in |admission|::Status::Installed);
+    let started: bool8 = ready && v6 && (|life|::start(@mutable x.managed, @mutable ctx.routes, @mutable x.task, plan, now) in |life|::Status::Applied);
+    match ok && (!ready || started) && !x.refreshed {
         true -> blocks? |clock|::TimeHost::sleep(1),
         false -> {}
     };
     transition {
         installed -> x.task.proposal.link,
-        !ok || ready || fuel == 0 -> |f|::Link { .. },
+        ok && x.refreshed -> x.managed.current.link,
+        !ok || (ready && !started) || fuel == 0 -> |f|::Link { .. },
         _ -> blocks? acquire(fd, ctx, x, start, fuel - 1)
     }
 }
 
 machine tick(
     fd: i32,
+    ctx: @mutable |r|::Context,
     x: @mutable Setup,
     now: u64
 ) -> bool8
@@ -451,8 +468,19 @@ machine tick(
         },
         false -> false
     };
+    let managed: bool8 = x.managed.current.policy.id != 0;
+    let active: bool8 = !managed || (|slaac|::advance(ctx, @mutable x.managed, now) in |life|::Phase::Preferred);
     let eligible: bool8 = match {
+        !active -> false,
         !received -> true,
+        managed -> {
+            let old: |life|::Snapshot = x.managed.current;
+            let status: |life|::Status = |slaac|::receive(ctx, @mutable x.managed, @f, 11, now);
+            let next: |life|::Snapshot = x.managed.current;
+            x.refreshed = (status in |life|::Status::Applied) && next.on_link && next.valid_until > old.valid_until && next.primary_until > old.primary_until
+                && (|life|::phase(@x.managed, 24000) in |life|::Phase::Preferred);
+            !(status in |life|::Status::TableConflict)
+        },
         !(x.task.phase in |admission|::Phase::Idle) -> !|boot|::conflict(@mutable x.task, 11, @f),
         v6 -> {
             let p: |config|::Proposal = |boot|::advertise(@f, 11, x.server.mac, x.policy, now);
