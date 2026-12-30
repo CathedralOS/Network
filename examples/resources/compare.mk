@@ -13,18 +13,22 @@ export TAP_GUEST := resources
 export IP_VERSION NGINX_BIN DNSMASQ
 
 define measure
-	timeout 15 tshark -r "$$capture" -o tcp.relative_sequence_numbers:TRUE -Y tcp -Tfields \
-	    -e frame.time_relative -e tcp.srcport -e tcp.dstport -e tcp.seq -e tcp.ack -e tcp.len -e tcp.flags \
+	timeout 15 tshark -r "$$capture" -o tcp.relative_sequence_numbers:TRUE \
+	    -Y 'tcp || (eth.src == 52:54:00:12:34:56 && (udp.srcport == 68 || icmpv6.type == 133))' -Tfields \
+	    -e frame.time_relative -e tcp.srcport -e tcp.dstport -e tcp.seq -e tcp.ack -e tcp.len -e tcp.flags -e udp.srcport -e icmpv6.type \
 	    </dev/null >"$$packets"
 	awk -F '\t' '
 	    {now=int($$1*1000000+0.5)}
+	    ($$8==68 || $$9==133) && !acquired {acquired=1; start=now}
 	    $$2==41910 && $$7=="0x0002" && !asset_syn {asset_syn=now}
 	    $$2==41911 && $$7=="0x0002" && !page_syn {page_syn=now}
+	    $$2==18184 && $$3==41911 && $$7=="0x0012" && !syn_ack {syn_ack=now}
 	    $$2==18184 && $$3==41911 && $$6 && !page {
 	        page=now
 	        page_end=$$4+$$6
 	    }
 	    $$2==41911 && page && $$5>=page_end && !page_ack {page_ack=now}
+	    $$2==41910 && $$5>acknowledged {acknowledged=$$5}
 	    $$2==18184 && $$3==41910 && $$6 {
 	        end=$$4+$$6
 	        # Sample a new range after a pause. Retransmissions do not
@@ -33,6 +37,7 @@ define measure
 	        if (last && now-last>=250000 && end>high && !pending) {
 	            pending=now
 	            goal=end
+	            quiet=acknowledged>=high
 	        }
 	        if (end>high) high=end
 	        last=now
@@ -40,27 +45,32 @@ define measure
 	    $$2==41910 && pending && $$5>=goal {
 	        delay=now-pending
 	        idle_count++
+	        if (quiet) {
+	            quiet_count++
+	            if (delay>slowest) slowest=delay
+	        }
 	        if (delay>worst) worst=delay
 	        pending=0
 	    }
 	    $$2==41910 && ($$7=="0x0011" || $$7=="0x0019") && !fin {fin=now}
 	    $$2==41911 && ($$7=="0x0011" || $$7=="0x0019") && !page_fin {page_fin=now}
 	    END {
-	        if (!asset_syn || !page_syn || asset<asset_syn || page<page_syn || page_ack<page || !idle_count || pending || !fin || page_ack>=fin) exit 1
-	        printf "%d\t%d\t%d\t%d\t%d\t%s\n",page_ack-page,idle_count,worst+0,page_ack-page_syn,fin-asset_syn,page_fin ? page_fin-page_syn : "-"
+	        if (!acquired || start>=asset_syn || !asset_syn || !page_syn || asset<asset_syn || syn_ack<page_syn || page<syn_ack || page_ack<page || !idle_count || pending || !fin || page_ack>=fin) exit 1
+	        printf "%d\t%d\t%d\t%d\t%d\t%s\t%d\t%s\t%d\t%d\n",page_ack-page,idle_count,worst+0,page_ack-page_syn,fin-asset_syn,page_fin ? page_fin-page_syn : "-",
+	            quiet_count+0,quiet_count ? slowest+0 : "-",fin-start,syn_ack-page_syn
 	    }' "$$packets"
 endef
 
+export CAPTURE
 sample:
 	@export LC_ALL=C
 	mkdir -p build
-	for family in 4 6; do
-	    for mode in resources encoded; do
-	        capture="examples/resources/$$mode-$$family.pcap"
-	        packets="build/$$mode-$$family.times"
-	        printf '%s\t' "$$capture"
-	        $(measure)
-	    done
+	set -- examples/resources/{resources,encoded}-{4,6}.pcap
+	if test -n "$${CAPTURE:-}"; then set -- "$$CAPTURE"; fi
+	for capture; do
+	    packets="build/$$(basename -- "$$capture" .pcap).times"
+	    printf '%s\t' "$$capture"
+	    $(measure)
 	done
 
 # Both inputs must come from trusted guest builds for the selected family.
@@ -101,7 +111,7 @@ compare:
 	    tshark --version
 	    sha256sum "$$NETWORK/build/inspect/inspect" "$$NETWORK/examples/sharing/tap.mk" "$$NETWORK/examples/resources/"{peer,compare}.mk
 	} >"$$out/tools.txt"
-	printf 'round\tbuild\tmode\tcpu_us\telapsed_us\tmanifest_ack_us\tidle_samples\tmax_idle_ack_us\tmanifest_total_us\tasset_total_us\tpage_close_us\ttimers\tipc\tmax_ticks\tturns\toverlap\tasset_calls\tpage_calls\n' >"$$out/times.tsv"
+	printf 'round\tbuild\tmode\tcpu_us\telapsed_us\tmanifest_ack_us\tidle_samples\tmax_idle_ack_us\tmanifest_total_us\tasset_total_us\tpage_close_us\tquiet_samples\tmax_quiet_ack_us\tnetwork_total_us\tpage_syn_ack_us\ttimers\tipc\tmax_ticks\tturns\toverlap\tasset_calls\tpage_calls\n' >"$$out/times.tsv"
 	for ((round=1;round<=$(ROUNDS);round++)); do
 	    order='baseline candidate'
 	    if ((round%2==0)); then order='candidate baseline'; fi
