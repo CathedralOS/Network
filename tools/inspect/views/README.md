@@ -10,6 +10,7 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--fields` or `--filters` | `dispatch` skips opening a capture | [Packet field IDs](../../../analysis/packet/inspect.omg) or [filter catalog](catalog.omg) |
 | `--compare` | `compare` checks the second path | [Paired reads and differences](comparison.omg) |
 | `--decode` | `decode` checks the protocol and port | [Stream dispatch](events.omg) and [event adapters](events/README.md) |
+| `--latency` | `decode_options` requires HTTP or DNS | [Final response selection](events/latency.omg) and [observed percentile bounds](../../../analysis/statistics/latency.omg) |
 | `--metadata` or `--capture` | `scan` keeps the original record | [Annotations](annotations.omg) or [capture output](capture.omg) |
 | `--where` | `filtered` compiles the [expression](../../../analysis/query/display.omg) | [Flow context](selection.omg) and the [selected columns](../../../analysis/query/projection.omg) |
 | `--tsv tcp.payload` or another byte column | [Projection](../../../analysis/query/projection.omg) marks explicit byte export | [Captured ranges](../../../analysis/query/contains.omg) and [streamed hex cells](payloads.omg) |

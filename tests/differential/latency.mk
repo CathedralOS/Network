@@ -1,0 +1,36 @@
+# Compare exact bucket endpoints and nearest-rank bounds with TShark.
+.PHONY: latency
+compare: latency
+latency: http-events tcp-dns-events
+	ulimit -s 4096; timeout 10 $(INSPECT) $(D)/http-reuse.pcap --decode http 38080 --latency >$(D)/http-latency.jsonl
+	cut -f7 $(D)/http-events.reference | sed '/^$$/d' | sort | uniq -c | awk 'BEGIN{OFS="\t"} {print $$1,$$2,$$2}' >$(D)/http-latency.reference
+	jq -r 'select(.kind=="latency_bucket") | [.count,.low,.high] | @tsv' $(D)/http-latency.jsonl | diff -u $(D)/http-latency.reference -
+	jq -es 'length==4 and .[1].cumulative==4 and .[2].field=="http.time" and .[2].samples==4 and .[2].missing==0 and .[2].excluded==4 and .[2].p50.rank==2 and .[2].p50.high=="0.045339000" and .[2].p95.low=="0.046356000" and .[2].p99.high_packet==11 and .[3].selected==8' $(D)/http-latency.jsonl
+	ulimit -s 4096; timeout 10 $(INSPECT) $(D)/http-reuse.pcap --follow 17 --large --decode http --latency --where 'http.time>=0.046 && tcp.stream=1' | jq -es 'length==3 and .[1].samples==1 and .[1].p50.high_packet==27 and .[1].excluded==0'
+	timeout 10 $(INSPECT) $(D)/http-clock.pcap --decode http 38080 --latency --where http.response | jq -es '.[1].missing==1 and .[1].samples==1 and .[1].excluded==0'
+	awk -F '\t' 'BEGIN{OFS="\t"} $$6!="" {print $$1,$$6,$$6}' $(D)/tcp-dns-events.reference >$(D)/dns-latency.reference
+	ulimit -s 4096; for arguments in '--decode dns 53' '--follow 1 --large --decode dns'; do \
+	  timeout 10 $(INSPECT) $(TCP_DNS_INPUT) $$arguments --latency --where 'dns.tcp.status=ok' >$(D)/dns-latency.jsonl; \
+	  jq -r 'select(.kind=="latency_bucket") | [.low_packet,.low,.high] | @tsv' $(D)/dns-latency.jsonl | diff -u $(D)/dns-latency.reference -; \
+	  jq -es 'length==4 and .[2].samples==2 and .[2].missing==0 and .[2].excluded==2 and .[2].p50.low_packet==5 and .[2].p95.high_packet==6 and .[3].matched==2' $(D)/dns-latency.jsonl; \
+	done
+	timeout 10 $(INSPECT) $(D)/tcp-dns-gap.pcapng --decode dns 53 --latency | jq -es 'length==2 and .[0].samples==0 and .[0].missing==2 and .[0].excluded==0 and (.[0]|has("p50")|not) and .[1].gap==1'
+	timeout 10 $(INSPECT) $(D)/tcp-dns-bad.pcap --decode dns 53 --latency | jq -es 'length==2 and .[0].missing==2 and .[0].excluded==2 and .[1].ambiguous==1'
+	timeout 10 $(INSPECT) $(TCP_DNS_INPUT) --decode dns 53 --latency --where 'dns.time>9' | jq -es 'length==2 and .[0].samples==0 and .[0].missing==0 and .[0].excluded==0'
+	for arguments in '--decode dns 53 --latency --capacity 99' '--decode tls 443 --latency' '--decode http 80 --latency --tsv tcp.stream' '--follow 1 --large --decode mqtt --latency'; do \
+	  status=0; timeout 10 $(INSPECT) $(TCP_DNS_INPUT) $$arguments >$(D)/latency-errors 2>/dev/null || status=$$?; test $$status = 2 && test ! -s $(D)/latency-errors; \
+	done
+	# Repeat the object capture with 32 distinct durations in one bucket.
+	# The fixed-size histogram must bound the actual median and tail ranks.
+	perl -0777 -e 'my $$file=<>; print substr($$file,0,24); for my $$copy (0..15) {' \
+	  -e 'my $$offset=24; my $$packet=0; my $$request_us; while ($$offset<length $$file) {' \
+	  -e '++$$packet; my $$length=16+unpack("V",substr($$file,$$offset+8,4));' \
+	  -e 'my $$frame=substr($$file,$$offset,$$length); $$offset+=$$length;' \
+	  -e 'if ($$packet==4 || $$packet==8) { $$request_us=unpack("V",substr($$frame,4,4)) }' \
+	  -e 'if ($$packet==6 || $$packet==11) { my $$delay=10000+2*$$copy+($$packet==11); substr($$frame,4,4)=pack("V",$$request_us+$$delay) }' \
+	  -e 'print $$frame; }}' \
+	  $(HTTP_INPUT) >$(D)/http-dense.pcap
+	timeout 10 $(TSHARK) -n -r $(D)/http-dense.pcap -d tcp.port==38080,http -Y http.time -T fields -e http.time | sort >$(D)/http-dense.reference
+	test "$$(wc -l <$(D)/http-dense.reference)" = 32
+	ulimit -s 4096; timeout 10 $(INSPECT) $(D)/http-dense.pcap --decode http 38080 --latency --where 'http.response.code=200' >$(D)/http-dense.jsonl
+	jq -es --rawfile times $(D)/http-dense.reference '($$times|split("\n")) as $$sorted | length==3 and .[0].count==32 and .[0].low==$$sorted[0] and .[0].high==$$sorted[31] and .[1].p50.rank==16 and .[1].p95.rank==31 and .[1].p99.rank==32 and .[1].p99.low==$$sorted[31] and all(.[1] | .p50,.p95,.p99; .low<=$$sorted[.rank-1] and .high>=$$sorted[.rank-1])' $(D)/http-dense.jsonl

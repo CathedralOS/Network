@@ -153,6 +153,8 @@ or a backward clock leaves the duration absent. Zero is a valid delay.
 TSV and JSON preserve decimal precision, with JSON quoting the seconds.
 Use `--values http.time_ticks` to count raw tick differences. Include
 `frame.resolution` when exporting ticks from captures with several clocks.
+Use [`--latency`](statistics.md#response-latency) to compare final
+response times across flows and clock resolutions.
 
 ### Message lengths and limits
 

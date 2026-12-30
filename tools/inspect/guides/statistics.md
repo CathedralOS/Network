@@ -8,6 +8,7 @@ Choose the unit you want to count before applying a filter. Check each final sum
 - [Traffic intervals](#traffic-intervals)
 - [TCP and UDP endpoints](#tcp-and-udp-endpoints)
 - [DNS questions and response times](#dns-questions-and-response-times)
+- [Response latency](#response-latency)
 - [Field value counts](#field-value-counts)
 
 ## Capture statistics
@@ -119,6 +120,44 @@ Each interface retains up to 16 outstanding questions for 30 seconds.
 The capture retains up to 4096 observed DNS tuples. Further tuples emit
 `limit` with a zero first packet. This mode does not include IP fragment
 reassembly, TCP DNS or encrypted DNS transports.
+
+## Response latency
+
+Use `--latency` with `--decode http` or `--decode dns` to measure
+the elapsed time between request and final response completion.
+HTTP measures the entire transfer, including any response body.
+DNS here means length-prefixed messages over TCP. Filter before
+aggregation to isolate a service, flow or response class.
+
+```sh
+build/inspect/inspect tools/inspect/fixtures/objects.pcap --decode http 38080 --latency --where 'http.response.code=200'
+build/inspect/inspect tests/differential/tcp-dns.pcap --decode dns 53 --latency
+build/inspect/inspect tests/differential/tcp-dns.pcap --follow 1 --large --decode dns --latency --where 'dns.time>=1.5'
+```
+
+The first capture has two successful responses. Its p50 is 45.339 ms
+at packet 6. Its p95 and p99 are 46.356 ms at packet 11. The DNS
+example has replies after one and two seconds. The last command
+keeps only packet 6, the slower reply.
+
+- A `latency_bucket` row reports the observed `low` and `high` durations
+  as decimal seconds, their packet numbers, the count in that bucket
+  and the cumulative count. Rows are ordered from fastest to slowest.
+- The `latency_summary` gives `samples`, `missing` and `excluded`.
+  Missing responses lack a valid time measurement, for example after
+  a clock regression or ambiguous DNS pairing. Excluded rows are other
+  matching events such as requests or HTTP interim responses. The
+  ordinary protocol summary follows, including gaps and limits.
+- For each percentile, read `rank`, `low` and `high`. Equal bounds give
+  the exact answer. Otherwise the nearest-rank value lies in the
+  reported interval. Follow the two packet references to inspect the
+  evidence. The summary omits percentiles for no samples or saturation.
+
+The [histogram](../../../analysis/statistics/README.md#response-latency)
+uses fixed memory. It groups two significant digits per bucket,
+retains exact clock precision at both ends and separates zero from
+positive sub-femtosecond delays. Use `--tsv http.time` or
+`--tsv dns.time` to export individual samples.
 
 ## Field value counts
 
