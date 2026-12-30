@@ -1,0 +1,196 @@
+// A single synthetic byte stream from Omega to a Linux sink. Compare a
+// fixed 536-byte MSS with an opt-in route-derived MSS on the same TAP.
+use device.omg;
+use socket_link.omg as tap;
+use {network_sockets}/service.omg as api;
+use {network_sockets}/model.omg;
+use {network_sockets}/driver.omg;
+use {network_transport}/frame.omg;
+use {network_transport}/routed.omg as route;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/time/time_host.omg as clock;
+use {system}/console/console.omg;
+
+data Sender {
+    service: |model|::Service;
+    handle: |model|::Handle;
+    length: u64;
+    sent: u64;
+    received: u64;
+    shutdown: bool8;
+    block: [u8; 4096];
+    reply: [u8; 2];
+    maximum: u32;
+    checked: bool8;
+}
+
+public machine run(
+    fd: i32,
+    ipv6: bool8,
+    path: bool8,
+    sustained: bool8
+) -> i32
+    reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    |console|::Console::write_line("Exclusive TAP ready for path sizing");
+    blocks? |clock|::TimeHost::sleep(2000);
+    mutable sender: Sender;
+    sender.length = match sustained {
+        true -> 1048576,
+        false -> 4096
+    };
+    sender.maximum = match {
+        !path -> 524,
+        ipv6 -> 1428,
+        _ -> 1448
+    };
+    let ready: bool8 = setup(@mutable sender, ipv6, path);
+    let status: i32 = match ready {
+        true -> blocks? drive(fd, @mutable sender, |clock|::TimeHost::monotonic_ticks(), 500000),
+        false -> 10
+    };
+    match status == 0 {
+        true -> {
+            |console|::Console::write_line("Exact byte account, one close, zero active sockets");
+            blocks? |clock|::TimeHost::sleep(800);
+        },
+        false -> {}
+    };
+    status
+}
+
+machine setup(
+    sender: @mutable Sender,
+    ipv6: bool8,
+    path: bool8
+) -> bool8 {
+    pattern(@mutable sender.block, 0);
+    let policy: |model|::Policy = |model|::Policy { scope: 11, sockets: 1, send_bytes: 4096, expires: 30000 };
+    let binding: |route|::Binding = |route|::Binding {
+        link: |tap|::link(ipv6),
+        peer: |tap|::address(ipv6, 2),
+        local_port: 49163,
+        remote_port: 18183,
+        ..
+    };
+    let ready: bool8 = |tap|::install(@mutable sender.service.context, 1, ipv6) && (|api|::grant(@mutable sender.service, 1, policy, 0) in |model|::Status::OK);
+    sender.handle = |api|::open(@mutable sender.service, 1, |model|::Mode::Connect, binding, 0xfffff900, 0).handle;
+    ready && sender.handle.generation > 0 && |api|::enable_timestamps(@mutable sender.service, 1, sender.handle, 700, 0) && (!path || |api|::enable_path_mss(
+        @mutable sender.service,
+        1,
+        sender.handle,
+        0
+    ))
+
+    machine pattern(
+        block: @mutable [u8; 4096],
+        position: u64
+    )
+        requires position <= 4096
+        terminates by 4096 - position
+    {
+        match position < 4096 {
+            true -> {
+                block[position] = ((position % 113) + 1) as u8;
+            },
+            false -> {}
+        };
+        transition {
+            position < 4096 -> pattern(block, position + 1),
+            _ -> {}
+        }
+    }
+}
+
+machine drive(
+    fd: i32,
+    sender: @mutable Sender,
+    started: u64,
+    fuel: u64
+) -> i32
+    reaches |device|::TestInterface + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    let now: u64 = (|clock|::TimeHost::monotonic_ticks() -| started) / 1000000;
+    mutable packet: |frame|::Frame;
+    let valid: bool8 = |tap|::read(fd, @mutable packet);
+    let incoming: bool8 = packet.size > 0;
+    match incoming {
+        true -> {
+            _ = |driver|::input(@mutable sender.service, 11, @packet, now, 30000);
+        },
+        false -> {}
+    };
+    let ready: bool8 = valid && exchange(sender, now);
+    let event: |driver|::Event = |driver|::poll(@mutable sender.service, @mutable packet, now);
+    let sent: bool8 = packet.size > 0;
+    let status: i32 = match {
+        fuel == 0 || now >= 29500 -> 11,
+        !ready -> 12,
+        sent && (packet.size < 14 || packet.size > 1514 || event.scope != 11 || |device|::Tap::write(fd, @packet.bytes, packet.size) != (packet.size as i64)) ->
+            13,
+        !sent && !(event.status in |route|::Status::Idle) -> 14,
+        sender.service.closed == 1 -> finish(sender, now),
+        _ -> 1
+    };
+    match status == 1 && !sent && !incoming {
+        true -> blocks? |clock|::TimeHost::sleep(1),
+        false -> {}
+    };
+    transition {
+        status == 1 && fuel > 0 -> blocks? drive(fd, sender, started, fuel - 1),
+        _ -> status
+    }
+}
+
+machine exchange(
+    sender: @mutable Sender,
+    now: u64
+) -> bool8 {
+    let state: |model|::Ready = |api|::ready(@mutable sender.service, 1, sender.handle, now);
+    let slot_index: u64 = sender.handle.index;
+    let position: u64 = sender.sent % 4096;
+    let received: u64 = sender.received;
+    let valid: bool8 = match {
+        sender.shutdown -> (state.status in |model|::Status::OK) || (state.status in |model|::Status::Closed),
+        !(state.status in |model|::Status::OK) -> false,
+        state.writable && sender.sent < sender.length && slot_index < 8 -> {
+            sender.checked = sender.service.slots[slot_index].flow.connection.timestamps.negotiated && sender.service.slots[slot_index].flow.connection.outgoing.mss == sender.maximum;
+            let write: |model|::Result = |api|::write(@mutable sender.service, 1, sender.handle, @sender.block[position..], now);
+            sender.sent = sender.sent +| write.count;
+            sender.checked && write.count > 0 && sender.sent <= sender.length
+        },
+        state.available > 0 && received < 2 -> {
+            let read: |model|::Result = |api|::read(@mutable sender.service, 1, sender.handle, @mutable sender.reply[received..], now);
+            sender.received = received +| read.count;
+            read.count > 0 && sender.received <= 2
+        },
+        state.available > 0 -> false,
+        state.eof -> {
+            sender.shutdown = sender.sent == sender.length && sender.received == 2 && @sender.reply[..] == "ok" && |api|::shutdown(
+                @mutable sender.service,
+                1,
+                sender.handle,
+                now
+            );
+            sender.shutdown
+        },
+        _ -> true
+    };
+    valid
+}
+
+machine finish(
+    sender: @mutable Sender,
+    now: u64
+) -> i32 {
+    let account: |model|::Account = |api|::account(@mutable sender.service, 1, now);
+    let exact: bool8 = sender.shutdown && sender.checked && account.written == sender.length && account.read == 2;
+    transition exact && sender.service.failed == 0 && sender.service.active == 0 {
+        true -> 0,
+        false -> 15
+    }
+}

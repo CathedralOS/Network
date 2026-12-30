@@ -6,8 +6,11 @@ using two authorized listeners in one standalone service.
 See [the mixed socket lab](sockets.md) for one service driving concurrent
 IPv4 and IPv6 DNS and HTTP with four owner accounts.
 
-See [duplicate reports](dsack.md) for an Omega receiver. Omega
-reports a repeated echo to Linux and the peer counts the DSACK.
+See [TCP segment sizing](throughput.md) to compare 4 KiB and 1 MiB
+transfers with a fixed MSS and a route-derived MSS.
+
+See [duplicate reports](dsack.md) for a repeated Linux echo and the
+peer counter confirming it received Omega's DSACK.
 
 See [tail loss](tail.md) for a lost final segment, a lost probe
 and a Linux duplicate SACK after suppression of the original ACK.

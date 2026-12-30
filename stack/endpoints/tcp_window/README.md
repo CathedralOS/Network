@@ -48,9 +48,9 @@ applications can use Omega NetworkService for live TCP.
   32-bit sequence wrap. First observed data wins within gaps. Counters
   record matching and conflicting overlaps there. An out-of-order FIN
   waits for all earlier bytes.
-- SYN offers a 536-byte MSS. Each send respects a smaller negotiated MSS,
+- By default the SYN offers a 536-byte MSS. Each send respects a smaller negotiated MSS,
   the unscaled peer window and the congestion window. The congestion
-  window starts at four segments, grows by up to one segment per ACK in
+  window starts at up to four segments, grows by up to one segment per ACK in
   slow start and then by up to one segment per window. Three duplicate
   ACKs trigger one fast retransmission per unacknowledged frontier. A
   timeout reduces the congestion window to one segment.
@@ -77,6 +77,36 @@ applications can use Omega NetworkService for live TCP.
   multiple timeouts. Incoming segments over 4,096 payload bytes are
   rejected. No Internet deployment or hostile
   peer qualification is claimed.
+
+## Size segments to a verified path
+
+Use `enable_path_mss(connection, mtu)` only if the IP provider has
+already verified the MTU for this tuple. Configure once before the
+first SYN in either direction. The routed [stream](../../transport/)
+and [socket provider](../../sockets/#use-the-route-mtu-for-tcp) perform
+the route lookup themselves. The default cap remains 536 bytes.
+
+- Supply the complete IP MTU. Accept 68–1500 bytes for IPv4 or
+  1280–1500 for IPv6. Subtract 40 or 60 bytes for fixed headers. On
+  a 1500-byte path advertise MSS 1460 or 1440. Use the lower of the
+  local cap and the peer's MSS. A missing peer option defaults to
+  536 or 1220 respectively. Negotiated timestamps take another 12
+  bytes from the sender's budget.
+- Start with at most four segments through 1095 data bytes per
+  segment, or three for larger segments, capped by the 4096-byte
+  ring. Both rings keep their existing size.
+- Call `restrict_payload` before polling to lower the cap. Supply the
+  new budget after fixed IP and TCP headers, at least 28 bytes.
+  A decrease also limits SACK option space and further SYN offers.
+  A smaller effective sender MSS schedules repairs of outstanding
+  bytes. Each cumulative ACK through that flight can trigger another
+  repair. A larger value never raises the cap. The endpoint leaves
+  route selection and ICMP validation to the IP provider.
+
+The public `Segment.bytes` scratch array now holds 1480 bytes. Rebuild
+existing callers and always transmit or checksum exactly `size` bytes.
+See the [boundary tests](path_tests.omg) and
+[Linux measurements](../../../tests/tcp_linux/throughput.md).
 
 ## Report duplicate sequence ranges
 
@@ -298,12 +328,3 @@ writes 2, 4 and 5 reach smoltcp initially. Each duplicate ACK reports a
 single range. Retaining the nearest boundary lets the endpoint repair
 write 1 alone. The partial ACK identifies another gap, prompting repair
 of write 3. The listener receives `abcdefghij` before any timeout.
-
-A provider with a verified path limit can call `restrict_payload` before
-polling. Supply the byte budget after fixed IP and TCP headers. Values
-28–535 can lower the connection's 536-byte ceiling. This also limits
-SACK option space and subsequent SYN MSS offers. A decrease below the
-current sender MSS schedules smaller repairs of outstanding bytes.
-Each cumulative ACK through that flight can trigger another repair.
-Larger values never raise the cap. The endpoint itself does not validate
-ICMP messages or choose a route.
