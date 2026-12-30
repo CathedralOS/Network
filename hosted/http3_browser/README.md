@@ -139,9 +139,10 @@ delivery. Bound the wait in the callback itself. A blocked callback
 holds the connection until it returns.
 
 The [test build](../../tests/http3_browser/build.omg) uses a pure sink.
-When the sink needs application services, admit those services for
-the browser adapter, the QUIC driver and the HTTP decoder. Keep service
-selection with the trusted application.
+When the sink needs application services, admit them for the browser
+adapter. Its `drive` and `receive` callbacks own the handoff between
+providers. Direct imports for HTTP fields and QUIC request types can
+remain unprivileged.
 
 ## Content decoding
 
