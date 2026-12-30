@@ -80,6 +80,13 @@ limits TLS wire traffic to 512 KiB per direction. Host libraries have
 their own internal allocation limits. Partial writes preserve their
 remaining ciphertext. WouldBlock uses Omega readiness polling.
 
+## Compiler requirement
+
+Use an Omega release with the Linux poll and clock lowering fixes. The
+older f0013bcf compiler fails in the bundled Linux poll provider on
+this graph. Verification used an isolated replay of those compiler fixes.
+The package carries no compiler patches.
+
 ## Independent test
 
 Use `make -f tests/routed_https/Makefile` with IPv6 loopback, Unbound,
