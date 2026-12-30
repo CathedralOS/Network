@@ -103,17 +103,53 @@ eight streams sharing a single UDP source port, cookie replacement order,
 omitted credentials and rollback when a sibling returns invalid
 Brotli data.
 
+## Document and linked resources
+
+[document.load](document.omg) keeps the page connection open for one
+same-origin group. It uses the direct origin port, one granted local
+interface and one granted numeric peer. Use the ordinary `visit` and
+`resources` calls for independently authorized groups, alternative ports
+or resolver checks that must run again before each group.
+
+Pass a Session, credentials, partition, origin grant, CA, source, peer,
+timeout in milliseconds, one mutable document Resource, discovery state
+and a mutable slice of up to eight child Resources. Supply a
+[Discover implementation](../http3/dependent.omg) as the static callback.
+The callback runs only for a complete, decoded 200 response. It can use
+page memory to parse the document. It receives neither the socket nor
+the session. Validate the document type and fill each selected child's
+URL and byte limits. Return Ready with the count, including zero, or
+Cancel to stop. See the [example](../../tests/http3_browser/document.omg).
+
+Page metadata, including cookies and HSTS, takes effect before discovery.
+Before any child is submitted the browser rechecks all addresses and
+takes one cookie snapshot. The ordinary concurrent-group checks apply.
+An invalid entry stops the entire group. Redirects end the page call
+without discovery. The application must authorize each later hop afresh.
+One deadline covers both exchanges. Native calls, parsing and local
+decoding cannot be interrupted. A failed group never retries on a new
+connection. Check the aggregate result and each Resource before use.
+An accepted page can already have updated the profile when discovery
+or the group fails.
+
 ## Verification
 
 Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 21 socket bindings with
+host, Alt-Used, cookies and paths. It checks 29 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
 
+Use `make -f tests/http3_browser/Makefile streams` with nginx built
+with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)
+matches per-request access entries to HTTP/3 receive stream IDs and the
+parent QUIC connection. The page uses stream 0. The eight children use
+streams 4 through 32. A fresh page starts on another connection.
+Refused and empty selections, a cross-origin tail, a redirect, a 404
+response and a malformed coded page produce no child requests.
 
 The [coding cases](../../tests/http3_browser/content.omg) verify a
 64 KiB decoded gzip response with a 512-byte wire allowance, multi-window
