@@ -222,6 +222,45 @@ blocks, and writes zero padding. PCAPNG Simple Packet Blocks have no
 timestamp or independent captured length. Selecting one fails with exit
 5. Previously emitted bytes may already have reached stdout.
 
+## Mask addresses
+
+Use `--capture-masked` to compare flows without retaining the original
+IP address fields. The predicate sees the original traffic. For example,
+this keeps the five IPv6 packets in a mixed DNS and TCP trace.
+
+```sh
+build/inspect/inspect tests/differential/joins.pcap --capture-masked --where ipv6 >build/ipv6.pcap &&
+  tshark -n -r build/ipv6.pcap -T fields -e ipv6.src -e ipv6.dst -e tcp.srcport -e udp.srcport
+```
+
+Within one invocation, each selected IP endpoint receives an alias
+in first-seen order, source before destination. The same input address
+gets the same alias across both directions, all interfaces and sections.
+IPv4 uses the benchmarking range 198.18.0.0/15 and IPv6 the documentation
+prefix 2001:db8::/32. A collision with the address being replaced selects
+a different subnet. These are synthetic values. One alias could equal a
+different real address in the input. Separate exports use separate maps.
+
+The output follows [the fixed header rule](#keep-fixed-headers) with
+additional changes.
+
+- Packets without a complete fixed IP header retain zero packet bytes.
+- Ethernet source and destination, VLAN control fields and Linux cooked
+  header fields other than the protocol are zeroed.
+- IPv4 IDs and IPv6 flow labels are cleared. IPv4 checksums are recomputed
+  on complete 20-byte headers and cleared for omitted options. TCP and
+  UDP checksums are zero because the payload is gone. Expect truncated
+  or invalid dissections. Do not replay the result onto a network.
+- The [address table](../../../analysis/packet/mask.omg) holds 65,535 distinct IP
+  addresses across both families. Exhaustion or 64 unsuccessful probes
+  stops output with exit 4. Check the exit status before using a file.
+  A prior prefix can already have been written.
+
+**Review before sharing.** Timing, lengths, IP flags, traffic class, hop
+limits, ports, TCP sequence numbers and flags survive. Equality patterns
+can identify endpoints and arbitrary header bits can carry private data.
+The mapping is deterministic and provides no anonymity guarantee.
+
 ## Filtered capture output
 
 ```sh

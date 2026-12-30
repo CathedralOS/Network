@@ -1,0 +1,226 @@
+// Consistent, first-seen IP aliases within one export. Equality uses all
+// address bits. The table index is never used as a replacement address.
+use headers.omg;
+use link.omg;
+use {network_internet}/bytes.omg as be;
+use {network_internet}/checksum.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const SLOTS: u64 = 131071;
+public const CAPACITY: u32 = 65535;
+
+public data Entry [copy] {
+    upper: u64;
+    lower: u64;
+    version: u8;
+    ordinal: u32;
+}
+
+public data Table {
+    count: u32;
+    full: bool8;
+}
+
+machine alias_for(
+    table: @mutable Table,
+    slots: @mutable [Entry],
+    key: Entry
+) -> u32 {
+    let folded: u64 = key.upper ^ (key.lower *% 0x9e3779b97f4a7c15) ^ (key.version as u64);
+    let mixed: u64 = (folded ^ (folded >> 31)) *% 0xbf58476d1ce4e5b9;
+    // The default slot count is prime. For smaller caller-supplied
+    // tables, use unit steps so every slot in a short table is reachable.
+    let stride: u64 = match slots.length == SLOTS {
+        true -> 1 + ((mixed >> 32) % (SLOTS - 1)),
+        false -> 1
+    };
+    let ordinal: u32 = match slots.length > 0 && !table.full {
+        true -> lookup(table, slots, key, mixed % slots.length, stride, 64),
+        false -> 0
+    };
+    table.full = ordinal == 0;
+    ordinal
+}
+
+machine lookup(
+    table: @mutable Table,
+    slots: @mutable [Entry],
+    key: Entry,
+    slot_index: u64,
+    stride: u64,
+    remaining: u64
+) -> u32
+    terminates by remaining
+{
+    let entry: Entry = match slot_index < slots.length {
+        true -> slots[slot_index],
+        false -> Entry { .. }
+    };
+    let number: u32 = match {
+        entry.ordinal != 0 && key.upper == entry.upper && key.lower == entry.lower && key.version == entry.version -> entry.ordinal,
+        entry.ordinal == 0 && slot_index < slots.length && table.count < CAPACITY -> {
+            table.count = table.count + 1;
+            slots[slot_index] = key;
+            slots[slot_index].ordinal = table.count;
+            table.count
+        },
+        _ -> 0
+    };
+    transition {
+        number != 0 || entry.ordinal == 0 || remaining <= 1 || slots.length == 0 -> number,
+        _ -> lookup(table, slots, key, (slot_index +| stride) % slots.length, stride, remaining - 1)
+    }
+}
+
+machine ipv4(
+    table: @mutable Table,
+    slots: @mutable [Entry],
+    address: @mutable [u8]
+)
+    requires address.length == 4
+{
+    let original: u32 = |be|::dword(@address[..], 0);
+    let ordinal: u32 = alias_for(table, slots, Entry { lower: original as u64, version: 4,.. });
+    let replacement: u32 = 0xc6120000 | ordinal;
+    let masked: u32 = match replacement == original {
+        true -> replacement | 0x10000,
+        false -> replacement
+    };
+    |be|::put32(address, 0, masked);
+}
+
+machine ipv6(
+    table: @mutable Table,
+    slots: @mutable [Entry],
+    address: @mutable [u8]
+)
+    requires address.length == 16
+{
+    let upper: u64 = ((|be|::dword(@address[..], 0) as u64) << 32) | (|be|::dword(@address[..], 4) as u64);
+    let lower: u64 = ((|be|::dword(@address[..], 8) as u64) << 32) | (|be|::dword(@address[..], 12) as u64);
+    let ordinal: u32 = alias_for(table, slots, Entry { upper: upper, lower: lower, version: 6,.. });
+    let subnet: u32 = match upper == 0x20010db8ffff0000 && lower == (ordinal as u64) {
+        true -> 0xfffe0000,
+        false -> 0xffff0000
+    };
+    |be|::put32(address, 0, 0x20010db8);
+    |be|::put32(address, 4, subnet);
+    |be|::put32(address, 8, 0);
+    |be|::put32(address, 12, ordinal);
+}
+
+// Accept only complete IP headers. Other packets retain their record
+// coordinates with zero captured bytes. Fail the export on table exhaustion.
+public machine write(
+    table: @mutable Table,
+    slots: @mutable [Entry],
+    frame: @[u8],
+    link_type: u64,
+    output: @mutable [u8; 82]
+) -> u64 {
+    let outer: |link|::Link = |headers|::envelope(frame, link_type);
+    let start: u64 = outer.header;
+    let kept: u64 = |headers|::retained(frame, outer);
+    let ready: bool8 = !table.full && kept > start && kept <= 82 && start <= 22 && |slice|::copy_bytes_range(frame, @mutable output[..], 0, 0, kept);
+    let complete: bool8 = match ready && start <= 22 && start < kept && kept <= 82 {
+        true -> {
+            clear_link(output, link_type, start);
+            rewrite(table, slots, @mutable output[start..kept])
+        },
+        false -> false
+    };
+    transition {
+        !complete || table.full -> 0,
+        _ -> kept
+    }
+}
+
+machine clear_link(
+    output: @mutable [u8; 82],
+    link_type: u64,
+    start: u64
+) {
+    match {
+        link_type == 1 -> {
+            |be|::put48(@mutable output[..], 0, 0);
+            |be|::put48(@mutable output[..], 6, 0);
+            match start >= 18 {
+                true -> |be|::put(@mutable output[..], 14, 0),
+                false -> {}
+            };
+            match start == 22 {
+                true -> |be|::put(@mutable output[..], 18, 0),
+                false -> {}
+            };
+        },
+        link_type == 113 -> clear(output, 0, 14),
+        link_type == 276 -> clear(output, 2, 20),
+        _ -> {}
+    };
+}
+
+machine clear(
+    output: @mutable [u8; 82],
+    position: u64,
+    end: u64
+)
+    terminates by end -| position
+{
+    match position < end && position < 82 {
+        true -> {
+            output[position] = 0;
+        },
+        false -> {}
+    };
+    transition {
+        position >= end || position >= 82 -> {},
+        _ -> clear(output, position + 1, end)
+    }
+}
+
+machine rewrite(
+    table: @mutable Table,
+    slots: @mutable [Entry],
+    packet: @mutable [u8]
+) -> bool8 {
+    let length: u64 = packet.length;
+    let header: u64 = match {
+        packet.length >= 20 && packet[0] >> 4 == 4 -> {
+            ipv4(table, slots, @mutable packet[12..16]);
+            ipv4(table, slots, @mutable packet[16..20]);
+            |be|::put(packet, 4, 0);
+            |be|::put(packet, 10, 0);
+            match packet[0] == 0x45 {
+                true -> {
+                    let sum: u16 = |checksum|::sum(@packet[..20], 0);
+                    |be|::put(packet, 10, 0xffff - sum);
+                },
+                false -> {}
+            };
+            20
+        },
+        packet.length >= 40 && packet[0] >> 4 == 6 -> {
+            ipv6(table, slots, @mutable packet[8..24]);
+            ipv6(table, slots, @mutable packet[24..40]);
+            packet[1] = packet[1] & 0xf0;
+            |be|::put(packet, 2, 0);
+            40
+        },
+        _ -> 0
+    };
+    // Transport checksums cover the omitted payload. Do not retain them.
+    let valid: bool8 = match {
+        header == 0 -> false,
+        length == header -> true,
+        length == header +| 8 && header <= packet.length && packet.length - header >= 8 -> {
+            |be|::put(packet, header + 6, 0);
+            true
+        },
+        length == header +| 20 && header <= packet.length && packet.length - header >= 20 -> {
+            |be|::put(packet, header + 16, 0);
+            true
+        },
+        _ -> false
+    };
+    valid
+}

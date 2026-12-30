@@ -14,6 +14,13 @@ fixed header prefix, from zero through 82 bytes. It makes no claim about
 anonymity or checksum validity. See [capture output](../../tools/inspect/guides/captures.md#keep-fixed-headers)
 for the treatment of lengths, options and metadata.
 
+Use [mask.write](mask.omg) for a copy of the fixed headers with synthetic
+IP addresses and cleared link identifiers. Keep a zero-initialized Table
+and a matching zeroed array of SLOTS entries for the lifetime of one
+export. Only emit the returned prefix. A zero length is valid for a
+non-IP or short packet. Stop if `table.full` is set. The table contains
+the original addresses, so keep it private. See [what is still visible](../../tools/inspect/guides/captures.md#mask-addresses).
+
 Call `inspect(frame, link_type, original_length)` on one record. The returned
 Report owns up to 64 numeric fields and no references into the capture.
 Offsets start at the first byte of the frame. Add the capture record's offset
