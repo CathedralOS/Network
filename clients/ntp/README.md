@@ -6,6 +6,9 @@ no clocks. A successful sample describes the peer's claim. It has
 no authenticated UTC provenance and cannot establish certificate
 validity, lease freshness or a secure time of day.
 
+See the [Cathedral worker](../../examples/streams/sntp/) for an
+isolated exchange with chronyd and offline packet replay.
+
 ## One probe
 
 1. Supply a fresh, nonzero 64-bit token and an independent inclusive
