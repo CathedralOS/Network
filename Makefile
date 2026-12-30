@@ -8,6 +8,7 @@ PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations 
            analysis/tcp \
            clients/alt_svc clients/cache clients/cookies clients/cors clients/dhcp clients/dns \
            clients/eventsource clients/hsts clients/http clients/mqtt clients/racing clients/stun \
+           clients/websocket/http2 \
            core/internet \
            protocols/arp protocols/dhcp protocols/dns protocols/ethernet protocols/http \
            protocols/http2 protocols/icmp protocols/ipv4 protocols/ipv6 protocols/mqtt \

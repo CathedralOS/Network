@@ -1,0 +1,121 @@
+// Each HTTP/2 stream has separate continuation and Close state. A single
+// DATA envelope can complete several WebSocket frames and vice versa.
+use {network_http2}/frame.omg;
+use {network_websocket}/wire.omg as ws;
+use {network_websocket}/messages.omg;
+use {omega}/language/core/collections/slice.omg;
+use events.omg;
+use output.omg;
+use settings.omg;
+
+public data Tunnel {
+    opened: bool8;
+    closing: bool8;
+    ended: bool8;
+    receiver: |messages|::Stream;
+    wire: [u8; 4110];
+    used: u64;
+    message: [u8; 4096];
+}
+
+public machine send(
+    tunnel: @mutable Tunnel,
+    limits: @mutable |settings|::Limits,
+    stream: u64,
+    opcode: u8,
+    payload: @[u8],
+    mask: u32,
+    output: @mutable [u8]
+) -> |events|::Event {
+    let allowed: bool8 = opcode == |ws|::TEXT || opcode == |ws|::BINARY || opcode == |ws|::CLOSE;
+    let result: |events|::Event = match {
+        !allowed || !tunnel.opened || tunnel.closing || tunnel.receiver.closed || tunnel.ended -> |events|::Event { kind: |events|::Kind::Invalid, .. },
+        _ -> {
+            tunnel.closing = opcode == |ws|::CLOSE;
+            |output|::data_frame(limits, output, stream, opcode, payload, mask, false)
+        }
+    };
+    result
+}
+
+machine accept(
+    tunnel: @mutable Tunnel,
+    limits: @mutable |settings|::Limits,
+    stream: u64,
+    incoming: |messages|::Event,
+    mask: u32,
+    output: @mutable [u8]
+) -> |events|::Event {
+    let opcode: u8 = incoming.opcode;
+    let offset: u64 = incoming.message_offset;
+    let length: u64 = incoming.frame.length;
+    let payload: u64 = incoming.frame.offset;
+    let stop: u64 = incoming.frame.consumed;
+    let result: |events|::Event = match {
+        payload > stop || stop > 4110 || stop - payload != length -> |events|::Event { kind: |events|::Kind::Invalid, .. },
+        opcode == |ws|::PING -> |output|::data_frame(limits, output, stream, |ws|::PONG, @tunnel.wire[payload..stop], mask, false),
+        opcode == |ws|::PONG -> |events|::Event { kind: |events|::Kind::Progress, .. },
+        opcode == |ws|::CLOSE -> {
+            mutable answer: |events|::Event = match tunnel.closing {
+                true -> |output|::control(output, |frame|::DATA, stream, ""),
+                false -> |output|::data_frame(limits, output, stream, |ws|::CLOSE, @tunnel.wire[payload..stop], mask, true)
+            };
+            tunnel.closing = true;
+            match answer.kind == |events|::Kind::Progress {
+                true -> {
+                    answer.kind = |events|::Kind::Closed;
+                    answer.close_code = incoming.close_code;
+                },
+                false -> {}
+            };
+            answer
+        },
+        !|slice|::copy_bytes_range(@tunnel.wire[..], @mutable tunnel.message[..], payload, offset, length) -> |events|::Event { kind: |events|::Kind::Limit, .. },
+        !incoming.complete || tunnel.closing -> |events|::Event { kind: |events|::Kind::Progress, .. },
+        opcode == |ws|::TEXT -> |events|::Event { kind: |events|::Kind::Text, length: offset +| length, .. },
+        _ -> |events|::Event { kind: |events|::Kind::Binary, length: offset +| length, .. }
+    };
+    result
+}
+
+// Consumed is relative to unpadded DATA here. If a copy includes the
+// next frame, leave those bytes at the connection's current position.
+public machine receive(
+    tunnel: @mutable Tunnel,
+    limits: @mutable |settings|::Limits,
+    stream: u64,
+    bytes: @[u8],
+    mask: u32,
+    output: @mutable [u8]
+) -> |events|::Event {
+    let before: u64 = tunnel.used;
+    let room: u64 = 4110u64 -| before;
+    let copied: u64 = match bytes.length < room {
+        true -> bytes.length,
+        false -> room
+    };
+    let total: u64 = before +| copied;
+    let result: |events|::Event = match {
+        !tunnel.opened || tunnel.ended || copied == 0 || total > 4110 || !|slice|::copy_bytes_range(bytes, @mutable tunnel.wire[..], 0, before, copied) ->
+            |events|::Event { kind: |events|::Kind::Invalid, .. },
+        _ -> {
+            let incoming: |messages|::Event = |messages|::receive(@mutable tunnel.receiver, @tunnel.wire[..total], false);
+            let stop: u64 = incoming.frame.consumed;
+            match {
+                incoming.status == |ws|::LIMIT || incoming.frame.length > 4096 -> |events|::Event { kind: |events|::Kind::Limit, .. },
+                incoming.status == |ws|::SHORT && total < 4110 -> {
+                    tunnel.used = total;
+                    |events|::Event { kind: |events|::Kind::Progress, consumed: copied, .. }
+                },
+                incoming.status != |ws|::OK || stop <= before || stop > total -> |events|::Event { kind: |events|::Kind::Invalid, .. },
+                _ -> {
+                    tunnel.used = 0;
+                    mutable event: |events|::Event = accept(tunnel, limits, stream, incoming, mask, output);
+                    event.consumed = stop - before;
+                    event
+                }
+            }
+        }
+    };
+    result
+}
