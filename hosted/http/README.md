@@ -20,7 +20,7 @@ path, an I/O timeout in seconds (1–300) and a mutable body slice.
   grant does not restrict resolved IP ranges or protect against DNS rebinding.
 - An empty trust path selects system trust. An absolute PEM bundle replaces
   system trust for the call. No certificate exception callback is installed.
-  The host resolves names and connects directly. No proxy, cookie jar, client
+  The direct GET resolves names on the host. No proxy, cookie jar, client
   credentials or automatic redirects. Authorize each new origin separately.
 - Only OK permits reading the first `length` body bytes. Treat all data as
   untrusted. On failure discard the entire buffer, which may contain a partial
@@ -109,3 +109,50 @@ refuses cookies, validators and author fields. It cannot select any other
 method. This is a trusted transport primitive. The CORS client enforces
 the browser policy, origin derivation and independent OPTIONS permission.
 Never expose dispatch directly to web content.
+
+## Explicit HTTP CONNECT proxy
+
+Use `fetch.proxy_get` for one HTTPS GET through an explicitly selected
+HTTP proxy. The first four arguments are the independent proxy grant,
+requested proxy origin, independent target grant and requested HTTPS
+origin. Follow with the path, trust file, timeout and output buffer as
+for `get`. Both grants must match their corresponding origins byte for
+byte. Obtain them from trusted browser or service policy, never from
+page content. Grant the proxy authority to open that destination tunnel
+only if the caller permits disclosing the host and port to that proxy.
+
+Both origins must be in [canonical form](../../protocols/url), including
+a nondefault port and no path, credentials, query, fragment or trailing
+slash. Use an HTTP IPv4 or bracketed IPv6 literal for the proxy. This
+avoids implicit proxy-name resolution. Use the target's own HTTPS origin
+for the URL and target certificate check. The proxy is responsible for
+forwarding the CONNECT tunnel and resolving named destinations. Enforce
+any destination-address restrictions at the proxy or network boundary.
+
+The provider installs one explicit GSimpleProxyResolver with no bypass
+list and checks the selected resolver before sending. There is no PAC,
+ambient selection, direct retry, proxy authentication or automatic
+redirect. The CONNECT exchange itself is plaintext. Inside the tunnel,
+TLS authenticates the requested destination. REFUSED covers invalid or
+ungranted choices. UNAVAILABLE includes failure to create the resolver.
+Proxy refusals, transport errors and certificate failures can all surface
+as FAILED when no stream is returned. Expose body data only for OK.
+Direct, concurrent, CORS and navigation entry points remain direct.
+
+### Local verification
+
+Run `make -f tests/proxy/Makefile` with nginx, tinyproxy, OpenSSL 3,
+libsoup 3 and GIO. The optional `trace` target also requires strace.
+Use absolute `NGINX_BIN` and `TINYPROXY` overrides for other binary
+locations.
+
+The [fixture](../../tests/proxy/main.omg) permits tinyproxy on 127.0.0.1
+port 30660 and keeps 30664 absent. Loopback nginx serves the destination
+on 127.0.0.2 ports 30661–30663. A temporary CA signs one certificate for
+the target and one for the proxy IP. The second cannot authenticate the
+target. The test checks origin and proxy grants, malformed proxy choices,
+denied CONNECT ports, missing proxy, unknown CA, wrong identity,
+non-followed redirect and a tunneled GET. The logs agree on five CONNECT
+requests and exactly two authorized HTTP requests reaching the origin.
+The trace target checks that every client network connection, including
+one attempt to the absent proxy, went only to a selected proxy endpoint.
