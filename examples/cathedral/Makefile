@@ -9,17 +9,23 @@ NETWORK := $(CURDIR)
 SAMPLE := examples/cathedral
 PACKAGE := source/distribution/lab/network/Network/examples/cathedral
 
-.PHONY: check stage replay
-check:
-	@tmp=$$(mktemp -d)
-	trap 'rm -rf -- "$$tmp"' EXIT
-	git -C "$(CATHEDRAL)" archive HEAD -- source/platform/{contracts/{network,reference},drivers/virtio-net,libraries/{network,user-runtime},services/network} | tar -xC "$$tmp"
+MIGRATE ?= 1
+
+define stage_archive
 	git -C "$$tmp" init -q
-	git -C "$$tmp" add -f source
+	git -C "$$tmp" add -f .
 	tree=$$(git -C "$$tmp" write-tree)
 	snapshot=$$(git -C "$$tmp" -c user.name=Network -c user.email=stage@network.invalid -c commit.gpgsign=false commit-tree "$$tree" -m 'Disposable source archive')
 	git -C "$$tmp" update-ref --no-deref HEAD "$$snapshot"
 	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile stage APP="$$tmp"
+endef
+
+.PHONY: check stage replay smoke
+check:
+	@tmp=$$(mktemp -d)
+	trap 'rm -rf -- "$$tmp"' EXIT
+	git -C "$(CATHEDRAL)" archive HEAD -- source/platform/{contracts/{network,reference},drivers/virtio-net,libraries/{network,user-runtime},services/network} | tar -xC "$$tmp"
+	$(stage_archive)
 	timeout 180 "$(OMEGA)" --check --verify --target linux_x86_64 "$$tmp/$(PACKAGE)/build.omg" </dev/null
 
 stage:
@@ -50,13 +56,19 @@ stage:
 	    test "$$(realpath -- "$$path")" = "$$root/$$path"
 	    git show "HEAD:$$path" | cmp - "$$path"
 	done
-	sed -i -E 's/\<bool\>/bool8/g' "$${paths[@]}"
-	sed -i 's|{std}/calling.omg|{std}/calling/calling.omg|' \
-	    "$$runtime"/{kernel,arch/x86_64/calling,arch/aarch64/calling,arch/aarch64/kernel}.omg
-	sed -i 's/::FixedLayout</::Layout</g' "$$runtime/kernel.omg"
-	sed -i -E 's/Gate(Low|High|Extra)Fields::KernelIssued/Gate\1::KernelIssued/g' \
-	    "$$runtime"/{kernel,arch/aarch64/kernel}.omg
-	git apply "$$NETWORK/examples/cathedral/runtime.patch"
+	case "$(MIGRATE)" in
+	    1)
+	        sed -i -E 's/\<bool\>/bool8/g' "$${paths[@]}"
+	        sed -i 's|{std}/calling.omg|{std}/calling/calling.omg|' \
+	            "$$runtime"/{kernel,arch/x86_64/calling,arch/aarch64/calling,arch/aarch64/kernel}.omg
+	        sed -i 's/::FixedLayout</::Layout</g' "$$runtime/kernel.omg"
+	        sed -i -E 's/Gate(Low|High|Extra)Fields::KernelIssued/Gate\1::KernelIssued/g' \
+	            "$$runtime"/{kernel,arch/aarch64/kernel}.omg
+	        git apply "$$NETWORK/examples/cathedral/runtime.patch"
+	        ;;
+	    0) ;;
+	    *) echo 'Expected MIGRATE=0 or MIGRATE=1' >&2; exit 1 ;;
+	esac
 	for d in core/internet protocols/{ethernet,arp,ipv4,ipv6,icmp,udp,tcp,dhcp,ndp,dns,http} clients/{dhcp,dns} endpoints/tcp_window stack/{configuration,neighbor,pmtu,routing,transport,sockets} integrations/cathedral examples/cathedral; do
 	    mkdir -p "$$stage/$$d"
 	    cp "$$NETWORK/$$d/"*.omg "$$stage/$$d/"
@@ -85,3 +97,5 @@ replay:
 	{ printf 'NET-HTTP%.0s' {1..1023}; printf 'NET-HTTX'; } | cmp - build/guest-altered.body
 	timeout 10 "$$inspect" $(SAMPLE)/refused.pcap --where tcp </dev/null >build/guest-denied.jsonl
 	test ! -s build/guest-denied.jsonl
+
+include examples/cathedral/guest.mk
