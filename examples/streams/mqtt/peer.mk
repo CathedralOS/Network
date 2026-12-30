@@ -3,16 +3,24 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
 .DEFAULT_GOAL := replay
-.PHONY: verify replay
+.PHONY: verify replay replay-mdns
 NETWORK ?= $(CURDIR)
 APP := $(NETWORK)/examples/streams/mqtt
 include $(APP)/../capture.mk
+include $(APP)/local.mk
 
-define check_mqtt
+define inspect_mqtt
 	inspect="$(NETWORK)/build/inspect/inspect"
 	$(inspect_segments)
-	timeout 10 "$$inspect" "$$capture" --tsv frame.number --where 'udp && !(udp.port=67)' </dev/null >"$$summary.udp"
-	cmp <(cut -f1 "$$summary.dns") <(cut -f1 "$$summary.udp")
+	if test "$$mode" = direct; then
+	    timeout 10 "$$inspect" "$$capture" --tsv frame.number --where 'udp && !(udp.port=67)' </dev/null >"$$summary.udp"
+	    cmp <(cut -f1 "$$summary.dns") <(cut -f1 "$$summary.udp")
+	else
+	    $(check_mdns)
+	fi
+endef
+
+define check_mqtt
 	awk -v family="$$family" -f "$(APP)/windows.awk" "$$summary.dns" "$$summary" >"$$summary.frames"
 	read -r held zero active broker_fin guest_fin reset <"$$summary.frames"
 	timeout 10 "$$inspect" "$$capture" --decode mqtt5 1883 --tsv tcp.stream,mqtt.client,mqtt.msgtype,mqtt.msgid,mqtt.qos,mqtt.msg_length,mqtt.len </dev/null >"$$summary.mqtt"
@@ -69,18 +77,40 @@ define reject_changes
 endef
 
 replay:
-	@for family in 4 6; do
+	@mode=direct
+	for family in 4 6; do
 	    summary="build/guest-mqtt-$$family.tsv"
 	    capture="build/guest-mqtt-$$family.pcap"
 	    gzip -dc "$(APP)/exchange-$$family.pcap.gz" >"$$capture"
+	    $(inspect_mqtt)
 	    $(check_mqtt)
 	    $(reject_changes)
+	done
+
+replay-mdns:
+	@for family in 4 6; do
+	    for mode in approved alternate; do
+	        summary="build/guest-mdns-$$mode-$$family.tsv"
+	        capture="build/guest-mdns-$$mode-$$family.pcap"
+	        gzip -dc "$(APP)/$$mode-$$family.pcap.gz" >"$$capture"
+	        $(inspect_mqtt)
+	        if test "$$mode" = approved; then
+	            $(check_mqtt)
+	        fi
+	    done
 	done
 
 verify:
 	@family="$$IP_VERSION"
 	capture=streams.pcap
 	summary=streams/segments.tsv
+	mode=direct
+	if test "$${MDNS:-0}" = 1; then mode="$${MDNS_CASE:-approved}"; fi
+	$(inspect_mqtt)
+	if test "$$mode" != direct; then
+	    $(verify_mdns)
+	    if test "$$mode" = alternate; then exit 0; fi
+	fi
 	$(check_mqtt)
 	$(verify_segments)
 	# Compare every complete control. TShark groups controls that

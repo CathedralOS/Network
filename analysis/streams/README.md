@@ -512,12 +512,25 @@ length from the TCP payload extent and pass only captured payload bytes.
 | `Conflict`, `Unknown` | Record the observation and let the strict parser stop on the original overlap |
 
 The ring holds 4,096 bytes ending at the current expected sequence.
-Addressing by low sequence bits works across a 32-bit wrap. To accept
-an overlap the entire repeated prefix must fit and compare equal. A gap
-stays a gap. An older starting position gives `Unknown` even if a later
-part is still available. A changed byte, inconsistent FIN or extension
-past a known FIN gives `Conflict`. See [boundary tests](tests/recent.omg)
-and the [capture adapter](../../tools/inspect/views/events/retransmissions.omg).
+Addressing by low sequence bits works across a 32-bit wrap. The
+standalone `observe` reports `Unknown` for an earlier starting position.
+
+For larger retransmissions keep a single zeroed
+[`recent_segments.Store`](recent_segments.omg) per scan. Pass a
+one-element slice to `recent.observe_shared(window, stores, sender,
+segment, payload)`. Use one stable numeric key per TCP direction and
+never reuse that key with a new window. The store keeps the latest 32
+newly accepted payloads across all senders, each up to 65,535 bytes.
+A duplicate consumes no slot. A prefix with new data adds only the
+new suffix. Each slot uses absolute offsets in that sender's payload
+sequence to distinguish wraps.
+
+A repeated prefix can span multiple slots. Every byte must match.
+If an older part is missing and the visible part agrees, the result is
+`Unknown`. A changed byte in the visible tail still yields `Conflict`
+after an eviction. Inconsistent FINs and payload past a known FIN also
+fail. No history can fill a sequence gap. See the [boundary tests](tests/recent.omg)
+and [capture adapter](../../tools/inspect/views/events/retransmissions.omg).
 
 ## Streaming TLS dissection across flows
 

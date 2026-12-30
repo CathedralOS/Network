@@ -66,8 +66,10 @@ protocol clients inside a fresh namespace containing only loopback.
 The source is a sequence of decimal numbers from 1 to 400000, each
 followed by LF. nginx serves three coded copies on each connection.
 Compare the stored body to the compressor output, TShark's export to
-the generated source and the decoded body to TShark. A one-byte
-shortfall must exit 4 with empty stdout.
+the generated source and the decoded body to TShark. Repeat these
+checks using both `--follow 1 --large` and `--decode web PORT` with
+a request path predicate. A one-byte shortfall must exit 4 with empty
+stdout.
 
 A run with nginx 1.26.3, nghttp 1.64.0 and TShark 4.4.19 recorded
 176 HTTP/1.1 connection packets and 268 HTTP/2 connection packets.
@@ -76,6 +78,11 @@ matched the 2688895-byte source. Coded sizes were 853659 bytes for
 gzip, 841953 for deflate and 489798 for Brotli. The HTTP/2 responses
 spanned 118, 118 and 65 nonempty DATA parts respectively. Packet and
 part counts depend on scheduling.
+
+A separate replay of 274 recorded HTTP/2 packets included a 4,813-byte
+retransmission at packet 259. The shared history recognized all repeated
+bytes. The three HTTP/2 transfers completed in stream order 5, 1, 3
+and all three filtered decoded bodies matched TShark.
 
 ## Two layers
 

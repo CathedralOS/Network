@@ -32,31 +32,53 @@ check:
 	assemble repeated prefix prefix full
 	assemble partial prefix full
 	assemble conflicting prefix changed full
-	assemble unknown full full
+	assemble wide full full
+	cp "$$dir/full" "$$dir/bad-start"
+	printf Y | dd of="$$dir/bad-start" bs=1 seek=106 conv=notrunc status=none
+	assemble damaged full bad-start
 	# Original HTTP observations and payload lengths survive retransmission.
 	timeout 10 $(INSPECT) "$$src" --decode http 38080 >"$$dir/original.json"
 	completed() { jq -c 'select(."http.response"==1) | [."http.response.code",."http.body_length",."http.request_in"]' "$$1"; }
 	completed "$$dir/original.json" >"$$dir/reference"
 	test "$$(wc -l <"$$dir/reference")" = 2
-	for sample in repeated partial; do
+	for sample in repeated partial wide; do
 	    completed "$$dir/$$sample.json" | cmp - "$$dir/reference"
 	done
 	jq -se '.[-1] | .overlap==0 and .duplicate_segments==1 and .overlapping_prefixes==1 and .verified_repeat_bytes==512' "$$dir/repeated.json"
 	jq -se '.[-1] | .overlap==0 and .duplicate_segments==0 and .overlapping_prefixes==1 and .verified_repeat_bytes==256' "$$dir/partial.json"
 	jq -se '.[-1] | .overlap==1 and .conflicting_repeats==1 and .verified_repeat_bytes==0 and .responses==1' "$$dir/conflicting.json"
-	jq -se '.[-1] | .overlap==1 and .unverified_repeats==1 and .verified_repeat_bytes==0 and .responses==1' "$$dir/unknown.json"
-	for sample in repeated conflicting unknown; do
+	jq -se '.[-1] | .overlap==0 and .duplicate_segments==1 and .verified_repeat_bytes==8421' "$$dir/wide.json"
+	jq -se '.[-1] | .overlap==1 and .conflicting_repeats==1 and .verified_repeat_bytes==0 and .responses==1' "$$dir/damaged.json"
+	for sample in repeated conflicting wide damaged; do
 	    timeout 10 $(TSHARK) -n -2 -r "$$dir/$$sample" -Y tcp.analysis.retransmission -T fields -e frame.number | cmp - <(echo 11)
 	done
 	# Whole exchanges preserve the repeated capture records as they arrived.
 	timeout 10 $(INSPECT) "$$dir/repeated" --decode http 38080 --capture-exchanges --where 'http.body_length=8198' >"$$dir/export"
 	timeout 10 $(EDITCAP) -F pcap -r "$$dir/repeated" "$$dir/expected" 8 10-13
 	cmp "$$dir/expected" "$$dir/export"
-	for sample in conflicting unknown; do
+	for sample in conflicting damaged; do
 	    status=0
 	    timeout 10 $(INSPECT) "$$dir/$$sample" --decode http 38080 --capture-exchanges --where 'frame.number=8' >"$$dir/refused" 2>/dev/null || status=$$?
 	    test "$$status" = 10
 	    test ! -s "$$dir/refused"
+	done
+	# Exact coverage through two segments and the latest 4 KiB.
+	# A 31st unrelated payload evicts the first segment. A mismatch
+	# in the visible suffix must remain a conflict even after eviction.
+	for case_name in 30/none 30/old 31/none 31/tail 32/tail; do
+	    pressure=$${case_name%/*}
+	    damage=$${case_name#*/}
+	    input="$$dir/pressure-$$pressure-$$damage"
+	    LC_ALL=C awk -v pressure="$$pressure" -v damage="$$damage" -f tests/differential/stream-records.awk -f tests/differential/large-repeats.awk >"$$input"
+	    timeout 10 $(INSPECT) "$$input" --decode web 38080 --transfers >"$$input.json"
+	    if test "$$case_name" = 30/none; then
+	        jq -se '.[-1] | .transfers==1 and .overlap==0 and .overlapping_prefixes==1 and .verified_repeat_bytes==5041' "$$input.json"
+	        timeout 10 $(INSPECT) "$$input" --decode web 38080 --object --where 'flow.first=1' | cmp - <(printf '%8192s' '' | tr ' ' x)
+	    elif test "$$case_name" = 31/none; then
+	        jq -se '.[-1] | .transfers==0 and .overlap==1 and .unverified_repeats==1 and .verified_repeat_bytes==0' "$$input.json"
+	    else
+	        jq -se '.[-1] | .transfers==0 and .overlap==1 and .conflicting_repeats==1 and .verified_repeat_bytes==0' "$$input.json"
+	    fi
 	done
 	# Repeat one byte of a DNS length prefix and one complete TLS
 	# ClientHello record. Both profiles must keep the same events.

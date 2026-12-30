@@ -17,6 +17,12 @@ this package opens a socket or accesses a device.
 
 For concurrent users with separate budgets, see [the socket service](../sockets/).
 
+Raw datagram encoding uses a TTL or hop limit of 64 by default.
+`encode_with_ttl` and `encode6_with_hop_limit` accept an explicit
+nonzero value, as needed by [one-shot local DNS](../../examples/streams/mqtt/discovery.md).
+These frame writers do not change the routed socket policy. The provider
+must approve both endpoints and any link group before transmitting.
+
 ## A provider's event loop
 
 1. Own one `routed.Context` for a policy domain. Install approved

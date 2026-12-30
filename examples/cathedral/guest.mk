@@ -62,6 +62,10 @@ define check_peers
 	    export CHRONYD="$${CHRONYD:-chronyd}"
 	    for peer in "$$CHRONYD" ss tshark; do command -v "$$peer" >/dev/null; done
 	elif test "$(MQTT)" = 1; then
+	    if test "$(MDNS)" = 1; then
+	        export AVAHI="$${AVAHI:-avahi-daemon}"
+	        for tool in "$$AVAHI" chroot ldd; do command -v "$$tool" >/dev/null; done
+	    fi
 	    export MOSQUITTO="$${MOSQUITTO:-mosquitto}" MQTT_PUB="$${MQTT_PUB:-mosquitto_pub}" MQTT_SUB="$${MQTT_SUB:-mosquitto_sub}"
 	    for peer in "$$MOSQUITTO" "$$MQTT_PUB" "$$MQTT_SUB" ss tshark; do command -v "$$peer" >/dev/null; done
 	elif test "$(DATAGRAM)" = 1; then
@@ -114,7 +118,7 @@ package smoke tap:
 	        export SOCAT="$${SOCAT:-socat}"
 	        command -v "$$SOCAT" >/dev/null
 	    fi
-	    export SNTP="$(SNTP)" MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
+	    export SNTP="$(SNTP)" MDNS="$(MDNS)" MQTT="$(MQTT)" ORIGIN_TLS="$(ORIGIN_TLS)" REFUSALS="$(REFUSALS)" SERVICE="$(SERVICE)" ACCEPT="$(ACCEPT)" DATAGRAM="$(DATAGRAM)"
 	    export IP_VERSION="$(IP_VERSION)" RELOAD="$(RELOAD)" REDIRECTS="$(REDIRECTS)" RESET_ON_CLOSE="$(RESET_ON_CLOSE)" DNS_TCP="$(DNS_TCP)" DNS_TTL="$(DNS_TTL)" UPLOAD="$(UPLOAD)"
 	fi
 	if test "$@" != package; then
@@ -217,7 +221,12 @@ package smoke tap:
 	export DNSMASQ="$${DNSMASQ:-dnsmasq}" QEMU OVMF
 	cd "$$dir"
 	if test "$@" = tap; then
-	    make --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
+	    MDNS_CASE=approved make --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
+	    if test "$(MDNS)" = 1; then
+	        mkdir alternate
+	        cp -a esp alternate/
+	        MDNS_CASE=alternate make -C alternate --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
+	    fi
 	    exit 0
 	fi
 	for mode in "$${modes[@]}"; do
