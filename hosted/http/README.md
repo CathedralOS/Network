@@ -223,6 +223,13 @@ starts a fresh pool. No public value retains a live transport handle.
 A callback refusal yields CANCELLED. A deadline yields TOTAL_TIMEOUT.
 Transport failures stop the sequence. Earlier writes to state persist.
 
+When the caller chooses another group after seeing responses, use
+[browser.serve](../navigation/#request-more-pages-after-a-response).
+[rounds.serve](rounds.omg) keeps the same group alive across refills.
+The driver owns per-request policy, Admission checks a complete group
+and Next supplies data only between groups. All three are statically
+selected by the trusted application.
+
 For a document followed by a concurrent resource batch, use
 [document.load](../navigation/#discover-resources-while-the-page-connection-is-open).
 The underlying [dependent.load](dependent.omg) accepts trusted policy
