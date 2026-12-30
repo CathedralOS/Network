@@ -1,0 +1,220 @@
+use {network_dns}/rrset.omg as rr;
+use {network_dns_client}/resolver.omg;
+use {network_dns_client}/cache.omg;
+use {network_url}/target.omg as url;
+use {network_hosted_http}/fetch.omg;
+use {omega}/language/core/collections/slice.omg;
+use {system}/time/time_host.omg as clock;
+
+public const OK: u8 = 1;
+public const REFUSED: u8 = 2;
+public const TRANSPORT: u8 = 3;
+public const HTTP_STATUS: u8 = 4;
+public const MEDIA: u8 = 5;
+public const INVALID_REPLY: u8 = 6;
+public const TIMEOUT: u8 = 7;
+
+public data Result [copy] {
+    outcome: u8;
+    transport: u8;
+    http_status: u32;
+    version: u32;
+    attempts: u64;
+    answer: |rr|::Result;
+}
+
+data Body {
+    failed: u8;
+    bytes: [u8; 65535];
+}
+
+machine equal(
+    text: @[u8],
+    lower: @[u8],
+    i: u64
+) -> bool8
+    reaches none
+    requires i <= lower.length
+    terminates by lower.length - i
+{
+    transition {
+        text.length != lower.length -> false,
+        i >= lower.length || i >= text.length -> true,
+        text[i] == lower[i] || (text[i] >= 65 && text[i] <= 90 && text[i] + 32 == lower[i]) -> equal(text, lower, i + 1),
+        _ -> false
+    }
+}
+
+machine media(
+    h: @|fetch|::Block,
+    i: u64,
+    seen: bool8
+) -> bool8
+    reaches none
+    requires i <= 64
+    terminates by 64u64 - i
+{
+    let entry: |fetch|::Field = match i < 64 {
+        true -> h.fields[i],
+        false -> h.fields[0]
+    };
+    let start: u64 = entry.start;
+    let name_end: u64 = entry.name_end;
+    let value: u64 = entry.value_start;
+    let end: u64 = entry.end;
+    let valid: bool8 = start < name_end && name_end <= value && value <= end && end <= 16384;
+    let is_type: bool8 = valid && start <= name_end && name_end <= 16384 && equal(@h.bytes[start..name_end], "content-type", 0);
+    let matches: bool8 = is_type && value <= end && end <= 16384 && equal(@h.bytes[value..end], "application/dns-message", 0);
+    transition {
+        i >= h.count -> seen,
+        i >= 64 || !valid || (is_type && (!matches || seen)) -> false,
+        _ -> media(h, i + 1, seen || is_type)
+    }
+}
+
+Collect satisfies |fetch|::Consumer<Body> {
+    machine receive(
+        state: @mutable Body,
+        response: @|fetch|::Response,
+        headers: @|fetch|::Block,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        state.failed = match {
+            response.status != 200 -> HTTP_STATUS,
+            bytes.length == 0 && !media(headers, 0, false) -> MEDIA,
+            bytes.length > 0 && !|slice|::copy_bytes_range(bytes, @mutable state.bytes[..], 0, response.length, bytes.length) -> INVALID_REPLY,
+            _ -> 0
+        };
+        state.failed == 0
+    }
+}
+
+machine now(
+) -> u64 {
+    let t: u64 = |clock|::TimeHost::monotonic_ticks();
+    let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
+    transition rate > 0 {
+        true -> (t / rate) *| 1000 +| (((t % rate) *| 1000) / rate),
+        false -> 0xffffffffffffffff
+    }
+}
+
+// A fixed endpoint, one explicit grant and one overall deadline. Even
+// follow-up questions stay on the same authenticated HTTPS origin.
+public machine resolve(
+    grant: @[u8],
+    origin: @[u8],
+    ca: @[u8],
+    name: @[u8],
+    kind: u16,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable r: Result;
+    mutable t: |resolver|::Lookup;
+    mutable cache: |cache|::Cache;
+    let target: |url|::Target = |url|::prepare(origin);
+    let n: u64 = target.origin_length;
+    let allowed: bool8 = target.status == |url|::OK && target.tls && (target.host_kind == |url|::IPV4 || target.host_kind == |url|::IPV6) && n > 0
+        && n <= 267 && |slice|::bytes_equal(@target.origin[..n], origin) && |slice|::bytes_equal(grant, origin) && timeout_ms > 0 && timeout_ms <= 300000;
+    let start: u64 = now();
+    let deadline: u64 = start +| (timeout_ms as u64);
+    let policy: |resolver|::Policy = |resolver|::Policy { peer: 1, allow_tcp: false, attempts: 1, timeout: 301 };
+    let valid: bool8 = allowed && start < deadline && |resolver|::begin(@mutable t, @mutable cache, name, kind, policy, start / 1000);
+    r.outcome = match valid {
+        true -> blocks? ask(@mutable r, @mutable t, @mutable cache, origin, ca, deadline),
+        false -> REFUSED
+    };
+    match r.outcome == OK {
+        true -> {
+            // No reuse across calls. HTTP cache freshness and DNS TTL
+            // are different bounds and the profile maintains no HTTP cache.
+            r.answer = t.result;
+            r.answer.ttl = 0;
+        },
+        false -> {}
+    };
+    r
+}
+
+machine ask(
+    r: @mutable Result,
+    t: @mutable |resolver|::Lookup,
+    c: @mutable |cache|::Cache,
+    origin: @[u8],
+    ca: @[u8],
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    mutable question: [u8; 273];
+    let start: u64 = now();
+    let remaining: u64 = deadline -| start;
+    let attempt: u64 = r.attempts;
+    let n: u64 = match attempt < 9 && !t.tcp && remaining > 0 && remaining <= 300000 {
+        true -> |resolver|::prepare(t, @mutable question[..], attempt as u16, start / 1000),
+        false -> 0
+    };
+    let status: u8 = match {
+        remaining == 0 || remaining > 300000 -> TIMEOUT,
+        n == 0 || n > 273 -> INVALID_REPLY,
+        _ -> {
+            r.attempts = attempt +| 1;
+            blocks? exchange(r, t, c, origin, ca, deadline, remaining as u32, @question[..n])
+        }
+    };
+    transition {
+        status != OK -> status,
+        t.phase in |resolver|::Phase::Complete -> OK,
+        t.phase in |resolver|::Phase::Ready -> blocks? ask(r, t, c, origin, ca, deadline),
+        _ -> INVALID_REPLY
+    }
+}
+
+machine exchange(
+    r: @mutable Result,
+    t: @mutable |resolver|::Lookup,
+    c: @mutable |cache|::Cache,
+    origin: @[u8],
+    ca: @[u8],
+    deadline: u64,
+    ms: u32,
+    question: @[u8]
+) -> u8
+    blocks?
+    terminates?
+{
+    mutable body: Body;
+    let o: |fetch|::Transfer = |fetch|::Transfer {
+        method: |fetch|::POST,
+        media: |fetch|::DNS_MESSAGE,
+        header_ms: ms,
+        idle_ms: ms,
+        total_ms: ms,
+        max_encoded: 65535,
+        max_decoded: 65535
+    };
+    let response: |fetch|::Response = blocks? |fetch|::stream::<Body, Collect>(origin, |fetch|::POST, origin, "/dns-query", ca, @o, question, @mutable body);
+    r.transport = response.outcome;
+    r.http_status = response.status;
+    r.version = response.version;
+    let end: u64 = now();
+    let generation: u64 = t.generation;
+    let n: u64 = response.length;
+    let status: u8 = match {
+        end >= deadline || response.outcome == |fetch|::TOTAL_TIMEOUT -> TIMEOUT,
+        response.outcome == |fetch|::REFUSED -> REFUSED,
+        body.failed != 0 -> body.failed,
+        response.outcome != |fetch|::OK -> TRANSPORT,
+        n < 12 || n > 65535 -> INVALID_REPLY,
+        !|resolver|::sent(t, generation, end / 1000, true) -> INVALID_REPLY,
+        !|resolver|::receive(t, c, generation, 1, false, end / 1000, @body.bytes[..n]) -> INVALID_REPLY,
+        _ -> OK
+    };
+    status
+}
