@@ -101,6 +101,15 @@ BEGIN {
     early = tcp(0,1001,2001,24,substr(request,1,16))
     late = tcp(0,1017,2001,24,substr(request,17))
     reply = tcp(1,2001,1001+length(request),24,response)
+    if (scenario == "visible") {
+        part(6,0,5,early,24,16)
+        part(6,0,5,early,0,24)
+        part(6,0,4,late,0,24)
+        part(6,0,4,late,24,48)
+        part(6,1,6,reply,0,32)
+        part(6,1,6,reply,32,64)
+        exit
+    }
     part(6,0,1,tcp(0,1000,0,2,""),0,20)
     part(6,1,2,tcp(1,2000,1001,18,""),0,20)
     part(17,0,3,dns,16,32)

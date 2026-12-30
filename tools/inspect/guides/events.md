@@ -17,6 +17,7 @@ recover original segment order, repeated bytes or ACK-only packets.
 - [Save the completing packets](captures.md#save-packets-that-complete-matching-events)
 - [Count selected events over time](intervals.md#event-intervals)
 - [Inspect services in busy captures](#inspect-services-in-busy-captures)
+- [Start without a captured handshake](#start-without-a-captured-handshake)
 - [Decode out-of-order TCP traffic](reordering.md)
 - [Check recent retransmissions](#check-recent-retransmissions)
 - [Replay a complete flow](#replay-a-complete-flow)
@@ -73,6 +74,62 @@ for TSV. Check the exit code before trusting a partial result.
 
 The flow index grows with `N`. The [million-flow benchmark](../../../tests/benchmarks/capture/README.md#application-selection-at-scale)
 uses a 4 MiB stack and a pipe.
+
+## Start without a captured handshake
+
+A rotated capture may start with an existing TCP connection. By default,
+a sender without an observed SYN stops at the first payload. If the
+capture starts on a message boundary, try `--midstream` with one explicit
+`--decode` profile. **Treat each inferred start as uncertain.** Earlier
+bytes could have supplied framing, requests or connection state.
+
+After `make inspect`, prepare [recordings with the handshake removed](../../../tests/differential/midstream.mk)
+and compare them with TShark.
+
+```sh
+make -f tests/differential/Makefile midstream
+capture=build/differential/midstream/http
+build/inspect/inspect "$capture" --decode http 38080
+build/inspect/inspect "$capture" --decode http 38080 --midstream
+build/inspect/inspect "$capture" --decode http 38080 \
+  --tsv http.request.method,http.response.code,http.request_in \
+  --midstream --where 'http.response'
+```
+
+The default summary shows two `midstream` directions without messages.
+With explicit starts, the first response appears at packet 4. Its
+`midstream_start=4` identifies the first server payload. Its
+`midstream_peer_start=2` identifies the first client payload. Packet 2
+also completes the first visible GET. Pairing uses the visible exchange
+order. An earlier unseen request could change the association.
+
+| Profile | What the first visible bytes must support |
+| --- | --- |
+| `http` | A valid HTTP/1 request or a response to an observed request. An unpaired response stops that sender. |
+| `dns` | A TCP length prefix followed by a valid DNS message. Even a one-byte split prefix can start the sequence. |
+| `tls` | A complete record header and declared body. On an inferred direction, only envelope fields are available. Hello, certificate and clear alert interpretation stay disabled. |
+
+The parser starts at byte zero of the first fully captured, nonempty
+ACK segment without SYN or RST. Empty ACKs never supply an origin.
+A message can span segments. The parser never scans forward for a
+plausible start or restarts after a gap. A late segment preceding this
+start remains outside the verified history. [Reordering](reordering.md)
+can fill later gaps. Use the option order `--reassemble --midstream
+--reorder --decoders N --flows M --where EXPR` after the TSV field
+list, omitting any options you do not need.
+
+Only JSON and TSV event rows support this mode. It cannot drive
+object, capture or aggregate exports. TSV includes
+`packet`, `midstream_start`, `midstream_peer_start` and `reorder_source`
+before the selected fields. Blank cells and omitted JSON markers mean
+no inferred origin was used for that direction as of this event.
+An observed SYN in one direction says nothing about the other.
+`midstream_origins` counts candidate directions before filtering and
+`midstream_first` identifies the first candidate, even if validation
+later fails. `midstream` still counts directions refused by the strict
+TCP checks. Partial framing, unpaired responses, disputed bytes,
+truncation and gaps cause exit 9 even if every row was filtered out.
+Prior rows remain visible. Budget exhaustion takes precedence with exit 4.
 
 ## Check recent retransmissions
 

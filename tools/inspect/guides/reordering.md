@@ -3,9 +3,11 @@
 [Inspector](../README.md) · [Application queries](events.md) · [TCP evidence](tcp.md) · [Complete flow replay](events.md#replay-a-complete-flow)
 
 A one-pass application scan normally stops a sender at a sequence gap.
-Use `--reorder` to wait for the missing bytes instead. The scan still
-requires a captured SYN for each payload direction. It never treats an
-ACK, clock or parser guess as the missing data.
+Use `--reorder` to wait for the missing bytes instead. By default the
+scan requires a captured SYN for each payload direction. For a rotated
+capture, [explicit midstream decoding](events.md#start-without-a-captured-handshake)
+can begin at a visible HTTP/1, DNS or TLS boundary. Neither mode treats
+an ACK, clock or parser guess as the missing data.
 
 ## See a request arrive out of order
 

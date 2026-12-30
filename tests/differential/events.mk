@@ -21,6 +21,8 @@ tls-events:
 	  rc=0; timeout 10 $(INSPECT) $(TLS_INPUT) $$args >$(D)/event-bad 2>/dev/null || rc=$$?; test "$$rc" = 2 && test ! -s $(D)/event-bad || exit 1; \
 	done
 
+include tests/differential/midstream.mk
+
 .PHONY: reordered-payload
 compare: reordered-payload
 reordered-payload:
