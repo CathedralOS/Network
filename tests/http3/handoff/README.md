@@ -16,6 +16,17 @@ and a missing replacement address. Neither may open a socket. The trace
 target requires strace. It checks matching bind and close counts, a
 single destination port and no TCP connection.
 
+- `during` receives at least 65,536 bytes of stream 4 before starting
+  validation. Verify all 1,048,584 bytes, including an eight-byte tail
+  marker. Require both requests on the initial path, stream 4 data on
+  each path, a matching challenge response, reverse validation and
+  stream 4 FIN on the replacement. The client also tries zero and
+  capacity-sized thresholds before opening a socket.
+- `short` ends the response below the threshold. The client refuses to
+  switch and the independent server sees no second endpoint.
+- `silent` drops every probe during the longer download. The client
+  must exit during validation without a completed second result. Both
+  requests reached the original path exactly once.
 - `ok` verifies the entire 32,776-byte response on stream 4 while keeping
   the 18 bytes from stream 0. [The server log](peer.awk) must show two
   distinct client endpoints, the PATH_CHALLENGE and matching PATH_RESPONSE
@@ -26,6 +37,32 @@ single destination port and no TCP connection.
 - `limit` gives stream 4 just three bytes of output. The client must
   report the size failure after switching paths and preserve stream 0.
   Neither GET may be retried.
+
+## Observe queue pressure
+
+The original implementation tried to empty the old receive queue before
+reading the new path. In a traced IPv4 run the server filled all 64
+slots. The client returned LIMIT during validation. The probe now yields
+after 16 datagrams and takes up to 128 more queued packets without
+waiting after validation. An oversized datagram still returns LIMIT.
+
+On isolated Linux loopback with quiche 0.30.2 and ngtcp2, 12 alternating
+pairs per family compared the yielding loop with and without that final
+read. All 48 downloads matched. For stream 4 count transmitted STREAM
+bytes in the server log and subtract the largest offset plus length.
+This counts repeated stream bytes including HTTP/3 framing. Measure
+elapsed milliseconds from the first to last transmitted STREAM log
+entry. Run without strace for these observations.
+
+| Final read | Total repeated bytes IPv4 | Total repeated bytes IPv6 | Median duration, pooled | Maximum repeated bytes per run |
+| --- | ---: | ---: | ---: | ---: |
+| Skip | 2,194,070 | 644,836 | 52.5 ms | 311,031 |
+| Up to 128 datagrams | 1,319,034 | 826,315 | 40 ms | 339,259 |
+
+The final read preserves already delivered bytes in a busy receive
+queue. Scheduling affects loss and recovery. The IPv6 total and worst
+individual repeat count increased in this sample. These observations
+give no general speedup guarantee.
 
 ## Server disables active migration
 
@@ -46,5 +83,5 @@ LD_LIBRARY_PATH="$PWD/build/handoff/provider:$LD_LIBRARY_PATH" \
 
 The first request succeeds. The [client](../../../hosted/http3/handoff.omg)
 must refuse at Permission, before binding a new socket. The peer must log
-only the first path. With that peer enabled the two families and four
-scenarios account for fourteen binds and fourteen closes.
+only the first path. With that peer enabled the two families and seven
+scenarios account for 24 binds and 24 closes.

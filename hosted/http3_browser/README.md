@@ -140,6 +140,20 @@ concurrent API continues to multiplex independent requests on one
 connection. Only an OK group makes the bodies usable. Always check
 their media types and integrity metadata.
 
+## Private same-origin subresources
+
+Use the active direct page grant and pass its credential mode before
+the partition. Follow the shared [private cache rules](../navigation/#private-same-origin-subresources)
+for credential selection, slot invalidation and failure. The anonymous
+entries keep their existing restrictions.
+
+```omega
+let status: u8 = blocks? |cached|::resources_with_credentials(
+    @mutable session, |browser|::SAME_ORIGIN, partition, grant, ca,
+    source, peer, 5000, reload, @mutable sheets[..count]
+);
+```
+
 ## Binary transfers
 
 Use [transfer.transfer](transfer.omg) for a same-origin GET, POST or PUT
