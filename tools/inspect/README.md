@@ -789,6 +789,17 @@ roles, without asserting session success or delivery guarantees.
 The usual 4096 bytes and 32 units per direction apply. Check each
 application_end for missing, invalid, disputed or unsupported data.
 
+For a closed connection with full transport coverage, use the
+[complete MQTT profile](../../analysis/streams/README.md#complete-mqtt-311-records).
+
+```sh
+build/inspect/inspect tests/differential/mqtt.pcap --follow 1 --full --mqtt
+```
+
+The same numeric control fields and packet origins are available for
+up to 1 MiB per sender. Only a valid initial MQTT 3.1.1 CONNECT enables
+broker dissection. A 5.0 CONNECT leaves the server bytes unpaired.
+
 ## Complete HTTP and WebSocket streams
 
 ```sh

@@ -161,3 +161,13 @@ heuristic as the ordinary observer. Neither channel authenticates the
 peer. Check both per-direction statuses on exhaustion. An invalid frame
 in one WebSocket direction does not authorize skipping ahead in that
 direction or suppress valid evidence in the other.
+
+## Complete MQTT 3.1.1 records
+
+For MQTT use `records.next` with protocol MQTT and `client=true` for the
+client stream. Before walking the broker side, pass the fresh broker
+cursor and the observed client cursor to `records.bind_broker`. A valid
+3.1.1 CONNECT must be the first accepted client control packet. A missing,
+truncated, invalid or unsupported CONNECT leaves broker data `unpaired`.
+The broker direction must begin with CONNACK. Use each cursor only for
+its original role, protocol and complete input slice.

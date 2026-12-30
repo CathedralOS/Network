@@ -14,6 +14,10 @@ compare:
 	timeout 10 $(TSHARK) -n -r $(SRC)/mqtt.pcap -d tcp.port==19883,mqtt -Y mqtt -T json -e frame.number -e tcp.srcport -e tcp.len -e mqtt.msgtype -e mqtt.len -e mqtt.msgid -e mqtt.qos -e mqtt.msg -e mqtt.topic_len -e mqtt.clientid_len -e mqtt.sub.qos -e mqtt.suback.qos -e mqtt.conack.val >$(D)/mqtt-reference
 	timeout 10 $(INSPECT) $(SRC)/mqtt.pcap --follow 1 --mqtt >$(D)/mqtt-observed
 	jq -es --slurpfile packets $(D)/mqtt-reference -f $(SRC)/mqtt.jq $(D)/mqtt-observed
+	ulimit -s 6144 && timeout 10 $(INSPECT) $(SRC)/mqtt.pcap --follow 1 --full --mqtt >$(D)/mqtt-full
+	jq -es --slurpfile packets $(D)/mqtt-reference -f $(SRC)/mqtt.jq $(D)/mqtt-full
+	jq -c 'select(.kind=="mqtt")' $(D)/mqtt-observed | cmp - <(jq -c 'select(.kind=="mqtt")' $(D)/mqtt-full)
+	timeout 10 $(INSPECT) $(SRC)/closed-ws.pcap --follow 1 --full --mqtt | jq -es 'length==2 and .[0].items==0 and .[1].items==0 and .[1].status=="unpaired"'
 	timeout 10 $(INSPECT) tests/cathedral_http/exchange.pcap --follow 13 --object 1 | cmp - <(printf NET-HTTP)
 	timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --objects | cmp - tools/inspect/fixtures/objects.jsonl
 	@dir=$$(mktemp -d "$(D)/objects.XXXXXXXX"); \

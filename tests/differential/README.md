@@ -359,6 +359,9 @@ and lengths of names and message data with TShark. Require both TCP
 directions to finish cleanly. Split and reordered CONNECT, an incomplete
 control packet at FIN and a rejected MQTT 5 conversation are separate
 pure stream tests.
+The complete-direction profile must also match the TShark reference and
+produce identical control rows. A WebSocket exchange presented as MQTT
+must emit no control records and leave broker data unpaired.
 
 ## Complete exchanges
 
