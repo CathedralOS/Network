@@ -211,5 +211,6 @@ replay:
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/reload/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/gallery/redirects/peer.mk replay
 
 include examples/cathedral/guest.mk
