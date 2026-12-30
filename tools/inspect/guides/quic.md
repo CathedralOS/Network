@@ -224,7 +224,9 @@ a custom port. `--latency` samples only the first response. Use
 
 ## Scope and limits
 
-The capture scan tracks 4,096 conversations across the input. Each UDP
+The capture scan tracks 4,096 conversations by default. Increase the
+[flow and decoder limits](busy.md) for header reports and whole-flow
+export. The deferred `--attempts` list keeps its original limits. Each UDP
 flow can open eight attempts. A ninth disables further association on
 that flow. Each datagram can contain up to eight inspected long headers.
 Check the summary and exit code 4 for exhausted budgets. A short header

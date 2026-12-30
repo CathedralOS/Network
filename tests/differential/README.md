@@ -164,6 +164,15 @@ Conflicts and queue pressure must fail before any output. Mutate the
 last byte of a private capture during replay and verify the emitted
 prefix against the unchanged original.
 
+The [active decoder comparisons](active-decoders.mk) interleave
+4,097 HTTP requests before any replies. Check every packet number,
+stream, method, status code and response link against TShark. Join
+TShark's Host and URI to every reply by its original request packet
+and check the inspector's explicit linked text columns. Repeat
+with 65,536 connections using the [scale recipe](../../tools/inspect/guides/busy.md).
+A separate capture places the same peer recordings in different
+PCAPNG sections on both sides of the 4,096-decoder boundary.
+
 The [DNS exchange tests](dns-exchanges.mk) compare split, coalesced
 questions and reverse-order replies against editcap subsets. An
 [Unbound recording](dns-peer.pcap.gz) uses ID 0xb101 for every query.

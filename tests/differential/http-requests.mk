@@ -53,7 +53,7 @@ check:
 	# its FIN should not compete with the other 128 live connections.
 	timeout 10 $(INSPECT) "$$dir/closed" --decode http 38080 --where http.response.request_path | jq -es 'length==130 and .[-1].request_text_limits==0'
 	timeout 10 $(INSPECT) "$$dir/overflow" --decode http 38080 --where http.response | jq -es '.[-1].selected==130 and (.[-1]|has("request_text_limits")|not)'
-	# The 129th outstanding request cannot displace earlier ones. Once
+	# The 129th long request cannot displace earlier ones. Once
 	# responses arrive the 130th request can use a released slot.
 	for expression in 'http.response.request_path' 'http.response && !http.response.request_path'; do
 		status=0

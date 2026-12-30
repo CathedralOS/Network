@@ -30,6 +30,16 @@ claimed through provisional responses. A full slice refuses new entries
 without replacing a request. Releasing a slot resets lengths and identity
 but does not erase underlying bytes. Protect this memory as capture data.
 
+For many simultaneous connections, [request_links.omg](request_links.omg)
+offers the same operations on a caller-owned `Table`. Give each
+connection a stable owner number from 1 through 4,096. One entry per
+owner holds a combined Host and path up to 256 bytes. Additional or
+longer requests use 128 shared full-size slots. Use the same owner
+number, request ordinal and origin packet on recall. A missed lookup
+returns false and clears output lengths. Use `forget` to cancel a
+single HTTP/2 stream or `discard` to clear a connection. A full shared
+pool can still accept a short request for an owner with a free entry.
+
 The public direction names `a` and `b` in retained results and paired
 cursors match the inspector's `--raw-a` and `--raw-b`. A sends the
 first observed packet. B sends in the opposite direction. When a
@@ -589,6 +599,17 @@ newly accepted payloads across all senders, each up to 65,535 bytes.
 A duplicate consumes no slot. A prefix with new data adds only the
 new suffix. Each slot uses absolute offsets in that sender's payload
 sequence to distinguish wraps.
+
+For many short TCP conversations, use `recent.observe_prefix(prefix,
+window, stores, sender, segment, payload)` for every segment in a
+direction. Supply a zeroed `recent.Prefix` and a separate zeroed
+`recent.Window` for each sender. Keep them paired for the whole scan
+and use `prefix.order` as the current frontier. A short sender stores
+its first 256 contiguous bytes in the prefix. The first noncontiguous
+payload or a longer stream moves that prefix to the full ring before
+checking the segment. The shared store receives each accepted span
+once. Separate arrays let a hosted adapter defer touching full-window
+pages for short senders.
 
 A repeated prefix can span multiple slots. Every byte must match.
 If an older part is missing and the visible part agrees, the result is
