@@ -5,9 +5,49 @@ to the Linux [HTTPS provider](../http). A call performs at most one
 credential-free OPTIONS exchange and one GET. Both use the same authorized
 HTTPS URL, verified TLS and no automatic redirects.
 
+Start at [browser.omg](browser.omg). Choose the entry point by who
+owns the initiating origin and destination credentials.
+
+| Caller | Entry | First decision |
+| --- | --- | --- |
+| Active HTTPS page | `get_from` | Check a pinned peer and [the browser profile](../navigation/browser.omg) before any contact |
+| Trusted policy with a numeric peer | `get_to` | Validate the [destination](../http/pinning.omg) and an independent origin grant |
+| Trusted policy using system resolution | `get` | Use the system destination with an independent origin grant |
+
+All requests pass through the same [CORS plan](../../clients/cors/cors.omg).
+If required, `options` verifies a credential-free preflight before
+`exchange` sends a GET. Both requests use [dispatch_to](../http/fetch.omg)
+and the [buffered TLS session](../http/buffered.omg). The session releases
+its handles on every outcome. `publish` and `filter` apply response rules
+before copying any body bytes to application storage.
+
+## Anonymous reads from an active HTTPS page
+
+Call `get_from` with the browser, pinned destination, active partition,
+source origin grant, distinct destination origin grant, exact normalized
+path and query grant, OPTIONS permission, requested address, three
+request header values, CA path, timeout in seconds and output slice.
+See [the application](../../tests/cors/pinned.omg) and [build grants](../../tests/cors/build.omg).
+
+The trusted caller chooses the grants independently of page input.
+The profile checks partition, revocation, source origin and trust path.
+The requested URL uses browser IDNA and HSTS before the destination and
+path comparison. Plaintext requires a live upgrade. Profiles with added
+HTTP/3 roots are ineligible. Require a current numeric peer grant at
+the destination port. There is no DNS or proxy fallback.
+
+This entry always uses CORS with credentials omitted. It sends the active
+HTTPS Origin and never selects source cookies, including eligible Domain
+cookies for siblings on the same site. Neither response can update the
+source jar, HSTS rules or cached bodies. Use the active browser's
+[same-origin APIs](../navigation/) for same-origin requests.
+
 ## Privileged caller
 
 Pass `browser.get` the following trusted inputs in order.
+For `get_to`, add a leading Destination. A pinned destination uses the
+same explicit numeric endpoint for OPTIONS and GET. SNI, certificate
+checks and HTTP authority retain the requested DNS name.
 
 * The independent serialized HTTPS origin grant for GET and a separate
   boolean granting OPTIONS at that origin. Never derive either from
@@ -20,14 +60,15 @@ Pass `browser.get` the following trusted inputs in order.
   surrounding whitespace. These values are validated before any contact.
 * A caller-selected Cookie field value, limited to 4,096 printable ASCII
   bytes. Pass an empty slice when absent. A nonempty cookie requires a
-  credentialed plan. Apply cookie policy before the call. The caller
+  credentialed plan. Select cookies for the destination in its own
+  approved context before the call. Never forward source cookies. The caller
   owns cookie storage. This API does not process Set-Cookie effects.
 * A trusted absolute CA bundle path or an empty slice for the system
   trust store, a timeout in seconds from 1 to 300 and a mutable body slice.
 
-The authorized origin comparison is exact. The host controls name
-resolution and outbound connections. This API cannot enforce destination
-IP restrictions or a total wall-clock deadline. Apply independent
+The authorized origin comparison is exact. System resolution permits
+contact to addresses selected by the host. None of these calls enforces
+a total wall-clock deadline. Apply independent
 sandboxing and supervision when needed. Permissions include foreign
 code execution, reading trust material and the network services used
 by the HTTPS provider. Keep this interface out of untrusted script code.
@@ -53,10 +94,10 @@ credential forwarding is implicit.
 ## Local TLS evidence
 
 Run from the repository root with nginx, OpenSSL 3, glib-networking
-and libsoup 3 installed.
+libsoup 3, libidn2, libpsl and strace installed.
 
 ```sh
-make -f tests/cors/Makefile
+make -f tests/cors/Makefile trace
 make -f tests/https/Makefile
 ```
 
@@ -68,5 +109,9 @@ ordered request sequence, including no contact on five local refusals,
 no GET after rejected or redirected OPTIONS, and cookies only on
 authorized credentialed GETs. A successful credentialed preflight still
 requires Allow-Credentials on the actual response. The client also checks duplicate origin headers,
-exposure, redirects, body limits and opaque responses. The second target
-exercises existing HTTP/1.1, HTTP/2 and concurrent provider behavior.
+exposure, redirects, body limits and opaque responses. The [pinned log](../../tests/cors/pinned.txt)
+checks the names, exact authorized path and absence of source cookies on
+127.0.0.2 port 30571 over HTTP/2. A separate destination cookie appears
+only on the explicitly credentialed GET. The trace checks 26 connections
+and closes, including a certificate-name failure before OPTIONS. The
+second target exercises HTTP/1.1, HTTP/2 and concurrent provider behavior.

@@ -1,4 +1,8 @@
+// Use get_to for a caller-selected route. Authorize OPTIONS and the GET
+// independently. Never publish private bytes before the sharing check.
 use {network_hosted_http}/fetch.omg;
+use {network_hosted_http}/pinning.omg;
+use {network_navigation}/browser.omg as navigation;
 use {network_url}/target.omg as url;
 use {network_cors}/cors.omg;
 use {omega}/language/core/collections/slice.omg;
@@ -20,12 +24,64 @@ public data Result [copy] {
     field_length: u64;
 }
 
+// Active first-party profile. Even a sibling with an eligible Domain
+// cookie receives no source credentials. Never share this response's
+// Set-Cookie or HSTS fields with the source profile.
+public machine get_from(
+    app: @mutable |navigation|::Browser,
+    route: |pinning|::Destination,
+    partition: u64,
+    source_grant: @[u8],
+    destination_grant: @[u8],
+    path_grant: @[u8],
+    allow_options: bool8,
+    address: @[u8],
+    accept: @[u8],
+    language: @[u8],
+    requested_with: @[u8],
+    trust_file: @[u8],
+    seconds: u32,
+    out: @mutable [u8]
+) -> Result
+    blocks?
+{
+    let numeric: bool8 = match route {
+        |pinning|::Destination::Pinned { .. } -> |pinning|::allowed(route, destination_grant),
+        |pinning|::Destination::System -> false
+    };
+    let source: |url|::Target = |url|::prepare(source_grant);
+    let destination: |url|::Target = match numeric && seconds > 0 && seconds <= 300 {
+        true -> |navigation|::anonymous_target(app, partition, source_grant, destination_grant, path_grant, address, trust_file, seconds * 1000),
+        false -> |url|::Target { status: |url|::INVALID, .. }
+    };
+    let context: |cors|::Context = |cors|::Context { mode: |cors|::CORS, partition: partition, .. };
+    transition destination.status == |url|::OK {
+        true ->
+            blocks? get_to(
+                route,
+                destination_grant,
+                allow_options,
+                @source,
+                @destination,
+                @context,
+                accept,
+                language,
+                requested_with,
+                "",
+                trust_file,
+                seconds,
+                out
+            ),
+        false -> Result { outcome: REFUSED, .. }
+    }
+}
+
 machine set(
-    v: @mutable |fetch|::Value,
+    field: @mutable |fetch|::Value,
     input: @[u8]
 ) -> bool8 {
-    v.length = input.length;
-    |slice|::copy_bytes_range(input, @mutable v.bytes[..], 0, 0, input.length)
+    field.length = input.length;
+    |slice|::copy_bytes_range(input, @mutable field.bytes[..], 0, 0, input.length)
 }
 
 machine append(
@@ -49,8 +105,42 @@ public machine get(
     grant: @[u8],
     allow_options: bool8,
     source: @|url|::Target,
-    t: @|url|::Target,
-    c: @|cors|::Context,
+    destination: @|url|::Target,
+    context: @|cors|::Context,
+    accept: @[u8],
+    language: @[u8],
+    requested_with: @[u8],
+    cookie: @[u8],
+    trust_file: @[u8],
+    seconds: u32,
+    out: @mutable [u8]
+) -> Result
+    blocks?
+{
+    blocks? get_to(
+        |pinning|::Destination::System {},
+        grant,
+        allow_options,
+        source,
+        destination,
+        context,
+        accept,
+        language,
+        requested_with,
+        cookie,
+        trust_file,
+        seconds,
+        out
+    )
+}
+
+public machine get_to(
+    route: |pinning|::Destination,
+    grant: @[u8],
+    allow_options: bool8,
+    source: @|url|::Target,
+    destination: @|url|::Target,
+    context: @|cors|::Context,
     accept: @[u8],
     language: @[u8],
     requested_with: @[u8],
@@ -64,29 +154,44 @@ public machine get(
     mutable result: Result;
     mutable actual: |fetch|::Cross;
     mutable raw: [u8; 1024];
-    let ok: bool8 = set(@mutable actual.accept, accept) && set(@mutable actual.language, language) && set(@mutable actual.requested_with, requested_with)
-        && |fetch|::valid_cross(@actual, cookie, "");
-    let a: u64 = append(@mutable raw[..], 0, "Accept: ", accept);
-    let b: u64 = append(@mutable raw[..], a, "Accept-Language: ", language);
-    let n: u64 = append(@mutable raw[..], b, "X-Requested-With: ", requested_with);
+    let valid_headers: bool8 = set(@mutable actual.accept, accept) && set(@mutable actual.language, language) && set(
+        @mutable actual.requested_with,
+        requested_with
+    ) && |fetch|::valid_cross(@actual, cookie, "");
+    let accept_end: u64 = append(@mutable raw[..], 0, "Accept: ", accept);
+    let language_end: u64 = append(@mutable raw[..], accept_end, "Accept-Language: ", language);
+    let header_length: u64 = append(@mutable raw[..], language_end, "X-Requested-With: ", requested_with);
     result.outcome = match {
-        !ok || !t.tls || n > 1024 -> REFUSED,
+        !valid_headers || !|pinning|::allowed(route, grant) || !destination.tls || header_length > 1024 -> REFUSED,
         _ -> {
-            let p: |cors|::Plan = |cors|::plan(source, t, c, "GET", @raw[..n]);
-            let m: u64 = p.destination_length;
-            let q: u64 = p.path_length;
+            let plan: |cors|::Plan = |cors|::plan(source, destination, context, "GET", @raw[..header_length]);
+            let origin_length: u64 = plan.destination_length;
+            let path_length: u64 = plan.path_length;
             match {
-                p.action == |cors|::DENY || (p.action == |cors|::PREFLIGHT && !allow_options) -> REFUSED,
-                m > 267 || q > 4096 || !|slice|::bytes_equal(grant, @p.destination[..m]) || (!p.credentialed && cookie.length != 0) -> REFUSED,
+                plan.action == |cors|::DENY || (plan.action == |cors|::PREFLIGHT && !allow_options) -> REFUSED,
+                origin_length > 267 || path_length > 4096 || !|slice|::bytes_equal(grant, @plan.destination[..origin_length]) || (!plan.credentialed && cookie.length != 0) ->
+                    REFUSED,
                 _ -> {
-                    match p.send_origin {
+                    match plan.send_origin {
                         true -> {
-                            actual.origin = p.origin;
-                            actual.origin_length = p.origin_length;
+                            actual.origin = plan.origin;
+                            actual.origin_length = plan.origin_length;
                         },
                         false -> {}
                     };
-                    blocks? exchange(@p, @actual, grant, @p.destination[..m], @p.path[..q], cookie, trust_file, seconds, out, @mutable result)
+                    blocks? exchange(
+                        route,
+                        @plan,
+                        @actual,
+                        grant,
+                        @plan.destination[..origin_length],
+                        @plan.path[..path_length],
+                        cookie,
+                        trust_file,
+                        seconds,
+                        out,
+                        @mutable result
+                    )
                 }
             }
         }
@@ -95,7 +200,8 @@ public machine get(
 }
 
 machine options(
-    p: @|cors|::Plan,
+    route: |pinning|::Destination,
+    plan: @|cors|::Plan,
     grant: @[u8],
     origin: @[u8],
     path: @[u8],
@@ -104,16 +210,17 @@ machine options(
 ) -> bool8
     blocks?
 {
-    mutable pre: |fetch|::Cross;
+    mutable preflight: |fetch|::Cross;
     mutable fields: |fetch|::Fields;
     mutable discard: [u8; 16384];
-    pre.preflight = true;
-    pre.origin = p.origin;
-    pre.origin_length = p.origin_length;
-    let n: u64 = p.names.length;
-    let ok: bool8 = match n <= 2112 && set(@mutable pre.names, @p.names.bytes[..n]) {
+    preflight.preflight = true;
+    preflight.origin = plan.origin;
+    preflight.origin_length = plan.origin_length;
+    let names_length: u64 = plan.names.length;
+    let permitted: bool8 = match names_length <= 2112 && set(@mutable preflight.names, @plan.names.bytes[..names_length]) {
         true -> {
-            let r: |fetch|::Response = blocks? |fetch|::dispatch(
+            let response: |fetch|::Response = blocks? |fetch|::dispatch_to(
+                route,
                 grant,
                 origin,
                 path,
@@ -122,14 +229,14 @@ machine options(
                 "",
                 "",
                 false,
-                @pre,
+                @preflight,
                 @mutable fields,
                 @mutable discard[..]
             );
             let length: u64 = fields.response.length;
-            match r.outcome == |fetch|::OK && r.status <= 599 && length <= 8192 {
+            match response.outcome == |fetch|::OK && response.status <= 599 && length <= 8192 {
                 true -> {
-                    let permit: |cors|::Permit = |cors|::preflight(p, r.status as u16, @fields.response.bytes[..length], 0);
+                    let permit: |cors|::Permit = |cors|::preflight(plan, response.status as u16, @fields.response.bytes[..length], 0);
                     permit.allowed
                 },
                 false -> false
@@ -137,11 +244,12 @@ machine options(
         },
         false -> false
     };
-    ok
+    permitted
 }
 
 machine exchange(
-    p: @|cors|::Plan,
+    route: |pinning|::Destination,
+    plan: @|cors|::Plan,
     actual: @|fetch|::Cross,
     grant: @[u8],
     origin: @[u8],
@@ -154,8 +262,8 @@ machine exchange(
 ) -> u8
     blocks?
 {
-    let ready: bool8 = match p.action == |cors|::PREFLIGHT {
-        true -> blocks? options(p, grant, origin, path, trust_file, seconds),
+    let ready: bool8 = match plan.action == |cors|::PREFLIGHT {
+        true -> blocks? options(route, plan, grant, origin, path, trust_file, seconds),
         false -> true
     };
     mutable fields: |fetch|::Fields;
@@ -163,7 +271,8 @@ machine exchange(
     let code: u8 = match ready {
         false -> PREFLIGHT_FAILED,
         true -> {
-            let r: |fetch|::Response = blocks? |fetch|::dispatch(
+            let response: |fetch|::Response = blocks? |fetch|::dispatch_to(
+                route,
                 grant,
                 origin,
                 path,
@@ -176,14 +285,14 @@ machine exchange(
                 @mutable fields,
                 @mutable private_body[..]
             );
-            let n: u64 = fields.response.length;
+            let header_length: u64 = fields.response.length;
             match {
-                r.outcome == |fetch|::REFUSED -> REFUSED,
-                r.outcome == |fetch|::LIMIT -> LIMIT,
-                r.outcome != |fetch|::OK -> TRANSPORT_FAILED,
-                r.status >= 300 && r.status < 400 -> REDIRECT,
-                n > 8192 -> LIMIT,
-                _ -> publish(p, @r, @fields.response, @fields.response.bytes[..n], @private_body[..], out, result)
+                response.outcome == |fetch|::REFUSED -> REFUSED,
+                response.outcome == |fetch|::LIMIT -> LIMIT,
+                response.outcome != |fetch|::OK -> TRANSPORT_FAILED,
+                response.status >= 300 && response.status < 400 -> REDIRECT,
+                header_length > 8192 -> LIMIT,
+                _ -> publish(plan, @response, @fields.response, @fields.response.bytes[..header_length], @private_body[..], out, result)
             }
         }
     };
@@ -191,22 +300,22 @@ machine exchange(
 }
 
 machine publish(
-    p: @|cors|::Plan,
-    r: @|fetch|::Response,
+    plan: @|cors|::Plan,
+    response: @|fetch|::Response,
     fields: @|fetch|::Block,
-    b: @[u8],
+    section: @[u8],
     body: @[u8],
     out: @mutable [u8],
     result: @mutable Result
 ) -> u8 {
-    let verdict: u8 = |cors|::response(p, b);
+    let verdict: u8 = |cors|::response(plan, section);
     let code: u8 = match {
         verdict == |cors|::DENY -> SHARING_FAILED,
         verdict == |cors|::OPAQUE -> OPAQUE,
-        r.length > out.length || !filter(p, fields, b, result, 0) || !|slice|::copy_bytes_range(body, out, 0, 0, r.length) -> LIMIT,
+        response.length > out.length || !filter(plan, fields, section, result, 0) || !|slice|::copy_bytes_range(body, out, 0, 0, response.length) -> LIMIT,
         _ -> {
-            result.status = r.status;
-            result.length = r.length;
+            result.status = response.status;
+            result.length = response.length;
             OK
         }
     };
@@ -214,24 +323,24 @@ machine publish(
 }
 
 machine filter(
-    p: @|cors|::Plan,
+    plan: @|cors|::Plan,
     fields: @|fetch|::Block,
-    b: @[u8],
+    section: @[u8],
     result: @mutable Result,
-    i: u64
+    field_index: u64
 ) -> bool8
-    terminates by fields.count -| i
+    terminates by fields.count -| field_index
 {
-    let ok: bool8 = match {
-        i >= fields.count -> true,
-        i >= 64 -> false,
+    let copied: bool8 = match {
+        field_index >= fields.count -> true,
+        field_index >= 64 -> false,
         _ -> {
-            let f: |fetch|::Field = fields.fields[i];
-            let total: u64 = (f.end +| 2) -| f.start;
+            let field: |fetch|::Field = fields.fields[field_index];
+            let total: u64 = (field.end +| 2) -| field.start;
             match {
-                f.start >= f.name_end || f.name_end > b.length -> false,
-                !|cors|::exposed(p, b, @b[f.start..f.name_end]) -> true,
-                !|slice|::copy_bytes_range(b, @mutable result.fields[..], f.start, result.field_length, total) -> false,
+                field.start >= field.name_end || field.name_end > section.length -> false,
+                !|cors|::exposed(plan, section, @section[field.start..field.name_end]) -> true,
+                !|slice|::copy_bytes_range(section, @mutable result.fields[..], field.start, result.field_length, total) -> false,
                 _ -> {
                     result.field_length = result.field_length +| total;
                     true
@@ -240,8 +349,8 @@ machine filter(
         }
     };
     transition {
-        i >= fields.count -> true,
-        !ok -> false,
-        _ -> filter(p, fields, b, result, i + 1)
+        field_index >= fields.count -> true,
+        !copied -> false,
+        _ -> filter(plan, fields, section, result, field_index + 1)
     }
 }
