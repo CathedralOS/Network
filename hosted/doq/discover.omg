@@ -1,0 +1,161 @@
+// An HTTPS binding and a matching address can narrow existing grants.
+// Never select a new destination from an address hint or redirect.
+use {network_dns_client}/service.omg;
+use {network_dns_client}/resolver.omg;
+use {network_dns}/rrset.omg as rr;
+use {network_dns}/wire.omg as dns;
+use {network_racing}/race.omg;
+use {network_http3}/dns.omg as transport;
+use {omega}/language/core/collections/slice.omg;
+use resolve.omg;
+
+public data Result [copy] {
+    # 1 outcome: u8;
+    # 2 attempts: u64;
+    # 3 selection: |service|::Selection;
+    # 4 answer: |rr|::Result;
+    # 5 ttl: u32;
+}
+
+data State {
+    offer: |service|::Request;
+    asked: bool8;
+    selected: bool8;
+    selection: |service|::Selection;
+    address: |resolve|::State;
+}
+
+// A missing or incompatible service ends the exchange before disclosure
+// of the address question. Ignore hints even when they match the grant.
+Confirm satisfies |transport|::Questions<State> {
+    machine prepare(
+        state: @mutable State,
+        output: @mutable [u8],
+        now_ms: u64
+    ) -> u64 {
+        let size: u64 = match state.selected {
+            true -> |resolve|::question(@mutable state.address, output, now_ms),
+            false -> {
+                state.asked = true;
+                |service|::question(output, @state.offer)
+            }
+        };
+        size
+    }
+
+    machine accept(
+        state: @mutable State,
+        input: @mutable [u8],
+        now_ms: u64
+    ) -> |transport|::Next {
+        let next: |transport|::Next = match state.selected {
+            true -> |resolve|::response(@mutable state.address, input, now_ms),
+            false -> {
+                state.selection = |service|::check(input, @state.offer);
+                state.selected = state.selection.outcome == |service|::SELECTED && state.selection.ttl > 0;
+                match {
+                    state.selected -> |transport|::Next::Follow,
+                    state.selection.outcome == |service|::INVALID_REPLY -> |transport|::Next::Reject,
+                    _ -> |transport|::Next::Complete
+                }
+            }
+        };
+        next
+    }
+}
+
+machine includes(
+    answer: @|rr|::Result,
+    peer: @|race|::Candidate,
+    address_index: u64
+) -> bool8
+    terminates by 8u64 -| address_index
+{
+    let present: bool8 = address_index < 8 && address_index < answer.count;
+    let width: u64 = match peer.family == 4 {
+        true -> 4,
+        false -> 16
+    };
+    let selected: bool8 = present && address_index < 8 && answer.addresses[address_index].length == width && width <= 16 && |slice|::bytes_equal(
+        @answer.addresses[address_index].bytes[..width],
+        @peer.octets[..width]
+    );
+    transition {
+        !present || address_index >= 8 -> false,
+        selected -> true,
+        _ -> includes(answer, peer, address_index + 1)
+    }
+}
+
+// Resolve only the original host and port. Both the DNS route and the
+// origin endpoint are supplied independently by the trusted caller.
+public machine confirm(
+    grant: @[u8],
+    source: @[u8],
+    endpoint: |race|::Candidate,
+    server: @[u8],
+    ca: @[u8],
+    name: @[u8],
+    destination: |race|::Candidate,
+    timeout_ms: u32
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable result: Result;
+    mutable state: State;
+    let start: u64 = |resolve|::now();
+    let deadline: u64 = start +| (timeout_ms as u64);
+    let kind: u16 = match destination.family == 4 {
+        true -> |dns|::A,
+        false -> |dns|::AAAA
+    };
+    let width: u64 = match endpoint.family == 4 {
+        true -> 4,
+        false -> 16
+    };
+    state.offer = |service|::prepare(name, destination.port, name, destination.port, "h3");
+    mutable check: [u8; 273];
+    let policy: |resolver|::Policy = |resolver|::Policy {
+        peer: endpoint.grant,
+        allow_tcp: false,
+        attempts: 1,
+        timeout: 301
+    };
+    let ready: bool8 = timeout_ms > 0 && timeout_ms <= 300000 && |race|::valid(@endpoint) && endpoint.scope == 0 && |race|::valid(@destination)
+        && destination.scope == 0 && |service|::question(@mutable check[..], @state.offer) > 0 && |resolver|::begin(
+        @mutable state.address.lookup,
+        @mutable state.address.local,
+        name,
+        kind,
+        policy,
+        start / 1000
+    );
+    let status: u8 = match ready && width <= 16 {
+        false -> |resolve|::REFUSED,
+        true -> blocks? |transport|::exchange::<State,
+        Confirm>(@mutable state, grant, server, source, @endpoint.octets[..width], endpoint.port, ca, deadline)
+    };
+    result.attempts = state.address.lookup.used +| match state.asked {
+        true -> 1,
+        false -> 0
+    };
+    result.selection = state.selection;
+    result.answer = state.address.lookup.result;
+    let shorter: u32 = match state.selection.ttl < result.answer.ttl {
+        true -> state.selection.ttl,
+        false -> result.answer.ttl
+    };
+    let end: u64 = |resolve|::now();
+    let remaining: u64 = (shorter as u64) *| 1000 -| (end -| start);
+    result.outcome = match {
+        status != |resolve|::OK -> status,
+        end >= deadline -> |resolve|::TIMEOUT,
+        !state.selected || result.answer.status != |dns|::OK || remaining < 1000 || !includes(@result.answer, @destination, 0) -> |resolve|::REFUSED,
+        _ -> {
+            result.ttl = (remaining / 1000) as u32;
+            |resolve|::OK
+        }
+    };
+    result
+}
