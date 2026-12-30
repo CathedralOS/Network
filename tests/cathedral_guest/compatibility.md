@@ -80,3 +80,63 @@ Retest after the kernel, user runtime and harness share one supported
 Omega revision. Require an unmodified network-test boot and serial
 milestones before qualifying any live guest exercise. The physical
 firmware-return fixture stops before the kernel handoff.
+
+## Positive control on Cathedral 9594cd9f
+
+On [9594cd9f](https://github.com/CathedralOS/Cathedral/tree/9594cd9f30395574b0c4a4ab8cbbe67e22373b6e)
+the **unmodified firmware-arrival application** compiled, booted with
+QEMU 10.0.13 and returned the expected `EFI_NOT_READY`. Both Cathedral
+host harnesses passed their own self-tests. The same arrival check passed
+on 6419011d. Use the matching **release** build of Omega f4935e5f.
+Its development build panicked on integer subtraction during compilation
+of these fixtures. The release build required no compiler patch.
+
+Use the same disposable Linux setup as above, with user and network
+namespaces enabled. Set `QEMU`, `OVMF` and `LLVM_BIN` to absolute paths
+to qemu-system-x86_64, a combined x86-64 OVMF.fd and the LLVM 19 bin
+directory. Use an absolute `OMEGA_SRC`. Run from the Cathedral root.
+
+```bash
+set -eu
+git switch --detach 9594cd9f30395574b0c4a4ab8cbbe67e22373b6e
+git -C "$OMEGA_SRC" switch --detach f4935e5f8379a25ac85a0ce4865bb6d97e7358b9
+(cd "$OMEGA_SRC" && cargo build --release --locked -j2 -p omega)
+export OMEGA_BIN="$OMEGA_SRC/target/release/omega"
+export OMEGA_LIBRARY_ROOT="$OMEGA_SRC/source/library"
+timeout 600 "$OMEGA_BIN" build --target linux_x86_64 \
+    --build-dir build/host/boot-harness-cli tools/hosted/boot/harness-cli/build.omg </dev/null
+timeout 600 "$OMEGA_BIN" build --target linux_x86_64 \
+    --build-dir build/host/harness tools/boot/harness/build.omg </dev/null
+cli=build/host/boot-harness-cli/omega-program
+host=build/host/harness/omega-program
+timeout 60 "$cli" --self-test
+timeout 120 "$host" --self-test
+mkdir -p build/boot-harness
+timeout 600 unshare --user --map-root-user --net "$cli" --run \
+    "$PWD" "$OMEGA_BIN" arrival 30000 "$PWD/build/boot-harness/arrival" \
+    "$QEMU" "$OVMF" "$OMEGA_LIBRARY_ROOT" </dev/null
+grep -a 'failed to start Boot.*: Not Ready' build/boot-harness/arrival/serial.log
+```
+
+The harness stages a 2560-byte `esp/EFI/BOOT/BOOTX64.EFI`, records
+`qemu-command.json` in the arrival directory and checks OVMF's serial
+report of the EFI return value. The VM uses q35, Haswell, one CPU,
+256 MiB and no network. The return happens before ExitBootServices.
+This confirms that the compiler, firmware entry, QEMU and verifier work
+together. It exercises no guest NIC or userspace code.
+
+To reproduce the remaining blocker with the same environment, run the
+actual kernel and network checks below. Each currently exits 1.
+
+```bash
+timeout 180 unshare --user --map-root-user --net "$host" --boot \
+    "$PWD" "$OMEGA_BIN" linux_x86_64 network-test 60000 256 \
+    "$QEMU" "$OVMF" "$OMEGA_LIBRARY_ROOT" "$LLVM_BIN" </dev/null || echo "network-test exit=$?"
+timeout 300 "$OMEGA_BIN" --check --target linux_x86_64 \
+    source/distribution/lab/network/native/build.omg </dev/null || echo "lab exit=$?"
+```
+
+The network harness built its host tools, then `omega-kernel` failed
+at step 1 (`--emit-psi`) on missing `allocation_bump`, before QEMU.
+The lab check independently failed at the runtime's `{std}/calling.omg`
+import. The same two dependencies were missing on b74e4359.
