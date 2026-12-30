@@ -57,19 +57,28 @@ It needs no resolver.
 The same [CORS rules](browser.omg) and [request field limits](../../protocols/http/request_fields.omg)
 apply. The request uses a fresh direct connection for each method.
 There are no credentials, Alt-Svc routing, redirects or retries. The
-preflight and GET share the caller's time budget. Response bytes stay
-private until the sharing check succeeds. The worker requests identity
-coding and rejects other content codings. The destination cannot set
-cookies or HSTS in the initiating profile.
+preflight and GET share the caller's time budget. OPTIONS requests
+identity coding. A coded preflight cannot authorize a GET. The GET
+accepts identity, gzip, zlib-wrapped deflate or Brotli. Sharing is
+checked before decoding. Both the wire representation and decoded
+body stay private until the response is accepted. Each is limited to
+65,536 bytes. The caller can lower the decoded limit with a smaller
+output slice. Fields such as Content-Length retain the authenticated
+wire value. Use the result length for decoded bytes. The destination
+cannot set cookies or HSTS in the initiating profile.
 
-Run `make -f tests/cors/Makefile quic` with quiche and a QUIC-enabled
-nginx. The [client](../../tests/cors/quic.omg) visits a source that sets
+Run `make -f tests/cors/Makefile quic` with quiche, gzip, pigz,
+brotli and a QUIC-enabled nginx. The [client](../../tests/cors/quic.omg) visits a source that sets
 a Domain cookie and subdomain HSTS. A second numeric UDP destination
 uses IDNA, a non-default port and an escaped query. The [peer log](../../tests/cors/quic.txt)
 checks both authorities, method, Origin, author fields and cookie
 isolation. Refusals include a certificate-name mismatch, a changed
 trust file, revocation, duplicate response fields, redirects and
-denied preflights. Socket traces check all 14 bindings and closes.
+denied preflights. Exact-size decoded output, a compressed 65,537-byte
+body, and truncated, trailing and stacked encodings exercise the
+[shared decoder](../http/representation.omg). Direct typed requests
+also check method grants, family mismatch and invalid field lengths
+before contact. Socket traces check all 23 bindings and closes.
 
 ## Privileged caller
 

@@ -20,7 +20,9 @@ It checks the destination, preflight and sharing rules. The lower-level
 `fetch.anonymous` is a transport primitive for trusted adapters. It sends
 only GET or explicitly granted OPTIONS, a canonical HTTPS Origin,
 identity coding and fixed [request fields](../../protocols/http/request_fields.omg).
-Raw transport responses must remain private until sharing is authorized.
+`fetch.anonymous_coded_get` accepts only GET, negotiates gzip, deflate
+and Brotli, and returns encoded bytes. Keep raw transport responses
+private until sharing is authorized and decoding has succeeded.
 
 For HSTS, cookies, IDNA and Alt-Svc across navigations, start with
 [HTTP/3 browser navigation](../http3_browser/). It keeps browser state
