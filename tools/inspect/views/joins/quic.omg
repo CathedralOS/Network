@@ -4,16 +4,21 @@
 use views/events/quic.omg as headers;
 use views/events/quic_attempts.omg as attempts;
 use views/events/profile.omg;
+use {network_query}/projection.omg;
+use {network_query}/grouping.omg;
 use views/joins/report.omg as rows;
 use {network_joins}/connect.omg;
 use {network_packet}/inspect.omg as packet;
 use {network_pcap}/record.omg;
 use {network_query}/display.omg as query;
 use {network_quic_observe}/connection.omg;
+use {network_quic_observe}/flight.omg;
 use {network_quic}/wire.omg;
 
 public data Snapshot {
     opening: |record|::Record;
+    flight: |flight|::Flight;
+    group: |grouping|::Key;
     finding: |connect|::Finding;
 }
 
@@ -25,6 +30,8 @@ public data Flow {
 
 public data Workspace {
     port: u16;
+    latency: bool8;
+    columns: |projection|::Columns;
     tally: |profile|::Tally;
     flows: [Flow; 4096];
     rows: [|attempts|::Row; 32768];
@@ -106,6 +113,10 @@ machine walk(
         parsed.present -> {
             work.flows[flow_index].long_header = true;
             retain(work, history, context, report, frame, predicate, client, parsed);
+            match !work.latency && offset <= payload.length {
+                true -> record_flight(work, flow_index, client, parsed, @payload[offset..], declared > payload.length),
+                false -> {}
+            };
         },
         _ -> {}
     };
@@ -135,6 +146,12 @@ machine retain(
         selected && number < 32768 -> {
             let snapshot: @mutable Snapshot = @mutable work.dns[number];
             snapshot.opening = context.record;
+            match work.columns.count == 1 {
+                true -> {
+                    snapshot.group = |grouping|::read(@work.columns, context, report, report, false);
+                },
+                false -> {}
+            };
             snapshot.finding = |connect|::initial(@history.answers, origin.packet, context.record, report);
             let rejected: u64 = snapshot.finding.expired +| snapshot.finding.incomplete;
             history.selected = history.selected +| 1;
@@ -151,4 +168,67 @@ machine retain(
         },
         _ -> {}
     };
+}
+
+// Only the attempts sharing the observed identifiers can be disputed.
+// Independent connections often share a UDP tuple.
+machine record_flight(
+    work: @mutable Workspace,
+    flow_index: u64,
+    client: bool8,
+    parsed: |headers|::Parsed,
+    bytes: @[u8],
+    truncated: bool8
+)
+    requires flow_index < 4096
+{
+    let status: |connection|::Status = parsed.finding.status;
+    let number: u64 = parsed.finding.connection;
+    let packet: u64 = parsed.origin.packet;
+    match {
+        status == |connection|::Status::Linked && number < 32768 && work.rows[number].matches != 0 -> {
+            let retained: @mutable |flight|::Flight = @mutable work.dns[number].flight;
+            let limited: bool8 = retained.limited;
+            match truncated {
+                true -> |flight|::dispute(retained, packet),
+                false -> {}
+            };
+            |flight|::retain(retained, packet, client, parsed.header.kind);
+            match retained.limited && !limited {
+                true -> {
+                    work.tally.limits = work.tally.limits +| 1;
+                },
+                false -> {}
+            };
+        },
+        status == |connection|::Status::Conflict || status == |connection|::Status::Ambiguous -> {
+            let choices: |connection|::Candidates = |connection|::candidates(@work.flows[flow_index].history, client, parsed.header, bytes);
+            dispute(work, @choices, packet, 0);
+        },
+        _ -> {}
+    };
+}
+
+machine dispute(
+    work: @mutable Workspace,
+    choices: @|connection|::Candidates,
+    packet: u64,
+    candidate_index: u64
+)
+    terminates by |connection|::CAPACITY -| candidate_index
+{
+    match candidate_index < |connection|::CAPACITY && candidate_index < choices.count {
+        true -> {
+            let number: u64 = choices.numbers[candidate_index];
+            match number < 32768 && work.rows[number].matches != 0 {
+                true -> |flight|::dispute(@mutable work.dns[number].flight, packet),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        candidate_index >= |connection|::CAPACITY || candidate_index >= choices.count -> {},
+        _ -> dispute(work, choices, packet, candidate_index + 1)
+    }
 }

@@ -1,0 +1,236 @@
+// Two Linux connections share a private TAP. The Omega client starts
+// just before TSval wraps. The accepted child starts at zero.
+use device.omg;
+use socket_link.omg as tap;
+use {network_sockets}/service.omg as api;
+use {network_sockets}/model.omg;
+use {network_sockets}/driver.omg;
+use {network_transport}/frame.omg;
+use {network_transport}/routed.omg as route;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {system}/time/time_host.omg as clock;
+use {system}/console/console.omg;
+
+data Exchange {
+    handle: |model|::Handle;
+    owner: u64;
+    expected: [u8; 1313];
+    body: [u8; 1313];
+    received: u64;
+    sent: bool8;
+    shutdown: bool8;
+}
+
+data Lab {
+    service: |model|::Service;
+    listener: |model|::Handle;
+    active: Exchange;
+    passive: Exchange;
+    retries: u64;
+    announced: bool8;
+}
+
+public machine run(
+    fd: i32,
+    ipv6: bool8
+) -> i32
+    reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    |console|::Console::write_line("Exclusive TAP ready for timestamps");
+    blocks? |clock|::TimeHost::sleep(2000);
+    mutable lab: Lab;
+    let result: i32 = match setup(@mutable lab, ipv6) {
+        true -> blocks? drive(fd, @mutable lab, |clock|::TimeHost::monotonic_ticks(), 14000),
+        false -> 10
+    };
+    match result == 0 {
+        true -> {
+            |console|::Console::write_line("Two timestamp echoes of 1313 bytes each, one retry, two closes, zero active sockets");
+            blocks? |clock|::TimeHost::sleep(1200);
+        },
+        false -> {}
+    };
+    result
+}
+
+machine setup(
+    lab: @mutable Lab,
+    ipv6: bool8
+) -> bool8 {
+    let policy: |model|::Policy = |model|::Policy { scope: 11, sockets: 2, send_bytes: 1313, expires: 14000 };
+    let ready: bool8 = |tap|::install(@mutable lab.service.context, 1, ipv6) && (|api|::grant(@mutable lab.service, 1, policy, 0) in |model|::Status::OK)
+        && (|api|::grant(@mutable lab.service, 2, policy, 0) in |model|::Status::OK);
+    mutable binding: |route|::Binding = |route|::Binding {
+        link: |tap|::link(ipv6),
+        peer: |tap|::address(ipv6, 2),
+        local_port: 49162,
+        ..
+    };
+    lab.listener = |api|::listen(@mutable lab.service, 2, binding, 1, 4000, 0).handle;
+    binding.local_port = 49161;
+    binding.remote_port = 18181;
+    lab.active.handle = |api|::open(@mutable lab.service, 1, |model|::Mode::Connect, binding, 0xfffffff0, 0).handle;
+    lab.active.owner = 1;
+    lab.active.expected[0] = 1;
+    lab.active.expected[524] = 2;
+    lab.active.expected[1048] = 3;
+    lab.active.expected[1312] = 4;
+    lab.passive.owner = 2;
+    lab.passive.expected[0] = 5;
+    lab.passive.expected[1312] = 6;
+    ready && lab.listener.generation > 0 && |api|::enable_timestamps(@mutable lab.service, 1, lab.active.handle, 0xffffffff, 0)
+}
+
+machine drive(
+    fd: i32,
+    lab: @mutable Lab,
+    start: u64,
+    steps: u64
+) -> i32
+    reaches |device|::TestInterface + |io|::StandardOutput + |clock|::TimeHost
+    blocks?
+    terminates?
+{
+    let now: u64 = (|clock|::TimeHost::monotonic_ticks() -| start) / 1000000;
+    let result: i32 = match {
+        steps == 0 || now >= 13000 -> 11,
+        !input(fd, lab, now) -> 12,
+        !claim(lab, now) -> 13,
+        !exchange(@mutable lab.service, @mutable lab.active, now) -> 14,
+        lab.passive.handle.generation != 0 && !exchange(@mutable lab.service, @mutable lab.passive, now) -> 15,
+        !output(fd, lab, now) -> 16,
+        lab.service.closed == 2 -> finish(lab, now),
+        _ -> 1
+    };
+    match result == 1 {
+        true -> blocks? |clock|::TimeHost::sleep(1),
+        false -> {}
+    };
+    transition {
+        result != 1 || steps == 0 -> result,
+        _ -> blocks? drive(fd, lab, start, steps - 1)
+    }
+}
+
+machine input(
+    fd: i32,
+    lab: @mutable Lab,
+    now: u64
+) -> bool8
+    reaches |device|::TestInterface + |io|::StandardOutput
+{
+    mutable frame: |frame|::Frame;
+    let good: bool8 = |tap|::read(fd, @mutable frame);
+    let opening: |model|::Opening = |model|::Opening { sequence: 700, timestamps: true, first_timestamp: 0 };
+    let ok: bool8 = match frame.size > 0 {
+        false -> true,
+        true -> {
+            let event: |driver|::Event = |driver|::input_with_opening(@mutable lab.service, 11, @frame, opening, now, 30000);
+            match !lab.announced && (event.status in |route|::Status::Confirmed) {
+                true -> {
+                    lab.announced = true;
+                    |console|::Console::write_line("Linux may connect to the timestamp listener");
+                },
+                false -> {}
+            };
+            !(event.status in |route|::Status::Reset) && !(event.status in |route|::Status::Full)
+        }
+    };
+    good && ok
+}
+
+machine claim(
+    lab: @mutable Lab,
+    now: u64
+) -> bool8 {
+    let ok: bool8 = match lab.passive.handle.generation == 0 {
+        false -> true,
+        true -> {
+            let accepted: |model|::Accepted = |api|::accept(@mutable lab.service, 2, lab.listener, now);
+            match accepted.status {
+                |model|::Status::WouldBlock -> true,
+                |model|::Status::OK -> {
+                    lab.passive.handle = accepted.handle;
+                    accepted.binding.remote_port == 18182 && |api|::cancel(@mutable lab.service, 2, lab.listener)
+                },
+                _ -> false
+            }
+        }
+    };
+    ok
+}
+
+machine output(
+    fd: i32,
+    lab: @mutable Lab,
+    now: u64
+) -> bool8
+    reaches |device|::TestInterface
+{
+    mutable frame: |frame|::Frame;
+    let event: |driver|::Event = |driver|::poll(@mutable lab.service, @mutable frame, now);
+    match event.retry && event.handle.generation == lab.active.handle.generation {
+        true -> {
+            lab.retries = lab.retries +| 1;
+        },
+        false -> {}
+    };
+    (frame.size == 0 && (event.status in |route|::Status::Idle)) || (frame.size >= 14 && frame.size <= 1514 && event.scope == 11 && |device|::Tap::write(
+        fd,
+        @frame.bytes,
+        frame.size
+    ) == (frame.size as i64))
+}
+
+machine exchange(
+    service: @mutable |model|::Service,
+    flow: @mutable Exchange,
+    now: u64
+) -> bool8 {
+    let state: |model|::Ready = |api|::ready(service, flow.owner, flow.handle, now);
+    let offset: u64 = flow.received;
+    let slot_index: u64 = flow.handle.index;
+    let send: bool8 = !flow.sent && (flow.owner == 1 || offset == 1313) && state.writable;
+    let ok: bool8 = match {
+        flow.shutdown -> (state.status in |model|::Status::Closed) || (state.status in |model|::Status::OK),
+        !(state.status in |model|::Status::OK) -> false,
+        send && slot_index < 8 -> {
+            let negotiated: bool8 = service.slots[slot_index].flow.connection.timestamps.negotiated;
+            flow.sent = match {
+                !negotiated -> false,
+                flow.owner == 1 -> |api|::write(service, flow.owner, flow.handle, @flow.expected[..], now).count == 1313,
+                @flow.expected[..] == @flow.body[..] -> |api|::write(service, flow.owner, flow.handle, @flow.body[..], now).count == 1313,
+                _ -> false
+            };
+            flow.sent
+        },
+        state.available > 0 && offset < 1313 -> {
+            let read: |model|::Result = |api|::read(service, flow.owner, flow.handle, @mutable flow.body[offset..], now);
+            flow.received = offset +| read.count;
+            read.count > 0 && flow.received <= 1313
+        },
+        state.available > 0 -> false,
+        state.eof -> {
+            flow.shutdown = flow.sent && flow.received == 1313 && @flow.expected[..] == @flow.body[..] && |api|::shutdown(service, flow.owner, flow.handle, now);
+            flow.shutdown
+        },
+        _ -> true
+    };
+    ok
+}
+
+machine finish(
+    lab: @mutable Lab,
+    now: u64
+) -> i32 {
+    let active: |model|::Account = |api|::account(@mutable lab.service, 1, now);
+    let passive: |model|::Account = |api|::account(@mutable lab.service, 2, now);
+    let exact: bool8 = active.read == 1313 && active.written == 1313 && passive.read == 1313 && passive.written == 1313;
+    let done: bool8 = lab.service.failed == 0 && lab.service.active == 0 && lab.active.shutdown && lab.passive.shutdown;
+    transition exact && done && lab.retries == 1 {
+        true -> 0,
+        false -> 17
+    }
+}

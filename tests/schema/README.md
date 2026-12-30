@@ -121,6 +121,24 @@ partial report and exit 4 at capacity one. The [scale test](conversations.mk)
 runs with `make -f tests/schema/conversations.mk scale` and compares
 every exported reply with TShark after independent protobuf decoding.
 
+## Transfer reports
+
+[Transfer tests](transfers.omg) check 62 IDs on 12 records, plus four
+HTTP/3 phase numbers. The [HTTP timing fields](../../hosted/http/streaming/timing.omg)
+use provider timestamps. The [QUIC report](../../hosted/http3/timing.omg)
+uses elapsed microseconds per batch. Do not combine raw clock origins.
+In the scheduled HTTP Progress record, field 1 retains the public name
+`index` and identifies the job. Project it as `job_index` in an external
+schema if desired. Only serialize initialized lengths and approved
+header data. Redact or omit sensitive redirect URLs and media parameters.
+Results with HTTP status and transport outcome retain their original
+numeric values. The field IDs label the members, not their values.
+
+The pinned compiler needs the defining records for field inspection.
+The ordinary client continues to use the re-exports in `fetch.omg`.
+Omega [#30438](https://github.com/CathedralOS/Omega/pull/30438) adds
+reflection through the transparent aliases.
+
 ## Describe a route
 
 [Route tests](routes.omg) visit each active case and compare payload

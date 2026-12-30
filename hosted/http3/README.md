@@ -145,6 +145,40 @@ in quiche.h, with 16-byte sockaddr_in, 28-byte sockaddr_in6, 32-byte receive inf
 send info and 32-byte header descriptors. Treat an ABI upgrade as a
 reviewed dependency change.
 
+## Observe a direct GET batch
+
+Call `fetch.observe` with the arguments for `batch_with_headers` and
+a mutable [timing.Report](timing.omg). To skip field retention pass
+a zero-length header slice. The big output buffers and per-request
+capacity rules are identical. No clock samples are collected for the
+ordinary batch APIs beyond those already needed for deadlines.
+
+All times are elapsed microseconds on the same local monotonic clock.
+Measurement starts after admission, before generating the connection ID
+and binding UDP. It ends after teardown and result collection. A refused
+grant clears a previous report and has count zero. After admission the
+count is the number of requested streams. `established` means the HTTP/3
+session was created on the authenticated connection. Only then use
+`ready_us`. This includes local setup. It is not a network RTT.
+
+Read only the first `count` streams in request order. Each phase adds
+valid fields to the preceding phase. A valid timestamp may be zero.
+
+| Phase | New evidence |
+| --- | --- |
+| Waiting | Request admitted, no stream ID assigned |
+| Submitted | quiche accepted the request at `submitted_us` on `stream_id` |
+| Headers | Final response headers accepted at `headers_us` |
+| Complete | Stream ended and length checked at `complete_us` |
+
+The timestamps describe provider observations. They include time spent
+servicing other streams. Never add their durations to compute elapsed
+time. A LIMIT, timeout or connection failure can leave partial phases.
+Check the **batch** outcome before consuming any response bytes or fields,
+even for streams marked Complete. Timings and stream IDs can identify
+traffic. [Schema checks](../../tests/schema/transfers.omg) exercise the
+numbered fields and phases without networking privileges.
+
 ## Separate connections on a shared UDP socket
 
 Use [shared.exchange](shared.omg) for one to four anonymous GETs which
