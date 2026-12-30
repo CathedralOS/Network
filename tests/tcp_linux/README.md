@@ -1,5 +1,8 @@
 # Routed TCP against Linux
 
+See [the mixed socket lab](sockets.md) for one service driving concurrent
+IPv4 and IPv6 DNS and HTTP with four owner accounts.
+
 See [the sustained TCP lab](bulk.md) for three concurrent 16 MiB responses,
 zero-window backpressure, repeated loss and unicast neighbor refresh.
 

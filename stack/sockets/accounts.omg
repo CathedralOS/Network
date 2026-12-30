@@ -1,0 +1,249 @@
+use paths.omg;
+use model.omg as m;
+use {network_transport}/routed.omg;
+use {network_internet}/address.omg as ip;
+
+// The ninth slot or fifth account is the missing-index sentinel.
+public machine account(
+    s: @|m|::Service,
+    owner: u64
+) -> u64 {
+    find(s, owner, 0)
+
+    machine find(
+        s: @|m|::Service,
+        owner: u64,
+        i: u64
+    ) -> u64
+        terminates by 4 -| i
+    {
+        transition {
+            i >= 4 -> 4,
+            s.accounts[i].owner == owner -> i,
+            _ -> find(s, owner, i + 1)
+        }
+    }
+}
+
+public machine free(
+    s: @|m|::Service
+) -> u64 {
+    scan(s, 0)
+
+    machine scan(
+        s: @|m|::Service,
+        i: u64
+    ) -> u64
+        terminates by 8 -| i
+    {
+        transition {
+            i >= 8 -> 8,
+            !(s.slots[i].status in |m|::Status::OK) -> i,
+            _ -> scan(s, i + 1)
+        }
+    }
+}
+
+public machine conflict(
+    s: @|m|::Service,
+    mode: |m|::Mode,
+    b: |routed|::Binding
+) -> bool8 {
+    scan(s, mode in |m|::Mode::Datagram, b, 0)
+
+    machine scan(
+        s: @|m|::Service,
+        udp: bool8,
+        b: |routed|::Binding,
+        i: u64
+    ) -> bool8
+        terminates by 8 -| i
+    {
+        let matched: bool8 = i < 8 && (s.slots[i].status in |m|::Status::OK) && (s.slots[i].mode in |m|::Mode::Datagram) == udp && same(
+            s.slots[i].flow.channel.binding,
+            b
+        );
+        transition {
+            i >= 8 -> false,
+            matched -> true,
+            _ -> scan(s, udp, b, i + 1)
+        }
+    }
+
+    machine same(
+        a: |routed|::Binding,
+        b: |routed|::Binding
+    ) -> bool8 {
+        a.link.scope == b.link.scope && a.local_port == b.local_port && a.remote_port == b.remote_port && |ip|::equal(a.link.local, b.link.local)
+            && |ip|::equal(a.peer, b.peer)
+    }
+}
+
+public machine queued(
+    slot: @|m|::Slot
+) -> u64 {
+    transition slot.mode in |m|::Mode::Datagram {
+        true -> slot.tx.size,
+        false -> (slot.flow.connection.outgoing.end -% slot.flow.connection.outgoing.first) as u64
+    }
+}
+
+public machine pending(
+    s: @|m|::Service,
+    owner: u64
+) -> u64 {
+    scan(s, owner, 0, 0)
+
+    machine scan(
+        s: @|m|::Service,
+        owner: u64,
+        i: u64,
+        total: u64
+    ) -> u64
+        terminates by 8 -| i
+    {
+        let n: u64 = match i < 8 && s.slots[i].owner == owner && (s.slots[i].status in |m|::Status::OK) {
+            true -> queued(@s.slots[i]),
+            false -> 0
+        };
+        transition {
+            i >= 8 -> total,
+            _ -> scan(s, owner, i + 1, total +| n)
+        }
+    }
+}
+
+// Clear payloads and connection state on retirement. Keep only the last
+// generation and terminal result until reuse, so the owner can observe it.
+public machine retire(
+    s: @mutable |m|::Service,
+    i: u64,
+    reason: |m|::Status
+)
+    requires i < 8
+{
+    let a: u64 = s.slots[i].account;
+    match a < 4 && (s.slots[i].status in |m|::Status::OK) {
+        false -> {},
+        true -> {
+            |paths|::release(s, i);
+            s.active = s.active -| 1;
+            s.accounts[a].active = s.accounts[a].active -| 1;
+            match {
+                reason in |m|::Status::Denied -> {
+                    s.revoked = s.revoked +| 1;
+                },
+                reason in |m|::Status::Expired -> {
+                    s.accounts[a].expired = s.accounts[a].expired +| 1;
+                    s.expired = s.expired +| 1;
+                },
+                reason in |m|::Status::Cancelled -> {
+                    s.accounts[a].cancelled = s.accounts[a].cancelled +| 1;
+                    s.cancelled = s.cancelled +| 1;
+                },
+                reason in |m|::Status::Closed -> {
+                    s.closed = s.closed +| 1;
+                },
+                _ -> {
+                    s.failed = s.failed +| 1;
+                }
+            };
+            mutable empty: |m|::Slot;
+            empty.generation = s.slots[i].generation;
+            empty.owner = s.slots[i].owner;
+            empty.status = reason;
+            s.slots[i] = move empty;
+        }
+    };
+}
+
+public machine revoke(
+    s: @mutable |m|::Service,
+    owner: u64
+) -> bool8 {
+    let a: u64 = account(s, owner);
+    let ok: bool8 = owner != 0 && a < 4;
+    match owner != 0 && a < 4 {
+        true -> {
+            remove(s, owner, 0);
+            s.accounts[a] = |m|::Account { .. };
+        },
+        false -> {}
+    };
+    ok
+
+    machine remove(
+        s: @mutable |m|::Service,
+        owner: u64,
+        i: u64
+    )
+        requires i < 8
+        terminates by 8 - i
+    {
+        match s.slots[i].owner == owner {
+            true -> {
+                retire(s, i, |m|::Status::Denied);
+                s.slots[i].owner = 0;
+            },
+            false -> {}
+        };
+        transition i == 7 {
+            true -> {},
+            false -> remove(s, owner, i + 1)
+        }
+    }
+}
+
+public machine advance(
+    s: @mutable |m|::Service,
+    now: u64
+) -> bool8 {
+    let valid: bool8 = now >= s.now;
+    match valid && now != s.now {
+        false -> {},
+        true -> {
+            s.now = now;
+            expire(s, now, 0);
+            clear(s, now, 0);
+        }
+    };
+    valid
+
+    machine expire(
+        s: @mutable |m|::Service,
+        now: u64,
+        i: u64
+    )
+        requires i < 8
+        terminates by 8 - i
+    {
+        match (s.slots[i].status in |m|::Status::OK) && now >= s.slots[i].flow.channel.binding.expires {
+            true -> retire(s, i, |m|::Status::Expired),
+            false -> {}
+        };
+        transition i == 7 {
+            true -> {},
+            false -> expire(s, now, i + 1)
+        }
+    }
+
+    machine clear(
+        s: @mutable |m|::Service,
+        now: u64,
+        i: u64
+    )
+        requires i < 4
+        terminates by 4 - i
+    {
+        match s.accounts[i].owner != 0 && now >= s.accounts[i].policy.expires {
+            true -> {
+                s.accounts[i] = |m|::Account { .. };
+            },
+            false -> {}
+        };
+        transition i == 3 {
+            true -> {},
+            false -> clear(s, now, i + 1)
+        }
+    }
+}

@@ -1,0 +1,236 @@
+use paths.omg;
+// Host-facing frame dispatcher. Only admitted sockets can consume input.
+// A packet with no listener cannot trigger a network operation on its own.
+use model.omg as m;
+use accounts.omg as a;
+use {network_transport}/frame.omg;
+use {network_transport}/stream.omg;
+use {network_transport}/routed.omg as route;
+use {network_tcp_window}/receive.omg as rx;
+use {omega}/language/core/collections/slice.omg;
+
+public data Event [copy] {
+    status: |route|::Status;
+    handle: |m|::Handle;
+    scope: u64;
+    deadline: u64;
+    retry: bool8;
+    probe: bool8;
+}
+
+machine earlier(
+    a: u64,
+    b: u64
+) -> u64 {
+    transition a == 0 || (b != 0 && b < a) {
+        true -> b,
+        false -> a
+    }
+}
+
+// Iterate until the output size is zero. The final idle event covers all
+// active sockets, pending transport timers and owner expiry.
+public machine poll(
+    s: @mutable |m|::Service,
+    out: @mutable |frame|::Frame,
+    now: u64
+) -> Event {
+    out.size = 0;
+    let valid: bool8 = |a|::advance(s, now);
+    let start: u64 = s.cursor % 8;
+    let left: u64 = earlier(s.accounts[0].policy.expires, s.accounts[1].policy.expires);
+    let right: u64 = earlier(s.accounts[2].policy.expires, s.accounts[3].policy.expires);
+    let expiry: u64 = earlier(left, right);
+    transition valid {
+        true -> scan(s, out, now, start, 8, expiry),
+        false -> Event { status: |route|::Status::Invalid, .. }
+    }
+
+    machine scan(
+        s: @mutable |m|::Service,
+        out: @mutable |frame|::Frame,
+        now: u64,
+        i: u64,
+        left: u64,
+        deadline: u64
+    ) -> Event
+        requires i < 8
+        terminates by left
+    {
+        let event: Event = match s.slots[i].status in |m|::Status::OK {
+            true -> render(s, i, out, now),
+            false -> Event { status: |route|::Status::Idle, .. }
+        };
+        let next: u64 = (i + 1) % 8;
+        let wake: u64 = earlier(deadline, event.deadline);
+        match out.size > 0 {
+            true -> {
+                s.cursor = next;
+            },
+            false -> {}
+        };
+        transition {
+            out.size > 0 -> event,
+            left <= 1 -> Event { status: |route|::Status::Idle, deadline: wake, .. },
+            _ -> scan(s, out, now, next, left - 1, wake)
+        }
+    }
+}
+
+machine render(
+    s: @mutable |m|::Service,
+    i: u64,
+    out: @mutable |frame|::Frame,
+    now: u64
+) -> Event
+    requires i < 8
+{
+    let h: |m|::Handle = |m|::Handle { index: i, generation: s.slots[i].generation };
+    let b: |route|::Binding = s.slots[i].flow.channel.binding;
+    |paths|::refresh(s, i);
+    let event: |stream|::Event = match s.slots[i].mode in |m|::Mode::Datagram {
+        true -> datagram(@mutable s.context, @mutable s.slots[i], out, now),
+        false -> |stream|::poll(@mutable s.context, @mutable s.slots[i].flow, out, now)
+    };
+    let terminal: |m|::Status = match {
+        (event.status in |route|::Status::Closed) && |rx|::available(@s.slots[i].flow.connection.incoming) == 0 -> |m|::Status::Closed,
+        event.status in |route|::Status::TimedOut -> |m|::Status::TimedOut,
+        event.status in |route|::Status::Reset -> |m|::Status::Reset,
+        event.status in |route|::Status::TooLarge -> |m|::Status::TooLarge,
+        (event.status in |route|::Status::Failed) || (event.status in |route|::Status::NoRoute) || (event.status in |route|::Status::Full) ->
+            |m|::Status::Unreachable,
+        (event.status in |route|::Status::Inactive) || (event.status in |route|::Status::Invalid) -> |m|::Status::Invalid,
+        _ -> |m|::Status::OK
+    };
+    let wake: u64 = match terminal in |m|::Status::OK {
+        true -> earlier(b.expires, event.deadline),
+        false -> {
+            |a|::retire(s, i, terminal);
+            0
+        }
+    };
+    Event {
+        status: event.status,
+        handle: h,
+        scope: b.link.scope,
+        deadline: wake,
+        retry: event.retry,
+        probe: event.probe
+    }
+}
+
+machine datagram(
+    ctx: @mutable |route|::Context,
+    slot: @mutable |m|::Slot,
+    out: @mutable |frame|::Frame,
+    now: u64
+) -> |stream|::Event {
+    let n: u64 = slot.tx.size;
+    let r: |route|::Result = match {
+        !slot.tx.queued -> |route|::Result { status: |route|::Status::Idle, .. },
+        n > 1472 -> |route|::Result { status: |route|::Status::Invalid, .. },
+        _ -> |route|::send(ctx, @mutable slot.flow.channel, out, @slot.tx.bytes[..n], now)
+    };
+    match r.status in |route|::Status::Sent {
+        true -> {
+            slot.tx.queued = false;
+            slot.tx.size = 0;
+        },
+        false -> {}
+    };
+    |stream|::Event { status: r.status, deadline: r.deadline, .. }
+}
+
+public machine input(
+    s: @mutable |m|::Service,
+    scope: u64,
+    f: @|frame|::Frame,
+    now: u64,
+    reachable_ms: u64
+) -> Event {
+    let valid: bool8 = |a|::advance(s, now);
+    transition {
+        !valid || scope == 0 || reachable_ms == 0 || reachable_ms > 3600000 -> Event { status: |route|::Status::Invalid, .. },
+        f.size < 14 || f.size > 1514 -> Event { status: |route|::Status::Discarded, .. },
+        _ -> scan(s, scope, f, now, reachable_ms, 0)
+    }
+
+    machine scan(
+        s: @mutable |m|::Service,
+        scope: u64,
+        f: @|frame|::Frame,
+        now: u64,
+        reachable_ms: u64,
+        i: u64
+    ) -> Event
+        terminates by 8 -| i
+    {
+        let result: Event = match i < 8 && (s.slots[i].status in |m|::Status::OK) && s.slots[i].flow.channel.binding.link.scope == scope {
+            true -> deliver(s, i, scope, f, now, reachable_ms),
+            false -> Event { status: |route|::Status::Discarded, .. }
+        };
+        transition {
+            !(result.status in |route|::Status::Discarded) -> result,
+            i >= 7 -> Event { status: |route|::Status::Discarded, .. },
+            _ -> scan(s, scope, f, now, reachable_ms, i + 1)
+        }
+    }
+}
+
+machine deliver(
+    s: @mutable |m|::Service,
+    i: u64,
+    scope: u64,
+    f: @|frame|::Frame,
+    now: u64,
+    reachable_ms: u64
+) -> Event
+    requires i < 8
+{
+    let h: |m|::Handle = |m|::Handle { index: i, generation: s.slots[i].generation };
+    let status: |route|::Status = match s.slots[i].mode in |m|::Mode::Datagram {
+        true -> {
+            let result: |route|::Result = |route|::input(@mutable s.context, @mutable s.slots[i].flow.channel, f, now, reachable_ms);
+            match result.status in |route|::Status::Delivered {
+                true -> enqueue(s, i, f, result),
+                false -> result.status
+            }
+        },
+        false -> |stream|::input(@mutable s.context, @mutable s.slots[i].flow, f, now, reachable_ms)
+    };
+    match status in |route|::Status::Reset {
+        true -> |a|::retire(s, i, |m|::Status::Reset),
+        false -> {}
+    };
+    transition {
+        (status in |route|::Status::Confirmed) || (status in |route|::Status::Reduced) || (status in |route|::Status::Accepted) || (status in |route|::Status::Reset) || (status in |route|::Status::Delivered) || (status in |route|::Status::Full) ->
+            Event { status: status, handle: h, scope: scope, .. },
+        _ -> Event { status: |route|::Status::Discarded, .. }
+    }
+}
+
+machine enqueue(
+    s: @mutable |m|::Service,
+    i: u64,
+    f: @|frame|::Frame,
+    r: |route|::Result
+) -> |route|::Status
+    requires i < 8
+{
+    let n: u64 = s.slots[i].account;
+    let status: |route|::Status = match {
+        s.slots[i].rx.queued && n < 4 -> {
+            s.dropped = s.dropped +| 1;
+            s.accounts[n].dropped = s.accounts[n].dropped +| 1;
+            |route|::Status::Full
+        },
+        n >= 4 || r.size > 1472 || r.offset > f.size || r.size > f.size -| r.offset -> |route|::Status::Discarded,
+        !|slice|::copy_bytes_range(@f.bytes[..], @mutable s.slots[i].rx.bytes[..], r.offset, 0, r.size) -> |route|::Status::Discarded,
+        _ -> {
+            s.slots[i].rx.size = r.size;
+            s.slots[i].rx.queued = true;
+            |route|::Status::Delivered
+        }
+    };
+    status
+}

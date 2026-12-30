@@ -19,6 +19,7 @@ decoder. Neither depends on the other.
 | Analyze a capture from a terminal or agent | [inspect](tools/inspect/) for filtering, projection, trees and streams |
 | Collect traffic from an authorized local peer | [capture](tools/capture/) and [disconnected guest](tests/guest/) |
 | Rotate, replay or merge recordings | [segments](tools/segments/) for live PCAP rotation, ordered replay and multi-interface timestamp merge |
+| Share a link across concurrent applications | [Standalone sockets](stack/sockets/) and [mixed Linux peer example](tests/tcp_linux/sockets.md) |
 | Implement a packet provider | [Standalone UDP and TCP](stack/transport/), [Cathedral Frames](integrations/cathedral/) and [windowed TCP](endpoints/tcp_window/) |
 | Run Network inside Cathedral | [Two-task guest client](examples/cathedral/) with DHCP, DNS, scoped broker flows and TCP recovery |
 
@@ -104,7 +105,7 @@ for fixtures, simulations and interoperability checks.
 | Drive clients | [DNS transactions](clients/dns/), [DHCP leases](clients/dhcp/), [host datagrams](adapters/omega/), [staggered dual-stack dial](hosted/racing/) |
 | Prepare a browser request | [URL](protocols/url/), [IDNA](hosted/idna/), [PSL](hosted/psl/), [HSTS](hosted/hsts/), [Alt-Svc](clients/alt_svc/), [cookies](clients/cookies/), [private cache](clients/cache/), [CORS](hosted/cors/) |
 | Establish a session | [MQTT](clients/mqtt/), [WebSocket opening](clients/websocket/), [secure WebSocket client](hosted/wss/), [STUN Binding](clients/stun/), [authenticated Binding](clients/stun_auth/), [ICE Lite](clients/ice_lite/), [TURN relay](clients/turn/), [authoritative DNS exercise](examples/resolver/) |
-| Manage an IP path | [Address admission](stack/configuration/), [Reassembly](stack/reassembly/), [neighbors](stack/neighbor/), [routes](stack/routing/), [path MTU](stack/pmtu/), [transport](stack/transport/) |
+| Manage an IP path | [Address admission](stack/configuration/), [Reassembly](stack/reassembly/), [neighbors](stack/neighbor/), [routes](stack/routing/), [path MTU](stack/pmtu/), [transport](stack/transport/), [socket service](stack/sockets/) |
 | Read and write captures | [PCAP](capture/pcap/), [PCAPNG](capture/pcapng/) |
 | Find evidence | [Statistics](analysis/statistics/), [Packet fields](analysis/packet/), [predicates](analysis/query/), [JSON Lines CLI](tools/inspect/) |
 | Add a UDP decoder | [Versioned observation contract](analysis/dissector/), [NTPv4 wire reader](protocols/ntp/), [NTP packet evidence](analysis/ntp/), [STUN evidence](analysis/stun/) |
