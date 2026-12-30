@@ -19,6 +19,7 @@ check:
 	  done; \
 	  printf '\000\001\000\001\000\000\000\000\004dual\007fixture\004test\000\000\001\000\001\300\014\000\001\000\001\000\000\000\170\000\004\300\000\002\014' >tail; \
 	  (printf '\000\000\205\200'; cat tail) >replies/30684; cp replies/30684 replies/30685; \
+	  for p in 30750 30751 30752; do cp replies/30684 replies/$$p; done; \
 	  (printf '\000\001\205\200'; cat tail) >replies/30686; (printf '\000\000\207\200'; cat tail) >replies/30687; \
 	  head -c 65536 /dev/zero >replies/30688; head -c 65535 /dev/zero >replies/30689; \
 	  $(NGINX_BIN) -p "$$PWD/" -c peer.conf -e stderr & peers+=($$!); \
@@ -34,6 +35,6 @@ check:
 .PHONY: trace
 trace: TRACE = strace -f -qq -e trace=connect,close -o ../connect.log
 trace: check
-	test "$$(grep -c 'sa_family=AF_INET' build/doh/connect.log)" = 17
-	test "$$(grep -c 'sin_port=htons(3068[0-9]).*inet_addr("127.0.0.1")' build/doh/connect.log)" = 17
-	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 17) }' build/doh/connect.log
+	test "$$(grep -c 'sa_family=AF_INET' build/doh/connect.log)" = 31
+	test "$$(grep -c 'sin_port=htons(\(3068[0-9]\|3075[0-2]\)).*inet_addr("127.0.0.1")' build/doh/connect.log)" = 31
+	awk -F '[(),]' '/connect\(.*AF_INET/ { open[$$2]=1 } /close\(.*= 0$$/ && open[$$2] { delete open[$$2]; closed++ } END { exit (closed != 31) }' build/doh/connect.log
