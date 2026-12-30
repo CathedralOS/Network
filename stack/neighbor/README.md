@@ -35,3 +35,8 @@ randomized reachability intervals and address ownership remain host policy.
 
 Run `make check-stack/neighbor` for ARP and IPv6 frame exchanges, unicast
 refresh, scope isolation, capacity, rejection and loss.
+
+For inbound traffic, `usable(@table, link, peer, now_ms)` returns a
+confirmed or currently usable stale MAC before the current deadline.
+It returns zero on a miss, an incomplete mapping or an expired deadline.
+It never starts a probe, refreshes the entry or advances its phase.
