@@ -1,0 +1,369 @@
+// Single-flight stub resolver. The caller authorizes transport, chooses
+// fresh IDs and delivers validated peer keys. No network or clock authority.
+use {network_dns}/wire.omg as dns;
+use {network_dns}/rrset.omg as rr;
+use {network_dns}/stream.omg;
+use cache.omg;
+
+public data Phase [copy] {
+    case Idle;
+    case Ready;
+    case Sending;
+    case Waiting;
+    case Complete;
+    case Failed;
+    case Cancelled;
+    case TimedOut;
+}
+
+public data Policy [copy] {
+    peer: u64;
+    allow_tcp: bool8;
+    attempts: u64;
+    timeout: u64;
+}
+
+public data Lookup {
+    phase: Phase;
+    policy: Policy;
+    kind: u16;
+    original: |dns|::Name;
+    result: |rr|::Result;
+    cached: bool8;
+    tcp: bool8;
+    attempt: u64;
+    ids: [u16; 54];
+    used: u64;
+    id: u16;
+    generation: u64;
+    clock: u64;
+    deadline: u64;
+    alias_time: u64;
+}
+
+machine active(
+    t: @Lookup
+) -> bool8 {
+    (t.phase in Phase::Ready) || (t.phase in Phase::Sending) || (t.phase in Phase::Waiting)
+}
+
+public machine begin(
+    t: @mutable Lookup,
+    c: @mutable |cache|::Cache,
+    name: @[u8],
+    kind: u16,
+    policy: Policy,
+    now: u64
+) -> bool8 {
+    let q: |dns|::Name = |dns|::hostname(name);
+    let ok: bool8 = !active(t) && q.status == |dns|::OK && (kind == |dns|::A || kind == |dns|::AAAA) && now >= t.clock && now >= c.clock && policy.peer != 0
+        && policy.attempts > 0 && policy.attempts <= 3 && policy.timeout > 0 && now < 0xffffffffffffffff && t.generation < 0xffffffffffffffc0;
+    match ok {
+        true -> {
+            mutable fresh: Lookup;
+            fresh.policy = policy;
+            fresh.original = q;
+            fresh.kind = kind;
+            fresh.result.canonical = q;
+            fresh.result.ttl = 0x7fffffff;
+            fresh.clock = now;
+            fresh.alias_time = now;
+            fresh.generation = t.generation + 1;
+            fresh.cached = |cache|::get(c, policy.peer, @q, kind, now, @mutable fresh.result);
+            fresh.phase = match fresh.cached {
+                true -> Phase::Complete,
+                false -> Phase::Ready
+            };
+            $t = move fresh;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// A successful call reserves one send. Hold on to the output on WouldBlock.
+// Never reuse an ID within a lookup, including after truncation or a retry.
+public machine prepare(
+    t: @mutable Lookup,
+    out: @mutable [u8],
+    id: u16,
+    now: u64
+) -> u64 {
+    let i: u64 = t.used;
+    let size: u64 = match {
+        !(t.phase in Phase::Ready) || i >= 54 || reused(t, id, 0) -> 0,
+        now < t.clock || now == 0xffffffffffffffff || t.generation == 0xffffffffffffffff -> 0,
+        _ -> {
+            let count: u64 = encode(out, @t.result.canonical, id, t.kind, t.tcp);
+            match count > 0 {
+                true -> {
+                    t.ids[i] = id;
+                    t.used = i + 1;
+                    t.id = id;
+                    t.attempt = t.attempt +| 1;
+                    t.clock = now;
+                    t.deadline = now +| t.policy.timeout;
+                    t.generation = t.generation + 1;
+                    t.phase = Phase::Sending;
+                },
+                false -> {}
+            };
+            count
+        }
+    };
+    size
+}
+
+machine encode(
+    out: @mutable [u8],
+    name: @|dns|::Name,
+    id: u16,
+    kind: u16,
+    tcp: bool8
+) -> u64 {
+    let count: u64 = match {
+        !tcp -> |rr|::question(out, name, id, kind),
+        out.length < 2 -> 0,
+        _ -> {
+            let n: u64 = |rr|::question(@mutable out[2..], name, id, kind);
+            |stream|::prefix(out, n)
+        }
+    };
+    count
+}
+
+machine reused(
+    t: @Lookup,
+    id: u16,
+    i: u64
+) -> bool8
+    requires i <= 54
+    terminates by 54u64 - i
+{
+    transition {
+        i >= t.used || i >= 54 -> false,
+        t.ids[i] == id -> true,
+        _ -> reused(t, id, i + 1)
+    }
+}
+
+public machine cancel(
+    t: @mutable Lookup,
+    generation: u64
+) -> bool8 {
+    let valid: bool8 = active(t) && generation == t.generation;
+    match valid {
+        true -> {
+            t.phase = Phase::Cancelled;
+        },
+        false -> {}
+    };
+    valid
+}
+
+public machine expire(
+    t: @mutable Lookup,
+    generation: u64,
+    now: u64
+) -> bool8 {
+    let valid: bool8 = ((t.phase in Phase::Sending) || (t.phase in Phase::Waiting)) && generation == t.generation && now >= t.clock;
+    let due: bool8 = valid && now >= t.deadline;
+    match valid {
+        true -> {
+            t.clock = now;
+        },
+        false -> {}
+    };
+    match due {
+        true -> {
+            retry(t, Phase::TimedOut);
+        },
+        false -> {}
+    };
+    due
+}
+
+machine retry(
+    t: @mutable Lookup,
+    exhausted: Phase
+) {
+    t.phase = match t.attempt < t.policy.attempts && t.clock != 0xffffffffffffffff {
+        true -> Phase::Ready,
+        false -> exhausted
+    };
+}
+
+public machine sent(
+    t: @mutable Lookup,
+    generation: u64,
+    now: u64,
+    success: bool8
+) -> bool8 {
+    let valid: bool8 = (t.phase in Phase::Sending) && t.generation == generation && now >= t.clock && !expire(t, generation, now);
+    match valid {
+        true -> {
+            match success {
+                true -> {
+                    t.phase = Phase::Waiting;
+                },
+                false -> {
+                    retry(t, Phase::Failed);
+                }
+            };
+        },
+        false -> {}
+    };
+    valid
+}
+
+// For TCP pass one complete frame including its two-byte length. Use
+// stream.decode on retained reads first to split pipelined frames.
+public machine receive(
+    t: @mutable Lookup,
+    c: @mutable |cache|::Cache,
+    generation: u64,
+    peer: u64,
+    tcp: bool8,
+    now: u64,
+    input: @[u8]
+) -> bool8 {
+    let valid: bool8 = (t.phase in Phase::Waiting) && generation == t.generation && now >= t.clock && now >= c.clock && !expire(t, generation, now)
+        && peer == t.policy.peer && t.tcp == tcp;
+    let accepted: bool8 = match {
+        !valid -> false,
+        !tcp -> consume(t, c, input),
+        input.length < 2 -> false,
+        _ -> {
+            let frame: |stream|::Frame = |stream|::decode(input, false);
+            frame.status == |stream|::OK && frame.consumed == input.length && consume(t, c, @input[2..])
+        }
+    };
+    accepted
+}
+
+machine consume(
+    t: @mutable Lookup,
+    c: @mutable |cache|::Cache,
+    input: @[u8]
+) -> bool8 {
+    let reply: |rr|::Result = |rr|::addresses(input, @t.result.canonical, t.id, t.kind);
+    let s: u8 = reply.status;
+    let accepted: bool8 = match {
+        s == |dns|::MISMATCH || s == |dns|::SHORT || s == |dns|::INVALID -> false,
+        s == |dns|::TRUNCATED && !t.tcp && t.policy.allow_tcp -> {
+            t.tcp = true;
+            t.phase = Phase::Ready;
+            t.attempt = 0;
+            true
+        },
+        s == |dns|::SERVER_ERROR && t.attempt < t.policy.attempts -> {
+            retry(t, Phase::Failed);
+            true
+        },
+        s == |rr|::FOLLOW || s == |dns|::OK || s == |dns|::NXDOMAIN || s == |dns|::NO_DATA -> {
+            complete(t, c, @reply);
+            true
+        },
+        _ -> {
+            refuse(t, s);
+            true
+        }
+    };
+    accepted
+}
+
+machine refuse(
+    t: @mutable Lookup,
+    status: u8
+) {
+    t.phase = Phase::Failed;
+    t.result.status = status;
+    t.result.count = 0;
+    t.result.ttl = 0;
+}
+
+machine complete(
+    t: @mutable Lookup,
+    c: @mutable |cache|::Cache,
+    reply: @|rr|::Result
+) {
+    let remaining: u32 = |cache|::remaining(t.result.ttl, t.alias_time, t.clock);
+    let had_alias: bool8 = t.result.hops != 0;
+    let chain: u8 = append(t, reply, 0);
+    match chain != |dns|::OK {
+        true -> {
+            refuse(t, chain);
+        },
+        false -> {
+            t.result.status = reply.status;
+            t.result.ttl = match had_alias && remaining < reply.ttl {
+                true -> remaining,
+                false -> reply.ttl
+            };
+            t.alias_time = t.clock;
+            t.result.canonical = reply.canonical;
+            t.result.addresses = reply.addresses;
+            t.result.count = reply.count;
+            match reply.status == |rr|::FOLLOW {
+                true -> {
+                    t.phase = Phase::Ready;
+                    t.attempt = 0;
+                },
+                false -> {
+                    t.phase = Phase::Complete;
+                    |cache|::put(c, t.policy.peer, @t.original, t.kind, t.clock, @t.result);
+                }
+            };
+        }
+    };
+}
+
+machine append(
+    t: @mutable Lookup,
+    reply: @|rr|::Result,
+    i: u64
+) -> u8
+    requires i <= 8
+    terminates by 8u64 - i
+{
+    transition {
+        i >= reply.hops -> |dns|::OK,
+        i >= 8 || t.result.hops >= 8 -> |dns|::LIMIT,
+        _ -> check(t, reply, i, t.result.hops)
+    }
+
+    machine check(
+        t: @mutable Lookup,
+        reply: @|rr|::Result,
+        i: u64,
+        n: u64
+    ) -> u8
+        requires i < 8 && n < 8
+        terminates by 8u64 - i
+    {
+        let name: |dns|::Name = reply.path[i];
+        let cycle: bool8 = |dns|::equal(@name, @t.original) || seen(@t.result, @name, 0);
+        t.result.path[n] = name;
+        t.result.hops = n + 1;
+        transition cycle {
+            true -> |rr|::LOOP,
+            false -> append(t, reply, i + 1)
+        }
+    }
+}
+
+machine seen(
+    history: @|rr|::Result,
+    name: @|dns|::Name,
+    i: u64
+) -> bool8
+    requires i <= 8
+    terminates by 8u64 - i
+{
+    let present: bool8 = i < history.hops && i < 8 && |dns|::equal(@history.path[i], name);
+    transition {
+        present -> true,
+        i >= history.hops || i >= 8 -> false,
+        _ -> seen(history, name, i + 1)
+    }
+}
