@@ -8,6 +8,10 @@ SRC := tools/capture
 .PHONY: check build denial
 
 check: build
+	@for args in "any 192.0.2.1" "lo 192.0.2.1" "recorder bad.test" "recorder 2001:db8::1/64"; do \
+	  status=0; $(C) --interface $$args 443 2 1 </dev/null >$(D)/invalid-device 2>$(D)/invalid-error || status=$$?; \
+	  test $$status = 2; test ! -s $(D)/invalid-device; \
+	done
 	$(MAKE) -f tools/segments/Makefile check
 	timeout 120 $(OMEGA) build --build-dir $(D)/inspect tools/inspect/build.omg </dev/null
 	timeout 10 $(D)/inspect/inspect build/segments/mixed.pcapng | jq -es 'length==17 and .[0].time=={"ticks":"1024","resolution":138,"offset_seconds":"-1"} and .[8].time=={"ticks":"123","resolution":6,"offset_seconds":"1"} and .[15].interface==8 and .[15].time=={"ticks":"3072","resolution":138,"offset_seconds":"1"}'
@@ -58,12 +62,12 @@ build:
 	mkdir -p $(D)
 	timeout 120 $(OMEGA) --check --verify $(SRC)/build.omg </dev/null
 	timeout 120 $(OMEGA) build --compare-tests --build-dir $(D) $(SRC)/build.omg </dev/null >$(D)/checks.log 2>&1 || { cat $(D)/checks.log; exit 1; }
-	test "$$(grep -c 'passed on Psi interpreter, native; native/Psi comparison agrees' $(D)/checks.log)" = 4
+	test "$$(grep -c 'passed on Psi interpreter, native; native/Psi comparison agrees' $(D)/checks.log)" = 6
 
 # Only on an authorized isolated machine expected to deny capture.
 denial: build
 	rc=0; $(C) --loopback 58322 1 1 </dev/null >/dev/null 2>$(D)/denied || rc=$$?; test $$rc = 4
-	grep -Fq 'permission denied for lo' $(D)/denied
+	grep -Fq 'permission denied for selected interface' $(D)/denied
 
 # Optional offline contention experiment. A small Linux pipe fills while its
 # reader pauses after the first header. No live device or remote peer.
@@ -100,3 +104,7 @@ isolated-ng: build
 	jq -e '.stop=="deadline" and .written==0' $(D)/idle
 	jq -r '[.received,.dropped,.written] | @tsv' $(D)/ls | cmp - $(D)/live.tsv
 	jq -r '[.received,.dropped,.written] | @tsv' $(D)/idle | cmp - $(D)/idle.tsv
+
+.PHONY: isolated-device
+isolated-device: build
+	$(MAKE) -f tools/capture/isolated.mk

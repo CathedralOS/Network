@@ -1,4 +1,4 @@
-# Opt-in loopback capture
+# Collect selected local traffic
 
 This standalone Linux x86-64 tool links `libpcap.so.0.8`. The
 [inspector](../inspect/) has no dependency on libpcap and never opens a
@@ -18,17 +18,41 @@ build/capture/capture --offline tools/capture/loopback.pcap 58322 10 2 |
 
 The explicit live form for an authorized, isolated local test is
 `capture --loopback PORT PACKETS SECONDS`. It uses the process's existing
-permissions. Capture denial exits with code 4. No other device name,
-promiscuous mode or arbitrary filter is available. A second form,
+permissions. Capture denial exits with code 4. For a recording,
 `capture --offline FILE PORT PACKETS SECONDS`, reads a local regular capture
 file via `pcap_open_offline` and uses the same filter and output loop.
 The input filename cannot be `-`. Avoid blocking devices and pipes as
 offline input. Use shell pipeline error checking when both exit codes
 matter.
 
+## Select an interface and one endpoint
+
+Use `capture --interface DEVICE ADDRESS PORT PACKETS SECONDS [--pcapng]`
+only on an authorized link. The address is the source **or** destination
+of the selected endpoint. The port must belong to that same side. For
+example, selecting 192.0.2.2 port 43123 excludes a datagram **from**
+port 43123 **to** 192.0.2.2 port 43124. Neither name resolution nor
+caller-supplied filter expressions are supported.
+
+[CLI parsing](main.omg) checks all limits before dispatch.
+[Selection](interface.omg) uses the [numeric host parser](../../protocols/url/host.omg)
+for dotted IPv4 or unbracketed IPv6. Use an existing Linux interface
+of 1 to 15 ASCII letters, digits, hyphens, underscores or dots. Leading
+dots or hyphens, `any` and `lo` are refused. Use `--loopback` for `lo`.
+The [provider](linux.omg) checks the kernel interface index before
+calling libpcap. An index only confirms existence. The caller remains responsible for authorization.
+
+Run `make -f tools/capture/Makefile isolated-device` on Linux with user
+and network namespaces, iproute2, socat, jq and TShark. The
+[fixture](isolated.mk) creates both ends of a virtual cable inside a
+new namespace without an external route. It sends three datagrams per
+address family, including the wrong-side example, and checks both
+recordings independently. Namespace creation must succeed before any
+interface is opened.
+
 ## PCAPNG and loss observations
 
-Append `--pcapng` to either invocation for a single little-endian
+Append `--pcapng` to any invocation for a single little-endian
 section with one named Ethernet interface. Classic PCAP remains the
 default. The same fixed filter, port, deadline and packet limits apply.
 
@@ -37,7 +61,7 @@ build/capture/capture --offline tools/capture/loopback.pcap 58322 10 2 --pcapng 
 build/capture/inspect/inspect build/filtered.pcapng --metadata
 ```
 
-The live interface is named `lo`. Offline output uses `offline` and never
+Live output records the selected interface name. Offline output uses `offline` and never
 records the source path. Only selected packet bytes, original lengths,
 snapshot size and libpcap microsecond timestamps carry over. This is a
 fresh recording. Use the inspector's capture subset mode for preserving
@@ -69,11 +93,12 @@ It exits on namespace failure without opening a host capture device.
 
 - Require a decimal port from 1 to 65535, a matching-packet cap from 1 to
   4096 and a duration from 1 to 30 seconds. No leading zeros or signs.
-- Select TCP or UDP with either port matching and **both** IP addresses in
-  IPv4 127.0.0.0/8 or both IPv6 ::1. Only Ethernet link type is accepted.
+- Loopback and offline modes select TCP or UDP with either port matching
+  and **both** IP addresses in IPv4 127.0.0.0/8 or both IPv6 ::1. Named
+  devices select one endpoint instead. All modes require Ethernet framing.
   Port matching follows libpcap semantics. Noninitial fragments, extension
   headers and tagged traffic may not match. The tool does not reassemble.
-- Live mode opens only Linux `lo` with promiscuous mode off, a 65535-byte
+- Live mode opens one Linux interface with promiscuous mode off, a 65535-byte
   snapshot, 10 ms buffer timeout and nonblocking reads. Install the filter
   before reading and recheck each returned record with
   `pcap_offline_filter`. Offline mode applies the latter once per record.
