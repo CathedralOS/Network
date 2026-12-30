@@ -6,7 +6,14 @@ Build the Linux x86-64 command from the Network root. Supply a local classic PCA
 omega build --build-dir build/inspect tools/inspect/build.omg
 build/inspect/inspect example.pcap
 build/inspect/inspect example.pcapng dns.id
+build/inspect/inspect --fields
+build/inspect/inspect tests/replay/dns.pcap --where dns.answer.ttl
+build/inspect/inspect tests/replay/dns.pcap dns.answer.ttl --where udp.src_port=53
 ```
+
+The syntax is `inspect FILE [FIELD] [--where NAME[=DECIMAL]]`. Run `inspect --fields` without a capture to list one JSON object per known field, for example `{"version":1,"id":20,"name":"udp.src_port"}`. Predicates use exact case-sensitive names. An unknown predicate name is an error. A bare name tests existence. Equality accepts 1–20 decimal digits in the unsigned 64-bit range. See [predicate semantics](../../analysis/query/README.md).
+
+Packet selection precedes field projection. The last command above selects only packet 2, whose UDP source port is 53, and exports its DNS answer TTL of 300. Original packet numbers and byte offsets are preserved. No match yields an empty output stream with exit code zero.
 
 Example output for the filtered synthetic query in [tests.omg](tests.omg)
 
