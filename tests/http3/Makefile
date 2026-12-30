@@ -16,7 +16,7 @@ check:
 	  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=fixture.test -keyout leaf.key -out leaf.csr; \
 	  openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -days 1 -extfile san -out leaf.pem; \
 	  openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -not_before 20200101000000Z -not_after 20210101000000Z -extfile san -out expired.pem; \
-	  $(GTLSSERVER) --mime-types-file=mime.types -d public 127.0.0.1 35445 leaf.key expired.pem >expired.log 2>&1 & peers+=($!); \
+	  $(GTLSSERVER) --mime-types-file=mime.types -d public 127.0.0.1 35445 leaf.key expired.pem >expired.log 2>&1 & peers+=($$!); \
 	  $(GTLSSERVER) --mime-types-file=mime.types -d public 127.0.0.1 35443 leaf.key leaf.pem >peer.log 2>&1 & peers+=($$!); \
 	  $(GTLSSERVER) --mime-types-file=mime.types -r 1 -d public 127.0.0.1 35444 leaf.key leaf.pem >silent.log 2>&1 & peers+=($$!); \
 	  $(GTLSSERVER) --mime-types-file=mime.types -d public ::1 35443 leaf.key leaf.pem >v6.log 2>&1 & peers+=($$!); \
