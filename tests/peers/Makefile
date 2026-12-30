@@ -11,6 +11,7 @@ check: resolver
 	$(MAKE) -f tests/streaming/Makefile
 	$(MAKE) -f tests/eventsource/Makefile
 	$(MAKE) -f tests/http_retry/Makefile
+	$(MAKE) -f tests/browser_stream/Makefile
 	$(MAKE) -f tests/doh/Makefile
 	$(MAKE) -f tests/svcb/Makefile
 	$(MAKE) -f tests/navigation/Makefile

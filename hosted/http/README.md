@@ -329,6 +329,12 @@ before every call. The numeric address controls socket contact only.
 TLS, SNI and HTTP retain the origin hostname. There is no fallback to
 system resolution or other addresses. See the [pinned peer](../../tests/eventsource/routed.omg).
 
+The trusted `stream_exchange` adapter adds a policy-selected Cookie
+field and sets Origin on writes from the authorized HTTPS origin.
+It accepts only ordinary GET and BINARY, TEXT or JSON writes. Keep the
+adapter private to the [browser policy](../navigation/#authenticated-streaming-requests).
+Other streaming APIs retain their credential-free behavior.
+
 POST and PUT accept up to 65,536
 bytes, including an empty body, with BINARY (`application/octet-stream`),
 TEXT (`text/plain`) or JSON (`application/json`). The caller is responsible

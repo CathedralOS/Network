@@ -1,0 +1,301 @@
+// Single same-origin operation. Never expose cookies, Location or the
+// mutable browser session to the application callback.
+use {network_url}/target.omg as url;
+use {network_hosted_http}/fetch.omg as http;
+use {network_hosted_http}/streaming/source.omg;
+use {network_hosted_http}/pinning.omg;
+use {network_hosted_idna}/browser.omg as text_url;
+use {network_http}/syntax.omg;
+use {network_cookies}/cookie.omg;
+use {network_cookies}/jar.omg;
+use {omega}/language/core/collections/slice.omg;
+use browser.omg;
+use cookies.omg;
+use group.omg;
+use model.omg;
+use policy.omg;
+use slots.omg;
+use transport.omg;
+
+public trait Consumer<State> {
+    machine receive(
+        state: @mutable State,
+        status: u32,
+        media: @|http|::Header,
+        bytes: @[u8]
+    ) -> bool8
+        reaches none;
+}
+
+public data Result [copy] {
+    outcome: u8;
+    transport: u8;
+    status: u32;
+    delivered: u64;
+    accepted: u64;
+    ignored: u64;
+}
+
+data Head {
+    fields: |http|::Block;
+    invalid: bool8;
+    delivered: u64;
+}
+
+NoInput satisfies |source|::Producer<u64> {
+    machine produce(
+        unused: @mutable u64,
+        offset: u64,
+        window: @mutable [u8]
+    ) -> u64
+        reaches none
+    {
+        0
+    }
+}
+
+public machine send<State, const Sink: Consumer<State>>(
+    app: @mutable |browser|::Browser,
+    credentials: u8,
+    route: |pinning|::Destination,
+    partition: u64,
+    grant: @[u8],
+    method: u8,
+    path: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    options: @|http|::Transfer,
+    payload: @[u8],
+    state: @mutable State
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable empty: u64;
+    blocks? perform::<u64, State, NoInput, Sink>(
+        app,
+        credentials,
+        route,
+        partition,
+        grant,
+        method,
+        path,
+        address,
+        ca,
+        options,
+        payload,
+        0,
+        @mutable empty,
+        state
+    )
+}
+
+public machine upload<Input, State, const Reader: |source|::Producer<Input>, const Sink: Consumer<State>>(
+    app: @mutable |browser|::Browser,
+    credentials: u8,
+    route: |pinning|::Destination,
+    partition: u64,
+    grant: @[u8],
+    method: u8,
+    path: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    options: @|http|::Transfer,
+    length: u64,
+    input: @mutable Input,
+    state: @mutable State
+) -> Result
+    blocks?
+    terminates?
+{
+    transition length > 0 && length <= 268435456 {
+        true -> blocks? perform::<Input,
+        State, Reader, Sink>(app, credentials, route, partition, grant, method, path, address, ca, options, "", length, input, state), false -> refused()
+    }
+}
+
+machine refused(
+) -> Result {
+    Result { outcome: |model|::REFUSED, transport: |http|::REFUSED, .. }
+}
+
+machine perform<Input, State, const Reader: |source|::Producer<Input>, const Sink: Consumer<State>>(
+    app: @mutable |browser|::Browser,
+    credentials: u8,
+    route: |pinning|::Destination,
+    partition: u64,
+    grant: @[u8],
+    method: u8,
+    path: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    options: @|http|::Transfer,
+    payload: @[u8],
+    length: u64,
+    input: @mutable Input,
+    state: @mutable State
+) -> Result
+    blocks?
+    terminates?
+{
+    mutable page: |model|::Page;
+    let now: u64 = |policy|::now();
+    let authorized: bool8 = options.method == method && |pinning|::allowed(route, grant) && |browser|::bind(
+        app,
+        credentials,
+        false,
+        partition,
+        ca,
+        options.total_ms,
+        now
+    ) && prepare(app, @mutable page, grant, path, address, ca, partition, now);
+    let result: Result = match authorized {
+        false -> refused(),
+        true -> {
+            app.credentials = credentials;
+            app.session.last = now;
+            mutable field: [u8; 4096];
+            mutable ctx: |cookie|::Context = |group|::context(credentials, @app.session, @page.target, now, false);
+            ctx.safe_method = method == |http|::GET;
+            let selected: |jar|::Result = |group|::select_header(@mutable app.session, @page.target, @ctx, @mutable field[..]);
+            let n: u64 = selected.length;
+            match selected.status == |jar|::OK && n <= 4096 {
+                false -> Result { outcome: |model|::LIMIT, transport: |http|::REFUSED, .. },
+                true -> {
+                    // A write can reach the server even when reading fails.
+                    match method == |http|::POST || method == |http|::PUT {
+                        true -> |slots|::invalidate(@mutable app.session, 0),
+                        false -> {}
+                    };
+                    mutable head: Head;
+                    let reply: |http|::Response = blocks? |http|::stream_exchange::<Input, Head, State, Reader, forward::<State, Sink>>(
+                        @field[..n],
+                        route,
+                        grant,
+                        method,
+                        grant,
+                        path,
+                        ca,
+                        options,
+                        payload,
+                        length,
+                        input,
+                        @mutable head,
+                        state
+                    );
+                    finish(app, @mutable page, ctx, @head, @reply)
+                }
+            }
+        }
+    };
+    result
+}
+
+machine prepare(
+    app: @mutable |browser|::Browser,
+    page: @mutable |model|::Page,
+    grant: @[u8],
+    path: @[u8],
+    address: @[u8],
+    ca: @[u8],
+    partition: u64,
+    now: u64
+) -> bool8 {
+    page.target = |text_url|::prepare(address);
+    let allowed: bool8 = |transport|::apply(@mutable app.profile, page, now, true) == |model|::OK && |policy|::authorized(@app.session, @page.target, grant);
+    let size: u64 = page.target.path_length;
+    allowed && size > 0 && size <= 4096 && |slice|::bytes_equal(path, @page.target.path[..size]) && |policy|::pin(
+        @mutable app.session,
+        @page.target,
+        partition,
+        ca
+    )
+}
+
+machine forward<State, const Sink: Consumer<State>>(
+    head: @mutable Head,
+    state: @mutable State,
+    response: @|http|::Response,
+    headers: @|http|::Block,
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    match bytes.length == 0 {
+        true -> {
+            head.invalid = response.status < 200 || response.status >= 300 || !unique(headers, 0, false, false);
+            head.fields.bytes = headers.bytes;
+            head.fields.fields = headers.fields;
+            head.fields.length = headers.length;
+            head.fields.count = headers.count;
+        },
+        false -> {
+            head.delivered = head.delivered +| bytes.length;
+        }
+    };
+    !head.invalid && Sink::receive(state, response.status, @response.content_type, bytes)
+}
+
+machine unique(
+    fields: @|http|::Block,
+    i: u64,
+    media: bool8,
+    location: bool8
+) -> bool8
+    requires i <= 64
+    terminates by 64u64 - i
+{
+    let field: |http|::Field = match i < fields.count && i < 64 {
+        true -> fields.fields[i],
+        false -> |http|::Field { .. }
+    };
+    let content: bool8 = |syntax|::same(@fields.bytes[..], field.start, field.name_end, "content-type", true);
+    let moved: bool8 = |syntax|::same(@fields.bytes[..], field.start, field.name_end, "location", true);
+    transition {
+        i == fields.count -> true,
+        i >= 64 || (content && media) || (moved && location) -> false,
+        _ -> unique(fields, i + 1, media || content, location || moved)
+    }
+}
+
+machine finish(
+    app: @mutable |browser|::Browser,
+    page: @mutable |model|::Page,
+    prior: |cookie|::Context,
+    head: @Head,
+    reply: @|http|::Response
+) -> Result {
+    let now: u64 = |policy|::now();
+    let outcome: u8 = match {
+        head.invalid -> |model|::INVALID,
+        reply.outcome == |http|::REFUSED -> |model|::REFUSED,
+        reply.outcome == |http|::LIMIT -> |model|::LIMIT,
+        reply.outcome != |http|::OK || now < app.session.last || now < app.profile.last -> |model|::FAILED,
+        _ -> {
+            mutable current: |cookie|::Context = prior;
+            current.now = now;
+            app.session.last = now;
+            app.profile.last = now;
+            let slot: u64 = |slots|::find(@app.session, @page.target, 0);
+            match slot < 4 {
+                true -> {
+                    app.session.slots[slot].entry.body = 0;
+                },
+                false -> {}
+            };
+            |transport|::learn(@mutable app.profile, @page.target, @head.fields, current.registrable, now, 0);
+            mutable seen: |cookies|::Seen;
+            let target: |url|::Target = page.target;
+            |cookies|::accept(@mutable app.session, @target, @current, @head.fields, page, @mutable seen, 0);
+            |model|::OK
+        }
+    };
+    Result {
+        outcome: outcome,
+        transport: reply.outcome,
+        status: reply.status,
+        delivered: head.delivered,
+        accepted: page.accepted,
+        ignored: page.ignored
+    }
+}
