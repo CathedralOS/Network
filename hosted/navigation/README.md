@@ -90,7 +90,7 @@ libraries are trusted. The grant does not constrain the resolved IP range.
   reuse. Never save the response that changed a cookie. Cache policy handles lifetime, validators and refreshed
   metadata. Look up the exact path and query within the pinned origin,
   including for conditional requests. Use free slots first and then evict
-  the least recently used representation. An uncacheable response does
+  the least recently used representation eligible for eviction. An uncacheable response does
   not evict unrelated pages. A non-304 replacement invalidates the old
   representation even if the replacement cannot be stored.
   Reject unrelated 304 responses and changed content types.
@@ -255,6 +255,18 @@ to require a fresh match and clear partial results on failure.
   checks its target and route again. Reload applies to every child.
   The four private slots include the document. A larger working set
   may evict earlier entries.
+- Before each read, protect slots whose normalized paths and queries
+  occur later in this authorized group. A new response uses a free
+  slot or replaces the least recently used unprotected entry. When all
+  four slots are needed later, return the body without storing it.
+  For example, an activity page can insert a new sheet before four
+  cached dashboard sheets and still reuse all four on the same visit.
+- Protection affects eviction only. A cookie change, rejected 304
+  or replacement still invalidates prior entries. Each read checks its
+  own credentials, route, expiry and byte limits. Release all four
+  flags after each read, including on errors. The largest group
+  checks 28 later URLs across its eight requests, each against at
+  most four slots. It keeps the same four 64 KiB body buffers.
 - Reads run in order. A fresh hit makes no contact. A miss or conditional
   GET uses a separate connection. Prefer [concurrent discovery](#discover-resources-while-the-page-connection-is-open)
   for one visit or many cold requests. The [HTTP/3 API](../http3_browser/#cache-anonymous-subresources)
@@ -572,7 +584,7 @@ ambient proxy exclusion, a certificate for the address alone, an
 untrusted CA and rejection of a cross-origin redirect. The paired-origin
 cases also check delivery on the final connection, child refusal, trust
 and partition changes, cancellation and redirect exhaustion. The trace
-requires 69 TCP contacts and matching closes.
+requires 75 TCP contacts and matching closes.
 
 ## Independent same-origin resources
 

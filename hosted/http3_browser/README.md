@@ -191,7 +191,10 @@ Each slot uses the earlier deadline. For signed addresses, use the
 [validated group](../validated_navigation/README.md#load-cached-resources-for-that-page)
 to require a fresh match and clear partial results on failure.
 
-The document and its children share four slots. Misses run serially
+The document and its children share four slots. While reading the
+group, preserve slots needed by later jobs. If all are needed, deliver
+a new response without storing it. The [shared eviction rule](../navigation/#cache-anonymous-subresources)
+keeps the same four body buffers. Misses run serially
 with a new QUIC connection for each of them. Each transfer gets at
 most five seconds under the remaining group budget. The existing
 concurrent API continues to multiplex independent requests on one
@@ -489,13 +492,13 @@ Use the [quiche build](../http3/) and nginx with HTTP/3. Run
 `make -f tests/http3_browser/Makefile trace` on Linux with strace
 and OpenSSL, gzip, brotli, zstd and pigz. The [loopback application](../../tests/http3_browser/main.omg)
 uses nginx QUIC on ports 35448 and 35449. The fixture observes SNI,
-host, Alt-Used, cookies and paths. It checks 137 socket bindings with
+host, Alt-Used, cookies and paths. It checks 157 socket bindings with
 matching closes, including a wrong certificate, and no contact with a
 denied alternative. Two concurrent lower-level requests verify distinct
 cookie fields within the same connection.
 
 The [page cache cases](../../tests/http3_browser/cache.omg) compare
-[34 expected GETs](../../tests/http3_browser/cache.txt) against nginx.
+[52 expected GETs](../../tests/http3_browser/cache.txt) against nginx.
 They check an IDNA alias, gzip, query separation, fresh hits, reload,
 Age, date and tag validators, changed representations, duplicate Vary
 lines, wildcard refusal and cookie invalidation. A changed tag on 304 discards the old body. An
@@ -533,7 +536,7 @@ The [response timer cases](../../tests/http3_browser/deadlines.omg) use
 a rate-limited response and a short sibling. With one stream permitted
 the peer receives the sibling only after cancellation releases credit.
 The debug run checks STOP_SENDING with H3_REQUEST_CANCELLED on stream
-zero. Both stream limits require all 137 sockets to close.
+zero. Both stream limits require all 157 sockets to close.
 
 Use `make -f tests/http3_browser/Makefile streams` with nginx built
 with `--with-debug` for independent stream IDs. The [log comparison](../../tests/http3_browser/document.awk)
