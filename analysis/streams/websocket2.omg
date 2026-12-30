@@ -1,0 +1,401 @@
+// RFC 8441. Each HTTP/2 connection owns an independent setting and
+// stream sequence. Each active tunnel owns two WebSocket receivers.
+use h2_timeline.omg as http;
+use ws_timeline.omg as socket;
+use {network_http2}/frame.omg;
+use {network_http2}/connect.omg;
+use {network_http2}/websocket.omg as handshake;
+use {network_http2}/hpack.omg;
+use {network_websocket}/wire.omg;
+
+public data Connection {
+    permission: |connect|::Permission;
+    enabled: u64;
+    highest: u64;
+    stopped: bool8;
+    draining: bool8;
+}
+
+public data Tunnel {
+    owner: u64;
+    stream: u64;
+    enabled: u64;
+    request: u64;
+    response: u64;
+    status: u64;
+    sides: [|socket|::Side; 2];
+    offsets: [u64; 2];
+    ended: [bool8; 2];
+}
+
+// A live cursor borrows a single DATA envelope until drained.
+public data Cursor {
+    slot: u64;
+    owner: u64;
+    stream: u64;
+    client: bool8;
+    first: u64;
+    offset: u64;
+    stop: u64;
+    end_stream: bool8;
+}
+
+public data Kind [copy] {
+    # 1 case Ignored;
+    # 2 case Offered;
+    # 3 case Established;
+    # 4 case Rejected;
+    # 5 case Frame;
+    # 6 case Closed;
+    # 7 case Reset;
+    # 8 case Partial;
+    # 9 case NotEnabled;
+    # 10 case Unsupported;
+    # 11 case Invalid;
+    # 12 case Limit;
+    # 13 case Interrupted;
+}
+
+public data Event [copy] {
+    # 1 kind: Kind;
+    # 2 stream: u64;
+    # 3 enabled: u64;
+    # 4 request: u64;
+    # 5 response: u64;
+    # 6 status: u64;
+    # 7 reset_code: u64;
+    # 8 frame: |socket|::Event;
+    # 9 interrupted: u64;
+}
+
+// Use a stable nonzero owner for each connection. Pass the complete
+// validated HTTP/2 envelope, including the nine-byte header, and metadata
+// from next_opening for that same frame. Drain DATA before reusing bytes.
+public machine accept(
+    connection: @mutable Connection,
+    tunnels: @mutable [Tunnel],
+    cursor: @mutable Cursor,
+    owner: u64,
+    client: bool8,
+    packet: u64,
+    item: @|http|::Event,
+    opening: |http|::Opening,
+    bytes: @[u8]
+) -> Event {
+    let kind: u8 = item.frame.kind;
+    let stream: u64 = item.frame.stream;
+    let start: u64 = item.frame.start;
+    let stop: u64 = start +| item.frame.size;
+    let header: bool8 = |frame|::carries_headers(kind);
+    let result: Event = match {
+        !item.ready || connection.stopped -> Event { .. },
+        owner == 0 || packet == 0 || cursor.slot != 0 || start < 9 || start > stop || stop > bytes.length || item.frame.status != |frame|::OK || item.frame.length +| 9 != bytes.length ->
+            Event { kind: Kind::Invalid, stream: stream, .. },
+        !client && kind == |frame|::GOAWAY -> {
+            connection.draining = true;
+            Event { .. }
+        },
+        !client && kind == |frame|::SETTINGS -> {
+            connection.permission = |connect|::observe(connection.permission, @bytes[start..stop]);
+            match connection.permission {
+                |connect|::Permission::Enabled -> {
+                    match connection.enabled == 0 {
+                        true -> {
+                            connection.enabled = packet;
+                        },
+                        false -> {}
+                    };
+                    Event { .. }
+                },
+                |connect|::Permission::Invalid -> interrupt(connection, tunnels, owner),
+                _ -> Event { .. }
+            }
+        },
+        header && item.outcome != 0 && item.outcome != |hpack|::OK && item.outcome != |http|::INVALID_METADATA -> interrupt(connection, tunnels, owner),
+        stream == 0 || stream % 2 == 0 || opening.pushed || (header && !item.frame.end_headers) -> Event { .. },
+        client && header -> request(connection, tunnels, owner, item, opening),
+        header || kind == |frame|::DATA || kind == |frame|::RST_STREAM -> {
+            let slot: u64 = locate(tunnels, owner, stream, 0);
+            match slot < tunnels.length {
+                true -> route(@mutable tunnels[slot], cursor, slot, client, item, opening),
+                false -> Event { .. }
+            }
+        },
+        _ -> Event { .. }
+    };
+    result
+}
+
+machine request(
+    connection: @mutable Connection,
+    tunnels: @mutable [Tunnel],
+    owner: u64,
+    item: @|http|::Event,
+    opening: |http|::Opening
+) -> Event {
+    let stream: u64 = item.frame.stream;
+    let fresh: bool8 = stream > connection.highest;
+    match fresh {
+        true -> {
+            connection.highest = stream;
+        },
+        false -> {}
+    };
+    let kind: Kind = match {
+        !fresh -> {
+            let slot: u64 = locate(tunnels, owner, stream, 0);
+            match {
+                slot < tunnels.length -> {
+                    tunnels[slot].owner = 0;
+                    Kind::Invalid
+                },
+                opening.offer == |handshake|::Offer::Ordinary -> Kind::Ignored,
+                _ -> Kind::Invalid
+            }
+        },
+        opening.offer == |handshake|::Offer::Ordinary || opening.offer == |handshake|::Offer::OtherProtocol -> Kind::Ignored,
+        opening.offer != |handshake|::Offer::WebSocket || connection.draining || opening.end_stream || item.first == 0 -> Kind::Invalid,
+        connection.permission != |connect|::Permission::Enabled || item.first <= connection.enabled -> Kind::NotEnabled,
+        _ -> {
+            let available: u64 = locate(tunnels, 0, 0, 0);
+            match available < tunnels.length {
+                true -> {
+                    tunnels[available] = Tunnel {
+                        owner: owner,
+                        stream: stream,
+                        enabled: connection.enabled,
+                        request: item.first,
+                        ..
+                    };
+                    Kind::Offered
+                },
+                false -> Kind::Limit
+            }
+        }
+    };
+    Event {
+        kind: kind,
+        stream: stream,
+        request: item.first,
+        enabled: connection.enabled,
+        ..
+    }
+}
+
+machine locate(
+    tunnels: @[Tunnel],
+    owner: u64,
+    stream: u64,
+    slot: u64
+) -> u64
+    terminates by tunnels.length -| slot
+{
+    transition {
+        slot >= tunnels.length -> tunnels.length,
+        tunnels[slot].owner == owner && (owner == 0 || tunnels[slot].stream == stream) -> slot,
+        _ -> locate(tunnels, owner, stream, slot + 1)
+    }
+}
+
+machine route(
+    tunnel: @mutable Tunnel,
+    cursor: @mutable Cursor,
+    slot: u64,
+    client: bool8,
+    item: @|http|::Event,
+    opening: |http|::Opening
+) -> Event {
+    let side: u64 = match client {
+        true -> 0,
+        false -> 1
+    };
+    let kind: Kind = match {
+        item.frame.kind == |frame|::RST_STREAM -> Kind::Reset,
+        item.frame.kind == |frame|::DATA -> {
+            match side >= 2 || tunnel.response == 0 || tunnel.ended[side] {
+                true -> Kind::Invalid,
+                false -> {
+                    $cursor = Cursor {
+                        slot: slot +| 1,
+                        stream: tunnel.stream,
+                        owner: tunnel.owner,
+                        client: client,
+                        first: item.start,
+                        offset: item.frame.start,
+                        stop: item.frame.start +| item.frame.size,
+                        end_stream: item.frame.end_stream
+                    };
+                    Kind::Ignored
+                }
+            }
+        },
+        tunnel.response != 0 || item.first <= tunnel.request -> Kind::Invalid,
+        opening.reply == |handshake|::Reply::Interim && !opening.end_stream -> Kind::Ignored,
+        _ -> {
+            tunnel.response = item.first;
+            tunnel.status = item.status;
+            match {
+                opening.reply == |handshake|::Reply::Rejected -> Kind::Rejected,
+                opening.reply == |handshake|::Reply::Unsupported -> Kind::Unsupported,
+                opening.reply == |handshake|::Reply::Established && !opening.end_stream -> Kind::Established,
+                _ -> Kind::Invalid
+            }
+        }
+    };
+    mutable outcome: Event = result(tunnel, kind);
+    match kind == Kind::Reset {
+        true -> {
+            outcome.reset_code = item.frame.value;
+        },
+        false -> {}
+    };
+    outcome
+}
+
+machine result(
+    tunnel: @mutable Tunnel,
+    kind: Kind
+) -> Event {
+    match kind == Kind::Ignored || kind == Kind::Established || kind == Kind::Frame {
+        true -> {},
+        false -> {
+            tunnel.owner = 0;
+        }
+    };
+    Event {
+        kind: kind,
+        stream: tunnel.stream,
+        enabled: tunnel.enabled,
+        request: tunnel.request,
+        response: tunnel.response,
+        status: tunnel.status,
+        ..
+    }
+}
+
+// Call until cursor.slot is zero. A frame can span many DATA envelopes
+// and a single envelope can also carry many frames and an END_STREAM.
+public machine read(
+    tunnels: @mutable [Tunnel],
+    cursor: @mutable Cursor,
+    bytes: @[u8]
+) -> Event {
+    let slot: u64 = cursor.slot;
+    let side: u64 = match cursor.client {
+        true -> 0,
+        false -> 1
+    };
+    let start: u64 = cursor.offset;
+    let stop: u64 = cursor.stop;
+    let result: Event = match {
+        slot == 0 -> Event { .. },
+        slot > tunnels.length || side >= 2 || cursor.owner == 0 || start > stop || stop > bytes.length -> {
+            cursor.slot = 0;
+            Event { kind: Kind::Invalid, stream: cursor.stream, .. }
+        },
+        cursor.owner != tunnels[slot - 1].owner || cursor.stream != tunnels[slot - 1].stream -> {
+            cursor.slot = 0;
+            Event { kind: Kind::Invalid, stream: cursor.stream, .. }
+        },
+        start == stop -> {
+            cursor.slot = 0;
+            match cursor.end_stream {
+                true -> finish(@mutable tunnels[slot - 1], side),
+                false -> Event { .. }
+            }
+        },
+        _ -> payload(@mutable tunnels[slot - 1], cursor, side, @bytes[start..stop])
+    };
+    result
+}
+
+machine payload(
+    tunnel: @mutable Tunnel,
+    cursor: @mutable Cursor,
+    side: u64,
+    bytes: @[u8]
+) -> Event
+    requires side < 2
+{
+    let step: |socket|::Step = |socket|::observe(
+        @mutable tunnel.sides[side],
+        bytes,
+        cursor.client,
+        cursor.first,
+        tunnel.offsets[side],
+        tunnel.request,
+        tunnel.response
+    );
+    cursor.offset = cursor.offset +| step.consumed;
+    let kind: Kind = match {
+        step.status == |wire|::SHORT && step.consumed == bytes.length -> Kind::Ignored,
+        step.status == |wire|::OK && step.consumed > 0 -> {
+            tunnel.offsets[side] = tunnel.offsets[side] +| step.event.length;
+            Kind::Frame
+        },
+        step.status == |wire|::UNSUPPORTED -> Kind::Unsupported,
+        step.status == |wire|::LIMIT -> Kind::Limit,
+        _ -> Kind::Invalid
+    };
+    match (kind != Kind::Frame && kind != Kind::Ignored) || (cursor.offset == cursor.stop && !cursor.end_stream) {
+        true -> {
+            cursor.slot = 0;
+        },
+        false -> {}
+    };
+    mutable event: Event = result(tunnel, kind);
+    event.frame = step.event;
+    event
+}
+
+machine finish(
+    tunnel: @mutable Tunnel,
+    side: u64
+) -> Event
+    requires side < 2
+{
+    tunnel.ended[side] = true;
+    let received: @|socket|::Side = @tunnel.sides[side];
+    let kind: Kind = match {
+        received.cursor.size != 0 || !received.cursor.stream.closed || received.cursor.stream.opcode != 0 -> Kind::Partial,
+        tunnel.ended[0] && tunnel.ended[1] -> Kind::Closed,
+        _ -> Kind::Ignored
+    };
+    result(tunnel, kind)
+}
+
+public machine interrupt(
+    connection: @mutable Connection,
+    tunnels: @mutable [Tunnel],
+    owner: u64
+) -> Event {
+    let dropped: u64 = match owner == 0 || connection.stopped {
+        true -> 0,
+        false -> {
+            connection.stopped = true;
+            release(tunnels, owner, 0, 0)
+        }
+    };
+    Event { kind: Kind::Interrupted, interrupted: dropped, .. }
+}
+
+machine release(
+    tunnels: @mutable [Tunnel],
+    owner: u64,
+    slot: u64,
+    count: u64
+) -> u64
+    terminates by tunnels.length -| slot
+{
+    let total: u64 = match slot < tunnels.length && tunnels[slot].owner == owner {
+        true -> {
+            tunnels[slot].owner = 0;
+            count +| 1
+        },
+        false -> count
+    };
+    transition {
+        slot >= tunnels.length -> total,
+        _ -> release(tunnels, owner, slot + 1, total)
+    }
+}
