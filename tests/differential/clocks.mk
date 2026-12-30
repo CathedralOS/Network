@@ -24,3 +24,18 @@ compare-clocks:
 	for flags in '--clocks' '--align --clocks x' '--align --clock'; do \
 	  status=0; timeout 10 $(INSPECT) $(CLOCK_SRC) --compare $(CLOCK_SRC) $$flags >$(CLOCK_DIR)/empty 2>/dev/null || status=$$?; test $$status = 2; test ! -s $(CLOCK_DIR)/empty; \
 	done
+	# A constant shift cancels on every matched pair. The unmodified
+	# timestamps must still equal the independent TShark observations.
+	timeout 12 $(INSPECT) /dev/stdin --compare $(CLOCK_DIR)/delayed --align --clocks --calibrate 1 3.300001 4 6.300001 <$(SRC)/joins.pcap >$(CLOCK_DIR)/fixed
+	jq -r 'select(.kind=="clock_pair") | [.before_packet,.corrected_after_time,.after_packet,.after_time] | @tsv' $(CLOCK_DIR)/fixed | diff -u <(paste $(CLOCK_DIR)/original $(CLOCK_DIR)/revised) -
+	jq -es '.[-1].calibrated==15 and .[-1].later==15 and .[-1].reference_start=="1.000000000" and all(.[]|select(.kind=="clock_pair");.delta_seconds=="2.300001000" and .residual_seconds=="0.000000000" and .calibration=="mapped")' $(CLOCK_DIR)/fixed
+	# A 100 ppm difference in rate over 2.020 seconds. Compare the
+	# predicted residual independently on these integral-millisecond inputs.
+	timeout 12 $(INSPECT) $(SRC)/joins.pcap --compare $(CLOCK_DIR)/delayed --align --clocks --calibrate 1 3.300001 3.020202 5.320001 >$(CLOCK_DIR)/drift
+	jq -r 'select(.calibration=="mapped") | [.before_packet,.corrected_after_time,.residual_seconds] | @tsv' $(CLOCK_DIR)/drift | diff -u <(awk '$$2<=3.020 { change=($$2-1)/10000; printf "%s\t%.9f\t%.9f\n",$$1,$$2+change,change }' $(CLOCK_DIR)/original) -
+	jq -es '.[-1].outside_calibration==2 and .[-1].calibrated==13 and all(.[]|select(.calibration=="outside");.corrected_after_time==null and .residual_seconds==null)' $(CLOCK_DIR)/drift
+	# A binary half-nanosecond tie rounds later. Untimed packets stay untimed.
+	timeout 12 $(INSPECT) $(CLOCK_SRC) --compare $(CLOCK_SRC) --align --clocks --calibrate 56 56 57 57 | jq -es '.[0].calibration=="unavailable" and .[0].corrected_after_time==null and .[1].corrected_after_time=="56.502929688" and .[1].residual_seconds=="0.0000000005" and .[-1].unavailable==1'
+	for anchors in '1 2 3' '1 2 3 4 5' '1 2 1 3' '3 4 5 2' '0 0 1 1.0000000001' '0 0 18446744073.709551616 1' 'x 2 3 4'; do \
+	  status=0; timeout 10 $(INSPECT) $(CLOCK_SRC) --compare $(CLOCK_SRC) --align --clocks --calibrate $$anchors >$(CLOCK_DIR)/empty 2>/dev/null || status=$$?; test $$status = 2; test ! -s $(CLOCK_DIR)/empty; \
+	done
