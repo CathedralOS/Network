@@ -20,6 +20,20 @@ verify:
 	timeout 20 tshark -r "$$capture" -d tcp.port==18184,http -o tcp.check_checksum:TRUE -Y http.request -Tfields \
 	    -e tcp.srcport -e http.request.uri -e http.host </dev/null | sort -s -k1,1n >tshark.tsv
 	awk -F'|' '{split($$3,request," ");print $$1 "\t" request[2] "\t" $$4}' expected.log | cmp - tshark.tsv
+	# Require a complete guide exchange while the image reader
+	# has no receive credit. Request references come from TShark reassembly.
+	read -r zero opened writes reads <window
+	if test "$$zero" -gt 0; then
+	    timeout 20 tshark -r "$$capture" -d tcp.port==18184,http -o tcp.check_checksum:TRUE \
+	        -Y 'tcp.dstport==41911 && http.response.code==200' -Tfields \
+	        -e http.request_in -e frame.number -e http.request.uri </dev/null >guide.tsv
+	    test "$$(wc -l <guide.tsv)" = "$$(wc -l <41911.paths)"
+	    awk -v zero="$$zero" -v opened="$$opened" '
+	        $$1>zero && $$2>$$1 && (!opened || $$2<opened) {print; count++}
+	        END {exit !count}
+	    ' guide.tsv >progress.tsv
+	    echo "$$(wc -l <progress.tsv) guide responses paired while the image window was zero"
+	fi
 	log="../$$mode.log"
 	grep -aq 'Network reader has no device' "$$log"
 	grep -aq 'Network supervisor has no device' "$$log"
@@ -41,7 +55,7 @@ verify:
 	echo "PASS: $$mode IPv$$IP_VERSION $$(wc -l <expected.log) requests on exactly two connections"
 
 replay:
-	@for trial in gallery-4 preview-6; do
+	@for trial in gallery-4 reordered-6 preview-6 blocked-4 duplicate-6; do
 	    mode=$${trial%-*}
 	    family=$${trial#*-}
 	    out="build/$$trial"

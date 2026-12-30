@@ -11,6 +11,16 @@ capture:
 	    6) guest=2001:db8:1::15; peer=2001:db8:1::2;;
 	    *) exit 1;;
 	esac
+	# Neither a document nor a refused URL may cause a second resolution.
+	inspect --tsv dns.id,dns.answer.a,dns.answer.aaaa.high,dns.answer.aaaa.low,udp.checksum_status --where dns >dns.tsv
+	inspect --tsv dns.id --where "dns.qname=omega.invalid" >questions.tsv
+	test "$$(wc -l <questions.tsv)" = 3
+	awk -F '\t' -v family="$$IP_VERSION" '
+	    NR>1 && $$6!=2 {bad=1}
+	    NR==2 {question=$$2; if ($$3!="" || $$4!="" || $$5!="") bad=1}
+	    NR==3 {if ($$2!=question || (family==4 ? $$3!=167772674 : $$4!="2306139568115613696" || $$5!=2)) bad=1}
+	    END {exit bad || NR!=3}
+	' dns.tsv
 	inspect --tsv tcp.src_port --where \
 	    "tcp && !((ipv$$IP_VERSION.src==$$guest && ipv$$IP_VERSION.dst==$$peer) || (ipv$$IP_VERSION.src==$$peer && ipv$$IP_VERSION.dst==$$guest))" >other.tsv
 	test "$$(wc -l <other.tsv)" = 1
