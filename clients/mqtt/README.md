@@ -5,6 +5,8 @@ The application supplies an approved broker connection, a nonzero grant
 generation, monotonic milliseconds, and disjoint input and output buffers.
 For a dedicated TLS endpoint use the [hosted broker client](../../hosted/mqtt/).
 The transport-independent example below uses plain loopback.
+For two device-free clients using a shared network provider under
+pressure, follow the [Cathedral guest](../../examples/streams/mqtt/).
 
 1. Zero-initialize a fresh Session per connection. Call `start` with client
    ID, keep-alive seconds, timeout (1 to 3,600,000 ms) and independent

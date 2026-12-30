@@ -7,6 +7,7 @@ SHELL := /bin/bash
 
 include $(NETWORK)/examples/listening/peer.mk
 include $(NETWORK)/examples/streams/incoming/connect.mk
+include $(NETWORK)/examples/streams/mqtt/broker.mk
 include $(NETWORK)/examples/resources/dns/peers.mk
 include $(NETWORK)/examples/resources/gateway/origin.mk
 
@@ -28,7 +29,11 @@ run:
 	modes=(stream pressure)
 	export http_profile="$${TAP_GUEST:-sharing}"
 	if test "$${TAP_GUEST:-sharing}" = listening; then modes=(listener)
-	elif test "$${TAP_GUEST:-sharing}" = streams; then modes=(streams)
+	elif test "$${TAP_GUEST:-sharing}" = streams; then
+	    modes=(streams)
+	    if test "$${MQTT:-0}" = 1; then
+	        test "$${ACCEPT:-0}:$${DATAGRAM:-0}" = 0:0
+	    fi
 	elif test "$${TAP_GUEST:-sharing}" = gallery; then
 	    if test "$${RESET_ON_CLOSE:-0}" = 1; then
 	        test "$${RELOAD:-0}" = 0 && test "$${REDIRECTS:-0}" = 0 || exit 1
@@ -139,6 +144,8 @@ run:
 	elif test "$${TAP_GUEST:-sharing}" = gallery || test "$${TAP_GUEST:-sharing}" = resources; then
 	    make -C "$$MODE" --no-print-directory -f "$$NETWORK/examples/$$http_profile/peer.mk" prepare
 	    sed "s/listen 127.0.0.1/listen $$endpoint/" "$$NETWORK/examples/$$http_profile/nginx.conf" >"$$MODE/nginx.conf"
+	elif test "$$MODE" = streams && test "$${MQTT:-0}" = 1; then
+	    command -v ss >/dev/null
 	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
 	    test "$${ACCEPT:-0}" = 0
 	    if test "$$IP_VERSION" = 6; then
@@ -197,7 +204,10 @@ run:
 	if test "$$relay" = 1; then
 	    $(start_dns_tcp)
 	fi
-	if test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
+	if test "$$MODE" = streams && test "$${MQTT:-0}" = 1; then
+	    isolated
+	    $(start_mqtt)
+	elif test "$$MODE" = streams && test "$${DATAGRAM:-0}" = 1; then
 	    isolated
 	    timeout 100 "$$NETWORK/build/datagram-peer/datagram_peer" </dev/null >streams/peer.log 2>&1 &
 	    responder=$$!
@@ -302,10 +312,17 @@ run:
 	    grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' streams.log
 	    wait "$$responder"
 	fi
+	if test "$$MODE" = streams && test "$${MQTT:-0}" = 1; then
+	    grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' streams.log
+	    wait "$$subscriber"
+	    ss -Htan state established 'sport = :1883' >streams/live
+	fi
 	if test "$${ORIGIN_TLS:-0}" = 1; then wait "$$gateway"; fi
 	NET
 	    if test "$$mode" = streams; then
-	        if test "$${DATAGRAM:-0}" = 1; then
+	        if test "$${MQTT:-0}" = 1; then
+	            make --no-print-directory -f "$$NETWORK/examples/streams/mqtt/peer.mk" verify
+	        elif test "$${DATAGRAM:-0}" = 1; then
 	            make --no-print-directory -f "$$NETWORK/examples/streams/datagrams/peer.mk" verify
 	        elif test "$${ACCEPT:-0}" = 1; then
 	            make --no-print-directory -f "$$NETWORK/examples/streams/incoming/peer.mk" verify
