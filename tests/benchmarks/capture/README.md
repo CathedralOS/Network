@@ -319,6 +319,30 @@ No warmup or cache eviction. RSS is GNU time's peak in KiB.
 TShark runs a much larger dissector set and tracks connection state.
 These results apply to this specific stateless query and synthetic load.
 
+## Checksum findings across a million packets
+
+Run `make -f tests/benchmarks/capture/Makefile expert` on the same mixed
+input. Verify IPv4, TCP, UDP and ICMP checksums and select packets with a
+mismatch. TShark uses its expert and checksum fields. The inspector
+projects `expert.checksum`. The test restores the file-wide frame number
+after each 31,744-packet TShark session reset, then compares packet number
+and mismatch count for every selected row.
+
+On one Linux x86-64 run with Omega b74e4359 and TShark 4.4.19 the outputs
+matched on **98,304 packets with 131,072 mismatches** out of 1,015,808
+packets. GNU time measured each process through its own TSV output.
+Normalization, comparison and capture generation are outside the timing.
+
+| Reader | Elapsed seconds | User seconds | System seconds | Peak RSS KiB |
+| --- | ---: | ---: | ---: | ---: |
+| inspect | 2.39 | 2.24 | 0.13 | 2,072 |
+| tshark | 14.71 | 13.77 | 0.20 | 235,816 |
+
+The reader outputs differ in width. TShark emits four separate checksum
+status fields and performs additional dissection. This synthetic input
+reuses tuples. The measurement does not establish general throughput,
+coverage or severity parity.
+
 ## Rotating and joining 128 files
 
 Run `make -f tests/benchmarks/capture/Makefile series` on Linux x86-64 with GNU
