@@ -14,6 +14,7 @@ use {network_sockets}/model.omg;
 
 public data Result {
     clean: bool8;
+    dns_refused: bool8;
     closed: u64;
     asset: |model|::Account;
     page: |model|::Account;
@@ -60,7 +61,7 @@ public machine run(
 ) -> Result
     blocks?
 {
-    blocks? serve(gate, device, channel, ipv6, end, false, false)
+    blocks? serve(gate, device, channel, ipv6, end, Profile::Ordinary)
 }
 
 // Trusted policy choice made before either endpoint is attached.
@@ -73,7 +74,7 @@ public machine run_with_reset(
 ) -> Result
     blocks?
 {
-    blocks? serve(gate, device, channel, ipv6, end, true, false)
+    blocks? serve(gate, device, channel, ipv6, end, Profile::Signal)
 }
 
 public machine run_with_dns_tcp(
@@ -85,7 +86,26 @@ public machine run_with_dns_tcp(
 ) -> Result
     blocks?
 {
-    blocks? serve(gate, device, channel, ipv6, end, false, true)
+    blocks? serve(gate, device, channel, ipv6, end, Profile::Fallback)
+}
+
+public machine run_with_renewals(
+    gate: @|kernel|::Gate,
+    device: u64,
+    channel: |ipc|::Channel,
+    ipv6: bool8,
+    end: u64
+) -> Result
+    blocks?
+{
+    blocks? serve(gate, device, channel, ipv6, end, Profile::Renew)
+}
+
+data Profile [copy] {
+    case Ordinary;
+    case Signal;
+    case Fallback;
+    case Renew;
 }
 
 machine serve(
@@ -94,22 +114,24 @@ machine serve(
     channel: |ipc|::Channel,
     ipv6: bool8,
     end: u64,
-    reset_on_close: bool8,
-    dns_tcp: bool8
+    profile: Profile
 ) -> Result
     blocks?
 {
     mutable session: |broker|::Session;
     session.link.ipv6 = ipv6;
-    session.dns_tcp = dns_tcp;
+    let reset_on_close: bool8 = profile in Profile::Signal;
+    let renewals: bool8 = profile in Profile::Renew;
+    session.dns_tcp = profile in Profile::Fallback;
     session.link.idle.enabled = true;
-    let online: bool8 = blocks? |broker|::start(gate, device, end, @mutable session);
+    let online: bool8 = (!renewals || |broker|::enable_reuse(@mutable session)) && (blocks? |broker|::start(gate, device, end, @mutable session));
     let previous_closed: u64 = session.link.service.closed;
     mutable asset: |streams|::Endpoint;
     mutable page: |streams|::Endpoint;
     let control: |ipc|::Channel = |ipc|::Channel { receiver: session.rx, sender: session.tx };
     let now: u64 = |clock|::ms(|clock|::ticks(gate));
-    let granted: bool8 = online && attach(@mutable asset, @mutable session, channel, 4, 41910, now) && attach(
+    let refused: bool8 = renewals && online && !|broker|::approved(@mutable session, now);
+    let granted: bool8 = online && !refused && attach(@mutable asset, @mutable session, channel, 4, 41910, now) && attach(
         @mutable page,
         @mutable session,
         control,
@@ -153,9 +175,13 @@ machine serve(
     |streams|::revoke(@mutable page, @mutable session.broker, @mutable session.link.service);
     let closed: u64 = session.link.service.closed -| previous_closed;
     let cancelled: u64 = page.last.cancelled +| asset.last.cancelled;
-    let clean: bool8 = done && retired(@asset) && retired(@page) && session.link.service.active == 0 && closed > 0 && closed +| cancelled == 2;
+    let complete: bool8 = done && retired(@asset) && retired(@page) && session.link.service.active == 0 && closed > 0 && closed +| cancelled == 2;
+    let refreshed: bool8 = complete && (!renewals || (blocks? renew_sessions(gate, device, @mutable session)));
+    let released: bool8 = !renewals || |broker|::retire_authority(@mutable session);
+    let clean: bool8 = released && (refreshed || (refused && closed == 0 && session.link.service.active == 0));
     |nic|::release(@mutable session.link);
     match {
+        clean && refused -> |clock|::report(gate, "Network initial DNS grant retired before HTTP\n"),
         clean && closed == 2 -> |clock|::report(gate, "Network HTTP service released two orderly connections\n"),
         clean -> |clock|::report(gate, "Network HTTP service released one orderly connection and one cancelled session\n"),
         !done -> |clock|::report(gate, "Network HTTP provider stopped early\n"),
@@ -163,10 +189,91 @@ machine serve(
     };
     Result {
         clean: clean,
+        dns_refused: refused,
         closed: closed,
         asset: asset.last,
         page: page.last
     }
+}
+
+// The two original sockets have retired. Reuse the same supervisor
+// channel for another DNS flow, then at most one new HTTP connection.
+data Renewal [copy] {
+    case Served;
+    case Refused;
+    case Failed;
+}
+
+machine renew(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable |broker|::Session,
+    replace: bool8
+) -> Renewal
+    blocks?
+{
+    let prior_saved: u64 = session.direct_answer.saved;
+    let prior_expires: u64 = session.direct_answer.expires;
+    let parent: u64 = session.authority;
+    let looked_up: bool8 = blocks? |broker|::lookup_again(gate, device, session, replace);
+    let now: u64 = |clock|::ms(|clock|::ticks(gate));
+    let changed: u64 = match session.authority != 0 && session.authority != parent {
+        true -> 1,
+        false -> 0
+    };
+    let times: [u64; 6] = [
+        prior_saved,
+        prior_expires,
+        session.direct_answer.saved,
+        session.direct_answer.expires,
+        now,
+        changed
+    ];
+    |costs|::log(gate, "Network DNS lifetime", @times[..]);
+    let result: Renewal = match {
+        !looked_up -> Renewal::Failed,
+        !|broker|::approved(session, now) -> {
+            |clock|::report(gate, "Network renewal denied before stream grant\n");
+            Renewal::Refused
+        },
+        _ -> {
+            let port: u16 = match replace {
+                true -> 41913,
+                false -> 41912
+            };
+            mutable idle: |streams|::Endpoint;
+            mutable page: |streams|::Endpoint;
+            mutable visits: Visits;
+            let previous: u64 = session.link.service.closed;
+            let channel: |ipc|::Channel = |ipc|::Channel { receiver: session.rx, sender: session.tx };
+            let admitted: bool8 = attach(@mutable page, session, channel, 2, port, now);
+            let served: bool8 = admitted && (blocks? drive(gate, device, session, @mutable idle, @mutable page, @mutable visits, 500000));
+            |streams|::revoke(@mutable page, @mutable session.broker, @mutable session.link.service);
+            match served && retired(@page) && session.link.service.active == 0 && session.link.service.closed == previous +| 1 {
+                true -> {
+                    |clock|::report(gate, "Network renewed HTTP session released\n");
+                    Renewal::Served
+                },
+                false -> Renewal::Failed
+            }
+        }
+    };
+    result
+}
+
+machine renew_sessions(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable |broker|::Session
+) -> bool8
+    blocks?
+{
+    let result: bool8 = match blocks? renew(gate, device, session, false) {
+        Renewal::Served -> !((blocks? renew(gate, device, session, true)) in Renewal::Failed),
+        Renewal::Refused -> true,
+        Renewal::Failed -> false
+    };
+    result
 }
 
 machine retired(
@@ -211,6 +318,10 @@ machine visit(
     mutable reset: |frame|::Frame;
     let ok: bool8 = match {
         !endpoint.active -> true,
+        session.authority != 0 && endpoint.flow == 0 && !|broker|::approved(session, now) -> {
+            |streams|::revoke(endpoint, @mutable session.broker, @mutable session.link.service);
+            false
+        },
         !visits.reset_on_close -> blocks? |streams|::step(gate, endpoint, @mutable session.broker, @mutable session.link.service, sequence, tick, now),
         _ -> blocks? |streams|::step_with_reset(gate, endpoint, @mutable session.broker, @mutable session.link.service, sequence, tick, now, @mutable reset)
     };
