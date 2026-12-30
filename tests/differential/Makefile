@@ -24,10 +24,13 @@ compare:
 	  timeout 10 $(TSHARK) -n -r tools/inspect/fixtures/objects.pcap -q --export-objects http,"$$dir"; \
 	  timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --object 1 | cmp - "$$dir/intro"; \
 	  timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --object 2 | cmp - "$$dir/part"; \
+	  timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --large --object 1 | cmp - "$$dir/intro"; \
+	  timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --large --object 2 | cmp - "$$dir/part"; \
 	  printf 'first\n' | cmp - "$$dir/intro"; \
 	  { head -c8192 /dev/zero | tr '\000' A; printf 'final\n'; } | cmp - "$$dir/part"
 	$(EDITCAP) tools/inspect/fixtures/objects.pcap $(D)/object-gap.pcapng 11
 	status=0; timeout 10 $(INSPECT) $(D)/object-gap.pcapng --follow 1 --object 1 >$(D)/body || status=$$?; test $$status = 9; test ! -s $(D)/body
+	status=0; timeout 10 $(INSPECT) $(D)/object-gap.pcapng --follow 1 --large --object 1 >$(D)/body || status=$$?; test $$status = 9; test ! -s $(D)/body
 	status=0; timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --object 3 >$(D)/body || status=$$?; test $$status = 11; test ! -s $(D)/body
 	status=0; timeout 10 $(INSPECT) tools/inspect/fixtures/objects.pcap --follow 1 --object 0 >$(D)/body || status=$$?; test $$status = 2; test ! -s $(D)/body
 	timeout 10 $(INSPECT) --fields >$(D)/field-catalog

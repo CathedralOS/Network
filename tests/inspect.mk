@@ -50,6 +50,10 @@ inspect:
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --sequence --hex </dev/null >/dev/null 2>/dev/null ; test $$? = 2
 	$(SMALL_STACK) tools/inspect/fixtures/objects.pcap --follow 1 --objects </dev/null >build/reduced-objects.jsonl
 	cmp tools/inspect/fixtures/objects.jsonl build/reduced-objects.jsonl
+	(ulimit -s 3072; timeout 10 build/inspect/inspect tools/inspect/fixtures/objects.pcap --follow 1 --large --objects) | cmp - tools/inspect/fixtures/objects.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/objects.pcap --follow 1 --large --object 3 </dev/null >build/refused.bin 2>/dev/null ; test $$? = 11
+	test ! -s build/refused.bin
+	for arguments in '--objects 1' '--object' '--object 0' '--object 65' '--object 1 extra' '--decoded 1' '--http2 --objects'; do timeout 10 build/inspect/inspect tools/inspect/fixtures/objects.pcap --follow 1 --large $$arguments </dev/null >build/refused.bin 2>/dev/null ; test $$? = 2 && test ! -s build/refused.bin || exit 1; done
 	$(SMALL_STACK) tools/inspect/fixtures/export.pcap --follow 1 --raw-a </dev/null >build/export-a.bin
 	printf '\000\377AB\n' | cmp - build/export-a.bin
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/export.pcap --follow 1 --raw-b </dev/null >build/export-b.bin

@@ -226,6 +226,28 @@ long-stream: programs
 	timeout 120 $(TIME) -f 'tshark %e %U %S %M' $(TSHARK) -n -r build/long-stream.pcap -q -z follow,tcp,raw,0 | \
 	  perl -ne 'print pack("H*",$$1) if /^([0-9a-f]+)$$/' | cmp - build/long-stream.bin
 
+EDITCAP ?= editcap
+.PHONY: long-http
+long-http: programs
+	$(GENERATE) h </dev/null >build/bulk-http.pcap
+	ulimit -s 3072; $(INSPECT) build/bulk-http.pcap --follow 1 --large --objects | jq -es \
+	  'map([.number,.status,.length,.parts,.chunked])==[[1,200,2097152,1,false],[2,200,2097157,2,true]]'
+	@dir=$$(mktemp -d build/bulk-http.XXXXXXXX); \
+	  timeout 30 $(TSHARK) -n -r build/bulk-http.pcap -q --export-objects http,"$$dir"; \
+	  timeout 30 $(EDITCAP) -F pcapng build/bulk-http.pcap "$$dir/all.pcapng"; \
+	  ulimit -s 3072; \
+	  for file in build/bulk-http.pcap "$$dir/all.pcapng"; do \
+	    $(INSPECT) "$$file" --follow 1 --large --object 1 | cmp - "$$dir/fixed"; \
+	    $(INSPECT) "$$file" --follow 1 --large --object 2 | cmp - "$$dir/chunked"; \
+	  done
+	# The last response ends 3 empty TCP records (3 * 56 bytes) before
+	# EOF. Corrupt its last CRLF and try exporting the earlier object.
+	cp build/bulk-http.pcap build/late-framing.pcap
+	printf X | dd of=build/late-framing.pcap bs=1 seek=$$(($$(wc -c <build/late-framing.pcap)-169)) conv=notrunc status=none
+	status=0; $(INSPECT) build/late-framing.pcap --follow 1 --large --object 1 >build/refused-http || status=$$?; test $$status = 10; test ! -s build/refused-http
+	timeout 30 $(EDITCAP) -F pcapng build/bulk-http.pcap build/late-gap.pcapng 245
+	status=0; $(INSPECT) build/late-gap.pcapng --follow 1 --large --object 1 >build/refused-http || status=$$?; test $$status = 9; test ! -s build/refused-http
+
 # The 61-byte third PCAP record starts at byte 136 and carries 5 TCP
 # payload bytes. Require exact acceptance at the range bound.
 .PHONY: stream-capacity

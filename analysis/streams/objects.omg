@@ -3,7 +3,7 @@ use coding.omg;
 // contiguous and closed. Keep byte offsets, never packet-supplied filenames.
 use {network_http}/wire.omg as http;
 use opening.omg;
-use {network_http}/syntax.omg as s;
+use {network_http}/syntax.omg;
 
 public const OK: u8 = 1;
 public const INVALID: u8 = 2;
@@ -34,6 +34,18 @@ public data Catalog {
     rows: [Object; 64];
 }
 
+// The retained and external readers share one request/response policy.
+// The next input is a request when method is zero, a response otherwise.
+public const MORE: u8 = 5;
+public data Exchange {
+    requests: u64;
+    responses: u64;
+    client: u64;
+    server: u64;
+    method: u8;
+    interim: u8;
+}
+
 // Only OK authorizes reading the index, including objects before a bad suffix.
 public machine index(
     catalog: @mutable Catalog,
@@ -41,110 +53,126 @@ public machine index(
     responses: @[u8]
 ) -> u8 {
     catalog.count = 0;
+    mutable exchange: Exchange = Exchange { requests: requests.length, responses: responses.length, .. };
     transition {
         requests.length == 0 || responses.length == 0 -> INVALID,
         requests.length > 1048576 || responses.length > 1048576 -> LIMIT,
-        _ -> next(catalog, requests, responses, 0, 0)
+        _ -> retained(catalog, @mutable exchange, requests, responses, 640)
     }
 }
 
-machine next(
+// At most 64 groups of one request, 8 interim replies and one final reply.
+machine retained(
     catalog: @mutable Catalog,
+    exchange: @mutable Exchange,
     requests: @[u8],
     responses: @[u8],
-    client: u64,
-    server: u64
+    budget: u64
 ) -> u8
-    requires client <= requests.length, server <= responses.length
-    terminates by requests.length - client
+    terminates by budget
 {
-    let i: u64 = catalog.count;
-    mutable request: |http|::Stream;
-    let outcome: u8 = |http|::feed(@mutable request, @requests[client..], true);
-    let kind: u8 = |opening|::method(@requests[client..], @request.message);
-    let after: u64 = client +| request.message.consumed;
+    let client: u64 = exchange.client;
+    let server: u64 = exchange.server;
+    mutable stream: |http|::Stream;
+    stream.response_to_head = exchange.method == |opening|::HEAD;
+    stream.response_to_connect = exchange.method == |opening|::CONNECT;
     let status: u8 = match {
-        client == requests.length || server == responses.length -> INVALID,
-        i >= 64 || outcome == |http|::LIMIT -> LIMIT,
-        outcome != |http|::OK || kind == 0 || after <= client || after > requests.length -> INVALID,
-        _ -> {
-            catalog.rows[i].stream = 0;
-            catalog.rows[i].request = client;
-            catalog.rows[i].method = kind;
-            response(@mutable catalog.rows[i], responses, server, 8)
-        }
-    };
-    let past: u64 = match status == OK && i < 64 {
-        true -> {
-            catalog.count = i + 1;
-            catalog.rows[i].after
+        exchange.method == 0 && client < requests.length -> {
+            let result: u8 = |http|::feed(@mutable stream, @requests[client..], true);
+            let method: u8 = |opening|::method(@requests[client..], @stream.message);
+            accept(catalog, exchange, result, @stream.message, method, |coding|::ABSENT)
         },
-        false -> 0
+        exchange.method != 0 && server < responses.length -> {
+            let result: u8 = |http|::feed(@mutable stream, @responses[server..], true);
+            let encoding: u8 = |coding|::response(@stream.message, @responses[server..], 0, |coding|::ABSENT);
+            accept(catalog, exchange, result, @stream.message, 0, encoding)
+        },
+        _ -> INVALID
     };
     transition {
-        status != OK -> status,
-        after <= client || after > requests.length || past <= server || past > responses.length -> INVALID,
-        after == requests.length && past == responses.length -> OK,
-        _ -> next(catalog, requests, responses, after, past)
+        status != MORE -> status,
+        budget <= 1 -> LIMIT,
+        _ -> retained(catalog, exchange, requests, responses, budget - 1)
     }
 }
 
-machine response(
-    entry: @mutable Object,
-    bytes: @[u8],
-    start: u64,
-    remaining: u64
-) -> u8
-    requires start <= bytes.length
-    terminates by remaining
-{
-    mutable stream: |http|::Stream;
-    stream.response_to_head = entry.method == |opening|::HEAD;
-    stream.response_to_connect = entry.method == |opening|::CONNECT;
-    let status: u8 = |http|::feed(@mutable stream, @bytes[start..], true);
-    let end: u64 = start +| stream.message.consumed;
-    let code: u64 = stream.message.status_code;
-    let interim: bool8 = code < 200;
+public machine accept(
+    catalog: @mutable Catalog,
+    exchange: @mutable Exchange,
+    status: u8,
+    message: @|http|::Message,
+    method: u8,
+    encoding: u8
+) -> u8 {
+    let ordinal: u64 = catalog.count;
+    let client: u64 = exchange.client;
+    let server: u64 = exchange.server;
+    let after_request: u64 = client +| message.consumed;
+    let after_response: u64 = server +| message.consumed;
     let result: u8 = match {
-        status == |http|::LIMIT -> LIMIT,
-        status != |http|::OK || !stream.message.is_response || end <= start || end > bytes.length -> INVALID,
-        stream.message.tunnel -> HANDOFF,
-        interim && remaining == 0 -> LIMIT,
-        interim -> 0,
+        ordinal >= 64 || status == |http|::LIMIT -> LIMIT,
+        status != |http|::OK || message.consumed == 0 || server >= exchange.responses -> INVALID,
+        exchange.method == 0 ->
+            match {
+                method == 0 || message.is_response || after_request <= client || after_request > exchange.requests -> INVALID,
+                _ -> {
+                    catalog.rows[ordinal].request = client;
+                    exchange.method = method;
+                    exchange.client = after_request;
+                    exchange.interim = 0;
+                    MORE
+                }
+            },
+        !message.is_response || after_response <= server || after_response > exchange.responses -> INVALID,
+        message.tunnel -> HANDOFF,
+        message.status_code < 200 && exchange.interim >= 8 -> LIMIT,
+        message.status_code < 200 -> {
+            exchange.server = after_response;
+            exchange.interim = exchange.interim + 1;
+            MORE
+        },
         _ -> {
-            entry.after = end;
-            entry.response = start;
-            entry.status = code;
-            entry.length = stream.message.body_length;
-            entry.chunked = stream.message.chunked;
-            entry.encoding = |coding|::response(@stream.message, @bytes[start..end], 0, |coding|::ABSENT);
-            entry.count = stream.message.parts;
-            spans(entry, @stream.message, end, 0, 0)
+            let entry: @mutable Object = @mutable catalog.rows[ordinal];
+            entry.stream = 0;
+            entry.after = after_response;
+            entry.response = server;
+            entry.method = exchange.method;
+            entry.status = message.status_code;
+            entry.length = message.body_length;
+            entry.chunked = message.chunked;
+            entry.encoding = encoding;
+            entry.count = message.parts;
+            let valid: u8 = spans(entry, message, after_response, 0, 0);
+            catalog.count = ordinal + 1;
+            exchange.server = after_response;
+            exchange.method = 0;
+            match {
+                valid != OK -> INVALID,
+                client == exchange.requests && after_response == exchange.responses -> OK,
+                client >= exchange.requests || after_response >= exchange.responses -> INVALID,
+                _ -> MORE
+            }
         }
     };
-    transition {
-        result != 0 -> result,
-        remaining == 0 || end > bytes.length -> INVALID,
-        _ -> response(entry, bytes, end, remaining - 1)
-    }
+    result
 }
 
 machine spans(
     entry: @mutable Object,
     message: @|http|::Message,
     end: u64,
-    i: u64,
+    ordinal: u64,
     total: u64
 ) -> u8
-    requires i <= 64
-    terminates by 64u64 - i
+    requires ordinal <= 64
+    terminates by 64u64 - ordinal
 {
-    let n: u64 = match i < entry.count && i < 64 {
+    let length: u64 = match ordinal < entry.count && ordinal < 64 {
         true -> {
-            let part: |s|::Span = message.body[i];
+            let part: |syntax|::Span = message.body[ordinal];
             let start: u64 = entry.response +| part.offset;
             let stop: u64 = start +| part.length;
-            entry.parts[i] = Part { start: start, end: stop };
+            entry.parts[ordinal] = Part { start: start, end: stop };
             match start <= stop && stop <= end && stop - start == part.length {
                 true -> part.length,
                 false -> 0
@@ -153,8 +181,8 @@ machine spans(
         false -> 0
     };
     transition {
-        i == entry.count && total == entry.length -> OK,
-        i >= entry.count || i == 64 || n == 0 -> INVALID,
-        _ -> spans(entry, message, end, i + 1, total +| n)
+        ordinal == entry.count && total == entry.length -> OK,
+        ordinal >= entry.count || ordinal == 64 || length == 0 -> INVALID,
+        _ -> spans(entry, message, end, ordinal + 1, total +| length)
     }
 }

@@ -1,0 +1,160 @@
+use output.omg;
+use {network_tcp}/wire.omg as tcp;
+use {network_ipv4}/wire.omg as ip;
+use {network_pcap}/pcap.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/process_authority.omg as io;
+
+// Two independent HTTP requests on one TCP connection. Both responses
+// exceed the retained profile. The first body wraps the TCP sequence.
+data Connection {
+    format: |pcap|::Format;
+    client: u32;
+    server: u32;
+    number: u64;
+}
+
+public machine capture(
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    mutable connection: Connection;
+    connection.format = |pcap|::Format { little: true, snaplen: 65535, link_type: 101, .. };
+    connection.client = 100;
+    connection.server = 0xffff0000;
+    mutable header: [u8; 24];
+    mutable data: [u8; 32768];
+    |pcap|::write_header(@mutable header[..], connection.format) == 24 && |output|::send(@header[..]) && packet(@mutable connection, false, 2, "")
+        && packet(@mutable connection, true, 18, "") && packet(@mutable connection, false, 24, "GET /fixed HTTP/1.1\r\nHost: test.invalid\r\n\r\n")
+        && packet(@mutable connection, true, 24, "HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\nContent-Type: application/octet-stream\r\n\r\n")
+        && body(@mutable connection, @mutable data[..], 65) && packet(@mutable connection, false, 24, "GET /chunked HTTP/1.1\r\nHost: test.invalid\r\n\r\n")
+        && packet(@mutable connection, true, 24, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n200000\r\n")
+        && body(@mutable connection, @mutable data[..], 66) && packet(@mutable connection, true, 24, "\r\n5\r\nlast!\r\n0\r\n\r\n") && packet(
+        @mutable connection,
+        false,
+        17,
+        ""
+    ) && packet(@mutable connection, true, 17, "") && packet(@mutable connection, false, 16, "")
+}
+
+machine body(
+    connection: @mutable Connection,
+    data: @mutable [u8],
+    value: u8
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    fill(data, value, 0);
+    blocks_of_data(connection, data, 64)
+}
+
+machine fill(
+    data: @mutable [u8],
+    value: u8,
+    offset: u64
+)
+    terminates by data.length -| offset
+{
+    match offset < data.length {
+        true -> {
+            data[offset] = value;
+        },
+        false -> {}
+    };
+    transition {
+        offset >= data.length -> {},
+        _ -> fill(data, value, offset + 1)
+    }
+}
+
+machine blocks_of_data(
+    connection: @mutable Connection,
+    data: @[u8],
+    remaining: u64
+) -> bool8
+    reaches |io|::StandardOutput
+    terminates by remaining
+{
+    let sent: bool8 = packet(connection, true, 16, data) && packet(connection, false, 16, "");
+    transition {
+        !sent || remaining <= 1 -> sent,
+        _ -> blocks_of_data(connection, data, remaining - 1)
+    }
+}
+
+machine packet(
+    connection: @mutable Connection,
+    reverse: bool8,
+    flags: u16,
+    data: @[u8]
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let source: u32 = match reverse {
+        true -> 0xc0000202,
+        false -> 0xc0000201
+    };
+    let destination: u32 = match reverse {
+        true -> 0xc0000201,
+        false -> 0xc0000202
+    };
+    let network: |ip|::View = |ip|::View {
+        source: source,
+        destination: destination,
+        protocol: 6,
+        ttl: 64,
+        ..
+    };
+    let transport: |tcp|::View = |tcp|::View {
+        source_port: match reverse {
+            true -> 80,
+            false -> 49153
+        },
+        destination_port: match reverse {
+            true -> 49153,
+            false -> 80
+        },
+        flags: flags,
+        header_length: 20,
+        window: 65535,
+        sequence: match reverse {
+            true -> connection.server,
+            false -> connection.client
+        },
+        acknowledgment: match {
+            flags == 2 -> 0,
+            reverse -> connection.client,
+            _ -> connection.server
+        },
+        ..
+    };
+    mutable frame: [u8; 32808];
+    mutable record: [u8; 32824];
+    connection.number = connection.number +| 1;
+    let length: u64 = data.length +| 40;
+    let sent: bool8 = length >= 40 && length <= 32808 && |slice|::copy_bytes_range(data, @mutable frame[..], 0, 40, data.length) && |ip|::encode_header(
+        @mutable frame[..],
+        network,
+        length - 20
+    ) == 20 && |tcp|::encode_ipv4(@mutable frame[20..length], transport, source, destination) && |pcap|::write_packet(
+        @mutable record[..],
+        connection.format,
+        connection.number,
+        length,
+        @frame[..length]
+    ) == length + 16 && |output|::send(@record[..length + 16]);
+    let step: u32 = match (flags & 3) != 0 {
+        true -> 1,
+        false -> 0
+    };
+    let advance: u32 = step +% ((data.length & 0xffffffff) as u32);
+    match reverse {
+        true -> {
+            connection.server = connection.server +% advance;
+        },
+        false -> {
+            connection.client = connection.client +% advance;
+        }
+    };
+    sent
+}

@@ -5,6 +5,7 @@
 Choose a [TCP conversation](tcp.md) with complete evidence in both directions. [Object indexing](../views/objects.omg) validates the whole exchange before selecting a response. Treat all exported bytes as untrusted data. Run commands from the Network root.
 
 - [HTTP response objects](#http-response-objects)
+- [Large HTTP transfers](#large-http-transfers)
 - [HTTP/2 response objects](#http2-response-objects)
 
 ## HTTP response objects
@@ -32,6 +33,30 @@ complete SYN-to-FIN coverage in both directions and successful parsing of
 the entire [exchange](../../../analysis/streams/#complete-http-objects).
 A late hole disqualifies even the first response. A failed write can
 leave partial output. Always check the exit status.
+
+### Large HTTP transfers
+
+Use `--large` on an unchanged, seekable capture when the requests or
+responses exceed the retained 1 MiB per direction. The examples produce
+the same catalog and body as the commands above.
+
+```sh
+file=tools/inspect/fixtures/objects.pcap
+build/inspect/inspect "$file" --follow 1 --large --objects
+build/inspect/inspect "$file" --follow 1 --large --object 2 >build/large-body.bin
+```
+
+The [TCP index](tcp.md#large-transfers) shares its 1,048,576 payload
+observations across both directions. Each direction can contain up to
+2,147,483,647 bytes. The [HTTP/1.1 reader](../views/large/http.omg)
+checks fixed lengths, chunk syntax, trailers, close-delimited bodies
+and request pairing before exporting any object. It accepts up to 64
+final responses and 64 parts per body. A gap in the last object causes
+exit 9 even for `--object 1`. A malformed final chunk causes exit 10.
+
+This mode preserves content coding. Use the retained profiles for
+HTTP/2 or optional decoding. The [benchmark](../../../tests/benchmarks/capture/#large-http-export)
+compares both exported bodies with TShark.
 
 ### Decode a stored representation
 
