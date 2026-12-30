@@ -329,6 +329,38 @@ brotli. Two loopback listeners on ports 30710 and 30711 check shared
 HTTP/2 connections, request paths, path-scoped cookies, ordering across
 pages, independent failures and absence of contact on policy refusals.
 
+## Scheduled resources
+
+[scheduled.resources](scheduled.omg) uses the strict Browser profile
+and a single snapshot of credentials, with independent cancellation
+and deadlines for one to eight same-origin GETs. First bind a Browser
+to the origin through `browser.pages`. Supply fresh grants on every
+call. Keep the Browser and jobs private while the group is running.
+
+```omega
+let budgets: [u32; 2] = [500, 3000];
+let result: u8 = blocks? |scheduled|::resources::<State, Listener>(
+    @mutable app, |browser|::SAME_ORIGIN, route, partition, grant, ca,
+    3000, @budgets[..], @mutable jobs[..], @mutable state
+);
+```
+
+Implement the [HTTP observer](../http/#scheduling-individual-get-requests).
+Returning false on READY prevents submission. Returning false on ACTIVE
+stops only that request. An observer FINISHED event reports the HTTP
+transport outcome, before browser policy applies. Wait for the group
+to return OK and check each `page.outcome`. STOPPED indicates a declined
+job or cancellation including a 421 refusal. TIMEOUT marks expiry.
+Neither outcome publishes partial bytes or commits cookies or HSTS.
+Successful siblings apply their metadata in input order.
+
+Run `make -f tests/scheduled/Makefile trace` for the
+[nginx HTTP/2 example](../../tests/scheduled/main.omg). It cancels
+a response after its first bytes, expires a second, declines a third
+before contact and isolates a 421. The remaining responses complete on
+the same connection. A final independent GET checks that the cancelled
+responses could neither overwrite the cookie nor remove the HSTS rule.
+
 ## Trusted provider integration
 
 [provider.omg](provider.omg) is a transport boundary for application

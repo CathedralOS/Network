@@ -1,0 +1,243 @@
+use {network_hosted_http}/scheduled.omg as http;
+use {network_hosted_http}/fetch.omg;
+use {network_hosted_http}/pinning.omg;
+use {network_racing}/race.omg;
+use {network_navigation}/browser.omg;
+use {network_navigation}/scheduled.omg;
+use {network_navigation}/session.omg as nav;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+
+const SITE: [u8; 31] = "https://pool.fixture.test:30786";
+const BUDGETS: [u32; 6] = [3000, 2000, 500, 2000, 2000, 3000];
+
+machine route(
+) -> |pinning|::Destination {
+    mutable e: |race|::Candidate;
+    e.family = 4;
+    e.octets[0] = 127;
+    e.octets[3] = 2;
+    e.port = 30786;
+    e.grant = 75;
+    |pinning|::Destination::Pinned { endpoint: e }
+}
+
+data Tracker {
+    ready: u64;
+    finished: u64;
+    active: u64;
+    expired_at: u64;
+    observed: u64;
+    survivor_at: u64;
+    decline: bool8;
+    stopped: bool8;
+    ticks: u64;
+    outcome: [u8; 6];
+    submitted: [bool8; 6];
+}
+
+Listener satisfies |http|::Observer<Tracker> {
+    machine poll(
+        state: @mutable Tracker,
+        event: |http|::Progress
+    ) -> bool8
+        reaches none
+    {
+        let i: u64 = event.index;
+        let keep: bool8 = match {
+            i >= 6 -> false,
+            event.phase == |http|::READY -> {
+                state.ready = state.ready +| 1;
+                i != 3 && !state.decline
+            },
+            event.phase == |http|::FINISHED -> {
+                state.finished = state.finished +| 1;
+                state.outcome[i] = event.outcome;
+                state.submitted[i] = event.submitted;
+                match i {
+                    1 -> {
+                        state.observed = event.decoded;
+                    },
+                    2 -> {
+                        state.expired_at = event.elapsed_ms;
+                    },
+                    5 -> {
+                        state.survivor_at = event.elapsed_ms;
+                    },
+                    _ -> {}
+                };
+                true
+            },
+            i == 1 && event.status == 200 && event.decoded > 0 -> {
+                state.stopped = true;
+                false
+            },
+            i == 2 -> {
+                state.ticks = state.ticks +| 1;
+                true
+            },
+            _ -> {
+                state.active = state.active +| 1;
+                true
+            }
+        };
+        keep
+    }
+}
+
+machine main()
+    blocks?
+    terminates?
+{
+    mutable file: [u8; 4096];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1, @mutable file[..]);
+    let code: i32 = match arg {
+        |args|::ArgumentRead::Ok { length } ->
+            match length > 0 && length < 4096 {
+                true -> blocks? test(@file[..length]),
+                false -> 2
+            },
+        _ -> 2
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+machine address(
+    resource: @mutable |nav|::Resource,
+    url: @[u8]
+) {
+    resource.size = url.length;
+    resource.max_encoded = 65536;
+    resource.max_decoded = 65536;
+    _ = |slice|::copy_bytes_range(url, @mutable resource.address[..], 0, 0, url.length);
+}
+
+machine test(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable app: |browser|::Browser;
+    mutable seed: [|nav|::Resource; 1];
+    address(@mutable seed[0], "https://pool.fixture.test:30786/start");
+    let initial: u8 = blocks? |browser|::pages(@mutable app, |browser|::SAME_ORIGIN, route(), 5, @SITE[..], ca, 3000, @mutable seed[..]);
+    mutable jobs: [|nav|::Resource; 6];
+    address(@mutable jobs[0], "http://pool.fixture.test:30786/fast");
+    address(@mutable jobs[1], "https://pool.fixture.test:30786/cancel");
+    address(@mutable jobs[2], "https://pool.fixture.test:30786/expire");
+    address(@mutable jobs[3], "https://pool.fixture.test:30786/never");
+    address(@mutable jobs[4], "https://pool.fixture.test:30786/retry");
+    address(@mutable jobs[5], "https://pool.fixture.test:30786/survive");
+    mutable tracker: Tracker;
+    let invalid: [u32; 6] = [3000, 2000, 500, 0, 2000, 3000];
+    let declined: u8 = blocks? |scheduled|::resources::<Tracker, Listener>(
+        @mutable app,
+        |browser|::SAME_ORIGIN,
+        route(),
+        5,
+        @SITE[..],
+        ca,
+        3000,
+        @invalid[..],
+        @mutable jobs[..],
+        @mutable tracker
+    );
+    let result: u8 = blocks? |scheduled|::resources::<Tracker, Listener>(
+        @mutable app,
+        |browser|::SAME_ORIGIN,
+        route(),
+        5,
+        @SITE[..],
+        ca,
+        3000,
+        @BUDGETS[..],
+        @mutable jobs[..],
+        @mutable tracker
+    );
+    address(@mutable seed[0], "http://pool.fixture.test:30786/check");
+    let after: u8 = blocks? |browser|::pages(@mutable app, |browser|::SAME_ORIGIN, route(), 5, @SITE[..], ca, 3000, @mutable seed[..]);
+    transition {
+        initial != |nav|::OK || declined != |nav|::REFUSED || result != |nav|::OK -> 10 + (result as i32),
+        tracker.ready != 6 || tracker.finished != 6 || !tracker.stopped || tracker.ticks < 2 || tracker.submitted[3] -> 20,
+        tracker.observed == 0 || tracker.expired_at < 500 || tracker.survivor_at <= tracker.expired_at -> 21,
+        tracker.outcome[1] != |fetch|::CANCELLED || tracker.outcome[2] != |fetch|::TOTAL_TIMEOUT || tracker.outcome[3] != |fetch|::CANCELLED || tracker.outcome[4] != |fetch|::CANCELLED ->
+            30,
+        jobs[1].page.outcome != |nav|::STOPPED || jobs[1].page.length != 0 || jobs[2].page.outcome != |nav|::TIMEOUT || jobs[3].page.outcome != |nav|::STOPPED || jobs[4].page.outcome != |nav|::STOPPED ->
+            40,
+        jobs[0].page.outcome != |nav|::OK || jobs[0].page.length != 4 || @jobs[0].bytes[..4] != "fast" -> 50,
+        jobs[5].page.outcome != |nav|::OK || jobs[5].page.length != 8192 || jobs[0].connection == 0 || jobs[0].connection != jobs[5].connection ->
+            60 + (jobs[5].page.outcome as i32),
+        after != |nav|::OK || seed[0].page.status != 200 || seed[0].page.length != 4 || @seed[0].bytes[..4] != "kept" -> 70,
+        _ -> blocks? preflight(ca)
+    }
+}
+
+machine preflight(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable jobs: [|fetch|::Job; 2];
+    mutable policies: [|fetch|::JobPolicy; 2];
+    mutable tracker: Tracker;
+    tracker.decline = true;
+    jobs[0].size = 6;
+    _ = |slice|::copy_bytes_range("/never", @mutable jobs[0].path[..], 0, 0, 6);
+    jobs[1].size = 5;
+    _ = |slice|::copy_bytes_range("never", @mutable jobs[1].path[..], 0, 0, 5);
+    let budgets: [u32; 2] = [1000, 3000];
+    let bad: u8 = blocks? |http|::run::<Tracker, Listener>(
+        route(),
+        @SITE[..],
+        @SITE[..],
+        ca,
+        3000,
+        @budgets[..],
+        @mutable jobs[..],
+        @mutable policies[..],
+        @mutable tracker
+    );
+    jobs[1].path[0] = 47;
+    let short: u8 = blocks? |http|::run::<Tracker, Listener>(
+        route(),
+        @SITE[..],
+        @SITE[..],
+        ca,
+        3000,
+        @budgets[..1],
+        @mutable jobs[..],
+        @mutable policies[..],
+        @mutable tracker
+    );
+    let late: u8 = blocks? |http|::run::<Tracker, Listener>(
+        route(),
+        @SITE[..],
+        @SITE[..],
+        ca,
+        2999,
+        @budgets[..],
+        @mutable jobs[..],
+        @mutable policies[..],
+        @mutable tracker
+    );
+    let stopped: u8 = blocks? |http|::run::<Tracker, Listener>(
+        route(),
+        @SITE[..],
+        @SITE[..],
+        ca,
+        3000,
+        @budgets[..],
+        @mutable jobs[..],
+        @mutable policies[..],
+        @mutable tracker
+    );
+    transition {
+        bad != |fetch|::REFUSED || short != |fetch|::REFUSED || late != |fetch|::REFUSED -> 80,
+        stopped != |fetch|::OK || tracker.ready != 2 || tracker.finished != 2 || tracker.active != 0 -> 81,
+        tracker.submitted[0] || tracker.submitted[1] || jobs[0].response.outcome != |fetch|::CANCELLED || jobs[1].response.outcome != |fetch|::CANCELLED -> 82,
+        _ -> 0
+    }
+}
