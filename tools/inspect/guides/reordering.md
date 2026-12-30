@@ -57,8 +57,38 @@ For an ordered, independently verified full TCP direction, use
 [large replay](events.md#replay-a-complete-flow). It reads a seekable
 file and keeps the original packet supplying each final byte.
 
-The flag is unavailable on `--tcp`, UDP profiles, `--timeline`, DNS
-fallback, `--follow`, capture exports and direct object exports.
+## Mix services in capture order
+
+A [timeline](timeline.md) with a TCP binding also accepts `--reorder`.
+Use it after `--stats` or `--interval SECONDS` and before `--flows` or
+`--where`. TCP senders share the same 128 queue slots. UDP traffic
+such as DNS datagrams or QUIC headers bypasses the queue.
+
+```sh
+make -f tests/differential/Makefile reordered-timeline
+capture=build/differential/reorder/reordered-4
+build/inspect/inspect "$capture" --timeline dns:53,web:18184 --reorder \
+  --where 'frame.number=31' >request.jsonl
+build/inspect/inspect "$capture" --timeline dns:53,web:18184 --reorder \
+  --where 'tcp.stream=1 && frame.number>31' >reply.jsonl
+```
+
+The exported request names the earlier suffix with `reorder_source=30`
+even though the packet predicate excludes frame 30. The reply retains
+`web.request_in=31` even though the second filter excludes that request.
+Both files refer to original capture numbers. Neither includes missing
+source frames, raw request bytes or the URL.
+
+A TCP control row stays with the physical frame carrying SYN, FIN or RST.
+If a FIN accompanies future data, the timeline can show it before the
+message becomes available. A second physical FIN has its own row.
+Releasing the buffered payload never repeats that control. Packet and
+byte statistics count each selected capture frame once. Message totals
+and intervals count completions on their delivery frames.
+
+The flag is unavailable on `--tcp`, UDP-only service lists, standalone
+QUIC reports, DNS fallback, `--follow`, binary capture exports and
+direct object exports.
 Reordering acts within a sender. Replies received before evidence of
 their request may still lack a match. A parser can still reject an
 invalid or unsupported application message.

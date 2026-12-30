@@ -26,6 +26,11 @@ compare: reordered-payload
 reordered-payload:
 	$(MAKE) -s -f tests/differential/reorder.mk check
 
+.PHONY: reordered-timeline
+compare: reordered-timeline
+reordered-timeline: reordered-payload
+	$(MAKE) -s -f tests/differential/reorder-timeline.mk check
+
 .PHONY: repeated-payload
 compare: repeated-payload
 repeated-payload:
