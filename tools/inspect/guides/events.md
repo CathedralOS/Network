@@ -407,6 +407,30 @@ accumulates unpadded DATA.
   `http2.sequence_invalid`. Gaps and capacity omissions can instead
   yield `http2.history_lost`.
 
+To filter linked responses by request authority or path, use the
+following fields. The first command selects DATA and the second reveals
+sensitive values for the final response frames.
+
+```sh
+build/inspect/inspect build/timing.pcap --decode http2 38082 --where 'http2.type=0 && http2.response.request_authority=LOCAL && http2.response.request_path=/a'
+build/inspect/inspect build/timing.pcap --decode http2 38082 --tsv http2.streamid,http2.request_in,http2.response.request_authority,http2.response.request_path --where 'http2.complete=true'
+```
+
+The values come from the request's completed HPACK block and apply
+only on frames with `http2.request_in`. This includes linked resets
+from either endpoint. Authority comparison folds ASCII letters. Path
+preserves percent escapes and excludes queries and fragments.
+[TSV escaping and privacy](#filter-or-export-host-sni-and-paths)
+apply here too. The request's own fields keep their original names.
+
+These response fields opt into the [128-slot budget](#match-responses-by-request-host-and-path)
+in both capture order and file-backed replay. Matching frames borrow
+the slot through END_STREAM or RST_STREAM. Each connection has its
+own stream ID space. If full, the inspector keeps earlier requests,
+increments `request_text_limits`, skips affected linked frames and exits 4.
+`http2_summary.omitted_responses` counts skipped **frames**, since the
+same stream may have many linked DATA frames.
+
 To compare concurrent transfers, select final frames and inspect the
 origin of each response. The sample yields 15.566 ms on stream 3 and
 63.478 ms on stream 1.

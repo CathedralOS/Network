@@ -7,7 +7,8 @@ def supporting($operator):
 $escaped == [
   "http.host", "http.request.uri.path", "http.response.request_host",
   "http.response.request_path", "http2.headers.authority",
-  "http2.headers.path", "mqtt.topic", "sse.data", "sse.event", "sse.id",
+  "http2.headers.path", "http2.response.request_authority",
+  "http2.response.request_path", "mqtt.topic", "sse.data", "sse.event", "sse.id",
   "tls.handshake.extensions_server_name"
 ] and
 supporting("startswith") == $escaped and

@@ -1,0 +1,35 @@
+# Exercise the opt-in text budget across 129 independent requests
+# with the same stream IDs on three connections. Each connection
+# uses a different HPACK dynamic table.
+function frame(kind, flags, stream, payload) {
+    return octet(0) be16(length(payload)) octet(kind) octet(flags) be32(stream) payload
+}
+function literal(name, value) { return octet(64 + name) octet(length(value)) value }
+
+BEGIN {
+    settings = frame(4, 0, 0, "")
+    preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    get = octet(130) octet(134)
+    # Reuse authority and path at dynamic table indices 63 and 62.
+    indexed = get octet(191) octet(190)
+    for (flow = 1; flow <= 3; ++flow) {
+        connect(flow)
+        first = get literal(1, "peer" flow ".test") literal(4, "/flow/" flow "?private")
+        requests = preface settings frame(1, 5, 1, first)
+        for (stream = 3; stream <= 85; stream += 2)
+            requests = requests frame(1, 5, stream, indexed)
+        write_packet(flow, 0, 24, requests)
+    }
+    for (flow = 3; flow >= 1; --flow) {
+        responses = settings
+        for (stream = 85; stream >= 1; stream -= 2)
+            responses = responses frame(1, 5, stream, octet(136))
+        write_packet(flow, 1, 24, responses)
+    }
+    # The first exchange released its text. Reuse that slot for a
+    # new HEADERS split across two segments and a CONTINUATION.
+    write_packet(1, 0, 24, substr(frame(1, 1, 87, get), 1, 8))
+    write_packet(1, 0, 24, substr(frame(1, 1, 87, get), 9))
+    write_packet(1, 0, 24, frame(9, 4, 87, octet(191) octet(190)))
+    write_packet(1, 1, 24, frame(1, 5, 87, octet(136)))
+}
