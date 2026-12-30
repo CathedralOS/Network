@@ -221,8 +221,12 @@ package smoke tap:
 	export DNSMASQ="$${DNSMASQ:-dnsmasq}" QEMU OVMF
 	cd "$$dir"
 	if test "$@" = tap; then
-	    MDNS_CASE=approved make --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
-	    if test "$(MDNS)" = 1; then
+	    SNTP_CASE=observed MDNS_CASE=approved make --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
+	    if test "$(SNTP)" = 1; then
+	        mkdir alarm
+	        cp -a esp alarm/
+	        SNTP_CASE=alarm make -C alarm --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
+	    elif test "$(MDNS)" = 1; then
 	        mkdir alternate
 	        cp -a esp alternate/
 	        MDNS_CASE=alternate make -C alternate --no-print-directory -f "$$NETWORK/examples/sharing/tap.mk" run
