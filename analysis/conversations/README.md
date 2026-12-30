@@ -71,3 +71,15 @@ for midstream captures. The packet IDs can establish the observed opening
 even if a timestamp is absent or decreasing, in which case `measured`
 returns false. This measures the span at the capture point, without
 assuming one-way transit times or inferring endpoint state.
+
+## Stream numbers
+
+A retained conversation also has a zero-based `stream` counted separately
+for TCP and UDP in first-observation order. Numbering covers all scopes
+in that table. A superseding SYN receives a new stream, and opener
+retransmissions keep their existing number. Stream zero is valid.
+`Observation.slot` indexes the table and `Conversation.first` is the
+capture packet number used by follow. These identifiers serve distinct
+purposes. Observe every frame before filtering to reproduce the same
+stream numbers. Different grouping rules for tunnel headers, missing
+segments or endpoint reuse can yield different numbers in other tools.

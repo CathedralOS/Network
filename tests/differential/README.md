@@ -246,3 +246,11 @@ directions. The STUN fixture keeps three conversations in the table while
 emitting only one. A UDP predicate on the TCP fixture emits an empty
 selection summary. The independent [capacity check](../../benchmarks/capture/Makefile)
 retains the final occupied slot even after an over-budget tuple.
+
+The stream comparison also checks the zero-based number on each
+conversation. Selecting TCP stream 1 in the application capture with a
+reverse direction test yields the two packets sent from port 443.
+Exporting that stream with `--capture` preserves six timestamps, lengths,
+sequence numbers and sender ports as compared with TShark. The UDP check
+selects the other two STUN streams and verifies that a PCAPNG DNS reply
+selected by direction is byte-identical to the field-selected subset.

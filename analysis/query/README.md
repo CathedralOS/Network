@@ -134,3 +134,25 @@ Every comparison requires at least one satisfying endpoint. To exclude
 a port from both sides use `tcp && !(tcp.port=443)`. The expression
 `tcp.port!=443` also matches a connection between port 443 and a
 different port. Use the actual directional field names for projection.
+
+## Conversation predicates
+
+When `Program.flows` is true, supply `display.Context.first`, `reverse`
+and `stream` from the frame's unfiltered
+[conversation observation](../conversations/). Pass that context to
+`matches_in`. A zero first packet means no tracked conversation.
+Determine whether the observation was skipped or over budget before
+evaluating. Over-budget packets have unknown identity and the CLI
+excludes them even under negation.
+
+| Name | Meaning |
+| --- | --- |
+| flow.first | First packet number for either transport, one-based |
+| flow.reverse | Direction B to A is true, A to B is false |
+| tcp.stream | TCP conversation number, zero-based |
+| udp.stream | UDP conversation number, zero-based |
+
+All four are absent on untracked frames. The stream for the other
+transport is absent. Bare names test presence, including `flow.reverse`
+for either direction. Use `flow.reverse=true` for replies from B. The
+selector has no independent notion of request or response.

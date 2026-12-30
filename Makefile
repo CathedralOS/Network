@@ -57,6 +57,12 @@ inspect:
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --dns --where dns.answer.ttl </dev/null >build/dns-question.jsonl
 	test "$$(wc -l <build/dns-question.jsonl)" = 1
 	grep -Fq '"name":"example.test","request":1,"resolution":6,"delta_ticks":"6"' build/dns-question.jsonl
+	$(SMALL_STACK) tools/inspect/fixtures/application.pcap --conversations --where 'tcp.stream=1 && flow.reverse=true' </dev/null >build/tls-match.jsonl
+	grep -Fq '"first":9,"last":14' build/tls-match.jsonl
+	grep -Fq '"stream":1,"matched_packets":2,"first_match":10,"last_match":14' build/tls-match.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --dns --where 'udp.stream=0 && flow.reverse=true' </dev/null | cmp - build/dns-question.jsonl
+	status=0; timeout 10 build/inspect/inspect tools/inspect/fixtures/fragments.pcapng --reassemble --where tcp.stream </dev/null >build/invalid-flow.jsonl 2>/dev/null || status=$$?; test $$status = 2
+	test ! -s build/invalid-flow.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --capture </dev/null >build/capture-copy.pcap
 	cmp tests/replay/dns.pcap build/capture-copy.pcap
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --capture --where dns.answer.ttl </dev/null >build/capture-answer.pcap

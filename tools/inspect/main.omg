@@ -1,3 +1,5 @@
+use views/selection.omg;
+use {network_conversations}/observe.omg as c;
 use {network_conversations}/timing.omg as tm;
 use views/catalog.omg;
 use views/dns.omg;
@@ -118,10 +120,10 @@ machine buffered(
     blocks?
     reaches |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
-    mutable unused: [|tm|::Entry; 1];
+    mutable unused: [|tm|::Entry; 0];
     let code: i32 = match view == View::Conversations {
         true -> blocks? timed(path, field, predicate, mode, view, scratch),
-        false -> blocks? inspect(path, field, predicate, mode, view, scratch, @mutable unused[..0])
+        false -> blocks? inspect(path, field, predicate, mode, view, scratch, @mutable unused[..])
     };
     code
 }
@@ -158,6 +160,7 @@ machine inspect(
     let cols: |proj|::Columns = |proj|::parse(field, view == View::Tsv);
     let status: i32 = match {
         !cols.valid -> 2,
+        predicate.flows && view == View::Reassembly -> 13,
         !|obs|::no_nul(path) -> 3,
         _ ->
             match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
@@ -173,12 +176,17 @@ machine inspect(
                     };
                     state.index = 1;
                     mutable window: |input|::Window;
+                    mutable unused: [|c|::Table; 0];
                     let code: i32 = match |output|::heading(@mutable state.line, @cols) {
-                        true -> blocks? stream(@mutable state, @mutable window, file, @cols, scratch, entries, 0xffffffffffffffff),
+                        true ->
+                            match predicate.flows {
+                                true -> blocks? tracked(@mutable state, @mutable window, file, @cols, scratch, entries),
+                                false -> blocks? stream(@mutable state, @mutable window, file, @cols, scratch, entries, @mutable unused[..], 0xffffffffffffffff)
+                            },
                         false -> 6
                     };
                     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
-                    match closed in |fs|::UnitResult::Ok {
+                    let result_code: i32 = match closed in |fs|::UnitResult::Ok {
                         true ->
                             match code == 0 {
                                 true ->
@@ -196,6 +204,10 @@ machine inspect(
                                 false -> code
                             },
                         false -> 3
+                    };
+                    match result_code == 0 && state.flow_limit {
+                        true -> 12,
+                        false -> result_code
                     }
                 },
                 _ -> 3
@@ -209,12 +221,15 @@ machine inspect(
         8 -> fail("inspect: no TCP conversation with that first packet", 8),
         10 -> fail("inspect: incomplete, invalid or unsupported HTTP exchange", 10),
         11 -> fail("inspect: object number outside HTTP catalog", 11),
+        12 -> fail("inspect: flow filter table full, output omits untracked conversations", 4),
+        13 -> fail("inspect: flow filters require original frames and cannot select reassembled packets", 2),
         9 -> fail("inspect: incomplete or conflicting TCP direction, see --follow FIRST", 9),
         _ -> status
     }
 }
 
 data State {
+    flow_limit: bool8;
     view: View;
     stats: |stats|::Statistics;
     series: |bins|::Series;
@@ -231,6 +246,25 @@ data State {
 
 const REFILL: i32 = 7;
 
+// Allocate the predicate index only for a query using flow metadata.
+// Its lifetime ends before any endpoint table or aggregate output exists.
+machine tracked(
+    state: @mutable State,
+    window: @mutable |input|::Window,
+    file: |fs|::File,
+    filter: @|proj|::Columns,
+    scratch: @mutable [u8],
+    entries: @mutable [|tm|::Entry]
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead + |io|::StandardOutput + |io|::StandardError
+{
+    mutable tables: [|c|::Table; 1];
+    let code: i32 = blocks? stream(state, window, file, filter, scratch, entries, @mutable tables[..], 0xffffffffffffffff);
+    state.flow_limit = tables[0].limited != 0;
+    code
+}
+
 machine stream(
     state: @mutable State,
     window: @mutable |input|::Window,
@@ -238,6 +272,7 @@ machine stream(
     filter: @|proj|::Columns,
     scratch: @mutable [u8],
     entries: @mutable [|tm|::Entry],
+    tables: @mutable [|c|::Table],
     budget: u64
 ) -> i32
     blocks?
@@ -260,13 +295,13 @@ machine stream(
                 },
                 false -> {}
             };
-            scan(state, @mutable window.bytes[..n], filter, window.base, window.eof, scratch, entries, n)
+            scan(state, @mutable window.bytes[..n], filter, window.base, window.eof, scratch, entries, tables, n)
         }
     };
     transition {
         status != REFILL -> status,
         budget == 0 -> 4,
-        _ -> blocks? stream(state, window, file, filter, scratch, entries, budget - 1)
+        _ -> blocks? stream(state, window, file, filter, scratch, entries, tables, budget - 1)
     }
 }
 
@@ -278,6 +313,7 @@ machine scan(
     eof: bool8,
     scratch: @mutable [u8],
     entries: @mutable [|tm|::Entry],
+    tables: @mutable [|c|::Table],
     budget: u64
 ) -> i32
     reaches |io|::StandardOutput + |io|::StandardError
@@ -300,6 +336,7 @@ machine scan(
             match before >= base && before < after && after -| base <= bytes.length {
                 true ->
                     |capture|::emit(
+                        tables,
                         @mutable bytes[before -| base..after -| base],
                         before,
                         record,
@@ -323,6 +360,7 @@ machine scan(
                 @mutable state.sessions,
                 scratch,
                 entries,
+                tables,
                 @mutable state.fragments,
                 @mutable state.stats,
                 @mutable state.series,
@@ -346,7 +384,7 @@ machine scan(
         record.status == |rec|::Status::Unsupported -> fail("inspect: unsupported capture format", 5),
         record.status == |rec|::Status::Limit || budget == 0 -> 4,
         !ok -> 6,
-        _ -> scan(state, bytes, filter, base, eof, scratch, entries, budget - 1)
+        _ -> scan(state, bytes, filter, base, eof, scratch, entries, tables, budget - 1)
     }
 }
 
@@ -361,6 +399,7 @@ machine emit(
     sessions: @mutable |conv|::Sessions,
     scratch: @mutable [u8],
     entries: @mutable [|tm|::Entry],
+    tables: @mutable [|c|::Table],
     assembly: @mutable |fragments|::State,
     totals: @mutable |stats|::Statistics,
     series: @mutable |bins|::Series,
@@ -378,8 +417,7 @@ machine emit(
                 true -> |packet|::inspect_tree(@bytes[local..stop], r.link_type, r.original),
                 false -> |packet|::inspect(@bytes[local..stop], r.link_type, r.original)
             };
-            let context: |query|::Context = |query|::Context { number: index, record: r, .. };
-            let selected: bool8 = view != View::Reassembly && |query|::matches_in(predicate, @report, @bytes[local..stop], @context);
+            let selected: bool8 = view != View::Reassembly && |selection|::matches(tables, predicate, index, r, @report, @bytes[local..stop]);
             match {
                 view == View::Reassembly -> |fragments|::observe(assembly, line, index, r, @bytes[local..stop], @report, predicate),
                 view in View::Interval -> |interval|::observe(series, line, r, report.device_index, selected),
