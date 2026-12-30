@@ -1,5 +1,7 @@
 // The grant covers the whole local HTTP service. The path and
 // representation rules belong to the application on the other end.
+use costs.omg;
+use {cathedral_fetch}/idle.omg;
 use {runtime}/kernel.omg;
 use {runtime}/ipc/main.omg as ipc;
 use {cathedral_fetch}/runtime.omg as clock;
@@ -52,6 +54,7 @@ public machine run(
 {
     mutable session: |broker|::Session;
     session.link.ipv6 = ipv6;
+    session.link.idle.enabled = true;
     let online: bool8 = blocks? |broker|::start(gate, device, end, @mutable session);
     mutable asset: |streams|::Endpoint;
     mutable page: |streams|::Endpoint;
@@ -65,7 +68,18 @@ public machine run(
         41911,
         now
     );
-    let done: bool8 = granted && (blocks? drive(gate, device, @mutable session, @mutable asset, @mutable page, 500000));
+    mutable visits: Visits;
+    let done: bool8 = granted && (blocks? drive(gate, device, @mutable session, @mutable asset, @mutable page, @mutable visits, 500000));
+    let counters: [u64; 7] = [
+        session.link.idle.timers,
+        session.link.idle.signals,
+        session.link.idle.longest,
+        visits.turns,
+        visits.both,
+        visits.asset,
+        visits.page
+    ];
+    |costs|::log(gate, "Network resource waits", @counters);
     |streams|::revoke(@mutable asset, @mutable session.broker, @mutable session.link.service);
     |streams|::revoke(@mutable page, @mutable session.broker, @mutable session.link.service);
     let loaded: bool8 = retired(@asset) && asset.last.written == 96 && asset.last.read > 8192 && asset.last.cancelled == 0;
@@ -88,12 +102,20 @@ machine retired(
     endpoint.attempts == 1 && endpoint.closes == 1 && endpoint.rejected == 0 && endpoint.dropped == 0 && endpoint.last.high_water == 1 && endpoint.last.active == 0
 }
 
+data Visits {
+    turns: u64;
+    both: u64;
+    asset: u64;
+    page: u64;
+}
+
 machine drive(
     gate: @|kernel|::Gate,
     device: u64,
     session: @mutable |broker|::Session,
     asset: @mutable |streams|::Endpoint,
     page: @mutable |streams|::Endpoint,
+    visits: @mutable Visits,
     fuel: u64
 ) -> bool8
     blocks?
@@ -101,7 +123,14 @@ machine drive(
 {
     let tick: u64 = |clock|::ticks(gate);
     let now: u64 = |clock|::ms(tick);
-    let live: bool8 = fuel > 0 && |nic|::valid(@mutable session.link, now) && (blocks? |pump|::input(gate, device, @mutable session.link, now));
+    let incoming: |pump|::Input = match fuel > 0 && |nic|::valid(@mutable session.link, now) {
+        true -> blocks? |pump|::admit(gate, device, @mutable session.link, 0, now),
+        false -> |pump|::Input { .. }
+    };
+    let live: bool8 = incoming.healthy;
+    let asset_commands: u64 = asset.requests;
+    let page_commands: u64 = page.requests;
+    let together: bool8 = asset.flow != 0 && page.flow != 0;
     let first: bool8 = live && (!asset.active || (blocks? |streams|::step(
         gate,
         asset,
@@ -123,9 +152,38 @@ machine drive(
     mutable frame: |frame|::Frame;
     let done: bool8 = !asset.active && !page.active;
     let healthy: bool8 = second && (done || (blocks? |pump|::output(gate, device, @mutable session.link, @mutable frame, now)));
+    visits.turns = visits.turns +| 1;
+    match together {
+        true -> {
+            visits.both = visits.both +| 1;
+            visits.asset = visits.asset +| (asset.requests -| asset_commands);
+            visits.page = visits.page +| (page.requests -| page_commands);
+        },
+        false -> {}
+    };
+    // A received frame, transmitted frame or accepted command can make
+    // more work ready. Otherwise sleep until either channel or one tick.
+    let work: bool8 = incoming.received || frame.size > 0 || asset.requests != asset_commands || page.requests != page_commands;
+    let next: bool8 = healthy && (
+        done || work || (
+            blocks? |idle|::pause(
+                gate,
+                @mutable session.link.idle,
+                tick,
+                match asset.active {
+                    true -> asset.channel.receiver,
+                    false -> 0
+                },
+                match page.active {
+                    true -> page.channel.receiver,
+                    false -> 0
+                }
+            )
+        )
+    );
     transition {
-        !healthy || fuel == 0 -> false,
+        !next || fuel == 0 -> false,
         done -> true,
-        _ -> blocks? drive(gate, device, session, asset, page, fuel - 1)
+        _ -> blocks? drive(gate, device, session, asset, page, visits, fuel - 1)
     }
 }

@@ -230,7 +230,8 @@ An unfinished capture can already contain useful events. Check `open`,
 The `sse.data` predicate in the third inspection selects packet 12.
 The [event parser](../../../protocols/sse/) decodes UTF-8, replacing
 malformed sequences, then joins data lines with one LF. The exported
-value is `left\x0aright` in one TSV cell. Use `sse.data` alone to match
+value is `left\x0aright` in one TSV cell. For a partial match across that
+line break, use `sse.data contains "ft\x0ari"`. Use `sse.data` alone to match
 nonempty text or `sse.data_length=0` to include empty events. Protect
 command history and output when matching private data.
 
