@@ -158,11 +158,14 @@ that would need separate cleanup. On Linux x86-64, MQTT reserves
 a topic sample, the level 5 alias table and the per-flow exchange queues.
 
 [Application findings](findings.omg) project the first terminal transition
-of each HTTP sender and individual HTTP/2 frame errors into
-[diagnostic rows](../../guides/web.md#locate-failed-messages).
+of each HTTP, TLS or DNS sender and per-message issues into
+[diagnostic rows](../../guides/diagnostics.md).
 The adapters pass [pure evidence](../../../../analysis/streams/diagnosis.omg)
 to the same output and predicate path as completed messages. The summary
 still uses all sender outcomes, even if a filter hides a finding.
+[DNS](dns.omg) retains its separate message-relative query path.
+[Profile support](../../command/view.omg) drives command validation
+and the profile list in `--filters`.
 
 ## Trace a result
 

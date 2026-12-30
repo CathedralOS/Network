@@ -1,0 +1,154 @@
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+.ONESHELL:
+.PHONY: prepare verify replay
+.DEFAULT_GOAL := replay
+NETWORK ?= $(CURDIR)
+APP := $(NETWORK)/examples/resources/download
+
+define fixture
+	representation() {
+	    for label in 1 2 3 4; do
+	        printf "$$label\000\377~%.0s" {1..1024}
+	    done
+	    printf '5\000\377~%.0s' {1..9}
+	    printf 5
+	}
+endef
+
+prepare:
+	@mkdir site
+	printf 'resource%.0s' {1..1024} >site/asset
+	$(fixture)
+	representation >site/original.bin
+	test "$$(stat -c %s site/original.bin)" = 16421
+	touch -d @1700000000 site/original.bin
+	printf 'changed!' >site/changed.bin
+	touch -d @1700000010 site/changed.bin
+	case "$$MODE" in
+	    ranges|missing) echo 'default /original.bin;' >choice.conf;;
+	    replacement) echo 'default /changed.bin;' >choice.conf;;
+	    *) exit 1;;
+	esac
+	if test "$$MODE" = missing; then echo 'etag off;' >validator.conf
+	else echo 'etag on;' >validator.conf; fi
+
+include $(NETWORK)/examples/streams/capture.mk
+
+define evidence
+	case "$$mode" in
+	    ranges) count=5; status=0;;
+	    replacement) count=2; status=66;;
+	    missing) count=1; status=65;;
+	    *) exit 1;;
+	esac
+	$(inspect_segments)
+	awk -v family="$$family" -v mode="$$mode" -v prefix="$$summary" -f "$(APP)/sequence.awk" "$$summary.dns" "$$summary" >"$$summary.flows"
+	read -r asset page reset repeats repeated <"$$summary.flows"
+	awk -v mode="$$mode" -f "$(APP)/replies.awk" "$$summary.replies.hex"
+	for ((part=1;part<=count;part++)); do
+	    first=$$(((part-1)*4096))
+	    last=$$((first+4095))
+	    if test "$$part" = 5; then last=16420; fi
+	    printf 'GET /records.bin HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\n'
+	    if test "$$part" = 5; then printf 'Connection: close\r\n'; fi
+	    printf 'Range: bytes=%s-%s\r\n' "$$first" "$$last"
+	    if test "$$part" -gt 1; then printf 'If-Range: "6553f100-4025"\r\n'; fi
+	    printf '\r\n'
+	done >"$$summary.expected"
+	{ od -An -tx1 -v "$$summary.expected"|tr -d ' \n'; echo; } | cmp - "$$summary.requests.hex"
+	follow() { timeout 15 "$$inspect" "$$capture" --follow "$$@" </dev/null; }
+	follow "$$asset" --raw-a >"$$summary.asset"
+	printf 'GET /asset HTTP/1.1\r\nHost: omega.invalid:18184\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n' | cmp - "$$summary.asset"
+	follow "$$asset" --object 1 >"$$summary.concurrent"
+	printf 'resource%.0s' {1..1024} | cmp - "$$summary.concurrent"
+	if test "$$mode" = ranges; then
+	    follow "$$page" --large --raw-a | cmp - "$$summary.expected"
+	    follow "$$page" --large --decode http --tsv http.request.method,http.response.code,http.content_length >"$$summary.http"
+	    for part in {1..5}; do follow "$$page" --large --object "$$part"; done >"$$summary.download"
+	    representation | cmp - "$$summary.download"
+	else
+	    # Reset streams are ineligible for complete object export.
+	    result=0
+	    follow "$$page" --large --object 1 >"$$summary.refusal" 2>"$$summary.error" || result=$$?
+	    test "$$result" = 9
+	    test ! -s "$$summary.refusal"
+	    grep -q 'incomplete or conflicting' "$$summary.error"
+	    timeout 10 "$$inspect" "$$capture" --decode http 18184 --tsv http.request.method,http.response.code,http.content_length \
+	        --where 'tcp.port=41911' </dev/null >"$$summary.http"
+	fi
+	test "$$(wc -l <"$$summary.http")" = $$((1+2*count))
+	echo "PASS: IPv$$family $$mode SYNs $$asset $$page reset $$reset verified repeats $$repeats bytes $$repeated"
+endef
+
+verify:
+	@mode="$$MODE"
+	family="$$IP_VERSION"
+	summary="$$mode/trace"
+	capture="$$mode.pcap"
+	inspect="$(NETWORK)/build/inspect/inspect"
+	$(fixture)
+	$(evidence)
+	# TShark operates on the complete pcap independently of inspector.
+	timeout 12 tshark -nr "$$capture" -d tcp.port==18184,http -Y 'http && tcp.port==41911' \
+	    -Tfields -e frame.number -e http.request.method -e http.response.code -e http.content_length </dev/null >"$$summary.tshark"
+	tail -n+2 "$$summary.http" | cmp - "$$summary.tshark"
+	timeout 12 tshark -nr "$$capture" -o tcp.check_checksum:TRUE -Y 'tcp && tcp.checksum.status!=1' \
+	    -Tfields -e frame.number </dev/null >"$$summary.invalid"
+	test ! -s "$$summary.invalid"
+	for marker in 'Network reader has no device' 'Network supervisor has no device' 'Network concurrent HTTP asset verified' \
+	    'Network cross-origin range denied before write' "Cathedral kernel: initial program stopped: Returned($$status)"; do
+	    test "$$(grep -acF "$$marker" "$$mode.log")" = 1
+	done
+	awk -v mode="$$mode" '
+	    /^Network verified interval / {
+	        if ($$4!=4096*parts || $$5!=(parts==4 ? 37 : 4096) || $$6!=$$4+$$5) bad=1
+	        parts++
+	    }
+	    /^Network resuming download/ {if (parts!=1) bad=1; resumes++}
+	    /^Network HTTP resets / {if ($$4!=(mode=="ranges" ? 0 : 1)) bad=1; resets++}
+	    /^Network resource waits / {if ($$8>0 && $$10>0) overlap++}
+	    END {exit bad || parts!=(mode=="ranges" ? 5 : mode=="replacement" ? 1 : 0) ||
+	        resumes!=(mode=="missing" ? 0 : 1) || resets!=1 || overlap!=1}
+	' "$$mode.log"
+	case "$$mode" in
+	    ranges) grep -aFq 'Network HTTP service released two orderly connections' "$$mode.log";;
+	    replacement) grep -aFq 'Network refused replacement and kept 4096 bytes' "$$mode.log";;
+	    missing) grep -aFq 'Network refused interval without strong validator' "$$mode.log";;
+	esac
+	if test "$$mode" != ranges; then
+	    grep -aFq 'Network HTTP service released one orderly connection and one cancelled session' "$$mode.log"
+	fi
+	{
+	    echo '41910|1|GET /asset HTTP/1.1|omega.invalid:18184|200|8192|identity|close|-|-|-|-'
+	    for ((part=1;part<=count;part++)); do
+	        first=$$(((part-1)*4096))
+	        size=4096
+	        close=-
+	        if test "$$part" = 5; then size=37; close=close; fi
+	        bounds="$$first-$$((first+size-1))"
+	        tag='\x226553f100-4025\x22'
+	        validator="$$tag"
+	        if test "$$part" = 1; then validator=-; fi
+	        if test "$$mode" = missing; then tag=-; fi
+	        code=206
+	        interval="bytes $$bounds/16421"
+	        if test "$$mode:$$part" = replacement:2; then
+	            code=200; size=8; interval=-; tag='\x226553f10a-8\x22'
+	        fi
+	        echo "41911|$$part|GET /records.bin HTTP/1.1|omega.invalid:18184|$$code|$$size|identity|$$close|bytes=$$bounds|$$validator|$$interval|$$tag"
+	    done
+	} | cmp - <(LC_ALL=C sort "$$mode/access.log")
+	echo 'PASS: byte intervals, broker, nginx and TShark agree'
+
+replay:
+	@inspect="$(NETWORK)/build/inspect/inspect"
+	$(fixture)
+	for family in 4 6; do
+	    for mode in ranges replacement missing; do
+	        summary="build/guest-download-$$mode-$$family"
+	        capture="$$summary.pcap"
+	        gzip -dc "$(APP)/$$mode-$$family.pcap.gz" >"$$capture"
+	        $(evidence)
+	    done
+	done

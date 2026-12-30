@@ -441,6 +441,17 @@ the next mutually supported group and requests another ClientHello.
 A successful HTTP exchange confirms that both peers completed the
 handshake. The capture contains no session keys.
 
+## Stream diagnostics
+
+Run `make -f tests/differential/stream-expert.mk` after building the
+inspector. The [comparisons](stream-expert.mk) check OpenSSL fatal
+alert values, nghttpd cancellation and Unbound replies with two
+indistinguishable questions. [Generated streams](stream-expert.awk)
+exercise a partial record at EOF, a FIN while incomplete and a
+malformed length immediately after an event in the same TCP packet.
+The [certificate checks](certificate-peer.mk) distinguish a damaged
+list from a decoder limit.
+
 ## TLS controls
 
 [tls-controls.mk](tls-controls.mk) compares frame numbers, streams,

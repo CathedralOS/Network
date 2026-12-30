@@ -58,6 +58,12 @@ endif
 DNS_TCP ?= 0
 DNS_TTL ?= 0
 UPLOAD ?= 0
+DOWNLOAD ?= 0
+ifneq ($(DOWNLOAD),0)
+ifneq ($(GUEST):$(DOWNLOAD):$(SERVICE):$(UPLOAD):$(DNS_TCP):$(DNS_TTL),resources:1:0:0:0:0)
+$(error Select DOWNLOAD=1 only with GUEST=resources and no other resource profile)
+endif
+endif
 ifneq ($(SERVICE),0)
 ifneq ($(GUEST):$(SERVICE):$(UPLOAD):$(DNS_TCP):$(DNS_TTL),resources:1:0:0:0)
 $(error Select SERVICE=1 only with GUEST=resources and no other resource profile)
@@ -274,6 +280,11 @@ stage:
 	        grep -Fxq 'use refusal.omg as lookup;' "$$source"
 	        grep -Fq '|dispatch|::run_refusals(' "$$source"
 	    fi
+	elif test "$(DOWNLOAD)" = 1; then
+	    entry="$$stage/examples/resources/main.omg"
+	    sed -i 's/^use consumer.omg;$$/use download.omg as consumer;/;s/|provider|::run(/|provider|::run_with_reset(/' "$$entry"
+	    grep -Fxq 'use download.omg as consumer;' "$$entry"
+	    grep -Fq '|provider|::run_with_reset(' "$$entry"
 	elif test "$(UPLOAD)" = 1; then
 	    entry="$$stage/examples/resources/main.omg"
 	    sed -i 's/^use consumer.omg;$$/use upload.omg as consumer;/;s/|provider|::run(/|provider|::run_with_upload(/' "$$entry"
@@ -411,6 +422,7 @@ replay:
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-renewal
 	$(MAKE) --no-print-directory -f examples/resources/dns/service.mk replay replay-probes replay-gateway
 	$(MAKE) --no-print-directory -f examples/resources/upload/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/resources/download/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/reload/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/redirects/peer.mk replay

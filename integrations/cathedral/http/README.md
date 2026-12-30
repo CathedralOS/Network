@@ -51,6 +51,36 @@ kernel binding and imports shown in the [guest Build](../../../examples/resource
    use of one client structure. Cancellation discards local work
    without sending a reset.
 
+## Resume a download
+
+Use [`start_download`](client.omg) with a fresh zeroed `Download`, the
+absolute URL and independently known total size. It copies up to 4096
+URL bytes and records the size. The session checks the URL against
+its authorized origin at each request.
+
+1. Reserve enough requests on the session for the desired intervals.
+   Call `download_when_ready(gate, session, transfer, body)` with a
+   1–8192-byte destination. It requests the next contiguous interval,
+   shortening the last one to the exact remaining length.
+2. On `Received`, use precisely the returned body prefix at the
+   previous offset. The adapter advances `transfer.completed` only after
+   [206 and ETag validation](../../../clients/http/#read-a-byte-range)
+   and any required final shutdown. The first ETag is kept for the
+   next If-Range request. Stop when `completed == total`.
+3. Keep the transfer private. Only the same representation under the
+   same authority may continue it. A later connection needs a fresh
+   permit and HTTP session. There is no automatic reconnect.
+4. On failure the body and checkpoint are unchanged. Do not combine
+   a failed interval with previously accepted data. The example
+   aborts on a changed or missing ETag and reports the retained byte
+   count. The application decides whether to start over.
+
+The adapter holds the transfer, session, a 4864-byte request buffer,
+a 16384-byte frame buffer and an 8192-byte scratch area in addition
+to the caller's destination. The [live example](../../../examples/resources/download/)
+uses the same 4096-byte destination five times. No file writes or
+persistent checkpoint are implicit.
+
 ## Send a binary PUT
 
 Open the session exactly as above. Pass the gate, session, absolute URL,

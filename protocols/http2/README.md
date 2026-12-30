@@ -31,6 +31,44 @@ accounting or process encrypted bytes.
 Run `make check-protocols/http2 check-analysis/streams` and see
 [the inspector](../../tools/inspect/) for packet attribution.
 
+## WebSocket extended CONNECT
+
+The optional [RFC 8441 checks](websocket.omg) operate on decompressed
+header sections. The [setting tracker](connect.omg) and header checks
+are pure. The caller owns stream state, peer authentication, origin
+policy, deadlines and transport flow control.
+
+1. Track `Permission` separately for each connection, starting at
+   `Unseen`. Pass each validated server SETTINGS payload, without its
+   nine-byte envelope, to `connect.observe`. Only `Enabled` permits
+   sending an extended CONNECT. An ACK alone never enables it. A
+   value other than zero or one is invalid. Revocation after enablement
+   invalidates the connection, even within one SETTINGS frame.
+2. Decode complete HEADERS and CONTINUATION blocks in connection
+   order using one HPACK context per direction. For a client request
+   call `websocket.offer`. Require `WebSocket` and a fresh client stream
+   with its send side still open. Ordinary requests and other extended
+   protocols do not establish tunnels.
+3. Match `websocket.reply` on the same stream. `Interim` leaves the
+   offer pending. Only `Established` with an open stream admits DATA.
+   Rejection, malformed headers and unsupported selections leave DATA
+   outside the WebSocket decoder.
+4. Pass only the DATA content range to the
+   [incremental WebSocket receiver](../websocket/README.md#incremental-input).
+   Each tunnel and sending direction needs its own cursor. Client
+   masking and UTF-8 requirements apply. The HTTP/2 frame boundary
+   does not indicate the end of a WebSocket frame.
+
+The supported request has method CONNECT, protocol `websocket`,
+scheme `http` or `https`, authority, absolute path and version 13.
+The reader rejects legacy Key/Accept and Upgrade handshakes, a
+declared content length on the request or successful reply and
+duplicate required pseudo-fields. A 2xx reply can decline all offered
+extensions and subprotocols. A selected extension or subprotocol
+returns `Unsupported`. The reader does not interpret the offer lists,
+evaluate Origin policy or validate a URL for outbound use. See
+[the checks](connect_tests.omg) for positive and refusal paths.
+
 ## HPACK
 
 [The compression reader](hpack.omg) accepts a complete header block,
