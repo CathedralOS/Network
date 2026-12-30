@@ -75,10 +75,10 @@ endef
 # the two pure packages once across the matrix.
 .PHONY: check-browser browser-entry
 check-browser:
-	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=chromatic IP_VERSION=4 RELOAD=0 REDIRECTS=0
-	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=4 RELOAD=0 REDIRECTS=0
-	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=6 RELOAD=1 REDIRECTS=0
-	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=6 RELOAD=0 REDIRECTS=1
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=chromatic IP_VERSION=4 RELOAD=0 REDIRECTS=0 RESET_ON_CLOSE=0
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=4 RELOAD=0 REDIRECTS=0 RESET_ON_CLOSE=1
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=6 RELOAD=1 REDIRECTS=0 RESET_ON_CLOSE=0
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=6 RELOAD=0 REDIRECTS=1 RESET_ON_CLOSE=0
 
 browser-entry:
 	@$(prepare_source)

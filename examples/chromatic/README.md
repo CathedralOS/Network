@@ -107,8 +107,8 @@ make -f examples/cathedral/Makefile check-browser
 ```
 
 The [recipe](../cathedral/Makefile) stages four separate source trees.
-It compiles this linked document and the [gallery](../gallery/) for
-IPv4, then the [private cache](../gallery/reload/) and
+It compiles this linked document and the [gallery](../gallery/) with
+[reset on early close](../gallery/reset/) for IPv4, then the [private cache](../gallery/reload/) and
 [redirect chains](../gallery/redirects/) for IPv6. It checks the
 exported `omega_app_step` in each x86-64 shared library and compares
 the navigation and gallery cache tests on native and Psi. The check
