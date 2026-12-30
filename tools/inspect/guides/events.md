@@ -123,8 +123,9 @@ for quoting, operator rules and search limits.
 
 The TSV encoding uses `\xHH` byte escapes for whitespace, control and
 non-ASCII bytes, quotes, backslashes and a leading `=`, `+`, `-` or
-`@`. This keeps each value in a single cell. Oversize rows fail with
-exit 6. Treat decoded bytes as untrusted data.
+`@`. This keeps each value in a single cell. [The TSV writer](../views/payloads.omg)
+streams long escaped values through a 16 KiB buffer. A write error can
+leave a partial row. Check the exit code and treat the result as untrusted.
 
 ## Query HTTP/1.1 across conversations
 
@@ -199,12 +200,13 @@ Use `--decode sse PORT` on a cleartext EventSource capture. It reports
 each event at the packet containing its blank line. This works while the
 HTTP response is still open. Try the [nginx fixture](../../../tests/differential/sse-peer.pcap.gz)
 to see which events share a retry hint, then explicitly export their
-potentially sensitive event types and IDs.
+potentially sensitive event types, IDs and data.
 
 ```sh
 gzip -dc tests/differential/sse-peer.pcap.gz > build/sse-peer.pcap
 build/inspect/inspect build/sse-peer.pcap --decode sse 18181 --where 'sse.retry_ms=150'
 build/inspect/inspect build/sse-peer.pcap --decode sse 18181 --tsv tcp.stream,sse.number,sse.event,sse.id,sse.data_length,sse.retry_ms
+build/inspect/inspect build/sse-peer.pcap --decode sse 18181 --tsv sse.id,sse.data --where 'sse.data=left\x0aright'
 build/inspect/inspect build/sse-peer.pcap --follow 1 --large --decode sse --where 'sse.event=message && sse.id=second'
 ```
 
@@ -223,6 +225,15 @@ An unfinished capture can already contain useful events. Check `open`,
 | `sse.data_length`, `sse.type_length`, `sse.id_length` | Byte lengths after parsing, including LF between data lines |
 | `sse.retry_ms`, `sse.chunked` | Most recent valid retry hint if present, and whether HTTP used chunked transfer |
 | `sse.event`, `sse.id` | Case-sensitive text for predicates or explicit TSV columns. The default type is `message` |
+| `sse.data` | Case-sensitive dispatched data. Available for matching and explicit TSV columns |
+
+The `sse.data` predicate in the third inspection selects packet 12.
+The [event parser](../../../protocols/sse/) decodes UTF-8, replacing
+malformed sequences, then joins data lines with one LF. The exported
+value is `left\x0aright` in one TSV cell. For a partial match across that
+line break, use `sse.data contains "ft\x0ari"`. Use `sse.data` alone to match
+nonempty text or `sse.data_length=0` to include empty events. Protect
+command history and output when matching private data.
 
 Blank lines commit IDs, including ID-only records. Later events inherit
 the ID until a new ID or an empty reset. Each connection starts fresh.
