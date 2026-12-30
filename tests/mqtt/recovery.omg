@@ -1,0 +1,110 @@
+// Interrupt a QoS 2 transfer twice. First lose the PUBLISH before
+// transmission. Then close after PUBREC without writing PUBREL.
+use main.omg as peer;
+use {system}/network/network.omg as net;
+use {network_mqtt_client}/reconnect.omg as client;
+use {network_mqtt}/wire.omg;
+data Link = |client|::Link;
+data Event = |client|::Event;
+data Status = |client|::Status;
+
+machine test(
+    five: bool8
+) -> bool8
+    blocks?
+{
+    mutable link: Link;
+    let opened: bool8 = blocks? attempt(@mutable link, five, 1);
+    let published: bool8 = opened && |client|::lost(@mutable link, 7, |peer|::now()) == Status::Ready && blocks? attempt(@mutable link, five, 2);
+    published && |client|::lost(@mutable link, 7, |peer|::now()) == Status::Ready && blocks? attempt(@mutable link, five, 3)
+}
+
+machine attempt(
+    link: @mutable Link,
+    five: bool8,
+    number: u8
+) -> bool8
+    blocks?
+{
+    let address: |net|::EndpointAddress = |net|::ipv4_endpoint(127, 0, 0, 1, 19883);
+    let ok: bool8 = match blocks? |net|::NetworkService::connect_flow(address) {
+        |net|::FlowOutcome::Ok { flow } -> {
+            mutable socket: |net|::ConnectedFlow = move flow;
+            let complete: bool8 = blocks? exchange(link, @socket, five, number);
+            let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_flow(socket);
+            complete && (closed in |net|::NetworkUnitOutcome::Ok)
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine exchange(
+    link: @mutable Link,
+    flow: @|net|::ConnectedFlow,
+    five: bool8,
+    number: u8
+) -> bool8
+    blocks?
+{
+    mutable io: |peer|::Client;
+    let opened: Event = match {
+        number != 1 -> |client|::reconnect(link, 7, |peer|::now(), @mutable io.output[..]),
+        five -> |client|::start(link, 7, |peer|::now(), 30, 3000, "Continuity5", "", "local/data", 4096, 60, @mutable io.output[..]),
+        _ -> |client|::start(link, 7, |peer|::now(), 30, 3000, "Continuity4", "", "local/data", 0, 60, @mutable io.output[..])
+    };
+    let length: u64 = opened.write;
+    let sent: bool8 = opened.status == Status::Write && length > 0 && length <= 512 && blocks? |peer|::send(flow, @io.output[..length], 0, 64);
+    let response: Event = match sent {
+        true -> blocks? read(link, flow, @mutable io, 128),
+        false -> Event { status: Status::Failed, .. }
+    };
+    let count: u64 = response.write;
+    let ok: bool8 = match {
+        response.packet.kind != |wire|::CONNACK || response.packet.session != (number != 1) -> false,
+        number == 1 -> {
+            let pending: Event = |client|::publish(link, 7, |peer|::now(), "local/data", "resumed", 47, 2, @mutable io.output[..]);
+            response.status == Status::Ready && pending.status == Status::Write && io.output[0] == 52
+        },
+        response.status != Status::Write || count == 0 || count > 512 -> false,
+        number == 2 && io.output[0] != 60 -> false,
+        number == 3 && (io.output[0] != 98 || count != 4) -> false,
+        !(blocks? |peer|::send(flow, @io.output[..count], 0, 64)) -> false,
+        _ -> {
+            let result: Event = blocks? read(link, flow, @mutable io, 64);
+            match {
+                result.packet.id != 47 -> false,
+                number == 2 -> result.packet.kind == |wire|::PUBREC && result.write == 4 && io.output[0] == 98,
+                result.status != Status::Ready || result.packet.kind != |wire|::PUBCOMP || link.state.pending != 0 -> false,
+                _ -> {
+                    let bye: Event = |client|::disconnect(link, 7, |peer|::now(), @mutable io.output[..]);
+                    bye.write == 2 && blocks? |peer|::send(flow, @io.output[..2], 0, 4)
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine read(
+    link: @mutable Link,
+    flow: @|net|::ConnectedFlow,
+    io: @mutable |peer|::Client,
+    budget: u64
+) -> Event
+    blocks?
+    terminates by budget
+{
+    let start: u64 = io.at;
+    let end: u64 = io.used;
+    let event: Event = match start <= end && end <= 4096 {
+        true -> |client|::receive(link, 7, |peer|::now(), @io.input[start..end], @mutable io.output[..]),
+        false -> Event { status: Status::Failed, .. }
+    };
+    io.at = start +| event.consumed;
+    let again: bool8 = event.status == Status::Short && budget > 0 && blocks? |peer|::read(flow, io);
+    transition {
+        again && budget > 0 -> blocks? read(link, flow, io, budget - 1),
+        _ -> event
+    }
+}
