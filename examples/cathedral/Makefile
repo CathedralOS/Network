@@ -3,6 +3,7 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
+.DEFAULT_GOAL := check
 OMEGA ?= omega
 CATHEDRAL ?= ../Cathedral
 NETWORK := $(CURDIR)
@@ -10,6 +11,30 @@ SAMPLE := examples/cathedral
 GUEST ?= cathedral
 IP_VERSION ?= 4
 RELOAD ?= 0
+REDIRECTS ?= 0
+DNS_TCP ?= 0
+DNS_TTL ?= 0
+ifneq ($(DNS_TTL),0)
+ifneq ($(GUEST):$(DNS_TTL):$(DNS_TCP),resources:1:0)
+$(error Select DNS_TTL=1 only with GUEST=resources and DNS_TCP=0)
+endif
+endif
+ifneq ($(DNS_TCP),0)
+ifneq ($(GUEST):$(DNS_TCP),resources:1)
+$(error Select DNS_TCP=1 only with GUEST=resources)
+endif
+endif
+RESET_ON_CLOSE ?= 0
+ifneq ($(RESET_ON_CLOSE),0)
+ifneq ($(GUEST):$(RESET_ON_CLOSE):$(REDIRECTS):$(RELOAD),gallery:1:0:0)
+$(error Select RESET_ON_CLOSE=1 only with the original GUEST=gallery)
+endif
+endif
+ifneq ($(REDIRECTS),0)
+ifneq ($(GUEST):$(REDIRECTS):$(RELOAD),gallery:1:0)
+$(error Select REDIRECTS=1 only with GUEST=gallery and RELOAD=0)
+endif
+endif
 ifneq ($(RELOAD),0)
 ifneq ($(GUEST),gallery)
 $(error RELOAD=1 requires GUEST=gallery)
@@ -51,12 +76,41 @@ define stage_archive
 	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile stage APP="$$tmp"
 endef
 
-.PHONY: check stage replay smoke
-check:
-	@tmp=$$(mktemp -d)
+define prepare_source
+	tmp=$$(mktemp -d)
 	trap 'rm -rf -- "$$tmp"' EXIT
 	git -C "$(CATHEDRAL)" archive HEAD -- source/platform/{contracts/{network,reference},drivers/virtio-net,libraries/{network,user-runtime},services/network} | tar -xC "$$tmp"
 	$(stage_archive)
+endef
+
+# Compile each guest entry on a fresh staged source tree. Compare
+# the two pure packages once across the matrix.
+.PHONY: check-browser browser-entry
+check-browser:
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=chromatic IP_VERSION=4 RELOAD=0 REDIRECTS=0 RESET_ON_CLOSE=0
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=4 RELOAD=0 REDIRECTS=0 RESET_ON_CLOSE=1
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=6 RELOAD=1 REDIRECTS=0 RESET_ON_CLOSE=0
+	$(MAKE) --no-print-directory -f $(SAMPLE)/Makefile browser-entry GUEST=gallery IP_VERSION=6 RELOAD=0 REDIRECTS=1 RESET_ON_CLOSE=0
+
+browser-entry:
+	@$(prepare_source)
+	case "$(GUEST)" in
+	    chromatic)
+	        library=libcathedral_navigation_lab.so
+	        timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/navigation" "$$tmp/$(PACKAGE)/navigation/build.omg" </dev/null;;
+	    gallery)
+	        library=libcathedral_gallery.so
+	        if test "$(RELOAD)" = 1; then
+	            timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/private" "$$tmp/$(PACKAGE)/reload/build.omg" </dev/null
+	        fi;;
+	    *) exit 1;;
+	esac
+	timeout 240 "$(OMEGA)" build --target linux_x86_64 --build-dir "$$tmp/build/entry" "$$tmp/$(PACKAGE)/build.omg" </dev/null
+	readelf --wide --dyn-syms "$$tmp/build/entry/$$library" | awk '$$4=="FUNC" && $$5=="GLOBAL" && $$7!="UND" && $$8=="omega_app_step" {entries++} END {exit entries!=1}'
+
+.PHONY: check stage replay smoke
+check:
+	@$(prepare_source)
 	timeout 240 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/questions" "$$tmp/source/distribution/lab/network/Network/examples/cathedral/service/build.omg" </dev/null
 	if test -n "$(filter streams resources gallery,$(GUEST))"; then
 	    timeout 180 "$(OMEGA)" build --compare-tests --build-dir "$$tmp/build/streams" "$$tmp/source/distribution/lab/network/Network/integrations/cathedral/streams/build.omg" </dev/null
@@ -144,6 +198,22 @@ stage:
 	        grep -Fq '<|main|::omega_app_step6>' "$$build"
 	    fi
 	fi
+	if test "$(DNS_TTL)" = 1; then
+	    entry="$$stage/examples/resources/main.omg"
+	    sed -i 's/^use consumer.omg;$$/use renewal.omg as consumer;/;s/|provider|::run(/|provider|::run_with_renewals(/' "$$entry"
+	    grep -Fxq 'use renewal.omg as consumer;' "$$entry"
+	    grep -Fq '|provider|::run_with_renewals(' "$$entry"
+	    if test "$(IP_VERSION)" = 6; then
+	        source="$$stage/examples/resources/renewal.omg"
+	        sed -i 's/^const IPV6: bool8 = false;$$/const IPV6: bool8 = true;/' "$$source"
+	        grep -Fxq 'const IPV6: bool8 = true;' "$$source"
+	    fi
+	elif test "$(DNS_TCP)" = 1; then
+	    entry="$$stage/examples/resources/main.omg"
+	    grep -Fq '|provider|::run(' "$$entry"
+	    sed -i 's/|provider|::run(/|provider|::run_with_dns_tcp(/' "$$entry"
+	    grep -Fq '|provider|::run_with_dns_tcp(' "$$entry"
+	fi
 	if test "$(GUEST)" = events; then
 	    for dependency in clients/eventsource protocols/sse examples/events examples/events/subscription; do
 	        mkdir -p "$$stage/$$dependency"
@@ -166,11 +236,18 @@ stage:
 	if test "$(GUEST)" = gallery; then
 	    mkdir -p "$$stage/examples/gallery/reload"
 	    cp "$$NETWORK/examples/gallery/reload/"*.omg "$$stage/examples/gallery/reload/"
-	    if test "$(RELOAD)" = 1; then
+	    if test "$(RESET_ON_CLOSE)" = 1; then
+	        entry="$$stage/examples/gallery/main.omg"
+	        grep -Fq '|provider|::run(' "$$entry"
+	        sed -i 's/|provider|::run(/|provider|::run_with_reset(/' "$$entry"
+	        grep -Fq '|provider|::run_with_reset(' "$$entry"
+	    elif test "$(RELOAD)" = 1 || test "$(REDIRECTS)" = 1; then
+	        worker=refresh
+	        if test "$(REDIRECTS)" = 1; then worker=journey; fi
 	        entry="$$stage/examples/gallery/main.omg"
 	        grep -Fxq 'use consumer.omg;' "$$entry"
-	        sed -i 's/^use consumer.omg;$$/use refresh.omg as consumer;/' "$$entry"
-	        grep -Fxq 'use refresh.omg as consumer;' "$$entry"
+	        sed -i "s/^use consumer.omg;$$/use $$worker.omg as consumer;/" "$$entry"
+	        grep -Fxq "use $$worker.omg as consumer;" "$$entry"
 	    fi
 	fi
 	cp "$$NETWORK/examples/cathedral/link.json" "$$stage/examples/$(GUEST)/"
@@ -201,7 +278,10 @@ replay:
 	$(MAKE) --no-print-directory -f examples/listening/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/streams/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-dns
+	$(MAKE) --no-print-directory -f examples/resources/peer.mk replay-renewal
 	$(MAKE) --no-print-directory -f examples/gallery/peer.mk replay
 	$(MAKE) --no-print-directory -f examples/gallery/reload/peer.mk replay
+	$(MAKE) --no-print-directory -f examples/gallery/redirects/peer.mk replay
 
 include examples/cathedral/guest.mk

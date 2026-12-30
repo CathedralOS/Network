@@ -90,3 +90,5 @@ The caller reserves 4864 request bytes, 16384 response bytes and a
 separate body slice. The [gallery reload](../../../examples/gallery/reload/)
 binds a cache decision to the exact serialized request and response,
 including the validator and selected variant fields.
+The [redirect exercise](../../../examples/gallery/redirects/) uses the
+same buffers to authorize each new GET and withhold intermediate bodies.

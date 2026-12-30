@@ -13,6 +13,7 @@ use {network_navigation}/browser.omg as navigation;
 use {network_racing}/race.omg;
 use {network_url}/target.omg as url;
 use {network_cors}/cors.omg;
+use {network_cors}/redirect.omg;
 use {network_http}/syntax.omg;
 use {system}/time/time_host.omg as timer;
 
@@ -60,6 +61,8 @@ data Gate {
     plan: |cors|::Plan;
     permission: |cors|::Permit;
     deadline: u64;
+    redirects: bool8;
+    location: |http|::Header;
     allow_put: bool8;
     partial: bool8;
     interval: |ranges|::Interval;
@@ -222,7 +225,6 @@ machine execute<State, const Send: Driver<State>>(
     mutable gate: Gate;
     gate.resume = resume;
     gate.deadline = now() +| (limits.total_ms as u64);
-    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: grant.peer };
     let source: |url|::Target = |url|::prepare(grant.source);
     let destination: |url|::Target = target (app, grant, request.address, limits, extended_roots);
     let policy: |cors|::Context = |cors|::Context {
@@ -231,14 +233,37 @@ machine execute<State, const Send: Driver<State>>(
         partition: grant.partition,
         ..
     };
+    blocks? attempt::<State, Send>(app, grant, request, limits, local, @source, @destination, @policy, @mutable gate, cache, state)
+}
+
+// Both ordinary and redirecting GETs pass the same permission and
+// delivery checks. Each redirected request starts with a fresh gate
+// and retains the first hop's absolute deadline.
+machine attempt<State, const Send: Driver<State>>(
+    app: @|navigation|::Browser,
+    grant: @Grant,
+    request: @Request,
+    limits: Limits,
+    local: @[u8],
+    source: @|url|::Target,
+    destination: @|url|::Target,
+    policy: @|cors|::Context,
+    gate: @mutable Gate,
+    cache: @mutable |permit|::Cache,
+    state: @mutable State
+) -> |browser|::Result
+    blocks?
+    terminates?
+{
+    let route: |pinning|::Destination = |pinning|::Destination::Pinned { endpoint: grant.peer };
     mutable actual: |http|::Cross;
     gate.plan = |browser|::prepare(
         route,
         grant.destination,
         grant.allow_options,
-        @source,
-        @destination,
-        @policy,
+        source,
+        destination,
+        policy,
         request.accept,
         request.language,
         request.requested_with,
@@ -246,22 +271,33 @@ machine execute<State, const Send: Driver<State>>(
         @mutable actual
     );
     mutable preflight: |http|::Cross;
+    actual.opaque_origin = policy.opaque_origin;
+    preflight.opaque_origin = policy.opaque_origin;
     let started_ms: u64 = now();
-    let cached: bool8 = grant.allow_options && |permit|::reusable(cache, @gate.plan, @actual, route, app.origin_generation, local, grant.trust_file, started_ms);
+    let cached: bool8 = !gate.redirects && grant.allow_options && |permit|::reusable(
+        cache,
+        @gate.plan,
+        @actual,
+        route,
+        app.origin_generation,
+        local,
+        grant.trust_file,
+        started_ms
+    );
     let ready: u8 = match {
         destination.status != |url|::OK || gate.plan.credentialed || !gate.plan.send_origin -> |browser|::REFUSED,
         gate.plan.action == |cors|::CHECK -> |browser|::OK,
         gate.plan.action != |cors|::PREFLIGHT || !grant.allow_options || !|browser|::preflight_fields(@gate.plan, @mutable preflight) -> |browser|::REFUSED,
         cached -> |browser|::OK,
         _ -> blocks? exchange::<State,
-        Send>(grant, local, @preflight, limits, "", @mutable gate, state)
+        Send>(grant, local, @preflight, limits, "", gate, state)
     };
     let outcome: u8 = match ready == |browser|::OK {
         true -> blocks? exchange::<State,
-        Send>(grant, local, @actual, limits, "", @mutable gate, state), false -> ready
+        Send>(grant, local, @actual, limits, "", gate, state), false -> ready
     };
     match {
-        outcome != |browser|::OK || gate.plan.action != |cors|::PREFLIGHT -> {
+        gate.redirects || outcome != |browser|::OK || gate.plan.action != |cors|::PREFLIGHT -> {
             |permit|::revoke(cache);
         },
         cached -> {},
@@ -269,7 +305,7 @@ machine execute<State, const Send: Driver<State>>(
             |permit|::remember(cache, @gate.permission, @actual, route, app.origin_generation, local, grant.trust_file, started_ms, now());
         }
     };
-    finish(@mutable gate, outcome)
+    finish(gate, outcome)
 }
 
 machine finish(
@@ -420,6 +456,36 @@ machine selection(
     }
 }
 
+// Stop the current response at its authenticated header block. Only a
+// private, checked Location may reach the next authorization decision.
+machine redirected(
+    gate: @mutable Gate,
+    status: u32,
+    fields: @[u8]
+) -> u8 {
+    let location: |redirect|::Location = |redirect|::location(status, fields);
+    let length: u64 = location.length;
+    let shared: bool8 = |cors|::response(@gate.plan, fields) == |cors|::CHECK;
+    let captured: bool8 = shared && length > 0 && length <= 2048 && |slice|::copy_bytes_range(
+        fields,
+        @mutable gate.location.bytes[..],
+        location.offset,
+        0,
+        length
+    );
+    match captured {
+        true -> {
+            gate.location.length = length;
+        },
+        false -> {}
+    };
+    transition {
+        !shared -> |browser|::SHARING_FAILED,
+        !captured -> |browser|::REFUSED,
+        _ -> |browser|::REDIRECT
+    }
+}
+
 machine inspect(
     gate: @mutable Gate,
     status: u32,
@@ -438,6 +504,7 @@ machine inspect(
             }
         },
         gate.allow_put && status == 421 -> |browser|::TRANSPORT_FAILED,
+        gate.redirects && status >= 300 && status < 400 -> redirected(gate, status, @fields.bytes[..length]),
         status >= 300 && status < 400 -> |browser|::REDIRECT,
         |cors|::response(@gate.plan, @fields.bytes[..length]) != |cors|::CHECK -> |browser|::SHARING_FAILED,
         !|browser|::filter(@gate.plan, @fields.bytes[..length], @mutable gate.result, 0, 64) -> |browser|::LIMIT,

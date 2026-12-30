@@ -1,7 +1,14 @@
 // A private, fixed set of top-level navigation grants. Each origin
 // selects a numeric peer. No request carries cookies or caller headers.
 use {network_hosted_http}/pinning.omg;
+use {network_hosted_http}/dependent.omg;
+use {network_hosted_http}/pool.omg;
+use {network_hosted_http}/fetch.omg;
+use {omega}/language/core/memory/unsafe.omg as trust;
 use browser.omg;
+use document.omg;
+use ordered.omg;
+use session.omg;
 use model.omg;
 use policy.omg;
 use origins.omg;
@@ -40,6 +47,37 @@ public machine revoke(
     profile.sealed = true;
 }
 
+// Do not release the previous origin until the caller's trust and
+// partition are checked. Each selected route must still be numeric.
+machine activate(
+    profile: @mutable Profile,
+    partition: u64,
+    trust_file: @[u8],
+    site_index: u64
+) -> |origins|::Pair {
+    let site: |origins|::Pair = match site_index < profile.count && site_index < 8 {
+        true -> profile.sites[site_index],
+        false -> |origins|::Pair { .. }
+    };
+    let length: u64 = site.length;
+    let allowed: bool8 = length > 8 && length <= 267 && (site.route in |pinning|::Destination::Pinned) && |pinning|::allowed(site.route, @site.origin[..length])
+        && |browser|::bind(@mutable profile.app, |browser|::OMIT, false, partition, trust_file, 5000, |policy|::now());
+    match allowed {
+        true -> {
+            match profile.active != 0 && profile.active != site_index +| 1 {
+                true -> |browser|::leave_origin(@mutable profile.app),
+                false -> {}
+            };
+            profile.active = site_index +| 1;
+        },
+        false -> {}
+    };
+    transition allowed {
+        true -> site,
+        false -> |origins|::Pair { .. }
+    }
+}
+
 machine follow(
     profile: @mutable Profile,
     partition: u64,
@@ -53,36 +91,16 @@ machine follow(
     requires remaining <= 5
     terminates by remaining
 {
-    let status: u8 = match {
-        site_index >= profile.count || site_index >= 8 || !|browser|::bind(@mutable profile.app, |browser|::OMIT, false, partition, trust_file, 5000, |policy|::now()) ->
-            |model|::REFUSED,
-        _ -> {
-            let site: |origins|::Pair = profile.sites[site_index];
-            let length: u64 = site.length;
-            match profile.active != 0 && profile.active != site_index + 1 {
-                true -> |browser|::leave_origin(@mutable profile.app),
-                false -> {}
-            };
-            profile.active = site_index + 1;
-            match length <= 267 {
-                true ->
-                    blocks? |browser|::pinned_hop(@mutable profile.app, |browser|::OMIT, site.route, partition, @site.origin[..length], trust_file, reload, job),
-                false -> |model|::REFUSED
-            }
-        }
+    let site: |origins|::Pair = activate(profile, partition, trust_file, site_index);
+    let length: u64 = site.length;
+    let status: u8 = match length > 0 && length <= 267 {
+        true -> blocks? |browser|::pinned_hop(@mutable profile.app, |browser|::OMIT, site.route, partition, @site.origin[..length], trust_file, reload, job),
+        false -> |model|::REFUSED
     };
-    job.page.hops = 5 - remaining;
-    let next_site: u64 = match status == |model|::REDIRECT && remaining > 0 {
-        true -> |origins|::redirect(@profile.sites, profile.count, job),
-        false -> 8
-    };
-    let ready: bool8 = (status == |model|::OK || next_site < 8) && |origins|::destination(job);
+    let step: |origins|::Step = |origins|::advance(@profile.sites, profile.count, job, status, remaining);
     transition {
-        status == |model|::OK && !ready -> |model|::REFUSED,
-        status != |model|::REDIRECT -> status,
-        remaining == 0 -> |model|::LIMIT,
-        !ready -> |model|::REFUSED,
-        _ -> blocks? follow(profile, partition, trust_file, reload, job, next_site, remaining - 1)
+        step.status != |model|::REDIRECT || remaining == 0 -> step.status,
+        _ -> blocks? follow(profile, partition, trust_file, reload, job, step.site_index, remaining - 1)
     }
 }
 
@@ -97,13 +115,26 @@ public machine get(
 ) -> u8
     blocks?
 {
+    let site_index: u64 = initial(profile, job);
+    let outcome: u8 = blocks? follow(profile, partition, trust_file, reload, job, site_index, 5);
+    finish(job, outcome)
+}
+
+machine initial(
+    profile: @mutable Profile,
+    job: @mutable |model|::Resource
+) -> u64 {
     profile.sealed = true;
-    mutable empty: |model|::Page;
-    job.page = empty;
+    job.page = |model|::Page { .. };
     job.connection = 0;
     job.version = 0;
-    let site_index: u64 = |origins|::initial(@profile.sites, profile.count, job);
-    let outcome: u8 = blocks? follow(profile, partition, trust_file, reload, job, site_index, 5);
+    |origins|::initial(@profile.sites, profile.count, job)
+}
+
+machine finish(
+    job: @mutable |model|::Resource,
+    outcome: u8
+) -> u8 {
     job.page.outcome = outcome;
     match outcome != |model|::OK {
         true -> {
@@ -113,4 +144,145 @@ public machine get(
         false -> {}
     };
     outcome
+}
+
+// Only the top-level response may nominate a different granted origin.
+// The existing document admission checks still constrain every child.
+Page satisfies |pool|::Driver<Profile, |model|::Resource> {
+    machine prepare(
+        profile: @mutable Profile,
+        slot: @mutable |model|::Resource,
+        job: @mutable |fetch|::Job,
+        limits: @mutable |fetch|::JobPolicy,
+        now: u64
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution
+    {
+        |browser|::Ordered::prepare(@mutable profile.app, slot, job, limits, now)
+    }
+
+    machine complete(
+        profile: @mutable Profile,
+        slot: @mutable |model|::Resource,
+        job: @|fetch|::Job,
+        limits: @|fetch|::JobPolicy,
+        now: u64
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution
+    {
+        let entries: |origins|::Table = |origins|::Table { sites: profile.sites, count: profile.count };
+        |ordered|::finish_from(@mutable profile.app.profile, |browser|::OMIT, @mutable profile.app.session, slot, job, limits, now, @entries)
+    }
+}
+
+Children satisfies |dependent|::Admission<Profile, |model|::Resource> {
+    machine prepare(
+        profile: @mutable Profile,
+        origin: @[u8],
+        children: @mutable [|model|::Resource],
+        requests: @mutable |dependent|::Requests,
+        now: u64
+    ) -> bool8
+        reaches |trust|::ForeignCodeExecution
+    {
+        |document|::Children::prepare(@mutable profile.app, origin, children, requests, now)
+    }
+
+    machine complete(
+        profile: @mutable Profile,
+        origin: @[u8],
+        children: @mutable [|model|::Resource],
+        requests: @|dependent|::Requests,
+        now: u64
+    )
+        reaches |trust|::ForeignCodeExecution
+    {
+        |document|::Children::complete(@mutable profile.app, origin, children, requests, now)
+    }
+}
+
+// The document slice contains exactly one job. Do not borrow a cached
+// body or reuse a connection from another hop. Validate all children
+// against the final origin before submitting the first child.
+public machine load<State, const Links: |dependent|::Discover<State, |model|::Resource>>(
+    profile: @mutable Profile,
+    partition: u64,
+    trust_file: @[u8],
+    pages: @mutable [|model|::Resource],
+    state: @mutable State,
+    children: @mutable [|model|::Resource]
+) -> u8
+    blocks?
+    terminates?
+{
+    profile.sealed = true;
+    let result: u8 = match pages.length == 1 {
+        false -> |model|::REFUSED,
+        true -> {
+            let site_index: u64 = initial(profile, @mutable pages[0]);
+            let outcome: u8 = match children.length <= 8 {
+                true -> blocks? document_hop::<State,
+                Links>(profile, partition, trust_file, pages, state, children, site_index, 5), false -> |model|::REFUSED
+            };
+            finish(@mutable pages[0], outcome)
+        }
+    };
+    result
+}
+
+machine document_hop<State, const Links: |dependent|::Discover<State, |model|::Resource>>(
+    profile: @mutable Profile,
+    partition: u64,
+    trust_file: @[u8],
+    pages: @mutable [|model|::Resource],
+    state: @mutable State,
+    children: @mutable [|model|::Resource],
+    site_index: u64,
+    remaining: u64
+) -> u8
+    requires remaining <= 5 && pages.length == 1
+    blocks?
+    terminates?
+{
+    let site: |origins|::Pair = activate(profile, partition, trust_file, site_index);
+    let length: u64 = site.length;
+    pages[0].page = |model|::Page { .. };
+    let authorized: bool8 = length > 0 && length <= 267 && |document|::authorize(
+        @mutable profile.app,
+        |browser|::OMIT,
+        site.route,
+        partition,
+        @site.origin[..length],
+        trust_file,
+        5000,
+        pages,
+        children.length
+    );
+    let status: u8 = match authorized && length <= 267 {
+        false -> |model|::REFUSED,
+        true ->
+            |session|::sequence_status(blocks? |dependent|::load::<Profile, |model|::Resource, State, Page, Links, Children>(
+                site.route,
+                @site.origin[..length],
+                @site.origin[..length],
+                trust_file,
+                5000,
+                profile,
+                @mutable pages[0],
+                state,
+                children
+            ))
+    };
+    // The ordered driver stops on a redirect before discovery. A
+    // controller cancelling discovery leaves the received page OK.
+    let outcome: u8 = match status == |session|::STOPPED && pages[0].page.outcome != |model|::OK {
+        true -> pages[0].page.outcome,
+        false -> status
+    };
+    let step: |origins|::Step = |origins|::advance(@profile.sites, profile.count, @mutable pages[0], outcome, remaining);
+    transition {
+        step.status != |model|::REDIRECT || remaining == 0 -> step.status,
+        _ -> blocks? document_hop::<State,
+        Links>(profile, partition, trust_file, pages, state, children, step.site_index, remaining - 1)
+    }
 }

@@ -28,7 +28,7 @@ define compare_dns
 endef
 
 .PHONY: check
-check:
+check: guests
 	$(compare_dns)
 	dir=$(D)/dns-fallback
 	mkdir -p "$$dir"
@@ -138,10 +138,15 @@ guests:
 	mkdir -p "$$dir"
 	ulimit -s 4096
 	for family in 4 6; do
+	    record_type=1
+	    if test "$$family" = 6; then record_type=28; fi
 	    for name in resources alternate truncated oversize silence encoded; do
 	        sample=$$name-$$family
 	        gzip -dc "$(GUESTS)/$$sample.pcap.gz" >"$$dir/$$sample"
 	        timeout 10 $(INSPECT) "$$dir/$$sample" --dns --fallback >"$$dir/$$sample.json"
+	        if test "$$name" != encoded; then
+	            jq -es --argjson rr "$$record_type" 'length==2 and .[0].qtype==$$rr and .[-1].selected==1 and .[-1].truncated==1' "$$dir/$$sample.json"
+	        fi
 	    done
 	    jq -es 'length==1 and .[0].truncated==0' "$$dir/encoded-$$family.json"
 	    jq -es '.[0].status=="no_reply" and .[0]["tcp.response_state"]=="partial" and (.[0]|has("elapsed")|not)' "$$dir/oversize-$$family.json"

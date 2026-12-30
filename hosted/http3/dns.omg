@@ -1,0 +1,263 @@
+// RFC 9250. Keep the QUIC path private across a sequence of questions.
+// One bidirectional stream per question, one response per stream.
+use {system}/network/network.omg as net;
+use {system}/random/random.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {network_url}/host.omg as names;
+use {network_dns}/doq.omg;
+use {network_dns}/stream.omg;
+use addresses.omg;
+use model.omg;
+use deadlines.omg;
+use provider.omg;
+use quic.omg;
+
+public data Next [copy] {
+    # 1 case Complete;
+    # 2 case Follow;
+    # 3 case Reject;
+}
+
+// Both callbacks see the DNS message without the length prefix. The
+// transport assigns the mandatory zero ID, checks the reply ID and
+// waits for FIN before handing the message to the resolver.
+public trait Questions<State> {
+    machine prepare(
+        state: @mutable State,
+        output: @mutable [u8],
+        now_ms: u64
+    ) -> u64;
+
+    machine accept(
+        state: @mutable State,
+        input: @mutable [u8],
+        now_ms: u64
+    ) -> Next;
+}
+
+data Exchange {
+    stream_id: u64;
+    question: [u8; 275];
+    length: u64;
+    sent: u64;
+    answer: [u8; 65537];
+    received: u64;
+}
+
+public machine permitted(
+    grant: @[u8],
+    server: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    port: u16,
+    ca: @[u8]
+) -> bool8 {
+    let name: |names|::Host = |names|::parse(server, false);
+    port != 0 && |addresses|::permitted(source, peer) && name.kind == |names|::DOMAIN && |slice|::bytes_equal(grant, server) && ca.length > 0
+        && ca.length < 4096 && ca[0] == 47 && |obs|::no_nul(ca)
+}
+
+public machine exchange<State, const Resolver: Questions<State>>(
+    state: @mutable State,
+    grant: @[u8],
+    server: @[u8],
+    source: @[u8],
+    peer: @[u8],
+    port: u16,
+    ca: @[u8],
+    deadline_ms: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    mutable route: |model|::Handshake;
+    mutable connection_id: [u8; 16];
+    route.local = |addresses|::route(source);
+    route.remote = |addresses|::route(peer);
+    route.remote.port = port;
+    let now: u64 = |deadlines|::now();
+    let valid: bool8 = permitted(grant, server, source, peer, port, ca) && deadline_ms -| now <= 300000 && |slice|::copy_bytes_range(
+        server,
+        @mutable route.hostname[..],
+        0,
+        0,
+        server.length
+    ) && |slice|::copy_bytes_range(ca, @mutable route.anchors[..], 0, 0, ca.length);
+    let outcome: u8 = match {
+        !valid -> |model|::REFUSED,
+        now >= deadline_ms -> |model|::TIMED_OUT,
+        !blocks? |random|::fill(@mutable connection_id[..]) -> |model|::FAILED,
+        _ ->
+            match blocks? |net|::NetworkService::bind_datagram(route.local) {
+                |net|::DatagramSocketOutcome::Ok { socket } -> {
+                    mutable client: |net|::DatagramSocket = move socket;
+                    mutable path: |model|::Path;
+                    mutable request: Exchange;
+                    let status: u8 = match |quic|::open(@mutable path, @client, @route, @connection_id, |quic|::Application::Dns) {
+                        true -> blocks? drive::<State,
+                        Resolver>(state, @path, @mutable client, @mutable request, deadline_ms), false -> |model|::FAILED
+                    };
+                    let code: u64 = match status {
+                        |model|::OK -> 0,
+                        |model|::PROTOCOL -> 2,
+                        _ -> 1
+                    };
+                    blocks? |quic|::finish(@path, @client, code);
+                    let closed: |net|::NetworkUnitOutcome = blocks? |net|::NetworkService::close_datagram(client);
+                    match status == |model|::OK && !(closed in |net|::NetworkUnitOutcome::Ok) {
+                        true -> |model|::FAILED,
+                        false -> status
+                    }
+                },
+                _ -> |model|::FAILED
+            }
+    };
+    outcome
+}
+
+machine selected(
+    connection: u64
+) -> bool8 {
+    mutable address: u64;
+    mutable length: u64;
+    mutable bytes: [u8; 8192];
+    |provider|::Provider::negotiated(connection, @mutable address, @mutable length);
+    let result: bool8 = match {
+        address == 0 || length != 3 -> false,
+        _ -> {
+            _ = |provider|::Provider::copy(@mutable bytes, address, length);
+            |slice|::bytes_equal(@bytes[..3], "doq")
+        }
+    };
+    result
+}
+
+machine drive<State, const Resolver: Questions<State>>(
+    state: @mutable State,
+    path: @|model|::Path,
+    client: @mutable |net|::DatagramSocket,
+    request: @mutable Exchange,
+    deadline: u64
+) -> u8
+    blocks?
+    terminates?
+{
+    let now: u64 = |deadlines|::now();
+    let step: u8 = match {
+        now >= deadline -> |model|::TIMED_OUT,
+        |provider|::Provider::closed(path.quic) != 0 -> |model|::FAILED,
+        |provider|::Provider::established(path.quic) == 0 -> 0,
+        request.length == 0 && !selected(path.quic) -> |model|::HANDSHAKE,
+        _ -> process::<State,
+        Resolver>(state, path.quic, request, now)
+    };
+    let status: u8 = match {
+        step != 0 -> step,
+        !blocks? |quic|::flush(path, client, 64) -> |model|::FAILED,
+        request.length == 0 && request.stream_id > 0 -> 0,
+        _ -> blocks? |quic|::receive(path, client, deadline, deadline, 0)
+    };
+    transition {
+        status != 0 -> status,
+        _ -> blocks? drive::<State,
+        Resolver>(state, path, client, request, deadline)
+    }
+}
+
+machine process<State, const Resolver: Questions<State>>(
+    state: @mutable State,
+    connection: u64,
+    request: @mutable Exchange,
+    now: u64
+) -> u8 {
+    match request.length == 0 {
+        true -> {
+            let size: u64 = Resolver::prepare(state, @mutable request.question[2..], now);
+            request.length = |doq|::question(@mutable request.question[..], size);
+        },
+        false -> {}
+    };
+    let status: u8 = match {
+        request.length == 0 -> |model|::REFUSED,
+        request.sent < request.length -> write(connection, request),
+        _ -> read(connection, request, 65538)
+    };
+    let used: u64 = request.received;
+    let result: u8 = match {
+        status != |model|::OK -> status,
+        used < 14 || used > 65537 -> |model|::PROTOCOL,
+        _ ->
+            match Resolver::accept(state, @mutable request.answer[2..used], now) {
+                Next::Complete -> |model|::OK,
+                Next::Reject -> |model|::PROTOCOL,
+                Next::Follow ->
+                    // At most one HTTPS lookup, one address query and eight alias hops.
+                    match request.stream_id < 36 {
+                        true -> {
+                            request.stream_id = request.stream_id +| 4;
+                            request.sent = 0;
+                            request.length = 0;
+                            request.received = 0;
+                            0
+                        },
+                        false -> |model|::LIMIT
+                    }
+            }
+    };
+    result
+}
+
+machine write(
+    connection: u64,
+    request: @mutable Exchange
+) -> u8 {
+    mutable buffer: [u8; 275];
+    let remaining: u64 = request.length -| request.sent;
+    mutable error_code: u64;
+    let written: i64 = match |slice|::copy_bytes_range(@request.question[..], @mutable buffer[..], request.sent, 0, remaining) {
+        true -> |provider|::Provider::stream_send(connection, request.stream_id, @buffer, remaining, 1, @mutable error_code),
+        false -> -2
+    };
+    let result: u8 = match {
+        written == -1 || written == -12 -> 0,
+        written < 0 || (written as u64) > remaining -> |model|::FAILED,
+        _ -> {
+            request.sent = request.sent +| (written as u64);
+            0
+        }
+    };
+    result
+}
+
+machine read(
+    connection: u64,
+    request: @mutable Exchange,
+    remaining: u64
+) -> u8
+    terminates by remaining
+{
+    mutable buffer: [u8; 4096];
+    mutable finish: u8;
+    mutable error_code: u64;
+    let count: i64 = |provider|::Provider::stream_receive(connection, request.stream_id, @mutable buffer, 4096, @mutable finish, @mutable error_code);
+    let copied: bool8 = count >= 0 && count <= 4096 && |slice|::copy_bytes_range(@buffer[..], @mutable request.answer[..], 0, request.received, count as u64);
+    match copied {
+        true -> {
+            request.received = request.received +| (count as u64);
+        },
+        false -> {}
+    };
+    let used: u64 = request.received;
+    let frame: u8 = match copied && used <= 65537 {
+        true -> |doq|::response(@request.answer[..used], finish != 0),
+        false -> |stream|::INVALID
+    };
+    transition {
+        count == -1 -> 0,
+        count < 0 -> |model|::FAILED,
+        frame == |stream|::OK -> |model|::OK,
+        frame != |stream|::SHORT || count == 0 || remaining == 0 -> |model|::PROTOCOL,
+        _ -> read(connection, request, remaining - 1)
+    }
+}

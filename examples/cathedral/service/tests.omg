@@ -1,6 +1,13 @@
 use idle.omg;
 use {runtime}/kernel.omg;
 use question.omg as dns;
+use dns_stream.omg;
+use resolution.omg;
+use {broker}/grants.omg;
+use {broker}/service.omg;
+use {network_internet}/address.omg as ip;
+use {network_dns}/wire.omg;
+use {net}/channel.omg;
 use responses.omg;
 use client.omg;
 use {omega}/language/core/collections/slice.omg;
@@ -110,6 +117,163 @@ machine limited()
             _ -> flood(question, left - 1)
         }
     }
+}
+
+machine fallback(
+    question: @mutable |dns|::Question,
+    transfer: @mutable |dns_stream|::Transfer,
+    now: u64
+)
+    crashes? Trap
+{
+    let request: [u8; 31] = [
+        18, 52, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 5, 111, 109, 101, 103, 97, 7, 105, 110, 118, 97, 108, 105, 100, 0, 0, 1, 0, 1
+    ];
+    mutable response: [u8; 31] = [
+        18, 50, 131, 128, 0, 1, 0, 0, 0, 0, 0, 0, 5, 111, 109, 101, 103, 97, 7, 105, 110, 118, 97, 108, 105, 100, 0, 0, 1, 0, 1
+    ];
+    start(question);
+    check(|dns|::sent(question, now));
+    check(!|dns|::receive(question, @response[..], now) && !|dns_stream|::truncated(question, now));
+    response[1] = 52;
+    check(!|dns|::receive(question, @response[..30], now) && !|dns_stream|::truncated(question, now));
+    check(|dns|::receive(question, @response[..], now) && |dns_stream|::truncated(question, now));
+    check(!|dns_stream|::prepare(transfer, question, @response[..], now));
+    check(!|dns_stream|::prepare(transfer, question, @request[..], 20000));
+    check(|dns_stream|::prepare(transfer, question, @request[..], now));
+    check(!|dns_stream|::prepare(transfer, question, @request[..], now));
+    check(transfer.request[0] == 0 && transfer.request[1] == 31 && |slice|::bytes_equal(@transfer.request[2..], @request[..]));
+    let answer: [u8; 49] = [
+        0, 47, 18, 52, 129, 128, 0, 1, 0, 1, 0, 0, 0, 0, 5, 111, 109, 101, 103, 97, 7, 105, 110, 118, 97, 108, 105, 100, 0, 0, 1, 0, 1, 192, 12, 0, 1, 0, 1, 0,
+        0, 0, 60, 0, 4, 10, 0, 2, 2
+    ];
+    check(|slice|::copy_bytes_range(@answer[..], @mutable transfer.response[..], 0, 0, 49));
+}
+
+machine split_tcp_reply()
+    satisfies QuestionTests::run
+{
+    mutable question: |dns|::Question;
+    mutable transfer: |dns_stream|::Transfer;
+    mutable message: |channel|::Message;
+    fallback(@mutable question, @mutable transfer, 100);
+    check(transfer.deadline == 4100);
+    transfer.received = 1;
+    check(|dns_stream|::inspect(@mutable transfer, @question, 200) && !transfer.closing);
+    transfer.received = 48;
+    check(|dns_stream|::inspect(@mutable transfer, @question, 201) && !transfer.closing);
+    transfer.received = 49;
+    check(|dns_stream|::inspect(@mutable transfer, @question, 202) && transfer.closing);
+    check(!|dns_stream|::inspect(@mutable transfer, @question, 203));
+    transfer.sent = 33;
+    check(!|dns_stream|::publish(@transfer, @mutable message, 204));
+    transfer.complete = true;
+    check(!|dns_stream|::publish(@transfer, @mutable message, 4100) && message.size == 0);
+    check(|dns_stream|::publish(@transfer, @mutable message, 4099) && message.size == 47);
+    check(|slice|::bytes_equal(@message.bytes[..47], @transfer.response[2..49]));
+}
+
+machine invalid_tcp_reply()
+    satisfies QuestionTests::run
+{
+    mutable question: |dns|::Question;
+    mutable transfer: |dns_stream|::Transfer;
+    fallback(@mutable question, @mutable transfer, 19900);
+    check(transfer.deadline == 20000);
+    transfer.received = 49;
+    check(!|dns_stream|::inspect(@mutable transfer, @question, 20000));
+    transfer.response[3] = 70;
+    check(!|dns_stream|::inspect(@mutable transfer, @question, 19901));
+    transfer.response[3] = 52;
+    transfer.response[4] = 131;
+    check(!|dns_stream|::inspect(@mutable transfer, @question, 19902));
+    transfer.response[4] = 129;
+    transfer.response[42] = 0;
+    check(!|dns_stream|::inspect(@mutable transfer, @question, 19903));
+    transfer.response[42] = 60;
+    transfer.received = 50;
+    check(!|dns_stream|::inspect(@mutable transfer, @question, 19904));
+    transfer.received = 2;
+    transfer.response[1] = 0;
+    check(!|dns_stream|::inspect(@mutable transfer, @question, 19905));
+    transfer.response[0] = 4;
+    transfer.response[1] = 177;
+    check(!|dns_stream|::inspect(@mutable transfer, @question, 19906));
+    check(!transfer.closing);
+}
+
+machine root(
+    grants: @mutable |grants|::Table
+) -> u64 {
+    let budget: |channel|::Budget = |channel|::Budget { flows: 1, queued_bytes: 1200, bytes_per_second: 2400 };
+    |grants|::issue(grants, 1, 1, 1, |channel|::REACH | |channel|::DELEGATE, budget)
+}
+
+machine retained_answer()
+    satisfies QuestionTests::run
+{
+    mutable question: |dns|::Question;
+    start(@mutable question);
+    check(|dns|::sent(@mutable question, 100));
+    mutable response: |channel|::Message;
+    let resolver: |ip|::IP = |ip|::ipv4(0x0a000202);
+    let local: |ip|::IP = |ip|::ipv4(0x0a00020f);
+    response.size = |wire|::response(@mutable response.bytes[..], "omega.invalid", 4660, @resolver.octets[..4], 5);
+    check(response.size == 47 && |dns|::receive(@mutable question, @response.bytes[..47], 250));
+    mutable broker: |service|::Broker;
+    let authority: u64 = root(@mutable broker.grants);
+    mutable entry: |resolution|::Entry;
+    check(|resolution|::remember(@mutable entry, @broker.grants, authority, local, resolver, @question, @response, 250));
+    mutable request: |channel|::Message;
+    request.size = |wire|::query(@mutable request.bytes[..], "omega.invalid", 77, |wire|::A);
+    check(!|resolution|::lookup(@mutable entry, @broker.grants, authority, local, resolver, @request, @mutable response, 249));
+    check(|resolution|::lookup(@mutable entry, @broker.grants, authority, local, resolver, @request, @mutable response, 1260));
+    let answer: |wire|::Answer = |wire|::answer(@response.bytes[..47], "omega.invalid", 77, |wire|::A);
+    check(response.size == 47 && answer.status == |wire|::OK && answer.ttl == 3 && |slice|::bytes_equal(@resolver.octets[..], @answer.address[..]));
+    check(!|resolution|::lookup(@mutable entry, @broker.grants, authority, resolver, resolver, @request, @mutable response, 2000));
+    check(!|resolution|::lookup(@mutable entry, @broker.grants, authority, local, local, @request, @mutable response, 2000));
+    request.bytes[13] = 120;
+    check(!|resolution|::lookup(@mutable entry, @broker.grants, authority, local, resolver, @request, @mutable response, 2000));
+    request.bytes[13] = 111;
+    check(|resolution|::lookup(@mutable entry, @broker.grants, authority, local, resolver, @request, @mutable response, 4250));
+    check(!|resolution|::lookup(@mutable entry, @broker.grants, authority, local, resolver, @request, @mutable response, 4251) && response.size == 0);
+    mutable copied: |resolution|::Entry = entry;
+    check(!|resolution|::fresh(@mutable entry, @broker.grants, authority, local, resolver, 5250));
+    check(!|resolution|::lookup(@mutable entry, @broker.grants, authority, local, resolver, @request, @mutable response, 2000));
+    check(|resolution|::fresh(@mutable copied, @broker.grants, authority, local, resolver, 4300));
+    check(|service|::revoke(@mutable broker, 1, authority, authority));
+    let next: u64 = root(@mutable broker.grants);
+    check(next != authority && next % 16 == authority % 16);
+    check(!|resolution|::lookup(@mutable copied, @broker.grants, authority, local, resolver, @request, @mutable response, 4300));
+    check(!|resolution|::lookup(@mutable copied, @broker.grants, next, local, resolver, @request, @mutable response, 4300));
+}
+
+machine reject_refresh()
+    satisfies QuestionTests::run
+{
+    mutable question: |dns|::Question;
+    start(@mutable question);
+    check(|dns|::sent(@mutable question, 100));
+    mutable response: |channel|::Message;
+    let resolver: |ip|::IP = |ip|::ipv4(0x0a000202);
+    let local: |ip|::IP = |ip|::ipv4(0x0a00020f);
+    response.size = |wire|::response(@mutable response.bytes[..], "omega.invalid", 4660, @resolver.octets[..4], 60);
+    check(response.size == 47 && |dns|::receive(@mutable question, @response.bytes[..47], 250));
+    mutable grants: |grants|::Table;
+    let authority: u64 = root(@mutable grants);
+    mutable entry: |resolution|::Entry;
+    check(|resolution|::remember(@mutable entry, @grants, authority, local, resolver, @question, @response, 250));
+    response.bytes[46] = 9;
+    check(!|resolution|::remember(@mutable entry, @grants, authority, local, resolver, @question, @response, 250));
+    check(!|resolution|::fresh(@mutable entry, @grants, authority, local, resolver, 250));
+    response.bytes[46] = 2;
+    response.bytes[34] = 5;
+    check(!|resolution|::remember(@mutable entry, @grants, authority, local, resolver, @question, @response, 250));
+    response.bytes[34] = 1;
+    response.bytes[40] = 0;
+    check(!|resolution|::remember(@mutable entry, @grants, authority, local, resolver, @question, @response, 250));
+    response.bytes[40] = 1;
+    check(!|resolution|::remember(@mutable entry, @grants, authority, local, resolver, @question, @response, 1250));
 }
 
 public trait PairTests {

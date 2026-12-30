@@ -2,7 +2,10 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 .ONESHELL:
 .DEFAULT_GOAL := replay
-.PHONY: prepare verify replay
+.PHONY: prepare verify replay replay-dns replay-renewal inspect-capture view-dns
+NETWORK ?= $(CURDIR)
+include $(NETWORK)/examples/resources/dns/capture.mk
+include $(NETWORK)/examples/resources/dns/renewal.mk
 
 prepare:
 	@mkdir site
@@ -30,13 +33,34 @@ define check_capture
 	    printf '\r\n'
 	}
 	hex() { od -An -tx1 -v | tr -d ' \n'; }
+	web=tcp
+	if test "$${DNS_TTL:-0}" = 1; then
+	    $(check_renewal)
+	    web=''
+	    if test "$$mode" != alias; then web='tcp && (tcp.port=41910 || tcp.port=41911)'; fi
+	elif test "$${DNS_TCP:-0}" = 1 && test "$$mode" != encoded; then
+	    $(check_dns_tcp)
+	    web=''
+	    if test "$$mode" = resources; then web='tcp && !(tcp.src_port=53 || tcp.dst_port=53)'; fi
+	else
+	    $(check_udp)
+	fi
+	if test -n "$$web"; then
+	    $(check_http)
+	fi
+endef
+
+define check_udp
 	inspect --tsv dns.id,dns.answer.a,dns.answer.aaaa.high,dns.answer.aaaa.low,udp.checksum_status --where 'dns.qname=omega.invalid' >"$$out.dns"
 	awk -F '\t' -v family="$$family" '
 	    NR==2 {question=$$2; if ($$6!=2 || $$3!="" || $$4!="" || $$5!="") bad=1}
 	    NR==3 {if ($$6!=2 || $$2!=question || (family==4 ? $$3!=167772674 : $$4!="2306139568115613696" || $$5!=2)) bad=1}
 	    END {exit bad || NR!=3}
 	' "$$out.dns"
-	inspect --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.seq,tcp.ack,tcp.checksum_status,tcp.payload,tcp.checksum,tcp.header_length,tcp.window,tcp.options.mss,tcp.options.sack_permitted --where tcp >"$$out.tcp"
+endef
+
+define check_http
+	inspect --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.seq,tcp.ack,tcp.checksum_status,tcp.payload,tcp.checksum,tcp.header_length,tcp.window,tcp.options.mss,tcp.options.sack_permitted --where "$$web" >"$$out.tcp"
 	inspect --tsv tcp.src_port --where \
 	    "tcp && !((ipv$$family.src==$$guest && ipv$$family.dst==$$peer) || (ipv$$family.src==$$peer && ipv$$family.dst==$$guest))" >"$$out.other"
 	test "$$(wc -l <"$$out.other")" = 1
@@ -108,7 +132,7 @@ define check_capture
 	request /asset close | cmp - "$$out.asset"
 	inspect --follow "$$asset" --object 1 >"$$out.body"
 	printf 'resource%.0s' {1..1024} | cmp - "$$out.body"
-	if test "$$mode" = resources; then
+	if test "$$mode" != encoded; then
 	    inspect --follow "$$page" --raw-a >"$$out.gets"
 	    { request /manifest keep; request /theme.css keep; request '/badge.svg?theme=blue' close; } | cmp - "$$out.gets"
 	    inspect --follow "$$page" --full --http >"$$out.http"
@@ -127,17 +151,27 @@ define check_capture
 	fi
 endef
 
-verify:
+verify inspect-capture:
 	@mode="$$MODE"
 	family="$$IP_VERSION"
 	tool="$$NETWORK/build/inspect/inspect"
 	capture="$$mode.pcap"
 	out="$$mode/observed"
 	$(check_capture)
-	awk '/^Network resource cost / {
+	if test "$@" = inspect-capture; then exit 0; fi
+	if test "$${DNS_TTL:-0}" = 1; then
+	    $(verify_renewal)
+	elif test "$${DNS_TCP:-0}" = 1; then
+	    if test "$$mode" = encoded; then
+	        if grep -aq 'Network DNS TCP' "$$mode.log"; then exit 1; fi
+	    else
+	        $(verify_dns_tcp)
+	    fi
+	fi
+	awk -v mode="$$mode" '/^Network resource cost / {
 	    if (NF!=10 || $$4>2 || seen[$$4]++ || $$5<=0 || $$6<=0 || $$7<=0) bad=1
 	    print $$4,$$5,$$6,$$7,$$8,$$9,$$10
-	} END {exit bad || !seen[0] || !seen[1] || !seen[2]}' "$$mode.log" | sort >"$$out.costs"
+	} END {exit bad || !seen[0] || (!seen[1] && mode!="replace") || !seen[2]}' "$$mode.log" | sort >"$$out.costs"
 	cat "$$out.costs"
 	# The delayed manifest leaves both workers waiting for body bytes.
 	# Require each wait to terminate and each response to make progress.
@@ -152,10 +186,14 @@ verify:
 	grep -aq 'Network reader has no device' "$$mode.log"
 	grep -aq 'Network supervisor has no device' "$$mode.log"
 	grep -aq 'Network concurrent HTTP asset verified' "$$mode.log"
-	if test "$$mode" = resources; then
+	if test "$$mode" != encoded; then
 	    grep -aq 'Network manifest, stylesheet and badge verified on one HTTP connection' "$$mode.log"
-	    grep -aq 'Network HTTP service released two orderly connections' "$$mode.log"
-	    grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' "$$mode.log"
+	    if test "$$mode" = replace; then
+	        grep -aq 'Cathedral kernel: initial program stopped: Returned(12)' "$$mode.log"
+	    else
+	        grep -aq 'Network HTTP service released two orderly connections' "$$mode.log"
+	        grep -aq 'Cathedral kernel: initial program stopped: Returned(0)' "$$mode.log"
+	    fi
 	else
 	    grep -aq 'Network unsupported content coding refused and session retired' "$$mode.log"
 	    grep -aq 'Network HTTP service released one orderly connection and one cancelled session' "$$mode.log"
@@ -164,9 +202,15 @@ verify:
 	{
 	    echo '41910|1|GET /asset HTTP/1.1|omega.invalid:18184|200|8192|identity|close'
 	    echo '41911|1|GET /manifest HTTP/1.1|omega.invalid:18184|200|36|identity|-'
-	    if test "$$mode" = resources; then
+	    if test "$$mode" != encoded; then
 	        echo '41911|2|GET /theme.css HTTP/1.1|omega.invalid:18184|200|20|identity|-'
 	        echo '41911|3|GET /badge.svg?theme=blue HTTP/1.1|omega.invalid:18184|200|30|identity|close'
+	    fi
+	    if test "$${DNS_TTL:-0}" = 1; then
+	        echo '41912|1|GET /theme.css HTTP/1.1|omega.invalid:18184|200|20|identity|close'
+	        if test "$$mode" != replace; then
+	            echo '41913|1|GET /badge.svg?theme=blue HTTP/1.1|omega.invalid:18184|200|30|identity|close'
+	        fi
 	    fi
 	} >"$$out.expected"
 	LC_ALL=C sort "$$mode/access.log" | cmp - "$$out.expected"
@@ -176,7 +220,8 @@ verify:
 	echo "PASS: $$mode IPv$$family HTTP requests and independent transfer"
 
 replay:
-	@tool=build/inspect/inspect
+	@export DNS_TTL=0 DNS_TCP=0
+	tool=build/inspect/inspect
 	replay() {
 	    family="$$1"
 	    mode="$$2"
@@ -194,3 +239,35 @@ replay:
 	# In this refusal the Linux peer repeated SYN+ACK before data.
 	replay 6 encoded retry-6
 	test "$$(cat build/retry-6.retries)" = '0 1'
+
+replay-dns:
+	@export DNS_TTL=0 DNS_TCP=1
+	tool=build/inspect/inspect
+	for family in 4 6; do
+	    for mode in resources alternate truncated oversize silence encoded; do
+	        out="build/dns-$$mode-$$family"
+	        capture="$$out.pcap"
+	        gzip -cd "examples/resources/dns/$$mode-$$family.pcap.gz" >"$$capture"
+	        $(check_capture)
+	    done
+	done
+
+# Show packet-level truncation alongside reassembled questions and answers.
+# The observations in this view alone cannot establish an app's decision.
+view-dns:
+	@test -s "$${CAPTURE:?Set CAPTURE to a pcap or pcapng file}"
+	tool="$$NETWORK/build/inspect/inspect"
+	timeout 15 "$$tool" "$$CAPTURE" --tsv udp.src_port,udp.dst_port,dns.id,dns.qtype,dns.flags.truncated,udp.payload --where 'udp.port=53'
+	timeout 15 "$$tool" "$$CAPTURE" --decode dns 53 --tsv dns.id,dns.qtype,dns.flags.truncated,dns.tcp.start_packet,dns.response_to,dns.answer.a,dns.answer.aaaa.high,dns.answer.aaaa.low,dns.answer.ttl
+
+replay-renewal:
+	@export DNS_TTL=1 DNS_TCP=0
+	tool=build/inspect/inspect
+	for family in 4 6; do
+	    for mode in retain expire replace alias; do
+	        out="build/dns-$$mode-$$family"
+	        capture="$$out.pcap"
+	        gzip -cd "examples/resources/dns/$$mode-$$family.pcap.gz" >"$$capture"
+	        $(check_capture)
+	    done
+	done

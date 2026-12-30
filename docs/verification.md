@@ -109,6 +109,9 @@ Use trusted dependencies. Do not substitute a live public peer.
   header credit, and explicit same-host Alt-Svc grants.
 - [STUN](../clients/stun/) uses coturn with authenticated services disabled,
   bound only to the two loopback addresses. Run `make -f tests/stun/Makefile`.
+- [DNS over QUIC](../hosted/doq/) exercises both address families against
+  Knot. Use `make -f tests/doq/Makefile trace` to check socket cleanup,
+  destination confinement and the absence of TCP fallback.
 - [DNS over TLS](../hosted/dot/) exercises IPv4 and IPv6 with Unbound
   and OpenSSL. Use `make -f tests/dot/Makefile trace` with strace for
   the TCP closure counts and absence of datagram sockets.

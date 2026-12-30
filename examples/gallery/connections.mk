@@ -24,13 +24,19 @@ define check_connections
 	    "tcp && !((ipv$$IP_VERSION.src==$$guest && ipv$$IP_VERSION.dst==$$peer) || (ipv$$IP_VERSION.src==$$peer && ipv$$IP_VERSION.dst==$$guest))" >other.tsv
 	test "$$(wc -l <other.tsv)" = 1
 	inspect --tsv tcp.src_port,tcp.dst_port,tcp.flags,tcp.seq,tcp.ack,tcp.checksum_status,tcp.payload,tcp.window --where tcp >packets.tsv
-	awk -F '\t' -v cancelled="$$cancelled" -v stall="$$stall" '
+	awk -F '\t' -v cancelled="$$cancelled" -v stall="$$stall" -v expect_reset="$(if $(1),$(1),0)" '
 	    NR==1 {next}
 	    {
 	        port=$$2==18184 ? $$3 : $$2
 	        client=port==$$2
 	        amount=length($$8)/2
-	        if ((port!=41910 && port!=41911) || (client ? $$3 : $$2)!=18184 || $$7!=2 || int($$4/4)%2) bad=1
+	        if ((port!=41910 && port!=41911) || (client ? $$3 : $$2)!=18184 || $$7!=2 || (reset && port==41910)) bad=1
+	        if (int($$4/4)%2) {
+	            if (!expect_reset || !cancelled || !client || port!=41910 || $$4!=20 || amount || !started[port]) bad=1
+	            if ($$5!=(initial[port]+length(stream[1])/2)%4294967296 || $$6!=(server[port]+length(stream[0])/2)%4294967296) bad=1
+	            reset=$$1
+	            next
+	        }
 	        if (client && (amount>32 || $$9>4096)) bad=1
 	        if ($$4==2) {
 	            if (!client || syn[port] || amount || $$6!=0) bad=1
@@ -51,7 +57,7 @@ define check_connections
 	            if ($$9==0 && !zero) zero=$$1
 	            if ($$9>0 && zero && !opened) opened=$$1
 	        }
-	        if (port==41911 && zero && !opened && amount) {
+	        if (port==41911 && zero && !opened && !reset && amount) {
 	            if (client) writes++
 	            else reads++
 	        }
@@ -75,7 +81,8 @@ define check_connections
 	        }
 	    }
 	    END {
-
+	        if ((reset!=0)!=(expect_reset==1 && cancelled==1)) bad=1
+	        print reset+0 >"reset.packet"
 	        if (!started[41910] || !closed[41911]) bad=1
 	        if (cancelled ? ended[41910] || fin[41910] : !closed[41910]) bad=1
 	        if (stall=="refused" && zero) bad=1

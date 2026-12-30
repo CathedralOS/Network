@@ -13,6 +13,16 @@ checks for both `preflight` and `response`. Only `exposed` selects
 fields for script. See [the hosted caller](../../hosted/cors/) for the
 separate authority checks and the stop before a denied GET.
 
+[Redirect checks](redirect.omg) are opt-in for a shared credential-free
+GET. Reject redirects on preflight. Check `response` for the current
+URL before taking `location` from the field section. A zero length
+rejects the redirect. Resolve that value against the current URL,
+authorize the new route separately, then call `follow` to update the
+context. Replan the next GET and any required OPTIONS. Crossing origins
+after a remote URL makes the serialized Origin null for all remaining
+hops. The [hosted driver](../../hosted/cors/follow.omg) enforces a
+shorter, preauthorized chain for HTTPS.
+
 ## Before sending
 
 Call `cors.plan(@source, @destination, @context, method, author_fields)`

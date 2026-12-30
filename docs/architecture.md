@@ -57,7 +57,14 @@ For a guest request, the [staging recipe](../examples/cathedral/Makefile)
 shows which sources cross into Cathedral. The
 [service](https://github.com/CathedralOS/Cathedral/tree/65172782ec4fe021eda8d824b36bb743a72b5d00/source/platform/services/network)
 owns grants and channel budgets. Compare allowed and refused recordings.
-A DNS answer can arrive in both while only the allowed address sees TCP.
+A DNS answer can arrive in both while only the allowed address sees HTTP.
+When a matched UDP answer has TC set, the [resource provider](../examples/resources/service/provider.omg)
+can allow [one TCP retry](../examples/cathedral/service/dns_stream.omg)
+at the same DNS peer. Follow the [paired captures](../examples/resources/dns/)
+to distinguish a complete TCP answer from permission to use its address.
+For later HTTP sessions the [answer lifetime profile](../examples/resources/dns/renewal.md)
+shows when a new question can use a [retained address](../examples/cathedral/service/resolution.omg)
+and when a changed grant requires a new lookup.
 
 The [optional browser entry](../examples/chromatic/build.omg) selects
 [LinkedPage](../examples/chromatic/main.omg) for the device-free supervisor.

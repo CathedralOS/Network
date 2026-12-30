@@ -12,6 +12,7 @@ use {network_dns}/wire.omg as dns;
 use {network_dns}/rrset.omg;
 use {network_racing}/race.omg;
 use destinations.omg;
+use {network_url}/target.omg as url;
 
 public data Result [copy] {
     outcome: u8;
@@ -225,6 +226,7 @@ public data Visit [copy] {
     selected: |race|::Candidate;
     dns_ms: u64;
     elapsed_ms: u64;
+    signed_until_ms: u64;
 }
 
 // A reusable authorization lasts no longer than the selected signed
@@ -288,6 +290,12 @@ public machine watch<State, const Active: |dnssec|::Controller<State>::active>(
             }
         }
     };
+    match result.outcome != |nav|::OK {
+        true -> {
+            result.signed_until_ms = 0;
+        },
+        false -> {}
+    };
     result.elapsed_ms = now() -| start;
     result
 }
@@ -339,13 +347,88 @@ machine authorize<State, const Active: |dnssec|::Controller<State>::active>(
         true -> jobs[0].page.target.host_length,
         false -> 0
     };
+    let decision: Lease = match ready && host_length > 0 && host_length <= 253 && jobs.length > 0 {
+        false -> refused(),
+        true -> blocks? lookup::<State,
+        Active>(settings, resolver_grant, @jobs[0].page.target.host [..host_length], peers, families, deadline, state)
+    };
+    decision
+}
+
+machine refused(
+) -> Lease {
+    Lease {
+        visit: Visit { outcome: |nav|::REFUSED, validation: |dnssec|::REFUSED, .. },
+        ..
+    }
+}
+
+// A page grant and a separate destination grant are both required.
+// A fresh answer can only narrow the latter. No HTTP request is sent.
+public machine check_peer<State, const Active: |dnssec|::Controller<State>::active>(
+    page: @Visit,
+    origin: @[u8],
+    peer: |race|::Candidate,
+    settings: @Settings,
+    resolver_grant: @[u8],
+    timeout_ms: u32,
+    state: @mutable State
+) -> Lease
+    blocks?
+    terminates?
+{
+    let start: u64 = now();
+    let maximum: u64 = start +| (timeout_ms as u64);
+    let page_until_ms: u64 = page.signed_until_ms;
+    let deadline: u64 = match page_until_ms < maximum {
+        true -> page_until_ms,
+        false -> maximum
+    };
+    let target: |url|::Target = |url|::prepare(origin);
+    let host_length: u64 = target.host_length;
+    let peers: [|race|::Candidate; 1] = [peer];
+    mutable families: |destinations|::Families;
+    let ready: bool8 = page.outcome == |nav|::OK && page.validation == |dnssec|::SECURE && settings.origin_ca_length < 4096 && timeout_ms > 0
+        && timeout_ms <= 300000 && start < deadline && |destinations|::valid(origin, @peers[..], @mutable families, 0);
+    mutable decision: Lease = match ready && host_length > 0 && host_length <= 253 {
+        false -> refused(),
+        true -> blocks? lookup::<State,
+        Active>(settings, resolver_grant, @target.host [..host_length], @peers[..], families, deadline, state)
+    };
+    decision.visit.elapsed_ms = now() -| start;
+    reusable(decision)
+}
+
+// The caller must check the outcome and pass this remaining budget
+// directly to its pinned transport. Zero never authorizes a new request.
+public machine remaining_ms(
+    decision: @Lease
+) -> u32 {
+    let remaining: u64 = decision.deadline_ms -| now();
+    transition decision.visit.outcome == |nav|::OK && decision.visit.validation == |dnssec|::SECURE && remaining <= 300000 {
+        true -> remaining as u32,
+        false -> 0
+    }
+}
+
+machine lookup<State, const Active: |dnssec|::Controller<State>::active>(
+    settings: @Settings,
+    resolver_grant: @[u8],
+    host: @[u8],
+    peers: @[|race|::Candidate],
+    families: |destinations|::Families,
+    deadline: u64,
+    state: @mutable State
+) -> Lease
+    blocks?
+    terminates?
+{
     let dns_start: u64 = now();
     let budget: u64 = deadline -| dns_start;
     let answers: |dnssec|::Answers = match {
-        !ready || host_length == 0 || host_length > 253 || jobs.length == 0 -> |dnssec|::Answers { outcome: |dnssec|::REFUSED, .. },
         budget == 0 || budget > 300000 -> |dnssec|::Answers { outcome: |dnssec|::TIMEOUT, .. },
         _ -> blocks? |dnssec|::watch::<State,
-        Active>(@settings.resolver, resolver_grant, @jobs[0].page.target.host [..host_length], families.ipv4, families.ipv6, budget as u32, state)
+        Active>(@settings.resolver, resolver_grant, host, families.ipv4, families.ipv6, budget as u32, state)
     };
     mutable result: Visit;
     mutable ttl_seconds: u32;
@@ -357,7 +440,7 @@ machine authorize<State, const Active: |dnssec|::Controller<State>::active>(
     };
     let remaining: u64 = deadline -| now();
     result.outcome = match {
-        answers.outcome == |dnssec|::REFUSED || ca_length >= 4096 -> |nav|::REFUSED,
+        answers.outcome == |dnssec|::REFUSED -> |nav|::REFUSED,
         answers.outcome == |dnssec|::CANCELLED -> |nav|::STOPPED,
         answers.outcome == |dnssec|::TIMEOUT || remaining == 0 || remaining > 300000 -> |nav|::TIMEOUT,
         answers.outcome != |dnssec|::SECURE -> |nav|::FAILED,
@@ -372,6 +455,10 @@ machine authorize<State, const Active: |dnssec|::Controller<State>::active>(
         }
     };
     let expires: u64 = dns_start +| ((ttl_seconds as u64) * 1000);
+    result.signed_until_ms = match ttl_seconds > 0 {
+        true -> expires,
+        false -> 0
+    };
     let limit: u64 = match {
         ttl_seconds == 0 -> 0,
         expires < deadline -> expires,
@@ -404,7 +491,7 @@ machine lease<Controller, const Active: |dnssec|::Controller<Controller>::active
     blocks?
     terminates?
 {
-    mutable decision: Lease = match initial > 0 && initial <= slots.length && slots.length <= 8 && initial <= maximum && maximum <= 1024 {
+    let decision: Lease = match initial > 0 && initial <= slots.length && slots.length <= 8 && initial <= maximum && maximum <= 1024 {
         false -> Lease {
                 visit: Visit { outcome: |nav|::REFUSED, validation: |dnssec|::REFUSED, .. },
                 ..
@@ -426,6 +513,13 @@ machine lease<Controller, const Active: |dnssec|::Controller<Controller>::active
             start +| (timeout_ms as u64)
         )
     };
+    reusable(decision)
+}
+
+machine reusable(
+    input: Lease
+) -> Lease {
+    mutable decision: Lease = input;
     decision.visit.outcome = match {
         decision.visit.outcome != |nav|::OK -> decision.visit.outcome,
         decision.ttl_seconds == 0 -> |nav|::REFUSED,

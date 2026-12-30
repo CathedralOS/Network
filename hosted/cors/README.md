@@ -1,9 +1,11 @@
 # Browser sharing checks for HTTPS
 
 `network_hosted_cors` connects the [pure CORS policy](../../clients/cors)
-to the Linux [HTTPS provider](../http) and [HTTP/3](../http3/). A call performs at most one
-credential-free OPTIONS exchange and one GET or PUT. Both use the same authorized
-HTTPS URL, verified TLS and no automatic redirects.
+to the Linux [HTTPS provider](../http) and [HTTP/3](../http3/). By default, a call performs at most one
+credential-free OPTIONS exchange and one GET or PUT. Both use the same
+authorized HTTPS URL, verified TLS and no automatic redirects. Only the
+[explicit redirect profile](#follow-anonymous-get-redirects) can spend
+additional URL grants.
 
 Start at [browser.omg](browser.omg). Choose the entry point by who
 owns the initiating origin and destination credentials.
@@ -12,6 +14,7 @@ owns the initiating origin and destination credentials.
 | --- | --- | --- |
 | Active page accepting decoded spans | [stream.get_from](stream.omg) or [quic_stream.get_from](quic_stream.omg) | Verify the direct route and [streaming limits](#streaming-anonymous-responses) |
 | Same anonymous read repeated by one browser | `stream.get_with_permit` or `quic_stream.get_with_permit` | Revalidate every grant before [reusing a preflight](#reuse-one-preflight) |
+| Streaming GET with exact redirect grants | [follow.get_from](follow.omg) or `follow.get_from_quic` | Authorize the [ordered HTTPS URLs](#follow-anonymous-get-redirects) |
 | One byte interval | [range.get_from](range.omg) or [range.get_from_quic](range.omg) | Bind the exact URL, [inclusive bounds and previous validator](#read-one-interval) |
 | Explicit binary PUT | [put.put_to](put.omg) or [put.put_to_quic](put.omg) | Check both grants and the [upload limit](#send-one-binary-put) before any contact |
 | Active HTTP/3 page | [quic.get_from](quic.omg) | Check the local address, pinned UDP destination and extended trust profile |
@@ -77,6 +80,50 @@ A trusted EventSource adapter can use `events_from` with a browser-owned
 resume identifier. Start at [cross_origin.open](../eventsource/cross_origin.omg)
 to bind that identifier to the active profile and exact destination across
 retries. Never accept a resume identifier from page input.
+
+## Follow anonymous GET redirects
+
+Use [follow.omg](follow.omg) for an active page that must read from
+more than one preauthorized URL. First supply the ordinary stream grant
+and request. Add one to five **additional** absolute canonical HTTPS
+URLs to a fresh `follow.Routes` in the only permitted order. Each one
+needs a trusted numeric peer, port and explicit OPTIONS choice. Check
+every return value. Use only application configuration as grant input.
+Never build this list from a response or document.
+
+```omega
+let added: bool8 = |follow|::add(@mutable routes, next_url, next_peer, true);
+// Proceed only after every add succeeds.
+let result: |sharing|::Result = blocks? |follow|::get_from::<Observer, accept>(
+    app, grant, @routes, request, limits, @mutable observer
+);
+```
+
+For QUIC call `follow.get_from_quic` and insert the fixed local address
+after the routes. Every hop stays on the original transport. A short
+chain can finish before spending every grant. Repeated URLs and the
+initiating page origin are ineligible. A redirect must resolve to HTTPS
+and match the next canonical URL including path and query. Plan for
+ASCII Location values of 1 to 2,048 bytes. The driver rejects missing,
+duplicate, credential-bearing or unauthorized targets.
+
+The [shared checks](../../clients/cors/redirect.omg) accept 301, 302,
+303, 307 and 308 after a successful CORS check on the actual GET.
+A redirect on OPTIONS stops the request. Every URL receives the same
+explicit Accept, Accept-Language and X-Requested-With values. Use only
+values safe for every listed destination. Credentials, validators,
+permit reuse, uploads, EventSource cursors and byte ranges are excluded.
+The driver plans any preflight again for each URL. The Origin header
+changes to null on the first change between remote origins and stays
+null. Both OPTIONS and GET must pass the current origin check.
+
+A single total deadline covers the chain. No redirect headers or body
+bytes reach the callback. The driver cancels each redirect response at
+its head, releases the transport, and checks the next grant. The final
+response uses the same filtered metadata, decoding and cancellation
+contract as an ordinary streamed GET. See the [three-protocol peer
+checks](../../tests/cors/redirects.omg) and the [Fetch and Chromium
+comparison](../../tests/cors/fetch/#redirect-decisions).
 
 ## Reuse one preflight
 
@@ -241,7 +288,7 @@ denied preflights, including a malformed allow-methods list on a GET. Exact-size
 body, and truncated, trailing and stacked encodings exercise the
 [shared decoder](../http/representation.omg). Direct typed requests
 also check method grants, family mismatch and invalid field lengths
-before contact. Socket traces check all 123 bindings and closes.
+before contact. Socket traces check all 149 bindings and closes.
 
 ## Privileged caller
 
@@ -335,5 +382,5 @@ static-file selection and conditional restart, stale and changed tags,
 changed representation size, 416, hidden fields and synthetic invalid
 responses. [Expected requests](../../tests/cors/ranges.txt) include
 the exact intervals, validators and credential omissions.
-The TCP trace checks 225 connections and closes, including a
+The TCP trace checks 277 connections and closes, including a
 certificate-name failure before OPTIONS. The second target exercises HTTP/1.1, HTTP/2 and concurrent provider behavior.

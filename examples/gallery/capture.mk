@@ -12,7 +12,7 @@ capture:
 	    gallery|reordered) ;;
 	    *) exit 1;;
 	esac
-	$(check_connections)
+	$(call check_connections,$(RESET_ON_CLOSE))
 	hex() { od -An -tx1 -v | tr -d ' \n'; }
 	for port in 41910 41911; do
 	    first=$$(cat "$$port.syn")
