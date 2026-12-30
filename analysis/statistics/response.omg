@@ -1,0 +1,195 @@
+// Group selected responses by one unambiguous numeric key. Every response
+// still contributes to the global histogram, even if its key is omitted.
+use {network_pcapng}/order.omg as clock;
+use frequency.omg;
+use latency.omg;
+
+const RADIX: u128 = 10000000000000000;
+const BIAS: u128 = 0x8000000000000000;
+
+public data Group {
+    # 1 value: u64;
+    # 2 samples: u64;
+    # 3 missing: u64;
+    # 4 low: |latency|::Sample;
+    # 5 high: |latency|::Sample;
+    # 6 seconds: u128;
+    # 7 fraction: [u64; 8];
+}
+
+public data Table {
+    groups: [Group; 256];
+    slots: [u16; 512];
+    count: u64;
+    absent: u64;
+    repeated: u64;
+    omitted: u64;
+    saturated: bool8;
+}
+
+machine locate(
+    table: @Table,
+    value: u64,
+    slot_index: u64,
+    remaining: u64
+) -> u64
+    terminates by remaining
+{
+    let stored: u64 = match slot_index < 512 {
+        true -> table.slots[slot_index] as u64,
+        false -> 0
+    };
+    transition {
+        slot_index >= 512 || remaining == 0 || stored > 256 -> 512,
+        stored == 0 || table.groups[stored - 1].value == value -> slot_index,
+        _ -> locate(table, value, (slot_index + 1) & 511, remaining - 1)
+    }
+}
+
+public machine add(
+    table: @mutable Table,
+    occurrences: u64,
+    value: u64,
+    sample: |latency|::Sample
+) {
+    match {
+        occurrences == 0 -> {
+            table.saturated = table.saturated || table.absent == 0xffffffffffffffff;
+            table.absent = table.absent +| 1;
+        },
+        occurrences > 1 -> {
+            table.saturated = table.saturated || table.repeated == 0xffffffffffffffff;
+            table.repeated = table.repeated +| 1;
+        },
+        _ -> {
+            let slot_index: u64 = locate(table, value, |frequency|::position(value), 512);
+            let group_index: u64 = match {
+                slot_index >= 512 -> 256,
+                table.slots[slot_index] > 0 -> (table.slots[slot_index] as u64) -| 1,
+                table.count >= 256 -> 256,
+                _ -> {
+                    let fresh: u64 = table.count;
+                    table.slots[slot_index] = (fresh + 1) as u16;
+                    table.groups[fresh].value = value;
+                    table.count = fresh + 1;
+                    fresh
+                }
+            };
+            match group_index < 256 {
+                true -> {
+                    let counted: bool8 = observe(@mutable table.groups[group_index], sample);
+                    table.saturated = table.saturated || !counted;
+                },
+                false -> {
+                    table.saturated = table.saturated || table.omitted == 0xffffffffffffffff;
+                    table.omitted = table.omitted +| 1;
+                }
+            };
+        }
+    };
+}
+
+machine observe(
+    group: @mutable Group,
+    sample: |latency|::Sample
+) -> bool8 {
+    let duration: |clock|::Instant = |latency|::duration(sample);
+    let counted: bool8 = match {
+        !duration.valid -> {
+            let space: bool8 = group.missing < 0xffffffffffffffff;
+            group.missing = group.missing +| 1;
+            space
+        },
+        group.samples == 0xffffffffffffffff -> false,
+        _ -> {
+            let low: |clock|::Instant = |latency|::duration(group.low);
+            let high: |clock|::Instant = |latency|::duration(group.high);
+            match group.samples == 0 || |clock|::earlier(@duration, @low) {
+                true -> {
+                    group.low = sample;
+                },
+                false -> {}
+            };
+            match group.samples == 0 || |clock|::earlier(@high, @duration) {
+                true -> {
+                    group.high = sample;
+                },
+                false -> {}
+            };
+            let carry: u128 = accumulate(@mutable group.fraction, @duration.fraction, 8, 0);
+            // Fewer than 2^64 samples, each at most 2^64-1 seconds.
+            group.seconds = group.seconds +% (duration.biased_seconds -% BIAS) +% carry;
+            group.samples = group.samples + 1;
+            true
+        }
+    };
+    counted
+}
+
+// Add from least significant chunk to most significant. All sums are
+// below twice the radix, including the incoming carry.
+machine accumulate(
+    total: @mutable [u64; 8],
+    value: @[u64; 8],
+    remaining: u64,
+    carry: u128
+) -> u128
+    requires remaining <= 8
+    terminates by remaining
+{
+    let next: u128 = match remaining > 0 {
+        true -> {
+            let chunk_index: u64 = remaining - 1;
+            let sum: u128 = (total[chunk_index] as u128) +% (value[chunk_index] as u128) +% carry;
+            total[chunk_index] = (sum % RADIX) as u64;
+            sum / RADIX
+        },
+        false -> carry
+    };
+    transition {
+        remaining == 0 -> next,
+        _ -> accumulate(total, value, remaining - 1, next)
+    }
+}
+
+public machine mean(
+    group: @Group
+) -> |clock|::Instant {
+    mutable result: |clock|::Instant;
+    let count: u128 = group.samples as u128;
+    match count > 0 {
+        true -> {
+            result.valid = true;
+            result.biased_seconds = BIAS +% (group.seconds / count);
+            divide(@mutable result.fraction, group, count, group.seconds % count, 0);
+        },
+        false -> {}
+    };
+    result
+}
+
+// The remainder is less than the 64-bit count, so even appending
+// sixteen digits fits in u128. Round down only after the final digit.
+machine divide(
+    output: @mutable [u64; 8],
+    group: @Group,
+    count: u128,
+    remainder: u128,
+    chunk_index: u64
+)
+    requires count > 0 && chunk_index <= 8
+    terminates by 8u64 - chunk_index
+{
+    let next: u128 = match chunk_index < 8 {
+        true -> {
+            let dividend: u128 = (remainder *% RADIX) +% (group.fraction[chunk_index] as u128);
+            output[chunk_index] = ((dividend / count) % RADIX) as u64;
+            dividend % count
+        },
+        false -> 0
+    };
+    transition {
+        chunk_index == 8 -> {},
+        _ -> divide(output, group, count, next, chunk_index + 1)
+    }
+}
