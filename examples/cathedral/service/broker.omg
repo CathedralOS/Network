@@ -8,6 +8,9 @@ use {broker}/binding.omg;
 use {broker}/service.omg;
 use {broker}/grants.omg;
 use pump.omg;
+use dns_stream.omg;
+use idle.omg;
+use {network_transport}/frame.omg;
 use pair.omg;
 use {network_transport}/routed.omg as route;
 use question.omg as dns;
@@ -52,6 +55,7 @@ public data Session {
     rx: u64;
     tx: u64;
     end: u64;
+    dns_tcp: bool8;
     flow: u64;
     pages: u64;
     bytes: u64;
@@ -205,13 +209,20 @@ machine exchange(
         _ -> false
     };
     let opened: bool8 = accepted && allowed(session) && begin(session, @mutable job, operation, @message, |clock|::ms(|clock|::ticks(gate)));
-    let done: bool8 = opened && (blocks? drive(gate, device, session, @mutable job, 500000));
-    let now: u64 = |clock|::ms(|clock|::ticks(gate));
-    let released: bool8 = match job.paired {
-        true -> |pair|::finish(@mutable session.link, @job, session.bytes, session.pages, now),
-        false -> |pump|::finish(@mutable session.link, @job.first, session.bytes, now)
+    mutable response: |channel|::Message;
+    let received: bool8 = opened && (blocks? drive(gate, device, session, @mutable job, @mutable response, 500000));
+    let received_bytes: u64 = match operation in Exchange::Dns {
+        true -> response.size,
+        false -> session.bytes
     };
-    let closed: bool8 = done && released && (blocks? command(gate, session, |control|::CHECK, true)) && (blocks? command(gate, session, |control|::CLOSE, true))
+    let released_at: u64 = |clock|::ms(|clock|::ticks(gate));
+    let released: bool8 = match job.paired {
+        true -> |pair|::finish(@mutable session.link, @job, session.bytes, session.pages, released_at),
+        false -> |pump|::finish(@mutable session.link, @job.first, received_bytes, released_at)
+    };
+    let done: bool8 = received && released && (!(operation in Exchange::Dns) || (blocks? resolve(gate, device, session, @job.first, @mutable response)));
+    let now: u64 = |clock|::ms(|clock|::ticks(gate));
+    let closed: bool8 = done && (blocks? command(gate, session, |control|::CHECK, true)) && (blocks? command(gate, session, |control|::CLOSE, true))
         && session.bound.flow == 0 && (blocks? command(gate, session, |control|::CHECK, false));
     let retired: bool8 = |service|::revoke(@mutable session.broker, POLICY_OWNER, root, session.bound.reach) && |service|::send(
         @mutable session.broker,
@@ -358,28 +369,106 @@ machine drive(
     device: u64,
     session: @mutable Session,
     job: @mutable |pair|::Job,
+    message: @mutable |channel|::Message,
     fuel: u64
 ) -> bool8
     blocks?
     terminates by fuel
 {
     let now: u64 = |clock|::ms(|clock|::ticks(gate));
-    mutable message: |channel|::Message;
+    message.size = 0;
     let active: bool8 = fuel > 0 && allowed(session) && |nic|::valid(@mutable session.link, now);
     let progressed: bool8 = active && match job.paired {
-        true -> blocks? |pair|::step(gate, device, @mutable session.link, job, @mutable message, now),
-        false -> blocks? |pump|::step(gate, device, @mutable session.link, @mutable job.first, @mutable message, now)
+        true -> blocks? |pair|::step(gate, device, @mutable session.link, job, message, now),
+        false -> blocks? |pump|::step(gate, device, @mutable session.link, @mutable job.first, message, now)
     };
-    let ok: bool8 = progressed && (message.size == 0 || (blocks? deliver(gate, session, job.first.web, @mutable message)));
+    let ok: bool8 = progressed && (!job.first.web || message.size == 0 || (blocks? deliver(gate, session, job.first.web, message)));
     transition {
         !ok || fuel == 0 -> false,
         job.first.complete && (!job.paired || job.second.complete) -> true,
-        _ -> blocks? drive(gate, device, session, job, fuel - 1)
+        _ -> blocks? drive(gate, device, session, job, message, fuel - 1)
+    }
+}
+
+// A TC indication is terminal for UDP. After its socket is released,
+// the trusted provider may use one new grant for the same question.
+// Failure leaves the original TC reply intact for the client to reject.
+machine resolve(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable Session,
+    operation: @|pump|::Operation,
+    reply: @mutable |channel|::Message
+) -> bool8
+    blocks?
+{
+    let now: u64 = |clock|::ms(|clock|::ticks(gate));
+    let retry: bool8 = session.dns_tcp && |dns_stream|::truncated(@operation.question, now);
+    let ready: bool8 = match retry {
+        true -> {
+            mutable transfer: |dns_stream|::Transfer;
+            let opened: bool8 = allowed(session) && |nic|::valid(@mutable session.link, now) && |dns_stream|::open(
+                @mutable session.link,
+                @mutable transfer,
+                operation,
+                now
+            );
+            let done: bool8 = opened && (blocks? stream(gate, device, session, @operation.question, @mutable transfer, 4096));
+            let current: u64 = |clock|::ms(|clock|::ticks(gate));
+            let released: bool8 = |dns_stream|::finish(@mutable session.link.service, @transfer, current);
+            match {
+                !released -> |clock|::report(gate, "Network DNS TCP accounting failure\n"),
+                done && |dns_stream|::publish(@transfer, reply, current) -> |clock|::report(gate, "Network DNS TCP answer verified and socket released\n"),
+                current >= transfer.deadline -> |clock|::report(gate, "Network DNS TCP expired and socket released\n"),
+                _ -> |clock|::report(gate, "Network DNS TCP refused and socket released\n")
+            };
+            released
+        },
+        false -> true
+    };
+    ready && reply.size > 0 && (blocks? deliver(gate, session, false, reply))
+}
+
+machine stream(
+    gate: @|kernel|::Gate,
+    device: u64,
+    session: @mutable Session,
+    request: @|dns|::Question,
+    transfer: @mutable |dns_stream|::Transfer,
+    fuel: u64
+) -> bool8
+    blocks?
+    terminates by fuel
+{
+    let now: u64 = |clock|::ms(|clock|::ticks(gate));
+    let current: bool8 = fuel > 0 && now < transfer.deadline && allowed(session) && |nic|::valid(@mutable session.link, now);
+    let input: |pump|::Input = match current {
+        true -> blocks? |pump|::admit(gate, device, @mutable session.link, 0, now),
+        false -> |pump|::Input { .. }
+    };
+    mutable output: |frame|::Frame;
+    let ok: bool8 = input.healthy && (blocks? |pump|::output(gate, device, @mutable session.link, @mutable output, now)) && |dns_stream|::progress(
+        @mutable session.link.service,
+        transfer,
+        request,
+        now
+    );
+    let awake: bool8 = ok && (transfer.complete || input.received || output.size != 0 || (blocks? |idle|::pause(
+        gate,
+        @mutable session.link.idle,
+        now / 10,
+        0,
+        0
+    )));
+    transition {
+        !awake || fuel == 0 -> false,
+        transfer.complete -> true,
+        _ -> blocks? stream(gate, device, session, request, transfer, fuel - 1)
     }
 }
 
 // Do not delegate a second page until the client has acknowledged the
-// exact byte and page totals. DNS is a single datagram.
+// exact byte and page totals. DNS is one unframed response page.
 machine deliver(
     gate: @|kernel|::Gate,
     session: @mutable Session,
