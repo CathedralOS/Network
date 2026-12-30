@@ -1,6 +1,7 @@
 # Expand inside a fresh network namespace. Reject inherited links and
 # routes before starting the station. Keep the TAP alive until capture
-# has drained. The argument is a fixed station mode from the caller.
+# has drained. The caller supplies a fixed or validated station mode.
+# Under --pid --kill-child the optional second argument enables Bash timing.
 define isolated_tap
 	set -euo pipefail
 	cd "$$evidence"
@@ -17,7 +18,12 @@ define isolated_tap
 	    6) mode=--$(1)6; address=2001:db8:1::2/64; bind='[2001:db8:1::2]';;
 	    *) exit 1;;
 	esac
-	"$$binary" "$$mode" </dev/null >station.log 2>&1 &
+	if test "$(2)" = timed; then
+	    TIMEFORMAT='station wall_s %R user_s %U system_s %S'
+	    { time "$$binary" "$$mode" </dev/null >station.log 2>&1; } 2>station.time &
+	else
+	    "$$binary" "$$mode" </dev/null >station.log 2>&1 &
+	fi
 	station=$$!
 	cleanup() {
 	    jobs -pr >tasks.log
