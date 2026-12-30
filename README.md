@@ -83,8 +83,8 @@ independent [TCP endpoint](endpoints/tcp/) targets controlled simulations.
 
 Each package documents its supported profile. The published standards remain
 authoritative. A passing comparison checks behavior on the stated fixtures.
-It does not establish full RFC conformance. The inspector processes files
-up to 1 MiB and exposes selected numeric fields. Conversation observers are
+It does not establish full RFC conformance. The inspector streams files
+using a 1 MiB record window and exposes selected numeric fields. Conversation observers are
 independent APIs. The TCP endpoint uses one outstanding segment, and the
 Cathedral adapter uses the OS frame type without changing OS deployment.
 Live capture, general IP reassembly, production TCP, certificate handling,

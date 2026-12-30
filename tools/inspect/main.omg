@@ -1,3 +1,5 @@
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {system}/filesystem/filesystem_host.omg as paths;
 use {network_query}/predicate.omg as query;
 use {omega}/language/core/collections/slice.omg;
 use input.omg;
@@ -60,12 +62,29 @@ machine run(
     blocks?
     reaches |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
-    mutable bytes: [u8; 1048577];
-    let input_file: |input|::Loaded = blocks? |input|::load(path, @mutable bytes[..]);
-    transition {
-        !input_file.ok -> fail("inspect: cannot read capture", 3),
-        input_file.size > 1048576 -> fail("inspect: input exceeds 1 MiB", 4),
-        _ -> start(@bytes[..input_file.size], field, predicate)
+    let status: i32 = match |obs|::no_nul(path) {
+        false -> 3,
+        true ->
+            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    mutable state: State;
+                    state.predicate = predicate;
+                    state.index = 1;
+                    mutable window: |input|::Window;
+                    let code: i32 = blocks? stream(@mutable state, @mutable window, file, field, 0xffffffffffffffff);
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    match closed in |fs|::UnitResult::Ok {
+                        true -> code,
+                        false -> 3
+                    }
+                },
+                _ -> 3
+            }
+    };
+    transition status {
+        3 -> fail("inspect: cannot read capture", 3),
+        4 -> fail("inspect: capture resource limit reached", 4),
+        _ -> status
     }
 }
 
@@ -73,50 +92,82 @@ data State {
     pcap: |pc|::Reader;
     pcapng: |ng|::Reader;
     next_generation: bool8;
+    index: u64;
     line: |output|::Line;
     predicate: |query|::Predicate;
 }
 
-machine start(
-    bytes: @[u8],
+const REFILL: i32 = 7;
+
+machine stream(
+    state: @mutable State,
+    window: @mutable |input|::Window,
+    file: |fs|::File,
     filter: @[u8],
-    predicate: |query|::Predicate
+    budget: u64
 ) -> i32
-    reaches |io|::StandardOutput + |io|::StandardError
+    blocks?
+    reaches |files|::FilesystemContentRead + |io|::StandardOutput + |io|::StandardError
+    terminates by budget
 {
-    mutable state: State;
-    state.predicate = predicate;
-    state.next_generation = |fields|::word(bytes, 0, false) == 0x0a0d0d0a;
-    scan(@mutable state, bytes, filter, 1, bytes.length)
+    let cursor: u64 = match state.next_generation {
+        true -> state.pcapng.position,
+        false -> state.pcap.position
+    };
+    let fetched: i32 = blocks? |input|::refill(window, file, cursor);
+    let n: u64 = window.used;
+    let status: i32 = match {
+        fetched != 0 -> fetched,
+        n > |input|::CAPACITY -> 4,
+        _ -> {
+            match cursor == 0 {
+                true -> {
+                    state.next_generation = |fields|::word(@window.bytes[..n], 0, false) == 0x0a0d0d0a;
+                },
+                false -> {}
+            };
+            scan(state, @window.bytes[..n], filter, window.base, window.eof, n)
+        }
+    };
+    transition {
+        status != REFILL -> status,
+        budget == 0 -> 4,
+        _ -> blocks? stream(state, window, file, filter, budget - 1)
+    }
 }
 
 machine scan(
     state: @mutable State,
     bytes: @[u8],
     filter: @[u8],
-    index: u64,
+    base: u64,
+    eof: bool8,
     budget: u64
 ) -> i32
     reaches |io|::StandardOutput + |io|::StandardError
     terminates by budget
 {
     let record: |rec|::Record = match state.next_generation {
-        true -> |ng|::read(@mutable state.pcapng, bytes),
-        false -> |pc|::read(@mutable state.pcap, bytes)
+        true -> |ng|::read_window(@mutable state.pcapng, bytes, base),
+        false -> |pc|::read_window(@mutable state.pcap, bytes, base)
     };
     let ok: bool8 = match record.status == |rec|::Status::Packet {
-        true -> emit(@mutable state.line, bytes, filter, index, record, state.predicate),
+        true -> {
+            let exported: bool8 = emit(@mutable state.line, bytes, filter, state.index, record, state.predicate, base);
+            state.index = state.index +| 1;
+            exported
+        },
         false -> true
     };
     transition {
+        !eof && (record.status == |rec|::Status::End || record.status == |rec|::Status::Truncated) -> REFILL,
         record.status == |rec|::Status::End -> 0,
         record.status == |rec|::Status::Invalid -> fail("inspect: malformed capture", 5),
         record.status == |rec|::Status::Truncated -> fail("inspect: incomplete capture", 5),
         record.status == |rec|::Status::Unsupported -> fail("inspect: unsupported capture format", 5),
-        record.status == |rec|::Status::Limit || budget == 0 -> fail("inspect: capture resource limit reached", 4),
+        record.status == |rec|::Status::Limit || budget == 0 -> 4,
         !ok -> fail("inspect: cannot export packet", 6),
-        record.status == |rec|::Status::Packet -> scan(state, bytes, filter, index +| 1, budget - 1),
-        _ -> scan(state, bytes, filter, index, budget - 1)
+        _ -> scan(state, bytes, filter, base, eof, budget - 1)
     }
 }
 
@@ -126,14 +177,17 @@ machine emit(
     filter: @[u8],
     index: u64,
     r: |rec|::Record,
-    predicate: |query|::Predicate
+    predicate: |query|::Predicate,
+    base: u64
 ) -> bool8
     reaches |io|::StandardOutput
 {
+    let local: u64 = r.offset -| base;
+    let stop: u64 = local +| r.captured;
     let ok: bool8 = match {
-        r.offset > bytes.length || r.captured > bytes.length - r.offset -> false,
+        r.offset < base || local > stop || stop > bytes.length || stop - local != r.captured -> false,
         _ -> {
-            let report: |packet|::Report = |packet|::inspect(@bytes[r.offset..r.offset + r.captured], r.link_type, r.original);
+            let report: |packet|::Report = |packet|::inspect(@bytes[local..stop], r.link_type, r.original);
             match |query|::matches(predicate, @report) {
                 false -> true,
                 true -> {
