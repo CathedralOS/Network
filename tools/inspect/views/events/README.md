@@ -157,6 +157,13 @@ that would need separate cleanup. On Linux x86-64, MQTT reserves
 7,581,696 bytes for decoder state, including two 1 MiB framing buffers,
 a topic sample, the level 5 alias table and the per-flow exchange queues.
 
+[Application findings](findings.omg) project the first terminal transition
+of each HTTP sender and individual HTTP/2 frame errors into
+[diagnostic rows](../../guides/web.md#locate-failed-messages).
+The adapters pass [pure evidence](../../../../analysis/streams/diagnosis.omg)
+to the same output and predicate path as completed messages. The summary
+still uses all sender outcomes, even if a filter hides a finding.
+
 ## Trace a result
 
 1. `stream` in [stream.omg](stream.omg) reads the next record.
