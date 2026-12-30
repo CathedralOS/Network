@@ -107,7 +107,7 @@ status. Inspect `build/network-guest/streams.log`, `streams.pcap` and
 ```bash
 make inspect
 make -f examples/streams/mqtt/peer.mk replay
-read -r held zero active broker_fin guest_fin reset <build/guest-mqtt-6.tsv.frames
+read -r held zero active broker_acked guest_acked reset <build/guest-mqtt-6.tsv.frames
 build/inspect/inspect build/guest-mqtt-6.pcap --follow "$active" --mqtt5 --messages
 build/inspect/inspect build/guest-mqtt-6.pcap --decode mqtt5 1883 --tsv tcp.stream,mqtt.client,mqtt.msgtype,mqtt.msgid
 build/inspect/inspect build/guest-mqtt-6.pcap --decode mqtt5 1883 --capture-exchanges --where 'tcp.stream=1 && mqtt.msgtype=3' >build/publications.pcap
@@ -130,10 +130,10 @@ The two fixtures were captured from fresh builds of Network
 `ac3604223cd91e892d86e1d189f9ddec420fa2a2`, Cathedral `cca8bf49` and
 Omega `e1b53fc` using Mosquitto 2.0.21. Each build passed 122 native
 and Psi comparisons before boot. These are packet numbers in each
-capture. The FIN columns show each side's FIN, before the reset on
-the separate held connection.
+capture. The FIN columns identify the final packet acknowledging
+each side's FIN before the held connection resets.
 
-| Family | Held SYN | First zero window | Active SYN | Broker FIN | Active FIN | Held reset |
+| Family | Held SYN | First zero window | Active SYN | Broker FIN acknowledged | Active FIN acknowledged | Held reset |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | IPv4 | 15 | 41 | 45 | 100 | 101 | 104 |
 | IPv6 | 19 | 45 | 48 | 99 | 100 | 104 |
