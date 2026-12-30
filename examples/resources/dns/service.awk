@@ -34,6 +34,46 @@ NR == 3 {
     payload = $10
     flags = $9 + 0
 }
+mode == "probes" {
+    outgoing = $7 == 18184
+    port = outgoing ? $6 : $7
+    if ((!outgoing && $6 != 18184) || (port != 41934 && port != 41935)) bad = 1
+    if (ended[port] || (port == 41935 && !ended[41934])) bad = 1
+    if (flags == 2) {
+        if (!outgoing || started[port] || $12 || payload != "") bad = 1
+        started[port] = $1
+        initial[port] = ($11 + 1) % 4294967296
+        next
+    }
+    if (!started[port]) bad = 1
+    if (flags == 18) {
+        if (outgoing || connected[port] || $12 != initial[port] || payload != "") bad = 1
+        connected[port] = $1
+        remote[port] = ($11 + 1) % 4294967296
+        next
+    }
+    if (!connected[port]) bad = 1
+    if (!outgoing) {
+        if (port != 41935 || !prefix || flags != 16 || payload != "" || $11 != remote[port] || $12 != initial[port]) bad = 1
+        acknowledged = $1
+        next
+    }
+    if ($11 != initial[port] || $12 != remote[port]) bad = 1
+    if (flags == 16 && payload == "") {
+        ready[port] = $1
+        next
+    }
+    if (!ready[port]) bad = 1
+    if (flags == 20 && payload == "") {
+        if (port == 41935 && !acknowledged) bad = 1
+        ended[port] = $1
+        next
+    }
+    if (port != 41935 || (flags != 16 && flags != 24) || prefix || payload != "474554202f") bad = 1
+    prefix = $1
+    initial[port] = (initial[port] + 5) % 4294967296
+    next
+}
 $6 == 53 || $7 == 53 {
     outgoing = $6 == 41931 && $7 == 53
     if (!retry || reset || (!outgoing && ($6 != 53 || $7 != 41931))) bad = 1
@@ -78,6 +118,8 @@ END {
     if (!query || !reply) bad = 1
     if (retry && (!reset || sent != "001f" question || received != sprintf("%04x",length(dns)/2) dns)) bad = 1
     if (web && (!http_syn || !closed[0] || !closed[1])) bad = 1
+    if (mode == "probes" && (!ended[41934] || !ended[41935] || !prefix || !acknowledged)) bad = 1
     if (bad) exit 1
+    if (mode == "probes") print started[41934],ended[41934],started[41935],prefix,acknowledged,ended[41935] > probe_frames
     print query,reply,retry_syn+0,tcp_answer+0,reset+0,http_syn+0
 }
