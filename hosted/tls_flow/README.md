@@ -90,3 +90,9 @@ another empty non-EOF turn. This lets [trusted local bridges](../wss_browser/htt
 poll without network traffic. The next handler result controls the next
 wait. The absolute deadline still applies. Ordinary HTTP, DNS and MQTT
 handlers keep their original grants and readiness behavior.
+
+For full-method streaming HTTP/1.1 (`POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`,
+`GET`) with arbitrary request and response bodies up to 32 MiB per direction,
+use `http11_stream`. It negotiates exact ALPN `http/1.1` over TLS 1.2/1.3 and
+invokes the `Conversation` callback after each written chunk so the caller can
+stream request body chunks before reading the response.
