@@ -57,6 +57,14 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--large --objects` or `--large --object N` | [HTTP object export](large/http.omg) requires complete ranges in both directions | [Window requests and pairing](../../../analysis/streams/object_windows.omg) |
 | `--large --http2 --objects` or `--large --http2 --object N` | [Read one frame and retain selected DATA ranges](large/http2.omg) | [Frame windows](../../../analysis/streams/h2_windows.omg) and [stream pairing](../../../analysis/streams/h2_objects.omg) |
 | `--objects`, `--object` or `--decoded` | [Object export](objects.omg) validates the exchange | [Optional content decoding](../expansion.omg) |
+| `--session [--capacity N]` | Index seekable capture once into [packet index](../../../analysis/conversations/packet_index.omg) | [Session loop](session/session.omg) and [command parser](session/session_commands.omg) |
+| `--stream [--where EXPR]` | Consume non-seekable capture or FIFO in constant memory | [Live streaming view](session/stream.omg) with real-time flow, heuristic and diagnostic JSONL |
+| `--decode auto [--port-fallback]` | Classify TCP/UDP payloads port-agnostically | [Heuristic dispatcher](../../../analysis/dissector/heuristic.omg) and [auto view](dissect/auto_decode.omg) |
+| `--fingerprints` | Scan TCP handshakes for JA3/JA3S/JA4/JA4S and X.509 | [Fingerprints view](dissect/fingerprints.omg) and [X.509 formatter](dissect/x509_format.omg) |
+| `--tunnels` | Decapsulate QinQ, MPLS, GRE, VXLAN, Geneve, VPN, infra and Radiotap | [Tunnel view](dissect/tunnels.omg) over [protocols/tunnel](../../../protocols/tunnel/) |
+| `--services` | Dissect gRPC/Protobuf, SSH, Postgres, MySQL, SMB2/3, SMTP/IMAP, SOCKS5, SIP/RTP/DTLS | [Services view](dissect/services.omg) over [protocols/app_wire](../../../protocols/app_wire/) |
+| `--follow FIRST --tls (--keylog FILE \| --dsb)` | Validate explicit decryption provider ([decryption.omg](../decryption.omg)) | [TLS 1.2/1.3 decryptor](decrypt/tls_decrypt.omg) over [protocols/tls](../../../protocols/tls/) |
+| `--decode quic PORT --decrypt` | Derive Initial/Handshake/1-RTT keys via provider boundary | [QUIC v1/v2 + HTTP/3 decryptor](decrypt/quic_decrypt.omg) over [analysis/quic/http3.omg](../../../analysis/quic/http3.omg) |
 
 ## Trace a rejected output
 
