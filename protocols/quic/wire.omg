@@ -1,6 +1,7 @@
 // RFC 8999, RFC 9000 section 17, RFC 9369. Expose only the clear prefix.
 // All offsets are relative to the start of the supplied packet.
 use {network_internet}/bytes.omg as be;
+use {network_internet}/span.omg;
 
 public const VERSION1: u32 = 1;
 public const VERSION2: u32 = 0x6b3343cf;
@@ -40,39 +41,61 @@ public data Packet [copy] {
 public machine number(
     bytes: @[u8],
     at: u64
-) -> Integer {
-    let width: u64 = match at < bytes.length {
-        true -> 1u64 << ((bytes[at] >> 6) as u64),
-        false -> 0
-    };
-    let valid: bool8 = width > 0 && at < bytes.length && width <= bytes.length - at;
-    transition {
-        !valid || at >= bytes.length -> Integer { .. },
-        _ -> accumulate(bytes, at, width, 1, (bytes[at] & 63) as u64)
-    }
-}
-
-machine accumulate(
-    bytes: @[u8],
-    at: u64,
-    width: u64,
-    byte_index: u64,
-    value: u64
 ) -> Integer
-    terminates by width -| byte_index
+    ensures result.width == 0
+        || (result.width in |span|::QuicVarIntWidth && at <= bytes.length && result.width <= bytes.length - at && result.value in |span|::QuicVarInt)
+    reaches none
 {
-    let cursor: u64 = at +| byte_index;
-    transition {
-        byte_index >= width -> Integer { width: width, value: value },
-        cursor >= bytes.length || value > 0x00ffffffffffffff -> Integer { .. },
-        _ -> accumulate(bytes, at, width, byte_index + 1, (value << 8u64) | (bytes[cursor] as u64))
+    transition at < bytes.length {
+        true -> decode_number(bytes, at),
+        false -> Integer { .. }
+    }
+
+    machine decode_number(
+        bytes: @[u8],
+        at: u64
+    ) -> Integer
+        requires at < bytes.length
+        ensures result.width == 0 || (result.width in |span|::QuicVarIntWidth && result.width <= bytes.length - at && result.value in |span|::QuicVarInt)
+    {
+        let first: u64 = bytes[at] as u64;
+        let tag: u64 = first / 64;
+        let lead: u64 = first % 64;
+        let available: u64 = bytes.length - at;
+        transition {
+            tag == 0 -> Integer { width: 1, value: lead },
+            tag == 1 && available >= 2 -> Integer { width: 2, value: lead * 256 + (bytes[at + 1] as u64) },
+            tag == 2 && available >= 4 ->
+                Integer {
+                    width: 4,
+                    value: ((lead * 256 + (bytes[at + 1] as u64)) * 256 + (bytes[at + 2] as u64)) * 256 + (bytes[at + 3] as u64)
+                },
+            tag == 3 && available >= 8 -> decode_eight(bytes, at, lead),
+            _ -> Integer { .. }
+        }
+    }
+
+    machine decode_eight(
+        bytes: @[u8],
+        at: u64,
+        lead: u64
+    ) -> Integer
+        requires at <= bytes.length && 8 <= bytes.length - at && lead < 64
+        ensures result.width == 8 && result.value in |span|::QuicVarInt
+    {
+        let high: u64 = ((lead * 256 + (bytes[at + 1] as u64)) * 256 + (bytes[at + 2] as u64)) * 256 + (bytes[at + 3] as u64);
+        let low: u64 = |be|::dword(bytes, at + 4) as u64;
+        Integer { width: 8, value: high * 4294967296 + low }
     }
 }
 
 machine missing(
     bytes: @[u8],
     declared: u64
-) -> Status {
+) -> Status
+    ensures !(result in Status::Complete)
+    reaches none
+{
     transition {
         bytes.length < declared -> Status::Short,
         _ -> Status::Invalid
@@ -82,68 +105,99 @@ machine missing(
 public machine read(
     bytes: @[u8],
     declared: u64
-) -> Packet {
-    mutable packet: Packet;
-    packet.status = match {
-        declared == 0 || declared > 65527 || bytes.length > declared -> Status::Invalid,
-        bytes.length == 0 -> Status::Short,
-        (bytes[0] & 0x80) == 0 -> Status::Unsupported,
-        declared < 7 -> Status::Invalid,
-        bytes.length < 5 -> Status::Short,
-        _ -> {
-            packet.version = |be|::dword(bytes, 1);
-            let code: u8 = (bytes[0] >> 4) & 3;
-            packet.kind = match {
-                packet.version == VERSION1 -> code +| 1,
-                packet.version == VERSION2 && code == 0 -> RETRY,
-                packet.version == VERSION2 -> code,
-                packet.version == 0 -> NEGOTIATION,
-                _ -> 0
-            };
-            ids(@mutable packet, bytes, declared)
-        }
-    };
-    packet
+) -> Packet
+    ensures !(result.status in Status::Complete)
+        || (result.ids_end <= result.prefix && result.prefix <= result.extent && result.extent <= bytes.length && result.extent <= declared)
+    reaches none
+{
+    transition {
+        declared == 0 || declared > 65527 || bytes.length > declared -> Packet { status: Status::Invalid, .. },
+        bytes.length == 0 -> Packet { status: Status::Short, .. },
+        (bytes[0] & 0x80) == 0 -> Packet { status: Status::Unsupported, .. },
+        declared < 7 -> Packet { status: Status::Invalid, .. },
+        bytes.length < 5 -> Packet { status: Status::Short, .. },
+        _ -> read_long(bytes, declared)
+    }
+
+    machine read_long(
+        bytes: @[u8],
+        declared: u64
+    ) -> Packet
+        requires declared >= 7 && declared <= 65527 && bytes.length >= 5 && bytes.length <= declared
+        ensures !(result.status in Status::Complete)
+            || (result.ids_end <= result.prefix && result.prefix <= result.extent && result.extent <= bytes.length && result.extent <= declared)
+    {
+        mutable packet: Packet;
+        packet.version = |be|::dword(bytes, 1);
+        let code: u8 = (bytes[0] >> 4) & 3;
+        packet.kind = match {
+            packet.version == VERSION1 -> code +| 1,
+            packet.version == VERSION2 && code == 0 -> RETRY,
+            packet.version == VERSION2 -> code,
+            packet.version == 0 -> NEGOTIATION,
+            _ -> 0
+        };
+        packet.status = ids(@mutable packet, bytes, declared);
+        packet
+    }
 }
 
 machine ids(
     packet: @mutable Packet,
     input: @[u8],
     declared: u64
-) -> Status {
+) -> Status
+    requires declared >= 7 && declared <= 65527 && input.length >= 5 && input.length <= declared
+    ensures !(result in Status::Complete)
+        || (packet.ids_end <= packet.prefix && packet.prefix <= packet.extent && packet.extent <= input.length && packet.extent <= declared)
+{
     packet.destination = match input.length > 5 {
         true -> input[5] as u64,
         false -> 0
     };
-    let at: u64 = 6 +| packet.destination;
+    let at: u64 = 6 + packet.destination;
     packet.source = match at < input.length {
         true -> input[at] as u64,
         false -> 0
     };
-    let end: u64 = at +| 1 +| packet.source;
+    let end: u64 = at + 1 + packet.source;
     let known: bool8 = packet.version == VERSION1 || packet.version == VERSION2;
-    let status: Status = match {
+    transition {
         end > declared || (known && (packet.destination > 20 || packet.source > 20)) -> Status::Invalid,
         end > input.length -> Status::Short,
-        _ -> {
-            packet.ids_end = end;
-            packet.prefix = end;
-            match {
-                packet.kind == 0 -> Status::Unsupported,
-                packet.kind == NEGOTIATION || packet.kind == RETRY -> terminal(packet, input, declared),
-                _ -> payload(packet, input, declared)
-            }
+        _ -> dispatch_kind(packet, input, declared, end)
+    }
+
+    machine dispatch_kind(
+        packet: @mutable Packet,
+        input: @[u8],
+        declared: u64,
+        end: u64
+    ) -> Status
+        requires declared >= 7 && declared <= 65527 && input.length <= declared && end <= input.length
+        ensures !(result in Status::Complete)
+            || (packet.ids_end <= packet.prefix && packet.prefix <= packet.extent && packet.extent <= input.length && packet.extent <= declared)
+    {
+        packet.ids_end = end;
+        packet.prefix = end;
+        transition {
+            packet.kind == 0 -> Status::Unsupported,
+            packet.kind == NEGOTIATION || packet.kind == RETRY -> terminal(packet, input, declared),
+            _ -> payload(packet, input, declared)
         }
-    };
-    status
+    }
 }
 
 machine terminal(
     packet: @mutable Packet,
     input: @[u8],
     declared: u64
-) -> Status {
-    let rest: u64 = declared -| packet.ids_end;
+) -> Status
+    requires declared <= 65527 && input.length <= declared && packet.ids_end <= input.length && packet.prefix == packet.ids_end
+    ensures !(result in Status::Complete)
+        || (packet.ids_end <= packet.prefix && packet.prefix <= packet.extent && packet.extent <= input.length && packet.extent <= declared)
+{
+    let rest: u64 = declared - packet.ids_end;
     let valid: bool8 = match packet.kind == RETRY {
         true -> rest > 16,
         false -> rest >= 4 && rest % 4 == 0
@@ -160,31 +214,100 @@ machine payload(
     packet: @mutable Packet,
     input: @[u8],
     declared: u64
-) -> Status {
-    let initial: bool8 = packet.kind == INITIAL;
-    match initial {
-        true -> {
-            packet.token = number(input, packet.ids_end);
-        },
-        false -> {}
-    };
-    let cursor: u64 = packet.ids_end +| packet.token.width +| packet.token.value;
-    let status: Status = match {
-        initial && packet.token.width == 0 -> missing(input, declared),
-        cursor >= declared -> Status::Invalid,
-        cursor >= input.length -> Status::Short,
-        _ -> {
-            packet.length_at = cursor;
-            packet.length = number(input, cursor);
-            packet.prefix = cursor +| packet.length.width;
-            packet.extent = packet.prefix +| packet.length.value;
-            match {
-                packet.length.width == 0 -> missing(input, declared),
-                packet.length.value == 0 || packet.extent > declared -> Status::Invalid,
-                packet.extent > input.length -> Status::Short,
-                _ -> Status::Complete
-            }
+) -> Status
+    requires declared <= 65527 && input.length <= declared && packet.ids_end <= input.length
+    ensures !(result in Status::Complete)
+        || (packet.ids_end <= packet.prefix && packet.prefix <= packet.extent && packet.extent <= input.length && packet.extent <= declared)
+{
+    transition packet.kind == INITIAL {
+        true -> payload_initial(packet, input, declared),
+        false -> payload_non_initial(packet, input, declared)
+    }
+
+    machine payload_initial(
+        packet: @mutable Packet,
+        input: @[u8],
+        declared: u64
+    ) -> Status
+        requires declared <= 65527 && input.length <= declared && packet.ids_end <= input.length
+        ensures !(result in Status::Complete)
+            || (packet.ids_end <= packet.prefix && packet.prefix <= packet.extent && packet.extent <= input.length && packet.extent <= declared)
+    {
+        let token: Integer = number(input, packet.ids_end);
+        packet.token = token;
+        transition {
+            token.width == 0 -> missing(input, declared),
+            _ -> check_cursor(packet, input, declared, packet.ids_end + token.width + token.value)
         }
-    };
-    status
+    }
+
+    machine payload_non_initial(
+        packet: @mutable Packet,
+        input: @[u8],
+        declared: u64
+    ) -> Status
+        requires declared <= 65527 && input.length <= declared && packet.ids_end <= input.length
+        ensures !(result in Status::Complete)
+            || (packet.ids_end <= packet.prefix && packet.prefix <= packet.extent && packet.extent <= input.length && packet.extent <= declared)
+    {
+        packet.token = Integer { .. };
+        check_cursor(packet, input, declared, packet.ids_end)
+    }
+
+    machine check_cursor(
+        packet: @mutable Packet,
+        input: @[u8],
+        declared: u64,
+        cursor: u64
+    ) -> Status
+        requires declared <= 65527 && input.length <= declared && packet.ids_end <= cursor
+        ensures !(result in Status::Complete)
+            || (packet.ids_end <= packet.prefix && packet.prefix <= packet.extent && packet.extent <= input.length && packet.extent <= declared)
+    {
+        transition {
+            cursor >= declared -> Status::Invalid,
+            cursor >= input.length -> Status::Short,
+            _ -> read_length(packet, input, declared, cursor)
+        }
+    }
+
+    machine read_length(
+        packet: @mutable Packet,
+        input: @[u8],
+        declared: u64,
+        cursor: u64
+    ) -> Status
+        requires declared <= 65527 && input.length <= declared && packet.ids_end <= cursor && cursor < input.length
+        ensures !(result in Status::Complete)
+            || (packet.ids_end <= packet.prefix && packet.prefix <= packet.extent && packet.extent <= input.length && packet.extent <= declared)
+    {
+        packet.length_at = cursor;
+        let len: Integer = number(input, cursor);
+        packet.length = len;
+        transition {
+            len.width == 0 -> missing(input, declared),
+            _ -> finish_payload(packet, input, declared, cursor, len)
+        }
+    }
+
+    machine finish_payload(
+        packet: @mutable Packet,
+        input: @[u8],
+        declared: u64,
+        cursor: u64,
+        len: Integer
+    ) -> Status
+        requires declared <= 65527 && input.length <= declared && packet.ids_end <= cursor && cursor <= input.length
+        requires len.width in |span|::QuicVarIntWidth && len.width <= input.length - cursor && len.value in |span|::QuicVarInt
+        ensures !(result in Status::Complete)
+            || (packet.ids_end <= packet.prefix && packet.prefix <= packet.extent && packet.extent <= input.length && packet.extent <= declared)
+    {
+        packet.prefix = cursor + len.width;
+        packet.extent = packet.prefix + len.value;
+        transition {
+            len.value == 0 || packet.extent > declared -> Status::Invalid,
+            packet.extent > input.length -> Status::Short,
+            _ -> Status::Complete
+        }
+    }
 }
