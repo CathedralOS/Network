@@ -177,6 +177,18 @@ combined open signature also declares write and mutation authorities.
 The conversation listing and packet flow index use OS pages. [Size the index](guides/filters.md#size-the-flow-index)
 with `--flows`. The value counter can also request OS pages for an explicit `--capacity`. Capture and analysis packages have no file or network access.
 
+## Decrypt a TLS stream
+
+Opt-in TLS 1.2 and TLS 1.3 session decryption (`--follow FIRST --tls (--keylog FILE | --dsb) [--raw-a | --raw-b | --http | --http2 | --mqtt | --mqtt5 | --dns]`)
+lives behind the isolated [decryption boundary](decryption.omg). The default
+`inspect` build selects `Unavailable` with zero OpenSSL bindings and refuses
+decryption requests with exit code 15. The optional `inspect_decoded` build
+binds `libcrypto.so.3` ([crypto.omg](crypto.omg)) and never reads environment
+variables implicitly: keys come only from an explicit `--keylog` file or
+PCAPNG Decryption Secrets Blocks (`0x544c534b`) under `--dsb`, and no
+unauthenticated plaintext is released on AEAD verification failure (exit 19).
+
 From the repository root run `make check-tools/inspect inspect` for
 native and Psi checks and command examples. Use the
 [offline comparisons](../../tests/differential/) to compare with TShark.
+
