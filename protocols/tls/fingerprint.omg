@@ -1,0 +1,1269 @@
+// Pure, verified TLS ClientHello / ServerHello fingerprinting:
+//   - JA3 & JA3S (MD5 over canonical decimal ClientHello / ServerHello tuples)
+//   - JA4 & JA4S (FoxIO structured TLS/QUIC/DTLS fingerprints using SHA-256)
+// Zero host I/O (reaches none). Operates strictly on caller-supplied handshake bytes.
+use {network_internet}/bytes.omg as be;
+use {omega}/language/core/cryptography/sha256.omg;
+use hello.omg;
+use md5.omg;
+
+public const MAX_CIPHERS: u64 = 256;
+public const MAX_EXTENSIONS: u64 = 64;
+public const MAX_GROUPS: u64 = 64;
+public const MAX_POINT_FORMATS: u64 = 32;
+public const MAX_SIG_ALGS: u64 = 64;
+public const MAX_RAW_LEN: u64 = 2048;
+
+public data Ja3Result {
+    # 1 valid: bool8;
+    # 2 raw_length: u64;
+    # 3 raw: [u8; 2048];
+    # 4 md5_bytes: [u8; 16];
+    # 5 hex: [u8; 32];
+}
+
+public data Ja4Result {
+    # 1 valid: bool8;
+    # 2 length: u64; // 36 for JA4, 25 for JA4S
+    # 3 value: [u8; 36];
+    # 4 version_hi: u8;
+    # 5 version_lo: u8;
+    # 6 sni_kind: u8; // 'd' or 'i' (JA4 only)
+    # 7 alpn_hi: u8;
+    # 8 alpn_lo: u8;
+    # 9 cipher_count: u64;
+    # 10 extension_count: u64;
+    # 11 raw_b_length: u64;
+    # 12 raw_b: [u8; 1280];
+    # 13 raw_c_length: u64;
+    # 14 raw_c: [u8; 1024];
+}
+
+// RFC 8701 GREASE values: 0x?a?a where high byte equals low byte and low nibble is 0xa.
+public machine is_grease(
+    value: u16
+) -> bool8
+    reaches none
+{
+    let high: u16 = value >> 8u16;
+    let low: u16 = value & 255u16;
+    high == low && (low & 15u16) == 10u16
+}
+
+machine hex_nibble(
+    nibble: u8
+) -> u8 {
+    let masked: u8 = nibble & 15u8;
+    transition masked < 10u8 {
+        true -> 48u8 +| masked,
+        false -> 87u8 +| masked
+    }
+}
+
+machine is_ascii_alnum(
+    byte: u8
+) -> bool8 {
+    (byte >= 48u8 && byte <= 57u8) || (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+}
+
+machine bytes_to_hex(
+    input: @[u8],
+    byte_count: u64,
+    out: @mutable [u8],
+    byte_index: u64
+)
+    requires byte_count <= 32 && byte_count <= input.length && byte_count * 2 <= out.length
+    terminates by byte_count -| byte_index
+{
+    transition byte_index >= byte_count {
+        true -> {},
+        false -> write_pair(input, byte_count, out, byte_index)
+    }
+
+    machine write_pair(
+        input: @[u8],
+        byte_count: u64,
+        out: @mutable [u8],
+        byte_index: u64
+    )
+        requires byte_index < byte_count && byte_count <= 32 && byte_count <= input.length && byte_count * 2 <= out.length
+        terminates by byte_count -| byte_index
+    {
+        let value: u8 = input[byte_index];
+        let dest: u64 = byte_index * 2;
+        out[dest] = hex_nibble(value >> 4u8);
+        out[dest + 1] = hex_nibble(value & 15u8);
+        bytes_to_hex(input, byte_count, out, byte_index + 1)
+    }
+}
+
+machine append_byte(
+    out: @mutable [u8],
+    write_offset: u64,
+    byte: u8
+) -> u64
+    requires write_offset <= out.length
+    ensures result <= out.length
+{
+    transition write_offset < out.length {
+        true -> put_byte(out, write_offset, byte),
+        false -> write_offset
+    }
+
+    machine put_byte(
+        out: @mutable [u8],
+        write_offset: u64,
+        byte: u8
+    ) -> u64
+        requires write_offset < out.length
+        ensures result <= out.length
+    {
+        out[write_offset] = byte;
+        write_offset + 1
+    }
+}
+
+machine append_u16_hex4(
+    out: @mutable [u8],
+    write_offset: u64,
+    value: u16
+) -> u64
+    requires write_offset <= out.length
+    ensures result <= out.length
+{
+    let o1: u64 = append_byte(out, write_offset, hex_nibble(((value >> 12u16) & 15u16) as u8));
+    let o2: u64 = append_byte(out, o1, hex_nibble(((value >> 8u16) & 15u16) as u8));
+    let o3: u64 = append_byte(out, o2, hex_nibble(((value >> 4u16) & 15u16) as u8));
+    append_byte(out, o3, hex_nibble((value & 15u16) as u8))
+}
+
+machine append_u16_dec(
+    out: @mutable [u8],
+    write_offset: u64,
+    value: u16
+) -> u64
+    requires write_offset <= out.length
+    ensures result <= out.length
+{
+    let d4: u16 = value / 10000u16;
+    let r4: u16 = value % 10000u16;
+    let d3: u16 = r4 / 1000u16;
+    let r3: u16 = r4 % 1000u16;
+    let d2: u16 = r3 / 100u16;
+    let r2: u16 = r3 % 100u16;
+    let d1: u16 = r2 / 10u16;
+    let d0: u16 = r2 % 10u16;
+    let s4: u64 = match d4 > 0u16 {
+        true -> append_byte(out, write_offset, 48u8 +| (d4 as u8)),
+        false -> write_offset
+    };
+    let s3: u64 = match d4 > 0u16 || d3 > 0u16 {
+        true -> append_byte(out, s4, 48u8 +| (d3 as u8)),
+        false -> s4
+    };
+    let s2: u64 = match d4 > 0u16 || d3 > 0u16 || d2 > 0u16 {
+        true -> append_byte(out, s3, 48u8 +| (d2 as u8)),
+        false -> s3
+    };
+    let s1: u64 = match d4 > 0u16 || d3 > 0u16 || d2 > 0u16 || d1 > 0u16 {
+        true -> append_byte(out, s2, 48u8 +| (d1 as u8)),
+        false -> s2
+    };
+    append_byte(out, s1, 48u8 +| (d0 as u8))
+}
+
+machine append_u16_list_dec(
+    items: @[u16],
+    count: u64,
+    item_index: u64,
+    out: @mutable [u8],
+    write_offset: u64
+) -> u64
+    requires count <= items.length && write_offset <= out.length
+    ensures result <= out.length
+    terminates by count -| item_index
+{
+    transition item_index >= count {
+        true -> write_offset,
+        false -> step_item(items, count, item_index, out, write_offset)
+    }
+
+    machine step_item(
+        items: @[u16],
+        count: u64,
+        item_index: u64,
+        out: @mutable [u8],
+        write_offset: u64
+    ) -> u64
+        requires item_index < count && count <= items.length && write_offset <= out.length
+        ensures result <= out.length
+        terminates by count -| item_index
+    {
+        let sep_offset: u64 = match item_index > 0 {
+            true -> append_byte(out, write_offset, 45u8), // '-'
+            false -> write_offset
+        };
+        let next_offset: u64 = append_u16_dec(out, sep_offset, items[item_index]);
+        append_u16_list_dec(items, count, item_index + 1, out, next_offset)
+    }
+}
+
+machine append_u8_list_dec(
+    items: @[u8],
+    count: u64,
+    item_index: u64,
+    out: @mutable [u8],
+    write_offset: u64
+) -> u64
+    requires count <= items.length && write_offset <= out.length
+    ensures result <= out.length
+    terminates by count -| item_index
+{
+    transition item_index >= count {
+        true -> write_offset,
+        false -> step_byte(items, count, item_index, out, write_offset)
+    }
+
+    machine step_byte(
+        items: @[u8],
+        count: u64,
+        item_index: u64,
+        out: @mutable [u8],
+        write_offset: u64
+    ) -> u64
+        requires item_index < count && count <= items.length && write_offset <= out.length
+        ensures result <= out.length
+        terminates by count -| item_index
+    {
+        let sep_offset: u64 = match item_index > 0 {
+            true -> append_byte(out, write_offset, 45u8), // '-'
+            false -> write_offset
+        };
+        let next_offset: u64 = append_u16_dec(out, sep_offset, items[item_index] as u16);
+        append_u8_list_dec(items, count, item_index + 1, out, next_offset)
+    }
+}
+
+machine append_u16_list_hex4(
+    items: @[u16],
+    count: u64,
+    item_index: u64,
+    out: @mutable [u8],
+    write_offset: u64
+) -> u64
+    requires count <= items.length && write_offset <= out.length
+    ensures result <= out.length
+    terminates by count -| item_index
+{
+    transition item_index >= count {
+        true -> write_offset,
+        false -> step_hex(items, count, item_index, out, write_offset)
+    }
+
+    machine step_hex(
+        items: @[u16],
+        count: u64,
+        item_index: u64,
+        out: @mutable [u8],
+        write_offset: u64
+    ) -> u64
+        requires item_index < count && count <= items.length && write_offset <= out.length
+        ensures result <= out.length
+        terminates by count -| item_index
+    {
+        let sep_offset: u64 = match item_index > 0 {
+            true -> append_byte(out, write_offset, 44u8), // ','
+            false -> write_offset
+        };
+        let next_offset: u64 = append_u16_hex4(out, sep_offset, items[item_index]);
+        append_u16_list_hex4(items, count, item_index + 1, out, next_offset)
+    }
+}
+
+// Insertion sort ascending on u16[0..count].
+machine sort_u16(
+    items: @mutable [u16],
+    count: u64,
+    outer_index: u64
+)
+    requires count <= items.length
+    terminates by count -| outer_index
+{
+    transition outer_index >= count {
+        true -> {},
+        false -> insert_key(items, count, outer_index)
+    }
+
+    machine insert_key(
+        items: @mutable [u16],
+        count: u64,
+        outer_index: u64
+    )
+        requires outer_index < count && count <= items.length
+        terminates by count -| outer_index
+    {
+        let key: u16 = items[outer_index];
+        shift_left(items, outer_index, key);
+        sort_u16(items, count, outer_index + 1)
+    }
+
+    machine shift_left(
+        items: @mutable [u16],
+        pos: u64,
+        key: u16
+    )
+        requires pos < items.length
+        terminates by pos
+    {
+        transition pos == 0 {
+            true -> place_key(items, 0, key),
+            false -> compare_prev(items, pos, key)
+        }
+    }
+
+    machine place_key(
+        items: @mutable [u16],
+        pos: u64,
+        key: u16
+    )
+        requires pos < items.length
+    {
+        items[pos] = key;
+    }
+
+    machine compare_prev(
+        items: @mutable [u16],
+        pos: u64,
+        key: u16
+    )
+        requires pos > 0 && pos < items.length
+        terminates by pos
+    {
+        let prev: u16 = items[pos - 1];
+        transition prev > key {
+            true -> do_shift(items, pos, prev, key),
+            false -> place_key(items, pos, key)
+        }
+    }
+
+    machine do_shift(
+        items: @mutable [u16],
+        pos: u64,
+        prev: u16,
+        key: u16
+    )
+        requires pos > 0 && pos < items.length
+        terminates by pos
+    {
+        items[pos] = prev;
+        shift_left(items, pos - 1, key)
+    }
+}
+
+// Collect non-GREASE cipher suites from ClientHello wire bytes.
+machine collect_ciphers(
+    bytes: @[u8],
+    base_offset: u64,
+    total_ciphers: u64,
+    cipher_index: u64,
+    out: @mutable [u16],
+    written: u64
+) -> u64
+    requires written <= out.length
+    ensures result <= out.length
+    terminates by total_ciphers -| cipher_index
+{
+    transition cipher_index >= total_ciphers {
+        true -> written,
+        false -> step_cipher(bytes, base_offset, total_ciphers, cipher_index, out, written)
+    }
+
+    machine step_cipher(
+        bytes: @[u8],
+        base_offset: u64,
+        total_ciphers: u64,
+        cipher_index: u64,
+        out: @mutable [u16],
+        written: u64
+    ) -> u64
+        requires cipher_index < total_ciphers && written <= out.length
+        ensures result <= out.length
+        terminates by total_ciphers -| cipher_index
+    {
+        let pos: u64 = base_offset +| (cipher_index *| 2);
+        let in_bounds: bool8 = pos <= bytes.length && bytes.length - pos >= 2;
+        transition !in_bounds {
+            true -> written,
+            false -> read_cipher(bytes, base_offset, total_ciphers, cipher_index, pos, out, written)
+        }
+    }
+
+    machine read_cipher(
+        bytes: @[u8],
+        base_offset: u64,
+        total_ciphers: u64,
+        cipher_index: u64,
+        pos: u64,
+        out: @mutable [u16],
+        written: u64
+    ) -> u64
+        requires cipher_index < total_ciphers && pos <= bytes.length && bytes.length - pos >= 2 && written <= out.length
+        ensures result <= out.length
+        terminates by total_ciphers -| cipher_index
+    {
+        let suite: u16 = |be|::word(bytes, pos);
+        let grease: bool8 = is_grease(suite);
+        let next_written: u64 = match !grease && written < out.length {
+            true -> {
+                out[written] = suite;
+                written + 1
+            },
+            false -> written
+        };
+        collect_ciphers(bytes, base_offset, total_ciphers, cipher_index + 1, out, next_written)
+    }
+}
+
+// Collect non-GREASE extension kinds. If exclude_sni_alpn is true, skips 0x0000 and 0x0010.
+machine collect_extensions(
+    parsed: @|hello|::Hello,
+    ext_count: u64,
+    ext_index: u64,
+    exclude_sni_alpn: bool8,
+    out: @mutable [u16],
+    written: u64
+) -> u64
+    requires ext_count <= 64 && written <= out.length
+    ensures result <= out.length
+    terminates by ext_count -| ext_index
+{
+    transition ext_index >= ext_count {
+        true -> written,
+        false -> step_ext(parsed, ext_count, ext_index, exclude_sni_alpn, out, written)
+    }
+
+    machine step_ext(
+        parsed: @|hello|::Hello,
+        ext_count: u64,
+        ext_index: u64,
+        exclude_sni_alpn: bool8,
+        out: @mutable [u16],
+        written: u64
+    ) -> u64
+        requires ext_index < ext_count && ext_count <= 64 && written <= out.length
+        ensures result <= out.length
+        terminates by ext_count -| ext_index
+    {
+        let kind: u16 = parsed.extensions[ext_index].kind;
+        let skip: bool8 = is_grease(kind) || (exclude_sni_alpn && (kind == 0u16 || kind == 16u16));
+        let next_written: u64 = match !skip && written < out.length {
+            true -> {
+                out[written] = kind;
+                written + 1
+            },
+            false -> written
+        };
+        collect_extensions(parsed, ext_count, ext_index + 1, exclude_sni_alpn, out, next_written)
+    }
+}
+
+// Find extension index by kind, or 64 if absent.
+machine find_extension(
+    parsed: @|hello|::Hello,
+    ext_count: u64,
+    ext_index: u64,
+    target_kind: u16
+) -> u64
+    requires ext_count <= 64
+    ensures result <= 64
+    terminates by ext_count -| ext_index
+{
+    transition {
+        ext_index >= ext_count -> 64,
+        parsed.extensions[ext_index].kind == target_kind -> ext_index,
+        _ -> find_extension(parsed, ext_count, ext_index + 1, target_kind)
+    }
+}
+
+// Parse a 2-byte-length-prefixed list of u16 values (supported_groups 0x000a or signature_algorithms 0x000d).
+machine collect_u16_ext_list(
+    bytes: @[u8],
+    ext_offset: u64,
+    ext_length: u64,
+    filter_grease: bool8,
+    out: @mutable [u16]
+) -> u64
+    ensures result <= out.length
+{
+    let ok: bool8 = ext_offset <= bytes.length && ext_length <= bytes.length - ext_offset && ext_length >= 2;
+    transition !ok {
+        true -> 0,
+        false -> parse_list(bytes, ext_offset, ext_length, filter_grease, out)
+    }
+
+    machine parse_list(
+        bytes: @[u8],
+        ext_offset: u64,
+        ext_length: u64,
+        filter_grease: bool8,
+        out: @mutable [u16]
+    ) -> u64
+        requires ext_offset <= bytes.length && ext_length <= bytes.length - ext_offset && ext_length >= 2
+        ensures result <= out.length
+    {
+        let list_bytes: u64 = |be|::word(bytes, ext_offset) as u64;
+        let valid: bool8 = list_bytes +| 2 == ext_length && list_bytes % 2 == 0;
+        transition !valid {
+            true -> 0,
+            false -> read_items(bytes, ext_offset +| 2, list_bytes / 2, 0, filter_grease, out, 0)
+        }
+    }
+
+    machine read_items(
+        bytes: @[u8],
+        base: u64,
+        total: u64,
+        item_index: u64,
+        filter_grease: bool8,
+        out: @mutable [u16],
+        written: u64
+    ) -> u64
+        requires written <= out.length
+        ensures result <= out.length
+        terminates by total -| item_index
+    {
+        transition item_index >= total {
+            true -> written,
+            false -> step_item(bytes, base, total, item_index, filter_grease, out, written)
+        }
+    }
+
+    machine step_item(
+        bytes: @[u8],
+        base: u64,
+        total: u64,
+        item_index: u64,
+        filter_grease: bool8,
+        out: @mutable [u16],
+        written: u64
+    ) -> u64
+        requires item_index < total && written <= out.length
+        ensures result <= out.length
+        terminates by total -| item_index
+    {
+        let pos: u64 = base +| (item_index *| 2);
+        let in_bounds: bool8 = pos <= bytes.length && bytes.length - pos >= 2;
+        transition !in_bounds {
+            true -> written,
+            false -> push_item(bytes, base, total, item_index, pos, filter_grease, out, written)
+        }
+    }
+
+    machine push_item(
+        bytes: @[u8],
+        base: u64,
+        total: u64,
+        item_index: u64,
+        pos: u64,
+        filter_grease: bool8,
+        out: @mutable [u16],
+        written: u64
+    ) -> u64
+        requires item_index < total && pos <= bytes.length && bytes.length - pos >= 2 && written <= out.length
+        ensures result <= out.length
+        terminates by total -| item_index
+    {
+        let value: u16 = |be|::word(bytes, pos);
+        let skip: bool8 = filter_grease && is_grease(value);
+        let next_written: u64 = match !skip && written < out.length {
+            true -> {
+                out[written] = value;
+                written + 1
+            },
+            false -> written
+        };
+        read_items(bytes, base, total, item_index + 1, filter_grease, out, next_written)
+    }
+}
+
+// Parse ec_point_formats extension (0x000b): 1-byte length followed by u8 entries.
+machine collect_point_formats(
+    bytes: @[u8],
+    ext_offset: u64,
+    ext_length: u64,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+{
+    let ok: bool8 = ext_offset <= bytes.length && ext_length <= bytes.length - ext_offset && ext_length >= 1;
+    transition !ok {
+        true -> 0,
+        false -> parse_formats(bytes, ext_offset, ext_length, out)
+    }
+
+    machine parse_formats(
+        bytes: @[u8],
+        ext_offset: u64,
+        ext_length: u64,
+        out: @mutable [u8]
+    ) -> u64
+        requires ext_offset <= bytes.length && ext_length <= bytes.length - ext_offset && ext_length >= 1
+        ensures result <= out.length
+    {
+        let count: u64 = bytes[ext_offset] as u64;
+        let valid: bool8 = count +| 1 == ext_length;
+        transition !valid {
+            true -> 0,
+            false -> copy_formats(bytes, ext_offset +| 1, count, 0, out)
+        }
+    }
+
+    machine copy_formats(
+        bytes: @[u8],
+        base: u64,
+        total: u64,
+        format_index: u64,
+        out: @mutable [u8]
+    ) -> u64
+        requires format_index <= out.length
+        ensures result <= out.length
+        terminates by total -| format_index
+    {
+        transition format_index >= total || format_index >= out.length {
+            true -> format_index,
+            false -> step_format(bytes, base, total, format_index, out)
+        }
+    }
+
+    machine step_format(
+        bytes: @[u8],
+        base: u64,
+        total: u64,
+        format_index: u64,
+        out: @mutable [u8]
+    ) -> u64
+        requires format_index < total && format_index < out.length
+        ensures result <= out.length
+        terminates by total -| format_index
+    {
+        let pos: u64 = base +| format_index;
+        transition pos >= bytes.length {
+            true -> format_index,
+            false -> write_format(bytes, base, total, format_index, pos, out)
+        }
+    }
+
+    machine write_format(
+        bytes: @[u8],
+        base: u64,
+        total: u64,
+        format_index: u64,
+        pos: u64,
+        out: @mutable [u8]
+    ) -> u64
+        requires format_index < total && format_index < out.length && pos < bytes.length
+        ensures result <= out.length
+        terminates by total -| format_index
+    {
+        out[format_index] = bytes[pos];
+        copy_formats(bytes, base, total, format_index + 1, out)
+    }
+}
+
+// Compute JA3 fingerprint for a TLS ClientHello handshake message.
+public machine ja3_client(
+    hello_bytes: @[u8],
+    out: @mutable Ja3Result
+) -> bool8
+    reaches none
+{
+    out.valid = false;
+    out.raw_length = 0;
+    let parsed: |hello|::Hello = |hello|::read(hello_bytes);
+    let ok: bool8 = parsed.status == |hello|::OK && parsed.kind == 1;
+    transition !ok {
+        true -> false,
+        false -> build_ja3(hello_bytes, @parsed, out)
+    }
+
+    machine build_ja3(
+        bytes: @[u8],
+        parsed: @|hello|::Hello,
+        out: @mutable Ja3Result
+    ) -> bool8
+        requires parsed.count <= 64
+    {
+        mutable ciphers: [u16; 256];
+        mutable exts: [u16; 64];
+        mutable groups: [u16; 64];
+        mutable formats: [u8; 32];
+        let cipher_count: u64 = collect_ciphers(bytes, parsed.cipher_offset, parsed.ciphers, 0, @mutable ciphers[..], 0);
+        let ext_count: u64 = collect_extensions(parsed, parsed.count, 0, false, @mutable exts[..], 0);
+        let groups_idx: u64 = find_extension(parsed, parsed.count, 0, 10u16);
+        let group_count: u64 = match groups_idx < 64 {
+            true -> collect_u16_ext_list(bytes, parsed.extensions[groups_idx].offset, parsed.extensions[groups_idx].length, true, @mutable groups[..]),
+            false -> 0
+        };
+        let formats_idx: u64 = find_extension(parsed, parsed.count, 0, 11u16);
+        let format_count: u64 = match formats_idx < 64 {
+            true -> collect_point_formats(bytes, parsed.extensions[formats_idx].offset, parsed.extensions[formats_idx].length, @mutable formats[..]),
+            false -> 0
+        };
+
+        let o0: u64 = append_u16_dec(@mutable out.raw[..], 0, parsed.legacy);
+        let o1: u64 = append_byte(@mutable out.raw[..], o0, 44u8);
+        let o2: u64 = append_u16_list_dec(@ciphers[..], cipher_count, 0, @mutable out.raw[..], o1);
+        let o3: u64 = append_byte(@mutable out.raw[..], o2, 44u8);
+        let o4: u64 = append_u16_list_dec(@exts[..], ext_count, 0, @mutable out.raw[..], o3);
+        let o5: u64 = append_byte(@mutable out.raw[..], o4, 44u8);
+        let o6: u64 = append_u16_list_dec(@groups[..], group_count, 0, @mutable out.raw[..], o5);
+        let o7: u64 = append_byte(@mutable out.raw[..], o6, 44u8);
+        let total: u64 = append_u8_list_dec(@formats[..], format_count, 0, @mutable out.raw[..], o7);
+        finalize_ja3(out, total)
+    }
+}
+
+// Compute JA3S fingerprint for a TLS ServerHello handshake message.
+public machine ja3s_server(
+    hello_bytes: @[u8],
+    out: @mutable Ja3Result
+) -> bool8
+    reaches none
+{
+    out.valid = false;
+    out.raw_length = 0;
+    let parsed: |hello|::Hello = |hello|::read(hello_bytes);
+    let ok: bool8 = parsed.status == |hello|::OK && parsed.kind == 2;
+    transition !ok {
+        true -> false,
+        false -> build_ja3s(@parsed, out)
+    }
+
+    machine build_ja3s(
+        parsed: @|hello|::Hello,
+        out: @mutable Ja3Result
+    ) -> bool8
+        requires parsed.count <= 64
+    {
+        mutable exts: [u16; 64];
+        let ext_count: u64 = collect_extensions(parsed, parsed.count, 0, false, @mutable exts[..], 0);
+        let o0: u64 = append_u16_dec(@mutable out.raw[..], 0, parsed.legacy);
+        let o1: u64 = append_byte(@mutable out.raw[..], o0, 44u8);
+        let o2: u64 = append_u16_dec(@mutable out.raw[..], o1, parsed.selected_cipher);
+        let o3: u64 = append_byte(@mutable out.raw[..], o2, 44u8);
+        let total: u64 = append_u16_list_dec(@exts[..], ext_count, 0, @mutable out.raw[..], o3);
+        finalize_ja3(out, total)
+    }
+}
+
+machine finalize_ja3(
+    out: @mutable Ja3Result,
+    raw_len: u64
+) -> bool8
+    requires raw_len <= MAX_RAW_LEN
+{
+    out.raw_length = raw_len;
+    let hashed: bool8 = |md5|::digest(@out.raw[..raw_len], @mutable out.md5_bytes);
+    transition !hashed {
+        true -> false,
+        false -> finish_hex(out)
+    }
+
+    machine finish_hex(
+        out: @mutable Ja3Result
+    ) -> bool8 {
+        bytes_to_hex(@out.md5_bytes[..], 16, @mutable out.hex[..], 0);
+        out.valid = true;
+        true
+    }
+}
+
+// --- JA4 / JA4S helpers ---
+
+data TwoChars [copy] {
+    hi: u8;
+    lo: u8;
+}
+
+machine version_code(
+    version: u16
+) -> TwoChars {
+    transition {
+        version == 772u16 -> TwoChars { hi: 49u8, lo: 51u8 }, // "13" (0x0304)
+        version == 771u16 -> TwoChars { hi: 49u8, lo: 50u8 }, // "12" (0x0303)
+        version == 770u16 -> TwoChars { hi: 49u8, lo: 49u8 }, // "11" (0x0302)
+        version == 769u16 -> TwoChars { hi: 49u8, lo: 48u8 }, // "10" (0x0301)
+        version == 768u16 -> TwoChars { hi: 115u8, lo: 51u8 }, // "s3" (0x0300)
+        version == 2u16 -> TwoChars { hi: 115u8, lo: 50u8 }, // "s2" (0x0002)
+        version == 65279u16 -> TwoChars { hi: 100u8, lo: 49u8 }, // "d1" (0xfeff DTLS 1.0)
+        version == 65277u16 -> TwoChars { hi: 100u8, lo: 50u8 }, // "d2" (0xfefd DTLS 1.2)
+        version == 65276u16 -> TwoChars { hi: 100u8, lo: 51u8 }, // "d3" (0xfefc DTLS 1.3)
+        _ -> TwoChars { hi: 48u8, lo: 48u8 } // "00"
+    }
+}
+
+// Rank versions for "highest supported_versions" comparison (handles DTLS descending wire codes too).
+machine version_rank(
+    version: u16
+) -> u16 {
+    transition {
+        version == 772u16 -> 6u16, // TLS 1.3
+        version == 771u16 -> 5u16, // TLS 1.2
+        version == 770u16 -> 4u16, // TLS 1.1
+        version == 769u16 -> 3u16, // TLS 1.0
+        version == 768u16 -> 2u16, // SSL 3.0
+        version == 2u16 -> 1u16, // SSL 2.0
+        version == 65276u16 -> 13u16, // DTLS 1.3
+        version == 65277u16 -> 12u16, // DTLS 1.2
+        version == 65279u16 -> 11u16, // DTLS 1.0
+        _ -> 0u16
+    }
+}
+
+machine highest_client_version(
+    bytes: @[u8],
+    parsed: @|hello|::Hello
+) -> u16
+    requires parsed.count <= 64
+{
+    let sv_idx: u64 = find_extension(parsed, parsed.count, 0, 43u16);
+    transition sv_idx >= 64 {
+        true -> parsed.legacy,
+        false -> scan_sv(bytes, parsed.extensions[sv_idx].offset, parsed.extensions[sv_idx].length, parsed.legacy)
+    }
+
+    machine scan_sv(
+        bytes: @[u8],
+        ext_offset: u64,
+        ext_length: u64,
+        fallback: u16
+    ) -> u16 {
+        let ok: bool8 = ext_offset <= bytes.length && ext_length <= bytes.length - ext_offset && ext_length >= 3;
+        transition !ok {
+            true -> fallback,
+            false -> start_sv(bytes, ext_offset, ext_length, fallback)
+        }
+    }
+
+    machine start_sv(
+        bytes: @[u8],
+        ext_offset: u64,
+        ext_length: u64,
+        fallback: u16
+    ) -> u16
+        requires ext_offset <= bytes.length && ext_length <= bytes.length - ext_offset && ext_length >= 3
+    {
+        let list_len: u64 = bytes[ext_offset] as u64;
+        let valid: bool8 = list_len +| 1 == ext_length && list_len % 2 == 0;
+        transition !valid {
+            true -> fallback,
+            false -> walk_sv(bytes, ext_offset +| 1, list_len / 2, 0, 0u16, fallback)
+        }
+    }
+
+    machine walk_sv(
+        bytes: @[u8],
+        base: u64,
+        total: u64,
+        version_index: u64,
+        best: u16,
+        fallback: u16
+    ) -> u16
+        terminates by total -| version_index
+    {
+        let resolved: u16 = match best != 0u16 {
+            true -> best,
+            false -> fallback
+        };
+        transition version_index >= total {
+            true -> resolved,
+            false -> step_sv(bytes, base, total, version_index, best, fallback)
+        }
+    }
+
+    machine step_sv(
+        bytes: @[u8],
+        base: u64,
+        total: u64,
+        version_index: u64,
+        best: u16,
+        fallback: u16
+    ) -> u16
+        requires version_index < total
+        terminates by total -| version_index
+    {
+        let pos: u64 = base +| (version_index *| 2);
+        let in_bounds: bool8 = pos <= bytes.length && bytes.length - pos >= 2;
+        let resolved: u16 = match best != 0u16 {
+            true -> best,
+            false -> fallback
+        };
+        transition !in_bounds {
+            true -> resolved,
+            false -> pick_sv(bytes, base, total, version_index, pos, best, fallback)
+        }
+    }
+
+    machine pick_sv(
+        bytes: @[u8],
+        base: u64,
+        total: u64,
+        version_index: u64,
+        pos: u64,
+        best: u16,
+        fallback: u16
+    ) -> u16
+        requires version_index < total && pos <= bytes.length && bytes.length - pos >= 2
+        terminates by total -| version_index
+    {
+        let candidate: u16 = |be|::word(bytes, pos);
+        let next_best: u16 = match !is_grease(candidate) && version_rank(candidate) > version_rank(best) {
+            true -> candidate,
+            false -> best
+        };
+        walk_sv(bytes, base, total, version_index + 1, next_best, fallback)
+    }
+}
+
+// Extract the 2-char JA4/JA4S first-ALPN token from extension 0x0010.
+machine first_alpn_chars(
+    bytes: @[u8],
+    parsed: @|hello|::Hello
+) -> TwoChars
+    requires parsed.count <= 64
+{
+    let alpn_idx: u64 = find_extension(parsed, parsed.count, 0, 16u16);
+    transition alpn_idx >= 64 {
+        true -> TwoChars { hi: 48u8, lo: 48u8 }, // "00"
+        false -> read_first_alpn(bytes, parsed.extensions[alpn_idx].offset, parsed.extensions[alpn_idx].length)
+    }
+
+    machine read_first_alpn(
+        bytes: @[u8],
+        ext_offset: u64,
+        ext_length: u64
+    ) -> TwoChars {
+        let ok: bool8 = ext_offset <= bytes.length && bytes.length - ext_offset >= 4 && ext_length <= bytes.length - ext_offset && ext_length >= 4;
+        transition !ok {
+            true -> TwoChars { hi: 48u8, lo: 48u8 },
+            false -> decode_first(bytes, ext_offset, ext_length)
+        }
+    }
+
+    machine decode_first(
+        bytes: @[u8],
+        ext_offset: u64,
+        ext_length: u64
+    ) -> TwoChars
+        requires ext_offset <= bytes.length && bytes.length - ext_offset >= 4 && ext_length <= bytes.length - ext_offset && ext_length >= 4
+    {
+        let proto_len: u64 = bytes[ext_offset + 2] as u64;
+        let ok: bool8 = proto_len >= 1 && proto_len <= ext_length - 3;
+        transition !ok {
+            true -> TwoChars { hi: 48u8, lo: 48u8 },
+            false -> format_alpn(bytes, ext_offset + 3, proto_len)
+        }
+    }
+
+    machine format_alpn(
+        bytes: @[u8],
+        start: u64,
+        proto_len: u64
+    ) -> TwoChars
+        requires proto_len >= 1 && start <= bytes.length && proto_len <= bytes.length - start
+    {
+        let first: u8 = bytes[start];
+        let last: u8 = bytes[start + proto_len - 1];
+        let both_alnum: bool8 = is_ascii_alnum(first) && is_ascii_alnum(last);
+        let hex_hi: u8 = hex_nibble(first >> 4u8);
+        let hex_lo: u8 = hex_nibble(last & 15u8);
+        transition both_alnum {
+            true -> TwoChars { hi: first, lo: last },
+            false -> TwoChars { hi: hex_hi, lo: hex_lo }
+        }
+    }
+}
+
+machine two_digit_capped(
+    count: u64
+) -> TwoChars {
+    let clamped: u64 = match count > 99 {
+        true -> 99,
+        false -> count
+    };
+    TwoChars {
+        hi: 48u8 +| ((clamped / 10) as u8),
+        lo: 48u8 +| ((clamped % 10) as u8)
+    }
+}
+
+// Write first 12 lowercase hex chars of SHA-256(input[..len]) into dest[dest_offset..dest_offset+12],
+// or "000000000000" if len == 0.
+machine write_sha256_12(
+    input: @[u8],
+    len: u64,
+    dest: @mutable [u8],
+    dest_offset: u64
+)
+    requires len <= input.length && dest_offset <= dest.length && dest.length - dest_offset >= 12
+{
+    transition len == 0 {
+        true -> write_zeros(dest, dest_offset, 0),
+        false -> hash_and_write(input, len, dest, dest_offset)
+    }
+
+    machine write_zeros(
+        dest: @mutable [u8],
+        dest_offset: u64,
+        idx: u64
+    )
+        requires dest_offset <= dest.length && dest.length - dest_offset >= 12
+        terminates by 12u64 -| idx
+    {
+        transition idx >= 12 {
+            true -> {},
+            false -> put_zero(dest, dest_offset, idx)
+        }
+    }
+
+    machine put_zero(
+        dest: @mutable [u8],
+        dest_offset: u64,
+        idx: u64
+    )
+        requires idx < 12 && dest_offset <= dest.length && dest.length - dest_offset >= 12
+        terminates by 12u64 -| idx
+    {
+        dest[dest_offset + idx] = 48u8;
+        write_zeros(dest, dest_offset, idx + 1)
+    }
+
+    machine hash_and_write(
+        input: @[u8],
+        len: u64,
+        dest: @mutable [u8],
+        dest_offset: u64
+    )
+        requires len <= input.length && dest_offset <= dest.length && dest.length - dest_offset >= 12
+    {
+        mutable digest: |sha256|::Sha256;
+        |sha256|::digest_slice(@mutable digest, @input[..len]);
+        bytes_to_hex(@digest.out32[..], 6, @mutable dest[dest_offset..dest_offset + 12], 0);
+    }
+}
+
+// Check if an SNI hostname looks like an IPv4 or IPv6 literal (contains ':' or only digits/dots).
+machine sni_is_ip_literal(
+    bytes: @[u8],
+    offset: u64,
+    length: u64
+) -> bool8
+    requires offset <= bytes.length && length <= bytes.length - offset
+{
+    transition length == 0 {
+        true -> false,
+        false -> scan_sni(bytes, offset, length, 0, true)
+    }
+
+    machine scan_sni(
+        bytes: @[u8],
+        offset: u64,
+        length: u64,
+        idx: u64,
+        all_v4_chars: bool8
+    ) -> bool8
+        requires offset <= bytes.length && length <= bytes.length - offset
+        terminates by length -| idx
+    {
+        transition idx >= length {
+            true -> all_v4_chars,
+            false -> step_sni(bytes, offset, length, idx, all_v4_chars)
+        }
+    }
+
+    machine step_sni(
+        bytes: @[u8],
+        offset: u64,
+        length: u64,
+        idx: u64,
+        all_v4_chars: bool8
+    ) -> bool8
+        requires idx < length && offset <= bytes.length && length <= bytes.length - offset
+        terminates by length -| idx
+    {
+        let byte: u8 = bytes[offset + idx];
+        let is_v4_char: bool8 = (byte >= 48u8 && byte <= 57u8) || byte == 46u8;
+        transition byte == 58u8 { // ':' => IPv6 literal
+            true -> true,
+            false -> scan_sni(bytes, offset, length, idx + 1, all_v4_chars && is_v4_char)
+        }
+    }
+}
+
+// Compute FoxIO JA4 fingerprint for a ClientHello handshake message.
+// proto_char: 't' (116, TCP/TLS), 'q' (113, QUIC), or 'd' (100, DTLS).
+public machine ja4_client(
+    hello_bytes: @[u8],
+    proto_char: u8,
+    out: @mutable Ja4Result
+) -> bool8
+    reaches none
+{
+    out.valid = false;
+    out.length = 0;
+    out.raw_b_length = 0;
+    out.raw_c_length = 0;
+    let parsed: |hello|::Hello = |hello|::read(hello_bytes);
+    let ok: bool8 = parsed.status == |hello|::OK && parsed.kind == 1;
+    transition !ok {
+        true -> false,
+        false -> build_ja4(hello_bytes, @parsed, proto_char, out)
+    }
+
+    machine build_ja4(
+        bytes: @[u8],
+        parsed: @|hello|::Hello,
+        proto_char: u8,
+        out: @mutable Ja4Result
+    ) -> bool8
+        requires parsed.count <= 64
+        requires parsed.name_offset <= bytes.length && parsed.name_length <= bytes.length - parsed.name_offset
+    {
+        mutable ciphers: [u16; 256];
+        mutable exts_all: [u16; 64];
+        mutable exts_filtered: [u16; 64];
+        mutable sig_algs: [u16; 64];
+
+        let cipher_count: u64 = collect_ciphers(bytes, parsed.cipher_offset, parsed.ciphers, 0, @mutable ciphers[..], 0);
+        let all_ext_count: u64 = collect_extensions(parsed, parsed.count, 0, false, @mutable exts_all[..], 0);
+        let filt_ext_count: u64 = collect_extensions(parsed, parsed.count, 0, true, @mutable exts_filtered[..], 0);
+        let sig_idx: u64 = find_extension(parsed, parsed.count, 0, 13u16);
+        let sig_count: u64 = match sig_idx < 64 {
+            true -> collect_u16_ext_list(bytes, parsed.extensions[sig_idx].offset, parsed.extensions[sig_idx].length, false, @mutable sig_algs[..]),
+            false -> 0
+        };
+
+        sort_u16(@mutable ciphers[..], cipher_count, 1);
+        sort_u16(@mutable exts_filtered[..], filt_ext_count, 1);
+
+        let version: u16 = highest_client_version(bytes, parsed);
+        let ver: TwoChars = version_code(version);
+        let alpn: TwoChars = first_alpn_chars(bytes, parsed);
+        let has_domain_sni: bool8 = parsed.name_length > 0 && !sni_is_ip_literal(bytes, parsed.name_offset, parsed.name_length);
+        let sni_ch: u8 = match has_domain_sni {
+            true -> 100u8, // 'd'
+            false -> 105u8 // 'i'
+        };
+        let cc: TwoChars = two_digit_capped(cipher_count);
+        let ec: TwoChars = two_digit_capped(all_ext_count);
+
+        out.value[0] = proto_char;
+        out.value[1] = ver.hi;
+        out.value[2] = ver.lo;
+        out.value[3] = sni_ch;
+        out.value[4] = cc.hi;
+        out.value[5] = cc.lo;
+        out.value[6] = ec.hi;
+        out.value[7] = ec.lo;
+        out.value[8] = alpn.hi;
+        out.value[9] = alpn.lo;
+        out.value[10] = 95u8; // '_'
+
+        let raw_b_len: u64 = append_u16_list_hex4(@ciphers[..], cipher_count, 0, @mutable out.raw_b[..], 0);
+        out.raw_b_length = raw_b_len;
+        write_sha256_12(@out.raw_b[..], raw_b_len, @mutable out.value[..], 11);
+        out.value[23] = 95u8; // '_'
+
+        let c_ext_len: u64 = append_u16_list_hex4(@exts_filtered[..], filt_ext_count, 0, @mutable out.raw_c[..], 0);
+        let raw_c_len: u64 = match sig_count > 0 {
+            true -> {
+                let with_sep: u64 = append_byte(@mutable out.raw_c[..], c_ext_len, 95u8);
+                append_u16_list_hex4(@sig_algs[..], sig_count, 0, @mutable out.raw_c[..], with_sep)
+            },
+            false -> c_ext_len
+        };
+        out.raw_c_length = raw_c_len;
+        write_sha256_12(@out.raw_c[..], raw_c_len, @mutable out.value[..], 24);
+
+        out.version_hi = ver.hi;
+        out.version_lo = ver.lo;
+        out.sni_kind = sni_ch;
+        out.alpn_hi = alpn.hi;
+        out.alpn_lo = alpn.lo;
+        out.cipher_count = cipher_count;
+        out.extension_count = all_ext_count;
+        out.length = 36;
+        out.valid = true;
+        true
+    }
+}
+
+// Compute FoxIO JA4S fingerprint for a ServerHello handshake message.
+// proto_char: 't' (116, TCP/TLS), 'q' (113, QUIC), or 'd' (100, DTLS).
+public machine ja4s_server(
+    hello_bytes: @[u8],
+    proto_char: u8,
+    out: @mutable Ja4Result
+) -> bool8
+    reaches none
+{
+    out.valid = false;
+    out.length = 0;
+    out.raw_b_length = 0;
+    out.raw_c_length = 0;
+    let parsed: |hello|::Hello = |hello|::read(hello_bytes);
+    let ok: bool8 = parsed.status == |hello|::OK && parsed.kind == 2;
+    transition !ok {
+        true -> false,
+        false -> build_ja4s(hello_bytes, @parsed, proto_char, out)
+    }
+
+    machine build_ja4s(
+        bytes: @[u8],
+        parsed: @|hello|::Hello,
+        proto_char: u8,
+        out: @mutable Ja4Result
+    ) -> bool8
+        requires parsed.count <= 64
+    {
+        mutable exts: [u16; 64];
+        let ext_count: u64 = collect_extensions(parsed, parsed.count, 0, false, @mutable exts[..], 0);
+        let version: u16 = match parsed.selected_version != 0u16 {
+            true -> parsed.selected_version,
+            false -> parsed.legacy
+        };
+        let ver: TwoChars = version_code(version);
+        let alpn: TwoChars = first_alpn_chars(bytes, parsed);
+        let ec: TwoChars = two_digit_capped(ext_count);
+
+        out.value[0] = proto_char;
+        out.value[1] = ver.hi;
+        out.value[2] = ver.lo;
+        out.value[3] = ec.hi;
+        out.value[4] = ec.lo;
+        out.value[5] = alpn.hi;
+        out.value[6] = alpn.lo;
+        out.value[7] = 95u8; // '_'
+
+        let raw_b_len: u64 = append_u16_hex4(@mutable out.raw_b[..], 0, parsed.selected_cipher);
+        out.raw_b_length = raw_b_len;
+        _ = append_u16_hex4(@mutable out.value[..], 8, parsed.selected_cipher);
+        out.value[12] = 95u8; // '_'
+
+        // JA4S keeps ServerHello extensions in wire order and includes all extensions.
+        let raw_c_len: u64 = append_u16_list_hex4(@exts[..], ext_count, 0, @mutable out.raw_c[..], 0);
+        out.raw_c_length = raw_c_len;
+        write_sha256_12(@out.raw_c[..], raw_c_len, @mutable out.value[..], 13);
+
+        out.version_hi = ver.hi;
+        out.version_lo = ver.lo;
+        out.sni_kind = 0u8;
+        out.alpn_hi = alpn.hi;
+        out.alpn_lo = alpn.lo;
+        out.cipher_count = 1;
+        out.extension_count = ext_count;
+        out.length = 25;
+        out.valid = true;
+        true
+    }
+}

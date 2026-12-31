@@ -157,5 +157,15 @@ inspect:
 	grep -Fq '"kind":"summary","reason":"eof","packets":2,"matched":2,' build/stream-dns.jsonl
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --stream --flush-every 0 </dev/null 2>/dev/null ; test $$? = 2
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --stream --where 'dns.qname ~= "[bad"' </dev/null 2>/dev/null ; test $$? = 2
+	(ulimit -s 3072; timeout 10 build/inspect/inspect tools/inspect/fixtures/hello.pcap --fingerprints </dev/null) >build/fingerprints.jsonl
+	grep -Fq '"kind":"tls_fingerprint","direction":"client","first":1,"packet":4,"src_port":54332,"dst_port":38443,"sni":"fixture.test","ja3":"e76a0f62365580e0413c3dbc1ba4bf8d"' build/fingerprints.jsonl
+	grep -Fq '"ja4":"t13d0312h2_55b375c5d22e_199193a2bd39"' build/fingerprints.jsonl
+	grep -Fq '"ja3s":"15af977ce25de452b96affa2addb1036"' build/fingerprints.jsonl
+	grep -Fq '"ja4s":"t130200_1302_a56c5b993250"' build/fingerprints.jsonl
+	grep -Fq '"kind":"x509_certificate","first":14,"packet":19,"number":1,"count":1,"length":416,"x509_version":3,"serial_hex":"2544587478eafebcce4aad9e12a3d88048863d30","signature_algorithm":"ecdsa-with-SHA256","issuer_cn":"fixture.test","subject_cn":"fixture.test"' build/fingerprints.jsonl
+	grep -Fq '"spki_sha256":"22531102fa79f9390c1238e582c6b663acd861e87c25f444073a54af9b24500d","cert_sha256":"6c213f6ea07fb22cd8d0cdfb3ba7766490341f7b0b5bc91f559fee5b331c1d9f"' build/fingerprints.jsonl
+	grep -Fq '"kind":"fingerprint_summary","packets":27,"client_fingerprints":2,"server_fingerprints":2,"certificates":1' build/fingerprints.jsonl
+	timeout 10 build/inspect/inspect tools/inspect/fixtures/hello.pcap --fingerprints extra </dev/null 2>/dev/null ; test $$? = 2
+
 
 
