@@ -1,0 +1,1240 @@
+// Pure, verified QUIC frame walker (RFC 9000 §12.4 & §19).
+// Every decoded frame proves strict forward progress and slice containment inside `payload`.
+use wire.omg;
+
+public const FRAME_PADDING: u64 = 0x00;
+public const FRAME_PING: u64 = 0x01;
+public const FRAME_ACK: u64 = 0x02;
+public const FRAME_ACK_ECN: u64 = 0x03;
+public const FRAME_RESET_STREAM: u64 = 0x04;
+public const FRAME_STOP_SENDING: u64 = 0x05;
+public const FRAME_CRYPTO: u64 = 0x06;
+public const FRAME_NEW_TOKEN: u64 = 0x07;
+public const FRAME_STREAM_BASE: u64 = 0x08;
+public const FRAME_STREAM_LAST: u64 = 0x0f;
+public const FRAME_MAX_DATA: u64 = 0x10;
+public const FRAME_MAX_STREAM_DATA: u64 = 0x11;
+public const FRAME_MAX_STREAMS_BIDI: u64 = 0x12;
+public const FRAME_MAX_STREAMS_UNI: u64 = 0x13;
+public const FRAME_DATA_BLOCKED: u64 = 0x14;
+public const FRAME_STREAM_DATA_BLOCKED: u64 = 0x15;
+public const FRAME_STREAMS_BLOCKED_BIDI: u64 = 0x16;
+public const FRAME_STREAMS_BLOCKED_UNI: u64 = 0x17;
+public const FRAME_NEW_CONNECTION_ID: u64 = 0x18;
+public const FRAME_RETIRE_CONNECTION_ID: u64 = 0x19;
+public const FRAME_PATH_CHALLENGE: u64 = 0x1a;
+public const FRAME_PATH_RESPONSE: u64 = 0x1b;
+public const FRAME_CONNECTION_CLOSE_TRANSPORT: u64 = 0x1c;
+public const FRAME_CONNECTION_CLOSE_APP: u64 = 0x1d;
+public const FRAME_HANDSHAKE_DONE: u64 = 0x1e;
+
+public const MAX_ACK_RANGES: u64 = 1024;
+
+public data FrameStatus [copy] {
+    # 1 case Done;
+    # 2 case Complete;
+    # 3 case Truncated;
+    # 4 case Invalid;
+    # 5 case Unsupported;
+}
+
+public data Frame [copy] {
+    # 1 status: FrameStatus;
+    # 2 frame_type: u64;
+    # 3 start_offset: u64;
+    # 4 next_offset: u64;
+    # 5 stream_id: u64;
+    # 6 offset: u64;
+    # 7 error_code: u64;
+    # 8 largest_acked: u64;
+    # 9 ack_delay: u64;
+    # 10 ack_range_count: u64;
+    # 11 fin: bool8;
+    # 12 data_offset: u64;
+    # 13 data_end: u64;
+}
+
+public machine frame_name(
+    frame_type: u64
+) -> @[u8]
+    reaches none
+{
+    transition {
+        frame_type == FRAME_PADDING -> "PADDING",
+        frame_type == FRAME_PING -> "PING",
+        frame_type == FRAME_ACK -> "ACK",
+        frame_type == FRAME_ACK_ECN -> "ACK_ECN",
+        frame_type == FRAME_RESET_STREAM -> "RESET_STREAM",
+        frame_type == FRAME_STOP_SENDING -> "STOP_SENDING",
+        frame_type == FRAME_CRYPTO -> "CRYPTO",
+        frame_type == FRAME_NEW_TOKEN -> "NEW_TOKEN",
+        frame_type >= FRAME_STREAM_BASE && frame_type <= FRAME_STREAM_LAST -> "STREAM",
+        frame_type == FRAME_MAX_DATA -> "MAX_DATA",
+        frame_type == FRAME_MAX_STREAM_DATA -> "MAX_STREAM_DATA",
+        frame_type == FRAME_MAX_STREAMS_BIDI -> "MAX_STREAMS_BIDI",
+        frame_type == FRAME_MAX_STREAMS_UNI -> "MAX_STREAMS_UNI",
+        frame_type == FRAME_DATA_BLOCKED -> "DATA_BLOCKED",
+        frame_type == FRAME_STREAM_DATA_BLOCKED -> "STREAM_DATA_BLOCKED",
+        frame_type == FRAME_STREAMS_BLOCKED_BIDI -> "STREAMS_BLOCKED_BIDI",
+        frame_type == FRAME_STREAMS_BLOCKED_UNI -> "STREAMS_BLOCKED_UNI",
+        frame_type == FRAME_NEW_CONNECTION_ID -> "NEW_CONNECTION_ID",
+        frame_type == FRAME_RETIRE_CONNECTION_ID -> "RETIRE_CONNECTION_ID",
+        frame_type == FRAME_PATH_CHALLENGE -> "PATH_CHALLENGE",
+        frame_type == FRAME_PATH_RESPONSE -> "PATH_RESPONSE",
+        frame_type == FRAME_CONNECTION_CLOSE_TRANSPORT -> "CONNECTION_CLOSE",
+        frame_type == FRAME_CONNECTION_CLOSE_APP -> "CONNECTION_CLOSE_APP",
+        frame_type == FRAME_HANDSHAKE_DONE -> "HANDSHAKE_DONE",
+        _ -> "UNKNOWN"
+    }
+}
+
+// Parse one QUIC frame beginning at `offset` in a decrypted packet payload.
+// Contiguous PADDING (0x00) bytes are collapsed into a single PADDING frame.
+public machine next_frame(
+    payload: @[u8],
+    offset: u64
+) -> Frame
+    ensures !(result.status in FrameStatus::Complete)
+        || (offset < result.next_offset && result.next_offset <= payload.length && result.start_offset == offset && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    reaches none
+{
+    transition offset >= payload.length {
+        true -> Frame {
+                status: FrameStatus::Done,
+                start_offset: offset,
+                next_offset: offset,
+                ..
+            },
+        false -> parse_type(payload, offset)
+    }
+
+    machine parse_type(
+        payload: @[u8],
+        offset: u64
+    ) -> Frame
+        requires offset < payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (offset < result.next_offset && result.next_offset <= payload.length && result.start_offset == offset && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let kind_int: |wire|::Integer = |wire|::number(payload, offset);
+        transition kind_int.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    start_offset: offset,
+                    next_offset: offset,
+                    ..
+                },
+            false -> dispatch_frame(payload, offset, kind_int.value, offset + kind_int.width)
+        }
+    }
+
+    machine dispatch_frame(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        after_type: u64
+    ) -> Frame
+        requires start < after_type && after_type <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        transition {
+            frame_type == FRAME_PADDING -> parse_padding(payload, start, after_type),
+            frame_type == FRAME_PING || frame_type == FRAME_HANDSHAKE_DONE ->
+                Frame {
+                    status: FrameStatus::Complete,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: after_type,
+                    data_offset: after_type,
+                    data_end: after_type,
+                    ..
+                },
+            frame_type == FRAME_ACK || frame_type == FRAME_ACK_ECN -> parse_ack(payload, start, frame_type, after_type),
+            frame_type == FRAME_RESET_STREAM -> parse_reset_stream(payload, start, after_type),
+            frame_type == FRAME_STOP_SENDING -> parse_stop_sending(payload, start, after_type),
+            frame_type == FRAME_CRYPTO -> parse_crypto(payload, start, after_type),
+            frame_type == FRAME_NEW_TOKEN -> parse_new_token(payload, start, after_type),
+            frame_type >= FRAME_STREAM_BASE && frame_type <= FRAME_STREAM_LAST -> parse_stream(payload, start, frame_type, after_type),
+            frame_type == FRAME_MAX_DATA || frame_type == FRAME_MAX_STREAMS_BIDI || frame_type == FRAME_MAX_STREAMS_UNI || frame_type == FRAME_DATA_BLOCKED || frame_type == FRAME_STREAMS_BLOCKED_BIDI || frame_type == FRAME_STREAMS_BLOCKED_UNI || frame_type == FRAME_RETIRE_CONNECTION_ID ->
+                parse_one_varint(payload, start, frame_type, after_type),
+            frame_type == FRAME_MAX_STREAM_DATA || frame_type == FRAME_STREAM_DATA_BLOCKED -> parse_stream_and_varint(payload, start, frame_type, after_type),
+            frame_type == FRAME_NEW_CONNECTION_ID -> parse_new_cid(payload, start, after_type),
+            frame_type == FRAME_PATH_CHALLENGE || frame_type == FRAME_PATH_RESPONSE -> parse_fixed_eight(payload, start, frame_type, after_type),
+            frame_type == FRAME_CONNECTION_CLOSE_TRANSPORT || frame_type == FRAME_CONNECTION_CLOSE_APP ->
+                parse_connection_close(payload, start, frame_type, after_type),
+            _ -> Frame {
+                    status: FrameStatus::Unsupported,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                }
+        }
+    }
+}
+
+machine parse_padding(
+    payload: @[u8],
+    start: u64,
+    cursor: u64
+) -> Frame
+    requires start < cursor && cursor <= payload.length
+    ensures !(result.status in FrameStatus::Complete)
+        || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    terminates by payload.length - cursor
+{
+    transition {
+        cursor >= payload.length || payload[cursor] != 0 ->
+            Frame {
+                status: FrameStatus::Complete,
+                frame_type: FRAME_PADDING,
+                start_offset: start,
+                next_offset: cursor,
+                data_offset: start,
+                data_end: cursor,
+                ..
+            },
+        _ -> parse_padding(payload, start, cursor + 1)
+    }
+}
+
+machine parse_one_varint(
+    payload: @[u8],
+    start: u64,
+    frame_type: u64,
+    cursor: u64
+) -> Frame
+    requires start < cursor && cursor <= payload.length
+    ensures !(result.status in FrameStatus::Complete)
+        || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+{
+    let val: |wire|::Integer = |wire|::number(payload, cursor);
+    transition val.width == 0 {
+        true -> Frame {
+                status: FrameStatus::Truncated,
+                frame_type: frame_type,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        false ->
+            Frame {
+                status: FrameStatus::Complete,
+                frame_type: frame_type,
+                start_offset: start,
+                next_offset: cursor + val.width,
+                offset: val.value,
+                data_offset: cursor + val.width,
+                data_end: cursor + val.width,
+                ..
+            }
+    }
+}
+
+machine parse_stream_and_varint(
+    payload: @[u8],
+    start: u64,
+    frame_type: u64,
+    cursor: u64
+) -> Frame
+    requires start < cursor && cursor <= payload.length
+    ensures !(result.status in FrameStatus::Complete)
+        || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+{
+    let sid: |wire|::Integer = |wire|::number(payload, cursor);
+    transition sid.width == 0 {
+        true -> Frame {
+                status: FrameStatus::Truncated,
+                frame_type: frame_type,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        false -> read_second(payload, start, frame_type, sid.value, cursor + sid.width)
+    }
+
+    machine read_second(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        stream_id: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let limit_val: |wire|::Integer = |wire|::number(payload, at);
+        transition limit_val.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false ->
+                Frame {
+                    status: FrameStatus::Complete,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: at + limit_val.width,
+                    stream_id: stream_id,
+                    offset: limit_val.value,
+                    data_offset: at + limit_val.width,
+                    data_end: at + limit_val.width,
+                    ..
+                }
+        }
+    }
+}
+
+machine parse_reset_stream(
+    payload: @[u8],
+    start: u64,
+    cursor: u64
+) -> Frame
+    requires start < cursor && cursor <= payload.length
+    ensures !(result.status in FrameStatus::Complete)
+        || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+{
+    let sid: |wire|::Integer = |wire|::number(payload, cursor);
+    transition sid.width == 0 {
+        true -> Frame {
+                status: FrameStatus::Truncated,
+                frame_type: FRAME_RESET_STREAM,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        false -> read_error(payload, start, sid.value, cursor + sid.width)
+    }
+
+    machine read_error(
+        payload: @[u8],
+        start: u64,
+        stream_id: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let err: |wire|::Integer = |wire|::number(payload, at);
+        transition err.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: FRAME_RESET_STREAM,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false -> read_final(payload, start, stream_id, err.value, at + err.width)
+        }
+    }
+
+    machine read_final(
+        payload: @[u8],
+        start: u64,
+        stream_id: u64,
+        error_code: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let final_size: |wire|::Integer = |wire|::number(payload, at);
+        transition final_size.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: FRAME_RESET_STREAM,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false ->
+                Frame {
+                    status: FrameStatus::Complete,
+                    frame_type: FRAME_RESET_STREAM,
+                    start_offset: start,
+                    next_offset: at + final_size.width,
+                    stream_id: stream_id,
+                    offset: final_size.value,
+                    error_code: error_code,
+                    data_offset: at + final_size.width,
+                    data_end: at + final_size.width,
+                    ..
+                }
+        }
+    }
+}
+
+machine parse_stop_sending(
+    payload: @[u8],
+    start: u64,
+    cursor: u64
+) -> Frame
+    requires start < cursor && cursor <= payload.length
+    ensures !(result.status in FrameStatus::Complete)
+        || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+{
+    let sid: |wire|::Integer = |wire|::number(payload, cursor);
+    transition sid.width == 0 {
+        true -> Frame {
+                status: FrameStatus::Truncated,
+                frame_type: FRAME_STOP_SENDING,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        false -> read_err(payload, start, sid.value, cursor + sid.width)
+    }
+
+    machine read_err(
+        payload: @[u8],
+        start: u64,
+        stream_id: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let err: |wire|::Integer = |wire|::number(payload, at);
+        transition err.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: FRAME_STOP_SENDING,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false ->
+                Frame {
+                    status: FrameStatus::Complete,
+                    frame_type: FRAME_STOP_SENDING,
+                    start_offset: start,
+                    next_offset: at + err.width,
+                    stream_id: stream_id,
+                    error_code: err.value,
+                    data_offset: at + err.width,
+                    data_end: at + err.width,
+                    ..
+                }
+        }
+    }
+}
+
+machine parse_crypto(
+    payload: @[u8],
+    start: u64,
+    cursor: u64
+) -> Frame
+    requires start < cursor && cursor <= payload.length
+    ensures !(result.status in FrameStatus::Complete)
+        || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+{
+    let off_int: |wire|::Integer = |wire|::number(payload, cursor);
+    transition off_int.width == 0 {
+        true -> Frame {
+                status: FrameStatus::Truncated,
+                frame_type: FRAME_CRYPTO,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        false -> read_length(payload, start, off_int.value, cursor + off_int.width)
+    }
+
+    machine read_length(
+        payload: @[u8],
+        start: u64,
+        crypto_offset: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let len_int: |wire|::Integer = |wire|::number(payload, at);
+        let data_at: u64 = at + len_int.width;
+        transition {
+            len_int.width == 0 -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: FRAME_CRYPTO,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            len_int.value > payload.length - data_at ->
+                Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: FRAME_CRYPTO,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            _ ->
+                Frame {
+                    status: FrameStatus::Complete,
+                    frame_type: FRAME_CRYPTO,
+                    start_offset: start,
+                    next_offset: data_at + len_int.value,
+                    offset: crypto_offset,
+                    data_offset: data_at,
+                    data_end: data_at + len_int.value,
+                    ..
+                }
+        }
+    }
+}
+
+machine parse_new_token(
+    payload: @[u8],
+    start: u64,
+    cursor: u64
+) -> Frame
+    requires start < cursor && cursor <= payload.length
+    ensures !(result.status in FrameStatus::Complete)
+        || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+{
+    let len_int: |wire|::Integer = |wire|::number(payload, cursor);
+    let data_at: u64 = cursor + len_int.width;
+    transition {
+        len_int.width == 0 -> Frame {
+                status: FrameStatus::Truncated,
+                frame_type: FRAME_NEW_TOKEN,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        len_int.value == 0 -> Frame {
+                status: FrameStatus::Invalid,
+                frame_type: FRAME_NEW_TOKEN,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        len_int.value > payload.length - data_at ->
+            Frame {
+                status: FrameStatus::Truncated,
+                frame_type: FRAME_NEW_TOKEN,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        _ ->
+            Frame {
+                status: FrameStatus::Complete,
+                frame_type: FRAME_NEW_TOKEN,
+                start_offset: start,
+                next_offset: data_at + len_int.value,
+                data_offset: data_at,
+                data_end: data_at + len_int.value,
+                ..
+            }
+    }
+}
+
+machine parse_stream(
+    payload: @[u8],
+    start: u64,
+    frame_type: u64,
+    cursor: u64
+) -> Frame
+    requires start < cursor && cursor <= payload.length && frame_type >= FRAME_STREAM_BASE && frame_type <= FRAME_STREAM_LAST
+    ensures !(result.status in FrameStatus::Complete)
+        || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+{
+    let has_off: bool8 = (frame_type & 0x04) != 0;
+    let has_len: bool8 = (frame_type & 0x02) != 0;
+    let fin: bool8 = (frame_type & 0x01) != 0;
+    let sid: |wire|::Integer = |wire|::number(payload, cursor);
+    transition sid.width == 0 {
+        true -> Frame {
+                status: FrameStatus::Truncated,
+                frame_type: frame_type,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        false -> read_off(payload, start, frame_type, sid.value, has_off, has_len, fin, cursor + sid.width)
+    }
+
+    machine read_off(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        stream_id: u64,
+        has_off: bool8,
+        has_len: bool8,
+        fin: bool8,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        transition !has_off {
+            true -> read_len(payload, start, frame_type, stream_id, 0, has_len, fin, at),
+            false -> read_off_int(payload, start, frame_type, stream_id, has_len, fin, at)
+        }
+    }
+
+    machine read_off_int(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        stream_id: u64,
+        has_len: bool8,
+        fin: bool8,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let off_int: |wire|::Integer = |wire|::number(payload, at);
+        transition off_int.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false -> read_len(payload, start, frame_type, stream_id, off_int.value, has_len, fin, at + off_int.width)
+        }
+    }
+
+    machine read_len(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        stream_id: u64,
+        stream_offset: u64,
+        has_len: bool8,
+        fin: bool8,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        transition !has_len {
+            true ->
+                Frame {
+                    status: FrameStatus::Complete,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: payload.length,
+                    stream_id: stream_id,
+                    offset: stream_offset,
+                    fin: fin,
+                    data_offset: at,
+                    data_end: payload.length,
+                    ..
+                },
+            false -> read_len_int(payload, start, frame_type, stream_id, stream_offset, fin, at)
+        }
+    }
+
+    machine read_len_int(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        stream_id: u64,
+        stream_offset: u64,
+        fin: bool8,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let len_int: |wire|::Integer = |wire|::number(payload, at);
+        let data_at: u64 = at + len_int.width;
+        transition {
+            len_int.width == 0 -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            len_int.value > payload.length - data_at ->
+                Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            _ ->
+                Frame {
+                    status: FrameStatus::Complete,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: data_at + len_int.value,
+                    stream_id: stream_id,
+                    offset: stream_offset,
+                    fin: fin,
+                    data_offset: data_at,
+                    data_end: data_at + len_int.value,
+                    ..
+                }
+        }
+    }
+}
+
+machine parse_ack(
+    payload: @[u8],
+    start: u64,
+    frame_type: u64,
+    cursor: u64
+) -> Frame
+    requires start < cursor && cursor <= payload.length
+    ensures !(result.status in FrameStatus::Complete)
+        || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+{
+    let largest: |wire|::Integer = |wire|::number(payload, cursor);
+    transition largest.width == 0 {
+        true -> Frame {
+                status: FrameStatus::Truncated,
+                frame_type: frame_type,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        false -> read_delay(payload, start, frame_type, largest.value, cursor + largest.width)
+    }
+
+    machine read_delay(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        largest_acked: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let delay: |wire|::Integer = |wire|::number(payload, at);
+        transition delay.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false -> read_count(payload, start, frame_type, largest_acked, delay.value, at + delay.width)
+        }
+    }
+
+    machine read_count(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        largest_acked: u64,
+        ack_delay: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let count: |wire|::Integer = |wire|::number(payload, at);
+        transition {
+            count.width == 0 -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            count.value > MAX_ACK_RANGES -> Frame {
+                    status: FrameStatus::Invalid,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            _ -> read_first_range(payload, start, frame_type, largest_acked, ack_delay, count.value, at + count.width)
+        }
+    }
+
+    machine read_first_range(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        largest_acked: u64,
+        ack_delay: u64,
+        range_count: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length && range_count <= MAX_ACK_RANGES
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let first_range: |wire|::Integer = |wire|::number(payload, at);
+        transition first_range.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false -> walk_ranges(payload, start, frame_type, largest_acked, ack_delay, range_count, range_count, at + first_range.width)
+        }
+    }
+
+    machine walk_ranges(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        largest_acked: u64,
+        ack_delay: u64,
+        total_ranges: u64,
+        remaining: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length && remaining <= MAX_ACK_RANGES
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+        terminates by remaining
+    {
+        transition remaining == 0 {
+            true -> finish_ack(payload, start, frame_type, largest_acked, ack_delay, total_ranges, at),
+            false -> read_range_pair(payload, start, frame_type, largest_acked, ack_delay, total_ranges, remaining, at)
+        }
+    }
+
+    machine read_range_pair(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        largest_acked: u64,
+        ack_delay: u64,
+        total_ranges: u64,
+        remaining: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length && remaining > 0 && remaining <= MAX_ACK_RANGES
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+        terminates by remaining
+    {
+        let gap: |wire|::Integer = |wire|::number(payload, at);
+        transition gap.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false -> read_range_len(payload, start, frame_type, largest_acked, ack_delay, total_ranges, remaining, at + gap.width)
+        }
+    }
+
+    machine read_range_len(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        largest_acked: u64,
+        ack_delay: u64,
+        total_ranges: u64,
+        remaining: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length && remaining > 0 && remaining <= MAX_ACK_RANGES
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+        terminates by remaining
+    {
+        let range_len: |wire|::Integer = |wire|::number(payload, at);
+        transition range_len.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false -> walk_ranges(payload, start, frame_type, largest_acked, ack_delay, total_ranges, remaining - 1, at + range_len.width)
+        }
+    }
+
+    machine finish_ack(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        largest_acked: u64,
+        ack_delay: u64,
+        total_ranges: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        transition frame_type == FRAME_ACK_ECN {
+            true -> read_ecn1(payload, start, frame_type, largest_acked, ack_delay, total_ranges, at),
+            false ->
+                Frame {
+                    status: FrameStatus::Complete,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: at,
+                    largest_acked: largest_acked,
+                    ack_delay: ack_delay,
+                    ack_range_count: total_ranges,
+                    data_offset: at,
+                    data_end: at,
+                    ..
+                }
+        }
+    }
+
+    machine read_ecn1(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        largest_acked: u64,
+        ack_delay: u64,
+        total_ranges: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let ect0: |wire|::Integer = |wire|::number(payload, at);
+        transition ect0.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false -> read_ecn2(payload, start, frame_type, largest_acked, ack_delay, total_ranges, at + ect0.width)
+        }
+    }
+
+    machine read_ecn2(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        largest_acked: u64,
+        ack_delay: u64,
+        total_ranges: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let ect1: |wire|::Integer = |wire|::number(payload, at);
+        transition ect1.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false -> read_ecn3(payload, start, frame_type, largest_acked, ack_delay, total_ranges, at + ect1.width)
+        }
+    }
+
+    machine read_ecn3(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        largest_acked: u64,
+        ack_delay: u64,
+        total_ranges: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let ecn_ce: |wire|::Integer = |wire|::number(payload, at);
+        transition ecn_ce.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false ->
+                Frame {
+                    status: FrameStatus::Complete,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: at + ecn_ce.width,
+                    largest_acked: largest_acked,
+                    ack_delay: ack_delay,
+                    ack_range_count: total_ranges,
+                    data_offset: at + ecn_ce.width,
+                    data_end: at + ecn_ce.width,
+                    ..
+                }
+        }
+    }
+}
+
+machine parse_new_cid(
+    payload: @[u8],
+    start: u64,
+    cursor: u64
+) -> Frame
+    requires start < cursor && cursor <= payload.length
+    ensures !(result.status in FrameStatus::Complete)
+        || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+{
+    let seq: |wire|::Integer = |wire|::number(payload, cursor);
+    transition seq.width == 0 {
+        true -> Frame {
+                status: FrameStatus::Truncated,
+                frame_type: FRAME_NEW_CONNECTION_ID,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        false -> read_retire(payload, start, seq.value, cursor + seq.width)
+    }
+
+    machine read_retire(
+        payload: @[u8],
+        start: u64,
+        sequence: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let retire: |wire|::Integer = |wire|::number(payload, at);
+        transition retire.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: FRAME_NEW_CONNECTION_ID,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false -> read_cid(payload, start, sequence, at + retire.width)
+        }
+    }
+
+    machine read_cid(
+        payload: @[u8],
+        start: u64,
+        sequence: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        transition at >= payload.length {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: FRAME_NEW_CONNECTION_ID,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false -> read_cid_bytes(payload, start, sequence, at + 1, payload[at] as u64)
+        }
+    }
+
+    machine read_cid_bytes(
+        payload: @[u8],
+        start: u64,
+        sequence: u64,
+        cid_at: u64,
+        cid_length: u64
+    ) -> Frame
+        requires start < cid_at && cid_at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        transition {
+            cid_length == 0 || cid_length > 20 ->
+                Frame {
+                    status: FrameStatus::Invalid,
+                    frame_type: FRAME_NEW_CONNECTION_ID,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            cid_length + 16 > payload.length - cid_at ->
+                Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: FRAME_NEW_CONNECTION_ID,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            _ ->
+                Frame {
+                    status: FrameStatus::Complete,
+                    frame_type: FRAME_NEW_CONNECTION_ID,
+                    start_offset: start,
+                    next_offset: cid_at + cid_length + 16,
+                    offset: sequence,
+                    data_offset: cid_at,
+                    data_end: cid_at + cid_length,
+                    ..
+                }
+        }
+    }
+}
+
+machine parse_fixed_eight(
+    payload: @[u8],
+    start: u64,
+    frame_type: u64,
+    cursor: u64
+) -> Frame
+    requires start < cursor && cursor <= payload.length
+    ensures !(result.status in FrameStatus::Complete)
+        || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+{
+    transition payload.length - cursor < 8 {
+        true -> Frame {
+                status: FrameStatus::Truncated,
+                frame_type: frame_type,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        false ->
+            Frame {
+                status: FrameStatus::Complete,
+                frame_type: frame_type,
+                start_offset: start,
+                next_offset: cursor + 8,
+                data_offset: cursor,
+                data_end: cursor + 8,
+                ..
+            }
+    }
+}
+
+machine parse_connection_close(
+    payload: @[u8],
+    start: u64,
+    frame_type: u64,
+    cursor: u64
+) -> Frame
+    requires start < cursor && cursor <= payload.length
+    ensures !(result.status in FrameStatus::Complete)
+        || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+{
+    let err: |wire|::Integer = |wire|::number(payload, cursor);
+    transition err.width == 0 {
+        true -> Frame {
+                status: FrameStatus::Truncated,
+                frame_type: frame_type,
+                start_offset: start,
+                next_offset: start,
+                ..
+            },
+        false -> maybe_frame_type(payload, start, frame_type, err.value, cursor + err.width)
+    }
+
+    machine maybe_frame_type(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        error_code: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        transition frame_type == FRAME_CONNECTION_CLOSE_APP {
+            true -> read_reason_len(payload, start, frame_type, error_code, at),
+            false -> read_trigger_type(payload, start, frame_type, error_code, at)
+        }
+    }
+
+    machine read_trigger_type(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        error_code: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let trigger: |wire|::Integer = |wire|::number(payload, at);
+        transition trigger.width == 0 {
+            true -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            false -> read_reason_len(payload, start, frame_type, error_code, at + trigger.width)
+        }
+    }
+
+    machine read_reason_len(
+        payload: @[u8],
+        start: u64,
+        frame_type: u64,
+        error_code: u64,
+        at: u64
+    ) -> Frame
+        requires start < at && at <= payload.length
+        ensures !(result.status in FrameStatus::Complete)
+            || (start < result.next_offset && result.next_offset <= payload.length && result.start_offset == start && result.data_offset <= result.data_end && result.data_end <= result.next_offset)
+    {
+        let reason_len: |wire|::Integer = |wire|::number(payload, at);
+        let reason_at: u64 = at + reason_len.width;
+        transition {
+            reason_len.width == 0 -> Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            reason_len.value > payload.length - reason_at ->
+                Frame {
+                    status: FrameStatus::Truncated,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: start,
+                    ..
+                },
+            _ ->
+                Frame {
+                    status: FrameStatus::Complete,
+                    frame_type: frame_type,
+                    start_offset: start,
+                    next_offset: reason_at + reason_len.value,
+                    error_code: error_code,
+                    data_offset: reason_at,
+                    data_end: reason_at + reason_len.value,
+                    ..
+                }
+        }
+    }
+}

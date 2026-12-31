@@ -1,6 +1,7 @@
 // Isolated cryptographic decryption boundary for opt-in TLS/QUIC inspection.
 // The default `inspect` build selects `Unavailable` with zero OpenSSL bindings.
 // The optional `inspect_decoded` build selects the libcrypto.so.3 provider.
+use {network_quic}/protection.omg as quic_prot;
 use {network_tls_records}/protection.omg;
 use {omega}/language/core/collections/slice.omg;
 
@@ -12,7 +13,7 @@ public const OPEN_UNAVAILABLE: i32 = 15;
 public const MAX_RECORD_CIPHERTEXT: u64 = 18432;
 public const MAX_HMAC_KEY: u64 = 64;
 public const MAX_HMAC_DATA: u64 = 256;
-public const MAX_AAD: u64 = 64;
+public const MAX_AAD: u64 = 512;
 
 public boundary trait Decryption {}
 
@@ -239,4 +240,153 @@ public machine tls12_prf(
             _ -> prf_step(hash_kind, secret, seed, needed, output, a_val, a_len, next_written)
         }
     }
+}
+
+public data QuicKeys [copy] {
+    # 1 ready: bool8;
+    # 2 aead: u8;
+    # 3 hash: u8;
+    # 4 key_length: u64;
+    # 5 hash_length: u64;
+    # 6 key: [u8; 32];
+    # 7 iv: [u8; 12];
+    # 8 hp: [u8; 32];
+    # 9 secret: [u8; 64];
+}
+
+// Derive QUIC v1/v2 packet-protection key, IV, and header-protection key from a traffic secret.
+public machine quic_derive_keys(
+    version: u32,
+    aead: u8,
+    hash: u8,
+    key_length: u64,
+    hash_length: u64,
+    secret: @[u8],
+    output: @mutable QuicKeys
+) -> bool8
+    requires key_length >= 16 && key_length <= 32 && hash_length >= 32 && hash_length <= 48
+    reaches Decryption
+{
+    let result: bool8 = match secret.length < hash_length || secret.length > 64 {
+        true -> false,
+        false -> {
+            mutable key_lbl: [u8; 16];
+            mutable iv_lbl: [u8; 16];
+            mutable hp_lbl: [u8; 16];
+            let kl_len: u64 = |quic_prot|::label_bytes(version, |quic_prot|::LABEL_KEY, @mutable key_lbl);
+            let il_len: u64 = |quic_prot|::label_bytes(version, |quic_prot|::LABEL_IV, @mutable iv_lbl);
+            let hl_len: u64 = |quic_prot|::label_bytes(version, |quic_prot|::LABEL_HP, @mutable hp_lbl);
+            mutable out: QuicKeys;
+            out.aead = aead;
+            out.hash = hash;
+            out.key_length = key_length;
+            out.hash_length = hash_length;
+            let k_ok: bool8 = kl_len > 0 && tls13_expand_label(hash, @secret[..hash_length], @key_lbl[..kl_len], "", key_length as u16, @mutable out.key[..]);
+            let i_ok: bool8 = k_ok && il_len > 0 && tls13_expand_label(hash, @secret[..hash_length], @iv_lbl[..il_len], "", 12, @mutable out.iv[..]);
+            let h_ok: bool8 = i_ok && hl_len > 0 && tls13_expand_label(
+                hash,
+                @secret[..hash_length],
+                @hp_lbl[..hl_len],
+                "",
+                key_length as u16,
+                @mutable out.hp[..]
+            );
+            let s_ok: bool8 = h_ok && |slice|::copy_bytes_range(secret, @mutable out.secret[..], 0, 0, hash_length);
+            out.ready = s_ok;
+            match s_ok {
+                true -> {
+                    $output = out;
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    result
+}
+
+// Derive QUIC v1/v2 client & server Initial keys from the Client Initial DCID (RFC 9001 §5.2).
+public machine quic_initial_keys(
+    version: u32,
+    dcid: @[u8],
+    client_out: @mutable QuicKeys,
+    server_out: @mutable QuicKeys
+) -> bool8
+    reaches Decryption
+{
+    mutable salt: [u8; 20];
+    let have_salt: bool8 = dcid.length <= 20 && |quic_prot|::initial_salt(version, @mutable salt);
+    mutable initial_secret: [u8; 64];
+    let extracted: u64 = match have_salt {
+        true -> Engine::hmac(|protection|::HASH_SHA256, @salt[..], dcid, @mutable initial_secret),
+        false -> 0
+    };
+    mutable c_lbl: [u8; 16];
+    mutable s_lbl: [u8; 16];
+    let c_len: u64 = |quic_prot|::label_bytes(version, |quic_prot|::LABEL_CLIENT_IN, @mutable c_lbl);
+    let s_len: u64 = |quic_prot|::label_bytes(version, |quic_prot|::LABEL_SERVER_IN, @mutable s_lbl);
+    mutable c_secret: [u8; 32];
+    mutable s_secret: [u8; 32];
+    let c_ok: bool8 = extracted == 32 && c_len > 0 && tls13_expand_label(
+        |protection|::HASH_SHA256,
+        @initial_secret[..32],
+        @c_lbl[..c_len],
+        "",
+        32,
+        @mutable c_secret[..]
+    );
+    let s_ok: bool8 = c_ok && s_len > 0 && tls13_expand_label(|protection|::HASH_SHA256, @initial_secret[..32], @s_lbl[..s_len], "", 32, @mutable s_secret[..]);
+    let ck_ok: bool8 = s_ok && quic_derive_keys(version, |protection|::AEAD_AES128_GCM, |protection|::HASH_SHA256, 16, 32, @c_secret[..], client_out);
+    let sk_ok: bool8 = ck_ok && quic_derive_keys(version, |protection|::AEAD_AES128_GCM, |protection|::HASH_SHA256, 16, 32, @s_secret[..], server_out);
+    |slice|::fill_bytes(@mutable initial_secret[..], 0);
+    |slice|::fill_bytes(@mutable c_secret[..], 0);
+    |slice|::fill_bytes(@mutable s_secret[..], 0);
+    sk_ok
+}
+
+// Rotate QUIC 1-RTT application traffic secret and packet keys (RFC 9001 §6.1, RFC 9369 §3.3.2).
+// Note: QUIC header-protection key does NOT change on Key Update.
+public machine quic_rotate_keys(
+    version: u32,
+    current: @QuicKeys,
+    next_out: @mutable QuicKeys
+) -> bool8
+    reaches Decryption
+{
+    let result: bool8 = match !current.ready || current.key_length < 16 || current.key_length > 32 || current.hash_length < 32 || current.hash_length > 48 {
+        true -> false,
+        false -> {
+            mutable ku_lbl: [u8; 16];
+            let ku_len: u64 = |quic_prot|::label_bytes(version, |quic_prot|::LABEL_KU, @mutable ku_lbl);
+            mutable next_secret: [u8; 64];
+            let s_ok: bool8 = ku_len > 0 && tls13_expand_label(
+                current.hash,
+                @current.secret[..current.hash_length],
+                @ku_lbl[..ku_len],
+                "",
+                current.hash_length as u16,
+                @mutable next_secret[..]
+            );
+            mutable derived: QuicKeys;
+            let d_ok: bool8 = s_ok && quic_derive_keys(
+                version,
+                current.aead,
+                current.hash,
+                current.key_length,
+                current.hash_length,
+                @next_secret[..current.hash_length],
+                @mutable derived
+            );
+            match d_ok {
+                true -> {
+                    // Preserve original HP key per RFC 9001 §6.1.
+                    derived.hp = current.hp;
+                    $next_out = derived;
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    result
 }

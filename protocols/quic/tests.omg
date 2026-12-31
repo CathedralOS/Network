@@ -1,4 +1,6 @@
 use destination.omg;
+use frames.omg;
+use protection.omg;
 use wire.omg;
 public trait WireTests {
     machine run()
@@ -236,4 +238,126 @@ machine contract_witness()
         },
         _ -> check(false)
     };
+}
+
+machine protection_vectors()
+    satisfies WireTests::run
+{
+    // RFC 9001 §5.2 v1 Initial salt & RFC 9369 §3.3.1 v2 Initial salt.
+    mutable salt: [u8; 20];
+    check(|protection|::initial_salt(|wire|::VERSION1, @mutable salt));
+    check(salt[0] == 0x38 && salt[1] == 0x76 && salt[18] == 0x7f && salt[19] == 0x0a);
+    check(|protection|::initial_salt(|wire|::VERSION2, @mutable salt));
+    check(salt[0] == 0x0d && salt[1] == 0xed && salt[18] == 0x2e && salt[19] == 0xd9);
+    check(!|protection|::initial_salt(0xdeadbeef, @mutable salt));
+
+    // Version-dependent HKDF labels.
+    mutable label: [u8; 16];
+    let v1_key_len: u64 = |protection|::label_bytes(|wire|::VERSION1, |protection|::LABEL_KEY, @mutable label);
+    check(v1_key_len == 8 && @label[..8] == "quic key");
+    let v2_key_len: u64 = |protection|::label_bytes(|wire|::VERSION2, |protection|::LABEL_KEY, @mutable label);
+    check(v2_key_len == 10 && @label[..10] == "quicv2 key");
+    let v2_ku_len: u64 = |protection|::label_bytes(|wire|::VERSION2, |protection|::LABEL_KU, @mutable label);
+    check(v2_ku_len == 9 && @label[..9] == "quicv2 ku");
+    check(|protection|::label_bytes(0, |protection|::LABEL_KEY, @mutable label) == 0);
+
+    // RFC 9001 Appendix A.2 Client Initial header protection unmasking vector:
+    // protected first byte 0xc0 ^ (0x43 & 0x0f = 0x03) -> 0xc3 (4-byte PN).
+    // protected PN bytes [0x7b, 0x9a, 0xec, 0x34] ^ [0x5d, 0xbe, 0x1d, 0x00] -> PN = 2.
+    mutable packet: [u8; 40];
+    packet[0] = 0xc0;
+    packet[1] = 0x00;
+    packet[2] = 0x00;
+    packet[3] = 0x00;
+    packet[4] = 0x01;
+    packet[18] = 0x7b;
+    packet[19] = 0x9a;
+    packet[20] = 0xec;
+    packet[21] = 0x36;
+    let hp_mask: [u8; 5] = [0x43, 0x7b, 0x9a, 0xec, 0x34];
+    mutable aad: [u8; 512];
+    let unmasked: |protection|::UnmaskedHeader = |protection|::unmask_header(@packet[..], 18, @hp_mask, @mutable aad);
+    check(unmasked.valid && unmasked.first_byte == 0xc3 && unmasked.pn_length == 4 && unmasked.truncated_pn == 2);
+    check(unmasked.aad_length == 22 && unmasked.ciphertext_offset == 22 && unmasked.ciphertext_length == 2 && unmasked.tag_offset == 24);
+    check(aad[0] == 0xc3 && aad[18] == 0x00 && aad[19] == 0x00 && aad[20] == 0x00 && aad[21] == 0x02);
+
+    // Short header unmasking + key phase bit (0x04).
+    mutable short_pkt: [u8; 29];
+    short_pkt[0] = 0x42;
+    let sh: |protection|::ShortHeader = |protection|::read_short_header(@short_pkt[..], 8);
+    check(sh.valid && sh.dcid_offset == 1 && sh.dcid_length == 8 && sh.pn_offset == 9 && sh.sample_offset == 13);
+    check(!|protection|::read_short_header(@short_pkt[..28], 8).valid);
+    let short_mask: [u8; 5] = [0x06, 0x11, 0x00, 0x00, 0x00];
+    short_pkt[9] = 0x10;
+    let sh_unmasked: |protection|::UnmaskedHeader = |protection|::unmask_header(@short_pkt[..], 9, @short_mask, @mutable aad);
+    check(sh_unmasked.valid && sh_unmasked.first_byte == 0x44 && sh_unmasked.pn_length == 1 && sh_unmasked.key_phase && sh_unmasked.truncated_pn == 1);
+
+    // RFC 9000 Appendix A.3 packet number reconstruction example:
+    // largest_pn = 0xa82f30ea, truncated_pn = 0x9b32 (16 bits) -> 0xa82f9b32.
+    check(|protection|::decode_packet_number(0xa82f30ea, true, 0x9b32, 2) == 0xa82f9b32);
+    check(|protection|::decode_packet_number(0, false, 2040200934, 4) == 2040200934);
+    check(|protection|::decode_packet_number(0xff, true, 0x01, 1) == 0x101);
+
+    // RFC 9001 Appendix A.2 nonce XOR with PN = 2.
+    let iv: [u8; 12] = [
+        0xfa, 0x04, 0x4b, 0x2f, 0x42, 0xa3, 0xfd, 0x3b, 0x46, 0xfb, 0x25, 0x5c
+    ];
+    mutable nonce: [u8; 12];
+    |protection|::packet_nonce(@iv, 2, @mutable nonce);
+    check(nonce[0] == 0xfa && nonce[10] == 0x25 && nonce[11] == 0x5e);
+}
+
+machine frame_walker()
+    satisfies WireTests::run
+{
+    // CRYPTO (off=0, len=3, "abc") + ACK_ECN + STREAM(FIN+LEN+OFF, sid=4, off=10, len=2, "hi") + PADDING(3) + HANDSHAKE_DONE + CONNECTION_CLOSE_APP.
+    let payload: [u8; 32] = [
+        0x06, 0x00, 0x03, 0x61, 0x62, 0x63, 0x03, 0x05, 0x01, 0x00, 0x02, 0x0a, 0x0b, 0x0c, 0x0f, 0x04, 0x0a, 0x02, 0x68, 0x69, 0x00, 0x00, 0x00, 0x1e, 0x1d,
+        0x00, 0x02, 0x6f, 0x6b, 0x01, 0x10, 0x40
+    ];
+    let f1: |frames|::Frame = |frames|::next_frame(@payload[..], 0);
+    check(f1.frame_type == |frames|::FRAME_CRYPTO && f1.offset == 0 && f1.data_offset == 3 && f1.data_end == 6 && f1.next_offset == 6);
+    match f1.status {
+        |frames|::FrameStatus::Complete -> check(@payload[f1.data_offset..f1.data_end] == "abc"),
+        _ -> check(false)
+    };
+
+    let f2: |frames|::Frame = |frames|::next_frame(@payload[..], f1.next_offset);
+    check(f2.status == |frames|::FrameStatus::Complete && f2.frame_type == |frames|::FRAME_ACK_ECN && f2.largest_acked == 5 && f2.ack_delay == 1
+        && f2.next_offset == 14);
+
+    let f3: |frames|::Frame = |frames|::next_frame(@payload[..], f2.next_offset);
+    check(f3.frame_type == 0x0f && f3.stream_id == 4 && f3.offset == 10 && f3.fin && f3.next_offset == 20);
+    match f3.status {
+        |frames|::FrameStatus::Complete -> check(f3.data_end - f3.data_offset == 2 && @payload[f3.data_offset..f3.data_end] == "hi"),
+        _ -> check(false)
+    };
+
+    let f4: |frames|::Frame = |frames|::next_frame(@payload[..], f3.next_offset);
+    check(f4.status == |frames|::FrameStatus::Complete && f4.frame_type == |frames|::FRAME_PADDING && f4.data_end - f4.data_offset == 3 && f4.next_offset == 23);
+
+    let f5: |frames|::Frame = |frames|::next_frame(@payload[..], f4.next_offset);
+    check(f5.status == |frames|::FrameStatus::Complete && f5.frame_type == |frames|::FRAME_HANDSHAKE_DONE && f5.next_offset == 24);
+
+    let f6: |frames|::Frame = |frames|::next_frame(@payload[..], f5.next_offset);
+    check(f6.frame_type == |frames|::FRAME_CONNECTION_CLOSE_APP && f6.error_code == 0 && f6.next_offset == 29);
+    match f6.status {
+        |frames|::FrameStatus::Complete -> check(@payload[f6.data_offset..f6.data_end] == "ok"),
+        _ -> check(false)
+    };
+
+    let f7: |frames|::Frame = |frames|::next_frame(@payload[..], f6.next_offset);
+    check(f7.status == |frames|::FrameStatus::Complete && f7.frame_type == |frames|::FRAME_PING && f7.next_offset == 30);
+
+    // Truncated MAX_DATA (0x10 followed by 2-byte varint prefix 0x40 with no second byte).
+    let f8: |frames|::Frame = |frames|::next_frame(@payload[..], f7.next_offset);
+    check(f8.status == |frames|::FrameStatus::Truncated);
+
+    // Truncated CRYPTO payload.
+    let bad_crypto: [u8; 4] = [0x06, 0x00, 0x05, 0x61];
+    check(|frames|::next_frame(@bad_crypto[..], 0).status == |frames|::FrameStatus::Truncated);
+
+    // Unsupported frame type.
+    let unknown_frame: [u8; 2] = [0x31, 0x00];
+    check(|frames|::next_frame(@unknown_frame[..], 0).status == |frames|::FrameStatus::Unsupported);
 }

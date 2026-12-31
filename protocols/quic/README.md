@@ -47,3 +47,16 @@ in an exactly 1200-byte payload. It leaves that fill in place.
 Unsupported versions, zero-length IDs, fixed-bit greasing and datagrams
 over 65,527 bytes are outside this profile. See the
 [DoQ replay](../../tests/differential/README.md#quic-connection-attempts).
+
+## Packet protection framing and frame walker
+
+- [protection.omg](protection.omg) provides pure (`reaches none`) RFC 9001
+  (v1) and RFC 9369 (v2) Initial salts, version-dependent HKDF labels,
+  header-protection unmasking into a bounded AAD buffer, RFC 9000 Appendix A.3
+  packet number reconstruction, AEAD nonce construction, and 1-RTT short-header
+  framing without holding secrets or invoking cryptographic primitives.
+- [frames.omg](frames.omg) walks decrypted QUIC frame payloads with proved
+  forward progress and slice containment across `PADDING`, `PING`, `ACK`,
+  `ACK_ECN`, `RESET_STREAM`, `STOP_SENDING`, `CRYPTO`, `NEW_TOKEN`, `STREAM`,
+  flow-control frames, `NEW_CONNECTION_ID`, `RETIRE_CONNECTION_ID`,
+  `PATH_CHALLENGE`, `PATH_RESPONSE`, `CONNECTION_CLOSE`, and `HANDSHAKE_DONE`.
