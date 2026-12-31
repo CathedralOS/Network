@@ -4,7 +4,7 @@ Network proves protocol security, conservation, exclusivity, and framing
 invariants directly in pure Omega (`reaches none`) with
 `omega --check --verify`. Every theorem listed below runs on the pinned
 compiler baseline
-[Omega 3e610ba3](https://github.com/CathedralOS/Omega/commit/3e610ba333f38ba8b72f3bdb4302e2317d2d16d4).
+[Omega be7782c8](https://github.com/CathedralOS/Omega/commit/be7782c82e80f3cf9a0288f7cdb424bd51a6f02b).
 Recheck the boundary examples when advancing the compiler pin.
 
 ## Machine-proved protocol invariants
@@ -15,13 +15,13 @@ to re-verify every contract below.
 | Protocol area | Files | Proved properties |
 | --- | --- | --- |
 | Network byte order | [core/internet/bytes.omg](../core/internet/bytes.omg), [tests.omg](../core/internet/tests.omg) | Exact `embed(...)` big-endian byte equations for 16/32/48/64-bit readers (`word`, `dword`, `word48`, `qword`), fixed-extent pure encoders (`encode_u16`, `encode_u32`, `encode_u48`, `encode_u64`), and universal round-trip proofs (`prove_roundtrip_u16/32/48/64`). |
-| TLS 1.3 & ChaCha20-Poly1305 | [clients/tls13/handshake.omg](../clients/tls13/handshake.omg), [chacha20_poly1305.omg](../clients/tls13/chacha20_poly1305.omg), [key_schedule.omg](../clients/tls13/key_schedule.omg) | Zero plaintext release before AEAD tag verification (`aead_open` zeroes output on failure; `receive_record` returns `0` outside `PHASE_CONNECTED`), RFC 8446 §4.1.3 TLS 1.2/1.1 downgrade-sentinel refusal, mandatory `Finished` HMAC gate before `PHASE_CONNECTED`, constant-time tag comparison (`ct_eq` equivalence without early exit), non-wrapping 64-bit record sequence numbers, and `KeyUpdate` secret ratcheting with sequence reset. |
+| TLS 1.3, Ed25519 authentication & ChaCha20-Poly1305 | [clients/tls13/handshake.omg](../clients/tls13/handshake.omg), [record.omg](../clients/tls13/record.omg), [chacha20_poly1305.omg](../clients/tls13/chacha20_poly1305.omg), [sha256.omg](../clients/tls13/sha256.omg) | `Connection` data invariant proving non-bypassable pinned Ed25519 trust anchor (`has_trusted_ca == 1`), X.509 Ed25519 CA chain + SAN verification (`cert_verified == 1`), and RFC 8446 §4.4.3 Ed25519 `CertificateVerify` signature verification (`cv_verified == 1`) backed by `{crypto_native}/curve25519/ed25519.omg` before `STATE_WAIT_FINISHED` / `STATE_ESTABLISHED`; zero plaintext release before AEAD tag verification (`decrypt_record_preserving` leaves caller buffer untouched on failure; `client_step`/`server_step` forbid `EV_APP_DATA` outside `STATE_ESTABLISHED`); RFC 8446 §4.1.3 TLS 1.2/1.1 downgrade-sentinel refusal; constant-time tag comparison (`ct_eq16`/`ct_eq32`); non-wrapping 64-bit record sequence numbers; and `KeyUpdate` secret ratcheting with sequence reset. |
 | QUIC v1/v2 transport & varints | [stack/quic/transport.omg](../stack/quic/transport.omg), [protocols/quic/wire.omg](../protocols/quic/wire.omg), [tests.omg](../protocols/quic/tests.omg) | RFC 9000 §8.1 3x anti-amplification ceiling before path validation (`!address_validated ==> bytes_sent <= 3 * bytes_received`), RFC 9000 §4.5 immutable stream `FINAL_SIZE_ERROR`, RFC 9000 §4.1 `MAX_DATA` / `MAX_STREAM_DATA` flow-control bounds, RFC 9002 PTO backoff and NewReno `cwnd >= min_cwnd`, and RFC 9000 §16 62-bit varint minimal-width encoding and decode-encode round-trip proofs (`prove_varint_roundtrip`). |
 | HTTP/1.1 framing & injection | [clients/http/server.omg](../clients/http/server.omg), [streaming.omg](../clients/http/streaming.omg) | RFC 9112 §6.3 `Content-Length` + `Transfer-Encoding` mutual exclusion and duplicate-`Content-Length` smuggling refusal, mandatory HTTP/1.1 `Host` header, `HEAD`/204/304 zero-body enforcement, and CWE-113 CRLF/control-character injection refusal on encoded headers. |
 | HTTP/2 HPACK & server state machine | [protocols/http2/hpack.omg](../protocols/http2/hpack.omg), [clients/http/http2/server.omg](../clients/http/http2/server.omg) | RFC 7541 dynamic table memory ceiling (`used <= capacity <= 4096`, `count <= 128`, `head < 128`, `cursor < 4096`), permanent error poisoning (`result == OK || context.failed`), exact block consumption (`consumed == encoded.length`), RFC 9113 §3.4 connection preface gate (no frame events before verified 24-byte preface), monotonic `last_stream_id`, odd client stream ID parity (`stream_id % 2 == 1`), RFC 9113 §6.9.1 `2^31 - 1` send-window overflow refusal, monotonic receive-window deduction, and bounded `DATA` payload spans. |
 | RFC 9204 Dynamic QPACK | [protocols/http3/qpack_dynamic.omg](../protocols/http3/qpack_dynamic.omg) | Eight-clause `table_valid` invariant (`used_size <= capacity <= max_capacity <= 16384`, `live_count <= 256`, FIFO conservation `embed(dropped_count) + embed(live_count) == embed(insert_count)`, empty-table `used_size == 0`), atomic capacity refusal, monotonic `insert_count`, bounded untrusted encoder-stream execution (`consumed <= input.length`, `instructions <= MAX_ENCODER_STEPS`), RFC 9204 §4.5.1.1 Required Insert Count blocking/completeness (`Blocked ==> ric > insert_count`, `Complete ==> ric <= insert_count`), and fail-closed zeroed output on every non-`Complete` header block. |
 | DNS name compression | [protocols/dns/wire.omg](../protocols/dns/wire.omg), [service.omg](../protocols/dns/service.omg) | RFC 1035 compression pointer cycle exclusion (strictly decreasing run ceiling, max 32 jumps, max 127 non-root labels), strict forward progress (`result.status == OK ==> result.end > start && result.end <= bytes.length`), and expanded label bounds (`1 <= size <= 255`). |
-| X.509 ASN.1 DER parsing | [protocols/tls/x509.omg](../protocols/tls/x509.omg) | Strict minimal-DER TLV bounds and forward progress (`result.ok ==> header_start == position && embed(value_start) >= embed(position) + 2 && value_start <= end <= limit && end > position`, rejecting indefinite BER `0x80` and non-minimal lengths), fail-closed full `reset_cert` zeroing on invalid certificates (preventing partial `is_ca`/SAN/extension leakage), and bounded `version` (1..3), `san_count <= 32`, and `extension_count <= 64`. |
+| X.509 ASN.1 DER parsing | [protocols/tls/x509.omg](../protocols/tls/x509.omg) | Strict minimal-DER TLV bounds and forward progress (`result.ok ==> header_start == position && embed(value_start) >= embed(position) + 2 && value_start <= end <= limit && end > position`, rejecting indefinite BER `0x80` and non-minimal lengths), RFC 5280 §4.1.1.2 outer/inner `signatureAlgorithm` OID equality enforcement, proved slice containment for `tbs_der`, `pubkey_bytes`, and `signature_bytes`, fail-closed full `reset_cert` zeroing on invalid certificates (preventing partial `is_ca`/SAN/extension leakage), and bounded `version` (1..3), `san_count <= 32`, and `extension_count <= 64`. |
 | High-BDP TCP, RFC 6675 SACK & scalable socket pools | [stack/endpoints/tcp_window/scoreboard.omg](../stack/endpoints/tcp_window/scoreboard.omg), [scalable.omg](../stack/endpoints/tcp_window/scalable.omg), [stack/sockets/syn_cookie.omg](../stack/sockets/syn_cookie.omg), [stack/sockets/scalable.omg](../stack/sockets/scalable.omg) | RFC 6675 §5 window discipline (`pipe >= min(cwnd, peer_window) ==> SEG_NONE`), single-shot rescue-retransmit exclusivity (`SEG_RESCUE_RETRANSMIT ==> sb.rescue_sent`), `SEG_NEW_DATA ==> start == snd_nxt`, `sb.count <= MAX_RANGES` across coalescing/merging, `open` power-of-two ring geometry and atomic refusal, `embed(rx_space_bytes) <= embed(rx.capacity)`, `write`/`read` ring bounds and frame preservation, RFC 2018 RX SACK recency (`sack_count <= 4`), 20..1480-byte segment bounds on `poll_one` / `poll_batch`, RFC 4987 stateless SYN cookie MSS quantization and validity/age bounds (`valid ==> 536 <= mss <= 1460 && age_buckets <= 1`), and caller-sized socket pool monotonic clock, atomic refusal, zero-slot SYN cookie flood defense (`ADMIT_SYN_COOKIE ==> slot_index == slots.length && active_slots == old(active_slots) && serial == old(serial)`), high-water monotonicity (`high_water >= active_slots`), handle generation binding, and bounded owner revocation reclamation (`result <= slots.length`). |
 | IPv4/IPv6 fragment reassembly | [stack/reassembly/reassembly.omg](../stack/reassembly/reassembly.omg) | Monotonic clock and backward-timestamp refusal (`advance`), sound overlap-index witness (`overlap`), RFC 5722 strict IPv6 overlap quarantine (`version == 6 ==> OVERLAP && flow.rejected == OVERLAP`), zero-corruption IPv4 exact-duplicate handling, permanent datagram quarantine (including fail-closed refusal of corrupted `flow.rejected == COMPLETE`), RFC 7112 IPv6 first-fragment TCP header check, unconditional slot reclamation on publication, and `20 <= length <= Capacity + 256` reassembled output bounds. |
 | Strict URL target, host & path parsing | [protocols/url/target.omg](../protocols/url/target.omg), [host.omg](../protocols/url/host.omg), [path.omg](../protocols/url/path.omg), [syntax.omg](../protocols/url/syntax.omg) | Explicit 8,192-byte budget refusal (`input.length > 8192 ==> status == LIMIT`), host-kind exclusivity (`bracketed ==> kind in {0, IPV6}`, `!bracketed ==> kind != IPV6`), canonical IPv6 render bounds (`1 <= host.length <= 40`), RFC 3986 path normalization output containment (`result <= output.length`), `service_authority` 259-byte ceiling and domain-only gate, non-zero port and exact `host`/`authority`/`origin`/`path` length invariants across `prepare` and `redirect`, and `secure_websocket` (`wss://`) non-downgrade (`OK ==> tls && host_kind == DOMAIN`). |
@@ -29,9 +29,9 @@ to re-verify every contract below.
 
 ## Where the functional proofs stop
 
-These boundaries were observed directly on Omega `3e610ba3`. Each section
-records the exact construct that stopped verification and the design used
-to keep the contract sound without weakening any obligation.
+These boundaries were observed directly on Omega `3e610ba3`–`d3136856`. Each
+section records the exact construct that stopped verification and the design
+used to keep the contract sound without weakening any obligation.
 
 ### Post-state indexing on `@mutable [u8]` slices
 
@@ -86,18 +86,20 @@ is avoided in favor of additive form (`embed(b0) * 256 + embed(b1) == embed(v) +
 and prefix-tag bounds stay in `u8` (`b0 >= 128 && b0 < 192`) rather than
 strict inequalities over `embed(b0)`.
 
-### `old(...)` on `bool8` and across recursive tail calls
+### `old(...)` on `bool8`, sum case membership, and recursive tail calls
 
-Two snapshot limits affect stateful protocol machines:
+Three snapshot limits affect stateful protocol machines:
 
-1. **`old(bool8)` expressions:** On Omega `3e610ba3`, writing `!old(ep.close_requested)` in an
-   `ensures` clause fails with `unsupported call expression in contract proposition`,
-   and casting inside `old(...)` (`old(flag as u8)`) triggers an internal
-   scalar-type mismatch (`MismatchedScalarTypes { left: Integer(u8), right: BooleanBits(8) }`).
-   This was fixed upstream in [Omega e6a9f59e](https://github.com/CathedralOS/Omega/commit/e6a9f59e);
-   until Network advances its compiler pin past `e6a9f59e`, machines that do not mutate
-   the flag use the post-state field directly, and machines that mutate it record the
-   invariant via a `u8` state field or explicit successor machines.
+1. **`old(bool8)` and `old(place) in Enum::Case`:** On Omega `d3136856`,
+   `old(bool8)` fails with `unsupported call expression in contract proposition`.
+   [Omega e6a9f59e](https://github.com/CathedralOS/Omega/commit/e6a9f59e) fixed
+   `old(bool8)` and simultaneously made `old(...)` on `StructuralCaseMembership`
+   fail closed, which blocks `CathedralOS/Cryptography`'s `sha512.omg` and
+   `sha3.omg` (`old(stream.variant) in Variant::...`) until
+   [Omega #30816](https://github.com/CathedralOS/Omega/issues/30816) adds
+   entry-state `ContentPlaceVersion` support to `StructuralCaseSubject`. Network
+   therefore pins `d3136856` alongside `Cryptography c3bd4a54` until `#30816`
+   lands.
 2. **`old(...)` across mutually recursive tail calls:** Loops expressed as
    mutually recursive tail-calling machines (such as `evict_loop`/`step_evict`,
    `compact_step`/`compact_one`, and `feed_loop`/`step_instruction` in
@@ -124,7 +126,7 @@ Saturating operators (`+|`, `-|`) are opaque to exact equality goals in
 conservation is required, code proves the upper bound first and uses exact
 `+` / `-` or `embed(...)` sums.
 
-Finally, Omega contracts on `3e610ba3` do not provide a general `forall`
+Finally, Omega contracts on `d3136856` do not provide a general `forall`
 quantifier over arbitrary-length dynamic slices `@[u8]`. Byte-for-byte
 content properties (such as ring-buffer payload fidelity across wrap-around,
 full reassembled payload byte identity, and decrypted HTTP/2 / HTTP/3 record
