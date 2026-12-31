@@ -1,0 +1,149 @@
+// Formally verified Native+Psi tests for IGMPv2/v3, MLDv1/v2 wire codecs,
+// Ethernet multicast MAC mapping, and host group membership state machine.
+use groups.omg as grp;
+use wire.omg as w;
+use {network_internet}/address.omg as ip;
+
+public trait MulticastTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    value: bool8
+)
+    crashes? Trap
+{
+    transition value {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_multicast_mac_and_wire_roundtrips()
+    satisfies MulticastTests::run
+{
+    // RFC 1112 IPv4 multicast MAC mapping: 224.0.0.251 (mDNS) -> 01:00:5e:00:00:fb
+    let mdns_v4: u32 = 0xe00000fbu32;
+    let mac4: |w|::MacResult = |w|::ipv4_multicast_mac(mdns_v4);
+    check(mac4.valid && mac4.mac[0] == 0x01u8 && mac4.mac[1] == 0x00u8 && mac4.mac[2] == 0x5eu8 && mac4.mac[3] == 0x00u8 && mac4.mac[4] == 0x00u8
+        && mac4.mac[5] == 0xfbu8);
+    // Unicast IPv4 must be refused!
+    check(!|w|::ipv4_multicast_mac(0x0a000001u32).valid);
+
+    // RFC 2464 IPv6 multicast MAC mapping: ff02::fb -> 33:33:00:00:00:fb
+    let mdns_v6: |ip|::IP = |ip|::IP {
+        version: 6,
+        octets: [
+            0xffu8, 0x02u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xfbu8
+        ]
+    };
+    let mac6: |w|::MacResult = |w|::ipv6_multicast_mac(mdns_v6);
+    check(mac6.valid && mac6.mac[0] == 0x33u8 && mac6.mac[1] == 0x33u8 && mac6.mac[5] == 0xfbu8);
+
+    // IGMPv2 Report + Leave encode/decode checksum round-trip.
+    mutable buf: [u8; 32];
+    check(|w|::encode_igmpv2(@mutable buf[..], |w|::IGMPV2_REPORT, mdns_v4) == 8);
+    let dec_r: |w|::IgmpMessage = |w|::decode_igmp(@buf[0..8]);
+    check(dec_r.status == |w|::OK && dec_r.msg_type == |w|::IGMPV2_REPORT && dec_r.group == mdns_v4 && dec_r.checksum_valid);
+
+    // 1-bit corruption fails checksum!
+    buf[7] = buf[7] ^ 1u8;
+    check(|w|::decode_igmp(@buf[0..8]).status == |w|::INVALID);
+
+    // IGMPv3 Report encode/decode round-trip.
+    check(|w|::encode_igmpv3_report(@mutable buf[..], |w|::REC_CHANGE_TO_EXCLUDE, mdns_v4) == 16);
+    let dec_v3: |w|::IgmpMessage = |w|::decode_igmp(@buf[0..16]);
+    check(dec_v3.status == |w|::OK && dec_v3.is_v3 && dec_v3.msg_type == |w|::IGMPV3_REPORT);
+
+    // MLDv1 Report encode/decode with ICMPv6 pseudo-header checksum.
+    let src6: [u8; 16] = [
+        0xfeu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8
+    ];
+    let dst6: [u8; 16] = mdns_v6.octets;
+    check(|w|::encode_mldv1(@mutable buf[..], |w|::MLDV1_REPORT, mdns_v6, @src6, @dst6) == 24);
+    let dec_mld: |w|::MldMessage = |w|::decode_mld(@buf[0..24], @src6, @dst6);
+    check(dec_mld.status == |w|::OK && dec_mld.msg_type == |w|::MLDV1_REPORT && dec_mld.checksum_valid && dec_mld.group.octets[15] == 0xfbu8);
+
+    // RFC 3376 / RFC 3810 floating-point Max Resp Code decoding.
+    check(|w|::decode_igmp_max_resp_ms(100u8) == 10000);
+    check(|w|::decode_igmp_max_resp_ms(0x80u8) == 12800); // (0|16)<<3 = 128 tenths = 12800ms
+    check(|w|::decode_mld_max_resp_ms(5000u16) == 5000);
+    check(|w|::decode_mld_max_resp_ms(0x8000u16) == 32768);
+}
+
+machine test_igmp_and_mld_membership_lifecycle()
+    satisfies MulticastTests::run
+{
+    mutable host: |grp|::HostState;
+    mutable table: [|grp|::GroupEntry; 16];
+    let g4: u32 = 0xeff00001u32; // 239.240.0.1
+    let g6: |ip|::IP = |ip|::IP {
+        version: 6,
+        octets: [
+            0xffu8, 0x05u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8, 0x02u8
+        ]
+    };
+
+    // 1. Join IPv4 group -> immediate unsolicited IGMP Report, ref_count=1.
+    let j1: |grp|::Action = |grp|::join_ipv4(@mutable host, @mutable table[..], g4, 500, 1000);
+    check(j1.kind == |grp|::ACT_IGMP_REPORT && j1.group_v4 == g4 && host.active_groups == 1);
+    // Repeated join increments ref_count without duplicate report.
+    let j2: |grp|::Action = |grp|::join_ipv4(@mutable host, @mutable table[..], g4, 500, 1010);
+    check(j2.kind == |grp|::ACT_NONE && host.active_groups == 1);
+
+    // Peer report suppresses our pending unsolicited repeat and clears last_reporter!
+    let peer_rep: |w|::IgmpMessage = |w|::IgmpMessage {
+        status: |w|::OK,
+        msg_type: |w|::IGMPV2_REPORT,
+        group: g4,
+        checksum_valid: true,
+        ..
+    };
+    check(|grp|::on_igmp_message(@mutable host, @mutable table[..], peer_rep, 0, 1100));
+    check(host.reports_suppressed == 1);
+    // Poll at 2000 emits nothing because peer report suppressed us!
+    check(|grp|::poll(@mutable host, @mutable table[..], 2000).kind == |grp|::ACT_NONE);
+
+    // General Query (group = 0) schedules report at now + jitter (2300ms); poll at 2300 emits Report and restores last_reporter!
+    let gen_q: |w|::IgmpMessage = |w|::IgmpMessage {
+        status: |w|::OK,
+        msg_type: |w|::IGMP_QUERY,
+        max_resp_ms: 10000,
+        group: 0u32,
+        checksum_valid: true,
+        ..
+    };
+    check(|grp|::on_igmp_message(@mutable host, @mutable table[..], gen_q, 300, 2000));
+    let due_rep: |grp|::Action = |grp|::poll(@mutable host, @mutable table[..], 2300);
+    check(due_rep.kind == |grp|::ACT_IGMP_REPORT && due_rep.group_v4 == g4);
+
+    // First leave decrements ref_count (no Leave); second leave emits IGMPv2 Leave!
+    check(|grp|::leave_ipv4(@mutable host, @mutable table[..], g4, 2400).kind == |grp|::ACT_NONE);
+    let lv: |grp|::Action = |grp|::leave_ipv4(@mutable host, @mutable table[..], g4, 2410);
+    check(lv.kind == |grp|::ACT_IGMP_LEAVE && lv.group_v4 == g4 && host.active_groups == 0 && host.leaves_sent == 1);
+
+    // 2. IPv6 MLD Join -> Group-Specific Query -> Report -> Done.
+    let j6: |grp|::Action = |grp|::join_ipv6(@mutable host, @mutable table[..], g6, 400, 3000);
+    check(j6.kind == |grp|::ACT_MLD_REPORT && host.active_groups == 1);
+    let r6: |grp|::Action = |grp|::poll(@mutable host, @mutable table[..], 3400);
+    check(r6.kind == |grp|::ACT_MLD_REPORT);
+    let mld_q: |w|::MldMessage = |w|::MldMessage {
+        status: |w|::OK,
+        msg_type: |w|::MLD_QUERY,
+        max_resp_ms: 5000,
+        group: g6,
+        checksum_valid: true,
+        ..
+    };
+    check(|grp|::on_mld_message(@mutable host, @mutable table[..], mld_q, 250, 4000));
+    check(|grp|::poll(@mutable host, @mutable table[..], 4250).kind == |grp|::ACT_MLD_REPORT);
+    let d6: |grp|::Action = |grp|::leave_ipv6(@mutable host, @mutable table[..], g6, 4300);
+    check(d6.kind == |grp|::ACT_MLD_DONE && host.active_groups == 0);
+}

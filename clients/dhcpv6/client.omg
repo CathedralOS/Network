@@ -1,0 +1,362 @@
+// Pure, formally verified RFC 8415 DHCPv6 stateful SARR client (`reaches none`).
+// Drives SOLICIT -> ADVERTISE -> REQUEST -> REPLY -> BOUND -> RENEW -> REBIND -> RELEASE
+// with explicit monotonic millisecond time, caller-supplied XIDs and DUID-LL,
+// strict lifetime checks (`preferred <= valid`), and fail-closed refusal of
+// mismatched XID, client DUID, server DUID, or non-zero StatusCode.
+use wire.omg as w;
+use {network_internet}/address.omg as ip;
+
+public const PHASE_IDLE: u8 = 0;
+public const PHASE_SOLICITING: u8 = 1;
+public const PHASE_REQUESTING: u8 = 2;
+public const PHASE_BOUND: u8 = 3;
+public const PHASE_RENEWING: u8 = 4;
+public const PHASE_REBINDING: u8 = 5;
+public const PHASE_RELEASING: u8 = 6;
+public const PHASE_FAILED: u8 = 7;
+
+public const EV_NONE: u8 = 0;
+public const EV_ACCEPTED: u8 = 1;
+public const EV_IGNORED: u8 = 2;
+public const EV_REJECTED: u8 = 3;
+public const EV_CLOCK: u8 = 4;
+
+public const RETRY_MS: u64 = 1000;
+public const MAX_RETRIES: u8 = 6;
+
+public data Lease [copy] {
+    # 1 active: bool8;
+    # 2 address: |ip|::IP;
+    # 3 server_id: |w|::Duid;
+    # 4 acquired_ms: u64;
+    # 5 t1_deadline: u64;
+    # 6 t2_deadline: u64;
+    # 7 preferred_deadline: u64;
+    # 8 valid_deadline: u64;
+    # 9 dns_count: u64;
+    # 10 dns_servers: [|ip|::IP; 4];
+}
+
+public data Client [copy] {
+    # 1 phase: u8;
+    # 2 now: u64;
+    # 3 client_id: |w|::Duid;
+    # 4 iaid: u32;
+    # 5 xid: u32;
+    # 6 tx_start_ms: u64;
+    # 7 next_deadline: u64;
+    # 8 send_ready: bool8;
+    # 9 retries: u8;
+    # 10 offer_server: |w|::Duid;
+    # 11 offer_address: |ip|::IP;
+    # 12 offer_preferred: u32;
+    # 13 offer_valid: u32;
+    # 14 lease: Lease;
+}
+
+public data OutPacket {
+    # 1 size: u64;
+    # 2 msg_type: u8;
+    # 3 bytes: [u8; 512];
+}
+
+public machine init(
+    mac: @[u8; 6],
+    iaid: u32
+) -> Client
+    reaches none
+{
+    Client {
+        phase: PHASE_IDLE,
+        client_id: |w|::duid_ll(mac),
+        iaid: iaid,
+        ..
+    }
+}
+
+// Begin 4-message SARR acquisition with caller-supplied 24-bit XID and current time.
+public machine start_solicit(
+    c: @mutable Client,
+    xid: u32,
+    now_ms: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = c.phase == PHASE_IDLE && now_ms >= c.now;
+    match ok {
+        true -> {
+            c.now = now_ms;
+            c.xid = xid & 0xffffffu32;
+            c.tx_start_ms = now_ms;
+            c.retries = 0;
+            c.send_ready = true;
+            c.next_deadline = now_ms;
+            c.phase = PHASE_SOLICITING;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Initiate explicit RFC 8415 RELEASE of a bound lease.
+public machine start_release(
+    c: @mutable Client,
+    xid: u32,
+    now_ms: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = (c.phase == PHASE_BOUND || c.phase == PHASE_RENEWING || c.phase == PHASE_REBINDING) && c.lease.active && now_ms >= c.now;
+    match ok {
+        true -> {
+            c.now = now_ms;
+            c.xid = xid & 0xffffffu32;
+            c.tx_start_ms = now_ms;
+            c.retries = 0;
+            c.send_ready = true;
+            c.next_deadline = now_ms;
+            c.phase = PHASE_RELEASING;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Advance timers and emit the next DHCPv6 UDP payload when due (`OutPacket.size == 0` if idle).
+public machine poll(
+    c: @mutable Client,
+    now_ms: u64
+) -> OutPacket
+    ensures result.size <= 512
+    reaches none
+{
+    let clock_ok: bool8 = now_ms >= c.now;
+    match clock_ok {
+        true -> {
+            c.now = now_ms;
+            advance_timers(c, now_ms);
+        },
+        false -> {}
+    };
+    let should_send: bool8 = clock_ok && (c.phase == PHASE_SOLICITING || c.phase == PHASE_REQUESTING || c.phase == PHASE_RENEWING || c.phase == PHASE_REBINDING
+        || c.phase == PHASE_RELEASING) && (c.send_ready || (c.next_deadline != 0 && now_ms >= c.next_deadline));
+    transition !should_send {
+        true -> OutPacket { .. },
+        false -> emit_next(c, now_ms)
+    }
+
+    machine advance_timers(
+        c: @mutable Client,
+        now_ms: u64
+    ) {
+        // Handle lease expiration, T1 (Renew), and T2 (Rebind) transitions.
+        match c.lease.active && now_ms >= c.lease.valid_deadline {
+            true -> {
+                c.lease.active = false;
+                c.phase = PHASE_IDLE;
+                c.send_ready = false;
+                c.next_deadline = 0;
+            },
+            false ->
+                match {
+                    c.phase == PHASE_BOUND && now_ms >= c.lease.t1_deadline -> {
+                        c.phase = PHASE_RENEWING;
+                        c.tx_start_ms = now_ms;
+                        c.retries = 0;
+                        c.send_ready = true;
+                        c.next_deadline = now_ms;
+                    },
+                    c.phase == PHASE_RENEWING && now_ms >= c.lease.t2_deadline -> {
+                        c.phase = PHASE_REBINDING;
+                        c.tx_start_ms = now_ms;
+                        c.retries = 0;
+                        c.send_ready = true;
+                        c.next_deadline = now_ms;
+                    },
+                    _ -> {}
+                }
+        };
+    }
+
+    machine emit_next(
+        c: @mutable Client,
+        now_ms: u64
+    ) -> OutPacket
+        ensures result.size <= 512
+    {
+        mutable out: OutPacket;
+        let exhausted: bool8 = !c.send_ready && c.retries >= MAX_RETRIES;
+        let out_size: u64 = match exhausted {
+            true -> {
+                c.phase = match c.phase == PHASE_RELEASING {
+                    true -> PHASE_IDLE,
+                    false -> PHASE_FAILED
+                };
+                c.lease.active = match c.phase == PHASE_IDLE {
+                    true -> false,
+                    false -> c.lease.active
+                };
+                c.next_deadline = 0;
+                0
+            },
+            false -> {
+                let mtype: u8 = match {
+                    c.phase == PHASE_SOLICITING -> |w|::MSG_SOLICIT,
+                    c.phase == PHASE_REQUESTING -> |w|::MSG_REQUEST,
+                    c.phase == PHASE_RENEWING -> |w|::MSG_RENEW,
+                    c.phase == PHASE_REBINDING -> |w|::MSG_REBIND,
+                    _ -> |w|::MSG_RELEASE
+                };
+                let inc_sid: bool8 = mtype == |w|::MSG_REQUEST || mtype == |w|::MSG_RENEW || mtype == |w|::MSG_RELEASE;
+                let sid: |w|::Duid = match mtype == |w|::MSG_REQUEST {
+                    true -> c.offer_server,
+                    false -> c.lease.server_id
+                };
+                let inc_addr: bool8 = mtype != |w|::MSG_SOLICIT;
+                let addr: |ip|::IP = match mtype == |w|::MSG_REQUEST {
+                    true -> c.offer_address,
+                    false -> c.lease.address
+                };
+                let pref: u32 = match mtype == |w|::MSG_REQUEST {
+                    true -> c.offer_preferred,
+                    false -> 0u32
+                };
+                let val: u32 = match mtype == |w|::MSG_REQUEST {
+                    true -> c.offer_valid,
+                    false -> 0u32
+                };
+                let elapsed_raw: u64 = (now_ms -| c.tx_start_ms) / 10;
+                let elapsed_cs: u16 = match elapsed_raw > 65535 {
+                    true -> 65535u16,
+                    false -> elapsed_raw as u16
+                };
+                let inc_oro: bool8 = mtype != |w|::MSG_RELEASE;
+                let sz: u64 = |w|::encode_client_message(
+                    @mutable out.bytes[..],
+                    mtype,
+                    c.xid,
+                    c.client_id,
+                    inc_sid,
+                    sid,
+                    c.iaid,
+                    inc_addr,
+                    addr,
+                    pref,
+                    val,
+                    elapsed_cs,
+                    inc_oro
+                );
+                out.msg_type = mtype;
+                c.send_ready = false;
+                c.retries = c.retries +| 1;
+                let shift: u64 = match c.retries > 5u8 {
+                    true -> 5,
+                    false -> c.retries as u64
+                };
+                c.next_deadline = now_ms +| (RETRY_MS <<% shift);
+                sz
+            }
+        };
+        out.size = out_size;
+        move out
+    }
+}
+
+// Feed an incoming DHCPv6 server UDP message (ADVERTISE or REPLY).
+public machine input(
+    c: @mutable Client,
+    bytes: @[u8],
+    now_ms: u64
+) -> u8
+    reaches none
+{
+    let clock_ok: bool8 = now_ms >= c.now;
+    let decoded: |w|::DecodedMessage = match clock_ok {
+        true -> |w|::decode(bytes),
+        false -> |w|::DecodedMessage { status: |w|::INVALID, .. }
+    };
+    let cid_matches: bool8 = decoded.status == |w|::OK && decoded.xid == c.xid && decoded.has_client_id && |w|::duid_equal(decoded.client_id, c.client_id)
+        && decoded.has_server_id;
+    let status_bad: bool8 = decoded.has_status_code && decoded.status_code != 0u16;
+    let lifetimes_ok: bool8 = decoded.has_ia_na && decoded.iaid == c.iaid && decoded.has_iaaddr && |ip|::unicast(decoded.address) && decoded.valid_sec > 0u32
+        && decoded.preferred_sec <= decoded.valid_sec;
+    let ev: u8 = match {
+        !clock_ok -> EV_CLOCK,
+        decoded.status != |w|::OK -> EV_REJECTED,
+        !cid_matches -> EV_IGNORED,
+        status_bad -> EV_REJECTED,
+        c.phase == PHASE_SOLICITING && decoded.msg_type == |w|::MSG_ADVERTISE ->
+            match lifetimes_ok {
+                true -> {
+                    c.now = now_ms;
+                    c.offer_server = decoded.server_id;
+                    c.offer_address = decoded.address;
+                    c.offer_preferred = decoded.preferred_sec;
+                    c.offer_valid = decoded.valid_sec;
+                    c.phase = PHASE_REQUESTING;
+                    c.tx_start_ms = now_ms;
+                    c.retries = 0;
+                    c.send_ready = true;
+                    c.next_deadline = now_ms;
+                    EV_ACCEPTED
+                },
+                false -> EV_REJECTED
+            },
+        (c.phase == PHASE_REQUESTING || c.phase == PHASE_RENEWING || c.phase == PHASE_REBINDING) && decoded.msg_type == |w|::MSG_REPLY -> {
+            let server_ok: bool8 = match {
+                c.phase == PHASE_REQUESTING -> |w|::duid_equal(decoded.server_id, c.offer_server),
+                c.phase == PHASE_RENEWING -> |w|::duid_equal(decoded.server_id, c.lease.server_id),
+                _ -> true
+            };
+            match server_ok && lifetimes_ok {
+                true -> {
+                    c.now = now_ms;
+                    let valid_ms: u64 = (decoded.valid_sec as u64) *| 1000;
+                    let pref_ms: u64 = (decoded.preferred_sec as u64) *| 1000;
+                    let t1_sec_eff: u64 = match decoded.t1_sec > 0u32 && decoded.t1_sec < decoded.valid_sec {
+                        true -> decoded.t1_sec as u64,
+                        false -> (decoded.preferred_sec as u64) / 2
+                    };
+                    let t2_sec_eff: u64 = match decoded.t2_sec > 0u32 && decoded.t2_sec >= (t1_sec_eff as u32) && decoded.t2_sec <= decoded.valid_sec {
+                        true -> decoded.t2_sec as u64,
+                        false -> ((decoded.preferred_sec as u64) *| 4) / 5
+                    };
+                    c.lease = Lease {
+                        active: true,
+                        address: decoded.address,
+                        server_id: decoded.server_id,
+                        acquired_ms: now_ms,
+                        t1_deadline: now_ms +| (t1_sec_eff *| 1000),
+                        t2_deadline: now_ms +| (t2_sec_eff *| 1000),
+                        preferred_deadline: now_ms +| pref_ms,
+                        valid_deadline: now_ms +| valid_ms,
+                        dns_count: decoded.dns_count,
+                        dns_servers: decoded.dns_servers
+                    };
+                    c.phase = PHASE_BOUND;
+                    c.retries = 0;
+                    c.send_ready = false;
+                    c.next_deadline = c.lease.t1_deadline;
+                    EV_ACCEPTED
+                },
+                false -> EV_REJECTED
+            }
+        },
+        c.phase == PHASE_RELEASING && decoded.msg_type == |w|::MSG_REPLY -> {
+            let server_ok: bool8 = |w|::duid_equal(decoded.server_id, c.lease.server_id);
+            match server_ok {
+                true -> {
+                    c.now = now_ms;
+                    c.lease = Lease { .. };
+                    c.phase = PHASE_IDLE;
+                    c.send_ready = false;
+                    c.next_deadline = 0;
+                    EV_ACCEPTED
+                },
+                false -> EV_IGNORED
+            }
+        },
+        _ -> EV_IGNORED
+    };
+    ev
+}

@@ -6,7 +6,7 @@ PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations 
            analysis/dissector analysis/dns analysis/git analysis/http analysis/joins analysis/ntp analysis/packet \
            analysis/query analysis/quic analysis/resp analysis/statistics analysis/streams analysis/stun \
            analysis/tcp \
-           clients/alt_svc clients/cache clients/cookies clients/cors clients/dhcp clients/dns \
+           clients/alt_svc clients/cache clients/cookies clients/cors clients/dhcp clients/dhcpv6 clients/dns \
            clients/eventsource clients/hsts clients/http clients/http/http2 clients/mqtt clients/ntp clients/racing clients/stun \
            clients/websocket/http2 \
            core/internet \
@@ -15,7 +15,7 @@ PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations 
            protocols/ndp protocols/ntp protocols/quic protocols/resp protocols/sse protocols/stun \
            protocols/tcp protocols/tls protocols/tunnel protocols/turn protocols/udp protocols/url \
            protocols/websocket \
-           stack/configuration stack/endpoints/tcp stack/endpoints/tcp_window stack/neighbor \
+           stack/configuration stack/endpoints/tcp stack/endpoints/tcp_window stack/multicast stack/neighbor \
            stack/pmtu stack/quic stack/reassembly stack/routing stack/simulation/link \
            stack/simulation/topology stack/sockets stack/transport \
            tools/inspect
