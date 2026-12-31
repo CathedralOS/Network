@@ -1,0 +1,265 @@
+use transport.omg as qtr;
+use {network_quic}/wire.omg as qwire;
+use {network_quic}/protection.omg as qprot;
+public trait TransportTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    ensures ok
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_quic_v1_v2_wire_and_varint_roundtrip()
+    satisfies TransportTests::run
+{
+    mutable buf: [u8; 128];
+    // Varint boundary round-trips: 1, 2, 4, 8 byte encodings.
+    let w1: u64 = |qtr|::encode_varint(63, @mutable buf[..], 0);
+    let r1: |qwire|::Integer = |qwire|::number(@buf[..], 0);
+    check(w1 == 1 && r1.width == 1 && r1.value == 63);
+
+    let w2: u64 = |qtr|::encode_varint(64, @mutable buf[..], 0);
+    let r2: |qwire|::Integer = |qwire|::number(@buf[..], 0);
+    check(w2 == 2 && r2.width == 2 && r2.value == 64);
+
+    let w4: u64 = |qtr|::encode_varint(16384, @mutable buf[..], 0);
+    let r4: |qwire|::Integer = |qwire|::number(@buf[..], 0);
+    check(w4 == 4 && r4.width == 4 && r4.value == 16384);
+
+    let max_vi: u64 = 0x3fffffffffffffffu64;
+    let w8: u64 = |qtr|::encode_varint(max_vi, @mutable buf[..], 0);
+    let r8: |qwire|::Integer = |qwire|::number(@buf[..], 0);
+    check(w8 == 8 && r8.width == 8 && r8.value == max_vi);
+
+    // Out-of-range varint refused.
+    check(|qtr|::encode_varint(0x4000000000000000u64, @mutable buf[..], 0) == 0);
+
+    // QUIC v1 Initial long header round-trip with protocols/quic/wire::read.
+    let dcid: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+    let scid: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd];
+    let tok: [u8; 0] = [];
+    mutable pkt_v1: [u8; 64];
+    let h1: u64 = |qtr|::encode_long_header(|qwire|::VERSION1, |qwire|::INITIAL, @dcid[..], @scid[..], @tok[..], 24, @mutable pkt_v1[..]);
+    check(h1 > 0 && h1 + 24 <= pkt_v1.length);
+    let p1: |qwire|::Packet = |qwire|::read(@pkt_v1[0..(h1 + 24)], h1 + 24);
+    check(p1.status == |qwire|::Status::Complete && p1.version == |qwire|::VERSION1 && p1.kind == |qwire|::INITIAL && p1.destination == 8 && p1.source == 4
+        && p1.prefix == h1);
+
+    // QUIC v2 (RFC 9369) Handshake long header round-trip (distinct type bits).
+    mutable pkt_v2: [u8; 64];
+    let h2: u64 = |qtr|::encode_long_header(|qwire|::VERSION2, |qwire|::HANDSHAKE, @dcid[..], @scid[..], @tok[..], 20, @mutable pkt_v2[..]);
+    check(h2 > 0 && h2 + 20 <= pkt_v2.length);
+    let p2: |qwire|::Packet = |qwire|::read(@pkt_v2[0..(h2 + 20)], h2 + 20);
+    check(p2.status == |qwire|::Status::Complete && p2.version == |qwire|::VERSION2 && p2.kind == |qwire|::HANDSHAKE);
+
+    // 1-RTT short header round-trip with protocols/quic/protection::read_short_header.
+    mutable pkt_sh: [u8; 40];
+    let sh_len: u64 = |qtr|::encode_short_header(@dcid[..], true, 0x1234, 2, @mutable pkt_sh[..]);
+    check(sh_len == 1 + 8 + 2);
+    let sh: |qprot|::ShortHeader = |qprot|::read_short_header(@pkt_sh[..], 8);
+    check(sh.valid && sh.pn_offset == 9 && sh.sample_offset == 13);
+
+    // RFC 9000 Appendix A.3 packet number reconstruction across 1-byte wrap.
+    mutable conn: |qtr|::Connection = |qtr|::init(|qtr|::ROLE_CLIENT, |qwire|::VERSION1, 65536, 2048, 100);
+    conn.spaces[|qtr|::SPACE_APPLICATION].has_recv = true;
+    conn.spaces[|qtr|::SPACE_APPLICATION].largest_recv_pn = 250;
+    let recon: u64 = |qtr|::reconstruct_packet_number(@conn, |qtr|::SPACE_APPLICATION, 5, 1);
+    check(recon == 261);
+}
+
+machine test_rfc9002_loss_recovery_rtt_pto_and_cc()
+    satisfies TransportTests::run
+{
+    mutable conn: |qtr|::Connection = |qtr|::init(|qtr|::ROLE_CLIENT, |qwire|::VERSION1, 65536, 2048, 1000);
+    check(conn.cwnd == 12000 && conn.bytes_in_flight == 0);
+
+    // Send 6 in-flight Application packets (PN 0..5, 1200 B each -> 7200 B in flight).
+    let s0: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable conn, |qtr|::SPACE_APPLICATION, 1200, true, true, 1000);
+    let s1: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable conn, |qtr|::SPACE_APPLICATION, 1200, true, true, 1025);
+    let s2: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable conn, |qtr|::SPACE_APPLICATION, 1200, true, true, 1028);
+    let s3: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable conn, |qtr|::SPACE_APPLICATION, 1200, true, true, 1030);
+    let s4: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable conn, |qtr|::SPACE_APPLICATION, 1200, true, true, 1040);
+    let s5: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable conn, |qtr|::SPACE_APPLICATION, 1200, true, true, 1050);
+    check(s0.ok && s0.packet_number == 0 && s5.ok && s5.packet_number == 5 && conn.bytes_in_flight == 7200);
+
+    // Clock rollback must fail closed.
+    let rb: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable conn, |qtr|::SPACE_APPLICATION, 1200, true, true, 1049);
+    check(!rb.ok && rb.error_code == |qtr|::ERR_CLOCK_ROLLBACK);
+
+    // Peer ACKs PN 3 at t=1090 (RTT = 60 ms, loss_delay = 9/8 * 60 = 67 ms).
+    // PN 0 (0 + 3 <= 3) is immediately packet-threshold lost; PN 1 (1025+67=1092) and PN 2 (1028+67=1095) survive!
+    let ack1: |qtr|::AckOutcome = |qtr|::on_ack_received(@mutable conn, |qtr|::SPACE_APPLICATION, 3, 3, 0, 0, 1090);
+    check(ack1.ok && ack1.newly_acked_packets == 1 && ack1.newly_acked_bytes == 1200);
+    check(ack1.newly_lost_packets == 1 && ack1.newly_lost_bytes == 1200);
+    // RTT sample for PN 3: 1090 - 1030 = 60 ms.
+    check(conn.has_rtt && conn.min_rtt_ms == 60 && conn.smoothed_rtt_ms == 60 && conn.rttvar_ms == 30);
+    // Remaining in-flight: PN 1, 2, 4, 5 = 4800 B; cwnd grew by 1200 -> 13200 then halved to 6600 on loss!
+    check(conn.bytes_in_flight == 4800 && conn.cwnd == 6600 && conn.ssthresh == 6600);
+
+    // Advance time past loss_delay (9/8 * 60 = 67 ms): at t=1096, PN 1 (sent 1025, +67=1092 <= 1096)
+    // and PN 2 (sent 1028, +67=1095 <= 1096) expire via time-threshold loss!
+    let to1: |qtr|::TimeoutOutcome = |qtr|::on_loss_detection_timeout(@mutable conn, 1096);
+    check(to1.kind == |qtr|::TIMEOUT_LOSS_DECLARED && to1.lost_packets == 2 && to1.lost_bytes == 2400);
+    check(conn.bytes_in_flight == 2400);
+
+    // No further time-threshold losses (PN 4, 5 are > largest_acked 3): next timeout fires PTO probe!
+    let pto_before: u64 = |qtr|::pto_duration_ms(@conn);
+    let to2: |qtr|::TimeoutOutcome = |qtr|::on_loss_detection_timeout(@mutable conn, 1400);
+    check(to2.kind == |qtr|::TIMEOUT_PROBE_APPLICATION && to2.pto_count == 1);
+    let pto_after: u64 = |qtr|::pto_duration_ms(@conn);
+    check(pto_before < 1000000 && pto_after == pto_before * 2);
+
+    // ACK PN 4..5 resets pto_count to 0 and clears bytes_in_flight to 0.
+    let ack2: |qtr|::AckOutcome = |qtr|::on_ack_received(@mutable conn, |qtr|::SPACE_APPLICATION, 4, 5, 0, 0, 1420);
+    check(ack2.ok && ack2.newly_acked_packets == 2 && conn.bytes_in_flight == 0 && conn.pto_count == 0);
+
+    // ECN-CE increase triggers congestion reduction.
+    let cwnd_pre_ecn: u64 = conn.cwnd;
+    let s6: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable conn, |qtr|::SPACE_APPLICATION, 1200, true, true, 1500);
+    check(s6.ok);
+    let ack_ecn: |qtr|::AckOutcome = |qtr|::on_ack_received(@mutable conn, |qtr|::SPACE_APPLICATION, 6, 6, 0, 1, 1550);
+    check(ack_ecn.ok && conn.cwnd < cwnd_pre_ecn);
+
+    // Initial space discard conserves bytes_in_flight and refuses further Initial sends.
+    let si: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable conn, |qtr|::SPACE_INITIAL, 1200, true, true, 1560);
+    check(si.ok && conn.bytes_in_flight == 1200);
+    |qtr|::discard_space(@mutable conn, |qtr|::SPACE_INITIAL);
+    check(conn.bytes_in_flight == 0);
+    let si2: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable conn, |qtr|::SPACE_INITIAL, 1200, true, true, 1570);
+    check(!si2.ok && si2.error_code == |qtr|::ERR_SPACE_DISCARDED);
+}
+
+machine test_quic_streams_ooo_reassembly_and_flow_control()
+    satisfies TransportTests::run
+{
+    mutable client: |qtr|::Connection = |qtr|::init(|qtr|::ROLE_CLIENT, |qwire|::VERSION1, 4096, 1024, 100);
+    mutable server: |qtr|::Connection = |qtr|::init(|qtr|::ROLE_SERVER, |qwire|::VERSION1, 4096, 1024, 100);
+
+    // Client opens bidi stream 0; cannot open server-initiated stream 1.
+    check(|qtr|::open_stream(@mutable client, 0, 16) == |qtr|::ERR_NONE);
+    check(|qtr|::open_stream(@mutable client, 1, 16) == |qtr|::ERR_STREAM_STATE);
+
+    // Client send flow control: 12 bytes OK, 5 more exceeds 16-byte stream window!
+    check(|qtr|::stream_consume_send_credit(@mutable client, 0, 12, false) == |qtr|::ERR_NONE);
+    check(|qtr|::stream_consume_send_credit(@mutable client, 0, 5, false) == |qtr|::ERR_FLOW_CONTROL);
+
+    // Peer sends MAX_STREAM_DATA(stream=0, max=64) -> credit increases monotonically; smaller MAX_STREAM_DATA ignored.
+    mutable ctrl_pkt: [u8; 64];
+    let w_msd: u64 = |qtr|::encode_max_stream_data_frame(0, 64, @mutable ctrl_pkt[..], 0);
+    check(w_msd > 0);
+    let p_msd: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable client, |qtr|::SPACE_APPLICATION, 0, @ctrl_pkt[0..w_msd], 110);
+    check(p_msd.ok && p_msd.frames_processed == 1);
+    check(|qtr|::stream_consume_send_credit(@mutable client, 0, 5, true) == |qtr|::ERR_NONE);
+
+    // Server receives out-of-order STREAM frames on stream 0: second half ("world!" + FIN) arrives BEFORE first half ("Hello ").
+    mutable f2_pkt: [u8; 64];
+    let part2: [u8; 6] = [119, 111, 114, 108, 100, 33]; // "world!"
+    let w_f2: u64 = |qtr|::encode_stream_frame(0, 6, true, @part2[..], @mutable f2_pkt[..], 0);
+    check(w_f2 > 0);
+    let r_f2: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable server, |qtr|::SPACE_APPLICATION, 1, @f2_pkt[0..w_f2], 120);
+    check(r_f2.ok);
+
+    // Before gap closes, contiguous read returns 0 bytes and fin == false.
+    mutable out: [u8; 32];
+    let rd0: |qtr|::ReadResult = |qtr|::read_stream(@server, 0, 0, @mutable out[..]);
+    check(rd0.ok && rd0.bytes_read == 0 && !rd0.fin);
+
+    // First half ("Hello ") arrives -> contiguous delivery advances to 12 bytes with FIN!
+    mutable f1_pkt: [u8; 64];
+    let part1: [u8; 6] = [72, 101, 108, 108, 111, 32]; // "Hello "
+    let w_f1: u64 = |qtr|::encode_stream_frame(0, 0, false, @part1[..], @mutable f1_pkt[..], 0);
+    let r_f1: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable server, |qtr|::SPACE_APPLICATION, 2, @f1_pkt[0..w_f1], 130);
+    check(r_f1.ok);
+
+    let rd1: |qtr|::ReadResult = |qtr|::read_stream(@server, 0, 0, @mutable out[..]);
+    check(rd1.ok && rd1.bytes_read == 12 && rd1.fin);
+    check(out[0] == 72 && out[5] == 32 && out[6] == 119 && out[11] == 33);
+
+    // RFC 9000 §4.5 Final-size violation: data beyond FIN=12 must fail closed with ERR_FINAL_SIZE!
+    mutable bad_fin: [u8; 64];
+    let extra: [u8; 2] = [65, 66];
+    let w_bf: u64 = |qtr|::encode_stream_frame(0, 12, true, @extra[..], @mutable bad_fin[..], 0);
+    let r_bf: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable server, |qtr|::SPACE_APPLICATION, 3, @bad_fin[0..w_bf], 140);
+    check(!r_bf.ok && r_bf.error_code == |qtr|::ERR_FINAL_SIZE && server.closed);
+
+    // STREAM frame in SPACE_INITIAL must fail closed with ERR_PROTOCOL_VIOLATION.
+    mutable s_init: |qtr|::Connection = |qtr|::init(|qtr|::ROLE_SERVER, |qwire|::VERSION1, 4096, 1024, 100);
+    let r_bad_sp: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable s_init, |qtr|::SPACE_INITIAL, 0, @f1_pkt[0..w_f1], 110);
+    check(!r_bad_sp.ok && r_bad_sp.error_code == |qtr|::ERR_PROTOCOL_VIOLATION);
+
+    // Peer sending on a locally-initiated unidirectional stream (server uni = 3) must fail closed (ERR_STREAM_STATE).
+    mutable s_uni: |qtr|::Connection = |qtr|::init(|qtr|::ROLE_SERVER, |qwire|::VERSION1, 4096, 1024, 100);
+    mutable uni_pkt: [u8; 64];
+    let w_uni: u64 = |qtr|::encode_stream_frame(3, 0, false, @part1[..], @mutable uni_pkt[..], 0);
+    let r_uni: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable s_uni, |qtr|::SPACE_APPLICATION, 0, @uni_pkt[0..w_uni], 110);
+    check(!r_uni.ok && r_uni.error_code == |qtr|::ERR_STREAM_STATE);
+}
+
+machine test_quic_connection_migration_and_anti_amplification()
+    satisfies TransportTests::run
+{
+    // Server enforces RFC 9000 §8.1 3x anti-amplification before path validation.
+    mutable server: |qtr|::Connection = |qtr|::init(|qtr|::ROLE_SERVER, |qwire|::VERSION1, 65536, 2048, 200);
+    check(!server.active_path.validated);
+    let blocked0: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable server, |qtr|::SPACE_INITIAL, 1200, true, true, 200);
+    check(!blocked0.ok && blocked0.error_code == |qtr|::ERR_AMPLIFICATION_BLOCKED);
+
+    // Receive 500-byte datagram -> server budget = 1500 B.
+    |qtr|::on_datagram_received(@mutable server, 1, 500);
+    let ok1: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable server, |qtr|::SPACE_INITIAL, 1200, true, true, 205);
+    check(ok1.ok);
+    // 1200 sent, only 300 remaining -> sending 400 B must be refused!
+    let blocked1: |qtr|::SendResult = |qtr|::on_packet_sent(@mutable server, |qtr|::SPACE_INITIAL, 400, true, true, 210);
+    check(!blocked1.ok && blocked1.error_code == |qtr|::ERR_AMPLIFICATION_BLOCKED);
+
+    // Client initiates connection migration to path 2 with 8-byte challenge token.
+    mutable client: |qtr|::Connection = |qtr|::init(|qtr|::ROLE_CLIENT, |qwire|::VERSION1, 65536, 2048, 200);
+    let chal: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    check(|qtr|::start_path_migration(@mutable client, 2, @chal));
+    check(client.has_pending_path && !client.pending_path.validated);
+    client.pto_count = 3;
+
+    // Encode PATH_CHALLENGE, deliver to server -> server queues exact PATH_RESPONSE.
+    mutable chal_pkt: [u8; 32];
+    let wc: u64 = |qtr|::encode_path_frame(0x1au8, @chal, @mutable chal_pkt[..], 0);
+    check(wc == 9);
+    let sc: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable server, |qtr|::SPACE_APPLICATION, 0, @chal_pkt[0..wc], 220);
+    check(sc.ok && server.active_path.response_pending);
+
+    // Forged PATH_RESPONSE with flipped byte must NOT validate client's pending path!
+    mutable bad_tok: [u8; 8] = chal;
+    bad_tok[7] = 0x99;
+    mutable bad_resp: [u8; 32];
+    let wbr: u64 = |qtr|::encode_path_frame(0x1bu8, @bad_tok, @mutable bad_resp[..], 0);
+    let c_bad: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable client, |qtr|::SPACE_APPLICATION, 0, @bad_resp[0..wbr], 230);
+    check(c_bad.ok && !c_bad.path_validated_now && client.has_pending_path && client.active_path.path_id == 1);
+
+    // Exact PATH_RESPONSE echoed by server promotes path 2, validates it, and resets pto_count!
+    mutable good_resp: [u8; 32];
+    let wgr: u64 = |qtr|::encode_path_frame(0x1bu8, @server.active_path.response_token, @mutable good_resp[..], 0);
+    let c_good: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable client, |qtr|::SPACE_APPLICATION, 1, @good_resp[0..wgr], 240);
+    check(c_good.ok && c_good.path_validated_now && !client.has_pending_path && client.active_path.path_id == 2 && client.active_path.validated
+        && client.pto_count == 0);
+
+    // HANDSHAKE_DONE confirms client handshake, but is refused on server!
+    let hd_frame: [u8; 1] = [0x1eu8];
+    let c_hd: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable client, |qtr|::SPACE_APPLICATION, 2, @hd_frame[..], 250);
+    check(c_hd.ok && c_hd.handshake_done_now && client.handshake_confirmed);
+    let s_hd: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable server, |qtr|::SPACE_APPLICATION, 1, @hd_frame[..], 250);
+    check(!s_hd.ok && s_hd.error_code == |qtr|::ERR_PROTOCOL_VIOLATION);
+}

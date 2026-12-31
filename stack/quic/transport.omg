@@ -1,0 +1,2157 @@
+// Pure, formally verified RFC 9000 + RFC 9002 QUIC v1/v2 transport state machine.
+// Zero host I/O, zero allocations, explicit monotonic milliseconds, bounded storage.
+// Covers:
+//   - Three packet number spaces (Initial, Handshake, Application) with RFC 9000 §A.3 PN decoding
+//   - RFC 9002 RTT estimator, packet-threshold (3) & time-threshold (9/8 RTT) loss detection, PTO backoff
+//   - RFC 9002 §7 NewReno congestion control with ECN-CE reaction and bytes_in_flight conservation
+//   - Bidirectional & unidirectional streams with out-of-order reassembly, FIN/final-size checking,
+//     and connection + per-stream MAX_DATA / MAX_STREAM_DATA flow control
+//   - RFC 9000 §8-9 connection migration (PATH_CHALLENGE / PATH_RESPONSE) and 3x anti-amplification
+//   - QUIC v1 (RFC 9000) and QUIC v2 (RFC 9369) wire framing round-tripping with protocols/quic
+use {network_quic}/wire.omg as qwire;
+use {network_quic}/frames.omg as qframes;
+use {network_quic}/protection.omg as qprot;
+use {omega}/language/core/collections/slice.omg;
+
+public const SPACE_INITIAL: u64 = 0;
+public const SPACE_HANDSHAKE: u64 = 1;
+public const SPACE_APPLICATION: u64 = 2;
+public const SPACE_COUNT: u64 = 3;
+
+public const ROLE_CLIENT: u8 = 0;
+public const ROLE_SERVER: u8 = 1;
+
+public const MAX_SENT_PACKETS: u64 = 64;
+public const MAX_STREAMS: u64 = 8;
+public const STREAM_BUF_CAP: u64 = 2048;
+public const STREAM_BITMAP_BYTES: u64 = 256; // 2048 bits
+
+public const INITIAL_RTT_MS: u64 = 333;
+public const GRANULARITY_MS: u64 = 1;
+public const DEFAULT_MAX_ACK_DELAY_MS: u64 = 25;
+public const PACKET_THRESHOLD: u64 = 3;
+public const MAX_PTO_SHIFT: u64 = 10;
+public const DEFAULT_MAX_DATAGRAM: u64 = 1200;
+public const INITIAL_CWND_PACKETS: u64 = 10;
+public const MIN_CWND_PACKETS: u64 = 2;
+
+public const ERR_NONE: u64 = 0x00;
+public const ERR_INTERNAL: u64 = 0x01;
+public const ERR_FLOW_CONTROL: u64 = 0x03;
+public const ERR_STREAM_LIMIT: u64 = 0x04;
+public const ERR_STREAM_STATE: u64 = 0x05;
+public const ERR_FINAL_SIZE: u64 = 0x06;
+public const ERR_FRAME_ENCODING: u64 = 0x07;
+public const ERR_PROTOCOL_VIOLATION: u64 = 0x0a;
+public const ERR_CLOCK_ROLLBACK: u64 = 0x100;
+public const ERR_AMPLIFICATION_BLOCKED: u64 = 0x101;
+public const ERR_CONGESTION_BLOCKED: u64 = 0x102;
+public const ERR_SPACE_DISCARDED: u64 = 0x103;
+public const ERR_DUPLICATE_PN: u64 = 0x104;
+
+public const TIMEOUT_NONE: u8 = 0;
+public const TIMEOUT_LOSS_DECLARED: u8 = 1;
+public const TIMEOUT_PROBE_INITIAL: u8 = 2;
+public const TIMEOUT_PROBE_HANDSHAKE: u8 = 3;
+public const TIMEOUT_PROBE_APPLICATION: u8 = 4;
+
+public data PacketSpace [copy] {
+    # 1 discarded: bool8;
+    # 2 next_pn: u64;
+    # 3 has_acked: bool8;
+    # 4 largest_acked: u64;
+    # 5 has_recv: bool8;
+    # 6 largest_recv_pn: u64;
+    # 7 ack_needed: bool8;
+    # 8 ecn_ce_count: u64;
+}
+
+public data SentPacket [copy] {
+    # 1 active: bool8;
+    # 2 space: u64;
+    # 3 pn: u64;
+    # 4 sent_ms: u64;
+    # 5 sent_bytes: u64;
+    # 6 ack_eliciting: bool8;
+    # 7 in_flight: bool8;
+}
+
+public data StreamState [copy] {
+    # 1 open: bool8;
+    # 2 stream_id: u64;
+    # 3 send_offset: u64;
+    # 4 send_max_data: u64;
+    # 5 send_fin: bool8;
+    # 6 recv_highest: u64;
+    # 7 recv_delivered: u64;
+    # 8 recv_max_data: u64;
+    # 9 recv_has_fin: bool8;
+    # 10 recv_final_size: u64;
+    # 11 peer_reset: bool8;
+    # 12 reset_error: u64;
+    # 13 recv_buf: [u8; 2048];
+    # 14 recv_mask: [u8; 256];
+}
+
+public data PathState [copy] {
+    # 1 path_id: u64;
+    # 2 validated: bool8;
+    # 3 bytes_received: u64;
+    # 4 bytes_sent: u64;
+    # 5 challenge_pending: bool8;
+    # 6 challenge_token: [u8; 8];
+    # 7 response_pending: bool8;
+    # 8 response_token: [u8; 8];
+}
+
+public data Connection [copy] {
+    # 1 role: u8;
+    # 2 version: u32;
+    # 3 closed: bool8;
+    # 4 close_error: u64;
+    # 5 handshake_confirmed: bool8;
+    # 6 last_now_ms: u64;
+    # 7 spaces: [PacketSpace; 3];
+    # 8 sent: [SentPacket; 64];
+    # 9 bytes_in_flight: u64;
+    # 10 has_rtt: bool8;
+    # 11 min_rtt_ms: u64;
+    # 12 latest_rtt_ms: u64;
+    # 13 smoothed_rtt_ms: u64;
+    # 14 rttvar_ms: u64;
+    # 15 max_ack_delay_ms: u64;
+    # 16 pto_count: u64;
+    # 17 max_datagram_size: u64;
+    # 18 cwnd: u64;
+    # 19 ssthresh: u64;
+    # 20 recovery_start_ms: u64;
+    # 21 lost_packets: u64;
+    # 22 acked_packets: u64;
+    # 23 peer_max_data: u64;
+    # 24 peer_data_sent: u64;
+    # 25 local_max_data: u64;
+    # 26 local_data_recv: u64;
+    # 27 default_stream_window: u64;
+    # 28 active_path: PathState;
+    # 29 pending_path: PathState;
+    # 30 has_pending_path: bool8;
+    # 31 streams: [StreamState; 8];
+}
+
+public data SendResult [copy] {
+    # 1 ok: bool8;
+    # 2 error_code: u64;
+    # 3 packet_number: u64;
+}
+
+public data AckOutcome [copy] {
+    # 1 ok: bool8;
+    # 2 error_code: u64;
+    # 3 newly_acked_packets: u64;
+    # 4 newly_acked_bytes: u64;
+    # 5 newly_lost_packets: u64;
+    # 6 newly_lost_bytes: u64;
+}
+
+public data TimeoutOutcome [copy] {
+    # 1 kind: u8;
+    # 2 lost_packets: u64;
+    # 3 lost_bytes: u64;
+    # 4 pto_count: u64;
+}
+
+public data ProcessOutcome [copy] {
+    # 1 ok: bool8;
+    # 2 error_code: u64;
+    # 3 frames_processed: u64;
+    # 4 newly_lost_packets: u64;
+    # 5 path_validated_now: bool8;
+    # 6 handshake_done_now: bool8;
+    # 7 peer_closed_now: bool8;
+}
+
+public data ReadResult [copy] {
+    # 1 ok: bool8;
+    # 2 bytes_read: u64;
+    # 3 fin: bool8;
+}
+
+// =========================================================================
+// RFC 9000 §16 Variable-Length Integer & Wire Frame Encoders
+// =========================================================================
+
+// Encode `value` (<= 2^62 - 1) in minimal QUIC variable-length integer form.
+// Returns encoded byte width (1, 2, 4, or 8), or 0 if out of range or `dst` too small.
+public machine encode_varint(
+    value: u64,
+    dst: @mutable [u8],
+    offset: u64
+) -> u64
+    ensures result == 0 || (offset <= dst.length && result <= dst.length - offset && (result == 1 || result == 2 || result == 4 || result == 8))
+    reaches none
+{
+    transition {
+        offset > dst.length -> 0,
+        value > 0x3fffffffffffffffu64 -> 0,
+        value < 64u64 -> write_1(value, dst, offset),
+        value < 16384u64 -> write_2(value, dst, offset),
+        value < 1073741824u64 -> write_4(value, dst, offset),
+        _ -> write_8(value, dst, offset)
+    }
+
+    machine write_1(
+        val: u64,
+        out: @mutable [u8],
+        at: u64
+    ) -> u64
+        requires at <= out.length && val < 64u64
+        ensures result == 0 || (at <= out.length && result == 1 && 1 <= out.length - at)
+    {
+        let written: u64 = match out.length - at < 1 {
+            true -> 0,
+            false -> {
+                out[at] = val as u8;
+                1
+            }
+        };
+        written
+    }
+
+    machine write_2(
+        val: u64,
+        out: @mutable [u8],
+        at: u64
+    ) -> u64
+        requires at <= out.length && val < 16384u64
+        ensures result == 0 || (at <= out.length && result == 2 && 2 <= out.length - at)
+    {
+        let written: u64 = match out.length - at < 2 {
+            true -> 0,
+            false -> {
+                out[at] = (0x40u64 | ((val >> 8u64) & 0x3fu64)) as u8;
+                out[at + 1] = (val & 0xffu64) as u8;
+                2
+            }
+        };
+        written
+    }
+
+    machine write_4(
+        val: u64,
+        out: @mutable [u8],
+        at: u64
+    ) -> u64
+        requires at <= out.length && val < 1073741824u64
+        ensures result == 0 || (at <= out.length && result == 4 && 4 <= out.length - at)
+    {
+        let written: u64 = match out.length - at < 4 {
+            true -> 0,
+            false -> {
+                out[at] = (0x80u64 | ((val >> 24u64) & 0x3fu64)) as u8;
+                out[at + 1] = ((val >> 16u64) & 0xffu64) as u8;
+                out[at + 2] = ((val >> 8u64) & 0xffu64) as u8;
+                out[at + 3] = (val & 0xffu64) as u8;
+                4
+            }
+        };
+        written
+    }
+
+    machine write_8(
+        val: u64,
+        out: @mutable [u8],
+        at: u64
+    ) -> u64
+        requires at <= out.length && val <= 0x3fffffffffffffffu64
+        ensures result == 0 || (at <= out.length && result == 8 && 8 <= out.length - at)
+    {
+        let written: u64 = match out.length - at < 8 {
+            true -> 0,
+            false -> {
+                out[at] = (0xc0u64 | ((val >> 56u64) & 0x3fu64)) as u8;
+                out[at + 1] = ((val >> 48u64) & 0xffu64) as u8;
+                out[at + 2] = ((val >> 40u64) & 0xffu64) as u8;
+                out[at + 3] = ((val >> 32u64) & 0xffu64) as u8;
+                out[at + 4] = ((val >> 24u64) & 0xffu64) as u8;
+                out[at + 5] = ((val >> 16u64) & 0xffu64) as u8;
+                out[at + 6] = ((val >> 8u64) & 0xffu64) as u8;
+                out[at + 7] = (val & 0xffu64) as u8;
+                8
+            }
+        };
+        written
+    }
+}
+
+// Encode a QUIC v1 (RFC 9000 §17.2) or QUIC v2 (RFC 9369 §3.1) long header clear prefix.
+// Returns total header bytes written (up to `pn_offset`), or 0 on invalid arguments / short buffer.
+public machine encode_long_header(
+    version: u32,
+    kind: u8,
+    dcid: @[u8],
+    scid: @[u8],
+    token: @[u8],
+    payload_len: u64,
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let is_v1: bool8 = version == |qwire|::VERSION1;
+    let is_v2: bool8 = version == |qwire|::VERSION2;
+    let type_bits: u8 = match {
+        is_v1 && kind == |qwire|::INITIAL -> 0u8,
+        is_v1 && kind == |qwire|::EARLY -> 1u8,
+        is_v1 && kind == |qwire|::HANDSHAKE -> 2u8,
+        is_v2 && kind == |qwire|::INITIAL -> 1u8,
+        is_v2 && kind == |qwire|::EARLY -> 2u8,
+        is_v2 && kind == |qwire|::HANDSHAKE -> 3u8,
+        _ -> 255u8
+    };
+    transition {
+        type_bits == 255u8 -> 0,
+        dcid.length > 20 || scid.length > 20 -> 0,
+        token.length > 0 && kind != |qwire|::INITIAL -> 0,
+        dst.length < 7 + dcid.length + scid.length -> 0,
+        _ -> emit(version, kind, type_bits, dcid, scid, token, payload_len, dst)
+    }
+
+    machine emit(
+        ver: u32,
+        pkt_kind: u8,
+        tbits: u8,
+        d_id: @[u8],
+        s_id: @[u8],
+        tok: @[u8],
+        plen: u64,
+        out: @mutable [u8]
+    ) -> u64
+        requires d_id.length <= 20 && s_id.length <= 20 && out.length >= 7 + d_id.length + s_id.length
+        ensures result <= out.length
+    {
+        // Header form = 1, Fixed bit = 1, Type = tbits, PN len bits = 0 (1-byte PN before protection).
+        out[0] = (0xc0u8) | ((tbits & 0x03u8) << 4u8);
+        out[1] = ((ver >> 24u32) & 0xffu32) as u8;
+        out[2] = ((ver >> 16u32) & 0xffu32) as u8;
+        out[3] = ((ver >> 8u32) & 0xffu32) as u8;
+        out[4] = (ver & 0xffu32) as u8;
+        out[5] = d_id.length as u8;
+        let dc_ok: bool8 = d_id.length == 0 || |slice|::copy_range::<u8>(d_id, out, 0, 6, d_id.length);
+        let scid_pos: u64 = 6 + d_id.length;
+        out[scid_pos] = s_id.length as u8;
+        let sc_ok: bool8 = s_id.length == 0 || |slice|::copy_range::<u8>(s_id, out, 0, scid_pos + 1, s_id.length);
+        let after_ids: u64 = scid_pos + 1 + s_id.length;
+        let after_tok: u64 = match pkt_kind == |qwire|::INITIAL {
+            true -> write_token(tok, out, after_ids),
+            false -> after_ids
+        };
+        let written: u64 = match !dc_ok || !sc_ok || (pkt_kind == |qwire|::INITIAL && after_tok == 0) {
+            true -> 0,
+            false -> {
+                let lw: u64 = encode_varint(plen, out, after_tok);
+                match lw == 0 {
+                    true -> 0,
+                    false -> after_tok + lw
+                }
+            }
+        };
+        written
+    }
+
+    machine write_token(
+        tok: @[u8],
+        out: @mutable [u8],
+        at: u64
+    ) -> u64
+        requires at <= out.length
+        ensures result <= out.length
+    {
+        let tw: u64 = encode_varint(tok.length, out, at);
+        transition tw == 0 {
+            true -> 0,
+            false -> copy_tok(tok, out, at + tw)
+        }
+    }
+
+    machine copy_tok(
+        tok: @[u8],
+        out: @mutable [u8],
+        at: u64
+    ) -> u64
+        requires at <= out.length
+        ensures result <= out.length
+    {
+        let written: u64 = match tok.length > out.length - at {
+            true -> 0,
+            false -> {
+                let copied: bool8 = tok.length == 0 || |slice|::copy_range::<u8>(tok, out, 0, at, tok.length);
+                match copied {
+                    true -> at + tok.length,
+                    false -> 0
+                }
+            }
+        };
+        written
+    }
+}
+
+// Encode a QUIC 1-RTT short header `[0x40 | key_phase | pn_len_bits, dcid, pn_bytes]` (RFC 9000 §17.3).
+public machine encode_short_header(
+    dcid: @[u8],
+    key_phase: bool8,
+    pn: u64,
+    pn_length: u64,
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    transition {
+        dcid.length > 20 || pn_length < 1 || pn_length > 4 -> 0,
+        dst.length < 1 + dcid.length + pn_length -> 0,
+        _ -> emit_short(dcid, key_phase, pn, pn_length, dst)
+    }
+
+    machine emit_short(
+        d_id: @[u8],
+        kp: bool8,
+        pkt_num: u64,
+        pn_len: u64,
+        out: @mutable [u8]
+    ) -> u64
+        requires d_id.length <= 20 && pn_len >= 1 && pn_len <= 4 && out.length >= 1 + d_id.length + pn_len
+        ensures result == 1 + d_id.length + pn_len && result <= out.length
+    {
+        let kp_bit: u8 = match kp {
+            true -> 0x04u8,
+            false -> 0x00u8
+        };
+        out[0] = 0x40u8 | kp_bit | ((pn_len - 1) as u8);
+        match d_id.length > 0 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(d_id, out, 0, 1, d_id.length);
+            },
+            false -> {}
+        };
+        let pn_pos: u64 = 1 + d_id.length;
+        match {
+            pn_len == 1 -> {
+                out[pn_pos] = (pkt_num & 0xffu64) as u8;
+            },
+            pn_len == 2 -> {
+                out[pn_pos] = ((pkt_num >> 8u64) & 0xffu64) as u8;
+                out[pn_pos + 1] = (pkt_num & 0xffu64) as u8;
+            },
+            pn_len == 3 -> {
+                out[pn_pos] = ((pkt_num >> 16u64) & 0xffu64) as u8;
+                out[pn_pos + 1] = ((pkt_num >> 8u64) & 0xffu64) as u8;
+                out[pn_pos + 2] = (pkt_num & 0xffu64) as u8;
+            },
+            _ -> {
+                out[pn_pos] = ((pkt_num >> 24u64) & 0xffu64) as u8;
+                out[pn_pos + 1] = ((pkt_num >> 16u64) & 0xffu64) as u8;
+                out[pn_pos + 2] = ((pkt_num >> 8u64) & 0xffu64) as u8;
+                out[pn_pos + 3] = (pkt_num & 0xffu64) as u8;
+            }
+        };
+        pn_pos + pn_len
+    }
+}
+
+// Encode a QUIC STREAM frame (with OFF + LEN + optional FIN flags).
+public machine encode_stream_frame(
+    stream_id: u64,
+    stream_offset: u64,
+    fin: bool8,
+    data: @[u8],
+    dst: @mutable [u8],
+    at: u64
+) -> u64
+    ensures result == 0 || (at <= dst.length && result <= dst.length - at)
+    reaches none
+{
+    transition at >= dst.length {
+        true -> 0,
+        false -> emit_sf(stream_id, stream_offset, fin, data, dst, at)
+    }
+
+    machine emit_sf(
+        sid: u64,
+        soff: u64,
+        is_fin: bool8,
+        payload: @[u8],
+        out: @mutable [u8],
+        start: u64
+    ) -> u64
+        requires start < out.length
+        ensures result == 0 || (start <= out.length && result <= out.length - start)
+    {
+        // Always set OFF (0x04) and LEN (0x02) for clean framing; FIN = 0x01.
+        let fin_bit: u8 = match is_fin {
+            true -> 0x01u8,
+            false -> 0x00u8
+        };
+        out[start] = 0x0eu8 | fin_bit;
+        let w_sid: u64 = encode_varint(sid, out, start + 1);
+        transition w_sid == 0 {
+            true -> 0,
+            false -> step_off(soff, payload, out, start, start + 1 + w_sid)
+        }
+    }
+
+    machine step_off(
+        soff: u64,
+        payload: @[u8],
+        out: @mutable [u8],
+        start: u64,
+        pos: u64
+    ) -> u64
+        requires start <= pos && pos <= out.length
+        ensures result == 0 || (start <= out.length && result <= out.length - start)
+    {
+        let w_off: u64 = encode_varint(soff, out, pos);
+        transition w_off == 0 {
+            true -> 0,
+            false -> step_len(payload, out, start, pos + w_off)
+        }
+    }
+
+    machine step_len(
+        payload: @[u8],
+        out: @mutable [u8],
+        start: u64,
+        pos: u64
+    ) -> u64
+        requires start <= pos && pos <= out.length
+        ensures result == 0 || (start <= out.length && result <= out.length - start)
+    {
+        let w_len: u64 = encode_varint(payload.length, out, pos);
+        transition w_len == 0 {
+            true -> 0,
+            false -> step_copy(payload, out, start, pos + w_len)
+        }
+    }
+
+    machine step_copy(
+        payload: @[u8],
+        out: @mutable [u8],
+        start: u64,
+        pos: u64
+    ) -> u64
+        requires start <= pos && pos <= out.length
+        ensures result == 0 || (start <= out.length && result <= out.length - start)
+    {
+        let written: u64 = match payload.length > out.length - pos {
+            true -> 0,
+            false -> {
+                let copied: bool8 = payload.length == 0 || |slice|::copy_range::<u8>(payload, out, 0, pos, payload.length);
+                match copied {
+                    true -> (pos - start) + payload.length,
+                    false -> 0
+                }
+            }
+        };
+        written
+    }
+}
+
+// Encode a single-range QUIC ACK frame (RFC 9000 §19.3).
+public machine encode_ack_frame(
+    largest_acked: u64,
+    ack_delay: u64,
+    first_ack_range: u64,
+    dst: @mutable [u8],
+    at: u64
+) -> u64
+    ensures result == 0 || (at <= dst.length && result <= dst.length - at)
+    reaches none
+{
+    transition at >= dst.length || first_ack_range > largest_acked {
+        true -> 0,
+        false -> step_la(largest_acked, ack_delay, first_ack_range, dst, at)
+    }
+
+    machine step_la(
+        la: u64,
+        delay: u64,
+        first_rng: u64,
+        out: @mutable [u8],
+        start: u64
+    ) -> u64
+        requires start < out.length
+        ensures result == 0 || (start <= out.length && result <= out.length - start)
+    {
+        out[start] = 0x02u8;
+        let w1: u64 = encode_varint(la, out, start + 1);
+        transition w1 == 0 {
+            true -> 0,
+            false -> step_delay(delay, first_rng, out, start, start + 1 + w1)
+        }
+    }
+
+    machine step_delay(
+        delay: u64,
+        first_rng: u64,
+        out: @mutable [u8],
+        start: u64,
+        pos: u64
+    ) -> u64
+        requires start <= pos && pos <= out.length
+        ensures result == 0 || (start <= out.length && result <= out.length - start)
+    {
+        let w2: u64 = encode_varint(delay, out, pos);
+        transition w2 == 0 {
+            true -> 0,
+            false -> step_cnt(first_rng, out, start, pos + w2)
+        }
+    }
+
+    machine step_cnt(
+        first_rng: u64,
+        out: @mutable [u8],
+        start: u64,
+        pos: u64
+    ) -> u64
+        requires start <= pos && pos <= out.length
+        ensures result == 0 || (start <= out.length && result <= out.length - start)
+    {
+        let w3: u64 = encode_varint(0, out, pos); // ack_range_count = 0
+        let written: u64 = match w3 == 0 {
+            true -> 0,
+            false -> {
+                let p4: u64 = pos + w3;
+                let w4: u64 = encode_varint(first_rng, out, p4);
+                match w4 == 0 {
+                    true -> 0,
+                    false -> (p4 - start) + w4
+                }
+            }
+        };
+        written
+    }
+}
+
+// Encode MAX_DATA (0x10) frame.
+public machine encode_max_data_frame(
+    max_data: u64,
+    dst: @mutable [u8],
+    at: u64
+) -> u64
+    ensures result == 0 || (at <= dst.length && result <= dst.length - at)
+    reaches none
+{
+    let written: u64 = match at >= dst.length {
+        true -> 0,
+        false -> {
+            dst[at] = 0x10u8;
+            let w: u64 = encode_varint(max_data, dst, at + 1);
+            match w == 0 {
+                true -> 0,
+                false -> 1 + w
+            }
+        }
+    };
+    written
+}
+
+// Encode MAX_STREAM_DATA (0x11) frame.
+public machine encode_max_stream_data_frame(
+    stream_id: u64,
+    max_stream_data: u64,
+    dst: @mutable [u8],
+    at: u64
+) -> u64
+    ensures result == 0 || (at <= dst.length && result <= dst.length - at)
+    reaches none
+{
+    transition at >= dst.length {
+        true -> 0,
+        false -> step_sid(stream_id, max_stream_data, dst, at)
+    }
+
+    machine step_sid(
+        sid: u64,
+        limit: u64,
+        out: @mutable [u8],
+        start: u64
+    ) -> u64
+        requires start < out.length
+        ensures result == 0 || (start <= out.length && result <= out.length - start)
+    {
+        out[start] = 0x11u8;
+        let w1: u64 = encode_varint(sid, out, start + 1);
+        let written: u64 = match w1 == 0 {
+            true -> 0,
+            false -> {
+                let p2: u64 = start + 1 + w1;
+                let w2: u64 = encode_varint(limit, out, p2);
+                match w2 == 0 {
+                    true -> 0,
+                    false -> 1 + w1 + w2
+                }
+            }
+        };
+        written
+    }
+}
+
+// Encode PATH_CHALLENGE (0x1a) or PATH_RESPONSE (0x1b) frame (1 + 8 = 9 bytes).
+public machine encode_path_frame(
+    frame_type: u8,
+    token: @[u8; 8],
+    dst: @mutable [u8],
+    at: u64
+) -> u64
+    ensures result == 0 || (result == 9 && at <= dst.length && 9 <= dst.length - at)
+    reaches none
+{
+    let written: u64 = match {
+        frame_type != 0x1au8 && frame_type != 0x1bu8 -> 0,
+        at > dst.length -> 0,
+        dst.length - at < 9 -> 0,
+        _ -> {
+            dst[at] = frame_type;
+            _ = |slice|::copy_range::<u8>(@token[..], dst, 0, at + 1, 8);
+            9
+        }
+    };
+    written
+}
+
+// =========================================================================
+// Connection Lifecycle, Anti-Amplification & Packet Number Spaces
+// =========================================================================
+
+public machine init(
+    role: u8,
+    version: u32,
+    initial_max_data: u64,
+    initial_stream_window: u64,
+    now_ms: u64
+) -> Connection
+    reaches none
+{
+    mutable conn: Connection;
+    conn.role = role;
+    conn.version = version;
+    conn.last_now_ms = now_ms;
+    conn.smoothed_rtt_ms = INITIAL_RTT_MS;
+    conn.rttvar_ms = INITIAL_RTT_MS / 2;
+    conn.min_rtt_ms = INITIAL_RTT_MS;
+    conn.latest_rtt_ms = INITIAL_RTT_MS;
+    conn.max_ack_delay_ms = DEFAULT_MAX_ACK_DELAY_MS;
+    conn.max_datagram_size = DEFAULT_MAX_DATAGRAM;
+    conn.cwnd = INITIAL_CWND_PACKETS * DEFAULT_MAX_DATAGRAM;
+    conn.ssthresh = 0x3fffffffffffffffu64;
+    conn.peer_max_data = initial_max_data;
+    conn.local_max_data = initial_max_data;
+    conn.default_stream_window = match initial_stream_window <= STREAM_BUF_CAP {
+        true -> initial_stream_window,
+        false -> STREAM_BUF_CAP
+    };
+    conn.active_path.path_id = 1;
+    // Client's initial path is locally validated; server must enforce 3x anti-amplification
+    // until peer address validation completes (RFC 9000 §8.1).
+    conn.active_path.validated = role == ROLE_CLIENT;
+    conn
+}
+
+// Reconstruct full 62-bit QUIC packet number for `space` per RFC 9000 Appendix A.3.
+public machine reconstruct_packet_number(
+    conn: @Connection,
+    space: u64,
+    truncated_pn: u64,
+    pn_length: u64
+) -> u64
+    requires space < SPACE_COUNT && pn_length >= 1 && pn_length <= 4
+    ensures result <= |qprot|::MAX_PACKET_NUMBER
+    reaches none
+{
+    let largest: u64 = match conn.spaces[space].largest_recv_pn <= |qprot|::MAX_PACKET_NUMBER {
+        true -> conn.spaces[space].largest_recv_pn,
+        false -> |qprot|::MAX_PACKET_NUMBER
+    };
+    |qprot|::decode_packet_number(largest, conn.spaces[space].has_recv, truncated_pn, pn_length)
+}
+
+// Record incoming UDP datagram bytes on the active or pending path for RFC 9000 §8.1
+// anti-amplification accounting.
+public machine on_datagram_received(
+    conn: @mutable Connection,
+    path_id: u64,
+    datagram_bytes: u64
+)
+    reaches none
+{
+    match {
+        path_id == conn.active_path.path_id -> {
+            conn.active_path.bytes_received = conn.active_path.bytes_received +| datagram_bytes;
+        },
+        conn.has_pending_path && path_id == conn.pending_path.path_id -> {
+            conn.pending_path.bytes_received = conn.pending_path.bytes_received +| datagram_bytes;
+        },
+        _ -> {}
+    };
+}
+
+// Check RFC 9000 §8.1 anti-amplification budget on the currently transmitting path.
+public machine amplification_allows(
+    conn: @Connection,
+    send_bytes: u64
+) -> bool8
+    reaches none
+{
+    let path: PathState = match conn.has_pending_path {
+        true -> conn.pending_path,
+        false -> conn.active_path
+    };
+    let limit: u64 = path.bytes_received *| 3;
+    path.validated || (path.bytes_sent <= limit && send_bytes <= limit - path.bytes_sent)
+}
+
+// Check whether congestion control and anti-amplification both permit sending `send_bytes`.
+public machine can_send(
+    conn: @Connection,
+    send_bytes: u64
+) -> bool8
+    reaches none
+{
+    let cwnd_ok: bool8 = conn.bytes_in_flight <= conn.cwnd && send_bytes <= conn.cwnd - conn.bytes_in_flight;
+    !conn.closed && cwnd_ok && amplification_allows(conn, send_bytes)
+}
+
+// Discard an encryption level's packet number space (Initial or Handshake, RFC 9002 §6.2.2).
+// Reclaims all in-flight packets in `space` while conserving `bytes_in_flight`.
+public machine discard_space(
+    conn: @mutable Connection,
+    space: u64
+)
+    requires space < SPACE_COUNT
+    reaches none
+{
+    conn.spaces[space].discarded = true;
+    conn.spaces[space].ack_needed = false;
+    reclaim(conn, space, 0);
+
+    machine reclaim(
+        c: @mutable Connection,
+        sp: u64,
+        slot_index: u64
+    )
+        requires slot_index <= MAX_SENT_PACKETS
+        terminates by MAX_SENT_PACKETS - slot_index
+    {
+        match slot_index < MAX_SENT_PACKETS {
+            true -> {
+                match c.sent[slot_index].active && c.sent[slot_index].space == sp {
+                    true -> {
+                        let sb: u64 = c.sent[slot_index].sent_bytes;
+                        let inflight: bool8 = c.sent[slot_index].in_flight;
+                        c.sent[slot_index].active = false;
+                        c.sent[slot_index].in_flight = false;
+                        match inflight {
+                            true -> {
+                                c.bytes_in_flight = c.bytes_in_flight -| sb;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition slot_index >= MAX_SENT_PACKETS {
+            true -> {},
+            false -> reclaim(c, sp, slot_index + 1)
+        }
+    }
+}
+
+// =========================================================================
+// RFC 9002 Sent Packet Tracking, RTT Estimation, Loss Detection & CC
+// =========================================================================
+
+// Record an outgoing QUIC packet in `space`. Enforces monotonic time, space liveness,
+// RFC 9000 §8.1 anti-amplification, and RFC 9002 §7 congestion window for in-flight packets.
+public machine on_packet_sent(
+    conn: @mutable Connection,
+    space: u64,
+    sent_bytes: u64,
+    ack_eliciting: bool8,
+    in_flight: bool8,
+    now_ms: u64
+) -> SendResult
+    requires space < SPACE_COUNT
+    reaches none
+{
+    let amp_ok: bool8 = amplification_allows(conn, sent_bytes);
+    transition {
+        conn.closed -> SendResult {
+                ok: false,
+                error_code: ERR_PROTOCOL_VIOLATION,
+                packet_number: 0
+            },
+        now_ms < conn.last_now_ms -> SendResult { ok: false, error_code: ERR_CLOCK_ROLLBACK, packet_number: 0 },
+        conn.spaces[space].discarded -> SendResult { ok: false, error_code: ERR_SPACE_DISCARDED, packet_number: 0 },
+        !amp_ok -> SendResult {
+                ok: false,
+                error_code: ERR_AMPLIFICATION_BLOCKED,
+                packet_number: 0
+            },
+        in_flight && (conn.bytes_in_flight > conn.cwnd || sent_bytes > conn.cwnd - conn.bytes_in_flight) ->
+            SendResult {
+                ok: false,
+                error_code: ERR_CONGESTION_BLOCKED,
+                packet_number: 0
+            },
+        _ -> record_send(conn, space, sent_bytes, ack_eliciting, in_flight, now_ms)
+    }
+
+    machine record_send(
+        c: @mutable Connection,
+        sp: u64,
+        sb: u64,
+        ack_el: bool8,
+        inflight: bool8,
+        ts_ms: u64
+    ) -> SendResult
+        requires sp < SPACE_COUNT
+    {
+        c.last_now_ms = ts_ms;
+        let pn: u64 = c.spaces[sp].next_pn;
+        c.spaces[sp].next_pn = pn +| 1;
+        match c.has_pending_path {
+            true -> {
+                c.pending_path.bytes_sent = c.pending_path.bytes_sent +| sb;
+            },
+            false -> {
+                c.active_path.bytes_sent = c.active_path.bytes_sent +| sb;
+            }
+        };
+        let free_slot: u64 = find_free_slot(c, 0);
+        let outcome: SendResult = match free_slot < MAX_SENT_PACKETS {
+            true -> {
+                c.sent[free_slot] = SentPacket {
+                    active: true,
+                    space: sp,
+                    pn: pn,
+                    sent_ms: ts_ms,
+                    sent_bytes: sb,
+                    ack_eliciting: ack_el,
+                    in_flight: inflight
+                };
+                match inflight {
+                    true -> {
+                        c.bytes_in_flight = c.bytes_in_flight +| sb;
+                    },
+                    false -> {}
+                };
+                SendResult { ok: true, error_code: ERR_NONE, packet_number: pn }
+            },
+            false -> SendResult {
+                    ok: false,
+                    error_code: ERR_CONGESTION_BLOCKED,
+                    packet_number: 0
+                }
+        };
+        outcome
+    }
+
+    machine find_free_slot(
+        c: @Connection,
+        slot_index: u64
+    ) -> u64
+        requires slot_index <= MAX_SENT_PACKETS
+        ensures result <= MAX_SENT_PACKETS
+        terminates by MAX_SENT_PACKETS - slot_index
+    {
+        let is_free: bool8 = match slot_index < MAX_SENT_PACKETS {
+            true -> !c.sent[slot_index].active,
+            false -> false
+        };
+        transition {
+            slot_index >= MAX_SENT_PACKETS -> MAX_SENT_PACKETS,
+            is_free -> slot_index,
+            _ -> find_free_slot(c, slot_index + 1)
+        }
+    }
+}
+
+// Compute RFC 9002 §6.1.2 time-threshold loss delay: max(9/8 * max(srtt, latest_rtt), 1 ms).
+public machine loss_delay_ms(
+    conn: @Connection
+) -> u64
+    ensures result >= GRANULARITY_MS
+    reaches none
+{
+    let base: u64 = match conn.smoothed_rtt_ms >= conn.latest_rtt_ms {
+        true -> conn.smoothed_rtt_ms,
+        false -> conn.latest_rtt_ms
+    };
+    let scaled: u64 = base +| (base / 8);
+    let clamped: u64 = match scaled >= GRANULARITY_MS {
+        true -> scaled,
+        false -> GRANULARITY_MS
+    };
+    clamped
+}
+
+// Compute RFC 9002 §6.2.1 Probe Timeout duration with bounded exponential backoff.
+public machine pto_duration_ms(
+    conn: @Connection
+) -> u64
+    ensures result >= GRANULARITY_MS
+    reaches none
+{
+    let four_var: u64 = conn.rttvar_ms *| 4;
+    let var_term: u64 = match four_var >= GRANULARITY_MS {
+        true -> four_var,
+        false -> GRANULARITY_MS
+    };
+    let base_pto: u64 = conn.smoothed_rtt_ms +| var_term +| conn.max_ack_delay_ms;
+    let shift: u64 = match conn.pto_count <= MAX_PTO_SHIFT {
+        true -> conn.pto_count,
+        false -> MAX_PTO_SHIFT
+    };
+    let factor: u64 = 1u64 << shift;
+    let shifted: u64 = base_pto *| factor;
+    let clamped: u64 = match shifted >= GRANULARITY_MS {
+        true -> shifted,
+        false -> GRANULARITY_MS
+    };
+    clamped
+}
+
+// Update RFC 9002 §5.3 RTT estimator from a fresh sample.
+machine update_rtt(
+    conn: @mutable Connection,
+    latest_rtt: u64,
+    ack_delay_ms: u64,
+    is_app_space: bool8
+)
+    reaches none
+{
+    conn.latest_rtt_ms = latest_rtt;
+    match !conn.has_rtt {
+        true -> {
+            conn.has_rtt = true;
+            conn.min_rtt_ms = latest_rtt;
+            conn.smoothed_rtt_ms = latest_rtt;
+            conn.rttvar_ms = latest_rtt / 2;
+        },
+        false -> {
+            match latest_rtt < conn.min_rtt_ms {
+                true -> {
+                    conn.min_rtt_ms = latest_rtt;
+                },
+                false -> {}
+            };
+            let capped_delay: u64 = match is_app_space && conn.handshake_confirmed {
+                true ->
+                    match ack_delay_ms <= conn.max_ack_delay_ms {
+                        true -> ack_delay_ms,
+                        false -> conn.max_ack_delay_ms
+                    },
+                false -> 0
+            };
+            let adjusted: u64 = match latest_rtt >= conn.min_rtt_ms +| capped_delay {
+                true -> latest_rtt -| capped_delay,
+                false -> latest_rtt
+            };
+            let diff: u64 = match conn.smoothed_rtt_ms >= adjusted {
+                true -> conn.smoothed_rtt_ms - adjusted,
+                false -> adjusted - conn.smoothed_rtt_ms
+            };
+            conn.rttvar_ms = ((conn.rttvar_ms *| 3) +| diff) / 4;
+            conn.smoothed_rtt_ms = ((conn.smoothed_rtt_ms *| 7) +| adjusted) / 8;
+        }
+    };
+}
+
+// RFC 9002 §7.3.2 NewReno congestion response (once per recovery epoch).
+machine on_congestion_event(
+    conn: @mutable Connection,
+    sent_time_ms: u64,
+    now_ms: u64
+)
+    reaches none
+{
+    match sent_time_ms > conn.recovery_start_ms || conn.recovery_start_ms == 0 {
+        true -> {
+            conn.recovery_start_ms = now_ms;
+            let half: u64 = conn.cwnd / 2;
+            let min_win: u64 = MIN_CWND_PACKETS *| conn.max_datagram_size;
+            let next_cwnd: u64 = match half >= min_win {
+                true -> half,
+                false -> min_win
+            };
+            conn.cwnd = next_cwnd;
+            conn.ssthresh = next_cwnd;
+        },
+        false -> {}
+    };
+}
+
+// Process a peer ACK range `[smallest_acked ..= largest_acked]` in `space` (RFC 9002 §5-7).
+// Updates RTT, releases acknowledged packets, detects packet-threshold (3) and time-threshold
+// (9/8 RTT) losses, updates NewReno cwnd, and reacts to increasing ECN-CE counts.
+public machine on_ack_received(
+    conn: @mutable Connection,
+    space: u64,
+    smallest_acked: u64,
+    largest_acked: u64,
+    ack_delay_ms: u64,
+    ecn_ce_count: u64,
+    now_ms: u64
+) -> AckOutcome
+    requires space < SPACE_COUNT
+    reaches none
+{
+    transition {
+        now_ms < conn.last_now_ms -> AckOutcome { ok: false, error_code: ERR_CLOCK_ROLLBACK, .. },
+        smallest_acked > largest_acked -> AckOutcome { ok: false, error_code: ERR_FRAME_ENCODING, .. },
+        conn.spaces[space].discarded -> AckOutcome { ok: false, error_code: ERR_SPACE_DISCARDED, .. },
+        largest_acked >= conn.spaces[space].next_pn -> AckOutcome { ok: false, error_code: ERR_PROTOCOL_VIOLATION, .. },
+        _ -> apply_ack(conn, space, smallest_acked, largest_acked, ack_delay_ms, ecn_ce_count, now_ms)
+    }
+
+    machine apply_ack(
+        c: @mutable Connection,
+        sp: u64,
+        lo_pn: u64,
+        hi_pn: u64,
+        delay_ms: u64,
+        ce_cnt: u64,
+        ts_ms: u64
+    ) -> AckOutcome
+        requires sp < SPACE_COUNT && lo_pn <= hi_pn
+    {
+        c.last_now_ms = ts_ms;
+        let is_new_largest: bool8 = !c.spaces[sp].has_acked || hi_pn > c.spaces[sp].largest_acked;
+        match is_new_largest {
+            true -> {
+                c.spaces[sp].has_acked = true;
+                c.spaces[sp].largest_acked = hi_pn;
+            },
+            false -> {}
+        };
+        mutable acked_pkts: u64 = 0;
+        mutable acked_bytes: u64 = 0;
+        mutable largest_sent_ms: u64 = 0;
+        mutable largest_was_newly_acked: bool8 = false;
+        mutable largest_ack_eliciting: bool8 = false;
+        scan_acks(
+            c,
+            sp,
+            lo_pn,
+            hi_pn,
+            0,
+            @mutable acked_pkts,
+            @mutable acked_bytes,
+            @mutable largest_sent_ms,
+            @mutable largest_was_newly_acked,
+            @mutable largest_ack_eliciting
+        );
+
+        match is_new_largest && largest_was_newly_acked && largest_ack_eliciting && ts_ms >= largest_sent_ms {
+            true -> update_rtt(c, ts_ms - largest_sent_ms, delay_ms, sp == SPACE_APPLICATION),
+            false -> {}
+        };
+
+        // Reset PTO backoff once peer acknowledges newly sent packets.
+        match acked_pkts > 0 {
+            true -> {
+                c.pto_count = 0;
+                c.acked_packets = c.acked_packets +| acked_pkts;
+                // RFC 9002 §7.3: grow cwnd outside recovery epoch.
+                match c.recovery_start_ms == 0 || largest_sent_ms > c.recovery_start_ms {
+                    true -> grow_cwnd(c, acked_bytes),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+
+        // ECN-CE increase triggers congestion response (RFC 9002 §7.1).
+        match ce_cnt > c.spaces[sp].ecn_ce_count {
+            true -> {
+                c.spaces[sp].ecn_ce_count = ce_cnt;
+                on_congestion_event(c, ts_ms, ts_ms);
+            },
+            false -> {}
+        };
+
+        // Detect lost packets in `sp` via packet-threshold (3) and time-threshold (9/8 RTT).
+        mutable lost_pkts: u64 = 0;
+        mutable lost_bytes: u64 = 0;
+        mutable latest_lost_sent_ms: u64 = 0;
+        let ldelay: u64 = loss_delay_ms(c);
+        detect_lost(c, sp, c.spaces[sp].largest_acked, ldelay, ts_ms, 0, @mutable lost_pkts, @mutable lost_bytes, @mutable latest_lost_sent_ms);
+        match lost_pkts > 0 {
+            true -> {
+                c.lost_packets = c.lost_packets +| lost_pkts;
+                on_congestion_event(c, latest_lost_sent_ms, ts_ms);
+            },
+            false -> {}
+        };
+
+        AckOutcome {
+            ok: true,
+            error_code: ERR_NONE,
+            newly_acked_packets: acked_pkts,
+            newly_acked_bytes: acked_bytes,
+            newly_lost_packets: lost_pkts,
+            newly_lost_bytes: lost_bytes
+        }
+    }
+
+    machine grow_cwnd(
+        c: @mutable Connection,
+        acked_b: u64
+    ) {
+        match c.cwnd < c.ssthresh {
+            true -> {
+                c.cwnd = c.cwnd +| acked_b;
+            },
+            false -> {
+                let denom: u64 = match c.cwnd > 0 {
+                    true -> c.cwnd,
+                    false -> 1
+                };
+                let inc: u64 = (c.max_datagram_size *| acked_b) / denom;
+                let step: u64 = match inc > 0 {
+                    true -> inc,
+                    false -> 1
+                };
+                c.cwnd = c.cwnd +| step;
+            }
+        };
+    }
+
+    machine scan_acks(
+        c: @mutable Connection,
+        sp: u64,
+        lo_pn: u64,
+        hi_pn: u64,
+        slot_index: u64,
+        acked_pkts: @mutable u64,
+        acked_bytes: @mutable u64,
+        largest_sent_ms: @mutable u64,
+        largest_newly_acked: @mutable bool8,
+        largest_ack_el: @mutable bool8
+    )
+        requires slot_index <= MAX_SENT_PACKETS
+        terminates by MAX_SENT_PACKETS - slot_index
+    {
+        match slot_index < MAX_SENT_PACKETS {
+            true -> {
+                let pkt: SentPacket = c.sent[slot_index];
+                match pkt.active && pkt.space == sp && pkt.pn >= lo_pn && pkt.pn <= hi_pn {
+                    true -> {
+                        c.sent[slot_index].active = false;
+                        c.sent[slot_index].in_flight = false;
+                        $acked_pkts = $acked_pkts +| 1;
+                        match pkt.in_flight {
+                            true -> {
+                                c.bytes_in_flight = c.bytes_in_flight -| pkt.sent_bytes;
+                                $acked_bytes = $acked_bytes +| pkt.sent_bytes;
+                            },
+                            false -> {}
+                        };
+                        match pkt.pn == hi_pn {
+                            true -> {
+                                $largest_newly_acked = true;
+                                $largest_sent_ms = pkt.sent_ms;
+                                $largest_ack_el = pkt.ack_eliciting;
+                            },
+                            false -> {
+                                match pkt.sent_ms > $largest_sent_ms {
+                                    true -> {
+                                        $largest_sent_ms = pkt.sent_ms;
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition slot_index >= MAX_SENT_PACKETS {
+            true -> {},
+            false -> scan_acks(c, sp, lo_pn, hi_pn, slot_index + 1, acked_pkts, acked_bytes, largest_sent_ms, largest_newly_acked, largest_ack_el)
+        }
+    }
+}
+
+// Shared helper to declare packet-threshold and time-threshold losses in `sp`.
+machine detect_lost(
+    c: @mutable Connection,
+    sp: u64,
+    largest_acked: u64,
+    loss_delay: u64,
+    now_ms: u64,
+    slot_index: u64,
+    lost_pkts: @mutable u64,
+    lost_bytes: @mutable u64,
+    latest_lost_ms: @mutable u64
+)
+    requires slot_index <= MAX_SENT_PACKETS
+    terminates by MAX_SENT_PACKETS - slot_index
+    reaches none
+{
+    match slot_index < MAX_SENT_PACKETS {
+        true -> {
+            let pkt: SentPacket = c.sent[slot_index];
+            let pkt_lost: bool8 = pkt.active && pkt.space == sp && pkt.pn < largest_acked && (pkt.pn +| PACKET_THRESHOLD <= largest_acked || pkt.sent_ms +| loss_delay <= now_ms);
+            match pkt_lost {
+                true -> {
+                    c.sent[slot_index].active = false;
+                    c.sent[slot_index].in_flight = false;
+                    $lost_pkts = $lost_pkts +| 1;
+                    match pkt.in_flight {
+                        true -> {
+                            c.bytes_in_flight = c.bytes_in_flight -| pkt.sent_bytes;
+                            $lost_bytes = $lost_bytes +| pkt.sent_bytes;
+                        },
+                        false -> {}
+                    };
+                    match pkt.sent_ms > $latest_lost_ms {
+                        true -> {
+                            $latest_lost_ms = pkt.sent_ms;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition slot_index >= MAX_SENT_PACKETS {
+        true -> {},
+        false -> detect_lost(c, sp, largest_acked, loss_delay, now_ms, slot_index + 1, lost_pkts, lost_bytes, latest_lost_ms)
+    }
+}
+
+// Fire loss detection timer at `now_ms` (RFC 9002 §6.2.4): declares any time-threshold losses
+// first; otherwise bumps `pto_count` and requests a probe packet in the highest-priority live space.
+public machine on_loss_detection_timeout(
+    conn: @mutable Connection,
+    now_ms: u64
+) -> TimeoutOutcome
+    reaches none
+{
+    transition conn.closed || now_ms < conn.last_now_ms {
+        true -> TimeoutOutcome { kind: TIMEOUT_NONE, .. },
+        false -> run_timeout(conn, now_ms)
+    }
+
+    machine run_timeout(
+        c: @mutable Connection,
+        ts_ms: u64
+    ) -> TimeoutOutcome {
+        c.last_now_ms = ts_ms;
+        mutable lost_pkts: u64 = 0;
+        mutable lost_bytes: u64 = 0;
+        mutable latest_lost_ms: u64 = 0;
+        let ldelay: u64 = loss_delay_ms(c);
+        check_space_loss(c, SPACE_INITIAL, ldelay, ts_ms, @mutable lost_pkts, @mutable lost_bytes, @mutable latest_lost_ms);
+        check_space_loss(c, SPACE_HANDSHAKE, ldelay, ts_ms, @mutable lost_pkts, @mutable lost_bytes, @mutable latest_lost_ms);
+        check_space_loss(c, SPACE_APPLICATION, ldelay, ts_ms, @mutable lost_pkts, @mutable lost_bytes, @mutable latest_lost_ms);
+        let outcome: TimeoutOutcome = match lost_pkts > 0 {
+            true -> {
+                c.lost_packets = c.lost_packets +| lost_pkts;
+                on_congestion_event(c, latest_lost_ms, ts_ms);
+                TimeoutOutcome {
+                    kind: TIMEOUT_LOSS_DECLARED,
+                    lost_packets: lost_pkts,
+                    lost_bytes: lost_bytes,
+                    pto_count: c.pto_count
+                }
+            },
+            false -> fire_pto(c)
+        };
+        outcome
+    }
+
+    machine check_space_loss(
+        c: @mutable Connection,
+        sp: u64,
+        ldelay: u64,
+        ts_ms: u64,
+        lost_pkts: @mutable u64,
+        lost_bytes: @mutable u64,
+        latest_lost_ms: @mutable u64
+    )
+        requires sp < SPACE_COUNT
+    {
+        match !c.spaces[sp].discarded && c.spaces[sp].has_acked {
+            true -> detect_lost(c, sp, c.spaces[sp].largest_acked, ldelay, ts_ms, 0, lost_pkts, lost_bytes, latest_lost_ms),
+            false -> {}
+        };
+    }
+
+    machine fire_pto(
+        c: @mutable Connection
+    ) -> TimeoutOutcome {
+        let has_init: bool8 = !c.spaces[SPACE_INITIAL].discarded && has_ack_eliciting(c, SPACE_INITIAL, 0);
+        let has_hs: bool8 = !c.spaces[SPACE_HANDSHAKE].discarded && has_ack_eliciting(c, SPACE_HANDSHAKE, 0);
+        let has_app: bool8 = !c.spaces[SPACE_APPLICATION].discarded && has_ack_eliciting(c, SPACE_APPLICATION, 0);
+        let probe: u8 = match {
+            has_init -> TIMEOUT_PROBE_INITIAL,
+            has_hs -> TIMEOUT_PROBE_HANDSHAKE,
+            has_app -> TIMEOUT_PROBE_APPLICATION,
+            _ -> TIMEOUT_NONE
+        };
+        match probe != TIMEOUT_NONE {
+            true -> {
+                c.pto_count = c.pto_count +| 1;
+            },
+            false -> {}
+        };
+        TimeoutOutcome {
+            kind: probe,
+            lost_packets: 0,
+            lost_bytes: 0,
+            pto_count: c.pto_count
+        }
+    }
+
+    machine has_ack_eliciting(
+        c: @Connection,
+        sp: u64,
+        slot_index: u64
+    ) -> bool8
+        requires slot_index <= MAX_SENT_PACKETS
+        terminates by MAX_SENT_PACKETS - slot_index
+    {
+        let hit: bool8 = match slot_index < MAX_SENT_PACKETS {
+            true -> c.sent[slot_index].active && c.sent[slot_index].space == sp && c.sent[slot_index].ack_eliciting,
+            false -> false
+        };
+        transition {
+            slot_index >= MAX_SENT_PACKETS -> false,
+            hit -> true,
+            _ -> has_ack_eliciting(c, sp, slot_index + 1)
+        }
+    }
+}
+
+// =========================================================================
+// RFC 9000 §2-4 Streams & Flow Control
+// =========================================================================
+
+machine stream_is_client_initiated(
+    stream_id: u64
+) -> bool8
+    reaches none
+{
+    (stream_id & 1u64) == 0
+}
+
+machine stream_is_unidirectional(
+    stream_id: u64
+) -> bool8
+    reaches none
+{
+    (stream_id & 2u64) != 0
+}
+
+machine stream_is_local(
+    role: u8,
+    stream_id: u64
+) -> bool8
+    reaches none
+{
+    let client_init: bool8 = stream_is_client_initiated(stream_id);
+    (role == ROLE_CLIENT && client_init) || (role == ROLE_SERVER && !client_init)
+}
+
+machine find_stream_slot(
+    conn: @Connection,
+    stream_id: u64,
+    slot_index: u64
+) -> u64
+    requires slot_index <= MAX_STREAMS
+    ensures result <= MAX_STREAMS
+    terminates by MAX_STREAMS - slot_index
+    reaches none
+{
+    let hit: bool8 = match slot_index < MAX_STREAMS {
+        true -> conn.streams[slot_index].open && conn.streams[slot_index].stream_id == stream_id,
+        false -> false
+    };
+    transition {
+        slot_index >= MAX_STREAMS -> MAX_STREAMS,
+        hit -> slot_index,
+        _ -> find_stream_slot(conn, stream_id, slot_index + 1)
+    }
+}
+
+machine find_free_stream_slot(
+    conn: @Connection,
+    slot_index: u64
+) -> u64
+    requires slot_index <= MAX_STREAMS
+    ensures result <= MAX_STREAMS
+    terminates by MAX_STREAMS - slot_index
+    reaches none
+{
+    let is_free: bool8 = match slot_index < MAX_STREAMS {
+        true -> !conn.streams[slot_index].open,
+        false -> false
+    };
+    transition {
+        slot_index >= MAX_STREAMS -> MAX_STREAMS,
+        is_free -> slot_index,
+        _ -> find_free_stream_slot(conn, slot_index + 1)
+    }
+}
+
+// Open a locally-initiated stream (`stream_id` must match local role initiator bit).
+public machine open_stream(
+    conn: @mutable Connection,
+    stream_id: u64,
+    peer_initial_stream_window: u64
+) -> u64
+    reaches none
+{
+    let existing: u64 = find_stream_slot(conn, stream_id, 0);
+    let local_stream: bool8 = stream_is_local(conn.role, stream_id);
+    transition {
+        conn.closed -> ERR_PROTOCOL_VIOLATION,
+        !local_stream -> ERR_STREAM_STATE,
+        existing < MAX_STREAMS -> ERR_NONE,
+        _ -> alloc_stream(conn, stream_id, peer_initial_stream_window)
+    }
+
+    machine alloc_stream(
+        c: @mutable Connection,
+        sid: u64,
+        peer_win: u64
+    ) -> u64 {
+        let slot: u64 = find_free_stream_slot(c, 0);
+        let err: u64 = match slot >= MAX_STREAMS {
+            true -> ERR_STREAM_LIMIT,
+            false -> {
+                mutable st: StreamState;
+                st.open = true;
+                st.stream_id = sid;
+                st.send_max_data = peer_win;
+                st.recv_max_data = c.default_stream_window;
+                c.streams[slot] = st;
+                ERR_NONE
+            }
+        };
+        err
+    }
+}
+
+// Reserve connection + per-stream send flow-control credit and advance `send_offset`.
+public machine stream_consume_send_credit(
+    conn: @mutable Connection,
+    stream_id: u64,
+    data_len: u64,
+    fin: bool8
+) -> u64
+    reaches none
+{
+    let slot: u64 = find_stream_slot(conn, stream_id, 0);
+    let peer_uni: bool8 = !stream_is_local(conn.role, stream_id) && stream_is_unidirectional(stream_id);
+    transition {
+        conn.closed -> ERR_PROTOCOL_VIOLATION,
+        slot >= MAX_STREAMS -> ERR_STREAM_STATE,
+        peer_uni -> ERR_STREAM_STATE,
+        _ -> commit_send(conn, slot, data_len, fin)
+    }
+
+    machine commit_send(
+        c: @mutable Connection,
+        st_slot: u64,
+        dlen: u64,
+        is_fin: bool8
+    ) -> u64
+        requires st_slot < MAX_STREAMS
+    {
+        let st_off: u64 = c.streams[st_slot].send_offset;
+        let st_max: u64 = c.streams[st_slot].send_max_data;
+        let st_fin: bool8 = c.streams[st_slot].send_fin;
+        let conn_ok: bool8 = c.peer_data_sent <= c.peer_max_data && dlen <= c.peer_max_data - c.peer_data_sent;
+        let st_ok: bool8 = st_off <= st_max && dlen <= st_max - st_off;
+        let err: u64 = match {
+            st_fin -> ERR_STREAM_STATE,
+            !conn_ok || !st_ok -> ERR_FLOW_CONTROL,
+            _ -> {
+                c.streams[st_slot].send_offset = st_off + dlen;
+                c.streams[st_slot].send_fin = is_fin;
+                c.peer_data_sent = c.peer_data_sent + dlen;
+                ERR_NONE
+            }
+        };
+        err
+    }
+}
+
+// Deliver an incoming QUIC STREAM frame into bounded ordered reassembly storage, enforcing
+// directionality, per-stream & connection MAX_DATA limits, and RFC 9000 §4.5 final-size rules.
+machine deliver_stream_frame(
+    conn: @mutable Connection,
+    stream_id: u64,
+    stream_offset: u64,
+    fin: bool8,
+    data: @[u8]
+) -> u64
+    reaches none
+{
+    let is_local: bool8 = stream_is_local(conn.role, stream_id);
+    let is_uni: bool8 = stream_is_unidirectional(stream_id);
+    let existing: u64 = find_stream_slot(conn, stream_id, 0);
+    transition {
+        // Peer cannot send STREAM frames on a locally-initiated unidirectional stream!
+        is_local && is_uni -> ERR_STREAM_STATE,
+        // Peer cannot implicitly open a locally-initiated bidirectional stream!
+        is_local && existing >= MAX_STREAMS -> ERR_STREAM_STATE,
+        existing < MAX_STREAMS -> apply_stream_bytes(conn, existing, stream_offset, fin, data),
+        _ -> open_remote_and_apply(conn, stream_id, stream_offset, fin, data)
+    }
+
+    machine open_remote_and_apply(
+        c: @mutable Connection,
+        sid: u64,
+        soff: u64,
+        is_fin: bool8,
+        payload: @[u8]
+    ) -> u64 {
+        let slot: u64 = find_free_stream_slot(c, 0);
+        let err: u64 = match slot >= MAX_STREAMS {
+            true -> ERR_STREAM_LIMIT,
+            false -> {
+                mutable st: StreamState;
+                st.open = true;
+                st.stream_id = sid;
+                st.recv_max_data = c.default_stream_window;
+                c.streams[slot] = st;
+                apply_stream_bytes(c, slot, soff, is_fin, payload)
+            }
+        };
+        err
+    }
+
+    machine apply_stream_bytes(
+        c: @mutable Connection,
+        st_slot: u64,
+        soff: u64,
+        is_fin: bool8,
+        payload: @[u8]
+    ) -> u64
+        requires st_slot < MAX_STREAMS
+    {
+        let st_max: u64 = c.streams[st_slot].recv_max_data;
+        let prev_high: u64 = c.streams[st_slot].recv_highest;
+        let has_fin: bool8 = c.streams[st_slot].recv_has_fin;
+        let final_sz: u64 = c.streams[st_slot].recv_final_size;
+        let fits_buf: bool8 = soff <= STREAM_BUF_CAP && payload.length <= STREAM_BUF_CAP - soff;
+        let end_off: u64 = match fits_buf {
+            true -> soff + payload.length,
+            false -> STREAM_BUF_CAP + 1
+        };
+        let delta: u64 = match end_off > prev_high {
+            true -> end_off - prev_high,
+            false -> 0
+        };
+        let conn_ok: bool8 = c.local_data_recv <= c.local_max_data && delta <= c.local_max_data - c.local_data_recv;
+        let fin_mismatch: bool8 = fits_buf && ((has_fin && end_off > final_sz) || (has_fin && is_fin && end_off != final_sz) || (!has_fin && is_fin
+            && end_off < prev_high));
+        transition {
+            !fits_buf -> ERR_FLOW_CONTROL,
+            fin_mismatch -> ERR_FINAL_SIZE,
+            end_off > st_max -> ERR_FLOW_CONTROL,
+            !conn_ok -> ERR_FLOW_CONTROL,
+            _ -> write_and_advance(c, st_slot, soff, end_off, delta, is_fin, payload)
+        }
+    }
+
+    machine write_and_advance(
+        c: @mutable Connection,
+        st_slot: u64,
+        soff: u64,
+        end_off: u64,
+        delta: u64,
+        is_fin: bool8,
+        payload: @[u8]
+    ) -> u64
+        requires st_slot < MAX_STREAMS && soff <= STREAM_BUF_CAP && payload.length <= STREAM_BUF_CAP - soff && end_off == soff + payload.length
+    {
+        match delta > 0 {
+            true -> {
+                c.streams[st_slot].recv_highest = end_off;
+                c.local_data_recv = c.local_data_recv +| delta;
+            },
+            false -> {}
+        };
+        match is_fin {
+            true -> {
+                c.streams[st_slot].recv_has_fin = true;
+                c.streams[st_slot].recv_final_size = end_off;
+            },
+            false -> {}
+        };
+        copy_with_bitmap(c, st_slot, soff, payload, 0);
+        advance_contiguous(c, st_slot);
+        ERR_NONE
+    }
+
+    machine copy_with_bitmap(
+        c: @mutable Connection,
+        st_slot: u64,
+        soff: u64,
+        payload: @[u8],
+        byte_index: u64
+    )
+        requires st_slot < MAX_STREAMS && byte_index <= payload.length && soff <= STREAM_BUF_CAP && payload.length <= STREAM_BUF_CAP - soff
+        terminates by payload.length - byte_index
+    {
+        match byte_index < payload.length {
+            true -> {
+                let dst_pos: u64 = soff + byte_index;
+                c.streams[st_slot].recv_buf[dst_pos] = payload[byte_index];
+                let mask_byte: u64 = dst_pos / 8;
+                let bit: u8 = 1u8 << ((dst_pos % 8) as u8);
+                match mask_byte < STREAM_BITMAP_BYTES {
+                    true -> {
+                        c.streams[st_slot].recv_mask[mask_byte] = c.streams[st_slot].recv_mask[mask_byte] | bit;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition byte_index >= payload.length {
+            true -> {},
+            false -> copy_with_bitmap(c, st_slot, soff, payload, byte_index + 1)
+        }
+    }
+
+    machine advance_contiguous(
+        c: @mutable Connection,
+        st_slot: u64
+    )
+        requires st_slot < MAX_STREAMS
+    {
+        let start_pos: u64 = match c.streams[st_slot].recv_delivered <= STREAM_BUF_CAP {
+            true -> c.streams[st_slot].recv_delivered,
+            false -> STREAM_BUF_CAP
+        };
+        let next_pos: u64 = scan_bits(c, st_slot, start_pos);
+        c.streams[st_slot].recv_delivered = next_pos;
+    }
+
+    machine scan_bits(
+        c: @Connection,
+        st_slot: u64,
+        pos: u64
+    ) -> u64
+        requires st_slot < MAX_STREAMS && pos <= STREAM_BUF_CAP
+        ensures result <= STREAM_BUF_CAP
+        terminates by STREAM_BUF_CAP - pos
+    {
+        let mask_byte: u64 = pos / 8;
+        let present: bool8 = match pos < STREAM_BUF_CAP && mask_byte < STREAM_BITMAP_BYTES {
+            true -> (c.streams[st_slot].recv_mask[mask_byte] & (1u8 << ((pos % 8) as u8))) != 0,
+            false -> false
+        };
+        transition {
+            pos >= STREAM_BUF_CAP -> STREAM_BUF_CAP,
+            !present -> pos,
+            _ -> scan_bits(c, st_slot, pos + 1)
+        }
+    }
+}
+
+// Read contiguous, ordered received bytes from `stream_id` starting at `from_offset`.
+public machine read_stream(
+    conn: @Connection,
+    stream_id: u64,
+    from_offset: u64,
+    dst: @mutable [u8]
+) -> ReadResult
+    ensures result.bytes_read <= dst.length
+    reaches none
+{
+    let slot: u64 = find_stream_slot(conn, stream_id, 0);
+    transition slot >= MAX_STREAMS {
+        true -> ReadResult { ok: false, bytes_read: 0, fin: false },
+        false -> copy_ready(conn, slot, from_offset, dst)
+    }
+
+    machine copy_ready(
+        c: @Connection,
+        st_slot: u64,
+        from_off: u64,
+        out: @mutable [u8]
+    ) -> ReadResult
+        requires st_slot < MAX_STREAMS
+        ensures result.bytes_read <= out.length
+    {
+        let delivered: u64 = match c.streams[st_slot].recv_delivered <= STREAM_BUF_CAP {
+            true -> c.streams[st_slot].recv_delivered,
+            false -> STREAM_BUF_CAP
+        };
+        let avail: u64 = match from_off <= delivered {
+            true -> delivered - from_off,
+            false -> 0
+        };
+        let take: u64 = match avail <= out.length {
+            true -> avail,
+            false -> out.length
+        };
+        let copied: bool8 = take == 0 || |slice|::copy_range::<u8>(@c.streams[st_slot].recv_buf[..], out, from_off, 0, take);
+        let fin_reached: bool8 = c.streams[st_slot].recv_has_fin && (from_off +| take) >= c.streams[st_slot].recv_final_size;
+        ReadResult {
+            ok: copied,
+            bytes_read: match copied {
+                true -> take,
+                false -> 0
+            },
+            fin: fin_reached
+        }
+    }
+}
+
+// =========================================================================
+// RFC 9000 §8-9 Connection Migration & Path Validation
+// =========================================================================
+
+// Begin migrating to `new_path_id` with an explicit 8-byte caller-supplied `challenge_token`.
+public machine start_path_migration(
+    conn: @mutable Connection,
+    new_path_id: u64,
+    challenge_token: @[u8; 8]
+) -> bool8
+    reaches none
+{
+    let started: bool8 = match conn.closed || new_path_id == 0 || new_path_id == conn.active_path.path_id {
+        true -> false,
+        false -> {
+            mutable next_p: PathState;
+            next_p.path_id = new_path_id;
+            next_p.validated = false;
+            next_p.challenge_pending = true;
+            next_p.challenge_token = $challenge_token;
+            conn.pending_path = next_p;
+            conn.has_pending_path = true;
+            true
+        }
+    };
+    started
+}
+
+machine bytes_eq8(
+    left: @[u8; 8],
+    right: @[u8; 8]
+) -> bool8
+    reaches none
+{
+    left[0] == right[0] && left[1] == right[1] && left[2] == right[2] && left[3] == right[3] && left[4] == right[4] && left[5] == right[5] && left[6] == right[6]
+        && left[7] == right[7]
+}
+
+// =========================================================================
+// Full Decrypted Packet Payload Processor (Integrates protocols/quic/frames)
+// =========================================================================
+
+// Process every QUIC frame in a decrypted packet payload for `space` and `packet_number`.
+// Reuses `protocols/quic/frames.omg::next_frame` (strict forward progress & proved bounds).
+public machine process_packet_payload(
+    conn: @mutable Connection,
+    space: u64,
+    packet_number: u64,
+    payload: @[u8],
+    now_ms: u64
+) -> ProcessOutcome
+    requires space < SPACE_COUNT && packet_number <= |qprot|::MAX_PACKET_NUMBER
+    reaches none
+{
+    transition {
+        conn.closed -> ProcessOutcome { ok: false, error_code: ERR_PROTOCOL_VIOLATION, .. },
+        now_ms < conn.last_now_ms -> ProcessOutcome { ok: false, error_code: ERR_CLOCK_ROLLBACK, .. },
+        conn.spaces[space].discarded -> ProcessOutcome { ok: false, error_code: ERR_SPACE_DISCARDED, .. },
+        payload.length == 0 -> ProcessOutcome { ok: false, error_code: ERR_PROTOCOL_VIOLATION, .. },
+        _ -> walk_payload(conn, space, packet_number, payload, now_ms)
+    }
+
+    machine walk_payload(
+        c: @mutable Connection,
+        sp: u64,
+        pn: u64,
+        buf: @[u8],
+        ts_ms: u64
+    ) -> ProcessOutcome
+        requires sp < SPACE_COUNT && buf.length > 0
+    {
+        c.last_now_ms = ts_ms;
+        match !c.spaces[sp].has_recv || pn > c.spaces[sp].largest_recv_pn {
+            true -> {
+                c.spaces[sp].has_recv = true;
+                c.spaces[sp].largest_recv_pn = pn;
+            },
+            false -> {}
+        };
+        mutable frames_seen: u64 = 0;
+        mutable lost_total: u64 = 0;
+        mutable path_ok: bool8 = false;
+        mutable hs_done: bool8 = false;
+        mutable peer_closed: bool8 = false;
+        let err: u64 = step_frames(c, sp, buf, 0, ts_ms, @mutable frames_seen, @mutable lost_total, @mutable path_ok, @mutable hs_done, @mutable peer_closed);
+        match err != ERR_NONE {
+            true -> {
+                c.closed = true;
+                c.close_error = err;
+            },
+            false -> {}
+        };
+        ProcessOutcome {
+            ok: err == ERR_NONE,
+            error_code: err,
+            frames_processed: frames_seen,
+            newly_lost_packets: lost_total,
+            path_validated_now: path_ok,
+            handshake_done_now: hs_done,
+            peer_closed_now: peer_closed
+        }
+    }
+
+    machine step_frames(
+        c: @mutable Connection,
+        sp: u64,
+        buf: @[u8],
+        offset: u64,
+        ts_ms: u64,
+        frames_seen: @mutable u64,
+        lost_total: @mutable u64,
+        path_ok: @mutable bool8,
+        hs_done: @mutable bool8,
+        peer_closed: @mutable bool8
+    ) -> u64
+        requires sp < SPACE_COUNT && offset <= buf.length
+        terminates by buf.length - offset
+    {
+        let f: |qframes|::Frame = |qframes|::next_frame(buf, offset);
+        let complete: bool8 = f.status in |qframes|::FrameStatus::Complete;
+        let err: u64 = match complete {
+            true -> {
+                $frames_seen = $frames_seen +| 1;
+                let is_ack_eliciting: bool8 = f.frame_type != |qframes|::FRAME_PADDING && f.frame_type != |qframes|::FRAME_ACK && f.frame_type != |qframes|::FRAME_ACK_ECN
+                    && f.frame_type != |qframes|::FRAME_CONNECTION_CLOSE_TRANSPORT && f.frame_type != |qframes|::FRAME_CONNECTION_CLOSE_APP;
+                match is_ack_eliciting {
+                    true -> {
+                        c.spaces[sp].ack_needed = true;
+                    },
+                    false -> {}
+                };
+                dispatch_single(c, sp, buf, f, ts_ms, lost_total, path_ok, hs_done, peer_closed)
+            },
+            false -> ERR_NONE
+        };
+        transition {
+            offset >= buf.length -> ERR_NONE,
+            !complete -> ERR_FRAME_ENCODING,
+            err != ERR_NONE -> err,
+            _ -> step_frames(c, sp, buf, f.next_offset, ts_ms, frames_seen, lost_total, path_ok, hs_done, peer_closed)
+        }
+    }
+
+    machine dispatch_single(
+        c: @mutable Connection,
+        sp: u64,
+        buf: @[u8],
+        f: |qframes|::Frame,
+        ts_ms: u64,
+        lost_total: @mutable u64,
+        path_ok: @mutable bool8,
+        hs_done: @mutable bool8,
+        peer_closed: @mutable bool8
+    ) -> u64
+        requires sp < SPACE_COUNT && f.start_offset < f.next_offset && f.next_offset <= buf.length && f.data_offset <= f.data_end && f.data_end <= f.next_offset
+    {
+        let ft: u64 = f.frame_type;
+        let err: u64 = match {
+            ft == |qframes|::FRAME_PADDING || ft == |qframes|::FRAME_PING || ft == |qframes|::FRAME_CRYPTO || ft == |qframes|::FRAME_NEW_TOKEN || ft == |qframes|::FRAME_NEW_CONNECTION_ID || ft == |qframes|::FRAME_RETIRE_CONNECTION_ID ->
+                ERR_NONE,
+            ft == |qframes|::FRAME_ACK || ft == |qframes|::FRAME_ACK_ECN -> apply_ack_frame(c, sp, buf, f, ts_ms, lost_total),
+            ft >= |qframes|::FRAME_STREAM_BASE && ft <= |qframes|::FRAME_STREAM_LAST ->
+                match sp != SPACE_APPLICATION {
+                    true -> ERR_PROTOCOL_VIOLATION,
+                    false -> deliver_stream_frame(c, f.stream_id, f.offset, f.fin, @buf[f.data_offset..f.data_end])
+                },
+            ft == |qframes|::FRAME_MAX_DATA -> {
+                match sp != SPACE_APPLICATION {
+                    true -> ERR_PROTOCOL_VIOLATION,
+                    false -> {
+                        // Monotonic non-decreasing connection flow-control limit (RFC 9000 §19.9).
+                        match f.offset > c.peer_max_data {
+                            true -> {
+                                c.peer_max_data = f.offset;
+                            },
+                            false -> {}
+                        };
+                        ERR_NONE
+                    }
+                }
+            },
+            ft == |qframes|::FRAME_MAX_STREAM_DATA -> {
+                match sp != SPACE_APPLICATION {
+                    true -> ERR_PROTOCOL_VIOLATION,
+                    false -> apply_max_stream_data(c, f.stream_id, f.offset)
+                }
+            },
+            ft == |qframes|::FRAME_RESET_STREAM -> {
+                match sp != SPACE_APPLICATION {
+                    true -> ERR_PROTOCOL_VIOLATION,
+                    false -> apply_reset_stream(c, f.stream_id, f.error_code)
+                }
+            },
+            ft == |qframes|::FRAME_PATH_CHALLENGE -> apply_path_challenge(c, buf, f),
+            ft == |qframes|::FRAME_PATH_RESPONSE -> apply_path_response(c, buf, f, path_ok),
+            ft == |qframes|::FRAME_HANDSHAKE_DONE -> {
+                match sp != SPACE_APPLICATION || c.role != ROLE_CLIENT {
+                    true -> ERR_PROTOCOL_VIOLATION,
+                    false -> {
+                        c.handshake_confirmed = true;
+                        $hs_done = true;
+                        ERR_NONE
+                    }
+                }
+            },
+            ft == |qframes|::FRAME_CONNECTION_CLOSE_TRANSPORT || ft == |qframes|::FRAME_CONNECTION_CLOSE_APP -> {
+                c.closed = true;
+                c.close_error = f.error_code;
+                $peer_closed = true;
+                ERR_NONE
+            },
+            _ -> ERR_NONE
+        };
+        err
+    }
+
+    machine apply_ack_frame(
+        c: @mutable Connection,
+        sp: u64,
+        buf: @[u8],
+        f: |qframes|::Frame,
+        ts_ms: u64,
+        lost_total: @mutable u64
+    ) -> u64
+        requires sp < SPACE_COUNT && f.start_offset < f.next_offset && f.next_offset <= buf.length
+    {
+        // Re-read first_ack_range from wire ACK body:
+        // [type(1), largest_acked, ack_delay, ack_range_count, first_ack_range, ...]
+        let la_int: |qwire|::Integer = |qwire|::number(buf, f.start_offset + 1);
+        let p2: u64 = f.start_offset + 1 + la_int.width;
+        let del_int: |qwire|::Integer = |qwire|::number(buf, p2);
+        let p3: u64 = p2 + del_int.width;
+        let cnt_int: |qwire|::Integer = |qwire|::number(buf, p3);
+        let p4: u64 = p3 + cnt_int.width;
+        let first_int: |qwire|::Integer = |qwire|::number(buf, p4);
+        let smallest: u64 = match first_int.width > 0 && first_int.value <= f.largest_acked {
+            true -> f.largest_acked - first_int.value,
+            false -> f.largest_acked
+        };
+        // Default ack_delay_exponent = 3 -> microseconds = ack_delay << 3 -> ms = (ack_delay << 3) / 1000.
+        let delay_ms: u64 = (f.ack_delay *| 8) / 1000;
+        let res: AckOutcome = on_ack_received(c, sp, smallest, f.largest_acked, delay_ms, c.spaces[sp].ecn_ce_count, ts_ms);
+        let err: u64 = match res.ok {
+            true -> {
+                $lost_total = $lost_total +| res.newly_lost_packets;
+                ERR_NONE
+            },
+            false -> res.error_code
+        };
+        err
+    }
+
+    machine apply_max_stream_data(
+        c: @mutable Connection,
+        sid: u64,
+        new_max: u64
+    ) -> u64 {
+        let slot: u64 = find_stream_slot(c, sid, 0);
+        match slot < MAX_STREAMS && new_max > c.streams[slot].send_max_data {
+            true -> {
+                c.streams[slot].send_max_data = new_max;
+            },
+            false -> {}
+        };
+        ERR_NONE
+    }
+
+    machine apply_reset_stream(
+        c: @mutable Connection,
+        sid: u64,
+        err_code: u64
+    ) -> u64 {
+        let slot: u64 = find_stream_slot(c, sid, 0);
+        match slot < MAX_STREAMS {
+            true -> {
+                c.streams[slot].peer_reset = true;
+                c.streams[slot].reset_error = err_code;
+            },
+            false -> {}
+        };
+        ERR_NONE
+    }
+
+    machine apply_path_challenge(
+        c: @mutable Connection,
+        buf: @[u8],
+        f: |qframes|::Frame
+    ) -> u64
+        requires f.data_offset <= f.data_end && f.data_end <= buf.length
+    {
+        let err: u64 = match f.data_end - f.data_offset != 8 {
+            true -> ERR_FRAME_ENCODING,
+            false -> {
+                mutable tok: [u8; 8];
+                _ = |slice|::copy_range::<u8>(buf, @mutable tok[..], f.data_offset, 0, 8);
+                c.active_path.response_pending = true;
+                c.active_path.response_token = tok;
+                ERR_NONE
+            }
+        };
+        err
+    }
+
+    machine apply_path_response(
+        c: @mutable Connection,
+        buf: @[u8],
+        f: |qframes|::Frame,
+        path_ok: @mutable bool8
+    ) -> u64
+        requires f.data_offset <= f.data_end && f.data_end <= buf.length
+    {
+        let err: u64 = match f.data_end - f.data_offset != 8 {
+            true -> ERR_FRAME_ENCODING,
+            false -> {
+                mutable tok: [u8; 8];
+                _ = |slice|::copy_range::<u8>(buf, @mutable tok[..], f.data_offset, 0, 8);
+                match c.has_pending_path && c.pending_path.challenge_pending && bytes_eq8(@c.pending_path.challenge_token, @tok) {
+                    true -> {
+                        c.pending_path.validated = true;
+                        c.pending_path.challenge_pending = false;
+                        c.active_path = c.pending_path;
+                        c.has_pending_path = false;
+                        c.pto_count = 0;
+                        $path_ok = true;
+                    },
+                    false -> {}
+                };
+                ERR_NONE
+            }
+        };
+        err
+    }
+}
