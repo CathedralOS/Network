@@ -1,0 +1,217 @@
+// Live peer verification of hosted/unified (first-party HTTP/1.1 + HTTP/2 over OpenSSL 3, zero libsoup).
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {network_racing}/race.omg;
+use {network_unified_client}/client.omg as http;
+
+const ORIGIN_H1: [u8; 29] = "https://app.native.test:30760";
+const ORIGIN_H2: [u8; 29] = "https://app.native.test:30761";
+const ORIGIN_BAD: [u8; 29] = "https://app.native.test:30762";
+
+machine make_peer(
+    port: u16,
+    grant: u64
+) -> |race|::Candidate {
+    |race|::Candidate {
+        family: 4,
+        octets: [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        port: port,
+        scope: 0,
+        grant: grant
+    }
+}
+
+machine run_tests(
+    ca: @[u8]
+) -> i32
+    blocks?
+    terminates?
+{
+    let budget: |http|::Window = |http|::window(|http|::Options { preferred: 4, delay_ms: 50, total_ms: 10000 });
+    let h1_peers: [|race|::Candidate; 1] = [make_peer(30760, 11)];
+    let h2_peers: [|race|::Candidate; 1] = [make_peer(30761, 12)];
+    let bad_peers: [|race|::Candidate; 1] = [make_peer(30762, 13)];
+    let ungranted_peers: [|race|::Candidate; 1] = [make_peer(30760, 0)];
+
+    mutable body: [u8; 256];
+
+    // 1. HTTP/1.1 GET -> 200 "native-https-ok"
+    let r_get: |http|::Response = blocks? |http|::execute(
+        |http|::PROTO_HTTP11,
+        @ORIGIN_H1[..],
+        "GET",
+        "https://app.native.test:30760/hello",
+        ca,
+        "",
+        "",
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_get: bool8 = r_get.outcome == |http|::OK && r_get.status == 200 && r_get.length == 15 && |slice|::bytes_equal(@body[..15], "native-https-ok");
+
+    // 2. HTTP/1.1 HEAD -> 200 with 0 body bytes (RFC 9112 bodyless enforcement)
+    let r_head: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "HEAD",
+        "https://app.native.test:30760/hello",
+        ca,
+        "",
+        "",
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_head: bool8 = r_head.outcome == |http|::OK && r_head.status == 200 && r_head.length == 0;
+
+    // 3. HTTP/1.1 POST with 24,576-byte body (streamed in 3x 8 KiB chunks over http11_stream) + custom header
+    mutable big_post: [u8; 24576];
+    big_post[0] = 65u8;
+    big_post[24575] = 90u8;
+    let r_post: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "POST",
+        "https://app.native.test:30760/upload",
+        ca,
+        "Content-Type: application/octet-stream\r\nX-Client-Token: omega-token\r\n",
+        @big_post[..],
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_post: bool8 = r_post.outcome == |http|::OK && r_post.status == 200 && r_post.length == 10 && |slice|::bytes_equal(@body[..10], "post:24576");
+
+    // 4. HTTP/1.1 PUT with 1,024-byte body
+    mutable put_data: [u8; 1024];
+    put_data[0] = 80u8;
+    let r_put: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "PUT",
+        "https://app.native.test:30760/put",
+        ca,
+        "Content-Type: application/octet-stream\r\n",
+        @put_data[..],
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_put: bool8 = r_put.outcome == |http|::OK && r_put.status == 200 && r_put.length == 8 && |slice|::bytes_equal(@body[..8], "put:1024");
+
+    // 5. HTTP/1.1 DELETE -> 204 No Content
+    let r_del: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "DELETE",
+        "https://app.native.test:30760/item",
+        ca,
+        "",
+        "",
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_del: bool8 = r_del.outcome == |http|::OK && r_del.status == 204 && r_del.length == 0;
+
+    // 6. HTTP/2 (ALPN h2, TLS 1.3) GET -> 200 "native-http2-ok"
+    let r_h2: |http|::Response = blocks? |http|::execute(
+        |http|::PROTO_HTTP2,
+        @ORIGIN_H2[..],
+        "GET",
+        "https://app.native.test:30761/h2",
+        ca,
+        "",
+        "",
+        @h2_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let ok_h2: bool8 = r_h2.outcome == |http|::OK && r_h2.status == 200 && r_h2.length == 15 && |slice|::bytes_equal(@body[..15], "native-http2-ok");
+
+    // 7. Refusals: origin mismatch, port mismatch, missing grant, wrong TLS cert, caller buffer LIMIT
+    let r_bad_origin: |http|::Response = blocks? |http|::request_http11(
+        "https://other.native.test:30760",
+        "GET",
+        "https://app.native.test:30760/hello",
+        ca,
+        "",
+        "",
+        @h1_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let r_bad_port: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "GET",
+        "https://app.native.test:30760/hello",
+        ca,
+        "",
+        "",
+        @h2_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let r_ungranted: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "GET",
+        "https://app.native.test:30760/hello",
+        ca,
+        "",
+        "",
+        @ungranted_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    let r_bad_cert: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_BAD[..],
+        "GET",
+        "https://app.native.test:30762/hello",
+        ca,
+        "",
+        "",
+        @bad_peers[..],
+        budget,
+        @mutable body[..]
+    );
+    mutable tiny: [u8; 4];
+    let r_limit: |http|::Response = blocks? |http|::request_http11(
+        @ORIGIN_H1[..],
+        "GET",
+        "https://app.native.test:30760/hello",
+        ca,
+        "",
+        "",
+        @h1_peers[..],
+        budget,
+        @mutable tiny[..]
+    );
+
+    transition {
+        !ok_get -> 10,
+        !ok_head -> 11,
+        !ok_post -> 12,
+        !ok_put -> 13,
+        !ok_del -> 14,
+        !ok_h2 -> 15,
+        r_bad_origin.outcome != |http|::REFUSED || r_bad_port.outcome != |http|::REFUSED || r_ungranted.outcome != |http|::REFUSED -> 16,
+        r_bad_cert.outcome != |http|::TLS_FAILED -> 17,
+        r_limit.outcome != |http|::LIMIT -> 18,
+        _ -> 0
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+{
+    mutable path: [u8; 4096];
+    let got: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1, @mutable path[..]);
+    let code: i32 = match got {
+        |args|::ArgumentRead::Ok { length } ->
+            match length > 0 && length < 4096 {
+                true -> blocks? run_tests(@path[..length]),
+                false -> 2
+            },
+        _ -> 1
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
