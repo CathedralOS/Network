@@ -25,6 +25,10 @@ catalog:
 	members=$$($(MAKE) --no-print-directory -f tests/packages/Makefile list)
 	diff -u <(expected) <(cut -f2 <<<"$$members" | LC_ALL=C sort)
 	cut -f1 <<<"$$members" | awk 'seen[$$0]++ {print "Duplicate package", $$0; exit 1}'
+	while read -r member; do
+	    test -f "$$member/README.md" || { echo "Missing README.md in $$member" >&2; exit 1; }
+	    grep -Fq "../$$member/" docs/packages.md || { echo "Package $$member missing from docs/packages.md" >&2; exit 1; }
+	done < <(cut -f2 <<<"$$members")
 
 local: catalog
 	timeout 900 $(OMEGA) --check --verify build.omg </dev/null

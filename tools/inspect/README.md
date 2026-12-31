@@ -210,8 +210,8 @@ Use `inspect FILE --session [--capacity N]` to index a seekable PCAP or
 PCAPNG capture once into a bounded OS-paged `PacketEntry` table (default
 65,536 packets, configurable up to 4,194,304 via `--capacity`) and serve
 line-oriented JSONL commands over standard input/output without
-re-scanning the file on every request. Supported commands ([session_commands.omg](views/session_commands.omg),
-[session.omg](views/session.omg)) include `summary`, `packet N`, `tree N`,
+re-scanning the file on every request. Supported commands ([session_commands.omg](views/session/session_commands.omg),
+[session.omg](views/session/session.omg)) include `summary`, `packet N`, `tree N`,
 `bytes N [OFFSET [LENGTH]]`, `query [--limit L] [--offset O] EXPR`,
 `timeline START END [--limit L] [--offset O]`, `conversations [--limit L] [--offset O]`,
 `flow FIRST [--limit L] [--offset O]`, `follow FIRST`, and `quit`/`exit`.
@@ -221,7 +221,7 @@ session.
 
 ## Heuristic protocol classification
 
-Use `inspect FILE --decode auto [--port-fallback]` ([auto_decode.omg](views/auto_decode.omg))
+Use `inspect FILE --decode auto [--port-fallback]` ([auto_decode.omg](views/dissect/auto_decode.omg))
 for opt-in content-based protocol identification on arbitrary ports
 (TLS+ALPN, HTTP/1.1+Upgrade, HTTP/2, QUIC v1/v2, SSH, PostgreSQL, Redis,
 MQTT, WireGuard, STUN, and DNS). Each `heuristic_detection` JSONL record
@@ -232,7 +232,7 @@ protocol (`http2`, `websocket`, etc.).
 ## Continuous live streaming
 
 Use `inspect FILE --stream [--where EXPR] [--flush-every N] [--port-fallback]`
-([stream.omg](views/stream.omg)) to consume a PCAP or PCAPNG stream sequentially
+([stream.omg](views/session/stream.omg)) to consume a PCAP or PCAPNG stream sequentially
 from `/dev/stdin`, a FIFO, a live `capture` pipeline, or a file without seeking.
 It runs in constant OS-paged memory and writes unbuffered real-time JSONL events
 as packets arrive: `flow_open` on first observation of a conversation,

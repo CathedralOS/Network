@@ -26,7 +26,13 @@ records the design discussion before implementation.
 | A capture consumer wants a schema | [Select a packet or conversation](../tools/inspect/guides/protobuf.md) | [Inspect a packet](../tests/schema/packets.mk), [compare declared IDs](../tests/schema/flows.omg) |
 | An MQTT acknowledgment arrives | [Find the outstanding control](../analysis/streams/mqtt_exchanges.omg) | [Emit the event](../tools/inspect/views/events/mqtt.omg), [compare control pairs](../tests/differential/mqtt-pairs.mk) |
 | A recording arrives in pieces | [Refill a bounded window](../tools/inspect/input.omg) | [Read a record](../analysis/capture/), [interpret its frame](../analysis/packet/inspect.omg), [compare with TShark](../tests/differential/) |
-| A user requests live capture | [Check arguments](../tools/capture/policy.omg) | [Open libpcap](../tools/capture/linux.omg), [test inside a disconnected guest](../tests/guest/) |
+| A user requests live capture | [Check arguments](../tools/capture/policy.omg) | [Check BPF policy](../tools/capture/bpf_policy.omg), [open libpcap](../tools/capture/linux.omg), [stream into inspect](../tools/inspect/views/session/stream.omg), [test inside a disconnected guest](../tests/guest/) |
+| An app makes a libsoup-free HTTPS call | [Select unified client](../hosted/unified/client.omg) | [Open TLS flow](../hosted/tls_flow/channel.omg), [frame HTTP/1.1 or HTTP/2](../clients/http/streaming.omg), [verify live nginx and zero libsoup linkage](../tests/native_https/) |
+| A service runs pure-Omega TLS 1.3 | [Drive client or server handshake](../clients/tls13/handshake.omg) | [Protect records](../clients/tls13/record.omg), [verify X.509 SAN](../protocols/tls/x509.omg), [test static ELF against OpenSSL 3](../tests/native_tls13/) |
+| A pure endpoint drives QUIC transport | [Process frames and loss recovery](../stack/quic/transport.omg) | [Parse wire frames](../protocols/quic/frames.omg), [enforce 3× anti-amplification and stream flow control](../stack/quic/transport_tests.omg) |
+| A server absorbs a TCP SYN flood | [Issue stateless SipHash SYN cookie](../stack/sockets/syn_cookie.omg) | [Admit verified ACK into caller-sized pool](../stack/sockets/scalable.omg), [benchmark High-BDP CUBIC/SACK](../tests/benchmarks/stack/) |
+| A caller opens a multi-GiB capture for random access | [Build O(1) packet index](../analysis/conversations/packet_index.omg) | [Serve stdio JSONL commands](../tools/inspect/views/session/session.omg), [verify against TShark](../tests/differential/session.mk) |
+| A caller supplies TLS/QUIC keys for offline analysis | [Check decryption provider boundary](../tools/inspect/decryption.omg) | [Decrypt TLS](../tools/inspect/views/decrypt/tls_decrypt.omg) or [QUIC/HTTP/3](../tools/inspect/views/decrypt/quic_decrypt.omg), [compare against TShark](../tests/differential/tls-decrypt.mk) |
 
 ## Where decisions belong
 

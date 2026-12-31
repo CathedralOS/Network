@@ -8,12 +8,14 @@ decoder. Neither depends on the other.
 
 | Start with a task | Entry | Example |
 | --- | --- | --- |
-| Fetch a page | [Browser session](hosted/navigation/) | [Concurrent resources](tests/resources/main.omg) |
-| Resolve a name | [DNS client](clients/dns/) | [Local exchange](examples/loopback/lookup.omg) |
-| Inspect a recording | [Offline inspector](tools/inspect/) | [Reference comparisons](tests/differential/) |
+| Fetch a page (browser policy) | [Browser session](hosted/navigation/) | [Concurrent resources](tests/resources/main.omg) |
+| Call HTTPS without `libsoup` | [Unified HTTPS](hosted/unified/) | [Live nginx + `ldd` check](tests/native_https/) |
+| Run pure-Omega TLS 1.3 | [Native TLS 1.3](clients/tls13/) | [Static ELF OpenSSL 3 interop](tests/native_tls13/) |
+| Resolve a name | [DNS client and server](clients/dns/) | [Local exchange](examples/loopback/lookup.omg) |
+| Inspect or stream a recording | [Offline & live inspector](tools/inspect/) | [Reference comparisons](tests/differential/) |
 | Collect or merge traffic | [Capture](tools/capture/) and [segments](tools/segments/) | [Disconnected guest](tests/guest/) |
 | Serialize a public result | [Case and field IDs](tests/schema/) | [Protobuf comparison](tests/schema/report.proto) |
-| Drive a network link | [Standalone sockets](stack/sockets/) | [Linux peer](tests/tcp_linux/sockets.md) and [Cathedral guest](examples/cathedral/) |
+| Drive a network link | [Scalable sockets, TCP & QUIC](stack/) | [Linux peer](tests/tcp_linux/sockets.md) and [Cathedral guest](examples/cathedral/) |
 
 [Follow a request or a packet](docs/architecture.md) from the first
 decision to its test. See [coverage and open work](docs/frontier.md)
