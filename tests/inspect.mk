@@ -125,3 +125,18 @@ inspect:
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --interval 18446744073709551616 </dev/null 2>/dev/null ; test $$? = 2
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 2 </dev/null 2>/dev/null ; test $$? = 8
 	timeout 10 build/inspect/inspect tools/inspect/fixtures/tcp.pcap --follow 18446744073709551616 </dev/null 2>/dev/null ; test $$? = 2
+	(ulimit -s 3072; printf 'summary\npacket 1\ntree 2\nbytes 1 0 14\nquit\n' | timeout 10 build/inspect/inspect tests/replay/dns.pcap --session) >build/session.jsonl
+	grep -Fq '"kind":"session_ready","indexed":2,"packets":2,"capacity":65536,"truncated":false,"flows":1' build/session.jsonl
+	grep -Fq '"kind":"session_bytes","packet":1,"captured":72,"offset":0,"length":14,"hex":"0200000000020200000000010800"' build/session.jsonl
+	grep -Fq '"kind":"session_closed","requests":4' build/session.jsonl
+	sed -n '3p' build/session.jsonl >build/session-p1.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap </dev/null | head -n 1 | cmp - build/session-p1.jsonl
+	sed -n '4p' build/session.jsonl >build/session-t2.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --tree </dev/null | tail -n 1 | cmp - build/session-t2.jsonl
+	(ulimit -s 3072; printf 'packet 2\npacket 3\nquit\n' | timeout 10 build/inspect/inspect tools/inspect/fixtures/application.pcap --session --capacity 2) >build/session-cap.jsonl
+	grep -Fq '"kind":"session_ready","indexed":2,"packets":14,"capacity":2,"truncated":true' build/session-cap.jsonl
+	grep -Fq '"kind":"session_error","code":8,"message":"packet number out of range"' build/session-cap.jsonl
+	cat tests/replay/dns.pcap | timeout 10 build/inspect/inspect /dev/stdin --session >build/refused.bin 2>/dev/null ; test $$? = 3
+	test ! -s build/refused.bin
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --session --capacity 0 </dev/null 2>/dev/null ; test $$? = 2
+

@@ -132,3 +132,15 @@ capture packet number used by follow. These identifiers serve distinct
 purposes. Observe every frame before filtering to reproduce the same
 stream numbers. Different grouping rules for tunnel headers, missing
 segments or endpoint reuse can yield different numbers in other tools.
+
+## Bounded packet index
+
+[packet_index.omg](packet_index.omg) stores one compact, fixed-size
+`PacketEntry` per indexed capture packet (file offset, timestamp,
+resolution, clock offset, protocol bitmask, captured/original lengths,
+flow ID, stream number, ports, transport protocol, and flags) in a
+caller-supplied slice (`DEFAULT_CAPACITY` 65,536 up to `MAX_CAPACITY`
+4,194,304 entries) with zero host I/O (`reaches none`). `record_packet`
+preserves total packet/byte accounting and marks `IndexSummary.truncated`
+when a capture exceeds caller capacity instead of evicting earlier entries.
+
