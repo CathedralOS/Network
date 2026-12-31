@@ -39,3 +39,31 @@ Run `make check-stack/quic`. [Tests](tests.omg) cover exact expiry,
 reused slots, stale closes, cross-owner attempts, revocation with a live
 neighbor, quota and table exhaustion, conflicting coalesced packets,
 changed suffixes and the last assignable prefix.
+
+## Pure QUIC v1/v2 transport state machine
+
+[transport.omg](transport.omg) implements a pure (`reaches none`), bounded,
+zero-allocation RFC 9000 + RFC 9002 + RFC 9369 QUIC transport state machine
+layered over [protocols/quic](../../protocols/quic/):
+
+- **Packet number spaces:** Initial, Handshake, and Application spaces with
+  RFC 9000 Appendix A.3 packet-number reconstruction and `discard_space`
+  in-flight reclamation.
+- **Loss detection, RTT, PTO, and congestion control (RFC 9002):** explicit
+  monotonic millisecond clock (clock rollback fails closed), `smoothed_rtt` /
+  `rttvar` / `min_rtt`, packet-threshold (3) and time-threshold (`9/8 RTT`)
+  loss detection, exponential PTO backoff, NewReno `cwnd` growth/recovery with
+  ECN-CE reaction, and `bytes_in_flight` conservation.
+- **Streams & flow control (RFC 9000 §2–4):** initiator/direction validation,
+  connection `MAX_DATA` and per-stream `MAX_STREAM_DATA` monotonicity,
+  out-of-order reassembly with contiguous bitmap delivery, and RFC 9000 §4.5
+  `FINAL_SIZE_ERROR` enforcement.
+- **Connection migration & anti-amplification (RFC 9000 §8–9):** 3×
+  anti-amplification budget before path validation, `PATH_CHALLENGE` echo
+  queuing, and exact 8-byte `PATH_RESPONSE` validation promoting pending paths.
+- **Wire round-trip:** minimal 1/2/4/8-byte varint encoding, QUIC v1 & v2 long
+  header encoding, 1-RTT short header encoding, and frame encoding/processing
+  reusing `protocols/quic/frames.omg`.
+
+[transport_tests.omg](transport_tests.omg) verifies all paths on both Native
+and Psi (`make check-stack/quic`: 8/8 Native+Psi agree).
