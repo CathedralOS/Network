@@ -1,0 +1,418 @@
+// Pure RFC 1928 SOCKS5 proxy client + RFC 1929 username/password authentication
+// + RFC 1928 section 7 UDP ASSOCIATE datagram framing (`reaches none`).
+use {network_internet}/bytes.omg as be;
+use {omega}/language/core/collections/slice.omg;
+
+public const VERSION: u8 = 0x05;
+public const AUTH_VERSION: u8 = 0x01;
+
+// Authentication methods (RFC 1928 §3)
+public const METHOD_NO_AUTH: u8 = 0x00;
+public const METHOD_USERPASS: u8 = 0x02;
+public const METHOD_NO_ACCEPTABLE: u8 = 0xff;
+
+// Commands (RFC 1928 §4)
+public const CMD_CONNECT: u8 = 0x01;
+public const CMD_BIND: u8 = 0x02;
+public const CMD_UDP_ASSOCIATE: u8 = 0x03;
+
+// Address types (RFC 1928 §4)
+public const ATYP_IPV4: u8 = 0x01;
+public const ATYP_DOMAIN: u8 = 0x03;
+public const ATYP_IPV6: u8 = 0x04;
+
+// Reply codes (RFC 1928 §6)
+public const REP_SUCCEEDED: u8 = 0x00;
+public const REP_GENERAL_FAILURE: u8 = 0x01;
+public const REP_NOT_ALLOWED: u8 = 0x02;
+public const REP_NET_UNREACHABLE: u8 = 0x03;
+public const REP_HOST_UNREACHABLE: u8 = 0x04;
+public const REP_CONN_REFUSED: u8 = 0x05;
+public const REP_TTL_EXPIRED: u8 = 0x06;
+public const REP_CMD_NOT_SUPPORTED: u8 = 0x07;
+public const REP_ATYP_NOT_SUPPORTED: u8 = 0x08;
+
+// Parse status codes
+public const OK: u8 = 1;
+public const MORE: u8 = 2;
+public const INVALID: u8 = 3;
+public const REFUSED: u8 = 4;
+
+public data MethodChoice [copy] {
+    status: u8;
+    method: u8;
+    consumed: u64;
+}
+
+public data AuthReply [copy] {
+    status: u8;
+    reply_status: u8;
+    consumed: u64;
+}
+
+public data Reply [copy] {
+    status: u8;
+    reply_code: u8;
+    atyp: u8;
+    addr_offset: u64;
+    addr_length: u64;
+    port: u16;
+    consumed: u64;
+}
+
+public data UdpDatagram [copy] {
+    status: u8;
+    atyp: u8;
+    addr_offset: u64;
+    addr_length: u64;
+    port: u16;
+    payload_offset: u64;
+    payload_length: u64;
+}
+
+// Serialize RFC 1928 client greeting offering NO_AUTH and optionally USERPASS.
+public machine write_greeting(
+    out: @mutable [u8],
+    allow_userpass: bool8
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let needed: u64 = match allow_userpass {
+        true -> 4,
+        false -> 3
+    };
+    let written: u64 = match out.length >= needed {
+        false -> 0,
+        true -> {
+            out[0] = VERSION;
+            match allow_userpass {
+                true -> {
+                    out[1] = 2u8;
+                    out[2] = METHOD_NO_AUTH;
+                    out[3] = METHOD_USERPASS;
+                    4
+                },
+                false -> {
+                    out[1] = 1u8;
+                    out[2] = METHOD_NO_AUTH;
+                    3
+                }
+            }
+        }
+    };
+    written
+}
+
+// Parse RFC 1928 server method selection (2 bytes: VER, METHOD).
+public machine parse_method_choice(
+    bytes: @[u8]
+) -> MethodChoice
+    ensures result.consumed <= bytes.length
+    reaches none
+{
+    let have2: bool8 = bytes.length >= 2;
+    let ver_ok: bool8 = have2 && bytes[0] == VERSION;
+    let m: u8 = match have2 {
+        true -> bytes[1],
+        false -> METHOD_NO_ACCEPTABLE
+    };
+    let accepted: bool8 = ver_ok && (m == METHOD_NO_AUTH || m == METHOD_USERPASS);
+    transition {
+        !have2 -> MethodChoice { status: MORE, method: 0, consumed: 0 },
+        !ver_ok -> MethodChoice { status: INVALID, method: m, consumed: 0 },
+        m == METHOD_NO_ACCEPTABLE || !accepted -> MethodChoice { status: REFUSED, method: m, consumed: 2 },
+        _ -> MethodChoice { status: OK, method: m, consumed: 2 }
+    }
+}
+
+// Serialize RFC 1929 username/password subnegotiation request.
+public machine write_userpass_auth(
+    out: @mutable [u8],
+    username: @[u8],
+    password: @[u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let ulen: u64 = username.length;
+    let plen: u64 = password.length;
+    let ok_in: bool8 = ulen >= 1 && ulen <= 255 && plen >= 1 && plen <= 255;
+    let written: u64 = match !ok_in {
+        true -> 0,
+        false -> {
+            let total: u64 = 3 + ulen + plen;
+            match out.length < total {
+                true -> 0,
+                false -> {
+                    out[0] = AUTH_VERSION;
+                    out[1] = ulen as u8;
+                    let c1: bool8 = |slice|::copy_range::<u8>(username, out, 0, 2, ulen);
+                    out[2 + ulen] = plen as u8;
+                    let c2: bool8 = |slice|::copy_range::<u8>(password, out, 0, 3 + ulen, plen);
+                    match c1 && c2 {
+                        true -> total,
+                        false -> 0
+                    }
+                }
+            }
+        }
+    };
+    written
+}
+
+// Parse RFC 1929 authentication reply (2 bytes: VER=0x01, STATUS=0x00 for success).
+public machine parse_auth_reply(
+    bytes: @[u8]
+) -> AuthReply
+    ensures result.consumed <= bytes.length
+    reaches none
+{
+    let have2: bool8 = bytes.length >= 2;
+    let ver_ok: bool8 = have2 && bytes[0] == AUTH_VERSION;
+    let st: u8 = match have2 {
+        true -> bytes[1],
+        false -> 1u8
+    };
+    transition {
+        !have2 -> AuthReply { status: MORE, reply_status: 0, consumed: 0 },
+        !ver_ok -> AuthReply { status: INVALID, reply_status: st, consumed: 0 },
+        st != 0u8 -> AuthReply { status: REFUSED, reply_status: st, consumed: 2 },
+        _ -> AuthReply { status: OK, reply_status: 0, consumed: 2 }
+    }
+}
+
+// Serialize RFC 1928 CONNECT or UDP_ASSOCIATE request with IPv4, Domain, or IPv6 address.
+public machine write_request(
+    out: @mutable [u8],
+    cmd: u8,
+    atyp: u8,
+    addr: @[u8],
+    port: u16
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let cmd_ok: bool8 = cmd == CMD_CONNECT || cmd == CMD_UDP_ASSOCIATE;
+    let alen: u64 = addr.length;
+    let atyp_ok: bool8 = (atyp == ATYP_IPV4 && alen == 4) || (atyp == ATYP_IPV6 && alen == 16) || (atyp == ATYP_DOMAIN && alen >= 1 && alen <= 255);
+    let written: u64 = match !(cmd_ok && atyp_ok) {
+        true -> 0,
+        false -> {
+            let prefix: u64 = match atyp == ATYP_DOMAIN {
+                true -> 5,
+                false -> 4
+            };
+            let total: u64 = prefix + alen + 2;
+            match out.length < total {
+                true -> 0,
+                false -> {
+                    out[0] = VERSION;
+                    out[1] = cmd;
+                    out[2] = 0u8;
+                    out[3] = atyp;
+                    match atyp == ATYP_DOMAIN {
+                        true -> {
+                            out[4] = alen as u8;
+                        },
+                        false -> {}
+                    };
+                    let c_ok: bool8 = |slice|::copy_range::<u8>(addr, out, 0, prefix, alen);
+                    |be|::put(out, prefix + alen, port);
+                    match c_ok {
+                        true -> total,
+                        false -> 0
+                    }
+                }
+            }
+        }
+    };
+    written
+}
+
+// Parse RFC 1928 server reply (VER=5, REP, RSV=0, ATYP, BND.ADDR, BND.PORT).
+public machine parse_reply(
+    bytes: @[u8]
+) -> Reply
+    ensures result.consumed <= bytes.length && result.addr_offset <= bytes.length && result.addr_length <= bytes.length - result.addr_offset
+    reaches none
+{
+    let have5: bool8 = bytes.length >= 5;
+    let ver: u8 = match have5 {
+        true -> bytes[0],
+        false -> 0u8
+    };
+    let rep: u8 = match have5 {
+        true -> bytes[1],
+        false -> 0u8
+    };
+    let rsv: u8 = match have5 {
+        true -> bytes[2],
+        false -> 0u8
+    };
+    let atyp: u8 = match have5 {
+        true -> bytes[3],
+        false -> 0u8
+    };
+    let dlen: u64 = match have5 {
+        true -> bytes[4] as u64,
+        false -> 0
+    };
+    let addr_off: u64 = match atyp == ATYP_DOMAIN {
+        true -> 5,
+        false -> 4
+    };
+    let addr_len: u64 = match {
+        atyp == ATYP_IPV4 -> 4,
+        atyp == ATYP_IPV6 -> 16,
+        atyp == ATYP_DOMAIN -> dlen,
+        _ -> 0
+    };
+    let valid_atyp: bool8 = atyp == ATYP_IPV4 || atyp == ATYP_IPV6 || (atyp == ATYP_DOMAIN && dlen > 0);
+    let total: u64 = addr_off + addr_len + 2;
+    let have_all: bool8 = have5 && valid_atyp && bytes.length >= total;
+    let port_val: u16 = match have_all {
+        true -> |be|::word(bytes, addr_off + addr_len),
+        false -> 0u16
+    };
+    let status_out: u8 = match {
+        !have5 -> MORE,
+        ver != VERSION || rsv != 0u8 || !valid_atyp -> INVALID,
+        !have_all -> MORE,
+        rep != REP_SUCCEEDED -> REFUSED,
+        _ -> OK
+    };
+    let out_aoff: u64 = match have_all {
+        true -> addr_off,
+        false -> 0
+    };
+    let out_alen: u64 = match have_all {
+        true -> addr_len,
+        false -> 0
+    };
+    let out_cons: u64 = match have_all && (status_out == OK || status_out == REFUSED) {
+        true -> total,
+        false -> 0
+    };
+    Reply {
+        status: status_out,
+        reply_code: rep,
+        atyp: atyp,
+        addr_offset: out_aoff,
+        addr_length: out_alen,
+        port: port_val,
+        consumed: out_cons
+    }
+}
+
+// Serialize RFC 1928 §7 UDP relay datagram (RSV=0x0000, FRAG=0x00, ATYP, DST.ADDR, DST.PORT, DATA).
+public machine write_udp_packet(
+    out: @mutable [u8],
+    atyp: u8,
+    addr: @[u8],
+    port: u16,
+    payload: @[u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let alen: u64 = addr.length;
+    let atyp_ok: bool8 = (atyp == ATYP_IPV4 && alen == 4) || (atyp == ATYP_IPV6 && alen == 16) || (atyp == ATYP_DOMAIN && alen >= 1 && alen <= 255);
+    let written: u64 = match !atyp_ok {
+        true -> 0,
+        false -> {
+            let prefix: u64 = match atyp == ATYP_DOMAIN {
+                true -> 5,
+                false -> 4
+            };
+            let hdr_len: u64 = prefix + alen + 2;
+            match out.length < hdr_len || payload.length > out.length - hdr_len {
+                true -> 0,
+                false -> {
+                    out[0] = 0u8;
+                    out[1] = 0u8;
+                    out[2] = 0u8;
+                    out[3] = atyp;
+                    match atyp == ATYP_DOMAIN {
+                        true -> {
+                            out[4] = alen as u8;
+                        },
+                        false -> {}
+                    };
+                    let c1: bool8 = |slice|::copy_range::<u8>(addr, out, 0, prefix, alen);
+                    |be|::put(out, prefix + alen, port);
+                    let c2: bool8 = |slice|::copy_range::<u8>(payload, out, 0, hdr_len, payload.length);
+                    match c1 && c2 {
+                        true -> hdr_len + payload.length,
+                        false -> 0
+                    }
+                }
+            }
+        }
+    };
+    written
+}
+
+// Parse RFC 1928 §7 UDP relay datagram; refuses non-zero RSV or non-zero FRAG.
+public machine parse_udp_packet(
+    bytes: @[u8]
+) -> UdpDatagram
+    ensures result.payload_offset <= bytes.length && result.payload_length <= bytes.length - result.payload_offset
+    reaches none
+{
+    let have5: bool8 = bytes.length >= 5;
+    let rsv_ok: bool8 = have5 && bytes[0] == 0u8 && bytes[1] == 0u8;
+    let frag_ok: bool8 = have5 && bytes[2] == 0u8;
+    let atyp: u8 = match have5 {
+        true -> bytes[3],
+        false -> 0u8
+    };
+    let dlen: u64 = match have5 {
+        true -> bytes[4] as u64,
+        false -> 0
+    };
+    let addr_off: u64 = match atyp == ATYP_DOMAIN {
+        true -> 5,
+        false -> 4
+    };
+    let addr_len: u64 = match {
+        atyp == ATYP_IPV4 -> 4,
+        atyp == ATYP_IPV6 -> 16,
+        atyp == ATYP_DOMAIN -> dlen,
+        _ -> 0
+    };
+    let valid_atyp: bool8 = atyp == ATYP_IPV4 || atyp == ATYP_IPV6 || (atyp == ATYP_DOMAIN && dlen > 0);
+    let hdr_len: u64 = addr_off + addr_len + 2;
+    let have_hdr: bool8 = have5 && rsv_ok && frag_ok && valid_atyp && bytes.length >= hdr_len;
+    let port_val: u16 = match have_hdr {
+        true -> |be|::word(bytes, addr_off + addr_len),
+        false -> 0u16
+    };
+    let poff: u64 = match have_hdr {
+        true -> hdr_len,
+        false -> 0
+    };
+    let plen: u64 = match have_hdr {
+        true -> bytes.length - hdr_len,
+        false -> 0
+    };
+    let st: u8 = match have_hdr {
+        true -> OK,
+        false -> INVALID
+    };
+    UdpDatagram {
+        status: st,
+        atyp: atyp,
+        addr_offset: match have_hdr {
+            true -> addr_off,
+            false -> 0
+        },
+        addr_length: match have_hdr {
+            true -> addr_len,
+            false -> 0
+        },
+        port: port_val,
+        payload_offset: poff,
+        payload_length: plen
+    }
+}

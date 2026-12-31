@@ -1,0 +1,427 @@
+// Pure RFC 8445 Full ICE connectivity agent (`reaches none`):
+//   - Candidate priority (§5.1.2.1) and pair priority (§6.1.2.3)
+//   - Controlling/controlled tie-breaker & 487 Role Conflict resolution (§7.3.1.1)
+//   - Bounded check list (FROZEN -> WAITING -> IN_PROGRESS -> SUCCEEDED | FAILED)
+//   - Triggered checks, nomination, and RFC 7675 consent freshness timers
+public const MAX_CANDIDATES: u64 = 16;
+public const MAX_PAIRS: u64 = 32;
+
+// RFC 8445 §5.1.2.2 recommended type preferences
+public const TYPE_HOST: u8 = 126;
+public const TYPE_PRFLX: u8 = 110;
+public const TYPE_SRFLX: u8 = 100;
+public const TYPE_RELAY: u8 = 0;
+
+// Candidate pair states (RFC 8445 §6.1.2.6)
+public const PAIR_FROZEN: u8 = 0;
+public const PAIR_WAITING: u8 = 1;
+public const PAIR_IN_PROGRESS: u8 = 2;
+public const PAIR_SUCCEEDED: u8 = 3;
+public const PAIR_FAILED: u8 = 4;
+
+// Role conflict outcomes (RFC 8445 §7.3.1.1)
+public const CONFLICT_NONE: u8 = 0;
+public const CONFLICT_SWITCH_ROLE: u8 = 1;
+public const CONFLICT_REPLY_487: u8 = 2;
+
+public const CONSENT_TIMEOUT_MS: u64 = 30000;
+
+public data Candidate [copy] {
+    active: bool8;
+    family: u8; // 4 or 6
+    addr: [u8; 16];
+    port: u16;
+    component_id: u8; // 1..255
+    cand_type: u8; // TYPE_HOST / PRFLX / SRFLX / RELAY
+    priority: u32;
+    foundation_hash: u32;
+}
+
+public data CandidatePair [copy] {
+    active: bool8;
+    local_idx: u64;
+    remote_idx: u64;
+    priority: u64;
+    state: u8;
+    nominated: bool8;
+    triggered: bool8;
+    last_consent_ms: u64;
+}
+
+public data Agent [copy] {
+    controlling: bool8;
+    tie_breaker: u64;
+    local_count: u64;
+    remote_count: u64;
+    pair_count: u64;
+    selected_pair: u64; // MAX_PAIRS if none
+    local_cands: [Candidate; 16];
+    remote_cands: [Candidate; 16];
+    pairs: [CandidatePair; 32];
+}
+
+// RFC 8445 §5.1.2.1: priority = (2^24)*(type_pref) + (2^8)*(local_pref) + (256 - component_id)
+public machine candidate_priority(
+    type_pref: u8,
+    local_pref: u16,
+    component_id: u8
+) -> u32
+    reaches none
+{
+    let t: u64 = (type_pref as u64) & 127u64;
+    let l: u64 = local_pref as u64;
+    let c: u64 = match component_id >= 1u8 {
+        true -> 256u64 - (component_id as u64),
+        false -> 0
+    };
+    let val: u64 = (t * 16777216u64) + (l * 256u64) + c;
+    (val & 0xffffffffu64) as u32
+}
+
+// RFC 8445 §6.1.2.3: pair_priority = 2^32 * min(G,D) + 2 * max(G,D) + (G > D ? 1 : 0)
+public machine pair_priority(
+    controlling_prio: u32,
+    controlled_prio: u32
+) -> u64
+    reaches none
+{
+    let g: u64 = controlling_prio as u64;
+    let d: u64 = controlled_prio as u64;
+    let mn: u64 = match g < d {
+        true -> g,
+        false -> d
+    };
+    let mx: u64 = match g > d {
+        true -> g,
+        false -> d
+    };
+    let tie: u64 = match g > d {
+        true -> 1,
+        false -> 0
+    };
+    let in_spec: bool8 = mn <= 0x7fffffffu64 && mx <= 0x7fffffffu64;
+    transition in_spec {
+        true -> (mn * 4294967296u64) + (mx * 2u64) + tie,
+        false -> (mn *| 4294967296u64) +| (mx *| 2u64) +| tie
+    }
+}
+
+// RFC 8445 §7.3.1.1 role conflict detection on an incoming STUN Binding Request.
+public machine resolve_role_conflict(
+    local_controlling: bool8,
+    peer_controlling: bool8,
+    local_tie_breaker: u64,
+    peer_tie_breaker: u64
+) -> u8
+    reaches none
+{
+    let same_role: bool8 = local_controlling == peer_controlling;
+    let switch_me: bool8 = match local_controlling {
+        true -> local_tie_breaker < peer_tie_breaker,
+        false -> local_tie_breaker >= peer_tie_breaker
+    };
+    transition {
+        !same_role -> CONFLICT_NONE,
+        switch_me -> CONFLICT_SWITCH_ROLE,
+        _ -> CONFLICT_REPLY_487
+    }
+}
+
+public machine init(
+    controlling: bool8,
+    tie_breaker: u64
+) -> Agent
+    reaches none
+{
+    mutable a: Agent;
+    a.controlling = controlling;
+    a.tie_breaker = tie_breaker;
+    a.selected_pair = MAX_PAIRS;
+    a
+}
+
+public machine add_local_candidate(
+    agent: @mutable Agent,
+    cand: Candidate
+) -> bool8
+    reaches none
+{
+    let idx: u64 = agent.local_count;
+    let ok: bool8 = idx < MAX_CANDIDATES && (cand.family == 4u8 || cand.family == 6u8) && cand.port > 0u16 && cand.component_id >= 1u8;
+    match ok {
+        true -> {
+            mutable c: Candidate = cand;
+            c.active = true;
+            agent.local_cands[idx] = c;
+            agent.local_count = idx + 1;
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine add_remote_candidate(
+    agent: @mutable Agent,
+    cand: Candidate
+) -> bool8
+    reaches none
+{
+    let idx: u64 = agent.remote_count;
+    let ok: bool8 = idx < MAX_CANDIDATES && (cand.family == 4u8 || cand.family == 6u8) && cand.port > 0u16 && cand.component_id >= 1u8;
+    match ok {
+        true -> {
+            mutable c: Candidate = cand;
+            c.active = true;
+            agent.remote_cands[idx] = c;
+            agent.remote_count = idx + 1;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Form candidate pairs matching address family & component_id, sorted descending by pair priority.
+public machine form_checklist(
+    agent: @mutable Agent
+) -> u64
+    reaches none
+{
+    agent.pair_count = 0;
+    agent.selected_pair = MAX_PAIRS;
+    add_local_loop(agent, 0);
+    unfreeze_highest(agent);
+    agent.pair_count
+
+    machine add_local_loop(
+        a: @mutable Agent,
+        li: u64
+    )
+        requires li <= MAX_CANDIDATES
+        terminates by MAX_CANDIDATES - li
+    {
+        let lc: u64 = a.local_count;
+        match li < lc && li < MAX_CANDIDATES {
+            true -> add_remote_loop(a, li, 0),
+            false -> {}
+        };
+        transition li == MAX_CANDIDATES {
+            true -> {},
+            false -> add_local_loop(a, li + 1)
+        }
+    }
+
+    machine add_remote_loop(
+        a: @mutable Agent,
+        li: u64,
+        ri: u64
+    )
+        requires li < MAX_CANDIDATES && ri <= MAX_CANDIDATES
+        terminates by MAX_CANDIDATES - ri
+    {
+        let rc: u64 = a.remote_count;
+        let can: bool8 = ri < rc && ri < MAX_CANDIDATES && a.local_cands[li].family == a.remote_cands[ri].family && a.local_cands[li].component_id == a.remote_cands[ri].component_id;
+        match can {
+            true -> {
+                let g_prio: u32 = match a.controlling {
+                    true -> a.local_cands[li].priority,
+                    false -> a.remote_cands[ri].priority
+                };
+                let d_prio: u32 = match a.controlling {
+                    true -> a.remote_cands[ri].priority,
+                    false -> a.local_cands[li].priority
+                };
+                let pp: u64 = pair_priority(g_prio, d_prio);
+                insert_pair_sorted(a, li, ri, pp);
+            },
+            false -> {}
+        };
+        transition ri == MAX_CANDIDATES {
+            true -> {},
+            false -> add_remote_loop(a, li, ri + 1)
+        }
+    }
+
+    machine insert_pair_sorted(
+        a: @mutable Agent,
+        li: u64,
+        ri: u64,
+        pp: u64
+    ) {
+        let count: u64 = a.pair_count;
+        match count < MAX_PAIRS {
+            true -> {
+                let pos: u64 = find_pos(a, count, pp, 0);
+                shift_right(a, count, pos);
+                a.pairs[pos] = CandidatePair {
+                    active: true,
+                    local_idx: li,
+                    remote_idx: ri,
+                    priority: pp,
+                    state: PAIR_FROZEN,
+                    nominated: false,
+                    triggered: false,
+                    last_consent_ms: 0
+                };
+                a.pair_count = count + 1;
+            },
+            false -> {}
+        };
+    }
+
+    machine find_pos(
+        a: @Agent,
+        count: u64,
+        pp: u64,
+        idx: u64
+    ) -> u64
+        requires count <= MAX_PAIRS && idx <= count
+        ensures result <= count
+        terminates by count - idx
+    {
+        let higher: bool8 = idx < count && pp > a.pairs[idx].priority;
+        transition {
+            idx == count || higher -> idx,
+            _ -> find_pos(a, count, pp, idx + 1)
+        }
+    }
+
+    machine shift_right(
+        a: @mutable Agent,
+        cur: u64,
+        target: u64
+    )
+        requires cur < MAX_PAIRS && target <= cur
+        terminates by cur - target
+    {
+        match cur > target {
+            true -> {
+                a.pairs[cur] = a.pairs[cur - 1];
+            },
+            false -> {}
+        };
+        transition cur == target {
+            true -> {},
+            false -> shift_right(a, cur - 1, target)
+        }
+    }
+
+    machine unfreeze_highest(
+        a: @mutable Agent
+    ) {
+        match a.pair_count > 0 {
+            true -> {
+                a.pairs[0].state = PAIR_WAITING;
+            },
+            false -> {}
+        };
+    }
+}
+
+// Pick next check to send (triggered WAITING pair first, else highest-priority WAITING or FROZEN pair).
+// Transitions the chosen pair to IN_PROGRESS and returns its index (or MAX_PAIRS if none).
+public machine next_check(
+    agent: @mutable Agent
+) -> u64
+    ensures result <= MAX_PAIRS
+    reaches none
+{
+    let count: u64 = match agent.pair_count <= MAX_PAIRS {
+        true -> agent.pair_count,
+        false -> MAX_PAIRS
+    };
+    let trig: u64 = scan(agent, count, true, PAIR_WAITING, 0);
+    let wait: u64 = match trig < count {
+        true -> trig,
+        false -> scan(agent, count, false, PAIR_WAITING, 0)
+    };
+    let chosen: u64 = match wait < count {
+        true -> wait,
+        false -> scan(agent, count, false, PAIR_FROZEN, 0)
+    };
+    let chosen_res: u64 = match chosen < count {
+        true -> {
+            agent.pairs[chosen].state = PAIR_IN_PROGRESS;
+            agent.pairs[chosen].triggered = false;
+            chosen
+        },
+        false -> MAX_PAIRS
+    };
+    chosen_res
+
+    machine scan(
+        a: @Agent,
+        count: u64,
+        want_trig: bool8,
+        want_state: u8,
+        idx: u64
+    ) -> u64
+        requires count <= MAX_PAIRS && idx <= count
+        ensures result <= count
+        terminates by count - idx
+    {
+        let hit: bool8 = idx < count && a.pairs[idx].state == want_state && (!want_trig || a.pairs[idx].triggered);
+        transition {
+            idx == count || hit -> idx,
+            _ -> scan(a, count, want_trig, want_state, idx + 1)
+        }
+    }
+}
+
+// Record STUN Binding check response for pair `pair_idx`.
+public machine on_check_response(
+    agent: @mutable Agent,
+    pair_idx: u64,
+    succeeded: bool8,
+    now_ms: u64
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = pair_idx < agent.pair_count && pair_idx < MAX_PAIRS && agent.pairs[pair_idx].state == PAIR_IN_PROGRESS;
+    match valid {
+        true -> {
+            match succeeded {
+                true -> {
+                    agent.pairs[pair_idx].state = PAIR_SUCCEEDED;
+                    agent.pairs[pair_idx].last_consent_ms = now_ms;
+                },
+                false -> {
+                    agent.pairs[pair_idx].state = PAIR_FAILED;
+                }
+            };
+        },
+        false -> {}
+    };
+    valid
+}
+
+// Nominate a SUCCEEDED pair (selecting it as the active media transport path).
+public machine nominate_pair(
+    agent: @mutable Agent,
+    pair_idx: u64
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = pair_idx < agent.pair_count && pair_idx < MAX_PAIRS && agent.pairs[pair_idx].state == PAIR_SUCCEEDED;
+    match valid {
+        true -> {
+            agent.pairs[pair_idx].nominated = true;
+            agent.selected_pair = pair_idx;
+        },
+        false -> {}
+    };
+    valid
+}
+
+// RFC 7675 consent freshness check on the selected pair.
+public machine consent_expired(
+    agent: @Agent,
+    now_ms: u64
+) -> bool8
+    reaches none
+{
+    let sp: u64 = agent.selected_pair;
+    transition sp >= MAX_PAIRS || sp >= agent.pair_count {
+        true -> true,
+        false -> (now_ms -| agent.pairs[sp].last_consent_ms) >= CONSENT_TIMEOUT_MS
+    }
+}
