@@ -63,4 +63,6 @@ check:
 	$(MAKE) -f tests/differential/tls-decrypt.mk check
 	$(MAKE) -f tests/differential/quic-decrypt.mk check
 	$(MAKE) -f tests/differential/session.mk check
+	$(MAKE) -f tests/differential/heuristic-query.mk check
+
 

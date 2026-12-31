@@ -139,4 +139,12 @@ inspect:
 	cat tests/replay/dns.pcap | timeout 10 build/inspect/inspect /dev/stdin --session >build/refused.bin 2>/dev/null ; test $$? = 3
 	test ! -s build/refused.bin
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --session --capacity 0 </dev/null 2>/dev/null ; test $$? = 2
+	(ulimit -s 3072; timeout 10 build/inspect/inspect tools/inspect/fixtures/application.pcap --decode auto </dev/null) >build/auto.jsonl
+	grep -Fq '"protocol":"http1","provenance":"negotiated","confidence":95,"negotiated":"websocket"' build/auto.jsonl
+	(ulimit -s 3072; timeout 10 build/inspect/inspect tools/inspect/fixtures/application.pcap --decode auto --port-fallback </dev/null) >build/auto-fb.jsonl
+	grep -Fq '"protocol":"tls","provenance":"port","confidence":50' build/auto-fb.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --tsv dns.id,ipv4.length --where 'dns.qname ~= "^ex[a-z]+\.test$$" && ipv4.length - ipv4.header_length >= 50' </dev/null >build/regex-arith.tsv
+	printf 'packet\tdns.id\tipv4.length\n2\t4660\t74\n' | cmp - build/regex-arith.tsv
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --where 'dns.qname ~= "[bad"' </dev/null 2>/dev/null ; test $$? = 2
+
 
