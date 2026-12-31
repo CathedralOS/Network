@@ -81,4 +81,23 @@ identifiers. `Refused` covers unsupported response policy or a peer header
 limit, `Reset` covers stream reset or a failed drain, `Invalid` signals
 a framing or session error and `Limit` signals a resource ceiling.
 
+## Pure HTTP/2 server and gRPC framing
+
+Use [server.omg](server.omg) for a pure (`reaches none`) RFC 9113 HTTP/2
+server state machine supporting up to 32 concurrent client-initiated odd
+streams (`MAX_STREAMS`):
+
+- `step_input` validates the 24-byte client connection preface, handles
+  `SETTINGS`/`ACK`, `PING`/`ACK`, `WINDOW_UPDATE`, `RST_STREAM`, `GOAWAY`,
+  HPACK request `HEADERS` (with dynamic table state via
+  [hpack.omg](../../../protocols/http2/hpack.omg)), and `DATA` frames while
+  strictly enforcing connection and per-stream receive windows.
+- `write_server_settings`, `write_settings_ack`, `write_ping_ack`,
+  `write_response_headers`, `write_response_data`, `write_trailers` (for
+  gRPC `grpc-status` trailing `HEADERS` with `END_STREAM|END_HEADERS`),
+  `write_rst_stream`, and `write_goaway` serialize bounded HTTP/2 frames.
+- See [server_tests.omg](server_tests.omg) for multiplexed gRPC + GET
+  sessions, flow-control accounting, and invalid preface / even-stream
+  refusals.
+
 Run `make check-clients/http/http2` at the repository root.

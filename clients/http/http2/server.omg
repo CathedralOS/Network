@@ -1,0 +1,728 @@
+// Pure, formally verified HTTP/2 Server + gRPC framing state machine (RFC 9113 / RFC 7541, `reaches none`).
+// Features:
+//   - Validates 24-byte client connection preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`)
+//   - Multiplexes up to 32 concurrent odd client streams with strict monotonic stream ID enforcement
+//   - Full dynamic-table HPACK decoding (`protocols/http2/hpack.omg`) of request pseudo-headers
+//     (`:method`, `:scheme`, `:authority`, `:path`) and application headers
+//   - Connection and per-stream flow-control credit tracking + `WINDOW_UPDATE`, `PING` ACK,
+//     `SETTINGS` / `SETTINGS ACK`, `RST_STREAM`, and graceful `GOAWAY`
+//   - Response HEADERS + DATA + trailing HEADERS (including `grpc-status` trailers for gRPC!)
+use {network_http2}/frame.omg as h2f;
+use {network_http2}/hpack.omg;
+use {network_http2}/write.omg as h2w;
+use {omega}/language/core/collections/slice.omg;
+
+public const MAX_STREAMS: u64 = 32;
+public const INITIAL_WINDOW: u64 = 65535;
+public const MAX_FRAME_PAYLOAD: u64 = 16384;
+
+public const STREAM_IDLE: u8 = 0;
+public const STREAM_OPEN: u8 = 1;
+public const STREAM_HALF_CLOSED_REMOTE: u8 = 2;
+public const STREAM_CLOSED: u8 = 3;
+
+public const EV_MORE: u8 = 0;
+public const EV_PREFACE_OK: u8 = 1;
+public const EV_SETTINGS: u8 = 2;
+public const EV_HEADERS: u8 = 3;
+public const EV_DATA: u8 = 4;
+public const EV_PING: u8 = 5;
+public const EV_WINDOW_UPDATE: u8 = 6;
+public const EV_RST_STREAM: u8 = 7;
+public const EV_GOAWAY: u8 = 8;
+public const EV_PROTOCOL_ERROR: u8 = 9;
+public const EV_FLOW_ERROR: u8 = 10;
+
+public const ERR_NO_ERROR: u32 = 0;
+public const ERR_PROTOCOL_ERROR: u32 = 1;
+public const ERR_FLOW_CONTROL_ERROR: u32 = 3;
+public const ERR_STREAM_CLOSED: u32 = 5;
+
+public data StreamSlot [copy] {
+    # 1 state: u8;
+    # 2 stream_id: u64;
+    # 3 send_window: u64;
+    # 4 recv_window: u64;
+    # 5 received_bytes: u64;
+    # 6 sent_bytes: u64;
+}
+
+public data ServerSession {
+    # 1 preface_received: bool8;
+    # 2 failed: bool8;
+    # 3 goaway_sent: bool8;
+    # 4 last_stream_id: u64;
+    # 5 conn_send_window: u64;
+    # 6 conn_recv_window: u64;
+    # 7 peer_max_frame: u64;
+    # 8 frame_state: |h2f|::State;
+    # 9 hpack_ctx: |hpack|::Context;
+    # 10 active_streams: u64;
+    # 11 streams: [StreamSlot; 32];
+}
+
+public data ServerEvent [copy] {
+    # 1 kind: u8;
+    # 2 consumed: u64;
+    # 3 stream_id: u64;
+    # 4 end_stream: bool8;
+    # 5 data_offset: u64;
+    # 6 data_length: u64;
+    # 7 error_code: u32;
+    # 8 ping_data: [u8; 8];
+}
+
+public machine init(
+) -> ServerSession
+    reaches none
+{
+    mutable sess: ServerSession;
+    sess.conn_send_window = INITIAL_WINDOW;
+    sess.conn_recv_window = INITIAL_WINDOW;
+    sess.peer_max_frame = MAX_FRAME_PAYLOAD;
+    move sess
+}
+
+// Emit server initial SETTINGS frame (9 bytes empty SETTINGS + MAX_CONCURRENT_STREAMS=32 = 15 bytes).
+public machine write_server_settings(
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let ok: bool8 = out.length >= 15 && |h2w|::header(out, |h2f|::SETTINGS, 0u8, 0, 6);
+    match ok && out.length >= 15 {
+        true -> {
+            // SETTINGS_MAX_CONCURRENT_STREAMS (id=3) = 32
+            out[9] = 0u8;
+            out[10] = 3u8;
+            out[11] = 0u8;
+            out[12] = 0u8;
+            out[13] = 0u8;
+            out[14] = 32u8;
+        },
+        false -> {}
+    };
+    transition ok {
+        true -> 15,
+        false -> 0
+    }
+}
+
+// Emit a 9-byte SETTINGS ACK frame.
+public machine write_settings_ack(
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let ok: bool8 = out.length >= 9 && |h2w|::header(out, |h2f|::SETTINGS, 1u8, 0, 0);
+    transition ok {
+        true -> 9,
+        false -> 0
+    }
+}
+
+// Emit a 17-byte PING ACK frame echoing the client's 8-byte opaque payload.
+public machine write_ping_ack(
+    out: @mutable [u8],
+    opaque: @[u8; 8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let ok: bool8 = out.length >= 17 && |h2w|::header(out, |h2f|::PING, 1u8, 0, 8) && |slice|::copy_range::<u8>(@opaque[..], out, 0, 9, 8);
+    transition ok {
+        true -> 17,
+        false -> 0
+    }
+}
+
+// Emit a 17-byte graceful GOAWAY frame (last_stream_id + error_code).
+public machine write_goaway(
+    sess: @mutable ServerSession,
+    out: @mutable [u8],
+    error_code: u32
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let ok: bool8 = out.length >= 17 && |h2w|::header(out, |h2f|::GOAWAY, 0u8, 0, 8);
+    match ok && out.length >= 17 {
+        true -> {
+            let lsid: u64 = sess.last_stream_id;
+            out[9] = ((lsid >> 24u64) & 0x7fu64) as u8;
+            out[10] = ((lsid >> 16u64) & 255u64) as u8;
+            out[11] = ((lsid >> 8u64) & 255u64) as u8;
+            out[12] = (lsid & 255u64) as u8;
+            out[13] = ((error_code >> 24u32) & 255u32) as u8;
+            out[14] = ((error_code >> 16u32) & 255u32) as u8;
+            out[15] = ((error_code >> 8u32) & 255u32) as u8;
+            out[16] = (error_code & 255u32) as u8;
+            sess.goaway_sent = true;
+        },
+        false -> {}
+    };
+    transition ok {
+        true -> 17,
+        false -> 0
+    }
+}
+
+// Emit a 13-byte RST_STREAM frame and close the stream slot.
+public machine write_rst_stream(
+    sess: @mutable ServerSession,
+    out: @mutable [u8],
+    stream_id: u64,
+    error_code: u32
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let ok: bool8 = stream_id > 0 && out.length >= 13 && |h2w|::header(out, |h2f|::RST_STREAM, 0u8, stream_id, 4);
+    match ok && out.length >= 13 {
+        true -> {
+            out[9] = ((error_code >> 24u32) & 255u32) as u8;
+            out[10] = ((error_code >> 16u32) & 255u32) as u8;
+            out[11] = ((error_code >> 8u32) & 255u32) as u8;
+            out[12] = (error_code & 255u32) as u8;
+            close_stream(sess, stream_id);
+        },
+        false -> {}
+    };
+    transition ok {
+        true -> 13,
+        false -> 0
+    }
+}
+
+machine find_stream(
+    sess: @ServerSession,
+    stream_id: u64,
+    idx: u64
+) -> u64
+    requires idx <= MAX_STREAMS
+    ensures result <= MAX_STREAMS
+    terminates by MAX_STREAMS - idx
+    reaches none
+{
+    transition {
+        idx == MAX_STREAMS -> MAX_STREAMS,
+        sess.streams[idx].state != STREAM_IDLE && sess.streams[idx].stream_id == stream_id -> idx,
+        _ -> find_stream(sess, stream_id, idx + 1)
+    }
+}
+
+machine find_free_stream(
+    sess: @ServerSession,
+    idx: u64
+) -> u64
+    requires idx <= MAX_STREAMS
+    ensures result <= MAX_STREAMS
+    terminates by MAX_STREAMS - idx
+    reaches none
+{
+    transition {
+        idx == MAX_STREAMS -> MAX_STREAMS,
+        sess.streams[idx].state == STREAM_IDLE || sess.streams[idx].state == STREAM_CLOSED -> idx,
+        _ -> find_free_stream(sess, idx + 1)
+    }
+}
+
+machine close_stream(
+    sess: @mutable ServerSession,
+    stream_id: u64
+)
+    reaches none
+{
+    let idx: u64 = find_stream(sess, stream_id, 0);
+    match idx < MAX_STREAMS && sess.streams[idx].state != STREAM_CLOSED {
+        true -> {
+            sess.streams[idx].state = STREAM_CLOSED;
+            sess.active_streams = sess.active_streams -| 1;
+        },
+        false -> {}
+    };
+}
+
+// Feed incoming client wire bytes to the HTTP/2 server state machine.
+// On `EV_HEADERS`, the caller's `block` receives the decoded HPACK header block!
+public machine step_input(
+    sess: @mutable ServerSession,
+    bytes: @[u8],
+    block: @mutable |hpack|::Block
+) -> ServerEvent
+    ensures result.consumed <= bytes.length
+    reaches none
+{
+    transition {
+        sess.failed -> ServerEvent { kind: EV_PROTOCOL_ERROR, error_code: ERR_PROTOCOL_ERROR, .. },
+        !sess.preface_received -> check_preface(sess, bytes),
+        _ -> read_frame(sess, bytes, block)
+    }
+
+    machine check_preface(
+        sess: @mutable ServerSession,
+        bytes: @[u8]
+    ) -> ServerEvent
+        ensures result.consumed <= bytes.length
+    {
+        let have24: bool8 = bytes.length >= 24;
+        let matches: bool8 = have24 && |slice|::bytes_equal(@bytes[0..24], "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        match {
+            !have24 -> {},
+            matches -> {
+                sess.preface_received = true;
+            },
+            _ -> {
+                sess.failed = true;
+            }
+        };
+        transition {
+            !have24 -> ServerEvent { kind: EV_MORE, .. },
+            matches -> ServerEvent { kind: EV_PREFACE_OK, consumed: 24, .. },
+            _ -> ServerEvent { kind: EV_PROTOCOL_ERROR, error_code: ERR_PROTOCOL_ERROR, .. }
+        }
+    }
+
+    machine read_frame(
+        sess: @mutable ServerSession,
+        bytes: @[u8],
+        block: @mutable |hpack|::Block
+    ) -> ServerEvent
+        ensures result.consumed <= bytes.length
+    {
+        let frame: |h2f|::Frame = |h2f|::next(@mutable sess.frame_state, bytes, false, MAX_FRAME_PAYLOAD);
+        let wire_len: u64 = 9 +| frame.length;
+        let valid_ok: bool8 = frame.status == |h2f|::OK && wire_len <= bytes.length;
+        let ev: ServerEvent = match {
+            frame.status == |h2f|::SHORT -> ServerEvent { kind: EV_MORE, .. },
+            !valid_ok -> {
+                sess.failed = true;
+                ServerEvent { kind: EV_PROTOCOL_ERROR, error_code: ERR_PROTOCOL_ERROR, .. }
+            },
+            frame.kind == |h2f|::SETTINGS -> ServerEvent {
+                    kind: EV_SETTINGS,
+                    consumed: wire_len,
+                    end_stream: (frame.flags & 1u8) != 0u8,
+                    ..
+                },
+            frame.kind == |h2f|::PING -> {
+                mutable pdata: [u8; 8];
+                match frame.size == 8 && frame.start + 8 <= bytes.length {
+                    true -> {
+                        _ = |slice|::copy_range::<u8>(bytes, @mutable pdata[..], frame.start, 0, 8);
+                    },
+                    false -> {}
+                };
+                ServerEvent {
+                    kind: EV_PING,
+                    consumed: wire_len,
+                    end_stream: (frame.flags & 1u8) != 0u8,
+                    ping_data: pdata,
+                    ..
+                }
+            },
+            frame.kind == |h2f|::WINDOW_UPDATE -> {
+                let inc: u64 = frame.value;
+                match {
+                    inc == 0 -> {
+                        sess.failed = true;
+                        ServerEvent { kind: EV_PROTOCOL_ERROR, error_code: ERR_PROTOCOL_ERROR, .. }
+                    },
+                    frame.stream == 0 -> {
+                        let next_w: u64 = sess.conn_send_window +| inc;
+                        match next_w > 2147483647 {
+                            true -> {
+                                sess.failed = true;
+                                ServerEvent { kind: EV_FLOW_ERROR, error_code: ERR_FLOW_CONTROL_ERROR, .. }
+                            },
+                            false -> {
+                                sess.conn_send_window = next_w;
+                                ServerEvent { kind: EV_WINDOW_UPDATE, consumed: wire_len, stream_id: 0, .. }
+                            }
+                        }
+                    },
+                    _ -> {
+                        let sidx: u64 = find_stream(sess, frame.stream, 0);
+                        match sidx < MAX_STREAMS {
+                            true -> {
+                                let next_sw: u64 = sess.streams[sidx].send_window +| inc;
+                                match next_sw > 2147483647 {
+                                    true ->
+                                        ServerEvent {
+                                            kind: EV_FLOW_ERROR,
+                                            consumed: wire_len,
+                                            stream_id: frame.stream,
+                                            error_code: ERR_FLOW_CONTROL_ERROR,
+                                            ..
+                                        },
+                                    false -> {
+                                        sess.streams[sidx].send_window = next_sw;
+                                        ServerEvent {
+                                            kind: EV_WINDOW_UPDATE,
+                                            consumed: wire_len,
+                                            stream_id: frame.stream,
+                                            ..
+                                        }
+                                    }
+                                }
+                            },
+                            false -> ServerEvent {
+                                    kind: EV_WINDOW_UPDATE,
+                                    consumed: wire_len,
+                                    stream_id: frame.stream,
+                                    ..
+                                }
+                        }
+                    }
+                }
+            },
+            frame.kind == |h2f|::RST_STREAM -> {
+                close_stream(sess, frame.stream);
+                ServerEvent {
+                    kind: EV_RST_STREAM,
+                    consumed: wire_len,
+                    stream_id: frame.stream,
+                    error_code: (frame.value & 0xffffffff) as u32,
+                    ..
+                }
+            },
+            frame.kind == |h2f|::GOAWAY -> ServerEvent {
+                    kind: EV_GOAWAY,
+                    consumed: wire_len,
+                    stream_id: frame.value,
+                    ..
+                },
+            frame.kind == |h2f|::HEADERS -> handle_headers(sess, bytes, frame, wire_len, block),
+            frame.kind == |h2f|::DATA -> handle_data(sess, frame, wire_len),
+            _ -> ServerEvent { kind: EV_SETTINGS, consumed: wire_len, .. }
+        };
+        ev
+    }
+
+    machine handle_headers(
+        sess: @mutable ServerSession,
+        bytes: @[u8],
+        frame: |h2f|::Frame,
+        wire_len: u64,
+        block: @mutable |hpack|::Block
+    ) -> ServerEvent
+        requires wire_len <= bytes.length && frame.start <= bytes.length && frame.size <= bytes.length - frame.start
+        ensures result.consumed <= bytes.length
+    {
+        let sid: u64 = frame.stream;
+        let is_odd: bool8 = (sid & 1u64) == 1u64;
+        let existing: u64 = find_stream(sess, sid, 0);
+        let free_i: u64 = find_free_stream(sess, 0);
+        let valid_new: bool8 = existing == MAX_STREAMS && is_odd && sid > sess.last_stream_id && free_i < MAX_STREAMS;
+        let valid_existing: bool8 = existing < MAX_STREAMS && sess.streams[existing].state == STREAM_OPEN;
+        let ok_stream: bool8 = valid_new || valid_existing;
+        let ev: ServerEvent = match !ok_stream {
+            true -> {
+                sess.failed = true;
+                ServerEvent {
+                    kind: EV_PROTOCOL_ERROR,
+                    error_code: ERR_PROTOCOL_ERROR,
+                    stream_id: sid,
+                    ..
+                }
+            },
+            false -> {
+                _ = |hpack|::decode(@mutable sess.hpack_ctx, @bytes[frame.start..(frame.start + frame.size)], block);
+                match block.status != |hpack|::OK {
+                    true -> {
+                        sess.failed = true;
+                        ServerEvent {
+                            kind: EV_PROTOCOL_ERROR,
+                            error_code: ERR_PROTOCOL_ERROR,
+                            stream_id: sid,
+                            ..
+                        }
+                    },
+                    false -> {
+                        let next_st: u8 = match frame.end_stream {
+                            true -> STREAM_HALF_CLOSED_REMOTE,
+                            false -> STREAM_OPEN
+                        };
+                        match valid_new && free_i < MAX_STREAMS {
+                            true -> {
+                                sess.last_stream_id = sid;
+                                sess.streams[free_i] = StreamSlot {
+                                    state: next_st,
+                                    stream_id: sid,
+                                    send_window: INITIAL_WINDOW,
+                                    recv_window: INITIAL_WINDOW,
+                                    received_bytes: 0,
+                                    sent_bytes: 0
+                                };
+                                sess.active_streams = sess.active_streams +| 1;
+                            },
+                            false -> {
+                                match existing < MAX_STREAMS {
+                                    true -> {
+                                        sess.streams[existing].state = next_st;
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                        ServerEvent {
+                            kind: EV_HEADERS,
+                            consumed: wire_len,
+                            stream_id: sid,
+                            end_stream: frame.end_stream,
+                            ..
+                        }
+                    }
+                }
+            }
+        };
+        ev
+    }
+
+    machine handle_data(
+        sess: @mutable ServerSession,
+        frame: |h2f|::Frame,
+        wire_len: u64
+    ) -> ServerEvent
+        requires wire_len <= 16777224
+        ensures result.consumed <= wire_len
+    {
+        let sid: u64 = frame.stream;
+        let idx: u64 = find_stream(sess, sid, 0);
+        let ev: ServerEvent = match idx < MAX_STREAMS {
+            false -> ServerEvent {
+                    kind: EV_PROTOCOL_ERROR,
+                    consumed: wire_len,
+                    stream_id: sid,
+                    error_code: ERR_STREAM_CLOSED,
+                    ..
+                },
+            true -> {
+                let is_open: bool8 = sess.streams[idx].state == STREAM_OPEN;
+                let cw: u64 = sess.conn_recv_window;
+                let sw: u64 = sess.streams[idx].recv_window;
+                let flen: u64 = frame.length;
+                match !is_open {
+                    true -> ServerEvent {
+                            kind: EV_PROTOCOL_ERROR,
+                            consumed: wire_len,
+                            stream_id: sid,
+                            error_code: ERR_STREAM_CLOSED,
+                            ..
+                        },
+                    false ->
+                        match flen <= cw && flen <= sw {
+                            false -> {
+                                sess.failed = true;
+                                ServerEvent {
+                                    kind: EV_FLOW_ERROR,
+                                    consumed: wire_len,
+                                    stream_id: sid,
+                                    error_code: ERR_FLOW_CONTROL_ERROR,
+                                    ..
+                                }
+                            },
+                            true -> {
+                                sess.conn_recv_window = cw - flen;
+                                sess.streams[idx].recv_window = sw - flen;
+                                sess.streams[idx].received_bytes = sess.streams[idx].received_bytes +| frame.size;
+                                match frame.end_stream {
+                                    true -> {
+                                        sess.streams[idx].state = STREAM_HALF_CLOSED_REMOTE;
+                                    },
+                                    false -> {}
+                                };
+                                ServerEvent {
+                                    kind: EV_DATA,
+                                    consumed: wire_len,
+                                    stream_id: sid,
+                                    end_stream: frame.end_stream,
+                                    data_offset: frame.start,
+                                    data_length: frame.size,
+                                    ..
+                                }
+                            }
+                        }
+                }
+            }
+        };
+        ev
+    }
+}
+
+// Helper: append literal HPACK header without indexing (0x00 + len + name + len + value).
+// Requires name.length < 127 and value.length < 127 (all standard status/content-type/grpc-status headers).
+machine put_hpack_literal(
+    out: @mutable [u8],
+    pos: u64,
+    name: @[u8],
+    value: @[u8]
+) -> u64
+    requires pos <= out.length
+    ensures result <= out.length
+    reaches none
+{
+    let nlen: u64 = name.length;
+    let vlen: u64 = value.length;
+    let rem: u64 = out.length - pos;
+    let next_pos: u64 = match nlen < 127 && vlen < 127 {
+        false -> pos,
+        true -> {
+            let needed: u64 = 3 + nlen + vlen;
+            match needed <= rem {
+                false -> pos,
+                true -> {
+                    out[pos] = 0x00u8;
+                    out[pos + 1] = nlen as u8;
+                    let c1: bool8 = |slice|::copy_range::<u8>(name, out, 0, pos + 2, nlen);
+                    let voff: u64 = pos + 2 + nlen;
+                    out[voff] = vlen as u8;
+                    let c2: bool8 = |slice|::copy_range::<u8>(value, out, 0, voff + 1, vlen);
+                    match c1 && c2 {
+                        true -> pos + needed,
+                        false -> pos
+                    }
+                }
+            }
+        }
+    };
+    next_pos
+}
+
+// Emit an HTTP/2 response HEADERS frame (:status + content-type) for `stream_id`.
+public machine write_response_headers(
+    out: @mutable [u8],
+    stream_id: u64,
+    status_str: @[u8],
+    content_type: @[u8],
+    end_stream: bool8
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let can: bool8 = stream_id > 0 && out.length >= 16;
+    transition !can {
+        true -> 0,
+        false -> encode_hdrs(out, stream_id, status_str, content_type, end_stream)
+    }
+
+    machine encode_hdrs(
+        out: @mutable [u8],
+        stream_id: u64,
+        status_str: @[u8],
+        content_type: @[u8],
+        end_stream: bool8
+    ) -> u64
+        requires out.length >= 16
+        ensures result <= out.length
+    {
+        let p1: u64 = put_hpack_literal(out, 9, ":status", status_str);
+        let p2: u64 = match content_type.length > 0 {
+            true -> put_hpack_literal(out, p1, "content-type", content_type),
+            false -> p1
+        };
+        let payload_len: u64 = p2 -| 9;
+        let flags: u8 = match end_stream {
+            true -> 0x05u8, // END_STREAM | END_HEADERS
+            false -> 0x04u8 // END_HEADERS
+        };
+        let ok: bool8 = payload_len > 0 && |h2w|::header(out, |h2f|::HEADERS, flags, stream_id, payload_len);
+        transition ok {
+            true -> p2,
+            false -> 0
+        }
+    }
+}
+
+// Emit an HTTP/2 DATA frame respecting connection and per-stream send flow-control windows.
+public machine write_response_data(
+    sess: @mutable ServerSession,
+    out: @mutable [u8],
+    stream_id: u64,
+    payload: @[u8],
+    end_stream: bool8
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let idx: u64 = find_stream(sess, stream_id, 0);
+    let written: u64 = match idx < MAX_STREAMS {
+        false -> 0,
+        true -> {
+            let st: u8 = sess.streams[idx].state;
+            let cw: u64 = sess.conn_send_window;
+            let sw: u64 = sess.streams[idx].send_window;
+            let plen: u64 = payload.length;
+            let can_send: bool8 = (st == STREAM_OPEN || st == STREAM_HALF_CLOSED_REMOTE) && plen <= MAX_FRAME_PAYLOAD && plen <= cw && plen <= sw
+                && out.length >= 9 && plen <= out.length - 9;
+            match can_send {
+                false -> 0,
+                true -> {
+                    let flags: u8 = match end_stream {
+                        true -> 0x01u8,
+                        false -> 0x00u8
+                    };
+                    let ok_h: bool8 = |h2w|::header(out, |h2f|::DATA, flags, stream_id, plen);
+                    let ok_b: bool8 = ok_h && |slice|::copy_range::<u8>(payload, out, 0, 9, plen);
+                    match ok_b {
+                        true -> {
+                            sess.conn_send_window = cw - plen;
+                            sess.streams[idx].send_window = sw - plen;
+                            sess.streams[idx].sent_bytes = sess.streams[idx].sent_bytes +| plen;
+                            match end_stream {
+                                true -> close_stream(sess, stream_id),
+                                false -> {}
+                            };
+                            9 + plen
+                        },
+                        false -> 0
+                    }
+                }
+            }
+        }
+    };
+    written
+}
+
+// Emit an HTTP/2 trailing HEADERS frame (with END_STREAM|END_HEADERS), e.g. gRPC `grpc-status: 0`.
+public machine write_trailers(
+    sess: @mutable ServerSession,
+    out: @mutable [u8],
+    stream_id: u64,
+    trailer_name: @[u8],
+    trailer_value: @[u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let can: bool8 = stream_id > 0 && out.length >= 16 && trailer_name.length > 0;
+    transition !can {
+        true -> 0,
+        false -> encode_tr(sess, out, stream_id, trailer_name, trailer_value)
+    }
+
+    machine encode_tr(
+        sess: @mutable ServerSession,
+        out: @mutable [u8],
+        stream_id: u64,
+        trailer_name: @[u8],
+        trailer_value: @[u8]
+    ) -> u64
+        requires out.length >= 16
+        ensures result <= out.length
+    {
+        let p1: u64 = put_hpack_literal(out, 9, trailer_name, trailer_value);
+        let payload_len: u64 = p1 -| 9;
+        let ok: bool8 = payload_len > 0 && |h2w|::header(out, |h2f|::HEADERS, 0x05u8, stream_id, payload_len);
+        match ok {
+            true -> close_stream(sess, stream_id),
+            false -> {}
+        };
+        transition ok {
+            true -> p1,
+            false -> 0
+        }
+    }
+}

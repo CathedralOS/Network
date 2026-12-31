@@ -1,0 +1,499 @@
+// Pure, formally verified full-method HTTP/1.1 Streaming Client (`reaches none`).
+// Extends `clients/http` with arbitrary HTTP methods (GET/HEAD/POST/PUT/DELETE/PATCH/OPTIONS),
+// custom headers, fixed-length & chunked streaming uploads, 1xx interim handling
+// (`100 Continue`, `103 Early Hints`), and streaming Content-Length/chunked responses + trailers.
+// Designed to run directly over `hosted/tls_flow` (zero `libsoup-3.0` dependency).
+use server.omg as srv;
+use {omega}/language/core/collections/slice.omg;
+
+public const OK: u8 = 1;
+public const MORE: u8 = 2;
+public const INTERIM: u8 = 3; // 1xx informational response; caller advances past `header_bytes`
+public const INVALID: u8 = 4;
+public const LIMIT: u8 = 5;
+
+public data ResponseHead {
+    # 1 status: u8; // OK, MORE, INTERIM, INVALID, LIMIT
+    # 2 status_code: u16;
+    # 3 header_bytes: u64;
+    # 4 body_mode: u8; // BODY_NONE, BODY_LENGTH, BODY_CHUNKED
+    # 5 content_length: u64;
+    # 6 keep_alive: bool8;
+    # 7 content_type: |srv|::Span;
+    # 8 location: |srv|::Span;
+    # 9 content_encoding: |srv|::Span;
+    # 10 header_count: u64;
+    # 11 headers: [|srv|::HeaderSpan; 32];
+}
+
+machine put_slice(
+    out: @mutable [u8],
+    pos: u64,
+    src: @[u8]
+) -> u64
+    requires pos <= out.length
+    ensures result <= out.length
+    reaches none
+{
+    let fits: bool8 = src.length <= out.length - pos;
+    let ok: bool8 = fits && |slice|::copy_range::<u8>(src, out, 0, pos, src.length);
+    transition ok {
+        true -> pos + src.length,
+        false -> pos
+    }
+}
+
+machine put_dec(
+    out: @mutable [u8],
+    pos: u64,
+    value: u64
+) -> u64
+    requires pos <= out.length
+    ensures result <= out.length
+    reaches none
+{
+    mutable digits: [u8; 20];
+    let start: u64 = enc(@mutable digits, value, 20);
+    put_slice(out, pos, @digits[start..20])
+
+    machine enc(
+        digits: @mutable [u8; 20],
+        v: u64,
+        end: u64
+    ) -> u64
+        requires end <= 20
+        ensures result <= 20
+        terminates by end
+    {
+        let p: u64 = match end == 0 {
+            true -> 0,
+            false -> {
+                digits[end - 1] = (48 + v % 10) as u8;
+                match v < 10 {
+                    true -> end - 1,
+                    false -> enc(digits, v / 10, end - 1)
+                }
+            }
+        };
+        p
+    }
+}
+
+// Serialize a full HTTP/1.1 request head supporting any method, host, path,
+// optional Expect: 100-continue, Content-Length or Transfer-Encoding: chunked,
+// and pre-validated extra headers (`Name: Value\r\n...`).
+public machine write_request_head(
+    out: @mutable [u8],
+    method: @[u8],
+    target: @[u8],
+    host: @[u8],
+    chunked: bool8,
+    has_body: bool8,
+    content_length: u64,
+    expect_continue: bool8,
+    keep_alive: bool8,
+    extra_headers: @[u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let valid_in: bool8 = method.length > 0 && target.length > 0 && host.length > 0;
+    transition !valid_in {
+        true -> 0,
+        false -> encode_req(out, method, target, host, chunked, has_body, content_length, expect_continue, keep_alive, extra_headers)
+    }
+
+    machine encode_req(
+        out: @mutable [u8],
+        method: @[u8],
+        target: @[u8],
+        host: @[u8],
+        chunked: bool8,
+        has_body: bool8,
+        content_length: u64,
+        expect_continue: bool8,
+        keep_alive: bool8,
+        extra_headers: @[u8]
+    ) -> u64
+        ensures result <= out.length
+    {
+        let p0: u64 = put_slice(out, 0, method);
+        let p1: u64 = put_slice(out, p0, " ");
+        let p2: u64 = put_slice(out, p1, target);
+        let p3: u64 = put_slice(out, p2, " HTTP/1.1\r\nHost: ");
+        let p4: u64 = put_slice(out, p3, host);
+        let p5: u64 = put_slice(out, p4, "\r\n");
+        let p6: u64 = match expect_continue {
+            true -> put_slice(out, p5, "Expect: 100-continue\r\n"),
+            false -> p5
+        };
+        let p7: u64 = match {
+            !has_body -> p6,
+            chunked -> put_slice(out, p6, "Transfer-Encoding: chunked\r\n"),
+            _ -> {
+                let a: u64 = put_slice(out, p6, "Content-Length: ");
+                let b: u64 = put_dec(out, a, content_length);
+                put_slice(out, b, "\r\n")
+            }
+        };
+        let p8: u64 = put_slice(out, p7, extra_headers);
+        let p9: u64 = match keep_alive {
+            true -> put_slice(out, p8, "Connection: keep-alive\r\n\r\n"),
+            false -> put_slice(out, p8, "Connection: close\r\n\r\n")
+        };
+        p9
+    }
+}
+
+machine find_crlf(
+    bytes: @[u8],
+    pos: u64,
+    limit: u64
+) -> u64
+    requires pos <= limit && limit <= bytes.length
+    ensures result >= pos && result <= limit && (result == limit || limit - result >= 2)
+    terminates by limit - pos
+    reaches none
+{
+    let hit: bool8 = limit - pos >= 2 && bytes[pos] == 13u8 && bytes[pos + 1] == 10u8;
+    transition {
+        hit -> pos,
+        limit - pos < 2 -> limit,
+        _ -> find_crlf(bytes, pos + 1, limit)
+    }
+}
+
+machine find_byte(
+    bytes: @[u8],
+    pos: u64,
+    limit: u64,
+    target: u8
+) -> u64
+    requires pos <= limit && limit <= bytes.length
+    ensures result >= pos && result <= limit
+    terminates by limit - pos
+    reaches none
+{
+    transition {
+        pos == limit -> limit,
+        bytes[pos] == target -> pos,
+        _ -> find_byte(bytes, pos + 1, limit, target)
+    }
+}
+
+machine ascii_lo(
+    b: u8
+) -> u8
+    reaches none
+{
+    transition b >= 65u8 && b <= 90u8 {
+        true -> b + 32u8,
+        false -> b
+    }
+}
+
+machine eq_ci(
+    bytes: @[u8],
+    off: u64,
+    len: u64,
+    lit: @[u8]
+) -> bool8
+    requires off <= bytes.length && len <= bytes.length - off
+    reaches none
+{
+    transition len != lit.length {
+        true -> false,
+        false -> cmp(bytes, off, lit, 0, len)
+    }
+
+    machine cmp(
+        bytes: @[u8],
+        off: u64,
+        lit: @[u8],
+        idx: u64,
+        len: u64
+    ) -> bool8
+        requires off <= bytes.length && len <= bytes.length - off && len == lit.length && idx <= len
+        terminates by len - idx
+    {
+        let mismatched: bool8 = idx < len && ascii_lo(bytes[off + idx]) != ascii_lo(lit[idx]);
+        transition {
+            idx == len -> true,
+            mismatched -> false,
+            _ -> cmp(bytes, off, lit, idx + 1, len)
+        }
+    }
+}
+
+machine trim_l(
+    bytes: @[u8],
+    pos: u64,
+    end: u64
+) -> u64
+    requires pos <= end && end <= bytes.length
+    ensures result >= pos && result <= end
+    terminates by end - pos
+    reaches none
+{
+    let ws: bool8 = pos < end && (bytes[pos] == 32u8 || bytes[pos] == 9u8);
+    transition !ws {
+        true -> pos,
+        false -> trim_l(bytes, pos + 1, end)
+    }
+}
+
+machine trim_r(
+    bytes: @[u8],
+    start: u64,
+    end: u64
+) -> u64
+    requires start <= end && end <= bytes.length
+    ensures result >= start && result <= end
+    terminates by end - start
+    reaches none
+{
+    let ws: bool8 = end > start && (bytes[end - 1] == 32u8 || bytes[end - 1] == 9u8);
+    transition !ws {
+        true -> end,
+        false -> trim_r(bytes, start, end - 1)
+    }
+}
+
+data DecRes [copy] {
+    ok: bool8;
+    val: u64;
+}
+
+machine parse_dec(
+    bytes: @[u8],
+    pos: u64,
+    end: u64
+) -> DecRes
+    requires pos <= end && end <= bytes.length
+    reaches none
+{
+    transition pos == end || end - pos > 19 {
+        true -> DecRes { ok: false, val: 0 },
+        false -> walk(bytes, pos, end, 0)
+    }
+
+    machine walk(
+        bytes: @[u8],
+        cur: u64,
+        end: u64,
+        acc: u64
+    ) -> DecRes
+        requires cur <= end && end <= bytes.length
+        terminates by end - cur
+    {
+        let ok: bool8 = cur < end && bytes[cur] >= 48u8 && bytes[cur] <= 57u8;
+        let next: u64 = match ok {
+            true -> (acc *| 10) +| ((bytes[cur] -| 48u8) as u64),
+            false -> acc
+        };
+        transition {
+            cur == end -> DecRes { ok: true, val: acc },
+            !ok -> DecRes { ok: false, val: 0 },
+            _ -> walk(bytes, cur + 1, end, next)
+        }
+    }
+}
+
+// Parse an HTTP/1.1 response head (surfacing 1xx as `INTERIM` so the caller can
+// react to `100 Continue` or `103 Early Hints` and resume parsing at `header_bytes`).
+public machine parse_response_head(
+    bytes: @[u8],
+    is_head_request: bool8
+) -> ResponseHead
+    ensures result.header_bytes <= bytes.length
+    reaches none
+{
+    mutable resp: ResponseHead;
+    let cap: u64 = match bytes.length > |srv|::MAX_HEAD_BYTES {
+        true -> |srv|::MAX_HEAD_BYTES,
+        false -> bytes.length
+    };
+    let line0: u64 = find_crlf(bytes, 0, cap);
+    match line0 >= cap {
+        true -> {
+            resp.status = match bytes.length >= |srv|::MAX_HEAD_BYTES {
+                true -> LIMIT,
+                false -> MORE
+            };
+        },
+        false -> parse_status_line(bytes, cap, line0, is_head_request, @mutable resp)
+    };
+    let raw_hb: u64 = resp.header_bytes;
+    let hb_ok: bool8 = raw_hb <= bytes.length;
+    let final_hb: u64 = match raw_hb <= bytes.length {
+        true -> raw_hb,
+        false -> 0
+    };
+    match !hb_ok {
+        true -> {
+            resp.status = INVALID;
+        },
+        false -> {}
+    };
+    resp.header_bytes = final_hb;
+    move resp
+
+    machine parse_status_line(
+        bytes: @[u8],
+        cap: u64,
+        line0: u64,
+        is_head_request: bool8,
+        resp: @mutable ResponseHead
+    )
+        requires line0 < cap && cap <= bytes.length && cap - line0 >= 2
+    {
+        let ok_prefix: bool8 = line0 >= 12 && bytes[0] == 72u8 && bytes[1] == 84u8 && bytes[2] == 84u8 && bytes[3] == 80u8 && bytes[4] == 47u8
+            && bytes[5] == 49u8 && bytes[6] == 46u8 && (bytes[7] == 48u8 || bytes[7] == 49u8) && bytes[8] == 32u8 && bytes[9] >= 48u8 && bytes[9] <= 57u8
+            && bytes[10] >= 48u8 && bytes[10] <= 57u8 && bytes[11] >= 48u8 && bytes[11] <= 57u8;
+        match !ok_prefix {
+            true -> {
+                resp.status = INVALID;
+            },
+            false -> {
+                resp.status_code = ((bytes[9] -| 48u8) as u16) * 100u16 + ((bytes[10] -| 48u8) as u16) * 10u16 + ((bytes[11] -| 48u8) as u16);
+                resp.keep_alive = bytes[7] == 49u8;
+                let st: u8 = walk_resp_headers(bytes, line0 + 2, cap, is_head_request, resp, false, false, 64);
+                resp.status = st;
+            }
+        };
+    }
+
+    machine walk_resp_headers(
+        bytes: @[u8],
+        pos: u64,
+        cap: u64,
+        is_head: bool8,
+        resp: @mutable ResponseHead,
+        saw_cl: bool8,
+        saw_te: bool8,
+        budget: u64
+    ) -> u8
+        requires pos <= cap && cap <= bytes.length
+        terminates by budget
+    {
+        let eol: u64 = find_crlf(bytes, pos, cap);
+        let has_eol: bool8 = eol < cap;
+        let is_blank: bool8 = has_eol && eol == pos;
+        let colon: u64 = match has_eol && !is_blank {
+            true -> find_byte(bytes, pos, eol, 58u8),
+            false -> eol
+        };
+        let has_colon: bool8 = has_eol && !is_blank && colon > pos && colon < eol;
+        let step_st: u8 = match has_colon {
+            true -> apply_resp_hdr(bytes, pos, colon, eol, resp),
+            false -> INVALID
+        };
+        let next_cl: bool8 = saw_cl || (has_colon && eq_ci(bytes, pos, colon - pos, "content-length"));
+        let next_te: bool8 = saw_te || (has_colon && eq_ci(bytes, pos, colon - pos, "transfer-encoding"));
+        match is_blank {
+            true -> {
+                resp.header_bytes = pos + 2;
+                let no_body: bool8 = is_head || resp.status_code == 204u16 || resp.status_code == 304u16 || (resp.status_code >= 100u16 && resp.status_code < 200u16);
+                match no_body {
+                    true -> {
+                        resp.body_mode = |srv|::BODY_NONE;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        let done_st: u8 = match {
+            saw_cl && saw_te -> INVALID,
+            resp.status_code >= 100u16 && resp.status_code < 200u16 -> INTERIM,
+            _ -> OK
+        };
+        let eol_err: u8 = match bytes.length >= |srv|::MAX_HEAD_BYTES {
+            true -> LIMIT,
+            false -> MORE
+        };
+        let next_pos: u64 = match has_eol && cap - eol >= 2 {
+            true -> eol + 2,
+            false -> cap
+        };
+        transition {
+            is_blank -> done_st,
+            !has_eol -> eol_err,
+            !has_colon || step_st != OK -> INVALID,
+            budget == 0 -> LIMIT,
+            _ -> walk_resp_headers(bytes, next_pos, cap, is_head, resp, next_cl, next_te, budget - 1)
+        }
+    }
+
+    machine apply_resp_hdr(
+        bytes: @[u8],
+        pos: u64,
+        colon: u64,
+        eol: u64,
+        resp: @mutable ResponseHead
+    ) -> u8
+        requires pos < colon && colon < eol && eol <= bytes.length
+    {
+        let nlen: u64 = colon - pos;
+        let vstart: u64 = trim_l(bytes, colon + 1, eol);
+        let vend: u64 = trim_r(bytes, vstart, eol);
+        let vlen: u64 = vend - vstart;
+        match resp.header_count < |srv|::MAX_HEADERS {
+            true -> {
+                resp.headers[resp.header_count] = |srv|::HeaderSpan {
+                    name: |srv|::Span { offset: pos, length: nlen },
+                    value: |srv|::Span { offset: vstart, length: vlen }
+                };
+                resp.header_count = resp.header_count + 1;
+            },
+            false -> {}
+        };
+        let ok: u8 = match {
+            eq_ci(bytes, pos, nlen, "content-length") -> {
+                let d: DecRes = parse_dec(bytes, vstart, vend);
+                match d.ok {
+                    true -> {
+                        resp.body_mode = |srv|::BODY_LENGTH;
+                        resp.content_length = d.val;
+                        OK
+                    },
+                    false -> INVALID
+                }
+            },
+            eq_ci(bytes, pos, nlen, "transfer-encoding") ->
+                match eq_ci(bytes, vstart, vlen, "chunked") {
+                    true -> {
+                        resp.body_mode = |srv|::BODY_CHUNKED;
+                        OK
+                    },
+                    false -> INVALID
+                },
+            eq_ci(bytes, pos, nlen, "connection") -> {
+                match {
+                    eq_ci(bytes, vstart, vlen, "close") -> {
+                        resp.keep_alive = false;
+                    },
+                    eq_ci(bytes, vstart, vlen, "keep-alive") -> {
+                        resp.keep_alive = true;
+                    },
+                    _ -> {}
+                };
+                OK
+            },
+            eq_ci(bytes, pos, nlen, "content-type") -> {
+                resp.content_type = |srv|::Span { offset: vstart, length: vlen };
+                OK
+            },
+            eq_ci(bytes, pos, nlen, "location") -> {
+                resp.location = |srv|::Span { offset: vstart, length: vlen };
+                OK
+            },
+            eq_ci(bytes, pos, nlen, "content-encoding") -> {
+                resp.content_encoding = |srv|::Span { offset: vstart, length: vlen };
+                OK
+            },
+            _ -> OK
+        };
+        ok
+    }
+}

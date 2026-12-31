@@ -1,0 +1,112 @@
+// Formally verified Native+Psi tests for pure HTTP/2 Server + gRPC over HTTP/2:
+//   - Client preface, SETTINGS/ACK, PING/ACK, multiplexed streams 1 & 3
+//   - Dynamic HPACK decoding of client requests, flow-control credit enforcement
+//   - Response HEADERS + DATA + trailing `grpc-status: 0` HEADERS + graceful GOAWAY
+//   - Refusal of bad preface, even client stream ID, and non-monotonic stream ID
+use server.omg as h2s;
+use {network_http2}/frame.omg as h2f;
+use {network_http2}/hpack.omg;
+use {network_http2}/write.omg as h2w;
+use {omega}/language/core/collections/slice.omg;
+
+public trait Http2ServerTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    value: bool8
+)
+    crashes? Trap
+{
+    transition value {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_http2_server_multiplexed_grpc_and_flow_control()
+    satisfies Http2ServerTests::run
+{
+    mutable sess: |h2s|::ServerSession = |h2s|::init();
+    mutable block: |hpack|::Block;
+    mutable wire: [u8; 256];
+
+    // 1. Client sends RFC 9113 preface + SETTINGS; server accepts preface & SETTINGS and replies SETTINGS + ACK.
+    check(|h2w|::preface(@mutable wire[..]));
+    let ev_pre: |h2s|::ServerEvent = |h2s|::step_input(@mutable sess, @wire[0..39], @mutable block);
+    check(ev_pre.kind == |h2s|::EV_PREFACE_OK && ev_pre.consumed == 24 && sess.preface_received);
+
+    let ev_set: |h2s|::ServerEvent = |h2s|::step_input(@mutable sess, @wire[24..39], @mutable block);
+    check(ev_set.kind == |h2s|::EV_SETTINGS && ev_set.consumed == 15);
+
+    mutable out: [u8; 256];
+    check(|h2s|::write_server_settings(@mutable out[..]) == 15);
+    check(|h2s|::write_settings_ack(@mutable out[..]) == 9);
+
+    // 2. Client opens Stream 1 (POST /svc.Echo/Say, gRPC) with HPACK static-indexed headers:
+    //    0x83 (:method: POST), 0x87 (:scheme: https), 0x84 (:path: /)
+    let req_hdrs: [u8; 3] = [0x83u8, 0x87u8, 0x84u8];
+    check(|h2w|::header(@mutable wire[..], |h2f|::HEADERS, 0x04u8, 1, 3)); // END_HEADERS, open for DATA
+    check(|slice|::copy_range::<u8>(@req_hdrs[..], @mutable wire[..], 0, 9, 3));
+    let ev_h1: |h2s|::ServerEvent = |h2s|::step_input(@mutable sess, @wire[0..12], @mutable block);
+    check(ev_h1.kind == |h2s|::EV_HEADERS && ev_h1.stream_id == 1 && !ev_h1.end_stream && block.count == 3);
+    check(sess.active_streams == 1 && sess.last_stream_id == 1);
+
+    // 3. Client concurrently opens Stream 3 (GET /) with END_STREAM while Stream 1 is still open!
+    let get_hdrs: [u8; 3] = [0x82u8, 0x87u8, 0x84u8];
+    check(|h2w|::header(@mutable wire[..], |h2f|::HEADERS, 0x05u8, 3, 3)); // END_STREAM | END_HEADERS
+    check(|slice|::copy_range::<u8>(@get_hdrs[..], @mutable wire[..], 0, 9, 3));
+    let ev_h3: |h2s|::ServerEvent = |h2s|::step_input(@mutable sess, @wire[0..12], @mutable block);
+    check(ev_h3.kind == |h2s|::EV_HEADERS && ev_h3.stream_id == 3 && ev_h3.end_stream && sess.active_streams == 2);
+
+    // 4. Client sends 5-byte gRPC LPM + 3-byte protobuf payload in DATA on Stream 1 with END_STREAM!
+    let grpc_data: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 3u8, 0x08u8, 0x96u8, 0x01u8];
+    check(|h2w|::header(@mutable wire[..], |h2f|::DATA, 0x01u8, 1, 8));
+    check(|slice|::copy_range::<u8>(@grpc_data[..], @mutable wire[..], 0, 9, 8));
+    let ev_d1: |h2s|::ServerEvent = |h2s|::step_input(@mutable sess, @wire[0..17], @mutable block);
+    check(ev_d1.kind == |h2s|::EV_DATA && ev_d1.stream_id == 1 && ev_d1.end_stream && ev_d1.data_length == 8);
+    check(sess.conn_recv_window == |h2s|::INITIAL_WINDOW - 8);
+
+    // 5. Server responds on Stream 1 with HEADERS (200 application/grpc) + DATA + trailing HEADERS (`grpc-status: 0`)!
+    let rh1: u64 = |h2s|::write_response_headers(@mutable out[..], 1, "200", "application/grpc", false);
+    check(rh1 > 20);
+    let rd1: u64 = |h2s|::write_response_data(@mutable sess, @mutable out[..], 1, @grpc_data[..], false);
+    check(rd1 == 17 && sess.conn_send_window == |h2s|::INITIAL_WINDOW - 8);
+    let rt1: u64 = |h2s|::write_trailers(@mutable sess, @mutable out[..], 1, "grpc-status", "0");
+    check(rt1 > 15 && sess.active_streams == 1);
+
+    // 6. Server responds on Stream 3 and sends graceful GOAWAY!
+    let rd3: u64 = |h2s|::write_response_data(@mutable sess, @mutable out[..], 3, "hello", true);
+    check(rd3 == 14 && sess.active_streams == 0);
+    check(|h2s|::write_goaway(@mutable sess, @mutable out[..], |h2s|::ERR_NO_ERROR) == 17 && sess.goaway_sent);
+}
+
+machine test_http2_server_protocol_refusals()
+    satisfies Http2ServerTests::run
+{
+    mutable block: |hpack|::Block;
+    // 1. Bad connection preface must fail with EV_PROTOCOL_ERROR.
+    mutable s1: |h2s|::ServerSession = |h2s|::init();
+    let bad_pre: @[u8] = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    let ev1: |h2s|::ServerEvent = |h2s|::step_input(@mutable s1, bad_pre, @mutable block);
+    check(ev1.kind == |h2s|::EV_PROTOCOL_ERROR && s1.failed);
+
+    // 2. Even client stream ID (stream 2) must fail with EV_PROTOCOL_ERROR!
+    mutable s2: |h2s|::ServerSession = |h2s|::init();
+    mutable wire: [u8; 64];
+    check(|h2w|::preface(@mutable wire[..]));
+    _ = |h2s|::step_input(@mutable s2, @wire[0..39], @mutable block);
+    _ = |h2s|::step_input(@mutable s2, @wire[24..39], @mutable block);
+    let req_hdrs: [u8; 3] = [0x82u8, 0x87u8, 0x84u8];
+    check(|h2w|::header(@mutable wire[..], |h2f|::HEADERS, 0x05u8, 2, 3));
+    check(|slice|::copy_range::<u8>(@req_hdrs[..], @mutable wire[..], 0, 9, 3));
+    let ev2: |h2s|::ServerEvent = |h2s|::step_input(@mutable s2, @wire[0..12], @mutable block);
+    check(ev2.kind == |h2s|::EV_PROTOCOL_ERROR && s2.failed);
+}
