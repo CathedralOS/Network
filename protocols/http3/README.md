@@ -46,14 +46,19 @@ by their declared extent after the required initial SETTINGS on control
 streams. The enum case IDs are for serialization. Use the separate
 type codes for wire values.
 
-The QPACK profile supports all 99 static entries, indexed names,
-literal names and values, never-index markers and RFC 7541 Huffman
-strings. Limits are 128 fields, 16 KiB each of encoded and decoded
-storage, and 32-bit prefixed integers. A nonzero Required Insert Count
-returns `Dynamic`. There is no dynamic table replay, validation of
-HTTP semantics, stream admission, end-of-stream check, or cross-stream
-push accounting. The [hosted provider](../../hosted/http3/) handles
-these responsibilities on live connections.
+The static QPACK decoder ([qpack.omg](qpack.omg)) supports all 99 static entries,
+indexed names, literal names and values, never-index markers and RFC 7541 Huffman
+strings (limits: 128 fields, 16 KiB each of encoded and decoded storage, 32-bit
+prefixed integers; a nonzero Required Insert Count returns `Dynamic`). For full
+RFC 9204 dynamic table support, [qpack_dynamic.omg](qpack_dynamic.omg) provides
+a bounded, formally verified `DynamicTable` (up to 16 KiB / 256 live entries with
+in-place compaction and eviction bounds), `feed_encoder` for all four QPACK
+encoder stream instructions (Set Dynamic Table Capacity, Insert With Name
+Reference, Insert With Literal Name, Duplicate, with `Short` support across split
+QUIC STREAM frames), and `decode_section` for Required Insert Count unwrapping,
+signed Delta Base, relative and post-base dynamic field lines, and `Blocked`
+signaling when `RIC > insert_count`. The [hosted provider](../../hosted/http3/)
+handles live connection scheduling and transmission.
 
 ## Verification
 

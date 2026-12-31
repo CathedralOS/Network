@@ -1,0 +1,679 @@
+// Pure, verified HTTP/3 (RFC 9114) and Dynamic QPACK (RFC 9204) multi-stream
+// connection observer over decrypted QUIC STREAM frames.
+// Zero host I/O (reaches none), bounded per-connection storage, automatic
+// blocked-stream retry as QPACK encoder inserts advance.
+use {network_http3_wire}/frame.omg as h3_frame;
+use {network_http3_wire}/qpack.omg;
+use {network_http3_wire}/qpack_dynamic.omg as qdyn;
+use {network_http3_wire}/settings.omg as h3_settings;
+use {network_http3_wire}/stream.omg as h3_stream;
+use {omega}/language/core/collections/slice.omg;
+
+public const MAX_STREAMS: u64 = 16;
+public const STREAM_BUF_CAP: u64 = 8192;
+
+public const STREAM_KIND_UNKNOWN: u8 = 0;
+public const STREAM_KIND_REQUEST: u8 = 1;
+public const STREAM_KIND_RESPONSE: u8 = 2;
+public const STREAM_KIND_CONTROL: u8 = 3;
+public const STREAM_KIND_PUSH: u8 = 4;
+public const STREAM_KIND_ENCODER: u8 = 5;
+public const STREAM_KIND_DECODER: u8 = 6;
+public const STREAM_KIND_EXTENSION: u8 = 7;
+
+public const EVENT_NONE: u8 = 0;
+public const EVENT_SETTINGS: u8 = 1;
+public const EVENT_QPACK_ENCODER: u8 = 2;
+public const EVENT_HEADERS: u8 = 3;
+public const EVENT_DATA: u8 = 4;
+public const EVENT_GOAWAY: u8 = 5;
+public const EVENT_BLOCKED: u8 = 6;
+public const EVENT_ERROR: u8 = 7;
+
+public data H3Stream {
+    # 1 active: bool8;
+    # 2 stream_id: u64;
+    # 3 is_client: bool8;
+    # 4 kind: u8;
+    # 5 prefix_done: bool8;
+    # 6 fin_seen: bool8;
+    # 7 failed: bool8;
+    # 8 blocked_ric: u64;
+    # 9 blocked_reported: bool8;
+    # 10 frame_state: |h3_frame|::State;
+    # 11 base_offset: u64;
+    # 12 buffered: u64;
+    # 13 buf: [u8; 8192];
+}
+
+public data Http3Conn {
+    # 1 initialized: bool8;
+    # 2 client_settings_seen: bool8;
+    # 3 server_settings_seen: bool8;
+    # 4 client_qpack: |qdyn|::DynamicTable;
+    # 5 server_qpack: |qdyn|::DynamicTable;
+    # 6 streams: [H3Stream; 16];
+    # 7 stream_count: u64;
+}
+
+public data Event [copy] {
+    # 1 kind: u8;
+    # 2 stream_id: u64;
+    # 3 is_client: bool8;
+    # 4 value: u64;
+    # 5 aux1: u64;
+    # 6 aux2: u64;
+    # 7 aux3: u64;
+    # 8 fin: bool8;
+}
+
+public machine init(
+    conn: @mutable Http3Conn
+)
+    reaches none
+{
+    conn.initialized = true;
+    conn.client_settings_seen = false;
+    conn.server_settings_seen = false;
+    conn.stream_count = 0;
+    _ = |qdyn|::configure(@mutable conn.client_qpack, |qdyn|::MAX_DYNAMIC_CAPACITY);
+    _ = |qdyn|::configure(@mutable conn.server_qpack, |qdyn|::MAX_DYNAMIC_CAPACITY);
+}
+
+machine find_stream(
+    conn: @Http3Conn,
+    stream_id: u64,
+    is_client: bool8,
+    index: u64
+) -> u64
+    requires index <= MAX_STREAMS
+    terminates by MAX_STREAMS -| index
+{
+    let found: bool8 = match index < MAX_STREAMS {
+        true -> conn.streams[index].active && conn.streams[index].stream_id == stream_id && conn.streams[index].is_client == is_client,
+        false -> false
+    };
+    transition {
+        index >= MAX_STREAMS -> MAX_STREAMS,
+        found -> index,
+        _ -> find_stream(conn, stream_id, is_client, index + 1)
+    }
+}
+
+machine is_unidirectional(
+    stream_id: u64
+) -> bool8 {
+    (stream_id & 2) != 0
+}
+
+// Ingest contiguous bytes from a decrypted QUIC 1-RTT STREAM frame.
+// Returns false if the stream table or bounded per-stream buffer is full.
+public machine ingest_stream(
+    conn: @mutable Http3Conn,
+    is_client: bool8,
+    stream_id: u64,
+    stream_offset: u64,
+    data: @[u8],
+    fin: bool8
+) -> bool8
+    reaches none
+{
+    match !conn.initialized {
+        true -> init(conn),
+        false -> {}
+    };
+    let existing: u64 = find_stream(conn, stream_id, is_client, 0);
+    let slot: u64 = match {
+        existing < MAX_STREAMS -> existing,
+        conn.stream_count < MAX_STREAMS -> {
+            let next_slot: u64 = conn.stream_count;
+            let uni: bool8 = is_unidirectional(stream_id);
+            conn.streams[next_slot].active = true;
+            conn.streams[next_slot].stream_id = stream_id;
+            conn.streams[next_slot].is_client = is_client;
+            conn.streams[next_slot].prefix_done = !uni;
+            conn.streams[next_slot].kind = match {
+                uni -> STREAM_KIND_UNKNOWN,
+                is_client -> STREAM_KIND_REQUEST,
+                _ -> STREAM_KIND_RESPONSE
+            };
+            conn.stream_count = next_slot + 1;
+            next_slot
+        },
+        _ -> MAX_STREAMS
+    };
+    let ok: bool8 = match slot < MAX_STREAMS {
+        false -> false,
+        true -> append_stream_bytes(@mutable conn.streams[slot], stream_offset, data, fin)
+    };
+    ok
+}
+
+machine append_stream_bytes(
+    stream: @mutable H3Stream,
+    stream_offset: u64,
+    data: @[u8],
+    fin: bool8
+) -> bool8
+    reaches none
+{
+    let base: u64 = stream.base_offset;
+    let buffered: u64 = stream.buffered;
+    let expected: u64 = base +| buffered;
+    // Handle exact contiguous append or partial overlap with already-buffered bytes.
+    let end_offset: u64 = stream_offset +| data.length;
+    let overlap_ok: bool8 = stream_offset <= expected && end_offset >= stream_offset;
+    let skip: u64 = match overlap_ok && expected >= stream_offset {
+        true -> expected - stream_offset,
+        false -> data.length
+    };
+    let new_bytes: u64 = match skip <= data.length {
+        true -> data.length - skip,
+        false -> 0
+    };
+    let ok: bool8 = match {
+        !overlap_ok -> false,
+        buffered > STREAM_BUF_CAP -> false,
+        new_bytes > STREAM_BUF_CAP - buffered -> false,
+        new_bytes == 0 -> {
+            match fin {
+                true -> {
+                    stream.fin_seen = true;
+                },
+                false -> {}
+            };
+            true
+        },
+        _ -> {
+            let copied: bool8 = |slice|::copy_bytes_range(data, @mutable stream.buf[..], skip, buffered, new_bytes);
+            match copied {
+                true -> {
+                    stream.buffered = buffered + new_bytes;
+                    match fin {
+                        true -> {
+                            stream.fin_seen = true;
+                        },
+                        false -> {}
+                    };
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    ok
+}
+
+machine shift_stream_left(
+    buf: @mutable [u8],
+    source: u64,
+    dest: u64,
+    remaining: u64
+)
+    requires buf.length <= STREAM_BUF_CAP && dest <= source && source <= buf.length && remaining <= buf.length - source
+    terminates by remaining
+{
+    match remaining > 0 {
+        true -> {
+            buf[dest] = buf[source];
+        },
+        false -> {}
+    };
+    transition remaining == 0 {
+        true -> {},
+        false -> shift_stream_left(buf, source + 1, dest + 1, remaining - 1)
+    }
+}
+
+machine consume_stream(
+    stream: @mutable H3Stream,
+    count: u64
+)
+    reaches none
+{
+    let buffered: u64 = stream.buffered;
+    match count > 0 && count <= buffered && buffered <= STREAM_BUF_CAP {
+        true -> {
+            let remaining: u64 = buffered - count;
+            match remaining > 0 {
+                true -> shift_stream_left(@mutable stream.buf[..], count, 0, remaining),
+                false -> {}
+            };
+            stream.buffered = remaining;
+            stream.base_offset = stream.base_offset +| count;
+        },
+        false -> {}
+    };
+}
+
+// Drain one ready HTTP/3 event from the connection. Prioritizes unidirectional
+// control/encoder streams so peer SETTINGS and QPACK inserts apply before
+// request/response HEADERS frames. Returns EVENT_NONE when no more ready events.
+public machine next_event(
+    conn: @mutable Http3Conn,
+    block: @mutable |qpack|::Block
+) -> Event
+    reaches none
+{
+    let count: u64 = match conn.stream_count <= MAX_STREAMS {
+        true -> conn.stream_count,
+        false -> MAX_STREAMS
+    };
+    // Pass 0: unidirectional streams (control + QPACK encoder/decoder).
+    let ev0: Event = scan_pass(conn, block, count, 0, true);
+    let result: Event = match ev0.kind != EVENT_NONE {
+        true -> ev0,
+        // Pass 1: bidirectional request/response streams.
+        false -> scan_pass(conn, block, count, 0, false)
+    };
+    result
+}
+
+machine scan_pass(
+    conn: @mutable Http3Conn,
+    block: @mutable |qpack|::Block,
+    count: u64,
+    index: u64,
+    uni_only: bool8
+) -> Event
+    requires count <= MAX_STREAMS && index <= count
+    terminates by count -| index
+{
+    let done: bool8 = index >= count;
+    let ev: Event = match done {
+        true -> Event { .. },
+        false -> {
+            let s_uni: bool8 = is_unidirectional(conn.streams[index].stream_id);
+            match conn.streams[index].active && !conn.streams[index].failed && s_uni == uni_only {
+                true -> step_stream(conn, index, block),
+                false -> Event { .. }
+            }
+        }
+    };
+    transition {
+        done -> Event { .. },
+        ev.kind != EVENT_NONE -> ev,
+        _ -> scan_pass(conn, block, count, index + 1, uni_only)
+    }
+}
+
+machine step_stream(
+    conn: @mutable Http3Conn,
+    slot: u64,
+    block: @mutable |qpack|::Block
+) -> Event
+    requires slot < MAX_STREAMS
+    reaches none
+{
+    let buffered: u64 = conn.streams[slot].buffered;
+    let prefix_done: bool8 = conn.streams[slot].prefix_done;
+    let prefix_ok: bool8 = match !prefix_done && buffered > 0 && buffered <= STREAM_BUF_CAP {
+        true -> {
+            let from_server: bool8 = !conn.streams[slot].is_client;
+            let pref: |h3_stream|::Prefix = |h3_stream|::read(@conn.streams[slot].buf[..buffered], from_server);
+            match pref.status {
+                |h3_frame|::Status::Complete -> {
+                    conn.streams[slot].prefix_done = true;
+                    conn.streams[slot].kind = match pref.kind {
+                        |h3_stream|::Kind::Control -> STREAM_KIND_CONTROL,
+                        |h3_stream|::Kind::Push -> STREAM_KIND_PUSH,
+                        |h3_stream|::Kind::Encoder -> STREAM_KIND_ENCODER,
+                        |h3_stream|::Kind::Decoder -> STREAM_KIND_DECODER,
+                        _ -> STREAM_KIND_EXTENSION
+                    };
+                    consume_stream(@mutable conn.streams[slot], pref.length);
+                    true
+                },
+                |h3_frame|::Status::Short -> false,
+                _ -> {
+                    conn.streams[slot].failed = true;
+                    false
+                }
+            }
+        },
+        false -> prefix_done
+    };
+    let kind: u8 = conn.streams[slot].kind;
+    let result: Event = match {
+        conn.streams[slot].failed -> Event {
+                kind: EVENT_ERROR,
+                stream_id: conn.streams[slot].stream_id,
+                is_client: conn.streams[slot].is_client,
+                value: 1,
+                ..
+            },
+        !prefix_ok || conn.streams[slot].buffered == 0 -> Event { .. },
+        kind == STREAM_KIND_ENCODER -> step_encoder_stream(conn, slot),
+        kind == STREAM_KIND_DECODER || kind == STREAM_KIND_EXTENSION -> {
+            // Consume opaque decoder/extension bytes without failing.
+            let n: u64 = conn.streams[slot].buffered;
+            consume_stream(@mutable conn.streams[slot], n);
+            Event { .. }
+        },
+        _ -> step_framed_stream(conn, slot, block)
+    };
+    result
+}
+
+machine step_encoder_stream(
+    conn: @mutable Http3Conn,
+    slot: u64
+) -> Event
+    requires slot < MAX_STREAMS
+    reaches none
+{
+    let buffered: u64 = conn.streams[slot].buffered;
+    let is_client: bool8 = conn.streams[slot].is_client;
+    let stream_id: u64 = conn.streams[slot].stream_id;
+    let res: |qdyn|::EncoderResult = match buffered > 0 && buffered <= STREAM_BUF_CAP {
+        true ->
+            match is_client {
+                true -> |qdyn|::feed_encoder(@mutable conn.client_qpack, @conn.streams[slot].buf[..buffered]),
+                false -> |qdyn|::feed_encoder(@mutable conn.server_qpack, @conn.streams[slot].buf[..buffered])
+            },
+        false -> |qdyn|::EncoderResult { .. }
+    };
+    match res.consumed > 0 {
+        true -> consume_stream(@mutable conn.streams[slot], res.consumed),
+        false -> {}
+    };
+    let ins_count: u64 = match is_client {
+        true -> conn.client_qpack.insert_count,
+        false -> conn.server_qpack.insert_count
+    };
+    let cap: u64 = match is_client {
+        true -> conn.client_qpack.capacity,
+        false -> conn.server_qpack.capacity
+    };
+    let used: u64 = match is_client {
+        true -> conn.client_qpack.used_size,
+        false -> conn.server_qpack.used_size
+    };
+    let ev: Event = match {
+        res.instructions > 0 ->
+            Event {
+                kind: EVENT_QPACK_ENCODER,
+                stream_id: stream_id,
+                is_client: is_client,
+                value: res.instructions,
+                aux1: ins_count,
+                aux2: cap,
+                aux3: used,
+                ..
+            },
+        res.status in |qdyn|::EncoderStatus::Short -> Event { .. },
+        res.status in |qdyn|::EncoderStatus::Complete -> Event { .. },
+        _ -> {
+            conn.streams[slot].failed = true;
+            Event {
+                kind: EVENT_ERROR,
+                stream_id: stream_id,
+                is_client: is_client,
+                value: 2,
+                ..
+            }
+        }
+    };
+    ev
+}
+
+machine apply_settings_to_peer_qpack(
+    conn: @mutable Http3Conn,
+    slot: u64,
+    from_client: bool8
+) -> Event
+    requires slot < MAX_STREAMS
+    reaches none
+{
+    let raw_count: u64 = conn.streams[slot].frame_state.settings.count;
+    let count: u64 = match raw_count <= 64 {
+        true -> raw_count,
+        false -> 64
+    };
+    mutable max_cap: u64 = 0;
+    mutable has_max_cap: bool8 = false;
+    mutable max_field_size: u64 = 0;
+    mutable blocked_streams: u64 = 0;
+    scan_settings(@conn.streams[slot].frame_state.settings, count, 0, @mutable max_cap, @mutable has_max_cap, @mutable max_field_size, @mutable blocked_streams);
+    let clamped_cap: u64 = match max_cap <= |qdyn|::MAX_DYNAMIC_CAPACITY {
+        true -> max_cap,
+        false -> |qdyn|::MAX_DYNAMIC_CAPACITY
+    };
+    // Client SETTINGS govern server's QPACK encoder (server_qpack);
+    // Server SETTINGS govern client's QPACK encoder (client_qpack).
+    match from_client {
+        true -> {
+            conn.client_settings_seen = true;
+            match has_max_cap && conn.server_qpack.insert_count == 0 {
+                true -> {
+                    _ = |qdyn|::configure(@mutable conn.server_qpack, clamped_cap);
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            conn.server_settings_seen = true;
+            match has_max_cap && conn.client_qpack.insert_count == 0 {
+                true -> {
+                    _ = |qdyn|::configure(@mutable conn.client_qpack, clamped_cap);
+                },
+                false -> {}
+            };
+        }
+    };
+    Event {
+        kind: EVENT_SETTINGS,
+        stream_id: conn.streams[slot].stream_id,
+        is_client: from_client,
+        value: max_cap,
+        aux1: max_field_size,
+        aux2: blocked_streams,
+        aux3: count,
+        ..
+    }
+
+    machine scan_settings(
+        list: @|h3_settings|::List,
+        count: u64,
+        idx: u64,
+        max_cap: @mutable u64,
+        has_max_cap: @mutable bool8,
+        max_field_size: @mutable u64,
+        blocked_streams: @mutable u64
+    )
+        requires count <= 64 && idx <= count
+        terminates by count -| idx
+    {
+        match idx < count {
+            true -> {
+                let p: |h3_settings|::Parameter = list.entries[idx];
+                match {
+                    p.identifier == 1 -> {
+                        $max_cap = p.value;
+                        $has_max_cap = true;
+                    },
+                    p.identifier == 6 -> {
+                        $max_field_size = p.value;
+                    },
+                    p.identifier == 7 -> {
+                        $blocked_streams = p.value;
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        transition idx >= count {
+            true -> {},
+            false -> scan_settings(list, count, idx + 1, max_cap, has_max_cap, max_field_size, blocked_streams)
+        }
+    }
+}
+
+machine direction_for(
+    kind: u8,
+    is_client: bool8
+) -> |h3_frame|::Direction {
+    transition {
+        kind == STREAM_KIND_CONTROL && is_client -> |h3_frame|::Direction::ClientControl,
+        kind == STREAM_KIND_CONTROL -> |h3_frame|::Direction::ServerControl,
+        kind == STREAM_KIND_PUSH -> |h3_frame|::Direction::Push,
+        kind == STREAM_KIND_REQUEST -> |h3_frame|::Direction::Request,
+        _ -> |h3_frame|::Direction::Response
+    }
+}
+
+machine advance_stream_frame(
+    stream: @mutable H3Stream,
+    dir: |h3_frame|::Direction,
+    buffered: u64
+) -> |h3_frame|::Frame
+    requires buffered <= STREAM_BUF_CAP
+    reaches none
+{
+    |h3_frame|::next(@mutable stream.frame_state, dir, @stream.buf[..buffered], STREAM_BUF_CAP)
+}
+
+machine step_framed_stream(
+    conn: @mutable Http3Conn,
+    slot: u64,
+    block: @mutable |qpack|::Block
+) -> Event
+    requires slot < MAX_STREAMS
+    reaches none
+{
+    let is_client: bool8 = conn.streams[slot].is_client;
+    let stream_id: u64 = conn.streams[slot].stream_id;
+    let buffered: u64 = conn.streams[slot].buffered;
+    let current_ins: u64 = match is_client {
+        true -> conn.client_qpack.insert_count,
+        false -> conn.server_qpack.insert_count
+    };
+    let still_blocked: bool8 = conn.streams[slot].blocked_ric > 0 && current_ins < conn.streams[slot].blocked_ric && conn.streams[slot].blocked_reported;
+    let ev: Event = match {
+        still_blocked || buffered == 0 || buffered > STREAM_BUF_CAP -> Event { .. },
+        _ -> {
+            let dir: |h3_frame|::Direction = direction_for(conn.streams[slot].kind, is_client);
+            // Peek frame envelope first so a Blocked HEADERS does not advance frame_state yet.
+            let peek: |h3_frame|::Frame = |h3_frame|::read(@conn.streams[slot].buf[..buffered], STREAM_BUF_CAP);
+            match {
+                peek.status in |h3_frame|::Status::Short -> Event { .. },
+                !(peek.status in |h3_frame|::Status::Complete) -> {
+                    conn.streams[slot].failed = true;
+                    Event {
+                        kind: EVENT_ERROR,
+                        stream_id: stream_id,
+                        is_client: is_client,
+                        value: 3,
+                        ..
+                    }
+                },
+                peek.kind == |h3_frame|::HEADERS -> {
+                    let p_start: u64 = peek.prefix;
+                    let p_end: u64 = peek.extent;
+                    let qres: |qdyn|::DecodeResult = match p_start <= p_end && p_end <= buffered && p_end <= STREAM_BUF_CAP {
+                        true ->
+                            match is_client {
+                                true -> |qdyn|::decode_section(@conn.client_qpack, block, @conn.streams[slot].buf[p_start..p_end]),
+                                false -> |qdyn|::decode_section(@conn.server_qpack, block, @conn.streams[slot].buf[p_start..p_end])
+                            },
+                        false -> |qdyn|::DecodeResult { status: |qdyn|::DecodeStatus::Invalid, .. }
+                    };
+                    match qres.status {
+                        |qdyn|::DecodeStatus::Blocked -> {
+                            conn.streams[slot].blocked_ric = qres.required_insert_count;
+                            conn.streams[slot].blocked_reported = true;
+                            Event {
+                                kind: EVENT_BLOCKED,
+                                stream_id: stream_id,
+                                is_client: is_client,
+                                value: qres.required_insert_count,
+                                ..
+                            }
+                        },
+                        |qdyn|::DecodeStatus::Complete -> {
+                            let fr: |h3_frame|::Frame = advance_stream_frame(@mutable conn.streams[slot], dir, buffered);
+                            conn.streams[slot].blocked_ric = 0;
+                            conn.streams[slot].blocked_reported = false;
+                            match fr.status in |h3_frame|::Status::Complete {
+                                true -> {
+                                    consume_stream(@mutable conn.streams[slot], fr.extent);
+                                    Event {
+                                        kind: EVENT_HEADERS,
+                                        stream_id: stream_id,
+                                        is_client: is_client,
+                                        value: qres.required_insert_count,
+                                        aux1: qres.base,
+                                        aux2: block.count,
+                                        fin: conn.streams[slot].fin_seen && conn.streams[slot].buffered == 0,
+                                        ..
+                                    }
+                                },
+                                false -> {
+                                    conn.streams[slot].failed = true;
+                                    Event {
+                                        kind: EVENT_ERROR,
+                                        stream_id: stream_id,
+                                        is_client: is_client,
+                                        value: 4,
+                                        ..
+                                    }
+                                }
+                            }
+                        },
+                        _ -> {
+                            conn.streams[slot].failed = true;
+                            Event {
+                                kind: EVENT_ERROR,
+                                stream_id: stream_id,
+                                is_client: is_client,
+                                value: 5,
+                                ..
+                            }
+                        }
+                    }
+                },
+                _ -> {
+                    let fr: |h3_frame|::Frame = advance_stream_frame(@mutable conn.streams[slot], dir, buffered);
+                    match fr.status {
+                        |h3_frame|::Status::Short -> Event { .. },
+                        |h3_frame|::Status::Complete -> {
+                            consume_stream(@mutable conn.streams[slot], fr.extent);
+                            match {
+                                fr.kind == |h3_frame|::SETTINGS -> apply_settings_to_peer_qpack(conn, slot, is_client),
+                                fr.kind == |h3_frame|::DATA ->
+                                    Event {
+                                        kind: EVENT_DATA,
+                                        stream_id: stream_id,
+                                        is_client: is_client,
+                                        value: fr.length,
+                                        fin: conn.streams[slot].fin_seen && conn.streams[slot].buffered == 0,
+                                        ..
+                                    },
+                                fr.kind == |h3_frame|::GOAWAY -> Event {
+                                        kind: EVENT_GOAWAY,
+                                        stream_id: stream_id,
+                                        is_client: is_client,
+                                        value: fr.value,
+                                        ..
+                                    },
+                                _ -> Event { .. }
+                            }
+                        },
+                        _ -> {
+                            conn.streams[slot].failed = true;
+                            Event {
+                                kind: EVENT_ERROR,
+                                stream_id: stream_id,
+                                is_client: is_client,
+                                value: 6,
+                                ..
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ev
+}

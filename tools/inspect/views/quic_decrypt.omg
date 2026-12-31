@@ -10,6 +10,7 @@ use decryption.omg;
 use input.omg;
 use output.omg as out;
 use {network_conversations}/observe.omg as flows;
+use {network_http3_wire}/qpack.omg;
 use {network_packet}/inspect.omg as packet;
 use {network_pcap}/fields.omg;
 use {network_pcap}/record.omg as rec;
@@ -18,6 +19,7 @@ use {network_pcapng}/secrets.omg as ng_secrets;
 use {network_quic}/frames.omg as quic_frames;
 use {network_quic}/protection.omg as quic_prot;
 use {network_quic}/wire.omg as quic_wire;
+use {network_quic_observe}/http3.omg as h3;
 use {network_tls_records}/hello.omg;
 use {network_tls_records}/keylog.omg;
 use {network_tls_records}/protection.omg as tls_prot;
@@ -32,6 +34,7 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 
 const MAX_KEYLOG_BYTES: u64 = 131072;
 const MAX_CONNS: u64 = 16;
+const MAX_H3_CONNS: u64 = 4;
 const MAX_CRYPTO_BUF: u64 = 4096;
 const MAX_COALESCED: u64 = 16;
 const MAX_FRAMES_PER_PACKET: u64 = 256;
@@ -94,6 +97,7 @@ data Summary [copy] {
     # 6 frames: u64;
     # 7 crypto_bytes: u64;
     # 8 stream_bytes: u64;
+    # 9 http3_events: u64;
 }
 
 data Work {
@@ -109,6 +113,9 @@ data Work {
     # 10 aad: [u8; 512];
     # 11 plaintext: [u8; 18432];
     # 12 line: |out|::Line;
+    # 13 decode_http3: bool8;
+    # 14 h3_conns: [|h3|::Http3Conn; 4];
+    # 15 h3_block: |qpack|::Block;
 }
 
 data ScanStep [copy] {
@@ -122,7 +129,8 @@ public machine run(
     path: @[u8],
     port: u16,
     keylog_path: @[u8],
-    use_dsb: bool8
+    use_dsb: bool8,
+    decode_http3: bool8
 ) -> i32
     blocks?
     reaches |decryption|::Decryption + |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
@@ -136,7 +144,10 @@ public machine run(
                     mutable buf: |pages|::PageBuffer<Work> = move storage;
                     let slice_ref: @mutable [Work] = |pages|::as_mut_slice::<Work>(@mutable buf);
                     let code: i32 = match slice_ref.length == 1 {
-                        true -> blocks? execute(@mutable slice_ref[0], path, port, keylog_path, use_dsb),
+                        true -> {
+                            slice_ref[0].decode_http3 = decode_http3;
+                            blocks? execute(@mutable slice_ref[0], path, port, keylog_path, use_dsb)
+                        },
                         false -> 4
                     };
                     |pages|::release_plain::<Work>(move buf);
@@ -291,7 +302,7 @@ machine open_and_scan(
                 scan_code != 0 -> scan_code,
                 use_dsb && !work.dsb_seen -> 19,
                 _ -> {
-                    emit_summary(@mutable work.line, @work.summary);
+                    emit_summary(@mutable work.line, @work.summary, work.decode_http3);
                     0
                 }
             }
@@ -1202,6 +1213,22 @@ machine walk_frames(
                     frame.frame_type >= |quic_frames|::FRAME_STREAM_BASE && frame.frame_type <= |quic_frames|::FRAME_STREAM_LAST -> {
                         work.summary.stream_bytes = work.summary.stream_bytes +| data_len;
                         emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame);
+                        match work.decode_http3 && space == SPACE_APP && slot < MAX_H3_CONNS && frame.data_offset <= frame.data_end && frame.data_end <= plain_len {
+                            true ->
+                                ingest_http3_stream(
+                                    work,
+                                    slot,
+                                    conn_id,
+                                    packet_number,
+                                    is_client,
+                                    frame.stream_id,
+                                    frame.offset,
+                                    frame.data_offset,
+                                    frame.data_end,
+                                    frame.fin
+                                ),
+                            false -> {}
+                        };
                     },
                     _ -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame)
                 };
@@ -1615,7 +1642,8 @@ machine emit_frame_row(
 
 machine emit_summary(
     line: @mutable |out|::Line,
-    summary: @Summary
+    summary: @Summary,
+    decode_http3: bool8
 )
     reaches |io|::StandardOutput
 {
@@ -1628,5 +1656,242 @@ machine emit_summary(
     |out|::attribute(line, "frames", summary.frames);
     |out|::attribute(line, "crypto_bytes", summary.crypto_bytes);
     |out|::attribute(line, "stream_bytes", summary.stream_bytes);
+    match decode_http3 {
+        true -> |out|::attribute(line, "http3_events", summary.http3_events),
+        false -> {}
+    };
     json_end(line);
+}
+
+machine json_escaped(
+    line: @mutable |out|::Line,
+    bytes: @[u8],
+    byte_index: u64
+)
+    requires byte_index <= bytes.length
+    terminates by bytes.length -| byte_index
+{
+    match byte_index < bytes.length && !line.overflow {
+        true -> {
+            let octet: u8 = bytes[byte_index];
+            match {
+                octet == 34 -> |out|::text(line, "\\\""),
+                octet == 92 -> |out|::text(line, "\\\\"),
+                octet >= 32 && octet < 127 -> {
+                    let pos: u64 = line.size;
+                    match pos < 16384 {
+                        true -> {
+                            line.bytes[pos] = octet;
+                            line.size = pos + 1;
+                        },
+                        false -> {
+                            line.overflow = true;
+                        }
+                    };
+                },
+                _ -> {
+                    mutable esc: [u8; 6] = [
+                        92,
+                        117,
+                        48,
+                        48,
+                        |out|::hex_digit(octet >> 4),
+                        |out|::hex_digit(octet & 15)
+                    ];
+                    |out|::text(line, @esc[..]);
+                }
+            };
+        },
+        false -> {}
+    };
+    transition {
+        byte_index >= bytes.length || line.overflow -> {},
+        _ -> json_escaped(line, bytes, byte_index + 1)
+    }
+}
+
+machine emit_h3_headers_array(
+    line: @mutable |out|::Line,
+    block: @|qpack|::Block,
+    count: u64,
+    field_index: u64
+)
+    requires count <= 128 && field_index <= count
+    terminates by count -| field_index
+{
+    match field_index < count {
+        true -> {
+            match field_index > 0 {
+                true -> |out|::text(line, ","),
+                false -> {}
+            };
+            let f: |qpack|::Field = block.fields[field_index];
+            let valid: bool8 = f.start <= f.middle && f.middle <= f.end && f.end <= block.size && block.size <= 16384;
+            |out|::text(line, "{\"name\":\"");
+            match valid {
+                true -> json_escaped(line, @block.bytes[f.start..f.middle], 0),
+                false -> {}
+            };
+            |out|::text(line, "\",\"value\":\"");
+            match valid {
+                true -> json_escaped(line, @block.bytes[f.middle..f.end], 0),
+                false -> {}
+            };
+            |out|::text(line, "\"}");
+        },
+        false -> {}
+    };
+    transition {
+        field_index >= count -> {},
+        _ -> emit_h3_headers_array(line, block, count, field_index + 1)
+    }
+}
+
+machine emit_http3_event(
+    line: @mutable |out|::Line,
+    block: @|qpack|::Block,
+    packet_number: u64,
+    conn_id: u64,
+    ev: |h3|::Event
+)
+    reaches |io|::StandardOutput
+{
+    let dir: @[u8] = match ev.is_client {
+        true -> "client",
+        false -> "server"
+    };
+    match {
+        ev.kind == |h3|::EVENT_SETTINGS -> {
+            |out|::begin(line, "http3_settings");
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "connection", conn_id);
+            json_string(line, "direction", dir);
+            |out|::attribute(line, "stream_id", ev.stream_id);
+            |out|::attribute(line, "max_table_capacity", ev.value);
+            |out|::attribute(line, "max_field_section_size", ev.aux1);
+            |out|::attribute(line, "blocked_streams", ev.aux2);
+            |out|::attribute(line, "count", ev.aux3);
+            json_end(line);
+        },
+        ev.kind == |h3|::EVENT_QPACK_ENCODER -> {
+            |out|::begin(line, "http3_qpack_encoder");
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "connection", conn_id);
+            json_string(line, "direction", dir);
+            |out|::attribute(line, "stream_id", ev.stream_id);
+            |out|::attribute(line, "instructions", ev.value);
+            |out|::attribute(line, "insert_count", ev.aux1);
+            |out|::attribute(line, "capacity", ev.aux2);
+            |out|::attribute(line, "used_size", ev.aux3);
+            json_end(line);
+        },
+        ev.kind == |h3|::EVENT_HEADERS -> {
+            |out|::begin(line, "http3_headers");
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "connection", conn_id);
+            json_string(line, "direction", dir);
+            |out|::attribute(line, "stream_id", ev.stream_id);
+            |out|::attribute(line, "required_insert_count", ev.value);
+            |out|::attribute(line, "base", ev.aux1);
+            |out|::attribute(line, "field_count", ev.aux2);
+            json_bool(line, "fin", ev.fin);
+            |out|::text(line, ",\"headers\":[");
+            let count: u64 = match block.count <= 128 {
+                true -> block.count,
+                false -> 128
+            };
+            emit_h3_headers_array(line, block, count, 0);
+            |out|::text(line, "]");
+            json_end(line);
+        },
+        ev.kind == |h3|::EVENT_DATA -> {
+            |out|::begin(line, "http3_data");
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "connection", conn_id);
+            json_string(line, "direction", dir);
+            |out|::attribute(line, "stream_id", ev.stream_id);
+            |out|::attribute(line, "length", ev.value);
+            json_bool(line, "fin", ev.fin);
+            json_end(line);
+        },
+        ev.kind == |h3|::EVENT_GOAWAY -> {
+            |out|::begin(line, "http3_goaway");
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "connection", conn_id);
+            json_string(line, "direction", dir);
+            |out|::attribute(line, "stream_id", ev.stream_id);
+            |out|::attribute(line, "id", ev.value);
+            json_end(line);
+        },
+        ev.kind == |h3|::EVENT_BLOCKED -> {
+            |out|::begin(line, "http3_blocked");
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "connection", conn_id);
+            json_string(line, "direction", dir);
+            |out|::attribute(line, "stream_id", ev.stream_id);
+            |out|::attribute(line, "required_insert_count", ev.value);
+            json_end(line);
+        },
+        ev.kind == |h3|::EVENT_ERROR -> {
+            |out|::begin(line, "http3_error");
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "connection", conn_id);
+            json_string(line, "direction", dir);
+            |out|::attribute(line, "stream_id", ev.stream_id);
+            |out|::attribute(line, "code", ev.value);
+            json_end(line);
+        },
+        _ -> {}
+    };
+}
+
+machine ingest_http3_stream(
+    work: @mutable Work,
+    slot: u64,
+    conn_id: u64,
+    packet_number: u64,
+    is_client: bool8,
+    stream_id: u64,
+    stream_offset: u64,
+    data_start: u64,
+    data_end: u64,
+    fin: bool8
+)
+    requires slot < MAX_H3_CONNS && data_start <= data_end && data_end <= |decryption|::MAX_RECORD_CIPHERTEXT
+    reaches |io|::StandardOutput
+{
+    let ok: bool8 = |h3|::ingest_stream(@mutable work.h3_conns[slot], is_client, stream_id, stream_offset, @work.plaintext[data_start..data_end], fin);
+    match ok {
+        true -> drain_http3_events(work, slot, conn_id, packet_number, 64),
+        false -> {}
+    };
+
+    machine drain_http3_events(
+        work: @mutable Work,
+        slot: u64,
+        conn_id: u64,
+        packet_number: u64,
+        budget: u64
+    )
+        requires slot < MAX_H3_CONNS
+        reaches |io|::StandardOutput
+        terminates by budget
+    {
+        let ev: |h3|::Event = match budget > 0 {
+            true -> |h3|::next_event(@mutable work.h3_conns[slot], @mutable work.h3_block),
+            false -> |h3|::Event { .. }
+        };
+        let has_ev: bool8 = ev.kind != |h3|::EVENT_NONE;
+        match has_ev {
+            true -> {
+                work.summary.http3_events = work.summary.http3_events +| 1;
+                emit_http3_event(@mutable work.line, @work.h3_block, packet_number, conn_id, ev);
+            },
+            false -> {}
+        };
+        transition {
+            !has_ev || budget == 0 -> {},
+            _ -> drain_http3_events(work, slot, conn_id, packet_number, budget - 1)
+        }
+    }
 }

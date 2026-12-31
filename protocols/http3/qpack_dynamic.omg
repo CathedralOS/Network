@@ -1,0 +1,1035 @@
+// Pure, verified RFC 9204 Dynamic QPACK table, encoder stream decoder, and
+// dynamic field-section decoder with proved ring-buffer, eviction, and
+// insert-count bounds.
+use {network_http}/field_coding.omg as coding;
+use {omega}/language/core/collections/slice.omg;
+use qpack.omg;
+use static_fields.omg;
+
+public const MAX_DYNAMIC_CAPACITY: u64 = 16384;
+public const MAX_ENTRIES: u64 = 256;
+public const ENTRY_OVERHEAD: u64 = 32;
+const MAX_SCRATCH_BYTES: u64 = 4096;
+const MAX_ENCODER_STEPS: u64 = 512;
+
+public data EncoderStatus [copy] {
+    # 1 case Complete;
+    # 2 case Short;
+    # 3 case Invalid;
+    # 4 case Limit;
+}
+
+public data EncoderResult [copy] {
+    # 1 status: EncoderStatus;
+    # 2 consumed: u64;
+    # 3 instructions: u64;
+}
+
+public data DecodeStatus [copy] {
+    # 1 case Invalid;
+    # 2 case Limit;
+    # 3 case Blocked;
+    # 4 case Complete;
+}
+
+public data DecodeResult [copy] {
+    # 1 status: DecodeStatus;
+    # 2 required_insert_count: u64;
+    # 3 base: u64;
+}
+
+public data DynamicEntry [copy] {
+    # 1 absolute_index: u64;
+    # 2 name_offset: u64;
+    # 3 name_length: u64;
+    # 4 value_offset: u64;
+    # 5 value_length: u64;
+    # 6 entry_size: u64;
+    # 7 valid: bool8;
+}
+
+public data DynamicTable {
+    # 1 max_capacity: u64;
+    # 2 capacity: u64;
+    # 3 used_size: u64;
+    # 4 insert_count: u64;
+    # 5 dropped_count: u64;
+    # 6 live_count: u64;
+    # 7 ring_head: u64;
+    # 8 write_head: u64;
+    # 9 entries: [DynamicEntry; 256];
+    # 10 bytes: [u8; 16384];
+}
+
+data IntProbe [copy] {
+    status: u8; // 0=ok, 1=short, 2=invalid
+    value: u64;
+    next_offset: u64;
+}
+
+data StringDecode {
+    status: u8; // 0=ok, 1=short, 2=invalid, 3=limit
+    next_offset: u64;
+    length: u64;
+    bytes: [u8; 4096];
+}
+
+// Configure the table's maximum permitted capacity (from SETTINGS_QPACK_MAX_TABLE_CAPACITY).
+// Clamped at MAX_DYNAMIC_CAPACITY; resets capacity to 0 until the encoder sets it.
+public machine configure(
+    table: @mutable DynamicTable,
+    max_capacity: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = max_capacity <= MAX_DYNAMIC_CAPACITY;
+    match ok {
+        true -> {
+            table.max_capacity = max_capacity;
+            table.capacity = 0;
+            table.used_size = 0;
+            table.insert_count = 0;
+            table.dropped_count = 0;
+            table.live_count = 0;
+            table.ring_head = 0;
+            table.write_head = 0;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Probe an RFC 7541 prefixed integer while distinguishing truncated input (Short)
+// from an overlong/overflowing integer (Invalid).
+machine probe_integer(
+    input: @[u8],
+    start_offset: u64,
+    mask: u8
+) -> IntProbe
+    requires start_offset <= input.length
+    reaches none
+{
+    transition start_offset >= input.length {
+        true -> IntProbe { status: 1, .. },
+        false -> probe_first(input, start_offset, mask)
+    }
+
+    machine probe_first(
+        input: @[u8],
+        start_offset: u64,
+        mask: u8
+    ) -> IntProbe
+        requires start_offset < input.length
+    {
+        let prefix: u8 = input[start_offset] & mask;
+        transition prefix < mask {
+            true -> IntProbe {
+                    status: 0,
+                    value: prefix as u64,
+                    next_offset: start_offset + 1
+                },
+            false -> probe_more(input, start_offset + 1, prefix as u64, 1, 5)
+        }
+    }
+
+    machine probe_more(
+        input: @[u8],
+        offset: u64,
+        value: u64,
+        unit: u64,
+        fuel: u64
+    ) -> IntProbe
+        requires offset <= input.length
+        terminates by fuel
+    {
+        let at_end: bool8 = offset >= input.length;
+        let octet: u8 = match !at_end {
+            true -> input[offset],
+            false -> 0
+        };
+        let total: u64 = value +| ((octet & 127) as u64) *| unit;
+        transition {
+            at_end -> IntProbe { status: 1, .. },
+            total >= |coding|::BAD -> IntProbe { status: 2, .. },
+            octet < 128 -> IntProbe { status: 0, value: total, next_offset: offset + 1 },
+            fuel <= 1 -> IntProbe { status: 2, .. },
+            _ -> probe_more(input, offset + 1, total, unit *| 128, fuel - 1)
+        }
+    }
+}
+
+machine decode_scratch_string(
+    input: @[u8],
+    start_offset: u64,
+    mask: u8,
+    flag: u8,
+    out: @mutable StringDecode
+)
+    requires start_offset <= input.length
+    reaches none
+{
+    let len_probe: IntProbe = probe_integer(input, start_offset, mask);
+    let coded: bool8 = match start_offset < input.length {
+        true -> (input[start_offset] & flag) != 0,
+        false -> false
+    };
+    out.length = 0;
+    out.next_offset = start_offset;
+    match {
+        len_probe.status == 1 -> {
+            out.status = 1;
+        },
+        len_probe.status != 0 -> {
+            out.status = 2;
+        },
+        len_probe.value > input.length -| len_probe.next_offset -> {
+            out.status = 1;
+        },
+        len_probe.value > MAX_SCRATCH_BYTES -> {
+            out.status = 3;
+        },
+        !coded -> {
+            let end_offset: u64 = len_probe.next_offset +| len_probe.value;
+            let copied: bool8 = end_offset <= input.length && |slice|::copy_bytes_range(
+                input,
+                @mutable out.bytes[..],
+                len_probe.next_offset,
+                0,
+                len_probe.value
+            );
+            match copied {
+                true -> {
+                    out.status = 0;
+                    out.length = len_probe.value;
+                    out.next_offset = end_offset;
+                },
+                false -> {
+                    out.status = 3;
+                }
+            };
+        },
+        _ -> {
+            mutable cursor: u64 = start_offset;
+            mutable decoded_len: u64 = 0;
+            let st: u8 = |coding|::literal(input, @mutable cursor, mask, flag, @mutable out.bytes[..], @mutable decoded_len);
+            match {
+                st == |coding|::OK -> {
+                    out.status = 0;
+                    out.length = decoded_len;
+                    out.next_offset = cursor;
+                },
+                st == |coding|::LIMIT -> {
+                    out.status = 3;
+                },
+                _ -> {
+                    out.status = 2;
+                }
+            };
+        }
+    };
+}
+
+// Forward in-place byte copy when destination <= source.
+machine copy_forward(
+    buf: @mutable [u8],
+    source: u64,
+    destination: u64,
+    remaining: u64
+)
+    requires buf.length <= MAX_DYNAMIC_CAPACITY && destination <= source && source <= buf.length && remaining <= buf.length - source
+    terminates by remaining
+{
+    match remaining > 0 {
+        true -> {
+            buf[destination] = buf[source];
+        },
+        false -> {}
+    };
+    transition remaining == 0 {
+        true -> {},
+        false -> copy_forward(buf, source + 1, destination + 1, remaining - 1)
+    }
+}
+
+// Compact all live entries to the start of table.bytes. Because entries are
+// always appended monotonically, live entries are strictly ordered by name_offset
+// and shifting each entry down to dest <= name_offset is safe in-place.
+machine compact(
+    table: @mutable DynamicTable
+)
+    reaches none
+{
+    let count: u64 = match table.live_count <= MAX_ENTRIES {
+        true -> table.live_count,
+        false -> MAX_ENTRIES
+    };
+    let head: u64 = table.ring_head % MAX_ENTRIES;
+    let new_head: u64 = compact_step(table, head, count, 0, 0);
+    table.write_head = new_head;
+
+    machine compact_step(
+        table: @mutable DynamicTable,
+        head: u64,
+        count: u64,
+        entry_index: u64,
+        dest: u64
+    ) -> u64
+        requires head < MAX_ENTRIES && count <= MAX_ENTRIES && entry_index <= count && dest <= MAX_DYNAMIC_CAPACITY
+        ensures result <= MAX_DYNAMIC_CAPACITY
+        terminates by count -| entry_index
+    {
+        let done: bool8 = entry_index >= count;
+        let next_dest: u64 = match done {
+            true -> dest,
+            false -> {
+                let slot: u64 = (head + entry_index) % MAX_ENTRIES;
+                let entry: DynamicEntry = table.entries[slot];
+                let src_off: u64 = entry.name_offset;
+                let nlen: u64 = entry.name_length;
+                let vlen: u64 = entry.value_length;
+                let len_ok: bool8 = nlen <= MAX_DYNAMIC_CAPACITY && vlen <= MAX_DYNAMIC_CAPACITY - nlen;
+                let raw_len: u64 = match len_ok {
+                    true -> nlen + vlen,
+                    false -> 0
+                };
+                let can_move: bool8 = entry.valid && len_ok && src_off <= MAX_DYNAMIC_CAPACITY && raw_len <= MAX_DYNAMIC_CAPACITY - src_off && dest <= src_off
+                    && raw_len <= MAX_DYNAMIC_CAPACITY - dest;
+                match can_move {
+                    true -> {
+                        match dest < src_off && raw_len > 0 {
+                            true -> copy_forward(@mutable table.bytes[..], src_off, dest, raw_len),
+                            false -> {}
+                        };
+                        table.entries[slot].name_offset = dest;
+                        table.entries[slot].value_offset = dest + nlen;
+                        dest + raw_len
+                    },
+                    false -> dest
+                }
+            }
+        };
+        let clamped_next: u64 = match next_dest <= MAX_DYNAMIC_CAPACITY {
+            true -> next_dest,
+            false -> dest
+        };
+        transition done {
+            true -> dest,
+            false -> compact_step(table, head, count, entry_index + 1, clamped_next)
+        }
+    }
+}
+
+machine evict_one(
+    table: @mutable DynamicTable
+) -> bool8
+    reaches none
+{
+    let can_evict: bool8 = table.live_count > 0 && table.dropped_count < table.insert_count;
+    match can_evict {
+        true -> {
+            let head: u64 = table.ring_head % MAX_ENTRIES;
+            let entry_size: u64 = table.entries[head].entry_size;
+            table.entries[head].valid = false;
+            table.used_size = table.used_size -| entry_size;
+            table.ring_head = (head + 1) % MAX_ENTRIES;
+            table.dropped_count = table.dropped_count +| 1;
+            table.live_count = table.live_count -| 1;
+            match table.live_count == 0 {
+                true -> {
+                    table.write_head = 0;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    can_evict
+}
+
+machine evict_until(
+    table: @mutable DynamicTable,
+    target_used: u64,
+    max_live: u64,
+    budget: u64
+)
+    terminates by budget
+{
+    let need_evict: bool8 = budget > 0 && table.live_count > 0 && (table.used_size > target_used || table.live_count > max_live);
+    let evicted: bool8 = match need_evict {
+        true -> evict_one(table),
+        false -> false
+    };
+    transition !need_evict || !evicted {
+        true -> {},
+        false -> evict_until(table, target_used, max_live, budget - 1)
+    }
+}
+
+public machine set_capacity(
+    table: @mutable DynamicTable,
+    new_capacity: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = new_capacity <= table.max_capacity && new_capacity <= MAX_DYNAMIC_CAPACITY;
+    match ok {
+        true -> {
+            evict_until(table, new_capacity, MAX_ENTRIES, MAX_ENTRIES);
+            table.capacity = new_capacity;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Look up a live entry by absolute index. Returns valid=false if dropped or out of range.
+public machine lookup_absolute(
+    table: @DynamicTable,
+    absolute_index: u64
+) -> DynamicEntry
+    reaches none
+{
+    let live: u64 = table.live_count;
+    let dropped: u64 = table.dropped_count;
+    let ins: u64 = table.insert_count;
+    let in_range: bool8 = live > 0 && live <= MAX_ENTRIES && absolute_index >= dropped && absolute_index < ins && (absolute_index - dropped) < live;
+    let entry: DynamicEntry = match in_range {
+        true -> {
+            let offset: u64 = absolute_index - dropped;
+            let head: u64 = table.ring_head % MAX_ENTRIES;
+            match offset < MAX_ENTRIES {
+                true -> {
+                    let slot: u64 = (head + offset) % MAX_ENTRIES;
+                    let found: DynamicEntry = table.entries[slot];
+                    match found.valid && found.absolute_index == absolute_index {
+                        true -> found,
+                        false -> DynamicEntry { .. }
+                    }
+                },
+                false -> DynamicEntry { .. }
+            }
+        },
+        false -> DynamicEntry { .. }
+    };
+    entry
+}
+
+public machine insert(
+    table: @mutable DynamicTable,
+    name: @[u8],
+    value: @[u8]
+) -> bool8
+    reaches none
+{
+    let nlen: u64 = name.length;
+    let vlen: u64 = value.length;
+    let len_ok: bool8 = nlen <= MAX_DYNAMIC_CAPACITY && vlen <= MAX_DYNAMIC_CAPACITY - nlen;
+    let raw_len: u64 = match len_ok {
+        true -> nlen + vlen,
+        false -> 0
+    };
+    let entry_size: u64 = raw_len +| ENTRY_OVERHEAD;
+    let cap: u64 = table.capacity;
+    let fits_cap: bool8 = len_ok && cap <= MAX_DYNAMIC_CAPACITY && entry_size <= cap && raw_len <= MAX_DYNAMIC_CAPACITY;
+    let ok: bool8 = match fits_cap {
+        false -> false,
+        true -> {
+            let target_used: u64 = cap - entry_size;
+            evict_until(table, target_used, MAX_ENTRIES - 1, MAX_ENTRIES);
+            match table.write_head > MAX_DYNAMIC_CAPACITY - raw_len {
+                true -> compact(table),
+                false -> {}
+            };
+            let start: u64 = table.write_head;
+            let live: u64 = table.live_count;
+            let used: u64 = table.used_size;
+            let can_write: bool8 = live < MAX_ENTRIES && used <= cap && entry_size <= cap - used && start <= MAX_DYNAMIC_CAPACITY - raw_len;
+            match can_write {
+                false -> false,
+                true -> {
+                    let val_start: u64 = start + nlen;
+                    let copied_name: bool8 = |slice|::copy_bytes_range(name, @mutable table.bytes[..], 0, start, nlen);
+                    let copied_val: bool8 = copied_name && |slice|::copy_bytes_range(value, @mutable table.bytes[..], 0, val_start, vlen);
+                    match copied_val {
+                        false -> false,
+                        true -> {
+                            let head: u64 = table.ring_head % MAX_ENTRIES;
+                            let slot: u64 = (head + live) % MAX_ENTRIES;
+                            let abs_idx: u64 = table.insert_count;
+                            table.entries[slot] = DynamicEntry {
+                                absolute_index: abs_idx,
+                                name_offset: start,
+                                name_length: nlen,
+                                value_offset: val_start,
+                                value_length: vlen,
+                                entry_size: entry_size,
+                                valid: true
+                            };
+                            table.write_head = start + raw_len;
+                            table.used_size = used + entry_size;
+                            table.insert_count = abs_idx +| 1;
+                            table.live_count = live + 1;
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Feed contiguous bytes from a QPACK Encoder Stream (RFC 9204 section 4.3).
+// Stops cleanly on Short leaving consumed at the start of the incomplete instruction.
+public machine feed_encoder(
+    table: @mutable DynamicTable,
+    input: @[u8]
+) -> EncoderResult
+    reaches none
+{
+    feed_loop(table, input, 0, 0, MAX_ENCODER_STEPS)
+
+    machine feed_loop(
+        table: @mutable DynamicTable,
+        input: @[u8],
+        offset: u64,
+        count: u64,
+        budget: u64
+    ) -> EncoderResult
+        requires offset <= input.length
+        terminates by budget
+    {
+        transition {
+            offset >= input.length -> EncoderResult {
+                    status: EncoderStatus::Complete,
+                    consumed: offset,
+                    instructions: count
+                },
+            budget == 0 -> EncoderResult {
+                    status: EncoderStatus::Limit,
+                    consumed: offset,
+                    instructions: count
+                },
+            _ -> step_instruction(table, input, offset, count, budget)
+        }
+    }
+
+    machine step_instruction(
+        table: @mutable DynamicTable,
+        input: @[u8],
+        offset: u64,
+        count: u64,
+        budget: u64
+    ) -> EncoderResult
+        requires offset < input.length && budget > 0
+        terminates by budget
+    {
+        let first: u8 = input[offset];
+        let step: EncoderResult = match {
+            // 1Txxxxxx: Insert With Name Reference (RFC 9204 section 4.3.2)
+            (first & 128) != 0 -> exec_insert_name_ref(table, input, offset, (first & 64) != 0),
+            // 01Hxxxxx: Insert With Literal Name (RFC 9204 section 4.3.3)
+            (first & 64) != 0 -> exec_insert_literal(table, input, offset),
+            // 001xxxxx: Set Dynamic Table Capacity (RFC 9204 section 4.3.1)
+            (first & 32) != 0 -> exec_set_capacity(table, input, offset),
+            // 000xxxxx: Duplicate (RFC 9204 section 4.3.4)
+            _ -> exec_duplicate(table, input, offset)
+        };
+        let next_off: u64 = step.consumed;
+        let advance: bool8 = (step.status in EncoderStatus::Complete) && next_off > offset && next_off <= input.length;
+        transition advance {
+            true -> feed_loop(table, input, next_off, count +| 1, budget - 1),
+            false -> EncoderResult { status: step.status, consumed: offset, instructions: count }
+        }
+    }
+}
+
+machine exec_set_capacity(
+    table: @mutable DynamicTable,
+    input: @[u8],
+    offset: u64
+) -> EncoderResult
+    requires offset < input.length
+{
+    let cap_probe: IntProbe = probe_integer(input, offset, 31);
+    let status: EncoderStatus = match {
+        cap_probe.status == 1 -> EncoderStatus::Short,
+        cap_probe.status != 0 -> EncoderStatus::Invalid,
+        !set_capacity(table, cap_probe.value) -> EncoderStatus::Invalid,
+        _ -> EncoderStatus::Complete
+    };
+    EncoderResult {
+        status: status,
+        consumed: cap_probe.next_offset,
+        instructions: 1
+    }
+}
+
+machine exec_insert_name_ref(
+    table: @mutable DynamicTable,
+    input: @[u8],
+    offset: u64,
+    is_static: bool8
+) -> EncoderResult
+    requires offset < input.length
+{
+    let idx_probe: IntProbe = probe_integer(input, offset, 63);
+    let status: EncoderResult = match {
+        idx_probe.status == 1 -> EncoderResult { status: EncoderStatus::Short, consumed: offset, .. },
+        idx_probe.status != 0 || idx_probe.next_offset > input.length -> EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. },
+        _ -> {
+            mutable val_dec: StringDecode;
+            decode_scratch_string(input, idx_probe.next_offset, 127, 128, @mutable val_dec);
+            match {
+                val_dec.status == 1 -> EncoderResult { status: EncoderStatus::Short, consumed: offset, .. },
+                val_dec.status == 3 -> EncoderResult { status: EncoderStatus::Limit, consumed: offset, .. },
+                val_dec.status != 0 || val_dec.length > MAX_SCRATCH_BYTES -> EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. },
+                is_static -> {
+                    match idx_probe.value < 99 {
+                        false -> EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. },
+                        true -> {
+                            let sname: @[u8] = |static_fields|::name(idx_probe.value);
+                            match insert(table, sname, @val_dec.bytes[..val_dec.length]) {
+                                true -> EncoderResult {
+                                        status: EncoderStatus::Complete,
+                                        consumed: val_dec.next_offset,
+                                        instructions: 1
+                                    },
+                                false -> EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. }
+                            }
+                        }
+                    }
+                },
+                _ -> {
+                    // Copy referenced dynamic name before insert (which may evict it).
+                    let rel: u64 = idx_probe.value;
+                    match rel < table.insert_count {
+                        false -> EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. },
+                        true -> {
+                            let abs_idx: u64 = table.insert_count - 1 - rel;
+                            let entry: DynamicEntry = lookup_absolute(table, abs_idx);
+                            let nstart: u64 = entry.name_offset;
+                            let nlen: u64 = entry.name_length;
+                            let nend: u64 = nstart +| nlen;
+                            match entry.valid && nlen <= MAX_SCRATCH_BYTES && nstart <= nend && nend <= MAX_DYNAMIC_CAPACITY {
+                                false -> EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. },
+                                true -> {
+                                    mutable name_copy: [u8; 4096];
+                                    let copied: bool8 = |slice|::copy_bytes_range(@table.bytes[..], @mutable name_copy[..], nstart, 0, nlen);
+                                    match copied && insert(table, @name_copy[..nlen], @val_dec.bytes[..val_dec.length]) {
+                                        true -> EncoderResult {
+                                                status: EncoderStatus::Complete,
+                                                consumed: val_dec.next_offset,
+                                                instructions: 1
+                                            },
+                                        false -> EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    status
+}
+
+machine exec_insert_literal(
+    table: @mutable DynamicTable,
+    input: @[u8],
+    offset: u64
+) -> EncoderResult
+    requires offset < input.length
+{
+    mutable name_dec: StringDecode;
+    decode_scratch_string(input, offset, 31, 32, @mutable name_dec);
+    let result: EncoderResult = match {
+        name_dec.status == 1 -> EncoderResult { status: EncoderStatus::Short, consumed: offset, .. },
+        name_dec.status == 3 -> EncoderResult { status: EncoderStatus::Limit, consumed: offset, .. },
+        name_dec.status != 0 || name_dec.length > MAX_SCRATCH_BYTES || name_dec.next_offset > input.length ->
+            EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. },
+        _ -> {
+            mutable val_dec: StringDecode;
+            decode_scratch_string(input, name_dec.next_offset, 127, 128, @mutable val_dec);
+            match {
+                val_dec.status == 1 -> EncoderResult { status: EncoderStatus::Short, consumed: offset, .. },
+                val_dec.status == 3 -> EncoderResult { status: EncoderStatus::Limit, consumed: offset, .. },
+                val_dec.status != 0 || val_dec.length > MAX_SCRATCH_BYTES -> EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. },
+                insert(table, @name_dec.bytes[..name_dec.length], @val_dec.bytes[..val_dec.length]) ->
+                    EncoderResult {
+                        status: EncoderStatus::Complete,
+                        consumed: val_dec.next_offset,
+                        instructions: 1
+                    },
+                _ -> EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. }
+            }
+        }
+    };
+    result
+}
+
+machine exec_duplicate(
+    table: @mutable DynamicTable,
+    input: @[u8],
+    offset: u64
+) -> EncoderResult
+    requires offset < input.length
+{
+    let idx_probe: IntProbe = probe_integer(input, offset, 31);
+    let result: EncoderResult = match {
+        idx_probe.status == 1 -> EncoderResult { status: EncoderStatus::Short, consumed: offset, .. },
+        idx_probe.status != 0 || idx_probe.value >= table.insert_count -> EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. },
+        _ -> {
+            let abs_idx: u64 = table.insert_count - 1 - idx_probe.value;
+            let entry: DynamicEntry = lookup_absolute(table, abs_idx);
+            let nstart: u64 = entry.name_offset;
+            let nlen: u64 = entry.name_length;
+            let vstart: u64 = entry.value_offset;
+            let vlen: u64 = entry.value_length;
+            let nend: u64 = nstart +| nlen;
+            let vend: u64 = vstart +| vlen;
+            match entry.valid && nlen <= MAX_SCRATCH_BYTES && vlen <= MAX_SCRATCH_BYTES && nstart <= nend && nend <= MAX_DYNAMIC_CAPACITY && vstart <= vend
+                    && vend <= MAX_DYNAMIC_CAPACITY {
+                false -> EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. },
+                true -> {
+                    mutable name_copy: [u8; 4096];
+                    mutable val_copy: [u8; 4096];
+                    let copied: bool8 = |slice|::copy_bytes_range(@table.bytes[..], @mutable name_copy[..], nstart, 0, nlen) && |slice|::copy_bytes_range(
+                        @table.bytes[..],
+                        @mutable val_copy[..],
+                        vstart,
+                        0,
+                        vlen
+                    );
+                    match copied && insert(table, @name_copy[..nlen], @val_copy[..vlen]) {
+                        true -> EncoderResult {
+                                status: EncoderStatus::Complete,
+                                consumed: idx_probe.next_offset,
+                                instructions: 1
+                            },
+                        false -> EncoderResult { status: EncoderStatus::Invalid, consumed: offset, .. }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// RFC 9204 section 4.5.1.1 Required Insert Count decoding.
+machine decode_required_insert_count(
+    encoded_ric: u64,
+    max_capacity: u64,
+    total_inserts: u64
+) -> DecodeResult
+    reaches none
+{
+    let max_entries: u64 = max_capacity / 32;
+    let full_range: u64 = max_entries *| 2;
+    let result: DecodeResult = match {
+        encoded_ric == 0 -> DecodeResult { status: DecodeStatus::Complete, required_insert_count: 0, .. },
+        max_entries == 0 || encoded_ric > full_range -> DecodeResult { status: DecodeStatus::Invalid, .. },
+        _ -> {
+            let max_value: u64 = total_inserts +| max_entries;
+            let max_wrapped: u64 = (max_value / full_range) *| full_range;
+            let candidate: u64 = max_wrapped +| encoded_ric -| 1;
+            let unwrapped: u64 = match candidate > max_value {
+                true ->
+                    match candidate <= full_range {
+                        true -> 0,
+                        false -> candidate - full_range
+                    },
+                false -> candidate
+            };
+            match {
+                unwrapped == 0 -> DecodeResult { status: DecodeStatus::Invalid, .. },
+                unwrapped > total_inserts -> DecodeResult {
+                        status: DecodeStatus::Blocked,
+                        required_insert_count: unwrapped,
+                        ..
+                    },
+                _ -> DecodeResult {
+                        status: DecodeStatus::Complete,
+                        required_insert_count: unwrapped,
+                        ..
+                    }
+            }
+        }
+    };
+    result
+}
+
+machine append_block(
+    block: @mutable |qpack|::Block,
+    value: @[u8]
+) -> DecodeStatus {
+    let ok: bool8 = |slice|::copy_bytes_range(value, @mutable block.bytes[..], 0, block.size, value.length);
+    block.size = block.size +| value.length;
+    transition ok {
+        true -> DecodeStatus::Complete,
+        false -> DecodeStatus::Limit
+    }
+}
+
+machine decode_block_string(
+    block: @mutable |qpack|::Block,
+    input: @[u8],
+    mask: u8,
+    flag: u8
+) -> DecodeStatus {
+    let st: u8 = |coding|::literal(input, @mutable block.consumed, mask, flag, @mutable block.bytes[..], @mutable block.size);
+    transition {
+        st == |coding|::OK -> DecodeStatus::Complete,
+        st == |coding|::LIMIT -> DecodeStatus::Limit,
+        _ -> DecodeStatus::Invalid
+    }
+}
+
+machine append_dynamic_name(
+    table: @DynamicTable,
+    block: @mutable |qpack|::Block,
+    abs_index: u64,
+    required_insert_count: u64
+) -> DecodeStatus {
+    let ok_ric: bool8 = abs_index < required_insert_count;
+    let entry: DynamicEntry = match ok_ric {
+        true -> lookup_absolute(table, abs_index),
+        false -> DynamicEntry { .. }
+    };
+    let nstart: u64 = entry.name_offset;
+    let nend: u64 = nstart +| entry.name_length;
+    let status: DecodeStatus = match entry.valid && nstart <= nend && nend <= MAX_DYNAMIC_CAPACITY {
+        true -> append_block(block, @table.bytes[nstart..nend]),
+        false -> DecodeStatus::Invalid
+    };
+    status
+}
+
+machine append_dynamic_value(
+    table: @DynamicTable,
+    block: @mutable |qpack|::Block,
+    abs_index: u64,
+    required_insert_count: u64
+) -> DecodeStatus {
+    let ok_ric: bool8 = abs_index < required_insert_count;
+    let entry: DynamicEntry = match ok_ric {
+        true -> lookup_absolute(table, abs_index),
+        false -> DynamicEntry { .. }
+    };
+    let vstart: u64 = entry.value_offset;
+    let vend: u64 = vstart +| entry.value_length;
+    let status: DecodeStatus = match entry.valid && vstart <= vend && vend <= MAX_DYNAMIC_CAPACITY {
+        true -> append_block(block, @table.bytes[vstart..vend]),
+        false -> DecodeStatus::Invalid
+    };
+    status
+}
+
+machine decode_field_line(
+    table: @DynamicTable,
+    block: @mutable |qpack|::Block,
+    input: @[u8],
+    first: u8,
+    ric: u64,
+    base: u64
+) -> DecodeStatus {
+    mutable field: |qpack|::Field;
+    field.start = block.size;
+    field.offset = block.consumed;
+    let is_indexed: bool8 = (first & 128) != 0;
+    let is_named: bool8 = !is_indexed && (first & 64) != 0;
+    let is_literal: bool8 = !is_indexed && !is_named && (first & 32) != 0;
+    let is_post_indexed: bool8 = !is_indexed && !is_named && !is_literal && (first & 16) != 0;
+    // Remaining pattern 0000Nxxx is Literal Field Line With Post-Base Name Reference.
+    let is_post_named: bool8 = !is_indexed && !is_named && !is_literal && !is_post_indexed;
+
+    field.form = match {
+        is_indexed || is_post_indexed -> |qpack|::Form::Indexed,
+        is_named || is_post_named -> |qpack|::Form::Named,
+        _ -> |qpack|::Form::Literal
+    };
+    field.never_index = (is_named && (first & 32) != 0) || (is_literal && (first & 16) != 0) || (is_post_named && (first & 8) != 0);
+
+    let status: DecodeStatus = match {
+        // 1Txxxxxx: Indexed Field Line (static or relative dynamic)
+        is_indexed -> {
+            let is_static: bool8 = (first & 64) != 0;
+            let idx: u64 = |coding|::integer(input, @mutable block.consumed, 63);
+            field.table_index = idx;
+            match {
+                idx == |coding|::BAD -> DecodeStatus::Invalid,
+                is_static -> {
+                    let ns: DecodeStatus = match idx < 99 {
+                        true -> append_block(block, |static_fields|::name(idx)),
+                        false -> DecodeStatus::Invalid
+                    };
+                    field.middle = block.size;
+                    match ns in DecodeStatus::Complete {
+                        true -> append_block(block, |static_fields|::value(idx)),
+                        false -> ns
+                    }
+                },
+                idx >= base -> DecodeStatus::Invalid,
+                _ -> {
+                    let abs_idx: u64 = base - 1 - idx;
+                    let ns: DecodeStatus = append_dynamic_name(table, block, abs_idx, ric);
+                    field.middle = block.size;
+                    match ns in DecodeStatus::Complete {
+                        true -> append_dynamic_value(table, block, abs_idx, ric),
+                        false -> ns
+                    }
+                }
+            }
+        },
+        // 0001xxxx: Indexed Field Line With Post-Base Index
+        is_post_indexed -> {
+            let post_idx: u64 = |coding|::integer(input, @mutable block.consumed, 15);
+            field.table_index = post_idx;
+            match post_idx == |coding|::BAD || base > 0xffffffffffffffff - post_idx {
+                true -> DecodeStatus::Invalid,
+                false -> {
+                    let abs_idx: u64 = base + post_idx;
+                    let ns: DecodeStatus = append_dynamic_name(table, block, abs_idx, ric);
+                    field.middle = block.size;
+                    match ns in DecodeStatus::Complete {
+                        true -> append_dynamic_value(table, block, abs_idx, ric),
+                        false -> ns
+                    }
+                }
+            }
+        },
+        // 01NTxxxx: Literal Field Line With Name Reference (static or relative dynamic)
+        is_named -> {
+            let is_static: bool8 = (first & 16) != 0;
+            let idx: u64 = |coding|::integer(input, @mutable block.consumed, 15);
+            field.table_index = idx;
+            let ns: DecodeStatus = match {
+                idx == |coding|::BAD -> DecodeStatus::Invalid,
+                is_static ->
+                    match idx < 99 {
+                        true -> append_block(block, |static_fields|::name(idx)),
+                        false -> DecodeStatus::Invalid
+                    },
+                idx >= base -> DecodeStatus::Invalid,
+                _ -> append_dynamic_name(table, block, base - 1 - idx, ric)
+            };
+            field.middle = block.size;
+            match ns in DecodeStatus::Complete {
+                true -> decode_block_string(block, input, 127, 128),
+                false -> ns
+            }
+        },
+        // 0000Nxxx: Literal Field Line With Post-Base Name Reference
+        is_post_named -> {
+            let post_idx: u64 = |coding|::integer(input, @mutable block.consumed, 7);
+            field.table_index = post_idx;
+            let ns: DecodeStatus = match post_idx == |coding|::BAD || base > 0xffffffffffffffff - post_idx {
+                true -> DecodeStatus::Invalid,
+                false -> append_dynamic_name(table, block, base + post_idx, ric)
+            };
+            field.middle = block.size;
+            match ns in DecodeStatus::Complete {
+                true -> decode_block_string(block, input, 127, 128),
+                false -> ns
+            }
+        },
+        // 001NHxxx: Literal Field Line With Literal Name
+        _ -> {
+            let ns: DecodeStatus = decode_block_string(block, input, 7, 8);
+            field.middle = block.size;
+            match ns in DecodeStatus::Complete {
+                true -> decode_block_string(block, input, 127, 128),
+                false -> ns
+            }
+        }
+    };
+    field.end = block.size;
+    field.length = block.consumed -| field.offset;
+    let row: u64 = block.count;
+    match (status in DecodeStatus::Complete) && row < 128 {
+        true -> {
+            block.fields[row] = field;
+            block.count = row + 1;
+        },
+        false -> {}
+    };
+    status
+}
+
+machine decode_fields_loop(
+    table: @DynamicTable,
+    block: @mutable |qpack|::Block,
+    input: @[u8],
+    ric: u64,
+    base: u64,
+    remaining: u64
+) -> DecodeStatus
+    terminates by remaining
+{
+    let offset: u64 = block.consumed;
+    let status: DecodeStatus = match {
+        offset > input.length -> DecodeStatus::Invalid,
+        offset == input.length -> DecodeStatus::Complete,
+        remaining == 0 -> DecodeStatus::Limit,
+        _ -> decode_field_line(table, block, input, input[offset], ric, base)
+    };
+    transition {
+        offset >= input.length || !(status in DecodeStatus::Complete) || remaining == 0 -> status,
+        _ -> decode_fields_loop(table, block, input, ric, base, remaining - 1)
+    }
+}
+
+// Decode a complete RFC 9204 field section using the peer's dynamic table.
+// Returns DecodeStatus::Blocked if Required Insert Count exceeds table.insert_count.
+public machine decode_section(
+    table: @DynamicTable,
+    block: @mutable |qpack|::Block,
+    input: @[u8]
+) -> DecodeResult
+    reaches none
+{
+    block.count = 0;
+    block.size = 0;
+    block.consumed = 0;
+    let encoded_ric: u64 = |coding|::integer(input, @mutable block.consumed, 255);
+    let offset: u64 = block.consumed;
+    let sign: bool8 = offset < input.length && (input[offset] & 128) != 0;
+    let delta_base: u64 = |coding|::integer(input, @mutable block.consumed, 127);
+    let ric_res: DecodeResult = match {
+        input.length > 16384 -> DecodeResult { status: DecodeStatus::Limit, .. },
+        encoded_ric == |coding|::BAD || delta_base == |coding|::BAD -> DecodeResult { status: DecodeStatus::Invalid, .. },
+        _ -> decode_required_insert_count(encoded_ric, table.max_capacity, table.insert_count)
+    };
+    let ric: u64 = ric_res.required_insert_count;
+    let base_ok: bool8 = match {
+        !(ric_res.status in DecodeStatus::Complete) -> false,
+        !sign -> ric <= 0xffffffffffffffff - delta_base,
+        _ -> ric > delta_base
+    };
+    let base: u64 = match {
+        !base_ok -> 0,
+        !sign -> ric + delta_base,
+        _ -> ric - delta_base - 1
+    };
+    let final_status: DecodeStatus = match {
+        !(ric_res.status in DecodeStatus::Complete) -> ric_res.status,
+        !base_ok -> DecodeStatus::Invalid,
+        _ -> decode_fields_loop(table, block, input, ric, base, 128)
+    };
+    match !(final_status in DecodeStatus::Complete) || block.count > 128 || block.size > 16384 {
+        true -> {
+            block.count = 0;
+            block.size = 0;
+            block.status = match final_status {
+                DecodeStatus::Limit -> |qpack|::Status::Limit,
+                DecodeStatus::Blocked -> |qpack|::Status::Dynamic,
+                _ -> |qpack|::Status::Invalid
+            };
+        },
+        false -> {
+            block.status = |qpack|::Status::Complete;
+        }
+    };
+    DecodeResult { status: final_status, required_insert_count: ric, base: base }
+}

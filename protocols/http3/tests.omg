@@ -1,5 +1,6 @@
 use stream.omg;
 use qpack.omg;
+use qpack_dynamic.omg as qdyn;
 use write.omg;
 use {network_quic}/wire.omg as quic;
 use settings.omg;
@@ -303,4 +304,186 @@ machine contract_witness()
         },
         _ -> check(false)
     };
+}
+
+machine field_matches(
+    block: @|qpack|::Block,
+    index: u64,
+    expected_name: @[u8],
+    expected_value: @[u8]
+) -> bool8 {
+    let ok: bool8 = match index < block.count && index < 128 {
+        true -> {
+            let f: |qpack|::Field = block.fields[index];
+            f.start <= f.middle && f.middle <= f.end && f.end <= block.size && block.size <= 16384 && |slice|::bytes_equal(
+                @block.bytes[f.start..f.middle],
+                expected_name
+            ) && |slice|::bytes_equal(@block.bytes[f.middle..f.end], expected_value)
+        },
+        false -> false
+    };
+    ok
+}
+
+machine qpack_dynamic_rfc9204_b2()
+    satisfies FrameTests::run
+{
+    mutable table: |qdyn|::DynamicTable;
+    check(|qdyn|::configure(@mutable table, 220));
+    // RFC 9204 Appendix B.2 field section: EncodedRIC=3 (RIC=2), Sign=1 DeltaBase=1 (Base=0),
+    // Post-Base Index 0 (0x10 -> abs 0), Post-Base Index 1 (0x11 -> abs 1).
+    let section: [u8; 4] = [0x03, 0x81, 0x10, 0x11];
+    mutable block: |qpack|::Block;
+    // Before encoder instructions arrive, stream is blocked waiting for insert_count >= 2.
+    let blocked: |qdyn|::DecodeResult = |qdyn|::decode_section(@table, @mutable block, @section[..]);
+    check(blocked.status == |qdyn|::DecodeStatus::Blocked && blocked.required_insert_count == 2 && block.count == 0);
+
+    // Feed RFC 9204 Appendix B.2 encoder stream:
+    // Set Capacity 220 (3f bd 01), Insert Static 0 (:authority) "www.example.com", Insert Static 1 (:path) "/sample/path".
+    let enc: [u8; 34] = [
+        0x3f, 0xbd, 0x01, 0xc0, 0x0f, 119, 119, 119, 46, 101, 120, 97, 109, 112, 108, 101, 46, 99, 111, 109, 0xc1, 0x0c, 47, 115, 97, 109, 112, 108, 101, 47,
+        112, 97, 116, 104
+    ];
+    let enc_res: |qdyn|::EncoderResult = |qdyn|::feed_encoder(@mutable table, @enc[..]);
+    check(enc_res.status == |qdyn|::EncoderStatus::Complete && enc_res.consumed == 34 && enc_res.instructions == 3);
+    check(table.capacity == 220 && table.insert_count == 2 && table.live_count == 2 && table.dropped_count == 0);
+
+    // Now decoding succeeds and recovers both dynamic headers.
+    let decoded: |qdyn|::DecodeResult = |qdyn|::decode_section(@table, @mutable block, @section[..]);
+    check(decoded.status == |qdyn|::DecodeStatus::Complete && decoded.required_insert_count == 2 && decoded.base == 0);
+    check(block.count == 2);
+    check(field_matches(@block, 0, ":authority", "www.example.com"));
+    check(field_matches(@block, 1, ":path", "/sample/path"));
+}
+
+machine qpack_dynamic_relative_and_named()
+    satisfies FrameTests::run
+{
+    mutable table: |qdyn|::DynamicTable;
+    check(|qdyn|::configure(@mutable table, 4096));
+    // Set Capacity 1024 (3f e1 07)
+    // Insert Literal Name "x-key" (0x45, "x-key") value "v1" (0x02, "v1") -> abs 0
+    // Insert Dynamic Name Ref rel=0 (0x80) value "v2" (0x02, "v2") -> abs 1 ("x-key": "v2")
+    // Duplicate rel=1 (0x01) -> abs 2 ("x-key": "v1")
+    let enc: [u8; 17] = [
+        0x3f, 0xe1, 0x07, 0x45, 120, 45, 107, 101, 121, 0x02, 118, 49, 0x80, 0x02, 118, 50, 0x01
+    ];
+    let enc_res: |qdyn|::EncoderResult = |qdyn|::feed_encoder(@mutable table, @enc[..]);
+    check(enc_res.status == |qdyn|::EncoderStatus::Complete && enc_res.consumed == 17 && enc_res.instructions == 4);
+    check(table.insert_count == 3 && table.live_count == 3);
+
+    // RIC=3 (EncodedRIC=4), Base=2 (Sign=1, DeltaBase=0 -> 0x80):
+    // - Static indexed :method GET (0xd1)
+    // - Relative dynamic indexed rel=0 -> base-1-0 = abs 1 ("x-key": "v2") (0x80)
+    // - Relative dynamic named rel=1 -> base-1-1 = abs 0 ("x-key") with value "v3" (0x41, 0x02, "v3")
+    // - Post-base named post=0 -> base+0 = abs 2 ("x-key") with value "v4" (0x00, 0x02, "v4")
+    // - Post-base indexed post=0 -> base+0 = abs 2 ("x-key": "v1") (0x10)
+    let section: [u8; 11] = [0x04, 0x80, 0xd1, 0x80, 0x41, 0x02, 118, 51, 0x00, 0x02, 118];
+    // Fix last byte to include '4' and 0x10:
+    let section2: [u8; 13] = [
+        0x04, 0x80, 0xd1, 0x80, 0x41, 0x02, 118, 51, 0x00, 0x02, 118, 52, 0x10
+    ];
+    mutable block: |qpack|::Block;
+    let bad_trunc: |qdyn|::DecodeResult = |qdyn|::decode_section(@table, @mutable block, @section[..]);
+    check(bad_trunc.status == |qdyn|::DecodeStatus::Invalid);
+
+    let res: |qdyn|::DecodeResult = |qdyn|::decode_section(@table, @mutable block, @section2[..]);
+    check(res.status == |qdyn|::DecodeStatus::Complete && res.required_insert_count == 3 && res.base == 2 && block.count == 5);
+    check(field_matches(@block, 0, ":method", "GET"));
+    check(field_matches(@block, 1, "x-key", "v2"));
+    check(field_matches(@block, 2, "x-key", "v3"));
+    check(field_matches(@block, 3, "x-key", "v4"));
+    check(field_matches(@block, 4, "x-key", "v1"));
+}
+
+machine insert_many(
+    table: @mutable |qdyn|::DynamicTable,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+{
+    let done: bool8 = remaining == 0;
+    let ok: bool8 = match !done {
+        true -> |qdyn|::insert(table, "header-name-for-compaction-test", "0123456789abcdef0123456789abcdef0123456789abcdef"),
+        false -> true
+    };
+    transition {
+        done -> true,
+        !ok -> false,
+        _ -> insert_many(table, remaining - 1)
+    }
+}
+
+machine qpack_dynamic_eviction_and_compaction()
+    satisfies FrameTests::run
+{
+    mutable table: |qdyn|::DynamicTable;
+    check(|qdyn|::configure(@mutable table, 256));
+    check(|qdyn|::set_capacity(@mutable table, 256));
+    // Each entry is 31 + 48 + 32 = 111 bytes -> at most 2 live entries at capacity 256.
+    // Inserting 300 entries consumes >23 KiB raw bytes, forcing multiple in-place compactions.
+    check(insert_many(@mutable table, 300));
+    check(table.insert_count == 300 && table.live_count == 2 && table.dropped_count == 298 && table.used_size == 222);
+    // Evicted index 0 and 297 must fail lookup; live indices 298 and 299 must succeed.
+    check(!|qdyn|::lookup_absolute(@table, 0).valid);
+    check(!|qdyn|::lookup_absolute(@table, 297).valid);
+    let e298: |qdyn|::DynamicEntry = |qdyn|::lookup_absolute(@table, 298);
+    let e299: |qdyn|::DynamicEntry = |qdyn|::lookup_absolute(@table, 299);
+    check(e298.valid && e299.valid && e298.name_length == 31 && e299.value_length == 48);
+    // Self-evicting duplicate of oldest live entry (rel=1 -> abs 298) must succeed.
+    let dup_oldest: [u8; 1] = [0x01];
+    let dup_res: |qdyn|::EncoderResult = |qdyn|::feed_encoder(@mutable table, @dup_oldest[..]);
+    check(dup_res.status == |qdyn|::EncoderStatus::Complete && table.insert_count == 301 && table.dropped_count == 299);
+}
+
+machine qpack_dynamic_short_encoder_stream()
+    satisfies FrameTests::run
+{
+    mutable table: |qdyn|::DynamicTable;
+    check(|qdyn|::configure(@mutable table, 1024));
+    let full: [u8; 12] = [0x3f, 0xe1, 0x07, 0x45, 120, 45, 107, 101, 121, 0x02, 118, 49];
+    // Truncated set-capacity integer -> Short, consumed=0
+    let r1: |qdyn|::EncoderResult = |qdyn|::feed_encoder(@mutable table, @full[..2]);
+    check(r1.status == |qdyn|::EncoderStatus::Short && r1.consumed == 0);
+    // Complete set-capacity + partial insert literal -> Short, consumed=3 (set-capacity applied!)
+    let r2: |qdyn|::EncoderResult = |qdyn|::feed_encoder(@mutable table, @full[..10]);
+    check(r2.status == |qdyn|::EncoderStatus::Short && r2.consumed == 3 && table.capacity == 1024 && table.insert_count == 0);
+    // Feed remaining 9 bytes -> Complete!
+    let r3: |qdyn|::EncoderResult = |qdyn|::feed_encoder(@mutable table, @full[3..]);
+    check(r3.status == |qdyn|::EncoderStatus::Complete && r3.consumed == 9 && table.insert_count == 1);
+}
+
+machine qpack_dynamic_refusals()
+    satisfies FrameTests::run
+{
+    mutable table: |qdyn|::DynamicTable;
+    check(!|qdyn|::configure(@mutable table, 16385));
+    check(|qdyn|::configure(@mutable table, 128));
+    // Capacity exceeding max_capacity (200 > 128) is refused.
+    check(!|qdyn|::set_capacity(@mutable table, 200));
+    check(|qdyn|::set_capacity(@mutable table, 128));
+    // Insert 3 entries so entry 0 is evicted (each 64 bytes -> max 2 live at cap 128).
+    check(|qdyn|::insert(@mutable table, "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"));
+    check(|qdyn|::insert(@mutable table, "cccccccccccccccc", "dddddddddddddddd"));
+    check(|qdyn|::insert(@mutable table, "eeeeeeeeeeeeeeee", "ffffffffffffffff"));
+    check(table.insert_count == 3 && table.dropped_count == 1);
+
+    mutable block: |qpack|::Block;
+    // Reference to abs 1 with RIC=1 (abs >= RIC) MUST be refused even though table.insert_count == 3!
+    // max_entries = 128/32 = 4, full_range = 8. EncodedRIC=2 -> RIC=1. Base=2 (Sign=0, DeltaBase=1 -> 0x01).
+    // Relative index 0 -> abs = 2 - 1 - 0 = 1 == RIC (illegal!).
+    let illegal_ric_ref: [u8; 3] = [0x02, 0x01, 0x80];
+    check(|qdyn|::decode_section(@table, @mutable block, @illegal_ric_ref[..]).status == |qdyn|::DecodeStatus::Invalid);
+
+    // Reference to evicted entry abs 0 with RIC=3, Base=3 (EncodedRIC=4, DeltaBase=0): rel=2 -> abs=0 (dropped!).
+    let evicted_ref: [u8; 3] = [0x04, 0x00, 0x82];
+    check(|qdyn|::decode_section(@table, @mutable block, @evicted_ref[..]).status == |qdyn|::DecodeStatus::Invalid);
+
+    // Negative base underflow: RIC=1 (EncodedRIC=2), Sign=1 DeltaBase=1 -> 1 - 1 - 1 underflows!
+    let neg_base: [u8; 2] = [0x02, 0x81];
+    check(|qdyn|::decode_section(@table, @mutable block, @neg_base[..]).status == |qdyn|::DecodeStatus::Invalid);
+
+    // EncodedRIC > 2 * max_entries (9 > 8) -> Invalid!
+    let bad_ric: [u8; 2] = [0x09, 0x00];
+    check(|qdyn|::decode_section(@table, @mutable block, @bad_ric[..]).status == |qdyn|::DecodeStatus::Invalid);
 }

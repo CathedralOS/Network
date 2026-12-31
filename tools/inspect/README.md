@@ -179,8 +179,9 @@ with `--flows`. The value counter can also request OS pages for an explicit `--c
 
 ## Decrypt a TLS or QUIC session
 
-Opt-in TLS 1.2/1.3 (`--follow FIRST --tls (--keylog FILE | --dsb) [--raw-a | --raw-b | --http | --http2 | --mqtt | --mqtt5 | --dns]`)
-and QUIC v1/v2 (`--decode quic PORT --decrypt [--keylog FILE | --dsb]`)
+Opt-in TLS 1.2/1.3 (`--follow FIRST --tls (--keylog FILE | --dsb) [--raw-a | --raw-b | --http | --http2 | --mqtt | --mqtt5 | --dns]`),
+QUIC v1/v2 (`--decode quic PORT --decrypt [--keylog FILE | --dsb] [--http3]`),
+and HTTP/3 (`--decode http3 PORT --decrypt [--keylog FILE | --dsb]`)
 decryption lives behind the isolated [decryption boundary](decryption.omg).
 The default `inspect` build selects `Unavailable` with zero OpenSSL bindings
 and refuses decryption requests with exit code 15. The optional
@@ -189,8 +190,12 @@ never reads environment variables implicitly: keys come only from an explicit
 `--keylog` file or PCAPNG Decryption Secrets Blocks (`0x544c534b`) under
 `--dsb` (QUIC Initial packets decrypt directly from the Client Initial DCID
 without a keylog, and Handshake/1-RTT packets including Key Phase 0/1 rotate
-when secrets are supplied). No unauthenticated plaintext is released on AEAD
-verification failure (exit 19).
+when secrets are supplied). With `--http3` (or `--decode http3`), decrypted
+1-RTT QUIC STREAM frames feed the pure [HTTP/3 connection observer](../../analysis/quic/http3.omg)
+with full RFC 9204 [Dynamic QPACK](../../protocols/http3/qpack_dynamic.omg)
+(emitting `http3_settings`, `http3_qpack_encoder`, `http3_blocked`,
+automatically unblocked `http3_headers`, `http3_data`, and `http3_goaway` JSONL
+records). No unauthenticated plaintext is released on AEAD verification failure (exit 19).
 
 From the repository root run `make check-tools/inspect inspect` for
 native and Psi checks and command examples. Use the
