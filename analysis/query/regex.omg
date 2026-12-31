@@ -1,0 +1,591 @@
+// Bounded, linear-time Thompson-NFA regular expression matcher for display queries.
+// Supports ^, $, ., *, +, ?, character classes [...]/[^...] with ranges,
+// escapes (\d, \w, \s, \., etc.), and top-level alternation |.
+// Zero backtracking, zero host I/O (`reaches none`), strictly O(atoms * text.length).
+public const MAX_PATTERN: u64 = 128;
+public const MAX_ATOMS: u64 = 62;
+public const MAX_BRANCHES: u64 = 8;
+public const MAX_TEXT: u64 = 1024;
+
+const ATOM_LITERAL: u8 = 0;
+const ATOM_ANY: u8 = 1;
+const ATOM_DIGIT: u8 = 2;
+const ATOM_WORD: u8 = 3;
+const ATOM_SPACE: u8 = 4;
+const ATOM_CLASS: u8 = 5;
+const ATOM_NEG_CLASS: u8 = 6;
+
+const QUANT_ONE: u8 = 0;
+const QUANT_OPT: u8 = 1;
+const QUANT_STAR: u8 = 2;
+const QUANT_PLUS: u8 = 3;
+
+data Atom [copy] {
+    kind: u8;
+    literal: u8;
+    quant: u8;
+    class_start: u8;
+    class_end: u8;
+}
+
+data Branch [copy] {
+    valid: bool8;
+    anchored_start: bool8;
+    anchored_end: bool8;
+    count: u64;
+    atoms: [Atom; 62];
+}
+
+machine fold_byte(
+    ch: u8,
+    fold: bool8
+) -> u8
+    reaches none
+{
+    transition fold && ch >= 65 && ch <= 90 {
+        true -> ch + 32,
+        false -> ch
+    }
+}
+
+// Validate a pattern at compile time (syntax + explicit atom/branch/length budgets).
+public machine validate(
+    pattern: @[u8]
+) -> bool8
+    reaches none
+{
+    transition pattern.length == 0 || pattern.length > MAX_PATTERN {
+        true -> false,
+        false -> check_branches(pattern, 0, 0)
+    }
+
+    machine check_branches(
+        pattern: @[u8],
+        start: u64,
+        branch_count: u64
+    ) -> bool8
+        requires start <= pattern.length && pattern.length <= MAX_PATTERN && branch_count <= MAX_BRANCHES
+        terminates by MAX_BRANCHES - branch_count
+    {
+        let sep: u64 = find_pipe(pattern, start, false);
+        let br: Branch = compile_branch(pattern, start, sep, false);
+        let ok: bool8 = branch_count < MAX_BRANCHES && br.valid;
+        transition {
+            !ok -> false,
+            sep >= pattern.length -> true,
+            branch_count + 1 >= MAX_BRANCHES -> false,
+            _ -> check_branches(pattern, sep + 1, branch_count + 1)
+        }
+    }
+}
+
+// Match `text` against `pattern` (optionally ASCII case-folded).
+// Returns false on invalid pattern, pattern over budget, or text over MAX_TEXT.
+public machine matches(
+    pattern: @[u8],
+    text: @[u8],
+    fold: bool8
+) -> bool8
+    reaches none
+{
+    transition pattern.length == 0 || pattern.length > MAX_PATTERN || text.length > MAX_TEXT {
+        true -> false,
+        false -> try_branches(pattern, text, fold, 0, 0)
+    }
+
+    machine try_branches(
+        pattern: @[u8],
+        text: @[u8],
+        fold: bool8,
+        start: u64,
+        branch_count: u64
+    ) -> bool8
+        requires start <= pattern.length && pattern.length <= MAX_PATTERN && text.length <= MAX_TEXT && branch_count <= MAX_BRANCHES
+        terminates by MAX_BRANCHES - branch_count
+    {
+        let sep: u64 = find_pipe(pattern, start, false);
+        let br: Branch = compile_branch(pattern, start, sep, fold);
+        let hit: bool8 = branch_count < MAX_BRANCHES && br.valid && run_branch(@br, pattern, text, fold);
+        transition {
+            hit -> true,
+            branch_count >= MAX_BRANCHES || !br.valid || sep >= pattern.length -> false,
+            branch_count + 1 >= MAX_BRANCHES -> false,
+            _ -> try_branches(pattern, text, fold, sep + 1, branch_count + 1)
+        }
+    }
+}
+
+// Locate the next unescaped top-level `|` outside `[...]` character classes.
+machine find_pipe(
+    pattern: @[u8],
+    idx: u64,
+    in_class: bool8
+) -> u64
+    requires idx <= pattern.length
+    ensures result >= idx && result <= pattern.length
+    terminates by pattern.length - idx
+    reaches none
+{
+    let ch: u8 = match idx < pattern.length {
+        true -> pattern[idx],
+        false -> 0
+    };
+    let is_esc: bool8 = idx < pattern.length && ch == 92 && pattern.length - idx >= 2;
+    let open_cls: bool8 = idx < pattern.length && !in_class && ch == 91;
+    let close_cls: bool8 = idx < pattern.length && in_class && ch == 93;
+    let is_pipe: bool8 = idx < pattern.length && !in_class && ch == 124;
+    transition {
+        idx >= pattern.length -> pattern.length,
+        is_pipe -> idx,
+        is_esc -> find_pipe(pattern, idx + 2, in_class),
+        open_cls -> find_pipe(pattern, idx + 1, true),
+        close_cls -> find_pipe(pattern, idx + 1, false),
+        _ -> find_pipe(pattern, idx + 1, in_class)
+    }
+}
+
+machine compile_branch(
+    pattern: @[u8],
+    start: u64,
+    end: u64,
+    fold: bool8
+) -> Branch
+    requires start <= end && end <= pattern.length && pattern.length <= MAX_PATTERN
+    ensures result.count <= MAX_ATOMS
+    reaches none
+{
+    mutable br: Branch;
+    let has_start: bool8 = start < end && pattern[start] == 94;
+    let s1: u64 = match has_start {
+        true -> start + 1,
+        false -> start
+    };
+    let has_end: bool8 = s1 < end && pattern[end - 1] == 36 && !is_escaped(pattern, s1, end - 1);
+    let e1: u64 = match has_end {
+        true -> end - 1,
+        false -> end
+    };
+    br.anchored_start = has_start;
+    br.anchored_end = has_end;
+    let ok: bool8 = parse_atoms(@mutable br, pattern, s1, e1, fold);
+    let valid_count: bool8 = br.count <= MAX_ATOMS;
+    br.valid = ok && valid_count;
+    br.count = match valid_count {
+        true -> br.count,
+        false -> 0
+    };
+    br
+
+    machine is_escaped(
+        pattern: @[u8],
+        floor: u64,
+        pos: u64
+    ) -> bool8
+        requires floor <= pos && pos < pattern.length
+    {
+        count_slashes(pattern, floor, pos, false)
+
+        machine count_slashes(
+            pattern: @[u8],
+            floor: u64,
+            cur: u64,
+            odd: bool8
+        ) -> bool8
+            requires floor <= cur && cur < pattern.length
+            terminates by cur - floor
+        {
+            let prev_slash: bool8 = cur > floor && pattern[cur - 1] == 92;
+            transition {
+                !prev_slash -> odd,
+                _ -> count_slashes(pattern, floor, cur - 1, !odd)
+            }
+        }
+    }
+
+    machine parse_atoms(
+        br: @mutable Branch,
+        pattern: @[u8],
+        pos: u64,
+        end: u64,
+        fold: bool8
+    ) -> bool8
+        requires pos <= end && end <= pattern.length && pattern.length <= MAX_PATTERN
+        terminates by end - pos
+    {
+        let at_end: bool8 = pos >= end;
+        let ch: u8 = match !at_end {
+            true -> pattern[pos],
+            false -> 0
+        };
+        let dangling_quant: bool8 = !at_end && (ch == 42 || ch == 43 || ch == 63);
+        let unescaped_anchor: bool8 = !at_end && (ch == 94 || ch == 36);
+        let over_budget: bool8 = !at_end && br.count >= MAX_ATOMS;
+        transition {
+            at_end -> true,
+            dangling_quant || unescaped_anchor || over_budget -> false,
+            ch == 92 -> parse_escape(br, pattern, pos, end, fold),
+            ch == 91 -> parse_class(br, pattern, pos, end, fold),
+            _ -> parse_simple(br, pattern, pos, end, ch, fold)
+        }
+    }
+
+    machine parse_simple(
+        br: @mutable Branch,
+        pattern: @[u8],
+        pos: u64,
+        end: u64,
+        ch: u8,
+        fold: bool8
+    ) -> bool8
+        requires pos < end && end <= pattern.length && pattern.length <= MAX_PATTERN && br.count < MAX_ATOMS
+        terminates by end - pos
+    {
+        let kind: u8 = match ch == 46 {
+            true -> ATOM_ANY,
+            false -> ATOM_LITERAL
+        };
+        let lit: u8 = fold_byte(ch, fold);
+        let next_pos: u64 = pos + 1;
+        let q: u8 = read_quant(pattern, next_pos, end);
+        let after: u64 = match q != QUANT_ONE {
+            true -> next_pos + 1,
+            false -> next_pos
+        };
+        let slot: u64 = br.count;
+        br.atoms[slot] = Atom {
+            kind: kind,
+            literal: lit,
+            quant: q,
+            class_start: 0,
+            class_end: 0
+        };
+        br.count = slot + 1;
+        transition after > end {
+            true -> false,
+            false -> parse_atoms(br, pattern, after, end, fold)
+        }
+    }
+
+    machine parse_escape(
+        br: @mutable Branch,
+        pattern: @[u8],
+        pos: u64,
+        end: u64,
+        fold: bool8
+    ) -> bool8
+        requires pos < end && end <= pattern.length && pattern.length <= MAX_PATTERN && br.count < MAX_ATOMS
+        terminates by end - pos
+    {
+        let has_next: bool8 = end - pos >= 2;
+        let esc: u8 = match has_next {
+            true -> pattern[pos + 1],
+            false -> 0
+        };
+        let kind: u8 = match {
+            esc == 100 -> ATOM_DIGIT,
+            esc == 119 -> ATOM_WORD,
+            esc == 115 -> ATOM_SPACE,
+            _ -> ATOM_LITERAL
+        };
+        let lit: u8 = fold_byte(esc, fold);
+        let next_pos: u64 = match has_next {
+            true -> pos + 2,
+            false -> end
+        };
+        let q: u8 = read_quant(pattern, next_pos, end);
+        let after: u64 = match q != QUANT_ONE {
+            true -> next_pos + 1,
+            false -> next_pos
+        };
+        let slot: u64 = br.count;
+        match has_next && after <= end {
+            true -> {
+                br.atoms[slot] = Atom {
+                    kind: kind,
+                    literal: lit,
+                    quant: q,
+                    class_start: 0,
+                    class_end: 0
+                };
+                br.count = slot + 1;
+            },
+            false -> {}
+        };
+        transition !has_next || after > end {
+            true -> false,
+            false -> parse_atoms(br, pattern, after, end, fold)
+        }
+    }
+
+    machine parse_class(
+        br: @mutable Branch,
+        pattern: @[u8],
+        pos: u64,
+        end: u64,
+        fold: bool8
+    ) -> bool8
+        requires pos < end && end <= pattern.length && pattern.length <= MAX_PATTERN && br.count < MAX_ATOMS
+        terminates by end - pos
+    {
+        let negated: bool8 = end - pos >= 2 && pattern[pos + 1] == 94;
+        let body_start: u64 = match negated {
+            true -> pos + 2,
+            false -> pos + 1
+        };
+        let close: u64 = find_class_end(pattern, body_start, end);
+        let valid_cls: bool8 = body_start < close && close < end && body_start <= MAX_PATTERN && close <= MAX_PATTERN;
+        let next_pos: u64 = match valid_cls {
+            true -> close + 1,
+            false -> end
+        };
+        let q: u8 = read_quant(pattern, next_pos, end);
+        let after: u64 = match q != QUANT_ONE {
+            true -> next_pos + 1,
+            false -> next_pos
+        };
+        let slot: u64 = br.count;
+        match valid_cls && after <= end {
+            true -> {
+                br.atoms[slot] = Atom {
+                    kind: match negated {
+                        true -> ATOM_NEG_CLASS,
+                        false -> ATOM_CLASS
+                    },
+                    literal: 0,
+                    quant: q,
+                    class_start: body_start as u8,
+                    class_end: close as u8
+                };
+                br.count = slot + 1;
+            },
+            false -> {}
+        };
+        transition !valid_cls || after > end {
+            true -> false,
+            false -> parse_atoms(br, pattern, after, end, fold)
+        }
+    }
+
+    machine find_class_end(
+        pattern: @[u8],
+        idx: u64,
+        end: u64
+    ) -> u64
+        requires idx <= end && end <= pattern.length
+        ensures result >= idx && result <= end
+        terminates by end - idx
+    {
+        let ch: u8 = match idx < end {
+            true -> pattern[idx],
+            false -> 0
+        };
+        let is_esc: bool8 = idx < end && ch == 92 && end - idx >= 2;
+        let is_close: bool8 = idx < end && ch == 93;
+        transition {
+            idx >= end -> end,
+            is_close -> idx,
+            is_esc -> find_class_end(pattern, idx + 2, end),
+            _ -> find_class_end(pattern, idx + 1, end)
+        }
+    }
+
+    machine read_quant(
+        pattern: @[u8],
+        pos: u64,
+        end: u64
+    ) -> u8
+        requires pos <= end && end <= pattern.length
+    {
+        let ch: u8 = match pos < end {
+            true -> pattern[pos],
+            false -> 0
+        };
+        transition {
+            pos >= end -> QUANT_ONE,
+            ch == 63 -> QUANT_OPT,
+            ch == 42 -> QUANT_STAR,
+            ch == 43 -> QUANT_PLUS,
+            _ -> QUANT_ONE
+        }
+    }
+}
+
+machine run_branch(
+    br: @Branch,
+    pattern: @[u8],
+    text: @[u8],
+    fold: bool8
+) -> bool8
+    requires br.count <= MAX_ATOMS && pattern.length <= MAX_PATTERN && text.length <= MAX_TEXT
+    reaches none
+{
+    let accept_bit: u64 = 1u64 << (br.count as u64);
+    let init: u64 = epsilon_closure(br, 1u64, 0);
+    transition !br.anchored_end && (init & accept_bit) != 0 {
+        true -> true,
+        false -> step_text(br, pattern, text, fold, accept_bit, init, 0)
+    }
+
+    machine step_text(
+        br: @Branch,
+        pattern: @[u8],
+        text: @[u8],
+        fold: bool8,
+        accept_bit: u64,
+        states: u64,
+        idx: u64
+    ) -> bool8
+        requires br.count <= MAX_ATOMS && pattern.length <= MAX_PATTERN && idx <= text.length
+        terminates by text.length - idx
+    {
+        let at_end: bool8 = idx >= text.length;
+        let active: u64 = match !at_end && !br.anchored_start {
+            true -> states | epsilon_closure(br, 1u64, 0),
+            false -> states
+        };
+        let next_raw: u64 = match !at_end {
+            true -> advance_states(br, pattern, text[idx], fold, active, 0, 0),
+            false -> states
+        };
+        let next: u64 = match !at_end {
+            true -> epsilon_closure(br, next_raw, 0),
+            false -> states
+        };
+        let early_accept: bool8 = !at_end && !br.anchored_end && (next & accept_bit) != 0;
+        let dead: bool8 = !at_end && br.anchored_start && next == 0;
+        transition {
+            at_end -> (states & accept_bit) != 0,
+            early_accept -> true,
+            dead -> false,
+            _ -> step_text(br, pattern, text, fold, accept_bit, next, idx + 1)
+        }
+    }
+
+    machine epsilon_closure(
+        br: @Branch,
+        mask: u64,
+        k: u64
+    ) -> u64
+        requires br.count <= MAX_ATOMS && k <= br.count
+        terminates by br.count - k
+    {
+        let bit: u64 = match k < br.count {
+            true -> 1u64 << k,
+            false -> 0
+        };
+        let skippable: bool8 = k < br.count && (mask & bit) != 0 && (br.atoms[k].quant == QUANT_OPT || br.atoms[k].quant == QUANT_STAR);
+        let updated: u64 = match skippable {
+            true -> mask | (1u64 << (k + 1)),
+            false -> mask
+        };
+        transition k >= br.count {
+            true -> mask,
+            false -> epsilon_closure(br, updated, k + 1)
+        }
+    }
+
+    machine advance_states(
+        br: @Branch,
+        pattern: @[u8],
+        ch: u8,
+        fold: bool8,
+        active: u64,
+        k: u64,
+        acc: u64
+    ) -> u64
+        requires br.count <= MAX_ATOMS && k <= br.count && pattern.length <= MAX_PATTERN
+        terminates by br.count - k
+    {
+        let bit: u64 = match k < br.count {
+            true -> 1u64 << k,
+            false -> 0
+        };
+        let hit: bool8 = k < br.count && (active & bit) != 0 && atom_matches(br.atoms[k], pattern, ch, fold);
+        let repeat: bool8 = hit && (br.atoms[k].quant == QUANT_STAR || br.atoms[k].quant == QUANT_PLUS);
+        let added: u64 = match {
+            repeat -> (1u64 << k) | (1u64 << (k + 1)),
+            hit -> 1u64 << (k + 1),
+            _ -> 0
+        };
+        transition k >= br.count {
+            true -> acc,
+            false -> advance_states(br, pattern, ch, fold, active, k + 1, acc | added)
+        }
+    }
+
+    machine atom_matches(
+        atom: Atom,
+        pattern: @[u8],
+        raw_ch: u8,
+        fold: bool8
+    ) -> bool8
+        requires pattern.length <= MAX_PATTERN
+    {
+        let ch: u8 = fold_byte(raw_ch, fold);
+        let kind: u8 = atom.kind;
+        let is_dig: bool8 = raw_ch >= 48 && raw_ch <= 57;
+        let is_word: bool8 = is_dig || (raw_ch >= 65 && raw_ch <= 90) || (raw_ch >= 97 && raw_ch <= 122) || raw_ch == 95;
+        let is_sp: bool8 = raw_ch == 32 || raw_ch == 9 || raw_ch == 10 || raw_ch == 13;
+        let cs: u64 = atom.class_start as u64;
+        let ce: u64 = atom.class_end as u64;
+        let in_cls: bool8 = (kind == ATOM_CLASS || kind == ATOM_NEG_CLASS) && cs < ce && ce <= pattern.length && match_class(pattern, cs, ce, ch, fold);
+        let matched: bool8 = match {
+            kind == ATOM_LITERAL -> ch == atom.literal,
+            kind == ATOM_ANY -> true,
+            kind == ATOM_DIGIT -> is_dig,
+            kind == ATOM_WORD -> is_word,
+            kind == ATOM_SPACE -> is_sp,
+            kind == ATOM_CLASS -> in_cls,
+            kind == ATOM_NEG_CLASS -> !in_cls,
+            _ -> false
+        };
+        matched
+    }
+
+    machine match_class(
+        pattern: @[u8],
+        idx: u64,
+        end: u64,
+        ch: u8,
+        fold: bool8
+    ) -> bool8
+        requires idx <= end && end <= pattern.length
+        terminates by end - idx
+    {
+        let has: bool8 = idx < end;
+        let is_esc: bool8 = has && pattern[idx] == 92 && end - idx >= 2;
+        let c1: u8 = match {
+            is_esc -> fold_byte(pattern[idx + 1], fold),
+            has -> fold_byte(pattern[idx], fold),
+            _ -> 0
+        };
+        let next1: u64 = match {
+            is_esc -> idx + 2,
+            has -> idx + 1,
+            _ -> end
+        };
+        let is_range: bool8 = has && next1 < end && pattern[next1] == 45 && end - next1 >= 2;
+        let hi_esc: bool8 = is_range && pattern[next1 + 1] == 92 && end - next1 >= 3;
+        let c2: u8 = match {
+            hi_esc -> fold_byte(pattern[next1 + 2], fold),
+            is_range -> fold_byte(pattern[next1 + 1], fold),
+            _ -> c1
+        };
+        let step_next: u64 = match {
+            hi_esc -> next1 + 3,
+            is_range -> next1 + 2,
+            _ -> next1
+        };
+        let hit: bool8 = match {
+            !has -> false,
+            is_range -> ch >= c1 && ch <= c2,
+            _ -> ch == c1
+        };
+        transition {
+            !has -> false,
+            hit -> true,
+            step_next > end -> false,
+            _ -> match_class(pattern, step_next, end, ch, fold)
+        }
+    }
+}

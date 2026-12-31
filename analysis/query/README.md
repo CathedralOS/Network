@@ -113,7 +113,9 @@ Bare fields test existence. Comparisons accept `=`, `==`, `!=`, `<`, `<=`, `>` a
 
 Parentheses override the usual precedence of `!`, then `&&`, then `||`. Spaces and tabs around terms and operators are optional. Numeric fields use unsigned decimal values as below. Address fields additionally accept dotted IPv4 or colon-separated two-digit hexadecimal MAC octets as applicable. The filter aliases `ipv6.src` and `ipv6.dst` combine the reported high and low words and accept IPv6 literals. IP comparisons with a CIDR suffix compare the specified prefix and require equality or inequality. Host bits outside the prefix are ignored. Address parsing reuses the [URL package's literal parser](../../protocols/url/host.omg).
 
-Programs accept up to 1024 input bytes, 32 instructions including logical operators, 32 nested parentheses and 128 parser steps. Compilation uses a bounded work stack. Evaluation uses a separate stack of 32 booleans.
+Programs accept up to 2048 input bytes, 64 instructions including logical operators, 32 nested parentheses and 256 parser steps. Compilation uses a bounded work stack (128 pending items). Evaluation uses a separate stack of 64 booleans.
+
+String event fields and `dns.qname` also support bounded linear-time regular expression matching via `~=` and `!~` ([regex.omg](regex.omg): `^`, `$`, `.`, `*`, `+`, `?`, character classes `[...]`/`[^...]`, `\d`/`\w`/`\s`/escapes, and top-level alternation `|` with zero backtracking, max 128 pattern bytes, 62 atoms, and 8 branches). Numeric comparisons also accept LHS binary arithmetic (`+`, `-`, `*`, `/`, `%`) between a numeric field and a constant or second numeric field (for example, `ipv4.length - ipv4.header_length >= 50` or `frame.length - frame.captured > 0`), failing closed on subtraction underflow or division/modulo by zero.
 
 ## Byte searches
 

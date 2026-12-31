@@ -211,4 +211,15 @@ Non-seekable inputs are refused with exit code 3; malformed or overlong
 (>4,096-byte) commands return a `session_error` line without closing the
 session.
 
+## Heuristic protocol classification
+
+Use `inspect FILE --decode auto [--port-fallback]` ([auto_decode.omg](views/auto_decode.omg))
+for opt-in content-based protocol identification on arbitrary ports
+(TLS+ALPN, HTTP/1.1+Upgrade, HTTP/2, QUIC v1/v2, SSH, PostgreSQL, Redis,
+MQTT, WireGuard, STUN, and DNS). Each `heuristic_detection` JSONL record
+reports explicit dispatch provenance (`heuristic`, `negotiated`, or
+`port` when `--port-fallback` is enabled) and any negotiated inner
+protocol (`http2`, `websocket`, etc.).
+
+
 

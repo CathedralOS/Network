@@ -1,0 +1,1078 @@
+// Pure, formally verified opt-in content/heuristic protocol classifier.
+// Identifies application protocols on arbitrary ports from wire payload bytes,
+// recognizes ALPN and HTTP/1.1 Upgrade negotiation transitions, and records
+// exact dispatch provenance (`none`, `port`, `heuristic`, `negotiated`).
+// Zero host I/O (`reaches none`).
+use {omega}/language/core/collections/slice.omg;
+
+public const TRANSPORT_TCP: u8 = 6;
+public const TRANSPORT_UDP: u8 = 17;
+
+public const PROTO_UNKNOWN: u8 = 0;
+public const PROTO_TLS: u8 = 1;
+public const PROTO_HTTP1: u8 = 2;
+public const PROTO_HTTP2: u8 = 3;
+public const PROTO_QUIC: u8 = 4;
+public const PROTO_SSH: u8 = 5;
+public const PROTO_POSTGRES: u8 = 6;
+public const PROTO_REDIS: u8 = 7;
+public const PROTO_WIREGUARD: u8 = 8;
+public const PROTO_DNS: u8 = 9;
+public const PROTO_MQTT: u8 = 10;
+public const PROTO_STUN: u8 = 11;
+public const PROTO_WEBSOCKET: u8 = 12;
+
+public const PROVENANCE_NONE: u8 = 0;
+public const PROVENANCE_PORT: u8 = 1;
+public const PROVENANCE_HEURISTIC: u8 = 2;
+public const PROVENANCE_NEGOTIATED: u8 = 3;
+
+const MAX_SCAN_BYTES: u64 = 1024;
+
+public data Detection [copy] {
+    # 1 protocol: u8;
+    # 2 provenance: u8;
+    # 3 confidence: u8;
+    # 4 detail_offset: u64;
+    # 5 detail_length: u64;
+    # 6 version: u32;
+    # 7 negotiated_protocol: u8;
+}
+
+public machine protocol_name(
+    proto: u8
+) -> @[u8]
+    reaches none
+{
+    transition {
+        proto == PROTO_TLS -> "tls",
+        proto == PROTO_HTTP1 -> "http1",
+        proto == PROTO_HTTP2 -> "http2",
+        proto == PROTO_QUIC -> "quic",
+        proto == PROTO_SSH -> "ssh",
+        proto == PROTO_POSTGRES -> "postgres",
+        proto == PROTO_REDIS -> "redis",
+        proto == PROTO_WIREGUARD -> "wireguard",
+        proto == PROTO_DNS -> "dns",
+        proto == PROTO_MQTT -> "mqtt",
+        proto == PROTO_STUN -> "stun",
+        proto == PROTO_WEBSOCKET -> "websocket",
+        _ -> "unknown"
+    }
+}
+
+public machine provenance_name(
+    prov: u8
+) -> @[u8]
+    reaches none
+{
+    transition {
+        prov == PROVENANCE_PORT -> "port",
+        prov == PROVENANCE_HEURISTIC -> "heuristic",
+        prov == PROVENANCE_NEGOTIATED -> "negotiated",
+        _ -> "none"
+    }
+}
+
+// Classify one transport payload. Content heuristics always run first when
+// payload is non-empty; well-known port fallback applies only when requested
+// and no content signature matched.
+public machine detect(
+    transport_protocol: u8,
+    src_port: u16,
+    dst_port: u16,
+    payload: @[u8],
+    allow_port_fallback: bool8
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let content: Detection = match {
+        payload.length == 0 -> Detection { .. },
+        transport_protocol == TRANSPORT_TCP -> detect_tcp(payload),
+        transport_protocol == TRANSPORT_UDP -> detect_udp(payload),
+        _ -> Detection { .. }
+    };
+    transition {
+        content.protocol != PROTO_UNKNOWN -> content,
+        !allow_port_fallback -> Detection { .. },
+        _ -> detect_by_port(transport_protocol, src_port, dst_port, payload.length)
+    }
+}
+
+machine detect_by_port(
+    transport_protocol: u8,
+    src_port: u16,
+    dst_port: u16,
+    payload_len: u64
+) -> Detection
+    ensures result.detail_offset <= payload_len && result.detail_length <= payload_len - result.detail_offset
+    reaches none
+{
+    let proto: u8 = match {
+        transport_protocol == TRANSPORT_TCP -> tcp_port_protocol(src_port, dst_port),
+        transport_protocol == TRANSPORT_UDP -> udp_port_protocol(src_port, dst_port),
+        _ -> PROTO_UNKNOWN
+    };
+    transition proto == PROTO_UNKNOWN {
+        true -> Detection { .. },
+        false -> Detection {
+                protocol: proto,
+                provenance: PROVENANCE_PORT,
+                confidence: 50,
+                ..
+            }
+    }
+}
+
+machine tcp_port_protocol(
+    src_port: u16,
+    dst_port: u16
+) -> u8
+    reaches none
+{
+    transition {
+        src_port == 443 || dst_port == 443 || src_port == 853 || dst_port == 853 || src_port == 8883 || dst_port == 8883 -> PROTO_TLS,
+        src_port == 80 || dst_port == 80 || src_port == 8080 || dst_port == 8080 -> PROTO_HTTP1,
+        src_port == 22 || dst_port == 22 -> PROTO_SSH,
+        src_port == 5432 || dst_port == 5432 -> PROTO_POSTGRES,
+        src_port == 6379 || dst_port == 6379 -> PROTO_REDIS,
+        src_port == 1883 || dst_port == 1883 -> PROTO_MQTT,
+        src_port == 53 || dst_port == 53 -> PROTO_DNS,
+        _ -> PROTO_UNKNOWN
+    }
+}
+
+machine udp_port_protocol(
+    src_port: u16,
+    dst_port: u16
+) -> u8
+    reaches none
+{
+    transition {
+        src_port == 53 || dst_port == 53 || src_port == 5353 || dst_port == 5353 -> PROTO_DNS,
+        src_port == 443 || dst_port == 443 || src_port == 853 || dst_port == 853 -> PROTO_QUIC,
+        src_port == 51820 || dst_port == 51820 -> PROTO_WIREGUARD,
+        src_port == 3478 || dst_port == 3478 -> PROTO_STUN,
+        _ -> PROTO_UNKNOWN
+    }
+}
+
+machine detect_tcp(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let h2: Detection = check_http2(payload);
+    let tls: Detection = match h2.protocol != PROTO_UNKNOWN {
+        true -> h2,
+        false -> check_tls(payload)
+    };
+    let ssh: Detection = match tls.protocol != PROTO_UNKNOWN {
+        true -> tls,
+        false -> check_ssh(payload)
+    };
+    let http1: Detection = match ssh.protocol != PROTO_UNKNOWN {
+        true -> ssh,
+        false -> check_http1(payload)
+    };
+    let pg: Detection = match http1.protocol != PROTO_UNKNOWN {
+        true -> http1,
+        false -> check_postgres(payload)
+    };
+    let mqtt: Detection = match pg.protocol != PROTO_UNKNOWN {
+        true -> pg,
+        false -> check_mqtt(payload)
+    };
+    let redis: Detection = match mqtt.protocol != PROTO_UNKNOWN {
+        true -> mqtt,
+        false -> check_redis(payload)
+    };
+    transition redis.protocol != PROTO_UNKNOWN {
+        true -> redis,
+        false -> check_tcp_dns(payload)
+    }
+}
+
+machine detect_udp(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let quic: Detection = check_quic(payload);
+    let stun: Detection = match quic.protocol != PROTO_UNKNOWN {
+        true -> quic,
+        false -> check_stun(payload)
+    };
+    let wg: Detection = match stun.protocol != PROTO_UNKNOWN {
+        true -> stun,
+        false -> check_wireguard(payload)
+    };
+    transition wg.protocol != PROTO_UNKNOWN {
+        true -> wg,
+        false -> check_udp_dns(payload)
+    }
+}
+
+machine be16(
+    bytes: @[u8],
+    offset: u64
+) -> u16
+    requires offset <= bytes.length && bytes.length - offset >= 2
+    reaches none
+{
+    ((bytes[offset] as u16) << 8) | (bytes[offset + 1] as u16)
+}
+
+machine be32(
+    bytes: @[u8],
+    offset: u64
+) -> u32
+    requires offset <= bytes.length && bytes.length - offset >= 4
+    reaches none
+{
+    ((bytes[offset] as u32) << 24) | ((bytes[offset + 1] as u32) << 16) | ((bytes[offset + 2] as u32) << 8) | (bytes[offset + 3] as u32)
+}
+
+// 1. HTTP/2 connection preface: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" (24 bytes).
+machine check_http2(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let matched: bool8 = match payload.length >= 24 {
+        true -> |slice|::bytes_equal(@payload[..24], "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
+        false -> false
+    };
+    transition matched {
+        true ->
+            Detection {
+                protocol: PROTO_HTTP2,
+                provenance: PROVENANCE_HEURISTIC,
+                confidence: 100,
+                detail_offset: 0,
+                detail_length: 14,
+                version: 2,
+                negotiated_protocol: PROTO_UNKNOWN
+            },
+        false -> Detection { .. }
+    }
+}
+
+// 2. TLS Handshake ClientHello/ServerHello record + bounded ALPN extraction.
+machine check_tls(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let ok_header: bool8 = match payload.length >= 11 {
+        true -> {
+            let content_type: u8 = payload[0];
+            let rec_ver: u16 = be16(payload, 1);
+            let rec_len: u16 = be16(payload, 3);
+            let hs_type: u8 = payload[5];
+            let hs_len: u32 = ((payload[6] as u32) << 16) | ((payload[7] as u32) << 8) | (payload[8] as u32);
+            let inner_ver: u16 = be16(payload, 9);
+            content_type == 22 && rec_ver >= 0x0300 && rec_ver <= 0x0304 && rec_len >= 6 && rec_len <= 16384 && (hs_type == 1 || hs_type == 2)
+                && hs_len >= 2 && (hs_len as u64) <= (rec_len as u64) - 4 && inner_ver >= 0x0300 && inner_ver <= 0x0304
+        },
+        false -> false
+    };
+    transition !ok_header {
+        true -> Detection { .. },
+        false -> finish_tls(payload)
+    }
+
+    machine finish_tls(
+        payload: @[u8]
+    ) -> Detection
+        requires payload.length >= 11
+        ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    {
+        let rec_ver: u32 = be16(payload, 1) as u32;
+        let hs_type: u8 = payload[5];
+        let alpn: Detection = scan_tls_alpn(payload, hs_type, rec_ver);
+        transition alpn.protocol != PROTO_UNKNOWN {
+            true -> alpn,
+            false ->
+                Detection {
+                    protocol: PROTO_TLS,
+                    provenance: PROVENANCE_HEURISTIC,
+                    confidence: 95,
+                    detail_offset: 0,
+                    detail_length: 0,
+                    version: rec_ver,
+                    negotiated_protocol: PROTO_UNKNOWN
+                }
+        }
+    }
+
+    machine scan_tls_alpn(
+        payload: @[u8],
+        hs_type: u8,
+        rec_ver: u32
+    ) -> Detection
+        requires payload.length >= 11
+        ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    {
+        // ClientHello/ServerHello: 5 (record) + 4 (hs hdr) + 2 (ver) + 32 (random) = 43.
+        let rec_len: u64 = be16(payload, 3) as u64;
+        let bound: u64 = match 5 +| rec_len <= payload.length {
+            true -> 5 +| rec_len,
+            false -> payload.length
+        };
+        let ext_start: u64 = locate_tls_extensions(payload, bound, hs_type);
+        transition {
+            ext_start == 0 || bound - ext_start < 2 -> Detection { .. },
+            _ -> walk_tls_extensions(payload, ext_start + 2, bound, rec_ver, 64)
+        }
+    }
+
+    machine locate_tls_extensions(
+        payload: @[u8],
+        bound: u64,
+        hs_type: u8
+    ) -> u64
+        requires bound <= payload.length
+        ensures result <= bound
+    {
+        // Offset 43: 1-byte session_id_len.
+        let after_sid: u64 = match bound > 43 {
+            true -> {
+                let sid_len: u64 = payload[43] as u64;
+                let pos: u64 = 44 +| sid_len;
+                match sid_len <= 32 && pos <= bound {
+                    true -> pos,
+                    false -> 0
+                }
+            },
+            false -> 0
+        };
+        let ext_pos: u64 = match {
+            after_sid == 0 || after_sid > bound -> 0,
+            hs_type == 1 && bound - after_sid >= 2 -> {
+                let cs_len: u64 = be16(payload, after_sid) as u64;
+                let after_cs: u64 = after_sid +| 2 +| cs_len;
+                match cs_len >= 2 && (cs_len & 1) == 0 && after_cs < bound {
+                    true -> {
+                        let comp_len: u64 = payload[after_cs] as u64;
+                        let after_comp: u64 = after_cs +| 1 +| comp_len;
+                        match comp_len >= 1 && after_comp <= bound {
+                            true -> after_comp,
+                            false -> 0
+                        }
+                    },
+                    false -> 0
+                }
+            },
+            hs_type == 2 && bound - after_sid >= 3 -> after_sid + 3,
+            _ -> 0
+        };
+        ext_pos
+    }
+
+    machine walk_tls_extensions(
+        payload: @[u8],
+        offset: u64,
+        bound: u64,
+        rec_ver: u32,
+        fuel: u64
+    ) -> Detection
+        requires offset <= bound && bound <= payload.length
+        ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+        terminates by fuel
+    {
+        let can_read: bool8 = fuel > 0 && bound - offset >= 4;
+        let ext_type: u16 = match can_read {
+            true -> be16(payload, offset),
+            false -> 0
+        };
+        let ext_len: u64 = match can_read {
+            true -> be16(payload, offset + 2) as u64,
+            false -> 0
+        };
+        let body_start: u64 = match can_read {
+            true -> offset + 4,
+            false -> bound
+        };
+        let has_body: bool8 = can_read && body_start <= bound && ext_len <= bound - body_start;
+        let body_end: u64 = match has_body {
+            true -> body_start + ext_len,
+            false -> bound
+        };
+        transition {
+            !has_body || body_start > body_end || body_end > payload.length -> Detection { .. },
+            ext_type == 16 && body_end - body_start >= 4 -> parse_alpn(payload, body_start, body_end, rec_ver),
+            _ -> walk_tls_extensions(payload, body_end, bound, rec_ver, fuel - 1)
+        }
+    }
+
+    machine parse_alpn(
+        payload: @[u8],
+        start: u64,
+        end: u64,
+        rec_ver: u32
+    ) -> Detection
+        requires start <= end && end <= payload.length && end - start >= 4
+        ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    {
+        let proto_len: u64 = payload[start + 2] as u64;
+        let p_start: u64 = start + 3;
+        let p_end: u64 = p_start +| proto_len;
+        let valid: bool8 = proto_len > 0 && p_start <= end && proto_len <= end - p_start && p_start <= p_end && p_end <= payload.length;
+        let out: Detection = match !valid {
+            true -> Detection { .. },
+            false -> {
+                let negotiated: u8 = map_alpn(@payload[p_start..p_end]);
+                Detection {
+                    protocol: PROTO_TLS,
+                    provenance: match negotiated != PROTO_UNKNOWN {
+                        true -> PROVENANCE_NEGOTIATED,
+                        false -> PROVENANCE_HEURISTIC
+                    },
+                    confidence: 98,
+                    detail_offset: p_start,
+                    detail_length: proto_len,
+                    version: rec_ver,
+                    negotiated_protocol: negotiated
+                }
+            }
+        };
+        out
+    }
+
+    machine map_alpn(
+        name: @[u8]
+    ) -> u8 {
+        let len: u64 = name.length;
+        let proto: u8 = match {
+            len == 2 && |slice|::bytes_equal(name, "h2") -> PROTO_HTTP2,
+            len == 8 && |slice|::bytes_equal(name, "http/1.1") -> PROTO_HTTP1,
+            len == 8 && |slice|::bytes_equal(name, "http/1.0") -> PROTO_HTTP1,
+            len == 3 && |slice|::bytes_equal(name, "doq") -> PROTO_DNS,
+            len == 3 && |slice|::bytes_equal(name, "dot") -> PROTO_DNS,
+            len == 4 && |slice|::bytes_equal(name, "mqtt") -> PROTO_MQTT,
+            _ -> PROTO_UNKNOWN
+        };
+        proto
+    }
+}
+
+// 3. SSH banner: "SSH-2.0-" or "SSH-1.99-" with printable ASCII line ending in LF.
+machine check_ssh(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let is_v2: bool8 = payload.length >= 9 && |slice|::bytes_equal(@payload[..8], "SSH-2.0-");
+    let is_v199: bool8 = payload.length >= 10 && |slice|::bytes_equal(@payload[..9], "SSH-1.99-");
+    let limit: u64 = match payload.length < 255 {
+        true -> payload.length,
+        false -> 255
+    };
+    let line_end: u64 = match is_v2 || is_v199 {
+        true -> find_ssh_lf(payload, 8, limit),
+        false -> 0
+    };
+    let trim_len: u64 = match line_end > 0 && payload[line_end - 1] == 13 {
+        true -> line_end - 1,
+        false -> line_end
+    };
+    let ssh_ver: u32 = match is_v2 {
+        true -> 2,
+        false -> 1
+    };
+    transition {
+        !(is_v2 || is_v199) || trim_len < 8 || trim_len > payload.length -> Detection { .. },
+        _ ->
+            Detection {
+                protocol: PROTO_SSH,
+                provenance: PROVENANCE_HEURISTIC,
+                confidence: 100,
+                detail_offset: 0,
+                detail_length: trim_len,
+                version: ssh_ver,
+                negotiated_protocol: PROTO_UNKNOWN
+            }
+    }
+
+    machine find_ssh_lf(
+        bytes: @[u8],
+        idx: u64,
+        limit: u64
+    ) -> u64
+        requires idx <= limit && limit <= bytes.length
+        ensures result <= limit
+        terminates by limit - idx
+    {
+        let ch: u8 = match idx < limit {
+            true -> bytes[idx],
+            false -> 0
+        };
+        let bad: bool8 = idx < limit && ch != 10 && ch != 13 && (ch < 32 || ch > 126);
+        transition {
+            idx >= limit || bad -> 0,
+            ch == 10 -> idx,
+            _ -> find_ssh_lf(bytes, idx + 1, limit)
+        }
+    }
+}
+
+// 4. HTTP/1.x request or response + Upgrade: websocket / h2c transition detection.
+machine check_http1(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let limit: u64 = match payload.length < MAX_SCAN_BYTES {
+        true -> payload.length,
+        false -> MAX_SCAN_BYTES
+    };
+    let is_resp: bool8 = payload.length >= 12 && (|slice|::bytes_equal(@payload[..9], "HTTP/1.1 ") || |slice|::bytes_equal(@payload[..9], "HTTP/1.0 "))
+        && is_digit(payload[9]) && is_digit(payload[10]) && is_digit(payload[11]);
+    let verb_len: u64 = match_http_verb(payload);
+    let line_end: u64 = find_lf(payload, 0, limit);
+    let has_req_ver: bool8 = verb_len > 0 && line_end > verb_len && line_end - verb_len > 8 && has_http1_token(payload, verb_len, line_end);
+    transition {
+        is_resp -> finish_http1_resp(payload, line_end, limit),
+        has_req_ver ->
+            Detection {
+                protocol: PROTO_HTTP1,
+                provenance: PROVENANCE_HEURISTIC,
+                confidence: 95,
+                detail_offset: 0,
+                detail_length: verb_len - 1,
+                version: 1,
+                negotiated_protocol: PROTO_UNKNOWN
+            },
+        _ -> Detection { .. }
+    }
+
+    machine finish_http1_resp(
+        payload: @[u8],
+        line_end: u64,
+        limit: u64
+    ) -> Detection
+        requires payload.length >= 12 && line_end <= limit && limit <= payload.length
+        ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    {
+        let is_101: bool8 = payload[9] == 49 && payload[10] == 48 && payload[11] == 49;
+        let upgraded: u8 = match is_101 && line_end < limit {
+            true -> detect_http_upgrade(payload, line_end + 1, limit),
+            false -> PROTO_UNKNOWN
+        };
+        Detection {
+            protocol: PROTO_HTTP1,
+            provenance: match upgraded != PROTO_UNKNOWN {
+                true -> PROVENANCE_NEGOTIATED,
+                false -> PROVENANCE_HEURISTIC
+            },
+            confidence: 95,
+            detail_offset: 0,
+            detail_length: 12,
+            version: 1,
+            negotiated_protocol: upgraded
+        }
+    }
+
+    machine detect_http_upgrade(
+        payload: @[u8],
+        pos: u64,
+        limit: u64
+    ) -> u8
+        requires pos <= limit && limit <= payload.length
+        terminates by limit - pos
+    {
+        let is_ws: bool8 = limit - pos >= 9 && ci_eq(@payload[pos..pos + 9], "websocket", 0);
+        let is_h2c: bool8 = !is_ws && limit - pos >= 3 && ci_eq(@payload[pos..pos + 3], "h2c", 0);
+        transition {
+            pos >= limit -> PROTO_UNKNOWN,
+            is_ws -> PROTO_WEBSOCKET,
+            is_h2c -> PROTO_HTTP2,
+            _ -> detect_http_upgrade(payload, pos + 1, limit)
+        }
+    }
+
+    machine ci_eq(
+        a: @[u8],
+        b: @[u8],
+        idx: u64
+    ) -> bool8
+        requires a.length == b.length && idx <= a.length
+        terminates by a.length - idx
+    {
+        let eq: bool8 = match idx < a.length {
+            true -> to_lower(a[idx]) == b[idx],
+            false -> true
+        };
+        transition {
+            idx >= a.length -> true,
+            !eq -> false,
+            _ -> ci_eq(a, b, idx + 1)
+        }
+    }
+
+    machine to_lower(
+        ch: u8
+    ) -> u8 {
+        transition ch >= 65 && ch <= 90 {
+            true -> ch + 32,
+            false -> ch
+        }
+    }
+
+    machine is_digit(
+        ch: u8
+    ) -> bool8 {
+        ch >= 48 && ch <= 57
+    }
+
+    machine match_http_verb(
+        payload: @[u8]
+    ) -> u64
+        ensures result <= payload.length
+    {
+        let len: u64 = match {
+            payload.length >= 4 && |slice|::bytes_equal(@payload[..4], "GET ") -> 4,
+            payload.length >= 4 && |slice|::bytes_equal(@payload[..4], "PUT ") -> 4,
+            payload.length >= 5 && |slice|::bytes_equal(@payload[..5], "POST ") -> 5,
+            payload.length >= 5 && |slice|::bytes_equal(@payload[..5], "HEAD ") -> 5,
+            payload.length >= 6 && |slice|::bytes_equal(@payload[..6], "PATCH ") -> 6,
+            payload.length >= 7 && |slice|::bytes_equal(@payload[..7], "DELETE ") -> 7,
+            payload.length >= 8 && |slice|::bytes_equal(@payload[..8], "OPTIONS ") -> 8,
+            payload.length >= 8 && |slice|::bytes_equal(@payload[..8], "CONNECT ") -> 8,
+            _ -> 0
+        };
+        len
+    }
+
+    machine find_lf(
+        bytes: @[u8],
+        idx: u64,
+        limit: u64
+    ) -> u64
+        requires idx <= limit && limit <= bytes.length
+        ensures result <= limit
+        terminates by limit - idx
+    {
+        let hit: bool8 = idx < limit && bytes[idx] == 10;
+        transition {
+            idx >= limit -> limit,
+            hit -> idx,
+            _ -> find_lf(bytes, idx + 1, limit)
+        }
+    }
+
+    machine has_http1_token(
+        bytes: @[u8],
+        idx: u64,
+        limit: u64
+    ) -> bool8
+        requires idx <= limit && limit <= bytes.length
+        terminates by limit - idx
+    {
+        let found: bool8 = limit - idx >= 8 && |slice|::bytes_equal(@bytes[idx..idx + 7], "HTTP/1.") && (bytes[idx + 7] == 48 || bytes[idx + 7] == 49);
+        transition {
+            found -> true,
+            limit - idx < 8 -> false,
+            _ -> has_http1_token(bytes, idx + 1, limit)
+        }
+    }
+}
+
+// 5. PostgreSQL wire v3 StartupMessage or SSLRequest.
+machine check_postgres(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let matched: u32 = match payload.length >= 8 {
+        false -> 0,
+        true -> {
+            let msg_len: u32 = be32(payload, 0);
+            let code: u32 = be32(payload, 4);
+            match {
+                msg_len == 8 && code == 0x04d2162f && payload.length == 8 -> code,
+                msg_len >= 12 && msg_len <= 10000 && code == 0x00030000 && (msg_len as u64) <= payload.length && payload[(msg_len as u64) - 1] == 0 -> code,
+                _ -> 0
+            }
+        }
+    };
+    transition matched == 0 {
+        true -> Detection { .. },
+        false ->
+            Detection {
+                protocol: PROTO_POSTGRES,
+                provenance: PROVENANCE_HEURISTIC,
+                confidence: 95,
+                detail_offset: 0,
+                detail_length: 0,
+                version: matched,
+                negotiated_protocol: PROTO_UNKNOWN
+            }
+    }
+}
+
+// 6. MQTT CONNECT control packet (0x10) with "MQTT" or "MQIsdp" protocol name.
+machine check_mqtt(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let ok: bool8 = payload.length >= 10 && payload[0] == 0x10;
+    transition !ok {
+        true -> Detection { .. },
+        false -> check_mqtt_name(payload)
+    }
+
+    machine check_mqtt_name(
+        payload: @[u8]
+    ) -> Detection
+        requires payload.length >= 10
+        ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    {
+        let rem_end: u64 = skip_varint(payload, 1, 5);
+        let can_name: bool8 = rem_end > 1 && rem_end <= payload.length && payload.length - rem_end >= 7;
+        let name_len: u16 = match can_name {
+            true -> be16(payload, rem_end),
+            false -> 0
+        };
+        let n_start: u64 = match can_name {
+            true -> rem_end + 2,
+            false -> 0
+        };
+        let can_4: bool8 = can_name && name_len == 4 && n_start <= payload.length && payload.length - n_start >= 5;
+        let n_end4: u64 = match can_4 {
+            true -> n_start + 4,
+            false -> 0
+        };
+        let is_mqtt: bool8 = can_4 && n_start <= n_end4 && n_end4 < payload.length && |slice|::bytes_equal(@payload[n_start..n_end4], "MQTT");
+        let can_6: bool8 = can_name && name_len == 6 && n_start <= payload.length && payload.length - n_start >= 7;
+        let n_end6: u64 = match can_6 {
+            true -> n_start + 6,
+            false -> 0
+        };
+        let is_mqisdp: bool8 = can_6 && n_start <= n_end6 && n_end6 < payload.length && |slice|::bytes_equal(@payload[n_start..n_end6], "MQIsdp");
+        let ver4: u32 = match is_mqtt {
+            true -> payload[n_end4] as u32,
+            false -> 0
+        };
+        let ver6: u32 = match is_mqisdp {
+            true -> payload[n_end6] as u32,
+            false -> 0
+        };
+        transition {
+            is_mqtt ->
+                Detection {
+                    protocol: PROTO_MQTT,
+                    provenance: PROVENANCE_HEURISTIC,
+                    confidence: 98,
+                    detail_offset: n_start,
+                    detail_length: 4,
+                    version: ver4,
+                    negotiated_protocol: PROTO_UNKNOWN
+                },
+            is_mqisdp ->
+                Detection {
+                    protocol: PROTO_MQTT,
+                    provenance: PROVENANCE_HEURISTIC,
+                    confidence: 98,
+                    detail_offset: n_start,
+                    detail_length: 6,
+                    version: ver6,
+                    negotiated_protocol: PROTO_UNKNOWN
+                },
+            _ -> Detection { .. }
+        }
+    }
+
+    machine skip_varint(
+        bytes: @[u8],
+        idx: u64,
+        limit: u64
+    ) -> u64
+        requires idx <= limit && limit <= bytes.length
+        ensures result <= limit
+        terminates by limit - idx
+    {
+        let cont: bool8 = idx < limit && (bytes[idx] & 0x80) != 0;
+        transition {
+            idx >= limit -> 0,
+            !cont -> idx + 1,
+            _ -> skip_varint(bytes, idx + 1, limit)
+        }
+    }
+}
+
+// 7. Redis RESP array command (`*<n>\r\n$<m>\r\n`) or simple reply (`+OK\r\n`, `+PONG\r\n`, `-ERR `).
+machine check_redis(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let is_simple: bool8 = (payload.length >= 5 && |slice|::bytes_equal(@payload[..5], "+OK\r\n")) || (payload.length >= 7 && |slice|::bytes_equal(
+        @payload[..7],
+        "+PONG\r\n"
+    )) || (payload.length >= 5 && |slice|::bytes_equal(@payload[..5], "-ERR "));
+    let is_array: bool8 = payload.length >= 8 && payload[0] == 42 && valid_resp_array(payload);
+    transition !(is_simple || is_array) {
+        true -> Detection { .. },
+        false ->
+            Detection {
+                protocol: PROTO_REDIS,
+                provenance: PROVENANCE_HEURISTIC,
+                confidence: 90,
+                detail_offset: 0,
+                detail_length: 0,
+                version: 2,
+                negotiated_protocol: PROTO_UNKNOWN
+            }
+    }
+
+    machine valid_resp_array(
+        bytes: @[u8]
+    ) -> bool8
+        requires bytes.length >= 8
+    {
+        let d1: u64 = scan_digits(bytes, 1, 6);
+        let ok1: bool8 = d1 > 1 && d1 + 3 < bytes.length && bytes[d1] == 13 && bytes[d1 + 1] == 10 && bytes[d1 + 2] == 36;
+        let ok: bool8 = match !ok1 {
+            true -> false,
+            false -> {
+                let d2: u64 = scan_digits(bytes, d1 + 3, bytes.length);
+                d2 > d1 + 3 && bytes.length - d2 >= 2 && bytes[d2] == 13 && bytes[d2 + 1] == 10
+            }
+        };
+        ok
+    }
+
+    machine scan_digits(
+        bytes: @[u8],
+        idx: u64,
+        limit: u64
+    ) -> u64
+        requires idx <= limit && limit <= bytes.length
+        ensures result >= idx && result <= limit
+        terminates by limit - idx
+    {
+        let ok: bool8 = idx < limit && bytes[idx] >= 48 && bytes[idx] <= 57;
+        transition {
+            !ok -> idx,
+            _ -> scan_digits(bytes, idx + 1, limit)
+        }
+    }
+}
+
+// 8. TCP DNS (2-byte length prefix matching payload + valid DNS header & QNAME).
+machine check_tcp_dns(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let ok: bool8 = match payload.length >= 14 {
+        true -> {
+            let msg_len: u64 = be16(payload, 0) as u64;
+            msg_len >= 12 && msg_len + 2 == payload.length && valid_dns_wire(@payload[2..])
+        },
+        false -> false
+    };
+    transition !ok {
+        true -> Detection { .. },
+        false ->
+            Detection {
+                protocol: PROTO_DNS,
+                provenance: PROVENANCE_HEURISTIC,
+                confidence: 85,
+                detail_offset: 0,
+                detail_length: 0,
+                version: 0,
+                negotiated_protocol: PROTO_UNKNOWN
+            }
+    }
+}
+
+// 9. QUIC v1/v2 long-header packet (UDP).
+machine check_quic(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let ver: u32 = match payload.length >= 7 {
+        false -> 0,
+        true -> {
+            let first: u8 = payload[0];
+            let v: u32 = be32(payload, 1);
+            let dcid_len: u64 = payload[5] as u64;
+            let scid_off: u64 = 6 +| dcid_len;
+            let known_ver: bool8 = v == 0x00000001 || v == 0x6b3343cf;
+            let scid_ok: bool8 = dcid_len <= 20 && scid_off < payload.length && (payload[scid_off] as u64) <= 20 && scid_off + 1 +| (payload[scid_off] as u64) <= payload.length;
+            match (first & 0xc0) == 0xc0 && known_ver && scid_ok {
+                true -> v,
+                false -> 0
+            }
+        }
+    };
+    transition ver == 0 {
+        true -> Detection { .. },
+        false ->
+            Detection {
+                protocol: PROTO_QUIC,
+                provenance: PROVENANCE_HEURISTIC,
+                confidence: 95,
+                detail_offset: 0,
+                detail_length: 0,
+                version: ver,
+                negotiated_protocol: PROTO_UNKNOWN
+            }
+    }
+}
+
+// 10. STUN (RFC 5389/8489): top 2 bits zero, magic cookie 0x2112a442, exact length.
+machine check_stun(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let ok: bool8 = match payload.length >= 20 {
+        false -> false,
+        true -> {
+            let b0: u8 = payload[0];
+            let msg_len: u64 = be16(payload, 2) as u64;
+            let cookie: u32 = be32(payload, 4);
+            (b0 & 0xc0) == 0 && (msg_len & 3) == 0 && cookie == 0x2112a442 && msg_len + 20 == payload.length
+        }
+    };
+    transition !ok {
+        true -> Detection { .. },
+        false ->
+            Detection {
+                protocol: PROTO_STUN,
+                provenance: PROVENANCE_HEURISTIC,
+                confidence: 98,
+                detail_offset: 0,
+                detail_length: 0,
+                version: 0x2112a442,
+                negotiated_protocol: PROTO_UNKNOWN
+            }
+    }
+}
+
+// 11. WireGuard UDP packets (Handshake Initiation 148B, Response 92B, Cookie 64B, Transport >=32B).
+machine check_wireguard(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let ok_res: bool8 = payload.length >= 32 && payload[1] == 0 && payload[2] == 0 && payload[3] == 0;
+    let mtype: u8 = match ok_res {
+        true -> payload[0],
+        false -> 0
+    };
+    let conf: u8 = match {
+        mtype == 1 && payload.length == 148 -> 92,
+        mtype == 2 && payload.length == 92 -> 92,
+        mtype == 3 && payload.length == 64 -> 92,
+        mtype == 4 && payload.length >= 32 && ((payload.length - 32) & 15) == 0 -> 80,
+        _ -> 0
+    };
+    transition conf == 0 {
+        true -> Detection { .. },
+        false ->
+            Detection {
+                protocol: PROTO_WIREGUARD,
+                provenance: PROVENANCE_HEURISTIC,
+                confidence: conf,
+                detail_offset: 0,
+                detail_length: 0,
+                version: mtype as u32,
+                negotiated_protocol: PROTO_UNKNOWN
+            }
+    }
+}
+
+// 12. UDP DNS (valid 12-byte header, qdcount 1..16, valid QNAME + QTYPE/QCLASS within payload).
+machine check_udp_dns(
+    payload: @[u8]
+) -> Detection
+    ensures result.detail_offset <= payload.length && result.detail_length <= payload.length - result.detail_offset
+    reaches none
+{
+    let ok: bool8 = valid_dns_wire(payload);
+    transition !ok {
+        true -> Detection { .. },
+        false ->
+            Detection {
+                protocol: PROTO_DNS,
+                provenance: PROVENANCE_HEURISTIC,
+                confidence: 85,
+                detail_offset: 0,
+                detail_length: 0,
+                version: 0,
+                negotiated_protocol: PROTO_UNKNOWN
+            }
+    }
+}
+
+machine valid_dns_wire(
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match bytes.length < 17 {
+        true -> false,
+        false -> {
+            let flags: u16 = be16(bytes, 2);
+            let opcode: u16 = (flags >> 11) & 15;
+            let z_bit: u16 = (flags >> 6) & 1;
+            let qd: u16 = be16(bytes, 4);
+            let an: u16 = be16(bytes, 6);
+            let ns: u16 = be16(bytes, 8);
+            let ar: u16 = be16(bytes, 10);
+            let hdr_ok: bool8 = opcode <= 5 && z_bit == 0 && qd >= 1 && qd <= 16 && an <= 64 && ns <= 64 && ar <= 64;
+            match !hdr_ok {
+                true -> false,
+                false -> {
+                    let qname_end: u64 = walk_qname(bytes, 12, 64);
+                    qname_end > 12 && qname_end <= bytes.length && bytes.length - qname_end >= 4
+                }
+            }
+        }
+    };
+    ok
+
+    machine walk_qname(
+        bytes: @[u8],
+        pos: u64,
+        fuel: u64
+    ) -> u64
+        requires pos <= bytes.length
+        ensures result <= bytes.length
+        terminates by fuel
+    {
+        let has_byte: bool8 = fuel > 0 && pos < bytes.length;
+        let lbl: u64 = match has_byte {
+            true -> bytes[pos] as u64,
+            false -> 255
+        };
+        let next: u64 = pos +| 1 +| lbl;
+        transition {
+            !has_byte -> 0,
+            lbl == 0 -> pos + 1,
+            lbl > 63 || next > bytes.length -> 0,
+            _ -> walk_qname(bytes, next, fuel - 1)
+        }
+    }
+}

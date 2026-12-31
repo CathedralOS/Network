@@ -1,5 +1,6 @@
 use event_schema.omg as schema;
 use reference.omg;
+use regex.omg;
 use contains.omg as pattern;
 use occurrence.omg as occ;
 use strings.omg;
@@ -27,6 +28,39 @@ public const AT_LEAST: u8 = 7;
 public const CONTAINS: u8 = 8;
 public const BIT_ANY: u8 = 9;
 public const BETWEEN: u8 = 10;
+public const MATCHES: u8 = 14;
+public const NOT_MATCHES: u8 = 15;
+
+public const ARITH_NONE: u8 = 0;
+public const ARITH_ADD: u8 = 1;
+public const ARITH_SUB: u8 = 2;
+public const ARITH_MUL: u8 = 3;
+public const ARITH_DIV: u8 = 4;
+public const ARITH_MOD: u8 = 5;
+
+public data ArithResult [copy] {
+    ok: bool8;
+    value: u128;
+}
+
+public machine apply_arith(
+    arith_op: u8,
+    lhs: u64,
+    rhs: u64
+) -> ArithResult
+    reaches none
+{
+    let a: u128 = lhs as u128;
+    let b: u128 = rhs as u128;
+    transition {
+        arith_op == ARITH_ADD -> ArithResult { ok: true, value: a + b },
+        arith_op == ARITH_SUB && a >= b -> ArithResult { ok: true, value: a - b },
+        arith_op == ARITH_MUL -> ArithResult { ok: true, value: a * b },
+        arith_op == ARITH_DIV && b > 0 -> ArithResult { ok: true, value: a / b },
+        arith_op == ARITH_MOD && b > 0 -> ArithResult { ok: true, value: a % b },
+        _ -> ArithResult { .. }
+    }
+}
 
 public data Term [copy] {
     key: |metadata|::Key;
@@ -46,13 +80,17 @@ public data Term [copy] {
     suffix: bool8;
     selection: |occ|::Selection;
     right: |reference|::Operand;
+    arith_op: u8;
+    arith_const: u64;
+    arith_right: |reference|::Operand;
 }
 
-// Both operands of a comparison must describe the same event.
+// Both operands of a comparison (and any LHS arithmetic operand) must describe the same event.
 public machine requirement(
     term: Term
 ) -> u16 {
-    |event|::combine(|schema|::family(term.observed), |schema|::family(term.right.observed))
+    let base: u16 = |event|::combine(|schema|::family(term.observed), |schema|::family(term.right.observed));
+    |event|::combine(base, |schema|::family(term.arith_right.observed))
 }
 
 public data Search [copy] {
@@ -95,25 +133,131 @@ machine comparison(
 {
     let character: u8 = |syntax|::at(bytes, offset);
     transition {
-        offset >= bytes.length || character == 33 || character == 38 || character == 60 || character == 61 || character == 62 -> offset,
+        offset >= bytes.length || character == 33 || character == 38 || character == 60 || character == 61 || character == 62 || character == 126 -> offset,
         _ -> comparison(bytes, offset + 1)
     }
 }
 
 machine operator(
     character: u8,
-    equals: bool8
+    second: u8
 ) -> u8 {
+    let equals: bool8 = second == 61;
+    let tilde: bool8 = second == 126;
     transition {
         character == 61 -> EQUAL,
         character == 38 && !equals -> BIT_ANY,
         character == 33 && equals -> DIFFERENT,
+        character == 33 && tilde -> NOT_MATCHES,
+        character == 126 && equals -> MATCHES,
         character == 60 && equals -> AT_MOST,
         character == 62 && equals -> AT_LEAST,
         character == 60 -> LESS,
         character == 62 -> MORE,
         _ -> 0
     }
+}
+
+machine find_arith_op(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    terminates by bytes.length -| offset
+{
+    let ch: u8 = |syntax|::at(bytes, offset);
+    let is_arith: bool8 = ch == 43 || ch == 45 || ch == 42 || ch == 47 || ch == 37;
+    transition {
+        offset >= bytes.length -> bytes.length,
+        is_arith -> offset,
+        _ -> find_arith_op(bytes, offset + 1)
+    }
+}
+
+machine arith_code(
+    ch: u8
+) -> u8 {
+    transition {
+        ch == 43 -> ARITH_ADD,
+        ch == 45 -> ARITH_SUB,
+        ch == 42 -> ARITH_MUL,
+        ch == 47 -> ARITH_DIV,
+        ch == 37 -> ARITH_MOD,
+        _ -> ARITH_NONE
+    }
+}
+
+machine parse_regex_literal(
+    term: @mutable Term,
+    pool: @mutable |strings|::Pool,
+    pattern_bytes: @[u8]
+) -> bool8 {
+    let start: u64 = pool.used;
+    let ok: bool8 = |strings|::append_raw(pool, pattern_bytes);
+    let length: u64 = pool.used -| start;
+    let end: u64 = start +| length;
+    let in_bounds: bool8 = ok && start < |strings|::POOL_CAPACITY && length > 0 && length <= |strings|::POOL_CAPACITY && start <= end && end <= |strings|::POOL_CAPACITY;
+    let valid_pat: bool8 = in_bounds && |regex|::validate(@pool.bytes[start..end]);
+    match valid_pat {
+        true -> {
+            term.id = start as u16;
+            term.other = length as u16;
+        },
+        false -> {}
+    };
+    valid_pat
+}
+
+machine parse_arith_lhs(
+    term: @mutable Term,
+    lhs_bytes: @[u8],
+    rhs_literal: @[u8]
+) -> bool8 {
+    let op_pos: u64 = find_arith_op(lhs_bytes, 0);
+    let aop: u8 = match op_pos < lhs_bytes.length {
+        true -> arith_code(lhs_bytes[op_pos]),
+        false -> ARITH_NONE
+    };
+    let left_end: u64 = right(lhs_bytes, op_pos);
+    let right_start: u64 = left(lhs_bytes, op_pos +| 1);
+    let op_allowed: bool8 = term.op >= EQUAL && term.op <= AT_LEAST;
+    let ok: bool8 = match {
+        aop == ARITH_NONE || !op_allowed || left_end == 0 || left_end > lhs_bytes.length || right_start >= lhs_bytes.length -> false,
+        !identify(term, @lhs_bytes[..left_end]) -> false,
+        term.ipv6 || term.protocol != 0 || term.byte_scope != 0 || |schema|::string(term.observed) || |schema|::duration(term.observed) -> false,
+        _ -> {
+            let arith_rhs: @[u8] = @lhs_bytes[right_start..];
+            let const_rhs: |predicate|::Predicate = |predicate|::unsigned(arith_rhs, 1);
+            let rhs_ok: bool8 = match const_rhs.kind == |predicate|::Kind::Equal {
+                true -> {
+                    term.arith_const = const_rhs.value;
+                    true
+                },
+                false -> {
+                    mutable rterm: Term;
+                    rterm.op = EQUAL;
+                    let id_ok: bool8 = identify(@mutable rterm, arith_rhs) && !rterm.ipv6 && rterm.protocol == 0 && rterm.byte_scope == 0 && !|schema|::string(rterm.observed)
+                        && !|schema|::duration(rterm.observed);
+                    match id_ok {
+                        true -> {
+                            term.arith_right = operand(rterm);
+                            true
+                        },
+                        false -> false
+                    }
+                }
+            };
+            let cmp_val: |predicate|::Predicate = |predicate|::unsigned(rhs_literal, 1);
+            match rhs_ok && cmp_val.kind == |predicate|::Kind::Equal {
+                true -> {
+                    term.arith_op = aop;
+                    term.value = cmp_val.value as u128;
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    ok
 }
 
 public machine parse_with_strings(
@@ -162,16 +306,19 @@ machine comparison_term(
 ) -> bool8 {
     let end: u64 = comparison(bytes, 0);
     let name_end: u64 = right(bytes, end);
-    let equals: bool8 = |syntax|::at(bytes, end +| 1) == 61;
-    let step: u64 = match equals {
+    let first_op: u8 = |syntax|::at(bytes, end);
+    let second_op: u8 = |syntax|::at(bytes, end +| 1);
+    let two_char: bool8 = second_op == 61 || (first_op == 33 && second_op == 126);
+    let step: u64 = match two_char {
         true -> 2,
         false -> 1
     };
     let pos: u64 = left(bytes, end +| step);
     term.op = match end == bytes.length {
         true -> PRESENT,
-        false -> operator(|syntax|::at(bytes, end), equals)
+        false -> operator(first_op, second_op)
     };
+    let is_regex: bool8 = term.op == MATCHES || term.op == NOT_MATCHES;
     term.suffix = name_end <= bytes.length && |slice|::bytes_equal(@bytes[..name_end], |catalog|::special(|catalog|::SUFFIX));
     let qname: bool8 = name_end <= bytes.length && |slice|::bytes_equal(@bytes[..name_end], |catalog|::special(|catalog|::QUESTION));
     let duration: u16 = match name_end <= bytes.length {
@@ -183,12 +330,15 @@ machine comparison_term(
         false -> 0
     };
     let literal_index: u64 = names.count;
+    let has_arith: bool8 = name_end <= bytes.length && find_arith_op(@bytes[..name_end], 0) < name_end;
     let valid: bool8 = match {
         name_end > bytes.length || name_end == 0 || term.op == 0 -> false,
+        has_arith && pos < bytes.length -> parse_arith_lhs(term, @bytes[..name_end], @bytes[pos..]),
+        has_arith -> false,
         duration != 0 || |slice|::bytes_equal(@bytes[..name_end], |catalog|::special(|catalog|::EPOCH)) -> {
             term.observed = duration;
             term.timestamp = true;
-            term.op == PRESENT || (pos < bytes.length && term.op != BIT_ANY && instant(term, times, @bytes[pos..], false))
+            term.op == PRESENT || (pos < bytes.length && term.op != BIT_ANY && !is_regex && instant(term, times, @bytes[pos..], false))
         },
         term.op == PRESENT && binding != 0 -> {
             term.id = binding;
@@ -205,17 +355,22 @@ machine comparison_term(
             term.id = literal_index as u16;
             (term.op == EQUAL || term.op == DIFFERENT) && |services|::append(names, binding, @bytes[pos..])
         },
+        qname && is_regex -> {
+            term.question = true;
+            parse_regex_literal(term, pool, @bytes[pos..])
+        },
         (qname || term.suffix) && literal_index < 4 -> {
             term.question = true;
             term.id = literal_index as u16;
             (term.op == EQUAL || term.op == DIFFERENT) && |question|::append(names, @bytes[pos..])
         },
         !identify(term, @bytes[..name_end]) -> false,
+        |schema|::string(term.observed) && is_regex -> parse_regex_literal(term, pool, @bytes[pos..]),
         |schema|::string(term.observed) -> {
             let start: u64 = pool.used;
             let ok: bool8 = (term.op == EQUAL || term.op == DIFFERENT) && |strings|::append(pool, @bytes[pos..], |schema|::fold(term.observed));
             let string_length: u64 = pool.used -| start;
-            match ok && start < 1024 && string_length > 0 && string_length <= 1024 {
+            match ok && start < |strings|::POOL_CAPACITY && string_length > 0 && string_length <= |strings|::POOL_CAPACITY {
                 true -> {
                     term.id = start as u16;
                     term.other = string_length as u16;
@@ -224,6 +379,7 @@ machine comparison_term(
                 false -> false
             }
         },
+        is_regex -> false,
         _ -> literal(term, @bytes[pos..]) || field_reference(term, @bytes[pos..])
     };
     valid

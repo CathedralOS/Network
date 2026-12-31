@@ -75,3 +75,16 @@ the linked NTP, QUIC and STUN adapters take precedence over private decoders.
 Run `make check-analysis/dissector check-analysis/packet` from the root.
 The tests cover colliding ranges, invalid versions, wraparound, short
 captures, malformed evidence, link padding, capacity and duplicate attachment.
+
+## Opt-in heuristic protocol detection
+
+[heuristic.omg](heuristic.omg) classifies TCP and UDP payloads
+independent of port numbers (`reaches none`) for TLS (including ALPN
+negotiation), HTTP/1.x (including `101 Switching Protocols` Upgrade to
+WebSocket or `h2c`), HTTP/2 preface, QUIC v1/v2, SSH banners,
+PostgreSQL v3 (`SSLRequest` / `StartupMessage`), Redis RESP, WireGuard,
+DNS, MQTT, and STUN. Every `Detection` records explicit dispatch
+provenance (`none`, `port`, `heuristic`, or `negotiated`) and proves
+that any `detail_offset..detail_offset + detail_length` span stays
+inside the supplied payload bytes.
+

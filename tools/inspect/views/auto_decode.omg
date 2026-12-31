@@ -1,0 +1,422 @@
+// Opt-in heuristic & content-based protocol classifier (`inspect FILE --decode auto [--port-fallback]`).
+// Performs one bounded streaming pass using OS-paged storage, classifies TCP and UDP
+// payloads independent of port numbers, tracks ALPN/Upgrade negotiated transitions,
+// and emits per-flow classification records with exact dispatch provenance.
+use command/diagnostic.omg;
+use input.omg;
+use output.omg as out;
+use {network_conversations}/observe.omg as flows;
+use {network_dissector}/heuristic.omg as heur;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg as rec;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+const MAX_SCAN_STEPS: u64 = 16777216;
+const MAX_DETAIL_EMIT: u64 = 128;
+
+data AutoWork {
+    window: |input|::Window;
+    cursor: |input|::Cursor;
+    flows_table: |flows|::Table;
+    flow_proto: [u8; 4096];
+    flow_prov: [u8; 4096];
+    flow_neg: [u8; 4096];
+    line: |out|::Line;
+    total_packets: u64;
+    classified: u64;
+    heuristic_count: u64;
+    negotiated_count: u64;
+    port_count: u64;
+    unknown_count: u64;
+}
+
+data ScanStep [copy] {
+    action: u8; // 0=stop, 1=next, 2=refill
+    code: i32;
+    next_number: u64;
+    position: u64;
+}
+
+public machine run(
+    path: @[u8],
+    allow_port_fallback: bool8
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let code: i32 = match !|obs|::no_nul(path) {
+        true -> |diagnostic|::fail("inspect: invalid capture path", 3),
+        false -> blocks? allocate_and_scan(path as + |paths|::Path, allow_port_fallback)
+    };
+    code
+
+    machine allocate_and_scan(
+        capture_path: @[u8] in |paths|::Path,
+        allow_port_fallback: bool8
+    ) -> i32
+        blocks?
+        reaches |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        let out_code: i32 = match |pages|::allocate_zeroed::<AutoWork>(1) {
+            |pages|::ZeroedAllocation::Failed -> |diagnostic|::fail("inspect: unable to allocate auto-decode workspace", 4),
+            |pages|::ZeroedAllocation::Ready { storage as work_storage } -> {
+                mutable work_pages: |pages|::PageBuffer<AutoWork> = move work_storage;
+                let slots: @mutable [AutoWork] = |pages|::as_mut_slice::<AutoWork>(@mutable work_pages);
+                let run_code: i32 = match slots.length == 1 {
+                    true -> blocks? open_and_scan(@mutable slots[0], capture_path, allow_port_fallback),
+                    false -> |diagnostic|::fail("inspect: auto-decode allocation mismatch", 4)
+                };
+                |pages|::release_plain::<AutoWork>(move work_pages);
+                run_code
+            }
+        };
+        out_code
+    }
+}
+
+machine open_and_scan(
+    work: @mutable AutoWork,
+    capture_path: @[u8] in |paths|::Path,
+    allow_port_fallback: bool8
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let result: i32 = match blocks? |fs|::Filesystem::open(capture_path) {
+        |fs|::OpenResult::Ok { file } -> {
+            let scan_code: i32 = blocks? scan(work, file, 0, allow_port_fallback, MAX_SCAN_STEPS);
+            let final_code: i32 = match scan_code {
+                0 -> {
+                    emit_summary(work);
+                    0
+                },
+                3 -> |diagnostic|::fail("inspect: unable to read capture file", 3),
+                4 -> |diagnostic|::fail("inspect: capture exceeded auto-decode scan limit", 4),
+                _ -> |diagnostic|::fail("inspect: malformed capture file", 5)
+            };
+            let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+            match {
+                final_code != 0 -> final_code,
+                !(closed in |fs|::UnitResult::Ok) -> |diagnostic|::fail("inspect: failed to close capture file", 3),
+                _ -> 0
+            }
+        },
+        _ -> |diagnostic|::fail("inspect: unable to open capture file", 3)
+    };
+    result
+}
+
+machine scan(
+    work: @mutable AutoWork,
+    file: |fs|::File,
+    packet_number: u64,
+    allow_port_fallback: bool8,
+    budget: u64
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by budget
+{
+    let base: u64 = work.window.base;
+    let used: u64 = work.window.used;
+    let record: |rec|::Record = match used <= |input|::CAPACITY {
+        true -> |input|::read(@mutable work.cursor, @work.window.bytes[..used], base),
+        false -> |rec|::Record { status: |rec|::Status::Invalid, .. }
+    };
+    let pos_after: u64 = |input|::position(@work.cursor);
+    let step: ScanStep = match budget == 0 {
+        true -> ScanStep { action: 0, code: 4, .. },
+        false ->
+            match record.status {
+                |rec|::Status::Packet -> {
+                    let next_number: u64 = packet_number +| 1;
+                    let start: u64 = record.offset -| base;
+                    let stop: u64 = start +| record.captured;
+                    let ok: bool8 = match {
+                        record.offset < base || stop < start || stop > used || stop > |input|::CAPACITY -> false,
+                        _ -> {
+                            classify_packet(work, next_number, record, start, stop, allow_port_fallback);
+                            true
+                        }
+                    };
+                    match ok {
+                        true -> ScanStep { action: 1, next_number: next_number, .. },
+                        false -> ScanStep { action: 0, code: 5, .. }
+                    }
+                },
+                |rec|::Status::Metadata -> ScanStep { action: 1, next_number: packet_number, .. },
+                |rec|::Status::End ->
+                    match work.window.eof {
+                        true -> ScanStep { action: 0, code: 0, .. },
+                        false -> ScanStep {
+                                action: 2,
+                                next_number: packet_number,
+                                position: pos_after,
+                                ..
+                            }
+                    },
+                |rec|::Status::Truncated ->
+                    match work.window.eof {
+                        true -> ScanStep { action: 0, code: 5, .. },
+                        false -> ScanStep {
+                                action: 2,
+                                next_number: packet_number,
+                                position: pos_after,
+                                ..
+                            }
+                    },
+                |rec|::Status::Limit -> ScanStep { action: 0, code: 4, .. },
+                _ -> ScanStep { action: 0, code: 5, .. }
+            }
+    };
+    transition {
+        budget == 0 -> 4,
+        step.action == 1 -> blocks? scan(work, file, step.next_number, allow_port_fallback, budget - 1),
+        step.action == 2 -> blocks? refill_and_scan(work, file, step.next_number, step.position, allow_port_fallback, budget - 1),
+        _ -> step.code
+    }
+
+    machine refill_and_scan(
+        work: @mutable AutoWork,
+        file: |fs|::File,
+        packet_number: u64,
+        position: u64,
+        allow_port_fallback: bool8,
+        budget: u64
+    ) -> i32
+        blocks?
+        reaches |io|::StandardOutput + |files|::FilesystemContentRead
+        terminates by budget
+    {
+        let status: i32 = blocks? |input|::refill(@mutable work.window, file, position);
+        transition {
+            budget == 0 -> 4,
+            status == 0 -> blocks? scan(work, file, packet_number, allow_port_fallback, budget - 1),
+            _ -> status
+        }
+    }
+}
+
+machine classify_packet(
+    work: @mutable AutoWork,
+    packet_number: u64,
+    record: |rec|::Record,
+    frame_start: u64,
+    frame_stop: u64,
+    allow_port_fallback: bool8
+)
+    requires frame_start <= frame_stop && frame_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    work.total_packets = work.total_packets +| 1;
+    let report: |packet|::Report = |packet|::inspect(@work.window.bytes[frame_start..frame_stop], record.link_type, record.original);
+    let scope: |flows|::Scope = |flows|::Scope { section: record.section, interface_id: record.interface_id };
+    let item: |flows|::Observation = |flows|::observe(@mutable work.flows_table, scope, packet_number, @report);
+    let tr: |packet|::Transport = report.transport;
+    let is_l4: bool8 = tr.protocol == |heur|::TRANSPORT_TCP || tr.protocol == |heur|::TRANSPORT_UDP;
+    let frame_len: u64 = frame_stop - frame_start;
+    let tr_end: u64 = tr.offset +| tr.captured;
+    let pay_rel_start: u64 = tr.offset +| tr.header;
+    let has_pay: bool8 = is_l4 && tr.captured >= tr.header && tr_end <= frame_len && pay_rel_start <= tr_end;
+    let pay_start: u64 = match has_pay {
+        true -> frame_start +| pay_rel_start,
+        false -> frame_start
+    };
+    let pay_stop: u64 = match has_pay {
+        true -> frame_start +| tr_end,
+        false -> frame_start
+    };
+    let valid_pay: bool8 = has_pay && pay_start <= pay_stop && pay_stop <= |input|::CAPACITY;
+    let det: |heur|::Detection = match {
+        !is_l4 -> |heur|::Detection { .. },
+        valid_pay -> |heur|::detect(tr.protocol, tr.source.port, tr.destination.port, @work.window.bytes[pay_start..pay_stop], allow_port_fallback),
+        _ -> |heur|::detect(tr.protocol, tr.source.port, tr.destination.port, "", allow_port_fallback)
+    };
+    let has_slot: bool8 = item.slot > 0 && item.slot <= |flows|::CAPACITY;
+    let slot_idx: u64 = match has_slot {
+        true -> item.slot - 1,
+        false -> 0
+    };
+    let prev_proto: u8 = match has_slot {
+        true -> work.flow_proto[slot_idx],
+        false -> |heur|::PROTO_UNKNOWN
+    };
+    let prev_prov: u8 = match has_slot {
+        true -> work.flow_prov[slot_idx],
+        false -> |heur|::PROVENANCE_NONE
+    };
+    let prev_neg: u8 = match has_slot {
+        true -> work.flow_neg[slot_idx],
+        false -> |heur|::PROTO_UNKNOWN
+    };
+    let upgraded_new: bool8 = det.negotiated_protocol != |heur|::PROTO_UNKNOWN && det.negotiated_protocol != prev_neg;
+    let stronger_prov: bool8 = det.protocol != |heur|::PROTO_UNKNOWN && (prev_proto == |heur|::PROTO_UNKNOWN || (prev_prov == |heur|::PROVENANCE_PORT
+        && det.provenance >= |heur|::PROVENANCE_HEURISTIC) || upgraded_new);
+    let should_emit: bool8 = det.protocol != |heur|::PROTO_UNKNOWN && (!has_slot || stronger_prov);
+    match should_emit {
+        false -> {
+            match is_l4 && det.protocol == |heur|::PROTO_UNKNOWN && (!has_slot || prev_proto == |heur|::PROTO_UNKNOWN) {
+                true -> {
+                    work.unknown_count = work.unknown_count +| 1;
+                },
+                false -> {}
+            };
+        },
+        true -> {
+            match has_slot {
+                true -> {
+                    work.flow_proto[slot_idx] = det.protocol;
+                    work.flow_prov[slot_idx] = det.provenance;
+                    match det.negotiated_protocol != |heur|::PROTO_UNKNOWN {
+                        true -> {
+                            work.flow_neg[slot_idx] = det.negotiated_protocol;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            work.classified = work.classified +| 1;
+            match {
+                det.provenance == |heur|::PROVENANCE_NEGOTIATED -> {
+                    work.negotiated_count = work.negotiated_count +| 1;
+                },
+                det.provenance == |heur|::PROVENANCE_HEURISTIC -> {
+                    work.heuristic_count = work.heuristic_count +| 1;
+                },
+                det.provenance == |heur|::PROVENANCE_PORT -> {
+                    work.port_count = work.port_count +| 1;
+                },
+                _ -> {}
+            };
+            let detail_abs_start: u64 = pay_start +| det.detail_offset;
+            let raw_dlen: u64 = match det.detail_length <= MAX_DETAIL_EMIT {
+                true -> det.detail_length,
+                false -> MAX_DETAIL_EMIT
+            };
+            let detail_abs_end: u64 = detail_abs_start +| raw_dlen;
+            let has_detail: bool8 = valid_pay && raw_dlen > 0 && detail_abs_start >= pay_start && detail_abs_start <= detail_abs_end && detail_abs_end <= pay_stop
+                && detail_abs_end <= |input|::CAPACITY;
+            emit_detection(
+                @mutable work.line,
+                packet_number,
+                item.first,
+                tr.protocol,
+                tr.source.port,
+                tr.destination.port,
+                det,
+                match has_detail {
+                    true -> @work.window.bytes[detail_abs_start..detail_abs_end],
+                    false -> ""
+                }
+            );
+        }
+    };
+}
+
+machine emit_detection(
+    line: @mutable |out|::Line,
+    packet_number: u64,
+    flow_first: u64,
+    transport_proto: u8,
+    src_port: u16,
+    dst_port: u16,
+    det: |heur|::Detection,
+    detail: @[u8]
+)
+    reaches |io|::StandardOutput
+{
+    |out|::begin(line, "heuristic_detection");
+    |out|::attribute(line, "packet", packet_number);
+    |out|::attribute(line, "flow", flow_first);
+    |out|::text(
+        line,
+        match transport_proto == |heur|::TRANSPORT_TCP {
+            true -> ",\"transport\":\"tcp\"",
+            false -> ",\"transport\":\"udp\""
+        }
+    );
+    |out|::attribute(line, "src_port", src_port as u64);
+    |out|::attribute(line, "dst_port", dst_port as u64);
+    |out|::text(line, ",\"protocol\":\"");
+    |out|::text(line, |heur|::protocol_name(det.protocol));
+    |out|::text(line, "\",\"provenance\":\"");
+    |out|::text(line, |heur|::provenance_name(det.provenance));
+    |out|::text(line, "\"");
+    |out|::attribute(line, "confidence", det.confidence as u64);
+    match det.negotiated_protocol != |heur|::PROTO_UNKNOWN {
+        true -> {
+            |out|::text(line, ",\"negotiated\":\"");
+            |out|::text(line, |heur|::protocol_name(det.negotiated_protocol));
+            |out|::text(line, "\"");
+        },
+        false -> {
+            |out|::text(line, ",\"negotiated\":null");
+        }
+    };
+    |out|::attribute(line, "version_code", det.version as u64);
+    match detail.length > 0 {
+        true -> {
+            |out|::text(line, ",\"detail\":\"");
+            append_json_string(line, detail, 0);
+            |out|::text(line, "\"");
+        },
+        false -> {
+            |out|::text(line, ",\"detail\":null");
+        }
+    };
+    |out|::text(line, "}\n");
+    _ = |out|::write_line(line);
+
+    machine append_json_string(
+        line: @mutable |out|::Line,
+        bytes: @[u8],
+        idx: u64
+    )
+        requires idx <= bytes.length
+        terminates by bytes.length - idx
+    {
+        match idx < bytes.length {
+            true -> {
+                let ch: u8 = bytes[idx];
+                match {
+                    ch == 34 -> |out|::text(line, "\\\""),
+                    ch == 92 -> |out|::text(line, "\\\\"),
+                    ch >= 32 && ch <= 126 -> {
+                        mutable one: [u8; 1] = [ch];
+                        |out|::text(line, @one[..]);
+                    },
+                    _ -> |out|::text(line, "?")
+                };
+            },
+            false -> {}
+        };
+        transition idx >= bytes.length {
+            true -> {},
+            false -> append_json_string(line, bytes, idx + 1)
+        }
+    }
+}
+
+machine emit_summary(
+    work: @mutable AutoWork
+)
+    reaches |io|::StandardOutput
+{
+    |out|::begin(@mutable work.line, "heuristic_summary");
+    |out|::attribute(@mutable work.line, "packets", work.total_packets);
+    |out|::attribute(@mutable work.line, "flows", work.flows_table.count);
+    |out|::attribute(@mutable work.line, "classified", work.classified);
+    |out|::attribute(@mutable work.line, "heuristic", work.heuristic_count);
+    |out|::attribute(@mutable work.line, "negotiated", work.negotiated_count);
+    |out|::attribute(@mutable work.line, "port", work.port_count);
+    |out|::attribute(@mutable work.line, "unknown", work.unknown_count);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
