@@ -13,7 +13,7 @@ PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations 
            protocols/arp protocols/dhcp protocols/dns protocols/ethernet protocols/git protocols/http \
            protocols/http2 protocols/http3 protocols/icmp protocols/ipv4 protocols/ipv6 protocols/mqtt \
            protocols/ndp protocols/ntp protocols/quic protocols/resp protocols/sse protocols/stun \
-           protocols/tcp protocols/tls protocols/turn protocols/udp protocols/url \
+           protocols/tcp protocols/tls protocols/tunnel protocols/turn protocols/udp protocols/url \
            protocols/websocket \
            stack/configuration stack/endpoints/tcp stack/endpoints/tcp_window stack/neighbor \
            stack/pmtu stack/quic stack/reassembly stack/routing stack/simulation/link \

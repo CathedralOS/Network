@@ -66,6 +66,8 @@ check:
 	$(MAKE) -f tests/differential/session.mk check
 	$(MAKE) -f tests/differential/heuristic-query.mk check
 	$(MAKE) -f tests/differential/x509-ja4.mk check
+	$(MAKE) -f tests/differential/tunnels-infra.mk check
+
 
 
 

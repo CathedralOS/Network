@@ -1,0 +1,801 @@
+// Pure, verified infrastructure control-plane and wireless link wire codecs:
+//   - DHCPv6 (RFC 8415, UDP 546/547)
+//   - LLDP (IEEE 802.1AB, EtherType 0x88cc)
+//   - BGP-4 (RFC 4271, TCP 179)
+//   - 802.11 Radiotap (DLT 127) + IEEE 802.11 MAC header
+// Zero host I/O (reaches none). Every decoded span is proved within input bounds.
+use {network_internet}/bytes.omg as be;
+
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+public const LIMIT: u8 = 4;
+
+public const MAX_DHCPV6_OPTIONS: u64 = 32;
+public const MAX_LLDP_TLVS: u64 = 32;
+
+public const BGP_OPEN: u8 = 1;
+public const BGP_UPDATE: u8 = 2;
+public const BGP_NOTIFICATION: u8 = 3;
+public const BGP_KEEPALIVE: u8 = 4;
+public const BGP_ROUTE_REFRESH: u8 = 5;
+
+public data Span [copy] {
+    # 1 offset: u64;
+    # 2 length: u64;
+}
+
+public data Dhcpv6Header {
+    # 1 status: u8;
+    # 2 msg_type: u8;
+    # 3 is_relay: bool8;
+    # 4 transaction_id: u32;
+    # 5 hop_count: u8;
+    # 6 option_count: u64;
+    # 7 option_codes: [u16; 32];
+    # 8 has_client_id: bool8;
+    # 9 has_server_id: bool8;
+    # 10 has_ia_na: bool8;
+    # 11 has_dns_servers: bool8;
+    # 12 has_elapsed_time: bool8;
+    # 13 elapsed_time: u16;
+    # 14 has_status_code: bool8;
+    # 15 status_code: u16;
+}
+
+public data LldpPacket {
+    # 1 status: u8;
+    # 2 tlv_count: u64;
+    # 3 has_chassis_id: bool8;
+    # 4 chassis_id_subtype: u8;
+    # 5 chassis_id: Span;
+    # 6 has_port_id: bool8;
+    # 7 port_id_subtype: u8;
+    # 8 port_id: Span;
+    # 9 has_ttl: bool8;
+    # 10 ttl: u16;
+    # 11 system_name: Span;
+    # 12 system_description: Span;
+    # 13 has_mgmt_addr: bool8;
+    # 14 end_offset: u64;
+}
+
+public data BgpMessage [copy] {
+    # 1 status: u8;
+    # 2 length: u16;
+    # 3 msg_type: u8;
+    // OPEN fields
+    # 4 version: u8;
+    # 5 my_as: u16;
+    # 6 hold_time: u16;
+    # 7 bgp_id: u32;
+    # 8 opt_param_len: u8;
+    // UPDATE fields
+    # 9 withdrawn_len: u16;
+    # 10 path_attr_len: u16;
+    # 11 nlri_len: u64;
+    // NOTIFICATION fields
+    # 12 error_code: u8;
+    # 13 error_subcode: u8;
+}
+
+public data RadiotapFrame [copy] {
+    # 1 status: u8;
+    # 2 rt_version: u8;
+    # 3 rt_length: u16;
+    # 4 present_flags: u32;
+    # 5 has_rate: bool8;
+    # 6 rate_500kbps: u8;
+    # 7 has_channel: bool8;
+    # 8 channel_freq_mhz: u16;
+    # 9 channel_flags: u16;
+    # 10 has_dbm_signal: bool8;
+    # 11 dbm_signal: i8;
+    // IEEE 802.11 MAC header immediately following Radiotap
+    # 12 has_wlan: bool8;
+    # 13 wlan_version: u8;
+    # 14 wlan_type: u8; // 0=Mgmt, 1=Ctrl, 2=Data
+    # 15 wlan_subtype: u8;
+    # 16 wlan_to_ds: bool8;
+    # 17 wlan_from_ds: bool8;
+    # 18 wlan_protected: bool8;
+    # 19 wlan_duration: u16;
+    # 20 has_addr1: bool8;
+    # 21 addr1: u64;
+    # 22 has_addr2: bool8;
+    # 23 addr2: u64;
+    # 24 has_addr3: bool8;
+    # 25 addr3: u64;
+}
+
+machine le16(
+    bytes: @[u8],
+    offset: u64
+) -> u16
+    requires offset <= bytes.length && bytes.length - offset >= 2
+{
+    (bytes[offset] as u16) | ((bytes[offset + 1] as u16) << 8u16)
+}
+
+machine le32(
+    bytes: @[u8],
+    offset: u64
+) -> u32
+    requires offset <= bytes.length && bytes.length - offset >= 4
+{
+    (bytes[offset] as u32) | ((bytes[offset + 1] as u32) << 8u32) | ((bytes[offset + 2] as u32) << 16u32) | ((bytes[offset + 3] as u32) << 24u32)
+}
+
+// Decode RFC 8415 DHCPv6 message + options (UDP 546/547).
+public machine decode_dhcpv6(
+    bytes: @[u8]
+) -> Dhcpv6Header
+    ensures result.status != OK || result.option_count <= MAX_DHCPV6_OPTIONS
+    reaches none
+{
+    transition bytes.length < 4 {
+        true -> Dhcpv6Header { status: SHORT, .. },
+        false -> run_dhcpv6(bytes)
+    }
+
+    machine run_dhcpv6(
+        bytes: @[u8]
+    ) -> Dhcpv6Header
+        requires bytes.length >= 4
+        ensures result.status != OK || result.option_count <= MAX_DHCPV6_OPTIONS
+    {
+        mutable out: Dhcpv6Header;
+        let status: u8 = parse_dhcpv6(bytes, @mutable out);
+        out.status = status;
+        move out
+    }
+
+    machine parse_dhcpv6(
+        bytes: @[u8],
+        out: @mutable Dhcpv6Header
+    ) -> u8
+        requires bytes.length >= 4
+        ensures result != OK || out.option_count <= MAX_DHCPV6_OPTIONS
+    {
+        let mtype: u8 = bytes[0];
+        let relay: bool8 = mtype == 12u8 || mtype == 13u8;
+        out.msg_type = mtype;
+        out.is_relay = relay;
+        transition {
+            mtype == 0u8 || mtype > 13u8 -> INVALID,
+            relay && bytes.length < 34 -> SHORT,
+            relay -> parse_relay(bytes, out),
+            _ -> parse_client_server(bytes, out)
+        }
+    }
+
+    machine parse_relay(
+        bytes: @[u8],
+        out: @mutable Dhcpv6Header
+    ) -> u8
+        requires bytes.length >= 34
+        ensures result != OK || out.option_count <= MAX_DHCPV6_OPTIONS
+    {
+        out.hop_count = bytes[1];
+        walk_dhcpv6_opts(bytes, 34, out, 0)
+    }
+
+    machine parse_client_server(
+        bytes: @[u8],
+        out: @mutable Dhcpv6Header
+    ) -> u8
+        requires bytes.length >= 4
+        ensures result != OK || out.option_count <= MAX_DHCPV6_OPTIONS
+    {
+        out.transaction_id = ((bytes[1] as u32) << 16u32) | ((bytes[2] as u32) << 8u32) | (bytes[3] as u32);
+        walk_dhcpv6_opts(bytes, 4, out, 0)
+    }
+
+    machine walk_dhcpv6_opts(
+        bytes: @[u8],
+        pos: u64,
+        out: @mutable Dhcpv6Header,
+        opt_index: u64
+    ) -> u8
+        requires pos <= bytes.length && opt_index <= MAX_DHCPV6_OPTIONS
+        ensures result != OK || out.option_count <= MAX_DHCPV6_OPTIONS
+        terminates by bytes.length - pos
+    {
+        transition {
+            pos == bytes.length -> finish_dhcpv6(out, opt_index),
+            bytes.length - pos < 4 -> INVALID,
+            opt_index >= MAX_DHCPV6_OPTIONS -> LIMIT,
+            _ -> read_dhcpv6_opt(bytes, pos, out, opt_index)
+        }
+    }
+
+    machine finish_dhcpv6(
+        out: @mutable Dhcpv6Header,
+        opt_index: u64
+    ) -> u8
+        requires opt_index <= MAX_DHCPV6_OPTIONS
+        ensures result == OK && out.option_count <= MAX_DHCPV6_OPTIONS
+    {
+        out.option_count = opt_index;
+        OK
+    }
+
+    machine read_dhcpv6_opt(
+        bytes: @[u8],
+        pos: u64,
+        out: @mutable Dhcpv6Header,
+        opt_index: u64
+    ) -> u8
+        requires pos <= bytes.length && bytes.length - pos >= 4 && opt_index < MAX_DHCPV6_OPTIONS
+        ensures result != OK || out.option_count <= MAX_DHCPV6_OPTIONS
+        terminates by bytes.length - pos
+    {
+        let code: u16 = |be|::word(bytes, pos);
+        let olen: u64 = |be|::word(bytes, pos + 2) as u64;
+        let total: u64 = 4 + olen;
+        transition total > bytes.length - pos {
+            true -> INVALID,
+            false -> step_dhcpv6_opt(bytes, pos, out, opt_index, code, olen, total)
+        }
+    }
+
+    machine step_dhcpv6_opt(
+        bytes: @[u8],
+        pos: u64,
+        out: @mutable Dhcpv6Header,
+        opt_index: u64,
+        code: u16,
+        olen: u64,
+        total: u64
+    ) -> u8
+        requires pos <= bytes.length
+            && bytes.length - pos >= 4
+            && total >= 4
+            && total <= bytes.length - pos
+            && olen == total - 4
+            && opt_index < MAX_DHCPV6_OPTIONS
+        ensures result != OK || out.option_count <= MAX_DHCPV6_OPTIONS
+        terminates by bytes.length - pos
+    {
+        out.option_codes[opt_index] = code;
+        match {
+            code == 1u16 -> {
+                out.has_client_id = true;
+            },
+            code == 2u16 -> {
+                out.has_server_id = true;
+            },
+            code == 3u16 -> {
+                out.has_ia_na = true;
+            },
+            code == 8u16 && olen == 2 -> {
+                out.has_elapsed_time = true;
+                out.elapsed_time = |be|::word(bytes, pos + 4);
+            },
+            code == 13u16 && olen >= 2 -> {
+                out.has_status_code = true;
+                out.status_code = |be|::word(bytes, pos + 4);
+            },
+            code == 23u16 -> {
+                out.has_dns_servers = true;
+            },
+            _ -> {}
+        };
+        walk_dhcpv6_opts(bytes, pos + total, out, opt_index + 1)
+    }
+}
+
+// Decode IEEE 802.1AB LLDP TLV chain (EtherType 0x88cc).
+// Mandatory first three TLVs: Chassis ID (1), Port ID (2), TTL (3).
+public machine decode_lldp(
+    bytes: @[u8]
+) -> LldpPacket
+    ensures result.status != OK || (result.end_offset <= bytes.length && result.tlv_count <= MAX_LLDP_TLVS)
+    reaches none
+{
+    mutable out: LldpPacket;
+    let status: u8 = walk_tlvs(bytes, 0, @mutable out, 0);
+    out.status = status;
+    move out
+
+    machine walk_tlvs(
+        bytes: @[u8],
+        pos: u64,
+        out: @mutable LldpPacket,
+        tlv_index: u64
+    ) -> u8
+        requires pos <= bytes.length && tlv_index <= MAX_LLDP_TLVS
+        ensures result != OK || (out.end_offset <= bytes.length && out.tlv_count <= MAX_LLDP_TLVS)
+        terminates by MAX_LLDP_TLVS -| tlv_index
+    {
+        transition {
+            pos == bytes.length -> done_lldp(out, pos, bytes.length, tlv_index),
+            bytes.length - pos < 2 -> SHORT,
+            tlv_index >= MAX_LLDP_TLVS -> LIMIT,
+            _ -> next_tlv(bytes, pos, out, tlv_index)
+        }
+    }
+
+    machine done_lldp(
+        out: @mutable LldpPacket,
+        end_pos: u64,
+        limit: u64,
+        tlv_count: u64
+    ) -> u8
+        requires end_pos <= limit && tlv_count <= MAX_LLDP_TLVS
+        ensures result != OK || (out.end_offset <= limit && out.tlv_count <= MAX_LLDP_TLVS)
+    {
+        out.end_offset = end_pos;
+        out.tlv_count = tlv_count;
+        let ok: bool8 = out.has_chassis_id && out.has_port_id && out.has_ttl;
+        let code: u8 = match ok {
+            true -> OK,
+            false -> INVALID
+        };
+        code
+    }
+
+    machine next_tlv(
+        bytes: @[u8],
+        pos: u64,
+        out: @mutable LldpPacket,
+        tlv_index: u64
+    ) -> u8
+        requires pos <= bytes.length && bytes.length - pos >= 2 && tlv_index < MAX_LLDP_TLVS
+        ensures result != OK || (out.end_offset <= bytes.length && out.tlv_count <= MAX_LLDP_TLVS)
+        terminates by MAX_LLDP_TLVS -| tlv_index
+    {
+        let hdr: u16 = |be|::word(bytes, pos);
+        let tlv_type: u8 = ((hdr >> 9u16) & 0x7fu16) as u8;
+        let tlv_len: u64 = (hdr & 0x01ffu16) as u64;
+        let vstart: u64 = pos + 2;
+        let fits: bool8 = tlv_len <= bytes.length - vstart;
+        let is_end: bool8 = tlv_type == 0u8 && tlv_len == 0;
+        let bad_end: bool8 = tlv_type == 0u8 && tlv_len != 0;
+        match !is_end && !bad_end && fits {
+            true -> {
+                match {
+                    tlv_type == 1u8 && tlv_len >= 2 && bytes.length - vstart >= 2 -> {
+                        out.has_chassis_id = true;
+                        out.chassis_id_subtype = bytes[vstart];
+                        out.chassis_id = Span { offset: vstart + 1, length: tlv_len - 1 };
+                    },
+                    tlv_type == 2u8 && tlv_len >= 2 && bytes.length - vstart >= 2 -> {
+                        out.has_port_id = true;
+                        out.port_id_subtype = bytes[vstart];
+                        out.port_id = Span { offset: vstart + 1, length: tlv_len - 1 };
+                    },
+                    tlv_type == 3u8 && tlv_len == 2 && bytes.length - vstart >= 2 -> {
+                        out.has_ttl = true;
+                        out.ttl = |be|::word(bytes, vstart);
+                    },
+                    tlv_type == 5u8 && out.system_name.length == 0 -> {
+                        out.system_name = Span { offset: vstart, length: tlv_len };
+                    },
+                    tlv_type == 6u8 && out.system_description.length == 0 -> {
+                        out.system_description = Span { offset: vstart, length: tlv_len };
+                    },
+                    tlv_type == 8u8 -> {
+                        out.has_mgmt_addr = true;
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        transition {
+            is_end -> done_lldp(out, vstart, bytes.length, tlv_index + 1),
+            bad_end -> INVALID,
+            !fits -> SHORT,
+            _ -> walk_tlvs(bytes, vstart + tlv_len, out, tlv_index + 1)
+        }
+    }
+}
+
+machine bgp_marker_ok(
+    bytes: @[u8],
+    idx: u64
+) -> bool8
+    requires bytes.length >= 16
+    terminates by 16u64 -| idx
+{
+    transition {
+        idx >= 16 -> true,
+        bytes[idx] != 0xffu8 -> false,
+        _ -> bgp_marker_ok(bytes, idx + 1)
+    }
+}
+
+// Decode RFC 4271 BGP-4 message (TCP 179): OPEN, UPDATE, NOTIFICATION, KEEPALIVE, ROUTE-REFRESH.
+public machine decode_bgp(
+    bytes: @[u8]
+) -> BgpMessage
+    ensures result.status != OK || ((result.length as u64) >= 19 && (result.length as u64) <= bytes.length)
+    reaches none
+{
+    transition bytes.length < 19 {
+        true -> BgpMessage { status: SHORT, .. },
+        false -> parse_bgp(bytes)
+    }
+
+    machine parse_bgp(
+        bytes: @[u8]
+    ) -> BgpMessage
+        requires bytes.length >= 19
+        ensures result.status != OK || ((result.length as u64) >= 19 && (result.length as u64) <= bytes.length)
+    {
+        let marker_valid: bool8 = bgp_marker_ok(bytes, 0);
+        let msg_len: u16 = |be|::word(bytes, 16);
+        let len_u64: u64 = msg_len as u64;
+        let mtype: u8 = bytes[18];
+        transition {
+            !marker_valid || len_u64 < 19 || len_u64 > 4096 -> BgpMessage { status: INVALID, length: msg_len, msg_type: mtype, .. },
+            len_u64 > bytes.length -> BgpMessage { status: SHORT, length: msg_len, msg_type: mtype, .. },
+            mtype == BGP_OPEN -> parse_open(bytes, msg_len, len_u64),
+            mtype == BGP_UPDATE -> parse_update(bytes, msg_len, len_u64),
+            mtype == BGP_NOTIFICATION -> parse_notif(bytes, msg_len, len_u64),
+            mtype == BGP_KEEPALIVE -> parse_keepalive(msg_len, len_u64, bytes.length),
+            mtype == BGP_ROUTE_REFRESH -> parse_refresh(msg_len, len_u64, bytes.length),
+            _ -> BgpMessage { status: INVALID, length: msg_len, msg_type: mtype, .. }
+        }
+    }
+
+    machine parse_open(
+        bytes: @[u8],
+        msg_len: u16,
+        len_u64: u64
+    ) -> BgpMessage
+        requires len_u64 == (msg_len as u64) && len_u64 >= 19 && len_u64 <= bytes.length
+        ensures result.status != OK || ((result.length as u64) >= 19 && (result.length as u64) <= bytes.length)
+    {
+        transition len_u64 < 29 {
+            true -> BgpMessage { status: INVALID, length: msg_len, msg_type: BGP_OPEN, .. },
+            false -> read_open(bytes, msg_len, len_u64)
+        }
+    }
+
+    machine read_open(
+        bytes: @[u8],
+        msg_len: u16,
+        len_u64: u64
+    ) -> BgpMessage
+        requires len_u64 == (msg_len as u64) && len_u64 >= 29 && len_u64 <= bytes.length
+        ensures result.status != OK || ((result.length as u64) >= 19 && (result.length as u64) <= bytes.length)
+    {
+        let ver: u8 = bytes[19];
+        let asn: u16 = |be|::word(bytes, 20);
+        let hold: u16 = |be|::word(bytes, 22);
+        let bid: u32 = |be|::dword(bytes, 24);
+        let opt_len: u8 = bytes[28];
+        let ok: bool8 = ver == 4u8 && 29 + (opt_len as u64) == len_u64;
+        transition !ok {
+            true -> BgpMessage {
+                    status: INVALID,
+                    length: msg_len,
+                    msg_type: BGP_OPEN,
+                    version: ver,
+                    ..
+                },
+            false ->
+                BgpMessage {
+                    status: OK,
+                    length: msg_len,
+                    msg_type: BGP_OPEN,
+                    version: ver,
+                    my_as: asn,
+                    hold_time: hold,
+                    bgp_id: bid,
+                    opt_param_len: opt_len,
+                    ..
+                }
+        }
+    }
+
+    machine parse_update(
+        bytes: @[u8],
+        msg_len: u16,
+        len_u64: u64
+    ) -> BgpMessage
+        requires len_u64 == (msg_len as u64) && len_u64 >= 19 && len_u64 <= bytes.length
+        ensures result.status != OK || ((result.length as u64) >= 19 && (result.length as u64) <= bytes.length)
+    {
+        transition len_u64 < 23 {
+            true -> BgpMessage { status: INVALID, length: msg_len, msg_type: BGP_UPDATE, .. },
+            false -> read_update(bytes, msg_len, len_u64)
+        }
+    }
+
+    machine read_update(
+        bytes: @[u8],
+        msg_len: u16,
+        len_u64: u64
+    ) -> BgpMessage
+        requires len_u64 == (msg_len as u64) && len_u64 >= 23 && len_u64 <= bytes.length
+        ensures result.status != OK || ((result.length as u64) >= 19 && (result.length as u64) <= bytes.length)
+    {
+        let wlen: u16 = |be|::word(bytes, 19);
+        let w_u64: u64 = wlen as u64;
+        let p_off: u64 = 21 + w_u64;
+        transition p_off > len_u64 || len_u64 - p_off < 2 {
+            true -> BgpMessage { status: INVALID, length: msg_len, msg_type: BGP_UPDATE, .. },
+            false -> read_update_attrs(bytes, msg_len, len_u64, wlen, p_off)
+        }
+    }
+
+    machine read_update_attrs(
+        bytes: @[u8],
+        msg_len: u16,
+        len_u64: u64,
+        wlen: u16,
+        p_off: u64
+    ) -> BgpMessage
+        requires len_u64 == (msg_len as u64) && len_u64 >= 23 && len_u64 <= bytes.length && p_off <= len_u64 && len_u64 - p_off >= 2
+        ensures result.status != OK || ((result.length as u64) >= 19 && (result.length as u64) <= bytes.length)
+    {
+        let palen: u16 = |be|::word(bytes, p_off);
+        let pa_u64: u64 = palen as u64;
+        let nlri_off: u64 = p_off + 2 + pa_u64;
+        transition nlri_off > len_u64 {
+            true -> BgpMessage { status: INVALID, length: msg_len, msg_type: BGP_UPDATE, .. },
+            false ->
+                BgpMessage {
+                    status: OK,
+                    length: msg_len,
+                    msg_type: BGP_UPDATE,
+                    withdrawn_len: wlen,
+                    path_attr_len: palen,
+                    nlri_len: len_u64 - nlri_off,
+                    ..
+                }
+        }
+    }
+
+    machine parse_notif(
+        bytes: @[u8],
+        msg_len: u16,
+        len_u64: u64
+    ) -> BgpMessage
+        requires len_u64 == (msg_len as u64) && len_u64 >= 19 && len_u64 <= bytes.length
+        ensures result.status != OK || ((result.length as u64) >= 19 && (result.length as u64) <= bytes.length)
+    {
+        transition len_u64 < 21 {
+            true -> BgpMessage {
+                    status: INVALID,
+                    length: msg_len,
+                    msg_type: BGP_NOTIFICATION,
+                    ..
+                },
+            false -> BgpMessage {
+                    status: OK,
+                    length: msg_len,
+                    msg_type: BGP_NOTIFICATION,
+                    error_code: bytes[19],
+                    error_subcode: bytes[20],
+                    ..
+                }
+        }
+    }
+
+    machine parse_keepalive(
+        msg_len: u16,
+        len_u64: u64,
+        bytes_len: u64
+    ) -> BgpMessage
+        requires len_u64 == (msg_len as u64) && len_u64 >= 19 && len_u64 <= bytes_len
+        ensures result.status != OK || ((result.length as u64) == 19 && (result.length as u64) <= bytes_len)
+    {
+        transition len_u64 != 19 {
+            true -> BgpMessage { status: INVALID, length: msg_len, msg_type: BGP_KEEPALIVE, .. },
+            false -> BgpMessage { status: OK, length: msg_len, msg_type: BGP_KEEPALIVE, .. }
+        }
+    }
+
+    machine parse_refresh(
+        msg_len: u16,
+        len_u64: u64,
+        bytes_len: u64
+    ) -> BgpMessage
+        requires len_u64 == (msg_len as u64) && len_u64 >= 19 && len_u64 <= bytes_len
+        ensures result.status != OK || ((result.length as u64) == 23 && (result.length as u64) <= bytes_len)
+    {
+        transition len_u64 != 23 {
+            true -> BgpMessage {
+                    status: INVALID,
+                    length: msg_len,
+                    msg_type: BGP_ROUTE_REFRESH,
+                    ..
+                },
+            false -> BgpMessage { status: OK, length: msg_len, msg_type: BGP_ROUTE_REFRESH, .. }
+        }
+    }
+}
+
+machine align_up(
+    pos: u64,
+    align: u64
+) -> u64
+    requires align == 1 || align == 2 || align == 4 || align == 8
+{
+    let rem: u64 = pos % align;
+    transition rem == 0 {
+        true -> pos,
+        false -> pos +| (align - rem)
+    }
+}
+
+// Decode IEEE 802.11 Radiotap header (DLT 127) + following 802.11 MAC header.
+public machine decode_radiotap(
+    bytes: @[u8]
+) -> RadiotapFrame
+    ensures result.status != OK || ((result.rt_length as u64) >= 8 && (result.rt_length as u64) <= bytes.length)
+    reaches none
+{
+    transition bytes.length < 8 {
+        true -> RadiotapFrame { status: SHORT, .. },
+        false -> parse_rt(bytes)
+    }
+
+    machine parse_rt(
+        bytes: @[u8]
+    ) -> RadiotapFrame
+        requires bytes.length >= 8
+        ensures result.status != OK || ((result.rt_length as u64) >= 8 && (result.rt_length as u64) <= bytes.length)
+    {
+        let ver: u8 = bytes[0];
+        let rt_len: u16 = le16(bytes, 2);
+        let rt_len_u64: u64 = rt_len as u64;
+        let present0: u32 = le32(bytes, 4);
+        transition {
+            ver != 0u8 || rt_len_u64 < 8 -> RadiotapFrame { status: INVALID, rt_version: ver, rt_length: rt_len, .. },
+            rt_len_u64 > bytes.length -> RadiotapFrame { status: SHORT, rt_version: ver, rt_length: rt_len, .. },
+            _ -> walk_present(bytes, ver, rt_len, rt_len_u64, present0, 4, 8)
+        }
+    }
+
+    machine walk_present(
+        bytes: @[u8],
+        ver: u8,
+        rt_len: u16,
+        rt_len_u64: u64,
+        present0: u32,
+        word_pos: u64,
+        budget: u64
+    ) -> RadiotapFrame
+        requires rt_len_u64 == (rt_len as u64) && rt_len_u64 >= 8 && rt_len_u64 <= bytes.length && word_pos <= rt_len_u64 && rt_len_u64 - word_pos >= 4
+        ensures result.status != OK || ((result.rt_length as u64) >= 8 && (result.rt_length as u64) <= bytes.length)
+        terminates by budget
+    {
+        let cur_word: u32 = le32(bytes, word_pos);
+        let has_ext: bool8 = (cur_word & 0x80000000u32) != 0u32;
+        let next_pos: u64 = word_pos + 4;
+        transition {
+            !has_ext -> decode_rt_fields(bytes, ver, rt_len, rt_len_u64, present0, next_pos),
+            budget == 0 -> RadiotapFrame {
+                    status: LIMIT,
+                    rt_version: ver,
+                    rt_length: rt_len,
+                    present_flags: present0,
+                    ..
+                },
+            rt_len_u64 - next_pos < 4 -> RadiotapFrame {
+                    status: INVALID,
+                    rt_version: ver,
+                    rt_length: rt_len,
+                    present_flags: present0,
+                    ..
+                },
+            _ -> walk_present(bytes, ver, rt_len, rt_len_u64, present0, next_pos, budget - 1)
+        }
+    }
+
+    machine decode_rt_fields(
+        bytes: @[u8],
+        ver: u8,
+        rt_len: u16,
+        rt_len_u64: u64,
+        present0: u32,
+        fields_start: u64
+    ) -> RadiotapFrame
+        requires rt_len_u64 == (rt_len as u64) && rt_len_u64 >= 8 && rt_len_u64 <= bytes.length && fields_start <= rt_len_u64
+        ensures result.status == OK && (result.rt_length as u64) >= 8 && (result.rt_length as u64) <= bytes.length
+    {
+        mutable frame: RadiotapFrame = RadiotapFrame {
+            status: OK,
+            rt_version: ver,
+            rt_length: rt_len,
+            present_flags: present0,
+            ..
+        };
+        // Bit 0: TSFT (8-byte aligned, 8 bytes)
+        let p0: u64 = match (present0 & 1u32) != 0u32 {
+            true -> align_up(fields_start, 8) +| 8,
+            false -> fields_start
+        };
+        // Bit 1: Flags (1-byte aligned, 1 byte)
+        let p1: u64 = match (present0 & 2u32) != 0u32 {
+            true -> p0 +| 1,
+            false -> p0
+        };
+        // Bit 2: Rate (1-byte aligned, 1 byte in 500 kbps units)
+        let p2: u64 = match (present0 & 4u32) != 0u32 {
+            true -> {
+                match p1 < rt_len_u64 {
+                    true -> {
+                        frame.has_rate = true;
+                        frame.rate_500kbps = bytes[p1];
+                    },
+                    false -> {}
+                };
+                p1 +| 1
+            },
+            false -> p1
+        };
+        // Bit 3: Channel (2-byte aligned, 4 bytes: u16 freq MHz + u16 flags)
+        let p3: u64 = match (present0 & 8u32) != 0u32 {
+            true -> {
+                let cpos: u64 = align_up(p2, 2);
+                match cpos <= rt_len_u64 && rt_len_u64 - cpos >= 4 {
+                    true -> {
+                        frame.has_channel = true;
+                        frame.channel_freq_mhz = le16(bytes, cpos);
+                        frame.channel_flags = le16(bytes, cpos + 2);
+                    },
+                    false -> {}
+                };
+                cpos +| 4
+            },
+            false -> p2
+        };
+        // Bit 4: FHSS (2-byte aligned, 2 bytes)
+        let p4: u64 = match (present0 & 16u32) != 0u32 {
+            true -> align_up(p3, 2) +| 2,
+            false -> p3
+        };
+        // Bit 5: Antenna signal (1-byte aligned, 1 signed byte dBm)
+        match (present0 & 32u32) != 0u32 && p4 < rt_len_u64 {
+            true -> {
+                let raw_dbm: u8 = bytes[p4];
+                frame.has_dbm_signal = true;
+                frame.dbm_signal = match raw_dbm >= 128u8 {
+                    true -> ((raw_dbm as i16) - 256i16) as i8,
+                    false -> raw_dbm as i8
+                };
+            },
+            false -> {}
+        };
+        // Parse following IEEE 802.11 MAC header if present.
+        let wlan_rem: u64 = bytes.length - rt_len_u64;
+        match wlan_rem >= 10 {
+            true -> {
+                let fc0: u8 = bytes[rt_len_u64];
+                let fc1: u8 = bytes[rt_len_u64 + 1];
+                frame.has_wlan = true;
+                frame.wlan_version = fc0 & 3u8;
+                frame.wlan_type = (fc0 >> 2u8) & 3u8;
+                frame.wlan_subtype = (fc0 >> 4u8) & 15u8;
+                frame.wlan_to_ds = (fc1 & 1u8) != 0u8;
+                frame.wlan_from_ds = (fc1 & 2u8) != 0u8;
+                frame.wlan_protected = (fc1 & 64u8) != 0u8;
+                frame.wlan_duration = le16(bytes, rt_len_u64 + 2);
+                frame.has_addr1 = true;
+                frame.addr1 = |be|::word48(bytes, rt_len_u64 + 4);
+                match wlan_rem >= 16 {
+                    true -> {
+                        frame.has_addr2 = true;
+                        frame.addr2 = |be|::word48(bytes, rt_len_u64 + 10);
+                    },
+                    false -> {}
+                };
+                match wlan_rem >= 22 {
+                    true -> {
+                        frame.has_addr3 = true;
+                        frame.addr3 = |be|::word48(bytes, rt_len_u64 + 16);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        frame
+    }
+}

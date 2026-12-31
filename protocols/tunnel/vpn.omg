@@ -1,0 +1,389 @@
+// Pure, verified VPN and IPsec wire header codecs:
+//   - WireGuard (Types 1-4: Handshake Initiation, Response, Cookie Reply, Transport Data)
+//   - IPsec ESP (RFC 4303, IP protocol 50)
+//   - IPsec AH (RFC 4302, IP protocol 51)
+//   - IKEv2 (RFC 7296, UDP 500 / NAT-T UDP 4500 with optional 4-byte non-ESP marker)
+// Zero host I/O (reaches none). Observation only; no cryptographic authentication.
+use {network_internet}/bytes.omg as be;
+
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+public const LIMIT: u8 = 4;
+
+public const WG_INITIATION: u8 = 1;
+public const WG_RESPONSE: u8 = 2;
+public const WG_COOKIE: u8 = 3;
+public const WG_TRANSPORT: u8 = 4;
+
+public const MAX_IKE_PAYLOADS: u64 = 16;
+
+public data WireGuardHeader [copy] {
+    # 1 status: u8;
+    # 2 msg_type: u8;
+    # 3 sender_index: u32;
+    # 4 receiver_index: u32;
+    # 5 counter: u64;
+    # 6 encrypted_length: u64;
+}
+
+public data EspHeader [copy] {
+    # 1 status: u8;
+    # 2 spi: u32;
+    # 3 sequence: u32;
+    # 4 payload_offset: u64;
+    # 5 payload_length: u64;
+}
+
+public data AhHeader [copy] {
+    # 1 status: u8;
+    # 2 next_header: u8;
+    # 3 header_length: u64;
+    # 4 spi: u32;
+    # 5 sequence: u32;
+    # 6 icv_length: u64;
+}
+
+public data IkePayload [copy] {
+    # 1 payload_type: u8;
+    # 2 critical: bool8;
+    # 3 offset: u64;
+    # 4 length: u64;
+}
+
+public data Ikev2Header {
+    # 1 status: u8;
+    # 2 has_non_esp_marker: bool8;
+    # 3 initiator_spi: u64;
+    # 4 responder_spi: u64;
+    # 5 next_payload: u8;
+    # 6 major_version: u8;
+    # 7 minor_version: u8;
+    # 8 exchange_type: u8;
+    # 9 flags: u8;
+    # 10 message_id: u32;
+    # 11 declared_length: u32;
+    # 12 header_offset: u64;
+    # 13 payload_count: u64;
+    # 14 payloads: [IkePayload; 16];
+}
+
+machine le32(
+    bytes: @[u8],
+    offset: u64
+) -> u32
+    requires offset <= bytes.length && bytes.length - offset >= 4
+{
+    (bytes[offset] as u32) | ((bytes[offset + 1] as u32) << 8u32) | ((bytes[offset + 2] as u32) << 16u32) | ((bytes[offset + 3] as u32) << 24u32)
+}
+
+machine le64(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= bytes.length && bytes.length - offset >= 8
+{
+    let lo: u64 = le32(bytes, offset) as u64;
+    let hi: u64 = le32(bytes, offset + 4) as u64;
+    lo | (hi << 32u64)
+}
+
+machine be64(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= bytes.length && bytes.length - offset >= 8
+{
+    let hi: u64 = |be|::dword(bytes, offset) as u64;
+    let lo: u64 = |be|::dword(bytes, offset + 4) as u64;
+    (hi << 32u64) | lo
+}
+
+// Decode WireGuard UDP packet header (strictly checks 3 reserved zero bytes and exact/minimum lengths).
+public machine decode_wireguard(
+    bytes: @[u8]
+) -> WireGuardHeader
+    reaches none
+{
+    transition bytes.length < 4 {
+        true -> WireGuardHeader { status: SHORT, .. },
+        false -> parse_wg(bytes)
+    }
+
+    machine parse_wg(
+        bytes: @[u8]
+    ) -> WireGuardHeader
+        requires bytes.length >= 4
+    {
+        let mtype: u8 = bytes[0];
+        let res_zero: bool8 = bytes[1] == 0u8 && bytes[2] == 0u8 && bytes[3] == 0u8;
+        let w4: u32 = match bytes.length >= 8 {
+            true -> le32(bytes, 4),
+            false -> 0u32
+        };
+        let w8: u32 = match bytes.length >= 12 {
+            true -> le32(bytes, 8),
+            false -> 0u32
+        };
+        let cnt8: u64 = match bytes.length >= 16 {
+            true -> le64(bytes, 8),
+            false -> 0u64
+        };
+        let enc_len: u64 = bytes.length -| 16;
+        transition {
+            !res_zero -> WireGuardHeader { status: INVALID, msg_type: mtype, .. },
+            mtype == WG_INITIATION && bytes.length == 148 -> WireGuardHeader { status: OK, msg_type: WG_INITIATION, sender_index: w4, .. },
+            mtype == WG_RESPONSE && bytes.length == 92 -> WireGuardHeader {
+                    status: OK,
+                    msg_type: WG_RESPONSE,
+                    sender_index: w4,
+                    receiver_index: w8,
+                    ..
+                },
+            mtype == WG_COOKIE && bytes.length == 64 -> WireGuardHeader { status: OK, msg_type: WG_COOKIE, receiver_index: w4, .. },
+            mtype == WG_TRANSPORT && bytes.length >= 32 ->
+                WireGuardHeader {
+                    status: OK,
+                    msg_type: WG_TRANSPORT,
+                    receiver_index: w4,
+                    counter: cnt8,
+                    encrypted_length: enc_len,
+                    ..
+                },
+            mtype >= 1u8 && mtype <= 4u8 -> WireGuardHeader { status: SHORT, msg_type: mtype, .. },
+            _ -> WireGuardHeader { status: INVALID, msg_type: mtype, .. }
+        }
+    }
+}
+
+// Decode RFC 4303 IPsec ESP header (IP protocol 50).
+public machine decode_esp(
+    bytes: @[u8]
+) -> EspHeader
+    ensures result.status != OK || (bytes.length >= 8 && result.payload_offset == 8 && result.payload_length == bytes.length - 8)
+    reaches none
+{
+    transition bytes.length < 8 {
+        true -> EspHeader { status: SHORT, .. },
+        false -> parse_esp(bytes)
+    }
+
+    machine parse_esp(
+        bytes: @[u8]
+    ) -> EspHeader
+        requires bytes.length >= 8
+        ensures result.status == OK && result.payload_offset == 8 && result.payload_length == bytes.length - 8
+    {
+        EspHeader {
+            status: OK,
+            spi: |be|::dword(bytes, 0),
+            sequence: |be|::dword(bytes, 4),
+            payload_offset: 8,
+            payload_length: bytes.length - 8
+        }
+    }
+}
+
+// Decode RFC 4302 IPsec AH header (IP protocol 51).
+public machine decode_ah(
+    bytes: @[u8]
+) -> AhHeader
+    ensures result.status != OK || (result.header_length >= 12 && result.header_length <= bytes.length)
+    reaches none
+{
+    transition bytes.length < 12 {
+        true -> AhHeader { status: SHORT, .. },
+        false -> parse_ah(bytes)
+    }
+
+    machine parse_ah(
+        bytes: @[u8]
+    ) -> AhHeader
+        requires bytes.length >= 12
+        ensures result.status != OK || (result.header_length >= 12 && result.header_length <= bytes.length)
+    {
+        let next_hdr: u8 = bytes[0];
+        let payload_len_words: u64 = bytes[1] as u64;
+        let reserved: u16 = |be|::word(bytes, 2);
+        let hlen: u64 = (payload_len_words + 2) * 4;
+        let spi: u32 = |be|::dword(bytes, 4);
+        let seq: u32 = |be|::dword(bytes, 8);
+        transition {
+            reserved != 0u16 || hlen < 12 -> AhHeader { status: INVALID, next_header: next_hdr, .. },
+            hlen > bytes.length -> AhHeader {
+                    status: SHORT,
+                    next_header: next_hdr,
+                    header_length: hlen,
+                    spi: spi,
+                    sequence: seq,
+                    ..
+                },
+            _ -> AhHeader {
+                    status: OK,
+                    next_header: next_hdr,
+                    header_length: hlen,
+                    spi: spi,
+                    sequence: seq,
+                    icv_length: hlen - 12
+                }
+        }
+    }
+}
+
+// Decode RFC 7296 IKEv2 header and generic payload header chain (UDP 500 or NAT-T UDP 4500).
+public machine decode_ikev2(
+    bytes: @[u8],
+    allow_non_esp_marker: bool8
+) -> Ikev2Header
+    ensures result.status != OK || (result.payload_count <= MAX_IKE_PAYLOADS && result.header_offset <= bytes.length)
+    reaches none
+{
+    let has_marker: bool8 = allow_non_esp_marker && bytes.length >= 32 && bytes[0] == 0u8 && bytes[1] == 0u8 && bytes[2] == 0u8 && bytes[3] == 0u8;
+    let base: u64 = match has_marker {
+        true -> 4,
+        false -> 0
+    };
+    let have_hdr: bool8 = base <= bytes.length && bytes.length - base >= 28;
+    transition !have_hdr {
+        true -> Ikev2Header {
+                status: SHORT,
+                has_non_esp_marker: has_marker,
+                header_offset: base,
+                ..
+            },
+        false -> run_ikev2(bytes, has_marker, base)
+    }
+
+    machine run_ikev2(
+        bytes: @[u8],
+        has_marker: bool8,
+        base: u64
+    ) -> Ikev2Header
+        requires base <= bytes.length && bytes.length - base >= 28
+        ensures result.status != OK || (result.payload_count <= MAX_IKE_PAYLOADS && result.header_offset <= bytes.length)
+    {
+        mutable out: Ikev2Header;
+        out.has_non_esp_marker = has_marker;
+        out.header_offset = base;
+        let status: u8 = parse_ike(bytes, base, @mutable out);
+        out.status = status;
+        move out
+    }
+
+    machine parse_ike(
+        bytes: @[u8],
+        base: u64,
+        out: @mutable Ikev2Header
+    ) -> u8
+        requires base <= bytes.length && bytes.length - base >= 28 && out.header_offset == base
+        ensures result != OK || (out.payload_count <= MAX_IKE_PAYLOADS && out.header_offset <= bytes.length)
+    {
+        let init_spi: u64 = be64(bytes, base);
+        let resp_spi: u64 = be64(bytes, base + 8);
+        let next_p: u8 = bytes[base + 16];
+        let ver_byte: u8 = bytes[base + 17];
+        let maj: u8 = ver_byte >> 4u8;
+        let min: u8 = ver_byte & 15u8;
+        let exch: u8 = bytes[base + 18];
+        let flags: u8 = bytes[base + 19];
+        let msg_id: u32 = |be|::dword(bytes, base + 20);
+        let decl_len: u32 = |be|::dword(bytes, base + 24);
+        let decl_u64: u64 = decl_len as u64;
+        out.initiator_spi = init_spi;
+        out.responder_spi = resp_spi;
+        out.next_payload = next_p;
+        out.major_version = maj;
+        out.minor_version = min;
+        out.exchange_type = exch;
+        out.flags = flags;
+        out.message_id = msg_id;
+        out.declared_length = decl_len;
+        transition {
+            maj != 2u8 || decl_u64 < 28 -> INVALID,
+            decl_u64 > bytes.length - base -> SHORT,
+            _ -> walk_payloads(bytes, base + 28, base + decl_u64, next_p, out, 0)
+        }
+    }
+
+    machine walk_payloads(
+        bytes: @[u8],
+        pos: u64,
+        limit: u64,
+        cur_type: u8,
+        out: @mutable Ikev2Header,
+        p_index: u64
+    ) -> u8
+        requires limit <= bytes.length && pos <= limit && p_index <= MAX_IKE_PAYLOADS && out.header_offset <= bytes.length
+        ensures result != OK || (out.payload_count <= MAX_IKE_PAYLOADS && out.header_offset <= bytes.length)
+        terminates by limit - pos
+    {
+        transition {
+            cur_type == 0u8 && pos == limit -> finish_ike(out, p_index),
+            cur_type == 0u8 -> INVALID,
+            limit - pos < 4 -> INVALID,
+            p_index >= MAX_IKE_PAYLOADS -> LIMIT,
+            _ -> read_payload(bytes, pos, limit, cur_type, out, p_index)
+        }
+    }
+
+    machine finish_ike(
+        out: @mutable Ikev2Header,
+        p_index: u64
+    ) -> u8
+        requires p_index <= MAX_IKE_PAYLOADS
+        ensures result == OK && out.payload_count <= MAX_IKE_PAYLOADS
+    {
+        out.payload_count = p_index;
+        OK
+    }
+
+    machine read_payload(
+        bytes: @[u8],
+        pos: u64,
+        limit: u64,
+        cur_type: u8,
+        out: @mutable Ikev2Header,
+        p_index: u64
+    ) -> u8
+        requires limit <= bytes.length && pos <= limit && limit - pos >= 4 && p_index < MAX_IKE_PAYLOADS && out.header_offset <= bytes.length
+        ensures result != OK || (out.payload_count <= MAX_IKE_PAYLOADS && out.header_offset <= bytes.length)
+        terminates by limit - pos
+    {
+        let next_p: u8 = bytes[pos];
+        let crit: bool8 = (bytes[pos + 1] & 0x80u8) != 0u8;
+        let plen: u64 = |be|::word(bytes, pos + 2) as u64;
+        transition plen < 4 || plen > limit - pos {
+            true -> INVALID,
+            false -> step_payload(bytes, pos, limit, cur_type, next_p, crit, plen, out, p_index)
+        }
+    }
+
+    machine step_payload(
+        bytes: @[u8],
+        pos: u64,
+        limit: u64,
+        cur_type: u8,
+        next_p: u8,
+        crit: bool8,
+        plen: u64,
+        out: @mutable Ikev2Header,
+        p_index: u64
+    ) -> u8
+        requires limit <= bytes.length && pos <= limit && plen >= 4 && plen <= limit - pos && p_index < MAX_IKE_PAYLOADS && out.header_offset <= bytes.length
+        ensures result != OK || (out.payload_count <= MAX_IKE_PAYLOADS && out.header_offset <= bytes.length)
+        terminates by limit - pos
+    {
+        out.payloads[p_index] = IkePayload {
+            payload_type: cur_type,
+            critical: crit,
+            offset: pos,
+            length: plen
+        };
+        // Encrypted and Authenticated (SK, type 46) carries opaque inner payloads inside its body.
+        let effective_next: u8 = match cur_type == 46u8 {
+            true -> 0u8,
+            false -> next_p
+        };
+        walk_payloads(bytes, pos + plen, limit, effective_next, out, p_index + 1)
+    }
+}
