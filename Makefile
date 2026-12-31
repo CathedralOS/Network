@@ -10,7 +10,7 @@ PACKAGES = analysis/capture/pcap analysis/capture/pcapng analysis/conversations 
            clients/eventsource clients/hsts clients/http clients/http/http2 clients/mqtt clients/ntp clients/racing clients/stun \
            clients/websocket/http2 \
            core/internet \
-           protocols/arp protocols/dhcp protocols/dns protocols/ethernet protocols/git protocols/http \
+           protocols/app_wire protocols/arp protocols/dhcp protocols/dns protocols/ethernet protocols/git protocols/http \
            protocols/http2 protocols/http3 protocols/icmp protocols/ipv4 protocols/ipv6 protocols/mqtt \
            protocols/ndp protocols/ntp protocols/quic protocols/resp protocols/sse protocols/stun \
            protocols/tcp protocols/tls protocols/tunnel protocols/turn protocols/udp protocols/url \

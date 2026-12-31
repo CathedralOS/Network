@@ -1,0 +1,1040 @@
+// Pure streaming L7 RPC, database, remote-access, mail, proxy, media, and DTLS
+// service dissection (`inspect FILE --services`).
+// Uses OS-paged bounded workspace (`ServicesWork`) and verified `protocols/app_wire`
+// codecs across TCP and UDP packets in a single streaming pass.
+use command/diagnostic.omg;
+use input.omg;
+use output.omg as out;
+use views/x509_format.omg as fmt;
+use {network_app_wire}/media_dtls.omg as media;
+use {network_app_wire}/remote_mail.omg as remote;
+use {network_app_wire}/rpc_db.omg;
+use {network_http2}/frame.omg as h2;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg as rec;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {omega}/language/core/collections/slice.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+const MAX_SCAN_STEPS: u64 = 16777216;
+const TCP_PROTOCOL: u8 = 6;
+const UDP_PROTOCOL: u8 = 17;
+const MAX_H2_FRAMES_PER_PACKET: u64 = 16;
+const MAX_PG_MSGS_PER_PACKET: u64 = 16;
+
+data ServicesWork {
+    window: |input|::Window;
+    cursor: |input|::Cursor;
+    report: |packet|::Report;
+    pb_msg: |rpc_db|::ProtobufMessage;
+    line: |out|::Line;
+    total_packets: u64;
+    grpc_count: u64;
+    ssh_count: u64;
+    postgres_count: u64;
+    mysql_count: u64;
+    smb2_count: u64;
+    smtp_count: u64;
+    imap_count: u64;
+    socks5_count: u64;
+    sip_count: u64;
+    rtp_count: u64;
+    rtcp_count: u64;
+    dtls_count: u64;
+}
+
+data ScanStep [copy] {
+    action: u8; // 0=stop, 1=next, 2=refill
+    code: i32;
+    next_number: u64;
+    position: u64;
+}
+
+public machine run(
+    path: @[u8]
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let code: i32 = match !|obs|::no_nul(path) {
+        true -> |diagnostic|::fail("inspect: invalid capture path", 3),
+        false -> blocks? allocate_and_scan(path as + |paths|::Path)
+    };
+    code
+
+    machine allocate_and_scan(
+        capture_path: @[u8] in |paths|::Path
+    ) -> i32
+        blocks?
+        reaches |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        let out_code: i32 = match |pages|::allocate_zeroed::<ServicesWork>(1) {
+            |pages|::ZeroedAllocation::Failed -> |diagnostic|::fail("inspect: unable to allocate services workspace", 4),
+            |pages|::ZeroedAllocation::Ready { storage as work_storage } -> {
+                mutable work_pages: |pages|::PageBuffer<ServicesWork> = move work_storage;
+                let slots: @mutable [ServicesWork] = |pages|::as_mut_slice::<ServicesWork>(@mutable work_pages);
+                let run_code: i32 = match slots.length == 1 {
+                    true -> blocks? open_and_scan(@mutable slots[0], capture_path),
+                    false -> |diagnostic|::fail("inspect: services allocation mismatch", 4)
+                };
+                |pages|::release_plain::<ServicesWork>(move work_pages);
+                run_code
+            }
+        };
+        out_code
+    }
+}
+
+machine open_and_scan(
+    work: @mutable ServicesWork,
+    capture_path: @[u8] in |paths|::Path
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let result: i32 = match blocks? |fs|::Filesystem::open(capture_path) {
+        |fs|::OpenResult::Ok { file } -> {
+            let scan_code: i32 = blocks? scan(work, file, 0, MAX_SCAN_STEPS);
+            let final_code: i32 = match scan_code {
+                0 -> {
+                    emit_summary(work);
+                    0
+                },
+                3 -> |diagnostic|::fail("inspect: unable to read capture file", 3),
+                4 -> |diagnostic|::fail("inspect: capture exceeded services scan limit", 4),
+                _ -> |diagnostic|::fail("inspect: malformed capture file", 5)
+            };
+            let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+            match {
+                final_code != 0 -> final_code,
+                !(closed in |fs|::UnitResult::Ok) -> |diagnostic|::fail("inspect: failed to close capture file", 3),
+                _ -> 0
+            }
+        },
+        _ -> |diagnostic|::fail("inspect: unable to open capture file", 3)
+    };
+    result
+}
+
+machine scan(
+    work: @mutable ServicesWork,
+    file: |fs|::File,
+    packet_number: u64,
+    budget: u64
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by budget
+{
+    let base: u64 = work.window.base;
+    let used: u64 = work.window.used;
+    let record: |rec|::Record = match used <= |input|::CAPACITY {
+        true -> |input|::read(@mutable work.cursor, @work.window.bytes[..used], base),
+        false -> |rec|::Record { status: |rec|::Status::Invalid, .. }
+    };
+    let pos_after: u64 = |input|::position(@work.cursor);
+    let step: ScanStep = match budget == 0 {
+        true -> ScanStep { action: 0, code: 4, .. },
+        false ->
+            match record.status {
+                |rec|::Status::Packet -> {
+                    let next_number: u64 = packet_number +| 1;
+                    let start: u64 = record.offset -| base;
+                    let stop: u64 = start +| record.captured;
+                    let ok: bool8 = match {
+                        record.offset < base || stop < start || stop > used || stop > |input|::CAPACITY -> false,
+                        _ -> {
+                            process_packet(work, next_number, record, start, stop);
+                            true
+                        }
+                    };
+                    match ok {
+                        true -> ScanStep { action: 1, next_number: next_number, .. },
+                        false -> ScanStep { action: 0, code: 5, .. }
+                    }
+                },
+                |rec|::Status::Metadata -> ScanStep { action: 1, next_number: packet_number, .. },
+                |rec|::Status::End ->
+                    match work.window.eof {
+                        true -> ScanStep { action: 0, code: 0, .. },
+                        false -> ScanStep {
+                                action: 2,
+                                next_number: packet_number,
+                                position: pos_after,
+                                ..
+                            }
+                    },
+                |rec|::Status::Truncated ->
+                    match work.window.eof {
+                        true -> ScanStep { action: 0, code: 5, .. },
+                        false -> ScanStep {
+                                action: 2,
+                                next_number: packet_number,
+                                position: pos_after,
+                                ..
+                            }
+                    },
+                |rec|::Status::Limit -> ScanStep { action: 0, code: 4, .. },
+                _ -> ScanStep { action: 0, code: 5, .. }
+            }
+    };
+    transition {
+        budget == 0 -> 4,
+        step.action == 1 -> blocks? scan(work, file, step.next_number, budget - 1),
+        step.action == 2 -> blocks? refill_and_scan(work, file, step.next_number, step.position, budget - 1),
+        _ -> step.code
+    }
+
+    machine refill_and_scan(
+        work: @mutable ServicesWork,
+        file: |fs|::File,
+        packet_number: u64,
+        position: u64,
+        budget: u64
+    ) -> i32
+        blocks?
+        reaches |io|::StandardOutput + |files|::FilesystemContentRead
+        terminates by budget
+    {
+        let status: i32 = blocks? |input|::refill(@mutable work.window, file, position);
+        transition {
+            budget == 0 -> 4,
+            status == 0 -> blocks? scan(work, file, packet_number, budget - 1),
+            _ -> status
+        }
+    }
+}
+
+machine begin_row(
+    line: @mutable |out|::Line,
+    kind: @[u8],
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16
+) {
+    line.size = 0;
+    line.overflow = false;
+    |out|::text(line, "{\"type\":\"");
+    |out|::text(line, kind);
+    |out|::text(line, "\",\"packet\":");
+    |out|::number(line, packet_number);
+    |out|::text(line, ",\"src_port\":");
+    |out|::number(line, source_port as u64);
+    |out|::text(line, ",\"dst_port\":");
+    |out|::number(line, dest_port as u64);
+}
+
+machine append_bool_field(
+    line: @mutable |out|::Line,
+    name: @[u8],
+    flag: bool8
+) {
+    |out|::text(line, ",\"");
+    |out|::text(line, name);
+    |out|::text(line, "\":");
+    match flag {
+        true -> |out|::text(line, "true"),
+        false -> |out|::text(line, "false")
+    };
+}
+
+machine append_u64_field(
+    line: @mutable |out|::Line,
+    name: @[u8],
+    value: u64
+) {
+    |out|::text(line, ",\"");
+    |out|::text(line, name);
+    |out|::text(line, "\":");
+    |out|::number(line, value);
+}
+
+machine append_str_field(
+    line: @mutable |out|::Line,
+    name: @[u8],
+    bytes: @[u8],
+    offset: u64,
+    length: u64
+) {
+    |out|::text(line, ",\"");
+    |out|::text(line, name);
+    |out|::text(line, "\":\"");
+    let end: u64 = offset +| length;
+    match length > 0 && offset <= end && end <= bytes.length {
+        true -> |fmt|::append_json_escaped(line, @bytes[offset..end], 0),
+        false -> {}
+    };
+    |out|::text(line, "\"");
+}
+
+machine flush_row(
+    line: @mutable |out|::Line
+)
+    reaches |io|::StandardOutput
+{
+    |out|::text(line, "}\n");
+    _ = |out|::write_line(line);
+}
+
+machine process_packet(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    record: |rec|::Record,
+    start: u64,
+    stop: u64
+)
+    requires start <= stop && stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    work.total_packets = work.total_packets +| 1;
+    work.report = |packet|::inspect(@work.window.bytes[start..stop], record.link_type, record.original);
+    let tr: |packet|::Transport = work.report.transport;
+    let proto: u8 = tr.protocol;
+    let source_port: u16 = tr.source.port;
+    let dest_port: u16 = tr.destination.port;
+    let frame_len: u64 = stop - start;
+    let tr_end: u64 = tr.offset +| tr.captured;
+    let pay_rel_start: u64 = tr.offset +| tr.header;
+    let has_payload: bool8 = tr.captured >= tr.header && tr_end <= frame_len && pay_rel_start < tr_end;
+    match has_payload {
+        true -> {
+            let payload_start: u64 = start +| pay_rel_start;
+            let payload_stop: u64 = start +| tr_end;
+            match payload_start < payload_stop && payload_stop <= |input|::CAPACITY {
+                true ->
+                    match {
+                        proto == TCP_PROTOCOL -> dissect_tcp(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+                        proto == UDP_PROTOCOL -> dissect_udp(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+                        _ -> {}
+                    },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine has_h2_preface(
+    bytes: @[u8]
+) -> bool8 {
+    bytes.length >= 24 && |slice|::bytes_equal(@bytes[..24], "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+}
+
+machine has_ssh_prefix(
+    bytes: @[u8]
+) -> bool8 {
+    bytes.length >= 8 && bytes[0] == 83u8 && bytes[1] == 83u8 && bytes[2] == 72u8 && bytes[3] == 45u8
+}
+
+machine looks_like_dtls(
+    bytes: @[u8]
+) -> bool8 {
+    let matched: bool8 = match bytes.length >= 13 {
+        true -> {
+            let ct: u8 = bytes[0];
+            let ver_hi: u8 = bytes[1];
+            let ver_lo: u8 = bytes[2];
+            ct >= 20u8 && ct <= 23u8 && ver_hi == 0xfeu8 && (ver_lo == 0xffu8 || ver_lo == 0xfdu8 || ver_lo == 0xfcu8)
+        },
+        false -> false
+    };
+    matched
+}
+
+machine dissect_tcp(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let is_h2_preface: bool8 = has_h2_preface(@work.window.bytes[payload_start..payload_stop]);
+    let is_ssh_pre: bool8 = has_ssh_prefix(@work.window.bytes[payload_start..payload_stop]);
+    match {
+        source_port == 50051u16 || dest_port == 50051u16 || is_h2_preface ->
+            dissect_grpc_h2(work, packet_number, source_port, dest_port, payload_start, payload_stop, is_h2_preface),
+        source_port == 22u16 || dest_port == 22u16 || is_ssh_pre -> dissect_ssh(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+        source_port == 5432u16 || dest_port == 5432u16 ->
+            dissect_postgres_stream(work, packet_number, source_port, dest_port, payload_start, payload_stop, MAX_PG_MSGS_PER_PACKET),
+        source_port == 3306u16 || dest_port == 3306u16 -> dissect_mysql(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+        source_port == 445u16 || dest_port == 445u16 -> dissect_smb2(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+        source_port == 25u16 || dest_port == 25u16 || source_port == 587u16 || dest_port == 587u16 ->
+            dissect_smtp(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+        source_port == 143u16 || dest_port == 143u16 -> dissect_imap(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+        source_port == 1080u16 || dest_port == 1080u16 -> dissect_socks5(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+        source_port == 5060u16 || dest_port == 5060u16 -> dissect_sip(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+        _ -> {}
+    };
+}
+
+machine dissect_udp(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let is_dtls: bool8 = looks_like_dtls(@work.window.bytes[payload_start..payload_stop]);
+    let is_rtcp_port: bool8 = source_port == 5005u16 || dest_port == 5005u16;
+    let is_rtp_port: bool8 = source_port == 5004u16 || dest_port == 5004u16;
+    let is_sip_port: bool8 = source_port == 5060u16 || dest_port == 5060u16;
+    let is_dtls_port: bool8 = source_port == 4433u16 || dest_port == 4433u16 || source_port == 5684u16 || dest_port == 5684u16;
+    match {
+        is_dtls_port || is_dtls -> dissect_dtls(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+        is_sip_port -> dissect_sip(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+        is_rtcp_port -> dissect_rtcp(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+        is_rtp_port -> dissect_rtp(work, packet_number, source_port, dest_port, payload_start, payload_stop),
+        _ -> {}
+    };
+}
+
+// Walk HTTP/2 frames in a TCP payload and decode gRPC LPM + Protobuf fields inside DATA frames.
+machine dissect_grpc_h2(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64,
+    skip_preface: bool8
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let start_pos: u64 = match skip_preface && payload_stop - payload_start >= 24 {
+        true -> payload_start + 24,
+        false -> payload_start
+    };
+    walk_h2_frames(work, packet_number, source_port, dest_port, start_pos, payload_stop, MAX_H2_FRAMES_PER_PACKET)
+
+    machine walk_h2_frames(
+        work: @mutable ServicesWork,
+        packet_number: u64,
+        source_port: u16,
+        dest_port: u16,
+        frame_pos: u64,
+        limit: u64,
+        budget: u64
+    )
+        requires frame_pos <= limit && limit <= |input|::CAPACITY
+        reaches |io|::StandardOutput
+        terminates by budget
+    {
+        let rem: u64 = limit - frame_pos;
+        let wire_len: u64 = match rem >= 9 {
+            true -> |h2|::wire_size(@work.window.bytes[frame_pos..limit]),
+            false -> 0
+        };
+        let valid_frame: bool8 = budget > 0 && wire_len >= 9 && wire_len <= rem;
+        match valid_frame {
+            true -> {
+                let frame_type: u8 = work.window.bytes[frame_pos + 3];
+                let flags: u8 = work.window.bytes[frame_pos + 4];
+                let stream_id: u64 = (((work.window.bytes[frame_pos + 5] & 0x7fu8) as u64) << 24u64) | ((work.window.bytes[frame_pos + 6] as u64) << 16u64) | ((work.window.bytes[frame_pos + 7] as u64) << 8u64) | (work.window.bytes[frame_pos + 8] as u64);
+                let data_start: u64 = frame_pos + 9;
+                let data_stop: u64 = frame_pos + wire_len;
+                let padded: bool8 = (flags & 0x08u8) != 0u8;
+                match frame_type == |h2|::DATA && !padded && data_stop > data_start {
+                    true -> emit_grpc_data(work, packet_number, source_port, dest_port, stream_id, data_start, data_stop),
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        let next_pos: u64 = match valid_frame {
+            true -> frame_pos + wire_len,
+            false -> limit
+        };
+        transition !valid_frame || next_pos >= limit || budget == 0 {
+            true -> {},
+            false -> walk_h2_frames(work, packet_number, source_port, dest_port, next_pos, limit, budget - 1)
+        }
+    }
+
+    machine emit_grpc_data(
+        work: @mutable ServicesWork,
+        packet_number: u64,
+        source_port: u16,
+        dest_port: u16,
+        stream_id: u64,
+        data_start: u64,
+        data_stop: u64
+    )
+        requires data_start <= data_stop && data_stop <= |input|::CAPACITY
+        reaches |io|::StandardOutput
+    {
+        let grpc: |rpc_db|::GrpcFrame = |rpc_db|::decode_grpc_frame(@work.window.bytes[data_start..data_stop]);
+        match grpc.status == |rpc_db|::OK {
+            true -> {
+                let msg_start: u64 = data_start + grpc.payload_offset;
+                let msg_stop: u64 = data_start + grpc.total_length;
+                match !grpc.compressed && msg_start <= msg_stop && msg_stop <= data_stop {
+                    true -> {
+                        work.pb_msg = |rpc_db|::decode_protobuf_fields(@work.window.bytes[msg_start..msg_stop]);
+                    },
+                    false -> {
+                        work.pb_msg.status = |rpc_db|::INVALID;
+                        work.pb_msg.field_count = 0;
+                    }
+                };
+                work.grpc_count = work.grpc_count +| 1;
+                begin_row(@mutable work.line, "grpc", packet_number, source_port, dest_port);
+                append_u64_field(@mutable work.line, "stream_id", stream_id);
+                append_bool_field(@mutable work.line, "compressed", grpc.compressed);
+                append_u64_field(@mutable work.line, "message_length", grpc.message_length as u64);
+                |out|::text(@mutable work.line, ",\"fields\":[");
+                let fcount: u64 = match work.pb_msg.status == |rpc_db|::OK && work.pb_msg.field_count <= |rpc_db|::MAX_PB_FIELDS {
+                    true -> work.pb_msg.field_count,
+                    false -> 0
+                };
+                append_pb_fields(@mutable work.line, @work.pb_msg, 0, fcount);
+                |out|::text(@mutable work.line, "]");
+                flush_row(@mutable work.line);
+            },
+            false -> {}
+        };
+    }
+
+    machine append_pb_fields(
+        line: @mutable |out|::Line,
+        pb_msg: @|rpc_db|::ProtobufMessage,
+        field_index: u64,
+        count: u64
+    )
+        requires field_index <= count && count <= |rpc_db|::MAX_PB_FIELDS
+        terminates by count - field_index
+    {
+        match field_index < count {
+            true -> {
+                match field_index > 0 {
+                    true -> |out|::text(line, ","),
+                    false -> {}
+                };
+                let fld: |rpc_db|::ProtobufField = pb_msg.fields[field_index];
+                |out|::text(line, "{\"field\":");
+                |out|::number(line, fld.field_number as u64);
+                |out|::text(line, ",\"wire_type\":");
+                |out|::number(line, fld.wire_type as u64);
+                |out|::text(line, ",\"varint\":");
+                |out|::number(line, fld.varint_value);
+                |out|::text(line, ",\"length\":");
+                |out|::number(line, fld.span.length);
+                |out|::text(line, "}");
+            },
+            false -> {}
+        };
+        transition field_index >= count {
+            true -> {},
+            false -> append_pb_fields(line, pb_msg, field_index + 1, count)
+        }
+    }
+}
+
+machine dissect_ssh(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let banner: |remote|::SshBanner = |remote|::decode_ssh_banner(@work.window.bytes[payload_start..payload_stop]);
+    match banner.status == |remote|::OK {
+        true -> {
+            work.ssh_count = work.ssh_count +| 1;
+            begin_row(@mutable work.line, "ssh_banner", packet_number, source_port, dest_port);
+            append_str_field(
+                @mutable work.line,
+                "proto_version",
+                @work.window.bytes[payload_start..payload_stop],
+                banner.proto_version.offset,
+                banner.proto_version.length
+            );
+            append_str_field(
+                @mutable work.line,
+                "software_version",
+                @work.window.bytes[payload_start..payload_stop],
+                banner.software_version.offset,
+                banner.software_version.length
+            );
+            flush_row(@mutable work.line);
+        },
+        false -> {
+            let pkt: |remote|::SshPacket = |remote|::decode_ssh_packet(@work.window.bytes[payload_start..payload_stop]);
+            match pkt.status == |remote|::OK {
+                true -> {
+                    work.ssh_count = work.ssh_count +| 1;
+                    let pay_s: u64 = payload_start + pkt.payload_offset;
+                    let pay_e: u64 = pay_s + pkt.payload_length;
+                    let is_kex: bool8 = pkt.msg_type == 20u8 && pay_s <= pay_e && pay_e <= payload_stop;
+                    match is_kex {
+                        true -> {
+                            let kex: |remote|::SshKexInit = |remote|::decode_ssh_kexinit(@work.window.bytes[pay_s..pay_e]);
+                            match kex.status == |remote|::OK {
+                                true -> {
+                                    begin_row(@mutable work.line, "ssh_kexinit", packet_number, source_port, dest_port);
+                                    append_u64_field(@mutable work.line, "packet_length", pkt.packet_length as u64);
+                                    append_u64_field(@mutable work.line, "padding_length", pkt.padding_length as u64);
+                                    append_str_field(
+                                        @mutable work.line,
+                                        "kex_algorithms",
+                                        @work.window.bytes[pay_s..pay_e],
+                                        kex.kex_algorithms.offset,
+                                        kex.kex_algorithms.length
+                                    );
+                                    append_str_field(
+                                        @mutable work.line,
+                                        "host_key_algorithms",
+                                        @work.window.bytes[pay_s..pay_e],
+                                        kex.host_key_algorithms.offset,
+                                        kex.host_key_algorithms.length
+                                    );
+                                    append_str_field(
+                                        @mutable work.line,
+                                        "ciphers_c2s",
+                                        @work.window.bytes[pay_s..pay_e],
+                                        kex.encryption_c2s.offset,
+                                        kex.encryption_c2s.length
+                                    );
+                                    append_str_field(
+                                        @mutable work.line,
+                                        "ciphers_s2c",
+                                        @work.window.bytes[pay_s..pay_e],
+                                        kex.encryption_s2c.offset,
+                                        kex.encryption_s2c.length
+                                    );
+                                    append_str_field(@mutable work.line, "macs_c2s", @work.window.bytes[pay_s..pay_e], kex.mac_c2s.offset, kex.mac_c2s.length);
+                                    append_str_field(@mutable work.line, "macs_s2c", @work.window.bytes[pay_s..pay_e], kex.mac_s2c.offset, kex.mac_s2c.length);
+                                    flush_row(@mutable work.line);
+                                },
+                                false -> emit_ssh_generic(work, packet_number, source_port, dest_port, pkt)
+                            };
+                        },
+                        false -> emit_ssh_generic(work, packet_number, source_port, dest_port, pkt)
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+
+    machine emit_ssh_generic(
+        work: @mutable ServicesWork,
+        packet_number: u64,
+        source_port: u16,
+        dest_port: u16,
+        pkt: |remote|::SshPacket
+    )
+        reaches |io|::StandardOutput
+    {
+        begin_row(@mutable work.line, "ssh_packet", packet_number, source_port, dest_port);
+        append_u64_field(@mutable work.line, "packet_length", pkt.packet_length as u64);
+        append_u64_field(@mutable work.line, "padding_length", pkt.padding_length as u64);
+        append_u64_field(@mutable work.line, "msg_type", pkt.msg_type as u64);
+        flush_row(@mutable work.line);
+    }
+}
+
+machine dissect_postgres_stream(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    msg_start: u64,
+    limit: u64,
+    budget: u64
+)
+    requires msg_start <= limit && limit <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+    terminates by budget
+{
+    let pg: |rpc_db|::PostgresMessage = match budget > 0 && msg_start < limit {
+        true -> |rpc_db|::decode_postgres(@work.window.bytes[msg_start..limit]),
+        false -> |rpc_db|::PostgresMessage { status: |rpc_db|::SHORT, .. }
+    };
+    let ok: bool8 = pg.status == |rpc_db|::OK && pg.total_length > 0 && pg.total_length <= limit - msg_start;
+    match ok {
+        true -> {
+            work.postgres_count = work.postgres_count +| 1;
+            begin_row(@mutable work.line, "postgres", packet_number, source_port, dest_port);
+            match {
+                pg.kind == |rpc_db|::PG_SSL_REQUEST -> {
+                    |out|::text(@mutable work.line, ",\"kind\":\"ssl_request\"");
+                },
+                pg.kind == |rpc_db|::PG_STARTUP -> {
+                    |out|::text(@mutable work.line, ",\"kind\":\"startup\"");
+                    append_u64_field(@mutable work.line, "protocol_version", pg.protocol_version as u64);
+                    append_str_field(@mutable work.line, "user", @work.window.bytes[msg_start..limit], pg.user.offset, pg.user.length);
+                    append_str_field(@mutable work.line, "database", @work.window.bytes[msg_start..limit], pg.database.offset, pg.database.length);
+                },
+                _ -> {
+                    |out|::text(@mutable work.line, ",\"kind\":\"tagged\"");
+                    append_u64_field(@mutable work.line, "msg_type", pg.msg_type as u64);
+                    append_u64_field(@mutable work.line, "auth_code", pg.auth_code as u64);
+                    append_u64_field(@mutable work.line, "tx_status", pg.tx_status as u64);
+                    append_str_field(@mutable work.line, "query", @work.window.bytes[msg_start..limit], pg.query.offset, pg.query.length);
+                }
+            };
+            flush_row(@mutable work.line);
+        },
+        false -> {}
+    };
+    let next_start: u64 = match ok {
+        true -> msg_start + pg.total_length,
+        false -> limit
+    };
+    transition !ok || next_start >= limit || budget == 0 {
+        true -> {},
+        false -> dissect_postgres_stream(work, packet_number, source_port, dest_port, next_start, limit, budget - 1)
+    }
+}
+
+machine dissect_mysql(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let is_srv: bool8 = source_port == 3306u16;
+    let pkt: |rpc_db|::MysqlPacket = |rpc_db|::decode_mysql(@work.window.bytes[payload_start..payload_stop], is_srv);
+    match pkt.status == |rpc_db|::OK {
+        true -> {
+            work.mysql_count = work.mysql_count +| 1;
+            begin_row(@mutable work.line, "mysql", packet_number, source_port, dest_port);
+            append_u64_field(@mutable work.line, "sequence_id", pkt.sequence_id as u64);
+            append_u64_field(@mutable work.line, "payload_length", pkt.payload_length as u64);
+            match {
+                pkt.kind == |rpc_db|::MYSQL_GREETING -> {
+                    |out|::text(@mutable work.line, ",\"kind\":\"greeting\"");
+                    append_u64_field(@mutable work.line, "protocol_version", pkt.protocol_version as u64);
+                    append_u64_field(@mutable work.line, "connection_id", pkt.connection_id as u64);
+                    append_str_field(
+                        @mutable work.line,
+                        "server_version",
+                        @work.window.bytes[payload_start..payload_stop],
+                        pkt.server_version.offset,
+                        pkt.server_version.length
+                    );
+                },
+                pkt.kind == |rpc_db|::MYSQL_COMMAND -> {
+                    |out|::text(@mutable work.line, ",\"kind\":\"command\"");
+                    append_u64_field(@mutable work.line, "command", pkt.command as u64);
+                    append_str_field(@mutable work.line, "query", @work.window.bytes[payload_start..payload_stop], pkt.query.offset, pkt.query.length);
+                },
+                pkt.kind == |rpc_db|::MYSQL_ERR -> {
+                    |out|::text(@mutable work.line, ",\"kind\":\"err\"");
+                    append_u64_field(@mutable work.line, "error_code", pkt.error_code as u64);
+                },
+                pkt.kind == |rpc_db|::MYSQL_EOF -> {
+                    |out|::text(@mutable work.line, ",\"kind\":\"eof\"");
+                },
+                _ -> {
+                    |out|::text(@mutable work.line, ",\"kind\":\"ok\"");
+                }
+            };
+            flush_row(@mutable work.line);
+        },
+        false -> {}
+    };
+}
+
+machine dissect_smb2(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let hdr: |rpc_db|::Smb2Header = |rpc_db|::decode_smb2(@work.window.bytes[payload_start..payload_stop]);
+    match hdr.status == |rpc_db|::OK {
+        true -> {
+            work.smb2_count = work.smb2_count +| 1;
+            begin_row(@mutable work.line, "smb2", packet_number, source_port, dest_port);
+            append_u64_field(@mutable work.line, "command", hdr.command as u64);
+            append_bool_field(@mutable work.line, "is_response", hdr.is_response);
+            append_u64_field(@mutable work.line, "nt_status", hdr.nt_status as u64);
+            append_u64_field(@mutable work.line, "credits", hdr.credits as u64);
+            append_u64_field(@mutable work.line, "message_id", hdr.message_id);
+            append_u64_field(@mutable work.line, "tree_id", hdr.tree_id as u64);
+            append_u64_field(@mutable work.line, "session_id", hdr.session_id);
+            flush_row(@mutable work.line);
+        },
+        false -> {}
+    };
+}
+
+machine dissect_smtp(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let msg: |remote|::SmtpLine = |remote|::decode_smtp(@work.window.bytes[payload_start..payload_stop]);
+    match msg.status == |remote|::OK {
+        true -> {
+            work.smtp_count = work.smtp_count +| 1;
+            begin_row(@mutable work.line, "smtp", packet_number, source_port, dest_port);
+            append_bool_field(@mutable work.line, "is_reply", msg.is_reply);
+            append_u64_field(@mutable work.line, "reply_code", msg.reply_code as u64);
+            append_str_field(@mutable work.line, "verb", @work.window.bytes[payload_start..payload_stop], msg.verb.offset, msg.verb.length);
+            append_str_field(@mutable work.line, "arg", @work.window.bytes[payload_start..payload_stop], msg.arg.offset, msg.arg.length);
+            flush_row(@mutable work.line);
+        },
+        false -> {}
+    };
+}
+
+machine dissect_imap(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let msg: |remote|::ImapLine = |remote|::decode_imap(@work.window.bytes[payload_start..payload_stop]);
+    match msg.status == |remote|::OK {
+        true -> {
+            work.imap_count = work.imap_count +| 1;
+            begin_row(@mutable work.line, "imap", packet_number, source_port, dest_port);
+            append_bool_field(@mutable work.line, "is_untagged", msg.is_untagged);
+            append_str_field(@mutable work.line, "tag", @work.window.bytes[payload_start..payload_stop], msg.tag.offset, msg.tag.length);
+            append_str_field(@mutable work.line, "verb", @work.window.bytes[payload_start..payload_stop], msg.verb.offset, msg.verb.length);
+            append_str_field(@mutable work.line, "arg", @work.window.bytes[payload_start..payload_stop], msg.arg.offset, msg.arg.length);
+            flush_row(@mutable work.line);
+        },
+        false -> {}
+    };
+}
+
+machine dissect_socks5(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let plen: u64 = payload_stop - payload_start;
+    let looks_reqrep: bool8 = match plen >= 7 {
+        true -> {
+            let b0: u8 = work.window.bytes[payload_start];
+            let b2: u8 = work.window.bytes[payload_start + 2];
+            let b3: u8 = work.window.bytes[payload_start + 3];
+            b0 == 5u8 && b2 == 0u8 && (b3 == 1u8 || b3 == 3u8 || b3 == 4u8)
+        },
+        false -> false
+    };
+    let msg: |remote|::Socks5Message = |remote|::decode_socks5(@work.window.bytes[payload_start..payload_stop], looks_reqrep);
+    match msg.status == |remote|::OK {
+        true -> {
+            work.socks5_count = work.socks5_count +| 1;
+            begin_row(@mutable work.line, "socks5", packet_number, source_port, dest_port);
+            match {
+                msg.kind == |remote|::SOCKS5_GREETING -> {
+                    |out|::text(@mutable work.line, ",\"kind\":\"greeting\"");
+                    append_u64_field(@mutable work.line, "method_count", msg.method_count as u64);
+                },
+                msg.kind == |remote|::SOCKS5_SELECTION -> {
+                    |out|::text(@mutable work.line, ",\"kind\":\"selection\"");
+                    append_u64_field(@mutable work.line, "selected_method", msg.selected_method as u64);
+                },
+                _ -> {
+                    match dest_port == 1080u16 {
+                        true -> |out|::text(@mutable work.line, ",\"kind\":\"request\""),
+                        false -> |out|::text(@mutable work.line, ",\"kind\":\"reply\"")
+                    };
+                    append_u64_field(@mutable work.line, "cmd_or_rep", msg.cmd_or_rep as u64);
+                    append_u64_field(@mutable work.line, "atyp", msg.atyp as u64);
+                    append_u64_field(@mutable work.line, "port", msg.port as u64);
+                    match msg.atyp == 3u8 {
+                        true ->
+                            append_str_field(
+                                @mutable work.line,
+                                "domain",
+                                @work.window.bytes[payload_start..payload_stop],
+                                msg.address.offset,
+                                msg.address.length
+                            ),
+                        false -> {}
+                    };
+                }
+            };
+            flush_row(@mutable work.line);
+        },
+        false -> {}
+    };
+}
+
+machine dissect_sip(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let msg: |media|::SipMessage = |media|::decode_sip(@work.window.bytes[payload_start..payload_stop]);
+    match msg.status == |media|::OK {
+        true -> {
+            work.sip_count = work.sip_count +| 1;
+            begin_row(@mutable work.line, "sip", packet_number, source_port, dest_port);
+            append_bool_field(@mutable work.line, "is_response", msg.is_response);
+            append_u64_field(@mutable work.line, "status_code", msg.status_code as u64);
+            append_str_field(@mutable work.line, "method", @work.window.bytes[payload_start..payload_stop], msg.method.offset, msg.method.length);
+            append_str_field(@mutable work.line, "uri", @work.window.bytes[payload_start..payload_stop], msg.uri.offset, msg.uri.length);
+            append_str_field(@mutable work.line, "call_id", @work.window.bytes[payload_start..payload_stop], msg.call_id.offset, msg.call_id.length);
+            append_str_field(@mutable work.line, "cseq", @work.window.bytes[payload_start..payload_stop], msg.cseq.offset, msg.cseq.length);
+            flush_row(@mutable work.line);
+        },
+        false -> {}
+    };
+}
+
+machine dissect_rtp(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let hdr: |media|::RtpHeader = |media|::decode_rtp(@work.window.bytes[payload_start..payload_stop]);
+    match hdr.status == |media|::OK {
+        true -> {
+            work.rtp_count = work.rtp_count +| 1;
+            begin_row(@mutable work.line, "rtp", packet_number, source_port, dest_port);
+            append_u64_field(@mutable work.line, "payload_type", hdr.payload_type as u64);
+            append_bool_field(@mutable work.line, "marker", hdr.marker);
+            append_u64_field(@mutable work.line, "sequence", hdr.sequence as u64);
+            append_u64_field(@mutable work.line, "timestamp", hdr.timestamp as u64);
+            append_u64_field(@mutable work.line, "ssrc", hdr.ssrc as u64);
+            append_u64_field(@mutable work.line, "csrc_count", hdr.csrc_count as u64);
+            append_bool_field(@mutable work.line, "extension", hdr.extension);
+            flush_row(@mutable work.line);
+        },
+        false -> {}
+    };
+}
+
+machine dissect_rtcp(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let hdr: |media|::RtcpHeader = |media|::decode_rtcp(@work.window.bytes[payload_start..payload_stop]);
+    match hdr.status == |media|::OK {
+        true -> {
+            work.rtcp_count = work.rtcp_count +| 1;
+            begin_row(@mutable work.line, "rtcp", packet_number, source_port, dest_port);
+            append_u64_field(@mutable work.line, "packet_type", hdr.packet_type as u64);
+            append_u64_field(@mutable work.line, "report_count", hdr.count as u64);
+            append_u64_field(@mutable work.line, "byte_length", hdr.byte_length);
+            append_u64_field(@mutable work.line, "ssrc", hdr.ssrc as u64);
+            flush_row(@mutable work.line);
+        },
+        false -> {}
+    };
+}
+
+machine dissect_dtls(
+    work: @mutable ServicesWork,
+    packet_number: u64,
+    source_port: u16,
+    dest_port: u16,
+    payload_start: u64,
+    payload_stop: u64
+)
+    requires payload_start <= payload_stop && payload_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let rec_h: |media|::DtlsRecord = |media|::decode_dtls(@work.window.bytes[payload_start..payload_stop]);
+    match rec_h.status == |media|::OK {
+        true -> {
+            work.dtls_count = work.dtls_count +| 1;
+            begin_row(@mutable work.line, "dtls", packet_number, source_port, dest_port);
+            append_u64_field(@mutable work.line, "content_type", rec_h.content_type as u64);
+            append_u64_field(@mutable work.line, "version", rec_h.version as u64);
+            append_u64_field(@mutable work.line, "epoch", rec_h.epoch as u64);
+            append_u64_field(@mutable work.line, "sequence_number", rec_h.sequence_number);
+            append_u64_field(@mutable work.line, "fragment_length", rec_h.length as u64);
+            append_bool_field(@mutable work.line, "has_handshake", rec_h.has_handshake);
+            append_u64_field(@mutable work.line, "handshake_type", rec_h.handshake_type as u64);
+            append_u64_field(@mutable work.line, "handshake_seq", rec_h.handshake_seq as u64);
+            flush_row(@mutable work.line);
+        },
+        false -> {}
+    };
+}
+
+machine emit_summary(
+    work: @mutable ServicesWork
+)
+    reaches |io|::StandardOutput
+{
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"type\":\"services_summary\",\"packets\":");
+    |out|::number(@mutable work.line, work.total_packets);
+    append_u64_field(@mutable work.line, "grpc", work.grpc_count);
+    append_u64_field(@mutable work.line, "ssh", work.ssh_count);
+    append_u64_field(@mutable work.line, "postgres", work.postgres_count);
+    append_u64_field(@mutable work.line, "mysql", work.mysql_count);
+    append_u64_field(@mutable work.line, "smb2", work.smb2_count);
+    append_u64_field(@mutable work.line, "smtp", work.smtp_count);
+    append_u64_field(@mutable work.line, "imap", work.imap_count);
+    append_u64_field(@mutable work.line, "socks5", work.socks5_count);
+    append_u64_field(@mutable work.line, "sip", work.sip_count);
+    append_u64_field(@mutable work.line, "rtp", work.rtp_count);
+    append_u64_field(@mutable work.line, "rtcp", work.rtcp_count);
+    append_u64_field(@mutable work.line, "dtls", work.dtls_count);
+    flush_row(@mutable work.line);
+}

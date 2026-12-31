@@ -1,0 +1,547 @@
+// Pure, verified real-time media, signaling, and datagram-TLS wire codecs:
+//   - RTP (RFC 3550)
+//   - RTCP (RFC 3550: SR, RR, SDES, BYE, APP)
+//   - SIP (RFC 3261 request/response lines and Call-ID/CSeq headers)
+//   - DTLS 1.0 / 1.2 / 1.3 (RFC 6347 / RFC 9147 record + cleartext handshake headers)
+// Zero host I/O (reaches none). All spans are proved within input bounds.
+use {network_internet}/bytes.omg as be;
+
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+
+public data Span [copy] {
+    # 1 offset: u64;
+    # 2 length: u64;
+}
+
+public data RtpHeader [copy] {
+    # 1 status: u8;
+    # 2 version: u8;
+    # 3 padding: bool8;
+    # 4 extension: bool8;
+    # 5 csrc_count: u8;
+    # 6 marker: bool8;
+    # 7 payload_type: u8;
+    # 8 sequence: u16;
+    # 9 timestamp: u32;
+    # 10 ssrc: u32;
+    # 11 header_length: u64;
+    # 12 payload_length: u64;
+}
+
+public data RtcpHeader [copy] {
+    # 1 status: u8;
+    # 2 version: u8;
+    # 3 padding: bool8;
+    # 4 count: u8;
+    # 5 packet_type: u8; // 200=SR, 201=RR, 202=SDES, 203=BYE, 204=APP
+    # 6 byte_length: u64;
+    # 7 has_ssrc: bool8;
+    # 8 ssrc: u32;
+}
+
+public data SipMessage [copy] {
+    # 1 status: u8;
+    # 2 is_response: bool8;
+    # 3 status_code: u16;
+    # 4 method: Span;
+    # 5 uri: Span;
+    # 6 call_id: Span;
+    # 7 cseq: Span;
+}
+
+public data DtlsRecord [copy] {
+    # 1 status: u8;
+    # 2 content_type: u8;
+    # 3 version: u16; // 0xfeff (1.0), 0xfefd (1.2), 0xfefc (1.3)
+    # 4 epoch: u16;
+    # 5 sequence_number: u64; // 48-bit
+    # 6 length: u16;
+    # 7 total_length: u64;
+    # 8 has_handshake: bool8;
+    # 9 handshake_type: u8;
+    # 10 handshake_seq: u16;
+    # 11 handshake_length: u32;
+}
+
+// Decode RFC 3550 RTP header (including CSRC list and optional RFC 3550 header extension).
+public machine decode_rtp(
+    bytes: @[u8]
+) -> RtpHeader
+    ensures result.status != OK || (result.header_length >= 12 && result.header_length <= bytes.length)
+    reaches none
+{
+    transition bytes.length < 12 {
+        true -> RtpHeader { status: SHORT, .. },
+        false -> parse_rtp(bytes)
+    }
+
+    machine parse_rtp(
+        bytes: @[u8]
+    ) -> RtpHeader
+        requires bytes.length >= 12
+        ensures result.status != OK || (result.header_length >= 12 && result.header_length <= bytes.length)
+    {
+        let b0: u8 = bytes[0];
+        let b1: u8 = bytes[1];
+        let ver: u8 = b0 >> 6u8;
+        let pad: bool8 = (b0 & 0x20u8) != 0u8;
+        let ext: bool8 = (b0 & 0x10u8) != 0u8;
+        let cc: u8 = b0 & 0x0fu8;
+        let marker: bool8 = (b1 & 0x80u8) != 0u8;
+        let pt: u8 = b1 & 0x7fu8;
+        let seq: u16 = |be|::word(bytes, 2);
+        let ts: u32 = |be|::dword(bytes, 4);
+        let ssrc: u32 = |be|::dword(bytes, 8);
+        let base_len: u64 = 12 + ((cc as u64) * 4);
+        transition {
+            ver != 2u8 -> RtpHeader { status: INVALID, version: ver, .. },
+            base_len > bytes.length -> RtpHeader { status: SHORT, version: ver, .. },
+            ext -> parse_rtp_ext(bytes, ver, pad, cc, marker, pt, seq, ts, ssrc, base_len),
+            _ ->
+                RtpHeader {
+                    status: OK,
+                    version: ver,
+                    padding: pad,
+                    extension: false,
+                    csrc_count: cc,
+                    marker: marker,
+                    payload_type: pt,
+                    sequence: seq,
+                    timestamp: ts,
+                    ssrc: ssrc,
+                    header_length: base_len,
+                    payload_length: bytes.length - base_len
+                }
+        }
+    }
+
+    machine parse_rtp_ext(
+        bytes: @[u8],
+        ver: u8,
+        pad: bool8,
+        cc: u8,
+        marker: bool8,
+        pt: u8,
+        seq: u16,
+        ts: u32,
+        ssrc: u32,
+        base_len: u64
+    ) -> RtpHeader
+        requires base_len >= 12 && base_len <= bytes.length
+        ensures result.status != OK || (result.header_length >= 12 && result.header_length <= bytes.length)
+    {
+        transition bytes.length - base_len < 4 {
+            true -> RtpHeader { status: SHORT, version: ver, .. },
+            false -> finish_rtp_ext(bytes, ver, pad, cc, marker, pt, seq, ts, ssrc, base_len)
+        }
+    }
+
+    machine finish_rtp_ext(
+        bytes: @[u8],
+        ver: u8,
+        pad: bool8,
+        cc: u8,
+        marker: bool8,
+        pt: u8,
+        seq: u16,
+        ts: u32,
+        ssrc: u32,
+        base_len: u64
+    ) -> RtpHeader
+        requires base_len >= 12 && base_len <= bytes.length && bytes.length - base_len >= 4
+        ensures result.status != OK || (result.header_length >= 12 && result.header_length <= bytes.length)
+    {
+        let ext_words: u64 = |be|::word(bytes, base_len + 2) as u64;
+        let ext_total: u64 = 4 + (ext_words * 4);
+        transition ext_total > bytes.length - base_len {
+            true -> RtpHeader { status: SHORT, version: ver, .. },
+            false ->
+                RtpHeader {
+                    status: OK,
+                    version: ver,
+                    padding: pad,
+                    extension: true,
+                    csrc_count: cc,
+                    marker: marker,
+                    payload_type: pt,
+                    sequence: seq,
+                    timestamp: ts,
+                    ssrc: ssrc,
+                    header_length: base_len + ext_total,
+                    payload_length: (bytes.length - base_len) - ext_total
+                }
+        }
+    }
+}
+
+// Decode RFC 3550 RTCP packet header (SR=200, RR=201, SDES=202, BYE=203, APP=204).
+public machine decode_rtcp(
+    bytes: @[u8]
+) -> RtcpHeader
+    ensures result.status != OK || (result.byte_length >= 4 && result.byte_length <= bytes.length)
+    reaches none
+{
+    transition bytes.length < 4 {
+        true -> RtcpHeader { status: SHORT, .. },
+        false -> parse_rtcp(bytes)
+    }
+
+    machine parse_rtcp(
+        bytes: @[u8]
+    ) -> RtcpHeader
+        requires bytes.length >= 4
+        ensures result.status != OK || (result.byte_length >= 4 && result.byte_length <= bytes.length)
+    {
+        let b0: u8 = bytes[0];
+        let ver: u8 = b0 >> 6u8;
+        let pad: bool8 = (b0 & 0x20u8) != 0u8;
+        let cnt: u8 = b0 & 0x1fu8;
+        let pt: u8 = bytes[1];
+        let words: u64 = |be|::word(bytes, 2) as u64;
+        let blen: u64 = (words + 1) * 4;
+        let valid_pt: bool8 = pt >= 200u8 && pt <= 207u8;
+        transition {
+            ver != 2u8 || !valid_pt -> RtcpHeader { status: INVALID, version: ver, packet_type: pt, .. },
+            blen > bytes.length -> RtcpHeader {
+                    status: SHORT,
+                    version: ver,
+                    packet_type: pt,
+                    byte_length: blen,
+                    ..
+                },
+            _ -> finish_rtcp(bytes, ver, pad, cnt, pt, blen)
+        }
+    }
+
+    machine finish_rtcp(
+        bytes: @[u8],
+        ver: u8,
+        pad: bool8,
+        cnt: u8,
+        pt: u8,
+        blen: u64
+    ) -> RtcpHeader
+        requires blen >= 4 && blen <= bytes.length
+        ensures result.status == OK && result.byte_length == blen && result.byte_length <= bytes.length
+    {
+        let has_s: bool8 = blen >= 8 && (pt == 200u8 || pt == 201u8 || pt == 203u8 || pt == 204u8);
+        let ssrc: u32 = match has_s {
+            true -> |be|::dword(bytes, 4),
+            false -> 0u32
+        };
+        RtcpHeader {
+            status: OK,
+            version: ver,
+            padding: pad,
+            count: cnt,
+            packet_type: pt,
+            byte_length: blen,
+            has_ssrc: has_s,
+            ssrc: ssrc
+        }
+    }
+}
+
+machine find_byte(
+    bytes: @[u8],
+    pos: u64,
+    limit: u64,
+    target: u8
+) -> u64
+    requires pos <= limit && limit <= bytes.length
+    ensures result >= pos && result <= limit
+    terminates by limit - pos
+{
+    transition {
+        pos == limit -> limit,
+        bytes[pos] == target -> pos,
+        _ -> find_byte(bytes, pos + 1, limit, target)
+    }
+}
+
+machine ascii_lower(
+    b: u8
+) -> u8 {
+    transition b >= 65u8 && b <= 90u8 {
+        true -> b + 32u8,
+        false -> b
+    }
+}
+
+machine hdr_eq_ci(
+    bytes: @[u8],
+    start: u64,
+    len: u64,
+    lower_name: @[u8],
+    idx: u64
+) -> bool8
+    requires start <= bytes.length && len <= bytes.length - start
+    terminates by len -| idx
+{
+    transition {
+        len != lower_name.length -> false,
+        idx >= len -> true,
+        _ -> check_char(bytes, start, len, lower_name, idx)
+    }
+
+    machine check_char(
+        bytes: @[u8],
+        start: u64,
+        len: u64,
+        lower_name: @[u8],
+        idx: u64
+    ) -> bool8
+        requires idx < len && len == lower_name.length && start <= bytes.length && len <= bytes.length - start
+        terminates by len -| idx
+    {
+        let ch: u8 = ascii_lower(bytes[start + idx]);
+        transition ch != lower_name[idx] {
+            true -> false,
+            false -> hdr_eq_ci(bytes, start, len, lower_name, idx + 1)
+        }
+    }
+}
+
+// Decode RFC 3261 SIP request/response start-line and key headers (Call-ID, CSeq).
+public machine decode_sip(
+    bytes: @[u8]
+) -> SipMessage
+    reaches none
+{
+    let cap: u64 = match bytes.length > 4096 {
+        true -> 4096,
+        false -> bytes.length
+    };
+    let lf: u64 = find_byte(bytes, 0, cap, 10u8);
+    transition lf >= cap || lf < 12 {
+        true -> SipMessage { status: SHORT, .. },
+        false -> parse_sip(bytes, cap, lf)
+    }
+
+    machine parse_sip(
+        bytes: @[u8],
+        cap: u64,
+        lf: u64
+    ) -> SipMessage
+        requires lf < cap && cap <= bytes.length && lf >= 12
+    {
+        let line_end: u64 = match bytes[lf - 1] == 13u8 {
+            true -> lf - 1,
+            false -> lf
+        };
+        let is_resp: bool8 = line_end >= 11 && bytes[0] == 83u8 && bytes[1] == 73u8 && bytes[2] == 80u8 && bytes[3] == 47u8 && bytes[4] == 50u8
+            && bytes[5] == 46u8 && bytes[6] == 48u8 && bytes[7] == 32u8;
+        let d0: bool8 = is_resp && bytes[8] >= 48u8 && bytes[8] <= 57u8 && bytes[9] >= 48u8 && bytes[9] <= 57u8 && bytes[10] >= 48u8 && bytes[10] <= 57u8;
+        let scode: u16 = match d0 {
+            true -> ((bytes[8] -| 48u8) as u16) * 100u16 + ((bytes[9] -| 48u8) as u16) * 10u16 + ((bytes[10] -| 48u8) as u16),
+            false -> 0u16
+        };
+        let sp1: u64 = find_byte(bytes, 0, line_end, 32u8);
+        let ustart: u64 = match sp1 < line_end {
+            true -> sp1 + 1,
+            false -> line_end
+        };
+        let sp2: u64 = find_byte(bytes, ustart, line_end, 32u8);
+        let vstart: u64 = match sp2 < line_end {
+            true -> sp2 + 1,
+            false -> line_end
+        };
+        let req_ver_ok: bool8 = match !is_resp && sp1 >= 3 && sp2 > ustart && vstart <= line_end && line_end - vstart == 7 && bytes.length - vstart >= 4 {
+            true -> match_ver4(bytes, vstart),
+            false -> false
+        };
+        let valid: bool8 = (is_resp && d0) || req_ver_ok;
+        transition !valid {
+            true -> SipMessage { status: INVALID, .. },
+            false -> finish_sip(bytes, cap, lf + 1, is_resp, scode, sp1, ustart, sp2)
+        }
+    }
+
+    machine match_ver4(
+        bytes: @[u8],
+        offset: u64
+    ) -> bool8
+        requires offset <= bytes.length && bytes.length - offset >= 4
+    {
+        bytes[offset] == 83u8 && bytes[offset + 1] == 73u8 && bytes[offset + 2] == 80u8 && bytes[offset + 3] == 47u8
+    }
+
+    machine finish_sip(
+        bytes: @[u8],
+        cap: u64,
+        hdr_start: u64,
+        is_resp: bool8,
+        scode: u16,
+        sp1: u64,
+        ustart: u64,
+        sp2: u64
+    ) -> SipMessage
+        requires hdr_start <= cap && cap <= bytes.length && ustart <= sp2
+    {
+        mutable msg: SipMessage = SipMessage {
+            status: OK,
+            is_response: is_resp,
+            status_code: scode,
+            method: match is_resp {
+                true -> Span { .. },
+                false -> Span { offset: 0, length: sp1 }
+            },
+            uri: match is_resp {
+                true -> Span { .. },
+                false -> Span { offset: ustart, length: sp2 - ustart }
+            },
+            ..
+        };
+        scan_sip_headers(bytes, hdr_start, cap, @mutable msg, 32);
+        msg
+    }
+
+    machine scan_sip_headers(
+        bytes: @[u8],
+        pos: u64,
+        cap: u64,
+        msg: @mutable SipMessage,
+        budget: u64
+    )
+        requires pos <= cap && cap <= bytes.length
+        terminates by budget
+    {
+        transition budget == 0 || pos >= cap {
+            true -> {},
+            false -> step_sip_hdr(bytes, pos, cap, msg, budget)
+        }
+    }
+
+    machine step_sip_hdr(
+        bytes: @[u8],
+        pos: u64,
+        cap: u64,
+        msg: @mutable SipMessage,
+        budget: u64
+    )
+        requires budget > 0 && pos < cap && cap <= bytes.length
+        terminates by budget
+    {
+        let lf: u64 = find_byte(bytes, pos, cap, 10u8);
+        let lend: u64 = match lf > pos && lf < cap && bytes[lf - 1] == 13u8 {
+            true -> lf - 1,
+            false -> lf
+        };
+        let empty_line: bool8 = lend == pos;
+        match !empty_line && lf < cap {
+            true -> {
+                let colon: u64 = find_byte(bytes, pos, lend, 58u8);
+                match colon > pos && colon < lend {
+                    true -> {
+                        let v0: u64 = colon + 1;
+                        let vstart: u64 = match v0 < lend && bytes[v0] == 32u8 {
+                            true -> v0 + 1,
+                            false -> v0
+                        };
+                        let nlen: u64 = colon - pos;
+                        let vspan: Span = Span { offset: vstart, length: lend - vstart };
+                        match {
+                            hdr_eq_ci(bytes, pos, nlen, "call-id", 0) && msg.call_id.length == 0 -> {
+                                msg.call_id = vspan;
+                            },
+                            hdr_eq_ci(bytes, pos, nlen, "cseq", 0) && msg.cseq.length == 0 -> {
+                                msg.cseq = vspan;
+                            },
+                            _ -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition empty_line || lf >= cap {
+            true -> {},
+            false -> scan_sip_headers(bytes, lf + 1, cap, msg, budget - 1)
+        }
+    }
+}
+
+// Decode DTLS 1.0 / 1.2 / 1.3 13-byte record header (+ cleartext epoch 0 handshake header).
+public machine decode_dtls(
+    bytes: @[u8]
+) -> DtlsRecord
+    ensures result.status != OK || (result.total_length >= 13 && result.total_length <= bytes.length)
+    reaches none
+{
+    transition bytes.length < 13 {
+        true -> DtlsRecord { status: SHORT, .. },
+        false -> parse_dtls(bytes)
+    }
+
+    machine parse_dtls(
+        bytes: @[u8]
+    ) -> DtlsRecord
+        requires bytes.length >= 13
+        ensures result.status != OK || (result.total_length >= 13 && result.total_length <= bytes.length)
+    {
+        let ctype: u8 = bytes[0];
+        let ver: u16 = |be|::word(bytes, 1);
+        let epoch: u16 = |be|::word(bytes, 3);
+        let seq: u64 = |be|::word48(bytes, 5);
+        let rlen: u16 = |be|::word(bytes, 11);
+        let total: u64 = 13 + (rlen as u64);
+        let valid_ct: bool8 = ctype >= 20u8 && ctype <= 23u8;
+        let valid_ver: bool8 = ver == 0xfeffu16 || ver == 0xfefdu16 || ver == 0xfefcu16;
+        transition {
+            !valid_ct || !valid_ver || (rlen as u64) > 18432 -> DtlsRecord { status: INVALID, content_type: ctype, version: ver, .. },
+            total > bytes.length -> DtlsRecord {
+                    status: SHORT,
+                    content_type: ctype,
+                    version: ver,
+                    epoch: epoch,
+                    sequence_number: seq,
+                    length: rlen,
+                    ..
+                },
+            _ -> finish_dtls(bytes, ctype, ver, epoch, seq, rlen, total)
+        }
+    }
+
+    machine finish_dtls(
+        bytes: @[u8],
+        ctype: u8,
+        ver: u16,
+        epoch: u16,
+        seq: u64,
+        rlen: u16,
+        total: u64
+    ) -> DtlsRecord
+        requires total >= 13 && total <= bytes.length
+        ensures result.status == OK && result.total_length == total && result.total_length <= bytes.length
+    {
+        let clear_hs: bool8 = ctype == 22u8 && epoch == 0u16 && total >= 25;
+        let hs_type: u8 = match clear_hs {
+            true -> bytes[13],
+            false -> 0u8
+        };
+        let hs_len: u32 = match clear_hs {
+            true -> ((bytes[14] as u32) << 16u32) | ((bytes[15] as u32) << 8u32) | (bytes[16] as u32),
+            false -> 0u32
+        };
+        let hs_seq: u16 = match clear_hs {
+            true -> |be|::word(bytes, 17),
+            false -> 0u16
+        };
+        DtlsRecord {
+            status: OK,
+            content_type: ctype,
+            version: ver,
+            epoch: epoch,
+            sequence_number: seq,
+            length: rlen,
+            total_length: total,
+            has_handshake: clear_hs,
+            handshake_type: hs_type,
+            handshake_seq: hs_seq,
+            handshake_length: hs_len
+        }
+    }
+}

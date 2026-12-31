@@ -1,0 +1,204 @@
+use {omega}/language/core/collections/slice.omg;
+use media_dtls.omg as media;
+use remote_mail.omg as remote;
+use rpc_db.omg as rpc;
+
+public trait AppWireTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_grpc_postgres_mysql_smb2()
+    satisfies AppWireTests::run
+{
+    // gRPC uncompressed frame wrapping Protobuf: field 1 varint=150 (0x08 0x96 0x01), field 2 string="ok" (0x12 0x02 'o' 'k')
+    let grpc_bytes: [u8; 12] = [0, 0, 0, 0, 7, 0x08, 0x96, 0x01, 0x12, 0x02, 111, 107];
+    let gf: |rpc|::GrpcFrame = |rpc|::decode_grpc_frame(@grpc_bytes[..]);
+    check(gf.status == |rpc|::OK && !gf.compressed && gf.message_length == 7 && gf.total_length == 12);
+    let pb: |rpc|::ProtobufMessage = |rpc|::decode_protobuf_fields(@grpc_bytes[5..12]);
+    check(pb.status == |rpc|::OK && pb.field_count == 2);
+    check(pb.fields[0].field_number == 1 && pb.fields[0].wire_type == 0 && pb.fields[0].varint_value == 150);
+    check(pb.fields[1].field_number == 2 && pb.fields[1].wire_type == 2 && pb.fields[1].span.length == 2);
+    check(|rpc|::decode_grpc_frame(@grpc_bytes[..11]).status == |rpc|::SHORT);
+
+    // PostgreSQL SSLRequest + StartupMessage + Simple Query 'Q'
+    let pg_ssl: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+    let rssl: |rpc|::PostgresMessage = |rpc|::decode_postgres(@pg_ssl[..]);
+    check(rssl.status == |rpc|::OK && rssl.kind == |rpc|::PG_SSL_REQUEST && rssl.total_length == 8);
+    let pg_start: [u8; 32] = [
+        0, 0, 0, 32, 0, 3, 0, 0, 117, 115, 101, 114, 0, 97, 100, 109, 105, 110, 0, 100, 97, 116, 97, 98, 97, 115, 101, 0, 100, 98, 0, 0
+    ];
+    let rst: |rpc|::PostgresMessage = |rpc|::decode_postgres(@pg_start[..]);
+    check(rst.status == |rpc|::OK && rst.kind == |rpc|::PG_STARTUP && rst.user.length == 5 && rst.database.length == 2);
+    let pg_q: [u8; 14] = [81, 0, 0, 0, 13, 83, 69, 76, 69, 67, 84, 32, 49, 0];
+    let rq: |rpc|::PostgresMessage = |rpc|::decode_postgres(@pg_q[..]);
+    check(rq.status == |rpc|::OK && rq.kind == |rpc|::PG_TAGGED && rq.msg_type == 81 && rq.query.length == 8);
+    check(|rpc|::decode_postgres(@pg_q[..10]).status == |rpc|::SHORT);
+
+    // MySQL v10 Greeting + COM_QUERY
+    let my_greet: [u8; 16] = [12, 0, 0, 0, 10, 56, 46, 48, 46, 51, 54, 0, 0x2a, 0, 0, 0];
+    let mg: |rpc|::MysqlPacket = |rpc|::decode_mysql(@my_greet[..], true);
+    check(mg.status == |rpc|::OK && mg.kind == |rpc|::MYSQL_GREETING && mg.protocol_version == 10 && mg.connection_id == 42 && mg.server_version.length == 6);
+    let my_q: [u8; 13] = [9, 0, 0, 0, 3, 83, 69, 76, 69, 67, 84, 32, 49];
+    let mq: |rpc|::MysqlPacket = |rpc|::decode_mysql(@my_q[..], false);
+    check(mq.status == |rpc|::OK && mq.kind == |rpc|::MYSQL_COMMAND && mq.command == 3 && mq.query.length == 8);
+
+    // SMB2 with 4-byte NetBIOS prefix (command=0 NEGOTIATE, msg_id=1, session_id=0x1020)
+    mutable smb: [u8; 68];
+    smb[3] = 64;
+    smb[4] = 0xfe;
+    smb[5] = 83;
+    smb[6] = 77;
+    smb[7] = 66;
+    smb[8] = 64; // StructureSize = 64
+    smb[16] = 5; // command = CREATE (5)
+    smb[20] = 1; // flags = Response (1)
+    smb[28] = 7; // message_id = 7
+    smb[40] = 3; // tree_id = 3
+    smb[44] = 0x20;
+    smb[45] = 0x10; // session_id = 0x1020
+    let rs: |rpc|::Smb2Header = |rpc|::decode_smb2(@smb[..]);
+    check(rs.status == |rpc|::OK && rs.has_netbios && rs.command == 5 && rs.is_response && rs.message_id == 7 && rs.tree_id == 3 && rs.session_id == 0x1020);
+    check(|rpc|::decode_smb2(@smb[..60]).status == |rpc|::SHORT);
+}
+
+machine test_ssh_smtp_imap_socks5()
+    satisfies AppWireTests::run
+{
+    let banner: @[u8] = "SSH-2.0-OpenSSH_9.6\r\n";
+    let sb: |remote|::SshBanner = |remote|::decode_ssh_banner(banner);
+    check(sb.status == |remote|::OK && sb.proto_version.length == 3 && sb.software_version.length == 11 && sb.line_length == 21);
+
+    // SSH_MSG_KEXINIT inside SSH binary packet
+    mutable kex: [u8; 80];
+    // packet_length = 76, padding_length = 5, payload_len = 70
+    kex[3] = 76;
+    kex[4] = 5;
+    kex[5] = 20; // SSH_MSG_KEXINIT
+    // 16-byte cookie at [6..22], then 10 name-lists starting at index 22 (payload offset 17)
+    // kex_alg = "c25519" (len 6)
+    kex[25] = 6;
+    kex[26] = 99;
+    kex[27] = 50;
+    kex[28] = 53;
+    kex[29] = 53;
+    kex[30] = 49;
+    kex[31] = 57;
+    // host_key = "ed25519" (len 7)
+    kex[35] = 7;
+    kex[36] = 101;
+    kex[37] = 100;
+    kex[38] = 50;
+    kex[39] = 53;
+    kex[40] = 53;
+    kex[41] = 49;
+    kex[42] = 57;
+    // remaining 8 name-lists: 8 * 4 = 32 bytes (indices 43..75 -> 43+32=75? Wait: 43 + 32 = 75, no room for 5B tail in 75; adjust len=88)
+    mutable kex2: [u8; 88];
+    kex2[3] = 84;
+    kex2[4] = 4;
+    kex2[5] = 20;
+    kex2[25] = 6;
+    kex2[26] = 99;
+    kex2[27] = 50;
+    kex2[28] = 53;
+    kex2[29] = 53;
+    kex2[30] = 49;
+    kex2[31] = 57;
+    kex2[35] = 7;
+    kex2[36] = 101;
+    kex2[37] = 100;
+    kex2[38] = 50;
+    kex2[39] = 53;
+    kex2[40] = 53;
+    kex2[41] = 49;
+    kex2[42] = 57;
+    // 8 empty namelists at 43..75 (32 bytes), then first_kex_follows + 4 reserved at 75..80, 4B pad at 80..84? Wait total=88 so payload=84-1-4=79 (indices 5..84)
+    let sp: |remote|::SshPacket = |remote|::decode_ssh_packet(@kex2[..]);
+    check(sp.status == |remote|::OK && sp.msg_type == 20 && sp.payload_length == 79);
+    let ki: |remote|::SshKexInit = |remote|::decode_ssh_kexinit(@kex2[5..84]);
+    check(ki.status == |remote|::OK && ki.kex_algorithms.length == 6 && ki.host_key_algorithms.length == 7);
+
+    // SMTP
+    let sm1: |remote|::SmtpLine = |remote|::decode_smtp("220 mail.test ESMTP\r\n");
+    check(sm1.status == |remote|::OK && sm1.is_reply && sm1.reply_code == 220 && sm1.arg.length == 15);
+    let sm2: |remote|::SmtpLine = |remote|::decode_smtp("EHLO client.test\r\n");
+    check(sm2.status == |remote|::OK && !sm2.is_reply && sm2.verb.length == 4 && sm2.arg.length == 11);
+
+    // IMAP
+    let im1: |remote|::ImapLine = |remote|::decode_imap("* OK IMAP4rev2 ready\r\n");
+    check(im1.status == |remote|::OK && im1.is_untagged && im1.verb.length == 2);
+    let im2: |remote|::ImapLine = |remote|::decode_imap("A001 LOGIN alice secret\r\n");
+    check(im2.status == |remote|::OK && !im2.is_untagged && im2.tag.length == 4 && im2.verb.length == 5);
+
+    // SOCKS5 greeting + domain connect request
+    let s5g: [u8; 4] = [5, 2, 0, 2];
+    let rg: |remote|::Socks5Message = |remote|::decode_socks5(@s5g[..], false);
+    check(rg.status == |remote|::OK && rg.kind == |remote|::SOCKS5_GREETING && rg.method_count == 2);
+    let s5r: [u8; 19] = [
+        5, 1, 0, 3, 12, 101, 120, 97, 109, 112, 108, 101, 46, 116, 101, 115, 116, 0x01, 0xbb
+    ];
+    let rr: |remote|::Socks5Message = |remote|::decode_socks5(@s5r[..], true);
+    check(rr.status == |remote|::OK && rr.kind == |remote|::SOCKS5_REQUEST_OR_REPLY && rr.cmd_or_rep == 1 && rr.atyp == 3 && rr.address.length == 12
+        && rr.port == 443);
+}
+
+machine test_rtp_rtcp_sip_dtls()
+    satisfies AppWireTests::run
+{
+    // RTP v2, marker=1, pt=96, seq=1234, ts=90000, ssrc=0x11223344, 4-byte payload
+    let rtp_b: [u8; 16] = [
+        0x80, 0xe0, 0x04, 0xd2, 0, 1, 0x5f, 0x90, 0x11, 0x22, 0x33, 0x44, 1, 2, 3, 4
+    ];
+    let rtp: |media|::RtpHeader = |media|::decode_rtp(@rtp_b[..]);
+    check(rtp.status == |media|::OK && rtp.version == 2 && rtp.marker && rtp.payload_type == 96 && rtp.sequence == 1234 && rtp.timestamp == 90000
+        && rtp.ssrc == 0x11223344 && rtp.payload_length == 4);
+    check(|media|::decode_rtp(@rtp_b[..11]).status == |media|::SHORT);
+
+    // RTCP SR (pt=200, len_words=6 => 28 bytes)
+    mutable rtcp_b: [u8; 28];
+    rtcp_b[0] = 0x80;
+    rtcp_b[1] = 200;
+    rtcp_b[3] = 6;
+    rtcp_b[4] = 0xaa;
+    rtcp_b[5] = 0xbb;
+    rtcp_b[6] = 0xcc;
+    rtcp_b[7] = 0xdd;
+    let rtcp: |media|::RtcpHeader = |media|::decode_rtcp(@rtcp_b[..]);
+    check(rtcp.status == |media|::OK && rtcp.packet_type == 200 && rtcp.byte_length == 28 && rtcp.has_ssrc && rtcp.ssrc == 0xaabbccdd);
+
+    // SIP INVITE + 200 OK
+    let sip_req: @[u8] = "INVITE sip:bob@example.test SIP/2.0\r\nCall-ID: abc-123\r\nCSeq: 1 INVITE\r\n\r\n";
+    let sr: |media|::SipMessage = |media|::decode_sip(sip_req);
+    check(sr.status == |media|::OK && !sr.is_response && sr.method.length == 6 && sr.call_id.length == 7 && sr.cseq.length == 8);
+    let sip_resp: @[u8] = "SIP/2.0 200 OK\r\nCall-ID: abc-123\r\nCSeq: 1 INVITE\r\n\r\n";
+    let sp: |media|::SipMessage = |media|::decode_sip(sip_resp);
+    check(sp.status == |media|::OK && sp.is_response && sp.status_code == 200 && sp.call_id.length == 7);
+
+    // DTLS 1.2 (0xfefd) Handshake ClientHello (type=1, epoch=0, seq=1)
+    let dtls_b: [u8; 27] = [
+        22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 1, 0, 14, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0xfe, 0xfd
+    ];
+    let dt: |media|::DtlsRecord = |media|::decode_dtls(@dtls_b[..]);
+    check(dt.status == |media|::OK && dt.content_type == 22 && dt.version == 0xfefd && dt.epoch == 0 && dt.sequence_number == 1 && dt.has_handshake
+        && dt.handshake_type == 1);
+    check(|media|::decode_dtls(@dtls_b[..12]).status == |media|::SHORT);
+    check(|slice|::bytes_equal(@sip_req[0..6], "INVITE"));
+}

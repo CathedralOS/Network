@@ -1,0 +1,754 @@
+// Pure, verified RPC, database, and file-sharing L7 wire codecs:
+//   - gRPC Length-Prefixed Message + Protobuf wire-format field scanner
+//   - PostgreSQL v3 (SSLRequest, StartupMessage, frontend/backend tagged messages)
+//   - MySQL wire protocol (v10 server greeting, COM_* commands, OK/ERR/EOF)
+//   - SMB2 / SMB3 64-byte header (with optional 4-byte NetBIOS session framing)
+// Zero host I/O (reaches none). All spans are proved within input bounds.
+use {network_internet}/bytes.omg as be;
+
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+public const LIMIT: u8 = 4;
+
+public const MAX_PB_FIELDS: u64 = 32;
+
+public const PG_STARTUP: u8 = 1;
+public const PG_SSL_REQUEST: u8 = 2;
+public const PG_TAGGED: u8 = 3;
+
+public const MYSQL_GREETING: u8 = 1;
+public const MYSQL_COMMAND: u8 = 2;
+public const MYSQL_OK: u8 = 3;
+public const MYSQL_ERR: u8 = 4;
+public const MYSQL_EOF: u8 = 5;
+
+public data Span [copy] {
+    # 1 offset: u64;
+    # 2 length: u64;
+}
+
+public data GrpcFrame [copy] {
+    # 1 status: u8;
+    # 2 compressed: bool8;
+    # 3 message_length: u32;
+    # 4 payload_offset: u64;
+    # 5 total_length: u64;
+}
+
+public data ProtobufField [copy] {
+    # 1 field_number: u32;
+    # 2 wire_type: u8; // 0=varint, 1=fixed64, 2=bytes, 5=fixed32
+    # 3 varint_value: u64;
+    # 4 span: Span;
+}
+
+public data ProtobufMessage {
+    # 1 status: u8;
+    # 2 field_count: u64;
+    # 3 fields: [ProtobufField; 32];
+}
+
+public data PostgresMessage [copy] {
+    # 1 status: u8;
+    # 2 kind: u8; // PG_STARTUP, PG_SSL_REQUEST, PG_TAGGED
+    # 3 msg_type: u8; // ASCII tag for PG_TAGGED ('Q', 'R', 'Z', 'T', 'D', 'C', 'E', ...)
+    # 4 total_length: u64;
+    # 5 protocol_version: u32;
+    # 6 auth_code: u32;
+    # 7 tx_status: u8;
+    # 8 query: Span;
+    # 9 user: Span;
+    # 10 database: Span;
+}
+
+public data MysqlPacket [copy] {
+    # 1 status: u8;
+    # 2 kind: u8;
+    # 3 payload_length: u32;
+    # 4 sequence_id: u8;
+    # 5 total_length: u64;
+    # 6 protocol_version: u8;
+    # 7 command: u8;
+    # 8 error_code: u16;
+    # 9 connection_id: u32;
+    # 10 server_version: Span;
+    # 11 query: Span;
+}
+
+public data Smb2Header [copy] {
+    # 1 status: u8;
+    # 2 has_netbios: bool8;
+    # 3 netbios_length: u32;
+    # 4 header_offset: u64;
+    # 5 credit_charge: u16;
+    # 6 nt_status: u32;
+    # 7 command: u16;
+    # 8 credits: u16;
+    # 9 flags: u32;
+    # 10 is_response: bool8;
+    # 11 next_command: u32;
+    # 12 message_id: u64;
+    # 13 tree_id: u32;
+    # 14 session_id: u64;
+}
+
+machine le16(
+    bytes: @[u8],
+    offset: u64
+) -> u16
+    requires offset <= bytes.length && bytes.length - offset >= 2
+{
+    (bytes[offset] as u16) | ((bytes[offset + 1] as u16) << 8u16)
+}
+
+machine le32(
+    bytes: @[u8],
+    offset: u64
+) -> u32
+    requires offset <= bytes.length && bytes.length - offset >= 4
+{
+    (bytes[offset] as u32) | ((bytes[offset + 1] as u32) << 8u32) | ((bytes[offset + 2] as u32) << 16u32) | ((bytes[offset + 3] as u32) << 24u32)
+}
+
+machine le64(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= bytes.length && bytes.length - offset >= 8
+{
+    let lo: u64 = le32(bytes, offset) as u64;
+    let hi: u64 = le32(bytes, offset + 4) as u64;
+    lo | (hi << 32u64)
+}
+
+// Decode 5-byte gRPC Length-Prefixed-Message frame.
+public machine decode_grpc_frame(
+    bytes: @[u8]
+) -> GrpcFrame
+    ensures result.status != OK || (result.payload_offset == 5 && result.total_length >= 5 && result.total_length <= bytes.length)
+    reaches none
+{
+    transition bytes.length < 5 {
+        true -> GrpcFrame { status: SHORT, .. },
+        false -> parse_grpc(bytes)
+    }
+
+    machine parse_grpc(
+        bytes: @[u8]
+    ) -> GrpcFrame
+        requires bytes.length >= 5
+        ensures result.status != OK || (result.payload_offset == 5 && result.total_length >= 5 && result.total_length <= bytes.length)
+    {
+        let flag: u8 = bytes[0];
+        let mlen: u32 = |be|::dword(bytes, 1);
+        let mlen_u64: u64 = mlen as u64;
+        let total: u64 = 5 + mlen_u64;
+        transition {
+            flag > 1u8 -> GrpcFrame { status: INVALID, message_length: mlen, .. },
+            total > bytes.length -> GrpcFrame {
+                    status: SHORT,
+                    compressed: flag == 1u8,
+                    message_length: mlen,
+                    ..
+                },
+            _ -> GrpcFrame {
+                    status: OK,
+                    compressed: flag == 1u8,
+                    message_length: mlen,
+                    payload_offset: 5,
+                    total_length: total
+                }
+        }
+    }
+}
+
+data VarintRead [copy] {
+    ok: bool8;
+    value: u64;
+    next_pos: u64;
+}
+
+machine read_varint(
+    bytes: @[u8],
+    pos: u64
+) -> VarintRead
+    requires pos <= bytes.length
+    ensures !result.ok || (result.next_pos > pos && result.next_pos <= bytes.length)
+{
+    step_varint(bytes, pos, pos, 0u64, 0u64)
+
+    machine step_varint(
+        bytes: @[u8],
+        start: u64,
+        cur: u64,
+        acc: u64,
+        shift: u64
+    ) -> VarintRead
+        requires start <= cur && cur <= bytes.length && shift <= 63
+        ensures !result.ok || (result.next_pos > start && result.next_pos <= bytes.length)
+        terminates by 64u64 -| shift
+    {
+        transition {
+            cur >= bytes.length -> VarintRead { .. },
+            _ -> consume_byte(bytes, start, cur, acc, shift)
+        }
+    }
+
+    machine consume_byte(
+        bytes: @[u8],
+        start: u64,
+        cur: u64,
+        acc: u64,
+        shift: u64
+    ) -> VarintRead
+        requires start <= cur && cur < bytes.length && shift <= 63
+        ensures !result.ok || (result.next_pos > start && result.next_pos <= bytes.length)
+        terminates by 64u64 -| shift
+    {
+        let byte: u8 = bytes[cur];
+        let low: u64 = (byte & 0x7fu8) as u64;
+        let cont: bool8 = (byte & 0x80u8) != 0u8;
+        let next_acc: u64 = acc | (low <<% shift);
+        let next_cur: u64 = cur + 1;
+        transition {
+            !cont -> VarintRead { ok: true, value: next_acc, next_pos: next_cur },
+            shift >= 56 -> VarintRead { .. },
+            _ -> step_varint(bytes, start, next_cur, next_acc, shift + 7)
+        }
+    }
+}
+
+// Decode Protobuf wire-format fields (varint=0, fixed64=1, length-delimited=2, fixed32=5).
+public machine decode_protobuf_fields(
+    bytes: @[u8]
+) -> ProtobufMessage
+    ensures result.status != OK || result.field_count <= MAX_PB_FIELDS
+    reaches none
+{
+    mutable out: ProtobufMessage;
+    let status: u8 = walk_pb(bytes, 0, @mutable out, 0);
+    out.status = status;
+    move out
+
+    machine walk_pb(
+        bytes: @[u8],
+        pos: u64,
+        out: @mutable ProtobufMessage,
+        idx: u64
+    ) -> u8
+        requires pos <= bytes.length && idx <= MAX_PB_FIELDS
+        ensures result != OK || out.field_count <= MAX_PB_FIELDS
+        terminates by MAX_PB_FIELDS -| idx
+    {
+        transition {
+            pos == bytes.length -> finish_pb(out, idx),
+            idx >= MAX_PB_FIELDS -> LIMIT,
+            _ -> step_pb(bytes, pos, out, idx)
+        }
+    }
+
+    machine finish_pb(
+        out: @mutable ProtobufMessage,
+        count: u64
+    ) -> u8
+        requires count <= MAX_PB_FIELDS
+        ensures result == OK && out.field_count <= MAX_PB_FIELDS
+    {
+        out.field_count = count;
+        OK
+    }
+
+    machine step_pb(
+        bytes: @[u8],
+        pos: u64,
+        out: @mutable ProtobufMessage,
+        idx: u64
+    ) -> u8
+        requires pos < bytes.length && idx < MAX_PB_FIELDS
+        ensures result != OK || out.field_count <= MAX_PB_FIELDS
+        terminates by MAX_PB_FIELDS -| idx
+    {
+        let tag_v: VarintRead = read_varint(bytes, pos);
+        let wire_type: u8 = (tag_v.value & 7u64) as u8;
+        let field_num_u64: u64 = tag_v.value >> 3u64;
+        let tag_ok: bool8 = tag_v.ok && tag_v.next_pos <= bytes.length && field_num_u64 >= 1 && field_num_u64 <= 0x1fffffff;
+        transition !tag_ok || tag_v.next_pos > bytes.length {
+            true -> INVALID,
+            false -> decode_pb_val(bytes, tag_v.next_pos, field_num_u64 as u32, wire_type, out, idx)
+        }
+    }
+
+    machine decode_pb_val(
+        bytes: @[u8],
+        vpos: u64,
+        field_num: u32,
+        wire_type: u8,
+        out: @mutable ProtobufMessage,
+        idx: u64
+    ) -> u8
+        requires vpos <= bytes.length && idx < MAX_PB_FIELDS
+        ensures result != OK || out.field_count <= MAX_PB_FIELDS
+        terminates by MAX_PB_FIELDS -| idx
+    {
+        let rem: u64 = bytes.length - vpos;
+        let vr: VarintRead = match wire_type == 0u8 || wire_type == 2u8 {
+            true -> read_varint(bytes, vpos),
+            false -> VarintRead { .. }
+        };
+        let next_pos: u64 = match {
+            wire_type == 0u8 && vr.ok -> vr.next_pos,
+            wire_type == 1u8 && rem >= 8 -> vpos + 8,
+            wire_type == 2u8 && vr.ok && vr.value <= bytes.length - vr.next_pos -> vr.next_pos + vr.value,
+            wire_type == 5u8 && rem >= 4 -> vpos + 4,
+            _ -> bytes.length +| 1
+        };
+        let ok: bool8 = match {
+            wire_type == 0u8 -> vr.ok,
+            wire_type == 1u8 -> rem >= 8,
+            wire_type == 2u8 -> vr.ok && vr.value <= bytes.length - vr.next_pos,
+            wire_type == 5u8 -> rem >= 4,
+            _ -> false
+        };
+        match ok {
+            true -> {
+                let sp: Span = match {
+                    wire_type == 1u8 -> Span { offset: vpos, length: 8 },
+                    wire_type == 2u8 -> Span { offset: vr.next_pos, length: vr.value },
+                    wire_type == 5u8 -> Span { offset: vpos, length: 4 },
+                    _ -> Span { .. }
+                };
+                let vv: u64 = match wire_type == 0u8 {
+                    true -> vr.value,
+                    false -> 0u64
+                };
+                out.fields[idx] = ProtobufField {
+                    field_number: field_num,
+                    wire_type: wire_type,
+                    varint_value: vv,
+                    span: sp
+                };
+            },
+            false -> {}
+        };
+        transition !ok || next_pos > bytes.length {
+            true -> INVALID,
+            false -> walk_pb(bytes, next_pos, out, idx + 1)
+        }
+    }
+}
+
+machine find_nul(
+    bytes: @[u8],
+    pos: u64,
+    limit: u64
+) -> u64
+    requires pos <= limit && limit <= bytes.length
+    ensures result >= pos && result <= limit
+    terminates by limit - pos
+{
+    transition {
+        pos == limit -> limit,
+        bytes[pos] == 0u8 -> pos,
+        _ -> find_nul(bytes, pos + 1, limit)
+    }
+}
+
+// Decode PostgreSQL wire protocol v3 message (SSLRequest, StartupMessage, or tagged message).
+public machine decode_postgres(
+    bytes: @[u8]
+) -> PostgresMessage
+    ensures result.status != OK || (result.total_length >= 5 && result.total_length <= bytes.length)
+    reaches none
+{
+    transition bytes.length < 5 {
+        true -> PostgresMessage { status: SHORT, .. },
+        false -> classify_pg(bytes)
+    }
+
+    machine classify_pg(
+        bytes: @[u8]
+    ) -> PostgresMessage
+        requires bytes.length >= 5
+        ensures result.status != OK || (result.total_length >= 5 && result.total_length <= bytes.length)
+    {
+        let first_len: u32 = |be|::dword(bytes, 0);
+        let first_u64: u64 = first_len as u64;
+        // Untagged startup/SSLRequest messages start with 4-byte length >= 8 and first byte == 0 (lengths < 16 MiB).
+        let is_untagged: bool8 = bytes[0] == 0u8 && first_u64 >= 8;
+        transition is_untagged {
+            true -> parse_startup(bytes, first_u64),
+            false -> parse_tagged(bytes)
+        }
+    }
+
+    machine parse_startup(
+        bytes: @[u8],
+        decl_len: u64
+    ) -> PostgresMessage
+        requires bytes.length >= 5 && decl_len >= 8
+        ensures result.status != OK || (result.total_length >= 5 && result.total_length <= bytes.length)
+    {
+        transition {
+            decl_len > 65536 -> PostgresMessage { status: INVALID, .. },
+            decl_len > bytes.length -> PostgresMessage { status: SHORT, .. },
+            _ -> read_startup(bytes, decl_len)
+        }
+    }
+
+    machine read_startup(
+        bytes: @[u8],
+        decl_len: u64
+    ) -> PostgresMessage
+        requires decl_len >= 8 && decl_len <= bytes.length
+        ensures result.status != OK || (result.total_length >= 5 && result.total_length <= bytes.length)
+    {
+        let code: u32 = |be|::dword(bytes, 4);
+        transition {
+            code == 80877103u32 && decl_len == 8 -> PostgresMessage {
+                    status: OK,
+                    kind: PG_SSL_REQUEST,
+                    total_length: 8,
+                    protocol_version: code,
+                    ..
+                },
+            code == 0x00030000u32 -> parse_startup_kv(bytes, decl_len, code),
+            _ -> PostgresMessage { status: INVALID, protocol_version: code, .. }
+        }
+    }
+
+    machine parse_startup_kv(
+        bytes: @[u8],
+        decl_len: u64,
+        proto: u32
+    ) -> PostgresMessage
+        requires decl_len >= 8 && decl_len <= bytes.length
+        ensures result.status == OK && result.total_length == decl_len && result.total_length <= bytes.length
+    {
+        mutable msg: PostgresMessage = PostgresMessage {
+            status: OK,
+            kind: PG_STARTUP,
+            total_length: decl_len,
+            protocol_version: proto,
+            ..
+        };
+        walk_pg_kv(bytes, 8, decl_len, @mutable msg, 16);
+        msg
+    }
+
+    machine walk_pg_kv(
+        bytes: @[u8],
+        pos: u64,
+        limit: u64,
+        msg: @mutable PostgresMessage,
+        budget: u64
+    )
+        requires pos <= limit && limit <= bytes.length
+        terminates by budget
+    {
+        let done: bool8 = budget == 0 || pos >= limit || bytes[pos] == 0u8;
+        transition done {
+            true -> {},
+            false -> step_pg_kv(bytes, pos, limit, msg, budget)
+        }
+    }
+
+    machine step_pg_kv(
+        bytes: @[u8],
+        pos: u64,
+        limit: u64,
+        msg: @mutable PostgresMessage,
+        budget: u64
+    )
+        requires budget > 0 && pos < limit && limit <= bytes.length
+        terminates by budget
+    {
+        let key_end: u64 = find_nul(bytes, pos, limit);
+        let val_start: u64 = match key_end < limit {
+            true -> key_end + 1,
+            false -> limit
+        };
+        let val_end: u64 = find_nul(bytes, val_start, limit);
+        let klen: u64 = key_end - pos;
+        let vlen: u64 = val_end - val_start;
+        let has4: bool8 = bytes.length - pos >= 4;
+        let is_user: bool8 = match klen == 4 && has4 {
+            true -> match_pg4(bytes, pos, 117u8, 115u8, 101u8, 114u8),
+            false -> false
+        };
+        let is_db: bool8 = match klen == 8 && has4 {
+            true -> match_pg4(bytes, pos, 100u8, 97u8, 116u8, 97u8),
+            false -> false
+        };
+        match {
+            is_user && msg.user.length == 0 -> {
+                msg.user = Span { offset: val_start, length: vlen };
+            },
+            is_db && msg.database.length == 0 -> {
+                msg.database = Span { offset: val_start, length: vlen };
+            },
+            _ -> {}
+        };
+        let next_pos: u64 = match val_end < limit {
+            true -> val_end + 1,
+            false -> limit
+        };
+        walk_pg_kv(bytes, next_pos, limit, msg, budget - 1)
+    }
+
+    machine match_pg4(
+        bytes: @[u8],
+        offset: u64,
+        b0: u8,
+        b1: u8,
+        b2: u8,
+        b3: u8
+    ) -> bool8
+        requires offset <= bytes.length && bytes.length - offset >= 4
+    {
+        bytes[offset] == b0 && bytes[offset + 1] == b1 && bytes[offset + 2] == b2 && bytes[offset + 3] == b3
+    }
+
+    machine parse_tagged(
+        bytes: @[u8]
+    ) -> PostgresMessage
+        requires bytes.length >= 5
+        ensures result.status != OK || (result.total_length >= 5 && result.total_length <= bytes.length)
+    {
+        let tag: u8 = bytes[0];
+        let body_len: u32 = |be|::dword(bytes, 1);
+        let body_u64: u64 = body_len as u64;
+        let total: u64 = 1 + body_u64;
+        transition {
+            body_u64 < 4 || body_u64 > 1048576 -> PostgresMessage { status: INVALID, msg_type: tag, .. },
+            total > bytes.length -> PostgresMessage { status: SHORT, msg_type: tag, .. },
+            _ -> read_tagged_body(bytes, tag, total)
+        }
+    }
+
+    machine read_tagged_body(
+        bytes: @[u8],
+        tag: u8,
+        total: u64
+    ) -> PostgresMessage
+        requires total >= 5 && total <= bytes.length
+        ensures result.status == OK && result.total_length == total && result.total_length <= bytes.length
+    {
+        let qend: u64 = match tag == 81u8 { // 'Q' Simple Query
+            true -> find_nul(bytes, 5, total),
+            false -> 5
+        };
+        let query_span: Span = match tag == 81u8 && qend > 5 {
+            true -> Span { offset: 5, length: qend - 5 },
+            false -> Span { .. }
+        };
+        let auth: u32 = match tag == 82u8 && total >= 9 { // 'R' Authentication
+            true -> |be|::dword(bytes, 5),
+            false -> 0u32
+        };
+        let tx: u8 = match tag == 90u8 && total >= 6 { // 'Z' ReadyForQuery
+            true -> bytes[5],
+            false -> 0u8
+        };
+        PostgresMessage {
+            status: OK,
+            kind: PG_TAGGED,
+            msg_type: tag,
+            total_length: total,
+            auth_code: auth,
+            tx_status: tx,
+            query: query_span,
+            ..
+        }
+    }
+}
+
+// Decode MySQL wire packet (4-byte header: 3-byte LE length + 1-byte seq_id).
+// Set is_server_greeting=true when dissecting the first server->client packet (seq 0).
+public machine decode_mysql(
+    bytes: @[u8],
+    is_server_greeting: bool8
+) -> MysqlPacket
+    ensures result.status != OK || (result.total_length >= 5 && result.total_length <= bytes.length)
+    reaches none
+{
+    transition bytes.length < 4 {
+        true -> MysqlPacket { status: SHORT, .. },
+        false -> parse_mysql(bytes, is_server_greeting)
+    }
+
+    machine parse_mysql(
+        bytes: @[u8],
+        is_server_greeting: bool8
+    ) -> MysqlPacket
+        requires bytes.length >= 4
+        ensures result.status != OK || (result.total_length >= 5 && result.total_length <= bytes.length)
+    {
+        let plen: u32 = (bytes[0] as u32) | ((bytes[1] as u32) << 8u32) | ((bytes[2] as u32) << 16u32);
+        let seq: u8 = bytes[3];
+        let plen_u64: u64 = plen as u64;
+        let total: u64 = 4 + plen_u64;
+        transition {
+            total < 5 -> MysqlPacket { status: INVALID, sequence_id: seq, .. },
+            total > bytes.length -> MysqlPacket { status: SHORT, payload_length: plen, sequence_id: seq, .. },
+            _ -> classify_mysql(bytes, plen, seq, total, is_server_greeting)
+        }
+    }
+
+    machine classify_mysql(
+        bytes: @[u8],
+        plen: u32,
+        seq: u8,
+        total: u64,
+        is_server_greeting: bool8
+    ) -> MysqlPacket
+        requires total >= 5 && total <= bytes.length
+        ensures result.status != OK || (result.total_length == total && result.total_length <= bytes.length)
+    {
+        let b0: u8 = bytes[4];
+        let err_code: u16 = match b0 == 0xffu8 && total >= 7 {
+            true -> le16(bytes, 5),
+            false -> 0u16
+        };
+        let qspan: Span = match b0 == 3u8 || b0 == 2u8 {
+            true -> Span { offset: 5, length: total - 5 },
+            false -> Span { .. }
+        };
+        transition {
+            is_server_greeting && seq == 0u8 && b0 == 10u8 -> parse_greeting(bytes, plen, seq, total),
+            b0 == 0x00u8 && !is_server_greeting -> MysqlPacket {
+                    status: OK,
+                    kind: MYSQL_OK,
+                    payload_length: plen,
+                    sequence_id: seq,
+                    total_length: total,
+                    ..
+                },
+            b0 == 0xffu8 && total >= 7 ->
+                MysqlPacket {
+                    status: OK,
+                    kind: MYSQL_ERR,
+                    payload_length: plen,
+                    sequence_id: seq,
+                    total_length: total,
+                    error_code: err_code,
+                    ..
+                },
+            b0 == 0xfeu8 && total <= 13 -> MysqlPacket {
+                    status: OK,
+                    kind: MYSQL_EOF,
+                    payload_length: plen,
+                    sequence_id: seq,
+                    total_length: total,
+                    ..
+                },
+            _ -> MysqlPacket {
+                    status: OK,
+                    kind: MYSQL_COMMAND,
+                    payload_length: plen,
+                    sequence_id: seq,
+                    total_length: total,
+                    command: b0,
+                    query: qspan,
+                    ..
+                }
+        }
+    }
+
+    machine parse_greeting(
+        bytes: @[u8],
+        plen: u32,
+        seq: u8,
+        total: u64
+    ) -> MysqlPacket
+        requires total >= 5 && total <= bytes.length
+        ensures result.status != OK || (result.total_length == total && result.total_length <= bytes.length)
+    {
+        let ver_end: u64 = find_nul(bytes, 5, total);
+        let has_cid: bool8 = ver_end < total && total - ver_end >= 5;
+        let cid: u32 = match has_cid {
+            true -> le32(bytes, ver_end + 1),
+            false -> 0u32
+        };
+        transition !has_cid {
+            true -> MysqlPacket { status: INVALID, payload_length: plen, sequence_id: seq, .. },
+            false ->
+                MysqlPacket {
+                    status: OK,
+                    kind: MYSQL_GREETING,
+                    payload_length: plen,
+                    sequence_id: seq,
+                    total_length: total,
+                    protocol_version: 10u8,
+                    connection_id: cid,
+                    server_version: Span { offset: 5, length: ver_end - 5 },
+                    ..
+                }
+        }
+    }
+}
+
+// Decode SMB2 / SMB3 64-byte header (optionally preceded by 4-byte NetBIOS Session framing).
+public machine decode_smb2(
+    bytes: @[u8]
+) -> Smb2Header
+    ensures result.status != OK || (result.header_offset <= bytes.length && bytes.length - result.header_offset >= 64)
+    reaches none
+{
+    let has_nb: bool8 = bytes.length >= 68 && bytes[0] == 0u8 && bytes[4] == 0xfeu8 && bytes[5] == 83u8 && bytes[6] == 77u8 && bytes[7] == 66u8;
+    let base: u64 = match has_nb {
+        true -> 4,
+        false -> 0
+    };
+    let nb_len: u32 = match has_nb {
+        true -> ((bytes[1] as u32) << 16u32) | ((bytes[2] as u32) << 8u32) | (bytes[3] as u32),
+        false -> 0u32
+    };
+    let have_hdr: bool8 = base <= bytes.length && bytes.length - base >= 64;
+    transition !have_hdr {
+        true -> Smb2Header { status: SHORT, .. },
+        false -> parse_smb2(bytes, has_nb, nb_len, base)
+    }
+
+    machine parse_smb2(
+        bytes: @[u8],
+        has_nb: bool8,
+        nb_len: u32,
+        base: u64
+    ) -> Smb2Header
+        requires base <= bytes.length && bytes.length - base >= 64
+        ensures result.status != OK || (result.header_offset == base && bytes.length - result.header_offset >= 64)
+    {
+        let magic_ok: bool8 = bytes[base] == 0xfeu8 && bytes[base + 1] == 83u8 && bytes[base + 2] == 77u8 && bytes[base + 3] == 66u8;
+        let struct_size: u16 = le16(bytes, base + 4);
+        let credit_charge: u16 = le16(bytes, base + 6);
+        let nt_status: u32 = le32(bytes, base + 8);
+        let cmd: u16 = le16(bytes, base + 12);
+        let credits: u16 = le16(bytes, base + 14);
+        let flags: u32 = le32(bytes, base + 16);
+        let next_cmd: u32 = le32(bytes, base + 20);
+        let msg_id: u64 = le64(bytes, base + 24);
+        let tree_id: u32 = le32(bytes, base + 36);
+        let sess_id: u64 = le64(bytes, base + 40);
+        transition !magic_ok || struct_size != 64u16 {
+            true -> Smb2Header { status: INVALID, .. },
+            false ->
+                Smb2Header {
+                    status: OK,
+                    has_netbios: has_nb,
+                    netbios_length: nb_len,
+                    header_offset: base,
+                    credit_charge: credit_charge,
+                    nt_status: nt_status,
+                    command: cmd,
+                    credits: credits,
+                    flags: flags,
+                    is_response: (flags & 1u32) != 0u32,
+                    next_command: next_cmd,
+                    message_id: msg_id,
+                    tree_id: tree_id,
+                    session_id: sess_id
+                }
+        }
+    }
+}
