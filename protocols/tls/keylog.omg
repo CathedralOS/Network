@@ -1,0 +1,694 @@
+// NSS SSLKEYLOGFILE parser, bounded lookup table, and formatter for TLS 1.2/1.3
+// and QUIC decryption secrets. Pure wire/text codec: callers supply keylog bytes
+// explicitly; this module never reads environment variables or files.
+use {omega}/language/core/collections/slice.omg;
+
+public const MAX_ENTRIES: u64 = 64;
+public const MAX_SECRET_BYTES: u64 = 64;
+public const MAX_LINE_BYTES: u64 = 512;
+public const CLIENT_RANDOM_BYTES: u64 = 32;
+
+public data Label [copy] {
+    # 1 case Unknown;
+    # 2 case ClientRandom;
+    # 3 case ClientEarlyTrafficSecret;
+    # 4 case ClientHandshakeTrafficSecret;
+    # 5 case ServerHandshakeTrafficSecret;
+    # 6 case ClientTrafficSecret0;
+    # 7 case ServerTrafficSecret0;
+    # 8 case ExporterSecret;
+    # 9 case EarlyExporterSecret;
+    # 10 case Other;
+}
+
+public data Status [copy] {
+    # 1 case Ok;
+    # 2 case Empty;
+    # 3 case Invalid;
+    # 4 case Limit;
+    # 5 case End;
+}
+
+public data Entry [copy] {
+    # 1 label: Label;
+    # 2 client_random: [u8; 32];
+    # 3 secret: [u8; 64];
+    # 4 secret_length: u64;
+}
+
+public data LineResult [copy] {
+    # 1 status: Status;
+    # 2 consumed: u64;
+    # 3 entry: Entry;
+}
+
+public data Lookup [copy] {
+    # 1 found: bool8;
+    # 2 entry_index: u64;
+    # 3 secret_length: u64;
+}
+
+public data Table {
+    # 1 entries: [Entry; 64];
+    # 2 count: u64;
+    # 3 skipped_comments: u64;
+    # 4 unknown_labels: u64;
+    # 5 invalid_lines: u64;
+    # 6 truncated: bool8;
+}
+
+machine hex_nibble(
+    byte_value: u8
+) -> u64
+    ensures result <= 16
+    reaches none
+{
+    transition {
+        byte_value >= 48 && byte_value <= 57 -> (byte_value - 48) as u64,
+        byte_value >= 97 && byte_value <= 102 -> (byte_value - 87) as u64,
+        byte_value >= 65 && byte_value <= 70 -> (byte_value - 55) as u64,
+        _ -> 16
+    }
+}
+
+machine find_line_end(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= bytes.length
+    ensures result >= offset && result <= bytes.length
+    terminates by bytes.length - offset
+    reaches none
+{
+    transition {
+        offset == bytes.length -> offset,
+        bytes[offset] == 10 -> offset,
+        _ -> find_line_end(bytes, offset + 1)
+    }
+}
+
+machine skip_spaces(
+    bytes: @[u8],
+    offset: u64,
+    limit: u64
+) -> u64
+    requires offset <= limit && limit <= bytes.length
+    ensures result >= offset && result <= limit
+    terminates by limit - offset
+    reaches none
+{
+    transition {
+        offset == limit -> offset,
+        bytes[offset] != 32 && bytes[offset] != 9 -> offset,
+        _ -> skip_spaces(bytes, offset + 1, limit)
+    }
+}
+
+machine find_space(
+    bytes: @[u8],
+    offset: u64,
+    limit: u64
+) -> u64
+    requires offset <= limit && limit <= bytes.length
+    ensures result >= offset && result <= limit
+    terminates by limit - offset
+    reaches none
+{
+    transition {
+        offset == limit -> offset,
+        bytes[offset] == 32 || bytes[offset] == 9 -> offset,
+        _ -> find_space(bytes, offset + 1, limit)
+    }
+}
+
+machine classify_label(
+    token: @[u8]
+) -> Label
+    reaches none
+{
+    let is_client_random: bool8 = |slice|::bytes_equal(token, "CLIENT_RANDOM");
+    let is_client_early: bool8 = |slice|::bytes_equal(token, "CLIENT_EARLY_TRAFFIC_SECRET");
+    let is_client_hs: bool8 = |slice|::bytes_equal(token, "CLIENT_HANDSHAKE_TRAFFIC_SECRET");
+    let is_server_hs: bool8 = |slice|::bytes_equal(token, "SERVER_HANDSHAKE_TRAFFIC_SECRET");
+    let is_client_app: bool8 = |slice|::bytes_equal(token, "CLIENT_TRAFFIC_SECRET_0");
+    let is_server_app: bool8 = |slice|::bytes_equal(token, "SERVER_TRAFFIC_SECRET_0");
+    let is_exporter: bool8 = |slice|::bytes_equal(token, "EXPORTER_SECRET");
+    let is_early_exporter: bool8 = |slice|::bytes_equal(token, "EARLY_EXPORTER_SECRET");
+    transition {
+        is_client_random -> Label::ClientRandom,
+        is_client_early -> Label::ClientEarlyTrafficSecret,
+        is_client_hs -> Label::ClientHandshakeTrafficSecret,
+        is_server_hs -> Label::ServerHandshakeTrafficSecret,
+        is_client_app -> Label::ClientTrafficSecret0,
+        is_server_app -> Label::ServerTrafficSecret0,
+        is_exporter -> Label::ExporterSecret,
+        is_early_exporter -> Label::EarlyExporterSecret,
+        _ -> Label::Other
+    }
+}
+
+machine valid_label_bytes(
+    token: @[u8],
+    byte_index: u64
+) -> bool8
+    requires byte_index <= token.length
+    terminates by token.length - byte_index
+    reaches none
+{
+    transition {
+        token.length == 0 || token.length > 64 -> false,
+        byte_index == token.length -> true,
+        _ -> check_label_char(token, byte_index)
+    }
+
+    machine check_label_char(
+        token: @[u8],
+        byte_index: u64
+    ) -> bool8
+        requires byte_index < token.length && token.length <= 64
+        terminates by token.length - byte_index
+    {
+        let ch: u8 = token[byte_index];
+        let ok: bool8 = (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95;
+        transition ok {
+            true -> valid_label_bytes(token, byte_index + 1),
+            false -> false
+        }
+    }
+}
+
+machine decode_hex(
+    source: @[u8],
+    out: @mutable [u8],
+    source_offset: u64,
+    dest_offset: u64,
+    pair_count: u64
+) -> bool8
+    requires dest_offset <= pair_count && pair_count <= out.length && source_offset <= source.length
+    terminates by pair_count - dest_offset
+    reaches none
+{
+    transition {
+        dest_offset == pair_count -> source_offset == source.length,
+        source.length - source_offset < 2 -> false,
+        _ -> decode_pair(source, out, source_offset, dest_offset, pair_count)
+    }
+
+    machine decode_pair(
+        source: @[u8],
+        out: @mutable [u8],
+        source_offset: u64,
+        dest_offset: u64,
+        pair_count: u64
+    ) -> bool8
+        requires dest_offset < pair_count && pair_count <= out.length && source_offset <= source.length && source.length - source_offset >= 2
+        terminates by pair_count - dest_offset
+    {
+        let high: u64 = hex_nibble(source[source_offset]);
+        let low: u64 = hex_nibble(source[source_offset + 1]);
+        transition high >= 16 || low >= 16 {
+            true -> false,
+            false -> store_pair(source, out, source_offset, dest_offset, pair_count, (high * 16 + low) as u8)
+        }
+    }
+
+    machine store_pair(
+        source: @[u8],
+        out: @mutable [u8],
+        source_offset: u64,
+        dest_offset: u64,
+        pair_count: u64,
+        decoded_byte: u8
+    ) -> bool8
+        requires dest_offset < pair_count && pair_count <= out.length && source_offset <= source.length && source.length - source_offset >= 2
+        terminates by pair_count - dest_offset
+    {
+        out[dest_offset] = decoded_byte;
+        decode_hex(source, out, source_offset + 2, dest_offset + 1, pair_count)
+    }
+}
+
+machine valid_secret_length(
+    label: Label,
+    secret_bytes: u64
+) -> bool8
+    reaches none
+{
+    transition label {
+        Label::ClientRandom -> secret_bytes == 48,
+        Label::ClientEarlyTrafficSecret -> secret_bytes == 32 || secret_bytes == 48,
+        Label::ClientHandshakeTrafficSecret -> secret_bytes == 32 || secret_bytes == 48,
+        Label::ServerHandshakeTrafficSecret -> secret_bytes == 32 || secret_bytes == 48,
+        Label::ClientTrafficSecret0 -> secret_bytes == 32 || secret_bytes == 48,
+        Label::ServerTrafficSecret0 -> secret_bytes == 32 || secret_bytes == 48,
+        Label::ExporterSecret -> secret_bytes == 32 || secret_bytes == 48,
+        Label::EarlyExporterSecret -> secret_bytes == 32 || secret_bytes == 48,
+        Label::Other -> secret_bytes >= 1 && secret_bytes <= MAX_SECRET_BYTES,
+        Label::Unknown -> false
+    }
+}
+
+// Parse one line from the start of bytes. Always advances past the line
+// (including its trailing LF when present) whenever bytes is non-empty.
+public machine parse_line(
+    bytes: @[u8]
+) -> LineResult
+    ensures result.consumed <= bytes.length
+    ensures bytes.length == 0 || result.consumed >= 1
+    ensures !(result.status in Status::Ok) || (result.entry.secret_length >= 1 && result.entry.secret_length <= MAX_SECRET_BYTES)
+    reaches none
+{
+    transition bytes.length == 0 {
+        true -> LineResult { status: Status::End, consumed: 0, .. },
+        false -> parse_non_empty(bytes)
+    }
+
+    machine parse_non_empty(
+        bytes: @[u8]
+    ) -> LineResult
+        requires bytes.length >= 1
+        ensures result.consumed <= bytes.length && result.consumed >= 1
+        ensures !(result.status in Status::Ok) || (result.entry.secret_length >= 1 && result.entry.secret_length <= MAX_SECRET_BYTES)
+    {
+        let line_end: u64 = find_line_end(bytes, 0);
+        let consumed: u64 = match line_end < bytes.length {
+            true -> line_end + 1,
+            false -> bytes.length
+        };
+        let content_end: u64 = match line_end > 0 && bytes[line_end - 1] == 13 {
+            true -> line_end - 1,
+            false -> line_end
+        };
+        transition content_end > MAX_LINE_BYTES {
+            true -> LineResult { status: Status::Limit, consumed: consumed, .. },
+            false -> parse_content(bytes, content_end, consumed)
+        }
+    }
+
+    machine parse_content(
+        bytes: @[u8],
+        content_end: u64,
+        consumed: u64
+    ) -> LineResult
+        requires content_end <= bytes.length && consumed >= 1 && consumed <= bytes.length
+        ensures result.consumed == consumed && result.consumed >= 1 && result.consumed <= bytes.length
+        ensures !(result.status in Status::Ok) || (result.entry.secret_length >= 1 && result.entry.secret_length <= MAX_SECRET_BYTES)
+    {
+        let label_start: u64 = skip_spaces(bytes, 0, content_end);
+        transition {
+            label_start == content_end -> LineResult { status: Status::Empty, consumed: consumed, .. },
+            bytes[label_start] == 35 -> LineResult { status: Status::Empty, consumed: consumed, .. },
+            _ -> parse_tokens(bytes, label_start, content_end, consumed)
+        }
+    }
+
+    machine parse_tokens(
+        bytes: @[u8],
+        label_start: u64,
+        content_end: u64,
+        consumed: u64
+    ) -> LineResult
+        requires label_start < content_end && content_end <= bytes.length && consumed >= 1 && consumed <= bytes.length
+        ensures result.consumed == consumed && result.consumed >= 1 && result.consumed <= bytes.length
+        ensures !(result.status in Status::Ok) || (result.entry.secret_length >= 1 && result.entry.secret_length <= MAX_SECRET_BYTES)
+    {
+        let label_end: u64 = find_space(bytes, label_start, content_end);
+        let random_start: u64 = skip_spaces(bytes, label_end, content_end);
+        let random_end: u64 = find_space(bytes, random_start, content_end);
+        let secret_start: u64 = skip_spaces(bytes, random_end, content_end);
+        let secret_end: u64 = find_space(bytes, secret_start, content_end);
+        let trailing: u64 = skip_spaces(bytes, secret_end, content_end);
+        let label_slice: @[u8] = @bytes[label_start..label_end];
+        let label_ok: bool8 = valid_label_bytes(label_slice, 0);
+        let label: Label = classify_label(label_slice);
+        let random_hex_len: u64 = random_end - random_start;
+        let secret_hex_len: u64 = secret_end - secret_start;
+        let secret_bytes: u64 = secret_hex_len / 2;
+        let length_ok: bool8 = valid_secret_length(label, secret_bytes);
+        transition {
+            !label_ok || trailing != content_end -> LineResult { status: Status::Invalid, consumed: consumed, .. },
+            random_hex_len != CLIENT_RANDOM_BYTES * 2 -> LineResult { status: Status::Invalid, consumed: consumed, .. },
+            secret_bytes == 0 || secret_bytes > MAX_SECRET_BYTES || secret_bytes * 2 != secret_hex_len || !length_ok ->
+                LineResult { status: Status::Invalid, consumed: consumed, .. },
+            _ -> decode_entry(bytes, label, random_start, random_end, secret_start, secret_end, secret_bytes, consumed)
+        }
+    }
+
+    machine decode_entry(
+        bytes: @[u8],
+        label: Label,
+        random_start: u64,
+        random_end: u64,
+        secret_start: u64,
+        secret_end: u64,
+        secret_bytes: u64,
+        consumed: u64
+    ) -> LineResult
+        requires random_start <= random_end && random_end <= bytes.length
+        requires secret_start <= secret_end && secret_end <= bytes.length
+        requires secret_bytes >= 1 && secret_bytes <= MAX_SECRET_BYTES
+        requires consumed >= 1 && consumed <= bytes.length
+        ensures result.consumed == consumed && result.consumed >= 1 && result.consumed <= bytes.length
+        ensures !(result.status in Status::Ok) || (result.entry.secret_length >= 1 && result.entry.secret_length <= MAX_SECRET_BYTES)
+    {
+        mutable entry: Entry;
+        entry.label = label;
+        entry.secret_length = secret_bytes;
+        let random_ok: bool8 = decode_hex(@bytes[random_start..random_end], @mutable entry.client_random[..], 0, 0, CLIENT_RANDOM_BYTES);
+        let secret_ok: bool8 = decode_hex(@bytes[secret_start..secret_end], @mutable entry.secret[..], 0, 0, secret_bytes);
+        transition random_ok && secret_ok {
+            true -> LineResult { status: Status::Ok, consumed: consumed, entry: entry },
+            false -> LineResult { status: Status::Invalid, consumed: consumed, .. }
+        }
+    }
+}
+
+// Parse an entire keylog buffer into a caller-owned bounded Table.
+// Unknown labels and comments are counted without failing ingestion; malformed
+// lines increment invalid_lines and still fail closed by returning Status::Invalid.
+// Exceeding MAX_ENTRIES retains earlier entries, sets table.truncated, and returns Status::Limit.
+public machine ingest(
+    table: @mutable Table,
+    bytes: @[u8]
+) -> Status
+    requires table.count <= MAX_ENTRIES
+    ensures table.count <= MAX_ENTRIES
+    reaches none
+{
+    step(table, bytes, 0, table.count, false)
+
+    machine step(
+        table: @mutable Table,
+        bytes: @[u8],
+        offset: u64,
+        count: u64,
+        saw_invalid: bool8
+    ) -> Status
+        requires offset <= bytes.length && count <= MAX_ENTRIES
+        ensures table.count <= MAX_ENTRIES
+        terminates by bytes.length - offset
+    {
+        transition offset == bytes.length {
+            true -> finish_ingest(table, count, saw_invalid),
+            false -> consume_line(table, bytes, offset, count, saw_invalid)
+        }
+    }
+
+    machine finish_ingest(
+        table: @mutable Table,
+        count: u64,
+        saw_invalid: bool8
+    ) -> Status
+        requires count <= MAX_ENTRIES
+        ensures table.count <= MAX_ENTRIES
+    {
+        table.count = count;
+        transition saw_invalid {
+            true -> Status::Invalid,
+            false -> Status::Ok
+        }
+    }
+
+    machine consume_line(
+        table: @mutable Table,
+        bytes: @[u8],
+        offset: u64,
+        count: u64,
+        saw_invalid: bool8
+    ) -> Status
+        requires offset < bytes.length && count <= MAX_ENTRIES
+        ensures table.count <= MAX_ENTRIES
+        terminates by bytes.length - offset
+    {
+        let parsed: LineResult = parse_line(@bytes[offset..]);
+        let next_offset: u64 = offset + parsed.consumed;
+        transition parsed.status {
+            Status::Empty -> consume_empty(table, bytes, next_offset, count, saw_invalid),
+            Status::Ok -> consume_entry(table, bytes, next_offset, count, saw_invalid, parsed.entry),
+            Status::Limit -> stop_limit(table, count),
+            Status::Invalid -> consume_invalid(table, bytes, next_offset, count),
+            Status::End -> finish_ingest(table, count, saw_invalid)
+        }
+    }
+
+    machine consume_empty(
+        table: @mutable Table,
+        bytes: @[u8],
+        next_offset: u64,
+        count: u64,
+        saw_invalid: bool8
+    ) -> Status
+        requires next_offset <= bytes.length && count <= MAX_ENTRIES
+        ensures table.count <= MAX_ENTRIES
+        terminates by bytes.length - next_offset
+    {
+        table.skipped_comments = table.skipped_comments +| 1;
+        step(table, bytes, next_offset, count, saw_invalid)
+    }
+
+    machine consume_invalid(
+        table: @mutable Table,
+        bytes: @[u8],
+        next_offset: u64,
+        count: u64
+    ) -> Status
+        requires next_offset <= bytes.length && count <= MAX_ENTRIES
+        ensures table.count <= MAX_ENTRIES
+        terminates by bytes.length - next_offset
+    {
+        table.invalid_lines = table.invalid_lines +| 1;
+        step(table, bytes, next_offset, count, true)
+    }
+
+    machine stop_limit(
+        table: @mutable Table,
+        count: u64
+    ) -> Status
+        requires count <= MAX_ENTRIES
+        ensures table.count <= MAX_ENTRIES
+    {
+        table.count = count;
+        table.truncated = true;
+        Status::Limit
+    }
+
+    machine consume_entry(
+        table: @mutable Table,
+        bytes: @[u8],
+        next_offset: u64,
+        count: u64,
+        saw_invalid: bool8,
+        entry: Entry
+    ) -> Status
+        requires next_offset <= bytes.length && count <= MAX_ENTRIES
+        ensures table.count <= MAX_ENTRIES
+        terminates by bytes.length - next_offset
+    {
+        transition {
+            entry.label in Label::Other -> consume_unknown(table, bytes, next_offset, count, saw_invalid),
+            count >= MAX_ENTRIES -> stop_limit(table, count),
+            _ -> store_entry(table, bytes, next_offset, count, saw_invalid, entry)
+        }
+    }
+
+    machine consume_unknown(
+        table: @mutable Table,
+        bytes: @[u8],
+        next_offset: u64,
+        count: u64,
+        saw_invalid: bool8
+    ) -> Status
+        requires next_offset <= bytes.length && count <= MAX_ENTRIES
+        ensures table.count <= MAX_ENTRIES
+        terminates by bytes.length - next_offset
+    {
+        table.unknown_labels = table.unknown_labels +| 1;
+        step(table, bytes, next_offset, count, saw_invalid)
+    }
+
+    machine store_entry(
+        table: @mutable Table,
+        bytes: @[u8],
+        next_offset: u64,
+        count: u64,
+        saw_invalid: bool8,
+        entry: Entry
+    ) -> Status
+        requires next_offset <= bytes.length && count < MAX_ENTRIES
+        ensures table.count <= MAX_ENTRIES
+        terminates by bytes.length - next_offset
+    {
+        table.entries[count] = entry;
+        step(table, bytes, next_offset, count + 1, saw_invalid)
+    }
+}
+
+public machine lookup(
+    table: @Table,
+    label: Label,
+    client_random: @[u8]
+) -> Lookup
+    requires table.count <= MAX_ENTRIES
+    ensures !result.found || (result.entry_index < MAX_ENTRIES && result.secret_length <= MAX_SECRET_BYTES)
+    reaches none
+{
+    transition client_random.length != CLIENT_RANDOM_BYTES {
+        true -> Lookup { .. },
+        false -> scan(table, label, client_random, 0)
+    }
+
+    machine scan(
+        table: @Table,
+        label: Label,
+        client_random: @[u8],
+        entry_index: u64
+    ) -> Lookup
+        requires table.count <= MAX_ENTRIES && entry_index <= table.count && client_random.length == CLIENT_RANDOM_BYTES
+        ensures !result.found || (result.entry_index < MAX_ENTRIES && result.secret_length <= MAX_SECRET_BYTES)
+        terminates by table.count - entry_index
+    {
+        transition entry_index == table.count {
+            true -> Lookup { .. },
+            false -> check_entry(table, label, client_random, entry_index)
+        }
+    }
+
+    machine check_entry(
+        table: @Table,
+        label: Label,
+        client_random: @[u8],
+        entry_index: u64
+    ) -> Lookup
+        requires table.count <= MAX_ENTRIES && entry_index < table.count && client_random.length == CLIENT_RANDOM_BYTES
+        ensures !result.found || (result.entry_index < MAX_ENTRIES && result.secret_length <= MAX_SECRET_BYTES)
+        terminates by table.count - entry_index
+    {
+        let same_label: bool8 = table.entries[entry_index].label == label;
+        let same_random: bool8 = same_label && |slice|::bytes_equal(@table.entries[entry_index].client_random[..], client_random);
+        let secret_len: u64 = table.entries[entry_index].secret_length;
+        transition same_random && secret_len <= MAX_SECRET_BYTES {
+            true -> Lookup {
+                    found: true,
+                    entry_index: entry_index,
+                    secret_length: secret_len
+                },
+            false -> scan(table, label, client_random, entry_index + 1)
+        }
+    }
+}
+
+public machine label_name(
+    label: Label
+) -> @[u8]
+    reaches none
+{
+    transition label {
+        Label::ClientRandom -> "CLIENT_RANDOM",
+        Label::ClientEarlyTrafficSecret -> "CLIENT_EARLY_TRAFFIC_SECRET",
+        Label::ClientHandshakeTrafficSecret -> "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
+        Label::ServerHandshakeTrafficSecret -> "SERVER_HANDSHAKE_TRAFFIC_SECRET",
+        Label::ClientTrafficSecret0 -> "CLIENT_TRAFFIC_SECRET_0",
+        Label::ServerTrafficSecret0 -> "SERVER_TRAFFIC_SECRET_0",
+        Label::ExporterSecret -> "EXPORTER_SECRET",
+        Label::EarlyExporterSecret -> "EARLY_EXPORTER_SECRET",
+        _ -> ""
+    }
+}
+
+machine hex_digit(
+    nibble: u8
+) -> u8
+    requires nibble < 16
+    reaches none
+{
+    transition nibble < 10 {
+        true -> 48 + nibble,
+        false -> 87 + nibble
+    }
+}
+
+machine write_hex(
+    out: @mutable [u8],
+    start: u64,
+    source: @[u8],
+    byte_index: u64
+)
+    requires byte_index <= source.length && start <= out.length && source.length <= 64 && source.length * 2 <= out.length - start
+    terminates by source.length - byte_index
+    reaches none
+{
+    transition byte_index == source.length {
+        true -> {},
+        false -> write_pair(out, start, source, byte_index)
+    }
+
+    machine write_pair(
+        out: @mutable [u8],
+        start: u64,
+        source: @[u8],
+        byte_index: u64
+    )
+        requires byte_index < source.length && start <= out.length && source.length <= 64 && source.length * 2 <= out.length - start
+        terminates by source.length - byte_index
+    {
+        let value: u8 = source[byte_index];
+        let dest: u64 = start + byte_index * 2;
+        out[dest] = hex_digit(value / 16);
+        out[dest + 1] = hex_digit(value % 16);
+        write_hex(out, start, source, byte_index + 1)
+    }
+}
+
+// Serialize one known entry in canonical NSS SSLKEYLOGFILE line format with trailing LF.
+// Returns 0 without modifying out if the label is unknown, secret_length is invalid, or out is too small.
+public machine format_entry(
+    out: @mutable [u8],
+    entry: @Entry
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let name: @[u8] = label_name(entry.label);
+    let valid_len: bool8 = valid_secret_length(entry.label, entry.secret_length);
+    transition {
+        name.length == 0 || name.length > 64 || !valid_len || entry.secret_length > MAX_SECRET_BYTES -> 0,
+        _ -> emit_entry(out, entry, name)
+    }
+
+    machine emit_entry(
+        out: @mutable [u8],
+        entry: @Entry,
+        name: @[u8]
+    ) -> u64
+        requires name.length >= 1 && name.length <= 64 && entry.secret_length <= MAX_SECRET_BYTES
+        ensures result <= out.length
+    {
+        let total: u64 = name.length + 1 + CLIENT_RANDOM_BYTES * 2 + 1 + entry.secret_length * 2 + 1;
+        transition total > out.length {
+            true -> 0,
+            false -> write_line(out, entry, name, total)
+        }
+    }
+
+    machine write_line(
+        out: @mutable [u8],
+        entry: @Entry,
+        name: @[u8],
+        total: u64
+    ) -> u64
+        requires name.length >= 1 && name.length <= 64 && entry.secret_length <= MAX_SECRET_BYTES
+        requires total == name.length + 1 + CLIENT_RANDOM_BYTES * 2 + 1 + entry.secret_length * 2 + 1 && total <= out.length
+        ensures result == total && result <= out.length
+    {
+        _ = |slice|::copy_bytes_range(name, out, 0, 0, name.length);
+        out[name.length] = 32;
+        let random_pos: u64 = name.length + 1;
+        write_hex(out, random_pos, @entry.client_random[..], 0);
+        let sep_pos: u64 = random_pos + CLIENT_RANDOM_BYTES * 2;
+        out[sep_pos] = 32;
+        let secret_pos: u64 = sep_pos + 1;
+        write_hex(out, secret_pos, @entry.secret[..entry.secret_length], 0);
+        out[total - 1] = 10;
+        total
+    }
+}

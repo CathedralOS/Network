@@ -8,7 +8,8 @@ Import `network_pcapng/pcapng.omg` and `network_pcap/record.omg` through the two
 - Interface Description Blocks with LINKTYPE, snapshot length, decimal or binary timestamp resolution and signed seconds offset. The default resolution is microseconds. Snapshot length zero means unlimited.
 - Enhanced Packet Blocks with original length, captured length, section and interface IDs, raw 64-bit timestamp and zero-copy payload coordinates. The two timestamp words are always high then low. Each word uses section byte order.
 - Simple Packet Blocks use interface zero and expose `has_time == false`. The captured size is derived from original length and the interface snapshot limit.
-- Unknown blocks with valid framing are skipped as Metadata. Obsolete Packet Blocks and unsupported versions return Unsupported. Unknown options are skipped after checking their lengths. No private block semantics, name lookup or secrets interpretation.
+- Decryption Secrets Blocks (`0x0000000a`) validate fixed framing, padded secrets length, and options before returning `Metadata`. Call [secrets.inspect](secrets.omg) on the retained block to read `secrets_type` (such as `TLS_KEY_LOG = 0x544c534b`) and the zero-copy payload span; write one with `writer.secrets(@w, output, secrets_type, payload)`. This package never interprets or applies secret material.
+- Unknown blocks with valid framing are skipped as Metadata. Obsolete Packet Blocks and unsupported versions return Unsupported. Unknown options are skipped after checking their lengths. No private block semantics or automatic name lookup.
 
 The reader validates block alignment, trailing length, options, interface references and packet extent before committing state. A bad input does not advance the reader. Resource bounds are 32 interfaces per section and 256 options per recognized block including the end marker. Exceeding either returns Limit. Only the first `count` interfaces belong to the current section.
 
