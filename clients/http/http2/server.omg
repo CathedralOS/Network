@@ -74,6 +74,9 @@ public data ServerEvent [copy] {
 
 public machine init(
 ) -> ServerSession
+    ensures !result.preface_received && !result.failed && !result.goaway_sent
+    ensures result.last_stream_id == 0 && result.active_streams == 0
+    ensures result.conn_send_window == INITIAL_WINDOW && result.conn_recv_window == INITIAL_WINDOW && result.peer_max_frame == MAX_FRAME_PAYLOAD
     reaches none
 {
     mutable sess: ServerSession;
@@ -233,16 +236,30 @@ machine close_stream(
     sess: @mutable ServerSession,
     stream_id: u64
 )
+    ensures sess.last_stream_id == old(sess.last_stream_id)
+    ensures sess.conn_send_window == old(sess.conn_send_window)
+    ensures sess.conn_recv_window == old(sess.conn_recv_window)
     reaches none
 {
     let idx: u64 = find_stream(sess, stream_id, 0);
-    match idx < MAX_STREAMS && sess.streams[idx].state != STREAM_CLOSED {
-        true -> {
-            sess.streams[idx].state = STREAM_CLOSED;
-            sess.active_streams = sess.active_streams -| 1;
-        },
+    transition idx < MAX_STREAMS && sess.streams[idx].state != STREAM_CLOSED {
+        true -> mark_closed(sess, idx),
         false -> {}
-    };
+    }
+
+    machine mark_closed(
+        sess: @mutable ServerSession,
+        idx: u64
+    )
+        requires idx < MAX_STREAMS
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        ensures sess.conn_recv_window == old(sess.conn_recv_window)
+        reaches none
+    {
+        sess.streams[idx].state = STREAM_CLOSED;
+        sess.active_streams = sess.active_streams -| 1;
+    }
 }
 
 // Feed incoming client wire bytes to the HTTP/2 server state machine.
@@ -253,6 +270,11 @@ public machine step_input(
     block: @mutable |hpack|::Block
 ) -> ServerEvent
     ensures result.consumed <= bytes.length
+    ensures sess.preface_received || (result.kind == EV_MORE || result.kind == EV_PROTOCOL_ERROR)
+    ensures sess.last_stream_id >= old(sess.last_stream_id)
+    ensures sess.conn_send_window <= 2147483647 || sess.conn_send_window == old(sess.conn_send_window)
+    ensures result.kind != EV_HEADERS || result.stream_id % 2u64 == 1u64
+    ensures result.kind != EV_DATA || (result.data_offset <= bytes.length && result.data_length <= bytes.length - result.data_offset)
     reaches none
 {
     transition {
@@ -265,23 +287,63 @@ public machine step_input(
         sess: @mutable ServerSession,
         bytes: @[u8]
     ) -> ServerEvent
+        requires !sess.preface_received
         ensures result.consumed <= bytes.length
+        ensures sess.preface_received || (result.kind == EV_MORE || result.kind == EV_PROTOCOL_ERROR)
+        ensures result.kind == EV_MORE || result.kind == EV_PREFACE_OK || result.kind == EV_PROTOCOL_ERROR
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
     {
         let have24: bool8 = bytes.length >= 24;
         let matches: bool8 = have24 && |slice|::bytes_equal(@bytes[0..24], "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-        match {
-            !have24 -> {},
-            matches -> {
-                sess.preface_received = true;
-            },
-            _ -> {
-                sess.failed = true;
-            }
-        };
         transition {
             !have24 -> ServerEvent { kind: EV_MORE, .. },
-            matches -> ServerEvent { kind: EV_PREFACE_OK, consumed: 24, .. },
-            _ -> ServerEvent { kind: EV_PROTOCOL_ERROR, error_code: ERR_PROTOCOL_ERROR, .. }
+            matches -> accept_preface(sess),
+            _ -> reject_preface(sess)
+        }
+    }
+
+    machine accept_preface(
+        sess: @mutable ServerSession
+    ) -> ServerEvent
+        ensures result.kind == EV_PREFACE_OK && result.consumed == 24 && sess.preface_received
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        sess.preface_received = true;
+        ServerEvent { kind: EV_PREFACE_OK, consumed: 24, .. }
+    }
+
+    machine reject_preface(
+        sess: @mutable ServerSession
+    ) -> ServerEvent
+        ensures result.kind == EV_PROTOCOL_ERROR && result.consumed == 0 && sess.failed
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        sess.failed = true;
+        ServerEvent { kind: EV_PROTOCOL_ERROR, error_code: ERR_PROTOCOL_ERROR, .. }
+    }
+
+    machine fail_protocol(
+        sess: @mutable ServerSession,
+        stream_id: u64
+    ) -> ServerEvent
+        requires sess.preface_received
+        ensures result.kind == EV_PROTOCOL_ERROR && result.consumed == 0 && sess.failed && sess.preface_received
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        sess.failed = true;
+        ServerEvent {
+            kind: EV_PROTOCOL_ERROR,
+            error_code: ERR_PROTOCOL_ERROR,
+            stream_id: stream_id,
+            ..
         }
     }
 
@@ -290,104 +352,30 @@ public machine step_input(
         bytes: @[u8],
         block: @mutable |hpack|::Block
     ) -> ServerEvent
+        requires sess.preface_received
         ensures result.consumed <= bytes.length
+        ensures sess.preface_received
+        ensures sess.last_stream_id >= old(sess.last_stream_id)
+        ensures sess.conn_send_window <= 2147483647 || sess.conn_send_window == old(sess.conn_send_window)
+        ensures result.kind != EV_HEADERS || result.stream_id % 2u64 == 1u64
+        ensures result.kind != EV_DATA || (result.data_offset <= bytes.length && result.data_length <= bytes.length - result.data_offset)
+        reaches none
     {
         let frame: |h2f|::Frame = |h2f|::next(@mutable sess.frame_state, bytes, false, MAX_FRAME_PAYLOAD);
         let wire_len: u64 = 9 +| frame.length;
-        let valid_ok: bool8 = frame.status == |h2f|::OK && wire_len <= bytes.length;
-        let ev: ServerEvent = match {
+        let valid_ok: bool8 = frame.status == |h2f|::OK && wire_len <= bytes.length && frame.start <= bytes.length && frame.size <= bytes.length - frame.start;
+        transition {
             frame.status == |h2f|::SHORT -> ServerEvent { kind: EV_MORE, .. },
-            !valid_ok -> {
-                sess.failed = true;
-                ServerEvent { kind: EV_PROTOCOL_ERROR, error_code: ERR_PROTOCOL_ERROR, .. }
-            },
+            !valid_ok -> fail_protocol(sess, 0),
             frame.kind == |h2f|::SETTINGS -> ServerEvent {
                     kind: EV_SETTINGS,
                     consumed: wire_len,
                     end_stream: (frame.flags & 1u8) != 0u8,
                     ..
                 },
-            frame.kind == |h2f|::PING -> {
-                mutable pdata: [u8; 8];
-                match frame.size == 8 && frame.start + 8 <= bytes.length {
-                    true -> {
-                        _ = |slice|::copy_range::<u8>(bytes, @mutable pdata[..], frame.start, 0, 8);
-                    },
-                    false -> {}
-                };
-                ServerEvent {
-                    kind: EV_PING,
-                    consumed: wire_len,
-                    end_stream: (frame.flags & 1u8) != 0u8,
-                    ping_data: pdata,
-                    ..
-                }
-            },
-            frame.kind == |h2f|::WINDOW_UPDATE -> {
-                let inc: u64 = frame.value;
-                match {
-                    inc == 0 -> {
-                        sess.failed = true;
-                        ServerEvent { kind: EV_PROTOCOL_ERROR, error_code: ERR_PROTOCOL_ERROR, .. }
-                    },
-                    frame.stream == 0 -> {
-                        let next_w: u64 = sess.conn_send_window +| inc;
-                        match next_w > 2147483647 {
-                            true -> {
-                                sess.failed = true;
-                                ServerEvent { kind: EV_FLOW_ERROR, error_code: ERR_FLOW_CONTROL_ERROR, .. }
-                            },
-                            false -> {
-                                sess.conn_send_window = next_w;
-                                ServerEvent { kind: EV_WINDOW_UPDATE, consumed: wire_len, stream_id: 0, .. }
-                            }
-                        }
-                    },
-                    _ -> {
-                        let sidx: u64 = find_stream(sess, frame.stream, 0);
-                        match sidx < MAX_STREAMS {
-                            true -> {
-                                let next_sw: u64 = sess.streams[sidx].send_window +| inc;
-                                match next_sw > 2147483647 {
-                                    true ->
-                                        ServerEvent {
-                                            kind: EV_FLOW_ERROR,
-                                            consumed: wire_len,
-                                            stream_id: frame.stream,
-                                            error_code: ERR_FLOW_CONTROL_ERROR,
-                                            ..
-                                        },
-                                    false -> {
-                                        sess.streams[sidx].send_window = next_sw;
-                                        ServerEvent {
-                                            kind: EV_WINDOW_UPDATE,
-                                            consumed: wire_len,
-                                            stream_id: frame.stream,
-                                            ..
-                                        }
-                                    }
-                                }
-                            },
-                            false -> ServerEvent {
-                                    kind: EV_WINDOW_UPDATE,
-                                    consumed: wire_len,
-                                    stream_id: frame.stream,
-                                    ..
-                                }
-                        }
-                    }
-                }
-            },
-            frame.kind == |h2f|::RST_STREAM -> {
-                close_stream(sess, frame.stream);
-                ServerEvent {
-                    kind: EV_RST_STREAM,
-                    consumed: wire_len,
-                    stream_id: frame.stream,
-                    error_code: (frame.value & 0xffffffff) as u32,
-                    ..
-                }
-            },
+            frame.kind == |h2f|::PING -> handle_ping(bytes, frame, wire_len),
+            frame.kind == |h2f|::WINDOW_UPDATE -> handle_window_update(sess, frame, wire_len),
+            frame.kind == |h2f|::RST_STREAM -> handle_rst_stream(sess, frame, wire_len),
             frame.kind == |h2f|::GOAWAY -> ServerEvent {
                     kind: EV_GOAWAY,
                     consumed: wire_len,
@@ -395,10 +383,196 @@ public machine step_input(
                     ..
                 },
             frame.kind == |h2f|::HEADERS -> handle_headers(sess, bytes, frame, wire_len, block),
-            frame.kind == |h2f|::DATA -> handle_data(sess, frame, wire_len),
+            frame.kind == |h2f|::DATA -> handle_data(sess, bytes.length, frame, wire_len),
             _ -> ServerEvent { kind: EV_SETTINGS, consumed: wire_len, .. }
+        }
+    }
+
+    machine handle_ping(
+        bytes: @[u8],
+        frame: |h2f|::Frame,
+        wire_len: u64
+    ) -> ServerEvent
+        requires wire_len <= bytes.length
+        ensures result.kind == EV_PING && result.consumed == wire_len
+        reaches none
+    {
+        mutable pdata: [u8; 8];
+        match frame.size == 8 && frame.start <= bytes.length && bytes.length - frame.start >= 8 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(bytes, @mutable pdata[..], frame.start, 0, 8);
+            },
+            false -> {}
         };
-        ev
+        ServerEvent {
+            kind: EV_PING,
+            consumed: wire_len,
+            end_stream: (frame.flags & 1u8) != 0u8,
+            ping_data: pdata,
+            ..
+        }
+    }
+
+    machine handle_rst_stream(
+        sess: @mutable ServerSession,
+        frame: |h2f|::Frame,
+        wire_len: u64
+    ) -> ServerEvent
+        requires sess.preface_received
+        ensures result.kind == EV_RST_STREAM && result.consumed == wire_len && sess.preface_received
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        close_stream(sess, frame.stream);
+        sess.preface_received = true;
+        ServerEvent {
+            kind: EV_RST_STREAM,
+            consumed: wire_len,
+            stream_id: frame.stream,
+            error_code: (frame.value & 0xffffffff) as u32,
+            ..
+        }
+    }
+
+    machine handle_window_update(
+        sess: @mutable ServerSession,
+        frame: |h2f|::Frame,
+        wire_len: u64
+    ) -> ServerEvent
+        requires sess.preface_received
+        ensures result.consumed <= wire_len && sess.preface_received
+        ensures result.kind == EV_PROTOCOL_ERROR || result.kind == EV_FLOW_ERROR || result.kind == EV_WINDOW_UPDATE
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window <= 2147483647 || sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        let inc: u64 = frame.value;
+        transition {
+            inc == 0 -> fail_protocol(sess, frame.stream),
+            frame.stream == 0 -> update_conn_window(sess, inc, wire_len),
+            _ -> update_stream_window(sess, frame.stream, inc, wire_len)
+        }
+    }
+
+    machine update_conn_window(
+        sess: @mutable ServerSession,
+        inc: u64,
+        wire_len: u64
+    ) -> ServerEvent
+        requires sess.preface_received && inc > 0
+        ensures result.consumed <= wire_len && sess.preface_received
+        ensures result.kind == EV_FLOW_ERROR || result.kind == EV_WINDOW_UPDATE
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window <= 2147483647 || sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        let next_w: u64 = sess.conn_send_window +| inc;
+        transition next_w > 2147483647 {
+            true -> fail_conn_flow(sess),
+            false -> commit_conn_window(sess, next_w, wire_len)
+        }
+    }
+
+    machine fail_conn_flow(
+        sess: @mutable ServerSession
+    ) -> ServerEvent
+        requires sess.preface_received
+        ensures result.kind == EV_FLOW_ERROR && result.consumed == 0 && sess.failed && sess.preface_received
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        sess.failed = true;
+        ServerEvent { kind: EV_FLOW_ERROR, error_code: ERR_FLOW_CONTROL_ERROR, .. }
+    }
+
+    machine commit_conn_window(
+        sess: @mutable ServerSession,
+        next_w: u64,
+        wire_len: u64
+    ) -> ServerEvent
+        requires sess.preface_received && next_w <= 2147483647
+        ensures result.kind == EV_WINDOW_UPDATE && result.consumed == wire_len && sess.preface_received
+        ensures sess.last_stream_id == old(sess.last_stream_id) && sess.conn_send_window == next_w && sess.conn_send_window <= 2147483647
+        reaches none
+    {
+        sess.conn_send_window = next_w;
+        ServerEvent { kind: EV_WINDOW_UPDATE, consumed: wire_len, stream_id: 0, .. }
+    }
+
+    machine update_stream_window(
+        sess: @mutable ServerSession,
+        stream_id: u64,
+        inc: u64,
+        wire_len: u64
+    ) -> ServerEvent
+        requires sess.preface_received && inc > 0
+        ensures result.consumed == wire_len && sess.preface_received
+        ensures result.kind == EV_FLOW_ERROR || result.kind == EV_WINDOW_UPDATE
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        let sidx: u64 = find_stream(sess, stream_id, 0);
+        transition sidx < MAX_STREAMS {
+            false -> ServerEvent {
+                    kind: EV_WINDOW_UPDATE,
+                    consumed: wire_len,
+                    stream_id: stream_id,
+                    ..
+                },
+            true -> check_stream_window(sess, sidx, stream_id, inc, wire_len)
+        }
+    }
+
+    machine check_stream_window(
+        sess: @mutable ServerSession,
+        sidx: u64,
+        stream_id: u64,
+        inc: u64,
+        wire_len: u64
+    ) -> ServerEvent
+        requires sess.preface_received && sidx < MAX_STREAMS && inc > 0
+        ensures result.consumed == wire_len && sess.preface_received
+        ensures result.kind == EV_FLOW_ERROR || result.kind == EV_WINDOW_UPDATE
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        let next_sw: u64 = sess.streams[sidx].send_window +| inc;
+        transition next_sw > 2147483647 {
+            true -> ServerEvent {
+                    kind: EV_FLOW_ERROR,
+                    consumed: wire_len,
+                    stream_id: stream_id,
+                    error_code: ERR_FLOW_CONTROL_ERROR,
+                    ..
+                },
+            false -> commit_stream_window(sess, sidx, stream_id, next_sw, wire_len)
+        }
+    }
+
+    machine commit_stream_window(
+        sess: @mutable ServerSession,
+        sidx: u64,
+        stream_id: u64,
+        next_sw: u64,
+        wire_len: u64
+    ) -> ServerEvent
+        requires sess.preface_received && sidx < MAX_STREAMS && next_sw <= 2147483647
+        ensures result.kind == EV_WINDOW_UPDATE && result.consumed == wire_len && sess.preface_received
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        sess.streams[sidx].send_window = next_sw;
+        ServerEvent {
+            kind: EV_WINDOW_UPDATE,
+            consumed: wire_len,
+            stream_id: stream_id,
+            ..
+        }
     }
 
     machine handle_headers(
@@ -408,90 +582,158 @@ public machine step_input(
         wire_len: u64,
         block: @mutable |hpack|::Block
     ) -> ServerEvent
-        requires wire_len <= bytes.length && frame.start <= bytes.length && frame.size <= bytes.length - frame.start
-        ensures result.consumed <= bytes.length
+        requires sess.preface_received && wire_len <= bytes.length && frame.start <= bytes.length && frame.size <= bytes.length - frame.start
+        ensures result.consumed <= bytes.length && sess.preface_received
+        ensures result.kind == EV_PROTOCOL_ERROR || result.kind == EV_HEADERS
+        ensures result.kind != EV_HEADERS || result.stream_id % 2u64 == 1u64
+        ensures sess.last_stream_id >= old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
     {
         let sid: u64 = frame.stream;
-        let is_odd: bool8 = (sid & 1u64) == 1u64;
         let existing: u64 = find_stream(sess, sid, 0);
         let free_i: u64 = find_free_stream(sess, 0);
-        let valid_new: bool8 = existing == MAX_STREAMS && is_odd && sid > sess.last_stream_id && free_i < MAX_STREAMS;
-        let valid_existing: bool8 = existing < MAX_STREAMS && sess.streams[existing].state == STREAM_OPEN;
-        let ok_stream: bool8 = valid_new || valid_existing;
-        let ev: ServerEvent = match !ok_stream {
-            true -> {
-                sess.failed = true;
-                ServerEvent {
-                    kind: EV_PROTOCOL_ERROR,
-                    error_code: ERR_PROTOCOL_ERROR,
-                    stream_id: sid,
-                    ..
-                }
-            },
-            false -> {
-                _ = |hpack|::decode(@mutable sess.hpack_ctx, @bytes[frame.start..(frame.start + frame.size)], block);
-                match block.status != |hpack|::OK {
-                    true -> {
-                        sess.failed = true;
-                        ServerEvent {
-                            kind: EV_PROTOCOL_ERROR,
-                            error_code: ERR_PROTOCOL_ERROR,
-                            stream_id: sid,
-                            ..
-                        }
-                    },
-                    false -> {
-                        let next_st: u8 = match frame.end_stream {
-                            true -> STREAM_HALF_CLOSED_REMOTE,
-                            false -> STREAM_OPEN
-                        };
-                        match valid_new && free_i < MAX_STREAMS {
-                            true -> {
-                                sess.last_stream_id = sid;
-                                sess.streams[free_i] = StreamSlot {
-                                    state: next_st,
-                                    stream_id: sid,
-                                    send_window: INITIAL_WINDOW,
-                                    recv_window: INITIAL_WINDOW,
-                                    received_bytes: 0,
-                                    sent_bytes: 0
-                                };
-                                sess.active_streams = sess.active_streams +| 1;
-                            },
-                            false -> {
-                                match existing < MAX_STREAMS {
-                                    true -> {
-                                        sess.streams[existing].state = next_st;
-                                    },
-                                    false -> {}
-                                };
-                            }
-                        };
-                        ServerEvent {
-                            kind: EV_HEADERS,
-                            consumed: wire_len,
-                            stream_id: sid,
-                            end_stream: frame.end_stream,
-                            ..
-                        }
-                    }
-                }
-            }
+        transition {
+            sid % 2u64 != 1u64 -> fail_protocol(sess, sid),
+            existing == MAX_STREAMS && sid > sess.last_stream_id && free_i < MAX_STREAMS -> decode_new_headers(sess, bytes, frame, wire_len, block, sid, free_i),
+            existing < MAX_STREAMS && sess.streams[existing].state == STREAM_OPEN -> decode_existing_headers(sess, bytes, frame, wire_len, block, sid, existing),
+            _ -> fail_protocol(sess, sid)
+        }
+    }
+
+    machine decode_new_headers(
+        sess: @mutable ServerSession,
+        bytes: @[u8],
+        frame: |h2f|::Frame,
+        wire_len: u64,
+        block: @mutable |hpack|::Block,
+        sid: u64,
+        free_i: u64
+    ) -> ServerEvent
+        requires sess.preface_received && wire_len <= bytes.length && frame.start <= bytes.length && frame.size <= bytes.length - frame.start
+        requires sid % 2u64 == 1u64 && sid > sess.last_stream_id && free_i < MAX_STREAMS
+        ensures result.consumed <= bytes.length && sess.preface_received
+        ensures result.kind == EV_PROTOCOL_ERROR || result.kind == EV_HEADERS
+        ensures result.kind != EV_HEADERS || result.stream_id % 2u64 == 1u64
+        ensures sess.last_stream_id >= old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        let hpack_status: u8 = |hpack|::decode(@mutable sess.hpack_ctx, @bytes[frame.start..(frame.start + frame.size)], block);
+        let next_st: u8 = match frame.end_stream {
+            true -> STREAM_HALF_CLOSED_REMOTE,
+            false -> STREAM_OPEN
         };
-        ev
+        transition hpack_status != |hpack|::OK {
+            true -> fail_protocol(sess, sid),
+            false -> open_new_stream(sess, sid, free_i, next_st, wire_len, frame.end_stream)
+        }
+    }
+
+    machine decode_existing_headers(
+        sess: @mutable ServerSession,
+        bytes: @[u8],
+        frame: |h2f|::Frame,
+        wire_len: u64,
+        block: @mutable |hpack|::Block,
+        sid: u64,
+        existing: u64
+    ) -> ServerEvent
+        requires sess.preface_received && wire_len <= bytes.length && frame.start <= bytes.length && frame.size <= bytes.length - frame.start
+        requires sid % 2u64 == 1u64 && existing < MAX_STREAMS
+        ensures result.consumed <= bytes.length && sess.preface_received
+        ensures result.kind == EV_PROTOCOL_ERROR || result.kind == EV_HEADERS
+        ensures result.kind != EV_HEADERS || result.stream_id % 2u64 == 1u64
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        let hpack_status: u8 = |hpack|::decode(@mutable sess.hpack_ctx, @bytes[frame.start..(frame.start + frame.size)], block);
+        let next_st: u8 = match frame.end_stream {
+            true -> STREAM_HALF_CLOSED_REMOTE,
+            false -> STREAM_OPEN
+        };
+        transition hpack_status != |hpack|::OK {
+            true -> fail_protocol(sess, sid),
+            false -> update_existing_stream(sess, sid, existing, next_st, wire_len, frame.end_stream)
+        }
+    }
+
+    machine open_new_stream(
+        sess: @mutable ServerSession,
+        sid: u64,
+        free_i: u64,
+        next_st: u8,
+        wire_len: u64,
+        end_stream: bool8
+    ) -> ServerEvent
+        requires sess.preface_received && sid % 2u64 == 1u64 && sid > sess.last_stream_id && free_i < MAX_STREAMS
+        ensures result.kind == EV_HEADERS && result.consumed == wire_len && result.stream_id == sid && result.stream_id % 2u64 == 1u64
+        ensures sess.preface_received && sess.last_stream_id == sid && sess.last_stream_id > old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        sess.last_stream_id = sid;
+        sess.streams[free_i] = StreamSlot {
+            state: next_st,
+            stream_id: sid,
+            send_window: INITIAL_WINDOW,
+            recv_window: INITIAL_WINDOW,
+            received_bytes: 0,
+            sent_bytes: 0
+        };
+        sess.active_streams = sess.active_streams +| 1;
+        ServerEvent {
+            kind: EV_HEADERS,
+            consumed: wire_len,
+            stream_id: sid,
+            end_stream: end_stream,
+            ..
+        }
+    }
+
+    machine update_existing_stream(
+        sess: @mutable ServerSession,
+        sid: u64,
+        existing: u64,
+        next_st: u8,
+        wire_len: u64,
+        end_stream: bool8
+    ) -> ServerEvent
+        requires sess.preface_received && sid % 2u64 == 1u64 && existing < MAX_STREAMS
+        ensures result.kind == EV_HEADERS && result.consumed == wire_len && result.stream_id == sid && result.stream_id % 2u64 == 1u64
+        ensures sess.preface_received && sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        reaches none
+    {
+        sess.streams[existing].state = next_st;
+        ServerEvent {
+            kind: EV_HEADERS,
+            consumed: wire_len,
+            stream_id: sid,
+            end_stream: end_stream,
+            ..
+        }
     }
 
     machine handle_data(
         sess: @mutable ServerSession,
+        total_bytes: u64,
         frame: |h2f|::Frame,
         wire_len: u64
     ) -> ServerEvent
-        requires wire_len <= 16777224
-        ensures result.consumed <= wire_len
+        requires sess.preface_received && wire_len <= total_bytes && frame.start <= total_bytes && frame.size <= total_bytes - frame.start
+        ensures result.consumed <= wire_len && sess.preface_received
+        ensures result.kind == EV_PROTOCOL_ERROR || result.kind == EV_FLOW_ERROR || result.kind == EV_DATA
+        ensures result.kind != EV_DATA || (result.data_offset <= total_bytes && result.data_length <= total_bytes - result.data_offset)
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        ensures sess.conn_recv_window <= old(sess.conn_recv_window)
+        reaches none
     {
         let sid: u64 = frame.stream;
         let idx: u64 = find_stream(sess, sid, 0);
-        let ev: ServerEvent = match idx < MAX_STREAMS {
+        transition idx < MAX_STREAMS {
             false -> ServerEvent {
                     kind: EV_PROTOCOL_ERROR,
                     consumed: wire_len,
@@ -499,56 +741,101 @@ public machine step_input(
                     error_code: ERR_STREAM_CLOSED,
                     ..
                 },
-            true -> {
-                let is_open: bool8 = sess.streams[idx].state == STREAM_OPEN;
-                let cw: u64 = sess.conn_recv_window;
-                let sw: u64 = sess.streams[idx].recv_window;
-                let flen: u64 = frame.length;
-                match !is_open {
-                    true -> ServerEvent {
-                            kind: EV_PROTOCOL_ERROR,
-                            consumed: wire_len,
-                            stream_id: sid,
-                            error_code: ERR_STREAM_CLOSED,
-                            ..
-                        },
-                    false ->
-                        match flen <= cw && flen <= sw {
-                            false -> {
-                                sess.failed = true;
-                                ServerEvent {
-                                    kind: EV_FLOW_ERROR,
-                                    consumed: wire_len,
-                                    stream_id: sid,
-                                    error_code: ERR_FLOW_CONTROL_ERROR,
-                                    ..
-                                }
-                            },
-                            true -> {
-                                sess.conn_recv_window = cw - flen;
-                                sess.streams[idx].recv_window = sw - flen;
-                                sess.streams[idx].received_bytes = sess.streams[idx].received_bytes +| frame.size;
-                                match frame.end_stream {
-                                    true -> {
-                                        sess.streams[idx].state = STREAM_HALF_CLOSED_REMOTE;
-                                    },
-                                    false -> {}
-                                };
-                                ServerEvent {
-                                    kind: EV_DATA,
-                                    consumed: wire_len,
-                                    stream_id: sid,
-                                    end_stream: frame.end_stream,
-                                    data_offset: frame.start,
-                                    data_length: frame.size,
-                                    ..
-                                }
-                            }
-                        }
-                }
-            }
+            true -> check_data_stream(sess, total_bytes, frame, wire_len, sid, idx)
+        }
+    }
+
+    machine check_data_stream(
+        sess: @mutable ServerSession,
+        total_bytes: u64,
+        frame: |h2f|::Frame,
+        wire_len: u64,
+        sid: u64,
+        idx: u64
+    ) -> ServerEvent
+        requires sess.preface_received && idx < MAX_STREAMS && wire_len <= total_bytes && frame.start <= total_bytes && frame.size <= total_bytes - frame.start
+        ensures result.consumed <= wire_len && sess.preface_received
+        ensures result.kind == EV_PROTOCOL_ERROR || result.kind == EV_FLOW_ERROR || result.kind == EV_DATA
+        ensures result.kind != EV_DATA || (result.data_offset <= total_bytes && result.data_length <= total_bytes - result.data_offset)
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        ensures sess.conn_recv_window <= old(sess.conn_recv_window)
+        reaches none
+    {
+        let is_open: bool8 = sess.streams[idx].state == STREAM_OPEN;
+        let cw: u64 = sess.conn_recv_window;
+        let sw: u64 = sess.streams[idx].recv_window;
+        let flen: u64 = frame.length;
+        transition {
+            !is_open -> ServerEvent {
+                    kind: EV_PROTOCOL_ERROR,
+                    consumed: wire_len,
+                    stream_id: sid,
+                    error_code: ERR_STREAM_CLOSED,
+                    ..
+                },
+            flen > cw || flen > sw -> fail_data_flow(sess, sid, wire_len),
+            _ -> commit_data(sess, total_bytes, frame, wire_len, sid, idx, cw - flen, sw - flen)
+        }
+    }
+
+    machine fail_data_flow(
+        sess: @mutable ServerSession,
+        sid: u64,
+        wire_len: u64
+    ) -> ServerEvent
+        requires sess.preface_received
+        ensures result.kind == EV_FLOW_ERROR && result.consumed == wire_len && sess.failed && sess.preface_received
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        ensures sess.conn_recv_window == old(sess.conn_recv_window)
+        reaches none
+    {
+        sess.failed = true;
+        ServerEvent {
+            kind: EV_FLOW_ERROR,
+            consumed: wire_len,
+            stream_id: sid,
+            error_code: ERR_FLOW_CONTROL_ERROR,
+            ..
+        }
+    }
+
+    machine commit_data(
+        sess: @mutable ServerSession,
+        total_bytes: u64,
+        frame: |h2f|::Frame,
+        wire_len: u64,
+        sid: u64,
+        idx: u64,
+        next_cw: u64,
+        next_sw: u64
+    ) -> ServerEvent
+        requires sess.preface_received && idx < MAX_STREAMS && next_cw <= sess.conn_recv_window
+        requires wire_len <= total_bytes && frame.start <= total_bytes && frame.size <= total_bytes - frame.start
+        ensures result.kind == EV_DATA && result.consumed == wire_len && sess.preface_received
+        ensures result.data_offset <= total_bytes && result.data_length <= total_bytes - result.data_offset
+        ensures sess.last_stream_id == old(sess.last_stream_id)
+        ensures sess.conn_send_window == old(sess.conn_send_window)
+        ensures sess.conn_recv_window == next_cw && sess.conn_recv_window <= old(sess.conn_recv_window)
+        reaches none
+    {
+        sess.conn_recv_window = next_cw;
+        sess.streams[idx].recv_window = next_sw;
+        sess.streams[idx].received_bytes = sess.streams[idx].received_bytes +| frame.size;
+        sess.streams[idx].state = match frame.end_stream {
+            true -> STREAM_HALF_CLOSED_REMOTE,
+            false -> sess.streams[idx].state
         };
-        ev
+        ServerEvent {
+            kind: EV_DATA,
+            consumed: wire_len,
+            stream_id: sid,
+            end_stream: frame.end_stream,
+            data_offset: frame.start,
+            data_length: frame.size,
+            ..
+        }
     }
 }
 
