@@ -196,3 +196,19 @@ From the repository root run `make check-tools/inspect inspect` for
 native and Psi checks and command examples. Use the
 [offline comparisons](../../tests/differential/) to compare with TShark.
 
+## Headless indexed session
+
+Use `inspect FILE --session [--capacity N]` to index a seekable PCAP or
+PCAPNG capture once into a bounded OS-paged `PacketEntry` table (default
+65,536 packets, configurable up to 4,194,304 via `--capacity`) and serve
+line-oriented JSONL commands over standard input/output without
+re-scanning the file on every request. Supported commands ([session_commands.omg](views/session_commands.omg),
+[session.omg](views/session.omg)) include `summary`, `packet N`, `tree N`,
+`bytes N [OFFSET [LENGTH]]`, `query [--limit L] [--offset O] EXPR`,
+`timeline START END [--limit L] [--offset O]`, `conversations [--limit L] [--offset O]`,
+`flow FIRST [--limit L] [--offset O]`, `follow FIRST`, and `quit`/`exit`.
+Non-seekable inputs are refused with exit code 3; malformed or overlong
+(>4,096-byte) commands return a `session_error` line without closing the
+session.
+
+

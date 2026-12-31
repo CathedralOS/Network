@@ -1,0 +1,479 @@
+// Pure, verified line-oriented command parser for `inspect FILE --session`.
+// Zero host I/O (`reaches none`). Proves all expression slice bounds stay within `line`.
+use {omega}/language/core/collections/slice.omg;
+
+public const MAX_LINE_BYTES: u64 = 4096;
+public const DEFAULT_LIMIT: u64 = 100;
+public const MAX_LIMIT: u64 = 4096;
+public const DEFAULT_BYTES_LENGTH: u64 = 256;
+public const MAX_BYTES_LENGTH: u64 = 65536;
+
+public const KIND_INVALID: u8 = 0;
+public const KIND_EMPTY: u8 = 1;
+public const KIND_SUMMARY: u8 = 2;
+public const KIND_PACKET: u8 = 3;
+public const KIND_TREE: u8 = 4;
+public const KIND_BYTES: u8 = 5;
+public const KIND_QUERY: u8 = 6;
+public const KIND_TIMELINE: u8 = 7;
+public const KIND_CONVERSATIONS: u8 = 8;
+public const KIND_FLOW: u8 = 9;
+public const KIND_FOLLOW: u8 = 10;
+public const KIND_QUIT: u8 = 11;
+
+public data Command [copy] {
+    # 1 kind: u8;
+    # 2 arg1: u64;
+    # 3 arg2: u64;
+    # 4 limit: u64;
+    # 5 offset: u64;
+    # 6 expr_start: u64;
+    # 7 expr_end: u64;
+}
+
+data Span [copy] {
+    # 1 start: u64;
+    # 2 end: u64;
+}
+
+data Number [copy] {
+    # 1 ok: bool8;
+    # 2 value: u64;
+}
+
+data PageOpts [copy] {
+    # 1 ok: bool8;
+    # 2 limit: u64;
+    # 3 offset: u64;
+    # 4 cursor: u64;
+}
+
+machine is_space(
+    ch: u8
+) -> bool8
+    reaches none
+{
+    ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+machine trim_end(
+    line: @[u8],
+    end: u64
+) -> u64
+    requires end <= line.length
+    ensures result <= end
+    terminates by end
+    reaches none
+{
+    let last_space: bool8 = match end > 0 {
+        true -> is_space(line[end - 1]),
+        false -> false
+    };
+    transition {
+        end == 0 -> 0,
+        !last_space -> end,
+        _ -> trim_end(line, end - 1)
+    }
+}
+
+machine skip_spaces(
+    line: @[u8],
+    pos: u64,
+    end: u64
+) -> u64
+    requires pos <= end && end <= line.length
+    ensures result >= pos && result <= end
+    terminates by end - pos
+    reaches none
+{
+    let at_space: bool8 = match pos < end {
+        true -> is_space(line[pos]),
+        false -> false
+    };
+    transition {
+        pos >= end -> end,
+        !at_space -> pos,
+        _ -> skip_spaces(line, pos + 1, end)
+    }
+}
+
+machine next_token(
+    line: @[u8],
+    pos: u64,
+    end: u64
+) -> Span
+    requires pos <= end && end <= line.length
+    ensures result.start >= pos && result.start <= result.end && result.end <= end
+    reaches none
+{
+    let start: u64 = skip_spaces(line, pos, end);
+    let stop: u64 = scan_word(line, start, end);
+    Span { start: start, end: stop }
+
+    machine scan_word(
+        line: @[u8],
+        at: u64,
+        end: u64
+    ) -> u64
+        requires at <= end && end <= line.length
+        ensures result >= at && result <= end
+        terminates by end - at
+    {
+        let at_space: bool8 = match at < end {
+            true -> is_space(line[at]),
+            false -> false
+        };
+        transition {
+            at >= end -> end,
+            at_space -> at,
+            _ -> scan_word(line, at + 1, end)
+        }
+    }
+}
+
+machine parse_u64(
+    bytes: @[u8]
+) -> Number
+    reaches none
+{
+    transition bytes.length == 0 {
+        true -> Number { .. },
+        false -> digits(bytes, 0, 0)
+    }
+
+    machine digits(
+        bytes: @[u8],
+        idx: u64,
+        acc: u64
+    ) -> Number
+        requires idx <= bytes.length
+        terminates by bytes.length - idx
+    {
+        transition idx >= bytes.length {
+            true -> Number { ok: true, value: acc },
+            false -> step_digit(bytes, idx, acc)
+        }
+    }
+
+    machine step_digit(
+        bytes: @[u8],
+        idx: u64,
+        acc: u64
+    ) -> Number
+        requires idx < bytes.length
+        terminates by bytes.length - idx
+    {
+        let ch: u8 = bytes[idx];
+        let is_digit: bool8 = ch >= 48 && ch <= 57;
+        let d: u64 = match is_digit {
+            true -> (ch - 48) as u64,
+            false -> 0
+        };
+        let overflow: bool8 = acc > 1844674407370955161 || (acc == 1844674407370955161 && d > 5);
+        transition {
+            !is_digit || overflow -> Number { .. },
+            _ -> digits(bytes, idx + 1, acc * 10 + d)
+        }
+    }
+}
+
+// Parse optional `--limit L` and `--offset O` flags in either order.
+machine parse_page_opts(
+    line: @[u8],
+    pos: u64,
+    end: u64,
+    allow_trailing: bool8
+) -> PageOpts
+    requires pos <= end && end <= line.length
+    ensures result.cursor <= end && result.limit <= MAX_LIMIT
+    reaches none
+{
+    loop_opts(line, pos, end, DEFAULT_LIMIT, 0, false, false, allow_trailing, 4)
+
+    machine loop_opts(
+        line: @[u8],
+        at: u64,
+        end: u64,
+        limit: u64,
+        offset: u64,
+        seen_limit: bool8,
+        seen_offset: bool8,
+        allow_trailing: bool8,
+        fuel: u64
+    ) -> PageOpts
+        requires at <= end && end <= line.length && limit >= 1 && limit <= MAX_LIMIT
+        ensures result.cursor <= end && result.limit <= MAX_LIMIT
+        terminates by fuel
+    {
+        let tok: Span = next_token(line, at, end);
+        let tok_len: u64 = tok.end - tok.start;
+        let is_lim: bool8 = tok_len == 7 && |slice|::bytes_equal(@line[tok.start..tok.end], "--limit");
+        let is_off: bool8 = tok_len == 8 && |slice|::bytes_equal(@line[tok.start..tok.end], "--offset");
+        transition {
+            tok.start == tok.end -> PageOpts { ok: true, limit: limit, offset: offset, cursor: tok.start },
+            fuel == 0 -> PageOpts { ok: false, .. },
+            is_lim && !seen_limit -> read_limit(line, tok.end, end, offset, seen_offset, allow_trailing, fuel - 1),
+            is_off && !seen_offset -> read_offset(line, tok.end, end, limit, seen_limit, allow_trailing, fuel - 1),
+            allow_trailing && !is_lim && !is_off -> PageOpts { ok: true, limit: limit, offset: offset, cursor: tok.start },
+            _ -> PageOpts { ok: false, .. }
+        }
+    }
+
+    machine read_limit(
+        line: @[u8],
+        at: u64,
+        end: u64,
+        offset: u64,
+        seen_offset: bool8,
+        allow_trailing: bool8,
+        fuel: u64
+    ) -> PageOpts
+        requires at <= end && end <= line.length
+        ensures result.cursor <= end && result.limit <= MAX_LIMIT
+        terminates by fuel
+    {
+        let val_tok: Span = next_token(line, at, end);
+        let parsed: Number = parse_u64(@line[val_tok.start..val_tok.end]);
+        transition {
+            !parsed.ok || parsed.value == 0 || parsed.value > MAX_LIMIT -> PageOpts { ok: false, .. },
+            _ -> loop_opts(line, val_tok.end, end, parsed.value, offset, true, seen_offset, allow_trailing, fuel)
+        }
+    }
+
+    machine read_offset(
+        line: @[u8],
+        at: u64,
+        end: u64,
+        limit: u64,
+        seen_limit: bool8,
+        allow_trailing: bool8,
+        fuel: u64
+    ) -> PageOpts
+        requires at <= end && end <= line.length && limit >= 1 && limit <= MAX_LIMIT
+        ensures result.cursor <= end && result.limit <= MAX_LIMIT
+        terminates by fuel
+    {
+        let val_tok: Span = next_token(line, at, end);
+        let parsed: Number = parse_u64(@line[val_tok.start..val_tok.end]);
+        transition {
+            !parsed.ok -> PageOpts { ok: false, .. },
+            _ -> loop_opts(line, val_tok.end, end, limit, parsed.value, seen_limit, true, allow_trailing, fuel)
+        }
+    }
+}
+
+public machine parse(
+    line: @[u8]
+) -> Command
+    ensures result.expr_start <= result.expr_end && result.expr_end <= line.length
+    reaches none
+{
+    let end: u64 = trim_end(line, line.length);
+    let verb: Span = next_token(line, 0, end);
+    transition {
+        line.length > MAX_LINE_BYTES -> Command { kind: KIND_INVALID, .. },
+        verb.start == verb.end -> Command { kind: KIND_EMPTY, .. },
+        _ -> dispatch_verb(line, verb.start, verb.end, end)
+    }
+
+    machine dispatch_verb(
+        line: @[u8],
+        v_start: u64,
+        v_end: u64,
+        end: u64
+    ) -> Command
+        requires v_start < v_end && v_end <= end && end <= line.length
+        ensures result.expr_start <= result.expr_end && result.expr_end <= line.length
+    {
+        let word: @[u8] = @line[v_start..v_end];
+        let vlen: u64 = v_end - v_start;
+        let verb_kind: u8 = match {
+            vlen == 7 && |slice|::bytes_equal(word, "summary") -> KIND_SUMMARY,
+            (vlen == 4 && |slice|::bytes_equal(word, "quit")) || (vlen == 4 && |slice|::bytes_equal(word, "exit")) -> KIND_QUIT,
+            vlen == 6 && |slice|::bytes_equal(word, "packet") -> KIND_PACKET,
+            vlen == 4 && |slice|::bytes_equal(word, "tree") -> KIND_TREE,
+            vlen == 6 && |slice|::bytes_equal(word, "follow") -> KIND_FOLLOW,
+            vlen == 5 && |slice|::bytes_equal(word, "bytes") -> KIND_BYTES,
+            vlen == 5 && |slice|::bytes_equal(word, "query") -> KIND_QUERY,
+            vlen == 8 && |slice|::bytes_equal(word, "timeline") -> KIND_TIMELINE,
+            vlen == 13 && |slice|::bytes_equal(word, "conversations") -> KIND_CONVERSATIONS,
+            vlen == 4 && |slice|::bytes_equal(word, "flow") -> KIND_FLOW,
+            _ -> KIND_INVALID
+        };
+        transition {
+            verb_kind == KIND_SUMMARY -> finish_no_args(line, v_end, end, KIND_SUMMARY),
+            verb_kind == KIND_QUIT -> finish_no_args(line, v_end, end, KIND_QUIT),
+            verb_kind == KIND_PACKET -> parse_one_positive(line, v_end, end, KIND_PACKET),
+            verb_kind == KIND_TREE -> parse_one_positive(line, v_end, end, KIND_TREE),
+            verb_kind == KIND_FOLLOW -> parse_one_positive(line, v_end, end, KIND_FOLLOW),
+            verb_kind == KIND_BYTES -> parse_bytes_cmd(line, v_end, end),
+            verb_kind == KIND_QUERY -> parse_query_cmd(line, v_end, end),
+            verb_kind == KIND_TIMELINE -> parse_timeline_cmd(line, v_end, end),
+            verb_kind == KIND_CONVERSATIONS -> parse_convs_cmd(line, v_end, end),
+            verb_kind == KIND_FLOW -> parse_flow_cmd(line, v_end, end),
+            _ -> Command { kind: KIND_INVALID, .. }
+        }
+    }
+
+    machine finish_no_args(
+        line: @[u8],
+        at: u64,
+        end: u64,
+        kind: u8
+    ) -> Command
+        requires at <= end && end <= line.length
+        ensures result.expr_start <= result.expr_end && result.expr_end <= line.length
+    {
+        let extra: Span = next_token(line, at, end);
+        transition extra.start == extra.end {
+            true -> Command { kind: kind, .. },
+            false -> Command { kind: KIND_INVALID, .. }
+        }
+    }
+
+    machine parse_one_positive(
+        line: @[u8],
+        at: u64,
+        end: u64,
+        kind: u8
+    ) -> Command
+        requires at <= end && end <= line.length
+        ensures result.expr_start <= result.expr_end && result.expr_end <= line.length
+    {
+        let tok: Span = next_token(line, at, end);
+        let parsed: Number = parse_u64(@line[tok.start..tok.end]);
+        let extra: Span = next_token(line, tok.end, end);
+        transition {
+            !parsed.ok || parsed.value == 0 || extra.start != extra.end -> Command { kind: KIND_INVALID, .. },
+            _ -> Command { kind: kind, arg1: parsed.value, .. }
+        }
+    }
+
+    machine parse_bytes_cmd(
+        line: @[u8],
+        at: u64,
+        end: u64
+    ) -> Command
+        requires at <= end && end <= line.length
+        ensures result.expr_start <= result.expr_end && result.expr_end <= line.length
+    {
+        let num_tok: Span = next_token(line, at, end);
+        let num: Number = parse_u64(@line[num_tok.start..num_tok.end]);
+        let off_tok: Span = next_token(line, num_tok.end, end);
+        let has_off: bool8 = off_tok.start < off_tok.end;
+        let off: Number = match has_off {
+            true -> parse_u64(@line[off_tok.start..off_tok.end]),
+            false -> Number { ok: true, value: 0 }
+        };
+        let len_tok: Span = next_token(line, off_tok.end, end);
+        let has_len: bool8 = len_tok.start < len_tok.end;
+        let length: Number = match has_len {
+            true -> parse_u64(@line[len_tok.start..len_tok.end]),
+            false -> Number { ok: true, value: DEFAULT_BYTES_LENGTH }
+        };
+        let extra: Span = next_token(line, len_tok.end, end);
+        transition {
+            !num.ok || num.value == 0 || !off.ok || !length.ok -> Command { kind: KIND_INVALID, .. },
+            length.value == 0 || length.value > MAX_BYTES_LENGTH || extra.start != extra.end -> Command { kind: KIND_INVALID, .. },
+            _ -> Command {
+                    kind: KIND_BYTES,
+                    arg1: num.value,
+                    arg2: off.value,
+                    limit: length.value,
+                    ..
+                }
+        }
+    }
+
+    machine parse_query_cmd(
+        line: @[u8],
+        at: u64,
+        end: u64
+    ) -> Command
+        requires at <= end && end <= line.length
+        ensures result.expr_start <= result.expr_end && result.expr_end <= line.length
+    {
+        let opts: PageOpts = parse_page_opts(line, at, end, true);
+        transition {
+            !opts.ok -> Command { kind: KIND_INVALID, .. },
+            opts.cursor >= end -> Command { kind: KIND_INVALID, .. },
+            _ -> Command {
+                    kind: KIND_QUERY,
+                    limit: opts.limit,
+                    offset: opts.offset,
+                    expr_start: opts.cursor,
+                    expr_end: end,
+                    ..
+                }
+        }
+    }
+
+    machine parse_timeline_cmd(
+        line: @[u8],
+        at: u64,
+        end: u64
+    ) -> Command
+        requires at <= end && end <= line.length
+        ensures result.expr_start <= result.expr_end && result.expr_end <= line.length
+    {
+        let t0_tok: Span = next_token(line, at, end);
+        let t0: Number = parse_u64(@line[t0_tok.start..t0_tok.end]);
+        let t1_tok: Span = next_token(line, t0_tok.end, end);
+        let t1: Number = parse_u64(@line[t1_tok.start..t1_tok.end]);
+        let opts: PageOpts = parse_page_opts(line, t1_tok.end, end, false);
+        transition {
+            !t0.ok || !t1.ok || t0.value > t1.value || !opts.ok -> Command { kind: KIND_INVALID, .. },
+            _ -> Command {
+                    kind: KIND_TIMELINE,
+                    arg1: t0.value,
+                    arg2: t1.value,
+                    limit: opts.limit,
+                    offset: opts.offset,
+                    ..
+                }
+        }
+    }
+
+    machine parse_convs_cmd(
+        line: @[u8],
+        at: u64,
+        end: u64
+    ) -> Command
+        requires at <= end && end <= line.length
+        ensures result.expr_start <= result.expr_end && result.expr_end <= line.length
+    {
+        let opts: PageOpts = parse_page_opts(line, at, end, false);
+        transition !opts.ok {
+            true -> Command { kind: KIND_INVALID, .. },
+            false -> Command {
+                    kind: KIND_CONVERSATIONS,
+                    limit: opts.limit,
+                    offset: opts.offset,
+                    ..
+                }
+        }
+    }
+
+    machine parse_flow_cmd(
+        line: @[u8],
+        at: u64,
+        end: u64
+    ) -> Command
+        requires at <= end && end <= line.length
+        ensures result.expr_start <= result.expr_end && result.expr_end <= line.length
+    {
+        let tok: Span = next_token(line, at, end);
+        let num: Number = parse_u64(@line[tok.start..tok.end]);
+        let opts: PageOpts = parse_page_opts(line, tok.end, end, false);
+        transition {
+            !num.ok || num.value == 0 || !opts.ok -> Command { kind: KIND_INVALID, .. },
+            _ -> Command {
+                    kind: KIND_FLOW,
+                    arg1: num.value,
+                    limit: opts.limit,
+                    offset: opts.offset,
+                    ..
+                }
+        }
+    }
+}

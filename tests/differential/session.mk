@@ -1,0 +1,79 @@
+# Headless indexed session engine differential & adversarial suite.
+# Run from the repository root after `make inspect`:
+#   make -f tests/differential/session.mk check
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+INSPECT ?= build/inspect/inspect
+TSHARK ?= tshark
+FIXTURES := tools/inspect/fixtures
+D := build/differential/session
+
+.PHONY: check
+check:
+	mkdir -p $(D)
+	# 1. Byte-for-byte parity with batch `inspect` and `inspect --tree` on PCAP & PCAPNG under 3 MiB stack.
+	(ulimit -s 3072; printf 'summary\npacket 1\npacket 2\ntree 1\ntree 2\nquit\n' | timeout 10 $(INSPECT) tests/replay/dns.pcap --session) >$(D)/dns-session.jsonl
+	timeout 10 $(INSPECT) tests/replay/dns.pcap </dev/null >$(D)/dns-batch.jsonl
+	timeout 10 $(INSPECT) tests/replay/dns.pcap --tree </dev/null >$(D)/dns-tree.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==2 and .packets==2 and .truncated==false and .flows==1' $(D)/dns-session.jsonl >/dev/null
+	sed -n '3p' $(D)/dns-session.jsonl | cmp - <(sed -n '1p' $(D)/dns-batch.jsonl)
+	sed -n '4p' $(D)/dns-session.jsonl | cmp - <(sed -n '2p' $(D)/dns-batch.jsonl)
+	sed -n '5p' $(D)/dns-session.jsonl | cmp - <(sed -n '1p' $(D)/dns-tree.jsonl)
+	sed -n '6p' $(D)/dns-session.jsonl | cmp - <(sed -n '2p' $(D)/dns-tree.jsonl)
+	jq -e 'select(.kind=="session_closed") | .requests==5' $(D)/dns-session.jsonl >/dev/null
+
+	# PCAPNG multi-section capture with untimed packet 1 + timed packet 2.
+	(ulimit -s 3072; printf 'packet 1\npacket 2\ntree 2\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/section-selection.pcapng --session) >$(D)/pcapng-session.jsonl
+	timeout 10 $(INSPECT) $(FIXTURES)/section-selection.pcapng </dev/null >$(D)/pcapng-batch.jsonl
+	timeout 10 $(INSPECT) $(FIXTURES)/section-selection.pcapng --tree </dev/null >$(D)/pcapng-tree.jsonl
+	sed -n '2p' $(D)/pcapng-session.jsonl | cmp - <(sed -n '1p' $(D)/pcapng-batch.jsonl)
+	sed -n '3p' $(D)/pcapng-session.jsonl | cmp - <(sed -n '2p' $(D)/pcapng-batch.jsonl)
+	sed -n '4p' $(D)/pcapng-session.jsonl | cmp - <(sed -n '2p' $(D)/pcapng-tree.jsonl)
+
+	# 2. Raw byte slice parity against exact PCAP frame bytes and TShark frame length.
+	(ulimit -s 3072; printf 'bytes 1 0 14\nbytes 1 14 20\nbytes 2 0 14\nquit\n' | timeout 10 $(INSPECT) tests/replay/dns.pcap --session) >$(D)/bytes.jsonl
+	tshark_len=$$(timeout 15 $(TSHARK) -n -r tests/replay/dns.pcap -Y 'frame.number==1' -T fields -e frame.cap_len); \
+	jq -e --argjson len "$$tshark_len" 'select(.kind=="session_bytes" and .packet==1 and .offset==0) | .captured==$$len and .length==14 and .hex=="0200000000020200000000010800"' $(D)/bytes.jsonl >/dev/null
+	python3 -c 'import json; b=open("tests/replay/dns.pcap","rb").read(); rows=[json.loads(l) for l in open("$(D)/bytes.jsonl") if "\"session_bytes\"" in l]; assert rows[0]["hex"]==b[40:54].hex(); assert rows[1]["hex"]==b[54:74].hex(); assert rows[2]["hex"]==b[128:142].hex()'
+
+	# 3. Indexed query + pagination + stream/flow filters differentially checked against batch `inspect --where` and TShark.
+	(ulimit -s 3072; printf 'query tcp.stream=1 && flow.reverse=true\nquery --limit 1 --offset 1 tcp.stream=1 && flow.reverse=true\nconversations\nflow 9\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session) >$(D)/app-session.jsonl
+	timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --where 'tcp.stream=1 && flow.reverse=true' </dev/null >$(D)/app-batch.jsonl
+	jq -c 'select(.packet != null)' $(D)/app-session.jsonl | head -n 2 | cmp - $(D)/app-batch.jsonl
+	tshark_pkts=$$(timeout 15 $(TSHARK) -n -r $(FIXTURES)/application.pcap -Y 'tcp.stream==1 && tcp.srcport==443' -T fields -e frame.number | paste -sd, -); \
+	session_pkts=$$(jq -r 'select(.packet != null) | .packet' $(D)/app-session.jsonl | head -n 2 | paste -sd, -); \
+	test "$$tshark_pkts" = "$$session_pkts"
+	# Paginated second query returned only packet 14 (offset 1, limit 1).
+	jq -e '[.[] | select(.kind=="query_done")] | .[0].matched==2 and .[0].emitted==2 and .[1].matched==2 and .[1].emitted==1' -s $(D)/app-session.jsonl >/dev/null
+	jq -e 'select(.kind=="conversations_done") | .total==2 and .emitted==2' $(D)/app-session.jsonl >/dev/null
+	jq -e 'select(.kind=="flow_done") | .first==9 and .matched==6 and .emitted==6' $(D)/app-session.jsonl >/dev/null
+
+	# 4. Timeline range slice matches indexed timestamps and stops early when limit is reached.
+	(ulimit -s 3072; printf 'timeline 1000000 3000000\ntimeline 2000000 5000000 --limit 2 --offset 1\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/export.pcap --session) >$(D)/timeline.jsonl
+	jq -e '[.[] | select(.kind=="timeline_done")] | .[0].scanned==7 and .[0].matched==3 and .[0].emitted==3 and .[1].scanned==4 and .[1].matched==3 and .[1].emitted==2' -s $(D)/timeline.jsonl >/dev/null
+
+	# 5. Follow TCP stream in session matches batch `--follow 1 --raw-a` and `--raw-b`.
+	(ulimit -s 3072; printf 'follow 1\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/export.pcap --session) >$(D)/follow.jsonl
+	jq -e 'select(.kind=="session_follow") | .first==1 and .packets==7 and .bytes_a==5 and .bytes_b==1 and .complete_a==true and .complete_b==true and .preview_a_hex=="00ff41420a" and .preview_b_hex=="52"' $(D)/follow.jsonl >/dev/null
+
+	# 6. Bounded capacity truncation (`--capacity 2`) reports truncated=true and refuses out-of-range packets cleanly.
+	(ulimit -s 3072; printf 'packet 2\npacket 3\nsummary\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session --capacity 2) >$(D)/capped.jsonl
+	jq -e 'select(.kind=="session_ready") | .indexed==2 and .packets==14 and .capacity==2 and .truncated==true' $(D)/capped.jsonl >/dev/null
+	jq -e 'select(.packet==2) | .packet==2' $(D)/capped.jsonl >/dev/null
+	jq -e 'select(.kind=="session_error") | .code==8' $(D)/capped.jsonl >/dev/null
+	jq -e 'select(.kind=="session_summary") | .indexed==2 and .packets==14 and .truncated==true' $(D)/capped.jsonl >/dev/null
+
+	# 7. Adversarial recovery: overlong >4096-byte command line + invalid commands keep session alive; clean EOF closes session.
+	python3 -c 'import sys; sys.stdout.write("A"*5000 + "\nunknown 1\npacket 0\ntimeline 500 100\nquery bad!!!\nsummary\n")' | (ulimit -s 3072; timeout 10 $(INSPECT) tests/replay/dns.pcap --session) >$(D)/adversarial.jsonl
+	jq -e '[.[] | select(.kind=="session_error") | .code] == [4, 2, 2, 2, 2]' -s $(D)/adversarial.jsonl >/dev/null
+	jq -e 'select(.kind=="session_summary") | .indexed==2 and .packets==2' $(D)/adversarial.jsonl >/dev/null
+	jq -e 'select(.kind=="session_closed") | .requests==6' $(D)/adversarial.jsonl >/dev/null
+
+	# 8. Refusals: non-seekable capture pipe exits 3; invalid --session CLI arguments exit 2.
+	status=0; cat tests/replay/dns.pcap | timeout 10 $(INSPECT) /dev/stdin --session >$(D)/refused 2>$(D)/refused.err || status=$$?; \
+	test $$status = 3; test ! -s $(D)/refused
+	for args in '--capacity' '--capacity 0' '--capacity 4194305' '--capacity 8 extra' '--unknown'; do \
+	  status=0; timeout 10 $(INSPECT) tests/replay/dns.pcap --session $$args </dev/null >$(D)/refused 2>/dev/null || status=$$?; \
+	  test $$status = 2; test ! -s $(D)/refused; \
+	done
+	@echo "session differential suite passed"

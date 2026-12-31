@@ -1,0 +1,232 @@
+// Compact, fixed-size packet index entries for bounded O(1) random-access
+// capture sessions. Pure metadata only; no file or host I/O.
+use observe.omg;
+use {network_packet}/inspect.omg as packet;
+
+public const FLAG_HAS_TIME: u8 = 1;
+public const FLAG_REVERSE: u8 = 2;
+public const FLAG_FRAGMENTED: u8 = 4;
+public const FLAG_EXPERT: u8 = 8;
+
+public const DEFAULT_CAPACITY: u64 = 65536;
+public const MAX_CAPACITY: u64 = 4194304;
+
+public data PacketEntry [copy] {
+    # 1 file_offset: u64;
+    # 2 timestamp: u64;
+    # 3 protocol_mask: u64;
+    # 4 offset_seconds: i64;
+    # 5 captured: u32;
+    # 6 original: u32;
+    # 7 flow_first: u32;
+    # 8 section: u32;
+    # 9 interface_id: u32;
+    # 10 link_type: u16;
+    # 11 src_port: u16;
+    # 12 dst_port: u16;
+    # 13 transport_protocol: u8;
+    # 14 flags: u8;
+    # 15 resolution: u8;
+    # 16 flow_stream: u16;
+}
+
+public data IndexSummary [copy] {
+    # 1 indexed: u64;
+    # 2 total_packets: u64;
+    # 3 captured_bytes: u64;
+    # 4 original_bytes: u64;
+    # 5 protocol_mask: u64;
+    # 6 has_time: bool8;
+    # 7 first_time: u64;
+    # 8 last_time: u64;
+    # 9 truncated: bool8;
+}
+
+public machine build_entry(
+    file_offset: u64,
+    captured: u64,
+    original: u64,
+    link_type: u64,
+    section: u64,
+    interface_id: u64,
+    has_time: bool8,
+    timestamp: u64,
+    resolution: u64,
+    offset_seconds: i64,
+    report: @|packet|::Report,
+    item: |observe|::Observation,
+    flow_stream: u64
+) -> PacketEntry
+    reaches none
+{
+    let cap32: u32 = match captured > 0xffffffff {
+        true -> 0xffffffff,
+        false -> captured as u32
+    };
+    let orig32: u32 = match original > 0xffffffff {
+        true -> 0xffffffff,
+        false -> original as u32
+    };
+    let flow32: u32 = match item.first > 0xffffffff {
+        true -> 0xffffffff,
+        false -> item.first as u32
+    };
+    let stream16: u16 = match flow_stream > 65535 {
+        true -> 65535,
+        false -> flow_stream as u16
+    };
+    let lt16: u16 = match link_type > 65535 {
+        true -> 65535,
+        false -> link_type as u16
+    };
+    let sec32: u32 = match section > 0xffffffff {
+        true -> 0xffffffff,
+        false -> section as u32
+    };
+    let if32: u32 = match interface_id > 0xffffffff {
+        true -> 0xffffffff,
+        false -> interface_id as u32
+    };
+    let res8: u8 = match resolution > 255 {
+        true -> 255,
+        false -> resolution as u8
+    };
+    let f_time: u8 = match has_time {
+        true -> FLAG_HAS_TIME,
+        false -> 0
+    };
+    let f_rev: u8 = match item.reverse {
+        true -> FLAG_REVERSE,
+        false -> 0
+    };
+    let f_frag: u8 = match report.fragmented {
+        true -> FLAG_FRAGMENTED,
+        false -> 0
+    };
+    let f_exp: u8 = match report.status != |packet|::OK {
+        true -> FLAG_EXPERT,
+        false -> 0
+    };
+    PacketEntry {
+        file_offset: file_offset,
+        timestamp: match has_time {
+            true -> timestamp,
+            false -> 0
+        },
+        protocol_mask: report.protocols,
+        offset_seconds: match has_time {
+            true -> offset_seconds,
+            false -> 0
+        },
+        captured: cap32,
+        original: orig32,
+        flow_first: flow32,
+        section: sec32,
+        interface_id: if32,
+        link_type: lt16,
+        src_port: report.transport.source.port,
+        dst_port: report.transport.destination.port,
+        transport_protocol: report.transport.protocol,
+        flags: f_time | f_rev | f_frag | f_exp,
+        resolution: res8,
+        flow_stream: stream16
+    }
+}
+
+public machine record_packet(
+    entries: @mutable [PacketEntry],
+    summary: @mutable IndexSummary,
+    entry: PacketEntry
+) -> bool8
+    requires summary.indexed <= entries.length && summary.indexed <= summary.total_packets
+    ensures summary.indexed <= entries.length && summary.indexed <= summary.total_packets
+    reaches none
+{
+    let next_total: u64 = match summary.total_packets < 0xffffffffffffffff {
+        true -> summary.total_packets + 1,
+        false -> summary.total_packets
+    };
+    summary.total_packets = next_total;
+    summary.captured_bytes = summary.captured_bytes +| (entry.captured as u64);
+    summary.original_bytes = summary.original_bytes +| (entry.original as u64);
+    summary.protocol_mask = summary.protocol_mask | entry.protocol_mask;
+    match (entry.flags & FLAG_HAS_TIME) != 0 {
+        false -> {},
+        true ->
+            match !summary.has_time {
+                true -> {
+                    summary.has_time = true;
+                    summary.first_time = entry.timestamp;
+                    summary.last_time = entry.timestamp;
+                },
+                false -> {
+                    match entry.timestamp < summary.first_time {
+                        true -> {
+                            summary.first_time = entry.timestamp;
+                        },
+                        false -> {}
+                    };
+                    match entry.timestamp > summary.last_time {
+                        true -> {
+                            summary.last_time = entry.timestamp;
+                        },
+                        false -> {}
+                    };
+                }
+            }
+    };
+    let slot: u64 = summary.indexed;
+    let stored: bool8 = match slot < entries.length && slot < next_total {
+        true -> {
+            entries[slot] = entry;
+            summary.indexed = slot + 1;
+            true
+        },
+        false -> {
+            summary.truncated = true;
+            false
+        }
+    };
+    stored
+}
+
+public machine in_time_range(
+    entry: @PacketEntry,
+    start_ticks: u64,
+    end_ticks: u64
+) -> bool8
+    reaches none
+{
+    (entry.flags & FLAG_HAS_TIME) != 0 && start_ticks <= end_ticks && entry.timestamp >= start_ticks && entry.timestamp <= end_ticks
+}
+
+public machine matches_flow(
+    entry: @PacketEntry,
+    flow_first: u64
+) -> bool8
+    reaches none
+{
+    flow_first > 0 && (entry.flow_first as u64) == flow_first
+}
+
+public machine matches_mask(
+    entry: @PacketEntry,
+    required_mask: u64
+) -> bool8
+    reaches none
+{
+    (entry.protocol_mask & required_mask) == required_mask
+}
+
+public machine valid_packet_number(
+    summary: @IndexSummary,
+    number: u64
+) -> bool8
+    ensures !result || (number >= 1 && number <= summary.indexed)
+    reaches none
+{
+    transition number >= 1 && number <= summary.indexed {
+        true -> true,
+        false -> false
+    }
+}
