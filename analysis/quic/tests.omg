@@ -1,8 +1,11 @@
 use flight.omg;
 use attempt.omg;
 use connection.omg;
+use http3.omg as h3;
+use {network_http3_wire}/qpack.omg;
 use {network_quic}/wire.omg;
 use {network_dissector}/udp.omg as ext;
+use {omega}/language/core/collections/slice.omg;
 use observe.omg as quic;
 public trait ObserverTests {
     machine run()
@@ -280,4 +283,82 @@ machine flight_refusals()
     |flight|::retain(@mutable offered, 1, true, |wire|::INITIAL);
     |flight|::retain(@mutable offered, 2, false, |wire|::NEGOTIATION);
     check(|flight|::status(@offered) == |flight|::Status::Complete);
+}
+
+machine h3_field_eq(
+    block: @|qpack|::Block,
+    index: u64,
+    name: @[u8],
+    value: @[u8]
+) -> bool8 {
+    let ok: bool8 = match index < block.count && index < 128 {
+        true -> {
+            let f: |qpack|::Field = block.fields[index];
+            f.start <= f.middle && f.middle <= f.end && f.end <= block.size && block.size <= 16384 && |slice|::bytes_equal(
+                @block.bytes[f.start..f.middle],
+                name
+            ) && |slice|::bytes_equal(@block.bytes[f.middle..f.end], value)
+        },
+        false -> false
+    };
+    ok
+}
+
+machine http3_dynamic_qpack_exchange()
+    satisfies ObserverTests::run
+{
+    mutable conn: |h3|::Http3Conn;
+    mutable block: |qpack|::Block;
+    // 1. Server control stream (stream_id=3): stream type 0x00, SETTINGS frame (0x04 len=6: QPACK_MAX_TABLE_CAPACITY=4096 [01 50 00], QPACK_BLOCKED_STREAMS=16 [07 10]).
+    let srv_ctrl: [u8; 8] = [0x00, 0x04, 0x05, 0x01, 0x50, 0x00, 0x07, 0x10];
+    check(|h3|::ingest_stream(@mutable conn, false, 3, 0, @srv_ctrl[..], false));
+    let e_set: |h3|::Event = |h3|::next_event(@mutable conn, @mutable block);
+    check(e_set.kind == |h3|::EVENT_SETTINGS && !e_set.is_client && e_set.stream_id == 3 && e_set.value == 4096 && e_set.aux2 == 16);
+
+    // 2. Client request stream (stream_id=0) arrives BEFORE client QPACK encoder stream!
+    // HEADERS frame (0x01, len=5): EncodedRIC=3 (RIC=2), Sign=1 DeltaBase=1 (Base=0), :method GET (0xd1), Post-Base 0 (0x10), Post-Base 1 (0x11)
+    // Followed by DATA frame (0x00, len=4, "ping") with FIN.
+    let cli_req: [u8; 13] = [
+        0x01, 0x05, 0x03, 0x81, 0xd1, 0x10, 0x11, 0x00, 0x04, 112, 105, 110, 103
+    ];
+    check(|h3|::ingest_stream(@mutable conn, true, 0, 0, @cli_req[..], true));
+    let e_blk: |h3|::Event = |h3|::next_event(@mutable conn, @mutable block);
+    check(e_blk.kind == |h3|::EVENT_BLOCKED && e_blk.stream_id == 0 && e_blk.value == 2);
+    // Repeated drain while blocked returns EVENT_NONE without failing.
+    check(|h3|::next_event(@mutable conn, @mutable block).kind == |h3|::EVENT_NONE);
+
+    // 3. Client QPACK encoder stream (stream_id=6): stream type 0x02, SetCap=220, Insert :authority=www.example.com, Insert :path=/sample/path.
+    let cli_enc: [u8; 35] = [
+        0x02, 0x3f, 0xbd, 0x01, 0xc0, 0x0f, 119, 119, 119, 46, 101, 120, 97, 109, 112, 108, 101, 46, 99, 111, 109, 0xc1, 0x0c, 47, 115, 97, 109, 112, 108, 101,
+        47, 112, 97, 116, 104
+    ];
+    check(|h3|::ingest_stream(@mutable conn, true, 6, 0, @cli_enc[..], false));
+    // Priority pass drains encoder stream first, advancing insert_count to 2.
+    let e_enc: |h3|::Event = |h3|::next_event(@mutable conn, @mutable block);
+    check(e_enc.kind == |h3|::EVENT_QPACK_ENCODER && e_enc.is_client && e_enc.value == 3 && e_enc.aux1 == 2);
+
+    // 4. Next drain automatically unblocks stream 0 HEADERS, then emits DATA with FIN!
+    let e_hdr: |h3|::Event = |h3|::next_event(@mutable conn, @mutable block);
+    check(e_hdr.kind == |h3|::EVENT_HEADERS && e_hdr.is_client && e_hdr.stream_id == 0 && e_hdr.value == 2 && e_hdr.aux2 == 3 && !e_hdr.fin);
+    check(h3_field_eq(@block, 0, ":method", "GET"));
+    check(h3_field_eq(@block, 1, ":authority", "www.example.com"));
+    check(h3_field_eq(@block, 2, ":path", "/sample/path"));
+
+    let e_dat: |h3|::Event = |h3|::next_event(@mutable conn, @mutable block);
+    check(e_dat.kind == |h3|::EVENT_DATA && e_dat.is_client && e_dat.stream_id == 0 && e_dat.value == 4 && e_dat.fin);
+
+    // 5. Server response on stream 0: HEADERS (:status 200 = 0xd9) + DATA ("ok") + FIN, plus GOAWAY(4) on stream 3.
+    let srv_resp: [u8; 9] = [0x01, 0x03, 0x00, 0x00, 0xd9, 0x00, 0x02, 111, 107];
+    let srv_goaway: [u8; 3] = [0x07, 0x01, 0x04];
+    check(|h3|::ingest_stream(@mutable conn, false, 0, 0, @srv_resp[..], true));
+    check(|h3|::ingest_stream(@mutable conn, false, 3, 8, @srv_goaway[..], false));
+
+    let e_go: |h3|::Event = |h3|::next_event(@mutable conn, @mutable block);
+    check(e_go.kind == |h3|::EVENT_GOAWAY && !e_go.is_client && e_go.value == 4);
+    let e_rh: |h3|::Event = |h3|::next_event(@mutable conn, @mutable block);
+    check(e_rh.kind == |h3|::EVENT_HEADERS && !e_rh.is_client && e_rh.stream_id == 0 && e_rh.aux2 == 1);
+    check(h3_field_eq(@block, 0, ":status", "200"));
+    let e_rd: |h3|::Event = |h3|::next_event(@mutable conn, @mutable block);
+    check(e_rd.kind == |h3|::EVENT_DATA && !e_rd.is_client && e_rd.stream_id == 0 && e_rd.value == 2 && e_rd.fin);
+    check(|h3|::next_event(@mutable conn, @mutable block).kind == |h3|::EVENT_NONE);
 }
