@@ -154,4 +154,24 @@ There is no pipelining, redirect following, cookie store, caching,
 cross-origin permission or TLS. Transport adapters may use `Expired`
 and `Disconnected` to report I/O failures.
 
+## Pure HTTP/1.1 server and full-method streaming client
+
+Use [server.omg](server.omg) and [streaming.omg](streaming.omg) when driving
+HTTP/1.1 server endpoints or arbitrary-method streaming clients without host
+dependencies (`reaches none`):
+
+- **Server (`server.omg`)**: `parse_request_head` enforces strict RFC 9112
+  framing rules (refusing `Content-Length` + `Transfer-Encoding` smuggling,
+  duplicate `Content-Length`, and missing HTTP/1.1 `Host`), `decode_chunk`
+  parses incremental chunked request bodies and trailing headers, and
+  `write_continue`, `write_response_head`, `write_chunk`, `write_final_chunk`,
+  and `write_sse_event` emit verified response heads (forcing `BODY_NONE` on
+  `HEAD`/204/304), chunked payloads, trailers, and SSE frames.
+- **Streaming client (`streaming.omg`)**: `write_request_head` supports any
+  HTTP method, custom headers, `Expect: 100-continue`, keep-alive, and either
+  fixed-length or chunked uploads; `parse_response_head` surfaces `1xx`
+  responses as `INTERIM` before the final response head.
+- See [server_tests.omg](server_tests.omg) for Native+Psi verification of
+  client/server round-trips, chunked SSE + trailers, and smuggling refusals.
+
 Run `make check-clients/http` from the repository root.

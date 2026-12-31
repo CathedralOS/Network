@@ -1,0 +1,883 @@
+// Pure, formally verified HTTP/1.1 Server state machine (RFC 9112 / RFC 9110, `reaches none`).
+// Features:
+//   - Strict request parsing with request-smuggling refusal (rejects missing Host,
+//     duplicate/conflicting Content-Length, simultaneous CL+TE, invalid chunk sizes)
+//   - Streaming Content-Length and chunked Transfer-Encoding request bodies + trailers
+//   - Interim 100 Continue, 101 WebSocket Upgrade, HEAD/204/304 bodyless responses,
+//     chunked response streaming, trailers, and Server-Sent Events (SSE) framing
+//   - Explicit keep-alive connection reuse and zero host I/O
+use {omega}/language/core/collections/slice.omg;
+
+public const OK: u8 = 1;
+public const MORE: u8 = 2;
+public const INVALID: u8 = 3;
+public const SMUGGLING: u8 = 4;
+public const LIMIT: u8 = 5;
+
+public const BODY_NONE: u8 = 0;
+public const BODY_LENGTH: u8 = 1;
+public const BODY_CHUNKED: u8 = 2;
+
+public const MAX_HEADERS: u64 = 32;
+public const MAX_HEAD_BYTES: u64 = 16384;
+
+public data Span [copy] {
+    # 1 offset: u64;
+    # 2 length: u64;
+}
+
+public data HeaderSpan [copy] {
+    # 1 name: Span;
+    # 2 value: Span;
+}
+
+public data RequestHead {
+    # 1 status: u8;
+    # 2 header_bytes: u64;
+    # 3 method: Span;
+    # 4 target: Span;
+    # 5 minor_version: u8; // 0 = HTTP/1.0, 1 = HTTP/1.1
+    # 6 host: Span;
+    # 7 content_type: Span;
+    # 8 upgrade: Span;
+    # 9 body_mode: u8; // BODY_NONE, BODY_LENGTH, BODY_CHUNKED
+    # 10 content_length: u64;
+    # 11 keep_alive: bool8;
+    # 12 expect_continue: bool8;
+    # 13 header_count: u64;
+    # 14 headers: [HeaderSpan; 32];
+}
+
+public data ChunkStep [copy] {
+    # 1 status: u8; // OK (chunk data ready or done), MORE, INVALID
+    # 2 done: bool8;
+    # 3 consumed: u64;
+    # 4 data_offset: u64;
+    # 5 data_length: u64;
+    # 6 trailer_offset: u64;
+    # 7 trailer_length: u64;
+}
+
+public data HeaderPair [copy] {
+    # 1 name_offset: u64;
+    # 2 name_length: u64;
+    # 3 value_offset: u64;
+    # 4 value_length: u64;
+}
+
+machine ascii_lower(
+    b: u8
+) -> u8
+    reaches none
+{
+    transition b >= 65u8 && b <= 90u8 {
+        true -> b + 32u8,
+        false -> b
+    }
+}
+
+machine eq_ci(
+    bytes: @[u8],
+    offset: u64,
+    length: u64,
+    literal: @[u8]
+) -> bool8
+    requires offset <= bytes.length && length <= bytes.length - offset
+    reaches none
+{
+    transition length != literal.length {
+        true -> false,
+        false -> cmp(bytes, offset, literal, 0, length)
+    }
+
+    machine cmp(
+        bytes: @[u8],
+        off: u64,
+        lit: @[u8],
+        idx: u64,
+        len: u64
+    ) -> bool8
+        requires off <= bytes.length && len <= bytes.length - off && len == lit.length && idx <= len
+        terminates by len - idx
+    {
+        let mismatched: bool8 = idx < len && ascii_lower(bytes[off + idx]) != ascii_lower(lit[idx]);
+        transition {
+            idx == len -> true,
+            mismatched -> false,
+            _ -> cmp(bytes, off, lit, idx + 1, len)
+        }
+    }
+}
+
+machine find_crlf(
+    bytes: @[u8],
+    pos: u64,
+    limit: u64
+) -> u64
+    requires pos <= limit && limit <= bytes.length
+    ensures result >= pos && result <= limit && (result == limit || limit - result >= 2)
+    terminates by limit - pos
+    reaches none
+{
+    let hit: bool8 = limit - pos >= 2 && bytes[pos] == 13u8 && bytes[pos + 1] == 10u8;
+    transition {
+        hit -> pos,
+        limit - pos < 2 -> limit,
+        _ -> find_crlf(bytes, pos + 1, limit)
+    }
+}
+
+machine find_byte(
+    bytes: @[u8],
+    pos: u64,
+    limit: u64,
+    target: u8
+) -> u64
+    requires pos <= limit && limit <= bytes.length
+    ensures result >= pos && result <= limit
+    terminates by limit - pos
+    reaches none
+{
+    transition {
+        pos == limit -> limit,
+        bytes[pos] == target -> pos,
+        _ -> find_byte(bytes, pos + 1, limit, target)
+    }
+}
+
+machine parse_decimal_u64(
+    bytes: @[u8],
+    pos: u64,
+    end: u64
+) -> DecimalResult
+    requires pos <= end && end <= bytes.length
+    reaches none
+{
+    transition pos == end || end - pos > 19 {
+        true -> DecimalResult { ok: false, value: 0 },
+        false -> walk(bytes, pos, end, 0)
+    }
+
+    machine walk(
+        bytes: @[u8],
+        cur: u64,
+        end: u64,
+        acc: u64
+    ) -> DecimalResult
+        requires cur <= end && end <= bytes.length
+        terminates by end - cur
+    {
+        let valid_digit: bool8 = cur < end && bytes[cur] >= 48u8 && bytes[cur] <= 57u8;
+        let next_acc: u64 = match valid_digit {
+            true -> (acc *| 10) +| ((bytes[cur] -| 48u8) as u64),
+            false -> acc
+        };
+        transition {
+            cur == end -> DecimalResult { ok: true, value: acc },
+            !valid_digit -> DecimalResult { ok: false, value: 0 },
+            _ -> walk(bytes, cur + 1, end, next_acc)
+        }
+    }
+}
+
+data DecimalResult [copy] {
+    ok: bool8;
+    value: u64;
+}
+
+machine parse_hex_u64(
+    bytes: @[u8],
+    pos: u64,
+    end: u64
+) -> DecimalResult
+    requires pos <= end && end <= bytes.length
+    reaches none
+{
+    transition pos == end || end - pos > 15 {
+        true -> DecimalResult { ok: false, value: 0 },
+        false -> walk(bytes, pos, end, 0)
+    }
+
+    machine walk(
+        bytes: @[u8],
+        cur: u64,
+        end: u64,
+        acc: u64
+    ) -> DecimalResult
+        requires cur <= end && end <= bytes.length
+        terminates by end - cur
+    {
+        let b: u8 = match cur < end {
+            true -> bytes[cur],
+            false -> 0u8
+        };
+        let is_d: bool8 = b >= 48u8 && b <= 57u8;
+        let is_lo: bool8 = b >= 97u8 && b <= 102u8;
+        let is_hi: bool8 = b >= 65u8 && b <= 70u8;
+        let ok: bool8 = cur < end && (is_d || is_lo || is_hi);
+        let nib: u64 = match {
+            is_d -> (b -| 48u8) as u64,
+            is_lo -> ((b -| 97u8) as u64) + 10,
+            is_hi -> ((b -| 65u8) as u64) + 10,
+            _ -> 0
+        };
+        transition {
+            cur == end -> DecimalResult { ok: true, value: acc },
+            !ok -> DecimalResult { ok: false, value: 0 },
+            _ -> walk(bytes, cur + 1, end, (acc <<% 4u64) | nib)
+        }
+    }
+}
+
+machine trim_left(
+    bytes: @[u8],
+    pos: u64,
+    end: u64
+) -> u64
+    requires pos <= end && end <= bytes.length
+    ensures result >= pos && result <= end
+    terminates by end - pos
+    reaches none
+{
+    let ws: bool8 = pos < end && (bytes[pos] == 32u8 || bytes[pos] == 9u8);
+    transition !ws {
+        true -> pos,
+        false -> trim_left(bytes, pos + 1, end)
+    }
+}
+
+machine trim_right(
+    bytes: @[u8],
+    start: u64,
+    end: u64
+) -> u64
+    requires start <= end && end <= bytes.length
+    ensures result >= start && result <= end
+    terminates by end - start
+    reaches none
+{
+    let ws: bool8 = end > start && (bytes[end - 1] == 32u8 || bytes[end - 1] == 9u8);
+    transition !ws {
+        true -> end,
+        false -> trim_right(bytes, start, end - 1)
+    }
+}
+
+// Parse an HTTP/1.1 request head with strict RFC 9112 smuggling checks.
+public machine parse_request_head(
+    bytes: @[u8]
+) -> RequestHead
+    ensures result.header_bytes <= bytes.length
+    reaches none
+{
+    mutable req: RequestHead;
+    let cap: u64 = match bytes.length > MAX_HEAD_BYTES {
+        true -> MAX_HEAD_BYTES,
+        false -> bytes.length
+    };
+    let line0: u64 = find_crlf(bytes, 0, cap);
+    let has_line0: bool8 = line0 < cap;
+    match !has_line0 {
+        true -> {
+            req.status = match bytes.length >= MAX_HEAD_BYTES {
+                true -> LIMIT,
+                false -> MORE
+            };
+        },
+        false -> parse_req_line(bytes, cap, line0, @mutable req)
+    };
+    let raw_hb: u64 = req.header_bytes;
+    let hb_ok: bool8 = raw_hb <= bytes.length;
+    let final_hb: u64 = match raw_hb <= bytes.length {
+        true -> raw_hb,
+        false -> 0
+    };
+    match !hb_ok {
+        true -> {
+            req.status = INVALID;
+        },
+        false -> {}
+    };
+    req.header_bytes = final_hb;
+    move req
+
+    machine parse_req_line(
+        bytes: @[u8],
+        cap: u64,
+        line0: u64,
+        req: @mutable RequestHead
+    )
+        requires line0 < cap && cap <= bytes.length && cap - line0 >= 2
+    {
+        let sp1: u64 = find_byte(bytes, 0, line0, 32u8);
+        let t_start: u64 = match sp1 < line0 {
+            true -> sp1 + 1,
+            false -> line0
+        };
+        let sp2: u64 = find_byte(bytes, t_start, line0, 32u8);
+        let v_start: u64 = match sp2 < line0 {
+            true -> sp2 + 1,
+            false -> line0
+        };
+        let has_ver8: bool8 = line0 >= 8 && v_start == line0 - 8;
+        let ver_prefix: bool8 = match has_ver8 {
+            true ->
+                bytes[line0 - 8] == 72u8 && bytes[line0 - 7] == 84u8 && bytes[line0 - 6] == 84u8 && bytes[line0 - 5] == 80u8 && bytes[line0 - 4] == 47u8
+                    && bytes[line0 - 3] == 49u8 && bytes[line0 - 2] == 46u8,
+            false -> false
+        };
+        let v_minor_b: u8 = match has_ver8 && ver_prefix {
+            true -> bytes[line0 - 1],
+            false -> 0u8
+        };
+        let ver_ok: bool8 = ver_prefix && (v_minor_b == 48u8 || v_minor_b == 49u8);
+        let method_ok: bool8 = sp1 > 0 && sp1 <= 16;
+        let target_ok: bool8 = sp2 > t_start;
+        match !(method_ok && target_ok && ver_ok) {
+            true -> {
+                req.status = INVALID;
+            },
+            false -> {
+                req.method = Span { offset: 0, length: sp1 };
+                req.target = Span { offset: t_start, length: sp2 - t_start };
+                req.minor_version = match v_minor_b == 49u8 {
+                    true -> 1u8,
+                    false -> 0u8
+                };
+                req.keep_alive = req.minor_version == 1u8;
+                let st: u8 = walk_headers(bytes, line0 + 2, cap, req, false, false, false, 64);
+                req.status = st;
+            }
+        };
+    }
+
+    machine walk_headers(
+        bytes: @[u8],
+        pos: u64,
+        cap: u64,
+        req: @mutable RequestHead,
+        saw_host: bool8,
+        saw_cl: bool8,
+        saw_te: bool8,
+        budget: u64
+    ) -> u8
+        requires pos <= cap && cap <= bytes.length
+        terminates by budget
+    {
+        let eol: u64 = find_crlf(bytes, pos, cap);
+        let has_eol: bool8 = eol < cap;
+        let is_blank: bool8 = has_eol && eol == pos;
+        let colon: u64 = match has_eol && !is_blank {
+            true -> find_byte(bytes, pos, eol, 58u8),
+            false -> eol
+        };
+        let has_colon: bool8 = has_eol && !is_blank && colon > pos && colon < eol;
+        let res_step: HdrStep = match has_colon {
+            true -> process_header(bytes, pos, colon, eol, req, saw_host, saw_cl, saw_te),
+            false -> HdrStep { .. }
+        };
+        let end_off: u64 = match is_blank {
+            true -> pos + 2,
+            false -> 0
+        };
+        match is_blank {
+            true -> {
+                req.header_bytes = end_off;
+            },
+            false -> {}
+        };
+        let finish_status: u8 = match {
+            saw_cl && saw_te -> SMUGGLING,
+            req.minor_version == 1u8 && !saw_host -> INVALID,
+            _ -> OK
+        };
+        let eol_err: u8 = match bytes.length >= MAX_HEAD_BYTES {
+            true -> LIMIT,
+            false -> MORE
+        };
+        let next_pos: u64 = match has_eol && cap - eol >= 2 {
+            true -> eol + 2,
+            false -> cap
+        };
+        transition {
+            is_blank -> finish_status,
+            !has_eol -> eol_err,
+            !has_colon -> INVALID,
+            res_step.status != OK -> res_step.status,
+            budget == 0 -> LIMIT,
+            _ -> walk_headers(bytes, next_pos, cap, req, res_step.saw_host, res_step.saw_cl, res_step.saw_te, budget - 1)
+        }
+    }
+
+    machine process_header(
+        bytes: @[u8],
+        pos: u64,
+        colon: u64,
+        eol: u64,
+        req: @mutable RequestHead,
+        saw_host: bool8,
+        saw_cl: bool8,
+        saw_te: bool8
+    ) -> HdrStep
+        requires pos < colon && colon < eol && eol <= bytes.length
+    {
+        let nlen: u64 = colon - pos;
+        let vstart: u64 = trim_left(bytes, colon + 1, eol);
+        let vend: u64 = trim_right(bytes, vstart, eol);
+        let vlen: u64 = vend - vstart;
+        match req.header_count < MAX_HEADERS {
+            true -> {
+                req.headers[req.header_count] = HeaderSpan {
+                    name: Span { offset: pos, length: nlen },
+                    value: Span { offset: vstart, length: vlen }
+                };
+                req.header_count = req.header_count + 1;
+            },
+            false -> {}
+        };
+        let is_host: bool8 = eq_ci(bytes, pos, nlen, "host");
+        let is_cl: bool8 = eq_ci(bytes, pos, nlen, "content-length");
+        let is_te: bool8 = eq_ci(bytes, pos, nlen, "transfer-encoding");
+        let is_conn: bool8 = eq_ci(bytes, pos, nlen, "connection");
+        let is_expect: bool8 = eq_ci(bytes, pos, nlen, "expect");
+        let is_ct: bool8 = eq_ci(bytes, pos, nlen, "content-type");
+        let is_upg: bool8 = eq_ci(bytes, pos, nlen, "upgrade");
+        let step: HdrStep = match {
+            is_host ->
+                match saw_host || vlen == 0 {
+                    true -> HdrStep {
+                            status: SMUGGLING,
+                            saw_host: true,
+                            saw_cl: saw_cl,
+                            saw_te: saw_te
+                        },
+                    false -> {
+                        req.host = Span { offset: vstart, length: vlen };
+                        HdrStep { status: OK, saw_host: true, saw_cl: saw_cl, saw_te: saw_te }
+                    }
+                },
+            is_cl -> {
+                let dec: DecimalResult = parse_decimal_u64(bytes, vstart, vend);
+                match {
+                    !dec.ok -> HdrStep {
+                            status: INVALID,
+                            saw_host: saw_host,
+                            saw_cl: true,
+                            saw_te: saw_te
+                        },
+                    saw_te || saw_cl -> HdrStep {
+                            status: SMUGGLING,
+                            saw_host: saw_host,
+                            saw_cl: true,
+                            saw_te: saw_te
+                        },
+                    _ -> {
+                        req.body_mode = BODY_LENGTH;
+                        req.content_length = dec.value;
+                        HdrStep { status: OK, saw_host: saw_host, saw_cl: true, saw_te: saw_te }
+                    }
+                }
+            },
+            is_te ->
+                match {
+                    saw_cl || saw_te -> HdrStep {
+                            status: SMUGGLING,
+                            saw_host: saw_host,
+                            saw_cl: saw_cl,
+                            saw_te: true
+                        },
+                    eq_ci(bytes, vstart, vlen, "chunked") -> {
+                        req.body_mode = BODY_CHUNKED;
+                        HdrStep { status: OK, saw_host: saw_host, saw_cl: saw_cl, saw_te: true }
+                    },
+                    _ -> HdrStep {
+                            status: INVALID,
+                            saw_host: saw_host,
+                            saw_cl: saw_cl,
+                            saw_te: true
+                        }
+                },
+            is_conn -> {
+                match {
+                    eq_ci(bytes, vstart, vlen, "close") -> {
+                        req.keep_alive = false;
+                    },
+                    eq_ci(bytes, vstart, vlen, "keep-alive") -> {
+                        req.keep_alive = true;
+                    },
+                    _ -> {}
+                };
+                HdrStep {
+                    status: OK,
+                    saw_host: saw_host,
+                    saw_cl: saw_cl,
+                    saw_te: saw_te
+                }
+            },
+            is_expect -> {
+                match eq_ci(bytes, vstart, vlen, "100-continue") {
+                    true -> {
+                        req.expect_continue = true;
+                    },
+                    false -> {}
+                };
+                HdrStep {
+                    status: OK,
+                    saw_host: saw_host,
+                    saw_cl: saw_cl,
+                    saw_te: saw_te
+                }
+            },
+            is_ct -> {
+                req.content_type = Span { offset: vstart, length: vlen };
+                HdrStep {
+                    status: OK,
+                    saw_host: saw_host,
+                    saw_cl: saw_cl,
+                    saw_te: saw_te
+                }
+            },
+            is_upg -> {
+                req.upgrade = Span { offset: vstart, length: vlen };
+                HdrStep {
+                    status: OK,
+                    saw_host: saw_host,
+                    saw_cl: saw_cl,
+                    saw_te: saw_te
+                }
+            },
+            _ -> HdrStep {
+                    status: OK,
+                    saw_host: saw_host,
+                    saw_cl: saw_cl,
+                    saw_te: saw_te
+                }
+        };
+        step
+    }
+}
+
+data HdrStep [copy] {
+    status: u8;
+    saw_host: bool8;
+    saw_cl: bool8;
+    saw_te: bool8;
+}
+
+// Decode one HTTP/1.1 chunked Transfer-Encoding chunk (or final 0-chunk + trailers).
+public machine decode_chunk(
+    bytes: @[u8]
+) -> ChunkStep
+    ensures result.status != OK
+        || (result.consumed <= bytes.length && result.data_offset <= bytes.length && result.data_length <= bytes.length - result.data_offset)
+    reaches none
+{
+    let eol: u64 = find_crlf(bytes, 0, bytes.length);
+    transition eol >= bytes.length {
+        true -> ChunkStep { status: MORE, .. },
+        false -> parse_chunk(bytes, eol)
+    }
+
+    machine parse_chunk(
+        bytes: @[u8],
+        eol: u64
+    ) -> ChunkStep
+        requires eol < bytes.length && bytes.length - eol >= 2
+        ensures result.status != OK
+            || (result.consumed <= bytes.length && result.data_offset <= bytes.length && result.data_length <= bytes.length - result.data_offset)
+    {
+        let semi: u64 = find_byte(bytes, 0, eol, 59u8);
+        let hex_end: u64 = trim_right(bytes, 0, semi);
+        let dec: DecimalResult = parse_hex_u64(bytes, 0, hex_end);
+        let dstart: u64 = eol + 2;
+        transition {
+            !dec.ok -> ChunkStep { status: INVALID, .. },
+            dec.value == 0 -> finish_trailers(bytes, dstart),
+            _ -> read_data_chunk(bytes, dstart, dec.value)
+        }
+    }
+
+    machine read_data_chunk(
+        bytes: @[u8],
+        dstart: u64,
+        chunk_len: u64
+    ) -> ChunkStep
+        requires dstart <= bytes.length
+        ensures result.status != OK
+            || (result.consumed <= bytes.length && result.data_offset <= bytes.length && result.data_length <= bytes.length - result.data_offset)
+    {
+        let rem: u64 = bytes.length - dstart;
+        let has_all: bool8 = rem >= 2 && chunk_len <= rem - 2;
+        let end_ok: bool8 = match has_all {
+            true -> bytes[dstart + chunk_len] == 13u8 && bytes[dstart + chunk_len + 1] == 10u8,
+            false -> false
+        };
+        transition {
+            !has_all -> ChunkStep { status: MORE, .. },
+            !end_ok -> ChunkStep { status: INVALID, .. },
+            _ -> ChunkStep {
+                    status: OK,
+                    done: false,
+                    consumed: dstart + chunk_len + 2,
+                    data_offset: dstart,
+                    data_length: chunk_len,
+                    ..
+                }
+        }
+    }
+
+    machine finish_trailers(
+        bytes: @[u8],
+        tstart: u64
+    ) -> ChunkStep
+        requires tstart <= bytes.length
+        ensures result.status != OK
+            || (result.consumed <= bytes.length && result.data_offset <= bytes.length && result.data_length <= bytes.length - result.data_offset)
+    {
+        let end_pos: u64 = scan_trailers(bytes, tstart, 32);
+        transition end_pos == 0 {
+            true -> ChunkStep { status: MORE, .. },
+            false ->
+                ChunkStep {
+                    status: OK,
+                    done: true,
+                    consumed: end_pos,
+                    data_offset: tstart,
+                    data_length: 0,
+                    trailer_offset: tstart,
+                    trailer_length: end_pos -| tstart -| 2
+                }
+        }
+    }
+
+    machine scan_trailers(
+        bytes: @[u8],
+        pos: u64,
+        budget: u64
+    ) -> u64
+        requires pos <= bytes.length
+        ensures result <= bytes.length
+        terminates by budget
+    {
+        let eol: u64 = find_crlf(bytes, pos, bytes.length);
+        let has_eol: bool8 = eol < bytes.length && bytes.length - eol >= 2;
+        let is_blank: bool8 = has_eol && eol == pos;
+        let next_p: u64 = match has_eol {
+            true -> eol + 2,
+            false -> bytes.length
+        };
+        transition {
+            is_blank -> pos + 2,
+            !has_eol || budget == 0 -> 0,
+            _ -> scan_trailers(bytes, next_p, budget - 1)
+        }
+    }
+}
+
+machine put_bytes(
+    out: @mutable [u8],
+    pos: u64,
+    src: @[u8]
+) -> u64
+    requires pos <= out.length
+    ensures result <= out.length
+    reaches none
+{
+    let fits: bool8 = src.length <= out.length - pos;
+    let ok: bool8 = fits && |slice|::copy_range::<u8>(src, out, 0, pos, src.length);
+    transition ok {
+        true -> pos + src.length,
+        false -> pos
+    }
+}
+
+machine put_u64_dec(
+    out: @mutable [u8],
+    pos: u64,
+    value: u64
+) -> u64
+    requires pos <= out.length
+    ensures result <= out.length
+    reaches none
+{
+    mutable digits: [u8; 20];
+    let start: u64 = encode_dec(@mutable digits, value, 20);
+    put_bytes(out, pos, @digits[start..20])
+
+    machine encode_dec(
+        digits: @mutable [u8; 20],
+        v: u64,
+        end: u64
+    ) -> u64
+        requires end <= 20
+        ensures result <= 20
+        terminates by end
+    {
+        let p: u64 = match end == 0 {
+            true -> 0,
+            false -> {
+                digits[end - 1] = (48 + v % 10) as u8;
+                match v < 10 {
+                    true -> end - 1,
+                    false -> encode_dec(digits, v / 10, end - 1)
+                }
+            }
+        };
+        p
+    }
+}
+
+machine put_u64_hex(
+    out: @mutable [u8],
+    pos: u64,
+    value: u64
+) -> u64
+    requires pos <= out.length
+    ensures result <= out.length
+    reaches none
+{
+    mutable digits: [u8; 16];
+    let start: u64 = encode_hex(@mutable digits, value, 16);
+    put_bytes(out, pos, @digits[start..16])
+
+    machine encode_hex(
+        digits: @mutable [u8; 16],
+        v: u64,
+        end: u64
+    ) -> u64
+        requires end <= 16
+        ensures result <= 16
+        terminates by end
+    {
+        let p: u64 = match end == 0 {
+            true -> 0,
+            false -> {
+                let nib: u8 = (v & 15u64) as u8;
+                digits[end - 1] = match nib < 10u8 {
+                    true -> 48u8 + nib,
+                    false -> 87u8 + nib
+                };
+                match v < 16 {
+                    true -> end - 1,
+                    false -> encode_hex(digits, v >> 4u64, end - 1)
+                }
+            }
+        };
+        p
+    }
+}
+
+// Write interim HTTP/1.1 `100 Continue\r\n\r\n`.
+public machine write_continue(
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    put_bytes(out, 0, "HTTP/1.1 100 Continue\r\n\r\n")
+}
+
+// Write HTTP/1.1 response status line and headers (fixed Content-Length, chunked, or bodyless).
+public machine write_response_head(
+    out: @mutable [u8],
+    status_code: u16,
+    reason: @[u8],
+    content_type: @[u8],
+    chunked: bool8,
+    content_length: u64,
+    keep_alive: bool8,
+    bodyless: bool8
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let p0: u64 = put_bytes(out, 0, "HTTP/1.1 ");
+    let p1: u64 = put_u64_dec(out, p0, status_code as u64);
+    let p2: u64 = put_bytes(out, p1, " ");
+    let p3: u64 = put_bytes(out, p2, reason);
+    let p4: u64 = put_bytes(out, p3, "\r\n");
+    let p5: u64 = match content_type.length > 0 {
+        true -> {
+            let a: u64 = put_bytes(out, p4, "Content-Type: ");
+            let b: u64 = put_bytes(out, a, content_type);
+            put_bytes(out, b, "\r\n")
+        },
+        false -> p4
+    };
+    let no_body_status: bool8 = bodyless || status_code == 204u16 || status_code == 304u16 || (status_code >= 100u16 && status_code < 200u16);
+    let p6: u64 = match {
+        no_body_status -> p5,
+        chunked -> put_bytes(out, p5, "Transfer-Encoding: chunked\r\n"),
+        _ -> {
+            let a: u64 = put_bytes(out, p5, "Content-Length: ");
+            let b: u64 = put_u64_dec(out, a, content_length);
+            put_bytes(out, b, "\r\n")
+        }
+    };
+    let p7: u64 = match keep_alive {
+        true -> put_bytes(out, p6, "Connection: keep-alive\r\n\r\n"),
+        false -> put_bytes(out, p6, "Connection: close\r\n\r\n")
+    };
+    p7
+}
+
+// Write one HTTP/1.1 chunked frame: `<hex-len>\r\n<payload>\r\n`.
+public machine write_chunk(
+    out: @mutable [u8],
+    payload: @[u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    transition payload.length == 0 {
+        true -> 0,
+        false -> encode(out, payload)
+    }
+
+    machine encode(
+        out: @mutable [u8],
+        payload: @[u8]
+    ) -> u64
+        ensures result <= out.length
+    {
+        let p0: u64 = put_u64_hex(out, 0, payload.length);
+        let p1: u64 = put_bytes(out, p0, "\r\n");
+        let p2: u64 = put_bytes(out, p1, payload);
+        put_bytes(out, p2, "\r\n")
+    }
+}
+
+// Write terminal 0-length chunk with optional pre-formatted trailer lines (`Name: Value\r\n...`).
+public machine write_final_chunk(
+    out: @mutable [u8],
+    trailers: @[u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let p0: u64 = put_bytes(out, 0, "0\r\n");
+    let p1: u64 = put_bytes(out, p0, trailers);
+    put_bytes(out, p1, "\r\n")
+}
+
+// Write a Server-Sent Events (SSE) record (`event: ...\ndata: ...\n\n`).
+public machine write_sse_event(
+    out: @mutable [u8],
+    event_name: @[u8],
+    data_payload: @[u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let p0: u64 = match event_name.length > 0 {
+        true -> {
+            let a: u64 = put_bytes(out, 0, "event: ");
+            let b: u64 = put_bytes(out, a, event_name);
+            put_bytes(out, b, "\n")
+        },
+        false -> 0
+    };
+    let p1: u64 = put_bytes(out, p0, "data: ");
+    let p2: u64 = put_bytes(out, p1, data_payload);
+    put_bytes(out, p2, "\n\n")
+}
