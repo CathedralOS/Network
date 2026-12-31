@@ -146,5 +146,16 @@ inspect:
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --tsv dns.id,ipv4.length --where 'dns.qname ~= "^ex[a-z]+\.test$$" && ipv4.length - ipv4.header_length >= 50' </dev/null >build/regex-arith.tsv
 	printf 'packet\tdns.id\tipv4.length\n2\t4660\t74\n' | cmp - build/regex-arith.tsv
 	timeout 10 build/inspect/inspect tests/replay/dns.pcap --where 'dns.qname ~= "[bad"' </dev/null 2>/dev/null ; test $$? = 2
+	(ulimit -s 3072; cat tools/inspect/fixtures/application.pcap | timeout 10 build/inspect/inspect /dev/stdin --stream --flush-every 5) >build/stream-app.jsonl
+	grep -Fq '"kind":"flow_open","packet":1,' build/stream-app.jsonl
+	grep -Fq '"kind":"heuristic_detection","packet":' build/stream-app.jsonl
+	grep -Fq '"protocol":"http1","provenance":"negotiated","negotiated":"websocket"' build/stream-app.jsonl
+	grep -Fq '"kind":"summary","reason":"checkpoint","packets":5,' build/stream-app.jsonl
+	grep -Fq '"kind":"summary","reason":"eof","packets":14,"matched":14,' build/stream-app.jsonl
+	cat tests/replay/dns.pcap | timeout 10 build/inspect/inspect /dev/stdin --stream --where 'dns.qname ~= "^example\.test$$"' >build/stream-dns.jsonl
+	grep -Fq '"kind":"packet","packet":1,' build/stream-dns.jsonl
+	grep -Fq '"kind":"summary","reason":"eof","packets":2,"matched":2,' build/stream-dns.jsonl
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --stream --flush-every 0 </dev/null 2>/dev/null ; test $$? = 2
+	timeout 10 build/inspect/inspect tests/replay/dns.pcap --stream --where 'dns.qname ~= "[bad"' </dev/null 2>/dev/null ; test $$? = 2
 
 

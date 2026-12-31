@@ -62,11 +62,68 @@ check: build
 	rc=0; $(C) --offline $(D)/bad-time.pcap 58322 10 2 --pcapng >$(D)/ng-invalid 2>$(D)/ng-error || rc=$$?; test $$rc = 8
 	head -1 $(D)/ng-error | jq -e '.stop=="input_error" and .written==0'
 
+	# Opt-in --any-link with Raw IPv4 (DLT 228), SLL2 (DLT 276), Raw IP (DLT 101), and NULL (DLT 0), plus DLT 147 refusal.
+	$(C) --offline tools/inspect/fixtures/tcp.pcap 80 10 2 --pcapng --any-link --filter "tcp" </dev/null >$(D)/raw-ipv4.pcapng 2>$(D)/raw-ipv4.stats
+	jq -e '.stop=="eof" and .written>0 and .failed_packets==0' $(D)/raw-ipv4.stats
+	timeout 10 $(D)/inspect/inspect $(D)/raw-ipv4.pcapng --metadata | jq -es 'any(.[]; .kind=="interface" and .link_type==228)'
+	timeout 10 tshark -n -r tools/inspect/fixtures/tcp.pcap -T fields -e frame.len -e tcp.srcport -e tcp.dstport >$(D)/raw-ipv4-orig.tsv
+	timeout 10 tshark -n -r $(D)/raw-ipv4.pcapng -T fields -e frame.len -e tcp.srcport -e tcp.dstport >$(D)/raw-ipv4-out.tsv
+	cmp $(D)/raw-ipv4-orig.tsv $(D)/raw-ipv4-out.tsv
+	python3 -c 'import struct, pathlib; \
+	  ip_udp = bytes.fromhex("450000200001000040117c987f0000017f000001c000e3d2000c00006869210a"); \
+	  def write_pcap(path, dlt, frame): \
+	    hdr = struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, dlt); \
+	    rec = struct.pack("<IIII", 1700000000, 1000, len(frame), len(frame)); \
+	    pathlib.Path(path).write_bytes(hdr + rec + frame); \
+	  write_pcap("$(D)/dlt0.pcap", 0, struct.pack("<I", 2) + ip_udp); \
+	  write_pcap("$(D)/dlt101.pcap", 101, ip_udp); \
+	  write_pcap("$(D)/dlt276.pcap", 276, struct.pack("!HIHBB", 0x0800, 1, 1, 0, 6) + b"\x00"*8 + ip_udp); \
+	  write_pcap("$(D)/dlt147.pcap", 147, ip_udp)'
+	for dlt in 0 101 276; do \
+	  $(C) --offline $(D)/dlt$$dlt.pcap 58322 10 2 --pcapng --any-link --filter "udp and port 58322" </dev/null >$(D)/dlt$$dlt.out.pcapng 2>$(D)/dlt$$dlt.stats; \
+	  jq -e '.stop=="eof" and .written==1' $(D)/dlt$$dlt.stats; \
+	  timeout 10 $(D)/inspect/inspect $(D)/dlt$$dlt.out.pcapng --metadata | jq -es "any(.[]; .kind==\"interface\" and .link_type==$$dlt)"; \
+	  timeout 10 tshark -n -r $(D)/dlt$$dlt.out.pcapng -T fields -e udp.dstport | cmp - <(printf '58322\n'); \
+	done
+	rc=0; $(C) --offline $(D)/dlt147.pcap 58322 10 2 --pcapng --any-link </dev/null >$(D)/bad-dlt 2>/dev/null || rc=$$?; test $$rc = 5
+
+	# Validated --filter allowlist (positive TShark parity + injection refusals).
+	$(C) --offline $(SRC)/loopback.pcap 58322 10 2 --pcapng --filter "ip and tcp and port 58322" </dev/null >$(D)/filtered-tcp.pcapng 2>$(D)/filtered-tcp.stats
+	jq -e '.stop=="eof" and .written==1 and .rejected==6' $(D)/filtered-tcp.stats
+	timeout 10 tshark -n -r $(D)/filtered-tcp.pcapng -T fields -e ip.proto -e tcp.dstport | cmp - <(printf '6\t58322\n')
+	for expr in 'host example.com' 'tcp[13] == 2' 'port 80; id' 'ip host ::1' 'port 0'; do \
+	  rc=0; $(C) --offline $(SRC)/loopback.pcap 58322 10 2 --filter "$$expr" </dev/null >$(D)/bad-filter 2>/dev/null || rc=$$?; \
+	  test $$rc = 2 && test ! -s $(D)/bad-filter || exit 1; \
+	done
+
+	# Multi-interface --interfaces, --budget-packets, --budget-seconds, and --buffer-kib validation.
+	for args in "tap0,tap1,tap0 192.0.2.1 443 2 1 --pcapng" "tap0,tap1,tap2 192.0.2.1 443 2 1" "tap0,lo,tap1 192.0.2.1 443 2 1 --pcapng" "t0,t1,t2,t3,t4,t5,t6,t7,t8 192.0.2.1 443 2 1 --pcapng"; do \
+	  rc=0; $(C) --interfaces $$args </dev/null >$(D)/bad-multi 2>/dev/null || rc=$$?; \
+	  test $$rc = 2 && test ! -s $(D)/bad-multi || exit 1; \
+	done
+	$(C) --offline $(SRC)/loopback.pcap 58322 10 2 --budget-packets 10000 --budget-seconds 3600 --buffer-kib 4096 </dev/null >$(D)/budget.pcap 2>$(D)/budget.stats
+	cmp $(SRC)/selected.pcap $(D)/budget.pcap
+	for badflag in "--budget-packets 0" "--budget-packets 10000001" "--budget-seconds 86401" "--buffer-kib 255" "--buffer-kib 65537"; do \
+	  rc=0; $(C) --offline $(SRC)/loopback.pcap 58322 10 2 $$badflag </dev/null >$(D)/bad-budget 2>/dev/null || rc=$$?; \
+	  test $$rc = 2 && test ! -s $(D)/bad-budget || exit 1; \
+	done
+
+	# Continuous live streaming pipeline: capture -> inspect /dev/stdin --stream (non-seekable pipe + ulimit -s 3072).
+	$(C) --offline $(SRC)/loopback.pcap 58322 10 2 --pcapng </dev/null 2>$(D)/stream-cap.stats | \
+	  bash -c 'ulimit -s 3072; exec timeout 10 $(D)/inspect/inspect /dev/stdin --stream --flush-every 2' >$(D)/stream.jsonl
+	jq -es 'any(.[]; .kind=="flow_open") and any(.[]; .kind=="summary" and .reason=="checkpoint" and .packets==2) and (.[-1].kind=="summary" and .[-1].reason=="eof" and .[-1].packets==3 and .[-1].matched==3 and .[-1].flows>=1)' $(D)/stream.jsonl
+	$(C) --offline $(SRC)/loopback.pcap 58322 10 2 </dev/null 2>$(D)/stream-f-cap.stats | \
+	  timeout 10 $(D)/inspect/inspect /dev/stdin --stream --where "udp.dst_port == 58322" >$(D)/stream-filtered.jsonl
+	jq -es '([.[] | select(.kind=="packet")] | length)==1 and (.[-1].kind=="summary" and .[-1].packets==3 and .[-1].matched==1)' $(D)/stream-filtered.jsonl
+	rc=0; timeout 10 $(D)/inspect/inspect $(SRC)/loopback.pcap --stream --where "bad ===" </dev/null >/dev/null 2>/dev/null || rc=$$?; test $$rc = 2
+	rc=0; timeout 10 $(D)/inspect/inspect $(D)/truncated.pcap --stream </dev/null >/dev/null 2>/dev/null || rc=$$?; test $$rc = 5
+	rc=0; timeout 10 $(D)/inspect/inspect $(SRC)/loopback.pcap --stream </dev/null >/dev/full 2>/dev/null || rc=$$?; test $$rc = 6
+
 build:
 	mkdir -p $(D)
 	timeout 120 $(OMEGA) --check --verify $(SRC)/build.omg </dev/null
 	timeout 120 $(OMEGA) build --compare-tests --build-dir $(D) $(SRC)/build.omg </dev/null >$(D)/checks.log 2>&1 || { cat $(D)/checks.log; exit 1; }
-	test "$$(grep -c 'passed on Psi interpreter, native; native/Psi comparison agrees' $(D)/checks.log)" = 7
+	test "$$(grep -c 'passed on Psi interpreter, native; native/Psi comparison agrees' $(D)/checks.log)" = 12
 
 # Only on an authorized isolated machine expected to deny capture.
 denial: build

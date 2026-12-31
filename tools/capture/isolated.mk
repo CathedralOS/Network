@@ -64,3 +64,29 @@ check:
 	  sort "$$file.tsv" | cmp - <(printf '0\tsender\t43124\t43123\t6669727374\n0\tsender\t43125\t43123\t7365636f6e64\n1\trecorder\t43124\t43123\t6669727374\n1\trecorder\t43125\t43123\t7365636f6e64\n')
 	  tshark -n -r "build/device$$version.pcapng" -T fields -e frame.interface_name -e udp.srcport -e udp.dstport -e udp.payload | cmp - <(printf 'recorder\t43124\t43123\t6669727374\nrecorder\t43125\t43123\t7365636f6e64\n')
 	done
+	rm -f build/tri.pcapng build/tri.log
+	unshare --user --map-root-user --net bash -eu <<'TRI'
+	ip link add v0a address 02:00:00:00:aa:01 type veth peer name v0b address 02:00:00:00:aa:02
+	ip link add v1a address 02:00:00:00:bb:01 type veth peer name v1b address 02:00:00:00:bb:02
+	ip link add v2a address 02:00:00:00:cc:01 type veth peer name v2b address 02:00:00:00:cc:02
+	for d in v0a v0b v1a v1b v2a v2b; do ip link set "$$d" up; done
+	ip addr add 192.0.2.1/24 dev v0a
+	ip addr add 198.51.100.1/24 dev v1a
+	ip addr add 203.0.113.1/24 dev v2a
+	ip neigh add 192.0.2.2 lladdr 02:00:00:00:aa:02 dev v0a nud permanent
+	ip neigh add 198.51.100.2 lladdr 02:00:00:00:bb:02 dev v1a nud permanent
+	ip neigh add 203.0.113.2 lladdr 02:00:00:00:cc:02 dev v2a nud permanent
+	timeout 8 build/capture/capture --interfaces v0b,v1b,v2b 192.0.2.2 44444 3 4 --pcapng --buffer-kib 1024 --filter "udp and port 44444" </dev/null >build/tri.pcapng 2>build/tri.log &
+	pid=$$!
+	trap 'kill "$$pid" 2>/dev/null || :' EXIT
+	for attempt in {1..100}; do test -s build/tri.pcapng && break; sleep .02; done
+	test -s build/tri.pcapng
+	printf p0 | socat - UDP4-SENDTO:192.0.2.2:44444
+	printf p1 | socat - UDP4-SENDTO:198.51.100.2:44444
+	printf p2 | socat - UDP4-SENDTO:203.0.113.2:44444
+	wait "$$pid"
+	trap - EXIT
+	TRI
+	jq -es 'length==3 and map(.interface)==[0,1,2] and all(.[]; .written==1 and .dropped==0 and .stop=="packet_limit")' build/tri.log
+	tshark -n -r build/tri.pcapng -T fields -e frame.interface_id -e frame.interface_name -e udp.dstport -e udp.payload | sort | cmp - <(printf '0\tv0b\t44444\t7030\n1\tv1b\t44444\t7031\n2\tv2b\t44444\t7032\n')
+	"$$inspect" build/tri.pcapng --metadata | jq -es 'map(select(.option=="name") | .text)==["v0b","v1b","v2b"] and ([.[] | select(.kind=="interface_statistics")] | length)==3'

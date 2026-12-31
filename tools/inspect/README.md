@@ -221,5 +221,17 @@ reports explicit dispatch provenance (`heuristic`, `negotiated`, or
 `port` when `--port-fallback` is enabled) and any negotiated inner
 protocol (`http2`, `websocket`, etc.).
 
+## Continuous live streaming
+
+Use `inspect FILE --stream [--where EXPR] [--flush-every N] [--port-fallback]`
+([stream.omg](views/stream.omg)) to consume a PCAP or PCAPNG stream sequentially
+from `/dev/stdin`, a FIFO, a live `capture` pipeline, or a file without seeking.
+It runs in constant OS-paged memory and writes unbuffered real-time JSONL events
+as packets arrive: `flow_open` on first observation of a conversation,
+`heuristic_detection` on content or ALPN/Upgrade classification, `diagnostic` on
+packet errors or bounded flow-table saturation (`flow_table_full`, continuing
+without dropping packets), `packet` for every frame matching `--where`, and
+`summary` at optional `--flush-every N` checkpoints and EOF.
+
 
 
