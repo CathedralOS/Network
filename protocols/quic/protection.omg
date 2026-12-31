@@ -1,0 +1,358 @@
+// Pure, verified QUIC v1 (RFC 9001) and v2 (RFC 9369) packet-protection framing.
+// Covers Initial salts, HKDF labels, header protection unmasking, RFC 9000 A.3
+// packet number reconstruction, AEAD nonce/AAD construction, and short-header framing.
+use wire.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const INITIAL_SALT_LENGTH: u64 = 20;
+public const AEAD_TAG_LENGTH: u64 = 16;
+public const HP_SAMPLE_LENGTH: u64 = 16;
+public const HP_MASK_LENGTH: u64 = 5;
+public const NONCE_LENGTH: u64 = 12;
+public const MAX_DCID_LENGTH: u64 = 20;
+public const MAX_PACKET_NUMBER: u64 = 0x3fffffffffffffff;
+public const MAX_AAD_LENGTH: u64 = 512;
+
+public const LABEL_CLIENT_IN: u8 = 1;
+public const LABEL_SERVER_IN: u8 = 2;
+public const LABEL_KEY: u8 = 3;
+public const LABEL_IV: u8 = 4;
+public const LABEL_HP: u8 = 5;
+public const LABEL_KU: u8 = 6;
+
+public data ShortHeader [copy] {
+    # 1 valid: bool8;
+    # 2 dcid_offset: u64;
+    # 3 dcid_length: u64;
+    # 4 pn_offset: u64;
+    # 5 sample_offset: u64;
+}
+
+public data UnmaskedHeader [copy] {
+    # 1 valid: bool8;
+    # 2 first_byte: u8;
+    # 3 pn_length: u64;
+    # 4 truncated_pn: u64;
+    # 5 key_phase: bool8;
+    # 6 aad_length: u64;
+    # 7 ciphertext_offset: u64;
+    # 8 ciphertext_length: u64;
+    # 9 tag_offset: u64;
+}
+
+// Write the 20-byte QUIC Initial salt for v1 (RFC 9001 §5.2) or v2 (RFC 9369 §3.3.1).
+public machine initial_salt(
+    version: u32,
+    output: @mutable [u8; 20]
+) -> bool8
+    reaches none
+{
+    transition {
+        version == |wire|::VERSION1 -> write_v1(output),
+        version == |wire|::VERSION2 -> write_v2(output),
+        _ -> false
+    }
+
+    machine write_v1(
+        output: @mutable [u8; 20]
+    ) -> bool8 {
+        let salt: [u8; 20] = [
+            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a
+        ];
+        $output = salt;
+        true
+    }
+
+    machine write_v2(
+        output: @mutable [u8; 20]
+    ) -> bool8 {
+        let salt: [u8; 20] = [
+            0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9
+        ];
+        $output = salt;
+        true
+    }
+}
+
+// Write the version-appropriate QUIC HKDF-Expand-Label label bytes into `output`.
+// Returns label byte length (7..10) on success, or 0 for unsupported version/kind.
+public machine label_bytes(
+    version: u32,
+    kind: u8,
+    output: @mutable [u8; 16]
+) -> u64
+    ensures result <= 10
+    reaches none
+{
+    let is_v1: bool8 = version == |wire|::VERSION1;
+    let is_v2: bool8 = version == |wire|::VERSION2;
+    transition {
+        !is_v1 && !is_v2 -> 0,
+        kind == LABEL_CLIENT_IN -> copy_label("client in", 9, output),
+        kind == LABEL_SERVER_IN -> copy_label("server in", 9, output),
+        is_v1 && kind == LABEL_KEY -> copy_label("quic key", 8, output),
+        is_v1 && kind == LABEL_IV -> copy_label("quic iv", 7, output),
+        is_v1 && kind == LABEL_HP -> copy_label("quic hp", 7, output),
+        is_v1 && kind == LABEL_KU -> copy_label("quic ku", 7, output),
+        is_v2 && kind == LABEL_KEY -> copy_label("quicv2 key", 10, output),
+        is_v2 && kind == LABEL_IV -> copy_label("quicv2 iv", 9, output),
+        is_v2 && kind == LABEL_HP -> copy_label("quicv2 hp", 9, output),
+        is_v2 && kind == LABEL_KU -> copy_label("quicv2 ku", 9, output),
+        _ -> 0
+    }
+
+    machine copy_label(
+        text: @[u8],
+        length: u64,
+        output: @mutable [u8; 16]
+    ) -> u64
+        requires length <= 10 && length <= text.length
+        ensures result == length && result <= 10
+    {
+        _ = |slice|::copy_bytes_range(text, @mutable output[..], 0, 0, length);
+        length
+    }
+}
+
+// Validate a QUIC 1-RTT short header given the expected connection ID width (0..20).
+// Requires the fixed bit (0x40) and at least 4 + 16 = 20 bytes after the DCID for
+// header-protection sampling (RFC 9001 §5.4.2).
+public machine read_short_header(
+    bytes: @[u8],
+    dcid_length: u64
+) -> ShortHeader
+    ensures !result.valid
+        || (result.dcid_offset == 1 && result.dcid_length == dcid_length && result.dcid_length <= MAX_DCID_LENGTH && result.pn_offset == 1 + dcid_length && result.sample_offset == result.pn_offset + 4 && result.sample_offset + HP_SAMPLE_LENGTH <= bytes.length)
+    reaches none
+{
+    transition {
+        dcid_length > MAX_DCID_LENGTH -> ShortHeader { .. },
+        bytes.length < 1 + dcid_length + 4 + HP_SAMPLE_LENGTH -> ShortHeader { .. },
+        (bytes[0] & 0x80) != 0 || (bytes[0] & 0x40) == 0 -> ShortHeader { .. },
+        _ -> ShortHeader {
+                valid: true,
+                dcid_offset: 1,
+                dcid_length: dcid_length,
+                pn_offset: 1 + dcid_length,
+                sample_offset: 1 + dcid_length + 4
+            }
+    }
+}
+
+// Return the 16-byte header-protection sample offset for a long or short header.
+// Returns `false` if the packet does not have 4 + 16 bytes available from `pn_offset`.
+public machine extract_sample(
+    raw_packet: @[u8],
+    pn_offset: u64,
+    sample: @mutable [u8; 16]
+) -> bool8
+    ensures !result || (pn_offset <= raw_packet.length && 20 <= raw_packet.length - pn_offset)
+    reaches none
+{
+    transition {
+        pn_offset > raw_packet.length -> false,
+        raw_packet.length - pn_offset < 4 + HP_SAMPLE_LENGTH -> false,
+        _ -> copy_sample(raw_packet, pn_offset + 4, sample)
+    }
+
+    machine copy_sample(
+        raw_packet: @[u8],
+        sample_at: u64,
+        sample: @mutable [u8; 16]
+    ) -> bool8
+        requires sample_at <= raw_packet.length && HP_SAMPLE_LENGTH <= raw_packet.length - sample_at
+    {
+        |slice|::copy_bytes_range(raw_packet, @mutable sample[..], sample_at, 0, HP_SAMPLE_LENGTH)
+    }
+}
+
+// Unmask the first header byte according to RFC 9001 §5.4.1.
+public machine unmask_first_byte(
+    first_byte: u8,
+    mask0: u8
+) -> u8
+    reaches none
+{
+    let is_long: bool8 = (first_byte & 0x80) != 0;
+    let mask_bits: u8 = match is_long {
+        true -> mask0 & 0x0f,
+        false -> mask0 & 0x1f
+    };
+    first_byte ^ mask_bits
+}
+
+// Decode packet-number width (1..=4) from an unmasked first header byte.
+public machine packet_number_length(
+    unmasked_first: u8
+) -> u64
+    ensures result >= 1 && result <= 4
+    reaches none
+{
+    ((unmasked_first & 0x03) as u64) + 1
+}
+
+// Remove QUIC header protection in a bounded AAD output buffer and compute exact
+// ciphertext and 16-byte AEAD tag spans inside `raw_packet`.
+public machine unmask_header(
+    raw_packet: @[u8],
+    pn_offset: u64,
+    mask: @[u8; 5],
+    aad_out: @mutable [u8; 512]
+) -> UnmaskedHeader
+    ensures !result.valid
+        || (result.pn_length >= 1 && result.pn_length <= 4 && pn_offset <= MAX_AAD_LENGTH - 4 && result.aad_length == pn_offset + result.pn_length && result.aad_length <= MAX_AAD_LENGTH && result.ciphertext_offset == result.aad_length && result.ciphertext_offset <= result.tag_offset && result.tag_offset <= raw_packet.length && result.ciphertext_length == result.tag_offset - result.ciphertext_offset && raw_packet.length - result.tag_offset == AEAD_TAG_LENGTH)
+    reaches none
+{
+    transition {
+        pn_offset == 0 || pn_offset > raw_packet.length -> UnmaskedHeader { .. },
+        raw_packet.length - pn_offset < 4 + HP_SAMPLE_LENGTH -> UnmaskedHeader { .. },
+        pn_offset > MAX_AAD_LENGTH - 4 -> UnmaskedHeader { .. },
+        _ -> apply_mask(raw_packet, pn_offset, mask, aad_out)
+    }
+
+    machine apply_mask(
+        raw_packet: @[u8],
+        pn_offset: u64,
+        mask: @[u8; 5],
+        aad_out: @mutable [u8; 512]
+    ) -> UnmaskedHeader
+        requires pn_offset > 0 && pn_offset <= raw_packet.length && raw_packet.length - pn_offset >= 20 && pn_offset <= MAX_AAD_LENGTH - 4
+        ensures !result.valid
+            || (result.pn_length >= 1 && result.pn_length <= 4 && result.aad_length == pn_offset + result.pn_length && result.aad_length <= MAX_AAD_LENGTH && result.ciphertext_offset == result.aad_length && result.ciphertext_offset <= result.tag_offset && result.tag_offset <= raw_packet.length && result.ciphertext_length == result.tag_offset - result.ciphertext_offset && raw_packet.length - result.tag_offset == AEAD_TAG_LENGTH)
+    {
+        let unmasked_first: u8 = unmask_first_byte(raw_packet[0], mask[0]);
+        let pn_length: u64 = packet_number_length(unmasked_first);
+        let aad_length: u64 = pn_offset + pn_length;
+        _ = |slice|::copy_bytes_range(raw_packet, @mutable aad_out[..], 0, 0, aad_length);
+        aad_out[0] = unmasked_first;
+        let pn0: u8 = raw_packet[pn_offset] ^ mask[1];
+        aad_out[pn_offset] = pn0;
+        let pn1: u8 = match pn_length >= 2 {
+            true -> raw_packet[pn_offset + 1] ^ mask[2],
+            false -> 0
+        };
+        match pn_length >= 2 {
+            true -> {
+                aad_out[pn_offset + 1] = pn1;
+            },
+            false -> {}
+        };
+        let pn2: u8 = match pn_length >= 3 {
+            true -> raw_packet[pn_offset + 2] ^ mask[3],
+            false -> 0
+        };
+        match pn_length >= 3 {
+            true -> {
+                aad_out[pn_offset + 2] = pn2;
+            },
+            false -> {}
+        };
+        let pn3: u8 = match pn_length == 4 {
+            true -> raw_packet[pn_offset + 3] ^ mask[4],
+            false -> 0
+        };
+        match pn_length == 4 {
+            true -> {
+                aad_out[pn_offset + 3] = pn3;
+            },
+            false -> {}
+        };
+        let truncated_pn: u64 = match {
+            pn_length == 1 -> pn0 as u64,
+            pn_length == 2 -> ((pn0 as u64) * 256) + (pn1 as u64),
+            pn_length == 3 -> (((pn0 as u64) * 256 + (pn1 as u64)) * 256) + (pn2 as u64),
+            _ -> ((((pn0 as u64) * 256 + (pn1 as u64)) * 256 + (pn2 as u64)) * 256) + (pn3 as u64)
+        };
+        let is_short: bool8 = (unmasked_first & 0x80) == 0;
+        let key_phase: bool8 = is_short && ((unmasked_first & 0x04) != 0);
+        let tag_offset: u64 = raw_packet.length - AEAD_TAG_LENGTH;
+        let ciphertext_length: u64 = tag_offset - aad_length;
+        UnmaskedHeader {
+            valid: true,
+            first_byte: unmasked_first,
+            pn_length: pn_length,
+            truncated_pn: truncated_pn,
+            key_phase: key_phase,
+            aad_length: aad_length,
+            ciphertext_offset: aad_length,
+            ciphertext_length: ciphertext_length,
+            tag_offset: tag_offset
+        }
+    }
+}
+
+// Reconstruct full 62-bit QUIC packet number per RFC 9000 Appendix A.3.
+public machine decode_packet_number(
+    largest_pn: u64,
+    has_largest: bool8,
+    truncated_pn: u64,
+    pn_length: u64
+) -> u64
+    requires pn_length >= 1 && pn_length <= 4 && largest_pn <= MAX_PACKET_NUMBER
+    ensures result <= MAX_PACKET_NUMBER
+    reaches none
+{
+    let pn_win: u64 = match {
+        pn_length == 1 -> 256,
+        pn_length == 2 -> 65536,
+        pn_length == 3 -> 16777216,
+        _ -> 4294967296
+    };
+    let pn_mask: u64 = pn_win - 1;
+    let masked_trunc: u64 = truncated_pn & pn_mask;
+    transition !has_largest {
+        true -> masked_trunc,
+        false -> reconstruct(largest_pn, masked_trunc, pn_win, pn_mask)
+    }
+
+    machine reconstruct(
+        largest_pn: u64,
+        masked_trunc: u64,
+        pn_win: u64,
+        pn_mask: u64
+    ) -> u64
+        requires largest_pn <= MAX_PACKET_NUMBER
+            && (pn_win == 256 || pn_win == 65536 || pn_win == 16777216 || pn_win == 4294967296)
+            && pn_mask == pn_win - 1
+            && masked_trunc < pn_win
+        ensures result <= MAX_PACKET_NUMBER
+    {
+        let expected_pn: u64 = largest_pn + 1;
+        let pn_hwin: u64 = pn_win / 2;
+        let base_pn: u64 = (expected_pn / pn_win) * pn_win;
+        let candidate: u64 = base_pn + masked_trunc;
+        let limit: u64 = 0x4000000000000000 - pn_win;
+        let adjusted: u64 = match {
+            candidate + pn_hwin <= expected_pn && candidate < limit -> candidate + pn_win,
+            candidate > expected_pn + pn_hwin && candidate >= pn_win -> candidate - pn_win,
+            _ -> candidate
+        };
+        let clamped: u64 = match adjusted > MAX_PACKET_NUMBER {
+            true -> MAX_PACKET_NUMBER,
+            false -> adjusted
+        };
+        clamped
+    }
+}
+
+// Compute 12-byte QUIC AEAD nonce: iv XOR zero-padded 64-bit big-endian packet number (RFC 9001 §5.3).
+public machine packet_nonce(
+    iv: @[u8; 12],
+    packet_number: u64,
+    nonce_out: @mutable [u8; 12]
+)
+    reaches none
+{
+    nonce_out[0] = iv[0];
+    nonce_out[1] = iv[1];
+    nonce_out[2] = iv[2];
+    nonce_out[3] = iv[3];
+    nonce_out[4] = iv[4] ^ (((packet_number >> 56) & 0xff) as u8);
+    nonce_out[5] = iv[5] ^ (((packet_number >> 48) & 0xff) as u8);
+    nonce_out[6] = iv[6] ^ (((packet_number >> 40) & 0xff) as u8);
+    nonce_out[7] = iv[7] ^ (((packet_number >> 32) & 0xff) as u8);
+    nonce_out[8] = iv[8] ^ (((packet_number >> 24) & 0xff) as u8);
+    nonce_out[9] = iv[9] ^ (((packet_number >> 16) & 0xff) as u8);
+    nonce_out[10] = iv[10] ^ (((packet_number >> 8) & 0xff) as u8);
+    nonce_out[11] = iv[11] ^ ((packet_number & 0xff) as u8);
+}
