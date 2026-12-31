@@ -1,0 +1,135 @@
+# Formal proofs and where they stop
+
+Network proves protocol security, conservation, exclusivity, and framing
+invariants directly in pure Omega (`reaches none`) with
+`omega --check --verify`. Every theorem listed below runs on the pinned
+compiler baseline
+[Omega 3e610ba3](https://github.com/CathedralOS/Omega/commit/3e610ba333f38ba8b72f3bdb4302e2317d2d16d4).
+Recheck the boundary examples when advancing the compiler pin.
+
+## Machine-proved protocol invariants
+
+Run `omega --check --verify <package>/build.omg` (or `make source-check`)
+to re-verify every contract below.
+
+| Protocol area | Files | Proved properties |
+| --- | --- | --- |
+| Network byte order | [core/internet/bytes.omg](../core/internet/bytes.omg), [tests.omg](../core/internet/tests.omg) | Exact `embed(...)` big-endian byte equations for 16/32/48/64-bit readers (`word`, `dword`, `word48`, `qword`), fixed-extent pure encoders (`encode_u16`, `encode_u32`, `encode_u48`, `encode_u64`), and universal round-trip proofs (`prove_roundtrip_u16/32/48/64`). |
+| TLS 1.3 & ChaCha20-Poly1305 | [clients/tls13/handshake.omg](../clients/tls13/handshake.omg), [chacha20_poly1305.omg](../clients/tls13/chacha20_poly1305.omg), [key_schedule.omg](../clients/tls13/key_schedule.omg) | Zero plaintext release before AEAD tag verification (`aead_open` zeroes output on failure; `receive_record` returns `0` outside `PHASE_CONNECTED`), RFC 8446 §4.1.3 TLS 1.2/1.1 downgrade-sentinel refusal, mandatory `Finished` HMAC gate before `PHASE_CONNECTED`, constant-time tag comparison (`ct_eq` equivalence without early exit), non-wrapping 64-bit record sequence numbers, and `KeyUpdate` secret ratcheting with sequence reset. |
+| QUIC v1/v2 transport & varints | [stack/quic/transport.omg](../stack/quic/transport.omg), [protocols/quic/wire.omg](../protocols/quic/wire.omg), [tests.omg](../protocols/quic/tests.omg) | RFC 9000 §8.1 3x anti-amplification ceiling before path validation (`!address_validated ==> bytes_sent <= 3 * bytes_received`), RFC 9000 §4.5 immutable stream `FINAL_SIZE_ERROR`, RFC 9000 §4.1 `MAX_DATA` / `MAX_STREAM_DATA` flow-control bounds, RFC 9002 PTO backoff and NewReno `cwnd >= min_cwnd`, and RFC 9000 §16 62-bit varint minimal-width encoding and decode-encode round-trip proofs (`prove_varint_roundtrip`). |
+| HTTP/1.1 framing & injection | [clients/http/server.omg](../clients/http/server.omg), [streaming.omg](../clients/http/streaming.omg) | RFC 9112 §6.3 `Content-Length` + `Transfer-Encoding` mutual exclusion and duplicate-`Content-Length` smuggling refusal, mandatory HTTP/1.1 `Host` header, `HEAD`/204/304 zero-body enforcement, and CWE-113 CRLF/control-character injection refusal on encoded headers. |
+| RFC 9204 Dynamic QPACK | [protocols/http3/qpack_dynamic.omg](../protocols/http3/qpack_dynamic.omg) | Eight-clause `table_valid` invariant (`used_size <= capacity <= max_capacity <= 16384`, `live_count <= 256`, FIFO conservation `embed(dropped_count) + embed(live_count) == embed(insert_count)`, empty-table `used_size == 0`), atomic capacity refusal, monotonic `insert_count`, bounded untrusted encoder-stream execution (`consumed <= input.length`, `instructions <= MAX_ENCODER_STEPS`), RFC 9204 §4.5.1.1 Required Insert Count blocking/completeness (`Blocked ==> ric > insert_count`, `Complete ==> ric <= insert_count`), and fail-closed zeroed output on every non-`Complete` header block. |
+| High-BDP TCP & RFC 6675 SACK | [stack/endpoints/tcp_window/scoreboard.omg](../stack/endpoints/tcp_window/scoreboard.omg), [scalable.omg](../stack/endpoints/tcp_window/scalable.omg) | RFC 6675 §5 window discipline (`pipe >= min(cwnd, peer_window) ==> SEG_NONE`), single-shot rescue-retransmit exclusivity (`SEG_RESCUE_RETRANSMIT ==> sb.rescue_sent`), `SEG_NEW_DATA ==> start == snd_nxt`, `sb.count <= MAX_RANGES` across coalescing/merging, `open` power-of-two ring geometry and atomic refusal, `embed(rx_space_bytes) <= embed(rx.capacity)`, `write`/`read` ring bounds and frame preservation (zero writes outside `Open`/`CloseWait` or after `close_requested`, `SND.UNA`/`SND.NXT`/`RCV.NXT` untouched, window-update ACK scheduled on drain), RFC 2018 RX SACK recency (newest at index 0, `sack_count <= 4`), and 20..1480-byte segment bounds on `poll_one` / `poll_batch`. |
+| IPv4/IPv6 fragment reassembly | [stack/reassembly/reassembly.omg](../stack/reassembly/reassembly.omg) | Monotonic clock and backward-timestamp refusal (`advance`), sound overlap-index witness (`overlap`), RFC 5722 strict IPv6 overlap quarantine (`version == 6 ==> OVERLAP && flow.rejected == OVERLAP`), zero-corruption IPv4 exact-duplicate handling, permanent datagram quarantine (including fail-closed refusal of corrupted `flow.rejected == COMPLETE`), RFC 7112 IPv6 first-fragment TCP header check, unconditional slot reclamation on publication, and `20 <= length <= Capacity + 256` reassembled output bounds. |
+
+## Where the functional proofs stop
+
+These boundaries were observed directly on Omega `3e610ba3`. Each section
+records the exact construct that stopped verification and the design used
+to keep the contract sound without weakening any obligation.
+
+### Post-state indexing on `@mutable [u8]` slices
+
+On an immutable slice `@[u8]`, postconditions can index `bytes[at]` once
+guarded by `at < bytes.length`. On a mutable slice `@mutable [u8]`, the
+checker rejects `old(bytes.length)` (`expected u64, got ()`) and fails to
+prove `bytes[at]` extent bounds in `ensures`, even when guarded by
+`at < bytes.length`:
+
+```omega
+machine put_u16(bytes: @mutable [u8], at: u64, value: u16)
+    requires at + 2 <= bytes.length
+    ensures bytes[at] == ((value / 256) as u8)
+{
+    bytes[at] = (value >> 8) as u8;
+    bytes[at + 1] = (value & 255) as u8;
+}
+```
+
+Verification fails with `contract index is not proved within its collection extent`.
+To prove byte-exact encoding contracts, [bytes.omg](../core/internet/bytes.omg)
+and [wire.omg](../protocols/quic/wire.omg) expose pure encoders returning
+fixed-extent arrays (`[u8; 2]`, `[u8; 4]`, `[u8; 6]`, `[u8; 8]`, and
+`EncodedInteger { width, bytes: [u8; 8] }`) whose postconditions check every
+output byte, while `@mutable [u8]` writers (`put`, `put32`, `put48`, `put64`)
+remain thin wrappers over them.
+
+### Multi-byte `embed(...)` carrier width (`Incomplete code 36`)
+
+Readers (`word`, `dword`, `word48`, `qword`, and QUIC `number`) discharge
+flat full-width `embed(...)` byte-reconstruction equations directly because
+their executable body writes the exact sum. Encoders hit
+`Incomplete code 36 (literal operand outside the carrier)` if a single
+postcondition asks the prover to invert a flat 32-, 48-, or 64-bit `embed`
+sum across chained shifts:
+
+```omega
+// Fails with Incomplete code 36 on 32/48/64-bit flat sums:
+ensures embed(result[0]) * 16777216 + embed(result[1]) * 65536
+      + embed(result[2]) * 256 + embed(result[3]) == embed(value)
+```
+
+Euclidean division (`(v / 256) * 256 + (v % 256) == v`) discharges cleanly
+at 16-bit granularity. `encode_u32`, `encode_u48`, `encode_u64`, and QUIC
+`encode_four` / `encode_eight` therefore state hierarchical 16-bit limb
+equations (`embed(r[0]) * 256 + embed(r[1]) == embed(limb)`), which
+compose cleanly into universal round-trip proofs in
+[core/internet/tests.omg](../core/internet/tests.omg) and
+[protocols/quic/tests.omg](../protocols/quic/tests.omg). Similarly,
+subtraction inside multiplication (`(embed(b0) - 64) * 256 == embed(v)`)
+is avoided in favor of additive form (`embed(b0) * 256 + embed(b1) == embed(v) + 16384`),
+and prefix-tag bounds stay in `u8` (`b0 >= 128 && b0 < 192`) rather than
+strict inequalities over `embed(b0)`.
+
+### `old(...)` on `bool8` and across recursive tail calls
+
+Two snapshot limits affect stateful protocol machines:
+
+1. **`old(bool8)` expressions:** Writing `!old(ep.close_requested)` in an
+   `ensures` clause fails with `unsupported call expression in contract proposition`,
+   and casting inside `old(...)` (`old(flag as u8)`) triggers an internal
+   scalar-type mismatch (`MismatchedScalarTypes { left: Integer(u8), right: BooleanBits(8) }`).
+   When a machine does not mutate the flag (such as `ep.close_requested` in
+   `scalable.write`), the contract uses the post-state field directly; when a
+   flag is mutated across branches, the contract records the invariant via a
+   `u8` state field or explicit successor machines.
+2. **`old(...)` across mutually recursive tail calls:** Loops expressed as
+   mutually recursive tail-calling machines (such as `evict_loop`/`step_evict`,
+   `compact_step`/`compact_one`, and `feed_loop`/`step_instruction` in
+   [qpack_dynamic.omg](../protocols/http3/qpack_dynamic.omg)) cannot carry
+   `old(table.field)` across tail calls. A non-recursive entry wrapper binds
+   `[erased]` scalar anchors (`e_max`, `e_cap`, `e_ins`) once and threads them
+   into the recursive contracts to prove monotonicity and frame preservation.
+
+### `match` joins over mutated structs and enum tags
+
+When a machine mutates a `@mutable` struct inside one arm of an inline
+`match` and joins before returning, the checker drops field-value and enum-tag
+correlations across the join (for example, `ep.phase = match listen { ... }`
+or mutating `flow` inside `match item.span.offset == 0 { ... }`). Moving
+branch-local mutations into terminal `transition` dispatch to dedicated
+successor machines (`apply_open`, `finish_listen`/`finish_active`,
+`commit_write`/`commit_read`, `save_first`/`save_after_header`) preserves
+exact field and variant facts without weakening contracts.
+
+### Saturating arithmetic opacity and dynamic-slice quantification
+
+Saturating operators (`+|`, `-|`) are opaque to exact equality goals in
+`ensures` (for example, `raw_len +| 32 == used_size`). Where exact
+conservation is required, code proves the upper bound first and uses exact
+`+` / `-` or `embed(...)` sums.
+
+Finally, Omega contracts on `3e610ba3` do not provide a general `forall`
+quantifier over arbitrary-length dynamic slices `@[u8]`. Byte-for-byte
+content properties (such as ring-buffer payload fidelity across wrap-around,
+full reassembled payload byte identity, and decrypted HTTP/2 / HTTP/3 record
+streams) are therefore verified through a layered combination of:
+
+- fixed-extent / erased-index formal proofs for arithmetic, bounds, state
+  machines, and cryptographic tag checks (`omega --check --verify`);
+- Native and Psi agreement across all standalone pure packages
+  (`omega build --compare-tests`);
+- adversarial fuzz corpora ([tests/fuzz](../tests/fuzz/)); and
+- independent differential comparisons against OpenSSL 3, TShark, nginx,
+  ngtcp2, Unbound, dnsmasq, Mosquitto, coturn, and the Linux kernel TCP/IP
+  stack ([docs/verification.md](verification.md)).
