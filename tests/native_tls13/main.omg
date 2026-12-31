@@ -1,0 +1,382 @@
+// Live interoperability test: 100% pure-Omega RFC 8446 TLS 1.3 client (zero OpenSSL,
+// zero ForeignCodeExecution) handshaking over raw TCP against `openssl s_server -tls1_3`.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/network/network.omg as net;
+use {system}/network/readiness.omg as poll;
+use {network_racing}/race.omg;
+use {network_hosted_racing}/dial.omg;
+use {network_tls13}/handshake.omg as tls;
+
+machine make_seed(
+    base: u8
+) -> [u8; 32] {
+    [
+        base,
+        base +% 1u8,
+        base +% 2u8,
+        base +% 3u8,
+        base +% 4u8,
+        base +% 5u8,
+        base +% 6u8,
+        base +% 7u8,
+        base +% 8u8,
+        base +% 9u8,
+        base +% 10u8,
+        base +% 11u8,
+        base +% 12u8,
+        base +% 13u8,
+        base +% 14u8,
+        base +% 15u8,
+        base +% 16u8,
+        base +% 17u8,
+        base +% 18u8,
+        base +% 19u8,
+        base +% 20u8,
+        base +% 21u8,
+        base +% 22u8,
+        base +% 23u8,
+        base +% 24u8,
+        base +% 25u8,
+        base +% 26u8,
+        base +% 27u8,
+        base +% 28u8,
+        base +% 29u8,
+        base +% 30u8,
+        base +% 31u8
+    ]
+}
+
+machine write_all(
+    flow: @|net|::ConnectedFlow,
+    bytes: @[u8],
+    pos: u64
+) -> bool8
+    requires pos <= bytes.length
+    blocks?
+    terminates?
+{
+    transition pos >= bytes.length {
+        true -> true,
+        false -> blocks? send_chunk(flow, bytes, pos)
+    }
+
+    machine wait_io(
+        f: @|net|::ConnectedFlow,
+        for_read: bool8
+    )
+        blocks?
+    {
+        mutable slots: [|poll|::Slot; 1];
+        match |poll|::Readiness::watch(@mutable slots[..], 0, @f.socket, for_read, !for_read) {
+            true -> {
+                _ = blocks? |poll|::Readiness::wait(@mutable slots[..], 2000u32);
+            },
+            false -> {}
+        };
+    }
+
+    machine send_chunk(
+        f: @|net|::ConnectedFlow,
+        b: @[u8],
+        p: u64
+    ) -> bool8
+        requires p < b.length
+        blocks?
+        terminates?
+    {
+        let w: |net|::TransferOutcome = blocks? |net|::NetworkService::send_flow(f, @b[p..b.length]);
+        let next_pos: u64 = match w {
+            |net|::TransferOutcome::Ok { count } ->
+                match count > 0 && count <= b.length - p {
+                    true -> p + count,
+                    false -> 0xffffffffffffffffu64
+                },
+            |net|::TransferOutcome::Error { kind } ->
+                match kind {
+                    |net|::NetworkErrorKind::WouldBlock -> {
+                        blocks? wait_io(f, false);
+                        p
+                    },
+                    |net|::NetworkErrorKind::Interrupted -> p,
+                    _ -> 0xffffffffffffffffu64
+                }
+        };
+        transition next_pos <= b.length && next_pos != 0xffffffffffffffffu64 {
+            true -> blocks? write_all(f, b, next_pos),
+            false -> false
+        }
+    }
+}
+
+machine shift_rx(
+    buf: @mutable [u8; 32768],
+    off: u64,
+    len: u64,
+    idx: u64
+)
+    requires off <= 32768 && len <= 32768 && len <= 32768 - off && idx <= len
+    terminates by len - idx
+{
+    match idx < len {
+        true -> {
+            buf[idx] = buf[off + idx];
+        },
+        false -> {}
+    };
+    transition idx >= len {
+        true -> {},
+        false -> shift_rx(buf, off, len, idx + 1)
+    }
+}
+
+machine contains_sub(
+    hay: @[u8],
+    needle: @[u8]
+) -> bool8 {
+    transition needle.length == 0 || needle.length > hay.length {
+        true -> needle.length == 0,
+        false -> scan(hay, needle, 0, hay.length - needle.length)
+    }
+
+    machine scan(
+        h: @[u8],
+        n: @[u8],
+        pos: u64,
+        limit: u64
+    ) -> bool8
+        requires n.length <= h.length && limit == h.length - n.length && pos <= limit
+        terminates by limit - pos
+    {
+        let hit: bool8 = |slice|::bytes_equal(@h[pos..(pos + n.length)], n);
+        transition {
+            hit -> true,
+            pos >= limit -> false,
+            _ -> scan(h, n, pos + 1, limit)
+        }
+    }
+}
+
+data ClientLoop {
+    conn: |tls|::Connection;
+    rx: [u8; 32768];
+    rx_used: u64;
+    app: [u8; 16384];
+    app_used: u64;
+    sent_http: bool8;
+}
+
+machine pump(
+    flow: @|net|::ConnectedFlow,
+    st: @mutable ClientLoop,
+    turns: u64
+) -> i32
+    blocks?
+    terminates?
+{
+    transition turns == 0 {
+        true -> 40,
+        false -> blocks? step_or_read(flow, st, turns)
+    }
+
+    machine step_or_read(
+        f: @|net|::ConnectedFlow,
+        s: @mutable ClientLoop,
+        rem_turns: u64
+    ) -> i32
+        requires rem_turns > 0
+        blocks?
+        terminates?
+    {
+        mutable app_chunk: [u8; 16384];
+        mutable flight: [u8; 512];
+        let used: u64 = match s.rx_used <= 32768 {
+            true -> s.rx_used,
+            false -> 32768
+        };
+        let ev: |tls|::StepEvent = |tls|::client_step(@mutable s.conn, @s.rx[0..used], @mutable app_chunk[..], @mutable flight[..]);
+        match ev.consumed > 0 && ev.consumed <= used {
+            true -> {
+                let left: u64 = used - ev.consumed;
+                match left > 0 {
+                    true -> shift_rx(@mutable s.rx, ev.consumed, left, 0),
+                    false -> {}
+                };
+                s.rx_used = left;
+            },
+            false -> {}
+        };
+        let fl_ok: bool8 = ev.flight_len == 0 || blocks? write_all(f, @flight[0..ev.flight_len], 0);
+        match ev.kind == |tls|::EV_ESTABLISHED && fl_ok && !s.sent_http {
+            true -> {
+                mutable http_rec: [u8; 256];
+                let hlen: u64 = |tls|::write_app_data(@mutable s.conn, "GET / HTTP/1.0\r\nHost: tls13.fixture.test\r\n\r\n", @mutable http_rec[..]);
+                match hlen > 0 && blocks? write_all(f, @http_rec[0..hlen], 0) {
+                    true -> {
+                        s.sent_http = true;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        match ev.kind == |tls|::EV_APP_DATA && ev.app_data_len > 0 {
+            true -> {
+                let cur_a: u64 = match s.app_used <= 16384 {
+                    true -> s.app_used,
+                    false -> 16384
+                };
+                let room: u64 = 16384 - cur_a;
+                let take: u64 = match ev.app_data_len <= room {
+                    true -> ev.app_data_len,
+                    false -> room
+                };
+                match take > 0 && take <= 16384 {
+                    true -> {
+                        _ = |slice|::copy_range::<u8>(@app_chunk[0..take], @mutable s.app[..], 0, cur_a, take);
+                        s.app_used = cur_a + take;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        let raw_app_used: u64 = s.app_used;
+        let app_len: u64 = match raw_app_used <= 16384 {
+            true -> raw_app_used,
+            false -> 0
+        };
+        let got_resp: bool8 = contains_sub(@s.app[0..app_len], "HTTP/1.0 200 ok") && contains_sub(@s.app[0..app_len], "TLS_CHACHA20_POLY1305_SHA256");
+        match fl_ok && ev.kind != |tls|::EV_ERROR && got_resp {
+            true -> {
+                mutable cn: [u8; 64];
+                let cn_len: u64 = |tls|::write_close_notify(@mutable s.conn, @mutable cn[..]);
+                match cn_len > 0 {
+                    true -> {
+                        _ = blocks? write_all(f, @cn[0..cn_len], 0);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition {
+            !fl_ok -> 41,
+            ev.kind == |tls|::EV_ERROR -> (50 + (ev.error as i32)),
+            got_resp -> 0,
+            ev.kind == |tls|::EV_CLOSE_NOTIFY -> 42,
+            ev.kind != |tls|::EV_NEED_MORE -> blocks? pump(f, s, rem_turns - 1),
+            _ -> blocks? read_more(f, s, rem_turns - 1)
+        }
+    }
+
+    machine read_more(
+        f: @|net|::ConnectedFlow,
+        s: @mutable ClientLoop,
+        rem_turns: u64
+    ) -> i32
+        blocks?
+        terminates?
+    {
+        let used: u64 = match s.rx_used <= 32768 {
+            true -> s.rx_used,
+            false -> 32768
+        };
+        transition used >= 32768 {
+            true -> 43,
+            false -> blocks? do_read(f, s, used, rem_turns)
+        }
+    }
+
+    machine do_read(
+        f: @|net|::ConnectedFlow,
+        s: @mutable ClientLoop,
+        used: u64,
+        rem_turns: u64
+    ) -> i32
+        requires used < 32768
+        blocks?
+        terminates?
+    {
+        let avail: u64 = 32768 - used;
+        let r: |net|::TransferOutcome = blocks? |net|::NetworkService::receive_flow(f, @mutable s.rx[used..32768], avail);
+        let next_step: u8 = match r {
+            |net|::TransferOutcome::Ok { count } ->
+                match count == 0 {
+                    true -> 1u8,
+                    false -> {
+                        s.rx_used = used +| count;
+                        2u8
+                    }
+                },
+            |net|::TransferOutcome::Error { kind } ->
+                match kind {
+                    |net|::NetworkErrorKind::WouldBlock -> {
+                        mutable slots: [|poll|::Slot; 1];
+                        match |poll|::Readiness::watch(@mutable slots[..], 0, @f.socket, true, false) {
+                            true -> {
+                                _ = blocks? |poll|::Readiness::wait(@mutable slots[..], 3000u32);
+                            },
+                            false -> {}
+                        };
+                        2u8
+                    },
+                    |net|::NetworkErrorKind::Interrupted -> 2u8,
+                    _ -> 3u8
+                }
+        };
+        transition {
+            next_step == 1u8 -> 44,
+            next_step == 2u8 -> blocks? pump(f, s, rem_turns),
+            _ -> 45
+        }
+    }
+}
+
+machine connect_tcp(
+    race_state: @mutable |race|::Race,
+    sockets: |dial|::Live
+) -> i32
+    blocks?
+    terminates?
+{
+    let progress: |dial|::Progress = blocks? |dial|::step(race_state, sockets, 250);
+    transition progress {
+        |dial|::Progress::Failed -> 10,
+        |dial|::Progress::More { sockets as pending } -> blocks? connect_tcp(race_state, pending),
+        |dial|::Progress::Open { flow } -> blocks? run_tls13(flow)
+    }
+}
+
+machine run_tls13(
+    flow: |net|::ConnectedFlow
+) -> i32
+    blocks?
+    terminates?
+{
+    mutable st: ClientLoop;
+    let rand32: [u8; 32] = make_seed(0x41u8);
+    let priv32: [u8; 32] = make_seed(0x73u8);
+    mutable ch_buf: [u8; 512];
+    let ch_len: u64 = |tls|::client_begin(@mutable st.conn, @rand32, @priv32, "tls13.fixture.test", "http/1.1", true, @mutable ch_buf[..]);
+    let rc: i32 = match ch_len > 0 && blocks? write_all(@flow, @ch_buf[0..ch_len], 0) {
+        true -> blocks? pump(@flow, @mutable st, 200),
+        false -> 20
+    };
+    _ = blocks? |net|::NetworkService::close_flow(flow);
+    let final_rc: i32 = match rc == 0 && !st.conn.cert_verified {
+        true -> 46,
+        false -> rc
+    };
+    final_rc
+}
+
+public machine main()
+    blocks?
+    terminates?
+{
+    let peer: [|race|::Candidate; 1] = [|race|::Candidate { family: 4, octets: [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port: 30770, scope: 0, grant: 77 }];
+    mutable race_state: |race|::Race = |dial|::begin(@peer[..], 4, 50, 10000);
+    let code: i32 = blocks? connect_tcp(@mutable race_state, |dial|::Live::Idle { });
+    |proc|::ProcessExit::exit_process(code)
+}

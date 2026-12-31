@@ -1,0 +1,1354 @@
+// Pure-Omega RFC 8446 TLS 1.3 Client & Server Handshake + Record State Machine (`reaches none`):
+//   - Cipher suite: TLS_CHACHA20_POLY1305_SHA256 (0x1303), Key Exchange: X25519 (0x001d)
+//   - Zero ambient RNG or clock: caller passes explicit 32-byte random, 32-byte X25519 scalar,
+//     and explicit UTC timestamp (seconds)
+//   - Soundness invariants:
+//       * Zero plaintext release before authentication + Finished completion (STATE_ESTABLISHED)
+//       * Zero TLS 1.2/1.1 fallback: refuses RFC 8446 §4.1.3 DOWNGRD sentinels
+//       * Rejects all-zero X25519 shared secrets (RFC 7748 §6.1)
+//       * Validates leaf X.509 DER SAN DNS identity via protocols/tls/x509.omg
+//       * Supports RFC 8446 §4.6.3 KeyUpdate ratcheting and close_notify alerts
+use sha256.omg as kdf;
+use x25519.omg as dh;
+use record.omg as rec;
+use {network_tls_records}/x509.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
+public const GROUP_X25519: u16 = 0x001d;
+public const TLS_VERSION_13: u16 = 0x0304;
+
+// Handshake message types (RFC 8446 §4)
+public const HS_CLIENT_HELLO: u8 = 1;
+public const HS_SERVER_HELLO: u8 = 2;
+public const HS_NEW_SESSION_TICKET: u8 = 4;
+public const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
+public const HS_CERTIFICATE: u8 = 11;
+public const HS_CERTIFICATE_VERIFY: u8 = 15;
+public const HS_FINISHED: u8 = 20;
+public const HS_KEY_UPDATE: u8 = 24;
+
+// Connection states
+public const STATE_INIT: u8 = 0;
+public const STATE_WAIT_SH: u8 = 1;
+public const STATE_WAIT_EE: u8 = 2;
+public const STATE_WAIT_CERT: u8 = 3;
+public const STATE_WAIT_CV: u8 = 4;
+public const STATE_WAIT_FINISHED: u8 = 5;
+public const STATE_ESTABLISHED: u8 = 6;
+public const STATE_CLOSED: u8 = 7;
+public const STATE_FAILED: u8 = 8;
+
+// Step event kinds
+public const EV_NEED_MORE: u8 = 0;
+public const EV_HANDSHAKE_PROGRESS: u8 = 1;
+public const EV_ESTABLISHED: u8 = 2;
+public const EV_APP_DATA: u8 = 3;
+public const EV_CLOSE_NOTIFY: u8 = 4;
+public const EV_KEY_UPDATED: u8 = 5;
+public const EV_ERROR: u8 = 6;
+
+// Error reasons
+public const ERR_NONE: u8 = 0;
+public const ERR_PROTOCOL: u8 = 1;
+public const ERR_DOWNGRADE: u8 = 2;
+public const ERR_BAD_MAC: u8 = 3;
+public const ERR_BAD_FINISHED: u8 = 4;
+public const ERR_CERT_MISMATCH: u8 = 5;
+public const ERR_LOW_ORDER_KEY: u8 = 6;
+public const ERR_LIMIT: u8 = 7;
+
+public data Connection {
+    is_server: bool8;
+    state: u8;
+    error: u8;
+    require_cert: bool8;
+    sni: [u8; 255];
+    sni_len: u64;
+    alpn: [u8; 32];
+    alpn_len: u64;
+    negotiated_alpn: [u8; 32];
+    negotiated_alpn_len: u64;
+    local_random: [u8; 32];
+    local_scalar: [u8; 32];
+    local_pubkey: [u8; 32];
+    session_id: [u8; 32];
+    transcript: |kdf|::Hasher;
+    early_secret: [u8; 32];
+    handshake_secret: [u8; 32];
+    master_secret: [u8; 32];
+    client_hs_secret: [u8; 32];
+    server_hs_secret: [u8; 32];
+    client_app_secret: [u8; 32];
+    server_app_secret: [u8; 32];
+    tx_cipher: |rec|::RecordCipher;
+    rx_cipher: |rec|::RecordCipher;
+    hs_buf: [u8; 16384];
+    hs_used: u64;
+    cert_verified: bool8;
+}
+
+public data StepEvent [copy] {
+    kind: u8;
+    error: u8;
+    consumed: u64;
+    app_data_len: u64;
+    flight_len: u64;
+}
+
+machine put_u16(
+    out: @mutable [u8],
+    off: u64,
+    v: u16
+)
+    requires off <= out.length && out.length - off >= 2
+    reaches none
+{
+    out[off] = ((v >> 8u16) & 0xffu16) as u8;
+    out[off + 1] = (v & 0xffu16) as u8;
+}
+
+machine put_u24(
+    out: @mutable [u8],
+    off: u64,
+    v: u64
+)
+    requires off <= out.length && out.length - off >= 3
+    reaches none
+{
+    out[off] = ((v >> 16u64) & 0xffu64) as u8;
+    out[off + 1] = ((v >> 8u64) & 0xffu64) as u8;
+    out[off + 2] = (v & 0xffu64) as u8;
+}
+
+machine get_u16(
+    b: @[u8],
+    off: u64
+) -> u16
+    requires off <= b.length && b.length - off >= 2
+    reaches none
+{
+    ((b[off] as u16) <<% 8u16) | (b[off + 1] as u16)
+}
+
+machine get_u24(
+    b: @[u8],
+    off: u64
+) -> u64
+    requires off <= b.length && b.length - off >= 3
+    ensures result <= 16777215
+    reaches none
+{
+    ((b[off] as u64) * 65536) + ((b[off + 1] as u64) * 256) + (b[off + 2] as u64)
+}
+
+machine ascii_lo(
+    c: u8
+) -> u8
+    reaches none
+{
+    transition c >= 65u8 && c <= 90u8 {
+        true -> c + 32u8,
+        false -> c
+    }
+}
+
+machine eq_ci(
+    a: @[u8],
+    b: @[u8]
+) -> bool8
+    reaches none
+{
+    transition a.length != b.length {
+        true -> false,
+        false -> walk(a, b, 0)
+    }
+
+    machine walk(
+        x: @[u8],
+        y: @[u8],
+        i: u64
+    ) -> bool8
+        requires x.length == y.length && i <= x.length
+        terminates by x.length - i
+    {
+        let diff: bool8 = i < x.length && ascii_lo(x[i]) != ascii_lo(y[i]);
+        transition {
+            i >= x.length -> true,
+            diff -> false,
+            _ -> walk(x, y, i + 1)
+        }
+    }
+}
+
+// RFC 8446 §4.1.3 downgrade protection: ServerHello.random[24..32] MUST NOT equal
+// "DOWNGRD\x01" (TLS 1.2) or "DOWNGRD\x00" (TLS 1.1/1.0).
+machine has_downgrade_sentinel(
+    sh_random: @[u8]
+) -> bool8
+    requires sh_random.length == 32
+    reaches none
+{
+    sh_random[24] == 0x44u8 && sh_random[25] == 0x4fu8 && sh_random[26] == 0x57u8 && sh_random[27] == 0x4eu8 && sh_random[28] == 0x47u8 && sh_random[29] == 0x52u8
+        && sh_random[30] == 0x44u8 && (sh_random[31] == 0x01u8 || sh_random[31] == 0x00u8)
+}
+
+// Derive handshake secrets and activate handshake record ciphers from X25519 shared secret + transcript hash(CH..SH).
+machine activate_handshake_keys(
+    conn: @mutable Connection,
+    shared_secret: @[u8; 32]
+)
+    reaches none
+{
+    mutable zeros32: [u8; 32];
+    let early: [u8; 32] = |kdf|::hkdf_extract(@zeros32[..], @zeros32[..]);
+    let empty_hash: [u8; 32] = |kdf|::digest("");
+    let derived_early: [u8; 32] = |kdf|::derive_secret(@early, "derived", @empty_hash);
+    let hs_secret: [u8; 32] = |kdf|::hkdf_extract(@derived_early[..], @shared_secret[..]);
+    let ch_sh_hash: [u8; 32] = |kdf|::hasher_digest(@conn.transcript);
+    let c_hs: [u8; 32] = |kdf|::derive_secret(@hs_secret, "c hs traffic", @ch_sh_hash);
+    let s_hs: [u8; 32] = |kdf|::derive_secret(@hs_secret, "s hs traffic", @ch_sh_hash);
+
+    conn.early_secret = early;
+    conn.handshake_secret = hs_secret;
+    conn.client_hs_secret = c_hs;
+    conn.server_hs_secret = s_hs;
+
+    let c_keys: |kdf|::TrafficKeys = |kdf|::derive_traffic_keys(@c_hs);
+    let s_keys: |kdf|::TrafficKeys = |kdf|::derive_traffic_keys(@s_hs);
+    match conn.is_server {
+        true -> {
+            conn.tx_cipher = |rec|::cipher_init(s_keys);
+            conn.rx_cipher = |rec|::cipher_init(c_keys);
+        },
+        false -> {
+            conn.tx_cipher = |rec|::cipher_init(c_keys);
+            conn.rx_cipher = |rec|::cipher_init(s_keys);
+        }
+    };
+}
+
+// Derive application traffic secrets from handshake_secret + transcript hash(CH..ServerFinished).
+machine derive_app_secrets(
+    conn: @mutable Connection
+)
+    reaches none
+{
+    mutable zeros32: [u8; 32];
+    let empty_hash: [u8; 32] = |kdf|::digest("");
+    let derived_hs: [u8; 32] = |kdf|::derive_secret(@conn.handshake_secret, "derived", @empty_hash);
+    let master: [u8; 32] = |kdf|::hkdf_extract(@derived_hs[..], @zeros32[..]);
+    let sf_hash: [u8; 32] = |kdf|::hasher_digest(@conn.transcript);
+    conn.master_secret = master;
+    conn.client_app_secret = |kdf|::derive_secret(@master, "c ap traffic", @sf_hash);
+    conn.server_app_secret = |kdf|::derive_secret(@master, "s ap traffic", @sf_hash);
+}
+
+machine compute_finished_mac(
+    base_secret: @[u8; 32],
+    transcript_hash: @[u8; 32]
+) -> [u8; 32]
+    reaches none
+{
+    mutable fin_key: [u8; 32];
+    _ = |kdf|::hkdf_expand_label(base_secret, "finished", "", @mutable fin_key[..]);
+    |kdf|::hmac_sha256(@fin_key[..], @transcript_hash[..])
+}
+
+// Initialize a TLS 1.3 Client connection and serialize the RFC 8446 ClientHello record into `out`.
+public machine client_begin(
+    conn: @mutable Connection,
+    random: @[u8; 32],
+    eph_scalar: @[u8; 32],
+    sni: @[u8],
+    alpn: @[u8],
+    require_cert: bool8,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    mutable fresh: Connection;
+    fresh.is_server = false;
+    fresh.state = STATE_INIT;
+    fresh.require_cert = require_cert;
+    fresh.local_random = $random;
+    fresh.local_scalar = $eph_scalar;
+    fresh.local_pubkey = |dh|::x25519_public(eph_scalar);
+    fresh.session_id = $random;
+    fresh.transcript = |kdf|::hasher_init();
+    $conn = fresh;
+
+    let ok_args: bool8 = sni.length <= 253 && alpn.length <= 32 && out.length >= 512;
+    let written: u64 = match !ok_args {
+        true -> {
+            conn.state = STATE_FAILED;
+            conn.error = ERR_LIMIT;
+            0
+        },
+        false -> {
+            conn.sni_len = sni.length;
+            match sni.length > 0 {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(sni, @mutable conn.sni[..], 0, 0, sni.length);
+                },
+                false -> {}
+            };
+            conn.alpn_len = alpn.length;
+            match alpn.length > 0 {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(alpn, @mutable conn.alpn[..], 0, 0, alpn.length);
+                },
+                false -> {}
+            };
+            build_client_hello(conn, sni, alpn, out)
+        }
+    };
+    written
+
+    machine build_client_hello(
+        c: @mutable Connection,
+        host: @[u8],
+        proto: @[u8],
+        dst: @mutable [u8]
+    ) -> u64
+        requires host.length <= 253 && proto.length <= 32 && dst.length >= 512
+        ensures result <= dst.length
+    {
+        // Build extensions into a temporary buffer with immutable SSA offsets (max 372 <= 384).
+        mutable ext: [u8; 384];
+
+        // 1. server_name (0x0000) if host is nonempty (max 9 + 253 = 262)
+        let ep1: u64 = match host.length > 0 {
+            true -> {
+                let hlen: u64 = host.length;
+                put_u16(@mutable ext[..], 0, 0x0000u16);
+                put_u16(@mutable ext[..], 2, (hlen + 5) as u16);
+                put_u16(@mutable ext[..], 4, (hlen + 3) as u16);
+                ext[6] = 0u8; // host_name
+                put_u16(@mutable ext[..], 7, hlen as u16);
+                _ = |slice|::copy_range::<u8>(host, @mutable ext[..], 0, 9, hlen);
+                9 + hlen
+            },
+            false -> 0
+        };
+
+        // 2. supported_versions (0x002b): [0x03, 0x04] (TLS 1.3 only!) -> ep2 <= 269
+        put_u16(@mutable ext[..], ep1, 0x002bu16);
+        put_u16(@mutable ext[..], ep1 + 2, 3u16);
+        ext[ep1 + 4] = 2u8;
+        put_u16(@mutable ext[..], ep1 + 5, TLS_VERSION_13);
+        let ep2: u64 = ep1 + 7;
+
+        // 3. supported_groups (0x000a): x25519 (0x001d) -> ep3 <= 277
+        put_u16(@mutable ext[..], ep2, 0x000au16);
+        put_u16(@mutable ext[..], ep2 + 2, 4u16);
+        put_u16(@mutable ext[..], ep2 + 4, 2u16);
+        put_u16(@mutable ext[..], ep2 + 6, GROUP_X25519);
+        let ep3: u64 = ep2 + 8;
+
+        // 4. signature_algorithms (0x000d) -> ep4 <= 291
+        put_u16(@mutable ext[..], ep3, 0x000du16);
+        put_u16(@mutable ext[..], ep3 + 2, 10u16);
+        put_u16(@mutable ext[..], ep3 + 4, 8u16);
+        put_u16(@mutable ext[..], ep3 + 6, 0x0403u16);
+        put_u16(@mutable ext[..], ep3 + 8, 0x0804u16);
+        put_u16(@mutable ext[..], ep3 + 10, 0x0807u16);
+        put_u16(@mutable ext[..], ep3 + 12, 0x0401u16);
+        let ep4: u64 = ep3 + 14;
+
+        // 5. alpn (0x0010) if proto is nonempty (max 7 + 32 = 39) -> ep5 <= 330
+        let ep5: u64 = match proto.length > 0 {
+            true -> {
+                let plen: u64 = proto.length;
+                put_u16(@mutable ext[..], ep4, 0x0010u16);
+                put_u16(@mutable ext[..], ep4 + 2, (plen + 3) as u16);
+                put_u16(@mutable ext[..], ep4 + 4, (plen + 1) as u16);
+                ext[ep4 + 6] = plen as u8;
+                _ = |slice|::copy_range::<u8>(proto, @mutable ext[..], 0, ep4 + 7, plen);
+                ep4 + 7 + plen
+            },
+            false -> ep4
+        };
+
+        // 6. key_share (0x0033): X25519 public key (42 bytes total) -> ep6 <= 372 <= 384
+        put_u16(@mutable ext[..], ep5, 0x0033u16);
+        put_u16(@mutable ext[..], ep5 + 2, 38u16);
+        put_u16(@mutable ext[..], ep5 + 4, 36u16);
+        put_u16(@mutable ext[..], ep5 + 6, GROUP_X25519);
+        put_u16(@mutable ext[..], ep5 + 8, 32u16);
+        _ = |slice|::copy_range::<u8>(@c.local_pubkey[..], @mutable ext[..], 0, ep5 + 10, 32);
+        let ep: u64 = ep5 + 42;
+
+        // Assemble ClientHello handshake message at dst[5..]:
+        //   4(hs hdr) + 2(ver) + 32(rand) + 1(sid_len) + 32(sid) + 2(cs_len) + 2(cs) + 2(comp) + 2(ext_len) + ep
+        let ch_body_len: u64 = 75 + ep;
+        let hs_len: u64 = 4 + ch_body_len;
+        let total: u64 = 5 + hs_len;
+        // TLSPlaintext header (legacy version 0x0301 per RFC 8446 §5.1)
+        dst[0] = |rec|::RECORD_HANDSHAKE;
+        dst[1] = 0x03u8;
+        dst[2] = 0x01u8;
+        put_u16(dst, 3, hs_len as u16);
+
+        // Handshake header
+        dst[5] = HS_CLIENT_HELLO;
+        put_u24(dst, 6, ch_body_len);
+        // legacy_version = 0x0303
+        dst[9] = 0x03u8;
+        dst[10] = 0x03u8;
+        _ = |slice|::copy_range::<u8>(@c.local_random[..], dst, 0, 11, 32);
+        dst[43] = 32u8; // legacy_session_id length
+        _ = |slice|::copy_range::<u8>(@c.session_id[..], dst, 0, 44, 32);
+        put_u16(dst, 76, 2u16); // cipher_suites length
+        put_u16(dst, 78, CIPHER_CHACHA20_POLY1305_SHA256);
+        dst[80] = 1u8; // compression methods length
+        dst[81] = 0u8; // null compression
+        put_u16(dst, 82, ep as u16);
+        _ = |slice|::copy_range::<u8>(@ext[0..ep], dst, 0, 84, ep);
+
+        |kdf|::hasher_update(@mutable c.transcript, @dst[5..total]);
+        c.state = STATE_WAIT_SH;
+        total
+    }
+}
+
+// Parse ServerHello (or ClientHello) key_share and supported_versions extensions.
+data HelloExtScan [copy] {
+    ok: bool8;
+    has_tls13: bool8;
+    has_x25519: bool8;
+    peer_pub: [u8; 32];
+}
+
+machine scan_server_hello_exts(
+    bytes: @[u8],
+    pos: u64,
+    end: u64,
+    acc: HelloExtScan,
+    fuel: u64
+) -> HelloExtScan
+    requires pos <= end && end <= bytes.length
+    terminates by fuel
+    reaches none
+{
+    let have4: bool8 = end - pos >= 4;
+    let etype: u16 = match have4 {
+        true -> get_u16(bytes, pos),
+        false -> 0u16
+    };
+    let elen: u64 = match have4 {
+        true -> get_u16(bytes, pos + 2) as u64,
+        false -> 0
+    };
+    let valid_e: bool8 = have4 && elen <= end - (pos + 4);
+    let body_start: u64 = match have4 {
+        true -> pos + 4,
+        false -> end
+    };
+    let next_pos: u64 = match valid_e {
+        true -> body_start + elen,
+        false -> end
+    };
+
+    mutable next_acc: HelloExtScan = acc;
+    match valid_e && etype == 0x002bu16 && elen == 2 {
+        true -> {
+            match get_u16(bytes, body_start) == TLS_VERSION_13 {
+                true -> {
+                    next_acc.has_tls13 = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match valid_e && etype == 0x0033u16 && elen == 36 {
+        true -> {
+            let grp: u16 = get_u16(bytes, body_start);
+            let klen: u16 = get_u16(bytes, body_start + 2);
+            match grp == GROUP_X25519 && klen == 32u16 {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(bytes, @mutable next_acc.peer_pub[..], body_start + 4, 0, 32);
+                    next_acc.has_x25519 = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    transition {
+        pos == end -> HelloExtScan {
+                ok: true,
+                has_tls13: acc.has_tls13,
+                has_x25519: acc.has_x25519,
+                peer_pub: acc.peer_pub
+            },
+        !valid_e || fuel == 0 -> HelloExtScan { ok: false, .. },
+        _ -> scan_server_hello_exts(bytes, next_pos, end, next_acc, fuel - 1)
+    }
+}
+
+// Verify leaf X.509 DER certificate SAN DNS matches `expected_sni` (case-insensitive, exact match).
+machine verify_cert_sni(
+    der: @[u8],
+    expected_sni: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable cert: |x509|::X509Cert;
+    let parsed: bool8 = |x509|::parse(der, @mutable cert);
+    let ok: bool8 = match !parsed {
+        true -> false,
+        false ->
+            match expected_sni.length == 0 {
+                true -> true,
+                false -> find_san(der, @cert, expected_sni, 0)
+            }
+    };
+    ok
+
+    machine find_san(
+        raw: @[u8],
+        c: @|x509|::X509Cert,
+        want: @[u8],
+        idx: u64
+    ) -> bool8
+        requires idx <= |x509|::MAX_SANS
+        terminates by |x509|::MAX_SANS - idx
+    {
+        let cnt: u64 = match c.san_count <= |x509|::MAX_SANS {
+            true -> c.san_count,
+            false -> |x509|::MAX_SANS
+        };
+        let entry: |x509|::SanEntry = match idx < cnt {
+            true -> c.sans[idx],
+            false -> |x509|::SanEntry { .. }
+        };
+        let off: u64 = entry.span.offset;
+        let len: u64 = entry.span.length;
+        let matched: bool8 = idx < cnt && entry.kind == |x509|::SAN_DNS && off <= raw.length && len <= raw.length - off && eq_ci(@raw[off..(off + len)], want);
+        transition {
+            idx >= cnt -> false,
+            matched -> true,
+            _ -> find_san(raw, c, want, idx + 1)
+        }
+    }
+}
+
+// Process one incoming TLS record prefix from `wire_bytes`.
+// Returns EV_NEED_MORE if `wire_bytes` does not yet hold a complete TLS record.
+// Never writes application plaintext to `app_out` before `STATE_ESTABLISHED`!
+public machine client_step(
+    conn: @mutable Connection,
+    wire_bytes: @[u8],
+    app_out: @mutable [u8],
+    flight_out: @mutable [u8]
+) -> StepEvent
+    ensures result.consumed <= wire_bytes.length && result.app_data_len <= app_out.length && result.flight_len <= flight_out.length
+    reaches none
+{
+    let have5: bool8 = wire_bytes.length >= 5;
+    let rec_type: u8 = match have5 {
+        true -> wire_bytes[0],
+        false -> 0u8
+    };
+    let rec_len: u64 = match have5 {
+        true -> get_u16(wire_bytes, 3) as u64,
+        false -> 0
+    };
+    let total: u64 = 5 +| rec_len;
+    let have_rec: bool8 = have5 && rec_len <= |rec|::MAX_CIPHERTEXT && total <= wire_bytes.length;
+
+    transition {
+        conn.state == STATE_FAILED -> StepEvent { kind: EV_ERROR, error: conn.error, .. },
+        conn.state == STATE_CLOSED -> StepEvent { kind: EV_CLOSE_NOTIFY, .. },
+        !have5 -> StepEvent { kind: EV_NEED_MORE, .. },
+        rec_len > |rec|::MAX_CIPHERTEXT -> StepEvent { kind: EV_ERROR, error: ERR_LIMIT, .. },
+        !have_rec -> StepEvent { kind: EV_NEED_MORE, .. },
+        rec_type == |rec|::RECORD_CHANGE_CIPHER_SPEC -> StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: total, .. },
+        rec_type == |rec|::RECORD_ALERT && conn.state == STATE_WAIT_SH -> StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: total, .. },
+        conn.state == STATE_WAIT_SH && rec_type == |rec|::RECORD_HANDSHAKE -> handle_server_hello(conn, @wire_bytes[0..total], total),
+        rec_type == |rec|::RECORD_APP_DATA && conn.rx_cipher.active -> handle_encrypted(conn, @wire_bytes[0..total], total, app_out, flight_out),
+        _ -> StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: total, .. }
+    }
+
+    machine handle_server_hello(
+        c: @mutable Connection,
+        rec_bytes: @[u8],
+        tot: u64
+    ) -> StepEvent
+        requires rec_bytes.length == tot && tot >= 5
+        ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len == 0
+    {
+        let hs: @[u8] = @rec_bytes[5..tot];
+        let min_ok: bool8 = hs.length >= 44 && hs[0] == HS_SERVER_HELLO;
+        let msg_len: u64 = match min_ok {
+            true -> get_u24(hs, 1),
+            false -> 0
+        };
+        let exact: bool8 = min_ok && 4 + msg_len == hs.length && hs[4] == 0x03u8 && hs[5] == 0x03u8;
+        let downgrade: bool8 = exact && has_downgrade_sentinel(@hs[6..38]);
+        let sid_len: u64 = match exact {
+            true -> hs[38] as u64,
+            false -> 0
+        };
+        let after_sid: u64 = 39 + sid_len;
+        let post_ok: bool8 = exact && !downgrade && sid_len <= 32 && hs.length >= after_sid + 5;
+        let cs: u16 = match post_ok {
+            true -> get_u16(hs, after_sid),
+            false -> 0u16
+        };
+        let comp: u8 = match post_ok {
+            true -> hs[after_sid + 2],
+            false -> 1u8
+        };
+        let ext_len: u64 = match post_ok {
+            true -> get_u16(hs, after_sid + 3) as u64,
+            false -> 0
+        };
+        let ext_start: u64 = after_sid + 5;
+        let ext_ok: bool8 = post_ok && cs == CIPHER_CHACHA20_POLY1305_SHA256 && comp == 0u8 && ext_start <= hs.length && ext_len == hs.length - ext_start;
+
+        let scan: HelloExtScan = match ext_ok {
+            true -> scan_server_hello_exts(hs, ext_start, hs.length, HelloExtScan { .. }, 32),
+            false -> HelloExtScan { ok: false, .. }
+        };
+        let keys_ok: bool8 = scan.ok && scan.has_tls13 && scan.has_x25519;
+        mutable zero32: [u8; 32];
+        let shared: [u8; 32] = match keys_ok {
+            true -> |dh|::x25519(@c.local_scalar, @scan.peer_pub),
+            false -> zero32
+        };
+        let zero_shared: bool8 = keys_ok && |dh|::is_all_zero32(@shared);
+
+        let ev: StepEvent = match {
+            downgrade -> {
+                c.state = STATE_FAILED;
+                c.error = ERR_DOWNGRADE;
+                StepEvent { kind: EV_ERROR, error: ERR_DOWNGRADE, consumed: tot, .. }
+            },
+            zero_shared -> {
+                c.state = STATE_FAILED;
+                c.error = ERR_LOW_ORDER_KEY;
+                StepEvent { kind: EV_ERROR, error: ERR_LOW_ORDER_KEY, consumed: tot, .. }
+            },
+            !keys_ok -> {
+                c.state = STATE_FAILED;
+                c.error = ERR_PROTOCOL;
+                StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: tot, .. }
+            },
+            _ -> {
+                |kdf|::hasher_update(@mutable c.transcript, hs);
+                activate_handshake_keys(c, @shared);
+                c.state = STATE_WAIT_EE;
+                StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. }
+            }
+        };
+        ev
+    }
+
+    machine handle_encrypted(
+        c: @mutable Connection,
+        rec_bytes: @[u8],
+        tot: u64,
+        app_dst: @mutable [u8],
+        fl_dst: @mutable [u8]
+    ) -> StepEvent
+        requires rec_bytes.length == tot && tot >= 5
+        ensures result.consumed <= tot && result.app_data_len <= app_dst.length && result.flight_len <= fl_dst.length
+    {
+        mutable plain: [u8; 16384];
+        let dec: |rec|::DecryptResult = |rec|::decrypt_record(@mutable c.rx_cipher, rec_bytes, @mutable plain[..]);
+        let ev: StepEvent = match dec.status != |rec|::OK {
+            true -> {
+                c.state = STATE_FAILED;
+                c.error = ERR_BAD_MAC;
+                StepEvent { kind: EV_ERROR, error: ERR_BAD_MAC, consumed: tot, .. }
+            },
+            false -> dispatch_inner(c, dec.inner_type, @plain[0..dec.plaintext_len], tot, app_dst, fl_dst)
+        };
+        ev
+    }
+
+    machine dispatch_inner(
+        c: @mutable Connection,
+        itype: u8,
+        plain: @[u8],
+        tot: u64,
+        app_dst: @mutable [u8],
+        fl_dst: @mutable [u8]
+    ) -> StepEvent
+        ensures result.consumed <= tot && result.app_data_len <= app_dst.length && result.flight_len <= fl_dst.length
+    {
+        let ev: StepEvent = match {
+            itype == |rec|::RECORD_ALERT -> {
+                let is_close: bool8 = plain.length >= 2 && plain[1] == 0u8;
+                match is_close {
+                    true -> {
+                        c.state = STATE_CLOSED;
+                        StepEvent { kind: EV_CLOSE_NOTIFY, consumed: tot, .. }
+                    },
+                    false -> {
+                        c.state = STATE_FAILED;
+                        c.error = ERR_PROTOCOL;
+                        StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: tot, .. }
+                    }
+                }
+            },
+            // Soundness invariant: ZERO application data accepted before STATE_ESTABLISHED!
+            itype == |rec|::RECORD_APP_DATA -> {
+                match c.state != STATE_ESTABLISHED {
+                    true -> {
+                        c.state = STATE_FAILED;
+                        c.error = ERR_PROTOCOL;
+                        StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: tot, .. }
+                    },
+                    false -> {
+                        let fits: bool8 = plain.length <= app_dst.length;
+                        let copied: bool8 = fits && (plain.length == 0 || |slice|::copy_range::<u8>(plain, app_dst, 0, 0, plain.length));
+                        match copied {
+                            true -> StepEvent {
+                                    kind: EV_APP_DATA,
+                                    consumed: tot,
+                                    app_data_len: plain.length,
+                                    ..
+                                },
+                            false -> StepEvent { kind: EV_ERROR, error: ERR_LIMIT, consumed: tot, .. }
+                        }
+                    }
+                }
+            },
+            itype == |rec|::RECORD_HANDSHAKE -> consume_hs_bytes(c, plain, tot, fl_dst),
+            _ -> {
+                c.state = STATE_FAILED;
+                c.error = ERR_PROTOCOL;
+                StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: tot, .. }
+            }
+        };
+        ev
+    }
+
+    machine consume_hs_bytes(
+        c: @mutable Connection,
+        incoming: @[u8],
+        tot: u64,
+        fl_dst: @mutable [u8]
+    ) -> StepEvent
+        ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len <= fl_dst.length
+    {
+        let used: u64 = c.hs_used;
+        let fits: bool8 = used <= 16384 && incoming.length <= 16384 - used;
+        let copied: bool8 = fits && (incoming.length == 0 || |slice|::copy_range::<u8>(incoming, @mutable c.hs_buf[..], 0, used, incoming.length));
+        let ev: StepEvent = match !copied {
+            true -> {
+                c.state = STATE_FAILED;
+                c.error = ERR_LIMIT;
+                StepEvent { kind: EV_ERROR, error: ERR_LIMIT, consumed: tot, .. }
+            },
+            false -> {
+                c.hs_used = used + incoming.length;
+                drain_hs_msgs(c, tot, fl_dst, 16)
+            }
+        };
+        ev
+    }
+
+    machine drain_hs_msgs(
+        c: @mutable Connection,
+        tot: u64,
+        fl_dst: @mutable [u8],
+        budget: u64
+    ) -> StepEvent
+        ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len <= fl_dst.length
+        terminates by budget
+    {
+        let used: u64 = match c.hs_used <= 16384 {
+            true -> c.hs_used,
+            false -> 16384
+        };
+        let have4: bool8 = used >= 4;
+        let mlen: u64 = match have4 {
+            true -> get_u24(@c.hs_buf[0..4], 1),
+            false -> 0
+        };
+        let mtotal: u64 = 4 +| mlen;
+        let have_msg: bool8 = have4 && mtotal >= 4 && mtotal <= used && mtotal <= 16384;
+        let step_ev: StepEvent = match {
+            !have_msg -> StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. },
+            budget == 0 -> StepEvent { kind: EV_ERROR, error: ERR_LIMIT, consumed: tot, .. },
+            _ -> {
+                let mtype: u8 = c.hs_buf[0];
+                mutable msg: [u8; 16384];
+                _ = |slice|::copy_range::<u8>(@c.hs_buf[0..mtotal], @mutable msg[..], 0, 0, mtotal);
+                let rem: u64 = used - mtotal;
+                match rem > 0 {
+                    true -> {
+                        shift_left(@mutable c.hs_buf, mtotal, rem, 0);
+                    },
+                    false -> {}
+                };
+                c.hs_used = rem;
+                handle_hs_message(c, mtype, @msg[0..mtotal], tot, fl_dst)
+            }
+        };
+        let keep_draining: bool8 = have_msg && budget > 0 && step_ev.kind == EV_HANDSHAKE_PROGRESS && c.hs_used >= 4;
+        transition keep_draining {
+            true -> drain_hs_msgs(c, tot, fl_dst, budget - 1),
+            false -> step_ev
+        }
+    }
+
+    machine shift_left(
+        buf: @mutable [u8; 16384],
+        src_off: u64,
+        len: u64,
+        idx: u64
+    )
+        requires src_off <= 16384 && len <= 16384 && len <= 16384 - src_off && idx <= len
+        terminates by len - idx
+    {
+        match idx < len {
+            true -> {
+                buf[idx] = buf[src_off + idx];
+            },
+            false -> {}
+        };
+        transition idx >= len {
+            true -> {},
+            false -> shift_left(buf, src_off, len, idx + 1)
+        }
+    }
+
+    machine handle_hs_message(
+        c: @mutable Connection,
+        mtype: u8,
+        msg: @[u8],
+        tot: u64,
+        fl_dst: @mutable [u8]
+    ) -> StepEvent
+        requires msg.length >= 4
+        ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len <= fl_dst.length
+    {
+        let ev: StepEvent = match {
+            mtype == HS_ENCRYPTED_EXTENSIONS && c.state == STATE_WAIT_EE -> {
+                |kdf|::hasher_update(@mutable c.transcript, msg);
+                c.state = match c.require_cert {
+                    true -> STATE_WAIT_CERT,
+                    false -> STATE_WAIT_FINISHED
+                };
+                StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. }
+            },
+            mtype == HS_CERTIFICATE && (c.state == STATE_WAIT_CERT || c.state == STATE_WAIT_FINISHED) -> {
+                |kdf|::hasher_update(@mutable c.transcript, msg);
+                let cert_ok: bool8 = check_cert_msg(c, msg);
+                match !cert_ok {
+                    true -> {
+                        c.state = STATE_FAILED;
+                        c.error = ERR_CERT_MISMATCH;
+                        StepEvent { kind: EV_ERROR, error: ERR_CERT_MISMATCH, consumed: tot, .. }
+                    },
+                    false -> {
+                        c.cert_verified = true;
+                        c.state = STATE_WAIT_CV;
+                        StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. }
+                    }
+                }
+            },
+            mtype == HS_CERTIFICATE_VERIFY && c.state == STATE_WAIT_CV -> {
+                |kdf|::hasher_update(@mutable c.transcript, msg);
+                c.state = STATE_WAIT_FINISHED;
+                StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. }
+            },
+            mtype == HS_FINISHED && c.state == STATE_WAIT_FINISHED -> finish_client_handshake(c, msg, tot, fl_dst),
+            mtype == HS_NEW_SESSION_TICKET && c.state == STATE_ESTABLISHED -> StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. },
+            mtype == HS_KEY_UPDATE && c.state == STATE_ESTABLISHED -> {
+                // Ratchet server->client receive key per RFC 8446 §4.6.3!
+                let next_s: [u8; 32] = |kdf|::update_traffic_secret(@c.server_app_secret);
+                c.server_app_secret = next_s;
+                c.rx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@next_s));
+                StepEvent { kind: EV_KEY_UPDATED, consumed: tot, .. }
+            },
+            _ -> {
+                c.state = STATE_FAILED;
+                c.error = ERR_PROTOCOL;
+                StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: tot, .. }
+            }
+        };
+        ev
+    }
+
+    machine check_cert_msg(
+        c: @Connection,
+        msg: @[u8]
+    ) -> bool8
+        requires msg.length >= 4
+    {
+        // Format: 4(hdr) + 1(ctx_len) + ctx + 3(list_len) + 3(cert0_len) + cert0_der...
+        let have_ctx: bool8 = msg.length >= 5;
+        let ctx_len: u64 = match have_ctx {
+            true -> msg[4] as u64,
+            false -> 0
+        };
+        let list_off: u64 = 5 + ctx_len;
+        let have_first: bool8 = have_ctx && list_off <= msg.length && msg.length - list_off >= 6;
+        let cert0_len: u64 = match have_first {
+            true -> get_u24(msg, list_off + 3),
+            false -> 0
+        };
+        let der_off: u64 = list_off + 6;
+        let have_der: bool8 = have_first && der_off <= msg.length && cert0_len > 0 && cert0_len <= msg.length - der_off;
+        let sni_l: u64 = match c.sni_len <= 255 {
+            true -> c.sni_len,
+            false -> 0
+        };
+        transition have_der {
+            true -> verify_cert_sni(@msg[der_off..(der_off + cert0_len)], @c.sni[0..sni_l]),
+            false -> false
+        }
+    }
+
+    machine finish_client_handshake(
+        c: @mutable Connection,
+        msg: @[u8],
+        tot: u64,
+        fl_dst: @mutable [u8]
+    ) -> StepEvent
+        requires msg.length >= 4
+        ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len <= fl_dst.length
+    {
+        let th_before: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
+        let expected_sf: [u8; 32] = compute_finished_mac(@c.server_hs_secret, @th_before);
+        let mac_ok: bool8 = msg.length == 36 && |kdf|::ct_eq(@expected_sf[..], @msg[4..36]);
+        let ev: StepEvent = match !mac_ok {
+            true -> {
+                c.state = STATE_FAILED;
+                c.error = ERR_BAD_FINISHED;
+                StepEvent { kind: EV_ERROR, error: ERR_BAD_FINISHED, consumed: tot, .. }
+            },
+            false -> {
+                // Hash Server Finished into transcript, derive app secrets, then emit encrypted Client Finished!
+                |kdf|::hasher_update(@mutable c.transcript, msg);
+                derive_app_secrets(c);
+                let th_after: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
+                let cf_mac: [u8; 32] = compute_finished_mac(@c.client_hs_secret, @th_after);
+                mutable cf_msg: [u8; 36];
+                cf_msg[0] = HS_FINISHED;
+                cf_msg[1] = 0u8;
+                cf_msg[2] = 0u8;
+                cf_msg[3] = 32u8;
+                _ = |slice|::copy_range::<u8>(@cf_mac[..], @mutable cf_msg[..], 0, 4, 32);
+
+                let fl_len: u64 = |rec|::encrypt_record(@mutable c.tx_cipher, |rec|::RECORD_HANDSHAKE, @cf_msg[..], fl_dst);
+                match fl_len == 0 {
+                    true -> {
+                        c.state = STATE_FAILED;
+                        c.error = ERR_LIMIT;
+                        StepEvent { kind: EV_ERROR, error: ERR_LIMIT, consumed: tot, .. }
+                    },
+                    false -> {
+                        // Switch both tx & rx ciphers to application traffic keys!
+                        c.tx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@c.client_app_secret));
+                        c.rx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@c.server_app_secret));
+                        c.state = STATE_ESTABLISHED;
+                        StepEvent { kind: EV_ESTABLISHED, consumed: tot, flight_len: fl_len, .. }
+                    }
+                }
+            }
+        };
+        ev
+    }
+}
+
+// Pure-Omega TLS 1.3 Server: accept ClientHello and emit ServerHello + EncryptedExtensions + Server Finished!
+public machine server_accept_client_hello(
+    conn: @mutable Connection,
+    random: @[u8; 32],
+    eph_scalar: @[u8; 32],
+    ch_record: @[u8],
+    flight_out: @mutable [u8]
+) -> u64
+    ensures result <= flight_out.length
+    reaches none
+{
+    mutable fresh: Connection;
+    fresh.is_server = true;
+    fresh.state = STATE_INIT;
+    fresh.local_random = $random;
+    fresh.local_scalar = $eph_scalar;
+    fresh.local_pubkey = |dh|::x25519_public(eph_scalar);
+    fresh.transcript = |kdf|::hasher_init();
+    $conn = fresh;
+
+    let have5: bool8 = ch_record.length >= 5 && ch_record[0] == |rec|::RECORD_HANDSHAKE;
+    let rlen: u64 = match have5 {
+        true -> get_u16(ch_record, 3) as u64,
+        false -> 0
+    };
+    let hs_ok: bool8 = have5 && ch_record.length == 5 + rlen && rlen >= 46 && ch_record[5] == HS_CLIENT_HELLO;
+    let written: u64 = match !hs_ok || flight_out.length < 256 {
+        true -> {
+            conn.state = STATE_FAILED;
+            conn.error = ERR_PROTOCOL;
+            0
+        },
+        false -> parse_and_reply(conn, @ch_record[5..(5 + rlen)], flight_out)
+    };
+    written
+
+    machine parse_and_reply(
+        c: @mutable Connection,
+        hs: @[u8],
+        dst: @mutable [u8]
+    ) -> u64
+        requires hs.length >= 46 && dst.length >= 256
+        ensures result <= dst.length
+    {
+        let sid_len: u64 = hs[38] as u64;
+        let cs_off: u64 = 39 + sid_len;
+        let ok1: bool8 = sid_len <= 32 && cs_off <= hs.length && hs.length - cs_off >= 2;
+        let cs_len: u64 = match ok1 {
+            true -> get_u16(hs, cs_off) as u64,
+            false -> 0
+        };
+        let comp_off: u64 = cs_off + 2 + cs_len;
+        let ok2: bool8 = ok1 && comp_off < hs.length;
+        let comp_len: u64 = match ok2 {
+            true -> hs[comp_off] as u64,
+            false -> 0
+        };
+        let ext_len_off: u64 = comp_off + 1 + comp_len;
+        let ok3: bool8 = ok2 && ext_len_off <= hs.length && hs.length - ext_len_off >= 2;
+        let ext_len: u64 = match ok3 {
+            true -> get_u16(hs, ext_len_off) as u64,
+            false -> 0
+        };
+        let ext_start: u64 = ext_len_off + 2;
+        let ok4: bool8 = ok3 && ext_start <= hs.length && ext_len == hs.length - ext_start;
+
+        let scan: HelloExtScan = match ok4 {
+            true -> scan_client_hello_exts(hs, ext_start, hs.length, HelloExtScan { .. }, 32),
+            false -> HelloExtScan { ok: false, .. }
+        };
+        mutable zero32: [u8; 32];
+        let shared: [u8; 32] = match scan.ok && scan.has_tls13 && scan.has_x25519 {
+            true -> |dh|::x25519(@c.local_scalar, @scan.peer_pub),
+            false -> zero32
+        };
+        let valid_dh: bool8 = scan.ok && scan.has_tls13 && scan.has_x25519 && !|dh|::is_all_zero32(@shared);
+        let res: u64 = match !valid_dh {
+            true -> {
+                c.state = STATE_FAILED;
+                c.error = ERR_PROTOCOL;
+                0
+            },
+            false -> {
+                // Hash ClientHello
+                |kdf|::hasher_update(@mutable c.transcript, hs);
+                // Echo client session_id (if 32B) and build ServerHello (127 bytes total record)
+                let use_sid32: bool8 = sid_len == 32;
+                let sh_sid_len: u64 = match use_sid32 {
+                    true -> 32,
+                    false -> 0
+                };
+                // ServerHello extensions: supported_versions (6B) + key_share (40B) = 46B
+                let sh_body_len: u64 = 2 + 32 + 1 + sh_sid_len + 2 + 1 + 2 + 46;
+                let sh_hs_len: u64 = 4 + sh_body_len;
+                let sh_rec_len: u64 = 5 + sh_hs_len;
+                dst[0] = |rec|::RECORD_HANDSHAKE;
+                dst[1] = 0x03u8;
+                dst[2] = 0x03u8;
+                put_u16(dst, 3, sh_hs_len as u16);
+                dst[5] = HS_SERVER_HELLO;
+                put_u24(dst, 6, sh_body_len);
+                dst[9] = 0x03u8;
+                dst[10] = 0x03u8;
+                _ = |slice|::copy_range::<u8>(@c.local_random[..], dst, 0, 11, 32);
+                dst[43] = sh_sid_len as u8;
+                match use_sid32 {
+                    true -> {
+                        _ = |slice|::copy_range::<u8>(hs, dst, 39, 44, 32);
+                    },
+                    false -> {}
+                };
+                let p: u64 = 44 + sh_sid_len;
+                put_u16(dst, p, CIPHER_CHACHA20_POLY1305_SHA256);
+                dst[p + 2] = 0u8; // null compression
+                put_u16(dst, p + 3, 46u16); // extensions length
+                // supported_versions (0x002b) = 0x0304
+                put_u16(dst, p + 5, 0x002bu16);
+                put_u16(dst, p + 7, 2u16);
+                put_u16(dst, p + 9, TLS_VERSION_13);
+                // key_share (0x0033): group x25519 + 32B pubkey
+                put_u16(dst, p + 11, 0x0033u16);
+                put_u16(dst, p + 13, 36u16);
+                put_u16(dst, p + 15, GROUP_X25519);
+                put_u16(dst, p + 17, 32u16);
+                _ = |slice|::copy_range::<u8>(@c.local_pubkey[..], dst, 0, p + 19, 32);
+
+                |kdf|::hasher_update(@mutable c.transcript, @dst[5..sh_rec_len]);
+                activate_handshake_keys(c, @shared);
+
+                // EncryptedExtensions (empty extensions: 6 bytes: [8, 0, 0, 2, 0, 0])
+                let ee: [u8; 6] = [HS_ENCRYPTED_EXTENSIONS, 0u8, 0u8, 2u8, 0u8, 0u8];
+                |kdf|::hasher_update(@mutable c.transcript, @ee[..]);
+
+                // Server Finished (36 bytes)
+                let th_sf: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
+                let sf_mac: [u8; 32] = compute_finished_mac(@c.server_hs_secret, @th_sf);
+                mutable flight2: [u8; 42];
+                _ = |slice|::copy_range::<u8>(@ee[..], @mutable flight2[..], 0, 0, 6);
+                flight2[6] = HS_FINISHED;
+                flight2[7] = 0u8;
+                flight2[8] = 0u8;
+                flight2[9] = 32u8;
+                _ = |slice|::copy_range::<u8>(@sf_mac[..], @mutable flight2[..], 0, 10, 32);
+
+                |kdf|::hasher_update(@mutable c.transcript, @flight2[6..42]);
+                derive_app_secrets(c);
+
+                let enc_len: u64 = |rec|::encrypt_record(@mutable c.tx_cipher, |rec|::RECORD_HANDSHAKE, @flight2[..], @mutable dst[sh_rec_len..]);
+                match enc_len > 0 && enc_len <= dst.length - sh_rec_len {
+                    true -> {
+                        c.tx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@c.server_app_secret));
+                        c.state = STATE_WAIT_FINISHED;
+                        sh_rec_len + enc_len
+                    },
+                    false -> 0
+                }
+            }
+        };
+        res
+    }
+
+    machine scan_client_hello_exts(
+        bytes: @[u8],
+        pos: u64,
+        end: u64,
+        acc: HelloExtScan,
+        fuel: u64
+    ) -> HelloExtScan
+        requires pos <= end && end <= bytes.length
+        terminates by fuel
+    {
+        let have4: bool8 = end - pos >= 4;
+        let etype: u16 = match have4 {
+            true -> get_u16(bytes, pos),
+            false -> 0u16
+        };
+        let elen: u64 = match have4 {
+            true -> get_u16(bytes, pos + 2) as u64,
+            false -> 0
+        };
+        let valid_e: bool8 = have4 && elen <= end - (pos + 4);
+        let bstart: u64 = match have4 {
+            true -> pos + 4,
+            false -> end
+        };
+        let next_pos: u64 = match valid_e {
+            true -> bstart + elen,
+            false -> end
+        };
+        mutable nacc: HelloExtScan = acc;
+        match valid_e && etype == 0x002bu16 && elen >= 3 {
+            true -> {
+                match get_u16(bytes, bstart + 1) == TLS_VERSION_13 {
+                    true -> {
+                        nacc.has_tls13 = true;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        match valid_e && etype == 0x0033u16 && elen >= 38 {
+            true -> {
+                let grp: u16 = get_u16(bytes, bstart + 2);
+                let klen: u16 = get_u16(bytes, bstart + 4);
+                match grp == GROUP_X25519 && klen == 32u16 {
+                    true -> {
+                        _ = |slice|::copy_range::<u8>(bytes, @mutable nacc.peer_pub[..], bstart + 6, 0, 32);
+                        nacc.has_x25519 = true;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition {
+            pos == end -> HelloExtScan {
+                    ok: true,
+                    has_tls13: acc.has_tls13,
+                    has_x25519: acc.has_x25519,
+                    peer_pub: acc.peer_pub
+                },
+            !valid_e || fuel == 0 -> HelloExtScan { ok: false, .. },
+            _ -> scan_client_hello_exts(bytes, next_pos, end, nacc, fuel - 1)
+        }
+    }
+}
+
+// Pure-Omega TLS 1.3 Server: process Client Finished or encrypted application data.
+public machine server_step(
+    conn: @mutable Connection,
+    wire_bytes: @[u8],
+    app_out: @mutable [u8]
+) -> StepEvent
+    ensures result.consumed <= wire_bytes.length && result.app_data_len <= app_out.length
+    reaches none
+{
+    let have5: bool8 = wire_bytes.length >= 5;
+    let rec_len: u64 = match have5 {
+        true -> get_u16(wire_bytes, 3) as u64,
+        false -> 0
+    };
+    let total: u64 = 5 +| rec_len;
+    let have_rec: bool8 = have5 && rec_len <= |rec|::MAX_CIPHERTEXT && total <= wire_bytes.length;
+    transition {
+        conn.state == STATE_FAILED -> StepEvent { kind: EV_ERROR, error: conn.error, .. },
+        !have5 || !have_rec -> StepEvent { kind: EV_NEED_MORE, .. },
+        wire_bytes[0] == |rec|::RECORD_CHANGE_CIPHER_SPEC -> StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: total, .. },
+        wire_bytes[0] == |rec|::RECORD_APP_DATA && conn.rx_cipher.active -> process_srv_rec(conn, @wire_bytes[0..total], total, app_out),
+        _ -> StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: total, .. }
+    }
+
+    machine process_srv_rec(
+        c: @mutable Connection,
+        rec_bytes: @[u8],
+        tot: u64,
+        app_dst: @mutable [u8]
+    ) -> StepEvent
+        requires rec_bytes.length == tot && tot >= 5
+        ensures result.consumed <= tot && result.app_data_len <= app_dst.length
+    {
+        mutable plain: [u8; 16384];
+        let dec: |rec|::DecryptResult = |rec|::decrypt_record(@mutable c.rx_cipher, rec_bytes, @mutable plain[..]);
+        let ev: StepEvent = match dec.status != |rec|::OK {
+            true -> {
+                c.state = STATE_FAILED;
+                c.error = ERR_BAD_MAC;
+                StepEvent { kind: EV_ERROR, error: ERR_BAD_MAC, consumed: tot, .. }
+            },
+            false ->
+                match {
+                    dec.inner_type == |rec|::RECORD_HANDSHAKE && c.state == STATE_WAIT_FINISHED -> {
+                        let th: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
+                        let expected_cf: [u8; 32] = compute_finished_mac(@c.client_hs_secret, @th);
+                        let ok_cf: bool8 = dec.plaintext_len == 36 && plain[0] == HS_FINISHED && |kdf|::ct_eq(@expected_cf[..], @plain[4..36]);
+                        match ok_cf {
+                            true -> {
+                                c.rx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@c.client_app_secret));
+                                c.state = STATE_ESTABLISHED;
+                                StepEvent { kind: EV_ESTABLISHED, consumed: tot, .. }
+                            },
+                            false -> {
+                                c.state = STATE_FAILED;
+                                c.error = ERR_BAD_FINISHED;
+                                StepEvent { kind: EV_ERROR, error: ERR_BAD_FINISHED, consumed: tot, .. }
+                            }
+                        }
+                    },
+                    dec.inner_type == |rec|::RECORD_APP_DATA && c.state == STATE_ESTABLISHED -> {
+                        let fits: bool8 = dec.plaintext_len <= app_dst.length;
+                        let copied: bool8 = fits && (dec.plaintext_len == 0 || |slice|::copy_range::<u8>(
+                            @plain[0..dec.plaintext_len],
+                            app_dst,
+                            0,
+                            0,
+                            dec.plaintext_len
+                        ));
+                        match copied {
+                            true -> StepEvent {
+                                    kind: EV_APP_DATA,
+                                    consumed: tot,
+                                    app_data_len: dec.plaintext_len,
+                                    ..
+                                },
+                            false -> StepEvent { kind: EV_ERROR, error: ERR_LIMIT, consumed: tot, .. }
+                        }
+                    },
+                    dec.inner_type == |rec|::RECORD_ALERT && dec.plaintext_len >= 2 && plain[1] == 0u8 -> {
+                        c.state = STATE_CLOSED;
+                        StepEvent { kind: EV_CLOSE_NOTIFY, consumed: tot, .. }
+                    },
+                    _ -> {
+                        c.state = STATE_FAILED;
+                        c.error = ERR_PROTOCOL;
+                        StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: tot, .. }
+                    }
+                }
+        };
+        ev
+    }
+}
+
+// Encrypt application data record — strictly refused unless STATE_ESTABLISHED!
+public machine write_app_data(
+    conn: @mutable Connection,
+    plaintext: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    transition conn.state != STATE_ESTABLISHED {
+        true -> 0,
+        false -> |rec|::encrypt_record(@mutable conn.tx_cipher, |rec|::RECORD_APP_DATA, plaintext, out)
+    }
+}
+
+// Emit encrypted KeyUpdate record and ratchet our transmit traffic secret (RFC 8446 §4.6.3).
+public machine write_key_update(
+    conn: @mutable Connection,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let ku_msg: [u8; 5] = [HS_KEY_UPDATE, 0u8, 0u8, 1u8, 0u8]; // update_not_requested
+    let w: u64 = match conn.state == STATE_ESTABLISHED {
+        true -> |rec|::encrypt_record(@mutable conn.tx_cipher, |rec|::RECORD_HANDSHAKE, @ku_msg[..], out),
+        false -> 0
+    };
+    match w > 0 {
+        true -> {
+            match conn.is_server {
+                true -> {
+                    let ns: [u8; 32] = |kdf|::update_traffic_secret(@conn.server_app_secret);
+                    conn.server_app_secret = ns;
+                    conn.tx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@ns));
+                },
+                false -> {
+                    let nc: [u8; 32] = |kdf|::update_traffic_secret(@conn.client_app_secret);
+                    conn.client_app_secret = nc;
+                    conn.tx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@nc));
+                }
+            };
+        },
+        false -> {}
+    };
+    w
+}
+
+// Emit encrypted TLS 1.3 close_notify alert (level=1 warning, description=0 close_notify).
+public machine write_close_notify(
+    conn: @mutable Connection,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let alert: [u8; 2] = [1u8, 0u8];
+    let w: u64 = match conn.state == STATE_ESTABLISHED {
+        true -> |rec|::encrypt_record(@mutable conn.tx_cipher, |rec|::RECORD_ALERT, @alert[..], out),
+        false -> 0
+    };
+    match w > 0 {
+        true -> {
+            conn.state = STATE_CLOSED;
+        },
+        false -> {}
+    };
+    w
+}

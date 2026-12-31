@@ -1,0 +1,223 @@
+// Pure-Omega RFC 8446 §5.2 TLS 1.3 record layer (`TLS_CHACHA20_POLY1305_SHA256`, `reaches none`):
+//   - Per-record nonce = static_iv XOR seq_be64 (monotonic sequence counter, refuses wrap)
+//   - 5-byte outer header AAD `[0x17, 0x03, 0x03, len_hi, len_lo]`
+//   - Zero plaintext release before constant-time Poly1305 tag verification
+//   - Strict RFC 8446 §5.4 inner content-type extraction and trailing zero-padding strip
+use chacha20_poly1305.omg as aead;
+use sha256.omg as kdf;
+use {omega}/language/core/collections/slice.omg;
+
+public const RECORD_CHANGE_CIPHER_SPEC: u8 = 20;
+public const RECORD_ALERT: u8 = 21;
+public const RECORD_HANDSHAKE: u8 = 22;
+public const RECORD_APP_DATA: u8 = 23;
+
+public const MAX_PLAINTEXT: u64 = 16384;
+public const MAX_CIPHERTEXT: u64 = 16640; // 16384 + 256 per RFC 8446 §5.2
+
+public const OK: u8 = 1;
+public const BAD_RECORD_MAC: u8 = 2;
+public const RECORD_OVERFLOW: u8 = 3;
+public const UNEXPECTED_MESSAGE: u8 = 4;
+public const SEQ_EXHAUSTED: u8 = 5;
+
+public data RecordCipher [copy] {
+    active: bool8;
+    key: [u8; 32];
+    iv: [u8; 12];
+    seq: u64;
+}
+
+public data DecryptResult [copy] {
+    status: u8;
+    inner_type: u8;
+    plaintext_len: u64;
+}
+
+public machine cipher_init(
+    keys: |kdf|::TrafficKeys
+) -> RecordCipher
+    reaches none
+{
+    RecordCipher { active: true, key: keys.key, iv: keys.iv, seq: 0 }
+}
+
+machine make_nonce(
+    iv: @[u8; 12],
+    seq: u64
+) -> [u8; 12]
+    reaches none
+{
+    mutable n: [u8; 12] = $iv;
+    n[4] = n[4] ^ (((seq >> 56u64) & 0xffu64) as u8);
+    n[5] = n[5] ^ (((seq >> 48u64) & 0xffu64) as u8);
+    n[6] = n[6] ^ (((seq >> 40u64) & 0xffu64) as u8);
+    n[7] = n[7] ^ (((seq >> 32u64) & 0xffu64) as u8);
+    n[8] = n[8] ^ (((seq >> 24u64) & 0xffu64) as u8);
+    n[9] = n[9] ^ (((seq >> 16u64) & 0xffu64) as u8);
+    n[10] = n[10] ^ (((seq >> 8u64) & 0xffu64) as u8);
+    n[11] = n[11] ^ ((seq & 0xffu64) as u8);
+    n
+}
+
+// Encrypt `content` with inner `inner_type` into a complete TLS 1.3 record `[0x17, 0x03, 0x03, len_hi, len_lo, ct || tag]`.
+public machine encrypt_record(
+    cipher: @mutable RecordCipher,
+    inner_type: u8,
+    content: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let plen: u64 = content.length;
+    let ok_base: bool8 = cipher.active && cipher.seq < 0xffffffffffffffffu64 && plen <= MAX_PLAINTEXT;
+    let written: u64 = match !ok_base {
+        true -> 0,
+        false -> {
+            let ct_len: u64 = plen + 17;
+            let total_len: u64 = 5 + ct_len;
+            match out.length < total_len {
+                true -> 0,
+                false -> {
+                    mutable inner: [u8; 16385];
+                    let copied: bool8 = plen == 0 || |slice|::copy_range::<u8>(content, @mutable inner[..], 0, 0, plen);
+                    inner[plen] = inner_type;
+                    let aad: [u8; 5] = [
+                        RECORD_APP_DATA,
+                        0x03u8,
+                        0x03u8,
+                        ((ct_len >> 8u64) & 0xffu64) as u8,
+                        (ct_len & 0xffu64) as u8
+                    ];
+                    out[0] = aad[0];
+                    out[1] = aad[1];
+                    out[2] = aad[2];
+                    out[3] = aad[3];
+                    out[4] = aad[4];
+                    let nonce: [u8; 12] = make_nonce(@cipher.iv, cipher.seq);
+                    let sealed_len: u64 = match copied {
+                        true -> |aead|::seal(@cipher.key, @nonce, @aad[..], @inner[0..(plen + 1)], @mutable out[5..total_len]),
+                        false -> 0
+                    };
+                    match sealed_len == ct_len {
+                        true -> {
+                            cipher.seq = cipher.seq + 1;
+                            total_len
+                        },
+                        false -> 0
+                    }
+                }
+            }
+        }
+    };
+    written
+}
+
+// Decrypt a complete 5+ct_len TLS 1.3 TLSCiphertext record into `out`.
+// Refuses before writing any byte to `out` if the Poly1305 tag fails or inner content type is absent.
+public machine decrypt_record(
+    cipher: @mutable RecordCipher,
+    record_bytes: @[u8],
+    out: @mutable [u8]
+) -> DecryptResult
+    ensures result.plaintext_len <= out.length
+    reaches none
+{
+    let have5: bool8 = record_bytes.length >= 5;
+    let outer_type: u8 = match have5 {
+        true -> record_bytes[0],
+        false -> 0u8
+    };
+    let v_maj: u8 = match have5 {
+        true -> record_bytes[1],
+        false -> 0u8
+    };
+    let v_min: u8 = match have5 {
+        true -> record_bytes[2],
+        false -> 0u8
+    };
+    let ct_len: u64 = match have5 {
+        true -> (((record_bytes[3] as u64) <<% 8u64) | (record_bytes[4] as u64)),
+        false -> 0
+    };
+    let hdr_ok: bool8 = cipher.active && cipher.seq < 0xffffffffffffffffu64 && have5 && outer_type == RECORD_APP_DATA && v_maj == 0x03u8 && v_min == 0x03u8
+        && ct_len >= 17 && ct_len <= MAX_CIPHERTEXT && record_bytes.length == 5 + ct_len;
+    let res: DecryptResult = match {
+        !cipher.active -> DecryptResult { status: UNEXPECTED_MESSAGE, .. },
+        cipher.seq == 0xffffffffffffffffu64 -> DecryptResult { status: SEQ_EXHAUSTED, .. },
+        have5 && ct_len > MAX_CIPHERTEXT -> DecryptResult { status: RECORD_OVERFLOW, .. },
+        !hdr_ok -> DecryptResult { status: UNEXPECTED_MESSAGE, .. },
+        _ -> open_inner(cipher, record_bytes, ct_len, out)
+    };
+    res
+
+    machine open_inner(
+        c: @mutable RecordCipher,
+        rec: @[u8],
+        ct_len: u64,
+        dst: @mutable [u8]
+    ) -> DecryptResult
+        requires ct_len >= 17 && ct_len <= MAX_CIPHERTEXT && rec.length == 5 + ct_len && c.seq < 0xffffffffffffffffu64
+        ensures result.plaintext_len <= dst.length
+    {
+        let inner_len: u64 = ct_len - 16;
+        mutable tmp: [u8; 16640];
+        let nonce: [u8; 12] = make_nonce(@c.iv, c.seq);
+        let auth_ok: bool8 = |aead|::open(@c.key, @nonce, @rec[0..5], @rec[5..(5 + ct_len)], @mutable tmp[0..inner_len]);
+        let res: DecryptResult = match !auth_ok {
+            true -> DecryptResult { status: BAD_RECORD_MAC, .. },
+            false -> {
+                c.seq = c.seq + 1;
+                let nz_pos: u64 = find_last_nonzero(@tmp, inner_len);
+                match nz_pos == inner_len {
+                    true -> DecryptResult { status: UNEXPECTED_MESSAGE, .. },
+                    false -> {
+                        let itype: u8 = tmp[nz_pos];
+                        let plen: u64 = nz_pos;
+                        match plen > MAX_PLAINTEXT || plen > dst.length {
+                            true -> DecryptResult { status: RECORD_OVERFLOW, .. },
+                            false -> {
+                                let copied: bool8 = plen == 0 || |slice|::copy_range::<u8>(@tmp[0..plen], dst, 0, 0, plen);
+                                match copied {
+                                    true -> DecryptResult { status: OK, inner_type: itype, plaintext_len: plen },
+                                    false -> DecryptResult { status: RECORD_OVERFLOW, .. }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        res
+    }
+
+    // Scan backwards past trailing zero padding bytes to locate the inner ContentType byte.
+    // Returns `len` if all bytes are zero (RFC 8446 §5.4 unexpected_message).
+    machine find_last_nonzero(
+        buf: @[u8; 16640],
+        len: u64
+    ) -> u64
+        requires len <= 16640
+        ensures result <= len
+    {
+        scan(buf, len, len)
+    }
+
+    machine scan(
+        buf: @[u8; 16640],
+        len: u64,
+        cur: u64
+    ) -> u64
+        requires len <= 16640 && cur <= len
+        ensures result <= len
+        terminates by cur
+    {
+        let hit: bool8 = cur > 0 && buf[cur - 1] != 0u8;
+        transition {
+            cur == 0 -> len,
+            hit -> cur - 1,
+            _ -> scan(buf, len, cur - 1)
+        }
+    }
+}
