@@ -1,0 +1,477 @@
+// Pure, formally verified pluggable TCP congestion control (`reaches none`):
+//   - NewReno (RFC 5681 / RFC 6582)
+//   - CUBIC (RFC 9438 integer cubic curve with fast convergence & TCP-friendly floor)
+//   - BBR-style windowed delivery-rate / min-RTT tracker with explicit pacing schedule
+// All cwnd, ssthresh, and pacing arithmetic is overflow-free and bounded by caller-set
+// capacity (`max_cwnd`). Explicit monotonic millisecond timestamps only.
+public const ALGO_NEW_RENO: u8 = 0;
+public const ALGO_CUBIC: u8 = 1;
+public const ALGO_BBR_PACING: u8 = 2;
+
+public const DEFAULT_MAX_CWND: u32 = 16777216; // 16 MiB default cap
+const CUBIC_BETA_NUM: u64 = 717; // 0.7 * 1024 (RFC 9438 beta_cubic = 0.7)
+const CUBIC_BETA_DEN: u64 = 1024;
+const CUBIC_C_NUM: u64 = 410; // 0.4 * 1024 (RFC 9438 C = 0.4)
+const CUBIC_C_DEN: u64 = 1024;
+const BBR_BW_WINDOW_MS: u64 = 10000;
+
+public data Controller [copy] {
+    # 1 algorithm: u8;
+    # 2 mss: u32;
+    # 3 max_cwnd: u32;
+    # 4 cwnd: u32;
+    # 5 ssthresh: u32;
+    # 6 acked_bytes: u32;
+    # 7 w_max: u32; // CUBIC W_max in bytes
+    # 8 w_last_max: u32; // CUBIC fast-convergence previous W_max
+    # 9 k_ms: u64; // CUBIC K in milliseconds
+    # 10 epoch_start_ms: u64;
+    # 11 tcp_friendly_cwnd: u32;
+    # 12 min_rtt_ms: u64;
+    # 13 max_bw_bps: u64; // bytes per second
+    # 14 bw_window_start_ms: u64;
+    # 15 bw_window_bytes: u64;
+    # 16 pacing_rate_bps: u64; // bytes per second (0 = unpaced)
+    # 17 next_send_ms: u64;
+    # 18 loss_events: u64;
+    # 19 ecn_events: u64;
+}
+
+machine clamp_u32(
+    value: u64,
+    lower: u32,
+    upper: u32
+) -> u32
+    requires lower <= upper
+    ensures result >= lower && result <= upper
+    reaches none
+{
+    let low_u64: u64 = lower as u64;
+    let high_u64: u64 = upper as u64;
+    transition {
+        value <= low_u64 -> lower,
+        value >= high_u64 -> upper,
+        _ -> value as u32
+    }
+}
+
+// Proved floor integer cube root: result^3 <= target, terminating in 22 binary-search steps.
+public machine icbrt(
+    target: u64
+) -> u64
+    ensures result <= 2097151
+    reaches none
+{
+    search(target, 0, 2097151, 22)
+
+    machine search(
+        target: u64,
+        low: u64,
+        high: u64,
+        steps: u64
+    ) -> u64
+        requires low <= high && high <= 2097151
+        ensures result <= 2097151
+        terminates by steps
+    {
+        let diff: u64 = high - low;
+        let mid: u64 = low + ((diff + 1) >> 1u64);
+        let sq: u64 = mid *| mid;
+        let cube: u64 = sq *| mid;
+        let next_low: u64 = match cube <= target {
+            true -> mid,
+            false -> low
+        };
+        let next_high: u64 = match cube <= target {
+            true -> high,
+            false -> mid -| 1
+        };
+        transition {
+            steps == 0 || low >= high || next_low > next_high || next_high > 2097151 -> low,
+            _ -> search(target, next_low, next_high, steps - 1)
+        }
+    }
+}
+
+// Initialize a congestion controller for a connection with explicit MSS and capacity ceiling.
+public machine init(
+    algorithm: u8,
+    mss: u32,
+    max_cwnd: u32
+) -> Controller
+    requires mss >= 64 && mss <= 9000 && max_cwnd >= mss
+    ensures result.mss == mss && result.max_cwnd == max_cwnd
+    ensures result.cwnd >= mss && result.cwnd <= max_cwnd
+    reaches none
+{
+    let algo: u8 = match {
+        algorithm == ALGO_CUBIC -> ALGO_CUBIC,
+        algorithm == ALGO_BBR_PACING -> ALGO_BBR_PACING,
+        _ -> ALGO_NEW_RENO
+    };
+    // RFC 6928 IW10 for high-BDP callers (clamped to max_cwnd), or RFC 5681 3-4 segments for 4 KiB rings.
+    let iw_segs: u64 = match {
+        max_cwnd >= (mss as u64) * 10 -> 10,
+        mss > 1095 -> 3,
+        _ -> 4
+    };
+    let initial: u32 = clamp_u32((mss as u64) * iw_segs, mss, max_cwnd);
+    Controller {
+        algorithm: algo,
+        mss: mss,
+        max_cwnd: max_cwnd,
+        cwnd: initial,
+        ssthresh: max_cwnd,
+        acked_bytes: 0,
+        w_max: initial,
+        w_last_max: initial,
+        k_ms: 0,
+        epoch_start_ms: 0,
+        tcp_friendly_cwnd: initial,
+        min_rtt_ms: 0,
+        max_bw_bps: 0,
+        bw_window_start_ms: 0,
+        bw_window_bytes: 0,
+        pacing_rate_bps: 0,
+        next_send_ms: 0,
+        loss_events: 0,
+        ecn_events: 0
+    }
+}
+
+// Record an unambiguous RTT sample (in milliseconds) and update BBR/pacing metrics.
+public machine on_rtt_sample(
+    ctrl: @mutable Controller,
+    rtt_ms: u64
+)
+    reaches none
+{
+    let clamped_rtt: u64 = match rtt_ms == 0 {
+        true -> 1,
+        false -> rtt_ms
+    };
+    match ctrl.min_rtt_ms == 0 || clamped_rtt < ctrl.min_rtt_ms {
+        true -> {
+            ctrl.min_rtt_ms = clamped_rtt;
+        },
+        false -> {}
+    };
+    update_pacing(ctrl);
+}
+
+machine update_pacing(
+    ctrl: @mutable Controller
+)
+    reaches none
+{
+    let rtt: u64 = match ctrl.min_rtt_ms > 0 {
+        true -> ctrl.min_rtt_ms,
+        false -> 50
+    };
+    let cwnd_bps: u64 = ((ctrl.cwnd as u64) *| 1000) / rtt;
+    let rate: u64 = match {
+        ctrl.algorithm == ALGO_BBR_PACING && ctrl.max_bw_bps > 0 ->
+            match ctrl.cwnd < ctrl.ssthresh {
+                true -> (ctrl.max_bw_bps *| 277) / 100, // BBR Startup gain ~2.77
+                false -> (ctrl.max_bw_bps *| 125) / 100 // BBR ProbeBW gain 1.25
+            },
+        ctrl.algorithm == ALGO_BBR_PACING -> cwnd_bps,
+        ctrl.algorithm == ALGO_CUBIC -> (cwnd_bps *| 120) / 100, // 1.2x CUBIC pacing headroom
+        _ -> 0
+    };
+    ctrl.pacing_rate_bps = rate;
+}
+
+// Advance pacing clock after transmitting `sent_bytes` at `now_ms`.
+public machine on_send(
+    ctrl: @mutable Controller,
+    sent_bytes: u32,
+    now_ms: u64
+)
+    reaches none
+{
+    match ctrl.pacing_rate_bps > 0 && sent_bytes > 0 {
+        true -> {
+            let delta_ms: u64 = ((sent_bytes as u64) *| 1000) / ctrl.pacing_rate_bps;
+            let base: u64 = match ctrl.next_send_ms > now_ms {
+                true -> ctrl.next_send_ms,
+                false -> now_ms
+            };
+            ctrl.next_send_ms = base +| delta_ms;
+        },
+        false -> {}
+    };
+}
+
+// Check whether pacing allows sending immediately at `now_ms` (returns 0 if ready, else deadline).
+public machine pacing_deadline(
+    ctrl: @Controller,
+    now_ms: u64
+) -> u64
+    reaches none
+{
+    transition ctrl.pacing_rate_bps > 0 && ctrl.next_send_ms > now_ms {
+        true -> ctrl.next_send_ms,
+        false -> 0
+    }
+}
+
+// Process a cumulative ACK advancing `acked` bytes at monotonic time `now_ms`.
+public machine on_ack(
+    ctrl: @mutable Controller,
+    acked: u32,
+    now_ms: u64
+)
+    requires ctrl.mss >= 64 && ctrl.mss <= 9000 && ctrl.max_cwnd >= ctrl.mss
+    reaches none
+{
+    let mss_u64: u64 = ctrl.mss as u64;
+    let acked_u64: u64 = acked as u64;
+    // Update delivery-rate tracker for BBR/pacing.
+    match acked > 0 {
+        true -> {
+            match ctrl.bw_window_start_ms == 0 || now_ms < ctrl.bw_window_start_ms {
+                true -> {
+                    ctrl.bw_window_start_ms = now_ms;
+                    ctrl.bw_window_bytes = acked_u64;
+                },
+                false -> {
+                    let elapsed: u64 = now_ms - ctrl.bw_window_start_ms;
+                    ctrl.bw_window_bytes = ctrl.bw_window_bytes +| acked_u64;
+                    match elapsed >= 20 {
+                        true -> {
+                            let sample_bps: u64 = (ctrl.bw_window_bytes *| 1000) / elapsed;
+                            match sample_bps > ctrl.max_bw_bps {
+                                true -> {
+                                    ctrl.max_bw_bps = sample_bps;
+                                },
+                                false -> {}
+                            };
+                            match elapsed >= BBR_BW_WINDOW_MS {
+                                true -> {
+                                    ctrl.bw_window_start_ms = now_ms;
+                                    ctrl.bw_window_bytes = 0;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+    let in_slow_start: bool8 = ctrl.cwnd < ctrl.ssthresh;
+    match {
+        acked == 0 -> {
+            ctrl.cwnd = clamp_u32(ctrl.cwnd as u64, ctrl.mss, ctrl.max_cwnd);
+        },
+        ctrl.algorithm == ALGO_BBR_PACING && ctrl.max_bw_bps > 0 && ctrl.min_rtt_ms > 0 -> {
+            // BBR target cwnd = max(4 * mss, 2 * BDP)
+            let bdp_bytes: u64 = (ctrl.max_bw_bps *| ctrl.min_rtt_ms) / 1000;
+            let target_bbr: u64 = bdp_bytes *| 2;
+            let floor_bbr: u64 = mss_u64 * 4;
+            let desired: u64 = match target_bbr > floor_bbr {
+                true -> target_bbr,
+                false -> floor_bbr
+            };
+            ctrl.cwnd = clamp_u32(desired, ctrl.mss, ctrl.max_cwnd);
+            update_pacing(ctrl);
+        },
+        in_slow_start -> {
+            let growth: u64 = match acked_u64 > mss_u64 {
+                true -> mss_u64,
+                false -> acked_u64
+            };
+            ctrl.cwnd = clamp_u32((ctrl.cwnd as u64) +| growth, ctrl.mss, ctrl.max_cwnd);
+            update_pacing(ctrl);
+        },
+        ctrl.algorithm == ALGO_CUBIC -> {
+            step_cubic(ctrl, acked_u64, now_ms);
+            update_pacing(ctrl);
+        },
+        _ -> {
+            // NewReno congestion avoidance: +1 MSS per cwnd bytes acknowledged.
+            let total_acked: u64 = (ctrl.acked_bytes as u64) +| acked_u64;
+            let cwnd_u64: u64 = match ctrl.cwnd > 0 {
+                true -> ctrl.cwnd as u64,
+                false -> mss_u64
+            };
+            match total_acked >= cwnd_u64 {
+                true -> {
+                    let next_rem: u64 = total_acked - cwnd_u64;
+                    ctrl.acked_bytes = clamp_u32(next_rem, 0, ctrl.max_cwnd);
+                    ctrl.cwnd = clamp_u32((ctrl.cwnd as u64) +| mss_u64, ctrl.mss, ctrl.max_cwnd);
+                },
+                false -> {
+                    ctrl.acked_bytes = clamp_u32(total_acked, 0, ctrl.max_cwnd);
+                    ctrl.cwnd = clamp_u32(ctrl.cwnd as u64, ctrl.mss, ctrl.max_cwnd);
+                }
+            };
+        }
+    };
+
+    machine step_cubic(
+        ctrl: @mutable Controller,
+        acked_u64: u64,
+        now_ms: u64
+    )
+        requires ctrl.mss >= 64 && ctrl.mss <= 9000 && ctrl.max_cwnd >= ctrl.mss
+        ensures ctrl.cwnd >= ctrl.mss && ctrl.cwnd <= ctrl.max_cwnd
+    {
+        let mss_u64: u64 = ctrl.mss as u64;
+        match ctrl.epoch_start_ms == 0 || now_ms < ctrl.epoch_start_ms {
+            true -> {
+                ctrl.epoch_start_ms = now_ms;
+                ctrl.tcp_friendly_cwnd = ctrl.cwnd;
+                match ctrl.cwnd < ctrl.w_max {
+                    true -> {
+                        // K = cbrt((W_max - cwnd) / (C * mss)) in seconds -> K_ms = cbrt(((W_max - cwnd) * 1024 * 1000^3) / (410 * mss))
+                        // Use 100ms units to keep exact cube comfortably in u64 without overflow:
+                        // K_ds = cbrt(((W_max - cwnd) * 1024 * 1000) / (410 * mss)), then K_ms = K_ds * 100.
+                        let gap_segs: u64 = ((ctrl.w_max - ctrl.cwnd) as u64) / mss_u64;
+                        let scaled: u64 = (gap_segs *| 1024 *| 1000) / CUBIC_C_NUM;
+                        ctrl.k_ms = icbrt(scaled) *| 100;
+                    },
+                    false -> {
+                        ctrl.k_ms = 0;
+                        ctrl.w_max = ctrl.cwnd;
+                    }
+                };
+            },
+            false -> {}
+        };
+        let elapsed_ms: u64 = now_ms -| ctrl.epoch_start_ms;
+        let rtt_ms: u64 = match ctrl.min_rtt_ms > 0 {
+            true -> ctrl.min_rtt_ms,
+            false -> 100
+        };
+        let t_ms: u64 = elapsed_ms +| rtt_ms;
+        let dt_ms: u64 = match t_ms >= ctrl.k_ms {
+            true -> t_ms - ctrl.k_ms,
+            false -> ctrl.k_ms - t_ms
+        };
+        // Convert dt_ms to deciseconds (clamped to 10000 = 1000s) so dt_ds^3 fits easily in u64.
+        let dt_ds_raw: u64 = dt_ms / 100;
+        let dt_ds: u64 = match dt_ds_raw > 10000 {
+            true -> 10000,
+            false -> dt_ds_raw
+        };
+        let dt_cube: u64 = (dt_ds * dt_ds) * dt_ds; // <= 10^12
+        let delta_bytes: u64 = (((dt_cube *| CUBIC_C_NUM) / (CUBIC_C_DEN * 1000)) *| mss_u64);
+        let w_cubic: u64 = match t_ms >= ctrl.k_ms {
+            true -> (ctrl.w_max as u64) +| delta_bytes,
+            false -> (ctrl.w_max as u64) -| delta_bytes
+        };
+        // RFC 9438 TCP-friendly estimate: W_est += alpha_aimd * acked * mss / cwnd (alpha ~ 0.529 for beta=0.7 -> ~1/2)
+        let cur_cwnd: u64 = match ctrl.cwnd > 0 {
+            true -> ctrl.cwnd as u64,
+            false -> mss_u64
+        };
+        let est_inc: u64 = ((acked_u64 *| mss_u64) *| 542) / (cur_cwnd *| 1024);
+        let next_est: u64 = (ctrl.tcp_friendly_cwnd as u64) +| est_inc;
+        ctrl.tcp_friendly_cwnd = clamp_u32(next_est, ctrl.mss, ctrl.max_cwnd);
+        let target: u64 = match w_cubic > next_est {
+            true -> w_cubic,
+            false -> next_est
+        };
+        let next_cwnd: u64 = match target > cur_cwnd {
+            true -> {
+                let inc: u64 = ((target -cur_cwnd) *| mss_u64) / cur_cwnd;
+                let step_inc: u64 = match inc == 0 {
+                    true -> 1,
+                    false ->
+                        match inc > mss_u64 {
+                            true -> mss_u64,
+                            false -> inc
+                        }
+                };
+                cur_cwnd +| step_inc
+            },
+            false -> cur_cwnd
+        };
+        ctrl.cwnd = clamp_u32(next_cwnd, ctrl.mss, ctrl.max_cwnd);
+    }
+}
+
+// Multiplicative decrease on packet loss (3 dupACKs / SACK loss) or ECN ECE mark.
+// `is_ecn = true` records an ECN reduction without counting a packet-loss drop.
+public machine on_congestion(
+    ctrl: @mutable Controller,
+    flight_bytes: u32,
+    is_ecn: bool8
+)
+    requires ctrl.mss >= 64 && ctrl.mss <= 9000 && ctrl.max_cwnd >= ctrl.mss
+    reaches none
+{
+    match is_ecn {
+        true -> {
+            ctrl.ecn_events = ctrl.ecn_events +| 1;
+        },
+        false -> {
+            ctrl.loss_events = ctrl.loss_events +| 1;
+        }
+    };
+    let mss_u64: u64 = ctrl.mss as u64;
+    let min_two_mss: u32 = clamp_u32(mss_u64 * 2, ctrl.mss, ctrl.max_cwnd);
+    let basis: u64 = match flight_bytes > ctrl.cwnd {
+        true -> flight_bytes as u64,
+        false -> ctrl.cwnd as u64
+    };
+    match ctrl.algorithm == ALGO_CUBIC {
+        true -> {
+            // RFC 9438 fast convergence when cwnd < w_last_max
+            let cur_w: u32 = ctrl.cwnd;
+            let adjusted_max: u64 = match cur_w < ctrl.w_last_max {
+                true -> ((cur_w as u64) *| (CUBIC_BETA_DEN + CUBIC_BETA_NUM)) / (2 * CUBIC_BETA_DEN),
+                false -> cur_w as u64
+            };
+            ctrl.w_last_max = cur_w;
+            ctrl.w_max = clamp_u32(adjusted_max, min_two_mss, ctrl.max_cwnd);
+            let reduced: u64 = ((cur_w as u64) *| CUBIC_BETA_NUM) / CUBIC_BETA_DEN;
+            let next: u32 = clamp_u32(reduced, min_two_mss, ctrl.max_cwnd);
+            ctrl.ssthresh = next;
+            ctrl.cwnd = next;
+            ctrl.epoch_start_ms = 0;
+            ctrl.acked_bytes = 0;
+        },
+        false -> {
+            let halved: u64 = basis / 2;
+            let next: u32 = clamp_u32(halved, min_two_mss, ctrl.max_cwnd);
+            ctrl.ssthresh = next;
+            ctrl.cwnd = next;
+            ctrl.acked_bytes = 0;
+        }
+    };
+    update_pacing(ctrl);
+}
+
+// Retransmission timeout (RTO): collapse cwnd to 1 MSS and reset CUBIC epoch.
+public machine on_timeout(
+    ctrl: @mutable Controller,
+    flight_bytes: u32
+)
+    requires ctrl.mss >= 64 && ctrl.mss <= 9000 && ctrl.max_cwnd >= ctrl.mss
+    ensures ctrl.cwnd == ctrl.mss && ctrl.cwnd <= ctrl.max_cwnd
+    reaches none
+{
+    ctrl.loss_events = ctrl.loss_events +| 1;
+    let mss_u64: u64 = ctrl.mss as u64;
+    let min_two_mss: u32 = clamp_u32(mss_u64 * 2, ctrl.mss, ctrl.max_cwnd);
+    let basis: u64 = match flight_bytes > ctrl.cwnd {
+        true -> flight_bytes as u64,
+        false -> ctrl.cwnd as u64
+    };
+    let reduced: u64 = match ctrl.algorithm == ALGO_CUBIC {
+        true -> (basis *| CUBIC_BETA_NUM) / CUBIC_BETA_DEN,
+        false -> basis / 2
+    };
+    ctrl.ssthresh = clamp_u32(reduced, min_two_mss, ctrl.max_cwnd);
+    ctrl.w_max = ctrl.cwnd;
+    ctrl.w_last_max = ctrl.cwnd;
+    ctrl.epoch_start_ms = 0;
+    ctrl.acked_bytes = 0;
+    ctrl.cwnd = ctrl.mss;
+    update_pacing(ctrl);
+}

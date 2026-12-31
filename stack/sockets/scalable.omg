@@ -1,0 +1,680 @@
+// Pure, formally verified caller-sized scalable socket table (`reaches none`).
+// Removes hardcoded 4-owner / 8-slot / 16-retired limits by accepting caller-owned
+// slices (`@mutable [Account]`, `@mutable [ScalableSlot]`, `@mutable [Retired]`),
+// while adding:
+//   - Wildcard IPv4 (`0.0.0.0`) & IPv6 (`::`) listeners (`wildcard: bool8`)
+//   - Bounded per-listener half-open SYN queue with automatic stateless RFC 4987
+//     SYN cookie challenge & verification (`syn_cookie.omg`) under SYN flood
+//   - Generation-checked handles, monotonic clock enforcement, per-owner socket
+//     and send-byte quotas, and complete reclamation on cancel, revoke, or expiry.
+use model.omg;
+use syn_cookie.omg as cookie;
+use {network_internet}/address.omg as ip;
+
+public const MAX_OWNERS_LIMIT: u64 = 65536;
+public const MAX_SLOTS_LIMIT: u64 = 65536;
+
+public const ROLE_FREE: u8 = 0;
+public const ROLE_LISTENER: u8 = 1;
+public const ROLE_HALF_OPEN: u8 = 2;
+public const ROLE_ESTABLISHED: u8 = 3;
+public const ROLE_DATAGRAM: u8 = 4;
+
+public const ADMIT_REJECTED: u8 = 0;
+public const ADMIT_HALF_OPEN: u8 = 1;
+public const ADMIT_SYN_COOKIE: u8 = 2;
+public const ADMIT_ESTABLISHED: u8 = 3;
+
+public data ScalableSlot [copy] {
+    # 1 role: u8;
+    # 2 owner: u64;
+    # 3 account_index: u64;
+    # 4 generation: u64;
+    # 5 scope: u64;
+    # 6 local: |ip|::IP;
+    # 7 remote: |ip|::IP;
+    # 8 local_port: u16;
+    # 9 remote_port: u16;
+    # 10 wildcard: bool8;
+    # 11 parent_listener: u64;
+    # 12 half_open_cap: u64;
+    # 13 half_open_used: u64;
+    # 14 syn_cookie_enabled: bool8;
+    # 15 negotiated_mss: u16;
+    # 16 server_isn: u32;
+    # 17 client_isn: u32;
+    # 18 expires: u64;
+    # 19 pending_bytes: u64;
+    # 20 claimed: bool8;
+}
+
+public data PoolState [copy] {
+    # 1 now: u64;
+    # 2 serial: u64;
+    # 3 active_slots: u64;
+    # 4 high_water: u64;
+    # 5 active_accounts: u64;
+    # 6 syn_cookies_issued: u64;
+    # 7 syn_cookies_verified: u64;
+    # 8 syn_cookies_rejected: u64;
+    # 9 half_open_dropped: u64;
+    # 10 revoked_total: u64;
+    # 11 expired_total: u64;
+    # 12 cancelled_total: u64;
+    # 13 cookie_secret: |cookie|::Secret;
+}
+
+public data SynDecision [copy] {
+    # 1 outcome: u8; // ADMIT_REJECTED, ADMIT_HALF_OPEN, ADMIT_SYN_COOKIE, ADMIT_ESTABLISHED
+    # 2 status: |model|::Status;
+    # 3 slot_index: u64;
+    # 4 listener_index: u64;
+    # 5 server_isn: u32;
+    # 6 negotiated_mss: u16;
+}
+
+// Initialize pool metadata with a caller-supplied 128-bit SYN cookie secret.
+public machine init_pool(
+    secret: |cookie|::Secret
+) -> PoolState
+    reaches none
+{
+    PoolState { cookie_secret: secret, .. }
+}
+
+machine advance_clock(
+    pool: @mutable PoolState,
+    now: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = now >= pool.now;
+    match ok {
+        true -> {
+            pool.now = now;
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine is_unspecified_ip(
+    addr: |ip|::IP
+) -> bool8
+    reaches none
+{
+    let unspec: bool8 = match addr.version == 4 {
+        true -> addr.octets[0] == 0u8 && addr.octets[1] == 0u8 && addr.octets[2] == 0u8 && addr.octets[3] == 0u8,
+        false ->
+            addr.version == 6 && addr.octets[0] == 0u8 && addr.octets[1] == 0u8 && addr.octets[2] == 0u8 && addr.octets[3] == 0u8 && addr.octets[4] == 0u8
+                && addr.octets[5] == 0u8 && addr.octets[6] == 0u8 && addr.octets[7] == 0u8 && addr.octets[8] == 0u8 && addr.octets[9] == 0u8 && addr.octets[10] == 0u8
+                && addr.octets[11] == 0u8 && addr.octets[12] == 0u8 && addr.octets[13] == 0u8 && addr.octets[14] == 0u8 && addr.octets[15] == 0u8
+    };
+    unspec
+}
+
+machine ip_equal(
+    first: |ip|::IP,
+    second: |ip|::IP
+) -> bool8
+    reaches none
+{
+    let same_ver: bool8 = first.version == second.version;
+    let same_v4: bool8 = same_ver && first.version == 4 && first.octets[0] == second.octets[0] && first.octets[1] == second.octets[1] && first.octets[2] == second.octets[2]
+        && first.octets[3] == second.octets[3];
+    let same_v6: bool8 = same_ver && first.version == 6 && first.octets[0] == second.octets[0] && first.octets[1] == second.octets[1] && first.octets[2] == second.octets[2]
+        && first.octets[3] == second.octets[3] && first.octets[4] == second.octets[4] && first.octets[5] == second.octets[5] && first.octets[6] == second.octets[6]
+        && first.octets[7] == second.octets[7] && first.octets[8] == second.octets[8] && first.octets[9] == second.octets[9] && first.octets[10] == second.octets[10]
+        && first.octets[11] == second.octets[11] && first.octets[12] == second.octets[12] && first.octets[13] == second.octets[13] && first.octets[14] == second.octets[14]
+        && first.octets[15] == second.octets[15];
+    same_v4 || same_v6
+}
+
+machine find_free_slot(
+    slots: @[ScalableSlot],
+    idx: u64
+) -> u64
+    requires idx <= slots.length
+    ensures result <= slots.length
+    terminates by slots.length - idx
+    reaches none
+{
+    transition {
+        idx == slots.length -> slots.length,
+        slots[idx].role == ROLE_FREE -> idx,
+        _ -> find_free_slot(slots, idx + 1)
+    }
+}
+
+// Grant an owner a policy in caller-sized `accounts` slice (no 4-owner limit!).
+public machine grant(
+    pool: @mutable PoolState,
+    accounts: @mutable [|model|::Account],
+    owner: u64,
+    policy: |model|::Policy,
+    now: u64
+) -> |model|::Status
+    reaches none
+{
+    let clock_ok: bool8 = advance_clock(pool, now);
+    let policy_ok: bool8 = owner != 0 && policy.scope != 0 && policy.sockets > 0 && policy.sockets <= MAX_SLOTS_LIMIT && policy.send_bytes > 0
+        && policy.expires > now;
+    let existing: u64 = find_owner(accounts, owner, 0);
+    let free_i: u64 = find_empty_acct(accounts, 0);
+    let status: |model|::Status = match {
+        !clock_ok -> |model|::Status::Clock,
+        !policy_ok -> |model|::Status::Invalid,
+        existing < accounts.length -> |model|::Status::Conflict,
+        free_i >= accounts.length -> |model|::Status::Full,
+        _ -> {
+            accounts[free_i] = |model|::Account { owner: owner, policy: policy, .. };
+            pool.active_accounts = pool.active_accounts +| 1;
+            |model|::Status::OK
+        }
+    };
+    status
+
+    machine find_owner(
+        accounts: @[|model|::Account],
+        owner: u64,
+        idx: u64
+    ) -> u64
+        requires idx <= accounts.length
+        ensures result <= accounts.length
+        terminates by accounts.length - idx
+    {
+        transition {
+            idx == accounts.length -> accounts.length,
+            accounts[idx].owner == owner -> idx,
+            _ -> find_owner(accounts, owner, idx + 1)
+        }
+    }
+
+    machine find_empty_acct(
+        accounts: @[|model|::Account],
+        idx: u64
+    ) -> u64
+        requires idx <= accounts.length
+        ensures result <= accounts.length
+        terminates by accounts.length - idx
+    {
+        transition {
+            idx == accounts.length -> accounts.length,
+            accounts[idx].owner == 0 -> idx,
+            _ -> find_empty_acct(accounts, idx + 1)
+        }
+    }
+}
+
+// Open a wildcard (`0.0.0.0` / `::`) or pinned-peer TCP listener with bounded half-open
+// SYN queue and optional automatic stateless RFC 4987 SYN cookie fallback.
+public machine listen(
+    pool: @mutable PoolState,
+    accounts: @mutable [|model|::Account],
+    slots: @mutable [ScalableSlot],
+    owner: u64,
+    scope: u64,
+    local: |ip|::IP,
+    remote: |ip|::IP,
+    local_port: u16,
+    wildcard: bool8,
+    half_open_cap: u64,
+    enable_syn_cookies: bool8,
+    expires: u64,
+    now: u64
+) -> |model|::Opened
+    reaches none
+{
+    let clock_ok: bool8 = advance_clock(pool, now);
+    let acct_i: u64 = find_acct(accounts, owner, 0);
+    let acct_valid: bool8 = acct_i < accounts.length && accounts[acct_i].policy.scope == scope && accounts[acct_i].policy.expires > now && accounts[acct_i].active < accounts[acct_i].policy.sockets;
+    let addr_ok: bool8 = (local.version == 4 || local.version == 6) && local_port != 0 && (wildcard && is_unspecified_ip(remote) || (!wildcard
+        && local.version == remote.version && |ip|::unicast(remote))) && (|ip|::unicast(local) || (wildcard && is_unspecified_ip(local)));
+    let free_i: u64 = find_free_slot(slots, 0);
+    let eff_exp: u64 = match {
+        acct_i >= accounts.length -> 0,
+        expires == 0 || expires > accounts[acct_i].policy.expires -> accounts[acct_i].policy.expires,
+        _ -> expires
+    };
+    let dup: bool8 = has_listener_conflict(slots, scope, local, local_port, 0);
+    let opened: |model|::Opened = match {
+        !clock_ok -> |model|::Opened { status: |model|::Status::Clock, .. },
+        !addr_ok || half_open_cap == 0 -> |model|::Opened { status: |model|::Status::Invalid, .. },
+        !acct_valid -> |model|::Opened { status: |model|::Status::Denied, .. },
+        eff_exp <= now -> |model|::Opened { status: |model|::Status::Expired, .. },
+        dup -> |model|::Opened { status: |model|::Status::Conflict, .. },
+        free_i >= slots.length -> |model|::Opened { status: |model|::Status::Full, .. },
+        _ -> {
+            let gen: u64 = pool.serial +| 1;
+            pool.serial = gen;
+            slots[free_i] = ScalableSlot {
+                role: ROLE_LISTENER,
+                owner: owner,
+                account_index: acct_i,
+                generation: gen,
+                scope: scope,
+                local: local,
+                remote: remote,
+                local_port: local_port,
+                remote_port: 0,
+                wildcard: wildcard,
+                parent_listener: free_i,
+                half_open_cap: half_open_cap,
+                half_open_used: 0,
+                syn_cookie_enabled: enable_syn_cookies,
+                negotiated_mss: 0,
+                server_isn: 0,
+                client_isn: 0,
+                expires: eff_exp,
+                pending_bytes: 0,
+                claimed: true
+            };
+            accounts[acct_i].active = accounts[acct_i].active +| 1;
+            match accounts[acct_i].active > accounts[acct_i].high_water {
+                true -> {
+                    accounts[acct_i].high_water = accounts[acct_i].active;
+                },
+                false -> {}
+            };
+            pool.active_slots = pool.active_slots +| 1;
+            match pool.active_slots > pool.high_water {
+                true -> {
+                    pool.high_water = pool.active_slots;
+                },
+                false -> {}
+            };
+            |model|::Opened {
+                status: |model|::Status::OK,
+                handle: |model|::Handle { index: free_i, generation: gen }
+            }
+        }
+    };
+    opened
+
+    machine find_acct(
+        accounts: @[|model|::Account],
+        owner: u64,
+        idx: u64
+    ) -> u64
+        requires idx <= accounts.length
+        ensures result <= accounts.length
+        terminates by accounts.length - idx
+    {
+        transition {
+            idx == accounts.length -> accounts.length,
+            accounts[idx].owner == owner -> idx,
+            _ -> find_acct(accounts, owner, idx + 1)
+        }
+    }
+
+    machine has_listener_conflict(
+        slots: @[ScalableSlot],
+        scope: u64,
+        local: |ip|::IP,
+        local_port: u16,
+        idx: u64
+    ) -> bool8
+        requires idx <= slots.length
+        terminates by slots.length - idx
+    {
+        let clash: bool8 = idx < slots.length && slots[idx].role == ROLE_LISTENER && slots[idx].scope == scope && slots[idx].local_port == local_port
+            && slots[idx].local.version == local.version && (ip_equal(slots[idx].local, local) || is_unspecified_ip(slots[idx].local) || is_unspecified_ip(local));
+        transition {
+            clash -> true,
+            idx == slots.length -> false,
+            _ -> has_listener_conflict(slots, scope, local, local_port, idx + 1)
+        }
+    }
+}
+
+// Admit an incoming TCP SYN against matching exact or wildcard listener.
+// Uses bounded half-open queue when room exists; automatically falls back to
+// stateless RFC 4987 SYN cookies (allocating ZERO slots) under SYN flood!
+public machine admit_syn(
+    pool: @mutable PoolState,
+    accounts: @mutable [|model|::Account],
+    slots: @mutable [ScalableSlot],
+    scope: u64,
+    local: |ip|::IP,
+    remote: |ip|::IP,
+    local_port: u16,
+    remote_port: u16,
+    client_isn: u32,
+    offered_mss: u16,
+    fresh_isn: u32,
+    now: u64
+) -> SynDecision
+    reaches none
+{
+    let clock_ok: bool8 = advance_clock(pool, now);
+    let tuple_ok: bool8 = local_port != 0 && remote_port != 0 && local.version == remote.version && |ip|::unicast(local) && |ip|::unicast(remote);
+    let l_idx: u64 = find_listener(slots, scope, local, remote, local_port, now, 0);
+    let free_i: u64 = find_free_slot(slots, 0);
+    let dec: SynDecision = match {
+        !clock_ok -> SynDecision { outcome: ADMIT_REJECTED, status: |model|::Status::Clock, .. },
+        !tuple_ok -> SynDecision { outcome: ADMIT_REJECTED, status: |model|::Status::Invalid, .. },
+        l_idx >= slots.length -> SynDecision { outcome: ADMIT_REJECTED, status: |model|::Status::Denied, .. },
+        _ -> {
+            let acct_i: u64 = slots[l_idx].account_index;
+            let acct_has_credit: bool8 = acct_i < accounts.length && accounts[acct_i].owner == slots[l_idx].owner && accounts[acct_i].policy.expires > now
+                && accounts[acct_i].active < accounts[acct_i].policy.sockets;
+            let can_alloc_half_open: bool8 = acct_has_credit && free_i < slots.length && slots[l_idx].half_open_used < slots[l_idx].half_open_cap;
+            let mss_cls: u8 = |cookie|::class_for_mss(offered_mss);
+            let chosen_mss: u16 = |cookie|::mss_for_class(mss_cls);
+            match {
+                can_alloc_half_open -> {
+                    let gen: u64 = pool.serial +| 1;
+                    pool.serial = gen;
+                    slots[free_i] = ScalableSlot {
+                        role: ROLE_HALF_OPEN,
+                        owner: slots[l_idx].owner,
+                        account_index: acct_i,
+                        generation: gen,
+                        scope: scope,
+                        local: local,
+                        remote: remote,
+                        local_port: local_port,
+                        remote_port: remote_port,
+                        wildcard: false,
+                        parent_listener: l_idx,
+                        half_open_cap: 0,
+                        half_open_used: 0,
+                        syn_cookie_enabled: false,
+                        negotiated_mss: chosen_mss,
+                        server_isn: fresh_isn,
+                        client_isn: client_isn,
+                        expires: slots[l_idx].expires,
+                        pending_bytes: 0,
+                        claimed: false
+                    };
+                    slots[l_idx].half_open_used = slots[l_idx].half_open_used +| 1;
+                    accounts[acct_i].active = accounts[acct_i].active +| 1;
+                    match accounts[acct_i].active > accounts[acct_i].high_water {
+                        true -> {
+                            accounts[acct_i].high_water = accounts[acct_i].active;
+                        },
+                        false -> {}
+                    };
+                    pool.active_slots = pool.active_slots +| 1;
+                    match pool.active_slots > pool.high_water {
+                        true -> {
+                            pool.high_water = pool.active_slots;
+                        },
+                        false -> {}
+                    };
+                    SynDecision {
+                        outcome: ADMIT_HALF_OPEN,
+                        status: |model|::Status::OK,
+                        slot_index: free_i,
+                        listener_index: l_idx,
+                        server_isn: fresh_isn,
+                        negotiated_mss: chosen_mss
+                    }
+                },
+                // Half-open queue full (or SYN flood): issue stateless RFC 4987 SYN cookie with ZERO slot allocation!
+                slots[l_idx].syn_cookie_enabled -> {
+                    let srv_cookie: u32 = |cookie|::generate(pool.cookie_secret, local, remote, local_port, remote_port, client_isn, offered_mss, now);
+                    pool.syn_cookies_issued = pool.syn_cookies_issued +| 1;
+                    SynDecision {
+                        outcome: ADMIT_SYN_COOKIE,
+                        status: |model|::Status::OK,
+                        slot_index: slots.length,
+                        listener_index: l_idx,
+                        server_isn: srv_cookie,
+                        negotiated_mss: chosen_mss
+                    }
+                },
+                _ -> {
+                    pool.half_open_dropped = pool.half_open_dropped +| 1;
+                    SynDecision { outcome: ADMIT_REJECTED, status: |model|::Status::Full, .. }
+                }
+            }
+        }
+    };
+    dec
+
+    machine find_listener(
+        slots: @[ScalableSlot],
+        scope: u64,
+        local: |ip|::IP,
+        remote: |ip|::IP,
+        local_port: u16,
+        now: u64,
+        idx: u64
+    ) -> u64
+        requires idx <= slots.length
+        ensures result <= slots.length
+        terminates by slots.length - idx
+    {
+        let matched: bool8 = idx < slots.length && slots[idx].role == ROLE_LISTENER && slots[idx].scope == scope && slots[idx].local_port == local_port
+            && slots[idx].local.version == local.version && slots[idx].expires > now && (ip_equal(slots[idx].local, local) || (slots[idx].wildcard
+            && is_unspecified_ip(slots[idx].local))) && (slots[idx].wildcard || ip_equal(slots[idx].remote, remote));
+        transition {
+            matched -> idx,
+            idx == slots.length -> slots.length,
+            _ -> find_listener(slots, scope, local, remote, local_port, now, idx + 1)
+        }
+    }
+}
+
+// Complete 3rd-handshake ACK: either promotes an existing half-open slot OR validates
+// a stateless RFC 4987 SYN cookie and materializes an Established child slot on demand!
+public machine complete_handshake_ack(
+    pool: @mutable PoolState,
+    accounts: @mutable [|model|::Account],
+    slots: @mutable [ScalableSlot],
+    scope: u64,
+    local: |ip|::IP,
+    remote: |ip|::IP,
+    local_port: u16,
+    remote_port: u16,
+    ack_seq: u32,
+    ack_num: u32,
+    now: u64
+) -> SynDecision
+    reaches none
+{
+    let clock_ok: bool8 = advance_clock(pool, now);
+    let ho_idx: u64 = find_half_open(slots, scope, local, remote, local_port, remote_port, 0);
+    let l_idx: u64 = find_cookie_listener(slots, scope, local, remote, local_port, now, 0);
+    let free_i: u64 = find_free_slot(slots, 0);
+    let dec: SynDecision = match {
+        !clock_ok -> SynDecision { outcome: ADMIT_REJECTED, status: |model|::Status::Clock, .. },
+        ho_idx < slots.length -> {
+            let expected_ack: u32 = slots[ho_idx].server_isn +% 1u32;
+            let expected_seq: u32 = slots[ho_idx].client_isn +% 1u32;
+            match ack_num == expected_ack && ack_seq == expected_seq {
+                true -> {
+                    slots[ho_idx].role = ROLE_ESTABLISHED;
+                    let parent: u64 = slots[ho_idx].parent_listener;
+                    match parent < slots.length && slots[parent].role == ROLE_LISTENER && slots[parent].half_open_used > 0 {
+                        true -> {
+                            slots[parent].half_open_used = slots[parent].half_open_used - 1;
+                        },
+                        false -> {}
+                    };
+                    SynDecision {
+                        outcome: ADMIT_ESTABLISHED,
+                        status: |model|::Status::OK,
+                        slot_index: ho_idx,
+                        listener_index: parent,
+                        server_isn: slots[ho_idx].server_isn,
+                        negotiated_mss: slots[ho_idx].negotiated_mss
+                    }
+                },
+                false -> SynDecision { outcome: ADMIT_REJECTED, status: |model|::Status::Invalid, .. }
+            }
+        },
+        l_idx < slots.length && slots[l_idx].syn_cookie_enabled -> {
+            let chk: |cookie|::CookieCheck = |cookie|::verify(pool.cookie_secret, local, remote, local_port, remote_port, ack_seq, ack_num, now);
+            let acct_i: u64 = slots[l_idx].account_index;
+            let acct_ok: bool8 = acct_i < accounts.length && accounts[acct_i].owner == slots[l_idx].owner && accounts[acct_i].policy.expires > now
+                && accounts[acct_i].active < accounts[acct_i].policy.sockets;
+            match {
+                !chk.valid -> {
+                    pool.syn_cookies_rejected = pool.syn_cookies_rejected +| 1;
+                    SynDecision { outcome: ADMIT_REJECTED, status: |model|::Status::Denied, .. }
+                },
+                !acct_ok || free_i >= slots.length -> SynDecision { outcome: ADMIT_REJECTED, status: |model|::Status::Full, .. },
+                _ -> {
+                    let gen: u64 = pool.serial +| 1;
+                    pool.serial = gen;
+                    pool.syn_cookies_verified = pool.syn_cookies_verified +| 1;
+                    slots[free_i] = ScalableSlot {
+                        role: ROLE_ESTABLISHED,
+                        owner: slots[l_idx].owner,
+                        account_index: acct_i,
+                        generation: gen,
+                        scope: scope,
+                        local: local,
+                        remote: remote,
+                        local_port: local_port,
+                        remote_port: remote_port,
+                        wildcard: false,
+                        parent_listener: l_idx,
+                        half_open_cap: 0,
+                        half_open_used: 0,
+                        syn_cookie_enabled: false,
+                        negotiated_mss: chk.mss,
+                        server_isn: ack_num -% 1u32,
+                        client_isn: ack_seq -% 1u32,
+                        expires: slots[l_idx].expires,
+                        pending_bytes: 0,
+                        claimed: false
+                    };
+                    accounts[acct_i].active = accounts[acct_i].active +| 1;
+                    match accounts[acct_i].active > accounts[acct_i].high_water {
+                        true -> {
+                            accounts[acct_i].high_water = accounts[acct_i].active;
+                        },
+                        false -> {}
+                    };
+                    pool.active_slots = pool.active_slots +| 1;
+                    match pool.active_slots > pool.high_water {
+                        true -> {
+                            pool.high_water = pool.active_slots;
+                        },
+                        false -> {}
+                    };
+                    SynDecision {
+                        outcome: ADMIT_ESTABLISHED,
+                        status: |model|::Status::OK,
+                        slot_index: free_i,
+                        listener_index: l_idx,
+                        server_isn: ack_num -% 1u32,
+                        negotiated_mss: chk.mss
+                    }
+                }
+            }
+        },
+        _ -> SynDecision { outcome: ADMIT_REJECTED, status: |model|::Status::Denied, .. }
+    };
+    dec
+
+    machine find_half_open(
+        slots: @[ScalableSlot],
+        scope: u64,
+        local: |ip|::IP,
+        remote: |ip|::IP,
+        local_port: u16,
+        remote_port: u16,
+        idx: u64
+    ) -> u64
+        requires idx <= slots.length
+        ensures result <= slots.length
+        terminates by slots.length - idx
+    {
+        let matched: bool8 = idx < slots.length && slots[idx].role == ROLE_HALF_OPEN && slots[idx].scope == scope && slots[idx].local_port == local_port
+            && slots[idx].remote_port == remote_port && ip_equal(slots[idx].local, local) && ip_equal(slots[idx].remote, remote);
+        transition {
+            matched -> idx,
+            idx == slots.length -> slots.length,
+            _ -> find_half_open(slots, scope, local, remote, local_port, remote_port, idx + 1)
+        }
+    }
+
+    machine find_cookie_listener(
+        slots: @[ScalableSlot],
+        scope: u64,
+        local: |ip|::IP,
+        remote: |ip|::IP,
+        local_port: u16,
+        now: u64,
+        idx: u64
+    ) -> u64
+        requires idx <= slots.length
+        ensures result <= slots.length
+        terminates by slots.length - idx
+    {
+        let matched: bool8 = idx < slots.length && slots[idx].role == ROLE_LISTENER && slots[idx].scope == scope && slots[idx].local_port == local_port
+            && slots[idx].local.version == local.version && slots[idx].expires > now && (ip_equal(slots[idx].local, local) || (slots[idx].wildcard
+            && is_unspecified_ip(slots[idx].local))) && (slots[idx].wildcard || ip_equal(slots[idx].remote, remote));
+        transition {
+            matched -> idx,
+            idx == slots.length -> slots.length,
+            _ -> find_cookie_listener(slots, scope, local, remote, local_port, now, idx + 1)
+        }
+    }
+}
+
+// Revoke an owner grant, reclaiming every socket and half-open entry owned by `owner`.
+public machine revoke_owner(
+    pool: @mutable PoolState,
+    accounts: @mutable [|model|::Account],
+    slots: @mutable [ScalableSlot],
+    owner: u64
+) -> u64
+    reaches none
+{
+    let freed: u64 = release_slots(pool, slots, owner, 0, 0);
+    clear_account(pool, accounts, owner, 0);
+    freed
+
+    machine release_slots(
+        pool: @mutable PoolState,
+        slots: @mutable [ScalableSlot],
+        owner: u64,
+        idx: u64,
+        freed: u64
+    ) -> u64
+        requires idx <= slots.length
+        terminates by slots.length - idx
+    {
+        let hit: bool8 = idx < slots.length && slots[idx].role != ROLE_FREE && slots[idx].owner == owner;
+        let next_freed: u64 = match hit {
+            true -> {
+                slots[idx] = ScalableSlot { .. };
+                pool.active_slots = pool.active_slots -| 1;
+                pool.revoked_total = pool.revoked_total +| 1;
+                freed +| 1
+            },
+            false -> freed
+        };
+        transition idx == slots.length {
+            true -> next_freed,
+            false -> release_slots(pool, slots, owner, idx + 1, next_freed)
+        }
+    }
+
+    machine clear_account(
+        pool: @mutable PoolState,
+        accounts: @mutable [|model|::Account],
+        owner: u64,
+        idx: u64
+    )
+        requires idx <= accounts.length
+        terminates by accounts.length - idx
+    {
+        match idx < accounts.length && accounts[idx].owner == owner {
+            true -> {
+                accounts[idx] = |model|::Account { .. };
+                pool.active_accounts = pool.active_accounts -| 1;
+            },
+            false -> {}
+        };
+        transition idx == accounts.length {
+            true -> {},
+            false -> clear_account(pool, accounts, owner, idx + 1)
+        }
+    }
+}

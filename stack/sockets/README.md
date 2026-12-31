@@ -16,7 +16,10 @@ progress between calls.
 | [accounts.omg](accounts.omg) | Charge pending bytes, reject duplicate tuples and reclaim expired or retired slots |
 | [reuse.omg](reuse.omg) | Keep recently retired TCP tuples out of circulation after forced teardown |
 | [paths.omg](paths.omg) | Keep the next-hop cache while shared and release the last reference |
+| [syn_cookie.omg](syn_cookie.omg) | Stateless RFC 4987 SipHash-2-4 SYN cookie generation and replay-window validation |
+| [scalable.omg](scalable.omg) | Caller-sized account/slot slices (>4 owners, >8 sockets), IPv4/IPv6 wildcard listeners, and SYN flood defense |
 | [tests.omg](tests.omg) | Exchange messages entirely in memory, with loss, short reads, quota limits, expiry and cancellation |
+| [scalable_tests.omg](scalable_tests.omg) | Verify 16-owner/64-slot pools, wildcard listeners, 20-SYN flood stateless cookies, and revocation |
 
 ## Provider boundary
 

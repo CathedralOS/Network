@@ -1,0 +1,293 @@
+// Formally verified Native+Psi tests for caller-sized scalable socket pools,
+// wildcard IPv4/IPv6 listeners, and stateless RFC 4987 SYN cookie flood defense.
+use model.omg;
+use scalable.omg as sp;
+use syn_cookie.omg as cookie;
+use {network_internet}/address.omg as ip;
+
+public trait ScalableSocketTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    value: bool8
+)
+    crashes? Trap
+{
+    transition value {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_syn_cookie_roundtrip_and_expiry()
+    satisfies ScalableSocketTests::run
+{
+    let secret: |cookie|::Secret = |cookie|::Secret { k0: 0x0123456789abcdefu64, k1: 0xfedcba9876543210u64 };
+    let local: |ip|::IP = |ip|::ipv4(0x0a000001u32);
+    let remote: |ip|::IP = |ip|::ipv4(0x0a000063u32);
+    let client_isn: u32 = 0x12345678u32;
+    let now: u64 = 128000; // bucket 2
+
+    let srv_isn: u32 = |cookie|::generate(secret, local, remote, 443, 51234, client_isn, 1460, now);
+
+    // Valid ACK in same bucket recovers exact MSS class (1460).
+    let ok0: |cookie|::CookieCheck = |cookie|::verify(secret, local, remote, 443, 51234, client_isn +% 1, srv_isn +% 1, now + 5000);
+    check(ok0.valid && ok0.mss == 1460 && ok0.age_buckets == 0u8);
+
+    // Valid ACK in immediately following 64s bucket still succeeds (age_buckets == 1).
+    let ok1: |cookie|::CookieCheck = |cookie|::verify(secret, local, remote, 443, 51234, client_isn +% 1, srv_isn +% 1, now + 65000);
+    check(ok1.valid && ok1.mss == 1460 && ok1.age_buckets == 1u8);
+
+    // Expired ACK (2 buckets later = >128s) is refused!
+    let expired: |cookie|::CookieCheck = |cookie|::verify(secret, local, remote, 443, 51234, client_isn +% 1, srv_isn +% 1, now + 130000);
+    check(!expired.valid);
+
+    // Forged ACK (1-bit flipped) or mismatched peer IP/port is refused!
+    let forged: |cookie|::CookieCheck = |cookie|::verify(secret, local, remote, 443, 51234, client_isn +% 1, (srv_isn ^ 1u32) +% 1, now + 100);
+    check(!forged.valid);
+    let wrong_port: |cookie|::CookieCheck = |cookie|::verify(secret, local, remote, 443, 51235, client_isn +% 1, srv_isn +% 1, now + 100);
+    check(!wrong_port.valid);
+}
+
+machine test_scalable_pool_wildcard_and_syn_flood()
+    satisfies ScalableSocketTests::run
+{
+    // Caller-sized 16-owner / 64-socket arena (exceeds old hardcoded 4-owner / 8-slot ceilings!).
+    mutable accounts: [|model|::Account; 16];
+    mutable slots: [|sp|::ScalableSlot; 64];
+    mutable pool: |sp|::PoolState = |sp|::init_pool(|cookie|::Secret { k0: 0x1122334455667788u64, k1: 0x99aabbccddeeff00u64 });
+
+    // Grant 8 distinct owners (old ceiling was 4!).
+    grant_owners(@mutable pool, @mutable accounts[..], 1, 9, 1000);
+    check(pool.active_accounts == 8);
+
+    // Owner 1 binds IPv4 wildcard listener (0.0.0.0:443) with half_open_cap = 2 and SYN cookies ON.
+    let any_v4: |ip|::IP = |ip|::ipv4(0u32);
+    let srv_v4: |ip|::IP = |ip|::ipv4(0xc0000201u32);
+    let l_open: |model|::Opened = |sp|::listen(
+        @mutable pool,
+        @mutable accounts[..],
+        @mutable slots[..],
+        1,
+        1,
+        any_v4,
+        any_v4,
+        443,
+        true,
+        2,
+        true,
+        1000000,
+        1000
+    );
+    check(l_open.status in |model|::Status::OK);
+
+    // Owner 2 binds IPv6 wildcard listener ([::]:8443) on same scope!
+    let any_v6: |ip|::IP = |ip|::IP { version: 6, .. };
+    let l6_open: |model|::Opened = |sp|::listen(
+        @mutable pool,
+        @mutable accounts[..],
+        @mutable slots[..],
+        2,
+        1,
+        any_v6,
+        any_v6,
+        8443,
+        true,
+        4,
+        true,
+        1000000,
+        1000
+    );
+    check(l6_open.status in |model|::Status::OK);
+
+    // First 2 SYNs from arbitrary distinct remote IPs allocate half-open slots (half_open_used == 2).
+    let peer1: |ip|::IP = |ip|::ipv4(0xc6336401u32);
+    let peer2: |ip|::IP = |ip|::ipv4(0xc6336402u32);
+    let d1: |sp|::SynDecision = |sp|::admit_syn(@mutable pool, @mutable accounts[..], @mutable slots[..], 1, srv_v4, peer1, 443, 40001, 100, 1460, 5000, 1010);
+    let d2: |sp|::SynDecision = |sp|::admit_syn(@mutable pool, @mutable accounts[..], @mutable slots[..], 1, srv_v4, peer2, 443, 40002, 200, 1460, 6000, 1010);
+    check(d1.outcome == |sp|::ADMIT_HALF_OPEN && d2.outcome == |sp|::ADMIT_HALF_OPEN);
+    check(pool.active_slots == 4); // 2 listeners + 2 half-open
+
+    // Simulate a 20-SYN flood while half-open queue is full: ZERO slots allocated, 20 stateless SYN cookies issued!
+    flood_syns(@mutable pool, @mutable accounts[..], @mutable slots[..], srv_v4, 0, 20, 1020);
+    check(pool.active_slots == 4); // ZERO memory consumed by spoofed SYN flood!
+    check(pool.syn_cookies_issued == 20);
+
+    // Legitimate client arrives during flood -> receives SYN cookie -> replies with valid 3rd-handshake ACK -> materialized as Established!
+    let legit_peer: |ip|::IP = |ip|::ipv4(0xcb007105u32);
+    let dc: |sp|::SynDecision = |sp|::admit_syn(
+        @mutable pool,
+        @mutable accounts[..],
+        @mutable slots[..],
+        1,
+        srv_v4,
+        legit_peer,
+        443,
+        55000,
+        9001,
+        1440,
+        7777,
+        1030
+    );
+    check(dc.outcome == |sp|::ADMIT_SYN_COOKIE && dc.negotiated_mss == 1440);
+    check(pool.active_slots == 4);
+
+    // Forged ACK fails closed without consuming a slot.
+    let bad_ack: |sp|::SynDecision = |sp|::complete_handshake_ack(
+        @mutable pool,
+        @mutable accounts[..],
+        @mutable slots[..],
+        1,
+        srv_v4,
+        legit_peer,
+        443,
+        55000,
+        9002,
+        dc.server_isn +% 2,
+        1040
+    );
+    check(bad_ack.outcome == |sp|::ADMIT_REJECTED && pool.syn_cookies_rejected == 1 && pool.active_slots == 4);
+
+    // Valid ACK validates cookie and allocates Established child slot!
+    let good_ack: |sp|::SynDecision = |sp|::complete_handshake_ack(
+        @mutable pool,
+        @mutable accounts[..],
+        @mutable slots[..],
+        1,
+        srv_v4,
+        legit_peer,
+        443,
+        55000,
+        9002,
+        dc.server_isn +% 1,
+        1040
+    );
+    check(good_ack.outcome == |sp|::ADMIT_ESTABLISHED && good_ack.negotiated_mss == 1440);
+    check(pool.syn_cookies_verified == 1 && pool.active_slots == 5);
+
+    // Open 16 concurrent established connections via cookies (exceeding old 8-slot ceiling!).
+    open_cookie_conns(@mutable pool, @mutable accounts[..], @mutable slots[..], srv_v4, 0, 16, 1050);
+    check(pool.active_slots == 21); // 2 listeners + 2 half-open + 17 established (> 8 old ceiling!)
+    check(pool.high_water == 21);
+
+    // Revoking owner 1 reclaims all 20 of owner 1's slots cleanly, leaving owner 2 untouched!
+    let reclaimed: u64 = |sp|::revoke_owner(@mutable pool, @mutable accounts[..], @mutable slots[..], 1);
+    check(reclaimed == 20 && pool.active_slots == 1 && pool.active_accounts == 7);
+}
+
+machine grant_owners(
+    pool: @mutable |sp|::PoolState,
+    accounts: @mutable [|model|::Account],
+    cur: u64,
+    limit: u64,
+    now: u64
+)
+    requires cur <= limit
+    terminates by limit - cur
+    crashes? Trap
+{
+    match cur < limit {
+        true -> {
+            let st: |model|::Status = |sp|::grant(pool, accounts, cur, |model|::Policy { scope: 1, sockets: 48, send_bytes: 1048576, expires: 1000000 }, now);
+            check(st in |model|::Status::OK);
+        },
+        false -> {}
+    };
+    transition cur >= limit {
+        true -> {},
+        false -> grant_owners(pool, accounts, cur + 1, limit, now)
+    }
+}
+
+machine flood_syns(
+    pool: @mutable |sp|::PoolState,
+    accounts: @mutable [|model|::Account],
+    slots: @mutable [|sp|::ScalableSlot],
+    srv_v4: |ip|::IP,
+    idx: u64,
+    total: u64,
+    now: u64
+)
+    requires idx <= total
+    terminates by total - idx
+    crashes? Trap
+{
+    match idx < total {
+        true -> {
+            let spoof: |ip|::IP = |ip|::ipv4(0xc6336410u32 +% ((idx & 255) as u32));
+            let dec: |sp|::SynDecision = |sp|::admit_syn(
+                pool,
+                accounts,
+                slots,
+                1,
+                srv_v4,
+                spoof,
+                443,
+                (30000 + (idx & 1023)) as u16,
+                1000u32 +% ((idx & 1023) as u32),
+                1460,
+                9999,
+                now
+            );
+            check(dec.outcome == |sp|::ADMIT_SYN_COOKIE);
+        },
+        false -> {}
+    };
+    transition idx >= total {
+        true -> {},
+        false -> flood_syns(pool, accounts, slots, srv_v4, idx + 1, total, now)
+    }
+}
+
+machine open_cookie_conns(
+    pool: @mutable |sp|::PoolState,
+    accounts: @mutable [|model|::Account],
+    slots: @mutable [|sp|::ScalableSlot],
+    srv_v4: |ip|::IP,
+    idx: u64,
+    total: u64,
+    now: u64
+)
+    requires idx <= total
+    terminates by total - idx
+    crashes? Trap
+{
+    match idx < total {
+        true -> {
+            let peer: |ip|::IP = |ip|::ipv4(0xcb007120u32 +% ((idx & 255) as u32));
+            let sport: u16 = (45000 + (idx & 1023)) as u16;
+            let cisn: u32 = 50000u32 +% ((idx & 1023) as u32);
+            let syn_time: u64 = now +| (idx *| 10);
+            let ack_time: u64 = syn_time +| 5;
+            let syn_dec: |sp|::SynDecision = |sp|::admit_syn(pool, accounts, slots, 1, srv_v4, peer, 443, sport, cisn, 1460, 0, syn_time);
+            check(syn_dec.outcome == |sp|::ADMIT_SYN_COOKIE);
+            let ack_dec: |sp|::SynDecision = |sp|::complete_handshake_ack(
+                pool,
+                accounts,
+                slots,
+                1,
+                srv_v4,
+                peer,
+                443,
+                sport,
+                cisn +% 1,
+                syn_dec.server_isn +% 1,
+                ack_time
+            );
+            check(ack_dec.outcome == |sp|::ADMIT_ESTABLISHED);
+        },
+        false -> {}
+    };
+    transition idx >= total {
+        true -> {},
+        false -> open_cookie_conns(pool, accounts, slots, srv_v4, idx + 1, total, now)
+    }
+}
