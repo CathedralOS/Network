@@ -1,0 +1,232 @@
+use encap.omg;
+use infra.omg;
+use vpn.omg;
+
+public trait TunnelTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_mpls_and_refusals()
+    satisfies TunnelTests::run
+{
+    // Two stacked labels: outer label=100 (tc=3, bos=0, ttl=64), inner label=200 (tc=5, bos=1, ttl=63), followed by IPv4 0x45
+    // 100 << 12 = 0x00064000; tc=3 << 9 = 0x600; ttl=64 = 0x40 => 0x00064640
+    // 200 << 12 = 0x000c8000; tc=5 << 9 = 0xa00; bos=1 << 8 = 0x100; ttl=63 = 0x3f => 0x000c8b3f
+    let pkt: [u8; 9] = [0x00, 0x06, 0x46, 0x40, 0x00, 0x0c, 0x8b, 0x3f, 0x45];
+    let ok: |encap|::MplsHeader = |encap|::decode_mpls(@pkt[..]);
+    check(ok.status == |encap|::OK && ok.label_count == 2 && ok.header_length == 8 && ok.inner_ip_version == 4);
+    check(ok.labels[0].label == 100 && ok.labels[0].tc == 3 && !ok.labels[0].bos && ok.labels[0].ttl == 64);
+    check(ok.labels[1].label == 200 && ok.labels[1].tc == 5 && ok.labels[1].bos && ok.labels[1].ttl == 63);
+    // Refusals: truncated before BoS, >8 labels without BoS
+    check(|encap|::decode_mpls(@pkt[..4]).status == |encap|::SHORT);
+    check(|encap|::decode_mpls(@pkt[..3]).status == |encap|::SHORT);
+    mutable nine_no_bos: [u8; 36];
+    check(|encap|::decode_mpls(@nine_no_bos[..]).status == |encap|::LIMIT);
+}
+
+machine test_gre_vxlan_geneve_tun()
+    satisfies TunnelTests::run
+{
+    // GRE with C + K + S (flags = 0xb000), proto = 0x0800, csum=0x1234, key=0xdeadbeef, seq=42
+    let gre_bytes: [u8; 16] = [
+        0xb0, 0x00, 0x08, 0x00, 0x12, 0x34, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x2a
+    ];
+    let gre: |encap|::GreHeader = |encap|::decode_gre(@gre_bytes[..]);
+    check(gre.status == |encap|::OK && gre.has_checksum && gre.has_key && gre.has_sequence);
+    check(gre.protocol_type == 0x0800 && gre.checksum == 0x1234 && gre.key == 0xdeadbeef && gre.sequence == 42 && gre.header_length == 16);
+    check(|encap|::decode_gre(@gre_bytes[..12]).status == |encap|::SHORT);
+    let bad_gre: [u8; 4] = [0x00, 0x01, 0x08, 0x00]; // version=1
+    check(|encap|::decode_gre(@bad_gre[..]).status == |encap|::INVALID);
+
+    // VXLAN valid VNI=0x010203 (66051)
+    let vxlan_bytes: [u8; 8] = [0x08, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x00];
+    let vx: |encap|::VxlanHeader = |encap|::decode_vxlan(@vxlan_bytes[..]);
+    check(vx.status == |encap|::OK && vx.vni_valid && vx.vni == 66051 && vx.header_length == 8);
+    let bad_vx: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x00];
+    check(|encap|::decode_vxlan(@bad_vx[..]).status == |encap|::INVALID);
+    check(|encap|::decode_vxlan(@vxlan_bytes[..7]).status == |encap|::SHORT);
+
+    // Geneve with 1 option (8 bytes = 2 words): class=0x0102, type=0x81 (critical), len=1 word (4 bytes)
+    let gen_bytes: [u8; 16] = [
+        0x02, 0x40, 0x65, 0x58, 0x00, 0x12, 0x34, 0x00, 0x01, 0x02, 0x81, 0x01, 0xaa, 0xbb, 0xcc, 0xdd
+    ];
+    let gen: |encap|::GeneveHeader = |encap|::decode_geneve(@gen_bytes[..]);
+    check(gen.status == |encap|::OK && gen.version == 0 && !gen.oam && gen.critical);
+    check(gen.protocol_type == 0x6558 && gen.vni == 0x1234 && gen.option_bytes == 8 && gen.header_length == 16);
+    check(gen.option_count == 1 && gen.options[0].option_class == 0x0102 && gen.options[0].critical && gen.options[0].data_length == 4);
+    check(|encap|::decode_geneve(@gen_bytes[..12]).status == |encap|::SHORT);
+    let bad_gen_ver: [u8; 8] = [0x40, 0x00, 0x65, 0x58, 0, 0, 0, 0];
+    check(|encap|::decode_geneve(@bad_gen_ver[..]).status == |encap|::INVALID);
+
+    // Raw TUN IPv4 + tun_pi IPv6
+    mutable raw_v4: [u8; 20];
+    raw_v4[0] = 0x45;
+    let tr: |encap|::TunHeader = |encap|::decode_tun_raw(@raw_v4[..]);
+    check(tr.status == |encap|::OK && !tr.has_pi && tr.ether_type == 0x0800 && tr.header_length == 0);
+    mutable pi_v6: [u8; 44];
+    pi_v6[2] = 0x86;
+    pi_v6[3] = 0xdd;
+    let tp: |encap|::TunHeader = |encap|::decode_tun_pi(@pi_v6[..]);
+    check(tp.status == |encap|::OK && tp.has_pi && tp.ether_type == 0x86dd && tp.header_length == 4);
+    check(|encap|::decode_tun_pi(@pi_v6[..20]).status == |encap|::SHORT);
+}
+
+machine test_wireguard_and_ipsec()
+    satisfies TunnelTests::run
+{
+    // WireGuard Type 1 (148 B), Type 2 (92 B), Type 3 (64 B), Type 4 (48 B)
+    mutable wg1: [u8; 148];
+    wg1[0] = 1;
+    wg1[4] = 0x78;
+    wg1[5] = 0x56;
+    wg1[6] = 0x34;
+    wg1[7] = 0x12;
+    let r1: |vpn|::WireGuardHeader = |vpn|::decode_wireguard(@wg1[..]);
+    check(r1.status == |vpn|::OK && r1.msg_type == |vpn|::WG_INITIATION && r1.sender_index == 0x12345678);
+    check(|vpn|::decode_wireguard(@wg1[..100]).status == |vpn|::SHORT);
+    wg1[1] = 1;
+    check(|vpn|::decode_wireguard(@wg1[..]).status == |vpn|::INVALID);
+
+    mutable wg4: [u8; 48];
+    wg4[0] = 4;
+    wg4[4] = 0x0a;
+    wg4[8] = 0x07;
+    let r4: |vpn|::WireGuardHeader = |vpn|::decode_wireguard(@wg4[..]);
+    check(r4.status == |vpn|::OK && r4.msg_type == |vpn|::WG_TRANSPORT && r4.receiver_index == 10 && r4.counter == 7 && r4.encrypted_length == 32);
+
+    // IPsec ESP + AH
+    let esp_bytes: [u8; 24] = [
+        0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x00, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ];
+    let esp: |vpn|::EspHeader = |vpn|::decode_esp(@esp_bytes[..]);
+    check(esp.status == |vpn|::OK && esp.spi == 0x11223344 && esp.sequence == 9 && esp.payload_length == 16);
+    check(|vpn|::decode_esp(@esp_bytes[..7]).status == |vpn|::SHORT);
+
+    // AH: next=6 (TCP), payload_len=4 => (4+2)*4 = 24 bytes (12 B ICV), spi=0xaabbccdd, seq=5
+    let ah_bytes: [u8; 24] = [
+        6, 4, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+    ];
+    let ah: |vpn|::AhHeader = |vpn|::decode_ah(@ah_bytes[..]);
+    check(ah.status == |vpn|::OK && ah.next_header == 6 && ah.header_length == 24 && ah.spi == 0xaabbccdd && ah.sequence == 5 && ah.icv_length == 12);
+    check(|vpn|::decode_ah(@ah_bytes[..20]).status == |vpn|::SHORT);
+
+    // IKEv2 over UDP 4500 with 4-byte zero non-ESP marker + 1 SA payload (type 33, len 8)
+    let ike_bytes: [u8; 40] = [
+        0, 0, 0, 0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 33, 0x20, 34, 0x08, 0, 0, 0, 0, 0, 0, 0, 36, 0, 0, 0, 8, 0xaa, 0xbb,
+        0xcc, 0xdd
+    ];
+    let ike: |vpn|::Ikev2Header = |vpn|::decode_ikev2(@ike_bytes[..], true);
+    check(ike.status == |vpn|::OK && ike.has_non_esp_marker && ike.major_version == 2 && ike.exchange_type == 34);
+    check(ike.initiator_spi == 0x0102030405060708 && ike.declared_length == 36 && ike.payload_count == 1 && ike.payloads[0].payload_type == 33);
+    check(|vpn|::decode_ikev2(@ike_bytes[..36], true).status == |vpn|::SHORT);
+}
+
+machine test_dhcpv6_lldp_bgp_radiotap()
+    satisfies TunnelTests::run
+{
+    // DHCPv6 Solicit (type 1, xid=0x112233) with Client ID (1), Elapsed Time (8 = 100), DNS Servers (23)
+    let d6: [u8; 24] = [
+        1, 0x11, 0x22, 0x33, 0, 1, 0, 4, 0, 3, 0, 1, 0, 8, 0, 2, 0, 100, 0, 23, 0, 2, 0x20, 0x01
+    ];
+    let dh: |infra|::Dhcpv6Header = |infra|::decode_dhcpv6(@d6[..]);
+    check(dh.status == |infra|::OK && dh.msg_type == 1 && dh.transaction_id == 0x112233);
+    check(dh.option_count == 3 && dh.has_client_id && dh.has_elapsed_time && dh.elapsed_time == 100 && dh.has_dns_servers);
+    check(|infra|::decode_dhcpv6(@d6[..23]).status == |infra|::INVALID);
+
+    // LLDP: Chassis ID (type 1, len 7, subtype 4 + 6B MAC), Port ID (type 2, len 5, subtype 5 + "eth0"),
+    // TTL (type 3, len 2, 120), System Name (type 5, len 4, "core"), End (0, 0)
+    let lldp_bytes: [u8; 28] = [
+        0x02, 0x07, 4, 0x02, 0, 0, 0, 0, 1, 0x04, 0x05, 5, 101, 116, 104, 48, 0x06, 0x02, 0, 120, 0x0a, 0x04, 99, 111, 114, 101, 0x00, 0x00
+    ];
+    let lldp: |infra|::LldpPacket = |infra|::decode_lldp(@lldp_bytes[..]);
+    check(lldp.status == |infra|::OK && lldp.has_chassis_id && lldp.chassis_id_subtype == 4 && lldp.chassis_id.length == 6);
+    check(lldp.has_port_id && lldp.port_id_subtype == 5 && lldp.port_id.length == 4);
+    check(lldp.has_ttl && lldp.ttl == 120 && lldp.system_name.length == 4 && lldp.tlv_count == 5);
+    check(|infra|::decode_lldp(@lldp_bytes[..10]).status == |infra|::SHORT);
+
+    // BGP-4 OPEN (29 bytes, AS 65001, hold 180, ID 192.0.2.1) + KEEPALIVE (19 bytes)
+    let bgp_open: [u8; 29] = [
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 29, 1, 4, 0xfd, 0xe9, 0, 180, 192, 0, 2, 1, 0
+    ];
+    let bo: |infra|::BgpMessage = |infra|::decode_bgp(@bgp_open[..]);
+    check(bo.status == |infra|::OK && bo.msg_type == |infra|::BGP_OPEN && bo.version == 4 && bo.my_as == 65001 && bo.hold_time == 180 && bo.bgp_id == 0xc0000201);
+    let bgp_ka: [u8; 19] = [
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 19, 4
+    ];
+    let bk: |infra|::BgpMessage = |infra|::decode_bgp(@bgp_ka[..]);
+    check(bk.status == |infra|::OK && bk.msg_type == |infra|::BGP_KEEPALIVE && bk.length == 19);
+    check(|infra|::decode_bgp(@bgp_open[..20]).status == |infra|::SHORT);
+
+    // Radiotap (18 bytes: present = Rate(4)|Channel(8)|dBmSignal(32) = 0x2c) + 24-byte 802.11 Beacon (type=0, subtype=8)
+    let rt_bytes: [u8; 42] = [
+        // Radiotap header (18 bytes): ver=0, pad=0, len=18 LE, present=0x0000002c LE
+        0,
+        0,
+        18,
+        0,
+        0x2c,
+        0,
+        0,
+        0,
+        // Rate = 12 (6 Mbps), 1 pad byte for 2-byte aligned Channel (2437 MHz = 0x0985 LE, flags = 0x00a0 LE), dBm = -45 (0xd3), 3 pad bytes
+        12,
+        0,
+        0x85,
+        0x09,
+        0xa0,
+        0x00,
+        0xd3,
+        0,
+        0,
+        0,
+        // 802.11 MAC: FC = 0x80 0x00 (Mgmt Beacon), duration=0, addr1=ff:ff:ff:ff:ff:ff, addr2=02:00:00:00:00:01, addr3=02:00:00:00:00:01, seq=0
+        0x80,
+        0x00,
+        0x00,
+        0x00,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0x02,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x02,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x00
+    ];
+    let rt: |infra|::RadiotapFrame = |infra|::decode_radiotap(@rt_bytes[..]);
+    check(rt.status == |infra|::OK && rt.rt_length == 18 && rt.has_rate && rt.rate_500kbps == 12);
+    check(rt.has_channel && rt.channel_freq_mhz == 2437 && rt.channel_flags == 0x00a0);
+    check(rt.has_dbm_signal && rt.dbm_signal == -45i8);
+    check(rt.has_wlan && rt.wlan_type == 0 && rt.wlan_subtype == 8 && rt.has_addr1 && rt.has_addr2 && rt.has_addr3);
+    check(|infra|::decode_radiotap(@rt_bytes[..10]).status == |infra|::SHORT);
+}

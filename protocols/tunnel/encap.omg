@@ -1,0 +1,522 @@
+// Pure, verified L2-L3 encapsulation and tunneling wire codecs:
+//   - MPLS label stack (RFC 3032)
+//   - GRE (RFC 2784 / RFC 2890)
+//   - VXLAN (RFC 7348)
+//   - Geneve (RFC 8926)
+//   - Linux raw TUN & tun_pi framing
+// Zero host I/O (reaches none). Every decoded span is proved within input bounds.
+use {network_internet}/bytes.omg as be;
+
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+public const LIMIT: u8 = 4;
+
+public const MAX_MPLS_LABELS: u64 = 8;
+public const MAX_GENEVE_OPTIONS: u64 = 16;
+
+public data MplsLabel [copy] {
+    # 1 label: u32;
+    # 2 tc: u8;
+    # 3 bos: bool8;
+    # 4 ttl: u8;
+}
+
+public data MplsHeader {
+    # 1 status: u8;
+    # 2 label_count: u64;
+    # 3 labels: [MplsLabel; 8];
+    # 4 header_length: u64;
+    # 5 inner_ip_version: u8; // 4, 6, or 0
+}
+
+public data GreHeader [copy] {
+    # 1 status: u8;
+    # 2 has_checksum: bool8;
+    # 3 has_key: bool8;
+    # 4 has_sequence: bool8;
+    # 5 version: u8;
+    # 6 protocol_type: u16;
+    # 7 checksum: u16;
+    # 8 key: u32;
+    # 9 sequence: u32;
+    # 10 header_length: u64;
+}
+
+public data VxlanHeader [copy] {
+    # 1 status: u8;
+    # 2 flags: u8;
+    # 3 vni_valid: bool8;
+    # 4 vni: u32;
+    # 5 header_length: u64;
+}
+
+public data GeneveOption [copy] {
+    # 1 option_class: u16;
+    # 2 option_type: u8;
+    # 3 critical: bool8;
+    # 4 data_offset: u64;
+    # 5 data_length: u64;
+}
+
+public data GeneveHeader {
+    # 1 status: u8;
+    # 2 version: u8;
+    # 3 oam: bool8;
+    # 4 critical: bool8;
+    # 5 protocol_type: u16;
+    # 6 vni: u32;
+    # 7 option_bytes: u64;
+    # 8 header_length: u64;
+    # 9 option_count: u64;
+    # 10 options: [GeneveOption; 16];
+}
+
+public data TunHeader [copy] {
+    # 1 status: u8;
+    # 2 has_pi: bool8;
+    # 3 pi_flags: u16;
+    # 4 ether_type: u16; // 0x0800 or 0x86dd
+    # 5 header_length: u64;
+}
+
+// Decode RFC 3032 MPLS label stack (1..8 labels ending at BoS=1).
+public machine decode_mpls(
+    bytes: @[u8]
+) -> MplsHeader
+    ensures result.status != OK
+        || (result.header_length >= 4 && result.header_length <= bytes.length && result.label_count >= 1 && result.label_count <= MAX_MPLS_LABELS)
+    reaches none
+{
+    mutable out: MplsHeader;
+    let status: u8 = walk_labels(bytes, 0, @mutable out, 0);
+    out.status = status;
+    move out
+
+    machine walk_labels(
+        bytes: @[u8],
+        pos: u64,
+        out: @mutable MplsHeader,
+        label_index: u64
+    ) -> u8
+        requires label_index <= MAX_MPLS_LABELS && pos <= bytes.length
+        ensures result != OK || (out.header_length >= 4 && out.header_length <= bytes.length && out.label_count >= 1 && out.label_count <= MAX_MPLS_LABELS)
+        terminates by MAX_MPLS_LABELS -| label_index
+    {
+        transition {
+            label_index >= MAX_MPLS_LABELS -> LIMIT,
+            bytes.length - pos < 4 -> SHORT,
+            _ -> read_label(bytes, pos, out, label_index)
+        }
+    }
+
+    machine read_label(
+        bytes: @[u8],
+        pos: u64,
+        out: @mutable MplsHeader,
+        label_index: u64
+    ) -> u8
+        requires label_index < MAX_MPLS_LABELS && pos <= bytes.length && bytes.length - pos >= 4
+        ensures result != OK || (out.header_length >= 4 && out.header_length <= bytes.length && out.label_count >= 1 && out.label_count <= MAX_MPLS_LABELS)
+        terminates by MAX_MPLS_LABELS -| label_index
+    {
+        let word: u32 = |be|::dword(bytes, pos);
+        let lbl: u32 = (word >> 12u32) & 0x000fffffu32;
+        let tc: u8 = ((word >> 9u32) & 7u32) as u8;
+        let bos: bool8 = ((word >> 8u32) & 1u32) == 1u32;
+        let ttl: u8 = (word & 255u32) as u8;
+        out.labels[label_index] = MplsLabel { label: lbl, tc: tc, bos: bos, ttl: ttl };
+        let next_pos: u64 = pos + 4;
+        let next_count: u64 = label_index + 1;
+        transition bos {
+            true -> finish_mpls(bytes, next_pos, next_count, out),
+            false -> walk_labels(bytes, next_pos, out, next_count)
+        }
+    }
+
+    machine finish_mpls(
+        bytes: @[u8],
+        header_len: u64,
+        count: u64,
+        out: @mutable MplsHeader
+    ) -> u8
+        requires header_len >= 4 && header_len <= bytes.length && count >= 1 && count <= MAX_MPLS_LABELS
+        ensures result == OK && out.header_length >= 4 && out.header_length <= bytes.length && out.label_count >= 1 && out.label_count <= MAX_MPLS_LABELS
+    {
+        out.label_count = count;
+        out.header_length = header_len;
+        let ver: u8 = match header_len < bytes.length {
+            true -> bytes[header_len] >> 4u8,
+            false -> 0u8
+        };
+        out.inner_ip_version = match ver == 4u8 || ver == 6u8 {
+            true -> ver,
+            false -> 0u8
+        };
+        OK
+    }
+}
+
+// Decode RFC 2784 / RFC 2890 GRE header (version 0, optional checksum, key, sequence).
+public machine decode_gre(
+    bytes: @[u8]
+) -> GreHeader
+    ensures result.status != OK || (result.header_length >= 4 && result.header_length <= bytes.length)
+    reaches none
+{
+    transition bytes.length < 4 {
+        true -> GreHeader { status: SHORT, .. },
+        false -> parse_gre(bytes)
+    }
+
+    machine parse_gre(
+        bytes: @[u8]
+    ) -> GreHeader
+        requires bytes.length >= 4
+        ensures result.status != OK || (result.header_length >= 4 && result.header_length <= bytes.length)
+    {
+        let flags_ver: u16 = |be|::word(bytes, 0);
+        let proto: u16 = |be|::word(bytes, 2);
+        let has_c: bool8 = (flags_ver & 0x8000u16) != 0u16;
+        let has_r: bool8 = (flags_ver & 0x4000u16) != 0u16;
+        let has_k: bool8 = (flags_ver & 0x2000u16) != 0u16;
+        let has_s: bool8 = (flags_ver & 0x1000u16) != 0u16;
+        let version: u8 = (flags_ver & 7u16) as u8;
+        let c_bytes: u64 = match has_c {
+            true -> 4,
+            false -> 0
+        };
+        let k_bytes: u64 = match has_k {
+            true -> 4,
+            false -> 0
+        };
+        let s_bytes: u64 = match has_s {
+            true -> 4,
+            false -> 0
+        };
+        let hlen: u64 = 4 + c_bytes + k_bytes + s_bytes;
+        transition {
+            version != 0u8 || has_r -> GreHeader { status: INVALID, version: version, protocol_type: proto, .. },
+            hlen > bytes.length -> GreHeader {
+                    status: SHORT,
+                    version: version,
+                    protocol_type: proto,
+                    header_length: hlen,
+                    ..
+                },
+            _ -> read_gre_opts(bytes, has_c, has_k, has_s, version, proto, c_bytes, k_bytes, hlen)
+        }
+    }
+
+    machine read_gre_opts(
+        bytes: @[u8],
+        has_c: bool8,
+        has_k: bool8,
+        has_s: bool8,
+        version: u8,
+        proto: u16,
+        c_bytes: u64,
+        k_bytes: u64,
+        hlen: u64
+    ) -> GreHeader
+        requires c_bytes <= 4 && k_bytes <= 4 && hlen >= 4 && hlen <= bytes.length
+        requires (!has_c || hlen >= 8) && (!has_k || 4 + c_bytes + 4 <= hlen) && (!has_s || 4 + c_bytes + k_bytes + 4 <= hlen)
+        ensures result.status == OK && result.header_length >= 4 && result.header_length <= bytes.length
+    {
+        let checksum: u16 = match has_c {
+            true -> |be|::word(bytes, 4),
+            false -> 0u16
+        };
+        let key_off: u64 = 4 + c_bytes;
+        let key: u32 = match has_k {
+            true -> |be|::dword(bytes, key_off),
+            false -> 0u32
+        };
+        let seq_off: u64 = key_off + k_bytes;
+        let seq: u32 = match has_s {
+            true -> |be|::dword(bytes, seq_off),
+            false -> 0u32
+        };
+        GreHeader {
+            status: OK,
+            has_checksum: has_c,
+            has_key: has_k,
+            has_sequence: has_s,
+            version: version,
+            protocol_type: proto,
+            checksum: checksum,
+            key: key,
+            sequence: seq,
+            header_length: hlen
+        }
+    }
+}
+
+// Decode RFC 7348 VXLAN 8-byte header (UDP 4789).
+public machine decode_vxlan(
+    bytes: @[u8]
+) -> VxlanHeader
+    ensures result.status != OK || (result.header_length == 8 && result.header_length <= bytes.length)
+    reaches none
+{
+    transition bytes.length < 8 {
+        true -> VxlanHeader { status: SHORT, .. },
+        false -> parse_vxlan(bytes)
+    }
+
+    machine parse_vxlan(
+        bytes: @[u8]
+    ) -> VxlanHeader
+        requires bytes.length >= 8
+        ensures result.status != OK || (result.header_length == 8 && result.header_length <= bytes.length)
+    {
+        let flags: u8 = bytes[0];
+        let vni_valid: bool8 = (flags & 0x08u8) != 0u8;
+        let vni: u32 = ((bytes[4] as u32) << 16u32) | ((bytes[5] as u32) << 8u32) | (bytes[6] as u32);
+        transition !vni_valid {
+            true -> VxlanHeader { status: INVALID, flags: flags, .. },
+            false -> VxlanHeader {
+                    status: OK,
+                    flags: flags,
+                    vni_valid: true,
+                    vni: vni,
+                    header_length: 8
+                }
+        }
+    }
+}
+
+// Decode RFC 8926 Geneve header + bounded TLV options (UDP 6081).
+public machine decode_geneve(
+    bytes: @[u8]
+) -> GeneveHeader
+    ensures result.status != OK || (result.header_length >= 8 && result.header_length <= bytes.length && result.option_count <= MAX_GENEVE_OPTIONS)
+    reaches none
+{
+    transition bytes.length < 8 {
+        true -> GeneveHeader { status: SHORT, .. },
+        false -> run_geneve(bytes)
+    }
+
+    machine run_geneve(
+        bytes: @[u8]
+    ) -> GeneveHeader
+        requires bytes.length >= 8
+        ensures result.status != OK || (result.header_length >= 8 && result.header_length <= bytes.length && result.option_count <= MAX_GENEVE_OPTIONS)
+    {
+        mutable out: GeneveHeader;
+        let status: u8 = parse_geneve(bytes, @mutable out);
+        out.status = status;
+        move out
+    }
+
+    machine parse_geneve(
+        bytes: @[u8],
+        out: @mutable GeneveHeader
+    ) -> u8
+        requires bytes.length >= 8
+        ensures result != OK || (out.header_length >= 8 && out.header_length <= bytes.length && out.option_count <= MAX_GENEVE_OPTIONS)
+    {
+        let b0: u8 = bytes[0];
+        let ver: u8 = b0 >> 6u8;
+        let opt_len_words: u64 = (b0 & 0x3fu8) as u64;
+        let opt_bytes: u64 = opt_len_words * 4;
+        let hlen: u64 = 8 + opt_bytes;
+        let b1: u8 = bytes[1];
+        let oam: bool8 = (b1 & 0x80u8) != 0u8;
+        let crit: bool8 = (b1 & 0x40u8) != 0u8;
+        let proto: u16 = |be|::word(bytes, 2);
+        let vni: u32 = ((bytes[4] as u32) << 16u32) | ((bytes[5] as u32) << 8u32) | (bytes[6] as u32);
+        out.version = ver;
+        out.oam = oam;
+        out.critical = crit;
+        out.protocol_type = proto;
+        out.vni = vni;
+        out.option_bytes = opt_bytes;
+        out.header_length = hlen;
+        transition {
+            ver != 0u8 -> INVALID,
+            hlen > bytes.length -> SHORT,
+            _ -> walk_options(bytes, 8, hlen, out, 0)
+        }
+    }
+
+    machine walk_options(
+        bytes: @[u8],
+        pos: u64,
+        limit: u64,
+        out: @mutable GeneveHeader,
+        opt_index: u64
+    ) -> u8
+        requires limit >= 8 && limit <= bytes.length && pos <= limit && opt_index <= MAX_GENEVE_OPTIONS && out.header_length == limit
+        ensures result != OK || (out.header_length >= 8 && out.header_length <= bytes.length && out.option_count <= MAX_GENEVE_OPTIONS)
+        terminates by limit - pos
+    {
+        transition {
+            pos == limit -> finish_geneve(out, opt_index),
+            limit - pos < 4 -> INVALID,
+            opt_index >= MAX_GENEVE_OPTIONS -> LIMIT,
+            _ -> read_option(bytes, pos, limit, out, opt_index)
+        }
+    }
+
+    machine finish_geneve(
+        out: @mutable GeneveHeader,
+        opt_index: u64
+    ) -> u8
+        requires opt_index <= MAX_GENEVE_OPTIONS
+        ensures result == OK && out.option_count <= MAX_GENEVE_OPTIONS
+    {
+        out.option_count = opt_index;
+        OK
+    }
+
+    machine read_option(
+        bytes: @[u8],
+        pos: u64,
+        limit: u64,
+        out: @mutable GeneveHeader,
+        opt_index: u64
+    ) -> u8
+        requires limit >= 8 && limit <= bytes.length && pos <= limit && limit - pos >= 4 && opt_index < MAX_GENEVE_OPTIONS && out.header_length == limit
+        ensures result != OK || (out.header_length >= 8 && out.header_length <= bytes.length && out.option_count <= MAX_GENEVE_OPTIONS)
+        terminates by limit - pos
+    {
+        let cls: u16 = |be|::word(bytes, pos);
+        let otype: u8 = bytes[pos + 2];
+        let crit: bool8 = (otype & 0x80u8) != 0u8;
+        let data_words: u64 = (bytes[pos + 3] & 0x1fu8) as u64;
+        let data_len: u64 = data_words * 4;
+        let total: u64 = 4 + data_len;
+        transition total > limit - pos {
+            true -> INVALID,
+            false -> store_option(bytes, pos, limit, out, opt_index, cls, otype, crit, data_len, total)
+        }
+    }
+
+    machine store_option(
+        bytes: @[u8],
+        pos: u64,
+        limit: u64,
+        out: @mutable GeneveHeader,
+        opt_index: u64,
+        cls: u16,
+        otype: u8,
+        crit: bool8,
+        data_len: u64,
+        total: u64
+    ) -> u8
+        requires limit >= 8
+            && limit <= bytes.length
+            && pos <= limit
+            && limit - pos >= 4
+            && total >= 4
+            && total <= limit - pos
+            && opt_index < MAX_GENEVE_OPTIONS
+            && out.header_length == limit
+        ensures result != OK || (out.header_length >= 8 && out.header_length <= bytes.length && out.option_count <= MAX_GENEVE_OPTIONS)
+        terminates by limit - pos
+    {
+        out.options[opt_index] = GeneveOption {
+            option_class: cls,
+            option_type: otype,
+            critical: crit,
+            data_offset: pos + 4,
+            data_length: data_len
+        };
+        walk_options(bytes, pos + total, limit, out, opt_index + 1)
+    }
+}
+
+// Decode raw TUN packet (no PI header) by inspecting the IP version nibble.
+public machine decode_tun_raw(
+    bytes: @[u8]
+) -> TunHeader
+    ensures result.status != OK || (result.header_length == 0 && bytes.length >= 20)
+    reaches none
+{
+    transition bytes.length == 0 {
+        true -> TunHeader { status: SHORT, .. },
+        false -> check_ip(bytes)
+    }
+
+    machine check_ip(
+        bytes: @[u8]
+    ) -> TunHeader
+        requires bytes.length >= 1
+        ensures result.status != OK || (result.header_length == 0 && bytes.length >= 20)
+    {
+        let ver: u8 = bytes[0] >> 4u8;
+        transition {
+            ver == 4u8 && bytes.length >= 20 -> TunHeader {
+                    status: OK,
+                    has_pi: false,
+                    ether_type: 0x0800u16,
+                    header_length: 0,
+                    ..
+                },
+            ver == 6u8 && bytes.length >= 40 -> TunHeader {
+                    status: OK,
+                    has_pi: false,
+                    ether_type: 0x86ddu16,
+                    header_length: 0,
+                    ..
+                },
+            ver == 4u8 || ver == 6u8 -> TunHeader { status: SHORT, .. },
+            _ -> TunHeader { status: INVALID, .. }
+        }
+    }
+}
+
+// Decode Linux TUN packet with 4-byte struct tun_pi prefix (flags u16 + proto u16 BE).
+public machine decode_tun_pi(
+    bytes: @[u8]
+) -> TunHeader
+    ensures result.status != OK || (result.header_length == 4 && result.header_length <= bytes.length)
+    reaches none
+{
+    transition bytes.length < 4 {
+        true -> TunHeader { status: SHORT, .. },
+        false -> parse_pi(bytes)
+    }
+
+    machine parse_pi(
+        bytes: @[u8]
+    ) -> TunHeader
+        requires bytes.length >= 4
+        ensures result.status != OK || (result.header_length == 4 && result.header_length <= bytes.length)
+    {
+        let flags: u16 = |be|::word(bytes, 0);
+        let proto: u16 = |be|::word(bytes, 2);
+        transition {
+            proto == 0x0800u16 && bytes.length >= 24 -> TunHeader {
+                    status: OK,
+                    has_pi: true,
+                    pi_flags: flags,
+                    ether_type: proto,
+                    header_length: 4
+                },
+            proto == 0x86ddu16 && bytes.length >= 44 -> TunHeader {
+                    status: OK,
+                    has_pi: true,
+                    pi_flags: flags,
+                    ether_type: proto,
+                    header_length: 4
+                },
+            proto == 0x0800u16 || proto == 0x86ddu16 -> TunHeader {
+                    status: SHORT,
+                    has_pi: true,
+                    pi_flags: flags,
+                    ether_type: proto,
+                    header_length: 4
+                },
+            _ -> TunHeader {
+                    status: INVALID,
+                    has_pi: true,
+                    pi_flags: flags,
+                    ether_type: proto,
+                    ..
+                }
+        }
+    }
+}

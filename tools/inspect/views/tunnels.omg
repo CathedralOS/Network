@@ -1,0 +1,1100 @@
+// Pure streaming L2-L3 tunneling, VPN, control-plane, and wireless dissector
+// (`inspect FILE --tunnels`).
+// Dissects 802.1ad QinQ, MPLS, GRE, VXLAN, Geneve (with recursive inner header
+// decapsulation), WireGuard, IPsec ESP/AH/IKEv2, DHCPv6, LLDP, BGP-4, raw TUN,
+// and 802.11 Radiotap (DLT 127) in a single bounded OS-paged pass.
+use command/diagnostic.omg;
+use input.omg;
+use output.omg as out;
+use {network_ethernet}/wire.omg as eth;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg as rec;
+use {network_tunnel}/encap.omg as enc;
+use {network_tunnel}/infra.omg;
+use {network_tunnel}/vpn.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+const MAX_SCAN_STEPS: u64 = 16777216;
+
+data TunnelWork {
+    window: |input|::Window;
+    cursor: |input|::Cursor;
+    line: |out|::Line;
+    total_packets: u64;
+    events: u64;
+    qinq_count: u64;
+    mpls_count: u64;
+    gre_count: u64;
+    vxlan_count: u64;
+    geneve_count: u64;
+    wireguard_count: u64;
+    ipsec_count: u64;
+    dhcpv6_count: u64;
+    lldp_count: u64;
+    bgp_count: u64;
+    radiotap_count: u64;
+    tun_count: u64;
+}
+
+data ScanStep [copy] {
+    action: u8;
+    code: i32;
+    next_number: u64;
+    position: u64;
+}
+
+data InnerSummary [copy] {
+    present: bool8;
+    ether_type: u16;
+    ip_version: u8;
+    protocol: u8;
+    src_port: u16;
+    dst_port: u16;
+}
+
+public machine run(
+    path: @[u8]
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let code: i32 = match !|obs|::no_nul(path) {
+        true -> |diagnostic|::fail("inspect: invalid capture path", 3),
+        false -> blocks? allocate_and_scan(path as + |paths|::Path)
+    };
+    code
+
+    machine allocate_and_scan(
+        capture_path: @[u8] in |paths|::Path
+    ) -> i32
+        blocks?
+        reaches |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        let out_code: i32 = match |pages|::allocate_zeroed::<TunnelWork>(1) {
+            |pages|::ZeroedAllocation::Failed -> |diagnostic|::fail("inspect: unable to allocate tunnel workspace", 4),
+            |pages|::ZeroedAllocation::Ready { storage as work_storage } -> {
+                mutable work_pages: |pages|::PageBuffer<TunnelWork> = move work_storage;
+                let slots: @mutable [TunnelWork] = |pages|::as_mut_slice::<TunnelWork>(@mutable work_pages);
+                let run_code: i32 = match slots.length == 1 {
+                    true -> blocks? open_and_scan(@mutable slots[0], capture_path),
+                    false -> |diagnostic|::fail("inspect: tunnel allocation mismatch", 4)
+                };
+                |pages|::release_plain::<TunnelWork>(move work_pages);
+                run_code
+            }
+        };
+        out_code
+    }
+}
+
+machine open_and_scan(
+    work: @mutable TunnelWork,
+    capture_path: @[u8] in |paths|::Path
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let result: i32 = match blocks? |fs|::Filesystem::open(capture_path) {
+        |fs|::OpenResult::Ok { file } -> {
+            let scan_code: i32 = blocks? scan(work, file, 0, MAX_SCAN_STEPS);
+            let final_code: i32 = match scan_code {
+                0 -> {
+                    emit_summary(work);
+                    0
+                },
+                3 -> |diagnostic|::fail("inspect: unable to read capture file", 3),
+                4 -> |diagnostic|::fail("inspect: capture exceeded tunnel scan limit", 4),
+                _ -> |diagnostic|::fail("inspect: malformed capture file", 5)
+            };
+            let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+            match {
+                final_code != 0 -> final_code,
+                !(closed in |fs|::UnitResult::Ok) -> |diagnostic|::fail("inspect: failed to close capture file", 3),
+                _ -> 0
+            }
+        },
+        _ -> |diagnostic|::fail("inspect: unable to open capture file", 3)
+    };
+    result
+}
+
+machine scan(
+    work: @mutable TunnelWork,
+    file: |fs|::File,
+    packet_number: u64,
+    budget: u64
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by budget
+{
+    let base: u64 = work.window.base;
+    let used: u64 = work.window.used;
+    let record: |rec|::Record = match used <= |input|::CAPACITY {
+        true -> |input|::read(@mutable work.cursor, @work.window.bytes[..used], base),
+        false -> |rec|::Record { status: |rec|::Status::Invalid, .. }
+    };
+    let pos_after: u64 = |input|::position(@work.cursor);
+    let step: ScanStep = match budget == 0 {
+        true -> ScanStep { action: 0, code: 4, .. },
+        false ->
+            match record.status {
+                |rec|::Status::Packet -> {
+                    let next_number: u64 = packet_number +| 1;
+                    let start: u64 = record.offset -| base;
+                    let stop: u64 = start +| record.captured;
+                    let ok: bool8 = match {
+                        record.offset < base || stop < start || stop > used || stop > |input|::CAPACITY -> false,
+                        _ -> {
+                            inspect_frame(work, next_number, record.link_type, record.original, start, stop);
+                            true
+                        }
+                    };
+                    match ok {
+                        true -> ScanStep { action: 1, next_number: next_number, .. },
+                        false -> ScanStep { action: 0, code: 5, .. }
+                    }
+                },
+                |rec|::Status::Metadata -> ScanStep { action: 1, next_number: packet_number, .. },
+                |rec|::Status::End ->
+                    match work.window.eof {
+                        true -> ScanStep { action: 0, code: 0, .. },
+                        false -> ScanStep {
+                                action: 2,
+                                next_number: packet_number,
+                                position: pos_after,
+                                ..
+                            }
+                    },
+                |rec|::Status::Truncated ->
+                    match work.window.eof {
+                        true -> ScanStep { action: 0, code: 5, .. },
+                        false -> ScanStep {
+                                action: 2,
+                                next_number: packet_number,
+                                position: pos_after,
+                                ..
+                            }
+                    },
+                |rec|::Status::Limit -> ScanStep { action: 0, code: 4, .. },
+                _ -> ScanStep { action: 0, code: 5, .. }
+            }
+    };
+    transition {
+        budget == 0 -> 4,
+        step.action == 1 -> blocks? scan(work, file, step.next_number, budget - 1),
+        step.action == 2 -> blocks? refill_and_scan(work, file, step.next_number, step.position, budget - 1),
+        _ -> step.code
+    }
+
+    machine refill_and_scan(
+        work: @mutable TunnelWork,
+        file: |fs|::File,
+        packet_number: u64,
+        position: u64,
+        budget: u64
+    ) -> i32
+        blocks?
+        reaches |io|::StandardOutput + |files|::FilesystemContentRead
+        terminates by budget
+    {
+        let status: i32 = blocks? |input|::refill(@mutable work.window, file, position);
+        transition {
+            budget == 0 -> 4,
+            status == 0 -> blocks? scan(work, file, packet_number, budget - 1),
+            _ -> status
+        }
+    }
+}
+
+machine append_hex(
+    line: @mutable |out|::Line,
+    bytes: @[u8],
+    idx: u64
+)
+    terminates by bytes.length -| idx
+{
+    match idx < bytes.length {
+        true -> {
+            let b: u8 = bytes[idx];
+            mutable pair: [u8; 2];
+            pair[0] = |out|::hex_digit(b >> 4u8);
+            pair[1] = |out|::hex_digit(b & 15u8);
+            |out|::text(line, @pair[..]);
+        },
+        false -> {}
+    };
+    transition idx >= bytes.length {
+        true -> {},
+        false -> append_hex(line, bytes, idx + 1)
+    }
+}
+
+machine append_escaped(
+    line: @mutable |out|::Line,
+    bytes: @[u8],
+    idx: u64
+)
+    terminates by bytes.length -| idx
+{
+    match idx < bytes.length {
+        true -> {
+            let ch: u8 = bytes[idx];
+            match {
+                ch == 34u8 -> |out|::text(line, "\\\""),
+                ch == 92u8 -> |out|::text(line, "\\\\"),
+                ch >= 32u8 && ch < 127u8 -> {
+                    mutable one: [u8; 1] = [ch];
+                    |out|::text(line, @one[..]);
+                },
+                _ -> {
+                    mutable esc: [u8; 6] = [
+                        92u8,
+                        117u8,
+                        48u8,
+                        48u8,
+                        |out|::hex_digit(ch >> 4u8),
+                        |out|::hex_digit(ch & 15u8)
+                    ];
+                    |out|::text(line, @esc[..]);
+                }
+            };
+        },
+        false -> {}
+    };
+    transition idx >= bytes.length {
+        true -> {},
+        false -> append_escaped(line, bytes, idx + 1)
+    }
+}
+
+machine append_bool(
+    line: @mutable |out|::Line,
+    name: @[u8],
+    val: bool8
+) {
+    |out|::text(line, ",\"");
+    |out|::text(line, name);
+    |out|::text(line, "\":");
+    match val {
+        true -> |out|::text(line, "true"),
+        false -> |out|::text(line, "false")
+    };
+}
+
+// Summarize inner encapsulated Ethernet or IP packet (depth-1 decapsulation).
+machine summarize_inner(
+    payload: @[u8],
+    is_ethernet: bool8,
+    known_ether_type: u16
+) -> InnerSummary {
+    let et_and_off: InnerSummary = match is_ethernet {
+        true -> {
+            let ev: |eth|::View = |eth|::decode(payload);
+            match ev.status == |eth|::OK && ev.header_length <= payload.length {
+                true -> summarize_ip(@payload[ev.header_length..], ev.ether_type),
+                false -> InnerSummary { .. }
+            }
+        },
+        false -> summarize_ip(payload, known_ether_type)
+    };
+    et_and_off
+
+    machine summarize_ip(
+        ip_bytes: @[u8],
+        ether_type: u16
+    ) -> InnerSummary {
+        let link: u64 = match {
+            ether_type == 0x0800u16 -> 228,
+            ether_type == 0x86ddu16 -> 229,
+            ether_type == 0u16 && ip_bytes.length > 0 && (ip_bytes[0] >> 4u8) == 4u8 -> 228,
+            ether_type == 0u16 && ip_bytes.length > 0 && (ip_bytes[0] >> 4u8) == 6u8 -> 229,
+            _ -> 0
+        };
+        let eff_et: u16 = match {
+            ether_type != 0u16 -> ether_type,
+            link == 228 -> 0x0800u16,
+            link == 229 -> 0x86ddu16,
+            _ -> 0u16
+        };
+        let res: InnerSummary = match link == 0 {
+            true -> InnerSummary { .. },
+            false -> {
+                let rep: |packet|::Report = |packet|::inspect(ip_bytes, link, ip_bytes.length);
+                let tr: |packet|::Transport = rep.transport;
+                let ip_ver: u8 = match link == 228 {
+                    true -> 4u8,
+                    false -> 6u8
+                };
+                InnerSummary {
+                    present: true,
+                    ether_type: eff_et,
+                    ip_version: ip_ver,
+                    protocol: tr.protocol,
+                    src_port: tr.source.port,
+                    dst_port: tr.destination.port
+                }
+            }
+        };
+        res
+    }
+}
+
+machine append_inner_fields(
+    line: @mutable |out|::Line,
+    inner: InnerSummary
+) {
+    match inner.present {
+        false -> {},
+        true -> {
+            |out|::attribute(line, "inner_ether_type", inner.ether_type as u64);
+            |out|::attribute(line, "inner_ip_version", inner.ip_version as u64);
+            |out|::attribute(line, "inner_protocol", inner.protocol as u64);
+            match inner.protocol == 6u8 || inner.protocol == 17u8 {
+                true -> {
+                    |out|::attribute(line, "inner_src_port", inner.src_port as u64);
+                    |out|::attribute(line, "inner_dst_port", inner.dst_port as u64);
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine inspect_frame(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    link_type: u64,
+    original_len: u64,
+    frame_start: u64,
+    frame_stop: u64
+)
+    requires frame_start <= frame_stop && frame_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    work.total_packets = work.total_packets +| 1;
+    // DLT 127: 802.11 Radiotap
+    match link_type == 127 {
+        true -> {
+            let rt: |infra|::RadiotapFrame = |infra|::decode_radiotap(@work.window.bytes[frame_start..frame_stop]);
+            match rt.status == |infra|::OK {
+                true -> emit_radiotap(work, packet_number, rt),
+                false -> {}
+            };
+        },
+        false -> {
+            // Raw TUN (DLT 101, 228, 229)
+            match link_type == 101 || link_type == 228 || link_type == 229 {
+                true -> {
+                    let tun: |enc|::TunHeader = |enc|::decode_tun_raw(@work.window.bytes[frame_start..frame_stop]);
+                    match tun.status == |enc|::OK {
+                        true -> emit_tun(work, packet_number, link_type, tun),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            // Ethernet (DLT 1): check 802.1ad QinQ, LLDP (0x88cc), MPLS (0x8847 / 0x8848)
+            match link_type == 1 {
+                true -> {
+                    let ev: |eth|::View = |eth|::decode(@work.window.bytes[frame_start..frame_stop]);
+                    match ev.status == |eth|::OK && ev.header_length <= frame_stop - frame_start {
+                        true -> {
+                            match ev.tag_count == 2u8 {
+                                true -> emit_qinq(work, packet_number, ev),
+                                false -> {}
+                            };
+                            let pay_start: u64 = frame_start + ev.header_length;
+                            match {
+                                ev.ether_type == 0x88ccu16 -> {
+                                    let lldp: |infra|::LldpPacket = |infra|::decode_lldp(@work.window.bytes[pay_start..frame_stop]);
+                                    match lldp.status == |infra|::OK {
+                                        true -> emit_lldp(work, packet_number, pay_start, frame_stop, @lldp),
+                                        false -> {}
+                                    };
+                                },
+                                ev.ether_type == 0x8847u16 || ev.ether_type == 0x8848u16 -> {
+                                    let mpls: |enc|::MplsHeader = |enc|::decode_mpls(@work.window.bytes[pay_start..frame_stop]);
+                                    match mpls.status == |enc|::OK {
+                                        true -> emit_mpls(work, packet_number, pay_start, frame_stop, @mpls),
+                                        false -> {}
+                                    };
+                                },
+                                _ -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            // Inspect L3/L4 via analysis/packet for GRE (47), ESP (50), AH (51), VXLAN, Geneve, WireGuard, IKEv2, DHCPv6, BGP.
+            inspect_ip_and_l4(work, packet_number, link_type, original_len, frame_start, frame_stop);
+        }
+    };
+}
+
+machine inspect_ip_and_l4(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    link_type: u64,
+    original_len: u64,
+    frame_start: u64,
+    frame_stop: u64
+)
+    requires frame_start <= frame_stop && frame_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let frame_len: u64 = frame_stop - frame_start;
+    let rep: |packet|::Report = |packet|::inspect(@work.window.bytes[frame_start..frame_stop], link_type, original_len);
+    let tr: |packet|::Transport = rep.transport;
+    // Check IP protocols directly from outer IPv4/IPv6 header for GRE (47), ESP (50), AH (51).
+    let ip_proto: u8 = tr.protocol;
+    let l4_off: u64 = tr.offset;
+    let l4_cap: u64 = tr.captured;
+    let l4_hdr: u64 = tr.header;
+    let l4_end: u64 = l4_off +| l4_cap;
+    let valid_l4: bool8 = l4_off <= frame_len && l4_end <= frame_len && l4_off <= l4_end;
+
+    // For IPv4/IPv6 packets whose next protocol is GRE (47), ESP (50), or AH (51),
+    // analysis/packet stops at IP layer; compute IP payload offset from Ethernet/link + IP header.
+    let ip_pay_off: u64 = find_ip_payload_offset(@work.window.bytes[frame_start..frame_stop], link_type);
+    let ip_next: u8 = find_ip_next_proto(@work.window.bytes[frame_start..frame_stop], link_type);
+    match ip_pay_off > 0 && ip_pay_off < frame_len {
+        true -> {
+            let abs_off: u64 = frame_start + ip_pay_off;
+            match {
+                ip_next == 47u8 -> {
+                    let gre: |enc|::GreHeader = |enc|::decode_gre(@work.window.bytes[abs_off..frame_stop]);
+                    match gre.status == |enc|::OK {
+                        true -> emit_gre(work, packet_number, abs_off, frame_stop, gre),
+                        false -> {}
+                    };
+                },
+                ip_next == 50u8 -> {
+                    let esp: |vpn|::EspHeader = |vpn|::decode_esp(@work.window.bytes[abs_off..frame_stop]);
+                    match esp.status == |vpn|::OK {
+                        true -> emit_esp(work, packet_number, esp),
+                        false -> {}
+                    };
+                },
+                ip_next == 51u8 -> {
+                    let ah: |vpn|::AhHeader = |vpn|::decode_ah(@work.window.bytes[abs_off..frame_stop]);
+                    match ah.status == |vpn|::OK {
+                        true -> emit_ah(work, packet_number, ah),
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+
+    // UDP & TCP payload dissectors
+    let pay_rel: u64 = l4_off +| l4_hdr;
+    let has_pay: bool8 = valid_l4 && l4_cap >= l4_hdr && pay_rel < l4_end;
+    match has_pay {
+        false -> {},
+        true -> {
+            let abs_start: u64 = frame_start + pay_rel;
+            let abs_stop: u64 = frame_start + l4_end;
+            let sport: u16 = tr.source.port;
+            let dport: u16 = tr.destination.port;
+            match {
+                ip_proto == 17u8 && (sport == 4789u16 || dport == 4789u16) -> {
+                    let vx: |enc|::VxlanHeader = |enc|::decode_vxlan(@work.window.bytes[abs_start..abs_stop]);
+                    match vx.status == |enc|::OK {
+                        true -> emit_vxlan(work, packet_number, abs_start, abs_stop, vx),
+                        false -> {}
+                    };
+                },
+                ip_proto == 17u8 && (sport == 6081u16 || dport == 6081u16) -> {
+                    let gen: |enc|::GeneveHeader = |enc|::decode_geneve(@work.window.bytes[abs_start..abs_stop]);
+                    match gen.status == |enc|::OK {
+                        true -> emit_geneve(work, packet_number, abs_start, abs_stop, @gen),
+                        false -> {}
+                    };
+                },
+                ip_proto == 17u8 && (sport == 500u16 || dport == 500u16 || sport == 4500u16 || dport == 4500u16) -> {
+                    let nat_t: bool8 = sport == 4500u16 || dport == 4500u16;
+                    let ike: |vpn|::Ikev2Header = |vpn|::decode_ikev2(@work.window.bytes[abs_start..abs_stop], nat_t);
+                    match ike.status == |vpn|::OK {
+                        true -> emit_ikev2(work, packet_number, sport, dport, @ike),
+                        false -> {}
+                    };
+                },
+                ip_proto == 17u8 && (sport == 546u16 || dport == 546u16 || sport == 547u16 || dport == 547u16) -> {
+                    let d6: |infra|::Dhcpv6Header = |infra|::decode_dhcpv6(@work.window.bytes[abs_start..abs_stop]);
+                    match d6.status == |infra|::OK {
+                        true -> emit_dhcpv6(work, packet_number, sport, dport, @d6),
+                        false -> {}
+                    };
+                },
+                ip_proto == 17u8 && (sport == 51820u16 || dport == 51820u16) -> {
+                    let wg: |vpn|::WireGuardHeader = |vpn|::decode_wireguard(@work.window.bytes[abs_start..abs_stop]);
+                    match wg.status == |vpn|::OK {
+                        true -> emit_wireguard(work, packet_number, sport, dport, wg),
+                        false -> {}
+                    };
+                },
+                ip_proto == 6u8 && (sport == 179u16 || dport == 179u16) -> {
+                    let bgp: |infra|::BgpMessage = |infra|::decode_bgp(@work.window.bytes[abs_start..abs_stop]);
+                    match bgp.status == |infra|::OK {
+                        true -> emit_bgp(work, packet_number, sport, dport, bgp),
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            };
+        }
+    };
+}
+
+// Compute outer IP payload offset inside a frame (for IPv4/IPv6 protocols like GRE/ESP/AH).
+machine find_ip_payload_offset(
+    frame: @[u8],
+    link_type: u64
+) -> u64 {
+    let base: u64 = match {
+        link_type == 1 -> {
+            let ev: |eth|::View = |eth|::decode(frame);
+            match ev.status == |eth|::OK && (ev.ether_type == 0x0800u16 || ev.ether_type == 0x86ddu16) {
+                true -> ev.header_length,
+                false -> frame.length
+            }
+        },
+        link_type == 101 || link_type == 228 || link_type == 229 -> 0,
+        _ -> frame.length
+    };
+    let out: u64 = match base < frame.length {
+        false -> 0,
+        true -> {
+            let ver: u8 = frame[base] >> 4u8;
+            match {
+                ver == 4u8 && frame.length - base >= 20 -> {
+                    let ihl: u64 = ((frame[base] & 15u8) as u64) * 4;
+                    match ihl >= 20 && ihl <= frame.length - base {
+                        true -> base + ihl,
+                        false -> 0
+                    }
+                },
+                ver == 6u8 && frame.length - base >= 40 -> base + 40,
+                _ -> 0
+            }
+        }
+    };
+    out
+}
+
+machine find_ip_next_proto(
+    frame: @[u8],
+    link_type: u64
+) -> u8 {
+    let base: u64 = match {
+        link_type == 1 -> {
+            let ev: |eth|::View = |eth|::decode(frame);
+            match ev.status == |eth|::OK && (ev.ether_type == 0x0800u16 || ev.ether_type == 0x86ddu16) {
+                true -> ev.header_length,
+                false -> frame.length
+            }
+        },
+        link_type == 101 || link_type == 228 || link_type == 229 -> 0,
+        _ -> frame.length
+    };
+    let proto: u8 = match base < frame.length {
+        false -> 0u8,
+        true -> {
+            let ver: u8 = frame[base] >> 4u8;
+            match {
+                ver == 4u8 && frame.length - base >= 20 -> frame[base + 9],
+                ver == 6u8 && frame.length - base >= 40 -> frame[base + 6],
+                _ -> 0u8
+            }
+        }
+    };
+    proto
+}
+
+// --- JSONL emitters ---
+
+machine emit_qinq(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    ev: |eth|::View
+)
+    reaches |io|::StandardOutput
+{
+    work.events = work.events +| 1;
+    work.qinq_count = work.qinq_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"qinq\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "outer_tpid", ev.outer_tpid as u64);
+    |out|::attribute(@mutable work.line, "outer_vid", (ev.outer_tci & 0x0fffu16) as u64);
+    |out|::attribute(@mutable work.line, "inner_tpid", ev.inner_tpid as u64);
+    |out|::attribute(@mutable work.line, "inner_vid", (ev.inner_tci & 0x0fffu16) as u64);
+    |out|::attribute(@mutable work.line, "inner_ether_type", ev.ether_type as u64);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_tun(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    link_type: u64,
+    tun: |enc|::TunHeader
+)
+    reaches |io|::StandardOutput
+{
+    work.events = work.events +| 1;
+    work.tun_count = work.tun_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"tun\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "link_type", link_type);
+    |out|::attribute(@mutable work.line, "ether_type", tun.ether_type as u64);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_mpls(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    pay_start: u64,
+    frame_stop: u64,
+    mpls: @|enc|::MplsHeader
+)
+    requires pay_start <= frame_stop && frame_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let cnt: u64 = mpls.label_count;
+    let last_idx: u64 = match cnt > 0 && cnt <= 8 {
+        true -> cnt - 1,
+        false -> 0
+    };
+    let inner_start: u64 = pay_start +| mpls.header_length;
+    let inner: InnerSummary = match inner_start <= frame_stop {
+        true -> summarize_inner(@work.window.bytes[inner_start..frame_stop], false, 0u16),
+        false -> InnerSummary { .. }
+    };
+    work.events = work.events +| 1;
+    work.mpls_count = work.mpls_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"mpls\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "label_count", cnt);
+    |out|::attribute(@mutable work.line, "top_label", mpls.labels[0].label as u64);
+    |out|::attribute(@mutable work.line, "top_tc", mpls.labels[0].tc as u64);
+    |out|::attribute(@mutable work.line, "top_ttl", mpls.labels[0].ttl as u64);
+    |out|::attribute(@mutable work.line, "bottom_label", mpls.labels[last_idx].label as u64);
+    |out|::attribute(@mutable work.line, "bottom_ttl", mpls.labels[last_idx].ttl as u64);
+    append_inner_fields(@mutable work.line, inner);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_gre(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    abs_off: u64,
+    frame_stop: u64,
+    gre: |enc|::GreHeader
+)
+    requires abs_off <= frame_stop && frame_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let inner_start: u64 = abs_off +| gre.header_length;
+    let inner: InnerSummary = match inner_start <= frame_stop {
+        true -> summarize_inner(@work.window.bytes[inner_start..frame_stop], gre.protocol_type == 0x6558u16, gre.protocol_type),
+        false -> InnerSummary { .. }
+    };
+    work.events = work.events +| 1;
+    work.gre_count = work.gre_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"gre\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "protocol_type", gre.protocol_type as u64);
+    |out|::attribute(@mutable work.line, "header_length", gre.header_length);
+    append_bool(@mutable work.line, "has_checksum", gre.has_checksum);
+    append_bool(@mutable work.line, "has_key", gre.has_key);
+    match gre.has_key {
+        true -> |out|::attribute(@mutable work.line, "key", gre.key as u64),
+        false -> {}
+    };
+    append_bool(@mutable work.line, "has_sequence", gre.has_sequence);
+    match gre.has_sequence {
+        true -> |out|::attribute(@mutable work.line, "sequence", gre.sequence as u64),
+        false -> {}
+    };
+    append_inner_fields(@mutable work.line, inner);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_vxlan(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    abs_start: u64,
+    abs_stop: u64,
+    vx: |enc|::VxlanHeader
+)
+    requires abs_start <= abs_stop && abs_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let inner_start: u64 = abs_start +| vx.header_length;
+    let inner: InnerSummary = match inner_start <= abs_stop {
+        true -> summarize_inner(@work.window.bytes[inner_start..abs_stop], true, 0u16),
+        false -> InnerSummary { .. }
+    };
+    work.events = work.events +| 1;
+    work.vxlan_count = work.vxlan_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"vxlan\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "flags", vx.flags as u64);
+    |out|::attribute(@mutable work.line, "vni", vx.vni as u64);
+    append_inner_fields(@mutable work.line, inner);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_geneve(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    abs_start: u64,
+    abs_stop: u64,
+    gen: @|enc|::GeneveHeader
+)
+    requires abs_start <= abs_stop && abs_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let inner_start: u64 = abs_start +| gen.header_length;
+    let inner: InnerSummary = match inner_start <= abs_stop {
+        true -> summarize_inner(@work.window.bytes[inner_start..abs_stop], gen.protocol_type == 0x6558u16, gen.protocol_type),
+        false -> InnerSummary { .. }
+    };
+    work.events = work.events +| 1;
+    work.geneve_count = work.geneve_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"geneve\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "vni", gen.vni as u64);
+    |out|::attribute(@mutable work.line, "protocol_type", gen.protocol_type as u64);
+    append_bool(@mutable work.line, "oam", gen.oam);
+    append_bool(@mutable work.line, "critical", gen.critical);
+    |out|::attribute(@mutable work.line, "option_count", gen.option_count);
+    |out|::attribute(@mutable work.line, "header_length", gen.header_length);
+    append_inner_fields(@mutable work.line, inner);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_wireguard(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    sport: u16,
+    dport: u16,
+    wg: |vpn|::WireGuardHeader
+)
+    reaches |io|::StandardOutput
+{
+    work.events = work.events +| 1;
+    work.wireguard_count = work.wireguard_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"wireguard\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "src_port", sport as u64);
+    |out|::attribute(@mutable work.line, "dst_port", dport as u64);
+    |out|::attribute(@mutable work.line, "msg_type", wg.msg_type as u64);
+    |out|::attribute(@mutable work.line, "sender_index", wg.sender_index as u64);
+    |out|::attribute(@mutable work.line, "receiver_index", wg.receiver_index as u64);
+    |out|::attribute(@mutable work.line, "counter", wg.counter);
+    |out|::attribute(@mutable work.line, "encrypted_length", wg.encrypted_length);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_esp(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    esp: |vpn|::EspHeader
+)
+    reaches |io|::StandardOutput
+{
+    work.events = work.events +| 1;
+    work.ipsec_count = work.ipsec_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"ipsec_esp\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "spi", esp.spi as u64);
+    |out|::attribute(@mutable work.line, "sequence", esp.sequence as u64);
+    |out|::attribute(@mutable work.line, "payload_length", esp.payload_length);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_ah(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    ah: |vpn|::AhHeader
+)
+    reaches |io|::StandardOutput
+{
+    work.events = work.events +| 1;
+    work.ipsec_count = work.ipsec_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"ipsec_ah\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "next_header", ah.next_header as u64);
+    |out|::attribute(@mutable work.line, "spi", ah.spi as u64);
+    |out|::attribute(@mutable work.line, "sequence", ah.sequence as u64);
+    |out|::attribute(@mutable work.line, "header_length", ah.header_length);
+    |out|::attribute(@mutable work.line, "icv_length", ah.icv_length);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_ikev2(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    sport: u16,
+    dport: u16,
+    ike: @|vpn|::Ikev2Header
+)
+    reaches |io|::StandardOutput
+{
+    work.events = work.events +| 1;
+    work.ipsec_count = work.ipsec_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"ikev2\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "src_port", sport as u64);
+    |out|::attribute(@mutable work.line, "dst_port", dport as u64);
+    append_bool(@mutable work.line, "has_non_esp_marker", ike.has_non_esp_marker);
+    |out|::attribute(@mutable work.line, "initiator_spi", ike.initiator_spi);
+    |out|::attribute(@mutable work.line, "responder_spi", ike.responder_spi);
+    |out|::attribute(@mutable work.line, "major_version", ike.major_version as u64);
+    |out|::attribute(@mutable work.line, "minor_version", ike.minor_version as u64);
+    |out|::attribute(@mutable work.line, "exchange_type", ike.exchange_type as u64);
+    |out|::attribute(@mutable work.line, "flags", ike.flags as u64);
+    |out|::attribute(@mutable work.line, "message_id", ike.message_id as u64);
+    |out|::attribute(@mutable work.line, "declared_length", ike.declared_length as u64);
+    |out|::attribute(@mutable work.line, "payload_count", ike.payload_count);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_dhcpv6(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    sport: u16,
+    dport: u16,
+    d6: @|infra|::Dhcpv6Header
+)
+    reaches |io|::StandardOutput
+{
+    work.events = work.events +| 1;
+    work.dhcpv6_count = work.dhcpv6_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"dhcpv6\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "src_port", sport as u64);
+    |out|::attribute(@mutable work.line, "dst_port", dport as u64);
+    |out|::attribute(@mutable work.line, "msg_type", d6.msg_type as u64);
+    append_bool(@mutable work.line, "is_relay", d6.is_relay);
+    |out|::attribute(@mutable work.line, "transaction_id", d6.transaction_id as u64);
+    |out|::attribute(@mutable work.line, "option_count", d6.option_count);
+    append_bool(@mutable work.line, "has_client_id", d6.has_client_id);
+    append_bool(@mutable work.line, "has_server_id", d6.has_server_id);
+    append_bool(@mutable work.line, "has_ia_na", d6.has_ia_na);
+    append_bool(@mutable work.line, "has_dns_servers", d6.has_dns_servers);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_lldp(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    pay_start: u64,
+    frame_stop: u64,
+    lldp: @|infra|::LldpPacket
+)
+    requires pay_start <= frame_stop && frame_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let pay_len: u64 = frame_stop - pay_start;
+    work.events = work.events +| 1;
+    work.lldp_count = work.lldp_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"lldp\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "tlv_count", lldp.tlv_count);
+    |out|::attribute(@mutable work.line, "chassis_subtype", lldp.chassis_id_subtype as u64);
+    match lldp.chassis_id.length > 0 && lldp.chassis_id.offset <= pay_len && lldp.chassis_id.length <= pay_len - lldp.chassis_id.offset {
+        true -> {
+            let cs: u64 = pay_start + lldp.chassis_id.offset;
+            |out|::text(@mutable work.line, ",\"chassis_hex\":\"");
+            append_hex(@mutable work.line, @work.window.bytes[cs..cs + lldp.chassis_id.length], 0);
+            |out|::text(@mutable work.line, "\"");
+        },
+        false -> {}
+    };
+    |out|::attribute(@mutable work.line, "port_subtype", lldp.port_id_subtype as u64);
+    match lldp.port_id.length > 0 && lldp.port_id.offset <= pay_len && lldp.port_id.length <= pay_len - lldp.port_id.offset {
+        true -> {
+            let ps: u64 = pay_start + lldp.port_id.offset;
+            |out|::text(@mutable work.line, ",\"port_hex\":\"");
+            append_hex(@mutable work.line, @work.window.bytes[ps..ps + lldp.port_id.length], 0);
+            |out|::text(@mutable work.line, "\"");
+        },
+        false -> {}
+    };
+    |out|::attribute(@mutable work.line, "ttl", lldp.ttl as u64);
+    match lldp.system_name.length > 0 && lldp.system_name.offset <= pay_len && lldp.system_name.length <= pay_len - lldp.system_name.offset {
+        true -> {
+            let ns: u64 = pay_start + lldp.system_name.offset;
+            |out|::text(@mutable work.line, ",\"system_name\":\"");
+            append_escaped(@mutable work.line, @work.window.bytes[ns..ns + lldp.system_name.length], 0);
+            |out|::text(@mutable work.line, "\"");
+        },
+        false -> {}
+    };
+    append_bool(@mutable work.line, "has_mgmt_addr", lldp.has_mgmt_addr);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_bgp(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    sport: u16,
+    dport: u16,
+    bgp: |infra|::BgpMessage
+)
+    reaches |io|::StandardOutput
+{
+    work.events = work.events +| 1;
+    work.bgp_count = work.bgp_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"bgp\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "src_port", sport as u64);
+    |out|::attribute(@mutable work.line, "dst_port", dport as u64);
+    |out|::attribute(@mutable work.line, "msg_type", bgp.msg_type as u64);
+    |out|::attribute(@mutable work.line, "length", bgp.length as u64);
+    match {
+        bgp.msg_type == |infra|::BGP_OPEN -> {
+            |out|::attribute(@mutable work.line, "bgp_version", bgp.version as u64);
+            |out|::attribute(@mutable work.line, "my_as", bgp.my_as as u64);
+            |out|::attribute(@mutable work.line, "hold_time", bgp.hold_time as u64);
+            |out|::attribute(@mutable work.line, "bgp_id", bgp.bgp_id as u64);
+        },
+        bgp.msg_type == |infra|::BGP_UPDATE -> {
+            |out|::attribute(@mutable work.line, "withdrawn_len", bgp.withdrawn_len as u64);
+            |out|::attribute(@mutable work.line, "path_attr_len", bgp.path_attr_len as u64);
+            |out|::attribute(@mutable work.line, "nlri_len", bgp.nlri_len);
+        },
+        bgp.msg_type == |infra|::BGP_NOTIFICATION -> {
+            |out|::attribute(@mutable work.line, "error_code", bgp.error_code as u64);
+            |out|::attribute(@mutable work.line, "error_subcode", bgp.error_subcode as u64);
+        },
+        _ -> {}
+    };
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_radiotap(
+    work: @mutable TunnelWork,
+    packet_number: u64,
+    rt: |infra|::RadiotapFrame
+)
+    reaches |io|::StandardOutput
+{
+    work.events = work.events +| 1;
+    work.radiotap_count = work.radiotap_count +| 1;
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"radiotap\"");
+    |out|::attribute(@mutable work.line, "packet", packet_number);
+    |out|::attribute(@mutable work.line, "rt_version", rt.rt_version as u64);
+    |out|::attribute(@mutable work.line, "rt_length", rt.rt_length as u64);
+    |out|::attribute(@mutable work.line, "present_flags", rt.present_flags as u64);
+    match rt.has_rate {
+        true -> |out|::attribute(@mutable work.line, "rate_500kbps", rt.rate_500kbps as u64),
+        false -> {}
+    };
+    match rt.has_channel {
+        true -> {
+            |out|::attribute(@mutable work.line, "channel_freq_mhz", rt.channel_freq_mhz as u64);
+            |out|::attribute(@mutable work.line, "channel_flags", rt.channel_flags as u64);
+        },
+        false -> {}
+    };
+    match rt.has_dbm_signal {
+        true -> {
+            |out|::text(@mutable work.line, ",\"dbm_signal\":");
+            |out|::signed(@mutable work.line, rt.dbm_signal as i64);
+        },
+        false -> {}
+    };
+    match rt.has_wlan {
+        true -> {
+            |out|::attribute(@mutable work.line, "wlan_type", rt.wlan_type as u64);
+            |out|::attribute(@mutable work.line, "wlan_subtype", rt.wlan_subtype as u64);
+            append_bool(@mutable work.line, "wlan_to_ds", rt.wlan_to_ds);
+            append_bool(@mutable work.line, "wlan_from_ds", rt.wlan_from_ds);
+            append_bool(@mutable work.line, "wlan_protected", rt.wlan_protected);
+            |out|::attribute(@mutable work.line, "wlan_duration", rt.wlan_duration as u64);
+        },
+        false -> {}
+    };
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
+
+machine emit_summary(
+    work: @mutable TunnelWork
+)
+    reaches |io|::StandardOutput
+{
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"tunnel_summary\"");
+    |out|::attribute(@mutable work.line, "packets", work.total_packets);
+    |out|::attribute(@mutable work.line, "events", work.events);
+    |out|::attribute(@mutable work.line, "qinq", work.qinq_count);
+    |out|::attribute(@mutable work.line, "mpls", work.mpls_count);
+    |out|::attribute(@mutable work.line, "gre", work.gre_count);
+    |out|::attribute(@mutable work.line, "vxlan", work.vxlan_count);
+    |out|::attribute(@mutable work.line, "geneve", work.geneve_count);
+    |out|::attribute(@mutable work.line, "wireguard", work.wireguard_count);
+    |out|::attribute(@mutable work.line, "ipsec", work.ipsec_count);
+    |out|::attribute(@mutable work.line, "dhcpv6", work.dhcpv6_count);
+    |out|::attribute(@mutable work.line, "lldp", work.lldp_count);
+    |out|::attribute(@mutable work.line, "bgp", work.bgp_count);
+    |out|::attribute(@mutable work.line, "radiotap", work.radiotap_count);
+    |out|::attribute(@mutable work.line, "tun", work.tun_count);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}
