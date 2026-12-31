@@ -67,7 +67,7 @@ check:
 	$(MAKE) -f tests/differential/heuristic-query.mk check
 	$(MAKE) -f tests/differential/x509-ja4.mk check
 	$(MAKE) -f tests/differential/tunnels-infra.mk check
-
+	$(MAKE) -f tests/differential/l7-services.mk check
 
 
 
