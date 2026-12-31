@@ -19,7 +19,9 @@ decoder. Neither depends on the other.
 
 [Follow a request or a packet](docs/architecture.md) from the first
 decision to its test. See [coverage and open work](docs/frontier.md)
-before choosing a protocol profile.
+before choosing a protocol profile, and
+[formal proofs and boundaries](docs/proof-boundaries.md) for the
+machine-checked invariants in pure Omega packages.
 
 ## Try it
 
