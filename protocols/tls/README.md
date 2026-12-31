@@ -88,3 +88,21 @@ TLS framing of opaque entries using fixed counters. SHORT requires
 more bytes. All other statuses are terminal. On OK, `length` is the
 certificate_list vector size, including the three-byte length of each
 entry. `leaf_length` excludes its prefix. No certificate data is retained.
+
+## NSS key log files (SSLKEYLOGFILE)
+
+[keylog.omg](keylog.omg) parses caller-supplied NSS key log text without
+reading environment variables or files. Use `keylog.parse_line(line)` for one
+record or `keylog.ingest(@mutable table, bytes)` to populate a bounded
+`Table` (up to 64 entries, 64 secret bytes per entry, 512 bytes per line).
+
+The parser accepts `CLIENT_RANDOM` (48-byte TLS 1.2 master secret) and the
+TLS 1.3 / QUIC traffic and exporter secrets (`CLIENT_EARLY_TRAFFIC_SECRET`,
+`CLIENT_HANDSHAKE_TRAFFIC_SECRET`, `SERVER_HANDSHAKE_TRAFFIC_SECRET`,
+`CLIENT_TRAFFIC_SECRET_0`, `SERVER_TRAFFIC_SECRET_0`, `EXPORTER_SECRET`,
+`EARLY_EXPORTER_SECRET`, with 32- or 48-byte secrets), plus unrecognized
+labels as `Label::Other` (1–64 bytes). Blank lines and `#` comments are
+skipped; malformed hex, bad random lengths, invalid secret widths, or
+oversized lines fail closed with explicit status codes. Look up secrets by
+label and 32-byte `client_random` with `keylog.lookup(@table, label, random)`.
+
