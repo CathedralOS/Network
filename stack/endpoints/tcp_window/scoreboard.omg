@@ -1,0 +1,617 @@
+// Pure, formally verified RFC 6675 SACK Loss Recovery Scoreboard (`reaches none`).
+// Tracks up to 8 sorted, disjoint, coalesced SACKed ranges relative to SND.UNA,
+// computes IsLost(SeqNum) (DupThresh = 3), maintains RFC 6675 `pipe`, and selects
+// NextSeg() for multi-loss single-RTT recovery and rescue retransmission.
+use {network_tcp}/serial.omg as seq;
+
+public const MAX_RANGES: u64 = 8;
+public const DUP_THRESH: u64 = 3;
+
+public const SEG_NONE: u8 = 0;
+public const SEG_LOST_RETRANSMIT: u8 = 1;
+public const SEG_NEW_DATA: u8 = 2;
+public const SEG_RESCUE_RETRANSMIT: u8 = 3;
+
+public data SackRange [copy] {
+    # 1 left: u32;
+    # 2 right: u32;
+}
+
+public data Scoreboard {
+    # 1 count: u64;
+    # 2 ranges: [SackRange; 8];
+    # 3 in_recovery: bool8;
+    # 4 recovery_point: u32;
+    # 5 high_rxt: u32;
+    # 6 rescue_rxt: u32;
+    # 7 rescue_sent: bool8;
+    # 8 retransmitted_bytes: u32;
+    # 9 sacked_bytes: u32;
+    # 10 lost_bytes: u32;
+    # 11 pipe: u32;
+}
+
+public data NextSegment [copy] {
+    # 1 kind: u8; // SEG_NONE, SEG_LOST_RETRANSMIT, SEG_NEW_DATA, SEG_RESCUE_RETRANSMIT
+    # 2 start: u32;
+    # 3 length: u32;
+}
+
+data AboveStats [copy] {
+    blocks: u64;
+    bytes: u64;
+}
+
+data HoleChoice [copy] {
+    found: bool8;
+    rel_start: u32;
+    length: u32;
+}
+
+public machine reset(
+    sb: @mutable Scoreboard
+)
+    ensures sb.count == 0 && !sb.in_recovery
+    reaches none
+{
+    sb.count = 0;
+    sb.in_recovery = false;
+    sb.recovery_point = 0;
+    sb.high_rxt = 0;
+    sb.rescue_rxt = 0;
+    sb.rescue_sent = false;
+    sb.retransmitted_bytes = 0;
+    sb.sacked_bytes = 0;
+    sb.lost_bytes = 0;
+    sb.pipe = 0;
+}
+
+// Prune all SACK ranges at or below the new cumulative ACK `snd_una`.
+public machine advance_una(
+    sb: @mutable Scoreboard,
+    snd_una: u32,
+    snd_nxt: u32
+)
+    ensures sb.count <= MAX_RANGES
+    reaches none
+{
+    let flight: u32 = |seq|::distance(snd_una, snd_nxt);
+    let kept: u64 = compact(sb, snd_una, flight, 0, 0);
+    sb.count = kept;
+    // Exit RFC 6675 recovery once cumulative ACK reaches or passes recovery_point.
+    match sb.in_recovery && !|seq|::before(snd_una, sb.recovery_point) {
+        true -> {
+            sb.in_recovery = false;
+            sb.rescue_sent = false;
+            sb.retransmitted_bytes = 0;
+        },
+        false -> {}
+    };
+    match sb.in_recovery && |seq|::before(sb.high_rxt, snd_una) {
+        true -> {
+            sb.high_rxt = snd_una;
+        },
+        false -> {}
+    };
+
+    machine compact(
+        sb: @mutable Scoreboard,
+        snd_una: u32,
+        flight: u32,
+        read_idx: u64,
+        write_idx: u64
+    ) -> u64
+        requires read_idx <= MAX_RANGES && write_idx <= read_idx
+        ensures result <= MAX_RANGES
+        terminates by MAX_RANGES - read_idx
+    {
+        let valid: bool8 = read_idx < sb.count && read_idx < MAX_RANGES;
+        let next_write: u64 = match valid {
+            true -> {
+                let item: SackRange = sb.ranges[read_idx];
+                let rel_right: u32 = |seq|::distance(snd_una, item.right);
+                let still_in_flight: bool8 = rel_right > 0 && rel_right <= flight;
+                match still_in_flight {
+                    true -> {
+                        let new_left: u32 = match |seq|::before(item.left, snd_una) {
+                            true -> snd_una,
+                            false -> item.left
+                        };
+                        let rel_left: u32 = |seq|::distance(snd_una, new_left);
+                        match rel_left < rel_right {
+                            true -> {
+                                sb.ranges[write_idx] = SackRange { left: new_left, right: item.right };
+                                write_idx + 1
+                            },
+                            false -> write_idx
+                        }
+                    },
+                    false -> write_idx
+                }
+            },
+            false -> write_idx
+        };
+        transition !valid {
+            true -> next_write,
+            false -> compact(sb, snd_una, flight, read_idx + 1, next_write)
+        }
+    }
+}
+
+// Insert and coalesce one SACK block [left, right) into the sorted scoreboard.
+public machine add_block(
+    sb: @mutable Scoreboard,
+    snd_una: u32,
+    snd_nxt: u32,
+    left: u32,
+    right: u32
+)
+    reaches none
+{
+    let flight: u32 = |seq|::distance(snd_una, snd_nxt);
+    let r_left: u32 = |seq|::distance(snd_una, left);
+    let r_right: u32 = |seq|::distance(snd_una, right);
+    let valid_block: bool8 = r_left < r_right && r_right <= flight && sb.count <= MAX_RANGES;
+    match valid_block {
+        true -> {
+            let merged: bool8 = try_merge(sb, snd_una, r_left, r_right, 0);
+            match !merged {
+                true -> insert_sorted(sb, snd_una, left, right, r_left),
+                false -> coalesce_adjacent(sb, snd_una, 0, MAX_RANGES)
+            };
+        },
+        false -> {
+            match sb.count > MAX_RANGES {
+                true -> {
+                    sb.count = MAX_RANGES;
+                },
+                false -> {}
+            };
+        }
+    };
+
+    machine try_merge(
+        sb: @mutable Scoreboard,
+        snd_una: u32,
+        r_left: u32,
+        r_right: u32,
+        idx: u64
+    ) -> bool8
+        requires idx <= MAX_RANGES
+        terminates by MAX_RANGES - idx
+    {
+        let active: bool8 = idx < sb.count && idx < MAX_RANGES;
+        let overlaps: bool8 = match active {
+            true -> {
+                let el: u32 = |seq|::distance(snd_una, sb.ranges[idx].left);
+                let er: u32 = |seq|::distance(snd_una, sb.ranges[idx].right);
+                !(r_right < el || r_left > er)
+            },
+            false -> false
+        };
+        match overlaps {
+            true -> {
+                let el: u32 = |seq|::distance(snd_una, sb.ranges[idx].left);
+                let er: u32 = |seq|::distance(snd_una, sb.ranges[idx].right);
+                let new_l: u32 = match r_left < el {
+                    true -> snd_una +% r_left,
+                    false -> sb.ranges[idx].left
+                };
+                let new_r: u32 = match r_right > er {
+                    true -> snd_una +% r_right,
+                    false -> sb.ranges[idx].right
+                };
+                sb.ranges[idx] = SackRange { left: new_l, right: new_r };
+            },
+            false -> {}
+        };
+        transition {
+            overlaps -> true,
+            !active -> false,
+            _ -> try_merge(sb, snd_una, r_left, r_right, idx + 1)
+        }
+    }
+
+    machine insert_sorted(
+        sb: @mutable Scoreboard,
+        snd_una: u32,
+        left: u32,
+        right: u32,
+        r_left: u32
+    )
+        requires sb.count <= MAX_RANGES
+    {
+        let pos: u64 = find_pos(sb, snd_una, r_left, 0);
+        match sb.count < MAX_RANGES && pos <= sb.count {
+            true -> {
+                shift_right(sb, sb.count, pos);
+                sb.ranges[pos] = SackRange { left: left, right: right };
+                sb.count = sb.count + 1;
+            },
+            false -> {}
+        };
+    }
+
+    machine find_pos(
+        sb: @Scoreboard,
+        snd_una: u32,
+        r_left: u32,
+        idx: u64
+    ) -> u64
+        requires idx <= sb.count && sb.count <= MAX_RANGES
+        ensures result <= sb.count
+        terminates by sb.count - idx
+    {
+        let stop: bool8 = idx == sb.count || r_left < |seq|::distance(snd_una, sb.ranges[idx].left);
+        transition stop {
+            true -> idx,
+            false -> find_pos(sb, snd_una, r_left, idx + 1)
+        }
+    }
+
+    machine shift_right(
+        sb: @mutable Scoreboard,
+        cur: u64,
+        target: u64
+    )
+        requires target <= cur && cur < MAX_RANGES
+        terminates by cur - target
+    {
+        match cur > target {
+            true -> {
+                sb.ranges[cur] = sb.ranges[cur - 1];
+            },
+            false -> {}
+        };
+        transition cur <= target {
+            true -> {},
+            false -> shift_right(sb, cur - 1, target)
+        }
+    }
+
+    machine coalesce_adjacent(
+        sb: @mutable Scoreboard,
+        snd_una: u32,
+        idx: u64,
+        fuel: u64
+    )
+        requires idx <= MAX_RANGES
+        terminates by fuel
+    {
+        let count_ok: bool8 = sb.count <= MAX_RANGES;
+        let can_pair: bool8 = fuel > 0 && count_ok && idx + 1 < sb.count && idx + 1 < MAX_RANGES;
+        let can_merge: bool8 = match can_pair {
+            true -> {
+                let r1: u32 = |seq|::distance(snd_una, sb.ranges[idx].right);
+                let l2: u32 = |seq|::distance(snd_una, sb.ranges[idx + 1].left);
+                r1 >= l2
+            },
+            false -> false
+        };
+        match can_merge {
+            true -> {
+                let r1: u32 = |seq|::distance(snd_una, sb.ranges[idx].right);
+                let r2: u32 = |seq|::distance(snd_una, sb.ranges[idx + 1].right);
+                let merged_right: u32 = match r2 > r1 {
+                    true -> sb.ranges[idx + 1].right,
+                    false -> sb.ranges[idx].right
+                };
+                sb.ranges[idx].right = merged_right;
+                shift_left(sb, idx + 1, sb.count);
+                sb.count = sb.count - 1;
+            },
+            false -> {}
+        };
+        transition {
+            !can_pair || fuel == 0 -> {},
+            can_merge -> coalesce_adjacent(sb, snd_una, idx, fuel - 1),
+            _ -> coalesce_adjacent(sb, snd_una, idx + 1, fuel - 1)
+        }
+    }
+
+    machine shift_left(
+        sb: @mutable Scoreboard,
+        cur: u64,
+        count: u64
+    )
+        requires cur < count && count <= MAX_RANGES
+        terminates by count - cur
+    {
+        match cur + 1 < count {
+            true -> {
+                sb.ranges[cur] = sb.ranges[cur + 1];
+            },
+            false -> {}
+        };
+        transition cur + 1 >= count {
+            true -> {},
+            false -> shift_left(sb, cur + 1, count)
+        }
+    }
+}
+
+// RFC 6675 Section 4: IsLost(SeqNum) — true if >= DUP_THRESH SACKed segments
+// (or >= DUP_THRESH * mss SACKed bytes) lie strictly above `seq_num`.
+public machine is_lost(
+    sb: @Scoreboard,
+    snd_una: u32,
+    seq_num: u32,
+    mss: u32
+) -> bool8
+    requires mss > 0
+    reaches none
+{
+    let target_rel: u32 = |seq|::distance(snd_una, seq_num);
+    let count: u64 = match sb.count > MAX_RANGES {
+        true -> MAX_RANGES,
+        false -> sb.count
+    };
+    let stats: AboveStats = scan_above(sb, snd_una, target_rel, count, 0, 0, 0);
+    let threshold_bytes: u64 = (mss as u64) * DUP_THRESH;
+    stats.blocks >= DUP_THRESH || stats.bytes >= threshold_bytes
+
+    machine scan_above(
+        sb: @Scoreboard,
+        snd_una: u32,
+        target_rel: u32,
+        count: u64,
+        idx: u64,
+        blocks: u64,
+        bytes: u64
+    ) -> AboveStats
+        requires idx <= count && count <= MAX_RANGES
+        terminates by count - idx
+    {
+        let next_blocks: u64 = match idx < count {
+            true -> {
+                let rl: u32 = |seq|::distance(snd_una, sb.ranges[idx].left);
+                match rl > target_rel {
+                    true -> blocks +| 1,
+                    false -> blocks
+                }
+            },
+            false -> blocks
+        };
+        let next_bytes: u64 = match idx < count {
+            true -> {
+                let rl: u32 = |seq|::distance(snd_una, sb.ranges[idx].left);
+                let rr: u32 = |seq|::distance(snd_una, sb.ranges[idx].right);
+                match rl > target_rel && rr > rl {
+                    true -> bytes +| ((rr - rl) as u64),
+                    false -> bytes
+                }
+            },
+            false -> bytes
+        };
+        transition idx >= count {
+            true -> AboveStats { blocks: next_blocks, bytes: next_bytes },
+            false -> scan_above(sb, snd_una, target_rel, count, idx + 1, next_blocks, next_bytes)
+        }
+    }
+}
+
+// Recompute sacked_bytes, lost_bytes, and RFC 6675 `pipe` across [snd_una, snd_nxt).
+public machine recompute_pipe(
+    sb: @mutable Scoreboard,
+    snd_una: u32,
+    snd_nxt: u32,
+    mss: u32
+)
+    requires mss > 0
+    reaches none
+{
+    let flight: u32 = |seq|::distance(snd_una, snd_nxt);
+    let count: u64 = match sb.count > MAX_RANGES {
+        true -> MAX_RANGES,
+        false -> sb.count
+    };
+    let sacked: u32 = sum_sacked(sb, snd_una, count, 0, 0);
+    let lost: u32 = sum_lost(sb, snd_una, flight, mss, count, 0, 0, 0);
+    sb.sacked_bytes = sacked;
+    sb.lost_bytes = lost;
+    let accounted: u32 = sacked +| lost;
+    let base_pipe: u32 = flight -| accounted;
+    sb.pipe = base_pipe +| sb.retransmitted_bytes;
+
+    machine sum_sacked(
+        sb: @Scoreboard,
+        snd_una: u32,
+        count: u64,
+        idx: u64,
+        acc: u32
+    ) -> u32
+        requires idx <= count && count <= MAX_RANGES
+        terminates by count - idx
+    {
+        let next_acc: u32 = match idx < count {
+            true -> {
+                let rl: u32 = |seq|::distance(snd_una, sb.ranges[idx].left);
+                let rr: u32 = |seq|::distance(snd_una, sb.ranges[idx].right);
+                match rr > rl {
+                    true -> acc +| (rr - rl),
+                    false -> acc
+                }
+            },
+            false -> acc
+        };
+        transition idx >= count {
+            true -> next_acc,
+            false -> sum_sacked(sb, snd_una, count, idx + 1, next_acc)
+        }
+    }
+
+    machine sum_lost(
+        sb: @Scoreboard,
+        snd_una: u32,
+        flight: u32,
+        mss: u32,
+        count: u64,
+        idx: u64,
+        cursor: u32,
+        acc: u32
+    ) -> u32
+        requires mss > 0 && idx <= count && count <= MAX_RANGES
+        terminates by count - idx
+    {
+        let hole_end: u32 = match idx < count {
+            true -> |seq|::distance(snd_una, sb.ranges[idx].left),
+            false -> cursor
+        };
+        let next_acc: u32 = match idx < count && hole_end > cursor {
+            true ->
+                match is_lost(sb, snd_una, snd_una +% cursor, mss) {
+                    true -> acc +| (hole_end - cursor),
+                    false -> acc
+                },
+            false -> acc
+        };
+        let next_cursor: u32 = match idx < count {
+            true -> {
+                let rr: u32 = |seq|::distance(snd_una, sb.ranges[idx].right);
+                match rr > cursor && rr <= flight {
+                    true -> rr,
+                    false -> cursor
+                }
+            },
+            false -> cursor
+        };
+        transition idx >= count {
+            true -> next_acc,
+            false -> sum_lost(sb, snd_una, flight, mss, count, idx + 1, next_cursor, next_acc)
+        }
+    }
+}
+
+// Enter RFC 6675 fast recovery at `recovery_point = snd_nxt`.
+public machine enter_recovery(
+    sb: @mutable Scoreboard,
+    snd_una: u32,
+    snd_nxt: u32
+)
+    ensures sb.in_recovery
+    reaches none
+{
+    sb.in_recovery = true;
+    sb.recovery_point = snd_nxt;
+    sb.high_rxt = snd_una;
+    sb.rescue_rxt = snd_una;
+    sb.rescue_sent = false;
+    sb.retransmitted_bytes = 0;
+}
+
+// RFC 6675 Section 4: NextSeg() — select next segment to transmit during SACK recovery:
+//   Rule (1): lowest unsacked lost byte >= high_rxt
+//   Rule (2): unsent new data [snd_nxt, snd_end) if cwnd > pipe
+//   Rule (4): rescue retransmission of highest unsacked byte when nothing else can be sent
+public machine next_segment(
+    sb: @mutable Scoreboard,
+    snd_una: u32,
+    snd_nxt: u32,
+    snd_end: u32,
+    mss: u32,
+    cwnd: u32,
+    peer_window: u32
+) -> NextSegment
+    requires mss > 0
+    ensures result.length <= mss
+    reaches none
+{
+    let flight: u32 = |seq|::distance(snd_una, snd_nxt);
+    let queued: u32 = |seq|::distance(snd_nxt, snd_end);
+    let budget: u32 = match peer_window < cwnd {
+        true -> peer_window,
+        false -> cwnd
+    };
+    let can_send: bool8 = budget > sb.pipe;
+    let count: u64 = match sb.count > MAX_RANGES {
+        true -> MAX_RANGES,
+        false -> sb.count
+    };
+    let hr_rel: u32 = |seq|::distance(snd_una, sb.high_rxt);
+    let start_rel: u32 = match hr_rel > flight {
+        true -> 0,
+        false -> hr_rel
+    };
+    let hole: HoleChoice = find_lost_hole(sb, snd_una, flight, mss, count, 0, start_rel);
+    let chosen: NextSegment = match {
+        !can_send -> NextSegment { kind: SEG_NONE, .. },
+        hole.found -> {
+            let max_chunk: u32 = match hole.length > mss {
+                true -> mss,
+                false -> hole.length
+            };
+            let seq_start: u32 = snd_una +% hole.rel_start;
+            sb.high_rxt = seq_start +% max_chunk;
+            sb.retransmitted_bytes = sb.retransmitted_bytes +| max_chunk;
+            sb.pipe = sb.pipe +| max_chunk;
+            NextSegment {
+                kind: SEG_LOST_RETRANSMIT,
+                start: seq_start,
+                length: max_chunk
+            }
+        },
+        queued > 0 -> {
+            let avail: u32 = budget - sb.pipe;
+            let lim1: u32 = match queued < avail {
+                true -> queued,
+                false -> avail
+            };
+            let len: u32 = match lim1 > mss {
+                true -> mss,
+                false -> lim1
+            };
+            sb.pipe = sb.pipe +| len;
+            NextSegment { kind: SEG_NEW_DATA, start: snd_nxt, length: len }
+        },
+        sb.in_recovery && !sb.rescue_sent && flight > 0 -> {
+            let len: u32 = match flight > mss {
+                true -> mss,
+                false -> flight
+            };
+            let seq_start: u32 = snd_nxt -% len;
+            sb.rescue_sent = true;
+            sb.rescue_rxt = sb.recovery_point;
+            sb.retransmitted_bytes = sb.retransmitted_bytes +| len;
+            sb.pipe = sb.pipe +| len;
+            NextSegment { kind: SEG_RESCUE_RETRANSMIT, start: seq_start, length: len }
+        },
+        _ -> NextSegment { kind: SEG_NONE, .. }
+    };
+    chosen
+
+    machine find_lost_hole(
+        sb: @Scoreboard,
+        snd_una: u32,
+        flight: u32,
+        mss: u32,
+        count: u64,
+        idx: u64,
+        cursor: u32
+    ) -> HoleChoice
+        requires mss > 0 && idx <= count && count <= MAX_RANGES
+        terminates by count - idx
+    {
+        let rl: u32 = match idx < count {
+            true -> |seq|::distance(snd_una, sb.ranges[idx].left),
+            false -> cursor
+        };
+        let rr: u32 = match idx < count {
+            true -> |seq|::distance(snd_una, sb.ranges[idx].right),
+            false -> cursor
+        };
+        let has_hole: bool8 = idx < count && cursor < rl && rl <= flight;
+        let hole_lost: bool8 = match has_hole {
+            true -> is_lost(sb, snd_una, snd_una +% cursor, mss),
+            false -> false
+        };
+        let next_cursor: u32 = match idx < count && rr > cursor && rr <= flight {
+            true -> rr,
+            false -> cursor
+        };
+        transition {
+            hole_lost -> HoleChoice { found: true, rel_start: cursor, length: rl - cursor },
+            idx >= count -> HoleChoice { found: false, .. },
+            _ -> find_lost_hole(sb, snd_una, flight, mss, count, idx + 1, next_cursor)
+        }
+    }
+}

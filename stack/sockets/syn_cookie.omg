@@ -1,0 +1,226 @@
+// Pure, formally verified stateless RFC 4987 SYN cookie generator and validator (`reaches none`).
+// Uses keyed SipHash-2-4 over (local_ip, remote_ip, local_port, remote_port, client_isn, time_bucket)
+// with explicit caller-supplied 128-bit secret and monotonic millisecond clock (zero ambient RNG/time).
+//
+// Cookie layout (32-bit server ISN):
+//   bits 31..27 (5 bits): time_bucket & 31 (64-second ticks, 2-tick acceptance window = 64..128s)
+//   bits 26..24 (3 bits): MSS class index (0..7 -> 536, 1220, 1300, 1380, 1400, 1420, 1440, 1460)
+//   bits 23..0  (24 bits): truncated SipHash-2-4 MAC XOR'd with client_isn low 24 bits
+use {network_internet}/address.omg as ip;
+use {network_internet}/bytes.omg as be;
+
+public const BUCKET_MS: u64 = 64000;
+
+public data Secret [copy] {
+    # 1 k0: u64;
+    # 2 k1: u64;
+}
+
+public data CookieCheck [copy] {
+    # 1 valid: bool8;
+    # 2 mss: u16;
+    # 3 age_buckets: u8;
+}
+
+public machine mss_for_class(
+    cls: u8
+) -> u16
+    ensures result >= 536 && result <= 1460
+    reaches none
+{
+    let clamped: u8 = cls & 7u8;
+    transition {
+        clamped == 0u8 -> 536u16,
+        clamped == 1u8 -> 1220u16,
+        clamped == 2u8 -> 1300u16,
+        clamped == 3u8 -> 1380u16,
+        clamped == 4u8 -> 1400u16,
+        clamped == 5u8 -> 1420u16,
+        clamped == 6u8 -> 1440u16,
+        _ -> 1460u16
+    }
+}
+
+public machine class_for_mss(
+    mss: u16
+) -> u8
+    ensures result <= 7u8
+    reaches none
+{
+    transition {
+        mss >= 1460u16 -> 7u8,
+        mss >= 1440u16 -> 6u8,
+        mss >= 1420u16 -> 5u8,
+        mss >= 1400u16 -> 4u8,
+        mss >= 1380u16 -> 3u8,
+        mss >= 1300u16 -> 2u8,
+        mss >= 1220u16 -> 1u8,
+        _ -> 0u8
+    }
+}
+
+machine rotl64(
+    x: u64,
+    bits: u64
+) -> u64
+    requires bits > 0 && bits < 64
+    reaches none
+{
+    (x <<% bits) | (x >>(64 - bits))
+}
+
+data SipState [copy] {
+    v0: u64;
+    v1: u64;
+    v2: u64;
+    v3: u64;
+}
+
+machine sip_round(
+    st: SipState
+) -> SipState
+    reaches none
+{
+    let v0a: u64 = st.v0 +% st.v1;
+    let v1a: u64 = rotl64(st.v1, 13) ^ v0a;
+    let v0b: u64 = rotl64(v0a, 32);
+    let v2a: u64 = st.v2 +% st.v3;
+    let v3a: u64 = rotl64(st.v3, 16) ^ v2a;
+    let v0c: u64 = v0b +% v3a;
+    let v3b: u64 = rotl64(v3a, 21) ^ v0c;
+    let v2b: u64 = v2a +% v1a;
+    let v1b: u64 = rotl64(v1a, 17) ^ v2b;
+    let v2c: u64 = rotl64(v2b, 32);
+    SipState { v0: v0c, v1: v1b, v2: v2c, v3: v3b }
+}
+
+machine sip_absorb(
+    st: SipState,
+    word: u64
+) -> SipState
+    reaches none
+{
+    let s0: SipState = SipState { v0: st.v0, v1: st.v1, v2: st.v2, v3: st.v3 ^ word };
+    let s1: SipState = sip_round(s0);
+    let s2: SipState = sip_round(s1);
+    SipState { v0: s2.v0 ^ word, v1: s2.v1, v2: s2.v2, v3: s2.v3 }
+}
+
+machine siphash24_tuple(
+    secret: Secret,
+    local: |ip|::IP,
+    remote: |ip|::IP,
+    local_port: u16,
+    remote_port: u16,
+    client_isn: u32,
+    bucket: u64,
+    mss_cls: u8
+) -> u64
+    reaches none
+{
+    let init_st: SipState = SipState {
+        v0: secret.k0 ^ 0x736f6d6570736575u64,
+        v1: secret.k1 ^ 0x646f72616e646f6du64,
+        v2: secret.k0 ^ 0x6c7967656e657261u64,
+        v3: secret.k1 ^ 0x7465646279746573u64
+    };
+    let l_hi: u64 = |be|::qword(@local.octets[..], 0);
+    let l_lo: u64 = |be|::qword(@local.octets[..], 8);
+    let r_hi: u64 = |be|::qword(@remote.octets[..], 0);
+    let r_lo: u64 = |be|::qword(@remote.octets[..], 8);
+    let ports_isn: u64 = ((local_port as u64) << 48) | ((remote_port as u64) << 32) | (client_isn as u64);
+    let meta: u64 = (bucket <<% 16) | ((local.version as u64) << 8) | ((mss_cls & 7u8) as u64);
+    let s1: SipState = sip_absorb(init_st, l_hi);
+    let s2: SipState = sip_absorb(s1, l_lo);
+    let s3: SipState = sip_absorb(s2, r_hi);
+    let s4: SipState = sip_absorb(s3, r_lo);
+    let s5: SipState = sip_absorb(s4, ports_isn);
+    let s6: SipState = sip_absorb(s5, meta);
+    let sf0: SipState = SipState { v0: s6.v0, v1: s6.v1, v2: s6.v2 ^ 0xffu64, v3: s6.v3 };
+    let sf1: SipState = sip_round(sf0);
+    let sf2: SipState = sip_round(sf1);
+    let sf3: SipState = sip_round(sf2);
+    let sf4: SipState = sip_round(sf3);
+    sf4.v0 ^ sf4.v1 ^ sf4.v2 ^ sf4.v3
+}
+
+// Compute a stateless 32-bit server ISN (SYN cookie) for an incoming SYN.
+public machine generate(
+    secret: Secret,
+    local: |ip|::IP,
+    remote: |ip|::IP,
+    local_port: u16,
+    remote_port: u16,
+    client_isn: u32,
+    mss: u16,
+    now_ms: u64
+) -> u32
+    reaches none
+{
+    let bucket: u64 = now_ms / BUCKET_MS;
+    let cls: u8 = class_for_mss(mss);
+    let mac: u64 = siphash24_tuple(secret, local, remote, local_port, remote_port, client_isn, bucket, cls);
+    let t5: u32 = ((bucket & 31u64) as u32) << 27u32;
+    let m3: u32 = ((cls & 7u8) as u32) << 24u32;
+    let tag24: u32 = ((mac & 0xffffffu64) as u32) ^ (client_isn & 0xffffffu32);
+    t5 | m3 | tag24
+}
+
+// Validate the 3rd-handshake ACK's acknowledgment number (`ack_num = cookie + 1`,
+// `seq_num = client_isn + 1`) against the current and previous 64-second buckets.
+public machine verify(
+    secret: Secret,
+    local: |ip|::IP,
+    remote: |ip|::IP,
+    local_port: u16,
+    remote_port: u16,
+    ack_seq: u32,
+    ack_num: u32,
+    now_ms: u64
+) -> CookieCheck
+    reaches none
+{
+    let cookie: u32 = ack_num -% 1u32;
+    let client_isn: u32 = ack_seq -% 1u32;
+    let t_in: u32 = (cookie >> 27u32) & 31u32;
+    let cls: u8 = ((cookie >> 24u32) & 7u32) as u8;
+    let now_bucket: u64 = now_ms / BUCKET_MS;
+    let cur_t: u32 = (now_bucket & 31u64) as u32;
+    let prev_t: u32 = ((now_bucket -| 1) & 31u64) as u32;
+    let match_cur: bool8 = t_in == cur_t && check_bucket(secret, local, remote, local_port, remote_port, client_isn, now_bucket, cls, cookie);
+    let match_prev: bool8 = !match_cur && now_bucket > 0 && t_in == prev_t && check_bucket(
+        secret,
+        local,
+        remote,
+        local_port,
+        remote_port,
+        client_isn,
+        now_bucket - 1,
+        cls,
+        cookie
+    );
+    let mss_val: u16 = mss_for_class(cls);
+    transition {
+        match_cur -> CookieCheck { valid: true, mss: mss_val, age_buckets: 0u8 },
+        match_prev -> CookieCheck { valid: true, mss: mss_val, age_buckets: 1u8 },
+        _ -> CookieCheck { valid: false, .. }
+    }
+
+    machine check_bucket(
+        secret: Secret,
+        local: |ip|::IP,
+        remote: |ip|::IP,
+        local_port: u16,
+        remote_port: u16,
+        client_isn: u32,
+        bucket: u64,
+        cls: u8,
+        cookie: u32
+    ) -> bool8
+        reaches none
+    {
+        let mac: u64 = siphash24_tuple(secret, local, remote, local_port, remote_port, client_isn, bucket, cls);
+        let expected_tag: u32 = ((mac & 0xffffffu64) as u32) ^ (client_isn & 0xffffffu32);
+        (cookie & 0xffffffu32) == expected_tag
+    }
+}

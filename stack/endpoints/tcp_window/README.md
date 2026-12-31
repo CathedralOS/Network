@@ -2,6 +2,12 @@
 
 Use `network_tcp_window/connection.omg` to simulate a single fixed pair
 of IPv4 or IPv6 endpoints with explicit time, loss and backpressure.
+For high-BDP and multi-MiB transfers without the fixed 4,096-byte ring ceiling,
+use `scalable.omg` alongside `congestion.omg` (pluggable NewReno, RFC 9438 CUBIC,
+and BBR-style delivery-rate pacing) and `scoreboard.omg` (full RFC 6675 SACK loss
+recovery), which add RFC 7323 Window Scaling (shift 0–14), RFC 3168 ECN
+(`CE -> ECE -> CWR`), caller-supplied power-of-two ring slices (4 KiB–16 MiB),
+and GSO/TSO-friendly multi-segment `poll_batch` emission.
 This package works on complete TCP segments. It has no network authority. The smaller
 [`stack/endpoints/tcp`](../tcp) package keeps its single-segment API. Hosted
 applications can use Omega NetworkService for live TCP.

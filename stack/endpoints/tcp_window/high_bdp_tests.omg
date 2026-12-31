@@ -1,0 +1,273 @@
+// Formally verified Native+Psi tests for High-BDP TCP:
+//   1. RFC 7323 Window Scaling (>64 KiB caller-sized 64 KiB ring, unscaled SYN, shifted ACK)
+//   2. RFC 3168 ECN negotiation (ECE+CWR -> ECE) and CE -> ECE -> CWR congestion response
+//   3. RFC 6675 SACK loss recovery scoreboard (multi-loss single-RTT repair without RTO)
+//   4. Pluggable congestion control (NewReno, RFC 9438 CUBIC curve + beta=0.7, BBR pacing)
+//   5. Caller-sized 64 KiB ring wrap across 32-bit sequence wrap & GSO/TSO batch polling
+use congestion.omg as cc;
+use connection.omg as base_conn;
+use scalable.omg as sc;
+use scoreboard.omg as sb;
+use {network_internet}/address.omg as addr;
+use {network_tcp}/wire.omg as tcp;
+
+public trait HighBdpTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    value: bool8
+)
+    crashes? Trap
+{
+    transition value {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine fill_pattern(
+    buf: @mutable [u8],
+    idx: u64
+)
+    requires idx <= buf.length
+    terminates by buf.length - idx
+{
+    match idx < buf.length {
+        true -> {
+            buf[idx] = (idx & 255) as u8;
+        },
+        false -> {}
+    };
+    transition idx >= buf.length {
+        true -> {},
+        false -> fill_pattern(buf, idx + 1)
+    }
+}
+
+machine deliver_batch(
+    server: @mutable |sc|::ScalableEndpoint,
+    s_rx: @mutable [u8],
+    s_rxp: @mutable [bool8],
+    batch: @|sc|::SegmentBatch,
+    idx: u64,
+    now_ms: u64
+)
+    requires idx <= batch.count && batch.count <= |sc|::MAX_BATCH_SEGMENTS
+    terminates by batch.count - idx
+{
+    match idx < batch.count {
+        true -> {
+            let sz: u64 = batch.segments[idx].size;
+            match sz > 0 && sz <= |sc|::MAX_SEGMENT_BYTES {
+                true -> {
+                    let ce: bool8 = idx == 2;
+                    _ = |sc|::input_with_ecn(server, s_rx, s_rxp, @batch.segments[idx].bytes[0..sz], ce, now_ms);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition idx >= batch.count {
+        true -> {},
+        false -> deliver_batch(server, s_rx, s_rxp, batch, idx + 1, now_ms)
+    }
+}
+
+machine test_window_scaling_and_ecn()
+    satisfies HighBdpTests::run
+{
+    let client_ip: |addr|::IP = |addr|::ipv4(0x0a000001u32);
+    let server_ip: |addr|::IP = |addr|::ipv4(0x0a000002u32);
+    let c_path: |base_conn|::Path = |base_conn|::Path {
+        local: client_ip,
+        remote: server_ip,
+        local_port: 44000,
+        remote_port: 8443
+    };
+    let s_path: |base_conn|::Path = |base_conn|::Path {
+        local: server_ip,
+        remote: client_ip,
+        local_port: 8443,
+        remote_port: 44000
+    };
+    mutable c_tx: [u8; 65536];
+    mutable c_rx: [u8; 65536];
+    mutable c_rxp: [bool8; 65536];
+    mutable s_tx: [u8; 65536];
+    mutable s_rx: [u8; 65536];
+    mutable s_rxp: [bool8; 65536];
+    mutable client: |sc|::ScalableEndpoint;
+    mutable server: |sc|::ScalableEndpoint;
+
+    // Open across 32-bit sequence wrap boundary (0xffff_f000) with 64 KiB rings & CUBIC.
+    check(|sc|::open(@mutable client, c_path, 0xfffff000u32, false, 65536, 65536, 1500, |cc|::ALGO_CUBIC, true, true, true));
+    check(|sc|::open(@mutable server, s_path, 0x70000000u32, true, 65536, 65536, 1500, |cc|::ALGO_CUBIC, true, true, true));
+    check(client.wscale.recv_shift == 1u8);
+    check(|sc|::shift_for_capacity(131072) == 2u8);
+    check(|sc|::shift_for_capacity(1048576) == 5u8);
+
+    // 3-way handshake with Window Scale + ECN + SACK-Permitted.
+    let syn: |sc|::SegmentOut = |sc|::poll_one(@mutable client, @c_tx[..], 100);
+    check(syn.size == 32);
+    let syn_hdr: |tcp|::View = |tcp|::decode(@syn.bytes[0..syn.size]);
+    check((syn_hdr.flags & (|tcp|::SYN | |tcp|::ECE | |tcp|::CWR)) == (|tcp|::SYN | |tcp|::ECE | |tcp|::CWR));
+    check(syn_hdr.window == 65535u16); // unscaled SYN window (RFC 7323 §2.2)
+
+    let s1: |base_conn|::Status = |sc|::input_with_ecn(@mutable server, @mutable s_rx[..], @mutable s_rxp[..], @syn.bytes[0..syn.size], false, 105);
+    check(s1 in |base_conn|::Status::Accepted);
+    check(server.wscale.negotiated && server.wscale.send_shift == 1u8);
+    check(server.ecn.negotiated);
+
+    let synack: |sc|::SegmentOut = |sc|::poll_one(@mutable server, @s_tx[..], 105);
+    check(synack.size == 32);
+    let sa_hdr: |tcp|::View = |tcp|::decode(@synack.bytes[0..synack.size]);
+    check((sa_hdr.flags & (|tcp|::SYN | |tcp|::ACK | |tcp|::ECE)) == (|tcp|::SYN | |tcp|::ACK | |tcp|::ECE));
+    check((sa_hdr.flags & |tcp|::CWR) == 0);
+
+    let c1: |base_conn|::Status = |sc|::input_with_ecn(@mutable client, @mutable c_rx[..], @mutable c_rxp[..], @synack.bytes[0..synack.size], false, 110);
+    check(c1 in |base_conn|::Status::Accepted);
+    check(client.wscale.negotiated && client.wscale.send_shift == 1u8);
+    check(client.ecn.negotiated);
+    check(client.phase in |base_conn|::Phase::Open);
+
+    let ack3: |sc|::SegmentOut = |sc|::poll_one(@mutable client, @c_tx[..], 110);
+    check(ack3.size == 20);
+    let ack3_hdr: |tcp|::View = |tcp|::decode(@ack3.bytes[0..ack3.size]);
+    check(ack3_hdr.window == 32768u16); // 65536 >> 1 == 32768!
+    let s2: |base_conn|::Status = |sc|::input_with_ecn(@mutable server, @mutable s_rx[..], @mutable s_rxp[..], @ack3.bytes[0..ack3.size], false, 115);
+    check(s2 in |base_conn|::Status::Accepted);
+    check(server.phase in |base_conn|::Phase::Open);
+    check(server.tx.peer_window == 65536u32);
+
+    // Write 10 KiB (> 4 KiB old ceiling, crossing 32-bit sequence wrap!) and poll GSO batch.
+    mutable payload: [u8; 10240];
+    fill_pattern(@mutable payload[..], 0);
+    let written: u64 = |sc|::write(@mutable client, @mutable c_tx[..], @payload[..]);
+    check(written == 10240);
+
+    let batch: |sc|::SegmentBatch = |sc|::poll_batch(@mutable client, @c_tx[..], 120, 8);
+    check(batch.count == 8); // 7 * 1460 + 20 = 10240!
+    check(batch.total_payload_bytes == 10240);
+
+    // Deliver batch with IP ECN CE mark on segment 2 to verify RFC 3168 CE -> ECE -> CWR!
+    deliver_batch(@mutable server, @mutable s_rx[..], @mutable s_rxp[..], @batch, 0, 125);
+    check(server.ecn.ce_marks == 1);
+    check(server.ecn.echo_pending);
+
+    // Server ACK must carry ECE; client reacts by reducing cwnd without loss and setting CWR.
+    let ack_ece: |sc|::SegmentOut = |sc|::poll_one(@mutable server, @s_tx[..], 125);
+    let ae_hdr: |tcp|::View = |tcp|::decode(@ack_ece.bytes[0..ack_ece.size]);
+    check((ae_hdr.flags & |tcp|::ECE) != 0);
+    let cwnd_before_ecn: u32 = client.tx.cc.cwnd;
+    let c2: |base_conn|::Status = |sc|::input_with_ecn(@mutable client, @mutable c_rx[..], @mutable c_rxp[..], @ack_ece.bytes[0..ack_ece.size], false, 130);
+    check(c2 in |base_conn|::Status::Accepted);
+    check(client.ecn.ece_received == 1);
+    check(client.tx.cc.ecn_events == 1);
+    check(client.tx.cc.loss_events == 0);
+    check(client.tx.cc.cwnd < cwnd_before_ecn);
+    check(client.ecn.cwr_pending);
+
+    // Next data write from client carries CWR, clearing server.ecn.echo_pending!
+    mutable extra: [u8; 64];
+    extra[0] = 0x5au8;
+    check(|sc|::write(@mutable client, @mutable c_tx[..], @extra[..]) == 64);
+    let cwr_seg: |sc|::SegmentOut = |sc|::poll_one(@mutable client, @c_tx[..], 140);
+    let cwr_hdr: |tcp|::View = |tcp|::decode(@cwr_seg.bytes[0..cwr_seg.size]);
+    check((cwr_hdr.flags & |tcp|::CWR) != 0);
+    check(client.ecn.cwr_sent == 1);
+    _ = |sc|::input_with_ecn(@mutable server, @mutable s_rx[..], @mutable s_rxp[..], @cwr_seg.bytes[0..cwr_seg.size], false, 145);
+    check(!server.ecn.echo_pending);
+
+    // Verify all 10,240 + 64 bytes arrived intact across sequence wrap with zero corruption.
+    mutable received: [u8; 10304];
+    let got: u64 = |sc|::read(@mutable server, @s_rx[..], @mutable s_rxp[..], @mutable received[..]);
+    check(got == 10304);
+    check(received[0] == 0u8 && received[255] == 255u8 && received[10239] == 255u8 && received[10240] == 0x5au8);
+}
+
+machine test_rfc6675_multi_loss_sack_recovery()
+    satisfies HighBdpTests::run
+{
+    mutable sb_state: |sb|::Scoreboard;
+    let mss: u32 = 1000;
+    let snd_una: u32 = 10000;
+    let snd_nxt: u32 = 18000; // 8 segments in flight
+    let snd_end: u32 = 20000; // 2 more segments queued
+
+    // Drop segments 0 ([10k..11k)) and 2 ([12k..13k)); receiver SACKs segs 1, 3, 4, 5.
+    |sb|::add_block(@mutable sb_state, snd_una, snd_nxt, 11000, 12000);
+    |sb|::add_block(@mutable sb_state, snd_una, snd_nxt, 13000, 16000);
+    |sb|::recompute_pipe(@mutable sb_state, snd_una, snd_nxt, mss);
+    check(sb_state.sacked_bytes == 4000);
+    check(|sb|::is_lost(@sb_state, snd_una, 10000, mss));
+    check(|sb|::is_lost(@sb_state, snd_una, 12000, mss));
+    check(sb_state.lost_bytes == 2000);
+    check(sb_state.pipe == 2000);
+
+    // Enter RFC 6675 recovery: NextSeg() repairs BOTH holes in ONE RTT!
+    |sb|::enter_recovery(@mutable sb_state, snd_una, snd_nxt);
+    let seg1: |sb|::NextSegment = |sb|::next_segment(@mutable sb_state, snd_una, snd_nxt, snd_end, mss, 6000, 65536);
+    check(seg1.kind == |sb|::SEG_LOST_RETRANSMIT && seg1.start == 10000 && seg1.length == 1000);
+    let seg2: |sb|::NextSegment = |sb|::next_segment(@mutable sb_state, snd_una, snd_nxt, snd_end, mss, 6000, 65536);
+    check(seg2.kind == |sb|::SEG_LOST_RETRANSMIT && seg2.start == 12000 && seg2.length == 1000);
+    let seg3: |sb|::NextSegment = |sb|::next_segment(@mutable sb_state, snd_una, snd_nxt, snd_end, mss, 6000, 65536);
+    check(seg3.kind == |sb|::SEG_NEW_DATA && seg3.start == 18000 && seg3.length == 1000);
+
+    // Partial ACK keeps recovery active; cumulative ACK to recovery_point exits recovery.
+    |sb|::advance_una(@mutable sb_state, 12000, snd_nxt);
+    check(sb_state.in_recovery);
+    |sb|::advance_una(@mutable sb_state, 18000, snd_nxt);
+    check(!sb_state.in_recovery && sb_state.count == 0);
+}
+
+machine test_pluggable_congestion_cubic_bbr_newreno()
+    satisfies HighBdpTests::run
+{
+    check(|cc|::icbrt(0) == 0);
+    check(|cc|::icbrt(1) == 1);
+    check(|cc|::icbrt(27) == 3);
+    check(|cc|::icbrt(1000000) == 100);
+    check(|cc|::icbrt(999999) == 99);
+
+    // 1. CUBIC beta=0.7 multiplicative decrease + cubic recovery growth.
+    mutable cubic: |cc|::Controller = |cc|::init(|cc|::ALGO_CUBIC, 1460, 1048576);
+    check(cubic.cwnd == 14600);
+    |cc|::on_rtt_sample(@mutable cubic, 40);
+    |cc|::on_ack(@mutable cubic, 1460, 100);
+    check(cubic.cwnd == 16060);
+    |cc|::on_congestion(@mutable cubic, 16060, false);
+    check(cubic.cwnd >= 11000 && cubic.cwnd <= 11500);
+    check(cubic.w_max == 16060);
+    let reduced_cwnd: u32 = cubic.cwnd;
+    |cc|::on_ack(@mutable cubic, 1460, 200);
+    |cc|::on_ack(@mutable cubic, 1460, 1200);
+    check(cubic.cwnd > reduced_cwnd);
+
+    // 2. BBR-style delivery-rate & min-RTT pacing tracker.
+    mutable bbr: |cc|::Controller = |cc|::init(|cc|::ALGO_BBR_PACING, 1460, 1048576);
+    |cc|::on_rtt_sample(@mutable bbr, 20);
+    |cc|::on_ack(@mutable bbr, 14600, 1000);
+    |cc|::on_ack(@mutable bbr, 29200, 1050);
+    check(bbr.min_rtt_ms == 20);
+    check(bbr.max_bw_bps > 500000);
+    check(bbr.pacing_rate_bps > 0);
+    |cc|::on_send(@mutable bbr, 14600, 1050);
+    check(|cc|::pacing_deadline(@bbr, 1050) > 1050);
+    check(|cc|::pacing_deadline(@bbr, 2000) == 0);
+
+    // 3. NewReno classic halving & RTO collapse to 1 MSS.
+    mutable reno: |cc|::Controller = |cc|::init(|cc|::ALGO_NEW_RENO, 1460, 1048576);
+    |cc|::on_congestion(@mutable reno, 14600, false);
+    check(reno.cwnd == 7300);
+    |cc|::on_timeout(@mutable reno, 7300);
+    check(reno.cwnd == 1460);
+}
