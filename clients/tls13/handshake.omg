@@ -58,11 +58,13 @@ public const ERR_CERT_MISMATCH: u8 = 5;
 public const ERR_LOW_ORDER_KEY: u8 = 6;
 public const ERR_LIMIT: u8 = 7;
 
-public data Connection {
-    is_server: bool8;
+public data Connection
+    requires self.require_cert == 0u8 || self.cert_verified == 1u8 || self.state < STATE_WAIT_CV || self.state > STATE_ESTABLISHED
+{
+    is_server: u8;
     state: u8;
     error: u8;
-    require_cert: bool8;
+    require_cert: u8;
     sni: [u8; 255];
     sni_len: u64;
     alpn: [u8; 32];
@@ -85,7 +87,7 @@ public data Connection {
     rx_cipher: |rec|::RecordCipher;
     hs_buf: [u8; 16384];
     hs_used: u64;
-    cert_verified: bool8;
+    cert_verified: u8;
 }
 
 public data StepEvent [copy] {
@@ -187,6 +189,7 @@ machine has_downgrade_sentinel(
     sh_random: @[u8]
 ) -> bool8
     requires sh_random.length == 32
+    ensures result == (sh_random[24] == 0x44u8 && sh_random[25] == 0x4fu8 && sh_random[26] == 0x57u8 && sh_random[27] == 0x4eu8 && sh_random[28] == 0x47u8 && sh_random[29] == 0x52u8 && sh_random[30] == 0x44u8 && (sh_random[31] == 0x01u8 || sh_random[31] == 0x00u8))
     reaches none
 {
     sh_random[24] == 0x44u8 && sh_random[25] == 0x4fu8 && sh_random[26] == 0x57u8 && sh_random[27] == 0x4eu8 && sh_random[28] == 0x47u8 && sh_random[29] == 0x52u8
@@ -198,6 +201,12 @@ machine activate_handshake_keys(
     conn: @mutable Connection,
     shared_secret: @[u8; 32]
 )
+    ensures conn.state == old(conn.state)
+    ensures conn.is_server == old(conn.is_server)
+    ensures conn.require_cert == old(conn.require_cert)
+    ensures conn.cert_verified == old(conn.cert_verified)
+    ensures conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0
+    ensures conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0
     reaches none
 {
     mutable zeros32: [u8; 32];
@@ -216,7 +225,7 @@ machine activate_handshake_keys(
 
     let c_keys: |kdf|::TrafficKeys = |kdf|::derive_traffic_keys(@c_hs);
     let s_keys: |kdf|::TrafficKeys = |kdf|::derive_traffic_keys(@s_hs);
-    match conn.is_server {
+    match conn.is_server == 1u8 {
         true -> {
             conn.tx_cipher = |rec|::cipher_init(s_keys);
             conn.rx_cipher = |rec|::cipher_init(c_keys);
@@ -232,6 +241,14 @@ machine activate_handshake_keys(
 machine derive_app_secrets(
     conn: @mutable Connection
 )
+    ensures conn.state == old(conn.state)
+    ensures conn.is_server == old(conn.is_server)
+    ensures conn.require_cert == old(conn.require_cert)
+    ensures conn.cert_verified == old(conn.cert_verified)
+    ensures conn.tx_cipher.active == old(conn.tx_cipher.active)
+    ensures conn.tx_cipher.seq == old(conn.tx_cipher.seq)
+    ensures conn.rx_cipher.active == old(conn.rx_cipher.active)
+    ensures conn.rx_cipher.seq == old(conn.rx_cipher.seq)
     reaches none
 {
     mutable zeros32: [u8; 32];
@@ -266,12 +283,20 @@ public machine client_begin(
     out: @mutable [u8]
 ) -> u64
     ensures result <= out.length
+    ensures (conn.require_cert == 1u8) == require_cert
+    ensures conn.is_server == 0u8 && conn.cert_verified == 0u8
+    ensures conn.tx_cipher.active == |rec|::CIPHER_INACTIVE && conn.rx_cipher.active == |rec|::CIPHER_INACTIVE
+    ensures !(result == 0) || (conn.state == STATE_FAILED)
+    ensures !(result > 0) || (conn.state == STATE_WAIT_SH)
     reaches none
 {
     mutable fresh: Connection;
-    fresh.is_server = false;
+    fresh.is_server = 0u8;
     fresh.state = STATE_INIT;
-    fresh.require_cert = require_cert;
+    fresh.require_cert = match require_cert {
+        true -> 1u8,
+        false -> 0u8
+    };
     fresh.local_random = $random;
     fresh.local_scalar = $eph_scalar;
     fresh.local_pubkey = |dh|::x25519_public(eph_scalar);
@@ -313,7 +338,13 @@ public machine client_begin(
         dst: @mutable [u8]
     ) -> u64
         requires host.length <= 253 && proto.length <= 32 && dst.length >= 512
-        ensures result <= dst.length
+        ensures result > 0 && result <= dst.length
+        ensures c.state == STATE_WAIT_SH
+        ensures c.is_server == old(c.is_server)
+        ensures c.require_cert == old(c.require_cert)
+        ensures c.cert_verified == old(c.cert_verified)
+        ensures c.tx_cipher.active == old(c.tx_cipher.active)
+        ensures c.rx_cipher.active == old(c.rx_cipher.active)
     {
         // Build extensions into a temporary buffer with immutable SSA offsets (max 372 <= 384).
         mutable ext: [u8; 384];
@@ -539,7 +570,12 @@ machine verify_cert_sni(
 
 // Process one incoming TLS record prefix from `wire_bytes`.
 // Returns EV_NEED_MORE if `wire_bytes` does not yet hold a complete TLS record.
-// Never writes application plaintext to `app_out` before `STATE_ESTABLISHED`!
+// Formally proves RFC 8446 client security invariants:
+//   - Fail-closed absorption on STATE_FAILED and STATE_CLOSED
+//   - Zero application plaintext released before STATE_ESTABLISHED and active rx_cipher
+//   - Non-bypassable certificate enforcement when `require_cert` is enabled
+//   - Fresh active application traffic ciphers (seq == 0) upon EV_ESTABLISHED
+//   - Fresh active ratcheted rx_cipher (seq == 0) upon EV_KEY_UPDATED
 public machine client_step(
     conn: @mutable Connection,
     wire_bytes: @[u8],
@@ -547,6 +583,18 @@ public machine client_step(
     flight_out: @mutable [u8]
 ) -> StepEvent
     ensures result.consumed <= wire_bytes.length && result.app_data_len <= app_out.length && result.flight_len <= flight_out.length
+    ensures conn.require_cert == old(conn.require_cert)
+    ensures !(old(conn.state) == STATE_FAILED)
+        || ((conn.state == STATE_FAILED && result.kind == EV_ERROR && result.consumed == 0 && result.app_data_len == 0 && result.flight_len == 0))
+    ensures !(old(conn.state) == STATE_CLOSED)
+        || ((conn.state == STATE_CLOSED && result.kind == EV_CLOSE_NOTIFY && result.consumed == 0 && result.app_data_len == 0 && result.flight_len == 0))
+    ensures !(result.kind != EV_APP_DATA) || (result.app_data_len == 0)
+    ensures !(result.kind == EV_APP_DATA) || ((old(conn.state) == STATE_ESTABLISHED && conn.state == STATE_ESTABLISHED && old(conn.rx_cipher.active) == 1u8))
+    ensures !(old(conn.state) != STATE_ESTABLISHED) || ((result.kind != EV_APP_DATA && result.app_data_len == 0))
+    ensures !(result.kind == EV_ESTABLISHED)
+        || ((conn.state == STATE_ESTABLISHED && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0 && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0))
+    ensures !(result.kind == EV_KEY_UPDATED)
+        || ((old(conn.state) == STATE_ESTABLISHED && conn.state == STATE_ESTABLISHED && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0))
     reaches none
 {
     let have5: bool8 = wire_bytes.length >= 5;
@@ -570,7 +618,8 @@ public machine client_step(
         rec_type == |rec|::RECORD_CHANGE_CIPHER_SPEC -> StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: total, .. },
         rec_type == |rec|::RECORD_ALERT && conn.state == STATE_WAIT_SH -> StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: total, .. },
         conn.state == STATE_WAIT_SH && rec_type == |rec|::RECORD_HANDSHAKE -> handle_server_hello(conn, @wire_bytes[0..total], total),
-        rec_type == |rec|::RECORD_APP_DATA && conn.rx_cipher.active -> handle_encrypted(conn, @wire_bytes[0..total], total, app_out, flight_out),
+        rec_type == |rec|::RECORD_APP_DATA && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE ->
+            handle_encrypted(conn, @wire_bytes[0..total], total, app_out, flight_out),
         _ -> StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: total, .. }
     }
 
@@ -579,8 +628,13 @@ public machine client_step(
         rec_bytes: @[u8],
         tot: u64
     ) -> StepEvent
-        requires rec_bytes.length == tot && tot >= 5
+        requires rec_bytes.length == tot && tot >= 5 && c.state == STATE_WAIT_SH
         ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len == 0
+        ensures result.kind != EV_APP_DATA
+        ensures c.require_cert == old(c.require_cert) && c.cert_verified == old(c.cert_verified)
+        ensures !(result.kind == EV_HANDSHAKE_PROGRESS)
+            || ((c.state == STATE_WAIT_EE && c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
+        ensures !(result.kind != EV_HANDSHAKE_PROGRESS) || ((result.kind == EV_ERROR && c.state == STATE_FAILED))
     {
         let hs: @[u8] = @rec_bytes[5..tot];
         let min_ok: bool8 = hs.length >= 44 && hs[0] == HS_SERVER_HELLO;
@@ -656,11 +710,19 @@ public machine client_step(
         app_dst: @mutable [u8],
         fl_dst: @mutable [u8]
     ) -> StepEvent
-        requires rec_bytes.length == tot && tot >= 5
+        requires rec_bytes.length == tot && tot >= 5 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.state != STATE_FAILED && c.state != STATE_CLOSED
         ensures result.consumed <= tot && result.app_data_len <= app_dst.length && result.flight_len <= fl_dst.length
+        ensures c.require_cert == old(c.require_cert)
+        ensures !(result.kind != EV_APP_DATA) || (result.app_data_len == 0)
+        ensures !(result.kind == EV_APP_DATA) || ((old(c.state) == STATE_ESTABLISHED && c.state == STATE_ESTABLISHED))
+        ensures !(old(c.state) != STATE_ESTABLISHED) || ((result.kind != EV_APP_DATA && result.app_data_len == 0))
+        ensures !(result.kind == EV_ESTABLISHED)
+            || ((c.state == STATE_ESTABLISHED && c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
+        ensures !(result.kind == EV_KEY_UPDATED)
+            || ((old(c.state) == STATE_ESTABLISHED && c.state == STATE_ESTABLISHED && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
     {
         mutable plain: [u8; 16384];
-        let dec: |rec|::DecryptResult = |rec|::decrypt_record(@mutable c.rx_cipher, rec_bytes, @mutable plain[..]);
+        let dec: |rec|::DecryptResult = |rec|::decrypt_record_preserving(@mutable c.rx_cipher, rec_bytes, @mutable plain, 0);
         let ev: StepEvent = match dec.status != |rec|::OK {
             true -> {
                 c.state = STATE_FAILED;
@@ -681,53 +743,105 @@ public machine client_step(
         fl_dst: @mutable [u8]
     ) -> StepEvent
         ensures result.consumed <= tot && result.app_data_len <= app_dst.length && result.flight_len <= fl_dst.length
+        ensures c.require_cert == old(c.require_cert)
+        ensures !(result.kind != EV_APP_DATA) || (result.app_data_len == 0)
+        ensures !(result.kind == EV_APP_DATA) || ((old(c.state) == STATE_ESTABLISHED && c.state == STATE_ESTABLISHED))
+        ensures !(old(c.state) != STATE_ESTABLISHED) || ((result.kind != EV_APP_DATA && result.app_data_len == 0))
+        ensures !(result.kind == EV_ESTABLISHED)
+            || ((c.state == STATE_ESTABLISHED && c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
+        ensures !(result.kind == EV_KEY_UPDATED)
+            || ((old(c.state) == STATE_ESTABLISHED && c.state == STATE_ESTABLISHED && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
     {
-        let ev: StepEvent = match {
-            itype == |rec|::RECORD_ALERT -> {
-                let is_close: bool8 = plain.length >= 2 && plain[1] == 0u8;
-                match is_close {
-                    true -> {
-                        c.state = STATE_CLOSED;
-                        StepEvent { kind: EV_CLOSE_NOTIFY, consumed: tot, .. }
-                    },
-                    false -> {
-                        c.state = STATE_FAILED;
-                        c.error = ERR_PROTOCOL;
-                        StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: tot, .. }
-                    }
-                }
-            },
-            // Soundness invariant: ZERO application data accepted before STATE_ESTABLISHED!
-            itype == |rec|::RECORD_APP_DATA -> {
-                match c.state != STATE_ESTABLISHED {
-                    true -> {
-                        c.state = STATE_FAILED;
-                        c.error = ERR_PROTOCOL;
-                        StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: tot, .. }
-                    },
-                    false -> {
-                        let fits: bool8 = plain.length <= app_dst.length;
-                        let copied: bool8 = fits && (plain.length == 0 || |slice|::copy_range::<u8>(plain, app_dst, 0, 0, plain.length));
-                        match copied {
-                            true -> StepEvent {
-                                    kind: EV_APP_DATA,
-                                    consumed: tot,
-                                    app_data_len: plain.length,
-                                    ..
-                                },
-                            false -> StepEvent { kind: EV_ERROR, error: ERR_LIMIT, consumed: tot, .. }
-                        }
-                    }
-                }
-            },
+        transition {
+            itype == |rec|::RECORD_ALERT -> handle_alert_inner(c, plain, tot),
+            itype == |rec|::RECORD_APP_DATA -> handle_app_inner(c, plain, tot, app_dst),
             itype == |rec|::RECORD_HANDSHAKE -> consume_hs_bytes(c, plain, tot, fl_dst),
-            _ -> {
-                c.state = STATE_FAILED;
-                c.error = ERR_PROTOCOL;
-                StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: tot, .. }
-            }
-        };
-        ev
+            _ -> fail_inner(c, ERR_PROTOCOL, tot)
+        }
+    }
+
+    machine fail_inner(
+        c: @mutable Connection,
+        err: u8,
+        tot: u64
+    ) -> StepEvent
+        ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len == 0
+        ensures result.kind == EV_ERROR && c.state == STATE_FAILED
+        ensures c.require_cert == old(c.require_cert) && c.cert_verified == old(c.cert_verified)
+    {
+        c.state = STATE_FAILED;
+        c.error = err;
+        StepEvent { kind: EV_ERROR, error: err, consumed: tot, .. }
+    }
+
+    machine handle_alert_inner(
+        c: @mutable Connection,
+        plain: @[u8],
+        tot: u64
+    ) -> StepEvent
+        ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len == 0
+        ensures result.kind != EV_APP_DATA && result.kind != EV_ESTABLISHED && result.kind != EV_KEY_UPDATED
+        ensures c.state == STATE_CLOSED || c.state == STATE_FAILED
+        ensures c.require_cert == old(c.require_cert) && c.cert_verified == old(c.cert_verified)
+    {
+        let is_close: bool8 = plain.length >= 2 && plain[1] == 0u8;
+        transition is_close {
+            true -> close_inner(c, tot),
+            false -> fail_inner(c, ERR_PROTOCOL, tot)
+        }
+    }
+
+    machine close_inner(
+        c: @mutable Connection,
+        tot: u64
+    ) -> StepEvent
+        ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len == 0
+        ensures result.kind == EV_CLOSE_NOTIFY && c.state == STATE_CLOSED
+        ensures c.require_cert == old(c.require_cert) && c.cert_verified == old(c.cert_verified)
+    {
+        c.state = STATE_CLOSED;
+        StepEvent { kind: EV_CLOSE_NOTIFY, consumed: tot, .. }
+    }
+
+    machine handle_app_inner(
+        c: @mutable Connection,
+        plain: @[u8],
+        tot: u64,
+        app_dst: @mutable [u8]
+    ) -> StepEvent
+        ensures result.consumed <= tot && result.app_data_len <= app_dst.length && result.flight_len == 0
+        ensures c.require_cert == old(c.require_cert) && c.cert_verified == old(c.cert_verified)
+        ensures result.kind != EV_ESTABLISHED && result.kind != EV_KEY_UPDATED
+        ensures result.kind == EV_APP_DATA || result.app_data_len == 0
+        ensures result.kind != EV_APP_DATA || (old(c.state) == STATE_ESTABLISHED && c.state == STATE_ESTABLISHED)
+        ensures old(c.state) == STATE_ESTABLISHED || (result.kind != EV_APP_DATA && result.app_data_len == 0 && c.state == STATE_FAILED)
+        ensures old(c.state) != STATE_ESTABLISHED || c.state == STATE_ESTABLISHED
+    {
+        transition c.state != STATE_ESTABLISHED {
+            true -> fail_inner(c, ERR_PROTOCOL, tot),
+            false -> copy_app_inner(plain, tot, app_dst)
+        }
+    }
+
+    machine copy_app_inner(
+        plain: @[u8],
+        tot: u64,
+        app_dst: @mutable [u8]
+    ) -> StepEvent
+        ensures result.consumed <= tot && result.app_data_len <= app_dst.length && result.flight_len == 0
+        ensures result.kind == EV_APP_DATA || (result.kind == EV_ERROR && result.app_data_len == 0)
+    {
+        let fits: bool8 = plain.length <= app_dst.length;
+        let copied: bool8 = fits && (plain.length == 0 || |slice|::copy_range::<u8>(plain, app_dst, 0, 0, plain.length));
+        transition copied {
+            true -> StepEvent {
+                    kind: EV_APP_DATA,
+                    consumed: tot,
+                    app_data_len: plain.length,
+                    ..
+                },
+            false -> StepEvent { kind: EV_ERROR, error: ERR_LIMIT, consumed: tot, .. }
+        }
     }
 
     machine consume_hs_bytes(
@@ -737,31 +851,65 @@ public machine client_step(
         fl_dst: @mutable [u8]
     ) -> StepEvent
         ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len <= fl_dst.length
+        ensures c.require_cert == old(c.require_cert)
+        ensures result.kind != EV_APP_DATA
+        ensures !(result.kind == EV_ESTABLISHED)
+            || ((c.state == STATE_ESTABLISHED && c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
+        ensures !(result.kind == EV_KEY_UPDATED)
+            || ((old(c.state) == STATE_ESTABLISHED && c.state == STATE_ESTABLISHED && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
     {
         let used: u64 = c.hs_used;
         let fits: bool8 = used <= 16384 && incoming.length <= 16384 - used;
         let copied: bool8 = fits && (incoming.length == 0 || |slice|::copy_range::<u8>(incoming, @mutable c.hs_buf[..], 0, used, incoming.length));
-        let ev: StepEvent = match !copied {
-            true -> {
-                c.state = STATE_FAILED;
-                c.error = ERR_LIMIT;
-                StepEvent { kind: EV_ERROR, error: ERR_LIMIT, consumed: tot, .. }
-            },
-            false -> {
-                c.hs_used = used + incoming.length;
-                drain_hs_msgs(c, tot, fl_dst, 16)
-            }
+        transition !copied {
+            true -> fail_inner(c, ERR_LIMIT, tot),
+            false -> append_and_drain(c, used + incoming.length, tot, fl_dst)
+        }
+    }
+
+    machine append_and_drain(
+        c: @mutable Connection,
+        new_used: u64,
+        tot: u64,
+        fl_dst: @mutable [u8]
+    ) -> StepEvent
+        ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len <= fl_dst.length
+        ensures c.require_cert == old(c.require_cert)
+        ensures result.kind != EV_APP_DATA
+        ensures !(result.kind == EV_ESTABLISHED)
+            || ((c.state == STATE_ESTABLISHED && c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
+        ensures !(result.kind == EV_KEY_UPDATED)
+            || ((old(c.state) == STATE_ESTABLISHED && c.state == STATE_ESTABLISHED && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
+    {
+        c.hs_used = new_used;
+        let er: u8 = c.require_cert;
+        let was_est: u8 = match c.state == STATE_ESTABLISHED {
+            true -> 1u8,
+            false -> 0u8
         };
-        ev
+        let fl_cap: u64 = fl_dst.length;
+        drain_hs_msgs(c, tot, fl_dst, 16, er, was_est, fl_cap)
     }
 
     machine drain_hs_msgs(
         c: @mutable Connection,
         tot: u64,
         fl_dst: @mutable [u8],
-        budget: u64
+        budget: u64,
+        entry_req [erased]: u8,
+        was_est [erased]: u8,
+        fl_cap [erased]: u64
     ) -> StepEvent
-        ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len <= fl_dst.length
+        requires fl_dst.length == fl_cap
+        requires c.require_cert == entry_req
+        requires c.state != STATE_ESTABLISHED || was_est == 1u8
+        ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len <= fl_cap
+        ensures c.require_cert == entry_req
+        ensures result.kind != EV_APP_DATA
+        ensures !(result.kind == EV_ESTABLISHED)
+            || ((c.state == STATE_ESTABLISHED && c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
+        ensures !(result.kind == EV_KEY_UPDATED)
+            || ((was_est == 1u8 && c.state == STATE_ESTABLISHED && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
         terminates by budget
     {
         let used: u64 = match c.hs_used <= 16384 {
@@ -775,27 +923,50 @@ public machine client_step(
         };
         let mtotal: u64 = 4 +| mlen;
         let have_msg: bool8 = have4 && mtotal >= 4 && mtotal <= used && mtotal <= 16384;
-        let step_ev: StepEvent = match {
+        transition {
             !have_msg -> StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. },
             budget == 0 -> StepEvent { kind: EV_ERROR, error: ERR_LIMIT, consumed: tot, .. },
-            _ -> {
-                let mtype: u8 = c.hs_buf[0];
-                mutable msg: [u8; 16384];
-                _ = |slice|::copy_range::<u8>(@c.hs_buf[0..mtotal], @mutable msg[..], 0, 0, mtotal);
-                let rem: u64 = used - mtotal;
-                match rem > 0 {
-                    true -> {
-                        shift_left(@mutable c.hs_buf, mtotal, rem, 0);
-                    },
-                    false -> {}
-                };
-                c.hs_used = rem;
-                handle_hs_message(c, mtype, @msg[0..mtotal], tot, fl_dst)
-            }
+            _ -> pop_and_continue(c, used, mtotal, tot, fl_dst, budget, entry_req, was_est, fl_cap)
+        }
+    }
+
+    machine pop_and_continue(
+        c: @mutable Connection,
+        used: u64,
+        mtotal: u64,
+        tot: u64,
+        fl_dst: @mutable [u8],
+        budget: u64,
+        entry_req [erased]: u8,
+        was_est [erased]: u8,
+        fl_cap [erased]: u64
+    ) -> StepEvent
+        requires fl_dst.length == fl_cap && used <= 16384 && mtotal >= 4 && mtotal <= used && budget > 0
+        requires c.require_cert == entry_req
+        requires c.state != STATE_ESTABLISHED || was_est == 1u8
+        ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len <= fl_cap
+        ensures c.require_cert == entry_req
+        ensures result.kind != EV_APP_DATA
+        ensures !(result.kind == EV_ESTABLISHED)
+            || ((c.state == STATE_ESTABLISHED && c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
+        ensures !(result.kind == EV_KEY_UPDATED)
+            || ((was_est == 1u8 && c.state == STATE_ESTABLISHED && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
+    {
+        let mtype: u8 = c.hs_buf[0];
+        mutable msg: [u8; 16384];
+        _ = |slice|::copy_range::<u8>(@c.hs_buf[0..mtotal], @mutable msg[..], 0, 0, mtotal);
+        let rem: u64 = used - mtotal;
+        match rem > 0 {
+            true -> {
+                shift_left(@mutable c.hs_buf, mtotal, rem, 0);
+            },
+            false -> {}
         };
-        let keep_draining: bool8 = have_msg && budget > 0 && step_ev.kind == EV_HANDSHAKE_PROGRESS && c.hs_used >= 4;
+        c.hs_used = rem;
+        let step_ev: StepEvent = handle_hs_message(c, mtype, @msg[0..mtotal], tot, fl_dst);
+        let keep_draining: bool8 = step_ev.kind == EV_HANDSHAKE_PROGRESS && c.hs_used >= 4;
         transition keep_draining {
-            true -> drain_hs_msgs(c, tot, fl_dst, budget - 1),
+            true -> drain_hs_msgs(c, tot, fl_dst, budget - 1, entry_req, was_est, fl_cap),
             false -> step_ev
         }
     }
@@ -830,11 +1001,18 @@ public machine client_step(
     ) -> StepEvent
         requires msg.length >= 4
         ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len <= fl_dst.length
+        ensures c.require_cert == old(c.require_cert)
+        ensures result.kind != EV_APP_DATA
+        ensures !(result.kind == EV_HANDSHAKE_PROGRESS) || ((c.state != STATE_ESTABLISHED || old(c.state) == STATE_ESTABLISHED))
+        ensures !(result.kind == EV_ESTABLISHED)
+            || ((c.state == STATE_ESTABLISHED && c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
+        ensures !(result.kind == EV_KEY_UPDATED)
+            || ((old(c.state) == STATE_ESTABLISHED && c.state == STATE_ESTABLISHED && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
     {
         let ev: StepEvent = match {
             mtype == HS_ENCRYPTED_EXTENSIONS && c.state == STATE_WAIT_EE -> {
                 |kdf|::hasher_update(@mutable c.transcript, msg);
-                c.state = match c.require_cert {
+                c.state = match c.require_cert != 0u8 {
                     true -> STATE_WAIT_CERT,
                     false -> STATE_WAIT_FINISHED
                 };
@@ -850,7 +1028,7 @@ public machine client_step(
                         StepEvent { kind: EV_ERROR, error: ERR_CERT_MISMATCH, consumed: tot, .. }
                     },
                     false -> {
-                        c.cert_verified = true;
+                        c.cert_verified = 1u8;
                         c.state = STATE_WAIT_CV;
                         StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: tot, .. }
                     }
@@ -915,12 +1093,17 @@ public machine client_step(
         tot: u64,
         fl_dst: @mutable [u8]
     ) -> StepEvent
-        requires msg.length >= 4
+        requires msg.length >= 4 && c.state == STATE_WAIT_FINISHED
         ensures result.consumed <= tot && result.app_data_len == 0 && result.flight_len <= fl_dst.length
+        ensures c.require_cert == old(c.require_cert) && c.cert_verified == old(c.cert_verified)
+        ensures result.kind != EV_APP_DATA && result.kind != EV_HANDSHAKE_PROGRESS && result.kind != EV_KEY_UPDATED
+        ensures !(result.kind == EV_ESTABLISHED)
+            || ((c.state == STATE_ESTABLISHED && c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
+        ensures !(result.kind != EV_ESTABLISHED) || ((result.kind == EV_ERROR && c.state == STATE_FAILED))
     {
         let th_before: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
         let expected_sf: [u8; 32] = compute_finished_mac(@c.server_hs_secret, @th_before);
-        let mac_ok: bool8 = msg.length == 36 && |kdf|::ct_eq(@expected_sf[..], @msg[4..36]);
+        let mac_ok: bool8 = msg.length == 36 && |kdf|::ct_eq32(@expected_sf[..], @msg[4..36]);
         let ev: StepEvent = match !mac_ok {
             true -> {
                 c.state = STATE_FAILED;
@@ -970,10 +1153,14 @@ public machine server_accept_client_hello(
     flight_out: @mutable [u8]
 ) -> u64
     ensures result <= flight_out.length
+    ensures conn.is_server == 1u8
+    ensures !(result == 0) || (conn.state == STATE_FAILED)
+    ensures !(result > 0)
+        || ((conn.state == STATE_WAIT_FINISHED && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0 && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0))
     reaches none
 {
     mutable fresh: Connection;
-    fresh.is_server = true;
+    fresh.is_server = 1u8;
     fresh.state = STATE_INIT;
     fresh.local_random = $random;
     fresh.local_scalar = $eph_scalar;
@@ -1002,8 +1189,12 @@ public machine server_accept_client_hello(
         hs: @[u8],
         dst: @mutable [u8]
     ) -> u64
-        requires hs.length >= 46 && dst.length >= 256
+        requires hs.length >= 46 && dst.length >= 256 && c.is_server == 1u8 && c.require_cert == 0u8
         ensures result <= dst.length
+        ensures c.is_server == 1u8
+        ensures !(result == 0) || (c.state == STATE_FAILED)
+        ensures !(result > 0)
+            || ((c.state == STATE_WAIT_FINISHED && c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
     {
         let sid_len: u64 = hs[38] as u64;
         let cs_off: u64 = 39 + sid_len;
@@ -1115,7 +1306,11 @@ public machine server_accept_client_hello(
                         c.state = STATE_WAIT_FINISHED;
                         sh_rec_len + enc_len
                     },
-                    false -> 0
+                    false -> {
+                        c.state = STATE_FAILED;
+                        c.error = ERR_LIMIT;
+                        0
+                    }
                 }
             }
         };
@@ -1190,12 +1385,24 @@ public machine server_accept_client_hello(
 }
 
 // Pure-Omega TLS 1.3 Server: process Client Finished or encrypted application data.
+// Formally proves RFC 8446 server security invariants:
+//   - Fail-closed absorption on STATE_FAILED and STATE_CLOSED
+//   - Zero application plaintext released before STATE_ESTABLISHED and active rx_cipher
+//   - Fresh active client application receive cipher (seq == 0) upon EV_ESTABLISHED
 public machine server_step(
     conn: @mutable Connection,
     wire_bytes: @[u8],
     app_out: @mutable [u8]
 ) -> StepEvent
     ensures result.consumed <= wire_bytes.length && result.app_data_len <= app_out.length
+    ensures !(old(conn.state) == STATE_FAILED) || ((conn.state == STATE_FAILED && result.kind == EV_ERROR && result.consumed == 0 && result.app_data_len == 0))
+    ensures !(old(conn.state) == STATE_CLOSED)
+        || ((conn.state == STATE_CLOSED && result.kind == EV_CLOSE_NOTIFY && result.consumed == 0 && result.app_data_len == 0))
+    ensures !(result.kind != EV_APP_DATA) || (result.app_data_len == 0)
+    ensures !(result.kind == EV_APP_DATA) || ((old(conn.state) == STATE_ESTABLISHED && conn.state == STATE_ESTABLISHED && old(conn.rx_cipher.active) == 1u8))
+    ensures !(old(conn.state) != STATE_ESTABLISHED) || ((result.kind != EV_APP_DATA && result.app_data_len == 0))
+    ensures !(result.kind == EV_ESTABLISHED)
+        || ((old(conn.state) == STATE_WAIT_FINISHED && conn.state == STATE_ESTABLISHED && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE && conn.rx_cipher.seq == 0))
     reaches none
 {
     let have5: bool8 = wire_bytes.length >= 5;
@@ -1207,9 +1414,10 @@ public machine server_step(
     let have_rec: bool8 = have5 && rec_len <= |rec|::MAX_CIPHERTEXT && total <= wire_bytes.length;
     transition {
         conn.state == STATE_FAILED -> StepEvent { kind: EV_ERROR, error: conn.error, .. },
+        conn.state == STATE_CLOSED -> StepEvent { kind: EV_CLOSE_NOTIFY, .. },
         !have5 || !have_rec -> StepEvent { kind: EV_NEED_MORE, .. },
         wire_bytes[0] == |rec|::RECORD_CHANGE_CIPHER_SPEC -> StepEvent { kind: EV_HANDSHAKE_PROGRESS, consumed: total, .. },
-        wire_bytes[0] == |rec|::RECORD_APP_DATA && conn.rx_cipher.active -> process_srv_rec(conn, @wire_bytes[0..total], total, app_out),
+        wire_bytes[0] == |rec|::RECORD_APP_DATA && conn.rx_cipher.active == |rec|::CIPHER_ACTIVE -> process_srv_rec(conn, @wire_bytes[0..total], total, app_out),
         _ -> StepEvent { kind: EV_ERROR, error: ERR_PROTOCOL, consumed: total, .. }
     }
 
@@ -1219,11 +1427,16 @@ public machine server_step(
         tot: u64,
         app_dst: @mutable [u8]
     ) -> StepEvent
-        requires rec_bytes.length == tot && tot >= 5
+        requires rec_bytes.length == tot && tot >= 5 && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.state != STATE_FAILED && c.state != STATE_CLOSED
         ensures result.consumed <= tot && result.app_data_len <= app_dst.length
+        ensures !(result.kind != EV_APP_DATA) || (result.app_data_len == 0)
+        ensures !(result.kind == EV_APP_DATA) || ((old(c.state) == STATE_ESTABLISHED && c.state == STATE_ESTABLISHED))
+        ensures !(old(c.state) != STATE_ESTABLISHED) || ((result.kind != EV_APP_DATA && result.app_data_len == 0))
+        ensures !(result.kind == EV_ESTABLISHED)
+            || ((old(c.state) == STATE_WAIT_FINISHED && c.state == STATE_ESTABLISHED && c.rx_cipher.active == |rec|::CIPHER_ACTIVE && c.rx_cipher.seq == 0))
     {
         mutable plain: [u8; 16384];
-        let dec: |rec|::DecryptResult = |rec|::decrypt_record(@mutable c.rx_cipher, rec_bytes, @mutable plain[..]);
+        let dec: |rec|::DecryptResult = |rec|::decrypt_record_preserving(@mutable c.rx_cipher, rec_bytes, @mutable plain, 0);
         let ev: StepEvent = match dec.status != |rec|::OK {
             true -> {
                 c.state = STATE_FAILED;
@@ -1235,7 +1448,7 @@ public machine server_step(
                     dec.inner_type == |rec|::RECORD_HANDSHAKE && c.state == STATE_WAIT_FINISHED -> {
                         let th: [u8; 32] = |kdf|::hasher_digest(@c.transcript);
                         let expected_cf: [u8; 32] = compute_finished_mac(@c.client_hs_secret, @th);
-                        let ok_cf: bool8 = dec.plaintext_len == 36 && plain[0] == HS_FINISHED && |kdf|::ct_eq(@expected_cf[..], @plain[4..36]);
+                        let ok_cf: bool8 = dec.plaintext_len == 36 && plain[0] == HS_FINISHED && |kdf|::ct_eq32(@expected_cf[..], @plain[4..36]);
                         match ok_cf {
                             true -> {
                                 c.rx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@c.client_app_secret));
@@ -1290,6 +1503,11 @@ public machine write_app_data(
     out: @mutable [u8]
 ) -> u64
     ensures result <= out.length
+    ensures conn.state == old(conn.state)
+    ensures !(old(conn.state) != STATE_ESTABLISHED) || ((result == 0 && conn.tx_cipher.seq == old(conn.tx_cipher.seq)))
+    ensures !(result == 0) || (conn.tx_cipher.seq == old(conn.tx_cipher.seq))
+    ensures !(result > 0)
+        || (old(conn.state) == STATE_ESTABLISHED && old(conn.tx_cipher.active) == 1u8 && old(conn.tx_cipher.seq) < 0xffffffffffffffffu64 && conn.tx_cipher.seq == old(conn.tx_cipher.seq) + 1)
     reaches none
 {
     transition conn.state != STATE_ESTABLISHED {
@@ -1304,31 +1522,59 @@ public machine write_key_update(
     out: @mutable [u8]
 ) -> u64
     ensures result <= out.length
+    ensures conn.state == old(conn.state)
+    ensures old(conn.state) == STATE_ESTABLISHED || (result == 0 && conn.tx_cipher.seq == old(conn.tx_cipher.seq))
+    ensures result != 0 || conn.tx_cipher.seq == old(conn.tx_cipher.seq)
+    ensures result == 0 || (old(conn.state) == STATE_ESTABLISHED && conn.tx_cipher.active == |rec|::CIPHER_ACTIVE && conn.tx_cipher.seq == 0)
     reaches none
 {
-    let ku_msg: [u8; 5] = [HS_KEY_UPDATE, 0u8, 0u8, 1u8, 0u8]; // update_not_requested
-    let w: u64 = match conn.state == STATE_ESTABLISHED {
-        true -> |rec|::encrypt_record(@mutable conn.tx_cipher, |rec|::RECORD_HANDSHAKE, @ku_msg[..], out),
-        false -> 0
-    };
-    match w > 0 {
-        true -> {
-            match conn.is_server {
-                true -> {
-                    let ns: [u8; 32] = |kdf|::update_traffic_secret(@conn.server_app_secret);
-                    conn.server_app_secret = ns;
-                    conn.tx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@ns));
-                },
-                false -> {
-                    let nc: [u8; 32] = |kdf|::update_traffic_secret(@conn.client_app_secret);
-                    conn.client_app_secret = nc;
-                    conn.tx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@nc));
-                }
-            };
-        },
-        false -> {}
-    };
-    w
+    transition conn.state != STATE_ESTABLISHED {
+        true -> 0,
+        false -> emit_and_ratchet(conn, out)
+    }
+
+    machine emit_and_ratchet(
+        c: @mutable Connection,
+        dst: @mutable [u8]
+    ) -> u64
+        requires c.state == STATE_ESTABLISHED
+        ensures result <= dst.length
+        ensures c.state == STATE_ESTABLISHED
+        ensures result != 0 || c.tx_cipher.seq == old(c.tx_cipher.seq)
+        ensures result == 0 || (c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0)
+    {
+        let ku_msg: [u8; 5] = [HS_KEY_UPDATE, 0u8, 0u8, 1u8, 0u8]; // update_not_requested
+        let w: u64 = |rec|::encrypt_record(@mutable c.tx_cipher, |rec|::RECORD_HANDSHAKE, @ku_msg[..], dst);
+        transition w == 0 {
+            true -> 0,
+            false -> ratchet_tx(c, w)
+        }
+    }
+
+    machine ratchet_tx(
+        c: @mutable Connection,
+        written: u64
+    ) -> u64
+        requires c.state == STATE_ESTABLISHED && written > 0
+        ensures result == written
+        ensures c.state == STATE_ESTABLISHED
+        ensures c.tx_cipher.active == |rec|::CIPHER_ACTIVE && c.tx_cipher.seq == 0
+    {
+        let next_secret: [u8; 32] = match c.is_server == 1u8 {
+            true -> {
+                let ns: [u8; 32] = |kdf|::update_traffic_secret(@c.server_app_secret);
+                c.server_app_secret = ns;
+                ns
+            },
+            false -> {
+                let nc: [u8; 32] = |kdf|::update_traffic_secret(@c.client_app_secret);
+                c.client_app_secret = nc;
+                nc
+            }
+        };
+        c.tx_cipher = |rec|::cipher_init(|kdf|::derive_traffic_keys(@next_secret));
+        written
+    }
 }
 
 // Emit encrypted TLS 1.3 close_notify alert (level=1 warning, description=0 close_notify).
@@ -1337,18 +1583,41 @@ public machine write_close_notify(
     out: @mutable [u8]
 ) -> u64
     ensures result <= out.length
+    ensures old(conn.state) == STATE_ESTABLISHED || (result == 0 && conn.state == old(conn.state) && conn.tx_cipher.seq == old(conn.tx_cipher.seq))
+    ensures result != 0 || (conn.state == old(conn.state) && conn.tx_cipher.seq == old(conn.tx_cipher.seq))
+    ensures result == 0 || (old(conn.state) == STATE_ESTABLISHED && conn.state == STATE_CLOSED)
     reaches none
 {
-    let alert: [u8; 2] = [1u8, 0u8];
-    let w: u64 = match conn.state == STATE_ESTABLISHED {
-        true -> |rec|::encrypt_record(@mutable conn.tx_cipher, |rec|::RECORD_ALERT, @alert[..], out),
-        false -> 0
-    };
-    match w > 0 {
-        true -> {
-            conn.state = STATE_CLOSED;
-        },
-        false -> {}
-    };
-    w
+    transition conn.state != STATE_ESTABLISHED {
+        true -> 0,
+        false -> emit_close(conn, out)
+    }
+
+    machine emit_close(
+        c: @mutable Connection,
+        dst: @mutable [u8]
+    ) -> u64
+        requires c.state == STATE_ESTABLISHED
+        ensures result <= dst.length
+        ensures result != 0 || (c.state == STATE_ESTABLISHED && c.tx_cipher.seq == old(c.tx_cipher.seq))
+        ensures result == 0 || c.state == STATE_CLOSED
+    {
+        let alert: [u8; 2] = [1u8, 0u8];
+        let w: u64 = |rec|::encrypt_record(@mutable c.tx_cipher, |rec|::RECORD_ALERT, @alert[..], dst);
+        transition w == 0 {
+            true -> 0,
+            false -> mark_closed(c, w)
+        }
+    }
+
+    machine mark_closed(
+        c: @mutable Connection,
+        written: u64
+    ) -> u64
+        requires written > 0
+        ensures result == written && c.state == STATE_CLOSED
+    {
+        c.state = STATE_CLOSED;
+        written
+    }
 }

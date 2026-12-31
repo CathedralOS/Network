@@ -21,8 +21,11 @@ public const RECORD_OVERFLOW: u8 = 3;
 public const UNEXPECTED_MESSAGE: u8 = 4;
 public const SEQ_EXHAUSTED: u8 = 5;
 
+public const CIPHER_INACTIVE: u8 = 0;
+public const CIPHER_ACTIVE: u8 = 1;
+
 public data RecordCipher [copy] {
-    active: bool8;
+    active: u8;
     key: [u8; 32];
     iv: [u8; 12];
     seq: u64;
@@ -37,9 +40,10 @@ public data DecryptResult [copy] {
 public machine cipher_init(
     keys: |kdf|::TrafficKeys
 ) -> RecordCipher
+    ensures result.active == CIPHER_ACTIVE && result.seq == 0
     reaches none
 {
-    RecordCipher { active: true, key: keys.key, iv: keys.iv, seq: 0 }
+    RecordCipher { active: CIPHER_ACTIVE, key: keys.key, iv: keys.iv, seq: 0 }
 }
 
 machine make_nonce(
@@ -61,6 +65,8 @@ machine make_nonce(
 }
 
 // Encrypt `content` with inner `inner_type` into a complete TLS 1.3 record `[0x17, 0x03, 0x03, len_hi, len_lo, ct || tag]`.
+// Formally proves RFC 8446 §5.3 nonce uniqueness: strict monotonic seq increment, wraparound refusal,
+// inactive-cipher refusal, and unchanged sequence number on every error path.
 public machine encrypt_record(
     cipher: @mutable RecordCipher,
     inner_type: u8,
@@ -68,10 +74,17 @@ public machine encrypt_record(
     out: @mutable [u8]
 ) -> u64
     ensures result <= out.length
+    ensures cipher.active == old(cipher.active)
+    ensures old(cipher.active) == CIPHER_ACTIVE || (result == 0 && cipher.seq == old(cipher.seq))
+    ensures old(cipher.seq) != 0xffffffffffffffffu64 || (result == 0 && cipher.seq == old(cipher.seq))
+    ensures content.length <= MAX_PLAINTEXT || (result == 0 && cipher.seq == old(cipher.seq))
+    ensures result != 0 || cipher.seq == old(cipher.seq)
+    ensures result == 0
+        || (old(cipher.active) == CIPHER_ACTIVE && old(cipher.seq) < 0xffffffffffffffffu64 && cipher.seq == old(cipher.seq) + 1 && result == content.length + 22)
     reaches none
 {
     let plen: u64 = content.length;
-    let ok_base: bool8 = cipher.active && cipher.seq < 0xffffffffffffffffu64 && plen <= MAX_PLAINTEXT;
+    let ok_base: bool8 = cipher.active == CIPHER_ACTIVE && cipher.seq < 0xffffffffffffffffu64 && plen <= MAX_PLAINTEXT;
     let written: u64 = match !ok_base {
         true -> 0,
         false -> {
@@ -114,14 +127,27 @@ public machine encrypt_record(
     written
 }
 
-// Decrypt a complete 5+ct_len TLS 1.3 TLSCiphertext record into `out`.
-// Refuses before writing any byte to `out` if the Poly1305 tag fails or inner content type is absent.
-public machine decrypt_record(
+// Decrypt a complete 5+ct_len TLS 1.3 TLSCiphertext record into fixed 16 KiB `out`, with erased byte-preservation witness.
+// Formally proves:
+//   - Zero bytes of `out` are modified when `result.status != OK` (unauthenticated plaintext non-leakage)
+//   - Zero plaintext length reported on any error
+//   - Sequence number advances by +1 ONLY after Poly1305 authentication succeeds, never on MAC/exhaustion/header failure
+public machine decrypt_record_preserving(
     cipher: @mutable RecordCipher,
     record_bytes: @[u8],
-    out: @mutable [u8]
+    out: @mutable [u8; 16384],
+    preserved [erased]: u64
 ) -> DecryptResult
-    ensures result.plaintext_len <= out.length
+    requires preserved < 16384
+    ensures result.plaintext_len <= MAX_PLAINTEXT
+    ensures cipher.active == old(cipher.active)
+    ensures result.status == OK || result.plaintext_len == 0
+    ensures result.status == OK || out[preserved] == old(out[preserved])
+    ensures old(cipher.active) == CIPHER_ACTIVE || (result.status == UNEXPECTED_MESSAGE && cipher.seq == old(cipher.seq))
+    ensures !(old(cipher.active) == CIPHER_ACTIVE && old(cipher.seq) == 0xffffffffffffffffu64)
+        || (result.status == SEQ_EXHAUSTED && cipher.seq == old(cipher.seq))
+    ensures !(result.status == BAD_RECORD_MAC || result.status == SEQ_EXHAUSTED) || cipher.seq == old(cipher.seq)
+    ensures result.status != OK || (old(cipher.active) == CIPHER_ACTIVE && old(cipher.seq) < 0xffffffffffffffffu64 && cipher.seq == old(cipher.seq) + 1)
     reaches none
 {
     let have5: bool8 = record_bytes.length >= 5;
@@ -141,14 +167,14 @@ public machine decrypt_record(
         true -> (((record_bytes[3] as u64) <<% 8u64) | (record_bytes[4] as u64)),
         false -> 0
     };
-    let hdr_ok: bool8 = cipher.active && cipher.seq < 0xffffffffffffffffu64 && have5 && outer_type == RECORD_APP_DATA && v_maj == 0x03u8 && v_min == 0x03u8
-        && ct_len >= 17 && ct_len <= MAX_CIPHERTEXT && record_bytes.length == 5 + ct_len;
+    let hdr_ok: bool8 = cipher.active == CIPHER_ACTIVE && cipher.seq < 0xffffffffffffffffu64 && have5 && outer_type == RECORD_APP_DATA && v_maj == 0x03u8
+        && v_min == 0x03u8 && ct_len >= 17 && ct_len <= MAX_CIPHERTEXT && record_bytes.length == 5 + ct_len;
     let res: DecryptResult = match {
-        !cipher.active -> DecryptResult { status: UNEXPECTED_MESSAGE, .. },
+        cipher.active != CIPHER_ACTIVE -> DecryptResult { status: UNEXPECTED_MESSAGE, .. },
         cipher.seq == 0xffffffffffffffffu64 -> DecryptResult { status: SEQ_EXHAUSTED, .. },
         have5 && ct_len > MAX_CIPHERTEXT -> DecryptResult { status: RECORD_OVERFLOW, .. },
         !hdr_ok -> DecryptResult { status: UNEXPECTED_MESSAGE, .. },
-        _ -> open_inner(cipher, record_bytes, ct_len, out)
+        _ -> open_inner(cipher, record_bytes, ct_len, out, preserved)
     };
     res
 
@@ -156,15 +182,27 @@ public machine decrypt_record(
         c: @mutable RecordCipher,
         rec: @[u8],
         ct_len: u64,
-        dst: @mutable [u8]
+        dst: @mutable [u8; 16384],
+        preserved [erased]: u64
     ) -> DecryptResult
-        requires ct_len >= 17 && ct_len <= MAX_CIPHERTEXT && rec.length == 5 + ct_len && c.seq < 0xffffffffffffffffu64
-        ensures result.plaintext_len <= dst.length
+        requires c.active == CIPHER_ACTIVE
+            && ct_len >= 17
+            && ct_len <= MAX_CIPHERTEXT
+            && rec.length == 5 + ct_len
+            && c.seq < 0xffffffffffffffffu64
+            && preserved < 16384
+        ensures result.plaintext_len <= MAX_PLAINTEXT
+        ensures c.active == old(c.active)
+        ensures result.status == OK || result.plaintext_len == 0
+        ensures result.status == OK || dst[preserved] == old(dst[preserved])
+        ensures result.status != BAD_RECORD_MAC || c.seq == old(c.seq)
+        ensures result.status != OK || c.seq == old(c.seq) + 1
+        ensures result.status != SEQ_EXHAUSTED
     {
         let inner_len: u64 = ct_len - 16;
         mutable tmp: [u8; 16640];
         let nonce: [u8; 12] = make_nonce(@c.iv, c.seq);
-        let auth_ok: bool8 = |aead|::open(@c.key, @nonce, @rec[0..5], @rec[5..(5 + ct_len)], @mutable tmp[0..inner_len]);
+        let auth_ok: bool8 = |aead|::open_preserving(@c.key, @nonce, @rec[0..5], @rec[5..(5 + ct_len)], @mutable tmp, 0);
         let res: DecryptResult = match !auth_ok {
             true -> DecryptResult { status: BAD_RECORD_MAC, .. },
             false -> {
@@ -175,14 +213,16 @@ public machine decrypt_record(
                     false -> {
                         let itype: u8 = tmp[nz_pos];
                         let plen: u64 = nz_pos;
-                        match plen > MAX_PLAINTEXT || plen > dst.length {
+                        match plen > MAX_PLAINTEXT {
                             true -> DecryptResult { status: RECORD_OVERFLOW, .. },
                             false -> {
-                                let copied: bool8 = plen == 0 || |slice|::copy_range::<u8>(@tmp[0..plen], dst, 0, 0, plen);
-                                match copied {
-                                    true -> DecryptResult { status: OK, inner_type: itype, plaintext_len: plen },
-                                    false -> DecryptResult { status: RECORD_OVERFLOW, .. }
-                                }
+                                match plen > 0 {
+                                    true -> {
+                                        _ = |slice|::copy_range::<u8>(@tmp[0..plen], @mutable dst[..], 0, 0, plen);
+                                    },
+                                    false -> {}
+                                };
+                                DecryptResult { status: OK, inner_type: itype, plaintext_len: plen }
                             }
                         }
                     }
@@ -220,4 +260,40 @@ public machine decrypt_record(
             _ -> scan(buf, len, cur - 1)
         }
     }
+}
+
+// Decrypt a complete 5+ct_len TLS 1.3 TLSCiphertext record into `out`.
+// Refuses before writing any byte to `out` if the Poly1305 tag fails or inner content type is absent.
+public machine decrypt_record(
+    cipher: @mutable RecordCipher,
+    record_bytes: @[u8],
+    out: @mutable [u8]
+) -> DecryptResult
+    ensures result.plaintext_len <= out.length
+    ensures cipher.active == old(cipher.active)
+    ensures result.status == OK || result.plaintext_len == 0
+    ensures old(cipher.active) == CIPHER_ACTIVE || (result.status == UNEXPECTED_MESSAGE && cipher.seq == old(cipher.seq))
+    ensures !(old(cipher.active) == CIPHER_ACTIVE && old(cipher.seq) == 0xffffffffffffffffu64)
+        || (result.status == SEQ_EXHAUSTED && cipher.seq == old(cipher.seq))
+    ensures !(result.status == BAD_RECORD_MAC || result.status == SEQ_EXHAUSTED) || cipher.seq == old(cipher.seq)
+    ensures result.status != OK
+        || (old(cipher.active) == CIPHER_ACTIVE && old(cipher.seq) < 0xffffffffffffffffu64 && cipher.seq == old(cipher.seq) + 1 && result.plaintext_len <= MAX_PLAINTEXT)
+    reaches none
+{
+    mutable staging: [u8; 16384];
+    let r: DecryptResult = decrypt_record_preserving(cipher, record_bytes, @mutable staging, 0);
+    let final_res: DecryptResult = match {
+        r.status != OK -> r,
+        r.plaintext_len > out.length -> DecryptResult { status: RECORD_OVERFLOW, .. },
+        _ -> {
+            match r.plaintext_len > 0 {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(@staging[0..r.plaintext_len], out, 0, 0, r.plaintext_len);
+                },
+                false -> {}
+            };
+            r
+        }
+    };
+    final_res
 }
