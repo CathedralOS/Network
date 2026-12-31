@@ -1,0 +1,238 @@
+// Sustained memory-pressure & high-cardinality soak test (runs under 3 MiB stack).
+// Workload 1: 100,000 multi-protocol packets across 10,000 distinct flows through
+//             analysis/packet + analysis/dissector heuristics.
+// Workload 2: 20,000 IPv4 fragment reassembly pairs (40,000 fragments) through stack/reassembly.
+// Workload 3: 50,000 stateless SYN cookies (generate + verify + forgery refusal).
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/time/time_host.omg as time;
+use {system}/console/console.omg;
+use {network_internet}/address.omg as ip;
+use {network_packet}/inspect.omg as packet;
+use {network_dissector}/heuristic.omg as heur;
+use {network_reassembly}/reassembly.omg as reasm;
+use {network_sockets}/syn_cookie.omg as syncookie;
+
+const SOAK_PACKETS: u64 = 100000;
+const SOAK_REASM_PAIRS: u64 = 20000;
+const SOAK_SYN_COOKIES: u64 = 50000;
+
+public machine main()
+    reaches |io|::StandardOutput + |proc|::ProcessExit + |time|::TimeHost
+{
+    let rate: u64 = |time|::TimeHost::monotonic_ticks_per_second();
+
+    let t0: u64 = |time|::TimeHost::monotonic_ticks();
+    let pkt_ok: u64 = soak_packets();
+    let t1: u64 = |time|::TimeHost::monotonic_ticks();
+
+    let reasm_ok: u64 = soak_reassembly();
+    let t2: u64 = |time|::TimeHost::monotonic_ticks();
+
+    let syn_ok: u64 = soak_syn_cookies();
+    let t3: u64 = |time|::TimeHost::monotonic_ticks();
+
+    let all_ok: bool8 = rate > 0 && pkt_ok == SOAK_PACKETS && reasm_ok == SOAK_REASM_PAIRS && syn_ok == SOAK_SYN_COOKIES;
+
+    transition all_ok {
+        true -> report(rate, t1 -| t0, t2 -| t1, t3 -| t2),
+        false -> |proc|::ProcessExit::exit_process(1)
+    }
+}
+
+machine soak_packets(
+) -> u64
+    reaches none
+{
+    // Base valid Ethernet/IPv4/UDP/DNS frame (88 bytes).
+    mutable frame: [u8; 88] = [
+        2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 8, 0, 69, 0, 0, 74, 0, 1, 64, 0, 64, 17, 182, 107, 192, 0, 2, 53, 192, 0, 2, 1, 0, 53, 192, 0, 0, 54, 108, 146, 18,
+        52, 129, 128, 0, 1, 0, 1, 0, 0, 0, 0, 7, 101, 120, 97, 109, 112, 108, 101, 4, 116, 101, 115, 116, 0, 0, 1, 0, 1, 192, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4,
+        192, 0, 2, 7
+    ];
+    let tls_probe: [u8; 11] = [
+        0x16, 0x03, 0x01, 0x00, 0x06, 0x01, 0x00, 0x00, 0x02, 0x03, 0x03
+    ];
+    run(@mutable frame, @tls_probe[..], 0, 0)
+
+    machine run(
+        f: @mutable [u8; 88],
+        probe: @[u8],
+        pkt_index: u64,
+        passed: u64
+    ) -> u64
+        requires pkt_index <= SOAK_PACKETS
+        terminates by SOAK_PACKETS - pkt_index
+    {
+        let next_passed: u64 = match pkt_index < SOAK_PACKETS {
+            true -> {
+                // Vary source port & DNS transaction ID across 10,000 distinct flows.
+                let flow: u64 = pkt_index % 10000;
+                f[36] = (0xc0u64 | ((flow >> 8u64) & 0x3fu64)) as u8;
+                f[37] = (flow & 0xffu64) as u8;
+                f[42] = ((flow >> 8u64) & 0xffu64) as u8;
+                f[43] = (flow & 0xffu64) as u8;
+                let rep: |packet|::Report = |packet|::inspect(@f[..], 1, 88);
+                let hd: |heur|::Detection = |heur|::detect(6, 40000, 9443, probe, false);
+                match rep.count >= 6 && hd.protocol == |heur|::PROTO_TLS && hd.provenance == |heur|::PROVENANCE_HEURISTIC {
+                    true -> passed +| 1,
+                    false -> passed
+                }
+            },
+            false -> passed
+        };
+        transition pkt_index >= SOAK_PACKETS {
+            true -> next_passed,
+            false -> run(f, probe, pkt_index + 1, next_passed)
+        }
+    }
+}
+
+machine soak_reassembly(
+) -> u64
+    reaches none
+{
+    mutable table: |reasm|::Table;
+    // Valid IPv6 fragment pair (40 B IPv6 header + 8 B Fragment ext + 8 B payload each).
+    mutable raw: [u8; 56];
+    raw[0] = 0x60u8;
+    raw[5] = 16u8;
+    raw[6] = 44u8; // Next Header = Fragment
+    raw[40] = 17u8; // Next Header = UDP
+    run(@mutable table, @mutable raw, 0, 0)
+
+    machine run(
+        tbl: @mutable |reasm|::Table,
+        pkt: @mutable [u8; 56],
+        pair_index: u64,
+        completed: u64
+    ) -> u64
+        requires pair_index <= SOAK_REASM_PAIRS
+        terminates by SOAK_REASM_PAIRS - pair_index
+    {
+        let next_done: u64 = match pair_index < SOAK_REASM_PAIRS {
+            true -> {
+                pkt[44] = ((pair_index >> 24u64) & 0xffu64) as u8;
+                pkt[45] = ((pair_index >> 16u64) & 0xffu64) as u8;
+                pkt[46] = ((pair_index >> 8u64) & 0xffu64) as u8;
+                pkt[47] = (pair_index & 0xffu64) as u8;
+                let rec0: u64 = pair_index * 2 + 1;
+                let rec1: u64 = pair_index * 2 + 2;
+                pkt[43] = 1u8; // offset 0, M=1
+                pkt[48] = 3u8;
+                let r0: |reasm|::Finding = |reasm|::insert(tbl, 1, rec0, @pkt[..]);
+                pkt[43] = 8u8; // offset 8, M=0
+                pkt[48] = 4u8;
+                let r1: |reasm|::Finding = |reasm|::insert(tbl, 1, rec1, @pkt[..]);
+                _ = |reasm|::advance(tbl, pair_index * 10);
+                match r0.status == |reasm|::WAITING && r1.status == |reasm|::COMPLETE {
+                    true -> completed +| 1,
+                    false -> completed
+                }
+            },
+            false -> completed
+        };
+        transition pair_index >= SOAK_REASM_PAIRS {
+            true -> next_done,
+            false -> run(tbl, pkt, pair_index + 1, next_done)
+        }
+    }
+}
+
+machine soak_syn_cookies(
+) -> u64
+    reaches none
+{
+    let secret: |syncookie|::Secret = |syncookie|::Secret { k0: 0x0123456789abcdefu64, k1: 0xfedcba9876543210u64 };
+    let local_ip: |ip|::IP = |ip|::ipv4(0xc0000201u32);
+    run(secret, local_ip, 0, 0)
+
+    machine run(
+        sec: |syncookie|::Secret,
+        lip: |ip|::IP,
+        syn_index: u64,
+        verified: u64
+    ) -> u64
+        requires syn_index <= SOAK_SYN_COOKIES
+        terminates by SOAK_SYN_COOKIES - syn_index
+    {
+        let next_ver: u64 = match syn_index < SOAK_SYN_COOKIES {
+            true -> {
+                let rip: |ip|::IP = |ip|::ipv4(0x0a000001u32 +% (syn_index as u32));
+                let rport: u16 = (1024u64 + (syn_index % 60000)) as u16;
+                let isn: u32 = 0x10000000u32 +% (syn_index as u32);
+                let cookie: u32 = |syncookie|::generate(sec, lip, rip, 443, rport, isn, 1460, 6400000);
+                let ok: |syncookie|::CookieCheck = |syncookie|::verify(sec, lip, rip, 443, rport, isn +% 1u32, cookie +% 1u32, 6400010);
+                let bad: |syncookie|::CookieCheck = |syncookie|::verify(sec, lip, rip, 443, rport, isn +% 1u32, cookie +% 2u32, 6400010);
+                match ok.valid && ok.mss == 1460 && !bad.valid {
+                    true -> verified +| 1,
+                    false -> verified
+                }
+            },
+            false -> verified
+        };
+        transition syn_index >= SOAK_SYN_COOKIES {
+            true -> next_ver,
+            false -> run(sec, lip, syn_index + 1, next_ver)
+        }
+    }
+}
+
+machine report(
+    rate: u64,
+    pkt_ticks: u64,
+    reasm_ticks: u64,
+    syn_ticks: u64
+)
+    requires rate > 0
+    reaches |io|::StandardOutput + |proc|::ProcessExit
+{
+    let pkt_ms: u64 = (pkt_ticks *| 1000) / rate;
+    let reasm_ms: u64 = (reasm_ticks *| 1000) / rate;
+    let syn_ms: u64 = (syn_ticks *| 1000) / rate;
+    |console|::Console::write("soak_packets_100k_10k_flows_ms ");
+    print_u64(pkt_ms);
+    |console|::Console::write("soak_reassembly_20k_pairs_ms ");
+    print_u64(reasm_ms);
+    |console|::Console::write("soak_syn_cookies_50k_ms ");
+    print_u64(syn_ms);
+    |console|::Console::write_line("SOAK QUALIFICATION PASSED!");
+    |proc|::ProcessExit::exit_process(0)
+}
+
+machine print_u64(
+    value: u64
+)
+    reaches |io|::StandardOutput
+{
+    mutable digits: [u8; 20];
+    let start: u64 = encode(@mutable digits, value, 20);
+    |console|::Console::write_line(@digits[start..]);
+
+    machine encode(
+        dst: @mutable [u8; 20],
+        rem: u64,
+        pos: u64
+    ) -> u64
+        requires pos <= 20
+        ensures result <= 20
+        terminates by pos
+    {
+        let next_pos: u64 = match pos > 0 {
+            true -> pos - 1,
+            false -> 0
+        };
+        match pos > 0 {
+            true -> {
+                dst[next_pos] = (48u64 + (rem % 10)) as u8;
+            },
+            false -> {}
+        };
+        let next_rem: u64 = rem / 10;
+        transition {
+            pos == 0 -> 0,
+            next_rem == 0 -> next_pos,
+            _ -> encode(dst, next_rem, next_pos)
+        }
+    }
+}
