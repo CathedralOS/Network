@@ -1,5 +1,12 @@
+use bpf_policy.omg as bpf;
 use interface.omg as device;
 use {omega}/language/core/collections/slice.omg;
+
+public const MAX_INTERFACES: u64 = 8;
+public const MAX_PRODUCTION_PACKETS: u64 = 10000000;
+public const MAX_PRODUCTION_SECONDS: u64 = 86400;
+public const MIN_BUFFER_KIB: u64 = 256;
+public const MAX_BUFFER_KIB: u64 = 65536;
 
 public data Options {
     live: bool8;
@@ -7,7 +14,14 @@ public data Options {
     device_length: u64;
     second: [u8; 16];
     second_length: u64;
+    devices: [[u8; 16]; 8];
+    device_lengths: [u64; 8];
+    device_count: u64;
     ng: bool8;
+    any_link: bool8;
+    buffer_kib: u64;
+    custom_filter: bool8;
+    production_budget: bool8;
     path: [u8; 4096];
     expression: [u8; 192];
     port: u64;
@@ -15,23 +29,40 @@ public data Options {
     seconds: u64;
 }
 
+machine parse_positive(
+    digits: @[u8],
+    digit_index: u64,
+    value: u64,
+    max_digits: u64
+) -> u64
+    requires digit_index <= digits.length
+    terminates by digits.length -| digit_index
+{
+    let bad_head: bool8 = digits.length == 0 || digits.length > max_digits || digits[0] == 48;
+    let valid_digit: bool8 = match !bad_head && digit_index < digits.length {
+        true -> digits[digit_index] >= 48 && digits[digit_index] <= 57,
+        false -> false
+    };
+    transition {
+        bad_head -> 0,
+        digit_index >= digits.length -> value,
+        !valid_digit -> 0,
+        _ -> parse_positive(digits, digit_index + 1, (value *| 10) +| ((digits[digit_index] - 48) as u64), max_digits)
+    }
+}
+
 machine number(
     digits: @[u8],
     digit_index: u64,
     value: u64
 ) -> u64
-    terminates by digits.length -| digit_index
+    requires digit_index <= digits.length
 {
-    transition {
-        digits.length == 0 || digits.length > 5 || digits[0] == 48 -> 0,
-        digit_index >= digits.length -> value,
-        digits[digit_index] < 48 || digits[digit_index] > 57 -> 0,
-        _ -> number(digits, digit_index + 1, (value *| 10) +| ((digits[digit_index] - 48) as u64))
-    }
+    parse_positive(digits, digit_index, value, 5)
 }
 
-// The caller never supplies BPF source. Only a checked decimal port is
-// appended to the fixed loopback-only filter.
+// The default path never accepts unvalidated BPF source. Only a checked
+// decimal port is appended to the fixed loopback-only filter.
 public machine configure(
     options: @mutable Options,
     port: @[u8],
@@ -60,6 +91,21 @@ public machine configure(
     ok
 }
 
+public machine select_loopback(
+    options: @mutable Options
+) {
+    options.live = true;
+    options.device_length = 2;
+    options.device[0] = 108;
+    options.device[1] = 111;
+    options.device[2] = 0;
+    options.devices[0][0] = 108;
+    options.devices[0][1] = 111;
+    options.devices[0][2] = 0;
+    options.device_lengths[0] = 2;
+    options.device_count = 1;
+}
+
 // Called after configure has checked the shared numeric limits.
 public machine select_device(
     options: @mutable Options,
@@ -68,11 +114,15 @@ public machine select_device(
     port: @[u8]
 ) -> bool8 {
     let valid: bool8 = options.port != 0 && options.port <= 65535 && number(port, 0, 0) == options.port && |device|::valid_name(name) && name.length < 16
-        && |device|::expression(@mutable options.expression, literal, port) && |slice|::copy_bytes_range(name, @mutable options.device[..], 0, 0, name.length);
+        && |device|::expression(@mutable options.expression, literal, port) && |slice|::copy_bytes_range(name, @mutable options.device[..], 0, 0, name.length)
+        && |slice|::copy_bytes_range(name, @mutable options.devices[0][..], 0, 0, name.length);
     match valid && name.length < 16 {
         true -> {
             options.device[name.length] = 0;
             options.device_length = name.length;
+            options.devices[0][name.length] = 0;
+            options.device_lengths[0] = name.length;
+            options.device_count = 1;
             options.live = true;
         },
         false -> {}
@@ -92,13 +142,246 @@ machine add_device(
         0,
         0,
         name.length
-    );
+    ) && |slice|::copy_bytes_range(name, @mutable options.devices[1][..], 0, 0, name.length);
     match valid && name.length < 16 {
         true -> {
             options.second[name.length] = 0;
             options.second_length = name.length;
+            options.devices[1][name.length] = 0;
+            options.device_lengths[1] = name.length;
+            options.device_count = 2;
         },
         false -> {}
     };
     valid
+}
+
+machine device_exists(
+    options: @Options,
+    count: u64,
+    slot_index: u64,
+    name: @[u8]
+) -> bool8
+    requires count <= MAX_INTERFACES && slot_index <= count
+    terminates by count -| slot_index
+{
+    let matches_slot: bool8 = match slot_index < count {
+        true -> {
+            let slot_length: u64 = options.device_lengths[slot_index];
+            slot_length > 0 && slot_length < 16 && |slice|::bytes_equal(name, @options.devices[slot_index][..slot_length])
+        },
+        false -> false
+    };
+    transition {
+        slot_index >= count -> false,
+        matches_slot -> true,
+        _ -> device_exists(options, count, slot_index + 1, name)
+    }
+}
+
+machine append_interface_slot(
+    options: @mutable Options,
+    name: @[u8]
+) -> bool8 {
+    let slot: u64 = options.device_count;
+    let valid: bool8 = slot < MAX_INTERFACES && name.length > 0 && name.length < 16 && |device|::valid_name(name) && !device_exists(options, slot, 0, name)
+        && |slice|::copy_bytes_range(name, @mutable options.devices[slot][..], 0, 0, name.length);
+    match valid && slot < MAX_INTERFACES && name.length < 16 {
+        true -> {
+            options.devices[slot][name.length] = 0;
+            options.device_lengths[slot] = name.length;
+            options.device_count = slot + 1;
+            match slot == 0 {
+                true -> {
+                    _ = |slice|::copy_bytes_range(name, @mutable options.device[..], 0, 0, name.length);
+                    options.device[name.length] = 0;
+                    options.device_length = name.length;
+                },
+                false -> {}
+            };
+            match slot == 1 {
+                true -> {
+                    _ = |slice|::copy_bytes_range(name, @mutable options.second[..], 0, 0, name.length);
+                    options.second[name.length] = 0;
+                    options.second_length = name.length;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    valid
+}
+
+machine parse_interfaces_csv(
+    options: @mutable Options,
+    csv: @[u8],
+    source_offset: u64
+) -> bool8
+    requires source_offset <= csv.length
+    terminates by csv.length -| source_offset
+{
+    let comma: u64 = |slice|::find_byte(csv, 44, source_offset);
+    let has_more: bool8 = comma >= source_offset && comma < csv.length;
+    let end: u64 = match has_more {
+        true -> comma,
+        false -> csv.length
+    };
+    let added: bool8 = match source_offset < end && end <= csv.length {
+        true -> append_interface_slot(options, @csv[source_offset..end]),
+        false -> false
+    };
+    let next_offset: u64 = match has_more {
+        true -> comma + 1,
+        false -> csv.length
+    };
+    transition {
+        !added -> false,
+        !has_more -> true,
+        next_offset <= source_offset || next_offset >= csv.length -> false,
+        _ -> parse_interfaces_csv(options, csv, next_offset)
+    }
+}
+
+// Select 1..8 distinct named Linux interfaces from a comma-separated list.
+// Requires PCAPNG output when selecting multiple interfaces.
+public machine select_interfaces_csv(
+    options: @mutable Options,
+    csv: @[u8],
+    literal: @[u8],
+    port: @[u8]
+) -> bool8 {
+    options.device_count = 0;
+    options.device_length = 0;
+    options.second_length = 0;
+    let base_ok: bool8 = options.ng && options.port != 0 && options.port <= 65535 && number(port, 0, 0) == options.port && csv.length > 0 && |device|::expression(
+        @mutable options.expression,
+        literal,
+        port
+    );
+    let parsed: bool8 = match base_ok {
+        true -> parse_interfaces_csv(options, csv, 0),
+        false -> false
+    };
+    let ok: bool8 = parsed && options.device_count >= 1 && options.device_count <= MAX_INTERFACES;
+    match ok {
+        true -> {
+            options.live = true;
+        },
+        false -> {
+            options.live = false;
+            options.device_count = 0;
+            options.device_length = 0;
+            options.second_length = 0;
+        }
+    };
+    ok
+}
+
+// Lift the lab-only 4096-packet / 30-second caps behind explicit caller budgets.
+public machine set_budget_packets(
+    options: @mutable Options,
+    packets: @[u8]
+) -> bool8 {
+    let value: u64 = parse_positive(packets, 0, 0, 8);
+    let ok: bool8 = value >= 1 && value <= MAX_PRODUCTION_PACKETS;
+    match ok {
+        true -> {
+            options.limit = value;
+            options.production_budget = true;
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine set_budget_seconds(
+    options: @mutable Options,
+    seconds: @[u8]
+) -> bool8 {
+    let value: u64 = parse_positive(seconds, 0, 0, 5);
+    let ok: bool8 = value >= 1 && value <= MAX_PRODUCTION_SECONDS;
+    match ok {
+        true -> {
+            options.seconds = value;
+            options.production_budget = true;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Configure the Linux AF_PACKET / TPACKET_V3 kernel ring buffer size in KiB.
+public machine set_buffer_kib(
+    options: @mutable Options,
+    kib: @[u8]
+) -> bool8 {
+    let value: u64 = parse_positive(kib, 0, 0, 5);
+    let ok: bool8 = value >= MIN_BUFFER_KIB && value <= MAX_BUFFER_KIB;
+    match ok {
+        true -> {
+            options.buffer_kib = value;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Replace the default filter with a validated, allowlisted BPF expression.
+public machine set_filter(
+    options: @mutable Options,
+    expression: @[u8]
+) -> bool8 {
+    let ok: bool8 = |bpf|::validate(expression, @mutable options.expression);
+    match ok {
+        true -> {
+            options.custom_filter = true;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Default mode accepts Ethernet (DLT 1) only. Opt-in --any-link admits the
+// full set of link types decoded by analysis/packet/link.omg:
+// 0 (NULL/BSD loopback), 1 (Ethernet), 101 (Raw IP), 108 (OpenBSD LOOP),
+// 113 (Linux SLL1), 228 (Raw IPv4), 229 (Raw IPv6), 276 (Linux SLL2).
+public machine supported_link_type(
+    dlt: i32,
+    any_link: bool8
+) -> bool8 {
+    transition any_link {
+        false -> dlt == 1,
+        true -> dlt == 0 || dlt == 1 || dlt == 101 || dlt == 108 || dlt == 113 || dlt == 228 || dlt == 229 || dlt == 276
+    }
+}
+
+public machine max_examined(
+    options: @Options
+) -> u64 {
+    let scaled: u64 = options.limit *| 4;
+    let clamped: u64 = match {
+        scaled < 1000000 -> 1000000,
+        scaled > 40000000 -> 40000000,
+        _ -> scaled
+    };
+    transition options.production_budget {
+        false -> 1000000,
+        true -> clamped
+    }
+}
+
+public machine max_rounds(
+    options: @Options
+) -> u64 {
+    let examined_cap: u64 = max_examined(options);
+    let total: u64 = examined_cap +| (options.seconds *| 1000) +| 100000;
+    let clamped: u64 = match total > 130000000 {
+        true -> 130000000,
+        false -> total
+    };
+    transition options.production_budget {
+        false -> 1100000,
+        true -> clamped
+    }
 }

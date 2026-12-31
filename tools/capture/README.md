@@ -106,24 +106,62 @@ The test enables just that namespace's loopback, emits synthetic UDP
 and checks both busy and idle captures against TShark and the inspector.
 It exits on namespace failure without opening a host capture device.
 
+## Observe up to eight links and lift lab budgets explicitly
+
+Use `capture --interfaces DEV1,DEV2[,...] ADDRESS PORT PACKETS SECONDS --pcapng`
+to capture from 1 to 8 distinct named Linux interfaces into a single PCAPNG
+section (interface IDs `0..N-1` follow the CSV order). All handles must open,
+verify distinct kernel interface indices, and install filters before any bytes
+are written; any partial failure releases every opened handle.
+
+Opt-in production flags may follow any capture mode:
+
+- `--any-link`: accept non-Ethernet link types decoded by
+  `analysis/packet/link.omg` (`0` NULL/BSD loopback, `1` Ethernet, `101` Raw IP,
+  `108` OpenBSD LOOP, `113` Linux SLL1, `228` Raw IPv4, `229` Raw IPv6, `276`
+  Linux SLL2) and record each interface's actual `link_type` in its PCAPNG IDB.
+  Default mode remains Ethernet-only (`DLT 1`), and unknown link types are
+  still refused with exit code `5`.
+- `--filter EXPR`: replace the default filter with a caller-supplied BPF
+  expression validated by the pure, formally verified allowlist in
+  [bpf_policy.omg](bpf_policy.omg) (`tcp`, `udp`, `icmp`, `icmp6`, `arp`, `ip`,
+  `ip6`, `src`, `dst`, `host <IP>`, `net <CIDR>`, `port <1..65535>`, `portrange`,
+  `and`, `or`, `not`, parentheses; max 191 bytes / 32 tokens). DNS hostnames,
+  raw byte indexing, and arbitrary libpcap keywords are refused with exit code `2`.
+- `--buffer-kib K`: configure the Linux `AF_PACKET`/TPACKET_V3 kernel ring
+  buffer size (`256..65536` KiB via `pcap_set_buffer_size` before activation).
+- `--budget-packets N` (`1..10000000`) and `--budget-seconds S` (`1..86400`):
+  explicitly lift the default `4096`-packet / `30`-second lab caps and scale the
+  bounded work-iteration ceiling accordingly.
+
+Pipe stdout directly into `inspect /dev/stdin --stream [--where EXPR] [--flush-every N]`
+(optionally through `segments split` or `segments ring`) for continuous real-time
+JSONL packet, flow, heuristic classification, and diagnostic streaming with no
+seekable file requirement.
+
 ## Selection and bounds
 
-- Require a decimal port from 1 to 65535, a matching-packet cap from 1 to
-  4096 and a duration from 1 to 30 seconds. No leading zeros or signs.
+- By default, require a decimal port from 1 to 65535, a matching-packet cap from 1 to
+  4096 and a duration from 1 to 30 seconds (no leading zeros or signs). Use
+  `--budget-packets` and `--budget-seconds` to opt into larger explicit caps.
 - Loopback and offline modes select TCP or UDP with either port matching
   and **both** IP addresses in IPv4 127.0.0.0/8 or both IPv6 ::1. Named
-  devices select one endpoint instead. All modes require Ethernet framing.
+  devices select one endpoint instead, unless overridden by a validated `--filter`.
+  Default mode requires Ethernet framing; add `--any-link` for supported
+  non-Ethernet link types.
   Port matching follows libpcap semantics. Noninitial fragments, extension
   headers and tagged traffic may not match. The tool does not reassemble.
 - Live mode opens each Linux interface with promiscuous mode off, a 65535-byte
-  snapshot, 10 ms buffer timeout and nonblocking reads. Install the filter
-  before reading and recheck each returned record with
-  `pcap_offline_filter`. Offline mode applies the latter once per record.
+  snapshot, optional `--buffer-kib` kernel ring buffer sizing, 10 ms buffer
+  timeout and nonblocking reads. Install the filter before reading and recheck
+  each returned record with `pcap_offline_filter`. Offline mode applies the
+  latter once per record.
 - The monotonic deadline covers the packet loop. Idle rounds wait 1 ms.
   File open, host calls and blocked output can extend wall time. Use an
   outer timeout to bound a stalled pipeline. The offline snapshot may not
-  exceed 262144 bytes. Stop at one million examined packets or 1.1 million
-  iterations even if the clock stalls.
+  exceed 262144 bytes. Default mode stops at one million examined packets or
+  1.1 million iterations even if the clock stalls; `--budget-packets` /
+  `--budget-seconds` scale those finite ceilings proportionally.
 - Classic output passes each libpcap-owned header/data pair back to
   `pcap_dump` before the next read. Packet pointers never escape into the
   pure library. Output is flushed after each matching packet.

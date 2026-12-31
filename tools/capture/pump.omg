@@ -11,9 +11,95 @@ data Session {
     dumper: u64;
     deadline: u64;
     limit: u64;
+    max_examined: u64;
+    total_written: u64;
+    total_examined: u64;
     live: bool8;
-    paired: bool8;
+    multi: bool8;
     expired: bool8;
+}
+
+machine prepare_all(
+    sources: @mutable [|provider|::Source; 8],
+    options: @|policy|::Options,
+    source_count: u64,
+    source_index: u64
+) -> i32
+    requires source_count <= |policy|::MAX_INTERFACES && source_index <= source_count
+    reaches |provider|::PcapSession + |provider|::InterfaceCapture + |files|::FilesystemContentRead
+    terminates by source_count -| source_index
+{
+    let done: bool8 = source_index >= source_count;
+    let status: i32 = match !done {
+        true -> |provider|::prepare(@mutable sources[source_index], options, @options.devices[source_index]),
+        false -> 0
+    };
+    transition {
+        done -> 0,
+        status != 0 -> status,
+        _ -> prepare_all(sources, options, source_count, source_index + 1)
+    }
+}
+
+machine has_duplicate_index(
+    sources: @[|provider|::Source; 8],
+    target_index: u64,
+    check_index: u64
+) -> bool8
+    requires target_index < |policy|::MAX_INTERFACES && check_index <= target_index
+    terminates by target_index -| check_index
+{
+    let duplicate: bool8 = match check_index < target_index {
+        true -> sources[check_index].interface_index == sources[target_index].interface_index,
+        false -> false
+    };
+    transition {
+        check_index >= target_index -> false,
+        duplicate -> true,
+        _ -> has_duplicate_index(sources, target_index, check_index + 1)
+    }
+}
+
+machine verify_live_sources(
+    sources: @[|provider|::Source; 8],
+    options: @|policy|::Options,
+    source_count: u64,
+    source_index: u64
+) -> bool8
+    requires source_count <= |policy|::MAX_INTERFACES && source_index <= source_count
+    reaches |provider|::InterfaceCapture
+    terminates by source_count -| source_index
+{
+    let done: bool8 = source_index >= source_count;
+    let ok: bool8 = match !done {
+        true ->
+            sources[source_index].interface_index != 0 && sources[source_index].interface_index == |provider|::Pcap::interface_index(@options.devices[source_index])
+                && !has_duplicate_index(sources, source_index, 0),
+        false -> true
+    };
+    transition {
+        done -> true,
+        !ok -> false,
+        _ -> verify_live_sources(sources, options, source_count, source_index + 1)
+    }
+}
+
+machine release_all(
+    sources: @mutable [|provider|::Source; 8],
+    source_index: u64
+)
+    requires source_index <= |policy|::MAX_INTERFACES
+    reaches |provider|::PcapSession
+    terminates by |policy|::MAX_INTERFACES -| source_index
+{
+    match source_index < |policy|::MAX_INTERFACES {
+        true -> |provider|::release(@mutable sources[source_index]),
+        false -> {}
+    };
+    transition {
+        source_index >= |policy|::MAX_INTERFACES -> {},
+        _ -> release_all(sources, source_index + 1)
+    }
 }
 
 machine run(
@@ -23,60 +109,161 @@ machine run(
     blocks?
     terminates?
 {
-    mutable first: |provider|::Source;
-    mutable second: |provider|::Source;
-    let paired: bool8 = options.second_length != 0;
-    let initial: i32 = |provider|::prepare(@mutable first, options, @options.device);
-    let ready: i32 = match initial == 0 && paired {
-        true -> |provider|::prepare(@mutable second, options, @options.second),
-        false -> initial
+    mutable sources: [|provider|::Source; 8];
+    let source_count: u64 = match options.live && options.device_count > 0 && options.device_count <= |policy|::MAX_INTERFACES {
+        true -> options.device_count,
+        false -> 1
+    };
+    let multi: bool8 = source_count > 1;
+    let ready: i32 = match {
+        multi && (!options.ng || !options.live) -> 2,
+        _ -> prepare_all(@mutable sources, options, source_count, 0)
+    };
+    let live_ok: bool8 = match ready == 0 && options.live {
+        true -> verify_live_sources(@sources, options, source_count, 0),
+        false -> true
     };
     let result: i32 = match {
         ready != 0 -> ready,
-        options.live && first.interface_index != |provider|::Pcap::interface_index(@options.device) -> 3,
-        paired && (!options.ng || first.interface_index == second.interface_index || second.interface_index != |provider|::Pcap::interface_index(@options.second)) ->
-            3,
-        _ -> blocks? export_packets(options, @mutable first, @mutable second)
+        !live_ok -> 3,
+        _ -> blocks? export_packets(options, @mutable sources, source_count)
     };
-    |provider|::release(@mutable second);
-    |provider|::release(@mutable first);
+    release_all(@mutable sources, 0);
     result
+}
+
+machine init_sources(
+    sources: @mutable [|provider|::Source; 8],
+    snaps: @mutable [i32; 8],
+    links: @mutable [i32; 8],
+    source_count: u64,
+    source_index: u64,
+    multi: bool8,
+    rate: u64
+)
+    requires source_count <= |policy|::MAX_INTERFACES && source_index <= source_count
+    terminates by source_count -| source_index
+{
+    match source_index < source_count {
+        true -> {
+            sources[source_index].totals.paired = multi;
+            sources[source_index].totals.interface_id = source_index;
+            sources[source_index].totals.rate = rate;
+            snaps[source_index] = sources[source_index].snap;
+            links[source_index] = sources[source_index].link_type;
+        },
+        false -> {}
+    };
+    transition {
+        source_index >= source_count -> {},
+        _ -> init_sources(sources, snaps, links, source_count, source_index + 1, multi, rate)
+    }
+}
+
+machine collect_stats(
+    sources: @mutable [|provider|::Source; 8],
+    source_count: u64,
+    source_index: u64,
+    live: bool8
+)
+    requires source_count <= |policy|::MAX_INTERFACES && source_index <= source_count
+    reaches |provider|::InterfaceCapture
+    terminates by source_count -| source_index
+{
+    match source_index < source_count {
+        true -> {
+            sources[source_index].known = live && |provider|::Pcap::stats(sources[source_index].handle, @mutable sources[source_index].counts) == 0;
+        },
+        false -> {}
+    };
+    transition {
+        source_index >= source_count -> {},
+        _ -> collect_stats(sources, source_count, source_index + 1, live)
+    }
+}
+
+machine finish_ng_all(
+    stream: @mutable |output|::Stream,
+    sources: @[|provider|::Source; 8],
+    source_count: u64,
+    source_index: u64
+) -> bool8
+    requires source_count <= |policy|::MAX_INTERFACES && source_index <= source_count
+    reaches |clock|::TimeHost + |io|::StandardOutput
+    terminates by source_count -| source_index
+{
+    let done: bool8 = source_index >= source_count;
+    let ok: bool8 = match !done {
+        true -> |output|::finish(stream, source_index, sources[source_index].totals.written, sources[source_index].known, @sources[source_index].counts),
+        false -> true
+    };
+    transition {
+        done -> true,
+        !ok -> false,
+        _ -> finish_ng_all(stream, sources, source_count, source_index + 1)
+    }
+}
+
+machine report_all_stats(
+    sources: @mutable [|provider|::Source; 8],
+    source_count: u64,
+    source_index: u64,
+    code: i32,
+    limited: bool8,
+    expired: bool8
+)
+    requires source_count <= |policy|::MAX_INTERFACES && source_index <= source_count
+    reaches |io|::StandardError
+    terminates by source_count -| source_index
+{
+    match source_index < source_count {
+        true -> {
+            sources[source_index].totals.packet_limit = limited;
+            sources[source_index].totals.timed_out = expired;
+            |counters|::statistics(@sources[source_index].totals, code, sources[source_index].known, @sources[source_index].counts);
+        },
+        false -> {}
+    };
+    transition {
+        source_index >= source_count -> {},
+        _ -> report_all_stats(sources, source_count, source_index + 1, code, limited, expired)
+    }
 }
 
 machine export_packets(
     options: @|policy|::Options,
-    first: @mutable |provider|::Source,
-    second: @mutable |provider|::Source
+    sources: @mutable [|provider|::Source; 8],
+    source_count: u64
 ) -> i32
+    requires source_count >= 1 && source_count <= |policy|::MAX_INTERFACES
     reaches |io|::StandardOutput + |io|::StandardError + |clock|::TimeHost + |provider|::PcapSession + |provider|::InterfaceCapture
     blocks?
     terminates?
 {
     mutable session: Session;
+    mutable snaps: [i32; 8];
+    mutable links: [i32; 8];
     let stdout_name: [u8; 2] = [45, 0];
     let rate: u64 = |clock|::TimeHost::monotonic_ticks_per_second();
     let start: u64 = |clock|::TimeHost::monotonic_ticks();
     session.live = options.live;
     session.limit = options.limit;
+    session.max_examined = |policy|::max_examined(options);
     session.deadline = start +| (options.seconds *| rate);
-    session.paired = options.second_length != 0;
-    first.totals.paired = session.paired;
-    first.totals.rate = rate;
-    second.totals.paired = session.paired;
-    second.totals.interface_id = 1;
-    second.totals.rate = rate;
+    session.multi = source_count > 1;
+    init_sources(sources, @mutable snaps, @mutable links, source_count, 0, session.multi, rate);
     session.dumper = match options.ng {
         true -> 0,
-        false -> |provider|::Pcap::dump_open(first.handle, @stdout_name)
+        false -> |provider|::Pcap::dump_open(sources[0].handle, @stdout_name)
     };
+    let round_budget: u64 = |policy|::max_rounds(options);
     let result: i32 = match {
         !options.ng && session.dumper == 0 -> 7,
         rate == 0 || start == 0 -> 9,
-        options.ng && !|output|::start(@mutable session.ng, options, first.snap, second.snap) -> 7,
-        _ -> blocks? capture(@mutable session, first, second, 1100000)
+        options.ng && !|output|::start(@mutable session.ng, options, @snaps, @links, source_count) -> 7,
+        _ -> blocks? capture(@mutable session, sources, source_count, round_budget)
     };
-    first.known = session.live && |provider|::Pcap::stats(first.handle, @mutable first.counts) == 0;
-    second.known = session.paired && |provider|::Pcap::stats(second.handle, @mutable second.counts) == 0;
+    collect_stats(sources, source_count, 0, session.live);
     let finished: bool8 = match {
         session.dumper != 0 -> {
             let ok: bool8 = flushed(session.dumper);
@@ -84,75 +271,83 @@ machine export_packets(
             ok
         },
         result != 0 || !session.live -> true,
-        _ ->
-            |output|::finish(@mutable session.ng, 0, first.totals.written, first.known, @first.counts) && (!session.paired || |output|::finish(
-                @mutable session.ng,
-                1,
-                second.totals.written,
-                second.known,
-                @second.counts
-            ))
+        _ -> finish_ng_all(@mutable session.ng, sources, source_count, 0)
     };
     let code: i32 = match finished {
         true -> result,
         false -> 7
     };
-    let limited: bool8 = first.totals.written +| second.totals.written >= session.limit;
-    first.totals.packet_limit = limited;
-    first.totals.timed_out = session.expired;
-    |counters|::statistics(@first.totals, code, first.known, @first.counts);
-    match session.paired {
-        true -> {
-            second.totals.packet_limit = limited;
-            second.totals.timed_out = session.expired;
-            |counters|::statistics(@second.totals, code, second.known, @second.counts);
-        },
-        false -> {}
-    };
+    let limited: bool8 = session.total_written >= session.limit;
+    report_all_stats(sources, source_count, 0, code, limited, session.expired);
     code
 }
 
 // A round visits each active source at most once. Delay only if every
-// source was idle. The second poll must respect the same shared limits.
+// source was idle. Every source shares the same packet, examined, and time limits.
+machine capture_round(
+    session: @mutable Session,
+    sources: @mutable [|provider|::Source; 8],
+    source_count: u64,
+    source_index: u64,
+    all_idle: bool8
+) -> i32
+    requires source_count >= 1 && source_count <= |policy|::MAX_INTERFACES && source_index <= source_count
+    reaches |io|::StandardOutput + |clock|::TimeHost + |provider|::PcapSession
+    terminates by source_count -| source_index
+{
+    let done: bool8 = source_index >= source_count;
+    let status: i32 = match !done {
+        true -> poll(session, @mutable sources[source_index]),
+        false ->
+            match all_idle {
+                true -> 2,
+                false -> 1
+            }
+    };
+    let continue_round: bool8 = !done && (status == 1 || status == 2);
+    let next_idle: bool8 = all_idle && (status == 2);
+    transition {
+        done -> status,
+        !continue_round -> status,
+        _ -> capture_round(session, sources, source_count, source_index + 1, next_idle)
+    }
+}
+
 machine capture(
     session: @mutable Session,
-    first: @mutable |provider|::Source,
-    second: @mutable |provider|::Source,
+    sources: @mutable [|provider|::Source; 8],
+    source_count: u64,
     budget: u64
 ) -> i32
+    requires source_count >= 1 && source_count <= |policy|::MAX_INTERFACES
     reaches |io|::StandardOutput + |clock|::TimeHost + |provider|::PcapSession
     blocks?
     terminates?
 {
-    let left: i32 = match budget == 0 {
+    let status: i32 = match budget == 0 {
         true -> 9,
-        false -> poll(session, first, @second.totals)
+        false -> capture_round(session, sources, source_count, 0, true)
     };
-    let status: i32 = match session.paired && (left == 1 || left == 2) {
-        true -> poll(session, second, @first.totals),
-        false -> left
-    };
-    match left == 2 && status == 2 {
+    match status == 2 {
         true -> blocks? |clock|::TimeHost::sleep(1),
         false -> {}
     };
     transition {
         budget == 0 || (status != 1 && status != 2) -> status,
-        _ -> blocks? capture(session, first, second, budget - 1)
+        _ -> blocks? capture(session, sources, source_count, budget - 1)
     }
 }
 
 machine poll(
     session: @mutable Session,
-    source: @mutable |provider|::Source,
-    other: @|counters|::Counters
+    source: @mutable |provider|::Source
 ) -> i32
     reaches |io|::StandardOutput + |clock|::TimeHost + |provider|::PcapSession
 {
     let now: u64 = |clock|::TimeHost::monotonic_ticks();
     let status: i32 = match {
-        source.totals.written +| other.written >= session.limit -> 0,
-        now == 0 || source.totals.examined +| other.examined >= 1000000 -> 9,
+        session.total_written >= session.limit -> 0,
+        now == 0 || session.total_examined >= session.max_examined -> 9,
         now >= session.deadline -> {
             session.expired = true;
             0
@@ -201,6 +396,7 @@ machine receive(
         },
         _ -> {
             source.totals.examined = source.totals.examined +| 1;
+            session.total_examined = session.total_examined +| 1;
             match |provider|::Pcap::offline_filter(@source.program, header, packet) != 0 {
                 false -> {
                     source.totals.rejected = source.totals.rejected +| 1;
@@ -235,6 +431,7 @@ machine receive(
                     match code == 1 {
                         true -> {
                             source.totals.written = source.totals.written +| 1;
+                            session.total_written = session.total_written +| 1;
                             1
                         },
                         false -> {

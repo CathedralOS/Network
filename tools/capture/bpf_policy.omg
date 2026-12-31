@@ -1,0 +1,626 @@
+// Pure, verified allowlist validator and canonicalizer for caller-supplied
+// BPF capture filters. Rejects DNS hostnames, raw packet indexing, and
+// arbitrary libpcap keywords so pcap_compile never triggers implicit resolution
+// or unreviewed filter primitives.
+use {network_url}/host.omg as literal_host;
+use {omega}/language/core/collections/slice.omg;
+
+public const MAX_FILTER_BYTES: u64 = 191;
+public const MAX_TOKENS: u64 = 32;
+public const MAX_PAREN_DEPTH: u64 = 8;
+
+const TOK_NONE: u8 = 0;
+const TOK_LPAREN: u8 = 1;
+const TOK_RPAREN: u8 = 2;
+const TOK_AND: u8 = 3;
+const TOK_OR: u8 = 4;
+const TOK_NOT: u8 = 5;
+const TOK_PROTO_L3: u8 = 6;
+const TOK_PROTO_L4: u8 = 7;
+const TOK_PROTO_ONLY: u8 = 8;
+const TOK_DIR: u8 = 9;
+const TOK_HOST: u8 = 10;
+const TOK_NET: u8 = 11;
+const TOK_PORT: u8 = 12;
+const TOK_PORTRANGE: u8 = 13;
+const TOK_VALUE: u8 = 14;
+
+data Token [copy] {
+    kind: u8;
+    start: u64;
+    end: u64;
+}
+
+data TokenList {
+    items: [Token; 32];
+    count: u64;
+    valid: bool8;
+}
+
+data Builder {
+    bytes: [u8; 192];
+    length: u64;
+    valid: bool8;
+}
+
+machine is_space(
+    octet: u8
+) -> bool8 {
+    octet == 32 || octet == 9
+}
+
+machine is_word_byte(
+    octet: u8
+) -> bool8 {
+    (octet >= 48 && octet <= 57) || (octet >= 65 && octet <= 90) || (octet >= 97 && octet <= 122) || octet == 46 || octet == 58 || octet == 47
+        || octet == 45
+}
+
+machine classify_word(
+    word: @[u8]
+) -> u8 {
+    let kind: u8 = match {
+        |slice|::bytes_equal(word, "and") -> TOK_AND,
+        |slice|::bytes_equal(word, "or") -> TOK_OR,
+        |slice|::bytes_equal(word, "not") -> TOK_NOT,
+        |slice|::bytes_equal(word, "ip") || |slice|::bytes_equal(word, "ip6") -> TOK_PROTO_L3,
+        |slice|::bytes_equal(word, "tcp") || |slice|::bytes_equal(word, "udp") -> TOK_PROTO_L4,
+        |slice|::bytes_equal(word, "icmp") || |slice|::bytes_equal(word, "icmp6") || |slice|::bytes_equal(word, "arp") -> TOK_PROTO_ONLY,
+        |slice|::bytes_equal(word, "src") || |slice|::bytes_equal(word, "dst") -> TOK_DIR,
+        |slice|::bytes_equal(word, "host") -> TOK_HOST,
+        |slice|::bytes_equal(word, "net") -> TOK_NET,
+        |slice|::bytes_equal(word, "port") -> TOK_PORT,
+        |slice|::bytes_equal(word, "portrange") -> TOK_PORTRANGE,
+        _ -> TOK_VALUE
+    };
+    kind
+}
+
+machine scan_word_end(
+    source: @[u8],
+    source_offset: u64
+) -> u64
+    requires source_offset <= source.length
+    ensures result >= source_offset && result <= source.length
+    terminates by source.length -| source_offset
+{
+    let more: bool8 = match source_offset < source.length {
+        true -> is_word_byte(source[source_offset]),
+        false -> false
+    };
+    transition more {
+        true -> scan_word_end(source, source_offset + 1),
+        false -> source_offset
+    }
+}
+
+machine tokenize(
+    source: @[u8],
+    source_offset: u64,
+    list: @mutable TokenList
+)
+    requires source_offset <= source.length
+    terminates by source.length -| source_offset
+{
+    let at_end: bool8 = source_offset >= source.length || !list.valid;
+    let octet: u8 = match !at_end {
+        true -> source[source_offset],
+        false -> 0
+    };
+    let space: bool8 = !at_end && is_space(octet);
+    let lparen: bool8 = !at_end && octet == 40;
+    let rparen: bool8 = !at_end && octet == 41;
+    let word_start: bool8 = !at_end && !space && !lparen && !rparen && is_word_byte(octet);
+    let next_offset: u64 = match {
+        at_end -> source.length,
+        space -> source_offset + 1,
+        lparen -> {
+            let slot: u64 = list.count;
+            match slot < MAX_TOKENS {
+                true -> {
+                    list.items[slot] = Token {
+                        kind: TOK_LPAREN,
+                        start: source_offset,
+                        end: source_offset + 1
+                    };
+                    list.count = slot + 1;
+                },
+                false -> {
+                    list.valid = false;
+                }
+            };
+            source_offset + 1
+        },
+        rparen -> {
+            let slot: u64 = list.count;
+            match slot < MAX_TOKENS {
+                true -> {
+                    list.items[slot] = Token {
+                        kind: TOK_RPAREN,
+                        start: source_offset,
+                        end: source_offset + 1
+                    };
+                    list.count = slot + 1;
+                },
+                false -> {
+                    list.valid = false;
+                }
+            };
+            source_offset + 1
+        },
+        word_start -> {
+            let word_end: u64 = scan_word_end(source, source_offset);
+            let slot: u64 = list.count;
+            match slot < MAX_TOKENS && word_end > source_offset && word_end <= source.length {
+                true -> {
+                    let kind: u8 = classify_word(@source[source_offset..word_end]);
+                    list.items[slot] = Token { kind: kind, start: source_offset, end: word_end };
+                    list.count = slot + 1;
+                },
+                false -> {
+                    list.valid = false;
+                }
+            };
+            match word_end > source_offset {
+                true -> word_end,
+                false -> source.length
+            }
+        },
+        _ -> {
+            list.valid = false;
+            source.length
+        }
+    };
+    transition {
+        next_offset >= source.length || !list.valid -> {},
+        _ -> tokenize(source, next_offset, list)
+    }
+}
+
+machine parse_decimal(
+    digits: @[u8],
+    digit_index: u64,
+    value: u64,
+    max_digits: u64,
+    allow_zero: bool8
+) -> u64
+    requires digit_index <= digits.length
+    terminates by digits.length -| digit_index
+{
+    let leading_zero: bool8 = digits.length > 1 && digits[0] == 48;
+    let bad_zero: bool8 = !allow_zero && digits.length == 1 && digits[0] == 48;
+    let bad_length: bool8 = digits.length == 0 || digits.length > max_digits || leading_zero || bad_zero;
+    let valid_digit: bool8 = match !bad_length && digit_index < digits.length {
+        true -> digits[digit_index] >= 48 && digits[digit_index] <= 57,
+        false -> false
+    };
+    transition {
+        bad_length -> 0xffffffffffffffff,
+        digit_index >= digits.length -> value,
+        !valid_digit -> 0xffffffffffffffff,
+        _ -> parse_decimal(digits, digit_index + 1, (value *| 10) +| ((digits[digit_index] - 48) as u64), max_digits, allow_zero)
+    }
+}
+
+machine append_raw(
+    builder: @mutable Builder,
+    part: @[u8]
+) {
+    let next_length: u64 = builder.length +| part.length;
+    let ok: bool8 = builder.valid && next_length <= MAX_FILTER_BYTES && |slice|::copy_bytes_range(
+        part,
+        @mutable builder.bytes[..],
+        0,
+        builder.length,
+        part.length
+    );
+    match ok {
+        true -> {
+            builder.length = next_length;
+        },
+        false -> {
+            builder.valid = false;
+        }
+    };
+}
+
+machine append_spaced(
+    builder: @mutable Builder,
+    part: @[u8]
+) {
+    let need_space: bool8 = match builder.length > 0 && builder.length <= MAX_FILTER_BYTES {
+        true -> builder.bytes[builder.length - 1] != 40,
+        false -> false
+    };
+    match need_space {
+        true -> append_raw(builder, " "),
+        false -> {}
+    };
+    append_raw(builder, part);
+}
+
+machine emit_port_value(
+    builder: @mutable Builder,
+    word: @[u8]
+) {
+    let port: u64 = parse_decimal(word, 0, 0, 5, false);
+    match port >= 1 && port <= 65535 {
+        true -> append_spaced(builder, word),
+        false -> {
+            builder.valid = false;
+        }
+    };
+}
+
+machine emit_portrange_value(
+    builder: @mutable Builder,
+    word: @[u8]
+) {
+    let dash: u64 = |slice|::find_byte(word, 45, 0);
+    let ok: bool8 = match dash > 0 && dash < word.length {
+        true -> {
+            let right_start: u64 = dash + 1;
+            match right_start < word.length {
+                true -> {
+                    let low: u64 = parse_decimal(@word[..dash], 0, 0, 5, false);
+                    let high: u64 = parse_decimal(@word[right_start..], 0, 0, 5, false);
+                    low >= 1 && low <= 65535 && high >= 1 && high <= 65535 && low <= high
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    match ok {
+        true -> append_spaced(builder, word),
+        false -> {
+            builder.valid = false;
+        }
+    };
+}
+
+machine emit_host_value(
+    builder: @mutable Builder,
+    word: @[u8],
+    required_family: u8
+) {
+    let ipv6: bool8 = |slice|::find_byte(word, 58, 0) < word.length;
+    let parsed: |literal_host|::Host = |literal_host|::parse(word, ipv6);
+    let family_ok: bool8 = match {
+        required_family == 4 -> parsed.kind == |literal_host|::IPV4,
+        required_family == 6 -> parsed.kind == |literal_host|::IPV6,
+        _ -> parsed.kind == |literal_host|::IPV4 || parsed.kind == |literal_host|::IPV6
+    };
+    let size: u64 = parsed.length;
+    match family_ok && size > 0 && size <= 39 {
+        true -> append_spaced(builder, @parsed.bytes[..size]),
+        false -> {
+            builder.valid = false;
+        }
+    };
+}
+
+machine emit_net_value(
+    builder: @mutable Builder,
+    word: @[u8],
+    required_family: u8
+) {
+    let slash: u64 = |slice|::find_byte(word, 47, 0);
+    match slash > 0 && slash < word.length {
+        false -> {
+            builder.valid = false;
+        },
+        true -> {
+            let prefix_start: u64 = slash + 1;
+            match prefix_start < word.length {
+                false -> {
+                    builder.valid = false;
+                },
+                true -> {
+                    let address_part: @[u8] = @word[..slash];
+                    let prefix_part: @[u8] = @word[prefix_start..];
+                    let ipv6: bool8 = |slice|::find_byte(address_part, 58, 0) < address_part.length;
+                    let parsed: |literal_host|::Host = |literal_host|::parse(address_part, ipv6);
+                    let family_ok: bool8 = match {
+                        required_family == 4 -> parsed.kind == |literal_host|::IPV4,
+                        required_family == 6 -> parsed.kind == |literal_host|::IPV6,
+                        _ -> parsed.kind == |literal_host|::IPV4 || parsed.kind == |literal_host|::IPV6
+                    };
+                    let max_prefix: u64 = match parsed.kind == |literal_host|::IPV6 {
+                        true -> 128,
+                        false -> 32
+                    };
+                    let prefix: u64 = parse_decimal(prefix_part, 0, 0, 3, true);
+                    let size: u64 = parsed.length;
+                    match family_ok && size > 0 && size <= 39 && prefix <= max_prefix {
+                        true -> {
+                            append_spaced(builder, @parsed.bytes[..size]);
+                            append_raw(builder, "/");
+                            append_raw(builder, prefix_part);
+                        },
+                        false -> {
+                            builder.valid = false;
+                        }
+                    };
+                }
+            };
+        }
+    };
+}
+
+machine token_slice(
+    source: @[u8],
+    token: Token
+) -> @[u8] {
+    transition token.start <= token.end && token.end <= source.length {
+        true -> @source[token.start..token.end],
+        false -> ""
+    }
+}
+
+machine token_kind(
+    list: @TokenList,
+    token_index: u64
+) -> u8 {
+    transition token_index < list.count && token_index < MAX_TOKENS {
+        true -> list.items[token_index].kind,
+        false -> TOK_NONE
+    }
+}
+
+// Consumes one address or port predicate starting at token_index and returns
+// the next token index (always strictly greater than token_index on success).
+machine consume_predicate(
+    source: @[u8],
+    list: @TokenList,
+    token_index: u64,
+    builder: @mutable Builder
+) -> u64
+    requires token_index < MAX_TOKENS
+{
+    let first_kind: u8 = token_kind(list, token_index);
+    let first_word: @[u8] = token_slice(source, list.items[token_index]);
+    let second_kind: u8 = token_kind(list, token_index +| 1);
+    let result_index: u64 = match {
+        first_kind == TOK_PROTO_ONLY -> {
+            append_spaced(builder, first_word);
+            token_index + 1
+        },
+        first_kind == TOK_PROTO_L3 -> {
+            let family: u8 = match |slice|::bytes_equal(first_word, "ip6") {
+                true -> 6,
+                false -> 4
+            };
+            append_spaced(builder, first_word);
+            match second_kind == TOK_DIR || second_kind == TOK_HOST || second_kind == TOK_NET {
+                false -> token_index + 1,
+                true -> consume_address_tail(source, list, token_index + 1, family, builder)
+            }
+        },
+        first_kind == TOK_PROTO_L4 -> {
+            append_spaced(builder, first_word);
+            match second_kind == TOK_DIR || second_kind == TOK_PORT || second_kind == TOK_PORTRANGE {
+                false -> token_index + 1,
+                true -> consume_port_tail(source, list, token_index + 1, builder)
+            }
+        },
+        first_kind == TOK_DIR -> {
+            match {
+                second_kind == TOK_HOST || second_kind == TOK_NET -> consume_address_tail(source, list, token_index, 0, builder),
+                second_kind == TOK_PORT || second_kind == TOK_PORTRANGE -> consume_port_tail(source, list, token_index, builder),
+                _ -> {
+                    builder.valid = false;
+                    list.count
+                }
+            }
+        },
+        first_kind == TOK_HOST || first_kind == TOK_NET -> consume_address_tail(source, list, token_index, 0, builder),
+        first_kind == TOK_PORT || first_kind == TOK_PORTRANGE -> consume_port_tail(source, list, token_index, builder),
+        _ -> {
+            builder.valid = false;
+            list.count
+        }
+    };
+    result_index
+}
+
+machine consume_address_tail(
+    source: @[u8],
+    list: @TokenList,
+    start_index: u64,
+    family: u8,
+    builder: @mutable Builder
+) -> u64 {
+    let kind0: u8 = token_kind(list, start_index);
+    let has_dir: bool8 = kind0 == TOK_DIR;
+    match has_dir && start_index < MAX_TOKENS {
+        true -> append_spaced(builder, token_slice(source, list.items[start_index])),
+        false -> {}
+    };
+    let keyword_index: u64 = match has_dir {
+        true -> start_index +| 1,
+        false -> start_index
+    };
+    let value_index: u64 = keyword_index +| 1;
+    let keyword_kind: u8 = token_kind(list, keyword_index);
+    let value_kind: u8 = token_kind(list, value_index);
+    let result_index: u64 = match value_kind == TOK_VALUE && keyword_index < MAX_TOKENS && value_index < MAX_TOKENS {
+        true -> {
+            let keyword_word: @[u8] = token_slice(source, list.items[keyword_index]);
+            let value_word: @[u8] = token_slice(source, list.items[value_index]);
+            match {
+                keyword_kind == TOK_HOST -> {
+                    append_spaced(builder, keyword_word);
+                    emit_host_value(builder, value_word, family);
+                    value_index + 1
+                },
+                keyword_kind == TOK_NET -> {
+                    append_spaced(builder, keyword_word);
+                    emit_net_value(builder, value_word, family);
+                    value_index + 1
+                },
+                _ -> {
+                    builder.valid = false;
+                    list.count
+                }
+            }
+        },
+        false -> {
+            builder.valid = false;
+            list.count
+        }
+    };
+    result_index
+}
+
+machine consume_port_tail(
+    source: @[u8],
+    list: @TokenList,
+    start_index: u64,
+    builder: @mutable Builder
+) -> u64 {
+    let kind0: u8 = token_kind(list, start_index);
+    let has_dir: bool8 = kind0 == TOK_DIR;
+    match has_dir && start_index < MAX_TOKENS {
+        true -> append_spaced(builder, token_slice(source, list.items[start_index])),
+        false -> {}
+    };
+    let keyword_index: u64 = match has_dir {
+        true -> start_index +| 1,
+        false -> start_index
+    };
+    let value_index: u64 = keyword_index +| 1;
+    let keyword_kind: u8 = token_kind(list, keyword_index);
+    let value_kind: u8 = token_kind(list, value_index);
+    let result_index: u64 = match value_kind == TOK_VALUE && keyword_index < MAX_TOKENS && value_index < MAX_TOKENS {
+        true -> {
+            let keyword_word: @[u8] = token_slice(source, list.items[keyword_index]);
+            let value_word: @[u8] = token_slice(source, list.items[value_index]);
+            match {
+                keyword_kind == TOK_PORT -> {
+                    append_spaced(builder, keyword_word);
+                    emit_port_value(builder, value_word);
+                    value_index + 1
+                },
+                keyword_kind == TOK_PORTRANGE -> {
+                    append_spaced(builder, keyword_word);
+                    emit_portrange_value(builder, value_word);
+                    value_index + 1
+                },
+                _ -> {
+                    builder.valid = false;
+                    list.count
+                }
+            }
+        },
+        false -> {
+            builder.valid = false;
+            list.count
+        }
+    };
+    result_index
+}
+
+machine parse_tokens(
+    source: @[u8],
+    list: @TokenList,
+    token_count: u64,
+    token_index: u64,
+    paren_depth: u64,
+    expect_term: bool8,
+    builder: @mutable Builder
+) -> bool8
+    requires token_count <= MAX_TOKENS && token_index <= token_count
+    terminates by token_count -| token_index
+{
+    let done: bool8 = token_index >= token_count || !builder.valid;
+    let kind: u8 = match !done {
+        true -> token_kind(list, token_index),
+        false -> TOK_NONE
+    };
+    let result: bool8 = match {
+        done -> builder.valid && token_count > 0 && !expect_term && paren_depth == 0 && builder.length > 0 && builder.length <= MAX_FILTER_BYTES,
+        expect_term && kind == TOK_LPAREN -> {
+            match paren_depth < MAX_PAREN_DEPTH {
+                true -> {
+                    append_spaced(builder, "(");
+                    parse_tokens(source, list, token_count, token_index + 1, paren_depth + 1, true, builder)
+                },
+                false -> {
+                    builder.valid = false;
+                    false
+                }
+            }
+        },
+        expect_term && kind == TOK_NOT -> {
+            append_spaced(builder, "not");
+            parse_tokens(source, list, token_count, token_index + 1, paren_depth, true, builder)
+        },
+        expect_term -> {
+            let next_index: u64 = consume_predicate(source, list, token_index, builder);
+            match builder.valid && next_index > token_index && next_index <= token_count {
+                true -> parse_tokens(source, list, token_count, next_index, paren_depth, false, builder),
+                false -> {
+                    builder.valid = false;
+                    false
+                }
+            }
+        },
+        kind == TOK_RPAREN -> {
+            match paren_depth > 0 {
+                true -> {
+                    append_raw(builder, ")");
+                    parse_tokens(source, list, token_count, token_index + 1, paren_depth - 1, false, builder)
+                },
+                false -> {
+                    builder.valid = false;
+                    false
+                }
+            }
+        },
+        kind == TOK_AND -> {
+            append_spaced(builder, "and");
+            parse_tokens(source, list, token_count, token_index + 1, paren_depth, true, builder)
+        },
+        kind == TOK_OR -> {
+            append_spaced(builder, "or");
+            parse_tokens(source, list, token_count, token_index + 1, paren_depth, true, builder)
+        },
+        _ -> {
+            builder.valid = false;
+            false
+        }
+    };
+    result
+}
+
+// Validate and canonicalize a caller-supplied BPF filter expression into a
+// NUL-terminated 192-byte buffer. Returns false and leaves output untouched on refusal.
+public machine validate(
+    source: @[u8],
+    output: @mutable [u8; 192]
+) -> bool8 {
+    mutable list: TokenList;
+    list.valid = source.length > 0 && source.length <= MAX_FILTER_BYTES;
+    match list.valid {
+        true -> tokenize(source, 0, @mutable list),
+        false -> {}
+    };
+    mutable builder: Builder;
+    let count: u64 = list.count;
+    builder.valid = list.valid && count > 0 && count <= MAX_TOKENS;
+    let parsed: bool8 = match builder.valid {
+        true -> parse_tokens(source, @list, count, 0, 0, true, @mutable builder),
+        false -> false
+    };
+    let out_len: u64 = builder.length;
+    let ok: bool8 = parsed && builder.valid && out_len > 0 && out_len <= MAX_FILTER_BYTES;
+    let copied: bool8 = match ok && out_len <= MAX_FILTER_BYTES {
+        true -> {
+            builder.bytes[out_len] = 0;
+            |slice|::copy_bytes_range(@builder.bytes[..], @mutable output[..], 0, 0, out_len + 1)
+        },
+        false -> false
+    };
+    copied
+}
