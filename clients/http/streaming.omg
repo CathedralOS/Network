@@ -82,6 +82,7 @@ machine put_dec(
 // Serialize a full HTTP/1.1 request head supporting any method, host, path,
 // optional Expect: 100-continue, Content-Length or Transfer-Encoding: chunked,
 // and pre-validated extra headers (`Name: Value\r\n...`).
+// Refuses CWE-113 CRLF/NUL/whitespace injection in `method`, `target`, and `host`.
 public machine write_request_head(
     out: @mutable [u8],
     method: @[u8],
@@ -95,12 +96,16 @@ public machine write_request_head(
     extra_headers: @[u8]
 ) -> u64
     ensures result <= out.length
+    ensures result == 0 || (method.length > 0 && target.length > 0 && host.length > 0)
     reaches none
 {
-    let valid_in: bool8 = method.length > 0 && target.length > 0 && host.length > 0;
-    transition !valid_in {
-        true -> 0,
-        false -> encode_req(out, method, target, host, chunked, has_body, content_length, expect_continue, keep_alive, extra_headers)
+    let bad_method: bool8 = |srv|::has_token_forbidden(method);
+    let bad_target: bool8 = |srv|::has_token_forbidden(target);
+    let bad_host: bool8 = |srv|::has_header_ctl(host);
+    transition {
+        method.length == 0 || target.length == 0 || host.length == 0 -> 0,
+        bad_method || bad_target || bad_host -> 0,
+        _ -> encode_req(out, method, target, host, chunked, has_body, content_length, expect_continue, keep_alive, extra_headers)
     }
 
     machine encode_req(
@@ -299,130 +304,307 @@ machine parse_dec(
     }
 }
 
+data RespHdrStep [copy] {
+    status: u8;
+    saw_cl: bool8;
+    saw_te: bool8;
+}
+
 // Parse an HTTP/1.1 response head (surfacing 1xx as `INTERIM` so the caller can
 // react to `100 Continue` or `103 Early Hints` and resume parsing at `header_bytes`).
+// Rejects duplicate Content-Length, duplicate Transfer-Encoding, and simultaneous CL+TE
+// per RFC 9112 §6.3.
 public machine parse_response_head(
     bytes: @[u8],
     is_head_request: bool8
 ) -> ResponseHead
     ensures result.header_bytes <= bytes.length
+    ensures result.header_count <= |srv|::MAX_HEADERS
+    ensures (result.status != OK && result.status != INTERIM) || result.header_bytes > 0
+    ensures result.status != INTERIM || (result.status_code >= 100u16 && result.status_code < 200u16 && result.body_mode == |srv|::BODY_NONE)
+    ensures result.status != OK || (result.status_code < 100u16 || result.status_code >= 200u16)
+    ensures result.status != OK || !is_head_request || result.body_mode == |srv|::BODY_NONE
+    ensures result.status != OK || result.status_code != 204u16 || result.body_mode == |srv|::BODY_NONE
+    ensures result.status != OK || result.status_code != 304u16 || result.body_mode == |srv|::BODY_NONE
+    ensures result.status != OK || result.body_mode == |srv|::BODY_NONE || result.body_mode == |srv|::BODY_LENGTH || result.body_mode == |srv|::BODY_CHUNKED
+    ensures result.status != OK || result.body_mode != |srv|::BODY_CHUNKED || result.content_length == 0
     reaches none
 {
-    mutable resp: ResponseHead;
     let cap: u64 = match bytes.length > |srv|::MAX_HEAD_BYTES {
         true -> |srv|::MAX_HEAD_BYTES,
         false -> bytes.length
     };
     let line0: u64 = find_crlf(bytes, 0, cap);
-    match line0 >= cap {
-        true -> {
-            resp.status = match bytes.length >= |srv|::MAX_HEAD_BYTES {
-                true -> LIMIT,
-                false -> MORE
-            };
-        },
-        false -> parse_status_line(bytes, cap, line0, is_head_request, @mutable resp)
-    };
-    let raw_hb: u64 = resp.header_bytes;
-    let hb_ok: bool8 = raw_hb <= bytes.length;
-    let final_hb: u64 = match raw_hb <= bytes.length {
-        true -> raw_hb,
-        false -> 0
-    };
-    match !hb_ok {
-        true -> {
-            resp.status = INVALID;
-        },
-        false -> {}
-    };
-    resp.header_bytes = final_hb;
-    move resp
+    transition line0 >= cap {
+        true -> incomplete_resp(bytes.length >= |srv|::MAX_HEAD_BYTES),
+        false -> parse_status_line(bytes, cap, line0, is_head_request)
+    }
+
+    machine incomplete_resp(
+        hit_limit: bool8
+    ) -> ResponseHead
+        ensures result.status != OK && result.status != INTERIM && result.header_bytes == 0 && result.header_count == 0
+    {
+        transition hit_limit {
+            true -> ResponseHead { status: LIMIT, .. },
+            false -> ResponseHead { status: MORE, .. }
+        }
+    }
 
     machine parse_status_line(
         bytes: @[u8],
         cap: u64,
         line0: u64,
-        is_head_request: bool8,
-        resp: @mutable ResponseHead
-    )
+        is_head_request: bool8
+    ) -> ResponseHead
         requires line0 < cap && cap <= bytes.length && cap - line0 >= 2
+        ensures result.header_bytes <= bytes.length
+        ensures result.header_count <= |srv|::MAX_HEADERS
+        ensures (result.status != OK && result.status != INTERIM) || result.header_bytes > 0
+        ensures result.status != INTERIM || (result.status_code >= 100u16 && result.status_code < 200u16 && result.body_mode == |srv|::BODY_NONE)
+        ensures result.status != OK || (result.status_code < 100u16 || result.status_code >= 200u16)
+        ensures result.status != OK || !is_head_request || result.body_mode == |srv|::BODY_NONE
+        ensures result.status != OK || result.status_code != 204u16 || result.body_mode == |srv|::BODY_NONE
+        ensures result.status != OK || result.status_code != 304u16 || result.body_mode == |srv|::BODY_NONE
+        ensures result.status != OK || result.body_mode == |srv|::BODY_NONE || result.body_mode == |srv|::BODY_LENGTH || result.body_mode == |srv|::BODY_CHUNKED
+        ensures result.status != OK || result.body_mode != |srv|::BODY_CHUNKED || result.content_length == 0
     {
         let ok_prefix: bool8 = line0 >= 12 && bytes[0] == 72u8 && bytes[1] == 84u8 && bytes[2] == 84u8 && bytes[3] == 80u8 && bytes[4] == 47u8
             && bytes[5] == 49u8 && bytes[6] == 46u8 && (bytes[7] == 48u8 || bytes[7] == 49u8) && bytes[8] == 32u8 && bytes[9] >= 48u8 && bytes[9] <= 57u8
             && bytes[10] >= 48u8 && bytes[10] <= 57u8 && bytes[11] >= 48u8 && bytes[11] <= 57u8;
-        match !ok_prefix {
-            true -> {
-                resp.status = INVALID;
-            },
-            false -> {
-                resp.status_code = ((bytes[9] -| 48u8) as u16) * 100u16 + ((bytes[10] -| 48u8) as u16) * 10u16 + ((bytes[11] -| 48u8) as u16);
-                resp.keep_alive = bytes[7] == 49u8;
-                let st: u8 = walk_resp_headers(bytes, line0 + 2, cap, is_head_request, resp, false, false, 64);
-                resp.status = st;
-            }
+        transition !ok_prefix {
+            true -> ResponseHead { status: INVALID, .. },
+            false -> parse_resp_after_status(bytes, cap, line0, is_head_request)
+        }
+    }
+
+    machine parse_resp_after_status(
+        bytes: @[u8],
+        cap: u64,
+        line0: u64,
+        is_head_request: bool8
+    ) -> ResponseHead
+        requires line0 >= 12 && line0 < cap && cap <= bytes.length && cap - line0 >= 2
+        requires bytes[9] >= 48u8 && bytes[9] <= 57u8 && bytes[10] >= 48u8 && bytes[10] <= 57u8 && bytes[11] >= 48u8 && bytes[11] <= 57u8
+        ensures result.header_bytes <= bytes.length
+        ensures result.header_count <= |srv|::MAX_HEADERS
+        ensures (result.status != OK && result.status != INTERIM) || result.header_bytes > 0
+        ensures result.status != INTERIM || (result.status_code >= 100u16 && result.status_code < 200u16 && result.body_mode == |srv|::BODY_NONE)
+        ensures result.status != OK || (result.status_code < 100u16 || result.status_code >= 200u16)
+        ensures result.status != OK || !is_head_request || result.body_mode == |srv|::BODY_NONE
+        ensures result.status != OK || result.status_code != 204u16 || result.body_mode == |srv|::BODY_NONE
+        ensures result.status != OK || result.status_code != 304u16 || result.body_mode == |srv|::BODY_NONE
+        ensures result.status != OK || result.body_mode == |srv|::BODY_NONE || result.body_mode == |srv|::BODY_LENGTH || result.body_mode == |srv|::BODY_CHUNKED
+        ensures result.status != OK || result.body_mode != |srv|::BODY_CHUNKED || result.content_length == 0
+    {
+        mutable resp: ResponseHead;
+        let code: u16 = ((bytes[9] -| 48u8) as u16) * 100u16 + ((bytes[10] -| 48u8) as u16) * 10u16 + ((bytes[11] -| 48u8) as u16);
+        resp.status_code = code;
+        resp.keep_alive = bytes[7] == 49u8;
+        let head_flag: u8 = match is_head_request {
+            true -> 1u8,
+            false -> 0u8
         };
+        let st: u8 = walk_resp_headers(bytes, line0 + 2, cap, head_flag, @mutable resp, false, false, 64, code);
+        resp.status = st;
+        move resp
     }
 
     machine walk_resp_headers(
         bytes: @[u8],
         pos: u64,
         cap: u64,
-        is_head: bool8,
+        head_flag: u8,
         resp: @mutable ResponseHead,
         saw_cl: bool8,
         saw_te: bool8,
-        budget: u64
+        budget: u64,
+        e_code [erased]: u16
     ) -> u8
         requires pos <= cap && cap <= bytes.length
+        requires resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == e_code
+        requires !(saw_cl && saw_te)
+        requires (!saw_cl && !saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (saw_cl && !saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!saw_cl && saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+        ensures resp.header_bytes <= bytes.length && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == e_code
+        ensures (result != OK && result != INTERIM) || resp.header_bytes > 0
+        ensures result != INTERIM || (e_code >= 100u16 && e_code < 200u16 && resp.body_mode == |srv|::BODY_NONE)
+        ensures result != OK || (e_code < 100u16 || e_code >= 200u16)
+        ensures result != OK || head_flag != 1u8 || resp.body_mode == |srv|::BODY_NONE
+        ensures result != OK || e_code != 204u16 || resp.body_mode == |srv|::BODY_NONE
+        ensures result != OK || e_code != 304u16 || resp.body_mode == |srv|::BODY_NONE
+        ensures result != OK || resp.body_mode == |srv|::BODY_NONE || resp.body_mode == |srv|::BODY_LENGTH || resp.body_mode == |srv|::BODY_CHUNKED
+        ensures result != OK || resp.body_mode != |srv|::BODY_CHUNKED || resp.content_length == 0
         terminates by budget
     {
         let eol: u64 = find_crlf(bytes, pos, cap);
         let has_eol: bool8 = eol < cap;
         let is_blank: bool8 = has_eol && eol == pos;
-        let colon: u64 = match has_eol && !is_blank {
-            true -> find_byte(bytes, pos, eol, 58u8),
-            false -> eol
-        };
-        let has_colon: bool8 = has_eol && !is_blank && colon > pos && colon < eol;
-        let step_st: u8 = match has_colon {
-            true -> apply_resp_hdr(bytes, pos, colon, eol, resp),
-            false -> INVALID
-        };
-        let next_cl: bool8 = saw_cl || (has_colon && eq_ci(bytes, pos, colon - pos, "content-length"));
-        let next_te: bool8 = saw_te || (has_colon && eq_ci(bytes, pos, colon - pos, "transfer-encoding"));
-        match is_blank {
-            true -> {
-                resp.header_bytes = pos + 2;
-                let no_body: bool8 = is_head || resp.status_code == 204u16 || resp.status_code == 304u16 || (resp.status_code >= 100u16 && resp.status_code < 200u16);
-                match no_body {
-                    true -> {
-                        resp.body_mode = |srv|::BODY_NONE;
-                    },
-                    false -> {}
-                };
-            },
-            false -> {}
-        };
-        let done_st: u8 = match {
-            saw_cl && saw_te -> INVALID,
-            resp.status_code >= 100u16 && resp.status_code < 200u16 -> INTERIM,
-            _ -> OK
-        };
-        let eol_err: u8 = match bytes.length >= |srv|::MAX_HEAD_BYTES {
-            true -> LIMIT,
-            false -> MORE
-        };
-        let next_pos: u64 = match has_eol && cap - eol >= 2 {
-            true -> eol + 2,
-            false -> cap
-        };
         transition {
-            is_blank -> done_st,
-            !has_eol -> eol_err,
-            !has_colon || step_st != OK -> INVALID,
+            is_blank -> finish_resp_blank(bytes, pos, head_flag, resp, saw_cl, saw_te, e_code),
+            !has_eol && bytes.length >= |srv|::MAX_HEAD_BYTES -> LIMIT,
+            !has_eol -> MORE,
             budget == 0 -> LIMIT,
-            _ -> walk_resp_headers(bytes, next_pos, cap, is_head, resp, next_cl, next_te, budget - 1)
+            _ -> step_resp_line(bytes, pos, eol, cap, head_flag, resp, saw_cl, saw_te, budget, e_code)
         }
+    }
+
+    machine finish_resp_blank(
+        bytes: @[u8],
+        pos: u64,
+        head_flag: u8,
+        resp: @mutable ResponseHead,
+        saw_cl: bool8,
+        saw_te: bool8,
+        e_code [erased]: u16
+    ) -> u8
+        requires pos <= bytes.length && bytes.length - pos >= 2
+        requires resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == e_code
+        requires !(saw_cl && saw_te)
+        requires (!saw_cl && !saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (saw_cl && !saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!saw_cl && saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+        ensures resp.header_bytes == pos + 2 && resp.header_bytes > 0 && resp.header_bytes <= bytes.length
+        ensures resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == e_code
+        ensures result != INTERIM || (e_code >= 100u16 && e_code < 200u16 && resp.body_mode == |srv|::BODY_NONE)
+        ensures result != OK || (e_code < 100u16 || e_code >= 200u16)
+        ensures result != OK || head_flag != 1u8 || resp.body_mode == |srv|::BODY_NONE
+        ensures result != OK || e_code != 204u16 || resp.body_mode == |srv|::BODY_NONE
+        ensures result != OK || e_code != 304u16 || resp.body_mode == |srv|::BODY_NONE
+        ensures result != OK || resp.body_mode == |srv|::BODY_NONE || resp.body_mode == |srv|::BODY_LENGTH || resp.body_mode == |srv|::BODY_CHUNKED
+        ensures result != OK || resp.body_mode != |srv|::BODY_CHUNKED || resp.content_length == 0
+    {
+        resp.header_bytes = pos + 2;
+        transition {
+            resp.status_code >= 100u16 && resp.status_code < 200u16 -> finish_bodyless(resp, INTERIM, e_code),
+            head_flag == 1u8 || resp.status_code == 204u16 || resp.status_code == 304u16 -> finish_bodyless(resp, OK, e_code),
+            _ -> OK
+        }
+    }
+
+    machine finish_bodyless(
+        resp: @mutable ResponseHead,
+        final_status: u8,
+        e_code [erased]: u16
+    ) -> u8
+        requires resp.header_bytes > 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == e_code
+        ensures result == final_status
+        ensures resp.header_bytes == old(resp.header_bytes) && resp.header_count == old(resp.header_count) && resp.status_code == e_code
+        ensures resp.body_mode == |srv|::BODY_NONE
+    {
+        resp.body_mode = |srv|::BODY_NONE;
+        final_status
+    }
+
+    machine step_resp_line(
+        bytes: @[u8],
+        pos: u64,
+        eol: u64,
+        cap: u64,
+        head_flag: u8,
+        resp: @mutable ResponseHead,
+        saw_cl: bool8,
+        saw_te: bool8,
+        budget: u64,
+        e_code [erased]: u16
+    ) -> u8
+        requires pos < eol && eol < cap && cap <= bytes.length && cap - eol >= 2 && budget > 0
+        requires resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == e_code
+        requires !(saw_cl && saw_te)
+        requires (!saw_cl && !saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (saw_cl && !saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!saw_cl && saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+        ensures resp.header_bytes <= bytes.length && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == e_code
+        ensures (result != OK && result != INTERIM) || resp.header_bytes > 0
+        ensures result != INTERIM || (e_code >= 100u16 && e_code < 200u16 && resp.body_mode == |srv|::BODY_NONE)
+        ensures result != OK || (e_code < 100u16 || e_code >= 200u16)
+        ensures result != OK || head_flag != 1u8 || resp.body_mode == |srv|::BODY_NONE
+        ensures result != OK || e_code != 204u16 || resp.body_mode == |srv|::BODY_NONE
+        ensures result != OK || e_code != 304u16 || resp.body_mode == |srv|::BODY_NONE
+        ensures result != OK || resp.body_mode == |srv|::BODY_NONE || resp.body_mode == |srv|::BODY_LENGTH || resp.body_mode == |srv|::BODY_CHUNKED
+        ensures result != OK || resp.body_mode != |srv|::BODY_CHUNKED || resp.content_length == 0
+        terminates by budget
+    {
+        let colon: u64 = find_byte(bytes, pos, eol, 58u8);
+        transition colon <= pos || colon >= eol {
+            true -> INVALID,
+            false -> apply_and_walk_resp(bytes, pos, colon, eol, cap, head_flag, resp, saw_cl, saw_te, budget, e_code)
+        }
+    }
+
+    machine apply_and_walk_resp(
+        bytes: @[u8],
+        pos: u64,
+        colon: u64,
+        eol: u64,
+        cap: u64,
+        head_flag: u8,
+        resp: @mutable ResponseHead,
+        saw_cl: bool8,
+        saw_te: bool8,
+        budget: u64,
+        e_code [erased]: u16
+    ) -> u8
+        requires pos < colon && colon < eol && eol < cap && cap <= bytes.length && cap - eol >= 2 && budget > 0
+        requires resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == e_code
+        requires !(saw_cl && saw_te)
+        requires (!saw_cl && !saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (saw_cl && !saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!saw_cl && saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+        ensures resp.header_bytes <= bytes.length && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == e_code
+        ensures (result != OK && result != INTERIM) || resp.header_bytes > 0
+        ensures result != INTERIM || (e_code >= 100u16 && e_code < 200u16 && resp.body_mode == |srv|::BODY_NONE)
+        ensures result != OK || (e_code < 100u16 || e_code >= 200u16)
+        ensures result != OK || head_flag != 1u8 || resp.body_mode == |srv|::BODY_NONE
+        ensures result != OK || e_code != 204u16 || resp.body_mode == |srv|::BODY_NONE
+        ensures result != OK || e_code != 304u16 || resp.body_mode == |srv|::BODY_NONE
+        ensures result != OK || resp.body_mode == |srv|::BODY_NONE || resp.body_mode == |srv|::BODY_LENGTH || resp.body_mode == |srv|::BODY_CHUNKED
+        ensures result != OK || resp.body_mode != |srv|::BODY_CHUNKED || resp.content_length == 0
+        terminates by budget
+    {
+        let step: RespHdrStep = apply_resp_hdr(bytes, pos, colon, eol, resp, saw_cl, saw_te);
+        transition step.status != OK {
+            true -> INVALID,
+            false -> walk_resp_headers(bytes, eol + 2, cap, head_flag, resp, step.saw_cl, step.saw_te, budget - 1, e_code)
+        }
+    }
+
+    machine record_resp_header_span(
+        resp: @mutable ResponseHead,
+        name_offset: u64,
+        name_length: u64,
+        value_offset: u64,
+        value_length: u64
+    )
+        requires resp.header_count <= |srv|::MAX_HEADERS
+        ensures resp.header_count <= |srv|::MAX_HEADERS
+        ensures resp.header_bytes == old(resp.header_bytes) && resp.status_code == old(resp.status_code)
+        ensures resp.body_mode == old(resp.body_mode) && resp.content_length == old(resp.content_length)
+    {
+        transition resp.header_count < |srv|::MAX_HEADERS {
+            true -> write_resp_header_slot(resp, name_offset, name_length, value_offset, value_length),
+            false -> {}
+        }
+    }
+
+    machine write_resp_header_slot(
+        resp: @mutable ResponseHead,
+        name_offset: u64,
+        name_length: u64,
+        value_offset: u64,
+        value_length: u64
+    )
+        requires resp.header_count < |srv|::MAX_HEADERS
+        ensures resp.header_count == old(resp.header_count) + 1 && resp.header_count <= |srv|::MAX_HEADERS
+        ensures resp.header_bytes == old(resp.header_bytes) && resp.status_code == old(resp.status_code)
+        ensures resp.body_mode == old(resp.body_mode) && resp.content_length == old(resp.content_length)
+    {
+        resp.headers[resp.header_count] = |srv|::HeaderSpan {
+            name: |srv|::Span { offset: name_offset, length: name_length },
+            value: |srv|::Span { offset: value_offset, length: value_length }
+        };
+        resp.header_count = resp.header_count + 1;
     }
 
     machine apply_resp_hdr(
@@ -430,70 +612,206 @@ public machine parse_response_head(
         pos: u64,
         colon: u64,
         eol: u64,
-        resp: @mutable ResponseHead
-    ) -> u8
+        resp: @mutable ResponseHead,
+        saw_cl: bool8,
+        saw_te: bool8
+    ) -> RespHdrStep
         requires pos < colon && colon < eol && eol <= bytes.length
+        requires resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS
+        requires !(saw_cl && saw_te)
+        requires (!saw_cl && !saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (saw_cl && !saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!saw_cl && saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+        ensures resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == old(resp.status_code)
+        ensures result.status != OK || !(result.saw_cl && result.saw_te)
+        ensures result.status != OK
+            || ((!result.saw_cl && !result.saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0) || (result.saw_cl && !result.saw_te && resp.body_mode == |srv|::BODY_LENGTH) || (!result.saw_cl && result.saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0))
     {
         let nlen: u64 = colon - pos;
         let vstart: u64 = trim_l(bytes, colon + 1, eol);
         let vend: u64 = trim_r(bytes, vstart, eol);
         let vlen: u64 = vend - vstart;
-        match resp.header_count < |srv|::MAX_HEADERS {
-            true -> {
-                resp.headers[resp.header_count] = |srv|::HeaderSpan {
-                    name: |srv|::Span { offset: pos, length: nlen },
-                    value: |srv|::Span { offset: vstart, length: vlen }
-                };
-                resp.header_count = resp.header_count + 1;
+        record_resp_header_span(resp, pos, nlen, vstart, vlen);
+        let is_cl: bool8 = eq_ci(bytes, pos, nlen, "content-length");
+        let is_te: bool8 = eq_ci(bytes, pos, nlen, "transfer-encoding");
+        let is_conn: bool8 = eq_ci(bytes, pos, nlen, "connection");
+        let is_ct: bool8 = eq_ci(bytes, pos, nlen, "content-type");
+        let is_loc: bool8 = eq_ci(bytes, pos, nlen, "location");
+        let is_ce: bool8 = eq_ci(bytes, pos, nlen, "content-encoding");
+        transition {
+            is_cl -> apply_resp_cl(bytes, vstart, vend, resp, saw_cl, saw_te),
+            is_te -> apply_resp_te(bytes, vstart, vlen, resp, saw_cl, saw_te),
+            is_conn -> apply_resp_conn(bytes, vstart, vlen, resp, saw_cl, saw_te),
+            is_ct -> apply_resp_ct(resp, vstart, vlen, saw_cl, saw_te),
+            is_loc -> apply_resp_loc(resp, vstart, vlen, saw_cl, saw_te),
+            is_ce -> apply_resp_ce(resp, vstart, vlen, saw_cl, saw_te),
+            _ -> RespHdrStep { status: OK, saw_cl: saw_cl, saw_te: saw_te }
+        }
+    }
+
+    machine apply_resp_cl(
+        bytes: @[u8],
+        vstart: u64,
+        vend: u64,
+        resp: @mutable ResponseHead,
+        saw_cl: bool8,
+        saw_te: bool8
+    ) -> RespHdrStep
+        requires vstart <= vend && vend <= bytes.length
+        requires resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS
+        ensures resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == old(resp.status_code)
+        ensures result.status != OK || (result.saw_cl && !result.saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+    {
+        let d: DecRes = parse_dec(bytes, vstart, vend);
+        transition {
+            !d.ok || saw_cl || saw_te -> RespHdrStep { status: INVALID, saw_cl: true, saw_te: saw_te },
+            _ -> set_resp_cl(resp, d.val)
+        }
+    }
+
+    machine set_resp_cl(
+        resp: @mutable ResponseHead,
+        cl_value: u64
+    ) -> RespHdrStep
+        requires resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS
+        ensures resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == old(resp.status_code)
+        ensures result.status == OK && result.saw_cl && !result.saw_te && resp.body_mode == |srv|::BODY_LENGTH
+    {
+        resp.body_mode = |srv|::BODY_LENGTH;
+        resp.content_length = cl_value;
+        RespHdrStep { status: OK, saw_cl: true, saw_te: false }
+    }
+
+    machine apply_resp_te(
+        bytes: @[u8],
+        vstart: u64,
+        vlen: u64,
+        resp: @mutable ResponseHead,
+        saw_cl: bool8,
+        saw_te: bool8
+    ) -> RespHdrStep
+        requires vstart <= bytes.length && vlen <= bytes.length - vstart
+        requires resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS
+        requires (!saw_cl && !saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (saw_cl && !saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!saw_cl && saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+        ensures resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == old(resp.status_code)
+        ensures result.status != OK || (!result.saw_cl && result.saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+    {
+        let is_chunked: bool8 = eq_ci(bytes, vstart, vlen, "chunked");
+        transition {
+            saw_cl || saw_te -> RespHdrStep { status: INVALID, saw_cl: saw_cl, saw_te: true },
+            is_chunked -> set_resp_chunked(resp),
+            _ -> RespHdrStep { status: INVALID, saw_cl: saw_cl, saw_te: true }
+        }
+    }
+
+    machine set_resp_chunked(
+        resp: @mutable ResponseHead
+    ) -> RespHdrStep
+        requires resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.content_length == 0
+        ensures resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == old(resp.status_code)
+        ensures result.status == OK && !result.saw_cl && result.saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0
+    {
+        resp.body_mode = |srv|::BODY_CHUNKED;
+        RespHdrStep { status: OK, saw_cl: false, saw_te: true }
+    }
+
+    machine apply_resp_conn(
+        bytes: @[u8],
+        vstart: u64,
+        vlen: u64,
+        resp: @mutable ResponseHead,
+        saw_cl: bool8,
+        saw_te: bool8
+    ) -> RespHdrStep
+        requires vstart <= bytes.length && vlen <= bytes.length - vstart
+        requires resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS
+        requires !(saw_cl && saw_te)
+        requires (!saw_cl && !saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (saw_cl && !saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!saw_cl && saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+        ensures resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == old(resp.status_code)
+        ensures !(result.saw_cl && result.saw_te) && result.status == OK
+        ensures (!result.saw_cl && !result.saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (result.saw_cl && !result.saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!result.saw_cl && result.saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+    {
+        match {
+            eq_ci(bytes, vstart, vlen, "close") -> {
+                resp.keep_alive = false;
             },
-            false -> {}
+            eq_ci(bytes, vstart, vlen, "keep-alive") -> {
+                resp.keep_alive = true;
+            },
+            _ -> {}
         };
-        let ok: u8 = match {
-            eq_ci(bytes, pos, nlen, "content-length") -> {
-                let d: DecRes = parse_dec(bytes, vstart, vend);
-                match d.ok {
-                    true -> {
-                        resp.body_mode = |srv|::BODY_LENGTH;
-                        resp.content_length = d.val;
-                        OK
-                    },
-                    false -> INVALID
-                }
-            },
-            eq_ci(bytes, pos, nlen, "transfer-encoding") ->
-                match eq_ci(bytes, vstart, vlen, "chunked") {
-                    true -> {
-                        resp.body_mode = |srv|::BODY_CHUNKED;
-                        OK
-                    },
-                    false -> INVALID
-                },
-            eq_ci(bytes, pos, nlen, "connection") -> {
-                match {
-                    eq_ci(bytes, vstart, vlen, "close") -> {
-                        resp.keep_alive = false;
-                    },
-                    eq_ci(bytes, vstart, vlen, "keep-alive") -> {
-                        resp.keep_alive = true;
-                    },
-                    _ -> {}
-                };
-                OK
-            },
-            eq_ci(bytes, pos, nlen, "content-type") -> {
-                resp.content_type = |srv|::Span { offset: vstart, length: vlen };
-                OK
-            },
-            eq_ci(bytes, pos, nlen, "location") -> {
-                resp.location = |srv|::Span { offset: vstart, length: vlen };
-                OK
-            },
-            eq_ci(bytes, pos, nlen, "content-encoding") -> {
-                resp.content_encoding = |srv|::Span { offset: vstart, length: vlen };
-                OK
-            },
-            _ -> OK
-        };
-        ok
+        RespHdrStep { status: OK, saw_cl: saw_cl, saw_te: saw_te }
+    }
+
+    machine apply_resp_ct(
+        resp: @mutable ResponseHead,
+        vstart: u64,
+        vlen: u64,
+        saw_cl: bool8,
+        saw_te: bool8
+    ) -> RespHdrStep
+        requires resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS
+        requires !(saw_cl && saw_te)
+        requires (!saw_cl && !saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (saw_cl && !saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!saw_cl && saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+        ensures resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == old(resp.status_code)
+        ensures !(result.saw_cl && result.saw_te) && result.status == OK
+        ensures (!result.saw_cl && !result.saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (result.saw_cl && !result.saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!result.saw_cl && result.saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+    {
+        resp.content_type = |srv|::Span { offset: vstart, length: vlen };
+        RespHdrStep { status: OK, saw_cl: saw_cl, saw_te: saw_te }
+    }
+
+    machine apply_resp_loc(
+        resp: @mutable ResponseHead,
+        vstart: u64,
+        vlen: u64,
+        saw_cl: bool8,
+        saw_te: bool8
+    ) -> RespHdrStep
+        requires resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS
+        requires !(saw_cl && saw_te)
+        requires (!saw_cl && !saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (saw_cl && !saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!saw_cl && saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+        ensures resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == old(resp.status_code)
+        ensures !(result.saw_cl && result.saw_te) && result.status == OK
+        ensures (!result.saw_cl && !result.saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (result.saw_cl && !result.saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!result.saw_cl && result.saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+    {
+        resp.location = |srv|::Span { offset: vstart, length: vlen };
+        RespHdrStep { status: OK, saw_cl: saw_cl, saw_te: saw_te }
+    }
+
+    machine apply_resp_ce(
+        resp: @mutable ResponseHead,
+        vstart: u64,
+        vlen: u64,
+        saw_cl: bool8,
+        saw_te: bool8
+    ) -> RespHdrStep
+        requires resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS
+        requires !(saw_cl && saw_te)
+        requires (!saw_cl && !saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (saw_cl && !saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!saw_cl && saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+        ensures resp.header_bytes == 0 && resp.header_count <= |srv|::MAX_HEADERS && resp.status_code == old(resp.status_code)
+        ensures !(result.saw_cl && result.saw_te) && result.status == OK
+        ensures (!result.saw_cl && !result.saw_te && resp.body_mode == |srv|::BODY_NONE && resp.content_length == 0)
+            || (result.saw_cl && !result.saw_te && resp.body_mode == |srv|::BODY_LENGTH)
+            || (!result.saw_cl && result.saw_te && resp.body_mode == |srv|::BODY_CHUNKED && resp.content_length == 0)
+    {
+        resp.content_encoding = |srv|::Span { offset: vstart, length: vlen };
+        RespHdrStep { status: OK, saw_cl: saw_cl, saw_te: saw_te }
     }
 }
