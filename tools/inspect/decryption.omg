@@ -1,0 +1,242 @@
+// Isolated cryptographic decryption boundary for opt-in TLS/QUIC inspection.
+// The default `inspect` build selects `Unavailable` with zero OpenSSL bindings.
+// The optional `inspect_decoded` build selects the libcrypto.so.3 provider.
+use {network_tls_records}/protection.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const OPEN_OK: i32 = 0;
+public const OPEN_AUTH_FAILED: i32 = 1;
+public const OPEN_INVALID: i32 = 2;
+public const OPEN_UNAVAILABLE: i32 = 15;
+
+public const MAX_RECORD_CIPHERTEXT: u64 = 18432;
+public const MAX_HMAC_KEY: u64 = 64;
+public const MAX_HMAC_DATA: u64 = 256;
+public const MAX_AAD: u64 = 64;
+
+public boundary trait Decryption {}
+
+public boundary trait Engine {
+    machine available(
+    ) -> bool8
+        reaches Decryption;
+
+    // Compute HMAC-SHA256 (32 bytes) or HMAC-SHA384 (48 bytes).
+    // Returns digest length (32 or 48) on success, or 0 on failure/unavailable.
+    machine hmac(
+        hash_kind: u8,
+        key: @[u8],
+        data: @[u8],
+        output: @mutable [u8; 64]
+    ) -> u64
+        ensures result == 0 || result == 32 || result == 48
+        reaches Decryption;
+
+    // Authenticated AEAD decryption (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305).
+    // Never writes unauthenticated plaintext to `plaintext`; only copies on OPEN_OK.
+    machine aead_open(
+        aead_kind: u8,
+        key: @[u8],
+        nonce: @[u8; 12],
+        aad: @[u8],
+        ciphertext: @[u8],
+        tag: @[u8; 16],
+        plaintext: @mutable [u8]
+    ) -> i32
+        reaches Decryption;
+
+    // Compute 5-byte QUIC header protection mask (AES-128/256-ECB or ChaCha20).
+    machine hp_mask(
+        aead_kind: u8,
+        hp_key: @[u8],
+        sample: @[u8; 16],
+        mask: @mutable [u8; 5]
+    ) -> bool8
+        reaches Decryption;
+}
+
+public Unavailable satisfies Engine {
+    machine available(
+    ) -> bool8
+        reaches Decryption
+    {
+        false
+    }
+
+    machine hmac(
+        hash_kind: u8,
+        key: @[u8],
+        data: @[u8],
+        output: @mutable [u8; 64]
+    ) -> u64
+        ensures result == 0 || result == 32 || result == 48
+        reaches Decryption
+    {
+        0
+    }
+
+    machine aead_open(
+        aead_kind: u8,
+        key: @[u8],
+        nonce: @[u8; 12],
+        aad: @[u8],
+        ciphertext: @[u8],
+        tag: @[u8; 16],
+        plaintext: @mutable [u8]
+    ) -> i32
+        reaches Decryption
+    {
+        OPEN_UNAVAILABLE
+    }
+
+    machine hp_mask(
+        aead_kind: u8,
+        hp_key: @[u8],
+        sample: @[u8; 16],
+        mask: @mutable [u8; 5]
+    ) -> bool8
+        reaches Decryption
+    {
+        false
+    }
+}
+
+// Pure TLS 1.3 HKDF-Expand-Label helper over Engine::hmac (single-block, <= 48 bytes).
+public machine tls13_expand_label(
+    hash_kind: u8,
+    secret: @[u8],
+    label: @[u8],
+    context: @[u8],
+    output_length: u16,
+    output: @mutable [u8]
+) -> bool8
+    reaches Decryption
+{
+    let target_len: u64 = output_length as u64;
+    mutable block1: [u8; 129];
+    let block1_len: u64 = |protection|::hkdf_expand_block1(output_length, label, context, @mutable block1);
+    transition {
+        block1_len == 0 || target_len == 0 || target_len > 48 || target_len > output.length -> false,
+        _ -> run_expand(hash_kind, secret, @block1[..block1_len], target_len, output)
+    }
+
+    machine run_expand(
+        hash_kind: u8,
+        secret: @[u8],
+        info_block: @[u8],
+        target_len: u64,
+        output: @mutable [u8]
+    ) -> bool8
+        requires target_len > 0 && target_len <= 48 && target_len <= output.length
+        reaches Decryption
+    {
+        mutable digest: [u8; 64];
+        let digest_len: u64 = Engine::hmac(hash_kind, secret, info_block, @mutable digest);
+        transition digest_len < target_len {
+            true -> false,
+            false -> copy_prefix(@digest, target_len, output)
+        }
+    }
+
+    machine copy_prefix(
+        digest: @[u8; 64],
+        target_len: u64,
+        output: @mutable [u8]
+    ) -> bool8
+        requires target_len <= 48 && target_len <= output.length
+    {
+        |slice|::copy_bytes_range(@digest[..], output, 0, 0, target_len)
+    }
+}
+
+// Pure TLS 1.2 PRF P_hash(master_secret, seed) producing up to 96 bytes of key_block
+// (enough for all AEAD suites: max 2*32 + 2*12 = 88 bytes).
+public machine tls12_prf(
+    hash_kind: u8,
+    secret: @[u8],
+    seed: @[u8],
+    needed: u64,
+    output: @mutable [u8; 96]
+) -> bool8
+    reaches Decryption
+{
+    let result: bool8 = match needed == 0 || needed > 96 || seed.length > 128 {
+        true -> false,
+        false -> {
+            mutable a_val: [u8; 64];
+            let a_len: u64 = Engine::hmac(hash_kind, secret, seed, @mutable a_val);
+            match a_len == 0 {
+                true -> false,
+                false -> prf_step(hash_kind, secret, seed, needed, output, @mutable a_val, a_len, 0)
+            }
+        }
+    };
+    result
+
+    machine prf_step(
+        hash_kind: u8,
+        secret: @[u8],
+        seed: @[u8],
+        needed: u64,
+        output: @mutable [u8; 96],
+        a_val: @mutable [u8; 64],
+        a_len: u64,
+        written: u64
+    ) -> bool8
+        requires needed <= 96 && seed.length <= 128 && (a_len == 32 || a_len == 48) && written <= needed
+        terminates by needed - written
+        reaches Decryption
+    {
+        transition written >= needed {
+            true -> true,
+            false -> prf_block(hash_kind, secret, seed, needed, output, a_val, a_len, written)
+        }
+    }
+
+    machine prf_block(
+        hash_kind: u8,
+        secret: @[u8],
+        seed: @[u8],
+        needed: u64,
+        output: @mutable [u8; 96],
+        a_val: @mutable [u8; 64],
+        a_len: u64,
+        written: u64
+    ) -> bool8
+        requires needed <= 96 && seed.length <= 128 && (a_len == 32 || a_len == 48) && written < needed
+        terminates by needed - written
+        reaches Decryption
+    {
+        // Build A(i) || seed into concat buffer (max 48 + 128 = 176 <= 256)
+        mutable concat: [u8; 256];
+        _ = |slice|::copy_bytes_range(@a_val[..], @mutable concat[..], 0, 0, a_len);
+        _ = |slice|::copy_bytes_range(seed, @mutable concat[..], 0, a_len, seed.length);
+        mutable block: [u8; 64];
+        let block_len: u64 = Engine::hmac(hash_kind, secret, @concat[..a_len + seed.length], @mutable block);
+        let remaining: u64 = needed - written;
+        let take: u64 = match remaining < a_len {
+            true -> remaining,
+            false -> a_len
+        };
+        let copied: bool8 = block_len == a_len && |slice|::copy_bytes_range(@block[..], @mutable output[..], 0, written, take);
+        let next_written: u64 = written + take;
+        mutable next_a: [u8; 64];
+        let need_more: bool8 = copied && next_written < needed;
+        let next_a_len: u64 = match need_more {
+            true -> Engine::hmac(hash_kind, secret, @a_val[..a_len], @mutable next_a),
+            false -> a_len
+        };
+        match need_more && next_a_len == a_len {
+            true -> {
+                $a_val = next_a;
+            },
+            false -> {}
+        };
+        transition {
+            !copied -> false,
+            next_written >= needed -> true,
+            next_a_len != a_len -> false,
+            _ -> prf_step(hash_kind, secret, seed, needed, output, a_val, a_len, next_written)
+        }
+    }
+}

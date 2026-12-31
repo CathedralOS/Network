@@ -1,0 +1,1659 @@
+// Opt-in TLS 1.2 and TLS 1.3 session decryption for followed TCP streams.
+// Never reads environment variables; keys come only from an explicit caller
+// `--keylog FILE` or `--dsb` (PCAPNG Decryption Secrets Block 0x544c534b).
+// Zero unauthenticated plaintext is ever emitted or copied out.
+use decryption.omg;
+use input.omg;
+use output.omg as out;
+use views/capture.omg;
+use views/full.omg;
+use {network_conversations}/observe.omg as flows;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/fields.omg;
+use {network_pcap}/record.omg as rec;
+use {network_pcapng}/blocks.omg;
+use {network_pcapng}/secrets.omg;
+use {network_tcp_observe}/export.omg as raw;
+use {network_tls_records}/hello.omg;
+use {network_tls_records}/keylog.omg;
+use {network_tls_records}/protection.omg;
+use {network_tls_records}/record.omg as tls_rec;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {omega}/language/core/collections/slice.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+const MAX_KEYLOG_BYTES: u64 = 65536;
+const MAX_PLAIN_BYTES: u64 = 1048576;
+const MAX_HELLO_BYTES: u64 = 16384;
+const MAX_RECORDS: u64 = 131072;
+
+public data OutputMode [copy] {
+    # 1 case Records;
+    # 2 case RawA;
+    # 3 case RawB;
+    # 4 case Inner(# 1 protocol: u8);
+}
+
+data Work {
+    window: |input|::Window;
+    cursor: |input|::Cursor;
+    flows_table: |flows|::Table;
+    client_raw: |raw|::Stream;
+    server_raw: |raw|::Stream;
+    client_buf: [u8; 1179648];
+    server_buf: [u8; 1179648];
+    plain_a: [u8; 1048576];
+    plain_b: [u8; 1048576];
+    table: |keylog|::Table;
+    line: |out|::Line;
+    hs_buf: [u8; 16384];
+    dec_buf: [u8; 18432];
+    selected: bool8;
+    dsb_seen: u64;
+    keylog_buf: [u8; 65536];
+}
+
+data Tls13Keys {
+    hs_ready: bool8;
+    app_ready: bool8;
+    hs_key: [u8; 32];
+    hs_iv: [u8; 12];
+    app_secret: [u8; 64];
+    app_secret_len: u64;
+    app_key: [u8; 32];
+    app_iv: [u8; 12];
+}
+
+data HsScanner {
+    header: [u8; 4];
+    header_have: u64;
+    msg_type: u8;
+    remaining: u64;
+    in_body: bool8;
+    ee_buf: [u8; 512];
+    ee_len: u64;
+    ee_overflow: bool8;
+    finished_seen: bool8;
+    key_update_seen: bool8;
+    alpn: u8;
+}
+
+data DirResult [copy] {
+    code: i32;
+    records: u64;
+    plain_bytes: u64;
+    alpn: u8;
+}
+
+public machine run(
+    capture_path: @[u8],
+    first: u64,
+    use_dsb: bool8,
+    keylog_path: @[u8],
+    mode: OutputMode
+) -> i32
+    blocks?
+    reaches |decryption|::Decryption + |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let available: bool8 = |decryption|::Engine::available();
+    transition !available {
+        true -> 15,
+        false -> blocks? allocate_and_run(capture_path, first, use_dsb, keylog_path, mode)
+    }
+}
+
+machine allocate_and_run(
+    capture_path: @[u8],
+    first: u64,
+    use_dsb: bool8,
+    keylog_path: @[u8],
+    mode: OutputMode
+) -> i32
+    blocks?
+    reaches |decryption|::Decryption + |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let result: i32 = match |pages|::allocate_zeroed::<Work>(1) {
+        |pages|::ZeroedAllocation::Failed -> 4,
+        |pages|::ZeroedAllocation::Ready { storage } -> {
+            mutable pages_buf: |pages|::PageBuffer<Work> = move storage;
+            let works: @mutable [Work] = |pages|::as_mut_slice::<Work>(@mutable pages_buf);
+            let code: i32 = match works.length == 1 {
+                true -> blocks? execute(@mutable works[0], capture_path, first, use_dsb, keylog_path, mode),
+                false -> 4
+            };
+            |pages|::release_plain::<Work>(move pages_buf);
+            code
+        }
+    };
+    result
+}
+
+machine execute(
+    work: @mutable Work,
+    capture_path: @[u8],
+    first: u64,
+    use_dsb: bool8,
+    keylog_path: @[u8],
+    mode: OutputMode
+) -> i32
+    blocks?
+    reaches |decryption|::Decryption + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let keys_code: i32 = match use_dsb {
+        true -> 0,
+        false -> blocks? load_keylog_file(work, keylog_path)
+    };
+    let code: i32 = match {
+        keys_code != 0 -> keys_code,
+        !|obs|::no_nul(capture_path) -> 3,
+        _ -> blocks? open_and_scan(work, capture_path as + |paths|::Path, first, use_dsb, mode)
+    };
+    code
+}
+
+machine load_keylog_file(
+    work: @mutable Work,
+    keylog_path: @[u8]
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let result: i32 = match |obs|::no_nul(keylog_path) {
+        false -> 3,
+        true ->
+            match blocks? |fs|::Filesystem::open(keylog_path as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    let read_code: i32 = blocks? read_keylog_all(work, file, 0);
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    match {
+                        !(closed in |fs|::UnitResult::Ok) -> 3,
+                        _ -> read_code
+                    }
+                },
+                _ -> 3
+            }
+    };
+    result
+}
+
+machine read_keylog_all(
+    work: @mutable Work,
+    file: |fs|::File,
+    used: u64
+) -> i32
+    blocks?
+    requires used <= MAX_KEYLOG_BYTES
+    reaches |files|::FilesystemContentRead
+    terminates by MAX_KEYLOG_BYTES - used + 1
+{
+    let remaining: u64 = MAX_KEYLOG_BYTES - used;
+    let outcome: i32 = match remaining == 0 {
+        true -> {
+            mutable probe: [u8; 1];
+            match blocks? |fs|::Filesystem::read(file, @mutable probe[..], 1) {
+                |fs|::IoResult::Ok { count } ->
+                    match count == 0 {
+                        true -> 0,
+                        false -> 4
+                    },
+                _ -> 3
+            }
+        },
+        false -> -1
+    };
+    let read_count: u64 = match outcome == -1 {
+        true ->
+            match blocks? |fs|::Filesystem::read(file, @mutable work.keylog_buf[used..], remaining) {
+                |fs|::IoResult::Ok { count } -> count,
+                _ -> MAX_KEYLOG_BYTES + 1
+            },
+        false -> 0
+    };
+    transition {
+        outcome == 0 -> ingest_keylog(work, used),
+        outcome > 0 -> outcome,
+        read_count == 0 -> ingest_keylog(work, used),
+        read_count > remaining -> 3,
+        _ -> blocks? read_keylog_all(work, file, used + read_count)
+    }
+}
+
+machine ingest_keylog(
+    work: @mutable Work,
+    used: u64
+) -> i32
+    requires used <= MAX_KEYLOG_BYTES
+{
+    let result: i32 = match work.table.count > |keylog|::MAX_ENTRIES {
+        true -> 4,
+        false ->
+            match |keylog|::ingest(@mutable work.table, @work.keylog_buf[..used]) {
+                |keylog|::Status::Ok -> 0,
+                |keylog|::Status::Limit -> 4,
+                _ -> 5
+            }
+    };
+    result
+}
+
+machine open_and_scan(
+    work: @mutable Work,
+    capture_path: @[u8] in |paths|::Path,
+    first: u64,
+    use_dsb: bool8,
+    mode: OutputMode
+) -> i32
+    blocks?
+    reaches |decryption|::Decryption + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let result: i32 = match blocks? |fs|::Filesystem::open(capture_path) {
+        |fs|::OpenResult::Ok { file } -> {
+            let scan_code: i32 = blocks? scan_packets(work, file, first, use_dsb, 0, 0xffffffffffffffff);
+            let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+            match {
+                !(closed in |fs|::UnitResult::Ok) -> 3,
+                scan_code != 0 -> scan_code,
+                !work.selected -> 8,
+                _ -> decrypt_and_emit(work, first, mode)
+            }
+        },
+        _ -> 3
+    };
+    result
+}
+
+// Step action for scan_packets: 0 = stop with code, 1 = next packet, 2 = refill.
+data ScanStep [copy] {
+    action: u8;
+    code: i32;
+    next_number: u64;
+    position: u64;
+}
+
+machine scan_packets(
+    work: @mutable Work,
+    file: |fs|::File,
+    first: u64,
+    use_dsb: bool8,
+    packet_number: u64,
+    budget: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by budget
+{
+    let used: u64 = work.window.used;
+    let base: u64 = work.window.base;
+    let pos_before: u64 = |input|::position(@work.cursor);
+    let record: |rec|::Record = match used <= |input|::CAPACITY {
+        true -> |input|::read(@mutable work.cursor, @work.window.bytes[..used], base),
+        false -> |rec|::Record { status: |rec|::Status::Invalid, .. }
+    };
+    let pos_after: u64 = |input|::position(@work.cursor);
+    let step: ScanStep = match budget == 0 {
+        true -> ScanStep { action: 0, code: 4, .. },
+        false ->
+            match record.status {
+                |rec|::Status::Packet -> {
+                    let next_number: u64 = packet_number +| 1;
+                    let start: u64 = record.offset -| base;
+                    let stop: u64 = start +| record.captured;
+                    let ok: bool8 = match {
+                        record.offset < base || stop < start || stop > used || stop > |input|::CAPACITY -> false,
+                        _ ->
+                            observe_packet(
+                                @mutable work.flows_table,
+                                @mutable work.client_raw,
+                                @mutable work.server_raw,
+                                @mutable work.client_buf[..],
+                                @mutable work.server_buf[..],
+                                @mutable work.selected,
+                                first,
+                                next_number,
+                                record,
+                                @work.window.bytes[start..stop]
+                            )
+                    };
+                    match ok {
+                        true -> ScanStep { action: 1, next_number: next_number, .. },
+                        false -> ScanStep { action: 0, code: 5, .. }
+                    }
+                },
+                |rec|::Status::Metadata -> {
+                    let dsb_code: i32 = match use_dsb && work.cursor.next_generation {
+                        true ->
+                            try_ingest_dsb(
+                                @mutable work.table,
+                                @mutable work.dsb_seen,
+                                @work.window.bytes[..],
+                                pos_before,
+                                pos_after,
+                                base,
+                                used,
+                                work.cursor.pcapng.little
+                            ),
+                        false -> 0
+                    };
+                    match dsb_code == 0 {
+                        true -> ScanStep { action: 1, next_number: packet_number, .. },
+                        false -> ScanStep { action: 0, code: dsb_code, .. }
+                    }
+                },
+                |rec|::Status::End ->
+                    match work.window.eof {
+                        true -> ScanStep { action: 0, code: 0, .. },
+                        false -> ScanStep {
+                                action: 2,
+                                next_number: packet_number,
+                                position: pos_after,
+                                ..
+                            }
+                    },
+                |rec|::Status::Truncated ->
+                    match work.window.eof {
+                        true -> ScanStep { action: 0, code: 5, .. },
+                        false -> ScanStep {
+                                action: 2,
+                                next_number: packet_number,
+                                position: pos_after,
+                                ..
+                            }
+                    },
+                |rec|::Status::Limit -> ScanStep { action: 0, code: 4, .. },
+                _ -> ScanStep { action: 0, code: 5, .. }
+            }
+    };
+    transition {
+        budget == 0 -> 4,
+        step.action == 1 -> blocks? scan_packets(work, file, first, use_dsb, step.next_number, budget - 1),
+        step.action == 2 -> blocks? refill_and_continue(work, file, first, use_dsb, step.next_number, step.position, budget - 1),
+        _ -> step.code
+    }
+}
+
+machine refill_and_continue(
+    work: @mutable Work,
+    file: |fs|::File,
+    first: u64,
+    use_dsb: bool8,
+    packet_number: u64,
+    position: u64,
+    budget: u64
+) -> i32
+    blocks?
+    reaches |files|::FilesystemContentRead
+    terminates by budget
+{
+    let status: i32 = blocks? |input|::refill(@mutable work.window, file, position);
+    transition {
+        budget == 0 -> 4,
+        status == 0 -> blocks? scan_packets(work, file, first, use_dsb, packet_number, budget - 1),
+        _ -> status
+    }
+}
+
+machine try_ingest_dsb(
+    table: @mutable |keylog|::Table,
+    dsb_seen: @mutable u64,
+    window_bytes: @[u8],
+    pos_before: u64,
+    pos_after: u64,
+    base: u64,
+    used: u64,
+    little: bool8
+) -> i32 {
+    transition {
+        used > window_bytes.length || pos_before < base || pos_after < pos_before -> 0,
+        pos_after - base > used || pos_after - pos_before < 20 -> 0,
+        _ -> check_dsb_kind(table, dsb_seen, @window_bytes[pos_before - base..pos_after - base], little)
+    }
+
+    machine check_dsb_kind(
+        table: @mutable |keylog|::Table,
+        dsb_seen: @mutable u64,
+        block_bytes: @[u8],
+        little: bool8
+    ) -> i32
+        requires block_bytes.length >= 20
+    {
+        let kind: u64 = |fields|::word(block_bytes, 0, little);
+        transition kind != |blocks|::SECRETS {
+            true -> 0,
+            false -> parse_dsb(table, dsb_seen, block_bytes, little)
+        }
+    }
+
+    machine parse_dsb(
+        table: @mutable |keylog|::Table,
+        dsb_seen: @mutable u64,
+        block_bytes: @[u8],
+        little: bool8
+    ) -> i32
+        requires block_bytes.length >= 20
+    {
+        mutable block: |blocks|::Block;
+        let blk_status: |rec|::Status = |blocks|::inspect_window(@mutable block, block_bytes, 0, little, false);
+        transition blk_status != |rec|::Status::Metadata {
+            true -> 5,
+            false -> inspect_dsb(table, dsb_seen, block_bytes, block)
+        }
+    }
+
+    machine inspect_dsb(
+        table: @mutable |keylog|::Table,
+        dsb_seen: @mutable u64,
+        block_bytes: @[u8],
+        block: |blocks|::Block
+    ) -> i32 {
+        let info: |secrets|::SecretsBlock = |secrets|::inspect(block_bytes, block);
+        let result: i32 = match info.status {
+            |rec|::Status::Metadata -> {
+                $dsb_seen = $dsb_seen +| 1;
+                match info.secrets_type == |secrets|::TLS_KEY_LOG {
+                    true -> ingest_dsb_payload(table, block_bytes, info.offset, info.length),
+                    false -> 0
+                }
+            },
+            |rec|::Status::Limit -> 4,
+            _ -> 5
+        };
+        result
+    }
+
+    machine ingest_dsb_payload(
+        table: @mutable |keylog|::Table,
+        block_bytes: @[u8],
+        offset: u64,
+        length: u64
+    ) -> i32 {
+        let result: i32 = match {
+            table.count > |keylog|::MAX_ENTRIES -> 4,
+            offset > block_bytes.length || length > block_bytes.length - offset -> 5,
+            _ ->
+                match |keylog|::ingest(table, @block_bytes[offset..offset + length]) {
+                    |keylog|::Status::Ok -> 0,
+                    |keylog|::Status::Limit -> 4,
+                    _ -> 5
+                }
+        };
+        result
+    }
+}
+
+machine observe_packet(
+    flows_table: @mutable |flows|::Table,
+    client_raw: @mutable |raw|::Stream,
+    server_raw: @mutable |raw|::Stream,
+    client_buf: @mutable [u8],
+    server_buf: @mutable [u8],
+    selected: @mutable bool8,
+    first: u64,
+    packet_number: u64,
+    record: |rec|::Record,
+    bytes: @[u8]
+) -> bool8 {
+    let report: |packet|::Report = |packet|::inspect(bytes, record.link_type, record.original);
+    let scope: |flows|::Scope = |flows|::Scope { section: record.section, interface_id: record.interface_id };
+    let item: |flows|::Observation = |flows|::observe(flows_table, scope, packet_number, @report);
+    let result: bool8 = match {
+        item.first != first || report.transport.protocol != 6 -> true,
+        _ -> {
+            $selected = true;
+            let transport: |packet|::Transport = report.transport;
+            let start: u64 = transport.offset;
+            let stop: u64 = start +| transport.captured;
+            match {
+                (transport.flags & 4) != 0 -> {
+                    client_raw.failure = |raw|::RESET;
+                },
+                start > stop || stop > bytes.length || stop - start != transport.captured -> {
+                    client_raw.failure = |raw|::INVALID;
+                },
+                item.reverse -> |raw|::observe(server_raw, server_buf, @bytes[start..stop], transport.declared),
+                _ -> |raw|::observe(client_raw, client_buf, @bytes[start..stop], transport.declared)
+            };
+            true
+        }
+    };
+    result
+}
+
+machine decrypt_and_emit(
+    work: @mutable Work,
+    first: u64,
+    mode: OutputMode
+) -> i32
+    reaches |decryption|::Decryption + |io|::StandardOutput
+{
+    let client_status: u8 = |raw|::status(@work.client_raw);
+    let server_status: u8 = |raw|::status(@work.server_raw);
+    let client_len: u64 = work.client_raw.extent;
+    let server_len: u64 = work.server_raw.extent;
+    transition {
+        client_status == |raw|::LIMIT || server_status == |raw|::LIMIT -> 4,
+        client_status != |raw|::COMPLETE || server_status != |raw|::COMPLETE -> 9,
+        client_len > MAX_PLAIN_BYTES || server_len > MAX_PLAIN_BYTES -> 4,
+        _ -> run_tls_session(work, first, client_len, server_len, mode)
+    }
+}
+
+machine run_tls_session(
+    work: @mutable Work,
+    first: u64,
+    client_len: u64,
+    server_len: u64,
+    mode: OutputMode
+) -> i32
+    requires client_len <= MAX_PLAIN_BYTES && server_len <= MAX_PLAIN_BYTES
+    reaches |decryption|::Decryption + |io|::StandardOutput
+{
+    // 1. Extract ClientHello (client_random)
+    let client_hs_len: u64 = collect_cleartext_handshake(@work.client_buf[..client_len], @mutable work.hs_buf, 0, 0);
+    let client_hello: |hello|::Hello = |hello|::read(@work.hs_buf[..client_hs_len]);
+    mutable client_random: [u8; 32];
+    let have_cr: bool8 = client_hello.status == |hello|::OK && client_hello.kind == 1 && |protection|::hello_random(
+        @work.hs_buf[..client_hs_len],
+        @mutable client_random
+    );
+    // 2. Extract real ServerHello (skipping HelloRetryRequest if present)
+    let server_hs_len: u64 = collect_cleartext_handshake(@work.server_buf[..server_len], @mutable work.hs_buf, 0, 0);
+    let first_sh: |hello|::Hello = |hello|::read(@work.hs_buf[..server_hs_len]);
+    let sh_offset: u64 = match first_sh.status == |hello|::OK && first_sh.kind == 2 && first_sh.retry && first_sh.length <= server_hs_len {
+        true -> first_sh.length,
+        false -> 0
+    };
+    let server_hello: |hello|::Hello = match sh_offset > 0 && sh_offset <= server_hs_len {
+        true -> |hello|::read(@work.hs_buf[sh_offset..server_hs_len]),
+        false -> first_sh
+    };
+    mutable server_random: [u8; 32];
+    let have_sr: bool8 = server_hello.status == |hello|::OK && server_hello.kind == 2 && !server_hello.retry && sh_offset <= server_hs_len && |protection|::hello_random(
+        @work.hs_buf[sh_offset..server_hs_len],
+        @mutable server_random
+    );
+    let suite: u16 = server_hello.selected_cipher;
+    let info: |protection|::CipherInfo = |protection|::cipher_info(suite);
+    let negotiated_version: u16 = match server_hello.selected_version == |protection|::VERSION_TLS13 {
+        true -> |protection|::VERSION_TLS13,
+        false -> server_hello.legacy
+    };
+    let version_ok: bool8 = (info.tls13 && negotiated_version == |protection|::VERSION_TLS13) || (!info.tls13 && negotiated_version == |protection|::VERSION_TLS12);
+    let sh_alpn: u8 = match {
+        server_hello.h2 -> |protection|::ALPN_H2,
+        server_hello.http11 -> |protection|::ALPN_HTTP11,
+        server_hello.alpn > 0 -> |protection|::ALPN_OTHER,
+        _ -> |protection|::ALPN_NONE
+    };
+    transition {
+        !have_cr || !have_sr -> 18,
+        !info.supported || !version_ok -> 18,
+        info.tls13 -> decrypt_tls13_session(work, first, client_len, server_len, info, suite, @client_random, sh_alpn, mode),
+        _ -> decrypt_tls12_session(work, first, client_len, server_len, info, suite, @client_random, @server_random, sh_alpn, mode)
+    }
+}
+
+// Concatenate consecutive initial cleartext TLS HANDSHAKE (22) records up to MAX_HELLO_BYTES.
+machine collect_cleartext_handshake(
+    stream: @[u8],
+    out_buf: @mutable [u8; 16384],
+    offset: u64,
+    written: u64
+) -> u64
+    requires offset <= stream.length && written <= MAX_HELLO_BYTES
+    ensures result <= MAX_HELLO_BYTES
+    terminates by stream.length - offset
+{
+    let rec: |tls_rec|::Record = |tls_rec|::read(@stream[offset..], |tls_rec|::Profile::Unknown, true);
+    let complete: bool8 = rec.status in |tls_rec|::Status::Complete;
+    let is_ccs: bool8 = complete && rec.content_type == |tls_rec|::CHANGE_CIPHER_SPEC;
+    let is_hs: bool8 = complete && rec.content_type == |tls_rec|::HANDSHAKE;
+    let space: u64 = MAX_HELLO_BYTES - written;
+    let take: u64 = match is_hs {
+        true ->
+            match rec.declared < space {
+                true -> rec.declared,
+                false -> space
+            },
+        false -> 0
+    };
+    match is_hs && take > 0 && offset + 5 <= stream.length && take <= stream.length - (offset + 5) {
+        true -> {
+            _ = |slice|::copy_bytes_range(stream, @mutable out_buf[..], offset + 5, written, take);
+        },
+        false -> {}
+    };
+    let next_written: u64 = written + take;
+    let next_offset: u64 = match complete && rec.consumed > 0 && rec.consumed <= stream.length - offset {
+        true -> offset + rec.consumed,
+        false -> stream.length
+    };
+    transition {
+        is_ccs && next_offset > offset && next_offset <= stream.length -> collect_cleartext_handshake(stream, out_buf, next_offset, written),
+        is_hs && next_written < MAX_HELLO_BYTES && next_offset > offset && next_offset <= stream.length ->
+            collect_cleartext_handshake(stream, out_buf, next_offset, next_written),
+        _ -> next_written
+    }
+}
+
+machine derive_tls13_keys(
+    table: @|keylog|::Table,
+    info: |protection|::CipherInfo,
+    client_random: @[u8; 32],
+    from_client: bool8,
+    keys: @mutable Tls13Keys
+)
+    requires info.supported
+        && info.tls13
+        && (info.key_length == 16 || info.key_length == 32)
+        && (info.hash_length == 32 || info.hash_length == 48)
+        && table.count <= |keylog|::MAX_ENTRIES
+    reaches |decryption|::Decryption
+{
+    let hs_label: |keylog|::Label = match from_client {
+        true -> |keylog|::Label::ClientHandshakeTrafficSecret,
+        false -> |keylog|::Label::ServerHandshakeTrafficSecret
+    };
+    let app_label: |keylog|::Label = match from_client {
+        true -> |keylog|::Label::ClientTrafficSecret0,
+        false -> |keylog|::Label::ServerTrafficSecret0
+    };
+    let key_u16: u16 = info.key_length as u16;
+    let hs_hit: |keylog|::Lookup = |keylog|::lookup(table, hs_label, @client_random[..]);
+    match hs_hit.found && hs_hit.entry_index < |keylog|::MAX_ENTRIES && hs_hit.secret_length == info.hash_length {
+        true -> {
+            let hs_secret: @[u8] = @table.entries[hs_hit.entry_index].secret[..hs_hit.secret_length];
+            let k_ok: bool8 = |decryption|::tls13_expand_label(info.hash, hs_secret, "key", "", key_u16, @mutable keys.hs_key[..]);
+            let iv_ok: bool8 = |decryption|::tls13_expand_label(info.hash, hs_secret, "iv", "", 12, @mutable keys.hs_iv[..]);
+            keys.hs_ready = k_ok && iv_ok;
+        },
+        false -> {}
+    };
+    let app_hit: |keylog|::Lookup = |keylog|::lookup(table, app_label, @client_random[..]);
+    match app_hit.found && app_hit.entry_index < |keylog|::MAX_ENTRIES && app_hit.secret_length == info.hash_length {
+        true -> {
+            let app_secret: @[u8] = @table.entries[app_hit.entry_index].secret[..app_hit.secret_length];
+            _ = |slice|::copy_bytes_range(app_secret, @mutable keys.app_secret[..], 0, 0, app_hit.secret_length);
+            keys.app_secret_len = app_hit.secret_length;
+            let k_ok: bool8 = |decryption|::tls13_expand_label(info.hash, app_secret, "key", "", key_u16, @mutable keys.app_key[..]);
+            let iv_ok: bool8 = |decryption|::tls13_expand_label(info.hash, app_secret, "iv", "", 12, @mutable keys.app_iv[..]);
+            keys.app_ready = k_ok && iv_ok;
+        },
+        false -> {}
+    };
+}
+
+machine rotate_tls13_app_keys(
+    info: |protection|::CipherInfo,
+    keys: @mutable Tls13Keys
+) -> bool8
+    requires info.supported && info.tls13 && (info.key_length == 16 || info.key_length == 32) && (info.hash_length == 32 || info.hash_length == 48)
+    reaches |decryption|::Decryption
+{
+    let slen: u64 = keys.app_secret_len;
+    let key_u16: u16 = info.key_length as u16;
+    let result: bool8 = match !keys.app_ready || slen != info.hash_length || slen > 64 {
+        true -> false,
+        false -> {
+            mutable next_secret: [u8; 64];
+            let s_ok: bool8 = |decryption|::tls13_expand_label(info.hash, @keys.app_secret[..slen], "traffic upd", "", slen as u16, @mutable next_secret[..]);
+            let k_ok: bool8 = s_ok && |decryption|::tls13_expand_label(info.hash, @next_secret[..slen], "key", "", key_u16, @mutable keys.app_key[..]);
+            let iv_ok: bool8 = k_ok && |decryption|::tls13_expand_label(info.hash, @next_secret[..slen], "iv", "", 12, @mutable keys.app_iv[..]);
+            match iv_ok {
+                true -> {
+                    keys.app_secret = next_secret;
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    result
+}
+
+machine decrypt_tls13_session(
+    work: @mutable Work,
+    first: u64,
+    client_len: u64,
+    server_len: u64,
+    info: |protection|::CipherInfo,
+    suite: u16,
+    client_random: @[u8; 32],
+    initial_alpn: u8,
+    mode: OutputMode
+) -> i32
+    requires client_len <= MAX_PLAIN_BYTES
+        && server_len <= MAX_PLAIN_BYTES
+        && info.supported
+        && info.tls13
+        && (info.key_length == 16 || info.key_length == 32)
+        && (info.hash_length == 32 || info.hash_length == 48)
+    reaches |decryption|::Decryption + |io|::StandardOutput
+{
+    let result: i32 = match work.table.count > |keylog|::MAX_ENTRIES {
+        true -> 4,
+        false -> {
+            mutable client_keys: Tls13Keys;
+            mutable server_keys: Tls13Keys;
+            derive_tls13_keys(@work.table, info, client_random, true, @mutable client_keys);
+            derive_tls13_keys(@work.table, info, client_random, false, @mutable server_keys);
+            let emit_records: bool8 = mode in OutputMode::Records;
+            let client_res: DirResult = decrypt_tls13_dir(work, true, client_len, info, @mutable client_keys, first, emit_records);
+            let server_res: DirResult = match client_res.code == 0 {
+                true -> decrypt_tls13_dir(work, false, server_len, info, @mutable server_keys, first, emit_records),
+                false -> DirResult { code: client_res.code, .. }
+            };
+            let final_alpn: u8 = match server_res.alpn != |protection|::ALPN_NONE {
+                true -> server_res.alpn,
+                false -> initial_alpn
+            };
+            match server_res.code != 0 {
+                true -> server_res.code,
+                false -> finish_output(work, first, |protection|::VERSION_TLS13, suite, final_alpn, client_res, server_res, mode)
+            }
+        }
+    };
+    result
+}
+
+machine decrypt_tls13_dir(
+    work: @mutable Work,
+    from_client: bool8,
+    stream_len: u64,
+    info: |protection|::CipherInfo,
+    keys: @mutable Tls13Keys,
+    first: u64,
+    emit_records: bool8
+) -> DirResult
+    requires stream_len <= MAX_PLAIN_BYTES
+        && info.supported
+        && info.tls13
+        && (info.key_length == 16 || info.key_length == 32)
+        && (info.hash_length == 32 || info.hash_length == 48)
+    ensures result.plain_bytes <= MAX_PLAIN_BYTES
+    reaches |decryption|::Decryption + |io|::StandardOutput
+{
+    mutable scanner: HsScanner;
+    tls13_loop(work, from_client, stream_len, info, keys, @mutable scanner, first, emit_records, 0, 0, 0, 0, 0, MAX_RECORDS)
+}
+
+machine tls13_loop(
+    work: @mutable Work,
+    from_client: bool8,
+    stream_len: u64,
+    info: |protection|::CipherInfo,
+    keys: @mutable Tls13Keys,
+    scanner: @mutable HsScanner,
+    first: u64,
+    emit_records: bool8,
+    offset: u64,
+    epoch: u8,
+    sequence: u64,
+    records: u64,
+    plain_written: u64,
+    fuel: u64
+) -> DirResult
+    requires stream_len <= MAX_PLAIN_BYTES
+        && offset <= stream_len
+        && plain_written <= MAX_PLAIN_BYTES
+        && info.supported
+        && info.tls13
+        && (info.key_length == 16 || info.key_length == 32)
+        && (info.hash_length == 32 || info.hash_length == 48)
+    ensures result.plain_bytes <= MAX_PLAIN_BYTES
+    reaches |decryption|::Decryption + |io|::StandardOutput
+    terminates by fuel
+{
+    transition {
+        offset >= stream_len -> DirResult {
+                code: 0,
+                records: records,
+                plain_bytes: plain_written,
+                alpn: scanner.alpn
+            },
+        fuel == 0 -> DirResult { code: 4, .. },
+        _ -> tls13_step(work, from_client, stream_len, info, keys, scanner, first, emit_records, offset, epoch, sequence, records, plain_written, fuel)
+    }
+}
+
+data Tls13Step [copy] {
+    cont: bool8;
+    done: DirResult;
+    next_offset: u64;
+    next_epoch: u8;
+    next_seq: u64;
+    next_records: u64;
+    next_plain: u64;
+}
+
+machine tls13_step(
+    work: @mutable Work,
+    from_client: bool8,
+    stream_len: u64,
+    info: |protection|::CipherInfo,
+    keys: @mutable Tls13Keys,
+    scanner: @mutable HsScanner,
+    first: u64,
+    emit_records: bool8,
+    offset: u64,
+    epoch: u8,
+    sequence: u64,
+    records: u64,
+    plain_written: u64,
+    fuel: u64
+) -> DirResult
+    requires stream_len <= MAX_PLAIN_BYTES
+        && offset < stream_len
+        && plain_written <= MAX_PLAIN_BYTES
+        && info.supported
+        && info.tls13
+        && (info.key_length == 16 || info.key_length == 32)
+        && (info.hash_length == 32 || info.hash_length == 48)
+        && fuel > 0
+    ensures result.plain_bytes <= MAX_PLAIN_BYTES
+    reaches |decryption|::Decryption + |io|::StandardOutput
+    terminates by fuel
+{
+    let rec: |tls_rec|::Record = match from_client {
+        true -> |tls_rec|::read(@work.client_buf[offset..stream_len], |tls_rec|::Profile::Unknown, true),
+        false -> |tls_rec|::read(@work.server_buf[offset..stream_len], |tls_rec|::Profile::Unknown, true)
+    };
+    let declared: u64 = rec.declared;
+    let consumed: u64 = rec.consumed;
+    let step: Tls13Step = match rec.status {
+        |tls_rec|::Status::End -> Tls13Step {
+                cont: false,
+                done: DirResult {
+                    code: 0,
+                    records: records,
+                    plain_bytes: plain_written,
+                    alpn: scanner.alpn
+                },
+                ..
+            },
+        |tls_rec|::Status::Complete ->
+            match declared > 18432 || consumed != 5 + declared || consumed > stream_len - offset {
+                true -> Tls13Step { cont: false, done: DirResult { code: 18,.. }, .. },
+                false -> {
+                    let next_offset: u64 = offset + consumed;
+                    match {
+                        rec.content_type == |tls_rec|::CHANGE_CIPHER_SPEC ->
+                            Tls13Step {
+                                cont: true,
+                                next_offset: next_offset,
+                                next_epoch: epoch,
+                                next_seq: sequence,
+                                next_records: records,
+                                next_plain: plain_written,
+                                ..
+                            },
+                        epoch == 0 && (rec.content_type == |tls_rec|::HANDSHAKE || rec.content_type == |tls_rec|::ALERT) ->
+                            Tls13Step {
+                                cont: true,
+                                next_offset: next_offset,
+                                next_epoch: epoch,
+                                next_seq: sequence,
+                                next_records: records,
+                                next_plain: plain_written,
+                                ..
+                            },
+                        rec.content_type != |tls_rec|::APPLICATION_DATA -> Tls13Step { cont: false, done: DirResult { code: 18,.. }, .. },
+                        declared < 17 || declared > 16640 -> Tls13Step { cont: false, done: DirResult { code: 18,.. }, .. },
+                        _ -> {
+                            let active_epoch: u8 = match epoch == 0 {
+                                true -> 1,
+                                false -> epoch
+                            };
+                            let have_key: bool8 = match active_epoch == 1 {
+                                true -> keys.hs_ready,
+                                false -> keys.app_ready
+                            };
+                            let ct_len: u64 = declared - 16;
+                            let payload_start: u64 = offset + 5;
+                            let tag_start: u64 = payload_start + ct_len;
+                            let nonce: [u8; 12] = match active_epoch == 1 {
+                                true -> |protection|::xor_nonce(@keys.hs_iv, sequence),
+                                false -> |protection|::xor_nonce(@keys.app_iv, sequence)
+                            };
+                            let aad: [u8; 5] = match from_client {
+                                true -> |protection|::tls13_aad(@work.client_buf[offset..payload_start]),
+                                false -> |protection|::tls13_aad(@work.server_buf[offset..payload_start])
+                            };
+                            mutable tag: [u8; 16];
+                            match from_client {
+                                true -> {
+                                    _ = |slice|::copy_bytes_range(@work.client_buf[..], @mutable tag[..], tag_start, 0, 16);
+                                },
+                                false -> {
+                                    _ = |slice|::copy_bytes_range(@work.server_buf[..], @mutable tag[..], tag_start, 0, 16);
+                                }
+                            };
+                            let open_status: i32 = match !have_key {
+                                true -> |decryption|::OPEN_AUTH_FAILED,
+                                false ->
+                                    match {
+                                        active_epoch == 1 && from_client ->
+                                            |decryption|::Engine::aead_open(
+                                                info.aead,
+                                                @keys.hs_key[..info.key_length],
+                                                @nonce,
+                                                @aad[..],
+                                                @work.client_buf[payload_start..tag_start],
+                                                @tag,
+                                                @mutable work.dec_buf[..ct_len]
+                                            ),
+                                        active_epoch == 1 ->
+                                            |decryption|::Engine::aead_open(
+                                                info.aead,
+                                                @keys.hs_key[..info.key_length],
+                                                @nonce,
+                                                @aad[..],
+                                                @work.server_buf[payload_start..tag_start],
+                                                @tag,
+                                                @mutable work.dec_buf[..ct_len]
+                                            ),
+                                        from_client ->
+                                            |decryption|::Engine::aead_open(
+                                                info.aead,
+                                                @keys.app_key[..info.key_length],
+                                                @nonce,
+                                                @aad[..],
+                                                @work.client_buf[payload_start..tag_start],
+                                                @tag,
+                                                @mutable work.dec_buf[..ct_len]
+                                            ),
+                                        _ ->
+                                            |decryption|::Engine::aead_open(
+                                                info.aead,
+                                                @keys.app_key[..info.key_length],
+                                                @nonce,
+                                                @aad[..],
+                                                @work.server_buf[payload_start..tag_start],
+                                                @tag,
+                                                @mutable work.dec_buf[..ct_len]
+                                            )
+                                    }
+                            };
+                            match open_status != |decryption|::OPEN_OK {
+                                true -> Tls13Step { cont: false, done: DirResult { code: 19,.. }, .. },
+                                false -> {
+                                    let inner: |protection|::InnerPlaintext = |protection|::tls13_unpad(@work.dec_buf[..ct_len]);
+                                    match !inner.valid {
+                                        true -> Tls13Step { cont: false, done: DirResult { code: 19,.. }, .. },
+                                        false -> {
+                                            let emit_ok: bool8 = !emit_records || emit_record_row(
+                                                @mutable work.line,
+                                                first,
+                                                !from_client,
+                                                active_epoch,
+                                                sequence,
+                                                inner.content_type,
+                                                inner.length
+                                            );
+                                            let next_plain: u64 = match active_epoch == 2 && inner.content_type == |tls_rec|::APPLICATION_DATA {
+                                                true -> append_plain(work, from_client, plain_written, inner.length),
+                                                false -> plain_written
+                                            };
+                                            let plain_overflow: bool8 = active_epoch == 2 && inner.content_type == |tls_rec|::APPLICATION_DATA
+                                                && inner.length > MAX_PLAIN_BYTES - plain_written;
+                                            match inner.content_type == |tls_rec|::HANDSHAKE {
+                                                true -> feed_handshake_scanner(scanner, @work.dec_buf[..inner.length], 0),
+                                                false -> {}
+                                            };
+                                            let switch_to_app: bool8 = active_epoch == 1 && scanner.finished_seen;
+                                            let do_key_update: bool8 = active_epoch == 2 && scanner.key_update_seen;
+                                            let ku_ok: bool8 = match do_key_update {
+                                                true -> {
+                                                    scanner.key_update_seen = false;
+                                                    rotate_tls13_app_keys(info, keys)
+                                                },
+                                                false -> true
+                                            };
+                                            let next_epoch: u8 = match switch_to_app {
+                                                true -> 2,
+                                                false -> active_epoch
+                                            };
+                                            let next_seq: u64 = match switch_to_app || do_key_update {
+                                                true -> 0,
+                                                false -> sequence +| 1
+                                            };
+                                            match {
+                                                !emit_ok -> Tls13Step { cont: false, done: DirResult { code: 6,.. }, .. },
+                                                plain_overflow -> Tls13Step { cont: false, done: DirResult { code: 4,.. }, .. },
+                                                !ku_ok -> Tls13Step { cont: false, done: DirResult { code: 19,.. }, .. },
+                                                _ ->
+                                                    Tls13Step {
+                                                        cont: true,
+                                                        next_offset: next_offset,
+                                                        next_epoch: next_epoch,
+                                                        next_seq: next_seq,
+                                                        next_records: records +| 1,
+                                                        next_plain: next_plain,
+                                                        ..
+                                                    }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        _ -> Tls13Step { cont: false, done: DirResult { code: 18,.. }, .. }
+    };
+    transition {
+        step.cont && step.next_offset <= stream_len && step.next_plain <= MAX_PLAIN_BYTES ->
+            tls13_loop(
+                work,
+                from_client,
+                stream_len,
+                info,
+                keys,
+                scanner,
+                first,
+                emit_records,
+                step.next_offset,
+                step.next_epoch,
+                step.next_seq,
+                step.next_records,
+                step.next_plain,
+                fuel - 1
+            ),
+        _ -> step.done
+    }
+}
+
+machine feed_handshake_scanner(
+    scanner: @mutable HsScanner,
+    bytes: @[u8],
+    offset: u64
+)
+    requires offset <= bytes.length
+    terminates by bytes.length - offset
+{
+    let next_offset: u64 = match offset < bytes.length {
+        true -> scan_hs_chunk(scanner, bytes, offset),
+        false -> bytes.length
+    };
+    transition {
+        offset < bytes.length && next_offset > offset && next_offset <= bytes.length -> feed_handshake_scanner(scanner, bytes, next_offset),
+        _ -> {}
+    }
+
+    machine scan_hs_chunk(
+        scanner: @mutable HsScanner,
+        bytes: @[u8],
+        offset: u64
+    ) -> u64
+        requires offset < bytes.length
+        ensures result > offset && result <= bytes.length
+    {
+        let next_offset: u64 = match !scanner.in_body {
+            true -> {
+                let have: u64 = scanner.header_have;
+                match have < 4 {
+                    true -> {
+                        scanner.header[have] = bytes[offset];
+                        let next_have: u64 = have + 1;
+                        scanner.header_have = next_have;
+                        match next_have == 4 {
+                            true -> {
+                                let msg_type: u8 = scanner.header[0];
+                                let body_len: u64 = (scanner.header[1] as u64) * 65536 + (scanner.header[2] as u64) * 256 + (scanner.header[3] as u64);
+                                scanner.msg_type = msg_type;
+                                scanner.remaining = body_len;
+                                scanner.header_have = 0;
+                                scanner.ee_len = 0;
+                                scanner.ee_overflow = false;
+                                match body_len == 0 {
+                                    true -> {
+                                        finish_hs_message(scanner);
+                                    },
+                                    false -> {
+                                        scanner.in_body = true;
+                                    }
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                offset + 1
+            },
+            false -> {
+                let rem: u64 = scanner.remaining;
+                let avail: u64 = bytes.length - offset;
+                let take: u64 = match rem < avail {
+                    true -> rem,
+                    false -> avail
+                };
+                match scanner.msg_type == 8 && !scanner.ee_overflow {
+                    true -> {
+                        let cur_ee: u64 = scanner.ee_len;
+                        match cur_ee <= 512 && take <= 512 - cur_ee {
+                            true -> {
+                                _ = |slice|::copy_bytes_range(bytes, @mutable scanner.ee_buf[..], offset, cur_ee, take);
+                                scanner.ee_len = cur_ee + take;
+                            },
+                            false -> {
+                                scanner.ee_overflow = true;
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+                let next_rem: u64 = rem - take;
+                scanner.remaining = next_rem;
+                match next_rem == 0 {
+                    true -> {
+                        scanner.in_body = false;
+                        finish_hs_message(scanner);
+                    },
+                    false -> {}
+                };
+                match take > 0 {
+                    true -> offset + take,
+                    false -> offset + 1
+                }
+            }
+        };
+        next_offset
+    }
+
+    machine finish_hs_message(
+        scanner: @mutable HsScanner
+    ) {
+        match {
+            scanner.msg_type == 8 && !scanner.ee_overflow && scanner.ee_len <= 512 -> {
+                let detected: u8 = |protection|::encrypted_extensions_alpn(@scanner.ee_buf[..scanner.ee_len]);
+                match detected != |protection|::ALPN_NONE {
+                    true -> {
+                        scanner.alpn = detected;
+                    },
+                    false -> {}
+                };
+            },
+            scanner.msg_type == 20 -> {
+                scanner.finished_seen = true;
+            },
+            scanner.msg_type == 24 -> {
+                scanner.key_update_seen = true;
+            },
+            _ -> {}
+        };
+    }
+}
+
+machine decrypt_tls12_session(
+    work: @mutable Work,
+    first: u64,
+    client_len: u64,
+    server_len: u64,
+    info: |protection|::CipherInfo,
+    suite: u16,
+    client_random: @[u8; 32],
+    server_random: @[u8; 32],
+    sh_alpn: u8,
+    mode: OutputMode
+) -> i32
+    requires client_len <= MAX_PLAIN_BYTES
+        && server_len <= MAX_PLAIN_BYTES
+        && info.supported
+        && !info.tls13
+        && (info.key_length == 16 || info.key_length == 32)
+        && (info.iv_length == 4 || info.iv_length == 12)
+        && (info.explicit_iv_length == 0 || info.explicit_iv_length == 8)
+    reaches |decryption|::Decryption + |io|::StandardOutput
+{
+    transition work.table.count > |keylog|::MAX_ENTRIES {
+        true -> 4,
+        false -> lookup_and_decrypt_tls12(work, first, client_len, server_len, info, suite, client_random, server_random, sh_alpn, mode)
+    }
+
+    machine lookup_and_decrypt_tls12(
+        work: @mutable Work,
+        first: u64,
+        client_len: u64,
+        server_len: u64,
+        info: |protection|::CipherInfo,
+        suite: u16,
+        client_random: @[u8; 32],
+        server_random: @[u8; 32],
+        sh_alpn: u8,
+        mode: OutputMode
+    ) -> i32
+        requires client_len <= MAX_PLAIN_BYTES
+            && server_len <= MAX_PLAIN_BYTES
+            && info.supported
+            && !info.tls13
+            && (info.key_length == 16 || info.key_length == 32)
+            && (info.iv_length == 4 || info.iv_length == 12)
+            && (info.explicit_iv_length == 0 || info.explicit_iv_length == 8)
+            && work.table.count <= |keylog|::MAX_ENTRIES
+        reaches |decryption|::Decryption + |io|::StandardOutput
+    {
+        let hit: |keylog|::Lookup = |keylog|::lookup(@work.table, |keylog|::Label::ClientRandom, @client_random[..]);
+        transition !hit.found || hit.entry_index >= |keylog|::MAX_ENTRIES || hit.secret_length != 48 {
+            true -> 19,
+            false -> derive_and_decrypt_tls12(work, first, client_len, server_len, info, suite, client_random, server_random, sh_alpn, hit.entry_index, mode)
+        }
+    }
+
+    machine derive_and_decrypt_tls12(
+        work: @mutable Work,
+        first: u64,
+        client_len: u64,
+        server_len: u64,
+        info: |protection|::CipherInfo,
+        suite: u16,
+        client_random: @[u8; 32],
+        server_random: @[u8; 32],
+        sh_alpn: u8,
+        entry_index: u64,
+        mode: OutputMode
+    ) -> i32
+        requires client_len <= MAX_PLAIN_BYTES
+            && server_len <= MAX_PLAIN_BYTES
+            && info.supported
+            && !info.tls13
+            && (info.key_length == 16 || info.key_length == 32)
+            && (info.iv_length == 4 || info.iv_length == 12)
+            && (info.explicit_iv_length == 0 || info.explicit_iv_length == 8)
+            && entry_index < |keylog|::MAX_ENTRIES
+        reaches |decryption|::Decryption + |io|::StandardOutput
+    {
+        let seed: [u8; 77] = |protection|::tls12_key_expansion_seed(server_random, client_random);
+        let needed: u64 = info.key_length + info.key_length + info.iv_length + info.iv_length;
+        mutable key_block: [u8; 96];
+        let prf_ok: bool8 = |decryption|::tls12_prf(info.hash, @work.table.entries[entry_index].secret[..48], @seed[..], needed, @mutable key_block);
+        let keys: |protection|::Tls12Keys = |protection|::tls12_split_key_block(info, @key_block[..needed]);
+        let emit_records: bool8 = mode in OutputMode::Records;
+        let result: i32 = match !prf_ok || !keys.valid {
+            true -> 19,
+            false -> {
+                let client_res: DirResult = tls12_loop(
+                    work,
+                    true,
+                    client_len,
+                    info,
+                    @keys.client_key,
+                    @keys.client_iv,
+                    first,
+                    emit_records,
+                    0,
+                    false,
+                    0,
+                    0,
+                    0,
+                    MAX_RECORDS
+                );
+                let server_res: DirResult = match client_res.code == 0 {
+                    true -> tls12_loop(work, false, server_len, info, @keys.server_key, @keys.server_iv, first, emit_records, 0, false, 0, 0, 0, MAX_RECORDS),
+                    false -> DirResult { code: client_res.code, .. }
+                };
+                match server_res.code != 0 {
+                    true -> server_res.code,
+                    false -> finish_output(work, first, |protection|::VERSION_TLS12, suite, sh_alpn, client_res, server_res, mode)
+                }
+            }
+        };
+        result
+    }
+}
+
+machine tls12_loop(
+    work: @mutable Work,
+    from_client: bool8,
+    stream_len: u64,
+    info: |protection|::CipherInfo,
+    key: @[u8; 32],
+    iv: @[u8; 12],
+    first: u64,
+    emit_records: bool8,
+    offset: u64,
+    encrypted: bool8,
+    sequence: u64,
+    records: u64,
+    plain_written: u64,
+    fuel: u64
+) -> DirResult
+    requires stream_len <= MAX_PLAIN_BYTES
+        && offset <= stream_len
+        && plain_written <= MAX_PLAIN_BYTES
+        && info.supported
+        && !info.tls13
+        && (info.key_length == 16 || info.key_length == 32)
+        && (info.explicit_iv_length == 0 || info.explicit_iv_length == 8)
+    ensures result.plain_bytes <= MAX_PLAIN_BYTES
+    reaches |decryption|::Decryption + |io|::StandardOutput
+    terminates by fuel
+{
+    transition {
+        offset >= stream_len -> DirResult {
+                code: 0,
+                records: records,
+                plain_bytes: plain_written,
+                alpn: |protection|::ALPN_NONE
+            },
+        fuel == 0 -> DirResult { code: 4, .. },
+        _ -> tls12_step(work, from_client, stream_len, info, key, iv, first, emit_records, offset, encrypted, sequence, records, plain_written, fuel)
+    }
+}
+
+data Tls12Step [copy] {
+    cont: bool8;
+    done: DirResult;
+    next_offset: u64;
+    next_encrypted: bool8;
+    next_seq: u64;
+    next_records: u64;
+    next_plain: u64;
+}
+
+machine tls12_step(
+    work: @mutable Work,
+    from_client: bool8,
+    stream_len: u64,
+    info: |protection|::CipherInfo,
+    key: @[u8; 32],
+    iv: @[u8; 12],
+    first: u64,
+    emit_records: bool8,
+    offset: u64,
+    encrypted: bool8,
+    sequence: u64,
+    records: u64,
+    plain_written: u64,
+    fuel: u64
+) -> DirResult
+    requires stream_len <= MAX_PLAIN_BYTES
+        && offset < stream_len
+        && plain_written <= MAX_PLAIN_BYTES
+        && info.supported
+        && !info.tls13
+        && (info.key_length == 16 || info.key_length == 32)
+        && (info.explicit_iv_length == 0 || info.explicit_iv_length == 8)
+        && fuel > 0
+    ensures result.plain_bytes <= MAX_PLAIN_BYTES
+    reaches |decryption|::Decryption + |io|::StandardOutput
+    terminates by fuel
+{
+    let rec: |tls_rec|::Record = match from_client {
+        true -> |tls_rec|::read(@work.client_buf[offset..stream_len], |tls_rec|::Profile::Unknown, true),
+        false -> |tls_rec|::read(@work.server_buf[offset..stream_len], |tls_rec|::Profile::Unknown, true)
+    };
+    let declared: u64 = rec.declared;
+    let consumed: u64 = rec.consumed;
+    let step: Tls12Step = match rec.status {
+        |tls_rec|::Status::End ->
+            Tls12Step {
+                cont: false,
+                done: DirResult {
+                    code: 0,
+                    records: records,
+                    plain_bytes: plain_written,
+                    alpn: |protection|::ALPN_NONE
+                },
+                ..
+            },
+        |tls_rec|::Status::Complete ->
+            match declared > 18432 || consumed != 5 + declared || consumed > stream_len - offset {
+                true -> Tls12Step { cont: false, done: DirResult { code: 18,.. }, .. },
+                false -> {
+                    let next_offset: u64 = offset + consumed;
+                    match {
+                        !encrypted && rec.content_type == |tls_rec|::CHANGE_CIPHER_SPEC ->
+                            Tls12Step {
+                                cont: true,
+                                next_offset: next_offset,
+                                next_encrypted: true,
+                                next_seq: 0,
+                                next_records: records,
+                                next_plain: plain_written,
+                                ..
+                            },
+                        !encrypted ->
+                            Tls12Step {
+                                cont: true,
+                                next_offset: next_offset,
+                                next_encrypted: false,
+                                next_seq: sequence,
+                                next_records: records,
+                                next_plain: plain_written,
+                                ..
+                            },
+                        _ -> {
+                            let overhead: u64 = info.explicit_iv_length + 16;
+                            match declared < overhead {
+                                true -> Tls12Step { cont: false, done: DirResult { code: 18,.. }, .. },
+                                false -> {
+                                    let ct_len: u64 = declared - overhead;
+                                    let payload_start: u64 = offset + 5;
+                                    let ct_offset: u64 = payload_start + info.explicit_iv_length;
+                                    let tag_start: u64 = ct_offset + ct_len;
+                                    let nonce: [u8; 12] = match info.explicit_iv_length == 8 {
+                                        true ->
+                                            match from_client {
+                                                true -> |protection|::tls12_gcm_nonce(iv, @work.client_buf[payload_start..ct_offset]),
+                                                false -> |protection|::tls12_gcm_nonce(iv, @work.server_buf[payload_start..ct_offset])
+                                            },
+                                        false -> |protection|::xor_nonce(iv, sequence)
+                                    };
+                                    let aad: [u8; 13] = |protection|::tls12_aad(sequence, rec.content_type, rec.legacy_version, ct_len as u16);
+                                    mutable tag: [u8; 16];
+                                    match from_client {
+                                        true -> {
+                                            _ = |slice|::copy_bytes_range(@work.client_buf[..], @mutable tag[..], tag_start, 0, 16);
+                                        },
+                                        false -> {
+                                            _ = |slice|::copy_bytes_range(@work.server_buf[..], @mutable tag[..], tag_start, 0, 16);
+                                        }
+                                    };
+                                    let open_status: i32 = match from_client {
+                                        true ->
+                                            |decryption|::Engine::aead_open(
+                                                info.aead,
+                                                @key[..info.key_length],
+                                                @nonce,
+                                                @aad[..],
+                                                @work.client_buf[ct_offset..tag_start],
+                                                @tag,
+                                                @mutable work.dec_buf[..ct_len]
+                                            ),
+                                        false ->
+                                            |decryption|::Engine::aead_open(
+                                                info.aead,
+                                                @key[..info.key_length],
+                                                @nonce,
+                                                @aad[..],
+                                                @work.server_buf[ct_offset..tag_start],
+                                                @tag,
+                                                @mutable work.dec_buf[..ct_len]
+                                            )
+                                    };
+                                    match open_status != |decryption|::OPEN_OK {
+                                        true -> Tls12Step { cont: false, done: DirResult { code: 19,.. }, .. },
+                                        false -> {
+                                            let epoch_tag: u8 = match rec.content_type == |tls_rec|::HANDSHAKE {
+                                                true -> 1,
+                                                false -> 2
+                                            };
+                                            let emit_ok: bool8 = !emit_records || emit_record_row(
+                                                @mutable work.line,
+                                                first,
+                                                !from_client,
+                                                epoch_tag,
+                                                sequence,
+                                                rec.content_type,
+                                                ct_len
+                                            );
+                                            let next_plain: u64 = match rec.content_type == |tls_rec|::APPLICATION_DATA {
+                                                true -> append_plain(work, from_client, plain_written, ct_len),
+                                                false -> plain_written
+                                            };
+                                            let plain_overflow: bool8 = rec.content_type == |tls_rec|::APPLICATION_DATA && ct_len > MAX_PLAIN_BYTES - plain_written;
+                                            match {
+                                                !emit_ok -> Tls12Step { cont: false, done: DirResult { code: 6,.. }, .. },
+                                                plain_overflow -> Tls12Step { cont: false, done: DirResult { code: 4,.. }, .. },
+                                                _ ->
+                                                    Tls12Step {
+                                                        cont: true,
+                                                        next_offset: next_offset,
+                                                        next_encrypted: true,
+                                                        next_seq: sequence +| 1,
+                                                        next_records: records +| 1,
+                                                        next_plain: next_plain,
+                                                        ..
+                                                    }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        _ -> Tls12Step { cont: false, done: DirResult { code: 18,.. }, .. }
+    };
+    transition {
+        step.cont && step.next_offset <= stream_len && step.next_plain <= MAX_PLAIN_BYTES ->
+            tls12_loop(
+                work,
+                from_client,
+                stream_len,
+                info,
+                key,
+                iv,
+                first,
+                emit_records,
+                step.next_offset,
+                step.next_encrypted,
+                step.next_seq,
+                step.next_records,
+                step.next_plain,
+                fuel - 1
+            ),
+        _ -> step.done
+    }
+}
+
+machine append_plain(
+    work: @mutable Work,
+    from_client: bool8,
+    plain_written: u64,
+    length: u64
+) -> u64
+    requires plain_written <= MAX_PLAIN_BYTES && length <= 18432
+    ensures result <= MAX_PLAIN_BYTES
+{
+    let result: u64 = match length > MAX_PLAIN_BYTES - plain_written {
+        true -> plain_written,
+        false -> {
+            match from_client {
+                true -> {
+                    _ = |slice|::copy_bytes_range(@work.dec_buf[..], @mutable work.plain_a[..], 0, plain_written, length);
+                },
+                false -> {
+                    _ = |slice|::copy_bytes_range(@work.dec_buf[..], @mutable work.plain_b[..], 0, plain_written, length);
+                }
+            };
+            plain_written + length
+        }
+    };
+    result
+}
+
+machine emit_record_row(
+    line: @mutable |out|::Line,
+    first: u64,
+    reverse: bool8,
+    epoch: u8,
+    sequence: u64,
+    content_type: u8,
+    plaintext_length: u64
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    |out|::begin(line, "tls_decrypted");
+    |out|::attribute(line, "first", first);
+    match reverse {
+        true -> |out|::text(line, ",\"from\":\"b\""),
+        false -> |out|::text(line, ",\"from\":\"a\"")
+    };
+    let epoch_name: @[u8] = match epoch == 1 {
+        true -> "handshake",
+        false -> "application"
+    };
+    |out|::text(line, ",\"epoch\":\"");
+    |out|::text(line, epoch_name);
+    |out|::text(line, "\"");
+    |out|::attribute(line, "sequence", sequence);
+    |out|::attribute(line, "content_type", content_type as u64);
+    |out|::attribute(line, "plaintext_length", plaintext_length);
+    |out|::text(line, "}\n");
+    |out|::write_line(line)
+}
+
+machine finish_output(
+    work: @mutable Work,
+    first: u64,
+    version: u16,
+    suite: u16,
+    alpn: u8,
+    client_res: DirResult,
+    server_res: DirResult,
+    mode: OutputMode
+) -> i32
+    requires client_res.plain_bytes <= MAX_PLAIN_BYTES && server_res.plain_bytes <= MAX_PLAIN_BYTES
+    reaches |io|::StandardOutput
+{
+    let result: i32 = match mode {
+        OutputMode::RawA ->
+            match |capture|::send(@work.plain_a[..client_res.plain_bytes]) {
+                true -> 0,
+                false -> 6
+            },
+        OutputMode::RawB ->
+            match |capture|::send(@work.plain_b[..server_res.plain_bytes]) {
+                true -> 0,
+                false -> 6
+            },
+        OutputMode::Inner { protocol } ->
+            |full|::emit_decrypted(@work.plain_a[..client_res.plain_bytes], @work.plain_b[..server_res.plain_bytes], first, protocol, @mutable work.line),
+        OutputMode::Records -> {
+            let line: @mutable |out|::Line = @mutable work.line;
+            |out|::begin(line, "tls_decrypted_summary");
+            |out|::attribute(line, "first", first);
+            |out|::attribute(line, "tls_version", version as u64);
+            |out|::attribute(line, "cipher_suite", suite as u64);
+            |out|::text(line, ",\"cipher\":\"");
+            |out|::text(line, |protection|::cipher_name(suite));
+            |out|::text(line, "\",\"alpn\":\"");
+            let alpn_text: @[u8] = match {
+                alpn == |protection|::ALPN_H2 -> "h2",
+                alpn == |protection|::ALPN_HTTP11 -> "http/1.1",
+                alpn == |protection|::ALPN_OTHER -> "other",
+                _ -> ""
+            };
+            |out|::text(line, alpn_text);
+            |out|::text(line, "\"");
+            |out|::attribute(line, "client_records", client_res.records);
+            |out|::attribute(line, "server_records", server_res.records);
+            |out|::attribute(line, "client_bytes", client_res.plain_bytes);
+            |out|::attribute(line, "server_bytes", server_res.plain_bytes);
+            |out|::text(line, ",\"status\":\"ok\"}\n");
+            match |out|::write_line(line) {
+                true -> 0,
+                false -> 6
+            }
+        }
+    };
+    result
+}

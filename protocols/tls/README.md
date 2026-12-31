@@ -106,3 +106,16 @@ skipped; malformed hex, bad random lengths, invalid secret widths, or
 oversized lines fail closed with explicit status codes. Look up secrets by
 label and 32-byte `client_random` with `keylog.lookup(@table, label, random)`.
 
+## Record-protection framing
+
+[protection.omg](protection.omg) provides pure (`reaches none`), formally
+verified TLS 1.2 and TLS 1.3 record-protection framing without performing
+cryptographic primitives or touching keys: AEAD cipher suite metadata
+(`cipher_info` for TLS 1.3 AES-128/256-GCM and ChaCha20-Poly1305 and TLS 1.2
+RSA/ECDHE AES-128/256-GCM and ChaCha20-Poly1305), RFC 8446 §7.1
+`HkdfLabel` / single-block `HKDF-Expand-Label` builders, RFC 5246 §6.3
+TLS 1.2 key-expansion seed/split helpers, per-record AEAD nonce and AAD
+constructors, RFC 8446 §5.4 inner-plaintext unpadding, and decrypted
+`EncryptedExtensions` ALPN extraction.
+
+

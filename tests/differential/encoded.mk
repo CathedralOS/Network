@@ -60,3 +60,4 @@ check:
 	test $$status = 4; test ! -s $(D)/rejected
 	$(MAKE) -f tests/differential/coding-pairs.mk check
 	$(MAKE) -f tests/differential/web-decoded.mk check
+	$(MAKE) -f tests/differential/tls-decrypt.mk check
