@@ -1,0 +1,165 @@
+// Pure RFC 6455 WebSocket server frame processor (`reaches none`):
+//   - Enforces mandatory client-to-server masking (RFC 6455 §5.1): unmasked client frames
+//     are rejected with CLOSE_PROTOCOL_ERROR (1002)
+//   - Unmasks client payloads into caller-supplied buffer with proved bounds
+//   - Serializes unmasked server frames (TEXT, BINARY, PONG, CLOSE)
+use wire.omg as ws;
+use {network_internet}/bytes.omg as be;
+use {omega}/language/core/collections/slice.omg;
+
+public const OK: u8 = 1;
+public const MORE: u8 = 2;
+public const PROTOCOL_ERROR: u8 = 3;
+public const LIMIT: u8 = 4;
+
+public const CLOSE_NORMAL: u16 = 1000;
+public const CLOSE_PROTOCOL_ERROR: u16 = 1002;
+public const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
+
+public data ClientMessage [copy] {
+    status: u8;
+    opcode: u8;
+    final: bool8;
+    close_code: u16;
+    payload_length: u64;
+    consumed: u64;
+}
+
+machine unmask_copy(
+    src: @[u8],
+    src_off: u64,
+    dst: @mutable [u8],
+    len: u64,
+    mask: u32,
+    idx: u64
+)
+    requires src_off <= src.length && len <= src.length - src_off && len <= dst.length && idx <= len
+    terminates by len - idx
+    reaches none
+{
+    let shift: u32 = ((3u64 - (idx & 3u64)) as u32) * 8u32;
+    let mbyte: u8 = ((mask >> shift) & 0xffu32) as u8;
+    match idx < len {
+        true -> {
+            dst[idx] = src[src_off + idx] ^ mbyte;
+        },
+        false -> {}
+    };
+    transition idx == len {
+        true -> {},
+        false -> unmask_copy(src, src_off, dst, len, mask, idx + 1)
+    }
+}
+
+// Decode and unmask one incoming RFC 6455 client frame; refuses unmasked frames per §5.1.
+public machine decode_client_frame(
+    wire_bytes: @[u8],
+    payload_out: @mutable [u8]
+) -> ClientMessage
+    ensures result.consumed <= wire_bytes.length && result.payload_length <= payload_out.length
+    reaches none
+{
+    let f: |ws|::Frame = |ws|::decode(wire_bytes, true);
+    let bounds_ok: bool8 = f.status == |ws|::OK && f.masked && f.offset <= wire_bytes.length && f.length <= wire_bytes.length - f.offset && f.consumed <= wire_bytes.length;
+    let fits_out: bool8 = bounds_ok && f.length <= payload_out.length;
+    match fits_out {
+        true -> {
+            unmask_copy(wire_bytes, f.offset, payload_out, f.length, f.mask, 0);
+        },
+        false -> {}
+    };
+    let close_c: u16 = match fits_out && f.opcode == |ws|::CLOSE && f.length >= 2 {
+        true -> |be|::word(@payload_out[0..2], 0),
+        false -> 0u16
+    };
+    transition {
+        f.status == |ws|::SHORT -> ClientMessage { status: MORE, .. },
+        f.status == |ws|::LIMIT -> ClientMessage { status: LIMIT, close_code: CLOSE_MESSAGE_TOO_BIG, .. },
+        !bounds_ok -> ClientMessage { status: PROTOCOL_ERROR, close_code: CLOSE_PROTOCOL_ERROR, .. },
+        !fits_out -> ClientMessage { status: LIMIT, close_code: CLOSE_MESSAGE_TOO_BIG, .. },
+        _ -> ClientMessage {
+                status: OK,
+                opcode: f.opcode,
+                final: f.final,
+                close_code: close_c,
+                payload_length: f.length,
+                consumed: f.consumed
+            }
+    }
+}
+
+// Serialize one unmasked RFC 6455 server frame (RFC 6455 §5.1: server MUST NOT mask frames).
+public machine write_server_frame(
+    out: @mutable [u8],
+    opcode: u8,
+    final: bool8,
+    payload: @[u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let plen: u64 = payload.length;
+    let hdr_len: u64 = match {
+        plen <= 125 -> 2,
+        plen <= 65535 -> 4,
+        _ -> 10
+    };
+    let ok_len: bool8 = out.length >= hdr_len && plen <= out.length - hdr_len && plen <= |ws|::MAX_PAYLOAD;
+    let written: u64 = match !ok_len {
+        true -> 0,
+        false -> {
+            let fin_bit: u8 = match final {
+                true -> 0x80u8,
+                false -> 0u8
+            };
+            out[0] = fin_bit | (opcode & 0x0fu8);
+            match {
+                plen <= 125 -> {
+                    out[1] = plen as u8;
+                },
+                plen <= 65535 -> {
+                    out[1] = 126u8;
+                    _ = |be|::put(out, 2, plen as u16);
+                },
+                _ -> {
+                    out[1] = 127u8;
+                    _ = |be|::put64(out, 2, plen);
+                }
+            };
+            let copied: bool8 = plen == 0 || |slice|::copy_range::<u8>(payload, out, 0, hdr_len, plen);
+            match copied {
+                true -> hdr_len + plen,
+                false -> 0
+            }
+        }
+    };
+    written
+}
+
+// Emit an unmasked server PONG frame echoing client PING payload (<= 125 bytes).
+public machine write_pong(
+    out: @mutable [u8],
+    payload: @[u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    transition payload.length <= 125 {
+        true -> write_server_frame(out, |ws|::PONG, true, payload),
+        false -> 0
+    }
+}
+
+// Emit an unmasked server CLOSE frame with a 2-byte big-endian RFC 6455 status code.
+public machine write_close(
+    out: @mutable [u8],
+    code: u16
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    mutable body: [u8; 2];
+    body[0] = ((code >> 8u16) & 0xffu16) as u8;
+    body[1] = (code & 0xffu16) as u8;
+    write_server_frame(out, |ws|::CLOSE, true, @body[..])
+}

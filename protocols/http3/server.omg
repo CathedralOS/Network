@@ -1,0 +1,291 @@
+// Pure RFC 9114 HTTP/3 + gRPC-over-HTTP/3 server state machine (`reaches none`):
+//   - Validates client unidirectional control stream (first frame must be SETTINGS;
+//     duplicate SETTINGS refused with H3_FRAME_UNEXPECTED 0x0105)
+//   - Decodes request stream HEADERS + DATA + trailing HEADERS frames
+//   - Serializes server SETTINGS, response HEADERS (QPACK field sections),
+//     DATA, gRPC trailing HEADERS (`grpc-status`), and GOAWAY frames
+use frame.omg as h3f;
+use write.omg as h3w;
+use settings.omg as h3s;
+use qpack.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const MAX_FRAME_LEN: u64 = 65536;
+
+public const H3_NO_ERROR: u64 = 0x0100;
+public const H3_FRAME_UNEXPECTED: u64 = 0x0105;
+public const H3_MISSING_SETTINGS: u64 = 0x010a;
+
+public const EV_MORE: u8 = 0;
+public const EV_SETTINGS: u8 = 1;
+public const EV_GOAWAY: u8 = 2;
+public const EV_HEADERS: u8 = 3;
+public const EV_DATA: u8 = 4;
+public const EV_ERROR: u8 = 5;
+
+public data ServerSession [copy] {
+    client_settings_seen: bool8;
+    goaway_sent: bool8;
+    settings_count: u64;
+    last_stream_id: u64;
+    error_code: u64;
+}
+
+public data ServerEvent [copy] {
+    kind: u8;
+    consumed: u64;
+    data_offset: u64;
+    data_length: u64;
+    error_code: u64;
+}
+
+public machine init(
+) -> ServerSession
+    reaches none
+{
+    ServerSession { .. }
+}
+
+// Feed bytes from the client's HTTP/3 unidirectional control stream (after stream type 0x00).
+// RFC 9114 §6.2.1: first frame MUST be SETTINGS; a second SETTINGS is H3_FRAME_UNEXPECTED.
+public machine on_control_frame(
+    sess: @mutable ServerSession,
+    bytes: @[u8]
+) -> ServerEvent
+    ensures result.consumed <= bytes.length
+    reaches none
+{
+    let f: |h3f|::Frame = |h3f|::read(bytes, MAX_FRAME_LEN);
+    let is_short: bool8 = f.status in |h3f|::Status::Short;
+    let is_complete: bool8 = f.status in |h3f|::Status::Complete;
+    transition {
+        is_short -> ServerEvent { kind: EV_MORE, .. },
+        !is_complete -> ServerEvent { kind: EV_ERROR, error_code: H3_FRAME_UNEXPECTED, .. },
+        _ -> dispatch_ctrl(sess, bytes, f)
+    }
+
+    machine dispatch_ctrl(
+        s: @mutable ServerSession,
+        buf: @[u8],
+        h: |h3f|::Frame
+    ) -> ServerEvent
+        requires h.prefix <= buf.length && h.extent <= buf.length && h.prefix <= h.extent
+        ensures result.consumed <= buf.length
+    {
+        let tot: u64 = h.extent;
+        let kind_f: u64 = h.kind;
+        let is_set: bool8 = kind_f == |h3f|::SETTINGS;
+        let is_go: bool8 = kind_f == |h3f|::GOAWAY;
+        let payload: @[u8] = @buf[h.prefix..tot];
+        let ev: ServerEvent = match {
+            !s.client_settings_seen && !is_set -> {
+                s.error_code = H3_MISSING_SETTINGS;
+                ServerEvent {
+                    kind: EV_ERROR,
+                    consumed: tot,
+                    error_code: H3_MISSING_SETTINGS,
+                    ..
+                }
+            },
+            s.client_settings_seen && is_set -> {
+                s.error_code = H3_FRAME_UNEXPECTED;
+                ServerEvent {
+                    kind: EV_ERROR,
+                    consumed: tot,
+                    error_code: H3_FRAME_UNEXPECTED,
+                    ..
+                }
+            },
+            is_set -> {
+                mutable list: |h3s|::List;
+                let st: |h3s|::Status = |h3s|::read(@mutable list, payload);
+                let ok_set: bool8 = st in |h3f|::Status::Complete;
+                match ok_set {
+                    true -> {
+                        s.client_settings_seen = true;
+                        s.settings_count = list.count;
+                        ServerEvent { kind: EV_SETTINGS, consumed: tot, .. }
+                    },
+                    false -> {
+                        s.error_code = H3_FRAME_UNEXPECTED;
+                        ServerEvent {
+                            kind: EV_ERROR,
+                            consumed: tot,
+                            error_code: H3_FRAME_UNEXPECTED,
+                            ..
+                        }
+                    }
+                }
+            },
+            is_go -> ServerEvent { kind: EV_GOAWAY, consumed: tot, .. },
+            kind_f == |h3f|::DATA || kind_f == |h3f|::HEADERS -> {
+                s.error_code = H3_FRAME_UNEXPECTED;
+                ServerEvent {
+                    kind: EV_ERROR,
+                    consumed: tot,
+                    error_code: H3_FRAME_UNEXPECTED,
+                    ..
+                }
+            },
+            _ -> ServerEvent { kind: EV_MORE, consumed: tot, .. }
+        };
+        ev
+    }
+}
+
+// Feed one HTTP/3 frame from a client-initiated bidirectional request stream.
+public machine on_request_frame(
+    sess: @mutable ServerSession,
+    stream_id: u64,
+    bytes: @[u8],
+    headers_out: @mutable |qpack|::Block
+) -> ServerEvent
+    ensures result.consumed <= bytes.length && result.data_offset <= bytes.length && result.data_length <= bytes.length - result.data_offset
+    reaches none
+{
+    let f: |h3f|::Frame = |h3f|::read(bytes, MAX_FRAME_LEN);
+    let is_short: bool8 = f.status in |h3f|::Status::Short;
+    let is_complete: bool8 = f.status in |h3f|::Status::Complete;
+    transition {
+        is_short -> ServerEvent { kind: EV_MORE, .. },
+        !is_complete -> ServerEvent { kind: EV_ERROR, error_code: H3_FRAME_UNEXPECTED, .. },
+        _ -> dispatch_req(sess, stream_id, bytes, f, headers_out)
+    }
+
+    machine dispatch_req(
+        s: @mutable ServerSession,
+        sid: u64,
+        buf: @[u8],
+        h: |h3f|::Frame,
+        blk: @mutable |qpack|::Block
+    ) -> ServerEvent
+        requires h.prefix <= buf.length && h.extent <= buf.length && h.prefix <= h.extent && h.length == h.extent - h.prefix
+        ensures result.consumed <= buf.length && result.data_offset <= buf.length && result.data_length <= buf.length - result.data_offset
+    {
+        match sid > s.last_stream_id {
+            true -> {
+                s.last_stream_id = sid;
+            },
+            false -> {}
+        };
+        let tot: u64 = h.extent;
+        let payload: @[u8] = @buf[h.prefix..tot];
+        let ev: ServerEvent = match {
+            h.kind == |h3f|::HEADERS -> {
+                let qs: |qpack|::Status = |qpack|::decode(blk, payload);
+                let q_ok: bool8 = qs in |qpack|::Status::Complete;
+                match q_ok {
+                    true -> ServerEvent { kind: EV_HEADERS, consumed: tot, .. },
+                    false -> ServerEvent {
+                            kind: EV_ERROR,
+                            consumed: tot,
+                            error_code: H3_FRAME_UNEXPECTED,
+                            ..
+                        }
+                }
+            },
+            h.kind == |h3f|::DATA -> ServerEvent {
+                    kind: EV_DATA,
+                    consumed: tot,
+                    data_offset: h.prefix,
+                    data_length: h.length,
+                    ..
+                },
+            h.kind == |h3f|::SETTINGS || h.kind == |h3f|::GOAWAY -> {
+                s.error_code = H3_FRAME_UNEXPECTED;
+                ServerEvent {
+                    kind: EV_ERROR,
+                    consumed: tot,
+                    error_code: H3_FRAME_UNEXPECTED,
+                    ..
+                }
+            },
+            _ -> ServerEvent { kind: EV_MORE, consumed: tot, .. }
+        };
+        ev
+    }
+}
+
+machine write_frame_hdr(
+    out: @mutable [u8],
+    frame_type: u64,
+    payload_len: u64
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let n1: u64 = |h3w|::number(out, frame_type);
+    let ok1: bool8 = n1 > 0 && n1 <= out.length;
+    let n2: u64 = match ok1 {
+        true -> |h3w|::number(@mutable out[n1..], payload_len),
+        false -> 0
+    };
+    let ok2: bool8 = ok1 && n2 > 0 && n2 <= out.length - n1;
+    transition ok2 {
+        true -> n1 + n2,
+        false -> 0
+    }
+}
+
+// Emit an HTTP/3 DATA frame with proved length bounds.
+public machine write_response_data(
+    out: @mutable [u8],
+    payload: @[u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let hlen: u64 = write_frame_hdr(out, |h3f|::DATA, payload.length);
+    let ok: bool8 = hlen > 0 && payload.length <= out.length - hlen && (payload.length == 0 || |slice|::copy_range::<u8>(payload, out, 0, hlen, payload.length));
+    transition ok {
+        true -> hlen + payload.length,
+        false -> 0
+    }
+}
+
+// Emit an HTTP/3 HEADERS frame containing a pre-encoded QPACK field section (e.g. `:status: 200` or `grpc-status: 0`).
+public machine write_response_headers(
+    out: @mutable [u8],
+    qpack_section: @[u8]
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let hlen: u64 = write_frame_hdr(out, |h3f|::HEADERS, qpack_section.length);
+    let ok: bool8 = hlen > 0 && qpack_section.length > 0 && qpack_section.length <= out.length - hlen && |slice|::copy_range::<u8>(
+        qpack_section,
+        out,
+        0,
+        hlen,
+        qpack_section.length
+    );
+    transition ok {
+        true -> hlen + qpack_section.length,
+        false -> 0
+    }
+}
+
+// Emit an HTTP/3 GOAWAY frame carrying `stream_id` (RFC 9114 §7.2.6).
+public machine write_goaway(
+    sess: @mutable ServerSession,
+    out: @mutable [u8],
+    stream_id: u64
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let id_w: u64 = |h3w|::width(stream_id);
+    let hlen: u64 = match id_w > 0 {
+        true -> write_frame_hdr(out, |h3f|::GOAWAY, id_w),
+        false -> 0
+    };
+    let ok: bool8 = hlen > 0 && id_w <= out.length - hlen && |h3w|::number(@mutable out[hlen..], stream_id) == id_w;
+    let res: u64 = match ok {
+        true -> {
+            sess.goaway_sent = true;
+            hlen + id_w
+        },
+        false -> 0
+    };
+    res
+}

@@ -1,0 +1,369 @@
+// Pure RFC 1035 authoritative DNS server state machine (`reaches none`):
+//   - Validates incoming query wire bytes (QR=0, Opcode=0, QDCOUNT=1, RFC 1035 name)
+//   - Matches bounded zone records (A, AAAA, TXT) case-insensitively on wire QNAME
+//   - Serializes NOERROR, NXDOMAIN, FORMERR, or NOTIMP response with exact ID echo & bounds proofs
+use {network_dns}/wire.omg as dns;
+use {omega}/language/core/collections/slice.omg;
+
+public const MAX_RECORDS: u64 = 32;
+public const TYPE_A: u16 = 1;
+public const TYPE_CNAME: u16 = 5;
+public const TYPE_TXT: u16 = 16;
+public const TYPE_AAAA: u16 = 28;
+public const CLASS_IN: u16 = 1;
+
+public const RCODE_NOERROR: u8 = 0;
+public const RCODE_FORMERR: u8 = 1;
+public const RCODE_NXDOMAIN: u8 = 3;
+public const RCODE_NOTIMP: u8 = 4;
+
+public data ZoneRecord [copy] {
+    active: bool8;
+    qname: [u8; 255];
+    qname_len: u64;
+    rtype: u16;
+    ttl: u32;
+    rdata: [u8; 64];
+    rdata_len: u64;
+}
+
+public data Zone [copy] {
+    count: u64;
+    records: [ZoneRecord; 32];
+}
+
+public data ReplyResult [copy] {
+    rcode: u8;
+    answers: u16;
+    written: u64;
+}
+
+machine ascii_lo(
+    b: u8
+) -> u8
+    reaches none
+{
+    transition b >= 65u8 && b <= 90u8 {
+        true -> b + 32u8,
+        false -> b
+    }
+}
+
+machine name_eq_ci(
+    a: @[u8],
+    b: @[u8]
+) -> bool8
+    reaches none
+{
+    transition a.length != b.length {
+        true -> false,
+        false -> cmp(a, b, 0, a.length)
+    }
+
+    machine cmp(
+        x: @[u8],
+        y: @[u8],
+        idx: u64,
+        len: u64
+    ) -> bool8
+        requires len == x.length && len == y.length && idx <= len
+        terminates by len - idx
+    {
+        let diff: bool8 = idx < len && ascii_lo(x[idx]) != ascii_lo(y[idx]);
+        transition {
+            idx == len -> true,
+            diff -> false,
+            _ -> cmp(x, y, idx + 1, len)
+        }
+    }
+}
+
+machine put_u16(
+    out: @mutable [u8],
+    off: u64,
+    v: u16
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = off <= out.length && out.length - off >= 2;
+    match ok {
+        true -> {
+            out[off] = ((v >> 8u16) & 0xffu16) as u8;
+            out[off + 1] = (v & 0xffu16) as u8;
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine put_u32(
+    out: @mutable [u8],
+    off: u64,
+    v: u32
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = off <= out.length && out.length - off >= 4;
+    match ok {
+        true -> {
+            out[off] = ((v >> 24u32) & 0xffu32) as u8;
+            out[off + 1] = ((v >> 16u32) & 0xffu32) as u8;
+            out[off + 2] = ((v >> 8u32) & 0xffu32) as u8;
+            out[off + 3] = (v & 0xffu32) as u8;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Add a wire-encoded QNAME record (e.g. "\x03api\x04test\x00") to the bounded zone table.
+public machine add_record(
+    zone: @mutable Zone,
+    wire_qname: @[u8],
+    rtype: u16,
+    ttl: u32,
+    rdata: @[u8]
+) -> bool8
+    reaches none
+{
+    let idx: u64 = zone.count;
+    let ok: bool8 = idx < MAX_RECORDS && wire_qname.length >= 1 && wire_qname.length <= 255 && rdata.length <= 64;
+    let added: bool8 = match ok {
+        true -> {
+            mutable rec: ZoneRecord;
+            rec.active = true;
+            rec.qname_len = wire_qname.length;
+            rec.rtype = rtype;
+            rec.ttl = ttl;
+            rec.rdata_len = rdata.length;
+            let c1: bool8 = |slice|::copy_range::<u8>(wire_qname, @mutable rec.qname[..], 0, 0, wire_qname.length);
+            let c2: bool8 = rdata.length == 0 || |slice|::copy_range::<u8>(rdata, @mutable rec.rdata[..], 0, 0, rdata.length);
+            match c1 && c2 {
+                true -> {
+                    zone.records[idx] = rec;
+                    zone.count = idx + 1;
+                    true
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    added
+}
+
+// Handle one incoming RFC 1035 DNS query packet and write the authoritative response into `out`.
+public machine handle_query(
+    zone: @Zone,
+    query: @[u8],
+    out: @mutable [u8]
+) -> ReplyResult
+    ensures result.written <= out.length
+    reaches none
+{
+    let have12: bool8 = query.length >= 12 && out.length >= 12;
+    transition !have12 {
+        true -> ReplyResult { rcode: RCODE_FORMERR, answers: 0, written: 0 },
+        false -> process(zone, query, out)
+    }
+
+    machine process(
+        z: @Zone,
+        q: @[u8],
+        dst: @mutable [u8]
+    ) -> ReplyResult
+        requires q.length >= 12 && dst.length >= 12
+        ensures result.written <= dst.length
+    {
+        let id_hi: u8 = q[0];
+        let id_lo: u8 = q[1];
+        let flags0: u8 = q[2];
+        let is_response: bool8 = (flags0 & 0x80u8) != 0u8;
+        let opcode: u8 = (flags0 >> 3u8) & 0x0fu8;
+        let rd: u8 = flags0 & 0x01u8;
+        let qdcount: u16 = ((q[4] as u16) << 8u16) | (q[5] as u16);
+
+        let name: |dns|::Name = |dns|::read_name(q, 12);
+        let qend: u64 = name.end;
+        let have_qt: bool8 = name.status == |dns|::OK && qend <= q.length && q.length - qend >= 4;
+        let qtype: u16 = match have_qt {
+            true -> ((q[qend] as u16) << 8u16) | (q[qend + 1] as u16),
+            false -> 0u16
+        };
+        let qclass: u16 = match have_qt {
+            true -> ((q[qend + 2] as u16) << 8u16) | (q[qend + 3] as u16),
+            false -> 0u16
+        };
+
+        let early_rcode: u8 = match {
+            is_response || qdcount != 1u16 || !have_qt -> RCODE_FORMERR,
+            opcode != 0u8 || qclass != CLASS_IN -> RCODE_NOTIMP,
+            _ -> RCODE_NOERROR
+        };
+
+        transition early_rcode != RCODE_NOERROR {
+            true -> write_error(dst, id_hi, id_lo, rd, early_rcode),
+            false -> write_answer(z, q, dst, id_hi, id_lo, rd, @name, qtype)
+        }
+    }
+
+    machine write_error(
+        dst: @mutable [u8],
+        id_hi: u8,
+        id_lo: u8,
+        rd: u8,
+        rcode: u8
+    ) -> ReplyResult
+        requires dst.length >= 12
+        ensures result.written <= dst.length
+    {
+        dst[0] = id_hi;
+        dst[1] = id_lo;
+        dst[2] = 0x84u8 | rd; // QR=1, AA=1, RD echoed
+        dst[3] = rcode & 0x0fu8;
+        dst[4] = 0u8;
+        dst[5] = 0u8;
+        dst[6] = 0u8;
+        dst[7] = 0u8;
+        dst[8] = 0u8;
+        dst[9] = 0u8;
+        dst[10] = 0u8;
+        dst[11] = 0u8;
+        ReplyResult { rcode: rcode, answers: 0, written: 12 }
+    }
+
+    machine write_answer(
+        z: @Zone,
+        q: @[u8],
+        dst: @mutable [u8],
+        id_hi: u8,
+        id_lo: u8,
+        rd: u8,
+        name: @|dns|::Name,
+        qtype: u16
+    ) -> ReplyResult
+        requires dst.length >= 12 && name.size >= 1 && name.size <= 255
+        ensures result.written <= dst.length
+    {
+        let qn_len: u64 = name.size;
+        let q_total: u64 = 12 + qn_len + 4;
+        let fits_q: bool8 = dst.length >= q_total;
+        let ans_res: ReplyResult = match !fits_q {
+            true -> write_error(dst, id_hi, id_lo, rd, RCODE_FORMERR),
+            false -> {
+                dst[0] = id_hi;
+                dst[1] = id_lo;
+                dst[2] = 0x84u8 | rd; // QR=1, AA=1
+                dst[3] = 0u8;
+                dst[4] = 0u8;
+                dst[5] = 1u8; // QDCOUNT=1
+                dst[6] = 0u8;
+                dst[7] = 0u8;
+                dst[8] = 0u8;
+                dst[9] = 0u8;
+                dst[10] = 0u8;
+                dst[11] = 0u8;
+                _ = |slice|::copy_range::<u8>(@name.labels[0..qn_len], dst, 0, 12, qn_len);
+                _ = put_u16(dst, 12 + qn_len, qtype);
+                _ = put_u16(dst, 14 + qn_len, CLASS_IN);
+                let match_idx: u64 = find_match(z, @name.labels[0..qn_len], qtype, 0);
+                let any_name: bool8 = has_name(z, @name.labels[0..qn_len], 0);
+                match match_idx < MAX_RECORDS {
+                    true -> append_rr(z, dst, match_idx, q_total),
+                    false -> {
+                        let rc: u8 = match any_name {
+                            true -> RCODE_NOERROR, // NODATA (name exists, other type)
+                            false -> RCODE_NXDOMAIN
+                        };
+                        dst[3] = rc;
+                        ReplyResult { rcode: rc, answers: 0, written: q_total }
+                    }
+                }
+            }
+        };
+        ans_res
+    }
+
+    machine append_rr(
+        z: @Zone,
+        dst: @mutable [u8],
+        rec_idx: u64,
+        pos: u64
+    ) -> ReplyResult
+        requires rec_idx < MAX_RECORDS && pos <= dst.length && dst.length >= 12
+        ensures result.written <= dst.length
+    {
+        let rlen: u64 = match z.records[rec_idx].rdata_len <= 64 {
+            true -> z.records[rec_idx].rdata_len,
+            false -> 0
+        };
+        // Answer RR uses 2-byte compression pointer 0xc00c + type(2) + class(2) + ttl(4) + rdlen(2) + rdata
+        let rr_len: u64 = 12 + rlen;
+        let fits: bool8 = dst.length - pos >= rr_len;
+        let rr_res: ReplyResult = match !fits {
+            true -> ReplyResult { rcode: RCODE_NOERROR, answers: 0, written: pos },
+            false -> {
+                dst[pos] = 0xc0u8;
+                dst[pos + 1] = 0x0cu8;
+                _ = put_u16(dst, pos + 2, z.records[rec_idx].rtype);
+                _ = put_u16(dst, pos + 4, CLASS_IN);
+                _ = put_u32(dst, pos + 6, z.records[rec_idx].ttl);
+                _ = put_u16(dst, pos + 10, rlen as u16);
+                _ = |slice|::copy_range::<u8>(@z.records[rec_idx].rdata[0..rlen], dst, 0, pos + 12, rlen);
+                dst[7] = 1u8; // ANCOUNT=1
+                ReplyResult { rcode: RCODE_NOERROR, answers: 1, written: pos + rr_len }
+            }
+        };
+        rr_res
+    }
+
+    machine find_match(
+        z: @Zone,
+        qn: @[u8],
+        qtype: u16,
+        idx: u64
+    ) -> u64
+        requires idx <= MAX_RECORDS
+        ensures result <= MAX_RECORDS
+        terminates by MAX_RECORDS - idx
+    {
+        let cnt: u64 = match z.count <= MAX_RECORDS {
+            true -> z.count,
+            false -> MAX_RECORDS
+        };
+        let r_nlen: u64 = match idx < cnt && z.records[idx].qname_len <= 255 {
+            true -> z.records[idx].qname_len,
+            false -> 0
+        };
+        let hit: bool8 = idx < cnt && z.records[idx].active && z.records[idx].rtype == qtype && r_nlen > 0 && name_eq_ci(qn, @z.records[idx].qname[0..r_nlen]);
+        transition {
+            idx >= cnt -> MAX_RECORDS,
+            hit -> idx,
+            _ -> find_match(z, qn, qtype, idx + 1)
+        }
+    }
+
+    machine has_name(
+        z: @Zone,
+        qn: @[u8],
+        idx: u64
+    ) -> bool8
+        requires idx <= MAX_RECORDS
+        terminates by MAX_RECORDS - idx
+    {
+        let cnt: u64 = match z.count <= MAX_RECORDS {
+            true -> z.count,
+            false -> MAX_RECORDS
+        };
+        let r_nlen: u64 = match idx < cnt && z.records[idx].qname_len <= 255 {
+            true -> z.records[idx].qname_len,
+            false -> 0
+        };
+        let hit: bool8 = idx < cnt && z.records[idx].active && r_nlen > 0 && name_eq_ci(qn, @z.records[idx].qname[0..r_nlen]);
+        transition {
+            idx >= cnt -> false,
+            hit -> true,
+            _ -> has_name(z, qn, idx + 1)
+        }
+    }
+}
