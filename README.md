@@ -24,7 +24,7 @@ before choosing a protocol profile.
 ## Try it
 
 Use a Linux x86-64 host with GNU Make, timeout and the release Omega compiler.
-The development baseline is [Omega b74e4359](https://github.com/CathedralOS/Omega/commit/b74e4359739bf9552b03f121240c735c51a1c224).
+The development baseline is [Omega 3e610ba3](https://github.com/CathedralOS/Omega/commit/3e610ba333f38ba8b72f3bdb4302e2317d2d16d4).
 With sibling checkouts, from the Network root
 
 ```sh
