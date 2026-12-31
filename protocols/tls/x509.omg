@@ -1,0 +1,1031 @@
+// Pure, verified RFC 5280 X.509 ASN.1 DER certificate dissector.
+// Extracts version, serial number, signature algorithm, issuer/subject RDN
+// attributes, validity timestamps, SubjectPublicKeyInfo (algorithm, bit size,
+// SPKI SHA-256), certificate SHA-256, and v3 extensions (Basic Constraints,
+// Key Usage, Extended Key Usage, Subject Alternative Names, SKI/AKI).
+// Zero host I/O (reaches none); establishes observation only, not chain trust.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/cryptography/sha256.omg;
+
+public const MAX_CERT_BYTES: u64 = 65536;
+public const MAX_SANS: u64 = 32;
+const MAX_RDNS: u64 = 32;
+const MAX_AVAS: u64 = 8;
+const MAX_EXTENSIONS: u64 = 64;
+const MAX_EKUS: u64 = 16;
+
+// Signature algorithm codes
+public const SIG_UNKNOWN: u8 = 0;
+public const SIG_RSA_SHA256: u8 = 1;
+public const SIG_RSA_SHA384: u8 = 2;
+public const SIG_RSA_SHA512: u8 = 3;
+public const SIG_RSA_SHA1: u8 = 4;
+public const SIG_RSA_PSS: u8 = 5;
+public const SIG_ECDSA_SHA256: u8 = 6;
+public const SIG_ECDSA_SHA384: u8 = 7;
+public const SIG_ECDSA_SHA512: u8 = 8;
+public const SIG_ED25519: u8 = 9;
+public const SIG_ED448: u8 = 10;
+
+// Subject public key algorithm codes
+public const KEY_UNKNOWN: u8 = 0;
+public const KEY_RSA: u8 = 1;
+public const KEY_EC_P256: u8 = 2;
+public const KEY_EC_P384: u8 = 3;
+public const KEY_EC_P521: u8 = 4;
+public const KEY_ED25519: u8 = 5;
+public const KEY_ED448: u8 = 6;
+public const KEY_X25519: u8 = 7;
+
+// Subject Alternative Name entry kinds (RFC 5280 GeneralName tags)
+public const SAN_EMAIL: u8 = 1;
+public const SAN_DNS: u8 = 2;
+public const SAN_URI: u8 = 6;
+public const SAN_IP: u8 = 7;
+
+public data Span [copy] {
+    # 1 offset: u64;
+    # 2 length: u64;
+}
+
+public data NameFields [copy] {
+    # 1 common_name: Span;
+    # 2 organization: Span;
+    # 3 org_unit: Span;
+    # 4 country: Span;
+    # 5 locality: Span;
+    # 6 state: Span;
+    # 7 rdn_count: u64;
+}
+
+public data SanEntry [copy] {
+    # 1 kind: u8;
+    # 2 span: Span;
+}
+
+public data X509Cert {
+    # 1 valid: bool8;
+    # 2 version: u8; // 1, 2, or 3
+    # 3 serial: Span;
+    # 4 sig_alg: u8;
+    # 5 sig_alg_oid: Span;
+    # 6 issuer: NameFields;
+    # 7 subject: NameFields;
+    # 8 not_before: Span;
+    # 9 not_before_generalized: bool8;
+    # 10 not_after: Span;
+    # 11 not_after_generalized: bool8;
+    # 12 spki_der: Span;
+    # 13 key_alg: u8;
+    # 14 key_bits: u32;
+    # 15 has_basic_constraints: bool8;
+    # 16 is_ca: bool8;
+    # 17 has_path_len: bool8;
+    # 18 path_len: u32;
+    # 19 has_key_usage: bool8;
+    # 20 key_usage_bits: u16;
+    # 21 eku_server_auth: bool8;
+    # 22 eku_client_auth: bool8;
+    # 23 eku_code_signing: bool8;
+    # 24 eku_email: bool8;
+    # 25 has_ski: bool8;
+    # 26 has_aki: bool8;
+    # 27 extension_count: u64;
+    # 28 san_count: u64;
+    # 29 sans: [SanEntry; 32];
+    # 30 spki_sha256: [u8; 32];
+    # 31 cert_sha256: [u8; 32];
+}
+
+data Tlv [copy] {
+    ok: bool8;
+    tag: u8;
+    header_start: u64;
+    value_start: u64;
+    end: u64;
+}
+
+// Strict minimal-DER TLV reader (rejects indefinite length 0x80, non-minimal
+// long-form lengths, and >3-byte length encodings).
+machine read_tlv(
+    bytes: @[u8],
+    position: u64,
+    limit: u64
+) -> Tlv
+    requires limit <= bytes.length
+    ensures result.header_start <= result.value_start && result.value_start <= result.end && result.end <= limit
+    reaches none
+{
+    let has_two: bool8 = position < limit && limit - position >= 2;
+    let tlv: Tlv = match has_two {
+        false -> Tlv { .. },
+        true -> {
+            let tag: u8 = bytes[position];
+            let len_byte: u8 = bytes[position + 1];
+            let value_pos: u64 = position + 2;
+            match {
+                len_byte < 128 -> {
+                    let vlen: u64 = len_byte as u64;
+                    match vlen <= limit - value_pos {
+                        true -> Tlv {
+                                ok: true,
+                                tag: tag,
+                                header_start: position,
+                                value_start: value_pos,
+                                end: value_pos + vlen
+                            },
+                        false -> Tlv { .. }
+                    }
+                },
+                len_byte == 0x81 -> {
+                    match value_pos < limit && bytes[value_pos] >= 128 {
+                        true -> {
+                            let vlen: u64 = bytes[value_pos] as u64;
+                            let vstart: u64 = value_pos + 1;
+                            match vlen <= limit - vstart {
+                                true -> Tlv {
+                                        ok: true,
+                                        tag: tag,
+                                        header_start: position,
+                                        value_start: vstart,
+                                        end: vstart + vlen
+                                    },
+                                false -> Tlv { .. }
+                            }
+                        },
+                        false -> Tlv { .. }
+                    }
+                },
+                len_byte == 0x82 -> {
+                    match limit - value_pos >= 2 && bytes[value_pos] != 0 {
+                        true -> {
+                            let vlen: u64 = ((bytes[value_pos] as u64) * 256) + (bytes[value_pos + 1] as u64);
+                            let vstart: u64 = value_pos + 2;
+                            match vlen <= limit - vstart {
+                                true -> Tlv {
+                                        ok: true,
+                                        tag: tag,
+                                        header_start: position,
+                                        value_start: vstart,
+                                        end: vstart + vlen
+                                    },
+                                false -> Tlv { .. }
+                            }
+                        },
+                        false -> Tlv { .. }
+                    }
+                },
+                len_byte == 0x83 -> {
+                    match limit - value_pos >= 3 && bytes[value_pos] != 0 {
+                        true -> {
+                            let vlen: u64 = ((bytes[value_pos] as u64) * 65536) + ((bytes[value_pos + 1] as u64) * 256) + (bytes[value_pos + 2] as u64);
+                            let vstart: u64 = value_pos + 3;
+                            match vlen <= limit - vstart {
+                                true -> Tlv {
+                                        ok: true,
+                                        tag: tag,
+                                        header_start: position,
+                                        value_start: vstart,
+                                        end: vstart + vlen
+                                    },
+                                false -> Tlv { .. }
+                            }
+                        },
+                        false -> Tlv { .. }
+                    }
+                },
+                _ -> Tlv { .. }
+            }
+        }
+    };
+    tlv
+}
+
+machine read_tagged(
+    bytes: @[u8],
+    position: u64,
+    limit: u64,
+    expected_tag: u8
+) -> Tlv
+    requires limit <= bytes.length
+    ensures result.header_start <= result.value_start && result.value_start <= result.end && result.end <= limit
+{
+    let tlv: Tlv = read_tlv(bytes, position, limit);
+    transition tlv.ok && tlv.tag == expected_tag {
+        true -> tlv,
+        false -> Tlv { .. }
+    }
+}
+
+public machine signature_algorithm_name(
+    code: u8
+) -> @[u8] {
+    transition {
+        code == SIG_RSA_SHA256 -> "sha256WithRSAEncryption",
+        code == SIG_RSA_SHA384 -> "sha384WithRSAEncryption",
+        code == SIG_RSA_SHA512 -> "sha512WithRSAEncryption",
+        code == SIG_RSA_SHA1 -> "sha1WithRSAEncryption",
+        code == SIG_RSA_PSS -> "rsassaPss",
+        code == SIG_ECDSA_SHA256 -> "ecdsa-with-SHA256",
+        code == SIG_ECDSA_SHA384 -> "ecdsa-with-SHA384",
+        code == SIG_ECDSA_SHA512 -> "ecdsa-with-SHA512",
+        code == SIG_ED25519 -> "ed25519",
+        code == SIG_ED448 -> "ed448",
+        _ -> "unknown"
+    }
+}
+
+public machine key_algorithm_name(
+    code: u8
+) -> @[u8] {
+    transition {
+        code == KEY_RSA -> "rsa",
+        code == KEY_EC_P256 -> "ecdsa-p256",
+        code == KEY_EC_P384 -> "ecdsa-p384",
+        code == KEY_EC_P521 -> "ecdsa-p521",
+        code == KEY_ED25519 -> "ed25519",
+        code == KEY_ED448 -> "ed448",
+        code == KEY_X25519 -> "x25519",
+        _ -> "unknown"
+    }
+}
+
+public machine san_kind_name(
+    kind: u8
+) -> @[u8] {
+    transition {
+        kind == SAN_DNS -> "dns",
+        kind == SAN_IP -> "ip",
+        kind == SAN_EMAIL -> "email",
+        kind == SAN_URI -> "uri",
+        _ -> "other"
+    }
+}
+
+machine classify_sig_oid(
+    oid: @[u8]
+) -> u8 {
+    let rsa_sha256: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+    let rsa_sha384: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+    let rsa_sha512: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+    let rsa_sha1: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05];
+    let rsa_pss: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+    let ecdsa_sha256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    let ecdsa_sha384: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+    let ecdsa_sha512: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
+    let ed25519: [u8; 3] = [0x2b, 0x65, 0x70];
+    let ed448: [u8; 3] = [0x2b, 0x65, 0x71];
+    let code: u8 = match {
+        |slice|::bytes_equal(oid, @rsa_sha256[..]) -> SIG_RSA_SHA256,
+        |slice|::bytes_equal(oid, @rsa_sha384[..]) -> SIG_RSA_SHA384,
+        |slice|::bytes_equal(oid, @rsa_sha512[..]) -> SIG_RSA_SHA512,
+        |slice|::bytes_equal(oid, @rsa_sha1[..]) -> SIG_RSA_SHA1,
+        |slice|::bytes_equal(oid, @rsa_pss[..]) -> SIG_RSA_PSS,
+        |slice|::bytes_equal(oid, @ecdsa_sha256[..]) -> SIG_ECDSA_SHA256,
+        |slice|::bytes_equal(oid, @ecdsa_sha384[..]) -> SIG_ECDSA_SHA384,
+        |slice|::bytes_equal(oid, @ecdsa_sha512[..]) -> SIG_ECDSA_SHA512,
+        |slice|::bytes_equal(oid, @ed25519[..]) -> SIG_ED25519,
+        |slice|::bytes_equal(oid, @ed448[..]) -> SIG_ED448,
+        _ -> SIG_UNKNOWN
+    };
+    code
+}
+
+machine parse_name(
+    bytes: @[u8],
+    start: u64,
+    end: u64,
+    out: @mutable NameFields
+) -> bool8
+    requires start <= end && end <= bytes.length
+    reaches none
+{
+    walk_rdns(bytes, start, end, out, MAX_RDNS)
+
+    machine walk_rdns(
+        bytes: @[u8],
+        pos: u64,
+        end: u64,
+        out: @mutable NameFields,
+        budget: u64
+    ) -> bool8
+        requires pos <= end && end <= bytes.length
+        terminates by budget
+    {
+        let at_end: bool8 = pos >= end;
+        let rdn: Tlv = match !at_end && budget > 0 {
+            true -> read_tagged(bytes, pos, end, 0x31),
+            false -> Tlv { .. }
+        };
+        let ok_rdn: bool8 = match rdn.ok && rdn.value_start <= rdn.end && rdn.end <= end {
+            true -> {
+                out.rdn_count = out.rdn_count +| 1;
+                walk_avas(bytes, rdn.value_start, rdn.end, out, MAX_AVAS)
+            },
+            false -> false
+        };
+        transition {
+            at_end -> true,
+            budget == 0 -> true,
+            !ok_rdn -> false,
+            _ -> walk_rdns(bytes, rdn.end, end, out, budget - 1)
+        }
+    }
+
+    machine walk_avas(
+        bytes: @[u8],
+        pos: u64,
+        end: u64,
+        out: @mutable NameFields,
+        budget: u64
+    ) -> bool8
+        requires pos <= end && end <= bytes.length
+        terminates by budget
+    {
+        let at_end: bool8 = pos >= end;
+        let ava: Tlv = match !at_end && budget > 0 {
+            true -> read_tagged(bytes, pos, end, 0x30),
+            false -> Tlv { .. }
+        };
+        let ok_ava: bool8 = match ava.ok && ava.value_start <= ava.end && ava.end <= end {
+            true -> {
+                let oid: Tlv = read_tagged(bytes, ava.value_start, ava.end, 0x06);
+                let val: Tlv = match oid.ok && oid.end <= ava.end {
+                    true -> read_tlv(bytes, oid.end, ava.end),
+                    false -> Tlv { .. }
+                };
+                match oid.ok && val.ok && val.end == ava.end && oid.value_start <= oid.end && val.value_start <= val.end {
+                    true -> {
+                        let oid_len: u64 = oid.end - oid.value_start;
+                        let val_span: Span = Span { offset: val.value_start, length: val.end - val.value_start };
+                        // Standard X.520 attribute OIDs: 2.5.4.X = 0x55 0x04 X
+                        match oid_len == 3 && oid.value_start <= bytes.length && bytes.length - oid.value_start >= 3 && bytes[oid.value_start] == 0x55
+                                && bytes[oid.value_start + 1] == 0x04 {
+                            true -> {
+                                let attr: u8 = bytes[oid.value_start + 2];
+                                match {
+                                    attr == 3 && out.common_name.length == 0 -> {
+                                        out.common_name = val_span;
+                                    },
+                                    attr == 10 && out.organization.length == 0 -> {
+                                        out.organization = val_span;
+                                    },
+                                    attr == 11 && out.org_unit.length == 0 -> {
+                                        out.org_unit = val_span;
+                                    },
+                                    attr == 6 && out.country.length == 0 -> {
+                                        out.country = val_span;
+                                    },
+                                    attr == 7 && out.locality.length == 0 -> {
+                                        out.locality = val_span;
+                                    },
+                                    attr == 8 && out.state.length == 0 -> {
+                                        out.state = val_span;
+                                    },
+                                    _ -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                        true
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition {
+            at_end -> true,
+            budget == 0 -> true,
+            !ok_ava -> false,
+            _ -> walk_avas(bytes, ava.end, end, out, budget - 1)
+        }
+    }
+}
+
+machine parse_time_tlv(
+    bytes: @[u8],
+    pos: u64,
+    limit: u64
+) -> Tlv
+    requires pos <= limit && limit <= bytes.length
+    ensures result.header_start <= result.value_start && result.value_start <= result.end && result.end <= limit
+{
+    let tlv: Tlv = read_tlv(bytes, pos, limit);
+    let len: u64 = tlv.end -| tlv.value_start;
+    let valid_tag: bool8 = (tlv.tag == 0x17 && len >= 11 && len <= 17) || (tlv.tag == 0x18 && len >= 13 && len <= 23);
+    transition tlv.ok && valid_tag {
+        true -> tlv,
+        false -> Tlv { .. }
+    }
+}
+
+machine count_bit_width(
+    bytes: @[u8],
+    start: u64,
+    end: u64
+) -> u32
+    requires start <= end && end <= bytes.length
+{
+    let has_lead_zero: bool8 = start < end && bytes[start] == 0;
+    let eff_start: u64 = match has_lead_zero {
+        true -> start + 1,
+        false -> start
+    };
+    let eff_len: u64 = end - eff_start;
+    let bits: u32 = match eff_len == 0 || eff_len > 2048 {
+        true -> 0u32,
+        false -> {
+            let top: u8 = bytes[eff_start];
+            let top_bits: u32 = match {
+                top >= 128 -> 8u32,
+                top >= 64 -> 7u32,
+                top >= 32 -> 6u32,
+                top >= 16 -> 5u32,
+                top >= 8 -> 4u32,
+                top >= 4 -> 3u32,
+                top >= 2 -> 2u32,
+                top >= 1 -> 1u32,
+                _ -> 0u32
+            };
+            (((eff_len - 1) as u32) * 8u32) + top_bits
+        }
+    };
+    bits
+}
+
+machine parse_spki(
+    bytes: @[u8],
+    spki: Tlv,
+    cert: @mutable X509Cert
+) -> bool8
+    requires spki.header_start <= spki.value_start && spki.value_start <= spki.end && spki.end <= bytes.length
+    reaches none
+{
+    cert.spki_der = Span {
+        offset: spki.header_start,
+        length: spki.end - spki.header_start
+    };
+    mutable spki_hash: |sha256|::Sha256;
+    |sha256|::digest_slice(@mutable spki_hash, @bytes[spki.header_start..spki.end]);
+    cert.spki_sha256 = spki_hash.out32;
+
+    let alg_seq: Tlv = read_tagged(bytes, spki.value_start, spki.end, 0x30);
+    let bit_str: Tlv = match alg_seq.ok && alg_seq.end <= spki.end {
+        true -> read_tagged(bytes, alg_seq.end, spki.end, 0x03),
+        false -> Tlv { .. }
+    };
+    let alg_oid: Tlv = match alg_seq.ok && alg_seq.value_start <= alg_seq.end {
+        true -> read_tagged(bytes, alg_seq.value_start, alg_seq.end, 0x06),
+        false -> Tlv { .. }
+    };
+    let valid: bool8 = alg_seq.ok && bit_str.ok && bit_str.end == spki.end && bit_str.value_start < bit_str.end && bytes[bit_str.value_start] == 0
+        && alg_oid.ok && alg_oid.value_start <= alg_oid.end;
+    match valid {
+        false -> {},
+        true -> {
+            let oid_slice: @[u8] = @bytes[alg_oid.value_start..alg_oid.end];
+            let rsa_oid: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+            let ec_oid: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+            let ed25519_oid: [u8; 3] = [0x2b, 0x65, 0x70];
+            let ed448_oid: [u8; 3] = [0x2b, 0x65, 0x71];
+            let x25519_oid: [u8; 3] = [0x2b, 0x65, 0x6e];
+            match {
+                |slice|::bytes_equal(oid_slice, @rsa_oid[..]) -> {
+                    cert.key_alg = KEY_RSA;
+                    let key_start: u64 = bit_str.value_start + 1;
+                    let rsa_seq: Tlv = read_tagged(bytes, key_start, bit_str.end, 0x30);
+                    let modulus: Tlv = match rsa_seq.ok && rsa_seq.value_start <= rsa_seq.end {
+                        true -> read_tagged(bytes, rsa_seq.value_start, rsa_seq.end, 0x02),
+                        false -> Tlv { .. }
+                    };
+                    match modulus.ok && modulus.value_start <= modulus.end {
+                        true -> {
+                            cert.key_bits = count_bit_width(bytes, modulus.value_start, modulus.end);
+                        },
+                        false -> {}
+                    };
+                },
+                |slice|::bytes_equal(oid_slice, @ec_oid[..]) -> {
+                    let param: Tlv = match alg_oid.end < alg_seq.end {
+                        true -> read_tagged(bytes, alg_oid.end, alg_seq.end, 0x06),
+                        false -> Tlv { .. }
+                    };
+                    match param.ok && param.value_start <= param.end {
+                        true -> {
+                            let curve: @[u8] = @bytes[param.value_start..param.end];
+                            let p256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+                            let p384: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22];
+                            let p521: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x23];
+                            match {
+                                |slice|::bytes_equal(curve, @p256[..]) -> {
+                                    cert.key_alg = KEY_EC_P256;
+                                    cert.key_bits = 256u32;
+                                },
+                                |slice|::bytes_equal(curve, @p384[..]) -> {
+                                    cert.key_alg = KEY_EC_P384;
+                                    cert.key_bits = 384u32;
+                                },
+                                |slice|::bytes_equal(curve, @p521[..]) -> {
+                                    cert.key_alg = KEY_EC_P521;
+                                    cert.key_bits = 521u32;
+                                },
+                                _ -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                |slice|::bytes_equal(oid_slice, @ed25519_oid[..]) -> {
+                    cert.key_alg = KEY_ED25519;
+                    cert.key_bits = 256u32;
+                },
+                |slice|::bytes_equal(oid_slice, @ed448_oid[..]) -> {
+                    cert.key_alg = KEY_ED448;
+                    cert.key_bits = 448u32;
+                },
+                |slice|::bytes_equal(oid_slice, @x25519_oid[..]) -> {
+                    cert.key_alg = KEY_X25519;
+                    cert.key_bits = 256u32;
+                },
+                _ -> {}
+            };
+        }
+    };
+    valid
+}
+
+machine parse_san_extension(
+    bytes: @[u8],
+    start: u64,
+    end: u64,
+    cert: @mutable X509Cert
+)
+    requires start <= end && end <= bytes.length
+    reaches none
+{
+    let seq: Tlv = read_tagged(bytes, start, end, 0x30);
+    match seq.ok && seq.value_start <= seq.end && seq.end <= end {
+        true -> walk_sans(bytes, seq.value_start, seq.end, cert, MAX_SANS),
+        false -> {}
+    };
+
+    machine walk_sans(
+        bytes: @[u8],
+        pos: u64,
+        end: u64,
+        cert: @mutable X509Cert,
+        budget: u64
+    )
+        requires pos <= end && end <= bytes.length
+        terminates by budget
+    {
+        let at_end: bool8 = pos >= end;
+        let item: Tlv = match !at_end && budget > 0 {
+            true -> read_tlv(bytes, pos, end),
+            false -> Tlv { .. }
+        };
+        let advance: bool8 = item.ok && item.value_start <= item.end && item.end <= end;
+        match advance {
+            true -> {
+                let slot: u64 = cert.san_count;
+                let tag: u8 = item.tag;
+                let kind: u8 = match {
+                    tag == 0x82 -> SAN_DNS,
+                    tag == 0x87 -> SAN_IP,
+                    tag == 0x81 -> SAN_EMAIL,
+                    tag == 0x86 -> SAN_URI,
+                    _ -> 0
+                };
+                let len: u64 = item.end - item.value_start;
+                let ip_ok: bool8 = kind != SAN_IP || len == 4 || len == 16;
+                match kind != 0 && ip_ok && len > 0 && slot < MAX_SANS {
+                    true -> {
+                        cert.sans[slot] = SanEntry {
+                            kind: kind,
+                            span: Span { offset: item.value_start, length: len }
+                        };
+                        cert.san_count = slot + 1;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition {
+            at_end || budget == 0 || !advance -> {},
+            _ -> walk_sans(bytes, item.end, end, cert, budget - 1)
+        }
+    }
+}
+
+machine parse_eku_extension(
+    bytes: @[u8],
+    start: u64,
+    end: u64,
+    cert: @mutable X509Cert
+)
+    requires start <= end && end <= bytes.length
+{
+    let seq: Tlv = read_tagged(bytes, start, end, 0x30);
+    match seq.ok && seq.value_start <= seq.end && seq.end <= end {
+        true -> walk_ekus(bytes, seq.value_start, seq.end, cert, MAX_EKUS),
+        false -> {}
+    };
+
+    machine walk_ekus(
+        bytes: @[u8],
+        pos: u64,
+        end: u64,
+        cert: @mutable X509Cert,
+        budget: u64
+    )
+        requires pos <= end && end <= bytes.length
+        terminates by budget
+    {
+        let at_end: bool8 = pos >= end;
+        let item: Tlv = match !at_end && budget > 0 {
+            true -> read_tagged(bytes, pos, end, 0x06),
+            false -> Tlv { .. }
+        };
+        let advance: bool8 = item.ok && item.value_start <= item.end && item.end <= end;
+        match advance {
+            true -> {
+                let oid: @[u8] = @bytes[item.value_start..item.end];
+                let srv: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+                let cli: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+                let code: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03];
+                let email: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04];
+                match {
+                    |slice|::bytes_equal(oid, @srv[..]) -> {
+                        cert.eku_server_auth = true;
+                    },
+                    |slice|::bytes_equal(oid, @cli[..]) -> {
+                        cert.eku_client_auth = true;
+                    },
+                    |slice|::bytes_equal(oid, @code[..]) -> {
+                        cert.eku_code_signing = true;
+                    },
+                    |slice|::bytes_equal(oid, @email[..]) -> {
+                        cert.eku_email = true;
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        transition {
+            at_end || budget == 0 || !advance -> {},
+            _ -> walk_ekus(bytes, item.end, end, cert, budget - 1)
+        }
+    }
+}
+
+machine parse_extensions(
+    bytes: @[u8],
+    start: u64,
+    end: u64,
+    cert: @mutable X509Cert
+) -> bool8
+    requires start <= end && end <= bytes.length
+    reaches none
+{
+    let seq: Tlv = read_tagged(bytes, start, end, 0x30);
+    transition seq.ok && seq.end == end && seq.value_start <= seq.end {
+        false -> false,
+        true -> walk_exts(bytes, seq.value_start, seq.end, cert, MAX_EXTENSIONS)
+    }
+
+    machine walk_exts(
+        bytes: @[u8],
+        pos: u64,
+        end: u64,
+        cert: @mutable X509Cert,
+        budget: u64
+    ) -> bool8
+        requires pos <= end && end <= bytes.length
+        terminates by budget
+    {
+        let at_end: bool8 = pos >= end;
+        let ext: Tlv = match !at_end && budget > 0 {
+            true -> read_tagged(bytes, pos, end, 0x30),
+            false -> Tlv { .. }
+        };
+        let ok_ext: bool8 = match ext.ok && ext.value_start <= ext.end && ext.end <= end {
+            true -> {
+                cert.extension_count = cert.extension_count +| 1;
+                let oid: Tlv = read_tagged(bytes, ext.value_start, ext.end, 0x06);
+                let next_tlv: Tlv = match oid.ok && oid.end <= ext.end {
+                    true -> read_tlv(bytes, oid.end, ext.end),
+                    false -> Tlv { .. }
+                };
+                // Optional critical BOOLEAN (tag 0x01) precedes OCTET STRING (tag 0x04).
+                let val_tlv: Tlv = match {
+                    next_tlv.ok && next_tlv.tag == 0x04 -> next_tlv,
+                    next_tlv.ok && next_tlv.tag == 0x01 && next_tlv.end <= ext.end -> read_tagged(bytes, next_tlv.end, ext.end, 0x04),
+                    _ -> Tlv { .. }
+                };
+                match oid.ok && val_tlv.ok && val_tlv.end == ext.end && oid.value_start <= oid.end && val_tlv.value_start <= val_tlv.end {
+                    false -> false,
+                    true -> {
+                        let olen: u64 = oid.end - oid.value_start;
+                        let vstart: u64 = val_tlv.value_start;
+                        let vend: u64 = val_tlv.end;
+                        // id-ce (2.5.29.X) = 0x55 0x1d X
+                        match olen == 3 && oid.value_start <= bytes.length && bytes.length - oid.value_start >= 3 && bytes[oid.value_start] == 0x55
+                                && bytes[oid.value_start + 1] == 0x1d {
+                            true -> {
+                                let ext_code: u8 = bytes[oid.value_start + 2];
+                                match {
+                                    // 2.5.29.19 Basic Constraints
+                                    ext_code == 19 -> {
+                                        cert.has_basic_constraints = true;
+                                        let bc_seq: Tlv = read_tagged(bytes, vstart, vend, 0x30);
+                                        match bc_seq.ok && bc_seq.value_start < bc_seq.end {
+                                            true -> {
+                                                let first_item: Tlv = read_tlv(bytes, bc_seq.value_start, bc_seq.end);
+                                                let after_bool: u64 = match first_item.ok && first_item.tag == 0x01 && first_item.value_start < first_item.end {
+                                                    true -> {
+                                                        cert.is_ca = bytes[first_item.value_start] != 0;
+                                                        first_item.end
+                                                    },
+                                                    false -> bc_seq.value_start
+                                                };
+                                                match after_bool < bc_seq.end {
+                                                    true -> {
+                                                        let path_int: Tlv = read_tagged(bytes, after_bool, bc_seq.end, 0x02);
+                                                        match path_int.ok && path_int.value_start < path_int.end && path_int.end - path_int.value_start == 1 {
+                                                            true -> {
+                                                                cert.has_path_len = true;
+                                                                cert.path_len = bytes[path_int.value_start] as u32;
+                                                            },
+                                                            false -> {}
+                                                        };
+                                                    },
+                                                    false -> {}
+                                                };
+                                            },
+                                            false -> {}
+                                        };
+                                    },
+                                    // 2.5.29.15 Key Usage (BIT STRING)
+                                    ext_code == 15 -> {
+                                        let ku: Tlv = read_tagged(bytes, vstart, vend, 0x03);
+                                        match ku.ok && ku.value_start <= ku.end && ku.end <= bytes.length && ku.end - ku.value_start >= 2 {
+                                            true -> {
+                                                cert.has_key_usage = true;
+                                                let b0: u16 = bytes[ku.value_start + 1] as u16;
+                                                let b1: u16 = match ku.end - ku.value_start >= 3 {
+                                                    true -> bytes[ku.value_start + 2] as u16,
+                                                    false -> 0u16
+                                                };
+                                                cert.key_usage_bits = (b0 << 8u16) | b1;
+                                            },
+                                            false -> {}
+                                        };
+                                    },
+                                    // 2.5.29.17 Subject Alternative Name
+                                    ext_code == 17 -> parse_san_extension(bytes, vstart, vend, cert),
+                                    // 2.5.29.37 Extended Key Usage
+                                    ext_code == 37 -> parse_eku_extension(bytes, vstart, vend, cert),
+                                    // 2.5.29.14 Subject Key Identifier
+                                    ext_code == 14 -> {
+                                        cert.has_ski = true;
+                                    },
+                                    // 2.5.29.35 Authority Key Identifier
+                                    ext_code == 35 -> {
+                                        cert.has_aki = true;
+                                    },
+                                    _ -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                        true
+                    }
+                }
+            },
+            false -> false
+        };
+        transition {
+            at_end -> true,
+            budget == 0 -> true,
+            !ok_ext -> false,
+            _ -> walk_exts(bytes, ext.end, end, cert, budget - 1)
+        }
+    }
+}
+
+machine reset_cert(
+    cert: @mutable X509Cert
+) {
+    cert.valid = false;
+    cert.version = 0;
+    cert.serial = Span { .. };
+    cert.sig_alg = SIG_UNKNOWN;
+    cert.sig_alg_oid = Span { .. };
+    cert.issuer = NameFields { .. };
+    cert.subject = NameFields { .. };
+    cert.not_before = Span { .. };
+    cert.not_before_generalized = false;
+    cert.not_after = Span { .. };
+    cert.not_after_generalized = false;
+    cert.spki_der = Span { .. };
+    cert.key_alg = KEY_UNKNOWN;
+    cert.key_bits = 0;
+    cert.has_basic_constraints = false;
+    cert.is_ca = false;
+    cert.has_path_len = false;
+    cert.path_len = 0;
+    cert.has_key_usage = false;
+    cert.key_usage_bits = 0;
+    cert.eku_server_auth = false;
+    cert.eku_client_auth = false;
+    cert.eku_code_signing = false;
+    cert.eku_email = false;
+    cert.has_ski = false;
+    cert.has_aki = false;
+    cert.extension_count = 0;
+    cert.san_count = 0;
+}
+
+// Parse a complete DER-encoded X.509 certificate into zero-copy spans and digests.
+public machine parse(
+    bytes: @[u8],
+    cert: @mutable X509Cert
+) -> bool8
+    reaches none
+{
+    reset_cert(cert);
+    let size_ok: bool8 = bytes.length > 0 && bytes.length <= MAX_CERT_BYTES;
+    let outer: Tlv = match size_ok {
+        true -> read_tagged(bytes, 0, bytes.length, 0x30),
+        false -> Tlv { .. }
+    };
+    let tbs: Tlv = match outer.ok && outer.end == bytes.length && outer.value_start <= outer.end {
+        true -> read_tagged(bytes, outer.value_start, outer.end, 0x30),
+        false -> Tlv { .. }
+    };
+    let outer_alg: Tlv = match tbs.ok && tbs.end <= outer.end {
+        true -> read_tagged(bytes, tbs.end, outer.end, 0x30),
+        false -> Tlv { .. }
+    };
+    let outer_sig: Tlv = match outer_alg.ok && outer_alg.end <= outer.end {
+        true -> read_tagged(bytes, outer_alg.end, outer.end, 0x03),
+        false -> Tlv { .. }
+    };
+    let envelope_ok: bool8 = outer.ok && tbs.ok && outer_alg.ok && outer_sig.ok && outer_sig.end == outer.end && outer_sig.value_start < outer_sig.end
+        && bytes[outer_sig.value_start] == 0;
+    let ok: bool8 = match envelope_ok {
+        false -> false,
+        true -> parse_tbs(bytes, tbs.value_start, tbs.end, cert)
+    };
+    match ok {
+        true -> {
+            mutable full_hash: |sha256|::Sha256;
+            |sha256|::digest_slice(@mutable full_hash, bytes);
+            cert.cert_sha256 = full_hash.out32;
+            cert.valid = true;
+        },
+        false -> {
+            cert.valid = false;
+        }
+    };
+    ok
+}
+
+machine parse_tbs(
+    bytes: @[u8],
+    start: u64,
+    limit: u64,
+    cert: @mutable X509Cert
+) -> bool8
+    requires start <= limit && limit <= bytes.length
+    reaches none
+{
+    // Optional explicit [0] version tag (0xA0); absent means v1.
+    let ver_wrap: Tlv = read_tagged(bytes, start, limit, 0xa0);
+    let ver_ok: bool8 = match !ver_wrap.ok {
+        true -> {
+            cert.version = 1;
+            true
+        },
+        false -> {
+            let ver_int: Tlv = read_tagged(bytes, ver_wrap.value_start, ver_wrap.end, 0x02);
+            match ver_int.ok && ver_int.end == ver_wrap.end && ver_int.end -| ver_int.value_start == 1 && ver_int.value_start < bytes.length {
+                true -> {
+                    let raw_v: u8 = bytes[ver_int.value_start];
+                    match raw_v == 1 || raw_v == 2 {
+                        true -> {
+                            cert.version = raw_v + 1;
+                            true
+                        },
+                        false -> false
+                    }
+                },
+                false -> false
+            }
+        }
+    };
+    let after_ver: u64 = match ver_wrap.ok {
+        true -> ver_wrap.end,
+        false -> start
+    };
+    let serial: Tlv = match ver_ok && after_ver <= limit {
+        true -> read_tagged(bytes, after_ver, limit, 0x02),
+        false -> Tlv { .. }
+    };
+    let serial_ok: bool8 = serial.ok && serial.value_start < serial.end && bytes[serial.value_start] < 128;
+    let serial_trim: u64 = match serial_ok && bytes[serial.value_start] == 0 && serial.end - serial.value_start > 1 {
+        true -> serial.value_start + 1,
+        false -> serial.value_start
+    };
+    match serial_ok && serial_trim <= serial.end {
+        true -> {
+            cert.serial = Span { offset: serial_trim, length: serial.end - serial_trim };
+        },
+        false -> {}
+    };
+    let sig_seq: Tlv = match serial_ok && serial.end <= limit {
+        true -> read_tagged(bytes, serial.end, limit, 0x30),
+        false -> Tlv { .. }
+    };
+    let sig_oid: Tlv = match sig_seq.ok && sig_seq.value_start <= sig_seq.end {
+        true -> read_tagged(bytes, sig_seq.value_start, sig_seq.end, 0x06),
+        false -> Tlv { .. }
+    };
+    match sig_oid.ok && sig_oid.value_start <= sig_oid.end {
+        true -> {
+            cert.sig_alg_oid = Span {
+                offset: sig_oid.value_start,
+                length: sig_oid.end - sig_oid.value_start
+            };
+            cert.sig_alg = classify_sig_oid(@bytes[sig_oid.value_start..sig_oid.end]);
+        },
+        false -> {}
+    };
+    let issuer: Tlv = match sig_oid.ok && sig_seq.end <= limit {
+        true -> read_tagged(bytes, sig_seq.end, limit, 0x30),
+        false -> Tlv { .. }
+    };
+    let issuer_ok: bool8 = issuer.ok && issuer.value_start <= issuer.end && parse_name(bytes, issuer.value_start, issuer.end, @mutable cert.issuer);
+    let validity: Tlv = match issuer_ok && issuer.end <= limit {
+        true -> read_tagged(bytes, issuer.end, limit, 0x30),
+        false -> Tlv { .. }
+    };
+    let nb: Tlv = match validity.ok && validity.value_start <= validity.end {
+        true -> parse_time_tlv(bytes, validity.value_start, validity.end),
+        false -> Tlv { .. }
+    };
+    let na: Tlv = match nb.ok && nb.end <= validity.end {
+        true -> parse_time_tlv(bytes, nb.end, validity.end),
+        false -> Tlv { .. }
+    };
+    let valid_times: bool8 = nb.ok && na.ok && na.end == validity.end;
+    match valid_times {
+        true -> {
+            cert.not_before = Span { offset: nb.value_start, length: nb.end - nb.value_start };
+            cert.not_before_generalized = nb.tag == 0x18;
+            cert.not_after = Span { offset: na.value_start, length: na.end - na.value_start };
+            cert.not_after_generalized = na.tag == 0x18;
+        },
+        false -> {}
+    };
+    let subject: Tlv = match valid_times && validity.end <= limit {
+        true -> read_tagged(bytes, validity.end, limit, 0x30),
+        false -> Tlv { .. }
+    };
+    let subject_ok: bool8 = subject.ok && subject.value_start <= subject.end && parse_name(bytes, subject.value_start, subject.end, @mutable cert.subject);
+    let spki: Tlv = match subject_ok && subject.end <= limit {
+        true -> read_tagged(bytes, subject.end, limit, 0x30),
+        false -> Tlv { .. }
+    };
+    let spki_ok: bool8 = spki.ok && spki.header_start <= spki.value_start && spki.value_start <= spki.end && spki.end <= limit && parse_spki(bytes, spki, cert);
+    // Optional issuerUniqueID [1] (0x81), subjectUniqueID [2] (0x82), and extensions [3] (0xA3).
+    let uid1: Tlv = match spki_ok && spki.end < limit {
+        true -> read_tagged(bytes, spki.end, limit, 0x81),
+        false -> Tlv { .. }
+    };
+    let pos1: u64 = match uid1.ok {
+        true -> uid1.end,
+        false -> spki.end
+    };
+    let uid2: Tlv = match spki_ok && pos1 < limit {
+        true -> read_tagged(bytes, pos1, limit, 0x82),
+        false -> Tlv { .. }
+    };
+    let pos2: u64 = match uid2.ok {
+        true -> uid2.end,
+        false -> pos1
+    };
+    let ext_ok: bool8 = match {
+        !spki_ok -> false,
+        pos2 == limit -> true,
+        cert.version != 3 -> false,
+        _ -> {
+            let exts: Tlv = read_tagged(bytes, pos2, limit, 0xa3);
+            exts.ok && exts.end == limit && exts.value_start <= exts.end && parse_extensions(bytes, exts.value_start, exts.end, cert)
+        }
+    };
+    ext_ok
+}

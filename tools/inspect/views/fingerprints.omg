@@ -1,0 +1,852 @@
+// Pure streaming TLS fingerprinting & visible X.509 certificate dissection
+// (`inspect FILE --fingerprints`).
+// Operates port-agnostically across TCP flows in a single bounded pass using
+// OS-paged storage, emitting JA3/JA4 for ClientHello, JA3S/JA4S for ServerHello,
+// and full RFC 5280 X.509 DER fields (Subject, Issuer, SANs, validity, key info,
+// SPKI SHA-256, cert SHA-256) for visible TLS 1.2 Certificate chains.
+use command/diagnostic.omg;
+use input.omg;
+use output.omg as out;
+use views/x509_format.omg;
+use {network_conversations}/observe.omg as flows;
+use {network_packet}/inspect.omg as packet;
+use {network_pcap}/record.omg as rec;
+use {network_tls_records}/certificate.omg;
+use {network_tls_records}/fingerprint.omg as fp;
+use {network_tls_records}/hello.omg;
+use {network_tls_records}/x509.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as files;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/byte_observation.omg as obs;
+use {omega}/language/core/collections/slice.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+const MAX_SCAN_STEPS: u64 = 16777216;
+const MAX_TRACKED_FLOWS: u64 = 64;
+const MAX_DIR_RAW: u64 = 32768;
+const MAX_DIR_HS: u64 = 32768;
+const TCP_PROTOCOL: u8 = 6;
+
+data DirState {
+    raw: [u8; 32768];
+    raw_len: u64;
+    raw_pos: u64;
+    hs: [u8; 32768];
+    hs_len: u64;
+    hs_pos: u64;
+    failed: bool8;
+    ch_done: bool8;
+    sh_done: bool8;
+    cert_done: bool8;
+}
+
+data TrackedFlow {
+    active: bool8;
+    flow_slot: u64;
+    first_packet: u64;
+    dir_a: DirState;
+    dir_b: DirState;
+}
+
+data FingerprintWork {
+    window: |input|::Window;
+    cursor: |input|::Cursor;
+    flows_table: |flows|::Table;
+    tracked: [TrackedFlow; 64];
+    tracked_count: u64;
+    ja3: |fp|::Ja3Result;
+    ja4: |fp|::Ja4Result;
+    cert: |x509|::X509Cert;
+    line: |out|::Line;
+    total_packets: u64;
+    client_fingerprints: u64;
+    server_fingerprints: u64;
+    certificates: u64;
+}
+
+data ScanStep [copy] {
+    action: u8; // 0=stop, 1=next, 2=refill
+    code: i32;
+    next_number: u64;
+    position: u64;
+}
+
+public machine run(
+    path: @[u8]
+) -> i32
+    blocks?
+    reaches |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let code: i32 = match !|obs|::no_nul(path) {
+        true -> |diagnostic|::fail("inspect: invalid capture path", 3),
+        false -> blocks? allocate_and_scan(path as + |paths|::Path)
+    };
+    code
+
+    machine allocate_and_scan(
+        capture_path: @[u8] in |paths|::Path
+    ) -> i32
+        blocks?
+        reaches |vm|::OsPageMemory + |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        let out_code: i32 = match |pages|::allocate_zeroed::<FingerprintWork>(1) {
+            |pages|::ZeroedAllocation::Failed -> |diagnostic|::fail("inspect: unable to allocate fingerprint workspace", 4),
+            |pages|::ZeroedAllocation::Ready { storage as work_storage } -> {
+                mutable work_pages: |pages|::PageBuffer<FingerprintWork> = move work_storage;
+                let slots: @mutable [FingerprintWork] = |pages|::as_mut_slice::<FingerprintWork>(@mutable work_pages);
+                let run_code: i32 = match slots.length == 1 {
+                    true -> blocks? open_and_scan(@mutable slots[0], capture_path),
+                    false -> |diagnostic|::fail("inspect: fingerprint allocation mismatch", 4)
+                };
+                |pages|::release_plain::<FingerprintWork>(move work_pages);
+                run_code
+            }
+        };
+        out_code
+    }
+}
+
+machine open_and_scan(
+    work: @mutable FingerprintWork,
+    capture_path: @[u8] in |paths|::Path
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |io|::StandardError + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let result: i32 = match blocks? |fs|::Filesystem::open(capture_path) {
+        |fs|::OpenResult::Ok { file } -> {
+            let scan_code: i32 = blocks? scan(work, file, 0, MAX_SCAN_STEPS);
+            let final_code: i32 = match scan_code {
+                0 -> {
+                    emit_summary(work);
+                    0
+                },
+                3 -> |diagnostic|::fail("inspect: unable to read capture file", 3),
+                4 -> |diagnostic|::fail("inspect: capture exceeded fingerprint scan limit", 4),
+                _ -> |diagnostic|::fail("inspect: malformed capture file", 5)
+            };
+            let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+            match {
+                final_code != 0 -> final_code,
+                !(closed in |fs|::UnitResult::Ok) -> |diagnostic|::fail("inspect: failed to close capture file", 3),
+                _ -> 0
+            }
+        },
+        _ -> |diagnostic|::fail("inspect: unable to open capture file", 3)
+    };
+    result
+}
+
+machine scan(
+    work: @mutable FingerprintWork,
+    file: |fs|::File,
+    packet_number: u64,
+    budget: u64
+) -> i32
+    blocks?
+    reaches |io|::StandardOutput + |files|::FilesystemContentRead
+    terminates by budget
+{
+    let base: u64 = work.window.base;
+    let used: u64 = work.window.used;
+    let record: |rec|::Record = match used <= |input|::CAPACITY {
+        true -> |input|::read(@mutable work.cursor, @work.window.bytes[..used], base),
+        false -> |rec|::Record { status: |rec|::Status::Invalid, .. }
+    };
+    let pos_after: u64 = |input|::position(@work.cursor);
+    let step: ScanStep = match budget == 0 {
+        true -> ScanStep { action: 0, code: 4, .. },
+        false ->
+            match record.status {
+                |rec|::Status::Packet -> {
+                    let next_number: u64 = packet_number +| 1;
+                    let start: u64 = record.offset -| base;
+                    let stop: u64 = start +| record.captured;
+                    let ok: bool8 = match {
+                        record.offset < base || stop < start || stop > used || stop > |input|::CAPACITY -> false,
+                        _ -> {
+                            process_packet(work, next_number, record, start, stop);
+                            true
+                        }
+                    };
+                    match ok {
+                        true -> ScanStep { action: 1, next_number: next_number, .. },
+                        false -> ScanStep { action: 0, code: 5, .. }
+                    }
+                },
+                |rec|::Status::Metadata -> ScanStep { action: 1, next_number: packet_number, .. },
+                |rec|::Status::End ->
+                    match work.window.eof {
+                        true -> ScanStep { action: 0, code: 0, .. },
+                        false -> ScanStep {
+                                action: 2,
+                                next_number: packet_number,
+                                position: pos_after,
+                                ..
+                            }
+                    },
+                |rec|::Status::Truncated ->
+                    match work.window.eof {
+                        true -> ScanStep { action: 0, code: 5, .. },
+                        false -> ScanStep {
+                                action: 2,
+                                next_number: packet_number,
+                                position: pos_after,
+                                ..
+                            }
+                    },
+                |rec|::Status::Limit -> ScanStep { action: 0, code: 4, .. },
+                _ -> ScanStep { action: 0, code: 5, .. }
+            }
+    };
+    transition {
+        budget == 0 -> 4,
+        step.action == 1 -> blocks? scan(work, file, step.next_number, budget - 1),
+        step.action == 2 -> blocks? refill_and_scan(work, file, step.next_number, step.position, budget - 1),
+        _ -> step.code
+    }
+
+    machine refill_and_scan(
+        work: @mutable FingerprintWork,
+        file: |fs|::File,
+        packet_number: u64,
+        position: u64,
+        budget: u64
+    ) -> i32
+        blocks?
+        reaches |io|::StandardOutput + |files|::FilesystemContentRead
+        terminates by budget
+    {
+        let status: i32 = blocks? |input|::refill(@mutable work.window, file, position);
+        transition {
+            budget == 0 -> 4,
+            status == 0 -> blocks? scan(work, file, packet_number, budget - 1),
+            _ -> status
+        }
+    }
+}
+
+machine find_or_alloc_flow(
+    work: @mutable FingerprintWork,
+    flow_slot: u64,
+    first_packet: u64
+) -> u64
+    ensures result <= MAX_TRACKED_FLOWS
+{
+    let found: u64 = search(work, flow_slot, 0);
+    transition {
+        found < MAX_TRACKED_FLOWS -> found,
+        work.tracked_count >= MAX_TRACKED_FLOWS -> MAX_TRACKED_FLOWS,
+        _ -> alloc_new(work, flow_slot, first_packet, work.tracked_count)
+    }
+
+    machine search(
+        work: @FingerprintWork,
+        flow_slot: u64,
+        idx: u64
+    ) -> u64
+        ensures result <= MAX_TRACKED_FLOWS
+        terminates by MAX_TRACKED_FLOWS -| idx
+    {
+        transition {
+            idx >= MAX_TRACKED_FLOWS || idx >= work.tracked_count -> MAX_TRACKED_FLOWS,
+            work.tracked[idx].active && work.tracked[idx].flow_slot == flow_slot -> idx,
+            _ -> search(work, flow_slot, idx + 1)
+        }
+    }
+
+    machine alloc_new(
+        work: @mutable FingerprintWork,
+        flow_slot: u64,
+        first_packet: u64,
+        slot: u64
+    ) -> u64
+        requires slot < MAX_TRACKED_FLOWS
+        ensures result <= MAX_TRACKED_FLOWS
+    {
+        work.tracked[slot].active = true;
+        work.tracked[slot].flow_slot = flow_slot;
+        work.tracked[slot].first_packet = first_packet;
+        work.tracked_count = slot + 1;
+        slot
+    }
+}
+
+machine process_packet(
+    work: @mutable FingerprintWork,
+    packet_number: u64,
+    record: |rec|::Record,
+    frame_start: u64,
+    frame_stop: u64
+)
+    requires frame_start <= frame_stop && frame_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    work.total_packets = work.total_packets +| 1;
+    let report: |packet|::Report = |packet|::inspect(@work.window.bytes[frame_start..frame_stop], record.link_type, record.original);
+    let scope: |flows|::Scope = |flows|::Scope { section: record.section, interface_id: record.interface_id };
+    let item: |flows|::Observation = |flows|::observe(@mutable work.flows_table, scope, packet_number, @report);
+    let tr: |packet|::Transport = report.transport;
+    let frame_len: u64 = frame_stop - frame_start;
+    let tr_end: u64 = tr.offset +| tr.captured;
+    let pay_rel_start: u64 = tr.offset +| tr.header;
+    let has_pay: bool8 = tr.protocol == TCP_PROTOCOL && item.slot > 0 && tr.captured >= tr.header && tr_end <= frame_len && pay_rel_start < tr_end;
+    match has_pay {
+        false -> {},
+        true -> {
+            let pay_start: u64 = frame_start +| pay_rel_start;
+            let pay_stop: u64 = frame_start +| tr_end;
+            let valid_pay: bool8 = pay_start < pay_stop && pay_stop <= |input|::CAPACITY;
+            match valid_pay {
+                false -> {},
+                true -> {
+                    let first_pkt: u64 = match item.first > 0 {
+                        true -> item.first,
+                        false -> packet_number
+                    };
+                    let tslot: u64 = find_or_alloc_flow(work, item.slot, first_pkt);
+                    match tslot < MAX_TRACKED_FLOWS {
+                        true -> feed_flow_dir(work, tslot, item.reverse, packet_number, tr.source.port, tr.destination.port, pay_start, pay_stop),
+                        false -> {}
+                    };
+                }
+            };
+        }
+    };
+}
+
+machine feed_flow_dir(
+    work: @mutable FingerprintWork,
+    tslot: u64,
+    reverse: bool8,
+    packet_number: u64,
+    src_port: u16,
+    dst_port: u16,
+    pay_start: u64,
+    pay_stop: u64
+)
+    requires tslot < MAX_TRACKED_FLOWS && pay_start <= pay_stop && pay_stop <= |input|::CAPACITY
+    reaches |io|::StandardOutput
+{
+    let first_pkt: u64 = work.tracked[tslot].first_packet;
+    let pay_len: u64 = pay_stop - pay_start;
+    match reverse {
+        false -> {
+            append_raw(@mutable work.tracked[tslot].dir_a, @work.window.bytes[pay_start..pay_stop], pay_len);
+            drain_records(@mutable work.tracked[tslot].dir_a, 32);
+            scan_handshakes(work, tslot, false, first_pkt, packet_number, src_port, dst_port, 16);
+        },
+        true -> {
+            append_raw(@mutable work.tracked[tslot].dir_b, @work.window.bytes[pay_start..pay_stop], pay_len);
+            drain_records(@mutable work.tracked[tslot].dir_b, 32);
+            scan_handshakes(work, tslot, true, first_pkt, packet_number, src_port, dst_port, 16);
+        }
+    };
+}
+
+machine append_raw(
+    dir: @mutable DirState,
+    payload: @[u8],
+    pay_len: u64
+)
+    requires pay_len <= payload.length
+{
+    let done: bool8 = dir.failed || (dir.ch_done && dir.sh_done && dir.cert_done);
+    match done || dir.raw_len >= MAX_DIR_RAW {
+        true -> {},
+        false -> {
+            let room: u64 = MAX_DIR_RAW - dir.raw_len;
+            let take: u64 = match pay_len <= room {
+                true -> pay_len,
+                false -> room
+            };
+            let copied: bool8 = |slice|::copy_bytes_range(payload, @mutable dir.raw[..], 0, dir.raw_len, take);
+            match copied {
+                true -> {
+                    dir.raw_len = dir.raw_len +| take;
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+// Extract TLS Handshake (type 22) record fragments from raw TCP stream bytes into dir.hs.
+machine drain_records(
+    dir: @mutable DirState,
+    budget: u64
+)
+    terminates by budget
+{
+    let avail: u64 = match dir.raw_pos <= dir.raw_len && dir.raw_len <= MAX_DIR_RAW {
+        true -> dir.raw_len - dir.raw_pos,
+        false -> 0
+    };
+    let can_read: bool8 = !dir.failed && budget > 0 && avail >= 5;
+    transition !can_read {
+        true -> {},
+        false -> step_record(dir, budget)
+    }
+
+    machine step_record(
+        dir: @mutable DirState,
+        budget: u64
+    )
+        requires budget > 0
+        terminates by budget
+    {
+        let pos: u64 = dir.raw_pos;
+        let in_bounds: bool8 = pos <= MAX_DIR_RAW && MAX_DIR_RAW - pos >= 5 && pos <= dir.raw_len && dir.raw_len <= MAX_DIR_RAW && dir.raw_len - pos >= 5;
+        transition !in_bounds {
+            true -> {},
+            false -> parse_record(dir, pos, budget)
+        }
+    }
+
+    machine parse_record(
+        dir: @mutable DirState,
+        pos: u64,
+        budget: u64
+    )
+        requires budget > 0 && pos <= MAX_DIR_RAW && MAX_DIR_RAW - pos >= 5 && pos <= dir.raw_len && dir.raw_len <= MAX_DIR_RAW && dir.raw_len - pos >= 5
+        terminates by budget
+    {
+        let ctype: u8 = dir.raw[pos];
+        let v_hi: u8 = dir.raw[pos + 1];
+        let v_lo: u8 = dir.raw[pos + 2];
+        let rlen: u64 = ((dir.raw[pos + 3] as u64) * 256) + (dir.raw[pos + 4] as u64);
+        let valid_hdr: bool8 = (ctype == 20u8 || ctype == 21u8 || ctype == 22u8 || ctype == 23u8) && v_hi == 3u8 && v_lo <= 4u8 && rlen <= 18432;
+        let total: u64 = 5 +| rlen;
+        let have_all: bool8 = total <= dir.raw_len - pos;
+        let status: u8 = match {
+            !valid_hdr -> {
+                dir.failed = true;
+                0u8
+            },
+            !have_all -> 0u8,
+            _ -> {
+                match ctype == 22u8 && dir.hs_len <= MAX_DIR_HS {
+                    true -> {
+                        let room: u64 = MAX_DIR_HS - dir.hs_len;
+                        let take: u64 = match rlen <= room {
+                            true -> rlen,
+                            false -> room
+                        };
+                        let ok_copy: bool8 = |slice|::copy_bytes_range(@dir.raw[..], @mutable dir.hs[..], pos + 5, dir.hs_len, take);
+                        match ok_copy {
+                            true -> {
+                                dir.hs_len = dir.hs_len +| take;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                dir.raw_pos = pos +| total;
+                1u8
+            }
+        };
+        transition status == 1u8 {
+            true -> drain_records(dir, budget - 1),
+            false -> {}
+        }
+    }
+}
+
+machine scan_handshakes(
+    work: @mutable FingerprintWork,
+    tslot: u64,
+    reverse: bool8,
+    first_pkt: u64,
+    packet_number: u64,
+    src_port: u16,
+    dst_port: u16,
+    budget: u64
+)
+    requires tslot < MAX_TRACKED_FLOWS
+    reaches |io|::StandardOutput
+    terminates by budget
+{
+    let hs_pos: u64 = match reverse {
+        false -> work.tracked[tslot].dir_a.hs_pos,
+        true -> work.tracked[tslot].dir_b.hs_pos
+    };
+    let hs_len: u64 = match reverse {
+        false -> work.tracked[tslot].dir_a.hs_len,
+        true -> work.tracked[tslot].dir_b.hs_len
+    };
+    let can_read: bool8 = budget > 0 && hs_pos <= hs_len && hs_len <= MAX_DIR_HS && hs_len - hs_pos >= 4;
+    transition !can_read {
+        true -> {},
+        false -> step_handshake(work, tslot, reverse, first_pkt, packet_number, src_port, dst_port, hs_pos, hs_len, budget)
+    }
+
+    machine step_handshake(
+        work: @mutable FingerprintWork,
+        tslot: u64,
+        reverse: bool8,
+        first_pkt: u64,
+        packet_number: u64,
+        src_port: u16,
+        dst_port: u16,
+        hs_pos: u64,
+        hs_len: u64,
+        budget: u64
+    )
+        requires tslot < MAX_TRACKED_FLOWS && budget > 0 && hs_pos <= hs_len && hs_len <= MAX_DIR_HS && hs_len - hs_pos >= 4
+        reaches |io|::StandardOutput
+        terminates by budget
+    {
+        let htype: u8 = match reverse {
+            false -> work.tracked[tslot].dir_a.hs[hs_pos],
+            true -> work.tracked[tslot].dir_b.hs[hs_pos]
+        };
+        let b1: u64 = match reverse {
+            false -> work.tracked[tslot].dir_a.hs[hs_pos + 1] as u64,
+            true -> work.tracked[tslot].dir_b.hs[hs_pos + 1] as u64
+        };
+        let b2: u64 = match reverse {
+            false -> work.tracked[tslot].dir_a.hs[hs_pos + 2] as u64,
+            true -> work.tracked[tslot].dir_b.hs[hs_pos + 2] as u64
+        };
+        let b3: u64 = match reverse {
+            false -> work.tracked[tslot].dir_a.hs[hs_pos + 3] as u64,
+            true -> work.tracked[tslot].dir_b.hs[hs_pos + 3] as u64
+        };
+        let msg_len: u64 = 4 +| (b1 * 65536) +| (b2 * 256) +| b3;
+        let have_msg: bool8 = msg_len <= hs_len - hs_pos;
+        transition !have_msg {
+            true -> {},
+            false -> handle_handshake(work, tslot, reverse, first_pkt, packet_number, src_port, dst_port, hs_pos, msg_len, htype, budget)
+        }
+    }
+
+    machine handle_handshake(
+        work: @mutable FingerprintWork,
+        tslot: u64,
+        reverse: bool8,
+        first_pkt: u64,
+        packet_number: u64,
+        src_port: u16,
+        dst_port: u16,
+        hs_pos: u64,
+        msg_len: u64,
+        htype: u8,
+        budget: u64
+    )
+        requires tslot < MAX_TRACKED_FLOWS && budget > 0 && hs_pos <= MAX_DIR_HS && msg_len <= MAX_DIR_HS - hs_pos
+        reaches |io|::StandardOutput
+        terminates by budget
+    {
+        let msg_end: u64 = hs_pos + msg_len;
+        let already_ch: bool8 = match reverse {
+            false -> work.tracked[tslot].dir_a.ch_done,
+            true -> work.tracked[tslot].dir_b.ch_done
+        };
+        let already_sh: bool8 = match reverse {
+            false -> work.tracked[tslot].dir_a.sh_done,
+            true -> work.tracked[tslot].dir_b.sh_done
+        };
+        let already_cert: bool8 = match reverse {
+            false -> work.tracked[tslot].dir_a.cert_done,
+            true -> work.tracked[tslot].dir_b.cert_done
+        };
+        match {
+            htype == 1u8 && !already_ch -> {
+                let emitted: bool8 = match reverse {
+                    false -> {
+                        work.tracked[tslot].dir_a.ch_done = true;
+                        emit_client_fp(
+                            @mutable work.ja3,
+                            @mutable work.ja4,
+                            @mutable work.line,
+                            @work.tracked[tslot].dir_a.hs[hs_pos..msg_end],
+                            first_pkt,
+                            packet_number,
+                            src_port,
+                            dst_port
+                        )
+                    },
+                    true -> {
+                        work.tracked[tslot].dir_b.ch_done = true;
+                        emit_client_fp(
+                            @mutable work.ja3,
+                            @mutable work.ja4,
+                            @mutable work.line,
+                            @work.tracked[tslot].dir_b.hs[hs_pos..msg_end],
+                            first_pkt,
+                            packet_number,
+                            src_port,
+                            dst_port
+                        )
+                    }
+                };
+                match emitted {
+                    true -> {
+                        work.client_fingerprints = work.client_fingerprints +| 1;
+                    },
+                    false -> {}
+                };
+            },
+            htype == 2u8 && !already_sh -> {
+                let emitted: bool8 = match reverse {
+                    false -> {
+                        work.tracked[tslot].dir_a.sh_done = true;
+                        emit_server_fp(
+                            @mutable work.ja3,
+                            @mutable work.ja4,
+                            @mutable work.line,
+                            @work.tracked[tslot].dir_a.hs[hs_pos..msg_end],
+                            first_pkt,
+                            packet_number,
+                            src_port,
+                            dst_port
+                        )
+                    },
+                    true -> {
+                        work.tracked[tslot].dir_b.sh_done = true;
+                        emit_server_fp(
+                            @mutable work.ja3,
+                            @mutable work.ja4,
+                            @mutable work.line,
+                            @work.tracked[tslot].dir_b.hs[hs_pos..msg_end],
+                            first_pkt,
+                            packet_number,
+                            src_port,
+                            dst_port
+                        )
+                    }
+                };
+                match emitted {
+                    true -> {
+                        work.server_fingerprints = work.server_fingerprints +| 1;
+                    },
+                    false -> {}
+                };
+            },
+            htype == 11u8 && !already_cert -> {
+                let added: u64 = match reverse {
+                    false -> {
+                        work.tracked[tslot].dir_a.cert_done = true;
+                        emit_cert_chain(@mutable work.cert, @mutable work.line, @work.tracked[tslot].dir_a.hs[hs_pos..msg_end], first_pkt, packet_number)
+                    },
+                    true -> {
+                        work.tracked[tslot].dir_b.cert_done = true;
+                        emit_cert_chain(@mutable work.cert, @mutable work.line, @work.tracked[tslot].dir_b.hs[hs_pos..msg_end], first_pkt, packet_number)
+                    }
+                };
+                work.certificates = work.certificates +| added;
+            },
+            _ -> {}
+        };
+        match reverse {
+            false -> {
+                work.tracked[tslot].dir_a.hs_pos = msg_end;
+            },
+            true -> {
+                work.tracked[tslot].dir_b.hs_pos = msg_end;
+            }
+        };
+        scan_handshakes(work, tslot, reverse, first_pkt, packet_number, src_port, dst_port, budget - 1)
+    }
+}
+
+machine emit_client_fp(
+    ja3: @mutable |fp|::Ja3Result,
+    ja4: @mutable |fp|::Ja4Result,
+    line: @mutable |out|::Line,
+    msg: @[u8],
+    first_pkt: u64,
+    packet_number: u64,
+    src_port: u16,
+    dst_port: u16
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let parsed: |hello|::Hello = |hello|::read(msg);
+    let ok3: bool8 = |fp|::ja3_client(msg, ja3);
+    let ok4: bool8 = |fp|::ja4_client(msg, 116u8, ja4);
+    let ok: bool8 = parsed.status == |hello|::OK && ok3 && ok4;
+    match ok {
+        false -> {},
+        true -> {
+            line.size = 0;
+            line.overflow = false;
+            |out|::text(line, "{\"version\":1,\"kind\":\"tls_fingerprint\",\"direction\":\"client\"");
+            |out|::attribute(line, "first", first_pkt);
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "src_port", src_port as u64);
+            |out|::attribute(line, "dst_port", dst_port as u64);
+            match parsed.name_length > 0 && parsed.name_offset <= msg.length && parsed.name_length <= msg.length - parsed.name_offset {
+                true -> {
+                    |out|::text(line, ",\"sni\":\"");
+                    |x509_format|::append_json_escaped(line, @msg[parsed.name_offset..parsed.name_offset + parsed.name_length], 0);
+                    |out|::text(line, "\"");
+                },
+                false -> {}
+            };
+            |out|::text(line, ",\"ja3\":\"");
+            |out|::text(line, @ja3.hex[..]);
+            |out|::text(line, "\"");
+            match ja3.raw_length <= |fp|::MAX_RAW_LEN {
+                true -> {
+                    |out|::text(line, ",\"ja3_raw\":\"");
+                    |out|::text(line, @ja3.raw[..ja3.raw_length]);
+                    |out|::text(line, "\"");
+                },
+                false -> {}
+            };
+            |out|::text(line, ",\"ja4\":\"");
+            |out|::text(line, @ja4.value[..36]);
+            |out|::text(line, "\"}\n");
+            _ = |out|::write_line(line);
+        }
+    };
+    ok
+}
+
+machine emit_server_fp(
+    ja3: @mutable |fp|::Ja3Result,
+    ja4: @mutable |fp|::Ja4Result,
+    line: @mutable |out|::Line,
+    msg: @[u8],
+    first_pkt: u64,
+    packet_number: u64,
+    src_port: u16,
+    dst_port: u16
+) -> bool8
+    reaches |io|::StandardOutput
+{
+    let parsed: |hello|::Hello = |hello|::read(msg);
+    let ok3: bool8 = |fp|::ja3s_server(msg, ja3);
+    let ok4: bool8 = |fp|::ja4s_server(msg, 116u8, ja4);
+    let ok: bool8 = parsed.status == |hello|::OK && !parsed.retry && ok3 && ok4;
+    match ok {
+        false -> {},
+        true -> {
+            line.size = 0;
+            line.overflow = false;
+            |out|::text(line, "{\"version\":1,\"kind\":\"tls_fingerprint\",\"direction\":\"server\"");
+            |out|::attribute(line, "first", first_pkt);
+            |out|::attribute(line, "packet", packet_number);
+            |out|::attribute(line, "src_port", src_port as u64);
+            |out|::attribute(line, "dst_port", dst_port as u64);
+            |out|::attribute(line, "cipher", parsed.selected_cipher as u64);
+            |out|::text(line, ",\"ja3s\":\"");
+            |out|::text(line, @ja3.hex[..]);
+            |out|::text(line, "\"");
+            match ja3.raw_length <= |fp|::MAX_RAW_LEN {
+                true -> {
+                    |out|::text(line, ",\"ja3s_raw\":\"");
+                    |out|::text(line, @ja3.raw[..ja3.raw_length]);
+                    |out|::text(line, "\"");
+                },
+                false -> {}
+            };
+            |out|::text(line, ",\"ja4s\":\"");
+            |out|::text(line, @ja4.value[..25]);
+            |out|::text(line, "\"}\n");
+            _ = |out|::write_line(line);
+        }
+    };
+    ok
+}
+
+machine emit_cert_chain(
+    cert: @mutable |x509|::X509Cert,
+    line: @mutable |out|::Line,
+    msg: @[u8],
+    first_pkt: u64,
+    packet_number: u64
+) -> u64
+    reaches |io|::StandardOutput
+{
+    let chain: |certificate|::Chain = |certificate|::read(msg);
+    let ok_chain: bool8 = chain.status == |certificate|::OK && chain.count <= 16;
+    transition !ok_chain {
+        true -> 0,
+        false -> walk_certs(cert, line, msg, @chain, first_pkt, packet_number, 0, 0)
+    }
+
+    machine walk_certs(
+        cert: @mutable |x509|::X509Cert,
+        line: @mutable |out|::Line,
+        msg: @[u8],
+        chain: @|certificate|::Chain,
+        first_pkt: u64,
+        packet_number: u64,
+        cert_index: u64,
+        emitted: u64
+    ) -> u64
+        reaches |io|::StandardOutput
+        terminates by 16u64 -| cert_index
+    {
+        transition cert_index >= 16 || cert_index >= chain.count {
+            true -> emitted,
+            false -> emit_one_cert(cert, line, msg, chain, first_pkt, packet_number, cert_index, emitted)
+        }
+    }
+
+    machine emit_one_cert(
+        cert: @mutable |x509|::X509Cert,
+        line: @mutable |out|::Line,
+        msg: @[u8],
+        chain: @|certificate|::Chain,
+        first_pkt: u64,
+        packet_number: u64,
+        cert_index: u64,
+        emitted: u64
+    ) -> u64
+        requires cert_index < 16
+        reaches |io|::StandardOutput
+        terminates by 16u64 -| cert_index
+    {
+        let entry: |certificate|::Entry = chain.entries[cert_index];
+        let ok_span: bool8 = entry.offset <= msg.length && entry.length <= msg.length - entry.offset;
+        let next_emitted: u64 = match ok_span {
+            false -> emitted,
+            true -> {
+                let der: @[u8] = @msg[entry.offset..entry.offset + entry.length];
+                let parsed: bool8 = |x509|::parse(der, cert);
+                match parsed {
+                    false -> emitted,
+                    true -> {
+                        line.size = 0;
+                        line.overflow = false;
+                        |out|::text(line, "{\"version\":1,\"kind\":\"x509_certificate\"");
+                        |out|::attribute(line, "first", first_pkt);
+                        |out|::attribute(line, "packet", packet_number);
+                        |out|::attribute(line, "number", cert_index + 1);
+                        |out|::attribute(line, "count", chain.count);
+                        |out|::attribute(line, "length", entry.length);
+                        |out|::attribute(line, "x509_version", cert.version as u64);
+                        |x509_format|::append_fields(line, der, cert);
+                        |out|::text(line, "}\n");
+                        _ = |out|::write_line(line);
+                        emitted +| 1
+                    }
+                }
+            }
+        };
+        walk_certs(cert, line, msg, chain, first_pkt, packet_number, cert_index + 1, next_emitted)
+    }
+}
+
+machine emit_summary(
+    work: @mutable FingerprintWork
+)
+    reaches |io|::StandardOutput
+{
+    work.line.size = 0;
+    work.line.overflow = false;
+    |out|::text(@mutable work.line, "{\"version\":1,\"kind\":\"fingerprint_summary\"");
+    |out|::attribute(@mutable work.line, "packets", work.total_packets);
+    |out|::attribute(@mutable work.line, "client_fingerprints", work.client_fingerprints);
+    |out|::attribute(@mutable work.line, "server_fingerprints", work.server_fingerprints);
+    |out|::attribute(@mutable work.line, "certificates", work.certificates);
+    |out|::text(@mutable work.line, "}\n");
+    _ = |out|::write_line(@work.line);
+}

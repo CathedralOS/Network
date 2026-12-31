@@ -118,4 +118,31 @@ TLS 1.2 key-expansion seed/split helpers, per-record AEAD nonce and AAD
 constructors, RFC 8446 §5.4 inner-plaintext unpadding, and decrypted
 `EncryptedExtensions` ALPN extraction.
 
+## Full X.509 ASN.1 DER certificate dissection
+
+[x509.omg](x509.omg) provides a pure (`reaches none`), formally verified RFC
+5280 ASN.1 DER certificate parser (`x509.parse(der, @mutable cert)`). It
+enforces strict minimal DER length encoding (rejecting indefinite lengths,
+non-minimal long forms, negative serials, unknown versions, and trailing
+bytes), resets caller-provided `X509Cert` storage on entry, and extracts
+zero-copy spans for version, serial, signature algorithm OID/classification,
+Issuer and Subject RDNs (`CN`, `O`, `OU`, `C`, `L`, `ST`), UTCTime and
+GeneralizedTime validity windows, SubjectPublicKeyInfo (`key_alg`, `key_bits`,
+`spki_sha256`), full certificate `cert_sha256`, and v3 extensions (Basic
+Constraints, Key Usage, Extended Key Usage, Subject Alternative Names up to 32
+DNS/IP/Email/URI entries, SKI, and AKI). Observation only: no trust-store or
+signature verification is performed.
+
+## JA3, JA3S, JA4, and JA4S fingerprinting
+
+[fingerprint.omg](fingerprint.omg) (backed by pure RFC 1321 [md5.omg](md5.omg)
+for legacy JA3/JA3S and Omega's pure SHA-256 for JA4/JA4S) computes
+`ja3_client`, `ja3s_server`, `ja4_client`, and `ja4s_server` directly from
+plaintext handshake bytes (`reaches none`). It filters RFC 8701 GREASE values
+across cipher suites, extensions, supported versions, and supported groups,
+sorts JA4 cipher suites and filtered extensions (excluding SNI and ALPN) while
+preserving wire-order signature algorithms and ServerHello extension order,
+and supports `'t'` (TCP/TLS), `'q'` (QUIC), and `'d'` (DTLS) JA4 prefixes.
+
+
 
