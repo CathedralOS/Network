@@ -1,0 +1,253 @@
+// High-BDP userspace TCP + stateless SYN-cookie benchmark (`stack_bench`).
+// Allocates 256 KiB caller-sized TX/RX rings and a 128-slot ScalablePool on OS pages
+// (running comfortably under a 3 MiB stack) and measures:
+//   1. End-to-end 16 MiB transfer over ScalableEndpoint (CUBIC + RFC 7323 WScale +
+//      RFC 3168 ECN + GSO poll_batch + full RFC 1071 TCP checksums + ring drain)
+//   2. 20,000-SYN stateless RFC 4987 SipHash-2-4 SYN-cookie flood on a wildcard listener
+use {network_internet}/address.omg as addr;
+use {network_sockets}/model.omg as sock_model;
+use {network_sockets}/scalable.omg as sp;
+use {network_sockets}/syn_cookie.omg as cookie;
+use {network_tcp_window}/congestion.omg as cc;
+use {network_tcp_window}/connection.omg as base_conn;
+use {network_tcp_window}/scalable.omg as sc;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/console/console.omg;
+use {system}/time/time_host.omg as time;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+const RING_SIZE: u64 = 262144; // 256 KiB caller-sized ring (shift 3)
+const TARGET_BYTES: u64 = 16777216; // 16 MiB stream transfer
+const SYN_FLOOD_COUNT: u64 = 20000;
+
+data BenchWork {
+    client: |sc|::ScalableEndpoint;
+    server: |sc|::ScalableEndpoint;
+    c_tx: [u8; 262144];
+    c_rx: [u8; 262144];
+    c_rxp: [bool8; 262144];
+    s_tx: [u8; 262144];
+    s_rx: [u8; 262144];
+    s_rxp: [bool8; 262144];
+    chunk: [u8; 16384];
+    drain: [u8; 32768];
+    batch: |sc|::SegmentBatch;
+    accounts: [|sock_model|::Account; 16];
+    slots: [|sp|::ScalableSlot; 128];
+}
+
+public machine main()
+    reaches |io|::StandardOutput + |proc|::ProcessExit + |time|::TimeHost + |vm|::OsPageMemory
+{
+    let code: i32 = match |pages|::allocate_zeroed::<BenchWork>(1) {
+        |pages|::ZeroedAllocation::Failed -> 2,
+        |pages|::ZeroedAllocation::Ready { storage as work_storage } -> {
+            mutable work_pages: |pages|::PageBuffer<BenchWork> = move work_storage;
+            let slots: @mutable [BenchWork] = |pages|::as_mut_slice::<BenchWork>(@mutable work_pages);
+            let exit_code: i32 = match slots.length == 1 {
+                true -> run_bench(@mutable slots[0]),
+                false -> 2
+            };
+            |pages|::release_plain::<BenchWork>(move work_pages);
+            exit_code
+        }
+    };
+    |proc|::ProcessExit::exit_process(code)
+}
+
+machine run_bench(
+    w: @mutable BenchWork
+) -> i32
+    reaches |io|::StandardOutput + |time|::TimeHost
+{
+    let client_ip: |addr|::IP = |addr|::ipv4(0x0a000001u32);
+    let server_ip: |addr|::IP = |addr|::ipv4(0x0a000002u32);
+    let c_path: |base_conn|::Path = |base_conn|::Path {
+        local: client_ip,
+        remote: server_ip,
+        local_port: 44000,
+        remote_port: 8443
+    };
+    let s_path: |base_conn|::Path = |base_conn|::Path {
+        local: server_ip,
+        remote: client_ip,
+        local_port: 8443,
+        remote_port: 44000
+    };
+    let ok_open: bool8 = |sc|::open(@mutable w.client, c_path, 1000u32, false, RING_SIZE, RING_SIZE, 1500, |cc|::ALGO_CUBIC, true, true, true)
+        && |sc|::open(@mutable w.server, s_path, 5000u32, true, RING_SIZE, RING_SIZE, 1500, |cc|::ALGO_CUBIC, true, true, true);
+    // 3-way handshake
+    let syn: |sc|::SegmentOut = |sc|::poll_one(@mutable w.client, @w.c_tx[..], 10);
+    _ = |sc|::input_with_ecn(@mutable w.server, @mutable w.s_rx[..], @mutable w.s_rxp[..], @syn.bytes[0..syn.size], false, 15);
+    let synack: |sc|::SegmentOut = |sc|::poll_one(@mutable w.server, @w.s_tx[..], 15);
+    _ = |sc|::input_with_ecn(@mutable w.client, @mutable w.c_rx[..], @mutable w.c_rxp[..], @synack.bytes[0..synack.size], false, 20);
+    let ack3: |sc|::SegmentOut = |sc|::poll_one(@mutable w.client, @w.c_tx[..], 20);
+    _ = |sc|::input_with_ecn(@mutable w.server, @mutable w.s_rx[..], @mutable w.s_rxp[..], @ack3.bytes[0..ack3.size], false, 25);
+
+    let rate: u64 = |time|::TimeHost::monotonic_ticks_per_second();
+    let t0: u64 = |time|::TimeHost::monotonic_ticks();
+    let transferred: u64 = pump_stream(w, 0, 0, 100, 50000);
+    let t1: u64 = |time|::TimeHost::monotonic_ticks();
+
+    // Benchmark 2: Stateless RFC 4987 SYN-cookie flood (20,000 SYNs with 0 slots allocated!)
+    mutable pool: |sp|::PoolState = |sp|::init_pool(|cookie|::Secret { k0: 0x0123456789abcdefu64, k1: 0xfedcba9876543210u64 });
+    _ = |sp|::grant(@mutable pool, @mutable w.accounts[..], 1, |sock_model|::Policy { scope: 1, sockets: 64, send_bytes: 1048576, expires: 10000000 }, 1000);
+    let any_v4: |addr|::IP = |addr|::ipv4(0u32);
+    _ = |sp|::listen(@mutable pool, @mutable w.accounts[..], @mutable w.slots[..], 1, 1, any_v4, any_v4, 443, true, 1, true, 10000000, 1000);
+    // Fill the 1 half-open slot so all 20,000 flood SYNs exercise the stateless SipHash-2-4 SYN cookie path!
+    _ = |sp|::admit_syn(@mutable pool, @mutable w.accounts[..], @mutable w.slots[..], 1, server_ip, client_ip, 443, 39999, 1, 1460, 10, 1000);
+    let t2: u64 = |time|::TimeHost::monotonic_ticks();
+    let issued: u64 = run_syn_flood(@mutable pool, @mutable w.accounts[..], @mutable w.slots[..], server_ip, 0, SYN_FLOOD_COUNT, 2000, 0);
+    let t3: u64 = |time|::TimeHost::monotonic_ticks();
+
+    let ok: bool8 = ok_open && transferred == TARGET_BYTES && issued == SYN_FLOOD_COUNT && pool.active_slots == 2 && rate > 0;
+    let exit_code: i32 = match ok {
+        true -> {
+            |console|::Console::write("ticks_per_second ");
+            print_u64(rate);
+            |console|::Console::write("tcp_bytes ");
+            print_u64(transferred);
+            |console|::Console::write("tcp_ticks ");
+            print_u64(t1 -| t0);
+            |console|::Console::write("final_cwnd ");
+            print_u64(w.client.tx.cc.cwnd as u64);
+            |console|::Console::write("syn_cookies_issued ");
+            print_u64(issued);
+            |console|::Console::write("syn_flood_ticks ");
+            print_u64(t3 -| t2);
+            0
+        },
+        false -> 1
+    };
+    exit_code
+}
+
+machine pump_stream(
+    w: @mutable BenchWork,
+    sent_total: u64,
+    recv_total: u64,
+    now_ms: u64,
+    budget: u64
+) -> u64
+    terminates by budget
+{
+    let rem_send: u64 = TARGET_BYTES -| sent_total;
+    let to_write: u64 = match rem_send > 16384 {
+        true -> 16384,
+        false -> rem_send
+    };
+    let wrote: u64 = match to_write > 0 {
+        true -> |sc|::write(@mutable w.client, @mutable w.c_tx[..], @w.chunk[0..to_write]),
+        false -> 0
+    };
+    let next_sent: u64 = sent_total +| wrote;
+    w.batch = |sc|::poll_batch(@mutable w.client, @w.c_tx[..], now_ms, 16);
+    deliver_all(w, 0, w.batch.count, now_ms +| 1);
+    let ack: |sc|::SegmentOut = |sc|::poll_one(@mutable w.server, @w.s_tx[..], now_ms +| 1);
+    match ack.size > 0 {
+        true -> {
+            _ = |sc|::input_with_ecn(@mutable w.client, @mutable w.c_rx[..], @mutable w.c_rxp[..], @ack.bytes[0..ack.size], false, now_ms +| 2);
+        },
+        false -> {}
+    };
+    let drained: u64 = |sc|::read(@mutable w.server, @w.s_rx[..], @mutable w.s_rxp[..], @mutable w.drain[..]);
+    let next_recv: u64 = recv_total +| drained;
+    transition {
+        next_recv >= TARGET_BYTES || budget == 0 -> next_recv,
+        _ -> pump_stream(w, next_sent, next_recv, now_ms +| 5, budget - 1)
+    }
+
+    machine deliver_all(
+        w: @mutable BenchWork,
+        idx: u64,
+        count: u64,
+        t_ms: u64
+    )
+        requires idx <= count && count <= |sc|::MAX_BATCH_SEGMENTS
+        terminates by count - idx
+    {
+        match idx < count {
+            true -> {
+                let sz: u64 = w.batch.segments[idx].size;
+                match sz > 0 && sz <= |sc|::MAX_SEGMENT_BYTES {
+                    true -> {
+                        _ = |sc|::input_with_ecn(@mutable w.server, @mutable w.s_rx[..], @mutable w.s_rxp[..], @w.batch.segments[idx].bytes[0..sz], false, t_ms);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition idx >= count {
+            true -> {},
+            false -> deliver_all(w, idx + 1, count, t_ms)
+        }
+    }
+}
+
+machine run_syn_flood(
+    pool: @mutable |sp|::PoolState,
+    accounts: @mutable [|sock_model|::Account],
+    slots: @mutable [|sp|::ScalableSlot],
+    srv_ip: |addr|::IP,
+    idx: u64,
+    total: u64,
+    now_ms: u64,
+    ok_count: u64
+) -> u64
+    requires idx <= total
+    terminates by total - idx
+{
+    let next_ok: u64 = match idx < total {
+        true -> {
+            let spoof: |addr|::IP = |addr|::ipv4(0xc6330001u32 +% ((idx & 0xffff) as u32));
+            let sport: u16 = (10000 + (idx & 0x7fff)) as u16;
+            let dec: |sp|::SynDecision = |sp|::admit_syn(pool, accounts, slots, 1, srv_ip, spoof, 443, sport, (idx & 0xffffffff) as u32, 1460, 0, now_ms);
+            match dec.outcome == |sp|::ADMIT_SYN_COOKIE {
+                true -> ok_count +| 1,
+                false -> ok_count
+            }
+        },
+        false -> ok_count
+    };
+    transition idx >= total {
+        true -> next_ok,
+        false -> run_syn_flood(pool, accounts, slots, srv_ip, idx + 1, total, now_ms, next_ok)
+    }
+}
+
+machine print_u64(
+    value: u64
+)
+    reaches |io|::StandardOutput
+{
+    mutable digits: [u8; 20];
+    let start: u64 = encode_dec(@mutable digits, value, 20);
+    match start <= 20 {
+        true -> |console|::Console::write_line(@digits[start..]),
+        false -> {}
+    };
+
+    machine encode_dec(
+        digits: @mutable [u8; 20],
+        value: u64,
+        end: u64
+    ) -> u64
+        requires end <= 20
+        terminates by end
+    {
+        let pos: u64 = match end == 0 {
+            true -> 0,
+            false -> {
+                digits[end - 1] = (48 + value % 10) as u8;
+                match value < 10 {
+                    true -> end - 1,
+                    false -> encode_dec(digits, value / 10, end - 1)
+                }
+            }
+        };
+        pos
+    }
+}

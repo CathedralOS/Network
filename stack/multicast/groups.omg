@@ -1,0 +1,476 @@
+// Pure, formally verified IGMPv2/v3 & MLDv1/v2 host group membership state machine (`reaches none`).
+// Operates over caller-sized group slices (`@mutable [GroupEntry]`), implementing:
+//   - NonMember -> DelayingMember <-> IdleMember per RFC 2236 / RFC 2710
+//   - Unsolicited Join Report + last-reporter Leave / MLD Done
+//   - General Query & Group-Specific Query report scheduling with deterministic caller jitter
+//   - Peer-Report suppression (transitions DelayingMember -> IdleMember without duplicate report)
+use wire.omg as w;
+use {network_internet}/address.omg as ip;
+
+public const STATE_FREE: u8 = 0;
+public const STATE_DELAYING: u8 = 1;
+public const STATE_IDLE: u8 = 2;
+
+public const ACT_NONE: u8 = 0;
+public const ACT_IGMP_REPORT: u8 = 1;
+public const ACT_IGMP_LEAVE: u8 = 2;
+public const ACT_MLD_REPORT: u8 = 3;
+public const ACT_MLD_DONE: u8 = 4;
+
+public data GroupEntry [copy] {
+    # 1 state: u8;
+    # 2 version: u8; // 4 = IPv4 IGMP, 6 = IPv6 MLD
+    # 3 group_v4: u32;
+    # 4 group_v6: |ip|::IP;
+    # 5 last_reporter: bool8;
+    # 6 report_deadline: u64;
+    # 7 ref_count: u64;
+}
+
+public data HostState [copy] {
+    # 1 now: u64;
+    # 2 active_groups: u64;
+    # 3 reports_sent: u64;
+    # 4 reports_suppressed: u64;
+    # 5 leaves_sent: u64;
+}
+
+public data Action [copy] {
+    # 1 kind: u8; // ACT_NONE, ACT_IGMP_REPORT, ACT_IGMP_LEAVE, ACT_MLD_REPORT, ACT_MLD_DONE
+    # 2 group_v4: u32;
+    # 3 group_v6: |ip|::IP;
+}
+
+machine ip6_eq(
+    a: |ip|::IP,
+    b: |ip|::IP
+) -> bool8
+    reaches none
+{
+    a.version == 6 && b.version == 6 && a.octets[0] == b.octets[0] && a.octets[1] == b.octets[1] && a.octets[2] == b.octets[2] && a.octets[3] == b.octets[3]
+        && a.octets[4] == b.octets[4] && a.octets[5] == b.octets[5] && a.octets[6] == b.octets[6] && a.octets[7] == b.octets[7] && a.octets[8] == b.octets[8]
+        && a.octets[9] == b.octets[9] && a.octets[10] == b.octets[10] && a.octets[11] == b.octets[11] && a.octets[12] == b.octets[12] && a.octets[13] == b.octets[13]
+        && a.octets[14] == b.octets[14] && a.octets[15] == b.octets[15]
+}
+
+machine find_v4(
+    groups: @[GroupEntry],
+    group: u32,
+    idx: u64
+) -> u64
+    requires idx <= groups.length
+    ensures result <= groups.length
+    terminates by groups.length - idx
+    reaches none
+{
+    transition {
+        idx == groups.length -> groups.length,
+        groups[idx].state != STATE_FREE && groups[idx].version == 4 && groups[idx].group_v4 == group -> idx,
+        _ -> find_v4(groups, group, idx + 1)
+    }
+}
+
+machine find_v6(
+    groups: @[GroupEntry],
+    group: |ip|::IP,
+    idx: u64
+) -> u64
+    requires idx <= groups.length
+    ensures result <= groups.length
+    terminates by groups.length - idx
+    reaches none
+{
+    let hit: bool8 = idx < groups.length && groups[idx].state != STATE_FREE && groups[idx].version == 6 && ip6_eq(groups[idx].group_v6, group);
+    transition {
+        hit -> idx,
+        idx == groups.length -> groups.length,
+        _ -> find_v6(groups, group, idx + 1)
+    }
+}
+
+machine find_free(
+    groups: @[GroupEntry],
+    idx: u64
+) -> u64
+    requires idx <= groups.length
+    ensures result <= groups.length
+    terminates by groups.length - idx
+    reaches none
+{
+    transition {
+        idx == groups.length -> groups.length,
+        groups[idx].state == STATE_FREE -> idx,
+        _ -> find_free(groups, idx + 1)
+    }
+}
+
+// Join an IPv4 multicast group (224.0.0.0/4). Schedules immediate unsolicited IGMP Report
+// on first join and increments ref_count on repeated joins.
+public machine join_ipv4(
+    host: @mutable HostState,
+    groups: @mutable [GroupEntry],
+    group: u32,
+    unsolicited_delay_ms: u64,
+    now_ms: u64
+) -> Action
+    reaches none
+{
+    let ok_addr: bool8 = |w|::is_ipv4_multicast(group) && now_ms >= host.now;
+    let existing: u64 = find_v4(groups, group, 0);
+    let free_i: u64 = find_free(groups, 0);
+    let act: Action = match {
+        !ok_addr -> Action { kind: ACT_NONE, .. },
+        existing < groups.length -> {
+            host.now = now_ms;
+            groups[existing].ref_count = groups[existing].ref_count +| 1;
+            Action { kind: ACT_NONE, .. }
+        },
+        free_i >= groups.length -> Action { kind: ACT_NONE, .. },
+        _ -> {
+            host.now = now_ms;
+            groups[free_i] = GroupEntry {
+                state: STATE_DELAYING,
+                version: 4,
+                group_v4: group,
+                last_reporter: true,
+                report_deadline: now_ms +| unsolicited_delay_ms,
+                ref_count: 1,
+                ..
+            };
+            host.active_groups = host.active_groups +| 1;
+            host.reports_sent = host.reports_sent +| 1;
+            Action { kind: ACT_IGMP_REPORT, group_v4: group, .. }
+        }
+    };
+    act
+}
+
+// Leave an IPv4 multicast group. Emits IGMPv2 Leave when last reference drops and host was last reporter.
+public machine leave_ipv4(
+    host: @mutable HostState,
+    groups: @mutable [GroupEntry],
+    group: u32,
+    now_ms: u64
+) -> Action
+    reaches none
+{
+    let idx: u64 = find_v4(groups, group, 0);
+    let act: Action = match idx < groups.length && now_ms >= host.now {
+        true -> {
+            host.now = now_ms;
+            match groups[idx].ref_count > 1 {
+                true -> {
+                    groups[idx].ref_count = groups[idx].ref_count - 1;
+                    Action { kind: ACT_NONE, .. }
+                },
+                false -> {
+                    let was_last: bool8 = groups[idx].last_reporter;
+                    groups[idx] = GroupEntry { .. };
+                    host.active_groups = host.active_groups -| 1;
+                    match was_last {
+                        true -> {
+                            host.leaves_sent = host.leaves_sent +| 1;
+                            Action { kind: ACT_IGMP_LEAVE, group_v4: group, .. }
+                        },
+                        false -> Action { kind: ACT_NONE, .. }
+                    }
+                }
+            }
+        },
+        false -> Action { kind: ACT_NONE, .. }
+    };
+    act
+}
+
+// Join an IPv6 multicast group (ff00::/8). Emits immediate unsolicited MLD Report on first join.
+public machine join_ipv6(
+    host: @mutable HostState,
+    groups: @mutable [GroupEntry],
+    group: |ip|::IP,
+    unsolicited_delay_ms: u64,
+    now_ms: u64
+) -> Action
+    reaches none
+{
+    let ok_addr: bool8 = |w|::is_ipv6_multicast(group) && now_ms >= host.now;
+    let existing: u64 = find_v6(groups, group, 0);
+    let free_i: u64 = find_free(groups, 0);
+    let act: Action = match {
+        !ok_addr -> Action { kind: ACT_NONE, .. },
+        existing < groups.length -> {
+            host.now = now_ms;
+            groups[existing].ref_count = groups[existing].ref_count +| 1;
+            Action { kind: ACT_NONE, .. }
+        },
+        free_i >= groups.length -> Action { kind: ACT_NONE, .. },
+        _ -> {
+            host.now = now_ms;
+            groups[free_i] = GroupEntry {
+                state: STATE_DELAYING,
+                version: 6,
+                group_v6: group,
+                last_reporter: true,
+                report_deadline: now_ms +| unsolicited_delay_ms,
+                ref_count: 1,
+                ..
+            };
+            host.active_groups = host.active_groups +| 1;
+            host.reports_sent = host.reports_sent +| 1;
+            Action { kind: ACT_MLD_REPORT, group_v6: group, .. }
+        }
+    };
+    act
+}
+
+// Leave an IPv6 multicast group. Emits MLD Done when last reference drops and host was last reporter.
+public machine leave_ipv6(
+    host: @mutable HostState,
+    groups: @mutable [GroupEntry],
+    group: |ip|::IP,
+    now_ms: u64
+) -> Action
+    reaches none
+{
+    let idx: u64 = find_v6(groups, group, 0);
+    let act: Action = match idx < groups.length && now_ms >= host.now {
+        true -> {
+            host.now = now_ms;
+            match groups[idx].ref_count > 1 {
+                true -> {
+                    groups[idx].ref_count = groups[idx].ref_count - 1;
+                    Action { kind: ACT_NONE, .. }
+                },
+                false -> {
+                    let was_last: bool8 = groups[idx].last_reporter;
+                    groups[idx] = GroupEntry { .. };
+                    host.active_groups = host.active_groups -| 1;
+                    match was_last {
+                        true -> {
+                            host.leaves_sent = host.leaves_sent +| 1;
+                            Action { kind: ACT_MLD_DONE, group_v6: group, .. }
+                        },
+                        false -> Action { kind: ACT_NONE, .. }
+                    }
+                }
+            }
+        },
+        false -> Action { kind: ACT_NONE, .. }
+    };
+    act
+}
+
+// Handle incoming IGMP General/Group-Specific Query or Peer Report (RFC 2236 §3).
+// `jitter_ms` is caller-supplied deterministic delay <= max_resp_ms.
+public machine on_igmp_message(
+    host: @mutable HostState,
+    groups: @mutable [GroupEntry],
+    msg: |w|::IgmpMessage,
+    jitter_ms: u64,
+    now_ms: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = msg.status == |w|::OK && now_ms >= host.now;
+    match ok {
+        true -> {
+            host.now = now_ms;
+            let eff_delay: u64 = match jitter_ms > msg.max_resp_ms {
+                true -> msg.max_resp_ms,
+                false -> jitter_ms
+            };
+            match {
+                msg.msg_type == |w|::IGMP_QUERY -> schedule_v4(groups, msg.group, now_ms +| eff_delay, 0),
+                msg.msg_type == |w|::IGMPV2_REPORT -> suppress_v4(host, groups, msg.group),
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    ok
+
+    machine schedule_v4(
+        groups: @mutable [GroupEntry],
+        target_group: u32,
+        deadline: u64,
+        idx: u64
+    )
+        requires idx <= groups.length
+        terminates by groups.length - idx
+    {
+        match idx < groups.length && groups[idx].state != STATE_FREE && groups[idx].version == 4 {
+            true -> {
+                let applies: bool8 = target_group == 0u32 || groups[idx].group_v4 == target_group;
+                match applies {
+                    true ->
+                        match {
+                            groups[idx].state == STATE_IDLE -> {
+                                groups[idx].state = STATE_DELAYING;
+                                groups[idx].report_deadline = deadline;
+                            },
+                            groups[idx].state == STATE_DELAYING && deadline < groups[idx].report_deadline -> {
+                                groups[idx].report_deadline = deadline;
+                            },
+                            _ -> {}
+                        },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition idx == groups.length {
+            true -> {},
+            false -> schedule_v4(groups, target_group, deadline, idx + 1)
+        }
+    }
+
+    machine suppress_v4(
+        host: @mutable HostState,
+        groups: @mutable [GroupEntry],
+        group: u32
+    ) {
+        let idx: u64 = find_v4(groups, group, 0);
+        match idx < groups.length && groups[idx].state == STATE_DELAYING {
+            true -> {
+                groups[idx].state = STATE_IDLE;
+                groups[idx].last_reporter = false;
+                groups[idx].report_deadline = 0;
+                host.reports_suppressed = host.reports_suppressed +| 1;
+            },
+            false -> {}
+        };
+    }
+}
+
+// Handle incoming ICMPv6 MLD General/Group-Specific Query or Peer Report (RFC 2710).
+public machine on_mld_message(
+    host: @mutable HostState,
+    groups: @mutable [GroupEntry],
+    msg: |w|::MldMessage,
+    jitter_ms: u64,
+    now_ms: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = msg.status == |w|::OK && now_ms >= host.now;
+    match ok {
+        true -> {
+            host.now = now_ms;
+            let eff_delay: u64 = match jitter_ms > msg.max_resp_ms {
+                true -> msg.max_resp_ms,
+                false -> jitter_ms
+            };
+            let is_general: bool8 = msg.group.octets[0] == 0u8 && msg.group.octets[15] == 0u8;
+            match {
+                msg.msg_type == |w|::MLD_QUERY -> schedule_v6(groups, is_general, msg.group, now_ms +| eff_delay, 0),
+                msg.msg_type == |w|::MLDV1_REPORT -> suppress_v6(host, groups, msg.group),
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    ok
+
+    machine schedule_v6(
+        groups: @mutable [GroupEntry],
+        is_general: bool8,
+        target_group: |ip|::IP,
+        deadline: u64,
+        idx: u64
+    )
+        requires idx <= groups.length
+        terminates by groups.length - idx
+    {
+        match idx < groups.length && groups[idx].state != STATE_FREE && groups[idx].version == 6 {
+            true -> {
+                let applies: bool8 = is_general || ip6_eq(groups[idx].group_v6, target_group);
+                match applies {
+                    true ->
+                        match {
+                            groups[idx].state == STATE_IDLE -> {
+                                groups[idx].state = STATE_DELAYING;
+                                groups[idx].report_deadline = deadline;
+                            },
+                            groups[idx].state == STATE_DELAYING && deadline < groups[idx].report_deadline -> {
+                                groups[idx].report_deadline = deadline;
+                            },
+                            _ -> {}
+                        },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition idx == groups.length {
+            true -> {},
+            false -> schedule_v6(groups, is_general, target_group, deadline, idx + 1)
+        }
+    }
+
+    machine suppress_v6(
+        host: @mutable HostState,
+        groups: @mutable [GroupEntry],
+        group: |ip|::IP
+    ) {
+        let idx: u64 = find_v6(groups, group, 0);
+        match idx < groups.length && groups[idx].state == STATE_DELAYING {
+            true -> {
+                groups[idx].state = STATE_IDLE;
+                groups[idx].last_reporter = false;
+                groups[idx].report_deadline = 0;
+                host.reports_suppressed = host.reports_suppressed +| 1;
+            },
+            false -> {}
+        };
+    }
+}
+
+// Poll for the next expired report timer across caller-sized `groups`.
+public machine poll(
+    host: @mutable HostState,
+    groups: @mutable [GroupEntry],
+    now_ms: u64
+) -> Action
+    reaches none
+{
+    let clock_ok: bool8 = now_ms >= host.now;
+    match clock_ok {
+        true -> {
+            host.now = now_ms;
+        },
+        false -> {}
+    };
+    transition !clock_ok {
+        true -> Action { kind: ACT_NONE, .. },
+        false -> find_due(host, groups, now_ms, 0)
+    }
+
+    machine find_due(
+        host: @mutable HostState,
+        groups: @mutable [GroupEntry],
+        now_ms: u64,
+        idx: u64
+    ) -> Action
+        requires idx <= groups.length
+        terminates by groups.length - idx
+    {
+        let due: bool8 = idx < groups.length && groups[idx].state == STATE_DELAYING && now_ms >= groups[idx].report_deadline;
+        let act: Action = match due {
+            true -> {
+                groups[idx].state = STATE_IDLE;
+                groups[idx].last_reporter = true;
+                groups[idx].report_deadline = 0;
+                host.reports_sent = host.reports_sent +| 1;
+                match groups[idx].version == 4 {
+                    true -> Action { kind: ACT_IGMP_REPORT, group_v4: groups[idx].group_v4, .. },
+                    false -> Action { kind: ACT_MLD_REPORT, group_v6: groups[idx].group_v6, .. }
+                }
+            },
+            false -> Action { kind: ACT_NONE, .. }
+        };
+        transition {
+            due -> act,
+            idx == groups.length -> Action { kind: ACT_NONE, .. },
+            _ -> find_due(host, groups, now_ms, idx + 1)
+        }
+    }
+}

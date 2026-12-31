@@ -1,0 +1,616 @@
+// Pure, formally verified RFC 8415 DHCPv6 wire encoder and decoder (`reaches none`).
+// Covers SOLICIT(1), ADVERTISE(2), REQUEST(3), RENEW(5), REBIND(6), REPLY(7),
+// RELEASE(8), DUID-LL(type=3, Ethernet=1), CLIENTID(1), SERVERID(2), IA_NA(3),
+// nested IAADDR(5), ORO(6), ELAPSED_TIME(8), STATUS_CODE(13), DNS_SERVERS(23).
+use {network_internet}/address.omg as ip;
+use {network_internet}/bytes.omg as be;
+
+public const OK: u8 = 1;
+public const SHORT: u8 = 2;
+public const INVALID: u8 = 3;
+
+public const MSG_SOLICIT: u8 = 1;
+public const MSG_ADVERTISE: u8 = 2;
+public const MSG_REQUEST: u8 = 3;
+public const MSG_RENEW: u8 = 5;
+public const MSG_REBIND: u8 = 6;
+public const MSG_REPLY: u8 = 7;
+public const MSG_RELEASE: u8 = 8;
+
+public const OPT_CLIENTID: u16 = 1;
+public const OPT_SERVERID: u16 = 2;
+public const OPT_IA_NA: u16 = 3;
+public const OPT_IAADDR: u16 = 5;
+public const OPT_ORO: u16 = 6;
+public const OPT_PREFERENCE: u16 = 7;
+public const OPT_ELAPSED_TIME: u16 = 8;
+public const OPT_STATUS_CODE: u16 = 13;
+public const OPT_DNS_SERVERS: u16 = 23;
+
+public const DUID_LL_TYPE: u16 = 3;
+public const HW_ETHERNET: u16 = 1;
+public const MAX_DUID_LEN: u64 = 64;
+public const MAX_DNS_SERVERS: u64 = 4;
+
+public data Duid [copy] {
+    # 1 length: u64;
+    # 2 bytes: [u8; 64];
+}
+
+public data DecodedMessage [copy] {
+    # 1 status: u8;
+    # 2 msg_type: u8;
+    # 3 xid: u32; // 24-bit transaction ID
+    # 4 has_client_id: bool8;
+    # 5 client_id: Duid;
+    # 6 has_server_id: bool8;
+    # 7 server_id: Duid;
+    # 8 preference: u8;
+    # 9 has_status_code: bool8;
+    # 10 status_code: u16;
+    # 11 has_ia_na: bool8;
+    # 12 iaid: u32;
+    # 13 t1_sec: u32;
+    # 14 t2_sec: u32;
+    # 15 has_iaaddr: bool8;
+    # 16 address: |ip|::IP;
+    # 17 preferred_sec: u32;
+    # 18 valid_sec: u32;
+    # 19 dns_count: u64;
+    # 20 dns_servers: [|ip|::IP; 4];
+}
+
+// Build a 10-byte RFC 8415 DUID-LL from a 6-byte Ethernet MAC address.
+public machine duid_ll(
+    mac: @[u8; 6]
+) -> Duid
+    ensures result.length == 10
+    reaches none
+{
+    mutable d: Duid;
+    d.length = 10;
+    d.bytes[0] = 0u8;
+    d.bytes[1] = 3u8; // DUID-LL
+    d.bytes[2] = 0u8;
+    d.bytes[3] = 1u8; // Ethernet
+    d.bytes[4] = mac[0];
+    d.bytes[5] = mac[1];
+    d.bytes[6] = mac[2];
+    d.bytes[7] = mac[3];
+    d.bytes[8] = mac[4];
+    d.bytes[9] = mac[5];
+    d
+}
+
+public machine duid_equal(
+    first: Duid,
+    second: Duid
+) -> bool8
+    reaches none
+{
+    let cap: u64 = match first.length <= MAX_DUID_LEN {
+        true -> first.length,
+        false -> MAX_DUID_LEN
+    };
+    transition first.length != second.length || first.length > MAX_DUID_LEN {
+        true -> false,
+        false -> cmp_bytes(first, second, 0, cap)
+    }
+
+    machine cmp_bytes(
+        a: Duid,
+        b: Duid,
+        idx: u64,
+        len: u64
+    ) -> bool8
+        requires idx <= len && len <= MAX_DUID_LEN
+        terminates by len - idx
+    {
+        transition {
+            idx == len -> true,
+            a.bytes[idx] != b.bytes[idx] -> false,
+            _ -> cmp_bytes(a, b, idx + 1, len)
+        }
+    }
+}
+
+// Decode a DHCPv6 client/server UDP message with proved TLV bounds.
+public machine decode(
+    bytes: @[u8]
+) -> DecodedMessage
+    reaches none
+{
+    transition bytes.length < 4 {
+        true -> DecodedMessage { status: SHORT, .. },
+        false -> parse_msg(bytes)
+    }
+
+    machine parse_msg(
+        bytes: @[u8]
+    ) -> DecodedMessage
+        requires bytes.length >= 4
+    {
+        mutable msg: DecodedMessage;
+        msg.status = OK;
+        msg.msg_type = bytes[0];
+        msg.xid = ((bytes[1] as u32) << 16u32) | ((bytes[2] as u32) << 8u32) | (bytes[3] as u32);
+        let ok: bool8 = walk_opts(bytes, 4, bytes.length, @mutable msg, 64);
+        match !ok {
+            true -> {
+                msg.status = INVALID;
+            },
+            false -> {}
+        };
+        msg
+    }
+
+    machine walk_opts(
+        bytes: @[u8],
+        pos: u64,
+        limit: u64,
+        msg: @mutable DecodedMessage,
+        budget: u64
+    ) -> bool8
+        requires pos <= limit && limit <= bytes.length
+        terminates by budget
+    {
+        let rem: u64 = limit - pos;
+        let has_hdr: bool8 = budget > 0 && rem >= 4;
+        let code: u16 = match has_hdr {
+            true -> |be|::word(bytes, pos),
+            false -> 0u16
+        };
+        let opt_len: u64 = match has_hdr {
+            true -> |be|::word(bytes, pos + 2) as u64,
+            false -> 0
+        };
+        let fits: bool8 = has_hdr && opt_len <= rem - 4;
+        let vstart: u64 = match fits {
+            true -> pos + 4,
+            false -> limit
+        };
+        let vend: u64 = match fits {
+            true -> pos + 4 + opt_len,
+            false -> limit
+        };
+        let sub_ok: bool8 = match fits {
+            true -> apply_option(bytes, code, vstart, vend, msg),
+            false -> false
+        };
+        transition {
+            pos == limit -> true,
+            !fits || !sub_ok || budget == 0 -> false,
+            _ -> walk_opts(bytes, vend, limit, msg, budget - 1)
+        }
+    }
+
+    machine apply_option(
+        bytes: @[u8],
+        code: u16,
+        vstart: u64,
+        vend: u64,
+        msg: @mutable DecodedMessage
+    ) -> bool8
+        requires vstart <= vend && vend <= bytes.length
+    {
+        let vlen: u64 = vend - vstart;
+        let ok: bool8 = match {
+            code == OPT_CLIENTID ->
+                match vlen > 0 && vlen <= MAX_DUID_LEN {
+                    true -> {
+                        msg.has_client_id = true;
+                        msg.client_id.length = vlen;
+                        copy_duid(bytes, vstart, @mutable msg.client_id, 0, vlen);
+                        true
+                    },
+                    false -> false
+                },
+            code == OPT_SERVERID ->
+                match vlen > 0 && vlen <= MAX_DUID_LEN {
+                    true -> {
+                        msg.has_server_id = true;
+                        msg.server_id.length = vlen;
+                        copy_duid(bytes, vstart, @mutable msg.server_id, 0, vlen);
+                        true
+                    },
+                    false -> false
+                },
+            code == OPT_PREFERENCE ->
+                match vlen == 1 && vstart < bytes.length {
+                    true -> {
+                        msg.preference = bytes[vstart];
+                        true
+                    },
+                    false -> false
+                },
+            code == OPT_STATUS_CODE ->
+                match vlen >= 2 {
+                    true -> {
+                        msg.has_status_code = true;
+                        msg.status_code = |be|::word(bytes, vstart);
+                        true
+                    },
+                    false -> false
+                },
+            code == OPT_IA_NA ->
+                match vlen >= 12 {
+                    true -> {
+                        msg.has_ia_na = true;
+                        msg.iaid = |be|::dword(bytes, vstart);
+                        msg.t1_sec = |be|::dword(bytes, vstart + 4);
+                        msg.t2_sec = |be|::dword(bytes, vstart + 8);
+                        walk_ia_subopts(bytes, vstart + 12, vend, msg, 16)
+                    },
+                    false -> false
+                },
+            code == OPT_DNS_SERVERS ->
+                match vlen >= 16 && (vlen & 15) == 0 {
+                    true -> {
+                        read_dns_servers(bytes, vstart, vend, msg, 0);
+                        true
+                    },
+                    false -> false
+                },
+            _ -> true
+        };
+        ok
+    }
+
+    machine walk_ia_subopts(
+        bytes: @[u8],
+        pos: u64,
+        limit: u64,
+        msg: @mutable DecodedMessage,
+        budget: u64
+    ) -> bool8
+        requires pos <= limit && limit <= bytes.length
+        terminates by budget
+    {
+        let rem: u64 = limit - pos;
+        let has_hdr: bool8 = budget > 0 && rem >= 4;
+        let code: u16 = match has_hdr {
+            true -> |be|::word(bytes, pos),
+            false -> 0u16
+        };
+        let olen: u64 = match has_hdr {
+            true -> |be|::word(bytes, pos + 2) as u64,
+            false -> 0
+        };
+        let fits: bool8 = has_hdr && olen <= rem - 4;
+        let vstart: u64 = match fits {
+            true -> pos + 4,
+            false -> limit
+        };
+        let vend: u64 = match fits {
+            true -> pos + 4 + olen,
+            false -> limit
+        };
+        let sub_ok: bool8 = match fits {
+            true ->
+                match {
+                    code == OPT_IAADDR ->
+                        match olen >= 24 {
+                            true -> {
+                                msg.has_iaaddr = true;
+                                msg.address = read_ipv6(bytes, vstart);
+                                msg.preferred_sec = |be|::dword(bytes, vstart + 16);
+                                msg.valid_sec = |be|::dword(bytes, vstart + 20);
+                                true
+                            },
+                            false -> false
+                        },
+                    code == OPT_STATUS_CODE ->
+                        match olen >= 2 {
+                            true -> {
+                                msg.has_status_code = true;
+                                msg.status_code = |be|::word(bytes, vstart);
+                                true
+                            },
+                            false -> false
+                        },
+                    _ -> true
+                },
+            false -> false
+        };
+        transition {
+            pos == limit -> true,
+            !fits || !sub_ok || budget == 0 -> false,
+            _ -> walk_ia_subopts(bytes, vend, limit, msg, budget - 1)
+        }
+    }
+
+    machine read_ipv6(
+        bytes: @[u8],
+        off: u64
+    ) -> |ip|::IP
+        requires off <= bytes.length && bytes.length - off >= 16
+    {
+        mutable out: |ip|::IP;
+        out.version = 6;
+        copy_ip16(bytes, off, @mutable out, 0);
+        out
+
+        machine copy_ip16(
+            bytes: @[u8],
+            off: u64,
+            out: @mutable |ip|::IP,
+            idx: u64
+        )
+            requires off <= bytes.length && bytes.length - off >= 16 && idx <= 16
+            terminates by 16 - idx
+        {
+            match idx < 16 {
+                true -> {
+                    out.octets[idx] = bytes[off + idx];
+                },
+                false -> {}
+            };
+            transition idx >= 16 {
+                true -> {},
+                false -> copy_ip16(bytes, off, out, idx + 1)
+            }
+        }
+    }
+
+    machine read_dns_servers(
+        bytes: @[u8],
+        pos: u64,
+        limit: u64,
+        msg: @mutable DecodedMessage,
+        idx: u64
+    )
+        requires pos <= limit && limit <= bytes.length && idx <= MAX_DNS_SERVERS
+        terminates by MAX_DNS_SERVERS - idx
+    {
+        let can: bool8 = idx < MAX_DNS_SERVERS && limit - pos >= 16;
+        match can {
+            true -> {
+                msg.dns_servers[idx] = read_ipv6(bytes, pos);
+                msg.dns_count = idx + 1;
+            },
+            false -> {}
+        };
+        transition !can || idx >= MAX_DNS_SERVERS {
+            true -> {},
+            false -> read_dns_servers(bytes, pos + 16, limit, msg, idx + 1)
+        }
+    }
+
+    machine copy_duid(
+        bytes: @[u8],
+        off: u64,
+        out: @mutable Duid,
+        idx: u64,
+        len: u64
+    )
+        requires off <= bytes.length && bytes.length - off >= len && idx <= len && len <= MAX_DUID_LEN
+        terminates by len - idx
+    {
+        match idx < len {
+            true -> {
+                out.bytes[idx] = bytes[off + idx];
+            },
+            false -> {}
+        };
+        transition idx >= len {
+            true -> {},
+            false -> copy_duid(bytes, off, out, idx + 1, len)
+        }
+    }
+}
+
+// Encode a DHCPv6 client message (SOLICIT, REQUEST, RENEW, REBIND, RELEASE).
+// Returns encoded byte length (0 on invalid input or insufficient output capacity).
+public machine encode_client_message(
+    out: @mutable [u8],
+    msg_type: u8,
+    xid: u32,
+    client_id: Duid,
+    include_server_id: bool8,
+    server_id: Duid,
+    iaid: u32,
+    include_iaaddr: bool8,
+    address: |ip|::IP,
+    preferred_sec: u32,
+    valid_sec: u32,
+    elapsed_cs: u16,
+    include_oro: bool8
+) -> u64
+    ensures result <= out.length
+    reaches none
+{
+    let cid_ok: bool8 = client_id.length > 0 && client_id.length <= MAX_DUID_LEN;
+    let sid_ok: bool8 = !include_server_id || (server_id.length > 0 && server_id.length <= MAX_DUID_LEN);
+    let sid_bytes: u64 = match include_server_id {
+        true -> 4 +| server_id.length,
+        false -> 0
+    };
+    let ia_payload: u64 = match include_iaaddr {
+        true -> 12 + 28, // 12-byte IA_NA header + 4-byte IAADDR header + 24-byte IAADDR body
+        false -> 12
+    };
+    let oro_bytes: u64 = match include_oro {
+        true -> 6, // opt 6, len 2, DNS_SERVERS (23)
+        false -> 0
+    };
+    // 4 (hdr) + (4+cid) + sid_bytes + 6 (elapsed) + (4+ia_payload) + oro_bytes
+    let needed: u64 = 4 +| (4 +| client_id.length) +| sid_bytes +| 6 +| (4 +| ia_payload) +| oro_bytes;
+    let can_encode: bool8 = cid_ok && sid_ok && needed <= out.length && needed <= 512;
+    transition !can_encode {
+        true -> 0,
+        false ->
+            write_msg(
+                out,
+                msg_type,
+                xid,
+                client_id,
+                include_server_id,
+                server_id,
+                iaid,
+                include_iaaddr,
+                address,
+                preferred_sec,
+                valid_sec,
+                elapsed_cs,
+                include_oro,
+                needed
+            )
+    }
+
+    machine write_msg(
+        out: @mutable [u8],
+        msg_type: u8,
+        xid: u32,
+        client_id: Duid,
+        include_server_id: bool8,
+        server_id: Duid,
+        iaid: u32,
+        include_iaaddr: bool8,
+        address: |ip|::IP,
+        preferred_sec: u32,
+        valid_sec: u32,
+        elapsed_cs: u16,
+        include_oro: bool8,
+        needed: u64
+    ) -> u64
+        requires client_id.length > 0 && client_id.length <= MAX_DUID_LEN
+        requires !include_server_id || (server_id.length > 0 && server_id.length <= MAX_DUID_LEN)
+        requires needed <= out.length && needed <= 512
+        ensures result <= out.length
+    {
+        // 4-byte DHCPv6 header
+        let pos0: u64 = match out.length >= 4 {
+            true -> {
+                out[0] = msg_type;
+                out[1] = ((xid >> 16u32) & 255u32) as u8;
+                out[2] = ((xid >> 8u32) & 255u32) as u8;
+                out[3] = (xid & 255u32) as u8;
+                4
+            },
+            false -> 0
+        };
+        // Option 1: CLIENTID
+        let pos1: u64 = put_duid_opt(out, pos0, OPT_CLIENTID, client_id);
+        // Option 2: optional SERVERID
+        let pos2: u64 = match include_server_id {
+            true -> put_duid_opt(out, pos1, OPT_SERVERID, server_id),
+            false -> pos1
+        };
+        // Option 8: ELAPSED_TIME
+        let pos3: u64 = match pos2 <= out.length && out.length - pos2 >= 6 {
+            true -> {
+                |be|::put(out, pos2, OPT_ELAPSED_TIME);
+                |be|::put(out, pos2 + 2, 2u16);
+                |be|::put(out, pos2 + 4, elapsed_cs);
+                pos2 + 6
+            },
+            false -> pos2
+        };
+        // Option 3: IA_NA (+ optional nested Option 5 IAADDR)
+        let ia_len: u16 = match include_iaaddr {
+            true -> 40u16,
+            false -> 12u16
+        };
+        let pos4: u64 = match pos3 <= out.length && out.length - pos3 >= 16 {
+            true -> {
+                |be|::put(out, pos3, OPT_IA_NA);
+                |be|::put(out, pos3 + 2, ia_len);
+                |be|::put32(out, pos3 + 4, iaid);
+                |be|::put32(out, pos3 + 8, 0u32);
+                |be|::put32(out, pos3 + 12, 0u32);
+                pos3 + 16
+            },
+            false -> pos3
+        };
+        let pos5: u64 = match include_iaaddr && pos4 <= out.length && out.length - pos4 >= 28 {
+            true -> {
+                |be|::put(out, pos4, OPT_IAADDR);
+                |be|::put(out, pos4 + 2, 24u16);
+                put_ip16(out, pos4 + 4, address, 0);
+                |be|::put32(out, pos4 + 20, preferred_sec);
+                |be|::put32(out, pos4 + 24, valid_sec);
+                pos4 + 28
+            },
+            false -> pos4
+        };
+        // Option 6: ORO requesting DNS_SERVERS (23)
+        let pos6: u64 = match include_oro && pos5 <= out.length && out.length - pos5 >= 6 {
+            true -> {
+                |be|::put(out, pos5, OPT_ORO);
+                |be|::put(out, pos5 + 2, 2u16);
+                |be|::put(out, pos5 + 4, OPT_DNS_SERVERS);
+                pos5 + 6
+            },
+            false -> pos5
+        };
+        pos6
+    }
+
+    machine put_duid_opt(
+        out: @mutable [u8],
+        pos: u64,
+        code: u16,
+        d: Duid
+    ) -> u64
+        requires pos <= out.length && d.length <= MAX_DUID_LEN
+        ensures result <= out.length
+    {
+        let total: u64 = 4 + d.length;
+        let fits: bool8 = pos <= out.length && out.length - pos >= total;
+        match fits {
+            true -> {
+                |be|::put(out, pos, code);
+                |be|::put(out, pos + 2, d.length as u16);
+                write_duid_bytes(out, pos + 4, d, 0, d.length);
+            },
+            false -> {}
+        };
+        transition fits {
+            true -> pos + total,
+            false -> pos
+        }
+    }
+
+    machine write_duid_bytes(
+        out: @mutable [u8],
+        off: u64,
+        d: Duid,
+        idx: u64,
+        len: u64
+    )
+        requires off <= out.length && out.length - off >= len && idx <= len && len <= MAX_DUID_LEN
+        terminates by len - idx
+    {
+        match idx < len {
+            true -> {
+                out[off + idx] = d.bytes[idx];
+            },
+            false -> {}
+        };
+        transition idx >= len {
+            true -> {},
+            false -> write_duid_bytes(out, off, d, idx + 1, len)
+        }
+    }
+
+    machine put_ip16(
+        out: @mutable [u8],
+        off: u64,
+        addr: |ip|::IP,
+        idx: u64
+    )
+        requires off <= out.length && out.length - off >= 16 && idx <= 16
+        terminates by 16 - idx
+    {
+        match idx < 16 {
+            true -> {
+                out[off + idx] = addr.octets[idx];
+            },
+            false -> {}
+        };
+        transition idx >= 16 {
+            true -> {},
+            false -> put_ip16(out, off, addr, idx + 1)
+        }
+    }
+}
