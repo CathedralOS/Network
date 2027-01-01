@@ -63,8 +63,8 @@ It routes [view options](../command/selection_options.omg) and [follow options](
 | `--fingerprints` | Scan TCP handshakes for JA3/JA3S/JA4/JA4S and X.509 | [Fingerprints view](dissect/fingerprints.omg) and [X.509 formatter](dissect/x509_format.omg) |
 | `--tunnels` | Decapsulate QinQ, MPLS, GRE, VXLAN, Geneve, VPN, infra and Radiotap | [Tunnel view](dissect/tunnels.omg) over [protocols/tunnel](../../../protocols/tunnel/) |
 | `--services` | Dissect gRPC/Protobuf, SSH, Postgres, MySQL, SMB2/3, SMTP/IMAP, SOCKS5, SIP/RTP/DTLS | [Services view](dissect/services.omg) over [protocols/app_wire](../../../protocols/app_wire/) |
-| `--follow FIRST --tls (--keylog FILE \| --dsb)` | Validate explicit decryption provider ([decryption.omg](../decryption.omg)) | [TLS 1.2/1.3 decryptor](decrypt/tls_decrypt.omg) over [protocols/tls](../../../protocols/tls/) |
-| `--decode quic PORT --decrypt` | Derive Initial/Handshake/1-RTT keys via provider boundary | [QUIC v1/v2 + HTTP/3 decryptor](decrypt/quic_decrypt.omg) over [analysis/quic/http3.omg](../../../analysis/quic/http3.omg) |
+| `--follow FIRST --tls (--keylog FILE \| --dsb)` | Validate explicit decryption provider ([decryption.omg](../decryption.omg)) | [TLS 1.2/1.3 decryptor](decrypt/tls_decrypt.omg), [gRPC/DoH app views](decrypt/tls_apps.omg), and [WSS/MQTT-TLS messages](messages.omg) |
+| `--decode quic PORT --decrypt` | Derive Initial/Handshake/1-RTT keys via provider boundary | [QUIC v1/v2, DoQ & HTTP/3/DoH decryptor](decrypt/quic_decrypt.omg) over [analysis/quic/http3.omg](../../../analysis/quic/http3.omg) |
 
 ## Trace a rejected output
 

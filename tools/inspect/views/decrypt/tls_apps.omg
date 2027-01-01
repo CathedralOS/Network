@@ -1,0 +1,1437 @@
+// Decrypted application-layer views over verified TLS plaintext streams
+// (gRPC/Protobuf over HTTP/2, DoH over HTTP/1.1 & HTTP/2) plus shared
+// RFC 1035 DNS JSONL formatter reused by QUIC DoQ (RFC 9250) and HTTP/3 DoH.
+use output.omg as out;
+use {network_app_wire}/rpc_db.omg as rpc;
+use {network_dns}/wire.omg as dns;
+use {network_http}/syntax.omg as hsyn;
+use {network_http}/wire.omg as h1;
+use {network_http2}/frame.omg as h2f;
+use {network_http2}/hpack.omg as hp;
+use {omega}/language/core/authority/process_authority.omg as io;
+use {omega}/language/core/collections/slice.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+const MAX_STREAMS: u64 = 16;
+const MAX_STREAM_DATA: u64 = 16384;
+const MAX_H2_FRAMES: u64 = 2048;
+const MAX_H1_MSGS: u64 = 64;
+const MAX_GRPC_PER_DIR: u64 = 64;
+
+data H2StreamSlot {
+    active: bool8;
+    stream_id: u64;
+    path: [u8; 256];
+    path_len: u64;
+    method: [u8; 16];
+    method_len: u64;
+    http_status: [u8; 8];
+    http_status_len: u64;
+    grpc_status: [u8; 16];
+    grpc_status_len: u64;
+    has_grpc_status: bool8;
+    req_data: [u8; 16384];
+    req_len: u64;
+    req_overflow: bool8;
+    resp_data: [u8; 16384];
+    resp_len: u64;
+    resp_overflow: bool8;
+}
+
+data AppWork {
+    streams: [H2StreamSlot; 16];
+    stream_count: u64;
+    hpack_ctx: |hp|::Context;
+    hpack_block: |hp|::Block;
+    hdr_buf: [u8; 16384];
+    hdr_len: u64;
+    hdr_stream: u64;
+    h2_state: |h2f|::State;
+    h1_stream: |h1|::Stream;
+    dns_scratch: [u8; 4096];
+}
+
+machine write_json_escaped(
+    line: @mutable |out|::Line,
+    bytes: @[u8],
+    idx: u64
+)
+    requires idx <= bytes.length
+    terminates by bytes.length - idx
+{
+    match idx < bytes.length && !line.overflow {
+        true -> {
+            let b: u8 = bytes[idx];
+            match {
+                b == 34 -> |out|::text(line, "\\\""),
+                b == 92 -> |out|::text(line, "\\\\"),
+                b >= 32 && b < 127 -> {
+                    let pos: u64 = line.size;
+                    match pos < 16384 {
+                        true -> {
+                            line.bytes[pos] = b;
+                            line.size = pos + 1;
+                        },
+                        false -> {
+                            line.overflow = true;
+                        }
+                    };
+                },
+                _ -> |out|::text(line, "?")
+            };
+        },
+        false -> {}
+    };
+    transition idx == bytes.length {
+        true -> {},
+        false -> write_json_escaped(line, bytes, idx + 1)
+    }
+}
+
+// Render an expanded DNS label buffer (`protocols/dns/wire.omg::Name`) as a dotted string.
+machine append_dns_name(
+    line: @mutable |out|::Line,
+    labels: @[u8; 255],
+    size: u64
+) {
+    step(line, labels, size, 0, false)
+
+    machine step(
+        line: @mutable |out|::Line,
+        labels: @[u8; 255],
+        size: u64,
+        pos: u64,
+        wrote: bool8
+    )
+        requires pos <= 255
+        terminates by 255u64 - pos
+    {
+        let in_range: bool8 = pos < size && pos < 255;
+        let llen: u64 = match in_range {
+            true -> labels[pos] as u64,
+            false -> 0
+        };
+        let valid_lbl: bool8 = in_range && llen > 0 && llen <= 63 && pos + 1 + llen <= size && pos + 1 + llen <= 255;
+        match valid_lbl {
+            true -> {
+                match wrote {
+                    true -> |out|::text(line, "."),
+                    false -> {}
+                };
+                write_json_escaped(line, @labels[pos + 1..pos + 1 + llen], 0);
+            },
+            false -> {}
+        };
+        transition valid_lbl {
+            true -> step(line, labels, size, pos + 1 + llen, true),
+            false -> {}
+        }
+    }
+}
+
+// Parse an RFC 1035 DNS wire message and append its JSON fields to `line`.
+// Returns false on malformed/short DNS wire bytes (leaving caller to fail closed).
+public machine emit_dns_fields(
+    line: @mutable |out|::Line,
+    msg: @[u8]
+) -> bool8 {
+    let parsed: |dns|::Message = |dns|::inspect(msg);
+    transition parsed.status != |dns|::OK {
+        true -> false,
+        false -> emit_ok(line, msg, parsed)
+    }
+
+    machine emit_ok(
+        line: @mutable |out|::Line,
+        msg: @[u8],
+        parsed: |dns|::Message
+    ) -> bool8 {
+        let is_resp: bool8 = (parsed.flags & 0x8000u16) != 0u16;
+        let rcode: u64 = (parsed.flags & 0x000fu16) as u64;
+        |out|::attribute(line, "dns_id", parsed.id as u64);
+        match is_resp {
+            true -> |out|::text(line, ",\"response\":true"),
+            false -> |out|::text(line, ",\"response\":false")
+        };
+        |out|::attribute(line, "rcode", rcode);
+        |out|::attribute(line, "questions", parsed.questions as u64);
+        |out|::attribute(line, "answers", parsed.answers as u64);
+        match parsed.questions > 0u16 {
+            true -> {
+                |out|::attribute(line, "qtype", parsed.kind as u64);
+                let qname: |dns|::Name = |dns|::read_name(msg, 12);
+                match qname.status == |dns|::OK && qname.size <= 255 {
+                    true -> {
+                        |out|::text(line, ",\"qname\":\"");
+                        append_dns_name(line, @qname.labels, qname.size);
+                        |out|::text(line, "\"");
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        true
+    }
+}
+
+machine b64url_val(
+    ch: u8
+) -> u8 {
+    transition {
+        ch >= 65u8 && ch <= 90u8 -> ch - 65u8,
+        ch >= 97u8 && ch <= 122u8 -> ch - 71u8,
+        ch >= 48u8 && ch <= 57u8 -> ch + 4u8,
+        ch == 45u8 -> 62u8,
+        ch == 95u8 -> 63u8,
+        _ -> 255u8
+    }
+}
+
+// Extract and decode RFC 8484 §4.1 `GET ...?dns=<base64url>` query parameter.
+// Returns decoded byte length (0 if absent or malformed).
+public machine decode_base64url_dns(
+    target: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    ensures result <= dst.length
+{
+    let start: u64 = find_dns_param(target, 0);
+    transition start >= target.length {
+        true -> 0,
+        false -> decode_param(target, start, dst)
+    }
+
+    machine find_dns_param(
+        s: @[u8],
+        idx: u64
+    ) -> u64
+        requires idx <= s.length
+        ensures result <= s.length
+        terminates by s.length - idx
+    {
+        let hit: bool8 = s.length - idx >= 5 && (s[idx] == 63u8 || s[idx] == 38u8) && s[idx + 1] == 100u8 && s[idx + 2] == 110u8 && s[idx + 3] == 115u8
+            && s[idx + 4] == 61u8;
+        transition {
+            hit -> idx + 5,
+            idx == s.length -> s.length,
+            _ -> find_dns_param(s, idx + 1)
+        }
+    }
+
+    machine find_param_end(
+        s: @[u8],
+        idx: u64
+    ) -> u64
+        requires idx <= s.length
+        ensures result >= idx && result <= s.length
+        terminates by s.length - idx
+    {
+        let stop: bool8 = idx == s.length || s[idx] == 38u8 || s[idx] == 35u8;
+        transition stop {
+            true -> idx,
+            false -> find_param_end(s, idx + 1)
+        }
+    }
+
+    machine decode_param(
+        s: @[u8],
+        start: u64,
+        out: @mutable [u8]
+    ) -> u64
+        requires start < s.length
+        ensures result <= out.length
+    {
+        let end: u64 = find_param_end(s, start);
+        let raw_len: u64 = end -| start;
+        transition raw_len < 4 {
+            true -> 0,
+            false -> decode_loop(s, start, end, out, 0, 0u32, 0u32)
+        }
+    }
+
+    machine decode_loop(
+        s: @[u8],
+        pos: u64,
+        end: u64,
+        out: @mutable [u8],
+        written: u64,
+        acc: u32,
+        bits: u32
+    ) -> u64
+        requires pos <= end && end <= s.length && written <= out.length && bits < 8u32
+        ensures result <= out.length
+        terminates by end - pos
+    {
+        transition pos == end {
+            true -> written,
+            false -> step_char(s, pos, end, out, written, acc, bits)
+        }
+    }
+
+    machine step_char(
+        s: @[u8],
+        pos: u64,
+        end: u64,
+        out: @mutable [u8],
+        written: u64,
+        acc: u32,
+        bits: u32
+    ) -> u64
+        requires pos < end && end <= s.length && written <= out.length && bits < 8u32
+        ensures result <= out.length
+        terminates by end - pos
+    {
+        let ch: u8 = s[pos];
+        let v: u8 = b64url_val(ch);
+        let is_pad: bool8 = ch == 61u8;
+        let next_acc: u32 = ((acc & 0x00ffffffu32) << 6u32) | ((v & 63u8) as u32);
+        let next_bits: u32 = bits + 6u32;
+        transition {
+            is_pad -> written,
+            v == 255u8 -> 0,
+            next_bits >= 8u32 -> emit_byte(s, pos + 1, end, out, written, next_acc, next_bits - 8u32),
+            _ -> decode_loop(s, pos + 1, end, out, written, next_acc, next_bits)
+        }
+    }
+
+    machine emit_byte(
+        s: @[u8],
+        next_pos: u64,
+        end: u64,
+        out: @mutable [u8],
+        written: u64,
+        acc: u32,
+        rem_bits: u32
+    ) -> u64
+        requires next_pos <= end && end <= s.length && written <= out.length && rem_bits < 8u32
+        ensures result <= out.length
+        terminates by end - next_pos
+    {
+        transition written >= out.length {
+            true -> 0,
+            false -> write_and_cont(s, next_pos, end, out, written, acc, rem_bits)
+        }
+    }
+
+    machine write_and_cont(
+        s: @[u8],
+        next_pos: u64,
+        end: u64,
+        out: @mutable [u8],
+        written: u64,
+        acc: u32,
+        rem_bits: u32
+    ) -> u64
+        requires next_pos <= end && end <= s.length && written < out.length && rem_bits < 8u32
+        ensures result <= out.length
+        terminates by end - next_pos
+    {
+        out[written] = ((acc >> rem_bits) & 255u32) as u8;
+        decode_loop(s, next_pos, end, out, written + 1, acc, rem_bits)
+    }
+}
+
+machine find_or_alloc_stream(
+    work: @mutable AppWork,
+    stream_id: u64
+) -> u64
+    ensures result <= MAX_STREAMS
+{
+    scan(work, stream_id, 0)
+
+    machine scan(
+        work: @mutable AppWork,
+        sid: u64,
+        idx: u64
+    ) -> u64
+        requires idx <= MAX_STREAMS
+        ensures result <= MAX_STREAMS
+        terminates by MAX_STREAMS - idx
+    {
+        transition {
+            idx == MAX_STREAMS -> MAX_STREAMS,
+            work.streams[idx].active && work.streams[idx].stream_id == sid -> idx,
+            !work.streams[idx].active -> alloc_slot(work, sid, idx),
+            _ -> scan(work, sid, idx + 1)
+        }
+    }
+
+    machine alloc_slot(
+        work: @mutable AppWork,
+        sid: u64,
+        idx: u64
+    ) -> u64
+        requires idx < MAX_STREAMS
+        ensures result == idx
+    {
+        work.streams[idx].active = true;
+        work.streams[idx].stream_id = sid;
+        match work.stream_count <= idx {
+            true -> {
+                work.stream_count = idx + 1;
+            },
+            false -> {}
+        };
+        idx
+    }
+}
+
+machine apply_hpack_fields(
+    work: @mutable AppWork,
+    slot: u64,
+    field_idx: u64
+)
+    requires slot < MAX_STREAMS && field_idx <= 128
+    terminates by 128u64 - field_idx
+{
+    let done: bool8 = field_idx >= work.hpack_block.count || field_idx >= 128;
+    transition done {
+        true -> {},
+        false -> inspect_field(work, slot, field_idx)
+    }
+
+    machine inspect_field(
+        work: @mutable AppWork,
+        slot: u64,
+        idx: u64
+    )
+        requires slot < MAX_STREAMS && idx < 128
+        terminates by 128u64 - idx
+    {
+        let f: |hp|::Field = work.hpack_block.fields[idx];
+        let valid: bool8 = f.start <= f.middle && f.middle <= f.end && f.end <= work.hpack_block.size && work.hpack_block.size <= 16384;
+        match valid {
+            true -> {
+                let nlen: u64 = f.middle - f.start;
+                let vlen: u64 = f.end - f.middle;
+                match {
+                    nlen == 5 && |slice|::bytes_equal(@work.hpack_block.bytes[f.start..f.middle], ":path") -> {
+                        let clen: u64 = match vlen <= 256 {
+                            true -> vlen,
+                            false -> 256
+                        };
+                        _ = |slice|::copy_bytes_range(@work.hpack_block.bytes[f.middle..f.end], @mutable work.streams[slot].path[..], 0, 0, clen);
+                        work.streams[slot].path_len = clen;
+                    },
+                    nlen == 7 && |slice|::bytes_equal(@work.hpack_block.bytes[f.start..f.middle], ":method") -> {
+                        let clen: u64 = match vlen <= 16 {
+                            true -> vlen,
+                            false -> 16
+                        };
+                        _ = |slice|::copy_bytes_range(@work.hpack_block.bytes[f.middle..f.end], @mutable work.streams[slot].method[..], 0, 0, clen);
+                        work.streams[slot].method_len = clen;
+                    },
+                    nlen == 7 && |slice|::bytes_equal(@work.hpack_block.bytes[f.start..f.middle], ":status") -> {
+                        let clen: u64 = match vlen <= 8 {
+                            true -> vlen,
+                            false -> 8
+                        };
+                        _ = |slice|::copy_bytes_range(@work.hpack_block.bytes[f.middle..f.end], @mutable work.streams[slot].http_status[..], 0, 0, clen);
+                        work.streams[slot].http_status_len = clen;
+                    },
+                    nlen == 11 && |slice|::bytes_equal(@work.hpack_block.bytes[f.start..f.middle], "grpc-status") -> {
+                        let clen: u64 = match vlen <= 16 {
+                            true -> vlen,
+                            false -> 16
+                        };
+                        _ = |slice|::copy_bytes_range(@work.hpack_block.bytes[f.middle..f.end], @mutable work.streams[slot].grpc_status[..], 0, 0, clen);
+                        work.streams[slot].grpc_status_len = clen;
+                        work.streams[slot].has_grpc_status = true;
+                    },
+                    _ -> {}
+                };
+            },
+            false -> {}
+        };
+        apply_hpack_fields(work, slot, idx + 1)
+    }
+}
+
+// Parse one direction of an HTTP/2 connection, collecting HPACK headers and DATA payloads per stream.
+machine parse_h2_direction(
+    work: @mutable AppWork,
+    bytes: @[u8],
+    is_client: bool8,
+    start_off: u64
+) -> bool8
+    requires start_off <= bytes.length
+{
+    mutable fresh_state: |h2f|::State;
+    mutable fresh_hp: |hp|::Context;
+    work.h2_state = move fresh_state;
+    work.hpack_ctx = move fresh_hp;
+    work.hdr_len = 0;
+    work.hdr_stream = 0;
+    walk(work, bytes, is_client, start_off, MAX_H2_FRAMES)
+
+    machine walk(
+        work: @mutable AppWork,
+        bytes: @[u8],
+        is_client: bool8,
+        pos: u64,
+        fuel: u64
+    ) -> bool8
+        requires pos <= bytes.length
+        terminates by fuel
+    {
+        transition {
+            pos == bytes.length -> work.hdr_stream == 0,
+            fuel == 0 -> false,
+            _ -> step_frame(work, bytes, is_client, pos, fuel)
+        }
+    }
+
+    machine step_frame(
+        work: @mutable AppWork,
+        bytes: @[u8],
+        is_client: bool8,
+        pos: u64,
+        fuel: u64
+    ) -> bool8
+        requires pos < bytes.length && fuel > 0
+        terminates by fuel
+    {
+        let fr: |h2f|::Frame = |h2f|::next(@mutable work.h2_state, @bytes[pos..], is_client, 16384);
+        transition fr.status != |h2f|::OK {
+            true -> false,
+            false -> handle_frame(work, bytes, is_client, pos, fr, fuel)
+        }
+    }
+
+    machine handle_frame(
+        work: @mutable AppWork,
+        bytes: @[u8],
+        is_client: bool8,
+        pos: u64,
+        fr: |h2f|::Frame,
+        fuel: u64
+    ) -> bool8
+        requires pos < bytes.length && fuel > 0
+        requires fr.length <= 16777215 && 9 + fr.length <= bytes.length - pos
+        requires fr.start >= 9 && fr.start <= 9 + fr.length && fr.size <= (9 + fr.length) - fr.start
+        terminates by fuel
+    {
+        let frame_slice: @[u8] = @bytes[pos..];
+        let wire_len: u64 = 9 + fr.length;
+        let payload_end: u64 = fr.start + fr.size;
+        let slice_ok: bool8 = fr.start <= payload_end && payload_end <= frame_slice.length;
+        let next_pos: u64 = pos + wire_len;
+        let ok: bool8 = match !slice_ok {
+            true -> false,
+            false ->
+                match {
+                    fr.kind == |h2f|::HEADERS || fr.kind == |h2f|::CONTINUATION -> {
+                        match fr.kind == |h2f|::HEADERS {
+                            true -> {
+                                work.hdr_len = 0;
+                                work.hdr_stream = fr.stream;
+                            },
+                            false -> {}
+                        };
+                        let cur_hdr: u64 = work.hdr_len;
+                        let fit: bool8 = match cur_hdr <= 16384 && fr.size <= 16384 {
+                            true -> cur_hdr + fr.size <= 16384,
+                            false -> false
+                        };
+                        match fit {
+                            true -> {
+                                let new_hdr: u64 = cur_hdr + fr.size;
+                                _ = |slice|::copy_bytes_range(@frame_slice[fr.start..payload_end], @mutable work.hdr_buf[..], 0, cur_hdr, fr.size);
+                                work.hdr_len = new_hdr;
+                                match fr.end_headers {
+                                    true -> {
+                                        let dstat: u8 = |hp|::decode(@mutable work.hpack_ctx, @work.hdr_buf[..new_hdr], @mutable work.hpack_block);
+                                        let slot: u64 = match dstat == |hp|::OK {
+                                            true -> find_or_alloc_stream(work, work.hdr_stream),
+                                            false -> MAX_STREAMS
+                                        };
+                                        match dstat == |hp|::OK && slot < MAX_STREAMS {
+                                            true -> {
+                                                apply_hpack_fields(work, slot, 0);
+                                                work.hdr_stream = 0;
+                                                work.hdr_len = 0;
+                                                true
+                                            },
+                                            false -> false
+                                        }
+                                    },
+                                    false -> true
+                                }
+                            },
+                            false -> false
+                        }
+                    },
+                    fr.kind == |h2f|::DATA -> {
+                        let slot: u64 = find_or_alloc_stream(work, fr.stream);
+                        match slot < MAX_STREAMS {
+                            true -> append_stream_data(work, slot, is_client, @frame_slice[fr.start..payload_end]),
+                            false -> true
+                        }
+                    },
+                    _ -> true
+                }
+        };
+        transition ok {
+            true -> walk(work, bytes, is_client, next_pos, fuel - 1),
+            false -> false
+        }
+    }
+
+    machine append_stream_data(
+        work: @mutable AppWork,
+        slot: u64,
+        is_client: bool8,
+        chunk: @[u8]
+    ) -> bool8
+        requires slot < MAX_STREAMS
+    {
+        match is_client {
+            true -> {
+                let used: u64 = work.streams[slot].req_len;
+                let fits: bool8 = match used <= MAX_STREAM_DATA && chunk.length <= MAX_STREAM_DATA {
+                    true -> used + chunk.length <= MAX_STREAM_DATA,
+                    false -> false
+                };
+                match fits {
+                    true -> {
+                        _ = |slice|::copy_bytes_range(chunk, @mutable work.streams[slot].req_data[..], 0, used, chunk.length);
+                        work.streams[slot].req_len = used + chunk.length;
+                    },
+                    false -> {
+                        work.streams[slot].req_overflow = true;
+                    }
+                };
+            },
+            false -> {
+                let used: u64 = work.streams[slot].resp_len;
+                let fits: bool8 = match used <= MAX_STREAM_DATA && chunk.length <= MAX_STREAM_DATA {
+                    true -> used + chunk.length <= MAX_STREAM_DATA,
+                    false -> false
+                };
+                match fits {
+                    true -> {
+                        _ = |slice|::copy_bytes_range(chunk, @mutable work.streams[slot].resp_data[..], 0, used, chunk.length);
+                        work.streams[slot].resp_len = used + chunk.length;
+                    },
+                    false -> {
+                        work.streams[slot].resp_overflow = true;
+                    }
+                };
+            }
+        };
+        true
+    }
+}
+
+machine append_pb_fields(
+    line: @mutable |out|::Line,
+    pb: @|rpc|::ProtobufMessage,
+    idx: u64
+)
+    requires idx <= |rpc|::MAX_PB_FIELDS
+    terminates by |rpc|::MAX_PB_FIELDS - idx
+{
+    let done: bool8 = idx >= pb.field_count || idx >= |rpc|::MAX_PB_FIELDS;
+    transition done {
+        true -> {},
+        false -> emit_one(line, pb, idx)
+    }
+
+    machine emit_one(
+        line: @mutable |out|::Line,
+        pb: @|rpc|::ProtobufMessage,
+        idx: u64
+    )
+        requires idx < |rpc|::MAX_PB_FIELDS
+        terminates by |rpc|::MAX_PB_FIELDS - idx
+    {
+        match idx > 0 {
+            true -> |out|::text(line, ","),
+            false -> {}
+        };
+        let f: |rpc|::ProtobufField = pb.fields[idx];
+        |out|::text(line, "{\"number\":");
+        |out|::number(line, f.field_number as u64);
+        |out|::attribute(line, "wire_type", f.wire_type as u64);
+        match f.wire_type == 0u8 {
+            true -> |out|::attribute(line, "varint", f.varint_value),
+            false -> |out|::attribute(line, "length", f.span.length)
+        };
+        |out|::text(line, "}");
+        append_pb_fields(line, pb, idx + 1)
+    }
+}
+
+data GrpcCounts [copy] {
+    requests: u64;
+    responses: u64;
+}
+
+// Emit decrypted gRPC/Protobuf messages over an HTTP/2 TLS session.
+public machine emit_grpc(
+    client_bytes: @[u8],
+    server_bytes: @[u8],
+    first: u64,
+    line: @mutable |out|::Line
+) -> i32
+    reaches |vm|::OsPageMemory + |io|::StandardOutput
+{
+    let has_preface: bool8 = client_bytes.length >= 24 && |slice|::bytes_equal(@client_bytes[..24], "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    transition !has_preface {
+        true -> 20,
+        false -> run_alloc(client_bytes, server_bytes, first, line)
+    }
+
+    machine run_alloc(
+        client_bytes: @[u8],
+        server_bytes: @[u8],
+        first: u64,
+        line: @mutable |out|::Line
+    ) -> i32
+        requires client_bytes.length >= 24
+        reaches |vm|::OsPageMemory + |io|::StandardOutput
+    {
+        let code: i32 = match |pages|::allocate_zeroed::<AppWork>(1) {
+            |pages|::ZeroedAllocation::Failed -> 4,
+            |pages|::ZeroedAllocation::Ready { storage } -> {
+                mutable buf: |pages|::PageBuffer<AppWork> = move storage;
+                let works: @mutable [AppWork] = |pages|::as_mut_slice::<AppWork>(@mutable buf);
+                let inner: i32 = match works.length == 1 {
+                    true -> execute_grpc(@mutable works[0], client_bytes, server_bytes, first, line),
+                    false -> 4
+                };
+                |pages|::release_plain::<AppWork>(move buf);
+                inner
+            }
+        };
+        code
+    }
+
+    machine execute_grpc(
+        work: @mutable AppWork,
+        client_bytes: @[u8],
+        server_bytes: @[u8],
+        first: u64,
+        line: @mutable |out|::Line
+    ) -> i32
+        requires client_bytes.length >= 24
+        reaches |io|::StandardOutput
+    {
+        let c_ok: bool8 = parse_h2_direction(work, client_bytes, true, 24);
+        let s_ok: bool8 = match c_ok {
+            true -> parse_h2_direction(work, server_bytes, false, 0),
+            false -> false
+        };
+        transition !s_ok || work.stream_count == 0 {
+            true -> 20,
+            false -> emit_all_streams(work, first, line)
+        }
+    }
+
+    machine emit_all_streams(
+        work: @AppWork,
+        first: u64,
+        line: @mutable |out|::Line
+    ) -> i32
+        reaches |io|::StandardOutput
+    {
+        mutable counts: GrpcCounts;
+        let code: i32 = walk_streams(work, first, line, @mutable counts, 0);
+        let final_code: i32 = match code != 0 {
+            true -> code,
+            false -> {
+                |out|::begin(line, "grpc_decrypted_summary");
+                |out|::attribute(line, "first", first);
+                |out|::attribute(line, "streams", work.stream_count);
+                |out|::attribute(line, "requests", counts.requests);
+                |out|::attribute(line, "responses", counts.responses);
+                |out|::text(line, ",\"status\":\"ok\"}\n");
+                match |out|::write_line(line) {
+                    true -> 0,
+                    false -> 6
+                }
+            }
+        };
+        final_code
+    }
+
+    machine walk_streams(
+        work: @AppWork,
+        first: u64,
+        line: @mutable |out|::Line,
+        counts: @mutable GrpcCounts,
+        idx: u64
+    ) -> i32
+        requires idx <= MAX_STREAMS
+        reaches |io|::StandardOutput
+        terminates by MAX_STREAMS - idx
+    {
+        transition idx == MAX_STREAMS || idx >= work.stream_count {
+            true -> 0,
+            false -> emit_stream(work, first, line, counts, idx)
+        }
+    }
+
+    machine emit_stream(
+        work: @AppWork,
+        first: u64,
+        line: @mutable |out|::Line,
+        counts: @mutable GrpcCounts,
+        idx: u64
+    ) -> i32
+        requires idx < MAX_STREAMS
+        reaches |io|::StandardOutput
+        terminates by MAX_STREAMS - idx
+    {
+        let st: @H2StreamSlot = @work.streams[idx];
+        let req_len: u64 = match st.req_len <= MAX_STREAM_DATA {
+            true -> st.req_len,
+            false -> 0
+        };
+        let resp_len: u64 = match st.resp_len <= MAX_STREAM_DATA {
+            true -> st.resp_len,
+            false -> 0
+        };
+        let c_code: i32 = match {
+            !st.active -> 0,
+            st.req_overflow || st.resp_overflow -> 4,
+            _ -> emit_dir_frames(st, @st.req_data[..req_len], true, first, line, counts, 0, MAX_GRPC_PER_DIR)
+        };
+        let s_code: i32 = match c_code == 0 && st.active {
+            true -> emit_dir_frames(st, @st.resp_data[..resp_len], false, first, line, counts, 0, MAX_GRPC_PER_DIR),
+            false -> c_code
+        };
+        transition s_code != 0 {
+            true -> s_code,
+            false -> walk_streams(work, first, line, counts, idx + 1)
+        }
+    }
+
+    machine emit_dir_frames(
+        st: @H2StreamSlot,
+        data: @[u8],
+        is_client: bool8,
+        first: u64,
+        line: @mutable |out|::Line,
+        counts: @mutable GrpcCounts,
+        pos: u64,
+        fuel: u64
+    ) -> i32
+        requires pos <= data.length
+        reaches |io|::StandardOutput
+        terminates by fuel
+    {
+        transition {
+            pos == data.length -> 0,
+            fuel == 0 -> 4,
+            _ -> decode_one_grpc(st, data, is_client, first, line, counts, pos, fuel)
+        }
+    }
+
+    machine decode_one_grpc(
+        st: @H2StreamSlot,
+        data: @[u8],
+        is_client: bool8,
+        first: u64,
+        line: @mutable |out|::Line,
+        counts: @mutable GrpcCounts,
+        pos: u64,
+        fuel: u64
+    ) -> i32
+        requires pos < data.length && fuel > 0
+        reaches |io|::StandardOutput
+        terminates by fuel
+    {
+        let gf: |rpc|::GrpcFrame = |rpc|::decode_grpc_frame(@data[pos..]);
+        transition gf.status != |rpc|::OK {
+            true -> 20,
+            false -> emit_grpc_row(st, data, is_client, first, line, counts, pos, gf, fuel)
+        }
+    }
+
+    machine emit_grpc_row(
+        st: @H2StreamSlot,
+        data: @[u8],
+        is_client: bool8,
+        first: u64,
+        line: @mutable |out|::Line,
+        counts: @mutable GrpcCounts,
+        pos: u64,
+        gf: |rpc|::GrpcFrame,
+        fuel: u64
+    ) -> i32
+        requires pos < data.length && fuel > 0
+        requires gf.payload_offset == 5 && gf.total_length >= 5 && gf.total_length <= data.length - pos
+        reaches |io|::StandardOutput
+        terminates by fuel
+    {
+        let frame_data: @[u8] = @data[pos..];
+        let body_end: u64 = pos + gf.total_length;
+        let pb: |rpc|::ProtobufMessage = match gf.compressed {
+            true -> |rpc|::ProtobufMessage { status: |rpc|::OK, .. },
+            false -> |rpc|::decode_protobuf_fields(@frame_data[5..gf.total_length])
+        };
+        let pb_ok: bool8 = gf.compressed || pb.status == |rpc|::OK;
+        let wrote: bool8 = match pb_ok {
+            false -> false,
+            true -> {
+                |out|::begin(line, "grpc_decrypted");
+                |out|::attribute(line, "first", first);
+                match is_client {
+                    true -> |out|::text(line, ",\"from\":\"a\""),
+                    false -> |out|::text(line, ",\"from\":\"b\"")
+                };
+                |out|::attribute(line, "stream", st.stream_id);
+                let plen: u64 = match st.path_len <= 256 {
+                    true -> st.path_len,
+                    false -> 0
+                };
+                match plen > 0 {
+                    true -> {
+                        |out|::text(line, ",\"path\":\"");
+                        write_json_escaped(line, @st.path[..plen], 0);
+                        |out|::text(line, "\"");
+                    },
+                    false -> {}
+                };
+                match !is_client && st.http_status_len > 0 && st.http_status_len <= 8 {
+                    true -> {
+                        |out|::text(line, ",\"http_status\":\"");
+                        write_json_escaped(line, @st.http_status[..st.http_status_len], 0);
+                        |out|::text(line, "\"");
+                    },
+                    false -> {}
+                };
+                match !is_client && st.has_grpc_status && st.grpc_status_len <= 16 {
+                    true -> {
+                        |out|::text(line, ",\"grpc_status\":\"");
+                        write_json_escaped(line, @st.grpc_status[..st.grpc_status_len], 0);
+                        |out|::text(line, "\"");
+                    },
+                    false -> {}
+                };
+                match gf.compressed {
+                    true -> |out|::text(line, ",\"compressed\":true"),
+                    false -> |out|::text(line, ",\"compressed\":false")
+                };
+                |out|::attribute(line, "message_length", gf.message_length as u64);
+                |out|::attribute(line, "protobuf_fields", pb.field_count);
+                |out|::text(line, ",\"fields\":[");
+                append_pb_fields(line, @pb, 0);
+                |out|::text(line, "]}\n");
+                match is_client {
+                    true -> {
+                        counts.requests = counts.requests +| 1;
+                    },
+                    false -> {
+                        counts.responses = counts.responses +| 1;
+                    }
+                };
+                |out|::write_line(line)
+            }
+        };
+        transition {
+            !pb_ok -> 20,
+            !wrote -> 6,
+            _ -> emit_dir_frames(st, data, is_client, first, line, counts, body_end, fuel - 1)
+        }
+    }
+}
+
+data DohCounts [copy] {
+    queries: u64;
+    responses: u64;
+}
+
+// Emit decrypted RFC 8484 DoH messages over HTTP/1.1 or HTTP/2 TLS sessions.
+public machine emit_doh(
+    client_bytes: @[u8],
+    server_bytes: @[u8],
+    first: u64,
+    prefer_h2: bool8,
+    line: @mutable |out|::Line
+) -> i32
+    reaches |vm|::OsPageMemory + |io|::StandardOutput
+{
+    let is_h2: bool8 = prefer_h2 || (client_bytes.length >= 24 && |slice|::bytes_equal(@client_bytes[..24], "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"));
+    let code: i32 = match |pages|::allocate_zeroed::<AppWork>(1) {
+        |pages|::ZeroedAllocation::Failed -> 4,
+        |pages|::ZeroedAllocation::Ready { storage } -> {
+            mutable buf: |pages|::PageBuffer<AppWork> = move storage;
+            let works: @mutable [AppWork] = |pages|::as_mut_slice::<AppWork>(@mutable buf);
+            let inner: i32 = match works.length == 1 {
+                true ->
+                    match is_h2 {
+                        true -> run_doh_h2(@mutable works[0], client_bytes, server_bytes, first, line),
+                        false -> run_doh_h1(@mutable works[0], client_bytes, server_bytes, first, line)
+                    },
+                false -> 4
+            };
+            |pages|::release_plain::<AppWork>(move buf);
+            inner
+        }
+    };
+    code
+}
+
+machine emit_doh_row(
+    line: @mutable |out|::Line,
+    first: u64,
+    from_client: bool8,
+    http_ver: @[u8],
+    stream_id: u64,
+    dns_bytes: @[u8]
+) -> i32
+    reaches |io|::StandardOutput
+{
+    |out|::begin(line, "doh_decrypted");
+    |out|::attribute(line, "first", first);
+    match from_client {
+        true -> |out|::text(line, ",\"from\":\"a\""),
+        false -> |out|::text(line, ",\"from\":\"b\"")
+    };
+    |out|::text(line, ",\"http_version\":\"");
+    |out|::text(line, http_ver);
+    |out|::text(line, "\"");
+    |out|::attribute(line, "stream", stream_id);
+    let ok: bool8 = emit_dns_fields(line, dns_bytes);
+    let code: i32 = match ok {
+        false -> 20,
+        true -> {
+            |out|::text(line, "}\n");
+            match |out|::write_line(line) {
+                true -> 0,
+                false -> 6
+            }
+        }
+    };
+    code
+}
+
+machine emit_doh_summary(
+    line: @mutable |out|::Line,
+    first: u64,
+    http_ver: @[u8],
+    counts: @DohCounts
+) -> i32
+    reaches |io|::StandardOutput
+{
+    |out|::begin(line, "doh_decrypted_summary");
+    |out|::attribute(line, "first", first);
+    |out|::text(line, ",\"http_version\":\"");
+    |out|::text(line, http_ver);
+    |out|::text(line, "\"");
+    |out|::attribute(line, "queries", counts.queries);
+    |out|::attribute(line, "responses", counts.responses);
+    |out|::text(line, ",\"status\":\"ok\"}\n");
+    let wrote: bool8 = |out|::write_line(line);
+    transition wrote {
+        true -> 0,
+        false -> 6
+    }
+}
+
+machine run_doh_h2(
+    work: @mutable AppWork,
+    client_bytes: @[u8],
+    server_bytes: @[u8],
+    first: u64,
+    line: @mutable |out|::Line
+) -> i32
+    reaches |io|::StandardOutput
+{
+    let has_preface: bool8 = client_bytes.length >= 24 && |slice|::bytes_equal(@client_bytes[..24], "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    transition !has_preface {
+        true -> 20,
+        false -> parse_and_emit(work, client_bytes, server_bytes, first, line)
+    }
+
+    machine parse_and_emit(
+        work: @mutable AppWork,
+        client_bytes: @[u8],
+        server_bytes: @[u8],
+        first: u64,
+        line: @mutable |out|::Line
+    ) -> i32
+        requires client_bytes.length >= 24
+        reaches |io|::StandardOutput
+    {
+        let c_ok: bool8 = parse_h2_direction(work, client_bytes, true, 24);
+        let s_ok: bool8 = match c_ok {
+            true -> parse_h2_direction(work, server_bytes, false, 0),
+            false -> false
+        };
+        mutable counts: DohCounts;
+        let code: i32 = match s_ok && work.stream_count > 0 {
+            true -> walk(work, first, line, @mutable counts, 0),
+            false -> 20
+        };
+        transition code != 0 {
+            true -> code,
+            false -> emit_doh_summary(line, first, "2", @counts)
+        }
+    }
+
+    machine walk(
+        work: @mutable AppWork,
+        first: u64,
+        line: @mutable |out|::Line,
+        counts: @mutable DohCounts,
+        idx: u64
+    ) -> i32
+        requires idx <= MAX_STREAMS
+        reaches |io|::StandardOutput
+        terminates by MAX_STREAMS - idx
+    {
+        transition idx == MAX_STREAMS || idx >= work.stream_count {
+            true -> 0,
+            false -> emit_slot(work, first, line, counts, idx)
+        }
+    }
+
+    machine emit_slot(
+        work: @mutable AppWork,
+        first: u64,
+        line: @mutable |out|::Line,
+        counts: @mutable DohCounts,
+        idx: u64
+    ) -> i32
+        requires idx < MAX_STREAMS
+        reaches |io|::StandardOutput
+        terminates by MAX_STREAMS - idx
+    {
+        let active: bool8 = work.streams[idx].active;
+        let sid: u64 = work.streams[idx].stream_id;
+        let req_len: u64 = match work.streams[idx].req_len <= MAX_STREAM_DATA {
+            true -> work.streams[idx].req_len,
+            false -> 0
+        };
+        let resp_len: u64 = match work.streams[idx].resp_len <= MAX_STREAM_DATA {
+            true -> work.streams[idx].resp_len,
+            false -> 0
+        };
+        let plen: u64 = match work.streams[idx].path_len <= 256 {
+            true -> work.streams[idx].path_len,
+            false -> 0
+        };
+        let q_code: i32 = match {
+            !active -> 0,
+            req_len > 0 -> {
+                let r: i32 = emit_doh_row(line, first, true, "2", sid, @work.streams[idx].req_data[..req_len]);
+                match r == 0 {
+                    true -> {
+                        counts.queries = counts.queries +| 1;
+                    },
+                    false -> {}
+                };
+                r
+            },
+            plen > 0 -> {
+                let dlen: u64 = decode_base64url_dns(@work.streams[idx].path[..plen], @mutable work.dns_scratch[..]);
+                match dlen > 0 {
+                    true -> {
+                        let r: i32 = emit_doh_row(line, first, true, "2", sid, @work.dns_scratch[..dlen]);
+                        match r == 0 {
+                            true -> {
+                                counts.queries = counts.queries +| 1;
+                            },
+                            false -> {}
+                        };
+                        r
+                    },
+                    false -> 0
+                }
+            },
+            _ -> 0
+        };
+        let a_code: i32 = match q_code == 0 && active && resp_len > 0 {
+            true -> {
+                let r: i32 = emit_doh_row(line, first, false, "2", sid, @work.streams[idx].resp_data[..resp_len]);
+                match r == 0 {
+                    true -> {
+                        counts.responses = counts.responses +| 1;
+                    },
+                    false -> {}
+                };
+                r
+            },
+            false -> q_code
+        };
+        transition a_code != 0 {
+            true -> a_code,
+            false -> walk(work, first, line, counts, idx + 1)
+        }
+    }
+}
+
+machine gather_h1_body(
+    src: @[u8],
+    msg: @|h1|::Message,
+    dst: @mutable [u8],
+    part_idx: u64,
+    written: u64
+) -> u64
+    requires part_idx <= 64 && written <= dst.length
+    ensures result <= dst.length
+    terminates by 64u64 - part_idx
+{
+    let done: bool8 = part_idx >= msg.parts || part_idx >= 64;
+    transition done {
+        true -> written,
+        false -> copy_part(src, msg, dst, part_idx, written)
+    }
+
+    machine copy_part(
+        src: @[u8],
+        msg: @|h1|::Message,
+        dst: @mutable [u8],
+        idx: u64,
+        written: u64
+    ) -> u64
+        requires idx < 64 && written <= dst.length
+        ensures result <= dst.length
+        terminates by 64u64 - idx
+    {
+        let sp: |hsyn|::Span = msg.body[idx];
+        let fits: bool8 = sp.offset <= src.length && sp.length <= src.length - sp.offset && sp.length <= dst.length - written;
+        match fits {
+            true -> {
+                _ = |slice|::copy_bytes_range(@src[sp.offset..sp.offset + sp.length], dst, 0, written, sp.length);
+            },
+            false -> {}
+        };
+        transition !fits {
+            true -> 0,
+            false -> gather_h1_body(src, msg, dst, idx + 1, written + sp.length)
+        }
+    }
+}
+
+machine run_doh_h1(
+    work: @mutable AppWork,
+    client_bytes: @[u8],
+    server_bytes: @[u8],
+    first: u64,
+    line: @mutable |out|::Line
+) -> i32
+    reaches |io|::StandardOutput
+{
+    mutable counts: DohCounts;
+    let code: i32 = walk_pairs(work, client_bytes, server_bytes, 0, 0, 1, first, line, @mutable counts, MAX_H1_MSGS);
+    transition {
+        code != 0 -> code,
+        counts.queries == 0 && counts.responses == 0 -> 20,
+        _ -> emit_doh_summary(line, first, "1.1", @counts)
+    }
+
+    machine walk_pairs(
+        work: @mutable AppWork,
+        c_bytes: @[u8],
+        s_bytes: @[u8],
+        c_pos: u64,
+        s_pos: u64,
+        exchange_id: u64,
+        first: u64,
+        line: @mutable |out|::Line,
+        counts: @mutable DohCounts,
+        fuel: u64
+    ) -> i32
+        requires c_pos <= c_bytes.length && s_pos <= s_bytes.length
+        reaches |io|::StandardOutput
+        terminates by fuel
+    {
+        transition {
+            c_pos == c_bytes.length && s_pos == s_bytes.length -> 0,
+            fuel == 0 -> 4,
+            c_pos == c_bytes.length || s_pos == s_bytes.length -> 20,
+            _ -> step_pair(work, c_bytes, s_bytes, c_pos, s_pos, exchange_id, first, line, counts, fuel)
+        }
+    }
+
+    machine step_pair(
+        work: @mutable AppWork,
+        c_bytes: @[u8],
+        s_bytes: @[u8],
+        c_pos: u64,
+        s_pos: u64,
+        exchange_id: u64,
+        first: u64,
+        line: @mutable |out|::Line,
+        counts: @mutable DohCounts,
+        fuel: u64
+    ) -> i32
+        requires c_pos < c_bytes.length && s_pos < s_bytes.length && fuel > 0
+        reaches |io|::StandardOutput
+        terminates by fuel
+    {
+        mutable req_s: |h1|::Stream;
+        let req_st: u8 = |h1|::feed(@mutable req_s, @c_bytes[c_pos..], true);
+        let req_ok: bool8 = req_st == |h1|::OK && !req_s.message.is_response && req_s.message.consumed > 0 && req_s.message.consumed <= c_bytes.length - c_pos;
+        let q_len: u64 = match {
+            !req_ok -> 0,
+            req_s.message.body_length > 0 -> gather_h1_body(@c_bytes[c_pos..], @req_s.message, @mutable work.dns_scratch[..], 0, 0),
+            req_s.message.target.offset <= c_bytes.length - c_pos && req_s.message.target.length <= (c_bytes.length - c_pos) - req_s.message.target.offset ->
+                decode_base64url_dns(
+                    @c_bytes[c_pos + req_s.message.target.offset..c_pos + req_s.message.target.offset + req_s.message.target.length],
+                    @mutable work.dns_scratch[..]
+                ),
+            _ -> 0
+        };
+        let q_code: i32 = match req_ok && q_len > 0 {
+            true -> {
+                let r: i32 = emit_doh_row(line, first, true, "1.1", exchange_id, @work.dns_scratch[..q_len]);
+                match r == 0 {
+                    true -> {
+                        counts.queries = counts.queries +| 1;
+                    },
+                    false -> {}
+                };
+                r
+            },
+            false -> 20
+        };
+        mutable resp_s: |h1|::Stream;
+        let resp_st: u8 = match q_code == 0 {
+            true -> |h1|::feed(@mutable resp_s, @s_bytes[s_pos..], true),
+            false -> |h1|::INVALID
+        };
+        let resp_ok: bool8 = q_code == 0 && resp_st == |h1|::OK && resp_s.message.is_response && resp_s.message.consumed > 0 && resp_s.message.consumed <= s_bytes.length - s_pos;
+        let a_len: u64 = match resp_ok && resp_s.message.body_length > 0 {
+            true -> gather_h1_body(@s_bytes[s_pos..], @resp_s.message, @mutable work.dns_scratch[..], 0, 0),
+            false -> 0
+        };
+        let a_code: i32 = match {
+            q_code != 0 -> q_code,
+            !resp_ok || a_len == 0 -> 20,
+            _ -> {
+                let r: i32 = emit_doh_row(line, first, false, "1.1", exchange_id, @work.dns_scratch[..a_len]);
+                match r == 0 {
+                    true -> {
+                        counts.responses = counts.responses +| 1;
+                    },
+                    false -> {}
+                };
+                r
+            }
+        };
+        let req_used: u64 = req_s.message.consumed;
+        let resp_used: u64 = resp_s.message.consumed;
+        let c_rem: u64 = c_bytes.length - c_pos;
+        let s_rem: u64 = s_bytes.length - s_pos;
+        transition {
+            a_code != 0 -> a_code,
+            !req_ok || !resp_ok || req_used > c_rem || resp_used > s_rem -> 20,
+            _ -> walk_pairs(work, c_bytes, s_bytes, c_pos + req_used, s_pos + resp_used, exchange_id +| 1, first, line, counts, fuel - 1)
+        }
+    }
+}
+
+// Emit decrypted RFC 7858 DNS-over-TLS (2-byte big-endian length-prefixed DNS messages).
+public machine emit_dot(
+    client_bytes: @[u8],
+    server_bytes: @[u8],
+    first: u64,
+    line: @mutable |out|::Line
+) -> i32
+    reaches |io|::StandardOutput
+{
+    mutable counts: DohCounts;
+    let c_code: i32 = walk_dot_dir(client_bytes, true, first, line, @mutable counts, 0, MAX_H1_MSGS);
+    let s_code: i32 = match c_code == 0 {
+        true -> walk_dot_dir(server_bytes, false, first, line, @mutable counts, 0, MAX_H1_MSGS),
+        false -> c_code
+    };
+    let final_code: i32 = match {
+        s_code != 0 -> s_code,
+        counts.queries == 0 && counts.responses == 0 -> 20,
+        _ -> {
+            |out|::begin(line, "dot_decrypted_summary");
+            |out|::attribute(line, "first", first);
+            |out|::attribute(line, "queries", counts.queries);
+            |out|::attribute(line, "responses", counts.responses);
+            |out|::text(line, ",\"status\":\"ok\"}\n");
+            match |out|::write_line(line) {
+                true -> 0,
+                false -> 6
+            }
+        }
+    };
+    final_code
+
+    machine walk_dot_dir(
+        bytes: @[u8],
+        from_client: bool8,
+        first: u64,
+        line: @mutable |out|::Line,
+        counts: @mutable DohCounts,
+        pos: u64,
+        fuel: u64
+    ) -> i32
+        requires pos <= bytes.length
+        reaches |io|::StandardOutput
+        terminates by fuel
+    {
+        transition {
+            pos == bytes.length -> 0,
+            fuel == 0 -> 4,
+            bytes.length - pos < 2 -> 20,
+            _ -> step_dot_msg(bytes, from_client, first, line, counts, pos, fuel)
+        }
+    }
+
+    machine step_dot_msg(
+        bytes: @[u8],
+        from_client: bool8,
+        first: u64,
+        line: @mutable |out|::Line,
+        counts: @mutable DohCounts,
+        pos: u64,
+        fuel: u64
+    ) -> i32
+        requires pos < bytes.length && bytes.length - pos >= 2 && fuel > 0
+        reaches |io|::StandardOutput
+        terminates by fuel
+    {
+        let rem: @[u8] = @bytes[pos..];
+        let mlen: u64 = ((rem[0] as u64) * 256) + (rem[1] as u64);
+        let fits: bool8 = mlen >= 12 && mlen <= rem.length - 2;
+        let step_code: i32 = match fits {
+            false -> 20,
+            true -> {
+                |out|::begin(line, "dot_decrypted");
+                |out|::attribute(line, "first", first);
+                match from_client {
+                    true -> |out|::text(line, ",\"from\":\"a\""),
+                    false -> |out|::text(line, ",\"from\":\"b\"")
+                };
+                let ok: bool8 = emit_dns_fields(line, @rem[2..2 + mlen]);
+                match ok {
+                    false -> 20,
+                    true -> {
+                        |out|::text(line, "}\n");
+                        match from_client {
+                            true -> {
+                                counts.queries = counts.queries +| 1;
+                            },
+                            false -> {
+                                counts.responses = counts.responses +| 1;
+                            }
+                        };
+                        match |out|::write_line(line) {
+                            true -> 0,
+                            false -> 6
+                        }
+                    }
+                }
+            }
+        };
+        let wire_len: u64 = 2 + mlen;
+        transition {
+            !fits -> 20,
+            step_code != 0 -> step_code,
+            _ -> walk_dot_dir(bytes, from_client, first, line, counts, pos + wire_len, fuel - 1)
+        }
+    }
+}

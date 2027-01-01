@@ -10,6 +10,7 @@ use decryption.omg;
 use expansion.omg;
 use input.omg;
 use output.omg as out;
+use views/decrypt/tls_apps.omg;
 use {network_conversations}/observe.omg as flows;
 use {network_http}/method.omg as http_verb;
 use {network_http}/syntax.omg as http_syntax;
@@ -43,6 +44,11 @@ public const MODE_EVENTS: u8 = 0;
 public const MODE_OBJECTS: u8 = 1;
 public const MODE_OBJECT: u8 = 2;
 public const MODE_DECODED: u8 = 3;
+public const MODE_DOQ: u8 = 4;
+public const MODE_H3_DOH: u8 = 5;
+
+const MAX_DOQ_STREAMS: u64 = 16;
+const MAX_DOQ_BUF: u64 = 4096;
 
 const MAX_KEYLOG_BYTES: u64 = 131072;
 const MAX_CONNS: u64 = 16;
@@ -192,6 +198,22 @@ data Work {
     # 33 stream_written: u64;
     # 34 stream_expected: u64;
     # 35 stream_failed: bool8;
+    # 36 doq_streams: [DoqStream; 16];
+    # 37 doq_stream_count: u64;
+    # 38 dns_scratch: [u8; 4096];
+}
+
+data DoqStream {
+    # 1 active: bool8;
+    # 2 conn_id: u64;
+    # 3 stream_id: u64;
+    # 4 is_client: bool8;
+    # 5 buf: [u8; 4096];
+    # 6 len: u64;
+    # 7 fin: bool8;
+    # 8 overflow: bool8;
+    # 9 path: [u8; 256];
+    # 10 path_len: u64;
 }
 
 data Pass1Plan [copy] {
@@ -553,6 +575,8 @@ machine open_and_scan(
                     emit_summary(@mutable work.line, @work.summary, work.decode_http3);
                     Pass1Plan { code: 0, .. }
                 },
+                work.output_mode == MODE_DOQ -> Pass1Plan { code: finalize_doq(work), .. },
+                work.output_mode == MODE_H3_DOH -> Pass1Plan { code: finalize_h3_doh(work), .. },
                 _ -> finalize_http3_objects(work)
             }
         },
@@ -2023,6 +2047,10 @@ machine walk_frames(
                             true -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, pkt_kind, quic_pn, frame),
                             false -> {}
                         };
+                        match work.output_mode == MODE_DOQ && space == SPACE_APP && frame.data_offset <= frame.data_end && frame.data_end <= plain_len {
+                            true -> ingest_doq_stream(work, conn_id, is_client, frame.stream_id, frame.offset, frame.data_offset, frame.data_end, frame.fin),
+                            false -> {}
+                        };
                         match work.decode_http3 && space == SPACE_APP && slot < MAX_H3_CONNS && frame.data_offset <= frame.data_end && frame.data_end <= plain_len {
                             true ->
                                 ingest_http3_stream(
@@ -2756,6 +2784,7 @@ machine ingest_http3_stream(
                             },
                             false -> {}
                         },
+                    work.output_mode == MODE_H3_DOH -> record_h3_doh_event(work, conn_id, ev),
                     _ -> record_http3_event(work, conn_id, ev)
                 },
             false -> {}
@@ -3245,5 +3274,428 @@ machine write_h3_object_parts(
         part_index == entry.count -> 0,
         !ok || part_index >= 64 -> 6,
         _ -> write_h3_object_parts(entry, bytes, part_index + 1)
+    }
+}
+
+machine find_or_alloc_doq_stream(
+    work: @mutable Work,
+    conn_id: u64,
+    stream_id: u64,
+    is_client: bool8
+) -> u64
+    ensures result <= MAX_DOQ_STREAMS
+{
+    scan(work, conn_id, stream_id, is_client, 0)
+
+    machine scan(
+        work: @mutable Work,
+        cid: u64,
+        sid: u64,
+        cli: bool8,
+        idx: u64
+    ) -> u64
+        requires idx <= MAX_DOQ_STREAMS
+        ensures result <= MAX_DOQ_STREAMS
+        terminates by MAX_DOQ_STREAMS - idx
+    {
+        transition {
+            idx == MAX_DOQ_STREAMS -> MAX_DOQ_STREAMS,
+            work.doq_streams[idx].active && work.doq_streams[idx].conn_id == cid && work.doq_streams[idx].stream_id == sid && work.doq_streams[idx].is_client == cli ->
+                idx,
+            !work.doq_streams[idx].active -> alloc(work, cid, sid, cli, idx),
+            _ -> scan(work, cid, sid, cli, idx + 1)
+        }
+    }
+
+    machine alloc(
+        work: @mutable Work,
+        cid: u64,
+        sid: u64,
+        cli: bool8,
+        idx: u64
+    ) -> u64
+        requires idx < MAX_DOQ_STREAMS
+        ensures result == idx
+    {
+        work.doq_streams[idx].active = true;
+        work.doq_streams[idx].conn_id = cid;
+        work.doq_streams[idx].stream_id = sid;
+        work.doq_streams[idx].is_client = cli;
+        match work.doq_stream_count <= idx {
+            true -> {
+                work.doq_stream_count = idx + 1;
+            },
+            false -> {}
+        };
+        idx
+    }
+}
+
+machine ingest_doq_stream(
+    work: @mutable Work,
+    conn_id: u64,
+    is_client: bool8,
+    stream_id: u64,
+    stream_offset: u64,
+    data_start: u64,
+    data_end: u64,
+    fin: bool8
+)
+    requires data_start <= data_end && data_end <= |decryption|::MAX_RECORD_CIPHERTEXT
+{
+    // RFC 9250 §4.2: DoQ queries/responses travel on client-initiated bidirectional streams (stream_id % 4 == 0).
+    let is_cli_bidi: bool8 = (stream_id & 3u64) == 0u64;
+    let slot: u64 = match is_cli_bidi {
+        true -> find_or_alloc_doq_stream(work, conn_id, stream_id, is_client),
+        false -> MAX_DOQ_STREAMS
+    };
+    match slot < MAX_DOQ_STREAMS {
+        true -> {
+            let chunk_len: u64 = data_end - data_start;
+            let fits: bool8 = stream_offset <= MAX_DOQ_BUF && chunk_len <= MAX_DOQ_BUF - stream_offset;
+            match fits {
+                true -> {
+                    _ = |slice|::copy_bytes_range(@work.plaintext[data_start..data_end], @mutable work.doq_streams[slot].buf[..], 0, stream_offset, chunk_len);
+                    let end_off: u64 = stream_offset + chunk_len;
+                    match end_off > work.doq_streams[slot].len {
+                        true -> {
+                            work.doq_streams[slot].len = end_off;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {
+                    work.doq_streams[slot].overflow = true;
+                }
+            };
+            match fin {
+                true -> {
+                    work.doq_streams[slot].fin = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine record_h3_doh_event(
+    work: @mutable Work,
+    conn_id: u64,
+    ev: |h3|::Event
+) {
+    match {
+        ev.kind == |h3|::EVENT_ERROR -> {
+            work.h3_error = true;
+        },
+        ev.kind == |h3|::EVENT_HEADERS && ev.is_client -> {
+            let slot: u64 = find_or_alloc_doq_stream(work, conn_id, ev.stream_id, true);
+            match slot < MAX_DOQ_STREAMS {
+                true -> {
+                    copy_h3_path(work, slot, 0);
+                },
+                false -> {}
+            };
+        },
+        ev.kind == |h3|::EVENT_DATA -> {
+            let slot: u64 = find_or_alloc_doq_stream(work, conn_id, ev.stream_id, ev.is_client);
+            let dlen: u64 = match ev.aux1 <= MAX_H3_DATA_SCRATCH {
+                true -> ev.aux1,
+                false -> 0
+            };
+            match slot < MAX_DOQ_STREAMS && dlen > 0 {
+                true -> {
+                    let used: u64 = work.doq_streams[slot].len;
+                    match used <= MAX_DOQ_BUF && dlen <= MAX_DOQ_BUF - used {
+                        true -> {
+                            _ = |slice|::copy_bytes_range(@work.h3_data_scratch[..dlen], @mutable work.doq_streams[slot].buf[..], 0, used, dlen);
+                            work.doq_streams[slot].len = used + dlen;
+                        },
+                        false -> {
+                            work.doq_streams[slot].overflow = true;
+                        }
+                    };
+                },
+                false -> {}
+            };
+        },
+        ev.kind == |h3|::EVENT_STREAM_FIN -> {
+            let slot: u64 = find_or_alloc_doq_stream(work, conn_id, ev.stream_id, ev.is_client);
+            match slot < MAX_DOQ_STREAMS {
+                true -> {
+                    work.doq_streams[slot].fin = true;
+                },
+                false -> {}
+            };
+        },
+        _ -> {}
+    };
+
+    machine copy_h3_path(
+        work: @mutable Work,
+        slot: u64,
+        idx: u64
+    )
+        requires slot < MAX_DOQ_STREAMS && idx <= 128
+        terminates by 128u64 - idx
+    {
+        let done: bool8 = idx >= work.h3_block.count || idx >= 128;
+        transition done {
+            true -> {},
+            false -> step_path(work, slot, idx)
+        }
+    }
+
+    machine step_path(
+        work: @mutable Work,
+        slot: u64,
+        idx: u64
+    )
+        requires slot < MAX_DOQ_STREAMS && idx < 128
+        terminates by 128u64 - idx
+    {
+        let f: |qpack|::Field = work.h3_block.fields[idx];
+        let valid: bool8 = f.start <= f.middle && f.middle <= f.end && f.end <= work.h3_block.size && work.h3_block.size <= 16384;
+        match valid && |http_syntax|::same(@work.h3_block.bytes[..], f.start, f.middle, ":path", false) {
+            true -> {
+                let vlen: u64 = f.end - f.middle;
+                let clen: u64 = match vlen <= 256 {
+                    true -> vlen,
+                    false -> 256
+                };
+                _ = |slice|::copy_bytes_range(@work.h3_block.bytes[f.middle..f.end], @mutable work.doq_streams[slot].path[..], 0, 0, clen);
+                work.doq_streams[slot].path_len = clen;
+            },
+            false -> {}
+        };
+        copy_h3_path(work, slot, idx + 1)
+    }
+}
+
+data QuicDnsCounts [copy] {
+    queries: u64;
+    responses: u64;
+}
+
+machine finalize_doq(
+    work: @mutable Work
+) -> i32
+    reaches |io|::StandardOutput
+{
+    mutable counts: QuicDnsCounts;
+    let code: i32 = walk_doq(work, @mutable counts, 0);
+    let final_code: i32 = match {
+        code != 0 -> code,
+        counts.queries == 0 && counts.responses == 0 -> 20,
+        _ -> {
+            |out|::begin(@mutable work.line, "doq_decrypted_summary");
+            |out|::attribute(@mutable work.line, "connections", work.summary.connections);
+            |out|::attribute(@mutable work.line, "queries", counts.queries);
+            |out|::attribute(@mutable work.line, "responses", counts.responses);
+            |out|::text(@mutable work.line, ",\"status\":\"ok\"}\n");
+            match |out|::write_line(@work.line) {
+                true -> 0,
+                false -> 6
+            }
+        }
+    };
+    final_code
+
+    machine walk_doq(
+        work: @mutable Work,
+        counts: @mutable QuicDnsCounts,
+        idx: u64
+    ) -> i32
+        requires idx <= MAX_DOQ_STREAMS
+        reaches |io|::StandardOutput
+        terminates by MAX_DOQ_STREAMS - idx
+    {
+        transition idx == MAX_DOQ_STREAMS || idx >= work.doq_stream_count {
+            true -> 0,
+            false -> emit_one_doq(work, counts, idx)
+        }
+    }
+
+    machine emit_one_doq(
+        work: @mutable Work,
+        counts: @mutable QuicDnsCounts,
+        idx: u64
+    ) -> i32
+        requires idx < MAX_DOQ_STREAMS
+        reaches |io|::StandardOutput
+        terminates by MAX_DOQ_STREAMS - idx
+    {
+        let active: bool8 = work.doq_streams[idx].active;
+        let slen: u64 = match work.doq_streams[idx].len <= MAX_DOQ_BUF {
+            true -> work.doq_streams[idx].len,
+            false -> 0
+        };
+        let overflow: bool8 = work.doq_streams[idx].overflow;
+        let cid: u64 = work.doq_streams[idx].conn_id;
+        let sid: u64 = work.doq_streams[idx].stream_id;
+        let is_cli: bool8 = work.doq_streams[idx].is_client;
+        let msg_len: u64 = match slen >= 2 {
+            true -> ((work.doq_streams[idx].buf[0] as u64) * 256) + (work.doq_streams[idx].buf[1] as u64),
+            false -> 0
+        };
+        let len_ok: bool8 = slen >= 2 && msg_len >= 12 && 2 + msg_len == slen;
+        let code: i32 = match {
+            !active || slen == 0 -> 0,
+            overflow -> 4,
+            !len_ok -> 20,
+            _ -> {
+                |out|::begin(@mutable work.line, "doq_decrypted");
+                |out|::attribute(@mutable work.line, "connection", cid);
+                json_string(
+                    @mutable work.line,
+                    "direction",
+                    match is_cli {
+                        true -> "client",
+                        false -> "server"
+                    }
+                );
+                |out|::attribute(@mutable work.line, "stream_id", sid);
+                let ok: bool8 = |tls_apps|::emit_dns_fields(@mutable work.line, @work.doq_streams[idx].buf[2..2 + msg_len]);
+                match ok {
+                    false -> 20,
+                    true -> {
+                        |out|::text(@mutable work.line, "}\n");
+                        match is_cli {
+                            true -> {
+                                counts.queries = counts.queries +| 1;
+                            },
+                            false -> {
+                                counts.responses = counts.responses +| 1;
+                            }
+                        };
+                        match |out|::write_line(@work.line) {
+                            true -> 0,
+                            false -> 6
+                        }
+                    }
+                }
+            }
+        };
+        transition code != 0 {
+            true -> code,
+            false -> walk_doq(work, counts, idx + 1)
+        }
+    }
+}
+
+machine finalize_h3_doh(
+    work: @mutable Work
+) -> i32
+    reaches |io|::StandardOutput
+{
+    mutable counts: QuicDnsCounts;
+    let code: i32 = match work.h3_error || work.h3_overflow {
+        true -> 20,
+        false -> walk_h3_doh(work, @mutable counts, 0)
+    };
+    let final_code: i32 = match {
+        code != 0 -> code,
+        counts.queries == 0 && counts.responses == 0 -> 20,
+        _ -> {
+            |out|::begin(@mutable work.line, "doh_decrypted_summary");
+            |out|::attribute(@mutable work.line, "connections", work.summary.connections);
+            |out|::text(@mutable work.line, ",\"http_version\":\"3\"");
+            |out|::attribute(@mutable work.line, "queries", counts.queries);
+            |out|::attribute(@mutable work.line, "responses", counts.responses);
+            |out|::text(@mutable work.line, ",\"status\":\"ok\"}\n");
+            match |out|::write_line(@work.line) {
+                true -> 0,
+                false -> 6
+            }
+        }
+    };
+    final_code
+
+    machine walk_h3_doh(
+        work: @mutable Work,
+        counts: @mutable QuicDnsCounts,
+        idx: u64
+    ) -> i32
+        requires idx <= MAX_DOQ_STREAMS
+        reaches |io|::StandardOutput
+        terminates by MAX_DOQ_STREAMS - idx
+    {
+        transition idx == MAX_DOQ_STREAMS || idx >= work.doq_stream_count {
+            true -> 0,
+            false -> emit_one_h3_doh(work, counts, idx)
+        }
+    }
+
+    machine emit_one_h3_doh(
+        work: @mutable Work,
+        counts: @mutable QuicDnsCounts,
+        idx: u64
+    ) -> i32
+        requires idx < MAX_DOQ_STREAMS
+        reaches |io|::StandardOutput
+        terminates by MAX_DOQ_STREAMS - idx
+    {
+        let active: bool8 = work.doq_streams[idx].active;
+        let slen: u64 = match work.doq_streams[idx].len <= MAX_DOQ_BUF {
+            true -> work.doq_streams[idx].len,
+            false -> 0
+        };
+        let plen: u64 = match work.doq_streams[idx].path_len <= 256 {
+            true -> work.doq_streams[idx].path_len,
+            false -> 0
+        };
+        let overflow: bool8 = work.doq_streams[idx].overflow;
+        let cid: u64 = work.doq_streams[idx].conn_id;
+        let sid: u64 = work.doq_streams[idx].stream_id;
+        let is_cli: bool8 = work.doq_streams[idx].is_client;
+        let use_b64: bool8 = active && slen == 0 && is_cli && plen > 0;
+        let b64_len: u64 = match use_b64 {
+            true -> |tls_apps|::decode_base64url_dns(@work.doq_streams[idx].path[..plen], @mutable work.dns_scratch[..]),
+            false -> 0
+        };
+        let code: i32 = match {
+            !active || (slen == 0 && b64_len == 0) -> 0,
+            overflow -> 4,
+            _ -> {
+                |out|::begin(@mutable work.line, "doh_decrypted");
+                |out|::attribute(@mutable work.line, "connection", cid);
+                json_string(
+                    @mutable work.line,
+                    "direction",
+                    match is_cli {
+                        true -> "client",
+                        false -> "server"
+                    }
+                );
+                |out|::text(@mutable work.line, ",\"http_version\":\"3\"");
+                |out|::attribute(@mutable work.line, "stream_id", sid);
+                let ok: bool8 = match slen > 0 {
+                    true -> |tls_apps|::emit_dns_fields(@mutable work.line, @work.doq_streams[idx].buf[..slen]),
+                    false -> |tls_apps|::emit_dns_fields(@mutable work.line, @work.dns_scratch[..b64_len])
+                };
+                match ok {
+                    false -> 20,
+                    true -> {
+                        |out|::text(@mutable work.line, "}\n");
+                        match is_cli {
+                            true -> {
+                                counts.queries = counts.queries +| 1;
+                            },
+                            false -> {
+                                counts.responses = counts.responses +| 1;
+                            }
+                        };
+                        match |out|::write_line(@work.line) {
+                            true -> 0,
+                            false -> 6
+                        }
+                    }
+                }
+            }
+        };
+        transition code != 0 {
+            true -> code,
+            false -> walk_h3_doh(work, counts, idx + 1)
+        }
     }
 }

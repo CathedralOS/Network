@@ -182,9 +182,9 @@ with `--flows`. The value counter can also request OS pages for an explicit `--c
 
 ## Decrypt a TLS or QUIC session
 
-Opt-in TLS 1.2/1.3 (`--follow FIRST --tls (--keylog FILE | --dsb) [--raw-a | --raw-b | --http | --http2 | --mqtt | --mqtt5 | --dns | [--http | --http2] (--objects | --object N | --decoded N)]`),
-QUIC v1/v2 (`--decode quic PORT --decrypt [--keylog FILE | --dsb] [--http3]`),
-and HTTP/3 (`--decode http3 PORT --decrypt [--keylog FILE | --dsb] [--objects | --object N | --decoded N]`)
+Opt-in TLS 1.2/1.3 (`--follow FIRST --tls (--keylog FILE | --dsb) [--raw-a | --raw-b | --http | --http2 | --dns | --grpc | [--http | --http2] --doh | --websocket [--messages | --message N] | (--mqtt | --mqtt5) [--messages | --message N | --topic N] | [--http | --http2] (--objects | --object N | --decoded N)]`),
+QUIC v1/v2 (`--decode quic PORT --decrypt [--keylog FILE | --dsb] [--http3 [--doh] | --doq]`),
+and HTTP/3 (`--decode http3 PORT --decrypt [--keylog FILE | --dsb] [--doh | --objects | --object N | --decoded N]`)
 decryption lives behind the isolated [decryption boundary](decryption.omg).
 The default `inspect` build selects `Unavailable` with zero OpenSSL bindings
 and refuses decryption requests with exit code 15. The optional
@@ -204,8 +204,14 @@ authentication, emitting `key_generation` and `key_updates`)). With `--http3` (o
 with full RFC 9204 [Dynamic QPACK](../../protocols/http3/qpack_dynamic.omg)
 (emitting `http3_settings`, `http3_qpack_encoder`, `http3_blocked`,
 automatically unblocked `http3_headers`, `http3_data`, and `http3_goaway` JSONL
-records, or cataloging/exporting response bodies via `--objects`, `--object N`,
-and `--decoded N` as described in [HTTP/3 response objects](guides/objects.md#http3-response-objects)).
+records, cataloging/exporting response bodies via `--objects`, `--object N`,
+and `--decoded N` as described in [HTTP/3 response objects](guides/objects.md#http3-response-objects),
+or dissecting RFC 8484 DNS over HTTP/3 via `--doh`). Decrypted application views
+([tls_apps.omg](views/decrypt/tls_apps.omg) and [quic_decrypt.omg](views/decrypt/quic_decrypt.omg))
+dissect DoT (`--dns`), MQTT-TLS (`--mqtt` / `--mqtt5` with `--messages`/`--message N`/`--topic N`),
+WSS (`--websocket` with `--messages`/`--message N`), gRPC/Protobuf over HTTP/2 (`--grpc`),
+DoH over HTTP/1.1, HTTP/2, and HTTP/3 (`--doh`, supporting `POST` and `GET ?dns=<base64url>`),
+and RFC 9250 DoQ (`--doq`), failing closed with exit 20 on malformed inner framing.
 On seekable captures, TLS flows exceeding 1 MiB escalate automatically to
 streaming range-indexed decryption ([tls_large.omg](views/decrypt/tls_large.omg))
 and HTTP/3 responses exceeding 256 KiB or 64 chunks stream via a verified second
