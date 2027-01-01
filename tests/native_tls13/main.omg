@@ -377,10 +377,37 @@ machine parse_hex32(
     }
 }
 
+machine parse_u64_dec(
+    raw: @[u8],
+    idx: u64,
+    acc: u64
+) -> u64
+    requires idx <= raw.length
+    terminates by raw.length - idx
+{
+    let ch: u8 = match idx < raw.length {
+        true -> raw[idx],
+        false -> 0u8
+    };
+    let digit_ok: bool8 = idx < raw.length && ch >= 48u8 && ch <= 57u8 && acc <= 1000000000000;
+    let next_acc: u64 = match digit_ok {
+        true -> (acc * 10) + ((ch - 48u8) as u64),
+        false -> 0
+    };
+    transition {
+        raw.length == 0 -> 0,
+        idx >= raw.length -> acc,
+        !digit_ok -> 0,
+        _ -> parse_u64_dec(raw, idx + 1, next_acc)
+    }
+}
+
 machine connect_tcp(
     race_state: @mutable |race|::Race,
     sockets: |dial|::Live,
-    ca_pub: @[u8; 32]
+    ca_pub: @[u8; 32],
+    has_utc: bool8,
+    utc_now: i64
 ) -> i32
     blocks?
     terminates?
@@ -388,14 +415,16 @@ machine connect_tcp(
     let progress: |dial|::Progress = blocks? |dial|::step(race_state, sockets, 250);
     transition progress {
         |dial|::Progress::Failed -> 10,
-        |dial|::Progress::More { sockets as pending } -> blocks? connect_tcp(race_state, pending, ca_pub),
-        |dial|::Progress::Open { flow } -> blocks? run_tls13(flow, ca_pub)
+        |dial|::Progress::More { sockets as pending } -> blocks? connect_tcp(race_state, pending, ca_pub, has_utc, utc_now),
+        |dial|::Progress::Open { flow } -> blocks? run_tls13(flow, ca_pub, has_utc, utc_now)
     }
 }
 
 machine run_tls13(
     flow: |net|::ConnectedFlow,
-    ca_pub: @[u8; 32]
+    ca_pub: @[u8; 32],
+    has_utc: bool8,
+    utc_now: i64
 ) -> i32
     blocks?
     terminates?
@@ -406,12 +435,14 @@ machine run_tls13(
     mutable ch_buf: [u8; 512];
     let ch_len: u64 = |tls|::client_begin(@mutable st.conn, @rand32, @priv32, "tls13.fixture.test", "http/1.1", true, @mutable ch_buf[..]);
     let ca_ok: bool8 = ch_len > 0 && |tls|::client_set_trusted_ca_ed25519(@mutable st.conn, ca_pub);
-    let rc: i32 = match ca_ok && blocks? write_all(@flow, @ch_buf[0..ch_len], 0) {
+    let time_ok: bool8 = !has_utc || |tls|::client_set_utc_time(@mutable st.conn, utc_now);
+    let rc: i32 = match ca_ok && time_ok && blocks? write_all(@flow, @ch_buf[0..ch_len], 0) {
         true -> blocks? pump(@flow, @mutable st, 200),
         false -> 20
     };
     _ = blocks? |net|::NetworkService::close_flow(flow);
-    let final_rc: i32 = match rc == 0 && (st.conn.cert_verified != 1u8 || st.conn.cv_verified != 1u8) {
+    let time_check_ok: bool8 = !has_utc || st.conn.time_verified == 1u8;
+    let final_rc: i32 = match rc == 0 && (st.conn.cert_verified != 1u8 || st.conn.cv_verified != 1u8 || !time_check_ok) {
         true -> 46,
         false -> rc
     };
@@ -509,7 +540,7 @@ machine build_selftest_cert(
     der
 }
 
-// Exercise all 5 full-curve pure-Omega Ed25519 TLS 1.3 handshake and adversarial refusal paths natively.
+// Exercise all 6 full-curve pure-Omega Ed25519 TLS 1.3 handshake, validity-window, and adversarial refusal paths natively.
 machine run_ed25519_selftest(
 ) -> i32 {
     let leaf_seed: [u8; 32] = fill_const32(0xb1u8);
@@ -528,9 +559,10 @@ machine run_ed25519_selftest(
     mutable app_buf: [u8; 256];
     mutable wire_app: [u8; 256];
 
-    // 1. Positive: full Ed25519 CA + SAN + RFC 8446 §4.4.3 CertificateVerify authenticated handshake
+    // 1. Positive: full Ed25519 CA + SAN + UTC validity window (2026..2036) + RFC 8446 §4.4.3 CertificateVerify
     let ch1: u64 = |tls|::client_begin(@mutable cli, @c_rand, @c_priv, "tls13.example.test", "http/1.1", true, @mutable ch_wire[..]);
     let ca1: bool8 = |tls|::client_set_trusted_ca_ed25519(@mutable cli, @SELFTEST_CA_PUB);
+    let tm1: bool8 = |tls|::client_set_utc_time(@mutable cli, 1800000000i64);
     let sf1: u64 = |tls|::server_accept_client_hello_ed25519(
         @mutable srv,
         @s_rand,
@@ -545,12 +577,16 @@ machine run_ed25519_selftest(
     let e1c: |tls|::StepEvent = |tls|::server_step(@mutable srv, @cli_flight[0..e1b.flight_len], @mutable app_buf[..]);
     let app_w: u64 = |tls|::write_app_data(@mutable cli, "verified-ed25519", @mutable wire_app[..]);
     let e1d: |tls|::StepEvent = |tls|::server_step(@mutable srv, @wire_app[0..app_w], @mutable app_buf[..]);
-    let ok1: bool8 = ca1 && e1b.kind == |tls|::EV_ESTABLISHED && cli.cert_verified == 1u8 && cli.cv_verified == 1u8 && e1c.kind == |tls|::EV_ESTABLISHED
-        && e1d.kind == |tls|::EV_APP_DATA && e1d.app_data_len == 16 && |slice|::bytes_equal(@app_buf[0..16], "verified-ed25519");
+    let ok1: bool8 = ca1 && tm1 && e1b.kind == |tls|::EV_ESTABLISHED && cli.cert_verified == 1u8 && cli.cv_verified == 1u8 && cli.time_verified == 1u8
+        && e1c.kind == |tls|::EV_ESTABLISHED && e1d.kind == |tls|::EV_APP_DATA && e1d.app_data_len == 16 && |slice|::bytes_equal(
+        @app_buf[0..16],
+        "verified-ed25519"
+    );
 
     // 2. MITM replays genuine CA-signed cert but signs CertificateVerify with wrong key -> ERR_BAD_CERT_VERIFY!
     let ch2: u64 = |tls|::client_begin(@mutable cli, @c_rand, @c_priv, "tls13.example.test", "http/1.1", true, @mutable ch_wire[..]);
     _ = |tls|::client_set_trusted_ca_ed25519(@mutable cli, @SELFTEST_CA_PUB);
+    _ = |tls|::client_set_utc_time(@mutable cli, 1800000000i64);
     let sf2: u64 = |tls|::server_accept_client_hello_ed25519(
         @mutable srv,
         @s_rand,
@@ -580,6 +616,40 @@ machine run_ed25519_selftest(
     let e3b: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[e3a.consumed..sf3], @mutable app_buf[..], @mutable cli_flight[..]);
     let ok3: bool8 = e3b.kind == |tls|::EV_ERROR && e3b.error == |tls|::ERR_CERT_MISMATCH && cli.state == |tls|::STATE_FAILED && cli.cert_verified == 0u8;
 
+    // 5. Expired leaf (1s past notAfter 2036-01-01T00:00:00Z = 2082758400) -> ERR_CERT_EXPIRED!
+    let ch5: u64 = |tls|::client_begin(@mutable cli, @c_rand, @c_priv, "tls13.example.test", "http/1.1", true, @mutable ch_wire[..]);
+    _ = |tls|::client_set_trusted_ca_ed25519(@mutable cli, @SELFTEST_CA_PUB);
+    _ = |tls|::client_set_utc_time(@mutable cli, 2082758401i64);
+    let sf5: u64 = |tls|::server_accept_client_hello_ed25519(
+        @mutable srv,
+        @s_rand,
+        @s_priv,
+        @leaf_seed,
+        @leaf_cert[..],
+        @ch_wire[0..ch5],
+        @mutable srv_flight[..]
+    );
+    let e5a: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[0..sf5], @mutable app_buf[..], @mutable cli_flight[..]);
+    let e5b: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[e5a.consumed..sf5], @mutable app_buf[..], @mutable cli_flight[..]);
+    let ok5: bool8 = e5b.kind == |tls|::EV_ERROR && e5b.error == |tls|::ERR_CERT_EXPIRED && cli.state == |tls|::STATE_FAILED && cli.time_verified == 0u8;
+
+    // 6. Not-yet-valid leaf (1s before notBefore 2026-01-01T00:00:00Z = 1767225600) -> ERR_CERT_EXPIRED!
+    let ch6: u64 = |tls|::client_begin(@mutable cli, @c_rand, @c_priv, "tls13.example.test", "http/1.1", true, @mutable ch_wire[..]);
+    _ = |tls|::client_set_trusted_ca_ed25519(@mutable cli, @SELFTEST_CA_PUB);
+    _ = |tls|::client_set_utc_time(@mutable cli, 1767225599i64);
+    let sf6: u64 = |tls|::server_accept_client_hello_ed25519(
+        @mutable srv,
+        @s_rand,
+        @s_priv,
+        @leaf_seed,
+        @leaf_cert[..],
+        @ch_wire[0..ch6],
+        @mutable srv_flight[..]
+    );
+    let e6a: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[0..sf6], @mutable app_buf[..], @mutable cli_flight[..]);
+    let e6b: |tls|::StepEvent = |tls|::client_step(@mutable cli, @srv_flight[e6a.consumed..sf6], @mutable app_buf[..], @mutable cli_flight[..]);
+    let ok6: bool8 = e6b.kind == |tls|::EV_ERROR && e6b.error == |tls|::ERR_CERT_EXPIRED && cli.state == |tls|::STATE_FAILED && cli.time_verified == 0u8;
+
     // 4. 1-bit tamper in leaf tbsCertificate -> CA signature fails (ERR_CERT_MISMATCH)!
     leaf_cert[13] = 0x02u8;
     let ch4: u64 = |tls|::client_begin(@mutable cli, @c_rand, @c_priv, "tls13.example.test", "http/1.1", true, @mutable ch_wire[..]);
@@ -602,6 +672,8 @@ machine run_ed25519_selftest(
         !ok2 -> 62,
         !ok3 -> 63,
         !ok4 -> 64,
+        !ok5 -> 65,
+        !ok6 -> 66,
         _ -> 0
     }
 }
@@ -619,13 +691,45 @@ public machine main()
     let is_selftest: bool8 = arg_len == 10 && |slice|::bytes_equal(@arg_buf[0..10], "--selftest");
     mutable ca_pub: [u8; 32];
     let have_ca: bool8 = !is_selftest && arg_len == 64 && parse_hex32(@arg_buf[0..64], @mutable ca_pub, 0);
+
+    mutable utc_buf: [u8; 32];
+    let utc_read: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2, @mutable utc_buf[..]);
+    let utc_len: u64 = match utc_read {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    let parsed_utc: u64 = match utc_len > 0 && utc_len <= 32 {
+        true -> parse_u64_dec(@utc_buf[0..utc_len], 0, 0),
+        false -> 0
+    };
+    let has_utc: bool8 = parsed_utc > 0 && parsed_utc <= 9999999999999;
+    let utc_now: i64 = match has_utc {
+        true -> parsed_utc as i64,
+        false -> 0i64
+    };
+
+    mutable port_buf: [u8; 16];
+    let port_read: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3, @mutable port_buf[..]);
+    let port_len: u64 = match port_read {
+        |args|::ArgumentRead::Ok { length } -> length,
+        _ -> 0
+    };
+    let parsed_port: u64 = match port_len > 0 && port_len <= 16 {
+        true -> parse_u64_dec(@port_buf[0..port_len], 0, 0),
+        false -> 0
+    };
+    let port: u16 = match parsed_port > 0 && parsed_port <= 65535 {
+        true -> parsed_port as u16,
+        false -> 30770u16
+    };
+
     let code: i32 = match {
         is_selftest -> run_ed25519_selftest(),
         !have_ca -> 9,
         _ -> {
-            let peer: [|race|::Candidate; 1] = [|race|::Candidate { family: 4, octets: [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port: 30770, scope: 0, grant: 77 }];
+            let peer: [|race|::Candidate; 1] = [|race|::Candidate { family: 4, octets: [127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], port: port, scope: 0, grant: 77 }];
             mutable race_state: |race|::Race = |dial|::begin(@peer[..], 4, 50, 10000);
-            blocks? connect_tcp(@mutable race_state, |dial|::Live::Idle { }, @ca_pub)
+            blocks? connect_tcp(@mutable race_state, |dial|::Live::Idle { }, @ca_pub, has_utc, utc_now)
         }
     };
     |proc|::ProcessExit::exit_process(code)

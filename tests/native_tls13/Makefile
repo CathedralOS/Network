@@ -18,15 +18,28 @@ check:
 	  openssl req -new -key srv.key -subj /CN=tls13.fixture.test -out srv.csr 2>/dev/null; \
 	  printf 'subjectAltName=DNS:tls13.fixture.test\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' >ext.cnf; \
 	  openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile ext.cnf -out srv.pem 2>/dev/null; \
+	  openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 9500 -extfile ext.cnf -out long.pem 2>/dev/null; \
 	  ca_hex=$$(openssl pkey -in ca.key -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'); \
 	  test "$${#ca_hex}" -eq 64; \
 	  openssl genpkey -algorithm ED25519 -out wrong_ca.key 2>/dev/null; \
 	  wrong_hex=$$(openssl pkey -in wrong_ca.key -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'); \
 	  test "$${#wrong_hex}" -eq 64 && test "$$ca_hex" != "$$wrong_hex"; \
+	  now_utc=$$(( $$(date -u +%s) + 10 )); \
+	  past_utc=$$(( now_utc - 86400 )); \
+	  expired_utc=$$(( now_utc + 172800 )); \
 	  openssl s_server -quiet -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -alpn http/1.1 -www -accept 127.0.0.1:30770 -cert srv.pem -key srv.key >srv.log 2>&1 & peers+=($$!); \
-	  sleep 0.4; kill -0 "$${peers[0]}"; \
-	  code=0; timeout 20 ../native_tls13 "$$ca_hex" </dev/null || code=$$?; \
+	  openssl s_server -quiet -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -alpn http/1.1 -www -accept 127.0.0.1:30771 -cert long.pem -key srv.key >long.log 2>&1 & peers+=($$!); \
+	  sleep 0.4; kill -0 "$${peers[0]}" "$${peers[1]}"; \
+	  code=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30770 </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then cat srv.log; exit "$$code"; fi; \
-	  bad_code=0; timeout 20 ../native_tls13 "$$wrong_hex" </dev/null || bad_code=$$?; \
+	  bad_code=0; timeout 20 ../native_tls13 "$$wrong_hex" "$$now_utc" 30770 </dev/null || bad_code=$$?; \
 	  if [[ $$bad_code != 55 ]]; then echo "expected untrusted CA refusal 55 (ERR_CERT_MISMATCH), got $$bad_code"; cat srv.log; exit 1; fi; \
-	  echo "PURE-OMEGA TLS 1.3 LIVE INTEROP WITH OPENSSL 3 (ED25519 CA + CERT_VERIFY + ZERO OPENSSL LINKED) PASSED!"
+	  exp_code=0; timeout 20 ../native_tls13 "$$ca_hex" "$$expired_utc" 30770 </dev/null || exp_code=$$?; \
+	  if [[ $$exp_code != 59 ]]; then echo "expected expired UTCTime refusal 59 (ERR_CERT_EXPIRED), got $$exp_code"; cat srv.log; exit 1; fi; \
+	  pre_code=0; timeout 20 ../native_tls13 "$$ca_hex" "$$past_utc" 30770 </dev/null || pre_code=$$?; \
+	  if [[ $$pre_code != 59 ]]; then echo "expected not-yet-valid UTCTime refusal 59 (ERR_CERT_EXPIRED), got $$pre_code"; cat srv.log; exit 1; fi; \
+	  gen_ok=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30771 </dev/null || gen_ok=$$?; \
+	  if [[ $$gen_ok != 0 ]]; then echo "expected valid GeneralizedTime (2053) handshake 0, got $$gen_ok"; cat long.log; exit 1; fi; \
+	  gen_exp=0; timeout 20 ../native_tls13 "$$ca_hex" 3000000000 30771 </dev/null || gen_exp=$$?; \
+	  if [[ $$gen_exp != 59 ]]; then echo "expected expired GeneralizedTime (2065) refusal 59 (ERR_CERT_EXPIRED), got $$gen_exp"; cat long.log; exit 1; fi; \
+	  echo "PURE-OMEGA TLS 1.3 LIVE INTEROP WITH OPENSSL 3 (ED25519 CA + RFC 5280 UTCTime/GeneralizedTime VALIDITY + CERT_VERIFY + ZERO OPENSSL LINKED) PASSED!"

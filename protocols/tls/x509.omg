@@ -63,6 +63,11 @@ public data SanEntry [copy] {
     # 2 span: Span;
 }
 
+public data UnixTime [copy] {
+    # 1 ok: bool8;
+    # 2 seconds: i64;
+}
+
 public data X509Cert {
     # 1 valid: bool8;
     # 2 version: u8; // 1, 2, or 3
@@ -98,6 +103,9 @@ public data X509Cert {
     # 32 tbs_der: Span;
     # 33 pubkey_bytes: Span;
     # 34 signature_bytes: Span;
+    # 35 not_before_unix: i64;
+    # 36 not_after_unix: i64;
+    # 37 has_valid_window: bool8;
 }
 
 data Tlv [copy] {
@@ -427,6 +435,165 @@ machine parse_time_tlv(
         true -> tlv,
         false -> Tlv { .. }
     }
+}
+
+machine parse_two_digits(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= bytes.length && bytes.length - offset >= 2
+    ensures result <= 99 || result == 255
+    reaches none
+{
+    let d0: u8 = bytes[offset];
+    let d1: u8 = bytes[offset + 1];
+    let valid: bool8 = d0 >= 48u8 && d0 <= 57u8 && d1 >= 48u8 && d1 <= 57u8;
+    transition valid {
+        true -> (((d0 - 48u8) as u64) * 10) + ((d1 - 48u8) as u64),
+        false -> 255
+    }
+}
+
+machine is_leap_year(
+    year: u64
+) -> bool8
+    reaches none
+{
+    ((year % 4) == 0) && (((year % 100) != 0) || ((year % 400) == 0))
+}
+
+machine days_in_month(
+    year: u64,
+    month: u64
+) -> u64
+    requires month >= 1 && month <= 12
+    ensures result >= 28 && result <= 31
+    reaches none
+{
+    let feb: u64 = match is_leap_year(year) {
+        true -> 29,
+        false -> 28
+    };
+    transition {
+        month == 2 -> feb,
+        month == 4 || month == 6 || month == 9 || month == 11 -> 30,
+        _ -> 31
+    }
+}
+
+// Howard Hinnant's exact civil-to-days algorithm (days since 1970-01-01).
+machine days_from_civil(
+    year: u64,
+    month: u64,
+    day: u64
+) -> i64
+    requires year >= 1 && year <= 9999 && month >= 1 && month <= 12 && day >= 1 && day <= 31
+    ensures result >= -719468i64 && result <= 2932961i64
+    reaches none
+{
+    let y_adj: u64 = match month <= 2 {
+        true -> year - 1,
+        false -> year
+    };
+    let era: u64 = y_adj / 400;
+    let yoe: u64 = y_adj % 400;
+    let m_adj: u64 = match month > 2 {
+        true -> month - 3,
+        false -> month + 9
+    };
+    let doy: u64 = (((153 * m_adj) + 2) / 5) + (day - 1);
+    let q4: u64 = yoe / 4;
+    let q100: u64 = q4 / 25;
+    let leap_days: u64 = q4 - q100;
+    let doe: u64 = (yoe * 365) + leap_days + doy;
+    let days_raw: u64 = (era * 146097) + doe;
+    (days_raw as i64) - 719468i64
+}
+
+// Strict RFC 5280 §4.1.2.5 timestamp parser:
+//   - UTCTime (generalized == false): exact 13-byte `YYMMDDHHMMSSZ`, RFC 5280 1950..2049 pivot
+//   - GeneralizedTime (generalized == true): exact 15-byte `YYYYMMDDHHMMSSZ`
+// Rejects non-Z timezones, fractional seconds, invalid calendar dates (incl. Feb 29 non-leap),
+// and out-of-range HMS values. Zero ambient clock.
+public machine parse_rfc5280_time(
+    bytes: @[u8],
+    generalized: bool8
+) -> UnixTime
+    ensures result.ok || result.seconds == 0i64
+    reaches none
+{
+    let expected_len: u64 = match generalized {
+        true -> 15,
+        false -> 13
+    };
+    let shape_ok: bool8 = bytes.length == expected_len && bytes[expected_len - 1] == 90u8;
+    transition shape_ok {
+        false -> UnixTime { .. },
+        true -> decode_fields(bytes, generalized)
+    }
+
+    machine decode_fields(
+        raw: @[u8],
+        is_gen: bool8
+    ) -> UnixTime
+        requires (!is_gen && raw.length == 13) || (is_gen && raw.length == 15)
+        ensures result.ok || result.seconds == 0i64
+        reaches none
+    {
+        let year: u64 = match is_gen {
+            true -> {
+                let cc: u64 = parse_two_digits(raw, 0);
+                let yy: u64 = parse_two_digits(raw, 2);
+                match cc <= 99 && yy <= 99 {
+                    true -> (cc * 100) + yy,
+                    false -> 0
+                }
+            },
+            false -> {
+                let yy: u64 = parse_two_digits(raw, 0);
+                match {
+                    yy > 99 -> 0,
+                    yy >= 50 -> 1900 + yy,
+                    _ -> 2000 + yy
+                }
+            }
+        };
+        let off: u64 = match is_gen {
+            true -> 4,
+            false -> 2
+        };
+        let month: u64 = parse_two_digits(raw, off);
+        let day: u64 = parse_two_digits(raw, off + 2);
+        let hour: u64 = parse_two_digits(raw, off + 4);
+        let minute: u64 = parse_two_digits(raw, off + 6);
+        let second: u64 = parse_two_digits(raw, off + 8);
+        let base_ok: bool8 = year >= 1 && year <= 9999 && month >= 1 && month <= 12 && hour <= 23 && minute <= 59 && second <= 59;
+        let max_day: u64 = match base_ok {
+            true -> days_in_month(year, month),
+            false -> 0
+        };
+        let valid: bool8 = base_ok && day >= 1 && day <= max_day;
+        let out: UnixTime = match valid {
+            false -> UnixTime { .. },
+            true -> {
+                let days: i64 = days_from_civil(year, month, day);
+                let tod: i64 = ((hour * 3600) + (minute * 60) + second) as i64;
+                UnixTime { ok: true, seconds: (days * 86400i64) + tod }
+            }
+        };
+        out
+    }
+}
+
+// Fail-closed RFC 5280 §6.1.3(a)(2) certificate validity-window check at explicit UTC `now_unix`.
+public machine is_valid_at(
+    cert: @X509Cert,
+    now_unix: i64
+) -> bool8
+    ensures result == (cert.valid && cert.has_valid_window && cert.not_before_unix <= now_unix && now_unix <= cert.not_after_unix)
+    reaches none
+{
+    cert.valid && cert.has_valid_window && cert.not_before_unix <= now_unix && now_unix <= cert.not_after_unix
 }
 
 machine count_bit_width(
@@ -841,6 +1008,7 @@ machine reset_cert(
     ensures cert.tbs_der.offset == 0 && cert.tbs_der.length == 0
     ensures cert.pubkey_bytes.offset == 0 && cert.pubkey_bytes.length == 0
     ensures cert.signature_bytes.offset == 0 && cert.signature_bytes.length == 0
+    ensures !cert.has_valid_window && cert.not_before_unix == 0i64 && cert.not_after_unix == 0i64
     reaches none
 {
     cert.valid = false;
@@ -874,6 +1042,9 @@ machine reset_cert(
     cert.tbs_der = Span { .. };
     cert.pubkey_bytes = Span { .. };
     cert.signature_bytes = Span { .. };
+    cert.not_before_unix = 0i64;
+    cert.not_after_unix = 0i64;
+    cert.has_valid_window = false;
 }
 
 // Parse a complete DER-encoded X.509 certificate into zero-copy spans and digests.
@@ -882,7 +1053,8 @@ public machine parse(
     cert: @mutable X509Cert
 ) -> bool8
     ensures !result || cert.valid
-    ensures result || (!cert.valid && cert.version == 0 && cert.san_count == 0 && cert.extension_count == 0 && !cert.is_ca)
+    ensures result || (!cert.valid && !cert.has_valid_window && cert.version == 0 && cert.san_count == 0 && cert.extension_count == 0 && !cert.is_ca)
+    ensures !cert.has_valid_window || cert.not_before_unix <= cert.not_after_unix
     ensures !result || (bytes.length > 0 && bytes.length <= MAX_CERT_BYTES)
     ensures !result || (cert.version >= 1 && cert.version <= 3 && cert.san_count <= MAX_SANS && cert.extension_count <= MAX_EXTENSIONS)
     ensures !result || (cert.tbs_der.offset <= bytes.length && cert.tbs_der.length <= bytes.length - cert.tbs_der.offset && cert.tbs_der.length > 0)
@@ -957,6 +1129,7 @@ public machine parse(
         requires pub_off <= bytes.length && pub_len <= bytes.length - pub_off
         requires sig_span.offset <= bytes.length && sig_span.length <= bytes.length - sig_span.offset
         ensures result && cert.valid
+        ensures !cert.has_valid_window || cert.not_before_unix <= cert.not_after_unix
         ensures cert.version >= 1 && cert.version <= 3 && cert.san_count <= MAX_SANS && cert.extension_count <= MAX_EXTENSIONS
         ensures cert.tbs_der.offset <= bytes.length && cert.tbs_der.length <= bytes.length - cert.tbs_der.offset && cert.tbs_der.length > 0
         ensures cert.pubkey_bytes.offset <= bytes.length && cert.pubkey_bytes.length <= bytes.length - cert.pubkey_bytes.offset
@@ -969,14 +1142,37 @@ public machine parse(
         cert.tbs_der = tbs_span;
         cert.pubkey_bytes = Span { offset: pub_off, length: pub_len };
         cert.signature_bytes = sig_span;
+        let nb_s: i64 = cert.not_before_unix;
+        let na_s: i64 = cert.not_after_unix;
+        cert.not_before_unix = nb_s;
+        cert.not_after_unix = na_s;
         cert.valid = true;
+        transition cert.has_valid_window && nb_s <= na_s {
+            true -> true,
+            false -> clear_window(cert)
+        }
+    }
+
+    machine clear_window(
+        cert: @mutable X509Cert
+    ) -> bool8
+        requires cert.valid
+        requires cert.version >= 1 && cert.version <= 3 && cert.san_count <= MAX_SANS && cert.extension_count <= MAX_EXTENSIONS
+        ensures result && cert.valid && !cert.has_valid_window
+        ensures cert.version == old(cert.version) && cert.san_count == old(cert.san_count) && cert.extension_count == old(cert.extension_count)
+        ensures cert.tbs_der.offset == old(cert.tbs_der.offset) && cert.tbs_der.length == old(cert.tbs_der.length)
+        ensures cert.pubkey_bytes.offset == old(cert.pubkey_bytes.offset) && cert.pubkey_bytes.length == old(cert.pubkey_bytes.length)
+        ensures cert.signature_bytes.offset == old(cert.signature_bytes.offset) && cert.signature_bytes.length == old(cert.signature_bytes.length)
+        reaches none
+    {
+        cert.has_valid_window = false;
         true
     }
 
     machine fail_cert(
         cert: @mutable X509Cert
     ) -> bool8
-        ensures !result && !cert.valid && cert.version == 0 && cert.san_count == 0 && cert.extension_count == 0 && !cert.is_ca
+        ensures !result && !cert.valid && !cert.has_valid_window && cert.version == 0 && cert.san_count == 0 && cert.extension_count == 0 && !cert.is_ca
         reaches none
     {
         reset_cert(cert);
@@ -1074,10 +1270,22 @@ machine parse_tbs(
     let valid_times: bool8 = nb.ok && na.ok && na.end == validity.end;
     match valid_times {
         true -> {
+            let nb_gen: bool8 = nb.tag == 0x18;
+            let na_gen: bool8 = na.tag == 0x18;
             cert.not_before = Span { offset: nb.value_start, length: nb.end - nb.value_start };
-            cert.not_before_generalized = nb.tag == 0x18;
+            cert.not_before_generalized = nb_gen;
             cert.not_after = Span { offset: na.value_start, length: na.end - na.value_start };
-            cert.not_after_generalized = na.tag == 0x18;
+            cert.not_after_generalized = na_gen;
+            let nb_u: UnixTime = parse_rfc5280_time(@bytes[nb.value_start..nb.end], nb_gen);
+            let na_u: UnixTime = parse_rfc5280_time(@bytes[na.value_start..na.end], na_gen);
+            match nb_u.ok && na_u.ok && nb_u.seconds <= na_u.seconds {
+                true -> {
+                    cert.not_before_unix = nb_u.seconds;
+                    cert.not_after_unix = na_u.seconds;
+                    cert.has_valid_window = true;
+                },
+                false -> {}
+            };
         },
         false -> {}
     };

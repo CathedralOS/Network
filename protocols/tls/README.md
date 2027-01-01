@@ -121,17 +121,22 @@ constructors, RFC 8446 §5.4 inner-plaintext unpadding, and decrypted
 ## Full X.509 ASN.1 DER certificate dissection
 
 [x509.omg](x509.omg) provides a pure (`reaches none`), formally verified RFC
-5280 ASN.1 DER certificate parser (`x509.parse(der, @mutable cert)`). It
+5280 ASN.1 DER certificate parser (`x509.parse(der, @mutable cert)`), strict
+RFC 5280 §4.1.2.5 timestamp decoder (`x509.parse_rfc5280_time`), and
+fail-closed validity-window gate (`x509.is_valid_at(@cert, now_unix)`). It
 enforces strict minimal DER length encoding (rejecting indefinite lengths,
-non-minimal long forms, negative serials, unknown versions, and trailing
-bytes), resets caller-provided `X509Cert` storage on entry, and extracts
-zero-copy spans for version, serial, signature algorithm OID/classification,
-Issuer and Subject RDNs (`CN`, `O`, `OU`, `C`, `L`, `ST`), UTCTime and
-GeneralizedTime validity windows, SubjectPublicKeyInfo (`key_alg`, `key_bits`,
-`spki_sha256`), full certificate `cert_sha256`, and v3 extensions (Basic
-Constraints, Key Usage, Extended Key Usage, Subject Alternative Names up to 32
-DNS/IP/Email/URI entries, SKI, and AKI). Observation only: no trust-store or
-signature verification is performed.
+non-minimal long forms, negative serials, unknown versions, RFC 5280 §4.1.1.2
+outer/inner `signatureAlgorithm` OID mismatches, and trailing bytes), resets
+caller-provided `X509Cert` storage on entry, proves `not_before_unix <=
+not_after_unix` whenever `has_valid_window` is true, and extracts zero-copy
+spans for version, serial, `tbs_der`, `pubkey_bytes`, `signature_bytes`,
+signature algorithm OID/classification, Issuer and Subject RDNs (`CN`, `O`,
+`OU`, `C`, `L`, `ST`), UTCTime (1950–2049 pivot) and GeneralizedTime validity
+windows, SubjectPublicKeyInfo (`key_alg`, `key_bits`, `spki_sha256`), full
+certificate `cert_sha256`, and v3 extensions (Basic Constraints, Key Usage,
+Extended Key Usage, Subject Alternative Names up to 32 DNS/IP/Email/URI
+entries, SKI, and AKI). Observation and time-window decoding only: no
+trust-store or signature verification is performed in `protocols/tls`.
 
 ## JA3, JA3S, JA4, and JA4S fingerprinting
 
