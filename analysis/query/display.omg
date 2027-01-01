@@ -14,6 +14,7 @@ use question.omg;
 use metadata.omg as metadata_keys;
 use {network_pcap}/record.omg as rec;
 use {network_packet}/inspect.omg as packet;
+use {network_packet}/layers.omg as layer;
 use {network_url}/syntax.omg;
 
 const NOT: u8 = 11;
@@ -1009,5 +1010,232 @@ machine test_values(
         matches != every -> matches,
         value_index + 1 >= right.count -> every,
         _ -> test_values(term, report, message, secondary, left, right, value_index + 1)
+    }
+}
+
+// Sound De Morgan dual lattice over 64-bit protocol masks:
+//   must_true  holds bits guaranteed set whenever the subexpression evaluates true;
+//   must_false holds bits guaranteed set whenever the subexpression evaluates false.
+// Any ambiguous, COUNT, multi-bit, or malformed instruction fails closed to 0
+// (never over-prunes a matching packet).
+data MaskPair [copy] {
+    must_true: u64;
+    must_false: u64;
+}
+
+machine combine_not(
+    item: MaskPair
+) -> MaskPair
+    ensures result.must_true == item.must_false && result.must_false == item.must_true
+    reaches none
+{
+    MaskPair { must_true: item.must_false, must_false: item.must_true }
+}
+
+machine combine_and(
+    left: MaskPair,
+    right: MaskPair
+) -> MaskPair
+    ensures result.must_true == (left.must_true | right.must_true)
+    ensures result.must_false == (left.must_false & right.must_false)
+    reaches none
+{
+    MaskPair {
+        must_true: left.must_true | right.must_true,
+        must_false: left.must_false & right.must_false
+    }
+}
+
+machine combine_or(
+    left: MaskPair,
+    right: MaskPair
+) -> MaskPair
+    ensures result.must_true == (left.must_true & right.must_true)
+    ensures result.must_false == (left.must_false | right.must_false)
+    reaches none
+{
+    MaskPair {
+        must_true: left.must_true & right.must_true,
+        must_false: left.must_false | right.must_false
+    }
+}
+
+machine single_protocol_bit(
+    mask: u64
+) -> u64
+    ensures result == 0 || (result == mask && mask != 0 && (mask & (mask - 1)) == 0)
+    ensures !(mask != 0 && (mask & (mask - 1)) == 0) || result == mask
+    reaches none
+{
+    transition mask != 0 && (mask & (mask - 1)) == 0 {
+        true -> mask,
+        false -> 0
+    }
+}
+
+machine scope_protocol_mask(
+    scope: u8
+) -> u64
+    reaches none
+{
+    transition {
+        scope == |pattern|::TCP || scope == |pattern|::TCP_PAYLOAD -> |layer|::mask(|layer|::TCP, 0),
+        scope == |pattern|::UDP || scope == |pattern|::UDP_PAYLOAD -> |layer|::mask(|layer|::UDP, 0),
+        scope == |pattern|::DNS -> |layer|::mask(|layer|::DNS, 0),
+        scope == |pattern|::IPV4 -> |layer|::mask(|layer|::IPV4, 0),
+        scope == |pattern|::IPV6 -> |layer|::mask(|layer|::IPV6, 0),
+        _ -> 0
+    }
+}
+
+machine key_protocol_mask(
+    key: |metadata_keys|::Key
+) -> u64
+    reaches none
+{
+    transition {
+        key == |metadata_keys|::Key::TcpStream -> |layer|::mask(|layer|::TCP, 0),
+        key == |metadata_keys|::Key::UdpStream -> |layer|::mask(|layer|::UDP, 0),
+        _ -> 0
+    }
+}
+
+machine field_pair_mask(
+    id: u16,
+    other: u16,
+    selection_mode: u8
+) -> u64
+    reaches none
+{
+    let mask: u64 = match {
+        selection_mode == |occurrence|::COUNT || id == 0 -> 0,
+        other == 0 -> |packet|::field_protocol_mask(id),
+        _ -> |packet|::field_protocol_mask(id) & |packet|::field_protocol_mask(other)
+    };
+    mask
+}
+
+machine operand_protocol_mask(
+    op: |reference|::Operand
+) -> u64
+    reaches none
+{
+    transition {
+        !op.active || op.observed != 0 -> 0,
+        op.key != |metadata_keys|::Key::None -> key_protocol_mask(op.key),
+        _ -> field_pair_mask(op.id, 0, op.selection.mode)
+    }
+}
+
+machine term_lhs_mask(
+    term: |terms|::Term
+) -> u64
+    reaches none
+{
+    transition {
+        term.observed != 0 -> 0,
+        term.key != |metadata_keys|::Key::None -> key_protocol_mask(term.key),
+        _ -> field_pair_mask(term.id, term.other, term.selection.mode)
+    }
+}
+
+machine term_required_mask(
+    program: @Program,
+    term: |terms|::Term
+) -> u64
+    reaches none
+{
+    let search_index: u64 = term.id as u64;
+    let mask: u64 = match {
+        term.arith_op != |terms|::ARITH_NONE -> term_lhs_mask(term) | operand_protocol_mask(term.arith_right),
+        term.right.active -> term_lhs_mask(term) | operand_protocol_mask(term.right),
+        term.byte_scope != 0 -> scope_protocol_mask(term.byte_scope),
+        term.protocol != 0 -> single_protocol_bit(term.protocol),
+        term.binding != 0 -> |packet|::field_protocol_mask(term.binding),
+        term.observed != 0 || term.timestamp -> 0,
+        term.question -> |layer|::mask(|layer|::DNS, 0),
+        term.op == |terms|::CONTAINS && search_index < 2 -> scope_protocol_mask(program.searches[search_index].scope),
+        term.key != |metadata_keys|::Key::None -> key_protocol_mask(term.key),
+        _ -> field_pair_mask(term.id, term.other, term.selection.mode)
+    };
+    mask
+}
+
+machine apply_mask_step(
+    program: @Program,
+    stack: @mutable [MaskPair; 64],
+    term: |terms|::Term,
+    stack_size: u64
+) -> u64
+    requires stack_size <= MAX_INSTRUCTIONS
+    ensures result <= MAX_INSTRUCTIONS + 1
+    ensures !(term.op == NOT && stack_size == 0) || result == MAX_INSTRUCTIONS + 1
+    ensures !((term.op == AND || term.op == OR) && stack_size < 2) || result == MAX_INSTRUCTIONS + 1
+    ensures !(stack_size >= MAX_INSTRUCTIONS && term.op != NOT && term.op != AND && term.op != OR) || result == MAX_INSTRUCTIONS + 1
+    reaches none
+{
+    let op: u8 = term.op;
+    let next: u64 = match {
+        op == NOT && stack_size > 0 -> {
+            stack[stack_size - 1] = combine_not(stack[stack_size - 1]);
+            stack_size
+        },
+        op == AND && stack_size >= 2 -> {
+            stack[stack_size - 2] = combine_and(stack[stack_size - 2], stack[stack_size - 1]);
+            stack_size - 1
+        },
+        op == OR && stack_size >= 2 -> {
+            stack[stack_size - 2] = combine_or(stack[stack_size - 2], stack[stack_size - 1]);
+            stack_size - 1
+        },
+        (op == NOT || op == AND || op == OR) || stack_size >= MAX_INSTRUCTIONS -> MAX_INSTRUCTIONS + 1,
+        _ -> {
+            stack[stack_size] = MaskPair { must_true: term_required_mask(program, term), must_false: 0 };
+            stack_size + 1
+        }
+    };
+    next
+}
+
+machine eval_mask_loop(
+    program: @Program,
+    stack: @mutable [MaskPair; 64],
+    instruction_index: u64,
+    stack_size: u64
+) -> u64
+    requires program.valid && program.count <= MAX_INSTRUCTIONS && stack_size <= MAX_INSTRUCTIONS
+    terminates by MAX_INSTRUCTIONS -| instruction_index
+    reaches none
+{
+    let next: u64 = match {
+        instruction_index >= MAX_INSTRUCTIONS || instruction_index >= program.count -> stack_size,
+        _ -> apply_mask_step(program, stack, program.code[instruction_index], stack_size)
+    };
+    let final_mask: u64 = match stack_size == 1 {
+        true -> stack[0].must_true,
+        false -> 0
+    };
+    transition {
+        next > MAX_INSTRUCTIONS -> 0,
+        instruction_index >= MAX_INSTRUCTIONS || instruction_index >= program.count -> final_mask,
+        _ -> eval_mask_loop(program, stack, instruction_index + 1, next)
+    }
+}
+
+// Compute a sound 64-bit protocol bitmask required for `program` to evaluate
+// true in packet mode (`matches_in` with no secondary DNS report). Every bit set
+// in the returned mask is guaranteed set in `report.protocols` whenever
+// `matches_in(program, report, frame, context)` returns true.
+public machine required_protocol_mask(
+    program: @Program
+) -> u64
+    ensures program.valid || result == 0
+    ensures (program.count > 0 && program.count <= MAX_INSTRUCTIONS) || result == 0
+    reaches none
+{
+    mutable stack: [MaskPair; 64];
+    transition {
+        !program.valid || program.count == 0 || program.count > MAX_INSTRUCTIONS -> 0,
+        _ -> eval_mask_loop(program, @mutable stack, 0, 0)
     }
 }

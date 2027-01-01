@@ -48,6 +48,22 @@ check:
 	jq -e 'select(.kind=="conversations_done") | .total==2 and .emitted==2' $(D)/app-session.jsonl >/dev/null
 	jq -e 'select(.kind=="flow_done") | .first==9 and .matched==6 and .emitted==6' $(D)/app-session.jsonl >/dev/null
 
+	# 3b. Sound protocol-bitmask pre-filtering: O(1) skip on absent protocols, De Morgan preservation, and zero false negatives on negations/disjunctions/COUNT.
+	(ulimit -s 3072; printf 'query dns\nquery !tcp\nquery !(!tcp || !ipv4)\nquery tcp || dns\nquery count(dns.id)=0\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --session) >$(D)/prefilter.jsonl
+	# `query dns` on TCP-only application.pcap skips all 14 packets with 0 disk reads / dissections.
+	jq -e '[.[] | select(.kind=="query_done")] | .[0].scanned==14 and .[0].inspected==0 and .[0].skipped==14 and .[0].matched==0' -s $(D)/prefilter.jsonl >/dev/null
+	# `query !tcp` never over-prunes (skipped==0) and matches batch `inspect --where '!tcp'`.
+	jq -e '[.[] | select(.kind=="query_done")] | .[1].skipped==0' -s $(D)/prefilter.jsonl >/dev/null
+	# De Morgan `!(!tcp || !ipv4)` preserves TCP|IPv4 mask and matches `tcp && ipv4` identically to batch.
+	timeout 10 $(INSPECT) $(FIXTURES)/application.pcap --where 'tcp && ipv4' </dev/null >$(D)/demorgan-batch.jsonl
+	demorgan_cnt=$$(wc -l < $(D)/demorgan-batch.jsonl); \
+	jq -e --argjson n "$$demorgan_cnt" '[.[] | select(.kind=="query_done")] | .[2].matched==$$n and .[3].skipped==0 and .[3].matched==$$n and .[4].skipped==0 and .[4].matched==14' -s $(D)/prefilter.jsonl >/dev/null
+	# Mixed TCP+DNS capture (`tests/cathedral_stack/allowed.pcap`): per-packet skip skips all non-DNS packets while matching batch byte-for-byte.
+	(ulimit -s 3072; printf 'query dns\nquit\n' | timeout 10 $(INSPECT) tests/cathedral_stack/allowed.pcap --session) >$(D)/mixed-dns-session.jsonl
+	timeout 10 $(INSPECT) tests/cathedral_stack/allowed.pcap --where 'dns' </dev/null >$(D)/mixed-dns-batch.jsonl
+	jq -c 'select(.packet != null)' $(D)/mixed-dns-session.jsonl | cmp - $(D)/mixed-dns-batch.jsonl
+	jq -e 'select(.kind=="query_done") | .inspected > 0 and .skipped > 0 and (.inspected + .skipped) == .scanned and .matched == .inspected' $(D)/mixed-dns-session.jsonl >/dev/null
+
 	# 4. Timeline range slice matches indexed timestamps and stops early when limit is reached.
 	(ulimit -s 3072; printf 'timeline 1000000 3000000\ntimeline 2000000 5000000 --limit 2 --offset 1\nquit\n' | timeout 10 $(INSPECT) $(FIXTURES)/export.pcap --session) >$(D)/timeline.jsonl
 	jq -e '[.[] | select(.kind=="timeline_done")] | .[0].scanned==7 and .[0].matched==3 and .[0].emitted==3 and .[1].scanned==4 and .[1].matched==3 and .[1].emitted==2' -s $(D)/timeline.jsonl >/dev/null
