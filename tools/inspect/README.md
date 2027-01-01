@@ -200,6 +200,12 @@ with full RFC 9204 [Dynamic QPACK](../../protocols/http3/qpack_dynamic.omg)
 automatically unblocked `http3_headers`, `http3_data`, and `http3_goaway` JSONL
 records, or cataloging/exporting response bodies via `--objects`, `--object N`,
 and `--decoded N` as described in [HTTP/3 response objects](guides/objects.md#http3-response-objects)).
+On seekable captures, TLS flows exceeding 1 MiB escalate automatically to
+streaming range-indexed decryption ([tls_large.omg](views/decrypt/tls_large.omg))
+and HTTP/3 responses exceeding 256 KiB or 64 chunks stream via a verified second
+pass ([quic_decrypt.omg](views/decrypt/quic_decrypt.omg)), supporting multi-megabyte
+raw exports in O(1) memory and compressed `--decoded N` expansion up to 128 MiB
+coded / 512 MiB decoded under a 3 MiB stack.
 No unauthenticated plaintext is released on AEAD verification failure (exit 19).
 
 From the repository root run `make check-tools/inspect inspect` for

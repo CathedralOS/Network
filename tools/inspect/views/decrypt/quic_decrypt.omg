@@ -78,6 +78,8 @@ data H3Object {
     # 9 content_type: [u8; 64];
     # 10 content_type_len: u64;
     # 11 obj: |body_objects|::Object;
+    # 12 parts_count: u64;
+    # 13 needs_rescan: bool8;
 }
 
 data QuicConn [copy] {
@@ -165,6 +167,24 @@ data Work {
     # 26 h3_bodies: [u8; 262144];
     # 27 h3_bodies_used: u64;
     # 28 h3_data_scratch: [u8; 8192];
+    # 29 stream_pass: bool8;
+    # 30 target_conn: u64;
+    # 31 target_stream: u64;
+    # 32 stream_to_stdout: bool8;
+    # 33 stream_written: u64;
+    # 34 stream_expected: u64;
+    # 35 stream_failed: bool8;
+}
+
+data Pass1Plan [copy] {
+    # 1 code: i32;
+    # 2 needs_rescan: bool8;
+    # 3 target_conn: u64;
+    # 4 target_stream: u64;
+    # 5 target_length: u64;
+    # 6 target_encoding: u8;
+    # 7 target_method: u8;
+    # 8 target_status: u64;
 }
 
 data ScanStep [copy] {
@@ -194,21 +214,169 @@ public machine run(
                 |pages|::ZeroedAllocation::Ready { storage } -> {
                     mutable buf: |pages|::PageBuffer<Work> = move storage;
                     let slice_ref: @mutable [Work] = |pages|::as_mut_slice::<Work>(@mutable buf);
-                    let code: i32 = match slice_ref.length == 1 {
+                    let plan: Pass1Plan = match slice_ref.length == 1 {
                         true -> {
                             slice_ref[0].decode_http3 = decode_http3;
                             slice_ref[0].output_mode = output_mode;
                             slice_ref[0].selection = selection;
-                            blocks? execute(@mutable slice_ref[0], path, port, keylog_path, use_dsb)
+                            mutable unused_coded: [u8; 0];
+                            blocks? execute(@mutable slice_ref[0], path, port, keylog_path, use_dsb, @mutable unused_coded[..])
                         },
-                        false -> 4
+                        false -> Pass1Plan { code: 4, .. }
                     };
                     |pages|::release_plain::<Work>(move buf);
-                    report_code(code)
+                    let final_code: i32 = match plan.needs_rescan {
+                        true -> blocks? run_streaming_pass2(plan, path, port, keylog_path, use_dsb, output_mode),
+                        false -> plan.code
+                    };
+                    report_code(final_code)
                 }
             }
     };
     result
+}
+
+machine run_streaming_pass2(
+    plan: Pass1Plan,
+    path: @[u8],
+    port: u16,
+    keylog_path: @[u8],
+    use_dsb: bool8,
+    output_mode: u8
+) -> i32
+    blocks?
+    reaches |decryption|::Decryption + |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+{
+    let decode: bool8 = output_mode == MODE_DECODED;
+    let skip_body: bool8 = decode && (plan.target_method == |http_verb|::HEAD || plan.target_status == 204 || plan.target_status == 304);
+    let raw_stream: bool8 = !decode || plan.target_encoding <= |coding|::IDENTITY;
+    transition {
+        skip_body -> 0,
+        decode && raw_stream && plan.target_length > |expansion|::DEFAULT_LIMIT -> 4,
+        raw_stream -> blocks? stream_pass2_stdout(plan, path, port, keylog_path, use_dsb, output_mode),
+        plan.target_length == 0 -> 17,
+        plan.target_length > |expansion|::DEFAULT_LIMIT -> 4,
+        _ -> blocks? stream_pass2_decoded(plan, path, port, keylog_path, use_dsb, output_mode)
+    }
+
+    machine stream_pass2_stdout(
+        plan: Pass1Plan,
+        path: @[u8],
+        port: u16,
+        keylog_path: @[u8],
+        use_dsb: bool8,
+        output_mode: u8
+    ) -> i32
+        blocks?
+        reaches |decryption|::Decryption + |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        let code: i32 = match |pages|::allocate_zeroed::<Work>(1) {
+            |pages|::ZeroedAllocation::Failed -> 4,
+            |pages|::ZeroedAllocation::Ready { storage } -> {
+                mutable buf: |pages|::PageBuffer<Work> = move storage;
+                let slice_ref: @mutable [Work] = |pages|::as_mut_slice::<Work>(@mutable buf);
+                let out_code: i32 = match slice_ref.length == 1 {
+                    true -> {
+                        slice_ref[0].decode_http3 = true;
+                        slice_ref[0].output_mode = output_mode;
+                        slice_ref[0].stream_pass = true;
+                        slice_ref[0].target_conn = plan.target_conn;
+                        slice_ref[0].target_stream = plan.target_stream;
+                        slice_ref[0].stream_to_stdout = true;
+                        slice_ref[0].stream_expected = plan.target_length;
+                        mutable unused_coded: [u8; 0];
+                        let res: Pass1Plan = blocks? execute(@mutable slice_ref[0], path, port, keylog_path, use_dsb, @mutable unused_coded[..]);
+                        match {
+                            res.code != 0 -> res.code,
+                            slice_ref[0].stream_failed -> 6,
+                            slice_ref[0].stream_written != plan.target_length -> 9,
+                            _ -> 0
+                        }
+                    },
+                    false -> 4
+                };
+                |pages|::release_plain::<Work>(move buf);
+                out_code
+            }
+        };
+        code
+    }
+
+    machine stream_pass2_decoded(
+        plan: Pass1Plan,
+        path: @[u8],
+        port: u16,
+        keylog_path: @[u8],
+        use_dsb: bool8,
+        output_mode: u8
+    ) -> i32
+        blocks?
+        requires plan.target_length > 0 && plan.target_length <= |expansion|::DEFAULT_LIMIT
+        reaches |decryption|::Decryption + |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+    {
+        let code: i32 = match |pages|::allocate_zeroed::<u8>(plan.target_length) {
+            |pages|::ZeroedAllocation::Failed -> 4,
+            |pages|::ZeroedAllocation::Ready { storage } -> {
+                mutable coded_pages: |pages|::PageBuffer<u8> = move storage;
+                let coded_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable coded_pages);
+                let gathered_code: i32 = blocks? gather_pass2_work(plan, path, port, keylog_path, use_dsb, output_mode, coded_slice);
+                let final_code: i32 = match gathered_code == 0 && plan.target_length <= coded_slice.length {
+                    true -> |expansion|::Output::expand_slice(plan.target_encoding, @coded_slice[..plan.target_length], |expansion|::DEFAULT_LIMIT),
+                    false ->
+                        match gathered_code != 0 {
+                            true -> gathered_code,
+                            false -> 4
+                        }
+                };
+                |pages|::release_plain::<u8>(move coded_pages);
+                final_code
+            }
+        };
+        code
+
+        machine gather_pass2_work(
+            plan: Pass1Plan,
+            path: @[u8],
+            port: u16,
+            keylog_path: @[u8],
+            use_dsb: bool8,
+            output_mode: u8,
+            coded_slice: @mutable [u8]
+        ) -> i32
+            blocks?
+            reaches |decryption|::Decryption + |expansion|::Decompression + |vm|::OsPageMemory + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
+        {
+            let gcode: i32 = match |pages|::allocate_zeroed::<Work>(1) {
+                |pages|::ZeroedAllocation::Failed -> 4,
+                |pages|::ZeroedAllocation::Ready { storage } -> {
+                    mutable buf: |pages|::PageBuffer<Work> = move storage;
+                    let slice_ref: @mutable [Work] = |pages|::as_mut_slice::<Work>(@mutable buf);
+                    let code: i32 = match slice_ref.length == 1 {
+                        true -> {
+                            slice_ref[0].decode_http3 = true;
+                            slice_ref[0].output_mode = output_mode;
+                            slice_ref[0].stream_pass = true;
+                            slice_ref[0].target_conn = plan.target_conn;
+                            slice_ref[0].target_stream = plan.target_stream;
+                            slice_ref[0].stream_to_stdout = false;
+                            slice_ref[0].stream_expected = plan.target_length;
+                            let res: Pass1Plan = blocks? execute(@mutable slice_ref[0], path, port, keylog_path, use_dsb, coded_slice);
+                            match {
+                                res.code != 0 -> res.code,
+                                slice_ref[0].stream_failed -> 4,
+                                slice_ref[0].stream_written != plan.target_length -> 9,
+                                _ -> 0
+                            }
+                        },
+                        false -> 4
+                    };
+                    |pages|::release_plain::<Work>(move buf);
+                    code
+                }
+            };
+            gcode
+        }
+    }
 }
 
 machine report_code(
@@ -239,8 +407,9 @@ machine execute(
     path: @[u8],
     port: u16,
     keylog_path: @[u8],
-    use_dsb: bool8
-) -> i32
+    use_dsb: bool8,
+    coded_out: @mutable [u8]
+) -> Pass1Plan
     blocks?
     reaches |decryption|::Decryption + |expansion|::Decompression + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
@@ -249,12 +418,12 @@ machine execute(
         true -> blocks? load_keylog_file(work, keylog_path),
         false -> 0
     };
-    let code: i32 = match {
-        kl_code != 0 -> kl_code,
-        !|obs|::no_nul(path) -> 3,
-        _ -> blocks? open_and_scan(work, path as + |paths|::Path, port, use_dsb, require_secrets)
+    let plan: Pass1Plan = match {
+        kl_code != 0 -> Pass1Plan { code: kl_code, .. },
+        !|obs|::no_nul(path) -> Pass1Plan { code: 3, .. },
+        _ -> blocks? open_and_scan(work, path as + |paths|::Path, port, use_dsb, require_secrets, coded_out)
     };
-    code
+    plan
 }
 
 machine load_keylog_file(
@@ -347,29 +516,31 @@ machine open_and_scan(
     capture_path: @[u8] in |paths|::Path,
     port: u16,
     use_dsb: bool8,
-    require_secrets: bool8
-) -> i32
+    require_secrets: bool8,
+    coded_out: @mutable [u8]
+) -> Pass1Plan
     blocks?
     reaches |decryption|::Decryption + |expansion|::Decompression + |io|::StandardOutput + |files|::FilesystemContentRead + |files|::FilesystemContentWrite + |files|::FilesystemMetadataMutation + |files|::FilesystemNamespaceMutation
 {
-    let result: i32 = match blocks? |fs|::Filesystem::open(capture_path) {
+    let plan: Pass1Plan = match blocks? |fs|::Filesystem::open(capture_path) {
         |fs|::OpenResult::Ok { file } -> {
-            let scan_code: i32 = blocks? scan_packets(work, file, port, use_dsb, require_secrets, 0, MAX_SCAN_STEPS);
+            let scan_code: i32 = blocks? scan_packets(work, file, port, use_dsb, require_secrets, coded_out, 0, MAX_SCAN_STEPS);
             let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
             match {
-                !(closed in |fs|::UnitResult::Ok) -> 3,
-                scan_code != 0 -> scan_code,
-                use_dsb && !work.dsb_seen -> 19,
+                !(closed in |fs|::UnitResult::Ok) -> Pass1Plan { code: 3, .. },
+                scan_code != 0 -> Pass1Plan { code: scan_code, .. },
+                use_dsb && !work.dsb_seen -> Pass1Plan { code: 19, .. },
+                work.stream_pass -> Pass1Plan { code: 0, .. },
                 work.output_mode == MODE_EVENTS -> {
                     emit_summary(@mutable work.line, @work.summary, work.decode_http3);
-                    0
+                    Pass1Plan { code: 0, .. }
                 },
                 _ -> finalize_http3_objects(work)
             }
         },
-        _ -> 3
+        _ -> Pass1Plan { code: 3, .. }
     };
-    result
+    plan
 }
 
 machine scan_packets(
@@ -378,6 +549,7 @@ machine scan_packets(
     port: u16,
     use_dsb: bool8,
     require_secrets: bool8,
+    coded_out: @mutable [u8],
     packet_number: u64,
     budget: u64
 ) -> i32
@@ -403,7 +575,7 @@ machine scan_packets(
                     let stop: u64 = start +| record.captured;
                     let pkt_code: i32 = match {
                         record.offset < base || stop < start || stop > used || stop > |input|::CAPACITY -> 5,
-                        _ -> handle_packet(work, port, require_secrets, next_number, record, start, stop)
+                        _ -> handle_packet(work, port, require_secrets, next_number, record, start, stop, coded_out)
                     };
                     match pkt_code == 0 {
                         true -> ScanStep { action: 1, next_number: next_number, .. },
@@ -456,8 +628,8 @@ machine scan_packets(
     };
     transition {
         budget == 0 -> 4,
-        step.action == 1 -> blocks? scan_packets(work, file, port, use_dsb, require_secrets, step.next_number, budget - 1),
-        step.action == 2 -> blocks? refill_and_continue(work, file, port, use_dsb, require_secrets, step.next_number, step.position, budget - 1),
+        step.action == 1 -> blocks? scan_packets(work, file, port, use_dsb, require_secrets, coded_out, step.next_number, budget - 1),
+        step.action == 2 -> blocks? refill_and_continue(work, file, port, use_dsb, require_secrets, coded_out, step.next_number, step.position, budget - 1),
         _ -> step.code
     }
 
@@ -467,6 +639,7 @@ machine scan_packets(
         port: u16,
         use_dsb: bool8,
         require_secrets: bool8,
+        coded_out: @mutable [u8],
         packet_number: u64,
         position: u64,
         budget: u64
@@ -478,7 +651,7 @@ machine scan_packets(
         let status: i32 = blocks? |input|::refill(@mutable work.window, file, position);
         transition {
             budget == 0 -> 4,
-            status == 0 -> blocks? scan_packets(work, file, port, use_dsb, require_secrets, packet_number, budget - 1),
+            status == 0 -> blocks? scan_packets(work, file, port, use_dsb, require_secrets, coded_out, packet_number, budget - 1),
             _ -> status
         }
     }
@@ -581,7 +754,8 @@ machine handle_packet(
     packet_number: u64,
     record: |rec|::Record,
     frame_start: u64,
-    frame_stop: u64
+    frame_stop: u64,
+    coded_out: @mutable [u8]
 ) -> i32
     requires frame_start <= frame_stop && frame_stop <= |input|::CAPACITY
     reaches |decryption|::Decryption + |io|::StandardOutput
@@ -607,7 +781,7 @@ machine handle_packet(
             let slot: u64 = find_or_create_conn(work, item.first);
             match slot >= MAX_CONNS {
                 true -> 4,
-                false -> walk_datagram(work, slot, packet_number, is_client, require_secrets, udp_start, udp_stop, payload_declared, 0)
+                false -> walk_datagram(work, slot, packet_number, is_client, require_secrets, udp_start, udp_stop, payload_declared, 0, coded_out)
             }
         }
     };
@@ -665,7 +839,8 @@ machine walk_datagram(
     offset: u64,
     udp_stop: u64,
     declared_remaining: u64,
-    coalesced_index: u64
+    coalesced_index: u64,
+    coded_out: @mutable [u8]
 ) -> i32
     requires slot < MAX_CONNS && offset <= udp_stop && udp_stop <= |input|::CAPACITY && coalesced_index <= MAX_COALESCED
     reaches |decryption|::Decryption + |io|::StandardOutput
@@ -673,7 +848,7 @@ machine walk_datagram(
 {
     transition {
         offset >= udp_stop || coalesced_index >= MAX_COALESCED -> 0,
-        _ -> step_datagram(work, slot, packet_number, is_client, require_secrets, offset, udp_stop, declared_remaining, coalesced_index)
+        _ -> step_datagram(work, slot, packet_number, is_client, require_secrets, offset, udp_stop, declared_remaining, coalesced_index, coded_out)
     }
 
     machine step_datagram(
@@ -685,7 +860,8 @@ machine walk_datagram(
         offset: u64,
         udp_stop: u64,
         declared_remaining: u64,
-        coalesced_index: u64
+        coalesced_index: u64,
+        coded_out: @mutable [u8]
     ) -> i32
         requires slot < MAX_CONNS && offset < udp_stop && udp_stop <= |input|::CAPACITY && coalesced_index < MAX_COALESCED
         reaches |decryption|::Decryption + |io|::StandardOutput
@@ -703,7 +879,7 @@ machine walk_datagram(
             is_long -> handle_long_packet(work, slot, packet_number, is_client, require_secrets, offset, udp_stop, decl_rem),
             is_short ->
                 ShortOrLong {
-                    code: handle_short_packet(work, slot, packet_number, is_client, require_secrets, offset, udp_stop),
+                    code: handle_short_packet(work, slot, packet_number, is_client, require_secrets, offset, udp_stop, coded_out),
                     advance: captured_rem
                 },
             _ -> ShortOrLong { code: 0, advance: captured_rem }
@@ -719,7 +895,7 @@ machine walk_datagram(
         transition {
             step_res.code != 0 -> step_res.code,
             next_offset >= udp_stop -> 0,
-            _ -> walk_datagram(work, slot, packet_number, is_client, require_secrets, next_offset, udp_stop, next_decl, coalesced_index + 1)
+            _ -> walk_datagram(work, slot, packet_number, is_client, require_secrets, next_offset, udp_stop, next_decl, coalesced_index + 1, coded_out)
         }
     }
 }
@@ -888,7 +1064,21 @@ machine decrypt_initial_packet(
                 true -> work.conns[slot].init_c,
                 false -> work.conns[slot].init_s
             };
-            decrypt_and_walk(work, slot, packet_number, is_client, version, SPACE_INITIAL, pn_offset, pkt_start, pkt_end, @keys, false)
+            mutable unused_coded: [u8; 0];
+            decrypt_and_walk(
+                work,
+                slot,
+                packet_number,
+                is_client,
+                version,
+                SPACE_INITIAL,
+                pn_offset,
+                pkt_start,
+                pkt_end,
+                @keys,
+                false,
+                @mutable unused_coded[..]
+            )
         }
     };
     code
@@ -1032,7 +1222,23 @@ machine decrypt_handshake_packet(
                     0
                 }
             },
-        false -> decrypt_and_walk(work, slot, packet_number, is_client, version, SPACE_HANDSHAKE, pn_offset, pkt_start, pkt_end, @keys, false)
+        false -> {
+            mutable unused_coded: [u8; 0];
+            decrypt_and_walk(
+                work,
+                slot,
+                packet_number,
+                is_client,
+                version,
+                SPACE_HANDSHAKE,
+                pn_offset,
+                pkt_start,
+                pkt_end,
+                @keys,
+                false,
+                @mutable unused_coded[..]
+            )
+        }
     };
     code
 }
@@ -1044,7 +1250,8 @@ machine handle_short_packet(
     is_client: bool8,
     require_secrets: bool8,
     pkt_start: u64,
-    pkt_end: u64
+    pkt_end: u64,
+    coded_out: @mutable [u8]
 ) -> i32
     requires slot < MAX_CONNS && pkt_start < pkt_end && pkt_end <= |input|::CAPACITY
     reaches |decryption|::Decryption + |io|::StandardOutput
@@ -1072,7 +1279,20 @@ machine handle_short_packet(
             match !sh.valid {
                 true -> 0,
                 false ->
-                    decrypt_and_walk(work, slot, packet_number, is_client, work.conns[slot].version, SPACE_APP, sh.pn_offset, pkt_start, pkt_end, @keys0, true)
+                    decrypt_and_walk(
+                        work,
+                        slot,
+                        packet_number,
+                        is_client,
+                        work.conns[slot].version,
+                        SPACE_APP,
+                        sh.pn_offset,
+                        pkt_start,
+                        pkt_end,
+                        @keys0,
+                        true,
+                        coded_out
+                    )
             }
         }
     };
@@ -1090,7 +1310,8 @@ machine decrypt_and_walk(
     pkt_start: u64,
     pkt_end: u64,
     base_keys: @|decryption|::QuicKeys,
-    is_short: bool8
+    is_short: bool8,
+    coded_out: @mutable [u8]
 ) -> i32
     requires slot < MAX_CONNS && space <= SPACE_APP && pkt_start <= pkt_end && pkt_end <= |input|::CAPACITY
     reaches |decryption|::Decryption + |io|::StandardOutput
@@ -1190,8 +1411,20 @@ machine decrypt_and_walk(
                                                 }
                                             };
                                             let conn_id: u64 = work.conns[slot].id;
-                                            let frame_count: u64 = walk_frames(work, slot, conn_id, packet_number, is_client, space, full_pn, ct_len, 0, 0);
-                                            match work.output_mode == MODE_EVENTS {
+                                            let frame_count: u64 = walk_frames(
+                                                work,
+                                                slot,
+                                                conn_id,
+                                                packet_number,
+                                                is_client,
+                                                space,
+                                                full_pn,
+                                                ct_len,
+                                                0,
+                                                0,
+                                                coded_out
+                                            );
+                                            match work.output_mode == MODE_EVENTS && !work.stream_pass {
                                                 true ->
                                                     emit_packet_row(
                                                         @mutable work.line,
@@ -1231,7 +1464,8 @@ machine walk_frames(
     quic_pn: u64,
     plain_len: u64,
     offset: u64,
-    count: u64
+    count: u64,
+    coded_out: @mutable [u8]
 ) -> u64
     requires slot < MAX_CONNS && space <= SPACE_APP && plain_len <= |decryption|::MAX_RECORD_CIPHERTEXT && offset <= plain_len && count <= MAX_FRAMES_PER_PACKET
     reaches |decryption|::Decryption + |io|::StandardOutput
@@ -1239,7 +1473,7 @@ machine walk_frames(
 {
     transition {
         offset >= plain_len || count >= MAX_FRAMES_PER_PACKET -> count,
-        _ -> step_frame(work, slot, conn_id, packet_number, is_client, space, quic_pn, plain_len, offset, count)
+        _ -> step_frame(work, slot, conn_id, packet_number, is_client, space, quic_pn, plain_len, offset, count, coded_out)
     }
 
     machine step_frame(
@@ -1252,7 +1486,8 @@ machine walk_frames(
         quic_pn: u64,
         plain_len: u64,
         offset: u64,
-        count: u64
+        count: u64,
+        coded_out: @mutable [u8]
     ) -> u64
         requires slot < MAX_CONNS
             && space <= SPACE_APP
@@ -1276,7 +1511,7 @@ machine walk_frames(
                     },
                     frame.frame_type >= |quic_frames|::FRAME_STREAM_BASE && frame.frame_type <= |quic_frames|::FRAME_STREAM_LAST -> {
                         work.summary.stream_bytes = work.summary.stream_bytes +| data_len;
-                        match work.output_mode == MODE_EVENTS {
+                        match work.output_mode == MODE_EVENTS && !work.stream_pass {
                             true -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame),
                             false -> {}
                         };
@@ -1292,13 +1527,14 @@ machine walk_frames(
                                     frame.offset,
                                     frame.data_offset,
                                     frame.data_end,
-                                    frame.fin
+                                    frame.fin,
+                                    coded_out
                                 ),
                             false -> {}
                         };
                     },
                     _ ->
-                        match work.output_mode == MODE_EVENTS {
+                        match work.output_mode == MODE_EVENTS && !work.stream_pass {
                             true -> emit_frame_row(@mutable work.line, packet_number, conn_id, is_client, space, quic_pn, frame),
                             false -> {}
                         }
@@ -1311,7 +1547,7 @@ machine walk_frames(
         };
         transition !ok {
             true -> count,
-            false -> walk_frames(work, slot, conn_id, packet_number, is_client, space, quic_pn, plain_len, next_off, count + 1)
+            false -> walk_frames(work, slot, conn_id, packet_number, is_client, space, quic_pn, plain_len, next_off, count + 1, coded_out)
         }
     }
 }
@@ -1960,14 +2196,15 @@ machine ingest_http3_stream(
     stream_offset: u64,
     data_start: u64,
     data_end: u64,
-    fin: bool8
+    fin: bool8,
+    coded_out: @mutable [u8]
 )
     requires slot < MAX_H3_CONNS && data_start <= data_end && data_end <= |decryption|::MAX_RECORD_CIPHERTEXT
     reaches |io|::StandardOutput
 {
     let ok: bool8 = |h3|::ingest_stream(@mutable work.h3_conns[slot], is_client, stream_id, stream_offset, @work.plaintext[data_start..data_end], fin);
     match ok {
-        true -> drain_http3_events(work, slot, conn_id, packet_number, 64),
+        true -> drain_http3_events(work, slot, conn_id, packet_number, coded_out, 64),
         false -> {
             work.h3_overflow = true;
         }
@@ -1978,6 +2215,7 @@ machine ingest_http3_stream(
         slot: u64,
         conn_id: u64,
         packet_number: u64,
+        coded_out: @mutable [u8],
         budget: u64
     )
         requires slot < MAX_H3_CONNS
@@ -1991,8 +2229,9 @@ machine ingest_http3_stream(
         let has_ev: bool8 = ev.kind != |h3|::EVENT_NONE;
         match has_ev {
             true ->
-                match work.output_mode == MODE_EVENTS {
-                    true ->
+                match {
+                    work.stream_pass -> stream_http3_event(work, conn_id, ev, coded_out),
+                    work.output_mode == MODE_EVENTS ->
                         match ev.kind != |h3|::EVENT_STREAM_FIN {
                             true -> {
                                 work.summary.http3_events = work.summary.http3_events +| 1;
@@ -2000,15 +2239,66 @@ machine ingest_http3_stream(
                             },
                             false -> {}
                         },
-                    false -> record_http3_event(work, conn_id, ev)
+                    _ -> record_http3_event(work, conn_id, ev)
                 },
             false -> {}
         };
         transition {
             !has_ev || budget == 0 -> {},
-            _ -> drain_http3_events(work, slot, conn_id, packet_number, budget - 1)
+            _ -> drain_http3_events(work, slot, conn_id, packet_number, coded_out, budget - 1)
         }
     }
+}
+
+machine stream_http3_event(
+    work: @mutable Work,
+    conn_id: u64,
+    ev: |h3|::Event,
+    coded_out: @mutable [u8]
+)
+    reaches |io|::StandardOutput
+{
+    match {
+        ev.kind == |h3|::EVENT_ERROR -> {
+            work.h3_error = true;
+            work.stream_failed = true;
+        },
+        ev.kind == |h3|::EVENT_DATA && !ev.is_client && conn_id == work.target_conn && ev.stream_id == work.target_stream && !work.stream_failed -> {
+            let chunk_len: u64 = ev.aux1;
+            match {
+                chunk_len < ev.value || chunk_len > MAX_H3_DATA_SCRATCH -> {
+                    work.stream_failed = true;
+                },
+                chunk_len == 0 -> {},
+                work.stream_written > work.stream_expected || chunk_len > work.stream_expected - work.stream_written -> {
+                    work.stream_failed = true;
+                },
+                work.stream_to_stdout ->
+                    match |console|::Console::write_stdout_bytes(@work.h3_data_scratch[..chunk_len]) {
+                        |fs|::IoResult::Ok { count } ->
+                            match count == chunk_len {
+                                true -> {
+                                    work.stream_written = work.stream_written + chunk_len;
+                                },
+                                false -> {
+                                    work.stream_failed = true;
+                                }
+                            },
+                        _ -> {
+                            work.stream_failed = true;
+                        }
+                    },
+                work.stream_written <= coded_out.length && chunk_len <= coded_out.length - work.stream_written -> {
+                    _ = |slice|::copy_bytes_range(@work.h3_data_scratch[..], coded_out, 0, work.stream_written, chunk_len);
+                    work.stream_written = work.stream_written + chunk_len;
+                },
+                _ -> {
+                    work.stream_failed = true;
+                }
+            };
+        },
+        _ -> {}
+    };
 }
 
 machine parse_h3_status(
@@ -2245,6 +2535,8 @@ machine record_http3_event(
                                     work.h3_objects[slot].obj.encoding = parsed.encoding;
                                     work.h3_objects[slot].obj.length = 0;
                                     work.h3_objects[slot].obj.count = 0;
+                                    work.h3_objects[slot].parts_count = 0;
+                                    work.h3_objects[slot].needs_rescan = false;
                                 },
                                 false -> {
                                     work.h3_overflow = true;
@@ -2266,19 +2558,24 @@ machine record_http3_event(
                             work.h3_overflow = true;
                         },
                         chunk_len == 0 -> {},
-                        work.h3_bodies_used <= MAX_H3_BODY_STORAGE && chunk_len <= MAX_H3_BODY_STORAGE - work.h3_bodies_used && work.h3_objects[obj_idx].obj.count < 64 -> {
-                            let start: u64 = work.h3_bodies_used;
-                            let end: u64 = start + chunk_len;
-                            _ = |slice|::copy_bytes_range(@work.h3_data_scratch[..], @mutable work.h3_bodies[..], 0, start, chunk_len);
-                            let p_idx: u64 = work.h3_objects[obj_idx].obj.count;
-                            work.h3_objects[obj_idx].obj.parts[p_idx] = |body_objects|::Part { start: start, end: end };
-                            work.h3_objects[obj_idx].obj.count = p_idx + 1;
-                            work.h3_objects[obj_idx].obj.length = work.h3_objects[obj_idx].obj.length +| chunk_len;
-                            work.h3_bodies_used = end;
-                        },
                         _ -> {
-                            work.h3_objects[obj_idx].truncated = true;
-                            work.h3_overflow = true;
+                            work.h3_objects[obj_idx].obj.length = work.h3_objects[obj_idx].obj.length +| chunk_len;
+                            work.h3_objects[obj_idx].parts_count = work.h3_objects[obj_idx].parts_count +| 1;
+                            match !work.h3_objects[obj_idx].needs_rescan && work.h3_bodies_used <= MAX_H3_BODY_STORAGE && chunk_len <= MAX_H3_BODY_STORAGE - work.h3_bodies_used
+                                    && work.h3_objects[obj_idx].obj.count < 64 {
+                                true -> {
+                                    let start: u64 = work.h3_bodies_used;
+                                    let end: u64 = start + chunk_len;
+                                    _ = |slice|::copy_bytes_range(@work.h3_data_scratch[..], @mutable work.h3_bodies[..], 0, start, chunk_len);
+                                    let p_idx: u64 = work.h3_objects[obj_idx].obj.count;
+                                    work.h3_objects[obj_idx].obj.parts[p_idx] = |body_objects|::Part { start: start, end: end };
+                                    work.h3_objects[obj_idx].obj.count = p_idx + 1;
+                                    work.h3_bodies_used = end;
+                                },
+                                false -> {
+                                    work.h3_objects[obj_idx].needs_rescan = true;
+                                }
+                            };
                         }
                     };
                     match ev.fin {
@@ -2306,20 +2603,20 @@ machine record_http3_event(
 
 machine finalize_http3_objects(
     work: @mutable Work
-) -> i32
+) -> Pass1Plan
     reaches |expansion|::Decompression + |io|::StandardOutput
 {
     let count: u64 = work.h3_object_count;
     let used: u64 = work.h3_bodies_used;
-    let code: i32 = match {
-        work.summary.encrypted_skipped > 0 -> 19,
-        work.h3_error -> 10,
-        work.h3_overflow || count > MAX_H3_OBJECTS || used > MAX_H3_BODY_STORAGE -> 4,
-        work.output_mode == MODE_OBJECTS -> emit_h3_object_rows(work, count, 0),
-        work.selection == 0 || work.selection > count -> 11,
+    let plan: Pass1Plan = match {
+        work.summary.encrypted_skipped > 0 -> Pass1Plan { code: 19, .. },
+        work.h3_error -> Pass1Plan { code: 10, .. },
+        work.h3_overflow || count > MAX_H3_OBJECTS || used > MAX_H3_BODY_STORAGE -> Pass1Plan { code: 4, .. },
+        work.output_mode == MODE_OBJECTS -> Pass1Plan { code: emit_h3_object_rows(work, count, 0), .. },
+        work.selection == 0 || work.selection > count -> Pass1Plan { code: 11, .. },
         _ -> export_h3_object(work, work.selection - 1, used)
     };
-    code
+    plan
 }
 
 machine emit_h3_object_rows(
@@ -2340,7 +2637,7 @@ machine emit_h3_object_rows(
             |out|::attribute(@mutable work.line, "stream", item.stream_id);
             |out|::attribute(@mutable work.line, "status", item.obj.status);
             |out|::attribute(@mutable work.line, "length", item.obj.length);
-            |out|::attribute(@mutable work.line, "parts", item.obj.count);
+            |out|::attribute(@mutable work.line, "parts", item.parts_count);
             json_bool(@mutable work.line, "complete", item.complete);
             match item.obj.method != 0 {
                 true -> json_string(@mutable work.line, "method", |http_verb|::name(item.obj.method)),
@@ -2374,7 +2671,7 @@ machine export_h3_object(
     work: @Work,
     idx: u64,
     used: u64
-) -> i32
+) -> Pass1Plan
     requires idx < MAX_H3_OBJECTS && used <= MAX_H3_BODY_STORAGE
     reaches |expansion|::Decompression + |io|::StandardOutput
 {
@@ -2382,14 +2679,26 @@ machine export_h3_object(
     let entry: @|body_objects|::Object = @item.obj;
     let body_bytes: @[u8] = @work.h3_bodies[..used];
     let decode: bool8 = work.output_mode == MODE_DECODED;
-    transition {
-        item.failed -> 10,
-        item.truncated -> 4,
-        !item.complete -> 9,
-        !decode || entry.encoding <= |coding|::IDENTITY -> write_h3_object_parts(entry, body_bytes, 0),
-        entry.method == |http_verb|::HEAD || entry.status == 204 || entry.status == 304 -> 0,
-        _ -> |expansion|::Output::expand(entry, body_bytes)
-    }
+    let plan: Pass1Plan = match {
+        item.failed -> Pass1Plan { code: 10, .. },
+        item.truncated -> Pass1Plan { code: 4, .. },
+        !item.complete -> Pass1Plan { code: 9, .. },
+        item.needs_rescan ->
+            Pass1Plan {
+                code: 0,
+                needs_rescan: true,
+                target_conn: item.connection,
+                target_stream: item.stream_id,
+                target_length: entry.length,
+                target_encoding: entry.encoding,
+                target_method: entry.method,
+                target_status: entry.status
+            },
+        !decode || entry.encoding <= |coding|::IDENTITY -> Pass1Plan { code: write_h3_object_parts(entry, body_bytes, 0), .. },
+        entry.method == |http_verb|::HEAD || entry.status == 204 || entry.status == 304 -> Pass1Plan { code: 0, .. },
+        _ -> Pass1Plan { code: |expansion|::Output::expand(entry, body_bytes), .. }
+    };
+    plan
 }
 
 machine write_h3_object_parts(
