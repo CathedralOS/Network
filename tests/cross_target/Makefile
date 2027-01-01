@@ -35,7 +35,8 @@ PURE_PACKAGES = \
 	clients/ice \
 	clients/dhcpv6 \
 	clients/tls13 \
-	clients/tls13_hybrid
+	clients/tls13_hybrid \
+	clients/quic_native
 
 .PHONY: check
 

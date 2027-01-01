@@ -1,0 +1,878 @@
+// Pure-Omega FIPS 197 constant-time bitsliced AES-128 + NIST SP 800-38D AES-128-GCM
+// (`reaches none`, zero lookup tables, zero secret-dependent branches).
+// Uses `{crypto_native}/aead/ghash.omg` for GF(2^128) GHASH and `{network_tls13}/sha256.omg`
+// for formally proved constant-time 16-byte tag verification (`ct_eq16`).
+use {crypto_native}/aead/ghash.omg;
+use {network_tls13}/sha256.omg as kdf;
+
+public const KEY_LEN: u64 = 16;
+public const NONCE_LEN: u64 = 12;
+public const TAG_LEN: u64 = 16;
+public const MAX_PLAINTEXT_LEN: u64 = 65536;
+
+// 8 u64 bit-planes (Boyar-Peralta 115-gate S-box + bitsliced ShiftRows/MixColumns).
+data BitPlanes64 [copy] {
+    b0: u64;
+    b1: u64;
+    b2: u64;
+    b3: u64;
+    b4: u64;
+    b5: u64;
+    b6: u64;
+    b7: u64;
+}
+
+// 11 pre-packed round keys for 10-round AES-128 encryption.
+data Aes128RoundKeys [copy] {
+    r0: BitPlanes64;
+    r1: BitPlanes64;
+    r2: BitPlanes64;
+    r3: BitPlanes64;
+    r4: BitPlanes64;
+    r5: BitPlanes64;
+    r6: BitPlanes64;
+    r7: BitPlanes64;
+    r8: BitPlanes64;
+    r9: BitPlanes64;
+    r10: BitPlanes64;
+}
+
+// Self-inverse 8x8 bit-matrix transpose inside one u64 (8 bytes <-> 8 bit-planes).
+machine transpose8x8(
+    word: u64
+) -> u64
+    reaches none
+{
+    let t1: u64 = (word ^ (word >> 7u64)) & 0x00AA00AA00AA00AAu64;
+    let x1: u64 = word ^ t1 ^ (t1 <<% 7u64);
+    let t2: u64 = (x1 ^ (x1 >> 14u64)) & 0x0000CCCC0000CCCCu64;
+    let x2: u64 = x1 ^ t2 ^ (t2 <<% 14u64);
+    let t3: u64 = (x2 ^ (x2 >> 28u64)) & 0x00000000F0F0F0F0u64;
+    x2 ^ t3 ^ (t3 <<% 28u64)
+}
+
+machine load_le64_8(
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    b4: u8,
+    b5: u8,
+    b6: u8,
+    b7: u8
+) -> u64
+    reaches none
+{
+    (b0 as u64) | ((b1 as u64) <<% 8u64) | ((b2 as u64) <<% 16u64) | ((b3 as u64) <<% 24u64) | ((b4 as u64) <<% 32u64) | ((b5 as u64) <<% 40u64) | ((b6 as u64) <<% 48u64) | ((b7 as u64) <<% 56u64)
+}
+
+machine pack_block16(
+    s: @[u8; 16]
+) -> BitPlanes64
+    reaches none
+{
+    let c0: u64 = transpose8x8(load_le64_8(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]));
+    let c1: u64 = transpose8x8(load_le64_8(s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]));
+    BitPlanes64 {
+        b0: (c0 & 0xFFu64) | ((c1 & 0xFFu64) <<% 8u64),
+        b1: ((c0 >> 8u64) & 0xFFu64) | (((c1 >> 8u64) & 0xFFu64) <<% 8u64),
+        b2: ((c0 >> 16u64) & 0xFFu64) | (((c1 >> 16u64) & 0xFFu64) <<% 8u64),
+        b3: ((c0 >> 24u64) & 0xFFu64) | (((c1 >> 24u64) & 0xFFu64) <<% 8u64),
+        b4: ((c0 >> 32u64) & 0xFFu64) | (((c1 >> 32u64) & 0xFFu64) <<% 8u64),
+        b5: ((c0 >> 40u64) & 0xFFu64) | (((c1 >> 40u64) & 0xFFu64) <<% 8u64),
+        b6: ((c0 >> 48u64) & 0xFFu64) | (((c1 >> 48u64) & 0xFFu64) <<% 8u64),
+        b7: ((c0 >> 56u64) & 0xFFu64) | (((c1 >> 56u64) & 0xFFu64) <<% 8u64)
+    }
+}
+
+machine pack_rk16(
+    rk: @[u8; 176],
+    offset: u64
+) -> BitPlanes64
+    requires offset <= 160
+    reaches none
+{
+    let c0: u64 = transpose8x8(load_le64_8(
+        rk[offset],
+        rk[offset + 1],
+        rk[offset + 2],
+        rk[offset + 3],
+        rk[offset + 4],
+        rk[offset + 5],
+        rk[offset + 6],
+        rk[offset + 7]
+    ));
+    let c1: u64 = transpose8x8(load_le64_8(
+        rk[offset + 8],
+        rk[offset + 9],
+        rk[offset + 10],
+        rk[offset + 11],
+        rk[offset + 12],
+        rk[offset + 13],
+        rk[offset + 14],
+        rk[offset + 15]
+    ));
+    BitPlanes64 {
+        b0: (c0 & 0xFFu64) | ((c1 & 0xFFu64) <<% 8u64),
+        b1: ((c0 >> 8u64) & 0xFFu64) | (((c1 >> 8u64) & 0xFFu64) <<% 8u64),
+        b2: ((c0 >> 16u64) & 0xFFu64) | (((c1 >> 16u64) & 0xFFu64) <<% 8u64),
+        b3: ((c0 >> 24u64) & 0xFFu64) | (((c1 >> 24u64) & 0xFFu64) <<% 8u64),
+        b4: ((c0 >> 32u64) & 0xFFu64) | (((c1 >> 32u64) & 0xFFu64) <<% 8u64),
+        b5: ((c0 >> 40u64) & 0xFFu64) | (((c1 >> 40u64) & 0xFFu64) <<% 8u64),
+        b6: ((c0 >> 48u64) & 0xFFu64) | (((c1 >> 48u64) & 0xFFu64) <<% 8u64),
+        b7: ((c0 >> 56u64) & 0xFFu64) | (((c1 >> 56u64) & 0xFFu64) <<% 8u64)
+    }
+}
+
+machine unpack_chunk8(
+    p: @BitPlanes64,
+    shift: u64
+) -> u64
+    requires shift < 64u64
+    reaches none
+{
+    let w: u64 = ((p.b0 >> shift) & 0xFFu64) | (((p.b1 >> shift) & 0xFFu64) <<% 8u64) | (((p.b2 >> shift) & 0xFFu64) <<% 16u64) | (((p.b3 >> shift) & 0xFFu64) <<% 24u64) | (((p.b4 >> shift) & 0xFFu64) <<% 32u64) | (((p.b5 >> shift) & 0xFFu64) <<% 40u64) | (((p.b6 >> shift) & 0xFFu64) <<% 48u64) | (((p.b7 >> shift) & 0xFFu64) <<% 56u64);
+    transpose8x8(w)
+}
+
+machine unpack_block16(
+    p: @BitPlanes64
+) -> [u8; 16]
+    reaches none
+{
+    let w0: u64 = unpack_chunk8(p, 0u64);
+    let w1: u64 = unpack_chunk8(p, 8u64);
+    [
+        (w0 & 0xFFu64) as u8,
+        ((w0 >> 8u64) & 0xFFu64) as u8,
+        ((w0 >> 16u64) & 0xFFu64) as u8,
+        ((w0 >> 24u64) & 0xFFu64) as u8,
+        ((w0 >> 32u64) & 0xFFu64) as u8,
+        ((w0 >> 40u64) & 0xFFu64) as u8,
+        ((w0 >> 48u64) & 0xFFu64) as u8,
+        ((w0 >> 56u64) & 0xFFu64) as u8,
+        (w1 & 0xFFu64) as u8,
+        ((w1 >> 8u64) & 0xFFu64) as u8,
+        ((w1 >> 16u64) & 0xFFu64) as u8,
+        ((w1 >> 24u64) & 0xFFu64) as u8,
+        ((w1 >> 32u64) & 0xFFu64) as u8,
+        ((w1 >> 40u64) & 0xFFu64) as u8,
+        ((w1 >> 48u64) & 0xFFu64) as u8,
+        ((w1 >> 56u64) & 0xFFu64) as u8
+    ]
+}
+
+// Boyar-Peralta (2010/2012) 115-gate bitsliced FIPS 197 AES S-box.
+machine sbox_planes64(
+    x: BitPlanes64
+) -> BitPlanes64
+    reaches none
+{
+    let x0: u64 = x.b7;
+    let x1: u64 = x.b6;
+    let x2: u64 = x.b5;
+    let x3: u64 = x.b4;
+    let x4: u64 = x.b3;
+    let x5: u64 = x.b2;
+    let x6: u64 = x.b1;
+    let x7: u64 = x.b0;
+
+    let y14: u64 = x3 ^ x5;
+    let y13: u64 = x0 ^ x6;
+    let y9: u64 = x0 ^ x3;
+    let y8: u64 = x0 ^ x5;
+    let t0: u64 = x1 ^ x2;
+    let y1: u64 = t0 ^ x7;
+    let y4: u64 = y1 ^ x3;
+    let y12: u64 = y13 ^ y14;
+    let y2: u64 = y1 ^ x0;
+    let y5: u64 = y1 ^ x6;
+    let y3: u64 = y5 ^ y8;
+    let t1: u64 = x4 ^ y12;
+    let y15: u64 = t1 ^ x5;
+    let y20: u64 = t1 ^ x1;
+    let y6: u64 = y15 ^ x7;
+    let y10: u64 = y15 ^ t0;
+    let y11: u64 = y20 ^ y9;
+    let y7: u64 = x7 ^ y11;
+    let y17: u64 = y10 ^ y11;
+    let y19: u64 = y10 ^ y8;
+    let y16: u64 = t0 ^ y11;
+    let y21: u64 = y13 ^ y16;
+    let y18: u64 = x0 ^ y16;
+
+    let t2: u64 = y12 & y15;
+    let t3: u64 = y3 & y6;
+    let t4: u64 = t3 ^ t2;
+    let t5: u64 = y4 & x7;
+    let t6: u64 = t5 ^ t2;
+    let t7: u64 = y13 & y16;
+    let t8: u64 = y5 & y1;
+    let t9: u64 = t8 ^ t7;
+    let t10: u64 = y2 & y7;
+    let t11: u64 = t10 ^ t7;
+    let t12: u64 = y9 & y11;
+    let t13: u64 = y14 & y17;
+    let t14: u64 = t13 ^ t12;
+    let t15: u64 = y8 & y10;
+    let t16: u64 = t15 ^ t12;
+    let t17: u64 = t4 ^ t14;
+    let t18: u64 = t6 ^ t16;
+    let t19: u64 = t9 ^ t14;
+    let t20: u64 = t11 ^ t16;
+    let t21: u64 = t17 ^ y20;
+    let t22: u64 = t18 ^ y19;
+    let t23: u64 = t19 ^ y21;
+    let t24: u64 = t20 ^ y18;
+    let t25: u64 = t21 ^ t22;
+    let t26: u64 = t21 & t23;
+    let t27: u64 = t24 ^ t26;
+    let t28: u64 = t25 & t27;
+    let t29: u64 = t28 ^ t22;
+    let t30: u64 = t23 ^ t24;
+    let t31: u64 = t22 ^ t26;
+    let t32: u64 = t31 & t30;
+    let t33: u64 = t32 ^ t24;
+    let t34: u64 = t23 ^ t33;
+    let t35: u64 = t27 ^ t33;
+    let t36: u64 = t24 & t35;
+    let t37: u64 = t36 ^ t34;
+    let t38: u64 = t27 ^ t36;
+    let t39: u64 = t29 & t38;
+    let t40: u64 = t25 ^ t39;
+    let t41: u64 = t40 ^ t37;
+    let t42: u64 = t29 ^ t33;
+    let t43: u64 = t29 ^ t40;
+    let t44: u64 = t33 ^ t37;
+    let t45: u64 = t42 ^ t41;
+
+    let z0: u64 = t44 & y15;
+    let z1: u64 = t37 & y6;
+    let z2: u64 = t33 & x7;
+    let z3: u64 = t43 & y16;
+    let z4: u64 = t40 & y1;
+    let z5: u64 = t29 & y7;
+    let z6: u64 = t42 & y11;
+    let z7: u64 = t45 & y17;
+    let z8: u64 = t41 & y10;
+    let z9: u64 = t44 & y12;
+    let z10: u64 = t37 & y3;
+    let z11: u64 = t33 & y4;
+    let z12: u64 = t43 & y13;
+    let z13: u64 = t40 & y5;
+    let z14: u64 = t29 & y2;
+    let z15: u64 = t42 & y9;
+    let z16: u64 = t45 & y14;
+    let z17: u64 = t41 & y8;
+
+    let t46: u64 = z15 ^ z16;
+    let t47: u64 = z10 ^ z11;
+    let t48: u64 = z5 ^ z13;
+    let t49: u64 = z9 ^ z10;
+    let t50: u64 = z2 ^ z12;
+    let t51: u64 = z2 ^ z5;
+    let t52: u64 = z7 ^ z8;
+    let t53: u64 = z0 ^ z3;
+    let t54: u64 = z6 ^ z7;
+    let t55: u64 = z16 ^ z17;
+    let t56: u64 = z12 ^ t48;
+    let t57: u64 = t50 ^ t53;
+    let t58: u64 = z4 ^ t46;
+    let t59: u64 = z3 ^ t54;
+    let t60: u64 = t46 ^ t57;
+    let t61: u64 = z14 ^ t57;
+    let t62: u64 = t52 ^ t58;
+    let t63: u64 = t49 ^ t58;
+    let t64: u64 = z4 ^ t59;
+    let t65: u64 = t61 ^ t62;
+    let t66: u64 = z1 ^ t63;
+    let t67: u64 = t64 ^ t65;
+
+    let s0: u64 = t59 ^ t63;
+    let s3: u64 = t53 ^ t66;
+    let s4: u64 = t51 ^ t66;
+    let s5: u64 = t47 ^ t65;
+    let s1: u64 = ~(t64 ^ s3);
+    let s2: u64 = ~(t55 ^ t67);
+    let s6: u64 = ~(t56 ^ t62);
+    let s7: u64 = ~(t48 ^ t60);
+
+    BitPlanes64 {
+        b0: s7,
+        b1: s6,
+        b2: s5,
+        b3: s4,
+        b4: s3,
+        b5: s2,
+        b6: s1,
+        b7: s0
+    }
+}
+
+machine shift_rows_plane(
+    p: u64
+) -> u64
+    reaches none
+{
+    let r0: u64 = p & 0x1111111111111111u64;
+    let r1: u64 = ((p & 0x2220222022202220u64) >> 4u64) | ((p & 0x0002000200020002u64) <<% 12u64);
+    let r2: u64 = ((p & 0x4400440044004400u64) >> 8u64) | ((p & 0x0044004400440044u64) <<% 8u64);
+    let r3: u64 = ((p & 0x8000800080008000u64) >> 12u64) | ((p & 0x0888088808880888u64) <<% 4u64);
+    r0 | r1 | r2 | r3
+}
+
+machine shift_rows64(
+    s: BitPlanes64
+) -> BitPlanes64
+    reaches none
+{
+    BitPlanes64 {
+        b0: shift_rows_plane(s.b0),
+        b1: shift_rows_plane(s.b1),
+        b2: shift_rows_plane(s.b2),
+        b3: shift_rows_plane(s.b3),
+        b4: shift_rows_plane(s.b4),
+        b5: shift_rows_plane(s.b5),
+        b6: shift_rows_plane(s.b6),
+        b7: shift_rows_plane(s.b7)
+    }
+}
+
+machine rot1_col(
+    p: u64
+) -> u64
+    reaches none
+{
+    ((p & 0xEEEEEEEEEEEEEEEEu64) >> 1u64) | ((p & 0x1111111111111111u64) <<% 3u64)
+}
+
+machine rot2_col(
+    p: u64
+) -> u64
+    reaches none
+{
+    ((p & 0xCCCCCCCCCCCCCCCCu64) >> 2u64) | ((p & 0x3333333333333333u64) <<% 2u64)
+}
+
+machine mix_columns64(
+    s: BitPlanes64
+) -> BitPlanes64
+    reaches none
+{
+    let r1_0: u64 = rot1_col(s.b0);
+    let r1_1: u64 = rot1_col(s.b1);
+    let r1_2: u64 = rot1_col(s.b2);
+    let r1_3: u64 = rot1_col(s.b3);
+    let r1_4: u64 = rot1_col(s.b4);
+    let r1_5: u64 = rot1_col(s.b5);
+    let r1_6: u64 = rot1_col(s.b6);
+    let r1_7: u64 = rot1_col(s.b7);
+
+    let d0: u64 = s.b0 ^ r1_0;
+    let d1: u64 = s.b1 ^ r1_1;
+    let d2: u64 = s.b2 ^ r1_2;
+    let d3: u64 = s.b3 ^ r1_3;
+    let d4: u64 = s.b4 ^ r1_4;
+    let d5: u64 = s.b5 ^ r1_5;
+    let d6: u64 = s.b6 ^ r1_6;
+    let d7: u64 = s.b7 ^ r1_7;
+
+    let x0: u64 = d7;
+    let x1: u64 = d0 ^ d7;
+    let x2: u64 = d1;
+    let x3: u64 = d2 ^ d7;
+    let x4: u64 = d3 ^ d7;
+    let x5: u64 = d4;
+    let x6: u64 = d5;
+    let x7: u64 = d6;
+
+    BitPlanes64 {
+        b0: x0 ^ r1_0 ^ rot2_col(d0),
+        b1: x1 ^ r1_1 ^ rot2_col(d1),
+        b2: x2 ^ r1_2 ^ rot2_col(d2),
+        b3: x3 ^ r1_3 ^ rot2_col(d3),
+        b4: x4 ^ r1_4 ^ rot2_col(d4),
+        b5: x5 ^ r1_5 ^ rot2_col(d5),
+        b6: x6 ^ r1_6 ^ rot2_col(d6),
+        b7: x7 ^ r1_7 ^ rot2_col(d7)
+    }
+}
+
+machine xor_planes64(
+    left: BitPlanes64,
+    right: BitPlanes64
+) -> BitPlanes64
+    reaches none
+{
+    BitPlanes64 {
+        b0: left.b0 ^ right.b0,
+        b1: left.b1 ^ right.b1,
+        b2: left.b2 ^ right.b2,
+        b3: left.b3 ^ right.b3,
+        b4: left.b4 ^ right.b4,
+        b5: left.b5 ^ right.b5,
+        b6: left.b6 ^ right.b6,
+        b7: left.b7 ^ right.b7
+    }
+}
+
+machine full_round64(
+    state: BitPlanes64,
+    rk: BitPlanes64
+) -> BitPlanes64
+    reaches none
+{
+    let s1: BitPlanes64 = sbox_planes64(state);
+    let s2: BitPlanes64 = shift_rows64(s1);
+    let s3: BitPlanes64 = mix_columns64(s2);
+    xor_planes64(s3, rk)
+}
+
+machine sub_word4(
+    w0: u8,
+    w1: u8,
+    w2: u8,
+    w3: u8
+) -> [u8; 4]
+    reaches none
+{
+    let c0: u64 = transpose8x8(load_le64_8(w0, w1, w2, w3, 0u8, 0u8, 0u8, 0u8));
+    let packed: BitPlanes64 = BitPlanes64 {
+        b0: c0 & 0xFFu64,
+        b1: (c0 >> 8u64) & 0xFFu64,
+        b2: (c0 >> 16u64) & 0xFFu64,
+        b3: (c0 >> 24u64) & 0xFFu64,
+        b4: (c0 >> 32u64) & 0xFFu64,
+        b5: (c0 >> 40u64) & 0xFFu64,
+        b6: (c0 >> 48u64) & 0xFFu64,
+        b7: (c0 >> 56u64) & 0xFFu64
+    };
+    let out: BitPlanes64 = sbox_planes64(packed);
+    let u: u64 = unpack_chunk8(@out, 0u64);
+    [
+        (u & 0xFFu64) as u8,
+        ((u >> 8u64) & 0xFFu64) as u8,
+        ((u >> 16u64) & 0xFFu64) as u8,
+        ((u >> 24u64) & 0xFFu64) as u8
+    ]
+}
+
+machine expand_one_round(
+    rk: @mutable [u8; 176],
+    dst_off: u64,
+    rcon: u8
+)
+    requires dst_off >= 16 && dst_off <= 160
+    reaches none
+{
+    let p: u64 = dst_off - 16;
+    // RotWord + SubWord on previous last 4 bytes [dst_off - 4 .. dst_off]
+    let sw: [u8; 4] = sub_word4(rk[dst_off - 3], rk[dst_off - 2], rk[dst_off - 1], rk[dst_off - 4]);
+    rk[dst_off] = rk[p] ^ sw[0] ^ rcon;
+    rk[dst_off + 1] = rk[p + 1] ^ sw[1];
+    rk[dst_off + 2] = rk[p + 2] ^ sw[2];
+    rk[dst_off + 3] = rk[p + 3] ^ sw[3];
+    rk[dst_off + 4] = rk[p + 4] ^ rk[dst_off];
+    rk[dst_off + 5] = rk[p + 5] ^ rk[dst_off + 1];
+    rk[dst_off + 6] = rk[p + 6] ^ rk[dst_off + 2];
+    rk[dst_off + 7] = rk[p + 7] ^ rk[dst_off + 3];
+    rk[dst_off + 8] = rk[p + 8] ^ rk[dst_off + 4];
+    rk[dst_off + 9] = rk[p + 9] ^ rk[dst_off + 5];
+    rk[dst_off + 10] = rk[p + 10] ^ rk[dst_off + 6];
+    rk[dst_off + 11] = rk[p + 11] ^ rk[dst_off + 7];
+    rk[dst_off + 12] = rk[p + 12] ^ rk[dst_off + 8];
+    rk[dst_off + 13] = rk[p + 13] ^ rk[dst_off + 9];
+    rk[dst_off + 14] = rk[p + 14] ^ rk[dst_off + 10];
+    rk[dst_off + 15] = rk[p + 15] ^ rk[dst_off + 11];
+}
+
+machine expand_key128(
+    key: @[u8; 16]
+) -> Aes128RoundKeys
+    reaches none
+{
+    mutable rk: [u8; 176];
+    copy_key(key, @mutable rk, 0);
+    expand_one_round(@mutable rk, 16, 0x01u8);
+    expand_one_round(@mutable rk, 32, 0x02u8);
+    expand_one_round(@mutable rk, 48, 0x04u8);
+    expand_one_round(@mutable rk, 64, 0x08u8);
+    expand_one_round(@mutable rk, 80, 0x10u8);
+    expand_one_round(@mutable rk, 96, 0x20u8);
+    expand_one_round(@mutable rk, 112, 0x40u8);
+    expand_one_round(@mutable rk, 128, 0x80u8);
+    expand_one_round(@mutable rk, 144, 0x1bu8);
+    expand_one_round(@mutable rk, 160, 0x36u8);
+    Aes128RoundKeys {
+        r0: pack_rk16(@rk, 0),
+        r1: pack_rk16(@rk, 16),
+        r2: pack_rk16(@rk, 32),
+        r3: pack_rk16(@rk, 48),
+        r4: pack_rk16(@rk, 64),
+        r5: pack_rk16(@rk, 80),
+        r6: pack_rk16(@rk, 96),
+        r7: pack_rk16(@rk, 112),
+        r8: pack_rk16(@rk, 128),
+        r9: pack_rk16(@rk, 144),
+        r10: pack_rk16(@rk, 160)
+    }
+
+    machine copy_key(
+        src: @[u8; 16],
+        dst: @mutable [u8; 176],
+        idx: u64
+    )
+        requires idx <= 16
+        terminates by 16u64 - idx
+    {
+        match idx < 16 {
+            true -> {
+                dst[idx] = src[idx];
+            },
+            false -> {}
+        };
+        transition idx >= 16 {
+            true -> {},
+            false -> copy_key(src, dst, idx + 1)
+        }
+    }
+}
+
+machine encrypt_block_with_rk(
+    rk: @Aes128RoundKeys,
+    block: @[u8; 16]
+) -> [u8; 16]
+    reaches none
+{
+    let s0: BitPlanes64 = xor_planes64(pack_block16(block), rk.r0);
+    let s1: BitPlanes64 = full_round64(s0, rk.r1);
+    let s2: BitPlanes64 = full_round64(s1, rk.r2);
+    let s3: BitPlanes64 = full_round64(s2, rk.r3);
+    let s4: BitPlanes64 = full_round64(s3, rk.r4);
+    let s5: BitPlanes64 = full_round64(s4, rk.r5);
+    let s6: BitPlanes64 = full_round64(s5, rk.r6);
+    let s7: BitPlanes64 = full_round64(s6, rk.r7);
+    let s8: BitPlanes64 = full_round64(s7, rk.r8);
+    let s9: BitPlanes64 = full_round64(s8, rk.r9);
+    let f1: BitPlanes64 = sbox_planes64(s9);
+    let f2: BitPlanes64 = shift_rows64(f1);
+    let out: BitPlanes64 = xor_planes64(f2, rk.r10);
+    unpack_block16(@out)
+}
+
+// FIPS 197 AES-128 single-block encryption (constant-time, table-free).
+public machine aes128_encrypt_block(
+    key: @[u8; 16],
+    block: @[u8; 16]
+) -> [u8; 16]
+    reaches none
+{
+    let rk: Aes128RoundKeys = expand_key128(key);
+    encrypt_block_with_rk(@rk, block)
+}
+
+// RFC 9001 §5.4.3 AES-128-ECB header protection mask: first 5 bytes of AES-128(hp_key, sample).
+public machine aes128_ecb_hp_mask(
+    hp_key: @[u8; 16],
+    sample: @[u8; 16]
+) -> [u8; 5]
+    reaches none
+{
+    let blk: [u8; 16] = aes128_encrypt_block(hp_key, sample);
+    [blk[0], blk[1], blk[2], blk[3], blk[4]]
+}
+
+machine make_counter_block(
+    nonce: @[u8; 12],
+    counter: u32
+) -> [u8; 16]
+    reaches none
+{
+    [
+        nonce[0],
+        nonce[1],
+        nonce[2],
+        nonce[3],
+        nonce[4],
+        nonce[5],
+        nonce[6],
+        nonce[7],
+        nonce[8],
+        nonce[9],
+        nonce[10],
+        nonce[11],
+        ((counter >> 24u32) & 0xffu32) as u8,
+        ((counter >> 16u32) & 0xffu32) as u8,
+        ((counter >> 8u32) & 0xffu32) as u8,
+        (counter & 0xffu32) as u8
+    ]
+}
+
+machine gctr128(
+    rk: @Aes128RoundKeys,
+    nonce: @[u8; 12],
+    initial_ctr: u32,
+    src: @[u8],
+    dst: @mutable [u8]
+)
+    requires src.length <= dst.length
+    reaches none
+{
+    walk(rk, nonce, initial_ctr, src, dst, 0);
+
+    machine walk(
+        rkeys: @Aes128RoundKeys,
+        nc: @[u8; 12],
+        ctr: u32,
+        inp: @[u8],
+        out: @mutable [u8],
+        pos: u64
+    )
+        requires pos <= inp.length && inp.length <= out.length
+        terminates by inp.length - pos
+    {
+        let rem: u64 = inp.length - pos;
+        let chunk: u64 = match rem < 16 {
+            true -> rem,
+            false -> 16
+        };
+        match chunk > 0 {
+            true -> {
+                let cb: [u8; 16] = make_counter_block(nc, ctr);
+                let ks: [u8; 16] = encrypt_block_with_rk(rkeys, @cb);
+                xor_bytes(inp, out, @ks, pos, 0, chunk);
+            },
+            false -> {}
+        };
+        transition chunk == 0 {
+            true -> {},
+            false -> walk(rkeys, nc, ctr +% 1u32, inp, out, pos + chunk)
+        }
+    }
+
+    machine xor_bytes(
+        inp: @[u8],
+        out: @mutable [u8],
+        ks: @[u8; 16],
+        base: u64,
+        idx: u64,
+        len: u64
+    )
+        requires len <= 16 && idx <= len && base <= inp.length && len <= inp.length - base && base <= out.length && len <= out.length - base
+        terminates by len - idx
+    {
+        match idx < len {
+            true -> {
+                out[base + idx] = inp[base + idx] ^ ks[idx];
+            },
+            false -> {}
+        };
+        transition idx >= len {
+            true -> {},
+            false -> xor_bytes(inp, out, ks, base, idx + 1, len)
+        }
+    }
+}
+
+machine compute_gcm_tag(
+    rk: @Aes128RoundKeys,
+    nonce: @[u8; 12],
+    aad: @[u8],
+    ciphertext: @[u8]
+) -> [u8; 16]
+    requires aad.length <= MAX_PLAINTEXT_LEN && ciphertext.length <= MAX_PLAINTEXT_LEN
+    reaches none
+{
+    mutable zero_blk: [u8; 16];
+    let h_subkey: [u8; 16] = encrypt_block_with_rk(rk, @zero_blk);
+    let s_ghash: [u8; 16] = |ghash|::ghash_aead(@h_subkey, aad, ciphertext);
+    let j0: [u8; 16] = make_counter_block(nonce, 1u32);
+    let ej0: [u8; 16] = encrypt_block_with_rk(rk, @j0);
+    [
+        s_ghash[0] ^ ej0[0],
+        s_ghash[1] ^ ej0[1],
+        s_ghash[2] ^ ej0[2],
+        s_ghash[3] ^ ej0[3],
+        s_ghash[4] ^ ej0[4],
+        s_ghash[5] ^ ej0[5],
+        s_ghash[6] ^ ej0[6],
+        s_ghash[7] ^ ej0[7],
+        s_ghash[8] ^ ej0[8],
+        s_ghash[9] ^ ej0[9],
+        s_ghash[10] ^ ej0[10],
+        s_ghash[11] ^ ej0[11],
+        s_ghash[12] ^ ej0[12],
+        s_ghash[13] ^ ej0[13],
+        s_ghash[14] ^ ej0[14],
+        s_ghash[15] ^ ej0[15]
+    ]
+}
+
+// NIST SP 800-38D AES-128-GCM Seal: writes `plaintext.length + 16` bytes (`ct || tag`).
+public machine seal(
+    key: @[u8; 16],
+    nonce: @[u8; 12],
+    aad: @[u8],
+    plaintext: @[u8],
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    ensures out.length >= TAG_LEN || result == 0
+    ensures plaintext.length <= MAX_PLAINTEXT_LEN && aad.length <= MAX_PLAINTEXT_LEN || result == 0
+    ensures out.length < TAG_LEN || plaintext.length <= out.length - TAG_LEN || result == 0
+    ensures out.length < TAG_LEN
+        || plaintext.length > MAX_PLAINTEXT_LEN
+        || aad.length > MAX_PLAINTEXT_LEN
+        || plaintext.length > out.length - TAG_LEN
+        || result == plaintext.length + TAG_LEN
+    reaches none
+{
+    let plen: u64 = plaintext.length;
+    let fits: bool8 = out.length >= TAG_LEN && plen <= out.length - TAG_LEN && plen <= MAX_PLAINTEXT_LEN && aad.length <= MAX_PLAINTEXT_LEN;
+    transition !fits {
+        true -> 0,
+        false -> run_seal(key, nonce, aad, plaintext, out)
+    }
+
+    machine run_seal(
+        k: @[u8; 16],
+        nc: @[u8; 12],
+        ad: @[u8],
+        pt: @[u8],
+        dst: @mutable [u8]
+    ) -> u64
+        requires dst.length >= TAG_LEN && pt.length <= dst.length - TAG_LEN && pt.length <= MAX_PLAINTEXT_LEN && ad.length <= MAX_PLAINTEXT_LEN
+        ensures result == pt.length + TAG_LEN && result <= dst.length
+    {
+        let rk: Aes128RoundKeys = expand_key128(k);
+        gctr128(@rk, nc, 2u32, pt, @mutable dst[0..pt.length]);
+        let tag: [u8; 16] = compute_gcm_tag(@rk, nc, ad, @dst[0..pt.length]);
+        copy_tag(@tag, dst, pt.length, 0);
+        pt.length + TAG_LEN
+    }
+
+    machine copy_tag(
+        t: @[u8; 16],
+        dst: @mutable [u8],
+        base: u64,
+        idx: u64
+    )
+        requires base <= dst.length && dst.length - base >= 16 && idx <= 16
+        terminates by 16u64 - idx
+    {
+        match idx < 16 {
+            true -> {
+                dst[base + idx] = t[idx];
+            },
+            false -> {}
+        };
+        transition idx >= 16 {
+            true -> {},
+            false -> copy_tag(t, dst, base, idx + 1)
+        }
+    }
+}
+
+// NIST SP 800-38D AES-128-GCM Open with formal zero-plaintext-release witness:
+// Proves that for any erased `preserved < 4096`, if authentication fails (or lengths are invalid),
+// `plaintext_out[preserved]` is strictly untouched!
+public machine open_preserving(
+    key: @[u8; 16],
+    nonce: @[u8; 12],
+    aad: @[u8],
+    sealed: @[u8],
+    plaintext_out: @mutable [u8; 4096],
+    preserved [erased]: u64
+) -> bool8
+    requires preserved < 4096
+    ensures sealed.length >= TAG_LEN || !result
+    ensures sealed.length < TAG_LEN || sealed.length - TAG_LEN <= 4096 || !result
+    ensures result || plaintext_out[preserved] == old(plaintext_out[preserved])
+    reaches none
+{
+    let ok_len: bool8 = sealed.length >= TAG_LEN && sealed.length - TAG_LEN <= 4096 && aad.length <= MAX_PLAINTEXT_LEN;
+    transition !ok_len {
+        true -> false,
+        false -> verify_then_decrypt(key, nonce, aad, sealed, plaintext_out, preserved)
+    }
+
+    machine verify_then_decrypt(
+        k: @[u8; 16],
+        nc: @[u8; 12],
+        ad: @[u8],
+        ct_tag: @[u8],
+        dst: @mutable [u8; 4096],
+        keep [erased]: u64
+    ) -> bool8
+        requires keep < 4096 && ct_tag.length >= TAG_LEN && ct_tag.length - TAG_LEN <= 4096 && ad.length <= MAX_PLAINTEXT_LEN
+        ensures result || dst[keep] == old(dst[keep])
+    {
+        let ct_len: u64 = ct_tag.length - TAG_LEN;
+        let rk: Aes128RoundKeys = expand_key128(k);
+        let expected: [u8; 16] = compute_gcm_tag(@rk, nc, ad, @ct_tag[0..ct_len]);
+        let tag_ok: bool8 = |kdf|::ct_eq16(@expected[..], @ct_tag[ct_len..ct_tag.length]);
+        transition !tag_ok {
+            true -> false,
+            false -> release_plaintext(@rk, nc, @ct_tag[0..ct_len], dst)
+        }
+    }
+
+    machine release_plaintext(
+        rk: @Aes128RoundKeys,
+        nc: @[u8; 12],
+        ct: @[u8],
+        dst: @mutable [u8; 4096]
+    ) -> bool8
+        requires ct.length <= 4096
+        ensures result == true
+    {
+        gctr128(rk, nc, 2u32, ct, @mutable dst[0..ct.length]);
+        true
+    }
+}
+
+// General slice-target AES-128-GCM Open (verifies tag in constant time before writing plaintext).
+public machine open(
+    key: @[u8; 16],
+    nonce: @[u8; 12],
+    aad: @[u8],
+    sealed: @[u8],
+    plaintext_out: @mutable [u8]
+) -> bool8
+    ensures sealed.length >= TAG_LEN || !result
+    ensures sealed.length < TAG_LEN || sealed.length - TAG_LEN <= plaintext_out.length || !result
+    reaches none
+{
+    let ok_len: bool8 = sealed.length >= TAG_LEN && sealed.length - TAG_LEN <= plaintext_out.length && sealed.length - TAG_LEN <= MAX_PLAINTEXT_LEN
+        && aad.length <= MAX_PLAINTEXT_LEN;
+    transition !ok_len {
+        true -> false,
+        false -> run_open(key, nonce, aad, sealed, plaintext_out)
+    }
+
+    machine run_open(
+        k: @[u8; 16],
+        nc: @[u8; 12],
+        ad: @[u8],
+        ct_tag: @[u8],
+        dst: @mutable [u8]
+    ) -> bool8
+        requires ct_tag.length >= TAG_LEN
+            && ct_tag.length - TAG_LEN <= dst.length
+            && ct_tag.length - TAG_LEN <= MAX_PLAINTEXT_LEN
+            && ad.length <= MAX_PLAINTEXT_LEN
+    {
+        let ct_len: u64 = ct_tag.length - TAG_LEN;
+        let rk: Aes128RoundKeys = expand_key128(k);
+        let expected: [u8; 16] = compute_gcm_tag(@rk, nc, ad, @ct_tag[0..ct_len]);
+        let tag_ok: bool8 = |kdf|::ct_eq16(@expected[..], @ct_tag[ct_len..ct_tag.length]);
+        let ok: bool8 = match tag_ok {
+            true -> {
+                gctr128(@rk, nc, 2u32, @ct_tag[0..ct_len], @mutable dst[0..ct_len]);
+                true
+            },
+            false -> false
+        };
+        ok
+    }
+}

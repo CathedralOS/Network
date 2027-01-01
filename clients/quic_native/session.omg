@@ -1,0 +1,2451 @@
+// Pure-Omega RFC 9000 + RFC 9001 + RFC 8446 QUIC v1/v2 + TLS 1.3 Client & Server Session Engine
+// (`reaches none`, zero host I/O, zero ambient RNG or clock):
+//   - Initial packets: AES-128-GCM + AES-128-ECB header protection (RFC 9001 §5.2, client padded to 1200B)
+//   - Handshake & 1-RTT packets: ChaCha20-Poly1305 + ChaCha20 header protection (RFC 9001 §5.3/§5.4.4)
+//   - TLS 1.3 handshake carried directly in QUIC CRYPTO frames with RFC 9001 §8.2
+//     `quic_transport_parameters` (0x0039) extension and empty legacy_session_id
+//   - Machine-checked QuicSession data invariants:
+//       * Non-bypassable Ed25519 CA pin, X.509 SAN DNS, RFC 5280 UTC validity window, and
+//         RFC 8446 §4.4.3 CertificateVerify gates before STATE_ESTABLISHED
+//       * Valid 1-RTT TX/RX keys provably installed before STATE_ESTABLISHED
+//       * Zero 1-RTT application stream transmission or plaintext release before STATE_ESTABLISHED
+use crypto_engine.omg as qcrypto;
+use {network_quic}/wire.omg as qwire;
+use {network_quic}/frames.omg as qframes;
+use {network_quic}/protection.omg as qprot;
+use {network_quic_dispatch}/transport.omg as qtr;
+use {network_tls13}/sha256.omg as kdf;
+use {network_tls13}/x25519.omg as dh;
+use {network_tls_records}/x509.omg;
+use {crypto_native}/curve25519/ed25519.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const STATE_INIT: u8 = 0;
+public const STATE_WAIT_SH: u8 = 1;
+public const STATE_WAIT_EE: u8 = 2;
+public const STATE_WAIT_CERT: u8 = 3;
+public const STATE_WAIT_CV: u8 = 4;
+public const STATE_WAIT_FINISHED: u8 = 5;
+public const STATE_ESTABLISHED: u8 = 6;
+public const STATE_CLOSED: u8 = 7;
+public const STATE_FAILED: u8 = 8;
+
+public const ERR_NONE: u8 = 0;
+public const ERR_PROTOCOL: u8 = 1;
+public const ERR_DOWNGRADE: u8 = 2;
+public const ERR_BAD_AEAD: u8 = 3;
+public const ERR_BAD_FINISHED: u8 = 4;
+public const ERR_CERT_MISMATCH: u8 = 5;
+public const ERR_LOW_ORDER_KEY: u8 = 6;
+public const ERR_LIMIT: u8 = 7;
+public const ERR_BAD_CERT_VERIFY: u8 = 8;
+public const ERR_CERT_EXPIRED: u8 = 9;
+public const ERR_AMPLIFICATION: u8 = 10;
+
+public const CLIENT_INITIAL_MIN_BYTES: u64 = 1200;
+const CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
+const GROUP_X25519: u16 = 0x001d;
+const SIG_SCHEME_ED25519: u16 = 0x0807;
+const TLS_VERSION_13: u16 = 0x0304;
+const EXT_QUIC_TRANSPORT_PARAMS: u16 = 0x0039;
+
+const HS_CLIENT_HELLO: u8 = 1;
+const HS_SERVER_HELLO: u8 = 2;
+const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
+const HS_CERTIFICATE: u8 = 11;
+const HS_CERTIFICATE_VERIFY: u8 = 15;
+const HS_FINISHED: u8 = 20;
+
+public data QuicSession
+    requires self.require_cert == 0u8 || self.has_trusted_ca == 1u8 || self.state < STATE_WAIT_CV || self.state > STATE_ESTABLISHED
+    requires self.require_cert == 0u8 || self.cert_verified == 1u8 || self.state < STATE_WAIT_CV || self.state > STATE_ESTABLISHED
+    requires self.require_cert == 0u8 || self.cv_verified == 1u8 || self.state < STATE_WAIT_FINISHED || self.state > STATE_ESTABLISHED
+    requires self.require_cert == 0u8 || self.has_utc_time == 0u8 || self.time_verified == 1u8 || self.state < STATE_WAIT_CV || self.state > STATE_ESTABLISHED
+    requires self.state != STATE_ESTABLISHED || self.app_keys_ready == 1u8
+{
+    is_server: u8;
+    state: u8;
+    error: u8;
+    version: u32;
+    require_cert: u8;
+    has_trusted_ca: u8;
+    trusted_ca_ed25519: [u8; 32];
+    has_utc_time: u8;
+    utc_now_unix: i64;
+    cert_verified: u8;
+    cv_verified: u8;
+    time_verified: u8;
+    app_keys_ready: u8;
+    has_peer_ed25519: u8;
+    peer_ed25519_key: [u8; 32];
+    sni: [u8; 128];
+    sni_len: u64;
+    alpn: [u8; 32];
+    alpn_len: u64;
+    negotiated_alpn: [u8; 32];
+    negotiated_alpn_len: u64;
+    local_cid: [u8; 8];
+    peer_cid: [u8; 8];
+    initial_dcid: [u8; 8];
+    client_random: [u8; 32];
+    local_scalar: [u8; 32];
+    local_pubkey: [u8; 32];
+    transcript: |kdf|::Hasher;
+    handshake_secret: [u8; 32];
+    client_hs_secret: [u8; 32];
+    server_hs_secret: [u8; 32];
+    client_app_secret: [u8; 32];
+    server_app_secret: [u8; 32];
+    tx_init_keys: |qcrypto|::PacketKeys;
+    rx_init_keys: |qcrypto|::PacketKeys;
+    tx_hs_keys: |qcrypto|::PacketKeys;
+    rx_hs_keys: |qcrypto|::PacketKeys;
+    tx_app_keys: |qcrypto|::PacketKeys;
+    rx_app_keys: |qcrypto|::PacketKeys;
+    key_phase: bool8;
+    transport: |qtr|::Connection;
+}
+
+public data StepOutcome [copy] {
+    ok: bool8;
+    error: u8;
+    flight_len: u64;
+    handshake_done: bool8;
+    peer_closed: bool8;
+    frames_processed: u64;
+}
+
+machine put_u16(
+    out: @mutable [u8],
+    off: u64,
+    v: u16
+)
+    requires off <= out.length && out.length - off >= 2
+    reaches none
+{
+    out[off] = ((v >> 8u16) & 0xffu16) as u8;
+    out[off + 1] = (v & 0xffu16) as u8;
+}
+
+machine put_u24(
+    out: @mutable [u8],
+    off: u64,
+    v: u64
+)
+    requires off <= out.length && out.length - off >= 3
+    reaches none
+{
+    out[off] = ((v >> 16u64) & 0xffu64) as u8;
+    out[off + 1] = ((v >> 8u64) & 0xffu64) as u8;
+    out[off + 2] = (v & 0xffu64) as u8;
+}
+
+machine get_u16(
+    b: @[u8],
+    off: u64
+) -> u16
+    requires off <= b.length && b.length - off >= 2
+    reaches none
+{
+    ((b[off] as u16) <<% 8u16) | (b[off + 1] as u16)
+}
+
+machine get_u24(
+    b: @[u8],
+    off: u64
+) -> u64
+    requires off <= b.length && b.length - off >= 3
+    ensures result <= 16777215
+    reaches none
+{
+    ((b[off] as u64) * 65536) + ((b[off + 1] as u64) * 256) + (b[off + 2] as u64)
+}
+
+machine ascii_lo(
+    c: u8
+) -> u8
+    reaches none
+{
+    transition c >= 65u8 && c <= 90u8 {
+        true -> c + 32u8,
+        false -> c
+    }
+}
+
+machine eq_ci(
+    a: @[u8],
+    b: @[u8]
+) -> bool8
+    reaches none
+{
+    transition a.length != b.length {
+        true -> false,
+        false -> walk(a, b, 0)
+    }
+
+    machine walk(
+        x: @[u8],
+        y: @[u8],
+        idx: u64
+    ) -> bool8
+        requires x.length == y.length && idx <= x.length
+        terminates by x.length - idx
+    {
+        let diff: bool8 = idx < x.length && ascii_lo(x[idx]) != ascii_lo(y[idx]);
+        transition {
+            idx >= x.length -> true,
+            diff -> false,
+            _ -> walk(x, y, idx + 1)
+        }
+    }
+}
+
+machine has_downgrade_sentinel(
+    sh_random: @[u8]
+) -> bool8
+    requires sh_random.length == 32
+    reaches none
+{
+    sh_random[24] == 0x44u8 && sh_random[25] == 0x4fu8 && sh_random[26] == 0x57u8 && sh_random[27] == 0x4eu8 && sh_random[28] == 0x47u8 && sh_random[29] == 0x52u8
+        && sh_random[30] == 0x44u8 && (sh_random[31] == 0x01u8 || sh_random[31] == 0x00u8)
+}
+
+// Encode a QUIC CRYPTO frame (type 0x06, RFC 9000 §19.6).
+public machine encode_crypto_frame(
+    crypto_offset: u64,
+    data: @[u8],
+    dst: @mutable [u8],
+    at: u64
+) -> u64
+    ensures result == 0 || (at <= dst.length && result <= dst.length - at)
+    reaches none
+{
+    transition at >= dst.length {
+        true -> 0,
+        false -> write_off(crypto_offset, data, dst, at)
+    }
+
+    machine write_off(
+        coff: u64,
+        src: @[u8],
+        out: @mutable [u8],
+        start: u64
+    ) -> u64
+        requires start < out.length
+        ensures result == 0 || (start <= out.length && result <= out.length - start)
+    {
+        out[start] = 0x06u8;
+        let w1: u64 = |qtr|::encode_varint(coff, out, start + 1);
+        transition w1 == 0 {
+            true -> 0,
+            false -> write_len(src, out, start, start + 1 + w1)
+        }
+    }
+
+    machine write_len(
+        src: @[u8],
+        out: @mutable [u8],
+        start: u64,
+        pos: u64
+    ) -> u64
+        requires start <= pos && pos <= out.length
+        ensures result == 0 || (start <= out.length && result <= out.length - start)
+    {
+        let w2: u64 = |qtr|::encode_varint(src.length, out, pos);
+        transition w2 == 0 {
+            true -> 0,
+            false -> copy_data(src, out, start, pos + w2)
+        }
+    }
+
+    machine copy_data(
+        src: @[u8],
+        out: @mutable [u8],
+        start: u64,
+        pos: u64
+    ) -> u64
+        requires start <= pos && pos <= out.length
+        ensures result == 0 || (start <= out.length && result <= out.length - start)
+    {
+        let written: u64 = match src.length > out.length - pos {
+            true -> 0,
+            false -> {
+                let ok: bool8 = src.length == 0 || |slice|::copy_range::<u8>(src, out, 0, pos, src.length);
+                match ok {
+                    true -> (pos - start) + src.length,
+                    false -> 0
+                }
+            }
+        };
+        written
+    }
+}
+
+// Encode RFC 9000 §18.2 quic_transport_parameters payload (max ~64 bytes).
+machine encode_transport_params(
+    include_odcid: bool8,
+    odcid: @[u8; 8],
+    iscid: @[u8; 8],
+    out: @mutable [u8; 96]
+) -> u64
+    ensures result <= 96
+    reaches none
+{
+    let p0: u64 = match include_odcid {
+        true -> {
+            // 0x00 original_destination_connection_id (len 8)
+            out[0] = 0x00u8;
+            out[1] = 8u8;
+            _ = |slice|::copy_range::<u8>(@odcid[..], @mutable out[..], 0, 2, 8);
+            10
+        },
+        false -> 0
+    };
+    // 0x01 max_idle_timeout = 15000 ms (varint 0x7a 0x98)
+    out[p0] = 0x01u8;
+    out[p0 + 1] = 2u8;
+    out[p0 + 2] = 0x7au8;
+    out[p0 + 3] = 0x98u8;
+    // 0x04 initial_max_data = 16383 (varint 0x7f 0xff)
+    out[p0 + 4] = 0x04u8;
+    out[p0 + 5] = 2u8;
+    out[p0 + 6] = 0x7fu8;
+    out[p0 + 7] = 0xffu8;
+    // 0x05 initial_max_stream_data_bidi_local = 2048 (varint 0x48 0x00)
+    out[p0 + 8] = 0x05u8;
+    out[p0 + 9] = 2u8;
+    out[p0 + 10] = 0x48u8;
+    out[p0 + 11] = 0x00u8;
+    // 0x06 initial_max_stream_data_bidi_remote = 2048 (varint 0x48 0x00)
+    out[p0 + 12] = 0x06u8;
+    out[p0 + 13] = 2u8;
+    out[p0 + 14] = 0x48u8;
+    out[p0 + 15] = 0x00u8;
+    // 0x07 initial_max_stream_data_uni = 2048 (varint 0x48 0x00)
+    out[p0 + 16] = 0x07u8;
+    out[p0 + 17] = 2u8;
+    out[p0 + 18] = 0x48u8;
+    out[p0 + 19] = 0x00u8;
+    // 0x08 initial_max_streams_bidi = 8 (varint 0x08)
+    out[p0 + 20] = 0x08u8;
+    out[p0 + 21] = 1u8;
+    out[p0 + 22] = 8u8;
+    // 0x0f initial_source_connection_id (len 8)
+    out[p0 + 23] = 0x0fu8;
+    out[p0 + 24] = 8u8;
+    _ = |slice|::copy_range::<u8>(@iscid[..], @mutable out[..], 0, p0 + 25, 8);
+    p0 + 33
+}
+
+// Compute RFC 8446 §4.4.3 server CertificateVerify signing input (130 bytes):
+//   64x 0x20 || "TLS 1.3, server CertificateVerify\0" || transcript_hash[32]
+machine build_server_cv_input(
+    transcript_hash: @[u8; 32]
+) -> [u8; 130]
+    reaches none
+{
+    mutable msg: [u8; 130];
+    fill_spaces(@mutable msg, 0);
+    let ctx: @[u8] = "TLS 1.3, server CertificateVerify";
+    _ = |slice|::copy_range::<u8>(ctx, @mutable msg[..], 0, 64, 33);
+    msg[97] = 0u8;
+    _ = |slice|::copy_range::<u8>(@transcript_hash[..], @mutable msg[..], 0, 98, 32);
+    msg
+
+    machine fill_spaces(
+        dst: @mutable [u8; 130],
+        idx: u64
+    )
+        requires idx <= 64
+        terminates by 64u64 - idx
+    {
+        match idx < 64 {
+            true -> {
+                dst[idx] = 0x20u8;
+            },
+            false -> {}
+        };
+        transition idx >= 64 {
+            true -> {},
+            false -> fill_spaces(dst, idx + 1)
+        }
+    }
+}
+
+machine compute_finished_mac(
+    base_secret: @[u8; 32],
+    transcript_hash: @[u8; 32]
+) -> [u8; 32]
+    reaches none
+{
+    mutable fin_key: [u8; 32];
+    _ = |kdf|::hkdf_expand_label(base_secret, "finished", "", @mutable fin_key[..]);
+    |kdf|::hmac_sha256(@fin_key[..], @transcript_hash[..])
+}
+
+// Pin an Ed25519 trust anchor (CA public key) before receiving ServerHello.
+public machine client_set_trusted_ca_ed25519(
+    sess: @mutable QuicSession,
+    ca_pub: @[u8; 32]
+) -> bool8
+    ensures sess.state == old(sess.state) && sess.is_server == old(sess.is_server)
+    ensures sess.require_cert == old(sess.require_cert)
+    ensures sess.cert_verified == old(sess.cert_verified) && sess.cv_verified == old(sess.cv_verified)
+    ensures sess.has_utc_time == old(sess.has_utc_time) && sess.time_verified == old(sess.time_verified)
+    ensures !result || sess.has_trusted_ca == 1u8
+    reaches none
+{
+    transition sess.is_server == 0u8 && (sess.state == STATE_INIT || sess.state == STATE_WAIT_SH) {
+        true -> apply_ca(sess, ca_pub),
+        false -> false
+    }
+
+    machine apply_ca(
+        s: @mutable QuicSession,
+        pub32: @[u8; 32]
+    ) -> bool8
+        requires s.is_server == 0u8 && (s.state == STATE_INIT || s.state == STATE_WAIT_SH)
+        ensures result && s.has_trusted_ca == 1u8
+        ensures s.state == old(s.state) && s.is_server == old(s.is_server)
+        ensures s.require_cert == old(s.require_cert)
+        ensures s.cert_verified == old(s.cert_verified) && s.cv_verified == old(s.cv_verified)
+        ensures s.has_utc_time == old(s.has_utc_time) && s.time_verified == old(s.time_verified)
+    {
+        s.trusted_ca_ed25519 = $pub32;
+        s.has_trusted_ca = 1u8;
+        true
+    }
+}
+
+// Configure an explicit UTC Unix timestamp (seconds) for RFC 5280 leaf cert validity checks.
+public machine client_set_utc_time(
+    sess: @mutable QuicSession,
+    utc_unix_seconds: i64
+) -> bool8
+    ensures sess.state == old(sess.state) && sess.is_server == old(sess.is_server)
+    ensures sess.require_cert == old(sess.require_cert) && sess.has_trusted_ca == old(sess.has_trusted_ca)
+    ensures sess.cert_verified == old(sess.cert_verified) && sess.cv_verified == old(sess.cv_verified)
+    ensures sess.time_verified == old(sess.time_verified)
+    ensures !result || sess.has_utc_time == 1u8
+    reaches none
+{
+    transition sess.is_server == 0u8 && (sess.state == STATE_INIT || sess.state == STATE_WAIT_SH) {
+        true -> apply_time(sess, utc_unix_seconds),
+        false -> false
+    }
+
+    machine apply_time(
+        s: @mutable QuicSession,
+        ts: i64
+    ) -> bool8
+        requires s.is_server == 0u8 && (s.state == STATE_INIT || s.state == STATE_WAIT_SH)
+        ensures result && s.has_utc_time == 1u8
+        ensures s.state == old(s.state) && s.is_server == old(s.is_server)
+        ensures s.require_cert == old(s.require_cert) && s.has_trusted_ca == old(s.has_trusted_ca)
+        ensures s.cert_verified == old(s.cert_verified) && s.cv_verified == old(s.cv_verified)
+        ensures s.time_verified == old(s.time_verified)
+    {
+        s.utc_now_unix = ts;
+        s.has_utc_time = 1u8;
+        true
+    }
+}
+
+// Initialize a pure-Omega QUIC v1/v2 Client session and write its RFC 9000 §14.1 1200-byte
+// Initial packet carrying TLS 1.3 ClientHello + quic_transport_parameters into `out`.
+public machine client_begin(
+    sess: @mutable QuicSession,
+    version: u32,
+    local_cid: @[u8; 8],
+    initial_dcid: @[u8; 8],
+    client_random: @[u8; 32],
+    eph_scalar: @[u8; 32],
+    sni: @[u8],
+    alpn: @[u8],
+    require_cert: bool8,
+    now_ms: u64,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    ensures !(result > 0) || (result >= CLIENT_INITIAL_MIN_BYTES && sess.state == STATE_WAIT_SH)
+    reaches none
+{
+    mutable fresh: QuicSession;
+    fresh.is_server = 0u8;
+    fresh.state = STATE_INIT;
+    fresh.version = version;
+    fresh.require_cert = match require_cert {
+        true -> 1u8,
+        false -> 0u8
+    };
+    fresh.local_cid = $local_cid;
+    fresh.peer_cid = $initial_dcid;
+    fresh.initial_dcid = $initial_dcid;
+    fresh.client_random = $client_random;
+    fresh.local_scalar = $eph_scalar;
+    fresh.local_pubkey = |dh|::x25519_public(eph_scalar);
+    fresh.transcript = |kdf|::hasher_init();
+    fresh.transport = |qtr|::init(|qtr|::ROLE_CLIENT, version, 16383, 2048, now_ms);
+    $sess = fresh;
+
+    let init_sec: |qcrypto|::InitialSecrets = |qcrypto|::derive_initial_secrets(version, @initial_dcid[..]);
+    transition !init_sec.valid || sni.length > 120 || alpn.length > 32 || out.length < CLIENT_INITIAL_MIN_BYTES {
+        true -> fail_begin(sess),
+        false -> emit_initial(sess, init_sec, sni, alpn, now_ms, out)
+    }
+
+    machine fail_begin(
+        s: @mutable QuicSession
+    ) -> u64
+        ensures result == 0 && s.state == STATE_FAILED
+    {
+        s.state = STATE_FAILED;
+        s.error = ERR_LIMIT;
+        0
+    }
+
+    machine emit_initial(
+        s: @mutable QuicSession,
+        isec: |qcrypto|::InitialSecrets,
+        host: @[u8],
+        proto: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> u64
+        requires host.length <= 120 && proto.length <= 32 && dst.length >= CLIENT_INITIAL_MIN_BYTES
+        ensures result <= dst.length
+        ensures !(result > 0) || (result >= CLIENT_INITIAL_MIN_BYTES && s.state == STATE_WAIT_SH)
+    {
+        s.tx_init_keys = isec.client_keys;
+        s.rx_init_keys = isec.server_keys;
+        s.sni_len = host.length;
+        match host.length > 0 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(host, @mutable s.sni[..], 0, 0, host.length);
+            },
+            false -> {}
+        };
+        s.alpn_len = proto.length;
+        match proto.length > 0 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(proto, @mutable s.alpn[..], 0, 0, proto.length);
+            },
+            false -> {}
+        };
+
+        // Build TLS 1.3 ClientHello extensions (max ~290 bytes <= 384).
+        mutable ext: [u8; 384];
+        let ep1: u64 = match host.length > 0 {
+            true -> {
+                let hlen: u64 = host.length;
+                put_u16(@mutable ext[..], 0, 0x0000u16);
+                put_u16(@mutable ext[..], 2, (hlen + 5) as u16);
+                put_u16(@mutable ext[..], 4, (hlen + 3) as u16);
+                ext[6] = 0u8;
+                put_u16(@mutable ext[..], 7, hlen as u16);
+                _ = |slice|::copy_range::<u8>(host, @mutable ext[..], 0, 9, hlen);
+                9 + hlen
+            },
+            false -> 0
+        };
+        // supported_versions (0x002b): TLS 1.3
+        put_u16(@mutable ext[..], ep1, 0x002bu16);
+        put_u16(@mutable ext[..], ep1 + 2, 3u16);
+        ext[ep1 + 4] = 2u8;
+        put_u16(@mutable ext[..], ep1 + 5, TLS_VERSION_13);
+        let ep2: u64 = ep1 + 7;
+        // supported_groups (0x000a): X25519
+        put_u16(@mutable ext[..], ep2, 0x000au16);
+        put_u16(@mutable ext[..], ep2 + 2, 4u16);
+        put_u16(@mutable ext[..], ep2 + 4, 2u16);
+        put_u16(@mutable ext[..], ep2 + 6, GROUP_X25519);
+        let ep3: u64 = ep2 + 8;
+        // signature_algorithms (0x000d): Ed25519
+        put_u16(@mutable ext[..], ep3, 0x000du16);
+        put_u16(@mutable ext[..], ep3 + 2, 4u16);
+        put_u16(@mutable ext[..], ep3 + 4, 2u16);
+        put_u16(@mutable ext[..], ep3 + 6, SIG_SCHEME_ED25519);
+        let ep4: u64 = ep3 + 8;
+        // alpn (0x0010)
+        let ep5: u64 = match proto.length > 0 {
+            true -> {
+                let plen: u64 = proto.length;
+                put_u16(@mutable ext[..], ep4, 0x0010u16);
+                put_u16(@mutable ext[..], ep4 + 2, (plen + 3) as u16);
+                put_u16(@mutable ext[..], ep4 + 4, (plen + 1) as u16);
+                ext[ep4 + 6] = plen as u8;
+                _ = |slice|::copy_range::<u8>(proto, @mutable ext[..], 0, ep4 + 7, plen);
+                ep4 + 7 + plen
+            },
+            false -> ep4
+        };
+        // key_share (0x0033): X25519 (42 bytes)
+        put_u16(@mutable ext[..], ep5, 0x0033u16);
+        put_u16(@mutable ext[..], ep5 + 2, 38u16);
+        put_u16(@mutable ext[..], ep5 + 4, 36u16);
+        put_u16(@mutable ext[..], ep5 + 6, GROUP_X25519);
+        put_u16(@mutable ext[..], ep5 + 8, 32u16);
+        _ = |slice|::copy_range::<u8>(@s.local_pubkey[..], @mutable ext[..], 0, ep5 + 10, 32);
+        let ep6: u64 = ep5 + 42;
+        // quic_transport_parameters (0x0039): 33 bytes
+        mutable tparams: [u8; 96];
+        let tplen: u64 = encode_transport_params(false, @s.initial_dcid, @s.local_cid, @mutable tparams);
+        let ep: u64 = match tplen <= 64 {
+            true -> {
+                put_u16(@mutable ext[..], ep6, EXT_QUIC_TRANSPORT_PARAMS);
+                put_u16(@mutable ext[..], ep6 + 2, tplen as u16);
+                _ = |slice|::copy_range::<u8>(@tparams[0..tplen], @mutable ext[..], 0, ep6 + 4, tplen);
+                ep6 + 4 + tplen
+            },
+            false -> ep6
+        };
+
+        // Raw ClientHello handshake message (NO 5-byte TLS record header; empty legacy_session_id):
+        //   4(hdr) + 2(ver) + 32(rand) + 1(sid=0) + 2(cs_len) + 2(cs) + 2(comp) + 2(ext_len) + ep = 47 + ep
+        mutable ch: [u8; 512];
+        let ch_body_len: u64 = 43 + ep;
+        let ch_len: u64 = 4 + ch_body_len;
+        ch[0] = HS_CLIENT_HELLO;
+        put_u24(@mutable ch[..], 1, ch_body_len);
+        ch[4] = 0x03u8;
+        ch[5] = 0x03u8;
+        _ = |slice|::copy_range::<u8>(@s.client_random[..], @mutable ch[..], 0, 6, 32);
+        ch[38] = 0u8; // RFC 9001 §8.4 empty legacy_session_id
+        put_u16(@mutable ch[..], 39, 2u16);
+        put_u16(@mutable ch[..], 41, CIPHER_CHACHA20_POLY1305_SHA256);
+        ch[43] = 1u8;
+        ch[44] = 0u8;
+        put_u16(@mutable ch[..], 45, ep as u16);
+        _ = |slice|::copy_range::<u8>(@ext[0..ep], @mutable ch[..], 0, 47, ep);
+
+        |kdf|::hasher_update(@mutable s.transcript, @ch[0..ch_len]);
+
+        // Wrap ClientHello in QUIC CRYPTO frame and pad plaintext to reach >= 1200 bytes on wire.
+        // Long header for Initial (8B DCID + 8B SCID + 1B empty token + 2B length varint) = 26 bytes,
+        // plus 1B PN + 16B AEAD tag = 43 bytes overhead -> 1157B plaintext yields exact 1200B packet!
+        mutable payload: [u8; 1157];
+        let cflen: u64 = encode_crypto_frame(0, @ch[0..ch_len], @mutable payload[..], 0);
+        let written: u64 = match cflen > 0 {
+            true ->
+                |qcrypto|::protect_long_packet(@s.tx_init_keys, s.version, |qwire|::INITIAL, @s.initial_dcid[..], @s.local_cid[..], "", 0, 1, @payload[..], dst),
+            false -> 0
+        };
+        transition written >= CLIENT_INITIAL_MIN_BYTES {
+            true -> commit_client_initial(s, now, written),
+            false -> fail_begin(s)
+        }
+    }
+
+    machine commit_client_initial(
+        s: @mutable QuicSession,
+        now: u64,
+        written: u64
+    ) -> u64
+        requires written >= CLIENT_INITIAL_MIN_BYTES
+        ensures result == written && s.state == STATE_WAIT_SH
+    {
+        _ = |qtr|::on_packet_sent(@mutable s.transport, |qtr|::SPACE_INITIAL, written, true, true, now);
+        s.state = STATE_WAIT_SH;
+        written
+    }
+}
+
+// Parse extensions of ClientHello (extracts SNI, ALPN, X25519 key_share, and confirms TLS 1.3 + 0x0039).
+data ClientHelloScan {
+    ok: bool8;
+    has_tls13: bool8;
+    has_x25519: bool8;
+    has_tp: bool8;
+    peer_pub: [u8; 32];
+    alpn: [u8; 32];
+    alpn_len: u64;
+}
+
+machine scan_client_hello_exts(
+    bytes: @[u8],
+    pos: u64,
+    end: u64,
+    out: @mutable ClientHelloScan,
+    fuel: u64
+)
+    requires pos <= end && end <= bytes.length
+    terminates by fuel
+    reaches none
+{
+    let have4: bool8 = end - pos >= 4;
+    let etype: u16 = match have4 {
+        true -> get_u16(bytes, pos),
+        false -> 0u16
+    };
+    let elen: u64 = match have4 {
+        true -> get_u16(bytes, pos + 2) as u64,
+        false -> 0
+    };
+    let valid_e: bool8 = have4 && elen <= end - (pos + 4);
+    let body: u64 = match have4 {
+        true -> pos + 4,
+        false -> end
+    };
+    let next_pos: u64 = match valid_e {
+        true -> body + elen,
+        false -> end
+    };
+
+    match valid_e && etype == 0x002bu16 && elen >= 3 {
+        true -> {
+            let vlen: u64 = bytes[body] as u64;
+            match vlen >= 2 && 1 + vlen <= elen {
+                true -> scan_versions(bytes, body + 1, body + 1 + vlen, out, 32),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match valid_e && etype == 0x0033u16 && elen >= 2 {
+        true -> {
+            let kslen: u64 = get_u16(bytes, body) as u64;
+            match 2 + kslen <= elen {
+                true -> scan_key_shares(bytes, body + 2, body + 2 + kslen, out, 16),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match valid_e && etype == 0x0010u16 && elen >= 4 {
+        true -> {
+            let list_len: u64 = get_u16(bytes, body) as u64;
+            let plen: u64 = bytes[body + 2] as u64;
+            match list_len >= 1 + plen && 2 + list_len <= elen && plen > 0 && plen <= 32 {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(bytes, @mutable out.alpn[..], body + 3, 0, plen);
+                    out.alpn_len = plen;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match valid_e && etype == EXT_QUIC_TRANSPORT_PARAMS {
+        true -> {
+            out.has_tp = true;
+        },
+        false -> {}
+    };
+
+    transition {
+        pos == end -> set_ch_ok(out, true),
+        !valid_e || fuel == 0 -> set_ch_ok(out, false),
+        _ -> scan_client_hello_exts(bytes, next_pos, end, out, fuel - 1)
+    }
+
+    machine set_ch_ok(
+        s: @mutable ClientHelloScan,
+        v: bool8
+    ) {
+        s.ok = v;
+    }
+
+    machine scan_versions(
+        b: @[u8],
+        p: u64,
+        e: u64,
+        s: @mutable ClientHelloScan,
+        f: u64
+    )
+        requires p <= e && e <= b.length
+        terminates by f
+    {
+        let hit: bool8 = e - p >= 2 && get_u16(b, p) == TLS_VERSION_13;
+        match hit {
+            true -> {
+                s.has_tls13 = true;
+            },
+            false -> {}
+        };
+        transition e - p < 2 || f == 0 {
+            true -> {},
+            false -> scan_versions(b, p + 2, e, s, f - 1)
+        }
+    }
+
+    machine scan_key_shares(
+        b: @[u8],
+        p: u64,
+        e: u64,
+        s: @mutable ClientHelloScan,
+        f: u64
+    )
+        requires p <= e && e <= b.length
+        terminates by f
+    {
+        let have4: bool8 = e - p >= 4;
+        let grp: u16 = match have4 {
+            true -> get_u16(b, p),
+            false -> 0u16
+        };
+        let kl: u64 = match have4 {
+            true -> get_u16(b, p + 2) as u64,
+            false -> 0
+        };
+        let valid_ks: bool8 = have4 && kl <= e - (p + 4);
+        match valid_ks && grp == GROUP_X25519 && kl == 32 {
+            true -> {
+                _ = |slice|::copy_range::<u8>(b, @mutable s.peer_pub[..], p + 4, 0, 32);
+                s.has_x25519 = true;
+            },
+            false -> {}
+        };
+        let np: u64 = match valid_ks {
+            true -> p + 4 + kl,
+            false -> e
+        };
+        transition !valid_ks || np >= e || f == 0 {
+            true -> {},
+            false -> scan_key_shares(b, np, e, s, f - 1)
+        }
+    }
+}
+
+// Extract the first CRYPTO frame slice from a decrypted QUIC Initial or Handshake payload.
+data CryptoSpan [copy] {
+    found: bool8;
+    offset: u64;
+    length: u64;
+    ack_seen: bool8;
+    largest_acked: u64;
+}
+
+machine find_crypto_in_payload(
+    payload: @[u8],
+    pos: u64,
+    acc: CryptoSpan,
+    fuel: u64
+) -> CryptoSpan
+    requires pos <= payload.length
+    requires !acc.found || (acc.offset <= payload.length && acc.length <= payload.length - acc.offset)
+    ensures !result.found || (result.offset <= payload.length && result.length <= payload.length - result.offset)
+    terminates by fuel
+    reaches none
+{
+    transition pos >= payload.length || fuel == 0 {
+        true -> acc,
+        false -> step(payload, pos, acc, fuel)
+    }
+
+    machine step(
+        p: @[u8],
+        at: u64,
+        cur: CryptoSpan,
+        f: u64
+    ) -> CryptoSpan
+        requires at < p.length && f > 0
+        requires !cur.found || (cur.offset <= p.length && cur.length <= p.length - cur.offset)
+        ensures !result.found || (result.offset <= p.length && result.length <= p.length - result.offset)
+    {
+        let fr: |qframes|::Frame = |qframes|::next_frame(p, at);
+        transition !(fr.status in |qframes|::FrameStatus::Complete) {
+            true -> cur,
+            false -> advance(p, fr, cur, f - 1)
+        }
+    }
+
+    machine advance(
+        p: @[u8],
+        fr: |qframes|::Frame,
+        cur: CryptoSpan,
+        f: u64
+    ) -> CryptoSpan
+        requires fr.next_offset <= p.length && fr.data_offset <= fr.data_end && fr.data_end <= fr.next_offset
+        requires !cur.found || (cur.offset <= p.length && cur.length <= p.length - cur.offset)
+        ensures !result.found || (result.offset <= p.length && result.length <= p.length - result.offset)
+    {
+        let take_crypto: bool8 = fr.frame_type == |qframes|::FRAME_CRYPTO && !cur.found && fr.offset == 0;
+        let is_ack: bool8 = fr.frame_type == |qframes|::FRAME_ACK || fr.frame_type == |qframes|::FRAME_ACK_ECN;
+        let next_ack_seen: bool8 = cur.ack_seen || is_ack;
+        let next_largest: u64 = match is_ack {
+            true -> fr.largest_acked,
+            false -> cur.largest_acked
+        };
+        let next_acc: CryptoSpan = match take_crypto {
+            true ->
+                CryptoSpan {
+                    found: true,
+                    offset: fr.data_offset,
+                    length: fr.data_end - fr.data_offset,
+                    ack_seen: next_ack_seen,
+                    largest_acked: next_largest
+                },
+            false -> CryptoSpan {
+                    found: cur.found,
+                    offset: cur.offset,
+                    length: cur.length,
+                    ack_seen: next_ack_seen,
+                    largest_acked: next_largest
+                }
+        };
+        find_crypto_in_payload(p, fr.next_offset, next_acc, f)
+    }
+}
+
+// Accept a Client Initial UDP datagram on the QUIC server, verify RFC 9000 §14.1/§8.1 sizing,
+// complete X25519 + Ed25519 CertificateVerify + Server Finished, and emit coalesced
+// `[Server Initial || Server Handshake]` into `out`.
+public machine server_accept_initial(
+    sess: @mutable QuicSession,
+    server_cid: @[u8; 8],
+    server_random: @[u8; 32],
+    eph_scalar: @[u8; 32],
+    leaf_cert_der: @[u8],
+    leaf_ed25519_seed: @[u8; 32],
+    client_datagram: @[u8],
+    now_ms: u64,
+    out: @mutable [u8]
+) -> StepOutcome
+    ensures result.flight_len <= out.length
+    reaches none
+{
+    mutable fresh: QuicSession;
+    fresh.is_server = 1u8;
+    fresh.state = STATE_INIT;
+    fresh.local_cid = $server_cid;
+    fresh.local_scalar = $eph_scalar;
+    fresh.local_pubkey = |dh|::x25519_public(eph_scalar);
+    fresh.transcript = |kdf|::hasher_init();
+    $sess = fresh;
+
+    let ok_in: bool8 = client_datagram.length >= CLIENT_INITIAL_MIN_BYTES && client_datagram.length <= 65527 && leaf_cert_der.length > 0 && leaf_cert_der.length <= 2048
+        && out.length >= 1600;
+    transition !ok_in {
+        true -> fail_srv(sess, ERR_LIMIT),
+        false -> parse_client_initial(sess, server_random, leaf_cert_der, leaf_ed25519_seed, client_datagram, now_ms, out)
+    }
+
+    machine fail_srv(
+        s: @mutable QuicSession,
+        code: u8
+    ) -> StepOutcome
+        ensures result.flight_len == 0 && s.state == STATE_FAILED
+    {
+        s.state = STATE_FAILED;
+        s.error = code;
+        StepOutcome { ok: false, error: code, .. }
+    }
+
+    machine parse_client_initial(
+        s: @mutable QuicSession,
+        s_rand: @[u8; 32],
+        cert_der: @[u8],
+        ed_seed: @[u8; 32],
+        dgram: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
+        requires dgram.length >= CLIENT_INITIAL_MIN_BYTES && dgram.length <= 65527
+        requires cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
+        ensures result.flight_len <= dst.length
+    {
+        let pkt: |qwire|::Packet = |qwire|::read(dgram, dgram.length);
+        let ok_pkt: bool8 = (pkt.status in |qwire|::Status::Complete) && pkt.kind == |qwire|::INITIAL && (pkt.version == |qwire|::VERSION1 || pkt.version == |qwire|::VERSION2)
+            && pkt.destination == 8 && pkt.source == 8 && pkt.ids_end >= 23 && pkt.ids_end <= dgram.length;
+        transition !ok_pkt {
+            true -> fail_srv(s, ERR_PROTOCOL),
+            false -> unprotect_client_initial(s, pkt.version, s_rand, cert_der, ed_seed, dgram, now, dst)
+        }
+    }
+
+    machine unprotect_client_initial(
+        s: @mutable QuicSession,
+        ver: u32,
+        s_rand: @[u8; 32],
+        cert_der: @[u8],
+        ed_seed: @[u8; 32],
+        dgram: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
+        requires dgram.length >= CLIENT_INITIAL_MIN_BYTES && dgram.length <= 65527
+        requires cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
+        ensures result.flight_len <= dst.length
+    {
+        s.version = ver;
+        s.transport = |qtr|::init(|qtr|::ROLE_SERVER, ver, 16383, 2048, now);
+        |qtr|::on_datagram_received(@mutable s.transport, 1, dgram.length);
+        _ = |slice|::copy_range::<u8>(dgram, @mutable s.initial_dcid[..], 6, 0, 8);
+        _ = |slice|::copy_range::<u8>(dgram, @mutable s.peer_cid[..], 15, 0, 8);
+
+        let isec: |qcrypto|::InitialSecrets = |qcrypto|::derive_initial_secrets(ver, @s.initial_dcid[..]);
+        s.rx_init_keys = isec.client_keys;
+        s.tx_init_keys = isec.server_keys;
+        mutable plain: [u8; 4096];
+        let ures: |qcrypto|::UnprotectResult = |qcrypto|::unprotect_long_packet(@s.rx_init_keys, dgram, 0, false, @mutable plain, 0);
+        transition !isec.valid || !ures.ok {
+            true -> fail_srv(s, ERR_BAD_AEAD),
+            false -> handle_client_hello(s, ures.packet_number, @plain[0..ures.plaintext_len], s_rand, cert_der, ed_seed, now, dst)
+        }
+    }
+
+    machine handle_client_hello(
+        s: @mutable QuicSession,
+        cli_pn: u64,
+        plain: @[u8],
+        s_rand: @[u8; 32],
+        cert_der: @[u8],
+        ed_seed: @[u8; 32],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
+        requires cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
+        ensures result.flight_len <= dst.length
+    {
+        let cspan: CryptoSpan = find_crypto_in_payload(plain, 0, CryptoSpan { .. }, 64);
+        transition !cspan.found || cspan.length < 47 {
+            true -> fail_srv(s, ERR_PROTOCOL),
+            false -> parse_ch(s, cli_pn, @plain[cspan.offset..(cspan.offset + cspan.length)], s_rand, cert_der, ed_seed, now, dst)
+        }
+    }
+
+    machine parse_ch(
+        s: @mutable QuicSession,
+        cli_pn: u64,
+        ch: @[u8],
+        s_rand: @[u8; 32],
+        cert_der: @[u8],
+        ed_seed: @[u8; 32],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
+        requires ch.length >= 47 && cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
+        ensures result.flight_len <= dst.length
+    {
+        let body_len: u64 = get_u24(ch, 1);
+        let sid_len: u64 = ch[38] as u64;
+        let cs_pos: u64 = 39 + sid_len;
+        let ok_hdr: bool8 = ch[0] == HS_CLIENT_HELLO && 4 + body_len == ch.length && cs_pos <= ch.length && ch.length - cs_pos >= 4;
+        transition !ok_hdr {
+            true -> fail_srv(s, ERR_PROTOCOL),
+            false -> parse_ch_body(s, cli_pn, ch, cs_pos, s_rand, cert_der, ed_seed, now, dst)
+        }
+    }
+
+    machine parse_ch_body(
+        s: @mutable QuicSession,
+        cli_pn: u64,
+        ch: @[u8],
+        cs_pos: u64,
+        s_rand: @[u8; 32],
+        cert_der: @[u8],
+        ed_seed: @[u8; 32],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
+        requires ch.length >= 47 && cs_pos <= ch.length && ch.length - cs_pos >= 4 && cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
+        ensures result.flight_len <= dst.length
+    {
+        _ = |slice|::copy_range::<u8>(ch, @mutable s.client_random[..], 6, 0, 32);
+        let cs_len: u64 = get_u16(ch, cs_pos) as u64;
+        let has_room: bool8 = cs_len >= 2 && cs_len % 2 == 0 && cs_len <= ch.length - (cs_pos + 2);
+        let comp_pos: u64 = match has_room {
+            true -> cs_pos + 2 + cs_len,
+            false -> ch.length
+        };
+        let ok_cs: bool8 = has_room && comp_pos <= ch.length && ch.length - comp_pos >= 3;
+        transition !ok_cs {
+            true -> fail_srv(s, ERR_PROTOCOL),
+            false -> scan_ch_ext(s, cli_pn, ch, comp_pos, s_rand, cert_der, ed_seed, now, dst)
+        }
+    }
+
+    machine scan_ch_ext(
+        s: @mutable QuicSession,
+        cli_pn: u64,
+        ch: @[u8],
+        comp_pos: u64,
+        s_rand: @[u8; 32],
+        cert_der: @[u8],
+        ed_seed: @[u8; 32],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
+        requires comp_pos <= ch.length && ch.length - comp_pos >= 3 && cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
+        ensures result.flight_len <= dst.length
+    {
+        let comp_len: u64 = ch[comp_pos] as u64;
+        let comp_fits: bool8 = comp_len <= ch.length - (comp_pos + 1);
+        let ext_pos: u64 = match comp_fits {
+            true -> comp_pos + 1 + comp_len,
+            false -> ch.length
+        };
+        let ok_ext_hdr: bool8 = comp_fits && ch.length - ext_pos >= 2;
+        let ext_len: u64 = match ok_ext_hdr {
+            true -> get_u16(ch, ext_pos) as u64,
+            false -> 0
+        };
+        let ok_ext: bool8 = ok_ext_hdr && ext_len == ch.length - (ext_pos + 2);
+        let ext_start: u64 = match ok_ext_hdr {
+            true -> ext_pos + 2,
+            false -> ch.length
+        };
+        transition !ok_ext {
+            true -> fail_srv(s, ERR_PROTOCOL),
+            false -> finish_server_flight(s, cli_pn, ch, ext_start, ch.length, s_rand, cert_der, ed_seed, now, dst)
+        }
+    }
+
+    machine finish_server_flight(
+        s: @mutable QuicSession,
+        cli_pn: u64,
+        ch: @[u8],
+        ext_start: u64,
+        ext_end: u64,
+        s_rand: @[u8; 32],
+        cert_der: @[u8],
+        ed_seed: @[u8; 32],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
+        requires ext_start <= ext_end && ext_end <= ch.length && cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
+        ensures result.flight_len <= dst.length
+    {
+        mutable scan: ClientHelloScan;
+        scan_client_hello_exts(ch, ext_start, ext_end, @mutable scan, 32);
+        let shared: [u8; 32] = |dh|::x25519(@s.local_scalar, @scan.peer_pub);
+        let bad_dh: bool8 = |dh|::is_all_zero32(@shared);
+        let err_code: u8 = match bad_dh {
+            true -> ERR_LOW_ORDER_KEY,
+            false -> ERR_PROTOCOL
+        };
+        transition !scan.ok || !scan.has_tls13 || !scan.has_x25519 || !scan.has_tp || bad_dh {
+            true -> fail_srv(s, err_code),
+            false -> build_server_packets(s, cli_pn, ch, @shared, @scan.alpn, scan.alpn_len, s_rand, cert_der, ed_seed, now, dst)
+        }
+    }
+
+    machine build_server_packets(
+        s: @mutable QuicSession,
+        cli_pn: u64,
+        ch: @[u8],
+        shared: @[u8; 32],
+        alpn_buf: @[u8; 32],
+        alpn_len: u64,
+        s_rand: @[u8; 32],
+        cert_der: @[u8],
+        ed_seed: @[u8; 32],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
+        requires cert_der.length > 0 && cert_der.length <= 2048 && dst.length >= 1600
+        ensures result.flight_len <= dst.length
+    {
+        // Update transcript with ClientHello.
+        |kdf|::hasher_update(@mutable s.transcript, ch);
+
+        // Build ServerHello (raw TLS Handshake msg, 90 bytes):
+        //   4(hdr) + 2(ver) + 32(rand) + 1(sid=0) + 2(cs) + 1(comp=0) + 2(ext_len=46) + 6(sv) + 40(ks) = 90
+        mutable sh: [u8; 90];
+        sh[0] = HS_SERVER_HELLO;
+        put_u24(@mutable sh[..], 1, 86);
+        sh[4] = 0x03u8;
+        sh[5] = 0x03u8;
+        _ = |slice|::copy_range::<u8>(@s_rand[..], @mutable sh[..], 0, 6, 32);
+        sh[38] = 0u8;
+        put_u16(@mutable sh[..], 39, CIPHER_CHACHA20_POLY1305_SHA256);
+        sh[41] = 0u8;
+        put_u16(@mutable sh[..], 42, 46u16);
+        // supported_versions (0x002b): 0x0304
+        put_u16(@mutable sh[..], 44, 0x002bu16);
+        put_u16(@mutable sh[..], 46, 2u16);
+        put_u16(@mutable sh[..], 48, TLS_VERSION_13);
+        // key_share (0x0033): X25519
+        put_u16(@mutable sh[..], 50, 0x0033u16);
+        put_u16(@mutable sh[..], 52, 36u16);
+        put_u16(@mutable sh[..], 54, GROUP_X25519);
+        put_u16(@mutable sh[..], 56, 32u16);
+        _ = |slice|::copy_range::<u8>(@s.local_pubkey[..], @mutable sh[..], 0, 58, 32);
+
+        |kdf|::hasher_update(@mutable s.transcript, @sh[..]);
+
+        // Derive TLS 1.3 handshake secrets & QUIC Handshake keys (ChaCha20-Poly1305).
+        mutable zeros32: [u8; 32];
+        let early: [u8; 32] = |kdf|::hkdf_extract(@zeros32[..], @zeros32[..]);
+        let empty_hash: [u8; 32] = |kdf|::digest("");
+        let derived_early: [u8; 32] = |kdf|::derive_secret(@early, "derived", @empty_hash);
+        let hs_secret: [u8; 32] = |kdf|::hkdf_extract(@derived_early[..], @shared[..]);
+        let ch_sh_hash: [u8; 32] = |kdf|::hasher_digest(@s.transcript);
+        s.handshake_secret = hs_secret;
+        s.client_hs_secret = |kdf|::derive_secret(@hs_secret, "c hs traffic", @ch_sh_hash);
+        s.server_hs_secret = |kdf|::derive_secret(@hs_secret, "s hs traffic", @ch_sh_hash);
+        s.tx_hs_keys = |qcrypto|::derive_packet_keys(s.version, @s.server_hs_secret, |qcrypto|::CIPHER_CHACHA20_POLY1305);
+        s.rx_hs_keys = |qcrypto|::derive_packet_keys(s.version, @s.client_hs_secret, |qcrypto|::CIPHER_CHACHA20_POLY1305);
+
+        // Build Server Initial packet payload: ACK(cli_pn) + CRYPTO(ServerHello).
+        mutable init_plain: [u8; 160];
+        let ack_len: u64 = |qtr|::encode_ack_frame(cli_pn, 0, 0, @mutable init_plain[..], 0);
+        let sh_cf_len: u64 = match ack_len > 0 {
+            true -> encode_crypto_frame(0, @sh[..], @mutable init_plain[..], ack_len),
+            false -> 0
+        };
+        let init_plain_len: u64 = ack_len + sh_cf_len;
+        let pkt1_len: u64 = match sh_cf_len > 0 && init_plain_len <= 160 {
+            true ->
+                |qcrypto|::protect_long_packet(
+                    @s.tx_init_keys,
+                    s.version,
+                    |qwire|::INITIAL,
+                    @s.peer_cid[..],
+                    @s.local_cid[..],
+                    "",
+                    0,
+                    1,
+                    @init_plain[0..init_plain_len],
+                    dst
+                ),
+            false -> 0
+        };
+
+        // Build Server Handshake CRYPTO payload: EE + Certificate + CertificateVerify + Finished.
+        mutable hs_crypto: [u8; 2560];
+        // 1. EncryptedExtensions (with optional ALPN + mandatory 0x0039 quic_transport_parameters)
+        mutable ee_ext: [u8; 160];
+        let use_alpn: bool8 = alpn_len > 0 && alpn_len <= 32;
+        let eep1: u64 = match use_alpn {
+            true -> {
+                s.negotiated_alpn_len = alpn_len;
+                _ = |slice|::copy_range::<u8>(@alpn_buf[0..alpn_len], @mutable s.negotiated_alpn[..], 0, 0, alpn_len);
+                put_u16(@mutable ee_ext[..], 0, 0x0010u16);
+                put_u16(@mutable ee_ext[..], 2, (alpn_len + 3) as u16);
+                put_u16(@mutable ee_ext[..], 4, (alpn_len + 1) as u16);
+                ee_ext[6] = alpn_len as u8;
+                _ = |slice|::copy_range::<u8>(@alpn_buf[0..alpn_len], @mutable ee_ext[..], 0, 7, alpn_len);
+                7 + alpn_len
+            },
+            false -> 0
+        };
+        mutable srv_tp: [u8; 96];
+        let srv_tplen: u64 = encode_transport_params(true, @s.initial_dcid, @s.local_cid, @mutable srv_tp);
+        put_u16(@mutable ee_ext[..], eep1, EXT_QUIC_TRANSPORT_PARAMS);
+        put_u16(@mutable ee_ext[..], eep1 + 2, srv_tplen as u16);
+        _ = |slice|::copy_range::<u8>(@srv_tp[0..srv_tplen], @mutable ee_ext[..], 0, eep1 + 4, srv_tplen);
+        let eep: u64 = eep1 + 4 + srv_tplen;
+        hs_crypto[0] = HS_ENCRYPTED_EXTENSIONS;
+        put_u24(@mutable hs_crypto[..], 1, 2 + eep);
+        put_u16(@mutable hs_crypto[..], 4, eep as u16);
+        _ = |slice|::copy_range::<u8>(@ee_ext[0..eep], @mutable hs_crypto[..], 0, 6, eep);
+        let ee_len: u64 = 6 + eep;
+        |kdf|::hasher_update(@mutable s.transcript, @hs_crypto[0..ee_len]);
+
+        // 2. Certificate (single Ed25519 leaf DER cert)
+        let c_start: u64 = ee_len;
+        let clen: u64 = cert_der.length;
+        let list_len: u64 = 3 + clen + 2;
+        let cert_body_len: u64 = 1 + 3 + list_len;
+        hs_crypto[c_start] = HS_CERTIFICATE;
+        put_u24(@mutable hs_crypto[..], c_start + 1, cert_body_len);
+        hs_crypto[c_start + 4] = 0u8;
+        put_u24(@mutable hs_crypto[..], c_start + 5, list_len);
+        put_u24(@mutable hs_crypto[..], c_start + 8, clen);
+        _ = |slice|::copy_range::<u8>(cert_der, @mutable hs_crypto[..], 0, c_start + 11, clen);
+        hs_crypto[c_start + 11 + clen] = 0u8;
+        hs_crypto[c_start + 12 + clen] = 0u8;
+        let cert_end: u64 = c_start + 13 + clen;
+        |kdf|::hasher_update(@mutable s.transcript, @hs_crypto[c_start..cert_end]);
+
+        // 3. CertificateVerify (Ed25519 over RFC 8446 §4.4.3 server context)
+        let pre_cv_hash: [u8; 32] = |kdf|::hasher_digest(@s.transcript);
+        let cv_input: [u8; 130] = build_server_cv_input(@pre_cv_hash);
+        let cv_sig: [u8; 64] = |ed25519|::sign_with_seed(ed_seed, @cv_input[..]);
+        let cv_start: u64 = cert_end;
+        hs_crypto[cv_start] = HS_CERTIFICATE_VERIFY;
+        put_u24(@mutable hs_crypto[..], cv_start + 1, 68);
+        put_u16(@mutable hs_crypto[..], cv_start + 4, SIG_SCHEME_ED25519);
+        put_u16(@mutable hs_crypto[..], cv_start + 6, 64u16);
+        _ = |slice|::copy_range::<u8>(@cv_sig[..], @mutable hs_crypto[..], 0, cv_start + 8, 64);
+        let cv_end: u64 = cv_start + 72;
+        |kdf|::hasher_update(@mutable s.transcript, @hs_crypto[cv_start..cv_end]);
+
+        // 4. Server Finished
+        let pre_fin_hash: [u8; 32] = |kdf|::hasher_digest(@s.transcript);
+        let srv_fin: [u8; 32] = compute_finished_mac(@s.server_hs_secret, @pre_fin_hash);
+        let fin_start: u64 = cv_end;
+        hs_crypto[fin_start] = HS_FINISHED;
+        put_u24(@mutable hs_crypto[..], fin_start + 1, 32);
+        _ = |slice|::copy_range::<u8>(@srv_fin[..], @mutable hs_crypto[..], 0, fin_start + 4, 32);
+        let hs_crypto_len: u64 = fin_start + 36;
+        |kdf|::hasher_update(@mutable s.transcript, @hs_crypto[fin_start..hs_crypto_len]);
+
+        // Derive 1-RTT Application Traffic Secrets & Keys (RFC 8446 §7.1 + RFC 9001 §5.1).
+        let derived_hs: [u8; 32] = |kdf|::derive_secret(@s.handshake_secret, "derived", @empty_hash);
+        let master: [u8; 32] = |kdf|::hkdf_extract(@derived_hs[..], @zeros32[..]);
+        let sf_hash: [u8; 32] = |kdf|::hasher_digest(@s.transcript);
+        s.client_app_secret = |kdf|::derive_secret(@master, "c ap traffic", @sf_hash);
+        s.server_app_secret = |kdf|::derive_secret(@master, "s ap traffic", @sf_hash);
+        s.tx_app_keys = |qcrypto|::derive_packet_keys(s.version, @s.server_app_secret, |qcrypto|::CIPHER_CHACHA20_POLY1305);
+        s.rx_app_keys = |qcrypto|::derive_packet_keys(s.version, @s.client_app_secret, |qcrypto|::CIPHER_CHACHA20_POLY1305);
+        s.app_keys_ready = match s.tx_app_keys.valid && s.rx_app_keys.valid {
+            true -> 1u8,
+            false -> 0u8
+        };
+
+        // Wrap Server Handshake CRYPTO frame and coalesce immediately after Server Initial.
+        mutable hs_plain: [u8; 2600];
+        let hs_cf_len: u64 = encode_crypto_frame(0, @hs_crypto[0..hs_crypto_len], @mutable hs_plain[..], 0);
+        let dst_len: u64 = dst.length;
+        let pkt2_len: u64 = match pkt1_len > 0 && pkt1_len < dst_len && hs_cf_len > 0 && hs_cf_len <= 2600 {
+            true ->
+                |qcrypto|::protect_long_packet(
+                    @s.tx_hs_keys,
+                    s.version,
+                    |qwire|::HANDSHAKE,
+                    @s.peer_cid[..],
+                    @s.local_cid[..],
+                    "",
+                    0,
+                    1,
+                    @hs_plain[0..hs_cf_len],
+                    @mutable dst[pkt1_len..dst_len]
+                ),
+            false -> 0
+        };
+        let total_flight: u64 = pkt1_len + pkt2_len;
+        let amp_ok: bool8 = pkt1_len > 0 && pkt2_len > 0 && total_flight <= dst_len && |qtr|::amplification_allows(@s.transport, total_flight);
+        transition !amp_ok {
+            true -> fail_srv(s, ERR_AMPLIFICATION),
+            false -> commit_srv_flight(s, pkt1_len, pkt2_len, total_flight, now)
+        }
+    }
+
+    machine commit_srv_flight(
+        s: @mutable QuicSession,
+        p1: u64,
+        p2: u64,
+        total: u64,
+        now: u64
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_INIT && s.require_cert == 0u8
+        requires p1 <= total && p2 == total - p1
+        ensures result.ok && result.flight_len == total && s.state == STATE_WAIT_FINISHED
+    {
+        _ = |qtr|::on_packet_sent(@mutable s.transport, |qtr|::SPACE_INITIAL, p1, true, true, now);
+        _ = |qtr|::on_packet_sent(@mutable s.transport, |qtr|::SPACE_HANDSHAKE, p2, true, true, now);
+        s.state = STATE_WAIT_FINISHED;
+        StepOutcome { ok: true, flight_len: total, frames_processed: 1, .. }
+    }
+}
+
+// Verify X.509 leaf SAN DNS match against `expected_sni`.
+machine verify_cert_san(
+    der: @[u8],
+    cert: @|x509|::X509Cert,
+    expected_sni: @[u8]
+) -> bool8
+    reaches none
+{
+    transition expected_sni.length == 0 {
+        true -> true,
+        false -> find_san(der, cert, expected_sni, 0)
+    }
+
+    machine find_san(
+        raw: @[u8],
+        c: @|x509|::X509Cert,
+        want: @[u8],
+        idx: u64
+    ) -> bool8
+        requires idx <= |x509|::MAX_SANS
+        terminates by |x509|::MAX_SANS - idx
+    {
+        let cnt: u64 = match c.san_count <= |x509|::MAX_SANS {
+            true -> c.san_count,
+            false -> |x509|::MAX_SANS
+        };
+        let entry: |x509|::SanEntry = match idx < cnt {
+            true -> c.sans[idx],
+            false -> |x509|::SanEntry { .. }
+        };
+        let off: u64 = entry.span.offset;
+        let len: u64 = entry.span.length;
+        let matched: bool8 = idx < cnt && entry.kind == |x509|::SAN_DNS && off <= raw.length && len <= raw.length - off && eq_ci(@raw[off..(off + len)], want);
+        transition {
+            idx >= cnt -> false,
+            matched -> true,
+            _ -> find_san(raw, c, want, idx + 1)
+        }
+    }
+}
+
+// Verify X.509 leaf certificate Ed25519 signature under trusted CA public key.
+machine verify_ed25519_cert_sig(
+    issuer_pub: @[u8; 32],
+    der: @[u8],
+    cert: @|x509|::X509Cert
+) -> bool8
+    reaches none
+{
+    let tbs_off: u64 = cert.tbs_der.offset;
+    let tbs_len: u64 = cert.tbs_der.length;
+    let sig_off: u64 = cert.signature_bytes.offset;
+    let sig_len: u64 = cert.signature_bytes.length;
+    let spans_ok: bool8 = cert.valid && cert.sig_alg == |x509|::SIG_ED25519 && tbs_len > 0 && tbs_len <= |x509|::MAX_CERT_BYTES && tbs_off <= der.length
+        && tbs_len <= der.length - tbs_off && sig_len == 64 && sig_off <= der.length && sig_len <= der.length - sig_off;
+    transition !spans_ok {
+        true -> false,
+        false -> run_verify(issuer_pub, @der[tbs_off..(tbs_off + tbs_len)], @der[sig_off..(sig_off + 64)])
+    }
+
+    machine run_verify(
+        pub32: @[u8; 32],
+        tbs: @[u8],
+        sig_slice: @[u8]
+    ) -> bool8
+        requires tbs.length <= |x509|::MAX_CERT_BYTES && sig_slice.length == 64
+    {
+        mutable sig_arr: [u8; 64];
+        _ = |slice|::copy_range::<u8>(sig_slice, @mutable sig_arr[..], 0, 0, 64);
+        let pk: |ed25519|::PublicKey = |ed25519|::PublicKey { bytes: $pub32 };
+        let sig: |ed25519|::Signature = |ed25519|::Signature { bytes: sig_arr };
+        |ed25519|::verify(@pk, tbs, @sig)
+    }
+}
+
+// Parse ServerHello extensions (supported_versions + X25519 key_share).
+data ServerHelloScan {
+    ok: bool8;
+    has_tls13: bool8;
+    has_x25519: bool8;
+    peer_pub: [u8; 32];
+}
+
+machine scan_server_hello_exts(
+    bytes: @[u8],
+    pos: u64,
+    end: u64,
+    out: @mutable ServerHelloScan,
+    fuel: u64
+)
+    requires pos <= end && end <= bytes.length
+    terminates by fuel
+    reaches none
+{
+    let have4: bool8 = end - pos >= 4;
+    let etype: u16 = match have4 {
+        true -> get_u16(bytes, pos),
+        false -> 0u16
+    };
+    let elen: u64 = match have4 {
+        true -> get_u16(bytes, pos + 2) as u64,
+        false -> 0
+    };
+    let valid_e: bool8 = have4 && elen <= end - (pos + 4);
+    let body: u64 = match have4 {
+        true -> pos + 4,
+        false -> end
+    };
+    let next_pos: u64 = match valid_e {
+        true -> body + elen,
+        false -> end
+    };
+
+    match valid_e && etype == 0x002bu16 && elen == 2 {
+        true -> {
+            match get_u16(bytes, body) == TLS_VERSION_13 {
+                true -> {
+                    out.has_tls13 = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match valid_e && etype == 0x0033u16 && elen == 36 {
+        true -> {
+            match get_u16(bytes, body) == GROUP_X25519 && get_u16(bytes, body + 2) == 32u16 {
+                true -> {
+                    _ = |slice|::copy_range::<u8>(bytes, @mutable out.peer_pub[..], body + 4, 0, 32);
+                    out.has_x25519 = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    transition {
+        pos == end -> set_sh_ok(out, true),
+        !valid_e || fuel == 0 -> set_sh_ok(out, false),
+        _ -> scan_server_hello_exts(bytes, next_pos, end, out, fuel - 1)
+    }
+
+    machine set_sh_ok(
+        s: @mutable ServerHelloScan,
+        v: bool8
+    ) {
+        s.ok = v;
+    }
+}
+
+// Process the Server's coalesced `[Server Initial || Server Handshake]` UDP datagram on the Client.
+// Verifies Initial AEAD, ServerHello (no downgrade, X25519), Handshake AEAD, EncryptedExtensions,
+// X.509 CA + SAN + UTC validity, Ed25519 CertificateVerify, and Server Finished.
+// Emits Client Handshake packet (`ACK + CRYPTO(Client Finished)`) into `flight_out` and transitions
+// directly to `STATE_ESTABLISHED` with both 1-RTT TX/RX keys installed!
+public machine client_receive_server_flight(
+    sess: @mutable QuicSession,
+    server_datagram: @[u8],
+    now_ms: u64,
+    flight_out: @mutable [u8]
+) -> StepOutcome
+    ensures result.flight_len <= flight_out.length
+    reaches none
+{
+    transition sess.is_server != 0u8 || sess.state != STATE_WAIT_SH || server_datagram.length == 0 || flight_out.length < 160 {
+        true -> fail_cli(sess, ERR_PROTOCOL),
+        false -> open_server_initial(sess, server_datagram, now_ms, flight_out)
+    }
+
+    machine fail_cli(
+        s: @mutable QuicSession,
+        code: u8
+    ) -> StepOutcome
+        ensures result.flight_len == 0 && s.state == STATE_FAILED
+    {
+        s.state = STATE_FAILED;
+        s.error = code;
+        StepOutcome { ok: false, error: code, .. }
+    }
+
+    machine open_server_initial(
+        s: @mutable QuicSession,
+        dgram: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && dgram.length > 0 && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        // Capture Server's SCID from the clear Server Initial long header so subsequent packets address it!
+        let hdr: |qwire|::Packet = |qwire|::read(dgram, dgram.length);
+        let ok_hdr: bool8 = (hdr.status in |qwire|::Status::Complete) && hdr.kind == |qwire|::INITIAL && hdr.destination == 8 && hdr.source == 8
+            && hdr.ids_end >= 23 && hdr.ids_end <= dgram.length;
+        mutable init_plain: [u8; 4096];
+        let u1: |qcrypto|::UnprotectResult = |qcrypto|::unprotect_long_packet(@s.rx_init_keys, dgram, 0, false, @mutable init_plain, 0);
+        transition !ok_hdr || !u1.ok || u1.packet_extent >= dgram.length {
+            true -> fail_cli(s, ERR_BAD_AEAD),
+            false -> process_server_hello(s, dgram, u1.packet_extent, @init_plain[0..u1.plaintext_len], now, dst)
+        }
+    }
+
+    machine process_server_hello(
+        s: @mutable QuicSession,
+        dgram: @[u8],
+        next_pkt_off: u64,
+        init_plain: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && next_pkt_off < dgram.length && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        // Adopt Server's chosen SCID as peer_cid for Handshake & 1-RTT packets!
+        _ = |slice|::copy_range::<u8>(dgram, @mutable s.peer_cid[..], 15, 0, 8);
+        let cspan: CryptoSpan = find_crypto_in_payload(init_plain, 0, CryptoSpan { .. }, 32);
+        transition !cspan.found || cspan.length < 44 {
+            true -> fail_cli(s, ERR_PROTOCOL),
+            false -> verify_sh(s, @dgram[next_pkt_off..dgram.length], @init_plain[cspan.offset..(cspan.offset + cspan.length)], now, dst)
+        }
+    }
+
+    machine verify_sh(
+        s: @mutable QuicSession,
+        hs_dgram: @[u8],
+        sh: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && sh.length >= 44 && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        let body_len: u64 = get_u24(sh, 1);
+        let sid_len: u64 = sh[38] as u64;
+        let cs_pos: u64 = 39 + sid_len;
+        let downgraded: bool8 = has_downgrade_sentinel(@sh[6..38]);
+        let ok_base: bool8 = sh[0] == HS_SERVER_HELLO && 4 + body_len == sh.length && cs_pos + 5 <= sh.length && !downgraded;
+        let err_code: u8 = match downgraded {
+            true -> ERR_DOWNGRADE,
+            false -> ERR_PROTOCOL
+        };
+        transition !ok_base {
+            true -> fail_cli(s, err_code),
+            false -> derive_hs_and_open(s, hs_dgram, sh, cs_pos, now, dst)
+        }
+    }
+
+    machine derive_hs_and_open(
+        s: @mutable QuicSession,
+        hs_dgram: @[u8],
+        sh: @[u8],
+        cs_pos: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && cs_pos <= sh.length && sh.length - cs_pos >= 5 && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        let cipher: u16 = get_u16(sh, cs_pos);
+        let ext_len: u64 = get_u16(sh, cs_pos + 3) as u64;
+        let ext_start: u64 = cs_pos + 5;
+        let ok_ext: bool8 = cipher == CIPHER_CHACHA20_POLY1305_SHA256 && ext_len == sh.length - ext_start;
+        transition !ok_ext {
+            true -> fail_cli(s, ERR_PROTOCOL),
+            false -> open_server_handshake(s, hs_dgram, sh, ext_start, sh.length, now, dst)
+        }
+    }
+
+    machine open_server_handshake(
+        s: @mutable QuicSession,
+        hs_dgram: @[u8],
+        sh: @[u8],
+        ext_start: u64,
+        ext_end: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && ext_start <= ext_end && ext_end <= sh.length && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        mutable scan: ServerHelloScan;
+        scan_server_hello_exts(sh, ext_start, ext_end, @mutable scan, 16);
+        let shared: [u8; 32] = |dh|::x25519(@s.local_scalar, @scan.peer_pub);
+        let bad_dh: bool8 = |dh|::is_all_zero32(@shared);
+        let err_code: u8 = match bad_dh {
+            true -> ERR_LOW_ORDER_KEY,
+            false -> ERR_PROTOCOL
+        };
+        transition !scan.ok || !scan.has_tls13 || !scan.has_x25519 || bad_dh {
+            true -> fail_cli(s, err_code),
+            false -> decrypt_hs_flight(s, hs_dgram, sh, @shared, now, dst)
+        }
+    }
+
+    machine decrypt_hs_flight(
+        s: @mutable QuicSession,
+        hs_dgram: @[u8],
+        sh: @[u8],
+        shared: @[u8; 32],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_SH && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        |kdf|::hasher_update(@mutable s.transcript, sh);
+        mutable zeros32: [u8; 32];
+        let early: [u8; 32] = |kdf|::hkdf_extract(@zeros32[..], @zeros32[..]);
+        let empty_hash: [u8; 32] = |kdf|::digest("");
+        let derived_early: [u8; 32] = |kdf|::derive_secret(@early, "derived", @empty_hash);
+        let hs_secret: [u8; 32] = |kdf|::hkdf_extract(@derived_early[..], @shared[..]);
+        let ch_sh_hash: [u8; 32] = |kdf|::hasher_digest(@s.transcript);
+        s.handshake_secret = hs_secret;
+        s.client_hs_secret = |kdf|::derive_secret(@hs_secret, "c hs traffic", @ch_sh_hash);
+        s.server_hs_secret = |kdf|::derive_secret(@hs_secret, "s hs traffic", @ch_sh_hash);
+        s.tx_hs_keys = |qcrypto|::derive_packet_keys(s.version, @s.client_hs_secret, |qcrypto|::CIPHER_CHACHA20_POLY1305);
+        s.rx_hs_keys = |qcrypto|::derive_packet_keys(s.version, @s.server_hs_secret, |qcrypto|::CIPHER_CHACHA20_POLY1305);
+        s.state = STATE_WAIT_EE;
+
+        mutable hs_plain: [u8; 4096];
+        let u2: |qcrypto|::UnprotectResult = |qcrypto|::unprotect_long_packet(@s.rx_hs_keys, hs_dgram, 0, false, @mutable hs_plain, 0);
+        transition !u2.ok || u2.packet_kind != |qwire|::HANDSHAKE {
+            true -> fail_cli(s, ERR_BAD_AEAD),
+            false -> parse_hs_crypto(s, u2.packet_number, @hs_plain[0..u2.plaintext_len], now, dst)
+        }
+    }
+
+    machine parse_hs_crypto(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        hs_plain: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_EE && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        let cspan: CryptoSpan = find_crypto_in_payload(hs_plain, 0, CryptoSpan { .. }, 32);
+        transition !cspan.found || cspan.length < 4 {
+            true -> fail_cli(s, ERR_PROTOCOL),
+            false -> verify_ee(s, srv_hs_pn, @hs_plain[cspan.offset..(cspan.offset + cspan.length)], now, dst)
+        }
+    }
+
+    machine verify_ee(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_EE && stream.length >= 4 && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        let ee_body: u64 = get_u24(stream, 1);
+        let ee_end: u64 = 4 + ee_body;
+        let ok_ee: bool8 = stream[0] == HS_ENCRYPTED_EXTENSIONS && ee_end <= stream.length && ee_body >= 2;
+        transition !ok_ee {
+            true -> fail_cli(s, ERR_PROTOCOL),
+            false -> advance_to_cert(s, srv_hs_pn, stream, ee_end, now, dst)
+        }
+    }
+
+    machine advance_to_cert(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        cert_off: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_EE && cert_off <= stream.length && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        |kdf|::hasher_update(@mutable s.transcript, @stream[0..cert_off]);
+        s.state = STATE_WAIT_CERT;
+        transition stream.length - cert_off < 11 {
+            true -> fail_cli(s, ERR_PROTOCOL),
+            false -> verify_cert_msg(s, srv_hs_pn, stream, cert_off, now, dst)
+        }
+    }
+
+    machine verify_cert_msg(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        cert_off: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_CERT && cert_off <= stream.length && stream.length - cert_off >= 11 && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        let c_body: u64 = get_u24(stream, cert_off + 1);
+        let body_fits: bool8 = c_body <= stream.length - (cert_off + 4);
+        let cert_end: u64 = match body_fits {
+            true -> cert_off + 4 + c_body,
+            false -> stream.length
+        };
+        let ctx_len: u64 = stream[cert_off + 4] as u64;
+        let ctx_fits: bool8 = body_fits && cert_end >= cert_off + 5 && ctx_len <= cert_end - (cert_off + 5);
+        let list_at: u64 = match ctx_fits {
+            true -> cert_off + 5 + ctx_len,
+            false -> cert_end
+        };
+        let ok_hdr: bool8 = stream[cert_off] == HS_CERTIFICATE && body_fits && ctx_fits && cert_end - list_at >= 6;
+        transition !ok_hdr {
+            true -> fail_cli(s, ERR_PROTOCOL),
+            false -> check_leaf_der(s, srv_hs_pn, stream, cert_off, cert_end, list_at, now, dst)
+        }
+    }
+
+    machine check_leaf_der(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        cert_off: u64,
+        cert_end: u64,
+        list_at: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8
+            && s.state == STATE_WAIT_CERT
+            && cert_off <= list_at
+            && list_at <= cert_end
+            && cert_end - list_at >= 6
+            && cert_end <= stream.length
+            && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        let der_len: u64 = get_u24(stream, list_at + 3);
+        let der_at: u64 = list_at + 6;
+        let der_ok: bool8 = der_len > 0 && der_len <= cert_end - der_at;
+        transition !der_ok {
+            true -> fail_cli(s, ERR_PROTOCOL),
+            false -> validate_leaf(s, srv_hs_pn, stream, cert_off, cert_end, @stream[der_at..(der_at + der_len)], now, dst)
+        }
+    }
+
+    machine validate_leaf(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        cert_off: u64,
+        cert_end: u64,
+        leaf_der: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_CERT && cert_off <= cert_end && cert_end <= stream.length && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        mutable parsed: |x509|::X509Cert;
+        let parsed_ok: bool8 = |x509|::parse(leaf_der, @mutable parsed);
+        let pk_off: u64 = parsed.pubkey_bytes.offset;
+        let pk_len: u64 = parsed.pubkey_bytes.length;
+        let has_ed_key: bool8 = parsed_ok && parsed.valid && parsed.key_alg == |x509|::KEY_ED25519 && pk_len == 32 && pk_off <= leaf_der.length
+            && 32 <= leaf_der.length - pk_off;
+        match has_ed_key {
+            true -> {
+                _ = |slice|::copy_range::<u8>(leaf_der, @mutable s.peer_ed25519_key[..], pk_off, 0, 32);
+                s.has_peer_ed25519 = 1u8;
+            },
+            false -> {}
+        };
+        let sni_len: u64 = match s.sni_len <= 128 {
+            true -> s.sni_len,
+            false -> 0
+        };
+        let san_ok: bool8 = parsed_ok && parsed.valid && verify_cert_san(leaf_der, @parsed, @s.sni[0..sni_len]);
+        let ca_ok: bool8 = parsed_ok && s.has_trusted_ca == 1u8 && verify_ed25519_cert_sig(@s.trusted_ca_ed25519, leaf_der, @parsed);
+        let time_ok: bool8 = s.has_utc_time == 0u8 || (parsed_ok && |x509|::is_valid_at(@parsed, s.utc_now_unix));
+
+        let fail_expired: bool8 = s.require_cert != 0u8 && has_ed_key && san_ok && ca_ok && !time_ok;
+        let err_code: u8 = match fail_expired {
+            true -> ERR_CERT_EXPIRED,
+            false -> ERR_CERT_MISMATCH
+        };
+        transition s.require_cert != 0u8 && (s.has_trusted_ca != 1u8 || !has_ed_key || !san_ok || !ca_ok || !time_ok) {
+            true -> fail_cli(s, err_code),
+            false -> commit_cert_and_verify_cv(s, srv_hs_pn, stream, cert_off, cert_end, now, dst)
+        }
+    }
+
+    machine commit_cert_and_verify_cv(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        cert_off: u64,
+        cert_end: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_CERT && cert_off <= cert_end && cert_end <= stream.length && dst.length >= 160
+        requires s.require_cert == 0u8 || s.has_trusted_ca == 1u8
+        ensures result.flight_len <= dst.length
+    {
+        |kdf|::hasher_update(@mutable s.transcript, @stream[cert_off..cert_end]);
+        transition s.require_cert == 0u8 {
+            true -> enter_wait_cv(s, srv_hs_pn, stream, cert_end, now, dst),
+            false -> commit_cert_verified(s, srv_hs_pn, stream, cert_end, now, dst)
+        }
+    }
+
+    machine commit_cert_verified(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        cert_end: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_CERT && s.has_trusted_ca == 1u8
+        requires cert_end <= stream.length && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        s.cert_verified = 1u8;
+        s.time_verified = 1u8;
+        enter_wait_cv(s, srv_hs_pn, stream, cert_end, now, dst)
+    }
+
+    machine enter_wait_cv(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        cert_end: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_CERT && cert_end <= stream.length && dst.length >= 160
+        requires s.require_cert == 0u8 || (s.has_trusted_ca == 1u8 && s.cert_verified == 1u8 && (s.has_utc_time == 0u8 || s.time_verified == 1u8))
+        ensures result.flight_len <= dst.length
+    {
+        s.state = STATE_WAIT_CV;
+        transition stream.length - cert_end < 72 {
+            true -> fail_cli(s, ERR_PROTOCOL),
+            false -> verify_cv_msg(s, srv_hs_pn, stream, cert_end, now, dst)
+        }
+    }
+
+    machine verify_cv_msg(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        cv_off: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_CV && cv_off <= stream.length && stream.length - cv_off >= 72 && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        let cv_body: u64 = get_u24(stream, cv_off + 1);
+        let cv_end: u64 = cv_off + 72;
+        let scheme: u16 = get_u16(stream, cv_off + 4);
+        let slen: u64 = get_u16(stream, cv_off + 6) as u64;
+        let ok_hdr: bool8 = stream[cv_off] == HS_CERTIFICATE_VERIFY && cv_body == 68 && scheme == SIG_SCHEME_ED25519 && slen == 64;
+        transition !ok_hdr {
+            true -> fail_cli(s, ERR_BAD_CERT_VERIFY),
+            false -> check_cv_sig(s, srv_hs_pn, stream, cv_off, cv_end, now, dst)
+        }
+    }
+
+    machine check_cv_sig(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        cv_off: u64,
+        cv_end: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_CV && cv_off <= cv_end && cv_end - cv_off == 72 && cv_end <= stream.length && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        let pre_cv_hash: [u8; 32] = |kdf|::hasher_digest(@s.transcript);
+        let cv_input: [u8; 130] = build_server_cv_input(@pre_cv_hash);
+        mutable sig_arr: [u8; 64];
+        _ = |slice|::copy_range::<u8>(stream, @mutable sig_arr[..], cv_off + 8, 0, 64);
+        let pk: |ed25519|::PublicKey = |ed25519|::PublicKey { bytes: s.peer_ed25519_key };
+        let sig: |ed25519|::Signature = |ed25519|::Signature { bytes: sig_arr };
+        let sig_ok: bool8 = s.has_peer_ed25519 == 1u8 && |ed25519|::verify(@pk, @cv_input[..], @sig);
+        transition s.require_cert != 0u8 && !sig_ok {
+            true -> fail_cli(s, ERR_BAD_CERT_VERIFY),
+            false -> commit_cv_and_verify_finished(s, srv_hs_pn, stream, cv_off, cv_end, now, dst)
+        }
+    }
+
+    machine commit_cv_and_verify_finished(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        cv_off: u64,
+        cv_end: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_CV && cv_off <= cv_end && cv_end <= stream.length && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        |kdf|::hasher_update(@mutable s.transcript, @stream[cv_off..cv_end]);
+        transition s.require_cert == 0u8 {
+            true -> enter_wait_fin(s, srv_hs_pn, stream, cv_end, now, dst),
+            false -> commit_cv_verified(s, srv_hs_pn, stream, cv_end, now, dst)
+        }
+    }
+
+    machine commit_cv_verified(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        cv_end: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_CV && cv_end <= stream.length && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        s.cv_verified = 1u8;
+        enter_wait_fin(s, srv_hs_pn, stream, cv_end, now, dst)
+    }
+
+    machine enter_wait_fin(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        cv_end: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_CV && cv_end <= stream.length && dst.length >= 160
+        requires s.require_cert == 0u8 || s.cv_verified == 1u8
+        ensures result.flight_len <= dst.length
+    {
+        s.state = STATE_WAIT_FINISHED;
+        transition stream.length - cv_end < 36 {
+            true -> fail_cli(s, ERR_BAD_FINISHED),
+            false -> verify_srv_finished(s, srv_hs_pn, stream, cv_end, now, dst)
+        }
+    }
+
+    machine verify_srv_finished(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        stream: @[u8],
+        fin_off: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_FINISHED && fin_off <= stream.length && stream.length - fin_off >= 36 && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        let fin_body: u64 = get_u24(stream, fin_off + 1);
+        let pre_fin_hash: [u8; 32] = |kdf|::hasher_digest(@s.transcript);
+        let expected_sf: [u8; 32] = compute_finished_mac(@s.server_hs_secret, @pre_fin_hash);
+        let mac_ok: bool8 = stream[fin_off] == HS_FINISHED && fin_body == 32 && |kdf|::ct_eq32(@expected_sf[..], @stream[(fin_off + 4)..(fin_off + 36)]);
+        transition !mac_ok {
+            true -> fail_cli(s, ERR_BAD_FINISHED),
+            false -> emit_client_finished(s, srv_hs_pn, @stream[fin_off..(fin_off + 36)], now, dst)
+        }
+    }
+
+    machine emit_client_finished(
+        s: @mutable QuicSession,
+        srv_hs_pn: u64,
+        srv_fin_msg: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_FINISHED && srv_fin_msg.length == 36 && dst.length >= 160
+        ensures result.flight_len <= dst.length
+    {
+        |kdf|::hasher_update(@mutable s.transcript, srv_fin_msg);
+
+        // Derive 1-RTT Application Traffic Secrets & Keys.
+        mutable zeros32: [u8; 32];
+        let empty_hash: [u8; 32] = |kdf|::digest("");
+        let derived_hs: [u8; 32] = |kdf|::derive_secret(@s.handshake_secret, "derived", @empty_hash);
+        let master: [u8; 32] = |kdf|::hkdf_extract(@derived_hs[..], @zeros32[..]);
+        let sf_hash: [u8; 32] = |kdf|::hasher_digest(@s.transcript);
+        s.client_app_secret = |kdf|::derive_secret(@master, "c ap traffic", @sf_hash);
+        s.server_app_secret = |kdf|::derive_secret(@master, "s ap traffic", @sf_hash);
+        s.tx_app_keys = |qcrypto|::derive_packet_keys(s.version, @s.client_app_secret, |qcrypto|::CIPHER_CHACHA20_POLY1305);
+        s.rx_app_keys = |qcrypto|::derive_packet_keys(s.version, @s.server_app_secret, |qcrypto|::CIPHER_CHACHA20_POLY1305);
+        s.app_keys_ready = match s.tx_app_keys.valid && s.rx_app_keys.valid {
+            true -> 1u8,
+            false -> 0u8
+        };
+
+        // Compute Client Finished message (36 bytes).
+        let cli_fin_mac: [u8; 32] = compute_finished_mac(@s.client_hs_secret, @sf_hash);
+        mutable cf_msg: [u8; 36];
+        cf_msg[0] = HS_FINISHED;
+        put_u24(@mutable cf_msg[..], 1, 32);
+        _ = |slice|::copy_range::<u8>(@cli_fin_mac[..], @mutable cf_msg[..], 0, 4, 32);
+
+        // Build Client Handshake packet: ACK(srv_hs_pn) + CRYPTO(Client Finished).
+        mutable hs_plain: [u8; 96];
+        let ack_len: u64 = |qtr|::encode_ack_frame(srv_hs_pn, 0, 0, @mutable hs_plain[..], 0);
+        let cf_len: u64 = match ack_len > 0 {
+            true -> encode_crypto_frame(0, @cf_msg[..], @mutable hs_plain[..], ack_len),
+            false -> 0
+        };
+        let total_plain: u64 = ack_len + cf_len;
+        let pkt_len: u64 = match cf_len > 0 && total_plain <= 96 {
+            true ->
+                |qcrypto|::protect_long_packet(
+                    @s.tx_hs_keys,
+                    s.version,
+                    |qwire|::HANDSHAKE,
+                    @s.peer_cid[..],
+                    @s.local_cid[..],
+                    "",
+                    0,
+                    1,
+                    @hs_plain[0..total_plain],
+                    dst
+                ),
+            false -> 0
+        };
+        transition pkt_len == 0 || s.app_keys_ready != 1u8 {
+            true -> fail_cli(s, ERR_PROTOCOL),
+            false -> mark_client_established(s, pkt_len, now)
+        }
+    }
+
+    machine mark_client_established(
+        s: @mutable QuicSession,
+        pkt_len: u64,
+        now: u64
+    ) -> StepOutcome
+        requires s.is_server == 0u8 && s.state == STATE_WAIT_FINISHED && s.app_keys_ready == 1u8
+        ensures result.ok && result.flight_len == pkt_len && s.state == STATE_ESTABLISHED
+    {
+        |qtr|::discard_space(@mutable s.transport, |qtr|::SPACE_INITIAL);
+        _ = |qtr|::on_packet_sent(@mutable s.transport, |qtr|::SPACE_HANDSHAKE, pkt_len, true, true, now);
+        s.state = STATE_ESTABLISHED;
+        StepOutcome { ok: true, flight_len: pkt_len, frames_processed: 4, .. }
+    }
+}
+
+// Process Client Handshake packet (`ACK + CRYPTO(Client Finished)`) on the QUIC Server.
+// Verifies Client Finished in constant time, transitions Server to `STATE_ESTABLISHED`,
+// and emits a 1-RTT Short Header packet carrying `HANDSHAKE_DONE (0x1e)` + `PADDING` into `flight_out`.
+public machine server_receive_client_finished(
+    sess: @mutable QuicSession,
+    client_hs_datagram: @[u8],
+    now_ms: u64,
+    flight_out: @mutable [u8]
+) -> StepOutcome
+    ensures result.flight_len <= flight_out.length
+    reaches none
+{
+    transition sess.is_server != 1u8 || sess.state != STATE_WAIT_FINISHED || sess.require_cert != 0u8 || client_hs_datagram.length == 0 || flight_out.length < 64 {
+        true -> fail_srv2(sess, ERR_PROTOCOL),
+        false -> open_cli_hs(sess, client_hs_datagram, now_ms, flight_out)
+    }
+
+    machine fail_srv2(
+        s: @mutable QuicSession,
+        code: u8
+    ) -> StepOutcome
+        ensures result.flight_len == 0 && s.state == STATE_FAILED
+    {
+        s.state = STATE_FAILED;
+        s.error = code;
+        StepOutcome { ok: false, error: code, .. }
+    }
+
+    machine open_cli_hs(
+        s: @mutable QuicSession,
+        dgram: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_WAIT_FINISHED && s.require_cert == 0u8 && dgram.length > 0 && dst.length >= 64
+        ensures result.flight_len <= dst.length
+    {
+        |qtr|::on_datagram_received(@mutable s.transport, 1, dgram.length);
+        mutable plain: [u8; 4096];
+        let ures: |qcrypto|::UnprotectResult = |qcrypto|::unprotect_long_packet(@s.rx_hs_keys, dgram, 0, false, @mutable plain, 0);
+        transition !ures.ok || ures.packet_kind != |qwire|::HANDSHAKE {
+            true -> fail_srv2(s, ERR_BAD_AEAD),
+            false -> verify_cli_fin(s, @plain[0..ures.plaintext_len], now, dst)
+        }
+    }
+
+    machine verify_cli_fin(
+        s: @mutable QuicSession,
+        plain: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_WAIT_FINISHED && s.require_cert == 0u8 && dst.length >= 64
+        ensures result.flight_len <= dst.length
+    {
+        let cspan: CryptoSpan = find_crypto_in_payload(plain, 0, CryptoSpan { .. }, 32);
+        transition !cspan.found || cspan.length != 36 {
+            true -> fail_srv2(s, ERR_BAD_FINISHED),
+            false -> check_mac(s, @plain[cspan.offset..(cspan.offset + 36)], now, dst)
+        }
+    }
+
+    machine check_mac(
+        s: @mutable QuicSession,
+        cf: @[u8],
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_WAIT_FINISHED && s.require_cert == 0u8 && cf.length == 36 && dst.length >= 64
+        ensures result.flight_len <= dst.length
+    {
+        let sf_hash: [u8; 32] = |kdf|::hasher_digest(@s.transcript);
+        let expected_cf: [u8; 32] = compute_finished_mac(@s.client_hs_secret, @sf_hash);
+        let ok: bool8 = cf[0] == HS_FINISHED && get_u24(cf, 1) == 32 && |kdf|::ct_eq32(@expected_cf[..], @cf[4..36]);
+        transition !ok || s.app_keys_ready != 1u8 {
+            true -> fail_srv2(s, ERR_BAD_FINISHED),
+            false -> emit_handshake_done(s, now, dst)
+        }
+    }
+
+    machine emit_handshake_done(
+        s: @mutable QuicSession,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_WAIT_FINISHED && s.require_cert == 0u8 && s.app_keys_ready == 1u8 && dst.length >= 64
+        ensures result.flight_len <= dst.length
+    {
+        // RFC 9000 §19.20 HANDSHAKE_DONE (0x1e) + 3 bytes PADDING so pn_len(1) + payload(4) >= 4!
+        let hd_payload: [u8; 4] = [0x1eu8, 0x00u8, 0x00u8, 0x00u8];
+        let pn: u64 = s.transport.spaces[|qtr|::SPACE_APPLICATION].next_pn;
+        let pkt_len: u64 = |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[..], s.key_phase, pn, 1, @hd_payload[..], dst);
+        transition pkt_len == 0 {
+            true -> fail_srv2(s, ERR_PROTOCOL),
+            false -> mark_server_established(s, pkt_len, now)
+        }
+    }
+
+    machine mark_server_established(
+        s: @mutable QuicSession,
+        pkt_len: u64,
+        now: u64
+    ) -> StepOutcome
+        requires s.is_server == 1u8 && s.state == STATE_WAIT_FINISHED && s.require_cert == 0u8 && s.app_keys_ready == 1u8
+        ensures result.ok && result.handshake_done && result.flight_len == pkt_len && s.state == STATE_ESTABLISHED
+    {
+        |qtr|::discard_space(@mutable s.transport, |qtr|::SPACE_INITIAL);
+        |qtr|::discard_space(@mutable s.transport, |qtr|::SPACE_HANDSHAKE);
+        s.transport.handshake_confirmed = true;
+        s.transport.active_path.validated = true;
+        _ = |qtr|::on_packet_sent(@mutable s.transport, |qtr|::SPACE_APPLICATION, pkt_len, true, true, now);
+        s.state = STATE_ESTABLISHED;
+        StepOutcome {
+            ok: true,
+            flight_len: pkt_len,
+            handshake_done: true,
+            frames_processed: 1,
+            ..
+        }
+    }
+}
+
+// Encrypt and emit a 1-RTT Short Header packet carrying a QUIC STREAM frame (with optional ACK).
+// Formally refuses to send any application data unless `sess.state == STATE_ESTABLISHED`!
+public machine send_stream_packet(
+    sess: @mutable QuicSession,
+    stream_id: u64,
+    data: @[u8],
+    fin: bool8,
+    now_ms: u64,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    ensures sess.state == STATE_ESTABLISHED || result == 0
+    reaches none
+{
+    transition sess.state != STATE_ESTABLISHED || data.length > 1024 || out.length < 64 {
+        true -> 0,
+        false -> emit_stream(sess, stream_id, data, fin, now_ms, out)
+    }
+
+    machine emit_stream(
+        s: @mutable QuicSession,
+        sid: u64,
+        payload: @[u8],
+        is_fin: bool8,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> u64
+        requires s.state == STATE_ESTABLISHED && payload.length <= 1024 && dst.length >= 64
+        ensures result <= dst.length && s.state == STATE_ESTABLISHED
+    {
+        // Open locally-initiated streams if not yet allocated; peer-initiated bidi streams are already open.
+        _ = |qtr|::open_stream(@mutable s.transport, sid, 2048);
+        let credit_err: u64 = |qtr|::stream_consume_send_credit(@mutable s.transport, sid, payload.length, is_fin);
+        transition credit_err != |qtr|::ERR_NONE {
+            true -> 0,
+            false -> build_1rtt(s, sid, payload, is_fin, now, dst)
+        }
+    }
+
+    machine build_1rtt(
+        s: @mutable QuicSession,
+        sid: u64,
+        payload: @[u8],
+        is_fin: bool8,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> u64
+        requires s.state == STATE_ESTABLISHED && payload.length <= 1024 && dst.length >= 64
+        ensures result <= dst.length && s.state == STATE_ESTABLISHED
+    {
+        // Compute previous stream send offset (stream_consume_send_credit already advanced send_offset).
+        let stream_off: u64 = find_prev_offset(@s.transport, sid, payload.length, 0);
+        mutable plain: [u8; 1120];
+        let ack_len: u64 = match s.transport.spaces[|qtr|::SPACE_APPLICATION].ack_needed && s.transport.spaces[|qtr|::SPACE_APPLICATION].has_recv {
+            true -> |qtr|::encode_ack_frame(s.transport.spaces[|qtr|::SPACE_APPLICATION].largest_recv_pn, 0, 0, @mutable plain[..], 0),
+            false -> 0
+        };
+        let sf_len: u64 = |qtr|::encode_stream_frame(sid, stream_off, is_fin, payload, @mutable plain[..], ack_len);
+        let raw_len: u64 = ack_len + sf_len;
+        // Pad to at least 4 bytes so pn_len(1) + payload >= 4 (RFC 9001 §5.4.2).
+        let send_len: u64 = match raw_len < 4 {
+            true -> 4,
+            false -> raw_len
+        };
+        let pn: u64 = s.transport.spaces[|qtr|::SPACE_APPLICATION].next_pn;
+        let pkt_len: u64 = match sf_len > 0 && send_len <= 1120 {
+            true -> |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[..], s.key_phase, pn, 1, @plain[0..send_len], dst),
+            false -> 0
+        };
+        match pkt_len > 0 {
+            true -> {
+                s.transport.spaces[|qtr|::SPACE_APPLICATION].ack_needed = false;
+                _ = |qtr|::on_packet_sent(@mutable s.transport, |qtr|::SPACE_APPLICATION, pkt_len, true, true, now);
+            },
+            false -> {}
+        };
+        pkt_len
+    }
+
+    machine find_prev_offset(
+        c: @|qtr|::Connection,
+        sid: u64,
+        just_consumed: u64,
+        idx: u64
+    ) -> u64
+        requires idx <= |qtr|::MAX_STREAMS
+        terminates by |qtr|::MAX_STREAMS - idx
+    {
+        let hit: bool8 = idx < |qtr|::MAX_STREAMS && c.streams[idx].open && c.streams[idx].stream_id == sid;
+        let prev_off: u64 = match hit && c.streams[idx].send_offset >= just_consumed {
+            true -> c.streams[idx].send_offset - just_consumed,
+            false -> 0
+        };
+        transition {
+            idx >= |qtr|::MAX_STREAMS -> 0,
+            hit -> prev_off,
+            _ -> find_prev_offset(c, sid, just_consumed, idx + 1)
+        }
+    }
+}
+
+// Encrypt and emit a 1-RTT Short Header CONNECTION_CLOSE packet (RFC 9000 §19.19).
+public machine send_connection_close(
+    sess: @mutable QuicSession,
+    error_code: u64,
+    now_ms: u64,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+    ensures old(sess.state) == STATE_ESTABLISHED || result == 0
+    reaches none
+{
+    transition sess.state != STATE_ESTABLISHED || out.length < 64 {
+        true -> 0,
+        false -> emit_close(sess, error_code, now_ms, out)
+    }
+
+    machine emit_close(
+        s: @mutable QuicSession,
+        code: u64,
+        now: u64,
+        dst: @mutable [u8]
+    ) -> u64
+        requires s.state == STATE_ESTABLISHED && dst.length >= 64
+        ensures result <= dst.length
+    {
+        mutable plain: [u8; 32];
+        plain[0] = 0x1cu8;
+        let w1: u64 = |qtr|::encode_varint(code, @mutable plain[..], 1);
+        let p_end: u64 = match w1 > 0 && 1 + w1 + 2 <= 32 {
+            true -> {
+                plain[1 + w1] = 0u8; // frame_type = 0
+                plain[2 + w1] = 0u8; // reason_len = 0
+                3 + w1
+            },
+            false -> 0
+        };
+        let send_len: u64 = match p_end < 4 {
+            true -> 4,
+            false -> p_end
+        };
+        let pn: u64 = s.transport.spaces[|qtr|::SPACE_APPLICATION].next_pn;
+        let pkt_len: u64 = match p_end > 0 {
+            true -> |qcrypto|::protect_short_packet(@s.tx_app_keys, @s.peer_cid[..], s.key_phase, pn, 1, @plain[0..send_len], dst),
+            false -> 0
+        };
+        match pkt_len > 0 {
+            true -> {
+                _ = |qtr|::on_packet_sent(@mutable s.transport, |qtr|::SPACE_APPLICATION, pkt_len, false, false, now);
+                s.transport.closed = true;
+                s.transport.close_error = code;
+                s.state = STATE_CLOSED;
+            },
+            false -> {}
+        };
+        pkt_len
+    }
+}
+
+// Receive and authenticate a 1-RTT Short Header packet, feeding its decrypted frames
+// directly into `sess.transport` (`stack/quic/transport.omg::process_packet_payload`).
+// Refuses any packet before `STATE_ESTABLISHED` and leaves state/streams untouched on AEAD failure!
+public machine receive_1rtt_packet(
+    sess: @mutable QuicSession,
+    raw_packet: @[u8],
+    now_ms: u64
+) -> StepOutcome
+    ensures old(sess.state) == STATE_ESTABLISHED || !result.ok
+    reaches none
+{
+    transition sess.state != STATE_ESTABLISHED || raw_packet.length == 0 {
+        true -> StepOutcome { ok: false, error: ERR_PROTOCOL, .. },
+        false -> open_and_dispatch(sess, raw_packet, now_ms)
+    }
+
+    machine open_and_dispatch(
+        s: @mutable QuicSession,
+        pkt: @[u8],
+        now: u64
+    ) -> StepOutcome
+        requires s.state == STATE_ESTABLISHED && pkt.length > 0
+    {
+        let app_sp: |qtr|::PacketSpace = s.transport.spaces[|qtr|::SPACE_APPLICATION];
+        let lpn: u64 = match app_sp.largest_recv_pn <= |qprot|::MAX_PACKET_NUMBER {
+            true -> app_sp.largest_recv_pn,
+            false -> 0
+        };
+        mutable plain: [u8; 4096];
+        let ures: |qcrypto|::UnprotectResult = |qcrypto|::unprotect_short_packet(@s.rx_app_keys, pkt, 8, lpn, app_sp.has_recv, @mutable plain, 0);
+        transition !ures.ok {
+            true -> StepOutcome { ok: false, error: ERR_BAD_AEAD, .. },
+            false -> feed_transport(s, ures.packet_number, @plain[0..ures.plaintext_len], pkt.length, now)
+        }
+    }
+
+    machine feed_transport(
+        s: @mutable QuicSession,
+        pn: u64,
+        plain: @[u8],
+        wire_len: u64,
+        now: u64
+    ) -> StepOutcome
+        requires s.state == STATE_ESTABLISHED && pn <= |qprot|::MAX_PACKET_NUMBER
+    {
+        |qtr|::on_datagram_received(@mutable s.transport, 1, wire_len);
+        let po: |qtr|::ProcessOutcome = |qtr|::process_packet_payload(@mutable s.transport, |qtr|::SPACE_APPLICATION, pn, plain, now);
+        match po.ok && po.peer_closed_now {
+            true -> {
+                s.state = STATE_CLOSED;
+            },
+            false -> {}
+        };
+        match po.ok && po.handshake_done_now {
+            true -> {
+                |qtr|::discard_space(@mutable s.transport, |qtr|::SPACE_HANDSHAKE);
+            },
+            false -> {}
+        };
+        StepOutcome {
+            ok: po.ok,
+            error: match po.ok {
+                true -> ERR_NONE,
+                false -> ERR_PROTOCOL
+            },
+            flight_len: 0,
+            handshake_done: po.handshake_done_now,
+            peer_closed: po.peer_closed_now,
+            frames_processed: po.frames_processed
+        }
+    }
+}
+
+// Read contiguous authenticated stream bytes from `sess.transport` starting at `from_offset`.
+public machine read_stream_data(
+    sess: @QuicSession,
+    stream_id: u64,
+    from_offset: u64,
+    out: @mutable [u8]
+) -> |qtr|::ReadResult
+    ensures result.bytes_read <= out.length
+    reaches none
+{
+    transition sess.state != STATE_ESTABLISHED && sess.state != STATE_CLOSED {
+        true -> |qtr|::ReadResult { .. },
+        false -> |qtr|::read_stream(@sess.transport, stream_id, from_offset, out)
+    }
+}
