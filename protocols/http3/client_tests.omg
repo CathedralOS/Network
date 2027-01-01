@@ -1,0 +1,125 @@
+// Pure Native+Psi tests for RFC 9114 + RFC 9204 HTTP/3 client encoder & response decoder.
+use client.omg as h3c;
+use server.omg as h3s;
+use qpack.omg;
+use write.omg as h3w;
+use frame.omg as h3f;
+use {omega}/language/core/collections/slice.omg;
+
+public trait Http3ClientTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    cond: bool8
+)
+    ensures cond
+    crashes? Trap
+{
+    transition cond {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_http3_client_encode_and_server_roundtrip()
+    satisfies Http3ClientTests::run
+{
+    mutable wire: [u8; 1024];
+
+    // 1. POST with custom header + 11-byte body -> decode with protocols/http3/server.omg!
+    let n_post: u64 = |h3c|::encode_request(
+        @mutable wire[..],
+        "POST",
+        "app.native.test:443",
+        "/upload?v=1",
+        "X-Client-Token: omega-token\r\nContent-Type: application/octet-stream\r\n",
+        "hello-world"
+    );
+    check(n_post > 20 && n_post <= 1024);
+
+    // Feed HEADERS + DATA frames through protocols/http3/server.omg to verify RFC 9114 + QPACK round-trip!
+    mutable srv: |h3s|::ServerSession = |h3s|::init();
+    mutable blk: |qpack|::Block;
+    let ev1: |h3s|::ServerEvent = |h3s|::on_request_frame(@mutable srv, 0, @wire[0..n_post], @mutable blk);
+    check(ev1.kind == |h3s|::EV_HEADERS && ev1.consumed > 0 && ev1.consumed < n_post && blk.count == 7);
+
+    let ev2: |h3s|::ServerEvent = |h3s|::on_request_frame(@mutable srv, 0, @wire[ev1.consumed..n_post], @mutable blk);
+    check(ev2.kind == |h3s|::EV_DATA && ev2.data_length == 11);
+    let ds: u64 = ev1.consumed + ev2.data_offset;
+    let de: u64 = ds + ev2.data_length;
+    check(de <= n_post && |slice|::bytes_equal(@wire[ds..de], "hello-world"));
+
+    // 2. PATCH (non-indexed static method name ref 15) + PUT + DELETE + HEAD + OPTIONS
+    check(|h3c|::encode_request(@mutable wire[..], "PATCH", "a.test", "/p", "", "xy") > 0);
+    check(|h3c|::encode_request(@mutable wire[..], "PUT", "a.test", "/p", "", "abcd") > 0);
+    check(|h3c|::encode_request(@mutable wire[..], "DELETE", "a.test", "/p", "", "") > 0);
+    check(|h3c|::encode_request(@mutable wire[..], "HEAD", "a.test", "/p", "", "") > 0);
+    check(|h3c|::encode_request(@mutable wire[..], "OPTIONS", "a.test", "*", "", "") > 0);
+
+    // 3. Refusals: RFC 9114 §4.2 forbidden headers, lowercase method, HEAD with body, CRLF injection
+    check(|h3c|::encode_request(@mutable wire[..], "get", "a.test", "/", "", "") == 0);
+    check(|h3c|::encode_request(@mutable wire[..], "HEAD", "a.test", "/", "", "nope") == 0);
+    check(|h3c|::encode_request(@mutable wire[..], "GET", "a.test", "/", "Connection: keep-alive\r\n", "") == 0);
+    check(|h3c|::encode_request(@mutable wire[..], "GET", "a.test", "/", "Transfer-Encoding: chunked\r\n", "") == 0);
+    check(|h3c|::encode_request(@mutable wire[..], "GET", "a.test", "/", "Host: evil.test\r\n", "") == 0);
+    check(|h3c|::encode_request(@mutable wire[..], "GET", "a.test", "/", ":authority: evil.test\r\n", "") == 0);
+    check(|h3c|::encode_request(@mutable wire[..], "POST", "a.test", "/", "Content-Length: 2\r\n", "ab") == 0);
+    check(|h3c|::encode_request(@mutable wire[..], "GET", "a.test\r\n", "/", "", "") == 0);
+    check(|h3c|::encode_request(@mutable wire[..], "GET", "a.test", "/bad path", "", "") == 0);
+}
+
+machine test_http3_client_response_decoder_and_refusals()
+    satisfies Http3ClientTests::run
+{
+    mutable stream: [u8; 256];
+    mutable body: [u8; 64];
+
+    // 1. Interim 103 Early Hints + Grease frame (0x21) + Final 200 (content-length: 5) + DATA "omega"
+    let h103: [u8; 3] = [0x00u8, 0x00u8, 0xd8u8]; // static idx 24 = :status 103
+    let p1: u64 = |h3w|::frame(@mutable stream[..], |h3f|::HEADERS, @h103[..]);
+    check(p1 > 0 && p1 <= 256);
+    let grease_payload: [u8; 2] = [0xaau8, 0xbbu8];
+    let n2: u64 = |h3w|::frame(@mutable stream[p1..], 0x21u64, @grease_payload[..]);
+    check(n2 > 0 && n2 <= 256 - p1);
+    let p2: u64 = p1 + n2;
+    let h200: [u8; 6] = [0x00u8, 0x00u8, 0xd9u8, 0x54u8, 0x01u8, 0x35u8]; // :status 200, content-length: 5
+    let n3: u64 = |h3w|::frame(@mutable stream[p2..], |h3f|::HEADERS, @h200[..]);
+    check(n3 > 0 && n3 <= 256 - p2);
+    let p3: u64 = p2 + n3;
+    let n4: u64 = |h3w|::frame(@mutable stream[p3..], |h3f|::DATA, "omega");
+    check(n4 > 0 && n4 <= 256 - p3);
+    let p4: u64 = p3 + n4;
+    let r1: |h3c|::DecodedResponse = |h3c|::decode_response(@stream[0..p4], false, @mutable body[..]);
+    check(r1.status == |h3c|::OK && r1.status_code == 200u16 && r1.interim_count == 1 && r1.body_length == 5 && |slice|::bytes_equal(@body[0..5], "omega"));
+
+    // 2. Tiny body buffer -> LIMIT refusal
+    mutable tiny: [u8; 3];
+    let r_lim: |h3c|::DecodedResponse = |h3c|::decode_response(@stream[0..p4], false, @mutable tiny[..]);
+    check(r_lim.status == |h3c|::LIMIT);
+
+    // 3. HEAD response with content-length: 5 and 0 DATA bytes -> OK; with non-empty DATA -> INVALID!
+    let r_head_ok: |h3c|::DecodedResponse = |h3c|::decode_response(@stream[p2..p3], true, @mutable body[..]);
+    check(r_head_ok.status == |h3c|::OK && r_head_ok.status_code == 200u16 && r_head_ok.body_length == 0);
+    let r_head_bad: |h3c|::DecodedResponse = |h3c|::decode_response(@stream[p2..p4], true, @mutable body[..]);
+    check(r_head_bad.status == |h3c|::INVALID);
+
+    // 4. Content-Length mismatch (declared 5, got 4) -> INVALID
+    let nm: u64 = |h3w|::frame(@mutable stream[p3..], |h3f|::DATA, "omeg");
+    check(nm > 0 && nm <= 256 - p3);
+    let pm_end: u64 = p3 + nm;
+    let r_cl_bad: |h3c|::DecodedResponse = |h3c|::decode_response(@stream[p2..pm_end], false, @mutable body[..]);
+    check(r_cl_bad.status == |h3c|::INVALID);
+
+    // 5. Forbidden SETTINGS frame (0x04) on a request/response stream -> INVALID
+    let bad_set: [u8; 2] = [0x04u8, 0x00u8];
+    let r_set: |h3c|::DecodedResponse = |h3c|::decode_response(@bad_set[..], false, @mutable body[..]);
+    check(r_set.status == |h3c|::INVALID);
+}

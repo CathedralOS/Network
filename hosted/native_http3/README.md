@@ -1,0 +1,46 @@
+# hosted/native_http3 (`network_native_http3`)
+
+100% pure-Omega hosted **HTTP/3** client over **QUIC v1 / v2 + TLS 1.3**
+(`RFC 9114` + `RFC 9204` + `RFC 9000` + `RFC 9001` + `RFC 9369`).
+
+- **Zero C libraries:** no `libquiche`, no OpenSSL (`libssl`/`libcrypto`), no
+  `libsoup`, no `libc`. Compiles to a statically linked ELF (`ldd` reports
+  `not a dynamic executable`).
+- **Zero `ForeignCodeExecution` and zero `FilesystemContentRead`:** only
+  explicit `{system}` UDP network and monotonic clock grants.
+- **Zero ambient secrets or clock:** callers pass explicit `TrustAnchor`
+  (Ed25519 or ECDSA P-256 CA pin), explicit `Entropy` (refused if all-zero),
+  and explicit `utc_unix_seconds` (> 0) for RFC 5280 certificate validity.
+- **Compile-time socket-leak prevention:** `open` and `open_0rtt` return a
+  linear `DatagramHandle` that must be consumed by `close`.
+- **Bounded caller-owned state:** `SessionState` holds the QUIC session and
+  wire scratch buffers so stack frames stay tiny (`ulimit -s 3072`).
+
+## Route from caller to helpers
+
+1. **`window(options)`** — computes explicit deadline and QUIC v1/v2 + Key Update
+   options from monotonic time.
+2. **`open(state, url, peer, allowed, allowed_port, policy, win)`** — enforces
+   `https://` origin, exact host/port grant, CA trust anchor, non-zero entropy,
+   and UTC time; drives pure-Omega QUIC + TLS 1.3 handshake (`clients/quic_native`)
+   with Retry and Version Negotiation; sends HTTP/3 control stream (Stream 2).
+3. **`send(state, handle, method, url, extra_headers, body, response_body, win)`**
+   — encodes RFC 9114 + static QPACK requests (`protocols/http3/client.omg`),
+   transmits 1-RTT STREAM frames, decodes responses (skipping 1xx and grease
+   frames, enforcing `HEAD`/204/205/304 and `Content-Length`), and retires each
+   completed stream slot via `clients/quic_native::retire_stream` so one
+   connection runs sequential streams `0, 4, 8, 12, 16, 20, ...`.
+4. **`open_0rtt(...)`** — resumes with a server-issued `ResumptionTicket`
+   (enforcing SNI match and RFC 8470 idempotent `GET`/`HEAD`/`OPTIONS` with
+   empty body), emitting HTTP/3 control + Stream 0 in genuine QUIC 0-RTT packets
+   before `ServerHello`.
+5. **`poll_ticket` / `has_ticket` / `take_ticket` / `close` / `request`** —
+   session ticket retrieval, graceful `CONNECTION_CLOSE` + socket close, and
+   single-shot convenience wrapper.
+
+## Verification
+
+- Static verification: `omega --check --verify hosted/native_http3/build.omg`
+- Live independent peer verification: `make -f tests/native_http3/Makefile check`
+  (static ELF verified against local `aioquic` HTTP/3 server over a 2-cert
+  ECDSA P-256 chain under `ulimit -s 3072`).

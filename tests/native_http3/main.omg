@@ -1,0 +1,844 @@
+// Live independent aioquic HTTP/3 verification for 100% pure-Omega `hosted/native_http3`:
+// ZERO libquiche, ZERO OpenSSL, ZERO libc, ZERO ForeignCodeExecution, ZERO FilesystemContentRead.
+// Verifies:
+//   - Single-shot GET, HEAD (200 with Content-Length & 0 body), POST (1024B multi-chunk + custom headers),
+//     PUT, DELETE (204)
+//   - Persistent single-connection 6-stream reuse (streams 0, 4, 8, 12, 16, 20 -> h3-req:1..6)
+//     proving completed-stream slot retirement past MAX_STREAMS=8 + mid-session refusals
+//   - Live 0-RTT PSK resumption (anti-replay POST refusal, wrong-SNI ticket refusal,
+//     live 0-RTT GET /conn + follow-up stream 4 GET /conn on the same resumed handle)
+//   - Live combined QUIC v2 -> Version Negotiation -> v1 + Retry + Bidirectional 1-RTT Key Update
+//   - Full security refusal suite: wrong CA pin, wrong SAN host, expired/future UTC clock,
+//     all-zero entropy, non-https URL, origin/port mismatch, response buffer limit, closed handle
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/process/process_exit.omg as proc;
+use {system}/arguments/arguments.omg as args;
+use {system}/network/network.omg as net;
+use {network_native_http3}/client.omg as h3;
+
+machine hex_nibble(
+    ch: u8
+) -> u8 {
+    transition {
+        ch >= 48u8 && ch <= 57u8 -> ch - 48u8,
+        ch >= 97u8 && ch <= 102u8 -> ch - 87u8,
+        ch >= 65u8 && ch <= 70u8 -> ch - 55u8,
+        _ -> 255u8
+    }
+}
+
+machine parse_hex65(
+    src: @[u8],
+    out: @mutable [u8; 65]
+) -> bool8 {
+    transition src.length != 130 {
+        true -> false,
+        false -> walk(src, out, 0)
+    }
+
+    machine walk(
+        s: @[u8],
+        dst: @mutable [u8; 65],
+        i: u64
+    ) -> bool8
+        requires s.length == 130 && i <= 65
+        terminates by 65 - i
+    {
+        let hi: u8 = match i < 65 {
+            true -> hex_nibble(s[i * 2]),
+            false -> 0u8
+        };
+        let lo: u8 = match i < 65 {
+            true -> hex_nibble(s[i * 2 + 1]),
+            false -> 0u8
+        };
+        let bad: bool8 = i < 65 && (hi > 15u8 || lo > 15u8);
+        match i < 65 && !bad {
+            true -> {
+                dst[i] = ((hi << 4u8) | lo) as u8;
+            },
+            false -> {}
+        };
+        transition {
+            i == 65 -> true,
+            bad -> false,
+            _ -> walk(s, dst, i + 1)
+        }
+    }
+}
+
+machine parse_u64_ascii(
+    src: @[u8]
+) -> u64 {
+    transition src.length == 0 || src.length > 18 {
+        true -> 0,
+        false -> walk(src, 0, 0)
+    }
+
+    machine walk(
+        s: @[u8],
+        i: u64,
+        acc: u64
+    ) -> u64
+        requires i <= s.length && s.length <= 18
+        terminates by s.length - i
+    {
+        let b: u8 = match i < s.length {
+            true -> s[i],
+            false -> 48u8
+        };
+        let bad: bool8 = i < s.length && (b < 48u8 || b > 57u8);
+        transition {
+            i == s.length -> acc,
+            bad -> 0,
+            _ -> walk(s, i + 1, acc *| 10 +| ((b - 48u8) as u64))
+        }
+    }
+}
+
+machine read_arg(
+    index: u64,
+    out: @mutable [u8]
+) -> u64
+    ensures result <= out.length
+{
+    let res: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, out);
+    let n: u64 = match res {
+        |args|::ArgumentRead::Ok { length } ->
+            match length <= out.length {
+                true -> length,
+                false -> 0
+            },
+        _ -> 0
+    };
+    n
+}
+
+machine make_entropy(
+    seed: u8
+) -> |h3|::Entropy {
+    mutable e: |h3|::Entropy;
+    fill8(@mutable e.local_cid, seed);
+    fill8(@mutable e.initial_dcid, seed +% 0x41u8);
+    fill32(@mutable e.client_random, seed +% 0x11u8);
+    fill32(@mutable e.ephemeral_private, seed +% 0x23u8);
+    e
+
+    machine fill8(
+        dst: @mutable [u8; 8],
+        s: u8
+    ) {
+        walk8(dst, s, 0);
+
+        machine walk8(
+            d: @mutable [u8; 8],
+            b: u8,
+            i: u64
+        )
+            requires i <= 8
+            terminates by 8 - i
+        {
+            match i < 8 {
+                true -> {
+                    d[i] = b +% (i as u8);
+                },
+                false -> {}
+            };
+            transition i == 8 {
+                true -> {},
+                false -> walk8(d, b, i + 1)
+            }
+        }
+    }
+
+    machine fill32(
+        dst: @mutable [u8; 32],
+        s: u8
+    ) {
+        walk32(dst, s, 0);
+
+        machine walk32(
+            d: @mutable [u8; 32],
+            b: u8,
+            i: u64
+        )
+            requires i <= 32
+            terminates by 32 - i
+        {
+            match i < 32 {
+                true -> {
+                    d[i] = b +% (i as u8);
+                },
+                false -> {}
+            };
+            transition i == 32 {
+                true -> {},
+                false -> walk32(d, b, i + 1)
+            }
+        }
+    }
+}
+
+machine make_policy(
+    ca_pub: @[u8; 65],
+    seed: u8,
+    utc_now: i64
+) -> |h3|::SecurityPolicy {
+    mutable trust: |h3|::TrustAnchor;
+    trust.key_kind = |h3|::KEY_KIND_P256;
+    trust.p256_key = $ca_pub;
+    |h3|::SecurityPolicy {
+        trust: trust,
+        entropy: make_entropy(seed),
+        utc_unix_seconds: utc_now
+    }
+}
+
+machine format_url(
+    scheme: @[u8],
+    host: @[u8],
+    port: u16,
+    path: @[u8],
+    dst: @mutable [u8; 160]
+) -> u64
+    requires scheme.length <= 16 && host.length <= 64 && path.length <= 64
+    ensures result <= 160
+{
+    _ = |slice|::copy_range::<u8>(scheme, @mutable dst[..], 0, 0, scheme.length);
+    let p1: u64 = scheme.length;
+    _ = |slice|::copy_range::<u8>(host, @mutable dst[..], 0, p1, host.length);
+    let p2: u64 = p1 + host.length;
+    dst[p2] = 58u8;
+    mutable dec: [u8; 6];
+    let dstart: u64 = fmt_port(@mutable dec, port as u64, 6);
+    let dlen: u64 = 6 - dstart;
+    _ = |slice|::copy_range::<u8>(@dec[dstart..6], @mutable dst[..], 0, p2 + 1, dlen);
+    let p3: u64 = p2 + 1 + dlen;
+    _ = |slice|::copy_range::<u8>(path, @mutable dst[..], 0, p3, path.length);
+    p3 + path.length
+
+    machine fmt_port(
+        d: @mutable [u8; 6],
+        v: u64,
+        pos: u64
+    ) -> u64
+        requires pos >= 1 && pos <= 6
+        ensures result < 6
+        terminates by pos
+    {
+        d[pos - 1] = (48 + v % 10) as u8;
+        transition v < 10 || pos == 1 {
+            true -> pos - 1,
+            false -> fmt_port(d, v / 10, pos - 1)
+        }
+    }
+}
+
+machine fill_payload(
+    dst: @mutable [u8; 1024]
+) {
+    walk(dst, 0);
+
+    machine walk(
+        d: @mutable [u8; 1024],
+        i: u64
+    )
+        requires i <= 1024
+        terminates by 1024 - i
+    {
+        match i < 1024 {
+            true -> {
+                d[i] = (65 + (i % 26)) as u8;
+            },
+            false -> {}
+        };
+        transition i == 1024 {
+            true -> {},
+            false -> walk(d, i + 1)
+        }
+    }
+}
+
+machine run_suite(
+    port_main: u16,
+    port_retry: u16,
+    ca_pub: @[u8; 65],
+    wrong_pub: @[u8; 65],
+    utc_now: i64
+) -> i32
+    blocks?
+{
+    let peer_main: |net|::EndpointAddress = |net|::ipv4_endpoint(127u8, 0u8, 0u8, 1u8, port_main);
+    let peer_retry: |net|::EndpointAddress = |net|::ipv4_endpoint(127u8, 0u8, 0u8, 1u8, port_retry);
+    let win1: |h3|::Window = |h3|::window(|h3|::Options { total_ms: 8000u32, quic_version: |h3|::QUIC_V1, request_key_update: false });
+    let empty: [u8; 0] = [];
+    mutable state: |h3|::SessionState;
+    mutable url_buf: [u8; 160];
+    mutable body: [u8; 2048];
+
+    // 1. Single-shot GET /hello
+    let u_hello: u64 = format_url("https://", "app.native.test", port_main, "/hello", @mutable url_buf);
+    let pol1: |h3|::SecurityPolicy = make_policy(ca_pub, 0x11u8, utc_now);
+    let r1: |h3|::Response = blocks? |h3|::request(
+        @mutable state,
+        @url_buf[0..u_hello],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol1,
+        win1,
+        @mutable body[..]
+    );
+    let ok1: bool8 = r1.outcome == |h3|::OK && r1.status == 200u16 && r1.length == 22 && |slice|::bytes_equal(@body[0..22], "hello-pure-omega-http3");
+
+    // 2. Single-shot HEAD /hello (200 with Content-Length: 22 and zero body)
+    let pol2: |h3|::SecurityPolicy = make_policy(ca_pub, 0x15u8, utc_now);
+    let r2: |h3|::Response = match ok1 {
+        true ->
+            blocks? |h3|::request(
+                @mutable state,
+                @url_buf[0..u_hello],
+                peer_main,
+                "app.native.test",
+                port_main,
+                "HEAD",
+                "",
+                @empty[..],
+                @pol2,
+                win1,
+                @mutable body[..]
+            ),
+        false -> |h3|::Response { .. }
+    };
+    let ok2: bool8 = ok1 && r2.outcome == |h3|::OK && r2.status == 200u16 && r2.length == 0;
+
+    // 3. Single-shot POST /upload with 1024-byte multi-chunk body + custom headers -> 201 "uploaded:1024:omega-token"
+    mutable upload_buf: [u8; 1024];
+    fill_payload(@mutable upload_buf);
+    let u_upload: u64 = format_url("https://", "app.native.test", port_main, "/upload", @mutable url_buf);
+    let pol3: |h3|::SecurityPolicy = make_policy(ca_pub, 0x19u8, utc_now);
+    let r3: |h3|::Response = match ok2 {
+        true ->
+            blocks? |h3|::request(
+                @mutable state,
+                @url_buf[0..u_upload],
+                peer_main,
+                "app.native.test",
+                port_main,
+                "POST",
+                "X-Client-Token: omega-token\r\nContent-Type: application/octet-stream\r\n",
+                @upload_buf[..],
+                @pol3,
+                win1,
+                @mutable body[..]
+            ),
+        false -> |h3|::Response { .. }
+    };
+    let ok3: bool8 = ok2 && r3.outcome == |h3|::OK && r3.status == 201u16 && r3.length == 25 && |slice|::bytes_equal(@body[0..25], "uploaded:1024:omega-token");
+
+    // 4. Single-shot PUT /put (16-byte body) -> 200 "put:16"
+    let u_put: u64 = format_url("https://", "app.native.test", port_main, "/put", @mutable url_buf);
+    let pol4: |h3|::SecurityPolicy = make_policy(ca_pub, 0x1du8, utc_now);
+    let r4: |h3|::Response = match ok3 {
+        true ->
+            blocks? |h3|::request(
+                @mutable state,
+                @url_buf[0..u_put],
+                peer_main,
+                "app.native.test",
+                port_main,
+                "PUT",
+                "",
+                "0123456789abcdef",
+                @pol4,
+                win1,
+                @mutable body[..]
+            ),
+        false -> |h3|::Response { .. }
+    };
+    let ok4: bool8 = ok3 && r4.outcome == |h3|::OK && r4.status == 200u16 && r4.length == 6 && |slice|::bytes_equal(@body[0..6], "put:16");
+
+    // 5. Single-shot DELETE /item -> 204 (empty body)
+    let u_del: u64 = format_url("https://", "app.native.test", port_main, "/item", @mutable url_buf);
+    let pol5: |h3|::SecurityPolicy = make_policy(ca_pub, 0x21u8, utc_now);
+    let r5: |h3|::Response = match ok4 {
+        true ->
+            blocks? |h3|::request(
+                @mutable state,
+                @url_buf[0..u_del],
+                peer_main,
+                "app.native.test",
+                port_main,
+                "DELETE",
+                "",
+                @empty[..],
+                @pol5,
+                win1,
+                @mutable body[..]
+            ),
+        false -> |h3|::Response { .. }
+    };
+    let ok5: bool8 = ok4 && r5.outcome == |h3|::OK && r5.status == 204u16 && r5.length == 0;
+
+    // 6. Persistent 6-stream reuse + mid-session refusals + 0-RTT PSK resumption
+    let p_code: i32 = match {
+        !ok1 -> 11,
+        !ok2 -> 12,
+        !ok3 -> 13,
+        !ok4 -> 14,
+        !ok5 -> 15,
+        _ -> blocks? run_persistent_and_0rtt(@mutable state, peer_main, port_main, ca_pub, utc_now, win1)
+    };
+
+    // 7. Live combined QUIC v2 -> Version Negotiation -> v1 + Retry + Bidirectional Key Update
+    let retry_code: i32 = match p_code != 0 {
+        true -> p_code,
+        false -> blocks? run_vn_retry_ku(@mutable state, peer_retry, port_retry, ca_pub, utc_now)
+    };
+
+    // 8. Live security & refusal suite
+    transition retry_code != 0 {
+        true -> retry_code,
+        false -> blocks? run_refusals(@mutable state, peer_main, port_main, ca_pub, wrong_pub, utc_now, win1)
+    }
+}
+
+machine run_persistent_and_0rtt(
+    state: @mutable |h3|::SessionState,
+    peer_main: |net|::EndpointAddress,
+    port_main: u16,
+    ca_pub: @[u8; 65],
+    utc_now: i64,
+    win: |h3|::Window
+) -> i32
+    blocks?
+{
+    mutable url_buf: [u8; 160];
+    let u_conn: u64 = format_url("https://", "app.native.test", port_main, "/conn", @mutable url_buf);
+    let pol: |h3|::SecurityPolicy = make_policy(ca_pub, 0x31u8, utc_now);
+    let opened: |h3|::Opened = blocks? |h3|::open(state, @url_buf[0..u_conn], peer_main, "app.native.test", port_main, @pol, win);
+    transition move opened {
+        |h3|::Opened { outcome, quic_error, handle } ->
+            blocks? drive_6_streams(state, outcome, handle, @url_buf[0..u_conn], peer_main, port_main, ca_pub, utc_now, win)
+    }
+
+    machine drive_6_streams(
+        st: @mutable |h3|::SessionState,
+        open_out: u8,
+        h: |h3|::DatagramHandle,
+        u_conn: @[u8],
+        peer_main: |net|::EndpointAddress,
+        port_main: u16,
+        ca_pub: @[u8; 65],
+        utc_now: i64,
+        w: |h3|::Window
+    ) -> i32
+        blocks?
+    {
+        let empty: [u8; 0] = [];
+        mutable body: [u8; 256];
+        // Streams 0, 4, 8, 12, 16, 20 on ONE single QUIC connection -> proves retire_completed_stream past MAX_STREAMS=8!
+        let r1: |h3|::Response = match open_out == |h3|::OK {
+            true -> blocks? |h3|::send(st, @h, "GET", u_conn, "", @empty[..], @mutable body[..], w),
+            false -> |h3|::Response { .. }
+        };
+        let ok1: bool8 = open_out == |h3|::OK && r1.outcome == |h3|::OK && r1.status == 200u16 && r1.stream_id == 0 && r1.length == 8 && |slice|::bytes_equal(
+            @body[0..8],
+            "h3-req:1"
+        );
+
+        // Mid-session refusals on open handle MUST refuse without breaking the connection!
+        mutable bad_url: [u8; 160];
+        let u_evil: u64 = format_url("https://", "evil.native.test", port_main, "/conn", @mutable bad_url);
+        let ref_orig: |h3|::Response = match ok1 {
+            true -> blocks? |h3|::send(st, @h, "GET", @bad_url[0..u_evil], "", @empty[..], @mutable body[..], w),
+            false -> |h3|::Response { .. }
+        };
+        let ref_hdr: |h3|::Response = match ok1 {
+            true -> blocks? |h3|::send(st, @h, "GET", u_conn, "Connection: keep-alive\r\n", @empty[..], @mutable body[..], w),
+            false -> |h3|::Response { .. }
+        };
+        let ok_ref: bool8 = ok1 && ref_orig.outcome == |h3|::REFUSED && ref_hdr.outcome == |h3|::REFUSED;
+
+        let r2: |h3|::Response = match ok_ref {
+            true -> blocks? |h3|::send(st, @h, "GET", u_conn, "", @empty[..], @mutable body[..], w),
+            false -> |h3|::Response { .. }
+        };
+        let ok2: bool8 = ok_ref && r2.outcome == |h3|::OK && r2.stream_id == 4 && r2.length == 8 && |slice|::bytes_equal(@body[0..8], "h3-req:2");
+
+        let r3: |h3|::Response = match ok2 {
+            true -> blocks? |h3|::send(st, @h, "GET", u_conn, "", @empty[..], @mutable body[..], w),
+            false -> |h3|::Response { .. }
+        };
+        let ok3: bool8 = ok2 && r3.outcome == |h3|::OK && r3.stream_id == 8 && r3.length == 8 && |slice|::bytes_equal(@body[0..8], "h3-req:3");
+
+        let r4: |h3|::Response = match ok3 {
+            true -> blocks? |h3|::send(st, @h, "GET", u_conn, "", @empty[..], @mutable body[..], w),
+            false -> |h3|::Response { .. }
+        };
+        let ok4: bool8 = ok3 && r4.outcome == |h3|::OK && r4.stream_id == 12 && r4.length == 8 && |slice|::bytes_equal(@body[0..8], "h3-req:4");
+
+        let r5: |h3|::Response = match ok4 {
+            true -> blocks? |h3|::send(st, @h, "GET", u_conn, "", @empty[..], @mutable body[..], w),
+            false -> |h3|::Response { .. }
+        };
+        let ok5: bool8 = ok4 && r5.outcome == |h3|::OK && r5.stream_id == 16 && r5.length == 8 && |slice|::bytes_equal(@body[0..8], "h3-req:5");
+
+        let r6: |h3|::Response = match ok5 {
+            true -> blocks? |h3|::send(st, @h, "GET", u_conn, "", @empty[..], @mutable body[..], w),
+            false -> |h3|::Response { .. }
+        };
+        let ok6: bool8 = ok5 && r6.outcome == |h3|::OK && r6.stream_id == 20 && r6.length == 8 && |slice|::bytes_equal(@body[0..8], "h3-req:6");
+
+        // Ensure we have a live server-issued NewSessionTicket before closing Connection 1.
+        let got_tkt: bool8 = match ok6 {
+            true -> blocks? |h3|::poll_ticket(st, @h, 500u32),
+            false -> false
+        };
+        let has_tkt: bool8 = ok6 && got_tkt && |h3|::has_ticket(st);
+        let tkt: |h3|::ResumptionTicket = |h3|::take_ticket(st);
+        blocks? |h3|::close(st, h);
+
+        transition {
+            !ok1 -> 21,
+            !ok_ref -> 22,
+            !ok2 -> 23,
+            !ok3 -> 24,
+            !ok4 -> 25,
+            !ok5 -> 26,
+            !ok6 -> 27,
+            !has_tkt -> 28,
+            _ -> blocks? drive_0rtt_resumption(st, peer_main, port_main, ca_pub, utc_now, @tkt, u_conn, w)
+        }
+    }
+
+    machine drive_0rtt_resumption(
+        st: @mutable |h3|::SessionState,
+        peer_main: |net|::EndpointAddress,
+        port_main: u16,
+        ca_pub: @[u8; 65],
+        utc_now: i64,
+        tkt: @|h3|::ResumptionTicket,
+        u_conn: @[u8],
+        w: |h3|::Window
+    ) -> i32
+        blocks?
+    {
+        mutable body: [u8; 256];
+        let pol_bad: |h3|::SecurityPolicy = make_policy(ca_pub, 0x41u8, utc_now);
+
+        // RFC 8470 anti-replay refusal: POST MUST be refused in 0-RTT!
+        let ref_post: |h3|::Opened0Rtt = blocks? |h3|::open_0rtt(
+            st,
+            u_conn,
+            peer_main,
+            "app.native.test",
+            port_main,
+            @pol_bad,
+            tkt,
+            50u32,
+            "POST",
+            "",
+            @mutable body[..],
+            w
+        );
+        let post_refused: bool8 = ref_post.response.outcome == |h3|::REFUSED;
+        blocks? |h3|::close(st, ref_post.handle);
+
+        // Wrong-SNI ticket refusal: ticket issued for app.native.test MUST be refused for other.native.test!
+        mutable wrong_u: [u8; 160];
+        let u_other: u64 = format_url("https://", "other.native.test", port_main, "/conn", @mutable wrong_u);
+        let ref_sni: |h3|::Opened0Rtt = blocks? |h3|::open_0rtt(
+            st,
+            @wrong_u[0..u_other],
+            peer_main,
+            "other.native.test",
+            port_main,
+            @pol_bad,
+            tkt,
+            50u32,
+            "GET",
+            "",
+            @mutable body[..],
+            w
+        );
+        let sni_refused: bool8 = ref_sni.response.outcome == |h3|::REFUSED;
+        blocks? |h3|::close(st, ref_sni.handle);
+
+        // Live 0-RTT Early Data GET /conn -> psk_accepted && early_data_accepted && "h3-req:1" + follow-up stream 4!
+        let pol_ok: |h3|::SecurityPolicy = make_policy(ca_pub, 0x45u8, utc_now);
+        let res0: |h3|::Opened0Rtt = match post_refused && sni_refused {
+            true -> blocks? |h3|::open_0rtt(st, u_conn, peer_main, "app.native.test", port_main, @pol_ok, tkt, 50u32, "GET", "", @mutable body[..], w),
+            false -> |h3|::Opened0Rtt {
+                    response: |h3|::Response { .. },
+                    handle: |h3|::DatagramHandle::Closed
+                }
+        };
+        let r0: |h3|::Response = res0.response;
+        let ok0: bool8 = post_refused && sni_refused && r0.outcome == |h3|::OK && r0.status == 200u16 && r0.stream_id == 0 && r0.psk_accepted
+            && r0.early_data_accepted && r0.length == 8 && |slice|::bytes_equal(@body[0..8], "h3-req:1");
+
+        let empty: [u8; 0] = [];
+        let r_next: |h3|::Response = match ok0 {
+            true -> blocks? |h3|::send(st, @res0.handle, "GET", u_conn, "", @empty[..], @mutable body[..], w),
+            false -> |h3|::Response { .. }
+        };
+        let ok_next: bool8 = ok0 && r_next.outcome == |h3|::OK && r_next.status == 200u16 && r_next.stream_id == 4 && r_next.length == 8 && |slice|::bytes_equal(
+            @body[0..8],
+            "h3-req:2"
+        );
+        blocks? |h3|::close(st, res0.handle);
+
+        transition {
+            !post_refused -> 31,
+            !sni_refused -> 32,
+            !ok0 -> 33,
+            !ok_next -> 34,
+            _ -> 0
+        }
+    }
+}
+
+machine run_vn_retry_ku(
+    state: @mutable |h3|::SessionState,
+    peer_retry: |net|::EndpointAddress,
+    port_retry: u16,
+    ca_pub: @[u8; 65],
+    utc_now: i64
+) -> i32
+    blocks?
+{
+    mutable url_buf: [u8; 160];
+    let u_hello: u64 = format_url("https://", "app.native.test", port_retry, "/hello", @mutable url_buf);
+    let pol: |h3|::SecurityPolicy = make_policy(ca_pub, 0x55u8, utc_now);
+    let win_v2_ku: |h3|::Window = |h3|::window(|h3|::Options { total_ms: 8000u32, quic_version: |h3|::QUIC_V2, request_key_update: true });
+    let empty: [u8; 0] = [];
+    mutable body: [u8; 256];
+    let r: |h3|::Response = blocks? |h3|::request(
+        state,
+        @url_buf[0..u_hello],
+        peer_retry,
+        "app.native.test",
+        port_retry,
+        "GET",
+        "",
+        @empty[..],
+        @pol,
+        win_v2_ku,
+        @mutable body[..]
+    );
+    let ok: bool8 = r.outcome == |h3|::OK && r.status == 200u16 && r.vn_received && r.retry_received && r.quic_version == |h3|::QUIC_V1 && r.key_update_count >= 2
+        && r.length == 22 && |slice|::bytes_equal(@body[0..22], "hello-pure-omega-http3");
+    transition ok {
+        true -> 0,
+        false -> 40
+    }
+}
+
+machine run_refusals(
+    state: @mutable |h3|::SessionState,
+    peer_main: |net|::EndpointAddress,
+    port_main: u16,
+    ca_pub: @[u8; 65],
+    wrong_pub: @[u8; 65],
+    utc_now: i64,
+    win: |h3|::Window
+) -> i32
+    blocks?
+{
+    let empty: [u8; 0] = [];
+    mutable url_buf: [u8; 160];
+    let u_hello: u64 = format_url("https://", "app.native.test", port_main, "/hello", @mutable url_buf);
+    mutable body: [u8; 256];
+
+    // 1. Wrong CA pin -> TLS_FAILED / QUIC_ERR_CERT_MISMATCH
+    let pol_wrong_ca: |h3|::SecurityPolicy = make_policy(wrong_pub, 0x61u8, utc_now);
+    let r_ca: |h3|::Response = blocks? |h3|::request(
+        state,
+        @url_buf[0..u_hello],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_wrong_ca,
+        win,
+        @mutable body[..]
+    );
+    let ok_ca: bool8 = r_ca.outcome == |h3|::TLS_FAILED && r_ca.quic_error == |h3|::QUIC_ERR_CERT_MISMATCH;
+
+    // 2. Wrong SAN host (other.native.test != app.native.test in leaf cert) -> TLS_FAILED / QUIC_ERR_CERT_MISMATCH
+    mutable u_san_buf: [u8; 160];
+    let u_san: u64 = format_url("https://", "other.native.test", port_main, "/hello", @mutable u_san_buf);
+    let pol_san: |h3|::SecurityPolicy = make_policy(ca_pub, 0x65u8, utc_now);
+    let r_san: |h3|::Response = blocks? |h3|::request(
+        state,
+        @u_san_buf[0..u_san],
+        peer_main,
+        "other.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_san,
+        win,
+        @mutable body[..]
+    );
+    let ok_san: bool8 = r_san.outcome == |h3|::TLS_FAILED && r_san.quic_error == |h3|::QUIC_ERR_CERT_MISMATCH;
+
+    // 3. Past UTC clock -> TLS_FAILED / QUIC_ERR_CERT_EXPIRED
+    let pol_past: |h3|::SecurityPolicy = make_policy(ca_pub, 0x69u8, 1000000i64);
+    let r_past: |h3|::Response = blocks? |h3|::request(
+        state,
+        @url_buf[0..u_hello],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_past,
+        win,
+        @mutable body[..]
+    );
+    let ok_past: bool8 = r_past.outcome == |h3|::TLS_FAILED && r_past.quic_error == |h3|::QUIC_ERR_CERT_EXPIRED;
+
+    // 4. Future UTC clock -> TLS_FAILED / QUIC_ERR_CERT_EXPIRED
+    let pol_fut: |h3|::SecurityPolicy = make_policy(ca_pub, 0x6du8, 4000000000i64);
+    let r_fut: |h3|::Response = blocks? |h3|::request(
+        state,
+        @url_buf[0..u_hello],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_fut,
+        win,
+        @mutable body[..]
+    );
+    let ok_fut: bool8 = r_fut.outcome == |h3|::TLS_FAILED && r_fut.quic_error == |h3|::QUIC_ERR_CERT_EXPIRED;
+
+    // 5. All-zero entropy -> REFUSED
+    mutable pol_zero: |h3|::SecurityPolicy = make_policy(ca_pub, 0x71u8, utc_now);
+    pol_zero.entropy = |h3|::Entropy { .. };
+    let r_zero: |h3|::Response = blocks? |h3|::request(
+        state,
+        @url_buf[0..u_hello],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_zero,
+        win,
+        @mutable body[..]
+    );
+    let ok_zero: bool8 = r_zero.outcome == |h3|::REFUSED;
+
+    // 6. Non-https scheme -> REFUSED
+    mutable u_http_buf: [u8; 160];
+    let u_http: u64 = format_url("http://", "app.native.test", port_main, "/hello", @mutable u_http_buf);
+    let pol_g: |h3|::SecurityPolicy = make_policy(ca_pub, 0x75u8, utc_now);
+    let r_http: |h3|::Response = blocks? |h3|::request(
+        state,
+        @u_http_buf[0..u_http],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_g,
+        win,
+        @mutable body[..]
+    );
+    let ok_http: bool8 = r_http.outcome == |h3|::REFUSED;
+
+    // 7. Origin grant mismatch -> REFUSED
+    let r_grant: |h3|::Response = blocks? |h3|::request(
+        state,
+        @url_buf[0..u_hello],
+        peer_main,
+        "wrong.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_g,
+        win,
+        @mutable body[..]
+    );
+    let ok_grant: bool8 = r_grant.outcome == |h3|::REFUSED;
+
+    // 8. Response buffer limit (4B buffer for 22B /hello) -> LIMIT
+    mutable tiny: [u8; 4];
+    let r_lim: |h3|::Response = blocks? |h3|::request(
+        state,
+        @url_buf[0..u_hello],
+        peer_main,
+        "app.native.test",
+        port_main,
+        "GET",
+        "",
+        @empty[..],
+        @pol_g,
+        win,
+        @mutable tiny[..]
+    );
+    let ok_lim: bool8 = r_lim.outcome == |h3|::LIMIT;
+
+    // 9. Closed DatagramHandle passed to send -> REFUSED
+    let closed_h: |h3|::DatagramHandle = |h3|::DatagramHandle::Closed;
+    let r_closed: |h3|::Response = blocks? |h3|::send(state, @closed_h, "GET", @url_buf[0..u_hello], "", @empty[..], @mutable body[..], win);
+    let ok_closed: bool8 = r_closed.outcome == |h3|::REFUSED;
+    blocks? |h3|::close(state, closed_h);
+
+    transition {
+        !ok_ca -> 51,
+        !ok_san -> 52,
+        !ok_past -> 53,
+        !ok_fut -> 54,
+        !ok_zero -> 55,
+        !ok_http -> 56,
+        !ok_grant -> 57,
+        !ok_lim -> 58,
+        !ok_closed -> 59,
+        _ -> 0
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+{
+    mutable a1: [u8; 16];
+    mutable a2: [u8; 16];
+    mutable a3: [u8; 160];
+    mutable a4: [u8; 160];
+    mutable a5: [u8; 32];
+    let n1: u64 = read_arg(1, @mutable a1[..]);
+    let n2: u64 = read_arg(2, @mutable a2[..]);
+    let n3: u64 = read_arg(3, @mutable a3[..]);
+    let n4: u64 = read_arg(4, @mutable a4[..]);
+    let n5: u64 = read_arg(5, @mutable a5[..]);
+    let p_main: u64 = parse_u64_ascii(@a1[0..n1]);
+    let p_retry: u64 = parse_u64_ascii(@a2[0..n2]);
+    let utc_u: u64 = parse_u64_ascii(@a5[0..n5]);
+    mutable ca_pub: [u8; 65];
+    mutable wrong_pub: [u8; 65];
+    let ok_ca: bool8 = parse_hex65(@a3[0..n3], @mutable ca_pub);
+    let ok_wrong: bool8 = parse_hex65(@a4[0..n4], @mutable wrong_pub);
+    let args_ok: bool8 = p_main > 0 && p_main <= 65535 && p_retry > 0 && p_retry <= 65535 && utc_u > 0 && utc_u <= 4000000000 && ok_ca && ok_wrong;
+    let code: i32 = match args_ok && utc_u <= 4000000000 {
+        true -> blocks? run_suite(p_main as u16, p_retry as u16, @ca_pub, @wrong_pub, utc_u as i64),
+        false -> 2
+    };
+    |proc|::ProcessExit::exit_process(code);
+}

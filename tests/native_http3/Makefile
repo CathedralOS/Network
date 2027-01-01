@@ -1,0 +1,47 @@
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+OMEGA ?= omega
+PYTHON ?= python3
+
+.PHONY: check
+check:
+	timeout 180 $(OMEGA) --check --verify hosted/native_http3/build.omg </dev/null
+	timeout 180 $(OMEGA) --check --verify tests/native_http3/build.omg </dev/null
+	timeout 180 $(OMEGA) build --build-dir build/native_http3 tests/native_http3/build.omg </dev/null
+	@echo "=== pure_http3 ELF dynamic libraries (must be 100% static: ZERO libquiche, ZERO OpenSSL, ZERO libc) ==="
+	@out=$$(ldd build/native_http3/pure_http3 2>&1 || true); echo "$$out"; echo "$$out" | grep -q 'not a dynamic executable'
+	@py=""; \
+	  for cand in "$(PYTHON)" /usr/bin/python3; do \
+	    if command -v "$$cand" >/dev/null 2>&1 && "$$cand" -c "import aioquic" >/dev/null 2>&1; then py="$$cand"; break; fi; \
+	  done; \
+	  if [[ -z "$$py" ]]; then echo "aioquic not installed; cannot run live native_http3 check" >&2; exit 1; fi; \
+	  umask 077; d=$$(mktemp -d "$$PWD/build/native_http3/peer.XXXXXXXX"); peers=(); \
+	  cleanup() { for pid in "$${peers[@]}"; do kill "$$pid" 2>/dev/null || :; wait "$$pid" 2>/dev/null || :; done; rm -rf "$$d"; }; \
+	  trap cleanup EXIT; \
+	  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$$d/ca.key" 2>/dev/null; \
+	  openssl req -x509 -new -key "$$d/ca.key" -days 2 -subj /CN=NativeH3Root -addext 'basicConstraints=critical,CA:TRUE' -out "$$d/ca.pem" 2>/dev/null; \
+	  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$$d/inter.key" 2>/dev/null; \
+	  openssl req -new -key "$$d/inter.key" -subj /CN=NativeH3Inter -out "$$d/inter.csr" 2>/dev/null; \
+	  printf 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign\n' >"$$d/inter.cnf"; \
+	  openssl x509 -req -in "$$d/inter.csr" -CA "$$d/ca.pem" -CAkey "$$d/ca.key" -CAcreateserial -days 2 -extfile "$$d/inter.cnf" -out "$$d/inter.pem" 2>/dev/null; \
+	  printf 'subjectAltName=DNS:app.native.test\nextendedKeyUsage=serverAuth\n' >"$$d/san.cnf"; \
+	  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$$d/leaf.key" 2>/dev/null; \
+	  openssl req -new -key "$$d/leaf.key" -subj /CN=app.native.test -out "$$d/leaf.csr" 2>/dev/null; \
+	  openssl x509 -req -in "$$d/leaf.csr" -CA "$$d/inter.pem" -CAkey "$$d/inter.key" -CAcreateserial -days 1 -extfile "$$d/san.cnf" -out "$$d/leaf.pem" 2>/dev/null; \
+	  cat "$$d/leaf.pem" "$$d/inter.pem" >"$$d/chain.pem"; \
+	  ca_hex=$$(openssl pkey -in "$$d/ca.key" -pubout -outform DER | tail -c 65 | od -An -tx1 | tr -d ' \n'); \
+	  test "$${#ca_hex}" -eq 130 && [[ "$$ca_hex" == 04* ]]; \
+	  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$$d/wrong_ca.key" 2>/dev/null; \
+	  wrong_hex=$$(openssl pkey -in "$$d/wrong_ca.key" -pubout -outform DER | tail -c 65 | od -An -tx1 | tr -d ' \n'); \
+	  test "$${#wrong_hex}" -eq 130 && test "$$ca_hex" != "$$wrong_hex"; \
+	  now_utc=$$(( $$(date -u +%s) + 10 )); \
+	  "$$py" tests/native_http3/aioquic_server.py "$$d/chain.pem" "$$d/leaf.key" "$$d/port_main" --0rtt & peers+=($$!); \
+	  "$$py" tests/native_http3/aioquic_server.py "$$d/chain.pem" "$$d/leaf.key" "$$d/port_retry" --v1-only --retry --key-update & peers+=($$!); \
+	  for pf in "$$d/port_main" "$$d/port_retry"; do \
+	    for _ in $$(seq 1 50); do [[ -s "$$pf" ]] && break; sleep 0.1; done; \
+	    test -s "$$pf"; \
+	  done; \
+	  p_main=$$(cat "$$d/port_main"); p_retry=$$(cat "$$d/port_retry"); \
+	  code=0; (ulimit -s 3072; timeout 30 build/native_http3/pure_http3 "$$p_main" "$$p_retry" "$$ca_hex" "$$wrong_hex" "$$now_utc") </dev/null || code=$$?; \
+	  if [[ $$code != 0 ]]; then echo "pure_http3 failed with code $$code" >&2; exit "$$code"; fi; \
+	  echo "pure_http3 (100% static, zero-libquiche, zero-OpenSSL, 2-cert ECDSA P-256, 6-stream persistent reuse, 0-RTT PSK, VN+Retry+KeyUpdate, full refusals) live aioquic verification passed!"
