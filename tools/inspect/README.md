@@ -180,9 +180,10 @@ combined open signature also declares write and mutation authorities.
 The conversation listing and packet flow index use OS pages. [Size the index](guides/filters.md#size-the-flow-index)
 with `--flows`. The value counter can also request OS pages for an explicit `--capacity`. Capture and analysis packages have no file or network access.
 
-## Decrypt a TLS or QUIC session
+## Decrypt a TLS, DTLS, or QUIC session
 
 Opt-in TLS 1.2/1.3 (`--follow FIRST --tls (--keylog FILE | --dsb) [--raw-a | --raw-b | --http | --http2 | --dns | --grpc | [--http | --http2] --doh | --websocket [--messages | --message N] | (--mqtt | --mqtt5) [--messages | --message N | --topic N] | [--http | --http2] (--objects | --object N | --decoded N)]`),
+DTLS 1.2/1.3 (`--decode dtls PORT --decrypt (--keylog FILE | --dsb) [--raw-a | --raw-b]`),
 QUIC v1/v2 (`--decode quic PORT --decrypt [--keylog FILE | --dsb] [--http3 [--doh] | --doq]`),
 and HTTP/3 (`--decode http3 PORT --decrypt [--keylog FILE | --dsb] [--doh | --objects | --object N | --decoded N]`)
 decryption lives behind the isolated [decryption boundary](decryption.omg).
@@ -191,16 +192,26 @@ and refuses decryption requests with exit code 15. The optional
 `inspect_decoded` build binds `libcrypto.so.3` ([crypto.omg](crypto.omg)) and
 never reads environment variables implicitly: keys come only from an explicit
 `--keylog` file or PCAPNG Decryption Secrets Blocks (`0x544c534b`) under
-`--dsb` (QUIC Initial packets decrypt directly from the Client Initial DCID
-without a keylog, Retry packets verify the RFC 9001 §5.8 / RFC 9369 §3.3.3
-Retry Integrity Tag and rotate Initial keys to the Retry SCID, 0-RTT early-data
-packets decrypt via `CLIENT_EARLY_TRAFFIC_SECRET` across AES-128-GCM,
-AES-256-GCM, and ChaCha20-Poly1305 even when coalesced before `ServerHello`,
-and Handshake/1-RTT packets support unbounded RFC 9001 §6 multi-generation Key
-Phase ratcheting (`0 -> 1 -> 0 -> 1 ...`, retaining previous-generation keys
-for reordered packets per §6.5 and never advancing the ratchet on failed AEAD
-authentication, emitting `key_generation` and `key_updates`)). With `--http3` (or `--decode http3`), decrypted
-1-RTT QUIC STREAM frames feed the pure [HTTP/3 connection observer](../../analysis/quic/http3.omg)
+`--dsb`. TLS 1.3 decryption supports multi-connection PSK session-ticket
+resumption (`ServerHello` `pre_shared_key` ext 41) and RFC 8446 §4.2.10 0-RTT
+early data (`CLIENT_EARLY_TRAFFIC_SECRET`, emitting `"epoch":"early"`,
+`"resumed"`, `"early_data"`, and `"early_bytes"`). DTLS decryption
+([dtls_decrypt.omg](views/decrypt/dtls_decrypt.omg)) covers RFC 6347 DTLS 1.2
+AEAD records (explicit-IV AES-GCM and ChaCha20-Poly1305) and RFC 9147 DTLS 1.3
+unified-header records (RFC 9147 §5.9 `"dtls13"` HKDF label prefix, §4.2.3
+sequence-number decryption via `sn` keys, 8/16-bit sequence reconstruction,
+Epochs 1–3 and post-KeyUpdate Epoch 4+ ratcheting committed only after AEAD
+authentication, and coalesced multi-record UDP datagrams). QUIC Initial packets
+decrypt directly from the Client Initial DCID without a keylog, Retry packets
+verify the RFC 9001 §5.8 / RFC 9369 §3.3.3 Retry Integrity Tag and rotate
+Initial keys to the Retry SCID, 0-RTT early-data packets decrypt via
+`CLIENT_EARLY_TRAFFIC_SECRET` across AES-128-GCM, AES-256-GCM, and
+ChaCha20-Poly1305 even when coalesced before `ServerHello`, and Handshake/1-RTT
+packets support unbounded RFC 9001 §6 multi-generation Key Phase ratcheting
+(`0 -> 1 -> 0 -> 1 ...`, retaining previous-generation keys for reordered
+packets per §6.5 and never advancing the ratchet on failed AEAD authentication,
+emitting `key_generation` and `key_updates`). With `--http3` (or `--decode http3`),
+decrypted 1-RTT QUIC STREAM frames feed the pure [HTTP/3 connection observer](../../analysis/quic/http3.omg)
 with full RFC 9204 [Dynamic QPACK](../../protocols/http3/qpack_dynamic.omg)
 (emitting `http3_settings`, `http3_qpack_encoder`, `http3_blocked`,
 automatically unblocked `http3_headers`, `http3_data`, and `http3_goaway` JSONL

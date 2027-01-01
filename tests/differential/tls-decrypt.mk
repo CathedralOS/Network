@@ -104,11 +104,75 @@ check:
 	    test "$$tshark_codes" = "200,200"; \
 	  fi; \
 	done; \
+	$(EDITCAP) --inject-secrets tls,"$$dir/tls13_multi_resume.keys" "$$dir/tls13_multi_resume.pcap" "$$dir/tls13_multi_resume.dsb.pcapng"; \
+	conn2_first=$$(cat "$$dir/tls13_multi_resume.meta"); \
+	(ulimit -s 3072; timeout 10 $(DECODED) "$$dir/tls13_multi_resume.dsb.pcapng" --follow 1 --tls --dsb) >"$$dir/res1.jsonl"; \
+	jq -es 'last | .kind=="tls_decrypted_summary" and .tls_version==772 and .resumed==false and .early_data==false and .early_bytes==0 and .status=="ok"' "$$dir/res1.jsonl"; \
+	(ulimit -s 3072; timeout 10 $(DECODED) "$$dir/tls13_multi_resume.dsb.pcapng" --follow 1 --tls --dsb --raw-a) >"$$dir/res1.a"; \
+	(ulimit -s 3072; timeout 10 $(DECODED) "$$dir/tls13_multi_resume.dsb.pcapng" --follow 1 --tls --dsb --raw-b) >"$$dir/res1.b"; \
+	grep -Fq "CONN1-FULL-HANDSHAKE" "$$dir/res1.a"; \
+	grep -Fq "SRV-REPLY-CONN1" "$$dir/res1.b"; \
+	(ulimit -s 3072; timeout 10 $(DECODED) "$$dir/tls13_multi_resume.dsb.pcapng" --follow "$$conn2_first" --tls --dsb) >"$$dir/res2.jsonl"; \
+	jq -es 'any(.[]; .kind=="tls_decrypted" and .epoch=="early") and (last | .kind=="tls_decrypted_summary" and .tls_version==772 and .resumed==true and .early_data==true and .early_bytes>0 and .status=="ok")' "$$dir/res2.jsonl"; \
+	(ulimit -s 3072; timeout 10 $(DECODED) "$$dir/tls13_multi_resume.dsb.pcapng" --follow "$$conn2_first" --tls --dsb --raw-a) >"$$dir/res2.a"; \
+	(ulimit -s 3072; timeout 10 $(DECODED) "$$dir/tls13_multi_resume.pcap" --follow "$$conn2_first" --tls --keylog "$$dir/tls13_multi_resume.keys" --raw-a) | cmp - "$$dir/res2.a"; \
+	(ulimit -s 3072; timeout 10 $(DECODED) "$$dir/tls13_multi_resume.dsb.pcapng" --follow "$$conn2_first" --tls --dsb --raw-b) >"$$dir/res2.b"; \
+	grep -Fq "GET /conn2-early HTTP/1.0" "$$dir/res2.a"; \
+	grep -Fq "CONN2-1RTT-AFTER-EARLY" "$$dir/res2.a"; \
+	grep -Fq "SRV-REPLY-CONN2-RESUMED" "$$dir/res2.b"; \
+	tshark_res_certs=$$(timeout 15 $(TSHARK) -n -r "$$dir/tls13_multi_resume.dsb.pcapng" -Y 'tls.handshake.type==11' -T fields -e tls.handshake.type | tr ',' '\n' | grep -c '^11$$'); \
+	test "$$tshark_res_certs" = "1"; \
+	tshark_res_psk=$$(timeout 15 $(TSHARK) -n -r "$$dir/tls13_multi_resume.dsb.pcapng" -Y 'tls.handshake.extension.type==41' -T fields -e tls.handshake.extension.type | tr ',' '\n' | grep -c '^41$$'); \
+	test "$$tshark_res_psk" -ge 2; \
+	tshark_res_ed=$$(timeout 15 $(TSHARK) -n -r "$$dir/tls13_multi_resume.dsb.pcapng" -Y 'tls.handshake.extension.type==42' -T fields -e tls.handshake.extension.type | tr ',' '\n' | grep -c '^42$$'); \
+	test "$$tshark_res_ed" -ge 2; \
+	for pair in \
+	    dtls12_aes128:65277:49199:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:DTLS12-AES128-HELLO:SRV-DTLS12-AES128-OK \
+	    dtls12_aes256:65277:49200:TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:DTLS12-AES256-HELLO:SRV-DTLS12-AES256-OK \
+	    dtls12_chacha:65277:52392:TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:DTLS12-CHACHA-HELLO:SRV-DTLS12-CHACHA-OK; do \
+	  IFS=: read -r name ver suite cname want_a want_b <<<"$$pair"; \
+	  $(EDITCAP) --inject-secrets tls,"$$dir/$$name.keys" "$$dir/$$name.pcap" "$$dir/$$name.dsb.pcapng"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/$$name.keys") >"$$dir/$$name.jsonl"; \
+	  jq -es "last | .kind==\"dtls_decrypted_summary\" and .connections==1 and .dtls_version==$$ver and .cipher_suite==$$suite and .cipher==\"$$cname\" and .client_records>0 and .server_records>0 and .client_bytes>0 and .server_bytes>0 and .status==\"ok\"" "$$dir/$$name.jsonl"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/$$name.keys" --raw-a) >"$$dir/$$name.a"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/$$name.keys" --raw-b) >"$$dir/$$name.b"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.dsb.pcapng" --decode dtls 4433 --decrypt --dsb --raw-a) | cmp - "$$dir/$$name.a"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.dsb.pcapng" --decode dtls 4433 --decrypt --dsb --raw-b) | cmp - "$$dir/$$name.b"; \
+	  grep -Fq "$$want_a" "$$dir/$$name.a"; \
+	  grep -Fq "$$want_b" "$$dir/$$name.b"; \
+	  if [ "$$name" != "dtls12_chacha" ]; then \
+	    tshark_dtls_app=$$(timeout 15 $(TSHARK) -n -r "$$dir/$$name.dsb.pcapng" -Y 'dtls.record.content_type==23' -T fields -e data.data | tr -d ':\n'); \
+	    python3 -c 'import sys; h=bytes.fromhex(sys.argv[1]); assert sys.argv[2].encode() in h and sys.argv[3].encode() in h, h' "$$tshark_dtls_app" "$$want_a" "$$want_b"; \
+	  else \
+	    tshark_cc=$$(timeout 15 $(TSHARK) -n -r "$$dir/$$name.dsb.pcapng" -Y 'dtls.handshake.ciphersuite==0xcca8' -T fields -e frame.number | wc -l); \
+	    test "$$tshark_cc" -ge 1; \
+	  fi; \
+	done; \
+	for pair in \
+	    dtls13_aes128:65276:4865:0x1301:TLS_AES_128_GCM_SHA256 \
+	    dtls13_chacha:65276:4867:0x1303:TLS_CHACHA20_POLY1305_SHA256; do \
+	  IFS=: read -r name ver suite suite_hex cname <<<"$$pair"; \
+	  $(EDITCAP) --inject-secrets tls,"$$dir/$$name.keys" "$$dir/$$name.pcap" "$$dir/$$name.dsb.pcapng"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.dsb.pcapng" --decode dtls 4433 --decrypt --dsb) >"$$dir/$$name.jsonl"; \
+	  jq -es "any(.[]; .kind==\"dtls_decrypted\" and .epoch==1 and .content_type==23) and any(.[]; .kind==\"dtls_decrypted\" and .epoch==2 and .content_type==22) and any(.[]; .kind==\"dtls_decrypted\" and .epoch==3 and .content_type==23) and any(.[]; .kind==\"dtls_decrypted\" and .epoch==4 and .content_type==23) and (last | .kind==\"dtls_decrypted_summary\" and .connections==1 and .dtls_version==$$ver and .cipher_suite==$$suite and .cipher==\"$$cname\" and .early_records==1 and .resumed==true and .status==\"ok\")" "$$dir/$$name.jsonl"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.dsb.pcapng" --decode dtls 4433 --decrypt --dsb --raw-a) >"$$dir/$$name.a"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/$$name.keys" --raw-a) | cmp - "$$dir/$$name.a"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.dsb.pcapng" --decode dtls 4433 --decrypt --dsb --raw-b) >"$$dir/$$name.b"; \
+	  (ulimit -s 3072; timeout 10 $(DECODED) "$$dir/$$name.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/$$name.keys" --raw-b) | cmp - "$$dir/$$name.b"; \
+	  grep -Fq "DTLS13-EARLY-0RTT" "$$dir/$$name.a"; \
+	  grep -Fq "DTLS13-CLIENT-APP-GEN0" "$$dir/$$name.a"; \
+	  grep -Fq "DTLS13-CLIENT-APP-EPOCH4" "$$dir/$$name.a"; \
+	  grep -Fq "DTLS13-SERVER-APP-GEN0" "$$dir/$$name.b"; \
+	  tshark_dtls13_sh=$$(timeout 15 $(TSHARK) -n -r "$$dir/$$name.dsb.pcapng" -Y "dtls.handshake.type==2 and dtls.handshake.ciphersuite==$$suite_hex and dtls.handshake.extension.type==43 and dtls.handshake.extension.type==41" -T fields -e frame.number); \
+	  test "$$tshark_dtls13_sh" = "2"; \
+	done; \
 	reject() { local want="$$1"; shift; local status=0; "$$@" >"$$dir/out" 2>"$$dir/err" || status=$$?; test "$$status" = "$$want"; test ! -s "$$dir/out"; }; \
 	reject 15 timeout 10 $(INSPECT) "$$dir/nginx_h1_tls13.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls13.keys"; \
 	reject 15 timeout 10 $(INSPECT) "$$dir/nginx_h1_tls13.dsb.pcapng" --follow 1 --tls --dsb; \
 	reject 15 timeout 10 $(INSPECT) "$$dir/nginx_h1_tls13_obj.dsb.pcapng" --follow 1 --tls --dsb --objects; \
 	reject 15 timeout 10 $(INSPECT) "$$dir/nginx_h1_tls13_obj.dsb.pcapng" --follow 1 --tls --dsb --decoded 2; \
+	reject 15 timeout 10 $(INSPECT) "$$dir/dtls12_aes128.dsb.pcapng" --decode dtls 4433 --decrypt --dsb; \
+	reject 15 timeout 10 $(INSPECT) "$$dir/dtls13_aes128.dsb.pcapng" --decode dtls 4433 --decrypt --dsb; \
 	reject 11 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13_obj.dsb.pcapng" --follow 1 --tls --dsb --object 99; \
 	reject 11 timeout 10 $(DECODED) "$$dir/nginx_h2_tls13_obj.dsb.pcapng" --follow 1 --tls --dsb --decoded 99; \
 	reject 11 timeout 20 $(DECODED) "$$dir/nginx_h1_tls13_large.dsb.pcapng" --follow 1 --tls --dsb --object 99; \
@@ -123,11 +187,20 @@ check:
 	reject 19 timeout 20 $(DECODED) "$$dir/tampered_tls13_large.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls13_large.keys" --objects; \
 	reject 19 timeout 20 $(DECODED) "$$dir/tampered_tls13_large.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls13_large.keys" --object 1; \
 	reject 19 timeout 20 $(DECODED) "$$dir/tampered_tls13_large.pcap" --follow 1 --tls --keylog "$$dir/nginx_h1_tls13_large.keys" --decoded 2; \
+	reject 19 timeout 10 $(DECODED) "$$dir/tampered_tls13_resume.pcap" --follow "$$conn2_first" --tls --keylog "$$dir/tls13_multi_resume.keys" --raw-a; \
+	reject 19 timeout 10 $(DECODED) "$$dir/tampered_dtls12.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/dtls12_aes128.keys" --raw-b; \
+	reject 19 timeout 10 $(DECODED) "$$dir/tampered_dtls13.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/dtls13_aes128.keys" --raw-a; \
+	reject 19 timeout 10 $(DECODED) "$$dir/dtls12_aes128.pcap" --decode dtls 4433 --decrypt --dsb --raw-a; \
+	reject 19 timeout 10 $(DECODED) "$$dir/dtls13_aes128.pcap" --decode dtls 4433 --decrypt --dsb --raw-a; \
+	reject 8 timeout 10 $(DECODED) "$$dir/dtls12_aes128.dsb.pcapng" --decode dtls 9999 --decrypt --dsb; \
 	reject 3 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13.pcap" --follow 1 --tls --keylog "$$dir/missing.keys"; \
+	reject 3 timeout 10 $(DECODED) "$$dir/dtls12_aes128.pcap" --decode dtls 4433 --decrypt --keylog "$$dir/missing.keys"; \
 	reject 2 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13.pcap" --follow 1 --tls --keylog; \
 	reject 2 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13.pcap" --follow 1 --tls --dsb --unknown; \
 	reject 2 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13.pcap" --follow 1 --tls --dsb --http extra; \
 	reject 2 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13_obj.dsb.pcapng" --follow 1 --tls --dsb --object 0; \
 	reject 2 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13_obj.dsb.pcapng" --follow 1 --tls --dsb --decoded 0; \
 	reject 2 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13_obj.dsb.pcapng" --follow 1 --tls --dsb --mqtt --objects; \
-	reject 2 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13_obj.dsb.pcapng" --follow 1 --tls --dsb --objects extra
+	reject 2 timeout 10 $(DECODED) "$$dir/nginx_h1_tls13_obj.dsb.pcapng" --follow 1 --tls --dsb --objects extra; \
+	reject 2 timeout 10 $(DECODED) "$$dir/dtls12_aes128.dsb.pcapng" --decode dtls 4433 --decrypt --dsb --unknown; \
+	reject 2 timeout 10 $(DECODED) "$$dir/dtls12_aes128.dsb.pcapng" --decode dtls 4433 --decrypt --dsb --raw-a extra
