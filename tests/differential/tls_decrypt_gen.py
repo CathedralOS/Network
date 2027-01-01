@@ -235,6 +235,9 @@ def run_nginx_cases(out_dir, cert, key):
     os.makedirs(root, exist_ok=True)
     with open(os.path.join(root, "hello.txt"), "wb") as f:
         f.write(b"decrypted-from-nginx-tls\n")
+    compressed_body = (b"omega-tls-decrypted-gzip-object-verification-payload-" * 12) + b"\n"
+    with open(os.path.join(root, "compressed.txt"), "wb") as f:
+        f.write(compressed_body)
     with open(conf, "w") as f:
         f.write(
             f"""pid {out_dir}/nginx.pid;
@@ -242,6 +245,8 @@ error_log {out_dir}/nginx-err.log;
 events {{ worker_connections 32; }}
 http {{
     access_log off;
+    types {{ text/plain txt; }}
+    default_type text/plain;
     client_body_temp_path {out_dir}/tmp_body;
     proxy_temp_path {out_dir}/tmp_proxy;
     fastcgi_temp_path {out_dir}/tmp_fastcgi;
@@ -253,6 +258,13 @@ http {{
         ssl_certificate_key {key};
         ssl_protocols TLSv1.2 TLSv1.3;
         location /hello.txt {{
+            gzip off;
+            root {root};
+        }}
+        location /compressed.txt {{
+            gzip on;
+            gzip_min_length 1;
+            gzip_types text/plain;
             root {root};
         }}
     }}
@@ -279,17 +291,33 @@ http {{
         if not ready:
             raise RuntimeError("nginx did not listen in time")
 
-        for name, extra_curl in [
-            ("nginx_h1_tls13", ["--http1.1", "--tlsv1.3", "--tls-max", "1.3"]),
-            ("nginx_h2_tls13", ["--http2", "--tlsv1.3", "--tls-max", "1.3"]),
-            ("nginx_h1_tls12", ["--http1.1", "--tlsv1.2", "--tls-max", "1.2"]),
+        for name, extra_curl, paths in [
+            ("nginx_h1_tls13", ["--http1.1", "--tlsv1.3", "--tls-max", "1.3"], ["/hello.txt"]),
+            ("nginx_h2_tls13", ["--http2", "--tlsv1.3", "--tls-max", "1.3"], ["/hello.txt"]),
+            ("nginx_h1_tls12", ["--http1.1", "--tlsv1.2", "--tls-max", "1.2"], ["/hello.txt"]),
+            (
+                "nginx_h1_tls13_obj",
+                ["--http1.1", "--tlsv1.3", "--tls-max", "1.3", "-H", "Accept-Encoding: gzip"],
+                ["/hello.txt", "/compressed.txt"],
+            ),
+            (
+                "nginx_h1_tls12_obj",
+                ["--http1.1", "--tlsv1.2", "--tls-max", "1.2", "-H", "Accept-Encoding: gzip"],
+                ["/hello.txt", "/compressed.txt"],
+            ),
+            (
+                "nginx_h2_tls13_obj",
+                ["--http2", "--tlsv1.3", "--tls-max", "1.3", "-H", "Accept-Encoding: gzip"],
+                ["/hello.txt", "/compressed.txt"],
+            ),
         ]:
             keylog = os.path.join(out_dir, f"{name}.keys")
             pcap = os.path.join(out_dir, f"{name}.pcap")
 
-            def run_curl(proxy_port, kl=keylog, args=extra_curl):
+            def run_curl(proxy_port, kl=keylog, args=extra_curl, url_paths=paths):
                 env = os.environ.copy()
                 env["SSLKEYLOGFILE"] = kl
+                urls = [f"https://127.0.0.1:{proxy_port}{p}" for p in url_paths]
                 subprocess.run(
                     [
                         "curl",
@@ -300,7 +328,7 @@ http {{
                         "*",
                     ]
                     + args
-                    + [f"https://127.0.0.1:{proxy_port}/hello.txt"],
+                    + urls,
                     env=env,
                     stdout=subprocess.DEVNULL,
                     check=True,

@@ -182,7 +182,7 @@ with `--flows`. The value counter can also request OS pages for an explicit `--c
 
 ## Decrypt a TLS or QUIC session
 
-Opt-in TLS 1.2/1.3 (`--follow FIRST --tls (--keylog FILE | --dsb) [--raw-a | --raw-b | --http | --http2 | --mqtt | --mqtt5 | --dns]`),
+Opt-in TLS 1.2/1.3 (`--follow FIRST --tls (--keylog FILE | --dsb) [--raw-a | --raw-b | --http | --http2 | --mqtt | --mqtt5 | --dns | [--http | --http2] (--objects | --object N | --decoded N)]`),
 QUIC v1/v2 (`--decode quic PORT --decrypt [--keylog FILE | --dsb] [--http3]`),
 and HTTP/3 (`--decode http3 PORT --decrypt [--keylog FILE | --dsb] [--objects | --object N | --decoded N]`)
 decryption lives behind the isolated [decryption boundary](decryption.omg).
