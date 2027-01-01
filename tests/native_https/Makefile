@@ -35,11 +35,26 @@ check:
 	  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out wrong_ca.key 2>/dev/null; \
 	  wrong_hex=$$(openssl pkey -in wrong_ca.key -pubout -outform DER | tail -c 65 | od -An -tx1 | tr -d ' \n'); \
 	  test "$${#wrong_hex}" -eq 130 && test "$$ca_hex" != "$$wrong_hex"; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa_ca.key 2>/dev/null; \
+	  openssl req -x509 -new -key rsa_ca.key -sha256 -days 2 -subj /CN=NativeRsaRoot -addext 'basicConstraints=critical,CA:TRUE' -out rsa_ca.pem 2>/dev/null; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa_inter.key 2>/dev/null; \
+	  openssl req -new -key rsa_inter.key -subj /CN=NativeRsaInter -out rsa_inter.csr 2>/dev/null; \
+	  openssl x509 -req -in rsa_inter.csr -CA rsa_ca.pem -CAkey rsa_ca.key -CAcreateserial -sha256 -days 2 -extfile inter.cnf -out rsa_inter.pem 2>/dev/null; \
+	  printf 'subjectAltName=DNS:app.native.test\nextendedKeyUsage=serverAuth\n' >rsa_san; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa.key 2>/dev/null; \
+	  openssl req -new -key rsa.key -subj /CN=native.test -out rsa.csr 2>/dev/null; \
+	  openssl x509 -req -in rsa.csr -CA rsa_inter.pem -CAkey rsa_inter.key -CAcreateserial -sha256 -days 1 -extfile rsa_san -out rsa.leaf.pem 2>/dev/null; \
+	  cat rsa.leaf.pem rsa_inter.pem >rsa.pem; \
+	  rsa_ca_hex=$$(openssl rsa -in rsa_ca.key -modulus -noout | sed 's/^Modulus=//' | tr 'A-F' 'a-f'); \
+	  test "$${#rsa_ca_hex}" -eq 512; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa_wrong.key 2>/dev/null; \
+	  rsa_wrong_hex=$$(openssl rsa -in rsa_wrong.key -modulus -noout | sed 's/^Modulus=//' | tr 'A-F' 'a-f'); \
+	  test "$${#rsa_wrong_hex}" -eq 512 && test "$$rsa_ca_hex" != "$$rsa_wrong_hex"; \
 	  now_utc=$$(( $$(date -u +%s) + 10 )); \
 	  $(NGINX_BIN) -p "$$PWD/" -c peer.conf -e stderr & peers+=($$!); \
 	  sleep 0.4; kill -0 "$${peers[0]}"; \
 	  code=0; timeout 30 ../native_https "$$PWD/ca.pem" </dev/null || code=$$?; \
 	  if [[ $$code != 0 ]]; then echo "native_https failed with code $$code"; cat observed.log; exit "$$code"; fi; \
-	  pcode=0; (ulimit -s 3072; timeout 30 ../pure/pure_https "$$ca_hex" "$$wrong_hex" "$$now_utc") </dev/null || pcode=$$?; \
+	  pcode=0; (ulimit -s 3072; timeout 30 ../pure/pure_https "$$ca_hex" "$$wrong_hex" "$$now_utc" "$$rsa_ca_hex" "$$rsa_wrong_hex") </dev/null || pcode=$$?; \
 	  if [[ $$pcode != 0 ]]; then echo "pure_https failed with code $$pcode"; cat observed.log; exit "$$pcode"; fi; \
-	  echo "native_https (zero-libsoup) + pure_https (100% static, zero-OpenSSL, 2-cert ECDSA P-256, all 3 TLS 1.3 suites, HTTP/1.1 + HTTP/2) live nginx verification passed!"
+	  echo "native_https (zero-libsoup) + pure_https (100% static, zero-OpenSSL, 2-cert ECDSA P-256 & RSA-2048, all 3 TLS 1.3 suites, HTTP/1.1 + HTTP/2) live nginx verification passed!"

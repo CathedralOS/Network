@@ -40,7 +40,31 @@ check:
 	  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out p256_wrong_ca.key 2>/dev/null; \
 	  p256_wrong_hex=$$(openssl pkey -in p256_wrong_ca.key -pubout -outform DER | tail -c 65 | od -An -tx1 | tr -d ' \n'); \
 	  test "$${#p256_wrong_hex}" -eq 130 && test "$$p256_ca_hex" != "$$p256_wrong_hex"; \
-	  printf 'daemon off;\nmaster_process off;\npid nginx.pid;\nerror_log nginx-err.log;\nevents {}\nhttp {\n  client_body_temp_path body;\n  proxy_temp_path proxy;\n  fastcgi_temp_path fastcgi;\n  uwsgi_temp_path uwsgi;\n  scgi_temp_path scgi;\n  access_log nginx-access.log;\n  server {\n    listen 127.0.0.1:30777 ssl;\n    ssl_protocols TLSv1.3;\n    ssl_ecdh_curve X25519:prime256v1;\n    ssl_certificate p256_chain.pem;\n    ssl_certificate_key p256_srv.key;\n    location = /hello { return 200 "pure-omega-p256-nginx-ok"; }\n  }\n}\n' >nginx.conf; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa2_ca.key 2>/dev/null; \
+	  openssl req -x509 -new -key rsa2_ca.key -sha256 -days 2 -subj /CN=cathedral-rsa2-root -addext 'basicConstraints=critical,CA:TRUE' -out rsa2_ca.pem 2>/dev/null; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa2_inter.key 2>/dev/null; \
+	  openssl req -new -key rsa2_inter.key -subj /CN=cathedral-rsa2-inter -out rsa2_inter.csr 2>/dev/null; \
+	  openssl x509 -req -in rsa2_inter.csr -CA rsa2_ca.pem -CAkey rsa2_ca.key -CAcreateserial -sha256 -days 2 -extfile inter.cnf -out rsa2_inter.pem 2>/dev/null; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa2_srv.key 2>/dev/null; \
+	  openssl req -new -key rsa2_srv.key -subj /CN=tls13.fixture.test -out rsa2_srv.csr 2>/dev/null; \
+	  openssl x509 -req -in rsa2_srv.csr -CA rsa2_inter.pem -CAkey rsa2_inter.key -CAcreateserial -sha256 -days 1 -extfile ext.cnf -out rsa2_srv.pem 2>/dev/null; \
+	  cat rsa2_srv.pem rsa2_inter.pem >rsa2_chain.pem; \
+	  rsa2_ca_hex=$$(openssl rsa -in rsa2_ca.key -modulus -noout | sed 's/^Modulus=//' | tr 'A-F' 'a-f'); \
+	  test "$${#rsa2_ca_hex}" -eq 512; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa2_wrong.key 2>/dev/null; \
+	  rsa2_wrong_hex=$$(openssl rsa -in rsa2_wrong.key -modulus -noout | sed 's/^Modulus=//' | tr 'A-F' 'a-f'); \
+	  test "$${#rsa2_wrong_hex}" -eq 512 && test "$$rsa2_ca_hex" != "$$rsa2_wrong_hex"; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out rsa4_ca.key 2>/dev/null; \
+	  openssl req -x509 -new -key rsa4_ca.key -sha384 -days 2 -subj /CN=cathedral-rsa4-root -addext 'basicConstraints=critical,CA:TRUE' -out rsa4_ca.pem 2>/dev/null; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out rsa4_inter.key 2>/dev/null; \
+	  openssl req -new -key rsa4_inter.key -subj /CN=cathedral-rsa4-inter -out rsa4_inter.csr 2>/dev/null; \
+	  openssl x509 -req -in rsa4_inter.csr -CA rsa4_ca.pem -CAkey rsa4_ca.key -CAcreateserial -sha384 -days 2 -extfile inter.cnf -out rsa4_inter.pem 2>/dev/null; \
+	  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out rsa4_srv.key 2>/dev/null; \
+	  openssl req -new -key rsa4_srv.key -subj /CN=tls13.fixture.test -out rsa4_srv.csr 2>/dev/null; \
+	  openssl x509 -req -in rsa4_srv.csr -CA rsa4_inter.pem -CAkey rsa4_inter.key -CAcreateserial -sha384 -days 1 -extfile ext.cnf -out rsa4_srv.pem 2>/dev/null; \
+	  rsa4_ca_hex=$$(openssl rsa -in rsa4_ca.key -modulus -noout | sed 's/^Modulus=//' | tr 'A-F' 'a-f'); \
+	  test "$${#rsa4_ca_hex}" -eq 1024; \
+	  printf 'daemon off;\nmaster_process off;\npid nginx.pid;\nerror_log nginx-err.log;\nevents {}\nhttp {\n  client_body_temp_path body;\n  proxy_temp_path proxy;\n  fastcgi_temp_path fastcgi;\n  uwsgi_temp_path uwsgi;\n  scgi_temp_path scgi;\n  access_log nginx-access.log;\n  server {\n    listen 127.0.0.1:30777 ssl;\n    ssl_protocols TLSv1.3;\n    ssl_ecdh_curve X25519:prime256v1;\n    ssl_certificate p256_chain.pem;\n    ssl_certificate_key p256_srv.key;\n    location = /hello { return 200 "pure-omega-p256-nginx-ok"; }\n  }\n  server {\n    listen 127.0.0.1:30780 ssl;\n    ssl_protocols TLSv1.3;\n    ssl_ecdh_curve X25519:prime256v1;\n    ssl_certificate rsa2_chain.pem;\n    ssl_certificate_key rsa2_srv.key;\n    location = /hello { return 200 "pure-omega-p256-nginx-ok"; }\n  }\n}\n' >nginx.conf; \
 	  now_utc=$$(( $$(date -u +%s) + 10 )); \
 	  past_utc=$$(( now_utc - 86400 )); \
 	  expired_utc=$$(( now_utc + 172800 )); \
@@ -51,6 +75,8 @@ check:
 	  openssl s_server -quiet -tls1_3 -alpn http/1.1 -www -accept 127.0.0.1:30774 -cert p256_srv.pem -cert_chain p256_inter.pem -key p256_srv.key >p256.log 2>&1 & peers+=($$!); \
 	  openssl s_server -quiet -tls1_3 -groups P-256 -alpn http/1.1 -www -accept 127.0.0.1:30775 -cert p256_srv.pem -cert_chain p256_inter.pem -key p256_srv.key >p256g.log 2>&1 & peers+=($$!); \
 	  openssl s_server -quiet -tls1_3 -groups P-256 -ciphersuites TLS_AES_256_GCM_SHA384 -alpn http/1.1 -www -accept 127.0.0.1:30776 -cert p256_srv.pem -cert_chain p256_inter.pem -key p256_srv.key >p256a256.log 2>&1 & peers+=($$!); \
+	  openssl s_server -quiet -tls1_3 -sigalgs rsa_pss_rsae_sha256 -alpn http/1.1 -www -accept 127.0.0.1:30778 -cert rsa2_srv.pem -cert_chain rsa2_inter.pem -key rsa2_srv.key >rsa2.log 2>&1 & peers+=($$!); \
+	  openssl s_server -quiet -tls1_3 -ciphersuites TLS_AES_256_GCM_SHA384 -sigalgs rsa_pss_rsae_sha384 -alpn http/1.1 -www -accept 127.0.0.1:30779 -cert rsa4_srv.pem -cert_chain rsa4_inter.pem -key rsa4_srv.key >rsa4.log 2>&1 & peers+=($$!); \
 	  $(NGINX_BIN) -p "$$PWD/" -c nginx.conf -e stderr & peers+=($$!); \
 	  sleep 0.5; for pid in "$${peers[@]}"; do kill -0 "$$pid"; done; \
 	  code=0; timeout 20 ../native_tls13 "$$ca_hex" "$$now_utc" 30770 </dev/null || code=$$?; \
@@ -99,4 +125,14 @@ check:
 	  if [[ $$ngx_x != 0 ]]; then echo "expected live nginx HTTPS (X25519 + ECDSA P-256 2-cert chain) 0, got $$ngx_x"; cat nginx-err.log nginx-access.log; exit 1; fi; \
 	  ngx_p=0; timeout 20 ../native_tls13 "$$p256_ca_hex" "$$now_utc" 30777 nginx-p256 </dev/null || ngx_p=$$?; \
 	  if [[ $$ngx_p != 0 ]]; then echo "expected live nginx HTTPS (secp256r1 + ECDSA P-256 2-cert chain) 0, got $$ngx_p"; cat nginx-err.log nginx-access.log; exit 1; fi; \
-	  echo "PURE-OMEGA TLS 1.3 LIVE INTEROP WITH OPENSSL 3 + NGINX (ALL 3 SUITES 0x1301/0x1302/0x1303 + X25519/SECP256R1/X25519MLKEM768 + ED25519 & ECDSA P-256 2-CERT CHAIN + ZERO OPENSSL LINKED) PASSED!"
+	  rsa2_ok=0; timeout 20 ../native_tls13 "$$rsa2_ca_hex" "$$now_utc" 30778 </dev/null || rsa2_ok=$$?; \
+	  if [[ $$rsa2_ok != 0 ]]; then echo "expected live RSA-2048 2-cert chain (0x0804 PSS-SHA256) 0, got $$rsa2_ok"; cat rsa2.log; exit 1; fi; \
+	  rsa2_bad=0; timeout 20 ../native_tls13 "$$rsa2_wrong_hex" "$$now_utc" 30778 </dev/null || rsa2_bad=$$?; \
+	  if [[ $$rsa2_bad != 55 ]]; then echo "expected untrusted RSA-2048 CA refusal 55 (ERR_CERT_MISMATCH), got $$rsa2_bad"; cat rsa2.log; exit 1; fi; \
+	  rsa2_exp=0; timeout 20 ../native_tls13 "$$rsa2_ca_hex" "$$expired_utc" 30778 </dev/null || rsa2_exp=$$?; \
+	  if [[ $$rsa2_exp != 59 ]]; then echo "expected expired RSA-2048 cert refusal 59 (ERR_CERT_EXPIRED), got $$rsa2_exp"; cat rsa2.log; exit 1; fi; \
+	  rsa4_ok=0; timeout 20 ../native_tls13 "$$rsa4_ca_hex" "$$now_utc" 30779 aes256 </dev/null || rsa4_ok=$$?; \
+	  if [[ $$rsa4_ok != 0 ]]; then echo "expected live RSA-4096 2-cert chain + AES-256-GCM-SHA384 (0x0805 PSS-SHA384) 0, got $$rsa4_ok"; cat rsa4.log; exit 1; fi; \
+	  ngx_r=0; timeout 20 ../native_tls13 "$$rsa2_ca_hex" "$$now_utc" 30780 nginx </dev/null || ngx_r=$$?; \
+	  if [[ $$ngx_r != 0 ]]; then echo "expected live nginx HTTPS (RSA-2048 2-cert chain) 0, got $$ngx_r"; cat nginx-err.log nginx-access.log; exit 1; fi; \
+	  echo "PURE-OMEGA TLS 1.3 LIVE INTEROP WITH OPENSSL 3 + NGINX (ALL 3 SUITES + X25519/SECP256R1/X25519MLKEM768 + ED25519, ECDSA P-256, RSA-2048 & RSA-4096 2-CERT CHAINS + ZERO OPENSSL LINKED) PASSED!"
