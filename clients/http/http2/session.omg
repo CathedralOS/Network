@@ -1,4 +1,6 @@
-// One HTTPS GET on an already authenticated HTTP/2 connection.
+// One HTTPS request (GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS with optional
+// flow-controlled DATA upload) on an already authenticated HTTP/2 connection.
+use {omega}/language/core/collections/slice.omg;
 use {network_http2}/frame.omg;
 use {network_http2}/envelope.omg;
 use {network_http2}/write.omg;
@@ -32,13 +34,175 @@ public machine begin(
     session.started = true;
     session.stopped = !allowed;
     session.response.limit = limit;
+    session.response.head_request = false;
     session.peer.initial = 65535;
     session.peer.connection = 65535;
     session.peer.headers = 4294967295;
     session.peer.concurrent = 4294967295;
+    session.peer.body_done = true;
     transition allowed {
         true -> 39,
         false -> 0
+    }
+}
+
+// Start a full-method HTTP/2 request (GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS)
+// with optional caller headers and optional flow-controlled DATA upload.
+public machine begin_request(
+    session: @mutable Session,
+    target: @|url|::Target,
+    method: @[u8],
+    extra_headers: @[u8],
+    has_body: bool8,
+    content_length: u64,
+    limit: u64,
+    output: @mutable [u8]
+) -> u64
+    ensures result == 0 || result == 39
+    ensures result == 0
+        || (session.started && !session.stopped && session.peer.connection == 65535 && session.peer.initial == 65535 && session.peer.stream_sent == 0)
+    reaches none
+{
+    let allowed: bool8 = !session.started && !session.stopped && limit <= 16777216 && |request|::prepare_request(
+        @mutable session.request,
+        target,
+        method,
+        extra_headers,
+        has_body,
+        content_length,
+        1
+    ) && |write|::preface(output);
+    session.started = true;
+    session.stopped = !allowed;
+    session.response.limit = limit;
+    session.response.head_request = session.request.head_request;
+    session.peer.initial = 65535;
+    session.peer.connection = 65535;
+    session.peer.extra = 0;
+    session.peer.stream_sent = 0;
+    session.peer.headers = 4294967295;
+    session.peer.concurrent = 4294967295;
+    session.peer.body_done = !has_body;
+    transition allowed {
+        true -> 39,
+        false -> 0
+    }
+}
+
+// Effective outgoing stream-1 send window (bounded by both connection and stream windows).
+public machine send_window(
+    session: @Session
+) -> u64
+    ensures result <= session.peer.connection
+    ensures result <= (session.peer.initial +| session.peer.extra) -| session.peer.stream_sent
+    reaches none
+{
+    let stream_budget: u64 = (session.peer.initial +| session.peer.extra) -| session.peer.stream_sent;
+    let conn_budget: u64 = session.peer.connection;
+    transition conn_budget < stream_budget {
+        true -> conn_budget,
+        false -> stream_budget
+    }
+}
+
+// Emit one flow-controlled HTTP/2 DATA frame for stream 1 into `output`.
+// Returns 0 when blocked on flow control, before HEADERS submission, or after END_STREAM;
+// otherwise returns `9 + payload_len` and deducts exact payload credit from both windows.
+public machine write_data(
+    session: @mutable Session,
+    chunk: @[u8],
+    end_stream: bool8,
+    output: @mutable [u8]
+) -> u64
+    requires output.length >= 9
+    ensures result <= output.length
+    ensures result == 0 || result >= 9
+    ensures result == 0 || (embed(result) <= embed(chunk.length) + 9 && result <= 16393)
+    ensures result == 0 || (session.started && !session.stopped && session.peer.submitted && session.request.has_body)
+    ensures result == 0 || (embed(session.peer.connection) + embed(result) == embed(old(session.peer.connection)) + 9)
+    ensures result == 0 || (embed(session.peer.stream_sent) + 9 == embed(old(session.peer.stream_sent)) + embed(result))
+    ensures result != 0 || (session.peer.connection == old(session.peer.connection) && session.peer.stream_sent == old(session.peer.stream_sent))
+    reaches none
+{
+    let active: bool8 = session.started && !session.stopped && session.peer.submitted && session.request.has_body && !session.peer.body_done;
+    let avail_win: u64 = send_window(@$session);
+    let room: u64 = output.length - 9;
+    let cap_frame: u64 = match room < 16384 {
+        true -> room,
+        false -> 16384
+    };
+    let cap_win: u64 = match avail_win < cap_frame {
+        true -> avail_win,
+        false -> cap_frame
+    };
+    let payload: u64 = match chunk.length < cap_win {
+        true -> chunk.length,
+        false -> cap_win
+    };
+    let can_empty_end: bool8 = active && chunk.length == 0 && end_stream;
+    let can_send: bool8 = active && payload > 0 && session.peer.stream_sent <= 0xffffffffffffffffu64 - payload;
+    let send_now: bool8 = can_empty_end || can_send;
+    let send_len: u64 = match can_send {
+        true -> payload,
+        false -> 0
+    };
+    transition send_now {
+        false -> 0,
+        true -> emit_data_frame(session, chunk, send_len, end_stream && send_len == chunk.length, output)
+    }
+
+    machine emit_data_frame(
+        s: @mutable Session,
+        src: @[u8],
+        plen: u64,
+        mark_end: bool8,
+        dst: @mutable [u8]
+    ) -> u64
+        requires dst.length >= 9 && plen <= dst.length - 9 && plen <= src.length && plen <= 16384
+        requires s.started && !s.stopped && s.peer.submitted && s.request.has_body && !s.peer.body_done
+        requires plen <= s.peer.connection && s.peer.stream_sent <= 0xffffffffffffffffu64 - plen
+        ensures result == 0 || result == 9 + plen
+        ensures result <= dst.length
+        ensures s.started && !s.stopped && s.peer.submitted && s.request.has_body
+        ensures result == 0 || s.peer.connection == old(s.peer.connection) - plen
+        ensures result == 0 || s.peer.stream_sent == old(s.peer.stream_sent) + plen
+        ensures result != 0 || (s.peer.connection == old(s.peer.connection) && s.peer.stream_sent == old(s.peer.stream_sent))
+        reaches none
+    {
+        let flags: u8 = match mark_end {
+            true -> 1u8,
+            false -> 0u8
+        };
+        let hdr_ok: bool8 = |write|::header(dst, |frame|::DATA, flags, 1, plen);
+        let copy_ok: bool8 = hdr_ok && (plen == 0 || |slice|::copy_bytes_range(src, dst, 0, 9, plen));
+        transition copy_ok {
+            false -> 0,
+            true -> commit_data(s, plen, mark_end)
+        }
+    }
+
+    machine commit_data(
+        s: @mutable Session,
+        plen: u64,
+        mark_end: bool8
+    ) -> u64
+        requires plen <= 16384 && plen <= s.peer.connection && s.peer.stream_sent <= 0xffffffffffffffffu64 - plen
+        requires s.started && !s.stopped && s.peer.submitted && s.request.has_body
+        ensures result == 9 + plen
+        ensures s.started && !s.stopped && s.peer.submitted && s.request.has_body
+        ensures s.peer.connection == old(s.peer.connection) - plen
+        ensures s.peer.stream_sent == old(s.peer.stream_sent) + plen
+        reaches none
+    {
+        s.peer.connection = s.peer.connection - plen;
+        s.peer.stream_sent = s.peer.stream_sent + plen;
+        match mark_end {
+            true -> {
+                s.peer.body_done = true;
+            },
+            false -> {}
+        };
+        9 + plen
     }
 }
 

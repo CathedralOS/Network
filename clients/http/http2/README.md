@@ -1,9 +1,12 @@
-# HTTP/2 GET on one authenticated connection
+# HTTP/2 full-method streaming client and server
 
 [session.omg](session.omg) drives stream 1 from a client preface to a
-single final response. The caller authorizes the origin and peer, verifies
-TLS and exact ALPN `h2`, owns the connection, and enforces the deadline.
-See [the selected-socket adapter](../../../hosted/routed_https/http2.omg).
+single final response for `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`,
+and `OPTIONS`, with formally verified flow-controlled `DATA` uploads. The
+caller authorizes the origin and peer, verifies TLS and exact ALPN `h2`,
+owns the connection, and enforces the deadline. See
+[the unified HTTPS client](../../../hosted/unified/client.omg) and
+[the selected-socket adapter](../../../hosted/routed_https/http2.omg).
 The package has no network, clock or crypto authority.
 
 ## Fetch several resources
@@ -39,26 +42,38 @@ A group admits at most 65536 frames across all streams.
 
 ## Drive the session
 
-1. Start a zeroed Session. Give `begin` a checked
-   [target](../../../protocols/url/target.omg) from `url.prepare`, a
-   separately authorized Cookie value or empty slice, a body limit of
-   0–16777216 bytes and an 8704-byte output buffer. Zero refuses the
-   start. Send all 39 returned bytes before reading the server.
+1. Start a zeroed Session. For an anonymous or cookie-bearing `GET`, call
+   `begin` with a checked [target](../../../protocols/url/target.omg) from
+   `url.prepare`, a separately authorized Cookie value or empty slice, a
+   body limit of 0–16777216 bytes and an 8704-byte output buffer. For
+   arbitrary HTTP methods (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`,
+   `OPTIONS`), custom extra headers (`Name: Value\r\n`, automatically
+   lowercased with RFC 9113 §8.2.2 forbidden connection/host/pseudo/CL
+   headers rejected), and optional request bodies, call `begin_request`.
+   Zero refuses the start. Send all 39 returned bytes before reading the
+   server.
 2. Call `receive` with each authenticated input prefix and the reusable
    output buffer. Advance by `event.consumed`. The shared
    [envelope](../../../protocols/http2/envelope.omg) retains partial
    frames. Reoffer any remaining suffix after handling the event.
-3. On `Head`, inspect `session.response.fields` and ordered
+3. After the peer sends its `SETTINGS` and `receive` emits stream 1's
+   `HEADERS`, stream request body bytes (when `has_body` is true) via
+   `write_data` (checking available credit with `send_window`). Each call
+   clamps the emitted `DATA` frame to `min(payload, peer_stream_window,
+   peer_connection_window, 16384, output.length - 9)`, conserves both
+   flow-control windows exactly, and sets `END_STREAM` only when the
+   caller's final slice finishes completely.
+4. On `Head`, inspect `session.response.fields` and ordered
    `session.response.headers`. On `Body`, consume
    `session.input.bytes[position..stop]` before the next turn. This
    range excludes padding. The session length includes the new range.
    Both events and `Progress` can carry completion.
-4. After accepting the event, send exactly `event.write` bytes before
+5. After accepting the event, send exactly `event.write` bytes before
    the next turn, including any window updates accompanying a body.
    A zero count needs no write. On cancellation, failed I/O, premature
    EOF, expired deadline or an error event discard the connection and
    any tentative result. Never replay a partial write.
-5. Commit only on `complete`. Check HTTP status separately. Release the
+6. Commit only on `complete`. Check HTTP status separately. Release the
    connection and discard any remaining bytes. This client has no other
    streams, redirects, automatic retries or connection reuse.
 
@@ -67,9 +82,11 @@ A group admits at most 65536 frames across all streams.
 [Request fields](request.omg) are never indexed. The client disables
 push, waits for peer SETTINGS and a positive stream allowance, and checks
 the peer header list limit before sending. [Control handling](control.omg)
-acknowledges SETTINGS and PING, checks window increments and returns
-stream and connection credit after at least 32768 DATA octets including
-padding. A clean GOAWAY covering stream 1 permits its completion.
+acknowledges SETTINGS and PING, tracks outbound stream and connection
+flow-control credits (`peer.stream_sent`, `peer.connection`,
+`peer.body_done`), checks window increments and returns stream and
+connection credit after at least 32768 DATA octets including padding. A
+clean GOAWAY covering stream 1 permits its completion.
 
 [Response handling](response.omg) carries HPACK state through up to
 eight informational sections. Each section fits in 16 KiB compressed and

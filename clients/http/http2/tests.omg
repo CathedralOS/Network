@@ -317,3 +317,114 @@ machine not_processed()
     let rejected: Event = feed(@mutable session, @packet[..]);
     check(session.stopped && rejected.kind == Kind::Reset && !rejected.complete && rejected.write == 0);
 }
+
+machine post_flow_controlled_data_upload()
+    satisfies ClientTests::run
+{
+    let target: |url|::Target = |url|::prepare("https://app.example:8443/upload");
+    mutable session: Session;
+    mutable preface: [u8; 39];
+    let extra: @[u8] = "Content-Type: application/octet-stream\r\nX-Client-Token: omega-token\r\n";
+    check(|session|::begin_request(@mutable session, @target, "POST", extra, true, 100, 65536, @mutable preface[..]) == 39);
+
+    // Writing DATA before peer SETTINGS / HEADERS submission MUST be refused (returns 0).
+    mutable body: [u8; 100];
+    body[0] = 65u8;
+    body[99] = 90u8;
+    mutable out: [u8; 8704];
+    check(|session|::write_data(@mutable session, @body[..], true, @mutable out[..]) == 0);
+
+    // Peer advertises SETTINGS_INITIAL_WINDOW_SIZE = 40 -> triggers SETTINGS ACK + HEADERS (flags=4, no END_STREAM).
+    let peer_settings: [u8; 15] = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 40];
+    let ev: Event = |session|::receive(@mutable session, @peer_settings[..], @mutable out[..]);
+    check(ev.write > 18 && ev.write <= 8704 && out[12] == 1 && out[13] == 4 && out[17] == 1);
+    mutable block: |hpack|::Block;
+    mutable ctx: |hpack|::Context;
+    let decoded_ok: bool8 = match ev.write > 18 && ev.write <= 8704 {
+        true -> |hpack|::decode(@mutable ctx, @out[18..ev.write], @mutable block) == |hpack|::OK,
+        false -> false
+    };
+    check(decoded_ok && block.count == 8 && block.size <= 16384);
+    let headers_match: bool8 = match block.size <= 16384 {
+        true ->
+            |slice|::bytes_equal(
+                @block.bytes[..block.size],
+                ":methodPOST:schemehttps:authorityapp.example:8443:path/uploadaccept-encodingidentitycontent-length100content-typeapplication/octet-streamx-client-tokenomega-token"
+            ),
+        false -> false
+    };
+    check(headers_match);
+
+    // First write_data MUST clamp to stream window 40 (no END_STREAM flag).
+    check(|session|::send_window(@session) == 40);
+    let w1: u64 = |session|::write_data(@mutable session, @body[..], true, @mutable out[..]);
+    check(w1 == 49 && out[2] == 40 && out[3] == 0 && out[4] == 0 && out[8] == 1 && out[9] == 65u8);
+    check(session.peer.stream_sent == 40 && session.peer.connection == 65495 && |session|::send_window(@session) == 0 && !session.peer.body_done);
+
+    // Zero send window -> blocked (returns 0, credit unchanged).
+    check(|session|::write_data(@mutable session, @body[40..], true, @mutable out[..]) == 0);
+    check(session.peer.stream_sent == 40 && session.peer.connection == 65495);
+
+    // Peer sends WINDOW_UPDATE(stream=1, +60) -> remaining 60 bytes sent with END_STREAM (flags=1).
+    let wu1: [u8; 13] = [0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 60];
+    check(feed(@mutable session, @wu1[..]).kind == Kind::Progress && |session|::send_window(@session) == 60);
+    let w2: u64 = |session|::write_data(@mutable session, @body[40..], true, @mutable out[..]);
+    check(w2 == 69 && out[2] == 60 && out[3] == 0 && out[4] == 1 && out[8] == 1 && out[68] == 90u8);
+    check(session.peer.stream_sent == 100 && session.peer.connection == 65435 && session.peer.body_done);
+
+    // Writing after END_STREAM MUST be refused.
+    check(|session|::write_data(@mutable session, @body[..1], true, @mutable out[..]) == 0);
+
+    // Receive final 200 response with END_STREAM.
+    let done: Event = feed(@mutable session, @FINAL[..]);
+    check(done.complete && done.kind == Kind::Head && session.response.fields.status == 200);
+}
+
+machine head_bodyless_and_data_refusal()
+    satisfies ClientTests::run
+{
+    let target: |url|::Target = |url|::prepare("https://app.example:8443/hello");
+    mutable session: Session;
+    mutable preface: [u8; 39];
+    check(|session|::begin_request(@mutable session, @target, "HEAD", "", false, 0, 0, @mutable preface[..]) == 39);
+    check(feed(@mutable session, @SETTINGS[..]).write > 18);
+
+    // 200 OK with content-length: 3 and END_STREAM (0 body bytes) MUST succeed for HEAD even when limit == 0.
+    let head_resp: [u8; 13] = [0, 0, 4, 1, 5, 0, 0, 0, 1, 136, 92, 1, 51];
+    let ok: Event = feed(@mutable session, @head_resp[..]);
+    check(ok.complete && ok.kind == Kind::Head && session.response.fields.status == 200 && session.response.length == 0);
+
+    // Non-empty DATA frame on a HEAD response MUST be rejected as Invalid.
+    mutable bad_head: Session;
+    check(|session|::begin_request(@mutable bad_head, @target, "HEAD", "", false, 0, 65536, @mutable preface[..]) == 39);
+    check(feed(@mutable bad_head, @SETTINGS[..]).write > 18);
+    check(feed(@mutable bad_head, @EXACT[..]).kind == Kind::Head);
+    let data1: [u8; 10] = [0, 0, 1, 0, 1, 0, 0, 0, 1, 97];
+    check(feed(@mutable bad_head, @data1[..]).kind == Kind::Invalid);
+}
+
+machine full_method_header_refusals()
+    satisfies ClientTests::run
+{
+    let target: |url|::Target = |url|::prepare("https://app.example:8443/item");
+    mutable preface: [u8; 39];
+
+    // RFC 9113 §8.2.2 forbidden connection-specific headers, host, pseudo-header, and content-length
+    mutable s1: Session;
+    check(|session|::begin_request(@mutable s1, @target, "POST", "Connection: keep-alive\r\n", true, 4, 65536, @mutable preface[..]) == 0);
+    mutable s2: Session;
+    check(|session|::begin_request(@mutable s2, @target, "POST", "Transfer-Encoding: chunked\r\n", true, 4, 65536, @mutable preface[..]) == 0);
+    mutable s3: Session;
+    check(|session|::begin_request(@mutable s3, @target, "POST", ":authority: evil.test\r\n", true, 4, 65536, @mutable preface[..]) == 0);
+    mutable s4: Session;
+    check(|session|::begin_request(@mutable s4, @target, "POST", "Host: evil.test\r\n", true, 4, 65536, @mutable preface[..]) == 0);
+    mutable s5: Session;
+    check(|session|::begin_request(@mutable s5, @target, "POST", "Content-Length: 4\r\n", true, 4, 65536, @mutable preface[..]) == 0);
+    // HEAD with body refused; lowercase method refused; CR/LF injection refused
+    mutable s6: Session;
+    check(|session|::begin_request(@mutable s6, @target, "HEAD", "", true, 4, 65536, @mutable preface[..]) == 0);
+    mutable s7: Session;
+    check(|session|::begin_request(@mutable s7, @target, "post", "", false, 0, 65536, @mutable preface[..]) == 0);
+    mutable s8: Session;
+    check(|session|::begin_request(@mutable s8, @target, "DELETE", "X-Bad: a\nb\r\n", false, 0, 65536, @mutable preface[..]) == 0);
+}
