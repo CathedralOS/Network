@@ -83,5 +83,44 @@ check:
 	    echo "$$kp_vals" | grep -qiE '(^|,)(false|0)(,|$$)'; \
 	    echo "$$kp_vals" | grep -qiE '(^|,)(true|1)(,|$$)'; \
 	    test "$$rku_h3" = "$$want_hex"; \
-	    echo "PURE-OMEGA QUIC v1 / HTTP/3 LIVE EXTERNAL AIOQUIC INTEROP (STANDARD + RETRY + BIDIRECTIONAL KEY UPDATE) + TSHARK PASSED!"; \
+	    echo "=== Live pure-Omega QUIC v2 -> Version Negotiation -> v1 / HTTP/3 <-> aioquic (--v1-only) over UDP ==="; \
+	    rm -f "$$d/port"; \
+	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/leaf.crt" "$$d/leaf.key" "$$d/port" --v1-only & \
+	    srv_pid=$$!; \
+	    for _ in $$(seq 1 50); do [ -s "$$d/port" ] && break; sleep 0.05; done; \
+	    test -s "$$d/port"; \
+	    srv_port=$$(cat "$$d/port"); \
+	    (ulimit -s 3072; timeout 15 build/native_quic/native_quic --h3-peer-vn "$$srv_port" "$$ca_hex" "$$now_unix" "$$d/vn.pcap" "$$d/vn.keys" </dev/null); \
+	    wait "$$srv_pid" || true; \
+	    test -s "$$d/vn.pcap" && test -s "$$d/vn.keys"; \
+	    vn_vers=$$(tshark -r "$$d/vn.pcap" -Y 'quic.version' -T fields -e quic.version | sort -u | tr '\n' ','); \
+	    vn_h3=$$(tshark -r "$$d/vn.pcap" -o "tls.keylog_file:$$d/vn.keys" -Y 'http3.data' -T fields -e http3.data | tr -d ':\n'); \
+	    echo "TShark VN versions=$$vn_vers, HTTP/3 DATA=$$vn_h3"; \
+	    echo "$$vn_vers" | grep -qiE '(^|,)0x0+(,|$$)'; \
+	    echo "$$vn_vers" | grep -qiE '(^|,)0x6b3343cf(,|$$)'; \
+	    echo "$$vn_vers" | grep -qiE '(^|,)0x0*1(,|$$)'; \
+	    test "$$vn_h3" = "$$want_hex"; \
+	    echo "=== Live pure-Omega QUIC v2 -> VN -> v1 + Retry + Bidirectional Key Update <-> aioquic (--v1-only --retry --key-update) over UDP ==="; \
+	    rm -f "$$d/port"; \
+	    "$$py" tests/native_quic/aioquic_h3_server.py "$$d/leaf.crt" "$$d/leaf.key" "$$d/port" --v1-only --retry --key-update & \
+	    srv_pid=$$!; \
+	    for _ in $$(seq 1 50); do [ -s "$$d/port" ] && break; sleep 0.05; done; \
+	    test -s "$$d/port"; \
+	    srv_port=$$(cat "$$d/port"); \
+	    (ulimit -s 3072; timeout 15 build/native_quic/native_quic --h3-peer-vn-retry-ku "$$srv_port" "$$ca_hex" "$$now_unix" "$$d/vnrku.pcap" "$$d/vnrku.keys" </dev/null); \
+	    wait "$$srv_pid" || true; \
+	    test -s "$$d/vnrku.pcap" && test -s "$$d/vnrku.keys"; \
+	    vnrku_vers=$$(tshark -r "$$d/vnrku.pcap" -Y 'quic.version' -T fields -e quic.version | sort -u | tr '\n' ','); \
+	    vnrku_retry=$$(tshark -r "$$d/vnrku.pcap" -Y 'quic.long.packet_type == 3' -T fields -e frame.number | wc -l); \
+	    vnrku_kp=$$(tshark -r "$$d/vnrku.pcap" -o "tls.keylog_file:$$d/vnrku.keys" -Y 'quic.header_form == 0' -T fields -e quic.key_phase | sort -u | tr '\n' ','); \
+	    vnrku_h3=$$(tshark -r "$$d/vnrku.pcap" -o "tls.keylog_file:$$d/vnrku.keys" -Y 'http3.data' -T fields -e http3.data | tr -d ':\n'); \
+	    echo "TShark VN+Retry+KU versions=$$vnrku_vers, retry=$$vnrku_retry, kp=$$vnrku_kp, HTTP/3 DATA=$$vnrku_h3"; \
+	    echo "$$vnrku_vers" | grep -qiE '(^|,)0x0+(,|$$)'; \
+	    echo "$$vnrku_vers" | grep -qiE '(^|,)0x6b3343cf(,|$$)'; \
+	    echo "$$vnrku_vers" | grep -qiE '(^|,)0x0*1(,|$$)'; \
+	    test "$$vnrku_retry" -ge 1; \
+	    echo "$$vnrku_kp" | grep -qiE '(^|,)(false|0)(,|$$)'; \
+	    echo "$$vnrku_kp" | grep -qiE '(^|,)(true|1)(,|$$)'; \
+	    test "$$vnrku_h3" = "$$want_hex"; \
+	    echo "PURE-OMEGA QUIC v1/v2 / HTTP/3 LIVE EXTERNAL AIOQUIC INTEROP (STANDARD + VERSION NEGOTIATION + RETRY + BIDIRECTIONAL KEY UPDATE) + TSHARK PASSED!"; \
 	  fi

@@ -60,11 +60,15 @@ class H3InteropProtocol(QuicConnectionProtocol):
                 self.transmit()
 
 
-async def run_server(cert_path: str, key_path: str, port_file: str, retry: bool, key_update: bool) -> None:
+async def run_server(cert_path: str, key_path: str, port_file: str, retry: bool, key_update: bool, v1_only: bool) -> None:
+    from aioquic.quic.packet import QuicProtocolVersion
+
     cfg = QuicConfiguration(
         is_client=False,
         alpn_protocols=H3_ALPN,
     )
+    if v1_only:
+        cfg.supported_versions = [QuicProtocolVersion.VERSION_1]
     cfg.load_cert_chain(cert_path, key_path)
     done_event = asyncio.Event()
 
@@ -95,10 +99,19 @@ async def run_server(cert_path: str, key_path: str, port_file: str, retry: bool,
 
 def main() -> None:
     if len(sys.argv) < 4:
-        sys.stderr.write("usage: aioquic_h3_server.py CERT_PEM KEY_PEM PORT_FILE [--retry] [--key-update]\n")
+        sys.stderr.write("usage: aioquic_h3_server.py CERT_PEM KEY_PEM PORT_FILE [--retry] [--key-update] [--v1-only]\n")
         sys.exit(2)
     flags = set(sys.argv[4:])
-    asyncio.run(run_server(sys.argv[1], sys.argv[2], sys.argv[3], "--retry" in flags, "--key-update" in flags))
+    asyncio.run(
+        run_server(
+            sys.argv[1],
+            sys.argv[2],
+            sys.argv[3],
+            "--retry" in flags,
+            "--key-update" in flags,
+            "--v1-only" in flags,
+        )
+    )
 
 
 if __name__ == "__main__":
