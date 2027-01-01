@@ -34,6 +34,8 @@ import time
 
 import aioice
 import aioice.ice
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
 def ip4_checksum(header: bytes) -> int:
@@ -412,9 +414,9 @@ async def run_dtls_srtp_scenario(
             sh_ext = extract_dtls_use_srtp_ext(pkt, 2)
     assert ch_ext is not None and sh_ext is not None, f"missing DTLS use_srtp ext in {len(captured_dtls)} packets"
 
-    # Synthesize one RFC 3550 RTP v2 media datagram in the capture to exercise RTP demux
+    # RFC 3550 RTP v2 media datagram & RTCP Sender Report for live RFC 7714 AEAD-AES-GCM verification
     rtp_pkt = struct.pack("!BBHII", 0x80, 96, 1, 160, 0x11223344) + b"omega-srtp-media"
-    rec.add("127.0.0.1", proxy_port, "127.0.0.1", srv_port, rtp_pkt)
+    rtcp_pkt = struct.pack("!BBHI", 0x80, 200, 6, 0x11223344) + bytes(range(20))
 
     # First byte of a real captured STUN packet from Scenario 1A/1B
     stun_b0 = next(p[5][0] for p in rec.packets if len(p[5]) >= 20 and p[5][4:8] == b"\x21\x12\xa4\x42")
@@ -430,6 +432,8 @@ async def run_dtls_srtp_scenario(
             str(stun_b0),
             str(dtls_b0),
             str(rtp_pkt[0]),
+            rtp_pkt.hex(),
+            rtcp_pkt.hex(),
         ],
         check=True,
         capture_output=True,
@@ -445,10 +449,55 @@ async def run_dtls_srtp_scenario(
     assert out["server_write_key"] == cli_km[k_hex : k_hex * 2], out
     assert out["client_write_salt"] == cli_km[k_hex * 2 : k_hex * 2 + s_hex], out
     assert out["server_write_salt"] == cli_km[k_hex * 2 + s_hex : k_hex * 2 + s_hex * 2], out
-    assert out["demux_ok"] is True, out
+    assert out["demux_ok"] is True and out["media_ok"] is True, out
+
+    # Independent RFC 3711 §4.3.1 / RFC 6188 + RFC 7714 §8/§9 differential verification via Python cryptography
+    def rfc3711_kdf(master_key: bytes, master_salt: bytes, label: int, out_len: int) -> bytes:
+        enc = Cipher(algorithms.AES(master_key), modes.ECB()).encryptor()
+        buf = bytearray()
+        ctr = 0
+        while len(buf) < out_len:
+            blk = bytearray(master_salt + b"\x00\x00" + struct.pack("!H", ctr))
+            blk[7] ^= label
+            buf.extend(enc.update(bytes(blk)))
+            ctr += 1
+        return bytes(buf[:out_len])
+
+    c_mk = bytes.fromhex(out["client_write_key"])
+    c_ms = bytes.fromhex(out["client_write_salt"])
+    s_mk = bytes.fromhex(out["server_write_key"])
+    s_ms = bytes.fromhex(out["server_write_salt"])
+
+    srtp_k = rfc3711_kdf(c_mk, c_ms, 0x00, expected_key_len)
+    srtp_s = rfc3711_kdf(c_mk, c_ms, 0x02, 12)
+    ssrc_rtp = struct.unpack("!I", rtp_pkt[8:12])[0]
+    seq_rtp = struct.unpack("!H", rtp_pkt[2:4])[0]
+    iv_mask_rtp = struct.pack("!HIIH", 0, ssrc_rtp, 0, seq_rtp)
+    srtp_iv = bytes(a ^ b for a, b in zip(srtp_s, iv_mask_rtp))
+    ref_srtp = rtp_pkt[:12] + AESGCM(srtp_k).encrypt(srtp_iv, rtp_pkt[12:], rtp_pkt[:12])
+    got_srtp = bytes.fromhex(out["srtp_hex"])
+    assert got_srtp == ref_srtp, (got_srtp.hex(), ref_srtp.hex())
+    assert AESGCM(srtp_k).decrypt(srtp_iv, got_srtp[12:], got_srtp[:12]) == rtp_pkt[12:]
+
+    srtcp_k = rfc3711_kdf(s_mk, s_ms, 0x03, expected_key_len)
+    srtcp_s = rfc3711_kdf(s_mk, s_ms, 0x05, 12)
+    ssrc_rtcp = struct.unpack("!I", rtcp_pkt[4:8])[0]
+    iv_mask_rtcp = struct.pack("!HIHI", 0, ssrc_rtcp, 0, 0)
+    srtcp_iv = bytes(a ^ b for a, b in zip(srtcp_s, iv_mask_rtcp))
+    e_word = struct.pack("!I", 0x80000000)
+    ref_srtcp = rtcp_pkt[:8] + AESGCM(srtcp_k).encrypt(srtcp_iv, rtcp_pkt[8:], rtcp_pkt[:8] + e_word) + e_word
+    got_srtcp = bytes.fromhex(out["srtcp_hex"])
+    assert got_srtcp == ref_srtcp, (got_srtcp.hex(), ref_srtcp.hex())
+    assert AESGCM(srtcp_k).decrypt(srtcp_iv, got_srtcp[8:-4], got_srtcp[:8] + got_srtcp[-4:]) == rtcp_pkt[8:]
+
+    # Record live encrypted SRTP & SRTCP datagrams into capture
+    rec.add("127.0.0.1", proxy_port, "127.0.0.1", srv_port, got_srtp)
+    rec.add("127.0.0.1", srv_port, "127.0.0.1", proxy_port, got_srtcp)
+
     print(
         f"PASS dtls-srtp-live ({expected_profile_name}): profile=0x{expected_profile_id:04x} "
-        f"key_len={expected_key_len} salt_len={expected_salt_len} ext={ch_ext.hex()}->{sh_ext.hex()}",
+        f"key_len={expected_key_len} salt_len={expected_salt_len} "
+        f"srtp={len(got_srtp)}B srtcp={len(got_srtcp)}B ext={ch_ext.hex()}->{sh_ext.hex()}",
         flush=True,
     )
 
